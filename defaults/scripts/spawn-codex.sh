@@ -1008,7 +1008,13 @@ CODEX_DROPPED_MODEL=""
 # profile is exactly the host-side CODEX_HOME access the ownership rule
 # forbids, and it would read the host's default login state, not the
 # account's. Same read-only, bounded probe account_lifecycle.rs uses.
-_codex_bin=(codex); [[ "$CODEX_SESSION_EXEC" == "true" ]] && _codex_bin=(docker exec "$CODEX_SESSION_CONTAINER" codex)
+_codex_program=codex
+if [[ "${LOOM_2AM_REPLAY:-}" == "admit-v1" ]]; then
+    # The verifier checks this executable in the same protected bundle as
+    # this adapter. A host Codex on PATH must never receive the replay.
+    _codex_program="${_SCRIPT_DIR%/*}/bin/codex"
+fi
+_codex_bin=("$_codex_program"); [[ "$CODEX_SESSION_EXEC" == "true" ]] && _codex_bin=(docker exec "$CODEX_SESSION_CONTAINER" codex)
 # Read this account's model catalog (bounded, cached): sets
 # _codex_catalog_ok=true and _codex_catalog_slugs (one slug per line) on
 # success; leaves _codex_catalog_ok=false on any failure (unreadable,
@@ -1306,7 +1312,12 @@ if [[ "$HAS_PROMPT" == "true" && -f "${_SCRIPT_DIR}/lib/expand-role-prompt.sh" ]
     fi
     unset _codex_prof_role _codex_prof_req _codex_prof_eff
 fi
-[[ "$HAS_PROMPT" != "true" ]] || CODEX_ARGS+=(${LOOM_RESUME_SESSION_ID:+"$LOOM_RESUME_SESSION_ID"} "$PROMPT")
+if [[ "$HAS_PROMPT" == "true" ]]; then
+    # The replay selector admits one literal prompt, including strings that
+    # look like CLI options. Deliver it after the verified options.
+    [[ "${LOOM_2AM_REPLAY:-}" != "admit-v1" ]] || CODEX_ARGS+=(--)
+    CODEX_ARGS+=(${LOOM_RESUME_SESSION_ID:+"$LOOM_RESUME_SESSION_ID"} "$PROMPT")
+fi
 # The resume identity is consumed (argv above); a nested spawn must not inherit it (#10830).
 unset LOOM_RESUME_SESSION_ID LOOM_RESUME_PROMPT
 
@@ -1363,7 +1374,7 @@ if [[ "$CODEX_SESSION_EXEC" == "true" ]]; then
     for _v in LOOM_ROLE LOOM_RUNTIME LOOM_TERMINAL_ID LOOM_SWEEP_ID LOOM_WORKTREE_PATH LOOM_WORKTREE_ROOT LOOM_PROJECT_ROOT LOOM_SWEEP_CLAIM_OWNED LOOM_SWEEP_LEASE_RENEW_DISPATCHED GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL LOOM_ACCOUNT_NAME LOOM_ACCOUNT_PROVIDER LOOM_DAEMON_ITEM_ID LOOM_HOST_ID LOOM_LEASE_HOST_ID LOOM_LEASE_PUBLISH_HOSTNAME LOOM_ROLE_PR_LEASE_FILE LOOM_PICK_JOURNAL LOOM_ROLL_PAUSE_DIR LOOM_ROLL_PAUSE_BIN LOOM_MERGE_QUEUE_BROKER_REQUIRED CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG; do [[ -n "${!_v:-}" ]] && CODEX_INVOKE+=(--env "$_v=${!_v}"); done
     CODEX_INVOKE+=(--)
 fi
-CODEX_INVOKE+=(codex ${CODEX_ARGS[@]+"${CODEX_ARGS[@]}"})
+CODEX_INVOKE+=("$_codex_program" ${CODEX_ARGS[@]+"${CODEX_ARGS[@]}"})
 
 # Landlock write confinement (#17187, phase 2 of #17182), opt-in:
 # `runtimes.sandbox.enabled` (env `LOOM_SWEEP_SANDBOX`). Bare-metal dispatch
@@ -1419,7 +1430,11 @@ fi
 # runtime binary is the contract's "Runtime-missing" facet, which
 # spawn-claude.sh answers with 127.
 [[ "$CODEX_SESSION_EXEC" != "true" ]] || "${LOOM_DAEMON_SELF_BIN:-loom-daemon}" session-exec protocol >/dev/null 2>&1 || { _session_exec_floor="$(_codex_session_exec_floor)"; log_error "Session dispatch requires an updated loom-daemon${_session_exec_floor:+ (>= $_session_exec_floor)} with session-exec supervision; update Loom before retrying."; exit 78; }
-if [[ "$CODEX_SESSION_EXEC" != "true" ]] && ! command -v codex >/dev/null 2>&1; then
+if [[ "${LOOM_2AM_REPLAY:-}" == "admit-v1" && ! -x "$_codex_program" ]]; then
+    log_error "Replay requires its packaged Codex executable."
+    exit 78
+fi
+if [[ "$CODEX_SESSION_EXEC" != "true" ]] && ! command -v "$_codex_program" >/dev/null 2>&1; then
     log_error "'codex' command not found in PATH. Install the OpenAI Codex CLI (>= 0.146.0), e.g.: curl -fsSL https://chatgpt.com/codex/install.sh | sh"
     exit 127
 fi

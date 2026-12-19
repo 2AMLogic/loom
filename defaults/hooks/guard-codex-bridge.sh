@@ -184,6 +184,7 @@ while [[ $# -gt 0 ]]; do
             GUARD_DIR="$SCRIPT_DIR"
             DESTRUCTIVE_GUARD="guard-destructive-generic.sh"
             export LOOM_ROLL_PAUSE_BIN="${LOOM_DAEMON_SELF_BIN:?missing packaged replay daemon}"
+            export LOOM_REPLAY_PROTECTED_ROLE_POLICY=1
             shift
             ;;
         --loom-hook-version|--loom-hook-version=*)

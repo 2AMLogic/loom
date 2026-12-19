@@ -529,14 +529,119 @@ fn ambient_git_rewrite_cannot_reach_the_replay_worker() {
 }
 
 #[test]
+fn admission_requires_protected_self_contained_git_configuration() {
+    let stage = Stage::new();
+    let config = stage.clone.join(".git/config");
+    let common = stage.clone.join(".git/commondir");
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o666)).unwrap();
+    assert_eq!(
+        verify_git_config(&stage.clone, protected_file),
+        Err("replay requires protected local Git configuration")
+    );
+
+    // Ordinary CI cannot install supervisor-owned paths. Exercise the
+    // protected-source check with the exact fixture path as the trust root,
+    // and use real Git to detect all config indirections.
+    fs::set_permissions(stage.clone.join(".git"), fs::Permissions::from_mode(0o1777)).unwrap();
+    let protected = |path: &Path| path == config || path == common;
+    assert_eq!(
+        verify_git_config(&stage.clone, protected),
+        Err("replay requires a protected Git common directory binding")
+    );
+    fs::write(&common, ".\n").unwrap();
+    assert_eq!(
+        verify_git_config(&stage.clone, |path| path == config),
+        Err("replay requires a protected Git common directory binding")
+    );
+    fs::write(&common, "../other.git\n").unwrap();
+    assert_eq!(
+        verify_git_config(&stage.clone, protected),
+        Err("replay requires a protected Git common directory binding")
+    );
+    fs::write(&common, ".\n").unwrap();
+    assert_eq!(verify_git_config(&stage.clone, protected), Ok(()));
+    let included = stage.clone.join(".git/transport.config");
+    fs::write(&included, "# Empty at handoff, but stage-writable later.\n").unwrap();
+    // The config can resolve to a matching origin now while a conditional
+    // include becomes active later or a previously absent include appears.
+    for (key, value) in [
+        ("include.path", "transport.config"),
+        ("includeIf.onbranch:future.path", "later.config"),
+        ("extensions.worktreeConfig", "true"),
+    ] {
+        git(&stage.clone, &["config", "--file", ".git/config", key, value]).unwrap();
+        assert_eq!(
+            verify_git_config(&stage.clone, protected),
+            Err("replay Git configuration must be self-contained"),
+            "{key}"
+        );
+        git(&stage.clone, &["config", "--file", ".git/config", "--unset-all", key]).unwrap();
+    }
+    assert_eq!(verify_git_config(&stage.clone, protected), Ok(()));
+
+    git(
+        &stage.clone,
+        &[
+            "config",
+            "--file",
+            ".git/config",
+            "--unset-all",
+            "remote.origin.url",
+        ],
+    )
+    .unwrap();
+    fs::create_dir_all(stage.clone.join(".git/remotes")).unwrap();
+    fs::write(
+        stage.clone.join(".git/remotes/origin"),
+        "URL: http://127.0.0.1:3123/fixture/replay.git\n",
+    )
+    .unwrap();
+    assert_eq!(
+        git(&stage.clone, &["remote", "get-url", "origin"]).unwrap(),
+        "http://127.0.0.1:3123/fixture/replay.git\n"
+    );
+    assert_eq!(
+        verify_git_config(&stage.clone, protected),
+        Err("replay Git origin must be declared in protected local configuration")
+    );
+}
+
+#[test]
+fn admission_requires_the_bundle_codex_even_if_another_installation_exists() {
+    let stage = Stage::new();
+    let packaged = stage.scripts.parent().unwrap().join("bin/codex");
+    let stale = stage.temp.path().join("host-bin/codex");
+    fs::create_dir_all(packaged.parent().unwrap()).unwrap();
+    fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    fs::write(&stale, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&stale, fs::Permissions::from_mode(0o755)).unwrap();
+    let search_path =
+        std::env::join_paths([stale.parent().unwrap(), packaged.parent().unwrap()]).unwrap();
+    let protected = |path: &Path| path == packaged || path == stale;
+    assert_eq!(crate::fs_util::find_executable_in("codex", &search_path), Some(stale.clone()));
+    // A protected but unrelated installation cannot certify the bundle.
+    assert!(verify_packaged_codex(&stage.scripts, protected).is_err());
+
+    fs::write(&packaged, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&packaged, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(crate::fs_util::find_executable_in("codex", &search_path), Some(stale.clone()));
+    assert_eq!(verify_packaged_codex(&stage.scripts, protected), Ok(()));
+    assert!(verify_packaged_codex(&stage.scripts, |_| false).is_err());
+    fs::set_permissions(&packaged, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(verify_packaged_codex(&stage.scripts, |p| p == packaged).is_err());
+}
+
+#[test]
 fn replay_hook_command_pins_bundle_paths_and_quotes_workspace_as_data() {
     let command = hook_command(
         Path::new("/bundle/hooks/guard-codex-bridge.sh"),
         Path::new("/replay/job's clone"),
         Path::new("/bundle/bin/loom-daemon"),
+        "judge",
     )
     .unwrap();
     assert!(command.contains("LOOM_DAEMON_SELF_BIN='/bundle/bin/loom-daemon'"));
+    assert!(command.contains("LOOM_ROLE='judge'"));
     assert!(command.contains("/bin/bash '/bundle/hooks/guard-codex-bridge.sh'"));
     let workspace = crate::shell_quote::shell_quote("/replay/job's clone");
     assert!(command.contains(&format!("--project-root {workspace}")));

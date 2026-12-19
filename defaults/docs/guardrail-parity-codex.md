@@ -1080,8 +1080,12 @@ key, sealed descriptor, its own kernel identity and protected bundle.
 The verifier and the exec'd adapter use system Git with global and system
 config disabled and `safe.directory` scoped to the signed clone. The adapter
 receives these settings in place of inherited Git configuration overrides.
-Keep the packaged Codex executable and each directory in the worker's
-`PATH` under supervisor ownership.
+Each directory in the worker's `PATH` must be supervisor-protected.
+The protected bundle must contain an executable regular file at
+`<bundle>/bin/codex`, alongside the bundle's `scripts/` and `hooks/`
+directories. The supervisor verifies this file as part of the archive digest.
+Admission and hook verification require its protected ancestry, and the
+adapter invokes that absolute file regardless of any other Codex on `PATH`.
 
 **Session inputs for admission.** The supervisor prepares the following
 files and paths before releasing the worker:
@@ -1101,18 +1105,31 @@ files and paths before releasing the worker:
   command is:
 
   ```sh
-  exec /usr/bin/env -u BASH_ENV -u ENV -u CDPATH LOOM_DAEMON_SELF_BIN='<daemon>' /bin/bash '<bundle>/hooks/guard-codex-bridge.sh' --project-root '<clone>' --loom-hook-version 1 --replay-protected
+  exec /usr/bin/env -u BASH_ENV -u ENV -u CDPATH LOOM_DAEMON_SELF_BIN='<daemon>' LOOM_ROLE='<role>' /bin/bash '<bundle>/hooks/guard-codex-bridge.sh' --project-root '<clone>' --loom-hook-version 1 --replay-protected
   ```
 
-  Put the exact command's SHA-256 in the Loom receipt. The bridge loads
-  the packaged generic destructive guard and its packaged dependencies.
-- Keep the clone root, `.git` directory and `.git/HEAD` marker
+  Substitute the signed role (`builder` or `judge`). Put the exact command's
+  SHA-256 in the Loom receipt. The bridge loads the packaged generic
+  destructive guard and its packaged dependencies. Both command and
+  file-write guards consult only the protected bundle's role JSON. A
+  workspace role declaration cannot replace the sealed policy.
+- Keep the clone root, `.git` directory, `.git/HEAD` marker and `.git/config`
   root-owned. A stage-writable directory in this chain must be sticky.
   Keep `.git/HEAD` read-only to the stage so Codex always finds the same
-  project root. Grant the stage write access to the clone and remaining
-  Git metadata as needed. Supply an empty, root-owned `.codex` directory with
-  `FS_IMMUTABLE_FL` at the clone root so project hook sources cannot appear
-  after verification. The signed clone root is the Codex launch directory.
+  project root. Finalize the local transport and credential-helper settings
+  in `.git/config` before issuance and keep the file read-only to the stage.
+  Declare `remote.origin.url` there so Git cannot fall back to legacy
+  remote files. It must be self-contained: `include`, `includeIf` and
+  `extensions.worktreeConfig` are refused, including inactive conditionals.
+  When `.git` itself is stage-writable, install a protected, root-owned
+  read-only `.git/commondir` file containing `.` to pin the common directory.
+  A non-writable `.git` may omit that marker.
+  This preserves the verified origin throughout handoff while permitting
+  ordinary ref and object updates. Grant the stage write access to the clone
+  and remaining Git metadata as needed. Supply an empty, root-owned
+  `.codex` directory with `FS_IMMUTABLE_FL` at the clone root so project hook
+  sources cannot appear after verification. The signed clone root is the
+  Codex launch directory.
 
 Process-mode admission still requires downstream packaged-stage evidence
 that the same invocation retains these bindings through exec, protects the

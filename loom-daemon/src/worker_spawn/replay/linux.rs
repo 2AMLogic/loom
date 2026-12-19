@@ -281,17 +281,24 @@ fn check_git_env(
     Ok(())
 }
 
-fn verify_exec_environment(env: impl Fn(&str) -> Option<OsString>) -> Check<()> {
+fn verify_packaged_codex(scripts: &Path, is_protected: impl FnOnce(&Path) -> bool) -> Check<()> {
+    let err = "replay requires the protected bundle's bin/codex executable";
+    let codex = scripts.parent().ok_or(err)?.join("bin/codex");
+    if !is_protected(&codex) || !crate::fs_util::is_executable(&codex) {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn verify_exec_environment(scripts: &Path, env: impl Fn(&str) -> Option<OsString>) -> Check<()> {
     let path = env("PATH").ok_or("replay requires a protected executable search path")?;
     if !std::env::split_paths(&path).all(|dir| protected_directory(&dir))
         || crate::fs_util::find_executable_in("git", &path).as_deref()
             != Some(Path::new("/usr/bin/git"))
-        || !crate::fs_util::find_executable_in("codex", &path).is_some_and(|p| protected_file(&p))
     {
-        return Err(
-            "replay requires a protected executable search path with system Git and packaged Codex",
-        );
+        return Err("replay requires a protected executable search path with system Git");
     }
+    verify_packaged_codex(scripts, protected_file)?;
     if [
         "BASH_ENV",
         "ENV",
@@ -326,6 +333,62 @@ fn git(root: &Path, args: &[&str]) -> Check<String> {
         .filter(|o| o.status.success())
         .ok_or("clone query failed")?;
     String::from_utf8(out.stdout).map_err(|_| "invalid clone metadata")
+}
+
+/// The stage can update refs and objects, but cannot replace the local
+/// transport configuration. Reject includes (even inactive conditionals)
+/// and per-worktree configuration so no later branch or file creation can
+/// introduce an additional, stage-writable config source.
+fn verify_git_config(root: &Path, is_protected: impl Fn(&Path) -> bool) -> Check<()> {
+    let git_dir = root.join(".git");
+    let config = git_dir.join("config");
+    if !is_protected(&config) {
+        return Err("replay requires protected local Git configuration");
+    }
+    // A stage-writable .git directory could otherwise acquire a commondir
+    // marker after the check, redirecting Git to another config and object
+    // store. Pin it to itself with a protected marker or protect its absence.
+    let common = git_dir.join("commondir");
+    let common_pinned = match common.symlink_metadata() {
+        Ok(_) => {
+            is_protected(&common)
+                && fs::read_to_string(&common)
+                    .is_ok_and(|text| matches!(text.as_str(), "." | ".\n"))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => protected_directory(&git_dir),
+        Err(_) => false,
+    };
+    if !common_pinned {
+        return Err("replay requires a protected Git common directory binding");
+    }
+    let keys = git(
+        root,
+        &[
+            "config",
+            "--file",
+            ".git/config",
+            "--no-includes",
+            "--null",
+            "--name-only",
+            "--list",
+        ],
+    )?;
+    if keys.split_terminator('\0').any(|key| {
+        key.starts_with("include.")
+            || key.starts_with("includeif.")
+            || key == "extensions.worktreeconfig"
+    }) {
+        return Err("replay Git configuration must be self-contained");
+    }
+    // Git's legacy .git/remotes/origin and .git/branches/origin files are
+    // fallback URL sources if the remote has no URL in local config.
+    if !keys
+        .split_terminator('\0')
+        .any(|key| key == "remote.origin.url")
+    {
+        return Err("replay Git origin must be declared in protected local configuration");
+    }
+    Ok(())
 }
 
 fn hex_digest(s: &str, len: usize) -> bool {
@@ -612,7 +675,9 @@ impl Record {
     ) -> Check<()> {
         let home = self.selected_home(cwd, &env)?;
         if admission {
-            verify_exec_environment(&env)?;
+            verify_exec_environment(scripts, &env)?;
+            // Protect the configuration before reading the effective origin.
+            verify_git_config(cwd, protected_file)?;
         }
         self.verify_clone(cwd, &env)?;
         self.verify_inputs(scripts, &home, Path::new("/proc/self/exe"), admission)?;
@@ -736,10 +801,10 @@ pub(crate) fn verify_for_hooks(codex_home: &Path, launch_dir: &Path) -> Check<St
         .parent()
         .ok_or("missing packaged bridge")?
         .join("hooks/guard-codex-bridge.sh");
-    hook_command(&bridge, launch_dir, &record.daemon.path)
+    hook_command(&bridge, launch_dir, &record.daemon.path, &record.role)
 }
 
-fn hook_command(bridge: &Path, workspace: &Path, daemon: &Path) -> Check<String> {
+fn hook_command(bridge: &Path, workspace: &Path, daemon: &Path, role: &str) -> Check<String> {
     fn quote(path: &Path) -> Check<String> {
         let text = path
             .to_str()
@@ -749,8 +814,9 @@ fn hook_command(bridge: &Path, workspace: &Path, daemon: &Path) -> Check<String>
     }
 
     Ok(format!(
-        "exec /usr/bin/env -u BASH_ENV -u ENV -u CDPATH LOOM_DAEMON_SELF_BIN={} /bin/bash {} --project-root {} --loom-hook-version 1 --replay-protected",
+        "exec /usr/bin/env -u BASH_ENV -u ENV -u CDPATH LOOM_DAEMON_SELF_BIN={} LOOM_ROLE={} /bin/bash {} --project-root {} --loom-hook-version 1 --replay-protected",
         quote(daemon)?,
+        crate::shell_quote::shell_quote(role),
         quote(bridge)?,
         quote(workspace)?
     ))

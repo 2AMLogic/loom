@@ -119,7 +119,15 @@ impl CheckArgs {
     /// [`Self::verdict`] with `$HOME` supplied, so a test can pin the
     /// canonical-home branch without mutating the process environment.
     fn verdict_for_home(&self, home: Option<String>) -> Option<String> {
-        let policy = self.policy.resolve()?;
+        let policy = self.policy.resolve();
+        if self.policy.roles_dir_only && !policy.as_ref().is_some_and(|p| p.allowlist.is_declared())
+        {
+            return Some(
+                "BLOCKED [role-tool-policy]: a readable declared role policy is required in the supplied roles directory."
+                    .into(),
+            );
+        }
+        let policy = policy?;
         // The Edit/Write hook canonicalizes its target (symlinks resolved), so
         // a `$HOME` that itself traverses a symlink (macOS `/var` ->
         // `/private/var`, Fedora Atomic `/home` -> `/var/home`) would never
@@ -166,6 +174,11 @@ pub(crate) struct PolicyArgs {
     #[arg(long = "roles-dir", value_name = "PATH")]
     pub roles_dir: Vec<PathBuf>,
 
+    /// Consult only the supplied roles directories, without a workspace
+    /// candidate or implicit workspace fallback. Used by sealed replay hooks.
+    #[arg(long, requires = "roles_dir", conflicts_with = "workspace")]
+    pub roles_dir_only: bool,
+
     /// Print the full resolution record as JSON instead of the bare answer.
     /// Printed on both exit codes.
     #[arg(long)]
@@ -183,11 +196,14 @@ impl PolicyArgs {
             .unwrap_or_default();
         let role = resolve_role_name(&raw)?;
 
-        let workspace = self
-            .workspace
-            .clone()
-            .or_else(|| std::env::var_os("WORKSPACE").map(PathBuf::from))
-            .or_else(|| std::env::current_dir().ok());
+        let workspace = if self.roles_dir_only {
+            None
+        } else {
+            self.workspace
+                .clone()
+                .or_else(|| std::env::var_os("WORKSPACE").map(PathBuf::from))
+                .or_else(|| std::env::current_dir().ok())
+        };
 
         let candidates =
             RoleToolPolicy::candidate_paths(&role, workspace.as_deref(), &self.roles_dir);
@@ -309,6 +325,7 @@ mod tests {
             // checkout the suite happens to run in.
             workspace: Some(dir.join("no-such-workspace")),
             roles_dir: vec![dir.to_path_buf()],
+            roles_dir_only: false,
             json: false,
         }
     }
@@ -432,12 +449,60 @@ mod tests {
             role: Some("judge".to_string()),
             workspace: Some(ws),
             roles_dir: vec![dir.path().to_path_buf()],
+            roles_dir_only: false,
             json: false,
         }
         .resolve()
         .unwrap();
         assert_eq!(p.source.as_ref().unwrap(), &ws_roles.join("judge.json"));
         assert_eq!(p.deny_specs().len(), 38);
+    }
+
+    #[test]
+    fn sealed_hooks_use_only_the_supplied_policy_and_require_a_declaration() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        for name in [".loom-project/roles", ".loom/roles"] {
+            let ws_roles = ws.join(name);
+            std::fs::create_dir_all(&ws_roles).unwrap();
+            write_role(&ws_roles, "judge", r#"{"toolPolicy":{"allowedCapabilities":["*"]}}"#);
+        }
+        write_role(dir.path(), "judge", r#"{"toolPolicy":{"allowedCapabilities":[]}}"#);
+
+        let policy = |roles_dir_only| PolicyArgs {
+            role: Some("judge".to_string()),
+            workspace: Some(ws.clone()),
+            roles_dir: vec![dir.path().to_path_buf()],
+            roles_dir_only,
+            json: false,
+        };
+        for (command, path) in [
+            (Some("gh secret list".to_string()), None),
+            (None, Some("/fixture/.ssh/authorized_keys".to_string())),
+        ] {
+            let check = |roles_dir_only| CheckArgs {
+                policy: policy(roles_dir_only),
+                command: command.clone(),
+                path: path.clone(),
+            };
+            assert!(check(false)
+                .verdict_for_home(Some("/fixture".into()))
+                .is_none());
+            let reason = check(true)
+                .verdict_for_home(Some("/fixture".into()))
+                .unwrap();
+            assert!(reason.contains(dir.path().join("judge.json").to_str().unwrap()));
+        }
+
+        write_role(dir.path(), "judge", "{}");
+        let check = CheckArgs {
+            policy: policy(true),
+            command: Some("gh pr view 3".into()),
+            path: None,
+        };
+        assert!(check.verdict().is_some());
+        std::fs::remove_file(dir.path().join("judge.json")).unwrap();
+        assert!(check.verdict().is_some());
     }
 
     fn check(
