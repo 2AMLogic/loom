@@ -303,6 +303,16 @@ fn strict_base_install_requires_a_newer_daemon_than_0_20_121() {
 }
 
 #[test]
+fn protected_second_review_prompts_require_a_newer_daemon_than_0_20_139() {
+    let installed = meta(Some("0.20.140"), Some(REQUIRES_DAEMON));
+    let released_daemon = DaemonCompat {
+        running: v("0.20.139"),
+        ..daemon()
+    };
+    assert_eq!(classify(&installed, &released_daemon), Compat::NeedsNewerDaemon);
+}
+
+#[test]
 fn requires_daemon_line_keeps_the_shape_the_installer_reads() {
     // scripts/install/loom-source-path.sh reads this line with sed.
     let line = format!("\npub const REQUIRES_DAEMON: &str = \"{REQUIRES_DAEMON}\";\n");

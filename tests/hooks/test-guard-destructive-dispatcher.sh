@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Test suite for the guard-destructive.sh DISPATCHER (issue #4041, #4894, #5916, #5974).
+# Test suite for the guard-destructive.sh DISPATCHER (issue #4041, #4894, #5916, #5974, #17473).
 #
 # Usage: ./tests/hooks/test-guard-destructive-dispatcher.sh
 #
@@ -43,6 +43,9 @@
 # vendored generic into <repo>/.loom/hooks/, and stub the canonical guard so we
 # can assert which one the dispatcher execs across the marker-present / marker-
 # absent / canonical-absent cases. Exit 0 = all pass, 1 = failures.
+#
+# The dispatcher defines the probes for the installers and resync (#17473).
+# The subset matrix at the end runs every combination of its markers.
 
 set -uo pipefail
 
@@ -50,6 +53,14 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 DISPATCHER_SRC="$REPO_ROOT/defaults/hooks/guard-destructive.sh"
 GENERIC_SRC="$REPO_ROOT/defaults/hooks/guard-destructive-generic.sh"
+
+# shellcheck source=../../defaults/scripts/lib/guard-probes.sh
+source "$REPO_ROOT/defaults/scripts/lib/guard-probes.sh" || exit 1
+_guard_dispatcher_matches_probes "$DISPATCHER_SRC" || {
+    echo "Dispatcher fixture does not match the shared probe definition" >&2
+    exit 1
+}
+N_MARKERS="${#LOOM_CANONICAL_GUARD_MARKERS[@]}"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -73,14 +84,40 @@ check() {
 DANGER="rm -r""f /"
 
 # Build an isolated fake repo; returns its path on stdout.
+#
+# Stage just the two hooks. The compatibility check lives in the dispatcher.
+stage_dispatcher() { # <hooks-dir>
+  local hooks_dir="$1"
+  mkdir -p "$hooks_dir"
+  cp "$DISPATCHER_SRC" "$hooks_dir/guard-destructive.sh"
+  cp "$GENERIC_SRC" "$hooks_dir/guard-destructive-generic.sh"
+  chmod +x "$hooks_dir"/*.sh
+}
+
 make_repo() {
   local repo
   repo="$(mktemp -d)"
-  mkdir -p "$repo/.loom/hooks" "$repo/.claude/skills/repo/hooks"
-  cp "$DISPATCHER_SRC" "$repo/.loom/hooks/guard-destructive.sh"
-  cp "$GENERIC_SRC" "$repo/.loom/hooks/guard-destructive-generic.sh"
-  chmod +x "$repo/.loom/hooks/"*.sh
+  mkdir -p "$repo/.claude/skills/repo/hooks"
+  stage_dispatcher "$repo/.loom/hooks"
   printf '%s' "$repo"
+}
+
+# Stub canonical guard carrying every shared marker EXCEPT the ones named
+# (#17473). With no names it is exactly "a canonical guard with the whole probe
+# list"; with one or more it is a build that lacks precisely those.
+write_canonical() { # <repo> [omit-marker ...]
+  local repo="$1"
+  shift
+  local marker
+  {
+    echo '#!/usr/bin/env bash'
+    for marker in "${LOOM_CANONICAL_GUARD_MARKERS[@]}"; do
+      [[ " $* " == *" $marker "* ]] || echo "# marker: $marker"
+    done
+    echo 'echo CANON-RAN'
+    echo 'exit 0'
+  } > "$repo/.claude/skills/repo/hooks/guard-destructive.sh"
+  chmod +x "$repo/.claude/skills/repo/hooks/guard-destructive.sh"
 }
 
 # Same as make_repo, but ALSO a real git repo carrying a Loom-managed worktree
@@ -99,10 +136,8 @@ make_repo_gitwt() {
   if [[ "$real_repo" != "$repo" ]]; then
     rm -rf "$repo"
     repo="$real_repo"
-    mkdir -p "$repo/.loom/hooks" "$repo/.claude/skills/repo/hooks"
-    cp "$DISPATCHER_SRC" "$repo/.loom/hooks/guard-destructive.sh"
-    cp "$GENERIC_SRC" "$repo/.loom/hooks/guard-destructive-generic.sh"
-    chmod +x "$repo/.loom/hooks/"*.sh
+    mkdir -p "$repo/.claude/skills/repo/hooks"
+    stage_dispatcher "$repo/.loom/hooks"
   fi
   git -C "$repo" init -q >/dev/null 2>&1
   mkdir -p "$repo/.loom/worktrees/issue-1/src" "$repo/defaults/hooks"
@@ -125,6 +160,19 @@ run_dispatcher_json() {
   jq -n --arg cmd "$cmd" --arg cwd "$repo" \
     '{tool_input: {command: $cmd}, cwd: $cwd}' \
     | LOOM_PROJECT_ROOT="$repo" bash "$repo/.loom/hooks/guard-destructive.sh" 2>/dev/null
+}
+
+# engine_of_out <dispatcher stdout> -> the engine that decided for DANGER:
+# canonical (the stub's sentinel), vendored (a deny), none (fail-open, no
+# decision) or MULTI (more than one engine ran). Never none, never MULTI.
+engine_of_out() {
+  local out="$1" canonical=0 vendored=0
+  grep -q 'CANON-RAN' <<<"$out" && canonical=1
+  grep -q '"permissionDecision"[[:space:]]*:[[:space:]]*"deny"' <<<"$out" && vendored=1
+  if (( canonical && vendored )); then echo MULTI
+  elif (( canonical )); then echo canonical
+  elif (( vendored )); then echo vendored
+  else echo none; fi
 }
 
 # --- Case 1: canonical absent → vendored generic denies the dangerous payload ---
@@ -301,10 +349,7 @@ rm -rf "$REPO"
 # the dispatcher prefers that over its SCRIPT_DIR-relative fallback.
 echo "Case 5: LOOM_PROJECT_ROOT env fallback resolves canonical guard from a checkout-shaped SCRIPT_DIR"
 CHECKOUT="$(mktemp -d)"
-mkdir -p "$CHECKOUT/defaults/hooks"
-cp "$DISPATCHER_SRC" "$CHECKOUT/defaults/hooks/guard-destructive.sh"
-cp "$GENERIC_SRC" "$CHECKOUT/defaults/hooks/guard-destructive-generic.sh"
-chmod +x "$CHECKOUT/defaults/hooks/"*.sh
+stage_dispatcher "$CHECKOUT/defaults/hooks"
 REPO="$(mktemp -d)"
 mkdir -p "$REPO/.claude/skills/repo/hooks"
 MARK="repo#""29"
@@ -316,6 +361,91 @@ OUT="$(printf '{"tool_input":{"command":"%s"},"cwd":"%s"}\n' "$DANGER" "$REPO" \
 check "canonical guard resolved via LOOM_PROJECT_ROOT (checkout-shaped SCRIPT_DIR, all four probes pass)" "CANON-RAN" \
   "$(printf '%s' "$OUT" | grep -o 'CANON-RAN' | head -1)"
 rm -rf "$CHECKOUT" "$REPO"
+
+# During the first upgrade an older resync can remove the vendored engine
+# before it renames the dispatcher into place. With only the dispatcher
+# installed, it must distinguish a compatible canonical guard from one
+# missing a required capability.
+echo "Case 13: the dispatcher verifies a compatible canonical guard on its own (#17473)"
+REPO="$(make_repo)"
+rm -f "$REPO/.loom/hooks/guard-destructive-generic.sh"
+write_canonical "$REPO"
+OUT="$(run_dispatcher "$REPO" "$DANGER")"
+RC=$?
+check "first upgrade: exactly one engine, the compatible canonical guard" "canonical" "$(engine_of_out "$OUT")"
+check "first upgrade: exit 0" "0" "$RC"
+rm -rf "$REPO"
+
+echo "Case 13b: an incompatible canonical guard stays unexecuted without the vendored engine (#17473)"
+REPO="$(make_repo)"
+rm -f "$REPO/.loom/hooks/guard-destructive-generic.sh"
+write_canonical "$REPO" 'gh-comment-body-literal-at'
+OUT="$(run_dispatcher "$REPO" "$DANGER")"
+RC=$?
+check "first upgrade: the incompatible canonical guard never runs" "" "$OUT"
+check "first upgrade: existing no-engine exit status" "0" "$RC"
+cp "$GENERIC_SRC" "$REPO/.loom/hooks/guard-destructive-generic.sh"
+OUT="$(run_dispatcher "$REPO" "$DANGER")"
+check "restored fallback: the vendored guard decides" "vendored" "$(engine_of_out "$OUT")"
+rm -rf "$REPO"
+
+# Control: the list is satisfiable, and by the vendored engine itself. Placed
+# as the canonical guard, guard-destructive-generic.sh carries every marker —
+# the premise behind "the vendored fallback always carries all of them".
+echo "Control: the vendored engine itself passes every shared marker"
+REPO="$(make_repo)"
+cp "$GENERIC_SRC" "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
+check "vendored engine as the canonical guard reads as compatible" "compatible" \
+  "$(_canonical_guard_compatible "$REPO/.claude/skills/repo/hooks/guard-destructive.sh" && echo compatible || echo incompatible)"
+rm -rf "$REPO"
+
+# Subset matrix: every subset of the shared list, built from the list itself
+# (2^N stubs; a marker added to the dispatcher extends this automatically). Only
+# the complete set may be exec'd; every other subset must route to the vendored
+# engine — and every subset, complete or not, must leave exactly ONE engine.
+echo "Subset matrix: every subset of the shared marker list (#17473)"
+REPO="$(make_repo)"
+matrix_fail=0
+first_failure=""
+mask=0
+while (( mask < (1 << N_MARKERS) )); do
+  omit=()
+  for ((i = 0; i < N_MARKERS; i++)); do
+    if (( (mask & (1 << i)) == 0 )); then omit+=("${LOOM_CANONICAL_GUARD_MARKERS[i]}"); fi
+  done
+  write_canonical "$REPO" ${omit[@]+"${omit[@]}"}
+  OUT="$(run_dispatcher "$REPO" "$DANGER")"
+  engine="$(engine_of_out "$OUT")"
+  if (( ${#omit[@]} == 0 )); then want=canonical; else want=vendored; fi
+  if [[ "$engine" != "$want" ]]; then
+    matrix_fail=$((matrix_fail + 1))
+    [[ -n "$first_failure" ]] || first_failure="a guard lacking [${omit[*]-}] got '$engine', want '$want'"
+  fi
+  mask=$((mask + 1))
+done
+rm -rf "$REPO"
+check "$((1 << N_MARKERS)) subsets: complete set exec'd, every other subset falls back, never none or MULTI" "0" "$matrix_fail"
+[[ -z "$first_failure" ]] || echo "    first failure: $first_failure"
+
+# One definition means no private copy survives. A marker literal may appear in
+# a consumer only in a comment — never in code, where it would be a probe the
+# other sites do not share. (The live sites are proven equal by the matrices
+# here, in tests/install/test-hooks-preserve.sh and in
+# defaults/scripts/tests/test-resync-installed.sh; this also covers
+# scripts/install/manifest.sh, whose skip is unreachable today (#4262) and so
+# cannot be observed.)
+echo "Single source: no consumer carries a marker outside a comment (#17473)"
+leaks=""
+for site in "$REPO_ROOT/install.sh" "$REPO_ROOT/scripts/install/manifest.sh" \
+            "$REPO_ROOT/defaults/scripts/resync-installed.sh"; do
+  for marker in "${LOOM_CANONICAL_GUARD_MARKERS[@]}"; do
+    while IFS= read -r hit; do
+      leaks+="${site#"$REPO_ROOT/"}:$hit"$'\n'
+    done < <(grep -nF -- "$marker" "$site" | grep -Ev '^[0-9]+:[[:space:]]*#')
+  done
+done
+check "install.sh, manifest.sh and resync-installed.sh mention a marker in comments only" "" "$leaks"
+[[ -z "$leaks" ]] || printf '%s' "$leaks" | sed 's/^/    /'
 
 echo ""
 echo "========================================="

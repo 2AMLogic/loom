@@ -325,6 +325,30 @@ pub(crate) fn never_started_reason(
     }
 }
 
+/// The Judge's own pre-claim admission result (#17488). A failed probe or
+/// a refusal at a kind, state or claim gate ends the session before review,
+/// even when the daemon pre-claimed its lease. Timeouts and cancellations
+/// still count.
+#[must_use]
+pub(crate) fn judge_admission_stop(
+    role: StepRole,
+    end: StepEnd,
+    line: Option<&StepOutcomeLine>,
+) -> Option<&'static str> {
+    use crate::pr_lease_reap::{pre_review_refusal, REASON_ALREADY_JUDGED, REASON_PROBE_FAILED};
+
+    if role != StepRole::Judge || !matches!(end, StepEnd::Exited(_)) {
+        return None;
+    }
+    let line = line?;
+    match (line.class, line.reason.as_str()) {
+        (StepOutcomeClass::Failed, REASON_PROBE_FAILED) => Some(REASON_PROBE_FAILED),
+        (StepOutcomeClass::Noop, REASON_ALREADY_JUDGED) => Some(REASON_ALREADY_JUDGED),
+        (StepOutcomeClass::Refused, reason) => pre_review_refusal(reason),
+        _ => None,
+    }
+}
+
 /// The `reason`s held as `ci_wait`: Judge's `ci_pending` (written
 /// `ci-pending` on the line; the parser folds it, #13500), and the Champion
 /// `requeued` outcome word. The captain is fed the outcome line's own reason,
@@ -844,6 +868,14 @@ impl SweepRegistry {
             step_exit_evidence(end, line.as_ref(), rejection, || {
                 sandbox_unavailable_in(&log_path, sweep_id)
             });
+        let mut reservation = self.pending_doctor_grants.remove(sweep_id);
+        let grant_refusal = super::settle_grant_preflight(
+            &mut reservation,
+            &log_path,
+            &format!("sweep_id={sweep_id}"),
+            matches!(end, StepEnd::Exited(_)),
+            launch_rejection.is_some(),
+        );
         let line = if sandbox_unavailable {
             Some(StepOutcomeLine {
                 role: role.role_name().to_string(),
@@ -985,11 +1017,17 @@ impl SweepRegistry {
             release_gate,
         );
         if !self.config.skip_label_flip {
-            let reason = seat_busy.or(never_started).unwrap_or(match end {
-                StepEnd::TimedOut => crate::pr_lease_reap::REASON_TIMEOUT,
-                StepEnd::Cancelled => "cancelled",
-                StepEnd::Exited(_) => "exited",
-            });
+            let reason = grant_refusal
+                .map(|_| crate::pr_lease_reap::REASON_LAUNCH_REJECTED)
+                .or(seat_busy)
+                .or(never_started)
+                // #17488: the Judge's own gate stopped it before its claim.
+                .or(judge_admission_stop(role, end, line.as_ref()))
+                .unwrap_or(match end {
+                    StepEnd::TimedOut => crate::pr_lease_reap::REASON_TIMEOUT,
+                    StepEnd::Cancelled => "cancelled",
+                    StepEnd::Exited(_) => "exited",
+                });
             if role == StepRole::Builder {
                 self.yield_finished_builder_lease(item, sweep_id, reason);
             }
@@ -1122,6 +1160,28 @@ impl SweepRegistry {
             close.extend(at_ceiling.attributes());
         }
         let evidence = self.session_evidence(sweep_id, Some(&log_path), handle);
+        if matches!(end, StepEnd::Exited(Some(0)))
+            && evidence.runtime.as_deref() == Some("claude")
+            && line.is_none()
+            && unlined.is_none()
+        {
+            let unresolved = !marker_noop
+                && verdict.is_none()
+                && pr_number.is_none()
+                && evidence
+                    .log_region
+                    .as_deref()
+                    .is_some_and(|section| super::span::only_command_error(section, role, item));
+            close.insert(
+                "loom.step.missing_outcome.reason".into(),
+                if unresolved {
+                    super::UNRESOLVED
+                } else {
+                    "no_outcome_line"
+                }
+                .into(),
+            );
+        }
         let trace_context =
             self.close_step_span(sweep_id, info.map(|i| i.pid), result, close, &evidence.as_ref());
         // Hermetic fixtures (no forge) keep their tests free of the detached

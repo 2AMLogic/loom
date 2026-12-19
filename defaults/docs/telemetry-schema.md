@@ -989,6 +989,10 @@ same key and the same rules, so step duration and load can be read by size:
   ledger's fixed refusal cooldown, never the doubling admission streak) and
   never falls back to Claude. The launch's preference marker ends
   `source=escalation escalated_from=opencode failures=2`.
+- A step that skips Claude because the role command cannot resolve carries
+  `loom.dispatch.claude_skip_reason=command_unresolved`. A successful fallback
+  names the selected `loom.runtime`. A refusal carries
+  `loom.dispatch.reason=command_unresolved`.
 - **The model that launched** (#16148), so outcomes split by model with no
   join against `loom.runtime.usage`: a `loom.role_attempt` carries `loom.model`
   (copied off its own `loom.runtime.run` child at the close; see
@@ -1541,6 +1545,7 @@ the parser accepts all three, one test each). The close carries, beside the
 |---|---|
 | `loom.step.outcome.class` | The step's `LOOM_STEP_OUTCOME` class: `verdict`, `noop`, `refused` or `failed`. **`none`** when the step wrote no parseable outcome line — a countable value, never an absence (#13521 tracks why some steps end without one). The line is read from the step's captured output, so one a session writes only inside a tool call (a Bash `echo`) is not on it and reads `none` too: measured on one worker over 382 Claude Judge dispatches, 194 read `none` and 117 of those had `echo`ed a parseable line in their last tool call (#14841; the other 77 never wrote one — 49 ended on a prose summary, 27 were killed at the step budget, 1 left no transcript). A Champion step writes a `CHAMPION-STEP` line instead (#16720): its class is that line's outcome word folded onto the four classes (`merged`/`rejected`/`triaged`/`promoted`/… → `verdict`, `held`/`requeued`/`skipped`/`blocked` → `noop`, `head-moved`/`not-eligible` → `refused`, `failed` → `failed`), read from the step's own dispatch section of its log — the same value its captain release folds, computed once at the end. A Champion step with no matching line in its own section (none, another item or mode, an unknown word, or only an earlier dispatch's line) still closes `none`. Its `pass.verdict` record keeps its own projection. |
 | `loom.step.outcome.effective_class` | The step's effective outcome class (`verdict` \| `noop` \| `refused` \| `failed` \| `none`): identical to `loom.step.outcome.class` except when raw `class=none` while a confirmed Judge `loom.step.outcome.verdict` (`approved` or `changes_requested`) was recorded, in which case `effective_class` is `verdict`. Preserves raw `loom.step.outcome.class` for compliance tracking while preventing confirmed Judge verdicts from counting as waste. |
+| `loom.step.missing_outcome.reason` | Exit-zero Claude step without a targeted terminal outcome. `command_unresolved` means the sole CLI reply reported the invoked command missing. `no_outcome_line` covers completed work and inconclusive replies. |
 | `loom.step.outcome.reason` | The line's `reason` token as written (`-` folded to `_`), truncated to 64 `char`s. For a Champion step, its outcome word (`-` folded to `_`: `merged`, `held`, `requeued`, `head_moved`, …), or `broker_unavailable` for a stop that named the placement miss (#16588, #16720). Absent when the class is `none`. A later issue may close the vocabulary. |
 | `loom.step.outcome.gate` | Champion steps only (#16720): the merge gate a `requeued` or `skipped` stop named with `reason=`, bounded by `step_verdict::champion::stop_reason` — a `STOP_REASONS` token (`ci_pending`, `facts_unread`, `janitor_rc3`, …) or `merge_rc<N>`, else `unspecified`. The line's free text never reaches the span. Absent for every other outcome, including a `broker_unavailable` stop (its `reason` already is the gate), and for every non-Champion role. |
 | `loom.step.outcome.agrees` | **`true`** / **`false`** (#14234): whether the class the forge post-state gives the step is the class its line claimed. The daemon computes it at the close with the ledger's own `outcome_ledger::classify`, never the session, so a step that claimed `verdict` while the item did not move records `false` (the ledger still classifies it `failed`; `loom.result`, `loom.step.outcome.class` and the ledger are unchanged). **Absent** when there is nothing to compare, which is *not* agreement: the step wrote no `LOOM_STEP_OUTCOME` line (`class=none`, and every Champion step, whose `CHAMPION-STEP` class above is not compared), or no post-state was noted by the close (the release had not run yet, the step was a `skip_label_flip` or `ChampionMerge` step, the item was held by another claimant so no release ran, or the forge read failed), or the step ended on a provider refusal (`provider-exhausted` #13966 or `rate-limited` #16599: the ledger records the refusal whatever the forge shows). Roles whose classifier has no post-state rule for a step carry no `agrees` for the same reason. Class only: reasons are not compared. |
@@ -2003,8 +2008,8 @@ Every other name is a **`Gauge`**:
 | `loom.host.worktree_volume.free_bytes`, `loom.host.worktree_volume.total_bytes` | bytes | `host.health` interval |
 | `loom.host.root_volume.free_bytes`, `loom.host.root_volume.total_bytes` | bytes | `host.health` interval |
 | `loom.host.root_volume.shared_with_worktree` | `1` (boolean gauge) | `host.health` interval |
-| `loom.host.codex_workspace_volume.used_bytes` (`account` = seat name) | bytes | when that seat is measured, one seat attempted every three minutes |
-| `loom.host.codex_workspace_volume.total_used_bytes` | bytes | after a pass with fresh readings for the complete inventory |
+| `loom.host.codex_workspace_volume.used_bytes` (`account` = seat name) | bytes | when that seat is measured: one seat attempted per pass, one pass every 900 s by default (`observability.seatVolumeSampleIntervalSecs`, #17497) |
+| `loom.host.codex_workspace_volume.total_used_bytes` | bytes | after a pass with fresh readings for the complete inventory: absent until the first full rotation, and whenever a seat's reading is missing or older than one rotation |
 | `loom.queue.issues` | count | every work-finder tick |
 | `loom.queue.listing_failed_repos` | count | every work-finder tick |
 | `loom.queue.listing_incomplete_repos` | count | every work-finder tick |
@@ -2039,22 +2044,58 @@ older readers that reject unknown `MetricName` variants retain the existing
 host and worktree points.
 
 The Codex workspace volume gauges (#14678) report allocated bytes on the
-worker's discovered private workspace volumes. Each three-minute tick advances
-one seat, including after a failed attempt. Reads run off the host-health loop
-with no overlapping passes. The sampler verifies volume ownership and the
+worker's discovered private workspace volumes. Each pass advances one seat,
+including after a failed attempt. One pass is scheduled every
+`observability.seatVolumeSampleIntervalSecs` (#17497: whole seconds from 180
+to 86,400, default 900; before that a fixed 180 s), independently of the
+`host.health` cadence and the 5 s host-status sample. Reads run off the
+host-health loop with no overlapping passes: a tick that finds the preceding
+pass still running is skipped, and ticks missed while the collector was busy
+are not replayed. The sampler verifies volume ownership and the
 Docker-managed backing path, then mounts just that directory read-only in a
-short-lived container. It uses the local session image and never pulls an
-image during a sample. Volumes can be measured with or without a live seat.
-Each read has up to 175 seconds, covering the observed 33–147-second cold scans
-while leaving time to verify the volume identity again before reporting.
+short-lived, automatically removed container. It uses the local session image
+and never pulls an image during a sample. Volumes can be measured with or
+without a live seat.
+
+A pass costs a few metadata calls — one inventory listing, a batched
+identity inspection of the volumes behind retained readings, two inspections
+of the chosen volume, `docker info` for the data root, the reader-image presence and bundle checks
+(candidate discovery is skipped when `accounts.session.image` is configured) — plus
+one `du -skx` of that seat's directory. That walk is a metadata and
+directory-tree traversal of many small reads, no file data. Each read has up
+to 175 seconds, covering the observed 33–147-second cold scans while leaving
+time to verify the volume identity again before reporting, and the pass as a
+whole ends within 180 s whatever happens. The sampler therefore occupies the
+disk for at most 175 s of each interval: 19% at the default cadence, against
+97% at the former one.
 
 An unavailable image, an unverified or replaced volume, a timeout or nonzero
 du exit yields no point and invalidates the previous reading. A successful
 empty measurement can report zero. The host total requires a successful
 reading from every volume in the latest inventory and expires readings at one
-full inventory rotation. Removed volumes are dropped and new volumes need
-their own readings. The rolling total combines readings taken at different
-times.
+full inventory rotation — `interval × seats`, since one seat is measured per
+pass. Removed volumes are dropped and new volumes need their own readings. A
+15-seat host at the default cadence therefore warms its total over 3 h 45 min,
+and a complete rotation is that old at most. The rolling total combines
+readings taken at different times. A per-seat gauge is a point at measurement
+time: expect a gap of about `interval × seats` between two points of the same
+`account`, and treat a longer absence as a failed or skipped walk rather than
+a zero.
+
+`loom.host.disk_io_busy` counts the sampler's reads like any other workload's.
+Each sample takes the maximum cumulative I/O-milliseconds counter
+(`/proc/diskstats`) across whole disks and the gauge differences those maxima
+over elapsed time, so it is not the busiest disk in the window: with disk A
+fixed at 10,000 ms while disk B goes from 0 to 5,000 ms in five seconds, it
+reads zero. Check the seat-volume device on its own during the 24-hour
+observation when it is not the largest-counter disk. A metadata walk keeps a request in flight nearly continuously at low throughput
+and sub-millisecond latency. The raw gauge and its 30 s EWMA can therefore
+read high for the length of a cold walk without the disk being saturated:
+read them with `loom.host.disk_read_bytes_per_sec` and the host's I/O
+pressure-stall `full` line. At the default cadence the EWMA decays within
+roughly two minutes of a walk's end, so the daily median on an otherwise idle
+host is expected to stay below 0.10 (the #17497 acceptance target, pending a
+day of samples on a deployed host).
 
 `loom.queue.issues` (Issue #8852, phase 2) is the ready-queue depth. It has
 one point per queue disposition, labelled `state` (`running`, `ready`,
@@ -2600,6 +2641,9 @@ Guard denies (Issue #11582) and generic-guard verdicts (epic #17177):
 | `review_lane.park` span | instant, its own root, through the ops sink; one per change to a repo's parked review lane (Issue #15971: once K of a red repo's PRs are held for one cause, its Judge and Doctor steps leave the draw) | `loom.repo`, `loom.review_lane_park.ci` (the cause's `ci=` token: `p0:<16 hex>`, a digest of the held heads' failing checks), `loom.review_lane_park.holds` (the PRs held on it, on a `parked` action), `loom.review_lane_park.action` (`parked` / `unparked` / `filed` / `closed` / `closed_duplicate`), `loom.issue` (the repo-level item, on the item actions) | when a repo's review lane parked and unparked, and the one `loom:operator` item that names the cause. Status `ok` |
 | `review_thrash.park` span | instant, its own root, through the ops sink; one per cap record the step gather posts on a Champion-held PR at the multi-reviewer thrash bound (Issue #17167: its last `rework.reviewThrashHeads` reviewed heads each drew a blocking verdict, so Doctor is stopped on it and the PR is parked for the operator through the Doctor-cycle-cap record) | `loom.repo`, `loom.pr_number`, `loom.review_thrash.heads` (the streak's length), `loom.review_thrash.blocking` (the `(head, reviewer)` pairs of it that are blocked), and each reviewer's blocked-head count: `loom.review_thrash.judge` (the Judge or the independent second review, #16709), `loom.review_thrash.ee_key`, `loom.review_thrash.market_key`, `loom.review_thrash.unattributed` (a `changes-requested` verdict comment that names no runtime) | which PRs thrashed between reviewers and for how many heads — the loop that ran to 15 Doctor heads on one ratification PR (#17167) with no cap park. Status `ok` |
 | `review_thrash.head` span | instant, its own root, through the ops sink; one per reviewed head of the streak a `review_thrash.park` span records (Issue #17167), oldest first | `loom.repo`, `loom.pr_number`, `loom.head_sha` (the head, as its longest verdict marker names it), `loom.review_thrash.index` (its place in the streak, 1-based), `loom.review_thrash.blocking` (the reviewers blocking it), and each reviewer's count of blocking verdicts there: `loom.review_thrash.judge` (2 when both the Judge and the second review rejected it), `loom.review_thrash.ee_key`, `loom.review_thrash.market_key`, `loom.review_thrash.unattributed` | each head's count of new blocking verdicts per reviewer (0 for a reviewer that approved, did not review that head, or retracted). Status `ok` |
+| `doctor_grant.issued` span | instant, its own root, through the ops sink; one per operator cycle grant (Issue #17447) a daemon first sees standing — authorized by a human operator and not yet consumed — at the PR's current head. Emitted by the step gather, once per grant per daemon (a process-wide ledger keeps a repeated tick from emitting it again; it resets with the daemon) | `loom.repo`, `loom.pr_number`, `loom.doctor_grant.id` (the grant comment's id), `loom.doctor_grant.transition` (`issued`), `loom.head_sha` (the granted head), `loom.doctor_grant.cap` (`doctor_cycle_cap`, `review_thrash` or `none`: the cap the grant lifts as the markers read it), `loom.doctor_grant.scope_chars` (the scope's length; its text is never emitted) | how many grants operators issue, on which PRs and against which cap. Status `ok` |
+| `doctor_grant.consumed` span | instant, its own root, through the ops sink; one per consumption (Issue #17447), emitted by the step spawn that spent the grant to dispatch its Doctor pass — the one writer, so the span is single across hosts | as `doctor_grant.issued`, with `loom.doctor_grant.transition` = `consumed` and `loom.doctor_grant.cap` = `consumed` | which granted passes actually ran, and how long a grant stood between issue and consumption (the two spans' instants). Status `ok` |
+| `doctor_grant.expired` span | instant, its own root, through the ops sink; one per unspent grant superseded by a newer operator grant or observed at a different verified PR head (#17447), once per grant per daemon. An unavailable head leaves expiration by head movement undecided | as `doctor_grant.issued`, with `loom.doctor_grant.transition` = `expired` | grants that went stale before a pass was drawn — a push racing the draw, or a grant nobody could use. Status `ok` |
 | `loom.fleet_dispatch.call` span | its own root, through the ops sink; one per call on each side, `loom.fleet_dispatch.side` says which: `captain`, one per request the fleet-dispatch captain (`loom-daemon fleet-dispatch serve`, #12449) answered; `worker`, one per call a worker makes to it (#12450). Spec `docs/design/fleet-captain-dispatch.md` | `loom.fleet_dispatch.side` (`captain` / `worker`), `loom.fleet_dispatch.host` (on the captain the caller's roster host id, `-` before it is identified; on a worker its own), `loom.fleet_dispatch.endpoint` (`/v1/heartbeat` / `/v1/claim` / `/v1/refuse` / `/v1/release`, `other` for a path the captain does not serve), `loom.fleet_dispatch.latency_ms`, `loom.fleet_dispatch.status` (HTTP status; on a worker `0` with no answer), `loom.fleet_dispatch.result` (`granted` / `refused` / `ok` / `error`, the same set on both sides), `loom.fleet_dispatch.reason` (the refusal reason, `refuse` token, release outcome, or the error class: on a worker `transport` / `status_5xx` / `status_4xx` / `malformed`), `loom.fleet_dispatch.server_epoch`, `loom.assignment.id`, `loom.fleet_dispatch.step` (the step's wire name, when the call names an item), and on a refused claim (#12707) `loom.fleet_dispatch.retry_after_s` (integer seconds), `loom.fleet_dispatch.held_by` (the holding host, only when the captain names one: absent on a no-progress hold), `loom.fleet_dispatch.holder_assignment_id` (#12740: the holder's assignment id, on the captain's span only, only on a `held` refusal from a live row, so absent on a no-progress hold; the wire response does not carry it) and, when the refusal is a no-progress hold (`reason` `no_progress_cooldown` on the captain, `cooldown` on a worker), `loom.fleet_dispatch.hold_until` (RFC 3339 UTC wall clock: the span's time plus `retry_after_s`; no monotonic value is exported). The captain's span also carries that hold's `loom.fleet_dispatch.hold_rung` (consecutive no-progress releases), `loom.fleet_dispatch.hold_set_by_outcome` and `loom.fleet_dispatch.hold_set_by_assignment_id` (the release that set it), and `loom.fleet_dispatch.hold_kind` (the step kind, e.g. `champion_hold_reevaluate`, whose inputs the hold stored; absent on a time-only hold, #16722). A claim refused because its inputs are unchanged has `reason` `unchanged_inputs` on the captain and `unchanged` on a worker, with the same hold keys; its `hold_rung` is the rung it re-armed. On a `champion_merge` claim, release or expiry (#13009) the captain's span also carries `loom.fleet_dispatch.merge_slot_holder`: the repo's `champion_merge` holder (an assignment id) after the call, or `none`, so a holder that outlives its release is visible without joining refusals. Key ETA queries on `reason`, not on `held_by`. Each key is emitted only when known. And `loom.repo` with `loom.issue` or `loom.pr_number` (by whether the step acts on a PR) when the call names an item; a worker's span also carries `loom.role` (the step's role name, as on `loom.dispatch.step`) | which host asked for what and what the captain answered, and when a worker could not reach it (design §12). Both sides use the same keys and values, so one query joins them. Status `error` on a captain's non-200 answer and on a worker's call with no usable answer. `loom.dispatch.step` carries the same `loom.assignment.id` on a granted step, and on a step a captain refused `loom.dispatch.held_by`, `loom.dispatch.retry_after_s` and (for `captain_cooldown`, and for `skipped_unchanged`: a claim the captain refused because its inputs equal those of the last no-progress run of its kind, #16722) `loom.dispatch.hold_until` (#12707), and (#12875) on a step the captain granted after an earlier assignment of the same repo, item and step ended: `loom.dispatch.attempt` (how many earlier assignments ended), `loom.dispatch.prev_assignment_id` (join it to the earlier step's `loom.assignment.id`) and `loom.dispatch.prev_end` (`released` / `expired` / `host_lost`, the last when the worker released it because its host was lost to a spot interruption, #12876). A first grant, and a renewed one, carries none of the three. The captain's lineage record is bounded (4096 steps, 24 h) and in memory only: a captain restart resets `attempt`. Each assignment that expires also gets a captain span with `loom.fleet_dispatch.endpoint` `expire`, `loom.fleet_dispatch.result` `expired` and `loom.fleet_dispatch.reason` `lease_expired`, carrying the host, `loom.repo`, `loom.issue` or `loom.pr_number`, `loom.fleet_dispatch.step` and `loom.assignment.id` of the row (a held row's expiry emits none). The captain also hosts the fleet issue-filing lock (#13918): `/v1/filing-lock` (`result` `granted` / `refused`; `reason` `granted`, `refreshed` or `held`, with `held_by` and `retry_after_s` on a refusal) and `/v1/filing-unlock` (`reason` `released`, `not_holder` or `empty`, and `loom.fleet_dispatch.hold_ms`: how long the slot was held, on `released` only), and a hold whose holder never unlocked ends in a captain span with `loom.fleet_dispatch.endpoint` `filing-expire`, `result` `expired`, `reason` `lease_expired` and `hold_ms`. A worker's filing span is one per acquire, whose `latency_ms` is the whole wait: `result` `granted`, `refused` with `reason` `deferred` (the slot stayed held past the bounded wait; the burst did not file), or `error` with `reason` `fallback` or the failed call's token (the burst filed under the host lock alone: the fallback count). The worker side runs in the one-shot `fleet-dispatch filing-lock` subcommand, which registers the standalone ops sink at startup and flushes its queue once at exit (#14129); what a flush could not export within its bound stays queued, retried by the next filing's flush |
 
 GitHub rate limit (Issue #10022):

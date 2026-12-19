@@ -18,6 +18,15 @@ fn rec(head: &str, labels: &str) -> NoVerdict {
         refused: None,
         reaped: None,
         role: PassRole::Judge,
+        review: Review::First,
+    }
+}
+
+/// A protected hold's second review left owing at `head` (#17488).
+fn second(head: &str, labels: &str) -> NoVerdict {
+    NoVerdict {
+        review: Review::Second,
+        ..rec(head, labels)
     }
 }
 
@@ -486,8 +495,24 @@ fn hold_at(ci: &str, released: Option<&str>) -> Hold {
         ci: ci.into(),
         count: 3,
         role: PassRole::Doctor,
+        label_applied: true,
         released: released.map(str::to_string),
     }
+}
+
+#[test]
+fn a_legacy_hold_without_evidence_of_release_keeps_the_cooldown() {
+    let mut hold = hold_at("p0:", None);
+    hold.label_applied = false;
+    let labels = ["loom:review-requested"];
+    let mut comments = vec![
+        serde_json::json!({"id":1, "body":marker(HEAD, &labels), "updated_at": t(0).to_rfc3339()}),
+        serde_json::json!({"id":2, "body":hold_marker(&hold), "updated_at": t(0).to_rfc3339()}),
+    ];
+    assert_eq!(hold_from_comments(&comments, HEAD, &labels, t(0)), Some(t(1)));
+    hold.released = Some(released::CI_CHANGED.into());
+    comments[1]["body"] = serde_json::Value::from(hold_marker(&hold));
+    assert_eq!(hold_from_comments(&comments, HEAD, &labels, t(0)), None);
 }
 
 #[test]
@@ -634,6 +659,7 @@ fn the_hold_comment_opens_with_the_reason_then_the_record_then_the_evidence() {
         ci: "p0:abc".into(),
         count: 3,
         role: PassRole::Judge,
+        label_applied: true,
         released: None,
     };
     let passes = [
@@ -643,6 +669,7 @@ fn the_hold_comment_opens_with_the_reason_then_the_record_then_the_evidence() {
             role: PassRole::Judge,
             outcome: "no verdict (reaped=timeout)".into(),
             at: t(2),
+            second_review: false,
         },
     ];
     let ci = HeadCi {
@@ -823,4 +850,155 @@ fn the_rerun_record_names_its_head_and_only_that_head() {
     assert!(!rerun_requested(&format!("see {line}"), HEAD));
     assert!(!rerun_requested(&format!("a note\n{line}"), HEAD));
     assert!(!rerun_requested("", HEAD));
+}
+
+/// #17488: the independent second review of a protected hold is the one Judge
+/// pass the ordinary rule never saw — its PR is approved and held, not
+/// asking for review — so it has a shape of its own and a record of its own.
+#[test]
+fn a_held_approval_is_the_second_review_pending_shape() {
+    use crate::verdict_gate::independent::approved_hold_labels;
+    let held = ["loom:blocked", "loom:pr"];
+    assert!(second_review_pending(
+        true,
+        &held.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+    ));
+    // A claim label changes nothing; the first review of a held PR is not it.
+    let claiming = ["loom:blocked", "loom:pr", "loom:reviewing"];
+    assert!(second_review_pending(
+        true,
+        &claiming.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+    ));
+    for labels in [
+        vec!["loom:review-requested", "loom:blocked"],
+        vec!["loom:pr"],
+        vec!["loom:pr", "loom:blocked", "loom:review-requested"],
+        vec!["loom:pr", "loom:blocked", "loom:changes-requested"],
+        vec!["loom:pr", "loom:blocked", "loom:sequenced"],
+        vec!["loom:pr", "loom:blocked", "loom:operator"],
+    ] {
+        let labels: Vec<String> = labels.iter().map(|s| s.to_string()).collect();
+        assert!(!second_review_pending(true, &labels), "{labels:?}");
+    }
+    assert!(!second_review_pending(
+        false,
+        &held.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+    ));
+    // One shape with the dispatcher's own predicate, so they cannot disagree.
+    for labels in [held.as_slice(), claiming.as_slice()] {
+        let labels: Vec<String> = labels.iter().map(|s| s.to_string()).collect();
+        assert_eq!(second_review_pending(true, &labels), approved_hold_labels(&labels));
+    }
+}
+
+/// #17488: a second review's record is an ordinary no-verdict record with
+/// `review=second` added, on release and on reap alike, and a gate-refused
+/// one keeps its short cool-down. It parses, and both holds count it.
+#[test]
+fn a_second_review_record_round_trips_and_counts() {
+    let labels = ["loom:blocked", "loom:pr"];
+    let wanted = second(HEAD, "blocked,pr");
+    let body = format!(
+        "{RELEASED_JUDGE_PREFIX}host=h sweep=step-judge-7-2 step=judge runtime=codex{} -->\nprose",
+        second_review_fields(HEAD, &labels)
+    );
+    assert_eq!(parse(&body), Some(wanted.clone()));
+    assert_eq!(
+        body,
+        format!(
+            "{RELEASED_JUDGE_PREFIX}host=h sweep=step-judge-7-2 step=judge runtime=codex \
+             head={HEAD} verdict=none labels=blocked,pr review=second -->\nprose"
+        )
+    );
+    let reaped = format!(
+        "{RELEASED_JUDGE_PREFIX}host=h sweep=s{} -->",
+        second_review_reaped_fields(HEAD, &labels, "timed out")
+    );
+    assert_eq!(
+        parse(&reaped),
+        Some(NoVerdict {
+            reaped: Some("timedout".into()),
+            ..wanted.clone()
+        })
+    );
+    let refused = second(HEAD, "blocked,pr");
+    let gate = format!(
+        "{RELEASED_JUDGE_PREFIX}host=h sweep=s{} -->",
+        second_review_refused_fields(HEAD, &labels, "stale-read")
+    );
+    assert_eq!(
+        parse(&gate),
+        Some(NoVerdict {
+            refused: Some("stale-read".into()),
+            ..refused
+        })
+    );
+    // A token but `verdict=none` is what makes a record: the unattempted
+    // reap's bare reason is no record, and `backstop-clear` leaves it alone.
+    let bare = format!(
+        "{RELEASED_JUDGE_PREFIX}host=h sweep=s{} -->",
+        unattempted_fields("probe_failed")
+    );
+    assert_eq!(bare, format!("{RELEASED_JUDGE_PREFIX}host=h sweep=s reaped=probefailed -->"));
+    assert_eq!(parse(&bare), None);
+    assert_eq!(clear_record(&bare), None);
+    assert_eq!(unattempted_fields("seat busy!"), " reaped=seatbusy");
+    // An ordinary record never reads as a second review's.
+    assert_eq!(parse(&marker(HEAD, &labels)), Some(rec(HEAD, "blocked,pr")));
+    assert_eq!(parse(&marker(HEAD, &labels)).map(|r| r.review), Some(Review::First));
+
+    // The windowed hold: one miss an hour, at the held shape's digest only.
+    let comment = |at: &str, fields: &str| {
+        serde_json::json!({
+            "body": format!("{RELEASED_JUDGE_PREFIX}host=h sweep=s{fields} -->\nprose"),
+            "updated_at": at,
+        })
+    };
+    let one = [comment(
+        "2026-10-13T00:00:00Z",
+        &second_review_fields(HEAD, &labels),
+    )];
+    assert_eq!(hold_from_comments(&one, HEAD, &labels, t(0)), Some(t(1)));
+    assert_eq!(hold_from_comments(&one, OTHER, &labels, t(0)), None, "a new head releases it");
+    let review_requested = ["loom:review-requested", "loom:blocked"];
+    assert_eq!(hold_from_comments(&one, HEAD, &review_requested, t(0)), None);
+    // The per-head bound counts it with any other pass at the head.
+    let records = [
+        (t(0), second(HEAD, "blocked,pr")),
+        (t(1), rec(HEAD, "review-requested")),
+        (t(2), second(HEAD, "blocked,pr")),
+    ];
+    assert_eq!(no_change_passes(&records, HEAD).len(), 3);
+    let gate_records = [(
+        t(0),
+        NoVerdict {
+            refused: Some("x".into()),
+            ..second(HEAD, "blocked,pr")
+        },
+    )];
+    assert!(no_change_passes(&gate_records, HEAD).is_empty());
+    // The hold's evidence names the stalled lane.
+    let passes = [
+        Pass::of(t(0), &records[0].1),
+        Pass::of(t(1), &records[1].1),
+        Pass::of(t(2), &records[2].1),
+    ];
+    assert_eq!(passes[0].outcome, "no verdict (independent second review)");
+    assert!(!passes[1].second_review);
+    let h = Hold {
+        head: HEAD.into(),
+        ci: "p0:abc".into(),
+        count: 3,
+        role: PassRole::Judge,
+        label_applied: true,
+        released: None,
+    };
+    let text = hold_comment(&h, &passes, None, DEFAULT_NO_CHANGE_PASSES);
+    assert!(
+        text.contains("| 1 | judge | no verdict (independent second review) | "),
+        "{text}"
+    );
+    assert!(text.contains("**Independent second review stalled (#16709).**"), "{text}");
+    assert!(text.contains("needs another's before it can merge"), "{text}");
+    assert!(!hold_comment(&h, &[Pass::of(t(0), &records[1].1)], None, 3).contains("second review"));
 }

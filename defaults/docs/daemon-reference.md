@@ -2355,7 +2355,7 @@ a release with these surfaces is the fleet floor.
 The daemon merges its own `chore(loom): resync installed Loom to vX` PR, with no
 Judge or Champion, when a **strict** proof holds and checks are green on the
 same head: every changed file is an added/modified byte-copy (blob SHA) of its
-`defaults/` counterpart at tag `vX`, except the four paths with no counterpart
+`defaults/` counterpart at tag `vX`, except the five paths with no counterpart
 listed below (`.loom/roles/<f>` maps to `defaults/roles/<f>`,
 `.agents/skills/<f>` to `defaults/.agents/skills/<f>`), the single-file surfaces
 `resync-installed.sh` copies one `sync_one` each included (#16131): each has an
@@ -2368,7 +2368,7 @@ read through the link, to its target's blob (#16338): `resync-installed.sh`
 copies it dereferenced, while the forge reports the link as a file carrying
 the link's own blob, which never equals the copy's. A target outside
 `defaults/`, absent, itself a symlink, or an unreadable link or target holds,
-naming the path. `waiver.rs::prove` checks four paths that have no counterpart to
+naming the path. `waiver.rs::prove` checks five paths that have no counterpart to
 byte-compare. Removing or renaming any of them holds the PR.
 
 - For `.claude/settings.json`, the daemon reads the release's declaration in
@@ -2381,6 +2381,23 @@ byte-compare. Removing or renaming any of them holds the PR.
   replaced by the tag's block (`labels_block`, #16325).
 - `.gitignore` may only add lines from the daemon's `EPHEMERAL_PATTERNS`
   (`gitignore_additions`, #16325).
+- For `.agents/hooks.json`, the Antigravity hook registration (#17427), the head
+  must be the base with only its top-level `loom-guards` key replaced by the
+  bundle the release generates, or that bundle alone when the PR adds the file;
+  every sibling key and value must be the base's. The bundle is read from the
+  tag's own `defaults/scripts/resync-installed.sh` (`ensure_agents_hooks_json`'s
+  `jq -nc` object literal, parsed as data and never executed), so a daemon older
+  than the tag proves the release's bundle rather than its own, the way
+  `resync_pr_scope` does (`_resync_agents_hooks_wiring`, #17377). The head's
+  `.loom/hooks/guard-agy-bridge.sh` must be byte-identical to the tag's
+  `defaults/hooks/guard-agy-bridge.sh`, as the installer writes nothing without
+  it (`hooks_json_wiring`). A registration that is not refreshed, an edited or
+  extra guard entry, a changed, added or removed sibling key, a status the base
+  disagrees with, a base or head that is not a JSON object, a missing or
+  different bridge, or a tag that does not declare its bundle as data holds.
+  Like the two co-owned files, the proof runs in both the strict and the
+  non-strict waiver; `resync_surface_parity_tests.rs` holds the installer's
+  surfaces to this install set, so a new one cannot ship refused.
 - `.loom/install-metadata.json` may be added or modified in place. `prove`
   checks that the head's `loom_version` matches the version in the PR title.
 
@@ -9265,7 +9282,10 @@ background ratification lane's reads (#15928: `ratification.pr_list`,
 `ratification.pr_files`, `ratification.pr_comments`, `ratification.raw`,
 `ratification.pin_commit` and `ratification.repo_private`, each failing
 closed on a shed — nothing selected, settled or posted — while
-`ratification-lane status` reads the same endpoints as `Gate`), and
+`ratification-lane status` reads the same endpoints as `Gate`, and
+`ratification-lane request` (#17493) vets the target, then reads the open
+PR's head and the posting account's permission in one writer-scoped query
+before posting), and
 `clean.pr_by_number_rest` / `worktree.issue_state_rest` /
 `worktree.issue_closed_at` on a root without a repo fact; Observability —
 the events
@@ -11242,8 +11262,13 @@ is likewise WARNed once per referencing account, naming the set entry path.
   (`~/.loom/mirrors/<slug>/`) only for the repositories it just added — never a
   sweep over those registered before — and a repository a sibling seat already
   refreshed in the same pass is not fetched again. A bad binding fails alone;
-  an absent account fails every due binding and keeps its early retry. The
-  daemon log's `registered N repositories in one batch` line splits
+  an absent account fails every due binding and keeps its early retry. A
+  refusal the seat hands the whole batch — a stale lease retained because a
+  worker is still alive, a failed start — fails each missing binding the same
+  way and is WARNed **once per seat and pass** (#17464), naming the seat, the
+  affected count and the refusal; a repository-specific failure in that batch
+  keeps its own WARN, and an unchanged refusal retries silently. The daemon
+  log's `registered N repositories in one batch` line splits
   container/primary-prepare time from host-mirror time. No budget knob exists.
 - Removing a binding **deletes nothing**. While the account still has at least
   one binding, any registered repository no binding declares is WARNed once per
@@ -15185,7 +15210,8 @@ zero-syscall no-op, exactly like `autonomous.idleExit` above.
     "exporter": "otlp",
     "batchSize": 50,
     "flushIntervalSecs": 30,
-    "queueCapacity": 2000
+    "queueCapacity": 2000,
+    "seatVolumeSampleIntervalSecs": 900
   }
 }
 ```
@@ -15194,9 +15220,13 @@ Precedence is **env > config > default**, same convention as every other
 `autonomous.*`-style block: `LOOM_OBSERVABILITY_ENABLED` /
 `LOOM_OBSERVABILITY_ENDPOINT` / `LOOM_OBSERVABILITY_INGEST_KEY_FILE` /
 `LOOM_OBSERVABILITY_BATCH_SIZE` / `LOOM_OBSERVABILITY_FLUSH_INTERVAL_SECS` /
-`LOOM_OBSERVABILITY_QUEUE_CAPACITY` override the matching config key, which
+`LOOM_OBSERVABILITY_QUEUE_CAPACITY` / `LOOM_OBSERVABILITY_SEAT_VOLUME_SAMPLE_INTERVAL_SECS`
+override the matching config key, which
 overrides the built-in default (`false` / *(none)* / `$HOME/.loom/observability/ingest.key`
-/ `50` / `30` / `2000`). The **bearer key is never inline in config** —
+/ `50` / `30` / `2000` / `900`). `seatVolumeSampleIntervalSecs` is the cadence
+of the private workspace volume walk — whole seconds from 180 to 86,400,
+applied at the next daemon start ([observability.md](observability.md) §3c,
+#17497). The **bearer key is never inline in config** —
 `ingestKeyFile` (the OTLP sink's token file; the name predates the OTLP-only
 pipeline) names a path the daemon reads once at startup; the key contents
 never appear in a log line or error message (only the *path* does), and
