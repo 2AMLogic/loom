@@ -173,6 +173,7 @@ fn temp_stub_gh_rest_limited(rest_stderr: &str, graphql_ok: bool) -> StubGh {
 echo \"$@\" >> {d}/gh.args
 n=$(wc -l < {d}/gh.args | tr -d ' ')
 echo \"${{GH_CONFIG_DIR:-writer}}\" > {d}/gh.cred.$n
+echo \"$GH_REPO\" > {d}/gh.repo.$n
 in={d}/gh.stdin.$n
 prev=
 for a in \"$@\"; do [ \"$prev\" = --input ] && cat \"$a\" > \"$in\"; prev=\"$a\"; done
@@ -212,6 +213,12 @@ fn rest_rate_limit_falls_back_to_graphql_add_comment_byte_identically() {
     assert!(calls[1].starts_with("api graphql --input "), "{args}");
     assert!(calls[2].starts_with("api graphql --input "), "{args}");
 
+    // REST and the fallback mutation must both scope their writer to the
+    // vetted repository, even when the GraphQL argv has no repository slug.
+    for call in [1, 3] {
+        let repo = std::fs::read_to_string(stub.path().join(format!("gh.repo.{call}"))).unwrap();
+        assert_eq!(repo.trim(), "o/r");
+    }
     let lookup = recorded_json(&stub, 2);
     assert_eq!(lookup["variables"]["owner"], "o");
     assert_eq!(lookup["variables"]["name"], "r");

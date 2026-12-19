@@ -148,28 +148,13 @@ pub const DEFAULT_PHRASES: [&str; 3] = [
 /// clause still decides whether its merge is the ratification act.
 pub(crate) const STATUS: &str = r"status:\s*(proposed|ratified|partially[\s-]+ratified)\b";
 /// "ratif…" within one clause of a merge / approval / operator. The caller
-/// bounds a clause at sentence ends and opens its soft wraps first
-/// ([`unwrapped`]), so the same words match however an editor wrapped them
+/// bounds a clause at paragraph and sentence ends and opens its soft wraps,
+/// so the same words match however an editor wrapped them
 /// (#17492).
 const CLAUSE: &str = r"ratif\w*[^.\n]{0,80}\b(merge|merging|merged|approv\w*|operator)\b";
 
-/// `passage` with its Markdown soft wraps opened to spaces (#17492): a line
-/// break that does not end a paragraph renders as a space, so a clause reads
-/// the same however it was wrapped. A blank line stays a break, so the
-/// clause-bound regex still cannot cross a paragraph.
-fn unwrapped(passage: &str) -> String {
-    let mut out = String::with_capacity(passage.len());
-    let mut lines = passage.lines().peekable();
-    while let Some(line) = lines.next() {
-        out.push_str(line);
-        match lines.peek() {
-            Some(next) if next.trim().is_empty() => out.push('\n'),
-            Some(_) => out.push(' '),
-            None => {}
-        }
-    }
-    out
-}
+/// A Markdown blank line, including a whitespace-only line or a CRLF break.
+static PARAGRAPH_BREAK: LazyLock<Regex> = LazyLock::new(|| compile(r"\n\s*\n"));
 
 /// Complete denials and deferrals in proposed decision records. Both anchors
 /// matter: a qualifier or a second declaration makes the passage ambiguous.
@@ -304,19 +289,6 @@ const OWN_PR: &str = concat!(
     r"|\b(?:that|the|its|their|this)\s+(?:same\s+|own\s+|record's\s+own\s+)PR\b",
 );
 
-/// Whether one paragraph of `text` (emphasis already stripped) requires the
-/// reviewer pair of the record's own PR: a ratification word, [`KEY_REVIEWS`]
-/// and [`OWN_PR`] together. Paragraphs, not lines: the policy reads the same
-/// however it is soft-wrapped.
-fn requires_key_reviews(text: &str) -> bool {
-    let ratif = compile(r"ratif\w*");
-    let pair = compile(KEY_REVIEWS);
-    let own_pr = compile(OWN_PR);
-    compile(r"\n\s*\n")
-        .split(text)
-        .any(|p| ratif.is_match(p) && pair.is_match(p) && own_pr.is_match(p))
-}
-
 /// Whether `content` declares that merging ratifies it, or that the record
 /// requires the reviewer pair of its own PR before it merges. Markdown
 /// emphasis and code ticks are dropped first (`ratified **on merge**`); a
@@ -339,13 +311,22 @@ pub fn declares_ratification(content: &str, cfg: &Config) -> bool {
     if !status.is_match(&text) {
         return false;
     }
-    // #15430: a record that requires the reviewer pair of its own PR.
-    if requires_key_reviews(&text) {
-        return true;
-    }
+    let ratif = compile(r"ratif\w*");
+    let pair = compile(KEY_REVIEWS);
+    let own_pr = compile(OWN_PR);
     let clause = compile(CLAUSE);
+    PARAGRAPH_BREAK.split(&text).any(|paragraph| {
+        // #15430: the reviewer pair required on this record's own PR.
+        (ratif.is_match(paragraph) && pair.is_match(paragraph) && own_pr.is_match(paragraph))
+            || has_merge_clause(paragraph, &clause, &status)
+    })
+}
+
+/// Read the sentences of one paragraph. A soft wrap renders as a space.
+/// An explicit deferral must cover its whole passage within this paragraph.
+fn has_merge_clause(text: &str, clause: &Regex, status: &Regex) -> bool {
     let holds = |previous: &str, passage: &str| {
-        if !clause.is_match(&unwrapped(passage)) {
+        if !clause.is_match(&passage.lines().map(str::trim).collect::<Vec<_>>().join(" ")) {
             return false;
         }
         if !EXPLICIT_DEFERRAL.is_match(passage.trim()) {
@@ -426,17 +407,37 @@ pub fn unreadable_candidates(files: &[ChangedFile], cfg: &Config) -> Vec<String>
 /// A PR comment, as the hold reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Comment {
+    /// Forge-assigned issue comment ID, when present.
+    pub id: Option<u64>,
     /// The author's login (an App is `x[bot]`).
     pub author: String,
     pub body: String,
+    /// Whether the workspace's trust policy judges the author an
+    /// **operator**: a human account with authority over the repository
+    /// (`comment_trust::TrustPolicy::is_operator`), never an App. Only the
+    /// ratification lane reads it, for the operator's key request (#17493);
+    /// a `Comment` built without a policy says `false`.
+    pub operator: bool,
 }
 
 impl Comment {
     #[must_use]
     pub fn new(author: &str, body: &str) -> Self {
         Comment {
+            id: None,
             author: author.into(),
             body: body.into(),
+            operator: false,
+        }
+    }
+
+    /// A comment whose author the trust policy judged an operator.
+    #[must_use]
+    pub fn by_operator(id: u64, author: &str, body: &str) -> Self {
+        Comment {
+            id: Some(id),
+            operator: true,
+            ..Comment::new(author, body)
         }
     }
 
@@ -444,11 +445,13 @@ impl Comment {
     #[must_use]
     pub fn from_record(v: &Value) -> Option<Self> {
         Some(Comment {
+            id: v.get("id").and_then(Value::as_u64),
             author: v
                 .pointer("/user/login")
                 .and_then(Value::as_str)?
                 .to_string(),
             body: v.get("body").and_then(Value::as_str)?.to_string(),
+            operator: false,
         })
     }
 

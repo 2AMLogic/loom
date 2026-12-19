@@ -504,9 +504,8 @@ processors:
           # ratification_lane.post_failed span per failed post the lane counted.
           # loom.ratification.{decision,decision_reason} (#17492): one
           # ratification_lane.select span per open PR a ratification-lane
-          # selection decided — eligible | clear | complete | unreadable |
-          # refused, and what qualifies it (settled | marked | files | content
-          # | comments | builder_session); the repo, PR and head ride the
+          # selection decided. The decision and its optional reason include
+          # operator-request eligibility and reservations. The repo, PR and head ride the
           # generic loom.repo, loom.pr_number and loom.head_sha, so the store
           # can say which PRs the lane passed over at a head and why. Emitted
           # on a change and at a refresh, never one per PR per tick. Closed

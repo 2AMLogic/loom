@@ -417,6 +417,8 @@ fn a_partial_status_alone_or_with_a_deferral_stays_clear() {
         "**Status**: PARTIALLY RATIFIED — row 1 is ratified; rows 2–8 stay **proposed**.",
         &format!("**Status**: PARTIALLY RATIFIED. {DR_DEFERRAL}"),
         &format!("**Status**: PARTIALLY RATIFIED. {DR_DEFERRAL}."),
+        &format!("**Status**: PARTIALLY RATIFIED\n\n{DR_DEFERRAL}."),
+        &format!("**Status**: PARTIALLY RATIFIED\r\n  \t\r\n{DR_DEFERRAL}."),
         "**Status**: PARTIALLY RATIFIED. Not ratified by merging this PR.",
         "**Status**: PARTIALLY RATIFIED. Does not ratify on merge.",
         "Status: row 1 RATIFIED; rows 2–8 PROPOSED (see Status above).",
@@ -437,6 +439,7 @@ fn a_partial_status_keeps_the_clause_and_key_requirements() {
         "**Status**: PARTIALLY RATIFIED\n\nRatification of rows 2–8 takes both independent reviewer keys on the PR that carries it, before merge.",
         // A merge clause, hyphenated status.
         "**Status**: Partially-Ratified\n\nRatification happens on the operator's merge",
+        &format!("**Status**: PARTIALLY RATIFIED\n\n{DR_DEFERRAL}.\n\n{MERGE_DECLARATION}."),
         // A deferral does not clear an independent declaration.
         "**Status**: PARTIALLY RATIFIED. Ratification is a separate, operator-approved PR that flips this status line. Ratification happens on the operator's merge.",
     ] {

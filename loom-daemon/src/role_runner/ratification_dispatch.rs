@@ -534,20 +534,53 @@ pub fn dispatch(
     src: &dyn InstructionSource,
     runner: &mut dyn RoleInvocationRunner,
 ) -> Dispatched {
-    type KeyRun = (KeyOutcome, Option<String>, Option<AttemptFailure>);
-    let mut run_key = |key: Key, pin: &Pin| -> KeyRun {
-        match fetch_pinned(src, pin) {
+    let target = ReviewTarget {
+        repo: target_repo,
+        head: head_sha,
+        pr_ref,
+        src,
+    };
+    let mut result = Dispatched::default();
+    for (key, pin) in [(Key::Ee, ee), (Key::Market, market)] {
+        if let Some(pin) = pin {
+            let Ok(()) = target
+                .run_key(key, pin, runner, &mut result, || Ok::<_, std::convert::Infallible>(()));
+        }
+    }
+    result
+}
+
+/// Inputs shared by the independent key sessions. Admission runs after all
+/// instruction, rubric and visibility reads, immediately before invocation.
+pub(super) struct ReviewTarget<'a> {
+    pub repo: &'a str,
+    pub head: &'a str,
+    pub pr_ref: &'a str,
+    pub src: &'a dyn InstructionSource,
+}
+
+impl ReviewTarget<'_> {
+    pub fn run_key<E>(
+        &self,
+        key: Key,
+        pin: &Pin,
+        runner: &mut dyn RoleInvocationRunner,
+        result: &mut Dispatched,
+        admit: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        let (outcome, output, failure) = match fetch_pinned(self.src, pin) {
             Err(reason) => (KeyOutcome::FailedClosed(reason), None, Some(AttemptFailure::Pin)),
             Ok(text) => {
-                let rubric = check_rubric(key, &text, pin, target_repo, head_sha, src);
+                let rubric = check_rubric(key, &text, pin, self.repo, self.head, self.src);
                 if let Some(warning) = rubric.warning() {
-                    log::warn!("ratification_dispatch: {pr_ref} {}: {warning}", key.wire());
+                    log::warn!("ratification_dispatch: {} {}: {warning}", self.pr_ref, key.wire());
                 }
                 // Visibility decides the market constraint only, so it is
                 // read only when a market session actually runs (#14797).
                 let public_only =
-                    key == Key::Market && src.repo_is_private(target_repo) != Some(true);
-                let prompt = build_prompt(key, &text, pr_ref, public_only, &rubric.note());
+                    key == Key::Market && self.src.repo_is_private(self.repo) != Some(true);
+                let prompt = build_prompt(key, &text, self.pr_ref, public_only, &rubric.note());
+                admit()?;
                 let outcome = runner.invoke(role_name(key), &prompt);
                 // Read the evidence now: the next key reuses the same runner.
                 let raw = runner.last_output();
@@ -563,23 +596,17 @@ pub fn dispatch(
                 let output = raw.map(|out| strip_prompt_echo(&out, &prompt));
                 (result, output, failure)
             }
-        }
-    };
-    let (ee, ee_output, ee_failure) = ee.map_or((None, None, None), |pin| {
-        let (o, out, failure) = run_key(Key::Ee, pin);
-        (Some(o), out, failure)
-    });
-    let (market, market_output, market_failure) = market.map_or((None, None, None), |pin| {
-        let (o, out, failure) = run_key(Key::Market, pin);
-        (Some(o), out, failure)
-    });
-    Dispatched {
-        ee,
-        market,
-        ee_output,
-        market_output,
-        ee_failure,
-        market_failure,
+        };
+        let (o, raw, f) = match key {
+            Key::Ee => (&mut result.ee, &mut result.ee_output, &mut result.ee_failure),
+            Key::Market => {
+                (&mut result.market, &mut result.market_output, &mut result.market_failure)
+            }
+        };
+        *o = Some(outcome);
+        *raw = output;
+        *f = failure;
+        Ok(())
     }
 }
 

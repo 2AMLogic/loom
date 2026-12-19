@@ -47,8 +47,9 @@ merge or approval. `Partially Ratified` is that status too (#17492): an
 operator ruling can ratify part of a record and leave the rest proposed, and
 the record's own clause still decides whether its merge is the ratification
 act — a partial status by itself holds nothing. The wording is read across a
-Markdown soft wrap, so a clause holds however an editor wrapped it. It skips a
-match only when the entire passage explicitly denies ratification by this
+Markdown soft wrap. A blank line ends the paragraph, so a status heading
+without a final period and a deferral below it are separate passages. The
+detector skips a match only when the entire passage explicitly denies ratification by this
 merge or defers it to a separate PR, as in DR-015 (#15377). Mixed or ambiguous
 wording still holds, even when the denial and an affirmative declaration share a
 sentence. A period after a word such as `Inc.` can belong to an abbreviation.

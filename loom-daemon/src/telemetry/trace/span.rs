@@ -193,7 +193,7 @@ pub enum SpanName {
     /// What one ratification-lane pass's selection decided for one open PR
     /// (Issue #17492): an instant span, its own root, naming the repo, PR,
     /// head, the decision (`eligible` / `clear` / `complete` / `unreadable`
-    /// / `refused`) and what qualifies it.
+    /// / `reserved` / `refused`) and what qualifies it.
     #[serde(rename = "ratification_lane.select")]
     RatificationLaneSelect,
     /// One change to a repo's parked review lane (Issue #15971): an instant

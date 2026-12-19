@@ -376,6 +376,12 @@ pub struct LaneMemory {
     /// when: its `ratification_lane.select` span goes out on a change and at
     /// a refresh ([`Self::record_decision`]), not on every tick (#17492).
     decisions: HashMap<(String, u64, String), (String, DateTime<Utc>)>,
+    /// `(repo, pr, head)` -> the listing's `updated_at` the PR's comments were last
+    /// read under (#17493): a PR the predicate passed over is read for an
+    /// operator's request again once the listing shows a later one.
+    pub(super) thread_read_at: HashMap<(String, u64, String), String>,
+    /// Idempotent terminal records the forge has not acknowledged yet.
+    pub(super) request_receipts: HashMap<(String, u64, String), Vec<String>>,
 }
 
 /// How long a PR's unchanged selection decision goes unrecorded before its
@@ -444,9 +450,14 @@ impl LaneMemory {
         self.pr_backoff.retain(|(r, pr, head, _), until| {
             *until > now && (r != repo || current.is_none_or(|c| c.contains(&(*pr, head.clone()))))
         });
-        self.decisions.retain(|(r, pr, head), _| {
+        // A PR the forge no longer lists open is forgotten; its thread is
+        // read afresh if it is listed again.
+        let still_open = |(r, pr, head): &(String, u64, String)| {
             r != repo || current.is_none_or(|c| c.contains(&(*pr, head.clone())))
-        });
+        };
+        self.thread_read_at.retain(|slot, _| still_open(slot));
+        self.request_receipts.retain(|slot, _| still_open(slot));
+        self.decisions.retain(|slot, _| still_open(slot));
         self.settled.prune(repo, now, at_bases);
     }
 

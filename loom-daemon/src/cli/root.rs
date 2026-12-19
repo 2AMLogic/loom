@@ -849,9 +849,10 @@ pub enum Commands {
         action: ForgeAction,
     },
 
-    /// Read-only ratification-lane inspection (#14834): `ratification-lane
-    /// status <PR>` names the effective ee/market key markers for a PR's
-    /// current head and flags superseded duplicates.
+    /// Ratification-lane inspection and the operator's key request:
+    /// `ratification-lane status <PR>` names the effective ee/market key
+    /// markers for a PR's current head and flags superseded duplicates
+    /// (#14834); `request <PR>` asks the lane to run the keys there (#17493).
     RatificationLane {
         #[command(subcommand)]
         action: super::ratification_lane_cmd::Action,

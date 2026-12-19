@@ -351,6 +351,7 @@ fn ratification_select_span_attributes_survive_export_and_detail_stays_home() {
                 810,
                 Outcome::Eligible {
                     missing: vec![Key::Ee, Key::Market],
+                    lifted: vec![],
                 },
                 false,
             ),
@@ -375,6 +376,24 @@ fn ratification_select_span_attributes_survive_export_and_detail_stays_home() {
             },
             "refused",
             Some("builder_session"),
+        ),
+        (decision(817, Outcome::Reserved, false), "reserved", None),
+        (
+            decision(
+                818,
+                Outcome::Eligible {
+                    missing: vec![Key::Ee],
+                    lifted: vec![Key::Ee],
+                },
+                false,
+            ),
+            "eligible",
+            Some("operator_request"),
+        ),
+        (
+            decision(819, Outcome::Unreadable(Unread::Requests), false),
+            "unreadable",
+            Some("request_comments"),
         ),
     ];
     let records: Vec<_> = cases
