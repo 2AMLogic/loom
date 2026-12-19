@@ -3586,15 +3586,15 @@ deny	rm-scope	r{{}}m -rf {{REPO}}/zzz-probe		worktree	LOOM_WORKTREE_PATH={{WT}}	
 deny	rm-scope	r{{}}m -rf > `echo /tmp/log; :` {{REPO}}/zzz-probe		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16906	; inside backtick redirect operand hides rm target	
 deny	rm-scope	r{{}}m -rf > `echo /tmp/log && :` {{REPO}}/zzz-probe		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16906	&& separator variant inside backtick span	
 allow	rm-scope	r{{}}m -rf > `echo /tmp/log; :` zzz-probe		worktree	LOOM_WORKTREE_PATH={{WT}}		#16906	in-scope worktree target after the same span	
-deny	catastrophic	X=y\{{NL}}# aws s3 r{{}}b foo-bucket		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16909	continuation glues #-line into live command	
+deny	catastrophic	X=y\{{NL}}# aws s3 r{{}}b foo-bucket		worktree	LOOM_WORKTREE_PATH={{WT}}		#16909	continuation glues #-line into live command
 allow	catastrophic	X=y \{{NL}}# aws s3 r{{}}b foo-bucket		worktree	LOOM_WORKTREE_PATH={{WT}}		#16909	space before backslash: second line is a real comment	
 deny	catastrophic	X=y; aws s3 r{{}}b foo-bucket		worktree	LOOM_WORKTREE_PATH={{WT}}		#16909	control: live remove-bucket	
-deny	catastrophic	echo pre > /dev/null\{{NL}}# aws s3 r{{}}b foo-bucket		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16909	continuation glues redirect target; next line live	
-deny	catastrophic	echo ${x:-a \{{NL}}#x}; aws s3 r{{}}b foo-bucket		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16909	continuation inside open ${...}; # is literal	
-deny	catastrophic	(( 1 + \{{NL}}#x )); aws s3 r{{}}b foo-bucket		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16909	continuation inside open ((...))	
-allow	catastrophic	echo \"{{NL}}# docker system pr{{}}une		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16909	escaped quote opens no span; #-line is a real comment	
-deny	catastrophic	echo ${x:-a \{{NL}}#x}; aws s3 r{{}}b s3://prod-bucket --force		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16909	# line after backslash continuation inside ${...}	
-deny	catastrophic	echo a\'b' \{{NL}}#x'; docker system pr{{}}une		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16909	quoted span across continuation; #x is data, command live	
+deny	catastrophic	echo pre > /dev/null\{{NL}}# aws s3 r{{}}b foo-bucket		worktree	LOOM_WORKTREE_PATH={{WT}}		#16909	continuation glues redirect target; next line live
+deny	catastrophic	echo ${x:-a \{{NL}}#x}; aws s3 r{{}}b foo-bucket		worktree	LOOM_WORKTREE_PATH={{WT}}		#16909	continuation inside open ${...}; # is literal
+deny	catastrophic	(( 1 + \{{NL}}#x )); aws s3 r{{}}b foo-bucket		worktree	LOOM_WORKTREE_PATH={{WT}}		#16909	continuation inside open ((...))
+allow	catastrophic	echo \"{{NL}}# docker system pr{{}}une		worktree	LOOM_WORKTREE_PATH={{WT}}		#16909	escaped quote opens no span; #-line is a real comment
+deny	catastrophic	echo ${x:-a \{{NL}}#x}; aws s3 r{{}}b s3://prod-bucket --force		worktree	LOOM_WORKTREE_PATH={{WT}}		#16909	# line after backslash continuation inside ${...}
+deny	catastrophic	echo a\'b' \{{NL}}#x'; docker system pr{{}}une		worktree	LOOM_WORKTREE_PATH={{WT}}		#16909	quoted span across continuation; #x is data, command live
 deny	masking	cat <<EOF{{NL}}a "b{{NL}}EOF{{NL}}echo "x # y" ; cp /tmp/a {{REPO}}/b		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16910	quote in heredoc body must not flip comment quote state	
 deny	masking	cat <<'EOF'{{NL}}a "b{{NL}}EOF{{NL}}echo "x # y" ; cp /tmp/a {{REPO}}/b		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16910	quoted-delimiter variant	
 deny	masking	cat <<EOF{{NL}}a b{{NL}}EOF{{NL}}echo "x # y" ; cp /tmp/a {{REPO}}/b		worktree	LOOM_WORKTREE_PATH={{WT}}		#16910	control: balanced body	
@@ -3664,9 +3664,9 @@ deny	write-confinement	PWD=/tmp > "$PWD/../../evil.sh" true		worktree	LOOM_WORKT
 allow	write-confinement	( X=/tmp; cat > "$X/y.txt" )		worktree	LOOM_WORKTREE_PATH={{WT}}		#16923	in-scope subshell assignment resolves	
 allow	write-confinement	X=/tmp && cat > "$X/y.txt" &		worktree	LOOM_WORKTREE_PATH={{WT}}		#16923	assignment in same background list resolves	
 allow	write-confinement	X=/tmp > "$X/y.txt"		worktree	LOOM_WORKTREE_PATH={{WT}}		#16923	assignment-only command expands own redirection with new value	
-deny	catastrophic	echo "a\" \{{NL}}#x"; aws s3 r{{}}b foo-bucket		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16928	escaped dq before continuation; command after close is live	
-deny	catastrophic	echo $"a\" \{{NL}}#x"; aws s3 r{{}}b foo-bucket		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16928	$"..." variant	
-deny	catastrophic	echo $'a\' \{{NL}}#x'; aws s3 r{{}}b foo-bucket		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16928	ANSI-C $'...' escaped sq variant	
+deny	catastrophic	echo "a\" \{{NL}}#x"; aws s3 r{{}}b foo-bucket		worktree	LOOM_WORKTREE_PATH={{WT}}		#16928	escaped dq before continuation; command after close is live
+deny	catastrophic	echo $"a\" \{{NL}}#x"; aws s3 r{{}}b foo-bucket		worktree	LOOM_WORKTREE_PATH={{WT}}		#16928	$"..." variant
+deny	catastrophic	echo $'a\' \{{NL}}#x'; aws s3 r{{}}b foo-bucket		worktree	LOOM_WORKTREE_PATH={{WT}}		#16928	ANSI-C $'...' escaped sq variant
 deny	catastrophic	echo "a\{{NL}}#x"; aws s3 r{{}}b foo-bucket		worktree	LOOM_WORKTREE_PATH={{WT}}		#16928	control: continuation inside open dq span	
 deny	write-confinement	cd -P "{{REPO}}" && echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16940	cd -P operand is tracked	
 deny	write-confinement	cd -- "{{REPO}}" && echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16940	cd -- operand is tracked	
