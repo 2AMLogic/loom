@@ -848,19 +848,12 @@ pub(super) fn build_logs_request_indexed(
     Some(ExportLogsServiceRequest { resource_logs })
 }
 
-#[cfg(test)]
-pub(super) fn build_logs_request(
-    envelopes: &[TelemetryEnvelope],
-) -> Option<ExportLogsServiceRequest> {
-    build_logs_request_indexed(envelopes, &mut Vec::new())
-}
-
 // ============================================================================
 // Metrics — the two host-level record kinds
 // ============================================================================
 
 /// One measured field, ready to become a `Gauge` `NumberDataPoint` once
-/// grouped by (`host_id`, `name`) in [`build_metrics_request`].
+/// grouped by (`host_id`, `name`) in [`build_metrics_request_indexed`].
 struct MetricSample {
     name: &'static str,
     description: &'static str,
@@ -1340,11 +1333,7 @@ pub(super) fn build_metrics_request_indexed(
 }
 
 #[cfg(test)]
-pub(super) fn build_metrics_request(
-    envelopes: &[TelemetryEnvelope],
-) -> Option<ExportMetricsServiceRequest> {
-    build_metrics_request_indexed(envelopes, &mut Vec::new())
-}
+pub(super) use tests::{build_logs_request, build_metrics_request};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
