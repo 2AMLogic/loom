@@ -48,13 +48,19 @@ dropped — never per retry), `queue_overflow` (capacity eviction) and
 exactly one reason. `queue_overflow` is the one reason not written to the
 ledger per event (#16738). The journal header and each appended operation
 carry the cumulative overflow count. On migration the queue takes that count
-from the legacy ledger. Subsequent reads use the journal for overflow and
-the ledger for other reasons. Their sum is `host.export`'s
+from the legacy ledger. If the legacy ledger cannot be read, the journal
+records new evictions separately until the historical count can be recovered.
+After migration, the journal supplies the entire overflow count and the
+ledger supplies the other reasons. Their sum is `host.export`'s
 `dropped_total` and their joined map is `dropped_by_reason` (see
 [telemetry-schema.md](telemetry-schema.md) § `host.export`). Each flush with
 losses logs one WARNING naming the reasons and counts. A held batch (401/403,
 transient statuses) is never a loss; a kind OTLP deliberately does not send is
 routing, not loss.
+
+Writers sharing a journal serialize updates through its sibling `.lock`
+file. A durable offer syncs the journal file and any pending journal rename
+before it reports success.
 
 **Rolling back a daemon that writes ack records.** An older reader ignores
 acks and can evict a still-pending bulk record behind an already-sent role
