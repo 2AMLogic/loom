@@ -63,10 +63,8 @@ const READ_ON_WRITER: &[(&str, &str)] = &[
     // which would make every operator unverifiable and clear their
     // rejections). The walk's comments and timeline reads stay on readers.
     ("claim_reconciliation/verdict_send_back.rs", ASKER),
-    // #17493: `ratification-lane request` reads `/user` for the one account
-    // that can post an operator's key request — a human's. A fleet App's
-    // request is ignored by design, so the verb reads who would post before
-    // posting, on the credential the post itself carries.
+    // The request uses the posting credential's GraphQL viewer and
+    // viewerPermission, together with the open PR head on that repository.
     ("cli/ratification_lane_cmd.rs", ASKER),
     // Promotion's collaborator-permission endpoint depends on which
     // credential asks. Timeline and body-edit reads still use readers.

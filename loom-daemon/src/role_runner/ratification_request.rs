@@ -31,25 +31,14 @@
 //! operator writes it (`gh pr view <N> --json headRefOid`), in full and in
 //! lowercase hex. A request naming any other head is ignored.
 //!
-//! # Lifecycle (read off the trusted thread, never local state)
-//!
-//! - **Standing**: the request comment stands at the PR's current head and
-//!   no consumption record for a key it names follows it. Nothing is written.
-//! - **Consumed**: before the lane dispatches a requested key it posts a
-//!   record whose first line is `<!-- loom:ratification-key-request consumed
-//!   head=<sha> keys=<k,k> by=<login> -->` ([`consumed_body`]). The record is
-//!   posted **before** the sessions launch, because every host that manages a
-//!   repository runs the lane over it: a second host that reads the thread
-//!   after the record sees the request spent and dispatches nothing under
-//!   it. A key that then fails before its session launches has still spent
-//!   its one dispatch; a new request lifts it again.
-//! - **Expired**: unconsumed, and the PR's head is no longer the requested
-//!   head. The cap and the selection stay exactly as they were.
-//!
-//! [`read`] is the one reader; selection, the pre-dispatch re-check and the
-//! status report all ask it, so they cannot disagree.
+//! The complete, trusted comment listing is the journal. For each request
+//! comment and key, the first reservation in forge order wins. A claimant
+//! must observe its own winning reservation before launching. Only a release
+//! or consumption naming that reservation can change its state.
 
-use super::ratification_lane::Key;
+use super::ratification_attempts::{lock, LaneMemory};
+use super::ratification_lane::{CommentSink, Key, KeyPost, PrSource, WithheldClass};
+use std::sync::Mutex;
 
 /// The request marker's opening (`<!-- loom:ratification-key-request
 /// head=`): a trusted comment by an operator whose **first line** is
@@ -65,6 +54,8 @@ pub const CONSUMED_PREFIX: &str = "<!-- loom:ratification-key-request consumed "
 /// One request or consumption record in the thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Marked {
+    /// ID of the original request (absent from legacy receipts).
+    pub request_id: Option<u64>,
     /// The comment's index among the comments read, oldest first.
     pub at: usize,
     /// The keys it names, in dispatch order (EE, then market). For a
@@ -84,10 +75,239 @@ pub struct Reading {
     pub standing: Vec<Marked>,
     /// Consumption records at the head, oldest first.
     pub consumed: Vec<Marked>,
+    /// Active reservations, including a launch whose outcome is unknown.
+    pub reserved: Vec<Reservation>,
     /// Requests naming another head: the head each names. Dispatch nothing.
     pub stale: Vec<(Marked, String)>,
     /// Well-formed request markers whose author is not an operator. Prose.
     pub untrusted: Vec<Marked>,
+}
+
+/// Identifies one attempt to exercise one key of a particular request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reservation {
+    pub request_id: u64,
+    pub key: Key,
+    claim: uuid::Uuid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Event {
+    Reserved,
+    Released,
+    Consumed,
+}
+
+impl Event {
+    fn wire(self) -> &'static str {
+        match self {
+            Self::Reserved => "reserved",
+            Self::Released => "released",
+            Self::Consumed => "consumed",
+        }
+    }
+}
+
+impl Reservation {
+    pub(super) fn new(request_id: u64, key: Key) -> Self {
+        Self {
+            request_id,
+            key,
+            claim: uuid::Uuid::new_v4(),
+        }
+    }
+
+    pub(super) fn record(&self, event: Event, head: &str) -> String {
+        let state = event.wire();
+        format!(
+            "<!-- loom:ratification-key-request {state} head={head} request={} key={} claim={} -->\n\
+             [Operator request](#issuecomment-{}) · {} at {head} · {state}.",
+            self.request_id, self.key.wire(), self.claim, self.request_id, self.key.wire()
+        )
+    }
+
+    fn parse(body: &str, head: &str) -> Option<(Event, Self)> {
+        let mut fields = body
+            .lines()
+            .next()?
+            .trim()
+            .strip_prefix("<!-- loom:ratification-key-request ")?
+            .strip_suffix(" -->")?
+            .split(' ');
+        let event = match fields.next()? {
+            "reserved" => Event::Reserved,
+            "released" => Event::Released,
+            "consumed" => Event::Consumed,
+            _ => return None,
+        };
+        if !fields
+            .next()?
+            .strip_prefix("head=")?
+            .eq_ignore_ascii_case(head)
+        {
+            return None;
+        }
+        let request_id = fields.next()?.strip_prefix("request=")?.parse().ok()?;
+        let key = key_named(fields.next()?.strip_prefix("key=")?)?;
+        let claim = fields.next()?.strip_prefix("claim=")?.parse().ok()?;
+        (request_id != 0 && fields.next().is_none()).then_some((
+            event,
+            Self {
+                request_id,
+                key,
+                claim,
+            },
+        ))
+    }
+}
+
+impl Reading {
+    fn reserved_key(&self, id: u64, key: Key) -> bool {
+        self.reserved
+            .iter()
+            .any(|r| r.request_id == id && r.key == key)
+    }
+
+    pub(super) fn available(&self, key: Key) -> Option<u64> {
+        self.standing.iter().find_map(|s| {
+            let id = s.request_id?;
+            (s.keys.contains(&key) && !self.reserved_key(id, key)).then_some(id)
+        })
+    }
+
+    fn apply(&mut self, at: usize, event: Event, reservation: Reservation) {
+        let id = Some(reservation.request_id);
+        let key = reservation.key;
+        let Some(request) = self
+            .standing
+            .iter_mut()
+            .find(|s| s.request_id == id && s.keys.contains(&key))
+        else {
+            return;
+        };
+        if event == Event::Reserved {
+            if !self.reserved_key(reservation.request_id, key) {
+                self.reserved.push(reservation);
+            }
+            return;
+        }
+        // A losing claim is never queued. Its release cannot free a winner,
+        // nor can a duplicate completion spend a later operator's request.
+        let Some(index) = self.reserved.iter().position(|r| r == &reservation) else {
+            return;
+        };
+        self.reserved.remove(index);
+        if event == Event::Consumed {
+            request.keys.retain(|k| *k != key);
+            self.consumed.push(Marked {
+                at,
+                request_id: id,
+                keys: vec![key],
+                by: None,
+            });
+        }
+    }
+}
+
+/// Retrying a terminal record must never retry the launch. A failed write
+/// is kept until the forge acknowledges it or the PR leaves this head.
+pub(super) struct Journal<'a> {
+    pub repo: &'a str,
+    pub sink: &'a dyn CommentSink,
+    pub memory: &'a Mutex<LaneMemory>,
+}
+
+impl Journal<'_> {
+    fn finish(&self, pr: u64, head: &str, body: String) {
+        if let Err(why) = self.sink.post(pr, &body) {
+            log::warn!(
+                "ratification_lane: {}#{pr}: request receipt will be retried: {why}",
+                self.repo
+            );
+            lock(self.memory)
+                .request_receipts
+                .entry((self.repo.to_owned(), pr, head.to_owned()))
+                .or_default()
+                .push(body);
+        }
+    }
+
+    pub fn retry(&self, listed: &std::collections::HashSet<(u64, String)>) {
+        let pending: Vec<_> = {
+            let mut memory = lock(self.memory);
+            memory
+                .request_receipts
+                .extract_if(|(repo, pr, head), _| {
+                    repo == self.repo && listed.contains(&(*pr, head.clone()))
+                })
+                .collect()
+        };
+        for ((_, pr, head), bodies) in pending {
+            for body in bodies {
+                self.finish(pr, &head, body);
+            }
+        }
+    }
+}
+
+impl Reservation {
+    /// Observe the winner on the complete, forge-ordered thread. Seeing an
+    /// older snapshot (even one with no competitor) never grants admission:
+    /// our exact nonce must be the active claim for the operator's comment.
+    pub(super) fn acquire(
+        &self,
+        pr: u64,
+        head: &str,
+        block: &str,
+        prs: &dyn PrSource,
+        journal: &Journal<'_>,
+    ) -> Result<(), KeyPost> {
+        use super::ratification_lane::keys_marked;
+        let failed = |why: String| KeyPost::Withheld(WithheldClass::PostFailed, why);
+        let check_head = || match prs.live_head(pr) {
+            Ok(live) if live.eq_ignore_ascii_case(head) => Ok(()),
+            Ok(live) => {
+                Err(KeyPost::Superseded(format!("request names {head}, live head is {live}")))
+            }
+            Err(why) => Err(failed(format!("live head unreadable: {why}"))),
+        };
+        if lock(journal.memory).request_receipts.contains_key(&(
+            journal.repo.to_owned(),
+            pr,
+            head.to_owned(),
+        )) {
+            return Err(failed("waiting for a prior request receipt to reach the forge".into()));
+        }
+        check_head()?;
+        let admission = (|| {
+            journal
+                .sink
+                .post(pr, &self.record(Event::Reserved, head))
+                .map_err(failed)?;
+            let comments = prs.trusted_comments(pr).map_err(failed)?;
+            if !on_thread(&comments, head).reserved.contains(self) {
+                return Err(KeyPost::Superseded(
+                    "this reservation did not win the requested key".into(),
+                ));
+            }
+            if keys_marked(&comments, head, block).contains(&self.key) {
+                return Err(KeyPost::Superseded(
+                    "the requested key already has a current-head marker".into(),
+                ));
+            }
+            check_head()
+        })();
+        if admission.is_err() {
+            // Even a POST with a lost response may have landed. A release
+            // names only this nonce; it cannot release another host's claim.
+            self.finish(pr, head, Event::Released, journal);
+        }
+        admission
+    }
+
+    pub(super) fn finish(&self, pr: u64, head: &str, event: Event, journal: &Journal<'_>) {
+        journal.finish(pr, head, self.record(event, head));
+    }
 }
 
 /// A full head as a request names it: 40 lowercase hex characters. The
@@ -191,36 +411,10 @@ pub fn keys_wire(keys: &[Key]) -> String {
     keys.iter().map(|k| k.wire()).collect::<Vec<_>>().join(",")
 }
 
-/// The login a record cites: a forge login is one token, and a login that
-/// is not (`unknown`) can never break the record's marker line.
-#[must_use]
-pub fn cite(login: &str) -> &str {
-    let login = login.trim();
-    if login.is_empty() || login.chars().any(char::is_whitespace) {
-        "unknown"
-    } else {
-        login
-    }
-}
-
-/// The consumption record's body: the marker first (the head in full), then
-/// what happened.
-#[must_use]
-pub fn consumed_body(head: &str, keys: &[Key], by: &str) -> String {
-    let short: String = head.chars().take(12).collect();
-    let names: Vec<&str> = keys.iter().map(|k| k.wire()).collect();
-    format!(
-        "{CONSUMED_PREFIX}head={head} keys={} by={} -->\n\
-         **Operator key request honoured**\n\n\
-         @{by}'s request to run the {} key{} at `{short}` is consumed (#17493). This record \
-         spends it, so no other host dispatches under the same request. The reviews are still \
-         the lane's own: run by its sessions and posted by the daemon.\n\n\
-         ---\n*Automated by loom-daemon*",
-        keys_wire(keys),
-        cite(by),
-        names.join(" and "),
-        if names.len() == 1 { "" } else { "s" },
-    )
+/// Fixture for a receipt from a version predating per-request reservations.
+#[cfg(test)]
+pub(crate) fn consumed_body(head: &str, keys: &[Key], by: &str) -> String {
+    format!("{CONSUMED_PREFIX}head={head} keys={} by={by} -->", keys_wire(keys))
 }
 
 /// Read the requests off a PR's **trusted** thread: `comments` oldest first,
@@ -230,19 +424,27 @@ pub fn consumed_body(head: &str, keys: &[Key], by: &str) -> String {
 /// - A request counts only when an operator wrote it: anyone else's marker —
 ///   an outsider's, or a trusted App's — is prose ([`Reading::untrusted`]).
 /// - A request naming another head is ignored ([`Reading::stale`]).
-/// - A consumption record for a key at the head spends the oldest standing
-///   request that names the key, whatever wrote it: the lane posts the
-///   record as the fleet identity, which is no operator.
+/// - A reservation holds a key on the specific request it cites. Releasing or
+///   consuming it requires the winning nonce. Historical receipts without an
+///   ID spend the oldest matching request, as they did when issued.
 /// - A key is **lifted** ([`Reading::lifted`]) while some standing request
 ///   names it. The oldest request is spent first, so a later request by the
 ///   same operator at the same head lifts the key again once the first is
 ///   consumed.
 #[must_use]
-pub fn read<'a>(comments: impl IntoIterator<Item = (bool, &'a str)>, head: &str) -> Reading {
+pub fn read<'a>(
+    comments: impl IntoIterator<Item = (Option<u64>, bool, &'a str)>,
+    head: &str,
+) -> Reading {
     let mut reading = Reading::default();
-    for (at, (operator, body)) in comments.into_iter().enumerate() {
+    for (at, (request_id, operator, body)) in comments.into_iter().enumerate() {
         if let Some((named, keys)) = parse(body) {
-            let marked = Marked { at, keys, by: None };
+            let marked = Marked {
+                at,
+                request_id,
+                keys,
+                by: None,
+            };
             if !operator {
                 reading.untrusted.push(marked);
             } else if named.eq_ignore_ascii_case(head) {
@@ -252,6 +454,11 @@ pub fn read<'a>(comments: impl IntoIterator<Item = (bool, &'a str)>, head: &str)
             }
             continue;
         }
+        if let Some((event, reservation)) = Reservation::parse(body, head) {
+            reading.apply(at, event, reservation);
+            continue;
+        }
+        // Older versions wrote a receipt without either a request or a claim ID.
         let Some((named, keys, by)) = parse_consumed(body) else {
             continue;
         };
@@ -264,15 +471,18 @@ pub fn read<'a>(comments: impl IntoIterator<Item = (bool, &'a str)>, head: &str)
             }
         }
         reading.standing.retain(|s| !s.keys.is_empty());
-        reading.consumed.push(Marked { at, keys, by });
+        reading.consumed.push(Marked {
+            at,
+            request_id: None,
+            keys,
+            by,
+        });
     }
-    reading.lifted = in_dispatch_order(
-        reading
-            .standing
-            .iter()
-            .flat_map(|s| s.keys.iter().copied())
-            .collect(),
-    );
+    reading.standing.retain(|s| !s.keys.is_empty());
+    reading.lifted = [Key::Ee, Key::Market]
+        .into_iter()
+        .filter(|key| reading.available(*key).is_some())
+        .collect();
     reading
 }
 
@@ -283,7 +493,14 @@ pub fn lifted_keys(
     comments: &[crate::champion_hold::ratification::Comment],
     head_sha: &str,
 ) -> Vec<Key> {
-    read(comments.iter().map(|c| (c.operator, c.body.as_str())), head_sha).lifted
+    on_thread(comments, head_sha).lifted
+}
+
+pub(super) fn on_thread(
+    comments: &[crate::champion_hold::ratification::Comment],
+    head_sha: &str,
+) -> Reading {
+    read(comments.iter().map(|c| (c.id, c.operator, c.body.as_str())), head_sha)
 }
 
 #[cfg(test)]
@@ -300,7 +517,7 @@ mod tests {
     }
 
     fn thread(comments: &[Comment], head: &str) -> Reading {
-        read(comments.iter().map(|c| (c.operator, c.body.as_str())), head)
+        on_thread(comments, head)
     }
 
     #[test]
@@ -381,21 +598,12 @@ mod tests {
                 )[..]
             )
         );
-        assert!(body.contains(
-            "@alice's request to run the ee and market keys at \
-                               `0123456789ab` is consumed (#17493)"
-        ));
         assert_eq!(
             parse_consumed(&body),
             Some((HEAD.to_owned(), vec![Key::Ee, Key::Market], Some("alice".to_owned())))
         );
         let one = consumed_body(HEAD, &[Key::Market], "bob");
-        assert!(one.contains("@bob's request to run the market key at"));
         assert_eq!(parse_consumed(&one).unwrap().1, vec![Key::Market]);
-        // A login that is not one token cannot break the marker line.
-        assert!(consumed_body(HEAD, &[Key::Ee], "a b").starts_with(&format!(
-            "<!-- loom:ratification-key-request consumed head={HEAD} keys=ee by=unknown -->"
-        )));
         for drifted in [
             format!("<-- loom:ratification-key-request consumed head={HEAD} keys=ee by=x -->"),
             format!("<!-- loom:ratification-key-request consumed head={HEAD} keys= by=x -->"),
@@ -422,7 +630,7 @@ mod tests {
 
     #[test]
     fn an_operator_request_at_the_current_head_lifts_its_keys() {
-        let comments = vec![Comment::by_operator("alice", &marker(HEAD))];
+        let comments = vec![Comment::by_operator(1, "alice", &marker(HEAD))];
         let reading = thread(&comments, HEAD);
         assert_eq!(reading.lifted, vec![Key::Ee, Key::Market]);
         assert_eq!(reading.standing.len(), 1);
@@ -430,6 +638,7 @@ mod tests {
         assert_eq!(
             reading.standing[0],
             Marked {
+                request_id: Some(1),
                 at: 0,
                 keys: vec![Key::Ee, Key::Market],
                 by: None
@@ -452,7 +661,7 @@ mod tests {
 
     #[test]
     fn a_request_for_another_head_lifts_nothing() {
-        let comments = vec![Comment::by_operator("alice", &marker(OTHER))];
+        let comments = vec![Comment::by_operator(1, "alice", &marker(OTHER))];
         let reading = thread(&comments, HEAD);
         assert!(reading.lifted.is_empty() && reading.standing.is_empty());
         assert_eq!(reading.stale.len(), 1);
@@ -466,7 +675,7 @@ mod tests {
         let record = consumed_body(HEAD, &[Key::Market], "alice");
         let comments = vec![
             Comment::new("bob", "an unrelated trusted comment"),
-            Comment::by_operator("alice", &marker(HEAD)),
+            Comment::by_operator(1, "alice", &marker(HEAD)),
             Comment::new("loom[bot]", &record),
         ];
         let reading = thread(&comments, HEAD);
@@ -477,9 +686,9 @@ mod tests {
 
         // A second request after the record stands whole again.
         let comments = vec![
-            Comment::by_operator("alice", &marker(HEAD)),
+            Comment::by_operator(1, "alice", &marker(HEAD)),
             Comment::new("loom[bot]", &record),
-            Comment::by_operator("alice", &marker(HEAD)),
+            Comment::by_operator(1, "alice", &marker(HEAD)),
         ];
         assert_eq!(
             thread(&comments, HEAD).lifted,
@@ -490,7 +699,7 @@ mod tests {
         // Both keys spent: nothing stands.
         let both = consumed_body(HEAD, &[Key::Ee, Key::Market], "alice");
         let comments = vec![
-            Comment::by_operator("alice", &marker(HEAD)),
+            Comment::by_operator(1, "alice", &marker(HEAD)),
             Comment::new("loom[bot]", &both),
         ];
         let reading = thread(&comments, HEAD);
@@ -501,7 +710,7 @@ mod tests {
     #[test]
     fn a_record_for_another_head_spends_nothing() {
         let comments = vec![
-            Comment::by_operator("alice", &marker(HEAD)),
+            Comment::by_operator(1, "alice", &marker(HEAD)),
             Comment::new("loom[bot]", &consumed_body(OTHER, &[Key::Ee, Key::Market], "alice")),
         ];
         assert_eq!(thread(&comments, HEAD).lifted, vec![Key::Ee, Key::Market]);
@@ -510,6 +719,7 @@ mod tests {
     #[test]
     fn lifted_keys_is_the_lane_shortcut_for_the_reading() {
         let comments = vec![Comment::by_operator(
+            1,
             "alice",
             &format!("<!-- loom:ratification-key-request head={HEAD} key=market -->"),
         )];

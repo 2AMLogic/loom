@@ -927,31 +927,21 @@ fn a_request_on_a_settled_pr_is_seen_on_the_next_tick_and_spent() {
     forge
         .comments
         .borrow_mut()
-        .insert(1, Ok(vec![Comment::by_operator("alice", &request)]));
+        .insert(1, Ok(vec![Comment::by_operator(1, "alice", &request)]));
     forge.touch(1, &forge.touch_at(1));
     let pass = bench.pass(&forge, &mut r, mins(5));
-    // The thread for selection, right before the dispatch, and right before
-    // each marker is posted (#16859); never the file list.
-    assert_eq!(forge.take_reads(), (vec![], vec![1, 1, 1, 1]), "the thread, not the files");
+    // Selection and the pre-dispatch check, plus a reservation election and
+    // a marker check per key. The settled file list is reused.
+    assert_eq!(forge.take_reads(), (vec![], vec![1; 6]));
     assert_eq!(r.calls, ["ratification-ee", "ratification-market"]);
-    let bodies: Vec<String> = forge.comments.borrow()[&1]
-        .as_ref()
-        .unwrap()
-        .iter()
-        .map(|c| c.body.clone())
-        .collect();
-    assert_eq!(bodies.len(), 4, "the request, the record, then the two markers");
-    assert!(
-        bodies[1].starts_with(&format!(
-            "<!-- loom:ratification-key-request consumed head={HEAD} keys=ee,market by=alice -->"
-        )),
-        "{}",
-        bodies[1]
-    );
-    assert!(
-        bodies[2].starts_with("<!-- RATIFY-KEY: ee")
-            && bodies[3].starts_with("<!-- RATIFY-KEY: market")
-    );
+    let rows = forge.comments.borrow();
+    let comments = rows[&1].as_ref().unwrap();
+    let reading = crate::role_runner::ratification_request::on_thread(comments, HEAD);
+    assert_eq!(reading.consumed.len(), 2);
+    assert!(reading.standing.is_empty() && reading.reserved.is_empty());
+    assert!(comments[5].body.starts_with("<!-- RATIFY-KEY: ee"));
+    assert!(comments[6].body.starts_with("<!-- RATIFY-KEY: market"));
+    drop(rows);
     assert_eq!(pass.results.len(), 1);
 
     // Both keys are marked at the head: the PR is complete, and one touch

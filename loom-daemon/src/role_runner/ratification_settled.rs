@@ -340,6 +340,10 @@ impl<'a> Remembered<'a> {
 }
 
 impl PrSource for Remembered<'_> {
+    fn live_head(&self, pr: u64) -> Result<String, String> {
+        self.inner.live_head(pr)
+    }
+
     fn open_prs(&self) -> Vec<OpenPr> {
         let prs = self.inner.open_prs();
         self.listed.borrow_mut().extend(prs.iter().map(|p| {
@@ -400,14 +404,6 @@ impl PrSource for Remembered<'_> {
         self.read.borrow_mut().insert(pr);
         // An `Err` returns here with nothing kept.
         let comments = self.inner.trusted_comments(pr)?;
-        // The thread was read under this pass's listing (#17493): it is read
-        // for a request again once the listing's `updated_at` moves past it.
-        let updated = self.updated_at(pr);
-        if let Some(updated) = updated {
-            lock(self.memory)
-                .thread_read_at
-                .insert((self.repo.to_string(), pr), updated);
-        }
         let Some((head, base)) = self.listed_at(pr) else {
             return Ok(comments);
         };
@@ -417,9 +413,23 @@ impl PrSource for Remembered<'_> {
         // The same `block=` identity selection uses, so a PR is settled
         // as complete only when selection would also find it complete.
         let block_id = format!("{}#{}", self.inner.nwo().unwrap_or(""), pr);
+        let missing = missing_keys(&comments, &head, &block_id);
+        let requests = super::ratification_request::on_thread(&comments, &head);
+        let pending = requests
+            .standing
+            .iter()
+            .any(|request| request.keys.iter().any(|key| missing.contains(key)));
+        let memo_key = (self.repo.to_string(), pr, head.clone());
+        if pending {
+            // Backoff, failed claims and pre-launch refusals can end without
+            // changing the listing timestamp. Revisit until every key settles.
+            lock(self.memory).thread_read_at.remove(&memo_key);
+        } else if let Some(updated) = self.updated_at(pr) {
+            lock(self.memory).thread_read_at.insert(memo_key, updated);
+        }
         // With no base there is nothing to mark complete: the PR is read
         // again next tick.
-        if !built_here && missing_keys(&comments, &head, &block_id).is_empty() {
+        if !built_here && missing.is_empty() {
             let at = PrAt {
                 repo: self.repo,
                 pr,
@@ -446,9 +456,12 @@ impl PrSource for Remembered<'_> {
         let Some(updated) = self.updated_at(pr) else {
             return true;
         };
+        let Some((head, _)) = self.listed_at(pr) else {
+            return true;
+        };
         let read_at = lock(self.memory)
             .thread_read_at
-            .get(&(self.repo.to_string(), pr))
+            .get(&(self.repo.to_string(), pr, head))
             .cloned();
         read_at.as_deref() != Some(updated.as_str())
     }

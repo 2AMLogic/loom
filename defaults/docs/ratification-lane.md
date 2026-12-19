@@ -68,13 +68,12 @@ them. Selection also honors `champion.ratificationPaths` / `ratificationPhrases`
 3. Only the keys still missing a current-head marker, and neither capped nor
    backed off ([Attempt bound](#attempt-bound-15315)), are dispatched (#14797)
    — a key a standing operator request names is not held by the cap
-   ([Operator request](#operator-request-17493)), and its consumption record
-   is posted before its session launches;
-   `ratification-ee` and `ratification-market`, in that order when both are
-   missing. Right before they are, the PR's trusted comments are read once
-   more: a key marked at the head since selection's read is dropped and
-   recorded `superseded`, with no session, and a re-read that fails or is
-   shed withholds the whole dispatch for that PR as `post_failed`
+   ([Operator request](#operator-request-17493)). The lane reserves each
+   requested key separately, checks the live head and runs
+   `ratification-ee` before `ratification-market` when both are missing.
+   Before dispatch, the lane reads the trusted thread again. A key marked
+   since selection counts as `superseded` and runs no session. A failed or
+   shed re-read withholds the whole dispatch for that PR as `post_failed`
    ([below](#duplicate-mints-16859)). Each prompt is, in order: the pinned
    instructions, the PR reference, **Loom's note on where the session runs**
    (#16371: it starts
@@ -119,9 +118,9 @@ per `(repo, PR, head, base)`:
 
 | Kept | Read on a later tick |
 |---|---|
-| **Clear**: no changed file declares ratification-by-merge | the comment history alone, once whenever the listing's `updated_at` says the thread moved since its last read (#17493: an operator's request can select even a Clear PR); nothing between moves |
+| **Clear**: no changed file declares ratification-by-merge | the comment history while a requested key is missing, or when the listing's `updated_at` changes (#17493) |
 | **Hold**, a key still missing | the comment history only; the scanned files are kept |
-| **Complete**: Hold, and both keys marked at this head | the same thread-moved read as Clear, and nothing between moves |
+| **Complete**: Hold, and both keys marked at this head | the comment history when the listing's `updated_at` changes |
 
 A PR is read from the forge again when it has a new head, when it is
 retargeted to another base (`pulls/{n}/files` is `base..head`, so a PR moved
@@ -406,10 +405,10 @@ instrument, on the shape of the Doctor
   line is not a request. The rest of the comment is the operator's note.
 
   `loom-daemon ratification-lane request <PR> [--key ee|market] [--repo
-  owner/name]` composes and posts it from the account the invoking `gh` is
-  authenticated as, reading the head itself; it refuses to post as a bot,
-  since the lane would ignore that. `--dry-run` prints the comment and posts
-  nothing.
+  owner/name]` checks the repository write scope, then reads the posting
+  account, its repository permission and the open PR's head together on
+  GitHub. The command requires a human writer. `--dry-run` prints the
+  request without posting it.
 - **What it does.** A request at the PR's **current** head selects the PR
   for the keys it names that are still missing a marker there — ahead of the
   predicate, so a PR no file of which declares ratification-by-merge is
@@ -418,24 +417,24 @@ instrument, on the shape of the Doctor
   is still refused, and the review is still the lane's own, run by its
   sessions and posted by the daemon. A request for a head the PR has left
   dispatches nothing, and so does one for a key already marked at the head.
-- **Once per key.** Before the requested keys' sessions launch the lane
-  posts a record whose first line is `<!-- loom:ratification-key-request
-  consumed head=<sha> keys=<k,k> by=<login> -->`. The record is posted
-  **before** the launch, not after: every host that manages a repository
-  runs the lane over it, and a host that reads the record dispatches nothing
-  under the spent request — the pre-dispatch re-read (#16859) reads it with
-  the markers, so a request another host consumed since selection's read
-  lifts nothing on this one: a capped key is held back again, and a PR the
-  request alone selected is left to the host that spent it. The next tick
-  reads the request as spent, and the cap holds as before. A key that fails
-  before its session launches
-  has still spent its dispatch: post a new request. A record the forge will
-  not take withholds the dispatch as a counted `post_failed`, so no session
-  runs without its record and the request stands for the next tick.
+- **Once per key.** After preparing a key's instructions, the lane checks
+  the live head and posts a reservation naming the request comment ID, head,
+  key and a unique claim ID. The first reservation for that request and key
+  in the complete trusted thread wins. Each host must see its own winning
+  reservation and verify the live head again immediately before launching.
+  A losing reservation never becomes the winner when the first host releases.
+- **Completion and retry.** The winner posts a `consumed` receipt after a
+  launch, including when the review produces no verdict. A confirmed
+  pre-launch refusal releases that reservation. Each receipt names the
+  original request and the exact claim. A missing key stays eligible across
+  backoff and failed reads even if the PR's update timestamp stays the same.
+  The daemon retries failed terminal writes without starting another session.
+  If the host stops before recording the outcome, the key stays reserved.
+  The operator can inspect the session and issue a fresh request if needed.
 
-`ratification-lane status` prints the requests on the thread
-([below](#reading-the-markers-ratification-lane-status)): each one pending,
-consumed, or ignored and why, read by the same rule the lane applies.
+`ratification-lane status` links each request and reports its keys as
+pending, reserved, consumed or already satisfied. It also explains why a
+request was ignored.
 
 ### Unreadable comment lists
 
@@ -883,7 +882,8 @@ and then, once the lane has dispatched under it, the record in its place:
 
 ```
 Operator key requests (#17493):
-  consumed https://github.com/example-org/part-repo/pull/98#issuecomment-3190043210 — ee,market (requested by @alice)
+  consumed https://github.com/example-org/part-repo/pull/98#issuecomment-3190043210 — ee (requested by @alice)
+  consumed https://github.com/example-org/part-repo/pull/98#issuecomment-3190043300 — market (requested by @alice)
 ```
 
 A request naming another head, or one whose author is not an operator, is

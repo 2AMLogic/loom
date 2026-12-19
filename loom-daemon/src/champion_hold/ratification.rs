@@ -402,6 +402,8 @@ pub fn unreadable_candidates(files: &[ChangedFile], cfg: &Config) -> Vec<String>
 /// A PR comment, as the hold reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Comment {
+    /// Forge-assigned issue comment ID, when present.
+    pub id: Option<u64>,
     /// The author's login (an App is `x[bot]`).
     pub author: String,
     pub body: String,
@@ -417,6 +419,7 @@ impl Comment {
     #[must_use]
     pub fn new(author: &str, body: &str) -> Self {
         Comment {
+            id: None,
             author: author.into(),
             body: body.into(),
             operator: false,
@@ -425,8 +428,9 @@ impl Comment {
 
     /// A comment whose author the trust policy judged an operator.
     #[must_use]
-    pub fn by_operator(author: &str, body: &str) -> Self {
+    pub fn by_operator(id: u64, author: &str, body: &str) -> Self {
         Comment {
+            id: Some(id),
             operator: true,
             ..Comment::new(author, body)
         }
@@ -436,6 +440,7 @@ impl Comment {
     #[must_use]
     pub fn from_record(v: &Value) -> Option<Self> {
         Some(Comment {
+            id: v.get("id").and_then(Value::as_u64),
             author: v
                 .pointer("/user/login")
                 .and_then(Value::as_str)?

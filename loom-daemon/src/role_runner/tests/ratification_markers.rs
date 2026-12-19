@@ -5421,10 +5421,11 @@ mod request {
     use crate::role_runner::ratification_lane::{
         run_lane_stats_with, LanePass, LaneState, Selection, WithheldClass,
     };
-    use crate::role_runner::ratification_request::CONSUMED_PREFIX;
+    use crate::role_runner::ratification_request::on_thread;
     use chrono::{DateTime, TimeDelta, Utc};
 
     const REPO: &str = "o/r";
+    const RESERVATION: &str = "<!-- loom:ratification-key-request reserved ";
     const RECORD: &str = "<!-- loom:ratification-key-request consumed ";
 
     fn t0() -> DateTime<Utc> {
@@ -5440,6 +5441,7 @@ mod request {
     fn operator_request(head: &str, key: Option<&str>) -> Comment {
         let key = key.map(|k| format!(" key={k}")).unwrap_or_default();
         Comment::by_operator(
+            1,
             "alice",
             &format!("<!-- loom:ratification-key-request head={head}{key} -->"),
         )
@@ -5469,6 +5471,8 @@ mod request {
         comments: RefCell<Vec<Comment>>,
         swap_at: RefCell<Option<(usize, Vec<Comment>)>>,
         reads: std::cell::Cell<usize>,
+        fail_read: std::cell::Cell<Option<usize>>,
+        heads: RefCell<std::collections::VecDeque<Result<String, String>>>,
     }
 
     impl Thread {
@@ -5479,6 +5483,8 @@ mod request {
                 comments: RefCell::new(comments),
                 swap_at: RefCell::new(None),
                 reads: std::cell::Cell::new(0),
+                fail_read: Default::default(),
+                heads: Default::default(),
             }
         }
         /// A PR the hold would hold.
@@ -5513,8 +5519,14 @@ mod request {
                 author: "alice".into(),
                 head_sha: HEAD.into(),
                 base_ref: Some("main".into()),
-                updated_at: None,
+                updated_at: Some("2026-12-18T10:00:00Z".into()),
             }]
+        }
+        fn live_head(&self, _pr: u64) -> Result<String, String> {
+            self.heads
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or_else(|| Ok(HEAD.into()))
         }
         fn files(
             &self,
@@ -5526,6 +5538,9 @@ mod request {
         fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
             let read = self.reads.get() + 1;
             self.reads.set(read);
+            if self.fail_read.get() == Some(read) {
+                return Err("thread unavailable".into());
+            }
             if let Some((_, swap)) = self
                 .swap_at
                 .borrow_mut()
@@ -5551,12 +5566,12 @@ mod request {
         }
     }
 
-    /// A sink the forge refuses every consumption record to.
+    /// A sink unavailable for reservation and release writes.
     struct Refuses<'a>(&'a Thread);
 
     impl CommentSink for Refuses<'_> {
         fn post(&self, pr: u64, body: &str) -> Result<(), String> {
-            if body.starts_with(CONSUMED_PREFIX) {
+            if body.starts_with("<!-- loom:ratification-key-request ") {
                 Err("HTTP 502".into())
             } else {
                 self.0.post(pr, body)
@@ -5734,7 +5749,7 @@ mod request {
     }
 
     #[test]
-    fn a_request_on_a_passed_over_pr_dispatches_records_itself_first_and_is_spent() {
+    fn an_unmarked_requested_dispatch_consumes_each_key_once() {
         let bench = Bench::new();
         let thread = Thread::passed_over(vec![operator_request(HEAD, None)]);
         let mut r = Sessions::silent();
@@ -5742,20 +5757,25 @@ mod request {
         let pass = bench.pass(&thread, &thread, &mut r, 0);
         assert_eq!(r.calls, ["ratification-ee", "ratification-market"]);
         assert_eq!((pass.results.len(), pass.capped), (1, 0));
-        // The record is on the PR before anything else, and names both keys.
-        let first = thread.first_lines()[1].clone();
-        assert!(
-            first.starts_with(&format!("{RECORD}head={HEAD} keys=ee,market by=alice -->")),
-            "{first}"
+        let records = on_thread(&thread.comments.borrow(), HEAD);
+        assert!(records.standing.is_empty() && records.reserved.is_empty());
+        assert_eq!(records.consumed.len(), 2);
+        assert!(records
+            .consumed
+            .iter()
+            .all(|record| record.request_id == Some(1)));
+        assert_eq!(
+            thread.bodies().len(),
+            5,
+            "both reservations and completions, no review markers"
         );
-        assert_eq!(thread.bodies().len(), 2, "the request, the record, and no marker");
 
         // Honoured once: the next tick dispatches nothing from that request.
         r.calls.clear();
         let pass = bench.pass(&thread, &thread, &mut r, 5);
         assert!(r.calls.is_empty(), "the request is spent");
         assert_eq!(pass.results.len() + pass.held, 0);
-        assert_eq!(thread.bodies().len(), 2, "and nothing more is posted");
+        assert_eq!(thread.bodies().len(), 5, "and nothing more is posted");
         let (_, skipped) =
             crate::role_runner::ratification_lane::find_candidates_counted(&cfg(), None, &thread);
         assert_eq!(skipped, 0, "the PR is passed over again, not refused");
@@ -5769,9 +5789,10 @@ mod request {
         let pass = bench.pass(&thread, &thread, &mut r, 0);
         assert_eq!(r.calls, ["ratification-market"], "only the requested key");
         assert_eq!(posted(&pass), 1);
-        assert_eq!(thread.bodies().len(), 3, "the request, the record, then the marker");
-        assert!(thread.first_lines()[1].starts_with(RECORD));
-        assert!(thread.first_lines()[2].starts_with("<!-- RATIFY-KEY: market"));
+        assert_eq!(thread.bodies().len(), 4, "request, reservation, receipt, review");
+        assert!(thread.first_lines()[1].starts_with(RESERVATION));
+        assert!(thread.first_lines()[2].starts_with(RECORD));
+        assert!(thread.first_lines()[3].starts_with("<!-- RATIFY-KEY: market"));
     }
 
     #[test]
@@ -5806,12 +5827,9 @@ mod request {
         let pass = bench.pass(&thread, &thread, &mut r, 10);
         assert_eq!(r.calls, ["ratification-ee", "ratification-market"]);
         assert_eq!((pass.capped, pass.results.len()), (0, 1));
-        assert!(
-            thread.first_lines()[1]
-                .starts_with(&format!("{RECORD}head={HEAD} keys=ee,market by=alice -->")),
-            "{:?}",
-            thread.first_lines()
-        );
+        let records = on_thread(&thread.comments.borrow(), HEAD);
+        assert_eq!(records.consumed.len(), 2);
+        assert!(records.standing.is_empty());
         // The sessions were counted attempts like any other.
         assert_eq!(bench.records().len(), 8);
 
@@ -5820,7 +5838,7 @@ mod request {
         let pass = bench.pass(&thread, &thread, &mut r, 15);
         assert!(r.calls.is_empty(), "one dispatch per key, not one per tick");
         assert_eq!((pass.capped, pass.held), (2, 1));
-        assert_eq!(thread.bodies().len(), 2, "one record per request");
+        assert_eq!(thread.bodies().len(), 5, "one reservation and receipt per key");
     }
 
     #[test]
@@ -5835,8 +5853,9 @@ mod request {
         let pass = bench.pass(&thread, &thread, &mut r, 10);
         assert_eq!(r.calls, ["ratification-ee"], "the market key stays capped");
         assert_eq!((pass.capped, pass.results.len()), (1, 1));
-        assert!(thread.first_lines()[1]
-            .starts_with(&format!("{RECORD}head={HEAD} keys=ee by=alice -->")));
+        assert!(
+            thread.first_lines()[2].starts_with(&format!("{RECORD}head={HEAD} request=1 key=ee "))
+        );
     }
 
     #[test]
@@ -5969,11 +5988,187 @@ mod request {
         assert_eq!(thread.bodies().len(), 2, "the request is not spent by a backoff");
 
         // After the backoff it is honoured.
+        r.refuse = None;
         let pass = bench.pass(&thread, &thread, &mut r, 16);
         assert_eq!(r.calls, ["ratification-market"]);
         assert_eq!((pass.deferred, pass.results.len()), (0, 1));
-        assert!(thread.first_lines()[2]
-            .starts_with(&format!("{RECORD}head={HEAD} keys=market by=alice -->")));
+        assert!(thread.first_lines()[3]
+            .starts_with(&format!("{RECORD}head={HEAD} request=1 key=market ")));
+    }
+
+    #[test]
+    fn a_head_move_or_failed_head_read_before_claim_or_before_invoke_stops_the_key() {
+        for head in [Ok("f".repeat(40)), Err("PR unavailable".to_owned())] {
+            for after_reservation in [false, true] {
+                let thread = Thread::passed_over(vec![operator_request(HEAD, Some("ee"))]);
+                if after_reservation {
+                    thread.heads.borrow_mut().push_back(Ok(HEAD.into()));
+                }
+                thread.heads.borrow_mut().push_back(head.clone());
+                let mut runner = Sessions::silent();
+                let bench = Bench::new();
+                bench.pass(&thread, &thread, &mut runner, 0);
+                assert!(runner.calls.is_empty());
+                let reading = on_thread(&thread.comments.borrow(), HEAD);
+                assert!(reading.consumed.is_empty() && reading.reserved.is_empty());
+                assert_eq!(reading.available(Key::Ee), Some(1));
+                if !after_reservation {
+                    assert_eq!(thread.bodies().len(), 1, "no claim on a stale or unreadable head");
+                }
+                bench.pass(&thread, &thread, &mut runner, 5);
+                assert_eq!(runner.calls, ["ratification-ee"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_thread_read_before_or_after_reserving_retries_without_a_new_timestamp() {
+        for failed in [2, 3] {
+            let thread = Thread::passed_over(vec![operator_request(HEAD, Some("ee"))]);
+            thread.fail_read.set(Some(failed));
+            let mut runner = Sessions::silent();
+            let bench = Bench::new();
+            bench.pass(&thread, &thread, &mut runner, 0);
+            assert!(runner.calls.is_empty());
+            bench.pass(&thread, &thread, &mut runner, 5);
+            assert_eq!(runner.calls, ["ratification-ee"]);
+        }
+    }
+
+    #[test]
+    fn confirmed_prelaunch_refusal_releases_only_its_key_and_retries_after_backoff() {
+        let thread = Thread::passed_over(vec![operator_request(HEAD, None)]);
+        let mut runner = Sessions::silent();
+        runner.refuse = Some("ratification-market");
+        let bench = Bench::new();
+        bench.pass(&thread, &thread, &mut runner, 0);
+        let reading = on_thread(&thread.comments.borrow(), HEAD);
+        assert!(reading.reserved.is_empty());
+        assert_eq!(reading.lifted, [Key::Market]);
+        assert_eq!(reading.consumed[0].keys, [Key::Ee]);
+        runner.calls.clear();
+        runner.refuse = None;
+        assert_eq!(bench.pass(&thread, &thread, &mut runner, 5).deferred, 1);
+        assert!(runner.calls.is_empty());
+        bench.pass(&thread, &thread, &mut runner, 16);
+        assert_eq!(runner.calls, ["ratification-market"]);
+        assert!(on_thread(&thread.comments.borrow(), HEAD)
+            .standing
+            .is_empty());
+    }
+
+    #[test]
+    fn a_failed_completion_write_retries_the_receipt_without_relaunching() {
+        struct LosesCompletion<'a>(&'a Thread, bool);
+        impl CommentSink for LosesCompletion<'_> {
+            fn post(&self, pr: u64, body: &str) -> Result<(), String> {
+                if body.starts_with(RECORD) {
+                    if self.1 {
+                        self.0.post(pr, body)?;
+                    }
+                    return Err("receipt acknowledgement unavailable".into());
+                }
+                self.0.post(pr, body)
+            }
+        }
+        for landed in [false, true] {
+            let thread = Thread::passed_over(vec![operator_request(HEAD, Some("ee"))]);
+            let bench = Bench::new();
+            let mut runner = Sessions::silent();
+            bench.pass(&thread, &LosesCompletion(&thread, landed), &mut runner, 0);
+            bench.pass(&thread, &thread, &mut runner, 5);
+            assert_eq!(runner.calls, ["ratification-ee"]);
+            let reading = on_thread(&thread.comments.borrow(), HEAD);
+            assert_eq!(reading.consumed.len(), 1);
+            assert!(reading.reserved.is_empty() && reading.standing.is_empty());
+        }
+    }
+
+    #[test]
+    fn receipts_bind_to_the_original_request_even_with_another_operator_waiting() {
+        let alice = operator_request(HEAD, Some("ee"));
+        let bob = Comment::by_operator(40, "bob", &alice.body);
+        let thread = Thread::passed_over(vec![alice, bob]);
+        let mut runner = Sessions::silent();
+        let bench = Bench::new();
+        bench.pass(&thread, &thread, &mut runner, 0);
+        let first = on_thread(&thread.comments.borrow(), HEAD);
+        assert_eq!(first.consumed[0].request_id, Some(1));
+        assert_eq!(first.available(Key::Ee), Some(40));
+        bench.pass(&thread, &thread, &mut runner, 1);
+        let second = on_thread(&thread.comments.borrow(), HEAD);
+        assert_eq!(second.consumed[1].request_id, Some(40));
+        assert!(second.standing.is_empty());
+    }
+
+    #[test]
+    fn two_hosts_that_both_selected_the_pending_request_launch_it_once() {
+        use std::sync::{Barrier, Mutex};
+        // Both hosts capture the same pre-dispatch history before either
+        // can publish its claim. Each runs a completely independent lane.
+        struct Host<'a> {
+            local: Thread,
+            rows: &'a Mutex<Vec<Comment>>,
+            read_count: std::cell::Cell<usize>,
+            ready: &'a Barrier,
+        }
+        impl PrSource for Host<'_> {
+            fn open_prs(&self) -> Vec<OpenPr> {
+                self.local.open_prs()
+            }
+            fn files(
+                &self,
+                pr: u64,
+                cfg: &crate::champion_hold::ratification::Config,
+            ) -> Result<Vec<ChangedFile>, String> {
+                self.local.files(pr, cfg)
+            }
+            fn trusted_comments(&self, _: u64) -> Result<Vec<Comment>, String> {
+                let rows = self.rows.lock().unwrap().clone();
+                self.read_count.set(self.read_count.get() + 1);
+                if self.read_count.get() == 2 {
+                    self.ready.wait();
+                }
+                Ok(rows)
+            }
+        }
+        impl CommentSink for Host<'_> {
+            fn post(&self, _: u64, body: &str) -> Result<(), String> {
+                self.rows
+                    .lock()
+                    .unwrap()
+                    .push(Comment::new("loom[bot]", body));
+                Ok(())
+            }
+        }
+        let rows = Mutex::new(vec![operator_request(HEAD, Some("ee"))]);
+        let ready = Barrier::new(2);
+        let host_pass = || {
+            let host = Host {
+                local: Thread::passed_over(vec![]),
+                rows: &rows,
+                read_count: Default::default(),
+                ready: &ready,
+            };
+            let mut runner = Sessions::silent();
+            Bench::new().pass(&host, &host, &mut runner, 0);
+            runner.calls.len()
+        };
+        let launches = std::thread::scope(|scope| {
+            let peer = scope.spawn(host_pass);
+            host_pass() + peer.join().unwrap()
+        });
+        assert_eq!(launches, 1);
+        let rows = rows.into_inner().unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.body.starts_with(RESERVATION))
+                .count(),
+            2
+        );
+        let reading = on_thread(&rows, HEAD);
+        assert_eq!(reading.consumed.len(), 1);
+        assert!(reading.reserved.is_empty() && reading.standing.is_empty());
     }
 
     #[test]
