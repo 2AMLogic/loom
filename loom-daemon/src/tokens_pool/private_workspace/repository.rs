@@ -1,7 +1,9 @@
 use super::git_relay::RelayRead;
 use super::*;
 use serde_json::json;
+use std::ffi::OsStr;
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 
@@ -412,6 +414,16 @@ fn git_envs(
     add: &[(String, String)],
     strip: &[&str],
 ) -> Result<String> {
+    String::from_utf8(git_output(root, args, add, strip)?)
+        .context("workspace Git returned invalid text")
+}
+
+fn git_output(
+    root: &Path,
+    args: &[&str],
+    add: &[(String, String)],
+    strip: &[&str],
+) -> Result<Vec<u8>> {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -447,7 +459,7 @@ fn git_envs(
             result.status
         );
     }
-    String::from_utf8(result.stdout).context("workspace Git returned invalid text")
+    Ok(result.stdout)
 }
 
 /// The Git child shape a relay-routed preparation read uses (#14935): the
@@ -1839,6 +1851,8 @@ pub(super) fn worktree_status(path: &Path) -> Result<Vec<String>> {
 
 const RECLAIMED_TREE: &str = "loom-reclaimed-tree";
 const WORKTREE_REMOVALS: &str = ".loom-worktree-removals";
+const WORKTREE_REMOVAL_MARKER: &str = "loom-worktree-removal-v1";
+const DETACHED_WORKTREE: &str = "detached";
 
 /// Move a proven clean worktree into its own Git admin directory. That
 /// atomic rename is also a recovery marker. From then on a fresh preparation
@@ -1856,14 +1870,10 @@ pub(super) fn reclaim_worktree(root: &Path, repo: &Path, path: &Path) -> Result<
         registered_worktree(root, admin)? == path,
         "Git worktree registration does not match the checkout"
     );
-    // Keep the ordinary `git worktree remove` safety check, including
-    // untracked residue and nested Git worktrees. Here the check and the
-    // rename run under the exclusive seat lease.
-    if path.join(".gitmodules").symlink_metadata().is_ok()
-        || admin.join("modules").symlink_metadata().is_ok()
-        || git(path, &["ls-files", "--stage"])?
-            .lines()
-            .any(|line| line.starts_with("160000 "))
+    // Keep Git's protection for initialized submodules and untracked
+    // residue. An empty submodule checkout is safe to remove with its
+    // parent. The check and rename run under the exclusive seat lease.
+    if has_submodule_data(path, admin)?
         || !git(
             path,
             &[
@@ -1881,8 +1891,40 @@ pub(super) fn reclaim_worktree(root: &Path, repo: &Path, path: &Path) -> Result<
     let staging = worktree_removal_root(root)?;
     std::fs::rename(path, admin.join(RECLAIMED_TREE))?;
     let removed = detach_reclaimed_worktree(root, &staging, admin)?;
-    std::fs::remove_dir_all(removed)?;
+    purge_worktree_removal(&removed)?;
     Ok(true)
+}
+
+fn has_submodule_data(path: &Path, admin: &Path) -> Result<bool> {
+    use std::io::ErrorKind::NotFound;
+
+    match admin.join("modules").symlink_metadata() {
+        Ok(_) => return Ok(true),
+        Err(error) if error.kind() == NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let index = git_output(path, &["ls-files", "--stage", "-z"], &[], &[])?;
+    for entry in index.split(|&byte| byte == b'\0') {
+        if !entry.starts_with(b"160000 ") {
+            continue;
+        }
+        let separator = entry
+            .iter()
+            .position(|&byte| byte == b'\t')
+            .context("invalid Git index entry")?;
+        let checkout = path.join(OsStr::from_bytes(&entry[separator + 1..]));
+        match checkout.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {
+                if checkout.read_dir()?.next().transpose()?.is_some() {
+                    return Ok(true);
+                }
+            }
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(false)
 }
 
 fn worktree_removal_root(root: &Path) -> Result<PathBuf> {
@@ -1948,11 +1990,15 @@ fn detach_reclaimed_worktree(root: &Path, staging: &Path, admin: &Path) -> Resul
             .canonicalize()?
     };
     anyhow::ensure!(target == admin, "staged worktree registration changed");
-    // The registration and the staged working tree leave Git's view in
-    // one rename. Cancellation during recursive deletion affects only trash.
-    let removed = staging.join(uuid::Uuid::new_v4().to_string());
-    std::fs::rename(admin, &removed)?;
-    Ok(removed)
+    // Reserve a fresh slot with an ownership marker outside the payload.
+    // The atomic rename commits the detach. A cancelled recursive delete
+    // leaves the marker intact for the next pass, even if it deleted the
+    // Git backreferences inside the payload.
+    let slot = staging.join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&slot)?;
+    std::fs::File::create_new(slot.join(WORKTREE_REMOVAL_MARKER))?;
+    std::fs::rename(admin, slot.join(DETACHED_WORKTREE))?;
+    Ok(slot)
 }
 
 pub(super) fn recover_worktree_removals(root: &Path, repo: &Path) -> Result<()> {
@@ -1989,12 +2035,35 @@ pub(super) fn sweep_worktree_removals(root: &Path) {
         for entry in entries.flatten() {
             if uuid::Uuid::try_parse(&entry.file_name().to_string_lossy()).is_ok()
                 && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && entry
+                    .path()
+                    .join(WORKTREE_REMOVAL_MARKER)
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.len() == 0)
             {
-                if let Err(error) = std::fs::remove_dir_all(entry.path()) {
+                if let Err(error) = purge_worktree_removal(&entry.path()) {
                     log::debug!("seat reclaim could not finish removing a worktree: {error}");
                 }
             }
         }
+    }
+}
+
+fn purge_worktree_removal(slot: &Path) -> Result<()> {
+    use std::io::ErrorKind::{DirectoryNotEmpty, NotFound};
+
+    let detached = slot.join(DETACHED_WORKTREE);
+    match detached.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(detached)?,
+        Ok(_) => bail!("invalid detached worktree directory"),
+        Err(error) if error.kind() == NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    std::fs::remove_file(slot.join(WORKTREE_REMOVAL_MARKER))?;
+    match std::fs::remove_dir(slot) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == DirectoryNotEmpty => Ok(()),
+        Err(error) => Err(error.into()),
     }
 }
 

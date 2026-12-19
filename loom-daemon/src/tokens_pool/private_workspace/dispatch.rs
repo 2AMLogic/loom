@@ -725,7 +725,18 @@ impl Selection {
         // #17486: the seat's maintenance turn, if it is due one, runs here —
         // under this lease and idle proof, before the job begins — so the
         // verb runs between two jobs and this one is admitted right after.
-        super::seat_reclaim::maintenance_turn(root, &config, &target, &dir, &state, window)?;
+        let mut audit = super::seat_reclaim::AdmissionAudit::default();
+        super::seat_reclaim::maintenance_turn(
+            root,
+            &config,
+            &target,
+            &dir,
+            &state,
+            window,
+            |report| {
+                audit.start(report);
+            },
+        )?;
         let id = state["Id"].as_str().context("container ID missing")?;
         let mut job = lease::Job {
             owner: owner.into(),

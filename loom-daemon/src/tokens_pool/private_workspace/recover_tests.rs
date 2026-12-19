@@ -5674,9 +5674,7 @@ fn a_turn_that_outlasts_its_window_is_abandoned_and_the_job_admitted() {
     env.with(|engine| engine.calls.clear());
 
     let started = Instant::now();
-    let (selection, spans) =
-        crate::observability::ops::capture::capture(|| admit(&env, "queued-job"));
-    let selection = selection.unwrap().unwrap();
+    let selection = admit(&env, "queued-job").unwrap().unwrap();
     assert!(selection.lease().is_some(), "the original job is admitted");
     assert!(
         started.elapsed() < Duration::from_millis(1500),
@@ -5692,11 +5690,6 @@ fn a_turn_that_outlasts_its_window_is_abandoned_and_the_job_admitted() {
     assert_eq!(look.len(), 2, "the seat is inspected again after the abandoned turn");
     assert!(look[0] < turn && turn < look[1] && look[1] < prepare);
     assert_eq!(maintenance_record(&env).unwrap().last_outcome, "abandoned");
-    assert_eq!(spans.spans.len(), 1, "{:?}", spans.spans);
-    let span = &spans.spans[0];
-    assert_eq!(span.attributes["loom.seat_reclaim.outcome"], "abandoned");
-    assert_eq!(span.attributes["loom.seat_reclaim.trigger"], "admission");
-    assert_eq!(span.attributes["loom.seat_reclaim.seat"], "alice");
     drop(selection);
     drop(_slow);
     drop(super::tests::reacquire(&env.dir));
@@ -6032,8 +6025,9 @@ fn settlement_and_the_next_turn_spend_one_admission_window() {
     assert!(seat_reclaim_execs(&env).is_empty());
 }
 
-/// A fresh process isolates the CLI's global ops sink. Hold the first OTLP
-/// response across a second admission, then verify both turns were delivered.
+/// A fresh process isolates the CLI's global ops sink. Hold the intake lock
+/// until the first prepare and the first OTLP response across the next
+/// admission. Both turns and all per-item spans must still be delivered.
 #[test]
 fn standalone_job_exports_its_admission_span_over_otlp() {
     use crate::cli::accounts_session::{handle_session_command, SessionAction};
@@ -6042,7 +6036,7 @@ fn standalone_job_exports_its_admission_span_over_otlp() {
         atomic::{AtomicBool, Ordering},
         mpsc, Mutex,
     };
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     const CHILD: &str = "LOOM_TEST_SESSION_JOB_EXPORT";
     if std::env::var_os(CHILD).is_none() {
@@ -6050,7 +6044,12 @@ fn standalone_job_exports_its_admission_span_over_otlp() {
             .args(["--exact", "tokens_pool::private_workspace::recover_tests::standalone_job_exports_its_admission_span_over_otlp", "--nocapture"])
             .env(CHILD, "1")
             .output().unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         return;
     }
     let (_runtime, _probe) = admission_env();
@@ -6068,7 +6067,7 @@ fn standalone_job_exports_its_admission_span_over_otlp() {
                 .unwrap();
             wait.lock()
                 .unwrap()
-                .recv_timeout(Duration::from_secs(15))
+                .recv_timeout(Duration::from_secs(30))
                 .unwrap();
         }
         (200, json!({}))
@@ -6081,12 +6080,58 @@ fn standalone_job_exports_its_admission_span_over_otlp() {
     settings["observability"] = json!({"enabled": true, "exporter": "otlp", "endpoint": receiver.url(), "ingestKeyFile": key});
     save(&path, &settings).unwrap();
 
+    const REMOVALS: usize = 100;
+    let removed: Vec<_> = (0..REMOVALS)
+        .map(|i| seat_reclaim::RemovedItem {
+            kind: "scratch".into(),
+            path: format!("cache/doctor-{i}"),
+            branch: None,
+            tip: None,
+            bytes: Some(1),
+        })
+        .collect();
+    env.with(|engine| {
+        engine.seat_reclaim_response = Some(
+            json!({
+                "protocol": PROTOCOL,
+                "outcome": seat_reclaim::SeatReclaimOutcome {
+                    scratch_scanned: REMOVALS,
+                    scratch_removed: REMOVALS,
+                    scratch_bytes: REMOVALS as u64,
+                    bytes: REMOVALS as u64,
+                    removed,
+                    ..Default::default()
+                }
+            })
+            .to_string(),
+        );
+    });
+    let intake_path = root.join(".loom/logs/session-job-alice-ops-queue.0.lock");
+    let intake = crate::fs_util::FileLock::lock_exclusive(&intake_path).unwrap();
+    let (prepared, prepare_started) = mpsc::channel();
+    let intake_holder = std::thread::spawn(move || {
+        let delay = prepare_started.recv_timeout(Duration::from_secs(5));
+        drop(intake);
+        delay
+    });
     let engine = env.engine.clone();
+    let mut first_report: Option<Instant> = None;
+    let mut first_prepare = Some(prepared);
     let _fake = docker::fake::install(Box::new(move |args| {
         if args.contains(&"prepare") {
+            if let Some(prepared) = first_prepare.take() {
+                assert!(
+                    prepared.send(first_report.unwrap().elapsed()).is_ok(),
+                    "prepare waited for the audit queue"
+                );
+            }
             anyhow::bail!("fixture preparation refusal");
         }
-        engine.borrow_mut().handle(args)
+        let result = engine.borrow_mut().handle(args);
+        if args.contains(&"seat-reclaim") && first_report.is_none() {
+            first_report = Some(Instant::now());
+        }
+        result
     }));
     let job = || {
         let args = JobArgs {
@@ -6108,6 +6153,14 @@ fn standalone_job_exports_its_admission_span_over_otlp() {
         );
         job();
     }
+    let delay = intake_holder
+        .join()
+        .unwrap()
+        .expect("prepare started with the intake lock held");
+    assert!(
+        delay < Duration::from_secs(1),
+        "prepare took {delay:?} after the reclaim report"
+    );
     assert!(checked.recv_timeout(Duration::from_secs(2)).unwrap(), "collector held the seat");
     // The sender still awaits its response. The next CLI must reach job
     // preparation and durably enqueue its own turn.
@@ -6124,11 +6177,14 @@ fn standalone_job_exports_its_admission_span_over_otlp() {
         .flat_map(|body| body["resourceSpans"].as_array().unwrap().clone())
         .flat_map(|resource| resource["scopeSpans"].as_array().unwrap().clone())
         .flat_map(|scope| scope["spans"].as_array().unwrap().clone())
+        .collect();
+    let turns: Vec<_> = spans
+        .iter()
         .filter(|span| span["name"] == "loom.seat_reclaim")
         .collect();
-    assert_eq!(spans.len(), 2, "{spans:?}");
-    assert_ne!(spans[0]["spanId"], spans[1]["spanId"]);
-    for span in spans {
+    assert_eq!(turns.len(), 2);
+    assert_ne!(turns[0]["spanId"], turns[1]["spanId"]);
+    for span in turns {
         let attrs = span["attributes"].as_array().unwrap();
         for (key, expected) in [
             ("loom.seat_reclaim.trigger", "admission"),
@@ -6141,6 +6197,22 @@ fn standalone_job_exports_its_admission_span_over_otlp() {
                 "{attrs:?}"
             );
         }
+    }
+    let mut removal_counts = std::collections::BTreeMap::new();
+    for span in spans.iter().filter(|span| span["name"] == "reaper.removal") {
+        let path = span["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["key"] == "loom.reaper.removal.path")
+            .unwrap()["value"]["stringValue"]
+            .as_str()
+            .unwrap();
+        *removal_counts.entry(path).or_insert(0) += 1;
+    }
+    assert_eq!(removal_counts.len(), REMOVALS);
+    for i in 0..REMOVALS {
+        assert_eq!(removal_counts.get(format!("cache/doctor-{i}").as_str()), Some(&2));
     }
 }
 

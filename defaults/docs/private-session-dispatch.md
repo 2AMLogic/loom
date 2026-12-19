@@ -387,7 +387,10 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   whole-clone eviction. Reclaim's Git checks disable optional index locks.
   Removing a linked worktree during admission stages its checkout and then
   atomically detaches its registration. Preparation can finish the detach
-  after cancellation. The next reclaim collects any remaining staged files.
+  after cancellation. The next reclaim collects detached files in slots
+  reserved by Loom and leaves unmarked directories alone. Worktrees with
+  uninitialized submodules remain eligible. Reclaim preserves populated
+  submodules and local changes.
 - **Paced.** A walk or opted-in admission reserves the seat's next eligible
   time in `seat-maintenance.json` under the seat lease before the verb runs.
   At completion the full cooldown starts. The workspace that initiated
@@ -398,11 +401,11 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   reclaim exec, the cooldown applies only to admissions. An idle walk can
   still run the periodic verb on that image. Admission skips optional
   maintenance when it cannot read or reserve the seat's turn.
-- **Standalone telemetry.** With OTLP enabled, `accounts session job` queues
-  the turn's span for the configured exporters and drains its per-seat queue
-  after releasing the seat, including when preparation fails. A separate
-  queue lock lets the next job start while a collector is slow. Unsent spans
-  stay queued for the next enabled job in that workspace.
+- **Telemetry.** Admission reports the turn and its individual removals
+  independently of job preparation. With OTLP enabled, `accounts session job`
+  releases the seat before waiting for reporting to finish and draining its
+  per-seat queue, including when preparation fails. Unsent spans stay queued
+  for the next enabled job in that workspace.
 - **Stopped seats stay operator-triggered.** Nothing here starts a container,
   execs into one that is down, or touches its volume: the walk still skips a
   stopped seat `skip(stopped)` and a present-but-exited one `skip(not-idle)`,

@@ -1735,6 +1735,7 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
     {
         bail!("private session is not running and idle; refuse job admission");
     }
+    let mut audit = super::seat_reclaim::AdmissionAudit::default();
     let result = super::seat_reclaim::maintenance_turn(
         workspace,
         &config,
@@ -1742,9 +1743,11 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
         &dir,
         &state,
         &maintenance,
+        |report| audit.start(report),
     )
     .and_then(|_| run_leased_job(workspace, &config, &target, &lease, &state, args));
     drop(lease);
+    audit.finish();
     if let Some(export) = telemetry {
         if let Err(error) = export.flush(std::time::Duration::from_secs(2)) {
             log::warn!("could not flush session job telemetry: {error}");
