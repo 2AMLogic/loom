@@ -55,9 +55,9 @@ in glibc's arenas for the bundled C libraries, pins them at startup, and ships
   a glibc threshold pin, which this PR does not ship) is the mitigation. The
   six-hour same-PID window the issue requires cannot be run from a builder
   session; #16591 stays open for it.
-- **Pass 3: #16645 moved the larger share, and what remains is still glibc.**
-  On v0.20.84 the daemon grew 433 MiB of RSS in its first hour; 86.7 % of the
-  anonymous growth sat in glibc's arenas, which now serve only the bundled C
+- **Pass 3 traced most of the observed anonymous growth to glibc.**
+  On v0.20.84 RSS rose 433 MiB between daemon ages 9 and 69 minutes. During that hour,
+  86.7 % of the anonymous growth sat in glibc's arenas, which now serve only the bundled C
   libraries, against a flat live Rust heap. The daemon pins glibc at startup
   (`M_ARENA_MAX` 4, thresholds 128 KiB) and the same churn leaves 3 reservations
   instead of 25-49. The six-hour post-fix window is still open.
@@ -255,7 +255,9 @@ Over 80 minutes of active fleet dispatch (hours 3.0-4.3), RSS moved **-64.7 MB**
   default 3600) list median and peak RSS, PSS and anonymous memory beside the paired jemalloc
   counters. A bucket counts once it holds at least half its expected samples. From the first
   counting bucket through the last, every bucket must count and the samples must cover
-  `--min-duration-secs` (default 21600) at the probe cadence. The verdict compares the last RSS
+  `--min-duration-secs` (default 21600) at the probe cadence. Consecutive readings can
+  establish a bucket boundary by bracketing it. At an unobserved boundary, the window starts
+  or ends at the nearest reading inside the bucket. The verdict compares the last RSS
   median minus the first with `--tolerance-mib` (default 300). Exit `0` means within tolerance,
   `6` means over it, and `3` means the probe could not establish a continuous comparison window
   on one PID.
@@ -364,10 +366,11 @@ The daemon's own ten-minute lines for PID 2596936 during the window agree with t
 | `23:41:49Z` | 50 m 47 s | 1,008.0 | 983.5 | 964.9 | 420.0 | 542.6 | 662.9 | 3,187.9 | 60.3 | 88 |
 | `23:51:49Z` | 60 m 47 s | 1,067.8 | 1,052.0 | 1,035.7 | 404.3 | 532.3 | 657.3 | 3,427.2 | 64.7 | 58 |
 
-This attributes the original growth. Pass 1 measured v0.20.70 at +11.98 MiB/min with Rust and C
-allocations both on glibc; v0.20.84, with Rust on jemalloc, grows at +7.78 MiB/min in its first
-hour and 87 % of that is the same never-shrinking glibc arenas, now fed only by the C
-libraries. #16645 removed the larger share; it could not remove this one.
+Pass 1 measured RSS growth of 11.98 MiB/min on v0.20.70, with Rust and C allocations both
+on glibc. Pass 3 measured 7.78 MiB/min on v0.20.84, with Rust on jemalloc. During Pass 3,
+glibc arenas accounted for 415.6 MiB of the 479.2 MiB increase in anonymous memory (86.7 %).
+The two captures used different hosts and daemon ages, so the fraction of the original growth
+removed by #16645 remains unknown.
 
 ### `allocator-report` on this capture
 
@@ -469,12 +472,16 @@ loom-daemon allocator-probe --pid <pid> --duration-secs 3600 --interval-secs 5 -
 loom-daemon allocator-report /tmp/alloc-probe.tsv --warmup-secs 0 --bucket-secs 300 --min-duration-secs 1800
 
 # 4. Post-fix 6-hour live verification (same PID, RSS restart disabled)
-#    As the daemon's user in its primary workspace, record the effective threshold before sampling.
-#    Proceed when the JSON shows "found": false (unset, exit 1) or "value": 0.
+#    Immediately before launching the daemon to be measured, run this as the service user
+#    in its primary workspace with its configuration environment. Record the time and JSON.
 loom-daemon config get autonomous.autoUpdate.restartAboveRssBytes
-#    Warm-up: the daemon's first hour. Start the probe within minutes of the daemon's start;
-#    `allocator-report` reads `# daemon_started=`, so the report may run on another host.
-loom-daemon allocator-probe --duration-secs 25200 --interval-secs 5 --out /tmp/alloc-probe-6h.tsv
+#    If the result is unset ("found": false, exit 1) or zero, launch with that configuration.
+#    The daemon reads the threshold once at startup. Record its new PID and start time
+#    alongside the pre-launch result. Set measured_pid to that PID and start the probe
+#    within minutes. Match its # pid and # daemon_started headers to the launch record.
+#    Allow one extra interval so even a probe started at launch can observe age seven hours.
+loom-daemon allocator-probe --pid "${measured_pid:?set to the PID recorded at launch}" \
+  --duration-secs 25205 --interval-secs 5 --out /tmp/alloc-probe-6h.tsv
 loom-daemon allocator-report /tmp/alloc-probe-6h.tsv   # exit 0: within 300 MiB; 6: over; 3: cannot decide
 ```
 

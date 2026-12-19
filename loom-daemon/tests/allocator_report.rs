@@ -7,10 +7,10 @@ const HEADER: &str = "# pid=4242\n# start_time_ticks=100\n# daemon_started=1970-
                       # interval_secs=5\nepoch\trss_kb\tanon_kb\n";
 
 /// A five-second probe. The callback returns the RSS in MiB, or skips the sample.
-fn capture(first_age: u32, duration: u32, rss: impl Fn(u32) -> Option<u32>) -> String {
+fn capture(first_age: u32, last_elapsed: u32, rss: impl Fn(u32) -> Option<u32>) -> String {
     let mut tsv = HEADER.to_owned();
     let mut rows = 0;
-    for elapsed in (0..duration).step_by(5) {
+    for elapsed in (0..=last_elapsed).step_by(5) {
         if let Some(mib) = rss(elapsed) {
             let kib = 1024 * mib;
             writeln!(tsv, "{}\t{kib}\t{kib}", first_age + elapsed).unwrap();
@@ -45,15 +45,18 @@ fn only_counting_buckets_contribute_to_the_six_hour_span() {
     // Age 90 min to 7.5 h. Both endpoints land halfway through an hourly bucket.
     let duration = 6 * 3600;
     let last_half_hour = duration - 1800;
-    let dense = capture(5400, duration, |t| Some(if t < last_half_hour { 100 } else { 800 }));
-    let out = run_report(&dense, 6);
+    let rss = |t| Some(if t < last_half_hour { 100 } else { 800 });
+    let short = run_report(&capture(5400, duration - 5, rss), 3);
+    assert!(short.contains("21595 s"), "{short}");
+
+    let out = run_report(&capture(5400, duration, rss), 6);
     assert!(out.contains("net_rss_median_change=+700.0 MiB"), "{out}");
 
     // Identical endpoints and RSS, but only 121 samples in the final bucket.
     let thin = capture(5400, duration, |t| {
         if t < last_half_hour {
             Some(100)
-        } else if t.is_multiple_of(15) || t == duration - 5 {
+        } else if t.is_multiple_of(15) {
             Some(800)
         } else {
             None

@@ -207,7 +207,7 @@ struct Report {
     start_source: StartSource,
     first_epoch: Option<i64>,
     last_epoch: Option<i64>,
-    /// First to last sample, plus one interval.
+    /// Elapsed seconds between the first and last sample.
     span_secs: u64,
     interval_secs: Option<u64>,
     gaps: usize,
@@ -492,13 +492,16 @@ fn gaps(samples: &[Sample], interval_secs: Option<u64>) -> (usize, u64) {
     let mut longest = 0;
     for pair in samples.windows(2) {
         // Grouping by daemon age would otherwise hide a backwards clock step.
-        let delta = pair[1].epoch.abs_diff(pair[0].epoch);
-        if pair[1].epoch < pair[0].epoch || delta > GAP_INTERVALS.saturating_mul(interval) {
+        if !continuous(pair[0].epoch, pair[1].epoch, interval) {
             gaps += 1;
-            longest = longest.max(delta);
+            longest = longest.max(pair[1].epoch.abs_diff(pair[0].epoch));
         }
     }
     (gaps, longest)
+}
+
+fn continuous(first: i64, next: i64, interval: u64) -> bool {
+    first <= next && first.abs_diff(next) <= GAP_INTERVALS.saturating_mul(interval)
 }
 
 fn median(values: &[f64]) -> f64 {
@@ -584,7 +587,9 @@ fn sampled_span(first: i64, last: i64) -> u64 {
 
 fn comparison_window(
     buckets: &[Bucket],
-    post: &[&Sample],
+    capture: &Capture,
+    origin: i64,
+    bucket_secs: u64,
 ) -> Result<ComparisonWindow, &'static str> {
     let mut counting = buckets.iter().filter(|b| b.counting);
     let (Some(first), Some(last)) = (counting.next(), counting.next_back()) else {
@@ -595,16 +600,24 @@ fn comparison_window(
     if counting.count() as u64 + 2 != bucket_count {
         return Err("a bucket between the first and last counting buckets is missing or too thin");
     }
+    // A pair of consecutive readings can establish a bucket boundary even when neither
+    // falls exactly on it. Otherwise the evidence ends at the reading inside the bucket.
+    let observed_edge = |index: u64, inside: i64| {
+        let edge = origin.saturating_add_unsigned(index.saturating_mul(bucket_secs));
+        let interval = capture.meta.interval_secs.unwrap_or(0);
+        if capture.samples.windows(2).any(|pair| {
+            let (a, b) = (pair[0].epoch, pair[1].epoch);
+            (a..=b).contains(&edge) && continuous(a, b, interval)
+        }) {
+            edge
+        } else {
+            inside
+        }
+    };
     Ok(ComparisonWindow {
-        // The reading that follows the last qualifying bucket (the post-warm-up samples are
-        // gap-free whenever a verdict is given) proves the process lived to that instant;
-        // without one, the last reading is the end of what was observed.
         span_secs: sampled_span(
-            first.first_epoch,
-            post.iter()
-                .map(|s| s.epoch)
-                .find(|e| *e > last.last_epoch)
-                .unwrap_or(last.last_epoch),
+            observed_edge(first.index, first.first_epoch),
+            observed_edge(last.index + 1, last.last_epoch),
         ),
         net_rss_mib: last.rss_median - first.rss_median,
     })
@@ -674,7 +687,7 @@ fn build_report(
     let post_owned: Vec<Sample> = post.iter().map(|s| **s).collect();
     let (post_gaps, post_longest_gap_secs) = gaps(&post_owned, interval_secs);
     let buckets = buckets(&post, origin, interval_secs, opts);
-    let comparison = comparison_window(&buckets, &post);
+    let comparison = comparison_window(&buckets, capture, origin, opts.bucket_secs);
     let slope_mib_per_hour = slope_per_hour(
         &post
             .iter()
@@ -1086,11 +1099,11 @@ mod tests {
 
     #[test]
     fn six_hours_including_warmup_is_not_six_post_warmup_hours() {
-        // Age 0 to 6 h: five post-warm-up hours.
+        // The final observation is at age 21,595 s. Warm-up ends at age 3,600 s.
         let text = probe(T0, Some(T0), 5, 4320, "# done rows=4320\n", flat);
         let capture = parse_tsv(&text).unwrap();
         let (report, verdict) = summarise(&capture, None, None, &opts());
-        assert_eq!(report.comparison.unwrap().span_secs, 5 * 3600);
+        assert_eq!(report.comparison.unwrap().span_secs, 21_595 - 3_600);
         assert!(matches!(verdict, Verdict::Inconclusive(ref r) if r.contains("post-warm-up")));
     }
 
@@ -1142,18 +1155,36 @@ mod tests {
     }
 
     #[test]
-    fn a_closing_reading_in_the_next_bucket_ends_the_window() {
-        // The reading at age 3600 s shifts one second late: the next bucket's first reading
-        // still proves the process lived through the end of the sixth bucket.
-        let mut capture = seven_hours(flat);
-        for s in &mut capture.samples {
-            if s.epoch == T0 + 600 + 3600 {
-                s.epoch += 1;
-            }
-        }
+    fn observations_bracket_the_start_and_end_of_six_counting_hours() {
+        let mut capture =
+            parse_tsv(&probe(T0 + 600, Some(T0), 5, 5040, "# done rows=5040\n", flat)).unwrap();
+        let shift = |capture: &mut Capture, age| {
+            let reading = capture
+                .samples
+                .iter_mut()
+                .find(|s| s.epoch == T0 + age)
+                .unwrap();
+            reading.epoch += 1;
+        };
+        shift(&mut capture, 3600);
         let (report, verdict) = summarise(&capture, None, None, &opts());
-        assert!(report.comparison.unwrap().span_secs >= 6 * 3600);
+        assert_eq!(report.comparison.unwrap().span_secs, 21_600);
         assert_eq!(verdict, Verdict::WithinTolerance);
+
+        // A late reading in the thin trailing bucket cannot add a second to the window.
+        shift(&mut capture, 25_200);
+        let (report, verdict) = summarise(&capture, None, None, &opts());
+        assert_eq!(report.comparison.unwrap().span_secs, 21_600);
+        assert_eq!(verdict, Verdict::WithinTolerance);
+
+        // Without a nearby warm-up reading, observation begins at 3,601.
+        capture
+            .samples
+            .retain(|s| !(3500..=3600).contains(&(s.epoch - T0)));
+        capture.meta.done = Some(capture.samples.len() as u64);
+        let (report, verdict) = summarise(&capture, None, None, &opts());
+        assert_eq!(report.comparison.unwrap().span_secs, 21_599);
+        assert!(matches!(verdict, Verdict::Inconclusive(_)));
     }
 
     #[test]
