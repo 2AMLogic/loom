@@ -579,6 +579,26 @@ fn notification_still_posts_when_the_readback_after_release_fails() {
     });
 }
 
+#[test]
+fn an_unreadable_release_does_not_announce_a_destination() {
+    compare(|f, bin| {
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked","loom:triage","loom:curated"]"#);
+        f.set("labels-after-edit", "[]");
+        f.set("fail-read-after-release", "");
+        let (out, attrs) = f.call_traced(bin, NOTIFY, &[]);
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.contains("unparked to"), "{stdout}");
+        let comment = f.get("comments");
+        assert_eq!(comment.lines().count(), 1, "{comment}");
+        assert!(!comment.contains("returned to Curator"), "{comment}");
+        assert!(comment.contains("unconfirmed"), "{comment}");
+        assert!(!attrs.contains_key("loom.output.labels"), "{attrs:?}");
+        vec![out]
+    });
+}
+
 /// #17441: the routing changed nothing about eligibility. A triage issue
 /// whose Curator park still names an open blocker keeps its hold — and, on the
 /// two-label shape, keeps both stage labels: the notice is the comment-only

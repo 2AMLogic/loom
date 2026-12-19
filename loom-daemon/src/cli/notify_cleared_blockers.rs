@@ -434,7 +434,8 @@ impl NotifyClearedBlockersArgs {
                 &split_children,
             );
             let posted = post_comment(kind, number, &body, target, root);
-            let delta = edit.map(|edit| {
+            let unconfirmed = edit.as_ref().is_some_and(|edit| edit.unconfirmed);
+            let delta = edit.as_ref().filter(|edit| !edit.unconfirmed).map(|edit| {
                 (
                     edit.added().into_iter().map(str::to_owned).collect(),
                     edit.removed().into_iter().map(str::to_owned).collect(),
@@ -443,7 +444,13 @@ impl NotifyClearedBlockersArgs {
             record(posted, delta);
             return WriteOutcome::Done {
                 posted,
-                unparked: edit.map(|edit| Unparked::To(edit.destination)),
+                unparked: edit.map(|edit| {
+                    if unconfirmed {
+                        Unparked::UnknownDestination
+                    } else {
+                        Unparked::To(edit.destination)
+                    }
+                }),
                 why: None,
             };
         };
@@ -655,6 +662,13 @@ fn comment_body_for(
             "\n**Unparked**: every blocker in this issue's Curator park record has resolved, so ",
         );
         match edit.destination {
+            _ if edit.unconfirmed => {
+                body.push_str(
+                    "`loom:blocked` was removed, but the resulting stage labels could not be \
+                     read back, so the destination is unconfirmed. Check that the issue \
+                     carries exactly one of `loom:triage` or `loom:curated`. ",
+                );
+            }
             Destination::Curated => {
                 body.push_str("`loom:blocked` was removed and `loom:curated` restored (#13331). ");
             }
@@ -824,6 +838,9 @@ struct UnparkEdit {
     /// (#17222): the children carry the code, so the tracker must not stay
     /// dispatchable.
     drop_issue: bool,
+    /// The release write landed but the labels could not be read back, so the
+    /// resulting stage is unknown and must not be announced or journaled.
+    unconfirmed: bool,
 }
 
 impl UnparkEdit {
@@ -833,6 +850,7 @@ impl UnparkEdit {
             destination: Destination::of(labels),
             had_curated: has_label(labels, "loom:curated"),
             drop_issue,
+            unconfirmed: false,
         }
     }
 
@@ -972,7 +990,15 @@ fn unpark_local(repo: &str, d: &Dispatch<'_>) -> Result<(Option<UnparkEdit>, Vec
         Ok((_, labels)) if !edit.confirmed(&labels) => {
             Err("unpark result could not be confirmed: issue labels differ from the edit".into())
         }
-        Ok(_) | Err(_) => Ok((Some(edit), split_children)),
+        Ok(_) => Ok((Some(edit), split_children)),
+        // Unreadable: post the notice without naming a destination.
+        Err(_) => Ok((
+            Some(UnparkEdit {
+                unconfirmed: true,
+                ..edit
+            }),
+            split_children,
+        )),
     }
 }
 
