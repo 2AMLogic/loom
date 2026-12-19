@@ -882,6 +882,7 @@ fn an_updated_host_reclaims_the_legacy_uv_venv_before_preparing_a_reused_seat() 
             None,
             "test-uv-migration",
             dispatch::ForgeNeed::Any,
+            &Default::default(),
         )
     };
 
@@ -5456,6 +5457,7 @@ fn admit(env: &Env, owner: &str) -> Result<Option<dispatch::Selection>> {
             None,
             owner,
             dispatch::ForgeNeed::Any,
+            &Default::default(),
         ) {
             Err(error)
                 if attempt < 20
@@ -5533,6 +5535,7 @@ fn a_job_in_flight_is_never_preempted_and_the_queued_job_is_admitted_after_one_t
         None,
         "queued-job",
         dispatch::ForgeNeed::Any,
+        &Default::default(),
     )
     .err()
     .expect("a seat with a job in flight refuses the next admission");
@@ -6025,6 +6028,170 @@ fn settlement_and_the_next_turn_spend_one_admission_window() {
     assert!(seat_reclaim_execs(&env).is_empty());
 }
 
+fn configure_admission_export(env: &Env, endpoint: &str) {
+    let root = env.workspace.path();
+    let key = env._root.path().join("test-ingest.key");
+    std::fs::write(&key, "fake-test-key").unwrap();
+    set_maintenance_window(root, Some(1));
+    let path = root.join(".loom/config.json");
+    let mut settings: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    settings["observability"] =
+        json!({"enabled": true, "exporter": "otlp", "endpoint": endpoint, "ingestKeyFile": key});
+    save(&path, &settings).unwrap();
+}
+
+#[test]
+#[serial_test::serial]
+fn direct_worker_admission_journals_its_spans_without_an_ops_sink() {
+    use crate::env_test_support::EnvGuard;
+    use crate::observability::ops::capture::without_global_sink;
+    use crate::telemetry::trace::{journal::Journal, SpanName};
+
+    let _env_lock = super::super::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let _profile = EnvGuard::set("LOOM_CODEX_PROFILE", "alice");
+    let env = admitable();
+    let root = env.workspace.path();
+    configure_admission_export(&env, "http://127.0.0.1:4318");
+    env.with(|engine| {
+        engine.seat_reclaim_response = Some(
+            json!({"protocol": PROTOCOL, "outcome": seat_reclaim::SeatReclaimOutcome {
+                scratch_removed: 1,
+                removed: vec![seat_reclaim::RemovedItem {
+                    kind: "scratch".into(),
+                    path: "cache/doctor-42".into(),
+                    branch: None,
+                    tip: None,
+                    bytes: Some(1),
+                }],
+                ..Default::default()
+            }})
+            .to_string(),
+        );
+    });
+
+    let selected = without_global_sink(|| {
+        dispatch::Selection::prepare_as(
+            root,
+            "codex",
+            None,
+            JobKind::Role,
+            None,
+            "fixture-worker",
+            dispatch::ForgeNeed::Any,
+        )
+    })
+    .unwrap()
+    .unwrap();
+    assert!(selected.lease().is_some());
+    let journals: Vec<_> = std::fs::read_dir(root.join(".loom/logs/trace-context"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(journals.len(), 1);
+    let spans = Journal::from_path(journals[0].clone()).completed().unwrap();
+    assert_eq!(spans.len(), 4);
+    assert_eq!(spans[0].name, SpanName::SeatReclaim);
+    assert_eq!(spans[0].attributes["loom.seat_reclaim.trigger"], "admission");
+    assert_eq!(spans[0].attributes["loom.seat_reclaim.outcome"], "reclaimed");
+    assert_eq!(spans[3].name, SpanName::ReaperRemoval);
+    assert_eq!(spans[3].attributes["loom.reaper.removal.path"], "cache/doctor-42");
+}
+
+fn admission_trace_spans(receiver: &crate::fleet_dispatch::test_server::TestServer) -> Vec<Value> {
+    receiver
+        .requests_to("/v1/traces")
+        .into_iter()
+        .flat_map(|body| body["resourceSpans"].as_array().unwrap().clone())
+        .flat_map(|resource| resource["scopeSpans"].as_array().unwrap().clone())
+        .flat_map(|scope| scope["spans"].as_array().unwrap().clone())
+        .collect()
+}
+
+fn assert_reclaimed_admission_span(span: &Value) {
+    let attrs = span["attributes"].as_array().unwrap();
+    for (key, expected) in [
+        ("loom.seat_reclaim.trigger", "admission"),
+        ("loom.seat_reclaim.outcome", "reclaimed"),
+    ] {
+        assert!(
+            attrs
+                .iter()
+                .any(|a| a["key"] == key && a["value"]["stringValue"] == expected),
+            "{attrs:?}"
+        );
+    }
+}
+
+#[test]
+fn named_session_host_exports_its_admission_span_when_preparation_fails() {
+    use crate::env_test_support::EnvGuard;
+    use crate::fleet_dispatch::test_server::TestServer;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const CHILD: &str = "LOOM_TEST_NAMED_SESSION_HOST_EXPORT";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tokens_pool::private_workspace::recover_tests::named_session_host_exports_its_admission_span_when_preparation_fails",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let (_runtime, _probe) = admission_env();
+    let _name = EnvGuard::set("LOOM_ACCOUNT_NAME", "alice");
+    let _role = EnvGuard::clear(&["LOOM_ROLE"]);
+    let env = admitable();
+    let (available, checked) = mpsc::channel();
+    let seat = env.dir.clone();
+    let receiver = TestServer::start(move |_, _| {
+        available
+            .send(lease::Lease::acquire(&seat).is_ok())
+            .unwrap();
+        (200, json!({}))
+    });
+    configure_admission_export(&env, &receiver.url());
+    let engine = env.engine.clone();
+    let _fake = docker::fake::install(Box::new(move |args| {
+        if args.contains(&"prepare") {
+            anyhow::bail!("fixture preparation refusal");
+        }
+        engine.borrow_mut().handle(args)
+    }));
+    let error = transport::run(crate::session_exec::HostArgs {
+        owner_pid: None,
+        container: env.config.container.clone(),
+        workdir: REPO.into(),
+        env: vec![format!("LOOM_WORKSPACE={}", env.workspace.path().display())],
+        child_env: vec![],
+        stderr_file: None,
+        command: vec!["true".into()],
+    })
+    .unwrap_err();
+    assert!(message(&error).contains("fixture preparation refusal"), "{error:#}");
+    assert_eq!(seat_reclaim_execs(&env).len(), 1);
+    assert!(checked.recv_timeout(Duration::from_secs(2)).unwrap(), "collector held the seat");
+    let spans = admission_trace_spans(&receiver);
+    let turns: Vec<_> = spans
+        .iter()
+        .filter(|span| span["name"] == "loom.seat_reclaim")
+        .collect();
+    assert_eq!(turns.len(), 1);
+    assert_reclaimed_admission_span(turns[0]);
+}
+
 /// A fresh process isolates the CLI's global ops sink. Hold the intake lock
 /// until the first prepare and the first OTLP response across the next
 /// admission. Both turns and all per-item spans must still be delivered.
@@ -6072,13 +6239,7 @@ fn standalone_job_exports_its_admission_span_over_otlp() {
         }
         (200, json!({}))
     });
-    let key = env._root.path().join("test-ingest.key");
-    std::fs::write(&key, "fake-test-key").unwrap();
-    set_maintenance_window(root, Some(1));
-    let path = root.join(".loom/config.json");
-    let mut settings: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    settings["observability"] = json!({"enabled": true, "exporter": "otlp", "endpoint": receiver.url(), "ingestKeyFile": key});
-    save(&path, &settings).unwrap();
+    configure_admission_export(&env, &receiver.url());
 
     const REMOVALS: usize = 100;
     let removed: Vec<_> = (0..REMOVALS)
@@ -6171,13 +6332,7 @@ fn standalone_job_exports_its_admission_span_over_otlp() {
     drop(crate::fs_util::FileLock::lock_exclusive(&export_lock).unwrap());
     job(); // inside the cooldown: retry the queue without a third reclaim
     assert_eq!(seat_reclaim_execs(&env).len(), 2);
-    let spans: Vec<_> = receiver
-        .requests_to("/v1/traces")
-        .into_iter()
-        .flat_map(|body| body["resourceSpans"].as_array().unwrap().clone())
-        .flat_map(|resource| resource["scopeSpans"].as_array().unwrap().clone())
-        .flat_map(|scope| scope["spans"].as_array().unwrap().clone())
-        .collect();
+    let spans = admission_trace_spans(&receiver);
     let turns: Vec<_> = spans
         .iter()
         .filter(|span| span["name"] == "loom.seat_reclaim")
@@ -6185,18 +6340,7 @@ fn standalone_job_exports_its_admission_span_over_otlp() {
     assert_eq!(turns.len(), 2);
     assert_ne!(turns[0]["spanId"], turns[1]["spanId"]);
     for span in turns {
-        let attrs = span["attributes"].as_array().unwrap();
-        for (key, expected) in [
-            ("loom.seat_reclaim.trigger", "admission"),
-            ("loom.seat_reclaim.outcome", "reclaimed"),
-        ] {
-            assert!(
-                attrs
-                    .iter()
-                    .any(|a| a["key"] == key && a["value"]["stringValue"] == expected),
-                "{attrs:?}"
-            );
-        }
+        assert_reclaimed_admission_span(span);
     }
     let mut removal_counts = std::collections::BTreeMap::new();
     for span in spans.iter().filter(|span| span["name"] == "reaper.removal") {
@@ -6644,6 +6788,7 @@ fn a_stopped_seat_is_never_started_executed_into_or_removed_with_the_window_on()
             None,
             "queued-job",
             dispatch::ForgeNeed::Any,
+            &Default::default(),
         )
         .err()
         .expect("a stopped seat refuses the admission");

@@ -9,7 +9,7 @@
  * `Unexpected response: RuntimeRejected` and threw the payload away.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { buildDispatchSweepPayload } from "./sweep-dispatch-payload.js";
 import {
   extractRuntimeRejection,
@@ -190,18 +190,36 @@ describe("buildDispatchSweepPayload", () => {
     expect(payload.dispatch_origin).toBe("operator");
   });
 
-  it("keeps the existing wire defaults", () => {
-    expect(buildDispatchSweepPayload({ kind: { type: "Issue", value: 7 } })).toEqual({
-      kind: { type: "Issue", value: 7 },
-      idempotency_key: null,
-      model: null,
-      effort: null,
-      depends_on: null,
-      workspace_root: null,
-      force: false,
-      dispatch_origin: "operator",
-      maintenance_notice: true,
-    });
+  it("keeps the existing wire defaults and caps maintenance to 25 seconds", () => {
+    vi.stubEnv("LOOM_DAEMON_IPC_TIMEOUT_MS", "");
+    try {
+      expect(buildDispatchSweepPayload({ kind: { type: "Issue", value: 7 } })).toEqual({
+        kind: { type: "Issue", value: 7 },
+        idempotency_key: null,
+        model: null,
+        effort: null,
+        depends_on: null,
+        workspace_root: null,
+        force: false,
+        dispatch_origin: "operator",
+        maintenance_budget_secs: 25,
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
+    ["40000", 15],
+    ["90000", 0],
+  ])("reserves the ordinary acknowledgement budget for an override of %s ms", (timeout, budget) => {
+    vi.stubEnv("LOOM_DAEMON_IPC_TIMEOUT_MS", timeout);
+    try {
+      const payload = buildDispatchSweepPayload({ kind: { type: "Issue", value: 7 } });
+      expect(payload.maintenance_budget_secs).toBe(budget);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 

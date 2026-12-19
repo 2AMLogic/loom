@@ -31,6 +31,7 @@ fn dispatch_request(issue: u32, dispatch_origin: Option<DispatchOrigin>) -> Requ
         workspace_root: None,
         force: false,
         maintenance_notice: false,
+        maintenance_budget_secs: None,
         dispatch_origin,
     }
 }
@@ -75,39 +76,43 @@ async fn nonblocking_dispatch_announces_the_workspace_window_and_records_the_ope
         dir.path().join(".loom/config.json"),
         r#"{"autonomous":{"worktreeReaper":{"scratchReclaim":{"enabled":true,"maintenanceWindowSecs":60}}}}"#,
     ).unwrap();
-    let (client, server) = tokio::net::UnixStream::pair().unwrap();
-    let (_, mut writer) = server.into_split();
     let _registry_guard = seed_temp_registry(&[]);
-
-    let response = dispatch_sweep_nonblocking(
-        &sr,
-        &test_pool(),
-        &ctx.bus,
-        SweepKind::Issue(1_144_472),
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-        DispatchOrigin::from_request(Some(DispatchOrigin::Operator)),
-        Some(&mut writer),
-    )
-    .await;
-    assert!(matches!(response, Response::SweepDispatched { .. }), "{response:?}");
-    drop(writer);
-    let mut replies = BufReader::new(client).lines();
-    let notice = replies
-        .next_line()
-        .await
-        .unwrap()
-        .expect("workspace maintenance window");
-    assert!(matches!(
-        serde_json::from_str::<Response>(&notice).unwrap(),
-        Response::DispatchMaintenanceWindow { seconds: 60 }
-    ));
-    assert!(replies.next_line().await.unwrap().is_none());
-    assert_eq!(recorded_origin(&sr, 1_144_472).as_deref(), Some("operator"));
+    for (issue, budget, expected) in [
+        (1_144_472, None, Some(60)),
+        (1_144_473, Some(25), Some(25)),
+        (1_144_474, Some(0), None),
+    ] {
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let (_, mut writer) = server.into_split();
+        let response = dispatch_sweep_nonblocking(
+            &sr,
+            &test_pool(),
+            &ctx.bus,
+            SweepKind::Issue(issue),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            DispatchOrigin::from_request(Some(DispatchOrigin::Operator)),
+            Some(&mut writer),
+            budget,
+        )
+        .await;
+        assert!(matches!(response, Response::SweepDispatched { .. }), "{response:?}");
+        drop(writer);
+        let mut replies = BufReader::new(client).lines();
+        let noticed = replies.next_line().await.unwrap().map(
+            |notice| match serde_json::from_str::<Response>(&notice).unwrap() {
+                Response::DispatchMaintenanceWindow { seconds } => seconds,
+                other => panic!("expected maintenance window, got {other:?}"),
+            },
+        );
+        assert_eq!(noticed, expected);
+        assert!(replies.next_line().await.unwrap().is_none());
+        assert_eq!(recorded_origin(&sr, issue).as_deref(), Some("operator"));
+    }
 }
 
 /// Wire compatibility: a pre-#11444 payload (no `dispatch_origin`) still

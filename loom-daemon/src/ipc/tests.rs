@@ -272,6 +272,7 @@ fn issue_dispatch(issue: u32, workspace_root: Option<&std::path::Path>) -> Reque
         workspace_root: workspace_root.map(|root| root.to_string_lossy().into_owned()),
         force: false,
         maintenance_notice: false,
+        maintenance_budget_secs: None,
         dispatch_origin: None,
     }
 }
@@ -1442,6 +1443,7 @@ fn test_handle_request_dispatch_sweep_accepts_prset() {
             workspace_root: None,
             force: false,
             maintenance_notice: false,
+            maintenance_budget_secs: None,
             dispatch_origin: None,
         },
         &ctx.terminal_manager,
@@ -1648,6 +1650,7 @@ async fn dispatch_sweep_nonblocking_burst_acks_well_under_the_client_deadline() 
                 false,
                 crate::sweep_registry::DispatchOrigin::Unknown,
                 None,
+                None,
             )
             .await
         }));
@@ -1762,6 +1765,7 @@ async fn list_sweeps_is_not_starved_behind_a_concurrent_dispatch_burst() {
                 None,
                 false,
                 crate::sweep_registry::DispatchOrigin::Unknown,
+                None,
                 None,
             )
             .await
@@ -1949,6 +1953,7 @@ fn test_dispatch_sweep_serde_round_trip_with_model() {
         workspace_root: None,
         force: false,
         maintenance_notice: false,
+        maintenance_budget_secs: None,
         dispatch_origin: None,
     };
     let json = serde_json::to_string(&request).expect("serialize");
@@ -1981,6 +1986,7 @@ fn test_dispatch_sweep_serde_round_trip_without_model() {
         workspace_root: None,
         force: false,
         maintenance_notice: false,
+        maintenance_budget_secs: None,
         dispatch_origin: None,
     };
     let json = serde_json::to_string(&request).expect("serialize");
@@ -2020,6 +2026,7 @@ fn test_dispatch_sweep_serde_round_trip_with_effort() {
         workspace_root: None,
         force: false,
         maintenance_notice: false,
+        maintenance_budget_secs: None,
         dispatch_origin: None,
     };
     let json = serde_json::to_string(&request).expect("serialize");
@@ -2044,6 +2051,7 @@ fn test_dispatch_sweep_serde_round_trip_with_empty_effort() {
         workspace_root: None,
         force: false,
         maintenance_notice: false,
+        maintenance_budget_secs: None,
         dispatch_origin: None,
     };
     let json = serde_json::to_string(&request).expect("serialize");
@@ -2086,6 +2094,7 @@ fn test_dispatch_sweep_serde_round_trip_with_depends_on() {
         workspace_root: None,
         force: false,
         maintenance_notice: false,
+        maintenance_budget_secs: None,
         dispatch_origin: None,
     };
     let json = serde_json::to_string(&request).expect("serialize");

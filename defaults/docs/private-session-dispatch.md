@@ -354,9 +354,9 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   `LOOM_SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS`. The master
   `scratchReclaim.enabled` / `LOOM_SCRATCH_RECLAIM` switch must also allow
   reclaim.
-- **Where the turn runs.** A job admission — the daemon's seat selection and
-  `accounts session job` alike — that has just taken the seat's lease and
-  proven the container running and idle takes **one turn of the same leased,
+- **Where the turn runs.** The daemon, `accounts session job` and direct worker
+  launchers all use the same turn. After acquiring the seat lease and
+  proving the container is running and idle, admission takes **one turn of the same leased,
   idle-only verb the walk runs**, then begins the job. It is the moment
   between two jobs. A diagnostic `roles draw --explain` checks seat availability
   without taking this turn. The job in flight holds the lease until it ends, so an
@@ -380,9 +380,12 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   window is capped at 600 seconds. Admission requires an image that supports
   `seat-reclaim-clock --with-boot-id`. Older images retain the periodic
   walk's version-probed compatibility path.
-- **Dispatch acknowledgement.** The CLI and MCP add the window advertised by
-  the daemon to their ordinary dispatch timeout. Clients that expect a single
-  reply skip the optional turn and still have to settle any earlier launch.
+- **Dispatch acknowledgement.** The CLI adds the advertised maintenance window
+  to its ordinary dispatch timeout. The MCP tool offers up to 25 seconds for
+  maintenance and receives a single reply, within its default client's
+  60-second deadline. A larger ordinary acknowledgement budget reduces the
+  MCP offer. Legacy clients skip the optional turn. Every admission still
+  has to settle any earlier launch.
 - **Recoverable.** Admission keeps the queued job's clone out of tree and
   whole-clone eviction. Reclaim's Git checks disable optional index locks.
   Removing a linked worktree during admission stages its checkout and then
@@ -390,7 +393,8 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   after cancellation. The next reclaim collects detached files in slots
   reserved by Loom and leaves unmarked directories alone. Worktrees with
   uninitialized submodules remain eligible. Reclaim preserves populated
-  submodules and local changes.
+  submodules and local changes. Scratch reclaim leaves registered worktrees
+  and their containing directories for the Git-aware reap.
 - **Paced.** A walk or opted-in admission reserves the seat's next eligible
   time in `seat-maintenance.json` under the seat lease before the verb runs.
   At completion the full cooldown starts. The workspace that initiated
@@ -403,9 +407,11 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   maintenance when it cannot read or reserve the seat's turn.
 - **Telemetry.** Admission reports the turn and its individual removals
   independently of job preparation. With OTLP enabled, `accounts session job`
-  releases the seat before waiting for reporting to finish and draining its
-  per-seat queue, including when preparation fails. Unsent spans stay queued
-  for the next enabled job in that workspace.
+  and named `session-exec host` release the seat before waiting for reporting
+  to finish and draining the per-seat queue, including when preparation fails.
+  Unsent spans stay queued for the next enabled job in that workspace. A direct launcher
+  that prepares a seat before replacing its process journals the completed
+  spans for daemon backfill.
 - **Stopped seats stay operator-triggered.** Nothing here starts a container,
   execs into one that is down, or touches its volume: the walk still skips a
   stopped seat `skip(stopped)` and a present-but-exited one `skip(not-idle)`,

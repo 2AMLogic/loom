@@ -8,16 +8,19 @@ use std::process::Command;
 
 #[must_use]
 pub fn enabled(root: &Path) -> bool {
-    let config = super::read_config(root);
+    enabled_for(&super::read_config(root))
+}
+
+pub(crate) fn enabled_for(config: &super::ObservabilityConfig) -> bool {
     // Tracing rides the OTLP sink (#4858/#8756): enabled when at least one
     // CONFIGURED exporter is otlp and resolves a valid endpoint of its own.
-    super::resolve_enabled(&config)
-        && super::resolve_exporters(&config).into_iter().any(|entry| {
+    super::resolve_enabled(config)
+        && super::resolve_exporters(config).into_iter().any(|entry| {
             entry.kind == super::ExporterKind::Otlp
                 && entry
                     .endpoint
                     .as_deref()
-                    .or(super::resolve_endpoint(&config).as_deref())
+                    .or(super::resolve_endpoint(config).as_deref())
                     .is_some_and(valid_endpoint)
         })
 }

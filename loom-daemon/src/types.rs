@@ -93,6 +93,10 @@ pub enum Request {
         /// Accept one DispatchMaintenanceWindow frame before the final dispatch reply.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         maintenance_notice: bool,
+        /// Cap the workspace's optional turn for a caller with a fixed deadline.
+        /// Zero disables the turn; this field alone still requests a single reply.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        maintenance_budget_secs: Option<u64>,
         kind: SweepKind,
         idempotency_key: Option<String>,
         #[serde(default)]

@@ -25,6 +25,7 @@ fn build_dispatch_request(
 ) -> Request {
     Request::DispatchSweep {
         maintenance_notice: true,
+        maintenance_budget_secs: None,
         kind: SweepKind::Issue(issue),
         // The daemon derives its own idempotency key from the issue when this is
         // absent; an operator dispatching by hand has no key to supply.
@@ -626,6 +627,7 @@ mod dispatch_tests {
                 serde_json::from_str(&request),
                 Ok(Request::DispatchSweep {
                     maintenance_notice: true,
+                    maintenance_budget_secs: None,
                     ..
                 })
             ));

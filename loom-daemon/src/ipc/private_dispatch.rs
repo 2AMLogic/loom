@@ -15,6 +15,7 @@ pub(super) async fn dispatch_sweep_nonblocking(
     force: bool,
     origin: crate::sweep_registry::DispatchOrigin,
     notice: Option<&mut tokio::net::unix::OwnedWriteHalf>,
+    maintenance_budget_secs: Option<u64>,
 ) -> Response {
     // GitHub rate-limit circuit breaker (#4429/#4440/#4666), then
     // dispatch-only resolution (Issue #4299) — unchanged, and shared with
@@ -30,11 +31,13 @@ pub(super) async fn dispatch_sweep_nonblocking(
         Err(response) => return response,
     };
 
-    // Only a client that can read the notice may incur the extra delay.
-    // Resolve the daemon's config and environment once, on the routed workspace.
-    let maintenance = if let Some(writer) = notice {
+    // A client either accepts the CLI notice or declares spare time in its
+    // fixed deadline. Legacy clients with neither field skip the optional turn.
+    let maintenance = if maintenance_budget_secs != Some(0)
+        && (notice.is_some() || maintenance_budget_secs.is_some())
+    {
         let config_target = Arc::clone(&target);
-        let window = match tokio::task::spawn_blocking(move || {
+        let mut window = match tokio::task::spawn_blocking(move || {
             let root = config_target
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -48,7 +51,10 @@ pub(super) async fn dispatch_sweep_nonblocking(
             Ok(window) => window,
             Err(error) => return dispatch_error_response(&kind, error.into()),
         };
-        if let Some(duration) = window.duration() {
+        if let Some(seconds) = maintenance_budget_secs {
+            window.limit_turn(seconds);
+        }
+        if let (Some(writer), Some(duration)) = (notice, window.duration()) {
             let frame = Response::DispatchMaintenanceWindow {
                 seconds: duration.as_secs(),
             };

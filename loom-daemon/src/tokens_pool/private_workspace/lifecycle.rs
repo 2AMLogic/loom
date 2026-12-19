@@ -1716,15 +1716,7 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
         // Before the lease and any clone: an excluded forge never reaches git.
         check_firewall(workspace, &identify(&target.repository)?)?;
     }
-    let effective = crate::config_resolver::resolve_effective_config(workspace);
-    let maintenance = super::seat_reclaim::AdmissionWindow::from_effective_config(&effective);
-    let telemetry = maintenance.duration().and_then(|_| {
-        crate::observability::standalone_ops::JobExport::register(
-            crate::observability::from_effective_config(&effective),
-            workspace,
-            format!("session-job-{}", config.account),
-        )
-    });
+    let maintenance = super::seat_reclaim::AdmissionWindow::standalone(workspace, &config.account);
     let lease = lease::Lease::acquire(&dir)?;
     let state = docker::inspect(&config.container)?
         .context("private session is stopped; start it first")?;
@@ -1735,25 +1727,16 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
     {
         bail!("private session is not running and idle; refuse job admission");
     }
-    let mut audit = super::seat_reclaim::AdmissionAudit::default();
-    let result = super::seat_reclaim::maintenance_turn(
+    super::seat_reclaim::maintenance_turn(
         workspace,
         &config,
         &target,
         &dir,
         &state,
         &maintenance,
-        |report| audit.start(report),
+        |report| maintenance.report(report),
     )
-    .and_then(|_| run_leased_job(workspace, &config, &target, &lease, &state, args));
-    drop(lease);
-    audit.finish();
-    if let Some(export) = telemetry {
-        if let Err(error) = export.flush(std::time::Duration::from_secs(2)) {
-            log::warn!("could not flush session job telemetry: {error}");
-        }
-    }
-    result
+    .and_then(|_| run_leased_job(workspace, &config, &target, &lease, &state, args))
 }
 
 fn run_leased_job(

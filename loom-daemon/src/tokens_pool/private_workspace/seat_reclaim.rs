@@ -485,13 +485,22 @@ fn reclaim_scratch(
     now: DateTime<Utc>,
     outcome: &mut SeatReclaimOutcome,
 ) {
+    // A checkout rooted at a scratch inventory directory owns its contents.
+    if root.join(".git").symlink_metadata().is_ok() {
+        return;
+    }
     let max_age_secs = max_age_secs.max(0);
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(root.join("cache")) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if is_step_scratch_name(&name) {
-                candidates.push(entry.path());
+    let cache = root.join("cache");
+    if cache.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+        && cache.join(".git").symlink_metadata().is_err()
+    {
+        if let Ok(entries) = std::fs::read_dir(&cache) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if is_step_scratch_name(&name) {
+                    candidates.push(entry.path());
+                }
             }
         }
     }
@@ -503,9 +512,10 @@ fn reclaim_scratch(
             }
         }
     }
+    let worktrees = std::cell::OnceCell::new();
     for path in candidates {
         outcome.scratch_scanned += 1;
-        let Ok(metadata) = std::fs::metadata(&path) else {
+        let Ok(metadata) = path.symlink_metadata() else {
             continue;
         };
         let Ok(modified) = metadata.modified() else {
@@ -516,12 +526,27 @@ fn reclaim_scratch(
         if !crate::scratch_reclaim::is_reclaimable_age(age_secs, max_age_secs) {
             continue;
         }
-        let bytes = if path.is_dir() {
+        let directory = metadata.is_dir();
+        if directory {
+            // Registered checkouts go through the Git worktree safety gates.
+            // Preserve the candidate if it is or contains a checkout, or if
+            // the registrations could not be read.
+            let Ok(registered) = worktrees.get_or_init(|| registered_worktree_paths(root)) else {
+                continue;
+            };
+            if registered
+                .iter()
+                .any(|checkout| checkout.starts_with(&path) || path.starts_with(checkout))
+            {
+                continue;
+            }
+        }
+        let bytes = if directory {
             crate::fs_util::dir_size_bytes(&path).unwrap_or(0)
         } else {
             metadata.len()
         };
-        let removed = if path.is_dir() {
+        let removed = if directory {
             std::fs::remove_dir_all(&path)
         } else {
             std::fs::remove_file(&path)
@@ -554,23 +579,13 @@ struct VolumeClone {
     is_primary: bool,
 }
 
-/// Every clone of the volume with its recorded repository: the legacy primary
-/// (`repo`, identity at the volume root) and each `work/<slug>` carrying a
-/// `work/.identity/<slug>.json` record. A staging dir (`.cloning-*`) and an
-/// unrecorded directory are not ours to touch and are not enumerated.
-fn volume_clones(root: &Path) -> Vec<VolumeClone> {
+/// Clone paths in the volume's primary and additional-clone layout, with
+/// their expected identity record paths. Excludes transient clone staging.
+fn volume_clone_paths(root: &Path) -> Vec<(PathBuf, PathBuf, bool)> {
     let mut clones = Vec::new();
-    let primary_record = root.join("identity.json");
     let primary = root.join("repo");
     if primary.is_dir() {
-        if let Ok(Some((repository, _))) = repository::recorded_identity(&primary_record) {
-            clones.push(VolumeClone {
-                path: primary,
-                repository,
-                identity_record: primary_record,
-                is_primary: true,
-            });
-        }
+        clones.push((primary, root.join("identity.json"), true));
     }
     let work = root.join("work");
     let identities = work.join(".identity");
@@ -580,21 +595,48 @@ fn volume_clones(root: &Path) -> Vec<VolumeClone> {
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if !entry.path().is_dir() || !super::safe_segment(name) || name.contains("..") {
-                continue;
-            }
-            let record = identities.join(format!("{name}.json"));
-            if let Ok(Some((repository, _))) = repository::recorded_identity(&record) {
-                clones.push(VolumeClone {
-                    path: entry.path(),
-                    repository,
-                    identity_record: record,
-                    is_primary: false,
-                });
+            if entry.path().is_dir() && super::safe_segment(name) && !name.contains("..") {
+                clones.push((entry.path(), identities.join(format!("{name}.json")), false));
             }
         }
     }
     clones
+}
+
+/// Worktree reaping and clone eviction require a recorded repository
+/// identity. Scratch protection can also use Git state from a clone whose
+/// identity record is missing or unreadable.
+fn volume_clones(root: &Path) -> Vec<VolumeClone> {
+    volume_clone_paths(root)
+        .into_iter()
+        .filter_map(|(path, identity_record, is_primary)| {
+            let (repository, _) = repository::recorded_identity(&identity_record).ok()??;
+            Some(VolumeClone {
+                path,
+                repository,
+                identity_record,
+                is_primary,
+            })
+        })
+        .collect()
+}
+
+fn registered_worktree_paths(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for (clone, identity, _) in volume_clone_paths(root) {
+        if !clone.join(".git").exists() && !identity.exists() {
+            continue;
+        }
+        for entry in repository::worktree_entries(&clone)? {
+            if let Ok(canonical) = entry.path.canonicalize() {
+                if canonical != entry.path {
+                    paths.push(canonical);
+                }
+            }
+            paths.push(entry.path);
+        }
+    }
+    Ok(paths)
 }
 
 /// The merged-only reap. A Git error no longer aborts the verb past the
@@ -1451,6 +1493,30 @@ impl SeatReclaimReport {
     }
 }
 
+enum SeatSpans {
+    Ops,
+    Journal(Vec<crate::telemetry::trace::SpanRecord>),
+}
+
+impl SeatSpans {
+    fn emit(
+        &mut self,
+        build: impl FnOnce() -> crate::telemetry::trace::SpanRecord,
+    ) -> Option<crate::telemetry::trace::TraceId> {
+        use crate::observability::ops;
+        if matches!(self, Self::Ops) && !ops::spans_exported() {
+            return None;
+        }
+        let span = build();
+        let trace_id = span.context.trace_id.clone();
+        match self {
+            Self::Ops => ops::emit_span(span),
+            Self::Journal(records) => records.push(span),
+        }
+        Some(trace_id)
+    }
+}
+
 /// Publish one seat's completed outcome (#14889): the two per-seat
 /// `reaper.pass` summaries (phases, counts and byte totals exactly as
 /// before), one `reaper.removal` span and one info line per removed item,
@@ -1462,6 +1528,15 @@ pub(super) fn report_seat(
     account: &str,
     outcome: &SeatReclaimOutcome,
     elapsed: std::time::Duration,
+) {
+    report_seat_with_spans(account, outcome, elapsed, &mut SeatSpans::Ops);
+}
+
+fn report_seat_with_spans(
+    account: &str,
+    outcome: &SeatReclaimOutcome,
+    elapsed: std::time::Duration,
+    spans: &mut SeatSpans,
 ) {
     use crate::observability::ops::reaper;
 
@@ -1481,41 +1556,54 @@ pub(super) fn report_seat(
         .iter()
         .map(String::as_str)
         .collect();
-    reaper::publish(
-        &seat,
-        &reaper::Pass {
-            class: "seat",
-            phase: reaper::PHASE_REAP,
-            scanned: outcome.worktrees_scanned,
-            removed: outcome.worktrees_removed,
-            failed: outcome.worktrees_failed,
-            preserved: preserved.clone(),
-            bytes: worktree_bytes,
-            backed_up: 0,
-            backup_refs: Vec::new(),
-        },
-    );
-    reaper::publish(
-        &seat,
-        &reaper::Pass {
-            class: "seat",
-            phase: reaper::PHASE_RECLAIM,
-            scanned: outcome.scratch_scanned + outcome.trees_scanned + outcome.clones_scanned,
-            removed: outcome.scratch_removed + outcome.trees_removed + outcome.clones_removed,
-            failed: outcome.trees_failed + outcome.clones_failed,
-            preserved: trees_preserved
-                .iter()
-                .copied()
-                .chain(clones_preserved.iter().copied())
-                .collect(),
-            bytes: outcome.scratch_bytes + outcome.tree_bytes + outcome.clone_bytes,
-            backed_up: 0,
-            backup_refs: Vec::new(),
-        },
-    );
+    spans.emit(|| {
+        reaper::pass_span(
+            &seat,
+            &reaper::Pass {
+                class: "seat",
+                phase: reaper::PHASE_REAP,
+                scanned: outcome.worktrees_scanned,
+                removed: outcome.worktrees_removed,
+                failed: outcome.worktrees_failed,
+                preserved: preserved.clone(),
+                bytes: worktree_bytes,
+                backed_up: 0,
+                backup_refs: Vec::new(),
+            },
+            Utc::now(),
+        )
+    });
+    spans.emit(|| {
+        reaper::pass_span(
+            &seat,
+            &reaper::Pass {
+                class: "seat",
+                phase: reaper::PHASE_RECLAIM,
+                scanned: outcome.scratch_scanned + outcome.trees_scanned + outcome.clones_scanned,
+                removed: outcome.scratch_removed + outcome.trees_removed + outcome.clones_removed,
+                failed: outcome.trees_failed + outcome.clones_failed,
+                preserved: trees_preserved
+                    .iter()
+                    .copied()
+                    .chain(clones_preserved.iter().copied())
+                    .collect(),
+                bytes: outcome.scratch_bytes + outcome.tree_bytes + outcome.clone_bytes,
+                backed_up: 0,
+                backup_refs: Vec::new(),
+            },
+            Utc::now(),
+        )
+    });
     for item in &outcome.removed {
         let mut line = item.describe();
-        if let Some(trace_id) = reaper::publish_removal(&seat, &item.removal()) {
+        let removal = item.removal();
+        let trace_id = match spans {
+            SeatSpans::Ops => reaper::publish_removal(&seat, &removal),
+            SeatSpans::Journal(_) => {
+                spans.emit(|| reaper::removal_span(&seat, &removal, Utc::now()))
+            }
+        };
+        if let Some(trace_id) = trace_id {
             line.push_str(", trace_id=");
             line.push_str(trace_id.as_str());
         }
@@ -2203,6 +2291,7 @@ pub(crate) type AdmissionBudget = std::cell::OnceCell<AdmissionWindow>;
 pub(crate) struct AdmissionWindow {
     deadline: std::cell::OnceCell<Instant>,
     turn: Option<TurnSettings>,
+    audit: std::cell::RefCell<AdmissionAudit>,
 }
 
 #[derive(Clone, Copy)]
@@ -2230,11 +2319,26 @@ impl AdmissionWindow {
         Self {
             deadline: Default::default(),
             turn: None,
+            audit: Default::default(),
         }
     }
 
     pub(crate) fn new(workspace: &Path) -> Self {
-        Self::from_effective_config(&crate::config_resolver::resolve_effective_config(workspace))
+        use crate::observability;
+        let effective = crate::config_resolver::resolve_effective_config(workspace);
+        let mut window = Self::from_effective_config(&effective);
+        // A direct launcher can prepare a seat and then exec, with no ops
+        // sink of its own. Journal its spans for daemon backfill in one batch.
+        if window.turn.is_some()
+            && !observability::ops::spans_exported()
+            && observability::tracing::enabled_for(&observability::from_effective_config(
+                &effective,
+            ))
+        {
+            window.audit.get_mut().delivery =
+                AuditDelivery::TraceJournal(workspace.join(".loom/logs/trace-context"));
+        }
+        window
     }
 
     pub(super) fn from_effective_config(effective: &serde_json::Value) -> Self {
@@ -2249,7 +2353,36 @@ impl AdmissionWindow {
         Self {
             deadline: Default::default(),
             turn,
+            audit: Default::default(),
         }
+    }
+
+    pub(crate) fn limit_turn(&mut self, seconds: u64) {
+        if seconds == 0 {
+            self.turn = None;
+        } else if let Some(turn) = &mut self.turn {
+            turn.duration = turn.duration.min(Duration::from_secs(seconds));
+        }
+    }
+
+    /// Declare this before acquiring the account lease. The standalone
+    /// process drains reports on exit, after all lease holders are dropped.
+    pub(super) fn standalone(workspace: &Path, account: &str) -> Self {
+        let effective = crate::config_resolver::resolve_effective_config(workspace);
+        let mut window = Self::from_effective_config(&effective);
+        if window.turn.is_some() {
+            let export = crate::observability::standalone_ops::JobExport::register(
+                crate::observability::from_effective_config(&effective),
+                workspace,
+                format!("session-job-{account}"),
+            );
+            window.audit.get_mut().delivery = AuditDelivery::Standalone(export.map(Box::new));
+        }
+        window
+    }
+
+    pub(super) fn report(&self, report: AdmissionReport) {
+        self.audit.borrow_mut().start(report);
     }
 }
 
@@ -2363,8 +2496,12 @@ pub(super) struct AdmissionReport {
 }
 
 impl AdmissionReport {
-    fn publish(self) {
+    fn publish(self, journal_dir: Option<&Path>) {
         use crate::observability::ops::reaper;
+        let mut spans = match journal_dir {
+            Some(_) => SeatSpans::Journal(Vec::new()),
+            None => SeatSpans::Ops,
+        };
 
         let Self {
             account,
@@ -2375,23 +2512,29 @@ impl AdmissionReport {
         } = self;
         let (bytes, scratch_removed, worktrees_removed, trees_removed, clones_removed) =
             freed(turn.ran());
-        reaper::publish_seat_reclaim([reaper::SeatAttempt {
-            account: &account,
-            outcome: turn.token(),
-            trigger: reaper::SEAT_TRIGGER_ADMISSION,
-            image: image.as_deref(),
-            bytes,
-            scratch_removed,
-            worktrees_removed,
-            trees_removed,
-            clones_removed,
-            elapsed,
-            walk_unreachable: None,
-        }]);
+        spans.emit(|| {
+            reaper::seat_reclaim_span(
+                &reaper::SeatAttempt {
+                    account: &account,
+                    outcome: turn.token(),
+                    trigger: reaper::SEAT_TRIGGER_ADMISSION,
+                    image: image.as_deref(),
+                    bytes,
+                    scratch_removed,
+                    worktrees_removed,
+                    trees_removed,
+                    clones_removed,
+                    elapsed,
+                    walk_unreachable: None,
+                },
+                &crate::host_identity::host_identity(),
+                Utc::now(),
+            )
+        });
         let took = secs_fmt(elapsed);
         match &turn {
             MaintenanceTurn::Ran(outcome) => {
-                report_seat(&account, outcome, elapsed);
+                report_seat_with_spans(&account, outcome, elapsed, &mut spans);
                 log::info!(
                     "private_workspace seat_reclaim: maintenance turn for seat {account} ran in \
                      {took} within the {}s window, before its job admission (#17486)",
@@ -2416,37 +2559,55 @@ impl AdmissionReport {
             }
             MaintenanceTurn::Off | MaintenanceTurn::Recent => unreachable!("no turn was taken"),
         }
+        if let (Some(dir), SeatSpans::Journal(records)) = (journal_dir, spans) {
+            let path = dir.join(format!("seat-admission-{}.jsonl", uuid::Uuid::new_v4()));
+            let journal = crate::telemetry::trace::journal::Journal::from_path(path);
+            if let Err(error) = journal.append_completed_batch(records) {
+                log::warn!("could not journal seat reclaim spans: {error}");
+            }
+        }
     }
 }
 
 /// Reporting can write one durable record per removed item. Keep that IO
-/// off the admission path. A short-lived CLI joins its reporter after the
-/// account lease is released and before flushing the export queue.
+/// off preparation. Short-lived callers join before leaving their process.
 #[derive(Default)]
-pub(super) struct AdmissionAudit {
-    worker: Option<std::thread::JoinHandle<()>>,
-    deferred: Option<AdmissionReport>,
+enum AuditDelivery {
+    #[default]
+    Background,
+    Standalone(Option<Box<crate::observability::standalone_ops::JobExport>>),
+    TraceJournal(PathBuf),
+}
+
+#[derive(Default)]
+struct AdmissionAudit {
+    delivery: AuditDelivery,
+    workers: Vec<std::thread::JoinHandle<()>>,
+    deferred: Vec<AdmissionReport>,
 }
 
 impl AdmissionAudit {
-    pub(super) fn start(&mut self, report: AdmissionReport) {
-        let pending = report.clone();
-        match std::thread::Builder::new()
-            .name("seat-reclaim-audit".into())
-            .spawn(move || pending.publish())
-        {
-            Ok(worker) => self.worker = Some(worker),
-            Err(error) => {
-                self.deferred = Some(report);
-                log::warn!("could not start seat reclaim reporter: {error}");
-            }
+    fn journal_dir(&self) -> Option<&Path> {
+        match &self.delivery {
+            AuditDelivery::TraceJournal(dir) => Some(dir),
+            _ => None,
         }
     }
 
-    pub(super) fn finish(mut self) {
-        if let Some(worker) = self.worker.take() {
-            if worker.join().is_err() {
-                log::warn!("seat reclaim reporter panicked");
+    fn start(&mut self, report: AdmissionReport) {
+        let pending = report.clone();
+        let journal_dir = self.journal_dir().map(Path::to_owned);
+        match std::thread::Builder::new()
+            .name("seat-reclaim-audit".into())
+            .spawn(move || pending.publish(journal_dir.as_deref()))
+        {
+            Ok(worker) if !matches!(self.delivery, AuditDelivery::Background) => {
+                self.workers.push(worker);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                self.deferred.push(report);
+                log::warn!("could not start seat reclaim reporter: {error}");
             }
         }
     }
@@ -2454,10 +2615,18 @@ impl AdmissionAudit {
 
 impl Drop for AdmissionAudit {
     fn drop(&mut self) {
-        // If the worker could not start, retain the audit and publish at
-        // the end of the caller's work instead of blocking preparation.
-        if let Some(report) = self.deferred.take() {
-            report.publish();
+        for worker in self.workers.drain(..) {
+            if worker.join().is_err() {
+                log::warn!("seat reclaim reporter panicked");
+            }
+        }
+        for report in std::mem::take(&mut self.deferred) {
+            report.publish(self.journal_dir());
+        }
+        if let AuditDelivery::Standalone(Some(export)) = std::mem::take(&mut self.delivery) {
+            if let Err(error) = export.flush(Duration::from_secs(2)) {
+                log::warn!("could not flush session job telemetry: {error}");
+            }
         }
     }
 }
@@ -2477,15 +2646,9 @@ mod tests {
         state: &serde_json::Value,
         admission: &AdmissionWindow,
     ) -> anyhow::Result<MaintenanceTurn> {
-        super::maintenance_turn(
-            workspace,
-            config,
-            target,
-            dir,
-            state,
-            admission,
-            AdmissionReport::publish,
-        )
+        super::maintenance_turn(workspace, config, target, dir, state, admission, |report| {
+            report.publish(None)
+        })
     }
 
     /// The volume fixture: a remote, a prepared primary clone (`repo` with
@@ -2900,6 +3063,68 @@ mod tests {
     }
 
     #[test]
+    fn scratch_reclaim_preserves_locked_worktrees_and_their_parent_directories() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let top_level = volume.root.join("issue-42");
+        let parent = volume.root.join("cache/judge-43");
+        let nested = parent.join("checkout");
+        std::fs::create_dir_all(&parent).unwrap();
+        for checkout in [&top_level, &nested] {
+            raw_git(
+                &volume.repo(),
+                &[
+                    "worktree",
+                    "add",
+                    "--detach",
+                    "--lock",
+                    checkout.to_str().unwrap(),
+                ],
+            );
+            std::fs::write(checkout.join("draft"), "untracked work").unwrap();
+        }
+
+        let scratch = volume.root.join("cache/builder-44");
+        let now = Utc::now();
+        for path in [&top_level, &parent] {
+            set_mtime(path, now - Duration::days(2));
+        }
+        for admission_target in [None, Some(PathBuf::from("repo"))] {
+            std::fs::create_dir(&scratch).unwrap();
+            set_mtime(&scratch, now - Duration::days(2));
+            let mut settings = args(86_400, 3600);
+            settings.admission_target = admission_target;
+            let outcome = seat_reclaim(
+                &volume.root,
+                &settings,
+                &|_, _, _, _| panic!("a locked checkout must never reach the PR lookup"),
+                now,
+            )
+            .unwrap();
+            assert_eq!(outcome.scratch_removed, 1, "{outcome:?}");
+            assert_eq!(outcome.worktrees_removed, 0);
+            assert_eq!(outcome.preserved, ["worktree locked (in use)"; 2]);
+            assert!(!scratch.exists());
+            for checkout in [&top_level, &nested] {
+                assert_eq!(
+                    std::fs::read_to_string(checkout.join("draft")).unwrap(),
+                    "untracked work"
+                );
+            }
+        }
+
+        // Missing Loom metadata limits the Git-aware reap, but does not make
+        // either registered checkout eligible as scratch.
+        std::fs::rename(volume.root.join("identity.json"), volume.root.join("identity.saved"))
+            .unwrap();
+        let mut outcome = SeatReclaimOutcome::default();
+        reclaim_scratch(&volume.root, 86_400, now, &mut outcome);
+        assert_eq!(outcome.scratch_removed, 0);
+        assert!(top_level.join("draft").is_file());
+        assert!(nested.join("draft").is_file());
+    }
+
+    #[test]
     fn a_dirty_seat_still_reclaims_its_scratch() {
         let _fork = super::super::tests::fork_guard();
         let volume = Volume::new();
@@ -3139,8 +3364,11 @@ mod tests {
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::write(cache.join("sta-6421"), "4 GB").unwrap();
         set_mtime(&cache.join("sta-6421"), Utc::now() - Duration::hours(48));
-        // A recorded clone that is not a git repository: the worktree half's
-        // Git inspection fails on it.
+        let unchecked_dir = cache.join("judge-6422");
+        std::fs::create_dir(&unchecked_dir).unwrap();
+        set_mtime(&unchecked_dir, Utc::now() - Duration::hours(48));
+        // A recorded clone that is not a git repository: its registrations
+        // cannot be checked, so file cleanup can proceed but directories stay.
         let work = volume.root.join("work");
         std::fs::create_dir_all(work.join(".identity")).unwrap();
         std::fs::create_dir_all(work.join("broken-clone")).unwrap();
@@ -3165,6 +3393,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outcome.scratch_removed, 1, "{:?}", outcome);
+        assert!(!cache.join("sta-6421").exists());
+        assert!(unchecked_dir.exists());
         assert!(
             outcome
                 .inspection_error

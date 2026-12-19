@@ -306,29 +306,6 @@ async function main() {
   for (const s of heldReplySockets) s.destroy();
   await closeServer(persistentServer);
 
-  const request = { type: "DispatchSweep", payload: { maintenance_notice: true } };
-  const notice = JSON.stringify({ type: "DispatchMaintenanceWindow", payload: { seconds: 1 } });
-  const dispatched = JSON.stringify({ type: "SweepDispatched", payload: { sweep_id: "maintained" } });
-  for (const delay of [0, 650]) {
-    const server = await startStubServer(sockPath, (sock) => {
-      sock.once("data", () => {
-        if (delay === 0) {
-          sock.end(notice + "\n" + dispatched + "\n");
-        } else {
-          sock.write(notice + "\n");
-          setTimeout(() => sock.end(dispatched + "\n"), delay);
-        }
-      });
-    });
-    try {
-      const reply = await sendDaemonRequest(request, TIMEOUT);
-      check(`maintenance notice followed by the final ack (delay=${delay}ms)`,
-        reply.type === "SweepDispatched" && reply.payload.sweep_id === "maintained");
-    } finally {
-      await closeServer(server);
-    }
-  }
-
   // Give the process a beat to confirm no lingering timer keeps it alive
   // (a leaked setTimeout would delay exit by the full timeout window).
   delete process.env.LOOM_SOCKET_PATH;

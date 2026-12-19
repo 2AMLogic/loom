@@ -420,6 +420,7 @@ impl Selection {
         issue: Option<u64>,
         owner: &str,
         need: ForgeNeed,
+        maintenance: &AdmissionBudget,
     ) -> Result<Option<Self>> {
         Self::prepare_with(
             root,
@@ -430,7 +431,7 @@ impl Selection {
             owner,
             SeatPolicy::Named(config),
             need,
-            &AdmissionBudget::new(),
+            maintenance,
         )
     }
 
@@ -725,7 +726,6 @@ impl Selection {
         // #17486: the seat's maintenance turn, if it is due one, runs here —
         // under this lease and idle proof, before the job begins — so the
         // verb runs between two jobs and this one is admitted right after.
-        let mut audit = super::seat_reclaim::AdmissionAudit::default();
         super::seat_reclaim::maintenance_turn(
             root,
             &config,
@@ -733,9 +733,7 @@ impl Selection {
             &dir,
             &state,
             window,
-            |report| {
-                audit.start(report);
-            },
+            |report| window.report(report),
         )?;
         let id = state["Id"].as_str().context("container ID missing")?;
         let mut job = lease::Job {

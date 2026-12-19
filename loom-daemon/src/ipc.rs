@@ -831,6 +831,7 @@ async fn handle_client(
             force,
             dispatch_origin,
             maintenance_notice,
+            maintenance_budget_secs,
         } = request
         {
             let response = dispatch_sweep_nonblocking(
@@ -847,6 +848,7 @@ async fn handle_client(
                 // #11444: absent on the wire records `unknown`, never `operator`.
                 crate::sweep_registry::DispatchOrigin::from_request(dispatch_origin),
                 maintenance_notice.then_some(&mut writer),
+                maintenance_budget_secs,
             )
             .await;
             let response_json = serde_json::to_string(&response)?;

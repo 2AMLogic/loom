@@ -1802,15 +1802,26 @@ pub(super) struct WorktreeEntry {
 }
 
 pub(super) fn worktree_entries(repo: &Path) -> Result<Vec<WorktreeEntry>> {
-    Ok(git(repo, &["worktree", "list", "--porcelain", "-z"])?
-        .split("\0\0")
-        .filter_map(|record| {
-            let mut fields = record.split('\0');
-            let path = PathBuf::from(fields.next()?.strip_prefix("worktree ")?);
-            let locked = fields.any(|field| field == "locked" || field.starts_with("locked "));
-            Some(WorktreeEntry { path, locked })
-        })
-        .collect())
+    let output = git_output(repo, &["worktree", "list", "--porcelain", "-z"], &[], &[])?;
+    let records = output
+        .strip_suffix(b"\0\0")
+        .context("incomplete Git worktree list")?;
+    let mut fields = records.split(|byte| *byte == 0);
+    let mut entries = Vec::new();
+    while let Some(header) = fields.next() {
+        let path = header
+            .strip_prefix(b"worktree ")
+            .context("invalid Git worktree header")?;
+        let mut locked = false;
+        for field in fields.by_ref().take_while(|field| !field.is_empty()) {
+            locked |= field == b"locked" || field.starts_with(b"locked ");
+        }
+        entries.push(WorktreeEntry {
+            path: PathBuf::from(OsStr::from_bytes(path)),
+            locked,
+        });
+    }
+    Ok(entries)
 }
 
 /// The dirty refusal names at most this many paths, so an operator can tell

@@ -448,16 +448,23 @@ request (`resolve_cli_dispatch_workspace` in `main.rs`). This is what makes
 daemon's own seeded default points elsewhere. A cwd outside every registered
 root leaves `--workspace` unset, and the daemon-side resolution above applies.
 
-**Dispatch acknowledgement timeout.** The CLI and MCP wait 30 seconds for the
-daemon to prepare the seat, claim the issue and start the child. A positive
-`LOOM_DAEMON_IPC_TIMEOUT_MS` can raise this initial timeout. When the target
-workspace enables admission maintenance, the daemon sends one
-`DispatchMaintenanceWindow` frame with the effective window in seconds.
-Both clients add that duration to the original deadline and keep waiting for
-the final dispatch result on the same connection. A 60-second maintenance
-window gives a default total of 90 seconds. Legacy clients receive a single
-reply and skip the optional turn. A timeout can occur after the daemon has
-accepted work. Check the sweep registry before retrying.
+**Dispatch acknowledgement timeout.** The CLI gives the daemon 30 seconds to
+prepare the seat, claim the issue and start the child. A positive
+`LOOM_DAEMON_IPC_TIMEOUT_MS` can raise that baseline. When the workspace enables
+admission maintenance, the daemon sends the CLI a `DispatchMaintenanceWindow`
+frame. The CLI adds that duration to its deadline.
+
+The MCP tool waits up to 55 seconds for a single daemon reply, leaving five
+seconds to return the result to a client with the SDK's default 60-second
+deadline. It offers the daemon up to 25 seconds for maintenance via
+`maintenance_budget_secs`. The daemon uses the smaller of that offer and the
+workspace's enabled maintenance window. A larger
+`LOOM_DAEMON_IPC_TIMEOUT_MS` reserves more of the 55 seconds for the ordinary
+acknowledgement and reduces the offer, down to zero.
+
+Clients that send neither field and older daemons that do not recognize the
+offer reply without an optional turn. A timeout can occur after the daemon
+has accepted work. Check the sweep registry before retrying.
 
 **Replaces the hand-rolled pattern.** Before #3952 the only non-MCP alternative
 was to reproduce the daemon's dispatch by hand — flip the label, export
