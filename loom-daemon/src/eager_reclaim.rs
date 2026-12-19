@@ -1177,8 +1177,7 @@ mod tests {
                     clone_bytes: 0,
                     clones_preserved: Vec::new(),
                     removed: Vec::new(),
-                    inspection_error: None,
-                    checkouts: Vec::new(),
+                    ..SeatReclaimOutcome::default()
                 }),
                 elapsed: std::time::Duration::from_secs(2),
                 image: None,

@@ -247,13 +247,21 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   evicted clone whole, `.git` included (#16145, below). It never quarantines and
   never takes a backup; a worktree it cannot prove finished is preserved
   with a reason (dirty, unpublished, open PR, closed-unmerged, grace not
-  passed, state unreadable). Every linked checkout left in place is reported
-  with its seat-relative path and that reason — a removal the pass decided
-  on and `git worktree remove` refused included, with its cause, as its own
-  host warning — and a Git error that stops inspection names the checkout it
-  stopped at, marks the seat's `reaper.pass` spans
-  `loom.reaper.inspection_incomplete` and leaves every checkout after it
-  unevaluated (#17485). Likewise, an additional clone's working tree is
+  passed, state unreadable). A registered checkout inside a candidate or an
+  unfinished Git operation keeps the candidate in place. The PR lookup
+  requires the clone's current origin to match its recorded repository.
+  A detached candidate's PR marker must be a local, untracked regular file
+  with the format written by `pr-worktree.sh`.
+
+  Every linked checkout left in place is reported with its seat-relative
+  path and reason, including a separate host warning for a Git removal
+  refusal. Checkouts outside the seat are identified by clone, position in
+  Git's worktree listing, and basename. An inspection error names where
+  inspection stopped and sets `loom.reaper.inspection_incomplete` on the
+  affected `reaper.pass` span (#17485). If worktree inspection stops, the
+  clone eviction pass is skipped. An error during clone eviction names the
+  failed phase and clone and marks the reclaim span.
+  An additional clone's working tree is
   evicted only when the same cleanliness/unpublished check as
   `accounts session recover` passes — no linked worktree, no dirty files, no
   unpublished branch, no stranded detached commit, and no stash (#16145) — and

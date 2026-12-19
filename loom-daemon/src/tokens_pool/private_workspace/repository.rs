@@ -300,6 +300,21 @@ fn git_failure_cause(operation: &str, stderr: &[u8]) -> Option<&'static str> {
     Some(fallback)
 }
 
+fn worktree_removal_cause(stderr: &[u8]) -> Option<&'static str> {
+    for line in String::from_utf8_lossy(stderr).lines() {
+        if line == "fatal: working trees containing submodules cannot be moved or removed" {
+            return Some("initialized submodule");
+        }
+        if line.ends_with(" contains modified or untracked files, use --force to delete it") {
+            return Some("modified or untracked files");
+        }
+        if line.starts_with("fatal: cannot remove a locked working tree") {
+            return Some("worktree locked");
+        }
+    }
+    None
+}
+
 pub(super) fn git(root: &Path, args: &[&str]) -> Result<String> {
     git_envs(root, args, &[], &[])
 }
@@ -333,15 +348,25 @@ fn git_envs(
     for name in strip {
         command.env_remove(name);
     }
-    let operation = args.first().copied().unwrap_or("operation");
-    if operation == "push" {
+    let subcommand = match args {
+        ["-c", _, subcommand @ ..] => subcommand,
+        _ => args,
+    };
+    let operation = subcommand.first().copied().unwrap_or("operation");
+    let removing_worktree = subcommand.starts_with(&["worktree", "remove"]);
+    if operation == "push" || removing_worktree {
         command.env("LC_ALL", "C");
     }
     let result = command.output().context("start workspace Git operation")?;
     if !result.status.success() {
         // Neither URLs nor Git's stderr are emitted: a configured helper may
         // include a secret in its own diagnostic. Preserve the clone in place.
-        let cause = git_failure_cause(operation, &result.stderr)
+        let cause = if removing_worktree {
+            worktree_removal_cause(&result.stderr)
+        } else {
+            git_failure_cause(operation, &result.stderr)
+        };
+        let cause = cause
             .map(|cause| format!(", cause: {cause}"))
             .unwrap_or_default();
         bail!(
@@ -350,6 +375,10 @@ fn git_envs(
         );
     }
     String::from_utf8(result.stdout).context("workspace Git returned invalid text")
+}
+
+pub(super) fn origin_matches(repo: &Path, expected: &str) -> Result<bool> {
+    Ok(git(repo, &["remote", "get-url", "origin"])?.trim() == expected)
 }
 
 /// The Git child shape a relay-routed preparation read uses (#14935): the
@@ -587,7 +616,7 @@ fn prepare_revision(
     if Path::new(git(&repo, &["rev-parse", "--show-toplevel"])?.trim()).canonicalize()? != repo {
         bail!("workspace clone is not its own independent Git root");
     }
-    if git(&repo, &["remote", "get-url", "origin"])?.trim() != args.repository {
+    if !origin_matches(&repo, &args.repository)? {
         bail!("private clone origin changed; preserve work and restore its verified identity");
     }
     // A fresh clone borrows from its mirror: normalize the alternate git
