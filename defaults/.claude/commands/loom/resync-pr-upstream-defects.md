@@ -91,6 +91,38 @@ _resync_hit() {
   return 1
 }
 
+# _resync_blob_mode <root> <rev> <path> -- print the git tree mode of <path> at
+# <rev> when it is a blob (a symlink is 120000, a directory is no blob); nothing
+# otherwise. Reads the commit, never the checkout.
+_resync_blob_mode() {
+  local m t _
+  read -r m t _ < <(git -C "$1" ls-tree "$2" -- "$3" 2>/dev/null) || return 1
+  [[ "$t" == blob ]] && printf '%s\n' "$m"
+}
+
+# _resync_exact_pin <root> <rev> <installed-path> -- succeed when the pin file
+# AT <rev> pins <installed-path> by the installer's own is_ignored() rules, not
+# the wider _resync_hit aliases: for ".loom/hooks/x.sh" (rel "hooks/x.sh"), an
+# entry equal to the rel, equal to the path after one leading "./", or equal to
+# the rel after stripping one "./" and one ".loom/". Entries are trimmed of
+# [:space:] exactly as the installer does. The file is read from the commit, so
+# an ignored checkout-local pin file proves nothing.
+_resync_exact_pin() {
+  local line normalized rel="${3#.loom/}"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%%#*}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -z "$line" ]] && continue
+    normalized="${line#./}"; normalized="${normalized#.loom/}"
+    if [[ "$line" == "$rel" || "${line#./}" == "$3" \
+        || ( "$normalized" != "$line" && "$normalized" == */* && "$normalized" == "$rel" ) ]]; then
+      return 0
+    fi
+  done < <(git -C "$1" show "$2:.loom/resync-ignore" 2>/dev/null)
+  return 1
+}
+
 # _resync_retired_hit <retired-entries> <path> -- succeed when a listed retirement
 # installs at <path>. Entries are report-relative ("docs/eta.md"); the installer's
 # retired_target_path() maps them to the installed path (".loom/docs/eta.md"), so
@@ -111,23 +143,29 @@ _resync_retired_hit() {
   return 1
 }
 
-# _resync_settings_wiring <release-tree> <pr-head-checkout> <diff-base-commit>
+# _resync_settings_wiring <release-tree> <pr-head-checkout> <diff-base-commit> [<pins>]
 # -- succeed only when .claude/settings.json in the checkout is exactly what the
 # RELEASE's installer writes into the diff base's copy (#16491). The file is
 # repo-owned and is no byte-copy of any defaults/ file, so the proof replays
 # the installer: in a scratch directory, the base's settings plus the hook
-# scripts the head carries byte-identical to the release's defaults/hooks/ go
-# through the release's own ensure_project_hook_wiring, and the whole result
-# must equal the head's file as JSON (keys sorted, array order kept). A script
-# the head wires but does not carry verbatim is not in the replay, so the
-# comparison fails; so does any extra permission, hook, command or timeout.
+# scripts the head carries byte-identical to the release's defaults/hooks/ --
+# or pinned in the commits' .loom/resync-ignore (<pins> is no longer read: the
+# pin file comes from the base and HEAD trees, #17157) -- go through
+# the release's own ensure_project_hook_wiring, and the whole result must
+# equal the head's file as JSON (keys sorted, array order kept). The entry the
+# installer renders is a function of the hook's event and name alone, so a
+# pin, which by construction is not the release's bytes, cannot change what is
+# written for it. A script the head wires but carries in neither form, or as a
+# symlink, is not in the replay, so the comparison fails; so does any extra
+# permission, hook, command or timeout.
 # Nothing from the checkout is executed -- its settings are only parsed -- and
 # every write lands under the scratch directory. Any read, parse or provenance
 # failure fails: the caller reads that as dirty.
 _resync_settings_wiring() {
-  local rel root base lib head hooks scratch name rc=1
+  local rel root base pins lib head hooks scratch name mode rev rc=1
   rel="$(cd "${1:-}" 2>/dev/null && pwd)" && root="$(cd "${2:-}" 2>/dev/null && pwd)" || return 1
   base="${3:-}"
+  pins="${4:-}"
   [[ "$base" =~ ^[0-9a-f]{40,64}$ ]] || return 1             # a full commit id, never an option or a ref
   lib="$rel/scripts/install/provision-hooks.sh"; head="$root/.claude/settings.json"; hooks="$root/.loom/hooks"
   [[ -f "$lib" && -f "$head" && ! -L "$head" && ! -L "$root/.claude" ]] || return 1
@@ -147,8 +185,19 @@ _resync_settings_wiring() {
     # shellcheck source=/dev/null
     source "$lib" >/dev/null 2>&1 || exit 1
     for name in "${_PHOOK_NAMES[@]}"; do
-      [[ -f "$hooks/$name" && ! -L "$hooks/$name" && -f "$rel/defaults/hooks/$name" ]] || continue
-      cmp -s "$hooks/$name" "$rel/defaults/hooks/$name" || continue
+      [[ -f "$hooks/$name" && ! -L "$hooks/$name" ]] || continue
+      if ! cmp -s "$hooks/$name" "$rel/defaults/hooks/$name"; then
+        # A differing script is the repo's own only if a pin the repo already
+        # had (the commit's pin file at the base AND at HEAD, never the
+        # checkout's) names it and it is a regular file in both trees: the
+        # installer skips a pinned path, so a hook the PR first adds stays
+        # absent from the base's replay.
+        for rev in "$base" HEAD; do
+          mode="$(_resync_blob_mode "$root" "$rev" ".loom/hooks/$name")" || continue 2
+          [[ "$mode" == 100644 || "$mode" == 100755 ]] || continue 2
+          _resync_exact_pin "$root" "$rev" ".loom/hooks/$name" || continue 2
+        done
+      fi
       cp "$hooks/$name" ".loom/hooks/$name" || exit 1
     done
     ensure_project_hook_wiring "$scratch" >/dev/null 2>&1 || exit 1
@@ -406,7 +455,7 @@ resync_pr_scope() {
             # Only a MODIFIED settings file can be the installer's wiring of an
             # existing one; an added, removed or renamed one is not (#16491).
             [[ "$st" == modified && "$p" == .claude/settings.json ]] \
-              && _resync_settings_wiring "$rel" "$root" "$base" && cls=MANAGED
+              && _resync_settings_wiring "$rel" "$root" "$base" "$pins" && cls=MANAGED
             # An ADDED or MODIFIED .agents/hooks.json can be the installer's
             # loom-guards wiring (#17377); a removed or renamed one is not.
             [[ "$p" == .agents/hooks.json ]] \
@@ -508,15 +557,18 @@ byte-copy of `defaults/.claude/settings.json` (upstream carries no `hooks`
 block; the installer renders one), so the classifier replays the release's own
 `ensure_project_hook_wiring` in a scratch directory on the settings the PR's
 diff base carries, wiring only the `.loom/hooks/` scripts the head holds
-byte-identical to the release's `defaults/hooks/`, and requires the result to
-equal the head's file as JSON (key order ignored, array order kept). A match
-reads `MANAGED` and needs no hand-read. Anything else reads `OFF_SURFACE` and
-blocks, as before: an extra permission, hook, edited command or changed
-timeout; a wired script or launcher (`hook-wiring.sh`) that is not the
-release's; invalid or unreadable JSON; a missing `DIFF_BASE`; a pin on the file.
-An added, removed or renamed settings file never qualifies. A `dirty` line for
-this file therefore means the PR changed more than the installer's wiring, not
-that the proof is missing a case.
+byte-identical to the release's `defaults/hooks/` or that `.loom/resync-ignore`
+pins (#17157), and requires the result to equal the head's file as JSON (key
+order ignored, array order kept). A match reads `MANAGED` and needs no
+hand-read. Anything else reads `OFF_SURFACE` and blocks, as before: an extra
+permission, hook, edited command or changed timeout; a wired script that is
+neither the release's nor pinned, that is absent from the head, or that is a
+symlink; a launcher (`hook-wiring.sh`) that is not the release's, pin or no
+pin; invalid or unreadable JSON; a missing `DIFF_BASE`; a pin on the settings
+file itself. An added, removed or renamed settings file never qualifies. A
+`dirty` line for this file therefore means the PR changed more than the
+installer's wiring, or that the head wires a script no pin covers — a repo
+that pins a hook gets the same `MANAGED` as one that does not.
 
 **`.agents/hooks.json` is proven the same way when the PR *adds* or *modifies*
 it** (#17377). The Antigravity hook registration is a rendered JSON merge rather
