@@ -13,7 +13,7 @@
 //!
 //! # What is remembered
 //!
-//! [`ratification::scan`] is a pure function of the files at the PR's head
+//! [`ratification::scan_complete`] is a pure function of the files at the PR's head
 //! and the hold's detector config, so its verdict for one `(repo, pr, head,
 //! base)` under one config is kept in process memory ([`SettledMemo`], inside
 //! [`LaneMemory`]) and answered from there ([`Recall`]):
@@ -178,7 +178,7 @@ impl SettledMemo {
         files: &[ChangedFile],
         now: DateTime<Utc>,
     ) -> bool {
-        let held = match ratification::scan(files, hold) {
+        let held = match ratification::scan_complete(files, hold) {
             Verdict::Clear => None,
             // Exactly the files `scan` reads, so the kept list scans to the
             // same verdict.

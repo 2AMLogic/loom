@@ -151,8 +151,13 @@ pub(crate) const STATUS: &str = r"status:\s*(proposed|ratified|partially[\s-]+ra
 /// bounds a clause at paragraph and sentence ends and opens its soft wraps,
 /// so the same words match however an editor wrapped them
 /// (#17492).
-const CLAUSE: &str =
-    r"ratif\w*[^.\n]{0,80}\b(merge|merging|merged|approv\w*|operator(?:'s)?\s+ratif\w*)\b";
+const CLAUSE: &str = concat!(
+    r"ratif\w*[^.\n]{0,80}\b(merge|merging|merged|approv\w*|operator(?:'s)?\s+ratif\w*)\b",
+    // The merge itself can be the subject of the ratifying verb.
+    r"|\b(?:(?:merge\s+of|merging)\s+this\s+(?:pr|pull\s+request)",
+    r"|this\s+(?:pr|pull\s+request)['’]s\s+merge)\s+",
+    r"(?:ratifies|will\s+ratify|is\s+the\s+ratification)\b",
+);
 
 /// A Markdown blank line, including a whitespace-only line or a CRLF break.
 static PARAGRAPH_BREAK: LazyLock<Regex> = LazyLock::new(|| compile(r"\n\s*\n"));
@@ -297,27 +302,7 @@ const OWN_PR: &str = concat!(
 /// operator comment, a false pass ratifies a spec.
 #[must_use]
 pub fn declares_ratification(content: &str, cfg: &Config) -> bool {
-    // Emphasis marks go; a `*`/`+` bullet marker stays, so list items remain
-    // separate blocks (#17492).
-    let text: String = content
-        .split('\n')
-        .map(|line| {
-            let trimmed = line.trim_start();
-            let bullet = trimmed.starts_with("* ") || trimmed.starts_with("+ ");
-            let kept: String = trimmed
-                .chars()
-                .enumerate()
-                .filter(|(i, c)| (bullet && *i == 0) || !matches!(c, '*' | '_' | '`'))
-                .map(|(_, c)| c)
-                .collect();
-            if bullet {
-                kept
-            } else {
-                format!("{}{kept}", &line[..line.len() - trimmed.len()])
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let text = strip_emphasis(content);
     let phrases = DEFAULT_PHRASES
         .iter()
         .copied()
@@ -332,51 +317,67 @@ pub fn declares_ratification(content: &str, cfg: &Config) -> bool {
     let ratif = compile(r"ratif\w*");
     let pair = compile(KEY_REVIEWS);
     let own_pr = compile(OWN_PR);
+    // #15430: the reviewer pair required on this record's own PR.
+    if PARAGRAPH_BREAK.split(&text).any(|paragraph| {
+        ratif.is_match(paragraph) && pair.is_match(paragraph) && own_pr.is_match(paragraph)
+    }) {
+        return true;
+    }
+
     let clause = compile(CLAUSE);
-    let mut conditional = false;
-    for paragraph in PARAGRAPH_BREAK.split(&text) {
-        // #15430: the reviewer pair required on this record's own PR.
-        if ratif.is_match(paragraph) && pair.is_match(paragraph) && own_pr.is_match(paragraph) {
-            return true;
-        }
+    let mut conditional_heading = None;
+    let mut conditional_lead = false;
+    for paragraph in PARAGRAPH_BREAK.split(content) {
         for block in clause_blocks(paragraph) {
-            if has_merge_clause(&block, conditional, &clause, &status) {
+            let condition = ends_with_condition(&block);
+            if let Some(level) = block.heading_level {
+                // A subheading inherits its parent's condition. A sibling or
+                // higher heading starts a section outside that condition.
+                if conditional_heading.is_none_or(|parent| level <= parent) {
+                    conditional_heading = condition.then_some(level);
+                }
+                conditional_lead = false;
+            }
+            if has_merge_clause(
+                &block.text,
+                conditional_heading.is_some() || conditional_lead,
+                &clause,
+                &status,
+            ) {
                 return true;
             }
-            conditional = ends_with_condition(&block);
+            conditional_lead = condition;
         }
     }
     false
 }
 
-/// Carry a conditional lead into the next block. A heading is one lead.
+/// Identify the condition governing a heading's section or a prose lead's next block.
 /// In prose a dot followed by a lowercase continuation (e.g. "Acme Inc.
 /// withholds consent") is ambiguous, so keep it in the lead.
-fn ends_with_condition(block: &str) -> bool {
+fn ends_with_condition(block: &ClauseBlock) -> bool {
     static CONDITION: LazyLock<Regex> = LazyLock::new(|| {
         compile(
             r"\b(if|unless|when|until|should|provided|once|except|only|whether|without|absent|lacking|failing)\b",
         )
     });
-    if block.starts_with('#') {
-        return CONDITION.is_match(block);
-    }
     // A lead that ends in a colon introduces what follows; abbreviation dots
     // ("Dr. Smith") inside it must not cut the condition off.
-    if block.trim_end().ends_with(':') {
-        return CONDITION.is_match(block);
+    let text = &block.text;
+    if block.heading_level.is_some() || text.ends_with(':') {
+        return CONDITION.is_match(text);
     }
-    let start = block
+    let start = text
         .rmatch_indices(['.', '!', '?'])
         .find(|(i, mark)| {
-            let tail = &block[i + 1..];
+            let tail = &text[i + 1..];
             tail.starts_with(char::is_whitespace)
                 && (*mark != "."
                     || (tail.trim_start().starts_with(char::is_uppercase)
-                        && !ends_in_abbreviation(&block[..*i])))
+                        && !ends_in_abbreviation(&text[..*i])))
         })
         .map_or(0, |(i, _)| i + 1);
-    CONDITION.is_match(&block[start..])
+    CONDITION.is_match(&text[start..])
 }
 
 /// Whether the text before a dot ends in a common abbreviation or initial.
@@ -392,9 +393,24 @@ fn ends_in_abbreviation(before: &str) -> bool {
     word.chars().count() == 1 || ABBREVIATIONS.contains(&word.to_lowercase().as_str())
 }
 
-/// Open soft wraps. Hard breaks, headings and list items keep their boundary.
-fn clause_blocks(passage: &str) -> Vec<String> {
-    let mut blocks: Vec<String> = Vec::new();
+fn strip_emphasis(text: &str) -> String {
+    // Whole-file phrase matching must keep a star bullet between words in
+    // different list items. Only the emphasis and code delimiters disappear.
+    static MARKUP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^([ \t]*\*[ \t])|[*_`]").expect("static markdown delimiter regex")
+    });
+    MARKUP.replace_all(text, "$1").into_owned()
+}
+
+struct ClauseBlock {
+    text: String,
+    heading_level: Option<usize>,
+}
+
+/// Open soft wraps. Read block boundaries from the Markdown source before
+/// stripping emphasis: a leading `* ` starts a new bullet.
+fn clause_blocks(passage: &str) -> Vec<ClauseBlock> {
+    let mut blocks: Vec<ClauseBlock> = Vec::new();
     let mut starts_block = true;
     for raw in passage.lines() {
         let backslashes = raw.bytes().rev().take_while(|&b| b == b'\\').count();
@@ -408,20 +424,28 @@ fn clause_blocks(passage: &str) -> Vec<String> {
         if line.is_empty() {
             continue;
         }
-        let heading = line.starts_with('#');
-        let list_item = line.starts_with("- ")
-            || line.starts_with("* ")
-            || line.starts_with("+ ")
-            || line.split_once(['.', ')']).is_some_and(|(n, rest)| {
-                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && rest.starts_with(' ')
+        let title = line.trim_start_matches('#');
+        let level = line.len() - title.len();
+        let heading_level = ((1..=6).contains(&level)
+            && (title.is_empty() || title.starts_with([' ', '\t'])))
+        .then_some(level);
+        let bullet = line
+            .strip_prefix(['-', '*', '+'])
+            .and_then(|item| item.strip_prefix([' ', '\t']));
+        let ordered_item = line.split_once(['.', ')']).is_some_and(|(n, rest)| {
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && rest.starts_with(' ')
+        });
+        let text = strip_emphasis(bullet.unwrap_or(line).trim_start());
+        if starts_block || heading_level.is_some() || bullet.is_some() || ordered_item {
+            blocks.push(ClauseBlock {
+                text,
+                heading_level,
             });
-        if starts_block || heading || list_item {
-            blocks.push(line.to_owned());
         } else if let Some(block) = blocks.last_mut() {
-            block.push(' ');
-            block.push_str(line);
+            block.text.push(' ');
+            block.text.push_str(&text);
         }
-        starts_block = heading || escaped_break || raw.ends_with("  ");
+        starts_block = heading_level.is_some() || escaped_break || raw.ends_with("  ");
     }
     blocks
 }
@@ -432,11 +456,11 @@ fn has_merge_clause(text: &str, conditional: bool, clause: &Regex, status: &Rege
         if !clause.is_match(passage) {
             return false;
         }
-        if !EXPLICIT_DEFERRAL.is_match(passage.trim()) {
+        if conditional || !EXPLICIT_DEFERRAL.is_match(passage.trim()) {
             return true;
         }
         let Some(previous) = previous else {
-            return conditional;
+            return false;
         };
         // A word-final dot can belong to an abbreviation ("Acme Inc. this PR ...").
         // An ordered list marker ("1. This PR ...") can likewise separate a
@@ -505,9 +529,21 @@ pub fn scan(files: &[ChangedFile], cfg: &Config) -> Verdict {
 pub fn unreadable_candidates(files: &[ChangedFile], cfg: &Config) -> Vec<String> {
     files
         .iter()
-        .filter(|f| f.status != "removed" && is_candidate(f, cfg) && f.head_content.is_none())
+        .filter(|f| f.head_content.is_none() && f.status != "removed" && is_candidate(f, cfg))
         .map(|f| f.filename.clone())
         .collect()
+}
+
+/// A verdict for dispatch, caching or reporting declaring paths requires
+/// every candidate to be readable, even when a readable file already holds.
+#[must_use]
+pub fn scan_complete(files: &[ChangedFile], cfg: &Config) -> Verdict {
+    let unreadable = unreadable_candidates(files, cfg);
+    if unreadable.is_empty() {
+        scan(files, cfg)
+    } else {
+        Verdict::Unreadable(unreadable)
+    }
 }
 
 /// A PR comment, as the hold reads it.

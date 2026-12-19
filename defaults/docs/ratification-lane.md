@@ -57,7 +57,7 @@ them. Selection also honors `champion.ratificationPaths` / `ratificationPhrases`
 
 1. The Champion role tick calls the lane for the root when `enabled`.
 2. Selection finds open PRs that Champion's ratification hold would hold: the
-   same predicate (`champion_hold::ratification::scan` returns `Hold`), so every
+   same predicate (`champion_hold::ratification::scan_complete` returns `Hold`), so every
    spec/decision file declaring ratification-by-merge counts, not only status
    flips. A file list or a candidate file that cannot be read is not selected
    (logged, and counted `unreadable`). A PR whose current head already
@@ -149,7 +149,9 @@ exactly as before:
 - a file list that fails to read, does not parse or carries a record without
   a filename or status is an error, never an empty list (an empty list would
   scan as Clear). The PR counts in `unreadable` and is read again next tick;
-- a candidate file whose head content cannot be read keeps nothing;
+- if any candidate's head content is unreadable, the next tick retries the
+  file list and contents, even if another file already declares ratification
+  at that head.
 - a comment history that cannot be read keeps nothing, so a PR is never
   Complete on an unread history; on a PR the predicate passed over it is not
   even counted `unreadable` — the request check is simply made again next

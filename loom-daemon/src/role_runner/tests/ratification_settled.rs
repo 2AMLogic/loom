@@ -526,6 +526,30 @@ fn an_unreadable_candidate_file_is_not_kept_and_is_retried() {
 }
 
 #[test]
+fn a_partial_file_read_is_retried_at_the_same_head_on_the_next_tick() {
+    let forge = Forge::default();
+    let mut files = request();
+    let mut other = file("spec/other.md", "");
+    other.head_content = None;
+    files.push(other);
+    forge.open(7, HEAD, files.clone(), vec![]);
+    let bench = Bench::default();
+    let mut runner = Runner::reviewing();
+
+    let first = bench.pass(&forge, &mut runner, mins(0));
+    assert_eq!(first.decisions[0].reason(), Some("content"));
+    assert_eq!(forge.take_reads(), (vec![7], vec![]));
+    assert!(runner.calls.is_empty());
+
+    files.last_mut().unwrap().head_content = Some("A plain spec.".into());
+    forge.files.borrow_mut().insert(7, Ok(files));
+    let next = bench.pass(&forge, &mut runner, mins(5));
+    assert_eq!(forge.take_reads().0, [7]);
+    assert_eq!(next.decisions[0].token(), "eligible");
+    assert_eq!(runner.calls, ["ratification-ee", "ratification-market"]);
+}
+
+#[test]
 fn a_new_head_is_read_again() {
     let forge = Forge::default();
     forge.open(1, HEAD, code(), vec![]);

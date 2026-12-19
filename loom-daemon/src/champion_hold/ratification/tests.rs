@@ -125,6 +125,29 @@ fn a_bare_status_line_needs_a_ratification_clause() {
     ));
 }
 
+#[test]
+fn the_merge_of_this_pr_can_be_the_subject_of_the_declaration() {
+    for clause in [
+        "The merge of this PR ratifies the record with the operator's consent.",
+        "The merge of this pull request\nratifies the record.",
+        "This PR’s merge will ratify the record.",
+    ] {
+        let body = format!("Status: Proposed\n\n{clause}");
+        let verdict = scan(&[file(DR_PATH, "modified", Some(&body))], &Config::default());
+        assert_eq!(verdict, Verdict::Hold(vec![DR_PATH.into()]), "{body}");
+        assert_eq!(decide(&verdict, &[], HEAD, Keys::NONE), Action::Hold);
+    }
+    for clause in [
+        "The merge of a later PR ratifies the record.",
+        "The merge of this PR documents who ratified the record last year.",
+    ] {
+        assert!(!declares_ratification(
+            &format!("Status: Proposed\n\n{clause}"),
+            &Config::default()
+        ));
+    }
+}
+
 const DR_PATH: &str = "spec/decision-records/DR-015-input-stage-screen.md";
 const DR_DENIAL: &str = "It is not ratified, and merging the PR that carries it does NOT ratify it or complete T1 item 5";
 const DR_DEFERRAL: &str =
@@ -480,6 +503,39 @@ fn a_conditional_heading_scopes_the_deferral_and_bullets_stay_apart() {
             let body =
                 format!("{marker} **Status**: PARTIALLY RATIFIED{sep}{marker} **Operator**: Alice");
             assert!(!held(&body), "{body:?}");
+        }
+    }
+}
+
+#[test]
+fn a_conditional_section_ends_at_a_sibling_or_parent_heading() {
+    let prefix = "Status: Proposed.\n\n### If the board withholds consent\n\n**Owner**: Alice";
+    for (next, expected) in [
+        ("", true),
+        ("#### Review process\n\n", true),
+        ("### Review process\n\n", false),
+        ("## Review process\n\n", false),
+    ] {
+        let body = format!("{prefix}\n\n{next}{DR_DEFERRAL}.");
+        assert_eq!(declares_ratification(&body, &Config::default()), expected, "{body}");
+    }
+}
+
+#[test]
+fn unordered_list_markers_preserve_the_meaning_of_a_deferral() {
+    for bullet in ["-", "+", "*"] {
+        let separate_items = format!("{bullet} Ratified\n{bullet} on merge.");
+        assert!(!declares_ratification(&separate_items, &Config::default()), "{separate_items}");
+    }
+    for status in ["Proposed", "Partially Ratified"] {
+        for bullet in ["-", "+", "*"] {
+            for (heading, expected) in [("## Decision", false), ("## If consent is withheld", true)]
+            {
+                let body = format!(
+                    "**Status**: {status}.\n\n{heading}\n\n{bullet} **Owner**: Alice\n{bullet} {DR_DEFERRAL}."
+                );
+                assert_eq!(declares_ratification(&body, &Config::default()), expected, "{body}");
+            }
         }
     }
 }

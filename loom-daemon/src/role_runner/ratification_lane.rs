@@ -2,7 +2,7 @@
 //! #13186).
 //!
 //! Finds open PRs that need key reviews: exactly the PRs Champion's
-//! ratification hold would hold ([`ratification::scan`] is `Hold`; one shared
+//! ratification hold would hold ([`ratification::scan_complete`] is `Hold`; one shared
 //! predicate, #13553). Selection is
 //! [`find_candidates`]; [`run_lane`] (step 3, #13345) ties selection, the
 //! step-2 dispatch and marker posting together. The forge is injected
@@ -511,7 +511,7 @@ enum MatchState {
     Unreadable(String),
 }
 
-/// [`ratification::scan`] plus the unreadable WARN, with each path's read
+/// [`ratification::scan_complete`] plus the unreadable WARN, with each path's read
 /// failure (`detail`) in the reason and the WARN deduplicated per head.
 fn match_state(
     pr: u64,
@@ -520,21 +520,7 @@ fn match_state(
     hold: &ratification::Config,
     detail: &dyn Fn(&str) -> Option<String>,
 ) -> MatchState {
-    let mut verdict = ratification::scan(files, hold);
-    // A readable declaration must not mask a candidate that failed to read:
-    // the decision is incomplete, so it is neither selected nor cached.
-    if matches!(verdict, Verdict::Hold(_)) {
-        let unreadable: Vec<String> = files
-            .iter()
-            .filter(|f| f.status != "removed" && ratification::is_candidate(f, hold))
-            .filter(|f| f.head_content.is_none())
-            .map(|f| f.filename.clone())
-            .collect();
-        if !unreadable.is_empty() {
-            verdict = Verdict::Unreadable(unreadable);
-        }
-    }
-    match verdict {
+    match ratification::scan_complete(files, hold) {
         Verdict::Hold(paths) => MatchState::Hold(paths),
         Verdict::Clear => MatchState::Clear,
         Verdict::Unreadable(paths) => {
