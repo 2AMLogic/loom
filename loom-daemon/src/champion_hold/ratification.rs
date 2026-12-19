@@ -151,7 +151,8 @@ pub(crate) const STATUS: &str = r"status:\s*(proposed|ratified|partially[\s-]+ra
 /// bounds a clause at paragraph and sentence ends and opens its soft wraps,
 /// so the same words match however an editor wrapped them
 /// (#17492).
-const CLAUSE: &str = r"ratif\w*[^.\n]{0,80}\b(merge|merging|merged|approv\w*|operator)\b";
+const CLAUSE: &str =
+    r"ratif\w*[^.\n]{0,80}\b(merge|merging|merged|approv\w*|operator(?:'s)?\s+ratif\w*)\b";
 
 /// A Markdown blank line, including a whitespace-only line or a CRLF break.
 static PARAGRAPH_BREAK: LazyLock<Regex> = LazyLock::new(|| compile(r"\n\s*\n"));
@@ -353,9 +354,16 @@ pub fn declares_ratification(content: &str, cfg: &Config) -> bool {
 /// withholds consent") is ambiguous, so keep it in the lead.
 fn ends_with_condition(block: &str) -> bool {
     static CONDITION: LazyLock<Regex> = LazyLock::new(|| {
-        compile(r"\b(if|unless|when|until|should|provided|once|except|only|whether)\b")
+        compile(
+            r"\b(if|unless|when|until|should|provided|once|except|only|whether|without|absent|lacking|failing)\b",
+        )
     });
     if block.starts_with('#') {
+        return CONDITION.is_match(block);
+    }
+    // A lead that ends in a colon introduces what follows; abbreviation dots
+    // ("Dr. Smith") inside it must not cut the condition off.
+    if block.trim_end().ends_with(':') {
         return CONDITION.is_match(block);
     }
     let start = block
@@ -363,10 +371,25 @@ fn ends_with_condition(block: &str) -> bool {
         .find(|(i, mark)| {
             let tail = &block[i + 1..];
             tail.starts_with(char::is_whitespace)
-                && (*mark != "." || tail.trim_start().starts_with(char::is_uppercase))
+                && (*mark != "."
+                    || (tail.trim_start().starts_with(char::is_uppercase)
+                        && !ends_in_abbreviation(&block[..*i])))
         })
         .map_or(0, |(i, _)| i + 1);
     CONDITION.is_match(&block[start..])
+}
+
+/// Whether the text before a dot ends in a common abbreviation or initial.
+fn ends_in_abbreviation(before: &str) -> bool {
+    const ABBREVIATIONS: &[&str] = &[
+        "dr", "mr", "mrs", "ms", "prof", "inc", "ltd", "llc", "corp", "co", "st", "jr", "sr", "vs",
+        "etc", "no", "gen", "sen", "rep", "hon",
+    ];
+    let word = before
+        .rsplit(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or("");
+    word.chars().count() == 1 || ABBREVIATIONS.contains(&word.to_lowercase().as_str())
 }
 
 /// Open soft wraps. Hard breaks, headings and list items keep their boundary.

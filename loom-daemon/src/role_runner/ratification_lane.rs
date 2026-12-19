@@ -520,7 +520,21 @@ fn match_state(
     hold: &ratification::Config,
     detail: &dyn Fn(&str) -> Option<String>,
 ) -> MatchState {
-    match ratification::scan(files, hold) {
+    let mut verdict = ratification::scan(files, hold);
+    // A readable declaration must not mask a candidate that failed to read:
+    // the decision is incomplete, so it is neither selected nor cached.
+    if matches!(verdict, Verdict::Hold(_)) {
+        let unreadable: Vec<String> = files
+            .iter()
+            .filter(|f| f.status != "removed" && ratification::is_candidate(f, hold))
+            .filter(|f| f.head_content.is_none())
+            .map(|f| f.filename.clone())
+            .collect();
+        if !unreadable.is_empty() {
+            verdict = Verdict::Unreadable(unreadable);
+        }
+    }
+    match verdict {
         Verdict::Hold(paths) => MatchState::Hold(paths),
         Verdict::Clear => MatchState::Clear,
         Verdict::Unreadable(paths) => {
@@ -4071,6 +4085,15 @@ mod tests {
     }
 
     const DECLARES: &str = "This record is ratified on merge.";
+
+    #[test]
+    fn a_readable_declaration_does_not_mask_an_unreadable_candidate() {
+        let mut gone = file("spec/unavailable.md", "");
+        gone.head_content = None;
+        let files = vec![file("spec/ready.md", DECLARES), gone];
+        let got = match_state(1, "abc", &files, &ratification::Config::default(), &|_| None);
+        assert!(matches!(got, MatchState::Unreadable(r) if r.contains("spec/unavailable.md")));
+    }
 
     #[derive(Default)]
     struct Fake {

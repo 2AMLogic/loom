@@ -384,6 +384,13 @@ fn a_partially_ratified_record_whose_merge_ratifies_is_held() {
     let verdict = scan(&[file(PARTIAL_DR, "modified", Some(PARTIAL_RECORD))], &cfg);
     assert_eq!(verdict, Verdict::Hold(vec![PARTIAL_DR.to_string()]));
     assert_eq!(decide(&verdict, &[], HEAD, Keys::NONE), Action::Hold);
+    // Negative control: without the declaring sentence the record only
+    // credits an operator ruling and holds nothing.
+    let without = PARTIAL_RECORD
+        .split(" The ratification act")
+        .next()
+        .unwrap();
+    assert_eq!(scan(&[file(PARTIAL_DR, "modified", Some(without))], &cfg), Verdict::Clear);
     // The policy reads the same however an editor soft-wraps it.
     for width in [100usize, 80, 72, 60, 40] {
         let body = soft_wrapped(PARTIAL_RECORD, width);
@@ -1055,4 +1062,19 @@ fn the_routing_gate_mirrors_the_release_decision_checks() {
     );
     assert_eq!(Gate::SelfAuthor.as_str(), "self-author");
     assert_eq!(Gate::SameSession.as_str(), "same-session");
+}
+
+#[test]
+fn a_conditional_lead_survives_abbreviations_and_without() {
+    let cfg = Config::default();
+    let tail = "Ratification is a separate, operator-approved PR that flips this status line.";
+    for lead in [
+        "If Dr. Smith withholds consent:",
+        "If Dr. Smith withholds consent",
+        "Without sign-off from the board:",
+    ] {
+        let body = format!("**Status**: Proposed\n\n{lead}\n\n{tail}");
+        let v = scan(&[file("docs/decision.md", "modified", Some(&body))], &cfg);
+        assert_eq!(v, Verdict::Hold(vec!["docs/decision.md".to_string()]), "{body}");
+    }
 }
