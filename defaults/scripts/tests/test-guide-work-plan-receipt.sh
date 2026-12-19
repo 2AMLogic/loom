@@ -138,13 +138,13 @@ assert_contains "$UWP_BODY" 'record_work_plan_receipt "write-failed"' \
 # the hash the verb derived, and only then classifies the tick.
 assert_not_contains "$UWP_BODY" 'record_work_plan_receipt "written"' \
     "the prompt never records 'written' through work-plan-receipt record: the splice verb does (#17358)"
-assert_contains "$UWP_BODY" 'if ! splice_result="$(splice_plan_body "$(printf '"'"'%s\n%s\n'"'"' "$stamp" "$new_body")")"; then' \
+assert_contains "$UWP_BODY" 'if ! splice_result="$(splice_plan_body "$spliced_region")"; then' \
     "the splice call's output — the hash the verb derived — is captured, and its failure is the write-failed branch (#17358)"
 assert_contains "$UWP_BODY" 'WORK_PLAN_RENDER_HASH="$splice_result"' \
     "a written plan's render hash is the verb's, never a hash the prompt computed (#17358)"
 assert_contains "$UWP_BODY" 'WORK_PLAN_RECEIPT="written"' \
     "a successful splice still classifies the tick as 'written'"
-WRITTEN_SPLICE_LINE="$(grep -nF 'splice_result="$(splice_plan_body' <<<"$UWP_BODY" | head -1 | cut -d: -f1)"
+WRITTEN_SPLICE_LINE="$(grep -nF 'splice_result="$(splice_plan_body "$spliced_region")"' <<<"$UWP_BODY" | cut -d: -f1)"
 WRITTEN_ASSIGN_LINE="$(grep -nF 'WORK_PLAN_RECEIPT="written"' <<<"$UWP_BODY" | head -1 | cut -d: -f1)"
 if [[ -n "$WRITTEN_SPLICE_LINE" && -n "$WRITTEN_ASSIGN_LINE" && "$WRITTEN_SPLICE_LINE" -lt "$WRITTEN_ASSIGN_LINE" ]]; then
     pass "the tick is classified 'written' only after the splice verb succeeded"
@@ -687,7 +687,7 @@ fi
 # the shipped functions and real daemon.
 echo ""
 echo "Test 6e: an unchanged plan with quoted markers preserves the stamp and work-log update (#17505)"
-for fn in plan_stamp_line strip_plan_stamp splice_plan_body; do
+for fn in plan_stamp_line splice_plan_body; do
     definition="$(awk -v fn="$fn" '$0 == fn "() {" {f=1} f {print} f && /^}/ {exit}' "$GUIDE_MD")"
     if [[ -z "$definition" ]]; then
         fail "6e: could not extract $fn from guide.md"
@@ -708,16 +708,22 @@ run_plan_update() (
     last_work_plan_write_epoch() { printf '1000000\n'; }
     verify_plan_provenance() { return 0; }
     LOOM_WORK_PLAN_DEBOUNCE_SECS=3600
-    LOOM_WORK_PLAN_DEBOUNCE_NOW=1003601
+    LOOM_WORK_PLAN_DEBOUNCE_NOW="${2:-1003601}"
     update_work_plan
 )
-for mode in lf crlf verbatim verbatim-trailing-crlf clean ident; do
+for mode in lf crlf legacy verbatim verbatim-trailing-crlf clean ident ident-window retry retry-crlf; do
     tick "current-inline-$mode"
     git -C "$GDP_WT" config core.autocrlf false
     preamble="$INLINE_PREAMBLE"
-    current_render=$'## Ready\n\nSee "<!-- guide:plan-body:end -->".'
+    stamp="$STAMP_LINE"$'\n'
+    current_render=$'## Ready\n\n- **#42**: Example issue\n\nSee "<!-- guide:plan-body:end -->".'
     case "$mode" in
-        lf|crlf) attr="text eol=$mode" ;;
+        lf|retry) attr='text eol=lf' ;;
+        crlf|retry-crlf) attr='text eol=crlf' ;;
+        legacy)
+            attr='text eol=lf'
+            stamp=""
+            ;;
         clean)
             attr=filter=plan
             printf 's/working title/canonical title/g\n' > "$GDP_WT/plan-clean.sed"
@@ -727,7 +733,7 @@ for mode in lf crlf verbatim verbatim-trailing-crlf clean ident; do
             git -C "$GDP_WT" add -- plan-clean.sed
             current_render='working title'
             ;;
-        ident)
+        ident|ident-window)
             attr=ident
             current_render='Ticket $Id$'
             ;;
@@ -745,27 +751,41 @@ for mode in lf crlf verbatim verbatim-trailing-crlf clean ident; do
     esac
     current_hash="$(printf '%s\n' "$current_render" | hash_of)"
     printf 'WORK_PLAN.md %s\n' "$attr" > "$GDP_WT/.gitattributes"
-    printf '%s<!-- guide:plan-body:start -->\n%s\n%s\n<!-- guide:plan-body:end -->\nquoted tail: "<!-- guide:plan-body:start -->"\n' \
-        "$preamble" "$STAMP_LINE" "$current_render" > "$GDP_WT/WORK_PLAN.md"
+    printf '%s<!-- guide:plan-body:start -->\n%s%s\n<!-- guide:plan-body:end -->\nquoted tail: "<!-- guide:plan-body:start -->"\n' \
+        "$preamble" "$stamp" "$current_render" > "$GDP_WT/WORK_PLAN.md"
     git -C "$GDP_WT" add -- .gitattributes WORK_PLAN.md
     git -C "$GDP_WT" commit -qm 'Seed matching stamped plan'
     # Exercise the actual checkout conversion, including CRLF and ident.
     rm -- "$GDP_WT/WORK_PLAN.md"
     git -C "$GDP_WT" checkout-index -- WORK_PLAN.md
-    if [[ "$mode" == crlf ]]; then
+    if [[ "$attr" == 'text eol=crlf' ]]; then
         assert_eq "$(grep -Fx $'<!-- guide:plan-body:start -->\r' "$GDP_WT/WORK_PLAN.md")" \
             $'<!-- guide:plan-body:start -->\r' "6e ($mode): fixture has CRLF marker lines"
     fi
     if [[ "$mode" == clean ]]; then
         assert_contains "$(cat "$GDP_WT/WORK_PLAN.md")" 'canonical title' \
             '6e (clean): the checkout contains the filtered title'
-    elif [[ "$mode" == ident ]]; then
+    elif [[ "$attr" == ident ]]; then
         assert_contains "$(cat "$GDP_WT/WORK_PLAN.md")" '$Id: ' \
-            '6e (ident): Git expanded the identifier on checkout'
+            "6e ($mode): Git expanded the identifier on checkout"
     fi
     cp "$GDP_WT/WORK_PLAN.md" "$GDP_SANDBOX/plan-before"
+    tick_time=1003601
+    case "$mode" in
+        ident-window) tick_time=1000100 ;;
+        retry|retry-crlf)
+            rc=0
+            superseded_render="${current_render/Ready/In Progress}"
+            run_plan_update "$superseded_render" > "$GDP_SANDBOX/step3-first.out" 2>&1 || rc=$?
+            assert_eq "$rc" 0 "6e ($mode): the first attempt writes the In Progress render"
+            assert_eq "$("$LOOM_DAEMON_SELF_BIN" guide work-plan-receipt read --docs-worktree "$GDP_WT" --field receipt)" \
+                written "6e ($mode): the first attempt records written"
+            assert_contains "$(cat "$GDP_WT/WORK_PLAN.md")" '## In Progress' \
+                "6e ($mode): the superseded render is present before the retry"
+            ;;
+    esac
     rc=0
-    run_plan_update "$current_render" > "$GDP_SANDBOX/step3.out" 2>&1 || rc=$?
+    run_plan_update "$current_render" "$tick_time" > "$GDP_SANDBOX/step3.out" 2>&1 || rc=$?
     assert_eq "$rc" 1 "6e ($mode): update_work_plan reports no change"
     assert_eq "$("$LOOM_DAEMON_SELF_BIN" guide work-plan-receipt read --docs-worktree "$GDP_WT" --field receipt)" \
         current "6e ($mode): the real caller records current"
@@ -813,6 +833,17 @@ for mode in verbatim clean; do
     git -C "$GDP_WT" commit -qm 'Seed stamped plan'
     git -C "$GDP_WT" checkout-index --force -- WORK_PLAN.md
     changed_hash="$(printf '%s\n' "$committed_render" | hash_of)"
+    cp "$GDP_WT/WORK_PLAN.md" "$GDP_SANDBOX/plan-before"
+    rc=0
+    run_plan_update "$changed_render" 1000100 > "$GDP_SANDBOX/step3-debounced.out" 2>&1 || rc=$?
+    assert_eq "$rc" 1 "6e (changed-$mode): a genuine change inside the window is suppressed"
+    assert_eq "$("$LOOM_DAEMON_SELF_BIN" guide work-plan-receipt read --docs-worktree "$GDP_WT" --field receipt)" \
+        'debounced (elapsed 100s < window 3600s)' "6e (changed-$mode): a suppressed render records debounced"
+    if cmp -s "$GDP_SANDBOX/plan-before" "$GDP_WT/WORK_PLAN.md"; then
+        pass "6e (changed-$mode): debounce preserves the whole plan"
+    else
+        fail "6e (changed-$mode): debounce modified the plan"
+    fi
     rc=0
     run_plan_update "$changed_render" > "$GDP_SANDBOX/step3.out" 2>&1 || rc=$?
     assert_eq "$rc" 0 "6e (changed-$mode): a genuine render change is written"
@@ -822,6 +853,12 @@ for mode in verbatim clean; do
     assert_eq "$GDP_RC" 0 "6e (changed-$mode): Step 5 commits the changed plan with the pending log"
     assert_contains "$(git -C "$GDP_WT" show HEAD:WORK_PLAN.md)" "$committed_render" \
         "6e (changed-$mode): the committed region contains the expected bytes"
+    first_line="$("$LOOM_DAEMON_SELF_BIN" guide work-plan-region --docs-worktree "$GDP_WT" | sed -n '1p')"
+    if [[ "$first_line" =~ ^_Generated:\ [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\ \(snapshot\;\ compare\ against\ live\ labels\)_$ && "$first_line" != "$STAMP_LINE" ]]; then
+        pass "6e (changed-$mode): the generated region starts with a fresh stamp"
+    else
+        fail "6e (changed-$mode): missing fresh stamp"
+    fi
     assert_eq "$(judge_head_hash "$GDP_WT")" "$changed_hash" \
         "6e (changed-$mode): Judge hashes the committed bytes"
     assert_eq "$("$LOOM_DAEMON_SELF_BIN" guide work-plan-receipt read --docs-worktree "$GDP_WT" --field render_hash)" \

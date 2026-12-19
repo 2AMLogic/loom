@@ -90,8 +90,10 @@ pub(crate) enum GuideCommand {
     /// (a line that is exactly each marker) is missing, duplicated or out
     /// of order in the original or replacement plan — marker text quoted
     /// inside another line is static content, not a marker (#17505).
-    /// With `--if-changed` it returns `current` and preserves the original
-    /// plan when Git would commit the same stamp-free region as HEAD.
+    /// With `--if-changed` it returns `current` when Git would commit the
+    /// same stamp-free region as HEAD, restoring the committed region if
+    /// a prior attempt changed it. Add `--check` to report a prospective
+    /// change before applying the caller's debounce and provenance gates.
     /// For a replacement it records the `written` receipt
     /// with a render hash derived from the plan body it wrote — stamp
     /// removed, one trailing newline, as the #15220 gate recomputes it — and
@@ -167,10 +169,29 @@ pub(crate) struct WorkPlanSpliceArgs {
     #[command(flatten)]
     wt: DocsWorktreeArgs,
 
-    /// Preserve the working plan and print `current` if Git would commit
-    /// the same stamp-free region as HEAD. Otherwise print the written hash.
+    /// Print `current` if Git would commit the same stamp-free region as
+    /// HEAD, keeping its original stamp. Otherwise print the written hash.
     #[arg(long)]
     if_changed: bool,
+
+    /// Print `changed` if the candidate changes the generated region,
+    /// leaving the working plan in place and recording no written receipt.
+    #[arg(long, requires = "if_changed")]
+    check: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpliceMode {
+    Always,
+    IfChanged,
+    Check,
+}
+
+#[derive(Debug)]
+enum SpliceOutcome {
+    Current,
+    Changed,
+    Written(String),
 }
 
 impl GuideCommand {
@@ -189,8 +210,16 @@ impl GuideCommand {
                 std::io::stdin()
                     .read_to_string(&mut body)
                     .context("read splice body on stdin")?;
-                let hash = splice_file_with_mode(&args.wt.docs_worktree, &body, args.if_changed)?;
-                println!("{}", hash.as_deref().unwrap_or("current"));
+                let mode = match (args.if_changed, args.check) {
+                    (_, true) => SpliceMode::Check,
+                    (true, false) => SpliceMode::IfChanged,
+                    (false, false) => SpliceMode::Always,
+                };
+                match splice_file_with_mode(&args.wt.docs_worktree, &body, mode)? {
+                    SpliceOutcome::Current => println!("current"),
+                    SpliceOutcome::Changed => println!("changed"),
+                    SpliceOutcome::Written(hash) => println!("{hash}"),
+                }
                 Ok(())
             }
             Self::CreateDocsPr(args) => args.run(),
@@ -320,90 +349,101 @@ fn standalone_marker_line(lines: &[&str], marker: &str) -> Result<usize> {
     })
 }
 
-/// The new plan text with `body` spliced between the markers, or an error
-/// describing the invalid marker pair. Pure: reads nothing, writes nothing.
-///
-/// The boundary is the one the working region is read back with
-/// ([`extract_plan_region`]): a marker is a line that is exactly the marker,
-/// and the plan must carry one such `BODY_START` line followed by one such
-/// `BODY_END` line. Marker text
-/// quoted inside another line — a `git log -L` example in the static
-/// preamble (#17505) — is static content like any other: neither a boundary
-/// nor a duplicate, before the region, after it or inside the old body.
-///
-/// On a plan whose only marker text is the standalone pair, the output is
-/// byte-identical to the awk this verb retired (issue #13923): the
-/// start-marker line is kept and the body inserted after it, the old lines
-/// up to the end-marker line are dropped, everything else passes through.
-/// Every emitted line is newline-terminated, so a plan missing its final
-/// newline is normalized exactly as the awk's `print` normalized it.
-/// Everything else is a deliberate divergence from that awk, which matched
-/// the marker mid-line: a second standalone marker meant a corrupt plan the
-/// awk silently emptied (it never re-read the body file after the first
-/// drain), and neither that nor re-inserting the body repairs one, so a
-/// missing, duplicated or unordered standalone marker refuses and the
-/// caller's file stays untouched (#15225).
-pub(crate) fn splice_text(plan: &str, body: &str) -> Result<String> {
+/// Split the plan at its standalone marker lines, retaining all original
+/// bytes. The marker lines belong to the prefix and suffix.
+fn plan_parts(plan: &str) -> Result<(&str, &str, &str)> {
     let lines: Vec<&str> = plan.split_inclusive('\n').collect();
     let start = standalone_marker_line(&lines, BODY_START)?;
     let end = standalone_marker_line(&lines, BODY_END)?;
     if end < start {
         bail!("WORK_PLAN.md has its {BODY_END} marker line before its {BODY_START} marker line; refusing to write");
     }
-    // The role file piped the body through `printf '%s\n'`, and awk's
-    // `getline`+`print` newline-terminates every line: strip one trailing
-    // newline, then split. An empty body is one empty line, matching
-    // `printf '%s\n' ""`.
+    let prefix_end = lines[..=start].iter().map(|line| line.len()).sum();
+    let (prefix, rest) = plan.split_at(prefix_end);
+    let region_len = lines[start + 1..end].iter().map(|line| line.len()).sum();
+    let (region, suffix) = rest.split_at(region_len);
+    Ok((prefix, region, suffix))
+}
+
+/// Replace the region while keeping the standalone markers and static text.
+/// Keep the old awk splice's final newline behavior (#13923).
+pub(crate) fn splice_text(plan: &str, body: &str) -> Result<String> {
+    let (prefix, _, suffix) = plan_parts(plan)?;
     let body = body.strip_suffix('\n').unwrap_or(body);
-    let mut out = String::new();
-    for (index, line) in lines.iter().enumerate() {
-        // Emitted with any CR kept, so a CRLF checkout stays CRLF.
-        let bare = line.strip_suffix('\n').unwrap_or(line);
-        if index > start && index < end {
-            continue;
-        }
-        out.push_str(bare);
+    let mut out = format!("{prefix}{body}\n{suffix}");
+    if !out.ends_with('\n') {
         out.push('\n');
-        if index == start {
-            for body_line in body.split('\n') {
-                out.push_str(body_line);
-                out.push('\n');
-            }
-        }
     }
-    // Adding LF to an unterminated line or inserting a CRLF-terminated
-    // marker in the body can create a duplicate marker. Validate the
-    // complete candidate with the same reader used on the next Guide tick.
+    // A new LF can turn an unterminated marker literal into a duplicate.
     if !matches!(extract_plan_region(&out), PlanRegion::Present(_)) {
         bail!("replacement {PLAN_FILE} has an invalid standalone marker pair; refusing to write");
     }
     Ok(out)
 }
 
-/// Splice `body` into `<docs_worktree>/WORK_PLAN.md` and record the
-/// `written` receipt for the plan body that write produced (#17358).
-/// Returns the derived render hash, or `None` for an unchanged conditional splice.
-///
-/// The previous receipt goes first, so an earlier `written` can never be
-/// read as this call's. Stage the new plan privately in the docs worktree
-/// so clean filters see the same files as Step 5. Restore the original
-/// plan when its committed region would stay current, or on failure.
+/// Stage through a private index so clean filters see the same checkout as
+/// Step 5. Keep a backup until either the written receipt is recorded or a
+/// current result has been verified against the region Step 5 would stage.
 fn splice_file_with_mode(
     docs_worktree: &Path,
     body: &str,
-    if_changed: bool,
-) -> Result<Option<String>> {
+    mode: SpliceMode,
+) -> Result<SpliceOutcome> {
     reset_receipt(docs_worktree)?;
     let plan_path = docs_worktree.join(PLAN_FILE);
     let Some(plan) = read_regular(&plan_path)? else {
         bail!("{} not found in {}", PLAN_FILE, docs_worktree.display());
     };
     let spliced = splice_text(&plan, body)?;
+    let baseline = if mode == SpliceMode::Always {
+        None
+    } else {
+        let oid = String::from_utf8(plan_git(docs_worktree, |git| {
+            git.args(["rev-parse", "--revs-only", "HEAD:WORK_PLAN.md"]);
+        })?)?;
+        let oid = oid.trim_end();
+        let original_blob = staged_plan(docs_worktree)?;
+        let committed = if oid.is_empty() {
+            None
+        } else {
+            Some(read_plan_blob(docs_worktree, &["cat-file", "blob", oid])?)
+        };
+        Some((oid.to_owned(), committed, original_blob))
+    };
+
     let original = tempfile::NamedTempFile::new_in(docs_worktree)?;
     fs::copy(&plan_path, original.path()).context("back up WORK_PLAN before staging")?;
     atomic_write(&plan_path, &spliced)?;
-    let result = record_spliced_plan_receipt(docs_worktree, if_changed);
-    if !matches!(result, Ok(Some(_))) {
+    let mut keep_plan = false;
+    let result = (|| {
+        let blob = staged_plan(docs_worktree)?;
+        if let Some((oid, committed, original_blob)) = &baseline {
+            let base = committed.as_deref().unwrap_or(original_blob);
+            if matches!(extract_plan_region(&blob), PlanRegion::Present(_))
+                && matches!(
+                    classify_plan_region_change(Some(base), Some(&blob)),
+                    PlanRegionChange::Unchanged | PlanRegionChange::StampOnly
+                )
+            {
+                if classify_plan_region_change(Some(base), Some(original_blob))
+                    != PlanRegionChange::Unchanged
+                {
+                    restore_committed_region(docs_worktree, &plan, oid, base)?;
+                    keep_plan = true;
+                }
+                return Ok(SpliceOutcome::Current);
+            }
+        }
+
+        let render_hash = written_render_hash(&blob)?;
+        if mode == SpliceMode::Check {
+            return Ok(SpliceOutcome::Changed);
+        }
+        record_written_receipt(docs_worktree, &render_hash)?;
+        keep_plan = true;
+        Ok(SpliceOutcome::Written(render_hash))
+    })();
+    if !keep_plan {
         original.persist(&plan_path).map_err(|mut restore| {
             restore.file.disable_cleanup(true);
             anyhow!(
@@ -416,15 +456,46 @@ fn splice_file_with_mode(
     result
 }
 
+/// A retry can leave an obsolete generated region in the working plan.
+/// Combine the committed region's checkout bytes with the working plan's
+/// static text, then confirm what Step 5 would see after clean conversion.
+fn restore_committed_region(
+    docs_worktree: &Path,
+    plan: &str,
+    oid: &str,
+    committed: &str,
+) -> Result<()> {
+    let checkout =
+        read_plan_blob(docs_worktree, &["cat-file", "--filters", "--path=WORK_PLAN.md", oid])?;
+    let (_, region, _) = plan_parts(&checkout)?;
+    let (prefix, _, suffix) = plan_parts(plan)?;
+    atomic_write(&docs_worktree.join(PLAN_FILE), &format!("{prefix}{region}{suffix}"))?;
+    let staged = staged_plan(docs_worktree)?;
+    if classify_plan_region_change(Some(committed), Some(&staged)) != PlanRegionChange::Unchanged {
+        bail!("restored {PLAN_FILE} region does not match HEAD after Git conversion");
+    }
+    Ok(())
+}
+
 /// Shorthand for the default, unconditional splice in Guide tests.
 #[cfg(test)]
 pub(crate) fn splice_file(docs_worktree: &Path, body: &str) -> Result<String> {
-    splice_file_with_mode(docs_worktree, body, false)?.context("expected an unconditional splice")
+    match splice_file_with_mode(docs_worktree, body, SpliceMode::Always)? {
+        SpliceOutcome::Written(hash) => Ok(hash),
+        _ => bail!("expected an unconditional splice"),
+    }
 }
 
-/// Stage the actual file through a copy of the index and record the render hash
-/// of its staged blob. `git add` needs the existing entry for `text=auto`.
-fn record_spliced_plan_receipt(docs_worktree: &Path, if_changed: bool) -> Result<Option<String>> {
+fn read_plan_blob(docs_worktree: &Path, args: &[&str]) -> Result<String> {
+    String::from_utf8(plan_git(docs_worktree, |git| {
+        git.args(args);
+    })?)
+    .context("read committed WORK_PLAN as UTF-8")
+}
+
+/// Stage the actual file through a copy of the index. `git add` needs the
+/// existing entry for `text=auto`.
+fn staged_plan(docs_worktree: &Path) -> Result<String> {
     let original_path = |name| {
         plan_git(docs_worktree, |git| {
             git.args(["rev-parse", "--path-format=absolute", "--git-path", name]);
@@ -463,28 +534,8 @@ fn record_spliced_plan_receipt(docs_worktree: &Path, if_changed: bool) -> Result
         })
     };
     preview(&["add", "--", PLAN_FILE])?;
-    let blob = String::from_utf8(preview(&["cat-file", "blob", ":WORK_PLAN.md"])?)
-        .context("read staged WORK_PLAN as UTF-8")?;
-    let render_hash = written_render_hash(&blob)?;
-    // Step 5 compares HEAD with the staged blob. A clean filter or ident
-    // expansion can turn a working-file difference into just a new stamp.
-    if if_changed {
-        // An unborn HEAD or a first plan has no committed blob to preserve.
-        let base_oid =
-            String::from_utf8(preview(&["rev-parse", "--revs-only", "HEAD:WORK_PLAN.md"])?)?;
-        if !base_oid.is_empty() {
-            let head = String::from_utf8(preview(&["cat-file", "blob", base_oid.trim_end()])?)
-                .context("read committed WORK_PLAN as UTF-8")?;
-            if matches!(
-                classify_plan_region_change(Some(&head), Some(&blob)),
-                PlanRegionChange::Unchanged | PlanRegionChange::StampOnly
-            ) {
-                return Ok(None);
-            }
-        }
-    }
-    record_written_receipt(docs_worktree, &render_hash)?;
-    Ok(Some(render_hash))
+    String::from_utf8(preview(&["cat-file", "blob", ":WORK_PLAN.md"])?)
+        .context("read staged WORK_PLAN as UTF-8")
 }
 
 fn plan_git(docs_worktree: &Path, setup: impl FnOnce(&mut Command)) -> Result<Vec<u8>> {

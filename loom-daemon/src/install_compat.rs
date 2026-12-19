@@ -124,8 +124,8 @@ pub const SUPPORTS_INSTALLED: &str = "0.19.175";
 /// The Champion prompt (`defaults/.claude/commands/loom/champion-pr-merge.md`)
 /// calls `champion-hold capped-recovery` (#17447). Daemon 0.20.140 lacks the
 /// verb, so the provisional floor is 0.20.141 (`VERSION` + 1, #14985).
-/// The Guide prompt needs `guide work-plan-region` and
-/// `work-plan-splice --if-changed` (#17505). Daemon 0.20.151 lacks both, so the
+/// The Guide prompt needs `guide work-plan-splice --if-changed --check`
+/// (#17505). Daemon 0.20.151 lacks the conditional splice, so the
 /// provisional floor is 0.20.152 (`VERSION` + 1, #14985).
 ///
 /// Keep this on one line in exactly this shape: the installer
