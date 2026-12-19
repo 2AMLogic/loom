@@ -89,9 +89,13 @@ fn both_keys(head: &str) -> Vec<Comment> {
     vec![marker("ee", head), marker("market", head)]
 }
 
+/// The listing's `updated_at` of a PR nothing happened to since the start.
+const UNTOUCHED: &str = "2026-11-28T09:00:00Z";
+
 /// A forge that counts every read it serves. Markers the lane posts become
 /// trusted comments, as on the real forge. Each open PR is listed at a head
-/// and a base (`None`: the listing showed no base ref, #15877).
+/// and a base (`None`: the listing showed no base ref, #15877), and at the
+/// `updated_at` of its last touch.
 #[derive(Default)]
 struct Forge {
     prs: RefCell<Vec<(u64, String, Option<String>)>>,
@@ -99,6 +103,8 @@ struct Forge {
     comments: RefCell<HashMap<u64, Result<Vec<Comment>, String>>>,
     file_reads: RefCell<Vec<u64>>,
     comment_reads: RefCell<Vec<u64>>,
+    /// `pr` -> `updated_at`; a PR never touched lists at [`UNTOUCHED`].
+    updated_at: RefCell<HashMap<u64, String>>,
 }
 
 impl Forge {
@@ -141,6 +147,16 @@ impl Forge {
         self.prs.borrow_mut().retain(|(n, _, _)| *n != pr);
     }
 
+    /// Something happened on the PR's thread, as the listing reports it.
+    fn touch(&self, pr: u64, at: &str) {
+        self.updated_at.borrow_mut().insert(pr, at.to_string());
+    }
+
+    /// `pr`'s `updated_at`, for a touch that must differ from the last.
+    fn touch_at(&self, tick: i64) -> String {
+        mins(5 * tick).to_rfc3339()
+    }
+
     /// The `(file-list, comment-history)` reads served since the last call.
     fn take_reads(&self) -> (Vec<u64>, Vec<u64>) {
         (
@@ -160,6 +176,13 @@ impl PrSource for Forge {
                 author: "alice".into(),
                 head_sha: head.clone(),
                 base_ref: base.clone(),
+                updated_at: Some(
+                    self.updated_at
+                        .borrow()
+                        .get(number)
+                        .cloned()
+                        .unwrap_or_else(|| UNTOUCHED.into()),
+                ),
             })
             .collect()
     }
@@ -295,8 +318,11 @@ fn a_second_tick_over_unchanged_prs_reads_nothing_per_pr() {
     let bench = Bench::default();
     let mut r = Runner::reviewing();
 
+    // Every thread is read once (#17493): a Clear PR's too, since an
+    // operator's request can select it. That is the one read a PR that never
+    // changes costs.
     let first = bench.pass(&forge, &mut r, mins(0));
-    assert_eq!(forge.take_reads(), (vec![1, 2, 3], vec![2]));
+    assert_eq!(forge.take_reads(), (vec![1, 2, 3], vec![1, 2, 3]));
     assert_eq!((first.read, first.settled, first.unreadable), (3, 0, 0));
 
     for tick in 1..=3 {
@@ -358,7 +384,7 @@ fn an_unreadable_candidate_file_is_not_kept_and_is_retried() {
         .borrow_mut()
         .insert(1, Ok(vec![file("spec/a.md", "A plain spec.")]));
     bench.pass(&forge, &mut r, mins(10));
-    assert_eq!(forge.take_reads(), (vec![1], vec![]));
+    assert_eq!(forge.take_reads(), (vec![1], vec![1]));
     bench.pass(&forge, &mut r, mins(15));
     assert_eq!(forge.take_reads(), (vec![], vec![]));
 }
@@ -371,7 +397,7 @@ fn a_new_head_is_read_again() {
     let mut r = Runner::reviewing();
     bench.pass(&forge, &mut r, mins(0));
     bench.pass(&forge, &mut r, mins(5));
-    assert_eq!(forge.take_reads(), (vec![1], vec![]));
+    assert_eq!(forge.take_reads(), (vec![1], vec![1]));
 
     // A push turns the PR into a ratification request.
     let pushed = "c".repeat(40);
@@ -399,7 +425,7 @@ fn a_retargeted_base_is_read_again_at_the_same_head() {
     let bench = Bench::default();
     let mut r = Runner::reviewing();
     bench.pass(&forge, &mut r, mins(0));
-    assert_eq!(forge.take_reads(), (vec![1], vec![]));
+    assert_eq!(forge.take_reads(), (vec![1], vec![1]));
     bench.pass(&forge, &mut r, mins(5));
     assert_eq!(forge.take_reads(), (vec![], vec![]), "fixed head and base: reused");
 
@@ -489,7 +515,7 @@ fn a_changed_hold_config_is_read_again() {
     let pass = bench.pass_as(&plain, None, &forge, &mut r, mins(0));
     assert!(pass.results.is_empty(), "`chips/` is not scanned by default");
     bench.pass_as(&plain, None, &forge, &mut r, mins(5));
-    assert_eq!(forge.take_reads(), (vec![1], vec![]));
+    assert_eq!(forge.take_reads(), (vec![1], vec![1]));
 
     // The repo adds `chips/**` to the detector: the kept `Clear` answered
     // another question, so the PR is read again and is now selected.
@@ -498,7 +524,8 @@ fn a_changed_hold_config_is_read_again() {
     assert_eq!(pass.results.len(), 1);
 
     // And back: the verdict kept under the widened config does not answer
-    // for the plain one.
+    // for the plain one. The thread did not move since its last read, so
+    // the changed verdict costs the file list alone (#17493).
     let pass = bench.pass_as(&plain, None, &forge, &mut r, mins(15));
     assert_eq!(forge.take_reads(), (vec![1], vec![]));
     assert!(pass.results.is_empty());
@@ -511,7 +538,7 @@ fn a_kept_verdict_expires_and_is_read_again() {
     let bench = Bench::default();
     let mut r = Runner::reviewing();
     bench.pass(&forge, &mut r, t0());
-    assert_eq!(forge.take_reads(), (vec![5], vec![]));
+    assert_eq!(forge.take_reads(), (vec![5], vec![5]));
 
     let until = verdict_until(5, t0());
     assert!(until >= t0() + TimeDelta::hours(VERDICT_HOURS));
@@ -522,7 +549,7 @@ fn a_kept_verdict_expires_and_is_read_again() {
     // again from that read.
     let pass = bench.pass(&forge, &mut r, until);
     assert_eq!(forge.take_reads(), (vec![5], vec![]));
-    assert_eq!((pass.read, pass.settled), (1, 0));
+    assert_eq!((pass.read, pass.settled), (1, 0), "the thread did not move: files only");
     bench.pass(&forge, &mut r, until + TimeDelta::minutes(5));
     assert_eq!(forge.take_reads(), (vec![], vec![]));
 }
@@ -843,4 +870,118 @@ fn the_tick_span_carries_settled_and_read() {
     assert_eq!(span.attributes["loom.ratification.market.posted"], "1");
     assert_eq!(span.attributes["loom.ratification.ee.posted"], "0");
     assert_eq!(span.attributes["loom.ratification.settled"], "0");
+}
+
+/// #17493: an operator's request can select a PR the predicate passed over,
+/// so a Clear PR's thread is read once per touch of its `updated_at` — the
+/// thread alone, never its file list — and not at all between touches.
+#[test]
+fn a_passed_over_pr_is_read_for_a_request_once_per_touch() {
+    let forge = Forge::default();
+    forge.open(1, HEAD, code(), vec![]);
+    let bench = Bench::default();
+    let mut r = Runner::reviewing();
+
+    let first = bench.pass(&forge, &mut r, mins(0));
+    assert_eq!(forge.take_reads(), (vec![1], vec![1]));
+    assert_eq!((first.read, first.settled), (1, 0));
+
+    // Untouched: answered from memory, nothing read.
+    let pass = bench.pass(&forge, &mut r, mins(5));
+    assert_eq!(forge.take_reads(), (vec![], vec![]));
+    assert_eq!((pass.read, pass.settled), (0, 1));
+
+    // Touched: the thread alone is read, and the PR is a read, not a
+    // settled answer.
+    forge.touch(1, &forge.touch_at(2));
+    let pass = bench.pass(&forge, &mut r, mins(10));
+    assert_eq!(forge.take_reads(), (vec![], vec![1]));
+    assert_eq!((pass.read, pass.settled), (1, 0));
+
+    // Then untouched again: nothing, until the next touch.
+    let pass = bench.pass(&forge, &mut r, mins(15));
+    assert_eq!(forge.take_reads(), (vec![], vec![]));
+    assert_eq!((pass.read, pass.settled), (0, 1));
+    forge.touch(1, &forge.touch_at(4));
+    bench.pass(&forge, &mut r, mins(20));
+    assert_eq!(forge.take_reads(), (vec![], vec![1]));
+    assert!(r.calls.is_empty(), "no request, so no session");
+}
+
+/// #17493: a request that lands on a PR the lane settled as Clear is seen on
+/// the tick after the listing shows the touch; the lane runs the keys,
+/// records the consumption first, and the spent request lifts nothing after.
+#[test]
+fn a_request_on_a_settled_pr_is_seen_on_the_next_tick_and_spent() {
+    let forge = Forge::default();
+    forge.open(1, HEAD, code(), vec![]);
+    let bench = Bench::default();
+    let mut r = Runner::reviewing();
+    let settled = bench.pass(&forge, &mut r, mins(0));
+    assert_eq!((settled.read, settled.settled), (1, 0));
+    assert!(r.calls.is_empty());
+    forge.take_reads();
+
+    // The operator's request lands; the listing's `updated_at` moves.
+    let request = format!("<!-- loom:ratification-key-request head={HEAD} -->");
+    forge
+        .comments
+        .borrow_mut()
+        .insert(1, Ok(vec![Comment::by_operator(1, "alice", &request)]));
+    forge.touch(1, &forge.touch_at(1));
+    let pass = bench.pass(&forge, &mut r, mins(5));
+    // Selection and the pre-dispatch check, plus a reservation election and
+    // a marker check per key. The settled file list is reused.
+    assert_eq!(forge.take_reads(), (vec![], vec![1; 6]));
+    assert_eq!(r.calls, ["ratification-ee", "ratification-market"]);
+    let rows = forge.comments.borrow();
+    let comments = rows[&1].as_ref().unwrap();
+    let reading = crate::role_runner::ratification_request::on_thread(comments, HEAD);
+    assert_eq!(reading.consumed.len(), 2);
+    assert!(reading.standing.is_empty() && reading.reserved.is_empty());
+    assert!(comments[5].body.starts_with("<!-- RATIFY-KEY: ee"));
+    assert!(comments[6].body.starts_with("<!-- RATIFY-KEY: market"));
+    drop(rows);
+    assert_eq!(pass.results.len(), 1);
+
+    // Both keys are marked at the head: the PR is complete, and one touch
+    // more reads the thread and finds the spent request lifts nothing.
+    forge.touch(1, &forge.touch_at(2));
+    let pass = bench.pass(&forge, &mut r, mins(10));
+    assert!(pass.results.is_empty() && pass.held == 0);
+    assert_eq!(forge.take_reads(), (vec![], vec![1]));
+}
+
+/// #17493: a PR the lane settled as Clear whose thread is touched but cannot
+/// be read keeps nothing: the request check is made again next tick, and the
+/// PR is not counted unreadable — the hold would not have held it.
+#[test]
+fn an_unread_touched_thread_is_tried_again_and_counts_nothing() {
+    let forge = Forge::default();
+    forge.open(1, HEAD, code(), vec![]);
+    let bench = Bench::default();
+    let mut r = Runner::reviewing();
+    bench.pass(&forge, &mut r, mins(0));
+    forge.take_reads();
+
+    forge
+        .comments
+        .borrow_mut()
+        .insert(1, Err("exit 1: HTTP 502".into()));
+    forge.touch(1, &forge.touch_at(1));
+    let pass = bench.pass(&forge, &mut r, mins(5));
+    assert_eq!(forge.take_reads(), (vec![], vec![1]));
+    assert_eq!((pass.unreadable, pass.read, pass.settled), (0, 1, 0));
+    assert_eq!(TickOutcome::from_pass(&pass).reason, "nothing_to_do");
+
+    // Nothing is remembered of the unread read: the next tick reads again.
+    forge.comments.borrow_mut().insert(1, Ok(vec![]));
+    let pass = bench.pass(&forge, &mut r, mins(10));
+    assert_eq!(forge.take_reads(), (vec![], vec![1]));
+    assert_eq!((pass.read, pass.settled), (1, 0));
+    // And having read it, the untouched thread is left alone.
+    let pass = bench.pass(&forge, &mut r, mins(15));
+    assert_eq!(forge.take_reads(), (vec![], vec![]));
+    assert_eq!((pass.read, pass.settled), (0, 1));
+    assert!(r.calls.is_empty());
 }

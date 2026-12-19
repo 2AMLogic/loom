@@ -3945,11 +3945,13 @@ pub mod champion_mode;
 
 // Ratification reviewer lane selection layer (#13187); see
 // `role_runner/ratification_lane.rs`. The gate the lane's markers feed is
-// `role_runner/ratification_gate.rs` (#15870).
+// `role_runner/ratification_gate.rs` (#15870), and the operator's request to
+// run the keys at a head is `role_runner/ratification_request.rs` (#17493).
 pub mod ratification_attempts;
 pub mod ratification_dispatch;
 pub mod ratification_gate;
 pub mod ratification_lane;
+pub mod ratification_request;
 pub mod ratification_settled;
 
 #[cfg(test)]
