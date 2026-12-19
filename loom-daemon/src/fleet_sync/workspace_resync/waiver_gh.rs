@@ -4,14 +4,14 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::rc::Rc;
 use std::time::Duration;
 
 use serde_json::Value;
 
 use super::waiver::{self, Checks, File, Kind, Landing, Pr, Source, Waived};
-use crate::cmd_out::CmdOutcome;
+use crate::forge_listing::parse_http_response;
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 use crate::self_spawn_log::output_tracked;
 
@@ -20,6 +20,8 @@ const GH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The `mode` the tree API gives a symlink.
 const SYMLINK_MODE: &str = "120000";
+
+const ACCEPT_RAW: &str = "Accept: application/vnd.github.raw";
 
 /// One upstream tree at a tag: path -> (`mode`, blob SHA).
 type Tree = Result<HashMap<String, (String, String)>, String>;
@@ -82,7 +84,12 @@ impl<'a> Gh<'a> {
 impl Gh<'_> {
     /// One `gh` call through the facade (counted, bounded, credentialed),
     /// accounted under `op`. A read is reader-only, as every daemon read is.
-    fn gh(&self, op: &'static str, intent: AccessIntent, args: &[&str]) -> Result<String, String> {
+    fn output(
+        &self,
+        op: &'static str,
+        intent: AccessIntent,
+        args: &[&str],
+    ) -> Result<Output, String> {
         let inv = GhInvocation::new(Operation::new(op), intent, GhTarget::None, GH_TIMEOUT)
             .args(args)
             .current_dir(self.root);
@@ -91,13 +98,59 @@ impl Gh<'_> {
         } else {
             inv
         };
-        match inv.run() {
-            CmdOutcome::Ran(out) if out.status.success() => {
-                Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-            }
-            CmdOutcome::Ran(out) => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
-            CmdOutcome::Unavailable(u) => Err(format!("gh ({op}): {u}")),
+        inv.run()
+            .into_result()
+            .map_err(|e| format!("gh ({op}): {e}"))
+    }
+
+    fn gh(&self, op: &'static str, intent: AccessIntent, args: &[&str]) -> Result<String, String> {
+        let out = self.output(op, intent, args)?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
         }
+    }
+
+    /// Read one complete response using the HTTP status emitted by `gh api --include`.
+    /// Only the forge's 404 establishes absence. Routing and decoding errors propagate.
+    fn optional_get(
+        &self,
+        op: &'static str,
+        path: &str,
+        accept: &str,
+    ) -> Result<Option<String>, String> {
+        let out = self.output(op, AccessIntent::Read, &["api", "--include", "-H", accept, path])?;
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let error = |fallback: &str| {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.trim().is_empty() {
+                format!("gh ({op}): {fallback}")
+            } else {
+                stderr.trim().to_owned()
+            }
+        };
+        let response = parse_http_response(&raw)
+            .filter(|_| raw.contains("\r\n\r\n") || raw.contains("\n\n"))
+            .ok_or_else(|| error("incomplete HTTP response"))?;
+        if let Some(reason) = response.gateway.refusal {
+            return Err(format!("gh ({op}): gateway refused the request ({reason})"));
+        }
+        match (out.status.code(), response.status) {
+            (Some(1), 404) => Ok(None),
+            (Some(0), 200) if response.next_page => {
+                Err(format!("gh ({op}): incomplete response (more pages)"))
+            }
+            (Some(0), 200) => Ok(Some(response.body)),
+            _ => Err(error(&format!("HTTP {}", response.status))),
+        }
+    }
+
+    fn optional_json(&self, op: &'static str, path: &str) -> Result<Option<Value>, String> {
+        self.optional_get(op, path, "Accept: application/vnd.github+json")?
+            .map(|body| serde_json::from_str(&body))
+            .transpose()
+            .map_err(|e| e.to_string())
     }
 
     fn json(&self, op: &'static str, path: &str) -> Result<Value, String> {
@@ -172,16 +225,33 @@ impl Source for Gh<'_> {
             &[
                 "api",
                 "-H",
-                "Accept: application/vnd.github.raw",
+                ACCEPT_RAW,
                 &format!("repos/{}/contents/{}?ref={sha}", self.nwo, kind.meta_path()),
             ],
         )
     }
 
+    /// A fresh reader can prove absence from a successful matching-refs list.
+    /// An exact-ref 404 would require prior evidence that the reader can see
+    /// the upstream git API. Both annotated and lightweight tags have a ref.
     fn tag_exists(&self, kind: Kind, tag: &str) -> Result<bool, String> {
-        let v = self
-            .json("resync_waiver.tag", &format!("repos/{}/git/ref/tags/{tag}", kind.upstream()))?;
-        Ok(v["ref"].as_str() == Some(&format!("refs/tags/{tag}")))
+        let path = format!("repos/{}/git/matching-refs/tags/{tag}", kind.upstream());
+        let listing = self
+            .optional_json("resync_waiver.tag", &path)?
+            .ok_or("matching refs listing returned HTTP 404")?;
+        let refs = listing
+            .as_array()
+            .ok_or("expected an array of matching refs")?;
+        let exact = format!("refs/tags/{tag}");
+        let mut found = false;
+        for entry in refs {
+            let name = entry["ref"]
+                .as_str()
+                .filter(|name| name.starts_with(&exact))
+                .ok_or_else(|| format!("invalid ref in matching refs for {exact}"))?;
+            found |= name == exact;
+        }
+        Ok(found)
     }
 
     fn release_published(&self, kind: Kind, tag: &str) -> Result<bool, String> {
@@ -273,22 +343,11 @@ impl Source for Gh<'_> {
     }
 
     fn upstream_text(&self, kind: Kind, path: &str, tag: &str) -> Result<Option<String>, String> {
-        let got = self.gh(
+        self.optional_get(
             "resync_waiver.upstream_text",
-            AccessIntent::Read,
-            &[
-                "api",
-                "-H",
-                "Accept: application/vnd.github.raw",
-                &format!("repos/{}/contents/{}?ref={tag}", kind.upstream(), encode_path(path)),
-            ],
-        );
-        match got {
-            Ok(raw) => Ok(Some(raw)),
-            // Absent, as a tag that ships no such file; anything else is unreadable.
-            Err(e) if e.contains("404") || e.contains("Not Found") => Ok(None),
-            Err(e) => Err(e),
-        }
+            &format!("repos/{}/contents/{}?ref={tag}", kind.upstream(), encode_path(path)),
+            ACCEPT_RAW,
+        )
     }
 
     fn repo_text(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
@@ -297,36 +356,20 @@ impl Source for Gh<'_> {
         } else {
             "resync_waiver.repo_text"
         };
-        let got = self.gh(
+        self.optional_get(
             op,
-            AccessIntent::Read,
-            &[
-                "api",
-                "-H",
-                "Accept: application/vnd.github.raw",
-                &format!("repos/{}/contents/{}?ref={sha}", self.nwo, encode_path(path)),
-            ],
-        );
-        match got {
-            Ok(raw) => Ok(Some(raw)),
-            // Absent, as a file the PR adds is at its base; anything else is unreadable.
-            Err(e) if e.contains("404") || e.contains("Not Found") => Ok(None),
-            Err(e) => Err(e),
-        }
+            &format!("repos/{}/contents/{}?ref={sha}", self.nwo, encode_path(path)),
+            ACCEPT_RAW,
+        )
     }
 
     fn repo_blob(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
-        let got = self.json(
+        let v = self.optional_json(
             "resync_waiver.repo_blob",
             &format!("repos/{}/contents/{}?ref={sha}", self.nwo, encode_path(path)),
-        );
-        match got {
-            Ok(v) => Ok((v["type"].as_str() == Some("file"))
-                .then(|| v["sha"].as_str().map(str::to_string))
-                .flatten()),
-            Err(e) if e.contains("404") || e.contains("Not Found") => Ok(None),
-            Err(e) => Err(e),
-        }
+        )?;
+        Ok(v.filter(|v| v["type"].as_str() == Some("file"))
+            .and_then(|v| v["sha"].as_str().map(str::to_owned)))
     }
 
     /// Read from `git/trees`, never from `contents`: the latter follows a

@@ -241,7 +241,9 @@ fn why(v: &Verdict) -> &str {
 #[test]
 fn kind_upstream_names_the_canonical_owner_of_each_repo() {
     assert_eq!(Kind::Loom.upstream(), "2AMLogic/loom");
-    assert_eq!(Kind::RepoSkills.upstream(), "rjwalters/repo");
+    // The canonical Repo Skills release source (#17470), not the previous
+    // owner's name.
+    assert_eq!(Kind::RepoSkills.upstream(), "2AMLogic/repo");
 }
 
 #[test]
@@ -277,13 +279,44 @@ fn every_unreadable_input_fails_closed() {
     assert!(why(&evaluate(&f, 1)).starts_with("install-metadata names 'none'"));
     let mut f = Fake::ok();
     f.tag = Err("HTTP 500".to_string());
-    assert!(why(&evaluate(&f, 1)).contains("tag v1.2.3 not found"));
+    assert_eq!(why(&evaluate(&f, 1)), "tag v1.2.3 lookup unresolved upstream: HTTP 500");
     let mut f = Fake::ok();
     f.tag = Ok(false);
-    assert!(why(&evaluate(&f, 1)).contains("tag v1.2.3 not found"));
+    assert_eq!(why(&evaluate(&f, 1)), "tag v1.2.3 not found upstream");
     let mut f = Fake::ok();
     f.changed = 3;
     assert_eq!(why(&evaluate(&f, 1)), "files read incomplete");
+}
+
+/// #17470: an upstream that answers "no such ref" and a lookup that never
+/// completed both hold, and Champion's hold bullet must not read one as the
+/// other. A shed reader is what a rollout saw reported as a missing tag.
+#[test]
+fn a_confirmed_missing_tag_and_an_unresolved_tag_lookup_hold_with_distinct_reasons() {
+    let mut f = repo_skills();
+    f.tag = Ok(false);
+    assert_eq!(why(&evaluate(&f, 1)), "tag v1.2.3 not found upstream");
+    for unresolved in [
+        "gh (resync_waiver.tag): deferred: reader budget low until 2026-12-17T08:00:00Z \
+         (loom-shed)",
+        "gh (resync_waiver.tag): gh: Bad credentials (HTTP 401)",
+        "gh: HTTP 502 (https://docs.github.com/rest)",
+        "the reply does not name refs/tags/v1.2.3",
+    ] {
+        let mut f = repo_skills();
+        f.tag = Err(unresolved.to_string());
+        assert_eq!(
+            why(&evaluate(&f, 1)),
+            format!("tag v1.2.3 lookup unresolved upstream: {unresolved}"),
+            "{unresolved}"
+        );
+    }
+    // Loom's own waiver keeps its own upstream, with the same two reasons.
+    let mut f = Fake::ok();
+    f.tag = Err("HTTP 500".to_string());
+    assert_eq!(why(&evaluate(&f, 1)), "tag v1.2.3 lookup unresolved upstream: HTTP 500");
+    f.tag = Ok(false);
+    assert_eq!(why(&evaluate(&f, 1)), "tag v1.2.3 not found upstream");
 }
 
 #[test]
@@ -3542,4 +3575,397 @@ fn the_kept_set_equals_championss_kept_set_patterns() {
 #[test]
 fn the_gate_list_is_the_head_of_the_kept_set() {
     assert_eq!(GATE, &KEPT_SET[..GATE.len()]);
+}
+
+/// #17470, at the `gh`-backed [`Source`]: the Repo Skills rollout that
+/// reproduced it. PR #435 of `2AMLogic/sg13g2-serdes` moves its installed
+/// `CLAUDE.md` link from the previous owner's name to the canonical one, and
+/// is trimmed here to the files the proof reads.
+mod rollout {
+    use super::super::super::waiver_gh::Gh;
+    use super::*;
+    use crate::forge_identity::{ExhaustCause, Placement, RouteDecision};
+    use crate::gh_invocation::cwd_route::{CwdAnswer, DeriveEnv};
+    use crate::gh_invocation::test_routing::{self, TestRouting};
+    use std::path::PathBuf;
+
+    const PR: u32 = 435;
+    const ROLLOUT: &str = "2AMLogic/sg13g2-serdes";
+    const PR_HEAD: &str = "fe7f7528e20d4bded464eb9cc90b576e23c24355";
+    const PR_BASE: &str = "63ff78ef370b8b6e30135aaeb5812a517b98776f";
+    const RELEASE: &str = "2AMLogic/repo";
+    const TAG: &str = "v0.29.20";
+    /// Kept set (`*resync-installed.sh`), and one blob at the head and the tag.
+    const UPDATER: &str = ".claude/skills/repo/scripts/resync-installed.sh";
+    const UPDATER_BLOB: &str = "0d265386ac40596f28944d8ea268e608ad567b8c";
+    /// `v0.29.20` is an annotated tag: its ref points at a tag object, which
+    /// peels to the commit the install metadata names.
+    const TAG_OBJECT: &str = "3e3cf139ce9c7a1ecb03d3d84db01a40998c53df";
+    const COMMIT: &str = "384f56c7f3a07359c9da2d0d9a51e7251c11ef35";
+    const MATCHING_REFS: &str = "repos/2AMLogic/repo/git/matching-refs/tags/v0.29.20";
+    const TAG_BLOB: &str =
+        "repos/2AMLogic/repo/contents/scripts/repo/resync-installed.sh?ref=v0.29.20";
+    const CANONICAL_LINK: &str = "https://github.com/2AMLogic/repo";
+
+    /// A successful body, or a gh diagnostic with the HTTP status if the server answered.
+    enum Reply {
+        Body(String),
+        MorePages(String),
+        Refused(Option<u16>, &'static str),
+    }
+
+    /// A stub `gh` answering the proof's reads from canned replies and
+    /// logging every call's arguments: what [`Gh`] really asks the forge.
+    struct Forge {
+        dir: tempfile::TempDir,
+        log: PathBuf,
+        _routing: test_routing::Guard,
+    }
+
+    impl Forge {
+        /// The first arm whose needle is in the call's arguments answers it;
+        /// a call no arm planned is refused loudly, never answered. Every
+        /// read runs under one fixture reader, so none touches a credential
+        /// of this host.
+        fn install(replies: &[(&str, Reply)]) -> Self {
+            use crate::gh_invocation::test_support;
+
+            let dir = tempfile::tempdir().expect("forge");
+            let log = dir.path().join("calls");
+            let mut arms = String::new();
+            for (i, (needle, reply)) in replies.iter().enumerate() {
+                let path = dir.path().join(format!("reply{i}"));
+                let (status, body) = match reply {
+                    Reply::Body(body) | Reply::MorePages(body) => (Some(200), body.as_str()),
+                    Reply::Refused(status, diagnostic) => (*status, *diagnostic),
+                };
+                let link = if matches!(reply, Reply::MorePages(_)) {
+                    "Link: <https://api.github.com/next>; rel=\"next\"\r\n"
+                } else {
+                    ""
+                };
+                let headers = status
+                    .map(|s| format!("HTTP/2.0 {s}\r\n{link}\r\n"))
+                    .unwrap_or_default();
+                std::fs::write(&path, body).unwrap();
+                std::fs::write(path.with_extension("headers"), headers).unwrap();
+                let rc = u8::from(status != Some(200));
+                arms.push_str(&format!("  *'{needle}'*) r='{}'; rc={rc} ;;\n", path.display()));
+            }
+            let reader = dir.path().join("reader");
+            std::fs::create_dir_all(&reader).unwrap();
+            let routing = test_routing::install_with_program(
+                TestRouting {
+                    decision: RouteDecision::Reader {
+                        dir: reader,
+                        // Coverage is process-wide and keyed by reader ID. Each fixture
+                        // starts with the same empty coverage as a new Champion process.
+                        app_id: dir.path().display().to_string(),
+                        placement: Placement::Home,
+                    },
+                    env: DeriveEnv::default(),
+                    checkout: CwdAnswer::Unresolved,
+                },
+                test_support::stub(
+                    dir.path(),
+                    "gh-waiver",
+                    &format!(
+                        r#"printf '%s\n' "$*" >> '{}'
+case "$*" in
+{arms}  *) echo "unexpected: $*" >&2; exit 64 ;;
+esac
+case " $* " in
+  *" --include "*) cat "$r.headers" ;;
+esac
+if [ "$rc" = 0 ]; then cat "$r"; else cat "$r" >&2; exit "$rc"; fi"#,
+                        log.display(),
+                    ),
+                ),
+            );
+            Self {
+                dir,
+                log,
+                _routing: routing,
+            }
+        }
+
+        fn gh(&self) -> Gh<'_> {
+            Gh::new(self.dir.path(), ROLLOUT)
+        }
+
+        /// The release-source endpoints read during this evaluation, in order.
+        fn release_reads(&self) -> Vec<String> {
+            let consumer = format!("repos/{ROLLOUT}/");
+            std::fs::read_to_string(&self.log)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|call| call.split(' ').find(|a| a.starts_with("repos/")))
+                .filter(|e| !e.starts_with(&consumer))
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    fn annotated_tag() -> Reply {
+        Reply::Body(
+            json!([{
+                "ref": format!("refs/tags/{TAG}"),
+                "node_id": "REF_kwDOTY58CLJyZWZzL3RhZ3MvdjAuMjkuMjA",
+                "object": {
+                    "sha": TAG_OBJECT,
+                    "type": "tag",
+                    "url": format!("https://api.github.com/repos/{RELEASE}/git/tags/{TAG_OBJECT}"),
+                },
+            }])
+            .to_string(),
+        )
+    }
+
+    fn lightweight_tag() -> Reply {
+        Reply::Body(
+            json!([{
+                "ref": format!("refs/tags/{TAG}-rc1"),
+                "object": {"sha": TAG_OBJECT, "type": "tag"},
+            }, {
+                "ref": format!("refs/tags/{TAG}"),
+                "object": {"sha": COMMIT, "type": "commit"},
+            }])
+            .to_string(),
+        )
+    }
+
+    fn file(blob: &str) -> Reply {
+        Reply::Body(
+            json!({
+                "path": "scripts/repo/resync-installed.sh",
+                "sha": blob,
+                "size": 57267,
+                "type": "file",
+            })
+            .to_string(),
+        )
+    }
+
+    /// The forge's answers to the proof's reads of the rollout: its files,
+    /// the PR, the install metadata at the head, the tag and the blob. The
+    /// files arm comes first: its endpoint contains the PR's.
+    fn forge(tag: Reply, blob: Reply, claude_md: &str) -> Forge {
+        let files = [
+            json!({
+                "filename": "CLAUDE.md",
+                "status": "modified",
+                "sha": "b7c87318ba7111f95f0b0b0f7b2d52050d05ff31",
+                "patch": format!(
+                    "@@ -51,7 +51,7 @@\n\
+                     -This repository has [Repo Skills](https://github.com/rjwalters/repo) v0.26.1 installed\n\
+                     +This repository has [Repo Skills]({claude_md}) v0.29.20 installed\n"
+                ),
+            }),
+            json!({
+                "filename": ".claude/skills/repo/install-metadata.json",
+                "status": "modified",
+                "sha": "e9364602200d3b8599dce58dafdd9b0ac8bbd67f",
+            }),
+            json!({"filename": UPDATER, "status": "modified", "sha": UPDATER_BLOB}),
+        ];
+        let files = files
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        Forge::install(&[
+            (&format!("pulls/{PR}/files"), Reply::Body(format!("{files}\n"))),
+            (
+                &format!("repos/{ROLLOUT}/pulls/{PR}"),
+                Reply::Body(
+                    json!({
+                        "title": "Bump Repo Skills 0.26.1 -> 0.29.20",
+                        "head": {"sha": PR_HEAD},
+                        "base": {"sha": PR_BASE},
+                        "changed_files": 3,
+                    })
+                    .to_string(),
+                ),
+            ),
+            (
+                &format!("contents/.claude/skills/repo/install-metadata.json?ref={PR_HEAD}"),
+                Reply::Body(
+                    json!({"version": "0.29.20", "commit": "384f56c", "tag": TAG}).to_string(),
+                ),
+            ),
+            (MATCHING_REFS, tag),
+            (TAG_BLOB, blob),
+        ])
+    }
+
+    fn eligible(f: &Forge) -> Verdict {
+        evaluate(&f.gh(), PR)
+    }
+
+    #[test]
+    fn a_rollout_across_the_owner_change_is_proved_against_the_canonical_release() {
+        let f = forge(annotated_tag(), file(UPDATER_BLOB), CANONICAL_LINK);
+        assert_eq!(
+            eligible(&f),
+            Verdict::Eligible {
+                tag: TAG.to_string(),
+                head: PR_HEAD.to_string(),
+                record: vec![(UPDATER.to_string(), UPDATER_BLOB.to_string())],
+                gate_paths_included: false,
+                meta_admitted: None,
+                retired_removed: Vec::new(),
+            }
+        );
+        // The tag and the blob are both read from `2AMLogic/repo`; nothing is
+        // asked of the previous owner the PR's base still names.
+        assert_eq!(f.release_reads(), [MATCHING_REFS, TAG_BLOB]);
+
+        // A lightweight tag points straight at the commit: the same answer.
+        let f = forge(lightweight_tag(), file(UPDATER_BLOB), CANONICAL_LINK);
+        assert!(matches!(eligible(&f), Verdict::Eligible { .. }));
+        assert_eq!(f.release_reads(), [MATCHING_REFS, TAG_BLOB]);
+
+        // A blob that differs still fails the proof.
+        let f = forge(
+            annotated_tag(),
+            file("0d265386ac40596f28944d8ea268e608ad567b8d"),
+            CANONICAL_LINK,
+        );
+        let held = eligible(&f);
+        assert_eq!(
+            why(&held),
+            format!("{UPDATER} differs from {TAG}:scripts/repo/resync-installed.sh")
+        );
+        assert_eq!(f.release_reads(), [MATCHING_REFS, TAG_BLOB]);
+
+        // The PR's own text may name any source: the proof reads the kind's.
+        let f = forge(annotated_tag(), file(UPDATER_BLOB), "https://github.com/someone-else/repo");
+        assert!(matches!(eligible(&f), Verdict::Eligible { .. }));
+        assert_eq!(f.release_reads(), [MATCHING_REFS, TAG_BLOB]);
+    }
+
+    #[test]
+    fn a_fresh_reader_can_prove_the_exact_tag_is_missing() {
+        for refs in [json!([]), json!([{"ref": format!("refs/tags/{TAG}-rc1")}])] {
+            let f = forge(Reply::Body(refs.to_string()), file(UPDATER_BLOB), CANONICAL_LINK);
+            assert_eq!(why(&eligible(&f)), format!("tag {TAG} not found upstream"));
+            assert_eq!(f.release_reads(), [MATCHING_REFS]);
+        }
+    }
+
+    #[test]
+    fn an_unresolved_first_upstream_read_holds_with_the_reader_diagnostic() {
+        for (reply, diagnostic) in [
+            (Reply::Refused(Some(401), "gh: Bad credentials (HTTP 401)"), "loom-shed"),
+            (Reply::Refused(Some(404), "gh: Not Found (HTTP 404)"), "loom-shed"),
+            (Reply::Refused(Some(503), "gh: HTTP 503, request ID 40417"), "HTTP 503"),
+            (
+                Reply::Refused(None, "gh: Not Found in the local response cache for request 40417"),
+                "local response cache",
+            ),
+        ] {
+            let f = forge(reply, file(UPDATER_BLOB), CANONICAL_LINK);
+            let held = eligible(&f);
+            let reason = why(&held);
+            assert!(
+                reason.starts_with(&format!("tag {TAG} lookup unresolved upstream: ")),
+                "{reason}"
+            );
+            assert!(reason.contains(diagnostic), "{reason}");
+            assert_eq!(f.release_reads(), [MATCHING_REFS]);
+        }
+    }
+
+    #[test]
+    fn an_incomplete_or_malformed_matching_refs_listing_is_unresolved() {
+        for reply in [
+            Reply::MorePages("[]".into()),
+            Reply::Body(json!({"ref": format!("refs/tags/{TAG}")}).to_string()),
+            Reply::Body(json!([{"ref": format!("refs/tags/{TAG}")}, {}]).to_string()),
+            Reply::Body(json!([{"ref": "refs/tags/unrelated"}]).to_string()),
+            Reply::Body("<html>upstream connect error</html>".into()),
+        ] {
+            let f = forge(reply, file(UPDATER_BLOB), CANONICAL_LINK);
+            let held = eligible(&f);
+            assert!(
+                why(&held).starts_with(&format!("tag {TAG} lookup unresolved upstream: ")),
+                "{held:?}"
+            );
+            assert_eq!(f.release_reads(), [MATCHING_REFS]);
+        }
+    }
+
+    #[test]
+    fn a_covered_readers_404_on_the_listing_is_still_unresolved() {
+        let f = Forge::install(&[
+            (MATCHING_REFS, annotated_tag()),
+            (
+                "git/matching-refs/tags/v9.0.0",
+                Reply::Refused(Some(404), "gh: Not Found (HTTP 404)"),
+            ),
+        ]);
+        let gh = f.gh();
+        assert_eq!(gh.tag_exists(Kind::RepoSkills, TAG), Ok(true));
+        let error = gh.tag_exists(Kind::RepoSkills, "v9.0.0").unwrap_err();
+        assert!(error.contains("HTTP 404"), "{error}");
+    }
+
+    #[test]
+    fn json_error_at_column_404_leaves_the_lookup_unresolved() {
+        let truncated = format!("{{{}", " ".repeat(403));
+        let f = forge(Reply::Body(truncated), file(UPDATER_BLOB), CANONICAL_LINK);
+        assert_eq!(
+            why(&eligible(&f)),
+            format!("tag {TAG} lookup unresolved upstream: EOF while parsing an object at line 1 column 404")
+        );
+    }
+
+    #[test]
+    fn optional_file_reads_only_treat_http_404_as_absent() {
+        let f = Forge::install(&[
+            ("/contents/text?", Reply::Body("first\r\n\r\nlast\n".into())),
+            ("/contents/blob?", file(UPDATER_BLOB)),
+            ("/contents/missing?", Reply::Refused(Some(404), "gh: Not Found (HTTP 404)")),
+            (
+                "/contents/unreadable?",
+                Reply::Refused(Some(503), "gh: HTTP 503, request ID 40417"),
+            ),
+        ]);
+        let gh = f.gh();
+        // Establish that this reader covers the contents API in both repositories.
+        let text = Some("first\r\n\r\nlast\n".into());
+        assert_eq!(gh.upstream_text(Kind::RepoSkills, "text", TAG).unwrap(), text);
+        assert_eq!(gh.repo_text("text", PR_BASE).unwrap(), text);
+        assert_eq!(gh.repo_blob("blob", PR_HEAD).unwrap().as_deref(), Some(UPDATER_BLOB));
+        for (path, expected) in [
+            ("missing", Ok(None)),
+            ("unreadable", Err("gh: HTTP 503, request ID 40417".to_string())),
+        ] {
+            assert_eq!(gh.upstream_text(Kind::RepoSkills, path, TAG), expected);
+            assert_eq!(gh.repo_text(path, PR_BASE), expected);
+            assert_eq!(gh.repo_blob(path, PR_HEAD), expected);
+        }
+    }
+
+    /// A read the router sheds before any `gh` runs, as a reader pool out of
+    /// budget sheds it: never an answer, so never an absence.
+    #[test]
+    fn a_tag_read_the_facade_sheds_is_unresolved_never_not_found() {
+        let dir = tempfile::tempdir().expect("root");
+        let _routing = test_routing::install(TestRouting {
+            decision: RouteDecision::Exhausted {
+                until: std::time::SystemTime::now() + std::time::Duration::from_secs(60),
+                cause: ExhaustCause::Budget,
+            },
+            env: DeriveEnv::default(),
+            checkout: CwdAnswer::Unresolved,
+        });
+        let shed = Gh::new(dir.path(), ROLLOUT)
+            .tag_exists(Kind::RepoSkills, TAG)
+            .expect_err("a shed read completes nothing");
+        assert!(shed.contains("loom-shed"), "{shed}");
+        let mut f = super::repo_skills();
+        f.tag = Err(shed.clone());
+        assert_eq!(why(&evaluate(&f, 1)), format!("tag v1.2.3 lookup unresolved upstream: {shed}"));
+    }
 }

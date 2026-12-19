@@ -590,16 +590,20 @@ It is eligible only when **all** hold, each read live in this pass:
 
 - the PR title is `chore(loom): resync installed Loom to v<X.Y.Z>`, or, for the Repo Skills
   variant (#13435, operator ruling 2026-11-01), `Bump Repo Skills <from> -> <X.Y.Z>` /
-  `chore(repo-skills): ... v<X.Y.Z>`. The Repo Skills variant runs the same rule against
-  `rjwalters/repo`: install set `.claude/skills/repo/`, `.claude/commands/repo/`,
-  `.agents/skills/repo*`, `.claude/settings.json`, `.gitignore`, `CLAUDE.md`; metadata
+  `chore(repo-skills): ... v<X.Y.Z>`. The Repo Skills variant runs the same rule against the
+  canonical Repo Skills release source `2AMLogic/repo` (#17470). The proof source is fixed by
+  the PR's kind: nothing the PR itself carries — its title, its files, its install metadata —
+  can name another, and a rollout whose base still links the previous owner's name is read
+  from `2AMLogic/repo` alone, its tag and its file evidence alike. Its install set is
+  `.claude/skills/repo/`, `.claude/commands/repo/`, `.agents/skills/repo*`,
+  `.claude/settings.json`, `.gitignore`, `CLAUDE.md`; metadata
   `.claude/skills/repo/install-metadata.json` `version`; tag `refs/tags/v<X.Y.Z>` in
-  `rjwalters/repo`; kept-set files map through `install.sh`'s copy lines
+  `2AMLogic/repo`; kept-set files map through `install.sh`'s copy lines
   (`.claude/skills/repo/hooks/X` <- `hooks/repo/X`, `.claude/skills/repo/scripts/X` <-
   `scripts/repo/X`, `.claude/commands/repo/X` <- `commands/repo/X`). A file the installer
   renders (a `{{PLACEHOLDER}}` substituted on copy) never byte-matches and holds.
   `.claude/settings.json` has no upstream counterpart, so a bump that changes it holds, which
-  keeps the rjwalters/repo#733 guard-wiring PRs held;
+  keeps the Repo Skills guard-wiring PRs held;
 - every changed file is under `.loom/`, `.claude/` or `.agents/skills/`, or is one of the two
   co-owned files a resync rewrites through a managed block, `.github/labels.yml` and `.gitignore`,
   which the next bullet proves on their diff instead (#16325). A merge-gate path (the
@@ -644,3 +648,9 @@ It is eligible only when **all** hold, each read live in this pass:
 
 A differing byte, a local-only file, a missing or unparsable tag, or any failed read gives
 `NOT ELIGIBLE` and the kept-set hold applies exactly as before. A non-resync PR never matches.
+
+Champion reports `tag vX.Y.Z not found upstream` when the release source returns a complete
+list of matching refs that omits the exact tag (#17470). This includes an empty list and a list
+containing only longer tag names with the same prefix. A shed reader (`loom-shed`), a refused
+credential, a transport failure, or an incomplete or malformed listing produces
+`tag vX.Y.Z lookup unresolved upstream: ...`. Both outcomes hold the PR.

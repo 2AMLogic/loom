@@ -268,7 +268,7 @@ fn strict_upstream_path(installed: &str) -> Option<String> {
     })
 }
 
-/// The `rjwalters/repo` source path of an installed Repo Skills path, per that
+/// The `2AMLogic/repo` source path of an installed Repo Skills path, per that
 /// installer's own copy lines (#13435). `None` when the path has none.
 #[must_use]
 pub fn repo_skills_upstream_path(installed: &str) -> Option<String> {
@@ -287,7 +287,7 @@ pub fn repo_skills_upstream_path(installed: &str) -> Option<String> {
 }
 
 /// Which resync the PR claims to be: Loom's own, or the Repo Skills bump
-/// (#13435), which runs the same rule against the `rjwalters/repo` tag.
+/// (#13435), which runs the same rule against the `2AMLogic/repo` tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Loom,
@@ -295,12 +295,17 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// The repo whose tag and blobs the PR must byte-match.
+    /// The repo whose tag and blobs the PR must byte-match. Fixed by the
+    /// kind, so nothing the PR itself says — its title, its files, its
+    /// install metadata — can name another proof source. Repo Skills is read
+    /// from its canonical release repo alone (#17470): an older install may
+    /// still point at the previous owner's name, but a rollout's tag and
+    /// file evidence come from the one trusted upstream, consistently.
     #[must_use]
     pub fn upstream(self) -> &'static str {
         match self {
             Self::Loom => "2AMLogic/loom",
-            Self::RepoSkills => "rjwalters/repo",
+            Self::RepoSkills => "2AMLogic/repo",
         }
     }
 
@@ -387,7 +392,11 @@ pub trait Source {
     fn files(&self, number: u32) -> Result<Vec<File>, String>;
     /// `kind.meta_path()` at `sha` in the PR's repo.
     fn metadata(&self, kind: Kind, sha: &str) -> Result<String, String>;
-    /// Whether `refs/tags/<tag>` exists in `kind.upstream()`.
+    /// Whether `refs/tags/<tag>` exists in `kind.upstream()`. `Ok(false)` is
+    /// a confirmed absence: the upstream answered and has no ref of that
+    /// exact name. `Err` is a lookup that did not complete — a shed or
+    /// refused reader, a transport failure, or an incomplete or malformed
+    /// listing — and settles nothing either way (#17470).
     fn tag_exists(&self, kind: Kind, tag: &str) -> Result<bool, String>;
     /// Whether `tag` in `kind.upstream()` is a published, non-draft release.
     fn release_published(&self, kind: Kind, tag: &str) -> Result<bool, String>;
@@ -1138,7 +1147,11 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
     }
     match src.tag_exists(kind, &tag) {
         Ok(true) => {}
-        _ => return no(format!("tag {tag} not found upstream")),
+        // The upstream answered: it has no ref of that exact name.
+        Ok(false) => return no(format!("tag {tag} not found upstream")),
+        // Nothing was settled (#17470): a lookup that did not complete is
+        // never an absence, and must not read as one in Champion's hold.
+        Err(e) => return no(format!("tag {tag} lookup unresolved upstream: {e}")),
     }
     let Ok(files) = src.files(number) else {
         return no("files unreadable");
