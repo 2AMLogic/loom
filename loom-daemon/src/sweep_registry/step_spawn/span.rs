@@ -59,9 +59,14 @@ use crate::telemetry::trace::{TraceAttributes, TraceContext};
 /// the very same diagnostic and still do the work by hand.
 pub(super) fn only_command_error(section: &str, role: StepRole, item: u32) -> bool {
     let mut lines = section.lines().map(str::trim);
-    if !lines.any(|line| line == "# LOOM_CLI_START runtime=claude") {
+    let Some(launch) =
+        lines.find(|line| lifecycle::role_session::cli_start_runtime(line) == Some("claude"))
+    else {
         return false;
-    }
+    };
+    let capture = launch
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("stdout_capture="));
     let mut reply = lines.filter(|line| {
         if line.is_empty()
             || line.starts_with("[claude-wrapper] reaping ")
@@ -82,10 +87,13 @@ pub(super) fn only_command_error(section: &str, role: StepRole, item: u32) -> bo
             )
         })
     });
-    let Some(command) = reply.next().and_then(|line| {
-        line.strip_prefix("Unknown command: ")
-            .or_else(|| line.strip_prefix("Unknown skill: "))
-    }) else {
+    let Some(diagnostic) = reply.next() else {
+        return false;
+    };
+    let Some(command) = diagnostic
+        .strip_prefix("Unknown command: ")
+        .or_else(|| diagnostic.strip_prefix("Unknown skill: "))
+    else {
         return false;
     };
     // Split on the namespace separator rather than matching a label-style
@@ -96,7 +104,20 @@ pub(super) fn only_command_error(section: &str, role: StepRole, item: u32) -> bo
         .split_once(':')
         .filter(|(namespace, _)| *namespace == "loom")
         .map(|(_, name)| name);
-    (named_role == Some(role.role_name()) || command == role.prompt(item)) && reply.next().is_none()
+    if named_role != Some(role.role_name()) && command != role.prompt(item) {
+        return false;
+    }
+    if let Some(id) = capture {
+        // A text capture repeats the terminal line. Verify the whole copy so
+        // explanatory prose containing the diagnostic never counts as the error.
+        if reply.next() != Some(&format!("# LOOM_CLAUDE_STDOUT_BEGIN {id}"))
+            || reply.next() != Some(diagnostic)
+            || reply.next() != Some(&format!("# LOOM_CLAUDE_STDOUT_END {id}"))
+        {
+            return false;
+        }
+    }
+    reply.next().is_none()
 }
 
 /// Why a step failed, on its `loom.sweep` close. A step whose provider
