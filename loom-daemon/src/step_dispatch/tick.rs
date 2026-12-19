@@ -111,6 +111,9 @@ use crate::work_finder::step_item::{Lane, PassReason};
 use crate::work_finder::RepoDepth;
 use crate::work_finder::{PriorityCandidate, TickReport};
 
+/// The checkout's installed helper cannot enforce Builder worktree ownership.
+pub(crate) const REFUSAL_INSTALL_INCOMPATIBLE: &str = "install_incompatible";
+
 /// At most this many item draws fill one slot (design §4.2 step 4).
 pub const MAX_DRAWS_PER_SLOT: u32 = 8;
 /// At most this many passes in one tick (design §4.2 step 4).
@@ -517,6 +520,8 @@ pub fn disposition_of(reason: &str) -> Qd {
         // #16588: no session on this host can reach the status broker a
         // Champion merge step's target requires — this host's constraint.
         REFUSAL_BROKER_UNAVAILABLE => Qd::HostConstraint,
+        // The installed helper may have changed since the pool was shaped.
+        REFUSAL_INSTALL_INCOMPATIBLE => Qd::HostConstraint,
         // #16709: an independent second review refused because this draw
         // admitted a runtime the first approval already used
         // (`runtime_excluded`) waits for another runtime or host, like
@@ -611,34 +616,18 @@ pub fn exclude_claimed(w: &mut Weighing, claims: &DrawClaims) {
 /// repo's open-PR listing failed, so a PR linked only by its branch is
 /// invisible and a Builder step could duplicate it. Pure.
 pub fn exclude_builders(w: &mut Weighing) -> usize {
-    use super::item_draw::{ExcludedItem, Exclusion};
-    let before = w.pool.len();
-    let mut taken: Vec<ExcludedItem> = Vec::new();
-    w.pool.retain(|c| {
-        if c.step != crate::work_finder::step_item::Step::Builder {
-            return true;
-        }
-        taken.push(ExcludedItem {
-            item: c.item.clone(),
-            exclusion: Exclusion::Pass(PassReason::SharedPr),
-            gate_until: None,
-        });
-        false
-    });
-    w.excluded_items.extend(taken);
-    let removed = before - w.pool.len();
-    if removed > 0 {
-        *w.excluded
-            .entry(Exclusion::Pass(PassReason::SharedPr))
-            .or_default() += removed;
-    }
-    removed
+    w.exclude_where(super::item_draw::Exclusion::Pass(PassReason::SharedPr), |c| {
+        c.step == crate::work_finder::step_item::Step::Builder
+    })
 }
 
 /// The closed-set skip reason a spawn refusal reads as on `pick.decision`.
 fn refusal_skip(reason: &str) -> PickSkipReason {
     match disposition_of(reason) {
         Qd::LeaseHeld => PickSkipReason::InFlight,
+        Qd::HostConstraint if reason == REFUSAL_INSTALL_INCOMPATIBLE => {
+            PickSkipReason::HostConstraint
+        }
         Qd::HostConstraint => PickSkipReason::Quota,
         Qd::DeferredCapacity => PickSkipReason::Cap,
         Qd::AlreadyLanded => PickSkipReason::AlreadyLanded,
@@ -658,9 +647,10 @@ fn count_exclusions(report: &mut TickReport, w: &Weighing) {
                 &mut report.skipped_in_flight
             }
             E::Pass(PassReason::SharedPr) => &mut report.skipped_pr_open,
-            E::Pass(PassReason::CapabilityMissing) | E::PoolExhausted | E::HostConstraint => {
-                &mut report.skipped_host_constraint
-            }
+            E::Pass(PassReason::CapabilityMissing)
+            | E::PoolExhausted
+            | E::InstallIncompatible
+            | E::HostConstraint => &mut report.skipped_host_constraint,
             E::BuildBackoff => &mut report.deferred_build_backoff,
             E::CoolingDown
             | E::Pass(
