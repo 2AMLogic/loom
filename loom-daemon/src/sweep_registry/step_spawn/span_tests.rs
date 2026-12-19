@@ -1252,6 +1252,61 @@ mod champion {
         assert!(config.contains(&format!("\"{GATE}\"")));
     }
 
+    // Replay the launcher's own markers, including the copy of a Champion's
+    // terminal line, through the step close that records the diagnosis.
+    #[cfg(unix)]
+    #[test]
+    fn claude_command_errors_survive_direct_and_retry_launcher_framing() {
+        use std::{fs, path::Path, process::Command};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../defaults/scripts");
+        fs::create_dir(dir.join(".loom")).unwrap();
+        std::os::unix::fs::symlink(&scripts, dir.join(".loom/scripts")).unwrap();
+        crate::exec_test_support::write_executable(&dir.join("curl"), "#!/bin/sh\nexit 0\n");
+        crate::exec_test_support::write_executable(&dir.join("claude"), "#!/bin/sh\ncat reply\n");
+        let log = dir.join("output");
+        for role in [StepRole::Judge, StepRole::ChampionMerge] {
+            let diagnostic = format!("Unknown command: /loom:{}", role.role_name());
+            for wrapper in [false, true] {
+                for (reply, reason) in [
+                    (diagnostic.clone(), "command_unresolved"),
+                    (format!("The review mentioned this error:\n{diagnostic}"), "no_outcome_line"),
+                ] {
+                    fs::write(dir.join("reply"), format!("{reply}\n")).unwrap();
+                    let sink = fs::File::create(&log).unwrap();
+                    let mut launch = Command::new(scripts.join("spawn-claude.sh"));
+                    if wrapper {
+                        launch.arg("--use-wrapper");
+                    }
+                    let status = launch
+                        .arg("-p")
+                        .arg(role.prompt(7))
+                        .current_dir(dir)
+                        .env_clear()
+                        .env("HOME", dir)
+                        .env("TMPDIR", dir)
+                        .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+                        .env("LOOM_WORKSPACE", dir)
+                        .env("LOOM_SPAWN_NO_EXPORT", "1")
+                        .env("LOOM_SWEEP_NICE", "0")
+                        .env("LOOM_SHEPHERD_TASK_ID", "test")
+                        .stdout(sink.try_clone().unwrap())
+                        .stderr(sink)
+                        .status()
+                        .unwrap();
+                    let body = fs::read_to_string(&log).unwrap();
+                    assert!(status.success(), "{body}");
+                    let close = closed_step(role, 7, "", &body);
+                    assert_eq!(
+                        close.attributes["loom.step.missing_outcome.reason"], reason,
+                        "{body}"
+                    );
+                }
+            }
+        }
+    }
+
     /// An earlier dispatch's `merged` is not this step's: its own section
     /// wrote no line, so it closes `none` with no reason and no gate.
     #[test]

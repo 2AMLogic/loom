@@ -683,6 +683,7 @@ fn claude_json_reply(mut output: &str) -> Option<Cow<'_, str>> {
 fn captured_stdout_reply<'a>(
     runtime: &str,
     id: &str,
+    single_line: bool,
     section: &'a str,
     suffix: &'a str,
 ) -> Option<&'a str> {
@@ -697,12 +698,18 @@ fn captured_stdout_reply<'a>(
     let begin = format!("\n{prefix}_BEGIN {id}\n");
     let end = format!("\n{prefix}_END {id}\n");
     if let Some((_, after_begin)) = suffix.split_once(&begin) {
-        return last_reply_line(after_begin.split_once(&end)?.0);
+        let (reply, _) = after_begin.split_once(&end)?;
+        // A streaming tap publishes one line. A failed or interrupted launch
+        // cannot borrow its closing fence from a quotation in a later dispatch.
+        if single_line && reply.contains('\n') {
+            return None;
+        }
+        return last_reply_line(reply);
     }
 
     // The old pair used identical fences. Keep that read within the section
     // so a later dispatch cannot repeat an old, incomplete opening fence.
-    if runtime != "codex" {
+    if runtime != "codex" || single_line {
         return None;
     }
     let legacy = format!("\n{prefix} {id}\n");
@@ -735,6 +742,9 @@ fn champion_reply<'a>(section: &'a str, suffix: &'a str) -> Option<Cow<'a, str>>
                 return captured_stdout_reply(
                     runtime,
                     id,
+                    launch
+                        .split_whitespace()
+                        .any(|field| field == "capture_lines=1"),
                     rest,
                     &suffix[section.len() - rest.len()..],
                 )

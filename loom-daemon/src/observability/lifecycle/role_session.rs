@@ -286,7 +286,7 @@ pub fn parse_cli_start_runtime(log_region: &str) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
-fn cli_start_runtime(line: &str) -> Option<&str> {
+pub(crate) fn cli_start_runtime(line: &str) -> Option<&str> {
     let mut words = line.trim_start().strip_prefix("# ")?.split_whitespace();
     if words.next()? != "LOOM_CLI_START" {
         return None;

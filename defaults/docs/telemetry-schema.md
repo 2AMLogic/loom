@@ -3390,8 +3390,12 @@ a successful attempt to the launch ID. A dispatch header quoted in the
 reply cannot cut off that line. Plain Codex launches
 tag the stdout capture with an ID announced before the CLI starts, so the
 reader can find the reply even if command output repeats a dispatch header.
-Empty or incomplete captures supply no status line. Launcher diagnostics,
-including a failed journal read-back, leave a complete reply intact.
+Codex forwards stdout live and retains up to 8 KiB of the last nonblank
+line after whitespace normalization. An oversized Codex line supersedes any
+earlier status. Empty or incomplete captures supply no status line. When
+stdout and stderr share a dispatch log, the session worker joins them before
+transport so the launch marker and reply keep their write order. Launcher
+diagnostics, including a failed journal read-back, leave a complete reply intact.
 `pass.verdict` selects the status line before applying the log tail limit.
 
 **Joining `loom.sweep` and `pass.verdict` for Champion merge steps (#17410).**

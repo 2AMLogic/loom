@@ -242,6 +242,28 @@ fn codex_capture_cannot_borrow_a_repeated_opening_fence_from_a_later_dispatch() 
     );
 }
 
+#[test]
+fn a_streamed_reply_requires_its_closing_fence_on_the_next_line() {
+    let incomplete = concat!(
+        "==== loom-daemon dispatch: t sweep_id=current item=7 ====\n",
+        "# LOOM_CLI_START runtime=codex stdout_capture=current capture_lines=1\n",
+        "\n# LOOM_CODEX_STDOUT_BEGIN current\n",
+        "CHAMPION-STEP mode=pr item=7 outcome=held\n",
+    );
+    let quoted_legacy = incomplete.replace("LOOM_CODEX_STDOUT_BEGIN", "LOOM_CODEX_STDOUT")
+        + "# LOOM_CODEX_STDOUT current\n";
+    assert_eq!(champion_dispatch_marker(&quoted_legacy, "current"), None);
+    let quoted_close = concat!(
+        "==== loom-daemon dispatch: t sweep_id=later item=7 ====\n",
+        "This earlier run reported:\nCHAMPION-STEP mode=pr item=7 outcome=merged\n",
+        "# LOOM_CODEX_STDOUT_END current\n",
+    );
+    assert_eq!(
+        champion_dispatch_marker(&format!("{incomplete}{quoted_close}"), "current"),
+        None
+    );
+}
+
 // ---------------------------------------------------------- the post-state
 
 #[test]

@@ -2463,6 +2463,83 @@ if [ "$PLACEMENT" = after ]; then printf '%s' "$REPLY"; fi
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn codex_streams_a_file_limited_champion_reply_before_exit() {
+    use crate::step_dispatch::{
+        outcome_ledger::{effect_of, Effect},
+        step_end,
+    };
+    use std::{
+        fs,
+        io::{Read, Write},
+        process::{Command, Stdio},
+    };
+    const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SWEEP: &str = "step-champion_merge-7-1";
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let adapter = Path::new(env!("CARGO_MANIFEST_DIR")).join("../defaults/scripts/spawn-codex.sh");
+    crate::exec_test_support::write_executable(
+        &dir.join("codex"),
+        r#"#!/bin/sh
+set -eu
+ulimit -f 1
+cat prefix
+# The reader acknowledges only after it has received the full first chunk.
+i=0
+while [ ! -f received ]; do
+    i=$((i+1))
+    [ "$i" -lt 200 ] || exit 42
+    sleep 0.025
+done
+cat tail
+"#,
+    );
+    let prefix = vec![b'x'; 96 * 1024];
+    fs::write(dir.join("prefix"), &prefix).unwrap();
+    let tail = format!("\nCHAMPION-STEP mode=pr item=7 outcome=held head={HEAD}\n \n\t");
+    fs::write(dir.join("tail"), &tail).unwrap();
+    let log = dir.join("step.log");
+    let mut sink = fs::File::create(&log).unwrap();
+    sink.write_all(champion_dispatch_header(SWEEP, 7).as_bytes())
+        .unwrap();
+    let mut child = Command::new(adapter)
+        .args(["-p", "/loom:champion --pr 7"])
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+        .env("HOME", dir)
+        .env("TMPDIR", dir)
+        .env("LOOM_WORKSPACE", dir)
+        .env("LOOM_SPAWN_NO_EXPORT", "1")
+        .env("LOOM_SWEEP_NICE", "0")
+        .stdout(Stdio::piped())
+        .stderr(sink)
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut received = vec![0; prefix.len()];
+    let first = stdout.read_exact(&mut received);
+    fs::write(dir.join("received"), []).unwrap();
+    let mut rest = Vec::new();
+    stdout.read_to_end(&mut rest).unwrap();
+    assert!(child.wait().unwrap().success(), "{}", fs::read_to_string(&log).unwrap());
+    first.unwrap();
+    assert_eq!(received, prefix);
+    assert_eq!(rest, tail.as_bytes());
+    let (span, row) = champion_span_and_verdict(&log, SWEEP, 7, "codex", Some(&journal(vec![])));
+    assert_eq!(span["loom.step.outcome.reason"], "held");
+    assert_eq!(class_reason(&row), ("noop", "held"));
+    let ended = champion_test_step(&log, SWEEP, 7);
+    let outcome = step_end::outcome_line(&ended).unwrap();
+    assert_eq!(outcome.evaluated_head.as_deref(), Some(HEAD));
+    assert_eq!(
+        effect_of(ended.role, &outcome, ended.ran_for, &Default::default()),
+        Effect::ForgeLadder
+    );
+}
+
 #[test]
 fn a_long_claude_result_cannot_displace_the_terminal_assistant_line() {
     const ITEM: u32 = 7;

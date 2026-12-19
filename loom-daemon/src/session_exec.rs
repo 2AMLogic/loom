@@ -35,6 +35,9 @@ pub(crate) fn worker_refusal_report(nonce: uuid::Uuid) -> String {
 }
 pub(crate) const CODEX_STARTED_MARKER: &str = "# LOOM_SESSION_CODEX_STARTED";
 
+// Set by the host when the caller already joined stdout and stderr into a log.
+const COMBINED_LOG: &str = "LOOM_SESSION_COMBINED_LOG";
+
 pub const PROTOCOL: &str = "loom-session-exec-v1";
 pub const LEASE_MS: u64 = 2000;
 /// How long the worker waits for its FIRST lease before refusing launch
