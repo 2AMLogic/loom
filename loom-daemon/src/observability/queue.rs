@@ -93,6 +93,9 @@ const HEADER_KEY: &str = "loom_queue_header";
 /// `telemetry-queue-rollback` before running an older daemon.
 const ACK_KEY: &str = "loom_queue_ack";
 /// Amortize sparse compaction across at least this many dead envelope lines.
+/// Compaction is retried at twice the capacity; if it keeps failing, appends
+/// stop (and offers return an error) at this multiple of the capacity.
+const HARD_JOURNAL_LINES_FACTOR: usize = 4;
 const MIN_DEAD_LINES: usize = 32;
 const LOCK_RETRY_DELAY: Duration = Duration::from_millis(5);
 
@@ -751,9 +754,16 @@ impl DurableQueue {
         }
         if state.file_lines >= self.capacity.saturating_mul(2) {
             match self.rewrite(state, durable) {
-                Err(error) if state.items.back().is_some_and(|entry| entry.buffered) => {
+                Err(error)
+                    if state.file_lines
+                        < self.capacity.saturating_mul(HARD_JOURNAL_LINES_FACTOR)
+                        && state.items.back().is_some_and(|entry| entry.buffered) =>
+                {
                     // The old journal is still appendable. A failed optional
-                    // compaction must not strand this offer in memory.
+                    // compaction must not strand this offer in memory, but
+                    // only up to a hard line bound: past it the error is
+                    // returned (retryable) so a persistent failure cannot
+                    // grow the journal without limit.
                     self.warn_io("compact", &error);
                 }
                 result => return result,
@@ -1053,7 +1063,17 @@ impl DurableQueue {
             return Ok(receiver_losses);
         }
         let lock = self.sender_lock().await;
-        let (mut state, journal) = self.sender_state(lock)?;
+        let (mut state, journal) = match self.sender_state(lock) {
+            Ok(settled) => settled,
+            Err(error) => {
+                // The handle may be dropped after this failure (one-shot
+                // flushes), so hand the receiver's count to the ledger file
+                // now instead of leaving it only in memory. The ledger has
+                // its own file; if that write fails too it stays pending.
+                self.ledger.flush_pending();
+                return Err(error);
+            }
+        };
         let removed = self.remove_snapshot(&mut state, snapshot, outcome.acknowledged);
         let mut losses = outcome.envelope_loss_counts(|index| {
             removed
@@ -2343,6 +2363,41 @@ mod tests {
         assert_eq!(BYTES_WRITTEN.with(Cell::get), 0);
         assert_eq!(queue.journal_rewrite_stats(), before);
         assert_eq!(issues(&queue), vec![1, 2, 3]);
+    }
+
+    /// A compaction that keeps failing must not let the journal grow without
+    /// bound: appends stop at a hard line limit and offers report an error.
+    #[cfg(unix)]
+    #[test]
+    fn a_persistently_failing_compaction_keeps_the_journal_bounded() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        let capacity = 8;
+        let queue = DurableQueue::open(path.clone(), capacity);
+        for i in 0..(capacity * 2) as u32 {
+            queue.push(envelope(i));
+        }
+        let probe = dir.path().join("probe");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::File::create(&probe).is_ok() {
+            // Running as a user that ignores directory permissions.
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let mut failures = 0;
+        for i in 0..1000u32 {
+            if queue.push_durable(envelope(100 + i)).is_err() {
+                failures += 1;
+            }
+        }
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let lines = std::fs::read_to_string(&path).unwrap().lines().count();
+        assert!(failures > 0, "offers beyond the bound must return an error");
+        assert!(
+            lines <= capacity * HARD_JOURNAL_LINES_FACTOR + 8,
+            "journal grew to {lines} lines"
+        );
     }
 
     /// The rewrite counters are the telemetry for the churn this issue is

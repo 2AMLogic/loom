@@ -286,6 +286,7 @@ fn deliver_planned(
     let mut targets = Vec::new();
     let mut unqueued = Vec::new();
     let mut last_error = String::new();
+    let mut prune_error: Option<String> = None;
     for p in planned {
         let path = queue_path(workspace_root, tag, p.index);
         let targeted = only.is_none_or(|only| only.contains(&p.index));
@@ -302,12 +303,21 @@ fn deliver_planned(
                 last_error = format!("{}: {error}", path.display());
                 unqueued.push(p.index);
             }
-            Err(error) => log::warn!("{tag}: failed to prune {}: {error}", path.display()),
+            Err(error) => {
+                log::warn!("{tag}: failed to prune {}: {error}", path.display());
+                prune_error = Some(format!("{}: {error}", path.display()));
+            }
             Ok(()) => {}
         }
     }
     if targets.is_empty() && !unqueued.is_empty() {
         return Err(format!("could not queue the record durably ({last_error})"));
+    }
+    // A queue we could not prune may still export a superseded record later.
+    // Surface that so the caller keeps its retry marker and the original
+    // recipient list instead of treating the call as settled.
+    if let Some(error) = prune_error {
+        return Err(format!("could not prune superseded records ({error})"));
     }
     let mut report = flush(config, workspace_root, tag, targets, deadline, busy);
     // A queue that would not take the record is still owed it.
