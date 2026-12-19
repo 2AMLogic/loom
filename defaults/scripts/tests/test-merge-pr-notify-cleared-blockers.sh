@@ -234,6 +234,10 @@ if [[ "${1:-}" == "api" ]]; then
       for kind in issue pr; do
         f="$D/$kind-$n.json"
         [[ -f "$f" ]] && jq -e 'has("state")' "$f" >/dev/null || continue
+        # A bare GET (no --include) returns plain JSON, like real `gh api`.
+        if [[ "$include" == false ]]; then
+          http() { printf '%s' "$2"; }
+        fi
         http "200 OK" "$(jq -c --arg k "$kind" \
           "{number, state: (if .state == \"OPEN\" then \"open\" else \"closed\" end),
             labels: ($LABELS)}
