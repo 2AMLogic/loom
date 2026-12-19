@@ -722,15 +722,22 @@ periods follow from it: one **pass** per interval, and one re-measurement of a
 complete `total_used_bytes` at the default (45 min at the old cadence), and
 that rotation is also the freshness window: the total is emitted only when
 every volume in the latest inventory has a successful reading no older than one
-rotation, and a failed, replaced, removed or unverified volume withholds it
-until that seat is measured again. A per-seat gauge is a point at measurement
+rotation, and a failed, replaced or unverified volume withholds it until that seat is
+measured again (a removed volume leaves the roster at once, and the remaining
+seats can produce a total on that pass). A per-seat gauge is a point at measurement
 time, not a series renewed every interval; alert on its absence over
 `interval × seats` plus one interval, not over a few minutes.
 
-**Reading `disk_io_busy` during a walk.** `loom.host.disk_io_busy` is the
-share of time the busiest whole disk had at least one request in flight, taken
-from the cumulative I/O-milliseconds field of `/proc/diskstats`, and
-`loom.host.disk_io_busy_ewma_30s` smooths it over 30 s. The sampler's own
+**Reading `disk_io_busy` during a walk.** `loom.host.disk_io_busy` is derived
+from the cumulative I/O-milliseconds counter in `/proc/diskstats`. Each sample
+takes the **maximum of that counter across whole disks** and the gauge is the
+difference between consecutive maxima over elapsed time. It is therefore not
+"the busiest disk during the window": if disk A stays at 10,000 ms while disk
+B advances from 0 to 5,000 ms in five seconds, the maximum does not move and
+the gauge reads zero although B was busy throughout. Check the device that
+holds the seat volumes individually (`/proc/diskstats` or `iostat -x`) when
+it is not the disk with the largest counter, as part of the 24-hour
+observation. `loom.host.disk_io_busy_ewma_30s` smooths the gauge over 30 s. The sampler's own
 reads count toward it like any other workload's. A metadata walk issues
 thousands of small reads back to back, which keeps a request in flight nearly
 continuously even when each completes in well under a millisecond and

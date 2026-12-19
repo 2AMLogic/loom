@@ -2059,8 +2059,8 @@ without a live seat.
 
 A pass costs a few metadata calls — one inventory listing, a batched
 identity inspection of the volumes behind retained readings, two inspections
-of the chosen volume, `docker info` for the data root and, unless
-`accounts.session.image` is configured, the local reader-image checks — plus
+of the chosen volume, `docker info` for the data root, the reader-image presence and bundle checks
+(candidate discovery is skipped when `accounts.session.image` is configured) — plus
 one `du -skx` of that seat's directory. That walk is a metadata and
 directory-tree traversal of many small reads, no file data. Each read has up
 to 175 seconds, covering the observed 33–147-second cold scans while leaving
@@ -2083,9 +2083,12 @@ time: expect a gap of about `interval × seats` between two points of the same
 a zero.
 
 `loom.host.disk_io_busy` counts the sampler's reads like any other workload's.
-The gauge is the share of time the busiest whole disk had a request in flight
-(cumulative I/O milliseconds from `/proc/diskstats` over elapsed time), and a
-metadata walk keeps a request in flight nearly continuously at low throughput
+Each sample takes the maximum cumulative I/O-milliseconds counter
+(`/proc/diskstats`) across whole disks and the gauge differences those maxima
+over elapsed time, so it is not the busiest disk in the window: with disk A
+fixed at 10,000 ms while disk B goes from 0 to 5,000 ms in five seconds, it
+reads zero. Check the seat-volume device on its own during the 24-hour
+observation when it is not the largest-counter disk. A metadata walk keeps a request in flight nearly continuously at low throughput
 and sub-millisecond latency. The raw gauge and its 30 s EWMA can therefore
 read high for the length of a cold walk without the disk being saturated:
 read them with `loom.host.disk_read_bytes_per_sec` and the host's I/O

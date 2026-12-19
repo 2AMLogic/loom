@@ -161,10 +161,16 @@ async fn run_collector(
     let fixture = tests::SNAPSHOT_FIXTURE.try_with(Arc::clone).ok();
     #[cfg(test)]
     let seat_volume_ticks = tests::SEAT_VOLUME_TICKS.try_with(Arc::clone).ok();
+    // A seat-volume test isolates the timer under test: the unrelated host
+    // probes (disk, GPU, identity, rate limits) neither run nor publish.
     #[cfg(test)]
-    let sample_host = fixture.is_none();
+    let sample_host = fixture.is_none() && seat_volume_ticks.is_none();
     #[cfg(not(test))]
     let sample_host = true;
+    #[cfg(test)]
+    let sample_seat_volumes = fixture.is_none();
+    #[cfg(not(test))]
+    let sample_seat_volumes = true;
     let mut dispatches: HashMap<DispatchKey, DispatchState> = HashMap::new();
     let mut slug_cache: HashMap<String, String> = HashMap::new();
     let mut identities = identity::Sampler::default();
@@ -172,7 +178,12 @@ async fn run_collector(
     identity_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut snapshot_timer = tokio::time::interval(cadences.snapshot);
     snapshot_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    #[allow(unused_mut)]
     let mut seat_volume_sampler = super::ops::host::SeatVolumeSampler::new(cadences.seat_volume);
+    #[cfg(test)]
+    if let Some(ticks) = &seat_volume_ticks {
+        seat_volume_sampler.observe_walks(ticks.walks.clone());
+    }
     let mut seat_volume_timer = tokio::time::interval(cadences.seat_volume);
     seat_volume_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut disposition_sampler = super::ops::disposition::Sampler::default();
@@ -310,16 +321,23 @@ async fn run_collector(
                 }
             }
 
-            _ = seat_volume_timer.tick(), if sample_host => {
+            _ = seat_volume_timer.tick(), if sample_seat_volumes => {
                 #[cfg(test)]
                 if let Some(ticks) = &seat_volume_ticks {
-                    ticks.0
+                    ticks.fired
                         .lock()
                         .unwrap()
                         .push((tokio::time::Instant::now(), cadences.seat_volume));
                 }
+                #[cfg(test)]
+                let sink = seat_volume_ticks
+                    .as_ref()
+                    .and_then(|ticks| ticks.sink.clone())
+                    .or_else(|| super::ops::global_ops_sink().cloned());
+                #[cfg(not(test))]
+                let sink = super::ops::global_ops_sink().cloned();
                 seat_volume_sampler
-                    .record_if_due(super::ops::global_ops_sink().cloned(), &workspace_root)
+                    .record_if_due(sink, &workspace_root)
                     .await;
             }
 

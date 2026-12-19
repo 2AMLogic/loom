@@ -20,6 +20,7 @@ use crate::telemetry::ops::{MetricName, MetricPoint};
 use crate::tokens_pool::private_workspace::{reader_image, SeatVolumeSamples, SeatVolumeUsage};
 use crate::tokens_pool::session_image;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// One host resource sample, in bytes. `None` = unmeasurable.
@@ -260,6 +261,17 @@ pub(super) fn seat_volume_points(sample: SeatVolumeUsage) -> Vec<MetricPoint> {
 pub(crate) struct SeatVolumeSampler {
     interval: Duration,
     active: Option<tokio::task::JoinHandle<SeatVolumeSamples>>,
+    /// Test seam: every walk reports the interval it hands the sampler.
+    #[cfg(test)]
+    walks: Option<Arc<SeatVolumeWalks>>,
+}
+
+/// What the walks a test's sampler started handed to `sample_configured`.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct SeatVolumeWalks {
+    pub(crate) started: std::sync::Mutex<Vec<Duration>>,
+    pub(crate) finished: std::sync::atomic::AtomicUsize,
 }
 
 impl SeatVolumeSampler {
@@ -267,7 +279,14 @@ impl SeatVolumeSampler {
         SeatVolumeSampler {
             interval,
             active: None,
+            #[cfg(test)]
+            walks: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_walks(&mut self, walks: Arc<SeatVolumeWalks>) {
+        self.walks = Some(walks);
     }
 
     /// Sample one seat unless the preceding walk is still in progress. The
@@ -296,10 +315,24 @@ impl SeatVolumeSampler {
         };
         let workspace_root = workspace_root.to_path_buf();
         let interval = self.interval;
+        #[cfg(test)]
+        let walks = self.walks.clone();
         self.active = Some(tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(walks) = &walks {
+                if let Ok(mut started) = walks.started.lock() {
+                    started.push(interval);
+                }
+            }
             let config = session_image::read_session_image_config(&workspace_root);
             if let Some(usage) = samples.sample_configured(interval, config, reader_image) {
                 sink.emit_metrics(seat_volume_points(usage));
+            }
+            #[cfg(test)]
+            if let Some(walks) = &walks {
+                walks
+                    .finished
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
             }
             samples
         }));
