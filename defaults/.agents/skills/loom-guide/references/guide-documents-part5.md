@@ -115,16 +115,18 @@ update_work_plan() {
     echo "WORK_PLAN.md NOT written: open-PR inventory unreadable — preserving the last good plan (#14785)." >&2
     return 1
   fi
-  # `sed '1d;$d'` drops the two marker lines, leaving only the generated region;
-  # `strip_plan_stamp` (#13909) then drops the region's generated-at stamp line
-  # so the comparison below sees ONLY label-derived content on both sides.
-  # new_body needs no such filter — render_plan_body() never emits a stamp, and
-  # if it ever did, the equality test below would go permanently false and
-  # every tick would rewrite the file (the #5413 dead-skip bug, replayed as one
-  # stamp-only docs PR per debounce window).
-  old_body="$(sed -n '/<!-- guide:plan-body:start -->/,/<!-- guide:plan-body:end -->/p' \
-    "$DOCS_WT/WORK_PLAN.md" 2>/dev/null | sed '1d;$d' | strip_plan_stamp)"
-
+  # Read the working plan using the same ordered standalone-marker contract as
+  # the splice and Step 5 (#17505), including normalized CRLF checkout lines.
+  # strip_plan_stamp (#13909) then removes the generated-at stamp so the
+  # equality test sees ONLY label-derived content. A missing or malformed
+  # region must not compare equal to an empty render or trigger a rewrite;
+  # pipefail preserves the reader's nonzero exit through the stamp filter.
+  if ! old_body="$(set -o pipefail
+    loom-daemon guide work-plan-region --docs-worktree "$DOCS_WT" | strip_plan_stamp)"; then
+    record_work_plan_receipt "write-failed"
+    echo "WORK_PLAN.md NOT written: cannot read the plan-body region." >&2
+    return 1
+  fi
   if [ "$new_body" = "$old_body" ]; then
     record_work_plan_receipt "current"
     echo "WORK_PLAN.md is current (no label changes detected)."
@@ -350,8 +352,8 @@ execute. `WORK_PLAN_RECEIPT` is the
 outcome classification: `written`, `current`, `debounced (elapsed <X>s <
 window <Y>s)`, `provenance-refused`, `inventory-unreadable` (#14785: the
 open-PR inventory read failed, so the render's Ready filter is
-unsubstantiated and the last good plan is preserved), or `write-failed` (a
-splice that failed —
+unsubstantiated and the last good plan is preserved), or `write-failed` (the
+plan region could not be read for comparison or the splice failed —
 leaving a stale value there would read as a write that never happened).
 `WORK_PLAN_RENDER_HASH` is the first 12 hex of the rendered body's sha256, so
 the PR body can identify *which* render an outcome refers to. For every

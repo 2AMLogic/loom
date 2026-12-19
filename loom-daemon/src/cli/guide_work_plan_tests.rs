@@ -63,6 +63,29 @@ fn inline_preamble_plan_spliced(body: &str) -> String {
 }
 
 #[test]
+fn read_region_uses_worktree_line_boundaries() {
+    let dir = wt();
+    let path = dir.path().join(PLAN_FILE);
+    let body = format!("first line\nquoted {BODY_END}\n\nlast line");
+    let plan = inline_preamble_plan_spliced(&body);
+    for text in [plan.clone(), plan.replace('\n', "\r\n")] {
+        fs::write(&path, &text).unwrap();
+        assert_eq!(read_plan_region(dir.path()).unwrap(), body);
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+    for malformed in [
+        format!("quoted {BODY_START} and {BODY_END}\n"),
+        format!("{BODY_END}\n{BODY_START}\n"),
+        format!("{BODY_START}\n{BODY_START}\n{BODY_END}\n"),
+        format!("{BODY_START}\n{BODY_END}\n{BODY_END}\n"),
+        format!("{BODY_START}\n{BODY_END}\r"),
+    ] {
+        fs::write(&path, malformed).unwrap();
+        assert!(read_plan_region(dir.path()).is_err());
+    }
+}
+
+#[test]
 fn record_read_round_trip() {
     let dir = wt();
     record_written_receipt(dir.path(), "6c47a827e98f").unwrap();

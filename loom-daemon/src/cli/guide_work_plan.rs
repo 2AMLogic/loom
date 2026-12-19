@@ -1,6 +1,7 @@
 //! `loom-daemon guide work-plan-receipt record|reset|read` and
-//! `loom-daemon guide work-plan-splice` — Guide Step 3's WORK_PLAN.md write
-//! path (issue #15219) — plus the `guide` group they live in, which also
+//! `loom-daemon guide work-plan-region|work-plan-splice` — Guide Step 3's
+//! WORK_PLAN.md read/write path (issues #15219, #17505) — plus the `guide`
+//! group they live in, which also
 //! holds Step 5's `create-docs-pr` (`guide_docs_pr.rs`, issue #15851).
 //!
 //! The role prompt's Step 3 block is pasted into a Bash tool call verbatim,
@@ -52,7 +53,9 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
 
-use super::guide_docs_pr::{extract_plan_region_lines, strip_plan_stamp, PlanRegion};
+use super::guide_docs_pr::{
+    extract_plan_region, extract_plan_region_lines, strip_plan_stamp, PlanRegion,
+};
 use super::work_docs_archive::{atomic_write, read_regular};
 
 pub(crate) const RECEIPT_FILE: &str = ".loom-work-plan-receipt";
@@ -75,6 +78,10 @@ pub(crate) enum GuideCommand {
     /// a hash it derives from the plan body it wrote (#17358).
     #[command(subcommand)]
     WorkPlanReceipt(WorkPlanReceiptCommand),
+    /// Read the current `WORK_PLAN.md` body between exactly one ordered
+    /// standalone marker pair. Normalize LF/CRLF checkout line endings
+    /// for Step 3's change detection; fail if the region cannot be read.
+    WorkPlanRegion(DocsWorktreeArgs),
     /// Replace the `guide:plan-body` marker region of
     /// `<docs-worktree>/WORK_PLAN.md` with the body read on stdin (#13923).
     /// The verb owns the scratch file and the atomic replace; fails
@@ -113,7 +120,7 @@ pub(crate) enum WorkPlanReceiptCommand {
 
 #[derive(clap::Args)]
 pub(crate) struct DocsWorktreeArgs {
-    /// The Guide docs worktree holding the receipt file (the literal
+    /// The Guide docs worktree holding WORK_PLAN.md and its receipt (the literal
     /// `DOCS_WT` path Step 1 already resolved).
     #[arg(long, value_name = "DIR")]
     pub(super) docs_worktree: PathBuf,
@@ -161,6 +168,10 @@ impl GuideCommand {
     pub(crate) fn run(self) -> Result<()> {
         match self {
             Self::WorkPlanReceipt(cmd) => cmd.run(),
+            Self::WorkPlanRegion(args) => {
+                println!("{}", read_plan_region(&args.docs_worktree)?);
+                Ok(())
+            }
             Self::WorkPlanSplice(args) => {
                 // Invalidate before the fallible read: a failed stdin read
                 // must not leave the previous tick's `written` visible.
@@ -254,6 +265,20 @@ pub(crate) fn read_field(docs_worktree: &Path, field: &str) -> Result<Option<Str
     Ok(text
         .lines()
         .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned)))
+}
+
+/// Read the region in the working file for Step 3's unchanged-body check.
+/// Share Step 5's extractor, which accepts LF and CRLF checkout lines.
+/// A malformed or absent region must not compare equal to an empty render.
+fn read_plan_region(docs_worktree: &Path) -> Result<String> {
+    let plan_path = docs_worktree.join(PLAN_FILE);
+    let Some(plan) = read_regular(&plan_path)? else {
+        bail!("{PLAN_FILE} not found in {}", docs_worktree.display());
+    };
+    let PlanRegion::Present(lines) = extract_plan_region(&plan) else {
+        bail!("cannot read {PLAN_FILE}: expected one ordered standalone marker pair");
+    };
+    Ok(lines.join("\n"))
 }
 
 /// The line without its terminator: LF, or the CRLF a `text eol=crlf`

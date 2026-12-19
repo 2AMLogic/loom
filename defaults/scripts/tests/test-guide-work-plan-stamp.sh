@@ -101,8 +101,8 @@ if [[ ! -f "$GUIDE_MD" ]]; then
     exit 1
 fi
 
-# Hermetic stand-in for the splice half of `loom-daemon guide` (#15219): the
-# extracted splice_plan_body() wrapper pipes the body into the real verb; this
+# Hermetic stand-in for the plan-region and splice verbs of `loom-daemon guide`:
+# the extracted splice_plan_body() wrapper pipes the body into the real verb; this
 # shim implements the same documented contract (marker check, marker region
 # replaced, per-tick scratch removed) so the extracted wrapper still executes
 # end to end without a built daemon. The real verb's behaviour is pinned by
@@ -111,7 +111,8 @@ SHIM_DIR="$(mktemp -d)"
 mkdir -p "$SHIM_DIR/bin"
 cat >"$SHIM_DIR/bin/loom-daemon" <<'EOF'
 #!/usr/bin/env bash
-if [[ "${1:-}" == "guide" && "${2:-}" == "work-plan-splice" ]]; then
+if [[ "${1:-}" == "guide" && ( "${2:-}" == "work-plan-splice" || "${2:-}" == "work-plan-region" ) ]]; then
+  verb="$2"
   wt=""
   shift 2
   while [[ $# -gt 0 ]]; do
@@ -121,6 +122,13 @@ if [[ "${1:-}" == "guide" && "${2:-}" == "work-plan-splice" ]]; then
     esac
   done
   plan="$wt/WORK_PLAN.md"
+  if [[ "$verb" == "work-plan-region" ]]; then
+    awk '/^<!-- guide:plan-body:start -->$/ { if (s) exit 1; s = NR; next }
+         /^<!-- guide:plan-body:end -->$/ { if (!s || e) exit 1; e = NR; next }
+         s && !e { print }
+         END { if (!s || !e) exit 1 }' "$plan"
+    exit $?
+  fi
   grep -q '<!-- guide:plan-body:start -->' "$plan" 2>/dev/null \
     && grep -q '<!-- guide:plan-body:end -->' "$plan" 2>/dev/null || exit 1
   scratch="$(mktemp -d "${TMPDIR:-/tmp}/guide-plan.XXXXXX")" || exit 1
@@ -276,15 +284,18 @@ assert_eq "$OUT" "$(printf '%s\n%s' "## Ready" "$STALE_STAMP")" \
 # ---------------------------------------------------------------------------
 work_plan_tick() {
     local rendered="$1" plan_file="$2" last_merged_epoch="$3" now_epoch="$4" debounce_secs="$5" out_file="$6"
-    local new_body old_body
+    local new_body old_body stamp DOCS_WT
     new_body="$rendered"
     if [[ ! -e "$plan_file" ]]; then
         echo "CREATE"
         return 0
     fi
-    old_body="$(sed -n '/<!-- guide:plan-body:start -->/,/<!-- guide:plan-body:end -->/p' \
-        "$plan_file" 2>/dev/null | sed '1d;$d' | strip_plan_stamp)"
-
+    DOCS_WT="$(mktemp -d "$FIXTURE_DIR/splice.XXXXXX")" || return 1
+    cp "$plan_file" "$DOCS_WT/WORK_PLAN.md" || return 1
+    if ! old_body="$(set -o pipefail
+        loom-daemon guide work-plan-region --docs-worktree "$DOCS_WT" 2>/dev/null | strip_plan_stamp)"; then
+        return 1
+    fi
     if [ "$new_body" = "$old_body" ]; then
         echo "SKIP-current"
         return 0
@@ -297,11 +308,8 @@ work_plan_tick() {
         return 0
     fi
 
-    # Run the shipped splice on a copy, then expose the result to assertions.
-    local stamp DOCS_WT
+    # Run the shipped splice on the copy, then expose the result to assertions.
     stamp="$(plan_stamp_line)" || return 1
-    DOCS_WT="$(mktemp -d "$FIXTURE_DIR/splice.XXXXXX")" || return 1
-    cp "$plan_file" "$DOCS_WT/WORK_PLAN.md" || return 1
     splice_plan_body "$(printf '%s\n%s\n' "$stamp" "$new_body")" || return 1
     mv "$DOCS_WT/WORK_PLAN.md" "$out_file" || return 1
     echo "WRITE"

@@ -1167,6 +1167,7 @@ fn the_shipped_prompts_resolve_against_this_daemon() {
         "forge verdict-proof",
         "forge verdict-proof 7 --protected-second-review",
         "guide work-plan-receipt read",
+        "guide work-plan-region",
         "guide work-plan-splice",
         "merge-pr-refs loom-issue-trailer-refs",
         "host disable",

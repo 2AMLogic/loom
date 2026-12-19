@@ -57,7 +57,9 @@
 #      THE VERB's derived hash for a stamped splice of that same body is the
 #      same stamp-free value (#17358). 6d (#17505): a standalone marker pair
 #      whose preamble quotes the marker strings inline splices; a second
-#      standalone marker line still refuses.
+#      standalone marker line still refuses. 6e drives the shipped Step 3
+#      update with that preamble in LF/CRLF checkouts and checks that a
+#      pending work-log edit survives through Step 5.
 #   7. The generated SKILL.md mirror is in sync (#14204).
 #
 # Needs a BUILT loom-daemon (lib/require-daemon-bin.sh): since #15851 the
@@ -664,6 +666,100 @@ if [[ -e "$SPLICE_WT/.loom-work-plan-receipt" ]]; then
 else
     pass "6d: the refused splice leaves no written receipt behind"
 fi
+
+# 6e. Regression through the shipped caller. An unchanged render must not
+# write a fresh stamp or make Step 5 discard a separate WORK_LOG.md update.
+# The forge-dependent render, opt-out, debounce history and provenance
+# checks are controlled; the update, receipt, reader, splice and Step 5 are
+# the shipped functions and real daemon.
+echo ""
+echo "Test 6e: an unchanged plan with quoted markers preserves the stamp and work-log update (#17505)"
+for fn in plan_stamp_line strip_plan_stamp splice_plan_body; do
+    definition="$(awk -v fn="$fn" '$0 == fn "() {" {f=1} f {print} f && /^}/ {exit}' "$GUIDE_MD")"
+    if [[ -z "$definition" ]]; then
+        fail "6e: could not extract $fn from guide.md"
+        exit 1
+    fi
+    eval "$definition"
+done
+eval "$RECORD_FN"
+eval "$UWP_BODY"
+# These variables and stub functions are consumed by the extracted prompt.
+# shellcheck disable=SC2034,SC2317
+run_plan_update() (
+    local render="$1"
+    cd "$GDP_ROOT" || exit 2
+    DOCS_WT="$GDP_WT"
+    docs_maintenance_skipped() { return 1; }
+    render_plan_body() { printf '%s\n' "$render"; }
+    last_work_plan_write_epoch() { printf '1000000\n'; }
+    verify_plan_provenance() { return 0; }
+    LOOM_WORK_PLAN_DEBOUNCE_SECS=3600
+    LOOM_WORK_PLAN_DEBOUNCE_NOW=1003601
+    update_work_plan
+)
+current_render=$'## Ready\n\nSee "<!-- guide:plan-body:end -->".'
+current_hash="$(printf '%s\n' "$current_render" | hash_of)"
+for mode in lf crlf; do
+    tick "current-inline-$mode"
+    git -C "$GDP_WT" config core.autocrlf false
+    printf 'WORK_PLAN.md text eol=%s\n' "$mode" > "$GDP_WT/.gitattributes"
+    printf '%s<!-- guide:plan-body:start -->\n%s\n%s\n<!-- guide:plan-body:end -->\nquoted tail: "<!-- guide:plan-body:start -->"\n' \
+        "$INLINE_PREAMBLE" "$STAMP_LINE" "$current_render" > "$GDP_WT/WORK_PLAN.md"
+    git -C "$GDP_WT" add -- .gitattributes WORK_PLAN.md
+    git -C "$GDP_WT" commit -qm 'Seed matching stamped plan'
+    # Force a fresh checkout so the eol attribute really produces CRLF.
+    rm -- "$GDP_WT/WORK_PLAN.md"
+    git -C "$GDP_WT" checkout-index -- WORK_PLAN.md
+    if [[ "$mode" == crlf ]]; then
+        assert_eq "$(grep -Fx $'<!-- guide:plan-body:start -->\r' "$GDP_WT/WORK_PLAN.md")" \
+            $'<!-- guide:plan-body:start -->\r' "6e ($mode): fixture has CRLF marker lines"
+    fi
+    cp "$GDP_WT/WORK_PLAN.md" "$GDP_SANDBOX/plan-before"
+    rc=0
+    run_plan_update "$current_render" > "$GDP_SANDBOX/step3.out" 2>&1 || rc=$?
+    assert_eq "$rc" 1 "6e ($mode): update_work_plan reports no change"
+    assert_eq "$("$LOOM_DAEMON_SELF_BIN" guide work-plan-receipt read --docs-worktree "$GDP_WT" --field receipt)" \
+        current "6e ($mode): the real caller records current"
+    assert_eq "$("$LOOM_DAEMON_SELF_BIN" guide work-plan-receipt read --docs-worktree "$GDP_WT" --field render_hash)" \
+        "$current_hash" "6e ($mode): current receipt carries the unchanged render hash"
+    if cmp -s "$GDP_SANDBOX/plan-before" "$GDP_WT/WORK_PLAN.md"; then
+        pass "6e ($mode): the timestamp and entire plan are byte-identical"
+    else
+        fail "6e ($mode): the unchanged plan was rewritten"
+    fi
+    guide_docs_pr_run
+    assert_eq "$GDP_RC" 0 "6e ($mode): Step 5 succeeds with the pending work-log edit"
+    assert_eq "$(git -C "$GDP_WT" show --name-only --format= HEAD)" WORK_LOG.md \
+        "6e ($mode): Step 5 committed only the work log"
+    assert_contains "$(git -C "$GDP_WT" show HEAD:WORK_LOG.md)" '- **PR #10**: newer' \
+        "6e ($mode): the pending entry survived in the commit"
+    assert_contains "$(guide_docs_pr_body)" "- **WORK_PLAN check**: current (render-hash $current_hash, " \
+        "6e ($mode): the docs PR reports the unchanged plan as current"
+done
+
+# The failed region read must be distinct from an empty, valid region.
+# In particular, a reader failure must not slip through the stamp filter
+# as an empty body and produce a false current receipt.
+tick "unreadable-plan"
+printf '%s' "$INLINE_PREAMBLE" > "$GDP_WT/WORK_PLAN.md"
+git -C "$GDP_WT" add -- WORK_PLAN.md
+git -C "$GDP_WT" commit -qm 'Seed malformed plan'
+cp "$GDP_WT/WORK_PLAN.md" "$GDP_SANDBOX/plan-before"
+rc=0
+run_plan_update "" > "$GDP_SANDBOX/step3.out" 2>&1 || rc=$?
+assert_eq "$rc" 1 "6e (malformed): the empty render is refused"
+assert_eq "$("$LOOM_DAEMON_SELF_BIN" guide work-plan-receipt read --docs-worktree "$GDP_WT" --field receipt)" \
+    write-failed "6e (malformed): the failed reader does not produce a current receipt"
+if cmp -s "$GDP_SANDBOX/plan-before" "$GDP_WT/WORK_PLAN.md"; then
+    pass "6e (malformed): the plan is preserved"
+else
+    fail "6e (malformed): the failed read changed the plan"
+fi
+guide_docs_pr_run
+assert_eq "$GDP_RC" 0 "6e (malformed): the pending work-log edit still proceeds"
+assert_eq "$(git -C "$GDP_WT" show --name-only --format= HEAD)" WORK_LOG.md \
+    "6e (malformed): Step 5 committed only the work log"
 
 # ---------------------------------------------------------------------------
 # Test 7: the generated SKILL.md mirror is in sync (#14204)
