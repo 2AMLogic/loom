@@ -543,7 +543,7 @@ impl Step<'_, '_> {
             Err(e) => return Ok(failed(format!("opening the PR: {e:#}"))),
         };
         let number = pr_number(&pr);
-        log::info!("workspace_resync: {nwo}: opened resync PR for {new}: {}", pr_url(&pr));
+        log::info!("workspace_resync: {nwo}: opened resync PR for {proposed}: {}", pr_url(&pr));
         let rule = self.land_pr(number, &proposed, rule, true);
         Ok(Done::PrOpen(number, pr_url(&pr), rule))
     }

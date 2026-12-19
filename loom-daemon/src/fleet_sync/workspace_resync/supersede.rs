@@ -39,15 +39,26 @@ pub(super) struct Pull {
 struct Head {
     #[serde(rename = "ref")]
     branch: String,
-    /// The commit the head branch was at. Absent when the forge does not
-    /// say.
-    sha: Option<String>,
+    // Check these per row so malformed identity or SHA data can be ignored
+    // when the other field establishes that the PR is unrelated.
+    #[serde(default)]
+    repo: Value,
+    #[serde(default)]
+    sha: Value,
 }
 
 impl Pull {
+    fn head_repo(&self) -> Option<&str> {
+        self.head
+            .repo
+            .get("full_name")
+            .and_then(Value::as_str)
+            .filter(|name| crate::forge_slug::valid_slug(name))
+    }
+
     /// A full, non-null object ID in the same format as the locally read head.
     fn head_sha(&self, oid_len: usize) -> Option<&str> {
-        self.head.sha.as_deref().filter(|sha| {
+        self.head.sha.as_str().filter(|sha| {
             sha.len() == oid_len
                 && sha.bytes().all(|b| b.is_ascii_hexdigit())
                 && sha.bytes().any(|b| b != b'0')
@@ -67,15 +78,13 @@ fn open_page(claimant: &Claimant<'_>, page: usize) -> Result<Vec<Pull>> {
         .with_context(|| format!("listing open PRs on page {page}"))
 }
 
-/// The closed PR that proposed `head` from `branch` into `base`, if the
-/// repo's history has one (#16556).
+/// The closed PR that proposed `head` from this repo's `branch` into
+/// `base`, if its history has one (#16556).
 ///
-/// The query narrows the history to that head branch, that base and the
-/// closed state; the commit is compared here, because the forge cannot
-/// filter by it. Every page is read until the list runs out, so a long
-/// history is no hiding place. A page that cannot be read is an error: an
-/// unread history says nothing, and the caller skips creation for that
-/// pass rather than guess.
+/// The query narrows the history to the owner, head branch, base and closed
+/// state. Compare the head repository and SHA locally. If the search ends
+/// without a match and a page or potentially matching row was unreadable,
+/// the caller skips creation and retries on a later pass.
 pub(super) fn closed_for_head(
     claimant: &Claimant<'_>,
     branch: &str,
@@ -92,18 +101,27 @@ pub(super) fn closed_for_head(
         let pulls = list_pulls(claimant, &query)
             .with_context(|| format!("listing closed PRs for {branch} on page {page}"))?;
         for pr in &pulls {
-            let Some(sha) = pr.head_sha(head.len()) else {
-                // Keep searching: a later PR can still establish a match.
-                unreadable.get_or_insert(pr.number);
+            // The owner:branch filter can return heads from same-owner
+            // forks. Their SHAs are irrelevant to this repository.
+            let repo = pr.head_repo();
+            if repo.is_some_and(|repo| !repo.eq_ignore_ascii_case(claimant.repo)) {
                 continue;
-            };
-            if sha.eq_ignore_ascii_case(head) {
-                return Ok(Some(pr.number));
             }
+            let sha = pr.head_sha(head.len());
+            if sha.is_some_and(|sha| !sha.eq_ignore_ascii_case(head)) {
+                continue;
+            }
+            let field = match (repo, sha) {
+                (Some(_), Some(_)) => return Ok(Some(pr.number)),
+                (None, _) => "head repository",
+                (_, None) => "head SHA",
+            };
+            // Keep searching: a later PR can still establish a match.
+            unreadable.get_or_insert((pr.number, field));
         }
         if pulls.len() < PAGE_SIZE {
-            if let Some(number) = unreadable {
-                bail!("closed PR #{number} for {branch} has an unreadable head SHA");
+            if let Some((number, field)) = unreadable {
+                bail!("closed PR #{number} for {branch} has an unreadable {field}");
             }
             return Ok(None);
         }
