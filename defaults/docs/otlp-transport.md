@@ -51,8 +51,10 @@ its initial count from the legacy ledger. If the ledger is unreadable, new
 evictions accumulate separately until the historical count can be recovered.
 A capacity reduction writes its cumulative `capacity_shrink` count in the
 same journal replacement as the surviving records. Until the first committed
-trim, the ledger supplies any historical shrink count. The ledger also
-supplies exporter-reported losses. Their sum is `host.export`'s
+trim, the ledger supplies any historical shrink count. When that ledger is
+unreadable, the journal commits new shrink losses with their surviving
+records and folds in the historical count once the ledger is readable. The
+ledger also supplies exporter-reported losses. Their sum is `host.export`'s
 `dropped_total` and their joined map is `dropped_by_reason` (see
 [telemetry-schema.md](telemetry-schema.md) § `host.export`). Each flush with
 losses logs one WARNING naming the reasons and counts. A held batch (401/403,
@@ -60,9 +62,12 @@ transient statuses) is never a loss; a kind OTLP deliberately does not send is
 routing, not loss.
 
 Writers sharing a journal serialize updates through its sibling `.lock`
-file. A durable offer syncs the journal file and any pending journal rename
-before it reports success. If the configured journal is a file symlink, its
-loss ledger stays beside the configured name. Use that name for migration
+file. On Unix a handle reads only the appended bytes when a peer extends the
+same journal. Replacement or damage triggers full replay. Senders can drain
+offers held only in memory after a failed first write. An unreadable disk
+backlog stays queued for recovery. A durable offer syncs the journal file and
+any pending journal rename before it reports success. If the configured
+journal is a file symlink, its loss ledger stays beside the configured name. Use that name for migration
 and rollback.
 
 **Upgrading to journal acknowledgements.** Stop the daemon and all standalone

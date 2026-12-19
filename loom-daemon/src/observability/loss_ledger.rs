@@ -93,19 +93,12 @@ fn add_counts(counts: &mut BTreeMap<String, u64>, losses: &BTreeMap<String, u64>
     }
 }
 
-fn read_counts(path: &Path) -> io::Result<BTreeMap<String, u64>> {
+pub(super) fn read_counts(path: &Path) -> io::Result<BTreeMap<String, u64>> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
         Err(err) => Err(err),
     }
-}
-
-pub(super) fn read_legacy_overflow(path: &Path) -> io::Result<u64> {
-    Ok(read_counts(path)?
-        .get(REASON_QUEUE_OVERFLOW)
-        .copied()
-        .unwrap_or(0))
 }
 
 impl LossLedger {
@@ -134,14 +127,13 @@ impl LossLedger {
 
     /// Refresh the legacy baseline before the journal takes ownership.
     /// A failed read leaves the migration pending.
-    pub(super) fn legacy_count(&self, reason: &str) -> io::Result<u64> {
+    pub(super) fn legacy_counts(&self) -> io::Result<BTreeMap<String, u64>> {
         let mut guard = self.lock();
         guard.persisted = read_counts(&self.path)?;
-        let count = guard.persisted.get(reason).copied().unwrap_or(0);
         if let Err(error) = self.persist_pending(&mut guard) {
             self.warn_write(error);
         }
-        Ok(count)
+        Ok(guard.persisted.clone())
     }
 
     /// Add `count` losses under `reason`, persisting atomically.
