@@ -44,7 +44,9 @@
 //! pinned commit as the sole grading input. A differing blob or failed
 //! lookup adds a warning to the log and details to the prompt. A matching
 //! rubric or a verified missing path needs no warning. The session runs in
-//! each case while cleanup (2AMLogic/2am#9747) is pending.
+//! each case while cleanup (2AMLogic/2am#9747) is pending. The class the
+//! check found travels on [`Dispatched`] to that key's `ratification_lane.key`
+//! span (#17499), so the store can say which it was without a host read.
 //!
 //! # Echoed prompt
 //!
@@ -151,6 +153,13 @@ pub struct Dispatched {
     /// Why the EE attempt failed, when it did (#15315).
     pub ee_failure: Option<AttemptFailure>,
     pub market_failure: Option<AttemptFailure>,
+    /// What each key's rubric check found (#17448), for a key whose pinned
+    /// instructions were read and whose rubric was compared (#17499): the
+    /// class the key's `ratification_lane.key` span carries. `None` for a
+    /// key not attempted, or one whose instruction fetch failed closed
+    /// before the check ran — no class is invented for it.
+    pub ee_rubric: Option<RubricFound>,
+    pub market_rubric: Option<RubricFound>,
 }
 
 impl Dispatched {
@@ -159,6 +168,15 @@ impl Dispatched {
         match key {
             Key::Ee => self.ee.as_ref(),
             Key::Market => self.market.as_ref(),
+        }
+    }
+
+    /// What `key`'s rubric check found, when it ran.
+    #[must_use]
+    pub fn rubric(&self, key: Key) -> Option<&RubricFound> {
+        match key {
+            Key::Ee => self.ee_rubric.as_ref(),
+            Key::Market => self.market_rubric.as_ref(),
         }
     }
 
@@ -233,6 +251,21 @@ pub enum RubricFound {
     /// central rubric is not in the pin's tree — and `reason` says which.
     /// Never read as absence.
     Failed(String),
+}
+
+impl RubricFound {
+    /// The class as the `ratification_lane.key` span's
+    /// `loom.ratification.rubric` carries it (#17499). The `Failed` reason
+    /// stays off the span.
+    #[must_use]
+    pub fn wire(&self) -> &'static str {
+        match self {
+            RubricFound::Absent => "absent",
+            RubricFound::Match => "match",
+            RubricFound::Mismatch { .. } => "mismatch",
+            RubricFound::Failed(_) => "failed",
+        }
+    }
 }
 
 /// The rubric comparison for one key (#17448): what [`check_rubric`] found,
@@ -534,20 +567,55 @@ pub fn dispatch(
     src: &dyn InstructionSource,
     runner: &mut dyn RoleInvocationRunner,
 ) -> Dispatched {
-    type KeyRun = (KeyOutcome, Option<String>, Option<AttemptFailure>);
-    let mut run_key = |key: Key, pin: &Pin| -> KeyRun {
-        match fetch_pinned(src, pin) {
-            Err(reason) => (KeyOutcome::FailedClosed(reason), None, Some(AttemptFailure::Pin)),
+    let target = ReviewTarget {
+        repo: target_repo,
+        head: head_sha,
+        pr_ref,
+        src,
+    };
+    let mut result = Dispatched::default();
+    for (key, pin) in [(Key::Ee, ee), (Key::Market, market)] {
+        if let Some(pin) = pin {
+            let Ok(()) = target
+                .run_key(key, pin, runner, &mut result, || Ok::<_, std::convert::Infallible>(()));
+        }
+    }
+    result
+}
+
+/// Inputs shared by the independent key sessions. Admission runs after all
+/// instruction, rubric and visibility reads, immediately before invocation.
+pub(super) struct ReviewTarget<'a> {
+    pub repo: &'a str,
+    pub head: &'a str,
+    pub pr_ref: &'a str,
+    pub src: &'a dyn InstructionSource,
+}
+
+impl ReviewTarget<'_> {
+    pub fn run_key<E>(
+        &self,
+        key: Key,
+        pin: &Pin,
+        runner: &mut dyn RoleInvocationRunner,
+        result: &mut Dispatched,
+        admit: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        let (outcome, output, failure, rubric_found) = match fetch_pinned(self.src, pin) {
+            Err(reason) => {
+                (KeyOutcome::FailedClosed(reason), None, Some(AttemptFailure::Pin), None)
+            }
             Ok(text) => {
-                let rubric = check_rubric(key, &text, pin, target_repo, head_sha, src);
+                let rubric = check_rubric(key, &text, pin, self.repo, self.head, self.src);
                 if let Some(warning) = rubric.warning() {
-                    log::warn!("ratification_dispatch: {pr_ref} {}: {warning}", key.wire());
+                    log::warn!("ratification_dispatch: {} {}: {warning}", self.pr_ref, key.wire());
                 }
                 // Visibility decides the market constraint only, so it is
                 // read only when a market session actually runs (#14797).
                 let public_only =
-                    key == Key::Market && src.repo_is_private(target_repo) != Some(true);
-                let prompt = build_prompt(key, &text, pr_ref, public_only, &rubric.note());
+                    key == Key::Market && self.src.repo_is_private(self.repo) != Some(true);
+                let prompt = build_prompt(key, &text, self.pr_ref, public_only, &rubric.note());
+                admit()?;
                 let outcome = runner.invoke(role_name(key), &prompt);
                 // Read the evidence now: the next key reuses the same runner.
                 let raw = runner.last_output();
@@ -561,25 +629,28 @@ pub fn dispatch(
                     (KeyOutcome::Ran(outcome), failure)
                 };
                 let output = raw.map(|out| strip_prompt_echo(&out, &prompt));
-                (result, output, failure)
+                (result, output, failure, Some(rubric.found))
             }
-        }
-    };
-    let (ee, ee_output, ee_failure) = ee.map_or((None, None, None), |pin| {
-        let (o, out, failure) = run_key(Key::Ee, pin);
-        (Some(o), out, failure)
-    });
-    let (market, market_output, market_failure) = market.map_or((None, None, None), |pin| {
-        let (o, out, failure) = run_key(Key::Market, pin);
-        (Some(o), out, failure)
-    });
-    Dispatched {
-        ee,
-        market,
-        ee_output,
-        market_output,
-        ee_failure,
-        market_failure,
+        };
+        let (o, raw, f, rubric) = match key {
+            Key::Ee => (
+                &mut result.ee,
+                &mut result.ee_output,
+                &mut result.ee_failure,
+                &mut result.ee_rubric,
+            ),
+            Key::Market => (
+                &mut result.market,
+                &mut result.market_output,
+                &mut result.market_failure,
+                &mut result.market_rubric,
+            ),
+        };
+        *o = Some(outcome);
+        *raw = output;
+        *f = failure;
+        *rubric = rubric_found;
+        Ok(())
     }
 }
 

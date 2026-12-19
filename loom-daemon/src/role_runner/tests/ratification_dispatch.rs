@@ -933,6 +933,64 @@ fn a_matching_target_rubric_follows_the_normal_path() {
     }
 }
 
+/// #17499: each dispatched key's rubric result leaves `dispatch` beside its
+/// outcome, for that key's `ratification_lane.key` span — the class, and on
+/// a mismatch both blobs — with a wire token per class; a key whose pinned
+/// instructions failed closed before the check, or that was not selected,
+/// carries none, so no class is invented for it.
+#[test]
+fn each_dispatched_key_keeps_its_rubric_result_and_an_unchecked_one_none() {
+    const STALE: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    assert_eq!(
+        [
+            RubricFound::Absent.wire(),
+            RubricFound::Match.wire(),
+            RubricFound::Mismatch {
+                target_blob: String::new(),
+                central_blob: String::new(),
+            }
+            .wire(),
+            RubricFound::Failed(String::new()).wire(),
+        ],
+        ["absent", "match", "mismatch", "failed"]
+    );
+
+    let mut src = Src::ok(Some(true));
+    src.set_target(Key::Ee, Ok(Some(STALE.into())));
+    src.set_target(Key::Market, Err("fixture shed reason".into()));
+    let (d, r) = run(&src, &pin("ee.md", EE_SHA), &pin("market.md", MKT_SHA));
+    assert_eq!(r.calls.len(), 2, "a failed check withholds nothing");
+    assert_eq!(
+        d.rubric(Key::Ee),
+        Some(&RubricFound::Mismatch {
+            target_blob: STALE.into(),
+            central_blob: EE_RUBRIC.into(),
+        })
+    );
+    assert!(matches!(d.rubric(Key::Market), Some(RubricFound::Failed(_))));
+
+    let mut src = Src::ok(Some(true));
+    src.set_target(Key::Ee, Ok(Some(EE_RUBRIC.into())));
+    let (d, _) = run(&src, &pin("ee.md", EE_SHA), &pin("market.md", MKT_SHA));
+    assert_eq!(d.rubric(Key::Ee), Some(&RubricFound::Match));
+    assert_eq!(d.rubric(Key::Market), Some(&RubricFound::Absent));
+
+    let mut src = Src::ok(Some(true));
+    src.files.insert("market.md".into(), Err("HTTP 404".into()));
+    let (d, r) = run(&src, &pin("ee.md", EE_SHA), &pin("market.md", MKT_SHA));
+    assert_eq!(r.calls.len(), 1);
+    assert_eq!(d.rubric(Key::Ee), Some(&RubricFound::Absent));
+    assert_eq!(d.rubric(Key::Market), None, "the check never ran for market");
+
+    let src = Src::ok(Some(true));
+    let mut r = Recorder::default();
+    let d =
+        dispatch(None, Some(&pin("market.md", MKT_SHA)), "owner/repo", HEAD, PR_REF, &src, &mut r);
+    assert_eq!(r.calls.len(), 1);
+    assert_eq!(d.rubric(Key::Ee), None, "not selected, not checked");
+    assert_eq!(d.rubric(Key::Market), Some(&RubricFound::Absent));
+}
+
 /// No `ratification/<key>-key/` tree in the PR's head: nothing to compare,
 /// the normal path — and the head was still looked at, for the rubric path
 /// at the exact head under review.

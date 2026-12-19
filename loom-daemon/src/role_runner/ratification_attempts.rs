@@ -372,6 +372,12 @@ pub struct LaneMemory {
     /// What selection settled about each `(repo, pr, head)`, so an unchanged
     /// PR is not read again on every tick (#15864).
     pub(super) settled: super::ratification_settled::SettledMemo,
+    /// `(repo, pr, head)` -> the listing's `updated_at` the PR's comments were last
+    /// read under (#17493): a PR the predicate passed over is read for an
+    /// operator's request again once the listing shows a later one.
+    pub(super) thread_read_at: HashMap<(String, u64, String), String>,
+    /// Idempotent terminal records the forge has not acknowledged yet.
+    pub(super) request_receipts: HashMap<(String, u64, String), Vec<String>>,
 }
 
 /// One key of one candidate PR, as the backoffs key it.
@@ -436,6 +442,13 @@ impl LaneMemory {
         self.pr_backoff.retain(|(r, pr, head, _), until| {
             *until > now && (r != repo || current.is_none_or(|c| c.contains(&(*pr, head.clone()))))
         });
+        // A PR the forge no longer lists open is forgotten; its thread is
+        // read afresh if it is listed again.
+        let still_open = |(r, pr, head): &(String, u64, String)| {
+            r != repo || current.is_none_or(|c| c.contains(&(*pr, head.clone())))
+        };
+        self.thread_read_at.retain(|slot, _| still_open(slot));
+        self.request_receipts.retain(|slot, _| still_open(slot));
         self.settled.prune(repo, now, at_bases);
     }
 
