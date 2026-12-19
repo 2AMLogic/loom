@@ -63,6 +63,9 @@ const READ_ON_WRITER: &[(&str, &str)] = &[
     // which would make every operator unverifiable and clear their
     // rejections). The walk's comments and timeline reads stay on readers.
     ("claim_reconciliation/verdict_send_back.rs", ASKER),
+    // The request uses the posting credential's GraphQL viewer and
+    // viewerPermission, together with the open PR head on that repository.
+    ("cli/ratification_lane_cmd.rs", ASKER),
     // Promotion's collaborator-permission endpoint depends on which
     // credential asks. Timeline and body-edit reads still use readers.
     ("cli/forge_identity_cmd.rs", ASKER),

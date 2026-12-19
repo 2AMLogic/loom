@@ -22,7 +22,11 @@
 //! stated this as a precondition ("the reaper's `gh` invocations emit a tiny
 //! payload"), which is sound for the reaper and unsound for a shared executor.
 //! Here both pipes are drained by dedicated threads that run *concurrently* with
-//! the wait, so the child can never block on a full pipe.
+//! the wait, so the child can never block on a full pipe. A host that refuses
+//! one of those threads (a task limit, `EAGAIN`) fails the call with
+//! [`ExecError::Collect`] after terminating and reaping the child; it never
+//! panics, which is what `thread::spawn` did inside the work-finder tick
+//! while the tick held a registry lock (#17310).
 //!
 //! **Descendants.** `Child::kill()` signals the immediate child only. A child
 //! that had forked its own children left them running past the deadline
@@ -264,9 +268,11 @@ pub fn run_bounded_to_file(
 /// # Errors
 ///
 /// [`ExecError::Spawn`] if the child could not be started; [`ExecError::Collect`]
-/// if it started but waiting on it failed, or if it exited but its output could
-/// not be fully drained within the remaining budget (`ErrorKind::TimedOut`,
-/// e.g. a descendant still holds the pipe) — never `Exited` with missing output.
+/// if it started but waiting on it failed, if a reader thread could not be
+/// started (the child's group is terminated and the child reaped first), or if
+/// it exited but its output could not be fully drained within the remaining
+/// budget (`ErrorKind::TimedOut`, e.g. a descendant still holds the pipe) —
+/// never `Exited` with missing output.
 pub fn run_bounded(cmd: Command, timeout: Duration) -> Result<Completion, ExecError> {
     run_bounded_cancellable(cmd, timeout, || false)
 }
@@ -458,8 +464,20 @@ fn run_bounded_inner(
     // Drain both pipes on their own threads, concurrently with the wait below.
     // This is the fix for the original's deadlock: the child can fill the pipe
     // to any size without blocking, because somebody is always reading.
-    let stdout_rx = spawn_reader(child.stdout.take());
-    let stderr_rx = spawn_reader(child.stderr.take());
+    let readers = spawn_reader(child.stdout.take())
+        .and_then(|stdout_rx| Ok((stdout_rx, spawn_reader(child.stderr.take())?)));
+    let (stdout_rx, stderr_rx) = match readers {
+        Ok(readers) => readers,
+        Err(e) => {
+            // Nothing is reading the child's pipes, so a child that writes
+            // enough would block on a full one forever. Terminate its group
+            // and reap it here rather than leave it to exit unread, a zombie
+            // for as long as the daemon lives (#17310).
+            terminate_group(pid);
+            let _ = child.wait();
+            return Err(ExecError::Collect(e));
+        }
+    };
 
     let mut deadline = Instant::now() + timeout;
     let mut forwarded = false;
@@ -531,18 +549,37 @@ fn run_bounded_inner(
 ///
 /// Returns `None` when there is no pipe to read (only reachable if the handle
 /// was already taken), which `collect` renders as empty output.
-fn spawn_reader<R: io::Read + Send + 'static>(pipe: Option<R>) -> Option<mpsc::Receiver<Vec<u8>>> {
-    let mut pipe = pipe?;
+///
+/// # Errors
+///
+/// When the reader thread cannot be started. That is returned, never panicked
+/// on: a host at its task limit refuses the thread with `EAGAIN`, and as a
+/// `thread::spawn` panic that took the daemon's work-finder loop down for
+/// good on every crew host that hit the limit, leaving the child a zombie
+/// (#17310).
+fn spawn_reader<R: io::Read + Send + 'static>(
+    pipe: Option<R>,
+) -> io::Result<Option<mpsc::Receiver<Vec<u8>>>> {
+    let mut pipe = match pipe {
+        Some(pipe) => pipe,
+        None => return Ok(None),
+    };
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        // A read error yields whatever was read before it; the caller's job is
-        // to report what the process produced, not to fail the whole execution
-        // because the tail was unreadable.
-        let _ = io::Read::read_to_end(&mut pipe, &mut buf);
-        let _ = tx.send(buf);
-    });
-    Some(rx)
+    #[cfg(all(test, unix))]
+    if let Some(refused) = crate::exec_test_support::refused_reader_start() {
+        return Err(refused);
+    }
+    std::thread::Builder::new()
+        .name("proc-exec-reader".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            // A read error yields whatever was read before it; the caller's job is
+            // to report what the process produced, not to fail the whole execution
+            // because the tail was unreadable.
+            let _ = io::Read::read_to_end(&mut pipe, &mut buf);
+            let _ = tx.send(buf);
+        })?;
+    Ok(Some(rx))
 }
 
 /// Collect both streams after a **normal** exit, or fail (issue #10799).

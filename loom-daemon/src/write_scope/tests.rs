@@ -121,6 +121,7 @@ fn run(
         &Inputs {
             target: t,
             explicit,
+            attended_explicit: false,
             origin,
             managed: &m,
         },
@@ -157,6 +158,71 @@ fn an_unmanaged_repo_is_refused_even_with_write_access() {
         matches!(&v, Verdict::Deny(w) if w.contains("not a repository this installation manages"))
     );
     assert_eq!(p.calls.get(), 0);
+}
+
+#[test]
+fn an_attended_explicit_repo_is_allowed_when_writable_even_if_unmanaged() {
+    let m = |_: &str| false;
+    let writable = FakeProbe::new(Permission::Write);
+    let v = decide(
+        &Inputs {
+            target: target("2AMLogic/sg13g2-opamp"),
+            explicit: true,
+            attended_explicit: true,
+            origin: Some("2AMLogic/2am"),
+            managed: &m,
+        },
+        &writable,
+    );
+    assert_eq!(v, Verdict::Allow("2AMLogic/sg13g2-opamp".into()));
+    assert_eq!(writable.calls.get(), 1);
+
+    // Public repo without WRITE permission still fails closed under rule 3.
+    let read_only = FakeProbe::new(Permission::Insufficient("repository role `pull`".into()));
+    let denied = decide(
+        &Inputs {
+            target: target("someone/public-repo"),
+            explicit: true,
+            attended_explicit: true,
+            origin: Some("2AMLogic/2am"),
+            managed: &m,
+        },
+        &read_only,
+    );
+    assert!(
+        matches!(denied, Verdict::Deny(ref w) if w.contains("cannot write")),
+        "{denied:?}"
+    );
+
+    // Without an explicit `--repo`, attended_explicit does NOT waive origin or managed rules.
+    let implicit = decide(
+        &Inputs {
+            target: target("2AMLogic/sg13g2-opamp"),
+            explicit: false,
+            attended_explicit: true,
+            origin: Some("2AMLogic/2am"),
+            managed: &m,
+        },
+        &writable,
+    );
+    assert!(
+        matches!(implicit, Verdict::Deny(ref w) if w.contains("not its origin")),
+        "{implicit:?}"
+    );
+    let implicit_same_origin_unmanaged = decide(
+        &Inputs {
+            target: target("2AMLogic/2am"),
+            explicit: false,
+            attended_explicit: true,
+            origin: Some("2AMLogic/2am"),
+            managed: &m,
+        },
+        &writable,
+    );
+    assert!(
+        matches!(implicit_same_origin_unmanaged, Verdict::Deny(ref w) if w.contains("not a repository this installation manages")),
+        "{implicit_same_origin_unmanaged:?}"
+    );
 }
 
 #[test]
@@ -228,6 +294,40 @@ fn a_fork_checkout_with_an_upstream_remote_is_refused() {
         why.contains("acme/widgets") && why.contains("not its origin me/widgets"),
         "{why}"
     );
+}
+
+#[test]
+fn an_unqualified_read_names_the_repository_gh_resolves_from_the_checkout() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    git(
+        dir.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/me/widgets.git",
+        ],
+    );
+    git(
+        dir.path(),
+        &[
+            "remote",
+            "add",
+            "upstream",
+            "https://github.com/acme/widgets.git",
+        ],
+    );
+    // `upstream` outranks `origin`, as it does for gh itself.
+    assert_eq!(read_target_in(dir.path(), None).as_deref(), Some("acme/widgets"));
+    // The repository gh is handed wins over every remote.
+    assert_eq!(
+        read_target_in(dir.path(), Some("github.com/other/place")).as_deref(),
+        Some("other/place")
+    );
+    // A directory that is not a checkout has no target.
+    let bare = tempfile::tempdir().unwrap();
+    assert_eq!(read_target_in(bare.path(), None), None);
 }
 
 #[test]
@@ -571,6 +671,55 @@ fn an_unanswerable_reprobe_keeps_a_recent_write_but_not_an_old_one() {
     std::env::remove_var("LOOM_WRITE_SCOPE_CACHE_DIR");
 }
 
+#[test]
+#[serial_test::serial(write_scope_cache)]
+fn the_attended_waiver_needs_a_live_write_not_a_cached_or_graced_one() {
+    let dir = tempfile::tempdir().unwrap();
+    std::env::remove_var("LOOM_WRITE_SCOPE_TTL_SECS");
+    std::env::set_var("LOOM_WRITE_SCOPE_CACHE_DIR", dir.path().join("g"));
+    probe::clear_memory();
+    let key_dir = Some(dir.path().join("cred-g"));
+    let hour = std::time::Duration::from_secs(3600);
+    let m = |_: &str| false;
+    let decide_with = |cached: &probe::Cached<FakeProbe>, attended: bool| {
+        decide(
+            &Inputs {
+                target: target("acme/unmanaged"),
+                explicit: true,
+                attended_explicit: attended,
+                origin: Some("2AMLogic/2am"),
+                managed: &m,
+            },
+            cached,
+        )
+    };
+    // A warm WRITE (two hours old) with a currently inconclusive probe: the
+    // normal path keeps the grace, the waiver path refuses.
+    seed_disk(key_dir.as_deref(), "acme/unmanaged", true, 2 * hour);
+    let down = probe::Cached {
+        inner: FakeProbe::new(Permission::Unknown("HTTP 502".into())),
+        key_dir: key_dir.clone(),
+    };
+    assert!(matches!(decide_with(&down, true), Verdict::Deny(_)));
+    // A fresh cached WRITE is not trusted either: the live probe answers.
+    probe::clear_memory();
+    seed_disk(key_dir.as_deref(), "acme/unmanaged", true, std::time::Duration::ZERO);
+    let revoked = probe::Cached {
+        inner: FakeProbe::new(Permission::Insufficient("repository role `pull`".into())),
+        key_dir: key_dir.clone(),
+    };
+    assert!(matches!(decide_with(&revoked, true), Verdict::Deny(_)));
+    assert_eq!(revoked.inner.calls.get(), 1, "the live probe ran");
+    // A live WRITE passes.
+    probe::clear_memory();
+    let ok = probe::Cached {
+        inner: FakeProbe::new(Permission::Write),
+        key_dir,
+    };
+    assert_eq!(decide_with(&ok, true), Verdict::Allow("acme/unmanaged".into()));
+    std::env::remove_var("LOOM_WRITE_SCOPE_CACHE_DIR");
+}
+
 /// Restores what the #17002 tests mutate — the process `TMPDIR` and this
 /// thread's pinned cache root — when dropped, on a failed assertion too: a
 /// leaked `TMPDIR` names a directory that no longer exists, and the next test
@@ -858,6 +1007,8 @@ fn daemon_write_paths_are_scoped() {
         ("intake_reconcile.rs", Gated),
         ("epic_supervisor.rs", Gated),
         ("step_dispatch/review_lane_park.rs", Gated),
+        // #17167: the thrash bound's Doctor-cycle-cap comment, behind gate_repo_with.
+        ("step_dispatch/review_thrash.rs", Gated),
         ("intake_reconcile/singleton.rs", Gated),
         (
             "intake_reconcile/demote.rs",
@@ -1025,6 +1176,16 @@ fn daemon_write_paths_are_scoped() {
                 "per-head no-change operator hold label POST/DELETE and `backstop-clear` (#15967): \
                  `Gh::{add_label,remove_label}` write only to `Gh::write_repo`, vetted by \
                  `pr_lease::write_target` (`may_write_from`) at every `Gh` construction",
+            ),
+        ),
+        (
+            "cli/pr_lease/cancelled_ci.rs",
+            Via(
+                "cli/pr_lease.rs",
+                "cancelled-check rerun, PR-body park record and note POSTs (#17037): every write \
+                 builds its repo from `Gh::write_repo` (never `{owner}/{repo}` placeholders), \
+                 vetted by `pr_lease::write_target` (`may_write_from`) at every `Gh` \
+                 construction, and returns without a forge call when that vetting refused",
             ),
         ),
         ("cli/lease_release.rs", Gated),
@@ -1354,6 +1515,7 @@ fn classified(
         &Inputs {
             target: t,
             explicit,
+            attended_explicit: false,
             origin,
             managed: &m,
         },

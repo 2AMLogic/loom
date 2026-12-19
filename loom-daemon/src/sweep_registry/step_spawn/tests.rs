@@ -4,13 +4,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::capture::{
-    emit_step_capture, launch_rejection_of, never_started_reason, parse_outcome_line,
-    read_outcome_line, release_class_fallback, release_class_of_line, sandbox_unavailable_in,
-    section_outcome, section_release_class, step_exit_evidence, step_failure,
-    step_outcome_projection, tick_outcome, unlined_release_class, StepCapture, StepEnd,
-    StepOutcomeClass, StepOutcomeLine,
+    emit_step_capture, judge_admission_stop, launch_rejection_of, never_started_reason,
+    parse_outcome_line, read_outcome_line, release_class_fallback, release_class_of_line,
+    sandbox_unavailable_in, section_outcome, section_release_class, step_exit_evidence,
+    step_failure, step_outcome_projection, tick_outcome, unlined_release_class, StepCapture,
+    StepEnd, StepOutcomeClass, StepOutcomeLine,
 };
-use super::ended::ProviderRefusal;
+use super::ended::{PrRecovery, ProviderRefusal};
 use super::lease::{claim_args, claim_verdict, ClaimRun};
 use super::timeout::timed_out;
 use super::*;
@@ -403,12 +403,7 @@ fn a_spawned_judge_step_span_carries_the_gates_reading() {
     };
     let request = StepSpawnRequest::new(9_104, StepRole::Judge);
     let (outcome, signals) = capture(|| {
-        let launch = SweepRegistry::resolve_step_launch(
-            &reg.config,
-            StepRole::Judge,
-            &request.kind(),
-            None,
-        )?;
+        let launch = SweepRegistry::resolve_step_launch(&reg.config, &request, None)?;
         let mut prepared = reg.claim_and_launch_step(&request, launch, Some(Box::new(reading)))?;
         let (token_name, runtime, death) = poll_and_classify_spawned_child(
             &mut prepared.child,
@@ -881,12 +876,68 @@ fn the_pre_claim_is_the_role_keyed_lease_with_the_step() {
     );
 }
 
+#[test]
+#[serial]
+#[serial(loom_shared_tokens_dir_env)]
+fn a_second_review_draws_only_from_runtimes_that_can_review_the_head() {
+    use crate::env_test_support::EnvGuard;
+    use crate::runtime_preference::role_draw::with_seed;
+
+    let dir = tempdir().unwrap();
+    let profile = tempdir().unwrap();
+    let _lock = crate::tokens_pool::codex_home_env::lock();
+    let _profile = EnvGuard::set("LOOM_CODEX_HOME", profile.path());
+    let pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+    let (gh, calls) = fake_ci_gh(dir.path());
+    let (reg, child_record) = judge_spawn_registry(dir.path(), gh);
+    write_config(
+        dir.path(),
+        r#"{"runtimes":{"roleDraw":{"judge":{"1":{"claude/opus":999,"codex":1}}}}}"#,
+    );
+
+    let mut request = StepSpawnRequest::new(7, StepRole::Judge);
+    request.exclude_runtimes = vec!["claude".into()];
+    let resolve = |req: &StepSpawnRequest| {
+        with_seed(1, || SweepRegistry::resolve_step_launch(&reg.config, req, None))
+    };
+    let ordinary = StepSpawnRequest::new(request.item, StepRole::Judge);
+    assert_eq!(resolve(&ordinary).unwrap().runtime(), Some("claude"));
+    let launch = resolve(&request).unwrap();
+    assert_eq!(launch.runtime(), Some("codex"));
+    let draw = launch
+        .admission
+        .admitted
+        .unwrap()
+        .preference
+        .unwrap()
+        .draw
+        .unwrap();
+    assert_eq!(draw.table.len(), 1);
+    assert_eq!(draw.table[0].candidate, "codex");
+
+    request.exclude_runtimes.push("codex".into());
+    assert_eq!(resolve(&request).err().unwrap().reason, "runtime_excluded");
+
+    // Claude is now eligible but its only account has exhausted its quota.
+    request.exclude_runtimes = vec!["codex".into()];
+    crate::tokens_pool::bad_tokens::mark_bad_in_dir(pool.path(), "fake", "exhausted").unwrap();
+    let registry = Arc::new(Mutex::new(reg));
+    let refusal = SweepRegistry::spawn_step_unlocked(&registry, &request)
+        .unwrap_err()
+        .downcast::<StepRefusal>()
+        .unwrap();
+    assert_eq!(refusal.reason, "runtime_excluded", "{refusal}");
+    assert!(!calls.exists(), "refused before the forge claim");
+    assert!(!child_record.exists(), "no Judge session launched");
+}
+
 /// #16709: an independent second-review Judge step refuses a launch on a
 /// runtime that already approved the head, and one with no admitted runtime.
 #[test]
 fn a_second_review_refuses_an_excluded_runtime() {
     use crate::runtime_preference::DispatchAdmission;
     let launch = |runtime: Option<&str>| StepLaunch {
+        command: Default::default(),
         admission: DispatchAdmission {
             admitted: runtime.map(|r| crate::runtime_admission::ResolvedRuntime {
                 role: "judge".into(),
@@ -1424,8 +1475,9 @@ fn a_judge_step_that_never_started_writes_no_no_verdict_record() {
     use crate::cli::pr_lease::backstop::reaped_release_fields;
     use crate::cli::pr_lease::Role;
     use crate::pr_lease_reap::{
-        REASON_LAUNCH_REJECTED, REASON_PROVIDER_EXHAUSTED, REASON_RATE_LIMITED,
-        REASON_SANDBOX_UNAVAILABLE, REASON_TIMEOUT,
+        REASON_ALREADY_JUDGED, REASON_CLAIMED, REASON_LAUNCH_REJECTED, REASON_PROBE_FAILED,
+        REASON_PROVIDER_EXHAUSTED, REASON_RATE_LIMITED, REASON_SANDBOX_UNAVAILABLE,
+        REASON_SPAWN_FAILED, REASON_TIMEOUT,
     };
     use crate::step_dispatch::outcome_ledger::{self, SANDBOX_UNAVAILABLE};
     use std::time::Duration;
@@ -1441,16 +1493,20 @@ fn a_judge_step_that_never_started_writes_no_no_verdict_record() {
     let refused = parse_outcome_line(&format!(
         "LOOM_STEP_OUTCOME role=judge target=7 class=failed reason={SANDBOX_UNAVAILABLE}"
     ));
+    // #17488: the line a Judge writes when a gate before its claim failed.
+    let probe = parse_outcome_line(
+        "LOOM_STEP_OUTCOME role=judge target=7 class=failed reason=probe_failed",
+    );
 
     // The reap reason `end_step` picks, as it picks it.
     let reason = |end, line, typed, refusal, sandbox, ran_for| {
-        never_started_reason(end, line, typed, refusal, sandbox, ran_for, window).unwrap_or(
-            match end {
+        never_started_reason(end, line, typed, refusal, sandbox, ran_for, window)
+            .or(judge_admission_stop(StepRole::Judge, end, line))
+            .unwrap_or(match end {
                 StepEnd::TimedOut => REASON_TIMEOUT,
                 StepEnd::Cancelled => "cancelled",
                 StepEnd::Exited(_) => "exited",
-            },
-        )
+            })
     };
     let state = || {
         Some((
@@ -1462,8 +1518,64 @@ fn a_judge_step_that_never_started_writes_no_no_verdict_record() {
             ],
         ))
     };
-    let recorded =
-        |reason: &str| !reaped_release_fields(Role::Judge, state(), reason, None).is_empty();
+    let recorded = |reason: &str| {
+        !reaped_release_fields(Role::Judge, state(), reason, None, |_| {
+            panic!("an ordinary review owes no second review")
+        })
+        .is_empty()
+    };
+
+    // #17488: a Judge whose own line says a gate before the claim could not
+    // answer never reached the review, however long the session ran; the
+    // same line from another role, or another failure from a Judge, ran.
+    assert_eq!(
+        reason(StepEnd::Exited(Some(0)), probe.as_ref(), false, None, false, slow),
+        REASON_PROBE_FAILED
+    );
+    assert_eq!(REASON_PROBE_FAILED, outcome_ledger::PROBE_FAILED);
+    assert_eq!(judge_admission_stop(StepRole::Builder, exit78, probe.as_ref()), None);
+    // The protected-review eligibility probe can also decline normally.
+    // The Judge exits before its own claim, so there was no review.
+    assert_eq!(
+        reason(StepEnd::Exited(Some(0)), line.as_ref(), false, None, false, slow),
+        REASON_ALREADY_JUDGED
+    );
+    assert_eq!(judge_admission_stop(StepRole::Doctor, exit78, line.as_ref()), None);
+    assert_eq!(
+        reason(StepEnd::TimedOut, line.as_ref(), false, None, false, slow),
+        REASON_TIMEOUT
+    );
+    assert_eq!(reason(StepEnd::Cancelled, line.as_ref(), false, None, false, fast), "cancelled");
+    let claimed =
+        parse_outcome_line("LOOM_STEP_OUTCOME role=judge target=7 class=refused reason=claimed");
+    assert_eq!(
+        reason(StepEnd::Exited(Some(0)), claimed.as_ref(), false, None, false, slow),
+        REASON_CLAIMED
+    );
+    assert_eq!(judge_admission_stop(StepRole::Doctor, exit78, claimed.as_ref()), None);
+    assert_eq!(
+        reason(StepEnd::TimedOut, claimed.as_ref(), false, None, false, slow),
+        REASON_TIMEOUT
+    );
+    for refusal in ["closed", "frozen", "target_is_issue"] {
+        let line = parse_outcome_line(&format!(
+            "LOOM_STEP_OUTCOME role=judge target=7 class=refused reason={refusal}"
+        ));
+        let reaped =
+            judge_admission_stop(StepRole::Judge, StepEnd::Exited(Some(0)), line.as_ref()).unwrap();
+        assert_eq!(reaped, refusal);
+        assert!(!recorded(reaped));
+    }
+    // Losing the claim at verdict time can follow a completed review.
+    let lost =
+        parse_outcome_line("LOOM_STEP_OUTCOME role=judge target=7 class=refused reason=claim_lost");
+    assert_eq!(judge_admission_stop(StepRole::Judge, exit78, lost.as_ref()), None);
+    let crashed =
+        parse_outcome_line("LOOM_STEP_OUTCOME role=judge target=7 class=failed reason=crashed");
+    assert_eq!(
+        reason(StepEnd::Exited(Some(1)), crashed.as_ref(), false, None, false, fast),
+        "exited"
+    );
 
     // A typed rejection (exit 78 + the launcher's report), however long it took.
     assert_eq!(reason(exit78, None, true, None, false, slow), REASON_LAUNCH_REJECTED);
@@ -1544,14 +1656,39 @@ fn a_judge_step_that_never_started_writes_no_no_verdict_record() {
         REASON_PROVIDER_EXHAUSTED,
         REASON_RATE_LIMITED,
         REASON_SANDBOX_UNAVAILABLE,
+        REASON_PROBE_FAILED,
+        REASON_ALREADY_JUDGED,
+        REASON_CLAIMED,
+        REASON_SPAWN_FAILED,
     ] {
         assert!(!recorded(r), "{r} must not stamp a record");
     }
+    // Everything the never-started reasons outrank still wins over the probe.
+    assert_eq!(reason(exit78, probe.as_ref(), true, None, false, slow), REASON_LAUNCH_REJECTED);
+    assert_eq!(
+        reason(
+            StepEnd::Exited(Some(1)),
+            probe.as_ref(),
+            false,
+            Some(ProviderRefusal::Exhausted),
+            false,
+            slow
+        ),
+        REASON_PROVIDER_EXHAUSTED
+    );
+    assert_eq!(
+        reason(StepEnd::TimedOut, probe.as_ref(), false, None, false, slow),
+        REASON_TIMEOUT
+    );
+    assert_eq!(
+        reason(StepEnd::Cancelled, probe.as_ref(), false, None, false, fast),
+        "cancelled"
+    );
 
     // A Judge that ran stays bounded: a late exit 78, an exit 78 that wrote a
     // line, any other fast exit, a timeout (even a flagged one) and a cancel.
     assert_eq!(reason(exit78, None, false, None, false, slow), "exited");
-    assert_eq!(reason(exit78, line.as_ref(), false, None, false, fast), "exited");
+    assert_eq!(reason(exit78, crashed.as_ref(), false, None, false, fast), "exited");
     assert_eq!(reason(StepEnd::Exited(Some(1)), None, false, None, false, fast), "exited");
     assert_eq!(reason(StepEnd::Exited(Some(0)), None, false, None, false, fast), "exited");
     assert_eq!(
@@ -1970,7 +2107,8 @@ fn a_step_found_dead_at_startup_runs_its_end() {
     let file = crate::pr_lease_reap::path_for(dir.path(), id);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, format!("31 judge host-a {id}\n")).unwrap();
-    reg.restore_dead_step_at_startup(31, StepRole::Judge, id, Utc::now());
+    let owner = crate::sweep_registry::LockOwner::new(31, 1, id);
+    reg.restore_dead_step_at_startup(31, StepRole::Judge, &owner);
     assert!(
         crate::sweep_registry::test_support::wait_for_condition(30_000, || !file.exists()),
         "the dead step's lease file is reaped and removed"
@@ -2036,7 +2174,8 @@ fn a_sandbox_unavailable_judge_step_reaps_its_lease_as_sandbox_unavailable() {
         std::fs::set_permissions(&fake_daemon, perms).unwrap();
         let _bin = crate::pr_lease_reap::daemon_bin_for_test(fake_daemon);
 
-        let line = reg.end_step(id, ITEM, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(0)));
+        let line =
+            reg.end_step(id, ITEM, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(0)), None);
         let own = recorded_by == id;
         assert_eq!(
             line.is_some(),
@@ -2082,7 +2221,7 @@ fn a_pool_refusal_clears_the_previous_model_limit_step_down() {
 
     let id = "step-builder-16599-model-redraw";
     super::capture::note_step_provider_refusal(id, ProviderRefusal::RateLimited);
-    reg.end_step(id, item, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(1)));
+    reg.end_step(id, item, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(1)), None);
     assert!(step_down(&root, item, "builder", "fable", "fable").is_none());
     let _ = super::ended::take(&root);
 }
@@ -2173,7 +2312,7 @@ fn a_judge_step_ending_on_a_rate_limit_reaps_and_queues_as_rate_limited() {
 
     // The reaper's death pass: the exit-time provider feedback, then the end.
     reg.apply_provider_health_feedback(&id.to_string(), Some(1));
-    let line = reg.end_step(id, ITEM, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(1)));
+    let line = reg.end_step(id, ITEM, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(1)), None);
     assert!(line.is_none(), "the provider ended the session before it wrote a line");
 
     // The ledger's input: the refusal, under its own token, and no claim
@@ -2263,8 +2402,14 @@ fn a_champion_merge_step_that_stops_at_a_gate_reaps_its_lease_with_its_outcome_a
         std::fs::set_permissions(&fake_daemon, perms).unwrap();
         let _bin = crate::pr_lease_reap::daemon_bin_for_test(fake_daemon);
 
-        let line =
-            reg.end_step(ID, ITEM, StepRole::ChampionMerge, Utc::now(), StepEnd::Exited(Some(0)));
+        let line = reg.end_step(
+            ID,
+            ITEM,
+            StepRole::ChampionMerge,
+            Utc::now(),
+            StepEnd::Exited(Some(0)),
+            None,
+        );
         assert!(line.is_none(), "a Champion step writes no LOOM_STEP_OUTCOME line: {line:?}");
         let prefix = format!(
             "lease pr reap {ITEM} --role champion --host host-a --sweep-id {ID} --reason exited "
@@ -2367,44 +2512,581 @@ fn only_a_builder_step_names_its_item_as_the_owned_claim() {
 
 // ---- workspace role command (#12048) ----------------------------------------
 
-/// A non-hermetic registry refuses a step whose `/loom:<role>` command is not
-/// installed, before any lock; once the file exists that refusal stops.
+/// The locked path uses the same candidate gate and re-arms its warning
+/// once the command resolves.
 #[test]
 #[serial]
+#[serial(loom_shared_tokens_dir_env)]
 fn a_step_without_its_role_command_is_refused_before_any_lock() {
+    use crate::env_test_support::EnvGuard;
     let dir = tempdir().unwrap();
-    let (mut reg, _record) = fixture_registry(dir.path());
-    reg.config.skip_label_flip = false;
-    let request = StepSpawnRequest::new(9_200, StepRole::Judge);
-
-    let (result, signals) = capture(|| reg.spawn_step(&request));
-    let refusal = result.unwrap_err();
-    let refusal = refusal.downcast_ref::<StepRefusal>().unwrap();
-    assert_eq!(refusal.reason, "workspace_commands_missing");
-    assert!(!reg.config.locks_dir().join("pr-9200").exists(), "no lock may be left behind");
-    assert!(reg.entries.is_empty());
-    assert_eq!(
-        step_span_reason(&signals.spans),
-        vec![("refused".into(), "workspace_commands_missing".into())]
-    );
-
-    // A second refusal records the span again but does not WARN again.
-    assert!(reg.missing_command_warned.contains("judge"));
-    let _ = reg.spawn_step(&request).unwrap_err();
-    assert_eq!(reg.missing_command_warned.len(), 1);
-
-    let commands = dir.path().join(".claude").join("commands").join("loom");
-    std::fs::create_dir_all(&commands).unwrap();
-    std::fs::write(commands.join("judge.md"), "# judge").unwrap();
-    // The non-hermetic fixture has no credential pool, so the step may still be
-    // refused further on; the guard owns only that it is no longer refused for
-    // the missing command and that its WARN re-arms.
-    if let Err(err) = reg.spawn_step(&request) {
-        let refusal = err.downcast_ref::<StepRefusal>().unwrap();
-        assert_ne!(refusal.reason, "workspace_commands_missing");
+    let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+    let _runtime = EnvGuard::set("LOOM_RUNTIME_JUDGE", "claude");
+    let _profile = EnvGuard::set("CLAUDE_CONFIG_DIR", dir.path().join("empty-profile"));
+    let (gh, calls) = fake_ci_gh(dir.path());
+    let (mut reg, record) = judge_spawn_registry(dir.path(), gh);
+    let command = reg.config.role_command_path(StepRole::Judge);
+    std::fs::remove_file(&command).unwrap();
+    let request = StepSpawnRequest::new(7, StepRole::Judge);
+    for _ in 0..2 {
+        let (result, signals) = capture(|| reg.spawn_step(&request));
+        assert_eq!(
+            result
+                .unwrap_err()
+                .downcast::<StepRefusal>()
+                .unwrap()
+                .reason,
+            UNRESOLVED
+        );
+        assert_eq!(step_span_reason(&signals.spans), [("refused".into(), UNRESOLVED.into())]);
+        assert!(reg.missing_command_warned.contains("judge"));
+        assert_eq!(reg.missing_command_warned.len(), 1);
+        assert!(!reg.config.locks_dir().join("pr-7").exists());
+        assert!(reg.entries.is_empty() && !calls.exists() && !record.exists());
     }
-    assert!(reg.missing_command_warned.is_empty(), "the WARN re-arms once the file is seen");
-    cancel_all(&mut reg);
+    std::fs::write(command, "# judge").unwrap();
+    set_ci(dir.path(), "in_progress", 1);
+    assert_eq!(
+        reg.spawn_step(&request)
+            .unwrap_err()
+            .downcast::<StepRefusal>()
+            .unwrap()
+            .reason,
+        CI_PENDING_REASON
+    );
+    assert!(reg.missing_command_warned.is_empty());
+}
+
+#[test]
+#[serial]
+#[serial(loom_shared_tokens_dir_env)]
+fn claude_command_sources_and_fallback_on_production_step_spawn() {
+    use crate::env_test_support::EnvGuard;
+    use crate::sweep_registry::test_support::lease_order_dispatch_registry;
+    let _env = EnvGuard::clear(&[
+        "LOOM_RUNTIME",
+        "LOOM_RUNTIME_BUILDER",
+        "CLAUDE_CONFIG_DIR",
+        "LOOM_PROMPT_PROFILE",
+        "LOOM_SPAWN_CONTAINERIZED",
+        "LOOM_SWEEP_CREDENTIAL_PROXY",
+        "LOOM_CLAUDE_SEAT_ACTIVE",
+        "LOOM_PRIVATE_LEASE_FD",
+        "LOOM_SPAWN_NO_EXPORT",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "LOOM_TOKEN_NAME",
+        "LOOM_RESUME_ACCOUNT",
+        crate::session_exec::EXPECTED_CONTAINER_ENV,
+        "CARGO_TARGET_DIR",
+        crate::worktree_ops::cargo_target::provision::ENABLE_ENV,
+        "LOOM_CLAUDE_MAX_ARGV_PROMPT_BYTES",
+        "LOOM_STEP_SESSION_RESUME",
+        crate::runtime_preference::ceiling::MAX_CONCURRENT_ENV,
+    ]);
+    let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+    let codex_profile = tempdir().unwrap();
+    let _codex_lock = crate::tokens_pool::codex_home_env::lock();
+    let _codex = EnvGuard::set("LOOM_CODEX_HOME", codex_profile.path());
+    for (case, expected) in [
+        ("project", Some("claude")),
+        ("home", Some("claude")),
+        ("override", Some("claude")),
+        ("mixed-dot-account", Some("claude")),
+        ("mixed-hyphen-account", Some("claude")),
+        ("private-seat", Some("claude")),
+        ("host-only-on-seat", None),
+        ("seat-unmounted-sibling", None),
+        ("seat-read-only-bind", Some("claude")),
+        ("seat-image-command", Some("claude")),
+        ("seat-image-inline", Some("claude")),
+        ("seat-image-oversize", None),
+        ("seat-relative-link", Some("claude")),
+        ("seat-unmounted-project", None),
+        ("seat-invalid-home", None),
+        ("seat-invalid-posture", None),
+        ("seat-exec-failed", None),
+        ("inline", Some("claude")),
+        ("resume", Some("claude")),
+        ("oversize", None),
+        ("dangling", None),
+        ("ephemeral-host-only", None),
+        ("ephemeral-project-link-outside", None),
+        ("ephemeral-inline-link-outside", None),
+        ("ephemeral-workspace-config", Some("claude")),
+        ("ephemeral-cargo-config", Some("claude")),
+        ("ephemeral-cargo-worktree", Some("claude")),
+        ("ephemeral-cargo-shared-with-worktree", None),
+        ("missing", None),
+        ("fallback", Some("codex")),
+        ("pinned", None),
+        ("excluded-fallback", None),
+        ("metered-claude", None),
+    ] {
+        let checkouts = tempdir().unwrap();
+        let ws = tempfile::tempdir_in(checkouts.path()).unwrap();
+        let home = tempdir().unwrap();
+        let _home = EnvGuard::set("HOME", home.path());
+        let per_worktree =
+            matches!(case, "ephemeral-cargo-worktree" | "ephemeral-cargo-shared-with-worktree");
+        let override_home = match case {
+            "ephemeral-workspace-config" => ws.path().join("claude-config"),
+            "ephemeral-cargo-worktree" => home.path().join("wt/issue-17411/config"),
+            _ => home.path().join("config"),
+        };
+        let _override =
+            (case != "home").then(|| EnvGuard::set("CLAUDE_CONFIG_DIR", &override_home));
+        let _cargo_target = case.starts_with("ephemeral-cargo-").then(|| {
+            std::fs::write(ws.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+            EnvGuard::set("CARGO_TARGET_DIR", home.path())
+        });
+        let reservations = home.path().join("backstop");
+        let _leases =
+            EnvGuard::set(crate::runtime_preference::ceiling::LEASE_DIR_ENV, &reservations);
+        let seat_root = home.path().join("seats");
+        let _seats = EnvGuard::set("LOOM_CLAUDE_SEAT_ROOT", &seat_root);
+        let _containment = EnvGuard::set(
+            "LOOM_SWEEP_CONTAINERIZED",
+            if case.starts_with("ephemeral-") {
+                "1"
+            } else {
+                "0"
+            },
+        );
+        let _pin = (case == "pinned").then(|| EnvGuard::set("LOOM_RUNTIME_BUILDER", "claude"));
+        let _small = matches!(case, "oversize" | "seat-image-oversize")
+            .then(|| EnvGuard::set("LOOM_CLAUDE_MAX_ARGV_PROMPT_BYTES", "4"));
+        let (mut reg, calls, record, _) = lease_order_dispatch_registry(ws.path(), &[]);
+        let captain = (case == "pinned").then(|| {
+            crate::fleet_dispatch::worker::reset_for_test();
+            captain::granted()
+        });
+        let scripts = ws.path().join(".loom/scripts");
+        std::fs::write(
+            scripts.join("spawn-claude.sh"),
+            r#"#!/bin/sh
+printf '%s' "$LOOM_RUNTIME_PREFERENCE_MARKER" >preference.log
+printf '%s' "${LOOM_CLAUDE_EXPECTED_CONTAINER_ID:-}" >seat-container.log
+printf '%s %s\n' "$LOOM_RUNTIME" "${LOOM_RESUME_ACCOUNT:-none}" >>spawn-invocations.log
+"#,
+        )
+        .unwrap();
+        std::fs::copy(scripts.join("spawn-claude.sh"), scripts.join("spawn-codex.sh")).unwrap();
+        if per_worktree {
+            let spawn_worker = scripts.join("spawn-worker.sh");
+            std::fs::copy(scripts.join("spawn-claude.sh"), &spawn_worker).unwrap();
+            reg.config.spawn_bin = Some(spawn_worker);
+        }
+        std::fs::write(
+            ws.path().join(".loom/runtimes/codex.json"),
+            r#"{"runtime":"codex","capabilities":{"worktreeIsolation":"yes","mcp":"yes"}}"#,
+        )
+        .unwrap();
+        let write = |p: PathBuf, value: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, value).unwrap();
+        };
+        let body = ws.path().join(".loom/roles/builder.md");
+        let inline_from_image = matches!(case, "seat-image-inline" | "seat-image-oversize");
+        if case == "ephemeral-inline-link-outside" {
+            let outside = home.path().join("builder-body.md");
+            write(outside.clone(), "Build $ARGUMENTS");
+            std::os::unix::fs::symlink(outside, body).unwrap();
+        } else if !inline_from_image {
+            write(body, "Build $ARGUMENTS");
+        }
+        if case == "resume" {
+            use crate::step_dispatch::session_ledger::{self, Ledger, SessionRecord};
+            let id = uuid::Uuid::new_v4().to_string();
+            write(override_home.join(format!("projects/test/{id}.jsonl")), "{}");
+            let record = SessionRecord {
+                item: 17411,
+                role: StepRole::Builder,
+                host: crate::host_identity::lease_host_identity(),
+                runtime: "claude".into(),
+                session_id: id,
+                account: None,
+                session_store: None,
+                ended_at: Utc::now(),
+                context_size: 2,
+            };
+            session_ledger::save(
+                ws.path(),
+                &Ledger {
+                    records: vec![record],
+                },
+            )
+            .unwrap();
+        }
+        let project = reg.config.role_command_path(StepRole::Builder);
+        let user = Path::new("commands/loom/builder.md");
+        match case {
+            "project" | "mixed-dot-account" | "mixed-hyphen-account" => {
+                write(project, "project role")
+            }
+            "home" => write(home.path().join(".claude").join(user), "home role"),
+            "override"
+            | "host-only-on-seat"
+            | "ephemeral-host-only"
+            | "ephemeral-workspace-config"
+            | "ephemeral-cargo-config"
+            | "ephemeral-cargo-worktree"
+            | "ephemeral-cargo-shared-with-worktree" => {
+                write(override_home.join(user), "user role")
+            }
+            "ephemeral-project-link-outside" => {
+                let outside = home.path().join("external-command.md");
+                write(outside.clone(), "host role");
+                std::os::unix::fs::symlink(outside, project).unwrap();
+            }
+            "seat-unmounted-project" => write(project, "project role"),
+            "dangling" => {
+                std::fs::create_dir_all(project.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink("missing.md", project).unwrap();
+            }
+            _ => {}
+        }
+        let is_seat =
+            matches!(case, "private-seat" | "host-only-on-seat") || case.starts_with("seat-");
+        let mixed_account = match case {
+            "mixed-dot-account" => Some(".night"),
+            "mixed-hyphen-account" => Some("-night"),
+            _ => None,
+        };
+        let _mixed_pool = mixed_account.map(|name| {
+            let pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+            std::fs::rename(
+                pool.path().join("fake.token"),
+                pool.path().join(format!("{name}.token")),
+            )
+            .unwrap();
+            write(seat_root.join("different-account/.session-managed.json"), "{}");
+            pool
+        });
+        let docker = home.path().join("docker");
+        let container_id = "a".repeat(64);
+        let _docker = EnvGuard::set(crate::docker_bin::DOCKER_BIN_ENV, &docker);
+        if is_seat {
+            use crate::tokens_pool::claude_seat::CONTAINER_CLAUDE_HOME;
+            use std::os::unix::fs::symlink;
+
+            write(seat_root.join("fake/.session-managed.json"), "{}");
+            let registered_home = seat_root.join("fake/home");
+            std::fs::create_dir_all(&registered_home).unwrap();
+            let mut mounts = vec![serde_json::json!({
+                "Type":"bind", "Source": if case == "seat-invalid-home" {
+                    home.path().canonicalize().unwrap()
+                } else {
+                    registered_home.canonicalize().unwrap()
+                },
+                "Destination": CONTAINER_CLAUDE_HOME, "RW":true
+            })];
+            if case != "seat-unmounted-project" {
+                mounts.push(serde_json::json!({
+                    "Type":"bind", "Source":ws.path(), "Destination":ws.path(), "RW":true
+                }));
+            }
+            // Model the exec filesystem in a separate tree. Translate the
+            // exec arguments to that tree and run the actual probe there.
+            let filesystem = docker.with_extension("fs");
+            let in_seat = |path: &Path| filesystem.join(path.strip_prefix("/").unwrap());
+            let seat_home = in_seat(Path::new(CONTAINER_CLAUDE_HOME));
+            let commands = seat_home.join("commands");
+            std::fs::create_dir_all(&commands).unwrap();
+            if case != "seat-unmounted-project" {
+                let mounted = in_seat(ws.path());
+                std::fs::create_dir_all(mounted.parent().unwrap()).unwrap();
+                symlink(ws.path(), mounted).unwrap();
+            }
+            let library = checkouts.path().join("role-library");
+            match case {
+                "private-seat"
+                | "seat-exec-failed"
+                | "seat-invalid-home"
+                | "seat-invalid-posture" => write(seat_home.join(user), "seat role"),
+                "seat-unmounted-sibling" => {
+                    write(library.join("builder.md"), "sibling role");
+                    symlink(in_seat(&library), commands.join("loom")).unwrap();
+                }
+                "seat-read-only-bind" => {
+                    write(library.join("builder.md"), "read-only role");
+                    let child = in_seat(Path::new("/opt/loom-role-library"));
+                    std::fs::create_dir_all(child.parent().unwrap()).unwrap();
+                    symlink(&library, &child).unwrap();
+                    symlink(child, commands.join("loom")).unwrap();
+                    mounts.push(serde_json::json!({
+                        "Type":"bind", "Source":library, "Destination":"/opt/loom-role-library", "RW":false
+                    }));
+                }
+                "seat-image-command" => {
+                    let child = in_seat(Path::new("/opt/loom-roles"));
+                    write(child.join("builder.md"), "role supplied by the image");
+                    symlink(child, commands.join("loom")).unwrap();
+                }
+                "seat-image-inline" | "seat-image-oversize" => {
+                    let child = in_seat(Path::new("/opt/loom-roles/builder.md"));
+                    write(child.clone(), "Build $ARGUMENTS");
+                    let body = ws.path().join(".loom/roles/builder.md");
+                    std::fs::create_dir_all(body.parent().unwrap()).unwrap();
+                    symlink(child, body).unwrap();
+                }
+                "seat-relative-link" => {
+                    let dir = ws.path().join("role-library");
+                    write(dir.join("builder.md"), "workspace role");
+                    let child = Path::new("../../../..").join(dir.strip_prefix("/").unwrap());
+                    symlink(child, commands.join("loom")).unwrap();
+                }
+                _ => {}
+            }
+            let inspect = serde_json::json!([{
+                "Id": container_id, "Image": "sha256:fixture",
+                "State": {"Running":true},
+                "Config":{"Image":"fixture/session", "Labels":{
+                    "loom.session-runtime":"claude", "loom.containment":"claude-session",
+                    "loom.session-posture":"container-boundary-v1"
+                }},
+                "HostConfig":{"Privileged":case == "seat-invalid-posture", "CapDrop":["ALL"],
+                              "SecurityOpt":["no-new-privileges"]},
+                "Mounts":mounts
+            }]);
+            write(docker.with_extension("inspect"), &inspect.to_string());
+            write(docker.with_extension("id"), &container_id);
+            if case == "seat-exec-failed" {
+                write(docker.with_extension("fail"), "");
+            }
+            write(
+                docker.clone(),
+                r#"#!/bin/sh
+if [ "$1" = inspect ]; then
+    [ "$*" = "inspect --type container loom-claude-session-fake" ] || exit 1
+    printf 'inspect\n' >>"$0.calls"
+    exec cat "$0.inspect"
+fi
+[ "$1" = exec ] || exit 1
+printf 'exec %s\n' "$2" >>"$0.calls"
+[ "$2" = "$(cat "$0.id")" ] && [ "$3" = env ] && [ ! -e "$0.fail" ] || exit 1
+shift 3
+while [ "${1#*=}" != "$1" ]; do export "$1"; shift; done
+[ "$1" = /bin/bash ] && [ "$2" = -c ] && [ "$4" = loom-role-probe ] || exit 1
+export CLAUDE_CONFIG_DIR="$0.fs/home/loom/.claude"
+export LOOM_DAEMON_BIN="$0.fs/no-native-expander"
+unset LOOM_DAEMON_SELF_BIN
+exec "$1" "$2" "$3" "$4" "$0.fs$5" "$0.fs$6" "$7" "$8"
+"#,
+            );
+            std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let profile = if inline_from_image
+            || matches!(case, "inline" | "oversize" | "ephemeral-inline-link-outside")
+        {
+            "minimal"
+        } else {
+            "stock"
+        };
+        write(
+            scripts.join("lib/expand-role-prompt.sh"),
+            include_str!("../../../../defaults/scripts/lib/expand-role-prompt.sh"),
+        );
+        let taps: &[&str] = match case {
+            "fallback" | "pinned" | "excluded-fallback" => &["claude", "codex"],
+            "metered-claude" => &["codex", "claude"],
+            _ => &["claude"],
+        };
+        write_config(
+            ws.path(),
+            &serde_json::json!({
+                "cargo":{"perWorktreeTargetDir":per_worktree},
+                "autonomous":{"stepSessionResume":{"enabled":case == "resume"}},
+                "fleetDispatch":{"enabled":captain.is_some(),"url":captain.as_ref().map(|s| s.url())},
+                "runtimes":{
+                    "rolePreference":{"builder":taps},
+                    "promptProfile":profile,
+                    "backstopCeiling":{"maxConcurrent":1,"appliesFrom":1}
+                }
+            })
+            .to_string(),
+        );
+        let reg = Arc::new(Mutex::new(reg));
+        let mut request = StepSpawnRequest::new(17411, StepRole::Builder);
+        if matches!(case, "excluded-fallback" | "metered-claude") {
+            request.exclude_runtimes.push("codex".into());
+        }
+        let (result, signals) = capture(|| SweepRegistry::spawn_step_unlocked(&reg, &request));
+        if is_seat {
+            let calls = std::fs::read_to_string(docker.with_extension("calls")).unwrap();
+            if matches!(
+                case,
+                "seat-invalid-home" | "seat-invalid-posture" | "seat-unmounted-project"
+            ) {
+                assert_eq!(calls, "inspect\n", "{case}");
+            } else {
+                assert_eq!(calls, format!("inspect\nexec {container_id}\n"), "{case}");
+            }
+        }
+        let span = signals
+            .spans
+            .iter()
+            .find(|s| s.name.as_str() == "loom.dispatch.step")
+            .unwrap()
+            .clone()
+            .bounded();
+        if let Some(runtime) = expected {
+            result.unwrap_or_else(|e| panic!("{case}: {e}"));
+            let account = mixed_account.unwrap_or(if is_seat { "fake" } else { "none" });
+            let invocation = assert_child_wrote(&record, runtime);
+            assert_eq!(invocation, format!("{runtime} {account}\n"), "{case}");
+            let expected_id = if is_seat { &container_id } else { "" };
+            assert_eq!(
+                std::fs::read_to_string(ws.path().join("seat-container.log")).unwrap(),
+                expected_id,
+                "{case}",
+            );
+            if mixed_account.is_some() {
+                use crate::tokens_pool::select::{select_launch_seat, LaunchSeatRequest};
+                let (_, pin) = invocation.trim_end().split_once(' ').unwrap();
+                // The Rust launcher and stock spawn-claude 'tokens select'
+                // both consume the pin through this exact-account selector.
+                let selected = select_launch_seat(
+                    ws.path(),
+                    LaunchSeatRequest {
+                        model: None,
+                        role: Some("builder"),
+                        pin_account: Some(pin),
+                        auto_unpin: true,
+                        probe: false,
+                    },
+                )
+                .unwrap_or_else(|error| panic!("{case}: {error}"));
+                assert_eq!(selected.name, account, "{case}");
+            }
+            assert_eq!(span.attributes["loom.runtime"], runtime, "{case}");
+            if case == "fallback" {
+                let marker = std::fs::read_to_string(ws.path().join("preference.log")).unwrap();
+                assert!(marker.contains("tap=codex") && marker.contains(UNRESOLVED), "{marker}");
+            }
+            assert_eq!(
+                span.attributes
+                    .get("loom.dispatch.claude_skip_reason")
+                    .map(String::as_str),
+                (case == "fallback").then_some(UNRESOLVED)
+            );
+            cancel_all(&mut reg.lock().unwrap());
+        } else {
+            let refusal = result.expect_err(case).downcast::<StepRefusal>().unwrap();
+            assert_eq!(refusal.reason, UNRESOLVED, "{case}: {refusal}");
+            assert_eq!(span.attributes["loom.dispatch.reason"], UNRESOLVED);
+            assert!(!record.exists());
+            assert!(!reg
+                .lock()
+                .unwrap()
+                .config
+                .locks_dir()
+                .join("issue-17411")
+                .exists());
+            assert!(!std::fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .contains("issue edit"));
+            assert_eq!(crate::runtime_preference::ceiling::live_count(&reservations).unwrap(), 0);
+            crate::step_dispatch::step_end::record_refusal(
+                ws.path(),
+                &reg,
+                &request,
+                Some(&refusal),
+                false,
+            );
+            let cooldowns = reg.lock().unwrap().step_cooldowns(Utc::now());
+            assert_eq!(cooldowns.until(request.item, request.role), None);
+            if let Some(captain) = captain {
+                let returned = captain.wait_for(crate::fleet_dispatch::proto::REFUSE_PATH, 1);
+                assert_eq!(returned.len(), 1);
+                assert_eq!(returned[0]["assignment_id"], "a-12450");
+                assert_eq!(returned[0]["reason"], UNRESOLVED);
+            }
+        }
+    }
+}
+
+#[test]
+#[serial]
+#[serial(loom_shared_tokens_dir_env)]
+fn a_granted_doctor_checks_the_fresh_command_even_with_a_resumable_session() {
+    use crate::env_test_support::EnvGuard;
+    use crate::step_dispatch::session_ledger::{self, Ledger, SessionRecord};
+    use crate::sweep_registry::test_support::lease_order_dispatch_registry;
+
+    let ws = tempdir().unwrap();
+    let home = tempdir().unwrap();
+    let _env = EnvGuard::set("CLAUDE_CONFIG_DIR", home.path())
+        .and_set("LOOM_CLAUDE_SEAT_ROOT", Some(home.path().join("seats").as_os_str()))
+        .and_set("LOOM_RUNTIME_DOCTOR", Some("claude".as_ref()))
+        .and_set("LOOM_STEP_SESSION_RESUME", Some("1".as_ref()))
+        .and_set("LOOM_CLAUDE_MAX_ARGV_PROMPT_BYTES", Some("2048".as_ref()));
+    let _pool = crate::write_scope_test_support::SharedTokenPool::one_account();
+    let (reg, calls, child_log, _) = lease_order_dispatch_registry(ws.path(), &[]);
+    std::fs::write(
+        ws.path().join(".loom/roles/doctor.json"),
+        r#"{"runtimeRequirements":["worktreeIsolation"]}"#,
+    )
+    .unwrap();
+    let mut request = StepSpawnRequest::new(17415, StepRole::Doctor);
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let projects = home.path().join("projects/test");
+    std::fs::create_dir_all(&projects).unwrap();
+    std::fs::write(projects.join(format!("{session_id}.jsonl")), "{}").unwrap();
+    session_ledger::save(
+        ws.path(),
+        &Ledger {
+            records: vec![SessionRecord {
+                item: request.item,
+                role: StepRole::Builder,
+                host: crate::host_identity::lease_host_identity(),
+                runtime: "claude".into(),
+                session_id: session_id.clone(),
+                account: None,
+                session_store: None,
+                ended_at: Utc::now(),
+                context_size: 2,
+            }],
+        },
+    )
+    .unwrap();
+    let ordinary = SweepRegistry::resolve_step_launch(&reg.config, &request, None).unwrap();
+    assert_eq!(ordinary.command.resume.unwrap().session_id, session_id);
+
+    request.cycle_grant = Some(crate::champion_hold::doctor_grant::Grant {
+        head: "1".repeat(40),
+        scope: "Repair the failing check. ".repeat(100),
+        id: 7,
+        by: "operator".into(),
+        at: 2,
+    });
+    let scripts = ws.path().join(".loom/scripts/lib");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::write(scripts.join("expand-role-prompt.sh"), "# adapter supports role expansion")
+        .unwrap();
+    std::fs::write(ws.path().join(".loom/roles/doctor.md"), "Repair $ARGUMENTS").unwrap();
+    let pr_lock = reg.config.locks_dir().join("pr-17415");
+    let registry = Arc::new(Mutex::new(reg));
+
+    for profile in ["stock", "minimal"] {
+        // Stock needs a slash command. Minimal needs one too if the grant's
+        // scope pushes the expanded prompt beyond the adapter's argv budget.
+        let _profile = EnvGuard::set("LOOM_PROMPT_PROFILE", profile);
+        let refusal = SweepRegistry::spawn_step_unlocked(&registry, &request)
+            .unwrap_err()
+            .downcast::<StepRefusal>()
+            .unwrap();
+        assert_eq!(refusal.reason, UNRESOLVED, "{profile}: {refusal}");
+        assert!(!pr_lock.exists() && !calls.exists() && !child_log.exists());
+        assert!(registry.lock().unwrap().entries.is_empty());
+    }
+
+    let _profile = EnvGuard::set("LOOM_PROMPT_PROFILE", "minimal");
+    request.cycle_grant.as_mut().unwrap().scope = "Repair the failing check.".into();
+    let inline =
+        SweepRegistry::resolve_step_launch(&registry.lock().unwrap().config, &request, None)
+            .unwrap();
+    assert_eq!(inline.runtime(), Some("claude"));
+    assert!(inline.command.resume.is_none());
 }
 
 /// Champion's promote and merge steps share `champion.md`.
@@ -2666,6 +3348,7 @@ fn a_failed_rollback_still_returns_the_original_refusal() {
 // ---- #14482: a terminal Builder yields only its own issue lease -----------
 
 mod builder_terminal_cleanup {
+    use super::super::ended;
     use super::*;
     use crate::forge_check_claim::{self as guard, BranchLeg, ClaimEvidence};
     use crate::worktree_ops::gh::MergedBranchPrProbe;
@@ -3129,6 +3812,159 @@ if [[ "$1" == api && "$2" == */issues/12133 && "$*" == *'.pull_request != null'*
             assert_ne!(admission(&reg).code, guard::EX_SAFE_TO_CLAIM, "{veto}");
         }
     }
+
+    /// The issue worktree on `feature/issue-N`, its one commit pushed.
+    fn pushed_worktree(ws: &Path) -> (PathBuf, String) {
+        use crate::test_git_helpers as git;
+
+        let branch = format!("feature/issue-{BUILDER_ITEM}");
+        let worktree = ws
+            .join(".loom")
+            .join("worktrees")
+            .join(format!("issue-{BUILDER_ITEM}"));
+        std::fs::create_dir_all(&worktree).unwrap();
+        let run = |args: &[&str]| git::run(&worktree, args);
+        run(&["init", "-q", "-b", "main"]);
+        git::configure(&worktree);
+        git::commit_file(&worktree, "README.md", "base\n", "chore: base");
+        run(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ]);
+        run(&["checkout", "-q", "-b", &branch]);
+        git::commit_file(&worktree, "lib.rs", "work\n", "refactor(x): build the selectors");
+        run(&[
+            "update-ref",
+            &format!("refs/remotes/origin/{branch}"),
+            "HEAD",
+        ]);
+        (worktree, branch)
+    }
+
+    /// The repo's `create-pr.sh`, replaced by a stand-in that runs `body`.
+    fn fake_create_pr(ws: &Path, body: &str) {
+        let script = ws.join(".loom").join("scripts").join("create-pr.sh");
+        std::fs::write(&script, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+    }
+
+    /// A registry over a workspace whose issue worktree holds the pushed,
+    /// PR-less branch and whose issue still carries the Builder's claim.
+    fn claimed_pushed(ws: &Path) -> SweepRegistry {
+        let (reg, _) = fixture(ws);
+        std::fs::write(ws.join("labels.json"), r#"["loom:building"]"#).unwrap();
+        pushed_worktree(ws);
+        reg
+    }
+
+    /// A Builder step's clean exit, through the terminal path; what its end
+    /// queued for the ledger.
+    fn clean_exit(reg: &mut SweepRegistry, ws: &Path) -> ended::EndedStep {
+        reg.release_dead_step(
+            MINE,
+            BUILDER_ITEM,
+            StepRole::Builder,
+            Utc::now(),
+            StepEnd::Exited(Some(0)),
+        );
+        let queued = ended::take(ws);
+        let [step] = queued.as_slice() else {
+            panic!("the step's end is queued for the ledger: {queued:?}")
+        };
+        step.clone()
+    }
+
+    fn labels(ws: &Path) -> String {
+        std::fs::read_to_string(ws.join("labels.json")).unwrap()
+    }
+
+    /// #17036: a Builder that pushed its branch and exited 0 with no PR. The
+    /// daemon opens the PR from that branch before the claim is released, so
+    /// the release holds `loom:building` for it as for a PR the session
+    /// opened itself, and the step's end carries the recovery to the ledger.
+    #[test]
+    #[serial]
+    fn a_pushed_branch_with_no_pr_is_adopted_before_the_claim_is_released() {
+        let dir = tempdir().unwrap();
+        let mut reg = claimed_pushed(dir.path());
+        let branch = format!("feature/issue-{BUILDER_ITEM}");
+        // The adopt path answers with PR 999, and the closes graph says so
+        // from here on.
+        let argv = dir.path().join("create-pr-argv.txt");
+        fake_create_pr(
+            dir.path(),
+            &format!(
+                "printf 'arg=%s\\n' \"$@\" > '{}'\ntouch '{}'\n\
+                 echo https://github.com/rjwalters/loom/pull/999",
+                argv.display(),
+                dir.path().join("open-pr").display()
+            ),
+        );
+
+        let step = clean_exit(&mut reg, dir.path());
+
+        assert_eq!(
+            step.attempt.pr_recovery,
+            Some(PrRecovery::Opened(999)),
+            "a PR for the pushed branch exists afterwards"
+        );
+        let recorded = std::fs::read_to_string(&argv).unwrap();
+        assert!(recorded.contains(&format!("arg=--head\narg={branch}\n")), "{recorded}");
+        assert!(
+            recorded.contains("arg=refactor(x): build the selectors\n"),
+            "the branch's own commit is the title: {recorded}"
+        );
+        // The release read the item as "PR open": the claim stays held.
+        assert_eq!(labels(dir.path()), r#"["loom:building"]"#);
+        assert!(
+            gh_edit_calls(dir.path()).is_empty(),
+            "no label was written: {}",
+            gh_edit_calls(dir.path())
+        );
+    }
+
+    /// #17036: the adopt path's exit 0 is its word that a PR exists for the
+    /// branch. When its stdout names none, the forge is asked which.
+    #[test]
+    #[serial]
+    fn an_adopt_path_that_names_no_pr_is_believed_through_the_forge() {
+        let dir = tempdir().unwrap();
+        let mut reg = claimed_pushed(dir.path());
+        fake_create_pr(
+            dir.path(),
+            &format!("touch '{}'\nexit 0", dir.path().join("open-pr").display()),
+        );
+
+        let step = clean_exit(&mut reg, dir.path());
+
+        assert_eq!(
+            step.attempt.pr_recovery,
+            Some(PrRecovery::Opened(999)),
+            "the forge holds the PR the adopt path opened"
+        );
+        assert_eq!(labels(dir.path()), r#"["loom:building"]"#);
+    }
+
+    /// #17036: when the adopt path refuses, the branch stays out of review
+    /// and the step ends as it would have — the claim goes back to the
+    /// queue — with the refusal carried to the ledger.
+    #[test]
+    #[serial]
+    fn a_refused_recovery_releases_the_claim_and_carries_the_refusal() {
+        let dir = tempdir().unwrap();
+        let mut reg = claimed_pushed(dir.path());
+        fake_create_pr(dir.path(), "echo 'HEAD has no passing pre-PR gate receipt' >&2\nexit 7");
+
+        let step = clean_exit(&mut reg, dir.path());
+
+        assert_eq!(step.attempt.pr_recovery, Some(PrRecovery::Refused));
+        let labels = labels(dir.path());
+        assert!(labels.contains("loom:issue") && !labels.contains("loom:building"), "{labels}");
+    }
 }
 
 // ---- #12450: the captain's claim ------------------------------------------
@@ -3158,7 +3994,7 @@ mod captain {
             "retry_after_s":30}))
     }
 
-    fn granted() -> TestServer {
+    pub(super) fn granted() -> TestServer {
         server(json!({"server_epoch":"e1","granted":true,"assignment_id":"a-12450","ttl_s":1200}))
     }
 
@@ -3274,6 +4110,7 @@ mod captain {
             StepRole::Judge,
             Utc::now(),
             StepEnd::Exited(Some(0)),
+            None,
         );
         let released = server.wait_for(RELEASE_PATH, 1);
         assert_eq!(released.len(), 1);
@@ -3317,7 +4154,14 @@ mod captain {
         )
         .unwrap();
         let line = reg
-            .end_step(&sweep_id, ITEM, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(0)))
+            .end_step(
+                &sweep_id,
+                ITEM,
+                StepRole::Builder,
+                Utc::now(),
+                StepEnd::Exited(Some(0)),
+                None,
+            )
             .expect("the synthetic outcome line");
         assert_eq!(line.class, StepOutcomeClass::Failed);
         assert_eq!(line.reason, SANDBOX_UNAVAILABLE);
@@ -3524,6 +4368,159 @@ fn builders_completion_section_requires_a_parseable_outcome_line() {
     assert_eq!(parsed.target, 13176);
 }
 
+/// #14841: a Judge step ends on the prompt's `## Completion` section, and a
+/// daemon step takes its "Manual invocation" path. On Claude the session
+/// wrote its outcome line as the `echo` of its last Bash call — which returns
+/// to it as a tool result and is never captured — or a summary with no line
+/// at all, so the step closed `class=none`. The sections that define the line
+/// and that end the reply must name the template, place it in the reply's
+/// own text, and refuse the tool-call shape.
+#[test]
+fn judges_completion_section_requires_the_outcome_line_in_the_final_reply() {
+    let prompt = include_str!("../../../../defaults/.claude/commands/loom/judge.md");
+    // `## Completion` lives in the on-demand `judge-evaluation.md` reference; the
+    // core `judge.md` keeps Argument Handling. Both must carry the template.
+    let evaluation = include_str!("../../../../defaults/.claude/commands/loom/judge-evaluation.md");
+    let completion = &evaluation[evaluation
+        .rfind("\n## Completion")
+        .expect("Completion section")..];
+    let manual = &completion[..completion
+        .find("\n### Autonomous mode")
+        .expect("the manual path")];
+    let argument = &prompt[prompt
+        .find("## Argument Handling")
+        .expect("Argument Handling")..];
+    let argument = &argument[..argument
+        .find("\n## Label Workflow")
+        .expect("Label Workflow")];
+    let template = |section: &str| {
+        let at = section
+            .find("`LOOM_STEP_OUTCOME role=judge")
+            .expect("names the judge outcome line");
+        let rest = &section[at + 1..];
+        rest[..rest.find('`').expect("the code span closes")].to_string()
+    };
+    for section in [argument, manual] {
+        assert_eq!(
+            template(section),
+            "LOOM_STEP_OUTCOME role=judge target=<n> class=<verdict|noop|refused|failed> reason=<token>",
+            "the contract's own line, in the section that ends the reply"
+        );
+        assert!(section.contains("#14841"), "states the failure it prevents");
+        assert!(
+            section
+                .to_lowercase()
+                .contains("never `echo` or `printf` it from a tool call"),
+            "refuses the shape that never reaches the captured output"
+        );
+        assert!(
+            section.contains("a tool call's output returns to you and is never captured"),
+            "says why"
+        );
+        assert!(section.contains("`class=none`"), "names what the step is counted");
+    }
+    assert!(manual.contains("very last line"), "the line ends the reply, after the summary");
+    let concrete = template(manual)
+        .replace("<n>", "14841")
+        .replace("<verdict|noop|refused|failed>", "verdict")
+        .replace("<token>", "approved");
+    let parsed = parse_outcome_line(&concrete).expect("the template parses once filled");
+    assert_eq!(parsed.role, "judge");
+    assert_eq!(parsed.target, 14841);
+    assert_eq!(parsed.class, StepOutcomeClass::Verdict);
+    assert_eq!(parsed.reason, "approved");
+}
+
+/// #14841: the retained capture of a real Claude Judge step (sanitized) that
+/// posted `changes-requested` and exited 0. Its session did write the outcome
+/// line — as the `echo` of its last Bash call. A tool call's stdout returns
+/// to the model as that call's result; it is never on the step's captured
+/// output, so the log every reader looks at holds the final reply and none
+/// of the line. The parser is not at fault: the very line the session wrote
+/// parses. Only its stream was wrong, and the absent line stays `none`.
+#[test]
+fn a_claude_judge_that_echoed_its_outcome_line_in_a_tool_call_ends_none() {
+    const SWEEP: &str = "step-judge-4242-1795634287";
+    const ITEM: u32 = 4242;
+    let dir = tempdir().unwrap();
+    let log = dir.path().join("step-judge-4242.log");
+    let captured = include_str!("fixtures/claude_judge_final_message_no_line.txt");
+    std::fs::write(&log, captured).unwrap();
+
+    // The negative case: the step's own dispatch section carries no line, so
+    // the capture, its projection and the release all read `none`.
+    assert!(read_outcome_line(&log, SWEEP, StepRole::Judge, ITEM).is_none());
+    assert_eq!(step_outcome_projection(None), ("none".to_string(), String::new()));
+    assert!(section_outcome(&log, SWEEP, StepRole::Judge, ITEM).is_none());
+    assert_eq!(release_class_fallback(&log, SWEEP, StepRole::Judge, ITEM), "failed");
+
+    // The same session's transcript: the line went into its last Bash call …
+    let transcript = include_str!("fixtures/claude_judge_outcome_line_echoed_in_a_tool_call.jsonl");
+    let rows: Vec<serde_json::Value> = transcript
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("a transcript row"))
+        .collect();
+    let block = |row: usize, kind: &str| {
+        rows[row]["message"]["content"]
+            .as_array()
+            .expect("content blocks")
+            .iter()
+            .find(|b| b["type"] == kind)
+            .unwrap_or_else(|| panic!("{kind} block in row {row}"))
+    };
+    assert_eq!(rows[0]["message"]["stop_reason"], "tool_use");
+    assert_eq!(rows[2]["message"]["stop_reason"], "end_turn");
+    let command = block(0, "tool_use")["input"]["command"]
+        .as_str()
+        .expect("the Bash command");
+    let stdout = rows[1]["toolUseResult"]["stdout"]
+        .as_str()
+        .expect("its stdout");
+    let final_text = block(2, "text")["text"].as_str().expect("the final reply");
+
+    // … and came back to the model as that call's result …
+    assert!(
+        stdout.lines().any(
+            |l| l == "LOOM_STEP_OUTCOME role=judge target=4242 class=verdict reason=ci-failure"
+        ),
+        "{stdout}"
+    );
+    // … but never onto the captured output: the log holds the final reply and
+    // nothing of the call.
+    assert!(captured.contains(final_text), "the log is that reply");
+    assert!(!captured.contains("LOOM_STEP_OUTCOME"));
+
+    // The final reply is prose alone: no prefix at all, so an absent line,
+    // not a refused one.
+    assert_eq!(super::capture::outcome_line_verdict(final_text, "judge", ITEM), None);
+
+    // The line the session did write is one the parser accepts: on the
+    // captured output it would have closed the step `verdict`.
+    let echoed = parse_outcome_line(command).expect("the echoed line parses");
+    assert_eq!(echoed.role, "judge");
+    assert_eq!(echoed.target, ITEM);
+    assert_eq!(echoed.class, StepOutcomeClass::Verdict);
+    assert_eq!(echoed.reason, "ci_failure");
+}
+
+#[test]
+fn a_step_prompt_states_its_invocation_in_its_first_and_last_line() {
+    let repo = tempdir().unwrap();
+    let roles = repo.path().join("defaults/roles");
+    std::fs::create_dir_all(&roles).unwrap();
+    for role in StepRole::ALL {
+        std::fs::write(roles.join(format!("{}.md", role.role_name())), "ROLE $ARGUMENTS").unwrap();
+        let invocation = role.prompt(13_521);
+        let expanded = crate::worker_spawn::prompt::expand(repo.path(), &invocation).unwrap();
+        let first = expanded.lines().next().unwrap();
+        let last = expanded.lines().next_back().unwrap();
+        assert!(first.contains(&format!("`{invocation}`")), "{role}: {first}");
+        assert_eq!(first, last, "{role}");
+        let arguments = invocation.split_once(' ').map_or("", |(_, rest)| rest);
+        assert!(expanded.contains(&format!("\nROLE {arguments}\n")), "{role}: {arguments}");
+    }
+}
+
 /// #13521: the capture-side class splits the same way, and only for it.
 #[test]
 fn a_no_line_builder_that_opened_a_pr_has_its_own_step_class() {
@@ -3533,6 +4530,82 @@ fn a_no_line_builder_that_opened_a_pr_has_its_own_step_class() {
     assert_eq!(split.exit_code(), Some(0));
     let other = step_failure(StepRole::Builder, StepEnd::Exited(Some(3)), None, None).unwrap();
     assert_eq!(super::capture::no_outcome_line_with_pr(other).class(), "step-exit-nonzero");
+}
+
+/// #17036: a PR the daemon opened from the session's pushed branch is its
+/// own step class, and a recovery the adopt path refused names the branch —
+/// only where the end had said no more than "no PR": a cause on record that
+/// says more stays. Without a pushed branch the no-PR classes are what they
+/// were.
+#[test]
+fn a_recovered_pr_and_a_refused_recovery_have_their_own_step_classes() {
+    let no_line = step_failure(StepRole::Builder, StepEnd::Exited(Some(0)), None, None).unwrap();
+    assert_eq!(no_line.class(), "step-no-outcome-line");
+    let noop = parse_outcome_line(
+        "LOOM_STEP_OUTCOME role=builder target=1 class=noop reason=already_fixed",
+    );
+    let no_pr =
+        step_failure(StepRole::Builder, StepEnd::Exited(Some(0)), noop.as_ref(), None).unwrap();
+    assert_eq!(no_pr.class(), "step-no-pr");
+
+    for failure in [no_line, no_pr] {
+        let opened = super::capture::recovered_pr_failure(
+            super::capture::no_outcome_line_with_pr(failure.clone()),
+            PrRecovery::Opened(9),
+        );
+        assert_eq!(
+            (opened.class(), opened.exit_code()),
+            ("step-pr-recovered", Some(0)),
+            "{failure:?}"
+        );
+        let refused = super::capture::recovered_pr_failure(failure, PrRecovery::Refused);
+        assert_eq!((refused.class(), refused.exit_code()), ("step-no-pr-pushed-branch", Some(0)));
+    }
+
+    // A provider refusal is the more specific story for a branch left as it is.
+    let exhausted = step_failure(
+        StepRole::Builder,
+        StepEnd::Exited(Some(0)),
+        None,
+        Some(ProviderRefusal::Exhausted),
+    )
+    .unwrap();
+    assert_eq!(exhausted.class(), "step-provider-exhausted");
+    assert_eq!(
+        super::capture::recovered_pr_failure(exhausted.clone(), PrRecovery::Refused).class(),
+        "step-provider-exhausted"
+    );
+    assert_eq!(
+        super::capture::recovered_pr_failure(exhausted, PrRecovery::Opened(9)).class(),
+        "step-pr-recovered",
+        "an opened PR is the step's result whatever else is on record"
+    );
+    let crashed = step_failure(StepRole::Builder, StepEnd::Exited(Some(3)), None, None).unwrap();
+    assert_eq!(
+        super::capture::recovered_pr_failure(crashed, PrRecovery::Refused).class(),
+        "step-exit-nonzero"
+    );
+}
+
+/// #17036: the captain reads a daemon-opened PR as the session's own
+/// verdict — progress, never a no-progress release for an item that moved —
+/// and a recovery that was refused reports nothing new.
+#[test]
+fn a_recovered_pr_releases_as_a_verdict_to_the_captain() {
+    let (class, reason) = PrRecovery::Opened(9).release_outcome().unwrap();
+    assert_eq!((class, reason), ("verdict", "pr_recovered"));
+    assert_eq!(class, StepOutcomeClass::Verdict.as_str());
+    assert!(
+        crate::fleet_dispatch::table::PROGRESS_OUTCOMES.contains(&class),
+        "the captain counts it as progress"
+    );
+    let fast = std::time::Duration::from_secs(40);
+    assert_eq!(
+        super::capture::fast_fail_release_class(StepRole::Builder, class, Some(reason), fast, 60),
+        "verdict",
+        "a recovered PR is never a fast failure"
+    );
+    assert_eq!(PrRecovery::Refused.release_outcome(), None);
 }
 
 // ---- selection-time model fallback (#13873) -------------------------------
@@ -3901,6 +4974,7 @@ mod glm_escalation {
         };
         let request = StepSpawnRequest::new(9_168, StepRole::Builder);
         let launch = StepLaunch {
+            command: Default::default(),
             admission: crate::runtime_preference::DispatchAdmission::none(),
             model: None,
             effort: None,
@@ -3912,7 +4986,7 @@ mod glm_escalation {
         };
         let sweep_id = "step-builder-9168-1".to_string();
         let prepared = reg
-            .spawn_prepared_step(&request, &sweep_id, launch, false)
+            .spawn_prepared_step(&request, &sweep_id, launch, false, None)
             .unwrap();
         assert!(reg.step_escalations.is_empty(), "nothing stored before the spawn is recorded");
         let outcome = reg
@@ -3921,7 +4995,76 @@ mod glm_escalation {
         assert_eq!(outcome.sweep_id, sweep_id);
         assert_eq!(reg.step_escalations.get(&sweep_id), Some(&escalation));
         // An ordinary step stores nothing.
-        reg.end_step(&sweep_id, 9_168, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(0)));
+        reg.end_step(
+            &sweep_id,
+            9_168,
+            StepRole::Builder,
+            Utc::now(),
+            StepEnd::Exited(Some(0)),
+            None,
+        );
         assert!(!reg.step_escalations.contains_key(&sweep_id), "spent at the close");
     }
+}
+
+#[test]
+fn doctor_grant_reservations_only_cancel_on_confirmed_preflight_refusal() {
+    let nonce = uuid::Uuid::new_v4();
+    let refused = "spawn-claude: token selection failed";
+    assert_eq!(grant_preflight(refused, false, false, nonce), None);
+    assert_eq!(
+        grant_preflight(refused, true, false, nonce),
+        Some(Err("token_selection_failed"))
+    );
+    assert_eq!(
+        grant_preflight("# MCP_PREFLIGHT_FAILED", true, false, nonce),
+        Some(Err("spawn_failed"))
+    );
+    assert_eq!(grant_preflight("wrapper was interrupted", true, false, nonce), None);
+    assert_eq!(grant_preflight("account selected", false, false, nonce), None);
+    assert_eq!(
+        grant_preflight("worker startup error", true, true, nonce),
+        Some(Err("spawn_failed"))
+    );
+    let started = format!("{refused}\n# LOOM_CLI_START runtime=claude\n");
+    assert_eq!(grant_preflight(&started, true, false, nonce), Some(Ok(())));
+}
+
+#[test]
+fn managed_codex_settles_a_doctor_grant_at_the_worker_boundary() {
+    let nonce = uuid::Uuid::new_v4();
+    use crate::session_exec::{
+        CODEX_STARTED_MARKER, CODEX_TRANSPORT_ADMITTED, CODEX_TRANSPORT_REFUSED,
+    };
+    let legacy = "# LOOM_CLI_START runtime=codex";
+    let adapter = "# LOOM_CLI_START runtime=codex transport=session-exec";
+    let stale = "# LOOM_SESSION_REFUSAL v=1 category=SESSION_MOUNT_STALE";
+    let refused = format!("{adapter}\n{stale}\n{CODEX_TRANSPORT_REFUSED}\n");
+    let admitted = format!("{adapter}\n{CODEX_TRANSPORT_ADMITTED}\n");
+    let started = format!("{admitted}{CODEX_STARTED_MARKER}\n");
+    assert_eq!(grant_preflight(adapter, false, false, nonce), None);
+    assert_eq!(grant_preflight(adapter, true, false, nonce), None);
+    assert_eq!(grant_preflight(legacy, true, false, nonce), None);
+    assert_eq!(grant_preflight(&refused, false, false, nonce), None);
+    assert_eq!(grant_preflight(&refused, true, false, nonce), Some(Err("spawn_failed")));
+    assert_eq!(grant_preflight(&admitted, true, false, nonce), None);
+    assert_eq!(grant_preflight(&started, false, false, nonce), Some(Ok(())));
+    // Output after the host delivered the lease cannot claim preflight refusal.
+    let forged_refusal = format!("{admitted}{stale}\n{CODEX_TRANSPORT_REFUSED}\n");
+    assert_eq!(grant_preflight(&forged_refusal, true, false, nonce), None);
+    let proof = crate::session_exec::worker_refusal_report(nonce);
+    let refused_by_worker = format!("{admitted}{proof}\n");
+    assert_eq!(
+        grant_preflight(&refused_by_worker, true, false, nonce),
+        Some(Err("spawn_failed"))
+    );
+    assert_eq!(grant_preflight(&refused_by_worker, true, false, uuid::Uuid::new_v4()), None);
+    assert_eq!(grant_preflight(&refused_by_worker, false, false, nonce), None);
+    assert_eq!(grant_preflight(&format!("{started}{proof}"), true, false, nonce), Some(Ok(())));
+    let legacy_session = format!("{legacy}\nsession id: 019b0000-0000-7000-8000-000000000002");
+    assert_eq!(grant_preflight(&legacy_session, false, false, nonce), Some(Ok(())));
+    assert_eq!(
+        grant_preflight("# LOOM_CLI_START runtime=codex transport=direct", false, false, nonce),
+        Some(Ok(()))
+    );
 }

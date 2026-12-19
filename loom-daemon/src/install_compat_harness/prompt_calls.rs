@@ -11,7 +11,8 @@
 //!
 //! This module reads the prompts and hands direction B their `(prompt,
 //! command path)` pairs, probed through the same cached [`super::Probe`] and
-//! reported as the same gaps as the shell files'.
+//! reported as the same gaps as the shell files'. For protected reviews we
+//! also probe the option, since earlier releases shipped the verb alone.
 //!
 //! # Extraction
 //!
@@ -49,6 +50,8 @@ use std::path::PathBuf;
 
 /// Where the prompts live under a `defaults/` tree.
 pub const PROMPT_DIR: &str = ".claude/commands/loom";
+
+const PROTECTED_REVIEW_FLAG: &str = "--protected-second-review";
 
 /// Fence languages whose body is shell.
 const SHELL_FENCES: [&str; 6] = ["bash", "sh", "zsh", "ksh", "dash", "shell"];
@@ -276,6 +279,20 @@ pub(super) fn scan(prompts: &[PathBuf], commands: &CommandTree) -> anyhow::Resul
         out.files += 1;
         for call in markdown(&text) {
             for path in commands.resolve(&call) {
+                // Both Judge entry points use a placeholder PR. Give clap a
+                // real positional with the option before --help so it parses
+                // the same invocation without reading the forge.
+                let path = if path == "forge verdict-proof"
+                    && call
+                        .iter()
+                        .flatten()
+                        .take_while(|w| *w != "--")
+                        .any(|w| w == PROTECTED_REVIEW_FLAG)
+                {
+                    format!("{path} 7 {PROTECTED_REVIEW_FLAG}")
+                } else {
+                    path
+                };
                 out.pairs.insert((file.clone(), path.clone()));
                 out.paths.insert(path);
             }
@@ -808,8 +825,9 @@ fn invocations(commands: &[Vec<Word>]) -> Vec<Call> {
                 .find(|w| !(LEADING.contains(&w.text.as_str()) || is_assignment(&w.text)))?;
             (!executable.operand && is_daemon(&executable.text)).then(|| {
                 words
-                    .take_while(|w| w.literal && !w.operand)
-                    .map(|w| brace_list(&w.text))
+                    // An operand ends subcommand resolution. Keep later
+                    // literals so an option after `<n>` is still visible.
+                    .map(|w| if w.literal && !w.operand { brace_list(&w.text) } else { Vec::new() })
                     .collect()
             })
         })

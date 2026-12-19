@@ -283,6 +283,19 @@ pub(crate) fn gh_read_for_repo(
     }
 }
 
+/// A single routed request for a caller that charges each attempt to a budget.
+pub(crate) fn gh_read_once_for_repo(
+    op: &'static str,
+    args: &[&str],
+    repo_root: &Path,
+    repo: &str,
+) -> CmdOutcome {
+    match guarded(op, AccessIntent::Read, args, repo_root, false, Some(repo), DEFAULT_TIMEOUT) {
+        Ok(inv) => inv.single_attempt().run(),
+        Err(out) => out,
+    }
+}
+
 /// A JSON-decoding read ([`crate::cmd_out::decode_json`] over [`gh_read`]).
 /// Callers pass `--json <fields>` and **no `--jq`**.
 pub fn gh_read_json<T, F>(
@@ -317,6 +330,9 @@ fn forge_op_for(op: &str) -> Option<crate::forge_call_stats::ForgeOp> {
     use crate::forge_call_stats::ops as inv;
     Some(match op {
         "trust.comment_listing" | "premise.graphql_comments" => inv::COMMENT_LIST,
+        "trust.review_listing" => inv::REVIEW_LIST_FORMAL,
+        // The step draw's base branch tip (`git/ref/heads/<base>`), #16722.
+        "step.base_tip" => inv::GIT_READ_OBJECTS,
         "trust.issue_object"
         | "dep.issue_view"
         | "dep.node_view"
@@ -326,7 +342,7 @@ fn forge_op_for(op: &str) -> Option<crate::forge_call_stats::ForgeOp> {
         | "champion_hold.labels"
         | "verdict.labels"
         | "recheck.state_bound" => inv::ISSUE_VIEW_STATE,
-        "recheck.pr_view" | "verdict.handback_read" => inv::PR_VIEW_STATE,
+        "recheck.pr_view" | "verdict.handback_read" | "verdict.label_head" => inv::PR_VIEW_STATE,
         "recheck.issue_view" | "notify.close_targets" => inv::ISSUE_CLOSED_BY_PULL_REQUESTS,
         "latency.timeline" => inv::TIMELINE_READ,
         "champion_hold.ratify_files" | "validate_phase.pr_files" => inv::PR_DIFF_AND_FILES,
@@ -344,7 +360,7 @@ fn forge_op_for(op: &str) -> Option<crate::forge_call_stats::ForgeOp> {
         | "curator.release_claim" => inv::ISSUE_EDIT_LABELS,
         "validate_phase.fail_comment" | "dep.comment" | "notify.comment" => inv::COMMENT_CREATE,
         "dep.edit_body" => inv::ISSUE_EDIT_BODY,
-        "verdict.withdraw_comment" => inv::COMMENT_EDIT_DELETE,
+        "verdict.withdraw_comment" | "verdict.confirm_approval" => inv::COMMENT_EDIT_DELETE,
         _ => return None,
     })
 }

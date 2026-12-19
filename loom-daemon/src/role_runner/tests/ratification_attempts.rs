@@ -183,7 +183,10 @@ fn counts_toward_cap_table() {
         (InvocationFailed, Some(AttemptFailure::Launched(None)), true, Backoff::None),
         // No evidence of how it failed: not counted (fail open).
         (InvocationFailed, None, false, Backoff::Pr),
-        (PostFailed, None, false, Backoff::Pr),
+        // A session ran and parsed a review the forge would not take: each
+        // retry spends that session again, so it is bounded like the others
+        // (#15329, the operator's `count` ruling).
+        (PostFailed, None, true, Backoff::None),
     ];
     for (class, failure, counted, backoff) in cases {
         assert_eq!(counts_toward_cap(class, failure.as_ref()), counted, "{class:?} {failure:?}");

@@ -53,7 +53,13 @@ pub(crate) fn open_linked_pr(gh_bin: &Path, root: &Path, issue: u32) -> Option<u
         .filter(|r| r.contains('/'))
         .or_else(|| crate::credential_preflight::nwo_from_git_remote(root))
         .unwrap_or_default();
-    match classify_open_linked_pr_rows(&rows, issue, &nwo, &TrustPolicy::for_root(root)) {
+    match classify_open_linked_pr_rows(
+        &rows,
+        issue,
+        &nwo,
+        &TrustPolicy::for_root(root),
+        crate::verdict_gate::github_issue_urls(root),
+    ) {
         OpenPrProbe::Open(pr) => Some(pr),
         OpenPrProbe::NoneOpen | OpenPrProbe::ProbeFailed => None,
     }

@@ -10,40 +10,69 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Instant;
 
-/// Strip only this invocation's private acknowledgement. Everything else is
-/// copied byte-for-byte, including partial lines and non-UTF8 worker output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WorkerExit {
+    Clean,
+    NeverLaunched,
+}
+
+/// Strip this invocation's control frames, forwarding all other bytes. The
+/// worker emits its final frame after reaping its children, so its normal
+/// cleanup supersedes any earlier frame in a child's stderr.
 pub(super) fn forward_stderr(
     mut input: impl Read,
     mut output: impl Write,
     mut capture: Option<File>,
-    marker: &[u8],
-    clean: &AtomicBool,
-) -> std::io::Result<()> {
+    id: &str,
+) -> std::io::Result<Option<WorkerExit>> {
+    let clean = ack(id);
+    let unrun = unlaunched_ack(id);
+    let mut result = None;
     let mut pending = Vec::new();
     let mut bytes = [0; 4096];
+    let mut forward = |data: &[u8]| -> std::io::Result<()> {
+        output.write_all(data)?;
+        output.flush()?;
+        if let Some(file) = &mut capture {
+            file.write_all(data)?;
+        }
+        Ok(())
+    };
     loop {
         let count = input.read(&mut bytes)?;
         pending.extend_from_slice(&bytes[..count]);
-        while let Some(at) = pending.windows(marker.len()).position(|w| w == marker) {
-            pending.drain(at..at + marker.len());
-            clean.store(true, Ordering::Release);
+        while let Some((at, outcome)) =
+            pending
+                .windows(clean.len())
+                .enumerate()
+                .find_map(|(at, w)| {
+                    if w == clean {
+                        Some((at, WorkerExit::Clean))
+                    } else if w == unrun {
+                        Some((at, WorkerExit::NeverLaunched))
+                    } else {
+                        None
+                    }
+                })
+        {
+            forward(&pending[..at])?;
+            pending.drain(..at + clean.len());
+            result = Some(outcome);
         }
         let flush = if count == 0 {
             pending.len()
         } else {
-            pending.len().saturating_sub(marker.len() - 1)
+            pending.len().saturating_sub(clean.len() - 1)
         };
-        output.write_all(&pending[..flush])?;
-        output.flush()?;
-        if let Some(file) = &mut capture {
-            file.write_all(&pending[..flush])?;
+        forward(&pending[..flush])?;
+        if flush > 0 && result == Some(WorkerExit::NeverLaunched) {
+            result = None; // A refusal is authoritative only as the terminal frame.
         }
         pending.drain(..flush);
         if count == 0 {
-            return Ok(());
+            return Ok(result);
         }
     }
 }
@@ -74,11 +103,13 @@ impl Probed {
 /// `$PATH` → fallback resolution. Failure is reported as an io `NotFound`
 /// error so the caller's existing not-found arm (exit 127) fires for a
 /// missing docker and a broken explicit override alike.
-fn probe_program() -> Result<std::path::PathBuf> {
+pub(super) fn probe_program() -> Result<std::path::PathBuf> {
     crate::docker_bin::resolve().map_err(|error| {
         anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::NotFound, error.to_string()))
     })
 }
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn probe(args: &[&str], parent: i32) -> Result<Probed> {
     let mut child = Command::new(probe_program()?)
@@ -108,11 +139,11 @@ fn probe(args: &[&str], parent: i32) -> Result<Probed> {
                 Probed::Failed
             });
         }
-        if started.elapsed() >= Duration::from_secs(3)
+        if started.elapsed() >= PROBE_TIMEOUT
             || SIGNAL.load(Ordering::Relaxed) != 0
             || unsafe { libc::getppid() } != parent
         {
-            let trigger = if started.elapsed() >= Duration::from_secs(3) {
+            let trigger = if started.elapsed() >= PROBE_TIMEOUT {
                 "probe-deadline"
             } else if SIGNAL.load(Ordering::Relaxed) != 0 {
                 "host-signal"
@@ -175,6 +206,25 @@ pub(super) fn preflight(inspect: &Probed, workdir: &str) -> Preflight {
     }
 }
 
+/// The daemon's read-only admission probe uses the same inspect and preflight
+/// as the supervised launcher, without the standalone CLI's signal handling.
+pub(super) fn inspect_ready(container: &str, workdir: &str) -> Result<Value> {
+    let mut command = Command::new(probe_program()?);
+    command
+        .args(["inspect", "--type", "container", container])
+        .stdin(Stdio::null());
+    let answer = match crate::proc_exec::run_bounded(command, PROBE_TIMEOUT)? {
+        crate::proc_exec::Completion::Exited(output) if output.status.success() => {
+            Probed::Answered(String::from_utf8(output.stdout)?)
+        }
+        _ => bail!("could not inspect seat {container}"),
+    };
+    match preflight(&answer, workdir) {
+        Preflight::Ready(state) => Ok(state),
+        _ => bail!("seat {container} cannot run in {workdir}"),
+    }
+}
+
 /// What the operator is told when a dispatch is refused for a stale mount:
 /// the cause and the recreate command, on one line. The machine-readable
 /// cause is the `refusal::announce` line printed with it.
@@ -223,7 +273,12 @@ pub(crate) fn exec_command(args: &HostArgs, id: &str) -> Command {
 }
 
 pub fn run(args: HostArgs) -> Result<i32> {
-    run_with_seat(args, None)
+    let codex = CodexAdmission::new(&args.command);
+    run_with_admission(args, codex)
+}
+
+pub(crate) fn run_with_admission(args: HostArgs, codex: CodexAdmission) -> Result<i32> {
+    run_supervised(args, None, codex)
 }
 
 /// A per-seat launch (Claude #14371, OpenCode #14370): what the supervisor
@@ -247,25 +302,23 @@ pub(super) trait Seat {
 /// hardened posture — and mount each entry of `state_mounts` (`(destination,
 /// host directory, what a refusal calls it)`) read-write from its registered
 /// host directory; every other mount's host source must pass
-/// `check_mount_sources`. Then both the launch record and the exec are bound
-/// to the inspected instance: a container recreated under the same name
-/// cannot receive this launch.
-pub(super) fn bind_seat_launch(
-    args: &mut HostArgs,
-    state: &Value,
+/// `check_mount_sources`. The resulting identity can address a read-only
+/// probe or bind a launch to this inspected instance.
+pub(super) fn verify_seat<'a>(
+    container: &str,
+    state: &'a Value,
     kind: &str,
     runtime: &str,
-    containment: &str,
+    containment: &'static str,
     state_mounts: &[(&str, &Path, &str)],
     check_mount_sources: impl FnOnce(&[&Path]) -> Result<()>,
-) -> Result<()> {
+) -> Result<VerifiedSeat<'a>> {
     let labels = &state["Config"]["Labels"];
     ensure!(
         labels[RUNTIME_LABEL] == runtime
             && labels[CONTAINMENT_LABEL] == containment
             && labels[SESSION_POSTURE_LABEL] == SESSION_POSTURE,
-        "container {} is not a managed {kind} seat",
-        args.container
+        "container {container} is not a managed {kind} seat"
     );
     let violations = posture::container_violations(state);
     ensure!(violations.is_empty(), "{kind} seat posture mismatch: {}", violations.join(", "));
@@ -297,11 +350,6 @@ pub(super) fn bind_seat_launch(
         .filter_map(|mount| mount["Source"].as_str().map(Path::new))
         .collect();
     check_mount_sources(&others)?;
-    if let Ok(dir) = std::env::var("GH_CONFIG_DIR") {
-        if !dir.is_empty() && posture::mounted(state, &dir) {
-            args.env.push("GH_CONFIG_DIR".into());
-        }
-    }
     let (Some(id), Some(digest), Some(image)) =
         (state["Id"].as_str(), state["Image"].as_str(), state["Config"]["Image"].as_str())
     else {
@@ -311,9 +359,40 @@ pub(super) fn bind_seat_launch(
         !id.is_empty() && digest.starts_with("sha256:") && !image.is_empty(),
         "incomplete {kind} seat launch identity"
     );
-    eprintln!("# LOOM_DISPATCH_MODE mode=container image={image} cpus=none memory=none containment={containment} container_id={id} image_digest={digest}");
-    args.container = id.to_owned();
-    Ok(())
+    Ok(VerifiedSeat {
+        id,
+        digest,
+        image,
+        containment,
+        state,
+    })
+}
+
+pub(super) struct VerifiedSeat<'a> {
+    pub(super) id: &'a str,
+    digest: &'a str,
+    image: &'a str,
+    containment: &'static str,
+    state: &'a Value,
+}
+
+impl VerifiedSeat<'_> {
+    pub(super) fn bind(self, args: &mut HostArgs) {
+        if let Ok(dir) = std::env::var("GH_CONFIG_DIR") {
+            if !dir.is_empty() && posture::mounted(self.state, &dir) {
+                args.env.push("GH_CONFIG_DIR".into());
+            }
+        }
+        let Self {
+            id,
+            digest,
+            image,
+            containment,
+            ..
+        } = self;
+        eprintln!("# LOOM_DISPATCH_MODE mode=container image={image} cpus=none memory=none containment={containment} container_id={id} image_digest={digest}");
+        args.container = id.to_owned();
+    }
 }
 
 /// Launch context every seat forwards into its exec, BY NAME only — never a
@@ -352,6 +431,7 @@ pub(super) fn seat_context_env() -> Vec<String> {
                         | "LOOM_ACCOUNT_PROVIDER"
                         | "LOOM_ACCOUNT_UPSTREAM_ID"
                         | "LOOM_DAEMON_ITEM_ID"
+                        | "LOOM_DOCTOR_CYCLE_GRANT_ID"
                         | "LOOM_WORKTREE_PATH"
                         | "LOOM_WORKTREE_ROOT"
                         | "LOOM_PROJECT_ROOT"
@@ -366,6 +446,9 @@ pub(super) fn seat_context_env() -> Vec<String> {
                         | "LOOM_SERVICE_TIER"
                         | "LOOM_MERGE_QUEUE_BROKER_REQUIRED"
                         | "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"
+                        | "CLAUDE_CODE_PROMPT_CACHE_TTL"
+                        | "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL"
+                        | "LOOM_CLAUDE_EXCLUDE_DYNAMIC_SYSTEM_PROMPT"
                         | "CARGO_PROFILE_DEV_DEBUG"
                         | "CARGO_PROFILE_TEST_DEBUG"
                 ))
@@ -410,7 +493,86 @@ pub(super) fn git_identity_env() -> Result<GitIdentity> {
     Ok(GitIdentity { env, child_env })
 }
 
-pub(super) fn run_with_seat(mut args: HostArgs, seat: Option<&dyn Seat>) -> Result<i32> {
+/// Forward `LOOM_GH_GATEWAY_DIR` by name into a non-private-clone session
+/// container (host-mode Codex, Claude seat, OpenCode seat) when the directory
+/// is actually mounted in that container (#17271).
+///
+/// Private-clone containers own their own fixed container path
+/// (`/run/loom/.loom/gh-config-gateway`) set at create time and are left
+/// untouched. Existing live containers created before gateway mounting was
+/// added are never hard-failed: when `LOOM_GH_GATEWAY_DIR` is set on the host
+/// but absent from the container's mounts, this returns a non-fatal warning
+/// naming the container so the operator knows to recreate it.
+pub(super) fn forward_gateway_env(
+    args: &mut HostArgs,
+    state: &Value,
+    gateway_dir: Option<&std::ffi::OsStr>,
+) -> Option<String> {
+    if crate::tokens_pool::session_state::is_private_clone(state) {
+        return None;
+    }
+    let dir = gateway_dir
+        .and_then(|v| v.to_str())
+        .filter(|v| !v.is_empty())?;
+    let key = crate::forge_gateway::DIR_ENV;
+    let already_set = args
+        .env
+        .iter()
+        .any(|entry| entry == key || entry.split_once('=').is_some_and(|(k, _)| k == key));
+    if already_set {
+        return None;
+    }
+    if posture::mounted(state, dir) {
+        args.env.push(key.into());
+        None
+    } else {
+        Some(format!(
+            "{key} ({dir}) is not mounted in {} — in-container gh/forge reads will bypass the \
+             github-read gateway until the container is recreated (#17271)",
+            args.container
+        ))
+    }
+}
+
+/// A return before the host creates the supervised exec proves that this
+/// invocation could not have launched Codex. Emit one host-side result before
+/// the worker receives a lease or can put agent output on the stream.
+pub(crate) struct CodexAdmission {
+    pending: bool,
+}
+
+impl CodexAdmission {
+    pub(crate) fn new(command: &[String]) -> Self {
+        Self {
+            pending: command.first().is_some_and(|program| program == "codex"),
+        }
+    }
+
+    fn admitted(&mut self) {
+        if self.pending {
+            self.pending = false;
+            eprintln!("{}", super::CODEX_TRANSPORT_ADMITTED);
+        }
+    }
+}
+
+impl Drop for CodexAdmission {
+    fn drop(&mut self) {
+        if self.pending {
+            eprintln!("{}", super::CODEX_TRANSPORT_REFUSED);
+        }
+    }
+}
+
+pub(super) fn run_with_seat(args: HostArgs, seat: Option<&dyn Seat>) -> Result<i32> {
+    run_supervised(args, seat, CodexAdmission { pending: false })
+}
+
+fn run_supervised(
+    mut args: HostArgs,
+    seat: Option<&dyn Seat>,
+    mut codex: CodexAdmission,
+) -> Result<i32> {
     signals();
     let parent = unsafe { libc::getppid() };
     // A unique temporary marker revokes the captured shell's invocation without
@@ -469,11 +631,22 @@ pub(super) fn run_with_seat(mut args: HostArgs, seat: Option<&dyn Seat>) -> Resu
         Ok(inspect) => preflight(&inspect, &args.workdir),
         Err(_) => Preflight::Unknown,
     };
-    match preflight {
+    // #17083: the launch's pick journal, when its container cannot reach the
+    // host's file. The same inspect says which host directories the container
+    // binds at their own paths.
+    let relay = match preflight {
         Preflight::Ready(state) => {
             if let Some(seat) = seat {
                 seat.bind_launch(&mut args, &state)?;
             }
+            if let Some(warning) = forward_gateway_env(
+                &mut args,
+                &state,
+                std::env::var_os(crate::forge_gateway::DIR_ENV).as_deref(),
+            ) {
+                eprintln!("session-exec: {warning}");
+            }
+            super::journal_relay::Relay::bind(&mut args, &state)
         }
         not_ready @ (Preflight::NotRunning | Preflight::Unknown) => {
             if not_ready == Preflight::NotRunning {
@@ -503,7 +676,7 @@ pub(super) fn run_with_seat(mut args: HostArgs, seat: Option<&dyn Seat>) -> Resu
             eprintln!("{}", mount_stale_line(&args.container, &args.workdir, &state));
             return Ok(refusal::REFUSAL_EXIT_CODE);
         }
-    }
+    };
     if probe(
         &[
             "exec",
@@ -536,40 +709,47 @@ pub(super) fn run_with_seat(mut args: HostArgs, seat: Option<&dyn Seat>) -> Resu
         eprintln!("session-exec: refusing dispatch before start (trigger={trigger})");
         return Ok(143);
     }
+    // #17083: before anything runs, the container's copy of the pick journal
+    // has its directory, so the run's first journal write finds it.
+    if let Some(relay) = &relay {
+        relay.prepare(&args.container, parent);
+    }
     let id = uuid::Uuid::new_v4().to_string();
-    // Seats only (Claude #14371 AC7, OpenCode #14370 AC6): Codex output stays
-    // byte-identical.
+    // Seat timing is only for Claude (#14371 AC7) and OpenCode (#14370 AC6).
     let timing = seat.is_some().then(seat_timing::SeatTiming::dispatch);
     let capture = args.stderr_file.as_ref().map(File::create).transpose()?;
     // Docker's client must survive the caller's process-group TERM so it can
     // deliver cancellation and collect the container cleanup acknowledgement.
+    let refusal_nonce = if codex.pending {
+        std::env::var(WORKER_REFUSAL_NONCE)
+            .ok()
+            .and_then(|s| s.parse::<uuid::Uuid>().ok())
+    } else {
+        None
+    };
+    if refusal_nonce.is_some() {
+        args.env.push(format!("{WORKER_STARTUP_ACK}=1"));
+    }
     let mut child = exec_command(&args, &id)
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
         .spawn()
         .context("start supervised Docker exec")?;
+    codex.admitted();
     let mut input = child.stdin.take().unwrap();
     unsafe {
         let fd = input.as_raw_fd();
         let flags = libc::fcntl(fd, libc::F_GETFL);
         libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
     }
-    let clean = Arc::new(AtomicBool::new(false));
-    let reader_clean = clean.clone();
     let stderr = child.stderr.take().unwrap();
     let reader_timing = timing.clone();
     let (reader_done, reader_result) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let result = match &reader_timing {
-            Some(timing) => forward_stderr(
-                timing.watch(stderr),
-                std::io::stderr(),
-                capture,
-                &ack(&id),
-                &reader_clean,
-            ),
-            None => forward_stderr(stderr, std::io::stderr(), capture, &ack(&id), &reader_clean),
+            Some(timing) => forward_stderr(timing.watch(stderr), std::io::stderr(), capture, &id),
+            None => forward_stderr(stderr, std::io::stderr(), capture, &id),
         };
         let _ = reader_done.send(result);
     });
@@ -577,13 +757,25 @@ pub(super) fn run_with_seat(mut args: HostArgs, seat: Option<&dyn Seat>) -> Resu
     let mut stopping = None;
     loop {
         if let Some(status) = child.try_wait()? {
-            let drained =
-                matches!(reader_result.recv_timeout(Duration::from_millis(250)), Ok(Ok(())));
-            if !drained || !clean.load(Ordering::Acquire) {
+            let outcome = reader_result
+                .recv_timeout(Duration::from_millis(250))
+                .ok()
+                .and_then(Result::ok)
+                .flatten();
+            // #17083: the exec has ended, so the container's copy of the pick
+            // journal is drained into the host's file before this transport
+            // returns — whatever the acknowledgement below then says.
+            if let Some(relay) = &relay {
+                relay.drain(&args.container, parent);
+            }
+            if outcome.is_none() {
                 // Transport failure is NOT a cleanup acknowledgement. Allow
                 // the last lease + TERM grace to expire before returning.
                 std::thread::sleep(Duration::from_millis(LEASE_MS) + GRACE);
                 bail!("container cleanup acknowledgement missing; lease recovery window elapsed; verify container health before redispatch");
+            }
+            if let (Some(WorkerExit::NeverLaunched), Some(nonce)) = (outcome, refusal_nonce) {
+                eprintln!("{}", worker_refusal_report(nonce));
             }
             if let Some(timing) = &timing {
                 timing.finish();

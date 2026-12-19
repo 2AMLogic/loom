@@ -76,7 +76,7 @@ fn role_tick() -> DispatchContext<'static> {
     DispatchContext {
         intent: Intent::Probe,
         role_tick: true,
-        escalation: None,
+        ..Default::default()
     }
 }
 

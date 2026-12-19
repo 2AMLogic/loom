@@ -946,20 +946,102 @@ fn a_marker_for_a_different_head_holds_like_a_missing_one() {
     assert!(f.labels("3").contains(&"loom:operator".to_string()));
 }
 
+/// #17154: a classifier that could not run — the script missing or unable to
+/// spawn (`None`), or exiting 1 — is a host fault, not evidence about the
+/// issue. The old fail-closed hold reopened closed, merged issues and routed
+/// them to the operator by the hundred. Now the issue is left exactly as
+/// found, the fault is reported, and the close check stays unmarked so a
+/// later tick retries.
 #[test]
-fn a_classifier_that_cannot_run_fails_closed() {
+fn a_classifier_that_cannot_run_leaves_the_issue_as_found_and_retries() {
+    for script_missing in [true, false] {
+        let (mut f, dir) = close_target_fixture();
+        f.issues
+            .borrow_mut()
+            .insert("3".into(), FakeIssue::closed(&[]));
+        if script_missing {
+            f.classify_none.push("h1".into());
+        } else {
+            f.classify.insert("h1".into(), (1, String::new()));
+        }
+        let store = RecordStore::for_root(dir.path());
+        run(&f, &store, true);
+        // Neither held nor touched: still closed, unlabeled, no notice, and
+        // no reopen or label was even attempted.
+        assert_eq!(f.state("3"), "closed");
+        assert!(f.labels("3").is_empty());
+        assert_eq!(f.comment_count("3"), 0);
+        assert_eq!(*f.classify_calls.borrow(), 1, "script_missing={script_missing}");
+        for call in f.calls() {
+            assert!(
+                !call.contains("reopen")
+                    && !call.contains("add_label")
+                    && !call.contains("ac-hold"),
+                "script_missing={script_missing}: {call}"
+            );
+        }
+        // The fault is reported, naming the issue and the PR, and nothing
+        // reads as a hold.
+        let mut out = Vec::new();
+        let rec = rec_for(9, chrono::Duration::zero(), &[]);
+        assert!(!close_check(&f, &rec, "3\n", true, &mut out));
+        assert!(
+            out.iter().any(|(level, text)| level == "WARNING"
+                && text.contains("classifier could not run")
+                && text.contains("#3")
+                && text.contains("#9")),
+            "script_missing={script_missing}: {out:?}"
+        );
+        assert!(
+            !out.iter().any(|(level, _)| level == "SUCCESS"),
+            "script_missing={script_missing}: {out:?}"
+        );
+        assert!(!store.load(9).unwrap().complete());
+        // The classifier working again lets the next tick finish the check —
+        // here with no AC checklist, so the issue simply stays closed.
+        f.classify_none.clear();
+        f.classify.insert("h1".into(), (10, String::new()));
+        run(&f, &store, true);
+        assert_eq!(f.state("3"), "closed");
+        assert!(f.labels("3").is_empty());
+        assert_eq!(f.comment_count("3"), 0);
+        assert!(store.load(9).unwrap().complete());
+    }
+}
+
+/// #17154: a hold without its reason on the issue is a silent `loom:operator`
+/// hold. When the notice cannot be posted the hold is skipped — no reopen, no
+/// label — and the close check stays unmarked, so the next pass retries once
+/// the comment can post.
+#[test]
+fn a_hold_notice_that_cannot_post_skips_the_hold_and_retries_later() {
     let (mut f, dir) = close_target_fixture();
     f.issues
         .borrow_mut()
         .insert("3".into(), FakeIssue::closed(&[]));
-    f.classify_none.push("h1".into());
+    f.classify
+        .insert("h1".into(), (12, "next run\tConfirm on the next real run".into()));
+    f.fail_helpers.push("forge_gh_comment_rl_safe");
     let store = RecordStore::for_root(dir.path());
     run(&f, &store, true);
-    // Held (reopened), not closed: "could not run" is not "criteria met".
+    // Nothing held: still closed, unlabeled, no notice, and no reopen or
+    // label was even attempted.
+    assert_eq!(f.state("3"), "closed");
+    assert!(f.labels("3").is_empty());
+    assert_eq!(f.hold_notices("3", "pr=9 sha=h1"), 0);
+    assert_eq!(f.comment_count("3"), 0);
+    for call in f.calls() {
+        assert!(!call.contains("reopen") && !call.contains("add_label"), "{call}");
+    }
+    assert!(!store.load(9).unwrap().complete());
+    // The notice can post again: the next tick holds as on any pass.
+    f.fail_helpers.clear();
+    run(&f, &store, true);
     assert_eq!(f.state("3"), "open");
     assert!(f.labels("3").contains(&"loom:operator".to_string()));
+    assert_eq!(f.hold_notices("3", "pr=9 sha=h1"), 1);
     assert!(f.issue("3").comments[0].starts_with("<!-- champion:ac-hold pr=9 sha=h1 -->"));
-    assert!(f.issue("3").comments[0].contains("could not complete"));
+    assert!(store.load(9).unwrap().complete());
 }
 
 #[test]

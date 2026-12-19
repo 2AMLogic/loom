@@ -279,45 +279,56 @@ pub fn gh_credential_owners(
     owners
 }
 
-/// The daemon-owned GitHub App token directories a host-mode session
-/// container mounts **read-only** so `gh` inside it can authenticate (issue
-/// #9979). `spawn-codex.sh` forwards the dispatch's own `GH_CONFIG_DIR` (a
-/// path, never a token) into the container; that path is
-/// `<daemon root>/.loom/gh-config` or `<daemon root>/.loom/gh-config-by-owner/<owner>`
-/// ([`crate::credential_preflight::github_app_gh_config_dir`] and
-/// `_for_owner`), and the daemon root is not always under the mounted
-/// repositories (the workers' daemon runs from `~/loom-daemon`).
+/// Extract `<root>` when `dir` has a daemon-owned `gh` directory shape:
+/// `<root>/.loom/gh-config`, `<root>/.loom/gh-config-by-owner/<owner>`, or
+/// `<root>/.loom/gh-config-gateway`.
+fn daemon_root_of_gh_dir(dir: &Path) -> Option<PathBuf> {
+    let loom_dir = match dir.file_name().and_then(|name| name.to_str()) {
+        Some("gh-config") => dir.parent(),
+        Some(name) if name == crate::forge_gateway::DIR_NAME => dir.parent(),
+        _ if dir
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "gh-config-by-owner") =>
+        {
+            dir.parent().and_then(Path::parent)
+        }
+        _ => None,
+    };
+    loom_dir
+        .filter(|loom| loom.file_name().is_some_and(|name| name == ".loom"))
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+}
+
+/// The daemon-owned GitHub App token and gateway read-profile directories a
+/// host-mode session container mounts **read-only** so `gh` and `loom-daemon
+/// forge` inside it can authenticate and route reads through `github-read`
+/// (issues #9979, #17271). `spawn-codex.sh` and `session_exec::host` forward
+/// `GH_CONFIG_DIR` and `LOOM_GH_GATEWAY_DIR` (paths, never tokens) into the
+/// container; those paths are `<daemon root>/.loom/gh-config`,
+/// `<daemon root>/.loom/gh-config-by-owner/<owner>`, or
+/// `<daemon root>/.loom/gh-config-gateway`
+/// ([`crate::credential_preflight::github_app_gh_config_dir`], `_for_owner`,
+/// and [`crate::forge_gateway::base_dir`]), and the daemon root is not always
+/// under the mounted repositories (the workers' daemon runs from
+/// `~/loom-daemon`).
 ///
-/// Only those two daemon-shaped directories are ever returned — never an
+/// Only those daemon-shaped directories are ever returned — never an
 /// arbitrary `GH_CONFIG_DIR`, which in an operator's shell may be a personal
 /// `gh` login. `owners` are candidate daemon roots; `env_gh_config` names one
 /// more root when it has the daemon's shape. A directory inside a mounted
 /// (read-write) repository is still returned: its `:ro` bind overlays the
 /// repository mount (Docker mounts the deeper destination last), so the
-/// token dir is read-only inside the container even when the daemon root is
-/// itself a registered repository (robb-studio's `~/GitHub/loom`). Directory
-/// (not file) binds, so the daemon's atomic hosts.yml refresh stays visible.
+/// token and gateway dirs are read-only inside the container even when the
+/// daemon root is itself a registered repository (robb-studio's
+/// `~/GitHub/loom`). Directory (not file) binds, so the daemon's atomic
+/// `hosts.yml` refresh stays visible.
 #[must_use]
 pub fn gh_credential_dirs(owners: &[PathBuf], env_gh_config: Option<&Path>) -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = owners.to_vec();
-    if let Some(dir) = env_gh_config {
-        let loom_dir = match dir.file_name().and_then(|name| name.to_str()) {
-            Some("gh-config") => dir.parent(),
-            _ if dir
-                .parent()
-                .and_then(Path::file_name)
-                .is_some_and(|name| name == "gh-config-by-owner") =>
-            {
-                dir.parent().and_then(Path::parent)
-            }
-            _ => None,
-        };
-        if let Some(root) = loom_dir
-            .filter(|loom| loom.file_name().is_some_and(|name| name == ".loom"))
-            .and_then(Path::parent)
-        {
-            candidates.push(root.to_path_buf());
-        }
+    if let Some(root) = env_gh_config.and_then(daemon_root_of_gh_dir) {
+        candidates.push(root);
     }
     // A real directory at a real `.loom/`, never through a symlink: an owner
     // root is usually inside a read-write session mount, so a session could
@@ -335,6 +346,7 @@ pub fn gh_credential_dirs(owners: &[PathBuf], env_gh_config: Option<&Path>) -> V
         for dir in [
             crate::credential_preflight::github_app_gh_config_dir(&root),
             root.join(".loom").join("gh-config-by-owner"),
+            crate::forge_gateway::base_dir(&root),
         ] {
             if real_dir(&dir) && !dirs.contains(&dir) {
                 dirs.push(dir);
@@ -948,12 +960,22 @@ pub(super) fn resolve_host_session_mounts(
     // firewalled repositories. The session reconciler asks the same
     // function before it tears a drifted container down (#10364).
     let roots = super::session_mount_gate::create_roots(workspace)?;
-    // Daemon-owned App-token dirs for `gh` (see `gh_credential_dirs`):
-    // the session workspace, the accounts registry's daemon root (#10103),
-    // the daemon's own `LOOM_WORKSPACE`, and the owner of a daemon-shaped
-    // `GH_CONFIG_DIR` in this process's env.
+    // Daemon-owned App-token and gateway read-profile dirs for `gh` (see
+    // `gh_credential_dirs`): the session workspace, the accounts registry's
+    // daemon root (#10103), the daemon's own `LOOM_WORKSPACE`, and the owners
+    // of daemon-shaped `GH_CONFIG_DIR` / `LOOM_GH_GATEWAY_DIR` (#17271).
     let loom_workspace = std::env::var_os("LOOM_WORKSPACE").map(PathBuf::from);
-    let owners = gh_credential_owners(workspace, daemon_root, loom_workspace.as_deref());
+    let mut owners = gh_credential_owners(workspace, daemon_root, loom_workspace.as_deref());
+    if let Some(gw_root) = std::env::var_os(crate::forge_gateway::DIR_ENV)
+        .map(PathBuf::from)
+        .or_else(|| crate::forge_gateway::active().map(|a| a.base))
+        .as_deref()
+        .and_then(daemon_root_of_gh_dir)
+    {
+        if !owners.contains(&gw_root) {
+            owners.push(gw_root);
+        }
+    }
     let env_gh = std::env::var_os("GH_CONFIG_DIR").map(PathBuf::from);
     let credentials = gh_credential_dirs(&owners, env_gh.as_deref());
     // The configured extra read-only mounts are refused when a target

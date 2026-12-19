@@ -143,7 +143,8 @@ fn champion_reads_hold(role: PrRole, park: &str) -> bool {
 /// `crate::champion_hold::doctor_may_work`) or handed back to Judge
 /// (`loom:review-requested` / `loom:reviewing` + `loom:blocked`,
 /// `crate::champion_hold::judge_may_review`), each with a standing trusted
-/// hold marker.
+/// hold marker; Doctor's also with no park record in the PR body newer than
+/// the hold (#17037).
 pub const CHAMPION_HOLD_FIELD: &str = "championHold";
 
 /// Whether Doctor's or Judge's queue keeps `park` on `row` (#11861): the

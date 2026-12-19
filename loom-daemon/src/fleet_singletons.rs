@@ -1,9 +1,9 @@
 //! Start the daemon's **fleet-captain singleton tasks that own their loop**.
 //!
 //! A singleton job ([`crate::fleet_captain`], #8848) watches one shared thing
-//! and must run on exactly one fleet host. Some ride an existing loop; the ones here have
-//! a loop of their own, and share one call site because they share one
-//! contract: each re-evaluates its captain gate on every tick, so a
+//! and must run on exactly one fleet host. Some ride an existing loop; the ones
+//! here have a loop of their own, and share one call site because they share
+//! one contract: each re-evaluates its captain gate on every tick, so a
 //! `fleet.captain` edit takes effect without a restart, and each is inert on a
 //! host that is not the producer.
 //!
@@ -14,9 +14,6 @@ use std::path::PathBuf;
 /// Join handles for whatever started. Held by the caller for the process's
 /// lifetime; dropping them does not stop the tasks (tokio detaches on drop).
 pub struct SingletonHandles {
-    /// The CI telemetry poller, `None` when `autonomous.ciTelemetry.enabled`
-    /// is off (#8824).
-    pub ci_telemetry: Option<tokio::task::JoinHandle<()>>,
     /// The intake reconcile singleton (W7). Always running; it makes a forge
     /// call only on the declared captain with
     /// `fleet.intakeReconcile.singleton` set.
@@ -26,7 +23,6 @@ pub struct SingletonHandles {
 /// Spawn every loop-owning singleton task against `workspace_root`'s config.
 pub fn spawn(workspace_root: PathBuf) -> SingletonHandles {
     SingletonHandles {
-        ci_telemetry: crate::ci_telemetry::spawn_task(workspace_root.clone()),
         intake_reconcile: crate::intake_reconcile::singleton::spawn_task(workspace_root),
     }
 }

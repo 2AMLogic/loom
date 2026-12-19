@@ -15,7 +15,8 @@
 #
 # WHAT IT DOES
 #
-# Every 6 hours, for each pin below, it reads the npm `latest` dist-tag. If that
+# Every 6 hours, for each pin below, it checks upstream `latest` (OpenAI's
+# standalone release channel for Codex, npm `latest` for OpenCode). If that
 # version is newer it rewrites every place the pin lives, then opens (or
 # force-updates) ONE pull request on `bot/harness-pins`. It never merges. The
 # PR changes docker/**, so ci.yml's image smoke jobs build both images and run
@@ -63,7 +64,7 @@ jobs:
     steps:
       - name: Create repository-scoped PR token
         id: app-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.LOOM_FLEET_DISPATCH_APP_ID }}
           private-key: ${{ secrets.LOOM_FLEET_DISPATCH_APP_PRIVATE_KEY }}
@@ -82,7 +83,7 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Rewrite pins that are behind npm latest
+      - name: Rewrite pins that are behind upstream latest
         id: rewrite
         run: |
           set -euo pipefail
@@ -92,14 +93,35 @@ jobs:
           latest() {
             npm view "$1@latest" version 2>/dev/null | grep -xE '[0-9]+\.[0-9]+\.[0-9]+' || true
           }
+          # Curl can reset a file between retries after a partial download.
+          latest_codex() (
+            local release_json url
+            release_json=$(mktemp) || return
+            trap 'rm -f -- "$release_json"' EXIT
+            for url in \
+              https://releases.openai.com/codex/channels/latest \
+              https://api.github.com/repos/openai/codex/releases/latest; do
+              if curl -fsSL --retry 3 --retry-all-errors --connect-timeout 10 --max-time 30 \
+                --output "$release_json" "$url" \
+                && jq -ers '
+                  select(length == 1) | .[0]
+                  | first((.version, .tag_name) | strings | sub("^(rust-)?v"; "")
+                    | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+\\z")))
+                ' "$release_json"; then
+                return 0
+              fi
+            done
+            echo "::error::Could not resolve a stable Codex release from OpenAI or GitHub" >&2
+            return 1
+          )
           # newer <cur> <cand> -> success when cand is strictly newer than cur
           newer() {
             [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" = "$2" ]
           }
 
           cur=$(sed -nE 's/^ARG CODEX_VERSION=([0-9.]+)$/\1/p' docker/session/Dockerfile)
-          new=$(latest @openai/codex)
-          if [ -n "$cur" ] && [ -n "$new" ] && newer "$cur" "$new"; then
+          new=$(latest_codex)
+          if [ -n "$cur" ] && newer "$cur" "$new"; then
             sed -i -E "s/^ARG CODEX_VERSION=.*/ARG CODEX_VERSION=$new/" docker/session/Dockerfile
             summary="$summary codex $cur→$new"
           fi
@@ -176,7 +198,7 @@ jobs:
             git checkout -B "$branch"
             git commit -a \
               -m "$title" \
-              -m "Scheduled bump by .github/workflows/harness-pins.yml: the image-pinned harness CLIs track npm latest. CI's docker smoke jobs run both test-image.sh suites, including the real-engine hook check, against the new versions."
+              -m "Scheduled bump by .github/workflows/harness-pins.yml: the image-pinned harness CLIs track upstream latest. CI's docker smoke jobs run both test-image.sh suites, including the real-engine hook check, against the new versions."
             git push --force origin "$branch"
           fi
 

@@ -202,6 +202,23 @@ pub struct ResolvedRoute {
 }
 
 impl ResolvedRoute {
+    /// Expected publisher for this target's route. A broker has its own
+    /// credential and cannot inherit the direct writer's identity.
+    #[must_use]
+    pub fn publisher_app_id(&self, owner: &str) -> Option<u64> {
+        match self.command.as_ref().ok()? {
+            Some(command) => command.app_id,
+            None => {
+                let root = self.trusted_root.as_deref()?;
+                let roster = crate::forge_identity::cached(root);
+                crate::merge_group_ci::eligibility::writer_app_id(&roster, owner)?
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|id| *id > 0)
+            }
+        }
+    }
+
     /// The route this resolution selected.
     #[must_use]
     pub fn route(&self) -> &'static str {

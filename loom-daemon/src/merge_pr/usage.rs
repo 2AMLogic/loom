@@ -60,7 +60,7 @@ mod tests {
         // after `$(...)` strips it, so a second one would print a blank line.
         assert!(USAGE.ends_with('\n'));
         assert!(!USAGE.ends_with("\n\n"));
-        assert_eq!(USAGE.lines().count(), 222);
+        assert_eq!(USAGE.lines().count(), 230);
     }
 
     #[test]
@@ -83,6 +83,8 @@ mod tests {
             "--no-cleanup-worktree",
             "--worktree-path <dir>",
             "--remove-ignored",
+            "--allow-red-required <context>",
+            "--allow-missing-required <context>",
             "--allow-unapproved",
             "--merge-method M",
             "-h, --help",

@@ -81,6 +81,13 @@ pub(super) fn item<'a>(m: &'a PauseManifest, id: &str) -> &'a ManifestItem {
 /// `pause_dir`'s item, run the real hook for one tool call, which parks and
 /// writes the safe-point record.
 pub(super) fn spawn_parking_agent(pause_dir: PathBuf) -> std::thread::JoinHandle<()> {
+    spawn_parking_agent_after(pause_dir, Duration::ZERO)
+}
+
+pub(super) fn spawn_parking_agent_after(
+    pause_dir: PathBuf,
+    delay: Duration,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(60);
         while !roll_pause::is_requested(&pause_dir) {
@@ -88,6 +95,9 @@ pub(super) fn spawn_parking_agent(pause_dir: PathBuf) -> std::thread::JoinHandle
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
+        }
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
         }
         let env = roll_pause::HookEnv {
             item: pause_dir
