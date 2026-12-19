@@ -325,6 +325,30 @@ pub(crate) fn never_started_reason(
     }
 }
 
+/// The Judge's own pre-claim admission result (#17488). A failed probe or
+/// a refusal at a kind, state or claim gate ends the session before review,
+/// even when the daemon pre-claimed its lease. Timeouts and cancellations
+/// still count.
+#[must_use]
+pub(crate) fn judge_admission_stop(
+    role: StepRole,
+    end: StepEnd,
+    line: Option<&StepOutcomeLine>,
+) -> Option<&'static str> {
+    use crate::pr_lease_reap::{pre_review_refusal, REASON_ALREADY_JUDGED, REASON_PROBE_FAILED};
+
+    if role != StepRole::Judge || !matches!(end, StepEnd::Exited(_)) {
+        return None;
+    }
+    let line = line?;
+    match (line.class, line.reason.as_str()) {
+        (StepOutcomeClass::Failed, REASON_PROBE_FAILED) => Some(REASON_PROBE_FAILED),
+        (StepOutcomeClass::Noop, REASON_ALREADY_JUDGED) => Some(REASON_ALREADY_JUDGED),
+        (StepOutcomeClass::Refused, reason) => pre_review_refusal(reason),
+        _ => None,
+    }
+}
+
 /// The `reason`s held as `ci_wait`: Judge's `ci_pending` (written
 /// `ci-pending` on the line; the parser folds it, #13500), and the Champion
 /// `requeued` outcome word. The captain is fed the outcome line's own reason,
@@ -997,6 +1021,8 @@ impl SweepRegistry {
                 .map(|_| crate::pr_lease_reap::REASON_LAUNCH_REJECTED)
                 .or(seat_busy)
                 .or(never_started)
+                // #17488: the Judge's own gate stopped it before its claim.
+                .or(judge_admission_stop(role, end, line.as_ref()))
                 .unwrap_or(match end {
                     StepEnd::TimedOut => crate::pr_lease_reap::REASON_TIMEOUT,
                     StepEnd::Cancelled => "cancelled",

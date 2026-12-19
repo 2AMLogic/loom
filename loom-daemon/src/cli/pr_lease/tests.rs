@@ -619,8 +619,8 @@ const AUTHOR: &str =
     r#""user":{"login":"loom-fleet-dispatch[bot]","type":"Bot"},"author_association":"NONE""#;
 
 /// A fake `gh` keeping the PR's comments in `<dir>/rows` (NDJSON). A POST
-/// appends a row holding the body's marker line, and a PATCH replaces that
-/// comment's row (marker line, `updated_at` now); rows in `<dir>/late` join
+/// appends the full comment, and a PATCH replaces that comment's body and
+/// update time; rows in `<dir>/late` join
 /// the list after the first comments read (a peer racing the pre-check).
 /// `<dir>/pull` answers the PR read (already in its `--jq` shape) and
 /// `<dir>/checks` the head's check runs; without them both are unreadable.
@@ -651,11 +651,27 @@ D="{d}"
 [ -f "$D/fail" ] && {{ echo 'HTTP 502' >&2; exit 1; }}
 until mkdir "$D/lock" 2>/dev/null; do sleep 0.01; done
 trap 'rmdir "$D/lock"' EXIT
+# Keep the complete body. Lease markers open their comment, while a hold's
+# marker is on a later line, and verdict confirmation edits the existing id.
+comment_row() {{
+    jq -cn --argjson id "$1" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg body "$2" \
+        '{{id:$id,updated_at:$at,body:$body,{AUTHOR}}}'
+}}
 case " $* " in
   *"/issues/"*"/labels"*)
     echo "$*" >> "$D/labels"
     [ -f "$D/fail_label" ] && {{ echo 'HTTP 403' >&2; exit 1; }}
     [ -f "$D/fail_label_404" ] && {{ echo 'HTTP 404' >&2; exit 1; }}
+    if [ -f "$D/pull" ]; then
+      for arg in "$@"; do
+        case "$arg" in
+          "labels[]="*) label="${{arg#*=}}"; update='.labels |= (. + [$label] | unique)' ;;
+          */labels/*) label="${{arg##*/}}"; label="${{label//%3A/:}}"; update='.labels -= [$label]' ;;
+          *) continue ;;
+        esac
+        jq -c --arg label "$label" "$update" "$D/pull" > "$D/pull.tmp" && mv "$D/pull.tmp" "$D/pull" || exit 1
+      done
+    fi
     exit 0 ;;
   *" POST "*"/actions/runs/"*)
     echo "$*" >> "$D/reruns"
@@ -677,7 +693,7 @@ case " $* " in
     id=$(cat "$D/next")
     case $id in ''|*[!0-9]*) echo "fake gh: comment id counter unreadable (${{id:-empty}}); comment not posted" >&2; exit 1 ;; esac
     echo $((id + 1)) > "$D/next.tmp" && mv -f "$D/next.tmp" "$D/next"
-    printf '{{"id":%s,"updated_at":"%s","body":"%s",%s}}\n' "$id" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$first" '{AUTHOR}' >> "$D/rows"
+    comment_row "$id" "$body" >> "$D/rows" || exit 1
     echo "$first" >> "$D/posted"
     printf '%s\n--\n' "$body" >> "$D/bodies"
     [ -f "$D/post_id" ] && {{ cat "$D/post_id"; echo; exit 0; }}
@@ -687,7 +703,7 @@ case " $* " in
     [ -f "$D/fail_delete" ] && {{ echo 'HTTP 404' >&2; exit 1; }}
     cid=""
     for a in "$@"; do case "$a" in */issues/comments/*) cid="${{a##*/}}" ;; esac; done
-    grep -v "^{{\"id\":$cid," "$D/rows" > "$D/rows.tmp" || true
+    jq -c --argjson cid "$cid" 'select(.id != $cid)' "$D/rows" > "$D/rows.tmp" || exit 1
     mv "$D/rows.tmp" "$D/rows" ;;
   *" PATCH "*"/pulls/"*)
     prev=""; body=""
@@ -707,15 +723,22 @@ case " $* " in
       prev="$a"
     done
     first="${{body%%$'\n'*}}"
-    grep -v "^{{\"id\":$cid," "$D/rows" > "$D/rows.tmp" || true
-    printf '{{"id":%s,"updated_at":"%s","body":"%s",%s}}\n' "$cid" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$first" '{AUTHOR}' >> "$D/rows.tmp"
+    jq -c --argjson cid "$cid" 'select(.id != $cid)' "$D/rows" > "$D/rows.tmp" || exit 1
+    comment_row "$cid" "$body" >> "$D/rows.tmp" || exit 1
     mv "$D/rows.tmp" "$D/rows" ;;
+  *"/issues/comments/"*)
+    for a in "$@"; do case "$a" in */issues/comments/*) cid="${{a##*/}}" ;; esac; done
+    cat "$D/comment-$cid" ;;
   *"/check-runs"*) [ -f "$D/checks" ] || exit 1; cat "$D/checks" ;;
   *"/rules/branches/"*) echo "$*" >> "$D/ruled"; [ -f "$D/rules" ] || exit 1; cat "$D/rules" ;;
   *"pulls?state=open"*) cat "$D/prs" 2>/dev/null || echo "" ;;
   *"/pulls/"*)
     case " $* " in
       *" --jq .body ") [ -f "$D/pullbody" ] || exit 1; cat "$D/pullbody" ;;
+      *" --jq .comments ")
+        if [ -f "$D/count_rows" ]; then wc -l < "$D/rows"
+        elif [ -f "$D/pullcomments" ]; then cat "$D/pullcomments"
+        else exit 1; fi ;;
       *) echo "$*" >> "$D/pulled"; cat "$D/pull" 2>/dev/null || echo "" ;;
     esac ;;
   *"/status"*) [ -f "$D/status" ] || exit 1; cat "$D/status" ;;
@@ -727,6 +750,11 @@ case " $* " in
     fi
     if [ "$n" -ge 1 ] && [ -f "$D/late" ]; then cat "$D/late" >> "$D/rows"; rm "$D/late"; fi
     cat "$D/rows" ;;
+  *"/issues/"*)
+    case " $* " in
+      *" --jq .comments ") [ -f "$D/issuecomments" ] || exit 1; cat "$D/issuecomments" ;;
+      *) exit 1 ;;
+    esac ;;
   *) exit 1 ;;
 esac
 "#
@@ -1679,7 +1707,11 @@ fn a_timed_out_judge_is_reaped_into_a_record_that_holds_the_pr_on_every_host() {
     for host in ["host-b", "host-c"] {
         assert_eq!(ctx(dir.path(), on(host, "run-2")).claim(), backstop::EXIT_BACKSTOP);
     }
-    assert_eq!(posted(dir.path()), vec![dead.lease_marker()], "no peer wrote a lease");
+    assert_eq!(
+        posted(dir.path()),
+        vec![dead.lease_marker_at(Some(HEAD))],
+        "no peer wrote a lease"
+    );
     // A Doctor's claim is untouched by the Judge backstop.
     let doctor = Identity {
         role: Role::Doctor,
@@ -1792,6 +1824,13 @@ fn a_timed_out_judge_run_counts_toward_the_three_per_day_cap() {
     let dir = TempDir::new().unwrap();
     fake_gh(dir.path());
     waiting_pr(dir.path());
+    // Exercise the windowed daily cap before the separate operator hold trips.
+    fs::create_dir_all(dir.path().join(".loom")).unwrap();
+    fs::write(
+        dir.path().join(".loom/config.json"),
+        r#"{"hyperparameters":{"rework":{"noChangePassesPerHead":4}}}"#,
+    )
+    .unwrap();
     // Two earlier passes at this head ended without a verdict, 23 h and 6 h
     // ago: the 4 h cool-off after the second is over, so a third Judge runs.
     let fields = format!(" head={HEAD} verdict=none labels=review-requested");
@@ -2656,6 +2695,11 @@ mod no_change_hold;
 
 #[path = "cancelled_ci_tests.rs"]
 mod cancelled_ci;
+
+// ---- the protected second review's record (#17488) ----------------------
+
+#[path = "second_review_tests.rs"]
+mod second_review;
 /// #11950 review: a Champion that claimed with `--step champion_promote`
 /// fences and releases its own lease with plain `--role champion` (default
 /// step `champion_merge`) from the same host and sweep.
@@ -2756,9 +2800,31 @@ fn prune_keeps_live_leases_peers_and_the_newest_dead() {
     rows.push(lease(8, 1, &who(Role::Judge, "live")));
     rows.push(released(9, 5, &peer));
     rows.push(lease(10, 90, &peer));
-    let ids = prune_candidates(&rows, &me.host, now(), ttl(), 3);
+    let ids = prune_candidates(&rows, &me, now(), ttl(), 3, || unreachable!());
     assert_eq!(ids, vec![1, 2, 3, 4], "7 dead own records, newest 3 kept");
-    assert!(prune_candidates(&rows, &me.host, now(), ttl(), 50).is_empty());
+    assert!(prune_candidates(&rows, &me, now(), ttl(), 50, || unreachable!()).is_empty());
+}
+
+#[test]
+fn pruning_preserves_uncertain_bindings_and_the_reacquiring_dispatch() {
+    let judge =
+        Identity::new(Role::Judge, "host-a".into(), "step-judge-7-1".into(), Some(StepRole::Judge))
+            .unwrap()
+            .with_runtime(Some("codex"));
+    let earlier = Identity {
+        sweep: "step-judge-7-0".into(),
+        ..judge.clone()
+    };
+    let rows = vec![
+        lease(1, 90, &judge),
+        released(2, 60, &earlier),
+        released(3, 40, &on("host-a", "attended")),
+    ];
+    assert_eq!(prune_candidates(&rows, &judge, now(), ttl(), 0, || None), vec![3]);
+    assert_eq!(
+        prune_candidates(&rows, &judge, now(), ttl(), 0, || Some(Default::default())),
+        vec![2, 3]
+    );
 }
 
 #[test]
@@ -2770,7 +2836,7 @@ fn prune_spares_a_yield_whose_lease_is_still_live() {
         row(2, 1, a.yield_marker(&peer)),
         row(3, 1, who(Role::Doctor, "gone").yield_marker(&peer)),
     ];
-    assert_eq!(prune_candidates(&rows, &a.host, now(), ttl(), 0), vec![3]);
+    assert_eq!(prune_candidates(&rows, &a, now(), ttl(), 0, || unreachable!()), vec![3]);
 }
 
 #[test]
