@@ -1716,8 +1716,16 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
         // Before the lease and any clone: an excluded forge never reaches git.
         check_firewall(workspace, &identify(&target.repository)?)?;
     }
+    let effective = crate::config_resolver::resolve_effective_config(workspace);
+    let maintenance = super::seat_reclaim::AdmissionWindow::from_effective_config(&effective);
+    let telemetry = maintenance.duration().and_then(|_| {
+        crate::observability::standalone_ops::JobExport::register(
+            crate::observability::from_effective_config(&effective),
+            workspace,
+            format!("session-job-{}", config.account),
+        )
+    });
     let lease = lease::Lease::acquire(&dir)?;
-    let maintenance = super::seat_reclaim::AdmissionWindow::new(workspace);
     let state = docker::inspect(&config.container)?
         .context("private session is stopped; start it first")?;
     docker::validate(&config, &state)?;
@@ -1727,14 +1735,6 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
     {
         bail!("private session is not running and idle; refuse job admission");
     }
-    // One queue per canonical seat. Its account lease serializes all CLI
-    // writers, including the final drain on a failed admission or job.
-    let tag = format!("session-job-{}", config.account);
-    let telemetry = maintenance.window.and_then(|_| {
-        let settings = crate::observability::read_config(workspace);
-        crate::observability::standalone_ops::register_sink(&settings, workspace, &tag)
-            .then_some(settings)
-    });
     let result = super::seat_reclaim::maintenance_turn(
         workspace,
         &config,
@@ -1744,14 +1744,11 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
         &maintenance,
     )
     .and_then(|_| run_leased_job(workspace, &config, &target, &lease, &state, args));
-    if let Some(settings) = telemetry {
-        let _ = crate::observability::standalone_ops::flush_pending_guarded(
-            &settings,
-            workspace,
-            &tag,
-            std::time::Duration::from_secs(2),
-            lease,
-        );
+    drop(lease);
+    if let Some(export) = telemetry {
+        if let Err(error) = export.flush(std::time::Duration::from_secs(2)) {
+            log::warn!("could not flush session job telemetry: {error}");
+        }
     }
     result
 }
@@ -1933,9 +1930,10 @@ fn seat_reclaim_one(
         return Err(SeatSkip::Other("container id unavailable".into()));
     }
     let scratch = crate::scratch_reclaim::read_scratch_reclaim_config(workspace);
+    let min_interval_secs = crate::scratch_reclaim::resolve_min_interval_secs(&scratch);
     let reservation = super::seat_reclaim::reserve_turn(
         &dir,
-        crate::scratch_reclaim::resolve_min_interval_secs(&scratch),
+        min_interval_secs,
         super::seat_reclaim::TurnSource::Walk,
     )?;
     // The credential scope of the account's primary repository, the same
@@ -1956,6 +1954,11 @@ fn seat_reclaim_one(
         ),
         state["Config"]["Image"].as_str(),
     );
-    super::seat_reclaim::finish_turn(&dir, reservation, super::seat_reclaim::seat_outcome(&result));
+    super::seat_reclaim::finish_turn(
+        &dir,
+        reservation,
+        super::seat_reclaim::seat_outcome(&result),
+        min_interval_secs,
+    );
     result
 }

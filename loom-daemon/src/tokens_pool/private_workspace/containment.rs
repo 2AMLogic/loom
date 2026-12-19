@@ -622,6 +622,7 @@ impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
         role: &str,
         explicit: Option<&str>,
         drawn_model: Option<&str>,
+        intent: crate::runtime_preference::Intent,
         rejection: RuntimeRejection,
     ) -> Result<ResolvedRuntime, RuntimeRejection> {
         if !rejection.containment_eligible() {
@@ -645,6 +646,13 @@ impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
             }
         }
         self.held = None;
+        // A diagnostic must settle an earlier launch to prove isolation, but
+        // only a dispatch may spend the seat's optional maintenance turn.
+        let probe = super::seat_reclaim::AdmissionWindow::settlement_only().into();
+        let maintenance = match intent {
+            crate::runtime_preference::Intent::Probe => &probe,
+            crate::runtime_preference::Intent::Dispatch => &self.maintenance,
+        };
         let selection = dispatch::Selection::prepare_contained(
             &self.root,
             model.as_deref(),
@@ -653,7 +661,7 @@ impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
             &self.owner,
             role,
             dispatch::ForgeNeed::of_role(role),
-            &self.maintenance,
+            maintenance,
         );
         self.note_seat_availability(&selection);
         let (admitted, selection, proof) =

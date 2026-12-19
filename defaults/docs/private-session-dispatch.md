@@ -358,7 +358,8 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   `accounts session job` alike — that has just taken the seat's lease and
   proven the container running and idle takes **one turn of the same leased,
   idle-only verb the walk runs**, then begins the job. It is the moment
-  between two jobs: the job in flight holds the lease until it ends, so an
+  between two jobs. A diagnostic `roles draw --explain` checks seat availability
+  without taking this turn. The job in flight holds the lease until it ends, so an
   admission never preempts it and the verb never enters a volume a job is
   using. The reclaim gates are the walk's own — clean, published, unlocked,
   in-volume, past grace — and nothing here calls `prepare`.
@@ -389,17 +390,18 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   after cancellation. The next reclaim collects any remaining staged files.
 - **Paced.** A walk or opted-in admission reserves the seat's next eligible
   time in `seat-maintenance.json` under the seat lease before the verb runs.
-  `scratchReclaim.minIntervalSecs` (default `1800`) sets the interval for
-  that turn. Periodic walks record and honor this cooldown even in a
-  workspace with admission maintenance disabled, so two workspaces that
-  share a seat respect each other's turns. A walk reports `skip(recent)`
+  At completion the full cooldown starts. The workspace that initiated
+  the turn sets its duration with `scratchReclaim.minIntervalSecs` (default
+  `1800`). Periodic walks honor this cooldown even when admission maintenance
+  is disabled, so workspaces that share a seat respect each other's turns. A walk reports `skip(recent)`
   while the record is current. If the admission clock probe fails before a
   reclaim exec, the cooldown applies only to admissions. An idle walk can
   still run the periodic verb on that image. Admission skips optional
   maintenance when it cannot read or reserve the seat's turn.
 - **Standalone telemetry.** With OTLP enabled, `accounts session job` queues
   the turn's span for the configured exporters and drains its per-seat queue
-  when the command finishes, including when preparation fails. Unsent spans
+  after releasing the seat, including when preparation fails. A separate
+  queue lock lets the next job start while a collector is slow. Unsent spans
   stay queued for the next enabled job in that workspace.
 - **Stopped seats stay operator-triggered.** Nothing here starts a container,
   execs into one that is down, or touches its volume: the walk still skips a

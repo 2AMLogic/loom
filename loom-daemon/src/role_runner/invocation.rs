@@ -87,7 +87,13 @@ impl RoleInvocationRunner for ScriptRoleInvocationRunner {
                     ) {
                         Err(rejection) if rejection.containment_eligible() => {
                             use crate::runtime_preference::ContainmentPreparer;
-                            containment.contain(role, None, None, rejection)
+                            containment.contain(
+                                role,
+                                None,
+                                None,
+                                crate::runtime_preference::Intent::Dispatch,
+                                rejection,
+                            )
                         }
                         other => other,
                     }

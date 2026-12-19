@@ -1750,17 +1750,19 @@ struct VerbWindows {
     grace_secs: i64,
 }
 
-fn verb_windows(workspace: &Path) -> VerbWindows {
-    let config = crate::scratch_reclaim::read_scratch_reclaim_config(workspace);
+fn verb_windows(
+    effective: &serde_json::Value,
+    config: &crate::scratch_reclaim::ScratchReclaimConfig,
+) -> VerbWindows {
     let secs = |hours: u64| i64::try_from(hours.saturating_mul(3600)).unwrap_or(i64::MAX);
     VerbWindows {
-        max_age_secs: secs(crate::scratch_reclaim::resolve_max_age_hours(&config)),
-        clone_max_age_secs: secs(crate::scratch_reclaim::resolve_clone_max_age_hours(&config)),
+        max_age_secs: secs(crate::scratch_reclaim::resolve_max_age_hours(config)),
+        clone_max_age_secs: secs(crate::scratch_reclaim::resolve_clone_max_age_hours(config)),
         clone_remove_after_secs: secs(crate::scratch_reclaim::resolve_clone_remove_after_hours(
-            &config,
+            config,
         )),
         grace_secs: crate::worktree_reaper::resolve_grace_period(
-            &crate::worktree_reaper::read_worktree_reaper_config(workspace),
+            &crate::worktree_reaper::from_effective_config(effective),
         ),
     }
 }
@@ -1768,12 +1770,14 @@ fn verb_windows(workspace: &Path) -> VerbWindows {
 /// The production walk body: the sequential seat walk with its existing
 /// lease, running/idle and reporting behavior, on this blocking worker.
 fn run_walk(workspace: &Path) -> SeatReclaimReport {
+    let effective = crate::config_resolver::resolve_effective_config(workspace);
+    let scratch = crate::scratch_reclaim::from_effective_config(&effective);
     let VerbWindows {
         max_age_secs,
         clone_max_age_secs,
         clone_remove_after_secs,
         grace_secs,
-    } = verb_windows(workspace);
+    } = verb_windows(&effective, &scratch);
     let seats = super::lifecycle::seat_reclaim(
         workspace,
         max_age_secs,
@@ -2038,7 +2042,7 @@ pub struct SeatMaintenance {
     pub schema_version: u32,
     /// When the last turn that ran the verb began, in Unix milliseconds.
     pub last_turn_at_ms: u64,
-    /// The interval chosen by the workspace that reserved this turn.
+    /// Earliest eligible time, reserved before launch and advanced at completion.
     #[serde(default)]
     pub next_eligible_at_ms: Option<u64>,
     /// A failed read-only admission probe backs off only other admissions.
@@ -2176,7 +2180,15 @@ pub(super) fn reserve_turn(
     Ok(reservation)
 }
 
-pub(super) fn finish_turn(dir: &Path, mut record: SeatMaintenance, token: &str) {
+pub(super) fn finish_turn(
+    dir: &Path,
+    mut record: SeatMaintenance,
+    token: &str,
+    min_interval_secs: u64,
+) {
+    let finished = crate::tokens_pool::session_hold::now_unix_ms().max(record.last_turn_at_ms);
+    record.next_eligible_at_ms =
+        Some(finished.saturating_add(min_interval_secs.saturating_mul(1000)));
     record.last_outcome = token.to_owned();
     if let Err(error) = super::save(&dir.join(MAINTENANCE), &record) {
         log::warn!(
@@ -2190,35 +2202,53 @@ pub(crate) type AdmissionBudget = std::cell::OnceCell<AdmissionWindow>;
 
 pub(crate) struct AdmissionWindow {
     deadline: std::cell::OnceCell<Instant>,
-    pub(crate) window: Option<Duration>,
+    turn: Option<TurnSettings>,
+}
+
+#[derive(Clone, Copy)]
+struct TurnSettings {
+    duration: Duration,
     min_interval_secs: u64,
+    verb: VerbWindows,
 }
 
 impl AdmissionWindow {
     /// Begin timing on first use under a seat lease. Ordinary dispatch work
     /// before that lease cannot consume the proof budget on every retry.
     pub(super) fn deadline(&self) -> Instant {
-        *self
-            .deadline
-            .get_or_init(|| Instant::now() + self.window.unwrap_or(super::docker::SETTLE_TIMEOUT))
+        *self.deadline.get_or_init(|| {
+            Instant::now() + self.duration().unwrap_or(super::docker::SETTLE_TIMEOUT)
+        })
+    }
+
+    pub(crate) fn duration(&self) -> Option<Duration> {
+        self.turn.map(|settings| settings.duration)
     }
 
     /// Old IPC clients expect one reply within their ordinary ack timeout.
     pub(crate) fn settlement_only() -> Self {
         Self {
             deadline: Default::default(),
-            window: None,
-            min_interval_secs: 0,
+            turn: None,
         }
     }
 
     pub(crate) fn new(workspace: &Path) -> Self {
-        let scratch = crate::scratch_reclaim::read_scratch_reclaim_config(workspace);
-        let window = crate::scratch_reclaim::enabled_maintenance_window(&scratch);
+        Self::from_effective_config(&crate::config_resolver::resolve_effective_config(workspace))
+    }
+
+    pub(super) fn from_effective_config(effective: &serde_json::Value) -> Self {
+        let scratch = crate::scratch_reclaim::from_effective_config(effective);
+        let turn = crate::scratch_reclaim::enabled_maintenance_window(&scratch).map(|duration| {
+            TurnSettings {
+                duration,
+                min_interval_secs: crate::scratch_reclaim::resolve_min_interval_secs(&scratch),
+                verb: verb_windows(effective, &scratch),
+            }
+        });
         Self {
             deadline: Default::default(),
-            window,
-            min_interval_secs: crate::scratch_reclaim::resolve_min_interval_secs(&scratch),
+            turn,
         }
     }
 }
@@ -2245,7 +2275,12 @@ pub(super) fn maintenance_turn(
 ) -> anyhow::Result<MaintenanceTurn> {
     use crate::observability::ops::reaper;
 
-    let Some(window) = admission.window else {
+    let Some(TurnSettings {
+        duration: window,
+        min_interval_secs,
+        verb,
+    }) = admission.turn
+    else {
         return Ok(MaintenanceTurn::Off);
     };
     let started = Instant::now();
@@ -2253,24 +2288,23 @@ pub(super) fn maintenance_turn(
     if started >= deadline {
         return Ok(MaintenanceTurn::Off);
     }
-    let mut reservation =
-        match reserve_turn(dir, admission.min_interval_secs, TurnSource::Admission) {
-            Ok(record) => record,
-            Err(SeatSkip::Recent) => return Ok(MaintenanceTurn::Recent),
-            Err(skip) => {
-                log::warn!(
-                    "private_workspace seat_reclaim: skipping optional maintenance for {}: {skip}",
-                    config.account
-                );
-                return Ok(MaintenanceTurn::Failed(skip));
-            }
-        };
+    let mut reservation = match reserve_turn(dir, min_interval_secs, TurnSource::Admission) {
+        Ok(record) => record,
+        Err(SeatSkip::Recent) => return Ok(MaintenanceTurn::Recent),
+        Err(skip) => {
+            log::warn!(
+                "private_workspace seat_reclaim: skipping optional maintenance for {}: {skip}",
+                config.account
+            );
+            return Ok(MaintenanceTurn::Failed(skip));
+        }
+    };
     let VerbWindows {
         max_age_secs,
         clone_max_age_secs,
         clone_remove_after_secs,
         grace_secs,
-    } = verb_windows(workspace);
+    } = verb;
     let auth = super::forge_auth::ExecAuth::resolve_before(workspace, &config.repository, deadline);
     let result = super::docker::seat_reclaim(
         config,
@@ -2306,7 +2340,7 @@ pub(super) fn maintenance_turn(
             }
         }
     };
-    finish_turn(dir, reservation, turn.token());
+    finish_turn(dir, reservation, turn.token(), min_interval_secs);
 
     let (bytes, scratch_removed, worktrees_removed, trees_removed, clones_removed) =
         freed(turn.ran());
@@ -6040,6 +6074,56 @@ exec sleep 15
                 .all(|(_, line)| !line.contains("seat_reclaim") && !line.contains("maintenance")),
             "nothing about a turn is logged: {logs:?}"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_config_cache_miss_after_the_idle_check_does_not_delay_the_turn() {
+        use crate::env_test_support::EnvGuard;
+        let _env = no_window_env();
+        let (temp, workspace, dir) = maintenance_fixture(Some(1));
+        let admission = AdmissionWindow::new(&workspace);
+        let git = crate::fs_util::find_executable_on_path("git").unwrap();
+        let bin = temp.path().join("bin");
+        crate::exec_test_support::write_executable(
+            &bin.join("git"),
+            r#"#!/bin/sh
+if [ "$2" = "$LOOM_TEST_SLOW_CONFIG_ROOT" ] && [ "$3" = rev-parse ]; then
+    touch "$2/slow-git"
+    sleep 1.1
+    exit 1
+fi
+exec "$LOOM_TEST_REAL_CONFIG_GIT" "$@"
+"#,
+        );
+        let path =
+            crate::agent_gh::prepend_path(&bin, std::env::var_os("PATH").as_deref()).unwrap();
+        let _path = EnvGuard::set("PATH", path)
+            .and_set("LOOM_TEST_SLOW_CONFIG_ROOT", Some(workspace.as_os_str()))
+            .and_set("LOOM_TEST_REAL_CONFIG_GIT", Some(git.as_os_str()));
+        // Replacing a watched tier invalidates the cached settings. A second
+        // lookup under the lease would now spend the whole window in git.
+        admission.deadline();
+        super::super::save(&workspace.join(".loom/config.json"), &serde_json::json!({})).unwrap();
+        let _fake = super::super::docker::fake::install(Box::new(|args| {
+            if let Some(output) = maintenance_idle_read(args) {
+                return Ok(output);
+            }
+            assert!(args.contains(&"seat-reclaim"), "{args:?}");
+            Ok(a_report_that_freed_scratch())
+        }));
+        let config = seat_config();
+        let turn = maintenance_turn(
+            &workspace,
+            &config,
+            &config.primary(),
+            &dir,
+            &maintenance_state(),
+            &admission,
+        )
+        .unwrap();
+        assert!(matches!(turn, MaintenanceTurn::Ran(_)), "{turn:?}");
+        assert!(!workspace.join("slow-git").exists());
     }
 
     /// AC #17486: a due seat gets one turn whose exec carries the window as

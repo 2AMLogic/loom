@@ -4104,9 +4104,22 @@ fn a_builder_draw_admits_the_idle_seat_while_another_seat_is_busy() {
     // Alice's seat is exclusively held by another step; Bob's is idle.
     let held = lease::Lease::acquire(&env.dir).unwrap();
 
+    set_maintenance_window(root, Some(5));
+    // `roles draw` names the account it measured, and releases the temporary
+    // lease before returning (#14578).
+    let doc = role_draw::explain::explain_json(root);
+    let codex = &builder_stage_of(&doc)["roleDraw"][0]["candidates"][0];
+    assert_eq!(codex["candidate"], "codex");
+    assert_eq!(codex["admitted"], true);
+    assert_eq!(codex["account"], "bob");
+    drop(super::tests::reacquire(&bob.dir));
+    assert!(seat_reclaim_execs(&env).is_empty(), "an explanation cannot run reclaim");
+    assert!(seat_reclaim::read_maintenance(&bob.dir).unwrap().is_none());
+
     let mut draw = builder_draw(root);
     let (runtime, _, selection, seat_unavailable) = draw("builder-7".into());
     assert_eq!(runtime, "codex");
+    assert_eq!(seat_reclaim_execs(&env).len(), 1, "the dispatch takes the due turn");
     // The busy seat never won: the draw admitted the idle one.
     assert_eq!(selection.as_ref().unwrap().name, "bob");
     assert!(!seat_unavailable, "an admitted draw has no unavailable seat");
@@ -4123,14 +4136,6 @@ fn a_builder_draw_admits_the_idle_seat_while_another_seat_is_busy() {
     drop(selection);
     drop(super::tests::reacquire(&bob.dir));
 
-    // `roles draw` names the account it measured, and releases the temporary
-    // lease before returning (#14578).
-    let doc = role_draw::explain::explain_json(root);
-    let codex = &builder_stage_of(&doc)["roleDraw"][0]["candidates"][0];
-    assert_eq!(codex["candidate"], "codex");
-    assert_eq!(codex["admitted"], true);
-    assert_eq!(codex["account"], "bob");
-    drop(super::tests::reacquire(&bob.dir));
     drop(held);
     drop(super::tests::reacquire(&env.dir));
 }
@@ -5586,6 +5591,31 @@ fn a_job_in_flight_is_never_preempted_and_the_queued_job_is_admitted_after_one_t
     drop(super::tests::reacquire(&env.dir));
 }
 
+#[test]
+#[serial]
+fn a_reclaim_longer_than_its_interval_still_spares_the_following_job() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    set_maintenance_window(env.workspace.path(), Some(6));
+    let _interval = crate::env_test_support::EnvGuard::set(
+        crate::scratch_reclaim::SCRATCH_RECLAIM_MIN_INTERVAL_ENV,
+        "1",
+    );
+    let engine = env.engine.clone();
+    let _slow = docker::fake::install(Box::new(move |args| {
+        if args.contains(&"seat-reclaim") {
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+        }
+        engine.borrow_mut().handle(args)
+    }));
+    drop(admit(&env, "slow-turn").unwrap().unwrap());
+    let record = maintenance_record(&env).unwrap();
+    assert!(record.next_eligible_at_ms.unwrap() >= record.last_turn_at_ms + 2100);
+    drop(admit(&env, "following-job").unwrap().unwrap());
+    assert_eq!(seat_reclaim_execs(&env).len(), 1);
+}
+
 /// The in-container watchdog owns the deadline and destroys the reclaim
 /// process tree. When it acknowledges abandonment, the original queued
 /// admission re-proves idleness and begins its job in the same window.
@@ -6002,30 +6032,104 @@ fn settlement_and_the_next_turn_spend_one_admission_window() {
     assert!(seat_reclaim_execs(&env).is_empty());
 }
 
-/// The real CLI handler registers a process-global sink. Run it in a fresh
-/// process so another unit test's exporter cannot satisfy this assertion.
+/// A fresh process isolates the CLI's global ops sink. Hold the first OTLP
+/// response across a second admission, then verify both turns were delivered.
 #[test]
 fn standalone_job_exports_its_admission_span_over_otlp() {
     use crate::cli::accounts_session::{handle_session_command, SessionAction};
     use crate::fleet_dispatch::test_server::TestServer;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Mutex,
+    };
+    use std::time::Duration;
+
     const CHILD: &str = "LOOM_TEST_SESSION_JOB_EXPORT";
     if std::env::var_os(CHILD).is_none() {
-        let receiver = TestServer::start(|_, _| (200, json!({})));
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "tokens_pool::private_workspace::recover_tests::standalone_job_exports_its_admission_span_over_otlp", "--nocapture"])
-            .env(CHILD, receiver.url())
+            .env(CHILD, "1")
             .output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        let spans: Vec<_> = receiver
-            .requests_to("/v1/traces")
-            .into_iter()
-            .flat_map(|body| body["resourceSpans"].as_array().unwrap().clone())
-            .flat_map(|resource| resource["scopeSpans"].as_array().unwrap().clone())
-            .flat_map(|scope| scope["spans"].as_array().unwrap().clone())
-            .filter(|span| span["name"] == "loom.seat_reclaim")
-            .collect();
-        assert_eq!(spans.len(), 1);
-        let attrs = spans[0]["attributes"].as_array().unwrap();
+        return;
+    }
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    let root = env.workspace.path();
+    let first = AtomicBool::new(true);
+    let (available, checked) = mpsc::channel();
+    let (respond, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let seat = env.dir.clone();
+    let receiver = TestServer::start(move |_, _| {
+        if first.swap(false, Ordering::Relaxed) {
+            available
+                .send(lease::Lease::acquire(&seat).is_ok())
+                .unwrap();
+            wait.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap();
+        }
+        (200, json!({}))
+    });
+    let key = env._root.path().join("test-ingest.key");
+    std::fs::write(&key, "fake-test-key").unwrap();
+    set_maintenance_window(root, Some(1));
+    let path = root.join(".loom/config.json");
+    let mut settings: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    settings["observability"] = json!({"enabled": true, "exporter": "otlp", "endpoint": receiver.url(), "ingestKeyFile": key});
+    save(&path, &settings).unwrap();
+
+    let engine = env.engine.clone();
+    let _fake = docker::fake::install(Box::new(move |args| {
+        if args.contains(&"prepare") {
+            anyhow::bail!("fixture preparation refusal");
+        }
+        engine.borrow_mut().handle(args)
+    }));
+    let job = || {
+        let args = JobArgs {
+            name: "alice".into(),
+            kind: JobKind::Interactive,
+            owner: "operator".into(),
+            issue: None,
+            branch: None,
+            repository: None,
+            command: vec!["true".into()],
+        };
+        let error = handle_session_command(SessionAction::Job(args), root.into()).unwrap_err();
+        assert!(message(&error).contains("fixture preparation refusal"), "{error:#}");
+    };
+    {
+        let _interval = crate::env_test_support::EnvGuard::set(
+            crate::scratch_reclaim::SCRATCH_RECLAIM_MIN_INTERVAL_ENV,
+            "1",
+        );
+        job();
+    }
+    assert!(checked.recv_timeout(Duration::from_secs(2)).unwrap(), "collector held the seat");
+    // The sender still awaits its response. The next CLI must reach job
+    // preparation and durably enqueue its own turn.
+    job();
+    assert_eq!(seat_reclaim_execs(&env).len(), 2);
+    respond.send(()).unwrap();
+    let export_lock = root.join(".loom/logs/export-session-job-alice-ops-queue.0.lock");
+    drop(crate::fs_util::FileLock::lock_exclusive(&export_lock).unwrap());
+    job(); // inside the cooldown: retry the queue without a third reclaim
+    assert_eq!(seat_reclaim_execs(&env).len(), 2);
+    let spans: Vec<_> = receiver
+        .requests_to("/v1/traces")
+        .into_iter()
+        .flat_map(|body| body["resourceSpans"].as_array().unwrap().clone())
+        .flat_map(|resource| resource["scopeSpans"].as_array().unwrap().clone())
+        .flat_map(|scope| scope["spans"].as_array().unwrap().clone())
+        .filter(|span| span["name"] == "loom.seat_reclaim")
+        .collect();
+    assert_eq!(spans.len(), 2, "{spans:?}");
+    assert_ne!(spans[0]["spanId"], spans[1]["spanId"]);
+    for span in spans {
+        let attrs = span["attributes"].as_array().unwrap();
         for (key, expected) in [
             ("loom.seat_reclaim.trigger", "admission"),
             ("loom.seat_reclaim.outcome", "reclaimed"),
@@ -6037,37 +6141,7 @@ fn standalone_job_exports_its_admission_span_over_otlp() {
                 "{attrs:?}"
             );
         }
-        return;
     }
-    let (_runtime, _probe) = admission_env();
-    let env = admitable();
-    let root = env.workspace.path();
-    let key = env._root.path().join("test-ingest.key");
-    std::fs::write(&key, "fake-test-key").unwrap();
-    set_maintenance_window(root, Some(5));
-    let path = root.join(".loom/config.json");
-    let mut settings: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    settings["observability"] = json!({"enabled": true, "exporter": "otlp", "endpoint": std::env::var(CHILD).unwrap(), "ingestKeyFile": key});
-    save(&path, &settings).unwrap();
-    // A later preparation error must still drain the completed turn.
-    let engine = env.engine.clone();
-    let _fake = docker::fake::install(Box::new(move |args| {
-        if args.contains(&"prepare") {
-            anyhow::bail!("fixture preparation refusal");
-        }
-        engine.borrow_mut().handle(args)
-    }));
-    let args = JobArgs {
-        name: "alice".into(),
-        kind: JobKind::Interactive,
-        owner: "operator".into(),
-        issue: None,
-        branch: None,
-        repository: None,
-        command: vec!["true".into()],
-    };
-    let error = handle_session_command(SessionAction::Job(args), root.into()).unwrap_err();
-    assert!(message(&error).contains("fixture preparation refusal"), "{error:#}");
 }
 
 #[test]

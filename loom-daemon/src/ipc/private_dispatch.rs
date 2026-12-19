@@ -48,7 +48,7 @@ pub(super) async fn dispatch_sweep_nonblocking(
             Ok(window) => window,
             Err(error) => return dispatch_error_response(&kind, error.into()),
         };
-        if let Some(duration) = window.window {
+        if let Some(duration) = window.duration() {
             let frame = Response::DispatchMaintenanceWindow {
                 seconds: duration.as_secs(),
             };

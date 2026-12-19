@@ -1538,7 +1538,11 @@ impl SweepRegistry {
             None,
             None,
             &mut preparer,
-            &request.exclude_runtimes,
+            crate::runtime_preference::DispatchContext {
+                intent: crate::runtime_preference::Intent::Dispatch,
+                exclude_runtimes: &request.exclude_runtimes,
+                ..Default::default()
+            },
         );
         let logs = root.join(".loom").join("logs");
         let chosen = crate::role_runner::runtime_preflight::check(

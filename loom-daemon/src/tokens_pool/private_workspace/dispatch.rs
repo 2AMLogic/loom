@@ -708,6 +708,7 @@ impl Selection {
         {
             bail!("{refusal}");
         }
+        let window = maintenance.get_or_init(|| super::seat_reclaim::AdmissionWindow::new(root));
         let lease = lease::Lease::acquire(&dir)?;
         let state = docker::inspect(&config.container)?
             .context("private account session is unavailable (container stopped or missing)")?;
@@ -716,7 +717,6 @@ impl Selection {
         if state["State"]["Running"] != true {
             bail!("private account session is not running; workspace was not claimed");
         }
-        let window = maintenance.get_or_init(|| super::seat_reclaim::AdmissionWindow::new(root));
         if !lease.idle_for_mutation(&config, Some(&state), Some(window.deadline()))? {
             return Err(
                 AccountBusy("private account session is busy; workspace was not claimed").into()

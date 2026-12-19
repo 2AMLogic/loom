@@ -33,9 +33,10 @@ impl ContainmentPreparer for StepPreparer<'_> {
         role: &str,
         explicit: Option<&str>,
         model: Option<&str>,
+        intent: crate::runtime_preference::Intent,
         rejection: RuntimeRejection,
     ) -> Result<ResolvedRuntime, RuntimeRejection> {
-        self.seats.contain(role, explicit, model, rejection)
+        self.seats.contain(role, explicit, model, intent, rejection)
     }
 
     fn release(&mut self) {

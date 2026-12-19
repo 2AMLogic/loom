@@ -191,8 +191,11 @@ pub struct WorktreeReaperConfig {
 /// or a missing `autonomous` / `worktreeReaper` block.
 #[must_use]
 pub fn read_worktree_reaper_config(repo_root: &Path) -> WorktreeReaperConfig {
-    let effective = crate::config_resolver::resolve_effective_config(repo_root);
-    let Some(block) = crate::config_resolver::get_path(&effective, "autonomous.worktreeReaper")
+    from_effective_config(&crate::config_resolver::resolve_effective_config(repo_root))
+}
+
+pub(crate) fn from_effective_config(effective: &serde_json::Value) -> WorktreeReaperConfig {
+    let Some(block) = crate::config_resolver::get_path(effective, "autonomous.worktreeReaper")
     else {
         return WorktreeReaperConfig::default();
     };
