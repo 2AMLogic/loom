@@ -489,10 +489,17 @@ _verify_installed_tree() {
   # files it would check were already gone by the time anyone read it. Non-quiet
   # puts the '<file> -> <target>' list into the install log itself, while the
   # tree still exists. On the passing path it costs one extra summary line.
+  #
+  # Exit 6 is EXIT_DANGLING_LINKS in verify-install.sh. For other failures
+  # the status and the checker's output are the diagnostics available here.
   info "Checking intra-repo links in installed files..."
-  if ./.loom/scripts/verify-install.sh check-links; then
+  local links_status=0
+  ./.loom/scripts/verify-install.sh check-links || links_status=$?
+  if [[ "$links_status" -eq 0 ]]; then
     success "All intra-repo links resolve"
-  else
+  elif [[ "$links_status" -eq 6 ]]; then
     error "Some intra-repo links in installed files are dangling (listed above, as '<installed file> -> <unresolvable target>'). Re-run with LOOM_INSTALL_KEEP_WORKTREE=1 to keep the install worktree for inspection."
+  else
+    error "Link checker failed (exit $links_status): see the checker output above. Re-run with LOOM_INSTALL_KEEP_WORKTREE=1 to keep the install worktree for inspection."
   fi
 }
