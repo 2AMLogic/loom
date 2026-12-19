@@ -15219,7 +15219,8 @@ zero-syscall no-op, exactly like `autonomous.idleExit` above.
     "exporter": "otlp",
     "batchSize": 50,
     "flushIntervalSecs": 30,
-    "queueCapacity": 2000
+    "queueCapacity": 2000,
+    "seatVolumeSampleIntervalSecs": 900
   }
 }
 ```
@@ -15228,9 +15229,13 @@ Precedence is **env > config > default**, same convention as every other
 `autonomous.*`-style block: `LOOM_OBSERVABILITY_ENABLED` /
 `LOOM_OBSERVABILITY_ENDPOINT` / `LOOM_OBSERVABILITY_INGEST_KEY_FILE` /
 `LOOM_OBSERVABILITY_BATCH_SIZE` / `LOOM_OBSERVABILITY_FLUSH_INTERVAL_SECS` /
-`LOOM_OBSERVABILITY_QUEUE_CAPACITY` override the matching config key, which
+`LOOM_OBSERVABILITY_QUEUE_CAPACITY` / `LOOM_OBSERVABILITY_SEAT_VOLUME_SAMPLE_INTERVAL_SECS`
+override the matching config key, which
 overrides the built-in default (`false` / *(none)* / `$HOME/.loom/observability/ingest.key`
-/ `50` / `30` / `2000`). The **bearer key is never inline in config** —
+/ `50` / `30` / `2000` / `900`). `seatVolumeSampleIntervalSecs` is the cadence
+of the private workspace volume walk — whole seconds from 180 to 86,400,
+applied at the next daemon start ([observability.md](observability.md) §3c,
+#17497). The **bearer key is never inline in config** —
 `ingestKeyFile` (the OTLP sink's token file; the name predates the OTLP-only
 pipeline) names a path the daemon reads once at startup; the key contents
 never appear in a log line or error message (only the *path* does), and
