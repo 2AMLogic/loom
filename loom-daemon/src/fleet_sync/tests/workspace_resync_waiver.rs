@@ -3943,10 +3943,27 @@ if [ "$rc" = 0 ]; then cat "$r"; else cat "$r" >&2; exit "$rc"; fi"#,
     }
 
     #[test]
+    fn duplicate_ref_fields_leave_the_lookup_unresolved_in_either_order() {
+        for (first, second) in [("", "-rc1"), ("-rc1", "")] {
+            // Construct the wire body directly so both field occurrences reach the decoder.
+            let body =
+                format!(r#"[{{"ref":"refs/tags/{TAG}{first}","ref":"refs/tags/{TAG}{second}"}}]"#);
+            let f = forge(Reply::Body(body), file(UPDATER_BLOB), CANONICAL_LINK);
+            let held = eligible(&f);
+            assert!(
+                why(&held).starts_with(&format!("tag {TAG} lookup unresolved upstream: ")),
+                "{held:?}"
+            );
+            assert_eq!(f.release_reads(), [MATCHING_REFS]);
+        }
+    }
+
+    #[test]
     fn an_incomplete_or_malformed_matching_refs_listing_is_unresolved() {
         for reply in [
             Reply::Body(json!({"ref": format!("refs/tags/{TAG}")}).to_string()),
             Reply::Body(json!([{"ref": format!("refs/tags/{TAG}")}, {}]).to_string()),
+            Reply::Body(json!([[format!("refs/tags/{TAG}")]]).to_string()),
             Reply::Body(json!([{"ref": "refs/tags/unrelated"}]).to_string()),
             Reply::Body("<html>upstream connect error</html>".into()),
         ] {
@@ -3977,7 +3994,7 @@ if [ "$rc" = 0 ]; then cat "$r"; else cat "$r" >&2; exit "$rc"; fi"#,
 
     #[test]
     fn json_error_at_column_404_leaves_the_lookup_unresolved() {
-        let truncated = format!("{{{}", " ".repeat(403));
+        let truncated = format!("[{{{}", " ".repeat(402));
         let f = forge(Reply::Body(truncated), file(UPDATER_BLOB), CANONICAL_LINK);
         assert_eq!(
             why(&eligible(&f)),

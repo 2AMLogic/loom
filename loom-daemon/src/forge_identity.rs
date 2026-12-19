@@ -862,6 +862,40 @@ pub fn reader_dir(workspace_root: &Path, owner: &str, reader: &Identity) -> Path
     forge_read_pool::gh_config_dir_for_owner_app(workspace_root, owner, &reader.app_id)
 }
 
+/// Find the fresh profile for this reader App and GitHub owner. Publication
+/// preserves the configured owner's spelling, including profiles on older hosts.
+pub(crate) fn fresh_reader_dir(
+    workspace_root: &Path,
+    owner: &str,
+    app_id: &str,
+    now: SystemTime,
+) -> Option<PathBuf> {
+    let owner_dir =
+        crate::credential_preflight::github_app_gh_config_dir_for_owner(workspace_root, owner);
+    let exact = owner_dir.join(app_id);
+    if dir_is_fresh(&exact, now) {
+        return Some(exact);
+    }
+    // Look only among real sibling owner directories, for the same App.
+    // A stale profile under one spelling must not hide a fresh one under another.
+    std::fs::read_dir(owner_dir.parent()?)
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .eq_ignore_ascii_case(std::ffi::OsStr::new(owner))
+                && entry.file_type().is_ok_and(|ty| ty.is_dir())
+        })
+        .map(|entry| entry.path().join(app_id))
+        .filter(|dir| {
+            dir != &exact
+                && dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+                && dir_is_fresh(dir, now)
+        })
+        .min()
+}
+
 /// Whether `dir` holds a reader token usable at `now`.
 #[must_use]
 pub fn dir_is_fresh(dir: &Path, now: SystemTime) -> bool {
@@ -1318,7 +1352,7 @@ pub(crate) fn provision_bootstrap_reader_at(
     if eligible.is_empty()
         || eligible
             .iter()
-            .any(|r| dir_is_fresh(&reader_dir(workspace_root, owner, r), now))
+            .any(|r| fresh_reader_dir(workspace_root, owner, &r.app_id, now).is_some())
     {
         return Ok(());
     }

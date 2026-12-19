@@ -291,9 +291,8 @@ pub fn probe_one(app_id: &str, owner: &str) -> bool {
 }
 
 /// [`probe_one`] against an explicit workspace, `gh` and clock (tests).
-/// `owner` is used as given for the directory (the refresh loop publishes
-/// it under the spelling it was configured with) and lowercased for the
-/// bucket key.
+/// Uses the same published reader profile as routing and lowercases the owner
+/// in the bucket key.
 pub fn probe_one_with(
     workspace_root: &Path,
     app_id: &str,
@@ -304,10 +303,10 @@ pub fn probe_one_with(
     if app_id.is_empty() || !super::valid_owner(owner) {
         return false;
     }
-    let dir = crate::forge_read_pool::gh_config_dir_for_owner_app(workspace_root, owner, app_id);
-    if !crate::forge_identity::dir_is_fresh(&dir, now) {
+    let Some(dir) = crate::forge_identity::fresh_reader_dir(workspace_root, owner, app_id, now)
+    else {
         return false;
-    }
+    };
     if !claim_probe_slot(app_id, owner, now) {
         return false;
     }

@@ -23,6 +23,15 @@ const SYMLINK_MODE: &str = "120000";
 
 const ACCEPT_RAW: &str = "Accept: application/vnd.github.raw";
 
+#[derive(serde::Deserialize)]
+struct MatchingRef {
+    #[serde(rename = "ref")]
+    name: String,
+    // The API returns objects. Ignore their other fields and reject positional arrays.
+    #[serde(flatten)]
+    _metadata: serde::de::IgnoredAny,
+}
+
 /// One upstream tree at a tag: path -> (`mode`, blob SHA).
 type Tree = Result<HashMap<String, (String, String)>, String>;
 
@@ -147,7 +156,11 @@ impl Gh<'_> {
         }
     }
 
-    fn optional_json(&self, op: &'static str, path: &str) -> Result<Option<Value>, String> {
+    fn optional_json<T: serde::de::DeserializeOwned>(
+        &self,
+        op: &'static str,
+        path: &str,
+    ) -> Result<Option<T>, String> {
         self.optional_get(op, path, "Accept: application/vnd.github+json")?
             .map(|body| serde_json::from_str(&body))
             .transpose()
@@ -237,22 +250,18 @@ impl Source for Gh<'_> {
     /// the upstream git API. Both annotated and lightweight tags have a ref.
     fn tag_exists(&self, kind: Kind, tag: &str) -> Result<bool, String> {
         let path = format!("repos/{}/git/matching-refs/tags/{tag}", kind.upstream());
-        let listing = self
+        let refs: Vec<MatchingRef> = self
             .optional_json("resync_waiver.tag", &path)?
             .ok_or("matching refs listing returned HTTP 404")?;
-        let refs = listing
-            .as_array()
-            .ok_or("expected an array of matching refs")?;
         let exact = format!("refs/tags/{tag}");
         let mut found = false;
-        for entry in refs {
-            let name = entry["ref"]
-                .as_str()
-                .filter(|name| name.starts_with(&exact))
-                .ok_or_else(|| format!("invalid ref in matching refs for {exact}"))?;
+        for MatchingRef { name, .. } in refs {
+            if !name.starts_with(&exact) {
+                return Err(format!("invalid ref in matching refs for {exact}"));
+            }
             // Use Git's full ref syntax. The exact prefix check above
             // ensures the argument is a fully qualified refs/tags/ name.
-            let checked = crate::git_utils::git_run(self.root, &["check-ref-format", name])
+            let checked = crate::git_utils::git_run(self.root, &["check-ref-format", &name])
                 .map_err(|e| format!("cannot validate matching ref for {exact}: {e}"))?;
             if !checked.status.success() {
                 return Err(format!("invalid ref in matching refs for {exact}"));
@@ -372,7 +381,7 @@ impl Source for Gh<'_> {
     }
 
     fn repo_blob(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
-        let v = self.optional_json(
+        let v: Option<Value> = self.optional_json(
             "resync_waiver.repo_blob",
             &format!("repos/{}/contents/{}?ref={sha}", self.nwo, encode_path(path)),
         )?;
