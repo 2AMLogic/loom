@@ -428,14 +428,29 @@ HOOK
         git -C /workspace/repo config core.fsmonitor /workspace/maintenance-fsmonitor
     "#,
     );
+    let stale = f.exec(
+        account,
+        &format!(
+            r#"
+        expiry=$(awk '{{printf "%.0f", $1 * 1000 + 30000}}' /proc/uptime)
+        exec loom-daemon private-workspace seat-reclaim --account {account} --max-age-secs 0 \
+            --grace-secs 0 --deadline-boot-ms "$expiry" --admission-target repo \
+            --deadline-boot-id 00000000-0000-0000-0000-000000000000
+    "#
+        ),
+    );
+    assert_eq!(serde_json::from_str::<Value>(&stale).unwrap()["abandoned"], true);
+    f.exec(account, "test ! -e /workspace/maintenance-optional-locks");
     let started = std::time::Instant::now();
     let report = f.exec(
         account,
         &format!(
             r#"
         expiry=$(awk '{{printf "%.0f", $1 * 1000 + 2000}}' /proc/uptime)
+        boot_id=$(cat /proc/sys/kernel/random/boot_id)
         exec loom-daemon private-workspace seat-reclaim --account {account} --max-age-secs 0 \
-            --grace-secs 0 --deadline-boot-ms "$expiry" --admission-target repo
+            --grace-secs 0 --deadline-boot-ms "$expiry" --admission-target repo \
+            --deadline-boot-id "$boot_id"
     "#
         ),
     );

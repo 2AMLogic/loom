@@ -130,14 +130,18 @@ pub(super) fn inspect(name: &str) -> Result<Option<Value>> {
 }
 
 pub(super) fn inspect_id(id: &str) -> Result<Option<Value>> {
+    inspect_id_before(id, None)
+}
+
+fn inspect_id_before(id: &str, deadline: Option<Instant>) -> Result<Option<Value>> {
     if id.len() != 64 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
         bail!("lease has an invalid container identity; preserve it for operator recovery");
     }
-    let ids = command(&["container", "ls", "-aq", "--no-trunc"])?;
+    let ids = command_before(&["container", "ls", "-aq", "--no-trunc"], deadline)?;
     if !ids.lines().any(|candidate| candidate == id) {
         return Ok(None);
     }
-    let value: Value = serde_json::from_str(&command(&["inspect", id])?)?;
+    let value: Value = serde_json::from_str(&command_before(&["inspect", id], deadline)?)?;
     Ok(Some(value[0].clone()))
 }
 
@@ -525,9 +529,10 @@ fn exec_inspect_body(id: &str, deadline: Option<Instant>) -> Result<String> {
     if deadline.is_none() {
         return probe(id);
     }
-    // The raw engine probe can block in endpoint resolution or socket I/O.
-    // Bound the admission's wait even in those cases. The worker can only
-    // read state, and keeps its permit until it exits (no growing queue).
+    // The Unix and TCP sockets both have their own read and write timeouts
+    // in engine_api_get. Endpoint resolution and those I/O budgets can still
+    // outlast an admission's deadline. Bound the caller's wait and retain
+    // the permit until the read-only worker exits, so probes cannot pile up.
     static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
     let permit = PROBES.try_acquire().context("exec inspect workers busy")?;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -1411,26 +1416,27 @@ fn require_reclaim_idle(id: &str, deadline: Instant) -> Result<()> {
 const MAINTENANCE_BUSY: &str =
     "private account session idle state is unproven after maintenance; workspace was not claimed";
 
-fn container_boot_millis(id: &str, deadline: Instant) -> Result<u64> {
-    let args = [
+fn container_boot_clock(id: &str, deadline: Instant, with_boot_id: bool) -> Result<String> {
+    let mut args = vec![
         "exec",
         id,
         "loom-daemon",
         "private-workspace",
         "seat-reclaim-clock",
     ];
-    command_before(&args, Some(deadline))?
-        .trim()
-        .parse()
-        .context("invalid container boot clock")
+    if with_boot_id {
+        args.push("--with-boot-id");
+    }
+    command_before(&args, Some(deadline))
 }
 
-fn prove_launch_expired(id: &str, cutoff: u64, deadline: Instant) -> Result<()> {
-    anyhow::ensure!(
-        container_boot_millis(id, deadline)? >= cutoff,
-        "maintenance launch authorization is still live"
-    );
-    require_reclaim_idle(id, deadline)
+fn container_boot_sample(id: &str, deadline: Instant) -> Result<(uuid::Uuid, u64)> {
+    let clock: super::seat_reclaim::MaintenanceClock =
+        serde_json::from_str(&container_boot_clock(id, deadline, true)?)
+            .context("invalid container boot clock")?;
+    let boot_id =
+        uuid::Uuid::parse_str(&clock.boot_id).context("invalid container boot identity")?;
+    Ok((boot_id, clock.boot_ms))
 }
 
 const MAINTENANCE_LAUNCH: &str = "seat-maintenance-launch.json";
@@ -1438,7 +1444,32 @@ const MAINTENANCE_LAUNCH: &str = "seat-maintenance-launch.json";
 #[derive(serde::Deserialize, serde::Serialize)]
 struct MaintenanceLaunch {
     container_id: String,
+    // Earlier launch records carry only the boot-relative deadline.
+    boot_id: Option<String>,
     expires_boot_ms: u64,
+}
+
+impl MaintenanceLaunch {
+    fn prove_settled(&self, deadline: Instant) -> Result<()> {
+        let id = &self.container_id;
+        let expired = match &self.boot_id {
+            Some(boot_id) => {
+                let recorded = uuid::Uuid::parse_str(boot_id)
+                    .context("invalid maintenance launch boot identity")?;
+                let (current, boot_ms) = container_boot_sample(id, deadline)?;
+                current != recorded || boot_ms >= self.expires_boot_ms
+            }
+            None => {
+                let boot_ms: u64 = container_boot_clock(id, deadline, false)?
+                    .trim()
+                    .parse()
+                    .context("invalid container boot clock")?;
+                boot_ms >= self.expires_boot_ms
+            }
+        };
+        anyhow::ensure!(expired, "maintenance launch authorization is still live");
+        require_reclaim_idle(id, deadline)
+    }
 }
 
 fn clear_maintenance_launch(path: &Path) {
@@ -1451,6 +1482,7 @@ fn clear_maintenance_launch(path: &Path) {
 /// Keep its launch authorization on disk across connection and host failures.
 pub(super) fn settle_previous_maintenance(dir: &Path, state: &Value) -> Result<()> {
     let path = dir.join(MAINTENANCE_LAUNCH);
+    let deadline = Instant::now() + Duration::from_secs(1);
     let settle = || -> Result<()> {
         match path.symlink_metadata() {
             Ok(meta) => anyhow::ensure!(meta.is_file(), "invalid maintenance launch record"),
@@ -1459,16 +1491,25 @@ pub(super) fn settle_previous_maintenance(dir: &Path, state: &Value) -> Result<(
         }
         let pending: MaintenanceLaunch = serde_json::from_slice(&std::fs::read(&path)?)?;
         let id = pending.container_id.as_str();
-        let deadline = Instant::now() + Duration::from_secs(1);
         if state["Id"] == id {
-            prove_launch_expired(id, pending.expires_boot_ms, deadline)?;
+            pending.prove_settled(deadline)?;
         } else {
-            anyhow::ensure!(inspect_id(id)?.is_none(), "prior maintenance container still exists");
+            anyhow::ensure!(
+                inspect_id_before(id, Some(deadline))?.is_none(),
+                "prior maintenance container still exists"
+            );
         }
         clear_maintenance_launch(&path);
         Ok(())
     };
-    settle().context(AccountBusy(MAINTENANCE_BUSY))
+    settle().map_err(|error| {
+        let reason = if error.is::<docker_cli::DockerTimedOut>() || Instant::now() >= deadline {
+            "Docker timed out settling seat-maintenance-launch.json. Retry when the engine is responsive."
+        } else {
+            "private account session has an unsettled seat-maintenance-launch.json. Workspace claim deferred."
+        };
+        error.context(AccountBusy(reason))
+    })
 }
 
 #[cfg(test)]
@@ -1477,6 +1518,9 @@ pub(super) fn fake_boot_millis() -> u64 {
     static BOOT: OnceLock<Instant> = OnceLock::new();
     1_000_000 + BOOT.get_or_init(Instant::now).elapsed().as_millis() as u64 / 10 * 10
 }
+
+#[cfg(test)]
+pub(super) const TEST_BOOT_ID: &str = "00000000-0000-0000-0000-000000000001";
 
 /// Drive the verb against the inspected container ID. Older versions can
 /// still take a walk; admission sends one bounded request with no retry.
@@ -1529,24 +1573,34 @@ pub(super) fn seat_reclaim(
     };
     if let Some((target, dir)) = drive.admission {
         let worker_deadline = exec_deadline - reserve / 2;
-        let boot = container_boot_millis(id, worker_deadline)?;
+        let (boot_id, boot_ms) = container_boot_sample(id, worker_deadline)?;
         let runtime = time_left(worker_deadline, EXEC_TIMEOUT, "exec")?;
-        let cutoff = boot.saturating_add(runtime.as_millis() as u64) / 10 * 10;
+        let cutoff = boot_ms.saturating_add(runtime.as_millis() as u64) / 10 * 10;
         let expiry = cutoff.to_string();
+        let boot_id = boot_id.to_string();
         let path = Path::new(&target.path)
             .strip_prefix(ROOT)?
             .to_str()
             .context("invalid seat target path")?;
         let pending = dir.join(MAINTENANCE_LAUNCH);
-        super::save(
-            &pending,
-            &MaintenanceLaunch {
-                container_id: id.to_owned(),
-                expires_boot_ms: cutoff,
-            },
-        )
-        .context("could not persist the bounded maintenance launch")?;
-        let output = exec(&windows, &["--deadline-boot-ms", &expiry, "--admission-target", path]);
+        let launch = MaintenanceLaunch {
+            container_id: id.to_owned(),
+            boot_id: Some(boot_id.clone()),
+            expires_boot_ms: cutoff,
+        };
+        super::save(&pending, &launch)
+            .context("could not persist the bounded maintenance launch")?;
+        let output = exec(
+            &windows,
+            &[
+                "--deadline-boot-ms",
+                &expiry,
+                "--deadline-boot-id",
+                &boot_id,
+                "--admission-target",
+                path,
+            ],
+        );
         let failure = match output {
             Ok(Some(output)) => match seat_reclaim_report(&output) {
                 Ok(outcome) => {
@@ -1566,10 +1620,10 @@ pub(super) fn seat_reclaim(
             Err(error) => error,
         };
         // An idle snapshot alone allows a created exec whose start is still
-        // in flight. Confirm expiry on the same container clock first. The
-        // final process check then covers anything that started before expiry.
+        // in flight. Confirm expiry on the launch's boot, or that it cannot
+        // start on this boot. Then check for any process that already started.
         std::thread::sleep(worker_deadline.saturating_duration_since(Instant::now()));
-        if let Err(proof) = prove_launch_expired(id, cutoff, drive.deadline) {
+        if let Err(proof) = launch.prove_settled(drive.deadline) {
             log::debug!("seat reclaim launch settlement failed: {proof:#}");
             return Err(failure.context(AccountBusy(MAINTENANCE_BUSY)));
         }

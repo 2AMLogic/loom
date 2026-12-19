@@ -325,6 +325,12 @@ impl Engine {
                 assert_eq!(self.find(id).context("no such container")?["Id"], *id);
                 Ok(docker::fake_boot_millis().to_string())
             }
+            ["exec", id, "loom-daemon", "private-workspace", "seat-reclaim-clock", "--with-boot-id"] =>
+            {
+                assert_eq!(self.find(id).context("no such container")?["Id"], *id);
+                Ok(json!({"boot_id": docker::TEST_BOOT_ID, "boot_ms": docker::fake_boot_millis()})
+                    .to_string())
+            }
             ["exec", rest @ ..] if rest.contains(&"seat-reclaim") => {
                 let id = rest[rest.iter().position(|arg| *arg == "loom-daemon").unwrap() - 1];
                 assert_eq!(self.find(id).context("no such container")?["Id"], id);
@@ -5788,7 +5794,7 @@ fn a_stalled_clock_probe_spends_only_the_remaining_window_and_admits_the_job() {
     set_maintenance_window(env.workspace.path(), Some(1));
     let engine = env.engine.clone();
     let _fake = docker::fake::install_timed(Box::new(move |args, timeout| {
-        if args.ends_with(&["private-workspace", "seat-reclaim-clock"]) {
+        if args.ends_with(&["seat-reclaim-clock", "--with-boot-id"]) {
             assert!(timeout < Duration::from_secs(1));
             std::thread::sleep(timeout);
             return Err(docker_cli::DockerTimedOut {
@@ -5827,14 +5833,14 @@ fn a_never_started_exec_must_expire_before_admission_or_retry() {
     let clock_frozen = Rc::new(std::cell::Cell::new(true));
     let freeze = clock_frozen.clone();
     let _fake = docker::fake::install_timed(Box::new(move |args, _| {
-        if args.ends_with(&["private-workspace", "seat-reclaim-clock"]) {
+        if args.ends_with(&["seat-reclaim-clock", "--with-boot-id"]) {
             return Ok((
                 true,
-                if freeze.get() {
-                    "1000000".into()
-                } else {
-                    "1005000".into()
-                },
+                json!({
+                    "boot_id": docker::TEST_BOOT_ID,
+                    "boot_ms": if freeze.get() { 1_000_000 } else { 1_005_000 },
+                })
+                .to_string(),
             ));
         }
         if args.contains(&"seat-reclaim") {
@@ -5842,6 +5848,11 @@ fn a_never_started_exec_must_expire_before_admission_or_retry() {
                 .windows(2)
                 .find(|pair| pair[0] == "--deadline-boot-ms")
                 .unwrap()[1];
+            let boot_id = args
+                .windows(2)
+                .find(|pair| pair[0] == "--deadline-boot-id")
+                .unwrap()[1];
+            assert_eq!(boot_id, docker::TEST_BOOT_ID);
             worker_cutoff.set(expiry.parse().unwrap());
             let exec_id = "c".repeat(64);
             let mut engine = engine.borrow_mut();
@@ -5871,6 +5882,9 @@ fn a_never_started_exec_must_expire_before_admission_or_retry() {
     assert!(started.elapsed() < Duration::from_millis(1250));
     assert!(cutoff.get() > 1_000_000);
     assert!(exec_of(&env, "prepare").is_none());
+    let launch = env.dir.join("seat-maintenance-launch.json");
+    let record: Value = serde_json::from_slice(&std::fs::read(&launch).unwrap()).unwrap();
+    assert_eq!(record["boot_id"], docker::TEST_BOOT_ID);
     // Even a new admission with maintenance disabled must settle the earlier launch.
     set_maintenance_window(env.workspace.path(), None);
     assert!(admit(&env, "retry").err().unwrap().is::<AccountBusy>());
@@ -5880,7 +5894,110 @@ fn a_never_started_exec_must_expire_before_admission_or_retry() {
     assert!(exec_of(&env, "prepare").is_some());
     assert!(exec_of(&env, "--version").is_none());
     assert_eq!(seat_reclaim_execs(&env).len(), 1);
+    assert!(!launch.exists());
     drop(selection);
+}
+
+#[test]
+#[serial]
+fn a_reboot_settles_the_prior_launch_for_the_same_container_id() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    let launch = env.dir.join("seat-maintenance-launch.json");
+    save(
+        &launch,
+        &json!({
+            "container_id": CONTAINER_ID,
+            "boot_id": docker::TEST_BOOT_ID,
+            "expires_boot_ms": 86_400_000,
+        }),
+    )
+    .unwrap();
+    let rebooted = Rc::new(std::cell::Cell::new(false));
+    let reboot = rebooted.clone();
+    let engine = env.engine.clone();
+    let _fake = docker::fake::install(Box::new(move |args| {
+        if args.ends_with(&["seat-reclaim-clock", "--with-boot-id"]) {
+            let (boot_id, boot_ms) = if reboot.get() {
+                ("00000000-0000-0000-0000-000000000002", 3_000)
+            } else {
+                (docker::TEST_BOOT_ID, 86_399_990)
+            };
+            return Ok(json!({"boot_id": boot_id, "boot_ms": boot_ms}).to_string());
+        }
+        engine.borrow_mut().handle(args)
+    }));
+
+    let error = admit(&env, "queued-job").err().unwrap();
+    assert!(error.is::<AccountBusy>(), "{error:#}");
+    assert!(launch.exists());
+    assert!(exec_of(&env, "prepare").is_none());
+
+    // The reboot resets uptime and restarts the existing Docker container.
+    rebooted.set(true);
+    env.with(|engine| {
+        engine
+            .processes
+            .get_mut(&env.config.container)
+            .unwrap()
+            .push("another seat process".into());
+    });
+    let error = admit(&env, "queued-job").err().unwrap();
+    assert!(error.is::<AccountBusy>(), "{error:#}");
+    assert!(launch.exists(), "the restarted seat must still prove it is idle");
+    assert!(exec_of(&env, "prepare").is_none());
+
+    env.with(|engine| {
+        engine
+            .processes
+            .insert(env.config.container.clone(), idle_processes());
+    });
+    let selection = admit(&env, "queued-job").unwrap().unwrap();
+    assert!(selection.lease().is_some());
+    assert!(!launch.exists());
+    assert!(exec_of(&env, "prepare").is_some());
+    assert!(seat_reclaim_execs(&env).is_empty());
+}
+
+#[test]
+#[serial]
+fn an_unsettled_legacy_launch_reports_a_clock_probe_timeout() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    let launch = env.dir.join("seat-maintenance-launch.json");
+    save(&launch, &json!({"container_id": CONTAINER_ID, "expires_boot_ms": 86_400_000})).unwrap();
+    let stalled = Rc::new(std::cell::Cell::new(true));
+    let stall = stalled.clone();
+    let engine = env.engine.clone();
+    let _fake = docker::fake::install(Box::new(move |args| {
+        if args.ends_with(&["private-workspace", "seat-reclaim-clock"]) {
+            if stall.get() {
+                return Err(docker_cli::DockerTimedOut {
+                    subcommand: "exec".into(),
+                    secs: 1,
+                }
+                .into());
+            }
+            return Ok("86400010".into());
+        }
+        engine.borrow_mut().handle(args)
+    }));
+
+    let error = admit(&env, "queued-job").err().unwrap();
+    assert!(error.is::<AccountBusy>(), "{error:#}");
+    assert!(error.to_string().contains("Docker timed out settling"), "{error:#}");
+    assert!(launch.exists());
+    assert!(exec_of(&env, "prepare").is_none());
+
+    stalled.set(false);
+    assert!(admit(&env, "queued-job")
+        .unwrap()
+        .unwrap()
+        .lease()
+        .is_some());
+    assert!(!launch.exists());
 }
 
 #[test]

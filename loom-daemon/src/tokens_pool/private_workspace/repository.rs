@@ -60,7 +60,11 @@ pub enum WorkerCommand {
     /// volume. Host-driven, under the seat lease, while the seat is idle.
     SeatReclaim(super::seat_reclaim::SeatReclaimArgs),
     /// Read the boot clock for a bounded seat maintenance launch.
-    SeatReclaimClock,
+    SeatReclaimClock {
+        /// Include the Linux boot identity so the expiry stays bound to this boot.
+        #[arg(long)]
+        with_boot_id: bool,
+    },
     /// Git credential-helper protocol; output goes only to Git's private pipe.
     Credential {
         operation: String,
@@ -236,7 +240,18 @@ impl WorkerCommand {
                     }
                 }
             }
-            Self::SeatReclaimClock => println!("{}", maintenance_boot_ms()?),
+            Self::SeatReclaimClock { with_boot_id: true } => {
+                let clock = seat_reclaim::MaintenanceClock {
+                    boot_id: maintenance_boot_id()?.to_string(),
+                    boot_ms: maintenance_boot_ms()?,
+                };
+                println!("{}", serde_json::to_string(&clock)?);
+            }
+            Self::SeatReclaimClock {
+                with_boot_id: false,
+            } => {
+                println!("{}", maintenance_boot_ms()?)
+            }
             Self::SeatReclaim(args) => {
                 if let Some(deadline) = args.deadline_boot_ms {
                     return bounded_seat_reclaim(&args, deadline);
@@ -267,6 +282,11 @@ fn maintenance_boot_ms() -> Result<u64> {
     seat_reclaim::boot_millis(&uptime).context("invalid container boot clock")
 }
 
+fn maintenance_boot_id() -> Result<uuid::Uuid> {
+    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    uuid::Uuid::parse_str(boot_id.trim()).context("invalid container boot identity")
+}
+
 /// Run the same reclaim verb in a subprocess owned by an in-container
 /// subreaper. A lost Docker client cannot cancel the watchdog, and an exec
 /// that arrives after the absolute deadline cannot start reclaim at all.
@@ -276,11 +296,19 @@ fn bounded_seat_reclaim(args: &seat_reclaim::SeatReclaimArgs, deadline_ms: u64) 
     use std::time::{Duration, Instant};
 
     let started = Instant::now();
-    let now = maintenance_boot_ms()?;
-    // `/proc/uptime` rounds down to centiseconds. End early by one tick so
-    // the rounded clock cannot extend a launch authorization.
-    let left = Duration::from_millis(deadline_ms.saturating_sub(now.saturating_add(10)))
-        .min(super::docker::EXEC_TIMEOUT);
+    let same_boot = match args.deadline_boot_id {
+        Some(expected) => expected == maintenance_boot_id()?,
+        None => true, // Compatibility with a host that sends only the expiry.
+    };
+    let left = if same_boot {
+        // `/proc/uptime` rounds down to centiseconds. End early by one tick
+        // so the rounded clock cannot extend a launch authorization.
+        let now = maintenance_boot_ms()?;
+        Duration::from_millis(deadline_ms.saturating_sub(now.saturating_add(10)))
+            .min(super::docker::EXEC_TIMEOUT)
+    } else {
+        Duration::ZERO
+    };
     if left.is_zero() {
         println!("{}", json!({"protocol": PROTOCOL, "abandoned": true}));
         return Ok(());

@@ -208,10 +208,19 @@ pub struct SeatReclaimArgs {
     /// Expiry on the container's boot clock, measured via `/proc/uptime`.
     #[arg(long, requires = "admission_target")]
     pub deadline_boot_ms: Option<u64>,
+    /// Linux boot that owns the expiry. A request for another boot is expired.
+    #[arg(long, requires = "deadline_boot_ms")]
+    pub deadline_boot_id: Option<uuid::Uuid>,
     /// Relative path of the queued job's clone, kept materialized throughout
     /// its admission. The watchdog passes it on to the actual reclaim verb.
     #[arg(long)]
     pub admission_target: Option<PathBuf>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(super) struct MaintenanceClock {
+    pub boot_id: String,
+    pub boot_ms: u64,
 }
 
 /// Linux `/proc/uptime` starts with seconds and two decimal places.
@@ -2407,6 +2416,7 @@ mod tests {
             clone_remove_after_secs: DEFAULT_CLONE_REMOVE_AFTER_SECS,
             grace_secs,
             deadline_boot_ms: None,
+            deadline_boot_id: None,
             admission_target: None,
         }
     }
@@ -2437,6 +2447,7 @@ mod tests {
             clone_remove_after_secs,
             grace_secs,
             deadline_boot_ms: None,
+            deadline_boot_id: None,
             admission_target: None,
         }
     }
@@ -3563,9 +3574,13 @@ mod tests {
 
     fn maintenance_idle_read(args: &[&str]) -> Option<String> {
         match args.first().copied() {
-            Some("exec") if args.ends_with(&["private-workspace", "seat-reclaim-clock"]) => {
-                Some(super::super::docker::fake_boot_millis().to_string())
-            }
+            Some("exec") if args.ends_with(&["seat-reclaim-clock", "--with-boot-id"]) => Some(
+                serde_json::json!({
+                    "boot_id": super::super::docker::TEST_BOOT_ID,
+                    "boot_ms": super::super::docker::fake_boot_millis(),
+                })
+                .to_string(),
+            ),
             Some("inspect") => Some(serde_json::json!([maintenance_state()]).to_string()),
             Some("top") => Some(
                 "PID COMMAND\n1 /usr/bin/tini -- /bin/sleep infinity\n2 /bin/sleep infinity\n"
