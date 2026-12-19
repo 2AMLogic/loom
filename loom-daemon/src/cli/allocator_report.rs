@@ -19,6 +19,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
@@ -78,8 +79,7 @@ pub(crate) struct AllocatorReportArgs {
     #[arg(long, default_value_t = 3600)]
     bucket_secs: u64,
 
-    /// Span in seconds the capture must cover for a verdict; a shorter window
-    /// is inconclusive.
+    /// Seconds the samples in consecutive counting buckets must cover for a verdict.
     #[arg(long, default_value_t = 21600)]
     min_duration_secs: u64,
 
@@ -104,7 +104,7 @@ struct Sample {
 /// The `# key=value` lines and the closing `# done` / `# process_changed` line.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Meta {
-    pid: Option<u32>,
+    pid: Option<NonZeroU32>,
     start_time_ticks: Option<u64>,
     interval_secs: Option<u64>,
     daemon_started: Option<String>,
@@ -167,6 +167,8 @@ struct Series {
 struct Bucket {
     index: u64,
     samples: usize,
+    first_epoch: i64,
+    last_epoch: i64,
     /// Share of the bucket's expected samples that is present, at most 1.
     coverage: f64,
     /// Whether the bucket reaches [`MIN_BUCKET_COVERAGE`].
@@ -192,9 +194,15 @@ enum Verdict {
     Inconclusive(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ComparisonWindow {
+    span_secs: u64,
+    net_rss_mib: f64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct Report {
-    pid: Option<u32>,
+    pid: Option<NonZeroU32>,
     daemon_started: Option<DateTime<Utc>>,
     start_source: StartSource,
     first_epoch: Option<i64>,
@@ -204,9 +212,7 @@ struct Report {
     interval_secs: Option<u64>,
     gaps: usize,
     longest_gap_secs: u64,
-    /// First to last post-warm-up sample, plus one interval.
-    post_span_secs: u64,
-    /// Gaps longer than [`GAP_INTERVALS`] intervals among post-warm-up samples.
+    /// Long gaps and backwards clock steps among post-warm-up samples.
     post_gaps: usize,
     post_longest_gap_secs: u64,
     skipped_rows: usize,
@@ -223,10 +229,7 @@ struct Report {
     /// Samples carrying all four jemalloc columns.
     jemalloc_paired_samples: usize,
     buckets: Vec<Bucket>,
-    /// Buckets in the longest run of consecutive counting buckets.
-    window_buckets: usize,
-    /// Last minus first bucket's RSS median in MiB, over that run.
-    net_rss_mib: Option<f64>,
+    comparison: Result<ComparisonWindow, &'static str>,
     tolerance_mib: f64,
     /// Least-squares slope of post-warm-up RSS against daemon age.
     slope_mib_per_hour: Option<f64>,
@@ -240,7 +243,7 @@ impl AllocatorReportArgs {
         let text = read_tsv(&self.tsv)?;
         let capture = parse_tsv(&text)
             .with_context(|| format!("{} is not an allocator-probe TSV", self.tsv.display()))?;
-        if capture.samples.is_empty() {
+        if capture.samples.is_empty() && capture.meta.process_changed.is_none() {
             bail!("{} holds no sample rows", self.tsv.display());
         }
         let flag = match self.daemon_started.as_deref() {
@@ -252,7 +255,7 @@ impl AllocatorReportArgs {
         };
         let host = match (capture.meta.pid, capture.meta.start_time_ticks) {
             (Some(pid), Some(ticks)) => {
-                if procfs::start_time_ticks(pid).ok() == Some(ticks) {
+                if procfs::start_time_ticks(pid.get()).ok() == Some(ticks) {
                     procfs::boot_time_epoch_secs()
                 } else {
                     None
@@ -309,7 +312,7 @@ impl Meta {
     ) {
         match (value.trim().parse::<T>().ok(), slot.as_ref()) {
             (None, _) => {
-                conflict.get_or_insert_with(|| format!("`# {key}={value}` is not a valid number"));
+                conflict.get_or_insert_with(|| format!("`# {key}={value}` is not a valid {key}"));
             }
             (Some(new), Some(old)) if new != *old => {
                 conflict.get_or_insert_with(|| {
@@ -488,8 +491,9 @@ fn gaps(samples: &[Sample], interval_secs: Option<u64>) -> (usize, u64) {
     let mut gaps = 0;
     let mut longest = 0;
     for pair in samples.windows(2) {
-        let delta = (pair[1].epoch - pair[0].epoch).max(0) as u64;
-        if delta > GAP_INTERVALS * interval {
+        // Grouping by daemon age would otherwise hide a backwards clock step.
+        let delta = pair[1].epoch.abs_diff(pair[0].epoch);
+        if pair[1].epoch < pair[0].epoch || delta > GAP_INTERVALS.saturating_mul(interval) {
             gaps += 1;
             longest = longest.max(delta);
         }
@@ -534,9 +538,7 @@ fn buckets(
     interval_secs: Option<u64>,
     opts: &Options,
 ) -> Vec<Bucket> {
-    // A cadence longer than the bucket is refused by `decide`; the clamp only
-    // keeps the division defined.
-    let expected = interval_secs.map_or(1, |i| (opts.bucket_secs / i.max(1)).max(1));
+    let expected = interval_secs.map(|i| opts.bucket_secs as f64 / i as f64);
     let mut by_index: BTreeMap<u64, Vec<&Sample>> = BTreeMap::new();
     for &sample in post {
         let index = (sample.epoch - origin).max(0) as u64 / opts.bucket_secs;
@@ -545,11 +547,13 @@ fn buckets(
     by_index
         .into_iter()
         .map(|(index, group)| {
-            let coverage = (group.len() as f64 / expected as f64).min(1.0);
+            let coverage = expected.map_or(0.0, |n| (group.len() as f64 / n).min(1.0));
             let rss = pick(&group, |s| Some(s.rss));
             Bucket {
                 index,
                 samples: group.len(),
+                first_epoch: group[0].epoch,
+                last_epoch: group[group.len() - 1].epoch,
                 coverage,
                 counting: coverage >= MIN_BUCKET_COVERAGE,
                 rss_median: median(&rss),
@@ -572,22 +576,32 @@ fn buckets(
         .collect()
 }
 
-/// The longest run of consecutive counting buckets (the earliest on a tie):
-/// the only stretch whose first and last medians bound a continuous window.
-fn longest_counting_run(buckets: &[Bucket]) -> &[Bucket] {
-    let mut best = 0..0;
-    let mut start = 0;
-    for i in 0..buckets.len() {
-        if !buckets[i].counting {
-            start = i + 1;
-        } else if i > start && buckets[i].index != buckets[i - 1].index + 1 {
-            start = i;
-        }
-        if buckets[i].counting && i + 1 - start > best.len() {
-            best = start..i + 1;
-        }
+/// At a fixed cadence, N samples cover N intervals, including the final sample's interval.
+fn sampled_span(first: i64, last: i64, interval_secs: Option<u64>) -> u64 {
+    let elapsed = u64::try_from(last.saturating_sub(first)).unwrap_or(0);
+    elapsed.saturating_add(interval_secs.unwrap_or(0))
+}
+
+fn comparison_window(
+    buckets: &[Bucket],
+    interval_secs: Option<u64>,
+    bucket_secs: u64,
+) -> Result<ComparisonWindow, &'static str> {
+    let mut counting = buckets.iter().filter(|b| b.counting);
+    let (Some(first), Some(last)) = (counting.next(), counting.next_back()) else {
+        return Err("fewer than two post-warm-up buckets have sufficient coverage");
+    };
+    // Every bucket index between the two medians must contribute observations.
+    let bucket_count = last.index - first.index + 1;
+    if counting.count() as u64 + 2 != bucket_count {
+        return Err("a bucket between the first and last counting buckets is missing or too thin");
     }
-    &buckets[best]
+    let observed = sampled_span(first.first_epoch, last.last_epoch, interval_secs);
+    Ok(ComparisonWindow {
+        // Crediting the last sample's cadence cannot create another reporting bucket.
+        span_secs: observed.min(bucket_count.saturating_mul(bucket_secs)),
+        net_rss_mib: last.rss_median - first.rss_median,
+    })
 }
 
 fn slope_per_hour(points: &[(f64, f64)]) -> Option<f64> {
@@ -616,7 +630,7 @@ fn build_report(
     let last_epoch = samples.last().map(|s| s.epoch);
     let interval_secs = capture.meta.interval_secs.filter(|i| *i > 0);
     let span_secs = match (first_epoch, last_epoch) {
-        (Some(a), Some(b)) => (b - a).max(0) as u64 + interval_secs.unwrap_or(0),
+        (Some(a), Some(b)) => sampled_span(a, b, interval_secs),
         _ => 0,
     };
     let (gap_count, longest_gap_secs) = gaps(samples, interval_secs);
@@ -653,17 +667,8 @@ fn build_report(
         .count();
     let post_owned: Vec<Sample> = post.iter().map(|s| **s).collect();
     let (post_gaps, post_longest_gap_secs) = gaps(&post_owned, interval_secs);
-    let post_span_secs = match (post.first(), post.last()) {
-        (Some(a), Some(b)) => (b.epoch - a.epoch).max(0) as u64 + interval_secs.unwrap_or(0),
-        _ => 0,
-    };
     let buckets = buckets(&post, origin, interval_secs, opts);
-    let window = longest_counting_run(&buckets);
-    let window_buckets = window.len();
-    let net_rss_mib = window
-        .first()
-        .zip(window.last())
-        .map(|(a, b)| b.rss_median - a.rss_median);
+    let comparison = comparison_window(&buckets, interval_secs, opts.bucket_secs);
     let slope_mib_per_hour = slope_per_hour(
         &post
             .iter()
@@ -680,7 +685,6 @@ fn build_report(
         interval_secs,
         gaps: gap_count,
         longest_gap_secs,
-        post_span_secs,
         post_gaps,
         post_longest_gap_secs,
         skipped_rows: capture.skipped_rows,
@@ -694,8 +698,7 @@ fn build_report(
         series,
         jemalloc_paired_samples,
         buckets,
-        window_buckets,
-        net_rss_mib,
+        comparison,
         tolerance_mib: opts.tolerance_mib,
         slope_mib_per_hour,
     }
@@ -719,15 +722,9 @@ fn decide(report: &Report, opts: &Options) -> Verdict {
                 .to_owned(),
         );
     }
-    if report.post_span_secs < opts.min_duration_secs {
-        return Verdict::Inconclusive(format!(
-            "the post-warm-up window spans {} s, shorter than the {} s required",
-            report.post_span_secs, opts.min_duration_secs
-        ));
-    }
     if report.post_gaps > 0 {
         return Verdict::Inconclusive(format!(
-            "the post-warm-up samples are not continuous: {} gap(s), the longest {} s",
+            "the post-warm-up samples are not continuous: {} gap(s) or backwards step(s), the longest {} s",
             report.post_gaps, report.post_longest_gap_secs
         ));
     }
@@ -740,24 +737,23 @@ fn decide(report: &Report, opts: &Options) -> Verdict {
             (MIN_BUCKET_COVERAGE * 100.0) as u64
         ));
     }
-    let needed = opts.min_duration_secs.div_ceil(opts.bucket_secs).max(2) as usize;
-    if report.window_buckets < needed {
+    let window = match report.comparison {
+        Ok(window) => window,
+        Err(reason) => return Verdict::Inconclusive(reason.to_owned()),
+    };
+    if window.span_secs < opts.min_duration_secs {
         return Verdict::Inconclusive(format!(
-            "the longest run of consecutive post-warm-up buckets with {}% coverage is {} \
-             bucket(s) of {} s; {needed} are needed to cover {} s",
-            (MIN_BUCKET_COVERAGE * 100.0) as u64,
-            report.window_buckets,
-            opts.bucket_secs,
-            opts.min_duration_secs
+            "the counting post-warm-up buckets span {} s, shorter than the {} s required",
+            window.span_secs, opts.min_duration_secs
         ));
     }
-    let Some(net) = report.net_rss_mib.filter(|n| n.is_finite()) else {
+    if !window.net_rss_mib.is_finite() {
         return Verdict::Inconclusive("the RSS change could not be measured".to_owned());
-    };
+    }
     if !opts.tolerance_mib.is_finite() {
         return Verdict::Inconclusive("the tolerance is not a finite number".to_owned());
     }
-    if net > opts.tolerance_mib {
+    if window.net_rss_mib > opts.tolerance_mib {
         Verdict::ToleranceExceeded
     } else {
         Verdict::WithinTolerance
@@ -893,8 +889,8 @@ fn render(out: &mut String, report: &Report, verdict: &Verdict) {
     }
     let _ = writeln!(
         out,
-        "net_rss_median_change={} MiB (last minus first bucket of the longest counting run) tolerance={:.0} MiB",
-        signed(report.net_rss_mib),
+        "net_rss_median_change={} MiB (last counting bucket minus first) tolerance={:.0} MiB",
+        signed(report.comparison.ok().map(|w| w.net_rss_mib)),
         report.tolerance_mib
     );
     let _ = writeln!(
@@ -999,7 +995,9 @@ mod tests {
         assert!(report.buckets[..6].iter().all(|b| b.counting));
         assert!(!report.buckets[6].counting, "a partial last bucket is listed, not compared");
         assert_eq!(report.jemalloc_paired_samples, 0, "active and retained are NA");
-        assert!(report.net_rss_mib.unwrap().abs() < 2.0, "{:?}", report.net_rss_mib);
+        let window = report.comparison.unwrap();
+        assert_eq!(window.span_secs, 6 * 3600);
+        assert!(window.net_rss_mib.abs() < 2.0, "{window:?}");
         assert!(report.slope_mib_per_hour.unwrap().abs() < 1.0);
         assert_eq!(verdict, Verdict::WithinTolerance);
     }
@@ -1014,7 +1012,7 @@ mod tests {
             [700.0 + grown, 650.0 + grown, 300.0, 500.0 + grown]
         });
         let (report, verdict) = summarise(&capture, None, None, &opts());
-        let net = report.net_rss_mib.unwrap();
+        let net = report.comparison.unwrap().net_rss_mib;
         assert!((480.0..520.0).contains(&net), "net {net}");
         assert!((99.0..101.0).contains(&report.slope_mib_per_hour.unwrap()));
         assert_eq!(verdict, Verdict::ToleranceExceeded);
@@ -1041,9 +1039,7 @@ mod tests {
         let short = parse_tsv(&probe(T0, Some(T0), 5, 721, done, flat)).unwrap();
         let (report, verdict) = summarise(&short, None, None, &opts());
         assert_eq!(report.incomplete_reason, None);
-        assert!(
-            matches!(verdict, Verdict::Inconclusive(ref r) if r.contains("shorter than the 21600 s"))
-        );
+        assert!(matches!(verdict, Verdict::Inconclusive(ref r) if r.contains("fewer than two")));
 
         let reused =
             parse_tsv(&probe(T0 + 600, Some(T0), 5, 5041, "# process_changed rows=5041\n", flat))
@@ -1079,7 +1075,7 @@ mod tests {
         let (report, verdict) = summarise(&all_warmup, None, None, &opts());
         assert_eq!(report.warmup_samples, 361, "every sample is younger than the warm-up");
         assert!(report.buckets.is_empty());
-        assert!(matches!(verdict, Verdict::Inconclusive(ref r) if r.contains("shorter")));
+        assert!(matches!(verdict, Verdict::Inconclusive(ref r) if r.contains("fewer than two")));
     }
 
     #[test]
@@ -1088,8 +1084,50 @@ mod tests {
         let text = probe(T0, Some(T0), 5, 4320, "# done rows=4320\n", flat);
         let capture = parse_tsv(&text).unwrap();
         let (report, verdict) = summarise(&capture, None, None, &opts());
-        assert!(report.post_span_secs < 21600, "{}", report.post_span_secs);
+        assert_eq!(report.comparison.unwrap().span_secs, 5 * 3600);
         assert!(matches!(verdict, Verdict::Inconclusive(ref r) if r.contains("post-warm-up")));
+    }
+
+    #[test]
+    fn a_non_dividing_cadence_does_not_round_up_a_thin_bucket() {
+        let opts = Options {
+            warmup_secs: 0,
+            bucket_secs: 15,
+            min_duration_secs: 30,
+            ..opts()
+        };
+        let mut capture = parse_tsv(&probe(T0, Some(T0), 6, 8, "# done rows=7\n", flat)).unwrap();
+        capture.samples.retain(|s| s.epoch != T0 + 24);
+        let (report, verdict) = summarise(&capture, None, None, &opts);
+        // One sample at a six-second cadence covers 40% of the middle bucket.
+        assert!(!report.buckets[1].counting);
+        assert_eq!(report.post_gaps, 0);
+        assert!(matches!(verdict, Verdict::Inconclusive(_)));
+    }
+
+    #[test]
+    fn the_final_interval_cannot_extend_the_window_beyond_its_buckets() {
+        let opts = Options {
+            warmup_secs: 0,
+            bucket_secs: 60,
+            min_duration_secs: 150,
+            ..opts()
+        };
+        let mut capture = parse_tsv(&probe(T0, Some(T0), 60, 2, "# done rows=2\n", flat)).unwrap();
+        capture.samples[1].epoch = T0 + 110;
+        let (report, verdict) = summarise(&capture, None, None, &opts);
+        assert_eq!(report.comparison.unwrap().span_secs, 120);
+        assert!(matches!(verdict, Verdict::Inconclusive(_)));
+    }
+
+    #[test]
+    fn grouping_by_daemon_age_cannot_turn_a_reversed_capture_into_a_window() {
+        let mut capture =
+            parse_tsv(&probe(T0 + 3600, Some(T0), 60, 540, "# done rows=540\n", flat)).unwrap();
+        capture.samples.reverse();
+        let (report, verdict) = summarise(&capture, None, None, &opts());
+        assert!(report.comparison.unwrap().span_secs >= 6 * 3600);
+        assert!(matches!(verdict, Verdict::Inconclusive(ref r) if r.contains("not continuous")));
     }
 
     #[test]
@@ -1278,7 +1316,7 @@ mod tests {
         });
         capture.meta.done = Some(capture.samples.len() as u64);
         let (report, verdict) = summarise(&capture, None, None, &opts());
-        assert!(report.window_buckets < 6, "{}", report.window_buckets);
+        assert!(report.comparison.unwrap().span_secs < 6 * 3600);
         assert!(matches!(verdict, Verdict::Inconclusive(_)), "{verdict:?}");
 
         let mut sparse = seven_hours(flat);

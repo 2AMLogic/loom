@@ -1089,9 +1089,10 @@ a tolerance, and the RSS slope:
 loom-daemon allocator-report /tmp/alloc-probe.tsv   # six hours, hourly buckets, 300 MiB
 ```
 
-It exits `0` within tolerance, `6` over it and `3` when it cannot decide — a
-window shorter than `--min-duration-secs`, a probe that did not close with
-`# done`, a PID change, or too few post-warm-up buckets. For a short paired capture
+It exits `0` within tolerance and `6` over it. The samples in the first through
+last counting buckets must cover `--min-duration-secs`, with at least 50% coverage
+in each intervening bucket. A short or interrupted window, a PID change, or
+insufficient bucket coverage gives exit `3`. For a short paired capture
 of a young daemon, say `--warmup-secs 0 --bucket-secs 300 --min-duration-secs 1800`.
 The measurements and remaining live verification are in
 [`docs/notes/linux-daemon-memory-attribution-16591.md`](https://github.com/2AMLogic/loom/blob/main/docs/notes/linux-daemon-memory-attribution-16591.md).

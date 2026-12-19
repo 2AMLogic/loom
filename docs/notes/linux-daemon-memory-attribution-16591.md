@@ -253,12 +253,12 @@ Over 80 minutes of active fleet dispatch (hours 3.0-4.3), RSS moved **-64.7 MB**
   the window rule this issue sets for the six-hour check. The daemon's first hour is warm-up
   (`--warmup-secs`, default 3600) and enters no median; buckets of daemon age (`--bucket-secs`,
   default 3600) list median and peak RSS, PSS and anonymous memory beside the paired jemalloc
-  counters; a bucket counts only once it holds at least half its expected samples; and once the
-  capture spans `--min-duration-secs` (default 21600) the verdict compares the last minus the
-  first counting bucket's RSS median with `--tolerance-mib` (default 300). Exit `0` within
-  tolerance, `6` over it, `3` when it cannot decide: a short window, a probe that did not close
-  with `# done`, a PID change, unparsable rows, an unknown daemon start, or fewer than two
-  counting buckets.
+  counters. A bucket counts once it holds at least half its expected samples. From the first
+  counting bucket through the last, every bucket must count and the samples must cover
+  `--min-duration-secs` (default 21600) at the probe cadence. The verdict compares the last RSS
+  median minus the first with `--tolerance-mib` (default 300). Exit `0` means within tolerance,
+  `6` means over it, and `3` means the probe could not establish a continuous comparison window
+  on one PID.
 - **`# daemon_started=`** in the probe's metadata: the sampled process's wall-clock start time
   (`/proc/stat` `btime` plus `starttime`), so a capture can be placed against the daemon's age on
   any host. `allocator-report` takes it from the TSV, then `--daemon-started`, then this host's
@@ -292,7 +292,7 @@ environment. Pass 2's v0.20.78 daemon on this host ran with
 | daemon | PID 2596936, started 2026-12-03T22:51:02Z, `loom-daemon 0.20.84 (commit 1665012, built 2026-12-03T22:29:49Z)`, no flags, supervised by systemd (`loom-daemon.service`, `Restart=always`), `LOOM_WORKSPACE=/home/ubuntu/loom-daemon` |
 | build | `1665012` is tag `v0.20.84` and contains the #16702 merge `6e125d709`: the first deployed daemon able to serve `Request::AllocatorStats` |
 | allocator | Rust: linked jemalloc 5.3 with `--enable-stats`. C libraries: glibc 2.39 malloc, default policy |
-| RSS restart mitigation | absent: #16593 is not on `main`, so nothing restarts the daemon on RSS and the condition holds by absence |
+| RSS restart mitigation | Unverified for this capture. v0.20.84 includes RSS-triggered restarts (`226218ff2`). The capture records one PID throughout, but lacks the effective `autonomous.autoUpdate.restartAboveRssBytes` value. |
 | access | same user, read-only `/proc` plus the daemon socket through `allocator-probe`; no attach, no signals |
 | sampling | `loom-daemon allocator-probe --pid 2596936 --duration-secs 3600 --interval-secs 5` from the installed v0.20.84 |
 
@@ -372,10 +372,10 @@ libraries. #16645 removed the larger share; it could not remove this one.
 ### `allocator-report` on this capture
 
 The installed v0.20.84 probe predates `# daemon_started=`, so the report took the daemon's start
-from this host's boot time (`2026-12-03T22:51:02Z`, matching systemd). Under the issue's default
-rule the capture cannot decide: `verdict=inconclusive: the window spans 3602 s, shorter than the
-21600 s required` (exit `3`). With the warm-up lifted and five-minute buckets it reports the
-hour as measured (exit `6`):
+from this host's boot time (`2026-12-03T22:51:02Z`, matching systemd). The original report
+exited `3` and gave a total capture span of 3602 s. Only the final nine minutes fell after the
+default warm-up, too few samples for even one hourly median to count. With the warm-up lifted
+and five-minute buckets, the recorded run below exited `6`.
 
 ```text
 $ loom-daemon allocator-report /tmp/alloc-probe-16591-pass3.tsv --warmup-secs 0 --bucket-secs 300 --min-duration-secs 1800
@@ -452,8 +452,8 @@ The state grew by about 100 KiB while anonymous memory grew by 479 MiB.
 - Pass 1's production series (32 min on `loom-crew-6`, v0.20.70 glibc) and Pass 2's passive check (80 min on `loom-crew-1`, v0.20.78 jemalloc) had no in-process `stats.*` counters in the deployed daemon binary.
 - Heap recognition (`heap_*`) is a heuristic on 64 MiB VMA reservations for glibc 2.39. In the jemalloc daemon those reservations are glibc's arenas serving the bundled C libraries (Pass 3), plus any jemalloc extent that happens to start on a 64 MiB boundary; jemalloc's other extents appear in `other_anon_rss_kb` and are broken down inside the process by `jemalloc_*_bytes`.
 - PSS swings with child processes sharing the binary; Anonymous (`anon_kb`) paired with `jemalloc_allocated_bytes` and `jemalloc_resident_bytes` is the authoritative comparison.
-- Pass 3's paired capture is the daemon's first hour, inside the warm-up the six-hour rule excludes. It locates the residual growth and replays it; it is not the post-fix verification, which needs a deployed daemon running the glibc pin.
-- The six-hour same-PID post-fix window requires a deployed release containing Pass 3's pin. RSS-triggered restarts (#16593) are not on `main`, so the condition holds by absence until that ships.
+- Pass 3 sampled daemon ages 9 to 69 minutes before deployment of the glibc pin. The capture and replay locate the residual growth.
+- The six-hour same-PID post-fix window requires a deployed release containing Pass 3's pin and evidence that RSS-triggered restarts were disabled for that run.
 
 ## Reproduction and post-roll live verification
 
@@ -469,6 +469,9 @@ loom-daemon allocator-probe --pid <pid> --duration-secs 3600 --interval-secs 5 -
 loom-daemon allocator-report /tmp/alloc-probe.tsv --warmup-secs 0 --bucket-secs 300 --min-duration-secs 1800
 
 # 4. Post-fix 6-hour live verification (same PID, RSS restart disabled)
+#    As the daemon's user in its primary workspace, record the effective threshold before sampling.
+#    Proceed when the JSON shows "found": false (unset, exit 1) or "value": 0.
+loom-daemon config get autonomous.autoUpdate.restartAboveRssBytes
 #    Warm-up: the daemon's first hour. Start the probe within minutes of the daemon's start;
 #    `allocator-report` reads `# daemon_started=`, so the report may run on another host.
 loom-daemon allocator-probe --duration-secs 25200 --interval-secs 5 --out /tmp/alloc-probe-6h.tsv
