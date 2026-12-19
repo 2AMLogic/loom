@@ -28,6 +28,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -530,6 +531,14 @@ pub use super::transcript_usage::UNATTRIBUTED_MODEL;
 /// no-op for that call site and lets the telemetry schema
 /// (`crate::telemetry::SweepOutcomeRecord`/`SweepCompletedRecord`) reuse
 /// this type directly instead of inventing a parallel wire shape.
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelUsageTotals {
     pub model: String,
@@ -540,6 +549,25 @@ pub struct ModelUsageTotals {
     pub cache_write_5m: i64,
     pub cache_write_1h: i64,
     pub output: i64,
+    /// Number of deduplicated model turns folded into this row (0 = unmeasured).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub turn_count: u64,
+    /// Cache-read tokens on the session's earliest observed turn for this model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_turn_cache_read: Option<i64>,
+    /// Cache-write tokens (5m + 1h) on the session's earliest observed turn for this model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_turn_cache_write: Option<i64>,
+    /// Timestamp of the earliest observed turn for this model, used to keep
+    /// [`Self::first_turn_cache_read`] / [`Self::first_turn_cache_write`]
+    /// chronological across multi-file and multi-tier folds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_turn_at: Option<DateTime<Utc>>,
+    /// Whether [`Self::cache_write_5m`] / [`Self::cache_write_1h`] reflect a
+    /// runtime-measured TTL split (Claude `usage.cache_creation`) rather than a
+    /// flat cache-write counter defaulted into one bucket for pricing.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cache_write_ttl_measured: bool,
 }
 
 // --------------------------------------------------------------------------

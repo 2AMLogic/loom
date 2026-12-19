@@ -496,9 +496,14 @@ fn candidate_paths_put_the_workspace_first() {
         Some(Path::new("/ws")),
         &[PathBuf::from("/install/roles")],
     );
+    // The workspace's two role locations come before the install's, and the
+    // consumer-owned `.loom-project/roles/` before the managed `.loom/roles/`
+    // (#16396): a custom role moved out of the managed directory must not
+    // lose its tool policy on the way.
     assert_eq!(
         paths,
         vec![
+            PathBuf::from("/ws/.loom-project/roles/builder.json"),
             PathBuf::from("/ws/.loom/roles/builder.json"),
             PathBuf::from("/install/roles/builder.json"),
         ]

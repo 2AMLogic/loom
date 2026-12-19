@@ -47,9 +47,6 @@ pub enum Request {
         id: TerminalId,
         data: String,
     },
-    CheckSessionHealth {
-        id: TerminalId,
-    },
     // ========================================================================
     // Sweep Registry Requests (Issue #3452 — Phase A of #3449)
     // ========================================================================
@@ -365,30 +362,8 @@ pub enum Request {
         sections: Vec<crate::status_section::StatusSection>,
     },
     // ========================================================================
-    // Workspace Registry Requests (Issue #3926 — phase 1 of #3835)
+    // Workspace-Scoped Issue State (#8876)
     // ========================================================================
-    /// Register a repo as a managed workspace in the machine-level registry
-    /// (`~/.loom/workspaces.json`). `root` is any path to the repo root; the
-    /// daemon normalizes it (canonicalize/absolutize) before storing, so
-    /// relative or symlinked paths dedup correctly. Idempotent — re-registering
-    /// an already-present workspace is a no-op success.
-    ///
-    /// `config_overrides` is stored verbatim as opaque JSON (per-repo config
-    /// overrides). It is only applied on a genuine insert; a re-register does
-    /// not overwrite existing overrides.
-    RegisterWorkspace {
-        root: String,
-        #[serde(default)]
-        config_overrides: Option<serde_json::Value>,
-    },
-    /// Deregister a managed workspace by root. Normalized the same way as
-    /// [`Request::RegisterWorkspace`]. Removing an absent workspace is a no-op
-    /// success (`was_present: false`).
-    DeregisterWorkspace {
-        root: String,
-    },
-    /// List the managed workspaces in the machine-level registry.
-    ListWorkspaces,
     /// Read one issue's OPEN/CLOSED state for a managed repo under the
     /// daemon's own forge routing (#8876). The only inputs are a registered
     /// root, the `owner/repo` slug of its `origin` remote, and an issue
@@ -551,9 +526,6 @@ pub enum Response {
     InputSent {
         input_id: i64,
         before_commit: Option<String>,
-    },
-    SessionHealth {
-        has_session: bool,
     },
     Success,
     // ========================================================================
@@ -739,28 +711,8 @@ pub enum Response {
         then_exit: bool,
     },
     // ========================================================================
-    // Workspace Registry Responses (Issue #3926 — phase 1 of #3835)
+    // Workspace-Scoped Issue State (#8876)
     // ========================================================================
-    /// Result of a `RegisterWorkspace` request. `root` is the normalized root
-    /// actually stored; `already_present` is `true` when the workspace was
-    /// already registered (no-op).
-    WorkspaceRegistered {
-        root: PathBuf,
-        already_present: bool,
-        /// Whether the directory looks like a Loom-managed repo (has `.git`
-        /// and/or `.loom`) — a soft advisory, not a rejection.
-        looks_like_workspace: bool,
-    },
-    /// Result of a `DeregisterWorkspace` request. `was_present` is `false` when
-    /// no matching workspace was registered (no-op success).
-    WorkspaceDeregistered {
-        root: PathBuf,
-        was_present: bool,
-    },
-    /// Result of a `ListWorkspaces` request.
-    WorkspaceList {
-        workspaces: Vec<crate::workspace_registry::Workspace>,
-    },
     /// Result of a `ReadIssueState` request (#8876): a validated state and a
     /// non-secret route label, never a credential.
     IssueState(crate::issue_state_read::IssueStateReply),
@@ -1918,8 +1870,6 @@ pub use dispatch_plan::{
     DispatchPlanContext, PlanGate, PlanKey, PlanShard, PlanSlots, PlanState, PlanStep, RowPlan,
     PLAN_SCOPE,
 };
-mod fleet_plan;
-pub use fleet_plan::{FleetPlan, FleetPlanItem, FleetPlanObservation, HostPlan, HostPlanRow};
 pub(crate) mod work_finder_tick;
 pub use work_finder_tick::{CapView, CapacityWait, WorkFinderTickSummary};
 

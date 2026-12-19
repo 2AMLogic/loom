@@ -982,6 +982,7 @@ fn step_run(
         ran_for: Duration::from_secs(300),
         failure_class: None,
         attempt: None,
+        inputs: None,
     }
 }
 

@@ -69,7 +69,7 @@
 //!
 //! # Inputs, not just time (#16722)
 //!
-//! A no-progress ([`INPUT_HOLD_OUTCOMES`]) or `ci_wait` release may carry
+//! A no-progress ([`INPUT_HOLD_OUTCOMES`]), [`CHAMPION_HELD`] or `ci_wait` release may carry
 //! the step's [`Inputs`]: its kind (the step wire name, since several kinds
 //! share one launch role; only an [`input_fingerprint::is_scoped`] kind is
 //! accepted) and an [`InputFingerprint`] of what the PR looked like after the
@@ -80,16 +80,30 @@
 //!
 //! - **equal**: refused [`RefusalReason::Unchanged`] with no launch. While
 //!   the hold is in force it simply stands; once it has ended it is re-armed
-//!   at the next rung of the ladder (capped at its last), so unchanged draws
-//!   back off exponentially. A `ci_wait` hold never climbs: it is re-armed at
+//!   at the next rung of the ladder, so unchanged draws back off
+//!   exponentially. The backoff is bounded: once a hold at the ladder's
+//!   last rung ends, the claim is decided by time alone and granted, so a
+//!   PR whose inputs never change still gets one run per last rung (24 h),
+//!   the cadence the time-only ladder already had there. An input the
+//!   fingerprint cannot see (a formal review, say) therefore delays a run by
+//!   at most the ladder, never forever. A `ci_wait` hold never climbs: it is re-armed at
 //!   the flat [`Policy::ci_wait`] with its streak kept, because CI changes the
 //!   inputs on its own schedule and a refused host re-checks only when its
 //!   refusal's retry ends, so the next step is still drawn within minutes of
-//!   CI concluding.
+//!   CI concluding. It is bounded as well: once [`CI_WAIT_INPUT_CAP`] (2 h)
+//!   has passed since the release armed it, an ended `ci_wait` hold is
+//!   decided by time alone and granted, because some waits end on time and
+//!   not on an input (a head whose CI never starts keeps the same summary
+//!   forever, and the Judge re-triggers or parks it only past two hours).
+//!   No hold kind holds an item forever.
 //! - **changed**: the triple's hold and streak are dropped and the claim
 //!   goes on, even before the hold's time is up.
-//! - **incomparable** (no inputs on either side, another kind, or a field
-//!   not read): the time-only behaviour above, unchanged.
+//! - **incomparable** (missing inputs or different kinds): use the timer.
+//!   One transition is a release in its own right: a held Champion PR becomes
+//!   an ordinary merge with changed labels and complete observations.
+//!   Champion can also report which hold release it evaluated, independently
+//!   of CI. New release evidence lifts that hold. Repeating the evidence
+//!   with an incomplete fingerprint leaves the retry on its timer.
 //!
 //! The check runs on a same-step re-grant too, so an item the captain
 //! offered through `next` (which carries no inputs) is still refused when
@@ -198,6 +212,10 @@ pub const PROGRESS_OUTCOMES: [&str; 4] = ["verdict", "merged", "moved", "success
 /// ladder, and leaves the streak and the item's other holds alone.
 pub const CI_WAIT_OUTCOME: &str = "ci_wait";
 
+/// Champion placed or kept a hold. Only this outcome lets a new verified
+/// release lift the cooldown when either fingerprint is incomplete.
+pub const CHAMPION_HELD: &str = "champion_held";
+
 /// The `release` outcome of a step whose host was lost to an EC2 spot
 /// reclaim or rebalance (#12876). Not progress, but not the item's fault
 /// either: the row ends and nothing is held, so the next draw may take it.
@@ -273,6 +291,16 @@ pub const INPUT_HOLD_OUTCOMES: [&str; 2] = ["noop", "refused"];
 /// the item every ~90 s while CI runs, short enough that its next step is
 /// drawn within minutes of CI finishing.
 pub const DEFAULT_CI_WAIT: Duration = Duration::from_secs(5 * 60);
+
+/// How long unchanged inputs may keep re-arming one `ci_wait` hold (#16722,
+/// module docs) before the claim is decided by time alone and granted. Some
+/// CI waits end on time, not on an input: a head whose runs never start
+/// (every Actions run `startup_failure`, a required context that never
+/// registers) keeps the same check summary forever, and the Judge only
+/// re-triggers or parks such a head once it is older than two hours
+/// (`judge.md` §"Pending is not always running"). Two hours matches that
+/// bound, so the Judge is drawn again once the head can have crossed it.
+pub const CI_WAIT_INPUT_CAP: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// Whether a `release` with `outcome` moved its item (no cooldown).
 /// Conservative: only a clear success skips the hold.
@@ -541,6 +569,10 @@ pub struct Cooldown {
     pub set_by_assignment_id: String,
     /// What that release saw (#16722); `None` keeps the hold time-only.
     pub inputs: Option<Inputs>,
+    /// When this hold was armed by a release (#16722). Re-arming it on
+    /// unchanged inputs keeps the stamp, so it bounds how long equal inputs
+    /// can keep a `ci_wait` hold standing ([`CI_WAIT_INPUT_CAP`]).
+    pub armed_at: Mono,
 }
 
 /// A step's kind and the inputs it saw (#16722, module docs).
@@ -552,6 +584,37 @@ pub struct Inputs {
 }
 
 impl Inputs {
+    /// A worker with only the legacy release flag can lift the first hold.
+    /// Later holds need the identity of the evidence the new claim saw.
+    fn releases_hold(&self, previous: Option<&Self>) -> bool {
+        self.fingerprint.verified_hold_release(&self.kind)
+            && match self.fingerprint.hold_observation {
+                Some(seen) => {
+                    seen.changed_since(previous.and_then(|i| i.fingerprint.hold_observation))
+                }
+                None => previous.is_none(),
+            }
+    }
+
+    fn compare_claim(&self, claimed: &Self, role: &str) -> Comparison {
+        if self.kind == claimed.kind {
+            return self.fingerprint.compare(&claimed.fingerprint, &self.kind);
+        }
+        // Removing the hold label changes the classifier's kind while the
+        // two steps still share the same launch role and captain cooldown.
+        if role == "champion_merge"
+            && self.kind == "champion_hold_reevaluate"
+            && claimed.kind == "champion_merge"
+            && claimed.fingerprint.released_hold
+            && self.fingerprint.is_complete_for(&self.kind)
+            && claimed.fingerprint.is_complete_for(&claimed.kind)
+            && self.fingerprint.labels != claimed.fingerprint.labels
+        {
+            return Comparison::Changed;
+        }
+        Comparison::Incomparable
+    }
+
     /// Both halves of a request's optional pair, or `None`. The kind is a
     /// worker-supplied token that the hold stores and the captain later
     /// emits as `loom.fleet_dispatch.hold_kind`, so only a scoped kind
@@ -1013,13 +1076,16 @@ impl Table {
         let Some(c) = self.cooldowns.get(&triple).cloned() else {
             return InputCheck::Unknown;
         };
-        let Some(stored) = c.inputs.as_ref().filter(|s| s.kind == inputs.kind) else {
-            return InputCheck::Unknown;
-        };
-        match stored
-            .fingerprint
-            .compare(&inputs.fingerprint, &inputs.kind)
-        {
+        let stored = c.inputs.as_ref();
+        let champion_hold =
+            matches!(c.set_by_outcome.as_str(), CHAMPION_HELD | "champion_first_hold");
+        let comparison =
+            if champion_hold && step == "champion_merge" && inputs.releases_hold(stored) {
+                Comparison::Changed
+            } else {
+                stored.map_or(Comparison::Incomparable, |s| s.compare_claim(inputs, step))
+            };
+        match comparison {
             Comparison::Incomparable => InputCheck::Unknown,
             Comparison::Changed => {
                 self.cooldowns.remove(&triple);
@@ -1031,6 +1097,20 @@ impl Table {
                 // changes the inputs on its own schedule, and a refused host
                 // re-checks only when this retry ends (module docs).
                 let ci_wait = c.set_by_outcome == CI_WAIT_OUTCOME;
+                // The backoff is bounded (module docs): a hold that was
+                // already at the last rung ends by time, so the item gets
+                // the run the time-only ladder gives it there.
+                let at_cap =
+                    usize::try_from(c.streak).is_ok_and(|s| s >= self.policy.no_progress.len());
+                if !ci_wait && at_cap {
+                    return InputCheck::Unknown;
+                }
+                // A `ci_wait` hold is bounded too, by its total time on the
+                // same inputs ([`CI_WAIT_INPUT_CAP`]): a wait that ends on
+                // time alone would otherwise re-arm forever.
+                if ci_wait && c.armed_at.plus(CI_WAIT_INPUT_CAP) <= now {
+                    return InputCheck::Unknown;
+                }
                 let (streak, hold) = if ci_wait {
                     (c.streak, self.policy.ci_wait)
                 } else {
@@ -1414,7 +1494,8 @@ impl Table {
             return true;
         }
         let triple = (repo, item, row.step);
-        let inputs = inputs.filter(|_| INPUT_HOLD_OUTCOMES.contains(&outcome));
+        let inputs =
+            inputs.filter(|_| outcome == CHAMPION_HELD || INPUT_HOLD_OUTCOMES.contains(&outcome));
         let streak = self
             .cooldowns
             .get(&triple)
@@ -1432,6 +1513,7 @@ impl Table {
                 set_by_outcome: outcome.to_string(),
                 set_by_assignment_id: assignment_id.to_string(),
                 inputs,
+                armed_at: now,
             },
         );
         true
@@ -1442,9 +1524,11 @@ impl Table {
     /// `ci_pending` refuse ([`Self::refuse`], #15981). The hold never
     /// climbs the ladder on release (the streak is kept as it was) and never
     /// shortens a longer hold already in force; a zero `ci_wait` arms
-    /// nothing. The hold keeps `inputs` (none: time-only), whichever hold
-    /// stands; a later claim with equal ones re-arms a `ci_wait` hold at the
-    /// same flat duration, never up the ladder (#16722).
+    /// nothing. The hold keeps `inputs` (none: time-only) when it is this
+    /// `ci_wait` hold or a longer `ci_wait` / no-progress one; a longer
+    /// failure hold keeps none. A later claim with equal ones re-arms a
+    /// `ci_wait` hold at the same flat duration, never up the ladder
+    /// (#16722).
     fn arm_ci_wait(
         &mut self,
         now: Mono,
@@ -1457,7 +1541,17 @@ impl Table {
         }
         let until = now.plus(self.policy.ci_wait);
         match self.cooldowns.get_mut(&triple) {
-            Some(prior) if prior.until >= until => prior.inputs = inputs,
+            // A longer hold stands. It takes the inputs only when it is one
+            // that may carry them (a `ci_wait` or no-progress hold): a
+            // failure's hold stays time-only, never re-armed by equal inputs
+            // (#16722).
+            Some(prior) if prior.until >= until => {
+                let carries = prior.set_by_outcome == CI_WAIT_OUTCOME
+                    || INPUT_HOLD_OUTCOMES.contains(&prior.set_by_outcome.as_str());
+                if carries {
+                    prior.inputs = inputs;
+                }
+            }
             prior => {
                 let streak = prior.map_or(0, |c| c.streak);
                 self.cooldowns.insert(
@@ -1468,6 +1562,7 @@ impl Table {
                         set_by_outcome: CI_WAIT_OUTCOME.to_string(),
                         set_by_assignment_id: assignment_id.to_string(),
                         inputs,
+                        armed_at: now,
                     },
                 );
             }

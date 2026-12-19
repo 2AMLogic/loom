@@ -732,63 +732,6 @@ impl TerminalManager {
 
         Ok(cleaned)
     }
-
-    /// Check if a tmux session exists for the given terminal ID
-    pub fn has_tmux_session(&self, id: &TerminalId) -> Result<bool> {
-        log::info!("🔍 has_tmux_session called for terminal id: '{id}'");
-        log::info!(
-            "📋 Registry has {} terminals: {:?}",
-            self.terminals.len(),
-            self.terminals.keys().collect::<Vec<_>>()
-        );
-
-        // First check if we have this terminal registered
-        if let Some(info) = self.terminals.get(id) {
-            // Terminal is registered - check its specific tmux session
-            log::info!(
-                "✅ Terminal '{}' found in registry, checking session: '{}'",
-                id,
-                info.tmux_session
-            );
-            let output = Command::new("tmux")
-                .args(["-L", "loom"])
-                .args(["has-session", "-t", &info.tmux_session])
-                .output()?;
-
-            let result = output.status.success();
-            log::info!("📊 tmux has-session result for '{}': {}", info.tmux_session, result);
-            return Ok(result);
-        }
-
-        // Terminal not registered yet - check if ANY loom session with this ID exists
-        // This handles the race condition where frontend creates state before daemon registers
-        log::warn!("⚠️  Terminal '{id}' NOT found in registry, checking tmux sessions directly");
-
-        let output = Command::new("tmux")
-            .args(["-L", "loom"])
-            .args(["list-sessions", "-F", "#{session_name}"])
-            .output()?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            Self::handle_tmux_error(&stderr, "has_tmux_session");
-
-            return Ok(false);
-        }
-
-        let sessions = String::from_utf8_lossy(&output.stdout);
-        let prefix = format!("loom-{id}-");
-
-        // Check if any session matches our terminal ID prefix
-        let has_session = sessions.lines().any(|s| s.starts_with(&prefix));
-
-        log::debug!(
-            "Terminal {id} tmux session check (unregistered): {}",
-            if has_session { "found" } else { "not found" }
-        );
-
-        Ok(has_session)
-    }
 }
 
 #[cfg(test)]

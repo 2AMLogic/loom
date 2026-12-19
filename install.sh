@@ -27,6 +27,11 @@
 #                              installed daemon with this (older) checkout's build
 #                              (env: LOOM_INSTALL_ALLOW_DOWNGRADE=1; default: refused)
 #   --tools-only [ARGS]        Install only loom-tools (no loom-daemon); see scripts/install/provision-tools.sh
+#   --host [ARGS]              Linked install mode, host half: install once per machine under
+#                              <link-root>/loom/ and manage its channels (loom-daemon linked-install)
+#   --link[=CHANNEL] [ARGS] REPO
+#                              Linked install mode, consumer half: commit directory symlinks into the
+#                              host's channel instead of copying the payload (loom-daemon init --link)
 #   -h, --help                 Show this help message
 #
 # Examples:
@@ -323,37 +328,10 @@ run_dry_run_preview() {
   fi
 }
 
-# Detect whether the canonical Repo Skills generic guard is present in the
-# target repo AND passes ALL THREE runtime probes the guard-destructive.sh
-# dispatcher requires (issue #4041, #4894, #5916):
-#   1. VERSION probe — carries the rjwalters/repo#29 curl-pipe fix (the
-#      marker comment stands in for "has the fix", so no version arithmetic
-#      is needed).
-#   2. CAPABILITY probe (b) — also carries the `worktree-write-confinement`
-#      decision tag, i.e. actually implements the Loom-only Bash-tool
-#      write-confinement category (issue #4178), not just the unrelated
-#      repo#29 fix.
-#   3. CAPABILITY probe (c, #5916) — also carries BOTH the `--comment|--search`
-#      and `--arg|--argjson` regex-alternation substrings, i.e. actually masks
-#      `gh --search`/`jq --arg`/`--argjson` quoted values before the
-#      catastrophic/ask substring scans (the #5797/#5803/#5809 fix), not just
-#      the unrelated version/write-confinement fixes.
-# All three are required, matching the identical three-probe runtime check in
-# the guard-destructive.sh dispatcher, so install-time and runtime always
-# agree on which guard wins — and, critically, so this function never treats
-# the vendored copy as installable-skippable while the dispatcher would still
-# fall back to it (#4894: before this, a canonical guard with repo#29 but
-# without write-confinement caused the vendored fallback to be skipped/removed
-# at install time even though the dispatcher needed it; #5916 closes the same
-# class of gap for the search/jq masking capability).
+# Quick Install uses the shipped dispatcher's compatibility check (#17473).
 canonical_guard_present() {
   local target="$1"
-  local canonical="$target/.claude/skills/repo/hooks/guard-destructive.sh"
-  [[ -r "$canonical" ]] \
-    && grep -q 'repo#29' "$canonical" 2>/dev/null \
-    && grep -q 'worktree-write-confinement' "$canonical" 2>/dev/null \
-    && grep -qF -- '--comment|--search' "$canonical" 2>/dev/null \
-    && grep -qF -- '--arg|--argjson' "$canonical" 2>/dev/null
+  _canonical_guard_compatible "$target/.claude/skills/repo/hooks/guard-destructive.sh"
 }
 
 # Install hooks and CLI wrapper that loom-daemon init doesn't handle.
@@ -917,6 +895,82 @@ run_daemon_build_with_progress() {
   return $status
 }
 
+# ── Linked install mode (#16399) ───────────────────────────────────────────
+#
+# Loom is installed once per machine under <link-root>/loom/, and a consumer
+# commits directory symlinks into it; a release then moves one channel pointer
+# and changes nothing in any consumer (docs/design/linked-install-mode.md).
+# Both halves are the daemon's -- `loom-daemon linked-install` and
+# `loom-daemon init --link` -- so this wrapper only produces the binary the
+# way the copy install does and hands the arguments over. Nothing else in
+# this script runs on that path: no worktree, no uninstall, no user-scope
+# provisioning.
+
+# linked_install_daemon <args...>: exec this checkout's loom-daemon with
+# <args>, building it first when it is missing or older than the source.
+linked_install_daemon() {
+  resolve_cargo_target_dir "$LOOM_ROOT"
+  local binary="${LOOM_CARGO_TARGET_DIR:-$LOOM_ROOT/target}/release/loom-daemon"
+  if [[ ! -x "$binary" ]] || loom_daemon_binary_stale "$LOOM_ROOT"; then
+    info "Building loom-daemon (linked install mode installs the build it runs)..."
+    run_daemon_build_with_progress "$LOOM_ROOT" || error "Failed to build loom-daemon"
+  fi
+  [[ -x "$binary" ]] || error "loom-daemon binary not found at $binary"
+  exec "$binary" "$@"
+}
+
+# linked_install_host <args...>: `install.sh --host [--root DIR] [--channel
+# NAME] [--dry-run]`, or `--host --activate VERSION --channel NAME`,
+# `--host --list`, `--host --prune`.
+linked_install_host() {
+  local verb=install version="" passthrough=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --list) verb=list; shift ;;
+      --prune) verb=prune; shift ;;
+      --activate)
+        [[ $# -ge 2 ]] || error "--activate requires a version"
+        version="$2"; shift 2 ;;
+      --activate=*) version="${1#--activate=}"; shift ;;
+      *) passthrough+=("$1"); shift ;;
+    esac
+  done
+  if [[ -n "$version" ]]; then
+    verb=activate
+    passthrough=(--version "$version" ${passthrough[@]+"${passthrough[@]}"})
+  fi
+  linked_install_daemon linked-install "$verb" ${passthrough[@]+"${passthrough[@]}"}
+}
+
+# linked_install_link <channel> <args...>: `install.sh --link[=<channel>]
+# [--root DIR] [--dry-run] [--force] [--mode MODE] <repo>`.
+linked_install_link() {
+  local channel="$1"; shift
+  local target="" args=(--link="$channel")
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --root)
+        [[ $# -ge 2 ]] || error "--root requires a directory"
+        args+=(--link-root "$2"); shift 2 ;;
+      --root=*|--link-root=*) args+=(--link-root "${1#*=}"); shift ;;
+      --link-root)
+        [[ $# -ge 2 ]] || error "--link-root requires a directory"
+        args+=(--link-root "$2"); shift 2 ;;
+      --dry-run|--force) args+=("$1"); shift ;;
+      --mode)
+        [[ $# -ge 2 ]] || error "--mode requires 'session' or 'default'"
+        args+=(--mode "$2"); shift 2 ;;
+      *)
+        [[ -z "$target" ]] || error "--link takes one target repository (got '$target' and '$1')"
+        target="$1"; shift ;;
+    esac
+  done
+  [[ -n "$target" ]] || error "--link requires the path of the repository to link"
+  target="${target/#\~/$HOME}"
+  args+=("$target")
+  linked_install_daemon init ${args[@]+"${args[@]}"}
+}
+
 # Issue #3588: re-append the current Loom ephemeral .gitignore patterns after a
 # --quick reinstall stash pop that was performed against a HEAD-reset .gitignore.
 #
@@ -1117,6 +1171,10 @@ if [[ -f "$LOOM_ROOT/scripts/install/manifest.sh" ]]; then
   source "$LOOM_ROOT/scripts/install/manifest.sh"
 fi
 
+# Load the predicate used by the dispatcher we install (#17473).
+# shellcheck source=defaults/scripts/lib/guard-probes.sh
+source "$LOOM_ROOT/defaults/scripts/lib/guard-probes.sh"
+
 # Machine-level loom-daemon provisioning helper (#3922). Sourced so the Quick
 # Install path (which runs `loom-daemon init` directly, without delegating to
 # scripts/install-loom.sh) can also drop the built binary on PATH. The Full
@@ -1250,6 +1308,21 @@ while [[ "${1:-}" == -* ]]; do
       shift
       exec "$LOOM_ROOT/scripts/install/provision-tools.sh" "$@"  # #12940: no daemon needed
       ;;
+    # Linked install mode (#16399): both halves are the daemon's, reached
+    # through this wrapper so the documented `install.sh --host` and
+    # `install.sh --link` forms work from a source checkout.
+    --host)
+      shift
+      linked_install_host "$@"
+      ;;
+    --link)
+      shift
+      linked_install_link stable "$@"
+      ;;
+    --link=*)
+      _link_channel="${1#--link=}"; shift
+      linked_install_link "$_link_channel" "$@"
+      ;;
     --dry-run) DRY_RUN=true; shift ;;
     --mode)
       # `default` is accepted as an explicit no-op so a caller can be explicit;
@@ -1284,6 +1357,17 @@ while [[ "${1:-}" == -* ]]; do
       echo "                             reinstalling."
       echo "  --tools-only [ARGS]        Install only loom-tools (+ payload), no loom-daemon; ARGS go to"
       echo "                             scripts/install/provision-tools.sh (--help there)"
+      echo "  --host [ARGS]              Linked install mode, host half: build this checkout's loom-daemon"
+      echo "                             and install it once, read-only, with its payload under"
+      echo "                             <link-root>/loom/versions/<version>/ (--root DIR, default"
+      echo "                             /opt/2amlogic). --channel NAME also points a channel at it;"
+      echo "                             --activate VERSION --channel NAME, --list and --prune manage"
+      echo "                             the channels. Runs loom-daemon linked-install."
+      echo "  --link[=CHANNEL] [ARGS] REPO"
+      echo "                             Linked install mode, consumer half: commit directory symlinks"
+      echo "                             into the host's CHANNEL (default stable) instead of copying the"
+      echo "                             payload in. ARGS: --root DIR, --dry-run, --force, --mode MODE."
+      echo "                             Runs loom-daemon init --link."
       echo "  --dry-run                  Print what would be written/removed and exit 0 without"
       echo "                             creating, modifying, or removing anything. Short-circuits"
       echo "                             before any interactive prompt. Composes with"
@@ -1322,6 +1406,8 @@ while [[ "${1:-}" == -* ]]; do
       echo "  ./install.sh --yes --allow-non-main-source /path/to/target  # Install from a non-main source"
       echo "  ./install.sh --dry-run ~/projects/my-app  # Preview a fresh install, no writes"
       echo "  ./install.sh --dry-run --confirm-reinstall ~/projects/my-app  # Preview a destructive reinstall"
+      echo "  ./install.sh --host --channel stable  # Linked mode: install once on this machine"
+      echo "  ./install.sh --link=stable ~/projects/my-app  # Linked mode: symlink a consumer into it"
       exit 0
       ;;
     *)

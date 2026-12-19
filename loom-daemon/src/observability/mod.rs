@@ -160,6 +160,9 @@ pub const FLUSH_INTERVAL_SECS_ENV: &str = "LOOM_OBSERVABILITY_FLUSH_INTERVAL_SEC
 pub const QUEUE_CAPACITY_ENV: &str = "LOOM_OBSERVABILITY_QUEUE_CAPACITY";
 /// `observability.exporter` env override (#4858) — `"https"` or `"otlp"`.
 pub const EXPORTER_ENV: &str = "LOOM_OBSERVABILITY_EXPORTER";
+/// `observability.seatVolumeSampleIntervalSecs` env override (#17497).
+pub const SEAT_VOLUME_SAMPLE_INTERVAL_SECS_ENV: &str =
+    "LOOM_OBSERVABILITY_SEAT_VOLUME_SAMPLE_INTERVAL_SECS";
 
 /// Default number of queued envelopes considered per flush.
 pub const DEFAULT_BATCH_SIZE: usize = 50;
@@ -169,6 +172,19 @@ pub const DEFAULT_MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_FLUSH_INTERVAL_SECS: u64 = 30;
 /// Default queue capacity when unset at every tier.
 pub const DEFAULT_QUEUE_CAPACITY: usize = 2000;
+/// Default `observability.seatVolumeSampleIntervalSecs` (#17497): one
+/// private workspace volume walk every 15 minutes. A walk reads for at most
+/// the sampler's pass budget, so its scheduled share of the disk is at most
+/// a fifth of the time.
+pub const DEFAULT_SEAT_VOLUME_SAMPLE_INTERVAL_SECS: u64 = 15 * 60;
+/// The shortest accepted cadence: a pass may read for its whole budget, so a
+/// faster timer would only tick while that pass is still running and would
+/// scan tightly whenever a pass fails at once.
+pub const MIN_SEAT_VOLUME_SAMPLE_INTERVAL_SECS: u64 =
+    crate::tokens_pool::private_workspace::SEAT_VOLUME_PASS_BUDGET.as_secs();
+/// The longest accepted cadence: with one seat measured per pass, a slower
+/// rotation leaves the host total incomplete for days.
+pub const MAX_SEAT_VOLUME_SAMPLE_INTERVAL_SECS: u64 = 24 * 60 * 60;
 /// How often the collector samples `tokens.snapshot` / `host.health` — not
 /// operator-tunable in this issue's config surface (only the six documented
 /// `observability.*` keys are), so this is a fixed, generous cadence.
@@ -207,6 +223,11 @@ pub struct ObservabilityConfig {
     /// `observability.otlp_failure_window_minutes`: the no-success window
     /// after which OTLP export is `failing` (default 15).
     pub otlp_failure_window_minutes: Option<u64>,
+    /// Raw `observability.seatVolumeSampleIntervalSecs` (#17497): seconds
+    /// between private workspace volume walks. Kept unparsed beyond the
+    /// integer so `resolve_seat_volume_sample_interval` can name an
+    /// out-of-range value in its warning.
+    pub seat_volume_sample_interval_secs: Option<u64>,
 }
 
 /// One raw `observability.exporters` entry as parsed from config (Issue
@@ -335,6 +356,9 @@ pub fn read_config(root: &Path) -> ObservabilityConfig {
             .iter()
             .find_map(|k| block.get(*k))
             .and_then(serde_json::Value::as_u64),
+        seat_volume_sample_interval_secs: block
+            .get("seatVolumeSampleIntervalSecs")
+            .and_then(serde_json::Value::as_u64),
     }
 }
 
@@ -448,6 +472,44 @@ pub fn resolve_queue_capacity(config: &ObservabilityConfig) -> usize {
         .filter(|v: &usize| *v > 0)
         .or(config.queue_capacity)
         .unwrap_or(DEFAULT_QUEUE_CAPACITY)
+}
+
+/// **env > config > default** ([`DEFAULT_SEAT_VOLUME_SAMPLE_INTERVAL_SECS`])
+/// for the private workspace volume walk cadence (#17497).
+///
+/// A value is usable only as whole seconds within
+/// [`MIN_SEAT_VOLUME_SAMPLE_INTERVAL_SECS`]..=[`MAX_SEAT_VOLUME_SAMPLE_INTERVAL_SECS`].
+/// An unusable value is named in a warning and gives way to the next tier, so
+/// a typo can neither stop the walks nor run them back to back.
+#[must_use]
+pub fn resolve_seat_volume_sample_interval(config: &ObservabilityConfig) -> Duration {
+    let usable = |secs: u64| {
+        (MIN_SEAT_VOLUME_SAMPLE_INTERVAL_SECS..=MAX_SEAT_VOLUME_SAMPLE_INTERVAL_SECS)
+            .contains(&secs)
+            .then(|| Duration::from_secs(secs))
+    };
+    let default = || Duration::from_secs(DEFAULT_SEAT_VOLUME_SAMPLE_INTERVAL_SECS);
+    if let Some(raw) = env_nonempty(SEAT_VOLUME_SAMPLE_INTERVAL_SECS_ENV) {
+        if let Some(interval) = raw.parse::<u64>().ok().and_then(usable) {
+            return interval;
+        }
+        log::warn!(
+            "observability: {SEAT_VOLUME_SAMPLE_INTERVAL_SECS_ENV}={raw:?} is not a whole number of \
+             seconds from {MIN_SEAT_VOLUME_SAMPLE_INTERVAL_SECS} to \
+             {MAX_SEAT_VOLUME_SAMPLE_INTERVAL_SECS} — ignoring it"
+        );
+    }
+    match config.seat_volume_sample_interval_secs {
+        Some(secs) => usable(secs).unwrap_or_else(|| {
+            log::warn!(
+                "observability: seatVolumeSampleIntervalSecs={secs} is not a whole number of seconds \
+                 from {MIN_SEAT_VOLUME_SAMPLE_INTERVAL_SECS} to \
+                 {MAX_SEAT_VOLUME_SAMPLE_INTERVAL_SECS} — using the default"
+            );
+            default()
+        }),
+        None => default(),
+    }
 }
 
 // ============================================================================
@@ -928,6 +990,7 @@ pub fn spawn_task(
     let batch_size = resolve_batch_size(config);
     let flush_interval = Duration::from_secs(resolve_flush_interval_secs(config));
     let capacity = resolve_queue_capacity(config);
+    let seat_volume_interval = resolve_seat_volume_sample_interval(config);
     let exporter_names = entries
         .iter()
         .map(|entry| entry.kind.name())
@@ -935,8 +998,10 @@ pub fn spawn_task(
         .join(", ");
     log::info!(
         "observability: enabled (exporters=[{exporter_names}], endpoint={shared_endpoint:?}, \
-         batch_size={batch_size}, flush_interval={}s, queue_capacity={capacity})",
-        flush_interval.as_secs()
+         batch_size={batch_size}, flush_interval={}s, queue_capacity={capacity}, \
+         seat_volume_interval={}s)",
+        flush_interval.as_secs(),
+        seat_volume_interval.as_secs()
     );
 
     // Per-exporter construction (Issue #8756): each planned entry opens its
@@ -1088,7 +1153,10 @@ pub fn spawn_task(
         fanout,
         workspace_root,
         host_id.clone(),
-        SNAPSHOT_INTERVAL,
+        collector::Cadences {
+            snapshot: SNAPSHOT_INTERVAL,
+            seat_volume: seat_volume_interval,
+        },
         daemon_started_at,
         workspace_pool,
     );

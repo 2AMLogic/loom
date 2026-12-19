@@ -148,6 +148,7 @@ pub(super) fn apply_to_snapshot(
                 last_probe: None,
                 class_cooldowns: HashMap::new(),
                 quota_released_at: None,
+                overlapping_holds: Vec::new(),
             });
         let Some(hold) = hold else {
             entry.reason = HealthReason::SandboxHoldUnreadable;

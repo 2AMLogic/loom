@@ -128,6 +128,32 @@ impl Watched {
     }
 }
 
+/// Inputs to a cached Git config query, captured before reading its answer.
+pub(crate) struct ConfigWatch {
+    key: CacheKey,
+    files: Vec<Watched>,
+}
+
+impl ConfigWatch {
+    pub(crate) fn capture(dir: &Path, timeout: Duration) -> Option<Self> {
+        let dir = dir.to_owned();
+        run_within(Some(timeout), move || {
+            let started = Instant::now();
+            let git = Git::Ambient("git");
+            let key = key(git, &dir)?;
+            let layout = layout_lookup(git, &key, Some(timeout))?;
+            let mut files = config_watches(git, &key.dir, &layout, Some(timeout), started)?;
+            files.extend_from_slice(&layout.watched);
+            Some(Self { key, files })
+        })
+    }
+
+    pub(crate) fn still_valid(&self, dir: &Path) -> bool {
+        key(Git::Ambient("git"), dir).as_ref() == Some(&self.key)
+            && self.files.iter().all(Watched::unchanged)
+    }
+}
+
 /// A cached answer and the files it came from.
 trait Entry {
     fn watched(&self) -> &[Watched];

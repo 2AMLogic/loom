@@ -73,17 +73,6 @@ fn is_keyword_token(token: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
-/// `owner/name` with nothing a search qualifier could be smuggled through.
-fn is_plain_slug(slug: &str) -> bool {
-    let ok = |part: &str| {
-        !part.is_empty()
-            && part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    };
-    matches!(slug.split_once('/'), Some((owner, name)) if ok(owner) && ok(name))
-}
-
 /// The search terms for a query: the title's keywords first, in the order
 /// they appear in the title, then the body's — deduplicated and capped at
 /// [`MAX_TERMS`].
@@ -123,7 +112,7 @@ pub(crate) fn search_terms(title: &str, body: &str) -> Vec<String> {
 /// every term after it.
 #[must_use]
 pub(crate) fn build_query(slug: &str, closed_since: &str, terms: &[String]) -> Option<String> {
-    if !is_plain_slug(slug) {
+    if !crate::forge_slug::valid_slug(slug) {
         return None;
     }
     let mut query = format!("repo:{slug} is:issue is:closed closed:>={closed_since}");
@@ -150,7 +139,7 @@ pub(crate) fn closed_since(now: DateTime<Utc>, days: u32) -> String {
 }
 
 /// Percent-encode a query value (unreserved characters pass through).
-fn url_encode(value: &str) -> String {
+pub(super) fn url_encode(value: &str) -> String {
     use std::fmt::Write;
     let mut out = String::new();
     for b in value.bytes() {

@@ -7,7 +7,7 @@ fn now() -> DateTime<Utc> {
 
 fn item(number: u32, labels: &[&str], created_at: &str) -> RestIssue {
     RestIssue {
-        comments: 0,
+        comments: Some(0),
         number,
         title: Some("secret title".into()),
         labels: labels.iter().map(|l| (*l).to_string()).collect(),

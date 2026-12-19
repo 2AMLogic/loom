@@ -73,31 +73,189 @@ pub fn ci_pending(
     now: DateTime<Utc>,
     get: impl FnMut(backstop::CiRead, &str) -> Option<Value>,
 ) -> bool {
-    ci_pending_required(sha, now, &[], get)
+    ci_gate(sha, now, get).pending()
 }
 
-/// [`ci_pending`], also holding a head while a context the base branch
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CiGateFacts {
+    pub state: Option<backstop::CiState>,
+    pub settled_red: bool,
+    pub check_runs: usize,
+    pub statuses: usize,
+    pub pending_rows: usize,
+    pub cache_hit: bool,
+    /// An order-independent digest of every row read: each check run's
+    /// `(name, status, conclusion)` and each legacy status's
+    /// `(context, state)` (#16781). Two reads with the same counts but one
+    /// conclusion flipped differ; the same rows in another page order do
+    /// not. `0` when nothing was read.
+    pub rows_digest: u64,
+    /// Whether every row was read (#16781): no page read failed, the
+    /// check-run listing reached its `total_count` (not cut at
+    /// [`backstop::MAX_CHECK_RUN_PAGES`]), and the commit statuses were read
+    /// whole. Only a complete read may stand for the head's CI in an input
+    /// fingerprint.
+    pub complete: bool,
+}
+
+impl CiGateFacts {
+    #[must_use]
+    pub fn pending(&self) -> bool {
+        self.state == Some(backstop::CiState::Young) && !self.settled_red
+    }
+
+    #[must_use]
+    pub fn state_token(&self) -> &'static str {
+        match self.state {
+            Some(backstop::CiState::Young) => "young",
+            Some(backstop::CiState::Stuck) => "stuck",
+            Some(backstop::CiState::Settled) => "settled",
+            None => "unread",
+        }
+    }
+}
+
+#[derive(Default)]
+struct Rows {
+    observed: bool,
+    check_runs: usize,
+    statuses: usize,
+    pending_rows: usize,
+    /// One entry per row read, for [`CiGateFacts::rows_digest`].
+    entries: Vec<String>,
+    /// A page read returned nothing.
+    failed: bool,
+    /// The largest check-run `total_count` any page named; `None` when a
+    /// page named none.
+    runs_total: Option<u64>,
+    /// A check-run page named no `total_count`.
+    runs_total_missing: bool,
+    /// The combined status read whole: read, and listing its `total_count`.
+    statuses_whole: bool,
+}
+
+impl Rows {
+    fn observe(&mut self, kind: backstop::CiRead, page: &Value) {
+        self.observed = true;
+        let total = page.get("total_count").and_then(Value::as_u64);
+        match kind {
+            backstop::CiRead::CheckRuns => {
+                self.check_runs += backstop::check_runs_listed(page);
+                self.pending_rows += backstop::pending_check_runs(page).len();
+                match total {
+                    Some(t) => self.runs_total = Some(self.runs_total.map_or(t, |r| r.max(t))),
+                    None => self.runs_total_missing = true,
+                }
+                for row in page
+                    .get("check_runs")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    self.entries.push(format!(
+                        "c\t{}\t{}\t{}",
+                        name_of(row),
+                        field(row, "status"),
+                        field(row, "conclusion"),
+                    ));
+                }
+            }
+            backstop::CiRead::CommitStatus => {
+                let listed = page["statuses"].as_array().map_or(0, Vec::len);
+                self.statuses += listed;
+                self.pending_rows += backstop::pending_statuses(page).len();
+                self.statuses_whole = total.is_some_and(|t| listed as u64 >= t);
+                for row in page
+                    .get("statuses")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    self.entries.push(format!(
+                        "s\t{}\t{}",
+                        field(row, "context"),
+                        field(row, "state"),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// [`CiGateFacts::complete`].
+    fn complete(&self) -> bool {
+        !self.failed
+            && self.statuses_whole
+            && !self.runs_total_missing
+            && self.runs_total.is_some_and(|t| self.check_runs as u64 >= t)
+    }
+
+    /// [`CiGateFacts::rows_digest`]: SHA-256 over the sorted entries, so the
+    /// page order never matters and a repeated row still counts.
+    fn digest(&self) -> u64 {
+        use sha2::{Digest, Sha256};
+        if self.entries.is_empty() {
+            return 0;
+        }
+        let mut sorted: Vec<&str> = self.entries.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        let hash = Sha256::digest(sorted.join("\n").as_bytes());
+        let mut first = [0u8; 8];
+        first.copy_from_slice(&hash[..8]);
+        u64::from_be_bytes(first)
+    }
+}
+
+/// A row's string `key`, empty when absent or null.
+fn field<'a>(row: &'a Value, key: &str) -> &'a str {
+    row.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+pub fn ci_gate(
+    sha: &str,
+    now: DateTime<Utc>,
+    get: impl FnMut(backstop::CiRead, &str) -> Option<Value>,
+) -> CiGateFacts {
+    ci_gate_required(sha, now, &[], get)
+}
+
+/// [`ci_gate`], also holding a head while a context the base branch
 /// `required`s has not registered on it, for [`backstop::PENDING_EXEMPT_HOURS`]
 /// after CI began there ([`backstop::ci_state_required`], #16721): the
 /// Judge's `wait-checks` snapshot waits on such a context, so a step drawn
 /// onto it only hands back `ci_pending`. Past the cap the head is served as
-/// any stuck CI is. An empty `required` is [`ci_pending`].
-pub fn ci_pending_required(
+/// any stuck CI is. An empty `required` is [`ci_gate`].
+pub fn ci_gate_required(
     sha: &str,
     now: DateTime<Utc>,
     required: &[String],
     mut get: impl FnMut(backstop::CiRead, &str) -> Option<Value>,
-) -> bool {
+) -> CiGateFacts {
     let mut read: HashMap<String, Option<Value>> = HashMap::new();
+    let mut rows = Rows::default();
     let mut once = |kind: backstop::CiRead, path: &str| {
-        read.entry(path.to_string())
-            .or_insert_with(|| get(kind, path))
-            .clone()
+        if let Some(v) = read.get(path) {
+            return v.clone();
+        }
+        let v = get(kind, path);
+        match &v {
+            Some(page) => rows.observe(kind, page),
+            None => rows.failed = true,
+        }
+        read.insert(path.to_string(), v.clone());
+        v
     };
-    if backstop::ci_state_required(sha, now, required, &mut once) != backstop::CiState::Young {
-        return false;
+    let state = backstop::ci_state_required(sha, now, required, &mut once);
+    let settled_red = state == backstop::CiState::Young && settles_red_mid_run(sha, &mut once);
+    CiGateFacts {
+        state: rows.observed.then_some(state),
+        settled_red,
+        check_runs: rows.check_runs,
+        statuses: rows.statuses,
+        pending_rows: rows.pending_rows,
+        cache_hit: false,
+        rows_digest: rows.digest(),
+        complete: rows.complete(),
     }
-    !settles_red_mid_run(sha, &mut once)
 }
 
 /// Whether a `forge wait-checks --settle-red` snapshot of `sha` would settle
@@ -189,7 +347,7 @@ pub(super) fn required_cached(
     set
 }
 
-type Cache = Mutex<HashMap<(PathBuf, String), (bool, Instant)>>;
+type Cache = Mutex<HashMap<(PathBuf, String), (CiGateFacts, Instant)>>;
 
 fn cache() -> &'static Cache {
     static CACHE: OnceLock<Cache> = OnceLock::new();
@@ -198,21 +356,27 @@ fn cache() -> &'static Cache {
 
 /// `read()`'s answer for head `sha` of the repository at `root`, reused for
 /// [`CACHE_TTL`]. Expired entries are dropped on every miss.
-pub(super) fn cached(root: &Path, sha: &str, read: impl FnOnce() -> bool) -> bool {
+pub(super) fn cached(root: &Path, sha: &str, read: impl FnOnce() -> CiGateFacts) -> CiGateFacts {
     let key = (root.to_path_buf(), sha.to_string());
     let now = Instant::now();
     let hit = cache().lock().ok().and_then(|c| c.get(&key).copied());
-    if let Some((pending, at)) = hit {
+    if let Some((facts, at)) = hit {
         if now.duration_since(at) < CACHE_TTL {
-            return pending;
+            return CiGateFacts {
+                cache_hit: true,
+                ..facts
+            };
         }
     }
-    let pending = read();
+    let facts = CiGateFacts {
+        cache_hit: false,
+        ..read()
+    };
     if let Ok(mut c) = cache().lock() {
         c.retain(|_, (_, at)| now.duration_since(*at) < CACHE_TTL);
-        c.insert(key, (pending, now));
+        c.insert(key, (facts, now));
     }
-    pending
+    facts
 }
 
 /// The cached answer for head `sha` of the repository at `root`, when one is
@@ -221,7 +385,17 @@ pub(super) fn cached(root: &Path, sha: &str, read: impl FnOnce() -> bool) -> boo
 pub fn cached_answer(root: &Path, sha: &str) -> Option<bool> {
     let key = (root.to_path_buf(), sha.to_string());
     let hit = cache().lock().ok().and_then(|c| c.get(&key).copied())?;
-    (hit.1.elapsed() < CACHE_TTL).then_some(hit.0)
+    (hit.1.elapsed() < CACHE_TTL).then_some(hit.0.pending())
+}
+
+/// The cached facts for head `sha` of the repository at `root` with the
+/// instant they were read, when still fresh; never reads (#16781). A cache
+/// hit keeps the original read instant, so a caller can tell a read made in
+/// its own pass from one an earlier pass left.
+pub fn cached_facts(root: &Path, sha: &str) -> Option<(CiGateFacts, Instant)> {
+    let key = (root.to_path_buf(), sha.to_string());
+    let hit = cache().lock().ok().and_then(|c| c.get(&key).copied())?;
+    (hit.1.elapsed() < CACHE_TTL).then_some(hit)
 }
 
 /// Forget every cached answer (tests that change CI under one head).

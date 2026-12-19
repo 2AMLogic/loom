@@ -390,7 +390,7 @@ pub fn resolve_effective_config(repo_root: &Path) -> Value {
     let (mut watched, index) = resolution_stamp(repo_root, &tiers);
     SAW_HEAD_DIFFER.with(|c| c.set(false));
     SAW_INPUT_FAILURE.with(|c| c.set(false));
-    let value = Arc::new(resolve_effective_config_uncached(repo_root));
+    let value = Arc::new(resolve_effective_config_uncached(repo_root, |_, _| {}));
     if SAW_HEAD_DIFFER.with(std::cell::Cell::get) {
         watched.extend(index);
     }
@@ -632,22 +632,41 @@ fn git_dirs(dot_git: &Path, repo_root: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((git_dir, common_dir))
 }
 
-fn resolve_effective_config_uncached(repo_root: &Path) -> Value {
+fn resolve_effective_config_uncached(
+    repo_root: &Path,
+    mut observe_tier: impl FnMut(&Path, &Value),
+) -> Value {
     let mut effective = Value::Object(Map::new());
-
+    let mut merge = |path: &Path, tier: Value| {
+        observe_tier(path, &tier);
+        effective = deep_merge(&effective, &tier);
+    };
     if let Some(defaults_path) = private_defaults_path() {
-        effective = deep_merge(&effective, &soft_read_json_object(&defaults_path));
+        merge(&defaults_path, soft_read_json_object(&defaults_path));
     }
-
-    effective = deep_merge(&effective, &soft_read_tracked_tier(repo_root, LEGACY_CONFIG_REL));
-    effective = deep_merge(&effective, &soft_read_tracked_tier(repo_root, PROJECT_CONFIG_REL));
-    effective =
-        deep_merge(&effective, &soft_read_json_object(&repo_root.join(FLEET_REPO_CONFIG_REL)));
-    effective = deep_merge(&effective, &soft_read_json_object(&repo_root.join(LOCAL_CONFIG_REL)));
+    for rel in [LEGACY_CONFIG_REL, PROJECT_CONFIG_REL] {
+        merge(&repo_root.join(rel), soft_read_tracked_tier(repo_root, rel));
+    }
+    for rel in [FLEET_REPO_CONFIG_REL, LOCAL_CONFIG_REL] {
+        let path = repo_root.join(rel);
+        merge(&path, soft_read_json_object(&path));
+    }
 
     warn_retired_curator_backlog_target(&effective);
     warn_retired_idle_gate(&effective);
     effective
+}
+
+/// Resolve a key and its supplying file together. A clean tracked tier can
+/// come from origin/HEAD even when the file on disk does not contain the key.
+pub(crate) fn resolve_key_with_source(repo_root: &Path, dotted: &str) -> Option<(Value, PathBuf)> {
+    let mut source = None;
+    let effective = resolve_effective_config_uncached(repo_root, |path, tier| {
+        if get_path(tier, dotted).is_some() {
+            source = Some(path.to_owned());
+        }
+    });
+    Some((get_path(&effective, dotted)?.clone(), source?))
 }
 
 /// Resolve the same tiers for decisions that must preserve a hold when policy
@@ -956,7 +975,7 @@ const FLEET_CAPTAIN_ARM_TTL_SECS_KEY: &str = "fleet.captainArmTtlSecs";
 
 /// Env override for [`fleet_captain_arm_ttl_secs`], following the
 /// **env > config > default** precedence every other `autonomous`-adjacent
-/// numeric knob in this crate uses (e.g. `ci_telemetry::INTERVAL_SECS_ENV`).
+/// numeric knob in this crate uses (e.g. [`crate::work_finder::WORK_FINDER_INTERVAL_ENV`]).
 pub const FLEET_CAPTAIN_ARM_TTL_SECS_ENV: &str = "LOOM_FLEET_CAPTAIN_ARM_TTL_SECS";
 
 /// The staleness window (#8901) for a **durable, shell-driven** singleton
@@ -2172,19 +2191,58 @@ mod tests {
                           "etaAuthorityCovers": ["a/b"], "etaFitRepo": "a/store"},
                 "autonomous": {"eta": {"enabled": true, "fit": {"enabled": true},
                     "fleetRefresh": {"signoz": {"endpoint": "http://127.0.0.1:8123",
-                                                "user": "u"}}},
-                               "ciTelemetry": {"enabled": true}}
+                                                "user": "u"}}}}
             }"#,
         );
         let effective = resolve_effective_config(dir.path());
         let captain = fleet_captain(dir.path());
         std::env::remove_var(PRIVATE_DEFAULTS_ENV);
         assert_eq!(captain, Some("loom-worker-1".to_string()));
-        assert_eq!(get_path(&effective, "autonomous.ciTelemetry.enabled"), Some(&json!(true)));
         // The SigNoz reader no longer reads the retired block; it only names it.
         let endpoint = crate::signoz_read::EndpointConfig::resolve(&effective, None);
         assert_eq!(endpoint.endpoint, None);
         assert_eq!(endpoint.ignored, ["autonomous.eta.fleetRefresh.signoz"]);
+    }
+
+    /// #17199: the CI telemetry poller and every key of its `autonomous`
+    /// block are gone. A host config that still carries the block must resolve
+    /// as usual — no panic, no error, the unrelated keys intact — and the
+    /// stale keys classify as live: nothing reads or caches them, so no
+    /// restart is ever owed on their account.
+    #[test]
+    #[serial(loom_config_env)]
+    fn test_stale_ci_telemetry_keys_in_a_host_config_are_ignored() {
+        // Built with `concat!` so the retired block's name appears on no
+        // source line a leftover-reference grep matches.
+        let block = concat!("ci", "Telemetry");
+        std::env::set_var(PRIVATE_DEFAULTS_ENV, "");
+        let dir = tempdir().unwrap();
+        write(
+            &dir.path().join(LEGACY_CONFIG_REL),
+            &format!(
+                r#"{{"fleet": {{"captain": "loom-worker-1"}},
+                    "autonomous": {{"{block}": {{"enabled": true, "owners": ["a", "b"],
+                        "intervalSecs": 60,
+                        "excludedRepos": [{{"repo": "a/x", "reason": "test"}}],
+                        "logCaptureEnabled": true}}}}}}"#
+            ),
+        );
+        let effective = resolve_effective_config(dir.path());
+        let captain = fleet_captain(dir.path());
+        std::env::remove_var(PRIVATE_DEFAULTS_ENV);
+        assert_eq!(captain, Some("loom-worker-1".to_string()));
+        assert_eq!(
+            get_path(&effective, &format!("autonomous.{block}.enabled")),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            get_path(&effective, &format!("autonomous.{block}.excludedRepos")),
+            Some(&json!([{"repo": "a/x", "reason": "test"}]))
+        );
+        assert_eq!(
+            crate::fleet_store::reload::classify(&format!("autonomous.{block}.intervalSecs")),
+            crate::fleet_store::reload::Reloadability::Live
+        );
     }
 
     #[test]

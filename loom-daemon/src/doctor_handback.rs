@@ -141,6 +141,10 @@ pub fn decide(read: Option<&Snapshot>, expected_head: &str) -> Plan {
 pub trait Forge {
     /// A fresh (uncached) read of the PR's labels and head.
     fn read(&mut self) -> Option<Snapshot>;
+    /// Bind a granted pass to the verified head before queuing its review.
+    fn record_grant_head(&mut self, _head: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// Try the exact held-approval route where the ordinary decision sees an
     /// advanced verdict label. Other shapes retain the ordinary handback.
     fn held_approval(&mut self, _expected_head: &str) -> Option<Outcome> {
@@ -369,7 +373,13 @@ fn release_claim(forge: &mut impl Forge) -> Result<(), String> {
 /// Read, decide, write add-first, re-read and verify.
 pub fn run(forge: &mut impl Forge, expected_head: &str) -> Outcome {
     let pre = forge.read();
-    match decide(pre.as_ref(), expected_head) {
+    let plan = decide(pre.as_ref(), expected_head);
+    if matches!(plan, Plan::HandBack | Plan::AlreadyAdvanced(_)) {
+        if let Err(why) = forge.record_grant_head(expected_head) {
+            return Outcome::Failed(why);
+        }
+    }
+    match plan {
         Plan::Unreadable => {
             Outcome::Failed("the PR's labels or head could not be read; wrote nothing".into())
         }

@@ -1,17 +1,31 @@
 //! Tests for the per-pass disposition of a stale workspace the pass did not
-//! resync (#14848): every W1/W3 workspace a Write pass leaves behind gets
-//! exactly one WARN per pass carrying why — the deferral that kept the write
-//! half from it, or the reason its attempt, backoff or skip already recorded
-//! — so a dispatch hold and its cause read together.
+//! resync (#14848, #17383): every W1/W3 workspace a Write pass leaves behind
+//! carries its reason in `report.reason`. Abnormal stops and refusals warn per
+//! workspace; routine attempt-slot and classification-budget deferrals log per
+//! workspace at DEBUG with a single per-pass INFO summary. A workspace skipped
+//! for an active backoff alone is DEBUG with no summary (#17451), unless the
+//! host gate refused, which stays WARN.
 
 use super::*;
 use crate::test_log_capture::capture_logs;
 
-/// The WARN lines, of one pass's capture, that name a workspace as not
+/// The per-workspace lines, of one pass's capture, that name a workspace as not
 /// resynced this pass.
 fn waits(logs: &[(log::Level, String)]) -> Vec<&(log::Level, String)> {
     logs.iter()
         .filter(|(_, m)| m.contains("not resynced this pass"))
+        .collect()
+}
+
+fn deferred_summaries(logs: &[(log::Level, String)]) -> Vec<&(log::Level, String)> {
+    logs.iter()
+        .filter(|(_, m)| m.contains("deferred to a later pass"))
+        .collect()
+}
+
+fn warnings_or_errors(logs: &[(log::Level, String)]) -> Vec<&(log::Level, String)> {
+    logs.iter()
+        .filter(|(l, _)| matches!(l, log::Level::Error | log::Level::Warn))
         .collect()
 }
 
@@ -38,15 +52,23 @@ fn an_offline_pass_warns_for_every_stale_workspace_each_pass_and_resynces_when_b
         let (logs, pass) =
             capture_logs_pass(|| host.pass_over(&roots, Mode::Write, &|| Ok(()), floor));
         // The three unreachable ones carry their backoff; the fourth names
-        // the offline scan. One WARN each, every pass.
+        // the offline scan. The first pass warns for each: every failure is
+        // fresh. The second still warns for the offline scan, but the three
+        // remotes are skipped for their backoff alone, which is DEBUG
+        // (#17451).
         let lines = waits(&logs);
         assert_eq!(lines.len(), 4, "pass {pass_n}: {logs:?}");
-        assert!(lines.iter().all(|(l, _)| *l == log::Level::Warn), "{logs:?}");
+        let in_backoff = |m: &str| m.contains("backoff until");
+        for (level, message) in &lines {
+            let expected = if pass_n == 0 || !in_backoff(message) {
+                log::Level::Warn
+            } else {
+                log::Level::Debug
+            };
+            assert_eq!(*level, expected, "pass {pass_n}: {logs:?}");
+        }
         assert_eq!(
-            lines
-                .iter()
-                .filter(|(_, m)| m.contains("backoff until"))
-                .count(),
+            lines.iter().filter(|(_, m)| in_backoff(m)).count(),
             3,
             "pass {pass_n}: {logs:?}"
         );
@@ -60,6 +82,7 @@ fn an_offline_pass_warns_for_every_stale_workspace_each_pass_and_resynces_when_b
             .filter(|(_, m)| m.contains("remote checks are suspended after unanswered probes"))
             .count();
         assert_eq!(offline, 1, "pass {pass_n}: {logs:?}");
+        assert!(deferred_summaries(&logs).is_empty(), "pass {pass_n}: {logs:?}");
         // The report carries the current-pass reason too.
         let held = &pass.workspaces[3];
         assert_eq!(held.state, WState::W3, "{held:?}");
@@ -82,13 +105,24 @@ fn an_offline_pass_warns_for_every_stale_workspace_each_pass_and_resynces_when_b
     let states: Vec<WState> = pass.workspaces.iter().map(|w| w.state).collect();
     assert_eq!(states, vec![WState::W0, WState::W3, WState::W3, WState::W3], "{pass:?}");
     assert_eq!(fx.origin_commits(), commits + 1, "the resync was attempted");
-    // One attempt per pass: the rest name the slot it took.
+    // One attempt per pass: the rest name the slot it took at DEBUG with one
+    // per-pass INFO summary and no WARNs.
+    assert!(warnings_or_errors(&logs).is_empty(), "{logs:?}");
     let lines = waits(&logs);
     assert_eq!(lines.len(), 3, "{logs:?}");
     assert!(
-        lines
-            .iter()
-            .all(|(_, m)| m.contains("one attempt went to an earlier stale workspace")),
+        lines.iter().all(|(l, m)| {
+            *l == log::Level::Debug && m.contains("one attempt went to an earlier stale workspace")
+        }),
+        "{logs:?}"
+    );
+    let summaries = deferred_summaries(&logs);
+    assert_eq!(summaries.len(), 1, "{logs:?}");
+    assert_eq!(summaries[0].0, log::Level::Info, "{logs:?}");
+    assert!(
+        summaries[0]
+            .1
+            .contains("3 stale workspace(s) deferred to a later pass (3 attempt-slot)"),
         "{logs:?}"
     );
     for deferred in &pass.workspaces[1..] {
@@ -142,7 +176,9 @@ fn a_pass_past_its_deadline_names_it_for_each_stale_workspace() {
         capture_logs_pass(|| host.pass_with(Mode::Write, &|| Ok(()), Some("0.19.850")));
     let lines = waits(&logs);
     assert_eq!(lines.len(), 1, "{logs:?}");
+    assert_eq!(lines[0].0, log::Level::Warn, "{logs:?}");
     assert!(lines[0].1.contains("the pass was past its deadline"), "{logs:?}");
+    assert!(deferred_summaries(&logs).is_empty(), "{logs:?}");
     let report = only(&pass);
     assert_eq!(report.state, WState::W3, "{report:?}");
     assert_eq!(reason(report), "not attempted this pass: the pass was past its deadline");
@@ -170,15 +206,27 @@ fn a_stale_workspace_the_classification_budget_skipped_carries_the_deferral() {
     assert_eq!(reason(only(&check)), "");
 
     // The next Write pass spends its classification budget before the
-    // workspace: the carried verdict gets a current-pass reason and one WARN.
+    // workspace: the carried verdict gets a current-pass reason, logs at DEBUG
+    // with one INFO summary, and emits no WARN.
     host.budget.set(0);
     let (logs, pass) = capture_logs_pass(|| host.pass());
+    assert!(warnings_or_errors(&logs).is_empty(), "{logs:?}");
     let lines = waits(&logs);
     assert_eq!(lines.len(), 1, "{logs:?}");
+    assert_eq!(lines[0].0, log::Level::Debug, "{logs:?}");
     assert!(
         lines[0]
             .1
             .contains("the classification budget was spent before it"),
+        "{logs:?}"
+    );
+    let summaries = deferred_summaries(&logs);
+    assert_eq!(summaries.len(), 1, "{logs:?}");
+    assert_eq!(summaries[0].0, log::Level::Info, "{logs:?}");
+    assert!(
+        summaries[0]
+            .1
+            .contains("1 stale workspace(s) deferred to a later pass (1 classification-budget)"),
         "{logs:?}"
     );
     let report = only(&pass);
@@ -194,6 +242,7 @@ fn a_stale_workspace_the_classification_budget_skipped_carries_the_deferral() {
     host.budget.set(u32::MAX);
     let (logs, pass) = capture_logs_pass(|| host.pass());
     assert!(waits(&logs).is_empty(), "{logs:?}");
+    assert!(deferred_summaries(&logs).is_empty(), "{logs:?}");
     assert_eq!(only(&pass).state, WState::W0, "{pass:?}");
     assert_eq!(fx.origin_commits(), commits + 1);
 }
@@ -235,6 +284,7 @@ fn a_claim_held_by_another_host_is_warned_with_its_reason() {
     let (logs, pass) = capture_logs_pass(|| host.pass());
     let lines = waits(&logs);
     assert_eq!(lines.len(), 1, "{logs:?}");
+    assert_eq!(lines[0].0, log::Level::Warn, "{logs:?}");
     assert!(lines[0].1.contains("claim held by host-x since "), "{logs:?}");
     assert_eq!(reason(only(&pass)), "claim held by host-x since 2026-10-08T12:00:00Z");
 }
@@ -251,6 +301,7 @@ fn a_loop_bound_refusal_keeps_its_once_only_alert_and_warns_each_pass() {
         let (logs, pass) = capture_logs_pass(|| host.pass());
         let lines = waits(&logs);
         assert_eq!(lines.len(), 1, "pass {pass_n}: {logs:?}");
+        assert_eq!(lines[0].0, log::Level::Warn, "pass {pass_n}: {logs:?}");
         assert!(lines[0].1.contains("resync-loop"), "pass {pass_n}: {logs:?}");
         let errors = logs
             .iter()
@@ -280,11 +331,13 @@ fn an_open_breaker_is_warned_as_the_breaker_not_as_unanswered_probes() {
         let (logs, pass) = capture_logs_pass(|| host.pass());
         let lines = waits(&logs);
         assert_eq!(lines.len(), 1, "pass {pass_n}: {logs:?}");
+        assert_eq!(lines[0].0, log::Level::Warn, "pass {pass_n}: {logs:?}");
         assert!(
             lines[0].1.contains("the forge rate-limit breaker is open"),
             "pass {pass_n}: {logs:?}"
         );
         assert!(!lines[0].1.contains("unanswered"), "pass {pass_n}: {logs:?}");
+        assert!(deferred_summaries(&logs).is_empty(), "pass {pass_n}: {logs:?}");
         assert_eq!(network(&pass), (0, 0, 0));
         assert_eq!(only(&pass).state, WState::W1, "{pass:?}");
         host.advance(INTERVAL);
@@ -443,4 +496,229 @@ fn a_w3_refused_by_a_peer_claim_recovers_to_its_pr_once_the_peer_releases_it() {
             fx.forge.refs.borrow_mut().remove(CLAIM_REF);
         },
     );
+}
+
+#[test]
+fn attempt_slot_and_budget_deferrals_emit_one_info_summary_and_no_warns() {
+    let fx = Fixture::new(STALE);
+    let host = Host::new(&fx, "host-a");
+    let roots = [
+        host.root.clone(),
+        fx.clone_as("slot-1"),
+        fx.clone_as("slot-2"),
+        fx.clone_as("budget-1"),
+        fx.clone_as("budget-2"),
+    ];
+
+    let check = host.pass_over(&roots, Mode::Check, &|| Ok(()), None);
+    assert!(check.workspaces.iter().all(|w| w.state == WState::W1), "{check:?}");
+
+    host.budget.set(3);
+    let (logs, pass) = capture_logs_pass(|| host.pass_over(&roots, Mode::Write, &|| Ok(()), None));
+    let states: Vec<WState> = pass.workspaces.iter().map(|w| w.state).collect();
+    assert_eq!(
+        states,
+        vec![WState::W0, WState::W1, WState::W1, WState::W1, WState::W1],
+        "{pass:?}"
+    );
+    for deferred in &pass.workspaces[1..3] {
+        assert_eq!(
+            reason(deferred),
+            "not attempted this pass: the pass's one attempt went to an earlier stale workspace",
+            "{deferred:?}"
+        );
+    }
+    for deferred in &pass.workspaces[3..5] {
+        assert_eq!(
+            reason(deferred),
+            "not checked this pass: the classification budget was spent before it; it keeps its \
+             last verdict and is first next pass",
+            "{deferred:?}"
+        );
+    }
+    assert!(warnings_or_errors(&logs).is_empty(), "{logs:?}");
+    let lines = waits(&logs);
+    assert_eq!(lines.len(), 4, "{logs:?}");
+    assert!(lines.iter().all(|(l, _)| *l == log::Level::Debug), "{logs:?}");
+    let summaries = deferred_summaries(&logs);
+    assert_eq!(summaries.len(), 1, "{logs:?}");
+    assert_eq!(summaries[0].0, log::Level::Info, "{logs:?}");
+    assert!(
+        summaries[0].1.contains(
+            "4 stale workspace(s) deferred to a later pass (2 attempt-slot, 2 \
+             classification-budget)"
+        ),
+        "{logs:?}"
+    );
+}
+
+#[test]
+fn claim_failure_stays_warn_while_trailing_slot_deferrals_emit_one_info_summary() {
+    let fx = Fixture::new(STALE);
+    let host = Host::new(&fx, "host-a");
+    let roots = [
+        host.root.clone(),
+        fx.clone_as("slot-1"),
+        fx.clone_as("slot-2"),
+    ];
+    fx.forge
+        .fault("POST repos/acme/app/git/commits", Fault::Status(503));
+
+    let (logs, pass) = capture_logs_pass(|| host.pass_over(&roots, Mode::Write, &|| Ok(()), None));
+    assert!(pass.workspaces.iter().all(|w| w.state == WState::W1), "{pass:?}");
+    assert!(reason(&pass.workspaces[0]).contains("backoff until "), "{pass:?}");
+    for deferred in &pass.workspaces[1..] {
+        assert_eq!(
+            reason(deferred),
+            "not attempted this pass: the pass's one attempt went to an earlier stale workspace",
+            "{deferred:?}"
+        );
+    }
+    let lines = waits(&logs);
+    assert_eq!(lines.len(), 3, "{logs:?}");
+    let warn_waits: Vec<_> = lines
+        .iter()
+        .filter(|(l, _)| *l == log::Level::Warn)
+        .collect();
+    let debug_waits: Vec<_> = lines
+        .iter()
+        .filter(|(l, _)| *l == log::Level::Debug)
+        .collect();
+    assert_eq!(warn_waits.len(), 1, "{logs:?}");
+    assert!(warn_waits[0].1.contains("backoff until "), "{logs:?}");
+    assert_eq!(debug_waits.len(), 2, "{logs:?}");
+    assert!(
+        debug_waits
+            .iter()
+            .all(|(_, m)| m.contains("one attempt went to an earlier stale workspace")),
+        "{logs:?}"
+    );
+    let summaries = deferred_summaries(&logs);
+    assert_eq!(summaries.len(), 1, "{logs:?}");
+    assert_eq!(summaries[0].0, log::Level::Info, "{logs:?}");
+    assert!(
+        summaries[0]
+            .1
+            .contains("2 stale workspace(s) deferred to a later pass (2 attempt-slot)"),
+        "{logs:?}"
+    );
+}
+
+#[test]
+fn a_budget_deferral_under_a_host_gate_refusal_stays_warn() {
+    let fx = Fixture::new(STALE);
+    let host = Host::new(&fx, "host-a");
+    let check = host.pass_with(Mode::Check, &|| Ok(()), None);
+    assert_eq!(only(&check).state, WState::W1);
+
+    host.budget.set(0);
+    let (logs, pass) =
+        capture_logs_pass(|| host.pass_with(Mode::Write, &|| Err(NotCurrent::Draining), None));
+    let report = only(&pass);
+    assert_eq!(report.state, WState::W1, "{report:?}");
+    assert!(
+        reason(report).contains("the classification budget was spent before it"),
+        "{report:?}"
+    );
+    assert!(reason(report).contains(&NotCurrent::Draining.host_note()), "{report:?}");
+    let lines = waits(&logs);
+    assert_eq!(lines.len(), 1, "{logs:?}");
+    assert_eq!(lines[0].0, log::Level::Warn, "{logs:?}");
+    assert!(deferred_summaries(&logs).is_empty(), "{logs:?}");
+}
+
+// ----------------------------------------------------------------------------
+// A workspace in active backoff is not re-warned each pass (#17451)
+// ----------------------------------------------------------------------------
+
+#[test]
+fn an_open_resync_pull_request_in_backoff_is_reported_each_pass_without_a_repeated_warning() {
+    let fx = Fixture::new(STALE);
+    refuse_main_only(&fx);
+    let host = Host::new(&fx, "host-a");
+    let floor = Some("0.19.850");
+    let pass = |host: &Host<'_>| host.pass_with(Mode::Write, &|| Ok(()), floor);
+    let branch = format!("chore/loom-resync-v{RUNNING}");
+
+    // The first pass: the refused push opened a PR. That diagnostic is WARN
+    // (#13465), and so is the disposition of a failure this pass recorded.
+    let (logs, first) = capture_logs_pass(|| pass(&host));
+    assert_eq!(only(&first).state, WState::W3, "{first:?}");
+    let until = t0() + ChronoDuration::hours(6);
+    let first_reason = reason(only(&first)).to_string();
+    assert!(
+        first_reason.starts_with(&format!(
+            "backoff until {}: push refused by a branch rule: ",
+            stamp(until)
+        )),
+        "{first_reason}"
+    );
+    assert!(first_reason.contains("resync pull request open: #1 "), "{first_reason}");
+    let diagnostic = |l: &&(log::Level, String)| {
+        l.1.contains("failure(s): push refused by a branch rule")
+            && l.1.contains("resync pull request open")
+    };
+    let diagnostics: Vec<_> = logs.iter().filter(diagnostic).collect();
+    assert_eq!(diagnostics.len(), 1, "{logs:?}");
+    assert_eq!(diagnostics[0].0, log::Level::Warn, "{logs:?}");
+    let lines = waits(&logs);
+    assert_eq!(lines.len(), 1, "{logs:?}");
+    assert_eq!(lines[0].0, log::Level::Warn, "{logs:?}");
+    assert_eq!(first.alerts.len(), 1, "the alert is raised while the PR is open");
+    let pushed = origin_branch(&fx, &branch);
+
+    // Every pass of a 60s cadence before the backoff ends reports the same
+    // reason, PR reference included, but emits no WARN or ERROR: the
+    // disposition is DEBUG, and there is no summary to repeat either.
+    for minutes in [1i64, 2, 10, 180, 359] {
+        host.now.set(t0() + ChronoDuration::minutes(minutes));
+        let (logs, waiting) = capture_logs_pass(|| pass(&host));
+        assert_eq!(reason(only(&waiting)), first_reason, "{logs:?}");
+        assert!(waiting.alerts.is_empty(), "{logs:?}");
+        assert!(warnings_or_errors(&logs).is_empty(), "{logs:?}");
+        assert!(deferred_summaries(&logs).is_empty(), "{logs:?}");
+        let lines = waits(&logs);
+        assert_eq!(lines.len(), 1, "{logs:?}");
+        assert_eq!(lines[0].0, log::Level::Debug, "{logs:?}");
+        assert!(
+            lines[0]
+                .1
+                .contains("W3, not resynced this pass: backoff until "),
+            "{logs:?}"
+        );
+        assert!(lines[0].1.contains("resync pull request open: #1 "), "{logs:?}");
+        assert_eq!(origin_branch(&fx, &branch), pushed, "no second branch or commit");
+    }
+    assert_eq!(fx.forge.pulls.borrow().len(), 1, "no second PR");
+}
+
+#[test]
+fn a_host_refusal_during_an_active_backoff_still_warns_each_pass() {
+    let fx = Fixture::new(STALE);
+    refuse_main_only(&fx);
+    let host = Host::new(&fx, "host-a");
+    let (logs, first) = capture_logs_pass(|| host.pass());
+    let first_reason = reason(only(&first)).to_string();
+    assert!(first_reason.contains("resync pull request open: #1 "), "{logs:?}");
+
+    // The host gate refuses while the backoff stands. The workspace is still
+    // skipped for the backoff alone, so the report says both, and the host's
+    // refusal keeps the disposition at WARN.
+    for minutes in [1i64, 61] {
+        host.now.set(t0() + ChronoDuration::minutes(minutes));
+        let (logs, pass) =
+            capture_logs_pass(|| host.pass_with(Mode::Write, &|| Err(NotCurrent::Draining), None));
+        let text = reason(only(&pass));
+        assert_eq!(
+            text,
+            format!("{}; {first_reason}", NotCurrent::Draining.host_note()),
+            "{logs:?}"
+        );
+        let lines = waits(&logs);
+        assert_eq!(lines.len(), 1, "{logs:?}");
+        assert_eq!(lines[0].0, log::Level::Warn, "{logs:?}");
+        assert!(lines[0].1.contains("backoff until "), "{logs:?}");
+        assert_eq!(network(&pass), (0, 0, 0), "a refused host asks nothing");
+    }
+    assert_eq!(fx.forge.pulls.borrow().len(), 1, "no second PR");
 }

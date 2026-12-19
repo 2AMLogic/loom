@@ -127,6 +127,8 @@ fn mark_champion_holds(root: &Path, gh: &Path, role: PrRole, rows: &mut [Value])
         return Ok(());
     }
     let policy = TrustPolicy::for_root(root);
+    // #17167: the thrash bound's streak length, read once per queue.
+    let thrash_heads = crate::hyperparams::review_thrash_heads(root);
     for row in rows.iter_mut() {
         let labels = row_labels(row);
         let shape = match role {
@@ -135,10 +137,33 @@ fn mark_champion_holds(root: &Path, gh: &Path, role: PrRole, rows: &mut [Value])
         };
         if shape {
             let number = row["number"].as_u64().context("PR number missing")?;
-            let trusted = trusted_comment_bodies(root, gh, number, &policy)?;
+            let records = trusted_comments(root, gh, number, &policy)?;
+            let bodies = crate::comment_trust::records::bodies(&records);
+            let block_id = crate::champion_hold::doctor_grant::block_id(row, number);
+            let cycle =
+                crate::champion_hold::doctor_grant::read(&records, &policy, &block_id).consumed;
+            let head = row.pointer("/head/sha").and_then(Value::as_str);
+            let released = crate::champion_hold::blocked_release_at(&records);
             row[super::CHAMPION_HOLD_FIELD] = Value::Bool(match role {
-                PrRole::Doctor => crate::champion_hold::doctor_may_work(&labels, &trusted),
-                _ => crate::champion_hold::judge_may_review(&labels, &trusted),
+                PrRole::Doctor => {
+                    !cycle.as_ref().is_some_and(|c| c.stops_doctor_at(head))
+                        && crate::champion_hold::doctor_may_work_since_release(
+                            &labels,
+                            &bodies,
+                            row["body"].as_str(),
+                            thrash_heads,
+                            released,
+                        )
+                }
+                _ => {
+                    crate::champion_hold::judge_may_review(&labels, &bodies)
+                        || (cycle.is_some_and(|c| c.review_at(head))
+                            && crate::champion_hold::grantable_park(
+                                row["body"].as_str().unwrap_or_default(),
+                                false,
+                                released,
+                            ))
+                }
             });
         }
     }
@@ -155,38 +180,6 @@ fn row_labels(row: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-/// The trusted comment bodies on PR `number`, oldest first (#9548): every
-/// page of the REST comment listing, filtered by `policy`.
-fn trusted_comment_bodies(
-    root: &Path,
-    gh: &Path,
-    number: u64,
-    policy: &TrustPolicy,
-) -> Result<Vec<String>> {
-    let mut bodies = Vec::new();
-    for page in 1.. {
-        let value = read(
-            root,
-            gh,
-            ops::COMMENT_LIST,
-            &format!("issues/{number}/comments?per_page=100&page={page}"),
-        )?;
-        let batch = value
-            .as_array()
-            .context("comment listing must be an array")?;
-        bodies.extend(
-            policy
-                .filter(batch.clone())
-                .into_iter()
-                .filter_map(|c| c["body"].as_str().map(str::to_string)),
-        );
-        if batch.len() < 100 {
-            break;
-        }
-    }
-    Ok(bodies)
 }
 
 /// Listing and fallback guard failures are errors, never an empty queue.
@@ -212,6 +205,36 @@ pub fn fetch_queue(root: &Path, gh: &Path, role: PrRole) -> Result<Vec<Value>> {
     }
     let trust = TrustPolicy::for_root(root);
     let mut queue = ordered_queue(rows, role, prefer_human_prs(root), &trust);
+    if role == PrRole::Doctor {
+        let thrash_heads = crate::hyperparams::review_thrash_heads(root);
+        queue.retain(|row| {
+            if !crate::work_finder::step_item::needs_orphan_stack_markers(
+                &row_labels(row),
+                row["base"]["ref"].as_str(),
+            ) {
+                return true;
+            }
+            let Some(number) = row["number"].as_u64() else {
+                return false;
+            };
+            match trusted_comments(root, gh, number, &trust) {
+                Ok(records) => {
+                    let bodies = crate::comment_trust::records::bodies(&records);
+                    let held = crate::work_finder::is_blocked_hold(&row_labels(row));
+                    crate::orphan_replace::replaced_by(&bodies).is_none()
+                        && if held {
+                            !crate::champion_hold::doctor_stopped(&bodies, thrash_heads)
+                        } else {
+                            !crate::champion_hold::doctor_cycle_capped(&bodies)
+                        }
+                }
+                Err(error) => {
+                    log::warn!("pr-queue: deferring stacked conflict PR #{number}: {error}");
+                    false
+                }
+            }
+        });
+    }
     if role == PrRole::Judge {
         let mut guarded = Vec::new();
         let mut reads = 0;
@@ -352,29 +375,52 @@ fn ci_pending_at_head(root: &Path, gh: &Path, row: &Value) -> bool {
     pending
 }
 
-/// The current head of PR `number` while CI is still running young at it,
-/// else `None`: the step draw's Judge spawn gate (#15972). A head that
-/// already has a completed failure a Judge can read mid-run is `None` too
-/// (#15946, the `ci_gate` rule). The gather's
-/// per-tick hold reads only the first few heads in item order and draws the
-/// rest unread, so a Judge step about to spawn asks for its own head first —
-/// one conditional `pulls/{number}` read for the head, then the per-head
-/// rule and cache ([`ci_pending_at_sha`]). Unreadable is not pending, like
-/// every read here, and neither is CI pending past the 6 h cap: stuck CI is
-/// reviewed (the `ci_gate` rule, [`ci_pending`]).
+/// The current head of PR `number` and whether CI is still running young at
+/// it, with what the gate read ([`CiGateReading`]): the step draw's Judge
+/// spawn gate (#15972) refuses on [`CiGateReading::pending_head`]. A head
+/// that already has a completed failure a Judge can read mid-run is not
+/// pending either (#15946, the `ci_gate` rule). The gather's per-tick hold
+/// reads only the first few heads in item order and draws the rest unread, so
+/// a Judge step about to spawn asks for its own head first — one conditional
+/// `pulls/{number}` read for the head, then the per-head rule and cache
+/// ([`ci_gate_on_base`]). Unreadable is not pending, like every read here,
+/// and neither is CI pending past the 6 h cap: stuck CI is reviewed (the
+/// `ci_gate` rule, [`ci_pending`]).
 ///
 /// The base branch's required contexts count too (#16721): one that has not
 /// registered on the head holds it like young pending CI, for the same 6 h
 /// from when CI began there, because the Judge's `wait-checks` snapshot
-/// waits on it ([`super::ci_gate::ci_pending_required`]).
-pub fn ci_pending_head(root: &Path, gh: &Path, number: u32) -> Option<String> {
-    let pr = read(root, gh, ops::PR_VIEW_STATE, &format!("pulls/{number}")).ok()?;
-    let head = pr.get("head")?.get("sha")?.as_str().map(str::to_string)?;
+/// waits on it ([`super::ci_gate::ci_gate_required`]).
+pub fn ci_pending_head(root: &Path, gh: &Path, number: u32) -> CiGateReading {
+    let pr = read(root, gh, ops::PR_VIEW_STATE, &format!("pulls/{number}")).ok();
+    let head = pr
+        .as_ref()
+        .and_then(|pr| pr.get("head")?.get("sha")?.as_str())
+        .map(str::to_string);
     let base = pr
-        .get("base")
-        .and_then(|b| b.get("ref"))
-        .and_then(Value::as_str);
-    ci_pending_on_base(root, gh, &head, base).then_some(head)
+        .as_ref()
+        .and_then(|pr| pr.get("base")?.get("ref")?.as_str());
+    let facts = match &head {
+        Some(sha) => ci_gate_on_base(root, gh, sha, base),
+        None => CiGateFacts::default(),
+    };
+    CiGateReading { head, facts }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CiGateReading {
+    pub head: Option<String>,
+    pub facts: CiGateFacts,
+}
+
+impl CiGateReading {
+    #[must_use]
+    pub fn pending_head(&self) -> Option<&str> {
+        self.facts
+            .pending()
+            .then_some(self.head.as_deref())
+            .flatten()
+    }
 }
 
 /// [`ci_pending_at_sha`] for a PR into `base`, whose required contexts are
@@ -382,12 +428,16 @@ pub fn ci_pending_head(root: &Path, gh: &Path, number: u32) -> Option<String> {
 /// `None` reads no required set: [`ci_pending_at_sha`] itself. Cached apart
 /// from it, so the draw's cheaper answer never stands in for this one.
 pub fn ci_pending_on_base(root: &Path, gh: &Path, sha: &str, base: Option<&str>) -> bool {
+    ci_gate_on_base(root, gh, sha, base).pending()
+}
+
+pub fn ci_gate_on_base(root: &Path, gh: &Path, sha: &str, base: Option<&str>) -> CiGateFacts {
     let Some(base) = base.filter(|b| !b.is_empty()) else {
-        return ci_pending_at_sha(root, gh, sha);
+        return ci_gate_at_sha(root, gh, sha);
     };
     super::ci_gate::cached(root, &format!("{sha}@{base}"), || {
         let required = required_contexts_on(root, gh, base);
-        super::ci_gate::ci_pending_required(sha, chrono::Utc::now(), &required, |kind, path| {
+        super::ci_gate::ci_gate_required(sha, chrono::Utc::now(), &required, |kind, path| {
             let op = match kind {
                 CiRead::CheckRuns => ops::CI_CHECK_RUNS_FOR_SHA,
                 CiRead::CommitStatus => ops::CI_COMMIT_STATUS,
@@ -420,8 +470,12 @@ fn required_contexts_on(root: &Path, gh: &Path, base: &str) -> Vec<String> {
 /// per-head cache. Unreadable is not pending. The one read behind both the
 /// role-runner gate above and the step draw's Judge hold (#12042).
 pub fn ci_pending_at_sha(root: &Path, gh: &Path, sha: &str) -> bool {
+    ci_gate_at_sha(root, gh, sha).pending()
+}
+
+pub fn ci_gate_at_sha(root: &Path, gh: &Path, sha: &str) -> CiGateFacts {
     super::ci_gate::cached(root, sha, || {
-        super::ci_gate::ci_pending(sha, chrono::Utc::now(), |kind, path| {
+        super::ci_gate::ci_gate(sha, chrono::Utc::now(), |kind, path| {
             let op = match kind {
                 CiRead::CheckRuns => ops::CI_CHECK_RUNS_FOR_SHA,
                 CiRead::CommitStatus => ops::CI_COMMIT_STATUS,

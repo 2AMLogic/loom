@@ -76,7 +76,7 @@ _loom_hook_log_dir() {
         local d=""
         d="$(git rev-parse --git-common-dir 2>/dev/null)" || d=""
         if [[ -n "$d" ]]; then
-            d="$(cd "$d/.." 2>/dev/null && pwd)" || d=""
+            d="$(CDPATH='' cd -- "$d/.." 2>/dev/null && pwd)" || d=""
         fi
         if [[ -n "$d" ]]; then
             HOOK_LOG_DIR="$d/.loom/logs"
@@ -120,6 +120,15 @@ fi
 if [[ -f "$SCRIPT_DIR/../scripts/lib/installed-file-guard.sh" ]]; then
     # shellcheck source=/dev/null
     source "$SCRIPT_DIR/../scripts/lib/installed-file-guard.sh" 2>/dev/null || true
+fi
+
+# Project-root resolver (#16397): $LOOM_PROJECT_ROOT, else the cwd's git root —
+# never SCRIPT_DIR/../.., which in a linked install is the Loom payload. Read by
+# the role-tool-policy check below for `--workspace`. Best-effort like the libs
+# above: with the lib absent the cwd stands in for the workspace.
+if [[ -f "$SCRIPT_DIR/../scripts/lib/repo-root.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "$SCRIPT_DIR/../scripts/lib/repo-root.sh" 2>/dev/null || true
 fi
 
 # Log a diagnostic error message (best-effort, never fails the script)
@@ -1857,8 +1866,11 @@ if [[ -n "${LOOM_ROLE:-}" ]]; then
     # Only heredoc bodies and named text flags (--body/-m/…) are blanked here:
     # the positional masking above also blanks quoted FILE operands, which would
     # hide `grep x "$HOME/.ssh/id_rsa"` from the matcher. The matcher itself
-    # tells a grep/rg pattern from a path.
-    RTP_OUT=$("${LOOM_DAEMON_SELF_BIN:-loom-daemon}" role-tool-policy check --roles-dir "$SCRIPT_DIR/../roles" --workspace "$SCRIPT_DIR/../.." --command "$(mask_data_flag_values "$(mask_var_assigned_heredoc_bodies "$(mask_cat_heredoc_bodies "$COMMAND")")")" 2>/dev/null) || RTP_RC=$?
+    # tells a grep/rg pattern from a path. --roles-dir stays THIS install's
+    # roles; --workspace is the consuming project (lib/repo-root.sh, #16397),
+    # whose `.loom/roles/<role>.json` is the first candidate.
+    RTP_WORKSPACE="$(_find_guard_root 2>/dev/null || echo "${LOOM_PROJECT_ROOT:-$PWD}")"
+    RTP_OUT=$("${LOOM_DAEMON_SELF_BIN:-loom-daemon}" role-tool-policy check --roles-dir "$SCRIPT_DIR/../roles" --workspace "$RTP_WORKSPACE" --command "$(mask_data_flag_values "$(mask_var_assigned_heredoc_bodies "$(mask_cat_heredoc_bodies "$COMMAND")")")" 2>/dev/null) || RTP_RC=$?
     if [[ "$RTP_RC" -eq 1 && "$RTP_OUT" == "BLOCKED [role-tool-policy]"* ]]; then
         deny "$RTP_OUT" "loom:role-tool-policy"
     elif [[ "$RTP_RC" -ne 0 && " architect auditor champion curator guide hermit judge " == *" $(printf '%s' "$LOOM_ROLE" | tr '[:upper:]_' '[:lower:]-') "* ]]; then
@@ -1911,12 +1923,24 @@ fi
 # 1, BLOCKED [cargo-shared-target]) when a worktree build with no explicit
 # target dir falls through to a shared build.target-dir (#10646; deny, not ask,
 # #11625: an ask is unanswerable headless and its reason never reaches the model).
+#
+# Session-owned scratch (#16718): the session id on THIS hook's stdin — the one
+# identity channel the model cannot write, and the one the rm-scope carve-out
+# in guard-destructive-generic.sh already trusts (#8460) — is forwarded as
+# LOOM_GUARD_SESSION_ID so the guard can admit a build into the session's own
+# `<scratch-root>/<session-id>` (created by `loom-daemon scratch dir`, proven
+# by its ownership marker). As ENV, not a flag: a daemon too old to read it
+# ignores an unknown variable, where an unknown flag is a clap exit 2 that the
+# block below treats as allow — the whole rule would go inert for the
+# hook/daemon version skew. Always set, empty when absent, so an ambient value
+# can never stand in for stdin.
 # =============================================================================
 
 # requires-daemon: cargo-target-dir optional   #11582 — `guard`; a daemon without the verb exits 2, which this block treats as allow (rule inert).
 if [[ "$GH_PR_MERGE_SCAN_TEXT" == *cargo* || "$GH_PR_MERGE_SCAN_TEXT" == *CARGO_TARGET_DIR* ]]; then
+    CTD_SESSION_ID=$(echo "$INPUT" | jq -r '.session_id // empty' 2>/dev/null) || CTD_SESSION_ID=""
     CTD_RC=0
-    CTD_OUT=$("${LOOM_DAEMON_SELF_BIN:-loom-daemon}" cargo-target-dir guard --cwd "${CWD:-.}" --for-command "$GH_PR_MERGE_SCAN_TEXT" 2>/dev/null) || CTD_RC=$?
+    CTD_OUT=$(LOOM_GUARD_SESSION_ID="$CTD_SESSION_ID" "${LOOM_DAEMON_SELF_BIN:-loom-daemon}" cargo-target-dir guard --cwd "${CWD:-.}" --for-command "$GH_PR_MERGE_SCAN_TEXT" 2>/dev/null) || CTD_RC=$?
     if [[ "$CTD_RC" -eq 1 && "$CTD_OUT" == "BLOCKED [cargo-target-dir]"* ]]; then
         deny "$CTD_OUT" "loom:cargo-target-dir"
     elif [[ "$CTD_RC" -eq 1 && "$CTD_OUT" == "BLOCKED [cargo-shared-target]"* ]]; then

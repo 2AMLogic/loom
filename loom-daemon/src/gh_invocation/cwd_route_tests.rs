@@ -61,6 +61,61 @@ fn an_explicit_path_a_repo_flag_and_a_lone_origin_placeholder_each_route() {
 }
 
 #[test]
+fn only_parsed_flags_steer_reader_routing() {
+    let path = "repos/acme/widget/issues";
+    for (args, expected) in [
+        (&["api", path, "--hostname=ghe.example.com"][..], None),
+        (
+            &[
+                "api",
+                path,
+                "--hostname=ghe.example.com",
+                "--hostname",
+                "github.com",
+            ],
+            None,
+        ),
+        (&["api", path, "--hostname"], None),
+        (&["api", path, "--hostname=GitHub.COM"], Some("acme/widget")),
+        (&["api", "-q", "-X", path], Some("acme/widget")),
+        (&["api", path, "-f", "a=b", "-H", "-X", "GET"], None),
+        (&["api", path, "--", "-X", "POST"], Some("acme/widget")),
+        (&["issue", "list", "--search", "-R"], Some("acme/checkout")),
+        (&["pr", "list", "--", "-R", "acme/other"], Some("acme/checkout")),
+        (&["issue", "view", "-c", "-R=acme/widget"], Some("acme/widget")),
+        (&["issue", "view", "-cR", "acme/widget"], Some("acme/widget")),
+    ] {
+        let inv = read_in(Path::new("/checkout"), args);
+        assert_eq!(
+            slug_of(&derive_with(&inv, &env(), &sole("acme/checkout"))),
+            expected,
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn issue_type_and_repo_branch_values_do_not_select_the_repository() {
+    let env = DeriveEnv {
+        gh_repo: Some("acme/env".into()),
+        ..env()
+    };
+    for (args, expected) in [
+        (&["issue", "list", "--type", "-R"][..], "acme/env"),
+        (&["repo", "view", "--branch", "feature/issue-15583"], "acme/checkout"),
+        (&["repo", "view", "-b", "feature/issue-15583"], "acme/checkout"),
+        (&["repo", "view", "-b", "feature/topic", "acme/explicit"], "acme/explicit"),
+    ] {
+        let inv = read_in(Path::new("/checkout"), args);
+        assert_eq!(
+            slug_of(&derive_with(&inv, &env, &sole("acme/checkout"))),
+            Some(expected),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
 fn loom_repo_wins_over_the_checkout_for_a_placeholder_read() {
     // The claim_reconciliation `issue_is_confirmed_closed` shape: gh_call::read
     // (GhTarget::None, cwd = root) of a placeholder path, on a host whose
@@ -585,8 +640,7 @@ fn a_shorthand_bundled_behind_include_is_still_seen() {
         args.extend_from_slice(rest);
         let d = derive_with(&read_in(&cwd, &args), &env(), &sole("acme/widget"));
         assert_eq!(d, Derivation::Writer, "{args:?}");
-        let words: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
-        assert_eq!(api_method(&words), expected, "{args:?}");
+        assert_eq!(crate::gh_invocation::route::api_request(rest).method, expected, "{args:?}");
     }
     for rest in [
         &["repos/acme/widget/issues/3", "-i"][..],
@@ -599,8 +653,7 @@ fn a_shorthand_bundled_behind_include_is_still_seen() {
         ],
         &["repos/acme/widget/issues/3", "-HiXPOST"],
     ] {
-        let words: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
-        assert_eq!(api_method(&words), "GET", "{rest:?}");
+        assert_eq!(crate::gh_invocation::route::api_request(rest).method, "GET", "{rest:?}");
     }
 }
 

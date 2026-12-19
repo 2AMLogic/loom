@@ -102,8 +102,8 @@ pub(crate) struct RenewLoopArgs {
     /// guard ages from here. Default: the loop's own start.
     #[arg(long)]
     pub(crate) leased_at: Option<DateTime<Utc>>,
-    /// A Doctor lease's claim-time head (#15967): kept on the marker at every
-    /// renewal. Absent for every other role.
+    /// A Doctor or Judge lease's claim-time head (#15967, #17488), kept on
+    /// the marker at every renewal.
     #[arg(long)]
     pub(crate) head: Option<String>,
     /// The lease's `runtime=` (#16709): kept on the marker at every renewal.
@@ -327,8 +327,8 @@ fn repo_of(root: &Path) -> String {
     lease_renewer::repo_identity(std::env::var("LOOM_REPO").ok().as_deref(), root)
 }
 
-/// Start the detached loop; returns the line to report. `head` is a Doctor
-/// lease's claim-time head (#15967), kept on the marker at every renewal.
+/// Start the detached loop; returns the line to report. `head` is the
+/// lease's claim-time head (#15967, #17488), kept on the marker at every renewal.
 pub(crate) fn spawn(
     ctx: &Ctx,
     comment_id: u64,

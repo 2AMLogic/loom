@@ -66,7 +66,9 @@
 //! Proactive availability may only ever *add* information; a probe that cannot
 //! read the signal must never take a working subscription out of rotation.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::Result;
 use chrono::{DateTime, TimeZone, Utc};
@@ -76,6 +78,7 @@ use super::check::{self, AccountResult, ProbeReport, EXHAUSTED_THRESHOLD};
 use super::codex_probe::SeatReading;
 use super::health::{self, AccountHealth, AvailabilityOutcome, HealthReason};
 use super::session_lifecycle::is_session_managed;
+use crate::observability::ops::quota::tail::{CursorAction, FileCursor, RangeSamples};
 
 /// Provider-namespaced ranking file name, written next to the provider-aware
 /// `account-health.json` this pool already keys on. The **contents** are the
@@ -260,7 +263,7 @@ fn find_rate_limits(
 
 /// Parse one window object. Returns `None` unless a usable `used_percent` is
 /// present — a window with no utilization number is no evidence at all.
-fn parse_window(value: &serde_json::Value, observed_at: DateTime<Utc>) -> Option<RateLimitWindow> {
+fn parse_window(value: &serde_json::Value) -> Option<(RateLimitWindow, Option<chrono::Duration>)> {
     let map = value.as_object()?;
     let used_percent = map
         .get("used_percent")
@@ -271,27 +274,25 @@ fn parse_window(value: &serde_json::Value, observed_at: DateTime<Utc>) -> Option
     let window_minutes = map
         .get("window_minutes")
         .and_then(serde_json::Value::as_u64);
-    let resets_at = map
+    let reset_after = map
         .get("resets_in_seconds")
         .and_then(serde_json::Value::as_i64)
-        .and_then(|secs| chrono::Duration::try_seconds(secs).map(|d| observed_at + d))
-        .or_else(|| {
-            // Some vintages report the absolute instant instead of a
-            // countdown. Accept either; never synthesize one from the other.
-            // codex-cli 0.156 writes it as an integer epoch (seconds), older
-            // ones as an RFC 3339 string (#8963).
-            map.get("resets_at").and_then(|raw| match raw {
-                serde_json::Value::String(text) => DateTime::parse_from_rfc3339(text)
-                    .ok()
-                    .map(|dt| dt.with_timezone(&Utc)),
-                other => other.as_i64().and_then(epoch_to_datetime),
-            })
-        });
-    Some(RateLimitWindow {
-        used_fraction: (used_percent / 100.0).min(1.0),
-        window_minutes,
-        resets_at,
-    })
+        .and_then(chrono::Duration::try_seconds);
+    // Older producers wrote an absolute reset instead of a countdown.
+    let resets_at = map.get("resets_at").and_then(|raw| match raw {
+        serde_json::Value::String(text) => DateTime::parse_from_rfc3339(text)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc)),
+        other => other.as_i64().and_then(epoch_to_datetime),
+    });
+    Some((
+        RateLimitWindow {
+            used_fraction: (used_percent / 100.0).min(1.0),
+            window_minutes,
+            resets_at,
+        },
+        reset_after,
+    ))
 }
 
 /// An epoch reset instant, in seconds — or milliseconds, which some producers
@@ -370,35 +371,57 @@ pub fn extract_usage_snapshot(
     text: &str,
     fallback_observed_at: DateTime<Utc>,
 ) -> Option<UsageSnapshot> {
-    for line in text.lines().rev() {
-        let line = line.trim();
-        if line.is_empty() || !line.contains("rate_limits") {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
+    text.lines()
+        .rev()
+        .find_map(|line| snapshot_line(line, fallback_observed_at).map(|(s, _)| s))
+}
+
+/// Preserve only the two decoded windows when the rollout uses file time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SnapshotWindows {
+    primary: Option<(RateLimitWindow, Option<chrono::Duration>)>,
+    secondary: Option<(RateLimitWindow, Option<chrono::Duration>)>,
+}
+
+impl SnapshotWindows {
+    fn at(self, observed_at: DateTime<Utc>) -> UsageSnapshot {
+        let resolve = |(mut window, after): (RateLimitWindow, Option<chrono::Duration>)| {
+            if let Some(delta) = after {
+                window.resets_at = observed_at.checked_add_signed(delta);
+            }
+            window
         };
-        let Some(limits) = find_rate_limits(&value) else {
-            continue;
-        };
-        let observed_at = line_timestamp(&value).unwrap_or(fallback_observed_at);
-        let primary = limits
-            .get("primary")
-            .and_then(|w| parse_window(w, observed_at));
-        let secondary = limits
-            .get("secondary")
-            .and_then(|w| parse_window(w, observed_at));
-        if primary.is_none() && secondary.is_none() {
-            continue;
-        }
-        let (primary, secondary) = slot_by_duration(primary, secondary);
-        return Some(UsageSnapshot {
+        let (primary, secondary) =
+            slot_by_duration(self.primary.map(resolve), self.secondary.map(resolve));
+        UsageSnapshot {
             observed_at,
             primary,
             secondary,
-        });
+        }
     }
-    None
+}
+
+fn snapshot_line(
+    line: &str,
+    fallback_observed_at: DateTime<Utc>,
+) -> Option<(UsageSnapshot, Option<SnapshotWindows>)> {
+    if !line.contains("rate_limits") {
+        return None;
+    }
+    let value = serde_json::from_str::<serde_json::Value>(line.trim()).ok()?;
+    let limits = find_rate_limits(&value)?;
+    let windows = SnapshotWindows {
+        primary: limits.get("primary").and_then(parse_window),
+        secondary: limits.get("secondary").and_then(parse_window),
+    };
+    if windows.primary.is_none() && windows.secondary.is_none() {
+        return None;
+    }
+    let timestamp = line_timestamp(&value);
+    Some((
+        windows.at(timestamp.unwrap_or(fallback_observed_at)),
+        timestamp.is_none().then_some(windows),
+    ))
 }
 
 /// Every `rollout-*.jsonl` under `<profile>/sessions/`, newest first, as
@@ -461,25 +484,198 @@ fn system_time_to_utc(at: std::time::SystemTime) -> DateTime<Utc> {
     Utc.timestamp_opt(secs, 0).single().unwrap_or_else(Utc::now)
 }
 
-/// Read the tail of `path` (at most [`MAX_TAIL_BYTES`]), dropping a leading
-/// partial line so the caller only ever parses whole records.
-fn read_tail(path: &Path) -> Option<String> {
+/// Upper bound on cached rollout snapshot cursors kept in memory.
+const MAX_CACHED_SNAPSHOTS: usize = 4_096;
+
+#[derive(Debug, Clone, PartialEq)]
+struct CachedSnapshot {
+    cursor: FileCursor,
+    // Sample the winning record and the old EOF, even with padding between them.
+    range: RangeSamples,
+    ends_with_newline: bool,
+    // Untimestamped records resolve countdowns against the current file mtime.
+    file_timed: Option<SnapshotWindows>,
+    snapshot: Option<UsageSnapshot>,
+}
+
+#[derive(Debug, Default)]
+struct SnapshotCursorCache {
+    entries: HashMap<PathBuf, CachedSnapshot>,
+    #[cfg(test)]
+    opens: u64,
+    #[cfg(test)]
+    payload_bytes: u64,
+}
+
+impl SnapshotCursorCache {
+    fn evict_if_full(&mut self) {
+        if self.entries.len() <= MAX_CACHED_SNAPSHOTS {
+            return;
+        }
+        let target = MAX_CACHED_SNAPSHOTS / 2;
+        let mut by_age: Vec<(Option<std::time::SystemTime>, PathBuf)> = self
+            .entries
+            .iter()
+            .map(|(k, v)| (v.cursor.mtime, k.clone()))
+            .collect();
+        by_age.sort_by_key(|(mtime, _)| *mtime);
+        let drop_count = self.entries.len().saturating_sub(target);
+        for (_, key) in by_age.into_iter().take(drop_count) {
+            self.entries.remove(&key);
+        }
+    }
+}
+
+static SNAPSHOT_CACHE: OnceLock<Mutex<SnapshotCursorCache>> = OnceLock::new();
+
+fn snapshot_cache() -> &'static Mutex<SnapshotCursorCache> {
+    SNAPSHOT_CACHE.get_or_init(|| Mutex::new(SnapshotCursorCache::default()))
+}
+
+/// Read the suffix first. A new winning record supersedes the entire cache.
+/// Otherwise check the saved samples, age out a winner beyond the tail
+/// window, and read a fresh tail if the samples changed.
+fn read_snapshot_range(
+    path: &Path,
+    previous: Option<&CachedSnapshot>,
+    mtime: DateTime<Utc>,
+) -> Option<(CachedSnapshot, usize)> {
     use std::io::{Read, Seek, SeekFrom};
 
     let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    let start = len.saturating_sub(MAX_TAIL_BYTES);
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = Vec::with_capacity(usize::try_from(len - start).unwrap_or(0));
-    file.take(MAX_TAIL_BYTES).read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf).into_owned();
-    if start == 0 {
-        return Some(text);
+    let meta = file.metadata().ok()?;
+    let mtime = meta.modified().map(system_time_to_utc).unwrap_or(mtime);
+    let end = meta.len();
+    let window = end.saturating_sub(MAX_TAIL_BYTES);
+    let prior = previous.filter(|p| {
+        p.ends_with_newline
+            && matches!(p.cursor.classify(&meta), CursorAction::Append(offset) if offset > window)
+    });
+    let mut start = prior.map_or(window, |p| p.cursor.offset);
+    let mut parsed = 0;
+    loop {
+        // Include the delimiter at the old EOF. It may have been rewritten
+        // into the middle of a line. At the tail-window cut the cold reader
+        // always skips the first (possibly partial) line.
+        let base = if start > window { start - 1 } else { start };
+        file.seek(SeekFrom::Start(base)).ok()?;
+        let mut bytes = vec![0; usize::try_from(end - base).ok()?];
+        file.read_exact(&mut bytes).ok()?;
+        let skip = if start == 0 {
+            0
+        } else {
+            bytes
+                .iter()
+                .position(|b| *b == b'\n')
+                .map_or(bytes.len(), |n| n + 1)
+        };
+        parsed += bytes.len() - skip;
+        let mut pos = bytes.len();
+        let winner = bytes[skip..].rsplit(|b| *b == b'\n').find_map(|line| {
+            pos -= line.len();
+            let at = pos;
+            pos = pos.saturating_sub(1);
+            let (reading, fallback) = snapshot_line(&String::from_utf8_lossy(line), mtime)?;
+            Some((at, reading, fallback))
+        });
+        let cursor = FileCursor::from_meta(end, &meta);
+        let ends_with_newline = bytes.last() == Some(&b'\n');
+        if let Some((at, reading, file_timed)) = winner {
+            let from = at.saturating_sub(1);
+            let mut range = RangeSamples::new(base + from as u64);
+            range.extend(&bytes[from..]);
+            return Some((
+                CachedSnapshot {
+                    cursor,
+                    ends_with_newline,
+                    range,
+                    file_timed,
+                    snapshot: Some(reading),
+                },
+                parsed,
+            ));
+        }
+        if start == window {
+            let mut range = RangeSamples::new(window);
+            range.extend(&bytes);
+            return Some((
+                CachedSnapshot {
+                    cursor,
+                    ends_with_newline,
+                    range,
+                    file_timed: None,
+                    snapshot: None,
+                },
+                parsed,
+            ));
+        }
+        let prior = prior?;
+        if prior.range.matches(&mut file, start).ok()? {
+            let mut next = prior.clone();
+            if next.range.start < window {
+                // Every old record after the winner was already examined. None
+                // can become a winner when the old one falls outside the tail.
+                next.snapshot = None;
+                next.file_timed = None;
+                next.range = RangeSamples::new(start);
+            } else if let Some(windows) = next.file_timed {
+                next.snapshot = Some(windows.at(mtime));
+            }
+            next.range.extend(&bytes[1..]);
+            next.cursor = cursor;
+            next.ends_with_newline = ends_with_newline;
+            return Some((next, parsed));
+        }
+        start = window;
     }
-    Some(
-        text.split_once('\n')
-            .map_or(String::new(), |(_, rest)| rest.to_string()),
-    )
+}
+
+/// Unchanged files need only a stat. Appends are parsed from the saved line
+/// boundary. A truncation, replacement or boundary mismatch gets a fresh tail.
+fn snapshot_for_rollout_in(
+    cache_mutex: &Mutex<SnapshotCursorCache>,
+    path: &Path,
+    mtime: DateTime<Utc>,
+) -> Option<UsageSnapshot> {
+    let meta = std::fs::metadata(path).ok()?;
+    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let previous = {
+        let cache = cache_mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = cache.entries.get(&key);
+        if let Some(prior) = entry {
+            if prior.cursor.classify(&meta) == CursorAction::Unchanged {
+                return prior.snapshot.clone();
+            }
+        }
+        entry.cloned()
+    };
+
+    let read = read_snapshot_range(path, previous.as_ref(), mtime);
+    let mut cache = cache_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Publish or invalidate only the entry we read. Another probe can refresh
+    // the same path while this one has the file open.
+    let current = cache.entries.get(&key) == previous.as_ref();
+    let Some((next, _payload_bytes)) = read else {
+        if current && previous.is_some_and(|p| p.cursor.classify(&meta) == CursorAction::Reset) {
+            cache.entries.remove(&key);
+        }
+        return None;
+    };
+    #[cfg(test)]
+    {
+        cache.opens += 1;
+        cache.payload_bytes += _payload_bytes as u64;
+    }
+    let snapshot = next.snapshot.clone();
+    if current {
+        cache.entries.insert(key, next);
+        cache.evict_if_full();
+    }
+    snapshot
 }
 
 /// The freshest availability reading from the account's own session files.
@@ -492,9 +688,7 @@ pub fn latest_usage_snapshot(profile: &Path) -> Option<UsageSnapshot> {
     rollout_logs_newest_first(profile)
         .into_iter()
         .take(MAX_ROLLOUT_FILES_EXAMINED)
-        .find_map(|(path, mtime)| {
-            read_tail(&path).and_then(|text| extract_usage_snapshot(&text, mtime))
-        })
+        .find_map(|(path, mtime)| snapshot_for_rollout_in(snapshot_cache(), &path, mtime))
 }
 
 /// How many rollout files, newest first, `latest_usage_snapshot` examines.
@@ -774,6 +968,19 @@ pub fn run_check_with<T: super::codex_probe::ProbeTransport + ?Sized>(
     Ok((report, effects))
 }
 
+/// The time (Unix seconds) `snapshot` measured plan headroom, or `None` when
+/// it measured none at `now`: no live window, or a window at its ceiling. The
+/// one derivation of "headroom that may release a hold" shared by the
+/// ranking tick's feedback and the session watch's live seat reading
+/// (#16472), so the two can never disagree about what a release needs.
+#[must_use]
+pub fn headroom_observed_at(snapshot: &UsageSnapshot, now: DateTime<Utc>) -> Option<u64> {
+    if snapshot.constraint_at(now).is_some() || !snapshot.has_headroom_at(now) {
+        return None;
+    }
+    u64::try_from(snapshot.observed_at.timestamp()).ok()
+}
+
 /// Feed each account's *measured* availability into the account-health state
 /// selection already filters on (issue #8407 AC3).
 ///
@@ -811,8 +1018,10 @@ fn apply_health_feedback(
                 }
                 AvailabilityOutcome::Exhausted { until, observed_at }
             }
-            None if snapshot.has_headroom_at(now) => AvailabilityOutcome::Available { observed_at },
-            None => continue,
+            None => match headroom_observed_at(snapshot, now) {
+                Some(observed_at) => AvailabilityOutcome::Available { observed_at },
+                None => continue,
+            },
         };
         let effect = health::record_availability_at(
             workspace,

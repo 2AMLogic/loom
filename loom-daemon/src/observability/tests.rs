@@ -11,6 +11,7 @@ const ALL_ENV_VARS: &[&str] = &[
     FLUSH_INTERVAL_SECS_ENV,
     QUEUE_CAPACITY_ENV,
     EXPORTER_ENV,
+    SEAT_VOLUME_SAMPLE_INTERVAL_SECS_ENV,
     // The queue-path override (#8756): spawn_task's per-exporter path
     // derivation consults it, so a leak between serial tests would
     // redirect every later queue-path assertion.
@@ -65,6 +66,10 @@ fn absent_config_resolves_to_documented_defaults() {
     assert_eq!(resolve_batch_size(&config), DEFAULT_BATCH_SIZE);
     assert_eq!(resolve_flush_interval_secs(&config), DEFAULT_FLUSH_INTERVAL_SECS);
     assert_eq!(resolve_queue_capacity(&config), DEFAULT_QUEUE_CAPACITY);
+    assert_eq!(
+        resolve_seat_volume_sample_interval(&config).as_secs(),
+        DEFAULT_SEAT_VOLUME_SAMPLE_INTERVAL_SECS
+    );
     assert!(
         resolve_exporters(&config).is_empty(),
         "no exporter is the default since the native exporter was removed (#12813)"
@@ -271,6 +276,79 @@ fn env_overrides_config() {
     clear_env();
 }
 
+/// #17497: the seat-volume walk cadence resolves env > config > default, and
+/// a value that is not a whole number of seconds inside the supported range
+/// gives way to the next tier instead of stopping or tightening the walks.
+#[test]
+#[serial]
+#[serial(loom_config_env)]
+fn seat_volume_sample_interval_resolves_by_precedence_and_refuses_unusable_values() {
+    let seconds = Duration::from_secs;
+    let default = seconds(DEFAULT_SEAT_VOLUME_SAMPLE_INTERVAL_SECS);
+    assert_eq!(default, seconds(900));
+    assert_eq!(MIN_SEAT_VOLUME_SAMPLE_INTERVAL_SECS, 180);
+    assert_eq!(MAX_SEAT_VOLUME_SAMPLE_INTERVAL_SECS, 86_400);
+    // The default leaves a walk that reads to its whole budget at most a
+    // fifth of the schedule (#17497).
+    assert!(
+        crate::tokens_pool::private_workspace::SEAT_VOLUME_PASS_BUDGET * 5 <= default,
+        "a full-budget walk every default cadence is at most a 20% duty cycle"
+    );
+
+    let with = |secs: Option<u64>| ObservabilityConfig {
+        seat_volume_sample_interval_secs: secs,
+        ..ObservabilityConfig::default()
+    };
+    let resolve = |config: &ObservabilityConfig| resolve_seat_volume_sample_interval(config);
+
+    clear_env();
+    assert_eq!(resolve(&with(None)), default);
+    for secs in [180, 900, 86_400] {
+        assert_eq!(resolve(&with(Some(secs))), seconds(secs), "config {secs}");
+    }
+    // Zero, out-of-range, negative and fractional values are unusable.
+    for json in [
+        "0",
+        "-1",
+        "179",
+        "86401",
+        "1.5",
+        "\"300\"",
+        "18446744073709551616",
+        "null",
+    ] {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".loom")).unwrap();
+        std::fs::write(
+            dir.path().join(".loom/config.json"),
+            format!(r#"{{"observability":{{"seatVolumeSampleIntervalSecs":{json}}}}}"#),
+        )
+        .unwrap();
+        std::env::set_var(crate::config_resolver::PRIVATE_DEFAULTS_ENV, "");
+        let config = read_config(dir.path());
+        std::env::remove_var(crate::config_resolver::PRIVATE_DEFAULTS_ENV);
+        assert_eq!(resolve(&config), default, "config value {json}");
+    }
+
+    std::env::set_var(SEAT_VOLUME_SAMPLE_INTERVAL_SECS_ENV, "600");
+    assert_eq!(resolve(&with(Some(300))), seconds(600), "env wins over config");
+    assert_eq!(resolve(&with(None)), seconds(600));
+    for env in ["0", "179", "86401", "-300", "1.5", "soon", ""] {
+        std::env::set_var(SEAT_VOLUME_SAMPLE_INTERVAL_SECS_ENV, env);
+        assert_eq!(
+            resolve(&with(Some(300))),
+            seconds(300),
+            "an unusable env value {env:?} gives way to config"
+        );
+        assert_eq!(
+            resolve(&with(None)),
+            default,
+            "an unusable env value {env:?} gives way to the default"
+        );
+    }
+    clear_env();
+}
+
 #[test]
 #[serial]
 fn config_wins_over_default_when_no_env_set() {
@@ -304,6 +382,7 @@ fn read_config_parses_every_field_from_the_observability_block() {
             "batchSize": 25,
             "flushIntervalSecs": 45,
             "queueCapacity": 1000,
+            "seatVolumeSampleIntervalSecs": 1200,
             "exporter": "otlp"
         }}"#,
     )
@@ -317,6 +396,7 @@ fn read_config_parses_every_field_from_the_observability_block() {
     assert_eq!(config.batch_size, Some(25));
     assert_eq!(config.flush_interval_secs, Some(45));
     assert_eq!(config.queue_capacity, Some(1000));
+    assert_eq!(config.seat_volume_sample_interval_secs, Some(1200));
     assert_eq!(config.exporter.as_deref(), Some("otlp"));
 }
 
