@@ -12,7 +12,7 @@
 #      by the splice step at the bottom of update_work_plan(), never by
 #      render_plan_body().
 #   2. strip_plan_stamp() conditionally drops that line from old_body (line 1
-#      only, never an unconditional `1d`), so the new_body == old_body
+#      only, never an unconditional `1d`), so the normalized render == old_body
 #      comparison stays purely about label-derived content.
 #   3. The stamp is prepended only after BOTH the no-change skip branch and
 #      the #5890 debounce gate pass, so it never refreshes on an unchanged
@@ -101,8 +101,8 @@ if [[ ! -f "$GUIDE_MD" ]]; then
     exit 1
 fi
 
-# Hermetic stand-in for the splice half of `loom-daemon guide` (#15219): the
-# extracted splice_plan_body() wrapper pipes the body into the real verb; this
+# Hermetic stand-in for the plan-region and splice verbs of `loom-daemon guide`:
+# the extracted splice_plan_body() wrapper pipes the body into the real verb; this
 # shim implements the same documented contract (marker check, marker region
 # replaced, per-tick scratch removed) so the extracted wrapper still executes
 # end to end without a built daemon. The real verb's behaviour is pinned by
@@ -111,16 +111,25 @@ SHIM_DIR="$(mktemp -d)"
 mkdir -p "$SHIM_DIR/bin"
 cat >"$SHIM_DIR/bin/loom-daemon" <<'EOF'
 #!/usr/bin/env bash
-if [[ "${1:-}" == "guide" && "${2:-}" == "work-plan-splice" ]]; then
+if [[ "${1:-}" == "guide" && ( "${2:-}" == "work-plan-splice" || "${2:-}" == "work-plan-region" ) ]]; then
+  verb="$2"
   wt=""
   shift 2
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --docs-worktree) wt="$2"; shift 2 ;;
+      --if-changed) shift ;;
       *) echo "shim: unexpected argument: $1" >&2; exit 2 ;;
     esac
   done
   plan="$wt/WORK_PLAN.md"
+  if [[ "$verb" == "work-plan-region" ]]; then
+    awk '/^<!-- guide:plan-body:start -->$/ { if (s) exit 1; s = NR; next }
+         /^<!-- guide:plan-body:end -->$/ { if (!s || e) exit 1; e = NR; next }
+         s && !e { print }
+         END { if (!s || !e) exit 1 }' "$plan"
+    exit $?
+  fi
   grep -q '<!-- guide:plan-body:start -->' "$plan" 2>/dev/null \
     && grep -q '<!-- guide:plan-body:end -->' "$plan" 2>/dev/null || exit 1
   scratch="$(mktemp -d "${TMPDIR:-/tmp}/guide-plan.XXXXXX")" || exit 1
@@ -276,16 +285,21 @@ assert_eq "$OUT" "$(printf '%s\n%s' "## Ready" "$STALE_STAMP")" \
 # ---------------------------------------------------------------------------
 work_plan_tick() {
     local rendered="$1" plan_file="$2" last_merged_epoch="$3" now_epoch="$4" debounce_secs="$5" out_file="$6"
-    local new_body old_body
+    local new_body old_body comparison_body stamp DOCS_WT
     new_body="$rendered"
     if [[ ! -e "$plan_file" ]]; then
         echo "CREATE"
         return 0
     fi
-    old_body="$(sed -n '/<!-- guide:plan-body:start -->/,/<!-- guide:plan-body:end -->/p' \
-        "$plan_file" 2>/dev/null | sed '1d;$d' | strip_plan_stamp)"
-
-    if [ "$new_body" = "$old_body" ]; then
+    DOCS_WT="$(mktemp -d "$FIXTURE_DIR/splice.XXXXXX")" || return 1
+    cp "$plan_file" "$DOCS_WT/WORK_PLAN.md" || return 1
+    if ! old_body="$(set -o pipefail
+        loom-daemon guide work-plan-region --docs-worktree "$DOCS_WT" 2>/dev/null | strip_plan_stamp)"; then
+        return 1
+    fi
+    comparison_body="$new_body"$'\n'
+    comparison_body="$(printf '%s' "${comparison_body//$'\r\n'/$'\n'}")"
+    if [ "$comparison_body" = "$old_body" ]; then
         echo "SKIP-current"
         return 0
     fi
@@ -297,11 +311,8 @@ work_plan_tick() {
         return 0
     fi
 
-    # Run the shipped splice on a copy, then expose the result to assertions.
-    local stamp DOCS_WT
+    # Run the shipped splice on the copy, then expose the result to assertions.
     stamp="$(plan_stamp_line)" || return 1
-    DOCS_WT="$(mktemp -d "$FIXTURE_DIR/splice.XXXXXX")" || return 1
-    cp "$plan_file" "$DOCS_WT/WORK_PLAN.md" || return 1
     splice_plan_body "$(printf '%s\n%s\n' "$stamp" "$new_body")" || return 1
     mv "$DOCS_WT/WORK_PLAN.md" "$out_file" || return 1
     echo "WRITE"
@@ -487,8 +498,8 @@ echo ""
 echo "Test 6: the splice (stamp) step is ordered after the debounce gate"
 
 UWP_BODY="$(awk '/^update_work_plan\(\) \{/{flag=1} flag{print} /^\}/{if(flag){exit}}' "$GUIDE_MD")"
-assert_contains "$UWP_BODY" 'new_body" = "$old_body"' \
-    "update_work_plan() still performs the byte-for-byte equality test (normalized old_body)"
+assert_contains "$UWP_BODY" 'comparison_body" = "$old_body"' \
+    "update_work_plan() still compares the two normalized bodies directly"
 
 DEBOUNCE_POS="$(printf '%s\n' "$UWP_BODY" | grep -boF 'lt "$debounce_secs" ]' | head -1 | cut -d: -f1)"
 STAMP_POS="$(printf '%s\n' "$UWP_BODY" | grep -boF 'plan_stamp_line' | tail -1 | cut -d: -f1)"

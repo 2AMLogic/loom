@@ -1412,9 +1412,9 @@ spliced region's first line is a fixed-shape stamp,
 `plan_stamp_line()` helper below). It is written ONLY by the splice step at the
 bottom of `update_work_plan()`, never emitted by `render_plan_body()`. That
 split is load-bearing: `old_body` is normalized through `strip_plan_stamp()`
-before the `new_body = old_body` comparison, so wall-clock text participates in
-NEITHER side of the equality test and cannot make an unchanged tick look
-changed. Emitting the stamp from `render_plan_body()` instead would put a fresh
+before comparison with the render. Both bodies use LF/CRLF-normalized lines,
+and wall-clock text participates in neither side of the equality test.
+Emitting the stamp from `render_plan_body()` instead would put a fresh
 timestamp into `new_body` on every tick, making that comparison permanently
 false — the #5413 dead-skip failure replayed as one content-free docs PR per
 debounce window (the #5930/#5890 churn class, throttled by the debounce but
@@ -1995,7 +1995,7 @@ update_work_plan() {
   # branch was dead code, and every tick unconditionally rewrote the file.
   # Comparing the SAME rendered text on both sides is what makes the skip real;
   # a hash buys nothing here, so compare the strings directly.
-  local new_body old_body stamp written_render_hash
+  local new_body old_body comparison_body stamp splice_result
   new_body="$(render_plan_body)"
   # #14204 RECEIPT: fingerprint the rendered body once, up front, so every
   # outcome below that does NOT write — current, debounced,
@@ -2018,17 +2018,25 @@ update_work_plan() {
     echo "WORK_PLAN.md NOT written: open-PR inventory unreadable — preserving the last good plan (#14785)." >&2
     return 1
   fi
-  # `sed '1d;$d'` drops the two marker lines, leaving only the generated region;
-  # `strip_plan_stamp` (#13909) then drops the region's generated-at stamp line
-  # so the comparison below sees ONLY label-derived content on both sides.
-  # new_body needs no such filter — render_plan_body() never emits a stamp, and
-  # if it ever did, the equality test below would go permanently false and
-  # every tick would rewrite the file (the #5413 dead-skip bug, replayed as one
-  # stamp-only docs PR per debounce window).
-  old_body="$(sed -n '/<!-- guide:plan-body:start -->/,/<!-- guide:plan-body:end -->/p' \
-    "$DOCS_WT/WORK_PLAN.md" 2>/dev/null | sed '1d;$d' | strip_plan_stamp)"
-
-  if [ "$new_body" = "$old_body" ]; then
+  # Read the working plan using the same ordered standalone-marker contract as
+  # the splice and Step 5 (#17505), including normalized CRLF checkout lines.
+  # strip_plan_stamp (#13909) then removes the generated-at stamp so the
+  # equality test sees ONLY label-derived content. A missing or malformed
+  # region must not compare equal to an empty render or trigger a rewrite;
+  # pipefail preserves the reader's nonzero exit through the stamp filter.
+  if ! old_body="$(set -o pipefail
+    loom-daemon guide work-plan-region --docs-worktree "$DOCS_WT" | strip_plan_stamp)"; then
+    record_work_plan_receipt "write-failed"
+    echo "WORK_PLAN.md NOT written: cannot read the plan-body region." >&2
+    return 1
+  fi
+  # Compare the render using the reader's and Step 5's logical lines.
+  # The splice adds a final LF, which may complete a CRLF. Normalize CRLF
+  # and let command substitution trim trailing LFs just as for old_body.
+  # Keep new_body's original bytes for the receipt hash and actual write.
+  comparison_body="$new_body"$'\n'
+  comparison_body="$(printf '%s' "${comparison_body//$'\r\n'/$'\n'}")"
+  if [ "$comparison_body" = "$old_body" ]; then
     record_work_plan_receipt "current"
     echo "WORK_PLAN.md is current (no label changes detected)."
     return 1
@@ -2086,9 +2094,9 @@ update_work_plan() {
   # stamp is ever written, and it runs only after BOTH gates above passed:
   #   stamp="$(plan_stamp_line)"
   #   spliced_region="$(printf '%s\n%s\n' "$stamp" "$new_body")"
-  # A no-change tick never reaches here, so the committed stamp is never
-  # refreshed in place and no PR's only diff can be a timestamp; a
-  # debounce-suppressed tick reaches it even less. Never hand-write the stamp
+  # A Git filter can still make the proposed region equal to HEAD. The
+  # conditional splice checks the staged blob and preserves the committed
+  # stamp in that case. Never hand-write the stamp
   # either — a hand-written timestamp freezes at typing time and then asserts
   # a specific wrong time; it appears only on the next genuine generation.
   #
@@ -2114,11 +2122,18 @@ update_work_plan() {
   # `written` receipt behind on any failure, so a failed splice can only be
   # classified `write-failed`.
   stamp="$(plan_stamp_line)"
-  if ! written_render_hash="$(splice_plan_body "$(printf '%s\n%s\n' "$stamp" "$new_body")")"; then
+  if ! splice_result="$(splice_plan_body "$(printf '%s\n%s\n' "$stamp" "$new_body")")"; then
     record_work_plan_receipt "write-failed"
     return 1
   fi
-  WORK_PLAN_RENDER_HASH="$written_render_hash"
+  # Git may clean the new body back to the committed region. The conditional
+  # splice restores the original plan in that case, including its timestamp.
+  if [ "$splice_result" = current ]; then
+    record_work_plan_receipt "current"
+    echo "WORK_PLAN.md is current after Git conversion."
+    return 1
+  fi
+  WORK_PLAN_RENDER_HASH="$splice_result"
   WORK_PLAN_RECEIPT="written"
 
   return 0
@@ -2228,9 +2243,10 @@ verify_plan_provenance() {
 # block because its inline mktemp/rm/redirect shapes were denied by the
 # default guard before execution. #17358: the verb also records the `written`
 # receipt, with a render hash it derives from the body it wrote, and prints
-# that hash on stdout — the only source of a written plan's hash.
+# that hash on stdout. With --if-changed it instead prints `current` and
+# preserves the original plan when the staged region matches HEAD stamp-free.
 splice_plan_body() {
-  printf '%s\n' "$1" | loom-daemon guide work-plan-splice --docs-worktree "$DOCS_WT"
+  printf '%s\n' "$1" | loom-daemon guide work-plan-splice --docs-worktree "$DOCS_WT" --if-changed
 }
 ```
 
@@ -2253,8 +2269,8 @@ execute. `WORK_PLAN_RECEIPT` is the
 outcome classification: `written`, `current`, `debounced (elapsed <X>s <
 window <Y>s)`, `provenance-refused`, `inventory-unreadable` (#14785: the
 open-PR inventory read failed, so the render's Ready filter is
-unsubstantiated and the last good plan is preserved), or `write-failed` (a
-splice that failed —
+unsubstantiated and the last good plan is preserved), or `write-failed` (the
+plan region could not be read for comparison or the splice failed —
 leaving a stale value there would read as a write that never happened).
 `WORK_PLAN_RENDER_HASH` is the first 12 hex of the rendered body's sha256, so
 the PR body can identify *which* render an outcome refers to. For every
@@ -2286,7 +2302,10 @@ therefore hash alike, exactly as the gate computes it.
 the stamped region can no longer be published as the hash of a successful
 write. The verb clears any earlier receipt before it writes, writes the
 plan, derives the hash from the staged result and records the receipt only
-if that succeeds; on any failure it restores the previous plan. A refused
+if that succeeds. With `--if-changed` it compares the staged region with HEAD
+using Step 5's stamp-free comparison. A match restores the original plan and
+returns `current`, which the caller records with its original render hash.
+A failure also restores the previous plan. A refused
 splice, a region whose hash cannot be derived (markers missing, duplicated,
 unordered or not alone on their lines) or a failed write leaves no `written`
 receipt — fresh or stale — and is classified `write-failed`. Every other
