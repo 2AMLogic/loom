@@ -194,9 +194,9 @@ pub fn publish(repo_root: &Path, p: &Pass<'_>) {
 /// count — what a wrong removal leaves behind for an operator to find.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Removal<'a> {
-    /// `worktree`, `scratch`, or `tree`.
+    /// `worktree`, `scratch`, `tree`, `clone`, `build-tree` or `pytest`.
     pub kind: &'a str,
-    /// The item's path relative to the seat volume, never a host path.
+    /// Volume-relative path, or the container's absolute tmpfs path.
     pub path: &'a str,
     /// The removed worktree's branch (worktree removals only).
     pub branch: Option<&'a str>,

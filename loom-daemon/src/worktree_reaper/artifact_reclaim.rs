@@ -348,7 +348,7 @@ pub fn collect(
                 ));
                 continue;
             }
-            match build_tree::tracks_files_under(&worktree, &name) {
+            match build_tree::index_tracks_files_under(&worktree, &name) {
                 Some(false) => candidates.push(dir(&name, measured(&meta, &path))),
                 Some(true) => report.kept.push((
                     dir(&name, measured(&meta, &path)),

@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::*;
+use crate::generated_artifact::build_tree::tests::SIG;
 use crate::test_git_helpers::run as git;
 
 fn git_ok(dir: &Path, args: &[&str]) -> bool {
@@ -160,11 +161,7 @@ fn ignored_files_build_trees_and_loom_markers_are_never_pushed() {
     fs::write(f.work.join(".loom-in-use"), "{}").unwrap();
     // A content-verified cargo build tree that is NOT gitignored (#11075).
     fs::create_dir_all(f.work.join("target/debug")).unwrap();
-    fs::write(
-        f.work.join("target/CACHEDIR.TAG"),
-        "Signature: 8a477f597d28d172789f06886806bc55\n# cargo\n",
-    )
-    .unwrap();
+    fs::write(f.work.join("target/CACHEDIR.TAG"), SIG).unwrap();
     fs::write(
         f.work.join("target/.rustc_info.json"),
         r#"{"rustc_fingerprint":123,"outputs":{}}"#,

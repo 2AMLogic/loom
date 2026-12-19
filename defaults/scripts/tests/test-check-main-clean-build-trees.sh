@@ -31,6 +31,8 @@ loom_test_require_daemon_bin --self-only "$HELPERS_DIR" "stashes"
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
 
+cargo_cache_tag=$'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.'
+
 # A throwaway git repo with one commit and a tracked source file.
 make_repo_with_source() {
     local dir
@@ -65,7 +67,7 @@ git -C "$REPO" add old.txt && git -C "$REPO" commit -qm "add old.txt"
 SNAP="$REPO/.loom/sweep-checkpoint/main-clean-baseline-11149a.txt"
 ( cd "$REPO" && "$SCRIPT" --snapshot "$SNAP" >/dev/null 2>&1 )
 mkdir -p "$REPO/target-x/debug"
-printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > "$REPO/target-x/CACHEDIR.TAG"
+printf '%s\n' "$cargo_cache_tag" > "$REPO/target-x/CACHEDIR.TAG"
 printf 'bin\n' > "$REPO/target-x/debug/artifact.o"
 git -C "$REPO" mv old.txt target-x/b.o
 out=$( cd "$REPO" && LOOM_QUARANTINE_COMMENT=0 "$SCRIPT" --baseline "$SNAP" --quarantine --label "run=R issue=11149" 2>&1 ); RC=$?
@@ -101,7 +103,7 @@ REPO=$(make_repo_with_source)
 SNAP="$REPO/.loom/sweep-checkpoint/main-clean-baseline-11149b.txt"
 ( cd "$REPO" && "$SCRIPT" --snapshot "$SNAP" >/dev/null 2>&1 )
 mkdir -p "$REPO/target-x/debug"
-printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > "$REPO/target-x/CACHEDIR.TAG"
+printf '%s\n' "$cargo_cache_tag" > "$REPO/target-x/CACHEDIR.TAG"
 printf 'bin\n' > "$REPO/target-x/debug/artifact.o"
 printf 'def leaked(): pass\n' > "$REPO/leaked_module.py"
 out=$( cd "$REPO" && LOOM_QUARANTINE_COMMENT=0 LOOM_DAEMON_SELF_BIN="$STUB_DIR/loom-daemon" \
