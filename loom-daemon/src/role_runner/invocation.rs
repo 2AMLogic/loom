@@ -87,7 +87,13 @@ impl RoleInvocationRunner for ScriptRoleInvocationRunner {
                     ) {
                         Err(rejection) if rejection.containment_eligible() => {
                             use crate::runtime_preference::ContainmentPreparer;
-                            containment.contain(role, None, None, rejection)
+                            containment.contain(
+                                role,
+                                None,
+                                None,
+                                crate::runtime_preference::Intent::Dispatch,
+                                rejection,
+                            )
                         }
                         other => other,
                     }
@@ -305,6 +311,7 @@ impl RoleInvocationRunner for ScriptRoleInvocationRunner {
                     self.load_per_core_override,
                     backstop,
                     containment.take().map(|(selection, _)| selection),
+                    &containment.maintenance,
                     self.roll_resume.as_ref(),
                     &mut output,
                 )

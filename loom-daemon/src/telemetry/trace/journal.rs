@@ -411,6 +411,30 @@ impl Journal {
         let mut file = self.lock()?;
         Self::append(&mut file, &Entry::Completed(record.bounded()))
     }
+    /// Append a producer's completed spans under one lock and sync.
+    pub(crate) fn append_completed_batch(&self, records: Vec<SpanRecord>) -> Result<()> {
+        let mut bytes = Vec::new();
+        for record in records {
+            record.validate().map_err(anyhow::Error::msg)?;
+            let start = bytes.len();
+            serde_json::to_writer(&mut bytes, &Entry::Completed(record.bounded()))?;
+            bytes.push(b'\n');
+            anyhow::ensure!(
+                bytes.len() - start <= MAX_ENTRY_BYTES && bytes.len() as u64 <= MAX_JOURNAL_BYTES,
+                "trace journal batch exceeds bounds"
+            );
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut file = self.lock()?;
+        let size = file.seek(SeekFrom::End(0))?;
+        anyhow::ensure!(size + bytes.len() as u64 <= MAX_JOURNAL_BYTES, "trace journal full");
+        file.write_all(&bytes)?;
+        file.sync_data()?;
+        Ok(())
+    }
+
     pub fn has_checkpoint_observations(&self) -> Result<bool> {
         let mut file = self.lock()?;
         Ok(Self::entries(&mut file)?.iter().any(|entry| matches!(entry, Entry::Completed(span) if span.attributes.get("loom.timing_source").is_some_and(|v| matches!(v.as_str(), "checkpoint_write_observed" | "owned_start_checkpoint_completion")))))

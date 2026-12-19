@@ -3,8 +3,15 @@
  * of `sweeps.ts`, so the wire shape is unit-testable without a daemon socket.
  */
 
+import { DEFAULT_REQUEST_TIMEOUT_MSEC } from "@modelcontextprotocol/sdk/shared/protocol.js";
+import { resolveDaemonIpcTimeoutMs } from "../shared/daemon.js";
 import type { SweepKind } from "./sweeps.js";
 import { dispatchOptionBodyFields, type DispatchOptions } from "./sweep-dispatch-options.js";
+
+// Leave time for the MCP server to get its reply back to a default SDK
+// caller. The ordinary spawn-and-poll acknowledgement gets at least 30s.
+export const DISPATCH_IPC_TIMEOUT_MS = DEFAULT_REQUEST_TIMEOUT_MSEC - 5_000;
+const DISPATCH_ACK_TIMEOUT_MS = 30_000;
 
 /** The `dispatch_sweep` tool's arguments. */
 export interface DispatchSweepArgs extends DispatchOptions {
@@ -21,8 +28,13 @@ export interface DispatchSweepArgs extends DispatchOptions {
  * Exported so the wire shape is unit-testable without a daemon socket.
  */
 export function buildDispatchSweepPayload(args: DispatchSweepArgs): Record<string, unknown> {
+  const ackMs = Math.max(DISPATCH_ACK_TIMEOUT_MS, resolveDaemonIpcTimeoutMs());
+  const maintenanceBudgetSecs = Math.max(0, Math.floor((DISPATCH_IPC_TIMEOUT_MS - ackMs) / 1000));
   return {
     kind: args.kind,
+    // Only the new daemon understands this cap. An older daemon sees no
+    // maintenance_notice opt-in and returns its ordinary single reply.
+    maintenance_budget_secs: maintenanceBudgetSecs,
     idempotency_key: args.idempotency_key ?? null,
     // Issue #3477 (Phase 1): optional model override. `null` (the
     // default) means the daemon emits NO --model flag and the spawned

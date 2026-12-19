@@ -448,21 +448,23 @@ request (`resolve_cli_dispatch_workspace` in `main.rs`). This is what makes
 daemon's own seeded default points elsewhere. A cwd outside every registered
 root leaves `--workspace` unset, and the daemon-side resolution above applies.
 
-**Bounded ack timeout (never hangs).** The CLI waits at most **30s** for the
-daemon to ack the dispatch, then exits **nonzero** with a clear
-`Daemon did not ack the dispatch within 30s (...) — is loom-daemon running?`
-message rather than blocking. The 30s default mirrors the `mcp__loom__dispatch_sweep`
-tool's own `DISPATCH_TIMEOUT_MS` for the identical IPC call, and exists because
-`SweepRegistry::dispatch()` does real synchronous work *before* it acks — a
-blocking `gh issue edit` label flip, up to a 2s dispatch stagger, and up to a 5s
-token-name capture window — so a legitimate, successful dispatch can take several
-seconds to ack. A tighter bound (the original 5s) would false-report those real
-successes as `did not ack`. Operators on a slow forge or a heavily-loaded daemon
-can *raise* the bound with `LOOM_DAEMON_IPC_TIMEOUT_MS=<ms>` (the same env var
-`mcp-loom` honors); it only ever raises above the 30s floor, never lowers it (a
-lower value would reintroduce the false negative). The timeout is always a
-bounded, finite value: the MCP `dispatch_sweep` path once wedged for **1800s**
-(#3945), and this command must never reproduce that hang.
+**Dispatch acknowledgement timeout.** The CLI gives the daemon 30 seconds to
+prepare the seat, claim the issue and start the child. A positive
+`LOOM_DAEMON_IPC_TIMEOUT_MS` can raise that baseline. When the workspace enables
+admission maintenance, the daemon sends the CLI a `DispatchMaintenanceWindow`
+frame. The CLI adds that duration to its deadline.
+
+The MCP tool waits up to 55 seconds for a single daemon reply, leaving five
+seconds to return the result to a client with the SDK's default 60-second
+deadline. It offers the daemon up to 25 seconds for maintenance via
+`maintenance_budget_secs`. The daemon uses the smaller of that offer and the
+workspace's enabled maintenance window. A larger
+`LOOM_DAEMON_IPC_TIMEOUT_MS` reserves more of the 55 seconds for the ordinary
+acknowledgement and reduces the offer, down to zero.
+
+Clients that send neither field and older daemons that do not recognize the
+offer reply without an optional turn. A timeout can occur after the daemon
+has accepted work. Check the sweep registry before retrying.
 
 **Replaces the hand-rolled pattern.** Before #3952 the only non-MCP alternative
 was to reproduce the daemon's dispatch by hand — flip the label, export
@@ -10229,6 +10231,7 @@ re-walk `.loom/claude-config/*/tmp` every 60 seconds.
 | `LOOM_SCRATCH_RECLAIM_CLONE_MAX_AGE_HOURS` | `autonomous.worktreeReaper.scratchReclaim.cloneMaxAgeHours` | env > config > default | `168` (7 days); `0` = off |
 | `LOOM_SCRATCH_RECLAIM_CLONE_REMOVE_AFTER_HOURS` | `autonomous.worktreeReaper.scratchReclaim.cloneRemoveAfterHours` | env > config > default | `720` (30 days); `0` = off |
 | `LOOM_SCRATCH_RECLAIM_MIN_INTERVAL_SECS` | `autonomous.worktreeReaper.scratchReclaim.minIntervalSecs` | env > config > default | `1800` (30 min) |
+| `LOOM_SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS` | `autonomous.worktreeReaper.scratchReclaim.maintenanceWindowSecs` | env > config > default | off; a positive value is the window, clamped to `600` (#17486) |
 | `LOOM_SCRATCH_RECLAIM_DRY_RUN` | `autonomous.worktreeReaper.scratchReclaim.dryRun` | env > config > default | `true` (preview for per-ticket scratch roots) |
 
 The two clone windows drive the private-workspace seat pass's clone eviction
@@ -10239,6 +10242,19 @@ clean, no stash — is removed whole, `.git` and identity record included, after
 again: a full network clone through the Git read relay, or with the `#14680`
 host object mirror enabled a `--reference-if-able` clone that fetches only
 what the mirror lacks. Either window at `0` is that eviction's off switch.
+
+`maintenanceWindowSecs` is the **admission-time maintenance turn** of a seat
+the periodic pass keeps finding busy (#17486): the longest a job admission
+waits for one turn of the same reclaim verb, between two jobs, before it
+admits the job. Off by default and gated by the master reclaim switch. A
+single deadline covers settlement of previous launches, maintenance lookup,
+execution, and idle verification across candidate seats. An in-container watchdog terminates and reaps the
+verb's process tree before the window expires (`abandoned`), allowing
+admission after a fresh idle proof. The periodic walk and admission share the
+per-seat `minIntervalSecs` cooldown. Stopped seats remain operator-triggered.
+The setting, image requirement, bounds, and telemetry are in
+[`private-session-dispatch.md`](private-session-dispatch.md).
+
 Gates, ordering and the re-preparation cost in
 [`private-session-dispatch.md`](private-session-dispatch.md).
 

@@ -538,6 +538,7 @@ impl ContainmentPreparer for FakePreparer {
         role: &str,
         explicit: Option<&str>,
         drawn_model: Option<&str>,
+        _intent: crate::runtime_preference::Intent,
         rejection: RuntimeRejection,
     ) -> Result<crate::runtime_admission::ResolvedRuntime, RuntimeRejection> {
         self.drawn_models.push(drawn_model.map(str::to_owned));

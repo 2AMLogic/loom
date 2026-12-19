@@ -451,6 +451,7 @@ pub fn admit_new(
         owner,
         role,
         dispatch::ForgeNeed::of_role(role),
+        &Default::default(),
     );
     admit_selection(root, role, explicit, rejection, selection)
 }
@@ -541,6 +542,7 @@ pub fn admit_with(
 /// selection is held at a time; a candidate the preference walk passes over
 /// releases it (and its lease) before the walk moves on.
 pub struct Preparer<'a> {
+    pub(crate) maintenance: super::seat_reclaim::AdmissionBudget,
     root: PathBuf,
     kind: JobKind,
     issue: Option<u64>,
@@ -562,6 +564,7 @@ impl<'a> Preparer<'a> {
         model_for: ModelFor<'a>,
     ) -> Self {
         Self {
+            maintenance: Default::default(),
             root: root.to_owned(),
             kind,
             issue,
@@ -619,6 +622,7 @@ impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
         role: &str,
         explicit: Option<&str>,
         drawn_model: Option<&str>,
+        intent: crate::runtime_preference::Intent,
         rejection: RuntimeRejection,
     ) -> Result<ResolvedRuntime, RuntimeRejection> {
         if !rejection.containment_eligible() {
@@ -642,6 +646,13 @@ impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
             }
         }
         self.held = None;
+        // A diagnostic must settle an earlier launch to prove isolation, but
+        // only a dispatch may spend the seat's optional maintenance turn.
+        let probe = super::seat_reclaim::AdmissionWindow::settlement_only().into();
+        let maintenance = match intent {
+            crate::runtime_preference::Intent::Probe => &probe,
+            crate::runtime_preference::Intent::Dispatch => &self.maintenance,
+        };
         let selection = dispatch::Selection::prepare_contained(
             &self.root,
             model.as_deref(),
@@ -650,6 +661,7 @@ impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
             &self.owner,
             role,
             dispatch::ForgeNeed::of_role(role),
+            maintenance,
         );
         self.note_seat_availability(&selection);
         let (admitted, selection, proof) =
@@ -677,6 +689,7 @@ impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
             &admitted.role,
             dispatch::ForgeNeed::of_role(&admitted.role),
             self.barred,
+            &self.maintenance,
         );
         self.note_seat_availability(&selection);
         let selection = selection.map_err(|error| RuntimeRejection {

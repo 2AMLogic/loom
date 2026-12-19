@@ -1,5 +1,6 @@
 //! Dispatch preparation and polling outside the registry mutex.
 use super::*;
+use crate::tokens_pool::private_workspace::seat_reclaim::AdmissionWindow;
 
 pub(super) async fn dispatch_sweep_nonblocking(
     sweep_registry: &Arc<Mutex<SweepRegistry>>,
@@ -13,6 +14,8 @@ pub(super) async fn dispatch_sweep_nonblocking(
     workspace_root: Option<String>,
     force: bool,
     origin: crate::sweep_registry::DispatchOrigin,
+    notice: Option<&mut tokio::net::unix::OwnedWriteHalf>,
+    maintenance_budget_secs: Option<u64>,
 ) -> Response {
     // GitHub rate-limit circuit breaker (#4429/#4440/#4666), then
     // dispatch-only resolution (Issue #4299) — unchanged, and shared with
@@ -28,6 +31,44 @@ pub(super) async fn dispatch_sweep_nonblocking(
         Err(response) => return response,
     };
 
+    // A client either accepts the CLI notice or declares spare time in its
+    // fixed deadline. Legacy clients with neither field skip the optional turn.
+    let maintenance = if maintenance_budget_secs != Some(0)
+        && (notice.is_some() || maintenance_budget_secs.is_some())
+    {
+        let config_target = Arc::clone(&target);
+        let mut window = match tokio::task::spawn_blocking(move || {
+            let root = config_target
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .config()
+                .workspace_root
+                .clone();
+            AdmissionWindow::new(&root)
+        })
+        .await
+        {
+            Ok(window) => window,
+            Err(error) => return dispatch_error_response(&kind, error.into()),
+        };
+        if let Some(seconds) = maintenance_budget_secs {
+            window.limit_turn(seconds);
+        }
+        if let (Some(writer), Some(duration)) = (notice, window.duration()) {
+            let frame = Response::DispatchMaintenanceWindow {
+                seconds: duration.as_secs(),
+            };
+            let mut bytes = serde_json::to_vec(&frame).expect("serializable duration");
+            bytes.push(b'\n');
+            if let Err(error) = writer.write_all(&bytes).await {
+                return dispatch_error_response(&kind, error.into());
+            }
+        }
+        window
+    } else {
+        AdmissionWindow::settlement_only()
+    };
+
     let prepare_target = target.clone();
     let prepare_kind = kind.clone();
     let prepare_model = model.clone();
@@ -38,6 +79,7 @@ pub(super) async fn dispatch_sweep_nonblocking(
             &prepare_kind,
             prepare_key.as_deref(),
             crate::sweep_registry::DispatchModel::Request(prepare_model.as_deref()),
+            maintenance.into(),
         )
     })
     .await

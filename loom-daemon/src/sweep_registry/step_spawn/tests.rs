@@ -776,7 +776,13 @@ fn a_broker_required_champion_merge_launch_refuses_containment_and_types_its_ref
     );
     preparer.bar_containment(HOST_BROKER_CONTAINMENT_NOTE);
     let refused = preparer
-        .contain("champion", None, None, rejection.clone())
+        .contain(
+            "champion",
+            None,
+            None,
+            crate::runtime_preference::Intent::Dispatch,
+            rejection.clone(),
+        )
         .unwrap_err();
     assert!(
         refused

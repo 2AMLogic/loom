@@ -13,11 +13,21 @@ use crate::tokens_pool::private_workspace::CACHE;
 /// subreaper adoption reaches detached descendants without scanning/killing
 /// unrelated processes or trusting stale PID metadata.
 fn children() -> Result<Vec<i32>> {
-    let path = format!("/proc/self/task/{}/children", std::process::id());
-    std::fs::read_to_string(path)?
-        .split_whitespace()
-        .map(|pid| pid.parse().context("invalid child PID"))
-        .collect()
+    let mut children = Vec::new();
+    // A thread can own the child it spawned while the process leader adopts
+    // the orphaned descendants. This standalone worker owns both sets.
+    for task in std::fs::read_dir("/proc/self/task")? {
+        let path = task?.path().join("children");
+        let list = match std::fs::read_to_string(path) {
+            Ok(list) => list,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for pid in list.split_whitespace() {
+            children.push(pid.parse().context("invalid child PID")?);
+        }
+    }
+    Ok(children)
 }
 
 fn signal_children(signal: i32) -> Result<()> {
@@ -53,6 +63,44 @@ fn reap(root: i32, result: &mut Option<i32>) -> Result<bool> {
                 128 + libc::WTERMSIG(status)
             });
         }
+    }
+}
+
+fn own_descendants() -> Result<()> {
+    unsafe {
+        if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    children()?;
+    Ok(())
+}
+
+/// Supervise a bounded in-container maintenance command. Like the session
+/// worker, adopt even descendants that create their own process groups.
+/// Return only after every child has been reaped. This is a standalone CLI
+/// process, with no other children to own.
+pub(crate) fn run_until(mut command: Command, deadline: Instant) -> Result<Option<i32>> {
+    if Instant::now() >= deadline {
+        return Ok(None);
+    }
+    signals();
+    own_descendants()?;
+    if Instant::now() >= deadline || SIGNAL.load(Ordering::Relaxed) != 0 {
+        return Ok(None);
+    }
+    let root = command.spawn()?.id() as i32;
+    let mut result = None;
+    let mut expired = false;
+    loop {
+        expired |= Instant::now() >= deadline || SIGNAL.load(Ordering::Relaxed) != 0;
+        if reap(root, &mut result)? {
+            return Ok(if expired { None } else { result });
+        }
+        if expired || result.is_some() {
+            signal_children(libc::SIGKILL)?;
+        }
+        std::thread::sleep(POLL);
     }
 }
 
@@ -142,17 +190,14 @@ pub(super) fn run(args: WorkerArgs) -> Result<i32> {
     // The ID binds only the acknowledgement, never a PID lookup or kill target.
     uuid::Uuid::parse_str(&args.id).context("invalid invocation ID")?;
     signals();
+    // Validate procfs and ownership before creating any worker.
+    own_descendants()?;
     unsafe {
-        if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
         let flags = libc::fcntl(0, libc::F_GETFL);
         if flags < 0 || libc::fcntl(0, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
     }
-    // Validate procfs and the ownership mechanism BEFORE creating any worker.
-    children()?;
     let mut input = std::io::stdin();
     let mut pending = Vec::new();
     let mut expiry = 0;

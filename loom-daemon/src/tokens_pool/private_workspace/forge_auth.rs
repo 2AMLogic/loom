@@ -19,7 +19,7 @@
 use super::FORGE_ENV;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The variable a resolved token is exported as.
 pub(super) const TOKEN_ENV: &str = "GH_TOKEN";
@@ -94,6 +94,26 @@ impl ExecAuth {
         )
     }
 
+    /// Only maintenance-specific credential resolution uses the admission
+    /// deadline. The normal job's credential handling retains its own budgets.
+    pub(super) fn resolve_before(workspace: &Path, repository: &str, deadline: Instant) -> Self {
+        let left = |cap: Duration| {
+            deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+                .map(|left| left.min(cap))
+        };
+        Self::resolve_with_deadline(
+            workspace,
+            repository,
+            &|name| std::env::var_os(name),
+            &|dir| read_token_with_timeout(dir, None, left(TOKEN_READ_TIMEOUT)?),
+            crate::credential_preflight::primary_workspace_root().as_deref(),
+            &|| crate::cli::common::primary_workspace_root_from_daemon_before(deadline),
+            Some(deadline),
+        )
+    }
+
     /// [`Self::resolve`] over an injected process environment and token
     /// reader (tests). The daemon's registered root is read from the
     /// process-global registry, exactly as production does.
@@ -141,6 +161,18 @@ impl ExecAuth {
         registered: Option<&Path>,
         daemon_root: &dyn Fn() -> Option<PathBuf>,
     ) -> Self {
+        Self::resolve_with_deadline(workspace, repository, env, read, registered, daemon_root, None)
+    }
+
+    fn resolve_with_deadline(
+        workspace: &Path,
+        repository: &str,
+        env: &dyn Fn(&str) -> Option<OsString>,
+        read: &dyn Fn(&Path) -> Option<String>,
+        registered: Option<&Path>,
+        daemon_root: &dyn Fn() -> Option<PathBuf>,
+        deadline: Option<Instant>,
+    ) -> Self {
         let mut names: Vec<&'static str> = FORGE_ENV
             .iter()
             .copied()
@@ -164,8 +196,14 @@ impl ExecAuth {
         // credential on a daemon host, and handing it to another owner's
         // repository would forward the wrong installation's token.
         let (primary, primary_source) = primary_root(env, registered, daemon_root);
-        let choice =
-            config_dir_for(workspace, primary.as_deref(), &slug, &gh_host, SystemTime::now());
+        let choice = config_dir_for(
+            workspace,
+            primary.as_deref(),
+            &slug,
+            &gh_host,
+            SystemTime::now(),
+            deadline,
+        );
         let secret = choice.dir.as_ref().and_then(|(dir, _)| read(dir));
         if secret.is_some() && !names.contains(&TOKEN_ENV) {
             names.push(TOKEN_ENV);
@@ -667,6 +705,7 @@ fn config_dir_for(
     slug: &str,
     gh_host: &str,
     now: SystemTime,
+    deadline: Option<Instant>,
 ) -> DirChoice {
     use crate::credential_preflight as creds;
     let owner = creds::owner_of_nwo(slug);
@@ -679,7 +718,7 @@ fn config_dir_for(
         if !dir.join("hosts.yml").is_file() {
             return None;
         }
-        root_github_owner(root, gh_host)?
+        root_github_owner(root, gh_host, deadline)?
             .eq_ignore_ascii_case(owner)
             .then_some(dir)
     };
@@ -759,8 +798,20 @@ fn hosts_yml_mtime(dir: &Path) -> SystemTime {
 /// The owner of `root`'s `origin`, only when that remote is on `gh_host`
 /// (HTTPS, `ssh://` or scp-style `git@host:owner/repo`). A root cloned from
 /// any other forge owns no GitHub installation, whatever its owner is named.
-fn root_github_owner(root: &Path, gh_host: &str) -> Option<String> {
-    let url = crate::forge_cmd::get_remote_url(root)?;
+fn root_github_owner(root: &Path, gh_host: &str, deadline: Option<Instant>) -> Option<String> {
+    let url = match deadline {
+        Some(deadline) => {
+            let left = deadline.checked_duration_since(Instant::now())?;
+            if left.is_zero() {
+                return None;
+            }
+            crate::git_utils::origin_url_bounded(
+                root,
+                left.min(crate::forge_cmd::FORGE_CMD_TIMEOUT),
+            )?
+        }
+        None => crate::forge_cmd::get_remote_url(root)?,
+    };
     remote_github_owner(url.trim(), gh_host)
 }
 
@@ -773,13 +824,21 @@ fn remote_github_owner(url: &str, gh_host: &str) -> Option<String> {
 /// privately and returned only when it is a single printable token; it is
 /// never logged, and a failure says nothing about its content.
 pub(super) fn read_token(dir: &Path, program: Option<&Path>) -> Option<String> {
+    read_token_with_timeout(dir, program, TOKEN_READ_TIMEOUT)
+}
+
+fn read_token_with_timeout(
+    dir: &Path,
+    program: Option<&Path>,
+    timeout: Duration,
+) -> Option<String> {
     use crate::gh_invocation::{AccessIntent, GhCompletion, GhInvocation, GhTarget, Operation};
     use crate::proc_exec::Completion;
     let mut invocation = GhInvocation::new(
         Operation::new("auth.token"),
         AccessIntent::Read,
         GhTarget::None,
-        TOKEN_READ_TIMEOUT,
+        timeout,
     )
     .args(["auth", "token"])
     .gh_config_dir(Some(dir))
@@ -1680,6 +1739,24 @@ mod tests {
         assert!(auth.resolved() && !auth.github_token_missing());
         assert_eq!(auth.child_env(), [(TOKEN_ENV.to_owned(), SECRET.to_owned())]);
         assert_eq!(auth.names(), [TOKEN_ENV], "the value is never an argv name");
+    }
+
+    #[test]
+    fn maintenance_token_read_respects_its_short_budget() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("gh");
+        std::fs::write(&stub, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = Instant::now();
+        assert!(
+            read_token_with_timeout(dir.path(), Some(&stub), Duration::from_millis(100)).is_none()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "lookup spent {:?}",
+            started.elapsed()
+        );
     }
 
     /// The real read, through the facade, against a stub `gh`: the token is

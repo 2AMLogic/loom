@@ -85,6 +85,21 @@ impl Lease {
         })
     }
 
+    /// A quiet process list alone cannot rule out a delayed Docker exec start.
+    /// All volume mutators take this proof under the same exclusive lease.
+    /// Operator stop can instead revoke the launch by removing the container.
+    pub(super) fn idle_for_mutation(
+        &self,
+        config: &Config,
+        state: Option<&serde_json::Value>,
+        admission_deadline: Option<std::time::Instant>,
+    ) -> Result<bool> {
+        if docker::settle_previous_maintenance(&self.dir, state, admission_deadline)? {
+            return Ok(true);
+        }
+        docker::idle(state, &config.container)
+    }
+
     pub fn recover(&self, config: &Config, state: Option<&serde_json::Value>) -> Result<()> {
         if let Some(job) = read(&self.dir)? {
             // A different live container is not evidence the original worker

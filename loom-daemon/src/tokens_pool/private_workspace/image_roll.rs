@@ -83,7 +83,11 @@ pub(crate) fn backup_id<'a>(name: &'a str, container: &str) -> Option<&'a str> {
 /// - the name holds a running replacement labelled as replacing exactly this
 ///   original and it verifies: commit it by removing the original;
 /// - the name belongs to anything else: change nothing and refuse.
-pub(super) fn recover_interrupted(config: &Config, held: &dyn Fn() -> Result<()>) -> Result<()> {
+pub(super) fn recover_interrupted(
+    config: &Config,
+    lease: &super::lease::Lease,
+    held: &dyn Fn() -> Result<()>,
+) -> Result<()> {
     let prefix = format!("{}-previous-", config.container);
     let names = docker::command(&["container", "ls", "-a", "--format", "{{.Names}}"])?;
     let mut backups = names
@@ -110,8 +114,12 @@ pub(super) fn recover_interrupted(config: &Config, held: &dyn Fn() -> Result<()>
         .as_str()
         .context("original image ID unavailable")?;
     held()?;
-    match docker::inspect(&config.container)? {
+    let named = docker::inspect(&config.container)?;
+    // A resume or rollback may start the original or set up its replacement.
+    // Require the same launch fence before either mutation.
+    match named {
         Some(named) if named["Config"]["Labels"][docker::REPLACES_LABEL] == id => {
+            docker::settle_previous_maintenance(&lease.dir, Some(&named), None)?;
             let verified = reports_running(Some(&named))
                 && verify_running(config, &named, Some(id)).is_ok()
                 && mark_session_managed(&config.profile, &config.container).is_ok();
@@ -133,7 +141,9 @@ pub(super) fn recover_interrupted(config: &Config, held: &dyn Fn() -> Result<()>
             "session name belongs to a container that is not this roll's replacement; \
              leaving the interrupted roll's original {id} untouched"
         ),
-        None => {}
+        None => {
+            docker::settle_previous_maintenance(&lease.dir, None, None)?;
+        }
     }
     restore(config, id, image_id)?;
     log::warn!(

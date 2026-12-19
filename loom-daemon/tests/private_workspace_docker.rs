@@ -409,6 +409,76 @@ fn publish(f: &Fixture, owner: &str, name: &str) -> String {
 
 #[test]
 #[ignore = "requires Docker; explicitly run by CI"]
+fn bounded_reclaim_reaps_a_detached_git_hook_before_real_preparation() {
+    let f = Fixture::new();
+    let account = &f.names[0];
+    f.start(account);
+    f.exec(
+        account,
+        r#"
+        set -eu
+        git -C /workspace/repo worktree add -b maintenance-fixture /workspace/maintenance-fixture
+        cat > /workspace/maintenance-fsmonitor <<'HOOK'
+#!/bin/sh
+printf '%s\n' "${GIT_OPTIONAL_LOCKS:-unset}" > /workspace/maintenance-optional-locks
+setsid sh -c 'echo $$ > /workspace/maintenance-detached-pid; exec sleep 30' &
+wait
+HOOK
+        chmod +x /workspace/maintenance-fsmonitor
+        git -C /workspace/repo config core.fsmonitor /workspace/maintenance-fsmonitor
+    "#,
+    );
+    let stale = f.exec(
+        account,
+        &format!(
+            r#"
+        expiry=$(awk '{{printf "%.0f", $1 * 1000 + 30000}}' /proc/uptime)
+        exec loom-daemon private-workspace seat-reclaim --account {account} --max-age-secs 0 \
+            --grace-secs 0 --deadline-boot-ms "$expiry" --admission-target repo \
+            --deadline-boot-id 00000000-0000-0000-0000-000000000000
+    "#
+        ),
+    );
+    assert_eq!(serde_json::from_str::<Value>(&stale).unwrap()["abandoned"], true);
+    f.exec(account, "test ! -e /workspace/maintenance-optional-locks");
+    let started = std::time::Instant::now();
+    let report = f.exec(
+        account,
+        &format!(
+            r#"
+        expiry=$(awk '{{printf "%.0f", $1 * 1000 + 2000}}' /proc/uptime)
+        boot_id=$(cat /proc/sys/kernel/random/boot_id)
+        exec loom-daemon private-workspace seat-reclaim --account {account} --max-age-secs 0 \
+            --grace-secs 0 --deadline-boot-ms "$expiry" --admission-target repo \
+            --deadline-boot-id "$boot_id"
+    "#
+        ),
+    );
+    assert_eq!(serde_json::from_str::<Value>(&report).unwrap()["abandoned"], true);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(12),
+        "the hook must not exit naturally"
+    );
+    f.exec(
+        account,
+        r#"
+        set -eu
+        test "$(cat /workspace/maintenance-optional-locks)" = 0
+        pid=$(cat /workspace/maintenance-detached-pid)
+        test ! -e "/proc/$pid"
+        test ! -e /workspace/repo/.git/worktrees/maintenance-fixture/index.lock
+        git -C /workspace/repo config --unset core.fsmonitor
+    "#,
+    );
+    checked(
+        f.job(account, "role", "git rev-parse --verify HEAD")
+            .output()
+            .unwrap(),
+    );
+}
+
+#[test]
+#[ignore = "requires Docker; explicitly run by CI"]
 fn one_account_container_prepares_two_repositories_without_collision_or_host_mounts() {
     let f = Fixture::new();
     let a = &f.names[0];

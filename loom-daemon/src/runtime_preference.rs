@@ -764,6 +764,7 @@ pub trait ContainmentPreparer {
         role: &str,
         explicit: Option<&str>,
         drawn_model: Option<&str>,
+        intent: Intent,
         rejection: RuntimeRejection,
     ) -> Result<ResolvedRuntime, RuntimeRejection>;
     /// Reserve a managed seat for a host-admitted candidate before it can win
@@ -789,6 +790,7 @@ impl ContainmentPreparer for NoContainment {
         _role: &str,
         _explicit: Option<&str>,
         _drawn_model: Option<&str>,
+        _intent: Intent,
         rejection: RuntimeRejection,
     ) -> Result<ResolvedRuntime, RuntimeRejection> {
         Err(rejection)
@@ -807,7 +809,7 @@ pub(crate) fn admit_static(
     model_profile: Option<&str>,
     drawn_model: Option<&str>,
     preparer: &mut dyn ContainmentPreparer,
-    exclude_runtimes: &[String],
+    context: DispatchContext,
 ) -> Result<ResolvedRuntime, RuntimeRejection> {
     // `model_profile` is a preference tap's own profile (#11400), so the
     // profile's `excludedRoles` is judged against the profile the launch will
@@ -819,19 +821,21 @@ pub(crate) fn admit_static(
         model_profile,
         crate::runtime_admission::AdmissionContext::Host,
     ) {
-        Ok(admitted) if exclude_runtimes.contains(&admitted.runtime) => Err(RuntimeRejection {
-            role: admitted.role,
-            runtime: admitted.runtime,
-            source: admitted.source,
-            unmet_capabilities: vec![],
-            reason: "runtime already reviewed this head".into(),
-            exhausted_summary_line: None,
-        }),
+        Ok(admitted) if context.exclude_runtimes.contains(&admitted.runtime) => {
+            Err(RuntimeRejection {
+                role: admitted.role,
+                runtime: admitted.runtime,
+                source: admitted.source,
+                unmet_capabilities: vec![],
+                reason: "runtime already reviewed this head".into(),
+                exhausted_summary_line: None,
+            })
+        }
         Err(rejection)
             if rejection.containment_eligible()
-                && !exclude_runtimes.contains(&rejection.runtime) =>
+                && !context.exclude_runtimes.contains(&rejection.runtime) =>
         {
-            preparer.contain(role, explicit, drawn_model, rejection)
+            preparer.contain(role, explicit, drawn_model, context.intent, rejection)
         }
         other => other,
     }
@@ -1003,7 +1007,7 @@ pub(crate) fn probe_candidate(
         tap.model_profile.as_deref(),
         tap.model.as_deref(),
         preparer,
-        context.exclude_runtimes,
+        context,
     )
     .map_err(|rejection| SkipReason::NotAdmitted {
         unmet: rejection.unmet_capabilities.clone(),
@@ -1090,15 +1094,7 @@ fn resolve_runtime_in(
         // never moves the launch to a different runtime (#8787).
         return Ok(Decision::Static {
             reason: StaticReason::OperatorPin(pin),
-            result: admit_static(
-                root,
-                role,
-                explicit,
-                None,
-                None,
-                preparer,
-                context.exclude_runtimes,
-            ),
+            result: admit_static(root, role, explicit, None, None, preparer, context),
         });
     }
     let config = crate::config_resolver::resolve_effective_config(root);
@@ -1135,15 +1131,7 @@ fn resolve_runtime_in(
         let Some(listed) = listed else {
             return Ok(Decision::Static {
                 reason: StaticReason::NoPreferenceConfigured,
-                result: admit_static(
-                    root,
-                    role,
-                    None,
-                    None,
-                    None,
-                    preparer,
-                    context.exclude_runtimes,
-                ),
+                result: admit_static(root, role, None, None, None, preparer, context),
             });
         };
         listed
@@ -1175,7 +1163,7 @@ fn resolve_runtime_in(
                 tap.model_profile.as_deref(),
                 tap.model.as_deref(),
                 *preparer.borrow_mut(),
-                context.exclude_runtimes,
+                context,
             )
             .map(|mut admitted| {
                 // The walk chose among candidates; it is not the operator

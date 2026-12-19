@@ -306,8 +306,11 @@ pub const RETIRED_HTTPS_KIND: &str = "https";
 /// [`crate::idle_exit::read_config`].
 #[must_use]
 pub fn read_config(root: &Path) -> ObservabilityConfig {
-    let config = crate::config_resolver::resolve_effective_config(root);
-    let Some(block) = crate::config_resolver::get_path(&config, "observability") else {
+    from_effective_config(&crate::config_resolver::resolve_effective_config(root))
+}
+
+pub(crate) fn from_effective_config(config: &serde_json::Value) -> ObservabilityConfig {
+    let Some(block) = crate::config_resolver::get_path(config, "observability") else {
         return ObservabilityConfig::default();
     };
     ObservabilityConfig {

@@ -289,9 +289,8 @@ pub enum Commands {
     /// free — this is the resilient replacement for the hand-rolled
     /// `LOOM_SWEEP_CLAIM_OWNED=<N>` + `spawn-claude.sh -p "/loom:sweep N"` pattern.
     ///
-    /// Applies a bounded client-side ack timeout: if the daemon does not respond
-    /// within a few seconds the command exits nonzero with a clear error instead
-    /// of hanging (motivated by the 1800s MCP wedge in #3945).
+    /// Waits for the dispatch acknowledgement within a bounded timeout,
+    /// extended once by any maintenance window the daemon advertises.
     Dispatch {
         /// The issue number to dispatch a sweep for.
         #[arg(value_name = "ISSUE")]

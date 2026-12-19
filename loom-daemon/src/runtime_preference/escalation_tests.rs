@@ -138,6 +138,7 @@ impl ContainmentPreparer for CodexSeat {
         role: &str,
         _explicit: Option<&str>,
         _drawn_model: Option<&str>,
+        _intent: crate::runtime_preference::Intent,
         rejection: RuntimeRejection,
     ) -> Result<ResolvedRuntime, RuntimeRejection> {
         assert_eq!(role, "builder");

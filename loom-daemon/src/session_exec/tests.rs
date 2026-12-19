@@ -337,3 +337,64 @@ fn forward_gateway_env_forwards_only_when_mounted_and_never_into_private_clones(
     assert!(host::forward_gateway_env(&mut args, &unmounted_state, None).is_none());
     assert!(args.env.is_empty());
 }
+
+// Run the subreaper in a separate process, as it runs in the container.
+// Setting it in the unit-test harness would adopt unrelated tests' children.
+#[cfg(target_os = "linux")]
+#[test]
+fn bounded_maintenance_reaps_even_detached_descendants() {
+    use std::process::Command;
+    use std::time::Instant;
+    const CHILD: &str = "LOOM_TEST_BOUNDED_MAINTENANCE_CHILD";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let path = std::path::PathBuf::from(path);
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                r#"setsid sh -c 'echo $$ > "$1"; exec sleep 5' sh "$1" & wait"#,
+                "sh",
+            ])
+            .arg(&path);
+        let started = Instant::now();
+        assert_eq!(run_until(command, started + Duration::from_millis(700)).unwrap(), None);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the detached child must be killed, not awaited"
+        );
+        let pid = std::fs::read_to_string(&path).unwrap();
+        let pid = pid.trim();
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "detached reclaim descendant {pid} still exists after abandonment"
+        );
+
+        // An exec delivered after its absolute deadline never starts a child.
+        let mut late = Command::new("sh");
+        late.args(["-c", r#"echo late > "$1""#, "sh"]).arg(&path);
+        assert_eq!(run_until(late, Instant::now()).unwrap(), None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), pid);
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "session_exec::tests::bounded_maintenance_reaps_even_detached_descendants",
+            "--nocapture",
+        ])
+        .env(CHILD, temp.path().join("pid"));
+    match crate::proc_exec::run_bounded(command, Duration::from_secs(10)).unwrap() {
+        crate::proc_exec::Completion::Exited(output) => {
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        other => panic!("bounded worker did not finish: {other:?}"),
+    }
+    assert!(temp.path().join("pid").is_file(), "the child regression test ran");
+}

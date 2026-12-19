@@ -30,6 +30,8 @@ fn dispatch_request(issue: u32, dispatch_origin: Option<DispatchOrigin>) -> Requ
         depends_on: None,
         workspace_root: None,
         force: false,
+        maintenance_notice: false,
+        maintenance_budget_secs: None,
         dispatch_origin,
     }
 }
@@ -67,27 +69,50 @@ fn ipc_dispatch_records_the_requested_origin_or_unknown() {
 /// origin it is handed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial]
-async fn nonblocking_ipc_dispatch_records_the_operator_origin() {
+async fn nonblocking_dispatch_announces_the_workspace_window_and_records_the_operator_origin() {
     let ctx = setup_test_context();
-    let (sr, _dir, _rec) = setup_sweep_registry_in_tempdir();
+    let (sr, dir, _rec) = setup_sweep_registry_in_tempdir();
+    std::fs::write(
+        dir.path().join(".loom/config.json"),
+        r#"{"autonomous":{"worktreeReaper":{"scratchReclaim":{"enabled":true,"maintenanceWindowSecs":60}}}}"#,
+    ).unwrap();
     let _registry_guard = seed_temp_registry(&[]);
-
-    let response = dispatch_sweep_nonblocking(
-        &sr,
-        &test_pool(),
-        &ctx.bus,
-        SweepKind::Issue(1_144_472),
-        None,
-        None,
-        None,
-        None,
-        None,
-        false,
-        DispatchOrigin::from_request(Some(DispatchOrigin::Operator)),
-    )
-    .await;
-    assert!(matches!(response, Response::SweepDispatched { .. }), "{response:?}");
-    assert_eq!(recorded_origin(&sr, 1_144_472).as_deref(), Some("operator"));
+    for (issue, budget, expected) in [
+        (1_144_472, None, Some(60)),
+        (1_144_473, Some(25), Some(25)),
+        (1_144_474, Some(0), None),
+    ] {
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let (_, mut writer) = server.into_split();
+        let response = dispatch_sweep_nonblocking(
+            &sr,
+            &test_pool(),
+            &ctx.bus,
+            SweepKind::Issue(issue),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            DispatchOrigin::from_request(Some(DispatchOrigin::Operator)),
+            Some(&mut writer),
+            budget,
+        )
+        .await;
+        assert!(matches!(response, Response::SweepDispatched { .. }), "{response:?}");
+        drop(writer);
+        let mut replies = BufReader::new(client).lines();
+        let noticed = replies.next_line().await.unwrap().map(
+            |notice| match serde_json::from_str::<Response>(&notice).unwrap() {
+                Response::DispatchMaintenanceWindow { seconds } => seconds,
+                other => panic!("expected maintenance window, got {other:?}"),
+            },
+        );
+        assert_eq!(noticed, expected);
+        assert!(replies.next_line().await.unwrap().is_none());
+        assert_eq!(recorded_origin(&sr, issue).as_deref(), Some("operator"));
+    }
 }
 
 /// Wire compatibility: a pre-#11444 payload (no `dispatch_origin`) still

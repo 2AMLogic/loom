@@ -90,6 +90,13 @@ pub enum Request {
     /// unchanged. A single optional parent (not a `Vec`) makes diamonds /
     /// multi-parent stacks structurally unrepresentable — see #3729 v1 scope.
     DispatchSweep {
+        /// Accept one DispatchMaintenanceWindow frame before the final dispatch reply.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        maintenance_notice: bool,
+        /// Cap the workspace's optional turn for a caller with a fixed deadline.
+        /// Zero disables the turn; this field alone still requests a single reply.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        maintenance_budget_secs: Option<u64>,
         kind: SweepKind,
         idempotency_key: Option<String>,
         #[serde(default)]
@@ -503,6 +510,10 @@ pub enum Request {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload")]
 pub enum Response {
+    /// Extra time the target workspace's admission may consume before its final reply.
+    DispatchMaintenanceWindow {
+        seconds: u64,
+    },
     Pong,
     /// Result of [`Request::AllocatorStats`] (#16591): the daemon's PID and its
     /// refreshed in-process jemalloc counters (`None` when the binary was not

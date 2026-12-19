@@ -37,6 +37,14 @@ pub(crate) fn resolve_socket_path() -> Result<PathBuf> {
     ))
 }
 
+/// Resolve the explicit or default socket without scanning running processes.
+fn configured_socket_path() -> Result<PathBuf> {
+    match std::env::var("LOOM_SOCKET_PATH") {
+        Ok(path) => Ok(PathBuf::from(path)),
+        Err(_) => Ok(resolve_loom_dir()?.join("loom-daemon.sock")),
+    }
+}
+
 /// First `candidates` entry whose socket file exists, else `default`.
 fn pick_socket_path(default: PathBuf, candidates: impl IntoIterator<Item = PathBuf>) -> PathBuf {
     candidates
@@ -111,23 +119,48 @@ pub(crate) async fn query_daemon_bounded(
     let (reader, mut writer) = stream.into_split();
 
     let request_json = serde_json::to_string(request)?;
-    let roundtrip = async move {
+    let started = tokio::time::Instant::now();
+    let mut lines = BufReader::new(reader).lines();
+    let first = async {
         writer.write_all(request_json.as_bytes()).await?;
         writer.write_all(b"\n").await?;
         writer.flush().await?;
-
-        let mut lines = BufReader::new(reader).lines();
-        let line = lines
-            .next_line()
-            .await?
-            .ok_or_else(|| anyhow!("daemon closed the connection without responding"))?;
-        let response: Response = serde_json::from_str(&line)?;
-        Ok::<Response, anyhow::Error>(response)
+        read_reply(&mut lines).await
     };
-
-    tokio::time::timeout(timeout, roundtrip)
+    let response = tokio::time::timeout(timeout, first)
         .await
-        .map_err(|_| anyhow!("round-trip timed out after {}s", timeout.as_secs()))?
+        .map_err(|_| anyhow!("round-trip timed out after {}s", timeout.as_secs()))??;
+    if let (
+        Request::DispatchSweep {
+            maintenance_notice: true,
+            ..
+        },
+        Response::DispatchMaintenanceWindow { seconds },
+    ) = (request, &response)
+    {
+        anyhow::ensure!(
+            *seconds <= crate::scratch_reclaim::MAX_MAINTENANCE_WINDOW_SECS,
+            "invalid dispatch maintenance window"
+        );
+        let total = timeout.saturating_add(Duration::from_secs(*seconds));
+        return tokio::time::timeout(
+            total.saturating_sub(started.elapsed()),
+            read_reply(&mut lines),
+        )
+        .await
+        .map_err(|_| anyhow!("dispatch round-trip timed out after {}s", total.as_secs()))?;
+    }
+    Ok(response)
+}
+
+async fn read_reply(
+    lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+) -> Result<Response> {
+    let line = lines
+        .next_line()
+        .await?
+        .ok_or_else(|| anyhow!("daemon closed the connection without responding"))?;
+    Ok(serde_json::from_str(&line)?)
 }
 
 /// Total budget for the root request, from connect through the complete reply.
@@ -139,8 +172,20 @@ const PRIMARY_ROOT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 /// Drive the socket on a separate thread so the caller can use the same IPC
 /// client from either context. An unavailable root leaves other routes open.
 pub(crate) fn primary_workspace_root_from_daemon() -> Option<PathBuf> {
-    let socket_path = resolve_socket_path().ok()?;
-    primary_workspace_root_at(&socket_path, PRIMARY_ROOT_LOOKUP_TIMEOUT)
+    primary_workspace_root_at(&resolve_socket_path().ok()?, PRIMARY_ROOT_LOOKUP_TIMEOUT)
+}
+
+/// Optional admission maintenance only uses a known socket. Process discovery
+/// has its own subprocess budgets, so it cannot run within this deadline.
+pub(crate) fn primary_workspace_root_from_daemon_before(
+    deadline: std::time::Instant,
+) -> Option<PathBuf> {
+    let socket = configured_socket_path().ok()?;
+    if !socket.exists() {
+        return None;
+    }
+    let left = deadline.checked_duration_since(std::time::Instant::now())?;
+    primary_workspace_root_at(&socket, left.min(PRIMARY_ROOT_LOOKUP_TIMEOUT))
 }
 
 fn primary_workspace_root_at(socket_path: &Path, timeout: Duration) -> Option<PathBuf> {
@@ -337,6 +382,28 @@ mod tests {
         assert_eq!(primary_workspace_root_at(&socket, Duration::from_millis(150)), None);
         assert!(started.elapsed() < Duration::from_millis(550), "lookup must honour its bound");
         daemon.join().unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn optional_primary_root_lookup_does_not_run_process_discovery() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let pgrep = dir.path().join("pgrep");
+        std::fs::write(&pgrep, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&pgrep, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(dir.path().to_path_buf())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+        )
+        .unwrap();
+        let _env = crate::env_test_support::EnvGuard::clear(&["LOOM_SOCKET_PATH"])
+            .and_set("HOME", Some(dir.path().as_os_str()))
+            .and_set("PATH", Some(&path));
+        let started = std::time::Instant::now();
+        let deadline = started + Duration::from_millis(250);
+        assert_eq!(primary_workspace_root_from_daemon_before(deadline), None);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[tokio::test]

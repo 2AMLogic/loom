@@ -682,7 +682,7 @@ fn start_batch(
         docker::validate(&config, state)?;
     }
     lease.recover(&config, state.as_ref())?;
-    if !docker::idle(state.as_ref(), &config.container)? {
+    if !lease.idle_for_mutation(&config, state.as_ref(), None)? {
         return Err(lease::AccountBusy(
             "session has an unleased worker; stop it before preparing the workspace",
         )
@@ -1041,13 +1041,13 @@ pub fn recover(
         }
         check_hold()
     };
-    image_roll::recover_interrupted(&config, &held)?;
+    image_roll::recover_interrupted(&config, &lease, &held)?;
     let state = docker::inspect(&config.container)?;
     if let Some(state) = &state {
         docker::validate(&config, state)?;
     }
     lease.recover(&config, state.as_ref())?;
-    if !docker::idle(state.as_ref(), &config.container)? {
+    if !lease.idle_for_mutation(&config, state.as_ref(), None)? {
         bail!("private session has an unleased or unverified worker; not recovering it");
     }
     match &state {
@@ -1235,7 +1235,7 @@ pub fn roll(
         }
         check_hold()
     };
-    image_roll::recover_interrupted(&config, &held)?;
+    image_roll::recover_interrupted(&config, &lease, &held)?;
     let state = docker::inspect(&config.container)?;
     let Some(state) = state.filter(|state| reports_running(Some(state))) else {
         // Stopped, restarting or missing: `recover` brings it back in place,
@@ -1266,7 +1266,7 @@ pub fn roll(
     docker::validate(&config, &state)?;
     // A released flock can leave a live worker named in job.json. Defer before
     // stale-lease recovery so its record survives and the next pass retries.
-    if !docker::idle(Some(&state), &config.container)? {
+    if !lease.idle_for_mutation(&config, Some(&state), None)? {
         return Err(lease::AccountBusy(ROLL_BUSY).into());
     }
     lease.recover(&config, Some(&state))?;
@@ -1388,11 +1388,11 @@ pub fn session_recover(
     for target in targets.iter().filter(|t| t.slug.is_some()) {
         check_firewall(workspace, &identify(&target.repository)?)?;
     }
-    let _lease = lease::Lease::acquire(&dir)?;
+    let lease = lease::Lease::acquire(&dir)?;
     let state = docker::inspect(&config.container)?
         .context("private session is stopped; start it first")?;
     docker::validate(&config, &state)?;
-    if state["State"]["Running"] != true || !docker::idle(Some(&state), &config.container)? {
+    if state["State"]["Running"] != true || !lease.idle_for_mutation(&config, Some(&state), None)? {
         bail!("private session is not running and idle; refuse recover admission");
     }
     // Resolved per exec (an installation token outlives no job), but checked
@@ -1566,11 +1566,11 @@ pub fn rebind(
         }
     }
     check_firewall(workspace, &to_id)?;
-    let _lease = lease::Lease::acquire(&dir)?;
+    let lease = lease::Lease::acquire(&dir)?;
     let state = docker::inspect(&config.container)?
         .context("private session is stopped; start it first")?;
     docker::validate(&config, &state)?;
-    if state["State"]["Running"] != true || !docker::idle(Some(&state), &config.container)? {
+    if state["State"]["Running"] != true || !lease.idle_for_mutation(&config, Some(&state), None)? {
         return Err(
             lease::AccountBusy("private session is not running and idle; try again later").into()
         );
@@ -1716,14 +1716,37 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
         // Before the lease and any clone: an excluded forge never reaches git.
         check_firewall(workspace, &identify(&target.repository)?)?;
     }
+    let maintenance = super::seat_reclaim::AdmissionWindow::standalone(workspace, &config.account);
     let lease = lease::Lease::acquire(&dir)?;
     let state = docker::inspect(&config.container)?
         .context("private session is stopped; start it first")?;
     docker::validate(&config, &state)?;
     lease.recover(&config, Some(&state))?;
-    if state["State"]["Running"] != true || !docker::idle(Some(&state), &config.container)? {
+    if state["State"]["Running"] != true
+        || !lease.idle_for_mutation(&config, Some(&state), Some(maintenance.deadline()))?
+    {
         bail!("private session is not running and idle; refuse job admission");
     }
+    super::seat_reclaim::maintenance_turn(
+        workspace,
+        &config,
+        &target,
+        &dir,
+        &state,
+        &maintenance,
+        |report| maintenance.report(report),
+    )
+    .and_then(|_| run_leased_job(workspace, &config, &target, &lease, &state, args))
+}
+
+fn run_leased_job(
+    workspace: &Path,
+    config: &Config,
+    target: &Target,
+    lease: &lease::Lease,
+    state: &serde_json::Value,
+    args: JobArgs,
+) -> Result<i32> {
     let id = state["Id"].as_str().context("container id unavailable")?;
     let mut job = lease::Job {
         owner: args.owner,
@@ -1743,10 +1766,10 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
     // Publish before clone/fetch/branch operations; a host crash cannot turn a
     // still-running preparation exec into an apparently free account.
     lease.begin(&job)?;
-    docker::reclaim_legacy_uv_venv(&state, id)?;
+    docker::reclaim_legacy_uv_venv(state, id)?;
     job.base_revision =
-        docker::prepare_target(&config, workspace, &target, id, args.branch.as_deref())?;
-    job.control = docker::control(&config, id)?;
+        docker::prepare_target(config, workspace, target, id, args.branch.as_deref())?;
+    job.control = docker::control(config, id)?;
     lease.begin(&job)?;
     // A fresh credential for the job's own exec (#13916), never the one the
     // prepare exec carried: a long preparation must not hand the job a token
@@ -1759,7 +1782,7 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
     env.push(format!("LOOM_PRIVATE_CONTROL={}", job.control));
     env.push(format!("LOOM_PRIVATE_REPOSITORY={}", target.repository));
     env.push(UV_PROJECT_ENV.into());
-    docker::recheck_control(&config, id, &job.control)?;
+    docker::recheck_control(config, id, &job.control)?;
     let code = crate::session_exec::run_host(crate::session_exec::HostArgs {
         owner_pid: None,
         container: config.container.clone(),
@@ -1877,21 +1900,35 @@ fn seat_reclaim_one(
         .recover(config, Some(&state))
         .map_err(|e| SeatSkip::Other(e.to_string()))?;
     if state["State"]["Running"] != true
-        || !docker::idle(Some(&state), &config.container)
-            .map_err(|e| SeatSkip::Other(e.to_string()))?
+        || !lease
+            .idle_for_mutation(config, Some(&state), None)
+            .map_err(|error| {
+                if error.is::<AccountBusy>() {
+                    SeatSkip::NotIdle
+                } else {
+                    SeatSkip::Other(error.to_string())
+                }
+            })?
     {
         return Err(SeatSkip::NotIdle);
     }
     if state["Id"].as_str().is_none() {
         return Err(SeatSkip::Other("container id unavailable".into()));
     }
+    let scratch = crate::scratch_reclaim::read_scratch_reclaim_config(workspace);
+    let min_interval_secs = crate::scratch_reclaim::resolve_min_interval_secs(&scratch);
+    let reservation = super::seat_reclaim::reserve_turn(
+        &dir,
+        min_interval_secs,
+        super::seat_reclaim::TurnSource::Walk,
+    )?;
     // The credential scope of the account's primary repository, the same
     // context `recover` execs under: the verb's PR probes need a forge
     // identity, and the scope never widens past the account's own remotes.
     let auth = forge_auth::ExecAuth::resolve(workspace, &config.repository);
     // The image the container runs rides into the skip (#15968), so the
     // warning names exactly what an operator has to update.
-    super::seat_reclaim::endpoint_skip(
+    let result = super::seat_reclaim::endpoint_skip(
         docker::seat_reclaim(
             config,
             max_age_secs,
@@ -1899,7 +1936,15 @@ fn seat_reclaim_one(
             clone_remove_after_secs,
             grace_secs,
             &auth,
+            docker::SeatReclaimDrive::walk(&state),
         ),
         state["Config"]["Image"].as_str(),
-    )
+    );
+    super::seat_reclaim::finish_turn(
+        &dir,
+        reservation,
+        super::seat_reclaim::seat_outcome(&result),
+        min_interval_secs,
+    );
+    result
 }

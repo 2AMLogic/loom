@@ -35,6 +35,7 @@ fn tick(exit: i32) -> (RoleTickOutcome, PathBuf, tempfile::TempDir) {
         None,
         None,
         None,
+        &Default::default(),
         None,
         &mut crate::role_runner::launch::TickOutput::default(),
     );
@@ -95,6 +96,7 @@ fn a_tick_that_leaves_a_live_descendant_keeps_its_run_target_dir() {
         None,
         None,
         None,
+        &Default::default(),
         None,
         &mut crate::role_runner::launch::TickOutput::default(),
     );

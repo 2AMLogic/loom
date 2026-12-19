@@ -101,6 +101,7 @@ fn tick(runtime: &str) -> String {
         None,
         None,
         None,
+        &Default::default(),
         None,
         &mut crate::role_runner::launch::TickOutput::default(),
     );

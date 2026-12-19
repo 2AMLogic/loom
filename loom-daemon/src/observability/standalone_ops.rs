@@ -183,6 +183,102 @@ pub fn register_sink(config: &ObservabilityConfig, workspace_root: &Path, tag: &
     }
 }
 
+/// The session CLI has two independent writers: jobs enqueue spans while an
+/// earlier process may still be awaiting an OTLP acknowledgement. Only the
+/// sender opens the export queues. Jobs and senders briefly lock the intake
+/// queues for local writes and reopen them under that lock to see prior writes.
+struct JobIntake {
+    root: PathBuf,
+    tag: String,
+    indices: Vec<usize>,
+    capacity: usize,
+}
+
+impl JobIntake {
+    fn lock(&self) -> std::io::Result<crate::fs_util::FileLock> {
+        crate::fs_util::FileLock::lock_exclusive(
+            &queue_path(&self.root, &self.tag, 0).with_extension("lock"),
+        )
+    }
+
+    /// Both paths are in the same directory. The sender passes an empty
+    /// export queue and holds its lock until the last acknowledgement.
+    fn rotate(&self, index: usize, destination: &Path) -> std::io::Result<bool> {
+        let _lock = self.lock()?;
+        match std::fs::rename(queue_path(&self.root, &self.tag, index), destination) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl super::queue::QueueSink for JobIntake {
+    fn offer(&self, envelope: TelemetryEnvelope) {
+        if let Err(error) = self.offer_durable(envelope) {
+            log::warn!("{}: could not queue session telemetry: {error}", self.tag);
+        }
+    }
+
+    fn offer_durable(&self, envelope: TelemetryEnvelope) -> std::io::Result<()> {
+        let _lock = self.lock()?;
+        for &index in &self.indices {
+            open_queue(&self.root, &self.tag, index, self.capacity)
+                .push_durable(envelope.clone())?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct JobExport {
+    config: ObservabilityConfig,
+    intake: Arc<JobIntake>,
+    planned: Vec<Planned>,
+}
+
+impl JobExport {
+    pub(crate) fn register(config: ObservabilityConfig, root: &Path, tag: String) -> Option<Self> {
+        let planned = plan(&config, &tag);
+        if planned.is_empty() {
+            return None;
+        }
+        let intake = Arc::new(JobIntake {
+            root: root.to_owned(),
+            tag,
+            indices: planned.iter().map(|p| p.index).collect(),
+            capacity: resolve_queue_capacity(&config),
+        });
+        ops::register_global_ops_sink(ops::OpsSink::new(
+            intake.clone(),
+            crate::sweep_registry::host_identity(),
+        ));
+        Some(Self {
+            config,
+            intake,
+            planned,
+        })
+    }
+
+    pub(crate) fn flush(self, timeout: Duration) -> std::io::Result<()> {
+        let root = &self.intake.root;
+        let sender_tag = format!("export-{}", self.intake.tag);
+        let lock_path = queue_path(root, &sender_tag, 0).with_extension("lock");
+        let Some(sender_lock) = crate::fs_util::FileLock::try_lock_exclusive(&lock_path)? else {
+            return Ok(()); // The next enabled job can drain these durable records.
+        };
+        flush(
+            &self.config,
+            root,
+            &sender_tag,
+            self.planned,
+            timeout,
+            sender_lock,
+            Some(self.intake.clone()),
+        );
+        Ok(())
+    }
+}
+
 /// What one [`deliver`] or [`flush_pending`] call came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Delivery {
@@ -302,7 +398,7 @@ fn deliver_planned(
     if targets.is_empty() && !unqueued.is_empty() {
         return Err(format!("could not queue the record durably ({last_error})"));
     }
-    let mut report = flush(config, workspace_root, tag, targets, timeout, busy);
+    let mut report = flush(config, workspace_root, tag, targets, timeout, busy, None);
     // A queue that would not take the record is still owed it.
     report.pending.extend(unqueued);
     Ok(report)
@@ -325,7 +421,7 @@ pub fn flush_pending(
     let Some(busy) = Busy::acquire() else {
         return Some(Delivery::Queued);
     };
-    Some(flush(config, workspace_root, tag, planned, timeout, busy).delivery())
+    Some(flush(config, workspace_root, tag, planned, timeout, busy, None).delivery())
 }
 
 /// Drain each planned exporter's queue on a private runtime and thread,
@@ -337,7 +433,8 @@ fn flush(
     tag: &str,
     planned: Vec<Planned>,
     timeout: Duration,
-    busy: Busy,
+    guard: impl Send + 'static,
+    intake: Option<Arc<JobIntake>>,
 ) -> Report {
     let indices: Vec<usize> = planned.iter().map(|p| p.index).collect();
     let capacity = resolve_queue_capacity(config);
@@ -350,7 +447,7 @@ fn flush(
     let spawned = std::thread::Builder::new()
         .name(format!("{tag}-otlp-flush"))
         .spawn(move || {
-            let _busy = busy;
+            let _guard = guard;
             let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -358,7 +455,8 @@ fn flush(
                 return;
             };
             for p in planned {
-                let queue = open_queue(&root, &tag, p.index, capacity);
+                let mut queue = open_queue(&root, &tag, p.index, capacity);
+                let mut pending = intake.as_ref();
                 let status = ExportStatus::started(
                     &host_id,
                     &p.endpoint,
@@ -368,7 +466,21 @@ fn flush(
                 let drained = loop {
                     match rt.block_on(sender::try_flush(&queue, &p.exporter, batch, &status)) {
                         sender::FlushOutcome::Sent(_) => {}
-                        sender::FlushOutcome::Empty => break true,
+                        sender::FlushOutcome::Empty => {
+                            let Some(intake) = pending.take() else {
+                                break true;
+                            };
+                            // Drain any older export first. Rotate once, so an
+                            // overlapping job can enqueue without waiting for OTLP.
+                            match intake.rotate(p.index, &queue_path(&root, &tag, p.index)) {
+                                Ok(true) => queue = open_queue(&root, &tag, p.index, capacity),
+                                Ok(false) => break true,
+                                Err(error) => {
+                                    log::warn!("{tag}: could not rotate telemetry queue: {error}");
+                                    break false;
+                                }
+                            }
+                        }
                         sender::FlushOutcome::Failed => break false,
                     }
                 };

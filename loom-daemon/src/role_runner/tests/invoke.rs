@@ -412,6 +412,7 @@ fn test_invoke_exports_resolved_service_tier_and_leaves_inherited_value_when_uns
                 None,
                 None,
                 None,
+                &Default::default(),
                 None,
                 &mut crate::role_runner::launch::TickOutput::default(),
             )

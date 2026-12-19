@@ -58,7 +58,10 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
         return host(args, admission);
     }
     let (config, dir) = lifecycle::resolve(&root, &name)?;
+    let maintenance = seat_reclaim::AdmissionBudget::new();
     let selection = if !leased {
+        maintenance
+            .get_or_init(|| seat_reclaim::AdmissionWindow::standalone(&root, &config.account));
         // The manual, unleased path launches on the account it resolved and
         // no other: a busy named seat refuses with its own reason, never a
         // different seat a pool walk would hand back (#14627).
@@ -70,6 +73,7 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
                 None,
                 &format!("manual-{}", uuid::Uuid::new_v4()),
                 dispatch::ForgeNeed::of_role(&std::env::var("LOOM_ROLE").unwrap_or_default()),
+                &maintenance,
             )?
             .context("private profile was not selected")?,
         )

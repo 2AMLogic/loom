@@ -1,7 +1,9 @@
 use super::git_relay::RelayRead;
 use super::*;
 use serde_json::json;
+use std::ffi::OsStr;
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 
@@ -59,6 +61,12 @@ pub enum WorkerCommand {
     /// clean, published, merged-past-grace linked worktrees inside this
     /// volume. Host-driven, under the seat lease, while the seat is idle.
     SeatReclaim(super::seat_reclaim::SeatReclaimArgs),
+    /// Read the boot clock for a bounded seat maintenance launch.
+    SeatReclaimClock {
+        /// Include the Linux boot identity so the expiry stays bound to this boot.
+        #[arg(long)]
+        with_boot_id: bool,
+    },
     /// Git credential-helper protocol; output goes only to Git's private pipe.
     Credential {
         operation: String,
@@ -234,7 +242,22 @@ impl WorkerCommand {
                     }
                 }
             }
+            Self::SeatReclaimClock { with_boot_id: true } => {
+                let clock = seat_reclaim::MaintenanceClock {
+                    boot_id: maintenance_boot_id()?.to_string(),
+                    boot_ms: maintenance_boot_ms()?,
+                };
+                println!("{}", serde_json::to_string(&clock)?);
+            }
+            Self::SeatReclaimClock {
+                with_boot_id: false,
+            } => {
+                println!("{}", maintenance_boot_ms()?)
+            }
             Self::SeatReclaim(args) => {
+                if let Some(deadline) = args.deadline_boot_ms {
+                    return bounded_seat_reclaim(&args, deadline);
+                }
                 let lookup = seat_reclaim::github_pr_at_head;
                 match seat_reclaim::seat_reclaim(
                     Path::new(ROOT),
@@ -254,6 +277,85 @@ impl WorkerCommand {
         }
         Ok(())
     }
+}
+
+fn maintenance_boot_ms() -> Result<u64> {
+    let uptime = std::fs::read_to_string("/proc/uptime")?;
+    seat_reclaim::boot_millis(&uptime).context("invalid container boot clock")
+}
+
+fn maintenance_boot_id() -> Result<uuid::Uuid> {
+    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    uuid::Uuid::parse_str(boot_id.trim()).context("invalid container boot identity")
+}
+
+/// Run the same reclaim verb in a subprocess owned by an in-container
+/// subreaper. A lost Docker client cannot cancel the watchdog, and an exec
+/// that arrives after the absolute deadline cannot start reclaim at all.
+#[cfg(target_os = "linux")]
+fn bounded_seat_reclaim(args: &seat_reclaim::SeatReclaimArgs, deadline_ms: u64) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    use std::time::{Duration, Instant};
+
+    let started = Instant::now();
+    let same_boot = match args.deadline_boot_id {
+        Some(expected) => expected == maintenance_boot_id()?,
+        None => true, // Compatibility with a host that sends only the expiry.
+    };
+    let left = if same_boot {
+        // `/proc/uptime` rounds down to centiseconds. End early by one tick
+        // so the rounded clock cannot extend a launch authorization.
+        let now = maintenance_boot_ms()?;
+        Duration::from_millis(deadline_ms.saturating_sub(now.saturating_add(10)))
+            .min(super::docker::EXEC_TIMEOUT)
+    } else {
+        Duration::ZERO
+    };
+    if left.is_zero() {
+        println!("{}", json!({"protocol": PROTOCOL, "abandoned": true}));
+        return Ok(());
+    }
+    let deadline = started + left;
+    // Buffer the child's JSON report until the entire process tree is gone.
+    // On expiry there may be a partial report, which must never be published.
+    let mut output = tempfile::tempfile()?;
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args([
+            "private-workspace",
+            "seat-reclaim",
+            "--account",
+            &args.account,
+        ])
+        .args(["--max-age-secs", &args.max_age_secs.to_string()])
+        .args(["--clone-max-age-secs", &args.clone_max_age_secs.to_string()])
+        .args([
+            "--clone-remove-after-secs",
+            &args.clone_remove_after_secs.to_string(),
+        ])
+        .args(["--grace-secs", &args.grace_secs.to_string()])
+        .arg("--admission-target")
+        .arg(
+            args.admission_target
+                .as_ref()
+                .context("bounded reclaim requires an admission target")?,
+        )
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?);
+    match crate::session_exec::run_until(command, deadline)? {
+        None => println!("{}", json!({"protocol": PROTOCOL, "abandoned": true})),
+        Some(0) => {
+            output.seek(SeekFrom::Start(0))?;
+            std::io::copy(&mut output, &mut std::io::stdout())?;
+        }
+        Some(_) => bail!("bounded seat reclaim worker failed"),
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bounded_seat_reclaim(_: &seat_reclaim::SeatReclaimArgs, _: u64) -> Result<()> {
+    bail!("bounded seat reclaim requires Linux")
 }
 
 /// The credential helper can fail before Git receives a response from the forge.
@@ -312,6 +414,16 @@ fn git_envs(
     add: &[(String, String)],
     strip: &[&str],
 ) -> Result<String> {
+    String::from_utf8(git_output(root, args, add, strip)?)
+        .context("workspace Git returned invalid text")
+}
+
+fn git_output(
+    root: &Path,
+    args: &[&str],
+    add: &[(String, String)],
+    strip: &[&str],
+) -> Result<Vec<u8>> {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -347,7 +459,7 @@ fn git_envs(
             result.status
         );
     }
-    String::from_utf8(result.stdout).context("workspace Git returned invalid text")
+    Ok(result.stdout)
 }
 
 /// The Git child shape a relay-routed preparation read uses (#14935): the
@@ -581,13 +693,14 @@ fn prepare_revision(
         bail!("workspace must own a real clone and private Git objects, without symlinks");
     }
     verify_alternates(&repo, args.mirror_objects.as_deref())?;
-    private_metadata(&repo.join(".git"))?;
     if Path::new(git(&repo, &["rev-parse", "--show-toplevel"])?.trim()).canonicalize()? != repo {
         bail!("workspace clone is not its own independent Git root");
     }
     if git(&repo, &["remote", "get-url", "origin"])?.trim() != args.repository {
         bail!("private clone origin changed; preserve work and restore its verified identity");
     }
+    recover_worktree_removals(&root, &repo)?;
+    private_metadata(&repo.join(".git"))?;
     // A fresh clone borrows from its mirror: normalize the alternate git
     // wrote (or establish it), then shed the local copies. An existing clone
     // migrates in place through the same idempotent step, keeping every ref,
@@ -1689,15 +1802,26 @@ pub(super) struct WorktreeEntry {
 }
 
 pub(super) fn worktree_entries(repo: &Path) -> Result<Vec<WorktreeEntry>> {
-    Ok(git(repo, &["worktree", "list", "--porcelain", "-z"])?
-        .split("\0\0")
-        .filter_map(|record| {
-            let mut fields = record.split('\0');
-            let path = PathBuf::from(fields.next()?.strip_prefix("worktree ")?);
-            let locked = fields.any(|field| field == "locked" || field.starts_with("locked "));
-            Some(WorktreeEntry { path, locked })
-        })
-        .collect())
+    let output = git_output(repo, &["worktree", "list", "--porcelain", "-z"], &[], &[])?;
+    let records = output
+        .strip_suffix(b"\0\0")
+        .context("incomplete Git worktree list")?;
+    let mut fields = records.split(|byte| *byte == 0);
+    let mut entries = Vec::new();
+    while let Some(header) = fields.next() {
+        let path = header
+            .strip_prefix(b"worktree ")
+            .context("invalid Git worktree header")?;
+        let mut locked = false;
+        for field in fields.by_ref().take_while(|field| !field.is_empty()) {
+            locked |= field == b"locked" || field.starts_with(b"locked ");
+        }
+        entries.push(WorktreeEntry {
+            path: PathBuf::from(OsStr::from_bytes(path)),
+            locked,
+        });
+    }
+    Ok(entries)
 }
 
 /// The dirty refusal names at most this many paths, so an operator can tell
@@ -1713,6 +1837,7 @@ pub(super) fn worktree_status(path: &Path) -> Result<Vec<String>> {
     let status = git(
         path,
         &[
+            "--no-optional-locks",
             "-c",
             "core.quotePath=true",
             "status",
@@ -1733,6 +1858,224 @@ pub(super) fn worktree_status(path: &Path) -> Result<Vec<String>> {
         })
         .map(str::to_owned)
         .collect())
+}
+
+const RECLAIMED_TREE: &str = "loom-reclaimed-tree";
+const WORKTREE_REMOVALS: &str = ".loom-worktree-removals";
+const WORKTREE_REMOVAL_MARKER: &str = "loom-worktree-removal-v1";
+const DETACHED_WORKTREE: &str = "detached";
+
+/// Move a proven clean worktree into its own Git admin directory. That
+/// atomic rename is also a recovery marker. From then on a fresh preparation
+/// can detach the registration atomically, without deleting files on its
+/// critical path or pruning anyone else's worktree.
+pub(super) fn reclaim_worktree(root: &Path, repo: &Path, path: &Path) -> Result<bool> {
+    let worktrees = repo.join(".git/worktrees");
+    let git_dir = git(path, &["rev-parse", "--absolute-git-dir"])?;
+    let admin = Path::new(git_dir.trim_end_matches('\n'));
+    anyhow::ensure!(
+        admin.parent() == Some(worktrees.as_path()) && admin.canonicalize()? == admin,
+        "worktree admin directory is outside its clone",
+    );
+    anyhow::ensure!(
+        registered_worktree(root, admin)? == path,
+        "Git worktree registration does not match the checkout"
+    );
+    // Keep Git's protection for initialized submodules and untracked
+    // residue. An empty submodule checkout is safe to remove with its
+    // parent. The check and rename run under the exclusive seat lease.
+    if has_submodule_data(path, admin)?
+        || !git(
+            path,
+            &[
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
+            ],
+        )?
+        .is_empty()
+    {
+        return Ok(false);
+    }
+    let staging = worktree_removal_root(root)?;
+    std::fs::rename(path, admin.join(RECLAIMED_TREE))?;
+    let removed = detach_reclaimed_worktree(root, &staging, admin)?;
+    purge_worktree_removal(&removed)?;
+    Ok(true)
+}
+
+fn has_submodule_data(path: &Path, admin: &Path) -> Result<bool> {
+    use std::io::ErrorKind::NotFound;
+
+    match admin.join("modules").symlink_metadata() {
+        Ok(_) => return Ok(true),
+        Err(error) if error.kind() == NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let index = git_output(path, &["ls-files", "--stage", "-z"], &[], &[])?;
+    for entry in index.split(|&byte| byte == b'\0') {
+        if !entry.starts_with(b"160000 ") {
+            continue;
+        }
+        let separator = entry
+            .iter()
+            .position(|&byte| byte == b'\t')
+            .context("invalid Git index entry")?;
+        let checkout = path.join(OsStr::from_bytes(&entry[separator + 1..]));
+        match checkout.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {
+                if checkout.read_dir()?.next().transpose()?.is_some() {
+                    return Ok(true);
+                }
+            }
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(false)
+}
+
+fn worktree_removal_root(root: &Path) -> Result<PathBuf> {
+    let staging = root.join(WORKTREE_REMOVALS);
+    match std::fs::create_dir(&staging) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    anyhow::ensure!(staging.symlink_metadata()?.is_dir(), "invalid worktree removal directory");
+    Ok(staging)
+}
+
+fn registered_worktree(root: &Path, admin: &Path) -> Result<PathBuf> {
+    let backref = admin.join("gitdir");
+    anyhow::ensure!(backref.symlink_metadata()?.is_file(), "invalid Git worktree backreference");
+    let gitfile = std::fs::read_to_string(backref)?;
+    let gitfile = Path::new(gitfile.trim_end_matches('\n'));
+    let original = gitfile
+        .parent()
+        .context("worktree has no registered path")?;
+    let original = admin.join(original);
+    let parent = original
+        .parent()
+        .context("worktree has no parent")?
+        .canonicalize()?;
+    let name = original.file_name().context("worktree has no name")?;
+    anyhow::ensure!(
+        gitfile.file_name().is_some_and(|name| name == ".git") && parent.starts_with(root),
+        "cannot verify the reclaimed worktree's original path",
+    );
+    Ok(parent.join(name))
+}
+
+fn detach_reclaimed_worktree(root: &Path, staging: &Path, admin: &Path) -> Result<PathBuf> {
+    let original = registered_worktree(root, admin)?;
+    anyhow::ensure!(
+        original
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+        "reclaimed worktree path is still in use",
+    );
+    let staged_gitfile = admin.join(RECLAIMED_TREE).join(".git");
+    anyhow::ensure!(
+        staged_gitfile.symlink_metadata()?.is_file(),
+        "invalid staged worktree Git file"
+    );
+    let contents = std::fs::read_to_string(staged_gitfile)?;
+    let target = contents
+        .trim_end_matches('\n')
+        .strip_prefix("gitdir: ")
+        .context("invalid staged worktree registration")?;
+    // A relative gitdir is relative to the original checkout, which has
+    // already moved. Resolve it from the original parent after its first `..`.
+    let target = if Path::new(target).is_absolute() {
+        PathBuf::from(target)
+    } else {
+        let relative = Path::new(target).strip_prefix("..")?;
+        original
+            .parent()
+            .context("worktree has no parent")?
+            .join(relative)
+            .canonicalize()?
+    };
+    anyhow::ensure!(target == admin, "staged worktree registration changed");
+    // Reserve a fresh slot with an ownership marker outside the payload.
+    // The atomic rename commits the detach. A cancelled recursive delete
+    // leaves the marker intact for the next pass, even if it deleted the
+    // Git backreferences inside the payload.
+    let slot = staging.join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&slot)?;
+    std::fs::File::create_new(slot.join(WORKTREE_REMOVAL_MARKER))?;
+    std::fs::rename(admin, slot.join(DETACHED_WORKTREE))?;
+    Ok(slot)
+}
+
+pub(super) fn recover_worktree_removals(root: &Path, repo: &Path) -> Result<()> {
+    let worktrees = repo.join(".git/worktrees");
+    match worktrees.symlink_metadata() {
+        Ok(meta) => anyhow::ensure!(
+            meta.is_dir() && worktrees.canonicalize()? == worktrees,
+            "invalid Git worktree admin directory"
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    for entry in std::fs::read_dir(worktrees)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir()
+            && entry
+                .path()
+                .join(RECLAIMED_TREE)
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_dir())
+        {
+            detach_reclaimed_worktree(root, &worktree_removal_root(root)?, &entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn sweep_worktree_removals(root: &Path) {
+    let staging = root.join(WORKTREE_REMOVALS);
+    if !staging.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(staging) {
+        for entry in entries.flatten() {
+            if uuid::Uuid::try_parse(&entry.file_name().to_string_lossy()).is_ok()
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && entry
+                    .path()
+                    .join(WORKTREE_REMOVAL_MARKER)
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.len() == 0)
+            {
+                if let Err(error) = purge_worktree_removal(&entry.path()) {
+                    log::debug!("seat reclaim could not finish removing a worktree: {error}");
+                }
+            }
+        }
+    }
+}
+
+fn purge_worktree_removal(slot: &Path) -> Result<()> {
+    use std::io::ErrorKind::{DirectoryNotEmpty, NotFound};
+
+    let detached = slot.join(DETACHED_WORKTREE);
+    match detached.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(detached)?,
+        Ok(_) => bail!("invalid detached worktree directory"),
+        Err(error) if error.kind() == NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    std::fs::remove_file(slot.join(WORKTREE_REMOVAL_MARKER))?;
+    match std::fs::remove_dir(slot) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == DirectoryNotEmpty => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn clean_worktrees(root: &Path, repo: &Path, account: &str) -> Result<()> {

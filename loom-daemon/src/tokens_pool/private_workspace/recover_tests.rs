@@ -58,6 +58,9 @@ struct Engine {
     /// The verbatim body the fake returns for `private-workspace recover`
     /// execs; `None` answers with an empty published report (#14030).
     recover_response: Option<String>,
+    /// The verbatim body for `private-workspace seat-reclaim` execs (#17486);
+    /// `None` answers with a report that freed nothing.
+    seat_reclaim_response: Option<String>,
     /// Exec records as the Engine API `/exec/{id}/json` would report them
     /// (#14943), keyed by exec id.
     execs: BTreeMap<String, Value>,
@@ -160,7 +163,14 @@ impl Engine {
                 Ok(self.attached(source))
             }
             ["top", container, "-o", "pid,args"] => {
-                let processes = self.processes.get(*container).context("not running")?;
+                let processes = self
+                    .processes
+                    .get(*container)
+                    .or_else(|| {
+                        self.find_name(container)
+                            .and_then(|name| self.processes.get(&name))
+                    })
+                    .context("not running")?;
                 let mut out = String::from("PID ARGS\n");
                 for (i, p) in processes.iter().enumerate() {
                     out.push_str(&format!("{} {p}\n", i + 1));
@@ -310,6 +320,24 @@ impl Engine {
                     .map(|name| self.sealed_trust.get(&name).copied().unwrap_or(true))
                     .unwrap_or(true);
                 Ok(json!({"sealed_trust": supported}).to_string())
+            }
+            ["exec", id, "loom-daemon", "private-workspace", "seat-reclaim-clock"] => {
+                assert_eq!(self.find(id).context("no such container")?["Id"], *id);
+                Ok(docker::fake_boot_millis().to_string())
+            }
+            ["exec", id, "loom-daemon", "private-workspace", "seat-reclaim-clock", "--with-boot-id"] =>
+            {
+                assert_eq!(self.find(id).context("no such container")?["Id"], *id);
+                Ok(json!({"boot_id": docker::TEST_BOOT_ID, "boot_ms": docker::fake_boot_millis()})
+                    .to_string())
+            }
+            ["exec", rest @ ..] if rest.contains(&"seat-reclaim") => {
+                let id = rest[rest.iter().position(|arg| *arg == "loom-daemon").unwrap() - 1];
+                assert_eq!(self.find(id).context("no such container")?["Id"], id);
+                Ok(self.seat_reclaim_response.clone().unwrap_or_else(|| {
+                    json!({"protocol": PROTOCOL, "outcome": seat_reclaim::SeatReclaimOutcome::default()})
+                        .to_string()
+                }))
             }
             ["exec", rest @ ..] if rest.contains(&"prepare") => {
                 Ok(json!({"protocol": PROTOCOL, "revision": "a".repeat(40)}).to_string())
@@ -854,6 +882,7 @@ fn an_updated_host_reclaims_the_legacy_uv_venv_before_preparing_a_reused_seat() 
             None,
             "test-uv-migration",
             dispatch::ForgeNeed::Any,
+            &Default::default(),
         )
     };
 
@@ -3226,6 +3255,7 @@ fn idle_refusal_uses_the_draw_snapshot_when_inventory_changes() {
             "curator",
             dispatch::ForgeNeed::Writer,
             None,
+            &Default::default(),
         );
         assert_eq!(std::fs::read(file).unwrap(), changed, "snapshot must have run");
         let error = result.err().expect("the matching account is not healthy");
@@ -3316,6 +3346,7 @@ fn legacy_sweep_prepares_one_target_and_hands_its_selection_to_launch() {
             &SweepKind::Issue(issue),
             None,
             DispatchModel::Request(Some("fixture-model")),
+            Default::default(),
         )
         .unwrap()
         .unwrap();
@@ -3451,6 +3482,7 @@ fn idle_reservation_retries_a_busy_weekly_favorite_and_hands_off_the_next_lease(
             "curator",
             dispatch::ForgeNeed::Writer,
             None,
+            &Default::default(),
         )
         .unwrap()
         .unwrap()
@@ -4073,9 +4105,22 @@ fn a_builder_draw_admits_the_idle_seat_while_another_seat_is_busy() {
     // Alice's seat is exclusively held by another step; Bob's is idle.
     let held = lease::Lease::acquire(&env.dir).unwrap();
 
+    set_maintenance_window(root, Some(5));
+    // `roles draw` names the account it measured, and releases the temporary
+    // lease before returning (#14578).
+    let doc = role_draw::explain::explain_json(root);
+    let codex = &builder_stage_of(&doc)["roleDraw"][0]["candidates"][0];
+    assert_eq!(codex["candidate"], "codex");
+    assert_eq!(codex["admitted"], true);
+    assert_eq!(codex["account"], "bob");
+    drop(super::tests::reacquire(&bob.dir));
+    assert!(seat_reclaim_execs(&env).is_empty(), "an explanation cannot run reclaim");
+    assert!(seat_reclaim::read_maintenance(&bob.dir).unwrap().is_none());
+
     let mut draw = builder_draw(root);
     let (runtime, _, selection, seat_unavailable) = draw("builder-7".into());
     assert_eq!(runtime, "codex");
+    assert_eq!(seat_reclaim_execs(&env).len(), 1, "the dispatch takes the due turn");
     // The busy seat never won: the draw admitted the idle one.
     assert_eq!(selection.as_ref().unwrap().name, "bob");
     assert!(!seat_unavailable, "an admitted draw has no unavailable seat");
@@ -4092,14 +4137,6 @@ fn a_builder_draw_admits_the_idle_seat_while_another_seat_is_busy() {
     drop(selection);
     drop(super::tests::reacquire(&bob.dir));
 
-    // `roles draw` names the account it measured, and releases the temporary
-    // lease before returning (#14578).
-    let doc = role_draw::explain::explain_json(root);
-    let codex = &builder_stage_of(&doc)["roleDraw"][0]["candidates"][0];
-    assert_eq!(codex["candidate"], "codex");
-    assert_eq!(codex["admitted"], true);
-    assert_eq!(codex["account"], "bob");
-    drop(super::tests::reacquire(&bob.dir));
     drop(held);
     drop(super::tests::reacquire(&env.dir));
 }
@@ -4634,6 +4671,7 @@ fn a_judge_draw_with_only_stale_image_seats_names_each_refusal() {
         "judge",
         dispatch::ForgeNeed::of_role("judge"),
         None,
+        &Default::default(),
     ) {
         Ok(_) => panic!("a walk with only stale-image seats must refuse"),
         Err(error) => error,
@@ -5276,6 +5314,1525 @@ fn a_named_manual_exec_refuses_on_its_own_busy_seat_never_another() {
     assert!(!bob.dir.join("last-job.json").exists());
     assert!(!bob.dir.join(lease::ADMISSION).exists());
     drop(held);
+    drop(super::tests::reacquire(&env.dir));
+}
+
+// ---------------------------------------------------------------------------
+// The admission-time maintenance turn (#17486): the opt-in, bounded turn a
+// job admission takes on a seat the periodic pass keeps finding busy, between
+// two jobs and never into one — all through the fake Docker seam.
+// ---------------------------------------------------------------------------
+
+/// The `seat-reclaim` execs the engine was asked for, by call index.
+fn seat_reclaim_execs(env: &Env) -> Vec<usize> {
+    env.engine()
+        .calls
+        .iter()
+        .enumerate()
+        .filter(|(_, args)| {
+            args.first().is_some_and(|arg| arg == "exec")
+                && args.iter().any(|arg| arg == "seat-reclaim")
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The index of the first `exec … <verb>` call, if any.
+fn exec_of(env: &Env, verb: &str) -> Option<usize> {
+    env.engine()
+        .calls
+        .iter()
+        .enumerate()
+        .find(|(_, args)| {
+            args.first().is_some_and(|arg| arg == "exec") && args.iter().any(|arg| arg == verb)
+        })
+        .map(|(i, _)| i)
+}
+
+/// The indices of every `docker inspect` call, in order.
+fn inspects(env: &Env) -> Vec<usize> {
+    env.engine()
+        .calls
+        .iter()
+        .enumerate()
+        .filter(|(_, args)| args.first().is_some_and(|arg| arg == "inspect"))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Nothing the engine was asked for changes anything: no `exec` into a
+/// container, no container or volume created, started, stopped or removed.
+fn assert_only_reads(env: &Env, what: &str) {
+    let mutating: Vec<String> = env
+        .engine()
+        .calls
+        .iter()
+        .filter(|args| {
+            let verb = args.first().map(String::as_str);
+            let object = args.get(1).map(String::as_str);
+            verb.is_some_and(|v| {
+                [
+                    "exec", "start", "stop", "rm", "run", "rename", "pull", "create", "kill",
+                ]
+                .contains(&v)
+            }) || matches!((verb, object), (Some("volume"), Some("create" | "rm")))
+        })
+        .map(|args| args.join(" "))
+        .collect();
+    assert!(mutating.is_empty(), "{what} only looks: {mutating:?}");
+}
+
+/// `setup()` made ready for a named admission of alice's seat: a git
+/// workspace whose origin is the seat's repository, the codex dispatch
+/// manifest, the managed marker, the volume and a running idle container.
+fn admitable() -> Env {
+    let env = setup();
+    let root = env.workspace.path();
+    let git = crate::test_git_helpers::run;
+    git(root, &["init", "-q"]);
+    git(root, &["remote", "add", "origin", &env.config.repository]);
+    install_codex_dispatch_manifest(root);
+    super::super::session_lifecycle::mark_session_managed(
+        &env.config.profile,
+        &env.config.container,
+    )
+    .unwrap();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    env
+}
+
+/// The environment a named admission of alice's seat runs in.
+fn admission_env() -> (crate::env_test_support::EnvGuard, crate::env_test_support::EnvGuard) {
+    let runtime = crate::env_test_support::EnvGuard::clear(&[
+        "CODEX_HOME",
+        "LOOM_CODEX_HOME",
+        "LOOM_CODEX_PROFILE",
+        "LOOM_CODEX_NO_EXEC",
+        "LOOM_CODEX_SESSION_EXEC",
+        "LOOM_MACHINE_CHECKOUT",
+        "LOOM_PRIVATE_LEASE_FD",
+        "LOOM_RUNTIME",
+        "LOOM_SPAWN_NO_EXPORT",
+        "LOOM_WORKSPACE",
+        crate::scratch_reclaim::SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS_ENV,
+        crate::scratch_reclaim::SCRATCH_RECLAIM_ENABLE_ENV,
+    ])
+    .and_set(crate::config_resolver::PRIVATE_DEFAULTS_ENV, Some("".as_ref()));
+    let probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+    (runtime, probe)
+}
+
+/// `autonomous.worktreeReaper.scratchReclaim.maintenanceWindowSecs` in the
+/// workspace's config tier.
+fn set_maintenance_window(root: &Path, secs: Option<u64>) {
+    let path = root.join(".loom/config.json");
+    let mut config: Value = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({})),
+        Err(_) => json!({}),
+    };
+    let block = &mut config["autonomous"]["worktreeReaper"]["scratchReclaim"];
+    match secs {
+        Some(secs) => block["maintenanceWindowSecs"] = json!(secs),
+        None => {
+            if let Some(block) = block.as_object_mut() {
+                block.remove("maintenanceWindowSecs");
+            }
+        }
+    }
+    save(&path, &config).unwrap();
+}
+
+/// A named admission of alice's seat, with the #9409 fork transient retried
+/// out (see [`Env::recover`]): only the lease's own busy is waited for, never
+/// a seat that is busy for a stated reason.
+fn admit(env: &Env, owner: &str) -> Result<Option<dispatch::Selection>> {
+    let root = env.workspace.path();
+    let mut attempt = 0;
+    loop {
+        match dispatch::Selection::prepare_named(
+            root,
+            &env.config,
+            JobKind::Role,
+            None,
+            owner,
+            dispatch::ForgeNeed::Any,
+            &Default::default(),
+        ) {
+            Err(error)
+                if attempt < 20
+                    && error.is::<AccountBusy>()
+                    && error.to_string().contains("share one exclusive lease") =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            other => return other,
+        }
+    }
+}
+
+fn maintenance_record(env: &Env) -> Option<super::seat_reclaim::SeatMaintenance> {
+    super::seat_reclaim::read_maintenance(&env.dir).unwrap()
+}
+
+/// AC #17486: with the setting absent nothing changes. The walk still skips
+/// a busy seat `busy` and writes no record; an admission prepares the seat
+/// with no turn, no exec and no record.
+#[test]
+#[serial]
+fn without_the_window_an_admission_takes_no_turn_and_a_busy_seat_still_skips_busy() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    let root = env.workspace.path();
+
+    let held = lease::Lease::acquire(&env.dir).unwrap();
+    let seats = super::lifecycle::seat_reclaim(root, 3_600, 604_800, 2_592_000, 60);
+    assert_eq!(seats.len(), 1);
+    assert_eq!(seats[0].account, "alice");
+    assert_eq!(super::seat_reclaim::seat_outcome(&seats[0].result), "skip(busy)");
+    assert!(seat_reclaim_execs(&env).is_empty(), "a busy seat is never driven");
+    assert!(maintenance_record(&env).is_none());
+    drop(held);
+
+    let selection = admit(&env, "queued-job").unwrap().unwrap();
+    assert!(selection.lease().is_some(), "the job is admitted");
+    assert!(seat_reclaim_execs(&env).is_empty(), "no turn without the setting");
+    assert!(maintenance_record(&env).is_none());
+    drop(selection);
+    drop(super::tests::reacquire(&env.dir));
+}
+
+/// AC #17486: a job in flight is never preempted — its seat's lease refuses
+/// the next admission before any Docker call, so the verb never enters a
+/// volume a job is using — and the queued job, once the seat is free, is
+/// admitted right after exactly one turn.
+#[test]
+#[serial]
+fn a_job_in_flight_is_never_preempted_and_the_queued_job_is_admitted_after_one_turn() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    let root = env.workspace.path();
+    set_maintenance_window(root, Some(45));
+
+    // The job in flight: it holds the lease and its worker is in the seat.
+    let in_flight = lease::Lease::acquire(&env.dir).unwrap();
+    let worker = "codex exec --resume job-1";
+    env.with(|engine| {
+        engine
+            .processes
+            .get_mut(&env.config.container)
+            .unwrap()
+            .push(worker.into());
+    });
+    env.with(|engine| engine.calls.clear());
+    let refused = dispatch::Selection::prepare_named(
+        root,
+        &env.config,
+        JobKind::Role,
+        None,
+        "queued-job",
+        dispatch::ForgeNeed::Any,
+        &Default::default(),
+    )
+    .err()
+    .expect("a seat with a job in flight refuses the next admission");
+    assert!(refused.is::<AccountBusy>(), "{refused:#}");
+    assert_only_reads(&env, "the refused admission");
+    assert!(seat_reclaim_execs(&env).is_empty(), "the verb never enters a busy seat");
+    assert!(
+        env.engine().processes[&env.config.container]
+            .iter()
+            .any(|p| p == worker),
+        "the job in flight is left exactly as it was"
+    );
+    assert!(
+        lease::read(&env.dir).unwrap().is_none(),
+        "no job was begun behind the one in flight"
+    );
+    assert!(maintenance_record(&env).is_none());
+
+    // The job ended: the lease is free and the seat is idle again.
+    drop(in_flight);
+    drop(super::tests::reacquire(&env.dir));
+    env.with(|engine| {
+        engine
+            .processes
+            .insert(env.config.container.clone(), idle_processes());
+        engine.calls.clear();
+    });
+
+    let selection = admit(&env, "queued-job").unwrap().unwrap();
+    let lease = selection.lease().expect("the queued job holds the seat");
+    assert_eq!(lease.dir, env.dir);
+    let job = lease::read(&lease.dir).unwrap().expect("the job began");
+    assert_eq!(job.owner, "queued-job");
+    let turns = seat_reclaim_execs(&env);
+    assert_eq!(turns.len(), 1, "exactly one turn");
+    assert!(
+        turns[0] < exec_of(&env, "prepare").expect("the target was prepared"),
+        "the turn runs before the job's own preparation: {:?}",
+        env.engine().calls
+    );
+    assert_eq!(maintenance_record(&env).unwrap().last_outcome, "reclaimed");
+    assert!(
+        lease::Lease::acquire(&env.dir)
+            .err()
+            .unwrap()
+            .is::<AccountBusy>(),
+        "the admitted job holds the lease"
+    );
+    drop(selection);
+
+    // The next job, back to back, is not delayed a second time.
+    drop(super::tests::reacquire(&env.dir));
+    let next = admit(&env, "next-job").unwrap().unwrap();
+    assert_eq!(seat_reclaim_execs(&env).len(), 1, "no turn inside the interval");
+    drop(next);
+    drop(super::tests::reacquire(&env.dir));
+}
+
+#[test]
+#[serial]
+fn a_reclaim_longer_than_its_interval_still_spares_the_following_job() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    set_maintenance_window(env.workspace.path(), Some(6));
+    let _interval = crate::env_test_support::EnvGuard::set(
+        crate::scratch_reclaim::SCRATCH_RECLAIM_MIN_INTERVAL_ENV,
+        "1",
+    );
+    let engine = env.engine.clone();
+    let _slow = docker::fake::install(Box::new(move |args| {
+        if args.contains(&"seat-reclaim") {
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+        }
+        engine.borrow_mut().handle(args)
+    }));
+    drop(admit(&env, "slow-turn").unwrap().unwrap());
+    let record = maintenance_record(&env).unwrap();
+    assert!(record.next_eligible_at_ms.unwrap() >= record.last_turn_at_ms + 2100);
+    drop(admit(&env, "following-job").unwrap().unwrap());
+    assert_eq!(seat_reclaim_execs(&env).len(), 1);
+}
+
+/// The in-container watchdog owns the deadline and destroys the reclaim
+/// process tree. When it acknowledges abandonment, the original queued
+/// admission re-proves idleness and begins its job in the same window.
+#[test]
+#[serial]
+fn a_turn_that_outlasts_its_window_is_abandoned_and_the_job_admitted() {
+    use std::time::{Duration, Instant};
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    let root = env.workspace.path();
+    set_maintenance_window(root, Some(1));
+
+    let budgets = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&budgets);
+    let engine = env.engine.clone();
+    let container = env.config.container.clone();
+    let _slow = docker::fake::install_timed(Box::new(move |args, timeout| {
+        if args.contains(&"seat-reclaim") {
+            seen.borrow_mut().push(timeout);
+            let deadline: u64 = args
+                .windows(2)
+                .find(|pair| pair[0] == "--deadline-boot-ms")
+                .expect("the in-container watchdog is required")[1]
+                .parse()
+                .unwrap();
+            let remaining =
+                Duration::from_millis(deadline.saturating_sub(docker::fake_boot_millis()));
+            assert!(remaining > Duration::ZERO && remaining < timeout);
+            {
+                let mut engine = engine.borrow_mut();
+                engine
+                    .calls
+                    .push(args.iter().map(ToString::to_string).collect());
+                engine
+                    .processes
+                    .get_mut(&container)
+                    .unwrap()
+                    .push("reclaim worker".into());
+            }
+            // Model the in-container watchdog (separately tested against a
+            // real detached process tree). Its acknowledgement comes only
+            // after the worker has been terminated and reaped.
+            std::thread::sleep(remaining);
+            engine
+                .borrow_mut()
+                .processes
+                .insert(container.clone(), idle_processes());
+            return Ok((true, json!({"protocol": PROTOCOL, "abandoned": true}).to_string()));
+        }
+        engine
+            .borrow_mut()
+            .handle(args)
+            .map(|stdout| (true, stdout))
+    }));
+    env.with(|engine| engine.calls.clear());
+
+    let started = Instant::now();
+    let selection = admit(&env, "queued-job").unwrap().unwrap();
+    assert!(selection.lease().is_some(), "the original job is admitted");
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "admission exceeded the window: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(env.engine().processes[&env.config.container], idle_processes());
+    assert_eq!(budgets.borrow().len(), 1);
+    assert!(budgets.borrow()[0] < Duration::from_secs(1));
+    let look = inspects(&env);
+    let turn = seat_reclaim_execs(&env)[0];
+    let prepare = exec_of(&env, "prepare").unwrap();
+    assert_eq!(look.len(), 2, "the seat is inspected again after the abandoned turn");
+    assert!(look[0] < turn && turn < look[1] && look[1] < prepare);
+    assert_eq!(maintenance_record(&env).unwrap().last_outcome, "abandoned");
+    drop(selection);
+    drop(_slow);
+    drop(super::tests::reacquire(&env.dir));
+}
+
+/// Even with a watchdog, loss of the client or an unresponsive container can
+/// leave execution unverified. Preserve the idle proof in that exceptional
+/// case: no job starts while a reclaim process is still visible.
+#[test]
+#[serial]
+fn an_abandoned_turn_whose_verb_is_still_running_holds_the_seat() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    let root = env.workspace.path();
+    set_maintenance_window(root, Some(1));
+
+    // While `sweeping` is set a `seat-reclaim` exec leaves its verb behind in
+    // the container and hits its deadline; every other call is the engine's.
+    const VERB: &str = "loom-daemon private-workspace seat-reclaim";
+    let sweeping = Rc::new(std::cell::Cell::new(true));
+    let flag = Rc::clone(&sweeping);
+    let container = env.config.container.clone();
+    let engine = env.engine.clone();
+    let _fake = docker::fake::install(Box::new(move |args| {
+        if flag.get() && args.contains(&"seat-reclaim") {
+            let mut engine = engine.borrow_mut();
+            // On the engine's call record, as a driven verb would be.
+            engine
+                .calls
+                .push(args.iter().map(ToString::to_string).collect());
+            engine
+                .processes
+                .get_mut(&container)
+                .unwrap()
+                .push(VERB.into());
+            return Err(docker_cli::DockerTimedOut {
+                subcommand: "exec".into(),
+                secs: 20,
+            }
+            .into());
+        }
+        engine.borrow_mut().handle(args)
+    }));
+    env.with(|engine| engine.calls.clear());
+
+    let refused = admit(&env, "queued-job")
+        .err()
+        .expect("a verb still sweeping holds the seat");
+    assert!(refused.is::<AccountBusy>(), "{refused:#}");
+    assert!(
+        message(&refused).contains("idle state is unproven after maintenance"),
+        "{refused:#}"
+    );
+    assert!(exec_of(&env, "prepare").is_none(), "nothing is prepared behind the verb");
+    assert!(
+        env.engine().processes[&env.config.container]
+            .iter()
+            .any(|p| p == VERB),
+        "the verb is what holds the seat"
+    );
+    assert!(lease::read(&env.dir).unwrap().is_none(), "no job was begun");
+    assert_eq!(maintenance_record(&env).unwrap().last_outcome, "abandoned");
+
+    // The verb exited: the seat is free, and the interval still paces turns.
+    sweeping.set(false);
+    env.with(|engine| {
+        engine
+            .processes
+            .insert(env.config.container.clone(), idle_processes());
+    });
+    let selection = admit(&env, "queued-job").unwrap().unwrap();
+    assert!(selection.lease().is_some());
+    assert_eq!(seat_reclaim_execs(&env).len(), 1, "no second turn inside the interval");
+    drop(selection);
+    drop(super::tests::reacquire(&env.dir));
+}
+
+/// A nonzero exec result also permits a surviving in-container process.
+/// Even an image eligible for a compatibility retry cannot be driven again
+/// until idleness is proved, and preparation must wait for the proof too.
+#[test]
+#[serial]
+fn a_lost_reclaim_connection_holds_the_seat_before_probe_retry_or_preparation() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    set_maintenance_window(env.workspace.path(), Some(1));
+    let engine = env.engine.clone();
+    let container = env.config.container.clone();
+    let _fake = docker::fake::install_timed(Box::new(move |args, _| {
+        if args.contains(&"seat-reclaim") {
+            let mut engine = engine.borrow_mut();
+            engine
+                .calls
+                .push(args.iter().map(ToString::to_string).collect());
+            engine
+                .processes
+                .get_mut(&container)
+                .unwrap()
+                .push("reclaim worker".into());
+            return Ok((false, String::new()));
+        }
+        engine
+            .borrow_mut()
+            .handle(args)
+            .map(|stdout| (true, stdout))
+    }));
+    env.with(|engine| engine.calls.clear());
+
+    let error = admit(&env, "queued-job")
+        .err()
+        .expect("idle proof must fail");
+    assert!(error.is::<AccountBusy>(), "{error:#}");
+    assert_eq!(seat_reclaim_execs(&env).len(), 1);
+    assert!(exec_of(&env, "--version").is_none(), "no probe behind a live verb");
+    assert!(exec_of(&env, "prepare").is_none());
+    assert!(lease::read(&env.dir).unwrap().is_none());
+    assert_eq!(maintenance_record(&env).unwrap().last_outcome, "skip(not-idle)");
+}
+
+#[test]
+#[serial]
+fn a_stalled_clock_probe_spends_only_the_remaining_window_and_admits_the_job() {
+    use std::time::{Duration, Instant};
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    set_maintenance_window(env.workspace.path(), Some(1));
+    let engine = env.engine.clone();
+    let _fake = docker::fake::install_timed(Box::new(move |args, timeout| {
+        if args.ends_with(&["seat-reclaim-clock", "--with-boot-id"]) {
+            assert!(timeout < Duration::from_secs(1));
+            std::thread::sleep(timeout);
+            return Err(docker_cli::DockerTimedOut {
+                subcommand: "exec".into(),
+                secs: timeout.as_secs(),
+            }
+            .into());
+        }
+        engine
+            .borrow_mut()
+            .handle(args)
+            .map(|stdout| (true, stdout))
+    }));
+    let started = Instant::now();
+    let selection = admit(&env, "queued-job").unwrap().unwrap();
+    assert!(started.elapsed() < Duration::from_millis(1250), "spent {:?}", started.elapsed());
+    assert!(seat_reclaim_execs(&env).is_empty());
+    assert!(exec_of(&env, "--version").is_none());
+    assert_eq!(maintenance_record(&env).unwrap().last_outcome, "abandoned");
+    assert!(exec_of(&env, "prepare").is_some());
+    drop(selection);
+}
+
+#[test]
+#[serial]
+fn a_never_started_exec_must_expire_before_admission_or_retry() {
+    use std::time::{Duration, Instant};
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    set_maintenance_window(env.workspace.path(), Some(1));
+    let engine = env.engine.clone();
+    let container = env.config.container.clone();
+    let cutoff = Rc::new(std::cell::Cell::new(0u64));
+    let worker_cutoff = cutoff.clone();
+    let clock_frozen = Rc::new(std::cell::Cell::new(true));
+    let freeze = clock_frozen.clone();
+    let _fake = docker::fake::install_timed(Box::new(move |args, _| {
+        if args.ends_with(&["seat-reclaim-clock", "--with-boot-id"]) {
+            return Ok((
+                true,
+                json!({
+                    "boot_id": docker::TEST_BOOT_ID,
+                    "boot_ms": if freeze.get() { 1_000_000 } else { 1_005_000 },
+                })
+                .to_string(),
+            ));
+        }
+        if args.contains(&"seat-reclaim") {
+            let expiry = args
+                .windows(2)
+                .find(|pair| pair[0] == "--deadline-boot-ms")
+                .unwrap()[1];
+            let boot_id = args
+                .windows(2)
+                .find(|pair| pair[0] == "--deadline-boot-id")
+                .unwrap()[1];
+            assert_eq!(boot_id, docker::TEST_BOOT_ID);
+            worker_cutoff.set(expiry.parse().unwrap());
+            let exec_id = "c".repeat(64);
+            let mut engine = engine.borrow_mut();
+            engine
+                .calls
+                .push(args.iter().map(ToString::to_string).collect());
+            engine.containers.get_mut(&container).unwrap()["ExecIDs"] = json!([exec_id]);
+            engine.execs.insert(
+                exec_id,
+                json!({
+                    "ContainerID": CONTAINER_ID, "Running": false, "Pid": 0, "ExitCode": null
+                }),
+            );
+            return Ok((false, String::new()));
+        }
+        if args.contains(&"prepare") {
+            assert!(!freeze.get(), "an idle snapshot cannot revoke a pending start");
+            assert!(worker_cutoff.get() <= 1_005_000);
+        }
+        engine
+            .borrow_mut()
+            .handle(args)
+            .map(|stdout| (true, stdout))
+    }));
+    let started = Instant::now();
+    assert!(admit(&env, "first").err().unwrap().is::<AccountBusy>());
+    assert!(started.elapsed() < Duration::from_millis(1250));
+    assert!(cutoff.get() > 1_000_000);
+    assert!(exec_of(&env, "prepare").is_none());
+    let launch = env.dir.join("seat-maintenance-launch.json");
+    let record: Value = serde_json::from_slice(&std::fs::read(&launch).unwrap()).unwrap();
+    assert_eq!(record["boot_id"], docker::TEST_BOOT_ID);
+    // Even a new admission with maintenance disabled must settle the earlier launch.
+    set_maintenance_window(env.workspace.path(), None);
+    assert!(admit(&env, "retry").err().unwrap().is::<AccountBusy>());
+    assert!(exec_of(&env, "prepare").is_none());
+    clock_frozen.set(false);
+    let selection = admit(&env, "retry").unwrap().unwrap();
+    assert!(exec_of(&env, "prepare").is_some());
+    assert!(exec_of(&env, "--version").is_none());
+    assert_eq!(seat_reclaim_execs(&env).len(), 1);
+    assert!(!launch.exists());
+    drop(selection);
+}
+
+#[test]
+#[serial]
+fn a_pending_launch_fences_lifecycle_mutations_but_operator_stop_revokes_it() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    register_old(&env, false);
+    let launch = env.dir.join("seat-maintenance-launch.json");
+    save(
+        &launch,
+        &json!({
+            "container_id": CONTAINER_ID,
+            "boot_id": docker::TEST_BOOT_ID,
+            "expires_boot_ms": u64::MAX,
+        }),
+    )
+    .unwrap();
+    let exec = "c".repeat(64);
+    {
+        let mut engine = env.engine.borrow_mut();
+        engine.containers.get_mut(&env.config.container).unwrap()["ExecIDs"] = json!([exec]);
+        engine.execs.insert(
+            exec,
+            json!({
+                "ContainerID": CONTAINER_ID, "Running": false, "Pid": 0, "ExitCode": null,
+            }),
+        );
+    }
+    let root = env.workspace.path();
+    let errors = [
+        start(root, "alice", &env.config.repository, "main", None)
+            .err()
+            .unwrap(),
+        rebind(root, "alice", OLD_URL, NEW_REPO, false).unwrap_err(),
+        session_recover(root, "alice", RecoverAction::List, None, &[], &[]).unwrap_err(),
+    ];
+    for error in errors {
+        assert!(
+            error.is::<AccountBusy>()
+                && message(&error).contains("launch authorization is still live"),
+            "{error:#}"
+        );
+    }
+    assert!(exec_of(&env, "prepare").is_none());
+    assert!(exec_of(&env, "recover").is_none());
+    assert_eq!(rebind_calls(&env), 0);
+    assert!(launch.exists());
+
+    stop(root, "alice", false).unwrap();
+    start(root, "alice", &env.config.repository, "main", Some(IMAGE)).unwrap();
+    assert!(!launch.exists(), "operator replacement proved the old ID absent");
+    assert!(exec_of(&env, "prepare").is_some());
+}
+
+#[test]
+#[serial]
+fn settlement_and_the_next_turn_spend_one_admission_window() {
+    use std::time::{Duration, Instant};
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    set_maintenance_window(env.workspace.path(), Some(1));
+    let launch = env.dir.join("seat-maintenance-launch.json");
+    save(
+        &launch,
+        &json!({
+            "container_id": CONTAINER_ID, "boot_id": docker::TEST_BOOT_ID, "expires_boot_ms": 0,
+        }),
+    )
+    .unwrap();
+    let engine = env.engine.clone();
+    let mut clocks = 0;
+    let _fake = docker::fake::install_timed(Box::new(move |args, timeout| {
+        if args.contains(&"seat-reclaim-clock") {
+            clocks += 1;
+            if clocks == 1 {
+                std::thread::sleep(Duration::from_millis(800));
+            } else {
+                assert!(
+                    timeout <= Duration::from_millis(200),
+                    "probe was granted a fresh window: {timeout:?}"
+                );
+                std::thread::sleep(timeout);
+                return Err(docker_cli::DockerTimedOut {
+                    subcommand: "exec".into(),
+                    secs: 0,
+                }
+                .into());
+            }
+        }
+        engine.borrow_mut().handle(args).map(|out| (true, out))
+    }));
+    let started = Instant::now();
+    let selected = admit(&env, "queued-job").unwrap().unwrap();
+    assert!(started.elapsed() < Duration::from_millis(1250), "spent {:?}", started.elapsed());
+    assert!(selected.lease().is_some());
+    assert!(!launch.exists());
+    assert!(seat_reclaim_execs(&env).is_empty());
+}
+
+fn configure_admission_export(env: &Env, endpoint: &str) {
+    let root = env.workspace.path();
+    let key = env._root.path().join("test-ingest.key");
+    std::fs::write(&key, "fake-test-key").unwrap();
+    set_maintenance_window(root, Some(1));
+    let path = root.join(".loom/config.json");
+    let mut settings: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    settings["observability"] =
+        json!({"enabled": true, "exporter": "otlp", "endpoint": endpoint, "ingestKeyFile": key});
+    save(&path, &settings).unwrap();
+}
+
+#[test]
+#[serial_test::serial]
+fn direct_worker_admission_journals_its_spans_without_an_ops_sink() {
+    use crate::env_test_support::EnvGuard;
+    use crate::observability::ops::capture::without_global_sink;
+    use crate::telemetry::trace::{journal::Journal, SpanName};
+
+    let _env_lock = super::super::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let _profile = EnvGuard::set("LOOM_CODEX_PROFILE", "alice");
+    let env = admitable();
+    let root = env.workspace.path();
+    configure_admission_export(&env, "http://127.0.0.1:4318");
+    env.with(|engine| {
+        engine.seat_reclaim_response = Some(
+            json!({"protocol": PROTOCOL, "outcome": seat_reclaim::SeatReclaimOutcome {
+                scratch_removed: 1,
+                removed: vec![seat_reclaim::RemovedItem {
+                    kind: "scratch".into(),
+                    path: "cache/doctor-42".into(),
+                    branch: None,
+                    tip: None,
+                    bytes: Some(1),
+                }],
+                ..Default::default()
+            }})
+            .to_string(),
+        );
+    });
+
+    let selected = without_global_sink(|| {
+        dispatch::Selection::prepare_as(
+            root,
+            "codex",
+            None,
+            JobKind::Role,
+            None,
+            "fixture-worker",
+            dispatch::ForgeNeed::Any,
+        )
+    })
+    .unwrap()
+    .unwrap();
+    assert!(selected.lease().is_some());
+    let journals: Vec<_> = std::fs::read_dir(root.join(".loom/logs/trace-context"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(journals.len(), 1);
+    let spans = Journal::from_path(journals[0].clone()).completed().unwrap();
+    assert_eq!(spans.len(), 4);
+    assert_eq!(spans[0].name, SpanName::SeatReclaim);
+    assert_eq!(spans[0].attributes["loom.seat_reclaim.trigger"], "admission");
+    assert_eq!(spans[0].attributes["loom.seat_reclaim.outcome"], "reclaimed");
+    assert_eq!(spans[3].name, SpanName::ReaperRemoval);
+    assert_eq!(spans[3].attributes["loom.reaper.removal.path"], "cache/doctor-42");
+}
+
+fn admission_trace_spans(receiver: &crate::fleet_dispatch::test_server::TestServer) -> Vec<Value> {
+    receiver
+        .requests_to("/v1/traces")
+        .into_iter()
+        .flat_map(|body| body["resourceSpans"].as_array().unwrap().clone())
+        .flat_map(|resource| resource["scopeSpans"].as_array().unwrap().clone())
+        .flat_map(|scope| scope["spans"].as_array().unwrap().clone())
+        .collect()
+}
+
+fn assert_reclaimed_admission_span(span: &Value) {
+    let attrs = span["attributes"].as_array().unwrap();
+    for (key, expected) in [
+        ("loom.seat_reclaim.trigger", "admission"),
+        ("loom.seat_reclaim.outcome", "reclaimed"),
+    ] {
+        assert!(
+            attrs
+                .iter()
+                .any(|a| a["key"] == key && a["value"]["stringValue"] == expected),
+            "{attrs:?}"
+        );
+    }
+}
+
+#[test]
+fn named_session_host_exports_its_admission_span_when_preparation_fails() {
+    use crate::env_test_support::EnvGuard;
+    use crate::fleet_dispatch::test_server::TestServer;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const CHILD: &str = "LOOM_TEST_NAMED_SESSION_HOST_EXPORT";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tokens_pool::private_workspace::recover_tests::named_session_host_exports_its_admission_span_when_preparation_fails",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let (_runtime, _probe) = admission_env();
+    let _name = EnvGuard::set("LOOM_ACCOUNT_NAME", "alice");
+    let _role = EnvGuard::clear(&["LOOM_ROLE"]);
+    let env = admitable();
+    let (available, checked) = mpsc::channel();
+    let seat = env.dir.clone();
+    let receiver = TestServer::start(move |_, _| {
+        available
+            .send(lease::Lease::acquire(&seat).is_ok())
+            .unwrap();
+        (200, json!({}))
+    });
+    configure_admission_export(&env, &receiver.url());
+    let engine = env.engine.clone();
+    let _fake = docker::fake::install(Box::new(move |args| {
+        if args.contains(&"prepare") {
+            anyhow::bail!("fixture preparation refusal");
+        }
+        engine.borrow_mut().handle(args)
+    }));
+    let error = transport::run(crate::session_exec::HostArgs {
+        owner_pid: None,
+        container: env.config.container.clone(),
+        workdir: REPO.into(),
+        env: vec![format!("LOOM_WORKSPACE={}", env.workspace.path().display())],
+        child_env: vec![],
+        stderr_file: None,
+        command: vec!["true".into()],
+    })
+    .unwrap_err();
+    assert!(message(&error).contains("fixture preparation refusal"), "{error:#}");
+    assert_eq!(seat_reclaim_execs(&env).len(), 1);
+    assert!(checked.recv_timeout(Duration::from_secs(2)).unwrap(), "collector held the seat");
+    let spans = admission_trace_spans(&receiver);
+    let turns: Vec<_> = spans
+        .iter()
+        .filter(|span| span["name"] == "loom.seat_reclaim")
+        .collect();
+    assert_eq!(turns.len(), 1);
+    assert_reclaimed_admission_span(turns[0]);
+}
+
+/// A fresh process isolates the CLI's global ops sink. Hold the intake lock
+/// until the first prepare and the first OTLP response across the next
+/// admission. Both turns and all per-item spans must still be delivered.
+#[test]
+fn standalone_job_exports_its_admission_span_over_otlp() {
+    use crate::cli::accounts_session::{handle_session_command, SessionAction};
+    use crate::fleet_dispatch::test_server::TestServer;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Mutex,
+    };
+    use std::time::{Duration, Instant};
+
+    const CHILD: &str = "LOOM_TEST_SESSION_JOB_EXPORT";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tokens_pool::private_workspace::recover_tests::standalone_job_exports_its_admission_span_over_otlp", "--nocapture"])
+            .env(CHILD, "1")
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    let root = env.workspace.path();
+    let first = AtomicBool::new(true);
+    let (available, checked) = mpsc::channel();
+    let (respond, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let seat = env.dir.clone();
+    let receiver = TestServer::start(move |_, _| {
+        if first.swap(false, Ordering::Relaxed) {
+            available
+                .send(lease::Lease::acquire(&seat).is_ok())
+                .unwrap();
+            wait.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap();
+        }
+        (200, json!({}))
+    });
+    configure_admission_export(&env, &receiver.url());
+
+    const REMOVALS: usize = 100;
+    let removed: Vec<_> = (0..REMOVALS)
+        .map(|i| seat_reclaim::RemovedItem {
+            kind: "scratch".into(),
+            path: format!("cache/doctor-{i}"),
+            branch: None,
+            tip: None,
+            bytes: Some(1),
+        })
+        .collect();
+    env.with(|engine| {
+        engine.seat_reclaim_response = Some(
+            json!({
+                "protocol": PROTOCOL,
+                "outcome": seat_reclaim::SeatReclaimOutcome {
+                    scratch_scanned: REMOVALS,
+                    scratch_removed: REMOVALS,
+                    scratch_bytes: REMOVALS as u64,
+                    bytes: REMOVALS as u64,
+                    removed,
+                    ..Default::default()
+                }
+            })
+            .to_string(),
+        );
+    });
+    let intake_path = root.join(".loom/logs/session-job-alice-ops-queue.0.lock");
+    let intake = crate::fs_util::FileLock::lock_exclusive(&intake_path).unwrap();
+    let (prepared, prepare_started) = mpsc::channel();
+    let intake_holder = std::thread::spawn(move || {
+        let delay = prepare_started.recv_timeout(Duration::from_secs(5));
+        drop(intake);
+        delay
+    });
+    let engine = env.engine.clone();
+    let mut first_report: Option<Instant> = None;
+    let mut first_prepare = Some(prepared);
+    let _fake = docker::fake::install(Box::new(move |args| {
+        if args.contains(&"prepare") {
+            if let Some(prepared) = first_prepare.take() {
+                assert!(
+                    prepared.send(first_report.unwrap().elapsed()).is_ok(),
+                    "prepare waited for the audit queue"
+                );
+            }
+            anyhow::bail!("fixture preparation refusal");
+        }
+        let result = engine.borrow_mut().handle(args);
+        if args.contains(&"seat-reclaim") && first_report.is_none() {
+            first_report = Some(Instant::now());
+        }
+        result
+    }));
+    let job = || {
+        let args = JobArgs {
+            name: "alice".into(),
+            kind: JobKind::Interactive,
+            owner: "operator".into(),
+            issue: None,
+            branch: None,
+            repository: None,
+            command: vec!["true".into()],
+        };
+        let error = handle_session_command(SessionAction::Job(args), root.into()).unwrap_err();
+        assert!(message(&error).contains("fixture preparation refusal"), "{error:#}");
+    };
+    {
+        let _interval = crate::env_test_support::EnvGuard::set(
+            crate::scratch_reclaim::SCRATCH_RECLAIM_MIN_INTERVAL_ENV,
+            "1",
+        );
+        job();
+    }
+    let delay = intake_holder
+        .join()
+        .unwrap()
+        .expect("prepare started with the intake lock held");
+    assert!(
+        delay < Duration::from_secs(1),
+        "prepare took {delay:?} after the reclaim report"
+    );
+    assert!(checked.recv_timeout(Duration::from_secs(2)).unwrap(), "collector held the seat");
+    // The sender still awaits its response. The next CLI must reach job
+    // preparation and durably enqueue its own turn.
+    job();
+    assert_eq!(seat_reclaim_execs(&env).len(), 2);
+    respond.send(()).unwrap();
+    let export_lock = root.join(".loom/logs/export-session-job-alice-ops-queue.0.lock");
+    drop(crate::fs_util::FileLock::lock_exclusive(&export_lock).unwrap());
+    job(); // inside the cooldown: retry the queue without a third reclaim
+    assert_eq!(seat_reclaim_execs(&env).len(), 2);
+    let spans = admission_trace_spans(&receiver);
+    let turns: Vec<_> = spans
+        .iter()
+        .filter(|span| span["name"] == "loom.seat_reclaim")
+        .collect();
+    assert_eq!(turns.len(), 2);
+    assert_ne!(turns[0]["spanId"], turns[1]["spanId"]);
+    for span in turns {
+        assert_reclaimed_admission_span(span);
+    }
+    let mut removal_counts = std::collections::BTreeMap::new();
+    for span in spans.iter().filter(|span| span["name"] == "reaper.removal") {
+        let path = span["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["key"] == "loom.reaper.removal.path")
+            .unwrap()["value"]["stringValue"]
+            .as_str()
+            .unwrap();
+        *removal_counts.entry(path).or_insert(0) += 1;
+    }
+    assert_eq!(removal_counts.len(), REMOVALS);
+    for i in 0..REMOVALS {
+        assert_eq!(removal_counts.get(format!("cache/doctor-{i}").as_str()), Some(&2));
+    }
+}
+
+#[test]
+#[serial]
+fn failed_admission_clock_backs_off_the_probe_but_leaves_the_periodic_walk_due() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    set_maintenance_window(env.workspace.path(), Some(1));
+    let engine = env.engine.clone();
+    let probes = Rc::new(std::cell::Cell::new(0));
+    let calls = probes.clone();
+    let _fake = docker::fake::install_timed(Box::new(move |args, _| {
+        if args.contains(&"seat-reclaim-clock") {
+            calls.set(calls.get() + 1);
+            return Ok((false, "unrecognized subcommand".into()));
+        }
+        engine.borrow_mut().handle(args).map(|out| (true, out))
+    }));
+    for owner in ["first", "second"] {
+        let selection = admit(&env, owner).unwrap().unwrap();
+        assert!(selection.lease().is_some());
+        drop(selection);
+        drop(super::tests::reacquire(&env.dir));
+    }
+    assert_eq!(probes.get(), 1);
+    assert!(seat_reclaim_execs(&env).is_empty());
+    let seats = super::lifecycle::seat_reclaim(env.workspace.path(), 3600, 604800, 2592000, 60);
+    assert!(seats[0].result.is_ok(), "{seats:?}");
+    assert_eq!(seat_reclaim_execs(&env).len(), 1);
+    assert_eq!(maintenance_record(&env).unwrap().last_outcome, "reclaimed");
+}
+
+#[test]
+#[serial]
+fn a_reboot_settles_the_prior_launch_for_the_same_container_id() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    let launch = env.dir.join("seat-maintenance-launch.json");
+    save(
+        &launch,
+        &json!({
+            "container_id": CONTAINER_ID,
+            "boot_id": docker::TEST_BOOT_ID,
+            "expires_boot_ms": 86_400_000,
+        }),
+    )
+    .unwrap();
+    let rebooted = Rc::new(std::cell::Cell::new(false));
+    let reboot = rebooted.clone();
+    let engine = env.engine.clone();
+    let _fake = docker::fake::install(Box::new(move |args| {
+        if args.ends_with(&["seat-reclaim-clock", "--with-boot-id"]) {
+            let (boot_id, boot_ms) = if reboot.get() {
+                ("00000000-0000-0000-0000-000000000002", 3_000)
+            } else {
+                (docker::TEST_BOOT_ID, 86_399_990)
+            };
+            return Ok(json!({"boot_id": boot_id, "boot_ms": boot_ms}).to_string());
+        }
+        engine.borrow_mut().handle(args)
+    }));
+
+    let error = admit(&env, "queued-job").err().unwrap();
+    assert!(error.is::<AccountBusy>(), "{error:#}");
+    assert!(launch.exists());
+    assert!(exec_of(&env, "prepare").is_none());
+
+    // The reboot resets uptime and restarts the existing Docker container.
+    rebooted.set(true);
+    env.with(|engine| {
+        engine
+            .processes
+            .get_mut(&env.config.container)
+            .unwrap()
+            .push("another seat process".into());
+    });
+    let error = admit(&env, "queued-job").err().unwrap();
+    assert!(error.is::<AccountBusy>(), "{error:#}");
+    assert!(launch.exists(), "the restarted seat must still prove it is idle");
+    assert!(exec_of(&env, "prepare").is_none());
+
+    env.with(|engine| {
+        engine
+            .processes
+            .insert(env.config.container.clone(), idle_processes());
+    });
+    let selection = admit(&env, "queued-job").unwrap().unwrap();
+    assert!(selection.lease().is_some());
+    assert!(!launch.exists());
+    assert!(exec_of(&env, "prepare").is_some());
+    assert!(seat_reclaim_execs(&env).is_empty());
+}
+
+#[test]
+#[serial]
+fn an_unsettled_legacy_launch_reports_a_clock_probe_timeout() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    let launch = env.dir.join("seat-maintenance-launch.json");
+    save(&launch, &json!({"container_id": CONTAINER_ID, "expires_boot_ms": 86_400_000})).unwrap();
+    let stalled = Rc::new(std::cell::Cell::new(true));
+    let stall = stalled.clone();
+    let engine = env.engine.clone();
+    let _fake = docker::fake::install(Box::new(move |args| {
+        if args.ends_with(&["private-workspace", "seat-reclaim-clock"]) {
+            if stall.get() {
+                return Err(docker_cli::DockerTimedOut {
+                    subcommand: "exec".into(),
+                    secs: 1,
+                }
+                .into());
+            }
+            return Ok("86400010".into());
+        }
+        engine.borrow_mut().handle(args)
+    }));
+
+    let error = admit(&env, "queued-job").err().unwrap();
+    assert!(error.is::<AccountBusy>(), "{error:#}");
+    assert!(error.to_string().contains("Docker timed out settling"), "{error:#}");
+    assert!(launch.exists());
+    assert!(exec_of(&env, "prepare").is_none());
+
+    stalled.set(false);
+    assert!(admit(&env, "queued-job")
+        .unwrap()
+        .unwrap()
+        .lease()
+        .is_some());
+    assert!(!launch.exists());
+}
+
+#[test]
+#[serial]
+fn a_same_name_replacement_cannot_receive_the_reclaim_exec() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    set_maintenance_window(env.workspace.path(), Some(1));
+    let engine = env.engine.clone();
+    let container = env.config.container.clone();
+    let _fake = docker::fake::install_timed(Box::new(move |args, _| {
+        let mut engine = engine.borrow_mut();
+        if args.contains(&"seat-reclaim") {
+            let daemon = args.iter().position(|arg| *arg == "loom-daemon").unwrap();
+            assert_eq!(args[daemon - 1], CONTAINER_ID);
+            engine.containers.get_mut(&container).unwrap()["Id"] = json!(OTHER_ID);
+            engine
+                .calls
+                .push(args.iter().map(ToString::to_string).collect());
+            return Ok((false, String::new()));
+        }
+        engine.handle(args).map(|stdout| (true, stdout))
+    }));
+    assert!(admit(&env, "queued-job").err().unwrap().is::<AccountBusy>());
+    assert_eq!(seat_reclaim_execs(&env).len(), 1);
+    assert!(exec_of(&env, "prepare").is_none());
+}
+
+#[test]
+#[serial]
+fn two_admissions_skip_maintenance_if_the_seat_record_cannot_be_read() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    set_maintenance_window(env.workspace.path(), Some(1));
+    let record = env.dir.join(seat_reclaim::MAINTENANCE);
+    std::fs::create_dir(&record).unwrap();
+    for owner in ["first", "second"] {
+        let selection = admit(&env, owner).unwrap().unwrap();
+        assert_eq!(lease::read(&env.dir).unwrap().unwrap().owner, owner);
+        drop(selection);
+        drop(super::tests::reacquire(&env.dir));
+    }
+    assert!(seat_reclaim_execs(&env).is_empty());
+    assert!(record.is_dir());
+}
+
+/// An unpinned admission that passes over an unverified seat must not
+/// grant a second seat another full maintenance window.
+#[test]
+#[serial]
+fn an_unpinned_admission_shares_its_window_across_seats() {
+    use std::time::{Duration, Instant};
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let bob = builder_draw_env(&env, true);
+    let root = env.workspace.path();
+    set_maintenance_window(root, Some(1));
+
+    let first = Rc::new(RefCell::new(None::<String>));
+    let attempted = Rc::clone(&first);
+    let engine = env.engine.clone();
+    let _fake = docker::fake::install_timed(Box::new(move |args, timeout| {
+        if args.contains(&"seat-reclaim") {
+            let container = args
+                .iter()
+                .position(|arg| *arg == "loom-daemon")
+                .map(|index| args[index - 1].to_owned())
+                .expect("maintenance addresses a seat");
+            assert!(attempted.borrow().is_none(), "a second maintenance turn was started");
+            *attempted.borrow_mut() = Some(container);
+            engine
+                .borrow_mut()
+                .calls
+                .push(args.iter().map(ToString::to_string).collect());
+            std::thread::sleep(timeout);
+            return Err(docker_cli::DockerTimedOut {
+                subcommand: "exec".into(),
+                secs: timeout.as_secs(),
+            }
+            .into());
+        }
+        if args.first() == Some(&"inspect") && attempted.borrow().as_deref() == args.get(1).copied()
+        {
+            // The post-turn proof consumes all remaining time. Do not hold
+            // a fresh window against the next candidate.
+            std::thread::sleep(timeout);
+            return Err(docker_cli::DockerTimedOut {
+                subcommand: "inspect".into(),
+                secs: timeout.as_secs(),
+            }
+            .into());
+        }
+        engine
+            .borrow_mut()
+            .handle(args)
+            .map(|stdout| (true, stdout))
+    }));
+    let started = Instant::now();
+    let selected = dispatch::Selection::prepare_idle(
+        root,
+        None,
+        JobKind::Role,
+        None,
+        "unpinned",
+        "curator",
+        dispatch::ForgeNeed::Any,
+        None,
+        &Default::default(),
+    )
+    .unwrap()
+    .unwrap();
+    let first_seat = first.borrow();
+    assert!(first_seat.is_some(), "the first candidate took its turn");
+    let selected_container = container_name(&selected.name);
+    assert_ne!(
+        first_seat.as_deref().unwrap(),
+        env.engine().containers[&selected_container]["Id"]
+            .as_str()
+            .unwrap()
+    );
+    assert_eq!(seat_reclaim_execs(&env).len(), 1);
+    assert!(started.elapsed() < Duration::from_secs(3), "spent {:?}", started.elapsed());
+    drop(selected);
+    drop(super::tests::reacquire(&env.dir));
+    drop(super::tests::reacquire(&bob.dir));
+}
+
+#[test]
+#[serial]
+fn unpinned_settlement_shares_one_deadline_even_with_optional_maintenance_off() {
+    use std::time::Duration;
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let bob = builder_draw_env(&env, true);
+    let root = env.workspace.path();
+    for (dir, id) in [(&env.dir, CONTAINER_ID), (&bob.dir, OTHER_ID)] {
+        save(
+            &dir.join("seat-maintenance-launch.json"),
+            &json!({
+                "container_id": id, "boot_id": docker::TEST_BOOT_ID, "expires_boot_ms": u64::MAX,
+            }),
+        )
+        .unwrap();
+    }
+    for window in [Some(1), None] {
+        set_maintenance_window(root, window);
+        let clocks = Rc::new(std::cell::Cell::new(0));
+        let observed = Rc::clone(&clocks);
+        let engine = env.engine.clone();
+        let _fake = docker::fake::install_timed(Box::new(move |args, timeout| {
+            if args.contains(&"seat-reclaim-clock") {
+                observed.set(observed.get() + 1);
+                if observed.get() == 1 {
+                    std::thread::sleep(Duration::from_millis(650));
+                } else {
+                    assert!(
+                        timeout <= Duration::from_millis(350),
+                        "fresh settlement budget: {timeout:?}"
+                    );
+                }
+            }
+            engine.borrow_mut().handle(args).map(|out| (true, out))
+        }));
+        let refused = dispatch::Selection::prepare_idle(
+            root,
+            None,
+            JobKind::Role,
+            None,
+            "unpinned",
+            "curator",
+            dispatch::ForgeNeed::Any,
+            None,
+            &Default::default(),
+        )
+        .err()
+        .expect("both seats have a live authorization");
+        assert_eq!(refused.to_string(), dispatch::NO_IDLE_SEAT);
+        assert_eq!(clocks.get(), 2);
+        assert!(exec_of(&env, "prepare").is_none());
+        assert!(env.dir.join("seat-maintenance-launch.json").exists());
+        assert!(bob.dir.join("seat-maintenance-launch.json").exists());
+    }
+}
+
+/// The master reclaim switch wins in both config and environment even
+/// when the admission window is explicitly enabled.
+#[test]
+#[serial]
+fn a_configured_window_cannot_override_disabled_reclaim() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    let root = env.workspace.path();
+    set_maintenance_window(root, Some(5));
+    let path = root.join(".loom/config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["autonomous"]["worktreeReaper"]["scratchReclaim"]["enabled"] = json!(false);
+    save(&path, &config).unwrap();
+    let selection = admit(&env, "config-disabled").unwrap().unwrap();
+    assert!(seat_reclaim_execs(&env).is_empty());
+    assert!(maintenance_record(&env).is_none());
+    drop(selection);
+    drop(super::tests::reacquire(&env.dir));
+
+    config["autonomous"]["worktreeReaper"]["scratchReclaim"]["enabled"] = json!(true);
+    save(&path, &config).unwrap();
+    let _disabled = crate::env_test_support::EnvGuard::set(
+        crate::scratch_reclaim::SCRATCH_RECLAIM_ENABLE_ENV,
+        "0",
+    );
+    let selection = admit(&env, "env-disabled").unwrap().unwrap();
+    assert!(seat_reclaim_execs(&env).is_empty());
+    assert!(maintenance_record(&env).is_none());
+    drop(selection);
+    drop(super::tests::reacquire(&env.dir));
+}
+
+#[test]
+#[serial]
+fn an_admission_turn_spares_the_next_walk_inside_the_interval() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    let root = env.workspace.path();
+    set_maintenance_window(root, Some(20));
+    let selection = admit(&env, "queued-job").unwrap().unwrap();
+    assert_eq!(seat_reclaim_execs(&env).len(), 1);
+    let record = maintenance_record(&env).unwrap();
+    drop(selection);
+    drop(super::tests::reacquire(&env.dir));
+
+    let walk_workspace = tempfile::tempdir().unwrap();
+    let walk =
+        || super::lifecycle::seat_reclaim(walk_workspace.path(), 3_600, 604_800, 2_592_000, 60);
+    let seats = walk();
+    assert_eq!(super::seat_reclaim::seat_outcome(&seats[0].result), "skip(recent)");
+    assert_eq!(seat_reclaim_execs(&env).len(), 1);
+    assert_eq!(maintenance_record(&env).unwrap(), record);
+
+    let mut aged = record;
+    aged.last_turn_at_ms -= 3_600_000;
+    aged.next_eligible_at_ms = aged.next_eligible_at_ms.map(|at| at - 3_600_000);
+    save(&env.dir.join(super::seat_reclaim::MAINTENANCE), &aged).unwrap();
+    assert!(walk()[0].result.is_ok());
+    assert_eq!(seat_reclaim_execs(&env).len(), 2);
+}
+
+/// AC #17486 (ruling `bounded`): stopped-seat maintenance stays
+/// operator-triggered. With the window on, the periodic pass still skips an
+/// operator-stopped seat `skip(stopped)` and a present-but-exited one
+/// `skip(not-idle)` without a single exec, start or removal, the volume is
+/// retained, and an admission of that seat is refused before any turn.
+#[test]
+#[serial]
+fn a_stopped_seat_is_never_started_executed_into_or_removed_with_the_window_on() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    let root = env.workspace.path();
+    set_maintenance_window(root, Some(45));
+
+    // An operator stop — the one path that acts on a stopped seat — leaves no
+    // container, the volume retained and the account held.
+    let status = stop(root, "alice", false).unwrap();
+    assert!(!status.running);
+    assert!(env.held());
+    for (state, skip, refusal) in [
+        ("operator-stopped", "skip(stopped)", "container stopped or missing"),
+        ("present but exited", "skip(not-idle)", "not running"),
+    ] {
+        if state == "present but exited" {
+            env.seed_container(CONTAINER_ID, false);
+        }
+        env.with(|engine| engine.calls.clear());
+        let seats = super::lifecycle::seat_reclaim(root, 3_600, 604_800, 2_592_000, 60);
+        assert_eq!(seats.len(), 1, "{state}");
+        assert_eq!(
+            super::seat_reclaim::seat_outcome(&seats[0].result),
+            skip,
+            "{state}: {:?}",
+            seats[0].result
+        );
+        let refused = dispatch::Selection::prepare_named(
+            root,
+            &env.config,
+            JobKind::Role,
+            None,
+            "queued-job",
+            dispatch::ForgeNeed::Any,
+            &Default::default(),
+        )
+        .err()
+        .expect("a stopped seat refuses the admission");
+        assert!(message(&refused).contains(refusal), "{state}: {refused:#}");
+        assert_only_reads(&env, state);
+        assert!(
+            env.engine().volumes.contains_key(&env.config.volume),
+            "{state}: the volume is retained"
+        );
+        assert!(maintenance_record(&env).is_none(), "{state}: never driven, never recorded");
+        assert!(lease::read(&env.dir).unwrap().is_none(), "{state}");
+    }
+    assert!(env.held(), "neither path lifted the operator's hold");
+}
+
+/// AC #17486: the periodic pass counts as the seat's turn. A walk that
+/// reached the seat records it, so the job admitted right after is not
+/// delayed for a second turn, even when that walk used the default window.
+#[test]
+#[serial]
+fn a_walk_that_reached_the_seat_spares_the_next_admission_its_turn() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    let root = env.workspace.path();
+    let walk = || super::lifecycle::seat_reclaim(root, 3_600, 604_800, 2_592_000, 60);
+
+    let seats = walk();
+    assert_eq!(seats.len(), 1);
+    assert!(seats[0].result.is_ok(), "{:?}", seats[0].result);
+    assert_eq!(seat_reclaim_execs(&env).len(), 1);
+    assert_eq!(maintenance_record(&env).unwrap().last_outcome, "reclaimed");
+    set_maintenance_window(root, Some(45));
+    let walked = seat_reclaim_execs(&env).len();
+    assert_eq!(walked, 1, "one verb per walk");
+
+    let selection = admit(&env, "queued-job").unwrap().unwrap();
+    assert!(selection.lease().is_some());
+    assert_eq!(
+        seat_reclaim_execs(&env).len(),
+        walked,
+        "the admission takes no turn of its own right after a walk"
+    );
+    drop(selection);
     drop(super::tests::reacquire(&env.dir));
 }
 

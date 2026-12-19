@@ -298,7 +298,10 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   together, under the same `scratchReclaim.enabled` gate. The walk's
   completion line names each skipped seat's class
   (`agent-1=1.4s:skip(image)`, never a bare `:skip`): `busy`, `stopped` and
-  `not-idle` are the pass working as designed and stay at `debug`; any other
+  `not-idle` are the pass working as designed and stay at `debug` (a seat
+  that stays `busy` walk after walk is what the
+  [maintenance turn](#a-maintenance-turn-for-a-seat-that-is-never-idle-17486)
+  below is for); any other
   skip — a session image that predates the verb, a protocol mismatch or a
   failed exec (`image`), another error on the way to the verb (`error`) — is
   one `warn` per walk, so at most one per host per cooldown, naming the
@@ -324,6 +327,106 @@ dirty worktree whose tip is published at a merged PR past grace is the
 dividing case: preparation may force-remove it at the next admission of that
 clone, the seat pass preserves and reports it. `.identity` records and the
 no-alternates / private-clone invariants are untouched by both paths.
+
+### A maintenance turn for a seat that is never idle (#17486)
+
+The periodic pass needs the account's exclusive lease and a running, idle
+container, so a seat that is re-admitted job after job never qualifies: every
+walk skips it `busy` (`agent-1=0.0s:skip(busy)`, benign by design) and its
+volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
+**opt-in and bounded**:
+
+```json
+{
+  "autonomous": {
+    "worktreeReaper": {
+      "scratchReclaim": {
+        "maintenanceWindowSecs": 60
+      }
+    }
+  }
+}
+```
+
+- **Off by default.** The setting is absent in every shipped config; with it
+  absent (or `0`) an admission behaves exactly as before — no turn, no exec,
+  no record — and `skip(busy)` stays what it was. Env override
+  `LOOM_SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS`. The master
+  `scratchReclaim.enabled` / `LOOM_SCRATCH_RECLAIM` switch must also allow
+  reclaim.
+- **Where the turn runs.** The daemon, `accounts session job` and direct worker
+  launchers all use the same turn. After acquiring the seat lease and
+  proving the container is running and idle, admission takes **one turn of the same leased,
+  idle-only verb the walk runs**, then begins the job. It is the moment
+  between two jobs. A diagnostic `roles draw --explain` checks seat availability
+  without taking this turn. The job in flight holds the lease until it ends, so an
+  admission never preempts it and the verb never enters a volume a job is
+  using. The reclaim gates are the walk's own — clean, published, unlocked,
+  in-volume, past grace — and nothing here calls `prepare`.
+- **Bounded.** One deadline covers settlement of a previous launch,
+  maintenance-specific credential lookup, the bounded exec and the final idle
+  proof across all candidate seats in an unpinned admission. Credential
+  lookup uses the configured or default daemon socket without process discovery. The watchdog kills and reaps the
+  reclaim process tree. The host saves the launch deadline and Linux boot
+  ID in `seat-maintenance-launch.json`. The watchdog rejects a launch from a
+  previous boot. After a lost result the host waits for the expiry or a boot
+  ID change and then rechecks idleness before a job or session lifecycle
+  operation can mutate the volume, even if the setting is now off. This
+  also recovers a seat whose Docker container kept its ID across a reboot.
+  A Docker timeout leaves the record in place for the next attempt. If a
+  legacy record has no boot ID and cannot settle,
+  an operator can replace the old container while retaining its volume with
+  `accounts session stop` followed by `accounts session start`. The configured
+  window is capped at 600 seconds. Admission requires an image that supports
+  `seat-reclaim-clock --with-boot-id`. Older images retain the periodic
+  walk's version-probed compatibility path.
+- **Dispatch acknowledgement.** The CLI adds the advertised maintenance window
+  to its ordinary dispatch timeout. The MCP tool offers up to 25 seconds for
+  maintenance and receives a single reply, within its default client's
+  60-second deadline. A larger ordinary acknowledgement budget reduces the
+  MCP offer. Legacy clients skip the optional turn. Every admission still
+  has to settle any earlier launch.
+- **Recoverable.** Admission keeps the queued job's clone out of tree and
+  whole-clone eviction. Reclaim's Git checks disable optional index locks.
+  Removing a linked worktree during admission stages its checkout and then
+  atomically detaches its registration. Preparation can finish the detach
+  after cancellation. The next reclaim collects detached files in slots
+  reserved by Loom and leaves unmarked directories alone. Worktrees with
+  uninitialized submodules remain eligible. Reclaim preserves populated
+  submodules and local changes. Scratch reclaim leaves registered worktrees
+  and their containing directories for the Git-aware reap.
+- **Paced.** A walk or opted-in admission reserves the seat's next eligible
+  time in `seat-maintenance.json` under the seat lease before the verb runs.
+  At completion the full cooldown starts. The workspace that initiated
+  the turn sets its duration with `scratchReclaim.minIntervalSecs` (default
+  `1800`). Periodic walks honor this cooldown even when admission maintenance
+  is disabled, so workspaces that share a seat respect each other's turns. A walk reports `skip(recent)`
+  while the record is current. If the admission clock probe fails before a
+  reclaim exec, the cooldown applies only to admissions. An idle walk can
+  still run the periodic verb on that image. Admission skips optional
+  maintenance when it cannot read or reserve the seat's turn.
+- **Telemetry.** Admission reports the turn and its individual removals
+  independently of job preparation. With OTLP enabled, `accounts session job`
+  and named `session-exec host` release the seat before waiting for reporting
+  to finish and draining the per-seat queue, including when preparation fails.
+  Unsent spans stay queued for the next enabled job in that workspace. A direct launcher
+  that prepares a seat before replacing its process journals the completed
+  spans for daemon backfill.
+- **Stopped seats stay operator-triggered.** Nothing here starts a container,
+  execs into one that is down, or touches its volume: the walk still skips a
+  stopped seat `skip(stopped)` and a present-but-exited one `skip(not-idle)`,
+  an admission of either is refused before any turn, and `accounts session
+  stop`, `start` and `recover` remain the only paths that act on a stopped
+  seat's volume.
+
+Each attempted turn is one `loom.seat_reclaim` span with
+`loom.seat_reclaim.trigger = admission` and the walk's outcome vocabulary —
+`reclaimed` when the verb ran (with the `reaper.pass` pair and per-item
+removal lines a walk publishes for that seat), `skip(image)` or `error` when
+it could not be driven, `skip(not-idle)` for an unproven idle seat, and
+`abandoned` when the maintenance budget is exhausted — plus one host log
+line (`private_workspace seat_reclaim: maintenance turn for seat …`). With
+the setting off, nothing is exported and nothing is logged.
 
 ### A step's scratch directory (#17174)
 

@@ -20,7 +20,7 @@
  */
 
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { buildDispatchSweepPayload, type DispatchSweepArgs } from "./sweep-dispatch-payload.js";
+import { buildDispatchSweepPayload, DISPATCH_IPC_TIMEOUT_MS, type DispatchSweepArgs } from "./sweep-dispatch-payload.js";
 import {
   resolveDaemonIpcTimeoutMs,
   sendDaemonRequest,
@@ -48,16 +48,13 @@ import {
 //     `loom-daemon/src/ipc.rs`), so a burst of concurrent `dispatch_sweep`
 //     calls no longer serializes behind each other's poll wait — but a
 //     single call's own ack still waits out its own poll, hence the wider
-//     bound below.
+//     bound negotiated under the MCP client deadline.
 //   - cancel_sweep: the daemon blocks for the SIGTERM -> grace -> SIGKILL
 //     window (grace_secs, default 30) before returning the completed-cancel
 //     ack.
 //
-// Each still resolves to a bounded value — never the ~1800s hang — and honors
-// a higher `LOOM_DAEMON_IPC_TIMEOUT_MS` env override via `Math.max`.
-
-/** Wider bound for `dispatch_sweep`'s spawn-and-poll ack (#6592). */
-const DISPATCH_TIMEOUT_MS = 30_000;
+// Cancel can raise its ack timeout through `LOOM_DAEMON_IPC_TIMEOUT_MS`.
+// Dispatch uses that override within the budget reserved for the MCP reply.
 
 /** Fixed headroom added on top of a cancel's grace window. */
 const CANCEL_TIMEOUT_BUFFER_MS = 30_000;
@@ -535,7 +532,7 @@ async function dispatchSweep(args: DispatchSweepArgs): Promise<
     const response = (await sendDaemonRequest({
       type: "DispatchSweep",
       payload: buildDispatchSweepPayload(args),
-    }, Math.max(DISPATCH_TIMEOUT_MS, resolveDaemonIpcTimeoutMs()))) as DaemonResponse;
+    }, DISPATCH_IPC_TIMEOUT_MS)) as DaemonResponse;
 
     if (response.type === "SweepDispatched") {
       const payload = (response as DispatchResponse).payload;
