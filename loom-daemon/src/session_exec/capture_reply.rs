@@ -81,7 +81,8 @@ pub(super) fn run(runtime: Runtime, args: Args) -> Result<i32> {
     // Only this thread can block on a slow output sink. The supervisor remains
     // able to signal and reap the CLI even if the caller never reads again.
     let (publish, exited) = mpsc::channel();
-    let (done, output) = mpsc::channel();
+    let (notify, events) = mpsc::channel();
+    let done = notify.clone();
     thread::Builder::new().spawn(move || {
         let result = relay_output(readers, runtime, monitor).and_then(|line| {
             if exited.recv() == Ok(true) {
@@ -92,7 +93,7 @@ pub(super) fn run(runtime: Runtime, args: Args) -> Result<i32> {
             }
             Ok(())
         });
-        let _ = done.send(result);
+        let _ = done.send(Event::Relayed(result));
     })?;
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -106,7 +107,7 @@ pub(super) fn run(runtime: Runtime, args: Args) -> Result<i32> {
         }
     };
     drop(command);
-    let result = supervise(&mut child, &writers, publish, output);
+    let result = supervise(&mut child, writers, publish, notify, events);
     if result.is_err() {
         let _ = child.kill();
         let _ = child.wait();
@@ -114,12 +115,46 @@ pub(super) fn run(runtime: Runtime, args: Args) -> Result<i32> {
     result
 }
 
+enum Event {
+    Exited(io::Result<()>),
+    Relayed(Result<()>),
+}
+
+/// Wait for child exit without reaping. Until the supervisor calls wait(),
+/// even a concurrent cancellation can only signal this invocation's PID.
+fn close_on_exit(pid: u32, writers: &[UnixStream]) -> io::Result<()> {
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+    loop {
+        let rc = unsafe {
+            libc::waitid(libc::P_PID, pid, info.as_mut_ptr(), libc::WEXITED | libc::WNOWAIT)
+        };
+        if rc == 0 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    // Close every inherited copy before notifying the supervisor, even if
+    // the output reader is paused. Bytes already queued can still be read.
+    for writer in writers {
+        writer.shutdown(Shutdown::Write)?;
+    }
+    Ok(())
+}
+
 fn supervise(
     child: &mut Child,
-    writers: &[UnixStream],
+    writers: Vec<UnixStream>,
     publish: mpsc::Sender<bool>,
-    output: mpsc::Receiver<Result<()>>,
+    notify: mpsc::Sender<Event>,
+    events: mpsc::Receiver<Event>,
 ) -> Result<i32> {
+    let pid = child.id();
+    thread::Builder::new().spawn(move || {
+        let _ = notify.send(Event::Exited(close_on_exit(pid, &writers)));
+    })?;
     let mut cancellation = 0;
     let mut status = None;
     loop {
@@ -127,35 +162,28 @@ fn supervise(
         if signal != 0 {
             cancellation = signal;
             if status.is_none() {
-                // This thread alone reaps the child, so its PID is still ours.
-                unsafe { libc::kill(child.id() as i32, signal) };
-            }
-        }
-        if status.is_none() {
-            status = child.try_wait()?;
-            if let Some(exit) = status {
-                let _ = publish.send(exit.success() && cancellation == 0);
-                // This closes the write half for all inherited copies. The
-                // relay can drain bytes already queued without waiting for EOF
-                // from descendants that outlive the CLI.
-                for writer in writers {
-                    writer.shutdown(Shutdown::Write)?;
-                }
+                unsafe { libc::kill(pid as i32, signal) };
             }
         }
         if cancellation != 0 && status.is_some() {
-            // This CLI subcommand exits the process. Never join a relay that
-            // may still be blocked writing to the cancelled caller.
+            // This CLI subcommand exits the process. A cancelled reader can
+            // leave the output thread permanently blocked in write().
             return Ok(128 + cancellation);
         }
-        match output.recv_timeout(POLL) {
-            Ok(result) => {
+        match events.recv_timeout(POLL) {
+            Ok(Event::Exited(result)) => {
+                result?;
+                let exit = child.wait()?;
+                status = Some(exit);
+                let _ = publish.send(exit.success() && cancellation == 0);
+            }
+            Ok(Event::Relayed(result)) => {
                 result?;
                 let exit = status.context("relay ended before CLI exit")?;
                 return Ok(exit.code().unwrap_or(128 + exit.signal().unwrap_or(1)));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("output relay stopped"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("capture stopped"),
         }
     }
 }
