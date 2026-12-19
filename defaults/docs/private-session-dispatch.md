@@ -247,9 +247,11 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   evicted clone whole, `.git` included (#16145, below). It never quarantines and
   never takes a backup; a worktree it cannot prove finished is preserved
   with a reason (dirty, unpublished, open PR, closed-unmerged, grace not
-  passed, state unreadable). A registered checkout inside a candidate or an
-  unfinished Git operation keeps the candidate in place. The PR lookup
-  requires the clone's current origin to match its recorded repository.
+  passed, state unreadable). A registered checkout inside a candidate, an
+  unfinished Git operation, or worktree-local refs keep the candidate in
+  place. The pass inventories all recorded clones before removing worktrees.
+  An unreadable or foreign-account identity stops that inspection. The PR
+  lookup requires the clone's current origin to match its recorded repository.
   A detached candidate's PR marker must be a local, untracked regular file
   with the format written by `pr-worktree.sh`.
 
@@ -260,18 +262,23 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   inspection stopped and sets `loom.reaper.inspection_incomplete` on the
   affected `reaper.pass` span (#17485). If worktree inspection stops, the
   clone eviction pass is skipped. An error during clone eviction names the
-  failed phase and clone and marks the reclaim span.
-  An additional clone's working tree is
-  evicted only when the same cleanliness/unpublished check as
-  `accounts session recover` passes — no linked worktree, no dirty files, no
-  unpublished branch, no stranded detached commit, and no stash (#16145) — and
-  its recorded `work/.identity/<slug>.json` last-preparation timestamp is at
-  least `cloneMaxAgeHours` old (clock-skewed future timestamps are never
-  evicted); otherwise the clone is preserved and the report names why (`linked
-  worktree in use`, `uncommitted changes in clone`, `unpushed commits on
-  branch …`, `unpushed commits on detached HEAD`, `stash in clone`, `clone used
-  recently, grace period not passed`). Eviction removes only the working tree,
-  records `.git/info/loom-tree-evicted`, and keeps `.git` (and any `#14680`
+  failed phase and clone and marks the reclaim span. Older seat reports used
+  the same error field for both phases. The host infers the phase from the
+  old counters or error when possible, and reports an unknown phase with
+  both spans marked incomplete when either phase could have stopped.
+  An additional clone's working tree is evicted only when the clone has no
+  dirty files, unpublished branch or stranded detached commit (the checks in
+  `accounts session recover`), no linked worktree, no stash (#16145), and no
+  worktree-local refs. It also must host no surviving registered checkout,
+  including checkouts registered to other clones. Its recorded
+  `work/.identity/<slug>.json` last-preparation timestamp must be at least
+  `cloneMaxAgeHours` old (clock-skewed future timestamps are never evicted);
+  otherwise the clone is preserved and the report names why (`linked worktree
+  in use`, `uncommitted changes in clone`, `unpushed commits on branch …`,
+  `unpushed commits on detached HEAD`, `stash in clone`, `worktree-local refs
+  present`, `clone used recently, grace period not passed`). Eviction removes
+  only the working tree, records `.git/info/loom-tree-evicted`, and keeps
+  `.git` (and any `#14680`
   mirror alternate) intact; each eviction is exported as a typed
   `reaper.removal` span (`kind = "tree"`, path `work/<slug>`, freed `bytes`)
   and folded into `PHASE_RECLAIM`. The next `prepare_target` on that clone
