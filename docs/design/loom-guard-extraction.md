@@ -132,6 +132,16 @@ vendored-gap  deny  allow  deny   tmpfs-tmp | cargo build --target-dir /tmp/x
 # rows=22 flagged=8
 ```
 
+**Update (#17469, 2026-12-17):** the eight `vendored-gap` rows above are
+closed. The tmpfs/ramfs category (Repo Skills repo#454 + repo#462) is
+forward-ported into the vendored guard, the rows' `status` is set to `ok` in
+`tests/hooks/fixtures/guard-engine-compat-corpus.tsv` (so the parity suite
+enforces them). `tests/hooks/test-guard-vendored-superset.sh` now fails when
+the vendored guard lacks any category of the pinned canonical guard. Its one
+recorded known gap is the dequoted catastrophic scan (Repo
+Skills repo#197: a quoted operative argument such as `git push --force origin
+"main"` is allowed on the vendored path), tracked by #17472.
+
 The corpus has 22 rows. The 14 rows not listed are `ok`: both engines gave the
 required verdict. They include the two new `tmpfs-unreadable` rows (a mount
 table path that does not exist: both engines stay **silent** and allow, the

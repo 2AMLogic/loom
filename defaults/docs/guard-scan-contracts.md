@@ -151,6 +151,7 @@ list.
 | `cargo-clean-scope-outside-repo` (a **deny** since #7795) | `COMMAND_ASK_SCAN` |
 | `reversible-gh:<pattern>` | `COMMAND_ASK_SCAN` |
 | `git-read-tree` (a **deny** since #7795) | `COMMAND_NO_COMMENT` (through `index_mutation_unisolated()` since #7923 — see the note below) |
+| `tmpfs-scratch-dir:<name>` (a **deny**, #17469) | `COMMAND_ASK_SCAN` (per-segment assignments and Cargo invocations), `COMMAND_NO_COMMENT` (the substring pre-check and the cargo-config write-target scan, which must see the `target-dir = "…"` value that ask-tier redaction would blank) |
 | `stash-scope:main-checkout` | `COMMAND_STASH_SCAN` |
 | `stash-scope:worktree-collision` | `COMMAND_STASH_SCAN` |
 | `stash-scope:cd-unresolved` | `COMMAND_NO_COMMENT`, `COMMAND_STASH_SCAN` |

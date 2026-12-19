@@ -2669,6 +2669,20 @@ jobs:
             "https://raw.githubusercontent.com/rjwalters/repo/${REPO_SKILLS_TAG}/hooks/repo/guard-destructive.sh"
           echo "${REPO_SKILLS_GUARD_SHA256}  ${dest}" | sha256sum -c -
           echo "LOOM_GUARD_CANONICAL=${dest}" >> "$GITHUB_ENV"
+      - name: Fetch Repo Skills guard for the vendored superset snapshot (#17469)
+        # This input tracks tests/hooks/fixtures/guard-canonical-categories.txt.
+        # The compatibility replay above deliberately keeps its own older pin.
+        env:
+          REPO_SKILLS_GUARD_COMMIT: 384f56c7f3a07359c9da2d0d9a51e7251c11ef35 # v0.29.20
+          REPO_SKILLS_GUARD_SHA256: 1602b47bfb75d4c24d1a2fc5edb384abfcf6cb311b371cc4e657fe17228a7cd3
+        run: |
+          set -euo pipefail
+          dest="${RUNNER_TEMP}/repo-skills-guard-superset/guard-destructive.sh"
+          mkdir -p "$(dirname "$dest")"
+          curl -fsSL --retry 3 -o "$dest" \
+            "https://raw.githubusercontent.com/2AMLogic/repo/${REPO_SKILLS_GUARD_COMMIT}/hooks/repo/guard-destructive.sh"
+          echo "${REPO_SKILLS_GUARD_SHA256}  ${dest}" | sha256sum -c -
+          echo "LOOM_GUARD_SUPERSET_CANONICAL=${dest}" >> "$GITHUB_ENV"
       # Retry-once-and-record (#7791): a suite that fails its first attempt is
       # re-run exactly once; a suite failing BOTH attempts still fails this
       # step exactly as before. Every retry is recorded twice — a distinct

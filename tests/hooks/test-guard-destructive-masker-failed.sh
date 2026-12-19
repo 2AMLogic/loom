@@ -201,6 +201,15 @@ printf '[build]\ntarget-dir = "/tmp/loom-test-shared-cargo-target-16331"\n' > "$
 # ...and one whose target-dir is REPO-LOCAL: the benign config a failed
 # target-dir read can no longer tell apart from the shared one (#16393).
 MF_CARGO_LOCAL_REPO=$(make_cargo_repo "$(printf '[build]\ntarget-dir = "target"\n')" '')
+# ...and a FIXTURE mount table for the tmpfs-scratch site (#17469): the guard
+# classifies against the kernel's mount table, which a test can neither mount
+# nor assume, so the site is driven through REPO_GUARD_MOUNTS_FILE.
+MF_TMPFS_MOUNTS=$(mktemp)
+printf '/dev/sda1 / ext4 rw 0 0\ntmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0\n' > "$MF_TMPFS_MOUNTS"
+# ...and a repo whose config target-dir is on that fixture tmpfs: the AMBIENT
+# shape of the tmpfs-scratch site, where a bare `cargo build` reads the value
+# through the same _cargo_toml_target_dir_value pass the cargo-clean site uses.
+MF_TMPFS_CARGO_REPO=$(make_cargo_repo "$(printf '[build]\ntarget-dir = "/dev/shm/loom-test-16331"\n')" '')
 
 # Split so this file's own text never trips the live guard when it is read.
 FP="git push --fo""rce origin main"
@@ -240,6 +249,10 @@ assert_deny_env "control A: rm-scope-unresolved-var" "LOOM_RM_SCOPE=repo" 'rm -r
 assert_deny_in_worktree "control A: worktree-write-confinement" "echo x > $MF_CONF_REPO/f" "$MF_CONF_WT"
 assert_ask_reason_matches "control A: force-op" "git reset --hard HEAD~1" 'LOOM_FORCE_SCOPE'
 assert_deny_reason_matches "control A: cargo-clean-scope-outside-repo" "cargo clean" 'cargo' "$MF_CARGO_REPO"
+assert_deny_reason_matches "control A: tmpfs-scratch-dir" \
+    "CARGO_TARGET_DIR=/dev/shm/x cargo build" 'RAM-backed' "$TEST_REPO" REPO_GUARD_MOUNTS_FILE="$MF_TMPFS_MOUNTS"
+assert_deny_reason_matches "control A: tmpfs-scratch-dir via the config reader" \
+    "cargo build" 'RAM-backed' "$MF_TMPFS_CARGO_REPO" REPO_GUARD_MOUNTS_FILE="$MF_TMPFS_MOUNTS"
 assert_ask_reason_matches "control A: systemctl" "systemctl restart nginx" 'systemctl'
 assert_ask_reason_matches "control A: ssh-cat" "cat ~/.ssh/id_rsa" 'ssh'
 assert_ask_reason_matches "control A: printenv" "printenv GITHUB_TOKEN" 'printenv'
@@ -282,8 +295,16 @@ assert_stub_deny_reason "A worktree-write-confinement: masker-failed names extra
     "echo x > $MF_CONF_REPO/f" "$MF_CONF_WT" 'masker-failed.*extract_write_targets' LOOM_WORKTREE_PATH="$MF_CONF_WT"
 assert_stub_deny_reason "A force-op:*: masker-failed names parse_force_ops" \
     "git reset --hard HEAD~1" "$TEST_REPO" 'masker-failed.*parse_force_ops'
-assert_stub_deny_reason "A cargo-clean-scope-outside-repo: masker-failed names cargo_clean_scope_match" \
-    "cargo clean" "$MF_CARGO_REPO" 'masker-failed.*cargo_clean_scope_match'
+assert_stub_deny_reason "A cargo-clean-scope-outside-repo: masker-failed names the shared command scan" \
+    "cargo clean" "$MF_CARGO_REPO" 'masker-failed.*tmpfs_command_targets'
+assert_stub_deny_reason "A tmpfs-scratch-dir: masker-failed names tmpfs_command_targets" \
+    "CARGO_TARGET_DIR=/dev/shm/x cargo build" "$TEST_REPO" 'masker-failed.*tmpfs_command_targets' \
+    REPO_GUARD_MOUNTS_FILE="$MF_TMPFS_MOUNTS"
+# ...and the ambient path's command-word anchor, on a bare `cargo` invocation
+# whose segment requests an ambient target lookup.
+assert_stub_deny_reason "A tmpfs-scratch-dir (ambient): masker-failed names tmpfs_command_targets" \
+    "cargo build" "$TEST_REPO" 'masker-failed.*tmpfs_command_targets' \
+    REPO_GUARD_MOUNTS_FILE="$MF_TMPFS_MOUNTS"
 # Ask sites whose parser failed: denied rather than silently allowed. In a
 # headless session an ask blocks anyway, so deny is the same outcome with a
 # reason that names the cause.
@@ -368,30 +389,31 @@ assert_stub_deny_reason "accepted cost: git commit -m x is denied masker-failed 
 echo ""
 echo -e "${YELLOW}--- Partial awk failure (#16393): one program fails, the rest run ---${NC}"
 # =============================================================================
-# Two passes feed a deny site from inside a construct that DROPS an exit
-# status, so neither the ERR trap nor _mask_failed saw the failure, and each
-# was a silent allow when only its own program failed:
-#   resolve_primary_mutations    -- consumed through a process substitution
-#   _cargo_toml_target_dir_value -- two command substitutions deep
-# Each token below is carried by exactly one awk program in the hook, so the
-# stub breaks that pass and nothing else. The cross rows are what prove the
-# stub is selective: the site that does NOT read the broken program keeps the
-# decision its control row above records.
+# The mutation pass formerly lost its exit status through a process
+# substitution. The TOML reader is also nested in command substitutions.
+# A failed pass must reach the final masker-failed verdict (#16393).
 PCM_AWK='PCM_LCTX'
-TOML_AWK='in_build'
 assert_sel_deny_reason "P primary-checkout-mutation: only resolve_primary_mutations' program fails -> masker-failed names it" \
     "$PCM_AWK" "git commit -m x" "$MF_WT_REPO" 'masker-failed.*resolve_primary_mutations' LOOM_SWEEP_ID=step-builder-1-1
-assert_sel_deny_reason "P cargo-clean-scope-outside-repo: only _cargo_toml_target_dir_value's program fails -> masker-failed names it" \
-    "$TOML_AWK" "cargo clean" "$MF_CARGO_REPO" 'masker-failed.*_cargo_toml_target_dir_value'
-assert_sel_deny_reason "P cross: primary-checkout-mutation keeps its own deny while the cargo reader's program fails" \
-    "$TOML_AWK" "git commit -m x" "$MF_WT_REPO" 'PRIMARY checkout' LOOM_SWEEP_ID=step-builder-1-1
 assert_sel_deny_reason "P cross: cargo-clean-scope-outside-repo keeps its own deny while resolve_primary_mutations' program fails" \
     "$PCM_AWK" "cargo clean" "$MF_CARGO_REPO" 'target-dir is shared'
-# Fail-closed cost, as in the blast-radius block: a config the pass can no
-# longer read is not PROVEN repo-local, so it is denied rather than waved
-# through unread. It was a silent allow before #16393.
-assert_sel_deny_reason "P accepted cost: a repo-LOCAL target-dir is denied masker-failed, not allowed unread" \
-    "$TOML_AWK" "cargo clean" "$MF_CARGO_LOCAL_REPO" 'masker-failed.*_cargo_toml_target_dir_value'
+assert_sel_deny_reason "P cross: tmpfs-scratch-dir keeps its own deny while resolve_primary_mutations' program fails" \
+    "$PCM_AWK" "cargo build" "$MF_TMPFS_CARGO_REPO" 'RAM-backed' REPO_GUARD_MOUNTS_FILE="$MF_TMPFS_MOUNTS"
+
+# Invalid complete TOML makes the parser fail rather than resolving a value
+# from an unread file. Both policies must preserve that failure. A help
+# command or an explicit target never needs that config reader.
+for config_repo in "$MF_CARGO_REPO" "$MF_CARGO_LOCAL_REPO" "$MF_TMPFS_CARGO_REPO"; do
+    printf '[build]\ntarget-dir = "unclosed\n' >> "$config_repo/.cargo/config.toml"
+done
+assert_deny_reason_matches "P shared cargo clean: parser failure is reported by name" \
+    "cargo clean" 'masker-failed.*_cargo_toml_target_dir_value' "$MF_CARGO_REPO"
+assert_deny_reason_matches "P repo-local cargo clean: parser failure is reported by name" \
+    "cargo clean" 'masker-failed.*_cargo_toml_target_dir_value' "$MF_CARGO_LOCAL_REPO"
+assert_sel_deny_reason "P Cargo build with invalid ambient TOML fails closed" \
+    PCM_TEST_NO_FAILURE "cargo build" "$MF_TMPFS_CARGO_REPO" 'masker-failed.*_cargo_toml_target_dir_value' \
+    REPO_GUARD_MOUNTS_FILE="$MF_TMPFS_MOUNTS"
+assert_allow "P cargo clean help does not read TOML" "cargo clean --help" "$MF_CARGO_REPO"
 # A successful resolve_primary_mutations that found no mutation prints nothing.
 # Its output is now captured so the status is observable, and the capture must
 # not turn "nothing found" into a failure record or an empty-line record:
@@ -667,7 +689,7 @@ fi
 chmod 755 "$_SCR_RO" 2>/dev/null || true
 rm -rf "$_SCR_BASE"
 
-rm -rf "$STUB_AWK_DIR" "$SEL_STUB_DIR" "$MF_WT_REPO" "$MF_CONF_REPO" "$MF_CARGO_REPO" "$MF_CARGO_LOCAL_REPO" /tmp/mf-16331-f.md
+rm -rf "$STUB_AWK_DIR" "$SEL_STUB_DIR" "$MF_WT_REPO" "$MF_CONF_REPO" "$MF_CARGO_REPO" /tmp/mf-16331-f.md
 echo ""
 
 # =========================================================================

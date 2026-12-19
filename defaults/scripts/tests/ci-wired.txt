@@ -302,6 +302,10 @@ test-worktree-unclaimed-recovery.sh
 # tests/hooks/ (repo root) — Claude-path guard suites, wired since #4769.
 tests/hooks/test-guard-cross-tool-champion.sh
 tests/hooks/test-guard-destructive-dispatcher.sh
+# #17469: the tmpfs build/scratch-dir category in the vendored guard (deny,
+# allow, each toggle, and the dispatcher fallback), against a fixture mount
+# table. Hermetic: temp repos under /var/tmp, no real mount needed.
+tests/hooks/test-guard-destructive-tmpfs-scratch.sh
 tests/hooks/test-guard-install-matrix.sh
 tests/hooks/test-guard-destructive-cargo-and-perf.sh
 tests/hooks/test-guard-destructive-category-opt-ins.sh
@@ -349,6 +353,11 @@ tests/hooks/test-guard-destructive-harness-baseline.sh
 # runner judges correctly, and the bash guard matches every status=ok row;
 # open-bug rows are reported, never fatal. Hermetic: /var/tmp fixture tree.
 tests/hooks/test-guard-parity-corpus.sh
+# #17469: the vendored guard carries every decision category of the canonical
+# Repo Skills guard (pinned snapshot), so a category present upstream and
+# missing from the fallback — the path every dual-install repo actually
+# runs — fails CI instead of a consumer's hook. Self-testing; no network.
+tests/hooks/test-guard-vendored-superset.sh
 
 # defaults/hooks/tests/ — remaining unwired guard-hook suites, wired since #4451.
 defaults/hooks/tests/test-guard-background-subagents.sh

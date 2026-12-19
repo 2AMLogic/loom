@@ -84,7 +84,8 @@ enum Tiers {
 struct Category {
     /// `guards.<key>` in config.
     key: &'static str,
-    env: &'static str,
+    // The primary name comes first. Later aliases take precedence.
+    env: &'static [&'static str],
     kind: Kind,
     tiers: Tiers,
     /// Decision-log rule-tag prefixes that belong to this category.
@@ -94,35 +95,42 @@ struct Category {
 const CATEGORIES: &[Category] = &[
     Category {
         key: "sqlDdl",
-        env: "LOOM_GUARD_SQL",
+        env: &["LOOM_GUARD_SQL"],
         kind: tiered_bool(true),
         tiers: Tiers::All,
         tags: &["sql-ddl", "sql-delete-no-where"],
     },
     Category {
         key: "cloudCli",
-        env: "LOOM_GUARD_CLOUD",
+        env: &["LOOM_GUARD_CLOUD"],
         kind: tiered_bool(true),
         tiers: Tiers::All,
         tags: &["cloud-cli:"],
     },
     Category {
         key: "cargoCleanScope",
-        env: "LOOM_GUARD_CARGO_CLEAN",
+        env: &["LOOM_GUARD_CARGO_CLEAN"],
         kind: tiered_bool(true),
         tiers: Tiers::All,
         tags: &["cargo-clean-scope"],
     },
     Category {
+        key: "tmpfsScratch",
+        env: &["LOOM_GUARD_TMPFS_SCRATCH", "REPO_GUARD_TMPFS_SCRATCH"],
+        kind: tiered_bool(true),
+        tiers: Tiers::All,
+        tags: &["tmpfs-scratch-dir:"],
+    },
+    Category {
         key: "reversibleGh",
-        env: "LOOM_GUARD_REVERSIBLE_GH",
+        env: &["LOOM_GUARD_REVERSIBLE_GH"],
         kind: tiered_bool(false),
         tiers: Tiers::All,
         tags: &["reversible-gh:"],
     },
     Category {
         key: "decisionLog",
-        env: "LOOM_GUARD_DECISION_LOG",
+        env: &["LOOM_GUARD_DECISION_LOG"],
         kind: Kind::Bool {
             default: false,
             env_on_off: true,
@@ -133,7 +141,7 @@ const CATEGORIES: &[Category] = &[
     },
     Category {
         key: "readOnlyFastPath",
-        env: "LOOM_GUARD_READONLY_FASTPATH",
+        env: &["LOOM_GUARD_READONLY_FASTPATH"],
         kind: tiered_bool(true),
         tiers: Tiers::ProjectThenLegacy,
         tags: &[],
@@ -143,7 +151,7 @@ const CATEGORIES: &[Category] = &[
         // the hook checks the env var, `loom-daemon guard bash --shadow`
         // reads the config (project tier, else legacy). Records only.
         key: "rustShadow",
-        env: "LOOM_GUARD_RUST_SHADOW",
+        env: &["LOOM_GUARD_RUST_SHADOW"],
         kind: Kind::Bool {
             default: true,
             env_on_off: true,
@@ -154,7 +162,7 @@ const CATEGORIES: &[Category] = &[
     },
     Category {
         key: "worktreeIsolation",
-        env: "LOOM_GUARD_WORKTREE_ISOLATION",
+        env: &["LOOM_GUARD_WORKTREE_ISOLATION"],
         // Two readers: the Bash path (loom_config_get, string "false" counts)
         // and the Edit/Write path (`== false`, JSON boolean only). Report the
         // strict reading both agree on.
@@ -168,21 +176,21 @@ const CATEGORIES: &[Category] = &[
     },
     Category {
         key: "stashScope",
-        env: "LOOM_GUARD_STASH_SCOPE",
+        env: &["LOOM_GUARD_STASH_SCOPE"],
         kind: tiered_bool(true),
         tiers: Tiers::All,
         tags: &["stash-scope:"],
     },
     Category {
         key: "primaryCheckoutMutation",
-        env: "LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION",
+        env: &["LOOM_GUARD_PRIMARY_CHECKOUT_MUTATION"],
         kind: tiered_bool(true),
         tiers: Tiers::All,
         tags: &["primary-checkout-mutation:"],
     },
     Category {
         key: "backgroundSubagents",
-        env: "LOOM_GUARD_BACKGROUND_SUBAGENTS",
+        env: &["LOOM_GUARD_BACKGROUND_SUBAGENTS"],
         kind: Kind::Bool {
             default: true,
             env_on_off: false,
@@ -193,7 +201,7 @@ const CATEGORIES: &[Category] = &[
     },
     Category {
         key: "installedFileWrites",
-        env: "LOOM_GUARD_INSTALLED_FILE_WRITES",
+        env: &["LOOM_GUARD_INSTALLED_FILE_WRITES"],
         kind: Kind::Bool {
             default: true,
             env_on_off: false,
@@ -206,7 +214,7 @@ const CATEGORIES: &[Category] = &[
         // Read by `loom-daemon cargo-target-dir guard` (#11582) through the
         // shared resolver, only once a deny is about to fire.
         key: "cargoTargetDir",
-        env: "LOOM_GUARD_CARGO_TARGET_DIR",
+        env: &["LOOM_GUARD_CARGO_TARGET_DIR"],
         kind: tiered_bool(true),
         tiers: Tiers::All,
         tags: &["loom:cargo-target-dir"],
@@ -215,7 +223,7 @@ const CATEGORIES: &[Category] = &[
         // Read by `loom-daemon guards remote-exec` (#11568) through the shared
         // resolver, only once a fleet-host finding matched.
         key: "remoteFleetExec",
-        env: "LOOM_GUARD_REMOTE_FLEET_EXEC",
+        env: &["LOOM_GUARD_REMOTE_FLEET_EXEC"],
         kind: tiered_bool(true),
         tiers: Tiers::All,
         tags: &["loom:remote-fleet-exec"],
@@ -224,21 +232,21 @@ const CATEGORIES: &[Category] = &[
         // Read by the same verb (#10646), only once a shared-target deny is
         // about to fire.
         key: "cargoSharedTarget",
-        env: "LOOM_GUARD_CARGO_SHARED_TARGET",
+        env: &["LOOM_GUARD_CARGO_SHARED_TARGET"],
         kind: tiered_bool(true),
         tiers: Tiers::All,
         tags: &["loom:cargo-shared-target"],
     },
     Category {
         key: "rmScope",
-        env: "LOOM_RM_SCOPE",
+        env: &["LOOM_RM_SCOPE"],
         kind: Kind::RmScope,
         tiers: Tiers::All,
         tags: &["rm-scope-"],
     },
     Category {
         key: "forceScope",
-        env: "LOOM_FORCE_SCOPE",
+        env: &["LOOM_FORCE_SCOPE"],
         kind: Kind::ForceScope,
         tiers: Tiers::All,
         tags: &["force-op:"],
@@ -496,26 +504,39 @@ fn resolve_categories(
     CATEGORIES
         .iter()
         .map(|c| {
-            let status = |value: String, source: Source, origin: Option<String>| CategoryStatus {
-                key: c.key.into(),
-                env_var: c.env.into(),
-                value,
-                source,
-                origin,
+            let status = |value: String, env_var: &str, source: Source, origin: Option<String>| {
+                CategoryStatus {
+                    key: c.key.into(),
+                    env_var: env_var.into(),
+                    value,
+                    source,
+                    origin,
+                }
             };
             // Claude Code merges the settings files, so only the
-            // highest-precedence layer that sets the variable reaches the hook.
-            if let Some((origin, m)) = env_layers.iter().find(|(_, m)| m.contains_key(c.env)) {
-                if let Some(v) = env_value(c.kind, &m[c.env]) {
-                    return status(v, Source::Env, Some(origin.clone()));
+            // highest-precedence layer that sets each name reaches the hook.
+            // A valid alias wins even when it was supplied by a lower layer.
+            for &name in c.env.iter().rev() {
+                if let Some((origin, raw)) = env_layers
+                    .iter()
+                    .find_map(|(origin, layer)| layer.get(name).map(|raw| (origin, raw)))
+                {
+                    if let Some(v) = env_value(c.kind, raw) {
+                        return status(v, name, Source::Env, Some(origin.clone()));
+                    }
                 }
             }
             if let Some((raw, path)) = config_lookup(repo_root, c) {
                 if let Some(v) = config_value(c.kind, &raw) {
-                    return status(v, Source::Config, Some(display_path(repo_root, &path)));
+                    return status(
+                        v,
+                        c.env[0],
+                        Source::Config,
+                        Some(display_path(repo_root, &path)),
+                    );
                 }
             }
-            status(default_of(c.kind), Source::Default, None)
+            status(default_of(c.kind), c.env[0], Source::Default, None)
         })
         .collect()
 }
@@ -582,7 +603,8 @@ fn rc_guard_vars(text: &str) -> Vec<String> {
         let l = l.strip_prefix("export ").unwrap_or(l).trim_start();
         if let Some((name, _)) = l.split_once('=') {
             let n = name.trim();
-            let ours = CATEGORIES.iter().any(|c| c.env == n) || n == "LOOM_GUARD_SCRATCH_ROOT";
+            let ours =
+                CATEGORIES.iter().any(|c| c.env.contains(&n)) || n == "LOOM_GUARD_SCRATCH_ROOT";
             if ours && !out.iter().any(|o| o == n) {
                 out.push(n.to_string());
             }
@@ -1006,6 +1028,37 @@ mod tests {
     }
 
     #[test]
+    fn tmpfs_status_uses_the_same_env_alias_precedence_as_the_hook() {
+        let (repo, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        put(
+            home.path(),
+            ".claude/settings.json",
+            r#"{"env":{"REPO_GUARD_TMPFS_SCRATCH":"0"}}"#,
+        );
+        put(
+            repo.path(),
+            ".claude/settings.local.json",
+            r#"{"env":{"LOOM_GUARD_TMPFS_SCRATCH":"1"}}"#,
+        );
+        let r = collect(&inputs(repo.path(), home.path()));
+        let tmpfs = find(&r, "tmpfsScratch");
+        assert_eq!((tmpfs.value.as_str(), tmpfs.source), ("false", Source::Env));
+        assert_eq!(tmpfs.env_var, "REPO_GUARD_TMPFS_SCRATCH");
+        assert_eq!(tmpfs.origin.as_deref(), Some("~/.claude/settings.json"));
+
+        put(
+            repo.path(),
+            ".claude/settings.local.json",
+            r#"{"env":{"LOOM_GUARD_TMPFS_SCRATCH":"1","REPO_GUARD_TMPFS_SCRATCH":"ignored"}}"#,
+        );
+        let r = collect(&inputs(repo.path(), home.path()));
+        let tmpfs = find(&r, "tmpfsScratch");
+        assert_eq!((tmpfs.value.as_str(), tmpfs.source), ("true", Source::Env));
+        assert_eq!(tmpfs.env_var, "LOOM_GUARD_TMPFS_SCRATCH");
+        assert_eq!(tmpfs.origin.as_deref(), Some("repo .claude/settings.local.json"));
+    }
+
+    #[test]
     fn invalid_env_value_falls_through() {
         let (repo, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         put(repo.path(), ".loom/config.json", r#"{"guards":{"cloudCli":false}}"#);
@@ -1246,6 +1299,7 @@ mod tests {
         assert_eq!(category_for_tag("cloud-cli:aws"), Some("cloudCli"));
         assert_eq!(category_for_tag("force-op:detached"), Some("forceScope"));
         assert_eq!(category_for_tag("stash-scope:main-checkout"), Some("stashScope"));
+        assert_eq!(category_for_tag("tmpfs-scratch-dir:CARGO_TARGET_DIR"), Some("tmpfsScratch"));
         assert_eq!(category_for_tag("rm-protected-path"), None);
         assert_eq!(category_for_tag("catastrophic:x"), None);
     }

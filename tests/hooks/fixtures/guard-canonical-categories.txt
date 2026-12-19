@@ -1,0 +1,80 @@
+# guard-canonical-categories.txt — the canonical guard's decision categories
+# (issue #17469).
+#
+# Read by tests/hooks/test-guard-vendored-superset.sh, which fails when
+# defaults/hooks/guard-destructive-generic.sh (the VENDORED guard Loom's
+# dispatcher falls back to) does not carry a category the canonical Repo
+# Skills guard has.
+#
+# WHY THIS MATTERS: Repo Skills' installer unwires its own guard wherever
+# Loom's dispatcher is wired, so in a dual-install repo the vendored copy is
+# the ONLY generic guard that runs. A category present upstream and absent
+# here is dropped there silently — the way `tmpfs-scratch-dir` was between
+# Repo Skills repo#454 and Loom #17469.
+#
+# PINNED UPSTREAM REVISION (the categories below were read from it):
+#   2AMLogic/repo@384f56c7f3a07359c9da2d0d9a51e7251c11ef35 (tag v0.29.20)
+#   hooks/repo/guard-destructive.sh, 21,111 lines
+#
+# TO RE-PIN at a re-vendor or a Repo Skills bump, run the check against the
+# new canonical guard:
+#   LOOM_GUARD_SUPERSET_CANONICAL=<path/to/canonical/guard-destructive.sh> \
+#     tests/hooks/test-guard-vendored-superset.sh
+# It re-derives the category list from that file and fails on any tag this
+# snapshot does not classify (a NEW upstream category: forward-port it, or
+# record it below as a known gap with its tracking issue) and on any category
+# the vendored guard lacks. Then update the pinned revision above.
+#
+# ROW FORMAT (one category per row; `#` starts a comment):
+#
+#   <category> [= <vendored category>] [KNOWN-GAP #<issue>]
+#
+# The category is the exact name before the first colon in the rule tag,
+# or the entire tag if there is no colon. Hyphenated names get their own rows.
+# Sub-case tags therefore share one row: `force-op:protected`,
+# `force-op:undecodable` and `force-op:unresolved-target` are all `force-op`.
+#
+# `= <vendored category>` records that the vendored guard implements the same
+# protection under a different name (its own tags classify the same way).
+#
+# `KNOWN-GAP #<issue>` records that the vendored guard LACKS the category and
+# an open issue tracks the forward-port. The check still reports it on every
+# run and FAILS once the vendored guard carries the category (the row is then
+# stale and must be deleted), so an exception can neither hide nor linger.
+# Never add a row here to silence a drift you have not filed.
+#
+# The second list holds tags whose rule tag is a VARIABLE at the call site,
+# so no static prefix can be read from it; they are listed by variable name.
+
+# --- Canonical categories (sorted) ------------------------------------------
+ask
+cargo-clean-scope-outside-repo
+catastrophic
+catastrophic-dequoted = KNOWN-GAP #17472
+cloud-cli
+# The vendored lifecycle scan's fail-closed result uses a shared tag.
+cloud-delete-incomplete-scan = masker-failed
+force-op
+git-read-tree
+lifecycle-or-cloud-delete = lifecycle
+primary-checkout-mutation
+reversible-gh
+rm-protected-path
+rm-scope-outside-repo
+rm-scope-unresolved-var
+sql-ddl
+sql-delete-no-where
+stash-scope
+tmpfs-scratch-dir
+worktree-write-confinement
+# Both guards refuse writes whose destinations cannot be established.
+worktree-write-confinement-ambiguous-comment = worktree-write-confinement-unknown-cwd
+worktree-write-confinement-opaque-heredoc
+worktree-write-confinement-peer
+worktree-write-confinement-unknown-cwd
+worktree-write-confinement-unresolved-var
+
+# --- Opaque tags (variable at the call site) --------------------------------
+# <variable> = <vendored category>
+$gh_body_rule = gh-comment-body-literal-at
+$_PENDING_IAM_DELETE_TAG = lifecycle

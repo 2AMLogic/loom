@@ -50,13 +50,20 @@ set -euo pipefail
 # a traced session exports them, and every deny/ask a suite provokes would
 # then journal a guard.verdict span into the REAL execution's trace. The
 # verdict-telemetry suite sets them per invocation instead.
+# LOOM_GUARD_TMPFS_SCRATCH / REPO_GUARD_TMPFS_SCRATCH and the two
+# *_GUARD_MOUNTS_FILE names (#17469): the tmpfs-scratch guard classifies
+# against the mount table those name and is switched off by the toggle names,
+# so an ambient value would silently change what every suite that runs
+# `cargo`/`TMPDIR=…` is testing. The tmpfs suite injects them per invocation.
 unset LOOM_FORCE_SCOPE LOOM_DEFAULT_BRANCH LOOM_GUARD_SQL LOOM_GUARD_CLOUD \
       LOOM_GUARD_REVERSIBLE_GH LOOM_RM_SCOPE LOOM_GUARD_READONLY_FASTPATH \
       LOOM_GUARD_WORKTREE_ISOLATION LOOM_WORKTREE_PATH LOOM_WORKTREE_ROOT \
       LOOM_WORKSPACE \
       LOOM_GUARD_DECISION_LOG LOOM_GUARD_DECISION_LOG_FILE LOOM_GUARD_STASH_SCOPE \
-      LOOM_ROLE LOOM_GUARD_CARGO_CLEAN CARGO_TARGET_DIR LOOM_GUARD_SCRATCH_ROOT \
-      LOOM_SWEEP_ID LOOM_TRACE_CONTEXT_FILE LOOM_TRACEPARENT LOOM_DAEMON_SELF_BIN
+      LOOM_ROLE LOOM_GUARD_CARGO_CLEAN CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR LOOM_GUARD_SCRATCH_ROOT \
+      LOOM_SWEEP_ID LOOM_TRACE_CONTEXT_FILE LOOM_TRACEPARENT LOOM_DAEMON_SELF_BIN \
+      LOOM_GUARD_TMPFS_SCRATCH REPO_GUARD_TMPFS_SCRATCH \
+      LOOM_GUARD_MOUNTS_FILE REPO_GUARD_MOUNTS_FILE
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
@@ -86,8 +93,9 @@ GUARD="${LOOM_GUARD_OVERRIDE:-$REPO_ROOT/defaults/hooks/guard-destructive-generi
 # pass "$REPO_ROOT" explicitly; suites that need a specific config build a
 # temp repo via make_sql_repo. Canonicalised with pwd -P because the guard
 # compares git's resolved toplevel (/private/var/... on macOS) against cwd.
-TEST_REPO=$(mktemp -d 2>/dev/null || mktemp -d -t loom-guard-test)
-TEST_REPO=$(cd "$TEST_REPO" && pwd -P)
+TEST_REPO=$(mktemp -d 2>/dev/null || mktemp -d -t loom-guard-test) || exit 1
+[[ -n "$TEST_REPO" && -d "$TEST_REPO" && -O "$TEST_REPO" && ! -L "$TEST_REPO" ]] || exit 1
+TEST_REPO=$(cd "$TEST_REPO" && pwd -P) || exit 1
 git -C "$TEST_REPO" init -q >/dev/null 2>&1
 git -C "$TEST_REPO" checkout -q -b main >/dev/null 2>&1 || true
 git -C "$TEST_REPO" -c user.email=guard-test@loom -c user.name=guard-test \
@@ -644,31 +652,33 @@ make_cargo_repo() {
     local cargo_toml="$1"        # empty -> no .cargo/config.toml at all
     local loom_config_json="$2"  # empty -> no .loom/config.json at all
     local dir
-    dir=$(mktemp -d 2>/dev/null)
-    git -C "$dir" init -q >/dev/null 2>&1
+    dir=$(mktemp -d "$TEST_REPO/cargo.XXXXXX") || return 1
+    [[ "$dir" == "$TEST_REPO"/cargo.* && -d "$dir" && -O "$dir" && ! -L "$dir" ]] || return 1
+    git -C "$dir" init -q >/dev/null 2>&1 || return 1
     if [[ -n "$cargo_toml" ]]; then
-        mkdir -p "$dir/.cargo"
-        printf '%s' "$cargo_toml" > "$dir/.cargo/config.toml"
+        mkdir -p "$dir/.cargo" || return 1
+        printf '%s' "$cargo_toml" > "$dir/.cargo/config.toml" || return 1
     fi
     if [[ -n "$loom_config_json" ]]; then
-        mkdir -p "$dir/.loom"
-        printf '%s' "$loom_config_json" > "$dir/.loom/config.json"
+        mkdir -p "$dir/.loom" || return 1
+        printf '%s' "$loom_config_json" > "$dir/.loom/config.json" || return 1
     fi
-    echo "$dir"
+    printf '%s\n' "$dir"
 }
 
 make_cargo_symlinked_repo() {
     local cargo_toml="$1"
     local base
-    base=$(mktemp -d 2>/dev/null)
-    mkdir -p "$base/real/repo"
-    git -C "$base/real/repo" init -q >/dev/null 2>&1
+    base=$(mktemp -d "$TEST_REPO/cargo-link.XXXXXX") || return 1
+    [[ "$base" == "$TEST_REPO"/cargo-link.* && -d "$base" && -O "$base" && ! -L "$base" ]] || return 1
+    mkdir -p "$base/real/repo" || return 1
+    git -C "$base/real/repo" init -q >/dev/null 2>&1 || return 1
     if [[ -n "$cargo_toml" ]]; then
-        mkdir -p "$base/real/repo/.cargo"
-        printf '%s' "$cargo_toml" > "$base/real/repo/.cargo/config.toml"
+        mkdir -p "$base/real/repo/.cargo" || return 1
+        printf '%s' "$cargo_toml" > "$base/real/repo/.cargo/config.toml" || return 1
     fi
-    ln -s "$base/real" "$base/link"
-    echo "$base/link/repo"
+    ln -s "$base/real" "$base/link" || return 1
+    printf '%s\n' "$base/link/repo"
 }
 
 # ---------------------------------------------------------------------------

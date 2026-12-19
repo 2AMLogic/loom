@@ -235,7 +235,8 @@ below.
   (`guards.forceScope`), worktree/Bash write confinement
   (`guards.worktreeIsolation`), the stash-stack ask (`guards.stashScope`), the
   unowned cargo target dir deny (`guards.cargoTargetDir`, #11582), the shared
-  cargo target dir deny (`guards.cargoSharedTarget`, #10646, #11625), and the
+  cargo target dir deny (`guards.cargoSharedTarget`, #10646, #11625), the
+  tmpfs build/scratch-dir deny (`guards.tmpfsScratch`, #17469), and the
   remote-fleet-exec ask (`guards.remoteFleetExec`, #11568 — an ask, never a
   deny, so it is above the floor by construction). Each
   is off-able **by design** because each has a legitimate repo class for which it
@@ -758,7 +759,7 @@ denials name no toggle.
 Loom ships with several built-in `PreToolUse` guard hooks, registered independently under the `Bash` or `Edit|Write` matcher as noted below:
 
 - **`guard-destructive.sh`** (`Bash` matcher) — the generic repository-hygiene guard (catastrophic denies like `rm -rf /`, force-push to `main`, `gh repo delete`, fork bombs, curl-pipe-to-shell, cloud/SQL destruction; the segment-parsed lifecycle/cloud-CLI checks; and the `guards.sqlDdl` / `guards.cloudCli` / `guards.reversibleGh` / `guards.rmScope` / `guards.forceScope` toggle machinery documented below). Nothing about this guard is Loom-specific, so as of **#4041 its canonical home is [Repo Skills](https://github.com/rjwalters/repo)** (installed at `.claude/skills/repo/hooks/guard-destructive.sh`, carrying the rjwalters/repo#29 curl-pipe fix). In Loom, `guard-destructive.sh` is now a thin **dispatcher**: when the canonical Repo Skills guard is present **and passes all four of the runtime probes below, which are defined in the dispatcher itself (#17473) so the dispatcher, the installers and `resync-installed.sh` cannot disagree about them** it defers to it (and the installer does not install a second generic guard); otherwise it falls back to a clearly-marked **vendored copy** (`guard-destructive-generic.sh`) that Loom ships so standalone-Loom repos — those without Repo Skills — keep full coverage. Exactly one generic guard ever runs; the behavior and all the toggles below are unchanged either way. The pattern list itself is maintained upstream in Repo Skills, not forked in Loom. **Loom-specific exceptions:** the vendored copy also carries the Bash-tool **write-confinement** category (`>`/`>>` redirection, `tee`, `sed -i`, `cp`/`mv`, issue #4178) — see `guards.worktreeIsolation` below — and an **ungated hard deny on `gh pr comment`/`gh issue comment --body @path`** (issue #4523: this shape never expands the file — it posts the literal string `@path` as the comment body, which lost an entire Judge review on PR #4457). That rule deliberately scans the *raw* command rather than the `strip_literal_text()`-redacted copy the rest of the catastrophic scan uses, because redaction would erase the leading `@` inside a quoted `--body "@path"` value and silently defeat the check for exactly the shape most likely to occur in practice — see the comment above the check in `guard-destructive-generic.sh` for the full trap writeup. Because that rule inspects only the *static* text right after the flag, it was bypassed in the field (PR #4600, issue #4601) by the same `@path` value handed over through a shell variable, so two **additive companion denies** now sit beside it: (1) a **correlated** deny when the same command both assigns a path-shaped `@…` value to a shell variable *and* passes that same variable as `--body`/`-b` (correlation is what keeps a legitimate `--body "$SUMMARY"` allowed — an unconditional deny on any variable reference would be far too broad), and (2) a deny on `gh api … -f`/`--raw-field body=@<path>`, since only `-F`/`--field` gives `@<path>` its read-from-file meaning on `gh api` (this one is deliberately **case-sensitive** and anchors the flag on preceding whitespace, or it would match the correct `-F`/`--field` forms and deny them). Both require genuine path shape (`@/…`, `@~/…`, `@./…`, `@../…`, a text-file extension, or since #9258 the bare stdin token `@-`) so bare `@mention`/`@org/team` prose is never matched. Residual gap by construction: a variable assigned in an *earlier* Bash call cannot be seen from one `PreToolUse` payload — that case is covered by the independent second layer, the "re-fetch the posted comment and confirm it renders your prose, not a path" step in the Judge/Doctor checklists. All of these stay Loom-owned even though the rest of the file mirrors upstream, the same way `resolve_worktree_root()`/`guards.rmScope` already do.
-  - **Dispatcher handoff is gated by FOUR runtime probes, not one (#4894, #5916, #5974).** Deferring to the canonical guard used to require only a **version** probe — does it carry the `repo#29` curl-pipe-fix marker? That alone is not a **capability** probe: it says nothing about whether the canonical guard actually implements the Loom-only write-confinement category above. Once a consumer repo's Repo Skills install picked up `repo#29` *without* write-confinement (Repo Skills 0.7.0), the dispatcher exec'd it anyway and the `guards.worktreeIsolation` Bash-tool category **stopped running with no warning and no override** — `guards.worktreeIsolation` still read as enabled, the process implementing it was simply never started. So as of #4894 the dispatcher requires the `repo#29` marker (version) **and** the `worktree-write-confinement` decision tag (capability — the same stable tag the vendored guard's `deny()` call for that category emits). As of #5916 it additionally requires a third capability probe: the canonical guard must carry BOTH the `--comment|--search` and `--arg|--argjson` regex-alternation substrings that only appear once a guard masks `gh --search`/`jq --arg`/`--argjson` quoted values before the catastrophic/ask scans (the #5797/#5803/#5809 fix) — without it, a canonical guard that passes the first two probes can still false-DENY a command like `gh issue list --search "docker system prune" --jq '.[] | .number'`. As of #5974 it additionally requires a fourth capability probe: the canonical guard must carry the `gh-comment-body-literal-at` decision tag — the same stable tag the vendored guard's `deny()` call for the `--body @path` literal-string hard deny (issue #4523, described above) emits — without it, a canonical guard that passes the first three probes could still silently drop that protection with no warning. That fourth probe gates on `gh-comment-body-literal-at` alone as a proxy for the whole four-decision-tag `--body @path` rule family (it also covers `gh-edit-body-literal-at` and the two `-var` indirection variants, since all four are added/removed together in guard-destructive-generic.sh's history — see the probe's own comment in `defaults/hooks/guard-destructive.sh` for the full reasoning). Any probe failing routes to the vendored fallback, which always carries all four. The third probe is INERT today (never yet passing) because rjwalters/repo has not ported an equivalent masking fix upstream as of this writing, so every real canonical guard defers to the vendored fallback for this reason alone until it does. The probe list lives in `defaults/hooks/guard-destructive.sh` (#17473). The installers and resync load the dispatcher’s probe block from `defaults/scripts/lib/guard-probes.sh`. Resync keeps the vendored guard while the installed and incoming dispatchers differ. Replacing the dispatcher also publishes its compatibility check, including when an older resync copies the hooks before the scripts. See that file for the exact probe logic and the reasoning behind each marker, and `tests/hooks/test-guard-destructive-dispatcher.sh` (cases 6-7 for the #4894 regression, cases 8-9 for the #5916 regression, cases 10-11 for the #5974 regression, plus a matrix over every marker subset) for the regression coverage; `tests/install/test-hooks-preserve.sh` and `defaults/scripts/tests/test-resync-installed.sh` run the same matrix through the installer and through resync.
+  - **Dispatcher handoff is gated by FOUR runtime probes, not one (#4894, #5916, #5974).** Deferring to the canonical guard used to require only a **version** probe — does it carry the `repo#29` curl-pipe-fix marker? That alone is not a **capability** probe: it says nothing about whether the canonical guard actually implements the Loom-only write-confinement category above. Once a consumer repo's Repo Skills install picked up `repo#29` *without* write-confinement (Repo Skills 0.7.0), the dispatcher exec'd it anyway and the `guards.worktreeIsolation` Bash-tool category **stopped running with no warning and no override** — `guards.worktreeIsolation` still read as enabled, the process implementing it was simply never started. So as of #4894 the dispatcher requires the `repo#29` marker (version) **and** the `worktree-write-confinement` decision tag (capability — the same stable tag the vendored guard's `deny()` call for that category emits). As of #5916 it additionally requires a third capability probe: the canonical guard must carry BOTH the `--comment|--search` and `--arg|--argjson` regex-alternation substrings that only appear once a guard masks `gh --search`/`jq --arg`/`--argjson` quoted values before the catastrophic/ask scans (the #5797/#5803/#5809 fix) — without it, a canonical guard that passes the first two probes can still false-DENY a command like `gh issue list --search "docker system prune" --jq '.[] | .number'`. As of #5974 it additionally requires a fourth capability probe: the canonical guard must carry the `gh-comment-body-literal-at` decision tag — the same stable tag the vendored guard's `deny()` call for the `--body @path` literal-string hard deny (issue #4523, described above) emits — without it, a canonical guard that passes the first three probes could still silently drop that protection with no warning. That fourth probe gates on `gh-comment-body-literal-at` alone as a proxy for the whole four-decision-tag `--body @path` rule family (it also covers `gh-edit-body-literal-at` and the two `-var` indirection variants, since all four are added/removed together in guard-destructive-generic.sh's history — see the probe's own comment in `defaults/hooks/guard-destructive.sh` for the full reasoning). Any probe failing routes to the vendored fallback, which always carries all four. The probe list lives in `defaults/hooks/guard-destructive.sh` (#17473). The installers and resync load the dispatcher’s probe block from `defaults/scripts/lib/guard-probes.sh`. Resync keeps the vendored guard while the installed and incoming dispatchers differ. Replacing the dispatcher also publishes its compatibility check, including when an older resync copies the hooks before the scripts. See that file for the exact probe logic and the reasoning behind each marker, and `tests/hooks/test-guard-destructive-dispatcher.sh` (cases 6-7 for the #4894 regression, cases 8-9 for the #5916 regression, cases 10-11 for the #5974 regression, plus a matrix over every marker subset) for the regression coverage; `tests/install/test-hooks-preserve.sh` and `defaults/scripts/tests/test-resync-installed.sh` run the same matrix through the installer and through resync.
 - **`guard-loom-workflow.sh`** (`Bash` matcher) — the thin, Loom-workflow-specific guard (issue #3604): the `gh pr merge` → `merge-pr.sh` redirect, the `pip install -e` worktree block (keyed on `LOOM_WORKTREE_PATH`, issues #2495 + #4079), the `loom-daemon workspace` registry-mutation ask (issue #4326, below), the remote-fleet-exec ask (issue #11568, `guards.remoteFleetExec` below), and the Bash-idiom half of the **installed-file write** denial (issue #7995, `guards.installedFileWrites` below — the Edit/Write half lives in `guard-worktree-paths.sh`), and the unowned cargo target dir deny (issue #11582, `guards.cargoTargetDir` below). **On the `pip install -e` block:** Loom's own tree no longer contains a load-bearing Python package (epic #4081 Phase 4, #4557, retired `loom-tools` — see [ADR-0013](https://github.com/2AMLogic/loom/blob/main/docs/adr/0013-loom-tools-python-retirement.md)), but this guard is deliberately retained and *strengthened*, for two reasons. It protects any **Python repo under Loom orchestration** from the original hazard (parallel builders clobbering the global `.pth`, #2495); and an editable install also drops **frozen console scripts** into `~/.local/bin` that outlive the package and shadow whatever is later installed under the same name — the incident (#4079) in which a stale `pip install -e loom-tools` kept shadowing the Rust `loom-daemon` binary on PATH, and the direct motivation for epic #4081. The deny message points at `.loom/scripts/run-tests.sh` (which sets `PYTHONPATH` for the worktree) as the supported alternative; `loom-daemon-update.sh` warns about survivors that predate the guard. This guard and `guard-worktree-paths.sh` below are specific to the Loom worktree/merge/daemon workflow and stay Loom-owned.
 - **`guard-worktree-paths.sh`** (`Edit|Write` matcher, issue #2441 / #4007) — confines Edit/Write tool calls to a builder's issue worktree, denying writes that resolve into the main checkout. Two mechanisms: the `LOOM_WORKTREE_PATH` env fast path (tmux/manual sessions pinned to one worktree) and, when that env var is absent, a **path-derived fallback** — it walks up from the target path looking for the `.loom-managed` sentinel `worktree.sh` writes at every worktree root, and denies a write that lands in the main checkout while at least one managed worktree exists. The fallback exists because a daemon-dispatched sweep hosts multiple Task-subagent builders in one shared process env, so a single process-wide `LOOM_WORKTREE_PATH` cannot cover that path (#3719). Toggle: `guards.worktreeIsolation` / `LOOM_GUARD_WORKTREE_ISOLATION`, documented alongside the other guard toggles below. **This confines the Edit/Write tool matcher only** — a session denied here could historically fall back to a Bash-tool write (`>`, `tee`, `sed -i`, `cp`/`mv`) targeting the same path with nothing to stop it (the #4178 incident: sweep #4063 used exactly this to edit live guard hooks in the main checkout). `guard-destructive-generic.sh`'s write-confinement category (bullet above) now closes that gap under the identical toggle. **Second, independent category (issue #7995):** this hook also denies an Edit/Write that edits an **installed Loom file in place** in a repo that is not Loom's own source tree — separate toggle (`guards.installedFileWrites` / `LOOM_GUARD_INSTALLED_FILE_WRITES`, below), separate verdict, neither toggle short-circuits the other.
 - **`guard-codex-bridge.sh`** (Codex `pre_tool_use` hook, issue #4495) — **not a Claude Code hook.** It is installed into a selected `$CODEX_HOME/hooks.json` by `defaults/scripts/provision-codex-hooks.sh` and is the adapter that makes the three `PreToolUse` guards above fire for a **Codex** worker. It validates the Codex event, classifies the tool (shell / native patch / read-only / MCP / unknown), normalizes the payload into the Claude-shaped request those guards already accept, dispatches into them **unmodified** (no second policy table), and encodes the outcome on Codex's wire. Two behavioral differences from the Claude path are structural, not choices: Codex 0.146.0 accepts only `permissionDecision:"deny"` (an `allow` is expressed as *no output*, and `ask` is not on the wire at all), so every `ask` becomes a **deny** with the original reason preserved — correct anyway for headless `codex exec`, where nobody can answer; and the bridge fails **closed** (malformed payload, unknown tool, unextractable command/path, or a sub-guard that misbehaves all deny) where the Claude guards fail open. `spawn-codex.sh` refuses to start a **mutable** role (Builder/Doctor) unless the managed hook is installed, pinned, readable and the profile has established Codex hook trust — exit 78 before the CLI runs, and never `--dangerously-bypass-hook-trust`. Full reference: [`guardrail-parity-codex.md`](guardrail-parity-codex.md).
@@ -770,6 +771,15 @@ You can also add project-specific guards to protect read-only directories from a
 ### Which generic guard is authoritative — and why the vendored copy stays (#4403, #4566)
 
 **At runtime the canonical Repo Skills guard wins** when it is present **and passes all four dispatcher probes** (version + write-confinement capability + search/jq-mask capability + `--body @path` literal-string capability, #4894 / #5916 / #5974 — the shared list in `defaults/hooks/guard-destructive.sh`, #17473; see the bullet above): `guard-destructive.sh` is a dispatcher, so the vendored `guard-destructive-generic.sh` is a *fallback*, never a second guard running alongside it. A canonical guard that has the `repo#29` fix but not (yet) the write-confinement, search/jq-mask, and/or `--body @path` categories still routes to the vendored fallback.
+
+**Fallback coverage (#17469).** Repo Skills unwires its own guard when the Loom
+dispatcher is wired. The vendored guard includes the tmpfs build and scratch
+directory rule for any installation using the fallback.
+`tests/hooks/test-guard-vendored-superset.sh` checks the vendored rule inventory
+against the pinned canonical guard. Quick Install uses the shared compatibility
+predicate from #17473. The pinned v0.29.20 guard passes the masking probe and
+fails the comment-body probe. The tmpfs suite exercises the fallback Quick
+Install copies in that layout.
 
 Whether the vendored copy is **installed** is a separate, per-repo choice, and both answers are supported:
 
@@ -917,11 +927,9 @@ that names nothing about the real cause). The cost is "only" recompilation
 (build output is derived state), but it lands on unrelated in-flight work with
 no way to attribute it.
 
-`guard-destructive.sh` **denies** a bare, **unscoped** `cargo clean` only when
-the resolved `build.target-dir` is **outside** the current repo. `cargo clean
--p <pkg>` / `--package <pkg>` (package-scoped) and a repo-local target dir are
-completely unaffected — no resolution is even attempted, so this adds zero
-friction to the common case.
+`guard-destructive.sh` denies an unscoped `cargo clean` when its resolved
+target directory lies outside the current repo. `--help`, `--dry-run`, and
+package-scoped cleans (`-p` / `--package`) skip target lookup.
 
 **Tier: deny since #7795** (an ask from #6684 until then). The refusal is
 **lossless** — nothing is deleted when the guard says no, so the caller simply
@@ -932,35 +940,20 @@ The category toggle below is unchanged and remains the escape hatch for a repo
 whose shared-target-dir clean is intentional; the denial message names it. See
 "Ask-Tier Composition (#7795)" above for the full sizing rationale.
 
-Detection reads cargo's own resolution precedence, not a config-file grep:
+The clean and tmpfs guards use the same per-invocation Cargo target
+resolution. They check `--target-dir`, then `CARGO_TARGET_DIR`, then
+`--config`, then `CARGO_BUILD_TARGET_DIR`, followed by the nearest applicable
+`.cargo/config` or `.cargo/config.toml` and the config under `CARGO_HOME`.
+Cargo selects the legacy `config` when both filenames exist. Relative target
+paths in a file resolve from the parent of its config directory. The resolver
+parses complete documents as TOML, including quoted, dotted, and inline
+table keys. The shipped daemon provides the parser. Shell-only checkouts and
+older daemons can use the standard-library parser in Python 3.11 or later.
 
-1. A same-command `CARGO_TARGET_DIR=<value> cargo clean` assignment, or the
-   guard's own process `CARGO_TARGET_DIR` env var. Either form is always
-   treated as an explicit, deliberate scoping decision and is **never gated**,
-   however it resolves — it is the exact fix the denial message itself
-   recommends, so treating it as unsafe would defeat its own purpose.
-2. `cargo config get build.target-dir` (best-effort; this cargo subcommand is
-   unstable on some toolchains, so a failure here is expected and silent).
-3. A manual walk-up from the command's cwd to the filesystem root looking for
-   `.cargo/config.toml` / `.cargo/config`, mirroring cargo's own ancestor
-   search — the closest ancestor that sets `build.target-dir` wins.
-4. `$CARGO_HOME/config.toml` (default `~/.cargo/config.toml`) as the final,
-   lowest-precedence fallback — the actual file the #6684 incident hit.
-5. Cargo's own default, `<repo>/target` — always in-repo, never asks.
-
-Only a target-dir resolved from steps 2-4 above (a **config**-derived value)
-is ever compared against the repo root; steps 1 and 5 are never gated.
-
-That comparison resolves symlinks on **both** sides before deciding. The repo
-root comes from `git rev-parse --show-toplevel`, which always reports the
-symlink-resolved spelling, while a config-derived target-dir is built from the
-command's own cwd with symlinks intact — so a repo reached through a symlinked
-ancestor produced two different-looking strings for one directory and a
-genuinely repo-local target-dir read as "outside the repo". That is the
-**default** state of any `$TMPDIR`/`mktemp -d` repo on macOS, where `/var` is a
-symlink to `/private/var`. Both spellings must agree that the target-dir is
-outside the repo before the guard fires; the denial message still names the
-path as you configured it, not its resolved form.
+An effective `CARGO_TARGET_DIR` retains its explicit opt-in for intentional
+cleanups. Cargo's implicit workspace target needs no scope check. The guard
+resolves symlinks on both the target and the repo root before comparing them
+and reports the configured target path in the denial.
 
 The cargo-clean-scope guard is **on by default**. It is resolved in this order
 (highest precedence first):
@@ -1006,6 +999,87 @@ CARGO_TARGET_DIR=/tmp/scratch-target cargo clean
 # Disable for a whole repo whose shared target-dir is intentional:
 #   .loom/config.json  ->  { "guards": { "cargoCleanScope": false } }
 ```
+
+### tmpfs Build/Scratch Dir Guard (`guards.tmpfsScratch` / `LOOM_GUARD_TMPFS_SCRATCH` / `REPO_GUARD_TMPFS_SCRATCH`)
+
+`guard-destructive-generic.sh` (issue #17469, tags `tmpfs-scratch-dir:<name>`)
+**denies** an assignment that parks build or scratch output on a RAM-backed
+mount. `/dev/shm` and a systemd-style tmpfs `/tmp` are memory: a 6.2 GB target
+dir written there was 6.2 GB of the host's RAM held for days after the build
+exited, and it drove a worker into an OOM-kill storm (loom#8512). The daemon's
+`autonomous.tmpfsScratchGc` reclaim pass is a backstop, not a licence — it only
+knows a few name patterns and runs hours late; this guard refuses the
+assignment up front.
+
+The category is forward-ported from Repo Skills (repo#454 and repo#462) so the
+vendored fallback carries it — see "Which generic guard is authoritative"
+above for why the fallback is the guard that actually runs in a dual-install
+repo.
+
+What is classified — by the resolved path's **mount fs type** (`tmpfs` or
+`ramfs`), read from `/proc/mounts`, never by path name:
+
+- a same-command (or `env`/`export`/`sudo`-prefixed) assignment to
+  `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` or `TMPDIR`;
+- `--target-dir <path>` / `--target-dir=<path>` in a `cargo`/`cross` segment;
+- a literal `build.target-dir = <path>` or `[build]` table written into
+  `.cargo/config` or `.cargo/config.toml`, including `target-dir` lines in
+  append fragments and the replacement text of sed substitutions;
+- the effective target dir of a Cargo build, including `--config`, the two
+  target environment variables, and a pre-existing `build.target-dir` in
+  the Cargo config for the repo, an ancestor, or `$CARGO_HOME`.
+
+Cargo checks `--target-dir` first, followed by `CARGO_TARGET_DIR`, `--config`,
+`CARGO_BUILD_TARGET_DIR`, and the nearest config file that sets the target.
+The config reader accepts padded build table headers, CRLF line endings and
+a UTF-8 byte-order mark. It resolves Cargo config includes in declaration
+order, then overlays the containing file, anchoring a relative target at
+the parent of the supplying config's directory.
+When a literal `printf` replaces a config immediately before `&& cargo …`,
+the build resolves its complete replacement document, including any includes.
+Cleanup stays governed by the Cargo clean scope policy. Inspection commands
+such as `cargo --color always metadata` skip the target check. The guard
+reads Cargo's options regardless of where shell redirections occur.
+
+Each invocation uses its effective `CARGO_HOME` and the working directory
+reached by preceding literal `cd` commands. A parenthesized subshell starts
+with its parent's directory and environment and can change both for its own
+commands. The guard preserves the shell's logical path between directory
+changes and follows symlinks when the shell's physical option or `cd -P`
+selects physical mode. Mount lookup uses physical paths, including for
+targets whose final directories do not exist yet.
+
+Silent by design: an on-disk path; prose that merely mentions the hazard (a
+`--body` value, an `echo` argument, a non-cargo command word); an assignment
+holding an unexpanded `$VAR`; a cwd that is itself on the same RAM mount
+(nothing is being moved into RAM that was not already there); and a host with
+no readable `/proc/mounts` (macOS, a sandbox) — unmeasurable is no opinion,
+never a deny.
+
+```bash
+# DENIED — the incident shape:
+CARGO_TARGET_DIR=/dev/shm/loom-build cargo build --release
+TMPDIR=/dev/shm/scratch make -j8
+cargo build --target-dir /tmp/t            # a tmpfs /tmp counts too
+echo 'target-dir = "/dev/shm/t"' >> .cargo/config.toml
+cargo build                                 # with a tmpfs CARGO_TARGET_DIR exported
+
+# Allowed — on disk:
+cargo build --target-dir target
+TMPDIR=/var/tmp/scratch make -j8
+
+# Opt out for a host that deliberately builds in RAM:
+#   .loom/config.json  ->  { "guards": { "tmpfsScratch": false } }
+# or export, in the agent's OWN environment before the session (the hook is a
+# separate process, so an inline prefix does not reach it):
+#   REPO_GUARD_TMPFS_SCRATCH=0   (or the Loom spelling LOOM_GUARD_TMPFS_SCRATCH=0)
+```
+
+Resolution order (highest first): `REPO_GUARD_TMPFS_SCRATCH`, then
+`LOOM_GUARD_TMPFS_SCRATCH` (`0`/`false`/`no` off, `1`/`true`/`yes` on), then
+`guards.tmpfsScratch` (default `true`). `REPO_GUARD_MOUNTS_FILE` /
+`LOOM_GUARD_MOUNTS_FILE` name the mount table the guard classifies against and
+exist so the hook tests can drive a fixture; leave them unset.
 
 ### Cargo Target Dir Guard (`guards.cargoTargetDir` / `LOOM_GUARD_CARGO_TARGET_DIR`)
 
