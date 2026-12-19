@@ -82,13 +82,17 @@ pub const REASON_SANDBOX_UNAVAILABLE: &str =
 /// dispatches in five days on a runtime whose session ran an older daemon
 /// than its prompt required; each was reaped as `exited`, the word a pass
 /// that ran earns.
-pub const REASON_PROBE_FAILED: &str = "probe_failed";
+pub const REASON_PROBE_FAILED: &str = crate::step_dispatch::outcome_ledger::PROBE_FAILED;
 
-/// Whether a reap `reason` says the run ended on a fault that is not the
-/// PR's: the seat refused it (`seat_busy`), its launch was rejected, the
-/// provider was exhausted or rate-limited, its sandbox refused every tool
-/// call, or its Judge failed a gate before claiming. Such a pass reviewed
-/// nothing the PR is answerable for, so a Judge's reap writes no no-verdict
+/// The daemon could not start the process after pre-claiming its lease.
+pub const REASON_SPAWN_FAILED: &str = "spawn_failed";
+
+/// The Judge's fresh admission probe found that no review was eligible.
+pub const REASON_ALREADY_JUDGED: &str = "already_judged";
+
+/// Whether a reap `reason` says the run was stopped by its launch, provider,
+/// sandbox or admission gate. Such a pass reviewed nothing the PR is
+/// answerable for, so a Judge's reap writes no no-verdict
 /// record for it (#14951, #16163, #16599, #17488); the backstop bounds
 /// re-runs of a Judge that *ran* and ended without a verdict (`exited`,
 /// `timeout`), not a runtime fault that is unrelated to the PR.
@@ -101,6 +105,8 @@ pub fn reason_never_reviewed(reason: &str) -> bool {
             | REASON_RATE_LIMITED
             | REASON_SANDBOX_UNAVAILABLE
             | REASON_PROBE_FAILED
+            | REASON_SPAWN_FAILED
+            | REASON_ALREADY_JUDGED
             | crate::session_exec::refusal::SEAT_BUSY_REASON
     )
 }

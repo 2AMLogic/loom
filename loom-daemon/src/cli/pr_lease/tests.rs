@@ -728,6 +728,11 @@ case " $* " in
     fi
     if [ "$n" -ge 1 ] && [ -f "$D/late" ]; then cat "$D/late" >> "$D/rows"; rm "$D/late"; fi
     cat "$D/rows" ;;
+  *"/issues/"*)
+    case " $* " in
+      *" --jq .comments ") [ -f "$D/issuecomments" ] || exit 1; cat "$D/issuecomments" ;;
+      *) exit 1 ;;
+    esac ;;
   *) exit 1 ;;
 esac
 "#
@@ -1680,7 +1685,11 @@ fn a_timed_out_judge_is_reaped_into_a_record_that_holds_the_pr_on_every_host() {
     for host in ["host-b", "host-c"] {
         assert_eq!(ctx(dir.path(), on(host, "run-2")).claim(), backstop::EXIT_BACKSTOP);
     }
-    assert_eq!(posted(dir.path()), vec![dead.lease_marker()], "no peer wrote a lease");
+    assert_eq!(
+        posted(dir.path()),
+        vec![dead.lease_marker_at(Some(HEAD))],
+        "no peer wrote a lease"
+    );
     // A Doctor's claim is untouched by the Judge backstop.
     let doctor = Identity {
         role: Role::Doctor,

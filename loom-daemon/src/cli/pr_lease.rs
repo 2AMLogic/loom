@@ -304,9 +304,8 @@ impl Identity {
         self.lease_marker_at(None)
     }
 
-    /// The lease marker, for a Doctor carrying the head its claim found
-    /// ([`lease_head`], #15967): the token is a fifth one after `step=`, so
-    /// [`parse_record`] and an older binary never read it.
+    /// The lease marker, carrying the head a Doctor or Judge claim found
+    /// ([`lease_head`], #15967, #17488). Identity parsing ignores this token.
     pub(crate) fn lease_marker_at(&self, head: Option<&str>) -> String {
         let head = head.map(|h| format!(" head={h}")).unwrap_or_default();
         format!("{LEASE_PREFIX}{}{head} -->", self.fields())
@@ -388,10 +387,10 @@ fn own_record(row: Option<&RoleLeaseRow>) -> Option<Identity> {
     }
 }
 
-/// The head a live Doctor lease recorded at its claim (`head=<sha>` on the
-/// marker's first line, #15967); `None` for any other role, an older marker
-/// without the token, or a non-hex value. Only a live lease marker carries
-/// it; the released record keeps its own `head=` as the no-change record.
+/// The head a live lease recorded at its claim (`head=<sha>` on the marker's
+/// first line, #15967, #17488); `None` for a marker without the token or a
+/// non-hex value. The released record keeps its own `head=` as the
+/// no-change record.
 pub(crate) fn lease_head(body: &str) -> Option<String> {
     let rest = body
         .lines()
@@ -1116,9 +1115,9 @@ impl Gh {
 
 /// The lease comment body. `renewed` adds the line that makes each renewal
 /// PATCH change the body (a forge may not advance `updated_at` otherwise).
-/// `head` is a Doctor's claim-time head ([`lease_head`], #15967): the renewer
-/// keeps it on every renewal, so the release can tell a pass that pushed
-/// from one that did not.
+/// `head` is the claim-time head ([`lease_head`], #15967, #17488): the
+/// renewer keeps it on every renewal, so the release can tell whether the
+/// PR moved during the pass.
 pub(crate) fn lease_body(
     me: &Identity,
     pr: u64,
@@ -1562,18 +1561,28 @@ impl Ctx {
             }
             ClaimState::Free => {}
         }
-        if let Some(code) = rows.as_deref().and_then(|r| self.backstop_refusal(r)) {
+        // The Judge's backstop check and lease use the same head snapshot.
+        // The daemon pre-claims before launching the session; re-attach and
+        // renewal preserve this head even if the PR moves (#17488).
+        let judge_state = (self.me.role == Role::Judge)
+            .then(|| self.gh.pr_head(self.pr()))
+            .flatten();
+        if let Some(code) = rows
+            .as_deref()
+            .and_then(|r| self.backstop_refusal(r, judge_state.clone()))
+        {
             return code;
         }
         if let Some(code) = rows.as_deref().and_then(|r| self.activity_refusal(r)) {
             return code;
         }
-        // #15967: a Doctor's lease records the head it found, so its release
-        // can tell a pass that pushed from one that did not.
-        let head = (self.me.role == Role::Doctor)
-            .then(|| self.gh.pr_head(self.pr()))
-            .flatten()
-            .and_then(|(open, head, _)| open.then_some(head));
+        // #15967: a Doctor's claim similarly records the head it found.
+        let state = match self.me.role {
+            Role::Judge => judge_state,
+            Role::Doctor => self.gh.pr_head(self.pr()),
+            _ => None,
+        };
+        let head = state.and_then(|(open, head, _)| open.then_some(head));
         let body = lease_body(&self.me, self.pr(), None, head.as_deref());
         // Before the post, so the renewer's guard never overestimates the
         // lease's remaining life.
@@ -1777,8 +1786,8 @@ impl Ctx {
         Ordering::Won
     }
 
-    /// `head` is a Doctor lease's claim-time head, handed to the renewer so
-    /// every renewal keeps it on the marker (#15967).
+    /// `head` is the lease's claim-time head, handed to the renewer so every
+    /// renewal keeps it on the marker (#15967, #17488).
     ///
     /// `row` is the identity the re-attached row already records (#16709):
     /// the renewer keeps its `step=` and `runtime=`, so a session's re-claim
@@ -1937,8 +1946,8 @@ impl Ctx {
                 }
                 _ => continue,
             };
-            // A Doctor's lease carries the head it found (#15967): a pass
-            // that pushed left it and records nothing.
+            // A Doctor or Judge lease carries the head it found. A pass on
+            // an earlier head cannot be charged to its successor.
             let claimed_head = lease_head(&row.body);
             // #17488: a Judge on a held approval is the protected second
             // review; what the pass still owed is asked of the PR's trusted

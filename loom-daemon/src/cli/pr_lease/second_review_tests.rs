@@ -73,28 +73,24 @@ fn earlier_miss(id: u64, extra: &str) -> String {
     )
 }
 
-/// A held approval at `HEAD`, claimed by the second-runtime Judge `who`, with
-/// `rows` beside its live lease and the PR reporting `comments` comments.
-fn held_pr(dir: &Path, who: &Identity, rows: String, comments: usize) {
+/// A held approval at `head` with the reported thread size.
+fn held_state(dir: &Path, head: &str, comments: usize) {
     fs::write(
         dir.join("pull"),
         format!(
-            r#"{{"state":"open","head":"{HEAD}","labels":["loom:blocked","loom:pr","loom:reviewing"]}}"#
+            r#"{{"state":"open","head":"{head}","labels":["loom:blocked","loom:pr","loom:reviewing"]}}"#
         ),
     )
     .unwrap();
     fs::write(dir.join("pullcomments"), comments.to_string()).unwrap();
     fs::write(dir.join("checks"), GREEN).unwrap();
-    let own = serde_json::json!({
-        "id": 4,
-        "updated_at": stamp(Utc::now()),
-        "body": format!(
-            "<!-- loom:pr-lease role=judge host={} sweep={} step=judge runtime=codex -->\nPR #77's lease.",
-            who.host, who.sweep
-        ),
-    })
-    .to_string();
-    let own = format!("{},{AUTHOR}}}\n", own.trim_end_matches('}'));
+}
+
+/// A held approval at `HEAD`, claimed by the second-runtime Judge `who`, with
+/// `rows` beside its live lease and the PR reporting `comments` comments.
+fn held_pr(dir: &Path, who: &Identity, rows: String, comments: usize) {
+    held_state(dir, HEAD, comments);
+    let own = comment(4, &who.lease_marker_at(Some(HEAD)));
     fs::write(dir.join("rows"), rows + &own).unwrap();
 }
 
@@ -118,7 +114,11 @@ const THREAD: usize = 3;
 
 /// Whether a later Judge on another host is held by the backstop.
 fn next_judge_held(dir: &Path) -> bool {
-    ctx(dir, on("host-c", "run-3")).claim() == backstop::EXIT_BACKSTOP
+    match ctx(dir, on("host-c", "run-3")).claim() {
+        EXIT_HELD => false,
+        backstop::EXIT_BACKSTOP => true,
+        code => panic!("unexpected next Judge claim exit {code}"),
+    }
 }
 
 const HEAD_SHA: &str = "3333333333333333333333333333333333333333";
@@ -162,27 +162,31 @@ fn a_reaped_second_review_records_the_reason_with_the_miss() {
     assert!(next_judge_held(dir.path()));
 }
 
-/// The reproduced stall (#17488): the session's eligibility probe failed
-/// before the claim — an older `loom-daemon` in its container — so the step
-/// exited 0 with `failed` / `probe_failed` and the daemon reaped its lease.
-/// The reap says so on the PR and counts nothing: no hold is armed.
+/// A pre-claimed Judge whose launch failed or whose admission probe stopped
+/// it reviewed nothing. The released lease preserves the actual reason, and
+/// the next eligible Judge can claim immediately.
 #[test]
 fn a_second_review_the_session_never_reached_leaves_its_reason_and_no_hold() {
-    let dir = TempDir::new().unwrap();
-    fake_gh(dir.path());
-    held_pr(dir.path(), &second_judge(), owed_thread(), THREAD + 1);
-    assert_eq!(
-        ctx(dir.path(), second_judge()).reap(crate::pr_lease_reap::REASON_PROBE_FAILED),
-        EXIT_HELD
-    );
+    use crate::pr_lease_reap::{REASON_ALREADY_JUDGED, REASON_PROBE_FAILED, REASON_SPAWN_FAILED};
 
-    let patch = patched(dir.path());
-    assert!(
-        patch.contains(&format!("sweep={SECOND} step=judge runtime=codex reaped=probefailed -->")),
-        "{patch}"
-    );
-    assert!(!patch.contains("verdict=none"), "{patch}");
-    assert!(!next_judge_held(dir.path()), "a pass that never ran arms nothing");
+    for (reason, token) in [
+        (REASON_PROBE_FAILED, "probefailed"),
+        (REASON_SPAWN_FAILED, "spawnfailed"),
+        (REASON_ALREADY_JUDGED, "alreadyjudged"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        fake_gh(dir.path());
+        held_pr(dir.path(), &second_judge(), owed_thread(), THREAD + 1);
+        assert_eq!(ctx(dir.path(), second_judge()).reap(reason), EXIT_HELD);
+
+        let patch = patched(dir.path());
+        assert!(
+            patch.contains(&format!("sweep={SECOND} step=judge runtime=codex reaped={token} -->")),
+            "{patch}"
+        );
+        assert!(!patch.contains("verdict=none"), "{patch}");
+        assert!(!next_judge_held(dir.path()), "{reason}: a pass that never ran arms nothing");
+    }
 }
 
 /// The first runtime's approval alone never settles the pass, and neither
@@ -225,6 +229,110 @@ fn an_incomplete_thread_records_no_miss() {
     assert_eq!(ctx(dir.path(), second_judge()).release(None, None, None), EXIT_HELD);
     assert!(!patched(dir.path()).contains("verdict=none"), "{}", patched(dir.path()));
     assert!(!next_judge_held(dir.path()));
+}
+
+/// The pull count is unavailable. The issue count must confirm completeness
+/// before a missing approval is treated as a miss; the fallback can also
+/// prove a complete thread when the pull object omitted its count.
+#[test]
+fn a_second_review_uses_the_issue_count_when_the_pull_count_is_unreadable() {
+    for (issue_count, recorded) in [
+        (None, false),
+        (Some("null"), false),
+        (Some("5"), false),
+        (Some("4"), true),
+    ] {
+        let dir = TempDir::new().unwrap();
+        fake_gh(dir.path());
+        held_pr(dir.path(), &second_judge(), owed_thread(), THREAD + 1);
+        fs::remove_file(dir.path().join("pullcomments")).unwrap();
+        if let Some(count) = issue_count {
+            fs::write(dir.path().join("issuecomments"), count).unwrap();
+        }
+        assert_eq!(ctx(dir.path(), second_judge()).release(None, None, None), EXIT_HELD);
+        assert_eq!(patched(dir.path()).contains("verdict=none"), recorded, "{issue_count:?}");
+        assert_eq!(next_judge_held(dir.path()), recorded, "{issue_count:?}");
+    }
+}
+
+/// A real pre-claim binds its lease to the reviewed head. Re-attaching on a
+/// later head preserves the original pin; neither release nor reap can charge
+/// head B when a fresh protected hold now waits there.
+#[test]
+fn a_late_second_review_cannot_charge_a_newly_held_head() {
+    for reaped in [false, true] {
+        let dir = TempDir::new().unwrap();
+        fake_gh(dir.path());
+        held_state(dir.path(), HEAD, THREAD);
+        fs::write(dir.path().join("rows"), owed_thread()).unwrap();
+        let judge = second_judge();
+        let claimant = ctx(dir.path(), judge.clone());
+        assert_eq!(claimant.claim(), EXIT_HELD);
+        assert_eq!(posted(dir.path()), vec![judge.lease_marker_at(Some(HEAD))]);
+
+        let rows = fs::read_to_string(dir.path().join("rows")).unwrap();
+        let new_first = "step-judge-7-300";
+        let new_thread = first_dispatch(501).replace(FIRST, new_first)
+            + &approval(502, OTHER_HEAD, "claude", new_first)
+            + &waiting_hold(503, OTHER_HEAD);
+        fs::write(dir.path().join("rows"), rows + &new_thread).unwrap();
+        fs::write(dir.path().join("next"), "504").unwrap();
+        held_state(dir.path(), OTHER_HEAD, THREAD * 2 + 1);
+        assert_eq!(claimant.claim(), EXIT_HELD, "re-attach to the original lease");
+        let rows = claimant.gh.read_rows(77, &claimant.policy).unwrap();
+        let live = rows.iter().find(|row| row.id == 500).unwrap();
+        assert_eq!(lease_head(&live.body).as_deref(), Some(HEAD));
+        assert_eq!(
+            lease_head(&lease_body(&judge, 77, Some(Utc::now()), Some(HEAD))).as_deref(),
+            Some(HEAD)
+        );
+        // The proof really is owed at the new head. Only the lease's pin
+        // prevents this pass from being charged to it.
+        assert_eq!(
+            claimant.gh.second_review_debt(
+                77,
+                &claimant.policy,
+                OTHER_HEAD,
+                &Reviewer {
+                    session: SECOND,
+                    runtime: Some("codex"),
+                },
+            ),
+            SecondReviewDebt::Wanted
+        );
+
+        let end = if reaped {
+            claimant.reap("exited")
+        } else {
+            claimant.release(None, None, None)
+        };
+        assert_eq!(end, EXIT_HELD);
+        assert!(!patched(dir.path()).contains("verdict=none"), "{}", patched(dir.path()));
+        assert!(!next_judge_held(dir.path()));
+    }
+}
+
+/// A legacy pre-claim without a head cannot establish which head the Judge
+/// attempted. It releases normally and does not charge a second-review miss.
+#[test]
+fn an_unbound_second_review_lease_cannot_charge_a_miss() {
+    for reaped in [false, true] {
+        let dir = TempDir::new().unwrap();
+        fake_gh(dir.path());
+        let judge = second_judge();
+        held_state(dir.path(), HEAD, THREAD + 1);
+        fs::write(dir.path().join("rows"), owed_thread() + &comment(4, &judge.lease_marker()))
+            .unwrap();
+        let claimant = ctx(dir.path(), judge);
+        let end = if reaped {
+            claimant.reap("exited")
+        } else {
+            claimant.release(None, None, None)
+        };
+        assert_eq!(end, EXIT_HELD);
+        assert!(!patched(dir.path()).contains("verdict=none"));
+        assert!(!next_judge_held(dir.path()));
+    }
 }
 
 /// Nothing is owed at a head the hold does not wait at: a pushed head

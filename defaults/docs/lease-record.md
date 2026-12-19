@@ -780,10 +780,11 @@ the same lease semantics, **keyed by role**:
 <!-- loom:pr-lease-released role=… host=… sweep=… -->
 ```
 
-`head=<sha>` rides a **Doctor's** live lease only (#15967): the head its
-claim found, a fifth token after `step=` that the identity never reads and an
-older binary ignores. The renewer keeps it on every renewal, so the Doctor's
-release can tell a pass that pushed (the head moved) from one that did not.
+`head=<sha>` rides a **Doctor's or Judge's** live lease (#15967, #17488): the
+head its claim found, an extra token that the identity parser ignores. The
+renewer keeps it on every renewal and re-attach, so a release can tell
+whether the pass left the PR at its claim-time head. A protected second
+review with an older lease that lacks a head cannot establish a miss.
 
 `runtime=<runtime>` rides a **daemon Judge step's** lease only (#16709): the
 runtime the step engine admitted for the session, written by its pre-claim
@@ -1041,24 +1042,26 @@ only when an App-authored record like this names its session and runtime.
   (which needs `loom:review-requested`) never recorded those passes: one PR
   took fourteen dispatches in five days and kept a trace of none. A Judge
   `release` or `reap` that finds the held shape now asks the two-runtime
-  proof what the pass still owed at the PR's head — the trusted comments,
-  read whole (a listing shorter than the PR's comment count is no answer),
-  by the rule `forge verdict-proof --protected-second-review` uses. A pass
-  that ran and left the review owing writes the ordinary record with
+  proof what the pass still owed at its lease's claim-time head — the trusted
+  comments, read whole. As in `forge verdict-proof --protected-second-review`,
+  the issue's comment count is a fallback when the pull count is unavailable.
+  An unknown count or a listing with a different count cannot establish a
+  miss. A pass that ran and left the review owing writes the ordinary record with
   `review=second` added: `head=<sha> verdict=none labels=<digest>
   review=second [reaped=<reason>]`, or `refused=<token> review=second` for
   a verdict a gate refused. The first runtime's approval alone never
   settles a pass; a bound approval of the releasing session itself does,
   even when the proof is still one runtime short (a legacy first approval).
-  A hold that waits at another head, one reassessed since, or evidence that
-  could not be read records nothing (`SECOND_REVIEW: … could not be read`
-  on the release's stderr). The record feeds the windowed hold and the
+  A hold that waits at another head, a PR head that changed since the lease
+  was claimed, or a hold reassessed since records nothing. Unreadable proof
+  evidence also records nothing and reports `SECOND_REVIEW: … could not be read`
+  on the release's stderr. The record feeds the windowed hold and the
   per-head bound exactly as an ordinary one — the step draw holds a
   second-review Judge on it like any other — so a head that keeps missing
   its second review is held from Judge after one pass, then held for the
   operator with the passes marked *independent second review* and a note on
-  what the merge is waiting for. A session that never reached the review is
-  not a pass: see `probe_failed` below. Rules:
+  what the merge is waiting for. A session that never reached the review
+  records only its reap reason: see the exemptions below. Rules:
   `loom-daemon/src/judge_backstop.rs`, `verdict_gate/independent.rs`
   (`second_review_debt`), `cli/pr_lease.rs`.
 - **Unreplaced cancellations (#17037).** A job that hits its time limit ends
@@ -1120,19 +1123,16 @@ only when an App-authored record like this names its session and runtime.
   no-verdict record at all and counts toward
   neither the 1 h / 4 h ladder nor the window cap: the backstop bounds
   re-runs of a Judge that ran and ended without a verdict (`exited`,
-  `timeout`), not a runtime fault unrelated to the PR. `probe_failed`
-  (#17488) is one of them, and the only one read off the step's own outcome
-  line: a Judge step that reported `failed` / `probe_failed` failed a gate
-  before its claim (the issue read, or the protected second review's
-  eligibility probe — a session container whose `loom-daemon` predates
-  `--protected-second-review` answers exit 2), so it reviewed nothing
-  however long it ran. On a held approval that reap still writes its reason
-  (`reaped=probefailed`, the reap tokens' spelling, and no `verdict=none`),
-  so the PR shows a dispatch that never reached the review without counting
-  it. A record from an
-  earlier dispatch of the item grants nothing: the step's own section of the
-  log is what is read. The skip goes further than the
-  release-side exemptions above: a gate-refused pass still writes a record
+  `timeout`). A daemon pre-claim unwound after a failed process launch
+  (`spawn_failed`) also counts nothing. Two pre-claim gate results are read
+  from the Judge's own outcome line (#17488): `failed` / `probe_failed` means
+  the issue read or eligibility probe failed, while `noop` / `already_judged`
+  means the probe declined the review (for example, a newly frozen linked
+  issue). On a held approval the reap still writes the reason
+  (`reaped=probefailed`, `reaped=alreadyjudged` or `reaped=spawnfailed`,
+  with no `verdict=none`), so the PR records the dispatch without counting
+  it. The step's own section of the log supplies the outcome line. The skip
+  goes further than the release-side exemptions above: a gate-refused pass still writes a record
   (`refused=<token>`) that holds the PR for only 15 minutes (#13135), and
   a CI-exempt release skips the record only for a pass that ran — CI, not
   a fault, is why it reached no verdict. Who runs next is still decided by

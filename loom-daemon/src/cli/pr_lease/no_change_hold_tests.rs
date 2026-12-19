@@ -323,11 +323,10 @@ fn a_release_whose_record_write_fails_trips_nothing() {
     assert!(label_writes(dir.path()).is_empty());
 }
 
-/// A Doctor's claim records the head it found on its lease, so the release
-/// can tell a pass that pushed from one that did not; an unreadable head
-/// leaves the token off.
+/// Doctor and Judge claims record the head they found on their leases, so
+/// the release can tell whether the PR moved.
 #[test]
-fn a_doctor_claim_records_its_head_and_the_lease_head_parses_back() {
+fn a_pr_claim_records_its_head_and_the_lease_head_parses_back() {
     let dir = TempDir::new().unwrap();
     fake_gh(dir.path());
     pr_at(dir.path(), HEAD, &["loom:changes-requested"]);
@@ -346,13 +345,26 @@ fn a_doctor_claim_records_its_head_and_the_lease_head_parses_back() {
     assert_eq!(lease_head(&format!("prose\n{}", doctor.lease_marker_at(Some(HEAD)))), None);
     // `parse_record` never reads the token: identity is role, host, sweep.
     assert_eq!(parse_record(&doctor.lease_marker_at(Some(HEAD))), Some(Record::Lease(doctor)));
-    // A Judge's claim reads no head.
+    // The Judge's backstop check already reads the head; the lease uses
+    // the same snapshot without a second PR read.
     let dir = TempDir::new().unwrap();
     fake_gh(dir.path());
     pr_at(dir.path(), HEAD, &["loom:review-requested"]);
     let judge = on("host-a", "sweep-j");
     assert_eq!(ctx(dir.path(), judge.clone()).claim(), EXIT_HELD);
-    assert_eq!(posted(dir.path()), vec![judge.lease_marker()]);
+    assert_eq!(posted(dir.path()), vec![judge.lease_marker_at(Some(HEAD))]);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("pulled"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    // A late first review cannot charge a pass to a different known head.
+    pr_at(dir.path(), OTHER, &["loom:review-requested"]);
+    assert_eq!(ctx(dir.path(), judge).reap("timeout"), EXIT_HELD);
+    assert!(!patched(dir.path()).contains("verdict=none"));
 }
 
 /// `backstop-clear` is also the operator's release of the hold: the records

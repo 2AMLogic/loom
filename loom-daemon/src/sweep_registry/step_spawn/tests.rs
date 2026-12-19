@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::capture::{
-    emit_step_capture, judge_probe_failed, launch_rejection_of, never_started_reason,
+    emit_step_capture, judge_admission_stop, launch_rejection_of, never_started_reason,
     parse_outcome_line, read_outcome_line, release_class_fallback, release_class_of_line,
     sandbox_unavailable_in, section_outcome, section_release_class, step_exit_evidence,
     step_failure, step_outcome_projection, tick_outcome, unlined_release_class, StepCapture,
@@ -1475,8 +1475,9 @@ fn a_judge_step_that_never_started_writes_no_no_verdict_record() {
     use crate::cli::pr_lease::backstop::reaped_release_fields;
     use crate::cli::pr_lease::Role;
     use crate::pr_lease_reap::{
-        REASON_LAUNCH_REJECTED, REASON_PROBE_FAILED, REASON_PROVIDER_EXHAUSTED,
-        REASON_RATE_LIMITED, REASON_SANDBOX_UNAVAILABLE, REASON_TIMEOUT,
+        REASON_ALREADY_JUDGED, REASON_LAUNCH_REJECTED, REASON_PROBE_FAILED,
+        REASON_PROVIDER_EXHAUSTED, REASON_RATE_LIMITED, REASON_SANDBOX_UNAVAILABLE,
+        REASON_SPAWN_FAILED, REASON_TIMEOUT,
     };
     use crate::step_dispatch::outcome_ledger::{self, SANDBOX_UNAVAILABLE};
     use std::time::Duration;
@@ -1500,7 +1501,7 @@ fn a_judge_step_that_never_started_writes_no_no_verdict_record() {
     // The reap reason `end_step` picks, as it picks it.
     let reason = |end, line, typed, refusal, sandbox, ran_for| {
         never_started_reason(end, line, typed, refusal, sandbox, ran_for, window)
-            .or(judge_probe_failed(StepRole::Judge, end, line))
+            .or(judge_admission_stop(StepRole::Judge, end, line))
             .unwrap_or(match end {
                 StepEnd::TimedOut => REASON_TIMEOUT,
                 StepEnd::Cancelled => "cancelled",
@@ -1532,7 +1533,19 @@ fn a_judge_step_that_never_started_writes_no_no_verdict_record() {
         REASON_PROBE_FAILED
     );
     assert_eq!(REASON_PROBE_FAILED, outcome_ledger::PROBE_FAILED);
-    assert_eq!(judge_probe_failed(StepRole::Builder, exit78, probe.as_ref()), None);
+    assert_eq!(judge_admission_stop(StepRole::Builder, exit78, probe.as_ref()), None);
+    // The protected-review eligibility probe can also decline normally.
+    // The Judge exits before its own claim, so there was no review.
+    assert_eq!(
+        reason(StepEnd::Exited(Some(0)), line.as_ref(), false, None, false, slow),
+        REASON_ALREADY_JUDGED
+    );
+    assert_eq!(judge_admission_stop(StepRole::Doctor, exit78, line.as_ref()), None);
+    assert_eq!(
+        reason(StepEnd::TimedOut, line.as_ref(), false, None, false, slow),
+        REASON_TIMEOUT
+    );
+    assert_eq!(reason(StepEnd::Cancelled, line.as_ref(), false, None, false, fast), "cancelled");
     let crashed =
         parse_outcome_line("LOOM_STEP_OUTCOME role=judge target=7 class=failed reason=crashed");
     assert_eq!(
@@ -1620,6 +1633,8 @@ fn a_judge_step_that_never_started_writes_no_no_verdict_record() {
         REASON_RATE_LIMITED,
         REASON_SANDBOX_UNAVAILABLE,
         REASON_PROBE_FAILED,
+        REASON_ALREADY_JUDGED,
+        REASON_SPAWN_FAILED,
     ] {
         assert!(!recorded(r), "{r} must not stamp a record");
     }
@@ -1648,7 +1663,7 @@ fn a_judge_step_that_never_started_writes_no_no_verdict_record() {
     // A Judge that ran stays bounded: a late exit 78, an exit 78 that wrote a
     // line, any other fast exit, a timeout (even a flagged one) and a cancel.
     assert_eq!(reason(exit78, None, false, None, false, slow), "exited");
-    assert_eq!(reason(exit78, line.as_ref(), false, None, false, fast), "exited");
+    assert_eq!(reason(exit78, crashed.as_ref(), false, None, false, fast), "exited");
     assert_eq!(reason(StepEnd::Exited(Some(1)), None, false, None, false, fast), "exited");
     assert_eq!(reason(StepEnd::Exited(Some(0)), None, false, None, false, fast), "exited");
     assert_eq!(

@@ -325,31 +325,27 @@ pub(crate) fn never_started_reason(
     }
 }
 
-/// The reap reason of a Judge step that exited with its own outcome line
-/// `failed` / `probe_failed` (#17488), or `None` for any other end, line or
-/// role. The Judge contracts run their gates before `lease pr claim` — the
-/// issue read, and for a held approval the protected second review's
-/// eligibility probe — and name a gate that could not answer `probe_failed`,
-/// so such a step never took its claim. The daemon pre-claimed its lease all
-/// the same, and a reap with the word a ran pass earns (`exited`) left the
-/// stall it describes invisible on the PR. Only an exit qualifies, as for
-/// [`never_started_reason`]: a timeout spent the whole ceiling and a cancel
-/// is the operator's act. The line is the session's own report: a Judge that
-/// reviewed and then misreported loses one count on an efficiency guard,
-/// which is the cheaper side. Pure.
+/// The Judge's own pre-claim admission result (#17488). A failed probe or
+/// a successful probe that declined the review both mean the session never
+/// reached the review, even though the daemon pre-claimed its lease. Only
+/// an exited Judge qualifies; timeouts and cancellations still count.
 #[must_use]
-pub(crate) fn judge_probe_failed(
+pub(crate) fn judge_admission_stop(
     role: StepRole,
     end: StepEnd,
     line: Option<&StepOutcomeLine>,
 ) -> Option<&'static str> {
-    (role == StepRole::Judge
-        && matches!(end, StepEnd::Exited(_))
-        && line.is_some_and(|l| {
-            l.class == StepOutcomeClass::Failed
-                && l.reason == crate::step_dispatch::outcome_ledger::PROBE_FAILED
-        }))
-    .then_some(crate::pr_lease_reap::REASON_PROBE_FAILED)
+    use crate::pr_lease_reap::{REASON_ALREADY_JUDGED, REASON_PROBE_FAILED};
+
+    if role != StepRole::Judge || !matches!(end, StepEnd::Exited(_)) {
+        return None;
+    }
+    let line = line?;
+    match (line.class, line.reason.as_str()) {
+        (StepOutcomeClass::Failed, REASON_PROBE_FAILED) => Some(REASON_PROBE_FAILED),
+        (StepOutcomeClass::Noop, REASON_ALREADY_JUDGED) => Some(REASON_ALREADY_JUDGED),
+        _ => None,
+    }
 }
 
 /// The `reason`s held as `ci_wait`: Judge's `ci_pending` (written
@@ -1024,8 +1020,8 @@ impl SweepRegistry {
                 .map(|_| crate::pr_lease_reap::REASON_LAUNCH_REJECTED)
                 .or(seat_busy)
                 .or(never_started)
-                // #17488: a Judge whose own gate failed before its claim.
-                .or(judge_probe_failed(role, end, line.as_ref()))
+                // #17488: the Judge's own gate stopped it before its claim.
+                .or(judge_admission_stop(role, end, line.as_ref()))
                 .unwrap_or(match end {
                     StepEnd::TimedOut => crate::pr_lease_reap::REASON_TIMEOUT,
                     StepEnd::Cancelled => "cancelled",
