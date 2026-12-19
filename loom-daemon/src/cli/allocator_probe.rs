@@ -9,9 +9,12 @@
 //! Linux, the jemalloc columns degrade to `NA` and the `/proc` series continues.
 //!
 //! Contract: `# key=value` metadata lines, then a header line, then one row
-//! per sample. Exit `0` once the window has elapsed, exit `4` when the process
-//! ended or its PID was reused first (the rows written so far are still
-//! valid — a PID change starts a new window, so they are never continued).
+//! per sample. `# daemon_started=` is the sampled process's wall-clock start
+//! time (`NA` when `/proc/stat` has no `btime`), so `allocator-report` can
+//! place the samples against the daemon's age on any host. Exit `0` once the
+//! window has elapsed, exit `4` when the process ended or its PID was reused
+//! first (the rows written so far are still valid — a PID change starts a new
+//! window, so they are never continued).
 
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -91,6 +94,7 @@ impl AllocatorProbeArgs {
         let mut out = ProbeWriter { out, rows: 0 };
         writeln!(out.out, "# pid={pid}")?;
         writeln!(out.out, "# start_time_ticks={start_ticks}")?;
+        writeln!(out.out, "# daemon_started={}", daemon_started(start_ticks))?;
         writeln!(out.out, "# interval_secs={}", self.interval_secs)?;
         writeln!(out.out, "# duration_secs={}", self.duration_secs)?;
         writeln!(out.out, "# started={}", chrono::Utc::now().to_rfc3339())?;
@@ -164,6 +168,14 @@ fn exit_process_changed(out: &mut ProbeWriter, pid: u32) -> ! {
     );
     let _ = std::io::stderr().flush();
     std::process::exit(EXIT_PROCESS_CHANGED);
+}
+
+/// The sampled process's wall-clock start time, so `allocator-report` can
+/// place the samples against the daemon's age without this host's boot time.
+fn daemon_started(start_ticks: u64) -> String {
+    procfs::boot_time_epoch_secs()
+        .and_then(|boot| procfs::start_time_wallclock(boot, start_ticks))
+        .map_or_else(|| "NA".to_owned(), |t| t.to_rfc3339())
 }
 
 fn format_row(
