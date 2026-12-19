@@ -350,21 +350,24 @@ pub fn declares_ratification(content: &str, cfg: &Config) -> bool {
 /// board withholds consent") into the deferral beneath it; any other heading
 /// does not.
 fn paragraph_lead(paragraph: &str) -> String {
+    static CONDITION: LazyLock<Regex> = LazyLock::new(|| {
+        compile(r"\b(if|unless|when|until|should|provided|once|except|only|whether)\b")
+    });
     let last = paragraph.lines().next_back().unwrap_or("").trim();
-    if last.starts_with('#') {
-        static CONDITION: LazyLock<Regex> = LazyLock::new(|| {
-            compile(r"\b(if|unless|when|until|should|provided|once|except|only|whether)\b")
-        });
-        let heading = last.trim_start_matches('#').trim();
-        return if CONDITION.is_match(heading) {
-            heading.to_string()
-        } else {
-            String::new()
-        };
-    }
-    match last.rfind('.') {
-        Some(i) => last[i + 1..].trim().to_string(),
-        None => last.to_string(),
+    let lead = if last.starts_with('#') {
+        last.trim_start_matches('#').trim()
+    } else {
+        match last.rfind('.') {
+            Some(i) => last[i + 1..].trim(),
+            None => last,
+        }
+    };
+    // Only a genuinely conditional lead survives a paragraph break; a neutral
+    // metadata paragraph must not stand between a deferral and its status.
+    if CONDITION.is_match(lead) {
+        lead.to_string()
+    } else {
+        String::new()
     }
 }
 

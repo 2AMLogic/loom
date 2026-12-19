@@ -443,6 +443,15 @@ fn a_conditional_heading_scopes_the_deferral_and_bullets_stay_apart() {
         "**Status**: Proposed.\n\n### If the board withholds consent\n\n{deferral}"
     )));
     assert!(!held(&format!("**Status**: Proposed.\n\n## Ratification\n\n{deferral}")));
+    // #17500 review: a neutral metadata paragraph between the status and the
+    // deferral must not defeat it.
+    let partial = |body: &str| {
+        scan(&[file(PARTIAL_DR, "modified", Some(body))], &cfg)
+            == Verdict::Hold(vec![PARTIAL_DR.to_string()])
+    };
+    assert!(!partial(&format!(
+        "**Status**: PARTIALLY RATIFIED\n\n**Owner**: Alice\n\n{deferral}"
+    )));
     for sep in ["\n", "\n\n"] {
         for marker in ["-", "*"] {
             let body =
