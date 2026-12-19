@@ -35,6 +35,7 @@
 #     workspace.
 #   * #17273: documented --allow-missing-required <context> beside
 #     --allow-red-required <context>.
+#   * #17467: documented --expected-base for waiver-backed direct merges.
 #
 # DO NOT "fix" anything here. If the Rust should diverge from this, that is a
 # deliberate behaviour change that belongs in its own issue: land it by
@@ -154,6 +155,9 @@ Options:
                          the forge merge call on it. Any later head move exits
                          3 (the #8164 self-sync retry is declined under the
                          pin). A targeted Champion passes the head it evaluated.
+  --expected-base <sha>  With --expected-head, require a merge write that enforces
+                         both revisions. Current forges hold (exit 5), including
+                         an already-merged PR whose landing is unverified.
   -h, --help             Show this help and exit
 
 By default, the local worktree AND the local branch it held are cleaned up

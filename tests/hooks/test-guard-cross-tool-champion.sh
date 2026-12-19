@@ -95,9 +95,9 @@ trap 'cleanup_cross_tool "$?" "$BASH_COMMAND"' EXIT
 # Print the permission decision (allow/ask/deny) a hook gives a Bash command.
 decision() { # <hook> <command> <cwd>
     local out
-    out="$(make_input "$2" "$3" | bash "$1" 2>/dev/null)" || true
+    out="$(make_input "$2" "$3" | bash "$1")" || { echo hook-error; return; }
     if [[ -z "$out" ]]; then echo allow; return; fi
-    printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null || echo allow
+    printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null || echo invalid-response
 }
 
 replay() { # <label> <hook> <command> <cwd>
@@ -124,6 +124,22 @@ $tpl" ;;
     esac
     printf '\0'
 done <"$TEMPLATES" >"$COMMANDS"
+
+# Replay complete installed blocks, including redirects inside their functions.
+# Matching the identifying line must yield exactly one Bash fence.
+champion_block() {
+    awk -v needle="$1" '
+        /^```bash$/ { body=""; inside=1; next }
+        /^```$/ && inside { if (index(body, needle)) { print body; found++ } inside=0 }
+        inside { body=body $0 "\n" }
+        END { if (found != 1) exit 1 }
+    ' "$DOC_MERGE"
+}
+facts=$(champion_block 'echo "CHAMPION_PASS=')
+decision_block=$(champion_block 'champion_record_merge_decision() {')
+expand "$facts" >>"$COMMANDS"
+printf '\0%s\0' "$decision_block" >>"$COMMANDS"
+export LOOM_ROLE=champion
 
 for cwd in "$REPO" "$REPO/.loom/worktrees/issue-1"; do
     where="main"; [[ "$cwd" != "$REPO" ]] && where="worktree"

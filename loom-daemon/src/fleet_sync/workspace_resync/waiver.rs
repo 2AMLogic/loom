@@ -31,12 +31,13 @@
 //!
 //! [`land`] is the daemon's use of the proof: eligible, and green checks on
 //! the same head, merges through the repo's own `merge-pr.sh` pinned to that
-//! head. Anything else is [`Waived::Lane`] and the caller labels the PR
-//! `loom:review-requested`, as before.
+//! head. Queue mode passes the proven head to queue authorization. A PR already
+//! merged or closed leaves the landing path without a new waiver record.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
+use crate::forge_merge_queue::{mode::MergeMode, ops::PrState};
 use crate::init::hook_wiring::Wiring;
 use crate::init::payload::surfaces::retired_targets;
 
@@ -268,7 +269,7 @@ fn strict_upstream_path(installed: &str) -> Option<String> {
     })
 }
 
-/// The `rjwalters/repo` source path of an installed Repo Skills path, per that
+/// The `2AMLogic/repo` source path of an installed Repo Skills path, per that
 /// installer's own copy lines (#13435). `None` when the path has none.
 #[must_use]
 pub fn repo_skills_upstream_path(installed: &str) -> Option<String> {
@@ -281,13 +282,82 @@ pub fn repo_skills_upstream_path(installed: &str) -> Option<String> {
     if installed == ".claude/skills/repo/SKILL.md" {
         return Some("skills/repo/SKILL.md".to_string());
     }
+    // Both reference surfaces come from the installer's skills/repo/references/*.md
+    // loop. Rendering on copy can still change the bytes checked by the proof.
+    if let Some(name) = repo_reference_name(installed) {
+        return (name.ends_with(".md") && !name.starts_with('.') && !name.contains('/'))
+            .then(|| format!("skills/repo/references/{name}"));
+    }
     installed
         .strip_prefix(".claude/commands/repo/")
         .map(|rest| format!("commands/repo/{rest}"))
 }
 
+fn repo_reference_name(path: &str) -> Option<&str> {
+    path.strip_prefix(".claude/skills/repo/references/")
+        .or_else(|| path.strip_prefix(".agents/skills/repo/references/"))
+}
+
+const REPO_CODEX_SKILL: &str = ".agents/skills/repo/SKILL.md";
+const REPO_CODEX_MARKER: &str = "<!-- repo-skills:codex-managed -->";
+
+/// Check the consumer's ownership rules once per bump, before either proof
+/// admits files. Only the base can establish what the installer may replace.
+fn repo_skills_ownership(src: &dyn Source, base: &str, files: &[File]) -> Result<(), String> {
+    if base.is_empty() {
+        return Err("PR base unreadable for Repo Skills ownership check".into());
+    }
+    let paths = || {
+        files.iter().flat_map(|f| {
+            std::iter::once(f.filename.as_str()).chain(f.previous_filename.as_deref())
+        })
+    };
+    for list in [".claude/skills/repo/resync-ignore", ".repo/resync-ignore"] {
+        if paths().any(|p| p == list) {
+            return Err(format!("{list} is a consumer-owned pin list"));
+        }
+        let Some(text) = src
+            .regular_repo_text(list, base)
+            .map_err(|e| format!("{list} unreadable at base: {e}"))?
+        else {
+            continue;
+        };
+        for entry in crate::resync_pin::pin_entries(&text) {
+            let pin = entry.strip_prefix("./").unwrap_or(entry);
+            if let Some(path) =
+                paths().find(|p| *p == pin || (pin.ends_with('/') && p.starts_with(pin)))
+            {
+                return Err(format!("{path} is pinned in {list}"));
+            }
+        }
+    }
+
+    if paths().any(|p| p.starts_with(".agents/skills/repo/")) {
+        let skill = src
+            .regular_repo_text(REPO_CODEX_SKILL, base)
+            .map_err(|e| format!("{REPO_CODEX_SKILL} unreadable at base: {e}"))?;
+        if !skill.is_some_and(|text| text.contains(REPO_CODEX_MARKER)) {
+            return Err(format!(
+                "{REPO_CODEX_SKILL} lacks the Repo Skills ownership marker at base"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Destinations the Repo Skills installer generates. The managed marker in a
+/// Codex entry point identifies its owner but cannot prove its contents.
+fn repo_skills_generated(installed: &str) -> bool {
+    matches!(installed, REPO_CODEX_SKILL | ".agents/skills/repo/install-metadata.json")
+        || installed == Kind::RepoSkills.meta_path()
+        || installed
+            .strip_prefix(".agents/skills/repo-")
+            .and_then(|rest| rest.strip_suffix("/SKILL.md"))
+            .is_some_and(|verb| !verb.is_empty() && !verb.contains('/'))
+}
+
 /// Which resync the PR claims to be: Loom's own, or the Repo Skills bump
-/// (#13435), which runs the same rule against the `rjwalters/repo` tag.
+/// (#13435), which runs the same rule against the `2AMLogic/repo` tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Loom,
@@ -300,7 +370,7 @@ impl Kind {
     pub fn upstream(self) -> &'static str {
         match self {
             Self::Loom => "2AMLogic/loom",
-            Self::RepoSkills => "rjwalters/repo",
+            Self::RepoSkills => "2AMLogic/repo",
         }
     }
 
@@ -361,6 +431,7 @@ impl Kind {
 /// A pull request as the proof reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pr {
+    pub state: PrState,
     pub title: String,
     pub head_sha: String,
     /// The base branch tip; empty when the forge did not report one.
@@ -381,7 +452,7 @@ pub struct File {
 /// Every read the proof makes. `Err` is any failure to read: the proof treats
 /// it as `NotEligible`.
 pub trait Source {
-    /// The PR: title, head SHA, `changed_files`.
+    /// The PR title, head and base SHAs, and changed file count.
     fn pr(&self, number: u32) -> Result<Pr, String>;
     /// Every changed file, all pages.
     fn files(&self, number: u32) -> Result<Vec<File>, String>;
@@ -395,7 +466,7 @@ pub trait Source {
     /// (empty when the file does not exist). `Err` on any other failure.
     fn resync_ignore(&self, sha: &str) -> Result<Vec<String>, String> {
         let text = self
-            .repo_text(crate::resync_pin::IGNORE_FILE, sha)?
+            .regular_repo_text(crate::resync_pin::IGNORE_FILE, sha)?
             .unwrap_or_default();
         Ok(crate::resync_pin::pin_entries(&text)
             .map(str::to_owned)
@@ -426,6 +497,18 @@ pub trait Source {
     /// The text of `path` at `sha` in the PR's repo; `None` when it is not a
     /// file there. `Err` on any other failure.
     fn repo_text(&self, path: &str, sha: &str) -> Result<Option<String>, String>;
+    /// Read policy only from a regular file. A complete Git tree walk can
+    /// prove absence; a Contents API 404 can also mean an untraversable path.
+    fn regular_repo_text(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
+        match self.repo_mode(path, sha)?.as_deref() {
+            None => Ok(None),
+            Some(mode) if REGULAR.contains(&mode) => self
+                .repo_text(path, sha)?
+                .ok_or_else(|| "file listed in the Git tree has no readable contents".into())
+                .map(Some),
+            Some(mode) => Err(format!("expected a regular file, found Git mode {mode}")),
+        }
+    }
     /// The blob SHA of `path` at `sha` in the PR's repo; `None` when it is
     /// not a file there. `Err` on any other failure.
     fn repo_blob(&self, path: &str, sha: &str) -> Result<Option<String>, String>;
@@ -441,7 +524,13 @@ pub enum Verdict {
     Eligible {
         tag: String,
         head: String,
-        /// One `(path, blob sha)` per kept-set file.
+        /// The base commit whose policy and installed files the proof used.
+        base: String,
+        /// The new Repo Skills reference mapping depends on consumer ownership
+        /// at the base. The standing release waiver (#13487, #13435) covers
+        /// the existing surfaces with a head-pinned merge.
+        requires_base_pin: bool,
+        /// One `(path, blob sha)` per checked blob.
         record: Vec<(String, String)>,
         /// Whether a merge-gate path is among the byte-checked files
         /// (#13665, #13982).
@@ -1090,9 +1179,8 @@ fn upstream_file_blob(
     }
 }
 
-/// The proof, for PR `number`. Fails closed on every read error. Only the
-/// kept-set files are byte-checked: Champion's waiver lifts just that hold and
-/// leaves the rest to Judge and the other merge-risk axes.
+/// Champion's proof covers the kept set and every Repo Skills reference that
+/// requires a base pin. It fails closed on every read error.
 #[must_use]
 pub fn evaluate(src: &dyn Source, number: u32) -> Verdict {
     prove(src, number, false)
@@ -1116,6 +1204,20 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
         Ok(p) => p,
         Err(_) => return no("PR unreadable"),
     };
+    let verdict = prove_at(src, number, strict, pr);
+    if let Verdict::Eligible { head, base, .. } = &verdict {
+        let checked = src
+            .pr(number)
+            .map_err(|_| "PR revisions unreadable")
+            .and_then(|now| verify_revisions(&now, head, base));
+        if let Err(why) = checked {
+            return no(why);
+        }
+    }
+    verdict
+}
+
+fn prove_at(src: &dyn Source, number: u32, strict: bool, pr: Pr) -> Verdict {
     let Some((kind, version)) = classify(&pr.title) else {
         return no("not a resync PR");
     };
@@ -1146,16 +1248,26 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
     if files.is_empty() || files.len() != pr.changed_files {
         return no("files read incomplete");
     }
-    // A pin is the repo's declaration that a path is its own: the daemon never
-    // lands a resync that touches one (#13665).
+    if kind == Kind::RepoSkills {
+        if let Err(why) = repo_skills_ownership(src, &pr.base_sha, &files) {
+            return no(why);
+        }
+    }
+    // A pin on either revision is the repo's declaration that a path is its
+    // own. The base can gain a pin after the bump was branched (#13665).
     if strict {
-        let Ok(ignore) = src.resync_ignore(&pr.head_sha) else {
-            return no(".loom/resync-ignore unreadable");
-        };
-        for f in &files {
-            let prev = f.previous_filename.as_deref().unwrap_or(&f.filename);
-            if pinned(&ignore, &f.filename) || pinned(&ignore, prev) {
-                return no(format!("{} is pinned in .loom/resync-ignore", f.filename));
+        for (revision, sha) in [("base", &pr.base_sha), ("head", &pr.head_sha)] {
+            let Ok(ignore) = src.resync_ignore(sha) else {
+                return no(format!(".loom/resync-ignore unreadable at {revision}"));
+            };
+            for f in &files {
+                let prev = f.previous_filename.as_deref().unwrap_or(&f.filename);
+                if pinned(&ignore, &f.filename) || pinned(&ignore, prev) {
+                    return no(format!(
+                        "{} is pinned in .loom/resync-ignore at {revision}",
+                        f.filename
+                    ));
+                }
             }
         }
     }
@@ -1175,8 +1287,15 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
     // be proved against it (#16535).
     let mut retired = None;
     let mut release_skills: Option<Result<(), String>> = None;
+    let mut requires_base_pin = false;
+    let mut has_kept_file = false;
     for f in &files {
         let prev = f.previous_filename.as_deref().unwrap_or(&f.filename);
+        let is_reference = kind == Kind::RepoSkills
+            && (repo_reference_name(&f.filename).is_some() || repo_reference_name(prev).is_some());
+        requires_base_pin |= is_reference;
+        let kept = matches_any(KEPT_SET, &f.filename) || matches_any(KEPT_SET, prev);
+        has_kept_file |= kept;
         if !kind.in_install_set(&f.filename) {
             return no(format!("{} is outside the install set", f.filename));
         }
@@ -1231,7 +1350,8 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
             meta_admitted = Some(kind);
             continue;
         }
-        if !strict && !(matches_any(KEPT_SET, &f.filename) || matches_any(KEPT_SET, prev)) {
+        // Every reference contributing to CONTENT_VERIFIED needs its own blob comparison.
+        if !(strict || is_reference || kept) {
             continue;
         }
         // A removal is no byte-copy of anything: it is admitted on being
@@ -1295,6 +1415,9 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
             continue;
         }
         let Some(up) = kind.upstream_path(&f.filename) else {
+            if kind == Kind::RepoSkills && repo_skills_generated(&f.filename) {
+                return no(format!("{} is installer-generated", f.filename));
+            }
             return no(format!("{} has no upstream counterpart", f.filename));
         };
         match upstream_file_blob(src, kind, &up, &tag) {
@@ -1311,12 +1434,7 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
             Err(why) => return no(why),
         }
     }
-    if (record.is_empty() && retired_removed.is_empty())
-        || !files.iter().any(|f| {
-            let prev = f.previous_filename.as_deref().unwrap_or(&f.filename);
-            matches_any(KEPT_SET, &f.filename) || matches_any(KEPT_SET, prev)
-        })
-    {
+    if !has_kept_file || (record.is_empty() && retired_removed.is_empty()) {
         return no("no kept-set file to waive");
     }
     if gate_paths_included {
@@ -1329,17 +1447,30 @@ fn prove(src: &dyn Source, number: u32, strict: bool) -> Verdict {
             }
         }
     }
-    match src.pr(number) {
-        Ok(again) if again.head_sha == pr.head_sha => Verdict::Eligible {
-            tag,
-            head: pr.head_sha,
-            record,
-            gate_paths_included,
-            meta_admitted,
-            retired_removed,
-        },
-        _ => no("head moved while reading"),
+    Verdict::Eligible {
+        tag,
+        head: pr.head_sha,
+        base: pr.base_sha,
+        requires_base_pin,
+        record,
+        gate_paths_included,
+        meta_admitted,
+        retired_removed,
     }
+}
+
+/// Recheck both inputs before issuing the proof or acting on it after CI.
+fn verify_revisions(current: &Pr, head: &str, base: &str) -> Result<(), &'static str> {
+    if current.head_sha != head {
+        return Err("head moved while reading");
+    }
+    if base.is_empty() || current.base_sha.is_empty() {
+        return Err("PR base unreadable");
+    }
+    if current.base_sha != base {
+        return Err("base moved while reading");
+    }
+    Ok(())
 }
 
 /// The blob SHA of an added or modified file at `head`. GitHub's
@@ -1556,9 +1687,12 @@ fn retired_skill_removal(
 /// How the daemon's attempt to land its own resync PR ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Waived {
-    /// Merged (or handed to the repo's merge queue) by the daemon on the
-    /// waiver proof. The PR carries `loom:pr`, never `loom:review-requested`.
+    /// Merged by this daemon on the waiver proof.
     Landed(String),
+    /// The PR is closed or merged, without an attributable waiver write.
+    Terminal(String),
+    /// Pass this proven head with green checks to the guarded merge queue.
+    QueueProof(String),
     /// Not provable or not green: the ordinary lane (`loom:review-requested`).
     Lane(String),
     /// A gate says not now (`fleet.autoApply` off, not H0): nothing is done
@@ -1567,11 +1701,13 @@ pub enum Waived {
 }
 
 impl Waived {
-    /// The status word: `landed-by-daemon`, `handed-to-lane` or `held`.
+    /// The status word for the pass report.
     #[must_use]
     pub fn word(&self) -> &'static str {
         match self {
             Self::Landed(_) => "landed-by-daemon",
+            Self::Terminal(_) => "already-terminal",
+            Self::QueueProof(_) => "verified-for-queue",
             Self::Lane(_) => "handed-to-lane",
             Self::Held(_) => "held",
         }
@@ -1581,7 +1717,11 @@ impl Waived {
     #[must_use]
     pub fn reason(&self) -> &str {
         match self {
-            Self::Landed(r) | Self::Lane(r) | Self::Held(r) => r,
+            Self::Landed(r)
+            | Self::Terminal(r)
+            | Self::QueueProof(r)
+            | Self::Lane(r)
+            | Self::Held(r) => r,
         }
     }
 }
@@ -1594,8 +1734,17 @@ pub enum Checks {
     NotGreen(String),
 }
 
+/// The result of the pinned merge request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeOutcome {
+    Applied,
+    Terminal(String),
+}
+
 /// The writes of a landing.
 pub trait Landing {
+    /// Whether the merge write compares both revisions atomically.
+    fn supports_base_pin(&self) -> bool;
     /// Checks on exactly `head`.
     fn checks(&self, number: u32, head: &str) -> Checks;
     /// The PR's current label names.
@@ -1604,8 +1753,14 @@ pub trait Landing {
     fn relabel(&self, number: u32, add: &[&str], remove: &[&str]) -> Result<(), String>;
     /// Post a comment on the PR.
     fn comment(&self, number: u32, body: &str) -> Result<(), String>;
-    /// Merge through the repo's `merge-pr.sh`, pinned to `head`.
-    fn merge(&self, number: u32, head: &str) -> Result<(), String>;
+    /// Merge at the proven head. When a base is required the write must
+    /// compare it atomically as well.
+    fn merge(
+        &self,
+        number: u32,
+        head: &str,
+        required_base: Option<&str>,
+    ) -> Result<MergeOutcome, String>;
 }
 
 /// `a`, `a` and `b`, or `a`, `b` and `c`, each in backticks: the list form
@@ -1759,63 +1914,105 @@ pub fn record_comment(
     )
 }
 
-/// Run the strict proof (every changed file, not only the kept set) and, if it
-/// holds with green checks on the same head, merge.
-/// The caller labels `loom:review-requested` on anything but [`Waived::Landed`].
-pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
-    let (tag, head, record, gate, meta_admitted, retired_removed) = match prove(src, number, true) {
+/// Evaluate the strict proof before handing the head to its configured merge path.
+pub fn land(src: &dyn Source, landing: &dyn Landing, number: u32, mode: MergeMode) -> Waived {
+    let pr = match src.pr(number) {
+        Ok(pr) if pr.state == PrState::Open => pr,
+        Ok(pr) => return Waived::Terminal(format!("PR is already {}", pr.state.as_str())),
+        Err(_) => return Waived::Lane("waiver proof failed: PR unreadable".into()),
+    };
+    match prove_at(src, number, true, pr) {
+        Verdict::NotEligible(why) => Waived::Lane(format!("waiver proof failed: {why}")),
         Verdict::Eligible {
             tag,
             head,
+            base,
+            requires_base_pin,
             record,
-            gate_paths_included,
+            gate_paths_included: gate,
             meta_admitted,
             retired_removed,
-        } => (tag, head, record, gate_paths_included, meta_admitted, retired_removed),
-        Verdict::NotEligible(why) => return Waived::Lane(format!("waiver proof failed: {why}")),
-    };
-    if let Checks::NotGreen(why) = landing.checks(number, &head) {
-        return Waived::Lane(format!("checks not green on {head}: {why}"));
-    }
-    // `loom:pr` may already be a Judge's approval: add it only if absent, and
-    // take back only what this call added.
-    let had_pr = match landing.labels(number) {
-        Ok(l) => l.iter().any(|n| n == "loom:pr"),
-        Err(e) => return Waived::Lane(format!("could not read labels: {e}")),
-    };
-    if !had_pr {
-        if let Err(e) = landing.relabel(number, &["loom:pr"], &[]) {
-            return Waived::Lane(format!("could not label loom:pr: {e}"));
-        }
-    }
-    match landing.merge(number, &head) {
-        Ok(()) => {
-            // Record only a merge that happened: a refusal retried every pass
-            // must not accumulate "the daemon merges this" comments.
-            let _ = landing.comment(
-                number,
-                &record_comment(&tag, &head, &record, gate, meta_admitted, &retired_removed),
-            );
-            let files = record.len();
-            // The status line (and the caller's log line) carry the telemetry.
-            let landed = format!(
-                "merged on the waiver proof against {tag} (tag={tag} files={files} \
-                 gate_paths_included={gate})"
-            );
-            log::info!(
-                "resync_waiver: PR #{number} landed: tag={tag} head={head} files={files} \
-                 gate_paths_included={gate} retired_removed={} daemon={}",
-                retired_removed.len(),
-                env!("CARGO_PKG_VERSION")
-            );
-            Waived::Landed(landed)
-        }
-        Err(e) => {
-            if !had_pr {
-                // Put the PR back on the ordinary lane's label.
-                let _ = landing.relabel(number, &[], &["loom:pr"]);
+        } => {
+            let current = || {
+                let now = src
+                    .pr(number)
+                    .map_err(|_| Waived::Lane("PR revisions unreadable".into()))?;
+                if now.state != PrState::Open {
+                    return Err(Waived::Terminal(format!("PR is already {}", now.state.as_str())));
+                }
+                verify_revisions(&now, &head, &base)
+                    .map_err(|why| Waived::Lane(format!("waiver requires re-evaluation: {why}")))
+            };
+            if let Err(outcome) = current() {
+                return outcome;
             }
-            Waived::Lane(format!("merge-pr.sh refused: {e}"))
+            if requires_base_pin && (mode == MergeMode::Queue || !landing.supports_base_pin()) {
+                return Waived::Lane(crate::merge_pr::merge_exec::BASE_PIN_UNSUPPORTED.to_string());
+            }
+            if let Checks::NotGreen(why) = landing.checks(number, &head) {
+                return Waived::Lane(format!("checks not green on {head}: {why}"));
+            }
+            // A green standing waiver replaces only the queue's Champion clearance.
+            if mode == MergeMode::Queue {
+                return Waived::QueueProof(head);
+            }
+            // `loom:pr` may already be a Judge's approval: add it only if absent, and
+            // take back only what this call added.
+            let had_pr = match landing.labels(number) {
+                Ok(l) => l.iter().any(|n| n == "loom:pr"),
+                Err(e) => return Waived::Lane(format!("could not read labels: {e}")),
+            };
+            if !had_pr {
+                if let Err(outcome) = current() {
+                    return outcome;
+                }
+                if let Err(e) = landing.relabel(number, &["loom:pr"], &[]) {
+                    return Waived::Lane(format!("could not label loom:pr: {e}"));
+                }
+            }
+            // Granting the label is a forge round trip. Check again at merge handoff
+            // and withdraw our own label if the proof expired during the write.
+            match current().and_then(|()| {
+                landing
+                    .merge(number, &head, requires_base_pin.then_some(base.as_str()))
+                    .map_err(|e| Waived::Lane(format!("merge-pr.sh refused: {e}")))
+            }) {
+                Ok(MergeOutcome::Terminal(why)) => Waived::Terminal(why),
+                Ok(MergeOutcome::Applied) => {
+                    // Record only a merge that happened: a refusal retried every pass
+                    // must not accumulate "the daemon merges this" comments.
+                    let _ = landing.comment(
+                        number,
+                        &record_comment(
+                            &tag,
+                            &head,
+                            &record,
+                            gate,
+                            meta_admitted,
+                            &retired_removed,
+                        ),
+                    );
+                    let files = record.len();
+                    // The status line (and the caller's log line) carry the telemetry.
+                    let landed = format!(
+                        "merged on the waiver proof against {tag} (tag={tag} files={files} \
+                 gate_paths_included={gate})"
+                    );
+                    log::info!(
+                        "resync_waiver: PR #{number} landed: tag={tag} head={head} files={files} \
+                 gate_paths_included={gate} retired_removed={} daemon={}",
+                        retired_removed.len(),
+                        env!("CARGO_PKG_VERSION")
+                    );
+                    Waived::Landed(landed)
+                }
+                Err(outcome) => {
+                    if !had_pr && matches!(outcome, Waived::Lane(_)) {
+                        let _ = landing.relabel(number, &[], &["loom:pr"]);
+                    }
+                    outcome
+                }
+            }
         }
     }
 }

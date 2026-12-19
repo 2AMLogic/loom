@@ -265,16 +265,8 @@ impl Host for RecordingHost<'_> {
 
 fn run_rust(sc: &Scenario) -> (i32, Vec<u8>, Vec<u8>) {
     let host = RecordingHost::new(sc);
-    let inputs = Inputs {
-        repo: "owner/repo".to_string(),
-        pr_number: "42".to_string(),
-        precondition_sha: "aaaa1111bbbb2222cccc3333dddd4444eeee5555".to_string(),
-        merge_method: "squash".to_string(),
-        max_retries: 3,
-        initial_delay_secs: 5,
-        await_delay_secs: None,
-        verify_retry_delay_secs: 2,
-    };
+    let inputs =
+        Inputs::new("owner/repo", "42", "aaaa1111bbbb2222cccc3333dddd4444eeee5555", "squash");
     let result = execute(&inputs, &host);
 
     // Replay in the exact order the shell wrapper replays them.
@@ -312,6 +304,7 @@ fn run_rust(sc: &Scenario) -> (i32, Vec<u8>, Vec<u8>) {
             host.push_out_bytes(b"\n");
         }
         Outcome::HelperError(err) => host.push_out_bytes(&err.message),
+        Outcome::HeldBase { .. } => panic!("unpinned differential must not hold on a base pin"),
         Outcome::HeldRequiredCheck { warning } | Outcome::StrictBaseUpdated { warning } => {
             host.push_out_bytes(b"warning\t");
             host.push_out_bytes(&warning);
@@ -727,6 +720,60 @@ fi
 }
 
 #[test]
+fn resync_receipt_comes_from_the_successful_put_in_both_merge_loops() {
+    let tmp = tempfile::tempdir().unwrap();
+    let helpers = tmp.path().join("forge-helpers.sh");
+    fs::write(
+        &helpers,
+        r#"
+source "$REAL_FORGE_HELPERS"
+_LOOM_FORGE_HELPERS_LIB_DIR="$REPO_ROOT"
+FORGE_TYPE=github
+forge_detect() { FORGE_TYPE=github; }
+loom_write_repo() { echo "$1"; }
+forge_gh_perm_safe() {
+  case "$TEST_MODE" in
+    applied) echo '{"merged":true,"sha":"commit","message":"Pull Request successfully merged"}' ;;
+    concurrent) echo 'merge refused' >&2; return 1 ;;
+    observed) echo '{"merged":true,"sha":"commit","message":"Pull Request is already merged"}' ;;
+  esac
+}
+forge_get_pr_nocache() { echo '{"merged":true,"merge_commit_sha":"commit"}'; }
+"#,
+    )
+    .unwrap();
+    let receipt = tmp.path().join("receipt");
+    for executor in [env!("CARGO_BIN_EXE_loom-daemon"), "/bin/false"] {
+        for mode in ["applied", "concurrent", "observed"] {
+            fs::write(&receipt, "").unwrap();
+            let out = Command::new("bash")
+                .args(["-c", LIVE_WRAPPER_HARNESS, "harness"])
+                .arg(merge_pr_path())
+                .arg(&helpers)
+                .arg(tmp.path())
+                .args([mode, executor, "-"])
+                .env(
+                    "REAL_FORGE_HELPERS",
+                    manifest().join("../defaults/scripts/lib/forge-helpers.sh"),
+                )
+                .env("LOOM_MERGE_WRITE_RECEIPT", &receipt)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{mode}: {out:?}");
+            let text = fs::read_to_string(&receipt).unwrap();
+            if mode == "applied" {
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+                    serde_json::json!({"repo":"owner/repo","pr":42,"head":"aaaa1111bbbb2222cccc3333dddd4444eeee5555","commit":"commit"})
+                );
+            } else {
+                assert!(text.is_empty(), "{mode}: {text}");
+            }
+        }
+    }
+}
+
+#[test]
 fn live_wrapper_drives_real_binary_for_every_outcome() {
     let tmp = tempfile::tempdir().unwrap();
     let helpers = write_stub_forge_helpers(tmp.path());
@@ -804,6 +851,79 @@ fn live_wrapper_drives_real_binary_for_every_outcome() {
     assert_eq!(out.status.code(), Some(1), "stdout={stdout}\nstderr={stderr}");
     assert!(stderr.contains("Failed to merge PR #42:"), "{stderr}");
     assert!(!stdout.contains("FALLBACK_ENTERED"), "{stdout}");
+}
+
+#[test]
+fn base_advance_after_the_proof_leaves_the_target_branch_untouched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let helpers = tmp.path().join("forge-helpers.sh");
+    fs::write(
+        &helpers,
+        r#"
+forge_detect() { FORGE_TYPE=github; }
+forge_merge_pr() { git -c user.name=test -c user.email=test@example.invalid merge --no-ff --no-edit "$3"; }
+forge_get_pr_nocache() {
+  if git merge-base --is-ancestor feature main; then
+    printf '{"merged":true,"merge_commit_sha":"%s"}\n' "$(git rev-parse main)"
+  else
+    printf '{"merged":false,"base":{"ref":"main"},"head":{"sha":"%s"}}\n' "$(git rev-parse feature)"
+  fi
+}
+"#,
+    )
+    .unwrap();
+    // Model a forge which accepts a valid head even if the base advanced.
+    // The unpinned control demonstrates that its write really moves main.
+    let script = r#"
+set -eu
+git init -q -b main
+git -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m base
+base=$(git rev-parse main)
+# This successful ref read is in flight when a concurrent writer advances main.
+printf '{"ref":"refs/heads/main","object":{"type":"commit","sha":"%s"}}\n' "$base" >base-read.json
+git checkout -qb feature
+git -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m feature
+head=$(git rev-parse feature)
+git checkout -q main
+git -c user.name=test -c user.email=test@example.invalid commit -q --allow-empty -m 'new consumer pin'
+advanced=$(git rev-parse main)
+cat >gh-read <<'GH'
+#!/bin/sh
+case "$2" in
+  repos/owner/repo/git/ref/heads/main*) cat base-read.json ;;
+  repos/owner/repo/commits/*) printf '{"parents":[{"sha":"%s"}]}\n' "$(git rev-parse main^1)" ;;
+  *) exit 1 ;;
+esac
+GH
+chmod +x gh-read
+args=(merge-pr merge-exec --repo owner/repo --pr 42 --merge-method merge --precondition-sha "$head"
+      --forge-helpers "$2" --repo-root "$PWD" --gh-cmd "$PWD/gh-read")
+rc=0
+"$1" "${args[@]}" --expected-base "$base" >out || rc=$?
+if [[ "$(git rev-parse main)" != "$advanced" ]]; then
+    echo "The base-pinned call changed main after the concurrent commit" >&2
+    cat out >&2
+    exit 1
+fi
+test "$rc" = 5
+grep -q '^LOOM-MERGE-EXEC HOLD$' out
+grep -q 'cannot enforce the proven base' out
+"$1" "${args[@]}" >out
+grep -q '^LOOM-MERGE-EXEC DONE$' out
+test "$(git rev-parse main^1)" = "$advanced"
+test "$(git rev-parse main^2)" = "$head"
+"#;
+    let out = Command::new("bash")
+        .current_dir(tmp.path())
+        .env_clear()
+        .env("HOME", tmp.path())
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("LOOM_MERGE_MODE", "direct")
+        .args(["-c", script, "harness", env!("CARGO_BIN_EXE_loom-daemon")])
+        .arg(helpers)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
 /// #17231 through the real wrapper: a strict base's refusal on a BEHIND head

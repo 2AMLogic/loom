@@ -4,6 +4,7 @@
 //! (which is what a merge-queue repo without a Judge verdict gives).
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 
 use serde_json::{json, Value};
 
@@ -16,7 +17,9 @@ const TITLE: &str = "chore(loom): resync installed Loom to v1.2.3";
 
 struct Fake {
     title: String,
-    heads: RefCell<Vec<String>>,
+    states: RefCell<VecDeque<PrState>>,
+    /// Optional sequence of (head, base) snapshots for a changing PR.
+    revisions: RefCell<VecDeque<(&'static str, &'static str)>>,
     base: String,
     meta: Result<String, String>,
     tag: Result<bool, String>,
@@ -53,8 +56,21 @@ fn file(name: &str, sha: &str, status: &str) -> File {
 
 impl Fake {
     fn set_pin_file(&mut self, text: &str) {
+        self.set_pin_file_at(HEAD, text);
+    }
+
+    fn set_pin_file_at(&mut self, sha: &str, text: &str) {
+        self.modes
+            .push((crate::resync_pin::IGNORE_FILE.into(), sha.into(), "100644".into()));
         self.texts
-            .push((crate::resync_pin::IGNORE_FILE.into(), HEAD.into(), Some(text.into())));
+            .push((crate::resync_pin::IGNORE_FILE.into(), sha.into(), Some(text.into())));
+    }
+
+    fn set_base_codex_skill(&mut self, mode: &str, text: &str) {
+        self.modes
+            .push((CODEX_SKILL.into(), BASE.into(), mode.into()));
+        self.texts
+            .push((CODEX_SKILL.into(), BASE.into(), Some(text.into())));
     }
 
     /// A resync with one kept-set file (`.loom/hooks/guard-x.sh`) and one
@@ -62,7 +78,8 @@ impl Fake {
     fn ok() -> Self {
         Self {
             title: TITLE.to_string(),
-            heads: RefCell::new(vec![HEAD.to_string(), HEAD.to_string()]),
+            states: RefCell::default(),
+            revisions: RefCell::default(),
             base: BASE.to_string(),
             meta: Ok(r#"{"loom_version":"1.2.3"}"#.to_string()),
             tag: Ok(true),
@@ -96,16 +113,20 @@ impl Fake {
 
 impl Source for Fake {
     fn pr(&self, _: u32) -> Result<Pr, String> {
-        let mut heads = self.heads.borrow_mut();
-        let head_sha = if heads.len() > 1 {
-            heads.remove(0)
-        } else {
-            heads[0].clone()
-        };
+        let (head, base) = self
+            .revisions
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or((HEAD, &self.base));
         Ok(Pr {
+            state: self
+                .states
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(PrState::Open),
             title: self.title.clone(),
-            head_sha,
-            base_sha: self.base.clone(),
+            head_sha: head.into(),
+            base_sha: base.into(),
             changed_files: self.changed,
         })
     }
@@ -223,6 +244,13 @@ impl Source for Fake {
         if self.fail_reads.iter().any(|(p, s)| p == path && s == sha) {
             return Err("HTTP 502".to_string());
         }
+        // A non-tree parent cannot be traversed by the Git Trees API. The
+        // Contents API can still respond with a plain 404 for the requested path.
+        for (parent, revision, mode) in &self.modes {
+            if revision == sha && mode != "040000" && path.starts_with(&format!("{parent}/")) {
+                return Err(format!("cannot traverse tree entry {parent}"));
+            }
+        }
         Ok(self
             .modes
             .iter()
@@ -241,7 +269,7 @@ fn why(v: &Verdict) -> &str {
 #[test]
 fn kind_upstream_names_the_canonical_owner_of_each_repo() {
     assert_eq!(Kind::Loom.upstream(), "2AMLogic/loom");
-    assert_eq!(Kind::RepoSkills.upstream(), "rjwalters/repo");
+    assert_eq!(Kind::RepoSkills.upstream(), "2AMLogic/repo");
 }
 
 #[test]
@@ -252,6 +280,8 @@ fn a_byte_identical_resync_is_eligible_and_records_the_kept_set_file() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            base: BASE.to_string(),
+            requires_base_pin: false,
             record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -333,6 +363,8 @@ fn a_test_under_scripts_tests_is_compared_not_refused_as_a_gate_path() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            base: BASE.to_string(),
+            requires_base_pin: false,
             record: vec![(t.to_string(), "t1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -376,6 +408,8 @@ fn a_repo_skills_bump_is_proved_against_the_repo_tag() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            base: BASE.to_string(),
+            requires_base_pin: false,
             record: vec![(".claude/skills/repo/hooks/guard-y.sh".to_string(), "r1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -397,6 +431,266 @@ fn a_repo_skills_bump_is_proved_against_the_repo_tag() {
     let mut f = repo_skills();
     f.files = Ok(vec![file(".loom/hooks/guard-x.sh", "b1", "modified")]);
     assert!(why(&evaluate(&f, 1)).contains("outside the install set"));
+}
+
+const CLAUDE_GUIDE: &str = ".claude/skills/repo/references/guard-config.md";
+const CODEX_GUIDE: &str = ".agents/skills/repo/references/guard-config.md";
+const CODEX_SKILL: &str = ".agents/skills/repo/SKILL.md";
+const MANAGED_SKILL: &str = "# Repo Skills\n<!-- repo-skills:codex-managed -->\n";
+
+fn repo_skills_reference(path: &str) -> Fake {
+    let mut f = repo_skills();
+    f.files = Ok(vec![file(path, "ref1", "modified")]);
+    f.upstream = vec![("skills/repo/references/guard-config.md".into(), "ref1".into())];
+    f
+}
+
+#[test]
+fn repo_skills_references_require_the_shared_tag_blob() {
+    for path in [CLAUDE_GUIDE, CODEX_GUIDE] {
+        let mut f = repo_skills_reference(path);
+        f.files = Ok(vec![file(path, "ref1", "added")]);
+        f.set_base_codex_skill("100644", MANAGED_SKILL);
+        for check in [evaluate, evaluate_strict] {
+            assert!(
+                matches!(check(&f, 1), Verdict::Eligible { requires_base_pin: true, record, .. }
+                if record == [(path.into(), "ref1".into())]),
+                "{path}"
+            );
+        }
+        f.files = Ok(vec![file(path, "rendered", "modified")]);
+        for check in [evaluate, evaluate_strict] {
+            assert_eq!(
+                why(&check(&f, 1)),
+                format!("{path} differs from v1.2.3:skills/repo/references/guard-config.md")
+            );
+        }
+    }
+    for path in [
+        ".agents/skills/repo/references/nested/guard.md",
+        ".agents/skills/repo/references/.guard.md",
+        ".claude/skills/repo/references/guard.sh",
+        ".agents/skills/repo-other/references/guard.md",
+    ] {
+        assert_eq!(repo_skills_upstream_path(path), None, "{path}");
+    }
+}
+
+#[test]
+fn a_non_kept_reference_in_a_mixed_bump_is_compared_and_recorded() {
+    for dir in [".claude/skills/repo", ".agents/skills/repo"] {
+        let path = format!("{dir}/references/deps-reference.md");
+        let upstream = "skills/repo/references/deps-reference.md";
+        let mut f = repo_skills(); // includes the kept guard hook
+        f.set_base_codex_skill("100644", MANAGED_SKILL);
+        f.files
+            .as_mut()
+            .unwrap()
+            .push(file(&path, "ref1", "modified"));
+        f.changed = 2;
+        f.upstream.push((upstream.into(), "different".into()));
+        assert_eq!(why(&evaluate(&f, 1)), format!("{path} differs from v1.2.3:{upstream}"));
+        f.upstream.last_mut().unwrap().1 = "ref1".into();
+        assert!(
+            matches!(evaluate(&f, 1), Verdict::Eligible { requires_base_pin: true, record, .. }
+            if record.contains(&(path, "ref1".into())) && record.len() == 2)
+        );
+    }
+}
+
+#[test]
+fn repo_skills_pinned_guides_hold_even_when_they_match_the_tag() {
+    for list in [".claude/skills/repo/resync-ignore", ".repo/resync-ignore"] {
+        for guide in [CLAUDE_GUIDE, CODEX_GUIDE] {
+            let directory = guide.strip_suffix("guard-config.md").unwrap();
+            let held = format!("{guide} is pinned in {list}");
+            for (pin, expected) in [
+                (guide, held.as_str()),
+                (directory, held.as_str()),
+                (directory.trim_end_matches('/'), "ELIGIBLE"),
+            ] {
+                let mut f = repo_skills_reference(guide);
+                f.set_base_codex_skill("100644", MANAGED_SKILL);
+                f.modes.push((list.into(), BASE.into(), "100644".into()));
+                f.texts.push((
+                    list.into(),
+                    BASE.into(),
+                    Some(format!("# consumer pins\n  ./{pin}  # local copy")),
+                ));
+                for check in [evaluate, evaluate_strict] {
+                    assert_eq!(why(&check(&f, 1)), expected, "{list}: {pin}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn strict_repo_skills_proof_honors_loom_pins_at_either_revision() {
+    for (revision, sha) in [("base", BASE), ("head", HEAD)] {
+        let mut f = repo_skills_reference(CLAUDE_GUIDE);
+        assert_eq!(why(&evaluate_strict(&f, 1)), "ELIGIBLE");
+        f.set_pin_file_at(sha, CLAUDE_GUIDE);
+        assert_eq!(
+            why(&evaluate_strict(&f, 1)),
+            format!("{CLAUDE_GUIDE} is pinned in .loom/resync-ignore at {revision}"),
+        );
+        f.fail_reads
+            .push((crate::resync_pin::IGNORE_FILE.into(), sha.into()));
+        assert_eq!(
+            why(&evaluate_strict(&f, 1)),
+            format!(".loom/resync-ignore unreadable at {revision}"),
+        );
+    }
+}
+
+#[test]
+fn repo_skills_only_waives_an_absent_pin_list_when_its_tree_proves_absence() {
+    for list in [".claude/skills/repo/resync-ignore", ".repo/resync-ignore"] {
+        let parent = list.rsplit_once('/').unwrap().0;
+        for (entry, mode) in [
+            (parent, "120000"),
+            (list, "120000"),
+            (list, "040000"),
+            (list, "100644"),
+        ] {
+            let mut f = repo_skills_reference(CLAUDE_GUIDE);
+            // No text response, including for a regular file that the tree says exists.
+            f.modes.push((entry.into(), BASE.into(), mode.into()));
+            for check in [evaluate, evaluate_strict] {
+                let verdict = check(&f, 1);
+                assert!(why(&verdict).contains(list), "{entry} ({mode}): {verdict:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_repo_skills_base_change_invalidates_the_proof_with_the_same_head() {
+    for check in [evaluate, evaluate_strict] {
+        let f = repo_skills_reference(CLAUDE_GUIDE);
+        f.revisions
+            .borrow_mut()
+            .extend([(HEAD, BASE), (HEAD, "new-base")]);
+        assert!(why(&check(&f, 1)).contains("base moved"));
+    }
+}
+
+#[test]
+fn a_base_change_after_proof_prevents_landing_on_stale_pins() {
+    let f = repo_skills_reference(CLAUDE_GUIDE);
+    f.revisions
+        .borrow_mut()
+        .extend([(HEAD, BASE), (HEAD, BASE), (HEAD, "new-base")]);
+    let fx = Fx::new(Checks::Green, Ok(()));
+    let out = land(&f, &fx, 1);
+    assert!(matches!(&out, Waived::Lane(why) if why.contains("base moved")), "{out:?}");
+    assert!(fx.merged.take().is_none() && fx.comments.borrow().is_empty());
+    assert!(fx.labels.borrow().is_empty());
+}
+
+#[test]
+fn a_base_change_during_labeling_withdraws_the_waiver_before_merge() {
+    let f = repo_skills_reference(CLAUDE_GUIDE);
+    f.revisions
+        .borrow_mut()
+        .extend([(HEAD, BASE), (HEAD, BASE), (HEAD, BASE), (HEAD, "new-base")]);
+    let fx = Fx::new(Checks::Green, Ok(()));
+    let out = land(&f, &fx, 1);
+    assert!(matches!(&out, Waived::Lane(why) if why.contains("base moved")), "{out:?}");
+    assert!(fx.merged.take().is_none() && fx.comments.borrow().is_empty());
+    assert_eq!(
+        *fx.labels.borrow(),
+        [
+            (vec!["loom:pr".into()], vec![]),
+            (vec![], vec!["loom:pr".into()])
+        ]
+    );
+}
+
+#[test]
+fn strict_loom_pin_policy_also_requires_proven_absence() {
+    let mut f = Fake::ok();
+    f.modes.push((".loom".into(), HEAD.into(), "120000".into()));
+    assert_eq!(why(&evaluate_strict(&f, 1)), ".loom/resync-ignore unreadable at head");
+}
+
+#[test]
+fn repo_skills_requires_the_consumers_pin_policy() {
+    for list in [".claude/skills/repo/resync-ignore", ".repo/resync-ignore"] {
+        let mut f = repo_skills_reference(CLAUDE_GUIDE);
+        f.fail_reads.push((list.into(), BASE.into()));
+        for check in [evaluate, evaluate_strict] {
+            assert!(why(&check(&f, 1)).contains(&format!("{list} unreadable at base")));
+        }
+        let mut f = repo_skills_reference(CLAUDE_GUIDE);
+        f.files
+            .as_mut()
+            .unwrap()
+            .push(file(list, "policy", "modified"));
+        f.changed = 2;
+        for check in [evaluate, evaluate_strict] {
+            assert!(why(&check(&f, 1)).contains(&format!("{list} is a consumer-owned pin list")));
+        }
+    }
+    let mut f = repo_skills_reference(CLAUDE_GUIDE);
+    f.base.clear();
+    for check in [evaluate, evaluate_strict] {
+        assert!(matches!(check(&f, 1), Verdict::NotEligible(_)));
+    }
+}
+
+#[test]
+fn repo_skills_requires_a_managed_codex_skill_at_the_base() {
+    for entry in [
+        None,
+        Some(("100644", "A consumer skill mentioning repo-skills:codex-managed")),
+        Some(("120000", MANAGED_SKILL)),
+    ] {
+        let mut f = repo_skills_reference(CODEX_GUIDE);
+        if let Some((mode, text)) = entry {
+            f.set_base_codex_skill(mode, text);
+        }
+        // A marker supplied by the PR cannot establish pre-existing ownership.
+        f.texts
+            .push((CODEX_SKILL.into(), HEAD.into(), Some(MANAGED_SKILL.into())));
+        for check in [evaluate, evaluate_strict] {
+            assert!(why(&check(&f, 1)).contains(CODEX_SKILL));
+        }
+        f.files = Ok(vec![file(CLAUDE_GUIDE, "ref1", "added")]);
+        for check in [evaluate, evaluate_strict] {
+            assert!(matches!(check(&f, 1), Verdict::Eligible { .. }));
+        }
+    }
+    let mut f = repo_skills_reference(CODEX_GUIDE);
+    f.fail_reads.push((CODEX_SKILL.into(), BASE.into()));
+    for check in [evaluate, evaluate_strict] {
+        assert!(why(&check(&f, 1)).contains(&format!("{CODEX_SKILL} unreadable at base")));
+    }
+}
+
+#[test]
+fn repo_skills_generated_files_have_no_byte_copy_proof() {
+    for path in [
+        ".agents/skills/repo/SKILL.md",
+        ".agents/skills/repo-guard/SKILL.md",
+        ".agents/skills/repo/install-metadata.json",
+    ] {
+        let mut f = repo_skills();
+        f.set_base_codex_skill("100644", MANAGED_SKILL);
+        f.files = Ok(vec![file(path, "generated", "modified")]);
+        assert_eq!(why(&evaluate_strict(&f, 1)), format!("{path} is installer-generated"));
+    }
+    let mut f = repo_skills();
+    f.files = Ok(vec![file(
+        ".agents/skills/repo-guard/SKILL.md",
+        "generated",
+        "modified",
+    )]);
+    assert_eq!(
+        why(&evaluate(&f, 1)),
+        ".agents/skills/repo-guard/SKILL.md is installer-generated"
+    );
 }
 
 #[test]
@@ -521,6 +815,8 @@ fn settings_json_that_is_exactly_the_installers_hook_wiring_is_eligible() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            base: BASE.to_string(),
+            requires_base_pin: false,
             record: vec![(SETTINGS.to_string(), "s1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -1137,6 +1433,8 @@ fn a_labels_block_confined_to_the_managed_block_and_equal_to_the_tags_is_eligibl
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            base: BASE.to_string(),
+            requires_base_pin: false,
             record: vec![
                 (LABELS.to_string(), "l1".to_string()),
                 (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
@@ -1293,6 +1591,8 @@ fn a_gitignore_that_only_adds_the_daemons_own_patterns_is_eligible() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            base: BASE.to_string(),
+            requires_base_pin: false,
             record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -1405,6 +1705,8 @@ fn a_gitignore_exactly_as_the_installer_refreshes_the_block_is_eligible() {
             Verdict::Eligible {
                 tag: "v1.2.3".to_string(),
                 head: HEAD.to_string(),
+                base: BASE.to_string(),
+                requires_base_pin: false,
                 record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
                 gate_paths_included: false,
                 meta_admitted: None,
@@ -1589,6 +1891,8 @@ fn an_agents_hooks_json_that_is_the_base_plus_the_releases_bundle_is_eligible() 
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            base: BASE.to_string(),
+            requires_base_pin: false,
             record: vec![
                 (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
                 (BRIDGE.to_string(), BRIDGE_BLOB.to_string()),
@@ -1890,13 +2194,21 @@ fn the_agents_hooks_json_carve_out_is_the_loom_proofs_alone() {
 #[test]
 fn a_head_that_moves_while_reading_holds() {
     let f = Fake::ok();
-    *f.heads.borrow_mut() = vec![HEAD.to_string(), "bbbb".to_string()];
+    f.revisions
+        .borrow_mut()
+        .extend([(HEAD, BASE), ("bbbb", BASE)]);
     assert_eq!(why(&evaluate(&f, 1)), "head moved while reading");
 }
 
+// Most fixtures exercise the direct landing route.
+fn land(src: &dyn Source, landing: &dyn Landing, number: u32) -> Waived {
+    super::land(src, landing, number, MergeMode::Direct)
+}
+
 struct Fx {
+    supports_base_pin: bool,
     checks: Checks,
-    merge: Result<(), String>,
+    merge: Result<MergeOutcome, String>,
     comments: RefCell<Vec<String>>,
     labels: RefCell<Vec<(Vec<String>, Vec<String>)>>,
     merged: Cell<Option<String>>,
@@ -1906,8 +2218,9 @@ struct Fx {
 impl Fx {
     fn new(checks: Checks, merge: Result<(), String>) -> Self {
         Self {
+            supports_base_pin: true,
             checks,
-            merge,
+            merge: merge.map(|()| MergeOutcome::Applied),
             comments: RefCell::default(),
             labels: RefCell::default(),
             merged: Cell::new(None),
@@ -1917,6 +2230,10 @@ impl Fx {
 }
 
 impl Landing for Fx {
+    fn supports_base_pin(&self) -> bool {
+        self.supports_base_pin
+    }
+
     fn checks(&self, _: u32, head: &str) -> Checks {
         assert_eq!(head, HEAD, "checks are read on the proven head");
         self.checks.clone()
@@ -1935,10 +2252,87 @@ impl Landing for Fx {
         self.comments.borrow_mut().push(body.to_string());
         Ok(())
     }
-    fn merge(&self, _: u32, head: &str) -> Result<(), String> {
+    fn merge(
+        &self,
+        _: u32,
+        head: &str,
+        required_base: Option<&str>,
+    ) -> Result<MergeOutcome, String> {
+        if let Some(base) = required_base {
+            assert!(self.supports_base_pin);
+            assert_eq!(base, BASE, "merge receives the proven base");
+        }
         self.merged.set(Some(head.to_string()));
         self.merge.clone()
     }
+}
+
+#[test]
+fn github_holds_a_new_reference_proof_and_keeps_the_standing_release_waivers() {
+    let root = tempfile::tempdir().unwrap();
+    let gh = crate::fleet_sync::workspace_resync::waiver_gh::Gh::new(root.path(), "owner/repo");
+    let fx = Fx {
+        supports_base_pin: gh.supports_base_pin(),
+        ..Fx::new(Checks::Green, Ok(()))
+    };
+    let outcome = land(&repo_skills_reference(CLAUDE_GUIDE), &fx, 1);
+    assert!(fx.labels.borrow().is_empty());
+    assert!(fx.merged.take().is_none());
+    assert!(fx.comments.borrow().is_empty());
+    assert_eq!(outcome.word(), "handed-to-lane");
+    assert!(outcome.reason().contains("cannot enforce the proven base"));
+    for existing in [Fake::ok(), repo_skills()] {
+        assert!(matches!(land(&existing, &fx, 1), Waived::Landed(_)));
+        assert_eq!(fx.merged.take().as_deref(), Some(HEAD));
+    }
+}
+
+#[test]
+fn queue_mode_passes_only_standing_proofs_without_making_direct_writes() {
+    let fx = Fx::new(Checks::Green, Ok(()));
+    for existing in [Fake::ok(), repo_skills()] {
+        assert_eq!(
+            super::land(&existing, &fx, 1, MergeMode::Queue),
+            Waived::QueueProof(HEAD.into())
+        );
+    }
+    let mut changed = Fake::ok();
+    changed.upstream[1].1 = "different".into();
+    for held in [changed, repo_skills_reference(CLAUDE_GUIDE)] {
+        assert!(matches!(super::land(&held, &fx, 1, MergeMode::Queue), Waived::Lane(_)));
+    }
+    assert!(
+        fx.merged.take().is_none()
+            && fx.comments.borrow().is_empty()
+            && fx.labels.borrow().is_empty()
+    );
+}
+
+#[test]
+fn terminal_prs_never_earn_a_waiver_receipt_or_take_the_review_lane() {
+    let f = Fake::ok();
+    let mut fx = Fx::new(Checks::Green, Ok(()));
+    for states in [
+        vec![PrState::Closed],
+        vec![PrState::Merged],
+        vec![PrState::Open, PrState::Merged],
+        vec![PrState::Open, PrState::Open, PrState::Merged],
+    ] {
+        f.states.borrow_mut().extend(states);
+        assert!(matches!(land(&f, &fx, 1), Waived::Terminal(_)));
+    }
+    f.states
+        .borrow_mut()
+        .extend([PrState::Open, PrState::Merged]);
+    f.revisions
+        .borrow_mut()
+        .extend([(HEAD, BASE), (HEAD, "advanced-by-merge")]);
+    assert!(matches!(land(&f, &fx, 1), Waived::Terminal(_)));
+    assert!(fx.merged.take().is_none() && fx.labels.borrow().is_empty());
+    fx.merge = Ok(MergeOutcome::Terminal("concurrent merge".into()));
+    assert!(matches!(land(&f, &fx, 1), Waived::Terminal(_)));
+    assert!(fx.comments.borrow().is_empty());
+    assert_eq!(*fx.labels.borrow(), [(vec!["loom:pr".into()], vec![])]);
 }
 
 #[test]
@@ -2050,6 +2444,8 @@ fn a_version_bump_resync_lands_with_the_install_metadata_exception_in_its_record
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            base: BASE.to_string(),
+            requires_base_pin: false,
             record: vec![
                 (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
                 (".loom/docs/readme.md".to_string(), "b2".to_string()),
@@ -2322,6 +2718,8 @@ fn a_symlinked_role_whose_head_is_the_targets_blob_is_eligible() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            base: BASE.to_string(),
+            requires_base_pin: false,
             record: vec![(JUDGE_CI_RED_ROLE.to_string(), JUDGE_CI_RED_TARGET_BLOB.to_string())],
             gate_paths_included: true,
             meta_admitted: None,
@@ -2465,6 +2863,8 @@ fn byte_identical_gate_role_and_skill_files_waive_non_strict_too() {
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            base: BASE.to_string(),
+            requires_base_pin: false,
             record: vec![
                 (".loom/scripts/merge-pr.sh".to_string(), "g1".to_string()),
                 (".claude/commands/loom/champion-pr-merge.md".to_string(), "g4".to_string()),
@@ -2544,6 +2944,8 @@ fn byte_identical_single_file_surfaces_waive_strict_and_non_strict() {
     let eligible = |record| Verdict::Eligible {
         tag: "v1.2.3".to_string(),
         head: HEAD.to_string(),
+        base: BASE.to_string(),
+        requires_base_pin: false,
         record,
         gate_paths_included: false,
         meta_admitted: None,
@@ -2775,20 +3177,23 @@ fn a_renamed_or_removed_install_metadata_is_not_exempt() {
 }
 
 #[test]
-fn red_or_pending_checks_take_the_lane_without_a_comment_or_label() {
+fn direct_and_queue_waivers_require_green_checks_on_the_proven_head() {
     for why in [
-        "LOOM-CHECKS-RED aaaa build",
+        "LOOM-CHECKS-RED aaaa optional-lint",
         "LOOM-CHECKS-TIMEOUT aaaa build",
+        "checks unreadable",
     ] {
-        let fx = Fx::new(Checks::NotGreen(why.to_string()), Ok(()));
-        let out = land(&Fake::ok(), &fx, 1);
-        assert_eq!(out.word(), "handed-to-lane");
-        assert!(out.reason().contains(why), "{out:?}");
-        assert!(
-            fx.merged.take().is_none()
-                && fx.comments.borrow().is_empty()
-                && fx.labels.borrow().is_empty()
-        );
+        for mode in [MergeMode::Direct, MergeMode::Queue] {
+            let fx = Fx::new(Checks::NotGreen(why.into()), Ok(()));
+            let out = super::land(&Fake::ok(), &fx, 1, mode);
+            assert!(
+                matches!(&out, Waived::Lane(reason) if reason.contains(why)),
+                "{mode:?}: {out:?}"
+            );
+            assert!(fx.merged.take().is_none());
+            assert!(fx.comments.borrow().is_empty());
+            assert!(fx.labels.borrow().is_empty());
+        }
     }
 }
 
@@ -2863,6 +3268,8 @@ fn a_retired_regular_file_removal_is_admitted_strict_and_never_recorded_as_a_byt
     let eligible = |retired_removed: Vec<String>| Verdict::Eligible {
         tag: "v1.2.3".to_string(),
         head: HEAD.to_string(),
+        base: BASE.to_string(),
+        requires_base_pin: false,
         record: record.clone(),
         gate_paths_included: false,
         meta_admitted: None,
@@ -2877,6 +3284,8 @@ fn a_retired_regular_file_removal_is_admitted_strict_and_never_recorded_as_a_byt
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            base: BASE.to_string(),
+            requires_base_pin: false,
             record: vec![(".loom/hooks/guard-x.sh".to_string(), "b1".to_string())],
             gate_paths_included: false,
             meta_admitted: None,
@@ -2908,7 +3317,7 @@ fn an_annotated_pin_blocks_an_otherwise_eligible_retirement() {
         f.set_pin_file(&format!("  # local overrides\n\n  {pin}  # maintained here\n"));
         assert_eq!(
             evaluate_strict(&f, 1),
-            Verdict::NotEligible(format!("{RETIRED} is pinned in .loom/resync-ignore")),
+            Verdict::NotEligible(format!("{RETIRED} is pinned in .loom/resync-ignore at head")),
             "{pin}"
         );
     }
@@ -3385,7 +3794,9 @@ fn every_pin_spelling_blocks_a_retired_generated_skill_removal() {
         f.set_pin_file(&format!("{pin} # keep local skill\n"));
         assert_eq!(
             evaluate_strict(&f, 1),
-            Verdict::NotEligible(format!("{RETIRED_SKILL} is pinned in .loom/resync-ignore")),
+            Verdict::NotEligible(format!(
+                "{RETIRED_SKILL} is pinned in .loom/resync-ignore at head"
+            )),
             "{pin}"
         );
     }
@@ -3409,6 +3820,8 @@ fn a_mode_only_change_whose_pr_listing_omits_the_blob_sha_resolves_it_at_head() 
         Verdict::Eligible {
             tag: "v1.2.3".to_string(),
             head: HEAD.to_string(),
+            base: BASE.to_string(),
+            requires_base_pin: false,
             record: vec![
                 (".loom/hooks/guard-x.sh".to_string(), "b1".to_string()),
                 (".loom/docs/readme.md".to_string(), "b2".to_string()),

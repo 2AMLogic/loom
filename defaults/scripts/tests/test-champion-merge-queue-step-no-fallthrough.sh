@@ -36,16 +36,17 @@ ncomments() { grep -c 'champion:merge-queue-stall' "$TMP/comments" 2>/dev/null |
 
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/bin" "$TMP/.loom/scripts"
+export TMPDIR="$TMP"
+source "$SCRIPT_DIR/lib/champion-merge-pass.sh"
+git init -q -b main "$TMP"
+CHAMPION_STATE_DIR=$(cd "$TMP" && champion_test_state_dir) || exit 1
+trap 'rm -rf "$TMP" "$CHAMPION_STATE_DIR"' EXIT
 
 # Step 3 block = the bash fence containing the `merge-queue step` call.
 awk '/^```bash$/{buf="";inb=1;next} /^```$/{if(inb&&buf~/merge-queue step/){printf "%s",buf;exit} inb=0} inb{buf=buf $0 "\n"}' "$DOC" > "$TMP/step3.sh"
 [[ -s "$TMP/step3.sh" ]] || { echo "FAIL: could not extract Step 3 block"; exit 1; }
 bash -n "$TMP/step3.sh" || { echo "FAIL: Step 3 block is not valid bash"; exit 1; }
 
-cat > "$TMP/bin/git" <<'S'
-#!/usr/bin/env bash
-exit 0
-S
 # gh: head read prints $FAKE_HEAD; `pr comment` appends to $TMP/comments;
 # `pr view --json comments` returns what was posted (for the dedup check).
 cat > "$TMP/bin/gh" <<S
@@ -60,7 +61,7 @@ exit 0
 S
 cat > "$TMP/.loom/scripts/merge-pr.sh" <<'S'
 #!/usr/bin/env bash
-echo DIRECT_MERGE_CALLED
+echo "DIRECT_MERGE_CALLED $*"
 exit 0
 S
 chmod +x "$TMP"/bin/* "$TMP/.loom/scripts/merge-pr.sh"
@@ -72,19 +73,22 @@ CLAP_MQ=$'error: unrecognized subcommand \'merge-queue\'\n\n  tip: a similar sub
 #   -> $out = the block's combined output. Comments persist across cases
 #   unless reset_comments is called.
 run_case() {
+  : > "$TMP/queue-call"
   printf '%s' "$1" > "$TMP/step.out"; printf '%s' "$2" > "$TMP/step.err"
   printf '%s' "${4-}" > "$TMP/mode.out"
   cat > "$TMP/bin/loom-daemon" <<S
 #!/usr/bin/env bash
 case "\$*" in
-  "forge merge-queue step "*) cat "$TMP/step.out"; cat "$TMP/step.err" >&2; exit $3 ;;
+  "forge merge-queue step "*) echo "\$*" > "$TMP/queue-call"; cat "$TMP/step.out"; cat "$TMP/step.err" >&2; exit $3 ;;
   "forge merge-queue mode") cat "$TMP/mode.out"; exit ${5:-0} ;;
   "champion-hold classify "*) echo "LOOM-CHAMPION-HOLD state=clear pr=42 detail=-"; exit 0 ;; # #11932
 esac
 echo "unexpected loom-daemon \$*" >&2; exit 99
 S
   chmod +x "$TMP/bin/loom-daemon"
-  out=$( cd "$TMP" && PATH="$TMP/bin:$PATH" bash "$TMP/step3.sh" 42 2>&1 )
+  local pass
+  pass=$(champion_test_ordinary_pass 42 "${FAKE_HEAD:-deadbeefdeadbeefdeadbeefdeadbeefdeadbeef}")
+  out=$( cd "$TMP" && PATH="$TMP/bin:$PATH" bash "$TMP/step3.sh" 42 "$pass" 2>&1 )
 }
 reset_comments() { rm -f "$TMP/comments"; }
 
@@ -183,7 +187,7 @@ run_case $'LOOM-MERGE-QUEUE-REFUSED pr=42\nmerge-queue: handoff of PR #42 refuse
 check "an untyped REFUSED -> still a stall, with one notice" \
   eval 'hasnt DIRECT_MERGE_CALLED && has CHAMPION-MERGE-QUEUE-STALL && hasnt BROKER-UNAVAILABLE && [[ $(ncomments) -eq 1 ]]'
 
-export FAKE_HEAD=cafef00d
+export FAKE_HEAD=cafef00dcafef00dcafef00dcafef00dcafef00d
 run_case "$UND" '' 3
 check "new head -> a fresh notice" \
   eval '[[ $(ncomments) -eq 2 ]] && grep -q "sha=cafef00d" "$TMP/comments"'

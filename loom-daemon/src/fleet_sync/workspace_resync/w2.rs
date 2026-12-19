@@ -550,8 +550,8 @@ impl Step<'_, '_> {
     }
 
     /// Land the resync PR on the waiver proof (#13487), or leave it to the
-    /// ordinary lane: `loom:review-requested` (only on a PR this pass opened,
-    /// `label_lane`), then the merge-queue hand-off (#13268). The proof is
+    /// guarded queue handoff (#13268). An open PR this pass created that still
+    /// needs review receives `loom:review-requested` (`label_lane`). The proof is
     /// the daemon's own; the host gate is read again first, so a pause or a
     /// roll that began since the push holds it.
     fn land_pr(&self, number: Option<u64>, head: &str, rule: String, label_lane: bool) -> String {
@@ -576,10 +576,24 @@ impl Step<'_, '_> {
             LandingPath::Waiver,
             landing_span::waiver_outcome(&waived),
         );
-        if matches!(waived, Waived::Landed(_)) {
+        let proven_head = match &waived {
+            Waived::Landed(_) | Waived::Terminal(_) => return format!("{rule}; {note}"),
+            Waived::QueueProof(head) => Some(head.as_str()),
+            Waived::Lane(_) | Waived::Held(_) => None,
+        };
+        let Some(n) = number.and_then(|n| u32::try_from(n).ok()) else {
             return format!("{rule}; {note}");
-        }
-        if let (Some(n), true) = (number, label_lane) {
+        };
+        let landed = (self.env.land)(self.root, nwo, n, proven_head);
+        log::info!("workspace_resync: {nwo}: resync PR #{n}: landing {landed:?}");
+        landing_span::emit(
+            nwo,
+            number,
+            proven_head.unwrap_or(head),
+            LandingPath::QueueHandoff,
+            landing_span::queue_outcome(&landed),
+        );
+        if label_lane && !matches!(landed, Landed::Merged | Landed::Queued) {
             // The label Judge and then Champion work from. A failure leaves a
             // PR a person can label; it is not worth abandoning the route.
             let labelled = self.claimant.write.write(
@@ -591,28 +605,7 @@ impl Step<'_, '_> {
                 log::warn!("workspace_resync: {nwo}: could not label resync PR #{n}");
             }
         }
-        format!("{}; {note}", self.land(number, head, rule))
-    }
-
-    /// Hand the open resync PR to the merge queue from the daemon (#13268),
-    /// and say how that stands after `rule`. Never an error: a PR that cannot
-    /// land yet (no Judge approval, a red check) is retried on the next pass,
-    /// and the Champion's installed path stays as the other way in.
-    fn land(&self, number: Option<u64>, head: &str, rule: String) -> String {
-        let Some(n) = number.and_then(|n| u32::try_from(n).ok()) else {
-            return rule;
-        };
-        let nwo = &self.candidate.nwo;
-        let landed = (self.env.land)(self.root, nwo, n);
-        log::info!("workspace_resync: {nwo}: resync PR #{n}: landing {landed:?}");
-        landing_span::emit(
-            nwo,
-            number,
-            head,
-            LandingPath::QueueHandoff,
-            landing_span::queue_outcome(&landed),
-        );
-        format!("{rule}; landing: {}", landed_note(&landed))
+        format!("{rule}; landing: {}; {note}", landed_note(&landed))
     }
 }
 

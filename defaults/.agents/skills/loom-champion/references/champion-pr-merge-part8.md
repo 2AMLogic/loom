@@ -611,3 +611,16 @@ For each candidate PR, check ALL safety criteria in order. If any criterion fail
 run — but it is not dropped from the pass either. Run the **Held-PR Health
 Pass** (the `mergeable`, `recency` and `ci-green` criteria for reporting and routing), then continue to the next
 PR in the queue.
+
+In the shell that completed the criteria, record `ordinary` **only on an explicit
+pass independent of the resync waiver**, including a protected-merge admission.
+Supply the head that passed this evaluation. Run the function from “Resync waiver
+for the kept-set hold” using the pass token from “0. PR facts”:
+
+```bash
+champion_record_merge_decision ordinary "$EVALUATED_HEAD" || { echo "Hold: merge decision was not recorded"; exit 1; }
+```
+
+For a release waiver, the evaluator records `head-waiver` with the head, tag and
+blob records. Continue to Step 2 only after the remaining criteria pass. A
+`base-required` record holds the pass. A missing decision also holds.

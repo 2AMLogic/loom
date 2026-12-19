@@ -163,9 +163,8 @@ roll) is never satisfiable by a class. Revertability is red only for a one-way
 effect that happens on merge or roll, not for one an operator later triggers
 by hand. Absent `coversCriticalFiles`, nothing changes.
 
-**Resync waiver (#13096)**: the one exception to the kept-set hold is not a
-class and has no config key. A `chore(loom): resync installed Loom to vX` PR
-passes the `merge-risk` kept-set entries when `resync_waiver_eval` (a call to `loom-daemon forge resync-waiver`, the one implementation the daemon's own landing shares, #13487) proves every
+**Resync waiver (#13096)** checks installed content against its upstream source. A `chore(loom): resync installed Loom to vX` PR
+passes the kept-set entry when `resync_waiver_eval` (a call to `loom-daemon forge resync-waiver`, the implementation shared with the daemon's strict proof, #13487) proves every
 changed kept-set file has the same blob SHA as its `defaults/` counterpart at
 tag `vX` (the title and `.loom/install-metadata.json` must both name `X`;
 `.loom/roles/<f>` maps to `defaults/roles/<f>` and `.agents/skills/<f>` to
@@ -181,11 +180,14 @@ fail closed if the release cannot be read (operator ruling 2026-11-17,
 counterpart still holds, because the gate never waives a change to itself
 (#12945). Files under `.loom/scripts/tests/` are compared byte-for-byte rather
 than treated as gate paths (#13486). The same rule covers a Repo Skills bump PR (`Bump Repo Skills <from> -> <X.Y.Z>`, #13435)
-against the `rjwalters/repo` tag `vX.Y.Z`, mapped through that installer's copy lines; a bump that
+against the `2AMLogic/repo` tag `vX.Y.Z`, mapped through that installer's copy lines; a bump that
 changes `.claude/settings.json` holds, and its gate paths still hold outright (the ruling
 concerns Loom's own gate). After a resync PR merges, Step 3b closes open
-resync PRs for lower versions as superseded. The pre-merge
-comment lists the tag and each file's SHA. See `champion-pr-merge.md`
+resync PRs for lower versions as superseded. The proof lists the tag and each file's SHA.
+The standing release waiver pins the evaluated head and records the tag and blobs in
+the pre-merge comment. The added Repo Skills reference mappings require the
+consumer ownership and pins at the proven base, so their content-only result
+retains the protected hold on head-only merge and queue writes. See `champion-pr-merge.md`
 "Resync waiver for the kept-set hold".
 
 **Critical files only (#12648)**: `"criticalFilesOnly": true` narrows a class

@@ -54,7 +54,22 @@ PR_NUMBER=$1
 # "0. PR facts", NOT "$GH_READ": each bullet below claims a result from THIS
 # pass; a cached answer is restating from memory (#4613, "Cached forge reads").
 CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | sha256sum | cut -c1-12)
+[[ "${2:-}" =~ ^[[:alnum:]]{8}$ ]] || { echo "Hold: missing pass token"; exit 1; }
+PASS_DIR="/tmp/loom-champion/$CHAMPION_KEY/pass-pr-$PR_NUMBER.$2"
+PASS_HEAD=$(cat "$PASS_DIR/head") && [[ "$PASS_HEAD" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] &&
+  DECISION=$(cat "$PASS_DIR/decision") || { echo "Hold: missing merge decision"; exit 1; }
+HEAD_WAIVER_RE="^head-waiver $PASS_HEAD (v[0-9]+\.[0-9]+\.[0-9]+)"$'\n''(.+)$'
+RESYNC_BULLET=""
+if [[ "$DECISION" =~ $HEAD_WAIVER_RE ]]; then
+  TAG=${BASH_REMATCH[1]}; RECORD=${BASH_REMATCH[2]}
+  RESYNC_BULLET="- Kept-set hold waived (#13096, #13435) at upstream tag \`$TAG\` (blob SHAs):
+$(printf '%s\n' "$RECORD" | sed 's/^/  - /')
+<!-- champion:resync-waiver tag=$TAG -->"
+elif [[ "$DECISION" != "ordinary $PASS_HEAD" ]]; then
+  echo "Hold: no merge authorization for this pass"; exit 1
+fi
 PR_DATA=$(cat "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-$PR_NUMBER.json")
+[[ "$(jq -r '.headRefOid' <<<"$PR_DATA")" == "$PASS_HEAD" ]] || { echo "Hold: PR facts changed during this evaluation"; exit 1; }
 ADDITIONS=$(printf '%s\n' "$PR_DATA" | jq -r '.additions')
 DELETIONS=$(printf '%s\n' "$PR_DATA" | jq -r '.deletions')
 TOTAL_LINES=$((ADDITIONS + DELETIONS))
@@ -90,14 +105,6 @@ elif [ -n "${CRITERION3_PROTECTED_FILES:-}" ]; then
   CRITICAL_BULLET="Critical-file check (#3) passed by the protected-merge safeguards (#16712) — files: $CRITERION3_PROTECTED_FILES"
 else
   CRITICAL_BULLET="No critical files modified"
-fi
-
-# Resync waiver bullet (#13096): only when resync_waiver_eval returned ELIGIBLE in this pass.
-RESYNC_BULLET=""
-if [ "${RESYNC_WAIVER_RESULT:-}" = "ELIGIBLE" ]; then
-  RESYNC_BULLET="- Kept-set hold waived (#13096, #13435): resync / Repo Skills bump PR, every kept-set file byte-matches upstream tag \`$RESYNC_WAIVER_TAG\` (blob SHAs):
-$(printf '%s' "$RESYNC_WAIVER_RECORD" | sed 's/^/  - /')
-<!-- champion:resync-waiver tag=$RESYNC_WAIVER_TAG -->"
 fi
 
 # $HOLD_REVERSAL_BLOCK (the merge-risk criterion's sticky-hold precheck): empty when never
@@ -169,6 +176,9 @@ fi
 
 **Ordering invariant**: Step 2's comment is on the PR before this runs.
 
+Supply the PR number and this evaluation's pass token to the block. Ordinary
+and standing-waiver decisions pin the queue or direct merge to the evaluated head. A content-only decision retains the protected hold.
+
 **Protected merge (#16712)**: when this pass admitted the PR through the protected-merge safeguards (`PROTECTED_MERGE_RESULT=ADMIT`), prefix this block with `EXPECTED_HEAD=<PROTECTED_MERGE_HEAD>`. The admission, the two Judge approvals and the revert-watch registration are for that head only; the pin makes the direct merge (`--expected-head`) and the queue handoff (`--approved-sha`) refuse anything pushed after it.
 `merge-pr.sh` names no actor, so a merge without Step 2 looks like a human ran
 it (#4742).
@@ -189,14 +199,30 @@ git checkout main 2>/dev/null || true
 CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | sha256sum | cut -c1-12)
 PF="/tmp/loom-champion/$CHAMPION_KEY/pin-pr-$PR_NUMBER"; PIN=; PIN_PID=; { read -r PIN PIN_PID < "$PF"; } 2>/dev/null
 { [ -n "$(find "$PF" -mmin -60)" ] || { [ "${PIN_PID:-0}" -gt 1 ] && kill -0 "$PIN_PID" && [ -n "$(find "$PF" -mmin -1440)" ]; } || PIN=; } 2>/dev/null
-if [ -n "$PIN" ] && [ "${EXPECTED_HEAD:-}" != "$PIN" ]; then MERGE_RC=9; echo "CHAMPION-PIN-MISSING pr=$PR_NUMBER: set EXPECTED_HEAD=$PIN in this block; not merging";
+# Only a complete decision from this PR evaluation can reach either write path.
+DECISION=; PASS_HEAD=; OID='^([0-9a-f]{40}|[0-9a-f]{64})$'
+if [[ "${2:-}" =~ ^[[:alnum:]]{8}$ ]]; then
+  PASS_DIR="/tmp/loom-champion/$CHAMPION_KEY/pass-pr-$PR_NUMBER.$2"
+  if [[ -n "$(find "$PASS_DIR/head" -type f -mmin -30 2>/dev/null)" ]]; then
+    PASS_HEAD=$(cat "$PASS_DIR/head" 2>/dev/null)
+    DECISION=$(cat "$PASS_DIR/decision" 2>/dev/null)
+  fi
+fi
+HEAD_WAIVER_RE="^head-waiver $PASS_HEAD (v[0-9]+\.[0-9]+\.[0-9]+)"$'\n''(.+)$'
+WAIVER_BASE=${DECISION#"base-required $PASS_HEAD "}
+if [[ "$PASS_HEAD" =~ $OID && "$DECISION" == "base-required $PASS_HEAD $WAIVER_BASE" && "$WAIVER_BASE" =~ $OID ]]; then
+  MERGE_RC=5; echo "Resync waiver for PR #$PR_NUMBER: the forge cannot enforce the proven base at merge time. Kept-set hold applies."
+elif ! [[ "$PASS_HEAD" =~ $OID && ( "$DECISION" == "ordinary $PASS_HEAD" || "$DECISION" =~ $HEAD_WAIVER_RE ) ]]; then
+  MERGE_RC=9; echo "CHAMPION-WAIVER-PROOF-MISSING pr=$PR_NUMBER: missing or invalid merge decision for this pass"
+elif [ -n "$PIN" ] && [ "${EXPECTED_HEAD:-}" != "$PIN" ]; then MERGE_RC=9; echo "CHAMPION-PIN-MISSING pr=$PR_NUMBER: set EXPECTED_HEAD=$PIN in this block; not merging";
 # #11932: only `state=clear` (or exit 2: a daemon older than the verb) merges.
 elif HC=$(loom-daemon champion-hold classify --pr "$PR_NUMBER" 2>/dev/null); case "$? $HC" in "0 "*" state=clear "*|"2 ") false ;; esac; then MERGE_RC=10; echo "CHAMPION-HOLD-SKIP pr=$PR_NUMBER: ${HC:-unreadable}; not merging"
+elif [[ "${EXPECTED_HEAD:-$PASS_HEAD}" != "$PASS_HEAD" || ( "${CF_HANDOFF:-0}" == 1 && "${CF_HANDOFF_SHA:-}" != "$PASS_HEAD" ) ]]; then
+  MERGE_RC=9; echo "CHAMPION-DECISION-HEAD-MISMATCH pr=$PR_NUMBER: re-evaluate before merge"
 # #13321: a released critical-file handoff is pinned to the released head; a moved or unreadable head enqueues nothing.
 elif [ "${CF_HANDOFF:-0}" = 1 ] && [ "$(gh pr view "$PR_NUMBER" --json headRefOid -q .headRefOid 2>/dev/null)" != "${CF_HANDOFF_SHA:-unset}" ]; then MERGE_RC=9; echo "CHAMPION-HANDOFF-HEAD-MOVED pr=$PR_NUMBER: head != ${CF_HANDOFF_SHA:-unset}; not enqueued"; else
 # Queue mode (#10256): only a DIRECT first stdout line + rc 0 falls through.
-HEAD_SHA=${EXPECTED_HEAD:-$(gh pr view "$PR_NUMBER" --json headRefOid -q .headRefOid)}
-[ "${CF_HANDOFF:-0}" = 1 ] && HEAD_SHA=$CF_HANDOFF_SHA   # #13321: the released head, nothing else
+HEAD_SHA=$PASS_HEAD
 QE=$(mktemp); QOUT=$(loom-daemon forge merge-queue step "$PR_NUMBER" \
   --approved-sha "$HEAD_SHA" 2>"$QE"); QRC=$?; QWHY=$(head -n1 "$QE"); rm -f "$QE"
 MERGE_RC=0; QCOMPAT=
@@ -228,9 +254,8 @@ $QM" >/dev/null ;;
 esac
 fi
 
-# Forge-API merge: one call, head-SHA precondition (#5579). No wait, no re-date (#12063): GitHub gates required checks.
-[ "$MERGE_RC" -eq 0 ] && { \
-  ./.loom/scripts/merge-pr.sh "$PR_NUMBER" --auto ${EXPECTED_HEAD:+--expected-head "$EXPECTED_HEAD"} || MERGE_RC=$?; }
+# The same head protected the queue authorization above.
+[ "$MERGE_RC" -eq 0 ] && { ./.loom/scripts/merge-pr.sh "$PR_NUMBER" --auto --expected-head "$PASS_HEAD" || MERGE_RC=$?; }
 
 if [ "$MERGE_RC" -eq 7 ] || [ "$MERGE_RC" -eq 3 ] || [ "$MERGE_RC" -eq 4 ] || [ "$MERGE_RC" -eq 5 ] || [ "$MERGE_RC" -eq 8 ] || [ "$MERGE_RC" -eq 9 ] || [ "$MERGE_RC" -eq 10 ]; then
   # Not failures: nothing merged, no "Merge Failed" comment. See "exit codes 3-7".

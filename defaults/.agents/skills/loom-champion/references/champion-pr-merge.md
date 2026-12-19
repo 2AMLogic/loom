@@ -457,7 +457,20 @@ printf '%s\n' "$P" "$K" "$C" | jq -s '.[0] as $p | {labels: [$p.labels[] | {name
   createdAt: $p.created_at, updatedAt: $p.updated_at, additions: $p.additions, deletions: $p.deletions,
   commits: [.[1:-1][][] | {oid: .sha, committedDate: .commit.committer.date}], comments: .[-1]}' > "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" \
   || { rm -f "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json"; echo "SKIP #$PR_NUMBER: PR facts unread (or comments unauthenticated) — no merge, no comment"; continue; }  # single-PR step: outcome=skipped reason=facts_unread
+# Each pass gets a private directory. Keep the scratch root literal in write
+# targets so the worktree guard can verify their location before Bash runs.
+PASS_DIR=$(mktemp -d "/tmp/loom-champion/$CHAMPION_KEY/pass-pr-$PR_NUMBER.XXXXXXXX") &&
+  CHAMPION_PASS=${PASS_DIR##*.} &&
+  EVALUATED_HEAD=$(jq -er '.head.sha | select(test("^([0-9a-f]{40}|[0-9a-f]{64})$"))' <<<"$P") &&
+  printf '%s\n' "$EVALUATED_HEAD" > "/tmp/loom-champion/$CHAMPION_KEY/pass-pr-$PR_NUMBER.$CHAMPION_PASS/head" ||
+  { echo "SKIP #$PR_NUMBER: could not start a merge evaluation"; continue; }
+echo "CHAMPION_PASS=$CHAMPION_PASS EVALUATED_HEAD=$EVALUATED_HEAD"
 ```
+
+Carry this evaluation's printed eight-character `CHAMPION_PASS` literally into the
+merge-risk shell along with the printed evaluated head, and pass the token as argument 2 to Steps 2 and 3. A new evaluation uses a new
+directory. After the last step, use the literal pass directory path to remove
+its `head` and `decision` files, then remove the empty directory.
 
 The other blocks re-derive the path with the same `PR_FACTS=` line, because
 shell variables do not survive between tool calls. After the PR's last step
@@ -633,25 +646,3 @@ an array of classes, read from the **resolved effective config**
 class declared only in the fleet / repo-class tier is honoured and a class in the
 committed `.loom/config.json` still works; if the verb is missing or fails the
 committed file is read directly:
-
-```json
-{
-  "champion": {
-    "standingAuthorizations": [
-      {
-        "id": "guard-hooks",
-        "description": "Guard hook script changes, given Judge approval and green CI",
-        "filePatterns": [
-          ".loom/hooks/guard-*.sh",
-          "defaults/hooks/guard-*.sh"
-        ],
-        "conditions": ["judgeApproval", "greenCi"]
-      }
-    ]
-  }
-}
-```
-
-**No `champion.standingAuthorizations` key, an empty array, or a missing
-`.loom/config.json`** — this whole section is a no-op and the `merge-risk` criterion's
-behavior is byte-for-byte unchanged from before #6850.

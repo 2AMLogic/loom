@@ -269,6 +269,23 @@ fn base_modified_backs_off_5_then_10_then_fails_on_third_attempt() {
 }
 
 #[test]
+fn base_pinned_merges_hold_without_calling_the_head_only_endpoint() {
+    for method in ["squash", "merge", "rebase"] {
+        let inputs = Inputs {
+            expected_base: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+            merge_method: method.into(),
+            ..default_inputs()
+        };
+        let host = FakeHost::new(vec![ok_call()], vec![]);
+        let res = execute(&inputs, &host);
+        assert_eq!(res.exit_code(), 5);
+        assert!(matches!(res.outcome, Outcome::HeldBase { .. }));
+        assert!(host.merge_calls.borrow().is_empty());
+        assert!(host.update_calls.borrow().is_empty());
+    }
+}
+
+#[test]
 fn await_405_completes_on_recheck_without_second_merge_call() {
     let host = FakeHost::new(
         vec![err_call(b"Merge already in progress (HTTP 405)")],

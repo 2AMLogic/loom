@@ -236,6 +236,17 @@ fn s(v: &str) -> String {
     v.to_string()
 }
 
+/// Decode the lifecycle state from a GitHub pull request response.
+pub(crate) fn pr_state(v: &serde_json::Value) -> Result<PrState, String> {
+    let merged = v.get("merged").and_then(serde_json::Value::as_bool) == Some(true);
+    match (merged, v.get("state").and_then(serde_json::Value::as_str)) {
+        (true, _) => Ok(PrState::Merged),
+        (false, Some("open")) => Ok(PrState::Open),
+        (false, Some("closed")) => Ok(PrState::Closed),
+        (_, other) => Err(format!("unknown PR state {other:?}")),
+    }
+}
+
 /// Decode `GET repos/<nwo>/pulls/<n>`. Pure.
 ///
 /// # Errors
@@ -248,13 +259,7 @@ pub fn parse_snapshot(pr: u32, text: &str) -> Result<PrSnapshot, String> {
         .pointer("/head/sha")
         .and_then(serde_json::Value::as_str)
         .ok_or("PR has no head sha")?;
-    let merged = v.get("merged").and_then(serde_json::Value::as_bool) == Some(true);
-    let state = match (merged, v.get("state").and_then(serde_json::Value::as_str)) {
-        (true, _) => PrState::Merged,
-        (false, Some("open")) => PrState::Open,
-        (false, Some("closed")) => PrState::Closed,
-        (_, other) => return Err(format!("unknown PR state {other:?}")),
-    };
+    let state = pr_state(&v)?;
     let labels = v
         .get("labels")
         .and_then(serde_json::Value::as_array)
@@ -642,21 +647,32 @@ pub enum Landed {
 /// the merge itself.
 ///
 /// Narrowed by operator ruling r7-q35: a Judge verdict alone never enqueues.
-/// The landing needs (a) `proven`, the byte-identity proof held at this head,
+/// The landing needs (a) a byte-identity proof naming this head,
 /// or (b) a Champion clear recorded at the live head
 /// ([`super::clear_gate::gate`]); otherwise [`Landed::Waiting`].
 /// Any read failure is `Waiting` too.
 #[must_use]
-pub fn land_for_root(gh: &Path, root: &Path, pr: u32, proven: bool) -> Landed {
+pub fn land_for_root(gh: &Path, root: &Path, pr: u32, proven_head: Option<&str>) -> Landed {
     let gh_s = gh.to_string_lossy().to_string();
-    match with_live(gh, root, |ctx, forge| land(ctx, forge, &gh_s, pr, proven)) {
+    match with_live(gh, root, |ctx, forge| {
+        land(ctx, pr, proven_head, &|| {
+            super::preflight::github_preflight(&gh_s, &forge.nwo(), None)
+                .map(|c| c.required_checks)
+                .map_err(|e| format!("[{}] {e}", e.code()))
+        })
+    }) {
         Live::Direct => Landed::NotQueueMode("champion.mergeMode is direct".to_string()),
         Live::Unresolved(why) => Landed::NotQueueMode(why),
         Live::Ran(landed) => landed,
     }
 }
 
-fn land(ctx: &Ctx<'_>, forge: &GhLifecycleForge, gh: &str, pr: u32, proven: bool) -> Landed {
+pub(super) fn land(
+    ctx: &Ctx<'_>,
+    pr: u32,
+    proven_head: Option<&str>,
+    required: &dyn Fn() -> Result<Vec<String>, String>,
+) -> Landed {
     match reconcile_pr(ctx, pr) {
         Reconciled::Merged { .. } => return Landed::Merged,
         Reconciled::StillQueued { .. } => return Landed::Queued,
@@ -667,21 +683,17 @@ fn land(ctx: &Ctx<'_>, forge: &GhLifecycleForge, gh: &str, pr: u32, proven: bool
         Reconciled::Direct => return Landed::NotQueueMode("direct".to_string()),
         Reconciled::Continue(_) => {}
     }
-    let head = match forge.snapshot(pr) {
+    let head = match ctx.forge.snapshot(pr) {
         Ok(s) if s.state == PrState::Open => s.head_sha,
         Ok(s) => return Landed::Failed(format!("PR #{pr} is {}", s.state.as_str())),
         Err(e) => return Landed::Failed(e),
     };
-    if let Some(why) = super::clear_gate::gate(forge, pr, &head, proven) {
+    if let Some(why) =
+        super::clear_gate::gate(ctx.forge, pr, &head, proven_head == Some(head.as_str()))
+    {
         return Landed::Waiting(why);
     }
-    let nwo = forge.nwo();
-    let required = || {
-        super::preflight::github_preflight(gh, &nwo, None)
-            .map(|c| c.required_checks)
-            .map_err(|e| format!("[{}] {e}", e.code()))
-    };
-    match handoff(ctx, pr, &head, &required) {
+    match handoff(ctx, pr, &head, required) {
         Ok(_) => Landed::Queued,
         Err(HandoffFailure::Authz(HandoffError::Denied(why))) => Landed::Waiting(
             why.iter()

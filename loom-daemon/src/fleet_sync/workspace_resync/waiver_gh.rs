@@ -10,8 +10,10 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::waiver::{self, Checks, File, Kind, Landing, Pr, Source, Waived};
+use super::waiver::{self, Checks, File, Kind, Landing, MergeOutcome, Pr, Source, Waived};
 use crate::cmd_out::CmdOutcome;
+use crate::forge_cmd::{github_commit_sha, github_pr_base_tip};
+use crate::forge_merge_queue::{gh_lifecycle::pr_state, mode::resolve_merge_mode, ops::PrState};
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 use crate::self_spawn_log::output_tracked;
 
@@ -128,9 +130,12 @@ impl Source for Gh<'_> {
     fn pr(&self, number: u32) -> Result<Pr, String> {
         let v = self.json("resync_waiver.pr", &format!("repos/{}/pulls/{number}", self.nwo))?;
         Ok(Pr {
+            state: pr_state(&v)?,
             title: v["title"].as_str().ok_or("no title")?.to_string(),
             head_sha: v["head"]["sha"].as_str().ok_or("no head")?.to_string(),
-            base_sha: v["base"]["sha"].as_str().unwrap_or_default().to_string(),
+            base_sha: github_pr_base_tip(self.nwo, &v, |path| {
+                self.json("resync_waiver.base_tip", path)
+            })?,
             changed_files: usize::try_from(v["changed_files"].as_u64().ok_or("no count")?)
                 .map_err(|e| e.to_string())?,
         })
@@ -389,7 +394,23 @@ fn tree_mode(
     Err("empty tree path".into())
 }
 
+/// Only a successful snapshot for the requested commit can authorize a waiver.
+fn wait_checks_verdict(head: &str, success: bool, stdout: &[u8]) -> Checks {
+    let text = String::from_utf8_lossy(stdout);
+    match text.trim() {
+        "" => Checks::NotGreen("no verdict from wait-checks".into()),
+        line if success && line.strip_prefix("LOOM-CHECKS-GREEN ") == Some(head) => Checks::Green,
+        line => Checks::NotGreen(line.into()),
+    }
+}
+
 impl Landing for Gh<'_> {
+    fn supports_base_pin(&self) -> bool {
+        // An installed helper accepting two flags cannot add a base
+        // precondition to GitHub's head-only PR merge endpoint.
+        false
+    }
+
     fn checks(&self, _number: u32, head: &str) -> Checks {
         let Ok(exe) = std::env::current_exe() else {
             return Checks::NotGreen("cannot locate loom-daemon".to_string());
@@ -405,12 +426,9 @@ impl Landing for Gh<'_> {
             "0",
         ])
         .current_dir(self.root);
-        let out = output_tracked("workspace_resync_waiver_checks", &mut cmd);
-        let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-        match text.as_deref().map(str::trim) {
-            Ok(t) if t.starts_with("LOOM-CHECKS-GREEN") => Checks::Green,
-            Ok(t) if !t.is_empty() => Checks::NotGreen(t.to_string()),
-            _ => Checks::NotGreen("no verdict from wait-checks".to_string()),
+        match output_tracked("workspace_resync_waiver_checks", &mut cmd) {
+            Ok(out) => wait_checks_verdict(head, out.status.success(), &out.stdout),
+            Err(e) => Checks::NotGreen(format!("wait-checks failed: {e}")),
         }
     }
 
@@ -476,28 +494,91 @@ impl Landing for Gh<'_> {
         .map(|_| ())
     }
 
-    fn merge(&self, number: u32, head: &str) -> Result<(), String> {
-        let script = self.root.join(".loom/scripts/merge-pr.sh");
-        if !script.is_file() {
-            return Err("the repo has no .loom/scripts/merge-pr.sh".to_string());
+    fn merge(
+        &self,
+        number: u32,
+        head: &str,
+        required_base: Option<&str>,
+    ) -> Result<MergeOutcome, String> {
+        if required_base.is_some() {
+            return Err(crate::merge_pr::merge_exec::BASE_PIN_UNSUPPORTED.to_string());
         }
-        let out = Command::new(script)
-            .args([&number.to_string(), "--expected-head", head])
-            .current_dir(self.root)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| e.to_string())?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            let err = String::from_utf8_lossy(&out.stderr);
-            Err(err.lines().last().unwrap_or("non-zero exit").to_string())
+        merge_with_script(self.root, self.nwo, number, head, || {
+            self.json("resync_waiver.landed_head", &format!("repos/{}/pulls/{number}", self.nwo))
+        })
+    }
+}
+
+fn merge_with_script(
+    root: &Path,
+    nwo: &str,
+    number: u32,
+    head: &str,
+    read_pr: impl FnOnce() -> Result<Value, String>,
+) -> Result<MergeOutcome, String> {
+    let script = root.join(".loom/scripts/merge-pr.sh");
+    if !script.is_file() {
+        return Err("the repo has no .loom/scripts/merge-pr.sh".to_string());
+    }
+    let receipt = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+    let out = Command::new(script)
+        .env("LOOM_MERGE_WRITE_RECEIPT", receipt.path())
+        .args([&number.to_string(), "--expected-head", head])
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    // Read the terminal state even on helper failure: cleanup can fail
+    // after a merge, or another actor can win the race on the same head.
+    let pr = read_pr()?;
+    let ack = serde_json::from_reader(receipt.as_file()).unwrap_or(Value::Null);
+    match confirm_landing(nwo, number, head, &pr, &ack)? {
+        Some(outcome) => Ok(outcome),
+        None if out.status.success() => Err("merge-pr.sh returned with the PR still open".into()),
+        None => Err(String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .last()
+            .unwrap_or("non-zero exit")
+            .into()),
+    }
+}
+
+/// A successful pinned PUT and the resulting merge commit establish who
+/// landed this head. Older helpers and concurrent merges have no such receipt.
+fn confirm_landing(
+    repo: &str,
+    number: u32,
+    head: &str,
+    pr: &Value,
+    ack: &Value,
+) -> Result<Option<MergeOutcome>, String> {
+    match pr_state(pr)? {
+        PrState::Open => Ok(None),
+        PrState::Closed => Ok(Some(MergeOutcome::Terminal("PR is closed".into()))),
+        PrState::Merged => {
+            let commit = github_commit_sha(&pr["merge_commit_sha"]);
+            let applied = pr["head"]["sha"] == head
+                && ack["repo"] == repo
+                && ack["pr"] == number
+                && ack["head"] == head
+                && commit.is_some_and(|sha| ack["commit"] == sha);
+            Ok(Some(if applied {
+                MergeOutcome::Applied
+            } else {
+                MergeOutcome::Terminal(
+                    "PR is merged without a matching waiver write receipt".into(),
+                )
+            }))
         }
     }
 }
 
 /// The production `waive` hook.
 pub fn waive(root: &Path, nwo: &str, number: u32) -> Waived {
+    let mode = match resolve_merge_mode(root) {
+        Ok(mode) => mode.mode,
+        Err(err) => return Waived::Lane(format!("merge mode unreadable: {err}")),
+    };
     // The label, comment and merge below are daemon forge writes: scoped by
     // `write_scope` (#9548) here too, not only by the pass that calls this.
     if !crate::write_scope::gate_repo_with(
@@ -509,14 +590,16 @@ pub fn waive(root: &Path, nwo: &str, number: u32) -> Waived {
         return Waived::Held("the write scope does not allow this repo".to_string());
     }
     let gh = Gh::new(root, nwo);
-    waiver::land(&gh, &gh, number)
+    waiver::land(&gh, &gh, number, mode)
 }
 
 /// `loom-daemon forge resync-waiver <PR> [--repo OWNER/REPO]`: the proof for
 /// Champion's `resync_waiver_eval` (#13487). Exit 0 prints
-/// `RESYNC_WAIVER=ELIGIBLE`, `RESYNC_WAIVER_TAG=<tag>` and one
-/// `RESYNC_WAIVER_RECORD=<path>: <sha>` line per kept-set file; any other
-/// outcome exits 1 with `RESYNC_WAIVER=NOT_ELIGIBLE` and the reason on
+/// `RESYNC_WAIVER=ELIGIBLE`, the tag, the proven head and base SHAs, and one
+/// `RESYNC_WAIVER_RECORD=<path>: <sha>` line per checked blob. A
+/// newly mapped Repo Skills reference is content-only (exit 3,
+/// `RESYNC_WAIVER=CONTENT_VERIFIED`, with the same evidence). A failed proof
+/// exits 1 with `RESYNC_WAIVER=NOT_ELIGIBLE` and the reason on
 /// stderr. Callers treat any non-zero exit as `NOT ELIGIBLE`. With `strict`
 /// (#13668) it runs the daemon's landing proof instead, read-only: no label,
 /// comment or merge is written. A removal the strict proof admits
@@ -558,13 +641,23 @@ pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
     match verdict {
         waiver::Verdict::Eligible {
             tag,
+            head,
+            base,
+            requires_base_pin,
             record,
             gate_paths_included,
             retired_removed,
             ..
         } => {
-            println!("RESYNC_WAIVER=ELIGIBLE");
+            if requires_base_pin {
+                println!("RESYNC_WAIVER=CONTENT_VERIFIED");
+            } else {
+                println!("RESYNC_WAIVER=ELIGIBLE");
+                println!("RESYNC_WAIVER_PIN=head");
+            }
             println!("RESYNC_WAIVER_TAG={tag}");
+            println!("RESYNC_WAIVER_HEAD={head}");
+            println!("RESYNC_WAIVER_BASE={base}");
             println!("RESYNC_WAIVER_GATE_PATHS_INCLUDED={gate_paths_included}");
             for (path, sha) in record {
                 println!("RESYNC_WAIVER_RECORD={path}: {sha}");
@@ -572,7 +665,12 @@ pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
             for path in retired_removed {
                 println!("RESYNC_WAIVER_REMOVED={path}");
             }
-            0
+            if requires_base_pin {
+                eprintln!("{}", crate::merge_pr::merge_exec::BASE_PIN_UNSUPPORTED);
+                3
+            } else {
+                0
+            }
         }
         waiver::Verdict::NotEligible(why) => {
             println!("RESYNC_WAIVER=NOT_ELIGIBLE");
@@ -586,6 +684,83 @@ pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
 mod tests {
     use super::tree_mode;
     use serde_json::json;
+
+    #[test]
+    fn waiver_accepts_only_a_successful_green_snapshot_for_the_proven_head() {
+        use super::{wait_checks_verdict, Checks};
+        let green = b"LOOM-CHECKS-GREEN aaaa\n";
+        assert_eq!(wait_checks_verdict("aaaa", true, green), Checks::Green);
+        for (success, out) in [
+            (false, green.as_slice()),
+            (true, b"LOOM-CHECKS-GREEN bbbb"),
+            (true, b"LOOM-CHECKS-GREEN"),
+            (true, b"LOOM-CHECKS-NONE aaaa"),
+            (true, b""),
+        ] {
+            assert!(matches!(wait_checks_verdict("aaaa", success, out), Checks::NotGreen(_)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn github_delegates_only_head_pinned_releases_to_the_installed_helper() {
+        use super::{Gh, Landing};
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let gh = Gh::new(root.path(), "owner/repo");
+        let scripts = root.path().join(".loom/scripts");
+        fs::create_dir_all(&scripts).unwrap();
+        let helper = scripts.join("merge-pr.sh");
+        // Execute the installed helper with an older merge loop. Its generic
+        // success line can also follow a failed PUT and a concurrent merge.
+        fs::write(
+            &helper,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > args\necho 'PR #7 merged successfully'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        let args = root.path().join("args");
+        assert!(gh.merge(7, "evaluated", Some("base")).is_err());
+        assert!(!args.exists());
+        let merged =
+            || Ok(json!({"merged": true, "head":{"sha":"evaluated"}, "merge_commit_sha":"merged"}));
+        let outcome =
+            super::merge_with_script(root.path(), "owner/repo", 7, "evaluated", merged).unwrap();
+        assert!(matches!(outcome, super::MergeOutcome::Terminal(_)));
+        assert_eq!(fs::read_to_string(args).unwrap(), "7\n--expected-head\nevaluated\n");
+    }
+
+    #[test]
+    fn waiver_receipt_binds_the_write_to_the_pr_head_and_merge_commit() {
+        let commit = "6dcb09b5b57875f334f61aebed695e2e4193db5e";
+        let merged = json!({"merged":true,"head":{"sha":"evaluated"},"merge_commit_sha":commit});
+        let ack = json!({"repo":"owner/repo","pr":7,"head":"evaluated","commit":commit});
+        let check = |pr: &serde_json::Value, ack: &serde_json::Value| {
+            super::confirm_landing("owner/repo", 7, "evaluated", pr, ack)
+        };
+        assert_eq!(check(&merged, &ack), Ok(Some(super::MergeOutcome::Applied)));
+        for (field, other) in [
+            ("repo", json!("another/repo")),
+            ("pr", json!(8)),
+            ("head", json!("other")),
+            ("commit", json!("other")),
+        ] {
+            let mut wrong = ack.clone();
+            wrong[field] = other;
+            assert!(matches!(check(&merged, &wrong), Ok(Some(super::MergeOutcome::Terminal(_)))));
+        }
+        assert!(matches!(
+            check(&json!({"merged":true,"head":{"sha":"other"},"merge_commit_sha":commit}), &ack),
+            Ok(Some(super::MergeOutcome::Terminal(_)))
+        ));
+        assert_eq!(check(&json!({"state":"open","merged":false}), &ack), Ok(None));
+        assert!(matches!(
+            check(&json!({"state":"closed","merged":false}), &ack),
+            Ok(Some(super::MergeOutcome::Terminal(_)))
+        ));
+        assert!(check(&json!({}), &ack).is_err());
+    }
 
     #[test]
     fn release_tree_distinguishes_a_missing_path_from_any_present_entry() {
@@ -629,5 +804,14 @@ mod tests {
             assert!(tree_mode("old", "tag", |_| Ok(listing.clone())).is_err(), "{listing}");
         }
         assert!(tree_mode("old", "tag", |_| Err("HTTP 404".into())).is_err());
+    }
+
+    #[test]
+    fn a_pin_list_below_a_directory_symlink_is_not_absent() {
+        let root = json!({"truncated": false, "tree": [
+            {"path": ".repo", "mode": "120000", "type": "blob", "sha": "link"}
+        ]});
+        let result = tree_mode(".repo/resync-ignore", "base", |_| Ok(root.clone()));
+        assert_eq!(result, Err("cannot traverse tree entry .repo".into()));
     }
 }

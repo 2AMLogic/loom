@@ -33,9 +33,9 @@ error()   { echo "ERROR: $*" >&2; exit 1; }
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/test-merge-pr-pr-state.XXXXXX")"
 trap 'rm -rf "$WORK" 2>/dev/null || true' EXIT
 
-# Extract the gate: from its `case` line through the line closing it with esac.
+# Extract the live terminal-state and base-precondition gates.
 GATE="$WORK/gate.sh"
-awk '/^case .*merge-pr pr-state / { on=1 } on { print } on && /esac$/ { exit }' "$MERGE_PR_SRC" > "$GATE"
+awk '/^_pr_state=.*merge-pr pr-state / { on=1 } /^# #11859: pin the caller/ { exit } on { print }' "$MERGE_PR_SRC" > "$GATE"
 if ! grep -q 'merge-pr pr-state' "$GATE" || ! grep -q 'esac$' "$GATE"; then echo "FATAL: could not extract the pr-state gate" >&2; exit 2; fi
 
 make_stub() {
@@ -55,6 +55,7 @@ make_stub() {
 }
 
 PR_NUMBER=7
+EXPECTED_BASE_SHA=""
 LAST_OUT=""; LAST_ERR=""; LAST_RC=0
 # run_gate <state> <merged>
 run_gate() {
@@ -96,6 +97,20 @@ for bin in "$(make_stub old)" "$WORK/does-not-exist"; do
     assert_eq 0 "$LAST_RC" "$label: open PR -> proceeds"
     assert_contains "$LAST_OUT" "REACHED-AFTER-GATE" "$label: open PR -> merge flow continues"
 done
+
+# A retry on an already-merged PR must never acknowledge a waiver landing.
+EXPECTED_HEAD_SHA=1111111111111111111111111111111111111111
+EXPECTED_BASE_SHA=2222222222222222222222222222222222222222
+for bin in "$(make_stub merged)" "$(make_stub old)" "$WORK/does-not-exist"; do
+    LOOM_DAEMON_BIN="$bin" run_gate closed true
+    assert_eq 5 "$LAST_RC" "base-pinned terminal retry holds"
+    assert_contains "$LAST_ERR" "already merged" "the refusal identifies the terminal PR"
+    assert_not_contains "$LAST_OUT" "REACHED-AFTER-GATE" "a pinned retry reaches no writes"
+done
+LOOM_DAEMON_BIN="$(make_stub open)" run_gate open false
+assert_eq 5 "$LAST_RC" "a base-pinned open PR holds"
+assert_contains "$LAST_ERR" "cannot enforce the proven base" "the missing merge precondition is named"
+assert_not_contains "$LAST_OUT" "REACHED-AFTER-GATE" "an unsupported merge reaches no writes"
 
 echo
 echo "Tests run: $TESTS_RUN, passed: $TESTS_PASSED, failed: $TESTS_FAILED"

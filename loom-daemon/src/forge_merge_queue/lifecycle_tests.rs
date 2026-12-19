@@ -442,6 +442,24 @@ fn the_enqueue_race_branch_still_flags_a_moved_head_and_a_vanished_entry() {
 }
 
 #[test]
+fn resync_waiver_proof_clears_only_its_head_and_preserves_queue_authorization() {
+    use super::gh_lifecycle::{land, Landed};
+    let (gh, ev) = (Gh::new(), MemoryEventSink::default());
+    let c = ctx(&gh, &ev, MergeMode::Queue, t0());
+    for proof in [None, Some(SHA2)] {
+        assert!(matches!(land(&c, PR, proof, &required_ok), Landed::Waiting(why)
+            if why.contains("no byte-identity proof")));
+        assert!(gh.queued.borrow().is_none());
+    }
+    gh.comments.borrow_mut().clear();
+    assert!(matches!(land(&c, PR, Some(SHA1), &required_ok), Landed::Waiting(_)));
+    assert!(gh.queued.borrow().is_none(), "the Judge verdict is still required");
+    gh.comments.borrow_mut().push(verdict(SHA1));
+    assert_eq!(land(&c, PR, Some(SHA1), &required_ok), Landed::Queued);
+    assert_eq!(gh.queued.borrow().as_deref(), Some(SHA1));
+}
+
+#[test]
 fn handoff_is_idempotent_for_a_queued_head() {
     let (gh, ev) = (Gh::new(), MemoryEventSink::default());
     hand(&gh, &ev).unwrap();

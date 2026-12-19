@@ -39,6 +39,10 @@ pub(crate) struct MergeExecArgs {
     #[arg(long, value_name = "SHA", default_value = "")]
     precondition_sha: String,
 
+    /// Require an atomic base precondition. Unsupported forges hold without merging.
+    #[arg(long, value_name = "SHA")]
+    expected_base: Option<String>,
+
     /// Repository merge method (`squash`, `merge`, `rebase`).
     #[arg(long, value_name = "METHOD", default_value = "squash")]
     merge_method: String,
@@ -82,6 +86,7 @@ impl MergeExecArgs {
             repo: self.repo,
             pr_number: self.pr,
             precondition_sha: self.precondition_sha,
+            expected_base: self.expected_base,
             merge_method: self.merge_method,
             max_retries: self.max_retries,
             initial_delay_secs: self.delay,

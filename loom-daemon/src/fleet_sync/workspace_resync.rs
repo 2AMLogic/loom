@@ -419,12 +419,14 @@ pub struct Env<'a> {
     /// Hand the resync pull request `(root, OWNER/REPO, number)` to the
     /// merge queue (#13268). The daemon owns this, so no installed hook or
     /// prompt that is itself stale can stop its own replacement.
-    pub land: &'a dyn Fn(&Path, &str, u32) -> Landed,
+    pub land: &'a QueueLanding<'a>,
     /// Land the resync pull request `(root, OWNER/REPO, number)` on the
-    /// waiver proof, without a Judge (#13487). `Waived::Landed` means it is
-    /// merged (or queued); anything else leaves the ordinary lane.
+    /// waiver proof (#13487), or return the proven head for queue authorization.
     pub waive: &'a dyn Fn(&Path, &str, u32) -> waiver::Waived,
 }
+
+/// The optional SHA is the head covered by the strict byte-identity proof.
+pub type QueueLanding<'a> = dyn Fn(&Path, &str, u32, Option<&str>) -> Landed + 'a;
 
 /// A stale workspace this pass may resync.
 struct Candidate {

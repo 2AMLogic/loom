@@ -35,6 +35,8 @@ source "$TEST_DIR/lib/assert.sh"
 
 SRC="$(mktemp)"
 STUB_DIR="$(mktemp -d)"
+export TMPDIR="$STUB_DIR"
+source "$TEST_DIR/lib/champion-merge-pass.sh"
 trap 'rm -f "$SRC"; rm -rf "$STUB_DIR"' EXIT
 
 for fn in protected_merge_judge_evidence protected_merge_register_watch \
@@ -175,6 +177,8 @@ echo "--- a held PR is released by the safeguards and handed off at the register
 WORK="$STUB_DIR/work"
 mkdir -p "$WORK/.loom/scripts"
 git -C "$WORK" init -q -b main 2>/dev/null || git -C "$WORK" init -q
+CHAMPION_STATE_DIR=$(cd "$WORK" && champion_test_state_dir) || exit 1
+trap 'rm -f "$SRC"; rm -rf "$STUB_DIR" "$CHAMPION_STATE_DIR"' EXIT
 cat >"$WORK/.loom/scripts/merge-pr.sh" <<'EOF'
 #!/usr/bin/env bash
 echo "merge-pr.sh $*" >>"$STUB_LOG"
@@ -267,10 +271,11 @@ field() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -n1; }
 
 # handoff HEAD_PIN [VAR=value ...]: the real Step 3 block, in a scratch repo with a stub merge-pr.sh.
 handoff() {
-    local pin="$1"; shift
+    local pin="$1" pass; shift
+    pass=$(champion_test_ordinary_pass 7 "$pin")
     : >"$STUB_DIR/log"
     (cd "$WORK" && env STUB_LOG="$STUB_DIR/log" ${pin:+EXPECTED_HEAD="$pin"} "$@" PATH="$STUB_DIR:$PATH" \
-        bash -c "$(cat "$STEP3_SRC")" step3 7)
+        bash -c "$(cat "$STEP3_SRC")" step3 7 "$pass")
 }
 
 out=$(release)
