@@ -1557,6 +1557,19 @@ fn a_judge_step_that_never_started_writes_no_no_verdict_record() {
         reason(StepEnd::TimedOut, claimed.as_ref(), false, None, false, slow),
         REASON_TIMEOUT
     );
+    for refusal in ["closed", "frozen", "target_is_issue"] {
+        let line = parse_outcome_line(&format!(
+            "LOOM_STEP_OUTCOME role=judge target=7 class=refused reason={refusal}"
+        ));
+        let reaped =
+            judge_admission_stop(StepRole::Judge, StepEnd::Exited(Some(0)), line.as_ref()).unwrap();
+        assert_eq!(reaped, refusal);
+        assert!(!recorded(reaped));
+    }
+    // Losing the claim at verdict time can follow a completed review.
+    let lost =
+        parse_outcome_line("LOOM_STEP_OUTCOME role=judge target=7 class=refused reason=claim_lost");
+    assert_eq!(judge_admission_stop(StepRole::Judge, exit78, lost.as_ref()), None);
     let crashed =
         parse_outcome_line("LOOM_STEP_OUTCOME role=judge target=7 class=failed reason=crashed");
     assert_eq!(

@@ -20,7 +20,7 @@ use crate::step_role::StepRole;
 use crate::verdict_gate::independent::{second_review_debt, Reviewer, SecondReviewDebt};
 use chrono::{DateTime, Utc};
 
-use super::{parse_role_lease_rows, Ctx, Gh, Role, RoleLeaseRow};
+use super::{Ctx, Gh, Role, RoleLeaseRow};
 
 /// `claim` or `check`: a Judge held by the backstop. Like 4 and 5, the prompt's
 /// `[[ $? =~ ^[02]$ ]]` reads it as "stand down; next PR".
@@ -79,7 +79,7 @@ impl Gh {
     /// rows the whole listing holds and its trusted rows in the REST shape
     /// `verdict_gate::independent` reads (`id`, `body`, author). `None` when
     /// unreadable, or when a row repeats or names no id (overlapping pages).
-    pub(crate) fn proof_comments(
+    fn proof_comments(
         &self,
         pr: u64,
         policy: &TrustPolicy,
@@ -107,7 +107,9 @@ impl Gh {
         let mut ids = std::collections::BTreeSet::new();
         for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
             let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
-            if !ids.insert(v.get("id").and_then(serde_json::Value::as_u64)?) {
+            if !v["body"].is_string()
+                || !ids.insert(v.get("id").and_then(serde_json::Value::as_u64)?)
+            {
                 return None;
             }
             rows.push(v);
@@ -115,11 +117,39 @@ impl Gh {
         Some((rows.len(), policy.filter(rows)))
     }
 
-    /// What the Judge pass of `reviewer` still owed the protected second
-    /// review at `head` (#17488): [`Self::proof_comments`] through the
-    /// proof's own rule, read whole — an unknown count or a listing that
-    /// disagrees with the count is no answer. Only a Judge releasing on a
-    /// held approval asks.
+    /// The complete, trusted thread. An unknown count, an overlapping page or
+    /// a listing that disagrees with the count cannot establish missing evidence.
+    pub(super) fn complete_proof_comments(
+        &self,
+        pr: u64,
+        policy: &TrustPolicy,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let count = self
+            .pr_comments(pr)
+            .ok_or("the PR's comment count could not be read")?;
+        let (rows, trusted) = self
+            .proof_comments(pr, policy)
+            .ok_or("the PR's trusted comments could not be read")?;
+        if rows != count {
+            return Err(format!("the comment listing holds {rows} rows of the PR's {count}"));
+        }
+        Ok(trusted)
+    }
+
+    /// The verdict writer confirms an approval by editing its comment. A
+    /// complete listing can still contain the old body for that same id.
+    fn read_proof_comment(&self, id: u64, policy: &TrustPolicy) -> Option<serde_json::Value> {
+        let repo = self.read_slug()?;
+        let target = GhTarget::repo(&repo).ok()?;
+        let out = self
+            .inv_at("pr_lease.proof_comment", AccessIntent::Read, ops::COMMENT_LIST, target)
+            .args(["api", &format!("repos/{repo}/issues/comments/{id}")])
+            .run();
+        let row: serde_json::Value = serde_json::from_slice(&out.ok_output()?.stdout).ok()?;
+        (row["id"].as_u64() == Some(id) && row["body"].is_string() && policy.trusts_json(&row))
+            .then_some(row)
+    }
+
     pub(crate) fn second_review_debt(
         &self,
         pr: u64,
@@ -127,17 +157,31 @@ impl Gh {
         head: &str,
         reviewer: &Reviewer<'_>,
     ) -> SecondReviewDebt {
-        let Some(count) = self.pr_comments(pr) else {
-            return SecondReviewDebt::Unread("the PR's comment count could not be read".into());
+        use crate::verdict_gate::independent::pending_approval_by;
+
+        let mut trusted = match self.complete_proof_comments(pr, policy) {
+            Ok(rows) => rows,
+            Err(why) => return SecondReviewDebt::Unread(why),
         };
-        match self.proof_comments(pr, policy) {
-            Some((rows, trusted)) if rows == count => {
-                second_review_debt(Some(&trusted), head, reviewer)
+        let mut uncertain = None;
+        for row in &mut trusted {
+            let Some(id) = row["id"]
+                .as_u64()
+                .filter(|_| pending_approval_by(row, head, reviewer))
+            else {
+                continue;
+            };
+            match self.read_proof_comment(id, policy) {
+                Some(current) if !pending_approval_by(&current, head, reviewer) => *row = current,
+                _ => uncertain = Some(id),
             }
-            Some((rows, _)) => SecondReviewDebt::Unread(format!(
-                "the comment listing holds {rows} rows of the PR's {count}"
+        }
+        let debt = second_review_debt(Some(&trusted), head, reviewer);
+        match (debt, uncertain) {
+            (SecondReviewDebt::Wanted, Some(id)) => SecondReviewDebt::Unread(format!(
+                "could not verify confirmation of approval comment {id}"
             )),
-            None => SecondReviewDebt::Unread("the PR's trusted comments could not be read".into()),
+            (debt, _) => debt,
         }
     }
 
@@ -282,34 +326,6 @@ impl Gh {
             Ok(o) => String::from_utf8_lossy(&o.stderr).contains("404"),
             Err(_) => false,
         }
-    }
-
-    /// The trusted hold comments on `pr` (`loom:no-change-hold` records,
-    /// #15967) as rows; `None` when unreadable.
-    pub(crate) fn hold_comments(&self, pr: u64, policy: &TrustPolicy) -> Option<Vec<RoleLeaseRow>> {
-        let jq = format!(
-            r#".[] | select(.body != null and (.body | contains("{HOLD_PREFIX}"))) | {{id: .id, updated_at: .updated_at, body: .body, {AUTHOR_JQ}}}"#,
-            HOLD_PREFIX = backstop::HOLD_PREFIX,
-        );
-        let slug = self.read_slug();
-        let target = slug
-            .as_deref()
-            .and_then(|s| GhTarget::repo(s).ok())
-            .unwrap_or(GhTarget::None);
-        let repo_path = slug.unwrap_or_else(|| "{owner}/{repo}".to_string());
-        let read: GhInvocation =
-            self.inv_at("pr_lease.hold_comments", AccessIntent::Read, ops::COMMENT_LIST, target);
-        let out = read
-            .args([
-                "api",
-                &format!("repos/{repo_path}/issues/{pr}/comments"),
-                "--paginate",
-                "--jq",
-                &jq,
-            ])
-            .run();
-        let trusted = policy.trusted_ndjson(&out.ok_output()?.stdout);
-        Some(parse_role_lease_rows(&trusted))
     }
 
     /// The open PRs carrying `label`, by number, newest first: one paged
@@ -607,7 +623,7 @@ fn clear_pr(
 ) -> Result<usize, String> {
     let rows = gh.read_rows_retrying_why(pr, policy)?;
     let state = gh.pr_head(pr);
-    let Some((open, head, _)) = state.as_ref() else {
+    let Some((open, head, labels)) = state.as_ref() else {
         return Err(format!("could not read PR #{pr}'s head; nothing rewritten"));
     };
     if !*open || (only_if_held && !held_backstop(&rows, state.clone(), Utc::now(), ttl)) {
@@ -628,47 +644,37 @@ fn clear_pr(
             Err(false) => return Err(format!("could not rewrite comment {id}")),
         }
     }
-    if cleared > 0 {
-        let (_, _, labels) = state.unwrap_or_default();
-        release_cleared_hold(gh, policy, pr, &labels);
-    }
+    release_cleared_hold(gh, pr, labels, &rows)?;
     Ok(cleared)
 }
 
-/// #15967: `backstop-clear` is also the operator's release of the per-head
-/// bound's hold. With the records rewritten the count restarts, so the
-/// daemon's own standing hold is lifted: `loom:operator` comes off the PR
-/// and the record is marked `released=backstop-clear`. A hold someone else
-/// applied is never the daemon's record and is left alone. Returns whether
-/// the daemon's hold was lifted.
-pub(crate) fn release_cleared_hold(
+/// Lift the daemon's standing hold even when its no-change records have
+/// aged out of the cooldown window. The initial trusted listing includes
+/// both record types. A failed write must remain visible to the operator.
+fn release_cleared_hold(
     gh: &Gh,
-    policy: &TrustPolicy,
     pr: u64,
     labels: &[String],
-) -> bool {
-    let Some(comments) = gh.hold_comments(pr, policy) else {
-        return false;
-    };
-    let Some((id, _)) = backstop::standing_hold(comments.iter().map(|r| (r.id, r.body.as_str())))
+    rows: &[RoleLeaseRow],
+) -> Result<(), String> {
+    let Some((id, _)) = backstop::standing_hold(rows.iter().map(|r| (r.id, r.body.as_str())))
     else {
-        return false;
+        return Ok(());
     };
-    let Some(row) = comments.iter().find(|r| r.id == id) else {
-        return false;
-    };
-    let Some(body) = backstop::release_hold(&row.body, backstop::released::CLEARED) else {
-        return false;
-    };
+    let body = rows
+        .iter()
+        .find(|r| r.id == id)
+        .and_then(|r| backstop::release_hold(&r.body, backstop::released::CLEARED))
+        .ok_or_else(|| format!("could not mark hold comment {id} released"))?;
     if labels.iter().any(|l| l == backstop::OPERATOR_LABEL)
         && !gh.remove_label(pr, backstop::OPERATOR_LABEL)
     {
-        return false;
+        return Err(format!("could not remove {}", backstop::OPERATOR_LABEL));
     }
-    // Bookkeeping after the label: a failed rewrite leaves the record
-    // unreleased, which binds nothing once the label is gone.
-    let _ = gh.patch(id, &body);
-    true
+    match gh.patch(id, &body) {
+        Ok(()) | Err(true) => Ok(()),
+        Err(false) => Err(format!("could not mark hold comment {id} released")),
+    }
 }
 
 /// `backstop-clear` over an already-resolved checkout (tests enter here;

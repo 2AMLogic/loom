@@ -74,10 +74,15 @@ fn label_writes(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-fn hold_comments(dir: &Path) -> Vec<String> {
-    bodies(dir)
-        .into_iter()
-        .filter(|b| b.starts_with("Operator reason:"))
+pub(super) fn hold_comments(dir: &Path) -> Vec<String> {
+    fs::read_to_string(dir.join("rows"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter_map(|row| {
+            let body = row["body"].as_str()?;
+            crate::judge_backstop::parse_hold(body).map(|_| body.to_string())
+        })
         .collect()
 }
 
@@ -381,6 +386,7 @@ fn backstop_clear_lifts_the_daemons_hold_with_the_records() {
         ci: "p1:abc".into(),
         count: 3,
         role: crate::judge_backstop::PassRole::Judge,
+        label_applied: true,
         released: None,
     };
     let mut rows = String::new();
@@ -443,6 +449,45 @@ fn backstop_clear_lifts_the_daemons_hold_with_the_records() {
     );
     assert!(patched(dir.path()).contains("verdict=cleared"));
     assert!(label_writes(dir.path()).is_empty(), "not the daemon's hold");
+}
+
+#[test]
+fn targeted_clear_releases_an_aged_hold_and_reports_a_failed_removal() {
+    let dir = TempDir::new().unwrap();
+    let d = dir.path();
+    fake_gh(d);
+    pr_at(d, HEAD, &["loom:pr", "loom:blocked", "loom:operator"]);
+    let old = Utc::now() - chrono::Duration::hours(26);
+    let mut rows = String::new();
+    for id in 1..=3 {
+        rows.push_str(&record_row(id, old, "judge", "blocked,pr", " review=second"));
+    }
+    // A legacy standing hold is also explicitly releasable.
+    rows.push_str(&row_at(
+        4,
+        old,
+        &format!("<!-- loom:no-change-hold head={HEAD} ci=- count=3 role=judge -->"),
+    ));
+    fs::write(d.join("rows"), &rows).unwrap();
+    let c = ctx(d, on("host-b", "clear"));
+    let clear =
+        || backstop::backstop_clear_on(&c.gh, &c.policy, backstop::ClearTarget::Pr(77), c.ttl);
+    fs::write(d.join("fail_label"), "").unwrap();
+    assert_eq!(clear(), backstop::EXIT_CLEAR_FAILED);
+    assert!(patched(d).is_empty());
+    fs::remove_file(d.join("fail_label")).unwrap();
+    assert_eq!(clear(), EXIT_HELD);
+    assert!(patched(d).contains("released=backstop-clear"));
+    assert!(!patched(d).contains("verdict=cleared"), "aged records stay intact");
+    assert_eq!(
+        label_writes(d)
+            .iter()
+            .filter(|l| l.contains("DELETE") && l.contains("/labels/loom%3Aoperator"))
+            .count(),
+        2
+    );
+    assert_eq!(clear(), EXIT_HELD);
+    assert_eq!(label_writes(d).len(), 2, "retry leaves the released hold alone");
 }
 
 /// The limit is the `rework.noChangePassesPerHead` hyperparameter: a lower
@@ -514,7 +559,8 @@ fn the_trip_journals_one_hold_transition_with_the_role_and_the_count() {
         let code = ctx(dir.path(), judge).release(None, None, None);
         set_test_journal(None);
         assert_eq!(code, EXIT_HELD, "the trip never changes the exit code");
-        assert_eq!(hold_comments(dir.path()).len(), 1);
+        assert_eq!(hold_comments(dir.path()).len(), usize::from(!fail_label));
+        assert_eq!(posted(dir.path()).len(), 1, "both attempts explain the trip");
         let entries: Vec<serde_json::Value> = fs::read_to_string(&journal)
             .unwrap()
             .lines()

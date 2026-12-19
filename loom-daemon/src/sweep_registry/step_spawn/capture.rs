@@ -326,17 +326,16 @@ pub(crate) fn never_started_reason(
 }
 
 /// The Judge's own pre-claim admission result (#17488). A failed probe or
-/// a successful probe that declined the review, or a claim lost to a peer,
-/// means the session never reached the review even if the daemon pre-claimed
-/// its lease. Only
-/// an exited Judge qualifies; timeouts and cancellations still count.
+/// a refusal at a kind, state or claim gate ends the session before review,
+/// even when the daemon pre-claimed its lease. Timeouts and cancellations
+/// still count.
 #[must_use]
 pub(crate) fn judge_admission_stop(
     role: StepRole,
     end: StepEnd,
     line: Option<&StepOutcomeLine>,
 ) -> Option<&'static str> {
-    use crate::pr_lease_reap::{REASON_ALREADY_JUDGED, REASON_CLAIMED, REASON_PROBE_FAILED};
+    use crate::pr_lease_reap::{pre_review_refusal, REASON_ALREADY_JUDGED, REASON_PROBE_FAILED};
 
     if role != StepRole::Judge || !matches!(end, StepEnd::Exited(_)) {
         return None;
@@ -345,7 +344,7 @@ pub(crate) fn judge_admission_stop(
     match (line.class, line.reason.as_str()) {
         (StepOutcomeClass::Failed, REASON_PROBE_FAILED) => Some(REASON_PROBE_FAILED),
         (StepOutcomeClass::Noop, REASON_ALREADY_JUDGED) => Some(REASON_ALREADY_JUDGED),
-        (StepOutcomeClass::Refused, REASON_CLAIMED) => Some(REASON_CLAIMED),
+        (StepOutcomeClass::Refused, reason) => pre_review_refusal(reason),
         _ => None,
     }
 }

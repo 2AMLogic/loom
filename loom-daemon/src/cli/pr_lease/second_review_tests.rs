@@ -176,6 +176,9 @@ fn a_second_review_the_session_never_reached_leaves_its_reason_and_no_hold() {
         (REASON_SPAWN_FAILED, "spawnfailed"),
         (REASON_ALREADY_JUDGED, "alreadyjudged"),
         (REASON_CLAIMED, "claimed"),
+        ("frozen", "frozen"),
+        ("closed", "closed"),
+        ("target_is_issue", "targetisissue"),
     ] {
         let dir = TempDir::new().unwrap();
         fake_gh(dir.path());
@@ -415,12 +418,7 @@ fn repeated_second_review_misses_hold_the_pr_for_the_operator() {
         "head={HEAD_SHA} verdict=none labels=blocked,pr reaped=exited review=second -->"
     )));
 
-    let holds: Vec<String> = fs::read_to_string(dir.path().join("bodies"))
-        .unwrap_or_default()
-        .split("\n--\n")
-        .filter(|b| b.starts_with("Operator reason:"))
-        .map(str::to_string)
-        .collect();
+    let holds = super::no_change_hold::hold_comments(dir.path());
     assert_eq!(holds.len(), 1, "{}", patched(dir.path()));
     let hold = &holds[0];
     assert!(
@@ -442,6 +440,16 @@ fn repeated_second_review_misses_hold_the_pr_for_the_operator() {
         "{:?}",
         label_writes(dir.path())
     );
+    let c = ctx(dir.path(), second_judge());
+    assert!(c
+        .gh
+        .pr_head(77)
+        .unwrap()
+        .2
+        .iter()
+        .any(|l| l == "loom:operator"));
+    assert!(c.gh.remove_label(77, "loom:operator"));
+    assert!(!next_judge_held(dir.path()), "removing the confirmed hold buys another review");
 }
 
 /// Keep the fake pull object's count in sync after real claims and pruning.
@@ -616,6 +624,7 @@ fn removing_only_the_operator_label_admits_one_more_second_review() {
         ci: "-".into(),
         count: 3,
         role: crate::judge_backstop::PassRole::Judge,
+        label_applied: true,
         released: None,
     };
     rows.push_str(&row_at(304, hold_at, &crate::judge_backstop::hold_marker(&hold)));
@@ -632,6 +641,96 @@ fn removing_only_the_operator_label_admits_one_more_second_review() {
     assert!(label_writes(dir.path())
         .iter()
         .any(|l| l.contains("labels[]=loom:operator")));
+}
+
+#[test]
+fn pruning_preserves_a_dispatch_that_binds_a_standing_approval() {
+    use crate::verdict_gate::independent::{prove, Proof};
+
+    let dir = TempDir::new().unwrap();
+    let d = dir.path();
+    fake_gh(d);
+    let mut judge = second_judge();
+    judge.host = "host-a".into();
+    let mut rows = owed_thread();
+    // Four disposable releases and one binding on this host. Pruning should
+    // remove the oldest disposable release and leave the proof unchanged.
+    for i in 1..=4 {
+        let probe = Identity {
+            sweep: format!("step-judge-7-3{i}"),
+            ..judge.clone()
+        };
+        rows.push_str(&comment(400 + i, &probe.released_marker_with(" reaped=probefailed")));
+    }
+    fs::write(d.join("rows"), rows).unwrap();
+    fs::write(d.join("count_rows"), "").unwrap();
+    held_state(d, HEAD, 7);
+    let claimant = ctx(d, judge);
+    assert_eq!(claimant.claim(), EXIT_HELD);
+    let rows = refresh_comment_count(d);
+    assert!(rows.contains(&format!("sweep={FIRST} ")), "{rows}");
+    assert_eq!(rows.matches("reaped=probefailed").count(), 3);
+    fs::write(d.join("rows"), rows + &approval(501, HEAD, "codex", SECOND)).unwrap();
+    assert_eq!(claimant.release(None, None, None), EXIT_HELD);
+    let comments = claimant
+        .gh
+        .complete_proof_comments(77, &claimant.policy)
+        .unwrap();
+    assert!(matches!(prove(Some(&comments), Some(HEAD), None), Proof::Complete { .. }));
+}
+
+#[test]
+fn a_stale_pending_approval_cannot_trigger_the_operator_hold() {
+    let confirmed = approval(50, HEAD, "codex", SECOND);
+    let pending = confirmed.replace("verdict-runtime runtime", "verdict-runtime-pending runtime");
+    let outsider = confirmed.replace(
+        AUTHOR,
+        r#""user":{"login":"outsider","type":"User"},"author_association":"NONE""#,
+    );
+    // A by-id read can confirm the edit, or leave the outcome unknown.
+    // Neither a stale body nor a failed trust/read check is proof of a miss.
+    for direct in [Some(&confirmed), Some(&pending), Some(&outsider), None] {
+        let dir = TempDir::new().unwrap();
+        let d = dir.path();
+        fake_gh(d);
+        let rows = owed_thread() + &earlier_miss(10, "") + &earlier_miss(11, "") + &pending;
+        held_pr(d, &second_judge(), rows, THREAD + 4);
+        if let Some(body) = direct {
+            fs::write(d.join("comment-50"), body).unwrap();
+        }
+        let claimant = ctx(d, second_judge());
+        let reviewer = Reviewer {
+            session: SECOND,
+            runtime: Some("codex"),
+        };
+        let debt = claimant
+            .gh
+            .second_review_debt(77, &claimant.policy, HEAD, &reviewer);
+        if direct == Some(&confirmed) {
+            assert_eq!(debt, SecondReviewDebt::Settled);
+        } else {
+            assert!(matches!(debt, SecondReviewDebt::Unread(_)), "{debt:?}");
+        }
+        assert_eq!(claimant.release(None, None, None), EXIT_HELD);
+        assert!(!patched(d).contains("verdict=none"));
+        assert!(label_writes(d).is_empty());
+    }
+}
+
+#[test]
+fn a_rejected_operator_label_does_not_reset_the_cooldown() {
+    let dir = TempDir::new().unwrap();
+    let d = dir.path();
+    fake_gh(d);
+    let rows = owed_thread() + &earlier_miss(10, "") + &earlier_miss(11, "");
+    held_pr(d, &second_judge(), rows, THREAD + 3);
+    fs::write(d.join("fail_label"), "").unwrap();
+    assert_eq!(ctx(d, second_judge()).reap("exited"), EXIT_HELD);
+    assert!(label_writes(d)
+        .iter()
+        .any(|l| l.contains("labels[]=loom:operator")));
+    assert!(super::no_change_hold::hold_comments(d).is_empty());
+    assert!(next_judge_held(d), "a failed label write is not an operator release");
 }
 
 fn first_line_of(row: &str) -> String {

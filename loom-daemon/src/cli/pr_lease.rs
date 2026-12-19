@@ -90,7 +90,7 @@ use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 use crate::sweep_registry::step_lease_owner::{
     parse_role_lease_rows, role_lease_fields, RoleLeaseFields, RoleLeaseKind, RoleLeaseRow,
 };
-use crate::verdict_gate::independent::{Reviewer, SecondReviewDebt};
+use crate::verdict_gate::independent::{dispatch_identity, Reviewer, SecondReviewDebt};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 
@@ -485,41 +485,64 @@ pub(crate) fn live_leases(
 /// dead records beyond the newest `keep`. Dead = released, a lease past `ttl`,
 /// or a yield whose identity has no unexpired lease. Live leases, other
 /// hosts' records, confirmed no-change passes and the newest `keep` of the
-/// remaining dead records are retained. The per-head bound has no age limit.
+/// remaining dead records are retained. Before deleting a Judge dispatch, keep
+/// the bindings of sessions referenced by trusted verdicts, including pending
+/// ones. If the thread is unreadable, preserve all potential bindings.
 pub(crate) fn prune_candidates(
     rows: &[RoleLeaseRow],
-    host: &str,
+    claimant: &Identity,
     now: DateTime<Utc>,
     ttl: chrono::Duration,
     keep: usize,
+    approval_sessions: impl FnOnce() -> Option<std::collections::BTreeSet<String>>,
 ) -> Vec<u64> {
     let live = |r: &RoleLeaseRow| now.signed_duration_since(r.updated_at) < ttl;
     let parsed: Vec<(&RoleLeaseRow, Record)> = rows
         .iter()
         .filter_map(|r| parse_record(&r.body).map(|rec| (r, rec)))
         .collect();
-    let mut dead: Vec<u64> = parsed
+    let mut dead: Vec<_> = parsed
         .iter()
         .filter(|(r, rec)| match rec {
             Record::Released(who) => {
-                who.host == host
+                who.host == claimant.host
                     && !crate::judge_backstop::parse(&r.body)
                         .is_some_and(|pass| pass.refused.is_none())
             }
-            Record::Lease(who) => who.host == host && !live(r),
+            // A reacquiring session can still post its approval after this
+            // claim. Its original runtime-bearing row is the dispatch binding.
+            Record::Lease(who) => {
+                who.host == claimant.host
+                    && !live(r)
+                    && !(who == claimant && who.role == Role::Judge && who.runtime.is_some())
+            }
             Record::Yield(who) => {
-                who.host == host
+                who.host == claimant.host
                     && !parsed
                         .iter()
                         .any(|(l, lrec)| matches!(lrec, Record::Lease(w) if w == who) && live(l))
             }
         })
-        .map(|(r, _)| r.id)
+        .map(|(row, _)| (row.id, dispatch_identity(&row.body).map(|(session, _)| session)))
         .collect();
-    dead.sort_unstable();
-    let excess = dead.len().saturating_sub(keep);
-    dead.truncate(excess);
-    dead
+    if dead.len() <= keep {
+        return Vec::new();
+    }
+    if dead.iter().any(|(_, session)| session.is_some()) {
+        let approvals = approval_sessions();
+        // Preserve every binding for a referenced session, including duplicates:
+        // deleting just one could turn a contradictory dispatch into a valid one.
+        dead.retain(|(_, session)| {
+            session.is_none_or(|s| {
+                approvals
+                    .as_ref()
+                    .is_some_and(|sessions| !sessions.contains(s))
+            })
+        });
+    }
+    dead.sort_unstable_by_key(|(id, _)| *id);
+    dead.truncate(dead.len().saturating_sub(keep));
+    dead.into_iter().map(|(id, _)| id).collect()
 }
 
 /// The PR-phase claim state for one role (#11118's `claim_state(item)`).
@@ -1708,7 +1731,20 @@ impl Ctx {
     /// [`KEEP_DEAD_RECORDS`] (#13245). Non-fatal: a failed delete is ignored.
     fn prune_dead(&self, rows: Option<&[RoleLeaseRow]>) {
         let Some(rows) = rows else { return };
-        let ids = prune_candidates(rows, &self.me.host, (self.now)(), self.ttl, KEEP_DEAD_RECORDS);
+        let ids =
+            prune_candidates(rows, &self.me, (self.now)(), self.ttl, KEEP_DEAD_RECORDS, || {
+                let comments = self
+                    .gh
+                    .complete_proof_comments(self.pr(), &self.policy)
+                    .ok()?;
+                Some(
+                    comments
+                        .iter()
+                        .filter_map(crate::verdict_gate::independent::comment_attribution)
+                        .map(|a| a.session)
+                        .collect(),
+                )
+            });
         let gone = ids.iter().filter(|id| self.gh.delete(**id)).count();
         if gone > 0 {
             self.say(&format!("pruned {gone} dead lease record(s)"));
@@ -2184,22 +2220,31 @@ impl Ctx {
                 .map_or_else(|| rules::CI_UNREADABLE.to_string(), |c| c.fingerprint.clone()),
             count,
             role: recorded.role,
+            label_applied: true,
             released: None,
         };
-        let body = rules::hold_comment(&hold, &evidence, ci.as_ref(), limit);
-        let commented = self.gh.post(self.pr(), &body).is_some();
-        let labeled = self.gh.add_label(self.pr(), rules::OPERATOR_LABEL);
+        // Publish the ownership record only after the label write succeeds.
+        let comment = self.gh.post(self.pr(), &rules::hold_reason(&hold));
+        let labeled = comment.is_some() && self.gh.add_label(self.pr(), rules::OPERATOR_LABEL);
         crate::observability::pick_journal::record_bound_hold(
             self.pr(),
             hold.role.as_str(),
             count,
             labeled,
         );
-        let state = match (commented, labeled) {
-            (true, true) => "held for the operator".to_string(),
-            (true, false) => format!("the `{}` label could not be added", rules::OPERATOR_LABEL),
-            (false, true) => "the evidence comment could not be posted".to_string(),
-            (false, false) => "neither the comment nor the label could be written".to_string(),
+        let state = match comment {
+            None => "could not post the reason for the hold",
+            Some(_) if !labeled => "could not add the operator label",
+            Some(id) => {
+                // If the explanation disappeared or cannot be edited, the label
+                // still needs a durable receipt for automatic and explicit release.
+                let body = rules::hold_comment(&hold, &evidence, ci.as_ref(), limit);
+                if self.gh.patch(id, &body).is_ok() || self.gh.post(self.pr(), &body).is_some() {
+                    "held for the operator"
+                } else {
+                    "operator label applied but its confirmation could not be recorded"
+                }
+            }
         };
         self.say(&format!(
             "NO_CHANGE_HOLD: {count} no-change review passes at head {head} (limit {limit}); \

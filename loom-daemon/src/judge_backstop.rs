@@ -974,7 +974,10 @@ fn hold_from_rows<'a, S: AsRef<str>>(
     let cutoff = if human_hold_in(labels).is_none() {
         rows.clone()
             .filter(|(_, _, body)| {
-                parse_hold(body).is_some_and(|hold| head.eq_ignore_ascii_case(&hold.head))
+                parse_hold(body).is_some_and(|hold| {
+                    head.eq_ignore_ascii_case(&hold.head)
+                        && (hold.label_applied || hold.released.is_some())
+                })
             })
             .max_by_key(|(id, _, _)| *id)
             .map(|(id, at, _)| (at, id))
@@ -1053,6 +1056,8 @@ pub struct Hold {
     pub count: usize,
     /// The role of the pass that made it trip.
     pub role: PassRole,
+    /// The label write succeeded. Older hold comments predate this receipt.
+    pub label_applied: bool,
     /// Set once the hold was lifted (`released=<token>`).
     pub released: Option<String>,
 }
@@ -1061,9 +1066,14 @@ pub struct Hold {
 #[must_use]
 pub fn hold_marker(hold: &Hold) -> String {
     let mut line = format!(
-        "{HOLD_PREFIX}head={} ci={} count={} role={}",
+        "{HOLD_PREFIX}head={} ci={}{} count={} role={}",
         hold.head,
         hold.ci,
+        if hold.label_applied {
+            " applied=true"
+        } else {
+            ""
+        },
         hold.count,
         hold.role.as_str()
     );
@@ -1107,6 +1117,7 @@ pub fn parse_hold(body: &str) -> Option<Hold> {
         ci: field("ci")?.to_string(),
         count,
         role,
+        label_applied: field("applied") == Some("true"),
         released: field("released").map(str::to_string),
     })
 }
@@ -1310,6 +1321,16 @@ fn hex(text: &str) -> String {
     hex::encode(Sha256::digest(text.as_bytes()))[..16].to_string()
 }
 
+/// The operator's reason, posted before the label write. The same comment
+/// receives the hold record and evidence when the write succeeds.
+pub(crate) fn hold_reason(hold: &Hold) -> String {
+    format!(
+        "Operator reason: decision — {} review passes at head `{:.12}` changed nothing on this PR. \
+         Requesting an operator decision before another review.",
+        hold.count, hold.head
+    )
+}
+
 /// The comment a trip posts: the operator's reason line first (a
 /// `label-state-machine.md` "Routing to a human" hold), then the hold
 /// record, then the evidence — the count, each pass's role, outcome and
@@ -1317,12 +1338,7 @@ fn hex(text: &str) -> String {
 #[must_use]
 pub fn hold_comment(hold: &Hold, passes: &[Pass], ci: Option<&HeadCi>, limit: usize) -> String {
     let short: String = hold.head.chars().take(12).collect();
-    let mut out = format!(
-        "Operator reason: decision — {} review passes at head `{short}` changed nothing on this \
-         PR; the fleet stopped drawing it and needs a human to unblock it.\n\n{}\n\n",
-        passes.len(),
-        hold_marker(hold)
-    );
+    let mut out = format!("{}\n\n{}\n\n", hold_reason(hold), hold_marker(hold));
     out.push_str(&format!(
         "**Held for the operator (#15967).** {count} review {passes} at head `{short}` ended \
          without a change to this PR, so Judge and Doctor are not drawn for it again until \

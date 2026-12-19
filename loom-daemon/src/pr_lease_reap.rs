@@ -93,6 +93,17 @@ pub const REASON_ALREADY_JUDGED: &str = "already_judged";
 /// The Judge lost the lease claim to a peer before reviewing.
 pub const REASON_CLAIMED: &str = "claimed";
 
+/// Refusals at the Judge's kind, state and lease gates, before the review.
+pub(crate) fn pre_review_refusal(reason: &str) -> Option<&'static str> {
+    match reason {
+        REASON_CLAIMED => Some(REASON_CLAIMED),
+        "closed" => Some("closed"),
+        "frozen" => Some("frozen"),
+        "target_is_issue" => Some("target_is_issue"),
+        _ => None,
+    }
+}
+
 /// Whether a reap `reason` says the run was stopped by its launch, provider,
 /// sandbox or admission gate. Such a pass reviewed nothing the PR is
 /// answerable for, so a Judge's reap writes no no-verdict
@@ -110,9 +121,8 @@ pub fn reason_never_reviewed(reason: &str) -> bool {
             | REASON_PROBE_FAILED
             | REASON_SPAWN_FAILED
             | REASON_ALREADY_JUDGED
-            | REASON_CLAIMED
             | crate::session_exec::refusal::SEAT_BUSY_REASON
-    )
+    ) || pre_review_refusal(reason).is_some()
 }
 
 /// The deadline for one `lease pr reap` child: a bounded lease read (three

@@ -969,6 +969,7 @@ mod backstop_hold {
             ci: "-".into(),
             count: 3,
             role: PassRole::Judge,
+            label_applied: true,
             released: None,
         };
         let mut records = vec![
@@ -2955,6 +2956,7 @@ mod held_at_head {
             ci: "p1:abc".into(),
             count: 3,
             role: PassRole::Judge,
+            label_applied: true,
             released: None,
         });
         let thread = vec![thread_comment(1, &record, RECORD_TIME, RECORD_TIME)];

@@ -495,8 +495,24 @@ fn hold_at(ci: &str, released: Option<&str>) -> Hold {
         ci: ci.into(),
         count: 3,
         role: PassRole::Doctor,
+        label_applied: true,
         released: released.map(str::to_string),
     }
+}
+
+#[test]
+fn a_legacy_hold_without_evidence_of_release_keeps_the_cooldown() {
+    let mut hold = hold_at("p0:", None);
+    hold.label_applied = false;
+    let labels = ["loom:review-requested"];
+    let mut comments = vec![
+        serde_json::json!({"id":1, "body":marker(HEAD, &labels), "updated_at": t(0).to_rfc3339()}),
+        serde_json::json!({"id":2, "body":hold_marker(&hold), "updated_at": t(0).to_rfc3339()}),
+    ];
+    assert_eq!(hold_from_comments(&comments, HEAD, &labels, t(0)), Some(t(1)));
+    hold.released = Some(released::CI_CHANGED.into());
+    comments[1]["body"] = serde_json::Value::from(hold_marker(&hold));
+    assert_eq!(hold_from_comments(&comments, HEAD, &labels, t(0)), None);
 }
 
 #[test]
@@ -643,6 +659,7 @@ fn the_hold_comment_opens_with_the_reason_then_the_record_then_the_evidence() {
         ci: "p0:abc".into(),
         count: 3,
         role: PassRole::Judge,
+        label_applied: true,
         released: None,
     };
     let passes = [
@@ -973,6 +990,7 @@ fn a_second_review_record_round_trips_and_counts() {
         ci: "p0:abc".into(),
         count: 3,
         role: PassRole::Judge,
+        label_applied: true,
         released: None,
     };
     let text = hold_comment(&h, &passes, None, DEFAULT_NO_CHANGE_PASSES);
