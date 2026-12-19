@@ -926,8 +926,8 @@ write-scope probe on this route: it would consult the reader for a
 credential that never carries the write. The broker verifies the caller
 (`fleet-roles` profile), the repository (`curation-policy.json`) and the
 target server-side before its first mutation, performs the eligible issue's
-`loom:blocked` → `loom:curated` transition itself (label edit first; a
-failed edit posts no comment), and deduplicates the marker comment by
+unpark itself (label edit first; a failed edit posts no comment), and
+deduplicates the marker comment by
 loom's own `<!-- loom:blocker-cleared:#N -->` marker — so a comment posted
 locally and one posted through the broker suppress each other, under any
 idempotency key. Loom's idempotency keys are stable per projection: one
@@ -946,13 +946,48 @@ merge-queue status poster already uses (#12679): `GITHUB_WRITE_BROKER_URL`
 `Authorization` header. The key resolves before any forge read, so its
 absence is the actionable error.
 
+**Two unpark destinations (#17441).** The operator ruling of 2026-12-18
+authorizes the triage destination on both routes, inside the existing scoped
+operation: the request keeps its four fields and names no destination. The
+broker reads the dependent's own labels and applies the local route's rule
+(`notify_cleared_blockers.rs`): `loom:blocked` goes and exactly one stage
+label remains. An issue that still carries `loom:triage` keeps it — a
+`loom:curated` beside it is removed — so a park that preceded a finished
+curation pass, or a Champion send-back, returns to Curator with no points
+label or curation marker; with no `loom:triage`, `loom:curated` is kept when
+present and restored when lost. The notice says which happened.
+Under the repository lock, the local writer rechecks the issue body, comment
+thread and cited blockers. A change in the evidence defers the release. The
+writer also checks the split children before removing a finished tracker's
+queue label. It routes on the live stage labels, confirms the destination
+before clearing the hold and verifies it again before posting the notice.
+
+Before releasing the hold, the local writer saves the pending notice under
+the user's state directory, keyed by forge, repository and dependent issue.
+A repeated close event for a cited blocker, or `--resweep` on the same host
+and user account, can then find the notice after the issue leaves the
+blocked listing. Recovery checks trusted comments for the delivery marker
+and verifies the current park and stage before posting. It never edits labels.
+
+The fleet client uses the writer's optional response field
+`unpark: {destination, added, removed}` for the report and label journal.
+`destination` is `loom:triage` or `loom:curated`, and `added` and `removed`
+list the confirmed label changes. A replay can report its destination but
+does not journal another edit. A legacy response with only `unblocked: true`
+reports the release without a destination or label journal. The server-side
+routing and response are tracked in [2am#9829](https://github.com/2AMLogic/2am/issues/9829).
+
+The same eligibility rules and notification deduplication continue to apply
+on each route. Releasing the hold never promotes work.
+
 Documented divergences from the local writer, all forced by the scoped op
-contract: the broker's comment carries the shared opening line and Unparked
-wording but not loom's per-reason bullets; the broker's transition gate
-(`loom:blocked` and none of `loom:operator`/`loom:frozen`/`external`) is
-looser than loom's `unpark_eligible`, so a fleet notification may unpark an
-issue a local run would leave held; and one comment lands per closed
-blocker rather than one comment carrying several markers.
+contract: the broker's comment carries the shared opening line and the
+Unparked wording of whichever destination it routed to, but not loom's
+per-reason bullets; the broker's transition gate (`loom:blocked` and none of
+`loom:operator`/`loom:frozen`/`external`) is looser than loom's
+`unpark_eligible`, so a fleet notification may unpark an issue a local run
+would leave held; and one comment lands per closed blocker rather than one
+comment carrying several markers.
 
 **Both binaries take the fleet route (#15254).** The fleet runs
 `loom-daemon curation-complete` (the Curator role) and `loom-daemon

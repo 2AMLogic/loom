@@ -31,7 +31,7 @@ fn marker_is_stable_and_number_specific() {
 
 #[test]
 fn has_marker_finds_a_prior_notification_for_that_number_only() {
-    let i = input_with_comment(&comment_body(Artifact::Issue, &[180], &[], false));
+    let i = input_with_comment(&comment_body(Artifact::Issue, &[180], &[], None));
     assert!(has_marker(&i, 180));
     assert!(!has_marker(&i, 18), "#18's marker must not match inside #180's");
     assert!(!has_marker(&i, 181));
@@ -40,7 +40,7 @@ fn has_marker_finds_a_prior_notification_for_that_number_only() {
 #[test]
 fn comment_body_names_every_cited_number_and_carries_each_marker() {
     let reasons = vec!["prose reference #180 is CLOSED".to_string()];
-    let b = comment_body(Artifact::Issue, &[180, 200], &reasons, false);
+    let b = comment_body(Artifact::Issue, &[180, 200], &reasons, None);
     assert!(b.contains("#180, #200 just closed"));
     assert!(b.contains("this issue's `loom:blocked`"));
     assert!(b.contains("- prose reference #180 is CLOSED"));
@@ -50,7 +50,7 @@ fn comment_body_names_every_cited_number_and_carries_each_marker() {
 
 #[test]
 fn comment_body_names_a_pr_as_a_pr() {
-    assert!(comment_body(Artifact::Pr, &[7], &[], false).contains("this PR's"));
+    assert!(comment_body(Artifact::Pr, &[7], &[], None).contains("this PR's"));
 }
 
 #[test]
@@ -58,7 +58,12 @@ fn the_posted_comment_never_cites_its_own_closed_number_as_a_blocker() {
     // Even if the bot login differs from DEFAULT_BOT_LOGIN (so the extractor
     // counts this comment), the notification must not read as a fresh
     // `Blocked by #N` citation that re-triggers itself.
-    let i = input_with_comment(&comment_body(Artifact::Issue, &[180], &["x".to_string()], true));
+    let i = input_with_comment(&comment_body(
+        Artifact::Issue,
+        &[180],
+        &["x".to_string()],
+        Some(&edit(&["loom:blocked"])),
+    ));
     assert!(cited_among(Artifact::Issue, &i, &[180]).is_empty());
 }
 
@@ -113,6 +118,11 @@ fn labels(ls: &[&str]) -> Vec<String> {
 
 fn park(by: &str, blocker: i64) -> String {
     format!("body\n<!-- loom:park Blocked by: #{blocker} by={by} -->\n")
+}
+
+/// The unpark edit an issue carrying `ls` gets, on no split tracker.
+fn edit(ls: &[&str]) -> UnparkEdit {
+    UnparkEdit::new(&labels(ls), false)
 }
 
 fn ev(states: &[(i64, &str)]) -> Evidence {
@@ -186,12 +196,126 @@ fn no_unpark_under_a_hold_label_or_for_a_pr_or_with_an_unticked_dependency() {
     assert!(!unpark_eligible(Artifact::Issue, &labels(&["loom:blocked"]), &body, &unticked));
 }
 
+/// #17441: the stage labels take no part in eligibility. A pre-curation park
+/// is admitted exactly as a curated one, and its labels choose the
+/// destination: `loom:triage` wins, beside `loom:curated` or not.
+#[test]
+fn a_preliminary_triage_park_is_eligible_and_routed_to_curator() {
+    let body = park("curator", 7);
+    let merged = ev(&[(7, "MERGED")]);
+    for ls in [
+        vec!["loom:blocked", "loom:triage"],
+        vec!["loom:blocked", "loom:triage", "loom:curated"],
+    ] {
+        let l = labels(&ls);
+        assert!(unpark_eligible(Artifact::Issue, &l, &body, &merged), "{ls:?}");
+        assert_eq!(UnparkEdit::new(&l, false).destination, Destination::Triage, "{ls:?}");
+    }
+    for ls in [vec!["loom:blocked"], vec!["loom:blocked", "loom:curated"]] {
+        assert_eq!(
+            UnparkEdit::new(&labels(&ls), false).destination,
+            Destination::Curated,
+            "{ls:?}"
+        );
+    }
+}
+
+/// #17441: a successful unpark leaves exactly one of the two stage labels. An
+/// issue that still carries `loom:triage` returns to Curator — no
+/// `loom:curated` is added, and one beside `loom:triage` is removed — while a
+/// park without `loom:triage` keeps the #13331 restoration. The argv and the
+/// journal are read off the same edit, so each states the actual mutations.
+#[test]
+fn an_unpark_leaves_exactly_one_stage_label() {
+    let only = ["issue", "edit", "12", "--remove-label", "loom:blocked"];
+    for (input, want, argv, journal) in [
+        // A pre-curation park: the iapyx#34 shape.
+        (
+            vec!["loom:blocked", "loom:triage", "loom:important"],
+            vec!["loom:triage", "loom:important"],
+            only.to_vec(),
+            "+ -loom:blocked",
+        ),
+        // Both stage labels on input: loom:triage stays, alone.
+        (
+            vec!["loom:curated", "loom:blocked", "loom:triage"],
+            vec!["loom:triage"],
+            only.to_vec(),
+            "+ -loom:blocked,loom:curated",
+        ),
+        // A curated park that lost its label: restored.
+        (
+            vec!["loom:blocked"],
+            vec!["loom:curated"],
+            only.to_vec(),
+            "+loom:curated -loom:blocked",
+        ),
+        // A curated park that kept it: nothing is asked of loom:curated.
+        (
+            vec!["loom:blocked", "loom:curated"],
+            vec!["loom:curated"],
+            only.to_vec(),
+            "+ -loom:blocked",
+        ),
+    ] {
+        let e = UnparkEdit::new(&labels(&input), false);
+        let mut result: Vec<&str> = input
+            .iter()
+            .copied()
+            .filter(|l| !e.removed().contains(l))
+            .collect();
+        result.extend(e.added());
+        assert_eq!(result, want, "resulting labels of {input:?}");
+        assert_eq!(e.release_args("12"), argv, "release argv for {input:?}");
+        assert_eq!(
+            format!("+{} -{}", e.added().join(","), e.removed().join(",")),
+            journal,
+            "journal of {input:?}"
+        );
+        assert_ne!(result.contains(&"loom:triage"), result.contains(&"loom:curated"));
+    }
+}
+
+/// #17441: on the triage destination the notice says the issue returned to
+/// Curator and claims no curation — no `loom:curated` restoration, no points
+/// label or curation marker — while promotion stays undecided.
+#[test]
+fn a_parked_triage_issue_is_announced_as_returned_to_curator() {
+    for ls in [
+        vec!["loom:blocked", "loom:triage"],
+        vec!["loom:blocked", "loom:triage", "loom:curated"],
+    ] {
+        let body = comment_body(Artifact::Issue, &[7], &[], Some(&edit(&ls)));
+        assert!(body.contains("**Unparked**"), "{ls:?}: {body}");
+        assert!(body.contains("has returned to Curator"), "{ls:?}: {body}");
+        assert!(!body.contains("restored"), "{ls:?}: {body}");
+        assert!(!body.contains("loom:points"), "{ls:?}: {body}");
+        assert!(
+            body.contains("Promotion to `loom:issue` is unchanged: Champion or a human decides."),
+            "{ls:?}: {body}"
+        );
+        assert!(body.contains(&marker_for(7)), "idempotency marker must survive");
+    }
+    // Only an edit that removes loom:curated says so.
+    let one =
+        comment_body(Artifact::Issue, &[7], &[], Some(&edit(&["loom:blocked", "loom:triage"])));
+    assert!(one.contains("`loom:blocked` was removed. "), "{one}");
+    assert!(!one.contains("were removed"), "{one}");
+    let both = comment_body(
+        Artifact::Issue,
+        &[7],
+        &[],
+        Some(&edit(&["loom:blocked", "loom:triage", "loom:curated"])),
+    );
+    assert!(both.contains("`loom:blocked` and `loom:curated` were removed. "), "{both}");
+}
+
 #[test]
 fn comment_states_the_unpark_transition_only_when_it_happened() {
-    let yes = comment_body(Artifact::Issue, &[7], &[], true);
+    let yes = comment_body(Artifact::Issue, &[7], &[], Some(&edit(&["loom:blocked"])));
     assert!(yes.contains("**Unparked**") && yes.contains("`loom:curated`"), "{yes}");
     assert!(!yes.contains("Re-check whether"), "{yes}");
-    let no = comment_body(Artifact::Issue, &[7], &[], false);
+    let no = comment_body(Artifact::Issue, &[7], &[], None);
     assert!(!no.contains("Unparked") && no.contains("Re-check whether"), "{no}");
     assert!(yes.contains(&marker_for(7)), "idempotency marker must survive");
 }
@@ -203,7 +327,7 @@ fn comment_states_the_unpark_transition_only_when_it_happened() {
 #[test]
 fn a_finished_split_tracker_is_unparked_without_the_queue_label() {
     assert_eq!(
-        unpark_args("12", true),
+        UnparkEdit::new(&labels(&["loom:issue", "loom:blocked"]), true).release_args("12"),
         vec![
             "issue",
             "edit",
@@ -212,30 +336,28 @@ fn a_finished_split_tracker_is_unparked_without_the_queue_label() {
             "loom:blocked",
             "--remove-label",
             "loom:issue",
-            "--add-label",
-            "loom:curated",
         ]
     );
     assert_eq!(
-        unpark_args("12", false),
-        vec![
-            "issue",
-            "edit",
-            "12",
-            "--remove-label",
-            "loom:blocked",
-            "--add-label",
-            "loom:curated"
-        ]
+        edit(&["loom:blocked"]).release_args("12"),
+        vec!["issue", "edit", "12", "--remove-label", "loom:blocked"]
     );
 
-    let split = comment_body_for(Artifact::Issue, &[7], &[], true, false, &[8, 9]);
+    let split = comment_body_for(
+        Artifact::Issue,
+        &[7],
+        &[],
+        Some(&edit(&["loom:blocked"])),
+        false,
+        &[8, 9],
+    );
     assert!(split.contains("**Unparked**") && split.contains("`loom:curated`"), "{split}");
     assert!(split.contains("split tracker whose children are all closed (#8 #9)"), "{split}");
     assert!(split.contains("`loom:issue` was removed"), "{split}");
     assert!(!split.contains("Promotion to `loom:issue` is unchanged"), "{split}");
 
-    let plain = comment_body_for(Artifact::Issue, &[7], &[], true, false, &[]);
+    let plain =
+        comment_body_for(Artifact::Issue, &[7], &[], Some(&edit(&["loom:blocked"])), false, &[]);
     assert!(plain.contains("Promotion to `loom:issue` is unchanged"), "{plain}");
     assert!(!plain.contains("split tracker"), "{plain}");
 }
@@ -310,14 +432,20 @@ fn resweep_comments_only_where_the_unpark_happened() {
 
 #[test]
 fn resweep_comment_does_not_say_just_closed() {
-    let b = comment_body_for(Artifact::Issue, &[7], &[], true, true, &[]);
+    let b = comment_body_for(Artifact::Issue, &[7], &[], Some(&edit(&["loom:blocked"])), true, &[]);
     assert!(b.contains("#7 closed,") && !b.contains("just closed"));
 }
 
 #[test]
 fn unrepresentable_dependent_number_cannot_write() {
     assert!(!post_comment(Artifact::Pr, -1, "body", "acme/repo", Path::new(".")));
-    assert!(!unpark(i64::MAX, "acme/repo", Path::new("."), false));
+    assert!(!write(
+        i64::MAX,
+        "acme/repo",
+        Path::new("."),
+        "notify.unpark",
+        &edit(&["loom:blocked"]).release_args(&i64::MAX.to_string()),
+    ));
 }
 
 /// #14465: a fleet resweep may only hand the broker numbers the evidence

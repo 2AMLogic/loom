@@ -1,9 +1,11 @@
 //! Compare each binary's observable results, including state across retries.
+use super::traced_attempt::run_in_attempt;
 use super::{base, run, DAEMON, TOOLS};
+use loom_daemon::telemetry::trace::TraceAttributes;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Output;
+use std::process::{Command, Output};
 
 #[path = "../support/write_scope_root.rs"]
 mod write_scope_root;
@@ -34,7 +36,7 @@ impl Forge {
         fs::read_to_string(self.root().join(name)).unwrap()
     }
 
-    pub(super) fn call(&self, bin: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
+    fn command(&self, bin: &str, args: &[&str], env: &[(&str, &str)]) -> Command {
         let mut cmd = base(bin, self.root(), self.root());
         cmd.env("LOOM_GH_BIN", self.root().join("gh"))
             .env("LOOM_LISTING_CACHE_DIR", self.root().join("etag"))
@@ -42,7 +44,22 @@ impl Forge {
             .env("LOOM_FORGE_TYPE", "github")
             .envs(env.iter().copied())
             .args(args);
-        run(cmd, None)
+        cmd
+    }
+
+    pub(super) fn call(&self, bin: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
+        run(self.command(bin, args, env), None)
+    }
+
+    /// The same invocation inside a traced attempt, whose closing span carries
+    /// the label journal the run emitted.
+    pub(super) fn call_traced(
+        &self,
+        bin: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> (Output, TraceAttributes) {
+        run_in_attempt(&mut self.command(bin, args, env))
     }
 }
 
@@ -374,6 +391,10 @@ fn notification_preview_unpark_failure_and_retry() {
             String::from_utf8_lossy(&failure.stderr).contains("unpark failed"),
             "{failure:?}"
         );
+        assert_eq!(f.get("labels"), r#"["loom:blocked"]"#);
+        let calls = f.get("calls");
+        assert!(calls.contains("\"--add-label\", \"loom:curated\""), "{calls}");
+        assert!(!calls.contains("\"--remove-label\", \"loom:blocked\""), "{calls}");
         assert!(f.get("comments").is_empty());
         let ordinary = f.call(bin, NOTIFY, &[]);
         let comment = f.get("comments");
@@ -385,6 +406,485 @@ fn notification_preview_unpark_failure_and_retry() {
         assert_eq!(f.get("labels"), r#"["loom:curated"]"#);
         assert!(f.get("comments").contains("**Unparked**"));
         vec![dry, failure, ordinary, retry, success]
+    });
+}
+
+/// #17441: an eligible Curator park that still carries `loom:triage` returns
+/// to Curator instead of being marked curated, and a `loom:curated` beside
+/// `loom:triage` does not survive it. A park without `loom:triage` keeps the
+/// #13331 restoration. From either binary, the resulting labels, the notice,
+/// the report and the label journal state the same transition.
+#[test]
+fn notification_unparks_to_exactly_one_stage_label() {
+    for (labels, want, report, journal, notice, unsaid) in [
+        // A pre-curation park: the iapyx#34 shape.
+        (
+            r#"["loom:blocked","loom:triage"]"#,
+            r#"["loom:triage"]"#,
+            "unparked to loom:triage",
+            "12:-loom:blocked",
+            "has returned to Curator",
+            "restored",
+        ),
+        // Both stage labels on input: loom:triage stays, alone.
+        (
+            r#"["loom:blocked","loom:curated","loom:triage"]"#,
+            r#"["loom:triage"]"#,
+            "unparked to loom:triage",
+            "12:-loom:blocked,-loom:curated",
+            "has returned to Curator",
+            "restored",
+        ),
+        // A curated park that kept its label, and one that lost it.
+        (
+            r#"["loom:blocked","loom:curated"]"#,
+            r#"["loom:curated"]"#,
+            "unparked to loom:curated",
+            "12:-loom:blocked",
+            "`loom:curated` restored",
+            "returned to Curator",
+        ),
+        (
+            r#"["loom:blocked"]"#,
+            r#"["loom:curated"]"#,
+            "unparked to loom:curated",
+            "12:+loom:curated,-loom:blocked",
+            "`loom:curated` restored",
+            "returned to Curator",
+        ),
+    ] {
+        compare(|f, bin| {
+            f.set("body", PARK);
+            f.set("labels", labels);
+            let mut preview = NOTIFY.to_vec();
+            preview.push("--dry-run");
+            let dry = f.call(bin, &preview, &[]);
+            let preview = String::from_utf8_lossy(&dry.stdout);
+            assert!(
+                preview.contains(&report.replacen("unparked", "would unpark", 1)),
+                "{labels}: {dry:?}"
+            );
+            assert_eq!(f.get("labels"), labels, "a dry run writes nothing");
+            assert!(f.get("comments").is_empty(), "a dry run posts nothing");
+
+            let (out, attrs) = f.call_traced(bin, NOTIFY, &[]);
+            assert!(out.status.success(), "{labels}: {out:?}");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("notified issue #12") && stdout.contains(report),
+                "{labels}: {stdout}"
+            );
+            assert_eq!(f.get("labels"), want, "the resulting labels of {labels}");
+            let comment = f.get("comments");
+            assert!(comment.contains("**Unparked**"), "{labels}: {comment}");
+            assert!(comment.contains(notice) && !comment.contains(unsaid), "{labels}: {comment}");
+            // No curation is recorded, and no work is promoted.
+            assert!(!comment.contains("loom:points="), "{labels}: {comment}");
+            assert!(
+                comment.contains("Promotion to `loom:issue` is unchanged"),
+                "{labels}: {comment}"
+            );
+            assert_eq!(
+                attrs.get("loom.output.labels").map(String::as_str),
+                Some(journal),
+                "{labels}: the journal states the actual mutations"
+            );
+            vec![dry, out]
+        });
+    }
+}
+
+#[test]
+fn notification_uses_stage_labels_at_the_write_boundary() {
+    compare(|f, bin| {
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked","loom:curated","loom:triage"]"#);
+        f.set("labels-during-blocker-read", r#"["loom:blocked","loom:curated"]"#);
+        let (out, attrs) = f.call_traced(bin, NOTIFY, &[]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(f.get("labels"), r#"["loom:curated"]"#);
+        assert!(f.get("comments").contains("`loom:curated` restored"));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("unparked to loom:curated"));
+        assert_eq!(attrs.get("loom.output.labels").map(String::as_str), Some("12:-loom:blocked"));
+        vec![out]
+    });
+}
+
+/// A blocker that reopens while the writer waits for the lock must defer the
+/// release: the evidence that authorizes it is read again after the wait.
+#[test]
+fn notification_rereads_blockers_after_the_lock_wait() {
+    compare(|f, bin| {
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked","loom:triage"]"#);
+        f.set("reopen-blocker-after-first-read", "");
+        let out = f.call(bin, NOTIFY, &[]);
+        assert_eq!(f.get("labels"), r#"["loom:blocked","loom:triage"]"#);
+        assert!(f.get("comments").is_empty());
+        assert!(!f.get("calls").contains("\"edit\""));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("unpark deferred"));
+        vec![out]
+    });
+}
+
+#[test]
+fn notification_checks_a_blocker_added_to_the_thread_before_releasing() {
+    let labels = r#"["loom:blocked","loom:triage","loom:curated"]"#;
+    let comment = "\"Blocked by #11\"\n";
+    // A new comment and an edited comment with the same count must both
+    // contribute their current citations after the lock wait.
+    for initial in [comment, "", "\"Investigating\"\n"] {
+        compare(|f, bin| {
+            f.set("body", PARK);
+            f.set("labels", labels);
+            f.set("comments", initial);
+            if initial != comment {
+                fs::create_dir(f.root().join("after-lock")).unwrap();
+                f.set("after-lock/comments", comment);
+            }
+            let out = f.call(bin, NOTIFY, &[]);
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(f.get("labels"), labels);
+            assert!(!f.get("calls").contains("\"edit\""));
+            assert!(f.get("calls").contains("/issues/11"), "new citation was never read");
+            assert!(!f.get("comments").contains("**Unparked**"));
+            if initial != comment {
+                assert_eq!(f.get("comments"), comment, "no notice from stale discovery");
+                assert!(String::from_utf8_lossy(&out.stderr).contains("unpark deferred"));
+            }
+            vec![out]
+        });
+    }
+}
+
+#[test]
+fn notification_removes_the_queue_label_only_for_a_currently_finished_split() {
+    for (initial, reopen) in [("CLOSED", false), ("OPEN", false), ("CLOSED", true)] {
+        compare(|f, bin| {
+            f.set("body", PARK);
+            f.set("labels", r#"["loom:blocked","loom:triage","loom:issue"]"#);
+            f.set("split-child-state", initial);
+            if reopen {
+                fs::create_dir(f.root().join("after-lock")).unwrap();
+                f.set("after-lock/split-child-state", "OPEN");
+            }
+            let (out, attrs) = f.call_traced(bin, NOTIFY, &[]);
+            assert!(out.status.success(), "{out:?}");
+            let closed = initial == "CLOSED" && !reopen;
+            let expected = if closed {
+                vec!["loom:triage"]
+            } else {
+                vec!["loom:issue", "loom:triage"]
+            };
+            assert_eq!(serde_json::from_str::<Vec<String>>(&f.get("labels")).unwrap(), expected);
+            let comment = f.get("comments");
+            assert_eq!(comment.lines().count(), 1);
+            assert!(comment.contains("has returned to Curator"));
+            assert_eq!(comment.contains("children are all closed (#13)"), closed);
+            let journal = if closed {
+                "12:-loom:blocked,-loom:issue"
+            } else {
+                "12:-loom:blocked"
+            };
+            assert_eq!(attrs.get("loom.output.labels").map(String::as_str), Some(journal));
+            vec![out]
+        });
+    }
+}
+
+#[test]
+fn notification_rereads_blockers_after_the_stage_edit() {
+    let added_blocker = "\"Blocked by #11\"\n";
+    for (initial, change, value, expected_comments) in [
+        ("", "comments", added_blocker, added_blocker),
+        ("\"Investigating\"\n", "comments", added_blocker, added_blocker),
+        (
+            "",
+            "api-responses",
+            r#"{"issues/10":{"number":10,"state":"open","labels":[]}}"#,
+            "",
+        ),
+    ] {
+        compare(|f, bin| {
+            f.set("body", PARK);
+            f.set("labels", r#"["loom:blocked","loom:triage","loom:curated"]"#);
+            f.set("comments", initial);
+            fs::create_dir(f.root().join("after-stage-edit")).unwrap();
+            f.set(&format!("after-stage-edit/{change}"), value);
+
+            let (out, attrs) = f.call_traced(bin, NOTIFY, &[]);
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(f.get("labels"), r#"["loom:blocked", "loom:triage"]"#, "{change}: {out:?}");
+            assert_eq!(f.get("comments"), expected_comments);
+            assert!(!f
+                .get("calls")
+                .contains(r#""--remove-label", "loom:blocked""#));
+            assert!(String::from_utf8_lossy(&out.stderr).contains("unpark deferred"));
+            assert!(!attrs.contains_key("loom.output.labels"), "{attrs:?}");
+            vec![out]
+        });
+    }
+}
+
+#[test]
+fn notification_rechecks_the_split_after_the_stage_edit() {
+    compare(|f, bin| {
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked","loom:curated","loom:issue","loom:triage"]"#);
+        f.set("split-child-state", "CLOSED");
+        fs::create_dir(f.root().join("after-stage-edit")).unwrap();
+        f.set("after-stage-edit/split-child-state", "OPEN");
+
+        let (out, attrs) = f.call_traced(bin, NOTIFY, &[]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(f.get("labels"), r#"["loom:issue", "loom:triage"]"#, "{out:?}");
+        let comment = f.get("comments");
+        assert_eq!(comment.lines().count(), 1);
+        assert!(comment.contains("has returned to Curator"));
+        assert!(!comment.contains("children are all closed"));
+        assert_eq!(
+            attrs.get("loom.output.labels").map(String::as_str),
+            Some("12:-loom:blocked,-loom:curated")
+        );
+        vec![out]
+    });
+}
+
+#[test]
+fn notification_leaves_a_new_hold_in_place() {
+    compare(|f, bin| {
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked","loom:triage"]"#);
+        let held = r#"["loom:blocked", "loom:operator", "loom:triage"]"#;
+        f.set("labels-during-blocker-read", held);
+        let (out, attrs) = f.call_traced(bin, NOTIFY, &[]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(f.get("labels"), held);
+        assert!(f.get("comments").is_empty());
+        assert!(!f.get("calls").contains("\"edit\""));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("unpark deferred"));
+        assert!(!attrs.contains_key("loom.output.labels"), "{attrs:?}");
+        vec![out]
+    });
+}
+
+#[test]
+fn notification_keeps_the_hold_when_triage_disappears_during_stage_edit() {
+    compare(|f, bin| {
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked","loom:curated","loom:triage"]"#);
+        f.set("triage-removed-during-stage-edit", "");
+        let (out, attrs) = f.call_traced(bin, NOTIFY, &[]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(f.get("labels"), r#"["loom:blocked"]"#);
+        assert!(f.get("comments").is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr)
+            .contains("labels changed while settling the stage"));
+        assert!(!attrs.contains_key("loom.output.labels"), "{attrs:?}");
+        vec![out]
+    });
+}
+
+#[test]
+fn notification_requires_a_confirmed_stage_before_claiming_success() {
+    compare(|f, bin| {
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked","loom:curated","loom:triage"]"#);
+        f.set("labels-after-edit", "[]");
+        let (out, attrs) = f.call_traced(bin, NOTIFY, &[]);
+        assert!(out.status.success(), "{out:?}");
+        assert!(f.get("calls").contains("\"edit\""));
+        assert!(f.get("comments").is_empty());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("unparked"));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("unpark result could not be confirmed")
+        );
+        assert!(!attrs.contains_key("loom.output.labels"), "{attrs:?}");
+        vec![out]
+    });
+}
+
+#[test]
+fn notification_retries_an_unconfirmed_release_for_the_matching_trigger() {
+    compare(|f, bin| {
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked","loom:triage"]"#);
+        f.set("fail-read-after-release", "");
+        let (first, attrs) = f.call_traced(bin, NOTIFY, &[]);
+        assert!(first.status.success(), "{first:?}");
+        assert_eq!(f.get("labels"), r#"["loom:triage"]"#);
+        assert!(f.get("comments").is_empty());
+        assert!(!attrs.contains_key("loom.output.labels"));
+        fs::remove_file(f.root().join("fail-read-after-release")).unwrap();
+
+        f.set("calls", "");
+        let other = f.call(bin, &["notify-cleared-blockers", "--closed", "8"], &[]);
+        let preview = f.call(bin, &["notify-cleared-blockers", "--resweep", "--dry-run"], &[]);
+        assert!(f.get("comments").is_empty());
+        assert!(String::from_utf8_lossy(&preview.stdout).contains("would notify issue #12"));
+        assert!(!String::from_utf8_lossy(&preview.stdout).contains("would unpark"));
+
+        let (retry, attrs) = f.call_traced(bin, NOTIFY, &[]);
+        assert!(
+            String::from_utf8_lossy(&retry.stdout).contains("unparked to loom:triage"),
+            "{retry:?}"
+        );
+        let notice = f.get("comments");
+        assert_eq!(notice.lines().count(), 1);
+        assert!(
+            notice.contains("returned to Curator") && notice.contains("loom:blocker-cleared:#10")
+        );
+        assert!(!attrs.contains_key("loom.output.labels"), "recovery did not edit labels");
+        let again = f.call(bin, NOTIFY, &[]);
+        assert_eq!(f.get("comments"), notice);
+        assert!(!f.get("calls").contains("\"edit\""));
+        vec![first, other, preview, retry, again]
+    });
+}
+
+#[test]
+fn notification_resweep_waits_for_the_expected_stage_after_an_unreadable_release() {
+    compare(|f, bin| {
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked","loom:triage","loom:curated"]"#);
+        f.set("labels-after-edit", "[]");
+        f.set("fail-read-after-release", "");
+        let (first, attrs) = f.call_traced(bin, NOTIFY, &[]);
+        assert_eq!(f.get("labels"), "[]");
+        assert!(f.get("comments").is_empty());
+        assert!(!attrs.contains_key("loom.output.labels"));
+        fs::remove_file(f.root().join("fail-read-after-release")).unwrap();
+        let resweep = &["notify-cleared-blockers", "--resweep"];
+        let mismatch = f.call(bin, resweep, &[]);
+        assert!(String::from_utf8_lossy(&mismatch.stderr).contains("labels differ from the edit"));
+        assert!(f.get("comments").is_empty());
+        f.set("labels", r#"["loom:triage"]"#);
+        let confirmed = f.call(bin, resweep, &[]);
+        assert!(String::from_utf8_lossy(&confirmed.stdout).contains("notified issue #12"));
+        let again = f.call(bin, resweep, &[]);
+        let notice = f.get("comments");
+        assert_eq!(notice.lines().count(), 1);
+        assert!(notice.contains("returned to Curator") && !notice.contains("unconfirmed"));
+        vec![first, mismatch, confirmed, again]
+    });
+}
+
+#[test]
+fn notification_recovers_from_failed_or_unacknowledged_writes() {
+    for failure in ["reject-comment", "lose-comment-reply", "lose-release-reply"] {
+        compare(|f, bin| {
+            f.set("body", PARK);
+            f.set("labels", r#"["loom:blocked","loom:curated"]"#);
+            f.set(failure, "");
+            let first = f.call(bin, NOTIFY, &[]);
+            assert!(String::from_utf8_lossy(&first.stderr).contains("retained for retry"));
+            assert_eq!(f.get("labels"), r#"["loom:curated"]"#);
+            assert_eq!(
+                f.get("comments").lines().count(),
+                usize::from(failure == "lose-comment-reply")
+            );
+            fs::remove_file(f.root().join(failure)).unwrap();
+            let recovered = f.call(bin, &["notify-cleared-blockers", "--resweep"], &[]);
+            let again = f.call(bin, NOTIFY, &[]);
+            let notice = f.get("comments");
+            assert_eq!(notice.lines().count(), 1);
+            assert!(notice.contains("`loom:curated` restored"));
+            vec![first, recovered, again]
+        });
+    }
+}
+
+#[test]
+fn notification_keeps_the_hold_if_it_cannot_save_the_notice() {
+    compare(|f, bin| {
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked","loom:triage"]"#);
+        let invalid_dir = f.root().join("body"); // already a regular file
+        let out = f.call(bin, NOTIFY, &[("XDG_STATE_HOME", invalid_dir.to_str().unwrap())]);
+        assert!(!out.stderr.is_empty());
+        assert_eq!(f.get("labels"), r#"["loom:blocked","loom:triage"]"#);
+        assert!(f.get("comments").is_empty());
+        assert!(!f.get("calls").contains("\"edit\""));
+        vec![out]
+    });
+}
+
+#[test]
+fn notification_concurrent_retries_share_one_delivery() {
+    let f = Forge::new();
+    f.set("body", PARK);
+    f.set("labels", r#"["loom:blocked","loom:triage"]"#);
+    f.set("fail-read-after-release", "");
+    let first = f.call(TOOLS, NOTIFY, &[]);
+    assert!(first.status.success() && f.get("comments").is_empty());
+    fs::remove_file(f.root().join("fail-read-after-release")).unwrap();
+    // A concurrent documentation edit leaves the same Curator park.
+    f.set("body", &format!("Updated description.\n{PARK}"));
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| f.call(TOOLS, NOTIFY, &[]));
+        let b = scope.spawn(|| f.call(DAEMON, &["notify-cleared-blockers", "--resweep"], &[]));
+        let outputs = [a.join().unwrap(), b.join().unwrap()];
+        assert!(outputs.iter().all(|o| o.status.success()));
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|o| String::from_utf8_lossy(&o.stdout).contains("notified issue #12"))
+                .count(),
+            1,
+            "{outputs:?}"
+        );
+    });
+    assert_eq!(f.get("comments").lines().count(), 1);
+}
+
+#[test]
+fn notification_retires_a_pending_notice_when_the_park_is_replaced() {
+    compare(|f, bin| {
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked","loom:triage"]"#);
+        f.set("fail-read-after-release", "");
+        let first = f.call(bin, NOTIFY, &[]);
+        fs::remove_file(f.root().join("fail-read-after-release")).unwrap();
+        f.set("body", &PARK.replace("#10", "#11"));
+        let superseded = f.call(bin, NOTIFY, &[]);
+        assert!(String::from_utf8_lossy(&superseded.stderr).contains("park changed"));
+        f.set("body", PARK);
+        let again = f.call(bin, NOTIFY, &[]);
+        assert!(f.get("comments").is_empty());
+        vec![first, superseded, again]
+    });
+}
+
+/// #17441: the routing changed nothing about eligibility. A triage issue
+/// whose Curator park still names an open blocker keeps its hold — and, on the
+/// two-label shape, keeps both stage labels: the notice is the comment-only
+/// advisory and no label moves.
+#[test]
+fn a_parked_triage_issue_with_an_open_blocker_keeps_its_hold() {
+    let labels = r#"["loom:blocked","loom:curated","loom:triage"]"#;
+    compare(|f, bin| {
+        f.set(
+            "body",
+            &format!(
+                "{PARK}\n<!-- loom:park Blocked by: #11 by=curator at=2026-01-01T00:00:00Z -->"
+            ),
+        );
+        f.set("labels", labels);
+        let (out, attrs) = f.call_traced(bin, NOTIFY, &[]);
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("notified issue #12"), "{stdout}");
+        assert!(!stdout.contains("unpark"), "a held park is not unparked: {stdout}");
+        assert_eq!(f.get("labels"), labels, "the hold and both stage labels stay");
+        let comment = f.get("comments");
+        assert!(comment.contains("Re-check whether the block still applies"), "{comment}");
+        assert!(!comment.contains("Unparked"), "{comment}");
+        assert!(
+            !attrs.contains_key("loom.output.labels"),
+            "no label moved: {:?}",
+            attrs.get("loom.output.labels")
+        );
+        vec![out]
     });
 }
 
