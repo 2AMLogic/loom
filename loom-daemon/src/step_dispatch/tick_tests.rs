@@ -213,6 +213,46 @@ fn run_knobs(
 }
 
 #[test]
+fn incompatible_builder_helper_leaves_the_slot_for_a_curator_until_repaired() {
+    use crate::step_dispatch::driver::exclude_incompatible_builders;
+    use crate::sweep_registry::{SweepRegistry, SweepRegistryConfig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let scripts = dir.path().join(".loom/scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    let helper = scripts.join("worktree.sh");
+    let registry = SweepRegistry::shared(SweepRegistryConfig::new(dir.path().to_path_buf()));
+    let mut rows = vec![row(1, &["loom:triage"], "", false)];
+    rows.extend((2..=65).map(|n| row(n, &["loom:issue"], "", false)));
+
+    let draw = |rows: &[RestIssue]| {
+        let mut ws = workspace(0, "acme/one", rows);
+        exclude_incompatible_builders(&mut ws.weighing, &registry);
+        let mut spawner = FakeSpawner::default();
+        let tick = run_with(vec![ws], limits(1), &mut spawner);
+        assert_eq!(tick.draws, 1);
+        assert_eq!(tick.report.dispatched, 1);
+        assert!(tick.passes.is_empty());
+        (tick.report, spawner.asked)
+    };
+
+    std::fs::write(&helper, "#!/bin/sh\nexit 0\n").unwrap();
+    let (report, asked) = draw(&rows);
+    assert_eq!(asked, [(0, 1, StepRole::Curator, 1)]);
+    assert_eq!(report.depth[0].excluded["install_incompatible"], 64);
+    assert_eq!(report.skipped_host_constraint, 64);
+    assert_eq!(report.errors, 0);
+    // A helper changed after selection has the same scheduling reason at spawn.
+    assert_eq!(disposition_of("install_incompatible"), Qd::HostConstraint);
+    assert_eq!(refusal_skip("install_incompatible"), PickSkipReason::HostConstraint);
+
+    std::fs::write(helper, crate::install_compat::STRICT_BUILDER_CAPABILITY).unwrap();
+    let (report, asked) = draw(&rows[1..]); // The Curator already ran.
+    assert_eq!(report.depth[0].pool["builder"], 64);
+    assert_eq!(asked[0].2, StepRole::Builder);
+}
+
+#[test]
 fn every_stage_gets_its_step_and_claimed_and_parked_items_are_skipped() {
     let mut spawner = FakeSpawner {
         refuse: vec![(3, "claimed")],
