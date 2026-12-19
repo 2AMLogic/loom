@@ -138,6 +138,7 @@ use super::ratification_attempts::{self, LaneMemory};
 use crate::champion_hold::ratification::{self, ChangedFile, Comment, Verdict};
 use crate::forge_identity::ReadClass;
 use crate::park_record::blank_block_code;
+use crate::role_runner::ratification_settled::PrAt;
 use regex::Regex;
 use serde_json::Value;
 
@@ -230,6 +231,17 @@ pub struct OpenPr {
     pub updated_at: Option<String>,
 }
 
+impl OpenPr {
+    pub(crate) fn at<'a>(&'a self, repo: &'a str) -> PrAt<'a> {
+        PrAt {
+            repo,
+            pr: self.number,
+            head_sha: &self.head_sha,
+            base_ref: self.base_ref.as_deref(),
+        }
+    }
+}
+
 /// The forge, injected.
 pub trait PrSource {
     fn open_prs(&self) -> Vec<OpenPr>;
@@ -245,8 +257,9 @@ pub trait PrSource {
     /// The PR's change list with head content, as the hold's [`ratification::scan`]
     /// reads it. `Err` when the list itself could not be read (#15864): an
     /// unread list is not an empty one, and [`ratification::scan`] of no
-    /// files is `Clear`. A successfully read empty list is `Ok(vec![])`.
-    fn files(&self, pr: u64, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String>;
+    /// files is `Clear`. The files must match the supplied revision.
+    /// A successfully verified empty list is `Ok(vec![])`.
+    fn files(&self, at: PrAt<'_>, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String>;
     /// The PR's comments by trusted authors only. `Err` when the listing
     /// or any record is unreadable, so incomplete history cannot authorize
     /// a rerun (#14797). A successfully read empty list is `Ok(vec![])`.
@@ -629,7 +642,8 @@ pub fn find_candidates_decided(
         return found;
     }
     for pr in src.open_prs() {
-        let decision = decide_with_thread(cfg, src, pr.number, &pr.head_sha, || {
+        let at = pr.at(src.nwo().unwrap_or_default());
+        let decision = decide_with_thread(cfg, src, at, || {
             let comments = src.trusted_comments(pr.number)?;
             Ok(HeadThread {
                 builder_session: lane_session
@@ -701,10 +715,10 @@ impl HeadThread {
 pub(crate) fn decide_with_thread(
     cfg: &Config,
     src: &dyn PrSource,
-    pr: u64,
-    head_sha: &str,
+    at: PrAt<'_>,
     read_thread: impl FnOnce() -> Result<HeadThread, String>,
 ) -> Decision {
+    let (pr, head_sha) = (at.pr, at.head_sha);
     let mut decision = Decision {
         pr,
         head_sha: head_sha.to_string(),
@@ -713,7 +727,7 @@ pub(crate) fn decide_with_thread(
         files: Vec::new(),
         why: String::new(),
     };
-    let files = match src.files(pr, &cfg.hold) {
+    let files = match src.files(at, &cfg.hold) {
         Ok(f) => f,
         Err(reason) => {
             // Fail closed (#15864): an unread file list says nothing
@@ -2786,8 +2800,6 @@ pub struct GhPrSource<'a> {
     /// spent. A shed read is an unread one: the pass selects nothing, settles
     /// nothing from it and tries again next tick.
     read_class: ReadClass,
-    /// `pr` -> the head the listing served it at, this pass.
-    refs: std::cell::RefCell<std::collections::HashMap<u64, String>>,
     /// `(pr, path)` -> why the head content could not be read, this pass.
     failures: std::cell::RefCell<std::collections::HashMap<(u64, String), String>>,
 }
@@ -2806,7 +2818,6 @@ impl<'a> GhPrSource<'a> {
             nwo,
             policy,
             read_class: ReadClass::Gate,
-            refs: std::cell::RefCell::default(),
             failures: std::cell::RefCell::default(),
         }
     }
@@ -3024,21 +3035,13 @@ fn changed_files(records: Vec<crate::forge_pull_listing::FileRecord>) -> Vec<Cha
 
 impl PrSource for GhPrSource<'_> {
     fn live_head(&self, pr: u64) -> Result<String, String> {
-        let record = self.pr_record(pr)?;
-        if !record.open {
-            return Err(format!("PR #{pr} is no longer open or its state is unknown"));
-        }
-        Ok(record.head_sha)
+        self.open_record(pr).map(|record| record.head_sha)
     }
 
     /// Every open PR ([`list_open`]); an unreadable list is "no candidates".
     fn open_prs(&self) -> Vec<OpenPr> {
         let gh = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
-        let prs = list_open(&gh, self.root, self.nwo, self.read_class);
-        self.refs
-            .borrow_mut()
-            .extend(prs.iter().map(|p| (p.number, p.head_sha.clone())));
-        prs
+        list_open(&gh, self.root, self.nwo, self.read_class)
     }
 
     /// Head content is read only for paths the hold would scan. The file
@@ -3048,34 +3051,45 @@ impl PrSource for GhPrSource<'_> {
     /// fails to read, does not parse or carries a record without a name or
     /// status is an `Err` (#15864), never an empty list. The read routes as
     /// the source's class: a shed is one such `Err` (#15928).
-    fn files(&self, pr: u64, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
+    fn files(&self, at: PrAt<'_>, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
         let gh = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
         let records = crate::forge_pull_listing::pull_file_records_cached_deferrable(
             "ratification.pr_files",
             &gh,
             Some(self.root),
             Some(self.nwo),
-            pr_number(pr)?,
+            pr_number(at.pr)?,
             self.read_class,
         )
         .map_err(|why| format!("file list could not be read: {why:#}"))?;
         let mut files = changed_files(records);
-        let head = self.refs.borrow().get(&pr).cloned().unwrap_or_default();
         for file in &mut files {
-            if file.status == "removed"
-                || head.is_empty()
-                || !ratification::is_candidate(file, hold)
-            {
+            if file.status == "removed" || !ratification::is_candidate(file, hold) {
                 continue;
             }
-            match self.raw(&file.filename, &head) {
+            match self.raw(&file.filename, at.head_sha) {
                 Ok(text) => file.head_content = Some(text),
                 Err(why) => {
                     self.failures
                         .borrow_mut()
-                        .insert((pr, file.filename.clone()), why);
+                        .insert((at.pr, file.filename.clone()), why);
                 }
             }
+        }
+        // GitHub serves pulls/{n}/files by PR number. Only the content was
+        // pinned to a SHA. Check the list against the original revision before
+        // either selection or the settled cache can use it.
+        let live = self
+            .open_record(at.pr)
+            .map_err(|why| format!("could not verify the file list: {why}"))?;
+        if !live.head_sha.eq_ignore_ascii_case(at.head_sha) {
+            return Err(format!("PR head moved from {} to {}", at.head_sha, live.head_sha));
+        }
+        if let Some(base) = at
+            .base_ref
+            .filter(|base| live.base_ref.as_deref() != Some(*base))
+        {
+            return Err(format!("could not confirm the listed base {base} on the PR"));
         }
         Ok(files)
     }
@@ -3419,10 +3433,12 @@ pub fn resolve_status(
 /// What the status report reads from the PR's own record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrRecord {
-    /// True only when the forge reports an open PR.
-    pub open: bool,
+    /// The state from the PR record, when the forge supplied one.
+    pub state: Option<String>,
     /// The current head, a full 40-hex SHA.
     pub head_sha: String,
+    /// The target branch, when the forge supplied one.
+    pub base_ref: Option<String>,
     /// The PR's author as the forge reported it: `user.login`, `user.type`
     /// and `author_association`, so [`crate::comment_trust::TrustPolicy`]
     /// can say whether it is an operator.
@@ -3430,6 +3446,15 @@ pub struct PrRecord {
 }
 
 impl GhPrSource<'_> {
+    fn open_record(&self, pr: u64) -> Result<PrRecord, String> {
+        let record = self.pr_record(pr)?;
+        match record.state.as_deref() {
+            Some("open") => Ok(record),
+            Some("closed") => Err(format!("PR #{pr} is closed")),
+            _ => Err(format!("the open state of PR #{pr} could not be confirmed")),
+        }
+    }
+
     /// The PR's current head SHA, or why it could not be read (#14834).
     pub fn pr_head(&self, pr: u64) -> Result<String, String> {
         self.pr_record(pr).map(|r| r.head_sha)
@@ -3442,11 +3467,6 @@ impl GhPrSource<'_> {
     /// Sent as `gh api --include` (#17244), so the facade books the read with
     /// its HTTP status and rate-limit headers; the status block is split off
     /// before the record is parsed.
-    ///
-    /// The head read here is also the one the head-content reads use for
-    /// `pr` ([`Self::files`]), as the open-PR listing's is for a pass: the
-    /// status report reads one PR's record instead of the listing, and
-    /// without this it would find every candidate file unread (#17492).
     pub fn pr_record(&self, pr: u64) -> Result<PrRecord, String> {
         let endpoint = format!("repos/{}/pulls/{pr}", self.nwo);
         let gh = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
@@ -3465,9 +3485,13 @@ impl GhPrSource<'_> {
             return Err("head sha in the PR record is not a full 40-hex SHA".to_string());
         }
         let head_sha = sha.to_ascii_lowercase();
-        self.refs.borrow_mut().insert(pr, head_sha.clone());
         Ok(PrRecord {
-            open: record["state"] == "open",
+            state: record["state"].as_str().map(str::to_owned),
+            base_ref: record
+                .pointer("/base/ref")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
             head_sha,
             author: crate::comment_trust::Author::from_json(&record),
         })
@@ -4059,8 +4083,12 @@ mod tests {
         fn open_prs(&self) -> Vec<OpenPr> {
             self.prs.clone()
         }
-        fn files(&self, pr: u64, _hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
-            Ok(self.files.get(&pr).cloned().unwrap_or_default())
+        fn files(
+            &self,
+            at: PrAt<'_>,
+            _hold: &ratification::Config,
+        ) -> Result<Vec<ChangedFile>, String> {
+            Ok(self.files.get(&at.pr).cloned().unwrap_or_default())
         }
         fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
             Ok(self.comments.get(&pr).cloned().unwrap_or_default())
@@ -4073,6 +4101,15 @@ mod tests {
             "ee": {"repo": "o/ee", "path": "i.md", "commit": "abc"},
             "market": {"repo": "o/mk", "path": "i.md", "commit": "def"}
         }}))
+    }
+
+    fn listed_revision() -> PrAt<'static> {
+        PrAt {
+            repo: "o/r",
+            pr: 7,
+            head_sha: SHA,
+            base_ref: Some("main"),
+        }
     }
 
     fn one_pr(author: &str, files: Vec<ChangedFile>, comments: Vec<Comment>) -> Fake {
@@ -4205,8 +4242,12 @@ mod tests {
         fn open_prs(&self) -> Vec<OpenPr> {
             self.0.open_prs()
         }
-        fn files(&self, pr: u64, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
-            self.0.files(pr, hold)
+        fn files(
+            &self,
+            at: PrAt<'_>,
+            hold: &ratification::Config,
+        ) -> Result<Vec<ChangedFile>, String> {
+            self.0.files(at, hold)
         }
         fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
             self.0.trusted_comments(pr)
@@ -4236,7 +4277,7 @@ mod tests {
             }
             fn files(
                 &self,
-                _pr: u64,
+                _at: PrAt<'_>,
                 _hold: &ratification::Config,
             ) -> Result<Vec<ChangedFile>, String> {
                 Err("exit 1: HTTP 502".into())
@@ -4376,6 +4417,7 @@ esac
 test "$1" = api && test "$2" = --include || exit 64
 if test -f '{fail}'; then echo 'gh: Something went wrong (HTTP 502)' 1>&2; exit 1; fi
 case "$3" in
+  *'/pulls/7') printf 'HTTP/2.0 200 OK\r\n\r\n'; echo '{{"state":"open","head":{{"sha":"{SHA}"}},"base":{{"ref":"main"}}}}'; exit 0 ;;
   *'/pulls/7/files?per_page=100&page=1') etag=f1; body=files.json ;;
   *'/issues/7/comments?per_page=100&page=1') etag=c1; body=comments.json ;;
   *) exit 64 ;;
@@ -4444,27 +4486,30 @@ cat "${{0%/*}}/$body"
         let _routing = lane_routing(dir.path(), program);
         let policy = lane_policy();
         let source = GhPrSource::new(dir.path(), "o/r", &policy);
-        // The listing named the head, as a pass does before any per-PR read.
-        source.refs.borrow_mut().insert(7, SHA.into());
         let hold = ratification::Config::default();
 
         let sink = tempfile::tempdir().unwrap();
         set_test_sink_dir(Some(sink.path().to_path_buf()));
         // Cold: every read is charged.
-        let cold = source.files(7, &hold).expect("files");
+        let cold = source.files(listed_revision(), &hold).expect("files");
         assert_eq!(cold[0].head_content.as_deref(), Some("This record is ratified on merge."));
         source.trusted_comments(7).expect("comments");
         // Warm: the conditional listings answer 304, serving what the 200 did;
         // the raw read is plain, so it is charged again.
-        assert_eq!(source.files(7, &hold).expect("files"), cold);
+        assert_eq!(source.files(listed_revision(), &hold).expect("files"), cold);
         source.trusted_comments(7).expect("comments");
         // Forced failures.
         std::fs::write(dir.path().join("fail"), "").unwrap();
-        assert!(source.files(7, &hold).unwrap_err().contains("502"));
+        assert!(source
+            .files(listed_revision(), &hold)
+            .unwrap_err()
+            .contains("502"));
         assert!(source.trusted_comments(7).unwrap_err().contains("502"));
         std::fs::remove_file(dir.path().join("fail")).unwrap();
         std::fs::write(dir.path().join("failraw"), "").unwrap();
-        let unread = source.files(7, &hold).expect("the listing itself reads");
+        let unread = source
+            .files(listed_revision(), &hold)
+            .expect("the listing itself reads");
         assert!(unread[0].head_content.is_none(), "an unread file keeps no content");
         assert_eq!(
             source
@@ -4497,7 +4542,8 @@ cat "${{0%/*}}/$body"
             rows.iter().all(|r| r.operation != UNKNOWN_OPERATION),
             "an unattributed read: {rows:?}"
         );
-        assert_eq!(rows.len(), 3, "exactly the three per-PR reads: {rows:?}");
+        assert_eq!(counts("pr.view-state"), (3, 0, 0), "each successful list has a revision check");
+        assert_eq!(rows.len(), 4, "exactly the four per-PR reads: {rows:?}");
         // The raw read is attributed by name, where the facade books it.
         assert_eq!(forge_op_for("ratification.raw"), Some(ops::GIT_READ_OBJECTS));
     }
@@ -4928,7 +4974,7 @@ esac"#,
             dir.join("pr.json"),
             json!({
                 "state": "open", "head": {"sha": SHA}, "user": {"login": "alice", "type": "User"},
-                "author_association": "NONE"
+                "author_association": "NONE", "base": {"ref": "main"}
             })
             .to_string(),
         )
@@ -4937,18 +4983,21 @@ esac"#,
             r#"#!/bin/sh
 case "$*" in
   *'Accept: application/vnd.github.raw'*) printf 'HTTP/2.0 200 OK\r\n\r\n'; cat '{head}'; exit 0 ;;
-  *'If-None-Match'*) printf 'HTTP/2.0 304 Not Modified\r\n\r\n'; exit 1 ;;
   *'pulls?state=open'*) etag=p1; body=listing.json ;;
-  *'/pulls/7/files?'*) etag=f1; body=files.json ;;
+  *'/pulls/7/files?'*) body=files.json; etag=$(cksum < "${{0%/*}}/$body" | cut -d' ' -f1) ;;
   *'/issues/7/comments?'*) etag=c1; body=comments.json ;;
   *repos/o/r/pulls/7/reviews*) test "$2" = --include || exit 64; printf 'HTTP/2.0 200 OK\r\n\r\n[]'; exit 0 ;;
   *'/commits/'*) printf 'HTTP/2.0 200 OK\r\n\r\n%s' '{sha}'; exit 0 ;;
   *'repos/o/r --jq .private') printf 'HTTP/2.0 200 OK\r\n\r\nfalse'; exit 0 ;;
   *repos/o/r/pulls/7)
     test "$2" = --include || exit 64
+    if test -f "${{0%/*}}/pr-unavailable"; then echo 'gh: Service Unavailable (HTTP 503)' >&2; exit 1; fi
     printf 'HTTP/2.0 200 OK\r\n\r\n'; cat "${{0%/*}}/pr.json"
     exit 0 ;;
   *) echo "unexpected: $*" 1>&2; exit 64 ;;
+esac
+case "$*" in
+  *"If-None-Match: W/\"$etag\""*) printf 'HTTP/2.0 304 Not Modified\r\n\r\n'; exit 1 ;;
 esac
 printf 'HTTP/2.0 200 OK\r\nEtag: W/"%s"\r\n\r\n' "$etag"
 cat "${{0%/*}}/$body"
@@ -5019,9 +5068,8 @@ cat "${{0%/*}}/$body"
             readers_at_reserve()
         });
         assert!(source.open_prs().is_empty(), "a shed listing is no listing");
-        assert!(source.refs.borrow().is_empty(), "and names no head");
         assert!(source
-            .files(7, &hold)
+            .files(listed_revision(), &hold)
             .unwrap_err()
             .contains("could not be read"));
         assert!(source
@@ -5055,21 +5103,24 @@ cat "${{0%/*}}/$body"
             },
             program,
         );
-        source.refs.borrow_mut().insert(7, SHA.into());
-        let files = source.files(7, &hold).unwrap();
-        assert_eq!(files.len(), 1, "the file list itself reads");
-        assert!(files[0].head_content.is_none(), "a shed head content is unread");
+        let why = source.files(listed_revision(), &hold).unwrap_err();
+        assert!(why.contains("loom-shed"), "{why}");
         let why = source
             .read_failure(7, "ratification/requests/a.md")
             .unwrap();
         assert!(why.contains("loom-shed"), "{why}");
-        assert!(!matches_pr(7, &files, &hold), "an unread candidate file is not selected");
         let shed: Vec<_> = test_routing::seen()
             .into_iter()
             .filter(|s| s.shed)
             .collect();
-        assert_eq!(shed.len(), 1, "{shed:?}");
-        assert_eq!((shed[0].op, shed[0].class), ("ratification.raw", ReadClass::Hygiene));
+        let ops: Vec<_> = shed.iter().map(|s| (s.op, s.class)).collect();
+        assert_eq!(
+            ops,
+            [
+                ("ratification.raw", ReadClass::Hygiene),
+                ("ratification.pr_head", ReadClass::Hygiene)
+            ]
+        );
     }
 
     /// #15928: `ratification-lane status` reads through `GhPrSource::new`,
@@ -5123,14 +5174,34 @@ cat "${{0%/*}}/$body"
             ]
         );
 
-        // #17492: the record read names the head the head-content reads use,
-        // as the listing does for a pass. The status report reads one PR's
-        // record and no listing; without this its selection decision would
-        // find every candidate file unread.
-        assert_eq!(source.refs.borrow().get(&7).map(String::as_str), Some(SHA));
-        let files = source.files(7, &ratification::Config::default()).unwrap();
+        let files = source
+            .files(listed_revision(), &ratification::Config::default())
+            .unwrap();
         assert_eq!(files[0].head_content.as_deref(), Some("This record is ratified on merge."));
-        assert_eq!(*routed.borrow().last().unwrap(), ReadClass::Gate);
+        assert_eq!(*routed.borrow(), [ReadClass::Gate; 2], "status comment and file pages");
+        let raw: Vec<_> = test_routing::seen()
+            .into_iter()
+            .filter(|s| s.op == "ratification.raw")
+            .collect();
+        assert_eq!(raw.len(), 1, "{raw:?}");
+        assert_eq!(raw[0].class, ReadClass::Gate);
+        assert!(!raw[0].shed);
+    }
+
+    fn enable_status_lane(root: &std::path::Path) {
+        std::fs::create_dir(root.join(".loom")).unwrap();
+        std::fs::write(
+            root.join(".loom/config.json"),
+            json!({
+                "ratificationLane": {
+                    "enabled": true,
+                    "ee": {"repo":"o/ee","path":"i.md","commit": SHA},
+                    "market": {"repo":"o/mk","path":"i.md","commit": SHA}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
     }
 
     #[cfg(unix)]
@@ -5152,19 +5223,7 @@ cat "${{0%/*}}/$body"
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
             let program = write_pass_gh(root, &json!([request]).to_string());
-            std::fs::create_dir(root.join(".loom")).unwrap();
-            std::fs::write(
-                root.join(".loom/config.json"),
-                json!({
-                    "ratificationLane": {
-                        "enabled": true,
-                        "ee": {"repo":"o/ee","path":"i.md","commit": SHA},
-                        "market": {"repo":"o/mk","path":"i.md","commit": SHA}
-                    }
-                })
-                .to_string(),
-            )
-            .unwrap();
+            enable_status_lane(root);
             std::fs::write(
                 root.join("pr.json"),
                 json!({"state":state, "head":{"sha":SHA}}).to_string(),
@@ -5209,6 +5268,130 @@ cat "${{0%/*}}/$body"
                 );
                 assert!(reads.iter().all(|url| !url.contains("/pulls/7/files")), "{reads:?}");
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_requires_a_verified_open_revision_after_the_file_read() {
+        use crate::cli::ratification_lane_cmd::status_report;
+
+        for (state, head, unavailable, reason) in [
+            ("open", SHA, false, "LANE: ELIGIBLE"),
+            ("closed", SHA, false, "PR #7 is closed"),
+            ("open", SHA, true, "503"),
+            ("open", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", false, "head moved"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let program = write_pass_gh(root, "[]");
+            enable_status_lane(root);
+            let _routing = lane_routing(root, program);
+            let reader = fixture_reader(root);
+            let path = root.to_owned();
+            let _store = crate::forge_etag_store::install_test_route(move |req| {
+                if req.affinity_key.is_some_and(|url| url.contains("/files?")) {
+                    std::fs::write(
+                        path.join("pr.json"),
+                        json!({
+                            "state":state, "head":{"sha":head}, "base":{"ref":"main"}
+                        })
+                        .to_string(),
+                    )
+                    .unwrap();
+                    if unavailable {
+                        std::fs::write(path.join("pr-unavailable"), "").unwrap();
+                    }
+                }
+                reader.clone()
+            });
+            let report = status_report(root, "o/r", 7).unwrap();
+            let row = report
+                .lines()
+                .find(|line| line.starts_with("LANE:"))
+                .unwrap();
+            assert!(row.contains(reason), "{row}");
+            if reason != "LANE: ELIGIBLE" {
+                assert!(row.starts_with("LANE: unknown"), "{row}");
+            }
+            assert!(
+                report.contains("GATE: HOLD") && report.contains("Attempts on this host"),
+                "{report}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unverified_file_list_neither_selects_nor_settles_the_listed_revision() {
+        use crate::role_runner::ratification_settled::Remembered;
+        for (head, base, unavailable) in [
+            ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "main", false),
+            (SHA, "release", false),
+            (SHA, "main", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let program = write_pass_gh(root, "[]");
+            let _routing = lane_routing(root, program);
+            let reader = fixture_reader(root);
+            let _store = crate::forge_etag_store::install_test_route(move |_| reader.clone());
+            let policy = lane_policy();
+            let source = GhPrSource::new(root, "o/r", &policy).with_read_class(ReadClass::Hygiene);
+            let memory = std::sync::Mutex::new(LaneMemory::default());
+            let tick = || {
+                let prs = Remembered::new(&source, &memory, "o/r", None, &chrono::Utc::now);
+                find_candidates_decided(&enabled(), None, &prs)
+            };
+            let declaring = std::fs::read(root.join("files.json")).unwrap();
+            let original = std::fs::read(root.join("pr.json")).unwrap();
+            std::fs::write(
+                root.join("files.json"),
+                r#"[{"filename":"src/lib.rs","status":"modified"}]"#,
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("pr.json"),
+                json!({
+                    "state":"open", "head":{"sha":head}, "base":{"ref":base}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            if unavailable {
+                std::fs::write(root.join("pr-unavailable"), "").unwrap();
+            }
+            let first = tick();
+            assert_eq!(first.decisions[0].head_sha, SHA);
+            assert_eq!(first.decisions[0].outcome, Outcome::Unreadable(Unread::Files));
+            assert!(first.selections.is_empty());
+            assert!(memory.lock().unwrap().settled.is_empty());
+
+            // The listed revision returns. The foreign code-only list must
+            // not suppress this head's declaration on the next tick.
+            std::fs::write(root.join("files.json"), declaring).unwrap();
+            std::fs::write(root.join("pr.json"), original).unwrap();
+            if unavailable {
+                std::fs::remove_file(root.join("pr-unavailable")).unwrap();
+            }
+            let next = tick();
+            assert!(
+                matches!(&next.selections[..], [Selection::Candidate { head_sha, missing, .. }]
+                if head_sha == SHA && missing == &[Key::Ee, Key::Market]),
+                "{next:?}"
+            );
+
+            // The verified Hold reuses its files. A fresh record is needed
+            // only alongside a fresh file list.
+            std::fs::write(root.join("pr-unavailable"), "").unwrap();
+            let reads = crate::gh_invocation::test_routing::seen().len();
+            assert_eq!(tick().selections, next.selections);
+            assert!(crate::gh_invocation::test_routing::seen()[reads..]
+                .iter()
+                .all(|s| !matches!(
+                    s.op,
+                    "ratification.pr_files" | "ratification.pr_head" | "ratification.raw"
+                )));
         }
     }
 
@@ -5926,10 +6109,10 @@ cat "${{0%/*}}/$body"
             }
             fn files(
                 &self,
-                pr: u64,
+                at: PrAt<'_>,
                 hold: &ratification::Config,
             ) -> Result<Vec<ChangedFile>, String> {
-                self.0.files(pr, hold)
+                self.0.files(at, hold)
             }
             fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
                 Err("exit 1: HTTP 502".into())
@@ -6098,10 +6281,10 @@ cat "${{0%/*}}/$body"
             }
             fn files(
                 &self,
-                pr: u64,
+                at: PrAt<'_>,
                 _hold: &ratification::Config,
             ) -> Result<Vec<ChangedFile>, String> {
-                self.files.get(&pr).cloned().unwrap_or(Ok(Vec::new()))
+                self.files.get(&at.pr).cloned().unwrap_or(Ok(Vec::new()))
             }
             fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
                 self.comments.get(&pr).cloned().unwrap_or(Ok(Vec::new()))
@@ -6224,8 +6407,12 @@ cat "${{0%/*}}/$body"
         fn open_prs(&self) -> Vec<OpenPr> {
             self.0.open_prs()
         }
-        fn files(&self, pr: u64, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
-            self.0.files(pr, hold)
+        fn files(
+            &self,
+            at: PrAt<'_>,
+            hold: &ratification::Config,
+        ) -> Result<Vec<ChangedFile>, String> {
+            self.0.files(at, hold)
         }
         fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
             panic!("a passed-over PR whose thread did not move is not read")
@@ -6336,10 +6523,10 @@ cat "${{0%/*}}/$body"
             }
             fn files(
                 &self,
-                pr: u64,
+                at: PrAt<'_>,
                 hold: &ratification::Config,
             ) -> Result<Vec<ChangedFile>, String> {
-                self.0.files(pr, hold)
+                self.0.files(at, hold)
             }
             fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
                 Err("exit 1: HTTP 502".into())

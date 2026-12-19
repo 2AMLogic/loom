@@ -6,6 +6,7 @@ use crate::role_runner::ratification_dispatch::InstructionSource;
 use crate::role_runner::ratification_lane::{
     keys_marked, run_lane, CommentSink, Config, Key, OpenPr, PrSource,
 };
+use crate::role_runner::ratification_settled::PrAt;
 use serde_json::json;
 use std::cell::RefCell;
 
@@ -40,7 +41,7 @@ impl PrSource for Prs {
     }
     fn files(
         &self,
-        _pr: u64,
+        _at: PrAt<'_>,
         _hold: &crate::champion_hold::ratification::Config,
     ) -> Result<Vec<ChangedFile>, String> {
         Ok(vec![ChangedFile {
@@ -1691,10 +1692,10 @@ fn unreadable_forge_comment_rows_stop_dispatch() {
         }
         fn files(
             &self,
-            pr: u64,
+            at: PrAt<'_>,
             hold: &crate::champion_hold::ratification::Config,
         ) -> Result<Vec<ChangedFile>, String> {
-            self.prs.files(pr, hold)
+            self.prs.files(at, hold)
         }
         fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
             self.forge.trusted_comments(pr)
@@ -1950,7 +1951,7 @@ fn partial_key_retry_works_in_both_directions() {
 /// seeded with raw records filtered through the real trust policy.
 struct Feed {
     author: &'static str,
-    head: std::cell::Cell<String>,
+    head: String,
     /// Raw REST comment records, filtered through `TrustPolicy` on read.
     records: RefCell<Vec<serde_json::Value>>,
     fail_comments: Option<String>,
@@ -1961,7 +1962,7 @@ impl PrSource for Feed {
         vec![OpenPr {
             number: 7,
             author: self.author.into(),
-            head_sha: self.head.replace(String::new()),
+            head_sha: self.head.clone(),
             base_ref: Some("main".into()),
             updated_at: Some("2026-12-18T10:00:00Z".into()),
         }]
@@ -1971,7 +1972,7 @@ impl PrSource for Feed {
     }
     fn files(
         &self,
-        _pr: u64,
+        _at: PrAt<'_>,
         _hold: &crate::champion_hold::ratification::Config,
     ) -> Result<Vec<ChangedFile>, String> {
         Ok(vec![ChangedFile {
@@ -2004,7 +2005,7 @@ impl Feed {
     fn new() -> Self {
         Feed {
             author: "alice",
-            head: std::cell::Cell::new(HEAD.into()),
+            head: HEAD.into(),
             records: RefCell::new(Vec::new()),
             fail_comments: None,
         }
@@ -2250,11 +2251,11 @@ fn a_verified_empty_comment_list_still_selects_both_keys() {
 
 #[test]
 fn a_moved_head_loses_both_keys_even_with_old_markers() {
-    let feed = Feed::new();
+    let mut feed = Feed::new();
     feed.seed_legacy_marker("fleet-bot[bot]", "NONE", "ee", HEAD, None);
     feed.seed_legacy_marker("fleet-bot[bot]", "NONE", "market", HEAD, None);
     let new_head = "f".repeat(40);
-    feed.head.set(new_head.clone());
+    feed.head = new_head.clone();
 
     let sink = Sink::default();
     let instr = CountingInstr::default();
@@ -2361,10 +2362,10 @@ impl PrSource for Live<'_> {
     }
     fn files(
         &self,
-        pr: u64,
+        at: PrAt<'_>,
         hold: &crate::champion_hold::ratification::Config,
     ) -> Result<Vec<ChangedFile>, String> {
-        self.inner.files(pr, hold)
+        self.inner.files(at, hold)
     }
     fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
         Ok(comments(self.sink))
@@ -2745,7 +2746,6 @@ fn a_marker_that_lands_during_the_session_suppresses_the_post() {
     // The key is complete: the next tick dispatches nothing for ee. (The
     // recording sink is not this forge, so only market — posted above, but
     // not yet visible here — runs again.)
-    feed.head.set(HEAD.into());
     run_lane(&cfg(), None, "o/r", &feed, &CountingInstr::default(), &sink, &mut r);
     assert_eq!(
         r.calls,
@@ -2893,10 +2893,10 @@ impl PrSource for GoesUnreadable {
     }
     fn files(
         &self,
-        pr: u64,
+        at: PrAt<'_>,
         hold: &crate::champion_hold::ratification::Config,
     ) -> Result<Vec<ChangedFile>, String> {
-        self.inner.files(pr, hold)
+        self.inner.files(at, hold)
     }
     fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
         let read = self.reads.get() + 1;
@@ -4085,14 +4085,14 @@ mod bound {
         }
         fn files(
             &self,
-            pr: u64,
+            at: PrAt<'_>,
             hold: &crate::champion_hold::ratification::Config,
         ) -> Result<Vec<ChangedFile>, String> {
             Prs {
                 author: "alice",
                 listed: 0.into(),
             }
-            .files(pr, hold)
+            .files(at, hold)
         }
         fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
             Ok(Vec::new())
@@ -4624,10 +4624,10 @@ mod bound {
         }
         fn files(
             &self,
-            pr: u64,
+            at: PrAt<'_>,
             hold: &crate::champion_hold::ratification::Config,
         ) -> Result<Vec<ChangedFile>, String> {
-            self.heads.files(pr, hold)
+            self.heads.files(at, hold)
         }
         fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
             if self.blind.get() {
@@ -5131,10 +5131,10 @@ mod bound {
         }
         fn files(
             &self,
-            pr: u64,
+            at: PrAt<'_>,
             hold: &crate::champion_hold::ratification::Config,
         ) -> Result<Vec<ChangedFile>, String> {
-            self.inner.files(pr, hold)
+            self.inner.files(at, hold)
         }
         fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
             let read = self.reads.get() + 1;
@@ -5196,7 +5196,6 @@ mod bound {
 
         // Both keys now read back marked, so the PR is complete: the next
         // pass neither reads it nor dispatches for it.
-        prs.inner.head.set(HEAD.into());
         let second = bench.pass(&prs, &mut r, mins(5));
         assert!(r.take().is_empty());
         assert_eq!(prs.reads.get(), 2, "no further comment read");
@@ -5387,7 +5386,6 @@ mod bound {
         // The history reads again on the next pass: nothing holds the keys
         // back, and both post.
         prs.readable.set(u32::MAX);
-        prs.inner.head.set(HEAD.into());
         let second = bench.pass(&prs, &mut r, mins(1));
         assert_eq!(r.take(), [EE, MARKET], "no backoff: a session per key");
         assert_eq!(TickOutcome::from_pass(&second).posted, 2);
@@ -5477,13 +5475,13 @@ mod bound {
         }
         fn files(
             &self,
-            pr: u64,
+            at: PrAt<'_>,
             hold: &crate::champion_hold::ratification::Config,
         ) -> Result<Vec<ChangedFile>, String> {
-            if self.files == Some(pr) {
+            if self.files == Some(at.pr) {
                 Err("HTTP 502".into())
             } else {
-                self.heads.files(pr, hold)
+                self.heads.files(at, hold)
             }
         }
         fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
@@ -5690,7 +5688,7 @@ mod request {
         }
         fn files(
             &self,
-            _pr: u64,
+            _at: PrAt<'_>,
             _hold: &crate::champion_hold::ratification::Config,
         ) -> Result<Vec<ChangedFile>, String> {
             Ok(self.files.clone())
@@ -6278,10 +6276,10 @@ mod request {
             }
             fn files(
                 &self,
-                pr: u64,
+                at: PrAt<'_>,
                 cfg: &crate::champion_hold::ratification::Config,
             ) -> Result<Vec<ChangedFile>, String> {
-                self.local.files(pr, cfg)
+                self.local.files(at, cfg)
             }
             fn trusted_comments(&self, _: u64) -> Result<Vec<Comment>, String> {
                 let rows = self.rows.lock().unwrap().clone();

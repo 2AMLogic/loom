@@ -187,11 +187,15 @@ impl PrSource for Forge {
             })
             .collect()
     }
-    fn files(&self, pr: u64, _hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
-        self.file_reads.borrow_mut().push(pr);
+    fn files(
+        &self,
+        at: PrAt<'_>,
+        _hold: &ratification::Config,
+    ) -> Result<Vec<ChangedFile>, String> {
+        self.file_reads.borrow_mut().push(at.pr);
         self.files
             .borrow()
-            .get(&pr)
+            .get(&at.pr)
             .cloned()
             .unwrap_or_else(|| Ok(Vec::new()))
     }

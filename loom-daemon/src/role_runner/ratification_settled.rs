@@ -381,18 +381,17 @@ impl PrSource for Remembered<'_> {
         prs
     }
 
-    fn files(&self, pr: u64, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
-        let Some((head, base)) = self.listed_at(pr) else {
+    fn files(&self, at: PrAt<'_>, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
+        let pr = at.pr;
+        if at.head_sha.is_empty() {
             self.read.borrow_mut().insert(pr);
             self.answered.borrow_mut().remove(&pr);
-            return self.inner.files(pr, hold);
-        };
+            return Err("the listed PR has no head SHA".to_owned());
+        }
         let now = (self.clock)();
         let at = PrAt {
             repo: self.repo,
-            pr,
-            head_sha: &head,
-            base_ref: base.as_deref(),
+            ..at
         };
         let thread_moved = self.thread_moved(pr);
         let recalled = {
@@ -424,7 +423,7 @@ impl PrSource for Remembered<'_> {
         self.answered.borrow_mut().remove(&pr);
         // An `Err` returns here with nothing kept; so does a PR without a
         // base (`settle` keeps nothing it cannot key).
-        let files = self.inner.files(pr, hold)?;
+        let files = self.inner.files(at, hold)?;
         lock(self.memory).settled.settle(&at, hold, &files, now);
         Ok(files)
     }

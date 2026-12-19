@@ -49,6 +49,7 @@ use crate::role_runner::ratification_lane::{
     decide_with_thread, resolve_status, Config, Decision, GhPrSource, HeadThread, Key, KeyStatus,
     LaneStatus, MarkerComment, MarkerLink, Outcome, PrRecord, PrSource,
 };
+use crate::role_runner::ratification_settled::PrAt;
 
 #[derive(Subcommand)]
 pub(crate) enum Action {
@@ -364,9 +365,15 @@ fn report_text(
     out.push_str(&verdict_row(&gate, &status));
     out.push('\n');
     if !gate.passes() {
-        if record.open {
+        if record.state.as_deref() == Some("open") {
             let decision = lane.enabled.then(|| {
-                decide_with_thread(lane, source, view.pr, &record.head_sha, || {
+                let at = PrAt {
+                    repo: view.nwo,
+                    pr: view.pr,
+                    head_sha: &record.head_sha,
+                    base_ref: record.base_ref.as_deref(),
+                };
+                decide_with_thread(lane, source, at, || {
                     let missing = [Key::Ee, Key::Market]
                         .into_iter()
                         .filter(|key| status.key(*key).effective.is_none())
@@ -378,22 +385,7 @@ fn report_text(
                     })
                 })
             });
-            // The file list is not pinned to the reviewed head: a push between
-            // the record read and the list would attribute another head's
-            // selection to this one. Re-read the head and say so instead.
-            let moved = decision.is_some()
-                && source
-                    .live_head(view.pr)
-                    .is_ok_and(|live| live != record.head_sha);
-            if moved {
-                out.push_str(&format!(
-                    "LANE: unknown — the PR head moved from {} while the lane's selection was \
-                     read; run the report again.",
-                    record.head_sha
-                ));
-            } else {
-                out.push_str(&lane_row(decision.as_ref(), &capped_keys(ledger, view)));
-            }
+            out.push_str(&lane_row(decision.as_ref(), &capped_keys(ledger, view)));
         } else {
             out.push_str("LANE: not eligible — the lane selects only open PRs. The forge did not report this PR as open.");
         }
@@ -1161,15 +1153,12 @@ mod tests {
     }
 
     impl PrSource for Forge {
-        fn live_head(&self, _pr: u64) -> Result<String, String> {
-            Ok(HEAD.to_string())
-        }
         fn open_prs(&self) -> Vec<OpenPr> {
             panic!("status reads the named PR")
         }
         fn files(
             &self,
-            _pr: u64,
+            _at: PrAt<'_>,
             _hold: &crate::champion_hold::ratification::Config,
         ) -> Result<Vec<ChangedFile>, String> {
             self.files.clone()
@@ -1215,7 +1204,8 @@ mod tests {
         }
         report_text(
             &PrRecord {
-                open: true,
+                state: Some("open".into()),
+                base_ref: Some("main".into()),
                 head_sha: HEAD.to_owned(),
                 author: Default::default(),
             },

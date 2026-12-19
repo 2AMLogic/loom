@@ -138,6 +138,11 @@ A PR the listing shows **without a base ref** is never answered from memory.
 It is still reviewed — its head is known — but read fresh on every tick, and
 it keeps nothing and is never Complete (#15877).
 
+After reading a fresh file list and its head-pinned contents, the lane checks
+that the PR is still open at the listed head and base (when supplied). A
+failed check counts as an unreadable change list. The next tick retries it.
+A cached file verdict skips this check along with the file list.
+
 Only an answer that was positively read is kept, so the lane fails closed
 exactly as before:
 
@@ -1003,7 +1008,7 @@ LANE: ELIGIBLE — spec/decision-records/DR-0001-target-spec.md: ratification-by
 | `not eligible` | The PR is closed or its open state is unconfirmed, or the detector is clear and no operator request selects a key. |
 | `reserved` | All otherwise eligible keys have outstanding request reservations. |
 | `settled` | Both keys are marked at this head, whatever their verdicts: nothing is left to dispatch. |
-| `unknown` | The change list or a candidate file could not be read. If the trusted comment history cannot be read, the status command exits with an error. |
+| `unknown` | The change list or a candidate file could not be read, or the final PR read could not confirm the same open revision. If the trusted comment history cannot be read, the status command exits with an error. |
 | `off` | The lane is not enabled in this workspace's configuration: no lane dispatches a key from here. |
 
 `ELIGIBLE` states the **head's** eligibility and never promises a launch. A

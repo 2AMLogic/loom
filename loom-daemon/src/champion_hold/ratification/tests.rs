@@ -439,19 +439,31 @@ fn a_conditional_heading_scopes_the_deferral_and_bullets_stay_apart() {
             == Verdict::Hold(vec![PARTIAL_DR.to_string()])
     };
     let deferral = "Ratification is a separate, operator-approved PR that flips this status line.";
-    assert!(held(&format!(
-        "**Status**: Proposed.\n\n### If the board withholds consent\n\n{deferral}"
-    )));
-    assert!(!held(&format!("**Status**: Proposed.\n\n## Ratification\n\n{deferral}")));
-    // #17500 review: a neutral metadata paragraph between the status and the
-    // deferral must not defeat it.
-    let partial = |body: &str| {
-        scan(&[file(PARTIAL_DR, "modified", Some(body))], &cfg)
-            == Verdict::Hold(vec![PARTIAL_DR.to_string()])
-    };
-    assert!(!partial(&format!(
-        "**Status**: PARTIALLY RATIFIED\n\n**Owner**: Alice\n\n{deferral}"
-    )));
+    for lead in [
+        "### If the board withholds consent",
+        "### If the board withholds consent:",
+        "If the board\nwithholds consent",
+        "If the board\r\n  withholds consent:",
+        "### If the board withholds consent.",
+        "### If Acme Inc. withholds consent:",
+        "If version 1.2 fails review:",
+    ] {
+        let body = format!("**Status**: Proposed.\n\n{lead}\n\n{deferral}");
+        assert!(held(&body), "{body}");
+    }
+    for neutral in [
+        "## Ratification",
+        "**Owner**: Alice",
+        "If needed, contact us.\nOwner: Alice",
+        "- If the board withholds consent\n- Owner: Alice",
+    ] {
+        let body = format!("**Status**: PARTIALLY RATIFIED\n\n{neutral}\n\n{deferral}");
+        assert_eq!(
+            scan(&[file(PARTIAL_DR, "modified", Some(&body))], &cfg),
+            Verdict::Clear,
+            "{body}"
+        );
+    }
     for sep in ["\n", "\n\n"] {
         for marker in ["-", "*"] {
             let body =
