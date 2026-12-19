@@ -1727,8 +1727,7 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
     // #17486: the seat's maintenance turn, if it is due one, happens here —
     // after the lease and the idle proof, before the job begins — so the
     // verb runs between two jobs and this one is admitted right after.
-    let state = super::seat_reclaim::admission_maintenance(workspace, &config, &dir, &state)?
-        .unwrap_or(state);
+    super::seat_reclaim::admission_maintenance(workspace, &config, &dir, &state, &mut None)?;
     let id = state["Id"].as_str().context("container id unavailable")?;
     let mut job = lease::Job {
         owner: args.owner,
@@ -1890,6 +1889,19 @@ fn seat_reclaim_one(
     if state["Id"].as_str().is_none() {
         return Err(SeatSkip::Other("container id unavailable".into()));
     }
+    // Both walks and admissions read/write this record under the seat's
+    // exclusive lease. An opt-in turn in either direction paces the next.
+    let interval = super::seat_reclaim::maintenance_interval(workspace);
+    let started_at_ms = super::super::session_hold::now_unix_ms();
+    if let Some(interval) = interval {
+        if !super::seat_reclaim::turn_due(
+            super::seat_reclaim::read_maintenance(&dir).as_ref(),
+            started_at_ms,
+            interval,
+        ) {
+            return Err(SeatSkip::Recent);
+        }
+    }
     // The credential scope of the account's primary repository, the same
     // context `recover` execs under: the verb's PR probes need a forge
     // identity, and the scope never widens past the account's own remotes.
@@ -1904,14 +1916,12 @@ fn seat_reclaim_one(
             clone_remove_after_secs,
             grace_secs,
             &auth,
-            docker::EXEC_TIMEOUT,
+            docker::SeatReclaimDrive::walk(&state),
         ),
         state["Config"]["Image"].as_str(),
     );
-    if result.is_ok() {
-        // A walk that reached the seat maintained it (#17486): the record is
-        // what keeps a job admission from taking a second turn right after.
-        super::seat_reclaim::record_walk_turn(workspace, &dir);
+    if interval.is_some() {
+        super::seat_reclaim::record_walk_turn(&dir, started_at_ms, &result);
     }
     result
 }

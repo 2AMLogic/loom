@@ -5385,6 +5385,7 @@ fn admission_env() -> (crate::env_test_support::EnvGuard, crate::env_test_suppor
         "LOOM_SPAWN_NO_EXPORT",
         "LOOM_WORKSPACE",
         crate::scratch_reclaim::SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS_ENV,
+        crate::scratch_reclaim::SCRATCH_RECLAIM_ENABLE_ENV,
     ])
     .and_set(crate::config_resolver::PRIVATE_DEFAULTS_ENV, Some("".as_ref()));
     let probe = crate::env_test_support::EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
@@ -5560,35 +5561,56 @@ fn a_job_in_flight_is_never_preempted_and_the_queued_job_is_admitted_after_one_t
     drop(super::tests::reacquire(&env.dir));
 }
 
-/// AC #17486: a turn that outlasts the window is abandoned and the job is
-/// admitted all the same — the exec carried the window as its budget, the
-/// seat was inspected and proven idle again before the job began, and the
-/// attempt is on record and on span.
+/// The in-container watchdog owns the deadline and destroys the reclaim
+/// process tree. When it acknowledges abandonment, the original queued
+/// admission re-proves idleness and begins its job in the same window.
 #[test]
 #[serial]
 fn a_turn_that_outlasts_its_window_is_abandoned_and_the_job_admitted() {
+    use std::time::{Duration, Instant};
     let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
     let (_runtime, _probe) = admission_env();
     let env = admitable();
     let root = env.workspace.path();
-    set_maintenance_window(root, Some(20));
+    set_maintenance_window(root, Some(1));
 
     let budgets = Rc::new(RefCell::new(Vec::new()));
     let seen = Rc::clone(&budgets);
     let engine = env.engine.clone();
+    let container = env.config.container.clone();
     let _slow = docker::fake::install_timed(Box::new(move |args, timeout| {
         if args.contains(&"seat-reclaim") {
             seen.borrow_mut().push(timeout);
-            // On the engine's call record, as a driven verb would be.
+            let deadline: u64 = args
+                .windows(2)
+                .find(|pair| pair[0] == "--deadline-unix-ms")
+                .expect("the in-container watchdog is required")[1]
+                .parse()
+                .unwrap();
+            let remaining = Duration::from_millis(
+                deadline.saturating_sub(super::super::session_hold::now_unix_ms()),
+            );
+            assert!(remaining > Duration::ZERO && remaining < timeout);
+            {
+                let mut engine = engine.borrow_mut();
+                engine
+                    .calls
+                    .push(args.iter().map(ToString::to_string).collect());
+                engine
+                    .processes
+                    .get_mut(&container)
+                    .unwrap()
+                    .push("reclaim worker".into());
+            }
+            // Model the in-container watchdog (separately tested against a
+            // real detached process tree). Its acknowledgement comes only
+            // after the worker has been terminated and reaped.
+            std::thread::sleep(remaining);
             engine
                 .borrow_mut()
-                .calls
-                .push(args.iter().map(ToString::to_string).collect());
-            return Err(docker_cli::DockerTimedOut {
-                subcommand: "exec".into(),
-                secs: timeout.as_secs(),
-            }
-            .into());
+                .processes
+                .insert(container.clone(), idle_processes());
+            return Ok((true, json!({"protocol": PROTOCOL, "abandoned": true}).to_string()));
         }
         engine
             .borrow_mut()
@@ -5597,24 +5619,24 @@ fn a_turn_that_outlasts_its_window_is_abandoned_and_the_job_admitted() {
     }));
     env.with(|engine| engine.calls.clear());
 
+    let started = Instant::now();
     let (selection, spans) =
         crate::observability::ops::capture::capture(|| admit(&env, "queued-job"));
     let selection = selection.unwrap().unwrap();
-    assert!(selection.lease().is_some(), "the job is admitted without the turn's report");
-    assert_eq!(
-        *budgets.borrow(),
-        vec![std::time::Duration::from_secs(20)],
-        "the exec's whole budget was the window"
+    assert!(selection.lease().is_some(), "the original job is admitted");
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "admission exceeded the window: {:?}",
+        started.elapsed()
     );
+    assert_eq!(env.engine().processes[&env.config.container], idle_processes());
+    assert_eq!(budgets.borrow().len(), 1);
+    assert!(budgets.borrow()[0] < Duration::from_secs(1));
     let look = inspects(&env);
     let turn = seat_reclaim_execs(&env)[0];
     let prepare = exec_of(&env, "prepare").unwrap();
     assert_eq!(look.len(), 2, "the seat is inspected again after the abandoned turn");
-    assert!(
-        look[0] < turn && turn < look[1] && look[1] < prepare,
-        "idle again before the job begins: {:?}",
-        env.engine().calls
-    );
+    assert!(look[0] < turn && turn < look[1] && look[1] < prepare);
     assert_eq!(maintenance_record(&env).unwrap().last_outcome, "abandoned");
     assert_eq!(spans.spans.len(), 1, "{:?}", spans.spans);
     let span = &spans.spans[0];
@@ -5626,11 +5648,9 @@ fn a_turn_that_outlasts_its_window_is_abandoned_and_the_job_admitted() {
     drop(super::tests::reacquire(&env.dir));
 }
 
-/// AC #17486: the kill at the window reaches the exec's client, not
-/// necessarily the verb already running inside the container. A verb still
-/// sweeping holds the seat exactly as a surviving worker does — the job is
-/// not begun, nothing is prepared — until it exits, and the interval still
-/// paces turns afterwards.
+/// Even with a watchdog, loss of the client or an unresponsive container can
+/// leave execution unverified. Preserve the idle proof in that exceptional
+/// case: no job starts while a reclaim process is still visible.
 #[test]
 #[serial]
 fn an_abandoned_turn_whose_verb_is_still_running_holds_the_seat() {
@@ -5674,7 +5694,7 @@ fn an_abandoned_turn_whose_verb_is_still_running_holds_the_seat() {
         .expect("a verb still sweeping holds the seat");
     assert!(refused.is::<AccountBusy>(), "{refused:#}");
     assert!(
-        message(&refused).contains("busy after its abandoned maintenance turn"),
+        message(&refused).contains("idle state is unproven after maintenance"),
         "{refused:#}"
     );
     assert!(exec_of(&env, "prepare").is_none(), "nothing is prepared behind the verb");
@@ -5699,6 +5719,242 @@ fn an_abandoned_turn_whose_verb_is_still_running_holds_the_seat() {
     assert_eq!(seat_reclaim_execs(&env).len(), 1, "no second turn inside the interval");
     drop(selection);
     drop(super::tests::reacquire(&env.dir));
+}
+
+/// A nonzero exec result also permits a surviving in-container process.
+/// Even an image eligible for a compatibility retry cannot be driven again
+/// until idleness is proved, and preparation must wait for the proof too.
+#[test]
+#[serial]
+fn a_lost_reclaim_connection_holds_the_seat_before_probe_retry_or_preparation() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    set_maintenance_window(env.workspace.path(), Some(10));
+    let engine = env.engine.clone();
+    let container = env.config.container.clone();
+    let _fake = docker::fake::install_timed(Box::new(move |args, _| {
+        if args.contains(&"seat-reclaim") {
+            let mut engine = engine.borrow_mut();
+            engine
+                .calls
+                .push(args.iter().map(ToString::to_string).collect());
+            engine
+                .processes
+                .get_mut(&container)
+                .unwrap()
+                .push("reclaim worker".into());
+            return Ok((false, String::new()));
+        }
+        engine
+            .borrow_mut()
+            .handle(args)
+            .map(|stdout| (true, stdout))
+    }));
+    env.with(|engine| engine.calls.clear());
+
+    let error = admit(&env, "queued-job")
+        .err()
+        .expect("idle proof must fail");
+    assert!(error.is::<AccountBusy>(), "{error:#}");
+    assert_eq!(seat_reclaim_execs(&env).len(), 1);
+    assert!(exec_of(&env, "--version").is_none(), "no probe behind a live verb");
+    assert!(exec_of(&env, "prepare").is_none());
+    assert!(lease::read(&env.dir).unwrap().is_none());
+    assert_eq!(maintenance_record(&env).unwrap().last_outcome, "skip(not-idle)");
+}
+
+/// A rejected first exec and a wedged version probe share the original
+/// one-second budget, including the proof after the uncertain probe.
+#[test]
+#[serial]
+fn a_stalled_version_probe_uses_the_remaining_window_and_admits_the_job() {
+    use std::time::{Duration, Instant};
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    set_maintenance_window(env.workspace.path(), Some(1));
+
+    let engine = env.engine.clone();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let budgets = Rc::clone(&seen);
+    let _fake = docker::fake::install_timed(Box::new(move |args, timeout| {
+        if args.contains(&"seat-reclaim") {
+            engine
+                .borrow_mut()
+                .calls
+                .push(args.iter().map(ToString::to_string).collect());
+            budgets.borrow_mut().push(timeout);
+            std::thread::sleep(Duration::from_millis(100));
+            return Ok((false, String::new()));
+        }
+        if args.contains(&"--version") {
+            engine
+                .borrow_mut()
+                .calls
+                .push(args.iter().map(ToString::to_string).collect());
+            budgets.borrow_mut().push(timeout);
+            std::thread::sleep(timeout);
+            return Err(docker_cli::DockerTimedOut {
+                subcommand: "exec".into(),
+                secs: timeout.as_secs(),
+            }
+            .into());
+        }
+        engine
+            .borrow_mut()
+            .handle(args)
+            .map(|stdout| (true, stdout))
+    }));
+    env.with(|engine| engine.calls.clear());
+    let started = Instant::now();
+    let selection = admit(&env, "queued-job").unwrap().unwrap();
+    assert!(started.elapsed() < Duration::from_millis(1500), "spent {:?}", started.elapsed());
+    let budgets = seen.borrow();
+    assert_eq!(budgets.len(), 2, "verb, then probe");
+    assert!(budgets[1] < budgets[0] && budgets[0] < Duration::from_secs(1), "{budgets:?}");
+    assert_eq!(seat_reclaim_execs(&env).len(), 1);
+    assert_eq!(maintenance_record(&env).unwrap().last_outcome, "abandoned");
+    assert!(inspects(&env).last().unwrap() < &exec_of(&env, "prepare").unwrap());
+    drop(selection);
+    drop(super::tests::reacquire(&env.dir));
+}
+
+/// An unpinned admission that passes over an unverified seat must not
+/// grant a second seat another full maintenance window.
+#[test]
+#[serial]
+fn an_unpinned_admission_shares_its_window_across_seats() {
+    use std::time::{Duration, Instant};
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let bob = builder_draw_env(&env, true);
+    let root = env.workspace.path();
+    set_maintenance_window(root, Some(1));
+
+    let first = Rc::new(RefCell::new(None::<String>));
+    let attempted = Rc::clone(&first);
+    let engine = env.engine.clone();
+    let _fake = docker::fake::install_timed(Box::new(move |args, timeout| {
+        if args.contains(&"seat-reclaim") {
+            let container = args
+                .iter()
+                .find(|arg| arg.starts_with("loom-codex-session-"))
+                .expect("maintenance addresses a seat")
+                .to_string();
+            assert!(attempted.borrow().is_none(), "a second maintenance turn was started");
+            *attempted.borrow_mut() = Some(container);
+            engine
+                .borrow_mut()
+                .calls
+                .push(args.iter().map(ToString::to_string).collect());
+            std::thread::sleep(timeout);
+            return Err(docker_cli::DockerTimedOut {
+                subcommand: "exec".into(),
+                secs: timeout.as_secs(),
+            }
+            .into());
+        }
+        if args.first() == Some(&"inspect") && attempted.borrow().as_deref() == args.get(1).copied()
+        {
+            // The post-turn proof consumes all remaining time. Do not hold
+            // a fresh window against the next candidate.
+            std::thread::sleep(timeout);
+            return Err(docker_cli::DockerTimedOut {
+                subcommand: "inspect".into(),
+                secs: timeout.as_secs(),
+            }
+            .into());
+        }
+        engine
+            .borrow_mut()
+            .handle(args)
+            .map(|stdout| (true, stdout))
+    }));
+    let started = Instant::now();
+    let selected = dispatch::Selection::prepare_idle(
+        root,
+        None,
+        JobKind::Role,
+        None,
+        "unpinned",
+        "curator",
+        dispatch::ForgeNeed::Any,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let first_seat = first.borrow();
+    assert!(first_seat.is_some(), "the first candidate took its turn");
+    assert_ne!(first_seat.as_deref().unwrap(), container_name(&selected.name));
+    assert_eq!(seat_reclaim_execs(&env).len(), 1);
+    assert!(started.elapsed() < Duration::from_secs(3), "spent {:?}", started.elapsed());
+    drop(selected);
+    drop(super::tests::reacquire(&env.dir));
+    drop(super::tests::reacquire(&bob.dir));
+}
+
+/// The master reclaim switch wins in both config and environment even
+/// when the admission window is explicitly enabled.
+#[test]
+#[serial]
+fn a_configured_window_cannot_override_disabled_reclaim() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    let root = env.workspace.path();
+    set_maintenance_window(root, Some(5));
+    let path = root.join(".loom/config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["autonomous"]["worktreeReaper"]["scratchReclaim"]["enabled"] = json!(false);
+    save(&path, &config).unwrap();
+    let selection = admit(&env, "config-disabled").unwrap().unwrap();
+    assert!(seat_reclaim_execs(&env).is_empty());
+    assert!(maintenance_record(&env).is_none());
+    drop(selection);
+    drop(super::tests::reacquire(&env.dir));
+
+    config["autonomous"]["worktreeReaper"]["scratchReclaim"]["enabled"] = json!(true);
+    save(&path, &config).unwrap();
+    let _disabled = crate::env_test_support::EnvGuard::set(
+        crate::scratch_reclaim::SCRATCH_RECLAIM_ENABLE_ENV,
+        "0",
+    );
+    let selection = admit(&env, "env-disabled").unwrap().unwrap();
+    assert!(seat_reclaim_execs(&env).is_empty());
+    assert!(maintenance_record(&env).is_none());
+    drop(selection);
+    drop(super::tests::reacquire(&env.dir));
+}
+
+#[test]
+#[serial]
+fn an_admission_turn_spares_the_next_walk_inside_the_interval() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    let root = env.workspace.path();
+    set_maintenance_window(root, Some(20));
+    let selection = admit(&env, "queued-job").unwrap().unwrap();
+    assert_eq!(seat_reclaim_execs(&env).len(), 1);
+    let record = maintenance_record(&env).unwrap();
+    drop(selection);
+    drop(super::tests::reacquire(&env.dir));
+
+    let walk = || super::lifecycle::seat_reclaim(root, 3_600, 604_800, 2_592_000, 60);
+    let seats = walk();
+    assert_eq!(super::seat_reclaim::seat_outcome(&seats[0].result), "skip(recent)");
+    assert_eq!(seat_reclaim_execs(&env).len(), 1);
+    assert_eq!(maintenance_record(&env).unwrap(), record);
+
+    let mut aged = record;
+    aged.last_turn_at_ms -= 3_600_000;
+    save(&env.dir.join(super::seat_reclaim::MAINTENANCE), &aged).unwrap();
+    assert!(walk()[0].result.is_ok());
+    assert_eq!(seat_reclaim_execs(&env).len(), 2);
 }
 
 /// AC #17486 (ruling `bounded`): stopped-seat maintenance stays

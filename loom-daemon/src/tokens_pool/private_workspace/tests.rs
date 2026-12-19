@@ -1729,7 +1729,7 @@ fn seat_reclaim_exec_drives_the_verb_without_any_preparation() {
         2_592_000,
         3_600,
         &resolved,
-        docker::EXEC_TIMEOUT,
+        docker::SeatReclaimDrive::walk(&serde_json::json!({"Id": "a".repeat(64)})),
     )
     .unwrap();
     assert_eq!(outcome.worktrees_scanned, 1);
@@ -1786,7 +1786,7 @@ fn seat_reclaim_outcome_carries_removal_records_and_tolerates_counts_only_images
             2_592_000,
             3_600,
             &resolved,
-            docker::EXEC_TIMEOUT,
+            docker::SeatReclaimDrive::walk(&serde_json::json!({"Id": "a".repeat(64)})),
         )
         .unwrap()
     };
@@ -1848,7 +1848,7 @@ fn seat_reclaim_outcome_carries_removal_records_and_tolerates_counts_only_images
             2_592_000,
             3_600,
             &resolved,
-            docker::EXEC_TIMEOUT,
+            docker::SeatReclaimDrive::walk(&serde_json::json!({"Id": "a".repeat(64)})),
         )
         .unwrap()
     };
@@ -1925,7 +1925,7 @@ fn removal_spans_survive_export_bounding_for_every_item() {
             2_592_000,
             3_600,
             &resolved,
-            docker::EXEC_TIMEOUT,
+            docker::SeatReclaimDrive::walk(&serde_json::json!({"Id": "a".repeat(64)})),
         )
         .unwrap()
     };

@@ -284,7 +284,7 @@ pub struct SeatAttempt<'a> {
     /// The completion line's per-seat class: `reclaimed` (the in-container
     /// verb ran to a usable report, whether or not it freed anything), a
     /// fixed `skip(<class>)` (`skip(image)`, `skip(busy)`, `skip(stopped)`,
-    /// `skip(not-idle)`), `abandoned` (a maintenance turn whose window
+    /// `skip(not-idle)`, `skip(recent)`), `abandoned` (a maintenance turn whose window
     /// elapsed before the verb answered, #17486), or `error`. Never the
     /// skip's free-text reason.
     pub outcome: &'a str,
@@ -328,8 +328,8 @@ pub const SEAT_TRIGGER_ADMISSION: &str = "admission";
 /// report, whether or not it freed anything (#17217).
 pub const SEAT_OUTCOME_RECLAIMED: &str = "reclaimed";
 /// `loom.seat_reclaim.outcome` of a maintenance turn abandoned at its window
-/// (#17486): the verb's exec was killed at `maintenanceWindowSecs` and the
-/// job was admitted without its report.
+/// (#17486): the maintenance budget expired before a usable report arrived.
+/// Admission after an uncertain result requires an idle proof.
 pub const SEAT_OUTCOME_ABANDONED: &str = "abandoned";
 
 /// The span for one seat attempt `s` on `host`, at `at`: an instant, its own
@@ -860,6 +860,7 @@ mod tests {
             "skip(busy)",
             "skip(stopped)",
             "skip(not-idle)",
+            "skip(recent)",
         ] {
             let span = seat_reclaim_span(&attempt("agent-1", outcome), "h", at());
             assert_eq!(span.status, SpanStatus::Ok, "{outcome}");

@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::super::docker_cli;
 use crate::session_reconcile::skew::DaemonVersion;
@@ -26,6 +26,30 @@ pub(super) fn command(args: &[&str]) -> Result<String> {
 /// subcommand's default (`exec` of `setup`/`prepare`).
 pub(super) fn command_with(args: &[&str], timeout: Duration) -> Result<String> {
     command_env(args, &[], timeout)
+}
+
+/// Clamp every maintenance-specific Docker call to one monotonic deadline.
+fn time_left(deadline: Instant, cap: Duration, subcommand: &str) -> Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .map(|left| left.min(cap))
+        .ok_or_else(|| {
+            docker_cli::DockerTimedOut {
+                subcommand: subcommand.into(),
+                secs: 0,
+            }
+            .into()
+        })
+}
+
+fn command_before(args: &[&str], deadline: Option<Instant>) -> Result<String> {
+    match deadline {
+        Some(deadline) => {
+            command_with(args, time_left(deadline, docker_cli::timeout_for(args), args[0])?)
+        }
+        None => command(args),
+    }
 }
 
 /// [`command_with`] with variables set on the `docker` client process only
@@ -345,6 +369,14 @@ pub(super) fn idle(state: Option<&Value>, container: &str) -> Result<bool> {
 /// not answer — and it rides the stale-lease refusal on both the admission
 /// path and `roles draw --explain` verbatim (#14943).
 pub(super) fn idle_refusal(state: Option<&Value>, container: &str) -> Result<Option<String>> {
+    idle_refusal_before(state, container, None)
+}
+
+fn idle_refusal_before(
+    state: Option<&Value>,
+    container: &str,
+    deadline: Option<Instant>,
+) -> Result<Option<String>> {
     let Some(state) = state else { return Ok(None) };
     if state["State"]["Running"] == false {
         return Ok(None);
@@ -366,12 +398,12 @@ pub(super) fn idle_refusal(state: Option<&Value>, container: &str) -> Result<Opt
     if let Some(ids) = state["ExecIDs"].as_array() {
         let container_id = state["Id"].as_str().unwrap_or_default();
         for id in ids.iter().filter_map(Value::as_str) {
-            if let Some(refusal) = exec_record(id, container_id).refusal(id) {
+            if let Some(refusal) = exec_record(id, container_id, deadline).refusal(id) {
                 return Ok(Some(refusal));
             }
         }
     }
-    let output = command(&["top", container, "-o", "pid,args"])?;
+    let output = command_before(&["top", container, "-o", "pid,args"], deadline)?;
     let processes: Vec<_> = output
         .lines()
         .skip(1)
@@ -443,11 +475,11 @@ impl ExecRecord {
 /// it. Anything the probe cannot resolve classifies as unknown and keeps the
 /// session busy — a stranded seat is recoverable by hand, a guessed-at idle
 /// proof is not.
-fn exec_record(id: &str, container_id: &str) -> ExecRecord {
+fn exec_record(id: &str, container_id: &str, deadline: Option<Instant>) -> ExecRecord {
     if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return ExecRecord::Unknown("exec id is malformed");
     }
-    match exec_inspect_body(id) {
+    match exec_inspect_body(id, deadline) {
         Ok(body) if body.len() <= EXEC_PROBE_BODY_LIMIT => classify_exec(&body, container_id),
         Ok(_) => ExecRecord::Unknown("exec inspect response was oversized"),
         Err(error) => {
@@ -476,14 +508,38 @@ impl std::error::Error for NoExecProbeTransport {}
 /// The exec record's JSON body straight from the Engine API. Tests intercept
 /// the pseudo-argv `exec-inspect <id>` at the shared fake seam, so no test
 /// touches a real engine (#12772).
-fn exec_inspect_body(id: &str) -> Result<String> {
+fn exec_inspect_body(id: &str, deadline: Option<Instant>) -> Result<String> {
+    let timeout = match deadline {
+        Some(deadline) => time_left(deadline, EXEC_PROBE_TIMEOUT, "exec-inspect")?,
+        None => EXEC_PROBE_TIMEOUT,
+    };
     #[cfg(test)]
-    if let Some(result) = fake::dispatch(&["exec-inspect", id], &[], EXEC_PROBE_TIMEOUT) {
+    if let Some(result) = fake::dispatch(&["exec-inspect", id], &[], timeout) {
         return result.map(|(_, body)| body);
     }
-    let endpoint = engine_endpoint().ok_or_else(|| anyhow::anyhow!(NoExecProbeTransport))?;
-    engine_api_get(&endpoint, &format!("/v{EXEC_API_VERSION}/exec/{id}/json"))
-        .map_err(|error| error.context("engine exec inspect failed"))
+    let probe = |id: &str| {
+        let endpoint = engine_endpoint().ok_or_else(|| anyhow::anyhow!(NoExecProbeTransport))?;
+        engine_api_get(&endpoint, &format!("/v{EXEC_API_VERSION}/exec/{id}/json"))
+            .map_err(|error| error.context("engine exec inspect failed"))
+    };
+    if deadline.is_none() {
+        return probe(id);
+    }
+    // The raw engine probe can block in endpoint resolution or socket I/O.
+    // Bound the admission's wait even in those cases. The worker can only
+    // read state, and keeps its permit until it exits (no growing queue).
+    static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+    let permit = PROBES.try_acquire().context("exec inspect workers busy")?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let id = id.to_owned();
+    std::thread::Builder::new()
+        .name("seat-exec-inspect".into())
+        .spawn(move || {
+            let _permit = permit;
+            let _ = tx.send(probe(&id));
+        })?;
+    rx.recv_timeout(timeout)
+        .context("exec inspect deadline elapsed")?
 }
 
 /// Classify an `/exec/{id}/json` body against the container being proven.
@@ -1305,39 +1361,71 @@ pub(super) const SEAT_RECLAIM_SINCE: &str = "0.20.14";
 /// How long the in-container `loom-daemon --version` probe may take.
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// How one `private-workspace seat-reclaim` exec ended.
-enum SeatVerb {
-    /// The verb answered on stdout; its report is the caller's to read.
-    Answered(String),
-    /// `docker exec` exited non-zero: the container's daemon rejected the
-    /// invocation — an image older than a flag refuses the whole command line
-    /// — or the exec failed inside Docker. The reason is on stderr, which the
-    /// host never forwards.
-    Rejected,
-    /// Docker itself could not be asked: unavailable, timed out, interrupted.
-    Unavailable(anyhow::Error),
+/// The host drive's shared deadline and the seat whose idle proof it owns.
+/// Walks still support older images. Admission never runs a verb without
+/// the in-container watchdog, including on a compatibility retry.
+pub(super) struct SeatReclaimDrive<'a> {
+    state: &'a Value,
+    deadline: Instant,
+    admission: bool,
 }
 
-/// Drive the in-volume `private-workspace seat-reclaim` verb (#14678) under
-/// the credential scope of the account's primary repository — the same exec
-/// shape as [`recover_target`] with **no preparation step**: the verb must
-/// run in a dirty seat too, so nothing here calls [`prepare_target`].
+impl<'a> SeatReclaimDrive<'a> {
+    pub(super) fn walk(state: &'a Value) -> Self {
+        Self {
+            state,
+            deadline: Instant::now() + EXEC_TIMEOUT,
+            admission: false,
+        }
+    }
+
+    pub(super) fn admission(state: &'a Value, deadline: Instant) -> Self {
+        Self {
+            state,
+            deadline,
+            admission: true,
+        }
+    }
+
+    /// Reserve time for transport/reaping and a fresh idle proof inside the
+    /// very same deadline, even for a one-second window.
+    fn proof_reserve(&self) -> Duration {
+        (self.deadline.saturating_duration_since(Instant::now()) / 3).min(Duration::from_secs(2))
+    }
+
+    fn prove_idle(&self, config: &Config) -> Result<()> {
+        // The same immutable container was fully validated under this lease
+        // before the turn. Inspect it afresh and apply the normal idle proof
+        // (including live/unknown exec records). A missing or replaced seat
+        // cannot authorize retry or job preparation.
+        let value: Value = serde_json::from_str(&command_before(
+            &["inspect", &config.container],
+            Some(self.deadline),
+        )?)?;
+        let after = &value[0];
+        if after["Id"].as_str().is_none()
+            || after["Id"] != self.state["Id"]
+            || after["State"]["Running"] != true
+            || idle_refusal_before(Some(after), &config.container, Some(self.deadline))?.is_some()
+        {
+            bail!("seat is no longer running and idle");
+        }
+        Ok(())
+    }
+
+    fn require_idle(&self, config: &Config) -> Result<()> {
+        self.prove_idle(config).map_err(|error| error.context(AccountBusy(
+            "private account session idle state is unproven after maintenance; workspace was not claimed",
+        )))
+    }
+}
+
+/// Drive the in-volume verb with no preparation step (#14678).
 ///
-/// The verb is first driven with both clone-eviction flags. An image older
-/// than one of them refuses the whole command line, which is all the host
-/// learns from the failed exec, so the container's daemon is then probed once
-/// ([`in_container_version`]) and the verb driven **once more** with the
-/// flags that release knows (#17166): scratch and merged-worktree reclaim
-/// keep working on an older image and only clone eviction is lost. Nothing
-/// else is retried — a verb that answered, an engine that could not be
-/// asked, a probe that read no version, a daemon that already accepts every
-/// flag or one older than the verb itself — and the failure names the daemon.
-///
-/// `budget` bounds the **whole** drive (#17486): every exec gets what remains
-/// of it, so a caller that must not wait longer than a window — a job
-/// admission's maintenance turn — passes that window and reads the typed
-/// [`docker_cli::DockerTimedOut`] as the window elapsing. The periodic pass
-/// passes [`EXEC_TIMEOUT`], the budget each exec used to have on its own.
+/// A nonzero or missing exec result is ambiguous: the client may have lost
+/// its connection to a still-running verb. Re-prove idleness under the same
+/// lease before a version probe/retry or before returning to admission. The
+/// compatibility retry (#17166) never removes the admission deadline flag.
 pub(super) fn seat_reclaim(
     config: &Config,
     max_age_secs: i64,
@@ -1345,69 +1433,92 @@ pub(super) fn seat_reclaim(
     clone_remove_after_secs: i64,
     grace_secs: i64,
     auth: &forge_auth::ExecAuth,
-    budget: Duration,
+    drive: SeatReclaimDrive<'_>,
 ) -> Result<super::seat_reclaim::SeatReclaimOutcome> {
-    let budget = budget.min(EXEC_TIMEOUT);
-    let deadline = std::time::Instant::now() + budget;
-    // What is left of the budget for a later exec; `None` once it is spent.
-    let left = || {
-        deadline
-            .checked_duration_since(std::time::Instant::now())
-            .filter(|left| !left.is_zero())
-    };
+    let reserve = drive.proof_reserve();
+    let exec_deadline = drive.deadline - reserve;
+    let worker_deadline = exec_deadline - reserve / 2;
     let clone_max_age = clone_max_age_secs.to_string();
     let clone_remove_after = clone_remove_after_secs.to_string();
     let windows = [clone_max_age.as_str(), clone_remove_after.as_str()];
-    let first = exec_seat_reclaim(config, auth, &windows, max_age_secs, grace_secs, budget);
-    match first {
-        SeatVerb::Answered(output) => seat_reclaim_report(&output),
-        SeatVerb::Unavailable(error) => Err(error),
-        SeatVerb::Rejected => {
-            let probed = in_container_version(config);
-            let known = probed.as_ref().and_then(seat_reclaim_fallback);
-            match known {
-                None => Err(seat_reclaim_rejected(probed.as_ref())),
-                Some(known) => {
-                    let retry = match left() {
-                        Some(left) => exec_seat_reclaim(
-                            config,
-                            auth,
-                            &windows[..known],
-                            max_age_secs,
-                            grace_secs,
-                            left,
-                        ),
-                        None => SeatVerb::Unavailable(spent(budget)),
-                    };
-                    let outcome = match retry {
-                        SeatVerb::Answered(output) => seat_reclaim_report(&output),
-                        SeatVerb::Unavailable(error) => Err(error),
-                        SeatVerb::Rejected => Err(seat_reclaim_rejected(probed.as_ref())),
-                    };
-                    if let (Ok(_), Some(version)) = (&outcome, &probed) {
-                        let missing: Vec<&str> = CLONE_FLAG_SINCE[known..]
-                            .iter()
-                            .map(|(flag, _)| *flag)
-                            .collect();
-                        log::info!(
-                            "private session {}: drove `private-workspace seat-reclaim` without \
-                             {} — in-container loom-daemon {version} predates them (#17166); \
-                             scratch and merged worktrees are reclaimed, clone eviction waits \
-                             for a session image update",
-                            config.account,
-                            missing.join(" and "),
-                        );
-                    }
-                    outcome
-                }
+    let exec = |windows: &[&str]| -> Result<Option<String>> {
+        let timeout = time_left(exec_deadline, EXEC_TIMEOUT, "exec")?;
+        let worker_deadline = if drive.admission {
+            let left = time_left(worker_deadline, EXEC_TIMEOUT, "exec")?;
+            let runtime_ms = left.as_millis() as u64;
+            Some((super::super::session_hold::now_unix_ms().saturating_add(runtime_ms), runtime_ms))
+        } else {
+            None
+        };
+        exec_seat_reclaim(config, auth, windows, max_age_secs, grace_secs, timeout, worker_deadline)
+    };
+
+    // Do not treat a spent budget before the first exec as an uncertain
+    // mutation, since nothing was launched. Every later error is checked.
+    time_left(
+        if drive.admission {
+            worker_deadline
+        } else {
+            exec_deadline
+        },
+        EXEC_TIMEOUT,
+        "exec",
+    )?;
+    let first = exec(&windows);
+    let finish = |result: Result<super::seat_reclaim::SeatReclaimOutcome>| match result {
+        Ok(outcome) => Ok(outcome),
+        Err(error) => {
+            if let Err(proof) = drive.require_idle(config) {
+                log::debug!("seat reclaim idle proof failed: {proof:#}");
+                return Err(error.context(AccountBusy(
+                        "private account session idle state is unproven after maintenance; workspace was not claimed",
+                    )));
             }
+            Err(error)
+        }
+    };
+    match first {
+        Ok(Some(output)) => finish(seat_reclaim_report(&output)),
+        Err(error) => finish(Err(error)),
+        Ok(None) => {
+            drive.require_idle(config)?;
+            let probed = match in_container_version(config, exec_deadline) {
+                Ok(probed) => probed,
+                Err(error) => return finish(Err(error)),
+            };
+            // A missing or current version is a refusal, not authorization
+            // to retry possibly incompatible or unbounded work.
+            let Some(known) = probed.as_ref().and_then(seat_reclaim_fallback) else {
+                return finish(Err(seat_reclaim_rejected(probed.as_ref())));
+            };
+            // The version probe is read-only, but it may have started a
+            // process if its connection failed. Re-prove before retrying.
+            drive.require_idle(config)?;
+            let outcome = match exec(&windows[..known]) {
+                Ok(Some(output)) => finish(seat_reclaim_report(&output)),
+                Ok(None) => finish(Err(seat_reclaim_rejected(probed.as_ref()))),
+                Err(error) => finish(Err(error)),
+            };
+            if let (Ok(_), Some(version)) = (&outcome, &probed) {
+                let missing: Vec<&str> = CLONE_FLAG_SINCE[known..]
+                    .iter()
+                    .map(|(flag, _)| *flag)
+                    .collect();
+                log::info!(
+                    "private session {}: drove `private-workspace seat-reclaim` without {} — \
+                     in-container loom-daemon {version} predates them (#17166); scratch and merged \
+                     worktrees are reclaimed, clone eviction waits for a session image update",
+                    config.account,
+                    missing.join(" and "),
+                );
+            }
+            outcome
         }
     }
 }
 
-/// Exec the verb once with `clone_windows`: the value of each of
-/// [`CLONE_FLAG_SINCE`], in that order, as many of them as given, under
-/// `timeout`.
+/// Exec the verb once with the flags its image knows. The absolute deadline
+/// is sent to the worker, so a delayed Docker start cannot run past it.
 fn exec_seat_reclaim(
     config: &Config,
     auth: &forge_auth::ExecAuth,
@@ -1415,10 +1526,13 @@ fn exec_seat_reclaim(
     max_age_secs: i64,
     grace_secs: i64,
     timeout: Duration,
-) -> SeatVerb {
+    worker_budget: Option<(u64, u64)>,
+) -> Result<Option<String>> {
     let scope = format!("LOOM_PRIVATE_REPOSITORY={}", config.repository);
     let max_age = max_age_secs.to_string();
     let grace = grace_secs.to_string();
+    let worker_budget =
+        worker_budget.map(|(deadline, runtime)| (deadline.to_string(), runtime.to_string()));
     let mut args = vec!["exec", "--workdir", ROOT, "--env", &scope];
     for name in auth.names() {
         args.extend(["--env", name]);
@@ -1437,33 +1551,29 @@ fn exec_seat_reclaim(
         args.extend([*flag, *value]);
     }
     args.extend(["--grace-secs", &grace]);
-    match command_status_env(&args, &auth.child_env(), timeout) {
-        Ok((true, output)) => SeatVerb::Answered(output),
-        Ok((false, _)) => SeatVerb::Rejected,
-        Err(error) => SeatVerb::Unavailable(error.context(
-            "private workspace endpoint failed; use a current session image supporting \
-             private-workspace protocol",
-        )),
+    if let Some((deadline, runtime)) = &worker_budget {
+        args.extend(["--deadline-unix-ms", deadline, "--max-runtime-ms", runtime]);
     }
+    let (success, output) = command_status_env(&args, &auth.child_env(), timeout).context(
+        "private workspace endpoint failed; use a current session image supporting private-workspace protocol",
+    )?;
+    Ok(success.then_some(output))
 }
 
-/// The failure of a [`seat_reclaim`] drive whose budget ran out before its
-/// next exec could start: the same typed timeout an exec that hit its
-/// deadline reports, so a caller reads one shape for "the window elapsed".
-fn spent(budget: Duration) -> anyhow::Error {
-    docker_cli::DockerTimedOut {
-        subcommand: "exec".into(),
-        secs: budget.as_secs(),
-    }
-    .into()
-}
-
-/// Read the verb's protocol envelope.
+/// Read the verb's protocol envelope. The watchdog only reports abandonment
+/// after all of its descendants are gone; the host also re-proves idleness.
 fn seat_reclaim_report(output: &str) -> Result<super::seat_reclaim::SeatReclaimOutcome> {
     let result: Value = serde_json::from_str(output)
         .context("private workspace endpoint unavailable; update the session image before reuse")?;
     if result["protocol"] != PROTOCOL {
         bail!("private workspace endpoint protocol mismatch; update session image");
+    }
+    if result["abandoned"] == true {
+        return Err(docker_cli::DockerTimedOut {
+            subcommand: "exec".into(),
+            secs: 0,
+        }
+        .into());
     }
     if let Some(error) = result["error"].as_str() {
         bail!("private clone seat reclaim refused: {error}");
@@ -1472,10 +1582,9 @@ fn seat_reclaim_report(output: &str) -> Result<super::seat_reclaim::SeatReclaimO
         .context("private workspace seat-reclaim returned an invalid report")
 }
 
-/// The `loom-daemon` release inside the session container, from
-/// `loom-daemon --version` there (the probe of #11727): `None` when it did
-/// not answer a version — the container is gone, or its output names none.
-fn in_container_version(config: &Config) -> Option<DaemonVersion> {
+/// The in-container daemon's version, bounded by the remaining drive budget.
+/// An ordinary refusal gives no version; a timeout stays a typed timeout.
+fn in_container_version(config: &Config, deadline: Instant) -> Result<Option<DaemonVersion>> {
     let args = [
         "exec",
         "--workdir",
@@ -1484,8 +1593,11 @@ fn in_container_version(config: &Config) -> Option<DaemonVersion> {
         "loom-daemon",
         "--version",
     ];
-    let output = command_with(&args, VERSION_PROBE_TIMEOUT).ok()?;
-    DaemonVersion::from_version_output(&output)
+    let timeout = time_left(deadline, VERSION_PROBE_TIMEOUT, "exec")?;
+    let (success, output) = command_status_env(&args, &[], timeout)?;
+    Ok(success
+        .then(|| DaemonVersion::from_version_output(&output))
+        .flatten())
 }
 
 /// After a rejected exec, how many of [`CLONE_FLAG_SINCE`] to drive the verb

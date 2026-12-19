@@ -10241,10 +10241,13 @@ what the mirror lacks. Either window at `0` is that eviction's off switch.
 `maintenanceWindowSecs` is the **admission-time maintenance turn** of a seat
 the periodic pass keeps finding busy (#17486): the longest a job admission
 waits for one turn of the same reclaim verb, between two jobs, before it
-admits the job. Off by default; a verb still running when the window elapses
-is killed (`abandoned`) and the job is admitted anyway, a seat takes at most
-one turn per `minIntervalSecs`, and stopped seats are never touched. The
-setting, its bounds and its telemetry are in
+admits the job. Off by default and gated by the master reclaim switch. A
+single deadline covers maintenance lookup, execution, and idle verification
+across candidate seats. An in-container watchdog terminates and reaps the
+verb's process tree before the window expires (`abandoned`), allowing
+admission after a fresh idle proof. The periodic walk and admission share the
+per-seat `minIntervalSecs` cooldown. Stopped seats remain operator-triggered.
+The setting, image requirement, bounds, and telemetry are in
 [`private-session-dispatch.md`](private-session-dispatch.md).
 
 Gates, ordering and the re-preparation cost in

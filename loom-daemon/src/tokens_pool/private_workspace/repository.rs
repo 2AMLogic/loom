@@ -235,6 +235,9 @@ impl WorkerCommand {
                 }
             }
             Self::SeatReclaim(args) => {
+                if let Some(deadline) = args.deadline_unix_ms {
+                    return bounded_seat_reclaim(&args, deadline);
+                }
                 let lookup = seat_reclaim::github_pr_at_head;
                 match seat_reclaim::seat_reclaim(
                     Path::new(ROOT),
@@ -254,6 +257,59 @@ impl WorkerCommand {
         }
         Ok(())
     }
+}
+
+/// Run the same reclaim verb in a subprocess owned by an in-container
+/// subreaper. A lost Docker client cannot cancel the watchdog, and an exec
+/// that arrives after the absolute deadline cannot start reclaim at all.
+#[cfg(target_os = "linux")]
+fn bounded_seat_reclaim(args: &seat_reclaim::SeatReclaimArgs, deadline_ms: u64) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    use std::time::{Duration, Instant};
+
+    let left = Duration::from_millis(
+        deadline_ms.saturating_sub(super::super::session_hold::now_unix_ms()),
+    )
+    .min(Duration::from_millis(
+        args.max_runtime_ms
+            .context("bounded reclaim requires a runtime limit")?,
+    ))
+    .min(super::docker::EXEC_TIMEOUT);
+    let deadline = Instant::now() + left;
+    // Buffer the child's JSON report until the entire process tree is gone.
+    // On expiry there may be a partial report, which must never be published.
+    let mut output = tempfile::tempfile()?;
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args([
+            "private-workspace",
+            "seat-reclaim",
+            "--account",
+            &args.account,
+        ])
+        .args(["--max-age-secs", &args.max_age_secs.to_string()])
+        .args(["--clone-max-age-secs", &args.clone_max_age_secs.to_string()])
+        .args([
+            "--clone-remove-after-secs",
+            &args.clone_remove_after_secs.to_string(),
+        ])
+        .args(["--grace-secs", &args.grace_secs.to_string()])
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?);
+    match crate::session_exec::run_until(command, deadline)? {
+        None => println!("{}", json!({"protocol": PROTOCOL, "abandoned": true})),
+        Some(0) => {
+            output.seek(SeekFrom::Start(0))?;
+            std::io::copy(&mut output, &mut std::io::stdout())?;
+        }
+        Some(_) => bail!("bounded seat reclaim worker failed"),
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bounded_seat_reclaim(_: &seat_reclaim::SeatReclaimArgs, _: u64) -> Result<()> {
+    bail!("bounded seat reclaim requires Linux")
 }
 
 /// The credential helper can fail before Git receives a response from the forge.

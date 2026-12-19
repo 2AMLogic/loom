@@ -351,7 +351,9 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
 - **Off by default.** The setting is absent in every shipped config; with it
   absent (or `0`) an admission behaves exactly as before — no turn, no exec,
   no record — and `skip(busy)` stays what it was. Env override
-  `LOOM_SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS`.
+  `LOOM_SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS`. The master
+  `scratchReclaim.enabled` / `LOOM_SCRATCH_RECLAIM` switch must also allow
+  reclaim.
 - **Where the turn runs.** A job admission — the daemon's seat selection and
   `accounts session job` alike — that has just taken the seat's lease and
   proven the container running and idle takes **one turn of the same leased,
@@ -360,22 +362,27 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   admission never preempts it and the verb never enters a volume a job is
   using. The reclaim gates are the walk's own — clean, published, unlocked,
   in-volume, past grace — and nothing here calls `prepare`.
-- **Bounded.** The window is the turn's whole budget: a verb still running
-  when it elapses is killed, the turn is reported `abandoned`, and the job is
-  admitted all the same, so new work is delayed by no more than the window.
-  A configured window is clamped to the verb's exec budget (`600`), so it is
-  always a bounded wait. Because the kill reaches the exec's client and not
-  necessarily the verb already inside the container, an abandoned turn
-  inspects the seat and proves it idle again before the job begins; a verb
-  still sweeping holds the seat as `busy`, exactly as a surviving worker
-  does, until it exits.
+- **Bounded.** One deadline covers maintenance-specific credential lookup,
+  version probes, execs, retries, and the final idle proof, including across
+  candidate seats in an unpinned admission. The host reserves part of the
+  window for transport and proof. A watchdog inside the container owns the
+  reclaim process tree and kills and reaps it at its earlier absolute
+  deadline, even if the Docker connection is lost. The original job can
+  then begin within the window after proving the same container idle.
+  Every uncertain exec result requires a fresh idle proof before a retry
+  or job preparation. If the engine cannot prove this, admission fails
+  closed as busy. The configured window is capped at 600 seconds. Admission
+  maintenance requires an image supporting `seat-reclaim --deadline-unix-ms`
+  and its monotonic runtime limit;
+  older images may still be reclaimed by the periodic walk's compatibility
+  path.
 - **Paced.** A seat takes at most one turn per `scratchReclaim.minIntervalSecs`
   (default `1800`, the walk's cooldown), whichever path maintained it: a walk
-  that reached the seat counts as its turn, an attempted turn — ran,
-  abandoned or failed — is recorded in `seat-maintenance.json` beside
-  `job.json` and not retried until the interval passes. Back-to-back jobs are
-  therefore not each delayed, and a seat whose image predates the verb is not
-  probed at every admission.
+  or admission that attempted the verb records its start and outcome in
+  `seat-maintenance.json` beside `job.json`. Both paths check that record
+  under the seat lease. A walk skips a recently maintained seat as
+  `skip(recent)`, and subsequent admissions avoid another turn until the
+  interval passes. An image that cannot run the bounded verb is also paced.
 - **Stopped seats stay operator-triggered.** Nothing here starts a container,
   execs into one that is down, or touches its volume: the walk still skips a
   stopped seat `skip(stopped)` and a present-but-exited one `skip(not-idle)`,
@@ -387,7 +394,8 @@ Each attempted turn is one `loom.seat_reclaim` span with
 `loom.seat_reclaim.trigger = admission` and the walk's outcome vocabulary —
 `reclaimed` when the verb ran (with the `reaper.pass` pair and per-item
 removal lines a walk publishes for that seat), `skip(image)` or `error` when
-it could not be driven, and `abandoned` at the window — plus one host log
+it could not be driven, `skip(not-idle)` for an unproven idle seat, and
+`abandoned` when the maintenance budget is exhausted — plus one host log
 line (`private_workspace seat_reclaim: maintenance turn for seat …`). With
 the setting off, nothing is exported and nothing is logged.
 

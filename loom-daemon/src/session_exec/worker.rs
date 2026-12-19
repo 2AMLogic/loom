@@ -56,6 +56,44 @@ fn reap(root: i32, result: &mut Option<i32>) -> Result<bool> {
     }
 }
 
+fn own_descendants() -> Result<()> {
+    unsafe {
+        if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    children()?;
+    Ok(())
+}
+
+/// Supervise a bounded in-container maintenance command. Like the session
+/// worker, adopt even descendants that create their own process groups.
+/// Return only after every child has been reaped. This is a standalone CLI
+/// process, with no other children to own.
+pub(crate) fn run_until(mut command: Command, deadline: Instant) -> Result<Option<i32>> {
+    if Instant::now() >= deadline {
+        return Ok(None);
+    }
+    signals();
+    own_descendants()?;
+    if Instant::now() >= deadline || SIGNAL.load(Ordering::Relaxed) != 0 {
+        return Ok(None);
+    }
+    let root = command.spawn()?.id() as i32;
+    let mut result = None;
+    let mut expired = false;
+    loop {
+        if reap(root, &mut result)? {
+            return Ok(if expired { None } else { result });
+        }
+        expired |= Instant::now() >= deadline || SIGNAL.load(Ordering::Relaxed) != 0;
+        if expired || result.is_some() {
+            signal_children(libc::SIGKILL)?;
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
 /// Absolute expiry still gates lease ACCEPTANCE — a buffered heartbeat that
 /// arrives already expired can neither authorize launch nor extend a lease —
 /// but an out-of-window line is skipped, never treated as cancellation
@@ -142,17 +180,14 @@ pub(super) fn run(args: WorkerArgs) -> Result<i32> {
     // The ID binds only the acknowledgement, never a PID lookup or kill target.
     uuid::Uuid::parse_str(&args.id).context("invalid invocation ID")?;
     signals();
+    // Validate procfs and ownership before creating any worker.
+    own_descendants()?;
     unsafe {
-        if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
         let flags = libc::fcntl(0, libc::F_GETFL);
         if flags < 0 || libc::fcntl(0, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
     }
-    // Validate procfs and the ownership mechanism BEFORE creating any worker.
-    children()?;
     let mut input = std::io::stdin();
     let mut pending = Vec::new();
     let mut expiry = 0;

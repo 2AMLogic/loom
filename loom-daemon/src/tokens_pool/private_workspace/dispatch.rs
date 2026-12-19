@@ -457,7 +457,8 @@ impl Selection {
         use crate::runtime_preference::codex_guard;
 
         let try_idle_seats = matches!(policy, SeatPolicy::Idle { .. });
-        let prepare = |name, profile: PathBuf| -> Result<Self> {
+        let mut maintenance_deadline = None;
+        let mut prepare = |name, profile: PathBuf| -> Result<Self> {
             // Explicit pins may confirm a named launch. A conflicting pin
             // cannot substitute a different account before we take a lease.
             if let SeatPolicy::Named(config) = policy {
@@ -465,8 +466,17 @@ impl Selection {
                     bail!("{WRONG_ACCOUNT}");
                 }
             }
-            let mut selection =
-                Self::prepare_profile(root, name, profile, kind, issue, owner, need, host_only)?;
+            let mut selection = Self::prepare_profile(
+                root,
+                name,
+                profile,
+                kind,
+                issue,
+                owner,
+                need,
+                host_only,
+                &mut maintenance_deadline,
+            )?;
             match policy {
                 // A guarded read-only reservation must already prove
                 // containment for its own seat (#14481).
@@ -632,6 +642,7 @@ impl Selection {
         owner: &str,
         need: ForgeNeed,
         host_only: Option<&str>,
+        maintenance_deadline: &mut Option<std::time::Instant>,
     ) -> Result<Self> {
         let mut selection = Self {
             name,
@@ -685,8 +696,13 @@ impl Selection {
         // #17486: the seat's maintenance turn, if it is due one, runs here —
         // under this lease and idle proof, before the job begins — so the
         // verb runs between two jobs and this one is admitted right after.
-        let state = super::seat_reclaim::admission_maintenance(root, &config, &dir, &state)?
-            .unwrap_or(state);
+        super::seat_reclaim::admission_maintenance(
+            root,
+            &config,
+            &dir,
+            &state,
+            maintenance_deadline,
+        )?;
         let id = state["Id"].as_str().context("container ID missing")?;
         let mut job = lease::Job {
             owner: owner.into(),

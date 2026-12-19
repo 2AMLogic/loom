@@ -139,8 +139,14 @@ const PRIMARY_ROOT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 /// Drive the socket on a separate thread so the caller can use the same IPC
 /// client from either context. An unavailable root leaves other routes open.
 pub(crate) fn primary_workspace_root_from_daemon() -> Option<PathBuf> {
+    primary_workspace_root_from_daemon_with_timeout(PRIMARY_ROOT_LOOKUP_TIMEOUT)
+}
+
+pub(crate) fn primary_workspace_root_from_daemon_with_timeout(
+    timeout: Duration,
+) -> Option<PathBuf> {
     let socket_path = resolve_socket_path().ok()?;
-    primary_workspace_root_at(&socket_path, PRIMARY_ROOT_LOOKUP_TIMEOUT)
+    primary_workspace_root_at(&socket_path, timeout.min(PRIMARY_ROOT_LOOKUP_TIMEOUT))
 }
 
 fn primary_workspace_root_at(socket_path: &Path, timeout: Duration) -> Option<PathBuf> {

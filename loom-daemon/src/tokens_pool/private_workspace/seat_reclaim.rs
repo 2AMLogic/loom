@@ -118,9 +118,10 @@
 //! job admission that has just taken the seat's lease and proven it running
 //! and idle — the moment between two jobs, when nothing can be preempted —
 //! takes one turn of the same leased, idle-only verb, then admits the job.
-//! The window bounds the whole turn: a verb still running when it elapses is
-//! killed, the turn is `abandoned`, and the job is admitted all the same, so
-//! new work is delayed by no more than the window. A seat takes at most one
+//! One deadline covers the maintenance lookup, exec, retry and idle proof,
+//! including across candidate seats. A watchdog inside the container kills
+//! and reaps the reclaim process tree before the host deadline; the turn is
+//! `abandoned` and the job may start after a fresh idle proof. A seat takes at most one
 //! turn per `scratchReclaim.minIntervalSecs`, whichever path maintained it,
 //! so back-to-back jobs are not each delayed; the pass above counts as a
 //! turn when it reaches the seat. Stopped seats stay out of reach: the
@@ -147,14 +148,14 @@
 //! blast radius to entries no recent step wrote. Future-dated mtimes are
 //! never reclaimable ([`crate::scratch_reclaim::is_reclaimable_age`]). The
 //! admission-time turn (#17486) runs under the same two proofs — the
-//! admission's own lease and idle check — and one abandoned at its window
-//! proves idleness again before the job begins, because the verb whose
-//! client was killed may still be running inside the container.
+//! admission's own lease and idle check. Every uncertain exec result
+//! requires a new proof before a retry or job preparation, since a lost
+//! connection can leave a verb running inside the container.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -204,6 +205,14 @@ pub struct SeatReclaimArgs {
     /// `autonomous.worktreeReaper.gracePeriodSecs`.
     #[arg(long)]
     pub grace_secs: i64,
+    /// Absolute deadline for the admission-time verb. Older images reject
+    /// this flag before any work starts; the host never drops it on retry.
+    #[arg(long, requires = "max_runtime_ms")]
+    pub deadline_unix_ms: Option<u64>,
+    /// Remaining monotonic budget when the host launched the exec. A VM
+    /// clock lagging the host cannot enlarge the watchdog's runtime.
+    #[arg(long, requires = "deadline_unix_ms")]
+    pub max_runtime_ms: Option<u64>,
 }
 
 /// One item the pass removed (#14889): what the host logs per item and
@@ -1017,6 +1026,8 @@ pub enum SeatSkip {
     Stopped,
     /// Running, but not idle: a step session is live in the volume.
     NotIdle,
+    /// Opt-in maintenance reached this seat within the shared cooldown.
+    Recent,
     /// The in-container `private-workspace seat-reclaim` verb could not be
     /// driven to a usable report: the session image predates the verb,
     /// answers in another protocol, or the exec failed. Carries the
@@ -1033,7 +1044,7 @@ impl SeatSkip {
     /// an operator to fix.
     #[must_use]
     pub fn is_benign(&self) -> bool {
-        matches!(self, Self::Busy | Self::Stopped | Self::NotIdle)
+        matches!(self, Self::Busy | Self::Stopped | Self::NotIdle | Self::Recent)
     }
 
     /// The class the completion line prints for a skipped seat.
@@ -1043,6 +1054,7 @@ impl SeatSkip {
             Self::Busy => "busy",
             Self::Stopped => "stopped",
             Self::NotIdle => "not-idle",
+            Self::Recent => "recent",
             Self::EndpointUnusable(_) => "image",
             Self::Other(_) => "error",
         }
@@ -1055,6 +1067,7 @@ impl std::fmt::Display for SeatSkip {
             Self::Busy => "seat busy; a job holds the account lease (retry next pass)",
             Self::Stopped => "session is stopped; nothing to reclaim this pass",
             Self::NotIdle => "seat is not running and idle; retry next pass",
+            Self::Recent => "seat maintained within the minimum interval; retry next pass",
             Self::EndpointUnusable(reason) | Self::Other(reason) => reason,
         })
     }
@@ -1095,6 +1108,9 @@ pub(super) fn endpoint_skip(
 /// the endpoint's reason, and the `image` the container runs when it is
 /// known. Pure.
 fn endpoint_skip_of(error: anyhow::Error, image: Option<&str>) -> SeatSkip {
+    if error.is::<super::AccountBusy>() {
+        return SeatSkip::NotIdle;
+    }
     SeatSkip::EndpointUnusable(match image {
         Some(image) => format!("{error:#} (session image {image})"),
         None => format!("{error:#}"),
@@ -1141,6 +1157,7 @@ fn skip_outcome(skip: &SeatSkip) -> &'static str {
         SeatSkip::Busy => "skip(busy)",
         SeatSkip::Stopped => "skip(stopped)",
         SeatSkip::NotIdle => "skip(not-idle)",
+        SeatSkip::Recent => "skip(recent)",
         SeatSkip::EndpointUnusable(_) => "skip(image)",
         SeatSkip::Other(_) => "error",
     }
@@ -1998,8 +2015,8 @@ pub enum MaintenanceTurn {
     Recent,
     /// The verb ran to a usable report inside the window.
     Ran(Box<SeatReclaimOutcome>),
-    /// The window elapsed first: the exec was killed and the job admitted
-    /// without a report.
+    /// The maintenance budget elapsed first; no usable report is available.
+    /// Admission requires a fresh idle proof after uncertain execution.
     Abandoned,
     /// The verb could not be driven — a session image that predates it, an
     /// engine that did not answer. Attempted, so not tried again until the
@@ -2081,20 +2098,24 @@ fn record_maintenance(dir: &Path, at_ms: u64, token: &str) {
     }
 }
 
-/// Record that the periodic walk just maintained this seat (#17486): its
-/// pass counts as the seat's turn for the interval, so a job admitted right
-/// after is not delayed for a second one. Writes nothing while the
-/// maintenance window is off — the record is only ever read when it is on.
-pub(super) fn record_walk_turn(workspace: &Path, dir: &Path) {
+/// Shared opt-in settings. The master reclaim switch gates both paths.
+pub(super) fn maintenance_interval(workspace: &Path) -> Option<u64> {
     let scratch = crate::scratch_reclaim::read_scratch_reclaim_config(workspace);
-    if crate::scratch_reclaim::resolve_maintenance_window_secs(&scratch).is_none() {
-        return;
+    if !crate::scratch_reclaim::resolve_enabled(&scratch) {
+        return None;
     }
-    record_maintenance(
-        dir,
-        crate::tokens_pool::session_hold::now_unix_ms(),
-        crate::observability::ops::reaper::SEAT_OUTCOME_RECLAIMED,
-    )
+    crate::scratch_reclaim::resolve_maintenance_window_secs(&scratch)?;
+    Some(crate::scratch_reclaim::resolve_min_interval_secs(&scratch))
+}
+
+/// Record a walk's attempted turn under the same lease and interval as an
+/// admission turn. The disabled/default mode creates no maintenance record.
+pub(super) fn record_walk_turn(
+    dir: &Path,
+    at_ms: u64,
+    result: &Result<SeatReclaimOutcome, SeatSkip>,
+) {
+    record_maintenance(dir, at_ms, seat_outcome(result));
 }
 
 /// The maintenance turn a job admission owes the seat (#17486), or why there
@@ -2104,8 +2125,8 @@ pub(super) fn record_walk_turn(workspace: &Path, dir: &Path) {
 /// preempted: an admission that finds the lease held never gets here.
 ///
 /// [`MaintenanceTurn::Off`] (the default) and [`MaintenanceTurn::Recent`]
-/// exec nothing and report nothing. Otherwise the verb runs with the window
-/// as its whole budget: a turn whose exec was killed by it is
+/// exec nothing and report nothing. Otherwise a shared deadline covers the
+/// maintenance lookups, worker and idle proof. Exhausting it is
 /// [`MaintenanceTurn::Abandoned`]. Every attempted turn is recorded and
 /// exported as one `loom.seat_reclaim` span with trigger `admission`; a turn
 /// that ran is reported seat by seat exactly as a walk reports one.
@@ -2114,12 +2135,16 @@ pub(super) fn maintenance_turn(
     config: &super::Config,
     dir: &Path,
     state: &serde_json::Value,
-) -> MaintenanceTurn {
+    admission_deadline: &mut Option<Instant>,
+) -> anyhow::Result<MaintenanceTurn> {
     use crate::observability::ops::reaper;
 
     let scratch = crate::scratch_reclaim::read_scratch_reclaim_config(workspace);
+    if !crate::scratch_reclaim::resolve_enabled(&scratch) {
+        return Ok(MaintenanceTurn::Off);
+    }
     let Some(secs) = crate::scratch_reclaim::resolve_maintenance_window_secs(&scratch) else {
-        return MaintenanceTurn::Off;
+        return Ok(MaintenanceTurn::Off);
     };
     let started_at_ms = crate::tokens_pool::session_hold::now_unix_ms();
     let min_interval_secs = crate::scratch_reclaim::resolve_min_interval_secs(&scratch);
@@ -2129,17 +2154,24 @@ pub(super) fn maintenance_turn(
              the last {min_interval_secs}s",
             config.account,
         );
-        return MaintenanceTurn::Recent;
+        return Ok(MaintenanceTurn::Recent);
     }
     let window = Duration::from_secs(secs).min(super::docker::EXEC_TIMEOUT);
+    // Start the extra-delay budget at the first due turn, before any
+    // maintenance-specific lookup. An unpinned admission carries this same
+    // deadline across candidate seats, never granting each a full window.
+    let deadline = *admission_deadline.get_or_insert_with(|| Instant::now() + window);
+    let started = Instant::now();
+    if started >= deadline {
+        return Ok(MaintenanceTurn::Off);
+    }
     let VerbWindows {
         max_age_secs,
         clone_max_age_secs,
         clone_remove_after_secs,
         grace_secs,
     } = verb_windows(workspace);
-    let auth = super::forge_auth::ExecAuth::resolve(workspace, &config.repository);
-    let started = std::time::Instant::now();
+    let auth = super::forge_auth::ExecAuth::resolve_before(workspace, &config.repository, deadline);
     let result = super::docker::seat_reclaim(
         config,
         max_age_secs,
@@ -2147,20 +2179,29 @@ pub(super) fn maintenance_turn(
         clone_remove_after_secs,
         grace_secs,
         &auth,
-        window,
+        super::docker::SeatReclaimDrive::admission(state, deadline),
     );
     let elapsed = started.elapsed();
     let image = state["Config"]["Image"].as_str();
-    let turn = match result {
-        Ok(outcome) => MaintenanceTurn::Ran(Box::new(outcome)),
-        Err(error)
-            if error
+    let (turn, refusal) = match result {
+        Ok(outcome) => (MaintenanceTurn::Ran(Box::new(outcome)), None),
+        Err(error) => {
+            let timed_out = error
                 .downcast_ref::<crate::tokens_pool::docker_cli::DockerTimedOut>()
-                .is_some() =>
-        {
-            MaintenanceTurn::Abandoned
+                .is_some();
+            if error.is::<super::AccountBusy>() {
+                let turn = if timed_out {
+                    MaintenanceTurn::Abandoned
+                } else {
+                    MaintenanceTurn::Failed(SeatSkip::NotIdle)
+                };
+                (turn, Some(error))
+            } else if timed_out {
+                (MaintenanceTurn::Abandoned, None)
+            } else {
+                (MaintenanceTurn::Failed(endpoint_skip_of(error, image)), None)
+            }
         }
-        Err(error) => MaintenanceTurn::Failed(endpoint_skip_of(error, image)),
     };
     record_maintenance(dir, started_at_ms, turn.token());
 
@@ -2192,8 +2233,8 @@ pub(super) fn maintenance_turn(
         }
         MaintenanceTurn::Abandoned => log::warn!(
             "private_workspace seat_reclaim: maintenance turn for seat {} abandoned at the {}s \
-             window; its job is admitted without a report — a verb that keeps outlasting the \
-             window wants a larger scratchReclaim.maintenanceWindowSecs (#17486)",
+             window; no report is available. A verb that keeps outlasting the window wants a \
+             larger scratchReclaim.maintenanceWindowSecs (#17486)",
             config.account,
             window.as_secs(),
         ),
@@ -2210,48 +2251,24 @@ pub(super) fn maintenance_turn(
         }
         MaintenanceTurn::Off | MaintenanceTurn::Recent => unreachable!("no turn was taken"),
     }
-    turn
+    if let Some(error) = refusal {
+        return Err(error);
+    }
+    Ok(turn)
 }
 
-/// The admission hook (#17486): the maintenance turn, and what the
-/// admission must do about it. Called after the admission's own running and
-/// idle proof and before it begins its job; the job is admitted right after.
-///
-/// Returns the container state the admission goes on with: `None` keeps the
-/// one it has. An **abandoned** turn returns a fresh inspection, because the
-/// exec's client was killed at the window while the verb inside the container
-/// may outlive it — the seat is inspected and proven idle again, and a verb
-/// still sweeping holds the seat exactly as a surviving worker does
-/// ([`super::AccountBusy`]), so no job is ever begun in a volume the verb is
-/// still reclaiming.
-///
-/// # Errors
-///
-/// [`super::AccountBusy`] when the seat is not running and idle after an
-/// abandoned turn; the inspection's own error when it could not answer.
+/// Called under the admission's exclusive lease and initial idle proof.
+/// The drive's fresh proof after uncertain exec results binds to the same
+/// container identity; an unproven seat refuses preparation.
 pub(super) fn admission_maintenance(
     workspace: &Path,
     config: &super::Config,
     dir: &Path,
     state: &serde_json::Value,
-) -> anyhow::Result<Option<serde_json::Value>> {
-    use anyhow::Context as _;
-
-    let turn = maintenance_turn(workspace, config, dir, state);
-    if turn != MaintenanceTurn::Abandoned {
-        return Ok(None);
-    }
-    let after = super::docker::inspect(&config.container)?
-        .context("private account session is unavailable (container stopped or missing)")?;
-    super::docker::validate(config, &after)?;
-    if after["State"]["Running"] != true || !super::docker::idle(Some(&after), &config.container)? {
-        return Err(super::AccountBusy(
-            "private account session is busy after its abandoned maintenance turn; workspace \
-             was not claimed",
-        )
-        .into());
-    }
-    Ok(Some(after))
+    deadline: &mut Option<Instant>,
+) -> anyhow::Result<()> {
+    maintenance_turn(workspace, config, dir, state, deadline)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2340,6 +2357,8 @@ mod tests {
             clone_max_age_secs: DEFAULT_CLONE_MAX_AGE_SECS,
             clone_remove_after_secs: DEFAULT_CLONE_REMOVE_AFTER_SECS,
             grace_secs,
+            deadline_unix_ms: None,
+            max_runtime_ms: None,
         }
     }
 
@@ -2368,6 +2387,8 @@ mod tests {
             clone_max_age_secs,
             clone_remove_after_secs,
             grace_secs,
+            deadline_unix_ms: None,
+            max_runtime_ms: None,
         }
     }
 
@@ -3476,6 +3497,9 @@ mod tests {
         let seen = std::rc::Rc::clone(&argv);
         let version = version.map(str::to_owned);
         let guard = docker::fake::install_timed(Box::new(move |args, _| {
+            if let Some(output) = maintenance_idle_read(args) {
+                return Ok((true, output));
+            }
             let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
             seen.borrow_mut().push(args.clone());
             if args.iter().any(|arg| arg == "--version") {
@@ -3486,6 +3510,17 @@ mod tests {
             Ok(verb(&args))
         }));
         (guard, argv)
+    }
+
+    fn maintenance_idle_read(args: &[&str]) -> Option<String> {
+        match args.first().copied() {
+            Some("inspect") => Some(serde_json::json!([maintenance_state()]).to_string()),
+            Some("top") => Some(
+                "PID COMMAND\n1 /usr/bin/tini -- /bin/sleep infinity\n2 /bin/sleep infinity\n"
+                    .into(),
+            ),
+            _ => None,
+        }
     }
 
     /// What an image that knows the verb answers a `seat-reclaim` exec with:
@@ -3563,7 +3598,7 @@ mod tests {
                 DEFAULT_CLONE_REMOVE_AFTER_SECS,
                 60,
                 &auth,
-                docker::EXEC_TIMEOUT,
+                docker::SeatReclaimDrive::walk(&maintenance_state()),
             ),
             image,
         )
@@ -3594,6 +3629,9 @@ mod tests {
 
         // The image knows a `private-workspace` verb, not this protocol.
         let _old = docker::fake::install(Box::new(|args| {
+            if let Some(output) = maintenance_idle_read(args) {
+                return Ok(output);
+            }
             assert!(args.contains(&"seat-reclaim"), "{args:?}");
             Ok(r#"{"protocol":"loom-private-workspace-v0","outcome":{}}"#.to_string())
         }));
@@ -3605,7 +3643,7 @@ mod tests {
                 DEFAULT_CLONE_REMOVE_AFTER_SECS,
                 60,
                 &auth,
-                docker::EXEC_TIMEOUT,
+                docker::SeatReclaimDrive::walk(&maintenance_state()),
             ),
             image,
         )
@@ -3660,7 +3698,7 @@ mod tests {
                     2_592_000,
                     60,
                     &auth,
-                    docker::EXEC_TIMEOUT,
+                    docker::SeatReclaimDrive::walk(&maintenance_state()),
                 ),
                 image,
             )
@@ -3791,7 +3829,7 @@ mod tests {
                     2_592_000,
                     60,
                     &auth,
-                    docker::EXEC_TIMEOUT,
+                    docker::SeatReclaimDrive::walk(&maintenance_state()),
                 ),
                 image,
             )
@@ -3843,6 +3881,9 @@ mod tests {
         let execs = std::rc::Rc::new(std::cell::Cell::new(0));
         let counter = std::rc::Rc::clone(&execs);
         let _gone = docker::fake::install_timed(Box::new(move |args, _| {
+            if let Some(output) = maintenance_idle_read(args) {
+                return Ok((true, output));
+            }
             counter.set(counter.get() + 1);
             assert!(args.contains(&"seat-reclaim"), "{args:?}");
             Err(anyhow::anyhow!("fake Docker: engine offline"))
@@ -3886,7 +3927,7 @@ mod tests {
                 DEFAULT_CLONE_REMOVE_AFTER_SECS,
                 60,
                 &auth,
-                docker::EXEC_TIMEOUT,
+                docker::SeatReclaimDrive::walk(&maintenance_state()),
             ),
             Some("example/private-session:0.20.9"),
         )
@@ -5612,7 +5653,7 @@ mod tests {
     const MAINTENANCE_IMAGE: &str = "example/private-session:0.20.146";
 
     fn maintenance_state() -> serde_json::Value {
-        serde_json::json!({"Id": "a".repeat(64), "Config": {"Image": MAINTENANCE_IMAGE}})
+        serde_json::json!({"Id": "a".repeat(64), "State": {"Running": true}, "Config": {"Image": MAINTENANCE_IMAGE}})
     }
 
     /// What an image that knows the verb answers: one scratch entry removed.
@@ -5648,7 +5689,9 @@ mod tests {
         use crate::observability::ops::capture::capture;
         let mut out = None;
         let logs = crate::test_log_capture::capture_logs(|| {
-            out = Some(capture(|| maintenance_turn(workspace, config, dir, state)));
+            out = Some(capture(|| {
+                maintenance_turn(workspace, config, dir, state, &mut None).unwrap()
+            }));
         });
         let (turn, spans) = out.unwrap();
         // Only the turn's own span: a turn that ran also publishes the
@@ -5666,6 +5709,7 @@ mod tests {
     fn no_window_env() -> crate::env_test_support::EnvGuard {
         crate::env_test_support::EnvGuard::clear(&[
             crate::scratch_reclaim::SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS_ENV,
+            crate::scratch_reclaim::SCRATCH_RECLAIM_ENABLE_ENV,
         ])
     }
 
@@ -5713,9 +5757,9 @@ mod tests {
             anyhow::bail!("no Docker call is expected: {args:?}")
         }));
         let logs = crate::test_log_capture::capture_logs(|| {
-            let (turn, spans) =
-                capture(|| admission_maintenance(&workspace, &config, &dir, &state).unwrap());
-            assert_eq!(turn, None, "the admission keeps the state it has");
+            let ((), spans) = capture(|| {
+                admission_maintenance(&workspace, &config, &dir, &state, &mut None).unwrap()
+            });
             assert!(spans.spans.is_empty(), "{:?}", spans.spans);
         });
         assert_eq!(calls.get(), 0);
@@ -5742,7 +5786,12 @@ mod tests {
         let budgets = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let seen = std::rc::Rc::clone(&budgets);
         let _fake = super::super::docker::fake::install_timed(Box::new(move |args, timeout| {
-            assert!(args.contains(&"seat-reclaim") && args.contains(&"alice"), "{args:?}");
+            assert!(
+                args.contains(&"seat-reclaim")
+                    && args.contains(&"alice")
+                    && args.contains(&"--deadline-unix-ms"),
+                "{args:?}"
+            );
             seen.borrow_mut().push(timeout);
             Ok((true, a_report_that_freed_scratch()))
         }));
@@ -5750,7 +5799,9 @@ mod tests {
         let turn = |dir: &Path| {
             let mut out = None;
             let logs = crate::test_log_capture::capture_logs(|| {
-                out = Some(capture(|| maintenance_turn(&workspace, &config, dir, &state)));
+                out = Some(capture(|| {
+                    maintenance_turn(&workspace, &config, dir, &state, &mut None).unwrap()
+                }));
             });
             let (turn, spans) = out.unwrap();
             (turn, spans.spans, logs)
@@ -5770,7 +5821,9 @@ mod tests {
             "{first:?}"
         );
         assert_eq!(first.token(), "reclaimed");
-        assert_eq!(*budgets.borrow(), vec![std::time::Duration::from_secs(45)]);
+        assert_eq!(budgets.borrow().len(), 1);
+        assert!((std::time::Duration::from_secs(42)..std::time::Duration::from_secs(45))
+            .contains(&budgets.borrow()[0]));
         let record = read_maintenance(&dir).expect("the turn is recorded");
         assert_eq!(record.schema_version, 1);
         assert_eq!(record.last_outcome, "reclaimed");
@@ -5854,13 +5907,11 @@ mod tests {
             Ok((true, a_report_that_freed_scratch()))
         }));
         assert!(matches!(
-            maintenance_turn(&workspace, &config, &dir, &state),
+            maintenance_turn(&workspace, &config, &dir, &state, &mut None).unwrap(),
             MaintenanceTurn::Ran(_)
         ));
-        assert_eq!(
-            *budget.borrow(),
-            std::time::Duration::from_secs(crate::scratch_reclaim::MAX_MAINTENANCE_WINDOW_SECS)
-        );
+        assert!((std::time::Duration::from_secs(597)..std::time::Duration::from_secs(600))
+            .contains(&*budget.borrow()));
         assert_eq!(
             crate::scratch_reclaim::MAX_MAINTENANCE_WINDOW_SECS,
             super::super::docker::EXEC_TIMEOUT.as_secs(),
@@ -5884,6 +5935,9 @@ mod tests {
         let budget = std::rc::Rc::new(std::cell::RefCell::new(std::time::Duration::ZERO));
         let seen = std::rc::Rc::clone(&budget);
         let _fake = super::super::docker::fake::install_timed(Box::new(move |args, timeout| {
+            if let Some(output) = maintenance_idle_read(args) {
+                return Ok((true, output));
+            }
             assert!(args.contains(&"seat-reclaim"), "{args:?}");
             *seen.borrow_mut() = timeout;
             Err(crate::tokens_pool::docker_cli::DockerTimedOut {
@@ -5895,7 +5949,8 @@ mod tests {
         let (turn, spans, logs) = a_turn(&workspace, &config, &dir, &state);
         assert_eq!(turn, MaintenanceTurn::Abandoned);
         assert_eq!(turn.token(), "abandoned");
-        assert_eq!(*budget.borrow(), std::time::Duration::from_secs(30));
+        assert!((std::time::Duration::from_secs(27)..std::time::Duration::from_secs(30))
+            .contains(&*budget.borrow()));
         let record = read_maintenance(&dir).expect("an abandoned turn is recorded");
         assert_eq!(record.last_outcome, "abandoned");
         assert_eq!(spans.len(), 1);
@@ -5920,7 +5975,8 @@ mod tests {
             "{logs:?}"
         );
 
-        let (again, spans) = capture(|| maintenance_turn(&workspace, &config, &dir, &state));
+        let (again, spans) =
+            capture(|| maintenance_turn(&workspace, &config, &dir, &state, &mut None).unwrap());
         assert_eq!(again, MaintenanceTurn::Recent);
         assert!(spans.spans.is_empty());
     }
@@ -5967,7 +6023,8 @@ mod tests {
         );
         assert_eq!(argv.borrow().len(), 2, "the verb, then the probe");
 
-        let (again, spans) = capture(|| maintenance_turn(&workspace, &config, &dir, &state));
+        let (again, spans) =
+            capture(|| maintenance_turn(&workspace, &config, &dir, &state, &mut None).unwrap());
         assert_eq!(again, MaintenanceTurn::Recent);
         assert!(spans.spans.is_empty());
         assert_eq!(argv.borrow().len(), 2, "no exec for the second admission");
