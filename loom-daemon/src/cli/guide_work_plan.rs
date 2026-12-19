@@ -22,10 +22,13 @@
 //! Splice contract (#13923): replace ONLY the text between the
 //! `<!-- guide:plan-body:start -->` / `<!-- guide:plan-body:end -->` markers
 //! of `<docs-worktree>/WORK_PLAN.md` with the body read on stdin (markers
-//! kept, everything outside untouched). Fails non-zero with the file
-//! untouched when either marker is missing or duplicated, or when the
-//! spliced plan has no single, in-order, whole-line marker pair to derive a
-//! hash from; leaves no scratch file behind on success or failure.
+//! kept, everything outside untouched). A marker is a line that is exactly
+//! the marker, the same boundary the region is read back with: marker text
+//! quoted inside another line is static content, not a marker (#17505).
+//! Fails non-zero with the file untouched when the standalone marker pair
+//! is missing, duplicated or out of order, or when the spliced plan has no
+//! single, in-order, whole-line marker pair to derive a hash from; leaves
+//! no scratch file behind on success or failure.
 //!
 //! `written` receipt ownership (#17358): the role prompt used to hash the
 //! rendered body in inline shell and hand the result to `record`, which
@@ -75,11 +78,13 @@ pub(crate) enum GuideCommand {
     /// Replace the `guide:plan-body` marker region of
     /// `<docs-worktree>/WORK_PLAN.md` with the body read on stdin (#13923).
     /// The verb owns the scratch file and the atomic replace; fails
-    /// non-zero with the file untouched when either marker is missing or
-    /// duplicated. On success it records the `written` receipt with a
-    /// render hash derived from the plan body it wrote — stamp removed,
-    /// one trailing newline, as the #15220 gate recomputes it — and prints
-    /// that hash; no failure leaves a `written` receipt (#17358).
+    /// non-zero with the file untouched when the standalone marker pair
+    /// (a line that is exactly each marker) is missing, duplicated or out
+    /// of order — marker text quoted inside another line is static content,
+    /// not a marker (#17505). On success it records the `written` receipt
+    /// with a render hash derived from the plan body it wrote — stamp
+    /// removed, one trailing newline, as the #15220 gate recomputes it — and
+    /// prints that hash; no failure leaves a `written` receipt (#17358).
     WorkPlanSplice(WorkPlanSpliceArgs),
     /// Guide Step 5 as one command (#15851): stage the fixed doc paths and
     /// the `work_log/` archives minus evidence-pinned ones, run the repo's
@@ -251,35 +256,64 @@ pub(crate) fn read_field(docs_worktree: &Path, field: &str) -> Result<Option<Str
         .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned)))
 }
 
+/// The line without its terminator: LF, or the CRLF a `text eol=crlf`
+/// checkout gives it (the parity case of the receipt suite's test 6c). A
+/// final line without a terminator is taken as it is.
+fn line_content(line: &str) -> &str {
+    match line.strip_suffix('\n') {
+        Some(bare) => bare.strip_suffix('\r').unwrap_or(bare),
+        None => line,
+    }
+}
+
+/// Index of the one line of `lines` that is exactly `marker`, or an error
+/// naming the marker when the plan has none or more than one.
+fn standalone_marker_line(lines: &[&str], marker: &str) -> Result<usize> {
+    let mut found = None;
+    for (index, line) in lines.iter().enumerate() {
+        if line_content(line) != marker {
+            continue;
+        }
+        if found.is_some() {
+            bail!(
+                "WORK_PLAN.md has more than one standalone {marker} marker line; refusing to write"
+            );
+        }
+        found = Some(index);
+    }
+    found.ok_or_else(|| {
+        anyhow!("WORK_PLAN.md has no standalone {marker} marker line; refusing to write")
+    })
+}
+
 /// The new plan text with `body` spliced between the markers, or an error
 /// naming the offending marker. Pure: reads nothing, writes nothing.
 ///
-/// The plan must carry exactly one `guide:plan-body` marker pair. On a
-/// well-formed plan the output is byte-identical to the awk this verb
-/// retired (issue #13923): the start-marker line is kept and the body
-/// inserted after it, lines up to (and including) the end-marker line are
-/// dropped, everything else passes through. Every emitted line is
-/// newline-terminated, so a plan missing its final newline is normalized
-/// exactly as the awk's `print` normalized it. A duplicated marker is a
-/// deliberate divergence: the retired awk silently emptied the second
-/// region (it never re-read the body file after the first drain), and
-/// neither that nor re-inserting the body repairs a corrupt plan, so the
-/// splice refuses and the caller's file stays untouched.
+/// The boundary is the one the region is read back with
+/// ([`extract_plan_region_lines`], and Judge's #15220 gate with it): a
+/// marker is a line that is exactly the marker, and the plan must carry one
+/// such `BODY_START` line followed by one such `BODY_END` line. Marker text
+/// quoted inside another line — a `git log -L` example in the static
+/// preamble (#17505) — is static content like any other: neither a boundary
+/// nor a duplicate, before the region, after it or inside the old body.
+///
+/// On a plan whose only marker text is the standalone pair, the output is
+/// byte-identical to the awk this verb retired (issue #13923): the
+/// start-marker line is kept and the body inserted after it, the old lines
+/// up to the end-marker line are dropped, everything else passes through. Every emitted line is newline-terminated, so a plan missing its
+/// final newline is normalized exactly as the awk's `print` normalized it.
+/// Everything else is a deliberate divergence from that awk, which matched
+/// the marker mid-line: a second standalone marker meant a corrupt plan the
+/// awk silently emptied (it never re-read the body file after the first
+/// drain), and neither that nor re-inserting the body repairs one, so a
+/// missing, duplicated or unordered standalone marker refuses and the
+/// caller's file stays untouched (#15225).
 pub(crate) fn splice_text(plan: &str, body: &str) -> Result<String> {
-    if !plan.contains(BODY_START) {
-        bail!("WORK_PLAN.md has no {BODY_START} marker; refusing to write");
-    }
-    if !plan.contains(BODY_END) {
-        bail!("WORK_PLAN.md has no {BODY_END} marker; refusing to write");
-    }
-    // Count with the same predicate the loop below uses (`contains`, so a
-    // mid-line marker counts too): a second marker of either kind means a
-    // corrupt plan, and bailing here keeps the whole file untouched.
-    if plan.lines().filter(|l| l.contains(BODY_START)).count() > 1 {
-        bail!("WORK_PLAN.md has more than one {BODY_START} marker; refusing to write");
-    }
-    if plan.lines().filter(|l| l.contains(BODY_END)).count() > 1 {
-        bail!("WORK_PLAN.md has more than one {BODY_END} marker; refusing to write");
+    let lines: Vec<&str> = plan.split_inclusive('\n').collect();
+    let start = standalone_marker_line(&lines, BODY_START)?;
+    let end = standalone_marker_line(&lines, BODY_END)?;
+    if end < start {
+        bail!("WORK_PLAN.md has its {BODY_END} marker line before its {BODY_START} marker line; refusing to write");
     }
     // The role file piped the body through `printf '%s\n'`, and awk's
     // `getline`+`print` newline-terminates every line: strip one trailing
@@ -287,25 +321,19 @@ pub(crate) fn splice_text(plan: &str, body: &str) -> Result<String> {
     // `printf '%s\n' ""`.
     let body = body.strip_suffix('\n').unwrap_or(body);
     let mut out = String::new();
-    let mut skip = false;
-    for line in plan.split_inclusive('\n') {
-        let bare = line.trim_end_matches('\n');
-        if bare.contains(BODY_START) {
-            out.push_str(bare);
-            out.push('\n');
-            for bl in body.split('\n') {
-                out.push_str(bl);
-                out.push('\n');
-            }
-            skip = true;
+    for (index, line) in lines.iter().enumerate() {
+        // Emitted with any CR kept, so a CRLF checkout stays CRLF.
+        let bare = line.strip_suffix('\n').unwrap_or(line);
+        if index > start && index < end {
             continue;
         }
-        if bare.contains(BODY_END) {
-            skip = false;
-        }
-        if !skip {
-            out.push_str(bare);
-            out.push('\n');
+        out.push_str(bare);
+        out.push('\n');
+        if index == start {
+            for body_line in body.split('\n') {
+                out.push_str(body_line);
+                out.push('\n');
+            }
         }
     }
     Ok(out)

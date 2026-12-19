@@ -1,6 +1,7 @@
 //! Tests for `loom-daemon guide work-plan-receipt|work-plan-splice`
-//! (issue #15219), and for the `written` receipt the splice owns
-//! (issue #17358).
+//! (issue #15219), for the `written` receipt the splice owns
+//! (issue #17358), and for the standalone-marker boundary the splice
+//! shares with the region extractor (issue #17505).
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -8,7 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::cli::guide_docs_pr::{read_work_plan_receipt, render_pr_body};
+use crate::cli::guide_docs_pr::{extract_plan_region, read_work_plan_receipt, render_pr_body};
 
 fn wt() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
@@ -36,6 +37,30 @@ const MARKED_PLAN: &str = "head\n\
                            OLD\n\
                            <!-- guide:plan-body:end -->\n\
                            tail\n";
+
+/// The #17505 report: one standalone marker pair, both marker strings
+/// quoted inside a preamble line (a `git log -L` example).
+const INLINE_PREAMBLE_PLAN: &str = "# Work Plan\n\
+See git log -L from \"<!-- guide:plan-body:start -->\" to \"<!-- guide:plan-body:end -->\".\n\
+\n\
+<!-- guide:plan-body:start -->\n\
+OLD\n\
+<!-- guide:plan-body:end -->\n\
+tail\n";
+
+/// `INLINE_PREAMBLE_PLAN` with `OLD` replaced by `body`, built by hand so
+/// the byte-identity of the static lines is what the assertions compare.
+fn inline_preamble_plan_spliced(body: &str) -> String {
+    format!(
+        "# Work Plan\n\
+         See git log -L from \"{BODY_START}\" to \"{BODY_END}\".\n\
+         \n\
+         {BODY_START}\n\
+         {body}\n\
+         {BODY_END}\n\
+         tail\n"
+    )
+}
 
 #[test]
 fn record_read_round_trip() {
@@ -111,9 +136,16 @@ fn splice_refuses_when_either_marker_is_missing() {
     for plan in [
         "no markers at all\n",
         "start only\n<!-- guide:plan-body:start -->\n",
+        // #17505: marker text that is not alone on its line is no marker,
+        // so a plan of quotations only has none — it must not be spliced at
+        // the quotation, which would drop everything after it.
+        "See \"<!-- guide:plan-body:start -->\" and \"<!-- guide:plan-body:end -->\".\n",
+        "preamble\n<!-- guide:plan-body:start --> quoted\n<!-- guide:plan-body:end -->\n",
+        "preamble\n<!-- guide:plan-body:start -->\nsee <!-- guide:plan-body:end --> above\n",
     ] {
         fs::write(dir.path().join(PLAN_FILE), plan).unwrap();
-        assert!(splice_file(dir.path(), "X").is_err(), "refused for {plan:?}");
+        let err = splice_file(dir.path(), "X").unwrap_err().to_string();
+        assert!(err.contains("refusing to write"), "refused for {plan:?}: {err}");
         assert_eq!(read(dir.path(), PLAN_FILE), plan, "file untouched");
     }
 }
@@ -203,13 +235,20 @@ fn splice_replaces_the_whole_single_marker_region() {
 
 #[test]
 fn splice_refuses_a_duplicate_start_marker() {
-    // A second start marker means a corrupt plan: refuse rather than
-    // splice into either region. Mid-line markers count too.
+    // A second standalone start-marker line means a corrupt plan: refuse
+    // rather than splice into either region (#15225). Marker text quoted
+    // inside another line is not a marker (#17505) — the positive controls
+    // below cover that.
     for plan in [
-        "a\n<!-- guide:plan-body:start -->\nX\n<!-- guide:plan-body:start -->\nY\n<!-- guide:plan-body:end -->\nb\n",
-        "a <!-- guide:plan-body:start -->\n<!-- guide:plan-body:start -->\n<!-- guide:plan-body:end -->\nb\n",
+        "a\n<!-- guide:plan-body:start -->\nX\n<!-- guide:plan-body:start -->\nY\n<!-- guide:plan-body:end -->\nb\n"
+            .to_string(),
+        "a\n<!-- guide:plan-body:start -->\nX\n<!-- guide:plan-body:end -->\nb\n<!-- guide:plan-body:start -->\nc\n"
+            .to_string(),
+        format!(
+            "{INLINE_PREAMBLE_PLAN}<!-- guide:plan-body:start -->\nX\n<!-- guide:plan-body:end -->\n"
+        ),
     ] {
-        let err = splice_text(plan, "NEW").unwrap_err().to_string();
+        let err = splice_text(&plan, "NEW").unwrap_err().to_string();
         assert!(err.contains(BODY_START), "names the start marker: {err}");
         assert!(err.contains("refusing to write"), "{err}");
     }
@@ -217,19 +256,101 @@ fn splice_refuses_a_duplicate_start_marker() {
 
 #[test]
 fn splice_refuses_a_duplicate_end_marker() {
-    let plan = "a\n<!-- guide:plan-body:start -->\nOLD\n<!-- guide:plan-body:end -->\nb\n<!-- guide:plan-body:end -->\nc\n";
-    let err = splice_text(plan, "NEW").unwrap_err().to_string();
-    assert!(err.contains(BODY_END), "names the end marker: {err}");
+    for plan in [
+        "a\n<!-- guide:plan-body:start -->\nOLD\n<!-- guide:plan-body:end -->\nb\n<!-- guide:plan-body:end -->\nc\n"
+            .to_string(),
+        format!("{INLINE_PREAMBLE_PLAN}<!-- guide:plan-body:end -->\n"),
+    ] {
+        let err = splice_text(&plan, "NEW").unwrap_err().to_string();
+        assert!(err.contains(BODY_END), "names the end marker: {err}");
+        assert!(err.contains("refusing to write"), "{err}");
+    }
+}
+
+#[test]
+fn splice_refuses_an_end_marker_line_before_the_start_marker_line() {
+    // Unordered standalone markers: the region the gate reads back would
+    // be malformed, so nothing is spliced rather than a corrupt candidate
+    // written and restored.
+    let err = splice_text(
+        "head\n<!-- guide:plan-body:end -->\nmid\n<!-- guide:plan-body:start -->\ntail\n",
+        "NEW",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains(BODY_START) && err.contains(BODY_END), "names both markers: {err}");
     assert!(err.contains("refusing to write"), "{err}");
+}
+
+#[test]
+fn splice_splices_a_plan_whose_preamble_quotes_the_markers_inline() {
+    // #17505: the reported plan. The quoted literals are static content,
+    // not a second marker: the body is replaced exactly once and every
+    // static line, the quoted one included, comes back byte-identical.
+    let out = splice_text(INLINE_PREAMBLE_PLAN, "NEW1\nNEW2").unwrap();
+    assert_eq!(out, inline_preamble_plan_spliced("NEW1\nNEW2"));
+    assert_eq!(out.matches("NEW1\nNEW2\n").count(), 1, "the new body appears exactly once");
+    assert!(!out.contains("\nOLD\n"), "the old body is gone");
+}
+
+#[test]
+fn splice_ignores_inline_marker_text_after_the_region_and_inside_the_old_body() {
+    // The boundary lookup and the replacement use the same standalone
+    // predicate: marker strings after the region and inside the old body
+    // bound nothing, and the old body (such text included) is dropped.
+    let plan = "head\n\
+                <!-- guide:plan-body:start -->\n\
+                OLD, see <!-- guide:plan-body:end --> and <!-- guide:plan-body:start -->\n\
+                <!-- guide:plan-body:end -->\n\
+                Between <!-- guide:plan-body:start --> and <!-- guide:plan-body:end -->.\n\
+                tail\n";
+    assert_eq!(
+        splice_text(plan, "NEW").unwrap(),
+        "head\n\
+         <!-- guide:plan-body:start -->\n\
+         NEW\n\
+         <!-- guide:plan-body:end -->\n\
+         Between <!-- guide:plan-body:start --> and <!-- guide:plan-body:end -->.\n\
+         tail\n"
+    );
+}
+
+#[test]
+fn splice_treats_a_crlf_marker_line_as_a_standalone_marker() {
+    // A `text eol=crlf` checkout gives every line a CRLF (the receipt
+    // suite's test 6c): the terminator is not part of the marker. Emitted
+    // lines keep their CR, and the new body keeps its own line endings.
+    let out = splice_text(&MARKED_PLAN.replace('\n', "\r\n"), "A\r\nB\n").unwrap();
+    assert_eq!(
+        out,
+        "head\r\n\
+         <!-- guide:plan-body:start -->\r\n\
+         A\r\nB\n\
+         <!-- guide:plan-body:end -->\r\n\
+         tail\r\n"
+    );
 }
 
 #[test]
 fn splice_file_leaves_a_duplicate_marker_plan_untouched() {
     let dir = wt();
-    let plan = "a\n<!-- guide:plan-body:start -->\nX\n<!-- guide:plan-body:start -->\nY\n<!-- guide:plan-body:end -->\nb\n";
-    fs::write(dir.path().join(PLAN_FILE), plan).unwrap();
-    assert!(splice_file(dir.path(), "NEW").is_err());
-    assert_eq!(read(dir.path(), PLAN_FILE), plan, "file untouched");
+    for plan in [
+        "a\n<!-- guide:plan-body:start -->\nX\n<!-- guide:plan-body:start -->\nY\n<!-- guide:plan-body:end -->\nb\n"
+            .to_string(),
+        "a\n<!-- guide:plan-body:start -->\nX\n<!-- guide:plan-body:end -->\nY\n<!-- guide:plan-body:end -->\nb\n"
+            .to_string(),
+        format!("{INLINE_PREAMBLE_PLAN}<!-- guide:plan-body:start -->\nX\n<!-- guide:plan-body:end -->\n"),
+        format!("{INLINE_PREAMBLE_PLAN}<!-- guide:plan-body:end -->\n"),
+        // Unordered: previously spliced into a candidate and only refused
+        // by the hash derivation; now refused before anything is written.
+        format!(
+            "{BODY_END}\nSee git log -L from \"{BODY_START}\" to \"{BODY_END}\".\n{BODY_START}\n"
+        ),
+    ] {
+        fs::write(dir.path().join(PLAN_FILE), &plan).unwrap();
+        assert!(splice_file(dir.path(), "NEW").is_err(), "refused for {plan:?}");
+        assert_eq!(read(dir.path(), PLAN_FILE), plan, "file untouched");
+    }
 }
 
 #[test]
@@ -335,6 +456,32 @@ fn splice_records_the_stamp_free_hash_of_the_body_it_wrote() {
 }
 
 #[test]
+fn splice_file_splices_the_reported_plan_and_receipts_its_stamp_free_hash() {
+    // #17505, the real entry point on the reported fixture: the quoted
+    // preamble is spliced through, the static lines come back byte-identical
+    // with both standalone marker lines retained, and the receipt carries
+    // the stamp-free hash of the staged region — the derivation the #15220
+    // gate repeats on the region it reads back, which the quotations do not
+    // bound.
+    let dir = git_worktree();
+    fs::write(dir.path().join(PLAN_FILE), INLINE_PREAMBLE_PLAN).unwrap();
+    let derived = splice_file(dir.path(), &stamped_region(STAMP)).unwrap();
+
+    let stamp_free = gate_hash(REGION_BODY);
+    assert_eq!(derived, stamp_free);
+    // The verb keeps the body minus the one trailing newline it was piped.
+    let spliced = inline_preamble_plan_spliced(&format!("{STAMP}\n{REGION_BODY}"));
+    assert_eq!(read(dir.path(), PLAN_FILE), spliced);
+    assert_eq!(
+        read(dir.path(), RECEIPT_FILE),
+        format!("receipt=written\nrender_hash={stamp_free}\n")
+    );
+    assert_eq!(written_render_hash(&spliced).unwrap(), stamp_free);
+    let region: Vec<String> = stamped_region(STAMP).lines().map(str::to_owned).collect();
+    assert_eq!(extract_plan_region(&spliced), PlanRegion::Present(region));
+}
+
+#[test]
 fn identical_bodies_with_different_stamps_yield_one_written_hash() {
     let dir = git_worktree();
     fs::write(dir.path().join(PLAN_FILE), MARKED_PLAN).unwrap();
@@ -350,15 +497,26 @@ fn a_refused_splice_leaves_no_written_receipt_behind() {
     let dir = git_worktree();
     // An earlier call's receipt: a later refusal must not leave it to be
     // read as the refused call's outcome.
-    fs::write(dir.path().join(PLAN_FILE), MARKED_PLAN).unwrap();
+    fs::write(dir.path().join(PLAN_FILE), INLINE_PREAMBLE_PLAN).unwrap();
     splice_file(dir.path(), &stamped_region(STAMP)).unwrap();
-    assert!(dir.path().join(RECEIPT_FILE).exists());
+    assert!(
+        dir.path().join(RECEIPT_FILE).exists(),
+        "fixture: the earlier write left its receipt"
+    );
 
     for plan in [
-        "no markers at all\n",
-        "start only\n<!-- guide:plan-body:start -->\n",
+        "no markers at all\n".to_string(),
+        "start only\n<!-- guide:plan-body:start -->\n".to_string(),
+        // #17505: quotations only, so no standalone pair.
+        "# Work Plan\nSee git log -L from \"<!-- guide:plan-body:start -->\" to \
+         \"<!-- guide:plan-body:end -->\".\n"
+            .to_string(),
+        // A standalone pair, out of order.
+        format!("{BODY_END}\nmid\n{BODY_START}\n"),
+        // A second standalone start line beside the quoted preamble.
+        format!("{INLINE_PREAMBLE_PLAN}<!-- guide:plan-body:start -->\n"),
     ] {
-        fs::write(dir.path().join(PLAN_FILE), plan).unwrap();
+        fs::write(dir.path().join(PLAN_FILE), &plan).unwrap();
         assert!(splice_file(dir.path(), "X").is_err(), "refused for {plan:?}");
         assert_eq!(read(dir.path(), PLAN_FILE), plan, "file untouched");
         assert!(!dir.path().join(RECEIPT_FILE).exists(), "no receipt survives {plan:?}");
@@ -371,15 +529,16 @@ fn a_splice_whose_hash_cannot_be_derived_writes_nothing_and_publishes_no_written
     fs::write(dir.path().join(PLAN_FILE), MARKED_PLAN).unwrap();
     splice_file(dir.path(), &stamped_region(STAMP)).unwrap();
 
-    // End before start. The text splice alone accepts this plan and would
-    // drop everything after the start marker; the #15220 gate cannot read
-    // such a region, so it has no hash to receipt.
-    let unordered = format!("head\n{BODY_END}\nmid\n{BODY_START}\ntail\n");
-    assert!(splice_text(&unordered, "NEW").is_ok(), "fixture: the text splice accepts it");
-    fs::write(dir.path().join(PLAN_FILE), &unordered).unwrap();
+    // CRLF marker lines in a checkout Git does not normalize: the text
+    // splice accepts them (a CRLF checkout is test 6c's parity case), but
+    // the staged blob keeps the CR and the #15220 gate cannot read such a
+    // region, so it has no hash to receipt.
+    let crlf = MARKED_PLAN.replace('\n', "\r\n");
+    assert!(splice_text(&crlf, "NEW").is_ok(), "fixture: the text splice accepts it");
+    fs::write(dir.path().join(PLAN_FILE), &crlf).unwrap();
     let err = splice_file(dir.path(), "NEW").unwrap_err().to_string();
     assert!(err.contains("cannot derive"), "{err}");
-    assert_eq!(read(dir.path(), PLAN_FILE), unordered, "file untouched");
+    assert_eq!(read(dir.path(), PLAN_FILE), crlf, "file untouched");
     assert!(!dir.path().join(RECEIPT_FILE).exists(), "the earlier receipt is gone too");
 }
 

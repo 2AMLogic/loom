@@ -55,7 +55,9 @@
 #      this suite runs for real from the pinned binary.
 #   6. The render-hash line computes the real sha256 prefix of the body, and
 #      THE VERB's derived hash for a stamped splice of that same body is the
-#      same stamp-free value (#17358).
+#      same stamp-free value (#17358). 6d (#17505): a standalone marker pair
+#      whose preamble quotes the marker strings inline splices; a second
+#      standalone marker line still refuses.
 #   7. The generated SKILL.md mirror is in sync (#14204).
 #
 # Needs a BUILT loom-daemon (lib/require-daemon-bin.sh): since #15851 the
@@ -601,6 +603,67 @@ else
 fi
 assert_eq "$("$LOOM_DAEMON_SELF_BIN" guide work-plan-receipt read --docs-worktree "$SPLICE_WT" --field receipt)" "" \
     "6c: invalid UTF-8 leaves no stale written receipt"
+
+# 6d. (#17505) A marker is a line that is exactly the marker — the boundary
+# Judge's awk reads. Marker strings quoted inside a preamble line (a
+# `git log -L` example, the reported refusal) are static content: with one
+# standalone pair the verb splices, keeps the quoted line byte-identical and
+# receipts the hash Judge recomputes; a genuine second standalone marker line
+# still refuses, with the file untouched and the earlier receipt gone.
+echo ""
+echo "Test 6d: quoted inline marker text is static content; only a standalone line is a marker (#17505)"
+SPLICE_WT="$SANDBOX/hash-inline"
+git init -q "$SPLICE_WT"
+git -C "$SPLICE_WT" config user.name test
+git -C "$SPLICE_WT" config user.email test@example.com
+git -C "$SPLICE_WT" config commit.gpgsign false
+git -C "$SPLICE_WT" config core.autocrlf false
+INLINE_PREAMBLE='# Work Plan
+See git log -L from "<!-- guide:plan-body:start -->" to "<!-- guide:plan-body:end -->".
+'
+printf '%s<!-- guide:plan-body:start -->\nOLD\n<!-- guide:plan-body:end -->\ntail\n' "$INLINE_PREAMBLE" \
+    > "$SPLICE_WT/WORK_PLAN.md"
+if VERB_HASH="$(printf '%s\n%s\n' "$STAMP_LINE" "$FIXTURE_RENDER" | \
+    "$LOOM_DAEMON_SELF_BIN" guide work-plan-splice --docs-worktree "$SPLICE_WT")"; then
+    pass "6d: one standalone pair with the marker strings quoted inline splices"
+else
+    fail "6d: one standalone pair with the marker strings quoted inline must splice"
+    VERB_HASH=""
+fi
+printf '%s<!-- guide:plan-body:start -->\n%s\n%s\n<!-- guide:plan-body:end -->\ntail\n' \
+    "$INLINE_PREAMBLE" "$STAMP_LINE" "$FIXTURE_RENDER" > "$SANDBOX/plan-inline-expected"
+if cmp -s "$SANDBOX/plan-inline-expected" "$SPLICE_WT/WORK_PLAN.md"; then
+    pass "6d: the quoted preamble, the marker lines and the tail are byte-identical; only the body changed"
+else
+    fail "6d: the spliced plan differs from the preamble + new body + tail"
+    diff "$SANDBOX/plan-inline-expected" "$SPLICE_WT/WORK_PLAN.md" | head -10
+fi
+assert_eq "$VERB_HASH" "$EXPECTED_HASH" "6d: the verb prints the stamp-free hash of the body it wrote"
+git -C "$SPLICE_WT" add -- WORK_PLAN.md
+git -C "$SPLICE_WT" commit -qm splice
+assert_eq "$(judge_head_hash "$SPLICE_WT")" "$VERB_HASH" \
+    "6d: Judge's recomputation of the committed region reproduces the receipt hash"
+assert_eq "$("$LOOM_DAEMON_SELF_BIN" guide work-plan-receipt read --docs-worktree "$SPLICE_WT" --field render_hash)" \
+    "$VERB_HASH" "6d: the receipt carries that hash"
+
+printf '%s<!-- guide:plan-body:start -->\nOLD\n<!-- guide:plan-body:start -->\n<!-- guide:plan-body:end -->\ntail\n' \
+    "$INLINE_PREAMBLE" > "$SPLICE_WT/WORK_PLAN.md"
+cp "$SPLICE_WT/WORK_PLAN.md" "$SANDBOX/plan-inline-duplicate"
+if "$LOOM_DAEMON_SELF_BIN" guide work-plan-splice --docs-worktree "$SPLICE_WT" <<<"X" 2>/dev/null; then
+    fail "6d: a second standalone start-marker line must refuse the splice"
+else
+    pass "6d: a second standalone start-marker line refuses the splice"
+fi
+if cmp -s "$SANDBOX/plan-inline-duplicate" "$SPLICE_WT/WORK_PLAN.md"; then
+    pass "6d: the refused splice left the duplicate-marker plan untouched"
+else
+    fail "6d: the refused splice changed the duplicate-marker plan"
+fi
+if [[ -e "$SPLICE_WT/.loom-work-plan-receipt" ]]; then
+    fail "6d: the refused splice left the earlier written receipt behind"
+else
+    pass "6d: the refused splice leaves no written receipt behind"
+fi
 
 # ---------------------------------------------------------------------------
 # Test 7: the generated SKILL.md mirror is in sync (#14204)
