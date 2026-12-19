@@ -95,24 +95,28 @@ pub fn shape_pool(
         0
     };
     if listing.fixes_only {
-        weighing.pool.retain(|c| {
-            if c.item.lane == Lane::RedMain
-                || !matches!(c.step, Step::Builder | Step::ChampionMerge)
-            {
-                return true;
-            }
-            *weighing.excluded.entry(Exclusion::RedMainOnly).or_default() += 1;
-            weighing
-                .excluded_items
-                .push(super::item_draw::ExcludedItem {
-                    item: c.item.clone(),
-                    exclusion: Exclusion::RedMainOnly,
-                    gate_until: None,
-                });
-            false
+        weighing.exclude_where(Exclusion::RedMainOnly, |c| {
+            c.item.lane != Lane::RedMain && matches!(c.step, Step::Builder | Step::ChampionMerge)
         });
     }
     held
+}
+
+/// Probe the installed helper once for this workspace's remaining Builders.
+/// A repair takes effect at the next draw. Spawn checks again before claiming.
+pub(super) fn exclude_incompatible_builders(
+    weighing: &mut super::item_draw::Weighing,
+    registry: &Mutex<SweepRegistry>,
+) {
+    if !weighing.pool.iter().any(|c| c.step == Step::Builder) {
+        return;
+    }
+    let config = lock(registry).config().clone();
+    if let Err(err) = config.check_builder_worktree() {
+        let held =
+            weighing.exclude_where(Exclusion::InstallIncompatible, |c| c.step == Step::Builder);
+        log::warn!("work_finder: {held} Builder step(s) excluded from the draw: {err}");
+    }
 }
 
 /// Record on `report` what workspace `idx`'s listings cost this tick
@@ -878,6 +882,7 @@ impl StepDriver {
             // items leave the pool.
             let in_flight = claims.items.len();
             let held = shape_pool(&mut weighing, &claims, listing);
+            exclude_incompatible_builders(&mut weighing, registry);
             champion_gates.insert(
                 idx,
                 (
