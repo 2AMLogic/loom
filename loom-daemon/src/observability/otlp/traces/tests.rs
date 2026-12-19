@@ -421,6 +421,155 @@ fn ratification_post_failed_span_reaches_the_wire_under_its_own_name() {
     }
 }
 
+/// #17492: the per-PR `ratification_lane.select` span is the record of
+/// which PRs a pass passed over and why, so its repo, PR, head, decision
+/// and reason must survive every allowlist between the lane and the store —
+/// the record's own bound, the OTLP encoder and the gateway collector's
+/// span `keep_keys` — while the report-only detail beside them (a file
+/// path, a read failure's text, a builder session id) never reaches the
+/// wire at all.
+#[test]
+fn ratification_select_span_attributes_survive_export_and_detail_stays_home() {
+    use crate::role_runner::ratification_lane::{
+        decision_span, Decision, Key, Outcome, Unread, KEY_DECISION, KEY_DECISION_REASON,
+    };
+    use prost::Message;
+
+    let head = "f77c3176c53b1eb2eb87e0e8fa9ff5d987bf4f13";
+    let decision = |pr: u64, outcome: Outcome, settled: bool| Decision {
+        pr,
+        head_sha: head.to_ascii_uppercase(),
+        outcome,
+        settled,
+        files: vec!["spec/decision-records/DR-0001-target-spec.md".into()],
+        why: "exit 1: HTTP 404".into(),
+    };
+    let cases = [
+        (
+            decision(
+                810,
+                Outcome::Eligible {
+                    missing: vec![Key::Ee, Key::Market],
+                    lifted: vec![],
+                },
+                false,
+            ),
+            "eligible",
+            None,
+        ),
+        (decision(811, Outcome::Clear, false), "clear", None),
+        (decision(812, Outcome::Clear, true), "clear", Some("settled")),
+        (decision(813, Outcome::Complete, true), "complete", Some("settled")),
+        (decision(814, Outcome::Complete, false), "complete", Some("marked")),
+        (
+            decision(815, Outcome::Unreadable(Unread::Content), false),
+            "unreadable",
+            Some("content"),
+        ),
+        (
+            Decision {
+                outcome: Outcome::Refused {
+                    session: "step-builder-9-1".into(),
+                },
+                ..decision(816, Outcome::Clear, false)
+            },
+            "refused",
+            Some("builder_session"),
+        ),
+        (decision(817, Outcome::Reserved, false), "reserved", None),
+        (
+            decision(
+                818,
+                Outcome::Eligible {
+                    missing: vec![Key::Ee],
+                    lifted: vec![Key::Ee],
+                },
+                false,
+            ),
+            "eligible",
+            Some("operator_request"),
+        ),
+        (
+            decision(819, Outcome::Unreadable(Unread::Requests), false),
+            "unreadable",
+            Some("request_comments"),
+        ),
+    ];
+    let records: Vec<_> = cases
+        .iter()
+        .map(|(d, _, _)| decision_span("example-org/part-repo", d, Utc::now()))
+        .collect();
+    // The daemon's own bound keeps every attribute of every case.
+    for (record, (_, token, reason)) in records.iter().zip(&cases) {
+        let bounded = record.clone().bounded();
+        assert_eq!(bounded.attributes[KEY_DECISION], *token);
+        assert_eq!(
+            bounded
+                .attributes
+                .get(KEY_DECISION_REASON)
+                .map(String::as_str),
+            *reason,
+            "{token}"
+        );
+        assert_eq!(bounded.attributes["loom.repo"], "example-org/part-repo");
+        assert_eq!(bounded.attributes["loom.head_sha"], head);
+    }
+    let request = build_traces_request(
+        &records
+            .iter()
+            .cloned()
+            .map(|record| TelemetryEnvelope::new("host", TelemetryRecord::Span(record)))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let wire = request.encode_to_vec();
+    let json =
+        serde_json::to_value(ExportTraceServiceRequest::decode(wire.as_slice()).unwrap()).unwrap();
+    let spans = json["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array()
+        .unwrap();
+    assert_eq!(spans.len(), cases.len());
+    for (pr, token, reason) in cases.iter().map(|(d, t, r)| (d.pr, *t, *r)) {
+        let pr_text = pr.to_string();
+        let span = spans
+            .iter()
+            .find(|s| {
+                s["attributes"].as_array().unwrap().iter().any(|pair| {
+                    pair["key"] == "loom.pr_number" && pair["value"]["stringValue"] == pr_text
+                })
+            })
+            .unwrap_or_else(|| panic!("no span for PR {pr}"));
+        assert_eq!(span["name"], "ratification_lane.select");
+        let attrs = span["attributes"].as_array().unwrap();
+        let get = |key: &str| {
+            attrs
+                .iter()
+                .find(|pair| pair["key"] == key)
+                .map(|pair| pair["value"]["stringValue"].as_str().unwrap().to_string())
+        };
+        assert_eq!(get("loom.repo").as_deref(), Some("example-org/part-repo"));
+        assert_eq!(get("loom.head_sha").as_deref(), Some(head));
+        assert_eq!(get(KEY_DECISION).as_deref(), Some(token));
+        assert_eq!(get(KEY_DECISION_REASON).as_deref(), reason, "{token}");
+    }
+    let gateway = include_str!("../../../../../defaults/observability/collector/config.yaml");
+    let span_allowlist = gateway
+        .split("context: span\n")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .find(|line| line.contains("keep_keys(attributes"))
+        .unwrap();
+    for key in [KEY_DECISION, KEY_DECISION_REASON] {
+        assert!(span_allowlist.contains(&format!("\"{key}\"")), "gateway drops {key}");
+    }
+    // The report-only detail beside the decision is not telemetry.
+    let wire = json.to_string();
+    for private in ["decision-records", "HTTP 404", "step-builder-9-1"] {
+        assert!(!wire.contains(private), "the wire carries {private}");
+    }
+}
+
 /// #9985: an `invoke github` span reaches the OTLP wire with its fixed name,
 /// derived IDs, every `github.*` attribute and `service.name=loom-daemon`.
 #[test]

@@ -125,6 +125,95 @@ fn a_bare_status_line_needs_a_ratification_clause() {
     ));
 }
 
+#[test]
+fn the_merge_of_this_pr_can_be_the_subject_of_the_declaration() {
+    for clause in [
+        "The merge of this PR ratifies the record with the operator's consent.",
+        "Merging the PR that carries this record ratifies it with the operator's consent.",
+        "The merge of the pull request that carries it will ratify the decision.",
+        "After both checks, merging the change ratifies this record with the operator’s consent.",
+        "This PR ratifies the decision with the consent of the operator.",
+        "On merge, this PR ratifies the record with the operator's sign-off.",
+        "On merge, this PR ratifies the record with the operator's consent.",
+        "On merge, this PR ratifies the record.",
+        "This PR ratifies the decision with the operator’s sign-off.",
+        "The merge of this pull request\nratifies the record.",
+        "This PR’s merge will ratify the record.",
+    ] {
+        let body = format!("Status: Proposed\n\n{clause}");
+        let verdict = scan(&[file(DR_PATH, "modified", Some(&body))], &Config::default());
+        assert_eq!(verdict, Verdict::Hold(vec![DR_PATH.into()]), "{body}");
+        assert_eq!(decide(&verdict, &[], HEAD, Keys::NONE), Action::Hold);
+    }
+    for clause in [
+        "The merge of a later PR ratifies the record.",
+        "The merge of this PR documents who ratified the record last year.",
+        "On merge, this PR records the operator's sign-off from last year.",
+        "The merge of a later PR ratifies the record with the operator's sign-off.",
+        "Merging the PR that carries this record documents who ratified it last year.",
+        "The merge of a later PR ratifies the record with the operator's consent.",
+        "The board ratifies the annual plan with the operator's consent.",
+    ] {
+        assert!(!declares_ratification(
+            &format!("Status: Proposed\n\n{clause}"),
+            &Config::default()
+        ));
+    }
+}
+
+#[test]
+fn ratifying_acts_belong_to_the_pr_they_name() {
+    let later = "The remaining rows are ratified when that later PR is merged";
+    let current = "on merge, this PR ratifies the record with the operator's sign-off";
+    for (wording, act) in [
+        (later.to_string(), Action::None),
+        ("The remaining rows are ratified when it is merged".to_string(), Action::None),
+        (format!("{later}, but {current}"), Action::Hold),
+        (format!("{current}, while {later}"), Action::Hold),
+        (format!("{later}. {current}"), Action::Hold),
+        (format!("{later} unless the operator approves the record earlier"), Action::Hold),
+        (format!("{later}, while this PR updates the appendix"), Action::None),
+    ] {
+        let body = format!("Status: Partially Ratified.\n\n{DR_DEFERRAL}. {wording}.");
+        for width in [40, 72, 120] {
+            let body = soft_wrapped(&body, width);
+            let verdict = scan(&[file(PARTIAL_DR, "modified", Some(&body))], &Config::default());
+            assert_eq!(decide(&verdict, &[], HEAD, Keys::NONE), act, "{body}");
+        }
+    }
+}
+
+#[test]
+fn reviewer_requirements_belong_to_the_pr_they_name() {
+    // An ATX heading can supply the paragraph's ratification context.
+    assert!(declares_ratification(
+        "Status: Proposed\n\n## Ratification\nThis PR requires both keys.",
+        &Config::default()
+    ));
+    for (policy, holds) in [
+        ("Both independent reviews are required before that later PR merges.", false),
+        ("Both keys must ratify the decision before the separate PR is merged.", false),
+        ("Both independent reviews are required before it merges.", false),
+        ("Both independent reviews are required before this PR merges.", true),
+        ("Before that later PR merges it needs both keys, but ratification happens on the operator's merge.", true),
+    ] {
+        let body = format!("Status: PARTIALLY RATIFIED.\n\n{DR_DEFERRAL}. {policy}");
+        let expected = if holds {
+            Verdict::Hold(vec![DR_PATH.into()])
+        } else {
+            Verdict::Clear
+        };
+        for width in [40, 72, 120] {
+            let body = soft_wrapped(&body, width);
+            assert_eq!(
+                scan(&[file(DR_PATH, "added", Some(&body))], &Config::default()),
+                expected,
+                "{body}"
+            );
+        }
+    }
+}
+
 const DR_PATH: &str = "spec/decision-records/DR-015-input-stage-screen.md";
 const DR_DENIAL: &str = "It is not ratified, and merging the PR that carries it does NOT ratify it or complete T1 item 5";
 const DR_DEFERRAL: &str =
@@ -362,6 +451,199 @@ fn a_bare_status_or_an_ordinary_review_request_stays_clear() {
         let verdict = scan(&[file("spec/decision-records/DR-0009.md", "added", Some(body))], &cfg);
         assert_eq!(verdict, Verdict::Clear, "{body}");
         assert_eq!(decide(&verdict, &[], HEAD, Keys::NONE), Action::None, "{body}");
+    }
+}
+
+/// #17492: an operator ruling can ratify part of a record and leave the rest
+/// proposed, so its status line reads `PARTIALLY RATIFIED`. The detector knew
+/// only `Proposed` and `Ratified`, so a record whose own head-and-merge is the
+/// ratification act scanned `Clear`, Champion cleared and the lane keyed no
+/// head of the PR while the gate waited on both keys. Minimal reconstructions
+/// of that record's wording; the files live in a private repo and are not
+/// copied.
+const PARTIAL_DR: &str = "spec/decision-records/DR-0001-target-spec.md";
+const PARTIAL_RECORD: &str = "- **Status**: PARTIALLY RATIFIED — row 1 (supply) and the global\n  conditions of the target spec are ratified; rows 2–8 stay **proposed**\n  (operator ruling on PR #7, 2026-12-16: partial ratification). Set in this\n  pull request's head before review was requested, per `CLAUDE.md`. The ratification act is the EE and market\n  review recorded on that head, the operator's ratification, and the merge\n  commit; this line states the status that merges with them.";
+const PARTIAL_SPEC: &str = "spec/target-spec.md";
+const PARTIAL_TARGET: &str = "- **Status**: PARTIALLY RATIFIED — by\n  [DR-0001](decision-records/DR-0001-target-spec.md), on the pull request\n  that carries both files (operator ruling, PR #7, 2026-12-16). **Ratified:**\n  row 1 (supply), the global conditions (§1). **Proposed, not ratified:**\n  rows 2–8 (area); their numbers are targets under review until block-level\n  evidence exists and a later decision record ratifies them.";
+
+#[test]
+fn a_partially_ratified_record_whose_merge_ratifies_is_held() {
+    let cfg = Config::default();
+    // The decision record: its own head's reviews and its merge are the act.
+    let verdict = scan(&[file(PARTIAL_DR, "modified", Some(PARTIAL_RECORD))], &cfg);
+    assert_eq!(verdict, Verdict::Hold(vec![PARTIAL_DR.to_string()]));
+    assert_eq!(decide(&verdict, &[], HEAD, Keys::NONE), Action::Hold);
+    // Negative control: without the declaring sentence the record only
+    // credits an operator ruling and holds nothing.
+    let without = PARTIAL_RECORD
+        .split(" The ratification act")
+        .next()
+        .unwrap();
+    assert_eq!(scan(&[file(PARTIAL_DR, "modified", Some(without))], &cfg), Verdict::Clear);
+    // The policy reads the same however an editor soft-wraps it.
+    for width in [100usize, 80, 72, 60, 40] {
+        let body = soft_wrapped(PARTIAL_RECORD, width);
+        let verdict = scan(&[file(PARTIAL_DR, "modified", Some(&body))], &cfg);
+        assert_eq!(verdict, Verdict::Hold(vec![PARTIAL_DR.to_string()]), "{body}");
+    }
+    // The spec's status bullet names the record and the ruling and no act of
+    // its own PR: alone it holds nothing.
+    let spec = scan(&[file(PARTIAL_SPEC, "modified", Some(PARTIAL_TARGET))], &cfg);
+    assert_eq!(spec, Verdict::Clear);
+    // The PR's whole change list, as the lane and Champion read it: the
+    // record holds it, the README's row-status line does not.
+    let readme =
+        "Status: row 1 and the verification conditions are ratified; rows 2–8 are proposed.";
+    let files = [
+        file("spec/README.md", "modified", Some(readme)),
+        file(PARTIAL_DR, "modified", Some(PARTIAL_RECORD)),
+        file(PARTIAL_SPEC, "modified", Some(PARTIAL_TARGET)),
+    ];
+    assert_eq!(scan(&files, &cfg), Verdict::Hold(vec![PARTIAL_DR.to_string()]));
+}
+
+/// A partial status is a status, not a declaration: by itself it creates no
+/// review obligation, and neither does a record that defers the rest of its
+/// ratification to another PR.
+#[test]
+fn a_partial_status_alone_or_with_a_deferral_stays_clear() {
+    let cfg = Config::default();
+    for body in [
+        "**Status**: PARTIALLY RATIFIED",
+        "**Status**: PARTIALLY RATIFIED — row 1 is ratified; rows 2–8 stay **proposed**.",
+        &format!("**Status**: PARTIALLY RATIFIED. {DR_DEFERRAL}"),
+        &format!("**Status**: PARTIALLY RATIFIED. {DR_DEFERRAL}."),
+        &format!("**Status**: PARTIALLY RATIFIED\n\n{DR_DEFERRAL}."),
+        &format!("**Status**: PARTIALLY RATIFIED\r\n  \t\r\n{DR_DEFERRAL}."),
+        "**Status**: PARTIALLY RATIFIED. Not ratified by merging this PR.",
+        "**Status**: PARTIALLY RATIFIED. Does not ratify on merge.",
+        "Status: row 1 RATIFIED; rows 2–8 PROPOSED (see Status above).",
+    ] {
+        let verdict = scan(&[file(PARTIAL_DR, "modified", Some(body))], &cfg);
+        assert_eq!(verdict, Verdict::Clear, "{body}");
+        assert_eq!(decide(&verdict, &[], HEAD, Keys::NONE), Action::None, "{body}");
+    }
+}
+
+/// #17500 review: a condition above a deferral keeps its scope across a blank
+/// line, and two metadata bullets are two clauses in either layout.
+#[test]
+fn a_conditional_heading_scopes_the_deferral_and_bullets_stay_apart() {
+    let cfg = Config::default();
+    let held = |body: &str| {
+        scan(&[file(PARTIAL_DR, "modified", Some(body))], &cfg)
+            == Verdict::Hold(vec![PARTIAL_DR.to_string()])
+    };
+    let deferral = "Ratification is a separate, operator-approved PR that flips this status line.";
+    for lead in [
+        "### If the board withholds consent",
+        "### If the board withholds consent:",
+        "If the board\nwithholds consent",
+        "If the board\r\n  withholds consent:",
+        "### If the board withholds consent.",
+        "### If Acme Inc. withholds consent:",
+        "If Acme Inc. withholds consent:",
+        "If Acme Inc.\nwithholds consent:",
+        "If Acme Incorporated withholds consent:",
+        "If version 1.2 fails review:",
+    ] {
+        let body = format!("**Status**: Proposed.\n\n{lead}\n\n{deferral}");
+        assert!(held(&body), "{body}");
+    }
+    for neutral in [
+        "## Ratification",
+        "**Owner**: Alice",
+        "If needed, contact us.\nOwner: Alice",
+        "If needed, contact us. Owner: Alice",
+        "- If the board withholds consent\n- Owner: Alice",
+    ] {
+        let body = format!("**Status**: PARTIALLY RATIFIED\n\n{neutral}\n\n{deferral}");
+        assert_eq!(
+            scan(&[file(PARTIAL_DR, "modified", Some(&body))], &cfg),
+            Verdict::Clear,
+            "{body}"
+        );
+    }
+    for sep in ["\n", "\n\n"] {
+        for marker in ["-", "*"] {
+            let body =
+                format!("{marker} **Status**: PARTIALLY RATIFIED{sep}{marker} **Operator**: Alice");
+            assert!(!held(&body), "{body:?}");
+        }
+    }
+}
+
+#[test]
+fn a_conditional_section_ends_at_a_sibling_or_parent_heading() {
+    let prefix = "Status: Proposed.\n\n### If the board withholds consent\n\n**Owner**: Alice";
+    for (next, expected) in [
+        ("", true),
+        ("#### Review process\n\n", true),
+        ("### Review process\n\n", false),
+        ("## Review process\n\n", false),
+    ] {
+        let body = format!("{prefix}\n\n{next}{DR_DEFERRAL}.");
+        assert_eq!(declares_ratification(&body, &Config::default()), expected, "{body}");
+    }
+}
+
+#[test]
+fn unordered_list_markers_preserve_the_meaning_of_a_deferral() {
+    for bullet in ["-", "+", "*"] {
+        let separate_items = format!("{bullet} Ratified\n{bullet} on merge.");
+        assert!(!declares_ratification(&separate_items, &Config::default()), "{separate_items}");
+    }
+    for status in ["Proposed", "Partially Ratified"] {
+        for bullet in ["-", "+", "*"] {
+            for (heading, expected) in [("## Decision", false), ("## If consent is withheld", true)]
+            {
+                let body = format!(
+                    "**Status**: {status}.\n\n{heading}\n\n{bullet} **Owner**: Alice\n{bullet} {DR_DEFERRAL}."
+                );
+                assert_eq!(declares_ratification(&body, &Config::default()), expected, "{body}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_hard_break_keeps_metadata_fields_separate() {
+    for separator in ["  \n", "\\\n", "  \r\n", "\n\n"] {
+        for policy in [DR_DEFERRAL, MERGE_DECLARATION] {
+            let body = format!(
+                "**Status**: PARTIALLY RATIFIED{separator}**Operator**: Alice\n\n{policy}."
+            );
+            let verdict = scan(&[file(PARTIAL_DR, "modified", Some(&body))], &Config::default());
+            assert_eq!(
+                verdict,
+                if policy == DR_DEFERRAL {
+                    Verdict::Clear
+                } else {
+                    Verdict::Hold(vec![PARTIAL_DR.into()])
+                },
+                "{body:?}"
+            );
+        }
+    }
+}
+
+/// The partial status carries the same requirements any other status does:
+/// the reviewer pair of the record's own PR, or a merge clause, holds it.
+#[test]
+fn a_partial_status_keeps_the_clause_and_key_requirements() {
+    let cfg = Config::default();
+    for body in [
+        // The reviewer pair of the record's own PR (#15430).
+        "**Status**: PARTIALLY RATIFIED\n\nRatification of rows 2–8 takes both independent reviewer keys on the PR that carries it, before merge.",
+        // A merge clause, hyphenated status.
+        "**Status**: Partially-Ratified\n\nRatification happens on the operator's merge",
+        &format!("**Status**: PARTIALLY RATIFIED\n\n{DR_DEFERRAL}.\n\n{MERGE_DECLARATION}."),
+        // A deferral does not clear an independent declaration.
+        "**Status**: PARTIALLY RATIFIED. Ratification is a separate, operator-approved PR that flips this status line. Ratification happens on the operator's merge.",
+    ] {
+        let verdict = scan(&[file(PARTIAL_DR, "modified", Some(body))], &cfg);
+        assert_eq!(verdict, Verdict::Hold(vec![PARTIAL_DR.into()]), "{body}");
+        assert_eq!(decide(&verdict, &[], HEAD, Keys::NONE), Action::Hold, "{body}");
     }
 }
 
@@ -902,4 +1184,19 @@ fn the_routing_gate_mirrors_the_release_decision_checks() {
     );
     assert_eq!(Gate::SelfAuthor.as_str(), "self-author");
     assert_eq!(Gate::SameSession.as_str(), "same-session");
+}
+
+#[test]
+fn a_conditional_lead_survives_abbreviations_and_without() {
+    let cfg = Config::default();
+    let tail = "Ratification is a separate, operator-approved PR that flips this status line.";
+    for lead in [
+        "If Dr. Smith withholds consent:",
+        "If Dr. Smith withholds consent",
+        "Without sign-off from the board:",
+    ] {
+        let body = format!("**Status**: Proposed\n\n{lead}\n\n{tail}");
+        let v = scan(&[file("docs/decision.md", "modified", Some(&body))], &cfg);
+        assert_eq!(v, Verdict::Hold(vec!["docs/decision.md".to_string()]), "{body}");
+    }
 }
