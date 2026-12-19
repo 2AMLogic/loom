@@ -1019,13 +1019,16 @@ the packaged `spawn-worker.sh` in the disposable clone with `-p PROMPT` (or
   `worktreeIsolation: "partial"`). It emits `# LOOM_RUNTIME_CONTAINMENT
   mode=replay-boundary ...`, keeps the verified bindings intact through exec,
   and re-verifies the process, workspace, forge, runtime files, adapter path,
-  and arguments immediately before `exec`.
+  and arguments immediately before `exec`. The selector preserves the
+  supervisor's executable search path and uses the reserved Codex profile
+  as its sole credential source, even if the checkout declares a pool.
 - For Builder and Judge, `spawn-codex.sh` requires a sealed replay verdict
   from the packaged `loom-daemon codex-hooks verify --allow-sealed` before
   invoking Codex. The verifier authenticates fd 3 and walks its process
   ancestry only as far as the signed worker. Recorded hook trust cannot
   substitute for the replay seal. The adapter keeps the supervisor's model
-  pin and skips login and model-catalog probes. The session invocation
+  pin and skips login and model-catalog probes. It passes the stage prompt
+  literally, including role invocations and trailing newlines. The session invocation
   passes `--dangerously-bypass-hook-trust -c features.plugins=false`.
 - Refusals identify the failed check without echoing record contents and exit
   78 before Codex. An unset `LOOM_2AM_REPLAY` selects the ordinary worker path.

@@ -201,6 +201,9 @@ cat > "$REPLAY_BUNDLE/bin/codex" <<'RECORD'
 #!/usr/bin/env bash
 printf '%s\n' "$1" >> "$REPLAY_CALLS"
 printf '%s\n' "$CODEX_HOME" "$@" > "$REPLAY_ARGV"
+# Separate the option terminator and last argument with NUL so embedded
+# and trailing newlines survive the comparison.
+printf '%s\0' "${@: -2}" > "$REPLAY_ARGV.tail"
 [[ "$1" != login ]] || printf '%s\n' "Logged in using ChatGPT"
 RECORD
 # A stale host installation comes FIRST on PATH, ahead of the pinned bundle.
@@ -217,6 +220,7 @@ REPLAY_ARGV="$TMPROOT/replay-argv"
 replay_spawn() {
     : > "$REPLAY_CALLS"
     : > "$REPLAY_ARGV"
+    : > "$REPLAY_ARGV.tail"
     rc=0
     OUT="$(cd "$WS" && env -u LOOM_CODEX_HOME -u LOOM_CODEX_PROFILE -u LOOM_CODEX_NO_EXEC \
         -u LOOM_PRIVATE_LEASE_FD -u LOOM_SPAWN_NO_EXPORT -u LOOM_RESUME_SESSION_ID \
@@ -229,7 +233,7 @@ replay_spawn() {
 no_replay_calls() { [[ ! -s "$REPLAY_CALLS" ]]; }
 one_replay_exec() { [[ "$(cat "$REPLAY_CALLS")" == "exec" ]]; }
 replay_arg() { grep -Fxq -- "$1" "$REPLAY_ARGV"; }
-literal_replay_prompt() { [[ "$(tail -n 2 "$REPLAY_ARGV")" == "$(printf '%s\n' -- "$1")" ]]; }
+literal_replay_prompt() { printf '%s\0' -- "$1" | cmp -s - "$REPLAY_ARGV.tail"; }
 
 # Exercise both adapter outcomes without a live AppArmor supervisor. The
 # success double represents only the daemon's seal response. The refusal
@@ -279,6 +283,18 @@ for role in builder judge; do
     check "$role replay with an option-shaped prompt proceeds" rc_is 0
     check "$role replay still invokes only the packaged Codex exec" one_replay_exec
     check "$role replay passes --help as a literal positional prompt" literal_replay_prompt --help
+
+    mkdir -p "$WS/.loom-project/roles/minimal"
+    printf '%s\n' 'checkout role template' > "$WS/.loom-project/roles/minimal/$role.md"
+    multiline_prompt=$'first line\nsecond line\n\n'
+    LOOM_PROMPT_PROFILE=minimal replay_spawn "$role" "$REPLAY_VERIFIER" "$multiline_prompt"
+    check "$role minimal replay accepts a multiline prompt" rc_is 0
+    check "$role minimal replay preserves trailing newlines" literal_replay_prompt "$multiline_prompt"
+
+    role_prompt="/loom:$role 17"
+    LOOM_PROMPT_PROFILE=minimal replay_spawn "$role" "$REPLAY_VERIFIER" "$role_prompt"
+    check "$role minimal replay accepts a role invocation" rc_is 0
+    check "$role minimal replay passes the role invocation literally" literal_replay_prompt "$role_prompt"
 
     mv "$REPLAY_BUNDLE/bin/codex" "$REPLAY_BUNDLE/bin/codex.disabled"
     replay_spawn "$role" "$REPLAY_VERIFIER"

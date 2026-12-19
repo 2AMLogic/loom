@@ -8,6 +8,7 @@ use tempfile::TempDir;
 
 #[path = "../../../../tests/support/replay_bundle.rs"]
 mod replay_bundle;
+mod selector;
 
 const NOW: i64 = 1_900_000_000;
 const AUTH_BYTES: &[u8] = br#"{"access_token":"synthetic-seat-17"}"#;

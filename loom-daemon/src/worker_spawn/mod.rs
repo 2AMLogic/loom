@@ -920,7 +920,7 @@ pub fn run(args: WorkerArgs) -> Result<(), LaunchError> {
         .and_then(|a| a.child(SpanName::RuntimePreflight, Default::default()))
         .or_else(|| lifecycle::inherited(&root, SpanName::RuntimePreflight, Default::default()));
     let mut resolved_runtime = None;
-    let result = run_preflight(
+    let result = prepare_worker(
         args,
         &root,
         role.as_deref(),
@@ -928,7 +928,8 @@ pub fn run(args: WorkerArgs) -> Result<(), LaunchError> {
         attempt.as_ref(),
         &mut resolved_runtime,
         replay_proof.as_ref(),
-    );
+    )
+    .and_then(PreparedWorker::launch);
     if let Some(span) = preflight {
         // A rejected preflight is one of the two shapes an operator reports
         // ("the attempt failed in 300 ms with no runtime span"): record the
@@ -1117,15 +1118,70 @@ fn resolve_prompt_modifier(
         })
 }
 
-fn run_preflight(
+/// Everything that must stay live until the worker is handed off, including
+/// the private seat's lease or the replay proof that must be checked at exec.
+struct PreparedWorker<'a> {
+    command: Command,
+    log: Box<dyn Write>,
+    proxy: Option<egress_proxy::Prepared>,
+    runtime_span: Option<crate::observability::lifecycle::Span>,
+    _private_selection: Option<crate::tokens_pool::private_workspace::dispatch::Selection>,
+    replay: Option<&'a replay::ReplayProof>,
+}
+
+impl PreparedWorker<'_> {
+    /// Native container and seat transports complete their own preflight.
+    fn transport(
+        command: Command,
+        log: Box<dyn Write>,
+        proxy: Option<egress_proxy::Prepared>,
+    ) -> Self {
+        Self {
+            command,
+            log,
+            proxy,
+            runtime_span: None,
+            _private_selection: None,
+            replay: None,
+        }
+    }
+
+    fn launch(mut self) -> Result<(), LaunchError> {
+        if let Some(proof) = self.replay {
+            proof.hold(&mut self.command)?;
+        }
+        let result = if let Some(prepared) = self.proxy {
+            // The launcher serves the credential proxy for the lifetime of the child.
+            egress_proxy::run_with_proxy(prepared, self.command, &mut self.log)
+        } else {
+            exec(self.command)
+        };
+        if let Some(span) = self.runtime_span {
+            let mut attrs =
+                crate::observability::lifecycle::attributes(&[("loom.result", "spawn_failed")]);
+            attrs.insert(
+                crate::observability::lifecycle::FAILURE_CLASS.into(),
+                "launch-failed".into(),
+            );
+            attrs.insert(
+                crate::telemetry::trace::STATUS_MESSAGE.into(),
+                "runtime run ended with spawn_failed (launch-failed)".into(),
+            );
+            span.finish_attributes(crate::telemetry::trace::SpanStatus::Error, attrs);
+        }
+        result
+    }
+}
+
+fn prepare_worker<'a>(
     args: WorkerArgs,
     root: &Path,
     invocation_role: Option<&str>,
     preflight: Option<&crate::observability::lifecycle::Span>,
     attempt: Option<&crate::observability::lifecycle::Span>,
     resolved_runtime: &mut Option<LaunchRuntime>,
-    replay_proof: Option<&replay::ReplayProof>,
-) -> Result<(), LaunchError> {
+    replay_proof: Option<&'a replay::ReplayProof>,
+) -> Result<PreparedWorker<'a>, LaunchError> {
     let mut trace_identity = crate::telemetry::trace::TraceAttributes::new();
     let config = crate::config_resolver::resolve_effective_config(root);
     let resolution = resolve_launch_runtime(root, &config)
@@ -1178,7 +1234,40 @@ fn run_preflight(
     // the launch's spans name. Hoisted for the same reason: it is resolved
     // inside the arm below and would die with it.
     let mut pool_account: Option<String> = None;
-    let mut command = if let Some(harness) = Harness::parse(&runtime) {
+    let mut codex_account = None;
+    let mut command = if let Some(proof) = replay_proof {
+        // The supervisor already bound the adapter, arguments and reserved seat.
+        // Do not apply checkout prompt modifiers or draw tier-3 credentials.
+        record_resolved_runtime(log.as_mut(), &runtime, source)?;
+        let role = nonempty_env("LOOM_ROLE").ok_or_else(|| {
+            LaunchError::config("replay admission: missing LOOM_ROLE")
+                .with_stage(LaunchStage::RoleAdmission)
+        })?;
+        if !proof.satisfies(&runtime, &role) {
+            return Err(LaunchError::config("replay admission: runtime or role changed")
+                .with_stage(LaunchStage::RoleAdmission));
+        }
+        let admitted = crate::runtime_admission::resolve_and_admit_in(
+            root,
+            &role,
+            Some(&runtime),
+            crate::runtime_admission::AdmissionContext::Replay(proof),
+        )
+        .map_err(|e| LaunchError::config(e.diagnostic()).with_stage(LaunchStage::RoleAdmission))?;
+        if let Some(execution) = &admitted.execution {
+            writeln!(
+                log,
+                "{}{}",
+                crate::runtime_admission::CONTAINMENT_LOG_MARKER,
+                execution.summary()
+            )
+            .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))?;
+        }
+        codex_account = Some(proof.account().to_owned());
+        let mut command = Command::new(scripts.join("spawn-codex.sh"));
+        command.args(&args.args);
+        command
+    } else if let Some(harness) = Harness::parse(&runtime) {
         let options =
             Options::parse(&args.args).map_err(|e| e.or_stage(LaunchStage::WorkerOptions))?;
         record_resolved_runtime(
@@ -1329,7 +1418,7 @@ fn run_preflight(
             log.flush().map_err(|e| {
                 LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite)
             })?;
-            return exec(command);
+            return Ok(PreparedWorker::transport(command, log, None));
         }
 
         // Per-sweep ephemeral containment (issue #8403). Decided here, after
@@ -1399,11 +1488,11 @@ fn run_preflight(
                 writeln!(log, "{}", prepared.dispatch_marker())
                     .and_then(|()| log.flush())
                     .map_err(|e| LaunchError::config(e.to_string()))?;
-                return egress_proxy::run_with_proxy(prepared, command, &mut log);
+                return Ok(PreparedWorker::transport(command, log, Some(prepared)));
             }
             log.flush()
                 .map_err(|e| LaunchError::config(e.to_string()))?;
-            return exec(command);
+            return Ok(PreparedWorker::transport(command, log, None));
         }
         // Inside the container, the re-exec'd copy falls through to here (the
         // sentinel made `resolve` return `None`). Materialize the per-launch
@@ -1676,23 +1765,23 @@ fn run_preflight(
                 })?;
             }
         }
-        // #14167: a legacy adapter's launch facts are the `--model`/`--effort`
-        // its documented precedence resolves — exactly what the dispatch step
-        // handed this child over and what `loom.step.model_launched` records
-        // daemon-side. Only the adapters whose precedence Loom documents
-        // (claude, codex) are read; anything else an adapter script picks for
-        // itself stays off the span.
-        if matches!(runtime.as_str(), "claude" | "codex") {
-            let (model, effort) = adapter_launch_facts(runtime.as_str(), &args.args);
-            if let Some(model) = model {
-                trace_identity.insert("loom.model".into(), model);
-            }
-            if let Some(effort) = effort {
-                trace_identity.insert("loom.effort".into(), effort);
-            }
-        }
         command
     };
+    // #14167: a legacy adapter's launch facts are the `--model`/`--effort`
+    // its documented precedence resolves — exactly what the dispatch step
+    // handed this child over and what `loom.step.model_launched` records
+    // daemon-side. Only the adapters whose precedence Loom documents
+    // (claude, codex) are read; anything else an adapter script picks for
+    // itself stays off the span.
+    if matches!(runtime.as_str(), "claude" | "codex") {
+        let (model, effort) = adapter_launch_facts(runtime.as_str(), &args.args);
+        if let Some(model) = model {
+            trace_identity.insert("loom.model".into(), model);
+        }
+        if let Some(effort) = effort {
+            trace_identity.insert("loom.effort".into(), effort);
+        }
+    }
     // #9473 red line: the gateway contract never crosses into the exec'd
     // process — not `spawn-claude.sh` / `spawn-codex.sh` (subscription seats),
     // and not a native harness either, which holds a routed key only under
@@ -1701,125 +1790,94 @@ fn run_preflight(
     if runtime != "agy" {
         command.env_remove(AGY_WORKER_DAEMON_BIN_ENV);
     }
-    let mut codex_account = None;
-    let private_selection = if runtime == "codex"
+    let private_selection = if replay_proof.is_none()
+        && runtime == "codex"
         && std::env::var_os("LOOM_PRIVATE_LEASE_FD").is_none_or(|fd| fd.is_empty())
         && nonempty_env("LOOM_CODEX_NO_EXEC").is_none()
     {
-        if let Some(proof) = replay_proof {
-            let role = nonempty_env("LOOM_ROLE").ok_or_else(|| {
-                LaunchError::config("replay admission: missing LOOM_ROLE")
-                    .with_stage(LaunchStage::RoleAdmission)
-            })?;
-            let admitted = crate::runtime_admission::resolve_and_admit_in(
+        // Legacy adapters own their argv contract, including interactive and
+        // Codex-specific options. Read selection metadata without imposing the
+        // native harness parser's mandatory prompt or restricted flag list.
+        let (explicit_model, headless) = codex_adapter_args(&args.args);
+        let env_models = [nonempty_env("LOOM_MODEL"), nonempty_env("LOOM_CODEX_MODEL")];
+        let model = explicit_model.or_else(|| env_models.iter().find_map(Option::as_deref));
+        let owner = format!("worker-{}", uuid::Uuid::new_v4());
+        let admission = nonempty_env("LOOM_ROLE")
+            .map(|role| crate::runtime_admission::resolve_and_admit(root, &role, Some("codex")));
+        let prepared = match admission {
+            // #8787: a role refused ONLY for native repository isolation may
+            // run on verified private-clone containment, through the one
+            // selection that proved it. Every other rejection still fails
+            // closed with its own diagnostic.
+            Some(Err(rejection)) if rejection.containment_eligible() => {
+                let role = rejection.role.clone();
+                let (_, selection, _) =
+                    crate::tokens_pool::private_workspace::containment::admit_new(
+                        root,
+                        &role,
+                        Some("codex"),
+                        rejection,
+                        model,
+                        crate::tokens_pool::private_workspace::JobKind::Role,
+                        None,
+                        &owner,
+                    )
+                    .map_err(|e| {
+                        LaunchError::config(e.diagnostic())
+                            .with_stage(LaunchStage::WorkspaceAdmission)
+                    })?;
+                Some(selection)
+            }
+            Some(Err(rejection)) => {
+                return Err(LaunchError::config(rejection.diagnostic())
+                    .with_stage(LaunchStage::RoleAdmission))
+            }
+            _ => crate::tokens_pool::private_workspace::dispatch::Selection::prepare_as(
                 root,
-                &role,
-                Some("codex"),
-                crate::runtime_admission::AdmissionContext::Replay(proof),
+                &runtime,
+                model,
+                crate::tokens_pool::private_workspace::JobKind::Role,
+                None,
+                &owner,
+                crate::tokens_pool::private_workspace::dispatch::ForgeNeed::of_role(
+                    &nonempty_env("LOOM_ROLE").unwrap_or_default(),
+                ),
             )
             .map_err(|e| {
-                LaunchError::config(e.diagnostic()).with_stage(LaunchStage::RoleAdmission)
+                LaunchError::config(e.to_string()).with_stage(LaunchStage::WorkspaceAdmission)
+            })?,
+        };
+        if prepared.is_none()
+            && headless
+            && crate::role_runner::runtime_preflight::adapter_uses_codex_pool(
+                root,
+                &runtime,
+                Path::new(command.get_program()),
+            )
+            && crate::fs_util::find_executable_on_path("jq").is_some()
+        {
+            // The same guarded, model-aware draw as `tokens select`. Pin its
+            // binding on the child so spawn-codex.sh cannot draw a second seat
+            // after the accepted preflight and run have been recorded.
+            let (env_model, _) = codex_env_model_split(env_models.each_ref().map(Option::as_deref));
+            let selected = crate::runtime_preference::codex_guard::select_shared(
+                root,
+                explicit_model.or(env_model.as_deref()),
+                nonempty_env("LOOM_ROLE").as_deref(),
+            )
+            .map_err(|error| {
+                LaunchError::config(format!("Codex account selection failed: {error}"))
+                    .with_stage(LaunchStage::Credential)
             })?;
-            if let Some(execution) = &admitted.execution {
-                writeln!(
-                    log,
-                    "{}{}",
-                    crate::runtime_admission::CONTAINMENT_LOG_MARKER,
-                    execution.summary()
-                )
-                .map_err(|e| {
-                    LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite)
-                })?;
-            }
-            codex_account = Some(proof.account().to_owned());
-            None
-        } else {
-            // Legacy adapters own their argv contract, including interactive and
-            // Codex-specific options. Read selection metadata without imposing the
-            // native harness parser's mandatory prompt or restricted flag list.
-            let (explicit_model, headless) = codex_adapter_args(&args.args);
-            let env_models = [nonempty_env("LOOM_MODEL"), nonempty_env("LOOM_CODEX_MODEL")];
-            let model = explicit_model.or_else(|| env_models.iter().find_map(Option::as_deref));
-            let owner = format!("worker-{}", uuid::Uuid::new_v4());
-            let admission = nonempty_env("LOOM_ROLE").map(|role| {
-                crate::runtime_admission::resolve_and_admit(root, &role, Some("codex"))
-            });
-            let prepared = match admission {
-                // #8787: a role refused ONLY for native repository isolation may
-                // run on verified private-clone containment, through the one
-                // selection that proved it. Every other rejection still fails
-                // closed with its own diagnostic.
-                Some(Err(rejection)) if rejection.containment_eligible() => {
-                    let role = rejection.role.clone();
-                    let (_, selection, _) =
-                        crate::tokens_pool::private_workspace::containment::admit_new(
-                            root,
-                            &role,
-                            Some("codex"),
-                            rejection,
-                            model,
-                            crate::tokens_pool::private_workspace::JobKind::Role,
-                            None,
-                            &owner,
-                        )
-                        .map_err(|e| {
-                            LaunchError::config(e.diagnostic())
-                                .with_stage(LaunchStage::WorkspaceAdmission)
-                        })?;
-                    Some(selection)
-                }
-                Some(Err(rejection)) => {
-                    return Err(LaunchError::config(rejection.diagnostic())
-                        .with_stage(LaunchStage::RoleAdmission))
-                }
-                _ => crate::tokens_pool::private_workspace::dispatch::Selection::prepare_as(
-                    root,
-                    &runtime,
-                    model,
-                    crate::tokens_pool::private_workspace::JobKind::Role,
-                    None,
-                    &owner,
-                    crate::tokens_pool::private_workspace::dispatch::ForgeNeed::of_role(
-                        &nonempty_env("LOOM_ROLE").unwrap_or_default(),
-                    ),
-                )
-                .map_err(|e| {
-                    LaunchError::config(e.to_string()).with_stage(LaunchStage::WorkspaceAdmission)
-                })?,
-            };
-            if prepared.is_none()
-                && headless
-                && crate::role_runner::runtime_preflight::adapter_uses_codex_pool(
-                    root,
-                    &runtime,
-                    Path::new(command.get_program()),
-                )
-                && crate::fs_util::find_executable_on_path("jq").is_some()
-            {
-                // The same guarded, model-aware draw as `tokens select`. Pin its
-                // binding on the child so spawn-codex.sh cannot draw a second seat
-                // after the accepted preflight and run have been recorded.
-                let (env_model, _) =
-                    codex_env_model_split(env_models.each_ref().map(Option::as_deref));
-                let selected = crate::runtime_preference::codex_guard::select_shared(
-                    root,
-                    explicit_model.or(env_model.as_deref()),
-                    nonempty_env("LOOM_ROLE").as_deref(),
-                )
-                .map_err(|error| {
-                    LaunchError::config(format!("Codex account selection failed: {error}"))
-                        .with_stage(LaunchStage::Credential)
-                })?;
-                let crate::tokens_pool::AccountBinding::CodexHome { directory } = &selected.binding;
-                // Match tokens select --export. A normal pool draw sets CODEX_HOME
-                // without introducing the higher-priority LOOM_CODEX_HOME pin.
-                command
-                    .env("CODEX_HOME", directory)
-                    .envs(selected.identity_env());
-                codex_account = Some(selected.id.name);
-            }
-            prepared
+            let crate::tokens_pool::AccountBinding::CodexHome { directory } = &selected.binding;
+            // Match tokens select --export. A normal pool draw sets CODEX_HOME
+            // without introducing the higher-priority LOOM_CODEX_HOME pin.
+            command
+                .env("CODEX_HOME", directory)
+                .envs(selected.identity_env());
+            codex_account = Some(selected.id.name);
         }
+        prepared
     } else {
         None
     };
@@ -1889,10 +1947,13 @@ fn run_preflight(
     // and everything else execs the next `gh` untouched. `LOOM_GH_SHIM=0`
     // opts out; see defaults/docs/gh-cached.md. The order is
     // `agent_gh::session_path`, shared with interactive sessions (#10516).
-    let current = std::env::var_os("PATH");
-    let path = crate::agent_gh::session_path(current.as_deref());
-    if let Some(path) = path {
-        command.env("PATH", path);
+    // Replay inherits the supervisor's protected PATH. The worker-owned
+    // shim directory cannot be part of that search path.
+    if replay_proof.is_none() {
+        let current = std::env::var_os("PATH");
+        if let Some(path) = crate::agent_gh::session_path(current.as_deref()) {
+            command.env("PATH", path);
+        }
     }
     // 2am#4367 P4: no gh update check, and the gateway profiles the front's
     // classified reads use — exported only while the daemon has them live.
@@ -2074,29 +2135,14 @@ fn run_preflight(
     log.flush()
         .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))?;
     rejection::Reporter::scrub(&mut command);
-    if let Some(proof) = replay_proof {
-        proof.hold(&mut command)?;
-    }
-    let result = if let Some(prepared) = native_prepared {
-        // #11300 slice 3, item 5: this launcher stays alive as the harness's
-        // parent for exactly the launch's lifetime — the one native path that
-        // does not `exec` — serving the proxy and closing the placeholder the
-        // moment the child exits.
-        egress_proxy::run_with_proxy(prepared, command, &mut log)
-    } else {
-        exec(command)
-    };
-    if let Some(span) = runtime_span {
-        let mut attrs =
-            crate::observability::lifecycle::attributes(&[("loom.result", "spawn_failed")]);
-        attrs.insert(crate::observability::lifecycle::FAILURE_CLASS.into(), "launch-failed".into());
-        attrs.insert(
-            crate::telemetry::trace::STATUS_MESSAGE.into(),
-            "runtime run ended with spawn_failed (launch-failed)".into(),
-        );
-        span.finish_attributes(crate::telemetry::trace::SpanStatus::Error, attrs);
-    }
-    result
+    Ok(PreparedWorker {
+        command,
+        log,
+        proxy: native_prepared,
+        runtime_span,
+        _private_selection: private_selection,
+        replay: replay_proof,
+    })
 }
 
 #[cfg(unix)]
