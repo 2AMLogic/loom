@@ -363,26 +363,28 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   using. The reclaim gates are the walk's own — clean, published, unlocked,
   in-volume, past grace — and nothing here calls `prepare`.
 - **Bounded.** One deadline covers maintenance-specific credential lookup,
-  version probes, execs, retries, and the final idle proof, including across
-  candidate seats in an unpinned admission. The host reserves part of the
-  window for transport and proof. A watchdog inside the container owns the
-  reclaim process tree and kills and reaps it at its earlier absolute
-  deadline, even if the Docker connection is lost. The original job can
-  then begin within the window after proving the same container idle.
-  Every uncertain exec result requires a fresh idle proof before a retry
-  or job preparation. If the engine cannot prove this, admission fails
-  closed as busy. The configured window is capped at 600 seconds. Admission
-  maintenance requires an image supporting `seat-reclaim --deadline-unix-ms`
-  and its monotonic runtime limit;
-  older images may still be reclaimed by the periodic walk's compatibility
-  path.
-- **Paced.** A seat takes at most one turn per `scratchReclaim.minIntervalSecs`
-  (default `1800`, the walk's cooldown), whichever path maintained it: a walk
-  or admission that attempted the verb records its start and outcome in
-  `seat-maintenance.json` beside `job.json`. Both paths check that record
-  under the seat lease. A walk skips a recently maintained seat as
-  `skip(recent)`, and subsequent admissions avoid another turn until the
-  interval passes. An image that cannot run the bounded verb is also paced.
+  the bounded exec and the final idle proof, including across candidate seats
+  in an unpinned admission. Credential lookup uses the configured or default
+  daemon socket without process discovery. The watchdog kills and reaps the
+  reclaim process tree. Its launch authorization expires on the inspected
+  container's boot clock. A lost result requires proof of expiry and idle
+  state before preparation, even if Docker reports that the exec has never
+  started. The host keeps that authorization in `seat-maintenance-launch.json`
+  until it settles. An unproven seat remains busy. The configured window is
+  capped at 600 seconds. Admission probes the `seat-reclaim-clock` endpoint
+  before using the bounded reclaim protocol. Older images
+  retain the periodic walk's version-probed compatibility path.
+- **Recoverable.** Admission keeps the queued job's clone out of tree and
+  whole-clone eviction. Reclaim's Git checks disable optional index locks.
+  Removing a linked worktree during admission stages its checkout and then
+  atomically detaches its registration. Preparation can finish the detach
+  after cancellation. The next reclaim collects any remaining staged files.
+- **Paced.** A walk or opted-in admission reserves the seat's next eligible
+  time in `seat-maintenance.json` under the seat lease before the verb runs.
+  `scratchReclaim.minIntervalSecs` (default `1800`) sets the interval for
+  that turn. Any workspace's periodic walk honors an existing reservation,
+  and reports `skip(recent)` while the record is current. Admission skips
+  optional maintenance when it cannot read or reserve the seat's turn.
 - **Stopped seats stay operator-triggered.** Nothing here starts a container,
   execs into one that is down, or touches its volume: the walk still skips a
   stopped seat `skip(stopped)` and a present-but-exited one `skip(not-idle)`,

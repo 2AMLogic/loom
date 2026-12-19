@@ -13,11 +13,21 @@ use crate::tokens_pool::private_workspace::CACHE;
 /// subreaper adoption reaches detached descendants without scanning/killing
 /// unrelated processes or trusting stale PID metadata.
 fn children() -> Result<Vec<i32>> {
-    let path = format!("/proc/self/task/{}/children", std::process::id());
-    std::fs::read_to_string(path)?
-        .split_whitespace()
-        .map(|pid| pid.parse().context("invalid child PID"))
-        .collect()
+    let mut children = Vec::new();
+    // A thread can own the child it spawned while the process leader adopts
+    // the orphaned descendants. This standalone worker owns both sets.
+    for task in std::fs::read_dir("/proc/self/task")? {
+        let path = task?.path().join("children");
+        let list = match std::fs::read_to_string(path) {
+            Ok(list) => list,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for pid in list.split_whitespace() {
+            children.push(pid.parse().context("invalid child PID")?);
+        }
+    }
+    Ok(children)
 }
 
 fn signal_children(signal: i32) -> Result<()> {
@@ -83,10 +93,10 @@ pub(crate) fn run_until(mut command: Command, deadline: Instant) -> Result<Optio
     let mut result = None;
     let mut expired = false;
     loop {
+        expired |= Instant::now() >= deadline || SIGNAL.load(Ordering::Relaxed) != 0;
         if reap(root, &mut result)? {
             return Ok(if expired { None } else { result });
         }
-        expired |= Instant::now() >= deadline || SIGNAL.load(Ordering::Relaxed) != 0;
         if expired || result.is_some() {
             signal_children(libc::SIGKILL)?;
         }

@@ -356,7 +356,12 @@ fn bounded_maintenance_reaps_even_detached_descendants() {
                 "sh",
             ])
             .arg(&path);
-        assert_eq!(run_until(command, Instant::now() + Duration::from_millis(700)).unwrap(), None);
+        let started = Instant::now();
+        assert_eq!(run_until(command, started + Duration::from_millis(700)).unwrap(), None);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the detached child must be killed, not awaited"
+        );
         let pid = std::fs::read_to_string(&path).unwrap();
         let pid = pid.trim();
         assert!(

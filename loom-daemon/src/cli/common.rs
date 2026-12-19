@@ -37,6 +37,14 @@ pub(crate) fn resolve_socket_path() -> Result<PathBuf> {
     ))
 }
 
+/// Resolve the explicit or default socket without scanning running processes.
+fn configured_socket_path() -> Result<PathBuf> {
+    match std::env::var("LOOM_SOCKET_PATH") {
+        Ok(path) => Ok(PathBuf::from(path)),
+        Err(_) => Ok(resolve_loom_dir()?.join("loom-daemon.sock")),
+    }
+}
+
 /// First `candidates` entry whose socket file exists, else `default`.
 fn pick_socket_path(default: PathBuf, candidates: impl IntoIterator<Item = PathBuf>) -> PathBuf {
     candidates
@@ -139,14 +147,20 @@ const PRIMARY_ROOT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 /// Drive the socket on a separate thread so the caller can use the same IPC
 /// client from either context. An unavailable root leaves other routes open.
 pub(crate) fn primary_workspace_root_from_daemon() -> Option<PathBuf> {
-    primary_workspace_root_from_daemon_with_timeout(PRIMARY_ROOT_LOOKUP_TIMEOUT)
+    primary_workspace_root_at(&resolve_socket_path().ok()?, PRIMARY_ROOT_LOOKUP_TIMEOUT)
 }
 
-pub(crate) fn primary_workspace_root_from_daemon_with_timeout(
-    timeout: Duration,
+/// Optional admission maintenance only uses a known socket. Process discovery
+/// has its own subprocess budgets, so it cannot run within this deadline.
+pub(crate) fn primary_workspace_root_from_daemon_before(
+    deadline: std::time::Instant,
 ) -> Option<PathBuf> {
-    let socket_path = resolve_socket_path().ok()?;
-    primary_workspace_root_at(&socket_path, timeout.min(PRIMARY_ROOT_LOOKUP_TIMEOUT))
+    let socket = configured_socket_path().ok()?;
+    if !socket.exists() {
+        return None;
+    }
+    let left = deadline.checked_duration_since(std::time::Instant::now())?;
+    primary_workspace_root_at(&socket, left.min(PRIMARY_ROOT_LOOKUP_TIMEOUT))
 }
 
 fn primary_workspace_root_at(socket_path: &Path, timeout: Duration) -> Option<PathBuf> {
@@ -343,6 +357,28 @@ mod tests {
         assert_eq!(primary_workspace_root_at(&socket, Duration::from_millis(150)), None);
         assert!(started.elapsed() < Duration::from_millis(550), "lookup must honour its bound");
         daemon.join().unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn optional_primary_root_lookup_does_not_run_process_discovery() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let pgrep = dir.path().join("pgrep");
+        std::fs::write(&pgrep, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&pgrep, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(dir.path().to_path_buf())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+        )
+        .unwrap();
+        let _env = crate::env_test_support::EnvGuard::clear(&["LOOM_SOCKET_PATH"])
+            .and_set("HOME", Some(dir.path().as_os_str()))
+            .and_set("PATH", Some(&path));
+        let started = std::time::Instant::now();
+        let deadline = started + Duration::from_millis(250);
+        assert_eq!(primary_workspace_root_from_daemon_before(deadline), None);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[tokio::test]

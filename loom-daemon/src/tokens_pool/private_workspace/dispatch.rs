@@ -696,9 +696,11 @@ impl Selection {
         // #17486: the seat's maintenance turn, if it is due one, runs here —
         // under this lease and idle proof, before the job begins — so the
         // verb runs between two jobs and this one is admitted right after.
+        docker::settle_previous_maintenance(&dir, &state)?;
         super::seat_reclaim::admission_maintenance(
             root,
             &config,
+            &target,
             &dir,
             &state,
             maintenance_deadline,

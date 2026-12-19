@@ -109,11 +109,7 @@ impl ExecAuth {
             &|name| std::env::var_os(name),
             &|dir| read_token_with_timeout(dir, None, left(TOKEN_READ_TIMEOUT)?),
             crate::credential_preflight::primary_workspace_root().as_deref(),
-            &|| {
-                crate::cli::common::primary_workspace_root_from_daemon_with_timeout(left(
-                    TOKEN_READ_TIMEOUT,
-                )?)
-            },
+            &|| crate::cli::common::primary_workspace_root_from_daemon_before(deadline),
             Some(deadline),
         )
     }

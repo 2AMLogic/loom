@@ -1727,7 +1727,10 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
     // #17486: the seat's maintenance turn, if it is due one, happens here —
     // after the lease and the idle proof, before the job begins — so the
     // verb runs between two jobs and this one is admitted right after.
-    super::seat_reclaim::admission_maintenance(workspace, &config, &dir, &state, &mut None)?;
+    docker::settle_previous_maintenance(&dir, &state)?;
+    super::seat_reclaim::admission_maintenance(
+        workspace, &config, &target, &dir, &state, &mut None,
+    )?;
     let id = state["Id"].as_str().context("container id unavailable")?;
     let mut job = lease::Job {
         owner: args.owner,
@@ -1889,19 +1892,12 @@ fn seat_reclaim_one(
     if state["Id"].as_str().is_none() {
         return Err(SeatSkip::Other("container id unavailable".into()));
     }
-    // Both walks and admissions read/write this record under the seat's
-    // exclusive lease. An opt-in turn in either direction paces the next.
-    let interval = super::seat_reclaim::maintenance_interval(workspace);
-    let started_at_ms = super::super::session_hold::now_unix_ms();
-    if let Some(interval) = interval {
-        if !super::seat_reclaim::turn_due(
-            super::seat_reclaim::read_maintenance(&dir).as_ref(),
-            started_at_ms,
-            interval,
-        ) {
-            return Err(SeatSkip::Recent);
-        }
-    }
+    docker::settle_previous_maintenance(&dir, &state).map_err(|_| SeatSkip::NotIdle)?;
+    let scratch = crate::scratch_reclaim::read_scratch_reclaim_config(workspace);
+    let reservation = super::seat_reclaim::reserve_turn(
+        &dir,
+        crate::scratch_reclaim::resolve_min_interval_secs(&scratch),
+    )?;
     // The credential scope of the account's primary repository, the same
     // context `recover` execs under: the verb's PR probes need a forge
     // identity, and the scope never widens past the account's own remotes.
@@ -1920,8 +1916,6 @@ fn seat_reclaim_one(
         ),
         state["Config"]["Image"].as_str(),
     );
-    if interval.is_some() {
-        super::seat_reclaim::record_walk_turn(&dir, started_at_ms, &result);
-    }
+    super::seat_reclaim::finish_turn(&dir, reservation, super::seat_reclaim::seat_outcome(&result));
     result
 }

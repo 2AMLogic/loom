@@ -205,14 +205,27 @@ pub struct SeatReclaimArgs {
     /// `autonomous.worktreeReaper.gracePeriodSecs`.
     #[arg(long)]
     pub grace_secs: i64,
-    /// Absolute deadline for the admission-time verb. Older images reject
-    /// this flag before any work starts; the host never drops it on retry.
-    #[arg(long, requires = "max_runtime_ms")]
-    pub deadline_unix_ms: Option<u64>,
-    /// Remaining monotonic budget when the host launched the exec. A VM
-    /// clock lagging the host cannot enlarge the watchdog's runtime.
-    #[arg(long, requires = "deadline_unix_ms")]
-    pub max_runtime_ms: Option<u64>,
+    /// Expiry on the container's boot clock, measured via `/proc/uptime`.
+    #[arg(long, requires = "admission_target")]
+    pub deadline_boot_ms: Option<u64>,
+    /// Relative path of the queued job's clone, kept materialized throughout
+    /// its admission. The watchdog passes it on to the actual reclaim verb.
+    #[arg(long)]
+    pub admission_target: Option<PathBuf>,
+}
+
+/// Linux `/proc/uptime` starts with seconds and two decimal places.
+pub(super) fn boot_millis(uptime: &str) -> Option<u64> {
+    let (seconds, centis) = uptime.split_whitespace().next()?.split_once('.')?;
+    if centis.len() != 2 {
+        return None;
+    }
+    let centis: u64 = centis.parse().ok()?;
+    seconds
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1000)?
+        .checked_add(centis * 10)
 }
 
 /// One item the pass removed (#14889): what the host logs per item and
@@ -350,9 +363,18 @@ pub(super) fn seat_reclaim(
     if args.account.is_empty() {
         anyhow::bail!("seat reclaim requires the account identity");
     }
+    if let Some(target) = &args.admission_target {
+        let additional = target.strip_prefix("work").ok().and_then(Path::to_str);
+        anyhow::ensure!(
+            target == Path::new("repo")
+                || additional.is_some_and(|slug| super::safe_segment(slug) && !slug.contains("..")),
+            "invalid admission target"
+        );
+    }
     let root = root.canonicalize()?;
     let mut outcome = SeatReclaimOutcome::default();
     reclaim_scratch(&root, args.max_age_secs, now, &mut outcome);
+    repository::sweep_worktree_removals(&root);
     reap_merged_worktrees(&root, args, pr_at_head, now, &mut outcome);
     evict_idle_trees(&root, args, now, &mut outcome);
     Ok(outcome)
@@ -585,7 +607,9 @@ fn reap_merged_worktrees(
             path: &recorded.path,
             repository: &recorded.repository,
         };
-        let entries = match repository::worktree_entries(clone.path) {
+        let entries = match repository::recover_worktree_removals(root, clone.path)
+            .and_then(|()| repository::worktree_entries(clone.path))
+        {
             Ok(entries) => entries,
             Err(error) => {
                 outcome.inspection_error = Some(error.to_string());
@@ -685,7 +709,13 @@ fn inspect_entry(
                 return Ok(());
             }
             let held = crate::fs_util::dir_size_bytes(&canonical).unwrap_or(0);
-            if repository::git(repo, &["worktree", "remove", &path.display().to_string()]).is_ok() {
+            let removed = if args.admission_target.is_some() {
+                repository::reclaim_worktree(root, repo, &canonical)
+            } else {
+                repository::git(repo, &["worktree", "remove", &path.display().to_string()])
+                    .map(|_| true)
+            };
+            if matches!(removed, Ok(true)) {
                 outcome.worktrees_removed += 1;
                 outcome.bytes += held;
                 outcome.removed.push(RemovedItem {
@@ -753,7 +783,9 @@ fn evict_idle_trees(
         }
     }
     for clone in volume_clones(root) {
-        if clone.is_primary {
+        if clone.is_primary
+            || clone.path.strip_prefix(root).ok() == args.admission_target.as_deref()
+        {
             continue;
         }
         let Ok(canonical) = clone.path.canonicalize() else {
@@ -1997,6 +2029,9 @@ pub struct SeatMaintenance {
     pub schema_version: u32,
     /// When the last turn that ran the verb began, in Unix milliseconds.
     pub last_turn_at_ms: u64,
+    /// The interval chosen by the workspace that reserved this turn.
+    #[serde(default)]
+    pub next_eligible_at_ms: Option<u64>,
     /// That turn's outcome token ([`MaintenanceTurn::token`]).
     pub last_outcome: String,
 }
@@ -2071,51 +2106,60 @@ impl MaintenanceTurn {
 #[must_use]
 pub fn turn_due(last: Option<&SeatMaintenance>, now_ms: u64, min_interval_secs: u64) -> bool {
     last.is_none_or(|record| {
-        now_ms.saturating_sub(record.last_turn_at_ms) >= min_interval_secs.saturating_mul(1000)
+        let eligible = record.next_eligible_at_ms.unwrap_or_else(|| {
+            record
+                .last_turn_at_ms
+                .saturating_add(min_interval_secs.saturating_mul(1000))
+        });
+        now_ms >= eligible
     })
 }
 
-/// The seat's maintenance record: `None` when there is none or it does not
-/// decode — an unreadable record is no proof of a recent turn.
-pub(super) fn read_maintenance(dir: &Path) -> Option<SeatMaintenance> {
-    serde_json::from_slice(&std::fs::read(dir.join(MAINTENANCE)).ok()?).ok()
+/// Only an absent record is eligible without a previous reservation.
+pub(super) fn read_maintenance(dir: &Path) -> anyhow::Result<Option<SeatMaintenance>> {
+    let path = dir.join(MAINTENANCE);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => anyhow::ensure!(meta.is_file(), "maintenance record is not a regular file"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let record: SeatMaintenance = serde_json::from_slice(&std::fs::read(path)?)?;
+    anyhow::ensure!(record.schema_version == 1, "unknown maintenance record schema");
+    Ok(Some(record))
 }
 
-/// Record that a turn began at `at_ms` and ended `token`. Never fails the
-/// caller: the record only paces turns, and a seat whose record cannot be
-/// written is one the next admission simply maintains again.
-fn record_maintenance(dir: &Path, at_ms: u64, token: &str) {
-    let record = SeatMaintenance {
+/// Reserve the seat's next eligible time before launching any work. Every
+/// workspace uses the same record under the seat's exclusive account lease.
+pub(super) fn reserve_turn(
+    dir: &Path,
+    min_interval_secs: u64,
+) -> Result<SeatMaintenance, SeatSkip> {
+    let record = read_maintenance(dir).map_err(|error| {
+        SeatSkip::Other(format!("could not read seat maintenance record: {error}"))
+    })?;
+    let now = crate::tokens_pool::session_hold::now_unix_ms();
+    if !turn_due(record.as_ref(), now, min_interval_secs) {
+        return Err(SeatSkip::Recent);
+    }
+    let reservation = SeatMaintenance {
         schema_version: 1,
-        last_turn_at_ms: at_ms,
-        last_outcome: token.to_owned(),
+        last_turn_at_ms: now,
+        next_eligible_at_ms: Some(now.saturating_add(min_interval_secs.saturating_mul(1000))),
+        last_outcome: "started".into(),
     };
+    super::save(&dir.join(MAINTENANCE), &reservation).map_err(|error| {
+        SeatSkip::Other(format!("could not reserve seat maintenance turn: {error}"))
+    })?;
+    Ok(reservation)
+}
+
+pub(super) fn finish_turn(dir: &Path, mut record: SeatMaintenance, token: &str) {
+    record.last_outcome = token.to_owned();
     if let Err(error) = super::save(&dir.join(MAINTENANCE), &record) {
         log::warn!(
-            "private_workspace seat_reclaim: could not record the maintenance turn ({error:#}); \
-             the next admission may take another"
+            "private_workspace seat_reclaim: could not update the reserved turn ({error:#})"
         );
     }
-}
-
-/// Shared opt-in settings. The master reclaim switch gates both paths.
-pub(super) fn maintenance_interval(workspace: &Path) -> Option<u64> {
-    let scratch = crate::scratch_reclaim::read_scratch_reclaim_config(workspace);
-    if !crate::scratch_reclaim::resolve_enabled(&scratch) {
-        return None;
-    }
-    crate::scratch_reclaim::resolve_maintenance_window_secs(&scratch)?;
-    Some(crate::scratch_reclaim::resolve_min_interval_secs(&scratch))
-}
-
-/// Record a walk's attempted turn under the same lease and interval as an
-/// admission turn. The disabled/default mode creates no maintenance record.
-pub(super) fn record_walk_turn(
-    dir: &Path,
-    at_ms: u64,
-    result: &Result<SeatReclaimOutcome, SeatSkip>,
-) {
-    record_maintenance(dir, at_ms, seat_outcome(result));
 }
 
 /// The maintenance turn a job admission owes the seat (#17486), or why there
@@ -2133,6 +2177,7 @@ pub(super) fn record_walk_turn(
 pub(super) fn maintenance_turn(
     workspace: &Path,
     config: &super::Config,
+    target: &super::Target,
     dir: &Path,
     state: &serde_json::Value,
     admission_deadline: &mut Option<Instant>,
@@ -2146,25 +2191,28 @@ pub(super) fn maintenance_turn(
     let Some(secs) = crate::scratch_reclaim::resolve_maintenance_window_secs(&scratch) else {
         return Ok(MaintenanceTurn::Off);
     };
-    let started_at_ms = crate::tokens_pool::session_hold::now_unix_ms();
     let min_interval_secs = crate::scratch_reclaim::resolve_min_interval_secs(&scratch);
-    if !turn_due(read_maintenance(dir).as_ref(), started_at_ms, min_interval_secs) {
-        log::debug!(
-            "private_workspace seat_reclaim: seat {} needs no maintenance turn; maintained within \
-             the last {min_interval_secs}s",
-            config.account,
-        );
-        return Ok(MaintenanceTurn::Recent);
-    }
     let window = Duration::from_secs(secs).min(super::docker::EXEC_TIMEOUT);
     // Start the extra-delay budget at the first due turn, before any
     // maintenance-specific lookup. An unpinned admission carries this same
     // deadline across candidate seats, never granting each a full window.
-    let deadline = *admission_deadline.get_or_insert_with(|| Instant::now() + window);
     let started = Instant::now();
+    let deadline = admission_deadline.unwrap_or(started + window);
     if started >= deadline {
         return Ok(MaintenanceTurn::Off);
     }
+    let reservation = match reserve_turn(dir, min_interval_secs) {
+        Ok(record) => record,
+        Err(SeatSkip::Recent) => return Ok(MaintenanceTurn::Recent),
+        Err(skip) => {
+            log::warn!(
+                "private_workspace seat_reclaim: skipping optional maintenance for {}: {skip}",
+                config.account
+            );
+            return Ok(MaintenanceTurn::Failed(skip));
+        }
+    };
+    admission_deadline.get_or_insert(deadline);
     let VerbWindows {
         max_age_secs,
         clone_max_age_secs,
@@ -2179,7 +2227,7 @@ pub(super) fn maintenance_turn(
         clone_remove_after_secs,
         grace_secs,
         &auth,
-        super::docker::SeatReclaimDrive::admission(state, deadline),
+        super::docker::SeatReclaimDrive::admission(state, deadline, target, dir),
     );
     let elapsed = started.elapsed();
     let image = state["Config"]["Image"].as_str();
@@ -2203,7 +2251,7 @@ pub(super) fn maintenance_turn(
             }
         }
     };
-    record_maintenance(dir, started_at_ms, turn.token());
+    finish_turn(dir, reservation, turn.token());
 
     let (bytes, scratch_removed, worktrees_removed, trees_removed, clones_removed) =
         freed(turn.ran());
@@ -2263,11 +2311,12 @@ pub(super) fn maintenance_turn(
 pub(super) fn admission_maintenance(
     workspace: &Path,
     config: &super::Config,
+    target: &super::Target,
     dir: &Path,
     state: &serde_json::Value,
     deadline: &mut Option<Instant>,
 ) -> anyhow::Result<()> {
-    maintenance_turn(workspace, config, dir, state, deadline)?;
+    maintenance_turn(workspace, config, target, dir, state, deadline)?;
     Ok(())
 }
 
@@ -2357,8 +2406,8 @@ mod tests {
             clone_max_age_secs: DEFAULT_CLONE_MAX_AGE_SECS,
             clone_remove_after_secs: DEFAULT_CLONE_REMOVE_AFTER_SECS,
             grace_secs,
-            deadline_unix_ms: None,
-            max_runtime_ms: None,
+            deadline_boot_ms: None,
+            admission_target: None,
         }
     }
 
@@ -2387,8 +2436,8 @@ mod tests {
             clone_max_age_secs,
             clone_remove_after_secs,
             grace_secs,
-            deadline_unix_ms: None,
-            max_runtime_ms: None,
+            deadline_boot_ms: None,
+            admission_target: None,
         }
     }
 
@@ -3514,6 +3563,9 @@ mod tests {
 
     fn maintenance_idle_read(args: &[&str]) -> Option<String> {
         match args.first().copied() {
+            Some("exec") if args.ends_with(&["private-workspace", "seat-reclaim-clock"]) => {
+                Some(super::super::docker::fake_boot_millis().to_string())
+            }
             Some("inspect") => Some(serde_json::json!([maintenance_state()]).to_string()),
             Some("top") => Some(
                 "PID COMMAND\n1 /usr/bin/tini -- /bin/sleep infinity\n2 /bin/sleep infinity\n"
@@ -3741,7 +3793,7 @@ mod tests {
                 "exec",
                 "--workdir",
                 ROOT,
-                config.container.as_str(),
+                maintenance_state()["Id"].as_str().unwrap(),
                 "loom-daemon",
                 "--version"
             ],
@@ -4555,6 +4607,158 @@ mod tests {
                 remote,
             )
         }
+    }
+
+    #[test]
+    fn admission_keeps_its_selected_clone_materialized_or_available_to_restore() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (target, target_record, _) = volume.additional_clone("selected");
+        let (sibling, sibling_record, _) = volume.additional_clone("other");
+        let now = Utc::now();
+        for record in [&target_record, &sibling_record] {
+            set_mtime(record, now - Duration::days(90));
+        }
+        let mut options = args(0, 0);
+        options.admission_target = Some(PathBuf::from("work/selected"));
+        let first =
+            seat_reclaim(&volume.root, &options, &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
+        assert_eq!(first.trees_removed, 1);
+        assert!(target.join("fixture").is_file());
+        assert!(repository::is_tree_evicted(&sibling));
+
+        // A prior walk could already have evicted the selected tree. Keep
+        // its object store so normal preparation can restore it locally.
+        repository::evict_working_tree(
+            &target,
+            &repository::working_tree_entries(&target).unwrap(),
+        )
+        .unwrap();
+        for record in [&target_record, &sibling_record] {
+            set_mtime(record, now - Duration::days(90));
+        }
+        let second =
+            seat_reclaim(&volume.root, &options, &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
+        assert_eq!(second.clones_removed, 1);
+        assert!(target.join(".git/objects").is_dir());
+        assert!(!sibling.exists());
+    }
+
+    #[test]
+    fn bounded_admission_reaps_only_clean_finished_linked_worktrees() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let clean = volume.worktree("clean", true);
+        let dirty = volume.worktree("dirty", true);
+        std::fs::create_dir_all(dirty.join(".cache")).unwrap();
+        std::fs::write(dirty.join(".cache/keep"), "untracked").unwrap();
+        let mut options = args(0, 0);
+        options.admission_target = Some(PathBuf::from("repo"));
+        let outcome = seat_reclaim(
+            &volume.root,
+            &options,
+            &|_, _, _, _| PrAtHead::Merged(merged_days_ago(10)),
+            Utc::now(),
+        )
+        .unwrap();
+        assert_eq!(outcome.worktrees_removed, 1, "{outcome:?}");
+        assert!(!clean.exists());
+        assert!(dirty.join(".cache/keep").is_file());
+    }
+
+    #[test]
+    fn interrupted_git_status_leaves_no_index_lock_for_real_preparation() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        use std::time::Duration as StdDuration;
+
+        const CHECKOUT: &str = "LOOM_TEST_CANCELLED_GIT_STATUS_CHECKOUT";
+        if let Some(checkout) = std::env::var_os(CHECKOUT) {
+            repository::worktree_status(Path::new(&checkout)).unwrap();
+            panic!("the fsmonitor fixture should be interrupted");
+        }
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let hook = volume._temp.path().join("fsmonitor");
+        std::fs::write(
+            &hook,
+            r#"#!/bin/sh
+printf '%s\n' "${GIT_OPTIONAL_LOCKS:-unset}" > "$0.seen"
+exec sleep 15
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+        raw_git(&volume.repo(), &["config", "core.fsmonitor", hook.to_str().unwrap()]);
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.env(CHECKOUT, volume.repo()).args([
+            "--exact",
+            "tokens_pool::private_workspace::seat_reclaim::tests::interrupted_git_status_leaves_no_index_lock_for_real_preparation",
+        ]);
+        assert!(matches!(
+            crate::proc_exec::run_bounded(child, StdDuration::from_secs(1)).unwrap(),
+            crate::proc_exec::Completion::TimedOut { .. }
+        ));
+        assert_eq!(
+            std::fs::read_to_string(hook.with_extension("seen"))
+                .unwrap()
+                .trim(),
+            "0"
+        );
+        assert!(!volume.repo().join(".git/index.lock").exists());
+        raw_git(&volume.repo(), &["config", "--unset", "core.fsmonitor"]);
+        let prepare = repository::PrepareArgs {
+            account: "fixture".into(),
+            repository: volume.remote.to_string_lossy().into_owned(),
+            base: "main".into(),
+            container_id: "test-container".into(),
+            branch: None,
+            slug: None,
+            mirror_objects: None,
+        };
+        repository::prepare(&volume.root, &prepare).unwrap();
+    }
+
+    #[test]
+    fn preparation_recovers_an_interrupted_admission_worktree_removal() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let removed = volume.worktree("reclaimed", true);
+        let preserved = volume.worktree("still-live", true);
+        std::fs::write(volume.repo().join(".git/info/exclude"), "/.loom/worktrees/\n").unwrap();
+        let git_dir = raw_git(&removed, &["rev-parse", "--absolute-git-dir"]);
+        let admin = Path::new(git_dir.trim());
+        // Crash just after the bounded worker's first atomic rename.
+        std::fs::rename(&removed, admin.join("loom-reclaimed-tree")).unwrap();
+        assert!(repository::worktree_entries(&volume.repo())
+            .unwrap()
+            .iter()
+            .any(|entry| entry.path == removed));
+        let prepare = repository::PrepareArgs {
+            account: "fixture".into(),
+            repository: volume.remote.to_string_lossy().into_owned(),
+            base: "main".into(),
+            container_id: "test-container".into(),
+            branch: Some("feature/reclaimed".into()),
+            slug: None,
+            mirror_objects: None,
+        };
+        repository::prepare(&volume.root, &prepare).unwrap();
+        assert!(!admin.exists());
+        assert!(preserved.join("still-live").is_file());
+        assert_eq!(
+            repository::current_branch(&volume.repo())
+                .unwrap()
+                .as_deref(),
+            Some("feature/reclaimed")
+        );
+        repository::sweep_worktree_removals(&volume.root);
+        assert_eq!(
+            std::fs::read_dir(volume.root.join(".loom-worktree-removals"))
+                .unwrap()
+                .count(),
+            0
+        );
     }
 
     /// Non-`.git` top-level entries currently materialized in `clone`.
@@ -5690,7 +5894,8 @@ mod tests {
         let mut out = None;
         let logs = crate::test_log_capture::capture_logs(|| {
             out = Some(capture(|| {
-                maintenance_turn(workspace, config, dir, state, &mut None).unwrap()
+                maintenance_turn(workspace, config, &config.primary(), dir, state, &mut None)
+                    .unwrap()
             }));
         });
         let (turn, spans) = out.unwrap();
@@ -5722,6 +5927,7 @@ mod tests {
         let record = |at_ms| SeatMaintenance {
             schema_version: 1,
             last_turn_at_ms: at_ms,
+            next_eligible_at_ms: None,
             last_outcome: "reclaimed".into(),
         };
         assert!(!turn_due(Some(&record(now)), now, 1800));
@@ -5732,12 +5938,14 @@ mod tests {
             "a future-dated record is fresh, so skew never adds a turn"
         );
 
-        // A record that does not decode is no proof of a recent turn.
+        let mut reserved = record(now - 5000);
+        reserved.next_eligible_at_ms = Some(now + 10_000);
+        assert!(!turn_due(Some(&reserved), now, 1));
         let temp = tempfile::tempdir().unwrap();
-        assert!(read_maintenance(temp.path()).is_none());
+        assert!(read_maintenance(temp.path()).unwrap().is_none());
         std::fs::write(temp.path().join(MAINTENANCE), "{not json").unwrap();
-        assert!(read_maintenance(temp.path()).is_none());
-        assert!(turn_due(read_maintenance(temp.path()).as_ref(), now, 1800));
+        assert!(read_maintenance(temp.path()).is_err());
+        assert!(reserve_turn(temp.path(), 1800).is_err());
     }
 
     /// AC #17486: with the setting absent, an admission is exactly what it
@@ -5758,7 +5966,15 @@ mod tests {
         }));
         let logs = crate::test_log_capture::capture_logs(|| {
             let ((), spans) = capture(|| {
-                admission_maintenance(&workspace, &config, &dir, &state, &mut None).unwrap()
+                admission_maintenance(
+                    &workspace,
+                    &config,
+                    &config.primary(),
+                    &dir,
+                    &state,
+                    &mut None,
+                )
+                .unwrap()
             });
             assert!(spans.spans.is_empty(), "{:?}", spans.spans);
         });
@@ -5786,10 +6002,13 @@ mod tests {
         let budgets = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let seen = std::rc::Rc::clone(&budgets);
         let _fake = super::super::docker::fake::install_timed(Box::new(move |args, timeout| {
+            if let Some(output) = maintenance_idle_read(args) {
+                return Ok((true, output));
+            }
             assert!(
                 args.contains(&"seat-reclaim")
                     && args.contains(&"alice")
-                    && args.contains(&"--deadline-unix-ms"),
+                    && args.contains(&"--deadline-boot-ms"),
                 "{args:?}"
             );
             seen.borrow_mut().push(timeout);
@@ -5800,7 +6019,8 @@ mod tests {
             let mut out = None;
             let logs = crate::test_log_capture::capture_logs(|| {
                 out = Some(capture(|| {
-                    maintenance_turn(&workspace, &config, dir, &state, &mut None).unwrap()
+                    maintenance_turn(&workspace, &config, &config.primary(), dir, &state, &mut None)
+                        .unwrap()
                 }));
             });
             let (turn, spans) = out.unwrap();
@@ -5824,7 +6044,9 @@ mod tests {
         assert_eq!(budgets.borrow().len(), 1);
         assert!((std::time::Duration::from_secs(42)..std::time::Duration::from_secs(45))
             .contains(&budgets.borrow()[0]));
-        let record = read_maintenance(&dir).expect("the turn is recorded");
+        let record = read_maintenance(&dir)
+            .unwrap()
+            .expect("the turn is recorded");
         assert_eq!(record.schema_version, 1);
         assert_eq!(record.last_outcome, "reclaimed");
         let own = seat_spans(&spans);
@@ -5876,6 +6098,7 @@ mod tests {
         // Once the record is older than the interval, the seat is due again.
         let aged = SeatMaintenance {
             last_turn_at_ms: record.last_turn_at_ms - 1_801_000,
+            next_eligible_at_ms: Some(record.next_eligible_at_ms.unwrap() - 1_801_000),
             ..record
         };
         super::super::save(&dir.join(MAINTENANCE), &aged).unwrap();
@@ -5884,7 +6107,7 @@ mod tests {
         assert_eq!(budgets.borrow().len(), 2);
         assert_eq!(seat_spans(&spans).len(), 1);
         assert_eq!(
-            read_maintenance(&dir).unwrap().last_outcome,
+            read_maintenance(&dir).unwrap().unwrap().last_outcome,
             "reclaimed",
             "the record is replaced, never accumulated"
         );
@@ -5902,12 +6125,16 @@ mod tests {
         let budget = std::rc::Rc::new(std::cell::RefCell::new(std::time::Duration::ZERO));
         let seen = std::rc::Rc::clone(&budget);
         let _fake = super::super::docker::fake::install_timed(Box::new(move |args, timeout| {
+            if let Some(output) = maintenance_idle_read(args) {
+                return Ok((true, output));
+            }
             assert!(args.contains(&"seat-reclaim"), "{args:?}");
             *seen.borrow_mut() = timeout;
             Ok((true, a_report_that_freed_scratch()))
         }));
         assert!(matches!(
-            maintenance_turn(&workspace, &config, &dir, &state, &mut None).unwrap(),
+            maintenance_turn(&workspace, &config, &config.primary(), &dir, &state, &mut None)
+                .unwrap(),
             MaintenanceTurn::Ran(_)
         ));
         assert!((std::time::Duration::from_secs(597)..std::time::Duration::from_secs(600))
@@ -5940,18 +6167,20 @@ mod tests {
             }
             assert!(args.contains(&"seat-reclaim"), "{args:?}");
             *seen.borrow_mut() = timeout;
-            Err(crate::tokens_pool::docker_cli::DockerTimedOut {
-                subcommand: "exec".into(),
-                secs: timeout.as_secs(),
-            }
-            .into())
+            Ok((
+                true,
+                serde_json::json!({"protocol": super::super::PROTOCOL, "abandoned": true})
+                    .to_string(),
+            ))
         }));
         let (turn, spans, logs) = a_turn(&workspace, &config, &dir, &state);
         assert_eq!(turn, MaintenanceTurn::Abandoned);
         assert_eq!(turn.token(), "abandoned");
         assert!((std::time::Duration::from_secs(27)..std::time::Duration::from_secs(30))
             .contains(&*budget.borrow()));
-        let record = read_maintenance(&dir).expect("an abandoned turn is recorded");
+        let record = read_maintenance(&dir)
+            .unwrap()
+            .expect("an abandoned turn is recorded");
         assert_eq!(record.last_outcome, "abandoned");
         assert_eq!(spans.len(), 1);
         let span = &spans[0];
@@ -5975,8 +6204,10 @@ mod tests {
             "{logs:?}"
         );
 
-        let (again, spans) =
-            capture(|| maintenance_turn(&workspace, &config, &dir, &state, &mut None).unwrap());
+        let (again, spans) = capture(|| {
+            maintenance_turn(&workspace, &config, &config.primary(), &dir, &state, &mut None)
+                .unwrap()
+        });
         assert_eq!(again, MaintenanceTurn::Recent);
         assert!(spans.spans.is_empty());
     }
@@ -5990,7 +6221,7 @@ mod tests {
     fn a_turn_the_image_refuses_is_recorded_and_not_retried_until_the_interval_passes() {
         use crate::observability::ops::capture::capture;
         let _env = no_window_env();
-        let (_temp, workspace, dir) = maintenance_fixture(Some(45));
+        let (_temp, workspace, dir) = maintenance_fixture(Some(1));
         let config = seat_config();
         let state = maintenance_state();
         let (_stale, argv) = seat_engine(
@@ -6009,7 +6240,7 @@ mod tests {
             "{turn:?}"
         );
         assert_eq!(turn.token(), "skip(image)");
-        assert_eq!(read_maintenance(&dir).unwrap().last_outcome, "skip(image)");
+        assert_eq!(read_maintenance(&dir).unwrap().unwrap().last_outcome, "skip(image)");
         assert_eq!(spans.len(), 1);
         let bounded = spans[0].clone().bounded();
         assert_eq!(bounded.attributes["loom.seat_reclaim.outcome"], "skip(image)");
@@ -6021,13 +6252,15 @@ mod tests {
                 && line.contains("update the session image")),
             "the walk's own warning and cure: {logs:?}"
         );
-        assert_eq!(argv.borrow().len(), 2, "the verb, then the probe");
+        assert_eq!(argv.borrow().len(), 1, "admission does not probe the version or retry");
 
-        let (again, spans) =
-            capture(|| maintenance_turn(&workspace, &config, &dir, &state, &mut None).unwrap());
+        let (again, spans) = capture(|| {
+            maintenance_turn(&workspace, &config, &config.primary(), &dir, &state, &mut None)
+                .unwrap()
+        });
         assert_eq!(again, MaintenanceTurn::Recent);
         assert!(spans.spans.is_empty());
-        assert_eq!(argv.borrow().len(), 2, "no exec for the second admission");
+        assert_eq!(argv.borrow().len(), 1, "no exec for the second admission");
     }
 
     /// #17486: the tokens of a turn are the walk's vocabulary plus the two
