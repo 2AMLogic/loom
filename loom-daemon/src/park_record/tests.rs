@@ -81,7 +81,7 @@ fn rendered_park_is_read_by_the_existing_rust_parser() {
     );
     let input = extract::Input {
         body,
-        comments: vec![],
+        ..extract::Input::default()
     };
     assert_eq!(extract::extract(&input, extract::DEFAULT_BOT_LOGIN), "8322 8400");
 }
@@ -109,7 +109,7 @@ fn a_comma_separated_record_would_lose_every_blocker_but_the_first() {
     // whole reason `render_park` never emits this shape.
     let input = extract::Input {
         body: hand_written.to_string(),
-        comments: vec![],
+        ..extract::Input::default()
     };
     assert_eq!(extract::extract(&input, extract::DEFAULT_BOT_LOGIN), "8322");
 }
@@ -180,7 +180,7 @@ fn prose_that_merely_mentions_a_blocker_is_not_a_record() {
     // #8925 is about: readable as a dependency, not attributable as a park.
     let input = extract::Input {
         body: body.to_string(),
-        comments: vec![],
+        ..extract::Input::default()
     };
     assert_eq!(extract::extract(&input, extract::DEFAULT_BOT_LOGIN), "8322");
 }

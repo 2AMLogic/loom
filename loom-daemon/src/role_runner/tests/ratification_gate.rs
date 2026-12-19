@@ -49,7 +49,9 @@ fn posted_as_comments(sink: &Sink) -> Vec<MarkerComment> {
             id: 100 + i as u64,
             created_at: at + chrono::TimeDelta::seconds(i as i64),
             url: format!("https://example/o/r/pull/7#issuecomment-{}", 100 + i as u64),
+            author: "loom[bot]".into(),
             body: body.clone(),
+            operator: false,
         })
         .collect()
 }
@@ -61,7 +63,9 @@ fn mc(id: u64, body: &str) -> MarkerComment {
             .unwrap()
             .with_timezone(&chrono::Utc),
         url: format!("https://example/o/r/pull/7#issuecomment-{id}"),
+        author: "loom[bot]".into(),
         body: body.into(),
+        operator: false,
     }
 }
 

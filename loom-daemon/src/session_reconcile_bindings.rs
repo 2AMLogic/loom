@@ -44,6 +44,7 @@
 //! | repository already registered with that base | nothing, no `docker` call |
 //! | idle, repository missing | registered by [`private_workspace::converge_batch`] — the path `session start --private-clone` takes while idle, one leased batch for all of the account's missing repositories |
 //! | busy | deferred to a later pass, never interrupted, no failure counted |
+//! | stale lease retained (a surviving or unverified worker), or the seat's start fails | every binding still missing fails with the seat's refusal, WARNed once per seat and pass, and retries on backoff |
 //! | unknown account, non-HTTPS URL, firewalled repository, host-mounted session, conflicting base | refused, WARNed once naming the key, retried on backoff |
 //!
 //! Removing a binding deletes nothing: an account that still has at least one
@@ -61,6 +62,7 @@ use serde_json::Value;
 use super::{backoff_secs, AccountIndex, ReconcileState};
 use crate::tokens_pool::private_workspace::{
     self, AccountAbsent, AccountBusy, BindingReadiness, ConfiguredSeatMissing, Converged,
+    SeatRefused,
 };
 use crate::tokens_pool::session_hold::OperatorHeld;
 
@@ -501,10 +503,17 @@ pub fn converge_pass(
             Err(anyhow::anyhow!("convergence returned no result for this binding"))
         });
         let mut absent_counts: HashMap<&str, usize> = HashMap::new();
+        // A refusal the seat hands to every pending binding (a retained stale
+        // lease, a failed start) is one fact about the seat: counted by text,
+        // and reported by the first binding of the batch that receives it.
+        let mut seat_refusals: HashMap<String, (usize, bool)> = HashMap::new();
         for (binding, result) in batch.iter().zip(&results) {
             if let Err(error) = result {
                 if matches!(WaitReason::from_error(error), Some(WaitReason::AccountAbsent)) {
                     *absent_counts.entry(binding.account.as_str()).or_insert(0) += 1;
+                }
+                if let Some(refused) = error.downcast_ref::<SeatRefused>() {
+                    seat_refusals.entry(refused.0.clone()).or_default().0 += 1;
                 }
             }
         }
@@ -517,12 +526,23 @@ pub fn converge_pass(
                 .get(binding.account.as_str())
                 .copied()
                 .unwrap_or(0);
+            let shared = seat_refusal(&result)
+                .and_then(|refused| seat_refusals.get_mut(&refused.0))
+                .map(|(count, reported)| {
+                    let shared = Shared {
+                        count: *count,
+                        report: !*reported,
+                    };
+                    *reported = true;
+                    shared
+                });
             outcomes[*position] = Some(settle(
                 binding,
                 result,
                 mem,
                 &mut st.account_absent_warned,
                 absent_count,
+                shared,
                 now,
                 *early,
             ));
@@ -549,12 +569,30 @@ pub fn converge_pass(
     pass
 }
 
+/// The seat-level refusal that failed this binding, when that is what failed it.
+fn seat_refusal(result: &anyhow::Result<Converged>) -> Option<&SeatRefused> {
+    result
+        .as_ref()
+        .err()
+        .and_then(|error| error.downcast_ref::<SeatRefused>())
+}
+
+/// A seat-level refusal this pass: how many pending bindings of the batch
+/// received it, and whether this binding is the one that reports it.
+#[derive(Debug, Clone, Copy)]
+struct Shared {
+    count: usize,
+    report: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn settle(
     binding: &Binding,
     result: anyhow::Result<Converged>,
     mem: &mut Memory,
     account_absent_warned: &mut HashSet<String>,
     absent_count: usize,
+    shared: Option<Shared>,
     now: u64,
     early: bool,
 ) -> Outcome {
@@ -608,6 +646,10 @@ fn settle(
                 mem.positive_consumed = false;
             }
             let retry_in = mem.retry_at.saturating_sub(now);
+            // A seat-level refusal is one fact about the seat: the first
+            // binding to receive it in a pass speaks for the batch. The rest,
+            // and every unchanged retry, stay at DEBUG.
+            let unreported = matches!(shared, Some(Shared { report: false, .. }));
             if account_absent {
                 if account_absent_warned.insert(binding.account.clone()) {
                     if absent_count > 1 {
@@ -621,8 +663,13 @@ fn settle(
                 } else {
                     log::debug!("session_reconcile: {message}");
                 }
-            } else if mem.last_error.as_deref() == Some(message.as_str()) {
+            } else if unreported || mem.last_error.as_deref() == Some(message.as_str()) {
                 log::debug!("session_reconcile: {message}");
+            } else if let Some(Shared { count, .. }) = shared.filter(|shared| shared.count > 1) {
+                log::warn!(
+                    "session_reconcile: {KEY}.{account} ({count} bindings, first {}): {error:#}; retrying in {retry_in}s",
+                    binding.repository
+                );
             } else {
                 log::warn!("session_reconcile: {message}; retrying in {retry_in}s");
             }

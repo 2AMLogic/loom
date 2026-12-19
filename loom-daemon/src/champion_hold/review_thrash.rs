@@ -282,11 +282,21 @@ struct Verdict {
     blocking: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum KeyScope<'a> {
+    Pull(&'a str),
+    Handback { head: &'a str, block: &'a str },
+}
+
 /// Every verdict marker in one trusted comment body, in position order. A
 /// key marker stands after the verdict markers of the same comment: the
 /// ratification routing quotes both. `patterns` are the two verdict-marker
 /// regexes ([`verdict_marker_regex`]), approval first.
-fn verdicts(body: &str, patterns: &[Option<regex::Regex>; 2]) -> Vec<Verdict> {
+fn verdicts(
+    body: &str,
+    patterns: &[Option<regex::Regex>; 2],
+    target: Option<KeyScope<'_>>,
+) -> Vec<Verdict> {
     let mut found: Vec<(usize, Verdict)> = Vec::new();
     let runtime = independent::attribution(body).map(|a| a.runtime);
     for (re, kind) in patterns
@@ -314,7 +324,18 @@ fn verdicts(body: &str, patterns: &[Option<regex::Regex>; 2]) -> Vec<Verdict> {
             ));
         }
     }
-    for marker in ratification_lane::scan_markers(body) {
+    let keys = match target {
+        Some(KeyScope::Handback { head, block }) => [Key::Ee, Key::Market]
+            .into_iter()
+            .filter_map(|key| ratification_lane::marker_for(body, key, head, block))
+            .collect(),
+        Some(KeyScope::Pull(block)) => ratification_lane::scan_markers(body)
+            .into_iter()
+            .filter(|marker| marker.on_pr(block))
+            .collect(),
+        None => ratification_lane::scan_markers(body),
+    };
+    for marker in keys {
         // A legacy marker records that a review happened, not what it said.
         if marker.format != MarkerFormat::RatifyKey {
             continue;
@@ -345,6 +366,14 @@ fn verdicts(body: &str, patterns: &[Option<regex::Regex>; 2]) -> Vec<Verdict> {
 /// oldest first; a reviewer's newest verdict at a head is its effective one.
 #[must_use]
 pub fn per_head<C: AsRef<str>>(trusted: &[C]) -> Vec<Head> {
+    per_head_for(trusted, None)
+}
+
+/// At a known PR and head, admit only keys the ratification lane accepts there.
+pub(super) fn per_head_for<C: AsRef<str>>(
+    trusted: &[C],
+    target: Option<KeyScope<'_>>,
+) -> Vec<Head> {
     let patterns = [
         verdict_marker_regex(VerdictKind::Approved),
         verdict_marker_regex(VerdictKind::ChangesRequested),
@@ -356,7 +385,7 @@ pub fn per_head<C: AsRef<str>>(trusted: &[C]) -> Vec<Head> {
     let mut effective: BTreeMap<(Source, usize), (bool, usize, String)> = BTreeMap::new();
     let mut heads: Vec<Head> = Vec::new();
     for (at, body) in trusted.iter().enumerate() {
-        for v in verdicts(body.as_ref(), &patterns) {
+        for v in verdicts(body.as_ref(), &patterns, target) {
             let idx = match heads
                 .iter()
                 .position(|h| same_sha(&h.findings.head, &v.sha))
@@ -448,7 +477,18 @@ pub struct Reading {
 /// streak length `threshold` ([`DEFAULT_HEADS`] when none is configured).
 #[must_use]
 pub fn read<C: AsRef<str>>(trusted: &[C], threshold: usize) -> Reading {
-    let Some(thrash) = detect(&per_head(trusted), threshold) else {
+    read_for_pr(trusted, threshold, None)
+}
+
+/// When the listing identifies the PR, its ordinary thrash park uses the
+/// same PR identity as the grant close.
+pub(crate) fn read_for_pr<C: AsRef<str>>(
+    trusted: &[C],
+    threshold: usize,
+    block: Option<&str>,
+) -> Reading {
+    let heads = per_head_for(trusted, block.map(KeyScope::Pull));
+    let Some(thrash) = detect(&heads, threshold) else {
         return Reading::default();
     };
     let record_due = !record_stands(trusted, &thrash);

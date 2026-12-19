@@ -429,6 +429,7 @@ pub struct GhInvocation {
     /// other forge read is reader-only too unless the site pinned the writer
     /// (#12584, [`GhInvocation::is_reader_only`]).
     reader_only: bool,
+    single_attempt: bool,
     /// The credential a site chose itself for a reader-only read, set aside
     /// while the read is routed to a reader (#12584,
     /// [`GhInvocation::route_site_credential`]); restored only on a host
@@ -495,6 +496,7 @@ impl GhInvocation {
             inherit_stdin: false,
             writer_only: false,
             reader_only: false,
+            single_attempt: false,
             site_credential: None,
             role: None,
             identity: crate::forge_call_stats::CallIdentity::default(),
@@ -693,6 +695,13 @@ impl GhInvocation {
     pub fn reader_only(mut self) -> Self {
         self.reader_only = true;
         self.writer_only = false;
+        self
+    }
+
+    /// Limit a budgeted read to one routed execution. A caller can retry
+    /// under its own budget, with any reader withdrawal from this attempt.
+    pub(crate) fn single_attempt(mut self) -> Self {
+        self.single_attempt = true;
         self
     }
 

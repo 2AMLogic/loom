@@ -1,0 +1,8 @@
+spawn-worker: runtime=claude
+# CLAUDE_CLI_START
+# LOOM_CLI_START runtime=claude
+[2026-12-13T07:00:00Z] [INFO] No TTY available, running claude directly (non-interactive mode)
+Permission deny rule (--disallowed-tools): Write(//~/example/**) is not matched by file permission checks — only Edit(path) rules are. Use Edit(//~/example/**) instead (Edit rules cover all file-editing tools).
+Unknown command: /loom:judge
+[2026-12-13T07:00:01Z] [INFO] Claude CLI completed successfully
+[2026-12-13T07:00:01Z] [INFO] Claude wrapper exiting with code 0

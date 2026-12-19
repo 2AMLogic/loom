@@ -1379,6 +1379,7 @@ mod tests {
                 memory_ceiling: None,
                 runtime: None,
                 pr_recovery: None,
+                hold_observation: None,
             },
         };
         let post = post_state(StepRole::Builder, &labels(&["loom:building"]), false);

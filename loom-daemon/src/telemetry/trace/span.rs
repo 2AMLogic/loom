@@ -208,6 +208,19 @@ pub enum SpanName {
     /// count there.
     #[serde(rename = "review_thrash.head")]
     ReviewThrashHead,
+    /// An operator's one-cycle Doctor grant first seen by this daemon at the
+    /// PR's head (Issue #17447): an instant span, its own root, naming the
+    /// repo, PR, the granted head, the grant comment and the cap it lifts.
+    #[serde(rename = "doctor_grant.issued")]
+    DoctorGrantIssued,
+    /// A cycle grant spent by the step spawn that dispatched its Doctor pass
+    /// (Issue #17447): an instant span, its own root, as `doctor_grant.issued`.
+    #[serde(rename = "doctor_grant.consumed")]
+    DoctorGrantConsumed,
+    /// A cycle grant first seen unconsumed at another head than the PR's
+    /// (Issue #17447): an instant span, its own root, as `doctor_grant.issued`.
+    #[serde(rename = "doctor_grant.expired")]
+    DoctorGrantExpired,
 }
 
 impl SpanName {
@@ -258,6 +271,9 @@ impl SpanName {
             Self::ReviewLanePark => "review_lane.park",
             Self::ReviewThrashPark => "review_thrash.park",
             Self::ReviewThrashHead => "review_thrash.head",
+            Self::DoctorGrantIssued => "doctor_grant.issued",
+            Self::DoctorGrantConsumed => "doctor_grant.consumed",
+            Self::DoctorGrantExpired => "doctor_grant.expired",
         }
     }
 }
@@ -382,6 +398,7 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                     // runtime/model/role from the `loom.sweep` close.
                     | "loom.step.outcome.class"
                     | "loom.step.outcome.effective_class"
+                    | "loom.step.missing_outcome.reason"
                     | "loom.step.outcome.reason"
                     // #14234: whether the forge post-state agreed with it.
                     | "loom.step.outcome.agrees"
@@ -408,6 +425,8 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                 // #16859: which key and outcome on a `ratification_lane.key`
                 // span; its repo, PR and head ride the generic keys above.
                 // #15329: the same keys on `ratification_lane.post_failed`.
+                // #17499: and the rubric check's class and two blob SHAs on
+                // the key span of a dispatched key.
                 || crate::role_runner::ratification_lane::KEY_SPAN_KEYS.contains(&key.as_str())
                 || super::journal::forge_output::KEYS.contains(&key.as_str())
                 || super::provenance::KEYS.contains(&key.as_str()))
