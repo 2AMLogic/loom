@@ -6030,3 +6030,114 @@ fn a_replaced_workspace_is_reclassified_under_the_lease_before_registering() {
     assert_eq!(registered(&env), BATCH_REPOS);
     assert_eq!(recorded(&env).repositories[0].base, "develop");
 }
+
+/// #17485: a seat the walk could not reach names the step that failed it.
+/// Two causes that both read `error` on the completion line — a container
+/// that fails containment validation, and one whose inspect state carries no
+/// id though everything else about it is sound — reach the host as two
+/// classes, and only the class reaches the seat's span: the reason beside it
+/// is the container's own settings and stays in the host log.
+#[test]
+#[serial]
+fn a_seat_the_walk_could_not_reach_names_the_step_that_failed_it() {
+    use super::seat_reclaim::{SeatFailure, SeatReclaimReport, SeatSkip};
+    use crate::observability::ops::reaper;
+    use crate::telemetry::trace::{SpanStatus, STATUS_MESSAGE};
+
+    // Invalid containment: the running seat's labels name another account.
+    let containment = {
+        let env = setup();
+        env.seed_volume();
+        env.seed_container(CONTAINER_ID, true);
+        env.with(|engine| {
+            engine.containers.get_mut(&env.config.container).unwrap()["Config"]["Labels"]
+                ["loom.account"] = json!("mallory");
+        });
+        let mut seats = lifecycle::seat_reclaim(env.workspace.path(), 3600, 604_800, 2_592_000, 60);
+        assert_eq!(seats.len(), 1, "alice's seat alone");
+        assert_eq!(seats[0].account, "alice");
+        assert_eq!(seats[0].image.as_deref(), Some(IMAGE), "the image was read before the failure");
+        assert!(matches!(
+            seats[0].result,
+            Err(SeatSkip::Other {
+                class: SeatFailure::Containment,
+                ..
+            })
+        ));
+        assert!(
+            seats[0]
+                .result
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("identity differs"),
+            "{:?}",
+            seats[0].result
+        );
+        seats.remove(0)
+    };
+
+    // Missing container identity: running, idle, valid in every other
+    // respect — and its inspect state carries no `Id`.
+    let identity = {
+        let env = setup();
+        env.seed_volume();
+        env.seed_container(CONTAINER_ID, true);
+        env.with(|engine| {
+            engine
+                .containers
+                .get_mut(&env.config.container)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove("Id");
+        });
+        let mut seats = lifecycle::seat_reclaim(env.workspace.path(), 3600, 604_800, 2_592_000, 60);
+        assert_eq!(seats.len(), 1);
+        assert!(matches!(
+            seats[0].result,
+            Err(SeatSkip::Other {
+                class: SeatFailure::ContainerIdentity,
+                ..
+            })
+        ));
+        seats.remove(0)
+    };
+
+    // Both in one walk that reached no seat: every span keeps the alert
+    // shape, and each says which step failed — and nothing more.
+    let report = SeatReclaimReport {
+        skipped: None,
+        seats: vec![containment.clone(), identity.clone()],
+    };
+    let ((), captured) = crate::observability::ops::capture::capture(|| {
+        reaper::publish_seat_reclaim(
+            report
+                .seats
+                .iter()
+                .map(|seat| seat.span_attempt(report.walk_unreachable())),
+        );
+    });
+    assert_eq!(captured.spans.len(), 2);
+    let message = "seat reclaim reached no seat: 2 of 2 seat(s) skipped, at least one for a \
+                   reason an operator must act on";
+    for (span, error) in [
+        (&captured.spans[0], "containment"),
+        (&captured.spans[1], "container-identity"),
+    ] {
+        assert_eq!(span.name.as_str(), "loom.seat_reclaim");
+        assert_eq!(span.status, SpanStatus::Error, "the walk-level alert stands");
+        assert_eq!(span.attributes[STATUS_MESSAGE], message);
+        assert_eq!(span.attributes["loom.seat_reclaim.outcome"], "error");
+        assert_eq!(span.attributes["loom.seat_reclaim.error"], error);
+        assert_eq!(span.clone().bounded().attributes["loom.seat_reclaim.error"], error);
+        for private in ["identity differs", "container id unavailable"] {
+            assert!(
+                span.attributes
+                    .values()
+                    .all(|value| !value.contains(private)),
+                "{private} must stay in the host log: {span:?}"
+            );
+        }
+    }
+}

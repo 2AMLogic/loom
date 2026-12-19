@@ -532,6 +532,9 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.reaper.backed_up",
     "loom.reaper.backup_refs",
     "loom.reaper.preserved.backup_failed",
+    // #17485: a pass whose inspection stopped before it evaluated every
+    // candidate says so, so an absence from every count is readable.
+    "loom.reaper.inspection_incomplete",
     // #14889: `reaper.removal` spans — one per item a seat pass removed:
     // kind, volume-relative path, the base name that keeps an over-long
     // path correlatable with the local log, and the worktree's branch/tip
@@ -548,7 +551,9 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     // session image the container runs (the in-container verb's version
     // proxy; absent when the walk never inspected the container), the bytes
     // and the scratch / worktree / tree / clone counts it freed, and the
-    // attempt's wall time in milliseconds.
+    // attempt's wall time in milliseconds. An `error` outcome carries the
+    // step that failed the seat as a fixed token (#17485), never the
+    // free-text reason.
     "loom.seat_reclaim.seat",
     "loom.seat_reclaim.host",
     "loom.seat_reclaim.outcome",
@@ -559,6 +564,7 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.seat_reclaim.trees_removed",
     "loom.seat_reclaim.clones_removed",
     "loom.seat_reclaim.duration_ms",
+    "loom.seat_reclaim.error",
 ];
 
 /// Longest label value kept, in bytes.
