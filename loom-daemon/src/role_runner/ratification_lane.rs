@@ -2843,7 +2843,7 @@ impl<'a> GhPrSource<'a> {
 
     fn raw(&self, path: &str, git_ref: &str) -> Result<String, String> {
         let endpoint = format!("repos/{}/contents/{path}?ref={git_ref}", self.nwo);
-        super::ratification_dispatch::read_raw(self.root, &endpoint)
+        super::ratification_dispatch::read_raw(self.root, self.read_class, &endpoint)
     }
 }
 

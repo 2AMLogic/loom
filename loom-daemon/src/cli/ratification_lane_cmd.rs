@@ -142,7 +142,15 @@ pub(crate) fn handle(action: Action) -> Result<()> {
 }
 
 fn workspace_root(root: Option<PathBuf>) -> Result<PathBuf> {
-    root.map_or_else(|| Ok(std::env::current_dir()?), Ok)
+    // Without --root: the enclosing Git workspace, so a subdirectory reads the
+    // same configuration the daemon does (#17500).
+    root.map_or_else(
+        || {
+            let cwd = std::env::current_dir()?;
+            Ok(crate::session_scratch::repo_root_for(&cwd).unwrap_or(cwd))
+        },
+        Ok,
+    )
 }
 
 fn resolve_repo(repo: Option<&str>, root: &Path) -> Result<String> {
@@ -370,7 +378,22 @@ fn report_text(
                     })
                 })
             });
-            out.push_str(&lane_row(decision.as_ref(), &capped_keys(ledger, view)));
+            // The file list is not pinned to the reviewed head: a push between
+            // the record read and the list would attribute another head's
+            // selection to this one. Re-read the head and say so instead.
+            let moved = decision.is_some()
+                && source
+                    .live_head(view.pr)
+                    .is_ok_and(|live| live != record.head_sha);
+            if moved {
+                out.push_str(&format!(
+                    "LANE: unknown — the PR head moved from {} while the lane's selection was \
+                     read; run the report again.",
+                    record.head_sha
+                ));
+            } else {
+                out.push_str(&lane_row(decision.as_ref(), &capped_keys(ledger, view)));
+            }
         } else {
             out.push_str("LANE: not eligible — the lane selects only open PRs. The forge did not report this PR as open.");
         }
@@ -439,8 +462,9 @@ fn lane_row(decision: Option<&Decision>, capped: &[Key]) -> String {
                 ));
             }
             row.push_str(
-                " That is the head's eligibility: a backoff and the settled verdicts are the \
-                 lane daemon's own memory and cannot be read from here.",
+                " That is the head's eligibility: a backoff, the settled verdicts and the \
+                 builder-session independence check are the lane daemon's own memory \
+                 and cannot be read from here.",
             );
             row
         }
@@ -1137,6 +1161,9 @@ mod tests {
     }
 
     impl PrSource for Forge {
+        fn live_head(&self, _pr: u64) -> Result<String, String> {
+            Ok(HEAD.to_string())
+        }
         fn open_prs(&self) -> Vec<OpenPr> {
             panic!("status reads the named PR")
         }

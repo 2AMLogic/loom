@@ -429,6 +429,29 @@ fn a_partial_status_alone_or_with_a_deferral_stays_clear() {
     }
 }
 
+/// #17500 review: a condition above a deferral keeps its scope across a blank
+/// line, and two metadata bullets are two clauses in either layout.
+#[test]
+fn a_conditional_heading_scopes_the_deferral_and_bullets_stay_apart() {
+    let cfg = Config::default();
+    let held = |body: &str| {
+        scan(&[file(PARTIAL_DR, "modified", Some(body))], &cfg)
+            == Verdict::Hold(vec![PARTIAL_DR.to_string()])
+    };
+    let deferral = "Ratification is a separate, operator-approved PR that flips this status line.";
+    assert!(held(&format!(
+        "**Status**: Proposed.\n\n### If the board withholds consent\n\n{deferral}"
+    )));
+    assert!(!held(&format!("**Status**: Proposed.\n\n## Ratification\n\n{deferral}")));
+    for sep in ["\n", "\n\n"] {
+        for marker in ["-", "*"] {
+            let body =
+                format!("{marker} **Status**: PARTIALLY RATIFIED{sep}{marker} **Operator**: Alice");
+            assert!(!held(&body), "{body:?}");
+        }
+    }
+}
+
 /// The partial status carries the same requirements any other status does:
 /// the reviewer pair of the record's own PR, or a merge clause, holds it.
 #[test]

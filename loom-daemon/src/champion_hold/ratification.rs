@@ -296,10 +296,27 @@ const OWN_PR: &str = concat!(
 /// operator comment, a false pass ratifies a spec.
 #[must_use]
 pub fn declares_ratification(content: &str, cfg: &Config) -> bool {
+    // Emphasis marks go; a `*`/`+` bullet marker stays, so list items remain
+    // separate blocks (#17492).
     let text: String = content
-        .chars()
-        .filter(|c| !matches!(c, '*' | '_' | '`'))
-        .collect();
+        .split('\n')
+        .map(|line| {
+            let trimmed = line.trim_start();
+            let bullet = trimmed.starts_with("* ") || trimmed.starts_with("+ ");
+            let kept: String = trimmed
+                .chars()
+                .enumerate()
+                .filter(|(i, c)| (bullet && *i == 0) || !matches!(c, '*' | '_' | '`'))
+                .map(|(_, c)| c)
+                .collect();
+            if bullet {
+                kept
+            } else {
+                format!("{}{kept}", &line[..line.len() - trimmed.len()])
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     let phrases = DEFAULT_PHRASES
         .iter()
         .copied()
@@ -315,18 +332,69 @@ pub fn declares_ratification(content: &str, cfg: &Config) -> bool {
     let pair = compile(KEY_REVIEWS);
     let own_pr = compile(OWN_PR);
     let clause = compile(CLAUSE);
-    PARAGRAPH_BREAK.split(&text).any(|paragraph| {
+    let mut lead = String::new();
+    for paragraph in PARAGRAPH_BREAK.split(&text) {
         // #15430: the reviewer pair required on this record's own PR.
-        (ratif.is_match(paragraph) && pair.is_match(paragraph) && own_pr.is_match(paragraph))
-            || has_merge_clause(paragraph, &clause, &status)
-    })
+        if (ratif.is_match(paragraph) && pair.is_match(paragraph) && own_pr.is_match(paragraph))
+            || has_merge_clause(paragraph, &lead, &clause, &status)
+        {
+            return true;
+        }
+        lead = paragraph_lead(paragraph);
+    }
+    false
+}
+
+/// What the next paragraph's first passage inherits from this one: the text
+/// after its last sentence end. A heading carries its condition ("If the
+/// board withholds consent") into the deferral beneath it; any other heading
+/// does not.
+fn paragraph_lead(paragraph: &str) -> String {
+    let last = paragraph.lines().next_back().unwrap_or("").trim();
+    if last.starts_with('#') {
+        static CONDITION: LazyLock<Regex> = LazyLock::new(|| {
+            compile(r"\b(if|unless|when|until|should|provided|once|except|only|whether)\b")
+        });
+        let heading = last.trim_start_matches('#').trim();
+        return if CONDITION.is_match(heading) {
+            heading.to_string()
+        } else {
+            String::new()
+        };
+    }
+    match last.rfind('.') {
+        Some(i) => last[i + 1..].trim().to_string(),
+        None => last.to_string(),
+    }
+}
+
+/// A passage's soft wraps opened, but never across a blank line, a heading
+/// or a list-item boundary: two metadata bullets are two clauses.
+fn clause_matches(clause: &Regex, passage: &str) -> bool {
+    let mut blocks: Vec<Vec<&str>> = vec![Vec::new()];
+    for line in passage.lines().map(str::trim) {
+        let item = line.starts_with("- ")
+            || line.starts_with("* ")
+            || line.starts_with("+ ")
+            || line.starts_with('#')
+            || line.split_once(['.', ')']).is_some_and(|(n, rest)| {
+                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && rest.starts_with(' ')
+            });
+        if line.is_empty() || item {
+            blocks.push(Vec::new());
+        }
+        if !line.is_empty() {
+            blocks.last_mut().expect("non-empty").push(line);
+        }
+    }
+    blocks.iter().any(|b| clause.is_match(&b.join(" ")))
 }
 
 /// Read the sentences of one paragraph. A soft wrap renders as a space.
 /// An explicit deferral must cover its whole passage within this paragraph.
-fn has_merge_clause(text: &str, clause: &Regex, status: &Regex) -> bool {
+fn has_merge_clause(text: &str, lead: &str, clause: &Regex, status: &Regex) -> bool {
     let holds = |previous: &str, passage: &str| {
-        if !clause.is_match(&passage.lines().map(str::trim).collect::<Vec<_>>().join(" ")) {
+        if !clause_matches(clause, passage) {
             return false;
         }
         if !EXPLICIT_DEFERRAL.is_match(passage.trim()) {
@@ -342,7 +410,7 @@ fn has_merge_clause(text: &str, clause: &Regex, status: &Regex) -> bool {
                 .any(|m| m.end() == previous.len())
             && !EXPLICIT_DEFERRAL.is_match(previous)
     };
-    let mut previous = "";
+    let mut previous = lead;
     let mut start = 0;
     for (dot, _) in text.match_indices('.') {
         let before = &text[start..dot];
