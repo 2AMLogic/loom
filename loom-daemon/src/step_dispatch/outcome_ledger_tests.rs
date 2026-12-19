@@ -868,6 +868,7 @@ fn a_lifted_pr_drops_its_ladder_mirror_and_nothing_else() {
         step: StepRole::ChampionMerge,
         rung: 4,
         next: now + mins(240),
+        observation: None,
         head: Some("aaaaaaa".into()),
     };
     l.mirror_ladder(7943, &rung, now);
@@ -921,6 +922,7 @@ fn a_shorter_captain_hold_survives_a_mirror_lift_and_restart() {
         step,
         rung: 4,
         next: now + mins(240),
+        observation: None,
         head: Some("aaaaaaa".into()),
     };
     let heads = HashMap::from([(7, "bbbbbbb".into())]);

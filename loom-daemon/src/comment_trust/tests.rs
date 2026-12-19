@@ -274,6 +274,9 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         // review, PullMarkers::from_trusted passes TrustedComments::records().
         ("verdict_gate/independent.rs", "parses already-filtered records"),
         ("verdict_gate/independent/tests.rs", "test fixture"),
+        // #17488: synthetic second-review comment rows served by fake gh;
+        // the production reader (Gh::proof_comments) filters through TrustPolicy.
+        ("cli/pr_lease/second_review_tests.rs", "test fixture"),
         ("work_finder/step_item_tests.rs", "test fixture"),
         // #12900: `unreleased_hold_head` takes the PR's trusted bodies only; its
         // sole caller (`PullMarkers::from_trusted`) passes `TrustedComments::bodies()`.
@@ -284,6 +287,8 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         ("champion_hold/review_thrash.rs", "parses already-filtered bodies"),
         ("champion_hold/review_thrash/tests.rs", "test fixture"),
         ("step_dispatch/review_thrash_tests.rs", "test fixture"),
+        ("champion_hold/doctor_grant/tests.rs", "test fixture"),
+        ("step_dispatch/doctor_grant_tests.rs", "test fixture"),
         // #13517: `--release-hold` eligibility. `evaluate` takes comment bodies on
         // stdin from `merge-pr.sh`'s `_trusted_pr_comments` (trust-filtered; Gitea
         // reads as absent, so it refuses). It fetches nothing itself.

@@ -3,6 +3,7 @@
 //! responsible for deadlines/process-group teardown. Models are profiles, not adapters.
 pub mod cargo_debuginfo;
 mod claim_owned;
+pub(crate) mod claude_ephemeral;
 pub mod containment;
 // `pub(crate)` rather than private since #8436: `runtime_preference::
 // availability` mirrors `credential::resolve`'s ladder to decide whether a
@@ -499,6 +500,27 @@ fn pinned_claude_account(command: &Command) -> Option<String> {
         .and_then(|value| value.into_string().ok())
 }
 
+/// Resolve the account whose home the command check needs, using the
+/// launcher's draw. Only its name crosses the admission boundary.
+pub(crate) fn step_claude_account(
+    root: &Path,
+    admitted: &crate::runtime_admission::ResolvedRuntime,
+    model: Option<&str>,
+) -> Result<Option<String>, LaunchError> {
+    let mut command = Command::new(&admitted.adapter);
+    command
+        .env("LOOM_ROLE", &admitted.role)
+        .env_remove(crate::roll_pause::resume::RESUME_ACCOUNT_ENV);
+    let args = model.map_or_else(Vec::new, |m| vec!["--model".into(), m.into()]);
+    draw_claude_seat(root, &mut command, &args, &mut std::io::sink(), true)?;
+    let account = pinned_claude_account(&command);
+    if let Some(name) = &account {
+        crate::tokens_pool::account_registry::validate_name(name)
+            .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::Credential))?;
+    }
+    Ok(account)
+}
+
 /// The ambient Anthropic credential names `spawn-claude.sh` scrubs before it
 /// draws a seat (#10413): Claude Code reads an API-key variable ahead of the
 /// OAuth token the pool supplies, so one inherited from the spawning shell
@@ -553,6 +575,7 @@ fn draw_claude_seat(
     command: &mut Command,
     args: &[std::ffi::OsString],
     log: &mut dyn Write,
+    probe: bool,
 ) -> Result<Option<bool>, LaunchError> {
     // Everything below is read the way the adapter reads it: off the
     // environment the child will run in, not this process's own.
@@ -616,6 +639,7 @@ fn draw_claude_seat(
             role: role.as_deref(),
             pin_account: pin_account.as_deref(),
             auto_unpin: true,
+            probe,
         },
     )
     .map_err(|error| refused(error.0))?;
@@ -1053,6 +1077,18 @@ fn record_resolved_runtime(
 ) -> Result<(), LaunchError> {
     writeln!(log, "spawn-worker: runtime={runtime} (from {source})\n# LOOM_RUNTIME_RESOLVED runtime={runtime}")
         .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))
+}
+
+/// The prompt the adapter receives: `prompt` with the registered prompt
+/// modifier applied, exactly as the launch rewrites its `-p` value. Admission
+/// sizes this, not the bare role prompt. An unresolvable modifier leaves the
+/// prompt as is; the launch itself refuses that case.
+pub(crate) fn modified_adapter_prompt(root: &Path, runtime: &str, prompt: &str) -> String {
+    let config = crate::config_resolver::resolve_effective_config(root);
+    match resolve_prompt_modifier(&config, runtime) {
+        Ok(Some(transform)) => transform.apply(prompt),
+        _ => prompt.to_owned(),
+    }
 }
 
 /// The single-step caller's prompt modifier as a transform for `runtime`
@@ -1766,7 +1802,7 @@ fn run_preflight(
     // credential so `spawn-claude.sh` cannot draw a second one — the mirror
     // of the Codex draw above. A launch that cannot draw refuses here.
     let claude_cache_affinity_hit = if runtime == "claude" {
-        draw_claude_seat(root, &mut command, &args.args, log.as_mut())?
+        draw_claude_seat(root, &mut command, &args.args, log.as_mut(), false)?
     } else {
         None
     };
@@ -2486,7 +2522,7 @@ mod claude_draw_tests {
         args: &[std::ffi::OsString],
         log: &mut Vec<u8>,
     ) -> Result<Option<bool>, super::LaunchError> {
-        draw_claude_seat(root, command, args, log)
+        draw_claude_seat(root, command, args, log, false)
     }
 
     fn value(command: &Command, key: &str) -> Option<String> {

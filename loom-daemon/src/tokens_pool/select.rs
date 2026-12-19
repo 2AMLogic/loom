@@ -1219,6 +1219,16 @@ pub fn select_token_for_model_and_role(
     model: Option<&str>,
     role: Option<&str>,
 ) -> Result<SelectedToken, EmptyTokenPoolError> {
+    select_for_model_and_role(workspace, rng, model, role, true)
+}
+
+fn select_for_model_and_role(
+    workspace: &Path,
+    rng: Option<&mut Rng>,
+    model: Option<&str>,
+    role: Option<&str>,
+    record: bool,
+) -> Result<SelectedToken, EmptyTokenPoolError> {
     let model_class = match model.map(str::trim).filter(|m| !m.is_empty()) {
         Some(raw) => match super::bad_tokens::model_class_of(raw) {
             Some(class) => Some(class),
@@ -1232,7 +1242,7 @@ pub fn select_token_for_model_and_role(
         },
         None => None,
     };
-    select_token_for_class_and_role(workspace, rng, model_class.as_deref(), role)
+    select_for_class_and_role(workspace, rng, model_class.as_deref(), role, record)
 }
 
 /// The combined entry point both narrowings flow through: `model_class`
@@ -1251,6 +1261,16 @@ pub fn select_token_for_class_and_role(
     model_class: Option<&str>,
     role: Option<&str>,
 ) -> Result<SelectedToken, EmptyTokenPoolError> {
+    select_for_class_and_role(workspace, rng, model_class, role, true)
+}
+
+fn select_for_class_and_role(
+    workspace: &Path,
+    rng: Option<&mut Rng>,
+    model_class: Option<&str>,
+    role: Option<&str>,
+    record: bool,
+) -> Result<SelectedToken, EmptyTokenPoolError> {
     let tokens_dir = resolve_tokens_dir(workspace);
     let affinity = Affinity::resolve(workspace, &tokens_dir, role);
     let mut selected = select_inner(workspace, &tokens_dir, rng, model_class, &affinity)?;
@@ -1259,7 +1279,9 @@ pub fn select_token_for_class_and_role(
     }
     // Record only after a token is actually in hand, so a failed selection
     // never rewrites the key and steals the next spawn's cache hit.
-    affinity.record(&tokens_dir, &selected.name);
+    if record {
+        affinity.record(&tokens_dir, &selected.name);
+    }
     Ok(selected)
 }
 
@@ -1280,6 +1302,10 @@ pub struct LaunchSeatRequest<'a> {
     /// `--auto-unpin`: clear a pinned allowlist first when every pinned
     /// account has hit the failure-count threshold.
     pub auto_unpin: bool,
+    /// A draw made only to learn which seat would run (the command check).
+    /// It leaves the affinity key alone; the launch that really runs on the
+    /// seat commits it, through the `pin_account` path below.
+    pub probe: bool,
 }
 
 /// Select the Claude seat a launch will run on, exactly as `tokens select`
@@ -1326,9 +1352,23 @@ pub fn select_launch_seat(
             let class = request
                 .model
                 .and_then(|m| super::bad_tokens::model_class_of(m.trim()));
-            select_pinned_token(workspace, pin, class.as_deref())
+            let mut selected = select_pinned_token(workspace, pin, class.as_deref())?;
+            // The launch that really runs on the pinned seat owns the
+            // affinity key: measure the hit against it and commit it.
+            let tokens_dir = resolve_tokens_dir(workspace);
+            let affinity = Affinity::resolve(workspace, &tokens_dir, request.role);
+            if affinity.is_enabled() && selected.cache_affinity_hit.is_none() {
+                selected.cache_affinity_hit =
+                    Some(affinity.preferred() == Some(selected.name.as_str()));
+            }
+            if !request.probe {
+                affinity.record(&tokens_dir, &selected.name);
+            }
+            Ok(selected)
         }
-        None => select_token_for_model_and_role(workspace, None, request.model, request.role),
+        None => {
+            select_for_model_and_role(workspace, None, request.model, request.role, !request.probe)
+        }
     }
 }
 

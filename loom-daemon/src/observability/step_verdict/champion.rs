@@ -1,5 +1,5 @@
 //! Champion's projections (#12027): its merge-gate decisions
-//! (`champion_merge_v3`), its promotion verdicts (`champion_promotion_v1`)
+//! (`champion_merge_v4`), its promotion verdicts (`champion_promotion_v1`)
 //! and its PR triage (`champion_triage_v1`, #12499), each a closed, versioned
 //! reason set. A new
 //! reason is a new version, never a silent addition.
@@ -14,7 +14,7 @@ use super::{projection, sanitize_detail, Event, Evidence, Projection, Projector,
 use crate::step_dispatch::outcome_ledger::champion_status;
 
 /// The merge gate's reason set.
-pub const MERGE_REASON_SET: &str = "champion_merge_v3";
+pub const MERGE_REASON_SET: &str = "champion_merge_v4";
 
 /// The promotion verdict's reason set.
 pub const PROMOTION_REASON_SET: &str = "champion_promotion_v1";
@@ -33,7 +33,8 @@ pub const TRIAGE_REASONS: [&str; 3] = ["review_requested", "blocked", "operator"
 /// `unspecified` for a stop that named none. v3 (#16588) adds
 /// `broker_unavailable`: the step's execution context could not resolve or
 /// probe the status broker the target requires — a session-placement miss.
-pub const MERGE_REASONS: [&str; 23] = [
+/// v4 adds `sequenced_hold` for a sequencing guard that identified its predecessor.
+pub const MERGE_REASONS: [&str; 24] = [
     "merged",
     "ci_failing",
     "conflict",
@@ -55,6 +56,7 @@ pub const MERGE_REASONS: [&str; 23] = [
     "pin_missing",
     "guard_refused",
     "broker_unavailable",
+    "sequenced_hold",
     "unspecified",
     "skipped",
 ];
@@ -62,7 +64,7 @@ pub const MERGE_REASONS: [&str; 23] = [
 /// The `reason=` tokens a `requeued` or `skipped` step may name, besides
 /// `merge_rc<N>`: the gate it stopped at. `ci_pending` is one of them only
 /// when the step says so, never by default.
-pub const STOP_REASONS: [&str; 8] = [
+pub const STOP_REASONS: [&str; 9] = [
     "facts_unread",
     "janitor_rc3",
     "verdict_rc11",
@@ -71,6 +73,7 @@ pub const STOP_REASONS: [&str; 8] = [
     "pin_missing",
     "guard_refused",
     "broker_unavailable",
+    "sequenced_hold",
 ];
 
 /// Every reason of [`PROMOTION_REASON_SET`].

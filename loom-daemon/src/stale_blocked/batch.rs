@@ -75,7 +75,7 @@ pub const CLOSING_FIRST: usize = 100;
 
 /// Comment pages are read until one is short; the cap bounds a runaway.
 const COMMENT_PAGE: usize = 100;
-const COMMENT_MAX_PAGES: u32 = 50;
+pub(super) const COMMENT_MAX_PAGES: u32 = 50;
 
 /// Deadline for one GraphQL batch.
 const GRAPHQL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -458,7 +458,7 @@ fn read_text(
     if named_pr_resweep && p.declared.is_empty() && !super::is_reason_only_conflict_park(&p.body) {
         return (p, None);
     }
-    let comments = if p.row.comments == 0 {
+    let comments = if p.row.comments == Some(0) {
         Vec::new()
     } else {
         if let Err(stop) = guard.core_stop(&forge.meter()) {
@@ -495,7 +495,11 @@ fn read_text(
             .collect::<Vec<_>>();
         p.champion_hold = crate::champion_hold::standing_hold(&trusted);
     }
-    let input = extract::Input { body, comments };
+    let input = extract::Input {
+        body,
+        comments,
+        labels: p.row.labels.clone(),
+    };
     // A qualified park-record blocker is read in its own repo via `declared`,
     // never as a local `#N` (#10443). An issue's `## Dependencies` checklist
     // lines are judged by the checklist rule alone, never also as prose: a
@@ -508,6 +512,7 @@ fn read_text(
     let masked = extract::Input {
         body: crate::park_record::mask_qualified(&prose_body),
         comments: input.comments.clone(),
+        labels: input.labels.clone(),
     };
     p.prose = if named_pr_resweep {
         p.declared

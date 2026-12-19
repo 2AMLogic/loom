@@ -971,19 +971,46 @@ fn branch_protection_backs_off_at_the_cap_and_alerts_at_once() {
     assert!(host.resync_worktrees().is_empty());
 
     // Inside the backoff nothing is tried: no fetch, no claim, no new alert.
+    // Nor is the failure repeated: at the 60s cadence every pass still
+    // reports the reason, but the disposition is DEBUG (#17451).
     let calls = fx.forge.calls.borrow().len();
-    host.now.set(t0() + ChronoDuration::hours(5));
-    let waiting = host.pass();
-    assert_eq!(only(&waiting).state, WState::W1);
-    assert!(reason(only(&waiting)).starts_with("backoff until "));
-    assert!(waiting.alerts.is_empty());
+    let first = reason(report).to_string();
+    for minutes in [1i64, 2, 3, 60, 299] {
+        host.now.set(t0() + ChronoDuration::minutes(minutes));
+        let mut waiting = None;
+        let logs = crate::test_log_capture::capture_logs(|| waiting = Some(host.pass()));
+        let waiting = waiting.unwrap();
+        assert_eq!(only(&waiting).state, WState::W1, "{logs:?}");
+        assert_eq!(reason(only(&waiting)), first, "{logs:?}");
+        assert!(waiting.alerts.is_empty());
+        assert!(
+            logs.iter()
+                .all(|(l, _)| matches!(l, log::Level::Debug | log::Level::Info)),
+            "{logs:?}"
+        );
+        let lines: Vec<_> = logs
+            .iter()
+            .filter(|(_, m)| m.contains("not resynced this pass"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{logs:?}");
+        assert_eq!(lines[0].0, log::Level::Debug, "{logs:?}");
+    }
     assert_eq!(fx.forge.calls.borrow().len(), calls);
 
-    // After the backoff the rule still refuses. That is logged, and the repo
-    // backs off again, but a person is told once per repo, not every 6h.
+    // After the backoff the rule still refuses. That is a fresh failure, so
+    // it is logged again, and the repo backs off again, but a person is told
+    // once per repo, not every 6h.
     host.now.set(until + ChronoDuration::seconds(1));
-    let again = host.pass();
+    let mut again = None;
+    let logs = crate::test_log_capture::capture_logs(|| again = Some(host.pass()));
+    let again = again.unwrap();
     assert!(reason(only(&again)).contains("GH006"), "{again:?}");
+    assert!(
+        logs.iter()
+            .any(|(l, m)| matches!(l, log::Level::Warn | log::Level::Error)
+                && m.contains("branch rule")),
+        "{logs:?}"
+    );
     assert!(again.alerts.is_empty(), "no second alert for the same repo");
     assert_eq!(host.memory.borrow().backoff[&host.root].failures, 2);
 

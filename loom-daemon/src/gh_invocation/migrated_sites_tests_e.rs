@@ -355,6 +355,47 @@ fn a_two_page_comment_read_is_two_counted_rows_with_the_switch_on() {
 }
 
 #[test]
+#[serial_test::serial(loom_config_env)]
+fn a_two_page_formal_review_listing_counts_both_cursor_requests() {
+    use crate::comment_trust::{parse_listing, records::fetch_review_listing};
+    use crate::env_test_support::EnvGuard;
+    use serde_json::json;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let page = |id, next: Option<&str>| {
+        json!({
+            "data": {"repository": {"pullRequest": {"reviews": {
+                "pageInfo": {"hasNextPage": next.is_some(), "endCursor": next},
+                "nodes": [{"id": id, "last_edited_at": null}]
+            }}}}
+        })
+    };
+    let gh = stub(
+        tmp.path(),
+        "gh-reviews",
+        &format!(
+            "case \"$*\" in\n*endCursor=second*) echo '{}' ;;\n*) echo '{}' ;;\nesac",
+            page("9007199254740993", None),
+            page("1", Some("second"))
+        ),
+    );
+    let _env =
+        EnvGuard::set("LOOM_GH_BIN", &gh).and_set("LOOM_FORGE_TYPE", Some("github".as_ref()));
+    let rows = rows_after(Some("1"), || {
+        let bytes = fetch_review_listing("o/r", 9, tmp.path()).unwrap();
+        let reviews = parse_listing(&bytes).unwrap();
+        assert_eq!(
+            reviews,
+            [
+                json!({"id": 1, "last_edited_at": null}),
+                json!({"id": 9007199254740993u64, "last_edited_at": null})
+            ]
+        );
+    });
+    assert_eq!(crate::gh_invocation::test_support::calls(&rows, "trust.review_listing"), 2);
+}
+
+#[test]
 #[serial_test::serial]
 fn the_same_read_is_one_paginate_call_by_default() {
     let (bodies, calls, argv) = two_page_comment_read(None);

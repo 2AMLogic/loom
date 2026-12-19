@@ -237,6 +237,9 @@ unknowns = [
 ]
 [[operation.callers]]
 kind = "rust"
+path = "loom-daemon/src/cli/ratification_lane_cmd.rs"
+[[operation.callers]]
+kind = "rust"
 path = "loom-daemon/src/forge_cmd.rs"
 [[operation.callers]]
 kind = "script"
@@ -424,7 +427,7 @@ profile = "required-coordination"
 disposition = "required"
 class = "read"
 inputs = ["owner", "repo", "number"]
-outputs = ["id", "state", "author", "submitted_at", "body"]
+outputs = ["id", "state", "author", "submitted_at", "body", "last_edited_at"]
 required_fields = ["id", "state", "author", "submitted_at"]
 actor = "daemon"
 permissions = ["pull_requests:read"]
@@ -437,7 +440,7 @@ test_id = "forge-probe::pull-requests::review-list-formal"
 test_status = "declared"
 owner = "role-scripts"
 risk = "normal"
-github = { commands = [], routes = [
+github = { commands = ["gh api graphql (pullRequest.reviews, including lastEditedAt)"], routes = [
   "GET repos/{owner}/{repo}/pulls/{number}/reviews",
 ] }
 platform_support = "documented"

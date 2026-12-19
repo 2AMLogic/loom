@@ -1,12 +1,10 @@
 //! Mirror telemetry (2AMLogic/2am#4367 P5), as delta counters drained on the
 //! collector's rate-limit tick next to `loom.forge.calls`:
 //!
-//! - `loom.forge.mirror.reads{caller, repo, outcome}`: one per discovery
-//!   listing that consulted the mirror (`outcome` = `hit`, `stale`,
-//!   `unknown`, `error`, `skipped`; every non-`hit` fell back to today's
-//!   path), and one per change-stream request (`caller = wake`, `repo = -`,
-//!   `outcome` = `hit` | `error`). With `loom.forge.calls{caller}` for the
-//!   same callers this shows how much discovery still reaches GitHub.
+//! - `loom.forge.mirror.reads{caller, repo, outcome}`: one per change-stream
+//!   request (`caller = wake`, `repo = -`; `outcome` = `hit` | `error`). The
+//!   worklist read is not counted here: the tick span carries
+//!   `loom.discovery.worklist.*`.
 //! - `loom.forge.mirror.changes{repo, kind}`: changes the change stream
 //!   delivered.
 //! - `loom.forge.mirror.wake_latency{repo}`: summed seconds from a change at
@@ -51,7 +49,7 @@ fn series_key(len: usize, repo: &str) -> String {
     }
 }
 
-/// Count one mirror read.
+/// Count one change-stream request.
 pub fn record_read(caller: &'static str, repo: &str, outcome: Outcome) {
     if !super::spans_exported() {
         return;
@@ -116,9 +114,9 @@ mod tests {
     fn reads_and_changes_drain_once_as_labelled_points() {
         let (points, _) = crate::observability::ops::capture::capture(|| {
             let _ = drain_points();
-            record_read("work_finder", "o/a", Outcome::Hit);
-            record_read("work_finder", "o/a", Outcome::Hit);
-            record_read("step_engine", "o/a", Outcome::Stale);
+            record_read("wake", "-", Outcome::Hit);
+            record_read("wake", "-", Outcome::Hit);
+            record_read("wake", "-", Outcome::Error);
             record_change("o/a", "label", 2.5);
             record_change("o/a", "label", 1.5);
             record_change("o/a", "weird", 0.0);
@@ -139,11 +137,14 @@ mod tests {
         };
         use crate::telemetry::ops::MetricValue::{Double, Int};
         assert_eq!(
-            find(MetricName::ForgeMirrorReads, &[("caller", "work_finder"), ("outcome", "hit")]),
+            find(
+                MetricName::ForgeMirrorReads,
+                &[("caller", "wake"), ("repo", "-"), ("outcome", "hit")]
+            ),
             Some(Int(2))
         );
         assert_eq!(
-            find(MetricName::ForgeMirrorReads, &[("caller", "step_engine"), ("outcome", "stale")]),
+            find(MetricName::ForgeMirrorReads, &[("caller", "wake"), ("outcome", "error")]),
             Some(Int(1))
         );
         assert_eq!(

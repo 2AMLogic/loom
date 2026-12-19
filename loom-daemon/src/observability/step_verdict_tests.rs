@@ -1385,6 +1385,7 @@ fn a_stop_projects_the_gate_it_names_and_is_never_ledger_failed() {
         ("requeued", "pin_missing", "pin_missing"),
         ("requeued", "guard_refused", "guard_refused"),
         ("requeued", "merge_rc7", "merge_rc7"),
+        ("requeued", "sequenced_hold", "sequenced_hold"),
         ("requeued", "merge_rc123", "unspecified"),
         ("requeued", "bogus", "unspecified"),
     ] {
@@ -1403,13 +1404,13 @@ fn a_stop_projects_the_gate_it_names_and_is_never_ledger_failed() {
 
 /// #16588: a Champion merge step whose session could not reach the status
 /// broker its target requires names the typed token, and every projection
-/// keeps it: `pass.verdict` (reason set v3) reads `noop broker_unavailable`
+/// keeps it: `pass.verdict` reads `noop broker_unavailable`
 /// instead of coercing the stop to `unspecified`, the ledger's record-only
 /// view carries the token rather than the bare outcome word, and a released
 /// lease naming it backs a missing step line.
 #[test]
 fn a_broker_unavailable_stop_keeps_its_typed_reason() {
-    assert_eq!(champion::MERGE_REASON_SET, "champion_merge_v3");
+    assert_eq!(champion::MERGE_REASON_SET, "champion_merge_v4");
     assert!(champion::STOP_REASONS.contains(&"broker_unavailable"));
     assert_eq!(champion::stop_reason(Some("broker_unavailable")), "broker_unavailable");
     for outcome in ["requeued", "skipped"] {
@@ -1424,7 +1425,7 @@ fn a_broker_unavailable_stop_keeps_its_typed_reason() {
         let r = one(&Source::Step(s), Some(&journal(vec![])), &mut RefusalStore::default(), t(5));
         assert_eq!(class_reason(&r), ("noop", "broker_unavailable"), "{outcome}");
         assert_eq!(r.detail.as_deref(), Some("broker_unavailable"), "{outcome}");
-        assert_eq!(r.step.reason_set.as_deref(), Some("champion_merge_v3"));
+        assert_eq!(r.step.reason_set.as_deref(), Some("champion_merge_v4"));
         assert_eq!(r.step.ledger_reason.as_deref(), Some("broker_unavailable"), "{outcome}");
         assert_ne!(r.step.ledger_class.as_deref(), Some("failed"), "{outcome}");
     }

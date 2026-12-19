@@ -160,6 +160,7 @@ impl SweepRegistry {
                 step,
                 now,
                 run.outcome.evaluated_head.as_deref(),
+                run.attempt.as_ref().and_then(|a| a.hold_observation),
             ) {
                 Ok(r) => {
                     // #16798: a PR's rung names the head it was written at.
@@ -236,17 +237,23 @@ impl SweepRegistry {
     /// (#12704): arm the same window here, so the next ticks' draw drops the
     /// pair (`Exclusion::CoolingDown`) instead of asking the captain again.
     /// Host-local, not broadcast: the captain already answers every host.
-    pub fn arm_captain_hold(&mut self, item: u32, step: StepRole, hold_secs: u32) {
+    pub fn arm_captain_hold(
+        &mut self,
+        item: u32,
+        step: StepRole,
+        hold_secs: u32,
+        inputs: Option<&crate::fleet_dispatch::table::Inputs>,
+    ) {
         let now = Utc::now();
         let secs = i64::from(hold_secs);
         if secs == 0 {
             return;
         }
-        self.step_ledger.arm(
+        self.step_ledger.arm_captain(
             item,
             step,
             now + chrono::Duration::seconds(secs),
-            CooldownCause::CaptainHold,
+            inputs.and_then(|i| i.fingerprint.claim_revision(&i.kind)),
             now,
         );
         self.persist_step_ledger();
@@ -299,7 +306,7 @@ impl SweepRegistry {
 
     /// Mirror the ledger's durable part to disk (#12251), skipped when it is
     /// unchanged. Best-effort: a failed write leaves the last good file.
-    fn persist_step_ledger(&mut self) {
+    pub(super) fn persist_step_ledger(&mut self) {
         let Ok(json) = serde_json::to_string(&self.step_ledger.persisted(Utc::now())) else {
             return;
         };
@@ -366,6 +373,14 @@ impl SweepRegistry {
         heads: &HashMap<u32, String>,
     ) -> StepCooldowns {
         self.step_ledger.snapshot_at_heads(now, heads)
+    }
+
+    pub(crate) fn draw_cooldowns(
+        &self,
+        now: DateTime<Utc>,
+        gathered: &crate::step_dispatch::gather::Gathered,
+    ) -> StepCooldowns {
+        gathered.cooldowns(&self.step_ledger, now)
     }
 
     /// The ledger's counters.

@@ -581,6 +581,10 @@ impl<'a> Preparer<'a> {
         self.held = None;
     }
 
+    pub(crate) fn model_for_runtime(&self, runtime: &str, drawn: Option<&str>) -> Option<String> {
+        (self.model_for)(runtime, drawn)
+    }
+
     /// Whether a candidate could not reserve a seat on this host during the draw.
     pub(crate) fn seat_unavailable(&self) -> bool {
         self.seat_unavailable

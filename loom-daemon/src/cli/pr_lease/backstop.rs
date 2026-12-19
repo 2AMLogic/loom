@@ -17,9 +17,10 @@ use crate::forge_call_stats::ops;
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget};
 use crate::judge_backstop::{self as backstop, CiRead, CiState};
 use crate::step_role::StepRole;
+use crate::verdict_gate::independent::{second_review_debt, Reviewer, SecondReviewDebt};
 use chrono::{DateTime, Utc};
 
-use super::{parse_role_lease_rows, Ctx, Gh, Role, RoleLeaseRow};
+use super::{Ctx, Gh, Role, RoleLeaseRow};
 
 /// `claim` or `check`: a Judge held by the backstop. Like 4 and 5, the prompt's
 /// `[[ $? =~ ^[02]$ ]]` reads it as "stand down; next PR".
@@ -52,6 +53,136 @@ impl Gh {
             .filter_map(|l| l.as_str().map(str::to_string))
             .collect();
         Some((open, head, labels))
+    }
+
+    /// The complete thread's expected comment count. Like verdict proof,
+    /// fall back to the issue object when the pull count is unavailable.
+    fn pr_comments(&self, pr: u64) -> Option<usize> {
+        let read_count = |resource, op| {
+            let out = self
+                .inv("pr_lease.pr_comments", AccessIntent::Read, op)
+                .args([
+                    "api",
+                    &format!("repos/{{owner}}/{{repo}}/{resource}/{pr}"),
+                    "--jq",
+                    ".comments",
+                ])
+                .run();
+            let count = String::from_utf8_lossy(&out.ok_output()?.stdout);
+            count.trim().parse().ok()
+        };
+        read_count("pulls", ops::PR_VIEW_STATE)
+            .or_else(|| read_count("issues", ops::ISSUE_VIEW_STATE))
+    }
+
+    /// `pr`'s comment thread for the two-runtime proof (#17488): how many
+    /// rows the whole listing holds and its trusted rows in the REST shape
+    /// `verdict_gate::independent` reads (`id`, `body`, author). `None` when
+    /// unreadable, or when a row repeats or names no id (overlapping pages).
+    fn proof_comments(
+        &self,
+        pr: u64,
+        policy: &TrustPolicy,
+    ) -> Option<(usize, Vec<serde_json::Value>)> {
+        let jq = format!(r#".[] | {{id: .id, body: .body, {AUTHOR_JQ}}}"#);
+        let slug = self.read_slug();
+        let target = slug
+            .as_deref()
+            .and_then(|s| GhTarget::repo(s).ok())
+            .unwrap_or(GhTarget::None);
+        let repo_path = slug.unwrap_or_else(|| "{owner}/{repo}".to_string());
+        let out = self
+            .inv_at("pr_lease.proof_comments", AccessIntent::Read, ops::COMMENT_LIST, target)
+            .args([
+                "api",
+                &format!("repos/{repo_path}/issues/{pr}/comments"),
+                "--paginate",
+                "--jq",
+                &jq,
+            ])
+            .run();
+        let out = out.ok_output()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut rows = Vec::new();
+        let mut ids = std::collections::BTreeSet::new();
+        for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
+            let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+            if !v["body"].is_string()
+                || !ids.insert(v.get("id").and_then(serde_json::Value::as_u64)?)
+            {
+                return None;
+            }
+            rows.push(v);
+        }
+        Some((rows.len(), policy.filter(rows)))
+    }
+
+    /// The complete, trusted thread. An unknown count, an overlapping page or
+    /// a listing that disagrees with the count cannot establish missing evidence.
+    pub(super) fn complete_proof_comments(
+        &self,
+        pr: u64,
+        policy: &TrustPolicy,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let count = self
+            .pr_comments(pr)
+            .ok_or("the PR's comment count could not be read")?;
+        let (rows, trusted) = self
+            .proof_comments(pr, policy)
+            .ok_or("the PR's trusted comments could not be read")?;
+        if rows != count {
+            return Err(format!("the comment listing holds {rows} rows of the PR's {count}"));
+        }
+        Ok(trusted)
+    }
+
+    /// The verdict writer confirms an approval by editing its comment. A
+    /// complete listing can still contain the old body for that same id.
+    fn read_proof_comment(&self, id: u64, policy: &TrustPolicy) -> Option<serde_json::Value> {
+        let repo = self.read_slug()?;
+        let target = GhTarget::repo(&repo).ok()?;
+        let out = self
+            .inv_at("pr_lease.proof_comment", AccessIntent::Read, ops::COMMENT_LIST, target)
+            .args(["api", &format!("repos/{repo}/issues/comments/{id}")])
+            .run();
+        let row: serde_json::Value = serde_json::from_slice(&out.ok_output()?.stdout).ok()?;
+        (row["id"].as_u64() == Some(id) && row["body"].is_string() && policy.trusts_json(&row))
+            .then_some(row)
+    }
+
+    pub(crate) fn second_review_debt(
+        &self,
+        pr: u64,
+        policy: &TrustPolicy,
+        head: &str,
+        reviewer: &Reviewer<'_>,
+    ) -> SecondReviewDebt {
+        use crate::verdict_gate::independent::pending_approval_by;
+
+        let mut trusted = match self.complete_proof_comments(pr, policy) {
+            Ok(rows) => rows,
+            Err(why) => return SecondReviewDebt::Unread(why),
+        };
+        let mut uncertain = None;
+        for row in &mut trusted {
+            let Some(id) = row["id"]
+                .as_u64()
+                .filter(|_| pending_approval_by(row, head, reviewer))
+            else {
+                continue;
+            };
+            match self.read_proof_comment(id, policy) {
+                Some(current) if !pending_approval_by(&current, head, reviewer) => *row = current,
+                _ => uncertain = Some(id),
+            }
+        }
+        let debt = second_review_debt(Some(&trusted), head, reviewer);
+        match (debt, uncertain) {
+            (SecondReviewDebt::Wanted, Some(id)) => SecondReviewDebt::Unread(format!(
+                "could not verify confirmation of approval comment {id}"
+            )),
+            (debt, _) => debt,
+        }
     }
 
     /// `sha`'s CI as the backstop sees it ([`backstop::ci_state`]).
@@ -197,34 +328,6 @@ impl Gh {
         }
     }
 
-    /// The trusted hold comments on `pr` (`loom:no-change-hold` records,
-    /// #15967) as rows; `None` when unreadable.
-    pub(crate) fn hold_comments(&self, pr: u64, policy: &TrustPolicy) -> Option<Vec<RoleLeaseRow>> {
-        let jq = format!(
-            r#".[] | select(.body != null and (.body | contains("{HOLD_PREFIX}"))) | {{id: .id, updated_at: .updated_at, body: .body, {AUTHOR_JQ}}}"#,
-            HOLD_PREFIX = backstop::HOLD_PREFIX,
-        );
-        let slug = self.read_slug();
-        let target = slug
-            .as_deref()
-            .and_then(|s| GhTarget::repo(s).ok())
-            .unwrap_or(GhTarget::None);
-        let repo_path = slug.unwrap_or_else(|| "{owner}/{repo}".to_string());
-        let read: GhInvocation =
-            self.inv_at("pr_lease.hold_comments", AccessIntent::Read, ops::COMMENT_LIST, target);
-        let out = read
-            .args([
-                "api",
-                &format!("repos/{repo_path}/issues/{pr}/comments"),
-                "--paginate",
-                "--jq",
-                &jq,
-            ])
-            .run();
-        let trusted = policy.trusted_ndjson(&out.ok_output()?.stdout);
-        Some(parse_role_lease_rows(&trusted))
-    }
-
     /// The open PRs carrying `label`, by number, newest first: one paged
     /// `pulls?state=open` read (the REST listing has no label filter, so the
     /// `--jq` filters client-side, the `pr_planning` shape). `Err` names why
@@ -285,16 +388,27 @@ impl Gh {
 /// settling changes neither the head nor the labels, so a record would hold
 /// the PR from Judge long after CI went green. `refused` is the
 /// gate-refusal token of the release's skip reason, if any.
+///
+/// A Judge on a held approval (`loom:pr` + `loom:blocked`, #17488) is the
+/// protected second review, whose pass leaves the same labels whether it
+/// approved or not: `second` is asked what the pass still owed at its
+/// claim-time head, and only a confirmed miss is recorded. An older lease
+/// without a head cannot prove a second-review miss.
 pub(crate) fn release_fields(
     role: Role,
     state: Option<(bool, String, Vec<String>)>,
     refused: Option<&str>,
     ci_exempts: impl FnOnce(&str) -> bool,
     claimed_head: Option<&str>,
+    second: impl FnOnce(&str) -> SecondReviewDebt,
 ) -> String {
     let Some((open, head, labels)) = state else {
         return String::new();
     };
+    let at_claimed_head = claimed_head.is_some_and(|claimed| claimed.eq_ignore_ascii_case(&head));
+    if role == Role::Judge && claimed_head.is_some() && !at_claimed_head {
+        return String::new();
+    }
     if role == Role::Judge && backstop::ended_without_verdict(open, &labels) {
         // A pass a gate refused (#13135) is recorded as such whatever CI is
         // doing: it reached a verdict, so CI settling is not why it ended.
@@ -304,9 +418,20 @@ pub(crate) fn release_fields(
             None => backstop::released_fields(&head, &labels),
         };
     }
+    // #17488: the independent second review of a protected hold.
+    if role == Role::Judge && backstop::second_review_pending(open, &labels) {
+        if !at_claimed_head || second(&head) != SecondReviewDebt::Wanted {
+            return String::new();
+        }
+        return match refused {
+            Some(token) => backstop::second_review_refused_fields(&head, &labels, token),
+            None if ci_exempts(&head) => String::new(),
+            None => backstop::second_review_fields(&head, &labels),
+        };
+    }
     // #15967: a Doctor that neither pushed nor handed the PR back.
     if role == Role::Doctor
-        && claimed_head.is_some_and(|claimed| claimed.eq_ignore_ascii_case(&head))
+        && at_claimed_head
         && backstop::doctor_ended_without_change(open, &labels)
     {
         return backstop::doctor_released_fields(&head, &labels);
@@ -320,7 +445,8 @@ pub(crate) fn release_fields(
 /// exemption: a pass the role runner killed at its timeout ceiling spent the
 /// whole ceiling, and is exactly the re-run the backstop exists to bound.
 /// A pass that never reached a review (`seat_busy`, a rejected launch, an
-/// exhausted provider, a sandbox that refused every tool call (#16163);
+/// exhausted provider, a sandbox that refused every tool call (#16163), a
+/// Judge whose gate failed before its claim (#17488);
 /// [`crate::pr_lease_reap::reason_never_reviewed`]) is
 /// not recorded (#14951): a runtime fault is not a no-change review.
 pub(crate) fn reaped_release_fields(
@@ -328,19 +454,38 @@ pub(crate) fn reaped_release_fields(
     state: Option<(bool, String, Vec<String>)>,
     reason: &str,
     claimed_head: Option<&str>,
+    second: impl FnOnce(&str) -> SecondReviewDebt,
 ) -> String {
     let Some((open, head, labels)) = state else {
         return String::new();
     };
+    let held = role == Role::Judge && backstop::second_review_pending(open, &labels);
     if crate::pr_lease_reap::reason_never_reviewed(reason) {
+        // #17488: on a held approval the reason is still said, so the PR
+        // shows a dispatch that never reached the review; no record counts it.
+        return if held {
+            backstop::unattempted_fields(reason)
+        } else {
+            String::new()
+        };
+    }
+    let at_claimed_head = claimed_head.is_some_and(|claimed| claimed.eq_ignore_ascii_case(&head));
+    if role == Role::Judge && claimed_head.is_some() && !at_claimed_head {
         return String::new();
     }
     if role == Role::Judge && backstop::ended_without_verdict(open, &labels) {
         return backstop::reaped_fields(&head, &labels, reason);
     }
+    if held {
+        return if at_claimed_head && second(&head) == SecondReviewDebt::Wanted {
+            backstop::second_review_reaped_fields(&head, &labels, reason)
+        } else {
+            String::new()
+        };
+    }
     // #15967: a Doctor that neither pushed nor handed the PR back.
     if role == Role::Doctor
-        && claimed_head.is_some_and(|claimed| claimed.eq_ignore_ascii_case(&head))
+        && at_claimed_head
         && backstop::doctor_ended_without_change(open, &labels)
     {
         return backstop::doctor_reaped_fields(&head, &labels, reason);
@@ -420,11 +565,7 @@ pub(crate) fn hold_with_reason(
     if !open {
         return None;
     }
-    let records: Vec<_> = rows
-        .iter()
-        .filter_map(|r| backstop::parse(&r.body).map(|nv| (r.updated_at, nv)))
-        .collect();
-    backstop::hold(&records, &head, &backstop::label_digest(&labels), now)
+    backstop::hold_from_lease_rows(rows, &head, &labels, now)
 }
 
 /// The comment ids `backstop-clear` rewrites on a PR whose current head is
@@ -482,7 +623,7 @@ fn clear_pr(
 ) -> Result<usize, String> {
     let rows = gh.read_rows_retrying_why(pr, policy)?;
     let state = gh.pr_head(pr);
-    let Some((open, head, _)) = state.as_ref() else {
+    let Some((open, head, labels)) = state.as_ref() else {
         return Err(format!("could not read PR #{pr}'s head; nothing rewritten"));
     };
     if !*open || (only_if_held && !held_backstop(&rows, state.clone(), Utc::now(), ttl)) {
@@ -503,47 +644,37 @@ fn clear_pr(
             Err(false) => return Err(format!("could not rewrite comment {id}")),
         }
     }
-    if cleared > 0 {
-        let (_, _, labels) = state.unwrap_or_default();
-        release_cleared_hold(gh, policy, pr, &labels);
-    }
+    release_cleared_hold(gh, pr, labels, &rows)?;
     Ok(cleared)
 }
 
-/// #15967: `backstop-clear` is also the operator's release of the per-head
-/// bound's hold. With the records rewritten the count restarts, so the
-/// daemon's own standing hold is lifted: `loom:operator` comes off the PR
-/// and the record is marked `released=backstop-clear`. A hold someone else
-/// applied is never the daemon's record and is left alone. Returns whether
-/// the daemon's hold was lifted.
-pub(crate) fn release_cleared_hold(
+/// Lift the daemon's standing hold even when its no-change records have
+/// aged out of the cooldown window. The initial trusted listing includes
+/// both record types. A failed write must remain visible to the operator.
+fn release_cleared_hold(
     gh: &Gh,
-    policy: &TrustPolicy,
     pr: u64,
     labels: &[String],
-) -> bool {
-    let Some(comments) = gh.hold_comments(pr, policy) else {
-        return false;
-    };
-    let Some((id, _)) = backstop::standing_hold(comments.iter().map(|r| (r.id, r.body.as_str())))
+    rows: &[RoleLeaseRow],
+) -> Result<(), String> {
+    let Some((id, _)) = backstop::standing_hold(rows.iter().map(|r| (r.id, r.body.as_str())))
     else {
-        return false;
+        return Ok(());
     };
-    let Some(row) = comments.iter().find(|r| r.id == id) else {
-        return false;
-    };
-    let Some(body) = backstop::release_hold(&row.body, backstop::released::CLEARED) else {
-        return false;
-    };
+    let body = rows
+        .iter()
+        .find(|r| r.id == id)
+        .and_then(|r| backstop::release_hold(&r.body, backstop::released::CLEARED))
+        .ok_or_else(|| format!("could not mark hold comment {id} released"))?;
     if labels.iter().any(|l| l == backstop::OPERATOR_LABEL)
         && !gh.remove_label(pr, backstop::OPERATOR_LABEL)
     {
-        return false;
+        return Err(format!("could not remove {}", backstop::OPERATOR_LABEL));
     }
-    // Bookkeeping after the label: a failed rewrite leaves the record
-    // unreleased, which binds nothing once the label is gone.
-    let _ = gh.patch(id, &body);
-    true
+    match gh.patch(id, &body) {
+        Ok(()) | Err(true) => Ok(()),
+        Err(false) => Err(format!("could not mark hold comment {id} released")),
+    }
 }
 
 /// `backstop-clear` over an already-resolved checkout (tests enter here;
@@ -663,8 +794,15 @@ impl Ctx {
     }
 
     /// `claim`'s backstop check: `Some(exit)` when this Judge must stand down.
-    pub(crate) fn backstop_refusal(&self, rows: &[RoleLeaseRow]) -> Option<i32> {
-        let (until, refused) = self.backstop_hold(rows)?;
+    pub(crate) fn backstop_refusal(
+        &self,
+        rows: &[RoleLeaseRow],
+        state: Option<(bool, String, Vec<String>)>,
+    ) -> Option<i32> {
+        if self.me.role != Role::Judge || !backstop::enabled() {
+            return None;
+        }
+        let (until, refused) = hold_with_reason(rows, state, (self.now)())?;
         let why = match refused {
             Some(token) => format!(
                 "the last pass was refused by a gate (`{token}`), not a looping pass (#13135)"
@@ -720,6 +858,12 @@ mod tests {
         Some((true, HEAD.into(), labels.iter().map(|l| (*l).to_string()).collect()))
     }
 
+    /// An ordinary review never asks what the protected second review is
+    /// owed: the two label shapes exclude each other.
+    fn unasked(_: &str) -> SecondReviewDebt {
+        panic!("the protected second review was asked of an ordinary review")
+    }
+
     fn row(id: u64, at: DateTime<Utc>, fields: &str) -> RoleLeaseRow {
         RoleLeaseRow {
             id,
@@ -731,8 +875,11 @@ mod tests {
     #[test]
     fn a_seat_busy_exit_does_not_stamp_a_judge_no_verdict() {
         let waiting = ["loom:review-requested", "loom:reviewing"];
-        assert_eq!(reaped_release_fields(Role::Judge, state(&waiting), "seat_busy", None), "");
-        assert!(reaped_release_fields(Role::Judge, state(&waiting), "exited", None)
+        assert_eq!(
+            reaped_release_fields(Role::Judge, state(&waiting), "seat_busy", None, unasked),
+            ""
+        );
+        assert!(reaped_release_fields(Role::Judge, state(&waiting), "exited", None, unasked)
             .contains("verdict=none"));
     }
 
@@ -750,14 +897,14 @@ mod tests {
             REASON_SANDBOX_UNAVAILABLE,
         ] {
             assert_eq!(
-                reaped_release_fields(Role::Judge, state(&waiting), reason, None),
+                reaped_release_fields(Role::Judge, state(&waiting), reason, None, unasked),
                 "",
                 "{reason}"
             );
         }
         // A Judge that ran and ended without a verdict still counts toward the hold.
         for reason in ["exited", "timeout"] {
-            let fields = reaped_release_fields(Role::Judge, state(&waiting), reason, None);
+            let fields = reaped_release_fields(Role::Judge, state(&waiting), reason, None, unasked);
             assert_eq!(
                 fields,
                 format!(" head={HEAD} verdict=none labels=review-requested reaped={reason}")
@@ -768,11 +915,17 @@ mod tests {
     #[test]
     fn only_a_judge_release_without_a_verdict_is_stamped() {
         let waiting = ["loom:review-requested", "loom:reviewing"];
-        let stamped = release_fields(Role::Judge, state(&waiting), None, |_| false, None);
+        let stamped = release_fields(Role::Judge, state(&waiting), None, |_| false, None, unasked);
         assert_eq!(stamped, format!(" head={HEAD} verdict=none labels=review-requested"));
-        assert_eq!(release_fields(Role::Doctor, state(&waiting), None, |_| false, None), "");
-        assert_eq!(release_fields(Role::Judge, state(&["loom:pr"]), None, |_| false, None), "");
-        assert_eq!(release_fields(Role::Judge, None, None, |_| false, None), "");
+        assert_eq!(
+            release_fields(Role::Doctor, state(&waiting), None, |_| false, None, unasked),
+            ""
+        );
+        assert_eq!(
+            release_fields(Role::Judge, state(&["loom:pr"]), None, |_| false, None, unasked),
+            ""
+        );
+        assert_eq!(release_fields(Role::Judge, None, None, |_| false, None, unasked), "");
     }
 
     #[test]
@@ -788,12 +941,19 @@ mod tests {
                 true
             },
             None,
+            unasked,
         );
         assert_eq!(fields, "");
         assert_eq!(asked.as_deref(), Some(HEAD));
         // Never asked when no record would be written anyway.
-        let fields =
-            release_fields(Role::Judge, state(&["loom:pr"]), None, |_| panic!("asked"), None);
+        let fields = release_fields(
+            Role::Judge,
+            state(&["loom:pr"]),
+            None,
+            |_| panic!("asked"),
+            None,
+            unasked,
+        );
         assert_eq!(fields, "");
     }
 
@@ -803,8 +963,14 @@ mod tests {
     #[test]
     fn a_doctor_release_is_stamped_only_without_a_push_or_a_park() {
         let unmoved = ["loom:changes-requested", "loom:treating"];
-        let fields =
-            release_fields(Role::Doctor, state(&unmoved), None, |_| panic!("asked"), Some(HEAD));
+        let fields = release_fields(
+            Role::Doctor,
+            state(&unmoved),
+            None,
+            |_| panic!("asked"),
+            Some(HEAD),
+            unasked,
+        );
         assert_eq!(fields, format!(" head={HEAD} verdict=none labels=changes-requested"));
         // Case never matters for the lease's head; a hand-back to review at
         // the same head is a pass that changed nothing too.
@@ -813,7 +979,8 @@ mod tests {
             state(&unmoved),
             None,
             |_| panic!("asked"),
-            Some(&HEAD.to_ascii_uppercase())
+            Some(&HEAD.to_ascii_uppercase()),
+            unasked
         )
         .contains("verdict=none"));
         assert!(release_fields(
@@ -821,7 +988,8 @@ mod tests {
             state(&["loom:review-requested"]),
             None,
             |_| panic!("asked"),
-            Some(HEAD)
+            Some(HEAD),
+            unasked
         )
         .contains("labels=review-requested"));
         for (labels, claimed) in [
@@ -830,31 +998,225 @@ mod tests {
             (&["loom:changes-requested", "loom:blocked"][..], Some(HEAD)),
         ] {
             assert_eq!(
-                release_fields(Role::Doctor, state(labels), None, |_| panic!("asked"), claimed),
+                release_fields(
+                    Role::Doctor,
+                    state(labels),
+                    None,
+                    |_| panic!("asked"),
+                    claimed,
+                    unasked
+                ),
                 "",
                 "{labels:?} claimed={claimed:?}"
             );
         }
         let closed =
             Some((false, HEAD.to_string(), unmoved.iter().map(|l| (*l).to_string()).collect()));
-        assert_eq!(release_fields(Role::Doctor, closed, None, |_| panic!("asked"), Some(HEAD)), "");
-        // A Doctor's reap of a pass that ran is a no-change record too.
         assert_eq!(
-            reaped_release_fields(Role::Doctor, state(&unmoved), "timeout", Some(HEAD)),
-            format!(" head={HEAD} verdict=none labels=changes-requested reaped=timeout")
-        );
-        assert_eq!(reaped_release_fields(Role::Doctor, state(&unmoved), "timeout", None), "");
-        assert_eq!(
-            reaped_release_fields(Role::Doctor, state(&unmoved), "seat_busy", Some(HEAD)),
+            release_fields(Role::Doctor, closed, None, |_| panic!("asked"), Some(HEAD), unasked),
             ""
         );
+        // A Doctor's reap of a pass that ran is a no-change record too.
+        assert_eq!(
+            reaped_release_fields(Role::Doctor, state(&unmoved), "timeout", Some(HEAD), unasked),
+            format!(" head={HEAD} verdict=none labels=changes-requested reaped=timeout")
+        );
+        assert_eq!(
+            reaped_release_fields(Role::Doctor, state(&unmoved), "timeout", None, unasked),
+            ""
+        );
+        assert_eq!(
+            reaped_release_fields(Role::Doctor, state(&unmoved), "seat_busy", Some(HEAD), unasked),
+            ""
+        );
+    }
+
+    const HELD: [&str; 2] = ["loom:blocked", "loom:pr"];
+
+    /// #17488: a Judge on a held approval — the protected second review —
+    /// records a pass only when the trusted comments say the review is still
+    /// owed at the PR's head: neither the first runtime's approval nor a
+    /// failed read is a miss, and the first review of a held PR is ordinary.
+    #[test]
+    fn a_second_review_is_recorded_only_when_the_proof_says_it_is_owed() {
+        let owed = |head: &str| {
+            assert_eq!(head, HEAD);
+            SecondReviewDebt::Wanted
+        };
+        let settled: fn(&str) -> SecondReviewDebt = |_| SecondReviewDebt::Settled;
+        let unread: fn(&str) -> SecondReviewDebt =
+            |_| SecondReviewDebt::Unread("listing incomplete".into());
+        let fields = release_fields(Role::Judge, state(&HELD), None, |_| false, Some(HEAD), owed);
+        assert_eq!(fields, format!(" head={HEAD} verdict=none labels=blocked,pr review=second"));
+        // The claim label is no part of the digest.
+        assert_eq!(
+            release_fields(
+                Role::Judge,
+                state(&["loom:pr", "loom:reviewing", "loom:blocked"]),
+                None,
+                |_| false,
+                Some(HEAD),
+                owed
+            ),
+            fields
+        );
+        // Settled or unread: nothing, and CI is never consulted.
+        for answer in [settled, unread] {
+            assert_eq!(
+                release_fields(
+                    Role::Judge,
+                    state(&HELD),
+                    None,
+                    |_| panic!("CI asked"),
+                    Some(HEAD),
+                    answer
+                ),
+                ""
+            );
+            assert_eq!(
+                reaped_release_fields(Role::Judge, state(&HELD), "exited", Some(HEAD), answer),
+                ""
+            );
+        }
+        // Pending CI exempts like any pass.
+        let mut asked = None;
+        assert_eq!(
+            release_fields(
+                Role::Judge,
+                state(&HELD),
+                None,
+                |head| {
+                    asked = Some(head.to_string());
+                    true
+                },
+                Some(HEAD),
+                owed
+            ),
+            ""
+        );
+        assert_eq!(asked.as_deref(), Some(HEAD));
+        // A gate-refused verdict is recorded as refused, CI notwithstanding.
+        assert_eq!(
+            release_fields(
+                Role::Judge,
+                state(&HELD),
+                Some("stale-read"),
+                |_| panic!("CI asked"),
+                Some(HEAD),
+                owed
+            ),
+            format!(" head={HEAD} verdict=none labels=blocked,pr refused=stale-read review=second")
+        );
+        // A reap of a pass that ran, with the review still owed.
+        assert_eq!(
+            reaped_release_fields(Role::Judge, state(&HELD), "timeout", Some(HEAD), owed),
+            format!(" head={HEAD} verdict=none labels=blocked,pr reaped=timeout review=second")
+        );
+        // A legacy or moved lease cannot charge a miss to the live head.
+        for claimed in [None, Some(OTHER)] {
+            assert_eq!(
+                release_fields(
+                    Role::Judge,
+                    state(&HELD),
+                    None,
+                    |_| panic!("CI asked"),
+                    claimed,
+                    unasked
+                ),
+                ""
+            );
+            assert_eq!(
+                reaped_release_fields(Role::Judge, state(&HELD), "exited", claimed, unasked),
+                ""
+            );
+        }
+        // A closed PR, an unreadable one, a Doctor: nothing.
+        let closed =
+            Some((false, HEAD.to_string(), HELD.iter().map(|l| (*l).to_string()).collect()));
+        assert_eq!(
+            release_fields(Role::Judge, closed, None, |_| false, None, |_| panic!("asked")),
+            ""
+        );
+        assert_eq!(
+            release_fields(Role::Judge, None, None, |_| false, None, |_| panic!("asked")),
+            ""
+        );
+        assert_eq!(
+            release_fields(
+                Role::Doctor,
+                state(&HELD),
+                None,
+                |_| false,
+                Some(OTHER),
+                |_| panic!("asked")
+            ),
+            ""
+        );
+        assert_eq!(
+            reaped_release_fields(Role::Doctor, state(&HELD), "timeout", Some(OTHER), |_| panic!(
+                "asked"
+            )),
+            ""
+        );
+    }
+
+    /// #17488: a reap whose reason says the session never reached the review
+    /// leaves that reason on a held approval's record and nothing else: no
+    /// `verdict=none`, so no hold counts it. An ordinary review is untouched.
+    #[test]
+    fn an_unattempted_second_review_leaves_its_reason_and_no_record() {
+        use crate::pr_lease_reap::{
+            REASON_ALREADY_JUDGED, REASON_LAUNCH_REJECTED, REASON_PROBE_FAILED,
+            REASON_PROVIDER_EXHAUSTED, REASON_SPAWN_FAILED,
+        };
+        let unasked = |_: &str| -> SecondReviewDebt {
+            panic!("the proof was asked of a pass that never ran")
+        };
+        for reason in [
+            REASON_PROBE_FAILED,
+            REASON_ALREADY_JUDGED,
+            REASON_SPAWN_FAILED,
+            REASON_LAUNCH_REJECTED,
+            REASON_PROVIDER_EXHAUSTED,
+            crate::session_exec::refusal::SEAT_BUSY_REASON,
+        ] {
+            let fields = reaped_release_fields(Role::Judge, state(&HELD), reason, None, unasked);
+            assert_eq!(fields, format!(" reaped={}", reason.replace('_', "")), "the reason, said");
+            assert_eq!(
+                backstop::parse(&format!(
+                    "{}host=h sweep=s{fields} -->",
+                    backstop::RELEASED_JUDGE_PREFIX
+                )),
+                None,
+                "no record: nothing counts it"
+            );
+            // An ordinary review keeps writing nothing at all.
+            let waiting = ["loom:review-requested", "loom:reviewing"];
+            assert_eq!(
+                reaped_release_fields(Role::Judge, state(&waiting), reason, None, unasked),
+                "",
+                "{reason}"
+            );
+            assert_eq!(
+                reaped_release_fields(Role::Doctor, state(&HELD), reason, Some(HEAD), unasked),
+                "",
+                "{reason}"
+            );
+        }
+        assert!(crate::pr_lease_reap::reason_never_reviewed(REASON_PROBE_FAILED));
     }
 
     #[test]
     fn stamped_releases_hold_the_pr_and_plain_ones_do_not() {
         let now = Utc.with_ymd_and_hms(2026, 10, 14, 6, 0, 0).unwrap();
-        let fields =
-            release_fields(Role::Judge, state(&["loom:review-requested"]), None, |_| false, None);
+        let fields = release_fields(
+            Role::Judge,
+            state(&["loom:review-requested"]),
+            None,
+            |_| false,
+            None,
+            unasked,
+        );
         let earlier = now - chrono::Duration::minutes(10);
         let plain = [row(1, earlier, "")];
         assert_eq!(hold(&plain, state(&["loom:review-requested"]), now), None);

@@ -42,6 +42,7 @@ test-build-slot.sh
 test-builder-tracker-marker-skip.sh
 test-cargo-test-daemon-guard.sh
 test-champion-capped-hold-routing.sh
+test-champion-capped-hold-setup.sh
 test-champion-ci-checks-no-checks-signal.sh
 test-champion-ci-workflow-blast.sh
 test-champion-critical-file-check.sh

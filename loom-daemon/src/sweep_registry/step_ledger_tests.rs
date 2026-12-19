@@ -584,9 +584,9 @@ fn a_captain_hold_arms_the_pair_until_it_ends() {
     let dir = tempdir().unwrap();
     let (mut reg, _) = fixture_registry(dir.path());
     let now = Utc::now();
-    reg.arm_captain_hold(9, StepRole::Judge, 0);
+    reg.arm_captain_hold(9, StepRole::Judge, 0, None);
     assert!(!reg.step_cooldowns(now).is_cooling(9, StepRole::Judge, now));
-    reg.arm_captain_hold(9, StepRole::Judge, 120);
+    reg.arm_captain_hold(9, StepRole::Judge, 120, None);
     let cooling = reg.step_cooldowns(now);
     assert!(cooling.is_cooling(9, StepRole::Judge, now));
     assert!(!cooling.is_cooling(9, StepRole::Doctor, now));

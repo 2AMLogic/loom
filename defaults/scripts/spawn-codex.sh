@@ -1276,9 +1276,11 @@ fi
 # The capture id distinguishes this launch from earlier logs quoted by a tool.
 # JSON mode already streams structured events and must remain live.
 _capture_reply=false
+_champion_reply=false
 _output_format=text
 if [[ "$_hook_role" == champion || "$PROMPT" == "/loom:champion "* ]]; then
     _capture_reply=true
+    _champion_reply=true
 fi
 for _arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
     case "$_arg" in --json|--experimental-json) _output_format=json; _capture_reply=false ;; esac
@@ -1413,12 +1415,17 @@ if [[ "$CODEX_SESSION_EXEC" != "true" ]] && ! command -v codex >/dev/null 2>&1; 
 fi
 
 # --- Dispatch ---
+# A managed launch reaches Codex only after session-exec admits the worker.
+_cli_transport=direct
+[[ "$CODEX_SESSION_EXEC" != "true" ]] || _cli_transport=session-exec
+_cli_start_marker="# LOOM_CLI_START runtime=codex transport=$_cli_transport"
+
 # Interactive runs (no prompt) and an explicit LOOM_CODEX_NO_CAPTURE keep a
 # plain pid-preserving `exec`. Note stdin is NOT redirected in the interactive
 # case — an operator at the keyboard needs it. A prompt run with
 # LOOM_CODEX_NO_CAPTURE is headless, so it gets /dev/null like the capture path.
 if [[ "$HAS_PROMPT" != "true" || -n "${LOOM_CODEX_NO_CAPTURE:-}" ]]; then
-    echo "# LOOM_CLI_START runtime=codex" >&2; [[ "$HAS_PROMPT" == "true" ]] && exec </dev/null
+    echo "$_cli_start_marker" >&2; [[ "$HAS_PROMPT" == "true" ]] && exec </dev/null
     exec "${CODEX_INVOKE[@]}"
 fi
 
@@ -1478,7 +1485,7 @@ run_captured_codex() {
 
 set +e
 if [[ "$_capture_reply" == true ]]; then
-    echo "# LOOM_CLI_START runtime=codex stdout_capture=$_capture_id" >&2
+    echo "$_cli_start_marker stdout_capture=$_capture_id" >&2
     run_captured_codex >"$_stdout_file"
     set -e
     # Two distinct fences enclose exactly the stdout bytes, including an
@@ -1487,7 +1494,11 @@ if [[ "$_capture_reply" == true ]]; then
     cat "$_stdout_file"
     printf '\n# LOOM_CODEX_STDOUT_END %s\n' "$_capture_id" >&2
 else
-    echo "# LOOM_CLI_START runtime=codex output_format=$_output_format" >&2
+    if [[ "$_champion_reply" == true ]]; then
+        echo "$_cli_start_marker output_format=$_output_format" >&2
+    else
+        echo "$_cli_start_marker" >&2
+    fi
     run_captured_codex
 fi
 set -e

@@ -1,11 +1,11 @@
 //! The mirror's change-stream pull (loom#10892; 2AMLogic/2am#4367 P5).
 //!
-//! While a mirror is live, the daemon pulls `GET /v1/changes` for the repos it
+//! While a mirror is live, the worker pulls `GET /v1/changes` for the repos it
 //! serves every `changePollSecs`, keeping its own cursor per repo (persisted
 //! under `$HOME/.loom/forge-mirror/`) and recording the change-to-pull latency.
-//! Since the 2026-10-19 ruling (#12809) a pull wakes no loop and gates no
-//! poll: every loop runs on its own timer, so a dead stream, a stale cursor or
-//! an unset mirror changes nothing but this telemetry.
+//! Worker polling runs on its own timer (#12809). The fleet captain calls
+//! [`pass`] with separate in-memory cursors and uses [`Nudge::repos`] to
+//! refresh its queue between full worklist reads.
 //!
 //! A repo with no cursor yet (first run, a new repo, a different mirror
 //! origin) is baselined at its latest change, so a restart never replays
@@ -270,9 +270,9 @@ fn served_repos(workspace_root: &Path, pool: &crate::workspace_pool::WorkspacePo
 }
 
 /// The daemon's mirror task: refresh `forge.mirror` every [`CHECK_INTERVAL`]
-/// (publishing the live mirror for the discovery reads) and, while one is
-/// live, pull the change stream every `changePollSecs`. With `forge.mirror`
-/// unset it only re-reads the config: no request, no file.
+/// (publishing the live mirror the worklist backend fetches from) and, while
+/// one is live, pull the change stream every `changePollSecs`. With
+/// `forge.mirror` unset it only re-reads the config: no request, no file.
 pub fn spawn(
     workspace_root: PathBuf,
     pool: Arc<crate::workspace_pool::WorkspacePool>,

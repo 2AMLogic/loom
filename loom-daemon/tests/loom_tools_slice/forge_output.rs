@@ -5,8 +5,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
+use serde_json::json;
+
 use super::traced_attempt::run_in_attempt;
-use super::{base, managed_checkout, recording_gh_allowed, run, TOOLS};
+use super::{base, managed_checkout, recording_gh_allowed, run, shim_run, DAEMON, TOOLS};
 
 fn forge(home: &Path, repo: &Path, bin: &Path) -> Command {
     let mut cmd = base(TOOLS, home, repo);
@@ -25,6 +27,381 @@ fn with_gh_stub(home: &Path, handler: &str) -> std::path::PathBuf {
     fs::write(&gh, format!("#!/bin/sh\nset -eu\n{handler}\nexec fixture-gh \"$@\"\n")).unwrap();
     fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
     bin
+}
+
+#[test]
+fn protected_second_review_rules_out_ordinary_approvals_from_labels_alone() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let repo = managed_checkout(home, "https://github.com/acme/widgets.git");
+    // Only the label read answers; the pull and comment reads fail.
+    let bin = with_gh_stub(
+        home,
+        r#"
+case "$1 $2" in
+    'api repos/acme/widgets/issues/7/labels?per_page=100') echo '[{"name":"loom:pr"}]'; exit 0 ;;
+    'api repos/acme/widgets/pulls/7'|'api repos/acme/widgets/issues/7/comments'*) exit 1 ;;
+esac"#,
+    );
+    let mut cmd = base(DAEMON, home, &repo);
+    cmd.env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("LOOM_WRITE_SCOPE_CACHE_DIR", home.join("write-scope"))
+        .args([
+            "forge",
+            "verdict-proof",
+            "7",
+            "--protected-second-review",
+            "--for-runtime",
+            "codex",
+        ]);
+    let out = run(cmd, None);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("not-protected-hold-stage"), "{stdout}");
+}
+
+#[test]
+fn verdict_proof_requires_every_distinct_github_comment() {
+    const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let repo = managed_checkout(home, "https://github.com/acme/widgets.git");
+    let bin = with_gh_stub(
+        home,
+        r#"
+case "$1 $2" in
+    'api repos/acme/widgets/pulls/7') exec cat "$HOME/pull.json" ;;
+    'api repos/acme/widgets/issues/7/labels?per_page=100') echo '[{"name":"loom:pr"},{"name":"loom:blocked"}]'; exit 0 ;;
+    'api repos/acme/widgets/issues/7/comments') test "$3" = --paginate; exec cat "$HOME/pages.json" ;;
+    'api repos/acme/widgets/issues/7') touch "$HOME/extra-issue-read"; exit 1 ;;
+esac"#,
+    );
+    let check = |count: Option<u32>, pages: &str, judge, champion| {
+        let mut pull = json!({
+            "number": 7, "state": "open", "body": null,
+            "head": {"sha": HEAD, "ref": "topic", "repo": {"full_name": "acme/widgets"}},
+            "labels": [{"name": "loom:pr"}, {"name": "loom:blocked"}],
+        });
+        if let Some(count) = count {
+            pull["comments"] = json!(count);
+        }
+        fs::write(home.join("pull.json"), pull.to_string()).unwrap();
+        fs::write(home.join("pages.json"), pages).unwrap();
+        for (args, (code, reason)) in [
+            (
+                &[
+                    "forge",
+                    "verdict-proof",
+                    "7",
+                    "--protected-second-review",
+                    "--for-runtime",
+                    "codex",
+                ][..],
+                judge,
+            ),
+            (&["forge", "distinct-runtime-approvals", "7", "--head", HEAD], champion),
+        ] {
+            let out = shim_run(DAEMON, home, &repo, &bin, args, None);
+            assert_eq!(out.status.code(), Some(code), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stdout).contains(reason), "{out:?}");
+        }
+        assert_eq!(home.join("extra-issue-read").exists(), count.is_none());
+    };
+
+    let unread = (1, "UNREAD");
+    let incomplete = (10, "no-attributed-approval");
+    check(Some(1), "[]", unread, unread);
+    check(Some(0), "[]", (0, "not-waiting-protected-hold"), incomplete);
+
+    // gh --paginate emits adjacent arrays. Untrusted rows count toward the
+    // total and their IDs must be distinct even though their bodies are ignored.
+    let first: Vec<_> = (1..=30)
+        .map(|id| json!({"id": id, "author_association": "NONE"}))
+        .collect();
+    let first = serde_json::Value::Array(first);
+    let hold = json!([{
+        "id": 31, "author_association": "MEMBER",
+        "body": format!("<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->"),
+    }]);
+    check(Some(31), &format!("{first}\n{hold}"), incomplete, incomplete);
+    let overlap = json!([first[29]]);
+    check(Some(31), &format!("{first}\n{overlap}"), unread, unread);
+
+    // If only the issue could supply a count, a failed issue read is unread.
+    check(None, "[]", unread, unread);
+}
+
+#[test]
+fn protected_second_review_requires_a_readable_eligible_pr_snapshot() {
+    use loom_daemon::comment_trust::TrustPolicy;
+    use loom_daemon::forge_pull_listing::RestPull;
+    use loom_daemon::work_finder::step_item::{
+        classify, Inputs, IssueInput, PassReason, PullInput, PullMarkers, RepoInput, Step,
+        TrustedComments, Verdict,
+    };
+
+    const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";
+    const REPO: &str = "acme/widgets";
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let repo = managed_checkout(home, "https://github.com/acme/widgets.git");
+    let bin = with_gh_stub(
+        home,
+        r#"
+case "$1 $2" in
+    'api repos/acme/widgets/pulls/7') exec cat "$HOME/pull.json" ;;
+    'api repos/acme/widgets/issues/7/labels?per_page=100') exec cat "$HOME/labels.json" ;;
+    'api repos/acme/widgets/issues/7/comments') exec cat "$HOME/comments.json" ;;
+    'api repos/acme/widgets/issues/42') exec cat "$HOME/issue.json" ;;
+    'api repos/acme/widgets/issues/23') echo '{"number":23,"state":"open","labels":[]}'; exit 0 ;;
+esac"#,
+    );
+    let live_lease = json!({
+        "id": 4,
+        "updated_at": chrono::Utc::now().to_rfc3339(),
+        "user": {"login": "loom-fleet-dispatch[bot]", "type": "Bot"},
+        "body": "<!-- loom:pr-lease role=judge host=host-codex sweep=step-judge-7-200 step=judge runtime=codex -->",
+    });
+    let mut comments = json!([
+        {
+            "id": 1,
+            "user": {"login": "loom-fleet-dispatch[bot]", "type": "Bot"},
+            "body": "<!-- loom:pr-lease role=judge host=host-a sweep=step-judge-7-100 step=judge runtime=claude -->",
+        },
+        {
+            "id": 2,
+            "author_association": "MEMBER",
+            "body": format!("review\n\n<!-- loom:verdict-nonce=n2 -->\n<!-- loom:verdict-runtime runtime=claude session=step-judge-7-100 -->\n<!-- loom:verdict-sha sha={HEAD} verdict=approved -->"),
+        },
+        {
+            "id": 3,
+            "author_association": "MEMBER",
+            "body": format!("<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->"),
+        }
+    ]);
+    fs::write(home.join("comments.json"), comments.to_string()).unwrap();
+    fs::write(
+        repo.join(".loom/config.json"),
+        r#"{"autonomous":{"workFinder":{"extraSkipLabels":["codex-pilot"]}}}"#,
+    )
+    .unwrap();
+    let waiting = json!({
+        "number": 7,
+        "state": "open",
+        "body": null,
+        "head": {"sha": HEAD, "ref": "topic", "repo": {"full_name": "acme/widgets"}},
+        "labels": [{"name": "loom:pr"}, {"name": "loom:blocked"}],
+    });
+    let check_snapshot = |pull: &serde_json::Value, code, reason| {
+        fs::write(home.join("pull.json"), pull.to_string()).unwrap();
+        let labels = if pull["labels"].is_array() {
+            pull["labels"].clone()
+        } else {
+            json!(null)
+        };
+        fs::write(home.join("labels.json"), labels.to_string()).unwrap();
+        let mut cmd = base(DAEMON, home, &repo);
+        cmd.env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("LOOM_WRITE_SCOPE_CACHE_DIR", home.join("write-scope"))
+            .env("LOOM_SWEEP_RUN_ID", "step-judge-7-200")
+            .env("LOOM_LEASE_HOST_ID", "host-codex")
+            .env("LOOM_LEASE_PUBLISH_HOSTNAME", "1")
+            .args([
+                "forge",
+                "verdict-proof",
+                "7",
+                "--protected-second-review",
+                "--for-runtime",
+                "codex",
+            ]);
+        let out = run(cmd, None);
+        assert_eq!(out.status.code(), Some(code), "{pull}: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains(reason), "{pull}: {stdout}");
+    };
+    for (state, code, reason) in [
+        (Some(json!("open")), 10, "awaiting-second-runtime"),
+        (Some(json!("closed")), 0, "closed-pr"),
+        (None, 1, "the PR's state could not be read"),
+        (Some(json!(123)), 1, "the PR's state could not be read"),
+        (Some(json!("unexpected")), 1, "the PR's state could not be read"),
+    ] {
+        let mut pull = waiting.clone();
+        if let Some(state) = state {
+            pull["state"] = state;
+        } else {
+            pull.as_object_mut().unwrap().remove("state");
+        }
+        check_snapshot(&pull, code, reason);
+    }
+
+    // The same protected PR and first approval, with only the linked issue changing.
+    let mut closing = waiting.clone();
+    closing["body"] = json!("Closes #42");
+    let set_issue = |issue: serde_json::Value| {
+        fs::write(home.join("issue.json"), issue.to_string()).unwrap();
+    };
+    for (labels, code, reason) in [
+        (json!([]), 10, "awaiting-second-runtime"),
+        (json!([{"name":"loom:operator"}]), 0, "operator"),
+        (json!([{"name":"loom:frozen"}]), 0, "frozen"),
+        (json!([{"name":"codex-pilot"}]), 0, "host-skip-label"),
+        (json!([{"name":"loom:treating"}]), 0, "claimed"),
+        (json!([{"name":"loom:building"}]), 10, "awaiting-second-runtime"),
+    ] {
+        set_issue(json!({"number": 42, "state": "open", "labels": labels}));
+        check_snapshot(&closing, code, reason);
+    }
+    set_issue(json!({"number": 42, "state": "open"}));
+    check_snapshot(&closing, 1, "issue #42");
+    set_issue(json!({"number": 42, "state": "closed", "labels": [{"name":"loom:frozen"}]}));
+    check_snapshot(&closing, 10, "awaiting-second-runtime");
+    set_issue(
+        json!({"number": 42, "state":"open", "pull_request": {}, "labels":[{"name":"loom:frozen"}]}),
+    );
+    check_snapshot(&closing, 10, "awaiting-second-runtime");
+
+    set_issue(json!({"number": 42, "state": "open", "labels": [{"name":"loom:operator"}]}));
+    closing["body"] = json!("Closes #23 and resolves #42");
+    check_snapshot(&closing, 0, "operator");
+    let mut missing_links = waiting.clone();
+    missing_links.as_object_mut().unwrap().remove("body");
+    check_snapshot(&missing_links, 1, "issue links could not be read");
+    missing_links = waiting.clone();
+    missing_links["head"].as_object_mut().unwrap().remove("ref");
+    check_snapshot(&missing_links, 1, "issue links could not be read");
+    let mut mention = waiting.clone();
+    mention["body"] = json!("Part of #42");
+    check_snapshot(&mention, 10, "awaiting-second-runtime");
+    mention["head"]["ref"] = json!("feature/issue-42");
+    check_snapshot(&mention, 0, "operator");
+    mention["head"]["repo"] = json!(null);
+    check_snapshot(&mention, 0, "operator-link-unverified");
+    // Feed one waiting PR and its linked issue to both entry points. Freeze
+    // propagates through partial links; operator authority requires a close.
+    let policy = TrustPolicy::for_root(&repo);
+    let trusted = TrustedComments::filtered(&policy, comments.as_array().unwrap().clone());
+    let markers = PullMarkers::from_trusted(&trusted, REPO, 7);
+    let judge = Verdict::Step(Step::Judge);
+    let operator = Verdict::Pass(PassReason::Operator);
+    let frozen = Verdict::Pass(PassReason::Frozen);
+    let mut declared = waiting.clone();
+    for (body, issue_label, expected) in [
+        ("Closes #42", "loom:operator", operator),
+        ("**Closes:** #42", "loom:operator", operator),
+        ("**Part of:** #42", "loom:frozen", frozen),
+        ("**Part of:** #42", "loom:operator", judge),
+        ("_Contributes to_ #42", "loom:frozen", frozen),
+        ("Closes acme/widgets#42", "loom:operator", operator),
+        ("**Closes:** ACME/Widgets#42", "loom:operator", operator),
+        ("Part of #42, closes ACME/Widgets#42", "loom:operator", operator),
+        ("Closes other/repo#42", "loom:frozen", judge),
+        ("Closes https://github.com/acme/widgets/issues/42", "loom:operator", operator),
+        ("**Closes:** https://github.com/ACME/Widgets/issues/42.", "loom:frozen", frozen),
+        ("Closes https://github.com/other/repo/issues/42", "loom:frozen", judge),
+        (
+            "Example: `Closes https://github.com/acme/widgets/issues/42`",
+            "loom:operator",
+            judge,
+        ),
+        (
+            "Example:\n\n```\nCloses https://github.com/acme/widgets/issues/42\n```\n",
+            "loom:frozen",
+            judge,
+        ),
+        ("Example: `Closes #42`", "loom:operator", judge),
+        ("Example:\n\n```\nCloses #42\n```\n", "loom:frozen", judge),
+        ("Part of acme/widgets#42", "loom:operator", judge),
+    ] {
+        declared["body"] = json!(body);
+        set_issue(json!({"number": 42, "state": "open", "labels": [{"name":issue_label}]}));
+        let pull: RestPull = serde_json::from_value(declared.clone()).unwrap();
+        let items = classify(&Inputs {
+            issues: vec![IssueInput {
+                number: 42,
+                labels: vec![issue_label.into()],
+                ..IssueInput::default()
+            }],
+            pulls: vec![PullInput::from_rest(
+                &pull,
+                REPO,
+                &policy,
+                false,
+                markers.clone(),
+            )],
+            repo: RepoInput {
+                slug: REPO.into(),
+                github_issue_urls: true,
+                ..RepoInput::default()
+            },
+            ..Inputs::default()
+        });
+        let dispatched = items.iter().find(|item| item.pr == Some(7)).unwrap();
+        assert_eq!(dispatched.verdict, expected, "dispatch for {body:?}");
+        let (code, reason) = match expected {
+            Verdict::Pass(reason) => (0, reason.as_str()),
+            Verdict::Step(_) => (10, "awaiting-second-runtime"),
+        };
+        check_snapshot(&declared, code, reason);
+    }
+    let mut fork = closing.clone();
+    fork["head"]["repo"]["full_name"] = json!("fork/widgets");
+    fork["author_association"] = json!("NONE");
+    fork["user"] = json!({"login":"outside", "type":"User"});
+    check_snapshot(&fork, 10, "awaiting-second-runtime");
+
+    // Hold the first approval and head fixed while live PR labels change after dispatch.
+    let with_label = |label| {
+        let mut pull = waiting.clone();
+        pull["labels"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": label}));
+        pull
+    };
+    check_snapshot(&with_label("codex-pilot"), 0, "host-skip-label");
+    check_snapshot(&with_label("loom:treating"), 0, "claimed:");
+    check_snapshot(&with_label("loom:reviewing"), 0, "claimed:");
+    check_snapshot(&with_label("loom:building"), 10, "awaiting-second-runtime");
+
+    comments.as_array_mut().unwrap().push(live_lease);
+    fs::write(home.join("comments.json"), comments.to_string()).unwrap();
+    let reviewing = with_label("loom:reviewing");
+    check_snapshot(&reviewing, 10, "awaiting-second-runtime");
+    let mut treating = reviewing.clone();
+    treating["labels"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "loom:treating"}));
+    check_snapshot(&treating, 0, "claimed:");
+    comments[3]["body"] = json!("<!-- loom:pr-lease role=judge host=host-peer sweep=step-judge-7-200 step=judge runtime=codex -->");
+    fs::write(home.join("comments.json"), comments.to_string()).unwrap();
+    check_snapshot(&reviewing, 0, "claimed:");
+
+    let mut pull = waiting.clone();
+    pull.as_object_mut().unwrap().remove("labels");
+    check_snapshot(&pull, 1, "the PR's labels could not be read");
+    let mut malformed = waiting.clone();
+    malformed["labels"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": null}));
+    check_snapshot(&malformed, 1, "the PR's labels could not be read");
+    pull["labels"] = json!({"labels": []});
+    check_snapshot(&pull, 1, "the PR's labels could not be read");
+    pull["labels"] = json!([]);
+    check_snapshot(&pull, 0, "not-protected-hold-stage");
+
+    // Ordinary proof still reports review evidence when the snapshot has no state.
+    let mut pull = waiting;
+    pull.as_object_mut().unwrap().remove("state");
+    fs::write(home.join("pull.json"), pull.to_string()).unwrap();
+    let out = shim_run(DAEMON, home, &repo, &bin, &["forge", "verdict-proof", "7"], None);
+    assert_eq!(out.status.code(), Some(10), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("awaiting-second-runtime"),
+        "{out:?}"
+    );
 }
 
 #[test]
