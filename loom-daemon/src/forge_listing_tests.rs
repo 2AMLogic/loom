@@ -122,21 +122,44 @@ fn crlf_boundary_wins_over_later_lf_pair_in_body() {
     assert_eq!(parse_rest_issues(&r.body).unwrap()[0].number, 1);
 }
 
-/// `next_page` is set only by a `Link` header naming `rel="next"`; a last
-/// page's `Link` names `prev`/`first` only.
+/// Link relations may be unquoted tokens or quoted lists of relation types.
+/// A last page's Link names prev/first only.
 #[test]
 fn a_link_header_with_rel_next_marks_a_next_page() {
     let page = |link: &str| format!("HTTP/2.0 200 OK\r\n{link}\r\n\r\n[]");
-    let next = page(
-        "Link: <https://api.github.com/repositories/1/issues?page=2>; rel=\"next\", \
-         <https://api.github.com/repositories/1/issues?page=3>; rel=\"last\"",
+    for relation in [
+        r#"rel="next""#,
+        "rel=next",
+        r#"rel="next last""#,
+        r#"Rel = "last NEXT""#,
+        r#"rel="n\ext""#,
+    ] {
+        let next = page(&format!(
+            "Link: <https://api.github.com/repositories/1/issues?page=2>; {relation}, \
+             <https://api.github.com/repositories/1/issues?page=3>; rel=\"last\""
+        ));
+        assert!(parse_http_response(&next).unwrap().next_page, "{relation}");
+    }
+    let multiple = page(
+        "Link: <https://api.github.com/next>; rel=next\r\n\
+         Link: <https://api.github.com/last>; rel=last",
     );
-    assert!(parse_http_response(&next).unwrap().next_page);
+    assert!(parse_http_response(&multiple).unwrap().next_page);
+
     let last = page(
         "link: <https://api.github.com/repositories/1/issues?page=2>; rel=\"prev\", \
          <https://api.github.com/repositories/1/issues?page=1>; rel=\"first\"",
     );
     assert!(!parse_http_response(&last).unwrap().next_page);
+    for link in [
+        r#"Link: <https://example.com/x;rel=next>; rel=last"#,
+        r#"Link: <https://example.com/x>; title="; rel=next"; rel=last"#,
+        r#"Link: <https://example.com/x>; title="a \"quote\"; rel=next"; rel=last"#,
+        r#"Link: <https://example.com/x>; rel="next-page last""#,
+        r#"Link: <https://example.com/x>; rel=next-page"#,
+    ] {
+        assert!(!parse_http_response(&page(link)).unwrap().next_page, "{link}");
+    }
     assert!(
         !parse_http_response("HTTP/2.0 200 OK\r\n\r\n[]")
             .unwrap()

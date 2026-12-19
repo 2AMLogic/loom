@@ -121,7 +121,8 @@ impl Gh<'_> {
         accept: &str,
     ) -> Result<Option<String>, String> {
         let out = self.output(op, AccessIntent::Read, &["api", "--include", "-H", accept, path])?;
-        let raw = String::from_utf8_lossy(&out.stdout);
+        let raw = std::str::from_utf8(&out.stdout)
+            .map_err(|e| format!("gh ({op}): invalid UTF-8 in HTTP response: {e}"))?;
         let error = |fallback: &str| {
             let stderr = String::from_utf8_lossy(&out.stderr);
             if stderr.trim().is_empty() {
@@ -130,7 +131,7 @@ impl Gh<'_> {
                 stderr.trim().to_owned()
             }
         };
-        let response = parse_http_response(&raw)
+        let response = parse_http_response(raw)
             .filter(|_| raw.contains("\r\n\r\n") || raw.contains("\n\n"))
             .ok_or_else(|| error("incomplete HTTP response"))?;
         if let Some(reason) = response.gateway.refusal {
@@ -249,6 +250,13 @@ impl Source for Gh<'_> {
                 .as_str()
                 .filter(|name| name.starts_with(&exact))
                 .ok_or_else(|| format!("invalid ref in matching refs for {exact}"))?;
+            // Use Git's full ref syntax. The exact prefix check above
+            // ensures the argument is a fully qualified refs/tags/ name.
+            let checked = crate::git_utils::git_run(self.root, &["check-ref-format", name])
+                .map_err(|e| format!("cannot validate matching ref for {exact}: {e}"))?;
+            if !checked.status.success() {
+                return Err(format!("invalid ref in matching refs for {exact}"));
+            }
             found |= name == exact;
         }
         Ok(found)

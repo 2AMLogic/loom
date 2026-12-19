@@ -36,7 +36,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use anyhow::{anyhow, Context, Result};
 
@@ -852,7 +852,7 @@ pub struct HttpResponse {
     pub body: String,
     /// Free `x-ratelimit-*` headers (#9251), sent on `200`s and `304`s alike.
     pub ratelimit: RateLimitHeaders,
-    /// A `Link` header names a `rel="next"` page (#11139).
+    /// A `Link` header names a next page (#11139).
     pub next_page: bool,
     /// The forge gateway's own marks (2am#4367 P4): `x-github-proxy-refusal`
     /// (a response the gateway itself refused or failed), and whether
@@ -867,6 +867,34 @@ pub struct GatewayMark {
     pub refusal: Option<String>,
     /// `x-github-proxy-version` was present.
     pub answered: bool,
+}
+
+/// Find the next relation among the link parameters. A relation can be a
+/// token or a quoted, space-separated list. Consume URI targets and other
+/// quoted strings as whole units so their contents cannot masquerade as
+/// relation parameters.
+fn link_has_next(value: &str) -> bool {
+    static PARTS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?i)<[^>]*>|"(?:[^"\\]|\\.)*"|;\s*rel\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^";,\s]+))"#,
+        )
+        .expect("valid Link parameter regex")
+    });
+    PARTS.captures_iter(value).any(|part| {
+        let Some(relation) = part.get(1).or_else(|| part.get(2)) else {
+            return false;
+        };
+        // Decode HTTP quoted-pairs before comparing the relation types.
+        let mut chars = relation.as_str().chars();
+        let decoded: String = std::iter::from_fn(|| match chars.next()? {
+            '\\' => chars.next(),
+            c => Some(c),
+        })
+        .collect();
+        decoded
+            .split_ascii_whitespace()
+            .any(|name| name.eq_ignore_ascii_case("next"))
+    })
 }
 
 /// Parse `gh api --include` output. Returns `None` when the first line is not
@@ -895,7 +923,7 @@ pub fn parse_http_response(raw: &str) -> Option<HttpResponse> {
             if name.eq_ignore_ascii_case("etag") {
                 etag = Some(value.trim().to_string());
             } else if name.eq_ignore_ascii_case("link") {
-                next_page = value.contains("rel=\"next\"");
+                next_page |= link_has_next(value);
             } else if name.eq_ignore_ascii_case("x-github-proxy-refusal") {
                 gateway.refusal = Some(value.trim().to_string());
             } else if name.eq_ignore_ascii_case("x-github-proxy-version") {

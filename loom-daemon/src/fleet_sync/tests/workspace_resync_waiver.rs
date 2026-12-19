@@ -3610,7 +3610,8 @@ mod rollout {
     /// A successful body, or a gh diagnostic with the HTTP status if the server answered.
     enum Reply {
         Body(String),
-        MorePages(String),
+        Bytes(Vec<u8>),
+        LinkedBody(String, &'static str),
         Refused(Option<u16>, &'static str),
     }
 
@@ -3636,13 +3637,14 @@ mod rollout {
             for (i, (needle, reply)) in replies.iter().enumerate() {
                 let path = dir.path().join(format!("reply{i}"));
                 let (status, body) = match reply {
-                    Reply::Body(body) | Reply::MorePages(body) => (Some(200), body.as_str()),
-                    Reply::Refused(status, diagnostic) => (*status, *diagnostic),
+                    Reply::Body(body) | Reply::LinkedBody(body, _) => (Some(200), body.as_bytes()),
+                    Reply::Bytes(body) => (Some(200), body.as_slice()),
+                    Reply::Refused(status, diagnostic) => (*status, diagnostic.as_bytes()),
                 };
-                let link = if matches!(reply, Reply::MorePages(_)) {
-                    "Link: <https://api.github.com/next>; rel=\"next\"\r\n"
+                let link = if let Reply::LinkedBody(_, relation) = reply {
+                    format!("Link: <https://api.github.com/next>; {relation}\r\n")
                 } else {
-                    ""
+                    String::new()
                 };
                 let headers = status
                     .map(|s| format!("HTTP/2.0 {s}\r\n{link}\r\n"))
@@ -3846,11 +3848,75 @@ if [ "$rc" = 0 ]; then cat "$r"; else cat "$r" >&2; exit "$rc"; fi"#,
 
     #[test]
     fn a_fresh_reader_can_prove_the_exact_tag_is_missing() {
-        for refs in [json!([]), json!([{"ref": format!("refs/tags/{TAG}-rc1")}])] {
+        for refs in [
+            json!([]),
+            json!([{"ref": format!("refs/tags/{TAG}-rc1")}]),
+            json!([{"ref": format!("refs/tags/{TAG}/candidate")}]),
+            json!([{"ref": format!("refs/tags/{TAG}-béta=1")}]),
+        ] {
             let f = forge(Reply::Body(refs.to_string()), file(UPDATER_BLOB), CANONICAL_LINK);
             assert_eq!(why(&eligible(&f)), format!("tag {TAG} not found upstream"));
             assert_eq!(f.release_reads(), [MATCHING_REFS]);
         }
+    }
+
+    #[test]
+    fn a_matching_refs_response_advertising_more_pages_is_unresolved() {
+        let body = json!([{"ref": format!("refs/tags/{TAG}-rc1")}]).to_string();
+        for relation in [r#"rel="next""#, "rel=next", r#"rel="next last""#] {
+            let f = forge(
+                Reply::LinkedBody(body.clone(), relation),
+                file(UPDATER_BLOB),
+                CANONICAL_LINK,
+            );
+            let held = eligible(&f);
+            assert_eq!(
+                why(&held),
+                format!("tag {TAG} lookup unresolved upstream: gh (resync_waiver.tag): incomplete response (more pages)"),
+                "{relation}"
+            );
+            assert_eq!(f.release_reads(), [MATCHING_REFS]);
+        }
+        let f = forge(Reply::LinkedBody(body, "rel=last"), file(UPDATER_BLOB), CANONICAL_LINK);
+        assert_eq!(why(&eligible(&f)), format!("tag {TAG} not found upstream"));
+        assert_eq!(f.release_reads(), [MATCHING_REFS]);
+    }
+
+    #[test]
+    fn a_matching_refs_listing_with_invalid_git_refnames_is_unresolved() {
+        for suffix in [
+            " ", ".", ".lock", "/", "//rc", "/.rc", "..rc", "@{rc", "~rc", "^rc", ":rc", "?rc",
+            "*rc", "[rc", "\\rc", "\x00", "\x7f",
+        ] {
+            let invalid = json!({"ref": format!("refs/tags/{TAG}{suffix}")});
+            // Even an exact valid ref cannot redeem a malformed listing.
+            for refs in [
+                json!([invalid.clone()]),
+                json!([{"ref": format!("refs/tags/{TAG}")}, invalid]),
+            ] {
+                let f = forge(Reply::Body(refs.to_string()), file(UPDATER_BLOB), CANONICAL_LINK);
+                let held = eligible(&f);
+                assert!(
+                    why(&held).starts_with(&format!("tag {TAG} lookup unresolved upstream: ")),
+                    "{suffix:?}: {held:?}"
+                );
+                assert_eq!(f.release_reads(), [MATCHING_REFS]);
+            }
+        }
+    }
+
+    #[test]
+    fn an_invalid_utf8_matching_refs_body_is_unresolved() {
+        let mut body = format!(r#"[{{"ref":"refs/tags/{TAG}-"#).into_bytes();
+        body.extend_from_slice(b"\xff\"}]");
+        let f = forge(Reply::Bytes(body), file(UPDATER_BLOB), CANONICAL_LINK);
+        let held = eligible(&f);
+        assert!(
+            why(&held).starts_with(&format!("tag {TAG} lookup unresolved upstream: "))
+                && why(&held).contains("UTF-8"),
+            "{held:?}"
+        );
+        assert_eq!(f.release_reads(), [MATCHING_REFS]);
     }
 
     #[test]
@@ -3879,7 +3945,6 @@ if [ "$rc" = 0 ]; then cat "$r"; else cat "$r" >&2; exit "$rc"; fi"#,
     #[test]
     fn an_incomplete_or_malformed_matching_refs_listing_is_unresolved() {
         for reply in [
-            Reply::MorePages("[]".into()),
             Reply::Body(json!({"ref": format!("refs/tags/{TAG}")}).to_string()),
             Reply::Body(json!([{"ref": format!("refs/tags/{TAG}")}, {}]).to_string()),
             Reply::Body(json!([{"ref": "refs/tags/unrelated"}]).to_string()),
