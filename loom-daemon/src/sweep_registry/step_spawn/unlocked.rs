@@ -1,15 +1,13 @@
 //! A step spawn that releases the registry lock around its slow parts
 //! (#11909, the #11961 review): the work finder's step tick calls this.
 //!
-//! [`SweepRegistry::spawn_step`] holds `&mut self` from the role's resolvers
-//! to the recorded child. Two of its parts can take seconds: the runtime
-//! admission's private-clone containment (#8787, Docker) and a non-Builder
-//! step's pre-claim (`lease pr claim`, forge reads and a write). Run under the
-//! lock they would stall every other registry user: the reaper, IPC, the
-//! status surface. So, as `private_dispatch::prepare` does for sweeps:
+//! Runtime admission can probe a container, and a non-Builder pre-claim
+//! can read and write the forge. Neither may hold up the reaper, IPC or
+//! status readers waiting for the registry.
 //!
-//! 1. **locked**: the roll gate, and a copy of the configuration;
-//! 2. **unlocked**: the captain's claim when fleet dispatch is on
+//! 1. **locked**: the roll gate and a copy of the configuration;
+//! 2. **unlocked**: the Builder worktree compatibility check, then the captain's
+//!    claim when fleet dispatch is on
 //!    ([`captain_claim`], #12450: a refusal ends here, with no forge call),
 //!    a Builder step's landed check ([`landed_at_spawn`],
 //!    #12251), then the role's resolvers, containment included, then a
@@ -148,6 +146,14 @@ impl SweepRegistry {
             }
             reg.config.clone()
         };
+        if role == StepRole::Builder {
+            if let Err(e) = blocking(|| config.check_builder_worktree()) {
+                return Err(refuse(StepRefusal::new(
+                    crate::step_dispatch::tick::REFUSAL_INSTALL_INCOMPATIBLE,
+                    e.to_string(),
+                )));
+            }
+        }
         let inputs = request.inputs.clone();
         match blocking(|| captain_claim(&config.workspace_root, item, role, inputs.as_ref())) {
             Ok(Some(granted)) => {
@@ -268,7 +274,7 @@ impl SweepRegistry {
                         .map_err(|e| StepRefusal::new("roll_paused", e))?;
                     if role == StepRole::Builder {
                         lap(&mut timings.launch);
-                        let result = reg.pre_claim_step(item, role, &sweep_id, launch.runtime());
+                        let result = reg.pre_claim_builder_step(item, &sweep_id);
                         lap(&mut timings.claim);
                         result?;
                         claimed = true;
@@ -304,11 +310,10 @@ mod tests {
     use serial_test::serial;
     use tempfile::tempdir;
 
-    /// The unlocked path launches and tracks a step exactly as `spawn_step`
-    /// does, and a held item is refused before anything runs.
+    /// Launch and track a step, then refuse a separate item whose lock is held.
     #[test]
     #[serial]
-    fn the_unlocked_spawn_launches_and_refuses_like_the_locked_one() {
+    fn the_spawn_launches_a_step_and_refuses_a_held_item() {
         let dir = tempdir().unwrap();
         let (reg, record) = fixture_registry(dir.path());
         crate::sweep_registry::test_support::write_lock_owner(
