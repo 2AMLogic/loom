@@ -20,6 +20,7 @@ use crate::telemetry::ops::{MetricName, MetricPoint};
 use crate::tokens_pool::private_workspace::{reader_image, SeatVolumeSamples, SeatVolumeUsage};
 use crate::tokens_pool::session_image;
 use std::path::Path;
+#[cfg(test)]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -346,7 +347,6 @@ mod seat_volume_tests {
     use crate::observability::queue::QueueSink;
     use crate::telemetry::TelemetryEnvelope;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
 
     /// A root whose session image configuration is refused, so a walk started
     /// against it returns before its first Docker request.
