@@ -716,6 +716,7 @@ case " $* " in
   *"/pulls/"*)
     case " $* " in
       *" --jq .body ") [ -f "$D/pullbody" ] || exit 1; cat "$D/pullbody" ;;
+      *" --jq .comments ") [ -f "$D/pullcomments" ] || exit 1; cat "$D/pullcomments" ;;
       *) echo "$*" >> "$D/pulled"; cat "$D/pull" 2>/dev/null || echo "" ;;
     esac ;;
   *"/status"*) [ -f "$D/status" ] || exit 1; cat "$D/status" ;;
@@ -2656,6 +2657,11 @@ mod no_change_hold;
 
 #[path = "cancelled_ci_tests.rs"]
 mod cancelled_ci;
+
+// ---- the protected second review's record (#17488) ----------------------
+
+#[path = "second_review_tests.rs"]
+mod second_review;
 /// #11950 review: a Champion that claimed with `--step champion_promote`
 /// fences and releases its own lease with plain `--role champion` (default
 /// step `champion_merge`) from the same host and sweep.

@@ -101,6 +101,29 @@
 //! a head except through `backstop-clear`, which rewrites the records inside
 //! `WINDOW_HOURS`; an older record at the same head survives it.
 
+//! ## The independent second review (#17488)
+//!
+//! A protected PR (`loom:pr` + `loom:blocked`, Champion's hold in
+//! `champion:protected-merge state=waiting`) is approved by one runtime and
+//! waits for another's (#16709). A Judge drawn for that second review ends
+//! with the PR in the same label shape whether it approved or not, so the
+//! rule above (`loom:review-requested`, no verdict label) never saw its
+//! passes: one stalled PR took fourteen dispatches in five days and kept
+//! none of them. Now a Judge `release` or `reap` that finds the held shape
+//! asks the two-runtime proof what the pass still owed at the PR's head
+//! (`verdict_gate::independent::second_review_debt`, the probe's
+//! own rule over the trusted comments): a pass that ran and left the review
+//! owing writes the no-verdict record with `review=second` added, and a
+//! reaped one adds `reaped=<reason>` as for any pass. The first runtime's
+//! approval alone never settles it; a bound approval of this very session
+//! does. A pass whose evidence could not be read writes nothing and says so.
+//! The record feeds both holds above as an ordinary one does, so a head
+//! that keeps missing its second review is held from Judge, then held for
+//! the operator with the passes named. A session that never reached the
+//! review — its eligibility probe failed before the claim, say — is reaped
+//! with a reason of its own ([`crate::pr_lease_reap::REASON_PROBE_FAILED`])
+//! and leaves only that reason on the record: nothing counts it.
+//!
 //! ## Unreplaced cancellations (#17037)
 //!
 //! A job that hits its time limit ends its check run `completed`/`cancelled`:
@@ -523,6 +546,28 @@ pub fn ended_without_verdict<S: AsRef<str>>(open: bool, labels: &[S]) -> bool {
     open && has(REVIEW_LABEL) && !VERDICT_LABELS.iter().any(|v| has(v))
 }
 
+/// The label shape of a protected PR waiting for its independent second
+/// review (#16709): approved, held, and asking for no other review — the
+/// shape the dispatcher draws a Judge for on another runtime, and the one a
+/// second-runtime approval leaves standing. Whether a pass on it still owed
+/// the review is the two-runtime proof's answer
+/// (`verdict_gate::independent::second_review_debt`).
+#[must_use]
+pub fn second_review_pending(open: bool, labels: &[String]) -> bool {
+    open && crate::verdict_gate::independent::approved_hold_labels(labels)
+}
+
+/// Which of a PR's Judge reviews a no-verdict record counts (#17488).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Review {
+    /// A review of a PR asking for one (`loom:review-requested`).
+    #[default]
+    First,
+    /// The independent second review of a protected hold (#16709): the PR
+    /// already carries one runtime's approval and waits for another's.
+    Second,
+}
+
 /// The fields a no-verdict release appends to its marker (leading space).
 #[must_use]
 pub fn released_fields<S: AsRef<str>>(head: &str, labels: &[S]) -> String {
@@ -536,21 +581,66 @@ pub fn refused_fields<S: AsRef<str>>(head: &str, labels: &[S], token: &str) -> S
     format!("{} refused={token}", released_fields(head, labels))
 }
 
-/// The fields the daemon's reap of a terminated Judge appends (#11931): the
-/// no-verdict record plus `reaped=<reason>`. `reason` is reduced to
-/// `[a-z0-9]` so it can never break the marker.
+/// `reason` as a `reaped=` token: `[a-z0-9]` only, so it can never break the
+/// marker; `unknown` when nothing is left.
 #[must_use]
-pub fn reaped_fields<S: AsRef<str>>(head: &str, labels: &[S], reason: &str) -> String {
+pub fn reaped_token(reason: &str) -> String {
     let reason: String = reason
         .chars()
         .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
         .collect();
-    let reason = if reason.is_empty() {
-        "unknown"
+    if reason.is_empty() {
+        "unknown".into()
     } else {
-        &reason
-    };
-    format!("{} reaped={reason}", released_fields(head, labels))
+        reason
+    }
+}
+
+/// The fields the daemon's reap of a terminated Judge appends (#11931): the
+/// no-verdict record plus `reaped=<reason>`.
+#[must_use]
+pub fn reaped_fields<S: AsRef<str>>(head: &str, labels: &[S], reason: &str) -> String {
+    format!("{} reaped={}", released_fields(head, labels), reaped_token(reason))
+}
+
+/// The fields a second review's no-verdict record appends (#17488): the
+/// ordinary record with `review=second` added, so every reader can tell the
+/// pass that kept a protected merge waiting from an ordinary one.
+#[must_use]
+pub fn second_review_fields<S: AsRef<str>>(head: &str, labels: &[S]) -> String {
+    format!("{} review=second", released_fields(head, labels))
+}
+
+/// [`refused_fields`] for a second review (#17488).
+#[must_use]
+pub fn second_review_refused_fields<S: AsRef<str>>(
+    head: &str,
+    labels: &[S],
+    token: &str,
+) -> String {
+    format!("{} refused={token} review=second", released_fields(head, labels))
+}
+
+/// [`reaped_fields`] for a second review (#17488).
+#[must_use]
+pub fn second_review_reaped_fields<S: AsRef<str>>(
+    head: &str,
+    labels: &[S],
+    reason: &str,
+) -> String {
+    format!(
+        "{} reaped={} review=second",
+        released_fields(head, labels),
+        reaped_token(reason)
+    )
+}
+
+/// The fields a reap of a second review the session never reached appends
+/// (#17488): the reason alone. No `verdict=none`, so [`parse`] reads no
+/// record and no hold counts it; the PR still says why the lease ended.
+#[must_use]
+pub fn unattempted_fields(reason: &str) -> String {
+    format!(" reaped={}", reaped_token(reason))
 }
 
 /// One no-change record: the head and label digest the pass left behind.
@@ -567,6 +657,9 @@ pub struct NoVerdict {
     /// Whose pass this was. The windowed hold counts [`PassRole::Judge`] only;
     /// the per-head bound ([`no_change_passes`]) counts both.
     pub role: PassRole,
+    /// Which Judge review the pass was (#17488); a Doctor's is always
+    /// [`Review::First`].
+    pub review: Review,
 }
 
 /// Parse a comment body's first line as a no-change release record: a Judge
@@ -598,6 +691,11 @@ pub fn parse(body: &str) -> Option<NoVerdict> {
         refused: field("refused").map(str::to_string),
         reaped: field("reaped").map(str::to_string),
         role,
+        review: if field("review") == Some("second") {
+            Review::Second
+        } else {
+            Review::First
+        },
     })
 }
 
@@ -662,31 +760,47 @@ pub fn reaches_hold(passes: usize, more: usize, limit: usize) -> bool {
 pub struct Pass {
     pub role: PassRole,
     /// `no verdict` (Judge) or `no change` (Doctor), with `reaped=<reason>`
-    /// appended when the role runner ended the pass.
+    /// appended when the role runner ended the pass, and the review named
+    /// when it was a protected hold's second one.
     pub outcome: String,
     pub at: DateTime<Utc>,
+    /// The pass was a protected hold's independent second review (#17488).
+    pub second_review: bool,
 }
 
 impl Pass {
     /// The counted pass a record describes.
     #[must_use]
     pub fn of(at: DateTime<Utc>, record: &NoVerdict) -> Self {
-        Self::now(record.role, record.reaped.as_deref(), at)
+        Self::at(record.role, record.review, record.reaped.as_deref(), at)
     }
 
     /// The pass a release or a reap is writing: `reaped` names why the role
     /// runner ended it, when it did.
     #[must_use]
     pub fn now(role: PassRole, reaped: Option<&str>, at: DateTime<Utc>) -> Self {
+        Self::at(role, Review::First, reaped, at)
+    }
+
+    fn at(role: PassRole, review: Review, reaped: Option<&str>, at: DateTime<Utc>) -> Self {
         let mut outcome = match role {
             PassRole::Judge => "no verdict",
             PassRole::Doctor => "no change",
         }
         .to_string();
+        if role == PassRole::Judge && review == Review::Second {
+            outcome.push_str(" (independent second review)");
+        }
         if let Some(reason) = reaped {
             outcome.push_str(&format!(" (reaped={reason})"));
         }
-        Self { role, outcome, at }
+        let second_review = role == PassRole::Judge && review == Review::Second;
+        Self {
+            role,
+            outcome,
+            at,
+            second_review,
+        }
     }
 }
 
@@ -1135,6 +1249,17 @@ pub fn hold_comment(hold: &Hold, passes: &[Pass], ci: Option<&HeadCi>, limit: us
             pass.role.as_str(),
             pass.outcome,
             pass.at.to_rfc3339()
+        ));
+    }
+    if passes.iter().any(|p| p.second_review) {
+        out.push_str(&format!(
+            "\n**Independent second review stalled (#16709).** This PR is held for a protected \
+             merge: head `{short}` carries one runtime's approval and needs another's before it \
+             can merge. The passes above marked *independent second review* were drawn for that \
+             second approval and ended without a verdict, so the merge keeps waiting. Check the \
+             runtime that keeps failing — its session's `loom-daemon`, its provider — before \
+             removing the hold; a bound approval from a second runtime ends the review on its \
+             own.\n"
         ));
     }
     out.push_str(&format!(

@@ -90,6 +90,7 @@ use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 use crate::sweep_registry::step_lease_owner::{
     parse_role_lease_rows, role_lease_fields, RoleLeaseFields, RoleLeaseKind, RoleLeaseRow,
 };
+use crate::verdict_gate::independent::{Reviewer, SecondReviewDebt};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 
@@ -1924,8 +1925,8 @@ impl Ctx {
             }
             pr_state.get_or_init(|| self.gh.pr_head(self.pr())).clone()
         };
-        // The no-change records this release wrote: `(head, role)` each.
-        let mut recorded: Vec<(String, crate::judge_backstop::PassRole)> = Vec::new();
+        // The no-change records this release wrote, as the marker will carry them.
+        let mut recorded: Vec<crate::judge_backstop::NoVerdict> = Vec::new();
         for row in &rows {
             // Our own lease, whatever step it named (ownership ignores it).
             let holder = match parse_record(&row.body) {
@@ -1939,6 +1940,10 @@ impl Ctx {
             // A Doctor's lease carries the head it found (#15967): a pass
             // that pushed left it and records nothing.
             let claimed_head = lease_head(&row.body);
+            // #17488: a Judge on a held approval is the protected second
+            // review; what the pass still owed is asked of the PR's trusted
+            // comments, by the session this lease names.
+            let owed = |head: &str| self.second_review_debt(head, &holder);
             let extra = match reaped {
                 None => {
                     let skipped = crate::judge_backstop::skipped_for_pending_ci(skip_reason);
@@ -1953,6 +1958,7 @@ impl Ctx {
                                 .exempts(skipped)
                         },
                         claimed_head.as_deref(),
+                        owed,
                     )
                 }
                 Some(reason) => backstop::reaped_release_fields(
@@ -1960,6 +1966,7 @@ impl Ctx {
                     pr_state_of(),
                     reason,
                     claimed_head.as_deref(),
+                    owed,
                 ),
             };
             let record = crate::judge_backstop::parse(&holder.released_marker_with(&extra));
@@ -1990,7 +1997,7 @@ impl Ctx {
                 // #15967: a no-change record landed (a gate-refused pass is
                 // not one); the per-head bound counts it below.
                 if let Some(record) = record.filter(|r| r.refused.is_none()) {
-                    recorded.push((record.head, record.role));
+                    recorded.push(record);
                 }
                 // Ownership ignores step tags so older leases can still be
                 // released. Telemetry requires a confirmed merge step on
@@ -2026,8 +2033,31 @@ impl Ctx {
             self.cancelled_ci(skip, pr_state.get().and_then(Option::as_ref));
         }
         self.say(&release_summary(verb, released, already_released, stopped));
-        self.no_change_hold(pr_state.get().and_then(Option::as_ref), &rows, &recorded, reaped);
+        self.no_change_hold(pr_state.get().and_then(Option::as_ref), &rows, &recorded);
         (EXIT_HELD, released)
+    }
+
+    /// #17488: what the Judge pass of `holder` still owed the protected second
+    /// review at `head` ([`crate::verdict_gate::independent::second_review_debt`]).
+    /// Evidence that could not be read is said here — the release's own
+    /// stderr — so it never reads as a confirmed miss, and nothing is recorded.
+    fn second_review_debt(&self, head: &str, holder: &Identity) -> SecondReviewDebt {
+        let debt = self.gh.second_review_debt(
+            self.pr(),
+            &self.policy,
+            head,
+            &Reviewer {
+                session: &holder.sweep,
+                runtime: holder.runtime.as_deref(),
+            },
+        );
+        if let SecondReviewDebt::Unread(why) = &debt {
+            self.say(&format!(
+                "SECOND_REVIEW: what this pass still owed the protected second review at head \
+                 {head} could not be read ({why}); no no-verdict record written (#17488)"
+            ));
+        }
+        debt
     }
 
     /// #15967: the per-head bound. A no-change record this release wrote at
@@ -2041,8 +2071,7 @@ impl Ctx {
         &self,
         pr_state: Option<&(bool, String, Vec<String>)>,
         rows: &[RoleLeaseRow],
-        recorded: &[(String, crate::judge_backstop::PassRole)],
-        reaped: Option<&str>,
+        recorded: &[crate::judge_backstop::NoVerdict],
     ) {
         use crate::judge_backstop as rules;
         use rules::{Hold, Pass};
@@ -2071,11 +2100,7 @@ impl Ctx {
         }
         let now = (self.now)();
         let mut evidence: Vec<Pass> = passes.iter().map(|(at, nv)| Pass::of(*at, nv)).collect();
-        evidence.extend(
-            recorded
-                .iter()
-                .map(|(_, role)| Pass::now(*role, reaped, now)),
-        );
+        evidence.extend(recorded.iter().map(|nv| Pass::of(now, nv)));
         evidence.sort_by_key(|p| p.at);
         let count = evidence.len();
         let ci = self.gh.head_ci(head);
@@ -2085,7 +2110,7 @@ impl Ctx {
                 .as_ref()
                 .map_or_else(|| rules::CI_UNREADABLE.to_string(), |c| c.fingerprint.clone()),
             count,
-            role: recorded[0].1,
+            role: recorded[0].role,
             released: None,
         };
         let body = rules::hold_comment(&hold, &evidence, ci.as_ref(), limit);

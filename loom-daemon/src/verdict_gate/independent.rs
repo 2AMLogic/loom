@@ -203,7 +203,7 @@ fn waiting_protected_head(bodies: &[String]) -> Option<String> {
 
 /// The verdict writer only needs protected-review evidence while the PR is
 /// approved and held. Champion may have released the hold between reads.
-pub(super) fn approved_hold_labels(labels: &[String]) -> bool {
+pub(crate) fn approved_hold_labels(labels: &[String]) -> bool {
     let has = |want: &str| labels.iter().any(|label| label == want);
     has("loom:pr")
         && crate::work_finder::is_blocked_hold(labels)
@@ -644,6 +644,94 @@ pub fn second_review_wanted(comments: &[Value], hold_head: &str) -> Option<Secon
             })
         }
         _ => None,
+    }
+}
+
+/// What a Judge pass on a held approval owes the protected second review at
+/// its end (#17488). The dispatcher's question
+/// ([`second_review_wanted`]) is asked of the same trusted comments, with
+/// one answer added for the pass itself: its own bound approval of the head
+/// is a pass that delivered, whatever the proof still lacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecondReviewDebt {
+    /// The review is still owed at this head: a pass that ran and ended here
+    /// reached no second verdict.
+    Wanted,
+    /// Nothing is owed: this pass's own bound approval stands, the proof is
+    /// complete, or the hold no longer waits at this head.
+    Settled,
+    /// The evidence could not be read: neither a miss nor a delivery.
+    Unread(String),
+}
+
+/// The session whose Judge pass is ending, as its lease records it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reviewer<'a> {
+    /// The dispatch id (`sweep=`): `step-judge-<pr>-<epoch>` for a daemon
+    /// step, anything else for an attended session.
+    pub session: &'a str,
+    /// The runtime the daemon admitted for the session (`runtime=` on its
+    /// pre-claimed lease); `None` for an attended session, whose approval
+    /// nothing binds.
+    pub runtime: Option<&'a str>,
+}
+
+/// Whether a pass of `reviewer` posted an approval of `head` the proof
+/// counts: an approval comment attributed to its `(runtime, session)`, bound
+/// to its one dispatch record posted before it. `None` for a reviewer with
+/// no runtime. Pure.
+#[must_use]
+fn delivered_second_review(comments: &[Value], head: &str, reviewer: &Reviewer<'_>) -> bool {
+    let Some(runtime) = reviewer.runtime else {
+        return false;
+    };
+    let Ok(re) = regex::Regex::new(VERDICT_RE) else {
+        return false;
+    };
+    let attribution = Attribution {
+        runtime: runtime.to_string(),
+        session: reviewer.session.to_string(),
+    };
+    let records = dispatch_records(comments);
+    comments.iter().any(|c| {
+        let Some(body) = c.get("body").and_then(Value::as_str) else {
+            return false;
+        };
+        let (approved, _) = verdicts_at(body, head, &re);
+        approved
+            && !approval_pending(body)
+            && comment_attribution(c) == Some(attribution.clone())
+            && bound(&attribution, c.get("id").and_then(Value::as_u64), &records)
+    })
+}
+
+/// What the Judge pass of `reviewer` still owes the protected second review
+/// at `head` (#17488), from the PR's trusted comments (`None` when they
+/// could not be read). Nothing is owed unless Champion's hold waits at that
+/// very head: a head that moved, or a hold reassessed since, follows its own
+/// path. Pure.
+#[must_use]
+pub fn second_review_debt(
+    comments: Option<&[Value]>,
+    head: &str,
+    reviewer: &Reviewer<'_>,
+) -> SecondReviewDebt {
+    let Some(comments) = comments else {
+        return SecondReviewDebt::Unread("the PR's trusted comments could not be read".into());
+    };
+    let bodies = crate::comment_trust::records::bodies(comments);
+    let Some(waiting) = waiting_protected_head(&bodies) else {
+        return SecondReviewDebt::Settled;
+    };
+    if !same_sha(&waiting, head) {
+        return SecondReviewDebt::Settled;
+    }
+    if delivered_second_review(comments, head, reviewer) {
+        return SecondReviewDebt::Settled;
+    }
+    match second_review_wanted(comments, head) {
+        Some(_) => SecondReviewDebt::Wanted,
+        None => SecondReviewDebt::Settled,
     }
 }
 

@@ -1034,6 +1034,33 @@ only when an App-authored record like this names its session and runtime.
   `ci=-` and released by a new head only), and `LOOM_JUDGE_BACKSTOP=0` turns the hold off
   with the rest of the backstop. Rules: `loom-daemon/src/judge_backstop.rs`,
   `cli/pr_lease.rs`, `step_dispatch/hold_release.rs`.
+- **The independent second review (#17488).** A protected PR — `loom:pr` +
+  `loom:blocked`, Champion's hold in `champion:protected-merge
+  state=waiting` — wears the same labels after its second-runtime Judge
+  whether that Judge approved or not, so the first backstop rule above
+  (which needs `loom:review-requested`) never recorded those passes: one PR
+  took fourteen dispatches in five days and kept a trace of none. A Judge
+  `release` or `reap` that finds the held shape now asks the two-runtime
+  proof what the pass still owed at the PR's head — the trusted comments,
+  read whole (a listing shorter than the PR's comment count is no answer),
+  by the rule `forge verdict-proof --protected-second-review` uses. A pass
+  that ran and left the review owing writes the ordinary record with
+  `review=second` added: `head=<sha> verdict=none labels=<digest>
+  review=second [reaped=<reason>]`, or `refused=<token> review=second` for
+  a verdict a gate refused. The first runtime's approval alone never
+  settles a pass; a bound approval of the releasing session itself does,
+  even when the proof is still one runtime short (a legacy first approval).
+  A hold that waits at another head, one reassessed since, or evidence that
+  could not be read records nothing (`SECOND_REVIEW: … could not be read`
+  on the release's stderr). The record feeds the windowed hold and the
+  per-head bound exactly as an ordinary one — the step draw holds a
+  second-review Judge on it like any other — so a head that keeps missing
+  its second review is held from Judge after one pass, then held for the
+  operator with the passes marked *independent second review* and a note on
+  what the merge is waiting for. A session that never reached the review is
+  not a pass: see `probe_failed` below. Rules:
+  `loom-daemon/src/judge_backstop.rs`, `verdict_gate/independent.rs`
+  (`second_review_debt`), `cli/pr_lease.rs`.
 - **Unreplaced cancellations (#17037).** A job that hits its time limit ends
   its check run `completed`/`cancelled`: nothing is running, yet
   `forge wait-checks` has no verdict to settle on, so a Judge pass reads
@@ -1093,7 +1120,16 @@ only when an App-authored record like this names its session and runtime.
   no-verdict record at all and counts toward
   neither the 1 h / 4 h ladder nor the window cap: the backstop bounds
   re-runs of a Judge that ran and ended without a verdict (`exited`,
-  `timeout`), not a runtime fault unrelated to the PR. A record from an
+  `timeout`), not a runtime fault unrelated to the PR. `probe_failed`
+  (#17488) is one of them, and the only one read off the step's own outcome
+  line: a Judge step that reported `failed` / `probe_failed` failed a gate
+  before its claim (the issue read, or the protected second review's
+  eligibility probe — a session container whose `loom-daemon` predates
+  `--protected-second-review` answers exit 2), so it reviewed nothing
+  however long it ran. On a held approval that reap still writes its reason
+  (`reaped=probefailed`, the reap tokens' spelling, and no `verdict=none`),
+  so the PR shows a dispatch that never reached the review without counting
+  it. A record from an
   earlier dispatch of the item grants nothing: the step's own section of the
   log is what is read. The skip goes further than the
   release-side exemptions above: a gate-refused pass still writes a record

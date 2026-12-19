@@ -74,14 +74,24 @@ pub const REASON_RATE_LIMITED: &str = crate::step_dispatch::outcome_ledger::RATE
 pub const REASON_SANDBOX_UNAVAILABLE: &str =
     crate::step_dispatch::outcome_ledger::SANDBOX_UNAVAILABLE;
 
+/// The reap reason of a Judge step whose own outcome line was `failed` /
+/// `probe_failed` (#17488): every Judge contract runs its gates — the
+/// issue read, the protected second review's eligibility probe — before
+/// `lease pr claim`, so a failed probe means the session never took the
+/// claim and reviewed nothing. One stalled protected PR took fourteen such
+/// dispatches in five days on a runtime whose session ran an older daemon
+/// than its prompt required; each was reaped as `exited`, the word a pass
+/// that ran earns.
+pub const REASON_PROBE_FAILED: &str = "probe_failed";
+
 /// Whether a reap `reason` says the run ended on a fault that is not the
 /// PR's: the seat refused it (`seat_busy`), its launch was rejected, the
-/// provider was exhausted or rate-limited, or its sandbox refused every
-/// tool call. Such a pass reviewed nothing the PR is answerable for, so a
-/// Judge's reap writes no no-verdict record for it (#14951, #16163,
-/// #16599); the backstop bounds re-runs of a Judge that *ran* and ended
-/// without a verdict (`exited`, `timeout`), not a runtime fault that is
-/// unrelated to the PR.
+/// provider was exhausted or rate-limited, its sandbox refused every tool
+/// call, or its Judge failed a gate before claiming. Such a pass reviewed
+/// nothing the PR is answerable for, so a Judge's reap writes no no-verdict
+/// record for it (#14951, #16163, #16599, #17488); the backstop bounds
+/// re-runs of a Judge that *ran* and ended without a verdict (`exited`,
+/// `timeout`), not a runtime fault that is unrelated to the PR.
 #[must_use]
 pub fn reason_never_reviewed(reason: &str) -> bool {
     matches!(
@@ -90,6 +100,7 @@ pub fn reason_never_reviewed(reason: &str) -> bool {
             | REASON_PROVIDER_EXHAUSTED
             | REASON_RATE_LIMITED
             | REASON_SANDBOX_UNAVAILABLE
+            | REASON_PROBE_FAILED
             | crate::session_exec::refusal::SEAT_BUSY_REASON
     )
 }
