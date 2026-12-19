@@ -56,51 +56,62 @@ run_claude_with_reply() {
     # The retry monitor consumes the forwarded streams. Its SIGINT goes to
     # this direct child of the wrapper, which forwards it to the running CLI.
     "$LOOM_PYTHON" -c '
-import os, signal, socket, subprocess, sys, threading
+import contextlib, selectors, signal, socket, subprocess, sys
 
 monitor, tag = sys.argv[1], sys.argv[2].encode()
-# A half-close after wait() drains everything Claude wrote even when one
-# of its children inherited stdout. No temporary copy or in-band delimiter.
-reader, writer = socket.socketpair()
-with open(monitor, "ab", buffering=0) if monitor else open(os.devnull, "wb") as log:
-    # For retries the wrapper already has a combined-output monitor.
-    # Forward stderr separately so it can never supply the terminal line.
-    def forward(source, destination, capture):
-        partial, last = bytearray(), b""
-        while data := source.recv(65536):
-            destination.write(data)
-            destination.flush()
-            if monitor:
-                log.write(data)
-            if capture:
+# Keep the writer ends in the capture process. Once Claude exits, shut
+# them down to drain pending bytes even if a residual child inherited them.
+stdout_reader, stdout_writer = socket.socketpair()
+stderr_reader, stderr_writer = socket.socketpair() if monitor else (None, None)
+writers = [stdout_writer]
+with selectors.DefaultSelector() as ready, (open(monitor, "ab", buffering=0) if monitor else contextlib.nullcontext()) as log:
+    ready.register(stdout_reader, selectors.EVENT_READ)
+    if stderr_reader is not None:
+        ready.register(stderr_reader, selectors.EVENT_READ)
+        writers.append(stderr_writer)
+    # Preserve the descriptors the shell would have passed to Claude.
+    child = subprocess.Popen(["claude", *sys.argv[3:]],
+                             stdout=stdout_writer, stderr=stderr_writer,
+                             close_fds=False)
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda sig, frame: child.send_signal(sig))
+
+    partial, last = bytearray(), b""
+    while ready.get_map():
+        if child.poll() is not None:
+            for writer in writers:
+                writer.shutdown(socket.SHUT_WR)
+                writer.close()
+            writers.clear()
+
+        for key, _ in ready.select(timeout=0.1):
+            source = key.fileobj
+            data = source.recv(65536)
+            if not data:
+                ready.unregister(source)
+                source.close()
+                continue
+            # The retry monitor receives the combined output, as with tee.
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+            if log is not None:
+                try:
+                    log.write(data)
+                except OSError as error:
+                    print(f"[claude-wrapper] cannot write retry monitor: {error}", file=sys.stderr)
+                    log = None
+            if source is stdout_reader:
                 partial.extend(data)
                 if b"\n" in data:
                     *lines, partial = partial.split(b"\n")
                     last = next((line for line in reversed(lines) if line.strip()), last)
-        return partial if partial.strip() else last
 
-    err_reader, err_writer = socket.socketpair() if monitor else (None, None)
-    child = subprocess.Popen(["claude", *sys.argv[3:]], stdout=writer, stderr=err_writer)
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, lambda sig, frame: child.send_signal(sig))
-    def finish():
-        child.wait()
-        writer.shutdown(socket.SHUT_WR)
-        if err_writer:
-            err_writer.shutdown(socket.SHUT_WR)
-    waiter = threading.Thread(target=finish)
-    waiter.start()
-    if err_reader:
-        errors = threading.Thread(target=forward, args=(err_reader, sys.stdout.buffer, False))
-        errors.start()
-    last = forward(reader, sys.stdout.buffer, True)
-    waiter.join()
-    if err_reader:
-        errors.join()
-    if child.returncode == 0:
+    code = child.wait()
+    if code == 0:
+        last = partial if partial.strip() else last
         sys.stderr.buffer.write(b"\n# LOOM_CLAUDE_STDOUT_BEGIN " + tag + b"\n" + last
                                 + b"\n# LOOM_CLAUDE_STDOUT_END " + tag + b"\n")
-    sys.exit(child.returncode if child.returncode >= 0 else 128 - child.returncode)
+    sys.exit(code if code >= 0 else 128 - code)
 ' "$1" "$_reply_id" "${@:2}"
 }
 

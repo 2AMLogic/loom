@@ -485,15 +485,19 @@ import os, pathlib, signal, subprocess, sys, time
 
 wrapper, root = sys.argv[1], pathlib.Path(sys.argv[2])
 cli, pidfile = root / "claude", root / "capture.pid"
-for cancel in (False, True):
+for cancel, reply in (
+    (False, b"reply without final newline"),
+    (False, b"previous line\ncurrent reply\n \n\t"),
+    (True, b""),
+):
     # On a normal exit the sleeper deliberately inherits the stdout pipe.
     command = 'echo $$ > "$PIDFILE"; exec sleep 60' if cancel else (
-        'sleep 60 & echo $! > "$PIDFILE"; printf "reply without final newline"'
+        'sleep 60 & echo $! > "$PIDFILE"; printf "%s" "$REPLY"; printf "stderr diagnostic\\n" >&2'
     )
     cli.write_text("#!/bin/sh\n" + command + "\n")
     cli.chmod(0o755)
     env = dict(PATH=f"{root}:/usr/bin:/bin", HOME=str(root), PIDFILE=str(pidfile),
-               LOOM_CLAUDE_REPLY_ID="fixture", TMPDIR=str(cli))
+               LOOM_CLAUDE_REPLY_ID="fixture", TMPDIR=str(cli), REPLY=reply.decode())
     run = subprocess.Popen([wrapper, "--loom-capture-reply", "-p", "fixture"], env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     try:
@@ -512,8 +516,9 @@ for cancel in (False, True):
         if cancel:
             assert run.returncode != 0 and b"LOOM_CLAUDE_STDOUT_END" not in stderr, stderr
         else:
-            assert run.returncode == 0 and stdout == b"reply without final newline", stderr
-            assert b"\nreply without final newline\n# LOOM_CLAUDE_STDOUT_END fixture\n" in stderr, stderr
+            assert run.returncode == 0 and stdout == reply, stderr
+            last = reply.rstrip().splitlines()[-1]
+            assert b"\n" + last + b"\n# LOOM_CLAUDE_STDOUT_END fixture\n" in stderr, stderr
     finally:
         try:
             os.killpg(run.pid, signal.SIGKILL)
@@ -522,6 +527,20 @@ for cancel in (False, True):
         run.wait()
         if pidfile.exists():
             pidfile.unlink()
+
+# In retry mode the existing monitor may run out of space mid-reply.
+# Capturing the final stdout line must remain independent of that monitor.
+if pathlib.Path("/dev/full").exists():
+    cli.write_text('#!/bin/sh\nprintf "answer\\n \\n"; printf "diagnostic\\n" >&2\n')
+    env = dict(PATH=f"{root}:/usr/bin:/bin", HOME=str(root),
+               LOOM_CLAUDE_REPLY_ID="fixture", CLAUDE_WRAPPER_SOURCE_ONLY="1")
+    run = subprocess.run(
+        ["bash", "-c", 'source "$1"; run_claude_with_reply /dev/full -p fixture', "_", wrapper],
+        env=env, capture_output=True, timeout=10,
+    )
+    assert run.returncode == 0 and b"answer\n" in run.stdout, run
+    assert b"diagnostic\n" in run.stdout, run
+    assert b"\nanswer\n# LOOM_CLAUDE_STDOUT_END fixture\n" in run.stderr, run
 PY
     then
         pass "direct Claude capture reaps children on success and cancellation"
