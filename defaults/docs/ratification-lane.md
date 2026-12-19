@@ -544,12 +544,12 @@ unreadable commit. On a 404, Loom reads the relevant Git tree entries
 starting from the exact commit and reports absence only when it can verify
 the path is missing.
 
-| Comparison | Daemon log | Additional prompt detail |
-|---|---|---|
-| same blob | — | — |
-| no rubric at the target path (no tree there, or a pointer-only tree) | — | — |
-| different blob | one `WARN` naming both sources | the target path and both blob SHAs |
-| a read failed or the pinned central rubric is missing | one `WARN` naming both sources and the reason | the unverified comparison, target path and reason |
+| Comparison | Daemon log | Additional prompt detail | Key span `loom.ratification.rubric` |
+|---|---|---|---|
+| same blob | — | — | `match` |
+| no rubric at the target path (no tree there, or a pointer-only tree) | — | — | `absent` |
+| different blob | one `WARN` naming both sources | the target path and both blob SHAs | `mismatch`, with both blob SHAs |
+| a read failed or the pinned central rubric is missing | one `WARN` naming both sources and the reason | the unverified comparison, target path and reason | `failed` |
 
 The check is a diagnostic, never a gate: a repo with a retired tree is still
 reviewed while the cleanup is pending, and a failed lookup is logged and
@@ -558,6 +558,13 @@ tree. Like the checkout guidance, the note carries no review heading, verdict
 label or verdict word, so an echoed prompt cannot supply a review from it.
 The central rubric's content is never injected into the prompt; the session
 reads it from the source the note names.
+
+The log line and the note were once the only record of the comparison, and
+both stay on the host that dispatched. The class also travels on that key's
+`ratification_lane.key` span (#17499), so the store answers which dispatches
+found a stale rubric without a host read:
+[`loom.ratification.rubric`](#rubric-check-17499), and on a `mismatch` the
+two blob SHAs. A failed read's reason stays off the span.
 
 ## Tick outcome counts
 
@@ -675,6 +682,9 @@ through the ops sink, carrying
 | `loom.head_sha` | the head the key was decided at, lowercase |
 | `loom.ratification.key` | `ee` or `market` |
 | `loom.ratification.outcome` | the key's outcome token |
+| `loom.ratification.rubric` | a dispatched key only: `mismatch`, `match`, `absent` or `failed` — what the [rubric check](#stale-target-rubric-17448) found before its session (#17499) |
+| `loom.ratification.rubric.target_blob` | a `mismatch` only: the stale rubric's blob SHA in the PR's tree at that head |
+| `loom.ratification.rubric.central_blob` | a `mismatch` only: the pinned central rubric's blob SHA it was compared with |
 
 The outcome is `posted`, `superseded`, or a withheld class
 (`pre_launch_failed`, `invocation_failed`, `output_missing`,
@@ -683,9 +693,57 @@ The outcome is `posted`, `superseded`, or a withheld class
 for a missing key it did not dispatch. The host is the resource attributes
 the ops sink stamps on every envelope. Review text, reasons and marker
 bodies never reach the span. The trace and span IDs are derived from the six
-inputs ([`trace-identity.md`](trace-identity.md)), and the two keys are
-registered in the daemon's export allowlist and in the gateway collector's
-span `keep_keys` (both contract-tested), so they reach the store.
+inputs ([`trace-identity.md`](trace-identity.md)), and the span's own
+attributes are registered in the daemon's export allowlist and in the
+gateway collector's span `keep_keys` (both contract-tested), so they reach
+the store.
+
+#### Rubric check (#17499)
+
+The [rubric check](#stale-target-rubric-17448) runs before a key's session,
+so its class is known when the span is emitted, and every dispatched key's
+span carries it:
+
+- `mismatch` — the PR's tree at that head holds a rubric that is not the
+  pinned central one. The span also carries the two blob SHAs,
+  `loom.ratification.rubric.target_blob` (the stale one) and
+  `loom.ratification.rubric.central_blob` (the pinned one). This is the
+  record that the daemon's `stale target rubric: …` warning was emitted for
+  that dispatch.
+- `match` — the target tree carries the pinned central rubric, blob for blob.
+- `absent` — the target tree has no rubric at the target path, verified.
+- `failed` — the comparison could not be made: a read was shed or refused, or
+  the pinned central rubric is not in the pin's tree. This is the record
+  that `rubric not checked: …` was emitted. The reason stays off the span.
+
+A key the pass did not dispatch carries no rubric attribute: `capped`,
+`deferred`, `superseded` before its dispatch, withheld on a failed
+pre-dispatch re-read, or one whose pinned instructions could not be read
+(the check never ran). No class is invented for those. The three attributes
+do not enter the derived ids, and `ratification_lane.post_failed` carries
+none of them: the key span emitted beside it in the same pass carries that
+key's class. To see which dispatches ran against a stale target rubric:
+
+```sql
+SELECT timestamp,
+       attributes_string['loom.repo'] AS repo,
+       attributes_string['loom.pr_number'] AS pr,
+       attributes_string['loom.head_sha'] AS head,
+       attributes_string['loom.ratification.key'] AS key,
+       attributes_string['loom.ratification.outcome'] AS outcome,
+       attributes_string['loom.ratification.rubric.target_blob'] AS target_blob,
+       attributes_string['loom.ratification.rubric.central_blob'] AS central_blob
+FROM signoz_traces.signoz_index_v3
+WHERE name = 'ratification_lane.key'
+  AND attributes_string['loom.ratification.rubric'] = 'mismatch'
+  AND timestamp >= now() - INTERVAL 1 DAY
+ORDER BY timestamp DESC
+```
+
+A `mismatch` row is a session that was warned off the stale rubric; a
+`failed` row beside it is one the store cannot classify either way, so a
+count of stale-rubric dispatches that must be exact filters on `mismatch`
+and reports `failed` separately.
 
 One span per key outcome per tick means a held PR with a capped key emits
 one `capped` span per tick, per host, until the cap releases; that is the

@@ -44,7 +44,9 @@
 //! pinned commit as the sole grading input. A differing blob or failed
 //! lookup adds a warning to the log and details to the prompt. A matching
 //! rubric or a verified missing path needs no warning. The session runs in
-//! each case while cleanup (2AMLogic/2am#9747) is pending.
+//! each case while cleanup (2AMLogic/2am#9747) is pending. The class the
+//! check found travels on [`Dispatched`] to that key's `ratification_lane.key`
+//! span (#17499), so the store can say which it was without a host read.
 //!
 //! # Echoed prompt
 //!
@@ -151,6 +153,13 @@ pub struct Dispatched {
     /// Why the EE attempt failed, when it did (#15315).
     pub ee_failure: Option<AttemptFailure>,
     pub market_failure: Option<AttemptFailure>,
+    /// What each key's rubric check found (#17448), for a key whose pinned
+    /// instructions were read and whose rubric was compared (#17499): the
+    /// class the key's `ratification_lane.key` span carries. `None` for a
+    /// key not attempted, or one whose instruction fetch failed closed
+    /// before the check ran — no class is invented for it.
+    pub ee_rubric: Option<RubricFound>,
+    pub market_rubric: Option<RubricFound>,
 }
 
 impl Dispatched {
@@ -159,6 +168,15 @@ impl Dispatched {
         match key {
             Key::Ee => self.ee.as_ref(),
             Key::Market => self.market.as_ref(),
+        }
+    }
+
+    /// What `key`'s rubric check found, when it ran.
+    #[must_use]
+    pub fn rubric(&self, key: Key) -> Option<&RubricFound> {
+        match key {
+            Key::Ee => self.ee_rubric.as_ref(),
+            Key::Market => self.market_rubric.as_ref(),
         }
     }
 
@@ -233,6 +251,21 @@ pub enum RubricFound {
     /// central rubric is not in the pin's tree — and `reason` says which.
     /// Never read as absence.
     Failed(String),
+}
+
+impl RubricFound {
+    /// The class as the `ratification_lane.key` span's
+    /// `loom.ratification.rubric` carries it (#17499). The `Failed` reason
+    /// stays off the span.
+    #[must_use]
+    pub fn wire(&self) -> &'static str {
+        match self {
+            RubricFound::Absent => "absent",
+            RubricFound::Match => "match",
+            RubricFound::Mismatch { .. } => "mismatch",
+            RubricFound::Failed(_) => "failed",
+        }
+    }
 }
 
 /// The rubric comparison for one key (#17448): what [`check_rubric`] found,
@@ -568,8 +601,10 @@ impl ReviewTarget<'_> {
         result: &mut Dispatched,
         admit: impl FnOnce() -> Result<(), E>,
     ) -> Result<(), E> {
-        let (outcome, output, failure) = match fetch_pinned(self.src, pin) {
-            Err(reason) => (KeyOutcome::FailedClosed(reason), None, Some(AttemptFailure::Pin)),
+        let (outcome, output, failure, rubric_found) = match fetch_pinned(self.src, pin) {
+            Err(reason) => {
+                (KeyOutcome::FailedClosed(reason), None, Some(AttemptFailure::Pin), None)
+            }
             Ok(text) => {
                 let rubric = check_rubric(key, &text, pin, self.repo, self.head, self.src);
                 if let Some(warning) = rubric.warning() {
@@ -594,18 +629,27 @@ impl ReviewTarget<'_> {
                     (KeyOutcome::Ran(outcome), failure)
                 };
                 let output = raw.map(|out| strip_prompt_echo(&out, &prompt));
-                (result, output, failure)
+                (result, output, failure, Some(rubric.found))
             }
         };
-        let (o, raw, f) = match key {
-            Key::Ee => (&mut result.ee, &mut result.ee_output, &mut result.ee_failure),
-            Key::Market => {
-                (&mut result.market, &mut result.market_output, &mut result.market_failure)
-            }
+        let (o, raw, f, rubric) = match key {
+            Key::Ee => (
+                &mut result.ee,
+                &mut result.ee_output,
+                &mut result.ee_failure,
+                &mut result.ee_rubric,
+            ),
+            Key::Market => (
+                &mut result.market,
+                &mut result.market_output,
+                &mut result.market_failure,
+                &mut result.market_rubric,
+            ),
         };
         *o = Some(outcome);
         *raw = output;
         *f = failure;
+        *rubric = rubric_found;
         Ok(())
     }
 }
