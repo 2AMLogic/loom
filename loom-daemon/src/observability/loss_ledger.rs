@@ -145,14 +145,22 @@ impl LossLedger {
     /// retains its on-disk data and the in-memory increments can be retried.
     /// The queue holds its journal lock here to serialize independent writers.
     pub fn record_losses(&self, losses: &BTreeMap<String, u64>) {
-        if losses.is_empty() {
-            return;
-        }
         let mut guard = self.lock();
         add_counts(&mut guard.pending, losses);
+        self.flush_locked(&mut guard);
+    }
+
+    pub(super) fn flush_pending(&self) {
+        self.flush_locked(&mut self.lock());
+    }
+
+    fn flush_locked(&self, guard: &mut LedgerCounts) {
+        if guard.pending.is_empty() {
+            return;
+        }
         let result = read_counts(&self.path).and_then(|persisted| {
             guard.persisted = persisted;
-            self.persist_pending(&mut guard)
+            self.persist_pending(guard)
         });
         if let Err(error) = result {
             self.warn_write(error);
@@ -160,7 +168,9 @@ impl LossLedger {
     }
 
     pub(super) fn defer_losses(&self, losses: &BTreeMap<String, u64>) {
-        add_counts(&mut self.lock().pending, losses);
+        if !losses.is_empty() {
+            add_counts(&mut self.lock().pending, losses);
+        }
     }
 
     fn persist_pending(&self, guard: &mut LedgerCounts) -> io::Result<()> {

@@ -406,6 +406,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sender_drains_an_appendable_journal_when_compaction_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        let queue = DurableQueue::open(path.clone(), 2);
+        let offer = |id: u32| {
+            let mut entry = envelope();
+            entry.host_id = id.to_string();
+            entry
+        };
+        for i in 1..=4 {
+            queue.push_durable(offer(i)).unwrap();
+        }
+        let temporary = path.with_extension(format!("jsonl.tmp-{}", std::process::id()));
+        std::fs::create_dir(&temporary).unwrap();
+        queue.push(offer(5));
+        let sender = DurableQueue::open(path.clone(), 2);
+        let exporter = FakeExporter::new(true);
+        let status = status_cell();
+        assert_eq!(try_flush(&sender, &exporter, 1, &status).await, FlushOutcome::Sent(1));
+        let reopened = DurableQueue::open(path.clone(), 2);
+        assert_eq!(reopened.peek_batch(1)[0].host_id, "5");
+        assert_eq!(try_flush(&queue, &exporter, 1, &status).await, FlushOutcome::Sent(1));
+        assert_eq!(try_flush(&queue, &exporter, 1, &status).await, FlushOutcome::Empty);
+        assert_eq!(
+            exporter
+                .received
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|e| e.host_id.as_str())
+                .collect::<Vec<_>>(),
+            ["4", "5"]
+        );
+        let reopened = DurableQueue::open(path, 2);
+        assert!(reopened.is_empty());
+        assert_eq!(reopened.dropped_by_reason()["queue_overflow"], 3);
+    }
+
+    #[tokio::test]
+    async fn receiver_rejections_survive_a_failed_settlement_and_empty_retry() {
+        use crate::observability::exporter::BatchOutcome;
+        use crate::observability::outcome::SignalCounts;
+        use std::path::Path;
+
+        struct RejectThenBreakLock<'a>(&'a Path);
+        impl Exporter for RejectThenBreakLock<'_> {
+            async fn emit_batch(&self, _: &[TelemetryEnvelope]) -> Result<(), ExportError> {
+                unreachable!()
+            }
+            async fn emit_batch_outcome(&self, _: &[TelemetryEnvelope]) -> BatchOutcome {
+                std::fs::remove_file(self.0).unwrap();
+                std::fs::create_dir(self.0).unwrap();
+                BatchOutcome {
+                    acknowledged: 1,
+                    signals: [(
+                        "metric_data_points".into(),
+                        SignalCounts {
+                            rejected: 2,
+                            ..SignalCounts::default()
+                        },
+                    )]
+                    .into(),
+                    ..BatchOutcome::default()
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        let lock = dir.path().join("q.jsonl.lock");
+        let queue = DurableQueue::open(path.clone(), 8);
+        queue.push_durable(envelope()).unwrap();
+        let status = status_cell();
+        assert_eq!(
+            try_flush(&queue, &RejectThenBreakLock(&lock), 1, &status).await,
+            FlushOutcome::Failed
+        );
+        assert_eq!(status.snapshot().signal_counts["metric_data_points"].rejected, 2);
+        std::fs::remove_dir(lock).unwrap();
+
+        // The peer can settle the occurrence while this sender's count is
+        // still deferred. An empty flush must nevertheless persist the count.
+        let peer = DurableQueue::open(path.clone(), 8);
+        peer.ack(1);
+        let exporter = FakeExporter::new(true);
+        for _ in 0..2 {
+            assert_eq!(try_flush(&queue, &exporter, 1, &status).await, FlushOutcome::Empty);
+        }
+        let reopened = DurableQueue::open(path, 8);
+        assert_eq!(reopened.dropped_by_reason()["receiver_rejected"], 2);
+    }
+
+    #[tokio::test]
     async fn a_sender_drains_once_while_the_historical_shrink_ledger_is_unreadable() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("q.jsonl");

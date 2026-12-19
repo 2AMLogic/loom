@@ -41,29 +41,37 @@ pub struct BatchOutcome {
     pub error: Option<ExportError>,
 }
 impl BatchOutcome {
-    /// Receiver-reported counts belong to the response even if every
-    /// in-flight envelope was evicted. Envelope losses belong to the
-    /// individual queue occurrences this acknowledgement settled.
-    pub(super) fn loss_counts(&self, removed: impl Fn(usize) -> bool) -> BTreeMap<String, u64> {
+    /// Envelope losses belong to the occurrences this acknowledgement settled.
+    pub(super) fn envelope_loss_counts(
+        &self,
+        removed: impl Fn(usize) -> bool,
+    ) -> BTreeMap<String, u64> {
         let mut counts = BTreeMap::new();
         for (index, reason) in &self.envelope_losses {
             if removed(*index) {
                 *counts.entry(reason.clone()).or_default() += 1;
             }
         }
+        counts
+    }
+
+    /// Receiver counts belong to the response, even if no occurrence is settled.
+    pub(super) fn receiver_losses(&self) -> BTreeMap<String, u64> {
         let rejected = self
             .signals
             .values()
             .fold(0u64, |sum, signal| sum.saturating_add(signal.rejected));
-        if rejected > 0 {
-            counts.insert(super::loss_ledger::REASON_RECEIVER_REJECTED.to_string(), rejected);
+        if rejected == 0 {
+            return BTreeMap::new();
         }
-        counts
+        BTreeMap::from([(super::loss_ledger::REASON_RECEIVER_REJECTED.to_string(), rejected)])
     }
 
     /// All loss reasons reported by this response, before queue settlement.
     pub fn lost(&self) -> BTreeMap<String, u64> {
-        self.loss_counts(|_| true)
+        let mut counts = self.envelope_loss_counts(|_| true);
+        counts.extend(self.receiver_losses());
+        counts
     }
 
     pub fn accepted(envelopes: usize) -> Self {

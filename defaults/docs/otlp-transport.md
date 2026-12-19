@@ -63,12 +63,15 @@ routing, not loss.
 
 Writers sharing a journal serialize updates through its sibling `.lock`
 file. On Unix a handle reads only the appended bytes when a peer extends the
-same journal. Replacement or damage triggers full replay. Senders can drain
-offers held only in memory after a failed first write. An unreadable disk
-backlog stays queued for recovery. A durable offer syncs the journal file and
-any pending journal rename before it reports success. If the configured
-journal is a file symlink, its loss ledger stays beside the configured name. Use that name for migration
-and rollback.
+same journal. Replacement or damage triggers full replay. Compaction also
+prunes acknowledged history from sparse journals so short-lived processes
+can reopen them without reading a large backlog of already-sent records.
+A failed compaction can fall back to appending when the journal is intact.
+Senders can drain offers held only in memory after a failed first write.
+An unreadable disk backlog stays queued for recovery. A durable offer syncs
+the journal file and any pending rename before it reports success. If the
+configured journal is a file symlink, its loss ledger stays beside the
+configured name. Use that name for migration and rollback.
 
 **Upgrading to journal acknowledgements.** Stop the daemon and all standalone
 writers that use its queues, including active workers and scheduled one-shot
