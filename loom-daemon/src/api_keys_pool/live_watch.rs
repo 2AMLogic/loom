@@ -32,20 +32,23 @@
 //!
 //! Every other guard is shared with the exit path rather than re-implemented:
 //! the region is anchored, the `# LOOM_LAUNCH` record must say
-//! `credentialSource: "pool"` (guards 1/2), a credential failure anywhere in
-//! the region suppresses the mark (guard 4), and only provider-written lines
-//! are classified — never the agent's transcript (guard 5).
+//! `credentialSource: "pool"` (guards 1/2), and only provider-written lines
+//! are classified (guard 5). Credential failures suppress the launch-wide
+//! mark for providers that use a single decision (guard 4).
 //!
-//! A run is marked at most once per launch; the exit-time ingest then finds
-//! the mark already covering it ([`super::bad_marks::escalate_bad_for_class`])
-//! and writes nothing.
+//! Z.ai needs response-by-response handling: two exhaustions can have
+//! different scopes, a later header can refine a provisional deadline, and
+//! an observed success resets the streak. A credential failure does not
+//! invalidate earlier responses.
 
 use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use super::classify::{classify, provider_lines, Classification};
-use super::ingest::{parse_launch_record, LaunchRecord, LAUNCH_RECORD_PREFIX};
+use super::ingest::{
+    parse_launch_record, LaunchRecord, ZaiLiveEvidence, ZaiLiveLog, LAUNCH_RECORD_PREFIX,
+};
 
 /// Most bytes read from the log per poll. A freshly-watched long log (a
 /// daemon restart mid-sweep) catches up over a few ticks instead of one big
@@ -78,7 +81,7 @@ pub struct LiveExhaustion {
 pub struct LiveWatch {
     anchor: String,
     offset: u64,
-    partial: String,
+    partial: Vec<u8>,
     /// An over-long line's head was dropped: everything up to (and
     /// including) the next `\n` is that line's tail and must not be read as
     /// a fresh line (a JSON tool-result tail would otherwise classify as
@@ -88,7 +91,10 @@ pub struct LiveWatch {
     /// long as the old file is still noticed. `None` off unix.
     file_id: Option<(u64, u64)>,
     in_region: bool,
+    saw_dispatch_header: bool,
+    dispatch_ended: bool,
     record: Option<LaunchRecord>,
+    zai: Option<ZaiLiveLog>,
     credential_failure: bool,
     exhausted: bool,
     provider_tail: VecDeque<String>,
@@ -96,8 +102,8 @@ pub struct LiveWatch {
 }
 
 impl LiveWatch {
-    /// Watch the region that starts at the last line containing `anchor`
-    /// (`sweep_id=<id>`). An empty anchor means the whole log.
+    /// Watch the dispatch identified by `anchor` (`sweep_id=<id>`). Older
+    /// logs without dispatch headers use the last occurrence of the anchor.
     #[must_use]
     pub fn new(anchor: impl Into<String>) -> Self {
         let anchor = anchor.into();
@@ -119,6 +125,11 @@ impl LiveWatch {
     /// decision the first time the current launch reads as exhausted. An
     /// unreadable log is "no opinion" and is retried next poll.
     pub fn poll(&mut self, log: &Path) -> Option<LiveExhaustion> {
+        self.read_appended(log)?;
+        self.decision()
+    }
+
+    fn read_appended(&mut self, log: &Path) -> Option<()> {
         let mut file = std::fs::File::open(log).ok()?;
         let meta = file.metadata().ok()?;
         let len = meta.len();
@@ -129,58 +140,67 @@ impl LiveWatch {
             *self = Self::new(std::mem::take(&mut self.anchor));
         }
         self.file_id = file_id;
+        if self.dispatch_ended {
+            return Some(());
+        }
         file.seek(SeekFrom::Start(self.offset)).ok()?;
         let mut bytes = Vec::new();
         file.take(MAX_READ_PER_POLL).read_to_end(&mut bytes).ok()?;
         self.offset += bytes.len() as u64;
-        self.feed(&String::from_utf8_lossy(&bytes))
+        self.feed_bytes(&bytes);
+        Some(())
     }
 
     /// Feed newly appended text (pure half of [`Self::poll`]).
     pub fn feed(&mut self, appended: &str) -> Option<LiveExhaustion> {
-        let mut appended = appended;
-        if self.discarding_line {
-            // Still inside an over-long line whose head was dropped: its tail
-            // is not a line of its own.
-            match appended.find('\n') {
-                Some(end) => {
-                    appended = &appended[end + 1..];
-                    self.discarding_line = false;
-                }
-                None => return self.decision(),
-            }
-        }
-        let mut text = std::mem::take(&mut self.partial);
-        text.push_str(appended);
-        let complete = match text.rfind('\n') {
-            Some(end) => {
-                let rest = text.split_off(end + 1);
-                if rest.len() <= MAX_PARTIAL_LINE {
-                    self.partial = rest;
-                } else {
-                    self.discarding_line = true;
-                }
-                text
-            }
-            None => {
-                if text.len() <= MAX_PARTIAL_LINE {
-                    self.partial = text;
-                } else {
-                    self.discarding_line = true;
-                }
-                return self.decision();
-            }
-        };
-        for line in complete.lines() {
-            self.feed_line(line);
-        }
+        self.feed_bytes(appended.as_bytes());
         self.decision()
     }
 
+    fn feed_bytes(&mut self, appended: &[u8]) {
+        for part in appended.split_inclusive(|&b| b == b'\n') {
+            if self.dispatch_ended {
+                break;
+            }
+            let complete = part.ends_with(b"\n");
+            if complete && self.partial.is_empty() && !self.discarding_line {
+                self.feed_line(&String::from_utf8_lossy(part));
+                continue;
+            }
+            if self.partial.len() + part.len() > MAX_PARTIAL_LINE {
+                self.partial.clear();
+                self.discarding_line = true;
+            }
+            if !self.discarding_line {
+                self.partial.extend_from_slice(part);
+            }
+            if complete {
+                let mut line = std::mem::take(&mut self.partial);
+                if std::mem::take(&mut self.discarding_line) {
+                    // Preserve the record index for exit replay.
+                    self.feed_line("\n");
+                } else {
+                    self.feed_line(&String::from_utf8_lossy(&line));
+                }
+                line.clear();
+                self.partial = line;
+            }
+        }
+    }
+
     fn feed_line(&mut self, line: &str) {
-        if !self.anchor.is_empty() && line.contains(&self.anchor) {
-            // A later occurrence of the anchor starts a new region: nothing
-            // before it may be attributed to this run.
+        if line.starts_with(crate::sweep_registry::DISPATCH_HEADER_MARKER) {
+            if self.saw_dispatch_header && self.in_region && !self.anchor.is_empty() {
+                self.dispatch_ended = true;
+                return;
+            }
+            self.saw_dispatch_header = true;
+            self.in_region =
+                self.anchor.is_empty() || line.split_whitespace().any(|field| field == self.anchor);
+            self.reset_launch();
+            return;
+        }
+        if !self.saw_dispatch_header && !self.anchor.is_empty() && line.contains(&self.anchor) {
             self.in_region = true;
             self.reset_launch();
             return;
@@ -188,13 +208,23 @@ impl LiveWatch {
         if !self.in_region {
             return;
         }
-        if line.trim_start().starts_with(LAUNCH_RECORD_PREFIX) {
+        if let Some(body) = line.trim().strip_prefix(LAUNCH_RECORD_PREFIX) {
             if let Some(record) = parse_launch_record(line) {
                 // A new launch inside the region (a re-dispatch, a
                 // containment re-exec): last record wins, flags start over.
                 self.reset_launch();
+                if record.provider.as_deref() == Some("zai")
+                    && record.is_pool_selected()
+                    && record.account.is_some()
+                {
+                    self.zai = Some(ZaiLiveLog::new(body.to_owned(), record.credential_proxied));
+                }
                 self.record = Some(record);
             }
+            return;
+        }
+        if let (Some(zai), Some(record)) = (&mut self.zai, &self.record) {
+            zai.push_line(record, line);
             return;
         }
         let provider = provider_lines(line);
@@ -222,10 +252,17 @@ impl LiveWatch {
 
     fn reset_launch(&mut self) {
         self.record = None;
+        self.zai = None;
         self.credential_failure = false;
         self.exhausted = false;
         self.provider_tail.clear();
         self.decided = false;
+    }
+
+    pub(crate) fn take_zai_evidence(&mut self, log_path: &Path) -> Option<ZaiLiveEvidence> {
+        self.zai
+            .as_mut()?
+            .take_evidence(log_path, self.record.as_ref()?, &self.anchor)
     }
 
     fn decision(&mut self) -> Option<LiveExhaustion> {
@@ -253,13 +290,13 @@ impl LiveWatch {
 /// `(dev, inode)` identifying the open log, so [`LiveWatch::poll`] notices a
 /// replacement that is not shorter than what was already read.
 #[cfg(unix)]
-fn file_identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+pub(super) fn file_identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     Some((meta.dev(), meta.ino()))
 }
 
 #[cfg(not(unix))]
-fn file_identity(_meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+pub(super) fn file_identity(_meta: &std::fs::Metadata) -> Option<(u64, u64)> {
     None
 }
 

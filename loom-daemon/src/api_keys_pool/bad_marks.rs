@@ -244,13 +244,18 @@ pub fn normalize_model_class(raw: &str) -> Option<String> {
 
 #[must_use]
 pub fn epoch_now() -> u64 {
+    epoch_now_ms() / 1000
+}
+
+/// Milliseconds retain the response order when concurrent launches share a key.
+pub(crate) fn epoch_now_ms() -> u64 {
     #[cfg(test)]
     if let Some(pinned) = test_clock::pinned() {
-        return pinned;
+        return pinned.saturating_mul(1000);
     }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
@@ -302,6 +307,21 @@ fn lock_path(root: &Path, provider: &str) -> PathBuf {
     provider_dir(root, provider).join(".bad_accounts.lock")
 }
 
+mod backoff;
+#[cfg(test)]
+pub(crate) use backoff::observe_zai;
+pub(crate) use backoff::ZaiResponse;
+pub(super) use backoff::{
+    apply_proxy_response, prepare_proxy_response, replay_responses, selection_marks,
+    AppliedResponse, PreparedResponse,
+};
+pub(super) use backoff::{
+    stage_launch_responses, try_observe_zai_launch, LaunchSource, RefusalObservation,
+    ZaiObservation,
+};
+#[cfg(test)]
+pub(in crate::api_keys_pool) use store::BACKOFF_FILE;
+
 fn releases_path(root: &Path, provider: &str) -> PathBuf {
     provider_dir(root, provider).join(RELEASES_FILE)
 }
@@ -321,37 +341,139 @@ fn releases_path(root: &Path, provider: &str) -> PathBuf {
 /// The message names the path and the *shape* of the failure only — `reason`
 /// is free text, and a parse error's own rendering can quote file contents.
 pub fn read_marks(root: &Path, provider: &str) -> Result<Vec<BadMark>, String> {
-    let path = marks_path(root, provider);
-    let body = match std::fs::read_to_string(&path) {
-        Ok(body) => body,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("cannot read {} ({:?})", path.display(), e.kind())),
-    };
-    serde_json::from_str(&body).map_err(|e| {
-        format!(
-            "{} is not a valid bad-marks file ({:?} error at line {}, column {}); exhaustion \
-             state for provider {provider:?} is unknown. Repair the JSON, or delete the file \
-             to discard every mark for this provider",
-            path.display(),
-            e.classify(),
-            e.line(),
-            e.column()
-        )
-    })
+    if provider == "zai" {
+        return store::read_zai_marks(root);
+    }
+    Ok(read_json(&marks_path(root, provider), "bad-marks file")?.unwrap_or_default())
 }
 
-fn write_marks(root: &Path, provider: &str, marks: &[BadMark]) -> Result<(), String> {
+mod store;
+use store::MarksStore;
+
+/// One scope's change, used to replace a projection without overwriting
+/// an intervening edit by an operator or an older daemon.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Change {
+    before: Option<BadMark>,
+    after: Option<BadMark>,
+}
+
+impl Change {
+    fn mark(&self) -> Option<&BadMark> {
+        self.after.as_ref().or(self.before.as_ref())
+    }
+
+    fn class(&self) -> Option<&str> {
+        self.mark().and_then(|m| m.model_class.as_deref())
+    }
+
+    /// v0.20.59 rewrites exactly the original five mark fields. Only the
+    /// recorded owner of that same row can restore its missing metadata.
+    fn matches_stored(stored: &BadMark, expected: &BadMark) -> bool {
+        stored == expected
+            || (stored.observed_at.is_none()
+                && stored.operator.is_none()
+                && expected.is_automatic()
+                && stored.name == expected.name
+                && stored.model_class == expected.model_class
+                && stored.reason == expected.reason
+                && stored.marked_at == expected.marked_at
+                && stored.resets_at == expected.resets_at)
+    }
+
+    fn restore(&self, marks: &mut Vec<BadMark>, name: &str) -> bool {
+        self.replace(marks, name, &self.after, &self.before)
+    }
+
+    fn install(&self, marks: &mut Vec<BadMark>) -> bool {
+        self.mark()
+            .is_some_and(|m| self.replace(marks, &m.name, &self.before, &self.after))
+    }
+
+    fn replace(
+        &self,
+        marks: &mut Vec<BadMark>,
+        name: &str,
+        expected: &Option<BadMark>,
+        replacement: &Option<BadMark>,
+    ) -> bool {
+        let index = marks
+            .iter()
+            .position(|mark| mark.name == name && mark.model_class.as_deref() == self.class());
+        match (index, expected) {
+            (Some(i), Some(expected)) if Self::matches_stored(&marks[i], expected) => {}
+            (None, None) => {}
+            _ => return false,
+        }
+        match (index, replacement) {
+            (Some(i), Some(mark)) => marks[i] = mark.clone(),
+            (Some(i), None) => {
+                marks.remove(i);
+            }
+            (None, Some(mark)) => marks.push(mark.clone()),
+            (None, None) => return false,
+        }
+        true
+    }
+}
+
+fn changes(before: &[BadMark], after: &[BadMark]) -> Vec<Change> {
+    let scope = |mark: &BadMark| (mark.name.clone(), mark.model_class.clone());
+    let before: std::collections::BTreeMap<_, _> =
+        before.iter().map(|mark| (scope(mark), mark)).collect();
+    let after: std::collections::BTreeMap<_, _> =
+        after.iter().map(|mark| (scope(mark), mark)).collect();
+    let scopes: std::collections::BTreeSet<_> = before.keys().chain(after.keys()).collect();
+    scopes
+        .into_iter()
+        .filter_map(|scope| {
+            let before = before.get(scope).copied();
+            let after = after.get(scope).copied();
+            (before != after).then(|| Change {
+                before: before.cloned(),
+                after: after.cloned(),
+            })
+        })
+        .collect()
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path, kind: &str) -> Result<Option<T>, String> {
+    let Some(body) = read_state_file(path)? else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&body)
+        .map(Some)
+        .map_err(|e| invalid_state(path, kind, e))
+}
+
+fn read_state_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::read(path) {
+        Ok(body) => Ok(Some(body)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read {} ({:?})", path.display(), e.kind())),
+    }
+}
+
+fn invalid_state(path: &Path, kind: &str, e: serde_json::Error) -> String {
+    format!(
+        "{} is not a valid {kind} ({:?} error at line {}, column {}); repair the JSON",
+        path.display(),
+        e.classify(),
+        e.line(),
+        e.column()
+    )
+}
+
+fn write_records<T: serde::Serialize>(
+    root: &Path,
+    provider: &str,
+    rows: &[T],
+) -> Result<(), String> {
     let dir = provider_dir(root, provider);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     restrict_dir(&dir);
-    let path = marks_path(root, provider);
-    let body = serde_json::to_string_pretty(marks).map_err(|e| e.to_string())?;
-    // `write_secret`, not `fs::write`: this file holds no key material by
-    // construction, but `reason` is free text an operator may well paste a
-    // provider error body into, and `health`/`list` only warn about loose
-    // permissions on account files. Writing it `0600` keeps the whole provider
-    // directory uniform rather than leaving one file at the ambient umask.
-    write_secret(&path, &body)
+    let body = serde_json::to_string_pretty(rows).map_err(|e| e.to_string())?;
+    write_secret(&marks_path(root, provider), &body)
 }
 
 /// Every release recorded for `provider`, whether current or not. No file
@@ -384,6 +506,14 @@ pub fn read_releases(root: &Path, provider: &str) -> Result<Vec<Release>, String
             e.column()
         )
     })
+}
+
+pub(super) fn selection_releases(root: &Path, provider: &str) -> Result<Vec<Release>, String> {
+    let mut releases = read_releases(root, provider)?;
+    if provider == "zai" {
+        releases.extend(store::recovery_releases(root)?);
+    }
+    Ok(releases)
 }
 
 fn write_releases(root: &Path, provider: &str, releases: &[Release]) -> Result<(), String> {
@@ -476,12 +606,6 @@ enum Writer {
     /// An automatic signal, with the instant the provider's answer was seen
     /// ([`BadMark::observed_at`] is the field it fills).
     Automatic { observed_at: u64 },
-}
-
-impl Writer {
-    fn never_shortens(self) -> bool {
-        matches!(self, Self::Automatic { .. })
-    }
 }
 
 /// [`mark_bad_for_class`] for **automatic** signals (the egress proxy and the
@@ -615,16 +739,7 @@ fn write_mark(
     // phantom `0/0` provider in `health` — and a typo'd name silently marked
     // nothing the operator meant. This also guarantees the lock's parent
     // directory exists (the lock is itself a `mkdir`).
-    let dir = provider_dir(root, provider);
-    let registered = list_account_files(&dir).map_err(|e| e.to_string())?;
-    if !registered
-        .iter()
-        .any(|p| p.file_stem().and_then(|s| s.to_str()) == Some(name))
-    {
-        return Err(format!("no such account {provider}/{name}"));
-    }
-    let _lock = MkdirLock::acquire(&lock_path(root, provider))
-        .map_err(|e| format!("cannot lock bad-marks file: {e}"))?;
+    let _lock = lock_registered(root, provider, name)?;
     let now = epoch_now();
     let wanted = match horizon {
         Horizon::Cooldown(cooldown_secs) => cooldown_secs.map(|secs| now + secs),
@@ -637,96 +752,158 @@ fn write_mark(
     };
     // `?`: refuse to rewrite an unusable file from an empty read, which would
     // permanently drop every other account's mark.
-    let mut marks = read_marks(root, provider)?;
-    // #16597: an automatic signal is evidence with a timestamp, and evidence
-    // seen before this host released its scope has been overtaken. Judged
-    // here, under the write's own lock, so the release and this write cannot
-    // pass each other. An operator's mark is not evidence and is never
-    // weighed: it is their call, whatever the host has since seen.
-    let mut observed_at = match writer {
-        Writer::Operator => None,
-        Writer::Automatic { observed_at } => {
-            // A releases file that cannot be read lets nothing go, like every
-            // reader of it: unknown releases never supersede evidence.
-            let superseded = read_releases(root, provider)
-                .unwrap_or_default()
-                .into_iter()
-                .find(|release| {
-                    release.name == name
-                        && release.released_at > observed_at
-                        && recovery_covers(release.model_class.as_deref(), model_class.as_deref())
-                });
-            if let Some(release) = superseded {
-                return Ok(MarkWrite::Superseded(release));
-            }
-            Some(observed_at)
-        }
-    };
-    if let Some(seen) = observed_at {
-        if let Some(existing) = marks.iter_mut().find(|mark| {
-            mark.name == name && mark.model_class == model_class && mark.is_active_at(now)
-        }) {
-            // A broader hold may hide this class for selection, but it has
-            // its own deadline and can recover independently.
-            let covers_deadline = match (existing.resets_at, wanted) {
-                (None, _) => true,
-                (Some(_), None) => false,
-                (Some(have), Some(want)) => {
-                    have >= want
-                        || (existing.observed_at.is_none_or(|previous| seen == previous)
-                            && duplicate_covers(existing, have, want - now, now))
-                }
-            };
-            if covers_deadline {
-                if existing.observed_at.is_some_and(|previous| previous < seen) {
-                    existing.observed_at = Some(seen);
-                    let refreshed = existing.clone();
-                    write_marks(root, provider, &marks)?;
-                    return Ok(MarkWrite::Written(refreshed));
-                }
-                return Ok(MarkWrite::AlreadyCovered(existing.clone()));
-            }
-            // Delayed evidence can extend the deadline without moving the
-            // observation back past a success that preceded a newer refusal.
-            observed_at = Some(existing.observed_at.unwrap_or(seen).max(seen));
-        }
-    }
-    // An automatic mark that replaces an active operator hold keeps it, so the
-    // hold survives the mark's escalation and its recovery (#16597).
-    let operator = if writer.never_shortens() {
-        marks
-            .iter()
-            .find(|m| m.name == name && m.model_class == model_class)
-            .and_then(|m| {
-                if m.observed_at.is_none() && m.is_active_at(now) {
-                    Some(Box::new(m.clone()))
-                } else {
-                    m.operator.clone().filter(|held| held.is_active_at(now))
-                }
-            })
-    } else {
-        None
-    };
-    // Replace only the same (account, class) pair: a class-scoped mark must
-    // not clear the account-wide one, nor another class's.
-    marks.retain(|m| !(m.name == name && m.model_class == model_class));
+    let mut store = MarksStore::read(root, provider)?;
+    let releases = read_releases(root, provider).unwrap_or_default();
     let mark = BadMark {
-        name: name.to_string(),
+        name: name.to_owned(),
         reason: reason.replace(['\n', '\r'], " "),
         marked_at: now,
         resets_at: wanted,
         model_class,
-        observed_at,
-        operator,
+        observed_at: match writer {
+            Writer::Operator => None,
+            Writer::Automatic { observed_at } => Some(observed_at),
+        },
+        operator: None,
     };
+    let (result, changed) = store.record_mark(mark, &releases, now);
+    if changed {
+        store.save(root, provider)?;
+    }
+    Ok(result)
+}
+
+fn lock_registered(root: &Path, provider: &str, name: &str) -> Result<MkdirLock, String> {
+    if !is_registered(root, provider, name)? {
+        return Err(format!("no such account {provider}/{name}"));
+    }
+    let lock = lock_store(root, provider)?;
+    if provider == "zai" && !is_registered(root, provider, name)? {
+        return Err(format!("no such account {provider}/{name}"));
+    }
+    Ok(lock)
+}
+
+fn is_registered(root: &Path, provider: &str, name: &str) -> Result<bool, String> {
+    let dir = provider_dir(root, provider);
+    let registered = list_account_files(&dir).map_err(|e| e.to_string())?;
+    let account = registered
+        .iter()
+        .find(|p| p.file_stem().and_then(|s| s.to_str()) == Some(name));
+    match account {
+        Some(path) if provider == "zai" => Ok(!super::registry::is_retiring(path)?),
+        Some(_) => Ok(true),
+        None => Ok(false),
+    }
+}
+
+fn current_zai_registration(
+    root: &Path,
+    name: &str,
+    generation: uuid::Uuid,
+) -> Result<bool, String> {
+    validate_account(name)?;
+    Ok(is_registered(root, "zai", name)?
+        && super::registry::zai_generation(root, name)? == generation)
+}
+
+/// Check under the store or account lock before attributing a response.
+pub(crate) fn check_zai_registration(
+    root: &Path,
+    name: &str,
+    generation: uuid::Uuid,
+) -> Result<(), String> {
+    if current_zai_registration(root, name, generation)? {
+        Ok(())
+    } else {
+        Err(format!("no such account zai/{name} at the selected registration"))
+    }
+}
+
+pub(super) fn lock_store(root: &Path, provider: &str) -> Result<MkdirLock, String> {
+    MkdirLock::acquire(&lock_path(root, provider))
+        .map_err(|e| format!("cannot lock bad-marks file: {e}"))
+}
+
+#[derive(Clone, Copy)]
+enum Evidence {
+    // A generic writer may see the same response in both the proxy and the log.
+    PossiblyRepeated,
+    // A response already identified in the per-key backoff history.
+    Distinct,
+}
+
+fn update_mark(
+    marks: &mut Vec<BadMark>,
+    releases: &[Release],
+    mut mark: BadMark,
+    now: u64,
+    evidence: Evidence,
+) -> MarkWrite {
+    if let Some(seen) = mark.observed_at {
+        if let Some(release) = releases
+            .iter()
+            .find(|r| mark.released_by(&r.name, r.model_class.as_deref(), r.released_at))
+        {
+            return MarkWrite::Superseded(release.clone());
+        }
+        if let Some(existing) = marks.iter_mut().find(|m| {
+            m.name == mark.name && m.model_class == mark.model_class && m.is_active_at(now)
+        }) {
+            // A broader hold may hide this class for selection, but it has
+            // its own deadline and can recover independently.
+            let covers_deadline = match (existing.resets_at, mark.resets_at) {
+                (None, _) => true,
+                (Some(_), None) => false,
+                (Some(have), Some(want)) => {
+                    have >= want
+                        || (matches!(evidence, Evidence::PossiblyRepeated)
+                            && existing.observed_at.is_none_or(|previous| seen == previous)
+                            && duplicate_covers(existing, have, want - now, now))
+                }
+            };
+            if covers_deadline {
+                let keeps_same_deadline = existing.resets_at == mark.resets_at;
+                if (matches!(evidence, Evidence::PossiblyRepeated) || keeps_same_deadline)
+                    && existing.observed_at.is_some_and(|previous| previous < seen)
+                {
+                    existing.observed_at = Some(seen);
+                    return MarkWrite::Written(existing.clone());
+                }
+                return MarkWrite::AlreadyCovered(existing.clone());
+            }
+            // Delayed evidence can extend the deadline without moving the
+            // observation back past a success that preceded a newer refusal.
+            if matches!(evidence, Evidence::PossiblyRepeated) {
+                mark.observed_at = Some(existing.observed_at.unwrap_or(seen).max(seen));
+            }
+            // A recovery must restore any operator hold displaced by the automatic mark.
+            mark.operator = if existing.observed_at.is_none() {
+                Some(Box::new(existing.clone()))
+            } else {
+                existing
+                    .operator
+                    .clone()
+                    .filter(|held| held.is_active_at(now))
+            };
+        } else if let Some(existing) = marks
+            .iter()
+            .find(|m| m.name == mark.name && m.model_class == mark.model_class)
+        {
+            mark.operator = existing
+                .operator
+                .clone()
+                .filter(|held| held.is_active_at(now));
+        }
+    }
+    marks.retain(|m| !(m.name == mark.name && m.model_class == mark.model_class));
     marks.push(mark.clone());
     marks.sort_by(|a, b| {
         a.name
             .cmp(&b.name)
             .then_with(|| a.model_class.cmp(&b.model_class))
     });
-    write_marks(root, provider, &marks)?;
-    Ok(MarkWrite::Written(mark))
+    MarkWrite::Written(mark)
 }
 
 /// Clear every mark for `provider/name` (an operator override, or a successful
@@ -766,9 +943,28 @@ pub fn unmark_for_class(
     if !dir.exists() {
         return Err(no_such_mark(provider, name, model_class.as_deref()));
     }
-    let _lock = MkdirLock::acquire(&lock_path(root, provider))
-        .map_err(|e| format!("cannot lock bad-marks file: {e}"))?;
-    let mut marks = read_marks(root, provider)?;
+    let mut applied = Vec::new();
+    let result = (|| {
+        let _lock = lock_store(root, provider)?;
+        if provider == "zai" {
+            backoff::replay_account_locked(root, name, &mut applied)?;
+        }
+        unmark_locked(root, provider, name, model_class.as_deref())
+    })();
+    // The operator override is local. Publish the ordinary reports from
+    // the committed receipts after dropping the pool lock.
+    super::fleet::publish_zai_replays(root, None, applied);
+    result
+}
+
+fn unmark_locked(
+    root: &Path,
+    provider: &str,
+    name: &str,
+    model_class: Option<&str>,
+) -> Result<(), String> {
+    let mut store = MarksStore::read(root, provider)?;
+    let marks = &mut store.marks;
     // #16597: the unblock is this host's own word that the scope is usable,
     // and it must keep standing once the command returns. Every scope it
     // clears is recorded as released at `now`, so a later automatic signal
@@ -780,15 +976,12 @@ pub fn unmark_for_class(
     let cleared: Vec<BadMark> = marks
         .iter()
         .filter(|m| {
-            m.name == name
-                && model_class
-                    .as_deref()
-                    .is_none_or(|c| m.model_class.as_deref() == Some(c))
+            m.name == name && model_class.is_none_or(|c| m.model_class.as_deref() == Some(c))
         })
         .cloned()
         .collect();
     if cleared.is_empty() {
-        return Err(no_such_mark(provider, name, model_class.as_deref()));
+        return Err(no_such_mark(provider, name, model_class));
     }
     let released_at = epoch_now();
     let mut releases = read_releases(root, provider)?;
@@ -813,12 +1006,9 @@ pub fn unmark_for_class(
         );
     }
     marks.retain(|m| {
-        m.name != name
-            || model_class
-                .as_deref()
-                .is_some_and(|c| m.model_class.as_deref() != Some(c))
+        m.name != name || model_class.is_some_and(|c| m.model_class.as_deref() != Some(c))
     });
-    write_marks(root, provider, &marks)?;
+    store.save(root, provider)?;
     write_releases(root, provider, &releases)?;
     Ok(())
 }
@@ -835,22 +1025,38 @@ fn no_such_mark(provider: &str, name: &str, model_class: Option<&str>) -> String
 /// [`unmark`] for `registry::remove`: drop `name`'s marks and releases if it
 /// has any, and treat "nothing recorded" as success.
 pub(super) fn forget(root: &Path, provider: &str, name: &str) -> Result<(), String> {
-    let marks_there = marks_path(root, provider).exists();
-    let releases_there = releases_path(root, provider).exists();
-    if !marks_there && !releases_there {
+    if !marks_path(root, provider).exists() && !releases_path(root, provider).exists() {
         return Ok(());
     }
-    let _lock = MkdirLock::acquire(&lock_path(root, provider))
-        .map_err(|e| format!("cannot lock bad-marks file: {e}"))?;
-    if marks_there {
-        let mut marks = read_marks(root, provider)?;
+    let _lock = lock_store(root, provider)?;
+    forget_locked(root, provider, name)
+}
+
+pub(super) fn forget_locked(root: &Path, provider: &str, name: &str) -> Result<(), String> {
+    if provider == "zai" {
+        backoff::forget(root, name, false)?;
+    } else if marks_path(root, provider).exists() {
+        let mut store = MarksStore::read(root, provider)?;
+        let marks = &mut store.marks;
         let before = marks.len();
         marks.retain(|m| m.name != name);
         if marks.len() != before {
-            write_marks(root, provider, &marks)?;
+            store.save(root, provider)?;
         }
     }
-    if releases_there {
+    forget_releases(root, provider, name)
+}
+
+pub(super) fn forget_zai_credential(root: &Path, name: &str) -> Result<(), String> {
+    backoff::forget(root, name, true)?;
+    forget_releases(root, "zai", name)
+}
+
+fn forget_releases(root: &Path, provider: &str, name: &str) -> Result<(), String> {
+    if releases_path(root, provider)
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
         // An account registered later under the same name starts clean: a
         // release only ever lets a key go, but it is still the old key's.
         let mut releases = read_releases(root, provider)?;
@@ -876,6 +1082,50 @@ pub enum ReleaseOutcome {
     /// No active automatic mark on the account speaks for this release's
     /// scope: nothing was written.
     Unmarked,
+}
+
+impl Release {
+    fn speaks_for(&self, mark: &BadMark) -> bool {
+        mark.name == self.name
+            && mark.is_automatic()
+            && recovery_covers(self.model_class.as_deref(), mark.model_class.as_deref())
+    }
+
+    fn clear_marks(&self, marks: &mut Vec<BadMark>, now: u64) {
+        marks.retain_mut(|mark| {
+            if !mark.is_active_at(now)
+                || !mark.released_by(&self.name, self.model_class.as_deref(), self.released_at)
+            {
+                return true;
+            }
+            // Restore the operator's hold that the automatic mark displaced.
+            let Some(operator) = mark.operator.take().filter(|mark| mark.is_active_at(now)) else {
+                return false;
+            };
+            *mark = *operator;
+            true
+        });
+    }
+
+    fn outcome(&self, marks: &[BadMark], now: u64) -> ReleaseOutcome {
+        let mut released = Vec::new();
+        let mut outlived = false;
+        for mark in marks
+            .iter()
+            .filter(|m| self.speaks_for(m) && m.is_active_at(now))
+        {
+            if mark.observed_at.is_some_and(|seen| seen < self.released_at) {
+                released.push(mark.clone());
+            } else {
+                outlived = true;
+            }
+        }
+        match (released.is_empty(), outlived) {
+            (false, _) => ReleaseOutcome::Cleared(released),
+            (true, true) => ReleaseOutcome::Outlived,
+            (true, false) => ReleaseOutcome::Unmarked,
+        }
+    }
 }
 
 /// Let go of `name`'s automatic marks that a success seen at `released_at`
@@ -920,60 +1170,42 @@ pub fn release_for_class(
         return Ok(ReleaseOutcome::Unmarked);
     }
     // The speaking marks: the automatic ones the success's scope covers.
-    let speaking = |mark: &BadMark| {
-        mark.name == name
-            && mark.observed_at.is_some()
-            && recovery_covers(scope.as_deref(), mark.model_class.as_deref())
+    let release = Release {
+        name: name.to_owned(),
+        model_class: scope,
+        released_at,
     };
-    if !read_marks(root, provider)?.iter().any(&speaking) {
+    if !read_marks(root, provider)?
+        .iter()
+        .any(|mark| release.speaks_for(mark))
+    {
         return Ok(ReleaseOutcome::Unmarked);
     }
-    let _lock = MkdirLock::acquire(&lock_path(root, provider))
-        .map_err(|e| format!("cannot lock bad-marks file: {e}"))?;
+    let _lock = lock_store(root, provider)?;
     let now = epoch_now();
-    let mut marks = read_marks(root, provider)?;
-    let mut released = Vec::new();
-    let mut outlived = false;
-    for mark in marks.iter().filter(|m| speaking(m) && m.is_active_at(now)) {
-        if mark.observed_at.is_some_and(|seen| seen < released_at) {
-            released.push(mark.clone());
-        } else {
-            outlived = true;
-        }
-    }
-    let outcome = match (released.is_empty(), outlived) {
-        (false, _) => ReleaseOutcome::Cleared(released),
-        (true, true) => ReleaseOutcome::Outlived,
-        (true, false) => ReleaseOutcome::Unmarked,
-    };
+    let mut store = MarksStore::read(root, provider)?;
+    let outcome = release.outcome(&store.marks, now);
     let ReleaseOutcome::Cleared(released) = outcome else {
         return Ok(outcome);
     };
-    // An operator's hold the automatic mark replaced comes back as itself.
-    let mut restored: Vec<BadMark> = Vec::new();
-    for mark in &released {
-        if let Some(held) = mark.operator.as_ref().filter(|held| held.is_active_at(now)) {
-            restored.push((**held).clone());
-        }
+    let mut releases = read_releases(root, provider)?;
+    record_release(&mut releases, release.clone());
+    if provider == "zai" {
+        store.reconcile_release(&release, &releases, now);
+        // A retry can finish projection if the release was saved first.
+        write_releases(root, provider, &releases)?;
+    } else {
+        release.clear_marks(&mut store.marks, now);
     }
-    marks.retain(|m| !released.contains(m));
-    marks.extend(restored);
-    marks.sort_by(|a, b| {
+    store.marks.sort_by(|a, b| {
         a.name
             .cmp(&b.name)
             .then_with(|| a.model_class.cmp(&b.model_class))
     });
-    let mut releases = read_releases(root, provider)?;
-    record_release(
-        &mut releases,
-        Release {
-            name: name.to_string(),
-            model_class: scope,
-            released_at,
-        },
-    );
-    write_marks(root, provider, &marks)?;
-    write_releases(root, provider, &releases)?;
+    store.save(root, provider)?;
+    if provider != "zai" {
+        write_releases(root, provider, &releases)?;
+    }
     Ok(ReleaseOutcome::Cleared(released))
 }
 
@@ -1016,13 +1248,19 @@ pub fn active_mark_for_class(
     now: u64,
 ) -> Result<Option<BadMark>, String> {
     let asked = model_class.and_then(normalize_model_class);
-    let mut blocking: Vec<BadMark> = read_marks(root, provider)?
-        .into_iter()
-        .filter(|m| m.name == name && m.is_active_at(now) && m.blocks_class(asked.as_deref()))
-        .collect();
-    // Account-wide (class-less) first, then by class name for determinism.
-    blocking.sort_by(|a, b| a.model_class.cmp(&b.model_class));
-    Ok(blocking.into_iter().next())
+    Ok(blocking_mark(&read_marks(root, provider)?, name, asked.as_deref(), now).cloned())
+}
+
+pub(super) fn blocking_mark<'a>(
+    marks: &'a [BadMark],
+    name: &str,
+    normalized_class: Option<&str>,
+    now: u64,
+) -> Option<&'a BadMark> {
+    marks
+        .iter()
+        .filter(|m| m.name == name && m.is_active_at(now) && m.blocks_class(normalized_class))
+        .min_by(|a, b| a.model_class.cmp(&b.model_class))
 }
 
 /// `true` when `name` is currently bad-marked **for `model_class`** (#8424

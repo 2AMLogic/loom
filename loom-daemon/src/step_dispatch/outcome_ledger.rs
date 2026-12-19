@@ -384,14 +384,17 @@ pub fn dispatch_section<'a>(text: &'a str, sweep_id: &str) -> DispatchSection<'a
     }
 }
 
-enum MissingSection {
+pub(crate) enum MissingSection {
     Absent,
     Headerless,
 }
 
 /// Locate a dispatch before decoding its output. An unmatched log reports
 /// whether it contained any dispatch headers.
-fn dispatch_bounds(bytes: &[u8], sweep_id: &str) -> Result<std::ops::Range<usize>, MissingSection> {
+pub(crate) fn dispatch_bounds(
+    bytes: &[u8],
+    sweep_id: &str,
+) -> Result<std::ops::Range<usize>, MissingSection> {
     let marker = crate::sweep_registry::DISPATCH_HEADER_MARKER.as_bytes();
     let mut section = None;
     let mut missing = MissingSection::Headerless;

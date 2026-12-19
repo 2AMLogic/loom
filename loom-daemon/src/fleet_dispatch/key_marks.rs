@@ -16,7 +16,9 @@
 //!
 //! The observations of one scope are ordered by what they claim, never by
 //! when they arrive, so a retry or a delayed delivery keeps its original
-//! place: by `(observed_at, resets_at or 0, kind)`, greatest wins.
+//! place: by `(observed_at, resets_at or 0, kind)`. Z.ai retains a failure
+//! until a newer one covers both its observation time and its deadline,
+//! or a recovery proves it over. For other providers, greatest wins.
 //!
 //! - A recovery carries no reset, so **at equal `observed_at` a failure
 //!   outranks a recovery**: evidence that contradicts itself within one
@@ -167,7 +169,139 @@ struct Scope {
 /// The exchange: every scope's last accepted observation.
 #[derive(Debug, Default)]
 pub struct Exchange {
-    records: BTreeMap<Scope, ReportedObservation>,
+    records: BTreeMap<Scope, ScopeHistory>,
+}
+
+#[derive(Debug)]
+struct ScopeHistory {
+    latest: ReportedObservation,
+    zai: Option<ZaiHistory>,
+}
+
+/// Keep only overlapping holds that can survive different recoveries.
+/// The oldest pair is coalesced conservatively if a scope reaches the cap.
+const MAX_ZAI_HOLDS_PER_SCOPE: usize = 16;
+
+#[derive(Default, Debug)]
+struct ZaiHistory {
+    failures: Vec<ReportedObservation>,
+    recovery: Option<ReportedObservation>,
+    cleared_until: u64,
+}
+
+impl ScopeHistory {
+    fn new(record: ReportedObservation) -> Self {
+        let zai = (record.provider == "zai").then(|| {
+            let mut history = ZaiHistory::default();
+            history.insert(record.clone());
+            history
+        });
+        Self {
+            latest: record,
+            zai,
+        }
+    }
+
+    fn insert(&mut self, record: ReportedObservation) -> bool {
+        let newer = order_key(&record) > order_key(&self.latest);
+        let accepted = self
+            .zai
+            .as_mut()
+            .map_or(newer, |history| history.insert(record.clone()));
+        if accepted && newer {
+            self.latest = record;
+        }
+        accepted
+    }
+
+    fn append_live(&self, now: u64, out: &mut Vec<ReportedObservation>) {
+        if let Some(history) = &self.zai {
+            out.extend(
+                history
+                    .failures
+                    .iter()
+                    .filter(|hold| is_live(hold, now))
+                    .cloned(),
+            );
+            // Share the recovery alongside a newer failure when it still
+            // clears a longer deadline that another host may have retained.
+            if let Some(recovery) = &history.recovery {
+                if now.saturating_sub(recovery.observed_at) <= MAX_OBSERVATION_AGE_SECS
+                    && (self.latest.kind == KeyMarkKind::Recovered
+                        || history.cleared_until > now.max(self.latest.resets_at.unwrap_or(0)))
+                {
+                    out.push(recovery.clone());
+                }
+            }
+        } else if is_live(&self.latest, now) {
+            out.push(self.latest.clone());
+        }
+    }
+
+    fn prune(&mut self, now: u64) -> bool {
+        if let Some(history) = &mut self.zai {
+            history.failures.retain(|hold| is_live(hold, now));
+            if !history.failures.is_empty() {
+                return true;
+            }
+        }
+        self.latest.resets_at.is_some_and(|reset| reset > now)
+            || now.saturating_sub(self.latest.observed_at) <= MAX_OBSERVATION_AGE_SECS
+    }
+}
+
+impl ZaiHistory {
+    fn insert(&mut self, record: ReportedObservation) -> bool {
+        if let Some(deadline) = record.resets_at {
+            if self
+                .recovery
+                .as_ref()
+                .is_some_and(|r| r.observed_at > record.observed_at)
+            {
+                // Hosts may have committed this failure before sending it.
+                self.cleared_until = self.cleared_until.max(deadline);
+                return false;
+            }
+            if self.failures.iter().any(|held| dominates(held, &record)) {
+                return false;
+            }
+            self.failures.retain(|held| !dominates(&record, held));
+            self.failures.push(record);
+            self.failures
+                .sort_by_key(|held| std::cmp::Reverse(held.resets_at));
+            if self.failures.len() > MAX_ZAI_HOLDS_PER_SCOPE {
+                let oldest = self.failures.remove(0);
+                self.failures[0].resets_at = oldest.resets_at;
+            }
+            return true;
+        }
+
+        if self
+            .recovery
+            .as_ref()
+            .is_some_and(|r| r.observed_at >= record.observed_at)
+        {
+            return false;
+        }
+        let mut cleared_until = 0;
+        self.failures.retain(|held| {
+            if held.observed_at < record.observed_at {
+                cleared_until = cleared_until.max(held.resets_at.unwrap_or(0));
+                false
+            } else {
+                true
+            }
+        });
+        // An older failure can still be in flight. Keep this recovery
+        // even if it clears none of the failures already received.
+        self.cleared_until = self.cleared_until.max(cleared_until);
+        self.recovery = Some(record);
+        true
+    }
+}
+
+fn dominates(left: &ReportedObservation, right: &ReportedObservation) -> bool {
+    order_key(left) >= order_key(right) && left.resets_at >= right.resets_at
 }
 
 impl Exchange {
@@ -222,17 +356,22 @@ impl Exchange {
                 continue;
             }
             let record = ReportedObservation::new(observation, host.to_string());
-            let superseded = self
-                .records
-                .get(&scope)
-                .is_some_and(|current| order_key(current) >= order_key(&record));
-            let full = !self.records.contains_key(&scope) && self.records.len() >= MAX_RECORDS;
-            if superseded || full {
+            let full = self.records.len() >= MAX_RECORDS;
+            let accepted = match self.records.entry(scope) {
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().insert(record)
+                }
+                std::collections::btree_map::Entry::Vacant(entry) if !full => {
+                    entry.insert(ScopeHistory::new(record));
+                    true
+                }
+                std::collections::btree_map::Entry::Vacant(_) => false,
+            };
+            if accepted {
+                outcome.accepted += 1;
+            } else {
                 outcome.discarded += 1;
-                continue;
             }
-            self.records.insert(scope, record);
-            outcome.accepted += 1;
         }
         Ok(outcome)
     }
@@ -243,11 +382,11 @@ impl Exchange {
     /// but kept as ordering history until it is too old to be replayed.
     pub fn snapshot(&mut self, now: u64) -> Vec<ReportedObservation> {
         self.prune(now);
-        self.records
-            .values()
-            .filter(|record| is_live(record, now))
-            .cloned()
-            .collect()
+        let mut live = Vec::new();
+        for history in self.records.values() {
+            history.append_live(now, &mut live);
+        }
+        live
     }
 
     /// How many records are held, live or not.
@@ -265,10 +404,7 @@ impl Exchange {
     /// Keep outstanding failures until reset and all records while an
     /// observation they supersede could still be accepted.
     fn prune(&mut self, now: u64) {
-        self.records.retain(|_, record| {
-            record.resets_at.is_some_and(|reset| reset > now)
-                || now.saturating_sub(record.observed_at) <= MAX_OBSERVATION_AGE_SECS
-        });
+        self.records.retain(|_, history| history.prune(now));
     }
 }
 
@@ -479,8 +615,33 @@ mod tests {
     fn an_older_recovery_cannot_clear_a_newer_failure() {
         let mut exchange = Exchange::new();
         report(&mut exchange, A, &[failure(KeyMarkKind::Exhausted, NOW, NOW + 3_600)]);
-        assert_discarded(report(&mut exchange, B, &[recovery(NOW - 1)]));
+        assert_eq!(report(&mut exchange, B, &[recovery(NOW - 1)]).counts(), (1, 0));
         assert_eq!(live(&mut exchange, NOW)[0].kind, KeyMarkKind::Exhausted);
+    }
+
+    #[test]
+    fn review_zai_late_refusal_cannot_revive_a_hold_from_before_recovery() {
+        use KeyMarkKind::RateLimited;
+        let mut exchange = Exchange::new();
+        let class = "glm-5.3-flash";
+        let recent = scoped(failure(RateLimited, NOW - 10, NOW + 50), class);
+        let recovered = scoped(recovery(NOW - 15), class);
+        let delayed = scoped(failure(RateLimited, NOW - 20, NOW + 1780), class);
+
+        report(&mut exchange, A, &[recent]);
+        report(&mut exchange, B, &[recovered]);
+        report(&mut exchange, A, &[delayed]);
+
+        let active = live(&mut exchange, NOW);
+        assert!(active
+            .iter()
+            .any(|record| record.resets_at == Some(NOW + 50)));
+        assert!(active
+            .iter()
+            .all(|record| record.resets_at != Some(NOW + 1780)));
+        assert!(live(&mut exchange, NOW + 50)
+            .iter()
+            .all(|record| record.kind == KeyMarkKind::Recovered));
     }
 
     /// Equal `observed_at`: a failure outranks a recovery whichever arrives
@@ -805,13 +966,18 @@ mod tests {
                         .unwrap();
                 }
                 if read_between {
-                    assert!(exchange.snapshot(at(105)).is_empty());
+                    assert!(exchange
+                        .snapshot(at(105))
+                        .iter()
+                        .all(|r| r.kind == KeyMarkKind::Recovered));
                 }
                 let replay = exchange
                     .report(B, std::slice::from_ref(&exhausted), at(105), &|_, _| true)
                     .unwrap();
                 assert_eq!(replay.counts(), (0, 1), "{class:?} read_between={read_between}");
-                assert!(exchange.snapshot(at(105)).is_empty(), "no failure is visible");
+                let remaining = exchange.snapshot(at(105));
+                assert_eq!(remaining.len(), 1);
+                assert_eq!(remaining[0].kind, KeyMarkKind::Recovered, "no failure is visible");
             }
         }
     }

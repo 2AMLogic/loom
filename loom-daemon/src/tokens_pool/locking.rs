@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(100);
-const STALE_LOCK_THRESHOLD: Duration = Duration::from_secs(30);
+pub(crate) const STALE_LOCK_THRESHOLD: Duration = Duration::from_secs(30);
 
 /// Whether the lock directory at `lock_path` is older than `stale_threshold`
 /// (its mtime is its creation time — nothing refreshes it). An unreadable

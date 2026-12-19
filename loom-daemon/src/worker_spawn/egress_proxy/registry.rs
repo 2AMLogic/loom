@@ -285,6 +285,7 @@ pub struct Record {
     /// Claude path (#8697): the proxy bad-marks nothing in either case,
     /// mirroring `ingest::LaunchRecord::is_pool_selected`'s guard.
     pool_account: Option<String>,
+    pub(super) pool_generation: uuid::Uuid,
     /// The pool that account was selected from, with its workspace and fleet
     /// link (#16597): what a mark, a release or a publication about this
     /// launch's key speaks for, resolved by the selection itself.
@@ -364,6 +365,7 @@ impl Record {
             credential: credential.into(),
             open: true,
             pool_account: None,
+            pool_generation: uuid::Uuid::nil(),
             site: None,
             model_class: None,
             bad_marked: Arc::new(AtomicBool::new(false)),
