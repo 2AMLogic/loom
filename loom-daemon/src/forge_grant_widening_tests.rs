@@ -1500,3 +1500,26 @@ fn evidence_that_cannot_be_recovered_defers_with_an_actionable_reason() {
         Verdict::Widening(vec!["src/token.rs: added grant: \"contents\": \"write\",".into()])
     );
 }
+
+#[test]
+fn a_latin1_comment_does_not_hide_a_proven_grant_or_removed_restriction() {
+    let patch = b"@@ -0,0 +1 @@\n+X='{\"contents\":\"write\"}' # caf\xe9\n";
+    let edits = EditLines::read(patch, false);
+    assert_eq!(edits.added.len(), 1);
+    assert!(edits.added[0].proven_in_lossy(false, &[]).is_some());
+    let patch = b"@@ -1 +0,0 @@\n-permissions=read # caf\xe9\n";
+    let edits = EditLines::read(patch, false);
+    assert_eq!(edits.removed.len(), 1);
+    assert!(edits.removed[0]
+        .proven_in_lossy(true, &edits.added)
+        .is_some());
+    // Latin-1 text without a grant proves nothing.
+    let edits = EditLines::read(b"+echo 'caf\xe9'\n", false);
+    assert!(edits.added[0].proven_in_lossy(false, &[]).is_none());
+}
+
+#[test]
+fn a_crlf_to_lf_change_of_a_latin1_line_compares_equal() {
+    let a = EditLines::read(b"-echo 'caf\xe9'\r\n+echo 'caf\xe9'\n", false);
+    assert_eq!(a.added[0].bytes(), a.removed[0].bytes());
+}

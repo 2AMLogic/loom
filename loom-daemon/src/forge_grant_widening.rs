@@ -1212,7 +1212,8 @@ impl<'a> EditLine<'a> {
                     Self::Text(line)
                 }
             }
-            Cow::Owned(_) => Self::NonUtf8(raw),
+            // Trim like the text branch so a CRLF/LF change compares equal.
+            Cow::Owned(_) => Self::NonUtf8(raw.trim_ascii()),
         })
     }
 
@@ -1223,6 +1224,46 @@ impl<'a> EditLine<'a> {
             Self::Rendered(line) if !line.contains(char::REPLACEMENT_CHARACTER) => Some(line),
             _ => None,
         }
+    }
+
+    /// The lossy text of a non-UTF-8 line: only matches that avoid every
+    /// replacement character are evidence.
+    fn lossy(self) -> Option<String> {
+        match self {
+            Self::NonUtf8(raw) => Some(String::from_utf8_lossy(raw).into_owned()),
+            _ => None,
+        }
+    }
+
+    /// A grant (`removal == false`) or removed restriction the intact ASCII
+    /// portion of a non-UTF-8 line proves by itself, e.g. before a Latin-1 comment.
+    fn proven_in_lossy(self, removal: bool, added: &[EditLine<'_>]) -> Option<String> {
+        let text = self.lossy()?;
+        let clean = |m: &str| !m.contains(char::REPLACEMENT_CHARACTER);
+        if !removal {
+            let t = text.trim();
+            let hit = grant_patterns()
+                .iter()
+                .any(|re| re.find(grant_text(t)).is_some_and(|m| clean(m.as_str())));
+            return (hit && !is_pattern_definition(t)).then(|| t.to_owned());
+        }
+        for re in restrict_patterns() {
+            let Some(key) = re.captures(&text).and_then(|c| c.get(1)) else {
+                continue;
+            };
+            if !clean(key.as_str()) {
+                continue;
+            }
+            let key = key.as_str().to_ascii_lowercase();
+            if !added.iter().any(|a| {
+                String::from_utf8_lossy(a.bytes())
+                    .to_ascii_lowercase()
+                    .contains(&key)
+            }) {
+                return Some(text.trim().to_owned());
+            }
+        }
+        None
     }
 
     fn bytes(self) -> &'a [u8] {
@@ -1292,6 +1333,10 @@ enum Candidate<'a> {
 
 /// An unreadable edit also needs a move check: identical bytes on the other
 /// side settle it without interpreting either line.
+fn candidate_removal(change: &str) -> bool {
+    change == "removed restriction"
+}
+
 fn line_candidates<'a>(edits: &EditLines<'a>) -> Vec<Candidate<'a>> {
     let mut out = Vec::new();
     for &line in &edits.added {
@@ -1427,12 +1472,15 @@ struct MoveLines<'a> {
     exact: HashSet<&'a [u8]>,
     ambiguous: HashSet<Cow<'a, str>>,
     rendered: HashSet<String>,
+    /// A non-UTF-8 line on this side might be the other side's moved line.
+    non_utf8: bool,
 }
 
 impl<'a> MoveLines<'a> {
     fn insert(&mut self, line: EditLine<'a>) {
         match line {
             EditLine::Rendered(text) => {
+                self.non_utf8 = true;
                 self.ambiguous.insert(render_escape(text));
             }
             EditLine::Text(text) => {
@@ -1441,6 +1489,7 @@ impl<'a> MoveLines<'a> {
                 }
             }
             EditLine::NonUtf8(raw) => {
+                self.non_utf8 = true;
                 self.exact.insert(raw);
             }
         }
@@ -1596,6 +1645,14 @@ fn scan_lines(files: &[ExaminedFile<'_>]) -> LineScan {
                 continue;
             }
             let Some(text) = line.readable() else {
+                if let Some(why) = (!counterparts.non_utf8)
+                    .then(|| line.proven_in_lossy(candidate_removal(change), &edits.added))
+                    .flatten()
+                {
+                    scan.found
+                        .push(format!("{path}: {change}: {}", short(&why)));
+                    continue;
+                }
                 scan.unreadable.get_or_insert_with(|| match line {
                     EditLine::Rendered(_) => format!("{path}: the inline patch may contain replacement characters for non-UTF-8 bytes"),
                     _ => format!("{path}: contains non-UTF-8 changed lines"),
