@@ -2,6 +2,7 @@
 //! No PID files or account-wide cancellation: Linux subreaping keeps even
 //! setsid/double-fork descendants owned until they have all been reaped.
 
+mod capture_claude;
 mod claude;
 pub(crate) use claude::{verified_container as verified_claude_container, EXPECTED_CONTAINER_ENV};
 mod host;
@@ -35,6 +36,9 @@ pub(crate) fn worker_refusal_report(nonce: uuid::Uuid) -> String {
 }
 pub(crate) const CODEX_STARTED_MARKER: &str = "# LOOM_SESSION_CODEX_STARTED";
 
+// Set by the host when the caller already joined stdout and stderr into a log.
+const COMBINED_LOG: &str = "LOOM_SESSION_COMBINED_LOG";
+
 pub const PROTOCOL: &str = "loom-session-exec-v1";
 pub const LEASE_MS: u64 = 2000;
 /// How long the worker waits for its FIRST lease before refusing launch
@@ -60,6 +64,8 @@ pub enum SessionExecCommand {
     Host(HostArgs),
     /// Run the Claude adapter in the host-selected account's persistent seat.
     ClaudeSeat(claude::Args),
+    /// Stream a Claude print-mode invocation and record its last stdout line.
+    CaptureClaude(capture_claude::Args),
     /// Run the native dispatcher (`spawn-worker.sh`) in the named OpenCode
     /// seat's persistent container (issue #14370).
     ///
@@ -114,6 +120,7 @@ impl SessionExecCommand {
                 Ok(0)
             }
             Self::ClaudeSeat(args) => claude::run(args),
+            Self::CaptureClaude(args) => capture_claude::run(args),
             Self::OpenCodeSeat(args) => opencode::run(args),
             Self::Host(args) => crate::tokens_pool::private_workspace::transport::run(args),
             Self::Posture(args) => Ok(posture::run(&args)),

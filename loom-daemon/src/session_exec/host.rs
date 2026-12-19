@@ -245,6 +245,20 @@ pub(super) fn mount_stale_line(
     )
 }
 
+/// Preserve the write order of a caller's combined log across Docker's two
+/// channels. Separate output streams and the Codex stderr sidecar still need
+/// independent delivery.
+fn combined_log() -> bool {
+    use rustix::fs::{fstat, FileType};
+    let (Ok(out), Ok(err)) = (fstat(std::io::stdout()), fstat(std::io::stderr())) else {
+        return false;
+    };
+    matches!(FileType::from_raw_mode(out.st_mode), FileType::RegularFile | FileType::Fifo)
+        && out.st_ino != 0
+        && out.st_dev == err.st_dev
+        && out.st_ino == err.st_ino
+}
+
 /// The supervised `docker exec` for `args`. `env` entries become `--env`
 /// arguments; `child_env` values are set on this `docker` child only, never in
 /// argv, for the bare `--env NAME` entries that copy them (#13916).
@@ -256,6 +270,9 @@ pub(crate) fn exec_command(args: &HostArgs, id: &str) -> Command {
     command.args(["exec", "-i", "--workdir", &args.workdir]);
     for env in &args.env {
         command.args(["--env", env]);
+    }
+    if args.stderr_file.is_none() && combined_log() {
+        command.args(["--env", &format!("{COMBINED_LOG}=1")]);
     }
     command.envs(args.child_env.iter().map(|(k, v)| (k, v)));
     command
