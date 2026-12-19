@@ -8,22 +8,30 @@
 //! (`observability-queue.otlp.loss.json` next to
 //! `observability-queue.otlp.jsonl`), mapping each loss reason to its
 //! cumulative count. It is loaded on [`LossLedger::open`] (soft-fail — a
-//! missing file is a fresh start, a corrupt one degrades to empty with a
-//! WARN) and rewritten atomically (temp + rename, the same pattern
-//! [`super::queue::persist_to`] uses) on every [`LossLedger::record_losses`].
-//! Losses are rare, so a full-file write per loss event is fine.
+//! missing file is a fresh start, an unreadable one defers persistence with
+//! a WARN) and rewritten atomically (temp + rename, the same pattern
+//! [`super::queue::persist_to`] uses) on every [`LossLedger::record_losses`]:
+//! a file sync and a directory sync per update for exporter-reported losses.
 //!
-//! `dropped_total` in `host.export` becomes this ledger's sum, so the counter
-//! is durable across restarts, and `dropped_by_reason` carries the map. See
-//! `defaults/docs/telemetry-schema.md` § `host.export` for the reader
-//! contract.
+//! The journal checkpoints [`REASON_QUEUE_OVERFLOW`] and commits
+//! [`REASON_CAPACITY_SHRINK`] in the same replacement as a capacity trim.
+//! Historical values remain in the ledger for migration. Once the journal
+//! owns a reason its absolute count takes precedence, including on restart.
+//!
+//! `dropped_total` in `host.export` sums both sources and `dropped_by_reason` carries
+//! the joined map. See `defaults/docs/telemetry-schema.md` § `host.export`
+//! for the reader contract.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// Loss reason: the queue was at capacity and evicted the oldest envelope
 /// ([`super::queue::DurableQueue::push`]'s drop-oldest path). Envelope units.
+/// Reported by [`super::queue::DurableQueue::dropped_by_reason`] from the
+/// queue journal's header and replayed lines, not ledgered per event
+/// (#16738).
 pub const REASON_QUEUE_OVERFLOW: &str = "queue_overflow";
 
 /// Loss reason: a reopen found more queued envelopes than the (shrunk)
@@ -69,67 +77,108 @@ pub fn reason_for_status(status: u16) -> String {
 /// The by-reason loss counts for one queue, durable across restarts.
 pub struct LossLedger {
     path: PathBuf,
-    counts: Mutex<BTreeMap<String, u64>>,
+    counts: Mutex<LedgerCounts>,
+}
+
+#[derive(Default)]
+struct LedgerCounts {
+    persisted: BTreeMap<String, u64>,
+    pending: BTreeMap<String, u64>,
+}
+
+fn add_counts(counts: &mut BTreeMap<String, u64>, losses: &BTreeMap<String, u64>) {
+    for (reason, count) in losses {
+        let entry = counts.entry(reason.clone()).or_insert(0);
+        *entry = entry.saturating_add(*count);
+    }
+}
+
+pub(super) fn read_counts(path: &Path) -> io::Result<BTreeMap<String, u64>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(err) => Err(err),
+    }
 }
 
 impl LossLedger {
-    /// Open (or create) the ledger at `path`. A missing file opens empty; a
-    /// corrupt one opens empty **with a warning** — the queue's own
-    /// soft-fail posture (a damaged diagnostics file must never block the
-    /// export path it diagnoses).
+    /// Open a ledger. An unreadable file leaves the in-memory counters
+    /// empty until it can be read.
     #[must_use]
     pub fn open(path: PathBuf) -> Self {
-        let counts = match std::fs::read_to_string(&path) {
-            Ok(contents) => match serde_json::from_str(&contents) {
-                Ok(counts) => counts,
-                Err(error) => {
-                    log::warn!(
-                        "observability: loss ledger {} is unreadable ({error}); \
-                         reopening it empty",
-                        path.display()
-                    );
-                    BTreeMap::new()
-                }
-            },
-            Err(_) => BTreeMap::new(),
-        };
+        let persisted = read_counts(&path).unwrap_or_else(|error| {
+            log::warn!("observability: loss ledger {} is unreadable: {error}", path.display());
+            BTreeMap::new()
+        });
         LossLedger {
             path,
-            counts: Mutex::new(counts),
+            counts: Mutex::new(LedgerCounts {
+                persisted,
+                pending: BTreeMap::new(),
+            }),
         }
     }
 
-    /// Add `count` losses under `reason`, persisting atomically. A write
-    /// failure is logged and swallowed (the in-memory count still advances,
-    /// so `host.export` stays honest for this process — only the
-    /// across-restart durability is lost), mirroring the queue's own
-    /// never-block-the-caller persist contract.
-    pub fn record(&self, reason: &str, count: u64) {
-        let mut losses = BTreeMap::new();
-        losses.insert(reason.to_string(), count);
-        self.record_losses(&losses);
+    fn lock(&self) -> std::sync::MutexGuard<'_, LedgerCounts> {
+        self.counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Add every entry of `losses`, then persist once. A no-op for an empty
-    /// map — opening a queue must not create a ledger file.
+    /// Refresh the legacy baseline before the journal takes ownership.
+    /// A failed read leaves the migration pending.
+    pub(super) fn legacy_counts(&self) -> io::Result<BTreeMap<String, u64>> {
+        let mut guard = self.lock();
+        guard.persisted = read_counts(&self.path)?;
+        if let Err(error) = self.persist_pending(&mut guard) {
+            self.warn_write(error);
+        }
+        Ok(guard.persisted.clone())
+    }
+
+    /// Add `count` losses under `reason`, persisting atomically.
+    pub fn record(&self, reason: &str, count: u64) {
+        self.record_losses(&BTreeMap::from([(reason.to_string(), count)]));
+    }
+
+    /// Add every entry of `losses`, then persist once. An unreadable ledger
+    /// retains its on-disk data and the in-memory increments can be retried.
+    /// The queue holds its journal lock here to serialize independent writers.
     pub fn record_losses(&self, losses: &BTreeMap<String, u64>) {
         if losses.is_empty() {
             return;
         }
-        let mut guard = self
-            .counts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (reason, count) in losses {
-            let entry = guard.entry(reason.clone()).or_insert(0);
-            *entry = entry.saturating_add(*count);
+        let mut guard = self.lock();
+        add_counts(&mut guard.pending, losses);
+        let result = read_counts(&self.path).and_then(|persisted| {
+            guard.persisted = persisted;
+            self.persist_pending(&mut guard)
+        });
+        if let Err(error) = result {
+            self.warn_write(error);
         }
-        if let Err(error) = persist(&self.path, &guard) {
-            log::warn!(
-                "observability: failed to persist loss ledger to {}: {error}",
-                self.path.display()
-            );
+    }
+
+    pub(super) fn defer_losses(&self, losses: &BTreeMap<String, u64>) {
+        add_counts(&mut self.lock().pending, losses);
+    }
+
+    fn persist_pending(&self, guard: &mut LedgerCounts) -> io::Result<()> {
+        if !guard.pending.is_empty() {
+            let mut counts = guard.persisted.clone();
+            add_counts(&mut counts, &guard.pending);
+            persist(&self.path, &counts)?;
+            guard.persisted = counts;
+            guard.pending.clear();
         }
+        Ok(())
+    }
+
+    fn warn_write(&self, error: io::Error) {
+        log::warn!(
+            "observability: failed to persist loss ledger to {}: {error}",
+            self.path.display()
+        );
     }
 
     /// The durable total over every reason.
@@ -141,22 +190,74 @@ impl LossLedger {
             .fold(0u64, u64::saturating_add)
     }
 
+    /// Count each journal-owned reason once, including during migration.
+    pub(super) fn total_with_journal_losses(
+        &self,
+        overflow: u64,
+        capacity_shrink: Option<u64>,
+    ) -> u64 {
+        let counts = self.lock();
+        counts
+            .persisted
+            .iter()
+            .chain(&counts.pending)
+            .filter(|(key, _)| key.as_str() != REASON_QUEUE_OVERFLOW)
+            .filter(|(key, _)| capacity_shrink.is_none() || key.as_str() != REASON_CAPACITY_SHRINK)
+            .fold(overflow.saturating_add(capacity_shrink.unwrap_or(0)), |total, (_, n)| {
+                total.saturating_add(*n)
+            })
+    }
+
     /// A clone of the by-reason counts, for `host.export`'s
     /// `dropped_by_reason`.
     #[must_use]
     pub fn by_reason(&self) -> BTreeMap<String, u64> {
-        self.counts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        let guard = self.lock();
+        let mut counts = guard.persisted.clone();
+        add_counts(&mut counts, &guard.pending);
+        counts
     }
 }
 
 /// Atomically rewrite `path` to contain exactly `counts` as one JSON object
-/// through [`crate::fs_util::write_atomic`].
+/// through [`crate::fs_util::write_atomic`]: one file sync and one directory
+/// sync per write, which is why a per-record loss must never land here.
 fn persist(path: &std::path::Path, counts: &BTreeMap<String, u64>) -> std::io::Result<()> {
-    let body = serde_json::to_string(counts).unwrap_or_default();
+    #[cfg(test)]
+    tests::PERSISTS.with(|total| total.set(total.get() + 1));
+    let body = serde_json::to_string(counts)?;
     crate::fs_util::write_atomic(path, body.as_bytes(), crate::fs_util::AtomicOpts::default())
+}
+
+/// Write authoritative journal counts back for a previous daemon. Refuse
+/// to replace an unreadable ledger, which might hold other loss reasons.
+pub(super) fn restore_journal_losses(
+    path: &Path,
+    overflow: u64,
+    capacity_shrink: Option<u64>,
+) -> io::Result<()> {
+    let mut counts = read_counts(path)?;
+    if overflow != 0 {
+        counts.insert(REASON_QUEUE_OVERFLOW.to_string(), overflow);
+    } else {
+        counts.remove(REASON_QUEUE_OVERFLOW);
+    }
+    if let Some(shrink) = capacity_shrink {
+        counts.insert(REASON_CAPACITY_SHRINK.to_string(), shrink);
+    }
+    persist(path, &counts)
+}
+
+/// Test seams for the ledger's write cost (#16738): a burst that overflows
+/// the queue must not write the ledger per record.
+#[cfg(test)]
+pub(super) fn ledger_persists() -> u64 {
+    tests::PERSISTS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(super) fn reset_ledger_persists() {
+    tests::PERSISTS.with(|total| total.set(0));
 }
 
 #[cfg(test)]
@@ -164,6 +265,12 @@ fn persist(path: &std::path::Path, counts: &BTreeMap<String, u64>) -> std::io::R
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    thread_local! {
+        /// Ledger writes by this thread (#16738 regression seam): each is a
+        /// file sync and a directory sync.
+        pub(super) static PERSISTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
 
     #[test]
     fn record_then_reopen_preserves_totals_by_reason() {
@@ -210,14 +317,18 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_file_opens_empty() {
+    fn unreadable_file_keeps_bytes_and_retries_in_memory_losses() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("q.loss.json");
         std::fs::write(&path, "not json at all").unwrap();
         let ledger = LossLedger::open(path.clone());
         assert_eq!(ledger.total(), 0);
-        // Recording after the reset rewrites the file cleanly.
         ledger.record(REASON_CAPACITY_SHRINK, 1);
-        assert_eq!(LossLedger::open(path).total(), 1);
+        assert_eq!(ledger.total(), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json at all");
+
+        std::fs::write(&path, r#"{"status_400":2}"#).unwrap();
+        ledger.record(REASON_CAPACITY_SHRINK, 1);
+        assert_eq!(LossLedger::open(path).total(), 4);
     }
 }

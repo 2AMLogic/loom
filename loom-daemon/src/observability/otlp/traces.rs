@@ -10,11 +10,12 @@ use opentelemetry_proto::tonic::trace::v1::{
 };
 use std::collections::BTreeMap;
 
-pub(crate) fn build_traces_request(
+pub(crate) fn build_traces_request_indexed(
     envelopes: &[TelemetryEnvelope],
+    mapped: &mut Vec<usize>,
 ) -> Option<ExportTraceServiceRequest> {
     let mut by_host: BTreeMap<&str, Vec<Span>> = BTreeMap::new();
-    for envelope in envelopes {
+    for (index, envelope) in envelopes.iter().enumerate() {
         let TelemetryRecord::Span(record) = &envelope.record else {
             continue;
         };
@@ -25,6 +26,7 @@ pub(crate) fn build_traces_request(
             log::warn!("observability: invalid completed span omitted");
             continue;
         }
+        mapped.push(index);
         let record = record.clone().bounded();
         // #10640: the status description rides the record as an attribute
         // (`SpanStatus` has no message); OTLP carries it as the status
@@ -109,6 +111,13 @@ pub(crate) fn build_traces_request(
             })
             .collect(),
     })
+}
+
+#[cfg(test)]
+pub(crate) fn build_traces_request(
+    envelopes: &[TelemetryEnvelope],
+) -> Option<ExportTraceServiceRequest> {
+    build_traces_request_indexed(envelopes, &mut Vec::new())
 }
 
 #[cfg(test)]

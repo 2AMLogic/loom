@@ -4026,9 +4026,12 @@ elected, there are no caps, and no rate or estimate is computed in the daemon.
 | `exporters[].dropped_total` | integer | records lost over this exporter's lifetime, summed over every reason in `dropped_by_reason`; **durable** (#11527) — survives daemon restarts |
 | `exporters[].dropped_by_reason` | object | the by-reason breakdown behind `dropped_total` (#11527): `queue_overflow`, `capacity_shrink`, `status_<code>`, `non_json_response`, `response_too_large`, `invalid_response`, `trace_unmappable` (envelope counts) and `receiver_rejected` (OTLP partial rejection, in **signal units** — items, not envelopes); omitted when nothing has been lost, and on records from before #11527 |
 | `exporters[].last_flush_ok_at` | RFC3339? | last acked batch; omitted when none this process (unknown, not a fabricated time) |
+| `exporters[].journal_rewrites` | integer | full rewrites (temp + rename replacements of the whole file) of this exporter's queue journal since the daemon opened it (#16738); cumulative for the process and reset by a restart, so a reader computes a rate between two samples and treats a decrease as a reset. An acknowledged batch appends one small record and moves neither counter; a compaction increments both. `0` on records from before #16738 |
+| `exporters[].journal_rewrite_bytes` | integer | bytes written by `exporters[].journal_rewrites` |
 
 Attributes: `loom.host_export.exporters` (count), `.queue_depth` (sum),
-`.dropped_total` (sum), `.last_flush_ok_at` (latest), and `host.lease_id`
+`.dropped_total` (sum), `.journal_rewrites` (sum), `.journal_rewrite_bytes`
+(sum), `.last_flush_ok_at` (latest), and `host.lease_id`
 (#11530). The retired `fact_id_missing_total` field (#12741) may still appear
 on stored bodies and is ignored on decode; it is no longer emitted.
 
@@ -4047,16 +4050,16 @@ join matches only on hosts where both chains resolve to the same string, in
 practice roster hosts where `LOOM_HOST_ID` equals `fleet.hostId`. On any other
 host the SigNoz-to-lease join misses for that host.
 
-**`dropped_total` is durable** (Issue #11527). It is the sum of the
-exporter's on-disk loss ledger (`observability-queue[.<name>].loss.json` next
-to the queue file), so it survives a daemon restart instead of resetting to
-0; HTTP 401/403 no longer drop batches (they are held for retry until the
-credential is fixed), and every remaining loss path — permanent status
-refusals, unreadable responses, partial rejection, queue overflow — is
-counted in `dropped_by_reason`. A reader computing "drops in a window" should
-still treat a decrease as a counter reset (take the post-reset value, not a
-negative delta): only a removed or reset ledger file produces one now, but
-the defensive read stays correct for either shape. `dropped_by_reason` is
+**`dropped_total` is durable** (Issue #11527). It sums the journal's
+`queue_overflow` count, its `capacity_shrink` count once a trim has been
+committed, and the remaining reasons in the configured queue's sibling
+`observability-queue[.<name>].loss.json` ledger. The journal replacement
+that trims the FIFO also records the cumulative shrink count. HTTP 401/403
+leave batches queued for retry until the credential is fixed. Permanent status
+refusals, unreadable responses, partial rejection and queue capacity losses
+are counted in `dropped_by_reason`. Resetting the queue or ledger can reduce
+the counters. A reader computing drops in a window should use the post-reset
+value when a counter decreases. `dropped_by_reason` is
 additive (serde-defaulted), so records from before #11527 still parse and no
 `schema_version` bump is needed. The committed query is
 [`defaults/observability/signoz/host-export-queries.sql`](https://github.com/2AMLogic/loom/blob/main/defaults/observability/signoz/host-export-queries.sql):
