@@ -452,6 +452,8 @@ mod tests {
             status: status.into(),
             previous_filename: prev.map(str::to_string),
             patch: None,
+            additions: None,
+            deletions: None,
         }
     }
 
