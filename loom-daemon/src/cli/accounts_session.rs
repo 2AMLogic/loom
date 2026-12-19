@@ -15,8 +15,10 @@ pub(crate) enum SessionAction {
         /// (issue #7389 -- see `accounts add --email`).
         #[arg(value_name = "NAME")]
         name: String,
-        /// Override the session image (default:
-        /// `ghcr.io/2amlogic/loom-worker-session:latest`).
+        /// Override the session image (default for a host-mounted session:
+        /// `ghcr.io/2amlogic/loom-worker-session:latest`; for a private-clone
+        /// session: the running daemon's release tag, unless
+        /// `accounts.session.image` is configured).
         #[arg(long, value_name = "IMAGE")]
         image: Option<String>,
         /// Directory to bind-mount read-write at the identical absolute
@@ -39,7 +41,8 @@ pub(crate) enum SessionAction {
         #[arg(long, default_value = "main", requires = "private_clone")]
         base: String,
         /// Account provider whose session container this addresses: `codex`
-        /// (default) or `claude` (a per-seat Claude container, issue #14371).
+        /// (default), `claude` (a per-seat Claude container, issue #14371)
+        /// or `opencode` (a per-seat OpenCode container, issue #14370).
         #[arg(long, value_name = "PROVIDER", default_value = "codex")]
         provider: String,
         #[arg(long)]
@@ -57,7 +60,8 @@ pub(crate) enum SessionAction {
         #[arg(long)]
         force: bool,
         /// Account provider whose session container this addresses: `codex`
-        /// (default) or `claude` (a per-seat Claude container, issue #14371).
+        /// (default), `claude` (a per-seat Claude container, issue #14371)
+        /// or `opencode` (a per-seat OpenCode container, issue #14370).
         #[arg(long, value_name = "PROVIDER", default_value = "codex")]
         provider: String,
         #[arg(long)]
@@ -69,7 +73,8 @@ pub(crate) enum SessionAction {
         #[arg(value_name = "NAME")]
         name: String,
         /// Account provider whose session container this addresses: `codex`
-        /// (default) or `claude` (a per-seat Claude container, issue #14371).
+        /// (default), `claude` (a per-seat Claude container, issue #14371)
+        /// or `opencode` (a per-seat OpenCode container, issue #14370).
         #[arg(long, value_name = "PROVIDER", default_value = "codex")]
         provider: String,
         #[arg(long)]
@@ -159,6 +164,7 @@ pub(crate) fn handle_session_command(
     action: SessionAction,
     workspace: std::path::PathBuf,
 ) -> Result<()> {
+    use super::accounts_session_seat as seat;
     use crate::tokens_pool::session_lifecycle::{
         ProcessContainerRunner, SessionLifecycle, SessionStatus,
     };
@@ -328,6 +334,13 @@ pub(crate) fn handle_session_command(
                 trust
             );
             println!("{}: image={}", status.config.account, status.image.as_deref().unwrap_or("-"));
+            if let Some((running, expected)) = status.image_difference() {
+                println!(
+                    "{}: image differs from the expected one: running {running}, expected {expected}. \
+                     The reconciler updates idle stock seats and keeps configured overrides and newer releases.",
+                    status.config.account
+                );
+            }
             if !status.extra_mounts.is_empty() {
                 let mounts: Vec<String> = status
                     .extra_mounts
@@ -420,12 +433,13 @@ pub(crate) fn handle_session_command(
             provider,
             json,
         } => {
-            if super::accounts_session_claude::is_claude(&provider)? {
+            if let Some(seat_provider) = seat::SeatProvider::parse_non_codex(&provider)? {
                 if private_clone.is_some() {
-                    anyhow::bail!("--private-clone is Codex-only; a Claude seat mounts its own state directory");
+                    anyhow::bail!("{}", seat_provider.private_clone_refusal());
                 }
-                return super::accounts_session_claude::run(
-                    super::accounts_session_claude::Op::Start {
+                return seat::run(
+                    seat_provider,
+                    seat::Op::Start {
                         name,
                         image,
                         mount_workspace: workspace_arg,
@@ -525,12 +539,8 @@ pub(crate) fn handle_session_command(
             provider,
             json,
         } => {
-            if super::accounts_session_claude::is_claude(&provider)? {
-                return super::accounts_session_claude::run(
-                    super::accounts_session_claude::Op::Stop { name, force },
-                    workspace,
-                    json,
-                );
+            if let Some(seat_provider) = seat::SeatProvider::parse_non_codex(&provider)? {
+                return seat::run(seat_provider, seat::Op::Stop { name, force }, workspace, json);
             }
             if private::configured(&workspace, &name)? {
                 return print_private(&private::stop(&workspace, &name, force)?, json);
@@ -571,12 +581,8 @@ pub(crate) fn handle_session_command(
             provider,
             json,
         } => {
-            if super::accounts_session_claude::is_claude(&provider)? {
-                return super::accounts_session_claude::run(
-                    super::accounts_session_claude::Op::Status { name },
-                    workspace,
-                    json,
-                );
+            if let Some(seat_provider) = seat::SeatProvider::parse_non_codex(&provider)? {
+                return seat::run(seat_provider, seat::Op::Status { name }, workspace, json);
             }
             if private::configured(&workspace, &name)? {
                 return print_private(&private::status(&workspace, &name)?, json);

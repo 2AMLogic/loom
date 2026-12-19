@@ -175,6 +175,23 @@ pub(in crate::fleet_sync) fn note_remote_head_at(
 }
 
 // ============================================================================
+// Expected origin URLs from the fleet roster (#16000)
+// ============================================================================
+
+/// Drop a workspace probe that predates an origin change.
+pub(super) fn forget_remote_head(root: &Path) {
+    if let Ok(mut heads) = remote_heads().lock() {
+        heads.remove(root);
+    }
+}
+
+fn expected_origin(root: &Path) -> Option<String> {
+    let key = crate::workspace_registry::normalize_path(root);
+    let status = crate::fleet_sync::cell().lock().ok()?;
+    status.as_ref()?.roster.expected_origins.get(&key).cloned()
+}
+
+// ============================================================================
 // The main-health gate's states
 // ============================================================================
 
@@ -230,6 +247,7 @@ struct Live<'a> {
     backing_off: &'a [PathBuf],
     budget: Duration,
     gate: Option<&'a GateProbe>,
+    expected_origin: &'a dyn Fn(&Path) -> Option<String>,
     /// When the workspace pass this follows began: a head it heard after
     /// that is trusted. `None` at startup, before any workspace pass.
     since: Option<DateTime<Utc>>,
@@ -257,6 +275,7 @@ fn run_live(live: &Live<'_>, roots: &[PathBuf], memory: &mut Memory) -> Checkout
             }
             pr_head(root, sha)
         },
+        expected_origin: live.expected_origin,
     };
     super::run(&env, roots, memory)
 }
@@ -369,7 +388,7 @@ pub(in crate::fleet_sync) fn startup(
         &inputs.workspace,
     );
     let mut guard = memory().lock().unwrap_or_else(PoisonError::into_inner);
-    let pass = boot_step(&mut guard, &roots, inputs.auto_apply.checkout, &gate);
+    let pass = boot_step(&mut guard, &roots, inputs.auto_apply.checkout, &gate, &status.roster);
     status.checkouts = pass.checkouts;
     pass.transitions
 }
@@ -387,6 +406,7 @@ pub(in crate::fleet_sync) fn boot_step(
     roots: &[PathBuf],
     auto_apply: bool,
     gate: &dyn Fn() -> HostGateInputs,
+    roster: &crate::fleet_sync::RosterPass,
 ) -> CheckoutPass {
     let live = Live {
         write: auto_apply,
@@ -395,6 +415,12 @@ pub(in crate::fleet_sync) fn boot_step(
         backing_off: &[],
         budget: STARTUP_BUDGET,
         gate: None,
+        expected_origin: &|root| {
+            roster
+                .expected_origins
+                .get(&crate::workspace_registry::normalize_path(root))
+                .cloned()
+        },
         since: None,
     };
     run_live(&live, roots, memory)
@@ -473,6 +499,7 @@ pub(in crate::fleet_sync) fn timer_step(
         backing_off: &resync.backing_off,
         budget: PASS_BUDGET.min(left),
         gate,
+        expected_origin: &expected_origin,
         since: Some(Utc::now() - chrono::Duration::from_std(spent).unwrap_or_default()),
     };
     Stepped::Ran(run_live(&live, &roots(), &mut guard))

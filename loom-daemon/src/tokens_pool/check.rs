@@ -154,6 +154,13 @@ pub struct AccountResult {
     /// keeps `status` at `blocked` (which describes *selectability*) while a
     /// request was nonetheless made under an explicit `--source probe`.
     pub probe_status: Option<String>,
+    /// Unused Codex limit resets the account holds (`availableCount`), when
+    /// the live probe reported it (#16308). `None` for every other provider
+    /// and source: absent from the JSON, never `0`.
+    pub reset_credits: Option<u64>,
+    /// Unix seconds at which the earliest `available` reset credit expires,
+    /// when the live probe reported one (#16308). `None` when unknown.
+    pub reset_credit_expires_at: Option<i64>,
 }
 
 impl AccountResult {
@@ -172,6 +179,8 @@ impl AccountResult {
             probed: false,
             bad_mark: None,
             probe_status: None,
+            reset_credits: None,
+            reset_credit_expires_at: None,
         }
     }
 
@@ -237,6 +246,15 @@ impl AccountResult {
         obj.insert("reset_overdue".into(), serde_json::Value::Bool(self.reset_overdue_at(now)));
         if let Some(err) = &self.error {
             obj.insert("error".into(), serde_json::Value::String(err.clone()));
+        }
+        // Unused Codex limit resets, only when a live reply reported them:
+        // absent (never `0`) when unknown (#16308). A measured zero count is
+        // a reading; no `available` credit means no expiry.
+        if let Some(count) = self.reset_credits {
+            obj.insert("reset_credits".into(), serde_json::Value::from(count));
+        }
+        if let Some(expires_at) = self.reset_credit_expires_at {
+            obj.insert("reset_credit_expires_at".into(), serde_json::Value::from(expires_at));
         }
         marked_probe::extend_json(self, &mut obj);
         serde_json::Value::Object(obj)

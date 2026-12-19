@@ -50,6 +50,15 @@
 #   - the daemon-written runtime directories (.loom/claims/, .loom/metrics/)
 #     are Loom-owned by subtree the same way, while a lookalike sibling such
 #     as .loom/claims-old/ is still flagged (#15488)
+#   - the stale role-run marker class `.loom/.<role>-<N>-started` is Loom-owned
+#     the same way despite a stale .gitignore, while lookalikes outside the
+#     class (`.loom/judge-43-started.txt`, `src/.judge-43-started`, a nested
+#     `.loom/.dir/judge-43-started`) are still flagged (#16140)
+#   - the Codex quota-release ledger `.loom/codex-quota-releases.json` is
+#     Loom-owned by exact path the same way: alone it is clean, an unrelated
+#     untracked file beside it is the only dirt reported and the only path
+#     quarantined (with a baseline and without one), and a lookalike sibling
+#     is still flagged (#17110)
 #
 # Usage:
 #   ./.loom/scripts/tests/test-check-main-clean.sh
@@ -1382,6 +1391,101 @@ else
 fi
 rm -rf "${REPO:?}"
 
+# ========================================================================
+# Stale role-run markers: owned despite a stale managed block (#16140)
+# ========================================================================
+# A `.loom/.<role>-<N>-started` marker (found as a two-day-old
+# `.loom/.judge-43-started`) is runtime state no script in this repo writes,
+# so it is not in DAEMON_RUNTIME_PATTERNS, yet in a consumer repo whose
+# managed .gitignore block predates the `.loom/.*-*-started` rule it showed as
+# `?? .loom/.judge-43-started`: exit 3 naming it as builder contamination for
+# every role on the host, and `--quarantine` stashed it. LOOM_OWNED_PREFIXES
+# is exact-or-trailing-slash only, so is_loom_owned matches the class by glob
+# — and, exactly like the ignore rule, only for a file directly under .loom/.
+
+echo "Test 16140: stale .loom/.<role>-<N>-started marker is Loom-owned (stale .gitignore)"
+REPO=$(make_repo_stale_gitignore)
+MARKER="$REPO/.loom/.judge-43-started"
+SNAP="$REPO/.loom/sweep-checkpoint/main-clean-baseline-16140.txt"
+( cd "$REPO" && "$SCRIPT" --snapshot "$SNAP" >/dev/null 2>&1 ); RC=$?
+if [[ "$RC" -ne 0 ]]; then fail "Test 16140 setup: --snapshot expected 0, got $RC"; fi
+
+# The marker lands AFTER the baseline: new dirt, the dangerous case.
+echo '{"pid":12345}' > "$MARKER"
+MARKER_CONTENT=$(cat "$MARKER")
+if ! grep -qF '?? .loom/.judge-43-started' <<<"$(git -C "$REPO" status --porcelain)"; then
+    fail "Test 16140 setup: expected an untracked .loom/.judge-43-started in a stale-gitignore repo"
+fi
+
+# Plain detection must report clean and leave the marker alone.
+out=$( cd "$REPO" && "$SCRIPT" 2>&1 ); RC=$?
+if [[ "$RC" -eq 0 && -f "$MARKER" ]] && ! grep -qF '.loom/.judge-43-started' <<<"$out"; then
+    pass "plain detection treats .loom/.judge-43-started as Loom-owned (exit 0)"
+else
+    fail "expected 0 with the marker still present, got rc=$RC; out=$out"
+fi
+
+# --quarantine must neither stash nor remove it.
+out=$( cd "$REPO" && "$SCRIPT" --baseline "$SNAP" --quarantine \
+       --label "run=RUNID-16140" 2>&1 ); RC=$?
+STASH_COUNT=$(git -C "$REPO" stash list | wc -l | tr -d ' ')
+if [[ "$RC" -eq 0 && "$STASH_COUNT" -eq 0 && -f "$MARKER" ]] \
+   && [[ "$(cat "$MARKER")" == "$MARKER_CONTENT" ]]; then
+    pass "--quarantine reports clean, stashes nothing, leaves the marker in place"
+else
+    fail "expected rc=0, no stash, marker intact; got rc=$RC stashes=$STASH_COUNT out=$out"
+fi
+
+# Lookalikes outside the class are real dirt: only they are reported, only
+# they are stashed.
+echo "stray" > "$REPO/.loom/judge-43-started.txt"
+mkdir -p "$REPO/src"
+echo "stray" > "$REPO/src/.judge-43-started"
+out=$( cd "$REPO" && "$SCRIPT" 2>&1 ); RC=$?
+if [[ "$RC" -eq 3 ]] \
+   && grep -qF '.loom/judge-43-started.txt' <<<"$out" \
+   && ! grep -qF '.loom/.judge-43-started' <<<"$out"; then
+    pass "lookalikes outside the class are flagged (exit 3); the marker is not"
+else
+    fail "expected 3 naming the lookalikes but not the marker, got rc=$RC; out=$out"
+fi
+
+out=$( cd "$REPO" && "$SCRIPT" --baseline "$SNAP" --quarantine \
+       --label "run=RUNID-16140" 2>&1 ); RC=$?
+STASH_COUNT=$(git -C "$REPO" stash list | wc -l | tr -d ' ')
+STASH_FILES=$( for r in 'stash@{0}' 'stash@{0}^2' 'stash@{0}^3'; do
+    git -C "$REPO" ls-tree -r --name-only "$r" 2>/dev/null || true
+done )
+if [[ "$RC" -eq 4 ]] \
+   && [[ "$STASH_COUNT" -eq 1 ]] \
+   && grep -qF '.loom/judge-43-started.txt' <<<"$STASH_FILES" \
+   && grep -qF 'src/.judge-43-started' <<<"$STASH_FILES" \
+   && ! grep -qF '.loom/.judge-43-started' <<<"$STASH_FILES" \
+   && [[ -f "$MARKER" ]] \
+   && [[ "$(cat "$MARKER")" == "$MARKER_CONTENT" ]]; then
+    pass "quarantine exits 4, stashes only the lookalikes, marker still in place"
+else
+    fail "expected rc=4 with only the lookalikes stashed; got rc=$RC stashes=$STASH_COUNT stash_files=$STASH_FILES out=$out"
+fi
+rm -rf "${REPO:?}"
+
+# A nested lookalike stays dirt too: a `case` `*` spans `/` where gitignore's
+# does not, and git reports the path individually once the dot-dir holds a
+# tracked file.
+REPO=$(make_repo_stale_gitignore)
+mkdir -p "$REPO/.loom/.dir"
+echo "keep" > "$REPO/.loom/.dir/keep"
+git -C "$REPO" add .loom/.dir/keep
+git -C "$REPO" commit -q -m keep
+echo "stray" > "$REPO/.loom/.dir/judge-43-started"
+out=$( cd "$REPO" && "$SCRIPT" 2>&1 ); RC=$?
+if [[ "$RC" -eq 3 ]] && grep -qF '.loom/.dir/judge-43-started' <<<"$out"; then
+    pass "a nested .loom/.dir/judge-43-started is flagged (exit 3), as the ignore rule leaves it visible"
+else
+    fail "expected 3 naming the nested lookalike, got rc=$RC; out=$out"
+fi
+rm -rf "${REPO:?}"
+
 # -------- Test: --quarantine never stashes a cargo target tree (#11075) --------
 echo "Test 11075: --quarantine excludes CACHEDIR.TAG trees from refs/stash"
 REPO=$(make_repo_with_source)
@@ -1568,6 +1672,120 @@ for mode in old missing; do
     rm -rf "${REPO:?}"
 done
 rm -rf "${STUB_DIR:?}"
+
+# ========================================================================
+# Codex quota-release ledger: owned despite a stale managed block (#17110)
+# ========================================================================
+# The token pool writes `.loom/codex-quota-releases.json` — the evidence that
+# a plan-exhaustion hold was already released — into `<workspace>/.loom` when
+# neither the shared accounts root nor the home directory resolves. In a
+# consumer repo whose installed loom-managed .gitignore block predates the
+# rule for it, the ledger is `?? .loom/codex-quota-releases.json`: this
+# backstop exited 3 naming the daemon's ledger as builder contamination, and
+# a `--quarantine --allow-no-baseline` then moved it into the stash stack, so
+# released holds were applied again with no signal. The internal
+# LOOM_OWNED_PREFIXES filter must exclude the exact path regardless of the
+# consumer's .gitignore currency, as it does for the account-* files above
+# (#15479) — and must not widen to a lookalike sibling.
+
+echo "Test 17110: Codex quota-release ledger is Loom-owned (stale .gitignore)"
+# make_repo_stale_gitignore's .gitignore ignores ONLY .loom/worktrees/, so the
+# fixture is a consumer repo that has not re-synced the fixed block.
+REPO=$(make_repo_stale_gitignore)
+LEDGER_REL=".loom/codex-quota-releases.json"
+LEDGER="$REPO/$LEDGER_REL"
+SNAP="$REPO/.loom/sweep-checkpoint/main-clean-baseline-17110.txt"
+( cd "$REPO" && "$SCRIPT" --snapshot "$SNAP" >/dev/null 2>&1 ); RC=$?
+if [[ "$RC" -ne 0 ]]; then fail "Test 17110 setup: --snapshot expected 0, got $RC"; fi
+
+# The daemon writes the ledger AFTER the baseline snapshot — new dirt as far
+# as the baseline is concerned, which is the dangerous case. No trailing
+# newline, so a rewrite that only appends one still fails the byte compare.
+printf '{"fixture-seat":1}' > "$LEDGER"
+LEDGER_COPY="$REPO/.loom/sweep-checkpoint/ledger-copy-17110"
+cp "$LEDGER" "$LEDGER_COPY"
+
+# Sanity: the older ignore block really lacks the rule, so git itself calls
+# the ledger untracked dirt in this fixture.
+git -C "$REPO" check-ignore -q "$LEDGER_REL"; RC=$?
+if [[ "$RC" -ne 1 ]]; then
+    fail "Test 17110 setup: expected the stale .gitignore NOT to ignore $LEDGER_REL (check-ignore rc=$RC)"
+fi
+if ! grep -qF "?? $LEDGER_REL" <<<"$(git -C "$REPO" status --porcelain)"; then
+    fail "Test 17110 setup: expected an untracked $LEDGER_REL in a stale-gitignore repo"
+fi
+
+# 1. The ledger alone passes the plain clean check.
+out=$( cd "$REPO" && "$SCRIPT" 2>&1 ); RC=$?
+if [[ "$RC" -eq 0 && -f "$LEDGER" ]] && ! grep -qF "$LEDGER_REL" <<<"$out"; then
+    pass "plain detection treats the Codex quota-release ledger as Loom-owned (exit 0)"
+else
+    fail "expected 0 with the ledger still present, got rc=$RC; out=$out"
+fi
+
+# 2. Beside an unrelated untracked file under .loom/, only that file is dirt.
+UNRELATED_REL=".loom/operator-draft.json"
+echo "not loom state" > "$REPO/$UNRELATED_REL"
+out=$( cd "$REPO" && "$SCRIPT" 2>&1 ); RC=$?
+if [[ "$RC" -eq 3 ]] \
+   && grep -qF "?? $UNRELATED_REL" <<<"$out" \
+   && ! grep -qF "$LEDGER_REL" <<<"$out"; then
+    pass "an unrelated untracked file under .loom/ is flagged (exit 3); the ledger is not"
+else
+    fail "expected 3 naming only $UNRELATED_REL, got rc=$RC; out=$out"
+fi
+
+# 3. Quarantining that file against the pre-work baseline leaves the ledger
+#    byte-for-byte intact, in the tree and out of the stash.
+# No `issue=` field in the label: nothing here may reach the forge.
+out=$( cd "$REPO" && "$SCRIPT" --baseline "$SNAP" --quarantine \
+       --label "run=RUNID-17110" 2>&1 ); RC=$?
+STASH_COUNT=$(git -C "$REPO" stash list | wc -l | tr -d ' ')
+STASH_FILES=$(stash_files "$REPO")
+if [[ "$RC" -eq 4 ]] \
+   && [[ "$STASH_COUNT" -eq 1 ]] \
+   && grep -qF "$UNRELATED_REL" <<<"$STASH_FILES" \
+   && ! grep -qF "$LEDGER_REL" <<<"$STASH_FILES" \
+   && cmp -s "$LEDGER" "$LEDGER_COPY"; then
+    pass "baseline quarantine exits 4, stashes only the unrelated file, ledger byte-for-byte intact"
+else
+    fail "expected rc=4 with only $UNRELATED_REL stashed; got rc=$RC stashes=$STASH_COUNT stash_files=$STASH_FILES cmp=$(cmp -s "$LEDGER" "$LEDGER_COPY" && echo same || echo DIFFERENT) out=$out"
+fi
+
+# 4. The recipe that emptied the ledger before #17110: no baseline at all.
+#    The ownership filter runs ahead of the no-baseline path, so the ledger
+#    survives that too.
+UNRELATED2_REL=".loom/scratch-notes.txt"
+echo "not loom state either" > "$REPO/$UNRELATED2_REL"
+out=$( cd "$REPO" && "$SCRIPT" --quarantine --allow-no-baseline \
+       --label "run=RUNID-17110" 2>&1 ); RC=$?
+STASH_COUNT=$(git -C "$REPO" stash list | wc -l | tr -d ' ')
+STASH_FILES=$(stash_files "$REPO")
+if [[ "$RC" -eq 4 ]] \
+   && [[ "$STASH_COUNT" -eq 2 ]] \
+   && grep -qF "$UNRELATED2_REL" <<<"$STASH_FILES" \
+   && ! grep -qF "$LEDGER_REL" <<<"$STASH_FILES" \
+   && cmp -s "$LEDGER" "$LEDGER_COPY"; then
+    pass "no-baseline quarantine stashes only the unrelated file, ledger byte-for-byte intact"
+else
+    fail "expected rc=4 with only $UNRELATED2_REL stashed; got rc=$RC stashes=$STASH_COUNT stash_files=$STASH_FILES cmp=$(cmp -s "$LEDGER" "$LEDGER_COPY" && echo same || echo DIFFERENT) out=$out"
+fi
+
+# 5. The entry is an exact path: a sibling that extends the ledger's name is
+#    real dirt, and only it is reported. The ledger is put back first, so this
+#    step is judged on its own even if a step above quarantined it.
+[[ -f "$LEDGER" ]] || cp "$LEDGER_COPY" "$LEDGER"
+LOOKALIKE_REL=".loom/codex-quota-releases-old.json"
+echo '{"fixture-seat":0}' > "$REPO/$LOOKALIKE_REL"
+out=$( cd "$REPO" && "$SCRIPT" 2>&1 ); RC=$?
+if [[ "$RC" -eq 3 ]] \
+   && grep -qF "?? $LOOKALIKE_REL" <<<"$out" \
+   && ! grep -qF "$LEDGER_REL" <<<"$out"; then
+    pass "a .loom/codex-quota-releases-old.json lookalike is flagged (exit 3); the ledger is not"
+else
+    fail "expected 3 naming only $LOOKALIKE_REL, got rc=$RC; out=$out"
+fi
+rm -rf "${REPO:?}"
 
 # -------- Summary --------
 echo ""

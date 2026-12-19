@@ -57,7 +57,7 @@ A downstream image (e.g. klayout-tools' EDA sim overlay) that does
 
 | Guarantee | Detail |
 |---|---|
-| Base OS | Ubuntu 24.04 LTS, pinned (not `ubuntu:latest`) |
+| Base OS | Ubuntu 26.04 LTS, pinned (not `ubuntu:latest`) |
 | `loom-daemon` | The release binary for this exact version, on `PATH` at `/usr/local/bin/loom-daemon`, smoke-tested at build time (`loom-daemon --version`) |
 | Claude Code CLI | Installed via the same `curl -fsSL https://claude.ai/install.sh \| bash` installer the fleet `add_worker` plan uses (with `--retry 5 --retry-all-errors` for transient upstream 4xx/5xx), on `PATH` at `/home/loom/.local/bin/claude`, verified at build time |
 | Core toolchain | `git`, `gh`, `jq`, `tmux`, `curl`, `ca-certificates`, `openssh-client`, plus the C toolchain (`build-essential`, `pkg-config`, `libssl-dev`, `libsqlite3-dev`) the fleet's `base-deps` step installs |
@@ -141,6 +141,7 @@ published image, where it only affects a downstream layer's own `apt-get`.
 
 | Build arg | Default | Effect |
 |-----------|---------|--------|
+| `BASE_IMAGE` | `ubuntu:26.04` | The base image. Release and CI builds do not set it, so the published image is unchanged. An override must be Ubuntu-like (this file sets its own `SHELL`, rewrites the deb822 `ubuntu.sources` for `APT_MIRROR`, and reuses the uid/gid 1000 account), and `CA_CERTIFICATES_MIN_VERSION` is series-specific — a 24.04 base passes with the current `20260816ubuntu0.24.04.1` floor. |
 | `APT_MIRROR` | empty (upstream `archive.ubuntu.com`) | When set, rewrites the `archive.ubuntu.com` URIs in `/etc/apt/sources.list.d/ubuntu.sources` to this mirror. `security.ubuntu.com` and `cli.github.com` are untouched. Release builds do not set it, so the published image keeps upstream sources. |
 
 CI (`.github/workflows/ci.yml` job `worker-base-image`, and `ci-daily.yml`)

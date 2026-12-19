@@ -530,6 +530,8 @@ pub fn run_monitor_check_with_reprobe(
             // Standing marks are attached by `check::run_check_traced`.
             bad_mark: None,
             probe_status: None,
+            reset_credits: None,
+            reset_credit_expires_at: None,
         })
         .collect();
 

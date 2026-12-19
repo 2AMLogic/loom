@@ -532,8 +532,8 @@ pub struct HealthInputs {
     /// `loom-daemon health` CLI collector via
     /// [`crate::limit_calibration::compute_with_fallback`] — claude-monitor's
     /// `usage_history` where present, else #8347's persisted
-    /// `weekly_point_samples` joined by #8348's
-    /// [`crate::activity::calibrate`] — and rendered by
+    /// `weekly_point_samples`, both joined by
+    /// [`crate::limit_calibration::join_daily_series`] — and rendered by
     /// [`calibration_section::assess_limit_calibration`].
     ///
     /// `None` means "not collected": neither source was readable on this
@@ -569,12 +569,6 @@ pub struct HealthInputs {
     /// nothing measurable (e.g. macOS, which has no `/proc` at all), the same
     /// silent-degrade contract [`crate::tmpfs_visibility`] documents.
     pub tmpfs_visibility: Option<crate::tmpfs_visibility::TmpfsVisibilitySnapshot>,
-    /// The CI-telemetry poller's health on this host (issue #9014), collected
-    /// by the `loom-daemon health` CLI via
-    /// [`crate::ci_telemetry::collect_health`] and rendered by
-    /// [`ci_telemetry_section::assess_ci_telemetry`] — no section unless the
-    /// poller is enabled here.
-    pub ci_telemetry: Option<crate::ci_telemetry::CiTelemetryHealth>,
     /// The last fleet-sync pass snapshot ([`crate::fleet_sync::probe_status`]),
     /// rendered by [`fleet_identity_section::assess_fleet_identity`] (#11740).
     pub fleet_sync: Option<crate::fleet_sync::FleetSyncStatus>,
@@ -2503,12 +2497,6 @@ mod tmpfs_visibility_section;
 
 pub use tmpfs_visibility_section::assess_tmpfs_visibility;
 
-/// The `ci_telemetry` section (issue #9014): whether the opted-in CI poller
-/// is polling here, or refused by the fleet-captain gate.
-mod ci_telemetry_section;
-
-pub use ci_telemetry_section::assess_ci_telemetry;
-
 /// The `fleet_identity` section (#11740): Degraded when this host's identity
 /// names no fleet-store host, so its fleet config is not being applied.
 mod fleet_identity_section;
@@ -2607,7 +2595,6 @@ pub fn assess(inputs: &HealthInputs) -> HealthReport {
     sections.extend(assess_limit_calibration(inputs));
     sections.extend(assess_transcript_ingest(inputs));
     sections.extend(assess_tmpfs_visibility(inputs));
-    sections.extend(assess_ci_telemetry(inputs));
     sections.extend(assess_fleet_identity(inputs));
     sections.extend(assess_review_role_pins(inputs));
     sections.extend(assess_owner_drift(inputs));
@@ -2770,6 +2757,9 @@ pub fn work_finder_log_tick_age_secs(
         .lines()
         .rev()
         .filter(|line| line.contains(WORK_FINDER_LOG_MARKER))
+        // The tick watchdog's stall line carries the marker but means the loop
+        // is NOT alive; counting it would turn a wedge into LogCorroborated (#16434).
+        .filter(|line| !line.contains(crate::work_finder::STALL_LINE_MARKER))
         .find_map(parse_log_line_stamp)?;
     Some(u64::try_from((now_utc - stamp).num_seconds()).unwrap_or(0))
 }

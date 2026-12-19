@@ -262,14 +262,16 @@ fn post_comment_gh(
 ) -> Result<String, String> {
     let payload = serde_json::json!({ "body": full_body }).to_string();
 
-    let rest_error = match gh_api_write_json(
+    let rest_error = match gh_api_json(
         gh_bin,
         root,
         "comment.post",
+        crate::gh_invocation::AccessIntent::Write,
         crate::forge_call_stats::ops::COMMENT_CREATE,
         &format!("repos/{nwo}/issues/{number}/comments"),
         None,
         &payload,
+        Some(nwo),
     ) {
         Ok(response) => return Ok(response),
         Err(e) => e.replace("{what}", &format!("comment on {nwo}#{number}")),
@@ -422,7 +424,10 @@ const ADD_COMMENT_MUTATION: &str = "mutation($subjectId:ID!,$body:String!){addCo
 /// node id, then `addComment` with `full_body` — the already-footered body, so
 /// what lands is byte-identical to what the REST POST would have posted. Both
 /// requests go as `{query, variables}` JSON through the facade's `--input
-/// <file>` (the module's no-`-f` rule). Returns a REST-shaped `{"html_url", "node_id"}` JSON string so a
+/// <file>` (the module's no-`-f` rule). The lookup is a read whose argv names
+/// no repository, so it carries `nwo` as its reader route (#16870): without
+/// one a reader-routed host sheds it (#12394) and the mutation is never
+/// reached. Returns a REST-shaped `{"html_url", "node_id"}` JSON string so a
 /// caller reading `html_url` cannot tell which transport answered.
 fn post_comment_graphql(
     gh_bin: &OsStr,
@@ -442,7 +447,7 @@ fn post_comment_graphql(
         "query": SUBJECT_ID_QUERY,
         "variables": { "owner": owner, "name": name, "number": number },
     });
-    let response = graphql(gh_bin, root, SUBJECT_ID_CALL, &lookup)?;
+    let response = graphql(gh_bin, root, SUBJECT_ID_CALL, &lookup, Some(nwo))?;
     let subject_id = response
         .pointer("/data/repository/issueOrPullRequest/id")
         .and_then(serde_json::Value::as_str)
@@ -452,7 +457,7 @@ fn post_comment_graphql(
         "query": ADD_COMMENT_MUTATION,
         "variables": { "subjectId": subject_id, "body": full_body },
     });
-    let response = graphql(gh_bin, root, ADD_COMMENT_CALL, &mutation)?;
+    let response = graphql(gh_bin, root, ADD_COMMENT_CALL, &mutation, Some(nwo))?;
     let node = response
         .pointer("/data/addComment/commentEdge/node")
         .ok_or_else(|| format!("GraphQL addComment returned no comment: {response}"))?;
@@ -462,12 +467,14 @@ fn post_comment_graphql(
 /// One `gh api graphql` request with `request` as the JSON body, through the
 /// counted `gh` facade ([`gh_api_json`], #10089) under `op`/`intent`/`forge_op`;
 /// the decoded response, or an error when `gh` fails or the response carries
-/// `errors`.
+/// `errors`. The explicit repository scopes the reader lookup and the writer
+/// credential even though a GraphQL argv names neither.
 fn graphql(
     gh_bin: &OsStr,
     root: Option<&Path>,
     call: GraphqlCall,
     request: &serde_json::Value,
+    target_repo: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let out = gh_api_json(
         gh_bin,
@@ -478,6 +485,7 @@ fn graphql(
         "graphql",
         None,
         &request.to_string(),
+        target_repo,
     )
     .map_err(|e| e.replace("{what}", "graphql"))?;
     let value: serde_json::Value = serde_json::from_str(out.trim())
@@ -676,11 +684,23 @@ pub fn cli_entrypoint(args: CommentArgs) -> anyhow::Result<()> {
     // #12027: journal the markers the comment opens with (a no-op outside a
     // journaled role run; best-effort, never the exit code or output).
     crate::observability::pick_journal::record_marker(number, args.is_pr, &body);
+    // #16653: record the commented item number (never body text) on the attempt span.
+    crate::telemetry::trace::journal::forge_output::record_ambient(
+        &crate::telemetry::trace::journal::forge_output::ForgeOutput::Comment(number),
+    );
     // The response is the new comment's JSON; `html_url` is the friendliest
     // one-line confirmation. A shape change must never fail the POST, so a
     // parse miss just echoes the raw response.
     match serde_json::from_str::<serde_json::Value>(response.trim()) {
         Ok(value) => {
+            if args.is_pr {
+                crate::observability::pick_journal::record_doctor_proof(
+                    &nwo,
+                    number,
+                    &value,
+                    Path::new("."),
+                );
+            }
             if let Some(url) = value["html_url"].as_str() {
                 println!("{url}");
             } else {
@@ -805,12 +825,13 @@ pub(crate) fn gh_api_write_json(
     json: &str,
 ) -> Result<String, String> {
     let write = crate::gh_invocation::AccessIntent::Write;
-    gh_api_json(gh_bin, root, op, write, forge_op, path, method, json)
+    gh_api_json(gh_bin, root, op, write, forge_op, path, method, json, None)
 }
 
 /// [`gh_api_write_json`] with an explicit access intent — the GraphQL
 /// fallback's node-id lookup (#10025) is a read even though its request body
-/// travels the same `--input <file>` way.
+/// travels the same `--input <file>` way. A known repository supplies the
+/// credential target on writes and the reader route on GraphQL lookups.
 #[allow(clippy::too_many_arguments)]
 fn gh_api_json(
     gh_bin: &OsStr,
@@ -821,20 +842,28 @@ fn gh_api_json(
     path: &str,
     method: Option<&str>,
     json: &str,
+    target_repo: Option<&str>,
 ) -> Result<String, String> {
     use crate::cmd_out::CmdOutcome;
-    use crate::gh_invocation::{GhInvocation, GhTarget, Operation};
+    use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
     let mut input = tempfile::NamedTempFile::new()
         .map_err(|e| format!("could not create the gh api request body file: {e}"))?;
     input
         .write_all(json.as_bytes())
         .and_then(|()| input.flush())
         .map_err(|e| format!("could not write the gh api request body: {e}"))?;
-    let mut inv = GhInvocation::new(Operation::new(op), intent, GhTarget::None, WRITE_TIMEOUT)
+    let target = match (intent, target_repo) {
+        (AccessIntent::Write, Some(nwo)) => GhTarget::repo(nwo)?,
+        _ => GhTarget::None,
+    };
+    let mut inv = GhInvocation::new(Operation::new(op), intent, target, WRITE_TIMEOUT)
         .forge_op(forge_op)
         .program(gh_bin)
         .arg("api")
         .arg(path);
+    if let (crate::gh_invocation::AccessIntent::Read, Some(slug)) = (intent, target_repo) {
+        inv = inv.reader_repo(slug);
+    }
     if let Some(method) = method {
         inv = inv.arg("-X").arg(method);
     }

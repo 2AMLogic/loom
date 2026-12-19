@@ -6,7 +6,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
-use chrono::TimeZone;
+use chrono::{TimeZone, Timelike};
 use serial_test::serial;
 use std::os::unix::fs::PermissionsExt;
 use tempfile::tempdir;
@@ -43,6 +43,27 @@ const RELEASED: &str = "<!-- loom:pr-lease-released role=curator host=h sweep=s1
 const YIELD: &str =
     "<!-- loom:pr-lease-yield role=curator host=h sweep=s1 earliest_host=b earliest_sweep=s0 -->";
 
+fn row_at(id: u64, at: DateTime<Utc>, body: &str) -> RoleLeaseRow {
+    RoleLeaseRow {
+        id,
+        updated_at: at,
+        body: body.to_string(),
+    }
+}
+
+fn labeled(at: DateTime<Utc>) -> ClaimLabelEvent {
+    ClaimLabelEvent { labeled: true, at }
+}
+
+fn unlabeled(at: DateTime<Utc>) -> ClaimLabelEvent {
+    ClaimLabelEvent { labeled: false, at }
+}
+
+/// A claim applied a week ago and never removed.
+fn stale_history() -> Vec<ClaimLabelEvent> {
+    vec![labeled(at(7, 0, 0, 0))]
+}
+
 // -----------------------------------------------------------------------
 // classify_curator_lease
 // -----------------------------------------------------------------------
@@ -50,7 +71,7 @@ const YIELD: &str =
 #[test]
 fn a_fresh_lease_is_live_whatever_its_host() {
     for body in [LEASE, LEASE_PEER] {
-        let got = classify_curator_lease(&[row(1, 5, body)], at(7, 0, 0, 0), now(), 15.0);
+        let got = classify_curator_lease(&[row(1, 5, body)], at(7, 0, 0, 0), None, now(), 15.0);
         assert_eq!(got, CuratorLeaseEvidence::Live { age_minutes: 5.0 });
     }
 }
@@ -60,46 +81,48 @@ fn a_renewed_lease_outranks_an_older_released_record_of_the_same_identity() {
     // The #14811 shape after a re-claim: the old record was edited to
     // released, a newer live lease exists. Renewal (self or peer) wins.
     let rows = [row(1, 600, RELEASED), row(2, 3, LEASE)];
-    let got = classify_curator_lease(&rows, at(7, 0, 0, 0), now(), 15.0);
+    let got = classify_curator_lease(&rows, at(7, 0, 0, 0), None, now(), 15.0);
     assert_eq!(got, CuratorLeaseEvidence::Live { age_minutes: 3.0 });
 }
 
 #[test]
 fn a_released_record_names_the_release() {
-    let got = classify_curator_lease(&[row(1, 600, RELEASED)], at(7, 0, 0, 0), now(), 15.0);
+    let got = classify_curator_lease(&[row(1, 600, RELEASED)], at(7, 0, 0, 0), None, now(), 15.0);
     assert_eq!(got, CuratorLeaseEvidence::Released { age_minutes: 600.0 });
 }
 
 #[test]
 fn an_unrenewed_lease_is_expired() {
-    let got = classify_curator_lease(&[row(1, 40, LEASE)], at(7, 0, 0, 0), now(), 15.0);
+    let got = classify_curator_lease(&[row(1, 40, LEASE)], at(7, 0, 0, 0), None, now(), 15.0);
     assert_eq!(got, CuratorLeaseEvidence::Expired { age_minutes: 40.0 });
 }
 
 #[test]
 fn a_later_yield_kills_the_lease_it_names() {
     let rows = [row(1, 5, LEASE), row(2, 4, YIELD)];
-    let got = classify_curator_lease(&rows, at(7, 0, 0, 0), now(), 15.0);
+    let got = classify_curator_lease(&rows, at(7, 0, 0, 0), None, now(), 15.0);
     assert_eq!(got, CuratorLeaseEvidence::Yielded);
 }
 
 #[test]
 fn other_roles_records_do_not_count() {
     let judge = "<!-- loom:pr-lease role=judge host=h sweep=s1 -->\nholds";
-    let got = classify_curator_lease(&[row(1, 5, judge)], at(7, 0, 0, 0), now(), 15.0);
+    let got = classify_curator_lease(&[row(1, 5, judge)], at(7, 0, 0, 0), None, now(), 15.0);
     assert_eq!(got, CuratorLeaseEvidence::Absent);
 }
 
 #[test]
 fn an_ambiguous_event_order_cannot_authorize_removal() {
     let rows = [row(1, 5, RELEASED)];
+    // A record in the label's own second: the forge's whole-second stamps
+    // cannot say whether it precedes or follows the application.
     assert_eq!(
-        classify_curator_lease(&rows, rows[0].updated_at, now(), 15.0),
-        CuratorLeaseEvidence::Absent
+        classify_curator_lease(&rows, rows[0].updated_at, None, now(), 15.0),
+        CuratorLeaseEvidence::ClaimBoundaryUnknown
     );
     let live = [row(2, 6, LEASE_PEER)];
     assert_eq!(
-        classify_curator_lease(&live, rows[0].updated_at, now(), 15.0),
+        classify_curator_lease(&live, rows[0].updated_at, None, now(), 15.0),
         CuratorLeaseEvidence::Live { age_minutes: 6.0 }
     );
 }
@@ -107,9 +130,215 @@ fn an_ambiguous_event_order_cannot_authorize_removal() {
 #[test]
 fn no_records_at_all_is_absent() {
     assert_eq!(
-        classify_curator_lease(&[], at(7, 0, 0, 0), now(), 15.0),
+        classify_curator_lease(&[], at(7, 0, 0, 0), None, now(), 15.0),
         CuratorLeaseEvidence::Absent
     );
+}
+
+// -----------------------------------------------------------------------
+// classify_curator_lease: the pre-label fallback (#16614)
+// -----------------------------------------------------------------------
+
+/// 2026-11-13T23:42:26Z, the gf180-pll#753 application, with its lease 27 s earlier.
+fn incident() -> (Vec<RoleLeaseRow>, DateTime<Utc>) {
+    let labeled_at = Utc.with_ymd_and_hms(2026, 11, 13, 23, 42, 26).unwrap();
+    let rows = vec![row_at(
+        6867759281,
+        labeled_at - chrono::Duration::seconds(27),
+        LEASE,
+    )];
+    (rows, labeled_at)
+}
+
+#[test]
+fn a_never_renewed_lease_taken_before_the_label_is_expired_once_stale() {
+    // gf180-pll#753: the dispatch pre-took the lease 27 s before the session
+    // applied the label, then died before the first renewal. The history
+    // shows one claim, so the lease is its lease, and it is dead.
+    let (rows, labeled_at) = incident();
+    let got = classify_curator_lease(&rows, labeled_at, Some(&[labeled(labeled_at)]), now(), 15.0);
+    assert_eq!(
+        got,
+        CuratorLeaseEvidence::Expired {
+            age_minutes: ((now() - rows[0].updated_at).num_seconds() as f64) / 60.0
+        }
+    );
+    // The same record without a readable history is not evidence.
+    for history in [None, Some(&[][..]), Some(&[unlabeled(labeled_at)][..])] {
+        assert_eq!(
+            classify_curator_lease(&rows, labeled_at, history, now(), 15.0),
+            CuratorLeaseEvidence::ClaimBoundaryUnknown,
+            "{history:?}"
+        );
+    }
+}
+
+#[test]
+fn an_earlier_claims_lease_does_not_release_the_reapplied_claim() {
+    // The Champion counterexample: a 15-minute lease at 10:00, the label
+    // applied at 10:01, removed at 10:02 and applied again at 10:03 by an
+    // attended Curator who takes no lease. At 11:00 the 10:00 lease says
+    // `Lease` and its TTL has ended — but it belongs to the removed claim.
+    let third = at(7, 10, 3, 0);
+    let rows = [row_at(1, at(7, 10, 0, 0), LEASE)];
+    let history = [
+        labeled(at(7, 10, 1, 0)),
+        unlabeled(at(7, 10, 2, 0)),
+        labeled(third),
+    ];
+    assert_eq!(
+        classify_curator_lease(&rows, third, Some(&history), at(7, 11, 0, 0), 15.0),
+        CuratorLeaseEvidence::Absent
+    );
+    // A removal alone (no re-claim yet) is not evidence either: the history
+    // does not end in an application, so nothing ties the record to a claim.
+    let removed_only = [labeled(at(7, 10, 1, 0)), unlabeled(at(7, 10, 2, 0))];
+    assert_eq!(
+        classify_curator_lease(&rows, at(7, 10, 1, 0), Some(&removed_only), now(), 15.0),
+        CuratorLeaseEvidence::ClaimBoundaryUnknown
+    );
+}
+
+#[test]
+fn a_lease_inside_the_current_claim_is_expired_however_many_claims_came_before() {
+    // The second dispatch pre-took its lease at 10:03:30, after the 10:02
+    // removal, and applied the label at 10:04. That lease is the current
+    // claim's; the first claim's lease (10:00) is not consulted.
+    let fourth = at(7, 10, 4, 0);
+    let rows = [
+        row_at(1, at(7, 10, 0, 0), LEASE),
+        row_at(2, at(7, 10, 3, 30), LEASE_PEER),
+    ];
+    let history = [
+        labeled(at(7, 10, 1, 0)),
+        unlabeled(at(7, 10, 2, 0)),
+        labeled(at(7, 10, 3, 0)),
+        unlabeled(at(7, 10, 3, 20)),
+        labeled(fourth),
+    ];
+    assert_eq!(
+        classify_curator_lease(&rows, fourth, Some(&history), at(7, 11, 0, 0), 15.0),
+        CuratorLeaseEvidence::Expired { age_minutes: 56.5 }
+    );
+}
+
+#[test]
+fn a_same_second_tie_at_either_edge_of_the_claim_cannot_authorize_removal() {
+    let third = at(7, 10, 3, 0);
+    let history = [
+        labeled(at(7, 10, 1, 0)),
+        unlabeled(at(7, 10, 2, 0)),
+        labeled(third),
+    ];
+    // The removal and the lease update share a second: the lease may be the
+    // removed claim's or the current one's.
+    let tied_to_removal = [row_at(1, at(7, 10, 2, 0), LEASE)];
+    assert_eq!(
+        classify_curator_lease(&tied_to_removal, third, Some(&history), at(7, 11, 0, 0), 15.0),
+        CuratorLeaseEvidence::ClaimBoundaryUnknown
+    );
+    // The lease update and the application share a second.
+    let tied_to_label = [row_at(1, third, LEASE)];
+    assert_eq!(
+        classify_curator_lease(&tied_to_label, third, Some(&history), at(7, 11, 0, 0), 15.0),
+        CuratorLeaseEvidence::ClaimBoundaryUnknown
+    );
+}
+
+#[test]
+fn a_lease_that_had_ended_before_the_label_cannot_authorize_removal() {
+    // 20 minutes before the application with a 15-minute TTL: whatever
+    // applied the label, this lease did not cover it.
+    let labeled_at = at(7, 0, 0, 0);
+    let rows = [row_at(1, labeled_at - chrono::Duration::minutes(20), LEASE)];
+    assert_eq!(
+        classify_curator_lease(&rows, labeled_at, Some(&stale_history()), now(), 15.0),
+        CuratorLeaseEvidence::Absent
+    );
+    // Ending exactly at the application is still "at or before" it.
+    let ends_at_label = [row_at(1, labeled_at - chrono::Duration::minutes(15), LEASE)];
+    assert_eq!(
+        classify_curator_lease(&ends_at_label, labeled_at, Some(&stale_history()), now(), 15.0),
+        CuratorLeaseEvidence::Absent
+    );
+}
+
+#[test]
+fn a_release_or_yield_before_the_label_cannot_authorize_removal() {
+    let labeled_at = at(7, 0, 0, 0);
+    let history = stale_history();
+    let before = labeled_at - chrono::Duration::minutes(5);
+    for rows in [
+        vec![row_at(1, before, RELEASED)],
+        vec![
+            row_at(1, before - chrono::Duration::minutes(5), LEASE),
+            row_at(2, before, YIELD),
+        ],
+    ] {
+        assert_eq!(
+            classify_curator_lease(&rows, labeled_at, Some(&history), now(), 15.0),
+            CuratorLeaseEvidence::Absent,
+            "{rows:?}"
+        );
+    }
+}
+
+#[test]
+fn a_yield_of_the_leases_own_identity_ends_it() {
+    // A yield posted after the lease comment (greater id) that the lease
+    // row later aged past: the shared liveness rule reads it as yielded.
+    let labeled_at = at(7, 0, 0, 0);
+    let rows = [
+        row_at(1, labeled_at - chrono::Duration::minutes(10), LEASE),
+        row_at(2, labeled_at - chrono::Duration::minutes(11), YIELD),
+    ];
+    assert_eq!(
+        classify_curator_lease(&rows, labeled_at, Some(&stale_history()), now(), 15.0),
+        CuratorLeaseEvidence::Absent
+    );
+}
+
+#[test]
+fn an_inconsistent_label_history_keeps_the_claim() {
+    let (rows, labeled_at) = incident();
+    let m = chrono::Duration::minutes;
+    for history in [
+        // Ends in a removal: the label the decision is about is gone.
+        vec![labeled(labeled_at - m(30)), unlabeled(labeled_at - m(5))],
+        // The final application is not the one the decision is about.
+        vec![labeled(labeled_at - m(5))],
+        // Two applications with no removal between them.
+        vec![labeled(labeled_at - m(5)), labeled(labeled_at)],
+        // A removal before any application.
+        vec![unlabeled(labeled_at - m(5)), labeled(labeled_at)],
+        // Out of order (alternating, but a removal precedes its application).
+        vec![
+            labeled(labeled_at - m(5)),
+            unlabeled(labeled_at - m(7)),
+            labeled(labeled_at),
+        ],
+    ] {
+        assert_eq!(
+            classify_curator_lease(&rows, labeled_at, Some(&history), now(), 15.0),
+            CuratorLeaseEvidence::ClaimBoundaryUnknown,
+            "{history:?}"
+        );
+    }
+}
+
+#[test]
+fn a_record_after_the_label_outranks_the_fallback() {
+    // The incident's dead lease, then a later release the forge observed
+    // after the label: that record is classified by its kind alone and the
+    // history is not consulted.
+    let (rows, labeled_at) = incident();
+    let release_at = labeled_at + chrono::Duration::minutes(1);
+    let rows = [rows[0].clone(), row_at(2, release_at, RELEASED)];
+    let expected = CuratorLeaseEvidence::Released {
+        age_minutes: (now() - release_at).num_seconds() as f64 / 60.0,
+    };
+    assert_eq!(classify_curator_lease(&rows, labeled_at, None, now(), 15.0), expected);
+    assert_eq!(classify_curator_lease(&rows, labeled_at, Some(&[]), now(), 15.0), expected);
 }
 
 // -----------------------------------------------------------------------
@@ -189,6 +418,41 @@ fn no_lease_record_keeps_the_claim_however_stale_the_label() {
         STALE,
     );
     assert_eq!(got, A::Keep(K::NoLeaseRecord));
+}
+
+#[test]
+fn an_unknown_claim_boundary_keeps_the_claim_however_stale_the_label() {
+    // #16614: a dead record that cannot be placed in the current claim is
+    // not evidence of abandonment either.
+    let got = decide_curating_claim(
+        &labels(&["loom:curating", "loom:issue"]),
+        stale_labeled_at(),
+        CuratorLeaseEvidence::ClaimBoundaryUnknown,
+        now(),
+        STALE,
+    );
+    assert_eq!(got, A::Keep(K::ClaimBoundaryUnknown));
+}
+
+#[test]
+fn a_pre_label_lease_expired_in_the_current_claim_releases_only_the_claim() {
+    // The gf180-pll#753 shape: curating + an approval + a priority label,
+    // behind a lease that predates the label and was never renewed.
+    let got = decide_curating_claim(
+        &labels(&["loom:curating", "loom:issue", "loom:very-important"]),
+        Some(Utc.with_ymd_and_hms(2026, 11, 13, 23, 42, 26).unwrap()),
+        CuratorLeaseEvidence::Expired {
+            age_minutes: 20_160.0,
+        },
+        now(),
+        STALE,
+    );
+    assert_eq!(
+        got,
+        A::RemoveClaim {
+            recuration_record: true
+        }
+    );
 }
 
 #[test]
@@ -289,16 +553,46 @@ struct FakeIssue<'a> {
     /// The trusted comments body (already a JSON array of lease-family and
     /// marker rows authored by the fleet App).
     comments: String,
-    /// The `labeled` timeline answer for `loom:curating` (a quoted
-    /// RFC-3339 timestamp), or `None` to fail the read.
-    labeled_at: Option<&'a str>,
+    /// The `labeled`/`unlabeled` timeline records the forge serves for
+    /// `loom:curating` (one `{event, created_at}` JSON object per line,
+    /// oldest first, as `gh api --paginate --jq` prints them), or `None` to
+    /// fail the read.
+    history: Option<String>,
 }
 
-fn fleet_row(id: u64, minutes_ago: i64, body: &str) -> String {
-    let updated = (Utc::now() - chrono::Duration::minutes(minutes_ago)).to_rfc3339();
+/// The history of a claim applied once at `labeled_at` (a JSON-quoted
+/// RFC-3339 timestamp) and never removed.
+fn applied_once(labeled_at: &str) -> Option<String> {
+    Some(format!(r#"{{"event":"labeled","created_at":{labeled_at}}}"#))
+}
+
+/// The history of `(applied?, at)` events, oldest first, stamped the way the
+/// forge stamps them (whole seconds).
+fn history_of(events: &[(bool, DateTime<Utc>)]) -> Option<String> {
+    Some(
+        events
+            .iter()
+            .map(|(labeled, at)| {
+                format!(
+                    r#"{{"event":"{}","created_at":"{}"}}"#,
+                    if *labeled { "labeled" } else { "unlabeled" },
+                    at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+fn fleet_row_at(id: u64, at: DateTime<Utc>, body: &str) -> String {
+    let updated = at.to_rfc3339();
     format!(
         r#"{{"id":{id},"created_at":"{updated}","updated_at":"{updated}","body":{body},"user":{{"login":"loom-fleet-dispatch[bot]","type":"Bot"}},"author_association":"NONE"}}"#
     )
+}
+
+fn fleet_row(id: u64, minutes_ago: i64, body: &str) -> String {
+    fleet_row_at(id, Utc::now() - chrono::Duration::minutes(minutes_ago), body)
 }
 
 /// JSON-quote a comment body for a fixture row.
@@ -319,8 +613,9 @@ fn write_fake_gh(
         .collect::<Vec<_>>()
         .join(",");
     let timeline = issue
-        .labeled_at
-        .map(|t| format!("echo '{t}'"))
+        .history
+        .as_deref()
+        .map(|h| format!("printf '%s\\n' '{h}'"))
         .unwrap_or_else(|| "exit 1".to_string());
     let mut recorded_comments: Vec<serde_json::Value> =
         serde_json::from_str(&issue.comments).unwrap();
@@ -362,9 +657,13 @@ case "$*" in
     else printf '%s' '{comments}'; fi
     exit 0 ;;
   *"issues/300/timeline"*)
-    if [ -f '{log}.relabel-during-read' ] && [ -f '{log}.timeline-read' ]; then
-      printf '%s' '{fresh_label_at}'
-    else touch '{log}.timeline-read'; {timeline}; fi
+    if [ -f '{log}.timeline-read' ]; then
+      # The confirm read: a new application arrived since discovery, or the
+      # read itself fails.
+      if [ -f '{log}.relabel-during-read' ]; then printf '%s\n' '{fresh_history}'; exit 0; fi
+      if [ -f '{log}.timeline-fails-on-confirm' ]; then exit 1; fi
+    fi
+    touch '{log}.timeline-read'; {timeline}
     exit 0 ;;
   *"issues?labels=loom:curating"*|*"labels=loom:curating"*)
     printf 'HTTP/2.0 200 OK\r\n\r\n'
@@ -387,7 +686,7 @@ exit 0
         recorded_comments = recorded_comments_json,
         renewed_comments = renewed_comments,
         timeline = timeline,
-        fresh_label_at = quoted(&Utc::now().to_rfc3339()),
+        fresh_history = applied_once(&quoted(&Utc::now().to_rfc3339())).unwrap(),
         listing_labels = listing_labels,
     );
     std::fs::write(&bin, script).unwrap();
@@ -422,7 +721,7 @@ fn the_incident_shape_releases_the_claim_posts_the_record_and_preserves_labels()
             "loom:very-important",
         ],
         comments: released_lease_comments(&[]),
-        labeled_at: Some("\"2026-11-13T23:42:26Z\""),
+        history: applied_once("\"2026-11-13T23:42:26Z\""),
     };
     let (gh, log) = write_fake_gh(dir.path(), &fake);
     run_pass(&gh, &root);
@@ -448,7 +747,7 @@ fn an_unconfirmed_recuration_record_keeps_the_claim_for_retry() {
     let mut fake = FakeIssue {
         labels: &["loom:curating", "loom:issue"],
         comments: released_lease_comments(&[]),
-        labeled_at: Some("\"2026-11-13T23:42:26Z\""),
+        history: applied_once("\"2026-11-13T23:42:26Z\""),
     };
     let (gh, log) = write_fake_gh(dir.path(), &fake);
 
@@ -492,7 +791,7 @@ fn a_live_lease_writes_nothing() {
     let fake = FakeIssue {
         labels: &["loom:curating", "loom:issue"],
         comments: format!("[{}]", fleet_row(11, 5, &quoted(LEASE))),
-        labeled_at: Some("\"2026-11-13T23:42:26Z\""),
+        history: applied_once("\"2026-11-13T23:42:26Z\""),
     };
     let (gh, log) = write_fake_gh(dir.path(), &fake);
     run_pass(&gh, &root);
@@ -510,7 +809,7 @@ fn an_unreadable_lease_read_writes_nothing() {
     let fake = FakeIssue {
         labels: &["loom:curating", "loom:issue"],
         comments: "[]".to_string(),
-        labeled_at: Some("\"2026-11-13T23:42:26Z\""),
+        history: applied_once("\"2026-11-13T23:42:26Z\""),
     };
     let (_gh, log) = write_fake_gh(dir.path(), &fake);
     // Serve the listing, fail the comments read: rewrite the comments arm.
@@ -533,7 +832,7 @@ fn no_lease_record_writes_nothing() {
     let fake = FakeIssue {
         labels: &["loom:curating"],
         comments: "[]".to_string(),
-        labeled_at: Some("\"2026-11-13T23:42:26Z\""),
+        history: applied_once("\"2026-11-13T23:42:26Z\""),
     };
     let (gh, log) = write_fake_gh(dir.path(), &fake);
     run_pass(&gh, &root);
@@ -567,13 +866,183 @@ fn a_later_claim_cannot_be_released_by_an_earlier_episodes_lease() {
         let fake = FakeIssue {
             labels: &[CLAIM, "loom:issue"],
             comments: format!("[{}]", rows.join(",")),
-            labeled_at: Some(&labeled_at),
+            history: applied_once(&labeled_at),
         };
         let (gh, log) = write_fake_gh(dir.path(), &fake);
         run_pass(&gh, dir.path());
         let calls = std::fs::read_to_string(log).unwrap();
         assert_eq!(calls.contains("-X POST"), should_release, "{case}: {calls}");
         assert_eq!(calls.contains(RELEASE), should_release, "{case}: {calls}");
+    }
+}
+
+// -----------------------------------------------------------------------
+// End to end: the pre-label fallback (#16614)
+// -----------------------------------------------------------------------
+
+const INCIDENT_LABELED_AT: &str = "2026-11-13T23:42:26Z";
+
+/// gf180-pll#753's only trusted record: lease 6867759281, taken 27 s before
+/// the label and never renewed, released or yielded.
+fn incident_comments() -> String {
+    let lease_at = Utc.with_ymd_and_hms(2026, 11, 13, 23, 41, 59).unwrap();
+    format!("[{}]", fleet_row_at(6867759281, lease_at, &quoted(LEASE)))
+}
+
+/// `minutes` before now, on a whole second like the forge's own stamps.
+fn minutes_ago(minutes: i64) -> DateTime<Utc> {
+    Utc::now().with_nanosecond(0).unwrap() - chrono::Duration::minutes(minutes)
+}
+
+fn remaining_labels(log: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(log.with_extension("log.labels"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+#[serial]
+fn a_never_renewed_lease_taken_before_the_label_releases_the_incident_claim() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let fake = FakeIssue {
+        labels: &[CLAIM, "loom:issue", "loom:very-important"],
+        comments: incident_comments(),
+        history: applied_once(&quoted(INCIDENT_LABELED_AT)),
+    };
+    let (gh, log) = write_fake_gh(dir.path(), &fake);
+    run_pass(&gh, &root);
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.matches("-X POST").count(), 1, "one re-curation record: {calls}");
+    assert_eq!(calls.matches(RELEASE).count(), 1, "one claim release: {calls}");
+    assert!(
+        calls.find("-X POST") < calls.find(RELEASE),
+        "the record precedes the release: {calls}"
+    );
+    assert!(!calls.contains("--add-label"), "{calls}");
+    assert_eq!(
+        remaining_labels(&log),
+        ["loom:issue", "loom:very-important"],
+        "approval and priority labels survive"
+    );
+}
+
+#[test]
+#[serial]
+fn a_reapplied_claim_survives_an_earlier_claims_unrenewed_lease() {
+    // A 15-minute lease at 10:00; the label is applied at 10:01, removed at
+    // 10:02 and applied again at 10:03 by an attended Curator. At 11:00 the
+    // claim is old enough to reclaim and an approval label is present. The
+    // lease was never renewed, released or yielded, so it still says
+    // `Lease` — but it is the removed claim's.
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let ten = minutes_ago(60);
+    let fake = FakeIssue {
+        labels: &[CLAIM, "loom:issue"],
+        comments: format!("[{}]", fleet_row_at(1, ten, &quoted(LEASE))),
+        history: history_of(&[
+            (true, ten + chrono::Duration::minutes(1)),
+            (false, ten + chrono::Duration::minutes(2)),
+            (true, ten + chrono::Duration::minutes(3)),
+        ]),
+    };
+    let (gh, log) = write_fake_gh(dir.path(), &fake);
+    run_pass(&gh, &root);
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.matches("-X POST").count(), 0, "{calls}");
+    assert_eq!(calls.matches(RELEASE).count(), 0, "{calls}");
+    assert_eq!(remaining_labels(&log), [CLAIM, "loom:issue"]);
+}
+
+#[test]
+#[serial]
+fn a_removal_tying_the_lease_update_keeps_the_claim() {
+    // The removal and the lease update share a second: nothing says which
+    // came first, so the lease may be the current claim's.
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let ten = minutes_ago(60);
+    let fake = FakeIssue {
+        labels: &[CLAIM, "loom:issue"],
+        comments: format!("[{}]", fleet_row_at(1, ten, &quoted(LEASE))),
+        history: history_of(&[(false, ten), (true, ten + chrono::Duration::minutes(3))]),
+    };
+    let (gh, log) = write_fake_gh(dir.path(), &fake);
+    run_pass(&gh, &root);
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.matches("-X POST").count(), 0, "{calls}");
+    assert_eq!(calls.matches(RELEASE).count(), 0, "{calls}");
+}
+
+#[test]
+#[serial]
+fn an_unreadable_label_history_keeps_the_claim() {
+    // The incident's record shape, with the timeline unreadable at
+    // discovery and again at the pre-write recheck.
+    for failing_read in ["discovery", "confirm"] {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let unreadable = failing_read == "discovery";
+        let fake = FakeIssue {
+            labels: &[CLAIM, "loom:issue"],
+            comments: incident_comments(),
+            history: if unreadable {
+                None
+            } else {
+                applied_once(&quoted(INCIDENT_LABELED_AT))
+            },
+        };
+        let (gh, log) = write_fake_gh(dir.path(), &fake);
+        if !unreadable {
+            std::fs::write(log.with_extension("log.timeline-fails-on-confirm"), "").unwrap();
+        }
+        run_pass(&gh, &root);
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(calls.matches("-X POST").count(), 0, "{failing_read}: {calls}");
+        assert_eq!(calls.matches(RELEASE).count(), 0, "{failing_read}: {calls}");
+    }
+}
+
+#[test]
+fn the_label_history_read_keeps_removals_and_refuses_an_incomplete_record() {
+    use forge::parse_claim_label_history;
+    let applied = labeled(Utc.with_ymd_and_hms(2026, 11, 13, 23, 42, 26).unwrap());
+    let removed = unlabeled(Utc.with_ymd_and_hms(2026, 11, 13, 23, 45, 0).unwrap());
+    let page = |events: &[ClaimLabelEvent]| {
+        events
+            .iter()
+            .map(|e| {
+                format!(
+                    r#"{{"event":"{}","created_at":"{}"}}"#,
+                    if e.labeled { "labeled" } else { "unlabeled" },
+                    e.at.to_rfc3339()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mut stdout = page(&[applied]);
+    stdout.push('\n');
+    stdout.push_str(&page(&[]));
+    stdout.push('\n');
+    stdout.push_str(&page(&[removed]));
+    assert_eq!(parse_claim_label_history(stdout.as_bytes()).unwrap(), [applied, removed]);
+    // Nothing matched on any page: no application, so no claim to act on.
+    assert_eq!(parse_claim_label_history(b"").unwrap(), Vec::<ClaimLabelEvent>::new());
+    for incomplete in [
+        &b"{\"event\":\"labeled\"}"[..],
+        &b"{\"event\":\"labeled\",\"created_at\":\"yesterday\"}"[..],
+        &b"{\"event\":\"locked\",\"created_at\":\"2026-11-13T23:42:26Z\"}"[..],
+        b"garbage",
+    ] {
+        assert!(parse_claim_label_history(incomplete).is_none(), "{incomplete:?}");
     }
 }
 
@@ -594,7 +1063,7 @@ fn an_earlier_recuration_note_does_not_suppress_this_claims_record() {
     let fake = FakeIssue {
         labels: &[CLAIM, "loom:issue"],
         comments: format!("[{old_note},{release}]"),
-        labeled_at: Some(&labeled_at),
+        history: applied_once(&labeled_at),
     };
     let (gh, log) = write_fake_gh(dir.path(), &fake);
     run_pass(&gh, dir.path());
@@ -639,7 +1108,7 @@ fn recovery_preserves_the_next_draw_before_and_during_release() {
         let fake = FakeIssue {
             labels,
             comments: released_lease_comments(&[]),
-            labeled_at: Some("\"2026-11-13T23:42:26Z\""),
+            history: applied_once("\"2026-11-13T23:42:26Z\""),
         };
         let (gh, log) = write_fake_gh(dir.path(), &fake);
         for change in changes {
@@ -663,7 +1132,7 @@ fn a_renewal_during_the_recuration_post_keeps_the_claim() {
     let fake = FakeIssue {
         labels: &["loom:curating", "loom:issue"],
         comments: released_lease_comments(&[]),
-        labeled_at: Some("\"2026-11-13T23:42:26Z\""),
+        history: applied_once("\"2026-11-13T23:42:26Z\""),
     };
     let (gh, log) = write_fake_gh(dir.path(), &fake);
     std::fs::write(log.with_extension("log.post-renewal"), "").unwrap();
@@ -683,7 +1152,7 @@ fn a_lost_record_response_reuses_the_confirmed_marker_on_retry() {
     let fake = FakeIssue {
         labels: &["loom:curating", "loom:issue"],
         comments: released_lease_comments(&[]),
-        labeled_at: Some("\"2026-11-13T23:42:26Z\""),
+        history: applied_once("\"2026-11-13T23:42:26Z\""),
     };
     let (gh, log) = write_fake_gh(dir.path(), &fake);
     std::fs::write(log.with_extension("log.lost-response"), "").unwrap();
@@ -707,7 +1176,7 @@ fn a_failed_or_unacknowledged_claim_delete_recovers_on_restart() {
         let fake = FakeIssue {
             labels: &[CLAIM, "loom:very-important"],
             comments: released_lease_comments(&[]),
-            labeled_at: Some("\"2026-11-13T23:42:26Z\""),
+            history: applied_once("\"2026-11-13T23:42:26Z\""),
         };
         let (gh, log) = write_fake_gh(dir.path(), &fake);
         let flag = log.with_extension(format!("log.{failure}"));
@@ -736,7 +1205,7 @@ fn a_new_claim_after_discovery_is_not_removed() {
     let fake = FakeIssue {
         labels: &[CLAIM],
         comments: released_lease_comments(&[]),
-        labeled_at: Some("\"2026-11-13T23:42:26Z\""),
+        history: applied_once("\"2026-11-13T23:42:26Z\""),
     };
     let (gh, log) = write_fake_gh(dir.path(), &fake);
     std::fs::write(log.with_extension("log.relabel-during-read"), "").unwrap();
@@ -760,7 +1229,7 @@ fn an_existing_record_is_not_reposted_on_the_retry_after_a_partial_repair() {
     let fake = FakeIssue {
         labels: &["loom:curating", "loom:issue"],
         comments: released_lease_comments(&[marker]),
-        labeled_at: Some("\"2026-11-13T23:42:26Z\""),
+        history: applied_once("\"2026-11-13T23:42:26Z\""),
     };
     let (gh, log) = write_fake_gh(dir.path(), &fake);
     run_pass(&gh, &root);
@@ -780,7 +1249,7 @@ fn a_completed_repair_never_reaches_a_write() {
         // the fresh read sees the repair completed: nothing to write.
         labels: &["loom:issue"],
         comments: released_lease_comments(&[]),
-        labeled_at: Some("\"2026-11-13T23:42:26Z\""),
+        history: applied_once("\"2026-11-13T23:42:26Z\""),
     };
     let (_gh, log) = write_fake_gh(dir.path(), &fake);
     // Force the decision past the listing gate by listing the claim but
@@ -807,7 +1276,7 @@ fn a_fresh_claim_writes_nothing() {
     let fake = FakeIssue {
         labels: &["loom:curating"],
         comments: released_lease_comments(&[]),
-        labeled_at: Some(&fresh),
+        history: applied_once(&quoted(&fresh)),
     };
     let (gh, log) = write_fake_gh(dir.path(), &fake);
     run_pass(&gh, &root);

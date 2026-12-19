@@ -14,7 +14,7 @@ use tempfile::tempdir;
 /// Insert a `codex`-runtime entry with `token` already captured (so
 /// [`SweepRegistry::apply_provider_health_feedback`] does not bail on the
 /// `UNKNOWN_TOKEN_NAME` guard) and write `log_body` to its log path,
-/// anchored so `parse_terminal_result_after` finds it.
+/// under the same dispatch header that the spawner writes.
 fn insert_codex_entry_with_log(
     registry: &mut SweepRegistry,
     issue: u32,
@@ -41,32 +41,65 @@ fn insert_codex_entry_with_prefixed_log(
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(issue),
-            pid: 2_147_483_640,
             token_name: token.to_string(),
             runtime: "codex".into(),
-            runtime_source: None,
-            log_path: log_path.clone(),
-            idempotency_key: None,
-            started_at: Utc::now(),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                SweepKind::Issue(issue),
+                2_147_483_640,
+                log_path.clone(),
+            )
         },
     );
     std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
     std::fs::write(
         &log_path,
-        format!("{log_prefix}sweep_id={sweep_id} issue={issue} ====\n{log_body}"),
+        format!("{log_prefix}==== loom-daemon dispatch: t sweep_id={sweep_id} issue={issue} ====\n{log_body}"),
     )
     .unwrap();
     sweep_id
+}
+
+/// A later attempt on the same item and seat can neither create nor mask
+/// sandbox feedback for the dispatch being reaped.
+#[test]
+#[serial_test::serial]
+fn a_sandbox_hold_reads_only_the_reaped_dispatch() {
+    use crate::tokens_pool::{
+        account_inventory, health::inventory_health_snapshot, profile_root_env::ProfileRootEnv,
+    };
+    let _window = crate::env_test_support::EnvGuard::set(
+        crate::runtime_preference::sandbox_hold::HOLD_SECS_ENV,
+        "600",
+    );
+    let profiles = tempdir().unwrap();
+    let _root = ProfileRootEnv::set(profiles.path());
+    std::fs::create_dir(profiles.path().join("seat")).unwrap();
+    let workspace = tempdir().unwrap();
+    let (mut registry, _) = fixture_registry(workspace.path());
+    let inventory = account_inventory(workspace.path(), AccountProvider::Codex).unwrap();
+    let failure = "# LOOM_TERMINAL_RESULT v=2 provider=codex account=seat category=SANDBOX_UNAVAILABLE exit_code=0 model=none\n";
+    let success = "# LOOM_TERMINAL_RESULT v=2 provider=codex account=seat category=SUCCESS exit_code=0 model=none\n";
+    let ran = format!("exec\n/bin/sh -c pwd in /w\n succeeded in 2ms:\n/w\n{success}");
+    for (earlier, later, held) in [
+        ("", failure, false),
+        (failure, success, true),
+        (success, ran.as_str(), true),
+        (ran.as_str(), failure, false),
+    ] {
+        let log =
+            format!("{earlier}==== loom-daemon dispatch: t sweep_id=later issue=74 ====\n{later}");
+        let sweep = insert_codex_entry_with_log(&mut registry, 74, "seat", &log);
+        registry.apply_provider_health_feedback(&sweep, Some(0));
+        let now = crate::script_helpers::now_epoch_secs();
+        let health = inventory_health_snapshot(workspace.path(), &inventory, now).unwrap();
+        assert_eq!(
+            health
+                .get(&inventory[0].id)
+                .is_some_and(|h| !h.is_eligible_at(now)),
+            held
+        );
+    }
 }
 
 /// A horizon `days` out from now, as the (instant, refusal-line) pair a test
@@ -408,6 +441,8 @@ fn a_persisted_codex_mark_emits_exactly_one_reason_classified_point() {
 /// A Codex outcome that records no hold (`SUCCESS`) emits no mark.
 #[test]
 fn a_codex_success_emits_no_mark() {
+    let profiles = tempdir().unwrap();
+    let _profiles = crate::tokens_pool::profile_root_env::ProfileRootEnv::set(profiles.path());
     let dir = tempdir().unwrap();
     let (mut registry, _record_log) = fixture_registry(dir.path());
     let sweep_id = insert_codex_entry_with_log(
@@ -514,28 +549,14 @@ fn a_step_sweep_exiting_on_exhaustion_notes_it_for_its_end() {
          Error: insufficient balance for this account\n"
     );
     let take =
-        |id: &str| crate::sweep_registry::step_spawn::capture::take_step_provider_exhaustion(id);
+        |id: &str| crate::sweep_registry::step_spawn::capture::take_step_provider_refusal(id);
     let insert = |registry: &mut SweepRegistry, sweep_id: String, kind, log_path| {
         registry.entries.insert(
             sweep_id.clone(),
             SweepInfo {
-                pgid: None,
-                sweep_id: sweep_id.clone(),
-                kind,
-                pid: 2_147_483_640,
                 token_name: UNKNOWN_TOKEN_NAME.to_string(),
                 runtime: "opencode".into(),
-                runtime_source: None,
-                log_path,
-                idempotency_key: None,
-                started_at: Utc::now(),
-                state: SweepState::Running,
-                latest_phase: None,
-                pr_number: None,
-                model: None,
-                effort: None,
-                depends_on: None,
-                repo: None,
+                ..SweepInfo::test_fixture(sweep_id.clone(), kind, 2_147_483_640, log_path)
             },
         );
     };
@@ -554,10 +575,14 @@ fn a_step_sweep_exiting_on_exhaustion_notes_it_for_its_end() {
         },
         step_log,
     );
-    assert!(!take(&step_id), "nothing noted before the feedback ran");
+    assert_eq!(take(&step_id), None, "nothing noted before the feedback ran");
     registry.apply_provider_health_feedback(&step_id, Some(1));
-    assert!(take(&step_id), "the step's end is told the seat was exhausted");
-    assert!(!take(&step_id), "taken once");
+    assert_eq!(
+        take(&step_id),
+        Some(ProviderRefusal::Exhausted),
+        "the step's end is told the seat was exhausted"
+    );
+    assert_eq!(take(&step_id), None, "taken once");
 
     // An issue sweep with the same evidence notes nothing.
     let issue_id = "sweep-issue-13967-exhaust".to_string();
@@ -567,7 +592,268 @@ fn a_step_sweep_exiting_on_exhaustion_notes_it_for_its_end() {
         .unwrap();
     insert(&mut registry, issue_id.clone(), SweepKind::Issue(13967), issue_log);
     registry.apply_provider_health_feedback(&issue_id, Some(1));
-    assert!(!take(&issue_id), "an issue sweep has no step end to tell");
+    assert_eq!(take(&issue_id), None, "an issue sweep has no step end to tell");
+}
+
+/// #16599: a Builder step sweep on pool seat `loomtest/rate-seat`, whose log
+/// region holds one OpenCode launch record followed by `harness_output`.
+fn step_sweep_on_rate_seat(dir: &Path, item: u32, harness_output: &str) -> (SweepRegistry, String) {
+    use crate::api_keys_pool::{ingest::LAUNCH_RECORD_PREFIX, paths, registry as keys};
+    use crate::step_role::StepRole;
+    let (mut registry, _record_log) = fixture_registry(dir);
+    let pool = paths::per_repo_api_keys_dir(&registry.config.workspace_root);
+    keys::add(&pool, "loomtest", "rate-seat", "LOOM_TEST_KEY_16599", "fake-key", false).unwrap();
+    let launch = serde_json::json!({
+        "schema": 1, "runtime": "opencode", "model": "glm-5.3-flash",
+        "credentialSource": "pool", "credentialProvider": "loomtest",
+        "credentialAccount": "rate-seat",
+    });
+    let sweep_id = format!("step-builder-{item}-1");
+    let log = registry.compute_step_log_path(item, StepRole::Builder);
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(
+        &log,
+        format!(
+            "sweep_id={sweep_id} issue={item} ====\n{LAUNCH_RECORD_PREFIX}{launch}\n\
+             # LOOM_CLI_START runtime=opencode\n{harness_output}"
+        ),
+    )
+    .unwrap();
+    registry.entries.insert(
+        sweep_id.clone(),
+        SweepInfo {
+            token_name: UNKNOWN_TOKEN_NAME.to_string(),
+            runtime: "opencode".into(),
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                SweepKind::Step {
+                    item,
+                    role: StepRole::Builder,
+                },
+                2_147_483_640,
+                log,
+            )
+        },
+    );
+    (registry, sweep_id)
+}
+
+fn take_refusal(sweep_id: &str) -> Option<ProviderRefusal> {
+    crate::sweep_registry::step_spawn::capture::take_step_provider_refusal(sweep_id)
+}
+
+/// One completed model step, the shape of each of #16562's eight: the
+/// model's text, a tool call and its result, then the step's finish.
+fn completed_model_step() -> String {
+    [
+        r#"{"type":"text","text":"Editing capture.rs"}"#,
+        r#"{"type":"tool_use","tool":"loom_edit","input":{"path":"capture.rs"}}"#,
+        r#"{"type":"tool_result","tool":"loom_edit","output":"ok"}"#,
+        r#"{"type":"step_finish","tool":"loom_edit"}"#,
+    ]
+    .join("\n")
+}
+
+/// #16599: the captured 1302 as the launch's **first** provider response —
+/// the harness retried it and died — is carried to the step's end as a
+/// rate-limited refusal, and the seat takes the limit's own short mark.
+#[test]
+fn a_terminal_1302_before_any_output_notes_a_rate_limited_refusal() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+    let dir = tempdir().unwrap();
+    let (registry, sweep_id) =
+        step_sweep_on_rate_seat(dir.path(), 16_599, &format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n"));
+    assert_eq!(take_refusal(&sweep_id), None, "nothing noted before the feedback ran");
+    registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    assert_eq!(
+        take_refusal(&sweep_id),
+        Some(ProviderRefusal::RateLimited),
+        "the step's end is told the launch ended on the rate limit"
+    );
+    assert_eq!(take_refusal(&sweep_id), None, "taken once");
+    let [mark] = seat_marks(&crate::api_keys_pool::paths::per_repo_api_keys_dir(
+        &registry.config.workspace_root,
+    ))
+    .try_into()
+    .expect("exactly one mark");
+    assert!(mark.reason.contains("rate-limited"), "{}", mark.reason);
+    assert!(
+        mark.resets_at.unwrap() - mark.marked_at <= 60,
+        "the limit's short cooldown, not an exhaustion's: {}",
+        mark.reason
+    );
+}
+
+/// #16599: the same refusal **after useful work**. A Builder that made
+/// edits before the 1302 has started work, and still ended on the provider:
+/// the end is told the same cause, whatever it then makes of it.
+#[test]
+fn a_terminal_1302_after_a_completed_model_step_notes_a_rate_limited_refusal() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+    let dir = tempdir().unwrap();
+    let (registry, sweep_id) = step_sweep_on_rate_seat(
+        dir.path(),
+        16_600,
+        &format!("{}\n{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n", completed_model_step()),
+    );
+    registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    assert_eq!(
+        take_refusal(&sweep_id),
+        Some(ProviderRefusal::RateLimited),
+        "the step's end is told the launch ended on the rate limit"
+    );
+}
+
+/// #16599: a structured 429 that carries no reset instant and no exhaustion
+/// words — only the status — is the same terminal refusal.
+#[test]
+fn a_structured_429_with_no_reset_or_exhaustion_signal_is_a_terminal_refusal() {
+    let dir = tempdir().unwrap();
+    let (registry, sweep_id) = step_sweep_on_rate_seat(
+        dir.path(),
+        16_601,
+        "{\"type\":\"error\",\"error\":{\"type\":\"provider.http\",\"message\":\"Provider request failed with HTTP 429\",\"status\":429}}\n",
+    );
+    registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    assert_eq!(take_refusal(&sweep_id), Some(ProviderRefusal::RateLimited));
+}
+
+/// #16599: a 429 the harness retried **past** is not the run's outcome. After
+/// a successful model step the refusal is cleared: an exit 0 succeeds (and is
+/// never marked), and a later unrelated terminal error keeps its own outcome
+/// — the step's end is told nothing, though the seat still takes the rate
+/// limit's short mark, exactly as before.
+#[test]
+fn a_recovered_429_does_not_supply_the_terminal_cause() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+    let marks_of = |registry: &SweepRegistry| {
+        seat_marks(&crate::api_keys_pool::paths::per_repo_api_keys_dir(
+            &registry.config.workspace_root,
+        ))
+    };
+
+    // Recovered, then the role's successful outcome and exit 0.
+    let dir = tempdir().unwrap();
+    let (registry, sweep_id) = step_sweep_on_rate_seat(
+        dir.path(),
+        16_602,
+        &format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{}\n", completed_model_step()),
+    );
+    registry.apply_provider_health_feedback(&sweep_id, Some(0));
+    assert_eq!(take_refusal(&sweep_id), None, "an exit-0 run succeeds");
+    assert!(marks_of(&registry).is_empty(), "an exit-0 run is never marked");
+
+    // Recovered, then an unrelated terminal error and exit 1.
+    let unrelated = r#"{"type":"error","error":{"type":"provider.http","message":"Provider request failed with HTTP 500","status":500}}"#;
+    let dir = tempdir().unwrap();
+    let (registry, sweep_id) = step_sweep_on_rate_seat(
+        dir.path(),
+        16_603,
+        &format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{}\n{unrelated}\n", completed_model_step()),
+    );
+    registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    assert_eq!(
+        take_refusal(&sweep_id),
+        None,
+        "the unrelated terminal error supplies the outcome"
+    );
+    let [mark] = marks_of(&registry)
+        .try_into()
+        .expect("the 429 still marks the seat");
+    assert!(mark.reason.contains("rate-limited"), "{}", mark.reason);
+}
+
+/// #16599: the cause must be the provider's, in the selected launch. A 429
+/// quoted inside a tool result is the agent's transcript (guard 5), and a 429
+/// before the last launch record belongs to an earlier launch: neither is
+/// this launch's terminal cause, and neither notes a refusal.
+#[test]
+fn a_429_in_a_tool_result_or_a_previous_launch_supplies_no_cause() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+    use crate::api_keys_pool::{ingest::LAUNCH_RECORD_PREFIX, paths};
+
+    // Quoted inside a tool result, and the run fails for something else.
+    let quoted = serde_json::json!({
+        "type": "tool_result",
+        "tool": "loom_bash",
+        "output": CAPTURED_ZAI_RATE_LIMIT_EVENT,
+    });
+    let dir = tempdir().unwrap();
+    let (registry, sweep_id) = step_sweep_on_rate_seat(
+        dir.path(),
+        16_604,
+        &format!("{quoted}\nError: connection reset by peer\n"),
+    );
+    registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    assert_eq!(take_refusal(&sweep_id), None);
+    assert!(
+        seat_marks(&paths::per_repo_api_keys_dir(&registry.config.workspace_root)).is_empty(),
+        "a quoted banner never marks the seat"
+    );
+
+    // An earlier launch's refusal under the same sweep anchor.
+    let dir = tempdir().unwrap();
+    let (registry, sweep_id) = step_sweep_on_rate_seat(
+        dir.path(),
+        16_605,
+        &format!(
+            "{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{LAUNCH_RECORD_PREFIX}{}\n\
+             # LOOM_CLI_START runtime=opencode\nError: connection reset by peer\n",
+            serde_json::json!({
+                "schema": 1, "runtime": "opencode", "model": "glm-5.3-flash",
+                "credentialSource": "pool", "credentialProvider": "loomtest",
+                "credentialAccount": "rate-seat",
+            })
+        ),
+    );
+    registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    assert_eq!(take_refusal(&sweep_id), None, "the selected launch names no rate limit");
+    assert!(
+        seat_marks(&paths::per_repo_api_keys_dir(&registry.config.workspace_root)).is_empty(),
+        "an earlier launch's refusal never marks the seat"
+    );
+}
+
+/// #16599's controls: the captured 1310 is still an exhaustion, a credential
+/// failure still notes nothing and marks nothing, and both still outrank a
+/// rate limit in the same output.
+#[test]
+fn exhaustion_and_credential_failure_keep_their_precedence_over_a_rate_limit() {
+    use crate::api_keys_pool::classify::{
+        CAPTURED_OPENCODE_AUTH_EVENT, CAPTURED_ZAI_RATE_LIMIT_EVENT,
+        CAPTURED_ZAI_WEEKLY_LIMIT_EVENT,
+    };
+    let marks_of = |registry: &SweepRegistry| {
+        seat_marks(&crate::api_keys_pool::paths::per_repo_api_keys_dir(
+            &registry.config.workspace_root,
+        ))
+    };
+
+    let dir = tempdir().unwrap();
+    let (registry, sweep_id) = step_sweep_on_rate_seat(
+        dir.path(),
+        16_606,
+        &format!("{CAPTURED_ZAI_WEEKLY_LIMIT_EVENT}\n"),
+    );
+    registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    assert_eq!(take_refusal(&sweep_id), Some(ProviderRefusal::Exhausted));
+    let [mark] = marks_of(&registry).try_into().expect("one mark");
+    assert!(mark.reason.contains("exhausted"), "{}", mark.reason);
+    assert_eq!(mark.model_class, None, "a weekly refusal is account-wide");
+
+    for (item, output) in [
+        (16_607, format!("{CAPTURED_OPENCODE_AUTH_EVENT}\n")),
+        (
+            16_608,
+            format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{CAPTURED_OPENCODE_AUTH_EVENT}\n"),
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let (registry, sweep_id) = step_sweep_on_rate_seat(dir.path(), item, &output);
+        registry.apply_provider_health_feedback(&sweep_id, Some(1));
+        assert_eq!(take_refusal(&sweep_id), None, "{item}: a credential fault is no refusal");
+        assert!(marks_of(&registry).is_empty(), "{item}: never bad-marked");
+    }
 }
 
 /// `IN_RUN_WATCHES` is process-global and `watch_in_run_exhaustion` prunes
@@ -722,4 +1008,194 @@ fn an_exit_after_the_in_run_deadline_opens_no_fresh_hold() {
         });
     assert_eq!(after, vec![in_run], "the lapsed mark is not renewed");
     assert_eq!(exit_metrics, 0);
+}
+
+// ---- #15824: the shared Codex core covers this path too ----
+
+/// #15824: the v3 `requested_model` warning (#14121) and the v4
+/// `effort`/`tier` line (#14141) landed only in the role-tick copy of the
+/// Codex bridge, so sweeps and steps — which come through here — never logged
+/// them. Both now come from the shared core, under this path's own prefix.
+#[test]
+fn provider_health_feedback_logs_the_dropped_pin_and_the_applied_speed_settings() {
+    let dir = tempdir().unwrap();
+    let (mut registry, _record_log) = fixture_registry(dir.path());
+    let sweep_id = insert_codex_entry_with_log(
+        &mut registry,
+        79,
+        "profile-pin",
+        "# LOOM_TERMINAL_RESULT v=3 provider=codex account=profile-pin \
+         category=TOKEN_EXHAUSTED exit_code=1 model=none requested_model=gpt-5-codex\n",
+    );
+
+    let logs = crate::test_log_capture::capture_logs(|| {
+        registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    });
+
+    let dropped: Vec<&String> = logs
+        .iter()
+        .filter(|(level, msg)| {
+            *level == log::Level::Warn && msg.contains("dropped the pinned model")
+        })
+        .map(|(_, msg)| msg)
+        .collect();
+    assert_eq!(dropped.len(), 1, "{logs:?}");
+    assert!(
+        dropped[0].starts_with("sweep_registry: ") && dropped[0].contains("'gpt-5-codex'"),
+        "{}",
+        dropped[0]
+    );
+    // A v3 record carries no speed settings: nothing may claim it applied any.
+    assert!(logs.iter().all(|(_, msg)| !msg.contains("applied effort=")), "{logs:?}");
+
+    let sweep_id = insert_codex_entry_with_log(
+        &mut registry,
+        80,
+        "profile-speed",
+        "# LOOM_TERMINAL_RESULT v=4 provider=codex account=profile-speed \
+         category=TOKEN_EXHAUSTED exit_code=1 model=none effort=high tier=fast\n",
+    );
+
+    let logs = crate::test_log_capture::capture_logs(|| {
+        registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    });
+
+    let applied: Vec<&String> = logs
+        .iter()
+        .filter(|(level, msg)| {
+            *level == log::Level::Info && msg.contains("applied effort=high tier=fast")
+        })
+        .map(|(_, msg)| msg)
+        .collect();
+    assert_eq!(applied.len(), 1, "{logs:?}");
+    assert!(
+        applied[0].starts_with("sweep_registry: ") && applied[0].contains(&sweep_id),
+        "{}",
+        applied[0]
+    );
+    assert!(
+        logs.iter()
+            .all(|(_, msg)| !msg.contains("dropped the pinned model")),
+        "{logs:?}"
+    );
+    // The record still lands as account health, as every other record does.
+    let id = AccountId {
+        provider: AccountProvider::Codex,
+        name: "profile-speed".into(),
+    };
+    assert!(
+        tokens_pool::account_health(dir.path(), &id)
+            .unwrap()
+            .is_some_and(|health| health.cooldown_until.is_some()),
+        "a v4 TOKEN_EXHAUSTED record still holds the account"
+    );
+}
+
+/// The shared core's mismatch guard is this path's too: a record naming an
+/// account the sweep did not spawn against is ignored under the sweep prefix
+/// and writes no health for anyone.
+#[test]
+fn provider_health_feedback_ignores_a_record_for_another_account() {
+    let dir = tempdir().unwrap();
+    let (mut registry, _record_log) = fixture_registry(dir.path());
+    let sweep_id = insert_codex_entry_with_log(
+        &mut registry,
+        81,
+        "profile-spawned",
+        "# LOOM_TERMINAL_RESULT v=2 provider=codex account=profile-other \
+         category=TOKEN_EXHAUSTED exit_code=1 model=none\n",
+    );
+
+    let logs = crate::test_log_capture::capture_logs(|| {
+        registry.apply_provider_health_feedback(&sweep_id, Some(1));
+    });
+
+    let ignored: Vec<&String> = logs
+        .iter()
+        .filter(|(_, msg)| msg.contains("ignored mismatched Codex terminal feedback"))
+        .map(|(_, msg)| msg)
+        .collect();
+    assert_eq!(ignored.len(), 1, "{logs:?}");
+    assert!(
+        ignored[0].starts_with("sweep_registry: ") && ignored[0].contains(&sweep_id),
+        "{}",
+        ignored[0]
+    );
+    for name in ["profile-spawned", "profile-other"] {
+        let id = AccountId {
+            provider: AccountProvider::Codex,
+            name: name.into(),
+        };
+        assert!(
+            tokens_pool::account_health(dir.path(), &id)
+                .unwrap()
+                .is_none(),
+            "a mismatched record must write no health for {name}"
+        );
+    }
+}
+
+/// #16599: the bridge reads only the requested dispatch's own section of an
+/// append-mode log. A tool result echoing `sweep_id=<id>` must not hide the
+/// current launch, and a later dispatch's refusal is not this one's.
+#[test]
+fn the_bridge_reads_only_the_requested_dispatchs_section() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+    use crate::api_keys_pool::ingest::LAUNCH_RECORD_PREFIX;
+    let marker = crate::sweep_registry::DISPATCH_HEADER_MARKER;
+    let launch = |_: ()| {
+        format!(
+            "{LAUNCH_RECORD_PREFIX}{}",
+            serde_json::json!({
+                "schema": 1, "runtime": "opencode", "model": "glm-5.3-flash",
+                "credentialSource": "pool", "credentialProvider": "loomtest",
+                "credentialAccount": "rate-seat",
+            })
+        )
+    };
+    let write = |registry: &SweepRegistry, sweep_id: &str, item: u32, body: String| {
+        let log = registry.entries.get(sweep_id).unwrap().log_path.clone();
+        std::fs::write(&log, body).unwrap();
+        let _ = item;
+    };
+
+    // (a) A tool result that prints this sweep's own ID, then the 1302.
+    let dir = tempdir().unwrap();
+    let (registry, id) = step_sweep_on_rate_seat(dir.path(), 16_610, "");
+    write(
+        &registry,
+        &id,
+        16_610,
+        format!(
+            "{marker} sweep_id={id} item=16610\n{}\n# LOOM_CLI_START runtime=opencode\n\
+             {{\"type\":\"tool_result\",\"output\":\"sweep_id={id}\"}}\n\
+             {CAPTURED_ZAI_RATE_LIMIT_EVENT}\n",
+            launch(())
+        ),
+    );
+    registry.apply_provider_health_feedback(&id, Some(1));
+    assert_eq!(
+        take_refusal(&id),
+        Some(ProviderRefusal::RateLimited),
+        "echoed id hid the launch"
+    );
+
+    // (b) The requested dispatch ended on a 500; the NEXT dispatch's 1302 is
+    // not its refusal.
+    let dir = tempdir().unwrap();
+    let (registry, id) = step_sweep_on_rate_seat(dir.path(), 16_611, "");
+    write(
+        &registry,
+        &id,
+        16_611,
+        format!(
+            "{marker} sweep_id={id} item=16611\n{}\n\
+             {{\"type\":\"error\",\"error\":{{\"status\":500}}}}\n\
+             {marker} sweep_id=step-builder-16611-2 item=16611\n{}\n{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n",
+            launch(()),
+            launch(())
+        ),
+    );
+    registry.apply_provider_health_feedback(&id, Some(1));
+    assert_eq!(take_refusal(&id), None, "a later dispatch's refusal was read as this one's");
 }

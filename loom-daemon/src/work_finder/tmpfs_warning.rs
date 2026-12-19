@@ -18,18 +18,20 @@
 //! # Bounded, non-spammy
 //!
 //! A sustained above-threshold host would otherwise log every work-finder
-//! tick (default 60s) forever. [`should_warn`] is a pure cooldown check —
-//! fires only when the fraction is above threshold **and** at least
-//! `min_interval_secs` (default [`DEFAULT_WARN_MIN_INTERVAL_SECS`], env
-//! [`WARN_MIN_INTERVAL_SECS_ENV`]) has passed since the last firing — and
-//! [`check_and_warn`] backs it with a process-global last-fired timestamp
-//! (mirrors [`crate::eager_reclaim`]'s `LAST_RUN_AT` cooldown state, host-wide
-//! for the same reason: tmpfs is not scoped to any one registered repo).
-
-use std::sync::{Mutex, OnceLock};
+//! tick (default 60s) forever. The warning fires only when the fraction is
+//! above threshold **and** at least `min_interval_secs` (default
+//! [`DEFAULT_WARN_MIN_INTERVAL_SECS`], env [`WARN_MIN_INTERVAL_SECS_ENV`])
+//! has passed since the last firing. [`check_and_warn`] backs that with a
+//! process-global [`HostWideCooldown`] — host-wide, because tmpfs is not
+//! scoped to any one registered repo — whose window it claims atomically
+//! **after** the threshold check, so two overlapping ticks cannot both fire
+//! and a below-threshold sample never consumes the next warning. Like every
+//! other `HostWideCooldown` pass, a backwards clock step leaves it eligible
+//! to fire rather than holding the window shut.
 
 use chrono::{DateTime, Utc};
 
+use crate::host_wide_cooldown::HostWideCooldown;
 use crate::tmpfs_reclaim::human_size;
 use crate::tmpfs_visibility::{
     self, largest_mount, read_tmpfs_visibility_config, resolve_warn_enabled,
@@ -43,50 +45,34 @@ use crate::tmpfs_visibility::{
 /// want a *noisier* warning, only a quieter one, and the threshold already
 /// covers that axis.
 pub const WARN_MIN_INTERVAL_SECS_ENV: &str = "LOOM_TMPFS_VISIBILITY_WARN_INTERVAL_SECS";
-const DEFAULT_WARN_MIN_INTERVAL_SECS: i64 = 1_800;
+const DEFAULT_WARN_MIN_INTERVAL_SECS: u64 = 1_800;
 
-fn resolve_min_interval_secs() -> i64 {
+fn resolve_min_interval_secs() -> u64 {
     std::env::var(WARN_MIN_INTERVAL_SECS_ENV)
         .ok()
-        .and_then(|v| v.trim().parse::<i64>().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&s| s > 0)
         .unwrap_or(DEFAULT_WARN_MIN_INTERVAL_SECS)
 }
 
-/// Whether the warning should fire now — pure, so the cooldown/threshold
-/// logic is unit-testable without a real clock or a real host.
-#[must_use]
-pub fn should_warn(
-    fraction: Option<f64>,
-    threshold_percent: f64,
-    last_warned_at: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
-    min_interval_secs: i64,
-) -> bool {
-    let Some(fraction) = fraction else {
-        return false;
-    };
-    if fraction * 100.0 < threshold_percent {
-        return false;
-    }
-    match last_warned_at {
-        None => true,
-        Some(last) => (now - last).num_seconds() >= min_interval_secs,
-    }
-}
+/// Process-global "when did this warning last fire". The instance is this
+/// module's own, so a firing here never suppresses the `tmpfs_reclaim` pass
+/// that shares the threshold.
+static COOLDOWN: HostWideCooldown = HostWideCooldown::new();
 
-fn last_warned_at_slot() -> &'static Mutex<Option<DateTime<Utc>>> {
-    static SLOT: OnceLock<Mutex<Option<DateTime<Utc>>>> = OnceLock::new();
-    SLOT.get_or_init(|| Mutex::new(None))
-}
-
-/// One-shot per-tick check: collect the live tmpfs snapshot, decide (via
-/// [`should_warn`]) whether to fire, and — if so — log a `WARN` naming the
-/// largest offending mount and the `tmpfs-scratch-gc --dry-run` recipe.
-/// Returns whether it fired, purely informational — see the module doc's
-/// "Warning only" section. Never gates dispatch: the only effects of firing
-/// are the log line and this module's own cooldown timestamp.
+/// One-shot per-tick check: collect the live tmpfs snapshot, decide whether
+/// to fire, and — if so — log a `WARN` naming the largest offending mount
+/// and the `tmpfs-scratch-gc --dry-run` recipe. Returns whether it fired,
+/// purely informational — see the module doc's "Warning only" section. Never
+/// gates dispatch: the only effects of firing are the log line and this
+/// module's own cooldown timestamp.
 pub fn check_and_warn(repo_root: &std::path::Path) -> bool {
+    check_and_warn_at(repo_root, Utc::now())
+}
+
+/// [`check_and_warn`] against an injected clock: the seam the cooldown tests
+/// drive, so a window boundary is one call away instead of one interval.
+fn check_and_warn_at(repo_root: &std::path::Path, now: DateTime<Utc>) -> bool {
     let config = read_tmpfs_visibility_config(repo_root);
     if !resolve_warn_enabled(&config) {
         return false;
@@ -94,20 +80,21 @@ pub fn check_and_warn(repo_root: &std::path::Path) -> bool {
     let snapshot = tmpfs_visibility::collect();
     let fraction = snapshot.shmem_fraction();
     let threshold_percent = resolve_warn_fraction_percent(&config);
-    let now = Utc::now();
     let min_interval_secs = resolve_min_interval_secs();
 
-    let mut slot = match last_warned_at_slot().lock() {
-        Ok(slot) => slot,
-        Err(poisoned) => poisoned.into_inner(),
+    // Threshold first, then the atomic window claim: a below-threshold
+    // sample must not consume the next warning.
+    let Some(fraction) = fraction else {
+        return false;
     };
-    if !should_warn(fraction, threshold_percent, *slot, now, min_interval_secs) {
+    if fraction * 100.0 < threshold_percent {
         return false;
     }
-    *slot = Some(now);
-    drop(slot);
+    if !COOLDOWN.claim_if_elapsed(now, min_interval_secs) {
+        return false;
+    }
 
-    let pct = fraction.unwrap_or(0.0) * 100.0;
+    let pct = fraction * 100.0;
     let biggest = largest_mount(&snapshot.mounts).map_or_else(
         || "no single mount identified".to_string(),
         |m| format!("{} ({})", m.mount_point.display(), human_size(m.used_bytes)),
@@ -132,54 +119,177 @@ pub fn check_and_warn(repo_root: &std::path::Path) -> bool {
 /// reason.
 #[cfg(test)]
 pub(crate) fn reset_state_for_test() {
-    *last_warned_at_slot()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    COOLDOWN.reset();
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+    use chrono::TimeZone;
     use serial_test::serial;
 
+    fn t(secs: i64) -> DateTime<Utc> {
+        Utc.timestamp_opt(1_800_000_000 + secs, 0).unwrap()
+    }
+
+    /// A host whose tmpfs fraction [`check_and_warn_at`] reads from injected
+    /// files, never the live host (#8572: must pass on macOS): 1000 kB of RAM
+    /// with `shmem_kb` of it shared, against a 15% threshold. Holds the env
+    /// overrides until dropped, so the `#[serial]` test that owns it cannot
+    /// leak them into the next one.
+    struct Host {
+        _root: tempfile::TempDir,
+        root: std::path::PathBuf,
+        meminfo: tempfile::NamedTempFile,
+        _env: crate::env_test_support::EnvGuard,
+    }
+
+    impl Host {
+        fn new(shmem_kb: u64) -> Self {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(root.path().join(".loom")).unwrap();
+            std::fs::write(
+                root.path().join(".loom/config.json"),
+                r#"{"autonomous":{"tmpfsVisibility":{"warnFractionPercent":15}}}"#,
+            )
+            .unwrap();
+            let meminfo = tempfile::NamedTempFile::new().unwrap();
+            let env = crate::env_test_support::EnvGuard::set(
+                crate::tmpfs_visibility::MEMINFO_FILE_ENV,
+                meminfo.path(),
+            )
+            .and_set(
+                crate::tmpfs_reclaim::MOUNTS_FILE_ENV,
+                Some(std::ffi::OsStr::new("/nonexistent-mounts-for-test")),
+            )
+            .and_set(crate::tmpfs_visibility::WARN_ENABLE_ENV, None)
+            .and_set(crate::tmpfs_visibility::WARN_FRACTION_PERCENT_ENV, None)
+            .and_set(WARN_MIN_INTERVAL_SECS_ENV, None);
+            let mut host = Self {
+                root: root.path().to_path_buf(),
+                meminfo,
+                _env: env,
+                _root: root,
+            };
+            host.set_shmem_kb(shmem_kb);
+            host
+        }
+
+        fn set_shmem_kb(&mut self, shmem_kb: u64) {
+            std::fs::write(
+                self.meminfo.path(),
+                format!("MemTotal: 1000 kB\nShmem: {shmem_kb} kB\n"),
+            )
+            .unwrap();
+        }
+
+        /// Whether the warning fires at `now`.
+        fn warn_at(&self, now: DateTime<Utc>) -> bool {
+            check_and_warn_at(&self.root, now)
+        }
+    }
+
     // ===================================================================
-    // should_warn — pure threshold + cooldown logic
+    // Threshold — fires only at or above it, and only with a fraction
     // ===================================================================
 
     #[test]
+    #[serial]
     fn fires_when_above_threshold_and_never_warned_before() {
-        assert!(should_warn(Some(0.20), 15.0, None, Utc::now(), 1800));
+        reset_state_for_test();
+        assert!(Host::new(900).warn_at(t(0)));
     }
 
     #[test]
+    #[serial]
     fn does_not_fire_below_threshold() {
-        assert!(!should_warn(Some(0.05), 15.0, None, Utc::now(), 1800));
+        reset_state_for_test();
+        assert!(!Host::new(50).warn_at(t(0)));
     }
 
     #[test]
-    fn does_not_fire_on_a_missing_fraction() {
-        assert!(!should_warn(None, 15.0, None, Utc::now(), 1800));
-    }
-
-    #[test]
+    #[serial]
     fn at_exactly_the_threshold_fires() {
-        assert!(should_warn(Some(0.15), 15.0, None, Utc::now(), 1800));
+        reset_state_for_test();
+        assert!(Host::new(150).warn_at(t(0)));
     }
 
     #[test]
+    #[serial]
+    fn a_missing_fraction_never_fires() {
+        reset_state_for_test();
+        let host = Host::new(900);
+        std::fs::write(host.meminfo.path(), "MemTotal: 1000 kB\n").unwrap();
+        assert!(!host.warn_at(t(0)));
+    }
+
+    // ===================================================================
+    // Cooldown — one firing per `min_interval_secs` (default 1800)
+    // ===================================================================
+
+    #[test]
+    #[serial]
     fn cooldown_suppresses_a_repeat_within_the_window() {
-        let now = Utc::now();
-        let last = now - Duration::seconds(60);
-        assert!(!should_warn(Some(0.9), 15.0, Some(last), now, 1800));
+        reset_state_for_test();
+        let host = Host::new(900);
+        assert!(host.warn_at(t(0)));
+        assert!(!host.warn_at(t(60)), "a repeat 60s into a 30m cooldown is suppressed");
     }
 
     #[test]
+    #[serial]
     fn cooldown_expires_and_allows_a_repeat() {
-        let now = Utc::now();
-        let last = now - Duration::seconds(1801);
-        assert!(should_warn(Some(0.9), 15.0, Some(last), now, 1800));
+        reset_state_for_test();
+        let host = Host::new(900);
+        assert!(host.warn_at(t(0)));
+        assert!(host.warn_at(t(1_801)));
+    }
+
+    #[test]
+    #[serial]
+    fn the_exact_interval_boundary_is_eligible() {
+        reset_state_for_test();
+        let host = Host::new(900);
+        assert!(host.warn_at(t(0)));
+        assert!(host.warn_at(t(1_800)), "a repeat exactly one cooldown later fires");
+    }
+
+    #[test]
+    #[serial]
+    fn a_backwards_clock_step_is_eligible() {
+        reset_state_for_test();
+        let host = Host::new(900);
+        assert!(host.warn_at(t(3_600)));
+        assert!(
+            host.warn_at(t(0)),
+            "a sample dated before the last firing fires rather than holding the window shut"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn a_below_threshold_sample_does_not_consume_the_cooldown() {
+        reset_state_for_test();
+        let mut host = Host::new(50);
+        assert!(!host.warn_at(t(0)));
+        host.set_shmem_kb(900);
+        assert!(
+            host.warn_at(t(0)),
+            "the below-threshold sample must not have claimed the window"
+        );
+        assert!(!host.warn_at(t(0)), "only the above-threshold sample claimed it");
+    }
+
+    #[test]
+    #[serial]
+    fn an_env_override_of_the_interval_is_honored() {
+        reset_state_for_test();
+        let host = Host::new(900);
+        let _env = crate::env_test_support::EnvGuard::set(WARN_MIN_INTERVAL_SECS_ENV, "120");
+        assert!(host.warn_at(t(0)));
+        assert!(!host.warn_at(t(119)));
+        assert!(host.warn_at(t(120)));
     }
 
     // ===================================================================

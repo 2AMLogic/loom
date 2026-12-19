@@ -38,6 +38,8 @@ pub fn role_tick_records(
                 confirmed,
                 entered_at,
                 confidence_pct,
+                role,
+                count,
             } = entry
             else {
                 return None;
@@ -57,6 +59,8 @@ pub fn role_tick_records(
                 entered_at,
                 entered_at_lower_bound: entered_at.is_none() && t != transition::DECISION,
                 confidence_pct: *confidence_pct,
+                role: role.clone(),
+                count: *count,
                 event_at: *at,
                 observed_at: now,
                 loom: loom.clone(),
@@ -89,6 +93,8 @@ mod tests {
             confirmed,
             entered_at: entered,
             confidence_pct: None,
+            role: None,
+            count: None,
         }
     }
 
@@ -131,6 +137,29 @@ mod tests {
         assert_eq!(rs[0].reason_code, "merge-risk-self-release");
         assert_eq!(rs[0].episode_id, None);
         assert!(!rs[0].entered_at_lower_bound);
+    }
+
+    /// #15967: the per-head bound's trip carries the role and the count;
+    /// every other hold leaves both absent.
+    #[test]
+    fn a_no_change_hold_names_the_role_and_the_count() {
+        let mut e = hold(1, "add", true, None);
+        if let JournalEntry::Hold {
+            reason_code,
+            role,
+            count,
+            ..
+        } = &mut e
+        {
+            *reason_code = "no-change-hold".to_string();
+            *role = Some("doctor".to_string());
+            *count = Some(3);
+        }
+        let rs = role_tick_records("o/r", &[e], Utc::now());
+        assert_eq!((rs[0].role.as_deref(), rs[0].count), (Some("doctor"), Some(3)));
+        assert!(rs[0].episode_id.is_some(), "an add opens the episode like any other");
+        let rs = role_tick_records("o/r", &[hold(2, "add", true, None)], Utc::now());
+        assert_eq!((rs[0].role.as_deref(), rs[0].count), (None, None));
     }
 
     #[test]

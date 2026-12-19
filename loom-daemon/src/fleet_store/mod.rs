@@ -193,7 +193,9 @@ fn validate_repo(repo: &str) -> Result<()> {
             && r != ".."
     });
     if !ok {
-        bail!("fleet store `{repo}` is not OWNER/REPO");
+        // Fixed text: the rejected value is never echoed (it may carry a
+        // credential), and the setting to fix is named (#17045).
+        bail!("fleet store setting `{FLEET_REPO_KEY}` / `{FLEET_REPO_ENV}` is not OWNER/REPO");
     }
     Ok(())
 }
@@ -205,7 +207,11 @@ pub(crate) fn validate_ref(reference: &str) -> Result<()> {
         && !reference.starts_with('/')
         && reference.chars().all(|c| is_name_char(c) || c == '/');
     if !ok {
-        bail!("fleet store ref `{reference}` is not a plain branch, tag or commit name");
+        // Fixed text, as in `validate_repo`: never the rejected value.
+        bail!(
+            "fleet store ref setting `{FLEET_REF_KEY}` / `{FLEET_REF_ENV}` is not a plain \
+             branch, tag or commit name"
+        );
     }
     Ok(())
 }

@@ -37,6 +37,8 @@ def objects(names):
 
 
 if args[:2] == ["pr", "list"]:
+    if "merged" in args and (root / "merged-prs").exists():
+        reply(json.loads((root / "merged-prs").read_text()))
     reply([])
 if args[:2] in (["issue", "edit"], ["issue", "comment"], ["pr", "comment"]):
     assert args[2] == "12" and args[args.index("--repo") + 1] == repo
@@ -77,6 +79,18 @@ endpoint = next(
     "",
 )
 path, _, query = endpoint.partition("?")
+# Optional REST responses for read-only scenarios. Match only this repository.
+responses = root / "api-responses"
+if responses.exists() and path.startswith(prefix + "/"):
+    records = json.loads(responses.read_text())
+    resource = path.removeprefix(prefix + "/")
+    if resource in records:
+        assert not any(flag in args for flag in ("-X", "--method", "-f", "-F"))
+        if "Accept: application/vnd.github.raw" in args:
+            print(records[resource])
+            sys.exit(0)
+        reply(records[resource])
+
 paginated_ratification = (root / "paginated-ratification").exists()
 
 
@@ -126,11 +140,16 @@ if path == f"{prefix}/issues/12":
             "labels": objects(labels()),
         }
     )
+if path.endswith("/comments") and (root / "calibration-comments").exists():
+    reply(json.loads((root / "calibration-comments").read_text())[path.split("/")[-2]])
 if path == f"{prefix}/issues/12/comments":
     if paginated_ratification:
         ratification_pages([
             {
-                "body": "<!-- champion:ratification-hold -->\n<!-- champion:hold-state head=abc -->",
+                "id": 1,
+                "created_at": "2026-01-01T00:00:00Z",
+                "html_url": f"https://github.com/{repo}/pull/12#issuecomment-1",
+                "body": (root / "paginated-ratification").read_text(),
                 "user": {"login": "maintainer"},
                 "author_association": "OWNER",
             }
@@ -158,7 +177,7 @@ if path == f"{prefix}/issues/12/labels/points%3A2":
     save([n for n in labels() if n != "points:2"])
     sys.exit(0)
 if path == f"{prefix}/pulls/12":
-    reply({"head": {"sha": "abc"}, "base": {"ref": "main"}})
+    reply({"head": {"sha": "abc"}, "base": {"ref": "main", "repo": {"full_name": repo}}})
 if path == f"{prefix}/pulls/12/files":
     if paginated_ratification:
         ratification_pages([{"filename": "spec/workflow.md", "status": "modified"}])

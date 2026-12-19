@@ -414,10 +414,9 @@ pub fn read_token_ranking_refresh_config(repo_root: &Path) -> TokenRankingRefres
 /// default-on decision documented at the module level.
 #[must_use]
 pub fn resolve_enabled(config: &TokenRankingRefreshConfig) -> bool {
-    if let Ok(v) = std::env::var(TOKEN_RANKING_REFRESH_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.enabled.unwrap_or(true)
+    crate::env_flag::env_flag(TOKEN_RANKING_REFRESH_ENABLE_ENV)
+        .or(config.enabled)
+        .unwrap_or(true)
 }
 
 /// Resolve the refresh cadence with precedence **env > config > default**. A
@@ -425,10 +424,7 @@ pub fn resolve_enabled(config: &TokenRankingRefreshConfig) -> bool {
 /// than producing a busy loop.
 #[must_use]
 pub fn resolve_interval(config: &TokenRankingRefreshConfig) -> Duration {
-    std::env::var(TOKEN_RANKING_REFRESH_INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(TOKEN_RANKING_REFRESH_INTERVAL_ENV)
         .or(config.interval_secs)
         .map_or_else(
             || Duration::from_secs(DEFAULT_TOKEN_RANKING_REFRESH_INTERVAL_SECS),
@@ -498,14 +494,11 @@ pub(crate) fn spawn_multi_token_ranking_refresh_task_with(
         loop {
             ticker.tick().await;
 
-            let roots = WorkspaceRegistry::load_default()
-                .unwrap_or_else(|e| {
-                    log::warn!(
-                        "token_ranking_refresh: could not load workspace registry ({e}); using fallback"
-                    );
-                    WorkspaceRegistry::default()
-                })
-                .effective_roots(&fallback_root);
+            let roots = WorkspaceRegistry::load_effective_roots_or_warn(
+                "token_ranking_refresh",
+                module_path!(),
+                &fallback_root,
+            );
 
             let mut outcomes: Vec<(PathBuf, RefreshOutcome)> = Vec::new();
             for root in roots {

@@ -12,13 +12,17 @@
 //! enqueued just before a clean daemon exit (the idle-exit path never kills
 //! `-9`) is still there to drain on the next boot.
 //!
-//! **Bounded, drop-oldest.** [`DurableQueue::push`] never grows the queue
-//! past `capacity`: once full, the oldest queued envelope is discarded and
-//! [`DurableQueue::dropped_total`] increments — logged once per drop, never a
-//! silent loss and never unbounded growth (per the issue's AC). Every loss —
-//! capacity eviction, a reopen front-trim, an exporter-reported rejection —
-//! lands in this queue's durable [`super::loss_ledger`] by reason (Issue
-//! #11527), so `dropped_total` survives a restart instead of resetting.
+//! **Bounded, priority-aware drop-oldest.** [`DurableQueue::push`] never
+//! grows the queue past `capacity`: once full, one queued envelope is
+//! discarded and [`DurableQueue::dropped_total`] increments — logged once
+//! per burst, never a silent loss and never unbounded growth (per the issue's
+//! AC). The victim is the oldest envelope that is not a role outcome/usage
+//! span ([`evicted_last`]): bulk per-tick kinds must not push the facts a
+//! dispatch decision is made from out of the queue (Issue #13538). Every
+//! loss — capacity eviction, a reopen front-trim, an exporter-reported
+//! rejection — lands in this queue's durable [`super::loss_ledger`] by
+//! reason (Issue #11527), so `dropped_total` survives a restart instead of
+//! resetting.
 //!
 //! **Peek-then-ack, not pop.** The sender ([`super::sender`]) reads a batch
 //! via [`DurableQueue::peek_batch`] without removing it, attempts the export,
@@ -27,16 +31,20 @@
 //!
 //! **Append + compact journal (#11137).** An enqueue appends only the new
 //! envelope's line (`O(1)` in queue length) and, on the durable paths, fsyncs
-//! the file (the directory only when the file was just created). A
-//! drop-oldest eviction changes in-memory state only; its line stays in the
-//! file as a stale prefix. `ack`, `ack_snapshot` and a size-triggered
-//! compaction (the file holding more than `2 x capacity` lines) rewrite the
-//! file via temp + rename, so the amortised write cost per enqueue stays
-//! `O(1)`. The first line is a `{"loom_queue_header":{"capacity":N}}` record
-//! of the capacity the file was written under: on reopen the last `N` lines
-//! are the live queue, and only a drop below that live set because the
-//! configured capacity shrank counts as [`REASON_CAPACITY_SHRINK`] — stale
-//! prefix lines were already counted as `queue_overflow` when evicted.
+//! the file (the directory only when the file was just created). An
+//! eviction changes in-memory state only; its line stays in the file, so the
+//! file is the push log since its last rewrite. `ack`, `ack_snapshot` and a
+//! size-triggered compaction (the file holding more than `2 x capacity`
+//! lines) rewrite the file via temp + rename, so the amortised write cost
+//! per enqueue stays `O(1)`. The first line is a
+//! `{"loom_queue_header":{"capacity":N}}` record of the capacity the file
+//! was written under: on reopen every envelope line is replayed through that
+//! bounded queue — the same [`evict_oldest_bulk`] rule the live path runs —
+//! so the result is exactly the queue the crash interrupted: a protected
+//! span is not trimmed away behind an evicted line, and an evicted record
+//! does not come back. Only a drop below that live set because the
+//! configured capacity shrank counts as [`REASON_CAPACITY_SHRINK`] —
+//! evicted lines were already counted as `queue_overflow` when evicted.
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -44,7 +52,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::loss_ledger::{LossLedger, REASON_CAPACITY_SHRINK, REASON_QUEUE_OVERFLOW};
-use crate::telemetry::TelemetryEnvelope;
+use crate::telemetry::trace::SpanName;
+use crate::telemetry::{TelemetryEnvelope, TelemetryRecord};
 
 /// Env var overriding the queue file path (test seam), mirroring
 /// [`crate::sweep_outcomes::OUTCOMES_JOURNAL_PATH_ENV`].
@@ -76,17 +85,21 @@ const HEADER_KEY: &str = "loom_queue_header";
 /// Minimum gap between overflow log lines.
 const OVERFLOW_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// The `kind` a record is named by in the overflow line: a span by its name,
+/// any other record by its wire `kind` tag.
+fn kind_of(record: &TelemetryRecord) -> String {
+    match record {
+        TelemetryRecord::Span(span) => format!("trace.span:{}", span.name.as_str()),
+        other => other.kind().to_string(),
+    }
+}
+
 /// `kind=count` pairs for `items`, most frequent first (spans by name), capped
 /// at the top eight.
 fn kind_histogram(items: &VecDeque<TelemetryEnvelope>) -> String {
-    use crate::telemetry::TelemetryRecord;
     let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for item in items {
-        let key = match &item.record {
-            TelemetryRecord::Span(span) => format!("trace.span:{}", span.name.as_str()),
-            other => other.kind().to_string(),
-        };
-        *counts.entry(key).or_default() += 1;
+        *counts.entry(kind_of(&item.record)).or_default() += 1;
     }
     let mut pairs: Vec<_> = counts.into_iter().collect();
     pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -96,6 +109,44 @@ fn kind_histogram(items: &VecDeque<TelemetryEnvelope>) -> String {
         .map(|(k, n)| format!("{k}={n}"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Whether a queued envelope is a role outcome or usage span — the facts a
+/// dispatch decision is made from, which a full queue gives up last
+/// (#13538): `loom.role_attempt`, `loom.runtime.run`,
+/// `loom.runtime.usage` and `loom.dispatch.step`.
+fn evicted_last(envelope: &TelemetryEnvelope) -> bool {
+    match &envelope.record {
+        TelemetryRecord::Span(span) => matches!(
+            span.name,
+            SpanName::RoleAttempt
+                | SpanName::RuntimeRun
+                | SpanName::RuntimeUsage
+                | SpanName::DispatchStep
+        ),
+        _ => false,
+    }
+}
+
+/// Make room for one more envelope in a queue bounded by `capacity`: the
+/// victim is the oldest envelope that is not a role outcome/usage span
+/// ([`evicted_last`]), wherever it sits; a queue holding nothing else gives
+/// up its oldest span, since a full queue must always make room (#13538).
+/// `None` when the queue is not full. The one eviction rule for both the
+/// live queue ([`DurableQueue::evict_if_full`]) and reopen recovery
+/// ([`replay`]), so the two cannot drift apart.
+fn evict_oldest_bulk(
+    items: &mut VecDeque<TelemetryEnvelope>,
+    capacity: usize,
+) -> Option<TelemetryEnvelope> {
+    if items.len() < capacity {
+        return None;
+    }
+    let victim = items
+        .iter()
+        .position(|item| !evicted_last(item))
+        .unwrap_or(0);
+    items.remove(victim)
 }
 
 struct QueueState {
@@ -185,7 +236,7 @@ impl DurableQueue {
         let mut items = loaded.items;
         // A capacity that shrank since the file was last written (e.g. a
         // config edit between restarts) must not resurrect more than the
-        // new bound allows. Stale prefix lines are not live records and were
+        // new bound allows. Stale lines are not live records and were
         // already counted when evicted, so only the excess of the live set
         // over the new capacity is a shrink loss.
         let mut shrunk = 0u64;
@@ -257,28 +308,41 @@ impl DurableQueue {
         self.enqueue_locked(&mut state, envelope, durable)
     }
 
-    /// Drop-oldest eviction for ordinary producers. Never reached by the
-    /// bounded backfill path ([`Self::push_bounded`] / [`FanoutQueue`]).
+    /// Priority-aware drop-oldest for ordinary producers. Never reached by
+    /// the bounded backfill path ([`Self::push_bounded`] / [`FanoutQueue`]).
+    ///
+    /// The victim is chosen by [`evict_oldest_bulk`]: the oldest envelope
+    /// that is not a role outcome/usage span ([`evicted_last`]), wherever it
+    /// sits; a queue holding nothing else gives up its oldest span, since a
+    /// full queue must always make room (#13538). A victim past the front
+    /// leaves the records an in-flight snapshot exported as a prefix of the
+    /// queue, so [`Self::ack_snapshot`] still drains what was sent — at
+    /// worst a victim beyond that snapshot leaves one exported record
+    /// queued for a duplicate resend, never an omission. The victim's line
+    /// stays in the journal; a reopen undoes the resurrection through
+    /// [`replay`].
     fn evict_if_full(&self, state: &mut QueueState) {
-        if state.items.len() >= self.capacity {
-            state.items.pop_front();
-            state.head_sequence += 1;
-            self.ledger.record(REASON_QUEUE_OVERFLOW, 1);
-            // One line per burst, naming what fills the queue (#13538): the
-            // ledger counts every drop, so per-record lines add only noise.
-            let quiet = state
-                .last_overflow_log
-                .is_some_and(|at| at.elapsed() < OVERFLOW_LOG_INTERVAL);
-            if !quiet {
-                state.last_overflow_log = Some(std::time::Instant::now());
-                log::warn!(
-                    "observability: queue at capacity ({}); dropped oldest record \
-                     (queue_overflow, dropped_total={}); queued by kind: {}",
-                    self.capacity,
-                    self.ledger.total(),
-                    kind_histogram(&state.items)
-                );
-            }
+        let Some(evicted) = evict_oldest_bulk(&mut state.items, self.capacity) else {
+            return;
+        };
+        state.head_sequence += 1;
+        self.ledger.record(REASON_QUEUE_OVERFLOW, 1);
+        // One line per burst, naming what fills the queue (#13538): the
+        // ledger counts every drop, so per-record lines add only noise.
+        let quiet = state
+            .last_overflow_log
+            .is_some_and(|at| at.elapsed() < OVERFLOW_LOG_INTERVAL);
+        if !quiet {
+            state.last_overflow_log = Some(std::time::Instant::now());
+            log::warn!(
+                "observability: queue at capacity ({}); dropped one record, oldest \
+                 non-role first (queue_overflow, dropped_total={}); queued by kind: {}; \
+                 evicted: {}",
+                self.capacity,
+                self.ledger.total(),
+                kind_histogram(&state.items),
+                kind_of(&evicted.record)
+            );
         }
     }
 
@@ -644,10 +708,11 @@ impl QueueSink for FanoutQueue {
 
 /// What [`load_existing`] found in a queue file.
 struct Loaded {
-    /// The live queue: the last `header capacity` envelope lines (all of them
-    /// for a legacy headerless file).
+    /// The live queue: every envelope line replayed through the header
+    /// capacity's bounded queue ([`replay`]); for a legacy headerless file,
+    /// all of them as read.
     items: VecDeque<TelemetryEnvelope>,
-    /// Envelope lines in the file, stale prefix included.
+    /// Envelope lines in the file, evicted ones included.
     lines: usize,
     header_capacity: Option<usize>,
     /// A non-blank line that was neither an envelope nor the header.
@@ -679,9 +744,7 @@ fn load_existing(path: &Path) -> Loaded {
     }
     let lines = items.len();
     if let Some(capacity) = header_capacity {
-        while items.len() > capacity {
-            items.pop_front();
-        }
+        items = replay(items, capacity);
     }
     Loaded {
         items,
@@ -690,6 +753,24 @@ fn load_existing(path: &Path) -> Loaded {
         corrupt,
         exists: true,
     }
+}
+
+/// The live queue a process left behind, rebuilt from its journal. An
+/// eviction only changes memory, so the file holds every envelope pushed
+/// since its last rewrite in push order, and the live queue is a
+/// deterministic function of that sequence: replaying it through the same
+/// bounded queue ([`evict_oldest_bulk`]) ends in exactly the queue the
+/// crash interrupted, where keeping the last `capacity` lines would trim
+/// the protected span at the head and bring an evicted record back behind
+/// it (#13538). A rewrite starts the file from the live queue, so the
+/// replay never needs an earlier line than the first one in the file.
+fn replay(journal: VecDeque<TelemetryEnvelope>, capacity: usize) -> VecDeque<TelemetryEnvelope> {
+    let mut items = VecDeque::new();
+    for envelope in journal {
+        evict_oldest_bulk(&mut items, capacity);
+        items.push_back(envelope);
+    }
+    items
 }
 
 fn parse_header(line: &str) -> Option<usize> {
@@ -746,6 +827,7 @@ fn persist_to(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::telemetry::trace::{SpanName, SpanRecord, SpanStatus, TraceContext};
     use crate::telemetry::{RepoVisibility, SweepStartedRecord, TelemetryRecord};
     use serial_test::serial;
     use std::cell::Cell;
@@ -1075,6 +1157,146 @@ mod tests {
         assert_eq!(reopened.dropped_by_reason().get("queue_overflow"), Some(&3));
     }
 
+    fn span_envelope(name: SpanName) -> TelemetryEnvelope {
+        let now = chrono::Utc::now();
+        TelemetryEnvelope::new(
+            "host-test",
+            TelemetryRecord::Span(SpanRecord {
+                context: TraceContext::root(true),
+                parent_span_id: None,
+                name,
+                started_at: now,
+                ended_at: now,
+                status: SpanStatus::Ok,
+                attributes: Default::default(),
+                events: Vec::new(),
+                links: Vec::new(),
+            }),
+        )
+    }
+
+    /// The names of the queued spans, front to back.
+    fn span_names(queue: &DurableQueue) -> Vec<SpanName> {
+        queue
+            .peek_batch(usize::MAX)
+            .iter()
+            .filter_map(|e| match &e.record {
+                TelemetryRecord::Span(span) => Some(span.name),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The issue numbers of the queued `sweep.started` records, front to
+    /// back; other kinds are skipped.
+    fn queued_issues(queue: &DurableQueue) -> Vec<u32> {
+        queue
+            .peek_batch(usize::MAX)
+            .iter()
+            .filter_map(|e| match &e.record {
+                TelemetryRecord::SweepStarted(r) => Some(r.issue),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// #13538: bulk per-tick kinds fill the queue, and plain drop-oldest took
+    /// the role outcome/usage spans queued ahead of them. The oldest bulk
+    /// record goes instead, wherever the role spans sit.
+    #[test]
+    fn overflow_evicts_the_oldest_bulk_record_and_every_role_span_survives() {
+        let dir = tempdir().unwrap();
+        let queue = DurableQueue::open(dir.path().join("q.jsonl"), 8);
+        let roles = [
+            SpanName::RoleAttempt,
+            SpanName::RuntimeRun,
+            SpanName::RuntimeUsage,
+            SpanName::DispatchStep,
+        ];
+        queue.push(span_envelope(roles[0]));
+        queue.push(envelope(1));
+        queue.push(envelope(2));
+        queue.push(span_envelope(roles[1]));
+        queue.push(envelope(3));
+        queue.push(span_envelope(roles[2]));
+        queue.push(envelope(4));
+        queue.push(envelope(5));
+        assert_eq!(queue.len(), 8, "full");
+        // A role span arriving through the journal backfill (the durable
+        // path) makes room by evicting the oldest bulk record, not the
+        // role span at the front.
+        queue.push_durable(span_envelope(roles[3])).unwrap();
+        assert_eq!(queue.dropped_total(), 1);
+        assert_eq!(queued_issues(&queue), vec![2, 3, 4, 5]);
+        assert_eq!(span_names(&queue), roles);
+        // Bulk keeps coming: the next-oldest bulk record goes each time.
+        for n in 6..=9 {
+            queue.push(envelope(n));
+        }
+        assert_eq!(queue.dropped_total(), 5);
+        assert_eq!(queued_issues(&queue), vec![6, 7, 8, 9]);
+        assert_eq!(span_names(&queue), roles);
+    }
+
+    #[test]
+    fn only_role_outcome_and_usage_spans_are_evicted_last() {
+        let dir = tempdir().unwrap();
+        let queue = DurableQueue::open(dir.path().join("q.jsonl"), 3);
+        queue.push(span_envelope(SpanName::RoleAttempt));
+        queue.push(span_envelope(SpanName::GithubInvoke));
+        queue.push(span_envelope(SpanName::Tool));
+        queue.push(span_envelope(SpanName::DispatchStep));
+        assert_eq!(
+            span_names(&queue),
+            vec![
+                SpanName::RoleAttempt,
+                SpanName::Tool,
+                SpanName::DispatchStep
+            ]
+        );
+        assert_eq!(queue.dropped_total(), 1);
+    }
+
+    /// A queue holding only role spans must still make room: its oldest span
+    /// goes, and the loss is counted like any other.
+    #[test]
+    fn a_queue_of_only_role_spans_still_evicts_the_oldest() {
+        let dir = tempdir().unwrap();
+        let queue = DurableQueue::open(dir.path().join("q.jsonl"), 3);
+        queue.push(span_envelope(SpanName::RoleAttempt));
+        queue.push(span_envelope(SpanName::RuntimeRun));
+        queue.push(span_envelope(SpanName::RuntimeUsage));
+        queue.push(span_envelope(SpanName::DispatchStep));
+        assert_eq!(queue.len(), 3, "eviction must never block the push");
+        assert_eq!(queue.dropped_total(), 1);
+        assert_eq!(queue.dropped_by_reason().get("queue_overflow"), Some(&1));
+        assert_eq!(
+            span_names(&queue),
+            vec![
+                SpanName::RuntimeRun,
+                SpanName::RuntimeUsage,
+                SpanName::DispatchStep
+            ]
+        );
+    }
+
+    /// The exporter's in-flight batch is still acked exactly after a victim
+    /// is taken from behind it: what was sent leaves, what was not stays.
+    #[test]
+    fn snapshot_ack_is_exact_after_a_middle_eviction() {
+        let dir = tempdir().unwrap();
+        let queue = DurableQueue::open(dir.path().join("q.jsonl"), 4);
+        queue.push(span_envelope(SpanName::RoleAttempt));
+        for n in 1..=3 {
+            queue.push(envelope(n));
+        }
+        let snapshot = queue.peek_snapshot(4);
+        queue.push(envelope(4)); // evicts issue 1, behind the protected span
+        queue.ack_snapshot(&snapshot, 4);
+        assert_eq!(span_names(&queue), Vec::new());
+        assert_eq!(queued_issues(&queue), vec![4]);
+    }
+
     #[test]
     fn exporter_reported_losses_land_in_the_ledger_by_reason() {
         let dir = tempdir().unwrap();
@@ -1185,6 +1407,67 @@ mod tests {
         let again = DurableQueue::open(path, 4);
         assert_eq!(again.dropped_total(), 3);
         assert_eq!(issues(&again), vec![4, 5, 6, 7]);
+    }
+
+    /// #13538 review: an eviction from the middle leaves its line in the
+    /// append-only journal, so a reopen that kept the last lines would trim
+    /// the protected span at the head and bring the evicted bulk record
+    /// back behind it. Recovery replays the journal through the live
+    /// queue's own rule instead.
+    #[test]
+    fn reopen_after_a_middle_eviction_keeps_the_protected_span_and_not_the_victim() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        {
+            let queue = DurableQueue::open(path.clone(), 4);
+            queue.push(span_envelope(SpanName::RuntimeUsage));
+            for n in 1..=3 {
+                queue.push(envelope(n));
+            }
+            queue.push(envelope(4)); // evicts issue 1, behind the protected span
+            assert_eq!(span_names(&queue), vec![SpanName::RuntimeUsage]);
+            assert_eq!(queued_issues(&queue), vec![2, 3, 4]);
+            // Dropped without an ack or a rewrite: the journal still holds
+            // every line, the evicted one among them.
+            let journal = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(journal.lines().count(), 6, "header plus five envelopes");
+        }
+        let reopened = DurableQueue::open(path.clone(), 4);
+        assert_eq!(span_names(&reopened), vec![SpanName::RuntimeUsage]);
+        assert_eq!(queued_issues(&reopened), vec![2, 3, 4]);
+        assert_eq!(reopened.dropped_total(), 1, "the evicted line is no fresh loss");
+        assert_eq!(reopened.dropped_by_reason().get("capacity_shrink"), None);
+        // The reopen rewrote the file to the live queue: a second one is
+        // idempotent.
+        let again = DurableQueue::open(path, 4);
+        assert_eq!(span_names(&again), vec![SpanName::RuntimeUsage]);
+        assert_eq!(queued_issues(&again), vec![2, 3, 4]);
+        assert_eq!(again.dropped_total(), 1);
+    }
+
+    /// The replay is the live queue's own rule, so it also reproduces a
+    /// protected span giving way when the queue held nothing else — a
+    /// recovery trim that always spared protected spans would bring that
+    /// one back instead and lose the bulk record that replaced it.
+    #[test]
+    fn reopen_replays_a_queue_that_held_only_protected_spans() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        {
+            let queue = DurableQueue::open(path.clone(), 2);
+            queue.push(span_envelope(SpanName::RoleAttempt));
+            queue.push(span_envelope(SpanName::RuntimeRun));
+            queue.push(envelope(1)); // nothing else to evict: RoleAttempt goes
+            queue.push(envelope(2)); // evicts issue 1
+            assert_eq!(span_names(&queue), vec![SpanName::RuntimeRun]);
+            assert_eq!(queued_issues(&queue), vec![2]);
+            assert_eq!(queue.dropped_total(), 2);
+        }
+        let reopened = DurableQueue::open(path, 2);
+        assert_eq!(span_names(&reopened), vec![SpanName::RuntimeRun]);
+        assert_eq!(queued_issues(&reopened), vec![2]);
+        assert_eq!(reopened.dropped_total(), 2, "both evictions, each counted once");
+        assert_eq!(reopened.dropped_by_reason().get("capacity_shrink"), None);
     }
 
     #[test]

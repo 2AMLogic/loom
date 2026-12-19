@@ -24,7 +24,8 @@
 //!   whenever the daemon-set `LOOM_SWEEP_CLAIM_OWNED` is in the child env);
 //! - `loom.dispatch=container` — marks a loom dispatch container;
 //! - `loom.containment=<kind>` — names the shape (`claude-ephemeral` /
-//!   `native-ephemeral`) for logging.
+//!   `native-ephemeral`; per-seat steps carry `claude-session` /
+//!   `opencode-session`, #14371 / #14370) for logging.
 //!
 //! The two halves of the cancel split call in symmetrically, so the explicit
 //! `cancel_sweep` verb (both the blocking and the #3807 non-blocking
@@ -117,7 +118,8 @@ pub(crate) const DISPATCH_LABEL: &str = "loom.dispatch";
 pub(crate) const DISPATCH_LABEL_CONTAINER: &str = "container";
 
 /// Docker label naming the containment shape (`claude-ephemeral` /
-/// `native-ephemeral`). Purely informational for this module — identification
+/// `native-ephemeral`; a per-seat container carries `claude-session` /
+/// `opencode-session`). Purely informational for this module — identification
 /// keys off the issue + dispatch labels above; the kind only enriches logs.
 pub(crate) const CONTAINMENT_KIND_LABEL: &str = "loom.containment";
 

@@ -27,7 +27,6 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 use regex::Regex;
@@ -302,11 +301,7 @@ pub fn modes_for_command(command: &str) -> Vec<Mode> {
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
+    let out = crate::git_utils::git_run(repo, args)
         .with_context(|| format!("could not run git {}", args.join(" ")))?;
     if !out.status.success() {
         bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());

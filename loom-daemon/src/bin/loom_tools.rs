@@ -7,7 +7,9 @@
 //!
 //! `forge <verb>` (#14395 reads, #14519 the shared non-queue writes) is the
 //! `forge` family: the same `ForgeAction` tree and handler `loom-daemon forge`
-//! runs, including the merge-queue verbs (#14520). A forge verb that can
+//! runs, including the merge-queue verbs (#14520). Shared forge writes also
+//! record `loom.output.*` attributes onto the active `loom.role_attempt` span
+//! in the ambient trace journal (#16653, design §18). A forge verb that can
 //! reach the forge, `checkpoint read` (§10.3), or a role-keyed PR lease
 //! resolves `mode` ([`tools_mode`]) before forge read routing is enabled.
 //! Routing is enabled only in fleet mode. `strip-ansi`, the other checkpoint
@@ -37,7 +39,11 @@
 //! publication is reported and removed whatever the mode). No forge call.
 //!
 //! Worktree commands (#14474, §13.10) resolve mode at a nested forge read.
-//! Local worktree operations remain available offline.
+//! Local worktree operations remain available offline. The installed
+//! `worktree.sh` wrapper reaches them with no daemon through a daemon-first
+//! backstop (#14476, §13.11); a mode refusal for `check-claim`, `check-open-pr`
+//! or `check-branch` is their `EX_PROBE_FAILED`, never the `1` that means a
+//! verified clear.
 
 use std::io::Write;
 
@@ -57,7 +63,7 @@ use loom_daemon::cli::{
 };
 use loom_daemon::install_compat;
 use loom_daemon::script_helpers;
-use loom_daemon::tools_mode::{self, Route};
+use loom_daemon::tools_mode::{self, Entry};
 
 #[derive(Parser)]
 #[command(
@@ -124,7 +130,8 @@ enum ToolsCommands {
     /// same arguments, stdin, stdout and exit codes as `loom-daemon
     /// park-record` (#14464). `render`, `parse`, `retract --file`, `released`
     /// and `decision` run offline; `apply` and a forge `retract` edit the body
-    /// (and `apply` the labels) on the person's own credential.
+    /// (and `apply` the labels) on the person's own credential, or in fleet
+    /// mode through the scoped write broker.
     ParkRecord(ParkRecordCli),
     /// Validate, apply and resolve an operator decision: the same arguments,
     /// stdin, stdout and exit codes as `loom-daemon operator-decision`
@@ -390,45 +397,6 @@ fn mode_gate() -> Result<()> {
     tools_mode::configure_forge_reads(&cwd).map_err(anyhow::Error::msg)
 }
 
-/// Resolve mode and adopt the read routing for a workflow command. `writes`
-/// names whether the invocation mutates: only then is a conflicting mode
-/// tier a refusal. Returns whether the fleet route was chosen — the caller
-/// then routes its writes to the scoped curation broker (#14465) instead of
-/// an ambient `gh` credential.
-fn workflow_gate(root: &std::path::Path, writes: bool) -> Result<bool> {
-    let checkout = loom_daemon::repo_root::find_repo_root(root);
-    check_workflow_route(checkout.as_deref().unwrap_or(root), writes)
-}
-
-fn check_workflow_route(root: &std::path::Path, writes: bool) -> Result<bool> {
-    if writes
-        && loom_daemon::config_resolver::tier_conflicts(root)
-            .iter()
-            .any(|c| c.key == "mode")
-    {
-        anyhow::bail!(
-            "conflicting fleet and workspace mode settings; reconcile them before a workflow write"
-        );
-    }
-    if tools_mode::configure_forge_reads_with_route(root).map_err(anyhow::Error::msg)?
-        == Route::Fleet
-    {
-        anyhow::ensure!(
-            loom_daemon::forge_gateway::cli_reads_reader_only(),
-            "no usable fleet read route"
-        );
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-/// The fleet curation-write broker handle (#14465): resolved before any
-/// forge read, so a missing caller key is the actionable error and nothing
-/// else runs.
-fn curation_broker() -> Result<loom_daemon::fleet_curation_broker::Broker> {
-    loom_daemon::fleet_curation_broker::Broker::resolve_from_env().map_err(anyhow::Error::msg)
-}
-
 /// `apply --new` files through `create-issue.sh`, which calls `$LOOM_DAEMON_BIN
 /// forge create-issue` (default `loom-daemon`). A tools-only host has no daemon
 /// binary, so unless the caller named one, the nested call resolves to this
@@ -443,7 +411,6 @@ fn use_this_binary_for_nested_filing() {
 }
 
 fn run() -> Result<()> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
     match ToolsCli::parse().command {
         ToolsCommands::StripAnsi { file } => handle_strip_ansi_command(file.as_deref()),
         ToolsCommands::Checkpoint { action } => {
@@ -464,31 +431,27 @@ fn run() -> Result<()> {
             // for it; the local verbs (verdict-lock, journal-ci-refusal) are
             // served but never gated.
             if cli.is_served() && cli.reaches_forge() {
-                mode_gate()?;
+                if let Err(err) = mode_gate() {
+                    // `check-claim`, `check-open-pr` and `check-branch` exit 1
+                    // to mean VERIFIED clear. A mode the gate cannot resolve
+                    // is no verdict, so for them the refusal takes the verb's
+                    // own `EX_PROBE_FAILED` instead of the generic error exit
+                    // (#14476): `worktree.sh` reads 1 as "clear to claim".
+                    if let Some(code) = cli.no_verdict_exit() {
+                        exit_with(err, code);
+                    }
+                    return Err(err);
+                }
             }
             handle_forge_read_command(cli)
         }
-        ToolsCommands::ChampionHold(cmd) => {
-            cmd.run_with_gate(|root| check_workflow_route(root, false).map(|_| ()))
-        }
-        ToolsCommands::CurationComplete(args) => {
-            if workflow_gate(&args.workspace_root, true)? {
-                args.run_fleet(&curation_broker()?)
-            } else {
-                args.run()
-            }
-        }
-        ToolsCommands::NotifyClearedBlockers(args) => {
-            let root = args.repo_root.clone().unwrap_or_else(|| cwd.clone());
-            // One gate call: its notes and env side effects happen once. A
-            // dry run evaluates it with `writes = false`, so a preview is
-            // never refused, and never takes the broker route (#15260).
-            if workflow_gate(&root, !args.dry_run)? && !args.dry_run {
-                args.run_fleet(&curation_broker()?)
-            } else {
-                args.run()
-            }
-        }
+        ToolsCommands::ChampionHold(cmd) => cmd.run_with_gate(|root| {
+            tools_mode::check_workflow_route(root, false, Entry::Tools).map(|_| ())
+        }),
+        // The workflow gate is the handlers' own (#15254): `loom-daemon` runs
+        // the same one for these two writes.
+        ToolsCommands::CurationComplete(args) => args.run_gated(Entry::Tools),
+        ToolsCommands::NotifyClearedBlockers(args) => args.run_gated(Entry::Tools),
         ToolsCommands::ParkRecord(cli) => handle_park_record_command(cli),
         ToolsCommands::OperatorDecision(cli) => {
             if cli.files_new_issue() {
@@ -501,20 +464,8 @@ fn run() -> Result<()> {
             // actions, and an `ensure` the environment settles by itself, never
             // resolve `mode`. PR leases resolve it for their own workspace.
             if cli.needs_issue_mode_gate() {
-                if let Err(err) = mode_gate() {
-                    // `ensure` always exits 0 and `co-occupancy` fails open with
-                    // 0 (its exit 1 means "refuse the shared worktree"): a mode
-                    // error must not alias either, so it is reported and the
-                    // verb ends as it does on any other unreadable forge.
-                    if cli.fails_open_on_mode_error() {
-                        eprintln!(
-                            "lease {}: {err:#} -- failing open (a lease is evidence, never a \
-                             precondition)",
-                            cli.verb()
-                        );
-                        return Ok(());
-                    }
-                    return Err(err);
+                if let Err(error) = mode_gate() {
+                    return cli.handle_issue_mode_error(error);
                 }
             }
             handle_lease_command(cli)
@@ -576,10 +527,17 @@ fn run() -> Result<()> {
 
 fn main() {
     if let Err(err) = run() {
-        eprintln!("Error: {err:?}");
-        let _ = std::io::stderr().flush();
-        std::process::exit(1);
+        exit_with(err, 1);
     }
+}
+
+/// Report a command error exactly as `main` does and exit with `code`. The
+/// one caller that passes another code does so for a verb whose exit status
+/// is data, so its text must not change with it.
+fn exit_with(err: anyhow::Error, code: i32) -> ! {
+    eprintln!("Error: {err:?}");
+    let _ = std::io::stderr().flush();
+    std::process::exit(code);
 }
 
 #[cfg(test)]
@@ -688,19 +646,24 @@ mod tests {
         });
     }
 
-    /// #14464: both families keep the daemon's argv, and the mode gate is
+    /// #14464: both families keep the daemon's argv, and both gates are
     /// chosen from the parsed invocation's effects: only a form that can reach
-    /// the forge reports `reaches_forge`.
+    /// the forge reports `reaches_forge`, and only a form that edits an
+    /// existing issue or PR's marker record reports `edits_marker` — a
+    /// preview reads, a filing files, a resolution comments.
     #[test]
     fn park_record_and_operator_decision_classify_by_effect() {
         on_main_sized_stack(|| {
-            // (argv tail, reaches the forge?)
-            let park: [(&[&str], bool); 6] = [
-                (&["render", "--blocked-by", "5"], false),
-                (&["parse", "--json"], false),
-                (&["released", "--pr", "7"], false),
-                (&["decision", "--pr", "7", "--outcome", "hold"], false),
-                (&["apply", "--issue", "7", "--blocked-by", "5", "--dry-run"], true),
+            // (argv tail, reaches the forge?, edits a marker record?)
+            let park: [(&[&str], bool, bool); 9] = [
+                (&["render", "--blocked-by", "5"], false, false),
+                (&["parse", "--json"], false, false),
+                (&["released", "--pr", "7"], false, false),
+                (&["decision", "--pr", "7", "--outcome", "hold"], false, false),
+                (&["guide-conflict-route", "--base-ref", "main"], false, false),
+                (&["apply", "--issue", "7", "--blocked-by", "5", "--dry-run"], true, false),
+                (&["apply", "--issue", "7", "--blocked-by", "5"], true, true),
+                (&["apply", "--pr", "7", "--reason", "waiting"], true, true),
                 (
                     &[
                         "retract",
@@ -712,9 +675,10 @@ mod tests {
                         "r",
                     ],
                     true,
+                    true,
                 ),
             ];
-            for (tail, want) in park {
+            for (tail, want, edits) in park {
                 let mut argv = vec!["loom-tools", "park-record"];
                 argv.extend(tail);
                 let cli =
@@ -723,26 +687,49 @@ mod tests {
                     panic!("{argv:?}")
                 };
                 assert_eq!(c.reaches_forge(), want, "{argv:?}");
+                assert_eq!(c.edits_marker(), edits, "{argv:?}");
             }
-            let offline = ToolsCli::try_parse_from([
-                "loom-tools",
-                "park-record",
-                "retract",
-                "--file",
-                "-",
-                "--blocked-by",
-                "5",
-                "--reason",
-                "r",
-            ])
-            .unwrap();
-            let ToolsCommands::ParkRecord(c) = offline.command else {
-                panic!()
-            };
-            assert!(!c.reaches_forge(), "retract --file composes offline");
+            for (tail, reaches, edits) in [
+                (
+                    &[
+                        "retract",
+                        "--file",
+                        "-",
+                        "--blocked-by",
+                        "5",
+                        "--reason",
+                        "r",
+                    ][..],
+                    false,
+                    false,
+                ),
+                (
+                    &[
+                        "retract",
+                        "--issue",
+                        "7",
+                        "--blocked-by",
+                        "5",
+                        "--reason",
+                        "r",
+                        "--dry-run",
+                    ][..],
+                    true,
+                    false,
+                ),
+            ] {
+                let mut argv = vec!["loom-tools", "park-record"];
+                argv.extend(tail);
+                let cli = ToolsCli::try_parse_from(&argv).unwrap();
+                let ToolsCommands::ParkRecord(c) = cli.command else {
+                    panic!("{argv:?}")
+                };
+                assert_eq!(c.reaches_forge(), reaches, "{argv:?}");
+                assert_eq!(c.edits_marker(), edits, "{argv:?}");
+            }
 
-            let od: [(&[&str], bool, bool); 6] = [
-                (&["validate", "--input", "-"], false, false),
+            let od: [(&[&str], bool, bool, bool); 6] = [
+                (&["validate", "--input", "-"], false, false, false),
                 (
                     &[
                         "apply",
@@ -755,13 +742,14 @@ mod tests {
                     ],
                     false,
                     false,
+                    false,
                 ),
-                (&["apply", "--new", "--title", "T", "--input", "-"], true, true),
-                (&["apply", "7", "--input", "-"], true, false),
-                (&["apply", "7", "--input", "-", "--dry-run"], true, false),
-                (&["resolve", "7", "--option", "a", "--dry-run"], true, false),
+                (&["apply", "--new", "--title", "T", "--input", "-"], true, true, false),
+                (&["apply", "7", "--input", "-"], true, false, true),
+                (&["apply", "7", "--input", "-", "--dry-run"], true, false, false),
+                (&["resolve", "7", "--option", "a", "--dry-run"], true, false, false),
             ];
-            for (tail, reaches, files) in od {
+            for (tail, reaches, files, edits) in od {
                 let mut argv = vec!["loom-tools", "operator-decision"];
                 argv.extend(tail);
                 let cli =
@@ -771,6 +759,7 @@ mod tests {
                 };
                 assert_eq!(c.reaches_forge(), reaches, "{argv:?}");
                 assert_eq!(c.files_new_issue(), files, "{argv:?}");
+                assert_eq!(c.edits_marker(), edits, "{argv:?}");
             }
             // An unknown effect refuses before any forge call.
             let bad = ToolsCli::try_parse_from([
@@ -815,6 +804,54 @@ mod tests {
                     panic!("{argv:?}")
                 };
                 assert_eq!(c.needs_issue_mode_gate(), issue_gate, "{argv:?}");
+            }
+        });
+    }
+
+    /// #14476: a mode refusal takes the verb's own no-verdict code for the
+    /// three `0`/`1`/`5` forge verbs and stays a plain command error for the
+    /// rest. Exit `1` is those verbs' VERIFIED-clear answer, which
+    /// `worktree.sh`'s fresh-branch probe acts on.
+    #[test]
+    fn forge_data_verbs_refuse_a_mode_error_with_their_no_verdict_code() {
+        on_main_sized_stack(|| {
+            for tail in [
+                vec!["check-claim", "42"],
+                vec!["check-claim", "42", "--force-claim"],
+                vec!["check-open-pr", "42"],
+                vec!["check-branch", "42"],
+                vec![
+                    "check-branch",
+                    "42",
+                    "--branch",
+                    "feature/issue-42",
+                    "--closed-pr-head",
+                ],
+            ] {
+                let mut argv = vec!["loom-tools", "forge"];
+                argv.extend(tail);
+                let cli =
+                    ToolsCli::try_parse_from(&argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+                let ToolsCommands::Forge(c) = cli.command else {
+                    panic!("{argv:?}")
+                };
+                assert!(c.is_served() && c.reaches_forge(), "{argv:?}");
+                assert_eq!(c.no_verdict_exit(), Some(5), "{argv:?}");
+            }
+            for tail in [
+                vec!["issue", "view", "42"],
+                vec!["pr", "list"],
+                vec!["wait-checks", "7"],
+            ] {
+                let mut argv = vec!["loom-tools", "forge"];
+                argv.extend(tail);
+                let cli =
+                    ToolsCli::try_parse_from(&argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+                let ToolsCommands::Forge(c) = cli.command else {
+                    panic!("{argv:?}")
+                };
+                assert!(c.reaches_forge(), "{argv:?}");
+                assert_eq!(c.no_verdict_exit(), None, "{argv:?}");
             }
         });
     }

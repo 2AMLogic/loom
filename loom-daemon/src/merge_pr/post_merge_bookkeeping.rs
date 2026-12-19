@@ -679,20 +679,15 @@ impl Host for SystemHost {
 
 /// Print a finished run in the wrapper's line protocol.
 pub fn print_records(records: &[Record]) {
-    print_records_with(records, DONE);
-}
-
-/// [`print_records`] with an explicit terminator (shared by sibling verbs).
-pub fn print_records_with(records: &[Record], done: &str) {
     let mut out = std::io::stdout().lock();
     for (level, text) in records {
         for line in text.split('\n') {
             let _ = writeln!(out, "{level}\t{line}");
         }
     }
-    let _ = writeln!(out, "{done}");
+    let _ = writeln!(out, "{DONE}");
     let _ = out.flush();
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::merge_pr) mod tests;

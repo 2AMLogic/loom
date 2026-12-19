@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
+use std::path::PathBuf;
 
 const DENIED: &str = "exec\n/bin/bash -lc 'cat SKILL.md' in /w\n exited 1 in 0ms:\n\
     BLOCKED [role-tool-policy]: role 'judge' is restricted, and loom-daemon role-tool-policy \
@@ -44,4 +45,50 @@ fn only_this_ticks_region_is_read() {
     assert_eq!(detect(&log, new), None, "an earlier tick's denial is not this tick's");
     assert_eq!(detect(&log, ""), None);
     assert_eq!(detect(&dir.path().join("missing.log"), new), None);
+}
+
+const THIS_TICK: &str = "2026-10-13T03:00:00.000Z";
+const NEXT_TICK: &str = "2026-10-13T04:00:00.000Z";
+
+/// [`DENIED`] as a later policy outage would write it: the hook could not
+/// answer with a different exit.
+const DENIED_EXIT_3: &str = "exec\n/bin/bash -lc 'cat SKILL.md' in /w\n exited 1 in 0ms:\n\
+     BLOCKED [role-tool-policy]: role 'judge' is restricted, and loom-daemon role-tool-policy \
+     check could not answer (exit 3), so this command is denied (#8256).\n";
+
+/// Two consecutive ticks of one role log, the shape `launch.rs` writes:
+/// [`THIS_TICK`]'s header and `this_body`, then [`NEXT_TICK`]'s header and
+/// `next_body`. Returns the directory keeping the log alive and its path.
+fn two_tick_log(this_body: &str, next_body: &str) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("role-judge.log");
+    let header =
+        |anchor: &str| format!("\n==== loom-daemon role_runner: {anchor} role=judge ====\n");
+    std::fs::write(
+        &log,
+        format!("{}{this_body}{}{next_body}", header(THIS_TICK), header(NEXT_TICK)),
+    )
+    .unwrap();
+    (dir, log)
+}
+
+/// #16129: the read stops at the next tick's header. A tick that ran no
+/// denied command is never marked by the next tick's.
+#[test]
+fn a_clean_tick_is_not_marked_by_the_next_ticks_denials() {
+    let (_dir, log) = two_tick_log("nothing to do this tick\n", DENIED);
+    assert_eq!(detect(&log, THIS_TICK), None, "the next tick's denial is not this tick's");
+    // …and the next tick, anchored on its own header, is still denied, so
+    // the fixture carries a real verdict.
+    assert!(detect(&log, NEXT_TICK).is_some());
+}
+
+/// #16129: a denied tick counts only its own calls beside a denied next
+/// tick, and keeps its own exit — the two are not merged into "2 of 2".
+#[test]
+fn a_denied_tick_counts_only_its_own_calls_beside_a_denied_next_tick() {
+    let (_dir, log) = two_tick_log(DENIED, DENIED_EXIT_3);
+    let detail = detect(&log, THIS_TICK).unwrap();
+    assert!(detail.contains("1 of 1 tool calls"), "{detail}");
+    assert!(detail.contains("(exit 2)"), "{detail}");
 }

@@ -46,6 +46,21 @@
 //! token, and the `optional` skip matches a path's first token, the level
 //! the marker grammar floors.
 //!
+//! Direction B also covers the shipped Markdown prompts (#15644,
+//! `prompt_calls`): the role and command prompts under
+//! `defaults/.claude/commands/loom/` call `loom-daemon <verb>` directly, in
+//! prose examples as much as in pasted shell, and the shell detector cannot
+//! see them. Every call they make is resolved against the NEW daemon's
+//! command tree and the resolved path is probed on the floor binary through
+//! the same cache, so a prompt that adopts a verb newer than
+//! `REQUIRES_DAEMON` fails direction B and names the prompt.
+//!
+//! Direction B also runs the installed files themselves (#16935,
+//! `role_migration`): `resync-installed.sh` moves a consumer's custom role
+//! to `.loom-project/roles/`, which only a daemon of 0.20.93 or later reads,
+//! and no probe for a verb can see that. The floor daemon is asked for the
+//! role before and after the real move.
+//!
 //! A violated claim is a [`Report::violations`] entry, and the CLI exits 1.
 //!
 //! A sibling of [`crate::install_compat`], not a child of it, on purpose:
@@ -60,6 +75,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
+
+mod prompt_calls;
+mod role_migration;
+pub use prompt_calls::CommandTree;
 
 /// Where the release's own copy of this module lives, for reading an old
 /// daemon's invoked-file list out of git.
@@ -86,6 +105,9 @@ pub struct CheckOptions {
     pub requires_daemon: Version,
     /// The installed files the new daemon executes.
     pub invoked_files: Vec<String>,
+    /// The new daemon's command tree. It decides how deep a prompt's
+    /// `loom-daemon …` call goes before the floor binary is probed (#15644).
+    pub command_tree: CommandTree,
 }
 
 /// Where direction B's old daemon comes from.
@@ -233,11 +255,12 @@ pub fn run(opts: &CheckOptions) -> Result<Report> {
 
     let new_tree = opts.repo_root.join("defaults");
     let new_scripts = installed_shell_files(&new_tree)?;
+    let new_prompts = shipped_prompts(&new_tree)?;
     check_claims(opts, ships_as, &new_tree, &new_scripts, &mut report);
 
     let mut probe = Probe::default();
     direction_a(opts, version, &mut probe, &mut report)?;
-    direction_b(opts, &new_tree, &new_scripts, &mut probe, &mut report)?;
+    direction_b(opts, &new_tree, &new_scripts, &new_prompts, &mut probe, &mut report)?;
     Ok(report)
 }
 
@@ -329,6 +352,7 @@ fn direction_b(
     opts: &CheckOptions,
     new_tree: &Path,
     scripts: &[PathBuf],
+    prompts: &[PathBuf],
     probe: &mut Probe,
     report: &mut Report,
 ) -> Result<()> {
@@ -407,6 +431,16 @@ fn direction_b(
     record_gaps(&label, &daemon, &gaps, new_tree, report);
     record_absent_files(&label, &invoked, new_tree, report);
     report.notes.push(gaps.summary(&label, scripts.len()));
+    if !prompts.is_empty() {
+        let calls = prompt_calls::scan(prompts, &opts.command_tree)?;
+        let gaps = probe.gaps(&daemon, calls.pairs.clone());
+        record_gaps(&label, &daemon, &gaps, new_tree, report);
+        report.notes.push(calls.summary(&label, &gaps));
+    }
+    let resync = new_tree.join("scripts").join("resync-installed.sh");
+    if resync.is_file() {
+        role_migration::check(&daemon, &resync, &label, report)?;
+    }
     Ok(())
 }
 
@@ -533,7 +567,7 @@ fn record_gaps(label: &str, daemon: &Path, gaps: &Gaps, tree: &Path, report: &mu
     for (sub, files) in &gaps.missing {
         let users: Vec<String> = files.iter().map(|f| display(f, tree)).collect();
         report.violations.push(format!(
-            "{label}: daemon {} has no `{sub}` subcommand, called by {}",
+            "{label}: daemon {} does not support `{sub}`, called by {}",
             daemon.display(),
             users.join(", ")
         ));
@@ -613,8 +647,14 @@ struct Gaps {
 
 impl Gaps {
     fn summary(&self, label: &str, scripts: usize) -> String {
-        let line =
-            format!("{label}: {scripts} shell files, {} subcommand gaps", self.missing.len());
+        self.with_probes(format!(
+            "{label}: {scripts} shell files, {} subcommand gaps",
+            self.missing.len()
+        ))
+    }
+
+    /// `line` with the probes that proved nothing counted after it.
+    fn with_probes(&self, line: String) -> String {
         if self.broken.is_empty() {
             line
         } else {
@@ -650,7 +690,18 @@ impl Probe {
             .arg("--help")
             .stdin(Stdio::null());
         let outcome = crate::proc_exec::output(&mut cmd);
-        let result = classify_probe(&outcome);
+        let result = match (&outcome, classify_probe(&outcome)) {
+            // Bare-verb probes allow custom help exits (e.g. gh-shim). A
+            // clap option probe must parse the full argv successfully.
+            (Ok(out), Probed::Present) if sub.contains(" --") && !out.status.success() => {
+                if String::from_utf8_lossy(&out.stderr).contains("error: unexpected argument") {
+                    Probed::Missing
+                } else {
+                    Probed::Broken(format!("failed ({})", out.status))
+                }
+            }
+            (_, result) => result,
+        };
         match (&outcome, &result) {
             (Err(_), Probed::Broken(why)) => {
                 self.unusable.insert(key.0, why.clone());
@@ -677,10 +728,7 @@ impl Probe {
                             daemon.display()
                         )
                     } else {
-                        format!(
-                            "`{} {sub} --help` {why}; a crash does not show that `{sub}` exists",
-                            daemon.display()
-                        )
+                        format!("inconclusive probe: `{} {sub} --help` {why}", daemon.display())
                     };
                     if self.reported.insert(text.clone()) {
                         gaps.broken.push(text);
@@ -831,6 +879,38 @@ pub fn installed_shell_files(tree: &Path) -> Result<Vec<PathBuf>> {
                     stack.push(path);
                 }
             } else if kind.is_file() && path.extension().is_some_and(|e| e == "sh") {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// The shipped Markdown prompts under `tree` (a `defaults/` directory): the
+/// command prompts, which `defaults/roles/*.md` symlink to and which call the
+/// daemon directly (#15644). Sorted; symlinks are not followed. Empty where
+/// none ship.
+///
+/// # Errors
+/// A directory under the prompt directory could not be read.
+pub fn shipped_prompts(tree: &Path) -> Result<Vec<PathBuf>> {
+    let root = tree.join(prompt_calls::PROMPT_DIR);
+    let mut out = Vec::new();
+    if !root.is_dir() {
+        return Ok(out);
+    }
+    let mut stack = vec![root];
+    while let Some(dir) = stack.pop() {
+        for entry in
+            std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))?
+        {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() {
+                stack.push(path);
+            } else if kind.is_file() && path.extension().is_some_and(|e| e == "md") {
                 out.push(path);
             }
         }

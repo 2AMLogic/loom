@@ -245,9 +245,6 @@ const SETTLE_CEILING_MULTIPLIER: u32 = 6;
 /// letting a wedged build pin the loop forever.
 const DEFAULT_REBUILD_TIMEOUT: Duration = Duration::from_secs(1800);
 
-/// Poll granularity while waiting for the rebuild subprocess.
-const REBUILD_POLL_INTERVAL: Duration = Duration::from_millis(500);
-
 /// The clean-tree gate's base refusal reason (Issue #7608), shared between
 /// [`AutoUpdateState::decide`] (which has no path detail) and [`run_tick`]
 /// (which appends the offending paths from [`AutoUpdateProbe::tree_dirty_paths`]
@@ -280,6 +277,8 @@ pub struct AutoUpdateConfig {
     /// priority (#4929). A zero/invalid value is dropped to `None`; `0` is
     /// intentionally *not* "never defer" — use a small positive value.
     pub defer_deadline_secs: Option<u64>,
+    /// A positive daemon RSS threshold in bytes. Absent or zero disables RSS restarts.
+    pub restart_above_rss_bytes: Option<u64>,
     /// #9736: no successful check for this long is a health finding.
     pub overdue_secs: Option<u64>,
     /// #9736: a newer release unapplied this long is a health finding.
@@ -316,6 +315,10 @@ pub fn read_auto_update_config(repo_root: &Path) -> AutoUpdateConfig {
             .get("deferDeadlineSecs")
             .and_then(serde_json::Value::as_u64)
             .filter(|&s| s > 0),
+        restart_above_rss_bytes: block
+            .get("restartAboveRssBytes")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&bytes| bytes > 0),
         overdue_secs: block
             .get("overdueSecs")
             .and_then(serde_json::Value::as_u64)
@@ -334,10 +337,9 @@ pub fn read_auto_update_config(repo_root: &Path) -> AutoUpdateConfig {
 /// whatever this says; it governs only a host with no fleet store ([`loop_mode`]).
 #[must_use]
 pub fn resolve_enabled(config: &AutoUpdateConfig) -> bool {
-    if let Ok(v) = std::env::var(AUTO_UPDATE_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.enabled.unwrap_or(false)
+    crate::env_flag::env_flag(AUTO_UPDATE_ENABLE_ENV)
+        .or(config.enabled)
+        .unwrap_or(false)
 }
 
 /// Resolve the check cadence with precedence **env > config > default**. A zero
@@ -345,10 +347,7 @@ pub fn resolve_enabled(config: &AutoUpdateConfig) -> bool {
 /// producing a busy loop.
 #[must_use]
 pub fn resolve_interval(config: &AutoUpdateConfig) -> Duration {
-    std::env::var(AUTO_UPDATE_INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(AUTO_UPDATE_INTERVAL_ENV)
         .or(config.interval_secs)
         .map_or_else(|| Duration::from_secs(DEFAULT_AUTO_UPDATE_INTERVAL_SECS), Duration::from_secs)
 }
@@ -356,10 +355,7 @@ pub fn resolve_interval(config: &AutoUpdateConfig) -> Duration {
 /// Resolve the settle window with precedence **env > config > default**.
 #[must_use]
 pub fn resolve_settle(config: &AutoUpdateConfig) -> Duration {
-    std::env::var(AUTO_UPDATE_SETTLE_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(AUTO_UPDATE_SETTLE_ENV)
         .or(config.settle_secs)
         .map_or_else(|| Duration::from_secs(DEFAULT_AUTO_UPDATE_SETTLE_SECS), Duration::from_secs)
 }
@@ -371,10 +367,7 @@ pub fn resolve_settle(config: &AutoUpdateConfig) -> Duration {
 /// load, set a very large value.
 #[must_use]
 pub fn resolve_defer_deadline(config: &AutoUpdateConfig) -> Duration {
-    std::env::var(AUTO_UPDATE_DEFER_DEADLINE_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(AUTO_UPDATE_DEFER_DEADLINE_ENV)
         .or(config.defer_deadline_secs)
         .map_or_else(
             || Duration::from_secs(DEFAULT_AUTO_UPDATE_DEFER_DEADLINE_SECS),
@@ -743,6 +736,11 @@ pub enum RebuildOutcome {
 /// [`crate::token_ranking_refresh::RankingRefreshRunner`] makes that loop
 /// testable.
 pub trait AutoUpdateProbe: Send {
+    /// Current resident memory of this daemon, sampled locally even without an exporter.
+    fn current_rss_bytes(&self) -> Option<u64> {
+        crate::host_status::current_rss_bytes()
+    }
+
     /// The latest release artifact for this host's platform (Issue #7609),
     /// resolved read-only. Defaults to `Unresolved` so a probe that predates
     /// the artifact path (or a test that does not care about it) behaves
@@ -1051,28 +1049,12 @@ fn run_update_script_with(
     extra_args: &[&str],
     repo: Option<&str>,
 ) -> RebuildOutcome {
-    let log_path =
-        std::env::temp_dir().join(format!("loom-auto-update-{}.log", uuid::Uuid::new_v4()));
-    let out_file = match std::fs::File::create(&log_path) {
-        Ok(f) => f,
-        Err(e) => return RebuildOutcome::Retryable(format!("could not create output file: {e}")),
-    };
-    let stderr_file = match out_file.try_clone() {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = std::fs::remove_file(&log_path);
-            return RebuildOutcome::Retryable(format!("could not clone output handle: {e}"));
-        }
-    };
-
     let mut command = Command::new(script);
     command
         .arg("--no-restart")
         .args(extra_args)
         .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(out_file))
-        .stderr(Stdio::from(stderr_file));
+        .stdin(Stdio::null());
     if let Some(repo) = repo {
         command.env("LOOM_DAEMON_UPDATE_GH_REPO", repo);
     }
@@ -1086,43 +1068,24 @@ fn run_update_script_with(
     // #10869: the script verifies its build against this checkout's HEAD, so
     // fleet-sync's fast-forward must not move it until the script has exited.
     let _checkout = crate::fleet_sync::checkout_ff::hold_for_self_update(cwd);
-    let mut child = match command.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = std::fs::remove_file(&log_path);
-            return RebuildOutcome::Retryable(format!(
-                "could not spawn `{}`: {e}",
-                script.display()
-            ));
-        }
-    };
-
-    let start = Instant::now();
-    let outcome = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break classify_exit(status.code(), &log_path),
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break RebuildOutcome::Retryable(format!(
-                        "`{}` timed out after {}s",
-                        script.display(),
-                        timeout.as_secs()
-                    ));
-                }
-                std::thread::sleep(REBUILD_POLL_INTERVAL);
+    match crate::proc_exec::run_bounded_to_file(command, timeout, "loom-auto-update-") {
+        Ok(out) => match out.completion() {
+            crate::proc_exec::FileCompletion::Exited(status) => {
+                classify_exit(status.code(), out.path())
             }
-            Err(e) => {
-                break RebuildOutcome::Retryable(format!(
-                    "could not poll `{}`: {e}",
-                    script.display()
-                ))
-            }
+            crate::proc_exec::FileCompletion::TimedOut => RebuildOutcome::Retryable(format!(
+                "`{}` timed out after {}s",
+                script.display(),
+                timeout.as_secs()
+            )),
+        },
+        Err(crate::proc_exec::ExecError::Spawn(e)) => {
+            RebuildOutcome::Retryable(format!("could not spawn `{}`: {e}", script.display()))
         }
-    };
-    let _ = std::fs::remove_file(&log_path);
-    outcome
+        Err(crate::proc_exec::ExecError::Collect(e)) => {
+            RebuildOutcome::Retryable(format!("could not poll `{}`: {e}", script.display()))
+        }
+    }
 }
 
 /// Map a `loom-daemon-update.sh` exit code to a [`RebuildOutcome`], attaching a

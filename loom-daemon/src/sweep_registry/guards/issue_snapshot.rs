@@ -160,10 +160,7 @@ impl IssueGate {
 /// (always present in production; test builds opt in per thread, which keeps
 /// the many fake-`gh` dispatch fixtures on the unconditional path).
 fn enabled() -> bool {
-    let on = std::env::var(GUARD_ISSUE_SNAPSHOT_ENV).map_or(true, |v| {
-        !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
-    });
-    on && store::daemon_store_dir().is_some()
+    crate::env_flag::env_default_on(GUARD_ISSUE_SNAPSHOT_ENV) && store::daemon_store_dir().is_some()
 }
 
 /// The [`ReadPin`] of a guard read. `writer_site` is 2.7's W4-C writer pin;

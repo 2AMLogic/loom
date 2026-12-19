@@ -306,8 +306,8 @@ fn an_unwritable_temp_dir_refuses_preparation_naming_the_cause_without_touching_
 }
 
 #[test]
-#[serial_test::serial(private_workspace_fork)]
 #[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
 fn unpushed_and_detached_commits_survive_refused_reuse() {
     let _fork = fork_guard();
     let mut f = RepoFixture::new();
@@ -365,8 +365,8 @@ fn linked_worktree_holding(repo: &Path, worktree: &Path, branch: &str) {
 }
 
 #[test]
-#[serial_test::serial(private_workspace_fork)]
 #[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
 fn a_clean_linked_worktree_holding_the_branch_refuses_and_names_the_cure() {
     let _fork = fork_guard();
     let mut f = RepoFixture::new();
@@ -400,8 +400,8 @@ fn a_clean_linked_worktree_holding_the_branch_refuses_and_names_the_cure() {
 }
 
 #[test]
-#[serial_test::serial(private_workspace_fork)]
 #[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
 fn a_published_branch_held_by_a_worktree_names_the_hand_cure() {
     let _fork = fork_guard();
     let mut f = RepoFixture::new();
@@ -440,8 +440,8 @@ fn a_published_branch_held_by_a_worktree_names_the_hand_cure() {
 }
 
 #[test]
-#[serial_test::serial(private_workspace_fork)]
 #[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
 fn unpublished_commits_in_one_clone_do_not_block_another_clone_or_branch() {
     let _fork = fork_guard();
     let mut f = RepoFixture::new();
@@ -532,8 +532,8 @@ fn two_unpublished_branches() -> (RepoFixture, PathBuf, String, String) {
 }
 
 #[test]
-#[serial_test::serial(private_workspace_fork)]
 #[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
 fn recover_lists_unpublished_branches_and_stranded_detached_work() {
     let _fork = fork_guard();
     let (f, repo, issue3, issue4) = two_unpublished_branches();
@@ -571,8 +571,8 @@ fn recover_lists_unpublished_branches_and_stranded_detached_work() {
 }
 
 #[test]
-#[serial_test::serial(private_workspace_fork)]
 #[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
 fn recover_publishes_scoped_branches_and_leaves_others_unpublished() {
     let _fork = fork_guard();
     let (f, repo, issue3, issue4) = two_unpublished_branches();
@@ -600,8 +600,31 @@ fn recover_publishes_scoped_branches_and_leaves_others_unpublished() {
 }
 
 #[test]
-#[serial_test::serial(private_workspace_fork)]
 #[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
+fn recover_publish_reports_divergence_and_preserves_both_tips() {
+    let _fork = fork_guard();
+    let (f, repo, local_tip, _) = two_unpublished_branches();
+    git(&f.remote, &["switch", "-c", "issue-3"]);
+    git(&f.remote, &["commit", "--allow-empty", "-m", "remote work"]);
+    let remote_tip = git(&f.remote, &["rev-parse", "HEAD"]);
+    git(&f.remote, &["switch", "main"]);
+
+    let mut args = recover_args(&f.remote);
+    args.publish = true;
+    args.branch = vec!["issue-3".into()];
+    let refusal = repository::recover(&f.root, &args).unwrap_err().to_string();
+    assert_eq!(
+        refusal,
+        "workspace Git push failed (exit status: 1, cause: non-fast-forward); work is retained for recovery"
+    );
+    assert_eq!(git(&repo, &["rev-parse", "issue-3"]), local_tip);
+    assert_eq!(git(&f.remote, &["rev-parse", "issue-3"]), remote_tip);
+}
+
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
 fn recover_discard_requires_a_scope_and_only_touches_named_branches() {
     let _fork = fork_guard();
     let (f, repo, _issue3, issue4) = two_unpublished_branches();
@@ -628,8 +651,8 @@ fn recover_discard_requires_a_scope_and_only_touches_named_branches() {
 }
 
 #[test]
-#[serial_test::serial(private_workspace_fork)]
 #[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
 fn recover_discard_moves_the_checkout_and_removes_a_holding_worktree() {
     let _fork = fork_guard();
     let f = RepoFixture::new();
@@ -690,8 +713,8 @@ fn recover_discard_moves_the_checkout_and_removes_a_holding_worktree() {
 }
 
 #[test]
-#[serial_test::serial(private_workspace_fork)]
 #[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
 fn recover_discard_refuses_a_dirty_main_checkout_holding_the_branch() {
     let _fork = fork_guard();
     let f = RepoFixture::new();
@@ -717,8 +740,8 @@ fn recover_discard_refuses_a_dirty_main_checkout_holding_the_branch() {
 }
 
 #[test]
-#[serial_test::serial(private_workspace_fork)]
 #[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
 fn recover_discard_resolves_the_base_before_mutating_any_holder() {
     let _fork = fork_guard();
     let (f, repo, _issue3, _issue4) = two_unpublished_branches();
@@ -757,8 +780,8 @@ fn recover_discard_resolves_the_base_before_mutating_any_holder() {
 /// recover listing: the shadowed branch keeps its true name and ahead
 /// count, and the residue refs are left exactly where they were (#15027).
 #[test]
-#[serial_test::serial(private_workspace_fork)]
 #[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
 fn recover_lists_residue_shadowed_branches_by_their_true_names() {
     let _fork = fork_guard();
     let (f, repo, issue3, issue4) = two_unpublished_branches();
@@ -780,8 +803,8 @@ fn recover_lists_residue_shadowed_branches_by_their_true_names() {
 /// A branch literally named `heads/topic` is reported (and scoped) as
 /// `heads/topic` under `refs/topic` residue, never shortened further (#15027).
 #[test]
-#[serial_test::serial(private_workspace_fork)]
 #[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
 fn a_literal_heads_prefixed_branch_keeps_its_name_under_residue() {
     let _fork = fork_guard();
     let f = RepoFixture::new();
@@ -812,8 +835,8 @@ fn a_literal_heads_prefixed_branch_keeps_its_name_under_residue() {
 /// A scoped `--publish` must reach the shadowed branch instead of ignoring
 /// it, and never disturb the residue refs (#15027).
 #[test]
-#[serial_test::serial(private_workspace_fork)]
 #[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
 fn recover_publishes_a_residue_shadowed_scoped_branch() {
     let _fork = fork_guard();
     let (f, repo, issue3, _issue4) = two_unpublished_branches();
@@ -833,8 +856,8 @@ fn recover_publishes_a_residue_shadowed_scoped_branch() {
 /// checkout: the holder is found by the branch's true name, moved to the
 /// base, and the branch deleted — while the residue refs survive (#15027).
 #[test]
-#[serial_test::serial(private_workspace_fork)]
 #[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
 fn recover_discards_a_residue_shadowed_branch_held_by_the_main_checkout() {
     let _fork = fork_guard();
     let f = RepoFixture::new();
@@ -860,8 +883,8 @@ fn recover_discards_a_residue_shadowed_branch_held_by_the_main_checkout() {
 /// is removed by its branch's true name, and a dirty one is reported under
 /// that name and still refuses the discard before any mutation (#15027).
 #[test]
-#[serial_test::serial(private_workspace_fork)]
 #[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
 fn recover_discards_a_residue_shadowed_holder_and_reports_dirty_ones_by_true_name() {
     let _fork = fork_guard();
     let f = RepoFixture::new();
@@ -904,8 +927,8 @@ fn recover_discards_a_residue_shadowed_holder_and_reports_dirty_ones_by_true_nam
 /// `prepare` must find — and reap — a finished-PR worktree whose branch is
 /// residue-shadowed, passing the true branch name to the PR lookup (#15027).
 #[test]
-#[serial_test::serial(private_workspace_fork)]
 #[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
 fn prepare_reaps_a_finished_pr_worktree_on_a_residue_shadowed_branch() {
     let _fork = fork_guard();
     let f = RepoFixture::new();
@@ -932,8 +955,8 @@ fn prepare_reaps_a_finished_pr_worktree_on_a_residue_shadowed_branch() {
 /// `holding_worktree` resolves a residue-shadowed holder by the branch's
 /// true name, so a preparation refusing on it names the cure (#15027).
 #[test]
-#[serial_test::serial(private_workspace_fork)]
 #[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
 fn holding_worktree_finds_a_residue_shadowed_holder() {
     let _fork = fork_guard();
     let f = RepoFixture::new();
@@ -949,8 +972,8 @@ fn holding_worktree_finds_a_residue_shadowed_holder() {
 /// `current_branch` reads the true name of a residue-shadowed checkout and
 /// answers `None` exactly when detached (#15027).
 #[test]
-#[serial_test::serial(private_workspace_fork)]
 #[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
 fn current_branch_reads_true_names_under_residue() {
     let _fork = fork_guard();
     let f = RepoFixture::new();
@@ -971,8 +994,8 @@ fn current_branch_reads_true_names_under_residue() {
 }
 
 #[test]
-#[serial_test::serial(private_workspace_fork)]
 #[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
 fn recover_refuses_an_unknown_clone_identity() {
     let _fork = fork_guard();
     let (f, _repo, _issue3, _issue4) = two_unpublished_branches();
@@ -1180,6 +1203,7 @@ fn config() -> Config {
         volume: "private-volume".into(),
         profile: "/external/account".into(),
         gh_config: None,
+        gh_gateway: None,
         session_image: None,
         extra_mounts: Vec::new(),
         mirror_binds: Vec::new(),
@@ -1361,6 +1385,7 @@ fn ambiguous_lease_is_durable_and_stopped_container_recovery_retains_last_owner(
         volume: "volume".into(),
         profile: "/external/profile".into(),
         gh_config: None,
+        gh_gateway: None,
         session_image: None,
         extra_mounts: Vec::new(),
         mirror_binds: Vec::new(),
@@ -1697,7 +1722,8 @@ fn seat_reclaim_exec_drives_the_verb_without_any_preparation() {
         forge_auth::ExecAuth::resolve_with(ws.path(), &config.repository, &|_| None, &|_| {
             Some(SECRET.into())
         });
-    let outcome = docker::seat_reclaim(&config, 86_400, 3_600, &resolved).unwrap();
+    let outcome =
+        docker::seat_reclaim(&config, 86_400, 604_800, 2_592_000, 3_600, &resolved).unwrap();
     assert_eq!(outcome.worktrees_scanned, 1);
     assert_eq!(outcome.preserved, vec!["PR still open".to_string()]);
 
@@ -1706,6 +1732,8 @@ fn seat_reclaim_exec_drives_the_verb_without_any_preparation() {
     assert!(joined.contains("private-workspace seat-reclaim"), "{args:?}");
     assert!(joined.contains("--account account"), "{args:?}");
     assert!(joined.contains("--max-age-secs 86400"), "{args:?}");
+    assert!(joined.contains("--clone-max-age-secs 604800"), "{args:?}");
+    assert!(joined.contains("--clone-remove-after-secs 2592000"), "{args:?}");
     assert!(joined.contains("--grace-secs 3600"), "{args:?}");
     assert!(
         !joined.contains("prepare"),
@@ -1743,7 +1771,7 @@ fn seat_reclaim_outcome_carries_removal_records_and_tolerates_counts_only_images
     let outcome = {
         let response = older.clone();
         let _older = docker::fake::install(Box::new(move |_| Ok(response.clone())));
-        docker::seat_reclaim(&config, 86_400, 3_600, &resolved).unwrap()
+        docker::seat_reclaim(&config, 86_400, 604_800, 2_592_000, 3_600, &resolved).unwrap()
     };
     assert_eq!(outcome.worktrees_removed, 1);
     assert_eq!(outcome.scratch_removed, 1);
@@ -1796,7 +1824,7 @@ fn seat_reclaim_outcome_carries_removal_records_and_tolerates_counts_only_images
     let outcome = {
         let response = current.clone();
         let _newer = docker::fake::install(Box::new(move |_| Ok(response.clone())));
-        docker::seat_reclaim(&config, 86_400, 3_600, &resolved).unwrap()
+        docker::seat_reclaim(&config, 86_400, 604_800, 2_592_000, 3_600, &resolved).unwrap()
     };
     assert_eq!(
         outcome.removed,
@@ -1864,7 +1892,7 @@ fn removal_spans_survive_export_bounding_for_every_item() {
     .to_string();
     let outcome = {
         let _fake = docker::fake::install(Box::new(move |_| Ok(response.clone())));
-        docker::seat_reclaim(&config, 86_400, 3_600, &resolved).unwrap()
+        docker::seat_reclaim(&config, 86_400, 604_800, 2_592_000, 3_600, &resolved).unwrap()
     };
     assert_eq!(outcome.removed.len(), 35);
 
@@ -1958,7 +1986,8 @@ fn prepare_exec_carries_a_resolved_token_on_the_child_never_in_argv() {
             Some(SECRET.into())
         });
     let revision =
-        docker::prepare_with(&config, &config.primary(), &"a".repeat(64), None, &resolved).unwrap();
+        docker::prepare_with(&config, &config.primary(), &"a".repeat(64), None, &resolved, None)
+            .unwrap();
     assert_eq!(revision, "abc");
     let args = argv.borrow().clone();
     assert!(
@@ -1976,7 +2005,8 @@ fn prepare_exec_carries_a_resolved_token_on_the_child_never_in_argv() {
         &|name| (name == "GH_TOKEN").then(|| "from-process".into()),
         &|_| panic!("must not read a token the process already has"),
     );
-    docker::prepare_with(&config, &config.primary(), &"a".repeat(64), None, &ambient).unwrap();
+    docker::prepare_with(&config, &config.primary(), &"a".repeat(64), None, &ambient, None)
+        .unwrap();
     let args = argv.borrow().clone();
     assert!(args
         .windows(2)
@@ -2173,8 +2203,8 @@ fn linked_worktree(f: &RepoFixture, name: &str) -> PathBuf {
 }
 
 #[test]
-#[serial_test::serial(private_workspace_fork)]
 #[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
 fn untracked_tool_caches_do_not_refuse_preparation_but_other_dirt_does() {
     let _fork = fork_guard();
     let f = RepoFixture::new();
@@ -2198,8 +2228,8 @@ fn untracked_tool_caches_do_not_refuse_preparation_but_other_dirt_does() {
 }
 
 #[test]
-#[serial_test::serial(private_workspace_fork)]
 #[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
 fn recover_lists_dirty_worktrees_with_counts_when_nothing_is_unpublished() {
     let _fork = fork_guard();
     let f = RepoFixture::new();
@@ -2235,8 +2265,8 @@ fn recover_lists_dirty_worktrees_with_counts_when_nothing_is_unpublished() {
 }
 
 #[test]
-#[serial_test::serial(private_workspace_fork)]
 #[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
 fn discard_worktree_removes_only_the_named_dirty_worktree_and_keeps_its_branch() {
     let _fork = fork_guard();
     let f = RepoFixture::new();
@@ -2265,8 +2295,8 @@ fn discard_worktree_removes_only_the_named_dirty_worktree_and_keeps_its_branch()
 }
 
 #[test]
-#[serial_test::serial(private_workspace_fork)]
 #[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
 fn discard_worktree_refuses_unpublished_commits_main_checkout_and_unknown_paths() {
     let _fork = fork_guard();
     let f = RepoFixture::new();
@@ -2538,8 +2568,8 @@ fn mixed_branch_and_worktree_discard_changes_nothing() {
 }
 
 #[test]
-#[serial_test::serial(private_workspace_fork)]
 #[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
 fn a_dirty_worktree_in_one_clone_does_not_refuse_the_seats_other_clone() {
     let _fork = fork_guard();
     let f = RepoFixture::new();
@@ -2781,6 +2811,7 @@ fn a_target_without_a_recorded_bind_stays_private() {
         volume: "v".into(),
         profile: PathBuf::from("/nonexistent"),
         gh_config: None,
+        gh_gateway: None,
         session_image: None,
         extra_mounts: Vec::new(),
         mirror_binds: vec![id.slug.clone()],
@@ -2835,6 +2866,7 @@ fn save_writes_pretty_private_json_atomically_and_requires_existing_parent_dir()
         volume: "v".into(),
         profile: PathBuf::from("/nonexistent"),
         gh_config: None,
+        gh_gateway: None,
         session_image: None,
         extra_mounts: Vec::new(),
         mirror_binds: Vec::new(),
@@ -2933,4 +2965,117 @@ fn save_writes_pretty_private_json_atomically_and_requires_existing_parent_dir()
     let bare_res = save(bare, &first);
     let _ = std::fs::remove_file(bare);
     assert!(bare_res.is_err(), "bare filename with empty parent must be rejected");
+}
+
+/// #17271: a private-clone seat mounts the daemon's `.loom/gh-config-gateway`
+/// read-only at `/run/loom/.loom/gh-config-gateway` (keeping the
+/// `.loom/gh-config-gateway` suffix `safe_base` requires) and exports
+/// `LOOM_GH_GATEWAY_DIR`, while legacy `workspace.json` files without
+/// `gh_gateway` keep deserializing and validating as `None`.
+#[test]
+fn private_workspace_gh_gateway_mount_validation_and_backwards_compat() {
+    let legacy = serde_json::json!({
+        "schema_version": 1,
+        "account": "account",
+        "container": "session",
+        "engine": "engine",
+        "repository": "https://forge.example/a/b.git",
+        "base": "main",
+        "volume": "private-volume",
+        "profile": "/external/account",
+        "gh_config": null
+    });
+    let parsed: Config = serde_json::from_value(legacy).unwrap();
+    assert_eq!(parsed.gh_gateway, None);
+
+    let mut cfg = config();
+    let gw_host = PathBuf::from("/daemon/.loom/gh-config-gateway");
+    cfg.gh_gateway = Some(gw_host.clone());
+
+    let mut state = serde_json::json!({
+        "Config": {
+            "Labels": {
+                "loom.workspace-mode": MODE,
+                "loom.account": cfg.account,
+                "loom.repository": cfg.repository,
+                "loom.workspace": REPO
+            },
+            "User": "1000:1000",
+            "Entrypoint": ["/usr/bin/tini"],
+            "Cmd": ["--", "/bin/sleep", "infinity"]
+        },
+        "HostConfig": {
+            "Privileged": false,
+            "ReadonlyRootfs": true,
+            "CapDrop": ["ALL"],
+            "SecurityOpt": ["no-new-privileges"]
+        },
+        "Mounts": [
+            {"Destination": ROOT, "Type": "volume", "Name": cfg.volume, "RW": true},
+            {"Destination": PROFILE, "Type": "bind", "Source": cfg.profile, "RW": true},
+            {"Destination": GH_GATEWAY, "Type": "bind", "Source": gw_host, "RW": false}
+        ]
+    });
+    for name in bundle::PROFILE_CONTROLS {
+        state["Mounts"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "Destination": bundle::control_destination(name),
+                "Type": "bind",
+                "Source": cfg.profile.join(name),
+                "RW": false,
+            }));
+    }
+    docker::validate_settings(&cfg, &state).unwrap();
+
+    // Writable gateway bind is refused.
+    let mut rw = state.clone();
+    rw["Mounts"][2]["RW"] = serde_json::json!(true);
+    assert!(docker::validate_settings(&cfg, &rw).is_err());
+
+    // Wrong host source is refused.
+    let mut wrong_src = state.clone();
+    wrong_src["Mounts"][2]["Source"] = serde_json::json!("/elsewhere/.loom/gh-config-gateway");
+    assert!(docker::validate_settings(&cfg, &wrong_src).is_err());
+
+    // Missing gateway mount when config expects one is refused.
+    let mut missing = state.clone();
+    missing["Mounts"].as_array_mut().unwrap().remove(2);
+    assert!(docker::validate_settings(&cfg, &missing).is_err());
+    // ...while a legacy config with `gh_gateway: None` validates that same container.
+    assert!(docker::validate_settings(&parsed, &missing).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_gh_gateway_selects_trusted_publication_and_refuses_symlinks() {
+    use std::os::unix::fs::PermissionsExt;
+    let td = tempfile::tempdir().unwrap();
+    let ws = td.path().join("ws");
+    let gw = ws.join(".loom").join(crate::forge_gateway::DIR_NAME);
+    std::fs::create_dir_all(&gw).unwrap();
+    std::fs::set_permissions(&gw, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(gw.join("gh-ok"), "/usr/bin/gh").unwrap();
+    std::fs::set_permissions(gw.join("gh-ok"), std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let resolved = lifecycle::resolve_gh_gateway_with(&ws, None, None, None, None).unwrap();
+    assert_eq!(resolved, gw.canonicalize().unwrap());
+
+    // Without gh-ok marker, safe_base fails and nothing is returned.
+    std::fs::remove_file(gw.join("gh-ok")).unwrap();
+    assert!(lifecycle::resolve_gh_gateway_with(&ws, None, None, None, None).is_none());
+
+    // A symlinked `.loom` is never followed even if the target is a valid safe_base.
+    let real = td.path().join("real");
+    let real_gw = real.join(".loom").join(crate::forge_gateway::DIR_NAME);
+    std::fs::create_dir_all(&real_gw).unwrap();
+    std::fs::set_permissions(&real_gw, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(real_gw.join("gh-ok"), "/usr/bin/gh").unwrap();
+    std::fs::set_permissions(real_gw.join("gh-ok"), std::fs::Permissions::from_mode(0o600))
+        .unwrap();
+    let aliased = td.path().join("aliased");
+    std::fs::create_dir_all(&aliased).unwrap();
+    std::os::unix::fs::symlink(real.join(".loom"), aliased.join(".loom")).unwrap();
+    assert!(lifecycle::resolve_gh_gateway_with(&aliased, None, None, None, None).is_none());
 }

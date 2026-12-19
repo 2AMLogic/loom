@@ -36,7 +36,11 @@ fn a_held_workspace_going_idle_starts_no_on_idle_role_and_its_sibling_still_does
     let mut trigger = IdleTrigger::new();
     let now = Instant::now();
 
-    for kind in [HoldKind::DaemonTooOld, HoldKind::InstallIncompatible] {
+    for kind in [
+        HoldKind::DaemonTooOld,
+        HoldKind::InstallIncompatible,
+        HoldKind::LinkRootMissing,
+    ] {
         set_for_test(held_ws.path(), Some(held(kind)));
         for root in [held_ws.path(), free_ws.path()] {
             assert!(plan_idle_runs(&mut trigger, &set, root, &cfg, false, false, now).is_empty());

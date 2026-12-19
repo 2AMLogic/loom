@@ -8,8 +8,9 @@
 //! Until #8349 the section was appended by the CLI collector itself
 //! (`cli/health.rs`, #8366); #8349 moves it behind
 //! [`HealthInputs::limit_calibration`] so `assess` renders it like every
-//! other optional signal, and adds the claude-monitor-independent
-//! #8347/#8348 fallback the collector now feeds it with.
+//! other optional signal, and adds the claude-monitor-independent fallback
+//! (#8347's persisted `weekly_point_samples`) the collector now feeds it
+//! with.
 //!
 //! # Verdict mapping
 //!

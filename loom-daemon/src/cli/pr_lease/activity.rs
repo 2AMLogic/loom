@@ -36,7 +36,7 @@ use crate::forge_check_claim::{
 use crate::gh_invocation::{AccessIntent, GhInvocation};
 use chrono::{DateTime, Utc};
 
-use super::{live_leases, Ctx, Gh, Identity, LiveLease, Role, Row};
+use super::{live_leases, Ctx, Gh, Identity, LiveLease, Role, RoleLeaseRow};
 
 /// `claim`: a Doctor refused because another actor is active on the PR.
 /// Like 4, 5 and 6, the prompt's `[[ $? =~ ^[02]$ ]]` reads it as "stand
@@ -121,7 +121,7 @@ pub(crate) fn recent_foreign_push(
 /// Every live `loom:pr-lease` on the PR held under a role other than `me`'s.
 /// A peer of `me`'s own role is the role-keyed claim's business. Pure.
 pub(crate) fn other_role_leases(
-    rows: &[Row],
+    rows: &[RoleLeaseRow],
     me: &Identity,
     now: DateTime<Utc>,
     ttl: chrono::Duration,
@@ -287,7 +287,7 @@ impl Gh {
 impl Ctx {
     /// `claim`'s activity guard: `Some(exit)` when this Doctor must stand
     /// down because another actor is active on the PR.
-    pub(crate) fn activity_refusal(&self, rows: &[Row]) -> Option<i32> {
+    pub(crate) fn activity_refusal(&self, rows: &[RoleLeaseRow]) -> Option<i32> {
         if self.me.role != Role::Doctor {
             return None;
         }
@@ -300,7 +300,7 @@ impl Ctx {
         Some(EXIT_ACTIVE)
     }
 
-    fn find_activity(&self, rows: &[Row]) -> Option<Activity> {
+    fn find_activity(&self, rows: &[RoleLeaseRow]) -> Option<Activity> {
         let now = (self.now)();
         if let Some(l) = other_role_leases(rows, &self.me, now, self.ttl)
             .into_iter()

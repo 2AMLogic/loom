@@ -5,9 +5,10 @@ use chrono::Utc;
 use super::*;
 use crate::telemetry::trace::TraceContext;
 
-const ALL: [UsageMissing; 7] = [
+const ALL: [UsageMissing; 8] = [
     UsageMissing::NoStepLog,
     UsageMissing::NoSessionId,
+    UsageMissing::NoModelSession,
     UsageMissing::StoreUnreadable,
     UsageMissing::SessionNotFound,
     UsageMissing::NoUsageTokens,
@@ -21,6 +22,26 @@ fn every_reason_has_its_own_wire_token() {
     assert_eq!(tokens.len(), ALL.len(), "a reason shares a token: {tokens:?}");
     assert!(tokens.contains("no_session_id") && tokens.contains("session_not_found"));
     assert!(tokens.contains("no_usage_tokens") && tokens.contains("no_step_log"));
+}
+
+/// #16148: "no model session started" is its own, countable reason, beside
+/// the `no_session_id` it was folded into; the seven earlier tokens keep
+/// their spelling, so a dashboard's `GROUP BY` survives the addition.
+#[test]
+fn no_model_session_is_its_own_token_and_the_earlier_ones_are_unchanged() {
+    assert_eq!(UsageMissing::NoModelSession.as_str(), "no_model_session");
+    assert_eq!(UsageMissing::NoSessionId.as_str(), "no_session_id");
+    for (reason, token) in [
+        (UsageMissing::NoStepLog, "no_step_log"),
+        (UsageMissing::NoSessionId, "no_session_id"),
+        (UsageMissing::StoreUnreadable, "store_unreadable"),
+        (UsageMissing::SessionNotFound, "session_not_found"),
+        (UsageMissing::NoUsageTokens, "no_usage_tokens"),
+        (UsageMissing::NoAttributableUsage, "no_attributable_usage"),
+        (UsageMissing::NoWindow, "no_sweep_window"),
+    ] {
+        assert_eq!(reason.as_str(), token);
+    }
 }
 
 #[test]

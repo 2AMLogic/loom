@@ -10,20 +10,23 @@
 //! the `rolePreference` fallback never fired (30 h outage, 2026-10-12).
 //!
 //! Same shape as `sandbox_noop`: read only **this tick's own** region of the
-//! role log (everything after `tick_anchor`) and match the runtime's exec
-//! framing, never agent prose. A tick counts only when it shows at least one
-//! exec result, **none** succeeded, and **every** `exited N` result's first
-//! output lines carry the hook's denial framing. One denied command beside
-//! commands that ran is the policy working as designed and does not count.
+//! role log (from its `tick_anchor` header to the next tick's) and match the
+//! runtime's exec framing, never agent prose. A tick counts only when it
+//! shows at least one exec result, **none** succeeded, and **every**
+//! `exited N` result's first output lines carry the hook's denial framing.
+//! One denied command beside commands that ran is the policy working as
+//! designed and does not count.
 //!
 //! The failure class [`CLASS`] is deterministic
 //! ([`super::failure_class::is_deterministic`]): it feeds the per-workspace
 //! launch-failure hold, which skips the tap for the next ticks. It has no host
 //! wide hold of its own, so it is not double-armed.
 
-use super::super::failure_sentinel::tick_region;
+use super::super::model_resolution::role_log_section;
+#[cfg(test)]
 use super::super::read_role_log;
 use crate::codex_sandbox_noop::is_exec_result;
+#[cfg(test)]
 use std::path::Path;
 
 /// Leading text of the failure detail, greppable in the daemon log.
@@ -83,17 +86,23 @@ pub(super) fn verdict_in(region: &str) -> Option<String> {
     ))
 }
 
-/// Filesystem wrapper for a just-exited-0 tick. An unreadable log is no
-/// opinion (`None`), never a failure.
+/// Pure wrapper for a just-exited-0 tick over its already-read log slice.
+pub(super) fn detect_in(contents: &str, tick_anchor: &str) -> Option<String> {
+    if tick_anchor.is_empty() {
+        return None;
+    }
+    verdict_in(role_log_section(contents, tick_anchor)?)
+}
+
+/// Filesystem wrapper for a just-exited-0 tick (used by unit tests). An
+/// unreadable log is no opinion (`None`), never a failure.
+#[cfg(test)]
 pub(super) fn detect(log_path: &Path, tick_anchor: &str) -> Option<String> {
     if tick_anchor.is_empty() {
         return None;
     }
     let full_log = read_role_log(log_path);
-    if !full_log.contains(tick_anchor) {
-        return None;
-    }
-    verdict_in(tick_region(&full_log, tick_anchor))
+    detect_in(&full_log, tick_anchor)
 }
 
 #[cfg(test)]

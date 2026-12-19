@@ -3,19 +3,37 @@
 //! setsid/double-fork descendants owned until they have all been reaped.
 
 mod claude;
+pub(crate) use claude::{verified_container as verified_claude_container, EXPECTED_CONTAINER_ENV};
 mod host;
 #[cfg(test)]
 pub(crate) use host::exec_command;
 pub use host::run as run_host;
+pub(crate) use host::{run_with_admission, CodexAdmission};
+pub(crate) mod journal_relay;
+mod opencode;
 mod owner;
 pub mod posture;
 pub mod refusal;
 mod seat_timing;
 #[cfg(target_os = "linux")]
 mod worker;
+mod worker_env;
 
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// The host reports transport admission before delivering the worker's lease
+/// heartbeat. The worker separately reports that it spawned Codex.
+pub(crate) const CODEX_TRANSPORT_ADMITTED: &str = "# LOOM_SESSION_CODEX_TRANSPORT admitted";
+pub(crate) const CODEX_TRANSPORT_REFUSED: &str = "# LOOM_SESSION_CODEX_TRANSPORT refused";
+// The dispatcher gives only the host this attempt's nonce. The container
+// receives the protocol opt-in, never the value used to attest its answer.
+pub(crate) const WORKER_REFUSAL_NONCE: &str = "LOOM_CODEX_WORKER_REFUSAL_NONCE";
+const WORKER_STARTUP_ACK: &str = "LOOM_SESSION_WORKER_STARTUP_ACK";
+pub(crate) fn worker_refusal_report(nonce: uuid::Uuid) -> String {
+    format!("# LOOM_SESSION_CODEX_WORKER_REFUSED {nonce}")
+}
+pub(crate) const CODEX_STARTED_MARKER: &str = "# LOOM_SESSION_CODEX_STARTED";
 
 pub const PROTOCOL: &str = "loom-session-exec-v1";
 pub const LEASE_MS: u64 = 2000;
@@ -42,6 +60,14 @@ pub enum SessionExecCommand {
     Host(HostArgs),
     /// Run the Claude adapter in the host-selected account's persistent seat.
     ClaudeSeat(claude::Args),
+    /// Run the native dispatcher (`spawn-worker.sh`) in the named OpenCode
+    /// seat's persistent container (issue #14370).
+    ///
+    /// Named `opencode-seat` explicitly: clap's kebab-casing of the variant
+    /// would spell it `open-code-seat`, and `worker_spawn::opencode_seat`
+    /// execs this verb by name.
+    #[command(name = "opencode-seat")]
+    OpenCodeSeat(opencode::Args),
     /// Linux container endpoint. Stdin is the lease, never worker input.
     Worker(WorkerArgs),
     /// May Codex run with its own sandbox off in this container? Checks the
@@ -88,6 +114,7 @@ impl SessionExecCommand {
                 Ok(0)
             }
             Self::ClaudeSeat(args) => claude::run(args),
+            Self::OpenCodeSeat(args) => opencode::run(args),
             Self::Host(args) => crate::tokens_pool::private_workspace::transport::run(args),
             Self::Posture(args) => Ok(posture::run(&args)),
             #[cfg(target_os = "linux")]
@@ -131,6 +158,10 @@ fn now_ms() -> u64 {
 
 fn ack(id: &str) -> Vec<u8> {
     format!("\x1eloom-session-clean:{id}\x1f").into_bytes()
+}
+
+fn unlaunched_ack(id: &str) -> Vec<u8> {
+    format!("\x1eloom-session-unrun:{id}\x1f").into_bytes()
 }
 
 #[cfg(test)]

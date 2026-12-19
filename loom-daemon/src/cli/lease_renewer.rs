@@ -588,7 +588,7 @@ pub(crate) fn repo_identity(env_repo: Option<&str>, cwd: &Path) -> String {
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         (out.status.success() && !s.is_empty()).then_some(s)
     };
-    if let Some(url) = git(&["remote", "get-url", "origin"]) {
+    if let Some(url) = crate::git_utils::origin_url(cwd) {
         let slug = crate::release_resolve::host::slug_from_remote_url(&url);
         return slug.unwrap_or(url).to_ascii_lowercase();
     }

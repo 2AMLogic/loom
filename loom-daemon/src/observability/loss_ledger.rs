@@ -152,15 +152,11 @@ impl LossLedger {
     }
 }
 
-/// Atomically rewrite `path` to contain exactly `counts` as one JSON object —
-/// temp-file-then-rename, mirroring [`super::queue::persist_to`].
+/// Atomically rewrite `path` to contain exactly `counts` as one JSON object
+/// through [`crate::fs_util::write_atomic`].
 fn persist(path: &std::path::Path, counts: &BTreeMap<String, u64>) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_extension(format!("loss.json.tmp-{}", std::process::id()));
-    std::fs::write(&temporary, serde_json::to_string(counts).unwrap_or_default())?;
-    std::fs::rename(temporary, path)
+    let body = serde_json::to_string(counts).unwrap_or_default();
+    crate::fs_util::write_atomic(path, body.as_bytes(), crate::fs_util::AtomicOpts::default())
 }
 
 #[cfg(test)]

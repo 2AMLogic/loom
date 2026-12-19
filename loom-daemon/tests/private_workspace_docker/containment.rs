@@ -166,21 +166,69 @@ fn every_unverified_private_shape_is_refused_for_a_mutable_role() {
     // Identical manifests and adapters; the ONLY difference is that no Codex
     // account here owns a private clone. Ordinary host admission must be
     // completely unchanged: the same capability refusal, no containment claim.
+    // The pin goes with the accounts: a `LOOM_CODEX_PROFILE` naming an account
+    // this root does not provision is a stale pin, refused for itself and
+    // never walked (#15356), not a bare host.
     {
         let empty = tempfile::tempdir().unwrap();
-        let _no_profiles =
-            Environment::set(&[("LOOM_CODEX_PROFILE_ROOT", Some(empty.path().into()))]);
+        let _no_profiles = Environment::set(&[
+            ("LOOM_CODEX_PROFILE_ROOT", Some(empty.path().into())),
+            ("LOOM_CODEX_PROFILE", None),
+        ]);
         let refused =
             resolve_for_dispatch_with(&root, "builder", Some("codex"), &mut preparer(&root, None))
                 .unwrap_err();
         assert_eq!(refused.unmet_capabilities, vec!["worktreeIsolation"]);
-        assert!(refused.reason.contains("bare-host"), "{}", refused.reason);
+        // A contained draw walks an all-host pool and names the repository no
+        // private clone registers (#14110) rather than a generic answer.
+        assert!(
+            refused
+                .reason
+                .contains("no private-clone account registers"),
+            "{}",
+            refused.reason
+        );
         // And with no preparer at all — every probe and lock-held path — the
         // refusal is byte-for-byte the pre-#8787 one.
         let static_refusal =
             loom_daemon::runtime_admission::resolve_and_admit(&root, "builder", Some("codex"))
                 .unwrap_err();
         assert_eq!(static_refusal.reason, "unmet capabilities: worktreeIsolation");
+    }
+
+    // A direct worker entry lacks the control identity normally bound by the host.
+    // Judge checks its guard after static admission. Builder retries with containment.
+    let refusal = Some("# LOOM_SESSION_REFUSAL v=1 category=HOOKS_UNTRUSTED");
+    for (role, code, diagnostic, marker) in [
+        ("judge", 78, "requires Loom's guard hook", refusal),
+        ("builder", 78, "verified private-clone containment could not satisfy", refusal),
+        ("no-such-role", 1, "unknown role", None),
+    ] {
+        let output = Command::new("docker")
+            .args([
+                "exec",
+                "--env",
+                "LOOM_PRIVATE_WORKSPACE=1",
+                "--env",
+                "LOOM_PRIVATE_CONTROL=",
+                "--env",
+                &format!("LOOM_ROLE={role}"),
+                &format!("loom-codex-session-{name}"),
+                "loom-daemon",
+                "private-workspace",
+                "execute",
+                "--",
+                "true",
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(code), "{role}: {stderr}");
+        assert!(stderr.contains(diagnostic), "{role}: {stderr}");
+        let markers = stderr
+            .lines()
+            .filter(|line| line.starts_with("# LOOM_SESSION_REFUSAL"));
+        assert!(markers.eq(marker), "{role}: {stderr}");
     }
 
     // ---- 2. a managed session with NO established hook trust --------------

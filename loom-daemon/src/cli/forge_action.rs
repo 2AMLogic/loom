@@ -132,8 +132,13 @@ fn handle_create_issue(a: CreateIssueCli) -> Result<()> {
         labels: a.labels.clone(),
     };
     match create(&RealGh, &req, &since) {
-        Ok(c) if a.json => println!("{}", serde_json::json!({"number": c.number, "url": c.url})),
-        Ok(c) => println!("{}", c.url),
+        Ok(c) => {
+            if a.json {
+                println!("{}", serde_json::json!({"number": c.number, "url": c.url}));
+            } else {
+                println!("{}", c.url);
+            }
+        }
         Err(e) => fail(&e, a.json),
     }
     Ok(())
@@ -247,6 +252,27 @@ pub(crate) enum ForgeAction {
         max_points: u32,
     },
 
+    /// `forge pr-stack <PR> [--repo OWNER/REPO]` / `forge pr-stack --roots`
+    /// (#15970) — the read-only resolver for a stack of open PRs (each
+    /// member targeting the previous one's branch). Given ANY member, names
+    /// the root, the members and tips behind it, the lines the heaviest tip
+    /// is off the default branch, and the root's state (`draft`, `unlabelled`,
+    /// `conflicting`, and which lane owns it); `--roots` lists every stack
+    /// whose root cannot progress, one line per stack.
+    ///
+    /// Prints one `LOOM-PR-STACK state=stacked …` line per stack, or
+    /// `LOOM-PR-STACK state=no-stack pr=<N>` for a flat PR, and exits `0` for
+    /// both. Exits `5` with nothing on stdout when it could not answer (a
+    /// forge read failed, the PR is not open, a cycle, a stack over 50
+    /// members) — never a `no-stack` — and `3` on Gitea. A caller keys on
+    /// the stdout line and must not merge on a non-zero exit. See
+    /// `crate::forge_pr_stack`.
+    #[command(name = "pr-stack")]
+    PrStack(crate::forge_pr_stack::Args),
+
+    /// Decide the DCO handoff from required GitHub checks, or continue on Gitea.
+    DcoGate(super::dco_gate::Args),
+
     /// `forge journal-ci-refusal <PR> --class ci_red|ci_incomplete [--head SHA]`
     /// (#13274) — journal a Judge approval refused by the exact-head CI gate
     /// so the step's `pass.verdict` carries it. Best-effort: always exits 0,
@@ -294,9 +320,16 @@ pub(crate) enum ForgeAction {
         #[arg(long)]
         required_only: bool,
 
-        /// No early RED (#12011): a failing check is RED only once nothing
-        /// is still pending; until then the wait stays pending (→ TIMEOUT).
-        /// For a changes-requested verdict that must name the failing test.
+        /// Require at least one configured CI context (excluding queue authorization).
+        #[arg(long, requires = "required_only")]
+        require_configured: bool,
+
+        /// No early RED (#12011): a failing check waits only while its job
+        /// log cannot be read — a non-Actions failure waits until nothing is
+        /// still pending; an Actions failure is RED at once, its completed
+        /// job's log being readable mid-run (#15946). Until then the wait
+        /// stays pending (→ TIMEOUT). For a changes-requested verdict that
+        /// must name the failing test.
         #[arg(long)]
         settle_red: bool,
 
@@ -346,13 +379,13 @@ pub(crate) enum ForgeAction {
     /// lease (`LOOM_LEASE_TTL_MINUTES`), remote `feature/issue-N` branch.
     ///
     /// Exits `0` BLOCKED with the reason token on stdout (`OPEN_PR #X` /
-    /// `TARGET_IS_PR #N` / `CLOSED` / `FROZEN` / `OPERATOR` / `BUILDING` /
-    /// `LEASE_ALREADY_HELD <host> <sweep-id>` /
+    /// `MERGED_PR #X` / `TARGET_IS_PR #N` / `CLOSED` / `FROZEN` / `OPERATOR` / `TRACKER` / `TRIAGE` /
+    /// `BUILDING` / `LEASE_ALREADY_HELD <host> <sweep-id>` /
     /// `BRANCH_EXISTS feature/issue-N`), `1` verified safe to claim, `5`
-    /// fail closed (a leg could not answer — NOT an all-clear), `3` Gitea
-    /// decline. `--force-claim` overrides the label/lease/branch legs only —
-    /// it never overrides `OPEN_PR`, `TARGET_IS_PR`, `CLOSED`, `FROZEN` or
-    /// `OPERATOR`.
+    /// when the probe cannot establish a verdict. GitHub and Gitea use the
+    /// same verdicts. `--force-claim` overrides the label/lease/branch legs only —
+    /// it never overrides `OPEN_PR`, `MERGED_PR`, `TARGET_IS_PR`, `CLOSED`, `FROZEN`,
+    /// `OPERATOR` or `TRACKER`.
     #[command(name = "check-claim")]
     CheckClaim {
         /// Issue number you are about to claim.
@@ -365,6 +398,15 @@ pub(crate) enum ForgeAction {
         /// closed.
         #[arg(long)]
         force_claim: bool,
+
+        /// The caller is an ATTENDED Builder that has just written its own
+        /// claim label (#14376): the claim label and this host's own lease
+        /// are not blockers, but another host's fresh lease, an open linked
+        /// PR and every never-overridable leg still are. Narrower than
+        /// `--force-claim` (which skips the lease leg entirely). Pair it with
+        /// `lease ensure --require-ownership`: a label alone carries no owner.
+        #[arg(long)]
+        attended_claim: bool,
     },
 
     /// `forge check-branch <issue>` — the #9447 branch-collision hard-stop
@@ -383,10 +425,11 @@ pub(crate) enum ForgeAction {
     ///
     /// `--branch NAME` probes NAME instead of `feature/issue-N` (#10027).
     /// `--closed-pr-head` adds one forge read on an existing branch and exits
-    /// `6` (closed PR number on stdout) when its tip is the head of a PR
-    /// closed without merging, no open PR heads it, and the issue has no open
-    /// linked PR — a preserved closed head, not a competing PR. Without it,
-    /// zero forge-API calls.
+    /// `6` (the PR's number on stdout) when its tip is a dead PR's preserved
+    /// head — a PR closed without merging (#10027), or a PR merged whose head
+    /// is an ancestor of the default branch (#16198) — no open PR heads it,
+    /// and the issue has no open linked PR. Not a competing PR. Without the
+    /// flag, zero forge-API calls.
     #[command(name = "check-branch")]
     CheckBranch {
         /// Issue number whose `feature/issue-N` branch you are about to push.
@@ -396,7 +439,8 @@ pub(crate) enum ForgeAction {
         #[arg(long, value_name = "BRANCH")]
         branch: Option<String>,
         /// Exit 6 instead of 0 when the existing branch is a closed-unmerged
-        /// PR's preserved head and the issue has no open linked PR.
+        /// PR's preserved head, or a merged PR's head that is on the default
+        /// branch (#16198), and the issue has no open linked PR.
         #[arg(long)]
         closed_pr_head: bool,
     },
@@ -583,10 +627,10 @@ pub(crate) enum ForgeAction {
     /// is `<file>`'s diff in PR `<pr>` nothing but a version-string change?
     /// Champion's `critical-files` criterion's version-only carve-out (#6147).
     ///
-    /// Exits 0 (`VERSION_ONLY=1`) ONLY when `<file>` is exactly one of the six
+    /// Exits 0 (`VERSION_ONLY=1`) ONLY when `<file>` is exactly one of the five
     /// version-bearing files (`package.json`, `mcp-loom/package.json`,
     /// `mcp-loom/package-lock.json`, `loom-daemon/Cargo.toml`,
-    /// `loom-api/Cargo.toml`, `Cargo.lock`), the paginated
+    /// `Cargo.lock`), the paginated
     /// `pulls/<pr>/files` read succeeded, the file carries a non-empty
     /// `patch`, and every changed line is the version line. Every other
     /// outcome — a forge error, unparseable JSON, the file absent, no
@@ -644,6 +688,57 @@ pub(crate) enum ForgeAction {
         /// Pull request number.
         #[arg(value_name = "PR")]
         pr_number: u32,
+
+        /// `OWNER/REPO` (default: resolved by `gh` from the current repo).
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
+    },
+
+    /// `forge grant-widening <pr> [--head SHA] [--repo OWNER/REPO]` (#16712) — does PR `<pr>`
+    /// widen a credential's, App's or token's grant? Compares the effective grants at the merge
+    /// base and the head: workflow and job `permissions` (inherited defaults and `write-all`
+    /// included), secrets, environments and privileged triggers; App permission and token-scope
+    /// configuration; and, in other code, added grant lines and removed restrictions. Backs
+    /// Champion's protected-merge path (`champion-protected-merge.md`).
+    ///
+    /// Exits 0 (`GRANT_WIDENING=0`) when nothing widens, 1 (`GRANT_WIDENING=1` plus one
+    /// `GRANT_WIDENING_REASON=` line per finding) on a widening, and 3 (`GRANT_WIDENING=unknown`)
+    /// when the evidence could not be read. Callers treat anything but 0 as "keep the hold".
+    #[command(name = "grant-widening")]
+    GrantWidening {
+        /// Pull request number.
+        #[arg(value_name = "PR")]
+        pr_number: u32,
+
+        /// The head SHA the caller judged; a moved head is unreadable (exit 3).
+        #[arg(long, value_name = "SHA")]
+        head: Option<String>,
+
+        /// `OWNER/REPO` (default: resolved by `gh` from the current repo).
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
+    },
+
+    /// `forge revert-safety <pr> [--head SHA] [--repo OWNER/REPO] [FILE...]` (#16712) — is every
+    /// changed file (or every named one) additive or cleanly revertible? Migrations must be
+    /// additive SQL, the label schema may only add, and workflow execution must stay unchanged;
+    /// any other file is revertible. Backs Champion's protected-merge path.
+    ///
+    /// Exits 0 (`REVERT_SAFETY=1`), 1 (`REVERT_SAFETY=0` plus one `REVERT_SAFETY_UNPROVEN=` line
+    /// per file it cannot clear) or 3 (`REVERT_SAFETY=unknown`, the evidence was unreadable).
+    #[command(name = "revert-safety")]
+    RevertSafety {
+        /// Pull request number.
+        #[arg(value_name = "PR")]
+        pr_number: u32,
+
+        /// Restrict the decision to these changed files (default: every changed file).
+        #[arg(value_name = "FILE")]
+        files: Vec<String>,
+
+        /// The head SHA the caller judged; a moved head is unreadable (exit 3).
+        #[arg(long, value_name = "SHA")]
+        head: Option<String>,
 
         /// `OWNER/REPO` (default: resolved by `gh` from the current repo).
         #[arg(long, value_name = "OWNER/REPO")]
@@ -946,8 +1041,12 @@ pub(crate) enum ForgeAction {
         /// approval is refused.
         #[arg(long)]
         review_started: Option<String>,
-        /// `N=HASH` (repeatable): issue N's body as the Judge reviewed it,
-        /// sha256 of the body without trailing newlines (#12614).
+        /// `N=HASH` or `OWNER/REPO#N=HASH` (repeatable): issue N's body as the
+        /// Judge reviewed it, sha256 of the body without trailing newlines
+        /// (#12614). A bare N is in the PR's own repository; the qualified
+        /// form names an issue another repository tracks the work in, which
+        /// a `Part of OWNER/REPO#N` link in the PR body may also name
+        /// (#16539).
         #[arg(long = "issue-body-sha")]
         issue_body_sha: Vec<String>,
         /// Comment id (repeatable) the Judge re-read and confirmed is
@@ -955,9 +1054,12 @@ pub(crate) enum ForgeAction {
         /// Never excuses a body edit, a body-hash mismatch or another comment.
         #[arg(long = "acknowledged-comment")]
         acknowledged_comment: Vec<u64>,
+        /// Recheck the recorded approval's original review inputs.
+        #[arg(long)]
+        repair: bool,
     },
 
-    /// `forge verdict-labels <pr> --repo R --verdict V` (#10581) — apply the
+    /// `forge verdict-labels <pr> --repo R --verdict V --sha S` (#10581) — apply the
     /// verdict's label transition (add first, then remove, then re-read and
     /// verify): approve leaves `loom:pr` and none of `loom:changes-requested`,
     /// `loom:ci-failure`, `loom:reviewing`, `loom:review-requested`;
@@ -973,10 +1075,20 @@ pub(crate) enum ForgeAction {
         /// `approved` or `changes-requested`.
         #[arg(long)]
         verdict: String,
-        /// The head the verdict was written against; journaled with the
-        /// verdict for telemetry (#12362), never read back from the forge.
+        /// Check the reviewed head before each label write, including retries.
+        /// Also record it with the verdict in the pick journal (#12362).
+        #[arg(long, visible_alias = "expected-head-sha")]
+        sha: String,
+        /// Repair only while the verdict is current and no later review or repair has started.
+        /// A saved approval also requires a clear review-feedback gate.
         #[arg(long)]
-        sha: Option<String>,
+        repair: bool,
+        /// Fence each write to the saved approval that passed the repair gates.
+        #[arg(long, conflicts_with = "repair")]
+        posted_comment_id: Option<u64>,
+        /// Restore the review queue, then withdraw an approval whose arbitration failed.
+        #[arg(long, conflicts_with_all = ["repair", "posted_comment_id"])]
+        withdraw_approval: bool,
     },
 
     /// `forge doctor-handback <pr> --expected-head-sha S [--repo R]` (#9388) —
@@ -1007,15 +1119,31 @@ pub(crate) enum ForgeAction {
         /// fails with a named reason — inside it (#14165).
         #[arg(long)]
         deadline_secs: Option<u64>,
+        /// Grant comment ID supplied to this Doctor dispatch.
+        #[arg(
+            long,
+            env = "LOOM_DOCTOR_CYCLE_GRANT_ID",
+            conflicts_with = "recover_held"
+        )]
+        cycle_grant_id: Option<u64>,
+        /// Recover a recorded held Doctor handback without claiming a new one.
+        #[arg(long)]
+        recover_held: bool,
+        /// The process the Doctor's `lease pr claim --watch-pid` named, so the
+        /// held-repair route resolves the same lease identity as the claim.
+        #[arg(long)]
+        watch_pid: Option<u32>,
     },
 
     /// `forge verdict-reconcile <pr> --repo R --verdict V --sha S
-    /// --seen-opposite N` (#10581) — read-only post-write arbitration. The host
+    /// --seen-opposite N` (#10581) — post-write arbitration. The host
     /// lock cannot order two hosts, so after posting and labelling each caller
     /// re-reads: if more opposite-verdict same-head markers exist than its gate
     /// saw (`seen-opposite=N` on the gate line), a rival landed concurrently.
     /// Changes-requested wins. Prints `LOOM-VERDICT-RECONCILE
-    /// STABLE|PREVAILS|SUPERSEDED|DUPLICATE|UNREAD`; exits 0, 0, 11 (an approval
+    /// STABLE|PREVAILS|SUPERSEDED|DUPLICATE|UNREAD`; a `STABLE` / `PREVAILS`
+    /// whose own comment a re-read listed only on read N carries ` listed-after=N`
+    /// (#16004). Exits 0, 0, 11 (an approval
     /// that lost: post a superseding marker, flip the labels), 12 (an identical
     /// concurrent verdict with a lower comment id exists: this caller's own
     /// comment was withdrawn, apply no labels) or 1.
@@ -1043,6 +1171,46 @@ pub(crate) enum ForgeAction {
         /// lowest comment id stands, the other withdraws (exit 12).
         #[arg(long, default_value = "")]
         nonce: String,
+        /// Publish a pending approval's runtime after successful label verification and arbitration.
+        #[arg(long)]
+        confirm_approval: bool,
+    },
+
+    /// `forge verdict-proof <pr> --repo R [--sha S] [--protected-second-review [--for-runtime RT]]` (#16709) — read-only:
+    /// do trusted approvals from at least two different runtimes stand at the
+    /// PR's live head? Each verdict comment `post-verdict.sh` posts records
+    /// `<!-- loom:verdict-runtime runtime=R session=S -->`; approvals posted
+    /// after the newest same-head changes-requested count, one per session,
+    /// and a comment with no (or an `unknown`) runtime counts for nothing.
+    /// Prints `LOOM-VERDICT-PROOF COMPLETE|INCOMPLETE|UNREAD …`; exits 0, 10
+    /// (keep waiting for review: the line names what is missing) or 1.
+    ///
+    /// With `--protected-second-review`, exits 10 ONLY when the PR is currently
+    /// eligible for a protected-merge Judge review by `--for-runtime` (else
+    /// `LOOM_RUNTIME`). Checks live linked-issue labels and mirrors dispatch's
+    /// `ProtectedHold::Waiting`, `!doctor_stopped` and `second_review_wanted` gate; exits 0 (`NOOP`)
+    /// otherwise and 1 on a failed read.
+    ///
+    /// `--sha` is the head the caller means; a PR that has moved off it is
+    /// INCOMPLETE (stale-head). Also spelled `distinct-runtime-approvals
+    /// <pr> --head S`, the seam Champion's protected-merge path calls (#16712).
+    #[command(name = "verdict-proof", visible_alias = "distinct-runtime-approvals")]
+    VerdictProof {
+        /// The PR number.
+        pr: u64,
+        /// `owner/name` (default: this checkout's vetted origin).
+        #[arg(long)]
+        repo: Option<String>,
+        /// The head the caller expects the approvals to be for.
+        #[arg(long, visible_alias = "head")]
+        sha: Option<String>,
+        /// Gate targeted Judge admission (#16709): exit 10 only when an uncapped
+        /// waiting protected hold at the live head needs this runtime's review.
+        #[arg(long)]
+        protected_second_review: bool,
+        /// Runtime token for `--protected-second-review` (default: `$LOOM_RUNTIME`).
+        #[arg(long, value_name = "RUNTIME")]
+        for_runtime: Option<String>,
     },
 
     /// `forge verdict-lock acquire|release <pr> --repo R` (#10581) — the
@@ -1142,6 +1310,8 @@ pub(crate) enum ForgeAction {
     /// prints `{"error","message","may_exist"}` on stdout.
     #[command(name = "create-issue")]
     CreateIssue(CreateIssueCli),
+    /// Journal a confirmed Builder PR create on the enclosing role attempt.
+    JournalPrOpened { number: u64 },
 
     /// `forge parent body|link` (#10012 §4) — the logic behind
     /// `create-issue.sh --parent N`: the `loom:parent` marker, the parent's
@@ -1212,8 +1382,14 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             force,
         } => return super::forge_identity_cmd::token(&repo, &access, force),
         ForgeAction::MergeQueue { action } => crate::forge_merge_queue::handle(&action.0),
+        ForgeAction::JournalPrOpened { number } => {
+            use crate::telemetry::trace::journal::forge_output::{record_ambient, ForgeOutput};
+            record_ambient(&ForgeOutput::PrOpened(number));
+            return Ok(());
+        }
         ForgeAction::CreateIssue(a) => return handle_create_issue(a),
         ForgeAction::Parent { action } => return super::forge_parent_cmd::handle(action),
+        ForgeAction::PrStack(args) => return crate::forge_pr_stack::cli_entrypoint(&args),
         ForgeAction::IsFleet { login } => return super::forge_identity_cmd::is_fleet(&login),
         ForgeAction::Identities { json } => return super::forge_identity_cmd::identities(json),
         ForgeAction::Calls(args) => return super::forge_calls_cmd::handle(args),
@@ -1293,6 +1469,7 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             review_started,
             issue_body_sha,
             acknowledged_comment,
+            repair,
         } => {
             return super::forge_verdict_cmd::verdict_gate(
                 pr,
@@ -1304,10 +1481,26 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
                 review_started.as_deref(),
                 &issue_body_sha,
                 &acknowledged_comment,
+                repair,
             );
         }
         ForgeAction::VerdictLock { action, pr, repo } => {
             return super::forge_verdict_cmd::verdict_lock(&action, pr, &repo);
+        }
+        ForgeAction::VerdictProof {
+            pr,
+            repo,
+            sha,
+            protected_second_review,
+            for_runtime,
+        } => {
+            return super::forge_verdict_cmd::verdict_proof(
+                pr,
+                repo.as_deref(),
+                sha.as_deref(),
+                protected_second_review,
+                for_runtime.as_deref(),
+            );
         }
         ForgeAction::VerdictReconcile {
             pr,
@@ -1317,6 +1510,7 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             seen_opposite,
             seen_same_max_id,
             nonce,
+            confirm_approval,
         } => {
             return super::forge_verdict_cmd::verdict_reconcile(
                 pr,
@@ -1326,6 +1520,7 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
                 seen_opposite,
                 seen_same_max_id,
                 &nonce,
+                confirm_approval,
             );
         }
         ForgeAction::VerdictLabels {
@@ -1333,8 +1528,19 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             repo,
             verdict,
             sha,
+            repair,
+            posted_comment_id,
+            withdraw_approval,
         } => {
-            return super::forge_verdict_cmd::verdict_labels(pr, &repo, &verdict, sha.as_deref());
+            return super::forge_verdict_cmd::verdict_labels(
+                pr,
+                &repo,
+                &verdict,
+                &sha,
+                repair,
+                posted_comment_id,
+                withdraw_approval,
+            );
         }
         ForgeAction::ClaimLiveness {
             number,
@@ -1354,12 +1560,18 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             expected_head_sha,
             repo,
             deadline_secs,
+            recover_held,
+            cycle_grant_id,
+            watch_pid,
         } => {
             return super::forge_verdict_cmd::doctor_handback(
                 pr,
                 repo.as_deref(),
                 &expected_head_sha,
                 deadline_secs,
+                recover_held,
+                watch_pid,
+                cycle_grant_id,
             );
         }
         ForgeAction::VerdictStaleNotice {
@@ -1400,12 +1612,14 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             }
             return Ok(());
         }
+        ForgeAction::DcoGate(args) => return args.run(),
         ForgeAction::WaitChecks {
             selector,
             repo,
             base,
             timeout,
             required_only,
+            require_configured,
             settle_red,
             min_interval,
             max_interval,
@@ -1415,6 +1629,7 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             base,
             timeout,
             required_only,
+            require_configured,
             settle_red,
             min_interval,
             max_interval,
@@ -1440,9 +1655,15 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
             max_open,
             max_points,
         },
-        ForgeAction::CheckClaim { issue, force_claim } => {
-            ForgeCmd::CheckClaim { issue, force_claim }
-        }
+        ForgeAction::CheckClaim {
+            issue,
+            force_claim,
+            attended_claim,
+        } => ForgeCmd::CheckClaim {
+            issue,
+            force_claim,
+            attended_claim,
+        },
         ForgeAction::CheckBranch {
             issue,
             branch,
@@ -1506,6 +1727,26 @@ pub(crate) fn handle_forge_command(action: ForgeAction) -> Result<()> {
                 repo,
             })
         }
+        ForgeAction::GrantWidening {
+            pr_number,
+            head,
+            repo,
+        } => ForgeCmd::GrantWidening(crate::forge_grant_widening::Args {
+            pr: pr_number,
+            repo,
+            head,
+        }),
+        ForgeAction::RevertSafety {
+            pr_number,
+            files,
+            head,
+            repo,
+        } => ForgeCmd::RevertSafety(crate::forge_revert_safety::Args {
+            pr: pr_number,
+            repo,
+            head,
+            files,
+        }),
         ForgeAction::ResyncWaiver {
             pr_number,
             repo,
@@ -1662,6 +1903,10 @@ mod write_target_tests {
         });
         assert_eq!(write_target(&revoke), Some(None));
         assert_eq!(write_target(&mq(Mq::Mode)), None, "mode is a read");
+        let forecast = mq(Mq::Forecast {
+            repo: Some("acme/w".into()),
+        });
+        assert_eq!(write_target(&forecast), None, "forecast only reads (#16047)");
     }
 
     /// #10256: the deferred slot still parses every verb, and a full build
@@ -1710,7 +1955,7 @@ mod write_target_tests {
                     .find_subcommand("forge")
                     .and_then(|f| f.find_subcommand("merge-queue"))
                     .expect("forge merge-queue is registered");
-                ["mode", "reconcile", "handoff", "step", "revoke"]
+                ["mode", "reconcile", "handoff", "step", "revoke", "forecast"]
                     .into_iter()
                     .filter(|verb| mq.find_subcommand(verb).is_none())
                     .collect::<Vec<_>>()
@@ -1728,7 +1973,10 @@ mod write_target_tests {
             pr: 7,
             repo: "unmanaged/repo".into(),
             verdict: "approved".into(),
-            sha: None,
+            sha: "a".repeat(40),
+            repair: false,
+            posted_comment_id: None,
+            withdraw_approval: false,
         };
         assert_eq!(write_target(&labels), Some(Some("unmanaged/repo".into())));
         let gate = ForgeAction::VerdictGate {
@@ -1741,6 +1989,7 @@ mod write_target_tests {
             review_started: None,
             issue_body_sha: Vec::new(),
             acknowledged_comment: Vec::new(),
+            repair: false,
         };
         assert_eq!(write_target(&gate), None);
     }
@@ -1754,6 +2003,9 @@ mod write_target_tests {
             expected_head_sha: "a".repeat(40),
             repo: Some("unmanaged/repo".into()),
             deadline_secs: None,
+            recover_held: false,
+            cycle_grant_id: None,
+            watch_pid: None,
         };
         assert_eq!(write_target(&explicit), Some(Some("unmanaged/repo".into())));
         let implicit = ForgeAction::DoctorHandback {
@@ -1761,6 +2013,9 @@ mod write_target_tests {
             expected_head_sha: "a".repeat(40),
             repo: None,
             deadline_secs: None,
+            recover_held: false,
+            cycle_grant_id: None,
+            watch_pid: None,
         };
         assert_eq!(write_target(&implicit), Some(None));
     }
@@ -1777,6 +2032,7 @@ mod write_target_tests {
             seen_opposite: 0,
             seen_same_max_id: 0,
             nonce: String::new(),
+            confirm_approval: false,
         };
         assert_eq!(write_target(&reconcile), Some(Some("unmanaged/repo".into())));
     }

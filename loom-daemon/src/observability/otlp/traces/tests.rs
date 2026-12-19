@@ -175,6 +175,7 @@ fn ratification_counts_reconcile_on_the_otlp_wire_without_exporting_detail() {
                 "verdict_invalid",
                 "verdict_placeholder",
                 "post_failed",
+                "verdict_too_long",
             ] {
                 let count = count(&format!("loom.ratification.{key}.{class}"));
                 if class == "posted" {
@@ -192,6 +193,11 @@ fn ratification_counts_reconcile_on_the_otlp_wire_without_exporting_detail() {
         // The attempt bound's counts travel the wire too (#15315).
         assert_eq!(count("loom.ratification.capped"), 0);
         assert_eq!(count("loom.ratification.deferred"), 0);
+        // And what the tick read (#15864).
+        assert_eq!(count("loom.ratification.settled"), 0);
+        assert_eq!(count("loom.ratification.read"), 0);
+        // And how many reviews a marker that landed meanwhile kept off the PR (#16859).
+        assert_eq!(count("loom.ratification.superseded"), 0);
     }
     assert_eq!(
         nonzero,
@@ -209,6 +215,209 @@ fn ratification_counts_reconcile_on_the_otlp_wire_without_exporting_detail() {
         "/fixture/private-prompt-path",
     ] {
         assert!(!wire.contains(private));
+    }
+}
+
+/// #16859: the per-key `ratification_lane.key` span is the one that says
+/// which PR was minted, so its repo, PR, head, key and outcome must survive
+/// every allowlist between the lane and the store: the record's own bound,
+/// the OTLP encoder and the gateway collector's span `keep_keys`.
+#[test]
+fn ratification_key_span_attributes_survive_export() {
+    use crate::role_runner::ratification_lane::{key_span, Key};
+    use prost::Message;
+
+    let head = "f77c3176c53b1eb2eb87e0e8fa9ff5d987bf4f13";
+    let record = key_span(
+        "example-org/part-repo",
+        810,
+        &head.to_ascii_uppercase(),
+        Key::Ee,
+        "superseded",
+        None,
+        Utc::now(),
+    );
+    let expected = [
+        ("loom.repo", "example-org/part-repo"),
+        ("loom.pr_number", "810"),
+        ("loom.head_sha", head),
+        ("loom.ratification.key", "ee"),
+        ("loom.ratification.outcome", "superseded"),
+    ];
+    for (key, value) in expected {
+        assert_eq!(record.clone().bounded().attributes[key], value, "bounding lost {key}");
+    }
+    let request = build_traces_request(&[TelemetryEnvelope::new(
+        "host",
+        TelemetryRecord::Span(record),
+    )])
+    .unwrap();
+    let wire = request.encode_to_vec();
+    let json =
+        serde_json::to_value(ExportTraceServiceRequest::decode(wire.as_slice()).unwrap()).unwrap();
+    let span = &json["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+    assert_eq!(span["name"], "ratification_lane.key");
+    let attrs = span["attributes"].as_array().unwrap();
+    for (key, value) in expected {
+        assert!(
+            attrs
+                .iter()
+                .any(|pair| pair["key"] == key && pair["value"]["stringValue"] == value),
+            "OTLP lost {key}"
+        );
+    }
+    let gateway = include_str!("../../../../../defaults/observability/collector/config.yaml");
+    let span_allowlist = gateway
+        .split("context: span\n")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .find(|line| line.contains("keep_keys(attributes"))
+        .unwrap();
+    for (key, _) in expected {
+        assert!(span_allowlist.contains(&format!("\"{key}\"")), "gateway drops {key}");
+    }
+}
+
+/// #17499: a dispatched key's `ratification_lane.key` span carries what its
+/// rubric check found through every allowlist between the lane and the
+/// store — the record's own bound, the OTLP encoder and the gateway
+/// collector's span `keep_keys`: one class per outcome, the two blob SHAs
+/// on a `mismatch` alone, never a failed read's reason, and nothing at all
+/// for a key that was not dispatched.
+#[test]
+fn ratification_key_span_rubric_attributes_survive_export() {
+    use crate::role_runner::ratification_dispatch::RubricFound;
+    use crate::role_runner::ratification_lane::{
+        key_span, Key, KEY_OUTCOME, KEY_RUBRIC, KEY_RUBRIC_CENTRAL_BLOB, KEY_RUBRIC_TARGET_BLOB,
+    };
+    use prost::Message;
+
+    let head = "f77c3176c53b1eb2eb87e0e8fa9ff5d987bf4f13";
+    let stale = "3".repeat(40);
+    let central = "1".repeat(40);
+    let blob_keys = [KEY_RUBRIC_TARGET_BLOB, KEY_RUBRIC_CENTRAL_BLOB];
+    let gateway = include_str!("../../../../../defaults/observability/collector/config.yaml");
+    let span_allowlist = gateway
+        .split("context: span\n")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .find(|line| line.contains("keep_keys(attributes"))
+        .unwrap();
+
+    // The span for a key decided as `outcome` with `rubric` found, sent
+    // down the wire: every `expected` pair survives the record's bound, the
+    // OTLP encoder and the gateway allowlist, and no `absent` key is on
+    // any of the three.
+    let exported = |outcome: &'static str,
+                    rubric: Option<&RubricFound>,
+                    expected: &[(&str, &str)],
+                    absent: &[&str]| {
+        let record =
+            key_span("example-org/part-repo", 810, head, Key::Ee, outcome, rubric, Utc::now());
+        let request = build_traces_request(&[TelemetryEnvelope::new(
+            "host",
+            TelemetryRecord::Span(record.clone()),
+        )])
+        .unwrap();
+        let json = serde_json::to_value(
+            ExportTraceServiceRequest::decode(request.encode_to_vec().as_slice()).unwrap(),
+        )
+        .unwrap();
+        let span = &json["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+        assert_eq!(span["name"], "ratification_lane.key");
+        let attrs = span["attributes"].as_array().unwrap();
+        let bounded = record.bounded();
+        for (key, value) in expected {
+            assert_eq!(bounded.attributes[*key], *value, "bounding lost {key}");
+            assert!(
+                attrs
+                    .iter()
+                    .any(|pair| pair["key"] == *key && pair["value"]["stringValue"] == *value),
+                "OTLP lost {key}"
+            );
+            assert!(span_allowlist.contains(&format!("\"{key}\"")), "gateway drops {key}");
+        }
+        for key in absent {
+            assert!(!bounded.attributes.contains_key(*key), "the bound carries {key}");
+            assert!(!attrs.iter().any(|pair| pair["key"] == *key), "the wire carries {key}");
+        }
+    };
+
+    exported(
+        "posted",
+        Some(&RubricFound::Mismatch {
+            target_blob: stale.clone(),
+            central_blob: central.clone(),
+        }),
+        &[
+            (KEY_OUTCOME, "posted"),
+            (KEY_RUBRIC, "mismatch"),
+            (KEY_RUBRIC_TARGET_BLOB, stale.as_str()),
+            (KEY_RUBRIC_CENTRAL_BLOB, central.as_str()),
+        ],
+        &[],
+    );
+    exported("posted", Some(&RubricFound::Match), &[(KEY_RUBRIC, "match")], &blob_keys);
+    exported("posted", Some(&RubricFound::Absent), &[(KEY_RUBRIC, "absent")], &blob_keys);
+    // A failed comparison is its class alone: the reason never leaves.
+    exported(
+        "invocation_failed",
+        Some(&RubricFound::Failed("fixture shed reason".into())),
+        &[(KEY_OUTCOME, "invocation_failed"), (KEY_RUBRIC, "failed")],
+        &blob_keys,
+    );
+    // A key not dispatched carries no rubric attribute, not even a class.
+    exported(
+        "capped",
+        None,
+        &[(KEY_OUTCOME, "capped")],
+        &[KEY_RUBRIC, KEY_RUBRIC_TARGET_BLOB, KEY_RUBRIC_CENTRAL_BLOB],
+    );
+}
+
+/// #15329: each failed post the attempt bound counts is one
+/// `ratification_lane.post_failed` span, so it must reach the store under
+/// that name — the one a per-failure query filters on — with the repo, PR,
+/// head and key that say which post was lost.
+#[test]
+fn ratification_post_failed_span_reaches_the_wire_under_its_own_name() {
+    use crate::role_runner::ratification_lane::{post_failed_span, Key};
+    use prost::Message;
+
+    let head = "f77c3176c53b1eb2eb87e0e8fa9ff5d987bf4f13";
+    let record = post_failed_span(
+        "example-org/part-repo",
+        810,
+        &head.to_ascii_uppercase(),
+        Key::Market,
+        Utc::now(),
+    );
+    let request = build_traces_request(&[TelemetryEnvelope::new(
+        "host",
+        TelemetryRecord::Span(record),
+    )])
+    .unwrap();
+    let wire = request.encode_to_vec();
+    let json =
+        serde_json::to_value(ExportTraceServiceRequest::decode(wire.as_slice()).unwrap()).unwrap();
+    let span = &json["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+    assert_eq!(span["name"], "ratification_lane.post_failed");
+    let attrs = span["attributes"].as_array().unwrap();
+    for (key, value) in [
+        ("loom.repo", "example-org/part-repo"),
+        ("loom.pr_number", "810"),
+        ("loom.head_sha", head),
+        ("loom.ratification.key", "market"),
+        ("loom.ratification.outcome", "post_failed"),
+    ] {
+        assert!(
+            attrs
+                .iter()
+                .any(|pair| pair["key"] == key && pair["value"]["stringValue"] == value),
+            "OTLP lost {key}"
+        );
     }
 }
 

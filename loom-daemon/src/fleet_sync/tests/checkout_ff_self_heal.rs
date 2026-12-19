@@ -34,13 +34,14 @@ fn pass_at(fx: &Fixture, knobs: &Knobs, memory: &mut Memory, now: DateTime<Utc>)
         gate_in_flight: &*knobs.gate,
         hold: &|_| (!knobs.updating).then(MoveHold::free),
         network: knobs.network,
-        backing_off: &|_| false,
+        backing_off: &|root| knobs.backing_off.iter().any(|r| r == root),
         confirmed: &|_, _| None,
         breaker_open: &|| false,
-        budget: None,
-        elapsed: &|| Duration::ZERO,
+        budget: knobs.budget,
+        elapsed: &*knobs.elapsed,
         clock: &clock,
         pr_head: &|_, _| knobs.pr_head,
+        expected_origin: &|_| knobs.expected_origin.clone(),
     };
     run(&env, std::slice::from_ref(&fx.host), memory)
 }
@@ -108,7 +109,7 @@ fn assert_untouched_with(fx: &Fixture, knobs: &Knobs, now: DateTime<Utc>) -> Che
         found
             .transitions
             .iter()
-            .all(|t| !["repaired", "rescue-ref", "lock-removed"].contains(&t.kind)),
+            .all(|t| !["repaired", "rescue-ref", "lock-removed", "rescued"].contains(&t.kind)),
         "{:?}",
         kinds(&found)
     );
@@ -604,9 +605,12 @@ fn old_rescue_refs_are_pruned_and_everything_else_is_kept() {
 
 #[test]
 fn a_hold_that_cannot_be_repaired_is_escalated_once() {
+    // A commit of the repo's own is never the self-heal's to move. (A tracked
+    // change alone is, once held: #16000 moved that case into the rescue, so
+    // it is no longer an unrepairable hold.)
     let fx = loom_fixture();
-    write(&fx.host.join("README.md"), "mine\n");
-    fx.push("src/a.rs", "fn a() {}\n");
+    fx.commit_locally("src/feature.rs");
+    fx.push("README.md", "two\n");
     git(&fx.host, &["fetch", "--quiet", "origin"]);
     let t = Utc::now();
     let mut memory = Memory::default();
@@ -632,7 +636,7 @@ fn a_hold_that_cannot_be_repaired_is_escalated_once() {
     assert_eq!(ask.level, Level::Error);
     for needle in [
         fx.host.to_str().unwrap(),
-        "dirty",
+        "diverged",
         "git -C",
         "reset --hard origin/main",
     ] {
@@ -787,12 +791,23 @@ fn a_detached_head_with_a_non_loom_commit_is_not_touched() {
 
 #[test]
 fn a_checkout_on_another_branch_with_its_own_commit_is_not_this_repair() {
+    // While recent (`late()`), neither repair nor rehome touches it. Once old
+    // enough (`much_later()`), the 2026-12-02 operator ruling on #16000 parks
+    // the clean branch (keeping `refs/heads/pr6597` intact, never resetting it)
+    // and returns the checkout to `main`.
     let fx = loom_fixture();
     git(&fx.host, &["checkout", "--quiet", "-b", "pr6597"]);
     fx.commit_locally("src/feature.rs");
+    let branch_tip = fx.head();
     fx.push("README.md", "two\n");
     git(&fx.host, &["fetch", "--quiet", "origin"]);
-    assert_eq!(assert_untouched(&fx, much_later()), CheckoutState::WrongBranch);
+    assert_eq!(assert_untouched(&fx, late()), CheckoutState::WrongBranch);
+
+    let parked = heal(&fx, much_later());
+    assert!(healed(only(&parked).state), "{parked:?}");
+    assert_eq!(git(&fx.host, &["symbolic-ref", "--short", "HEAD"]), "main");
+    assert_eq!(git(&fx.host, &["rev-parse", "refs/heads/pr6597"]), branch_tip);
+    assert!(!kinds(&parked).contains(&"repaired"), "not reset: {:?}", kinds(&parked));
 }
 
 /// Commit `files` on the host's branch, ahead of an origin that has moved on.
@@ -845,9 +860,23 @@ fn a_skill_pinned_in_the_agents_skills_form_is_not_touched() {
 fn another_named_branch_with_loom_only_commits_is_not_reset() {
     let fx = loom_fixture();
     git(&fx.host, &["checkout", "--quiet", "-b", "loom/my-work"]);
-    commit_files_behind_origin(&fx, &[(".loom/scripts/tests/check-ci-suite-manifest.sh", "x\n")]);
+    let local = commit_files_behind_origin(
+        &fx,
+        &[(".loom/scripts/tests/check-ci-suite-manifest.sh", "x\n")],
+    );
     git(&fx.host, &["fetch", "--quiet", "origin"]);
-    assert_eq!(assert_untouched(&fx, much_later()), CheckoutState::WrongBranch);
+    // Inside the detached wait, completely untouched.
+    assert_eq!(assert_untouched(&fx, late()), CheckoutState::WrongBranch);
+    // Past the wait, rehome parks the clean branch (#16000 ruling) WITHOUT
+    // resetting `loom/my-work`: its ref stays at `local`.
+    let found = heal(&fx, much_later());
+    assert!(healed(only(&found).state), "{found:?}");
+    assert_eq!(git(&fx.host, &["rev-parse", "refs/heads/loom/my-work"]), local);
+    assert!(
+        !kinds(&found).contains(&"repaired"),
+        "branch was not reset: {:?}",
+        kinds(&found)
+    );
 }
 
 #[test]
@@ -907,9 +936,11 @@ fn a_branch_whose_commits_are_a_merged_prs_is_put_back() {
 
 #[test]
 fn a_failed_or_negative_pr_lookup_keeps_the_hold() {
+    // Detached HEAD has no local branch ref to keep, so a failed or negative
+    // PR lookup still holds it (#16000 ruling parks named branches only).
     for answer in [None, Some(false)] {
         let fx = loom_fixture();
-        git(&fx.host, &["checkout", "--quiet", "-b", "feature/issue-756"]);
+        git(&fx.host, &["checkout", "--quiet", "--detach", "HEAD"]);
         fx.commit_locally("src/feature.rs");
         fx.push("README.md", "two\n");
         git(&fx.host, &["fetch", "--quiet", "origin"]);
@@ -1036,7 +1067,7 @@ fn still_held(pass: &CheckoutPass) -> Vec<&Transition> {
 }
 
 #[test]
-fn a_standing_dirty_hold_is_said_again_with_its_lag_and_paths() {
+fn a_standing_dirty_hold_is_said_again_with_its_lag_and_paths_until_it_is_rescued() {
     let fx = Fixture::new();
     fx.push("src/a.rs", "fn a() {}\n");
     write(&fx.host.join("README.md"), "edited here\n");
@@ -1057,7 +1088,12 @@ fn a_standing_dirty_hold_is_said_again_with_its_lag_and_paths() {
     assert!(line.contains(", 1 behind"), "{line}");
     assert!(line.contains("README.md"), "{line}");
     assert!(still_held(&pass_at(&fx, &knobs, &mut memory, at(90))).is_empty());
-    assert_eq!(still_held(&pass_at(&fx, &knobs, &mut memory, at(125))).len(), 1);
+    // The next interval is past `escalate_after` (120 min): the change is
+    // saved and the checkout repaired (#16000), so there is no hold to say.
+    let rescued = pass_at(&fx, &knobs, &mut memory, at(125));
+    assert!(still_held(&rescued).is_empty(), "{:?}", kinds(&rescued));
+    assert!(healed(only(&rescued).state), "{rescued:?}");
+    assert!(kinds(&rescued).contains(&"rescued"), "{:?}", kinds(&rescued));
 }
 
 #[test]
@@ -1139,6 +1175,7 @@ fn lookups_in_a_pass(fx: &Fixture, knobs: &Knobs, now: DateTime<Utc>) -> (usize,
         elapsed: &|| Duration::ZERO,
         clock: &clock,
         pr_head: &count,
+        expected_origin: &|_| knobs.expected_origin.clone(),
     };
     let pass = run(&env, std::slice::from_ref(&fx.host), &mut Memory::default());
     (calls.get(), pass)
@@ -1344,4 +1381,974 @@ fn only_repair<'a>(pass: &'a CheckoutPass, kind: &str) -> &'a Transition {
     let found: Vec<_> = pass.transitions.iter().filter(|t| t.kind == kind).collect();
     assert_eq!(found.len(), 1, "one {kind}: {:?}", kinds(pass));
     found[0]
+}
+
+// ----------------------------------------------------------------------------
+// #16000: a stale lock, and a tracked change on a stranded or a dirty checkout
+// ----------------------------------------------------------------------------
+
+/// The host off `main` — on a PR-shaped branch, or detached at its old HEAD —
+/// behind an origin the clone already holds, with an empty `index.lock` that
+/// `much_later()` finds seven hours old. Returns the old HEAD.
+fn stranded_with_a_lock(fx: &Fixture, detach: bool) -> String {
+    if detach {
+        git(&fx.host, &["checkout", "--quiet", "--detach", "HEAD"]);
+    } else {
+        git(&fx.host, &["checkout", "--quiet", "-b", "pr270"]);
+    }
+    let old = fx.head();
+    fx.push("README.md", "two\n");
+    git(&fx.host, &["fetch", "--quiet", "origin"]);
+    write(&fx.host.join(".git/index.lock"), "");
+    old
+}
+
+/// `fingerprint` without `for-each-ref`: a fetch moves `origin/main`, and
+/// nothing else in it is the pass's to change.
+fn assert_still(fx: &Fixture, before: &(Snapshot, String, String, Vec<bool>)) {
+    let after = fingerprint(fx);
+    assert_eq!(after.0, before.0, "files, index and HEAD are unchanged");
+    assert_eq!(
+        (&after.2, &after.3),
+        (&before.2, &before.3),
+        "stashes and markers are unchanged"
+    );
+}
+
+/// The rescue's patch files in the git dir, by name.
+fn patches(fx: &Fixture) -> Vec<String> {
+    fs::read_dir(fx.host.join(".git"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("loom-rescue-") && n.ends_with(".patch"))
+        .collect()
+}
+
+#[test]
+fn a_stranded_checkout_with_a_stale_empty_index_lock_is_put_back() {
+    // The fleet's shape: `pr810`, clean, a three-day-old lock and no `git`.
+    for detach in [false, true] {
+        let fx = loom_fixture();
+        let old = stranded_with_a_lock(&fx, detach);
+        let tip = fx.origin_tip();
+
+        let found = heal(&fx, much_later());
+
+        assert!(healed(only(&found).state), "detach={detach}: {found:?}");
+        assert_eq!(fx.head(), tip, "detach={detach}");
+        assert_eq!(git(&fx.host, &["symbolic-ref", "--short", "HEAD"]), "main", "detach={detach}");
+        assert!(!fx.host.join(".git/index.lock").exists(), "detach={detach}");
+        let k = kinds(&found);
+        assert!(k.contains(&"lock-removed") && k.contains(&"rehomed"), "detach={detach}: {k:?}");
+        let removed = only_repair(&found, "lock-removed");
+        assert!(
+            removed.line.contains("index.lock") && removed.line.contains(fx.host.to_str().unwrap()),
+            "{}",
+            removed.line
+        );
+        assert!(rescue_refs(&fx)[0].ends_with(&old), "detach={detach}");
+    }
+}
+
+#[test]
+fn a_young_or_non_empty_index_lock_leaves_a_stranded_checkout_alone() {
+    let fx = loom_fixture();
+    stranded_with_a_lock(&fx, false);
+    let lock = fx.host.join(".git/index.lock");
+    // Young at `much_later()`: its time is 20 minutes before that pass's clock.
+    let touched = fs::File::options().write(true).open(&lock).unwrap();
+    touched
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(6 * 3600 + 40 * 60))
+        .unwrap();
+    drop(touched);
+
+    let before = fingerprint(&fx);
+    let found = pass_at(&fx, &Knobs::default(), &mut Memory::default(), much_later());
+    assert_eq!(only(&found).state, CheckoutState::WrongBranch);
+    assert_still(&fx, &before);
+    assert!(
+        found
+            .self_heal_left
+            .iter()
+            .any(|w| w.contains("index.lock is young or not empty")),
+        "{:?}",
+        found.self_heal_left
+    );
+
+    // Not empty, however old: the same.
+    write(&lock, "held\n");
+    let before = fingerprint(&fx);
+    let found = pass_at(&fx, &Knobs::default(), &mut Memory::default(), much_later());
+    assert_eq!(only(&found).state, CheckoutState::WrongBranch);
+    assert_still(&fx, &before);
+    assert_eq!(fs::read_to_string(&lock).unwrap(), "held\n");
+}
+
+#[test]
+fn a_live_git_process_leaves_a_stranded_lock_alone() {
+    let fx = loom_fixture();
+    stranded_with_a_lock(&fx, false);
+    let mut child = Command::new("git")
+        .args(["hash-object", "--stdin"])
+        .current_dir(&fx.host)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let before = fingerprint(&fx);
+    let found = pass_at(&fx, &Knobs::default(), &mut Memory::default(), much_later());
+
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(only(&found).state, CheckoutState::WrongBranch);
+    assert_still(&fx, &before);
+    assert!(
+        found
+            .self_heal_left
+            .iter()
+            .any(|w| w.contains("a git process is running")),
+        "{:?}",
+        found.self_heal_left
+    );
+}
+
+#[test]
+fn a_dirty_default_branch_is_rescued_once_the_hold_has_stood() {
+    let fx = loom_fixture();
+    write(&fx.host.join("README.md"), "mine\n");
+    write(&fx.host.join("notes/new.txt"), "staged\n");
+    git(&fx.host, &["add", "notes/new.txt"]);
+    let tip = fx.push("src/a.rs", "fn a() {}\n");
+    git(&fx.host, &["fetch", "--quiet", "origin"]);
+    let t = Utc::now();
+    let mut memory = Memory::default();
+    let knobs = Knobs::default();
+    let at = |mins: i64| t + chrono::Duration::minutes(mins);
+
+    let first = pass_at(&fx, &knobs, &mut memory, at(0));
+    assert_eq!(only(&first).state, CheckoutState::Dirty);
+
+    // One minute short of `escalate_after` (120): held, the edits where they were.
+    let soon = pass_at(&fx, &knobs, &mut memory, at(119));
+    assert_eq!(only(&soon).state, CheckoutState::Dirty);
+    assert!(!kinds(&soon).contains(&"rescued"), "{:?}", kinds(&soon));
+    assert_eq!(fs::read_to_string(fx.host.join("README.md")).unwrap(), "mine\n");
+    assert!(stashes(&fx).is_empty(), "nothing was stashed yet");
+    assert!(rescue_refs(&fx).is_empty(), "no repair was begun");
+    assert!(patches(&fx).is_empty(), "no patch was written yet");
+
+    // At the threshold: rescued on the pass that would otherwise have asked.
+    let due = pass_at(&fx, &knobs, &mut memory, at(120));
+    assert!(healed(only(&due).state), "{due:?}");
+    assert_eq!(fx.head(), tip);
+    assert_eq!(git(&fx.host, &["status", "--porcelain"]), "");
+    let k = kinds(&due);
+    assert!(k.contains(&"repaired") && k.contains(&"cleared"), "{k:?}");
+    assert!(!k.contains(&"escalated"), "{k:?}");
+    let rescued = only_repair(&due, "rescued");
+    assert_eq!(rescued.level, Level::Warn);
+    // The line names the stash and a patch under the git dir, outside the tree.
+    let list = stashes(&fx);
+    let (_, name) = list.rsplit_once(": ").expect("one stash");
+    assert!(name.starts_with("loom-rescue-"), "{list}");
+    assert!(rescued.line.contains(&format!("stash {name}")), "{}", rescued.line);
+    let patch = fx.host.join(".git").join(format!("{name}.patch"));
+    assert!(rescued.line.contains(patch.to_str().unwrap()), "{}", rescued.line);
+    // Both copies hold every change: the modified file and the staged new one.
+    let diff = fs::read_to_string(&patch).unwrap();
+    assert!(diff.contains("+mine") && diff.contains("+staged"), "{diff}");
+    let saved = git(&fx.host, &["stash", "show", "--name-only", "stash@{0}"]);
+    assert!(saved.contains("README.md") && saved.contains("notes/new.txt"), "{saved}");
+}
+
+#[test]
+fn a_dirty_checkout_without_install_metadata_is_rescued_too() {
+    // The rescue saves what it cannot judge: no `.loom/install-metadata.json`
+    // anywhere, and no local commit to vouch for.
+    let fx = Fixture::new();
+    write(&fx.host.join("README.md"), "mine\n");
+    let tip = fx.push("src/a.rs", "fn a() {}\n");
+    git(&fx.host, &["fetch", "--quiet", "origin"]);
+    let t = Utc::now();
+    let mut memory = Memory::default();
+
+    let first = pass_at(&fx, &Knobs::default(), &mut memory, t);
+    assert_eq!(only(&first).state, CheckoutState::Dirty);
+    let due = pass_at(&fx, &Knobs::default(), &mut memory, t + chrono::Duration::minutes(120));
+
+    assert!(healed(only(&due).state), "{due:?}");
+    assert!(kinds(&due).contains(&"rescued"), "{:?}", kinds(&due));
+    assert_eq!(fx.head(), tip);
+    assert_eq!(fs::read_to_string(fx.host.join("README.md")).unwrap(), "one\n");
+}
+
+#[test]
+fn a_stranded_checkout_with_a_tracked_change_is_rescued_once_held() {
+    let fx = loom_fixture();
+    git(&fx.host, &["checkout", "--quiet", "-b", "pr270"]);
+    let old = fx.head();
+    write(&fx.host.join("README.md"), "edited\n");
+    let tip = fx.push("src/a.rs", "fn a() {}\n");
+    git(&fx.host, &["fetch", "--quiet", "origin"]);
+    let mut memory = Memory::default();
+    let knobs = Knobs::default();
+
+    let first = pass_at(&fx, &knobs, &mut memory, much_later());
+    assert_eq!(only(&first).state, CheckoutState::WrongBranch);
+    let soon = pass_at(&fx, &knobs, &mut memory, much_later() + chrono::Duration::minutes(119));
+    assert_eq!(only(&soon).state, CheckoutState::WrongBranch);
+    assert_eq!(fs::read_to_string(fx.host.join("README.md")).unwrap(), "edited\n");
+    assert!(stashes(&fx).is_empty());
+
+    let due = pass_at(&fx, &knobs, &mut memory, much_later() + chrono::Duration::minutes(120));
+
+    assert!(healed(only(&due).state), "{due:?}");
+    assert_eq!(fx.head(), tip);
+    assert_eq!(git(&fx.host, &["symbolic-ref", "--short", "HEAD"]), "main");
+    let k = kinds(&due);
+    assert!(k.contains(&"rescued") && k.contains(&"rehomed"), "{k:?}");
+    assert!(stashes(&fx).contains("loom-rescue-"));
+    let refs = rescue_refs(&fx);
+    assert!(refs.iter().any(|r| r.ends_with(&old)), "{refs:?}");
+}
+
+#[test]
+fn a_stash_that_fails_stops_the_rescue_before_the_reset_and_asks_the_operator() {
+    // Unmerged index entries and no operation marker: `stash push` cannot
+    // save that index. The patch is written first, so the change is saved
+    // anyway; the tree is as it was, and the hold is escalated as any other.
+    let fx = loom_fixture();
+    let base = git(&fx.host, &["rev-parse", "HEAD:README.md"]);
+    write(&fx.host.join("other.txt"), "theirs\n");
+    let theirs = git(&fx.host, &["hash-object", "-w", "other.txt"]);
+    fs::remove_file(fx.host.join("other.txt")).unwrap();
+    let mut info = Command::new("git");
+    info.arg("-C")
+        .arg(&fx.host)
+        .args(["update-index", "--index-info"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null());
+    let mut child = info.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for stage in [1, 2, 3] {
+        let blob = if stage == 1 { &base } else { &theirs };
+        std::io::Write::write_fmt(&mut stdin, format_args!("100644 {blob} {stage}\tREADME.md\n"))
+            .unwrap();
+    }
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    assert!(git(&fx.host, &["status", "--porcelain"]).starts_with("UU README.md"));
+
+    let behind = fx.push("src/a.rs", "fn a() {}\n");
+    git(&fx.host, &["fetch", "--quiet", "origin"]);
+    let t = Utc::now();
+    let mut memory = Memory::default();
+    let first = pass_at(&fx, &Knobs::default(), &mut memory, t);
+    assert_eq!(only(&first).state, CheckoutState::Dirty, "{first:?}");
+    let head = fx.head();
+
+    let due = pass_at(&fx, &Knobs::default(), &mut memory, t + chrono::Duration::minutes(120));
+
+    let k = kinds(&due);
+    assert!(k.contains(&"repair-failed") && k.contains(&"escalated"), "{k:?}");
+    assert!(!k.contains(&"rescued") && !k.contains(&"repaired"), "{k:?}");
+    assert_eq!(fx.head(), head, "nothing was reset");
+    assert_ne!(head, behind);
+    assert_eq!(git(&fx.host, &["status", "--porcelain"]), "UU README.md");
+    let failed = only_repair(&due, "repair-failed");
+    assert!(failed.line.contains("git stash failed"), "{}", failed.line);
+    // The patch was written before the stash was tried. On an unmerged entry
+    // `git diff HEAD` has no stage-0 blob to compare with, so it names the
+    // working file (not the index stages); the tree is what holds those, and
+    // it is untouched.
+    let saved = patches(&fx);
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    let diff = fs::read_to_string(fx.host.join(".git").join(&saved[0])).unwrap();
+    assert!(diff.contains("b/README.md") && diff.contains("+one"), "{diff}");
+
+    // The stash keeps failing on the same dirt, so a later due pass reuses the
+    // saved patch instead of writing a new full-tree copy every pass.
+    let again = pass_at(&fx, &Knobs::default(), &mut memory, t + chrono::Duration::minutes(250));
+    assert!(kinds(&again).contains(&"repair-failed"), "{:?}", kinds(&again));
+    assert_eq!(patches(&fx), saved, "a retried rescue wrote another patch");
+}
+
+#[test]
+fn a_standing_dirty_hold_names_why_the_repair_was_declined() {
+    let fx = loom_fixture();
+    write(&fx.host.join("README.md"), "mine\n");
+    fx.push("src/a.rs", "fn a() {}\n");
+    git(&fx.host, &["fetch", "--quiet", "origin"]);
+    let mut memory = Memory::default();
+    let knobs = Knobs::default();
+    let t0 = Utc::now();
+    pass_at(&fx, &knobs, &mut memory, t0);
+    let said = pass_at(&fx, &knobs, &mut memory, t0 + chrono::Duration::minutes(61));
+    let line = &still_held(&said)[0].line;
+    assert!(
+        line.contains(
+            "(self-heal: left alone: `README.md` has an uncommitted change and Loom does not \
+             manage it)"
+        ),
+        "{line}"
+    );
+}
+
+// ----------------------------------------------------------------------------
+// #16000 operator ruling (2026-12-02): park clean non-default branches with
+// unpushed commits, and escalate long-failing / backed-off fetches
+// ----------------------------------------------------------------------------
+
+#[test]
+fn a_clean_non_default_branch_with_unpushed_commits_is_parked_and_kept() {
+    for answer in [None, Some(false)] {
+        let fx = loom_fixture();
+        git(&fx.host, &["checkout", "--quiet", "-b", "pr188-review"]);
+        fx.commit_locally("src/review1.rs");
+        fx.commit_locally("src/review2.rs");
+        let parked_head = fx.head();
+        let tip = fx.push("src/a.rs", "fn a() {}\n");
+        git(&fx.host, &["fetch", "--quiet", "origin"]);
+
+        let found = pass_at(&fx, &knobs_pr_head(answer), &mut Memory::default(), much_later());
+
+        assert!(healed(only(&found).state), "answer={answer:?}: {found:?}");
+        assert_eq!(fx.head(), tip, "checkout returned to main and fast-forwarded");
+        assert_eq!(git(&fx.host, &["symbolic-ref", "--short", "HEAD"]), "main");
+        // The local branch stays untouched at its unpushed tip.
+        assert_eq!(
+            git(&fx.host, &["rev-parse", "refs/heads/pr188-review"]),
+            parked_head,
+            "the parked branch keeps every unpushed commit"
+        );
+        let refs = rescue_refs(&fx);
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert!(refs[0].ends_with(&parked_head), "{refs:?}");
+        let rehomed = only_repair(&found, "rehomed");
+        assert!(
+            rehomed.line.contains("parked 2 unpushed commit(s)")
+                && rehomed.line.contains("`pr188-review`"),
+            "{}",
+            rehomed.line
+        );
+    }
+}
+
+#[test]
+fn a_dirty_non_default_branch_with_unpushed_non_pr_commits_is_not_parked() {
+    // Ruling is clean-tree only: a dirty tree on a non-default branch with
+    // unpushed non-PR commits stays held even once the hold passes escalate_after.
+    let fx = loom_fixture();
+    git(&fx.host, &["checkout", "--quiet", "-b", "pr188-review"]);
+    fx.commit_locally("src/review1.rs");
+    write(&fx.host.join("README.md"), "dirty\n");
+    fx.push("src/a.rs", "fn a() {}\n");
+    git(&fx.host, &["fetch", "--quiet", "origin"]);
+    let mut memory = Memory::default();
+    let knobs = knobs_pr_head(Some(false));
+
+    let first = pass_at(&fx, &knobs, &mut memory, much_later());
+    assert_eq!(only(&first).state, CheckoutState::WrongBranch);
+    let due = pass_at(&fx, &knobs, &mut memory, much_later() + chrono::Duration::minutes(120));
+    assert_eq!(only(&due).state, CheckoutState::WrongBranch);
+    assert_eq!(git(&fx.host, &["symbolic-ref", "--short", "HEAD"]), "pr188-review");
+    assert_eq!(fs::read_to_string(fx.host.join("README.md")).unwrap(), "dirty\n");
+}
+
+#[test]
+fn a_detached_head_with_unpushed_non_pr_commits_is_still_held() {
+    for answer in [None, Some(false)] {
+        let fx = loom_fixture();
+        git(&fx.host, &["checkout", "--quiet", "--detach", "HEAD"]);
+        fx.commit_locally("src/feature.rs");
+        fx.push("README.md", "two\n");
+        git(&fx.host, &["fetch", "--quiet", "origin"]);
+        let knobs = knobs_pr_head(answer);
+        assert_eq!(
+            assert_untouched_with(&fx, &knobs, much_later()),
+            CheckoutState::WrongBranch,
+            "detached HEAD has no branch to keep: answer={answer:?}"
+        );
+    }
+}
+
+#[test]
+fn a_long_failing_fetch_is_escalated_to_the_operator() {
+    let fx = Fixture::new();
+    let gone = fx.base().join("nowhere.git");
+    git(&fx.host, &["remote", "set-url", "origin", gone.to_str().unwrap()]);
+    let mut memory = Memory::default();
+    let knobs = Knobs::default();
+    let t0 = Utc::now();
+    let at = |mins: i64| t0 + chrono::Duration::minutes(mins);
+
+    for n in 0..3 {
+        let p = pass_at(&fx, &knobs, &mut memory, at(n));
+        assert_eq!(only(&p).state, CheckoutState::FetchFailed);
+    }
+    let soon = pass_at(&fx, &knobs, &mut memory, at(119));
+    assert!(!kinds(&soon).contains(&"escalated"), "{:?}", kinds(&soon));
+
+    let due = pass_at(&fx, &knobs, &mut memory, at(120));
+    let esc: Vec<_> = due
+        .transitions
+        .iter()
+        .filter(|t| t.kind == "escalated")
+        .collect();
+    assert_eq!(esc.len(), 1, "{:?}", kinds(&due));
+    assert_eq!(esc[0].level, Level::Error);
+    assert!(
+        esc[0].line.contains("fetch-failed") && esc[0].line.contains("fetch origin"),
+        "{}",
+        esc[0].line
+    );
+    // Escalated once per hold.
+    let later = pass_at(&fx, &knobs, &mut memory, at(180));
+    assert!(!kinds(&later).contains(&"escalated"), "{:?}", kinds(&later));
+}
+
+#[test]
+fn a_backed_off_remote_past_threshold_reports_fetch_failed() {
+    let fx = Fixture::new();
+    let mut memory = Memory::default();
+    let knobs = Knobs {
+        backing_off: vec![fx.host.clone()],
+        ..Knobs::default()
+    };
+    let t0 = Utc::now();
+    let at = |mins: i64| t0 + chrono::Duration::minutes(mins);
+
+    let first = pass_at(&fx, &knobs, &mut memory, at(0));
+    assert_eq!(first.probes, 0);
+    assert_eq!(only(&first).state, CheckoutState::Current);
+
+    let soon = pass_at(&fx, &knobs, &mut memory, at(119));
+    assert_eq!(soon.probes, 0);
+    assert_eq!(only(&soon).state, CheckoutState::Current);
+
+    let stale = pass_at(&fx, &knobs, &mut memory, at(120));
+    assert_eq!(stale.probes, 0, "still honours backoff: no extra probe");
+    assert_eq!(only(&stale).state, CheckoutState::FetchFailed, "{stale:?}");
+}
+
+#[test]
+fn a_deferred_checkout_observes_remote_backoff_recovery_and_restart() {
+    let fx = Fixture::new();
+    let mut memory = Memory::default();
+    let mut knobs = Knobs {
+        backing_off: vec![fx.host.clone()],
+        ..Knobs::default()
+    };
+    let at = |mins| t0() + chrono::Duration::minutes(mins);
+    let first = pass_at(&fx, &knobs, &mut memory, at(0));
+    assert_eq!(only(&first).state, CheckoutState::Current);
+
+    // The workspace recovers and then backs off again while checkout has no budget.
+    git(&fx.host, &["fetch", "--quiet", "origin"]);
+    knobs.budget = Some(Duration::ZERO);
+    knobs.backing_off.clear();
+    assert_eq!(pass_at(&fx, &knobs, &mut memory, at(119)).deferred, 1);
+    knobs.backing_off.push(fx.host.clone());
+    assert_eq!(pass_at(&fx, &knobs, &mut memory, at(120)).deferred, 1);
+
+    knobs.budget = None;
+    for (mins, state) in [
+        (121, CheckoutState::Current),
+        (240, CheckoutState::FetchFailed),
+    ] {
+        let pass = pass_at(&fx, &knobs, &mut memory, at(mins));
+        assert_eq!(only(&pass).state, state, "minute {mins}: {pass:?}");
+        assert_eq!((pass.probes, pass.fetches), (0, 0));
+    }
+}
+
+#[test]
+fn a_health_gate_preserves_continuous_remote_backoff() {
+    let fx = Fixture::new();
+    let mut memory = Memory::default();
+    let mut knobs = Knobs {
+        backing_off: vec![fx.host.clone()],
+        ..Knobs::default()
+    };
+    let at = |mins| t0() + chrono::Duration::minutes(mins);
+    for (mins, gated, state) in [
+        (0, false, CheckoutState::Current),
+        (119, true, CheckoutState::GateInFlight),
+        (121, false, CheckoutState::FetchFailed),
+    ] {
+        knobs.gate = Box::new(move |_| gated);
+        let pass = pass_at(&fx, &knobs, &mut memory, at(mins));
+        assert_eq!(only(&pass).state, state, "minute {mins}: {pass:?}");
+        assert_eq!((pass.probes, pass.fetches), (0, 0));
+    }
+}
+
+#[test]
+fn an_offline_pass_restarts_the_online_backoff_clock() {
+    let fx = Fixture::new();
+    let mut memory = Memory::default();
+    let online = Knobs {
+        backing_off: vec![fx.host.clone()],
+        ..Knobs::default()
+    };
+    let offline = Knobs {
+        network: false,
+        ..Knobs::default()
+    };
+    let at = |mins| t0() + chrono::Duration::minutes(mins);
+    for (mins, knobs, state) in [
+        (0, &online, CheckoutState::Current),
+        (1, &offline, CheckoutState::Current),
+        (121, &online, CheckoutState::Current),
+        (240, &online, CheckoutState::Current),
+        (241, &online, CheckoutState::FetchFailed),
+    ] {
+        let pass = pass_at(&fx, knobs, &mut memory, at(mins));
+        assert_eq!(only(&pass).state, state, "minute {mins}: {pass:?}");
+        assert_eq!((pass.probes, pass.fetches), (0, 0));
+    }
+}
+
+#[test]
+fn a_parked_non_default_branch_is_recorded_in_the_telemetry_store() {
+    use crate::observability::ops::capture::{capture, without_global_sink};
+    use crate::telemetry::TelemetryRecord;
+
+    let fx = loom_fixture();
+    let main_before = fx.head();
+    git(&fx.host, &["checkout", "--quiet", "-b", "pr188-review"]);
+    fx.commit_locally("src/review1.rs");
+    fx.commit_locally("src/review2.rs");
+    let parked_head = fx.head();
+    let tip = fx.push("src/a.rs", "fn a() {}\n");
+    git(&fx.host, &["fetch", "--quiet", "origin"]);
+
+    // Live exporting pass emits `checkout.branch_parked` immediately.
+    let mut memory = Memory::default();
+    let (pass, captured) =
+        capture(|| pass_at(&fx, &knobs_pr_head(Some(false)), &mut memory, much_later()));
+    assert!(healed(only(&pass).state), "{pass:?}");
+    assert_eq!(fx.head(), tip);
+    assert_eq!(pass.parked_branches.len(), 1);
+    let emitted: Vec<_> = captured
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            TelemetryRecord::CheckoutBranchParked(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(emitted.len(), 1, "{:?}", captured.records);
+    let r = &emitted[0];
+    assert_eq!(r.branch, "pr188-review");
+    assert_eq!(r.ref_name, "refs/heads/pr188-review");
+    assert_eq!(r.default_branch, "main");
+    assert_eq!(r.unpushed_commits, 2);
+    assert_eq!(r.from_sha, parked_head);
+    assert_eq!(r.to_sha, main_before);
+    assert!(r.rescue_ref.starts_with("refs/loom/rescue/"), "{}", r.rescue_ref);
+    assert!(r.has_provenance());
+
+    // Startup pass (no exporter yet) holds the record in memory and flushes it
+    // on the next exporting pass.
+    let fx2 = loom_fixture();
+    git(&fx2.host, &["checkout", "--quiet", "-b", "pr199-review"]);
+    fx2.commit_locally("src/other.rs");
+    let parked2 = fx2.head();
+    let mut mem2 = Memory::default();
+    let boot = without_global_sink(|| pass_at(&fx2, &knobs_pr_head(None), &mut mem2, much_later()));
+    assert_eq!(boot.parked_branches.len(), 1);
+    assert_eq!(boot.parked_branches[0].from_sha, parked2);
+
+    let (_, flushed) = capture(|| pass_at(&fx2, &Knobs::default(), &mut mem2, much_later()));
+    let flushed_parked: Vec<_> = flushed
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            TelemetryRecord::CheckoutBranchParked(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(flushed_parked.len(), 1, "{:?}", flushed.records);
+    assert_eq!(flushed_parked[0].branch, "pr199-review");
+    assert_eq!(flushed_parked[0].from_sha, parked2);
+}
+
+#[test]
+fn a_drifted_origin_url_is_repaired_and_fast_forwarded_in_one_pass() {
+    // Mirrors the loom-crew-2 incident (#16000): `remote.origin.url` was
+    // overwritten with `/ingress-origin`, causing `workspace_resync` to put
+    // the checkout into `backing_off` while `origin/main` froze.
+    let fx = loom_fixture();
+    let real_origin = git(&fx.host, &["config", "--local", "--get", "remote.origin.url"]);
+    let tip = fx.push("src/new.rs", "fn new() {}\n");
+    git(&fx.host, &["remote", "set-url", "origin", "/ingress-origin"]);
+
+    let knobs = Knobs {
+        backing_off: vec![fx.host.clone()],
+        expected_origin: Some(real_origin.clone()),
+        ..Knobs::default()
+    };
+    let mut memory = Memory::default();
+    let found = pass_at(&fx, &knobs, &mut memory, t0());
+
+    assert_eq!(only(&found).state, CheckoutState::FastForwarded, "{found:?}");
+    assert_eq!(fx.head(), tip, "fetched and fast-forwarded on the same pass");
+    assert_eq!(git(&fx.host, &["config", "--local", "--get", "remote.origin.url"]), real_origin);
+    let repaired = only_repair(&found, "origin-repaired");
+    assert_eq!(repaired.level, Level::Warn);
+    assert!(
+        !repaired.line.contains("/ingress-origin") && !repaired.line.contains(&real_origin),
+        "{}",
+        repaired.line
+    );
+
+    // A verified fetch breaks continuity even when the workspace still reports backoff.
+    let next = pass_at(&fx, &knobs, &mut memory, t0() + chrono::Duration::minutes(120));
+    assert_eq!(only(&next).state, CheckoutState::Current);
+    assert_eq!((next.probes, next.fetches), (0, 0));
+}
+
+#[test]
+fn a_repaired_origin_url_never_logs_the_embedded_credential() {
+    // An authenticated HTTPS origin pointing at the wrong repo must be repaired
+    // without its userinfo reaching the log line or the published transition.
+    let fx = loom_fixture();
+    let real_origin = git(&fx.host, &["config", "--local", "--get", "remote.origin.url"]);
+    let secret = "FAKE-NOT-A-REAL-TOKEN-0000";
+    git(
+        &fx.host,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("https://x-access-token:quote'{secret}@example.invalid/other/repo.git"),
+        ],
+    );
+
+    let knobs = Knobs {
+        expected_origin: Some(real_origin.clone()),
+        ..Knobs::default()
+    };
+    let found = pass_at(&fx, &knobs, &mut Memory::default(), Utc::now());
+
+    assert_eq!(git(&fx.host, &["config", "--local", "--get", "remote.origin.url"]), real_origin);
+    let repaired = only_repair(&found, "origin-repaired");
+    assert!(!repaired.line.contains("example.invalid/other/repo.git"), "{}", repaired.line);
+    for r in &found.transitions {
+        assert!(!r.line.contains(secret), "credential leaked: {}", r.line);
+    }
+    assert!(!format!("{found:?}").contains(secret), "credential leaked in report");
+}
+
+#[test]
+fn failed_origin_repair_omits_git_stderr_and_urls() {
+    let fx = loom_fixture();
+    let secret = "FAKE-ONLY-REPAIR-ERROR";
+    let old = format!("https://user:quote'{secret}@example.invalid/other/repo.git");
+    git(&fx.host, &["remote", "set-url", "origin", &old]);
+    // Git rejects set-url while its configuration is locked.
+    write(&fx.host.join(".git/config.lock"), "");
+    let found = pass(
+        &fx,
+        &Knobs {
+            expected_origin: Some(fx.origin.to_string_lossy().into_owned()),
+            ..Knobs::default()
+        },
+    );
+    assert_eq!(only(&found).state, CheckoutState::FetchFailed);
+    let repair = only_repair(&found, "repair-failed");
+    assert!(!repair.line.contains("config.lock"));
+    assert!(!format!("{found:?}").contains(secret));
+    assert_eq!(git(&fx.host, &["remote", "get-url", "origin"]), old);
+}
+
+#[test]
+fn credential_bearing_expected_origin_never_reaches_git_or_the_transition() {
+    use crate::fleet_sync::git_spawn_log;
+    let fx = loom_fixture();
+    let secret = "FAKE-EXPECTED-PASSWORD";
+    let url = format!("https://user:quote'{secret}@forge.invalid/acme/app.git");
+    assert!(super::super::canonical_origin_url(&url).is_none());
+    let before = git(&fx.host, &["remote", "get-url", "origin"]);
+    let found = pass(
+        &fx,
+        &Knobs {
+            expected_origin: Some(url),
+            ..Knobs::default()
+        },
+    );
+    assert_eq!(only(&found).state, CheckoutState::FetchFailed);
+    assert!(!format!("{found:?}").contains(secret));
+    assert_eq!(git(&fx.host, &["remote", "get-url", "origin"]), before);
+    assert!(!git_spawn_log::snapshot()
+        .iter()
+        .any(|r| r.root == fx.host.to_string_lossy()
+            && r.argv.iter().any(|arg| arg.contains(secret))));
+}
+
+#[test]
+fn repaired_origin_fetches_its_own_tip_before_using_a_cached_confirmation() {
+    let fx = loom_fixture();
+    let other = fx.base().join("other.git");
+    git(&fx.base(), &["clone", "--bare", fx.origin.to_str().unwrap(), "other.git"]);
+    let other_seed = fx.clone_as("other-seed");
+    git(&other_seed, &["remote", "set-url", "origin", other.to_str().unwrap()]);
+    write(&other_seed.join("other"), "from the previous repository");
+    git(&other_seed, &["add", "other"]);
+    git(&other_seed, &["commit", "-qm", "other tip"]);
+    git(&other_seed, &["push", "origin", "main"]);
+    let wrong = git(&other_seed, &["rev-parse", "HEAD"]);
+    git(&fx.host, &["remote", "set-url", "origin", other.to_str().unwrap()]);
+    git(&fx.host, &["fetch", "origin"]);
+    let base = fx.head();
+    let registered = fx.push("registered", "from the registered repository");
+    let mut knobs = Knobs {
+        expected_origin: Some(fx.origin.to_str().unwrap().to_owned()),
+        confirmed: Some(wrong.clone()),
+        network: false,
+        ..Knobs::default()
+    };
+    let offline = pass(&fx, &knobs);
+    assert_eq!(only(&offline).state, CheckoutState::FetchFailed);
+    assert_eq!(fx.head(), base);
+    assert_eq!(offline.fetches, 0);
+    knobs.network = true;
+    // Fresh pass memory simulates a restart with the repaired URL already on disk.
+    let online = pass(&fx, &knobs);
+    assert_eq!(only(&online).state, CheckoutState::FastForwarded, "{online:?}");
+    assert_eq!(online.fetches, 1);
+    assert_eq!(fx.head(), registered);
+    assert_ne!(fx.head(), wrong);
+}
+
+#[test]
+fn repair_replaces_only_the_effective_fetch_url_and_preserves_mirrors() {
+    let fx = loom_fixture();
+    let expected = fx.origin.to_str().unwrap();
+    git(&fx.host, &["remote", "set-url", "origin", "/ingress-origin"]);
+    git(&fx.host, &["remote", "set-url", "--add", "origin", expected]);
+    git(
+        &fx.host,
+        &[
+            "remote",
+            "set-url",
+            "--add",
+            "--push",
+            "origin",
+            "/push-mirror",
+        ],
+    );
+    let found = pass(
+        &fx,
+        &Knobs {
+            expected_origin: Some(expected.to_owned()),
+            ..Knobs::default()
+        },
+    );
+    only_repair(&found, "origin-repaired");
+    assert_eq!(
+        git(&fx.host, &["remote", "get-url", "--all", "origin"]),
+        format!("{expected}\n{expected}")
+    );
+    assert_eq!(git(&fx.host, &["remote", "get-url", "--push", "origin"]), "/push-mirror");
+}
+
+#[test]
+fn origin_repair_uses_the_registered_default_even_when_the_old_branch_exists() {
+    let fx = loom_fixture();
+    git(
+        &fx.base(),
+        &[
+            "clone",
+            "--bare",
+            fx.origin.to_str().unwrap(),
+            "registered.git",
+        ],
+    );
+    let registered = fx.base().join("registered.git");
+    let tip = fx.push("trunk.txt", "registered default\n");
+    git(
+        &fx.seed,
+        &[
+            "push",
+            registered.to_str().unwrap(),
+            "HEAD:refs/heads/trunk",
+        ],
+    );
+    git(&registered, &["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+    let knobs = Knobs {
+        expected_origin: Some(registered.to_str().unwrap().to_owned()),
+        ..Knobs::default()
+    };
+
+    let found = pass_at(&fx, &knobs, &mut Memory::default(), much_later());
+    assert_eq!(only(&found).branch.as_deref(), Some("trunk"), "{found:?}");
+    assert_eq!(
+        git(&fx.host, &["symbolic-ref", "refs/remotes/origin/HEAD"]),
+        "refs/remotes/origin/trunk"
+    );
+    assert_eq!(git(&fx.host, &["symbolic-ref", "--short", "HEAD"]), "trunk");
+    assert_eq!(fx.head(), tip);
+    assert!(!fx.host.join(".git/loom-origin-fetch-pending").exists());
+}
+
+#[test]
+fn origin_repair_recreates_a_missing_remote_and_its_default_branch() {
+    let fx = loom_fixture();
+    git(&fx.host, &["remote", "remove", "origin"]);
+    let tip = fx.push("registered.txt", "tip\n");
+    let knobs = Knobs {
+        expected_origin: Some(fx.origin.to_str().unwrap().to_owned()),
+        ..Knobs::default()
+    };
+    let found = pass(&fx, &knobs);
+    assert_eq!(only(&found).state, CheckoutState::FastForwarded, "{found:?}");
+    assert_eq!(
+        git(&fx.host, &["symbolic-ref", "refs/remotes/origin/HEAD"]),
+        "refs/remotes/origin/main"
+    );
+    assert_eq!(fx.head(), tip);
+    assert!(!fx.host.join(".git/loom-origin-fetch-pending").exists());
+}
+
+#[test]
+fn origin_repair_waits_for_a_usable_advertised_default_before_clearing_the_marker() {
+    let fx = loom_fixture();
+    let before = fx.head();
+    let tip = fx.push("registered.txt", "tip\n");
+    git(&fx.origin, &["branch", "release+temp", &tip]);
+    git(&fx.origin, &["symbolic-ref", "HEAD", "refs/heads/release+temp"]);
+    git(&fx.host, &["remote", "set-url", "origin", "/ingress-origin"]);
+    let knobs = Knobs {
+        expected_origin: Some(fx.origin.to_str().unwrap().to_owned()),
+        ..Knobs::default()
+    };
+    let marker = fx.host.join(".git/loom-origin-fetch-pending");
+    let held = pass(&fx, &knobs);
+    assert_eq!(only(&held).state, CheckoutState::FetchFailed, "{held:?}");
+    assert_eq!(held.fetches, 0);
+    assert_eq!(fx.head(), before);
+    assert!(marker.exists());
+
+    git(&fx.origin, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    let retried = pass(&fx, &knobs);
+    assert_eq!(only(&retried).state, CheckoutState::FastForwarded, "{retried:?}");
+    assert_eq!(fx.head(), tip);
+    assert!(!marker.exists());
+}
+
+#[test]
+fn origin_repair_restores_a_missing_url_without_reconfiguring_the_remote() {
+    let fx = loom_fixture();
+    let expected = fx.origin.to_str().unwrap();
+    let fetch = "+refs/heads/main:refs/remotes/origin/main";
+    git(&fx.host, &["config", "remote.origin.fetch", fetch]);
+    git(&fx.host, &["config", "remote.origin.pushurl", "/push-mirror"]);
+    git(&fx.host, &["config", "--unset-all", "remote.origin.url"]);
+    let tip = fx.push("registered.txt", "tip\n");
+    let found = pass(
+        &fx,
+        &Knobs {
+            expected_origin: Some(expected.to_owned()),
+            ..Knobs::default()
+        },
+    );
+    assert_eq!(only(&found).state, CheckoutState::FastForwarded, "{found:?}");
+    assert_eq!(git(&fx.host, &["remote", "get-url", "origin"]), expected);
+    assert_eq!(git(&fx.host, &["config", "--get-all", "remote.origin.fetch"]), fetch);
+    assert_eq!(git(&fx.host, &["remote", "get-url", "--push", "origin"]), "/push-mirror");
+    assert_eq!(fx.head(), tip);
+}
+
+#[test]
+fn an_instead_of_rewrite_that_still_fetches_elsewhere_holds_the_checkout() {
+    let fx = loom_fixture();
+    let expected = fx.origin.to_str().unwrap();
+    git(&fx.host, &["config", "url./other-origin.insteadOf", expected]);
+    let before = fx.head();
+    let found = pass(
+        &fx,
+        &Knobs {
+            expected_origin: Some(expected.to_owned()),
+            ..Knobs::default()
+        },
+    );
+    assert_eq!(only(&found).state, CheckoutState::FetchFailed);
+    only_repair(&found, "repair-failed");
+    assert!(!kinds(&found).contains(&"origin-repaired"));
+    assert_eq!(found.fetches, 0);
+    assert_eq!(fx.head(), before);
+}
+
+#[test]
+fn a_drifted_origin_url_is_left_alone_when_writes_are_disabled_or_held() {
+    let fx = loom_fixture();
+    let real_origin = git(&fx.host, &["config", "--local", "--get", "remote.origin.url"]);
+    git(&fx.host, &["remote", "set-url", "origin", "/ingress-origin"]);
+
+    for knobs in [
+        Knobs {
+            write: false,
+            network: false,
+            expected_origin: Some(real_origin.clone()),
+            ..Knobs::default()
+        },
+        Knobs {
+            held: Some("paused"),
+            network: false,
+            expected_origin: Some(real_origin.clone()),
+            ..Knobs::default()
+        },
+    ] {
+        let found = pass_at(&fx, &knobs, &mut Memory::default(), Utc::now());
+        assert!(!kinds(&found).contains(&"origin-repaired"), "{:?}", kinds(&found));
+        assert_eq!(
+            git(&fx.host, &["config", "--local", "--get", "remote.origin.url"]),
+            "/ingress-origin"
+        );
+        assert!(
+            found
+                .self_heal_left
+                .iter()
+                .any(|w| w.contains("origin URL mismatch left alone")),
+            "{:?}",
+            found.self_heal_left
+        );
+    }
+}
+
+#[test]
+fn origin_matching_accepts_ssh_and_https_for_the_same_repo_and_rejects_container_paths() {
+    use super::super::canonical_origin_url;
+    use super::super::self_heal::origin::origin_matches;
+
+    assert_eq!(
+        canonical_origin_url("git@github.com:2AMLogic/2am.git").as_deref(),
+        Some("https://github.com/2AMLogic/2am.git")
+    );
+    assert_eq!(
+        canonical_origin_url("https://github.com/2AMLogic/2am").as_deref(),
+        Some("https://github.com/2AMLogic/2am.git")
+    );
+    assert_eq!(canonical_origin_url("/ingress-origin"), None);
+    assert_eq!(canonical_origin_url("file:///tmp/repo.git"), None);
+
+    let expected = "https://github.com/2AMLogic/2am.git";
+    assert!(origin_matches("git@github.com:2AMLogic/2am.git", expected));
+    assert!(origin_matches("https://github.com/2amlogic/2am", expected));
+    assert!(origin_matches("ssh://git@github.com/2AMLogic/2am.git", expected));
+    assert!(!origin_matches(
+        "https://forge.invalid:8443/acme/app",
+        "https://forge.invalid:9443/acme/app"
+    ));
+    assert!(origin_matches(
+        "https://forge.invalid:443/acme/app",
+        "https://forge.invalid/acme/app"
+    ));
+    assert!(!origin_matches("/ingress-origin", expected));
+    assert!(!origin_matches("https://github.com/2AMLogic/other.git", expected));
+    assert!(!origin_matches("https://gitlab.example.com/2AMLogic/2am.git", expected));
 }

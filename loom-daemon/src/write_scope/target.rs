@@ -160,6 +160,11 @@ pub(crate) fn origin_nwo(remotes: &[Remote]) -> Option<String> {
         .map(|r| r.nwo.clone())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static REMOTE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Read a checkout's remotes (`git config --get-regexp '^remote\.'`). A
 /// checkout with no remotes, or a directory that is not a checkout, is empty.
 pub(crate) fn read_remotes(root: &std::path::Path) -> Vec<Remote> {
@@ -167,6 +172,8 @@ pub(crate) fn read_remotes(root: &std::path::Path) -> Vec<Remote> {
     cmd.args(["config", "--get-regexp", r"^remote\."])
         .current_dir(root)
         .stdin(std::process::Stdio::null());
+    #[cfg(test)]
+    REMOTE_READS.set(REMOTE_READS.get() + 1);
     match crate::cmd_out::run_command(cmd, std::time::Duration::from_secs(10)) {
         crate::cmd_out::CmdOutcome::Ran(o) if o.status.success() => {
             parse_remote_config(&String::from_utf8_lossy(&o.stdout))

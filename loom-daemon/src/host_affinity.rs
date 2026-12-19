@@ -51,8 +51,12 @@
 //!
 //! Two independent enforcement points consult this module:
 //!
-//! 1. [`crate::work_finder`]'s autonomous tick (the AC1/AC2 fix — a
-//!    non-matching host never claims the issue in the first place).
+//! 1. The step engine's weighing (`step_dispatch::item_draw::weigh`, the work
+//!    finder's only item dispatch path since #11909): an item whose
+//!    constraint does not name this host is weight 0 before the draw
+//!    (`Exclusion::HostConstraint`), so a non-matching host never claims the
+//!    issue in the first place (the AC1/AC2 fix; #16248 moved it here from
+//!    the retired `work_finder` tick's step 0b).
 //! 2. `loom-daemon dispatch <issue>` (the AC3 fix — an explicit operator
 //!    dispatch on a non-matching host refuses with a clear message unless
 //!    `--ignore-host-constraint` is passed).
@@ -120,6 +124,15 @@ impl HostConstraint {
             .map(String::as_str)
             .collect::<Vec<_>>()
             .join(" or ")
+    }
+
+    /// The INFO line's body for item `target` on `host_id`, a host the
+    /// constraint does not name: it names the required host(s) and this one,
+    /// in the retired finder's step 0b wording (#7456), so one phrase greps
+    /// across both engines. The caller prefixes `work_finder:`.
+    #[must_use]
+    pub fn skip_line(&self, target: u32, host_id: &str) -> String {
+        format!("skipping #{target} — requires host {}, this is {host_id}", self.describe())
     }
 }
 
@@ -412,5 +425,17 @@ mod tests {
     fn describe_a_single_host_is_just_the_host() {
         let constraint = host_constraint(&labels(&["loom:host:loom-worker-2"]), None);
         assert_eq!(constraint.describe(), "loom-worker-2");
+    }
+
+    // ---- the skip line (#16248) ----------------------------------------
+
+    #[test]
+    fn skip_line_names_the_required_hosts_and_this_host() {
+        let constraint =
+            host_constraint(&labels(&["loom:host:loom-worker-1", "loom:host:loom-worker-2"]), None);
+        assert_eq!(
+            constraint.skip_line(16182, "loom-crew-7"),
+            "skipping #16182 — requires host loom-worker-1 or loom-worker-2, this is loom-crew-7"
+        );
     }
 }

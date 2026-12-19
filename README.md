@@ -19,6 +19,18 @@ Loom spawns AI agents that claim issues, implement features, review PRs, and mer
 
 **Supported Forges**: GitHub | Gitea — Loom auto-detects your forge from the git remote URL. A forge abstraction layer — `defaults/scripts/lib/forge-helpers.sh` for shell scripts, plus the Rust `loom-daemon/src/forge_*.rs` modules for the daemon — makes the workflow identical regardless of forge.
 
+### The 2AM Logic Rig
+
+Five composable tools for agent-driven software and hardware engineering — **[2amlogic.com/rig](https://2amlogic.com/rig)**. All five install side by side in the same repository.
+
+| Tool | Role |
+| :--- | :--- |
+| **[`loom`](https://github.com/2AMLogic/loom)** *(this repo)* | Forge loop — Rust-daemon worktree isolation, 4-lane label state machine, and adversarial PR review |
+| **[`anvil`](https://github.com/2AMLogic/anvil)** | Artifact convergence — filesystem-versioned multi-critic drafting and audit across 24 document skills |
+| **[`squad`](https://github.com/2AMLogic/squad)** | Cross-harness room — zero-daemon SQLite WAL chat, shared goals, and evidence-gated Science Cards |
+| **[`loom-guard`](https://github.com/2AMLogic/loom-guard)** | Shell referee — stateless Rust `PreToolUse` destructive-command guard (`brush-parser` AST, 58 rules) |
+| **[`repo`](https://github.com/2AMLogic/repo)** | Repository hygiene — audit, public-surface scrub, CI optimization, and release skills |
+
 ## Quick Start
 
 Loom's [operating modes](docs/operating-modes.md) distinguish fleet operation,
@@ -189,7 +201,7 @@ stateDiagram-v2
 
 ## Forge Support
 
-Loom's forge abstraction layer — `defaults/scripts/lib/forge-helpers.sh` plus the Rust `loom-daemon/src/forge_listing.rs`, `forge_cached_list.rs`, `forge_parser.rs`, and `forge_cmd.rs` modules — provides a unified interface across forges. All orchestration features — label-driven workflows, issue claiming, PR review, auto-merge — work identically on both platforms.
+Loom's forge abstraction layer — `defaults/scripts/lib/forge-helpers.sh` plus the Rust `loom-daemon/src/forge_listing.rs`, `forge_cached_list.rs`, and `forge_cmd.rs` modules — provides a unified interface across forges. All orchestration features — label-driven workflows, issue claiming, PR review, auto-merge — work identically on both platforms.
 
 | Feature | GitHub | Gitea |
 |---------|--------|-------|
@@ -230,6 +242,19 @@ executable, so there is no `./loom-daemon` to run):
 ```bash
 loom-daemon init /path/to/your/repo
 ```
+
+To share one Loom installation across several repositories on a host, install
+the payload on the host and link each repository to its release channel.
+Run the first command once per host and the second for each repository.
+
+```bash
+./install.sh --host --channel stable
+./install.sh --link=stable /path/to/your/repo
+```
+
+Each host that uses a linked checkout needs the same link root and channel.
+See [Linked install mode](docs/design/linked-install-mode.md) for the layout
+and how to switch versions.
 
 ### What Gets Installed
 
@@ -314,12 +339,12 @@ Sweep is self-contained — there is no separate daemon to start. Checkpoints un
 For autonomous multi-account batches, run the Rust `loom-daemon` and enqueue sweeps against it from any Claude Code session:
 
 ```text
-mcp__loom__dispatch_sweep    # detach one token-rotated sweep per issue
+mcp__loom__dispatch_sweep    # dispatch one sweep per issue
 mcp__loom__list_sweeps       # inspect running sweeps
 mcp__loom__cancel_sweep      # cancel a running sweep
 ```
 
-Each dispatched sweep runs in its own detached process and picks its own OAuth token via `spawn-claude.sh` for multi-account rotation. By default the daemon is **not** a work generator — work arrives only via `dispatch_sweep` and the cron workflows. Three opt-in, default-off subsystems let it generate its own work when enabled: the autonomous work finder, the epic supervisor, and the role runner. Periodic support roles run either through that daemon-native role runner (`autonomous.roleRunner.enabled=true`, preferred — same rotated token pool as sweeps) or through the [GitHub Actions cron workflows](.github/workflows/) for Champion / Curator / Judge / Auditor / Guide (opt-in per workflow, single static key, no rotation). See [`.loom/docs/daemon-reference.md`](.loom/docs/daemon-reference.md) for the full MCP surface and the `autonomous` config block.
+Each dispatched sweep runs in its own detached process. A native worker runs the lifecycle phases in sequence. Claude sweeps use `spawn-claude.sh` for multi-account OAuth rotation. By default the daemon is **not** a work generator — work arrives only via `dispatch_sweep` and the cron workflows. Three opt-in, default-off subsystems let it generate its own work when enabled: the autonomous work finder, the epic supervisor, and the role runner. Periodic support roles run either through that daemon-native role runner (`autonomous.roleRunner.enabled=true`, preferred — same rotated token pool as sweeps) or through the [GitHub Actions cron workflows](.github/workflows/) for Champion / Curator / Judge / Auditor / Guide (opt-in per workflow, single static key, no rotation). See [`.loom/docs/daemon-reference.md`](.loom/docs/daemon-reference.md) for the full MCP surface and the `autonomous` config block.
 
 > The legacy `spawn-loop.sh` was **removed in v0.11.0** — use `loom-daemon` + `mcp__loom__dispatch_sweep` instead. See the [migration guide](docs/migration/v0.10.0-shepherd-deprecation.md).
 
@@ -370,7 +395,6 @@ gh pr create --label "loom:review-requested"
 |-----------|----------|
 | [`mcp-loom/`](mcp-loom/README.md) | Unified Loom MCP server for Claude Code integration |
 | `2AMLogic/loom-ui` | Fleet observability backend (Cloudflare Workers) and web dashboard (moved out of this repo) |
-| [`loom-api/`](loom-api/README.md) | REST API server for external access to Loom analytics data |
 | [`examples/`](examples/README.md) | Example Loom workspace configurations |
 | [`quickstarts/`](quickstarts/README.md) | Pre-configured project templates for common use cases |
 | [`docker/`](docker/README.md) | `loom-worker` pinned base image for fleet workers |
@@ -413,7 +437,7 @@ See [DEVELOPMENT.md](docs/guides/development.md) for complete guidelines.
 
 ## Releasing
 
-Releases are driven by `/repo:release` — install [repo](https://github.com/rjwalters/repo) for the release command. It runs the full methodology (pre-flight/CI gate, CHANGELOG completeness and version-drift gates, semver decision, tag, GitHub Release) and detects and honors Loom's bundled `scripts/version.sh` as its first-priority version tool:
+Releases are driven by `/repo:release` — install [repo](https://github.com/2AMLogic/repo) for the release command. It runs the full methodology (pre-flight/CI gate, CHANGELOG completeness and version-drift gates, semver decision, tag, GitHub Release) and detects and honors Loom's bundled `scripts/version.sh` as its first-priority version tool:
 
 ```bash
 ./scripts/version.sh bump patch --tag   # underlying mechanics; /repo:release orchestrates these

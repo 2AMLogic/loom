@@ -122,12 +122,8 @@ fn load_state(path: &Path) -> Option<LifecycleState> {
 /// never the daemon.
 fn save_state(path: &Path, state: &LifecycleState) {
     let write = || -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(state).map_err(std::io::Error::other)?)?;
-        std::fs::rename(&tmp, path)
+        let body = serde_json::to_vec(state).map_err(std::io::Error::other)?;
+        crate::fs_util::write_atomic(path, &body, crate::fs_util::AtomicOpts::default())
     };
     if let Err(e) = write() {
         log::warn!("daemon lifecycle state not saved to {}: {e}", path.display());

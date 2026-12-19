@@ -14,19 +14,15 @@ pub(super) async fn dispatch_sweep_nonblocking(
     force: bool,
     origin: crate::sweep_registry::DispatchOrigin,
 ) -> Response {
-    // GitHub rate-limit circuit breaker (#4429/#4440/#4666) — unchanged.
-    if let Some(refusal) = rate_limit_dispatch_refusal(
-        &kind,
-        crate::rate_limit_breaker::global_snapshot().as_ref(),
-        force,
-    ) {
-        return refusal;
-    }
-    // Dispatch-only resolution (Issue #4299) — unchanged.
-    let target = match resolve_dispatch_registry(
+    // GitHub rate-limit circuit breaker (#4429/#4440/#4666), then
+    // dispatch-only resolution (Issue #4299) — unchanged, and shared with
+    // `handle_request`'s synchronous fallback (#15850).
+    let target = match resolve_dispatch_target_with_breaker(
         sweep_registry,
         workspace_pool,
         workspace_root.as_deref(),
+        &kind,
+        force,
     ) {
         Ok(target) => target,
         Err(response) => return response,
@@ -50,37 +46,18 @@ pub(super) async fn dispatch_sweep_nonblocking(
         Ok(Err(error)) => return dispatch_error_response(&kind, error),
         Err(error) => return dispatch_error_response(&kind, error.into()),
     };
-    // Phase 1: headroom advisory + model resolution (both unchanged from the
-    // previous arm) under a short registry lock, then `begin_issue_dispatch`
-    // — the guard chain, claim lock, label flip, dispatch stagger and
-    // `Command::spawn()` — which takes the registry lock only for its
-    // in-memory/local steps and releases it around every forge `gh` call and
-    // sleep (#9573; lock-scope audit in `sweep_registry::dispatch::registry_access`).
+    // Phase 1: headroom advisory (unchanged, and the helper `handle_request`'s
+    // synchronous fallback shares, #15850) under a short registry lock, then
+    // `begin_issue_dispatch` — the guard chain, claim lock, label flip,
+    // dispatch stagger and `Command::spawn()` — which takes the registry lock
+    // only for its in-memory/local steps and releases it around every forge
+    // `gh` call and sleep (#9573; lock-scope audit in
+    // `sweep_registry::dispatch::registry_access`).
     {
         let mut sr = target
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let repo_root = sr.config().workspace_root.clone();
-
-        let headroom = assess_dispatch_headroom(&mut sr, &repo_root);
-        let low_headroom = dispatch_would_meet_or_exceed_headroom(&headroom);
-        emit_dispatch_headroom_advisory_on_change(
-            event_bus,
-            &repo_root,
-            low_headroom,
-            &headroom,
-            &kind,
-        );
-
-        log::info!(
-            "dispatch_sweep: {:?}; \
-             headroom occupancy={} dynamic_cap={} (tokens={} [informational \
-             only, not capacity-limiting since #5270])",
-            kind,
-            headroom.occupancy,
-            headroom.dynamic_cap,
-            headroom.token_axis_limit
-        );
+        record_dispatch_headroom_advisory(&mut sr, event_bus, &kind);
     }
     let begin_outcome = {
         let begin_target = target.clone();

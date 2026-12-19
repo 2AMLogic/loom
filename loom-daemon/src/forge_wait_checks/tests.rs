@@ -214,6 +214,7 @@ fn opts(timeout: u64) -> Opts {
     Opts {
         timeout: Duration::from_secs(timeout),
         required_only: false,
+        require_configured: false,
         settle_red: false,
         base: None,
         min_interval: DEFAULT_MIN_INTERVAL,
@@ -474,6 +475,35 @@ fn required_only_settles_on_required_checks_and_ignores_informational_red() {
     f.runs(SHA, &[run("Backend", "completed", Some("timed_out"))]);
     let red = go(&f, Selector::Pr(42), &o, &mut FakeClock::new());
     assert_eq!(red.sentinel(), format!("LOOM-CHECKS-RED {SHA} Backend"));
+}
+
+#[test]
+fn protected_ci_requires_a_report_from_every_configured_ci_context() {
+    let f = Forge::new();
+    let mut o = opts(0);
+    o.required_only = true;
+    o.require_configured = true;
+    let auth = crate::forge_merge_queue::authz::REQUIRED_CHECK_CONTEXT;
+    f.runs(
+        SHA,
+        &[
+            run("CI", "completed", Some("success")),
+            run(auth, "completed", Some("failure")),
+        ],
+    );
+    for empty in [&[][..], &[auth][..]] {
+        f.required(empty);
+        assert!(matches!(go(&f, Selector::Pr(42), &o, &mut FakeClock::new()), Outcome::Error(_)));
+    }
+    f.required(&["CI", "lint", auth]);
+    assert!(
+        matches!(go(&f, Selector::Pr(42), &o, &mut FakeClock::new()), Outcome::Timeout { pending, .. } if pending == ["lint"])
+    );
+    f.required(&["CI", auth]);
+    assert_eq!(
+        go(&f, Selector::Pr(42), &o, &mut FakeClock::new()),
+        Outcome::Green { sha: SHA.into() }
+    );
 }
 
 #[test]
@@ -1247,6 +1277,136 @@ fn an_outstanding_run_keeps_the_wait_pending() {
 }
 
 // ---------------------------------------------------------------------------
+// #17354: a later skipped run must not hide an earlier failure
+// ---------------------------------------------------------------------------
+
+const SMOKE: &str = "PDK-gated harness smoke test";
+
+/// The sky130-ldo#982 records: a label-gated job failed on the run its label
+/// fired (48547433580); a later label write ran the workflow again and
+/// skipped the job (48547476435). The newer `skipped` row replaced the failed
+/// one, and the wait settled GREEN on a red head.
+#[test]
+fn a_later_skipped_run_never_hides_an_earlier_failure() {
+    let job_url = "https://github.com/o/r/actions/runs/48547433580/job/1";
+    for old in ["failure", "timed_out"] {
+        for o in [opts(0), settled(0)] {
+            let f = Forge::new();
+            f.runs(
+                SHA,
+                &[
+                    job(SMOKE, old, 1, 48547433580, 1),
+                    job(SMOKE, "skipped", 2, 48547476435, 2),
+                ],
+            );
+            serve_flows(
+                &f,
+                vec![
+                    flow(48547433580, 1, "2026-12-10T10:00:00Z", "completed", Some(old)),
+                    flow(48547476435, 2, "2026-12-10T10:00:05Z", "completed", Some("skipped")),
+                ],
+            );
+            let got = go(&f, Selector::Pr(42), &o, &mut FakeClock::new());
+            assert_eq!(got.sentinel(), format!("LOOM-CHECKS-RED {SHA} {SMOKE}"), "{old}");
+            // The detail names the failed job's own run, not its skipped sibling.
+            assert_eq!(got.detail(), vec![format!("{SMOKE}\t{job_url}\t48547433580")], "{old}");
+        }
+    }
+}
+
+/// Per ROW, not per run: the later run succeeded overall, but skipped the job
+/// that failed. Nothing re-reported that job, so its failure stands.
+#[test]
+fn a_skipped_job_in_a_successful_later_run_still_reads_red() {
+    for flip in [false, true] {
+        let f = Forge::new();
+        let (mut rows, mut flows) = (
+            vec![
+                job(SMOKE, "failure", 1, 100, 1000),
+                job("Lint", "success", 1, 100, 1001),
+                job(SMOKE, "skipped", 2, 101, 1010),
+                job("Lint", "success", 2, 101, 1011),
+            ],
+            vec![
+                flow(100, 1, "2026-12-10T10:00:00Z", "completed", Some("failure")),
+                flow(101, 2, "2026-12-10T10:00:05Z", "completed", Some("success")),
+            ],
+        );
+        if flip {
+            rows.reverse();
+            flows.reverse();
+        }
+        f.runs(SHA, &rows);
+        serve_flows(&f, flows);
+        let got = go(&f, Selector::Pr(42), &settled(0), &mut FakeClock::new());
+        let Outcome::Red { failed, .. } = got else {
+            panic!("expected RED, got {got:?}");
+        };
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!((failed[0].name.as_str(), failed[0].run_id.as_str()), (SMOKE, "100"));
+    }
+}
+
+/// The case #17354 left open, decided: a skipped run is not the re-run that
+/// settles a cancellation. The cancelled row stays and holds the wait —
+/// `TIMEOUT`, never GREEN and never RED — as for any unreplaced cancellation.
+#[test]
+fn a_later_skipped_run_does_not_settle_a_cancellation() {
+    for o in [opts(0), settled(0)] {
+        let f = Forge::new();
+        f.runs(
+            SHA,
+            &[
+                job(SMOKE, "cancelled", 1, 100, 1000),
+                job(SMOKE, "skipped", 2, 101, 1010),
+            ],
+        );
+        serve_flows(
+            &f,
+            vec![
+                flow(100, 1, "2026-12-10T10:00:00Z", "completed", Some("cancelled")),
+                flow(101, 2, "2026-12-10T10:00:05Z", "completed", Some("skipped")),
+            ],
+        );
+        let got = go(&f, Selector::Pr(42), &o, &mut FakeClock::new());
+        assert_eq!(
+            got,
+            Outcome::Timeout {
+                sha: SHA.into(),
+                pending: vec![SMOKE.into()]
+            }
+        );
+    }
+}
+
+/// #14571 still holds beside the new rule: once a later run actually reports
+/// the job green, the cancelled and the skipped rows both stand behind it.
+#[test]
+fn a_real_replacement_still_settles_green_after_a_skipped_run() {
+    let f = Forge::new();
+    f.runs(
+        SHA,
+        &[
+            job(SMOKE, "cancelled", 1, 100, 1000),
+            job(SMOKE, "skipped", 2, 101, 1010),
+            job(SMOKE, "failure", 3, 102, 1020),
+            job(SMOKE, "success", 4, 103, 1030),
+        ],
+    );
+    serve_flows(
+        &f,
+        vec![
+            flow(100, 1, "2026-12-10T10:00:00Z", "completed", Some("cancelled")),
+            flow(101, 2, "2026-12-10T10:00:05Z", "completed", Some("skipped")),
+            flow(102, 3, "2026-12-10T10:00:09Z", "completed", Some("failure")),
+            flow(103, 4, "2026-12-10T10:00:13Z", "completed", Some("success")),
+        ],
+    );
+    let got = go(&f, Selector::Pr(42), &opts(0), &mut FakeClock::new());
+    assert_eq!(got, Outcome::Green { sha: SHA.into() });
+}
+
+// ---------------------------------------------------------------------------
 // #13940: a startup-failed run owns no check runs — RED, not an absence
 // ---------------------------------------------------------------------------
 
@@ -1556,6 +1716,9 @@ fn queued_rows_under_a_run_that_has_not_failed_stay_pending() {
 
 /// Only the failed run's own suite is stranded: a queued row under a live
 /// run beside it stays pending, and a failure elsewhere does not turn it RED.
+/// Under `--settle-red` the stranded failure is reported at once (#15946:
+/// its run is terminal, so its log is readable) — naming `lint` alone, never
+/// `build`.
 #[test]
 fn a_queued_row_in_another_suite_is_not_stranded_by_a_failed_run() {
     let f = Forge::new();
@@ -1570,13 +1733,7 @@ fn a_queued_row_in_another_suite_is_not_stranded_by_a_failed_run() {
     live["workflow_id"] = json!(8);
     serve_runs(&f, &[wrun(300, 9, "completed", Some("startup_failure")), live]);
     let o = go(&f, Selector::Pr(42), &settle(0), &mut FakeClock::new());
-    assert_eq!(
-        o,
-        Outcome::Timeout {
-            sha: SHA.into(),
-            pending: vec!["build".into()]
-        }
-    );
+    assert_eq!(o.sentinel(), format!("LOOM-CHECKS-RED {SHA} lint"));
 }
 
 /// Doubt leaves the row pending (the safe direction is unchanged): an
@@ -1638,10 +1795,14 @@ fn settle(timeout: u64) -> Opts {
 }
 
 /// #12011, the PR #11974 replay: one leg is red while the rest still run.
-/// Without `--settle-red` that is RED on the first poll; with it, a snapshot
-/// is TIMEOUT naming what still runs, plus a stderr note naming the failure.
+/// Without `--settle-red` that is RED on the first poll — and since the
+/// 2026-11-30 operator ruling (#15946) with it too: the failing job has
+/// completed, so its log is readable through the API and the verdict can
+/// name its test. Nothing was held back, so there is no `--settle-red` note.
+/// A snapshot where nothing has failed yet is still `TIMEOUT`, with no such
+/// note either (the note names a failure, never a wait).
 #[test]
-fn settle_red_snapshot_of_a_partial_run_is_timeout_with_an_already_failing_note() {
+fn settle_red_snapshot_of_a_partial_run_is_red_once_a_job_completed_failed() {
     let partial = [
         run("Rust Unit Tests (2/3)", "completed", Some("failure")),
         run("Rust Unit Tests (1/3)", "in_progress", None),
@@ -1654,23 +1815,213 @@ fn settle_red_snapshot_of_a_partial_run_is_timeout_with_an_already_failing_note(
     let f = Forge::new();
     f.runs(SHA, &partial);
     let (o, notes) = wait(&mut f.reads(), &Selector::Pr(42), &settle(0), &mut FakeClock::new());
+    assert_eq!(o.sentinel(), format!("LOOM-CHECKS-RED {SHA} Rust Unit Tests (2/3)"));
+    assert_eq!(
+        o.detail(),
+        vec![
+            "Rust Unit Tests (2/3)\thttps://github.com/o/r/runs/Rust Unit Tests (2/3)\t555"
+                .to_string()
+        ]
+    );
+    assert!(!notes.iter().any(|n| n.contains("--settle-red")), "{notes:?}");
+
+    let f = Forge::new();
+    f.runs(
+        SHA,
+        &[
+            run("Rust Unit Tests (2/3)", "in_progress", None),
+            run("Rust Unit Tests (1/3)", "in_progress", None),
+        ],
+    );
+    let (o, notes) = wait(&mut f.reads(), &Selector::Pr(42), &settle(0), &mut FakeClock::new());
     assert_eq!(
         o,
         Outcome::Timeout {
             sha: SHA.into(),
-            pending: vec!["Rust Unit Tests (1/3)".into()]
+            pending: vec![
+                "Rust Unit Tests (1/3)".into(),
+                "Rust Unit Tests (2/3)".into()
+            ]
+        }
+    );
+    assert!(!notes.iter().any(|n| n.contains("--settle-red")), "{notes:?}");
+}
+
+/// A check-run row of workflow run `run`: the rollup reads a row's run from
+/// its `details_url` (#15946).
+fn in_run(name: &str, status: &str, conclusion: Option<&str>, run: u64) -> Value {
+    let url = format!("https://github.com/o/r/actions/runs/{run}/job/1");
+    json!({"name": name, "status": status, "conclusion": conclusion, "id": 1,
+           "html_url": url, "details_url": url})
+}
+
+/// #15946: under `--settle-red` a failure whose own run has finished is RED
+/// while a check in ANOTHER run is still going. `gh run view <run>
+/// --log-failed` reads that one run, and it is complete. The unrelated run
+/// used to hold the verdict to `TIMEOUT` on every pass: one empty Judge step
+/// per re-dispatch, beside a check that runs for over an hour. As before
+/// (#12022) the red needs no required-context lookup.
+#[test]
+fn settle_red_is_red_once_the_failing_run_finishes_while_another_run_is_pending() {
+    for timeout in [0, 1800] {
+        for (required_only, lookup_fails) in [(false, false), (true, false), (false, true)] {
+            let f = Forge::new();
+            if lookup_fails {
+                f.required_fails();
+            }
+            f.runs(
+                SHA,
+                &[
+                    in_run("Rust Unit Tests (2/5)", "completed", Some("failure"), 46248087793),
+                    in_run("tools", "in_progress", None, 46261570701),
+                ],
+            );
+            let mut o = settle(timeout);
+            o.required_only = required_only;
+            let (out, notes) = wait(&mut f.reads(), &Selector::Pr(42), &o, &mut FakeClock::new());
+            let case =
+                format!("timeout={timeout} required_only={required_only} lookup={lookup_fails}");
+            assert_eq!(
+                out.sentinel(),
+                format!("LOOM-CHECKS-RED {SHA} Rust Unit Tests (2/5)"),
+                "{case}"
+            );
+            assert_eq!(
+                out.detail(),
+                vec![
+                    "Rust Unit Tests (2/5)\thttps://github.com/o/r/actions/runs/46248087793/job/1\t46248087793"
+                        .to_string()
+                ],
+                "{case}"
+            );
+            // Settled on the first poll: nothing is waited out.
+            assert_eq!(f.polls(), 1, "{case}: {:#?}", f.calls());
+            assert!(!notes.iter().any(|n| n.contains("--settle-red")), "{case}: {notes:?}");
+        }
+    }
+}
+
+/// #15946 (operator ruling 2026-11-30): a pending check in the SAME run as
+/// the failure no longer holds the verdict. That run is in progress, so
+/// `gh run view --log-failed` refuses, but the failed job has completed and
+/// `GET …/actions/jobs/<job_id>/logs` serves its log (measured 2026-11-30) —
+/// the Judge reads it through the API and names the test. This is the
+/// gf180-parasynth PR #2053 shape (failed legs beside an hour-long `tools`
+/// job): it used to be `TIMEOUT` on every pass, eight empty Judge steps in a
+/// row. As before (#12022) the red needs no required-context lookup.
+#[test]
+fn settle_red_is_red_on_a_mid_run_failure_with_a_pending_check_in_the_failing_run() {
+    for timeout in [0, 1800] {
+        for (required_only, lookup_fails) in [(false, false), (true, false), (false, true)] {
+            let f = Forge::new();
+            if lookup_fails {
+                f.required_fails();
+            }
+            f.runs(
+                SHA,
+                &[
+                    in_run("Rust Unit Tests (2/5)", "completed", Some("failure"), 46261570701),
+                    in_run("Rust Unit Tests (1/5)", "in_progress", None, 46261570701),
+                    in_run("tools", "in_progress", None, 46248087793),
+                ],
+            );
+            let mut o = settle(timeout);
+            o.required_only = required_only;
+            let (out, notes) = wait(&mut f.reads(), &Selector::Pr(42), &o, &mut FakeClock::new());
+            let case =
+                format!("timeout={timeout} required_only={required_only} lookup={lookup_fails}");
+            assert_eq!(
+                out.sentinel(),
+                format!("LOOM-CHECKS-RED {SHA} Rust Unit Tests (2/5)"),
+                "{case}"
+            );
+            assert_eq!(
+                out.detail(),
+                vec![
+                    "Rust Unit Tests (2/5)\thttps://github.com/o/r/actions/runs/46261570701/job/1\t46261570701"
+                        .to_string()
+                ],
+                "{case}"
+            );
+            assert_eq!(f.polls(), 1, "{case}: settled on the first poll: {:#?}", f.calls());
+            assert!(!notes.iter().any(|n| n.contains("--settle-red")), "{case}: {notes:?}");
+        }
+    }
+}
+
+/// #15946: a failing check no Actions read can address fails closed — a
+/// failed non-Actions check beside a pending Actions one waits on it. A
+/// pending legacy status beside a failed Actions check does not hold it any
+/// more (operator ruling 2026-11-30): the failed job's log is readable
+/// whatever else is pending, so the run of the pending row no longer matters.
+#[test]
+fn settle_red_fails_closed_when_a_run_cannot_be_determined() {
+    let f = Forge::new();
+    f.runs(SHA, &[in_run("lint", "completed", Some("failure"), 46248087793)]);
+    f.serve(
+        &status_url(SHA),
+        &json!({"statuses": [{"context": "ci/legacy", "state": "pending"}], "total_count": 1}),
+    );
+    let (o, notes) = wait(&mut f.reads(), &Selector::Pr(42), &settle(0), &mut FakeClock::new());
+    assert_eq!(o.sentinel(), format!("LOOM-CHECKS-RED {SHA} lint"));
+    assert!(!notes.iter().any(|n| n.contains("--settle-red")), "{notes:?}");
+
+    let f = Forge::new();
+    let external = json!({"name": "lint", "status": "completed", "conclusion": "failure", "id": 1,
+           "html_url": "https://ci.example/build/9", "details_url": "https://ci.example/build/9"});
+    f.runs(SHA, &[external, in_run("tools", "in_progress", None, 46261570701)]);
+    let (o, notes) = wait(&mut f.reads(), &Selector::Pr(42), &settle(0), &mut FakeClock::new());
+    assert_eq!(
+        o,
+        Outcome::Timeout {
+            sha: SHA.into(),
+            pending: vec!["tools".into()]
+        }
+    );
+    assert_eq!(notes, vec!["wait-checks: --settle-red: already failing: lint".to_string()]);
+}
+
+/// #15946: one failure no Actions read can address holds the whole verdict,
+/// addressable failures beside it included (fail closed): the red names
+/// every failing check, and that one cannot be read while its siblings run.
+#[test]
+fn settle_red_fails_closed_when_any_failing_check_has_no_actions_run() {
+    let f = Forge::new();
+    f.runs(
+        SHA,
+        &[
+            in_run("Rust Unit Tests (2/5)", "completed", Some("failure"), 46261570701),
+            in_run("tools", "in_progress", None, 46261570701),
+        ],
+    );
+    f.serve(
+        &status_url(SHA),
+        &json!({"statuses": [{"context": "ci/legacy", "state": "failure"}], "total_count": 1}),
+    );
+    let (o, notes) = wait(&mut f.reads(), &Selector::Pr(42), &settle(0), &mut FakeClock::new());
+    assert_eq!(
+        o,
+        Outcome::Timeout {
+            sha: SHA.into(),
+            pending: vec!["tools".into()]
         }
     );
     assert_eq!(
         notes,
-        vec!["wait-checks: --settle-red: already failing: Rust Unit Tests (2/3)".to_string()]
+        vec![
+            "wait-checks: --settle-red: already failing: Rust Unit Tests (2/5),ci/legacy"
+                .to_string()
+        ]
     );
 }
 
-/// Under `--settle-red` the wait keeps polling past the first failure and
-/// reports RED once the run has finished, naming the run id for the log.
+/// #15946 (operator ruling 2026-11-30): in a waiting run too, not only a
+/// snapshot, a completed failure is RED on the first poll while its run is
+/// still going. The wait used to poll until the run finished (four polls
+/// here); the failed job's log is readable through the API before that, so
+/// the sibling's completion is never awaited.
 #[test]
-fn settle_red_waits_for_the_run_to_finish_then_is_red() {
+fn settle_red_is_red_on_a_mid_run_completed_failure_without_waiting_for_the_run() {
     let f = Forge::new();
     f.required(&[]);
     f.runs(
@@ -1680,6 +2031,7 @@ fn settle_red_waits_for_the_run_to_finish_then_is_red() {
             run("Rust Unit Tests (1/3)", "in_progress", None),
         ],
     );
+    // Never reached: the wait settles before the clock first sleeps.
     let mut clock = FakeClock::new().at(100, || {
         f.runs(
             SHA,
@@ -1691,7 +2043,7 @@ fn settle_red_waits_for_the_run_to_finish_then_is_red() {
     });
     let o = go(&f, Selector::Pr(42), &settle(1800), &mut clock);
     assert_eq!(o.sentinel(), format!("LOOM-CHECKS-RED {SHA} Rust Unit Tests (2/3)"));
-    assert_eq!(f.polls(), 4);
+    assert_eq!(f.polls(), 1, "{:#?}", f.calls());
 }
 
 /// #12022: under `--settle-red` a finished red does not wait on the required

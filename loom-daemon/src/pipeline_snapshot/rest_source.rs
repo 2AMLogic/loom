@@ -4,7 +4,7 @@
 //! queries per root on every cache miss — ~500 GraphQL requests per miss on a
 //! ~58-root fleet, with no conditional-request escape hatch. This module
 //! serves every *label* count from
-//! [`forge_listing::list_issues_cached_persistent`] instead: one conditional
+//! [`forge_listing::list_issues_cached_persistent_as`] instead: one conditional
 //! REST listing per label, split client-side by `is_pull_request`, which is a
 //! **free `304`** when the label's row set is unchanged. The disk-persistent
 //! variant is required because `serve`, `status --pipeline` and `health` are

@@ -20,7 +20,7 @@ use crate::observability::runtime_usage::spans::{append_new, model_usage_spans, 
 use crate::script_helpers::sweep_experiment::ModelUsageTotals;
 use crate::telemetry::trace::journal::Journal;
 use crate::telemetry::trace::store::TraceStore;
-use crate::telemetry::trace::{SpanRecord, TraceAttributes};
+use crate::telemetry::trace::{SpanName, SpanRecord, TraceAttributes};
 
 /// The `loom.runtime` a tick's usage spans carry (2am#4393): the resolved
 /// runtime when one is known, else `claude` when the tokens came from Claude
@@ -47,9 +47,36 @@ pub fn journal_execution(
     billing: Option<&LlmBilling>,
     rows: &[ModelUsageTotals],
 ) {
-    let spans = execution_usage(trace, role, ended_at, runtime, billing, rows, &Pricing::active());
+    let mut spans =
+        execution_usage(trace, role, ended_at, runtime, billing, rows, &Pricing::active());
     let store = TraceStore::new(root);
     let journal = Journal::for_context(&store.path(root, &trace.execution));
+    // #15291/#15418: the seat the tick's launches agree on, read off their
+    // `loom.runtime.run` spans (stamped by the launcher, or carried back to
+    // the run span by the `tokens select` that drew it).
+    if let Ok(completed) = journal.completed() {
+        let trace_spans: Vec<SpanRecord> = completed
+            .into_iter()
+            .filter(|span| span.context.trace_id == trace.context.trace_id)
+            .collect();
+        let runs: Vec<SpanRecord> = trace_spans
+            .iter()
+            .filter(|span| span.name == SpanName::RuntimeRun)
+            .cloned()
+            .collect();
+        for span in &mut spans {
+            crate::observability::llm_account::stamp_agreed(
+                &mut span.attributes,
+                runs.iter().map(|run| &run.attributes),
+            );
+            crate::observability::runtime_usage::stamp_trace_context(
+                &mut span.attributes,
+                &trace_spans,
+                &runs,
+            );
+            *span = span.clone().bounded();
+        }
+    }
     if let Err(error) = append_new(&journal, spans) {
         log::warn!("role_tick_telemetry: {role} tick usage not journalled (#9303): {error}");
     }
@@ -85,6 +112,10 @@ pub fn missing_span(
     let mut common = TraceAttributes::new();
     common.insert("loom.role".into(), role.to_string());
     common.insert("loom.sweep_id".into(), trace.execution.clone());
+    common.insert(
+        "loom.lane".into(),
+        crate::observability::runtime_usage::lane_for_execution(&trace.execution).to_string(),
+    );
     if let Some(runtime) = runtime {
         common.insert("loom.runtime".into(), runtime.to_string());
     }
@@ -111,6 +142,10 @@ pub fn execution_usage(
     let mut common = TraceAttributes::new();
     common.insert("loom.role".into(), role.to_string());
     common.insert("loom.sweep_id".into(), trace.execution.clone());
+    common.insert(
+        "loom.lane".into(),
+        crate::observability::runtime_usage::lane_for_execution(&trace.execution).to_string(),
+    );
     if let Some(runtime) = runtime {
         common.insert("loom.runtime".into(), runtime.to_string());
     }

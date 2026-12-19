@@ -1,0 +1,4 @@
+Marker: this checkout is the Loom source repository, not a consumer workspace.
+Read by is_loom_source_repo (detection method 1) in loom-daemon/src/init/git.rs,
+install.sh, uninstall.sh and scripts/uninstall-loom.sh. Tracked deliberately so
+detection does not depend on any particular directory existing (#13820).

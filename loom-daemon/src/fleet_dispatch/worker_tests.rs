@@ -2,8 +2,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use super::super::test_server::TestServer;
+use super::super::test_server::{RegistryEnv, TestServer};
 use super::*;
+use crate::step_dispatch::input_fingerprint::CiSeen;
 use serde_json::json;
 use serial_test::serial;
 use tempfile::tempdir;
@@ -60,11 +61,11 @@ fn with_the_flag_off_nothing_is_asked_or_sent() {
     let dir = tempdir().unwrap();
     let server = granting();
     enable(dir.path(), &server.url(), false);
-    assert_eq!(claim(dir.path(), 7, StepRole::Judge), Ask::Off);
+    assert_eq!(claim(dir.path(), 7, StepRole::Judge, None), Ask::Off);
     assert_eq!(tick_budget(dir.path(), 9, 2), (9, false));
     note_capacity(9, &roles_ok(&BTreeSet::new()));
     on_reaper_tick(dir.path(), &[("step-judge-7-1".into(), 7, StepRole::Judge, started())]);
-    release("step-judge-7-1", "verdict");
+    release("step-judge-7-1", "verdict", None);
     std::thread::sleep(Duration::from_millis(100));
     assert!(server.requests().is_empty(), "{:?}", server.requests());
 }
@@ -76,7 +77,7 @@ fn a_grant_carries_its_assignment_and_a_refusal_its_reason() {
     let dir = tempdir().unwrap();
     let server = granting();
     enable(dir.path(), &server.url(), true);
-    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::ChampionMerge) else {
+    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::ChampionMerge, None) else {
         panic!("granted");
     };
     assert_eq!(grant.assignment_id, "a-1");
@@ -97,7 +98,7 @@ fn a_grant_carries_its_assignment_and_a_refusal_its_reason() {
             held_by: None,
             retry_after_s: Some(30),
         };
-        assert_eq!(claim(dir.path(), 7, StepRole::Judge), Ask::Refused(reason, refusal));
+        assert_eq!(claim(dir.path(), 7, StepRole::Judge, None), Ask::Refused(reason, refusal));
     }
     assert_eq!(refusal_token(RefusalReason::Held), "captain_held");
     assert_eq!(refusal_token(RefusalReason::Cooldown), "captain_cooldown");
@@ -115,13 +116,13 @@ fn a_cooldown_refusal_keeps_retry_after_and_tolerates_its_absence() {
     });
     enable(dir.path(), &bare.url(), true);
     assert_eq!(
-        claim(dir.path(), 7, StepRole::Judge),
+        claim(dir.path(), 7, StepRole::Judge, None),
         Ask::Refused(RefusalReason::Cooldown, Refusal::default())
     );
     let timed = refusing("cooldown");
     enable(dir.path(), &timed.url(), true);
     assert_eq!(
-        claim(dir.path(), 7, StepRole::Judge),
+        claim(dir.path(), 7, StepRole::Judge, None),
         Ask::Refused(
             RefusalReason::Cooldown,
             Refusal {
@@ -142,16 +143,16 @@ fn grace_fails_open_without_touching_the_hysteresis() {
     // Keep the failing endpoint bound so the grace server cannot reuse its port.
     let unavailable = TestServer::start(|_, _| (503, json!({})));
     enable(dir.path(), &unavailable.url(), true);
-    assert_eq!(claim(dir.path(), 1, StepRole::Judge), Ask::FailOpen);
-    assert_eq!(claim(dir.path(), 1, StepRole::Judge), Ask::FailOpen);
+    assert_eq!(claim(dir.path(), 1, StepRole::Judge, None), Ask::FailOpen);
+    assert_eq!(claim(dir.path(), 1, StepRole::Judge, None), Ask::FailOpen);
     let grace = refusing("grace");
     enable(dir.path(), &grace.url(), true);
     for _ in 0..5 {
-        assert_eq!(claim(dir.path(), 1, StepRole::Judge), Ask::FailOpen);
+        assert_eq!(claim(dir.path(), 1, StepRole::Judge, None), Ask::FailOpen);
     }
     assert_eq!(mode(), Mode::Normal);
     enable(dir.path(), &unavailable.url(), true);
-    assert_eq!(claim(dir.path(), 1, StepRole::Judge), Ask::FailOpen);
+    assert_eq!(claim(dir.path(), 1, StepRole::Judge, None), Ask::FailOpen);
     assert_eq!(unavailable.requests_to(proto::CLAIM_PATH).len(), 3);
     assert_eq!(grace.requests_to(proto::CLAIM_PATH).len(), 5);
     assert_eq!(mode(), Mode::Fallback, "the graces neither failed nor reset the run");
@@ -167,17 +168,17 @@ fn three_failures_enter_fallback_and_fallback_stops_asking() {
     let five = TestServer::start(|_, _| (503, json!({})));
     let forbidden = TestServer::start(|_, _| (403, json!({})));
     enable(dir.path(), &five.url(), true);
-    assert_eq!(claim(dir.path(), 1, StepRole::Judge), Ask::FailOpen);
+    assert_eq!(claim(dir.path(), 1, StepRole::Judge, None), Ask::FailOpen);
     enable(dir.path(), &forbidden.url(), true);
-    assert_eq!(claim(dir.path(), 1, StepRole::Judge), Ask::FailOpen);
+    assert_eq!(claim(dir.path(), 1, StepRole::Judge, None), Ask::FailOpen);
     assert_eq!(mode(), Mode::Normal);
     assert_eq!(tick_budget(dir.path(), 9, 2), (9, false));
-    assert_eq!(claim(dir.path(), 1, StepRole::Judge), Ask::FailOpen);
+    assert_eq!(claim(dir.path(), 1, StepRole::Judge, None), Ask::FailOpen);
     assert_eq!(mode(), Mode::Fallback);
 
     let server = granting();
     enable(dir.path(), &server.url(), true);
-    assert_eq!(claim(dir.path(), 1, StepRole::Judge), Ask::FailOpen);
+    assert_eq!(claim(dir.path(), 1, StepRole::Judge, None), Ask::FailOpen);
     assert!(server.requests_to(proto::CLAIM_PATH).is_empty(), "fallback asks nobody");
     let (budget, signals) =
         crate::observability::ops::capture::capture(|| tick_budget(dir.path(), 9, 2));
@@ -204,7 +205,7 @@ fn the_heartbeat_and_the_release_reach_the_server() {
     on_reaper_tick(a.path(), &[]);
     assert!(server.requests().is_empty(), "no heartbeat before the tick noted capacity");
 
-    let Ask::Granted(grant) = claim(a.path(), 7, StepRole::Judge) else {
+    let Ask::Granted(grant) = claim(a.path(), 7, StepRole::Judge, None) else {
         panic!("granted");
     };
     note_spawned(a.path(), "step-judge-7-1", grant);
@@ -241,11 +242,11 @@ fn the_heartbeat_and_the_release_reach_the_server() {
         .iter()
         .any(|s| s["assignment_id"] == "a-1" && s["step"] == "judge"));
 
-    release("step-judge-7-1", "verdict");
+    release("step-judge-7-1", "verdict", None);
     let released = server.wait_for(proto::RELEASE_PATH, 1);
     assert_eq!(released[0]["assignment_id"], "a-1");
     assert_eq!(released[0]["outcome"], "verdict");
-    release("step-judge-7-1", "verdict");
+    release("step-judge-7-1", "verdict", None);
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(server.requests_to(proto::RELEASE_PATH).len(), 1, "released once");
 }
@@ -259,7 +260,7 @@ fn a_vanished_step_is_released_and_a_refuse_names_its_reason() {
     let dir = tempdir().unwrap();
     let server = granting();
     enable(dir.path(), &server.url(), true);
-    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge) else {
+    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, None) else {
         panic!("granted");
     };
     refuse(&grant, proto::REFUSE_CLAIM_LOST);
@@ -281,7 +282,7 @@ fn ago(by: Duration) -> Instant {
         .expect("uptime exceeds the test's backdating")
 }
 
-/// A deregistered workspace's reaper stops ticking: once its live set is
+/// If a workspace's reaper stops ticking and its live set becomes
 /// older than `LIVE_STALE_AFTER`, the next tick of another repo drops it
 /// from the heartbeat and releases its grant `failed`, so the captain stops
 /// renewing a row nobody runs.
@@ -294,7 +295,7 @@ fn a_repo_whose_reaper_stopped_ages_out_and_its_grants_are_released() {
     enable(a.path(), &server.url(), true);
     enable(b.path(), &server.url(), true);
     note_capacity(5, &roles_ok(&BTreeSet::new()));
-    let Ask::Granted(grant) = claim(a.path(), 7, StepRole::Judge) else {
+    let Ask::Granted(grant) = claim(a.path(), 7, StepRole::Judge, None) else {
         panic!("granted");
     };
     note_spawned(a.path(), "step-judge-7-1", grant);
@@ -311,7 +312,7 @@ fn a_repo_whose_reaper_stopped_ages_out_and_its_grants_are_released() {
     assert_eq!(beats[1]["live"].as_array().unwrap().len(), 2);
     assert!(server.requests_to(proto::RELEASE_PATH).is_empty());
 
-    // a is deregistered: no tick refreshes it, and it ages out.
+    // a's reaper has stopped refreshing its live set, and it ages out.
     state().live_by_root.get_mut(a.path()).unwrap().refreshed =
         ago(LIVE_STALE_AFTER + Duration::from_secs(1));
     state().last_heartbeat = None;
@@ -331,7 +332,7 @@ fn a_repo_whose_reaper_stopped_ages_out_and_its_grants_are_released() {
     }
 
     // A grant whose repo never recorded a live set ages out from its spawn.
-    let Ask::Granted(grant) = claim(a.path(), 8, StepRole::Judge) else {
+    let Ask::Granted(grant) = claim(a.path(), 8, StepRole::Judge, None) else {
         panic!("granted");
     };
     note_spawned(a.path(), "step-judge-8-1", grant);
@@ -365,7 +366,7 @@ fn a_long_reaper_interval_does_not_age_out_a_live_repo() {
     enable(a.path(), &server.url(), true);
     enable(b.path(), &server.url(), true);
     note_capacity(5, &roles_ok(&BTreeSet::new()));
-    let Ask::Granted(grant) = claim(a.path(), 7, StepRole::Judge) else {
+    let Ask::Granted(grant) = claim(a.path(), 7, StepRole::Judge, None) else {
         panic!("granted");
     };
     note_spawned(a.path(), "step-judge-7-1", grant);
@@ -410,6 +411,7 @@ fn offered_grant(url: &str, id: &str, item: u64, step: &str) -> Candidate {
             item,
             step: step.to_string(),
             lineage: None,
+            inputs: None,
         },
     }
 }
@@ -426,13 +428,13 @@ fn a_claim_of_an_offered_item_uses_the_grant_and_asks_nothing() {
     let mut c = offered_grant(&server.url(), "n-1", 7, "judge");
     c.grant.repo = repo_of(dir.path());
     offer(&[c]);
-    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge) else {
+    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, None) else {
         panic!("granted");
     };
     assert_eq!(grant.assignment_id, "n-1");
     assert!(server.requests_to(proto::CLAIM_PATH).is_empty());
     // Taken once: the same claim again asks the captain.
-    let Ask::Granted(again) = claim(dir.path(), 7, StepRole::Judge) else {
+    let Ask::Granted(again) = claim(dir.path(), 7, StepRole::Judge, None) else {
         panic!("granted");
     };
     assert_eq!(again.assignment_id, "a-1");
@@ -489,7 +491,7 @@ fn a_flag_in_the_host_tier_reaches_a_step_in_another_repo() {
     set_host_root(host.path());
     assert_eq!(host_endpoint(repo.path()).as_deref(), Some(server.url().as_str()));
 
-    let Ask::Granted(grant) = claim(repo.path(), 7, StepRole::Judge) else {
+    let Ask::Granted(grant) = claim(repo.path(), 7, StepRole::Judge, None) else {
         panic!("the host's flag must reach a repo with none of its own");
     };
     assert_eq!(grant.assignment_id, "a-1");
@@ -502,7 +504,7 @@ fn a_flag_in_the_host_tier_reaches_a_step_in_another_repo() {
     on_reaper_tick(repo.path(), &[("step-judge-7-1".into(), 7, StepRole::Judge, started())]);
     let beats = server.wait_for(proto::HEARTBEAT_PATH, 1);
     assert_eq!(beats[0]["live"][0]["assignment_id"], "a-1");
-    release("step-judge-7-1", "verdict");
+    release("step-judge-7-1", "verdict", None);
     assert_eq!(server.wait_for(proto::RELEASE_PATH, 1)[0]["assignment_id"], "a-1");
 }
 
@@ -517,7 +519,7 @@ fn the_host_tier_flag_off_asks_nothing_whatever_the_repo_says() {
     enable_host_tier(host.path(), &server.url(), false);
     enable(repo.path(), &server.url(), true);
     set_host_root(host.path());
-    assert_eq!(claim(repo.path(), 7, StepRole::Judge), Ask::Off);
+    assert_eq!(claim(repo.path(), 7, StepRole::Judge, None), Ask::Off);
     assert_eq!(tick_budget(repo.path(), 9, 2), (9, false));
     note_capacity(9, &roles_ok(&BTreeSet::new()));
     on_reaper_tick(repo.path(), &[("step-judge-7-1".into(), 7, StepRole::Judge, started())]);
@@ -536,14 +538,14 @@ fn tick_budget_follows_the_host_tier_live() {
     set_host_root(host.path());
     enable_host_tier(host.path(), &TestServer::dead_url(), true);
     for _ in 0..fallback::ENTER_AFTER_FAILURES {
-        assert_eq!(claim(repo.path(), 1, StepRole::Judge), Ask::FailOpen);
+        assert_eq!(claim(repo.path(), 1, StepRole::Judge, None), Ask::FailOpen);
     }
     assert_eq!(mode(), Mode::Fallback);
     assert_eq!(tick_budget(repo.path(), 9, 2), (2, true));
 
     enable_host_tier(host.path(), &TestServer::dead_url(), false);
     assert_eq!(tick_budget(repo.path(), 9, 2), (9, false));
-    assert_eq!(claim(repo.path(), 1, StepRole::Judge), Ask::Off);
+    assert_eq!(claim(repo.path(), 1, StepRole::Judge, None), Ask::Off);
 }
 
 /// The INFO announcement tracks the resolved answer: it changes when the
@@ -568,6 +570,26 @@ fn the_resolved_mode_is_announced_on_each_change() {
 // #13942: the heartbeat answer's token-probe snapshot lands as the
 // worker's fleet sidecar.
 // -----------------------------------------------------------------
+
+/// How long a heartbeat answer's asynchronous apply gets to land. The
+/// apply runs on a blocking-pool thread and fsyncs twice, which a loaded
+/// runner can hold past any round-trip-sized budget (#16263); the poll
+/// below still returns the instant the file appears.
+const APPLY_LANDING_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Poll `probe` every 20 ms until it yields, for at most `timeout`.
+fn wait_until<T>(timeout: Duration, mut probe: impl FnMut() -> Option<T>) -> Option<T> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(value) = probe() {
+            return Some(value);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
 
 /// A captain that publishes one snapshot row on every heartbeat answer.
 fn probing() -> TestServer {
@@ -611,24 +633,17 @@ fn a_snapshot_on_the_heartbeat_answer_becomes_the_fleet_sidecar() {
     on_reaper_tick(root.path(), &[]);
     server.wait_for(proto::HEARTBEAT_PATH, 1);
 
-    // The answer is applied on the client's runtime thread; the sidecar
-    // appears within one heartbeat round-trip.
     let sidecar = root
         .path()
         .join(".loom")
         .join("tokens")
         .join(".fleet_probe.json");
-    let mut seen = None;
-    for _ in 0..50 {
-        if let Some(snapshot) = crate::tokens_pool::fleet_probe::read_sidecar(
+    let snapshot = wait_until(APPLY_LANDING_TIMEOUT, || {
+        crate::tokens_pool::fleet_probe::read_sidecar(
             root.path().join(".loom").join("tokens").as_path(),
-        ) {
-            seen = Some(snapshot);
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let snapshot = seen.unwrap_or_else(|| {
+        )
+    })
+    .unwrap_or_else(|| {
         panic!("the fleet sidecar never landed at {}", sidecar.display());
     });
     assert_eq!(
@@ -661,5 +676,672 @@ fn an_answer_without_the_snapshot_writes_nothing() {
             .join(".fleet_probe.json")
             .exists(),
         "no snapshot on the wire, no sidecar on disk"
+    );
+}
+
+// -----------------------------------------------------------------
+// #15091: the heartbeat's Codex-hold round trip — the worker reports
+// its holds upward and merges the fleet's back.
+// -----------------------------------------------------------------
+
+/// A captain that answers with one live Codex hold. The deadline is pinned
+/// past the wall now at answer time, the clock the merge weighs.
+fn hold_answering() -> TestServer {
+    TestServer::start(|path, _| match path {
+        proto::HEARTBEAT_PATH => {
+            let until = chrono::Utc::now().timestamp() + 3600;
+            (
+                200,
+                json!({
+                    "server_epoch": "e1",
+                    "grace": false,
+                    "codex_holds": [
+                        {"name": "agent-9", "reason": "plan_exhausted",
+                         "cooldown_until": until}
+                    ]
+                }),
+            )
+        }
+        _ => (200, json!({"server_epoch": "e1"})),
+    })
+}
+
+/// Poll `account-health.json` for `name`'s record, the client-side
+/// application's landing point.
+fn held_record(root: &Path, name: &str) -> Option<crate::tokens_pool::health::AccountHealth> {
+    crate::tokens_pool::health::account_health(
+        root,
+        &crate::tokens_pool::account_registry::AccountId {
+            provider: crate::tokens_pool::AccountProvider::Codex,
+            name: name.to_string(),
+        },
+    )
+    .unwrap()
+}
+
+/// A hold on the heartbeat answer lands in the worker's account-health
+/// within one round trip and blocks the account until its deadline
+/// (#15091 AC1).
+#[test]
+#[serial]
+fn a_hold_on_the_heartbeat_answer_lands_in_account_health() {
+    reset_for_test();
+    let root = rooted_pool();
+    let _registry = RegistryEnv::empty(root.path());
+    let server = hold_answering();
+    enable(root.path(), &server.url(), true);
+    note_capacity(1, &roles_ok(&BTreeSet::new()));
+    on_reaper_tick(root.path(), &[]);
+    server.wait_for(proto::HEARTBEAT_PATH, 1);
+
+    let entry = wait_until(APPLY_LANDING_TIMEOUT, || held_record(root.path(), "agent-9"))
+        .expect("the fleet hold never landed in account-health.json");
+    assert_eq!(entry.reason, crate::tokens_pool::health::HealthReason::PlanExhausted);
+    assert!(entry
+        .cooldown_until
+        .is_some_and(|until| until > now_epoch()));
+    assert_eq!(entry.signal_provenance, "fleet-heartbeat");
+    // The account-wide question every gate asks: blocked until the deadline.
+    assert!(!entry.is_eligible_at(now_epoch()));
+    assert!(entry.is_eligible_at(entry.cooldown_until.unwrap()));
+}
+
+/// A captain answer with release evidence lifts the worker's own held record
+/// before its holds merge, and a hold the evidence supersedes is not applied
+/// to a root with no record of the release (#16472 AC2/AC3).
+#[test]
+#[serial]
+fn a_release_on_the_heartbeat_answer_lifts_the_workers_hold() {
+    reset_for_test();
+    let root = rooted_pool();
+    let _registry = RegistryEnv::empty(root.path());
+    let learned = now_epoch() - 600;
+    let id = crate::tokens_pool::account_registry::AccountId {
+        provider: crate::tokens_pool::AccountProvider::Codex,
+        name: "agent-9".to_string(),
+    };
+    crate::tokens_pool::health::record_terminal_for_class_with_reset_at(
+        root.path(),
+        &id,
+        crate::tokens_pool::health::TerminalClassification::TokenExhausted,
+        None,
+        Some(now_epoch() + 90_000),
+        "adapter_v1",
+        learned,
+    )
+    .unwrap();
+    assert!(!held_record(root.path(), "agent-9")
+        .unwrap()
+        .is_eligible_at(now_epoch()));
+    let server = TestServer::start(move |path, _| match path {
+        proto::HEARTBEAT_PATH => {
+            let until = chrono::Utc::now().timestamp() + 3600;
+            (
+                200,
+                json!({
+                    "server_epoch": "e1",
+                    "grace": false,
+                    "codex_holds": [
+                        {"name": "agent-9", "reason": "plan_exhausted",
+                         "cooldown_until": until, "learned_at": learned},
+                        {"name": "agent-10", "reason": "plan_exhausted",
+                         "cooldown_until": until, "learned_at": learned},
+                        {"name": "agent-11", "reason": "plan_exhausted",
+                         "cooldown_until": until, "learned_at": learned}
+                    ],
+                    "codex_releases": [
+                        {"name": "agent-9", "observed_at": learned + 300},
+                        {"name": "agent-10", "observed_at": learned + 300},
+                        {"name": "agent-11", "observed_at": until + 300}
+                    ]
+                }),
+            )
+        }
+        _ => (200, json!({"server_epoch": "e1"})),
+    });
+    enable(root.path(), &server.url(), true);
+    note_capacity(1, &roles_ok(&BTreeSet::new()));
+    on_reaper_tick(root.path(), &[]);
+    server.wait_for(proto::HEARTBEAT_PATH, 1);
+
+    let unrelated = wait_until(APPLY_LANDING_TIMEOUT, || held_record(root.path(), "agent-11"))
+        .expect("the unreleased hold still lands");
+    assert!(!unrelated.is_eligible_at(now_epoch()));
+    let released = held_record(root.path(), "agent-9").unwrap();
+    assert!(released.is_eligible_at(now_epoch()), "released before its stored cooldown");
+    assert_eq!(released.quota_released_at, Some(learned + 300));
+    assert!(
+        held_record(root.path(), "agent-10").is_none(),
+        "a superseded hold is never armed"
+    );
+}
+
+/// An old captain's answer (no `codex_holds` field) writes nothing: worker
+/// behaviour with the field absent is byte-for-byte today's (#15091 AC3).
+#[test]
+#[serial]
+fn an_answer_without_holds_writes_nothing() {
+    reset_for_test();
+    let root = rooted_pool();
+    let _registry = RegistryEnv::empty(root.path());
+    let server = granting(); // answers carry no codex_holds field
+    enable(root.path(), &server.url(), true);
+    note_capacity(1, &roles_ok(&BTreeSet::new()));
+    on_reaper_tick(root.path(), &[]);
+    server.wait_for(proto::HEARTBEAT_PATH, 1);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !root
+            .path()
+            .join(".loom")
+            .join("account-health.json")
+            .exists(),
+        "no holds on the wire, no health entries on disk"
+    );
+}
+
+/// The wall-clock epoch now, the domain hold deadlines live in.
+fn now_epoch() -> u64 {
+    u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0)
+}
+
+/// The worker's own live holds ride the heartbeat upward (#15091): a host
+/// that learned an exhaustion tells the captain, an old captain just sees an
+/// unknown field.
+#[test]
+#[serial]
+fn the_workers_own_holds_ride_the_heartbeat() {
+    reset_for_test();
+    let root = rooted_pool();
+    let _registry = RegistryEnv::empty(root.path());
+    let server = granting();
+    enable(root.path(), &server.url(), true);
+    let until = now_epoch() + 7200;
+    crate::tokens_pool::health::record_terminal_for_class_with_reset_at(
+        root.path(),
+        &crate::tokens_pool::account_registry::AccountId {
+            provider: crate::tokens_pool::AccountProvider::Codex,
+            name: "agent-3".to_string(),
+        },
+        crate::tokens_pool::health::TerminalClassification::TokenExhausted,
+        None,
+        Some(until),
+        "adapter_v1",
+        now_epoch() - 60,
+    )
+    .unwrap();
+    note_capacity(1, &roles_ok(&BTreeSet::new()));
+    on_reaper_tick(root.path(), &[]);
+    let beats = server.wait_for(proto::HEARTBEAT_PATH, 1);
+    let holds = beats[0]["codex_holds"]
+        .as_array()
+        .expect("the holds ride upward");
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0]["name"], "agent-3");
+    assert_eq!(holds[0]["reason"], "plan_exhausted");
+    assert_eq!(holds[0]["cooldown_until"], json!(until));
+}
+
+/// The case production always runs (#15091): `host_root` is the daemon's own
+/// workspace — not a registered root — and the roots a draw reads
+/// `account-health.json` at are the registered ones. A received hold must
+/// reach those, and a hold learned there must ride upward.
+#[test]
+#[serial]
+fn holds_fan_out_over_registered_roots_not_the_host_root() {
+    reset_for_test();
+    let host = rooted_pool();
+    let ws_a = tempdir().unwrap();
+    let ws_b = tempdir().unwrap();
+    let reg_dir = tempdir().unwrap();
+    let reg_file = reg_dir.path().join("workspaces.json");
+    let mut registry = crate::workspace_registry::WorkspaceRegistry::default();
+    registry.add(ws_a.path(), None).unwrap();
+    registry.add(ws_b.path(), None).unwrap();
+    registry.save(&reg_file).unwrap();
+    let _registry = RegistryEnv::set(&reg_file);
+    set_host_root(host.path());
+
+    // Upward: a hold learned at a registered root is reported.
+    let until = now_epoch() + 7200;
+    crate::tokens_pool::health::record_terminal_for_class_with_reset_at(
+        ws_b.path(),
+        &crate::tokens_pool::account_registry::AccountId {
+            provider: crate::tokens_pool::AccountProvider::Codex,
+            name: "agent-3".to_string(),
+        },
+        crate::tokens_pool::health::TerminalClassification::TokenExhausted,
+        None,
+        Some(until),
+        "adapter_v1",
+        now_epoch() - 60,
+    )
+    .unwrap();
+
+    // Downward: the answer's hold lands in every registered root.
+    let server = hold_answering();
+    enable(host.path(), &server.url(), true);
+    let lock = crate::tokens_pool::locking::MkdirLock::acquire(
+        &ws_b.path().join(".loom/account-health.lock"),
+    )
+    .unwrap();
+    note_capacity(1, &roles_ok(&BTreeSet::new()));
+    on_reaper_tick(host.path(), &[]);
+    let beats = server.wait_for(proto::HEARTBEAT_PATH, 1);
+    assert_eq!(beats[0]["codex_holds"][0]["name"], "agent-3");
+
+    let wait_for_hold = |root: &Path| {
+        wait_until(APPLY_LANDING_TIMEOUT, || held_record(root, "agent-9"))
+            .unwrap_or_else(|| panic!("fleet hold did not reach {}", root.display()));
+    };
+    wait_for_hold(ws_a.path());
+    assert!(held_record(ws_b.path(), "agent-9").is_none());
+    let ack: AckResponse =
+        client::post_blocking(&server.url(), proto::RELEASE_PATH, &json!({})).unwrap();
+    assert_eq!(ack.server_epoch, "e1", "RPCs complete while the second workspace is locked");
+    drop(lock);
+    wait_for_hold(ws_b.path());
+    assert!(
+        held_record(host.path(), "agent-9").is_none(),
+        "the unregistered host root is not a root any draw reads"
+    );
+}
+
+#[test]
+#[serial]
+fn a_moved_registered_workspace_stays_missing_after_a_heartbeat_merge() {
+    use crate::tokens_pool::health::{
+        codex_health_roots, merge_codex_holds_across, CodexAccountHold,
+    };
+    use crate::workspace_registry::{filter_missing_roots, WorkspaceRegistry};
+
+    let host = tempdir().unwrap();
+    let old = host.path().join("registered");
+    std::fs::create_dir(&old).unwrap();
+    let mut registry = WorkspaceRegistry::default();
+    registry.add(&old, None).unwrap();
+    let file = host.path().join("workspaces.json");
+    registry.save(&file).unwrap();
+    let _env = RegistryEnv::set(&file);
+
+    let before_move = codex_health_roots(host.path());
+    std::fs::rename(&old, host.path().join("moved")).unwrap();
+    let after_move = codex_health_roots(host.path());
+    assert!(after_move.is_empty());
+    let holds = [CodexAccountHold {
+        name: "agent-9".into(),
+        reason: "plan_exhausted".into(),
+        cooldown_until: 1000,
+        learned_at: Some(100),
+    }];
+    // Even a tick which enumerated roots just before the move cannot recreate it.
+    assert_eq!(merge_codex_holds_across(&before_move, &holds, 101), 0);
+    assert!(!old.exists());
+    assert!(
+        filter_missing_roots(registry.effective_roots(host.path()), &mut Default::default())
+            .is_empty()
+    );
+    assert!(held_record(host.path(), "agent-9").is_none());
+}
+
+// ---- #16722: a step's inputs ride its claim and its no-progress release ---
+
+fn judge_inputs() -> Inputs {
+    Inputs {
+        kind: "judge".into(),
+        fingerprint: crate::step_dispatch::input_fingerprint::InputFingerprint {
+            head: Some("abc123".into()),
+            labels: Some("l1:x".into()),
+            checks: Some("s0:y".into()),
+            trusted: Some("v2/t0:z/r0:x".into()),
+            base: None,
+            ci: CiSeen::default(),
+            released_hold: false,
+            hold_observation: None,
+            sequenced: false,
+        },
+    }
+}
+
+/// The claim sends the kind and fingerprint; a no-progress release the
+/// kind lists sends the same pair back, anything else sends none.
+#[test]
+#[serial]
+fn a_claims_inputs_ride_its_no_progress_release_only() {
+    for (outcome, reason, sent) in [
+        ("ci_wait", Some("ci_pending"), true),
+        ("noop", Some("already_judged"), true),
+        ("noop", Some("fallback-skip"), true),
+        ("verdict", Some("approved"), false),
+        ("refused", Some("head_moved"), false),
+        ("failed", Some("unclassified"), false),
+        ("noop", Some("gate_refused"), false),
+        ("noop", None, false),
+    ] {
+        reset_for_test();
+        let dir = tempdir().unwrap();
+        let server = granting();
+        enable(dir.path(), &server.url(), true);
+        // The draw read CI still running, the state a `ci_pending` wait needs.
+        let mut inputs = judge_inputs();
+        inputs.fingerprint.ci = CiSeen::Pending;
+        let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, Some(&inputs)) else {
+            panic!("granted");
+        };
+        let asked = server.requests_to(proto::CLAIM_PATH);
+        assert!(asked[0]["fingerprint"].get("ci").is_none(), "the note never travels");
+        assert_eq!(asked[0]["kind"], "judge");
+        assert_eq!(asked[0]["fingerprint"]["head"], "abc123");
+        note_spawned(dir.path(), "step-judge-7-1", grant);
+        release("step-judge-7-1", outcome, reason);
+        let released = server.wait_for(proto::RELEASE_PATH, 1);
+        let r = &released[0];
+        if sent {
+            assert_eq!(r["kind"], "judge", "{outcome} {reason:?}");
+            assert_eq!(
+                serde_json::from_value::<crate::step_dispatch::input_fingerprint::InputFingerprint>(
+                    r["fingerprint"].clone()
+                )
+                .unwrap(),
+                inputs.fingerprint,
+                "{outcome} {reason:?}"
+            );
+        } else {
+            assert!(r.get("kind").is_none(), "{outcome} {reason:?}");
+            assert!(r.get("fingerprint").is_none(), "{outcome} {reason:?}");
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn a_champion_hold_sends_only_the_release_it_evaluated_even_without_ci() {
+    for released_hold in [None, Some(false), Some(true)] {
+        reset_for_test();
+        let dir = tempdir().unwrap();
+        let server = granting();
+        enable(dir.path(), &server.url(), true);
+        let mut inputs = judge_inputs();
+        inputs.kind = "champion_merge".into();
+        if released_hold == Some(true) {
+            inputs.fingerprint.released_hold = true;
+            inputs.fingerprint.hold_observation =
+                Some(crate::step_dispatch::reeval_ladder::HoldObservation {
+                    release: 1,
+                    reviews: Some(2),
+                    inputs: None,
+                });
+        }
+        let Ask::Granted(grant) =
+            claim(dir.path(), 7, StepRole::ChampionMerge, released_hold.map(|_| &inputs))
+        else {
+            panic!("expected grant");
+        };
+        note_spawned(dir.path(), "step-champion-7", grant);
+        release("step-champion-7", "noop", Some("held"));
+        let release = &server.wait_for(proto::RELEASE_PATH, 1)[0];
+        assert_eq!(release["outcome"], super::super::table::CHAMPION_HELD);
+        if released_hold == Some(true) {
+            let fp = &release["fingerprint"];
+            assert_eq!(fp["head"], "abc123");
+            assert_eq!(fp["hold_observation"]["release"], 1);
+            assert_eq!(fp["hold_observation"]["reviews"], 2);
+            assert!(fp.get("checks").is_none());
+        } else {
+            assert!(release.get("fingerprint").is_none());
+        }
+    }
+}
+
+/// A claim with no inputs sends neither field: an older captain and a step
+/// not compared by input see exactly the pre-#16722 request.
+#[test]
+#[serial]
+fn a_claim_without_inputs_sends_neither_field() {
+    reset_for_test();
+    let dir = tempdir().unwrap();
+    let server = granting();
+    enable(dir.path(), &server.url(), true);
+    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, None) else {
+        panic!("granted");
+    };
+    let asked = server.requests_to(proto::CLAIM_PATH);
+    assert!(asked[0].get("kind").is_none() && asked[0].get("fingerprint").is_none());
+    note_spawned(dir.path(), "step-judge-7-1", grant);
+    release("step-judge-7-1", "noop", Some("already_judged"));
+    let released = server.wait_for(proto::RELEASE_PATH, 1);
+    assert!(released[0].get("fingerprint").is_none());
+}
+
+/// A Doctor's no-fix release sends inputs only with a receipt for its proof
+/// at the reviewed head, and only when the claim saw the head's CI green: a
+/// proof that explains a failure inherited from the base branch observes
+/// nothing a re-run there would change (#16722).
+#[test]
+#[serial]
+fn doctor_only_releases_inputs_after_posting_proof_for_the_reviewed_head() {
+    use crate::observability::pick_journal as journal;
+    const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+    const OLD: &str = "abcd456789abcdef0123456789abcdef01234567";
+    for (proof, ci, expected) in [
+        (None, CiSeen::Green, false),
+        (Some((8, HEAD)), CiSeen::Green, false),
+        (Some((7, OLD)), CiSeen::Green, false),
+        (Some((7, HEAD)), CiSeen::Green, true),
+        (Some((7, HEAD)), CiSeen::Other, false),
+        (Some((7, HEAD)), CiSeen::Pending, false),
+        (Some((7, HEAD)), CiSeen::Unknown, false),
+    ] {
+        reset_for_test();
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let server = granting();
+        enable(root, &server.url(), true);
+        let mut inputs = judge_inputs();
+        inputs.kind = "doctor".into();
+        inputs.fingerprint.head = Some(HEAD.into());
+        inputs.fingerprint.trusted = Some("v2/d0/r0:x".into());
+        inputs.fingerprint.base = Some("base".into());
+        inputs.fingerprint.ci = ci;
+        let Ask::Granted(grant) = claim(root, 7, StepRole::Doctor, Some(&inputs)) else {
+            panic!("expected grant");
+        };
+        let sweep = "step-doctor-7-1";
+        note_spawned(root, sweep, grant);
+        let mut cmd = std::process::Command::new("doctor");
+        journal::attach_step(&mut cmd, root, sweep);
+        let path = journal::step_path(root, sweep);
+        let posted_body =
+            |head| format!("<!-- loom:doctor-no-fix head={head} -->\nThe test passed.");
+        if let Some((pr, head)) = proof {
+            journal::set_test_journal(Some(path.clone()));
+            journal::record_doctor_proof(
+                &repo_of(root),
+                pr,
+                &json!({
+                    "id": 45, "updated_at": "2026-12-13T01:02:03Z", "body": posted_body(head),
+                    "author_association": "MEMBER", "user": {"login": "maintainer"}
+                }),
+                root,
+            );
+            journal::set_test_journal(None);
+        }
+        release(sweep, "noop", Some("no_fix_needed"));
+        let released = server.wait_for(proto::RELEASE_PATH, 1);
+        assert_eq!(released[0].get("fingerprint").is_some(), expected, "{proof:?} {ci:?}");
+        if expected {
+            inputs
+                .fingerprint
+                .append_doctor_proof(
+                    45,
+                    "2026-12-13T01:02:03Z",
+                    &crate::short_hash::short_sha16(&posted_body(HEAD)),
+                )
+                .unwrap();
+            assert_eq!(released[0]["fingerprint"], json!(inputs.fingerprint));
+        }
+        journal::adopt(root, path);
+        journal::discard();
+    }
+}
+
+/// A `next` offer carries no inputs, so a step that has them still posts
+/// its claim: the captain's `unchanged` refusal stands, its grant is used,
+/// and with no answer the offer stands in as before (#12817).
+#[test]
+#[serial]
+fn an_offered_item_with_inputs_still_asks_the_captain() {
+    // Refused `unchanged`.
+    reset_for_test();
+    let dir = tempdir().unwrap();
+    let server = refusing("unchanged");
+    enable(dir.path(), &server.url(), true);
+    let mut c = offered_grant(&server.url(), "n-1", 7, "judge");
+    c.grant.repo = repo_of(dir.path());
+    offer(&[c]);
+    let inputs = judge_inputs();
+    assert!(matches!(
+        claim(dir.path(), 7, StepRole::Judge, Some(&inputs)),
+        Ask::Refused(RefusalReason::Unchanged, _)
+    ));
+    assert_eq!(server.requests_to(proto::CLAIM_PATH)[0]["kind"], "judge");
+    assert_eq!(decline_offered("x"), 0, "the offer was taken");
+
+    // Granted: the captain's answer, with the inputs kept for the release.
+    reset_for_test();
+    let server = granting();
+    enable(dir.path(), &server.url(), true);
+    let mut c = offered_grant(&server.url(), "a-1", 7, "judge");
+    c.grant.repo = repo_of(dir.path());
+    offer(&[c]);
+    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, Some(&inputs)) else {
+        panic!("granted");
+    };
+    assert_eq!(grant.assignment_id, "a-1");
+    assert_eq!(server.requests_to(proto::CLAIM_PATH).len(), 1);
+    note_spawned(dir.path(), "step-judge-7-1", grant);
+    release("step-judge-7-1", "noop", Some("already_judged"));
+    assert_eq!(server.wait_for(proto::RELEASE_PATH, 1)[0]["kind"], "judge");
+
+    // No answer: the offer stands in.
+    reset_for_test();
+    let dead = TestServer::start(|_, _| (500, json!({})));
+    enable(dir.path(), &dead.url(), true);
+    let mut c = offered_grant(&dead.url(), "n-9", 7, "judge");
+    c.grant.repo = repo_of(dir.path());
+    offer(&[c]);
+    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, Some(&inputs)) else {
+        panic!("the offer stands in");
+    };
+    assert_eq!(grant.assignment_id, "n-9");
+}
+
+#[test]
+fn release_inputs_follow_the_allowlist() {
+    let mut inputs = judge_inputs();
+    // A `ci_pending` wait sends inputs only when the claim saw CI running.
+    for ci in [CiSeen::Unknown, CiSeen::Green, CiSeen::Other] {
+        inputs.fingerprint.ci = ci;
+        assert_eq!(release_inputs(Some(&inputs), "ci_wait", Some("ci_pending"), None), None);
+        // The other Judge endings do not turn on CI.
+        assert!(release_inputs(Some(&inputs), "noop", Some("already_judged"), None).is_some());
+    }
+    inputs.fingerprint.ci = CiSeen::Pending;
+    assert_eq!(
+        release_inputs(Some(&inputs), "ci_wait", Some("ci_pending"), None),
+        Some(inputs.clone())
+    );
+    assert_eq!(release_inputs(Some(&inputs), "noop", Some("no_fix_needed"), None), None);
+    assert_eq!(release_inputs(None, "noop", Some("already_judged"), None), None);
+    let of = |kind: &str| Inputs {
+        kind: kind.into(),
+        ..inputs.clone()
+    };
+    // A Doctor's no-fix ending carries its inputs beside green CI; other
+    // endings do not, and neither does one beside CI in any other state.
+    let mut doctor = of("doctor");
+    doctor.fingerprint.base = Some("base".into());
+    assert_eq!(release_inputs(Some(&doctor), "noop", Some("no_fix_needed"), None), None);
+    doctor.fingerprint.ci = CiSeen::Green;
+    assert_eq!(
+        release_inputs(Some(&doctor), "noop", Some("no_fix_needed"), None),
+        Some(doctor.clone())
+    );
+    assert_eq!(release_inputs(Some(&doctor), "noop", Some("already_judged"), None), None);
+    assert_eq!(release_inputs(Some(&doctor), "failed", Some("no_fix_needed"), None), None);
+    // A Judge's reasons are its own: no other kind borrows them.
+    assert_eq!(
+        release_inputs(Some(&of("champion_merge")), "ci_wait", Some("ci_pending"), None),
+        None
+    );
+}
+
+/// A Champion `requeued` carries its inputs only at a gate whose wait ends on
+/// an input the fingerprint reads; a hold re-evaluation that kept the hold
+/// carries them, and a first hold, a `skipped` stop or a wait at any other
+/// gate does not (#16722).
+#[test]
+fn release_inputs_follow_the_champion_gate() {
+    let champion = |kind: &str| {
+        let mut input = judge_inputs();
+        input.kind = kind.into();
+        input.fingerprint.base = Some("base".into());
+        if kind == "champion_hold_reevaluate" {
+            input.fingerprint.trusted = Some("v2/t0:z/r0:x/auth".into());
+        }
+        input
+    };
+    for kind in ["champion_merge", "champion_hold_reevaluate"] {
+        let mut inputs = champion(kind);
+        // A sequencing label may come and go after the claim. A CI wait
+        // needs the claim to have seen CI running.
+        for ci in [CiSeen::Unknown, CiSeen::Green, CiSeen::Pending] {
+            inputs.fingerprint.ci = ci;
+            assert_eq!(
+                release_inputs(Some(&inputs), "ci_wait", Some("requeued"), Some("sequenced_hold")),
+                None,
+                "{kind} {ci:?}"
+            );
+            assert_eq!(
+                release_inputs(Some(&inputs), "ci_wait", Some("requeued"), Some("ci_pending"))
+                    .is_some(),
+                ci == CiSeen::Pending,
+                "{kind} {ci:?}"
+            );
+        }
+        for gate in [
+            "merge_rc5",
+            "merge_rc7",
+            "facts_unread",
+            "mergeable_unknown",
+            "guard_refused",
+            "unspecified",
+        ] {
+            assert_eq!(
+                release_inputs(Some(&inputs), "ci_wait", Some("requeued"), Some(gate)),
+                None,
+                "{kind} {gate}"
+            );
+        }
+        assert_eq!(release_inputs(Some(&inputs), "ci_wait", Some("requeued"), None), None);
+        assert_eq!(release_inputs(Some(&inputs), "noop", Some("skipped"), Some("merge_rc5")), None);
+    }
+    let held = champion("champion_hold_reevaluate");
+    assert_eq!(release_inputs(Some(&held), "noop", Some("held"), None), Some(held.clone()));
+    let release_only = Inputs {
+        kind: held.kind.clone(),
+        fingerprint: crate::step_dispatch::input_fingerprint::InputFingerprint {
+            head: held.fingerprint.head.clone(),
+            released_hold: true,
+            ..Default::default()
+        },
+    };
+    assert_eq!(release_inputs(Some(&release_only), "noop", Some("held"), None), None);
+    let first = champion("champion_merge");
+    assert_eq!(release_inputs(Some(&first), "noop", Some("held"), None), None);
+    // The environment outcome a broker miss releases as stores nothing.
+    assert_eq!(
+        release_inputs(Some(&held), "broker_unavailable", Some("broker_unavailable"), None),
+        None
     );
 }

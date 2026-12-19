@@ -40,11 +40,16 @@ fn op_calls(rows: &[ForgeOperationCounts], operation: &str) -> u64 {
 /// by `every_named_operation_is_inventoried`, to an active inventory row).
 /// The merged-stack pass's names each resolve to the exact operation their
 /// REST call serves, so a swapped pair cannot hide behind another inventoried
-/// row (#15647).
+/// row (#15647); so do the ratification lane's five (#15912).
 #[test]
 fn every_mapped_claim_name_is_an_inventoried_op() {
     let mapped = [
         "claim.pr_timeline",
+        "ratification.raw",
+        "ratification.pr_reviews",
+        "ratification.pr_head",
+        "ratification.pin_commit",
+        "ratification.repo_private",
         "quarantine.issue_timeline",
         "claim.lease_comments",
         "claim.pr_activity_comments",
@@ -116,6 +121,10 @@ fn every_mapped_claim_name_is_an_inventoried_op() {
         "merged_stack.issue_labels",
         "merged_stack.retarget",
         "merged_stack.comment",
+        "aged_hold.label_timeline",
+        "aged_hold.trusted_bodies",
+        "aged_hold.pull",
+        "aged_hold.compare",
     ];
     for name in mapped {
         let op = gh_call::forge_op_for(name).unwrap_or_else(|| panic!("{name} is unmapped"));
@@ -127,11 +136,25 @@ fn every_mapped_claim_name_is_an_inventoried_op() {
         ("merged_stack.issue_labels", ops::ISSUE_VIEW_STATE),
         ("merged_stack.retarget", ops::PR_EDIT_BASE),
         ("merged_stack.comment", ops::COMMENT_CREATE),
+        ("ratification.raw", ops::GIT_READ_OBJECTS),
+        ("ratification.pr_reviews", ops::REVIEW_LIST_FORMAL),
+        ("ratification.pr_head", ops::PR_VIEW_STATE),
+        ("ratification.pin_commit", ops::GIT_READ_OBJECTS),
+        ("ratification.repo_private", ops::REPO_VIEW),
+        ("aged_hold.label_timeline", ops::TIMELINE_READ),
+        ("aged_hold.trusted_bodies", ops::COMMENT_LIST),
+        ("aged_hold.pull", ops::PR_VIEW_STATE),
+        ("aged_hold.compare", ops::PR_COMMITS_AND_COMPARE),
     ];
     for (name, expected) in exact {
         assert_eq!(gh_call::forge_op_for(name), Some(expected), "{name}");
     }
-    for deliberate in ["claim.issue_state", "claim.issue_labels", "star.api"] {
+    for deliberate in [
+        "claim.issue_state",
+        "claim.issue_labels",
+        "star.api",
+        "aged_hold.activity",
+    ] {
         assert_eq!(gh_call::forge_op_for(deliberate), None, "{deliberate}");
     }
 }

@@ -188,6 +188,109 @@ fn owner_transfer_persists_its_own_time_independent_of_semantic_start() {
         .is_none());
 }
 
+/// #15418: a seat drawn after the run span opened reaches it through a
+/// re-appended `Started` entry — the open span gains the attribute and its
+/// completion carries it, export is untouched, and a completed span is final.
+#[test]
+fn an_annotation_reaches_the_open_span_and_its_completion_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = || dir.path().join("execution.json");
+    let journal = Journal::for_context(&path());
+    let root = TraceContext::root(true);
+    let sweep = journal
+        .start(root.clone(), None, SpanName::Sweep, Utc::now(), Default::default())
+        .unwrap();
+    let run = journal
+        .start(
+            root.child(),
+            Some(&root),
+            SpanName::RuntimeRun,
+            Utc::now(),
+            [("loom.runtime".into(), "claude".into())].into(),
+        )
+        .unwrap();
+    journal.set_owner(&run.record.context, 42).unwrap();
+    // The sweep completes before anything is annotated: a completion is final.
+    journal
+        .finish(&sweep, Utc::now(), SpanStatus::Ok, Default::default())
+        .unwrap();
+    let seat = [("llm.account".into(), "agent-2".into())].into();
+
+    // A span this journal does not hold open, under another name, or closed.
+    assert!(!journal
+        .annotate_active(&root.derived_child(&["nowhere"]), SpanName::RuntimeRun, &seat)
+        .unwrap());
+    assert!(!journal
+        .annotate_active(&run.record.context, SpanName::Sweep, &seat)
+        .unwrap());
+    let closed = journal.completed().unwrap();
+    assert_eq!(closed.len(), 1, "only the sweep has completed");
+    assert!(!journal
+        .annotate_active(&sweep.record.context, SpanName::Sweep, &seat)
+        .unwrap());
+    assert!(!journal.completed().unwrap()[0]
+        .attributes
+        .contains_key("llm.account"));
+    assert!(journal
+        .annotate_active(&run.record.context, SpanName::RuntimeRun, &seat)
+        .unwrap());
+    assert!(journal
+        .annotate_active(
+            &run.record.context,
+            SpanName::RuntimeRun,
+            &[("llm.account".into(), "agent-3".into())].into()
+        )
+        .unwrap());
+
+    // Restore from disk, the way the daemon's closer reads it.
+    let journal = Journal::for_context(&path());
+    let active = journal.active().unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].record.context, run.record.context);
+    assert_eq!(active[0].record.started_at, run.record.started_at);
+    assert_eq!(active[0].record.attributes["loom.runtime"], "claude");
+    assert_eq!(active[0].record.attributes["llm.account"], "agent-3", "the latest draw wins");
+    assert_eq!(
+        active[0].owner_pid, 42,
+        "an owner transfer recorded before the annotation survives it"
+    );
+
+    // Export delivers completions only: the re-appended entries are invisible.
+    let mut exported = Vec::new();
+    assert_eq!(
+        journal
+            .drain(|record| {
+                exported.push(record);
+                Ok(())
+            })
+            .unwrap(),
+        1
+    );
+    assert_eq!(exported[0].name, SpanName::Sweep);
+    assert!(!exported[0].attributes.contains_key("llm.account"));
+
+    journal
+        .finish(
+            &active[0],
+            Utc::now(),
+            SpanStatus::Ok,
+            [("loom.result".into(), "success".into())].into(),
+        )
+        .unwrap();
+    let completed = journal.completed().unwrap();
+    assert_eq!(completed.len(), 2);
+    assert_eq!(completed[1].attributes["llm.account"], "agent-3");
+    assert_eq!(completed[1].attributes["loom.result"], "success");
+    assert!(!journal
+        .annotate_active(&run.record.context, SpanName::RuntimeRun, &seat)
+        .unwrap());
+    assert_eq!(journal.completed().unwrap()[1].attributes["llm.account"], "agent-3");
+
+    // The extra entries do not keep a fully exported journal from retiring.
+    assert_eq!(journal.drain(|_| Ok(())).unwrap(), 1);
+    assert!(journal.retire_if_drained().unwrap());
+}
+
 #[test]
 fn held_lock_has_a_bounded_production_retry_budget() {
     let dir = tempfile::tempdir().unwrap();
@@ -459,6 +562,71 @@ fn terminal_context_is_retired_only_after_durable_acceptance_and_all_children_fi
     assert!(journal.retire_if_drained().unwrap());
     assert!(!path.exists());
     assert!(!journal.path().exists());
+}
+
+/// #15911: `retire_if_drained` unlinks a drained journal while holding its
+/// lock. A writer that opened the path inside that window — a run's close
+/// pass appending its usage span just as the backfill retired the journal —
+/// must not lock the unlinked inode and append into it, where no drain would
+/// ever read the span back.
+#[test]
+fn a_writer_that_waited_out_a_retire_lands_in_a_journal_a_drain_can_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let sidecar = dir.path().join("execution.json");
+    let journal = Journal::for_context(&sidecar);
+    let root = journal
+        .start(TraceContext::root(true), None, SpanName::Sweep, Utc::now(), Default::default())
+        .unwrap();
+    journal
+        .finish(&root, Utc::now(), SpanStatus::Ok, Default::default())
+        .unwrap();
+    assert_eq!(journal.drain(|_| Ok(())).unwrap(), 1);
+    let at = Utc::now();
+    let late = SpanRecord {
+        context: root
+            .record
+            .context
+            .derived_child(&["loom.runtime.usage", "execution", "m"]),
+        parent_span_id: Some(root.record.context.span_id.clone()),
+        name: SpanName::RuntimeUsage,
+        started_at: at,
+        ended_at: at,
+        status: SpanStatus::Ok,
+        attributes: Default::default(),
+        events: Vec::new(),
+        links: Vec::new(),
+    };
+    // The retire's critical section: the journal's own lock held, then its
+    // path unlinked underneath before the lock is let go.
+    let held = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(journal.path())
+        .unwrap();
+    held.try_lock().unwrap();
+    let writer = {
+        let journal = journal.clone();
+        std::thread::spawn(move || journal.append_completed(late))
+    };
+    // By now the writer has opened the path and is polling for the lock.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    // What the retire unlinks under its lock, in its order.
+    std::fs::remove_file(journal.path()).unwrap();
+    std::fs::remove_file(journal.path().with_extension("cursor")).unwrap();
+    drop(held);
+    writer.join().unwrap().unwrap();
+    let journal = Journal::for_context(&sidecar);
+    assert!(
+        journal.path().exists(),
+        "the late span must land in the journal at its path, not an unlinked inode"
+    );
+    assert_eq!(
+        journal.drain(|_| Ok(())).unwrap(),
+        1,
+        "the next backfill must deliver the late span"
+    );
 }
 
 #[test]

@@ -1,18 +1,27 @@
 //! Launch-time bindings are binary-owned; no edit to global harness configuration.
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
-use std::{fs, io::Write, path::Path, process::Command};
+use std::{fs, path::Path, process::Command};
 
+pub mod install;
 pub mod reap;
 mod shared;
 mod state;
 
 pub use state::{outside_every_repository, private_directory, private_directory_with, OnLoose};
 
-/// The `@opencode-ai/plugin` version the guarded binding pins. It moves in
-/// lockstep with `OPENCODE_VERSION` in `docker/native/Dockerfile` — the
-/// binding must match the CLI that loads it — and
-/// `.github/workflows/harness-pins.yml` bumps both together.
+/// The `@opencode-ai/plugin` version the guarded binding pins when no CLI
+/// version was probed, and the one the container image's CLI carries. It
+/// moves in lockstep with `OPENCODE_VERSION` in `docker/native/Dockerfile`
+/// — the binding must match the CLI that loads it — and
+/// `.github/workflows/harness-pins.yml` bumps both together, asserting the
+/// macro body equals the Dockerfile `ARG` (so this shape is load-bearing).
+///
+/// On a host launch the pin is the CLI's own version instead
+/// ([`plugin_version`], #16377): OpenCode installs `@opencode-ai/plugin` at
+/// the version of the CLI that runs it, whatever a manifest asks for, so a
+/// pin that disagrees with the host CLI leaves the tree it describes
+/// permanently inconsistent. The image needs no probe: its CLI is this pin.
 macro_rules! opencode_plugin_version {
     () => {
         "1.19.6"
@@ -22,20 +31,59 @@ macro_rules! opencode_plugin_version {
 /// The `opencode_plugin_version!` value, for callers outside this module.
 pub const OPENCODE_PLUGIN_VERSION: &str = opencode_plugin_version!();
 
-/// The exact pinned plugin manifest a guarded OpenCode launch provisions.
+/// The exact pinned plugin manifest a guarded OpenCode launch provisions
+/// against the image's own pin.
 ///
 /// Exposed as a constant so the readiness measurement in
 /// [`crate::native_readiness`] keys its package cache on the same bytes
 /// production writes (#8581). A pin that drifts between the two would produce a
-/// cache entry that is valid for a package set no launch ever uses.
+/// cache entry that is valid for a package set no launch ever uses. A launch
+/// that probed a plain CLI version writes [`plugin_manifest`] for that
+/// version instead, which for the image's CLI is byte-identical to this.
 pub const OPENCODE_PLUGIN_MANIFEST: &str = concat!(
     r#"{"private":true,"dependencies":{"@opencode-ai/plugin":""#,
     opencode_plugin_version!(),
     r#""}}"#
 );
 
+/// The `@opencode-ai/plugin` version a guarded launch pins: the probed CLI's
+/// own plain `major.minor.patch` when it is a 1.x release, otherwise the
+/// image pin ([`OPENCODE_PLUGIN_VERSION`]).
+///
+/// OpenCode's installer resolves `@opencode-ai/plugin` at the CLI's version
+/// regardless of the manifest, so on a host whose CLI is older than the
+/// image pin the manifest is the only file that disagrees — with the
+/// lockfile, the installed tree, and what the CLI's own `add` requests
+/// (#16377). Pinning the CLI's version makes all four agree, which is also
+/// what lets a warm start skip the installer entirely
+/// ([`super::provision::install`]).
+///
+/// Only a 1.x version is followed: that is the line the image pin tracks and
+/// the only major with a guarded receipt, so a 2.x or prerelease CLI keeps
+/// the image pin rather than pulling the binding onto an unverified one.
+#[must_use]
+pub fn plugin_version(cli_version: Option<&str>) -> &str {
+    match cli_version {
+        Some(version)
+            if version.starts_with("1.")
+                && crate::worker_spawn::opencode_version::plain_version(version)
+                    == Some(version) =>
+        {
+            version
+        }
+        _ => OPENCODE_PLUGIN_VERSION,
+    }
+}
+
+/// The manifest that pins `version` of `@opencode-ai/plugin` — the same bytes
+/// as [`OPENCODE_PLUGIN_MANIFEST`] for [`OPENCODE_PLUGIN_VERSION`].
+#[must_use]
+pub fn plugin_manifest(version: &str) -> String {
+    format!(r#"{{"private":true,"dependencies":{{"@opencode-ai/plugin":"{version}"}}}}"#)
+}
+
 /// Write the guarded OpenCode bindings — the plugin source and the pinned
-/// package manifest — into `config_dir`.
+/// package manifest `manifest` ([`plugin_manifest`]) — into `config_dir`.
 ///
 /// Extracted from [`configure`] so a measurement can provision exactly what a
 /// launch provisions, rather than a hand-copied approximation of it.
@@ -44,10 +92,10 @@ pub const OPENCODE_PLUGIN_MANIFEST: &str = concat!(
 ///
 /// Propagates any filesystem failure, including a plugins directory that
 /// cannot be made 0700-private.
-pub fn write_opencode_bindings(config_dir: &Path) -> Result<()> {
+pub fn write_opencode_bindings(config_dir: &Path, manifest: &str) -> Result<()> {
     state::private_directory(&config_dir.join("plugins"))?;
     write_binding(&config_dir.join("plugins/loom.ts"), include_str!("opencode.mjs"))?;
-    write_binding(&config_dir.join("package.json"), OPENCODE_PLUGIN_MANIFEST)
+    write_binding(&config_dir.join("package.json"), manifest)
 }
 
 /// Profile-declared, non-secret provider data merged into the per-launch config.
@@ -139,6 +187,7 @@ pub fn configure(
     runtime: &str,
     model: &str,
     provider: &ProviderConfig,
+    cli_version: Option<&str>,
 ) -> Result<()> {
     // Issue #8562: the Kimi binding below has no live canary receipt yet.
     // Fail closed here, before ANY provisioning (`super::guard::ready`
@@ -189,8 +238,15 @@ pub fn configure(
         // files, and a per-launch copy of that leaked 30+ GB a day per host.
         // Only this immutable tree is shared; every mutable XDG/auth/session
         // path stays inside `state.directory` above.
-        let config_dir = shared::opencode_config_dir(&state.workspace)?;
+        //
+        // The manifest pins the probed CLI's own version (#16377): the CLI's
+        // installer puts `@opencode-ai/plugin` there whatever this asks for,
+        // so the tree the key describes is the tree that gets installed.
+        let pin = plugin_version(cli_version);
+        let manifest = plugin_manifest(pin);
+        let config_dir = shared::opencode_config_dir(&state.workspace, &manifest)?;
         command.env("OPENCODE_CONFIG_DIR", &config_dir);
+        install::configure(command, &state, &config_dir, &manifest, pin)?;
         let mut config = inherited_config()?;
         let object = config
             .as_object_mut()
@@ -243,13 +299,19 @@ fn write_kimi_bindings(
     Ok(())
 }
 
-fn write_binding(path: &Path, content: &str) -> Result<()> {
+pub(super) fn write_binding(path: &Path, content: &str) -> Result<()> {
     if fs::read_to_string(path).ok().as_deref() == Some(content) {
         return Ok(());
     }
-    let mut temp =
-        tempfile::NamedTempFile::new_in(path.parent().context("binding has no parent")?)?;
-    temp.write_all(content.as_bytes())?;
-    temp.persist(path)?;
+    path.parent().context("binding has no parent")?;
+    crate::fs_util::write_atomic_in_existing_dir(
+        path,
+        content.as_bytes(),
+        crate::fs_util::AtomicOpts::default(),
+    )?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "provision/provision_tests.rs"]
+mod tests;

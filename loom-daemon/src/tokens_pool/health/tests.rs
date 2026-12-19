@@ -231,6 +231,8 @@ fn a_credit_exhaustion_without_a_usable_class_stays_account_wide() {
 /// releases only the class it names.
 #[test]
 fn class_holds_are_independent_and_success_clears_only_its_own_class() {
+    let profiles = tempfile::tempdir().unwrap();
+    let _profiles = crate::tokens_pool::profile_root_env::ProfileRootEnv::set(profiles.path());
     let tmp = tempfile::tempdir().unwrap();
     let accounts = vec![descriptor(AccountProvider::Codex, "a")];
     for (model, at) in [("gpt-5-codex", 100), ("gpt-5-mini", 200)] {
@@ -480,6 +482,8 @@ fn pre_phase_two_state_reads_back_unchanged_and_stays_account_wide() {
 
 #[test]
 fn expired_survives_time_and_success_until_explicit_clear() {
+    let profiles = tempfile::tempdir().unwrap();
+    let _profiles = crate::tokens_pool::profile_root_env::ProfileRootEnv::set(profiles.path());
     let tmp = tempfile::tempdir().unwrap();
     let account = descriptor(AccountProvider::Codex, "a");
     record_terminal_at(
@@ -1391,4 +1395,1031 @@ fn weekly_preference_never_resurrects_an_ineligible_seat() {
     for _ in 0..3 {
         assert_eq!(pick(tmp.path(), &accounts), "b");
     }
+}
+
+/// #15397: a `HOOKS_UNTRUSTED` terminal record records no hold — the seat,
+/// not the credential, is at fault — and never adds a `TransientFailure`
+/// hold the re-draw would treat as backoff. Like `SessionDown` and
+/// `SessionMountStale`, it neither creates an entry nor disturbs one.
+#[test]
+fn a_hooks_untrusted_refusal_records_no_hold() {
+    assert_eq!(
+        "HOOKS_UNTRUSTED".parse::<TerminalClassification>().unwrap(),
+        TerminalClassification::HooksUntrusted
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let account = descriptor(AccountProvider::Codex, "a");
+    record_terminal_at(
+        tmp.path(),
+        &account.id,
+        TerminalClassification::HooksUntrusted,
+        "adapter_v1",
+        100,
+    )
+    .unwrap();
+    assert!(
+        account_health(tmp.path(), &account.id).unwrap().is_none(),
+        "no entry is written for a hooks-untrusted refusal"
+    );
+    // An existing hold is neither cleared nor stacked: the refusal says
+    // nothing about the account's credentials.
+    record_terminal_at(
+        tmp.path(),
+        &account.id,
+        TerminalClassification::TokenExhausted,
+        "adapter_v1",
+        100,
+    )
+    .unwrap();
+    record_terminal_at(
+        tmp.path(),
+        &account.id,
+        TerminalClassification::HooksUntrusted,
+        "adapter_v1",
+        200,
+    )
+    .unwrap();
+    let entry = account_health(tmp.path(), &account.id).unwrap().unwrap();
+    assert_eq!(entry.reason, HealthReason::PlanExhausted);
+    assert_eq!(
+        entry.cooldown_until,
+        Some(100 + DEFAULT_EXHAUSTED_COOLDOWN_SECS),
+        "the exhaustion hold is left exactly as it was"
+    );
+}
+
+// -----------------------------------------------------------------
+// #15091: the fleet heartbeat's Codex holds — publish read + merge
+// -----------------------------------------------------------------
+
+fn remote_hold(name: &str, reason: &str, until: u64) -> CodexAccountHold {
+    CodexAccountHold {
+        name: name.to_string(),
+        reason: reason.to_string(),
+        cooldown_until: until,
+        learned_at: None,
+    }
+}
+
+/// A local plan-exhaustion hold with a provider-named reset horizon, the
+/// exact artifact a worker's failed dispatch leaves behind (#8443/#8539).
+fn local_exhaustion(root: &Path, name: &str, until: u64) {
+    record_terminal_for_class_with_reset_at(
+        root,
+        &AccountId {
+            provider: AccountProvider::Codex,
+            name: name.to_string(),
+        },
+        TerminalClassification::TokenExhausted,
+        None,
+        Some(until),
+        "adapter_v1",
+        100,
+    )
+    .unwrap();
+}
+
+fn held_entry(root: &Path, name: &str) -> Option<AccountHealth> {
+    account_health(
+        root,
+        &AccountId {
+            provider: AccountProvider::Codex,
+            name: name.to_string(),
+        },
+    )
+    .unwrap()
+}
+
+/// A remote hold lands on a fresh host, blocks selection and capacity until
+/// its deadline, and is labelled with the fleet provenance (#15091 AC1).
+#[test]
+fn a_remote_hold_blocks_selection_until_its_deadline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let accounts = vec![
+        descriptor(AccountProvider::Codex, "a"),
+        descriptor(AccountProvider::Codex, "b"),
+    ];
+    assert_eq!(
+        merge_codex_holds(tmp.path(), &[remote_hold("a", "plan_exhausted", 1000)], 100),
+        1,
+        "the hold applies to an account with no local record"
+    );
+    let entry = held_entry(tmp.path(), "a").unwrap();
+    assert_eq!(entry.reason, HealthReason::PlanExhausted);
+    assert_eq!(entry.cooldown_until, Some(1000));
+    assert_eq!(entry.signal_provenance, FLEET_HOLD_PROVENANCE);
+
+    // The same eligibility question `codex_pool_state` and the selector ask.
+    assert_eq!(
+        select_healthy_at(tmp.path(), AccountProvider::Codex, &accounts, 101)
+            .unwrap()
+            .id
+            .name,
+        "b",
+        "the held account is not spawnable before the deadline"
+    );
+    let capacity =
+        provider_capacity_at(tmp.path(), AccountProvider::Codex, &accounts, 101).unwrap();
+    assert_eq!(capacity.cooldown, 1);
+    let recovered = held_entry(tmp.path(), "a").unwrap();
+    assert!(recovered.is_eligible_at(1000), "the hold ends at its deadline");
+}
+
+/// The merge never narrows: a remote deadline beats the local one only when
+/// strictly later; equal and earlier remotes change nothing (#15091 AC2).
+#[test]
+fn a_local_release_outranks_an_older_remote_hold() {
+    let tmp = tempfile::tempdir().unwrap();
+    let id = AccountId {
+        provider: AccountProvider::Codex,
+        name: "a".to_string(),
+    };
+    local_exhaustion(tmp.path(), "a", 5000);
+    // A measured release on newer evidence (observed 150 > updated 100).
+    let effect = record_availability_at(
+        tmp.path(),
+        &id,
+        AvailabilityOutcome::Available { observed_at: 150 },
+        "probe",
+        160,
+    )
+    .unwrap();
+    assert_eq!(effect, AvailabilityEffect::ClearedExhaustionHold);
+
+    // A hold learned *before* the release is not re-imposed.
+    let mut stale = remote_hold("a", "plan_exhausted", 9000);
+    stale.learned_at = Some(120);
+    assert_eq!(merge_codex_holds(tmp.path(), &[stale], 200), 0);
+    assert_eq!(held_entry(tmp.path(), "a").unwrap().cooldown_until, None, "still released");
+
+    // A hold learned after the release applies, stamped with its learned-at
+    // time (not the merge time), so a later reading can still release it.
+    let mut fresh = remote_hold("a", "plan_exhausted", 9000);
+    fresh.learned_at = Some(170);
+    assert_eq!(merge_codex_holds(tmp.path(), &[fresh], 200), 1);
+    let entry = held_entry(tmp.path(), "a").unwrap();
+    assert_eq!(entry.updated_at, 170);
+    let effect = record_availability_at(
+        tmp.path(),
+        &id,
+        AvailabilityOutcome::Available { observed_at: 180 },
+        "probe",
+        210,
+    )
+    .unwrap();
+    assert_eq!(effect, AvailabilityEffect::ClearedExhaustionHold);
+}
+
+fn codex_id(name: &str) -> AccountId {
+    AccountId {
+        provider: AccountProvider::Codex,
+        name: name.to_string(),
+    }
+}
+
+fn learned_hold(name: &str, until: u64, learned: u64) -> CodexAccountHold {
+    let mut hold = remote_hold(name, "plan_exhausted", until);
+    hold.learned_at = Some(learned);
+    hold
+}
+
+/// A login probe is not quota evidence: it must not suppress a fleet hold
+/// learned before it (#15091 review).
+#[test]
+fn a_login_probe_does_not_suppress_a_fleet_hold() {
+    let tmp = tempfile::tempdir().unwrap();
+    record_probe_at(tmp.path(), &codex_id("a"), ProbeOutcome::LoggedIn, "probe", 200).unwrap();
+    assert_eq!(merge_codex_holds(tmp.path(), &[learned_hold("a", 1000, 100)], 201), 1);
+    assert_eq!(held_entry(tmp.path(), "a").unwrap().cooldown_until, Some(1000));
+}
+
+#[test]
+fn relaying_a_released_hold_preserves_its_original_observation() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let id = codex_id("a");
+    local_exhaustion(a.path(), "a", 1000);
+    let original = live_codex_holds(a.path(), 101).unwrap();
+    record_availability_at(
+        a.path(),
+        &id,
+        AvailabilityOutcome::Available { observed_at: 150 },
+        "quota",
+        151,
+    )
+    .unwrap();
+
+    record_probe_at(b.path(), &id, ProbeOutcome::LoggedIn, "login", 200).unwrap();
+    assert_eq!(merge_codex_holds(b.path(), &original, 201), 1);
+    // An independent model-class failure also leaves the plan evidence alone.
+    record_terminal_for_class_at(
+        b.path(),
+        &id,
+        TerminalClassification::ModelCreditsExhausted,
+        Some("gpt"),
+        "dispatch",
+        202,
+    )
+    .unwrap();
+    let echo = live_codex_holds(b.path(), 203).unwrap();
+    assert_eq!(echo, original);
+    assert_eq!(merge_codex_holds(a.path(), &echo, 204), 0);
+    assert!(held_entry(a.path(), "a").unwrap().is_eligible_at(204));
+}
+
+#[test]
+fn successful_dispatch_supersedes_older_timed_holds() {
+    let root = tempfile::tempdir().unwrap();
+    let id = codex_id("a");
+    local_exhaustion(root.path(), "a", 1000);
+    record_terminal_at(root.path(), &id, TerminalClassification::Success, "dispatch", 180).unwrap();
+
+    assert_eq!(merge_codex_holds(root.path(), &[learned_hold("a", 1000, 100)], 201), 0);
+    assert!(held_entry(root.path(), "a").unwrap().is_eligible_at(201));
+    assert_eq!(merge_codex_holds(root.path(), &[learned_hold("a", 1000, 190)], 201), 1);
+    assert!(!held_entry(root.path(), "a").unwrap().is_eligible_at(201));
+}
+
+#[test]
+fn plan_recovery_does_not_release_an_independent_session_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let id = codex_id("a");
+    local_exhaustion(root.path(), "a", 1000);
+    let available = AvailabilityOutcome::Available { observed_at: 150 };
+    record_availability_at(root.path(), &id, available, "quota", 150).unwrap();
+    let session = CodexAccountHold {
+        reason: "session_limit".into(),
+        ..learned_hold("a", 170, 140)
+    };
+    assert_eq!(merge_codex_holds(root.path(), &[session], 151), 1);
+    // Neither a replay of the old longer plan hold nor another headroom
+    // reading can erase the independent session limit.
+    assert_eq!(merge_codex_holds(root.path(), &[learned_hold("a", 1000, 100)], 152), 0);
+    record_availability_at(root.path(), &id, available, "quota", 153).unwrap();
+    let entry = held_entry(root.path(), "a").unwrap();
+    assert_eq!(entry.reason, HealthReason::SessionLimit);
+    assert!(!entry.is_eligible_at(153));
+    assert!(entry.is_eligible_at(170));
+}
+
+#[test]
+fn replaying_an_identical_hold_preserves_the_health_file() {
+    let root = tempfile::tempdir().unwrap();
+    let holds = [learned_hold("a", 1000, 100)];
+    assert_eq!(merge_codex_holds(root.path(), &holds, 101), 1);
+    let path = state_path(root.path());
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH).unwrap();
+    let modified = file.metadata().unwrap().modified().unwrap();
+    assert_eq!(merge_codex_holds(root.path(), &holds, 102), 0);
+    assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), modified);
+}
+
+/// A headroom reading observed *before* the hold was learned, however late
+/// it was processed, establishes nothing about the hold.
+#[test]
+fn a_late_processed_old_reading_does_not_suppress_a_fleet_hold() {
+    let tmp = tempfile::tempdir().unwrap();
+    let effect = record_availability_at(
+        tmp.path(),
+        &codex_id("a"),
+        AvailabilityOutcome::Available { observed_at: 50 },
+        "probe",
+        200,
+    )
+    .unwrap();
+    assert_eq!(effect, AvailabilityEffect::Unchanged);
+    assert_eq!(merge_codex_holds(tmp.path(), &[learned_hold("a", 1000, 100)], 201), 1);
+    assert_eq!(held_entry(tmp.path(), "a").unwrap().cooldown_until, Some(1000));
+}
+
+/// Reports with the same deadline keep the freshest exhaustion evidence, so
+/// a reading between the two learn times cannot release the hold.
+#[test]
+fn equal_deadline_reports_keep_the_freshest_evidence() {
+    let tmp = tempfile::tempdir().unwrap();
+    merge_codex_holds(tmp.path(), &[learned_hold("a", 1000, 100)], 150);
+    assert_eq!(merge_codex_holds(tmp.path(), &[learned_hold("a", 1000, 300)], 350), 1);
+    let entry = held_entry(tmp.path(), "a").unwrap();
+    assert_eq!((entry.cooldown_until, entry.updated_at), (Some(1000), 300));
+    // An older equal report changes nothing.
+    assert_eq!(merge_codex_holds(tmp.path(), &[learned_hold("a", 1000, 200)], 350), 0);
+    let effect = record_availability_at(
+        tmp.path(),
+        &codex_id("a"),
+        AvailabilityOutcome::Available { observed_at: 200 },
+        "probe",
+        360,
+    )
+    .unwrap();
+    assert_eq!(
+        effect,
+        AvailabilityEffect::Unchanged,
+        "a reading from 200 cannot release a hold confirmed at 300"
+    );
+    assert_eq!(held_entry(tmp.path(), "a").unwrap().cooldown_until, Some(1000));
+}
+
+/// The relay rule: later deadline wins, equal deadline keeps the freshest
+/// `learned_at`, and the winning deadline keeps its own observation time.
+#[test]
+fn relayed_holds_keep_the_freshest_evidence_on_equal_deadlines() {
+    let older = learned_hold("a", 1000, 100);
+    let newer = learned_hold("a", 1000, 300);
+    assert_eq!(older.clone().relayed(newer.clone()).learned_at, Some(300));
+    assert_eq!(newer.clone().relayed(older.clone()).learned_at, Some(300));
+    let longer = learned_hold("a", 2000, 100);
+    let merged = newer.relayed(longer);
+    assert_eq!((merged.cooldown_until, merged.learned_at), (2000, Some(100)));
+    // A different kind of failure cannot confirm plan exhaustion.
+    let session = CodexAccountHold {
+        reason: "session_limit".into(),
+        ..learned_hold("a", 1000, 400)
+    };
+    let plan = learned_hold("a", 2000, 100);
+    assert_eq!(plan.clone().relayed(session.clone()), plan);
+    assert_eq!(session.relayed(plan.clone()), plan);
+    // A peer without `learned_at` never erases one that has it.
+    assert_eq!(
+        older
+            .relayed(remote_hold("a", "plan_exhausted", 1000))
+            .learned_at,
+        Some(100)
+    );
+}
+
+/// Two registered roots learning the same deadline at different times: the
+/// union publishes the later `learned_at` whichever root is read first.
+#[test]
+fn the_root_union_publishes_the_freshest_learned_at() {
+    let old_root = tempfile::tempdir().unwrap();
+    let new_root = tempfile::tempdir().unwrap();
+    for (root, learned) in [(&old_root, 100), (&new_root, 300)] {
+        merge_codex_holds(root.path(), &[learned_hold("a", 1000, learned)], 400);
+    }
+    for roots in [
+        [old_root.path().to_path_buf(), new_root.path().to_path_buf()],
+        [new_root.path().to_path_buf(), old_root.path().to_path_buf()],
+    ] {
+        let holds = live_codex_holds_across(&roots, 400).unwrap();
+        assert_eq!((holds[0].cooldown_until, holds[0].learned_at), (1000, Some(300)));
+    }
+}
+
+/// A later release can distinguish several shorter readings behind the
+/// longest deadline. Exercise persistence, cross-root reporting and relay.
+#[test]
+#[serial_test::serial]
+fn delayed_releases_uncover_the_deadlines_the_newer_readings_actually_reported() {
+    let _local_stores = crate::env_test_support::EnvGuard::set(
+        crate::tokens_pool::paths::SHARED_ACCOUNTS_ROOT_ENV,
+        "",
+    );
+    let roots: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let paths: Vec<_> = roots.iter().map(|root| root.path().to_owned()).collect();
+    let peer = tempfile::tempdir().unwrap();
+    let seat = codex_id("reading-history");
+    for ((until, observed_at), root) in [(5000, 100), (2000, 200), (1000, 300)]
+        .into_iter()
+        .zip(&roots)
+    {
+        record_availability_at(
+            root.path(),
+            &seat,
+            AvailabilityOutcome::Exhausted { until, observed_at },
+            "ranking",
+            400,
+        )
+        .unwrap();
+    }
+    let holds = live_codex_holds_across(&paths, 400).unwrap();
+    assert_eq!(
+        holds,
+        [
+            learned_hold("reading-history", 5000, 100),
+            learned_hold("reading-history", 2000, 200),
+            learned_hold("reading-history", 1000, 300)
+        ]
+    );
+    merge_codex_holds(peer.path(), &holds, 400);
+    // Also feed all three readings through the ranking path of a single workspace.
+    for hold in &holds[1..] {
+        record_availability_at(
+            &paths[0],
+            &seat,
+            AvailabilityOutcome::Exhausted {
+                until: hold.cooldown_until,
+                observed_at: hold.learned_at.unwrap(),
+            },
+            "ranking",
+            400,
+        )
+        .unwrap();
+    }
+    for root in [paths[0].as_path(), peer.path()] {
+        record_terminal_for_class_at(
+            root,
+            &seat,
+            TerminalClassification::ModelCreditsExhausted,
+            Some("gpt"),
+            "dispatch",
+            400,
+        )
+        .unwrap();
+        for (released, until) in [(150, 2000), (250, 1000)] {
+            assert_eq!(
+                apply_codex_releases(root, &[release("reading-history", released)], "watch", 401),
+                1
+            );
+            let entry = account_health(root, &seat).unwrap().unwrap();
+            assert_eq!(entry.cooldown_until, Some(until));
+            assert!(entry.is_eligible_for_class_at(until, Some("other")));
+        }
+    }
+}
+
+#[test]
+fn the_merge_never_shortens_a_local_hold() {
+    let tmp = tempfile::tempdir().unwrap();
+    local_exhaustion(tmp.path(), "a", 5000);
+    assert_eq!(
+        merge_codex_holds(tmp.path(), &[remote_hold("a", "plan_exhausted", 3000)], 200),
+        0,
+        "an earlier remote hold is ignored"
+    );
+    assert_eq!(
+        merge_codex_holds(tmp.path(), &[remote_hold("a", "transient_failure", 5000)], 200),
+        1,
+        "the independent restriction is retained behind the local hold"
+    );
+    let entry = held_entry(tmp.path(), "a").unwrap();
+    assert_eq!(entry.cooldown_until, Some(5000));
+    assert_eq!(
+        entry.signal_provenance, "adapter_v1",
+        "the primary hold keeps its own provenance"
+    );
+
+    // Strictly later wins wholesale: the deadline extends and the record
+    // names the fact that carries the later deadline.
+    assert_eq!(
+        merge_codex_holds(tmp.path(), &[remote_hold("a", "plan_exhausted", 9000)], 200),
+        1
+    );
+    let entry = held_entry(tmp.path(), "a").unwrap();
+    assert_eq!(entry.cooldown_until, Some(9000));
+    assert_eq!(entry.reason, HealthReason::PlanExhausted);
+    assert_eq!(entry.signal_provenance, FLEET_HOLD_PROVENANCE);
+}
+
+/// A sticky reauth hold is never touched by a remote timed hold, however
+/// far out its deadline is (#15091 AC2).
+#[test]
+fn a_reauth_hold_is_untouched_by_remote_holds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let id = AccountId {
+        provider: AccountProvider::Codex,
+        name: "a".to_string(),
+    };
+    record_terminal_at(tmp.path(), &id, TerminalClassification::TokenExpired, "adapter_v1", 100)
+        .unwrap();
+    assert_eq!(
+        merge_codex_holds(tmp.path(), &[remote_hold("a", "plan_exhausted", 9000)], 200),
+        0
+    );
+    let entry = held_entry(tmp.path(), "a").unwrap();
+    assert_eq!(entry.reason, HealthReason::ReauthRequired);
+    assert_eq!(entry.cooldown_until, None);
+}
+
+/// Expired, implausibly-far, unknown-reason and malformed holds are ignored,
+/// never an error — and a live hold beside them still lands (#15091 AC2/AC3).
+#[test]
+fn invalid_holds_are_ignored_not_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now = 1000;
+    let long = "x".repeat(MAX_FLEET_HOLD_NAME_LEN + 1);
+    let holds = vec![
+        remote_hold("expired", "plan_exhausted", now),
+        remote_hold("past", "plan_exhausted", now - 1),
+        remote_hold("far", "plan_exhausted", now + MAX_EXHAUSTION_RESET_HORIZON_SECS + 1),
+        remote_hold("unknown", "quota_nuked", now + 500),
+        remote_hold("healthy", "healthy", now + 500),
+        remote_hold("reauth", "reauth_required", now + 500),
+        remote_hold("", "plan_exhausted", now + 500),
+        remote_hold(&long, "plan_exhausted", now + 500),
+        remote_hold("good", "session_limit", now + 500),
+    ];
+    assert_eq!(merge_codex_holds(tmp.path(), &holds, now), 1);
+    for name in [
+        "expired", "past", "far", "unknown", "healthy", "reauth", "", &long,
+    ] {
+        assert!(held_entry(tmp.path(), name).is_none(), "{name:?} must not land");
+    }
+    let entry = held_entry(tmp.path(), "good").unwrap();
+    assert_eq!(entry.reason, HealthReason::SessionLimit);
+    assert_eq!(entry.cooldown_until, Some(now + 500));
+}
+
+/// The merge touches only the account-wide hold: class-scoped cooldowns,
+/// transient counters and success stamps survive it (#15091 AC2).
+#[test]
+fn the_merge_leaves_class_cooldowns_and_counters_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let id = AccountId {
+        provider: AccountProvider::Codex,
+        name: "a".to_string(),
+    };
+    record_terminal_for_model_at(
+        tmp.path(),
+        &id,
+        TerminalClassification::ModelCreditsExhausted,
+        Some("gpt-5-codex"),
+        "adapter_v1",
+        100,
+    )
+    .unwrap();
+    record_terminal_at(tmp.path(), &id, TerminalClassification::Recoverable, "adapter_v1", 110)
+        .unwrap();
+    let before = held_entry(tmp.path(), "a").unwrap();
+    assert_eq!(before.class_cooldowns.len(), 1);
+    let class_deadline = *before.class_cooldowns.values().next().unwrap();
+    assert_eq!(before.consecutive_transient_failures, 1);
+
+    // An account-wide remote hold strictly later than the 60 s transient
+    // backoff applies without narrowing the class hold into anything.
+    assert_eq!(
+        merge_codex_holds(tmp.path(), &[remote_hold("a", "plan_exhausted", 5000)], 120),
+        1
+    );
+    let after = held_entry(tmp.path(), "a").unwrap();
+    assert_eq!(after.cooldown_until, Some(5000));
+    assert_eq!(after.class_cooldowns.len(), 1);
+    assert_eq!(*after.class_cooldowns.values().next().unwrap(), class_deadline);
+    assert_eq!(after.consecutive_transient_failures, 1);
+}
+
+/// [`live_codex_holds`] publishes exactly the live timed Codex holds — never
+/// reauth, never expired, never another provider — and nothing at all when
+/// the state is unreadable or quiet (#15091 AC1/AC4).
+#[test]
+fn live_codex_holds_publishes_only_live_timed_codex_holds() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert_eq!(live_codex_holds(tmp.path(), 100), None, "no state file");
+
+    local_exhaustion(tmp.path(), "a", 5000);
+    record_terminal_at(
+        tmp.path(),
+        &AccountId {
+            provider: AccountProvider::Codex,
+            name: "reauth".to_string(),
+        },
+        TerminalClassification::TokenExpired,
+        "adapter_v1",
+        100,
+    )
+    .unwrap();
+    record_terminal_at(
+        tmp.path(),
+        &AccountId {
+            provider: AccountProvider::Claude,
+            name: "claude-1".to_string(),
+        },
+        TerminalClassification::TokenExhausted,
+        "adapter_v1",
+        100,
+    )
+    .unwrap();
+    assert_eq!(
+        live_codex_holds(tmp.path(), 101),
+        Some(vec![CodexAccountHold {
+            learned_at: Some(100),
+            ..remote_hold("a", "plan_exhausted", 5000)
+        }])
+    );
+    assert_eq!(
+        live_codex_holds(tmp.path(), 5000),
+        None,
+        "a hold is live only strictly before its deadline"
+    );
+}
+
+/// [`CodexAccountHold::is_carriable`] is the one gate both the captain's
+/// ingest and the worker's merge apply (#15091).
+#[test]
+fn is_carriable_gates_name_reason_and_deadline() {
+    let now = 1000;
+    assert!(remote_hold("a", "plan_exhausted", now + 1).is_carriable(now));
+    assert!(remote_hold("a", "transient_failure", now + 1).is_carriable(now));
+    assert!(remote_hold("a", "model_credits_exhausted", now + 1).is_carriable(now));
+    assert!(!remote_hold("a", "plan_exhausted", now).is_carriable(now));
+    assert!(!remote_hold("a", "plan_exhausted", now - 1).is_carriable(now));
+    assert!(!remote_hold("a", "bogus", now + 1).is_carriable(now));
+    assert!(!remote_hold("a", "reauth_required", now + 1).is_carriable(now));
+    assert!(!remote_hold("", "plan_exhausted", now + 1).is_carriable(now));
+    assert!(!remote_hold(&"x".repeat(129), "plan_exhausted", now + 1).is_carriable(now));
+    assert!(!remote_hold("a", "plan_exhausted", now + MAX_EXHAUSTION_RESET_HORIZON_SECS + 1)
+        .is_carriable(now));
+}
+
+// -----------------------------------------------------------------
+// #16472: release evidence (measured headroom) lifts plan holds across
+// workspaces and hosts.
+// -----------------------------------------------------------------
+
+fn release(name: &str, observed_at: u64) -> CodexQuotaRelease {
+    CodexQuotaRelease {
+        name: name.to_string(),
+        observed_at,
+    }
+}
+
+/// Only a strictly newer measurement lifts the hold; equal, older and a
+/// repeat of the same evidence preserve it or change nothing (#16472 AC3/AC4).
+#[test]
+fn release_evidence_clears_a_plan_hold_only_when_strictly_newer() {
+    let root = tempfile::tempdir().unwrap();
+    local_exhaustion(root.path(), "a", 5000); // learned at 100
+    for observed in [99, 100] {
+        assert_eq!(apply_codex_releases(root.path(), &[release("a", observed)], "watch", 200), 0);
+        assert!(!held_entry(root.path(), "a").unwrap().is_eligible_at(200));
+    }
+    assert_eq!(apply_codex_releases(root.path(), &[release("a", 150)], "watch", 200), 1);
+    let entry = held_entry(root.path(), "a").unwrap();
+    assert!(entry.is_eligible_at(200), "eligible before the stored cooldown expires");
+    assert_eq!(entry.quota_released_at, Some(150));
+    assert_eq!(entry.signal_provenance, "watch");
+    // Idempotent: the same evidence again changes nothing.
+    assert_eq!(apply_codex_releases(root.path(), &[release("a", 150)], "watch", 201), 0);
+    assert_eq!(held_entry(root.path(), "a").unwrap(), entry);
+}
+
+/// A dated exhaustion learned before the release cannot re-arm it; a genuinely
+/// newer one can (#16472 AC3).
+#[test]
+fn a_replayed_hold_cannot_rearm_a_release_but_a_newer_one_can() {
+    let root = tempfile::tempdir().unwrap();
+    local_exhaustion(root.path(), "a", 5000);
+    assert_eq!(apply_codex_releases(root.path(), &[release("a", 150)], "watch", 200), 1);
+    assert_eq!(merge_codex_holds(root.path(), &[learned_hold("a", 5000, 100)], 201), 0);
+    assert_eq!(merge_codex_holds(root.path(), &[learned_hold("a", 5000, 149)], 201), 0);
+    assert!(held_entry(root.path(), "a").unwrap().is_eligible_at(201));
+    assert_eq!(merge_codex_holds(root.path(), &[learned_hold("a", 5000, 180)], 201), 1);
+    assert!(!held_entry(root.path(), "a").unwrap().is_eligible_at(201));
+    // The older headroom no longer lifts the newer hold.
+    assert_eq!(apply_codex_releases(root.path(), &[release("a", 150)], "watch", 202), 0);
+}
+
+/// Quota headroom is not evidence about auth, session, transient or
+/// class-scoped restrictions, nor about an unrelated account (#16472 AC3).
+#[test]
+fn release_evidence_leaves_other_restrictions_alone() {
+    let root = tempfile::tempdir().unwrap();
+    let reauth = codex_id("reauth");
+    record_terminal_at(root.path(), &reauth, TerminalClassification::TokenExpired, "dispatch", 100)
+        .unwrap();
+    assert_eq!(merge_codex_holds(root.path(), &[learned_hold("session", 5000, 100)], 101), 1);
+    let mut session = remote_hold("sess", "session_limit", 5000);
+    session.learned_at = Some(100);
+    let mut transient = remote_hold("trans", "transient_failure", 5000);
+    transient.learned_at = Some(100);
+    assert_eq!(merge_codex_holds(root.path(), &[session, transient], 101), 2);
+    record_terminal_for_class_at(
+        root.path(),
+        &codex_id("class"),
+        TerminalClassification::ModelCreditsExhausted,
+        Some("gpt"),
+        "dispatch",
+        100,
+    )
+    .unwrap();
+    local_exhaustion(root.path(), "other", 5000);
+    let before = (
+        held_entry(root.path(), "reauth").unwrap(),
+        held_entry(root.path(), "sess").unwrap(),
+        held_entry(root.path(), "trans").unwrap(),
+        held_entry(root.path(), "class").unwrap(),
+        held_entry(root.path(), "other").unwrap(),
+    );
+    let releases = ["reauth", "sess", "trans", "class", "absent"].map(|name| release(name, 150));
+    assert_eq!(apply_codex_releases(root.path(), &releases, "watch", 200), 0);
+    let after = (
+        held_entry(root.path(), "reauth").unwrap(),
+        held_entry(root.path(), "sess").unwrap(),
+        held_entry(root.path(), "trans").unwrap(),
+        held_entry(root.path(), "class").unwrap(),
+        held_entry(root.path(), "other").unwrap(),
+    );
+    assert_eq!(before, after);
+    assert!(held_entry(root.path(), "absent").is_none(), "no record is created");
+}
+
+/// The watch calls this every pass: a pass with nothing to release neither
+/// creates nor rewrites a health file (#16472 "avoid rewriting every file").
+#[test]
+fn a_pass_with_nothing_to_release_writes_nothing() {
+    let fresh = tempfile::tempdir().unwrap();
+    assert_eq!(apply_codex_releases(fresh.path(), &[release("a", 150)], "watch", 200), 0);
+    assert!(!state_path(fresh.path()).exists());
+
+    let held = tempfile::tempdir().unwrap();
+    local_exhaustion(held.path(), "a", 5000);
+    let before = std::fs::read(state_path(held.path())).unwrap();
+    // Unrelated account, older evidence, and a malformed/expired observation.
+    let stale = [
+        release("b", 150),
+        release("a", 50),
+        release("a", 0),
+        release("a", 1),
+    ];
+    assert_eq!(apply_codex_releases(held.path(), &stale, "watch", 100_000), 0);
+    assert_eq!(std::fs::read(state_path(held.path())).unwrap(), before);
+}
+
+/// One piece of evidence reaches every root (the local fan-out), and the
+/// recorded evidence is what a heartbeat then reports (#16472 AC1/AC2).
+#[test]
+fn release_evidence_fans_out_across_roots_and_is_reported_by_each() {
+    let one = tempfile::tempdir().unwrap();
+    let two = tempfile::tempdir().unwrap();
+    let three = tempfile::tempdir().unwrap();
+    local_exhaustion(one.path(), "a", 5000);
+    local_exhaustion(two.path(), "a", 5000);
+    let roots = vec![
+        one.path().to_path_buf(),
+        two.path().to_path_buf(),
+        three.path().to_path_buf(),
+    ];
+    assert_eq!(apply_codex_releases_across(&roots, &[release("a", 150)], "watch", 200), 2);
+    for root in [&one, &two] {
+        assert!(held_entry(root.path(), "a").unwrap().is_eligible_at(200));
+    }
+    assert_eq!(live_codex_releases_across(&roots, 200), Some(vec![release("a", 150)]));
+    assert!(live_codex_holds_across(&roots, 200).is_none());
+
+    // Worker → peer: the evidence applies to a peer's own, still-held store.
+    let peer = tempfile::tempdir().unwrap();
+    local_exhaustion(peer.path(), "a", 5000);
+    let wire = live_codex_releases_across(&roots, 200).unwrap();
+    assert_eq!(apply_codex_releases(peer.path(), &wire, FLEET_HOLD_PROVENANCE, 201), 1);
+    assert_eq!(held_entry(peer.path(), "a").unwrap().signal_provenance, FLEET_HOLD_PROVENANCE);
+}
+
+#[test]
+fn release_evidence_ages_out_and_supersedes_only_older_plan_holds() {
+    let now = 1_000_000;
+    assert!(release("a", now).is_carriable(now));
+    assert!(release("a", now + 300).is_carriable(now), "clock skew is tolerated");
+    assert!(!release("a", now + 301).is_carriable(now));
+    assert!(!release("a", now - RELEASE_EVIDENCE_TTL_SECS - 1).is_carriable(now));
+    assert!(!release("a", 0).is_carriable(now));
+    assert!(!release("", now).is_carriable(now));
+
+    let evidence = release("a", 150);
+    let held = |reason: &str, learned: Option<u64>| {
+        let mut hold = remote_hold("a", reason, 5000);
+        hold.learned_at = learned;
+        hold
+    };
+    assert!(evidence.supersedes(&held("plan_exhausted", Some(149))));
+    assert!(!evidence.supersedes(&held("plan_exhausted", Some(150))), "equal time preserves");
+    assert!(!evidence.supersedes(&held("plan_exhausted", Some(151))));
+    assert!(!evidence.supersedes(&held("plan_exhausted", None)), "undated is preserved");
+    assert!(!evidence.supersedes(&held("session_limit", Some(1))));
+    let other = remote_hold("b", "plan_exhausted", 5000);
+    assert!(!evidence.supersedes(&other));
+
+    assert_eq!(evidence.clone().relayed(release("a", 90)), evidence);
+    assert_eq!(evidence.relayed(release("a", 160)), release("a", 160));
+}
+
+/// A record written before this field existed, and one whose release
+/// evidence is older than the TTL, report nothing (#16472 AC4).
+#[test]
+fn old_records_and_stale_evidence_report_no_release() {
+    let root = tempfile::tempdir().unwrap();
+    local_exhaustion(root.path(), "a", 5000);
+    assert!(
+        live_codex_releases(root.path(), 200).is_none(),
+        "no evidence on a legacy record"
+    );
+    record_availability_at(
+        root.path(),
+        &codex_id("a"),
+        AvailabilityOutcome::Available { observed_at: 150 },
+        "quota",
+        151,
+    )
+    .unwrap();
+    assert_eq!(live_codex_releases(root.path(), 200), Some(vec![release("a", 150)]));
+    assert!(live_codex_releases(root.path(), 150 + RELEASE_EVIDENCE_TTL_SECS + 1).is_none());
+}
+
+/// A newer release delivered while the account is already healthy is kept, so
+/// a delayed exhaustion learned between the two readings cannot re-arm it; a
+/// duplicate still needs no write (#16472 review).
+#[test]
+fn a_newer_release_on_a_healthy_account_outlives_a_delayed_exhaustion() {
+    let root = tempfile::tempdir().unwrap();
+    local_exhaustion(root.path(), "a", 5000); // learned at 100
+    assert_eq!(apply_codex_releases(root.path(), &[release("a", 150)], "watch", 200), 1);
+    // Healthy now: the later reading is recorded without clearing anything.
+    assert_eq!(apply_codex_releases(root.path(), &[release("a", 190)], "watch", 201), 0);
+    assert_eq!(live_codex_releases(root.path(), 201), Some(vec![release("a", 190)]));
+    // The delayed exhaustion (learned at 170) is older than the newest reading.
+    assert_eq!(merge_codex_holds(root.path(), &[learned_hold("a", 5000, 170)], 202), 0);
+    assert!(held_entry(root.path(), "a").unwrap().is_eligible_at(202));
+    // Older and duplicate evidence changes nothing and writes nothing.
+    let before = std::fs::read(state_path(root.path())).unwrap();
+    for observed in [150, 190] {
+        assert_eq!(apply_codex_releases(root.path(), &[release("a", observed)], "watch", 203), 0);
+    }
+    assert_eq!(std::fs::read(state_path(root.path())).unwrap(), before);
+}
+
+/// One root still has the old health row while another has learned a
+/// shorter hold since the host-wide release. The superseded deadline must
+/// survive neither reporting across roots nor applying the report locally.
+#[test]
+#[serial_test::serial]
+fn a_pending_workspace_clear_cannot_extend_a_post_release_hold() {
+    let seat = "pending-workspace";
+    let host = tempfile::tempdir().unwrap();
+    let _env = crate::env_test_support::EnvGuard::set(
+        crate::tokens_pool::paths::SHARED_ACCOUNTS_ROOT_ENV,
+        host.path(),
+    );
+    let stale = tempfile::tempdir().unwrap();
+    let fresh = tempfile::tempdir().unwrap();
+    local_exhaustion(stale.path(), seat, 5000);
+    let session = CodexAccountHold {
+        reason: "session_limit".into(),
+        ..learned_hold(seat, 1200, 110)
+    };
+    assert_eq!(merge_codex_holds(stale.path(), std::slice::from_ref(&session), 111), 1);
+    apply_codex_releases(fresh.path(), &[release(seat, 150)], "watch", 151);
+    let short = learned_hold(seat, 600, 180);
+    assert_eq!(merge_codex_holds(fresh.path(), std::slice::from_ref(&short), 200), 1);
+    let roots = [stale.path().to_owned(), fresh.path().to_owned()];
+    let report = live_codex_holds_across(&roots, 200).unwrap();
+    assert_eq!(report, [short, session.clone()]);
+    assert_eq!(merge_codex_holds(stale.path(), &report, 201), 1);
+    let entry = held_entry(stale.path(), seat).unwrap();
+    assert_eq!(entry.reason, HealthReason::SessionLimit);
+    assert_eq!(entry.cooldown_until, Some(1200));
+    assert!(!entry.is_eligible_at(601));
+    assert!(entry.is_eligible_at(1200));
+    assert_eq!(live_codex_holds(stale.path(), 601).unwrap(), [session]);
+}
+
+/// Older versions wrote the shorter plan deadline in the primary fields.
+#[test]
+fn selection_honors_a_longer_session_limit_already_on_disk() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join(".loom")).unwrap();
+    let path = state_path(root.path());
+    let bytes = br#"{"version":1,"accounts":[{
+        "provider":"codex","name":"seat","reason":"plan_exhausted","cooldown_until":600,
+        "updated_at":180,"signal_provenance":"fleet-heartbeat","quota_released_at":150,
+        "overlapping_holds":[{"reason":"session_limit","until":1200,"learned_at":110,"provenance":"dispatch"}]
+    }]}"#;
+    fs::write(&path, bytes).unwrap();
+    let entry = account_health(root.path(), &codex_id("seat"))
+        .unwrap()
+        .unwrap();
+    assert_eq!((entry.reason, entry.cooldown_until), (HealthReason::SessionLimit, Some(1200)));
+    assert_eq!((entry.updated_at, entry.signal_provenance.as_str()), (110, "dispatch"));
+    assert!(!entry.is_eligible_at(601));
+    assert!(entry.is_eligible_at(1200));
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn worker_round_trip_preserves_each_reason_through_a_plan_release() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let roots = [a.path().to_owned(), b.path().to_owned()];
+    let session = CodexAccountHold {
+        reason: "session_limit".into(),
+        ..learned_hold("seat", 1600, 990)
+    };
+    let plan = learned_hold("seat", 5000, 1000);
+    merge_codex_holds(a.path(), std::slice::from_ref(&session), 1000);
+    merge_codex_holds(b.path(), std::slice::from_ref(&plan), 1000);
+    let report = live_codex_holds_across(&roots, 1000).unwrap();
+    assert_eq!(report, [plan, session.clone()]);
+    merge_codex_holds_across(&roots, &report, 1000);
+    for root in &roots {
+        assert_eq!(live_codex_holds(root, 1000).unwrap(), report);
+        assert_eq!(held_entry(root, "seat").unwrap().cooldown_until, Some(5000));
+    }
+    assert_eq!(apply_codex_releases_across(&roots, &[release("seat", 1010)], "watch", 1010), 2);
+    for root in roots {
+        let entry = held_entry(&root, "seat").unwrap();
+        assert_eq!(entry.reason, HealthReason::SessionLimit);
+        assert!(!entry.is_eligible_at(1599));
+        assert!(entry.is_eligible_at(1600));
+        assert_eq!(live_codex_holds(&root, 1010).as_deref(), Some(std::slice::from_ref(&session)));
+    }
+}
+
+#[test]
+fn skewed_release_rejects_a_later_delivery_even_in_a_new_workspace() {
+    let existing = tempfile::tempdir().unwrap();
+    let fresh = tempfile::tempdir().unwrap();
+    local_exhaustion(existing.path(), "seat", 5000);
+    let roots = [existing.path().to_owned(), fresh.path().to_owned()];
+    assert_eq!(apply_codex_releases_across(&roots, &[release("seat", 1010)], "peer", 1000), 1);
+    assert!(held_entry(fresh.path(), "seat").is_none());
+    for root in &roots {
+        assert_eq!(live_codex_releases(root, 1001), Some(vec![release("seat", 1010)]));
+        assert_eq!(merge_codex_holds(root, &[learned_hold("seat", 5000, 1005)], 1012), 0);
+        let apply_snapshot = |at| {
+            record_availability_at(
+                root,
+                &codex_id("seat"),
+                AvailabilityOutcome::Exhausted {
+                    until: 5000,
+                    observed_at: at,
+                },
+                "ranking",
+                1012,
+            )
+            .unwrap()
+        };
+        assert_eq!(apply_snapshot(1005), AvailabilityEffect::Unchanged);
+        assert!(held_entry(root, "seat").unwrap().is_eligible_at(1012));
+        assert_eq!(apply_snapshot(1011), AvailabilityEffect::MarkedExhausted);
+        assert!(!held_entry(root, "seat").unwrap().is_eligible_at(1012));
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn fresh_watch_readings_keep_healthy_files_untouched_and_advance_replay_protection() {
+    let host = tempfile::tempdir().unwrap();
+    let _env = crate::env_test_support::EnvGuard::set(
+        crate::tokens_pool::paths::SHARED_ACCOUNTS_ROOT_ENV,
+        host.path(),
+    );
+
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let roots = [a.path().to_owned(), b.path().to_owned()];
+    for root in &roots {
+        local_exhaustion(root, "seat", 5000);
+    }
+    assert_eq!(apply_codex_releases_across(&roots, &[release("seat", 1010)], "watch", 1010), 2);
+    for root in &roots {
+        fs::File::options()
+            .write(true)
+            .open(state_path(root))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+    }
+    for at in [1070, 1130] {
+        assert_eq!(apply_codex_releases_across(&roots, &[release("seat", at)], "watch", at), 0);
+        for root in &roots {
+            assert_eq!(
+                fs::metadata(state_path(root)).unwrap().modified().unwrap(),
+                std::time::UNIX_EPOCH
+            );
+        }
+    }
+    let ledger = host.path().join(".loom/codex-quota-releases.json");
+    fs::File::options()
+        .write(true)
+        .open(&ledger)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    assert_eq!(apply_codex_releases_across(&roots, &[release("seat", 1130)], "watch", 1131), 0);
+    assert_eq!(fs::metadata(&ledger).unwrap().modified().unwrap(), std::time::UNIX_EPOCH);
+    for root in &roots {
+        assert!(!root.join(".loom/codex-quota-releases.json").exists());
+    }
+    assert_eq!(live_codex_releases_across(&roots, 1131), Some(vec![release("seat", 1130)]));
+    assert_eq!(merge_codex_holds_across(&roots, &[learned_hold("seat", 5000, 1100)], 1131), 0);
+}
+
+/// The reasons are named when there are any, and an empty list is spelled out
+/// rather than left as a dangling `: ` (issue #16458).
+#[test]
+fn no_healthy_account_error_names_reasons_only_when_there_are_any() {
+    let mut error = NoHealthyAccountError {
+        provider: AccountProvider::Codex,
+        reasons: vec![
+            "alice=reauth_required".to_string(),
+            "bob=disabled".to_string(),
+        ],
+    };
+    assert_eq!(
+        error.to_string(),
+        "no healthy Codex account is available: alice=reauth_required, bob=disabled"
+    );
+    error.reasons.clear();
+    assert_eq!(
+        error.to_string(),
+        "no healthy Codex account is available (no eligible accounts)"
+    );
 }

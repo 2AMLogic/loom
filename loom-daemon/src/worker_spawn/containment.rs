@@ -184,7 +184,13 @@ fn resolve_cpus(config: &Value) -> Option<String> {
 /// across in-flight sweeps exactly the way `lib/memory-budget.sh` does for the
 /// Claude path. Always applied: an unconfigured memory cap is the
 /// "one runaway sweep starves the host" gap #7430 exists to close.
-fn resolve_memory(config: &Value) -> Option<String> {
+///
+/// Also the rule every session container is created under (issue #16274):
+/// `crate::tokens_pool::session_lifecycle::session_memory_limit` calls it
+/// directly, so a long-lived Codex, Claude or OpenCode session gets the same
+/// cap and honours the same env/config overrides — there is no second sizing
+/// rule for sessions.
+pub(crate) fn resolve_memory(config: &Value) -> Option<String> {
     if let Some(explicit) = env_nonempty("LOOM_SWEEP_CONTAINER_MEMORY")
         .or_else(|| config_str(config, "/runtimes/containment/memory"))
     {
@@ -644,6 +650,16 @@ fn extra_mounts(
     // `--rm` and the host's own rows stay out of its reach.
     if let Some((host, dir)) = sink.filter(|(_, d)| !d.starts_with(workspace)) {
         out.push((host.clone(), dir.display().to_string(), false));
+    }
+    // #17271: the daemon's gateway read-profile directory (`LOOM_GH_GATEWAY_DIR`),
+    // mounted read-only at path parity so contained reads reach `github-read`
+    // even when the daemon root sits outside the mounted workspace (and
+    // overlaying `:ro` when it sits inside it).
+    if let Some(dir) = env_nonempty(crate::forge_gateway::DIR_ENV).map(PathBuf::from) {
+        if dir.is_absolute() && crate::forge_gateway::safe_base(&dir) {
+            let spec = dir.display().to_string();
+            out.push((dir, spec, true));
+        }
     }
     out
 }

@@ -66,7 +66,6 @@
 //! is wrong about is "repos with stacked PRs mid-flight", not "repos".
 
 use std::path::Path;
-use std::process::Command;
 
 /// The ref namespace `reconcile-stack.sh` reads its parent-tip fallback from.
 /// A plain ref (not `refs/worktree/…`) on purpose: every worktree of the repo
@@ -468,12 +467,7 @@ fn has_commit(repo_root: &Path, sha: &str) -> bool {
 }
 
 fn git(repo_root: &Path, args: &[&str]) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(args)
-        .output()
-        .is_ok_and(|o| o.status.success())
+    crate::git_utils::git_run(repo_root, args).is_ok_and(|o| o.status.success())
 }
 
 #[cfg(test)]

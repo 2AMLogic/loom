@@ -80,64 +80,6 @@ impl SyncState {
     }
 }
 
-/// `loom_default_branch origin` (`lib/default-branch.sh`) — offline-first, and
-/// it HARD-FAILS rather than defaulting to `main`.
-///
-/// A silent wrong default reintroduces exactly the class of bug that helper
-/// exists to fix, so the `None` return here must stay a real answer the caller
-/// acts on, not a fallback value.
-fn default_branch(repo_root: &Path) -> Option<String> {
-    if let Some(explicit) = util::env_non_empty("LOOM_DEFAULT_BRANCH") {
-        return Some(explicit);
-    }
-    if let Some(sref) =
-        util::git(repo_root, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
-    {
-        if !sref.is_empty() {
-            return Some(sref.strip_prefix("origin/").unwrap_or(&sref).to_string());
-        }
-    }
-    if let Some(lsref) = util::git(repo_root, &["ls-remote", "--symref", "origin", "HEAD"]) {
-        if let Some(line) = lsref.lines().find(|l| l.starts_with("ref:")) {
-            if let Some(reference) = line.split_whitespace().nth(1) {
-                return Some(
-                    reference
-                        .strip_prefix("refs/heads/")
-                        .unwrap_or(reference)
-                        .to_string(),
-                );
-            }
-        }
-    }
-    for candidate in ["main", "master"] {
-        if util::git_ok(
-            repo_root,
-            &[
-                "show-ref",
-                "--verify",
-                "--quiet",
-                &format!("refs/remotes/origin/{candidate}"),
-            ],
-        ) {
-            return Some(candidate.to_string());
-        }
-    }
-    // DELIBERATELY SILENT. `lib/default-branch.sh`'s own `loom_default_branch`
-    // prints a three-line "could not determine the default branch / Fix: run
-    // git remote set-head" advisory here, and this script's single call site
-    // discarded it:
-    //
-    //   DEFAULT_BRANCH="$(cd "$repo_root" && loom_default_branch origin 2>/dev/null)"
-    //
-    // Reproducing the advisory instead of the redirect put three stderr lines
-    // into EVERY run against a checkout with no resolvable origin — which is
-    // every `--check` and `--dry-run` in a scratch clone. Found by
-    // `tests/differential_daemon_update.rs` (266 of 338 frozen cases), missed
-    // by all three retained suites, because a suite that greps for the lines
-    // it expects cannot see a line nobody expected.
-    None
-}
-
 /// `sync_with_origin <repo_root>` — `true` to proceed, `false` to abort with
 /// exit 1.
 ///
@@ -147,7 +89,19 @@ fn default_branch(repo_root: &Path) -> Option<String> {
 /// result_unit_err` says so too). Every refusal has already been REPORTED by
 /// the time this returns — the caller's job is to exit, not to explain.
 pub fn sync_with_origin(repo_root: &Path, args: &Args, state: &mut SyncState) -> bool {
-    let Some(branch) = default_branch(repo_root) else {
+    // `loom_default_branch origin` (`lib/default-branch.sh`) — the canonical
+    // Rust port, shared with `worktree.sh remove`. Offline-first, and it
+    // HARD-FAILS rather than defaulting to `main`: a silent wrong default
+    // reintroduces exactly the class of bug that helper exists to fix, so the
+    // `None` here is a real answer this function acts on (quietly proceed).
+    //
+    // DELIBERATELY SILENT on `None`. The shell's own `loom_default_branch`
+    // prints a three-line "could not determine the default branch" advisory,
+    // and this script's single call site discarded it
+    // (`... 2>/dev/null`). Reproducing the advisory put three stderr lines into
+    // EVERY run against a checkout with no resolvable origin — every `--check`
+    // and `--dry-run` in a scratch clone (`tests/differential_daemon_update.rs`).
+    let Some(branch) = crate::worktree_cli::default_branch::resolve(repo_root) else {
         return true;
     };
     if branch.is_empty() {

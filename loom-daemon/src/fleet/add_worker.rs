@@ -115,8 +115,8 @@ const WORKSPACE_BASE: &str = "loom-workspaces";
 /// Operator inputs for a single `fleet add-worker` invocation.
 #[derive(Debug, Clone)]
 pub struct AddWorkerConfig {
-    /// SSH alias/host to reach the worker (from `repo:remote` or operator
-    /// supplied). Never embedded in a secret-carrying command.
+    /// SSH alias/host to reach the worker (operator supplied). Never embedded
+    /// in a secret-carrying command.
     pub ssh_host: String,
     /// Workspace repos to clone + register on the worker (`owner/name`). At
     /// least one is required.

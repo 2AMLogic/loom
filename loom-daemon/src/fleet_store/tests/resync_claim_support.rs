@@ -237,7 +237,24 @@ impl FakeRefForge {
             return Some(reply(200, json!({"number": number, "state": "closed"})));
         }
         if method == "GET" && !rest.contains("head=") {
-            let open: Vec<Value> = self.pulls.borrow().iter().map(|(_, v)| v.clone()).collect();
+            let query = rest.trim_start_matches('?');
+            let param = |name| {
+                query
+                    .split('&')
+                    .filter_map(|p| p.split_once('='))
+                    .find(|(key, _)| *key == name)
+                    .and_then(|(_, v)| v.parse::<usize>().ok())
+            };
+            let size = param("per_page").unwrap_or(30);
+            let page = param("page").unwrap_or(1);
+            let open = self
+                .pulls
+                .borrow()
+                .iter()
+                .skip((page - 1) * size)
+                .take(size)
+                .map(|(_, v)| v.clone())
+                .collect();
             return Some(reply(200, Value::Array(open)));
         }
         if method == "GET" {

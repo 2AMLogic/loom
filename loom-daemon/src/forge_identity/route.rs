@@ -295,7 +295,7 @@ impl RoutingConfig {
             None | Some(Value::Null) => {}
             Some(Value::Array(list)) => {
                 for entry in list {
-                    match entry.as_str().map(str::trim).filter(|s| is_owner_repo(s)) {
+                    match entry.as_str().map(str::trim).filter(|s| crate::forge_slug::valid_github_slug(s)) {
                         Some(r) => {
                             let lc = r.to_ascii_lowercase();
                             if !cfg.split_repos.contains(&lc) {
@@ -373,11 +373,11 @@ impl RoutingConfig {
     /// the split, [`SPLIT_ENV`]`=0` the split.
     #[must_use]
     pub fn with_env(mut self, spill_env: Option<&str>, split_env: Option<&str>) -> Self {
-        if spill_env.is_some_and(env_off) {
+        if spill_env.is_some_and(crate::env_flag::parse_falsy) {
             self.spill = false;
             self.split_repos.clear();
         }
-        if split_env.is_some_and(env_off) {
+        if split_env.is_some_and(crate::env_flag::parse_falsy) {
             self.split_repos.clear();
         }
         self
@@ -390,21 +390,6 @@ impl RoutingConfig {
             .iter()
             .any(|r| r.eq_ignore_ascii_case(owner_repo))
     }
-}
-
-/// `0`, `false`, `off` or `no` (any case).
-fn env_off(v: &str) -> bool {
-    matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
-}
-
-fn is_owner_repo(s: &str) -> bool {
-    s.split_once('/').is_some_and(|(o, r)| {
-        forge_bucket_book::valid_owner(o)
-            && !r.is_empty()
-            && !r.contains('/')
-            && r.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    })
 }
 
 /// The `forge.readPool.routing` problems [`super::config_warnings`] reports.

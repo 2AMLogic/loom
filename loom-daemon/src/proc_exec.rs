@@ -22,7 +22,11 @@
 //! stated this as a precondition ("the reaper's `gh` invocations emit a tiny
 //! payload"), which is sound for the reaper and unsound for a shared executor.
 //! Here both pipes are drained by dedicated threads that run *concurrently* with
-//! the wait, so the child can never block on a full pipe.
+//! the wait, so the child can never block on a full pipe. A host that refuses
+//! one of those threads (a task limit, `EAGAIN`) fails the call with
+//! [`ExecError::Collect`] after terminating and reaping the child; it never
+//! panics, which is what `thread::spawn` did inside the work-finder tick
+//! while the tick held a registry lock (#17310).
 //!
 //! **Descendants.** `Child::kill()` signals the immediate child only. A child
 //! that had forked its own children left them running past the deadline
@@ -40,7 +44,8 @@
 //! is created here rather than reusing whatever the child inherited.
 
 use std::io;
-use std::process::{Child, Command, Output, Stdio};
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -151,6 +156,105 @@ impl std::fmt::Display for ExecError {
 
 impl std::error::Error for ExecError {}
 
+/// What a file-backed bounded execution did, when it got far enough to say.
+///
+/// Mirrors [`Completion`] for [`run_bounded_to_file`], where combined stdout
+/// and stderr stream directly into a temporary log file instead of in-memory
+/// pipe buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileCompletion {
+    /// The child ran to completion inside the deadline.
+    Exited(ExitStatus),
+    /// The deadline elapsed. The child's process group was terminated.
+    TimedOut,
+}
+
+/// Output handle returned by [`run_bounded_to_file`].
+///
+/// Keeps the temporary combined-log file alive while the caller inspects
+/// [`Self::path`] and unlinks it automatically on [`Drop`].
+#[derive(Debug)]
+pub struct BoundedFileOutput {
+    completion: FileCompletion,
+    log_file: tempfile::NamedTempFile,
+}
+
+impl BoundedFileOutput {
+    /// Whether the child exited on its own or hit the deadline.
+    #[must_use]
+    pub fn completion(&self) -> FileCompletion {
+        self.completion
+    }
+
+    /// Path to the combined stdout+stderr log file (valid until `self` drops).
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        self.log_file.path()
+    }
+}
+
+/// Run `cmd` to completion under `timeout`, streaming combined stdout and
+/// stderr into a unique temporary `.log` file instead of in-memory pipes.
+///
+/// Intended for long build/gate logs whose output should stay off the daemon
+/// heap and preserve chronological stdout/stderr interleaving while retaining
+/// [`run_bounded`]'s process-group teardown on timeout and `ETXTBSY` test
+/// fixture retry. `stdin` is left to the caller; `stdout` and `stderr` are
+/// redirected to cloned handles of the temporary file.
+///
+/// # Errors
+///
+/// [`ExecError::Spawn`] if creating/cloning the temp file or spawning the child
+/// failed (nothing ran); [`ExecError::Collect`] if polling the spawned child
+/// failed (the process group is terminated before returning).
+pub fn run_bounded_to_file(
+    mut cmd: Command,
+    timeout: Duration,
+    log_prefix: &str,
+) -> Result<BoundedFileOutput, ExecError> {
+    let log_file = tempfile::Builder::new()
+        .prefix(log_prefix)
+        .suffix(".log")
+        .tempfile()
+        .map_err(ExecError::Spawn)?;
+    let stdout_file = log_file.as_file().try_clone().map_err(ExecError::Spawn)?;
+    let stderr_file = log_file.as_file().try_clone().map_err(ExecError::Spawn)?;
+
+    cmd.stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
+    place_in_own_process_group(&mut cmd);
+
+    let mut child = spawn(&mut cmd).map_err(ExecError::Spawn)?;
+    let pid = child.id();
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Ok(BoundedFileOutput {
+                    completion: FileCompletion::Exited(status),
+                    log_file,
+                });
+            }
+            Ok(None) => {}
+            Err(e) => {
+                terminate_group(pid);
+                let _ = child.wait();
+                return Err(ExecError::Collect(e));
+            }
+        }
+        if Instant::now() >= deadline {
+            terminate_group(pid);
+            let _ = child.wait();
+            return Ok(BoundedFileOutput {
+                completion: FileCompletion::TimedOut,
+                log_file,
+            });
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
 /// Run `cmd` to completion under `timeout`.
 ///
 /// `stdout` and `stderr` are forced to `piped()` and drained concurrently, so
@@ -164,9 +268,11 @@ impl std::error::Error for ExecError {}
 /// # Errors
 ///
 /// [`ExecError::Spawn`] if the child could not be started; [`ExecError::Collect`]
-/// if it started but waiting on it failed, or if it exited but its output could
-/// not be fully drained within the remaining budget (`ErrorKind::TimedOut`,
-/// e.g. a descendant still holds the pipe) — never `Exited` with missing output.
+/// if it started but waiting on it failed, if a reader thread could not be
+/// started (the child's group is terminated and the child reaped first), or if
+/// it exited but its output could not be fully drained within the remaining
+/// budget (`ErrorKind::TimedOut`, e.g. a descendant still holds the pipe) —
+/// never `Exited` with missing output.
 pub fn run_bounded(cmd: Command, timeout: Duration) -> Result<Completion, ExecError> {
     run_bounded_cancellable(cmd, timeout, || false)
 }
@@ -309,7 +415,13 @@ type Forward<'a> = Option<(&'a dyn Fn() -> Option<i32>, Duration)>;
 /// `cargo nextest` (CI) runs one process per test and cannot see the window,
 /// and production never execs a file it just wrote, so only test builds wait:
 /// production keeps the fail-fast spawn.
-fn spawn(cmd: &mut Command) -> io::Result<Child> {
+///
+/// Besides this module's own bounded runs it is the spawn of a detached child
+/// the caller keeps and reaps itself, under no deadline: the registry's
+/// `spawn_bin` script through `crate::observability::lifecycle::spawn_child`
+/// (#16375), the same #15013 window `run_bounded` waits out. Production
+/// keeps `Command::spawn`.
+pub(crate) fn spawn(cmd: &mut Command) -> io::Result<Child> {
     #[cfg(test)]
     {
         crate::exec_test_support::retry_while_executable_busy(|| cmd.spawn())
@@ -352,8 +464,20 @@ fn run_bounded_inner(
     // Drain both pipes on their own threads, concurrently with the wait below.
     // This is the fix for the original's deadlock: the child can fill the pipe
     // to any size without blocking, because somebody is always reading.
-    let stdout_rx = spawn_reader(child.stdout.take());
-    let stderr_rx = spawn_reader(child.stderr.take());
+    let readers = spawn_reader(child.stdout.take())
+        .and_then(|stdout_rx| Ok((stdout_rx, spawn_reader(child.stderr.take())?)));
+    let (stdout_rx, stderr_rx) = match readers {
+        Ok(readers) => readers,
+        Err(e) => {
+            // Nothing is reading the child's pipes, so a child that writes
+            // enough would block on a full one forever. Terminate its group
+            // and reap it here rather than leave it to exit unread, a zombie
+            // for as long as the daemon lives (#17310).
+            terminate_group(pid);
+            let _ = child.wait();
+            return Err(ExecError::Collect(e));
+        }
+    };
 
     let mut deadline = Instant::now() + timeout;
     let mut forwarded = false;
@@ -425,18 +549,37 @@ fn run_bounded_inner(
 ///
 /// Returns `None` when there is no pipe to read (only reachable if the handle
 /// was already taken), which `collect` renders as empty output.
-fn spawn_reader<R: io::Read + Send + 'static>(pipe: Option<R>) -> Option<mpsc::Receiver<Vec<u8>>> {
-    let mut pipe = pipe?;
+///
+/// # Errors
+///
+/// When the reader thread cannot be started. That is returned, never panicked
+/// on: a host at its task limit refuses the thread with `EAGAIN`, and as a
+/// `thread::spawn` panic that took the daemon's work-finder loop down for
+/// good on every crew host that hit the limit, leaving the child a zombie
+/// (#17310).
+fn spawn_reader<R: io::Read + Send + 'static>(
+    pipe: Option<R>,
+) -> io::Result<Option<mpsc::Receiver<Vec<u8>>>> {
+    let mut pipe = match pipe {
+        Some(pipe) => pipe,
+        None => return Ok(None),
+    };
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        // A read error yields whatever was read before it; the caller's job is
-        // to report what the process produced, not to fail the whole execution
-        // because the tail was unreadable.
-        let _ = io::Read::read_to_end(&mut pipe, &mut buf);
-        let _ = tx.send(buf);
-    });
-    Some(rx)
+    #[cfg(all(test, unix))]
+    if let Some(refused) = crate::exec_test_support::refused_reader_start() {
+        return Err(refused);
+    }
+    std::thread::Builder::new()
+        .name("proc-exec-reader".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            // A read error yields whatever was read before it; the caller's job is
+            // to report what the process produced, not to fail the whole execution
+            // because the tail was unreadable.
+            let _ = io::Read::read_to_end(&mut pipe, &mut buf);
+            let _ = tx.send(buf);
+        })?;
+    Ok(Some(rx))
 }
 
 /// Collect both streams after a **normal** exit, or fail (issue #10799).

@@ -1201,9 +1201,10 @@ fn worktree_disk_lines(worktree_disk: Option<&[WorktreeDiskSummary]>) -> Option<
 ///
 /// The prefix names the containment SHAPE when the marker records one (issue
 /// #8403): `claude-ephemeral(...)` for `spawn-claude.sh`'s per-sweep
-/// container, `native-ephemeral(...)` for a Pi/OpenCode worker's. A
-/// pre-#8403 marker carries no `containment=` token and renders under the
-/// generic `container(...)` prefix it always did.
+/// container, `native-ephemeral(...)` for a Pi/OpenCode worker's,
+/// `claude-session(...)` / `opencode-session(...)` for a per-seat step
+/// (#14371 / #14370). A pre-#8403 marker carries no `containment=` token and
+/// renders under the generic `container(...)` prefix it always did.
 ///
 /// This is a CLIENT-SIDE, render-time read of the sweep's own per-sweep log
 /// (`crate::sweep_registry::containment_signal::detect_containment`) —

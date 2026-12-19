@@ -221,6 +221,41 @@ where
     post_blocking_bounded_by(base, path, body, PROBE_WAIT_TIMEOUT)
 }
 
+/// Publish scoped API-key observations to the captain (#16596): what this
+/// host saw of the shared pool's keys, each with the instant it was seen and
+/// its absolute deadline. Bounded by [`CALL_TIMEOUT`] like a claim — the
+/// answer is the acknowledgement a caller waits for before it relies on the
+/// fleet knowing.
+///
+/// # Errors
+///
+/// [`CallError`]; `Status(400)` is a malformed report (nothing was applied)
+/// and `Status(403)` a body naming another host.
+pub fn publish_key_marks(
+    base: &str,
+    request: &super::proto::KeyMarksRequest,
+) -> Result<super::proto::KeyMarksResponse, CallError> {
+    post_blocking(base, super::proto::KEY_MARKS_PATH, request)
+}
+
+/// Read the fleet's live API-key observations (#16596) on demand, for a
+/// caller about to choose a key.
+///
+/// An older captain, from before the exchange, answers `404`: a
+/// [`CallError::Status`], never an empty fleet. A caller falls back to its
+/// local marks on an error, and on a successful read with zero observations
+/// trusts that nothing is marked — so it must be able to tell them apart.
+///
+/// # Errors
+///
+/// [`CallError`]; `Status(403)` for a body naming another host.
+pub fn read_key_marks(
+    base: &str,
+    request: &super::proto::KeyMarksReadRequest,
+) -> Result<super::proto::KeyMarksReadResponse, CallError> {
+    post_blocking(base, super::proto::KEY_MARKS_READ_PATH, request)
+}
+
 // ---------------------------------------------------------------------------
 // The call span
 // ---------------------------------------------------------------------------
@@ -391,6 +426,8 @@ mod tests {
             repo: "o/r".into(),
             item: 9,
             step: "judge".into(),
+            fingerprint: None,
+            kind: None,
         };
         let answer: ClaimResponse = post_blocking(&server.url(), CLAIM_PATH, &req).unwrap();
         assert_eq!(answer.assignment_id.as_deref(), Some("a-9"));
@@ -462,6 +499,92 @@ mod tests {
             .expect("the detached call never answered")
             .unwrap_err();
         assert_eq!(e, CallError::Transport("timeout".into()));
+    }
+
+    /// #16596: the exchange's two calls through a real socket, and the
+    /// distinction a worker owes an older captain — `404` is an error, never
+    /// an empty fleet, which is a successful read of its own.
+    #[test]
+    fn a_key_mark_report_and_read_round_trip_and_an_older_captain_is_not_an_empty_fleet() {
+        use super::super::proto::{
+            KeyMarkKind, KeyMarksReadRequest, KeyMarksReadResponse, KeyMarksRequest,
+            KeyMarksResponse, KeyObservation, KEY_MARKS_PATH, KEY_MARKS_READ_PATH,
+        };
+        let server = TestServer::start(|path, body| {
+            assert_eq!(body["host_id"], "worker-a", "every body names its host");
+            match path {
+                KEY_MARKS_PATH => {
+                    assert_eq!(body["observations"][0]["kind"], "exhausted");
+                    (200, json!({"server_epoch": "e1", "accepted": 1, "discarded": 0}))
+                }
+                KEY_MARKS_READ_PATH => (
+                    200,
+                    json!({"server_epoch": "e1", "observations": [{
+                        "provider": "zai",
+                        "account": "agent-7",
+                        "kind": "exhausted",
+                        "resets_at": 1_800_003_600,
+                        "observed_at": 1_800_000_000,
+                        "reported_by": "worker-b"
+                    }]}),
+                ),
+                other => (404, json!({"server_epoch": "e1", "error": other})),
+            }
+        });
+        let url = server.url();
+        let observation = KeyObservation {
+            provider: "zai".into(),
+            account: "agent-7".into(),
+            model_class: None,
+            kind: KeyMarkKind::Exhausted,
+            resets_at: Some(1_800_003_600),
+            observed_at: 1_800_000_000,
+        };
+        let ack: KeyMarksResponse = publish_key_marks(
+            &url,
+            &KeyMarksRequest {
+                host_id: "worker-a".into(),
+                observations: vec![observation],
+            },
+        )
+        .unwrap();
+        assert_eq!((ack.accepted, ack.discarded), (1, 0));
+        assert_eq!(ack.server_epoch, "e1");
+        let read: KeyMarksReadResponse = read_key_marks(
+            &url,
+            &KeyMarksReadRequest {
+                host_id: "worker-a".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(read.observations.len(), 1);
+        assert_eq!(read.observations[0].reported_by, "worker-b");
+        assert_eq!(read.observations[0].resets_at, Some(1_800_003_600));
+
+        // An older captain: 404 is an error, with the 4xx token...
+        let old =
+            TestServer::start(|_, _| (404, json!({"server_epoch": "e0", "error": "not found"})));
+        let e = read_key_marks(
+            &old.url(),
+            &KeyMarksReadRequest {
+                host_id: "worker-a".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(e, CallError::Status(404));
+        assert_eq!(e.token(), "status_4xx");
+        // ...and a successful read with zero observations is not an error.
+        let quiet =
+            TestServer::start(|_, _| (200, json!({"server_epoch": "e1", "observations": []})));
+        let read: KeyMarksReadResponse = read_key_marks(
+            &quiet.url(),
+            &KeyMarksReadRequest {
+                host_id: "worker-a".into(),
+            },
+        )
+        .unwrap();
+        assert!(read.observations.is_empty());
+        assert_eq!(server.requests().len(), 2);
     }
 
     /// Answer one request with `raw` bytes, then close the connection.

@@ -153,17 +153,13 @@ pub fn record(
             .observed
             .as_ref()
             .map(|o| o.state.as_str().to_string()),
-        // A `config_restart` tick names its own trigger; any other tick
-        // reports who would choose the roll target.
-        target_source: summary
-            .config_restart
-            .map(|c| c.source.to_string())
-            .or_else(|| {
-                summary
-                    .observed
-                    .as_ref()
-                    .map(|o| o.target_source.as_str().to_string())
-            }),
+        // Same-binary restarts identify the trigger that requested them.
+        target_source: match (summary.decision, summary.config_restart) {
+            (TickDecisionKind::RssRestart, _) => Some(summary.decision.as_str()),
+            (_, Some(config)) => Some(config.source),
+            _ => summary.observed.as_ref().map(|o| o.target_source.as_str()),
+        }
+        .map(str::to_string),
         consecutive_failures,
         duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
         loom,

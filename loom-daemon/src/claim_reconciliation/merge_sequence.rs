@@ -115,6 +115,10 @@ pub use stall::{stall_hours, MERGE_SEQUENCE_STALL_ENV};
 #[path = "merge_sequence_overlap.rs"]
 pub mod overlap;
 
+// Aged bare holds for Champion's operator digest (#17035).
+#[path = "merge_sequence_aged.rs"]
+pub mod aged;
+
 // Ready-first ordering and the not-ready release (#10371).
 #[path = "merge_sequence_ready.rs"]
 pub mod ready;
@@ -152,10 +156,7 @@ pub const SOURCE_PASS: &str = "pass";
 /// Is this pass enabled? See [`MERGE_SEQUENCE_ENABLED_ENV`].
 #[must_use]
 pub fn merge_sequence_enabled() -> bool {
-    match std::env::var(MERGE_SEQUENCE_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(MERGE_SEQUENCE_ENABLED_ENV)
 }
 
 /// The soft-hold expiry bound, in hours.

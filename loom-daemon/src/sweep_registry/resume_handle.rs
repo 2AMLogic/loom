@@ -120,6 +120,15 @@ impl RollResumeLaunch {
     }
 }
 
+/// The systemd scope unit a dispatch of `item_id` runs in (`spawn-claude.sh`
+/// names it from the item id, Linux only): the join from a dispatch's sweep
+/// id to its `scope.memory` record and its cgroup (#16273). `None` wherever
+/// no scope is named.
+#[must_use]
+pub(crate) fn scope_unit_of(item_id: &str) -> Option<String> {
+    cfg!(target_os = "linux").then(|| format!("loom-agent-{}.scope", item_id.replace('.', "_")))
+}
+
 /// One dispatch's pause-and-roll identity, built before the child is spawned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DispatchSession {
@@ -144,8 +153,7 @@ impl DispatchSession {
         }
         let runtime = runtime.unwrap_or("claude").to_string();
         let claude_session_id = (runtime == "claude").then(|| uuid::Uuid::new_v4().to_string());
-        let scope_unit = cfg!(target_os = "linux")
-            .then(|| format!("loom-agent-{}.scope", item_id.replace('.', "_")));
+        let scope_unit = scope_unit_of(item_id);
         Some(DispatchSession {
             item_id: item_id.to_string(),
             runtime,

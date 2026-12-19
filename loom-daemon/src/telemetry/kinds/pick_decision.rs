@@ -201,6 +201,11 @@ impl PickSkipReason {
         match exclusion {
             Exclusion::PoolExhausted => Self::Quota,
             Exclusion::MergeInFlight => Self::InFlight,
+            Exclusion::RedMainOnly => Self::Halted,
+            Exclusion::HostConstraint => Self::HostConstraint,
+            // #15971: a parked review lane is held for the operator — the
+            // repo-level item the breaker files is what clears it by hand.
+            Exclusion::ReviewLaneParked => Self::OperatorHold,
             Exclusion::BuildBackoff | Exclusion::CoolingDown => Self::Backoff,
             Exclusion::Pass(reason) => match reason {
                 P::Frozen | P::Operator | P::HardExclusion => Self::OperatorHold,
@@ -216,6 +221,7 @@ impl PickSkipReason {
                 | P::AuthorGateHeld
                 | P::Conflicting
                 | P::Stacked
+                | P::OrphanStackMarkersUnknown
                 | P::OperatorLinkUnverified
                 | P::QueueMembershipUnknown => Self::Backoff,
             },
@@ -387,15 +393,15 @@ pub struct PickItemDraw {
     #[serde(default)]
     pub busy_exponent: String,
     /// Every repo with an item in the pool: its roster weight, its
-    /// `in_flight_repo` and its starting `n_items`. Header: repeats on every
-    /// chunk, so read it from one chunk only.
+    /// `in_flight_repo` and its starting `n_items`. Chunked in order across
+    /// `split_into_chunks` (never repeated on every chunk, so a 200-repo fleet
+    /// cannot push the chunk header above `CHUNK_BYTES`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repos: Vec<PickItemRepo>,
-    /// The repos a per-repo cap took out of the pool mid-tick. Header.
+    /// The repos a per-repo cap took out of the pool mid-tick. Chunked in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub closures: Vec<PickItemClosure>,
-    /// Weight-0 items per workspace and reason. Header: repeats on every
-    /// chunk, so read it from one chunk only.
+    /// Weight-0 items per workspace and reason. Chunked in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded: Vec<PickItemExclusion>,
     /// The pool before the first draw, repos in workspace order and each
@@ -650,6 +656,161 @@ pub struct PickDecisionRecord {
     /// never idle or ready. Additive beside the legacy `outcome`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_result: Option<String>,
+    /// The closed-vocabulary class of a failed role tick (#16179): exactly
+    /// the `failure_class` its `role_tick.outcome` record carries for the same
+    /// `tick_id` (`role_tick_telemetry::failure_class_of`, the one
+    /// classifier). Present exactly when `outcome` is `failure` on a role
+    /// record; absent on every other record and on an older daemon's records.
+    /// Repeats on every chunk. Additive, so `schema_version` stays `2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_class: Option<String>,
+    /// Why the tick observed no queue (#16179): present exactly when
+    /// `candidate_source` is `none`, one [`PickQueueRead`] per read path
+    /// naming how it ended. Absent on every other record and on an older
+    /// daemon's records. Repeats on every chunk. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_unobserved: Option<PickQueueUnobserved>,
+}
+
+/// Why a role record's `candidate_source` is `none` (#16179): one entry per
+/// read path the record resolves, in order, each naming how that path ended,
+/// so "everything was held, nothing to do" and "the queue could not be
+/// observed" read apart without logging into the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PickQueueUnobserved {
+    /// In resolution order: `serving_queue`, `listing`, `gate_listing`.
+    pub paths: Vec<PickQueueRead>,
+}
+
+/// One read path, and how it ended for a tick that observed no queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PickQueueRead {
+    pub path: PickQueuePath,
+    pub status: PickQueueReadStatus,
+    /// `failed` only: the closed class of the error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_class: Option<PickReadError>,
+    /// `failed` only: the HTTP status, when the error carried one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+}
+
+/// The read paths a role record's candidates can come from, by name (the
+/// role-side values of [`source`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PickQueuePath {
+    /// The daemon's own `pr-queue` fetch at the agent's dispatch.
+    ServingQueue,
+    /// The issue/PR listings the role agent read through the agent `gh` front.
+    Listing,
+    /// The daemon's own admission-gate listing.
+    GateListing,
+}
+
+/// How one read path ended for a tick that observed no queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PickQueueReadStatus {
+    /// No such read was observed: the role has none, the tick never launched,
+    /// or the journal carrying the read's rows was missing or unreadable
+    /// (#16227; that case also leaves `decisions_observed` false).
+    NotAttempted,
+    /// The read succeeded and held no row of the queue's kind.
+    Empty,
+    /// The read failed; `error_class` names why.
+    Failed,
+}
+
+/// The closed set of error classes a failed queue read carries (#16179). A
+/// new class is a new variant here and a row in
+/// `telemetry-kind-pick-decision.md`, never a free string; the error text
+/// itself (which can name a path) never leaves the process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PickReadError {
+    /// A GitHub primary or secondary rate limit.
+    RateLimited,
+    /// The credential was refused.
+    Auth,
+    /// The credential may not read this resource.
+    Forbidden,
+    /// The resource does not exist.
+    NotFound,
+    /// The forge's own fault.
+    ServerError,
+    /// The `gh` call did not complete (not runnable, connection, timeout).
+    Transport,
+    /// The response was not the shape the reader expected.
+    Parse,
+    /// Anything else; the daemon log has the text.
+    Other,
+}
+
+impl PickReadError {
+    /// Classify a failed queue read's error text (`gh`'s own diagnostic
+    /// inside `forge_listing`'s message, or the reader's). Pure; total, so
+    /// the fallback is an explicit [`Self::Other`], never an absent class.
+    #[must_use]
+    pub fn classify(error: &str) -> Self {
+        if crate::rate_limit_breaker::indicates_rate_limit(error) {
+            return Self::RateLimited;
+        }
+        match crate::writer_limit::parse_http_status(error) {
+            Some(401) => return Self::Auth,
+            Some(403) => return Self::Forbidden,
+            Some(404) => return Self::NotFound,
+            Some(429) => return Self::RateLimited,
+            Some(500..=599) => return Self::ServerError,
+            _ => {}
+        }
+        let lowered = error.to_ascii_lowercase();
+        let has = |needles: &[&str]| needles.iter().any(|n| lowered.contains(n));
+        if has(&["bad credentials", "requires authentication"]) {
+            Self::Auth
+        } else if has(&["resource not accessible", "permission denied"]) {
+            Self::Forbidden
+        } else if has(&[
+            "connection",
+            "timed out",
+            "timeout",
+            "no such host",
+            "dns",
+            "command not found",
+            "executable not found",
+            "not found on path",
+            "error sending request",
+            "broken pipe",
+            "unexpected eof",
+        ]) {
+            Self::Transport
+        } else if has(&["parse", "json", "must be an array", "missing", "utf-8"]) {
+            Self::Parse
+        } else if has(&[
+            "service unavailable",
+            "internal server error",
+            "bad gateway",
+        ]) {
+            Self::ServerError
+        } else {
+            Self::Other
+        }
+    }
+
+    /// The snake_case wire name (identical to the serde form).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RateLimited => "rate_limited",
+            Self::Auth => "auth",
+            Self::Forbidden => "forbidden",
+            Self::NotFound => "not_found",
+            Self::ServerError => "server_error",
+            Self::Transport => "transport",
+            Self::Parse => "parse",
+            Self::Other => "other",
+        }
+    }
 }
 
 /// One repository's lane computation (#10630): `lanes = clamp(ceil(debt / k),
@@ -738,6 +899,8 @@ impl PickDecisionRecord {
             repo: None,
             item_draw: None,
             dispatch_result: None,
+            failure_class: None,
+            queue_unobserved: None,
         }
     }
 
@@ -777,6 +940,22 @@ impl PickDecisionRecord {
         self
     }
 
+    /// Attach a failed role tick's class (#16179): the value the caller
+    /// derived once for the tick's `role_tick.outcome` record.
+    #[must_use]
+    pub fn with_failure_class(mut self, failure_class: Option<String>) -> Self {
+        self.failure_class = failure_class;
+        self
+    }
+
+    /// Attach why the tick observed no queue (#16179); `None` leaves the
+    /// record without it.
+    #[must_use]
+    pub fn with_queue_unobserved(mut self, queue_unobserved: Option<PickQueueUnobserved>) -> Self {
+        self.queue_unobserved = queue_unobserved;
+        self
+    }
+
     /// Attach the work finder's flood-cap demotions (#11509) in full.
     #[must_use]
     pub fn with_very_important_demoted(mut self, demoted: Vec<PickViDemotion>) -> Self {
@@ -807,21 +986,26 @@ enum PickChunkEntry {
     Act(PickAction),
     Draw(PickDraw),
     Demoted(PickViDemotion),
+    ItemRepo(PickItemRepo),
+    ItemClosure(PickItemClosure),
+    ItemExclusion(PickItemExclusion),
     ItemPool(PickItemPoolEntry),
     ItemDraw(PickItemDrawStep),
 }
 
 /// Split `record` into chunks whose JSON is at most `max_bytes` each (one
 /// chunk, unchanged but for `chunk_index: 0, chunk_count: 1`, when it fits).
-/// Every chunk repeats the header (`role`, `host`, `tick_id`, the tick
-/// bounds, `outcome`, `dispatch_result`, `candidates_total`, `candidate_source`,
-/// `decisions_observed`, and `workspace_draw.seed` / `draws_total` /
-/// `seed_scheme` / `seed_minute` / `seed_host`); the
-/// `candidates`, `skipped`, `acted`, `workspace_draw.draws` and
-/// `very_important_demoted` entries are packed in order, so concatenating the
-/// chunks' lists in `chunk_index` order reproduces `record` exactly: nothing
-/// is dropped. A cut may fall between a candidate and its `skipped` / `acted`
-/// entry; a reader reassembles before reading per-candidate verdicts. Pure.
+/// Every chunk repeats the scalar header (`role`, `host`, `tick_id`, the tick
+/// bounds, `outcome`, `dispatch_result`, `failure_class`,
+/// `queue_unobserved`, `candidates_total`, `candidate_source`,
+/// `decisions_observed`, `workspace_draw.{seed, draws_total, seed_*}`, and
+/// `item_draw.{seed_*, tick_counter, draws_total, *_exponent, weight_overflow}`);
+/// the list fields (`candidates`, `skipped`, `acted`, `workspace_draw.draws`,
+/// `very_important_demoted`, and `item_draw.{repos, closures, excluded, pools,
+/// draws}`) are packed in order, so concatenating the chunks' lists in
+/// `chunk_index` order reproduces `record` exactly: nothing is dropped. A cut
+/// may fall between a candidate and its `skipped` / `acted` entry; a reader
+/// reassembles before reading per-candidate verdicts. Pure.
 #[must_use]
 pub fn split_into_chunks(record: PickDecisionRecord, max_bytes: usize) -> Vec<PickDecisionRecord> {
     let mut whole = record;
@@ -862,6 +1046,33 @@ pub fn split_into_chunks(record: PickDecisionRecord, max_bytes: usize) -> Vec<Pi
             header
                 .item_draw
                 .as_mut()
+                .map(|d| std::mem::take(&mut d.repos))
+                .unwrap_or_default()
+                .into_iter()
+                .map(PickChunkEntry::ItemRepo),
+        )
+        .chain(
+            header
+                .item_draw
+                .as_mut()
+                .map(|d| std::mem::take(&mut d.closures))
+                .unwrap_or_default()
+                .into_iter()
+                .map(PickChunkEntry::ItemClosure),
+        )
+        .chain(
+            header
+                .item_draw
+                .as_mut()
+                .map(|d| std::mem::take(&mut d.excluded))
+                .unwrap_or_default()
+                .into_iter()
+                .map(PickChunkEntry::ItemExclusion),
+        )
+        .chain(
+            header
+                .item_draw
+                .as_mut()
                 .map(|d| std::mem::take(&mut d.pools))
                 .unwrap_or_default()
                 .into_iter()
@@ -877,8 +1088,13 @@ pub fn split_into_chunks(record: PickDecisionRecord, max_bytes: usize) -> Vec<Pi
                 .map(PickChunkEntry::ItemDraw),
         );
 
-    // Header plus room for the multi-digit chunk numbers.
-    let budget = max_bytes.saturating_sub(json_len(&header) + 32);
+    // Header plus slack for multi-digit chunk_index/chunk_count growth (~16 B)
+    // and the five `skip_serializing_if = "Vec::is_empty"` list wrappers that
+    // are absent from `json_len(&header)` until a chunk receives its first
+    // entry of each (`,"very_important_demoted":[]` 27 B, `,"repos":[]` 10 B,
+    // `,"closures":[]` 13 B, `,"excluded":[]` 13 B, `,"pools":[]` 10 B = 73 B
+    // net over the per-entry comma).
+    let budget = max_bytes.saturating_sub(json_len(&header) + 128);
     let mut chunks: Vec<PickDecisionRecord> = Vec::new();
     let mut current: Option<PickDecisionRecord> = None;
     let mut used = 0usize;
@@ -889,6 +1105,9 @@ pub fn split_into_chunks(record: PickDecisionRecord, max_bytes: usize) -> Vec<Pi
             PickChunkEntry::Act(a) => json_len(a),
             PickChunkEntry::Draw(d) => json_len(d),
             PickChunkEntry::Demoted(d) => json_len(d),
+            PickChunkEntry::ItemRepo(r) => json_len(r),
+            PickChunkEntry::ItemClosure(c) => json_len(c),
+            PickChunkEntry::ItemExclusion(e) => json_len(e),
             PickChunkEntry::ItemPool(p) => json_len(p),
             PickChunkEntry::ItemDraw(d) => json_len(d),
         } + 1; // the separating comma
@@ -915,8 +1134,23 @@ pub fn split_into_chunks(record: PickDecisionRecord, max_bytes: usize) -> Vec<Pi
                 .draws
                 .push(d),
             PickChunkEntry::Demoted(d) => chunk.very_important_demoted.push(d),
-            // The header's `item_draw` (with emptied `draws`) is on every
-            // chunk, so the draw lands in it.
+            // The header's `item_draw` (with emptied list fields) is on every
+            // chunk, so each chunked item-draw entry lands in it.
+            PickChunkEntry::ItemRepo(r) => {
+                if let Some(item_draw) = chunk.item_draw.as_mut() {
+                    item_draw.repos.push(r);
+                }
+            }
+            PickChunkEntry::ItemClosure(c) => {
+                if let Some(item_draw) = chunk.item_draw.as_mut() {
+                    item_draw.closures.push(c);
+                }
+            }
+            PickChunkEntry::ItemExclusion(e) => {
+                if let Some(item_draw) = chunk.item_draw.as_mut() {
+                    item_draw.excluded.push(e);
+                }
+            }
             PickChunkEntry::ItemPool(p) => {
                 if let Some(item_draw) = chunk.item_draw.as_mut() {
                     item_draw.pools.push(p);

@@ -12,7 +12,7 @@ use super::host::{
 use super::OpsSink;
 use crate::observability::queue::QueueSink;
 use crate::telemetry::ops::{
-    bounded_labels, MetricName, MetricPoint, MetricPointsRecord, MetricValue,
+    bounded_labels, MetricName, MetricPoint, MetricPointsRecord, MetricValue, ALL_METRIC_NAMES,
     OPS_METRIC_LABEL_KEYS, OPS_SPAN_ATTRIBUTE_KEYS,
 };
 use crate::telemetry::trace::{SpanName, SpanStatus, TraceContext};
@@ -331,110 +331,11 @@ fn bounded_points_drop_non_finite_doubles() {
 
 #[test]
 fn every_metric_name_serializes_to_its_as_str() {
-    for name in [
-        MetricName::DispatchDecisions,
-        MetricName::DispatchCandidates,
-        MetricName::DispatchMaxConcurrent,
-        MetricName::QueueOldestWait,
-        MetricName::QueueStarved,
-        MetricName::QueueStarvedByReason,
-        MetricName::QueueDispatchWait,
-        MetricName::QueueDispatchWaitSamples,
-        MetricName::HostMemoryAvailableBytes,
-        MetricName::HostMemoryTotalBytes,
-        MetricName::HostSwapUsedBytes,
-        MetricName::HostSwapTotalBytes,
-        MetricName::HostWorktreeVolumeFreeBytes,
-        MetricName::HostWorktreeVolumeTotalBytes,
-        MetricName::QueueIssues,
-        MetricName::QueueListingFailedRepos,
-        MetricName::QueueListingIncompleteRepos,
-        MetricName::QueueSeen,
-        MetricName::QueueHostShard,
-        MetricName::LlmTokensInput,
-        MetricName::LlmTokensOutput,
-        MetricName::LlmTokensCacheRead,
-        MetricName::LlmTokensCacheWrite,
-        MetricName::LlmRequests,
-        MetricName::PoolAccounts,
-        MetricName::PoolExhausted,
-        MetricName::PoolExhaustions,
-        MetricName::PoolExhaustedSeconds,
-        MetricName::PoolAccountState,
-        MetricName::PoolPlanTokenLimit,
-        MetricName::PoolPlanWindowSeconds,
-        MetricName::PoolAccountMarks,
-        MetricName::DispatchSlotTurnaround,
-        MetricName::DispatchSlotTurnaroundSamples,
-        MetricName::DispatchIdleSlots,
-        MetricName::DispatchIdleSlotSeconds,
-        MetricName::DispatchBusySlots,
-        MetricName::DispatchRoleMaxConcurrent,
-        MetricName::DispatchRoleIdleSlots,
-        MetricName::DispatchRunningOldestAgeSec,
-        MetricName::DispatchRunningByAge,
-        MetricName::DispatchRunningByPoints,
-        MetricName::StepActionable,
-        MetricName::ForgeHoldItems,
-        MetricName::ForgeHoldAgeSeconds,
-        MetricName::QueueDispositionRowsDropped,
-        MetricName::MergeRedatePrs,
-        MetricName::MergeRedatesMax,
-        MetricName::MergeTimeToLandMax,
-        MetricName::DaemonTaskAlive,
-        MetricName::DaemonTaskFaults,
-        MetricName::DaemonForgeTokenAge,
-        MetricName::DaemonForgeTokenRemaining,
-        MetricName::DaemonForgeTokenLastRotation,
-        MetricName::DaemonIpcLatencyMax,
-        MetricName::DaemonIpcLatency,
-        MetricName::DaemonIpcRequests,
-        MetricName::DaemonIpcStatusBuilds,
-        MetricName::GithubRateLimitRemaining,
-        MetricName::GithubRateLimitUsed,
-        MetricName::GithubRateLimitReset,
-        MetricName::GithubRateLimitBreakerSkips,
-        MetricName::ForgeCalls,
-        MetricName::ForgeFacadeEvents,
-        MetricName::CodexSessionState,
-        MetricName::CodexSessionRecord,
-        MetricName::CodexSessionMountDrift,
-        MetricName::CodexSessionLogin,
-        MetricName::CodexSessionHoldAge,
-        MetricName::CodexSessionHookTrust,
-        MetricName::CodexSessionQuotaUsed,
-        MetricName::CodexSessionQuotaResetsAt,
-        MetricName::CodexSessionQuotaObservedAt,
-        MetricName::CodexSessionResetCredits,
-        MetricName::AgentScopePeakMemoryBytes,
-        MetricName::AgentScopeOomKills,
-        MetricName::ForgeMirrorReads,
-        MetricName::ForgeMirrorChanges,
-        MetricName::DiscoveryRecheck,
-        MetricName::ForgeMirrorWakeLatency,
-        MetricName::StageEntryLookups,
-        MetricName::FeedCompletions,
-        MetricName::FeedReconcilePasses,
-        MetricName::CiQueueDepth,
-        MetricName::FleetDispatchRefusals,
-        MetricName::FleetDispatchExpired,
-        MetricName::FleetDispatchClaimLostAfterGrant,
-        MetricName::FleetDispatchRows,
-        MetricName::FleetDispatchFreeSlotsReported,
-        MetricName::FleetDispatchLiveReported,
-        MetricName::FleetDispatchOldestLiveAgeSec,
-        MetricName::EgressRequests,
-        MetricName::EgressTokens,
-        MetricName::EgressLatency,
-        MetricName::EgressTtft,
-        MetricName::CiTelemetryCycles,
-        MetricName::CiTelemetryCycleItems,
-        MetricName::CiTelemetryCycleDuration,
-        MetricName::CiTelemetryJournalBytes,
-        MetricName::CiTelemetryExportCursorOffset,
-        MetricName::CiTelemetryExportLag,
-    ] {
-        assert_eq!(serde_json::to_value(name).unwrap(), name.as_str());
+    for name in ALL_METRIC_NAMES {
+        let json = serde_json::to_value(name).unwrap();
+        assert_eq!(json, name.as_str(), "{name:?}");
+        let back: MetricName = serde_json::from_value(json).unwrap();
+        assert_eq!(back, *name, "{} round-trips to {back:?}", name.as_str());
     }
 }
 
@@ -471,15 +372,6 @@ fn tick_result_precedence() {
     );
     // #11649: a hold with no named cause no longer guesses `main_red`.
     assert_eq!(with(|r| r.halted = true), "halted");
-    // #10113: a cause-less hold while an owner is billing-blocked keeps its
-    // own result.
-    let held = TickReport {
-        seen: 3,
-        halted: true,
-        ..TickReport::default()
-    };
-    assert_eq!(super::dispatch::tick_result_with(&held, true), "halted_ci_billing");
-    assert_eq!(super::dispatch::tick_result_with(&held, false), "halted");
     // The hold outranks an error.
     assert_eq!(
         with(|r| {
@@ -498,26 +390,23 @@ fn tick_result_precedence() {
 /// drain-held tick is not a red `main` — and several causes read `halted`.
 #[test]
 fn halted_tick_result_names_the_recorded_cause() {
-    use super::dispatch::{halted_result, tick_result_with};
-    let held = |causes: Vec<HaltCause>, billing: bool| {
+    use super::dispatch::{halted_result, tick_result};
+    let held = |causes: Vec<HaltCause>| {
         let report = TickReport {
             seen: 3,
             halted: true,
             halt_causes: causes,
             ..TickReport::default()
         };
-        tick_result_with(&report, billing)
+        tick_result(&report)
     };
-    assert_eq!(held(vec![HaltCause::Drain], false), "halted_drain");
-    assert_eq!(held(vec![HaltCause::TokenPool], false), "halted_token_pool");
-    assert_eq!(held(vec![HaltCause::CiBilling], false), "halted_ci_billing");
-    // A global billing block does not relabel another root's named cause.
-    assert_eq!(held(vec![HaltCause::Drain], true), "halted_drain");
-    assert_eq!(held(vec![HaltCause::MainRed], true), "halted_main_red");
-    assert_eq!(held(vec![HaltCause::MainRed, HaltCause::Drain], false), "halted");
+    assert_eq!(held(vec![HaltCause::Drain]), "halted_drain");
+    assert_eq!(held(vec![HaltCause::TokenPool]), "halted_token_pool");
+    assert_eq!(held(vec![HaltCause::MainRed]), "halted_main_red");
+    assert_eq!(held(vec![HaltCause::MainRed, HaltCause::Drain]), "halted");
     // Every single cause maps to `halted_` + its wire token.
     for cause in HaltCause::ALL {
-        assert_eq!(halted_result(&[cause], false), format!("halted_{}", cause.as_str()));
+        assert_eq!(halted_result(&[cause]), format!("halted_{}", cause.as_str()));
     }
 }
 
@@ -715,6 +604,253 @@ fn host_points_skip_unmeasured_fields() {
         ]
     );
     assert!(HostResources::default().points().is_empty());
+    assert!(HostResources::default().root_volume_points().is_empty());
+}
+
+fn host_disks(
+    worktree: Option<(u64, u64)>,
+    root: Option<(u64, u64)>,
+    shared: Option<bool>,
+) -> crate::disk_headroom::HostDiskSample {
+    crate::disk_headroom::HostDiskSample {
+        worktree_free: worktree.map(|(free, _)| free),
+        worktree_total: worktree.map(|(_, total)| total),
+        root_free: root.map(|(free, _)| free),
+        root_total: root.map(|(_, total)| total),
+        root_shared_with_worktree: shared,
+    }
+}
+
+#[test]
+fn host_disk_fixtures_export_root_beside_worktree_readings() {
+    use crate::disk_headroom::HostDiskSample;
+
+    const KIB: i64 = 1024;
+    let full_root = Some((0, 1_073_741_824_000));
+    let healthy_root = Some((800 * 1024, 1000 * 1024));
+    let healthy_worktree = Some((4000 * 1024, 5000 * 1024));
+    let full_worktree = Some((0, 536_870_912));
+    let equal_capacity = Some((2048 * 1024, 4096 * 1024));
+
+    let exported = |disks: HostDiskSample| {
+        let resources = HostResources::from(disks);
+        (resources.points(), resources.root_volume_points())
+    };
+    let int = |name: MetricName, value: i64| MetricPoint::int(name, value);
+    let wt_healthy = [
+        int(MetricName::HostWorktreeVolumeFreeBytes, 4000 * KIB),
+        int(MetricName::HostWorktreeVolumeTotalBytes, 5000 * KIB),
+    ];
+    let root_full = [
+        int(MetricName::HostRootVolumeFreeBytes, 0),
+        int(MetricName::HostRootVolumeTotalBytes, 1_073_741_824_000),
+        int(MetricName::HostRootVolumeSharedWithWorktree, 0),
+    ];
+    let root_healthy_distinct = [
+        int(MetricName::HostRootVolumeFreeBytes, 800 * KIB),
+        int(MetricName::HostRootVolumeTotalBytes, 1000 * KIB),
+        int(MetricName::HostRootVolumeSharedWithWorktree, 0),
+    ];
+
+    // Separate filesystems: `/` full, worktree volume healthy.
+    let (queue, sink) = sink();
+    HostResources::from(host_disks(healthy_worktree, full_root, Some(false))).emit_to(&sink);
+    let queued = queue.0.lock().unwrap();
+    let batches: Vec<_> = queued
+        .iter()
+        .map(|envelope| match &envelope.record {
+            TelemetryRecord::MetricPoints(record) => record.points.as_slice(),
+            _ => panic!("expected metric.points"),
+        })
+        .collect();
+    assert_eq!(batches, [wt_healthy.as_slice(), root_full.as_slice()]);
+    // Separate filesystems: worktree volume full, `/` healthy.
+    assert_eq!(
+        exported(host_disks(full_worktree, healthy_root, Some(false))),
+        (
+            vec![
+                int(MetricName::HostWorktreeVolumeFreeBytes, 0),
+                int(MetricName::HostWorktreeVolumeTotalBytes, 536_870_912),
+            ],
+            root_healthy_distinct.to_vec()
+        )
+    );
+    // One shared filesystem: equal readings and the relationship reads 1.
+    let shared_points = exported(host_disks(equal_capacity, equal_capacity, Some(true))).1;
+    assert_eq!(
+        shared_points,
+        vec![
+            int(MetricName::HostRootVolumeFreeBytes, 2048 * KIB),
+            int(MetricName::HostRootVolumeTotalBytes, 4096 * KIB),
+            int(MetricName::HostRootVolumeSharedWithWorktree, 1),
+        ]
+    );
+    // Distinct filesystems reporting equal capacities are still distinct.
+    let equal_points = exported(host_disks(equal_capacity, equal_capacity, Some(false))).1;
+    assert_eq!(equal_points[0].value, shared_points[0].value);
+    assert_eq!(equal_points[1].value, shared_points[1].value);
+    assert_eq!(equal_points[2].value, MetricValue::Int(0));
+
+    // A failed `/` probe omits only the root readings.
+    let (points, root_points) = exported(host_disks(healthy_worktree, None, Some(false)));
+    assert_eq!(points, wt_healthy.to_vec());
+    assert_eq!(root_points, vec![int(MetricName::HostRootVolumeSharedWithWorktree, 0)]);
+    // A failed worktree probe omits only the worktree readings.
+    let (points, root_points) = exported(host_disks(None, healthy_root, Some(false)));
+    assert!(points.is_empty());
+    assert_eq!(root_points, root_healthy_distinct.to_vec());
+    // An indeterminate relationship is absent, readings intact.
+    let (points, root_points) = exported(host_disks(healthy_worktree, full_root, None));
+    assert_eq!(points, wt_healthy.to_vec());
+    assert_eq!(root_points, root_full[..2].to_vec());
+    assert_eq!(exported(HostDiskSample::default()), (Vec::new(), Vec::new()));
+}
+
+#[test]
+fn host_root_volume_recovery_resumes_each_probe_independently() {
+    let full_root = Some((0, 1000 * 1024));
+    let healthy_root = Some((800 * 1024, 1000 * 1024));
+    let healthy_worktree = Some((4000 * 1024, 5000 * 1024));
+    let full_worktree = Some((0, 5000 * 1024));
+
+    let (queue, sink) = sink();
+    // `/` fails, then reports zero availability while the worktree stays healthy.
+    HostResources::from(host_disks(healthy_worktree, None, Some(false))).emit_to(&sink);
+    HostResources::from(host_disks(healthy_worktree, full_root, Some(false))).emit_to(&sink);
+    // The worktree probe fails, then recovers to a measured 0; `/` never wavers.
+    HostResources::from(host_disks(None, healthy_root, Some(false))).emit_to(&sink);
+    HostResources::from(host_disks(full_worktree, healthy_root, Some(false))).emit_to(&sink);
+
+    let queued = queue.0.lock().unwrap();
+    let names: Vec<Vec<MetricName>> = queued
+        .iter()
+        .map(|env| match &env.record {
+            TelemetryRecord::MetricPoints(record) => record.points.iter().map(|p| p.name).collect(),
+            other => panic!("expected metric.points, got {other:?}"),
+        })
+        .collect();
+    let names_of = |index: usize, name: MetricName, value: i64| {
+        let TelemetryRecord::MetricPoints(record) = &queued[index].record else {
+            panic!("expected metric.points");
+        };
+        record
+            .points
+            .iter()
+            .any(|p| p.name == name && p.value == MetricValue::Int(value))
+    };
+    // Four ticks: tick 1 emits worktree + relationship, tick 2 emits both,
+    // tick 3 emits only root (empty worktree batch is dropped), tick 4 emits both.
+    assert_eq!(names.len(), 7);
+    assert_eq!(names[0].len(), 2);
+    assert_eq!(names[1], vec![MetricName::HostRootVolumeSharedWithWorktree]);
+    assert!(
+        !names_of(1, MetricName::HostRootVolumeFreeBytes, 0),
+        "a failed probe is not a 0"
+    );
+    assert!(
+        names_of(3, MetricName::HostRootVolumeFreeBytes, 0),
+        "exhausted capacity must emit an integer zero"
+    );
+    assert!(names_of(3, MetricName::HostRootVolumeTotalBytes, 1000 * 1024));
+    assert!(names_of(2, MetricName::HostWorktreeVolumeFreeBytes, 4000 * 1024));
+    assert!(names_of(2, MetricName::HostWorktreeVolumeTotalBytes, 5000 * 1024));
+    assert_eq!(names[4], root_healthy_names());
+    assert!(names_of(5, MetricName::HostWorktreeVolumeFreeBytes, 0));
+    assert_eq!(names[6], root_healthy_names());
+}
+
+fn root_healthy_names() -> Vec<MetricName> {
+    vec![
+        MetricName::HostRootVolumeFreeBytes,
+        MetricName::HostRootVolumeTotalBytes,
+        MetricName::HostRootVolumeSharedWithWorktree,
+    ]
+}
+
+#[test]
+fn host_root_volume_batch_preserves_legacy_reader_and_new_reader_compatibility() {
+    #[derive(Debug, serde::Deserialize, PartialEq, Eq)]
+    #[serde(rename_all = "snake_case")]
+    enum LegacyHostMetricName {
+        #[serde(rename = "loom.host.memory.available_bytes")]
+        MemoryAvailable,
+        #[serde(rename = "loom.host.worktree_volume.free_bytes")]
+        WorktreeVolumeFree,
+        #[serde(rename = "loom.host.worktree_volume.total_bytes")]
+        WorktreeVolumeTotal,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    struct LegacyMetricPoint {
+        name: LegacyHostMetricName,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    struct LegacyMetricPointsRecord {
+        points: Vec<LegacyMetricPoint>,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    struct LegacyEnvelope {
+        record: LegacyMetricPointsRecord,
+    }
+
+    let (queue, sink) = sink();
+    let resources = HostResources {
+        memory_available: Some(1024),
+        worktree_volume_free: Some(2048),
+        worktree_volume_total: Some(4096),
+        root_volume_free: Some(0),
+        root_volume_total: Some(8192),
+        root_volume_shared_with_worktree: Some(false),
+        ..HostResources::default()
+    };
+    resources.emit_to(&sink);
+    let queued = queue.0.lock().unwrap();
+    assert_eq!(queued.len(), 2);
+
+    let raw_envelopes: Vec<String> = queued
+        .iter()
+        .map(|env| serde_json::to_string(env).unwrap())
+        .collect();
+
+    // An older reader rejects only the root-volume batch and keeps the host
+    // and worktree points of the legacy batch.
+    let legacy_decoded: Vec<LegacyEnvelope> = raw_envelopes
+        .iter()
+        .filter_map(|raw| serde_json::from_str::<LegacyEnvelope>(raw).ok())
+        .collect();
+    assert_eq!(legacy_decoded.len(), 1);
+    let legacy_names: Vec<&LegacyHostMetricName> = legacy_decoded[0]
+        .record
+        .points
+        .iter()
+        .map(|p| &p.name)
+        .collect();
+    assert_eq!(
+        legacy_names,
+        vec![
+            &LegacyHostMetricName::MemoryAvailable,
+            &LegacyHostMetricName::WorktreeVolumeFree,
+            &LegacyHostMetricName::WorktreeVolumeTotal,
+        ]
+    );
+    assert!(
+        serde_json::from_str::<LegacyEnvelope>(&raw_envelopes[1]).is_err(),
+        "the root-volume batch is the one an older reader cannot decode"
+    );
+
+    // A current reader retains every point in both envelopes, including the measured zero.
+    for (raw, expected) in raw_envelopes
+        .iter()
+        .zip([resources.points(), resources.root_volume_points()])
+    {
+        let envelope: TelemetryEnvelope = serde_json::from_str(raw).unwrap();
+        let TelemetryRecord::MetricPoints(record) = envelope.record else {
+            panic!("expected metric.points");
+        };
+        assert_eq!(record.points, expected);
+    }
 }
 
 #[test]

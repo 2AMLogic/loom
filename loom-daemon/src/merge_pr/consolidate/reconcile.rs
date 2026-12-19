@@ -11,10 +11,14 @@
 //! the candidate branch, last. Every step re-reads live state before acting,
 //! and this verb never merges.
 //!
-//! Every `gh` call goes through the [`GhInvocation`] facade (#9985): it
-//! resolves the program (`LOOM_GH_BIN` is the test hook) and, keyed by the
-//! working directory, applies the per-root cross-owner `GH_CONFIG_DIR`
-//! (#5401) the hand-rolled spawn used to apply itself.
+//! Every `gh` call goes through the [`GhInvocation`] facade (#9985): the
+//! public [`reconcile`] resolves the program once (`LOOM_GH_BIN` → `PATH`,
+//! the facade's own ladder) and hands that one program to each call through
+//! [`GhInvocation::program`], so a test runs the same orchestration against
+//! its own stub (`reconcile_with`) without writing the process environment
+//! (#16482). Keyed by the working directory, the facade applies the per-root
+//! cross-owner `GH_CONFIG_DIR` (#5401) the hand-rolled spawn used to apply
+//! itself.
 //!
 //! It never releases a reservation either. ADR-0023 §4 (revised 2026-10-01)
 //! makes the ordering pass the ONE releaser on landing: predecessor merged at
@@ -125,13 +129,21 @@ impl ReconcileReport {
 /// failed call; the next run resumes from live state.
 const GH_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// One `gh` call through the facade, run in `root`. `current_dir(root)` keys
+/// One `gh` call through the facade — `gh` pinned with
+/// [`GhInvocation::program`] — and run in `root`. `current_dir(root)` keys
 /// the facade's per-root `GH_CONFIG_DIR` lookup (#5401), so a cross-owner
 /// managed repo still uses its own owner's credential. "No answer at all"
 /// (spawn failure, collect failure, deadline) is an error, as a spawn failure
 /// always was here; any exit status is returned for the caller to read.
-fn run(root: &Path, op: &'static str, intent: AccessIntent, args: &[&str]) -> Result<Output> {
+fn run(
+    gh: &str,
+    root: &Path,
+    op: &'static str,
+    intent: AccessIntent,
+    args: &[&str],
+) -> Result<Output> {
     match GhInvocation::new(Operation::new(op), intent, GhTarget::None, GH_TIMEOUT)
+        .program(gh)
         .args(args)
         .current_dir(root)
         .run()
@@ -143,8 +155,8 @@ fn run(root: &Path, op: &'static str, intent: AccessIntent, args: &[&str]) -> Re
 
 /// Run a forge WRITE; a failure aborts the run (the next run resumes from
 /// live state, so stopping is always safe).
-fn write(root: &Path, op: &'static str, args: &[&str], what: &str) -> Result<()> {
-    let out = run(root, op, AccessIntent::Write, args)?;
+fn write(gh: &str, root: &Path, op: &'static str, args: &[&str], what: &str) -> Result<()> {
+    let out = run(gh, root, op, AccessIntent::Write, args)?;
     if !out.status.success() {
         bail!("gh {what} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -153,8 +165,8 @@ fn write(root: &Path, op: &'static str, args: &[&str], what: &str) -> Result<()>
 
 /// A `--jq`-reduced read; `None` on failure (the caller treats unknown as
 /// "do not act").
-fn read(root: &Path, op: &'static str, args: &[&str]) -> Result<Option<String>> {
-    let out = run(root, op, AccessIntent::Read, args)?;
+fn read(gh: &str, root: &Path, op: &'static str, args: &[&str]) -> Result<Option<String>> {
+    let out = run(gh, root, op, AccessIntent::Read, args)?;
     Ok(out
         .status
         .success()
@@ -162,14 +174,22 @@ fn read(root: &Path, op: &'static str, args: &[&str]) -> Result<Option<String>> 
 }
 
 /// Reconcile a MERGED candidate. Never merges; refuses anything else.
+///
+/// Resolves `gh` here — the facade's own `LOOM_GH_BIN` → `PATH` ladder
+/// (#9985) — and hands that one program to every call, so a test runs the
+/// same orchestration against its own stub (`reconcile_with`) without
+/// writing the process environment (#16482).
 pub fn reconcile(git: &str, root: &Path, candidate: u32) -> Result<ReconcileReport> {
-    // `fetch_trusted_bodies` (sequence.rs) still takes a program; hand it the
-    // facade's own resolution so both paths run the same `gh`.
-    let bin = crate::gh_invocation::gh_bin();
+    reconcile_with(git, root, candidate, &crate::gh_invocation::gh_bin())
+}
+
+/// [`reconcile`] with the `gh` program supplied by the caller.
+fn reconcile_with(git: &str, root: &Path, candidate: u32, gh: &str) -> Result<ReconcileReport> {
     let cand = candidate.to_string();
 
     // 0. The candidate's own state.
     let out = run(
+        gh,
         root,
         "pr.view",
         AccessIntent::Read,
@@ -278,7 +298,7 @@ pub fn reconcile(git: &str, root: &Path, candidate: u32) -> Result<ReconcileRepo
 
         // The transcript backs the status ledger. An unreadable one stops this
         // component (nothing written) rather than re-posting blind.
-        let Some(bodies) = fetch_trusted_bodies(&bin, root, "{owner}/{repo}", *number) else {
+        let Some(bodies) = fetch_trusted_bodies(gh, root, "{owner}/{repo}", *number) else {
             report.unread.push(*number);
             continue;
         };
@@ -288,6 +308,7 @@ pub fn reconcile(git: &str, root: &Path, candidate: u32) -> Result<ReconcileRepo
         // default branch, the newer commits are not, so the PR is left open
         // with an `untouched-open` status and its issues stay open.
         let Some(live_head) = read(
+            gh,
             root,
             "pr.view",
             &[
@@ -315,6 +336,7 @@ pub fn reconcile(git: &str, root: &Path, candidate: u32) -> Result<ReconcileRepo
                     &mapping.attempt,
                 );
                 write(
+                    gh,
                     root,
                     "pr.comment",
                     &["pr", "comment", &n, "--body", &body],
@@ -329,13 +351,20 @@ pub fn reconcile(git: &str, root: &Path, candidate: u32) -> Result<ReconcileRepo
         // 3. Status (idempotent by ledger marker).
         if !status_present(&bodies, candidate, *number) {
             let body = status_comment_body(*number, candidate, &merge_sha, &mapping.attempt);
-            write(root, "pr.comment", &["pr", "comment", &n, "--body", &body], "status comment")?;
+            write(
+                gh,
+                root,
+                "pr.comment",
+                &["pr", "comment", &n, "--body", &body],
+                "status comment",
+            )?;
             report.statuses += 1;
         }
 
         // 4. Observe the reservation (no write). The ordering pass releases
         // it on `CLEAR`; whether it has yet only goes in the report.
         if read(
+            gh,
             root,
             "pr.view",
             &[
@@ -356,21 +385,27 @@ pub fn reconcile(git: &str, root: &Path, candidate: u32) -> Result<ReconcileRepo
         // 5. Close the component PR (idempotent — only an OPEN PR is closed).
         // An unanswered read is `unread`, never "already closed" (#9972).
         let Some(state) =
-            read(root, "pr.view", &["pr", "view", &n, "--json", "state", "--jq", ".state"])?
+            read(gh, root, "pr.view", &["pr", "view", &n, "--json", "state", "--jq", ".state"])?
         else {
             report.unread.push(*number);
             continue;
         };
         if state == "OPEN" {
             let body = component_close_body(candidate, &merge_sha);
-            write(root, "pr.close", &["pr", "close", &n, "--comment", &body], "component close")?;
+            write(
+                gh,
+                root,
+                "pr.close",
+                &["pr", "close", &n, "--comment", &body],
+                "component close",
+            )?;
             report.closed_prs += 1;
         }
 
         // 6. Close the issues THIS component declared, idempotent by state.
         // An unanswered body or issue-state read is `unread` too (#9972).
         let Some(pr_body) =
-            read(root, "pr.view", &["pr", "view", &n, "--json", "body", "--jq", ".body"])?
+            read(gh, root, "pr.view", &["pr", "view", &n, "--json", "body", "--jq", ".body"])?
         else {
             report.unread.push(*number);
             continue;
@@ -379,6 +414,7 @@ pub fn reconcile(git: &str, root: &Path, candidate: u32) -> Result<ReconcileRepo
         for issue in crate::merge_pr::refs::closing_refs(&pr_body) {
             let i = issue.to_string();
             match read(
+                gh,
                 root,
                 "issue.view",
                 &["issue", "view", &i, "--json", "state", "--jq", ".state"],
@@ -389,6 +425,7 @@ pub fn reconcile(git: &str, root: &Path, candidate: u32) -> Result<ReconcileRepo
                 Some("OPEN") => {
                     let body = issue_close_body(*number, candidate, &merge_sha);
                     write(
+                        gh,
                         root,
                         "issue.close",
                         &["issue", "close", &i, "--comment", &body],
@@ -406,6 +443,7 @@ pub fn reconcile(git: &str, root: &Path, candidate: u32) -> Result<ReconcileRepo
 
     // 7. Branch cleanup, last.
     let out = run(
+        gh,
         root,
         "api.rest",
         AccessIntent::Write,

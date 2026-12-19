@@ -209,8 +209,9 @@ fn docker_container_ready(name: &str, cwd: &str) -> Result<(), String> {
         std::env::var("LOOM_CODEX_SESSION_DOCKER").ok().as_deref(),
     ));
     cmd.args(["inspect", "--type", "container", name]);
-    let out = crate::sweep_registry::reaper::output_with_timeout(cmd, Duration::from_secs(15))
+    let out = crate::proc_exec::run_bounded(cmd, Duration::from_secs(15))
         .map_err(|e| format!("docker inspect {name}: {e}"))?
+        .output()
         .ok_or_else(|| format!("docker inspect {name} timed out"))?;
     let state = serde_json::from_slice::<serde_json::Value>(&out.stdout)
         .ok()
@@ -392,6 +393,8 @@ pub(crate) mod sweeps {
             return;
         };
         let only = HashSet::from([issue]);
+        // audited (#16431): the arm only logs; nothing re-locks the registry
+        #[allow(clippy::significant_drop_in_scrutinee)]
         if let Err(e) = locked(registry).reconstruct_issues(Some(&only)) {
             log::warn!("pause_resume: {}: restart recovery failed: {e:#}", item.id);
         }
@@ -758,10 +761,11 @@ pub(crate) fn sweep_liveness(
     let region = sweep_resume::dispatch_region(&log, anchor);
     let died = |detail: String| {
         // `session-exec host` announces a refused container in the log.
-        let reason = if crate::session_exec::refusal::announced(region).is_some() {
-            REASON_SESSION_DOWN
-        } else {
-            REASON_RESUME_FAILED
+        use crate::tokens_pool::health::TerminalClassification as Class;
+        let reason = match crate::session_exec::refusal::announced(region) {
+            Some(Class::SessionDown | Class::SessionMountStale) => REASON_SESSION_DOWN,
+            // The worker ran and refused admission: not a container-availability fault.
+            Some(_) | None => REASON_RESUME_FAILED,
         };
         Liveness::Died {
             reason: reason.to_string(),

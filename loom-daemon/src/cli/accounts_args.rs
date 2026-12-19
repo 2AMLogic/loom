@@ -206,4 +206,42 @@ pub(crate) enum AccountsAction {
         #[arg(long)]
         json: bool,
     },
+    /// Spend a Codex rate-limit **reset credit** (issue #16348) through
+    /// `codex app-server`, the call the Codex TUI's `/usage` menu makes.
+    /// Explicit only: nothing spends a credit on its own.
+    ResetCredit {
+        #[command(subcommand)]
+        action: ResetCreditAction,
+    },
+}
+
+/// Sub-actions for `loom-daemon accounts reset-credit` (issue #16348).
+#[derive(Subcommand)]
+pub(crate) enum ResetCreditAction {
+    /// Spend one rate-limit reset credit on `<account>`
+    /// (`account/rateLimitResetCredit/consume`), then read its limits again.
+    /// Refuses, sending nothing, while the account holds no credit or its
+    /// weekly window is not at its limit. The consume is sent at most once per
+    /// invocation; the idempotency key it prints is what a retry reuses.
+    Consume {
+        #[arg(long, value_name = "PROVIDER", default_value = "codex")]
+        provider: String,
+        /// The account's short profile name, or its registered email.
+        #[arg(value_name = "ACCOUNT")]
+        account: String,
+        /// Retry one attempt under the key it printed. A fresh UUID otherwise.
+        /// ASCII letters, digits, `_` and `-` only, 1 to 128 of them.
+        #[arg(
+            long,
+            value_name = "KEY",
+            value_parser = crate::tokens_pool::codex_reset_credit::parse_idempotency_key
+        )]
+        idempotency_key: Option<String>,
+        /// Spend even though the pre-read shows no available credit or a
+        /// weekly window below its limit.
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }

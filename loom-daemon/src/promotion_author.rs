@@ -163,7 +163,7 @@ fn instant(v: Option<&Value>) -> Option<chrono::DateTime<chrono::Utc>> {
 /// The login of a human forge account (`type` / `__typename` is exactly
 /// `User`, and the login is not App-spelled). An actor with no readable type,
 /// a `Bot`, an `Organization` or a `Mannequin` is not one (fail closed).
-fn human_login(actor: &Value) -> Option<&str> {
+pub(crate) fn human_login(actor: &Value) -> Option<&str> {
     let login = actor.get("login").and_then(Value::as_str)?.trim();
     let kind = actor
         .get("type")

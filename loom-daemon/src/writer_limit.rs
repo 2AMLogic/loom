@@ -380,7 +380,7 @@ fn ambient_writer_dir() -> Option<PathBuf> {
 }
 
 /// `HTTP <status>` in gh's failure line.
-fn parse_http_status(text: &str) -> Option<u16> {
+pub(crate) fn parse_http_status(text: &str) -> Option<u16> {
     let lowered = text.to_ascii_lowercase();
     let at = lowered.find("http ")?;
     let digits: String = lowered[at + "http ".len()..]

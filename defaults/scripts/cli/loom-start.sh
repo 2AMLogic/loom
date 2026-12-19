@@ -17,31 +17,11 @@ set -euo pipefail
 _LOOM_START_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../lib/config-resolver.sh
 source "$_LOOM_START_SCRIPT_DIR/../lib/config-resolver.sh"
+# shellcheck source=../lib/repo-root.sh
+source "$_LOOM_START_SCRIPT_DIR/../lib/repo-root.sh"
 
 # Find repository root
-find_repo_root() {
-    local dir="$PWD"
-    while [[ "$dir" != "/" ]]; do
-        if [[ -d "$dir/.loom" ]]; then
-            echo "$dir"
-            return 0
-        fi
-        if [[ -f "$dir/.git" ]]; then
-            local gitdir
-            gitdir=$(sed 's/^gitdir: //' "$dir/.git")
-            local main_repo
-            main_repo=$(dirname "$(dirname "$(dirname "$gitdir")")")
-            if [[ -d "$main_repo/.loom" ]]; then
-                echo "$main_repo"
-                return 0
-            fi
-        fi
-        dir="$(dirname "$dir")"
-    done
-    echo ""
-}
-
-REPO_ROOT=$(find_repo_root)
+REPO_ROOT="$(_find_workspace_root_from || true)"
 if [[ -z "$REPO_ROOT" ]]; then
     echo "Error: Not in a Loom workspace (.loom directory not found)" >&2
     exit 1
@@ -204,7 +184,10 @@ check_config() {
         fi
     done < <(_loom_start_config_tiers "$REPO_ROOT")
 
-    EFFECTIVE_CONFIG="$(loom_resolve_config "$REPO_ROOT")"
+    # A failed resolve (jq itself) is neither of the two soft conditions above:
+    # it is fatal, and the checked wrapper names the step and the root rather
+    # than leaving jq's raw stderr as the only output (#15873).
+    EFFECTIVE_CONFIG=$(loom_resolve_config_checked "$REPO_ROOT" "loom-start") || exit $?
 
     local has_terminals
     has_terminals=$(echo "$EFFECTIVE_CONFIG" | jq '(.terminals // []) | length > 0' 2>/dev/null || echo false)

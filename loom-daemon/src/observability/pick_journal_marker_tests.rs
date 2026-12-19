@@ -138,3 +138,26 @@ fn a_verdict_write_journals_one_applied_entry_with_the_head() {
         record_verdict(31, "approved", None);
     }
 }
+
+/// #16102: `forge doctor-handback` journals through `record_handback`: one
+/// `Applied` line naming the head the forge confirmed, and nothing outside a
+/// journaled run.
+#[test]
+fn a_hand_back_journals_one_applied_entry_with_the_confirmed_head() {
+    let ((), entries) = with_journal(|| record_handback(31, "abc1234"));
+    assert!(matches!(
+        entries.as_slice(),
+        [JournalEntry::Applied { number: 31, is_pr: true, action, by, head_sha: Some(sha), .. }]
+            if action == HANDED_BACK_ACTION
+                && by == DOCTOR_HANDBACK_BY
+                && action == "handed_back"
+                && by == "doctor-handback"
+                && sha == "abc1234"
+    ));
+    let line = serde_json::to_string(&entries[0]).unwrap();
+    assert_eq!(parse(&line), entries);
+    set_test_journal(None);
+    if std::env::var_os(PICK_JOURNAL_ENV).is_none() {
+        record_handback(31, "abc1234");
+    }
+}

@@ -48,6 +48,13 @@ pub(crate) struct PostMergeCleanupArgs {
     #[arg(long, value_name = "BRANCH")]
     default_branch: Option<String>,
 
+    /// The merged PR's `mergedAt` (RFC 3339), when the forge reported one.
+    /// Arms the created-after-merge gate (#15959): a worktree that is not at
+    /// `--head-sha` and whose `.loom-managed` sentinel is newer than this
+    /// instant is a later checkout of the same branch name, and is preserved.
+    #[arg(long, value_name = "TIMESTAMP")]
+    merged_at: Option<String>,
+
     /// `--no-cleanup-worktree`: skip everything.
     #[arg(long)]
     no_cleanup_worktree: bool,
@@ -111,6 +118,7 @@ impl PostMergeCleanupArgs {
             preserve_env: self.preserve_env,
             worktree_path_override: self.worktree_path,
             remove_ignored: self.remove_ignored,
+            merged_at: self.merged_at.filter(|m| !m.trim().is_empty()),
         };
         let facts = Facts {
             close_targets: self.close_targets,

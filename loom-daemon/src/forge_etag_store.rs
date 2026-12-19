@@ -3,11 +3,12 @@
 //! Extracted from [`crate::forge_listing`] so every conditional-GET surface
 //! shares ONE store, ONE key scheme and ONE fetch primitive:
 //!
-//! - the daemon's own hot polling loops ([`crate::forge_listing::list_issues_cached`]),
+//! - the daemon's own hot polling loops
+//!   ([`crate::forge_listing::list_issues_cached_as`]),
 //!   which since #9252 back their in-memory map with this store so an ETag
 //!   survives a daemon restart (self-update, supervised restart);
 //! - the agent-facing `forge … --cached` path
-//!   ([`crate::forge_listing::list_issues_cached_persistent`], #5056);
+//!   ([`crate::forge_listing::list_issues_cached_persistent_as`], #5056);
 //! - single-entity reads (`GET /issues/{n}`, `/pulls/{n}`) added by #9254.
 //!
 //! # Key: resolved identity, not raw `cwd`

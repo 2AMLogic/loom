@@ -5,31 +5,23 @@
 //! already carried the owning workspace root (`repo`, Issue #3929).
 use super::{format_repo_column, render_in_flight_table};
 use crate::cli::status::sample_report::sample_report;
-use crate::types::{SweepInfo, SweepKind, SweepState};
-use chrono::Utc;
+use crate::types::{SweepInfo, SweepKind};
 use std::path::PathBuf;
 
 /// A minimal in-flight entry for a given issue/repo pair, mirroring the
 /// `mk()` helper pattern used by `sweep_registry.rs`'s own tests.
 fn mk(issue: u32, repo: Option<&str>) -> SweepInfo {
     SweepInfo {
-        pgid: None,
-        sweep_id: format!("s{issue}"),
-        kind: SweepKind::Issue(issue),
-        pid: 4242,
         token_name: "agent-1.token".to_string(),
         runtime: "claude".to_string(),
-        runtime_source: None,
-        log_path: PathBuf::from(format!(".loom/logs/sweep-issue-{issue}.log")),
-        idempotency_key: None,
-        started_at: Utc::now(),
-        state: SweepState::Running,
         latest_phase: Some("builder".to_string()),
-        pr_number: None,
-        model: None,
-        effort: None,
-        depends_on: None,
         repo: repo.map(str::to_string),
+        ..SweepInfo::test_fixture(
+            format!("s{issue}"),
+            SweepKind::Issue(issue),
+            4242,
+            PathBuf::from(format!(".loom/logs/sweep-issue-{issue}.log")),
+        )
     }
 }
 

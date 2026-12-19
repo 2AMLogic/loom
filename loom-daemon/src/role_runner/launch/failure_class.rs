@@ -5,8 +5,9 @@
 //!
 //! The vocabulary is the sweep `failure_class`'s wherever the two describe
 //! the same shape, because the same classifiers read the same adapter
-//! output: a role tick's own region of `role-<role>.log` (everything after
-//! its `tick_anchor`) is the counterpart of a sweep's newest dispatch region.
+//! output: a role tick's own region of `role-<role>.log` (from its
+//! `tick_anchor` header to the next tick's header) is the counterpart of a
+//! sweep's newest dispatch region.
 //!
 //! | Class | Observed |
 //! |---|---|
@@ -14,11 +15,13 @@
 //! | `wait-failed` | polling the child for its exit returned an error |
 //! | `timeout-ceiling` | the role timeout fired and the child was terminated |
 //! | `killed-by-signal` | the child was ended by a signal it did not send itself |
+//! | `memory-ceiling` | a SIGKILL-shaped death (signal 9, or 137) whose scope the kernel OOM-killed, or that touched its `MemoryMax` (#16273); the peak and the limit ride the close as `loom.scope.peak_bytes` / `.limit_bytes` |
 //! | `toolless-launch` | exit 0, but the native launch never offered the `loom_*` tools (#8448) |
 //! | `sandbox-unavailable` | exit 0, but the runtime sandbox refused every tool call (#10003) |
 //! | `hook-denied` | exit 0, but a guard hook denied every tool call (#11727) |
 //! | `preflight-auth-failed` | the wrapper's auth pre-flight refused the session |
 //! | `session-down`, `session-mount-stale` | a `session-exec` refusal (#10455, #10364): the account's session container was down, or did not mount the workdir |
+//! | `hooks-untrusted` | a private-clone session refused the role: its guard hook could not be proven (#15397) |
 //! | `preflight-mcp-failed`, `preflight-token-selection-failed`, `preflight-no-cli-start` | the sweep's pre-flight classifier: the adapter died before its CLI started |
 //! | `account-pool-exhausted` | the wrapper's rotation ran out of accounts mid-run |
 //! | `credential-expired`, `account-exhausted:<category>`, `session-limit`, `runtime-timeout`, `runtime-fatal`, `cwd-deleted`, `model-refusal` | the runtime adapter's own terminal verdict (`# LOOM_TERMINAL_RESULT`) |
@@ -33,7 +36,8 @@
 //! text, argv, environment or path reaches the span.
 
 use super::*;
-use crate::observability::lifecycle::RoleFailure;
+use crate::observability::lifecycle::{RoleFailure, MEMORY_CEILING_CLASS};
+use crate::ram_peaks::ScopeMemory;
 use crate::sweep_registry::PreflightOutcome;
 use crate::tokens_pool::TerminalClassification;
 
@@ -61,6 +65,10 @@ const ACCOUNT_POOL_EXHAUSTED_SENTINEL: &str = "# ACCOUNT_POOL_EXHAUSTED";
 ///   `runtime-fatal`, `execution-error` — network, slowness, ops.
 /// - `session-down`, `session-mount-stale` — own handling (#10454/#10364).
 /// - `model-refusal`, `cwd-deleted`, and any other `exit-<code>`.
+///
+/// `memory-ceiling` (#16273) counts: the same work in the same scope hits the
+/// same `MemoryMax`, so a retry next tick only burns a seat's quota into the
+/// same kill. The hold skips the tap for its cooldown and then probes once.
 #[must_use]
 pub(crate) fn is_deterministic(class: &str) -> bool {
     matches!(
@@ -76,6 +84,7 @@ pub(crate) fn is_deterministic(class: &str) -> bool {
             | "exit-78"
             | "exit-126"
             | "exit-127"
+            | MEMORY_CEILING_CLASS
     )
 }
 
@@ -136,13 +145,48 @@ pub(super) fn hook_denied() -> RoleFailure {
     )
 }
 
-/// A child that exited unsuccessfully, read against this tick's own region
-/// of its role log (`full_log` is the whole append-only file).
+/// A child that exited unsuccessfully, read against this tick's own section
+/// of its role log (`full_log` is the whole append-only file): from its
+/// `tick_anchor` header to the next tick's header, so a later tick's record
+/// or sentinel classifies nothing here (#15491). An empty or absent anchor
+/// keeps the whole-log fallback of `failure_sentinel::tick_region`.
+/// The launch site reads the scope's memory facts first
+/// ([`exited_with_memory`]); this is that, for a run with no scope.
+#[cfg(test)]
 pub(super) fn exited(
     status: std::process::ExitStatus,
     full_log: &str,
     tick_anchor: &str,
 ) -> RoleFailure {
+    exited_with_memory(status, full_log, tick_anchor, None)
+}
+
+/// Whether `status` is a SIGKILL-shaped death (#16273): ended by signal 9, or
+/// exited 137 — the shell's `128 + 9`, which the wrapper passes through for a
+/// CLI the kernel killed and the reaper reports for a leader it saw die. The
+/// only shape a scope's memory facts can explain.
+#[must_use]
+pub(super) fn sigkill_shaped(status: std::process::ExitStatus) -> bool {
+    status.code() == Some(137) || exit_signal(status) == Some(9)
+}
+
+/// [`exited`] with the scope's memory facts at the death (#16273). A
+/// SIGKILL-shaped death whose scope hit its memory ceiling
+/// ([`ScopeMemory::hit_ceiling`]) is `memory-ceiling`, ahead of every rung
+/// below, so a kill at the ceiling is never a bare `killed-by-signal` or
+/// `exit-137`. `memory` is `None` for a run with no scope (nothing is read
+/// here: the launch site reads it, and only for this shape).
+pub(super) fn exited_with_memory(
+    status: std::process::ExitStatus,
+    full_log: &str,
+    tick_anchor: &str,
+    memory: Option<&ScopeMemory>,
+) -> RoleFailure {
+    if sigkill_shaped(status) {
+        if let Some(memory) = memory.filter(|m| m.hit_ceiling()) {
+            return RoleFailure::memory_ceiling(memory, status.code());
+        }
+    }
     let Some(code) = status.code() else {
         let message = match exit_signal(status) {
             Some(signal) => format!("role child was killed by signal {signal}"),
@@ -150,8 +194,9 @@ pub(super) fn exited(
         };
         return RoleFailure::new("killed-by-signal", None, &message);
     };
-    let region = super::super::failure_sentinel::tick_region(full_log, tick_anchor);
-    let adapter = sweep_registry::parse_terminal_result_after(full_log, tick_anchor)
+    let section = super::super::model_resolution::role_log_section(full_log, tick_anchor);
+    let adapter = section
+        .and_then(sweep_registry::parse_terminal_result_in)
         .map(|result| result.category);
     let message = match adapter {
         Some(category) => format!(
@@ -160,6 +205,8 @@ pub(super) fn exited(
         ),
         None => format!("role child exited with code {code}"),
     };
+    let region = section
+        .unwrap_or_else(|| super::super::failure_sentinel::tick_region(full_log, tick_anchor));
     RoleFailure::new(classify_exit(region, adapter, code), Some(code), &message)
 }
 
@@ -203,12 +250,14 @@ pub(super) fn classify_exit(
     sweep_registry::classify_crash(region, Some(code)).unwrap_or_else(|| format!("exit-{code}"))
 }
 
-/// The class of a `session-exec` refusal category (#10455, #10364) — the same
-/// literals as `loom.admission.reason` — or `None` for any other category.
+/// The class of a `session-exec` refusal category (#10455, #10364, #15397) —
+/// the same literals as `loom.admission.reason` — or `None` for any other
+/// category.
 fn session_refusal_class(category: TerminalClassification) -> Option<&'static str> {
     match category {
         TerminalClassification::SessionDown => Some("session-down"),
         TerminalClassification::SessionMountStale => Some("session-mount-stale"),
+        TerminalClassification::HooksUntrusted => Some("hooks-untrusted"),
         _ => None,
     }
 }
@@ -227,7 +276,9 @@ fn adapter_class(category: TerminalClassification) -> Option<&'static str> {
         C::CwdDeleted => Some("cwd-deleted"),
         C::ModelRefusal => Some("model-refusal"),
         C::SandboxUnavailable => Some("sandbox-unavailable"),
-        C::SessionDown | C::SessionMountStale => session_refusal_class(category),
+        C::SessionDown | C::SessionMountStale | C::HooksUntrusted => {
+            session_refusal_class(category)
+        }
         C::Recoverable | C::Success => None,
     }
 }
@@ -249,6 +300,7 @@ fn adapter_wire_name(category: TerminalClassification) -> &'static str {
         C::SandboxUnavailable => "SANDBOX_UNAVAILABLE",
         C::SessionDown => "SESSION_DOWN",
         C::SessionMountStale => "SESSION_MOUNT_STALE",
+        C::HooksUntrusted => "HOOKS_UNTRUSTED",
     }
 }
 

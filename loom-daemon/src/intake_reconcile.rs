@@ -108,14 +108,7 @@ pub fn rows_from_listing(rows: Vec<crate::forge_listing::RestIssue>) -> Vec<Inta
 }
 
 fn enabled() -> bool {
-    !matches!(
-        std::env::var("LOOM_INTAKE_RECONCILE")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "0" | "false" | "off" | "no"
-    )
+    crate::env_flag::env_default_on("LOOM_INTAKE_RECONCILE")
 }
 
 fn env_num<T: std::str::FromStr + PartialOrd + Default>(key: &str, default: T) -> T {

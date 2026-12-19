@@ -849,35 +849,41 @@ assert_ask "#5783: Ask for no-space \$(...)-wrapped git restore ." \
 # What reaches it would clobber the REAL index, refusing is lossless (the index
 # is untouched, the caller reruns isolated), and the replacement is named
 # exactly in the message.
+#
+# Per the #16469 operator ruling, the canonical Repo Skills guard defaults
+# `guards.gitReadTree` to `"ask"` while Loom's config selects `"deny"`, so
+# these 53 assertions run in a repo carrying `{"guards":{"gitReadTree":"deny"}}`.
+READ_TREE_DENY_REPO=$(make_sql_repo '{"guards":{"gitReadTree":"deny"}}')
+
 assert_deny "Deny bare git read-tree (#3637, tier #7795)" \
-    "git read-tree"
+    "git read-tree" "$READ_TREE_DENY_REPO"
 
 assert_deny "Deny git read-tree with a tree-ish but no GIT_INDEX_FILE (#3637, tier #7795)" \
-    "git read-tree HEAD"
+    "git read-tree HEAD" "$READ_TREE_DENY_REPO"
 
 # #5783: backtick-wrapped git read-tree used to be invisible to this check
 # (leading class had no backtick), same root cause as the ASK_PATTERNS gap
 # above.
 assert_deny "#5783: Deny backtick-wrapped bare git read-tree" \
-    'echo `git read-tree`'
+    'echo `git read-tree`' "$READ_TREE_DENY_REPO"
 assert_deny "#5783: Deny no-space \$(...)-wrapped git read-tree" \
-    'echo $(git read-tree)'
+    'echo $(git read-tree)' "$READ_TREE_DENY_REPO"
 
 assert_deny "Deny git read-tree -m merge sim without isolation (#3637, tier #7795)" \
-    "git read-tree -m HEAD origin/main"
+    "git read-tree -m HEAD origin/main" "$READ_TREE_DENY_REPO"
 
 assert_deny "Deny git read-tree at the end of a compound command (#3637, tier #7795)" \
-    "git fetch origin && git read-tree origin/main"
+    "git fetch origin && git read-tree origin/main" "$READ_TREE_DENY_REPO"
 
 # #7795: the denial must still steer toward BOTH guard-free alternatives and
 # say that nothing ran — a deny with guidance is the whole point of the
 # promotion. A bare "Blocked:" with no replacement would be a regression.
 assert_deny_reason_matches "git read-tree deny names merge-tree --write-tree and GIT_INDEX_FILE (#7795)" \
     "git read-tree HEAD" \
-    "git merge-tree --write-tree.*GIT_INDEX_FILE"
+    "git merge-tree --write-tree.*GIT_INDEX_FILE" "$READ_TREE_DENY_REPO"
 assert_deny_reason_matches "git read-tree deny states nothing was run (lossless refusal, #7795)" \
     "git read-tree HEAD" \
-    "Nothing has been run"
+    "Nothing has been run" "$READ_TREE_DENY_REPO"
 
 # --- #7923: executable shell wrappers must NOT escape the index deny ---
 # Before #7923 the matcher was `(^|[;&|(`]|[[:space:]])git[[:space:]]+read-tree`
@@ -886,23 +892,23 @@ assert_deny_reason_matches "git read-tree deny states nothing was run (lossless 
 # are now resolved structurally (index_mutation_unisolated()): the quoted
 # payload of an interpreter is shell SOURCE, not inert data.
 assert_deny "#7923: Deny bash -c wrapped git read-tree (single-quoted payload)" \
-    "bash -c 'git read-tree HEAD'"
+    "bash -c 'git read-tree HEAD'" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny sh -c wrapped git read-tree (double-quoted payload)" \
-    'sh -c "git read-tree HEAD"'
+    'sh -c "git read-tree HEAD"' "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny eval wrapped git read-tree" \
-    "eval 'git read-tree HEAD'"
+    "eval 'git read-tree HEAD'" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny zsh -c wrapped git read-tree" \
-    "zsh -c 'git read-tree HEAD'"
+    "zsh -c 'git read-tree HEAD'" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny unquoted eval git read-tree (no wrapper quotes at all)" \
-    "eval git read-tree HEAD"
+    "eval git read-tree HEAD" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny a wrapper chained after an inert issue-filing command" \
-    "gh issue create --body 'x' ; bash -c 'git read-tree HEAD'"
+    "gh issue create --body 'x' ; bash -c 'git read-tree HEAD'" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny bash -c whose payload chains cd before the mutation" \
-    'bash -c "cd /tmp && git read-tree HEAD"'
+    'bash -c "cd /tmp && git read-tree HEAD"' "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny a quoted payload piped into a stdin-reading shell" \
-    "echo 'git read-tree HEAD' | sh"
+    "echo 'git read-tree HEAD' | sh" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny an interpreter-fed heredoc body (body executes)" \
-    "$(printf "bash <<'EOF'\ngit read-tree HEAD\nEOF\n")"
+    "$(printf "bash <<'EOF'\ngit read-tree HEAD\nEOF\n")" "$READ_TREE_DENY_REPO"
 
 # --- #7923: the GIT_INDEX_FILE carve-out must be SCOPED to the invocation ---
 # The old isolation test was `grep -qE 'GIT_INDEX_FILE='` over the WHOLE string,
@@ -910,68 +916,68 @@ assert_deny "#7923: Deny an interpreter-fed heredoc body (body executes)" \
 # DIFFERENT simple command — authorized an unrelated real-index mutation. The
 # assignment must now actually be in force for the invocation being judged.
 assert_deny "#7923: Deny when GIT_INDEX_FILE= only appears as quoted echo data" \
-    "echo 'GIT_INDEX_FILE=' ; git read-tree HEAD"
+    "echo 'GIT_INDEX_FILE=' ; git read-tree HEAD" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny when GIT_INDEX_FILE= prefixes a DIFFERENT simple command" \
-    "GIT_INDEX_FILE=/tmp/i git status; git read-tree HEAD"
+    "GIT_INDEX_FILE=/tmp/i git status; git read-tree HEAD" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny when GIT_INDEX_FILE= is only mentioned inside a --body" \
-    "gh issue create --title x --body 'use GIT_INDEX_FILE=\$(mktemp)' && git read-tree HEAD"
+    "gh issue create --title x --body 'use GIT_INDEX_FILE=\$(mktemp)' && git read-tree HEAD" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny the SECOND, unisolated invocation after an isolated one" \
-    "GIT_INDEX_FILE=/tmp/i git read-tree HEAD && git read-tree HEAD"
+    "GIT_INDEX_FILE=/tmp/i git read-tree HEAD && git read-tree HEAD" "$READ_TREE_DENY_REPO"
 
 # --- #7923: git accepts -c/-C config overrides BEFORE the subcommand ---
 # `git[[:space:]]+read-tree` required the two words to be ADJACENT, so a global
 # option between them made a real mutation invisible. Pre-existing gap, folded
 # into this fix rather than deferred.
 assert_deny "#7923: Deny git -c <cfg> read-tree (non-adjacent subcommand)" \
-    "git -c core.quotepath=false read-tree HEAD"
+    "git -c core.quotepath=false read-tree HEAD" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny git -C <dir> read-tree (non-adjacent subcommand)" \
-    "git -C /tmp/repo read-tree HEAD"
+    "git -C /tmp/repo read-tree HEAD" "$READ_TREE_DENY_REPO"
 
 # --- #7923: prefixes the structural pass does not model still deny ---
 # The "lenient net" re-expresses the OLD regex per segment, so the deny set on
 # executable text stays a superset of the pre-#7923 one.
 assert_deny "#7923: Deny env-prefixed git read-tree" \
-    "env git read-tree HEAD"
+    "env git read-tree HEAD" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny sudo-prefixed git read-tree" \
-    "sudo git read-tree HEAD"
+    "sudo git read-tree HEAD" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny timeout-prefixed git read-tree (unmodelled prefix)" \
-    "timeout 5 git read-tree HEAD"
+    "timeout 5 git read-tree HEAD" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny git read-tree on its own line of a multi-line command" \
-    "$(printf 'git status\ngit read-tree HEAD\n')"
+    "$(printf 'git status\ngit read-tree HEAD\n')" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny git read-tree in a subshell" \
-    '( git read-tree HEAD )'
+    '( git read-tree HEAD )' "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny git read-tree in a brace group" \
-    '{ git read-tree HEAD; }'
+    '{ git read-tree HEAD; }' "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny git read-tree in a for-loop body" \
-    'for f in a; do git read-tree; done'
+    'for f in a; do git read-tree; done' "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny git read-tree in an if-then body" \
-    'if true; then git read-tree; fi'
+    'if true; then git read-tree; fi' "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny xargs-driven git read-tree" \
-    'echo HEAD | xargs git read-tree'
+    'echo HEAD | xargs git read-tree' "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny a backslash-newline continuation between git and read-tree" \
-    "$(printf 'git \\\n    read-tree HEAD\n')"
+    "$(printf 'git \\\n    read-tree HEAD\n')" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny a quoted git SUBCOMMAND (git \"read-tree\")" \
-    'git "read-tree" HEAD'
+    'git "read-tree" HEAD' "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny git --git-dir=<dir> read-tree" \
-    "git --git-dir=/tmp/x read-tree HEAD"
+    "git --git-dir=/tmp/x read-tree HEAD" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny an UNTERMINATED wrapper quote (fail closed)" \
-    "bash -c 'git read-tree HEAD"
+    "bash -c 'git read-tree HEAD" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny a heredoc body piped into a shell" \
-    "$(printf "cat <<'EOF' | sh\ngit read-tree HEAD\nEOF\n")"
+    "$(printf "cat <<'EOF' | sh\ngit read-tree HEAD\nEOF\n")" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny a bash -s heredoc body" \
-    "$(printf "bash -s <<'EOF'\ngit read-tree HEAD\nEOF\n")"
+    "$(printf "bash -s <<'EOF'\ngit read-tree HEAD\nEOF\n")" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny a heredoc owned by an UNKNOWN command (not a known inert sink)" \
-    "$(printf "mycmd <<'EOF'\ngit read-tree HEAD\nEOF\n")"
+    "$(printf "mycmd <<'EOF'\ngit read-tree HEAD\nEOF\n")" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny a non-shell interpreter heredoc body (legacy treatment preserved)" \
-    "$(printf "python - <<'EOF'\nrun git read-tree HEAD\nEOF\n")"
+    "$(printf "python - <<'EOF'\nrun git read-tree HEAD\nEOF\n")" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny a bash heredoc body inside a command substitution" \
-    "$(printf "x=\$(bash <<'EOF'\ngit read-tree HEAD\nEOF\n)\n")"
+    "$(printf "x=\$(bash <<'EOF'\ngit read-tree HEAD\nEOF\n)\n")" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny nested interpreter wrappers (bash -c \"sh -c '…'\")" \
-    "bash -c \"sh -c 'cd /x; git read-tree HEAD'\""
+    "bash -c \"sh -c 'cd /x; git read-tree HEAD'\"" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny when the assignment prefixes the UPSTREAM pipeline stage" \
-    "GIT_INDEX_FILE=/tmp/i echo x | git read-tree HEAD"
+    "GIT_INDEX_FILE=/tmp/i echo x | git read-tree HEAD" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny a QUOTED assignment look-alike (the shell reads it as a command word)" \
-    '"GIT_INDEX_FILE=/tmp/i" git read-tree HEAD'
+    '"GIT_INDEX_FILE=/tmp/i" git read-tree HEAD' "$READ_TREE_DENY_REPO"
 
 # --- #7923: an UNQUOTED heredoc delimiter is NOT literal (#8003 follow-up) ---
 # A quoted delimiter (<<'EOF' / <<"EOF") makes the body literal, but a BARE
@@ -983,25 +989,27 @@ assert_deny "#7923: Deny a QUOTED assignment look-alike (the shell reads it as a
 # live in the inert-sink block further down, so the pair discriminates on the
 # delimiter and nothing else.
 assert_deny "#7923: Deny an unquoted-delimiter heredoc body carrying a substitution" \
-    "$(printf "cat > /tmp/f <<EOF\n\$(git read-tree HEAD)\nEOF\n")"
+    "$(printf "cat > /tmp/f <<EOF\n\$(git read-tree HEAD)\nEOF\n")" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny an unquoted-delimiter heredoc body using the BACKTICK form" \
-    "$(printf "cat > /tmp/f <<EOF\n\`git read-tree HEAD\`\nEOF\n")"
+    "$(printf "cat > /tmp/f <<EOF\n\`git read-tree HEAD\`\nEOF\n")" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny an unquoted-delimiter tee heredoc body carrying a substitution" \
-    "$(printf "tee /tmp/f <<EOF\n\$(git read-tree HEAD)\nEOF\n")"
+    "$(printf "tee /tmp/f <<EOF\n\$(git read-tree HEAD)\nEOF\n")" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny an unquoted-delimiter gh --body-file heredoc carrying a substitution" \
-    "$(printf "gh issue create --body-file - <<EOF\n\$(git read-tree HEAD)\nEOF\n")"
+    "$(printf "gh issue create --body-file - <<EOF\n\$(git read-tree HEAD)\nEOF\n")" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny a grep heredoc body carrying a substitution (unquoted delimiter)" \
-    "$(printf "grep x <<EOF\n\$(git read-tree HEAD)\nEOF\n")"
+    "$(printf "grep x <<EOF\n\$(git read-tree HEAD)\nEOF\n")" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny a substitution inside QUOTES in an unquoted-delimiter body (heredoc quoting is literal text)" \
-    "$(printf "cat > /tmp/f <<EOF\nprose '\$(git read-tree HEAD)' more\nEOF\n")"
+    "$(printf "cat > /tmp/f <<EOF\nprose '\$(git read-tree HEAD)' more\nEOF\n")" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny an unquoted-delimiter dash-form (<<-) heredoc body carrying a substitution" \
-    "$(printf "cat >> /tmp/f <<-EOF\n\t\$(git read-tree HEAD)\n\tEOF\n")"
+    "$(printf "cat >> /tmp/f <<-EOF\n\t\$(git read-tree HEAD)\n\tEOF\n")" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny an unquoted-delimiter heredoc nested in a jq --arg substitution" \
-    "$(printf "jq -n --arg x \"\$(cat <<EOF\n\$(git read-tree HEAD)\nEOF\n)\" .\n")"
+    "$(printf "jq -n --arg x \"\$(cat <<EOF\n\$(git read-tree HEAD)\nEOF\n)\" .\n")" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny a wrapper INSIDE an unquoted-delimiter heredoc substitution" \
-    "$(printf "cat > /tmp/f <<EOF\n\$(bash -c 'git read-tree HEAD')\nEOF\n")"
+    "$(printf "cat > /tmp/f <<EOF\n\$(bash -c 'git read-tree HEAD')\nEOF\n")" "$READ_TREE_DENY_REPO"
 assert_deny "#7923: Deny an UNBALANCED substitution in an unquoted-delimiter body (fail closed)" \
-    "$(printf "cat > /tmp/f <<EOF\n\$(git read-tree HEAD\nEOF\n")"
+    "$(printf "cat > /tmp/f <<EOF\n\$(git read-tree HEAD\nEOF\n")" "$READ_TREE_DENY_REPO"
+
+[[ -n "$READ_TREE_DENY_REPO" && "$READ_TREE_DENY_REPO" != "/" && -d "$READ_TREE_DENY_REPO/.loom" ]] && rm -rf "$READ_TREE_DENY_REPO"
 
 # --- #3757: reversible GitHub state changes no longer ask by default ---
 # gh pr close / gh issue close / gh label delete are trivially reversible

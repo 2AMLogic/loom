@@ -29,6 +29,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod attest;
 pub mod cli;
 pub mod render;
 pub mod resolution;
@@ -87,4 +88,8 @@ pub struct Decision {
     pub deadline: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub context_links: Vec<String>,
+    /// Advisory flag for a decision that routes a deliberate reversal (#17347).
+    /// A safety gate must confirm against the trusted premise record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reversal: Option<bool>,
 }

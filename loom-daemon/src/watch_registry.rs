@@ -740,20 +740,16 @@ pub fn read_watch_monitor_config(repo_root: &Path) -> WatchMonitorConfig {
 /// Resolve whether the loop is enabled: **env > config > default(true)**.
 #[must_use]
 pub fn resolve_enabled(config: &WatchMonitorConfig) -> bool {
-    if let Ok(v) = std::env::var(WATCH_MONITOR_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.enabled.unwrap_or(true)
+    crate::env_flag::env_flag(WATCH_MONITOR_ENABLE_ENV)
+        .or(config.enabled)
+        .unwrap_or(true)
 }
 
 /// Resolve the poll cadence: **env > config > default**. A zero/unparseable env
 /// value falls through rather than busy-looping.
 #[must_use]
 pub fn resolve_interval(config: &WatchMonitorConfig) -> Duration {
-    std::env::var(WATCH_MONITOR_INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(WATCH_MONITOR_INTERVAL_ENV)
         .or(config.interval_secs)
         .map_or_else(
             || Duration::from_secs(DEFAULT_WATCH_MONITOR_INTERVAL_SECS),

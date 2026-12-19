@@ -62,7 +62,6 @@
 //! | [`EX_USAGE`] (2) | Malformed `--range`, or the git-level failures above | stderr |
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result};
 
@@ -183,11 +182,7 @@ pub(crate) fn resolved_blob(workspace: &Path, rev: &str, path: &str) -> Result<R
 }
 
 fn git(workspace: &Path, args: &[&str]) -> Result<std::process::Output> {
-    Command::new("git")
-        .arg("-C")
-        .arg(workspace)
-        .args(args)
-        .output()
+    crate::git_utils::git_run(workspace, args)
         .with_context(|| format!("could not run git {args:?} in {}", workspace.display()))
 }
 
@@ -487,6 +482,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::symlink;
+    use std::process::Command;
 
     /// Build a git repo fixture with one commit containing:
     /// - `regular.md` (a real file with a known line count)

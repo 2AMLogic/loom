@@ -234,6 +234,59 @@ category=SUCCESS exit_code=0 model=none'\n\
     );
 }
 
+/// Model a tick already in flight in another workspace when the hold was set.
+/// Commands from adjacent ticks sharing the log cannot release it.
+#[test]
+#[serial]
+fn only_a_command_from_this_tick_releases_a_shared_sandbox_hold() {
+    use crate::tokens_pool::account_registry::select_codex_account_where;
+    let holder = tempfile::tempdir().unwrap();
+    let runner = tempfile::tempdir().unwrap();
+    let profiles = tempfile::tempdir().unwrap();
+    let _env = EnvGuard::new(profiles.path());
+    codex_judge_workspace(runner.path(), profiles.path());
+    let admission =
+        crate::runtime_admission::resolve_and_admit(runner.path(), "judge", None).unwrap();
+    let seat = codex_id("alice");
+    tokens_pool::sandbox_seat_hold::hold_seat(holder.path(), &seat, 600, epoch_now()).unwrap();
+    let log = runner.path().join("role-judge.log");
+    let header = |anchor| model_resolution::role_log_header(anchor, "judge", "", "", "", "", None);
+    let success = "# LOOM_TERMINAL_RESULT v=2 provider=codex account=alice category=SUCCESS exit_code=0 model=none";
+    let command = "exec\n/bin/sh -c pwd in /w\n succeeded in 2ms:\n/w";
+    for (body, selectable) in [
+        ("codex\nCould not execute a command.", false),
+        (command, true),
+    ] {
+        fs::write(
+            &log,
+            format!(
+                "{}\n{command}\n{}\n# LOOM_ACCOUNT name=alice\n{body}\n{success}\n{}\n{command}\n",
+                header("prior"),
+                header("this"),
+                header("next")
+            ),
+        )
+        .unwrap();
+        apply_role_tick_provider_health_feedback(
+            runner.path(),
+            &log,
+            Some(&admission),
+            "this",
+            Some(0),
+        );
+        let health = tokens_pool::account_health(runner.path(), &seat)
+            .unwrap()
+            .unwrap();
+        assert!(health.last_success.is_some());
+        for workspace in [&holder, &runner] {
+            assert_eq!(
+                select_codex_account_where(workspace.path(), None, |a| a.id == seat).is_ok(),
+                selectable
+            );
+        }
+    }
+}
+
 /// AC4: a terminal record whose `account=` does not match the account the
 /// adapter actually selected is ignored — no health write for either name
 /// — matching the sweep path's own mismatch guard.
@@ -539,6 +592,86 @@ category=SANDBOX_UNAVAILABLE exit_code=0 model=none'\n\
     assert!(
         sandbox_hold::active("codex", epoch_now()).is_some(),
         "the no-op arms the host-wide sandbox hold"
+    );
+}
+
+/// #14500: a role tick's sandbox no-op also holds the seat it ran on — the
+/// role-tick analogue of the sweep path's per-seat hold (#14455) — so the
+/// next draw passes over that seat alone and the pool's other seats stay
+/// drawable, instead of every Codex seat idling for the window.
+#[test]
+#[serial]
+fn codex_role_tick_sandbox_no_op_holds_only_its_own_seat() {
+    use crate::runtime_preference::sandbox_hold;
+    use crate::tokens_pool::account_registry::select_codex_account_where;
+    struct ClearHold;
+    impl Drop for ClearHold {
+        fn drop(&mut self) {
+            sandbox_hold::clear("codex");
+        }
+    }
+    let _clear = ClearHold;
+    sandbox_hold::clear("codex");
+    let _window = crate::env_test_support::EnvGuard::set(sandbox_hold::HOLD_SECS_ENV, "600");
+    let workspace = tempfile::tempdir().unwrap();
+    let profiles = tempfile::tempdir().unwrap();
+    let _env = EnvGuard::new(profiles.path());
+    codex_judge_workspace(workspace.path(), profiles.path());
+    crate::tokens_pool::codex_hooks::test_support::guard_ready_in_workspace(
+        workspace.path(),
+        &profiles.path().join("bob"),
+    );
+    write_executable(
+        &workspace.path().join(".loom/scripts/spawn-worker.sh"),
+        "#!/bin/sh\n\
+         echo '# LOOM_ACCOUNT name=alice'\n\
+         echo 'exec'\n\
+         echo ' exited 1 in 0ms:'\n\
+         echo 'bwrap: No permissions to create a new namespace'\n\
+         echo '# LOOM_RUNTIME_NOOP runtime=codex reason=sandbox-unavailable \
+shape=exec-denied execs=1 denied=1 succeeded=0'\n\
+         echo '# LOOM_TERMINAL_RESULT v=2 provider=codex account=alice \
+category=SANDBOX_UNAVAILABLE exit_code=0 model=none'\n\
+         exit 0\n",
+    );
+
+    let ws = crate::write_scope_test_support::WritableRoot::register(workspace.path());
+    assert!(
+        select_codex_account_where(workspace.path(), None, |a| a.id == codex_id("alice")).is_ok(),
+        "the seat is drawable before the no-op tick holds it"
+    );
+    let outcome = judge_runner(workspace.path())
+        .with_gh_bin(ws.gh.clone())
+        .invoke("judge", "/loom:judge");
+    assert!(matches!(outcome, RoleTickOutcome::Failure(_)), "{outcome:?}");
+
+    let now = epoch_now();
+    assert!(
+        select_codex_account_where(workspace.path(), None, |a| a.id == codex_id("alice")).is_err(),
+        "the seat the no-op ran on is held"
+    );
+    assert!(
+        select_codex_account_where(workspace.path(), None, |a| a.id == codex_id("bob")).is_ok(),
+        "every other seat stays drawable"
+    );
+    let inventory =
+        tokens_pool::account_inventory(workspace.path(), AccountProvider::Codex).unwrap();
+    let health =
+        tokens_pool::health::inventory_health_snapshot(workspace.path(), &inventory, now).unwrap();
+    assert_eq!(health.len(), 1, "{health:?}");
+    let held = &health[&codex_id("alice")];
+    assert_eq!(held.signal_provenance, tokens_pool::sandbox_seat_hold::PROVENANCE);
+    assert!(
+        held.cooldown_until
+            .is_some_and(|until| until > now && until <= now + 600),
+        "the hold ends at its start + the sandbox hold window: {held:?}"
+    );
+    assert!(
+        tokens_pool::account_health(workspace.path(), &codex_id("alice"))
+            .unwrap()
+            .is_none_or(|h| h.cooldown_until.is_none()),
+        "the seat hold is a separate write, never an account hold: SANDBOX_UNAVAILABLE is not the \
+         credential's fault"
     );
 }
 

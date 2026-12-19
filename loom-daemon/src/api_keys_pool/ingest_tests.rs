@@ -234,25 +234,39 @@ fn a_rate_limited_log_never_downgrades_a_stronger_exhausted_mark() {
     assert_eq!(active(tmp.path(), "alpha", Some("glm-5.3-flash")).unwrap(), strong);
 }
 
-/// An account-wide mark covers a class-scoped request, but a class-scoped
-/// mark never covers an account-wide one (it does not block other classes).
+/// Account-wide and class-scoped evidence have independent deadlines and
+/// recoveries even when a broader hold already blocks the account.
 #[test]
 fn escalate_respects_mark_scope() {
     let tmp = workspace(&["alpha"]);
     let root = pool_root(tmp.path());
-    let wide = bad_marks::mark_bad(&root, PROVIDER, "alpha", "wide", Some(6 * 3600)).unwrap();
-    let covered =
-        bad_marks::escalate_bad_for_class(&root, PROVIDER, "alpha", "x", Some(60), Some("glm-5.3"))
-            .unwrap();
-    assert_eq!(covered, bad_marks::MarkWrite::AlreadyCovered(wide));
+    bad_marks::mark_bad(&root, PROVIDER, "alpha", "wide", Some(6 * 3600)).unwrap();
+    let written = bad_marks::escalate_bad_for_class(
+        &root,
+        PROVIDER,
+        "alpha",
+        "x",
+        Some(60),
+        Some("glm-5.3"),
+        bad_marks::epoch_now(),
+    )
+    .unwrap();
+    assert!(matches!(written, bad_marks::MarkWrite::Written(_)), "{written:?}");
 
     let tmp = workspace(&["alpha"]);
     let root = pool_root(tmp.path());
     bad_marks::mark_bad_for_class(&root, PROVIDER, "alpha", "cls", Some(6 * 3600), Some("glm-5.3"))
         .unwrap();
-    let written =
-        bad_marks::escalate_bad_for_class(&root, PROVIDER, "alpha", "wide", Some(60), None)
-            .unwrap();
+    let written = bad_marks::escalate_bad_for_class(
+        &root,
+        PROVIDER,
+        "alpha",
+        "wide",
+        Some(60),
+        None,
+        bad_marks::epoch_now(),
+    )
+    .unwrap();
     assert!(matches!(written, bad_marks::MarkWrite::Written(_)), "{written:?}");
 }
 
@@ -423,6 +437,102 @@ fn a_genuine_provider_signal_still_bad_marks_after_the_transcript_narrowing() {
     let feedback = ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1)).unwrap();
     assert_eq!(feedback.classification, Classification::Exhausted);
     assert!(feedback.mark.is_some(), "{}", feedback.detail);
+}
+
+/// #16599: the feedback says whether the rate limit **ended** the launch,
+/// read in order from the selected launch's own output. An earlier launch's
+/// 429 in the same region is not this one's, an exit-0 run is no evidence,
+/// and the flag is never set for any other classification.
+#[test]
+fn a_rate_limit_is_terminal_only_in_the_selected_launch_of_a_failed_run() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+    let tmp = workspace(&["alpha"]);
+    let feedback = |harness_output: &str, exit: Option<i32>| {
+        ingest_launch_log(
+            tmp.path(),
+            &log("pool", Some("alpha"), "glm-5.3-flash", harness_output),
+            ANCHOR,
+            exit,
+        )
+    };
+
+    // Terminal: the refusal is the launch's first and last provider word.
+    let first = feedback(CAPTURED_ZAI_RATE_LIMIT_EVENT, Some(1)).unwrap();
+    assert_eq!(first.classification, Classification::RateLimited);
+    assert!(first.terminal_rate_limit, "{}", first.detail);
+
+    // Recovered from: a model step follows the banner. Same classification,
+    // same short mark — but not what ended the run.
+    let recovered = feedback(
+        &format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{{\"type\":\"text\",\"text\":\"done\"}}"),
+        Some(1),
+    )
+    .unwrap();
+    assert_eq!(recovered.classification, Classification::RateLimited);
+    assert!(!recovered.terminal_rate_limit, "{}", recovered.detail);
+    assert!(recovered.mark.is_some(), "the seat still takes the short mark");
+
+    // An exit-0 run is never evidence about an allowance (guard 3).
+    assert!(feedback(CAPTURED_ZAI_RATE_LIMIT_EVENT, Some(0)).is_none());
+
+    // An earlier launch's refusal in the same region: the selected (last)
+    // record's own output names no rate limit, so there is no opinion at all.
+    let earlier = format!(
+        "{ANCHOR}\n{}\n{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{}\nError: connection reset by peer\n",
+        launch_line("pool", Some("alpha"), "glm-5.3-flash"),
+        launch_line("pool", Some("alpha"), "glm-5.3-flash"),
+    );
+    assert!(ingest_launch_log(tmp.path(), &earlier, ANCHOR, Some(1)).is_none());
+
+    // Other classifications never carry the flag.
+    let exhausted = feedback("Error: insufficient balance", Some(1)).unwrap();
+    assert_eq!(exhausted.classification, Classification::Exhausted);
+    assert!(!exhausted.terminal_rate_limit);
+    let refused = feedback(CAPTURED_OPENCODE_AUTH_EVENT, Some(1)).unwrap();
+    assert_eq!(refused.classification, Classification::CredentialFailure);
+    assert!(!refused.terminal_rate_limit);
+}
+
+/// #16599: a structured 429 in the same launch never masks a stronger cause,
+/// in either order — quota exhaustion and a credential failure both outrank it.
+#[test]
+fn a_structured_429_never_masks_exhaustion_or_a_credential_failure() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_WEEKLY_LIMIT_EVENT;
+    let tmp = workspace(&["alpha"]);
+    let s429 = r#"{"type":"error","error":{"status":429}}"#;
+    let prose401 = "Error: HTTP 401 Unauthorized";
+    let classify_of = |output: String| {
+        ingest_launch_log(
+            tmp.path(),
+            &log("pool", Some("alpha"), "glm-5.3-flash", &output),
+            ANCHOR,
+            Some(1),
+        )
+        .unwrap()
+    };
+    for output in [
+        format!("{CAPTURED_ZAI_WEEKLY_LIMIT_EVENT}\n{s429}"),
+        format!("{s429}\n{CAPTURED_ZAI_WEEKLY_LIMIT_EVENT}"),
+    ] {
+        let f = classify_of(output.clone());
+        assert_eq!(f.classification, Classification::Exhausted, "{output}");
+        assert!(!f.terminal_rate_limit, "{output}");
+    }
+    for output in [format!("{prose401}\n{s429}"), format!("{s429}\n{prose401}")] {
+        let f = classify_of(output.clone());
+        assert_eq!(f.classification, Classification::CredentialFailure, "{output}");
+        assert!(!f.terminal_rate_limit, "{output}");
+    }
+}
+
+#[test]
+fn a_kimi_tool_message_cannot_supply_an_opencode_terminal_refusal() {
+    let tmp = workspace(&["alpha"]);
+    let kimi_launch = launch_line("pool", Some("alpha"), "kimi").replace("opencode", "kimi");
+    let quoted = r#"{"role":"tool","tool_call_id":"c1","content":"HTTP 429 Too Many Requests"}"#;
+    let input = format!("{ANCHOR}\n{kimi_launch}\n{quoted}");
+    let feedback = ingest_launch_log(tmp.path(), &input, ANCHOR, Some(1));
+    assert!(!feedback.is_some_and(|f| f.terminal_rate_limit));
 }
 
 /// #8424 item 3 through the automatic path: the mark is scoped to the model
@@ -885,4 +995,97 @@ fn a_provider_reported_reset_sets_the_horizon_and_the_agents_quote_never_does() 
     let mark = feedback.mark.expect("marked");
     assert_eq!(mark.resets_at, Some(reset));
     assert!(mark.reason.contains("provider-reported reset"), "{}", mark.reason);
+}
+
+/// #16597: a proxied launch's usage marker carries the instant its proxy saw
+/// the provider refuse a request, and the exit-time pass orders its own
+/// evidence by it. A release between that refusal and the run's exit is
+/// therefore not undone by the pass. A launch that names no such instant —
+/// not proxied, or proxied without a refusal — is marked as before, its
+/// evidence timed at the pass.
+#[test]
+fn the_exit_pass_orders_a_proxied_launchs_evidence_by_the_proxy_observation() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = workspace(&["alpha"]);
+    let site = super::super::fleet::Site::resolve(tmp.path(), PROVIDER).unwrap();
+    let class = Some("glm-5.3-flash");
+    let proxy = bad_marks::escalate_bad_for_class(
+        &pool_root(tmp.path()),
+        PROVIDER,
+        "alpha",
+        "rate-limited (classified at the egress proxy; default cooldown)",
+        Some(60),
+        class,
+        T0,
+    )
+    .unwrap();
+    assert!(matches!(proxy, bad_marks::MarkWrite::Written(_)));
+    // The harness retried, and the provider took it.
+    clock.set(T0 + 5);
+    super::super::fleet::recovered(&site, PROVIDER, "alpha", class, T0 + 5).unwrap();
+    assert!(active(tmp.path(), "alpha", class).is_none());
+
+    // The run later exits non-zero; its log still quotes the refusal, and
+    // its usage line says when the proxy saw it.
+    clock.set(T0 + 40);
+    let marker = format!(
+        "# LOOM_EGRESS_USAGE launch=x provider=zai-coding-plan account=alpha request_bytes=13 \
+         response_bytes=72 bad_marked=true bad_marked_at={T0} x-ratelimit-remaining=0"
+    );
+    let contents = log(
+        "pool",
+        Some("alpha"),
+        "glm-5.3-flash",
+        &format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{marker}"),
+    );
+    let feedback = ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1)).unwrap();
+    assert_eq!(feedback.classification, Classification::RateLimited);
+    assert!(feedback.mark.is_none(), "{feedback:?}");
+    assert!(feedback.detail.contains("NOT re-marked"), "{}", feedback.detail);
+    assert!(active(tmp.path(), "alpha", class).is_none(), "the release stands");
+
+    // The in-run watcher's instant is used the same way when there is no marker.
+    let feedback =
+        ingest_launch_log_since(tmp.path(), &contents, ANCHOR, Some(1), Some(T0)).unwrap();
+    assert!(feedback.mark.is_none(), "{feedback:?}");
+
+    // A launch whose proxy marked nothing: as before.
+    let unmarked = contents.replace(&format!("bad_marked_at={T0}"), "bad_marked_at=0");
+    let feedback = ingest_launch_log(tmp.path(), &unmarked, ANCHOR, Some(1)).unwrap();
+    let mark = feedback
+        .mark
+        .expect("evidence with no earlier instant is timed at the pass");
+    assert_eq!(mark.observed_at, Some(T0 + 40));
+}
+
+/// #16597: a launch's failure is attributed to the pool its record names,
+/// never to whichever pool holds that account name now.
+#[test]
+fn a_launch_record_names_the_pool_its_failure_is_attributed_to() {
+    let ws = workspace(&["alpha"]);
+    let mut value = serde_json::from_str::<serde_json::Value>(
+        launch_line("pool", Some("alpha"), "glm-5.3-flash")
+            .strip_prefix(LAUNCH_RECORD_PREFIX)
+            .unwrap(),
+    )
+    .unwrap();
+    value["credentialPool"] = "shared".into();
+    let text = format!("{LAUNCH_RECORD_PREFIX}{value}");
+    let record = parse_launch_record(&text).unwrap();
+    assert_eq!(record.pool_origin.as_deref(), Some("shared"));
+    // The shared pool is not enabled here: the failure is not re-pointed at
+    // the per-repo account of the same name.
+    assert!(record.site(ws.path()).is_err());
+
+    let local = LaunchRecord {
+        pool_origin: Some("workspace".into()),
+        ..record.clone()
+    };
+    assert_eq!(local.site(ws.path()).unwrap().root, pool_root(ws.path()));
+    let bogus = LaunchRecord {
+        pool_origin: Some("elsewhere".into()),
+        ..record
+    };
+    assert!(bogus.site(ws.path()).is_err());
 }

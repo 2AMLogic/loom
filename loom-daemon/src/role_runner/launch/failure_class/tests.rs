@@ -3,14 +3,21 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
+use crate::ram_peaks::{MemoryEvents, ScopeMemory};
 
 const ANCHOR: &str = "2026-10-06T03:00:00.123Z";
+const LATER: &str = "2026-10-06T03:05:00.123Z";
 const CLI_START: &str = "# LOOM_CLI_START runtime=codex";
+const GIB: u64 = 1024 * 1024 * 1024;
 
-/// One tick's region of a role log: its header line (carrying the anchor),
+/// One tick's region of a role log: its header line (carrying `anchor`),
 /// then `body`.
+fn tick_at(anchor: &str, body: &str) -> String {
+    format!("\n==== loom-daemon role_runner: {anchor} role=judge model=default ====\n{body}\n")
+}
+
 fn tick(body: &str) -> String {
-    format!("\n==== loom-daemon role_runner: {ANCHOR} role=judge model=default ====\n{body}\n")
+    tick_at(ANCHOR, body)
 }
 
 fn terminal(category: &str, code: i32) -> String {
@@ -120,6 +127,55 @@ fn an_earlier_ticks_markers_do_not_classify_this_one() {
     assert_eq!(failure.message(), "role child exited with code 2");
 }
 
+/// #15491: the terminal record is read from this tick's own section, which
+/// ends at the next tick's header. A tick with no record of its own never
+/// borrows the next tick's.
+#[cfg(unix)]
+#[test]
+fn a_tick_without_a_record_does_not_read_the_next_ticks() {
+    let log = format!(
+        "{}{}",
+        tick_at(ANCHOR, &format!("{CLI_START}\nboom")),
+        tick_at(LATER, &terminal("TOKEN_EXPIRED", 1))
+    );
+    let failure = exited(exit_with(2), &log, ANCHOR);
+    assert_eq!(failure.class(), "exit-2");
+    assert_eq!(failure.message(), "role child exited with code 2");
+}
+
+/// #15491: a tick whose own record differs from the next tick's keeps its
+/// own, rather than being left with none (two records fail closed) or read
+/// as the next tick's.
+#[cfg(unix)]
+#[test]
+fn a_tick_keeps_its_own_record_beside_a_different_later_one() {
+    let log = format!(
+        "{}{}",
+        tick_at(ANCHOR, &format!("{CLI_START}\n{}", terminal("FATAL", 3))),
+        tick_at(LATER, &terminal("TOKEN_EXPIRED", 1))
+    );
+    let failure = exited(exit_with(3), &log, ANCHOR);
+    assert_eq!(failure.class(), "runtime-fatal");
+    assert_eq!(
+        failure.message(),
+        "role child exited with code 3; runtime adapter reported FATAL"
+    );
+}
+
+/// #15491: the sentinel and crash-signature reads are bounded the same way,
+/// so the next tick's pre-flight sentinel never relabels this tick.
+#[cfg(unix)]
+#[test]
+fn the_next_ticks_sentinels_do_not_classify_this_one() {
+    let log = format!(
+        "{}{}",
+        tick_at(ANCHOR, &format!("{CLI_START}\nboom")),
+        tick_at(LATER, "# AUTH_PREFLIGHT_FAILED")
+    );
+    let failure = exited(exit_with(2), &log, ANCHOR);
+    assert_eq!(failure.class(), "exit-2");
+}
+
 /// Nothing the child wrote reaches the class or the message.
 #[cfg(unix)]
 #[test]
@@ -143,6 +199,96 @@ fn a_signal_death_names_the_signal_and_no_exit_code() {
     assert_eq!(failure.class(), "killed-by-signal");
     assert_eq!(failure.exit_code(), None);
     assert_eq!(failure.message(), "role child was killed by signal 9");
+}
+
+/// #16273: a SIGKILL-shaped death whose scope the kernel OOM-killed is
+/// `memory-ceiling`, with the scope's peak and limit beside it — never the
+/// bare `killed-by-signal` of the signal nor `exit-137` of the wrapper's
+/// code. So is a 137 behind a limit the scope touched with no kill counted.
+#[cfg(unix)]
+#[test]
+fn a_sigkill_at_the_scope_memory_ceiling_is_memory_ceiling() {
+    use std::os::unix::process::ExitStatusExt;
+    let oom_killed = ScopeMemory {
+        peak_bytes: 8 * GIB,
+        limit_bytes: Some(8 * GIB),
+        events: MemoryEvents {
+            max: 12,
+            oom_kill: 1,
+        },
+    };
+    let by_signal = exited_with_memory(
+        std::process::ExitStatus::from_raw(9),
+        &tick(CLI_START),
+        ANCHOR,
+        Some(&oom_killed),
+    );
+    assert_eq!(by_signal.class(), "memory-ceiling");
+    assert_eq!(by_signal.exit_code(), None);
+    assert_eq!(by_signal.scope(), Some((8 * GIB, Some(8 * GIB))));
+    assert!(
+        by_signal.message().ends_with(
+            "agent was killed at its scope's memory ceiling (MemoryMax=8589934592, peak=8589934592 bytes)"
+        ),
+        "{}",
+        by_signal.message()
+    );
+    let touched = ScopeMemory {
+        events: MemoryEvents {
+            max: 1,
+            oom_kill: 0,
+        },
+        ..oom_killed
+    };
+    let by_code = exited_with_memory(exit_with(137), &tick(CLI_START), ANCHOR, Some(&touched));
+    assert_eq!(by_code.class(), "memory-ceiling");
+    assert_eq!(by_code.exit_code(), Some(137));
+    // Without the scope's facts the same deaths keep their bare classes.
+    assert_eq!(exited(exit_with(137), &tick(CLI_START), ANCHOR).class(), "exit-137");
+    assert_eq!(
+        exited_with_memory(exit_with(137), &tick(CLI_START), ANCHOR, None).class(),
+        "exit-137"
+    );
+    // The class is deterministic: the launch-failure hold counts it (#11453).
+    assert!(is_deterministic("memory-ceiling"));
+    assert!(!is_deterministic("killed-by-signal"));
+}
+
+/// #16273 edge: `oom_kill = 0` with no limit touched is a plain SIGKILL, and
+/// stays `killed-by-signal`; an OOM kill of something that did not end the
+/// child (any other exit) classifies nothing.
+#[cfg(unix)]
+#[test]
+fn a_plain_sigkill_and_a_survived_oom_kill_keep_their_classes() {
+    use std::os::unix::process::ExitStatusExt;
+    let plain = ScopeMemory {
+        peak_bytes: 3 * GIB,
+        limit_bytes: Some(8 * GIB),
+        events: MemoryEvents::default(),
+    };
+    let failure = exited_with_memory(
+        std::process::ExitStatus::from_raw(9),
+        &tick(CLI_START),
+        ANCHOR,
+        Some(&plain),
+    );
+    assert_eq!(failure.class(), "killed-by-signal");
+    assert_eq!(failure.scope(), None);
+    let survived = ScopeMemory {
+        events: MemoryEvents {
+            max: 0,
+            oom_kill: 1,
+        },
+        ..plain
+    };
+    assert_eq!(
+        exited_with_memory(exit_with(1), &tick(CLI_START), ANCHOR, Some(&survived)).class(),
+        "exit-1"
+    );
+    assert!(sigkill_shaped(std::process::ExitStatus::from_raw(9)));
+    assert!(sigkill_shaped(exit_with(137)));
+    assert!(!sigkill_shaped(exit_with(143)), "SIGTERM is not the OOM killer's shape");
+    assert!(!sigkill_shaped(std::process::ExitStatus::from_raw(15)));
 }
 
 #[test]
@@ -185,6 +331,7 @@ fn adapter_wire_names_round_trip() {
         C::SandboxUnavailable,
         C::SessionDown,
         C::SessionMountStale,
+        C::HooksUntrusted,
     ] {
         let parsed: TerminalClassification = adapter_wire_name(category).parse().unwrap();
         assert_eq!(parsed, category);
@@ -205,6 +352,10 @@ fn a_session_refusal_outranks_the_no_cli_start_inference() {
     assert_eq!(
         classify_exit(region, Some(TerminalClassification::SessionMountStale), 78),
         "session-mount-stale"
+    );
+    assert_eq!(
+        classify_exit(region, Some(TerminalClassification::HooksUntrusted), 78),
+        "hooks-untrusted"
     );
     // Without the refusal the same region is still a pre-flight death.
     assert_eq!(classify_exit(region, None, 78), "preflight-no-cli-start");
@@ -227,6 +378,27 @@ fn an_announced_mount_stale_refusal_classifies_from_the_log() {
     assert_eq!(
         attrs[crate::telemetry::trace::STATUS_MESSAGE],
         "role child exited with code 78; runtime adapter reported SESSION_MOUNT_STALE"
+    );
+}
+
+/// #15397: the in-container hook-trust refusal is announced by
+/// `private-workspace execute` (worker side), the adapter packages only a
+/// generic `RECOVERABLE` 78, and the record parser applies the announcement —
+/// so the span names `hooks-untrusted` instead of a transient failure.
+#[cfg(unix)]
+#[test]
+fn an_announced_hooks_untrusted_refusal_classifies_from_the_log() {
+    let log = tick(&format!(
+        "# LOOM_ACCOUNT name=alice\n# LOOM_SESSION_REFUSAL v=1 category=HOOKS_UNTRUSTED\n{}",
+        terminal("RECOVERABLE", 78)
+    ));
+    let failure = exited(exit_with(78), &log, ANCHOR);
+    let attrs = failure.attributes();
+    assert_eq!(attrs["loom.failure_class"], "hooks-untrusted");
+    assert_eq!(attrs["loom.exit_code"], "78");
+    assert_eq!(
+        attrs[crate::telemetry::trace::STATUS_MESSAGE],
+        "role child exited with code 78; runtime adapter reported HOOKS_UNTRUSTED"
     );
 }
 

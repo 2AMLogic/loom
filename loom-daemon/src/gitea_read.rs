@@ -24,8 +24,7 @@ use serde_json::Value;
 
 use crate::forge_cmd::ForgeType;
 
-/// How long a root's forge stands before it is detected again, the window
-/// [`crate::forge_host::CACHE_TTL`] gives its host.
+/// How long a root's forge stands before it is detected again.
 const CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// Rows the planner's listing reads ask a page for: GitHub's `per_page`.
@@ -63,16 +62,30 @@ type Fetch<'a> = dyn FnMut(&str) -> Result<(u16, Value), String> + 'a;
 /// that is not JSON — and never carries the credential. A refused request is
 /// `Ok` with its status, which every caller fails closed on.
 pub(crate) fn read(root: &Path, path: &str) -> Result<(u16, Value), String> {
-    let connection = crate::write_scope::probe::gitea_connection(root).map_err(|why| {
+    let connection = connection(root)?;
+    let (status, body) = crate::write_scope::probe::gitea_get(&connection, path)?;
+    Ok((status, parse_body(status, &body)?))
+}
+
+/// One native listing request with its optional advertised size.
+pub(crate) fn read_counted(root: &Path, path: &str) -> Result<(u16, Value, Option<usize>), String> {
+    let connection = connection(root)?;
+    let (status, body, total) = crate::write_scope::probe::gitea_get_counted(&connection, path)?;
+    Ok((status, parse_body(status, &body)?, total))
+}
+
+fn connection(root: &Path) -> Result<crate::forge_cmd::GiteaConfig, String> {
+    crate::write_scope::probe::gitea_connection(root).map_err(|why| {
         format!(
             "{why}. A Gitea checkout reads with GITEA_URL and GITEA_TOKEN inherited \
              from the session"
         )
-    })?;
-    let (status, body) = crate::write_scope::probe::gitea_get(&connection, path)?;
-    let value = serde_json::from_str(body.trim())
-        .map_err(|e| format!("a {status} answer that is not JSON: {e}"))?;
-    Ok((status, value))
+    })
+}
+
+fn parse_body(status: u16, body: &str) -> Result<Value, String> {
+    serde_json::from_str(body.trim())
+        .map_err(|e| format!("a {status} answer that is not JSON: {e}"))
 }
 
 /// One GitHub-shaped page of a Gitea listing, for the planner's page walks,

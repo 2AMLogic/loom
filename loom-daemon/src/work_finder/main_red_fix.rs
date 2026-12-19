@@ -326,8 +326,8 @@ fn classify_alert_run(code: Option<i32>, stderr: &str, issue: u32) -> AlertOutco
     }
 }
 
-/// File the alert as a `loom:operator` issue via `create-issue.sh`, the same
-/// path the CI billing alert uses. The script's duplicate backstop dedups
+/// File the alert as a `loom:operator` issue via `create-issue.sh`. The
+/// script's duplicate backstop dedups
 /// across daemon restarts and hosts, but a similar alert for a *different* fix
 /// can trip it, so a block is accepted only when it names this fix's own alert
 /// (exact title); otherwise the alert is filed with `--force`. Returns whether
@@ -360,9 +360,9 @@ fn file_alert(root: &Path, issue: u32, waited: Duration) -> bool {
         if force {
             cmd.arg("--force");
         }
-        crate::sweep_registry::output_with_timeout(cmd, Duration::from_secs(60))
+        crate::proc_exec::run_bounded(cmd, Duration::from_secs(60))
             .ok()
-            .flatten()
+            .and_then(crate::proc_exec::Completion::output)
             .map_or(AlertOutcome::Failed, |o| {
                 classify_alert_run(o.status.code(), &String::from_utf8_lossy(&o.stderr), issue)
             })
@@ -506,7 +506,7 @@ pub(super) fn default_branch_for(root: &Path) -> String {
 /// outsider must not be able to make `main` read red.
 fn probe_ci_runs(root: &Path) -> Option<String> {
     let branch = default_branch_for(root);
-    let probe = crate::gh_invocation::GhInvocation::new(
+    let mut inv = crate::gh_invocation::GhInvocation::new(
         crate::gh_invocation::Operation::new("run.list"),
         crate::gh_invocation::AccessIntent::Read,
         crate::gh_invocation::GhTarget::None,
@@ -517,8 +517,13 @@ fn probe_ci_runs(root: &Path) -> Option<String> {
         "run", "list", "--branch", &branch, "--event", "push", "--limit", "30",
     ])
     .args(["--json", CI_RUN_FIELDS])
-    .current_dir(root)
-    .run();
+    .current_dir(root);
+    // `gh run list` is not derived by `cwd_route`; name the checkout's repo so
+    // the reader pool / gateway serves the probe instead of shedding it.
+    if let Some(slug) = crate::gh_state_probe::reader_repo_for_root(root) {
+        inv = inv.reader_repo(&slug);
+    }
+    let probe = inv.run();
     let unavailable = |why: &str| {
         log::debug!("work_finder: red-main CI fallback unavailable for {} ({why})", root.display());
         None

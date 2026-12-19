@@ -32,12 +32,14 @@ fn input<'a>(
         comments,
         labels,
         overrule,
+        resuming_approval: false,
         now: now(),
         window_secs: DEFAULT_WINDOW_SECS,
         review_started: Some(now()),
         issues: Some(&[]),
         own_sweep: None,
         acknowledged: &[],
+        own_runtime: None,
     }
 }
 
@@ -171,10 +173,11 @@ fn label_transition_is_exclusive() {
 }
 
 #[test]
-fn repair_command_names_every_label() {
-    let cmd = repair_command(10605, "o/r", VerdictKind::Approved);
-    assert!(cmd.starts_with("gh pr edit 10605 --repo o/r --add-label \"loom:pr\""));
-    assert!(cmd.contains("--remove-label \"loom:changes-requested\""));
+fn label_repair_rechecks_the_reviewed_head() {
+    assert_eq!(
+        repair_command(10605, "o/r", VerdictKind::Approved, HEAD),
+        format!("loom-daemon forge verdict-labels 10605 --repo o/r --verdict approved --expected-head-sha {HEAD} --repair")
+    );
 }
 
 #[test]
@@ -209,10 +212,10 @@ fn two_callers_that_both_passed_the_gate_converge_on_changes_requested() {
         comment(HEAD, "approved", "2026-10-06T13:46:00Z"),
         comment(HEAD, "changes-requested", "2026-10-06T13:46:01Z"),
     ];
-    let approver = reconcile(VerdictKind::Approved, HEAD, 0, 0, "", Some(&both));
+    let approver = reconcile(VerdictKind::Approved, HEAD, 0, 0, "", Some(&both), || None);
     assert!(matches!(approver, Reconciled::Superseded(_)), "{approver:?}");
     assert_eq!(approver.render().1, EXIT_SUPERSEDED);
-    let rejecter = reconcile(VerdictKind::ChangesRequested, HEAD, 0, 0, "", Some(&both));
+    let rejecter = reconcile(VerdictKind::ChangesRequested, HEAD, 0, 0, "", Some(&both), || None);
     assert!(matches!(rejecter, Reconciled::Prevails(_)), "{rejecter:?}");
     assert_eq!(rejecter.render().1, 0);
 }
@@ -223,11 +226,11 @@ fn two_callers_that_both_passed_the_gate_converge_on_changes_requested() {
 fn the_earlier_writer_may_miss_its_rival_and_the_later_one_still_arbitrates() {
     let only_approval = vec![comment(HEAD, "approved", "2026-10-06T13:46:00Z")];
     assert_eq!(
-        reconcile(VerdictKind::Approved, HEAD, 0, 0, "", Some(&only_approval)),
+        reconcile(VerdictKind::Approved, HEAD, 0, 0, "", Some(&only_approval), || None),
         Reconciled::Stable
     );
     assert!(matches!(
-        reconcile(VerdictKind::ChangesRequested, HEAD, 0, 0, "", Some(&only_approval)),
+        reconcile(VerdictKind::ChangesRequested, HEAD, 0, 0, "", Some(&only_approval), || None),
         Reconciled::Prevails(_)
     ));
 }
@@ -239,18 +242,21 @@ fn an_opposite_marker_the_gate_already_saw_is_not_a_race() {
         comment(HEAD, "changes-requested", "2026-10-06T13:00:00Z"),
         comment(HEAD, "approved", "2026-10-06T13:46:00Z"),
     ];
-    assert_eq!(reconcile(VerdictKind::Approved, HEAD, 1, 0, "", Some(&cs)), Reconciled::Stable);
+    assert_eq!(
+        reconcile(VerdictKind::Approved, HEAD, 1, 0, "", Some(&cs), || None),
+        Reconciled::Stable
+    );
     // Another head's verdicts are irrelevant.
     let other = vec![comment(OTHER, "changes-requested", "2026-10-06T13:46:00Z")];
     assert_eq!(
-        reconcile(VerdictKind::Approved, HEAD, 0, 0, "", Some(&other)),
+        reconcile(VerdictKind::Approved, HEAD, 0, 0, "", Some(&other), || None),
         Reconciled::Stable
     );
 }
 
 #[test]
 fn an_unread_reconcile_is_never_stable() {
-    let r = reconcile(VerdictKind::Approved, HEAD, 0, 0, "", None);
+    let r = reconcile(VerdictKind::Approved, HEAD, 0, 0, "", None, || None);
     assert_eq!(r, Reconciled::Unread);
     assert_ne!(r.render().1, 0);
 }
@@ -272,12 +278,15 @@ fn identical_verdicts_that_both_passed_the_gate_arbitrate_by_lowest_id() {
             with_id(comment(HEAD, verdict, "2026-10-06T13:46:00Z"), 100, "host-a"),
             with_id(comment(HEAD, verdict, "2026-10-06T13:46:01Z"), 101, "host-b"),
         ];
-        assert_eq!(reconcile(kind, HEAD, 0, 0, "host-a", Some(&both)), Reconciled::Stable);
-        let loser = reconcile(kind, HEAD, 0, 0, "host-b", Some(&both));
+        assert_eq!(reconcile(kind, HEAD, 0, 0, "host-a", Some(&both), || None), Reconciled::Stable);
+        let loser = reconcile(kind, HEAD, 0, 0, "host-b", Some(&both), || None);
         assert_eq!(loser, Reconciled::Duplicate(101));
         assert_eq!(loser.render().1, EXIT_DUPLICATE);
         // The earlier host re-reading late (after the loser withdrew) is still stable.
-        assert_eq!(reconcile(kind, HEAD, 0, 0, "host-a", Some(&both[..1])), Reconciled::Stable);
+        assert_eq!(
+            reconcile(kind, HEAD, 0, 0, "host-a", Some(&both[..1]), || None),
+            Reconciled::Stable
+        );
     }
 }
 
@@ -289,23 +298,258 @@ fn an_identical_marker_the_gate_already_saw_is_not_a_duplicate() {
         with_id(comment(HEAD, "approved", "2026-10-06T13:46:00Z"), 100, "mine"),
     ];
     assert_eq!(
-        reconcile(VerdictKind::Approved, HEAD, 0, 90, "mine", Some(&cs)),
+        reconcile(VerdictKind::Approved, HEAD, 0, 90, "mine", Some(&cs), || None),
         Reconciled::Stable
     );
 }
 
 #[test]
-fn a_posted_verdict_missing_from_the_reread_is_unread_and_a_deduped_caller_is_stable() {
+fn a_deduped_caller_is_stable_without_a_comment_of_its_own() {
     let cs = vec![with_id(
         comment(HEAD, "approved", "2026-10-06T13:46:00Z"),
         100,
         "other",
     )];
     assert_eq!(
-        reconcile(VerdictKind::Approved, HEAD, 0, 0, "mine", Some(&cs)),
-        Reconciled::Unread
+        reconcile(VerdictKind::Approved, HEAD, 0, 0, "", Some(&cs), || None),
+        Reconciled::Stable
     );
-    assert_eq!(reconcile(VerdictKind::Approved, HEAD, 0, 0, "", Some(&cs)), Reconciled::Stable);
+}
+
+// --- #15992: a successful re-read that does not list the caller's comment ---
+
+/// The #14046 shape: the comment was posted, the listing read succeeded and
+/// does not contain it. That is neither a failed read nor a stable one.
+#[test]
+fn a_posted_verdict_missing_from_a_successful_reread_is_own_not_visible() {
+    let cs = vec![with_id(
+        comment(HEAD, "approved", "2026-10-06T13:46:00Z"),
+        100,
+        "other",
+    )];
+    let r = reconcile(VerdictKind::Approved, HEAD, 0, 0, "mine", Some(&cs), || None);
+    assert_eq!(r, Reconciled::OwnNotVisible("mine".to_string()));
+    assert_ne!(r, Reconciled::Unread, "the read did not fail");
+    assert_ne!(r, Reconciled::Stable, "arbitration is impossible until it is listed");
+    let (line, code) = r.render();
+    assert_eq!(code, 1, "a caller that knows only `UNREAD` still fails closed");
+    assert!(
+        line.starts_with("LOOM-VERDICT-RECONCILE UNREAD OWN-NOT-VISIBLE nonce=mine "),
+        "{line}"
+    );
+    assert!(line.contains("posted"), "{line}");
+    assert!(line.contains("not a failed read"), "{line}");
+    assert!(!line.contains("could not be re-read"), "{line}");
+    assert!(
+        line.len() < 300,
+        "post-verdict.sh keeps only the first 300 chars: {}",
+        line.len()
+    );
+    // A failed read keeps its own, different answer.
+    let unread = Reconciled::Unread.render();
+    assert_eq!(
+        unread,
+        (
+            "LOOM-VERDICT-RECONCILE UNREAD the PR's comments could not be re-read".to_string(),
+            1
+        )
+    );
+}
+
+#[test]
+fn the_visibility_wait_is_bounded_by_its_named_constants() {
+    const { assert!(OWN_VISIBILITY_ATTEMPTS >= 2, "no re-read would ever happen") };
+    assert_eq!(
+        OWN_VISIBILITY_MAX_ADDED_WAIT,
+        OWN_VISIBILITY_BACKOFF * (OWN_VISIBILITY_ATTEMPTS - 1),
+        "the cap is the whole budget, so it can never be exceeded"
+    );
+}
+
+/// `reconcile_until_visible` over a scripted reader: the outcome, the read
+/// count it reports, and every pause it took. A reader that runs out of script
+/// fails (`None`), so an exhausted script shows up as `Unread`.
+fn visible_after(
+    answers: Vec<Option<Vec<Value>>>,
+    nonce: &str,
+) -> (Reconciled, u32, Vec<Duration>) {
+    visible_after_as(VerdictKind::Approved, answers, nonce)
+}
+
+/// [`visible_after`] for a caller that posted `verdict`.
+fn visible_after_as(
+    verdict: VerdictKind,
+    answers: Vec<Option<Vec<Value>>>,
+    nonce: &str,
+) -> (Reconciled, u32, Vec<Duration>) {
+    let mut answers = answers.into_iter();
+    let mut calls = 0;
+    let mut sleeps = Vec::new();
+    let (outcome, reads) = reconcile_until_visible(
+        || {
+            calls += 1;
+            let comments = answers.next().unwrap_or(None);
+            reconcile(verdict, HEAD, 0, 0, nonce, comments.as_deref(), || None)
+        },
+        |d| sleeps.push(d),
+    );
+    assert_eq!(
+        usize::try_from(reads).unwrap(),
+        calls,
+        "the reported read count is the number of reads made"
+    );
+    (outcome, reads, sleeps)
+}
+
+fn own(id: u64, nonce: &str, verdict: &str) -> Value {
+    with_id(comment(HEAD, verdict, "2026-10-06T13:46:00Z"), id, nonce)
+}
+
+#[test]
+fn a_nonce_visible_on_the_first_read_costs_no_wait() {
+    let listed = Some(vec![own(100, "mine", "approved")]);
+    let (r, reads, sleeps) = visible_after(vec![listed], "mine");
+    assert_eq!(r, Reconciled::Stable);
+    assert_eq!(reads, 1);
+    assert!(sleeps.is_empty(), "a successful read is never retried: {sleeps:?}");
+}
+
+#[test]
+fn a_deduped_caller_is_never_made_to_wait_for_a_comment_it_never_posted() {
+    let (r, reads, sleeps) = visible_after(vec![Some(vec![])], "");
+    assert_eq!(r, Reconciled::Stable);
+    assert_eq!(reads, 1);
+    assert!(sleeps.is_empty(), "{sleeps:?}");
+}
+
+#[test]
+fn a_nonce_visible_on_a_later_reread_returns_as_soon_as_it_is_listed() {
+    let stale = Some(vec![]);
+    let listed = Some(vec![own(100, "mine", "approved")]);
+    let (r, reads, sleeps) = visible_after(vec![stale.clone(), stale, listed], "mine");
+    assert_eq!(r, Reconciled::Stable);
+    assert_eq!(reads, 3);
+    assert_eq!(sleeps, vec![OWN_VISIBILITY_BACKOFF; 2], "one pause per re-read");
+}
+
+#[test]
+fn a_rival_that_lands_meanwhile_is_arbitrated_on_the_reread_not_waited_out() {
+    // Re-read 1: nothing listed yet. Re-read 2: a concurrent changes-requested
+    // and our own comment are both there: changes-requested still wins.
+    let both = Some(vec![
+        own(100, "rival", "changes-requested"),
+        own(101, "mine", "approved"),
+    ]);
+    let (r, reads, sleeps) = visible_after(vec![Some(vec![]), both], "mine");
+    assert!(matches!(r, Reconciled::Superseded(_)), "{r:?}");
+    assert_eq!(reads, 2);
+    assert_eq!(sleeps, vec![OWN_VISIBILITY_BACKOFF]);
+}
+
+#[test]
+fn a_nonce_never_listed_is_reported_after_exactly_the_budget() {
+    let stale = Some(vec![]);
+    let (r, reads, sleeps) =
+        visible_after(vec![stale; usize::try_from(OWN_VISIBILITY_ATTEMPTS).unwrap() + 3], "mine");
+    assert_eq!(r, Reconciled::OwnNotVisible("mine".to_string()));
+    assert_eq!(reads, OWN_VISIBILITY_ATTEMPTS);
+    assert_eq!(sleeps.len(), usize::try_from(OWN_VISIBILITY_ATTEMPTS - 1).unwrap());
+    assert_eq!(sleeps.iter().sum::<Duration>(), OWN_VISIBILITY_MAX_ADDED_WAIT);
+    assert_eq!(r.render().1, 1, "never live");
+}
+
+#[test]
+fn a_failed_read_is_not_re_read_by_the_visibility_wait() {
+    let (r, reads, sleeps) = visible_after(vec![None], "mine");
+    assert_eq!(r, Reconciled::Unread, "a failed read keeps the reader's own #14002 retry");
+    assert_eq!(reads, 1);
+    assert!(sleeps.is_empty(), "{sleeps:?}");
+}
+
+#[test]
+fn a_read_that_fails_after_a_stale_one_is_unread_not_re_read() {
+    let (r, reads, sleeps) = visible_after(vec![Some(vec![]), None], "mine");
+    assert_eq!(r, Reconciled::Unread);
+    assert_eq!(reads, 2);
+    assert_eq!(sleeps, vec![OWN_VISIBILITY_BACKOFF]);
+}
+
+// --- #16004: a lag that cleared inside the wait is reported, not silent ------
+
+#[test]
+fn a_comment_listed_on_the_first_read_keeps_todays_answer_byte_for_byte() {
+    let listed = Some(vec![own(100, "mine", "approved")]);
+    let (r, reads, _) = visible_after(vec![listed], "mine");
+    assert_eq!(r.render_after_reads(reads), r.render(), "a first-read listing adds nothing");
+    assert_eq!(r.render_after_reads(reads), ("LOOM-VERDICT-RECONCILE STABLE".to_string(), 0));
+}
+
+#[test]
+fn a_comment_listed_only_on_a_later_read_answers_with_its_read_number() {
+    let stale = Some(vec![]);
+    let listed = Some(vec![own(100, "mine", "approved")]);
+    let (r, reads, _) = visible_after(vec![stale.clone(), stale, listed], "mine");
+    assert_eq!(reads, 3);
+    assert_eq!(
+        r.render_after_reads(reads),
+        ("LOOM-VERDICT-RECONCILE STABLE listed-after=3".to_string(), 0),
+        "the lag is the suffix; the exit code is unchanged"
+    );
+    assert!(
+        r.render_after_reads(reads)
+            .0
+            .starts_with("LOOM-VERDICT-RECONCILE STABLE"),
+        "post-verdict.sh's `STABLE`* arm still matches"
+    );
+}
+
+#[test]
+fn a_prevails_answer_carries_the_read_number_after_its_message() {
+    // Re-read 1: nothing listed yet. Re-read 2: a concurrent approval and our
+    // own changes-requested are both there: changes-requested prevails.
+    let both = Some(vec![
+        own(100, "rival", "approved"),
+        own(101, "mine", "changes-requested"),
+    ]);
+    let (r, reads, _) =
+        visible_after_as(VerdictKind::ChangesRequested, vec![Some(vec![]), both], "mine");
+    assert!(matches!(r, Reconciled::Prevails(_)), "{r:?}");
+    assert_eq!(reads, 2);
+    let (plain, code) = r.render();
+    assert_eq!(
+        r.render_after_reads(reads),
+        (format!("{plain} listed-after=2"), code),
+        "the suffix follows the message; the exit code is unchanged"
+    );
+    assert_eq!(code, 0);
+    assert!(
+        plain.starts_with("LOOM-VERDICT-RECONCILE PREVAILS "),
+        "post-verdict.sh's `PREVAILS`* arm still matches: {plain}"
+    );
+}
+
+#[test]
+fn only_the_quiet_answers_carry_the_read_number() {
+    let loud = [
+        Reconciled::Superseded("m".to_string()),
+        Reconciled::Duplicate(7),
+        Reconciled::Unread,
+        Reconciled::OwnNotVisible("mine".to_string()),
+    ];
+    for r in &loud {
+        let rendered = r.render_after_reads(OWN_VISIBILITY_ATTEMPTS);
+        assert_eq!(rendered, r.render(), "{r:?} stays byte-identical however late the read");
+        assert!(!rendered.0.contains("listed-after="), "{r:?}");
+    }
+    // A rival arbitrated on a re-read (#15992) is loud already: no suffix either.
+    let both = Some(vec![
+        own(100, "rival", "changes-requested"),
+        own(101, "mine", "approved"),
+    ]);
+    let (r, reads, _) = visible_after(vec![Some(vec![]), both], "mine");
+    assert!(matches!(r, Reconciled::Superseded(_)), "{r:?}");
+    assert_eq!(reads, 2);
+    assert_eq!(r.render_after_reads(reads), r.render());
 }
 
 // --- #12614: approvals against a stale read of the spec ---------------------
@@ -326,6 +570,7 @@ fn human(id: u64, at: &str) -> Value {
 
 fn issue(number: u64, reviewed: &str, now_body: &str, comments: Vec<Value>) -> IssueSnapshot {
     IssueSnapshot {
+        repo: None,
         number,
         expected_body_sha: Some(body_sha(reviewed)),
         body: Some(now_body.to_string()),
@@ -568,6 +813,7 @@ fn human_issue_comment_after_start_refuses() {
 #[test]
 fn unread_linked_issue_fails_closed_on_approval() {
     let unread = [IssueSnapshot {
+        repo: None,
         number: 3,
         expected_body_sha: None,
         body: None,
@@ -651,6 +897,7 @@ fn replays_the_12512_timeline() {
     assert_eq!(started, Some(dispatch));
     let pr_comments = [human(77, "2026-10-16T21:04:32Z")];
     let iss = [IssueSnapshot {
+        repo: None,
         number: 12509,
         expected_body_sha: None,
         body: Some("new".into()),
@@ -694,12 +941,462 @@ fn unread_edit_history_fails_closed() {
 
 #[test]
 fn closing_issues_parses_keywords() {
-    assert_eq!(closing_issues("Closes #12\nfixes: #3, Resolved #12"), vec![3, 12]);
+    assert_eq!(
+        closing_issues("Closes #12\nfixes: #3, Resolved #12"),
+        vec![
+            IssueRef {
+                repo: None,
+                number: 3
+            },
+            IssueRef {
+                repo: None,
+                number: 12
+            }
+        ]
+    );
     assert!(closing_issues("see #5").is_empty());
 }
 
 #[test]
 fn part_of_and_contributes_to_are_linked_like_closes() {
-    assert_eq!(closing_issues("Part of #5"), vec![5]);
-    assert_eq!(closing_issues("part   of #99, Contributes to #7\nCloses #5"), vec![5, 7, 99]);
+    let r = |number: u64| IssueRef { repo: None, number };
+    assert_eq!(closing_issues("Part of #5"), vec![r(5)]);
+    assert_eq!(
+        closing_issues("part   of #99, Contributes to #7\nCloses #5"),
+        vec![r(5), r(7), r(99)]
+    );
+}
+
+/// #16539: a link may name another repository's issue, `OWNER/REPO#N`.
+#[test]
+fn qualified_links_name_another_repository() {
+    let local = |number: u64| IssueRef { repo: None, number };
+    let foreign = |repo: &str, number: u64| IssueRef {
+        repo: Some(repo.to_string()),
+        number,
+    };
+    // Only the explicit "Part of" link identifies the tracked issue.
+    let body = "Tracked as 2AMLogic/loom#16495 (child of 2AMLogic/loom#16466; ...)\n\nPart of 2AMLogic/loom#16495";
+    assert_eq!(closing_issues(body), vec![foreign("2AMLogic/loom", 16495)]);
+    // Every closing / contribution phrase takes the qualified form.
+    assert_eq!(closing_issues("Closes org/repo#12"), vec![foreign("org/repo", 12)]);
+    assert_eq!(
+        closing_issues("fixes: org/repo.name_1-x#3"),
+        vec![foreign("org/repo.name_1-x", 3)]
+    );
+    assert_eq!(closing_issues("Resolves ORG/REPO#7"), vec![foreign("ORG/REPO", 7)]);
+    assert_eq!(closing_issues("Contributes to org/repo#9"), vec![foreign("org/repo", 9)]);
+    // Bare and qualified links are different targets even at one number, in
+    // the PR's repository and out of it; the PR's own sorts first.
+    assert_eq!(
+        closing_issues("Part of #42 and Part of org/other#42"),
+        vec![local(42), foreign("org/other", 42)]
+    );
+    // Duplicates collapse by repository, case-insensitive as GitHub is, and
+    // number; the first spelling is the one kept.
+    assert_eq!(
+        closing_issues("Part of Org/Repo#5, part of org/repo#5\nCloses #5, Part of #5"),
+        vec![local(5), foreign("Org/Repo", 5)]
+    );
+    assert_eq!(
+        closing_issues("Part of org/a#3, Part of org/b#3, Part of org/a#1"),
+        vec![
+            foreign("org/a", 1),
+            foreign("org/a", 3),
+            foreign("org/b", 3)
+        ]
+    );
+    // A mention without a recognized keyword is not a link. The keyword
+    // reaches only its own target.
+    assert!(closing_issues("Tracked as org/repo#12").is_empty());
+    assert!(closing_issues("See https://github.com/org/repo/issues/12").is_empty());
+    assert_eq!(closing_issues("Closes org/repo#12, org/repo#13"), vec![foreign("org/repo", 12)]);
+    // Nothing after the keyword's whitespace but a repository-less number: the
+    // bare form keeps its meaning, a stray slash does not become a repository.
+    assert_eq!(closing_issues("Closes #12"), vec![local(12)]);
+    assert!(closing_issues("Closes /repo#12").is_empty());
+    assert!(closing_issues("Closes org/#12").is_empty());
+}
+
+#[test]
+fn full_issue_urls_keep_linkage_kind_and_require_a_github_context() {
+    let body =
+        "Part of Acme/Widgets#42\n**Closes:** https://github.com/acme/widgets/issues/42.\n\n\
+                Part of https://github.com/acme/widgets/issues/43";
+    let issue = |number| IssueRef {
+        repo: Some("Acme/Widgets".to_string()),
+        number,
+    };
+    assert_eq!(
+        declared_links(body, true),
+        vec![
+            (issue(42), LinkageKind::Closes),
+            (issue(43), LinkageKind::PartOf)
+        ]
+    );
+    assert_eq!(declared_links(body, false), vec![(issue(42), LinkageKind::PartOf)]);
+    for body in [
+        "Closes https://forge.example/acme/widgets/issues/42",
+        "Closes https://github.com/acme/widgets/pull/42",
+        "Closes https://github.com/acme/widgets/issues/42/edit",
+        "Closes https://github.com/acme/widgets/issues/42.json",
+    ] {
+        assert!(closing_issues(body).is_empty(), "{body:?}");
+    }
+}
+
+#[test]
+fn issue_links_in_markdown_code_are_examples() {
+    let body = r#"`Part of owner/upstream#1` beside a real Part of owner/upstream#42.
+
+```text
+Closes owner/upstream#2
+```
+
+~~~~
+```
+Fixes owner/upstream#3
+~~~~
+
+A multiline ``span with a literal ` and
+Closes owner/upstream#4``.
+
+> Closes #5
+"#;
+    assert_eq!(
+        closing_issues(body),
+        vec![
+            IssueRef {
+                repo: None,
+                number: 5
+            },
+            IssueRef {
+                repo: Some("owner/upstream".to_string()),
+                number: 42,
+            },
+        ]
+    );
+}
+
+#[test]
+fn invalid_repository_names_do_not_identify_linked_issues() {
+    for slug in ["-owner/repo", ".owner/repo", "owner/-repo", "owner/.."] {
+        assert!(closing_issues(&format!("Part of {slug}#42")).is_empty(), "{slug}");
+        assert!(parse_issue_body_sha(&format!("{slug}#42=h")).is_err(), "{slug}");
+    }
+}
+
+#[test]
+fn issue_body_sha_keys_are_bare_or_qualified() {
+    let local = |number: u64| IssueRef { repo: None, number };
+    let foreign = |repo: &str, number: u64| IssueRef {
+        repo: Some(repo.to_string()),
+        number,
+    };
+    let ok = |arg: &str| parse_issue_body_sha(arg).map(|(r, h)| (r, h.to_string()));
+    assert_eq!(ok("16495=abc"), Ok((local(16495), "abc".to_string())));
+    assert_eq!(ok("#16495=abc"), Ok((local(16495), "abc".to_string())));
+    assert_eq!(ok(" 7 = ABC "), Ok((local(7), "ABC".to_string())));
+    assert_eq!(
+        ok("2AMLogic/loom#16495=70394961b4b5e32a"),
+        Ok((foreign("2AMLogic/loom", 16495), "70394961b4b5e32a".to_string()))
+    );
+    assert_eq!(
+        ok("org/repo.name_1-x#3=h"),
+        Ok((foreign("org/repo.name_1-x", 3), "h".to_string()))
+    );
+    // A qualified key is exactly one repository slug and an issue number. The
+    // hash itself is not validated here: one that matches nothing refuses.
+    for bad in [
+        "2AMLogic/loom#16495",
+        "a/b/c#5=h",
+        "a#5=h",
+        "/b#5=h",
+        "a/#5=h",
+        "a/b#x=h",
+        "a/b#h",
+        "a b/c#5=h",
+        "=h",
+        "",
+        "a/b#-5=h",
+        "a b#5=h",
+        "a/b/#5=h",
+    ] {
+        let err = parse_issue_body_sha(bad).expect_err(bad);
+        assert!(
+            err.contains("must be N=HASH or OWNER/REPO#N=HASH")
+                && err.contains(&format!("{bad:?}")),
+            "{bad:?}: {err}"
+        );
+    }
+    // A qualified reference to the PR's own repository is the bare form.
+    let r = parse_issue_body_sha("Owner/Repo#5=h").unwrap().0;
+    assert_eq!(r.in_pr_repo("owner/repo"), local(5));
+    assert_eq!(
+        parse_issue_body_sha("org/other#5=h")
+            .unwrap()
+            .0
+            .in_pr_repo("owner/repo"),
+        foreign("org/other", 5)
+    );
+}
+
+/// #16539: one snapshot per (repository, number), whichever way it was named.
+#[test]
+fn linked_targets_merge_links_and_hash_keys_by_repository_and_number() {
+    let local = |number: u64| IssueRef { repo: None, number };
+    let foreign = |repo: &str, number: u64| IssueRef {
+        repo: Some(repo.to_string()),
+        number,
+    };
+    let sha = |arg: &str| parse_issue_body_sha(arg).unwrap();
+    let pr_repo = "owner/repo";
+    let targets = |body, hashes: &[_]| linked_targets(body, hashes, pr_repo, true);
+
+    // The live shape: a foreign-only link, no hash — still a target.
+    let body = "Tracked as 2AMLogic/loom#16495\n\nPart of 2AMLogic/loom#16495";
+    assert_eq!(targets(body, &[]), vec![(foreign("2AMLogic/loom", 16495), None)]);
+    // The same with the qualified hash the Judge read: one snapshot, hash attached.
+    let hashes = [sha("2AMLogic/loom#16495=abc")];
+    assert_eq!(
+        targets(body, &hashes),
+        vec![(foreign("2AMLogic/loom", 16495), Some("abc".to_string()))]
+    );
+    // Local and foreign issue 42 are two independent targets; a bare hash key
+    // resolves to the local one.
+    let hashes = [sha("42=local-hash")];
+    assert_eq!(
+        targets("Part of #42\nPart of org/upstream#42", &hashes),
+        vec![
+            (local(42), Some("local-hash".to_string())),
+            (foreign("org/upstream", 42), None)
+        ]
+    );
+    // A hash-only reference still names a target, with nothing else linked.
+    assert_eq!(
+        targets("no links here", &[sha("org/upstream#42=abc")]),
+        vec![(foreign("org/upstream", 42), Some("abc".to_string()))]
+    );
+    assert_eq!(targets("", &[sha("42=abc")]), vec![(local(42), Some("abc".to_string()))]);
+    // The same target in a link and a flag — bare or self-qualified, any case —
+    // is one snapshot, and the flag's hash rides on it.
+    let body = "Closes #5\nPart of Owner/Repo#5\nContributes to owner/REPO#5";
+    for key in ["5=abc", "#5=abc", "Owner/Repo#5=abc", "owner/repo#5=abc"] {
+        assert_eq!(targets(body, &[sha(key)]), vec![(local(5), Some("abc".to_string()))], "{key}");
+    }
+    // A repository that merely looks like the PR's is another one.
+    assert_eq!(targets("Part of owner/repo-x#5", &[]), vec![(foreign("owner/repo-x", 5), None)]);
+    assert_eq!(targets(body, &[]), vec![(local(5), None)]);
+    let hashes = [sha("org/upstream#5=u"), sha("ORG/Upstream#5=u")];
+    assert_eq!(
+        targets("Part of #5\nPart of org/upstream#5", &hashes),
+        vec![
+            (local(5), None),
+            (foreign("org/upstream", 5), Some("u".to_string()))
+        ]
+    );
+    assert!(targets("", &[]).is_empty());
+}
+
+/// #16539: an issue in another repository is refused by name, repository
+/// included, and a local one keeps its bare `#N` wording.
+#[test]
+fn a_foreign_issue_is_refused_by_repository_and_number() {
+    let foreign = || IssueSnapshot {
+        repo: Some("2AMLogic/loom".to_string()),
+        number: 16495,
+        expected_body_sha: None,
+        body: Some("the reviewed design".to_string()),
+        comments: Some(vec![]),
+        edits: Some(vec![]),
+    };
+    let name = "2AMLogic/loom#16495";
+    // Unreadable body: fail closed, naming the repository.
+    let mut iss = foreign();
+    iss.body = None;
+    let d = gate(VerdictKind::Approved, &[], Some(started()), Some(&[iss]));
+    assert!(
+        matches!(&d, Decision::Refuse(m) if m.contains(&format!("issue {name}'s body, edit history or comments could not be read"))),
+        "{d:?}"
+    );
+    // Unreadable edit history, in the other repository alone.
+    let mut iss = foreign();
+    iss.edits = None;
+    let d = gate(VerdictKind::Approved, &[], Some(started()), Some(&[iss]));
+    assert!(
+        matches!(&d, Decision::Refuse(m) if m.contains(&format!("issue {name}'s body, edit history"))),
+        "{d:?}"
+    );
+    // A hash the body no longer matches: the recipe names that repository.
+    let mut iss = foreign();
+    iss.expected_body_sha = Some(body_sha("the design as reviewed"));
+    let d = gate(VerdictKind::Approved, &[], Some(started()), Some(&[iss]));
+    assert!(
+        matches!(&d, Decision::Refuse(m) if m.contains(&format!("issue {name}'s body changed"))
+            && m.contains("api repos/2AMLogic/loom/issues/16495 --jq .body")),
+        "{d:?}"
+    );
+    // A matching hash and a clean review proceed.
+    let mut iss = foreign();
+    iss.expected_body_sha = Some(body_sha("the reviewed design"));
+    let d = gate(VerdictKind::Approved, &[], Some(started()), Some(&[iss]));
+    assert!(matches!(d, Decision::Proceed(_)), "{d:?}");
+    // A human edit after the start, named by repository and number.
+    let mut iss = foreign();
+    iss.edits = Some(vec![BodyEdit {
+        at: "2026-10-06T13:05:00Z".parse().unwrap(),
+        editor: "operator".into(),
+        bot: false,
+    }]);
+    let d = gate(VerdictKind::Approved, &[], Some(started()), Some(&[iss]));
+    assert!(
+        matches!(&d, Decision::Refuse(m) if m.contains(&format!("issue {name}'s body was edited by operator"))),
+        "{d:?}"
+    );
+    // An unacknowledged trusted human comment on the foreign issue.
+    let mut iss = foreign();
+    iss.comments = Some(vec![human(4242, "2026-10-06T13:05:00Z")]);
+    let d = gate(VerdictKind::Approved, &[], Some(started()), Some(&[iss]));
+    assert!(
+        matches!(&d, Decision::Refuse(m) if m.contains(&format!("a human comment landed on issue {name}"))),
+        "{d:?}"
+    );
+    // A clean local issue beside it is not what refused, and alone reads as
+    // the bare `#N` it always did.
+    let iss = [issue(16495, "b", "b", vec![]), foreign()];
+    let d = gate(VerdictKind::Approved, &[], Some(started()), Some(&iss));
+    assert!(matches!(d, Decision::Proceed(_)), "{d:?}");
+    let mut local = issue(16495, "old", "new", vec![]);
+    local.expected_body_sha = Some(body_sha("old"));
+    let d = gate(VerdictKind::Approved, &[], Some(started()), Some(&[local]));
+    assert!(
+        matches!(&d, Decision::Refuse(m) if m.contains("issue #16495's body changed")
+            && m.contains("api repos/OWNER/REPO/issues/16495 --jq .body")
+            && !m.contains("loom#")),
+        "{d:?}"
+    );
+}
+
+// --- #16709: a same-head approval from another known runtime ---------------
+
+fn attributed(c: Value, runtime: &str, session: &str) -> Value {
+    let mut c = c;
+    let body = format!(
+        "{}\n<!-- loom:verdict-runtime runtime={runtime} session={session} -->",
+        c["body"].as_str().unwrap()
+    );
+    c["body"] = json!(body);
+    c
+}
+
+#[test]
+fn an_approval_from_another_runtime_is_not_deduped() {
+    let l = labels(&["loom:review-requested"]);
+    let fresh = [attributed(
+        comment(HEAD, "approved", "2026-10-06T13:44:00Z"),
+        "claude",
+        "step-judge-7-1",
+    )];
+    let mut i = input(VerdictKind::Approved, Some(&fresh), Some(&l), "");
+    i.own_runtime = Some("codex");
+    let d = decide(&i);
+    assert!(matches!(&d, Decision::Proceed(m) if m.contains("independent review")), "{d:?}");
+}
+
+#[test]
+fn first_bound_review_of_a_waiting_hold_can_follow_a_recent_legacy_approval() {
+    let l = labels(&["loom:blocked", "loom:pr", "loom:reviewing"]);
+    let session = "step-judge-7-2";
+    let records = [
+        comment(HEAD, "approved", "2026-10-06T13:44:00Z"),
+        json!({"body":format!("<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->")}),
+        json!({"id":3, "user":{"type":"Bot"}, "body":format!("<!-- loom:pr-lease role=judge host=h sweep={session} step=judge runtime=codex -->")}),
+    ];
+    let mut i = input(VerdictKind::Approved, Some(&records), Some(&l), "");
+    i.own_sweep = Some(session);
+    i.own_runtime = Some("codex");
+    assert!(matches!(decide(&i), Decision::Proceed(_)));
+    i.own_sweep = Some("unbound");
+    assert!(matches!(decide(&i), Decision::Dedupe(_)));
+}
+
+#[test]
+fn the_pre_16709_dedupe_holds_whenever_either_runtime_is_unknown_or_equal() {
+    let l = labels(&["loom:review-requested"]);
+    let claude = [attributed(
+        comment(HEAD, "approved", "2026-10-06T13:44:00Z"),
+        "claude",
+        "step-judge-7-1",
+    )];
+    let legacy = [comment(HEAD, "approved", "2026-10-06T13:44:00Z")];
+    let unknown = [attributed(
+        comment(HEAD, "approved", "2026-10-06T13:44:00Z"),
+        "unknown",
+        "step-judge-7-1",
+    )];
+    for (comments, own) in [
+        (&claude[..], Some("claude")),
+        (&claude[..], None),
+        (&legacy[..], Some("codex")),
+        (&unknown[..], Some("codex")),
+    ] {
+        let mut i = input(VerdictKind::Approved, Some(comments), Some(&l), "");
+        i.own_runtime = own;
+        let d = decide(&i);
+        assert!(matches!(d, Decision::Dedupe(_)), "{own:?}: {d:?}");
+    }
+    // Changes-requested keeps its dedupe across runtimes: it needs no second review.
+    let cr = [attributed(
+        comment(HEAD, "changes-requested", "2026-10-06T13:44:00Z"),
+        "claude",
+        "step-judge-7-1",
+    )];
+    let mut i = input(VerdictKind::ChangesRequested, Some(&cr), Some(&l), "");
+    i.own_runtime = Some("codex");
+    assert!(matches!(decide(&i), Decision::Dedupe(_)));
+}
+
+#[test]
+fn a_concurrent_approval_from_another_runtime_is_never_withdrawn() {
+    let both = vec![
+        with_id(
+            attributed(
+                comment(HEAD, "approved", "2026-10-06T13:46:00Z"),
+                "claude",
+                "step-judge-7-1",
+            ),
+            100,
+            "host-a",
+        ),
+        with_id(
+            attributed(
+                comment(HEAD, "approved", "2026-10-06T13:46:01Z"),
+                "codex",
+                "step-judge-7-2",
+            ),
+            101,
+            "host-b",
+        ),
+    ];
+    assert_eq!(
+        reconcile(VerdictKind::Approved, HEAD, 0, 0, "host-b", Some(&both), || None),
+        Reconciled::Stable
+    );
+    // The same two on one runtime still arbitrate by lowest id.
+    let same: Vec<Value> = both
+        .iter()
+        .map(|c| {
+            let b = c["body"]
+                .as_str()
+                .unwrap()
+                .replace("runtime=codex", "runtime=claude");
+            let mut c = c.clone();
+            c["body"] = json!(b);
+            c
+        })
+        .collect();
+    assert_eq!(
+        reconcile(VerdictKind::Approved, HEAD, 0, 0, "host-b", Some(&same), || None),
+        Reconciled::Duplicate(101)
+    );
 }

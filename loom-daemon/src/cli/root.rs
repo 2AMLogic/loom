@@ -62,6 +62,10 @@ pub enum Commands {
     RuntimeTool(crate::native_tools::ToolArgs),
     /// Serve the guarded native tool surface to an MCP client over stdio.
     NativeMcp(crate::native_tools::mcp::McpArgs),
+    /// Record or inspect non-blocking unattended harness/environment friction (#17334).
+    ReportFriction(crate::report_friction::ReportFrictionArgs),
+    /// Resolve prompt profiles or pre-expand `/loom:<role>` prompts for runtime adapters (#17339).
+    ExpandPrompt(crate::expand_prompt_cli::ExpandPromptArgs),
     /// Initialize a Loom workspace in a target repository
     Init(super::misc_cmds::InitArgs),
 
@@ -220,7 +224,7 @@ pub enum Commands {
     /// add-worker <ssh-host> --repo <repo>` takes a reachable, already-provisioned
     /// Ubuntu host to "daemon running, workspace registered, tokens ranked,
     /// dispatch verified" in one idempotent command, over ssh. Generic VM
-    /// provisioning stays in `repo:remote` — this consumes a reachable box + an
+    /// provisioning stays outside loom — this consumes a reachable box + an
     /// SSH alias, it never wrangles a cloud CLI. The bootstrap is an ordered,
     /// idempotent plan; `--dry-run` prints it without touching the host.
     Fleet {
@@ -781,6 +785,15 @@ pub enum Commands {
         json: bool,
     },
 
+    /// Sample one process's memory from `/proc` on a fixed cadence and write
+    /// the series as TSV (issue #16591): `Rss`, `Pss`, `Anonymous`, the thread
+    /// count and a breakdown of resident bytes by owner, with glibc's
+    /// non-main arenas recognised by their 64 MiB reservations. Read-only: it
+    /// never attaches, stops or signals the target, so it is safe against the
+    /// running daemon, which is the default target. Exits `4` when the process
+    /// ends or its PID is reused before the window closes.
+    AllocatorProbe(super::allocator_probe::AllocatorProbeArgs),
+
     /// Native port of `loom-cleanup` (Issue #4272): log archival, the only
     /// cleanup.py functionality that survived the daemon-brain retirement
     /// (#3396). Purely file-based; does not require a running daemon.
@@ -836,9 +849,10 @@ pub enum Commands {
         action: ForgeAction,
     },
 
-    /// Read-only ratification-lane inspection (#14834): `ratification-lane
-    /// status <PR>` names the effective ee/market key markers for a PR's
-    /// current head and flags superseded duplicates.
+    /// Ratification-lane inspection and the operator's key request:
+    /// `ratification-lane status <PR>` names the effective ee/market key
+    /// markers for a PR's current head and flags superseded duplicates
+    /// (#14834); `request <PR>` asks the lane to run the keys there (#17493).
     RatificationLane {
         #[command(subcommand)]
         action: super::ratification_lane_cmd::Action,
@@ -1239,8 +1253,8 @@ pub enum FleetAction {
     /// anything is touched) and must be onboarded by hand — see the
     /// `fleet add-worker` section of the daemon reference.
     AddWorker {
-        /// SSH alias/host to reach the worker (from `repo:remote` or operator
-        /// supplied). Must be a Linux (Debian/Ubuntu) host.
+        /// SSH alias/host to reach the worker (operator supplied). Must be a
+        /// Linux (Debian/Ubuntu) host.
         #[arg(value_name = "SSH_HOST")]
         ssh_host: String,
 
@@ -1386,8 +1400,7 @@ pub enum FleetAction {
     /// fleet registry. Idempotent: a re-run against an already-bootstrapped
     /// host (at the same pins) reports every step already-satisfied.
     BootstrapSpice {
-        /// SSH alias/host to reach the runner (from `repo:remote` or
-        /// operator supplied).
+        /// SSH alias/host to reach the runner (operator supplied).
         #[arg(value_name = "SSH_HOST")]
         ssh_host: String,
 
@@ -1501,8 +1514,8 @@ pub enum FleetAction {
     /// module doc), workspace deregistration, and
     /// finally removing the worker from the fleet registry. Idempotent +
     /// resumable: an interrupted drain re-runs from its last completed phase.
-    /// Never calls a cloud CLI itself — prints the exact `repo:remote --down`
-    /// teardown command instead (epic #4340's boundary).
+    /// Never calls a cloud CLI itself — the final report names the host to
+    /// "terminate at your provider" instead (epic #4340's boundary).
     Drain {
         /// SSH alias/host to drain (must already be in the fleet registry;
         /// draining a host not in the registry is a clean no-op).
@@ -1864,15 +1877,14 @@ pub enum TokensAction {
         #[arg(long, value_name = "ROLE", env = "LOOM_ROLE")]
         role: Option<String>,
 
-        /// Select exactly this Claude account (issue #14981): a seat-stored
-        /// session resume only works in the account whose `CLAUDE_CONFIG_DIR`
-        /// holds the transcript. Never a draw: when the account is missing,
+        /// Select exactly this Claude account for a resume or a fresh launch
+        /// whose account was already drawn during admission. When it is missing,
         /// empty, bad-marked or ranked exhausted/blocked the command exits
         /// non-zero (78) and selects nothing. Deliberately NOT env-backed: a
         /// stray exported value must not re-pin `claude-wrapper.sh`'s
         /// post-failure rotation. Claude only; ignored with `--provider codex`
         /// (Codex pins through `LOOM_CODEX_HOME`).
-        #[arg(long, value_name = "ACCOUNT")]
+        #[arg(long, value_name = "ACCOUNT", allow_hyphen_values = true)]
         pin_account: Option<String>,
     },
 
@@ -2349,6 +2361,8 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
             verbose,
         } => handle_validate_command(&workspace, &format, strict, verbose),
         Commands::SweepOutcomes(args) => super::sweep_outcomes_cli::dispatch(args),
+        Commands::ReportFriction(args) => crate::report_friction::dispatch(args),
+        Commands::ExpandPrompt(args) => crate::expand_prompt_cli::dispatch(args),
         Commands::FleetConfig(args) => super::fleet_config::dispatch(args),
         Commands::FleetDispatch(args) => args.run().await,
         Commands::Config(args) => super::config_get::dispatch(args),
@@ -2486,6 +2500,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
         } => {
             super::tmpfs_scratch_gc::handle_tmpfs_scratch_gc_command(staleness_secs, dry_run, json)
         }
+        Commands::AllocatorProbe(args) => args.run(),
         Commands::Cleanup { action } => handle_cleanup_command(action),
         Commands::RecoverOrphans {
             workspace,

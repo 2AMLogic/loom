@@ -14,6 +14,10 @@ pub mod dispatch;
 mod docker;
 pub mod export;
 mod forge_auth;
+mod git_relay;
+#[cfg(test)]
+mod git_relay_tests;
+mod image_roll;
 mod lease;
 mod lifecycle;
 mod mirror;
@@ -32,12 +36,14 @@ pub mod transport;
 mod volume_usage;
 mod worker_setup;
 
+pub(crate) use image_roll::{backup_id, RollAttempted};
 pub use lease::AccountBusy;
-pub(crate) use lifecycle::ConfiguredSeatMissing;
 pub use lifecycle::{
-    check_binding, configured, converge, rebind, recover, registered_repositories, registrations,
-    run_job, session_recover, start, status, stop, Converged,
+    check_binding, configured, converge, converge_batch, rebind, recover, registered_repositories,
+    registrations, roll, run_job, session_recover, start, status, stop, Converged,
+    ImageUnavailable, Rolled,
 };
+pub(crate) use lifecycle::{converge_batch_on_profile, ConfiguredSeatMissing, SeatRefused};
 /// The read-authority proof contract for host mirror admission (#14716):
 /// the stable grant a store pins, the verified credential a proof carries,
 /// and the separate attach/publication decisions over them.
@@ -45,9 +51,11 @@ pub use read_authority::{
     Admission, AdmissionRefusal, AuthorityGap, BorrowerAuthority, Publication, PublicationRefusal,
     ReadGrant, ReadProof, Verification,
 };
+#[cfg(target_os = "linux")]
+pub(crate) use repository::verify_alternates;
 pub use repository::WorkerCommand;
 pub(crate) use volume_usage::{
-    reader_image, SeatVolumeSamples, SeatVolumeUsage, SEAT_VOLUME_SAMPLE_INTERVAL,
+    reader_image, SeatVolumeSamples, SeatVolumeUsage, SEAT_VOLUME_PASS_BUDGET,
 };
 
 use anyhow::{bail, Context, Result};
@@ -67,6 +75,11 @@ pub const WORK_ROOT: &str = "/workspace/work";
 /// alternate. Lives on the container's read-only rootfs, so a worker cannot
 /// create or alter a mount point there.
 pub const MIRRORS: &str = "/mirrors";
+/// Root of the seat volume's cache tree, `/workspace/cache`: where every
+/// long-lived cache is pinned at container create (#14929), and where a step's
+/// own scratch directory lives (#17174) so the in-volume pass can reach it.
+pub const CACHE: &str = "/workspace/cache";
+const UV_PROJECT_ENV: &str = "UV_PROJECT_ENVIRONMENT=/workspace/cache/uv-venv";
 pub const MODE: &str = "private-clone";
 const VOLUME_PREFIX: &str = "loom-codex-workspace-";
 
@@ -76,6 +89,12 @@ fn workspace_volume_name(account: &str) -> String {
 pub const PROTOCOL: &str = "loom-private-workspace-v1";
 const PROFILE: &str = "/home/loom/.codex-profile";
 const GH_CONFIG: &str = "/run/loom-gh";
+/// Container destination for the host's published gateway read-profile
+/// directory (`<root>/.loom/gh-config-gateway`, #17271). Keeps the
+/// `.loom/gh-config-gateway` suffix required by
+/// [`crate::forge_gateway::publish::safe_base`] and
+/// [`crate::forge_gateway::owner_of_profile_dir`].
+const GH_GATEWAY: &str = "/run/loom/.loom/gh-config-gateway";
 // Keep preparation and supervised jobs on the same external auth context.
 const FORGE_ENV: [&str; 6] = [
     "GH_TOKEN",
@@ -106,6 +125,14 @@ pub struct Config {
     pub volume: String,
     pub profile: PathBuf,
     pub gh_config: Option<PathBuf>,
+    /// The host's published gateway read-profile directory
+    /// (`<root>/.loom/gh-config-gateway`) the container was last created with
+    /// (#17271), bound read-only at [`GH_GATEWAY`] and exported as
+    /// `LOOM_GH_GATEWAY_DIR`. Absent in state written before #17271 (and when
+    /// the gateway was off at create time), so existing live containers pass
+    /// `validate_settings` until recreated or rolled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gh_gateway: Option<PathBuf>,
     /// The configured `accounts.session.image` the container was last created
     /// from by an operator `start` (#14451). `None` for the stock image or an
     /// explicit `--image`. Recorded so an unattended [`recover`] recreates a
@@ -265,6 +292,11 @@ pub struct Status {
     /// The image the session container was created from, as Docker reports it
     /// (#14451); `None` while there is no container.
     pub image: Option<String>,
+    /// The image this daemon expects the seat to run (#14112): the override
+    /// recorded at its last operator `start`, else the release image for a
+    /// seat in either stock repository, else the running image. With neither a
+    /// container nor a recorded override the expected image is unknown.
+    pub expected_image: Option<String>,
     /// The read-only extra mounts the session is validated against (#14451).
     /// Also under `config.extra_mounts`; empty without the setting.
     pub extra_mounts: Vec<ExtraMount>,
@@ -280,6 +312,16 @@ pub struct Status {
 }
 
 impl Status {
+    /// The running and expected references to display when the seat's image differs.
+    pub(crate) fn image_difference(&self) -> Option<(&str, &str)> {
+        let running = self.image.as_deref()?;
+        let expected = self.expected_image.as_deref()?;
+        // Docker can append a digest to a requested tag. When the expected
+        // reference itself pins a digest, only an exact match satisfies it.
+        (running != expected && super::session_lifecycle::image_reference(running) != expected)
+            .then_some((running, expected))
+    }
+
     pub(crate) fn state_label(&self) -> &'static str {
         if self.running {
             "running"
@@ -485,7 +527,7 @@ pub struct RebindReport {
 }
 
 /// A Codex account not found in the inventories used for convergence.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum AccountAbsent {
     ActingRoots,
     SelectedRoot,
@@ -510,7 +552,16 @@ pub(crate) enum BindingReadiness {
     Unverified,
 }
 
+#[cfg(test)]
+thread_local! {
+    static CONFIG_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Account resolutions on this thread (test-only read-count assertions).
+    static ACCOUNT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn account(workspace: &Path, name: &str) -> Result<super::account_registry::AccountDescriptor> {
+    #[cfg(test)]
+    ACCOUNT_LOOKUPS.with(|n| n.set(n.get() + 1));
     use super::account_registry::{account_inventory, account_matches_reference, AccountProvider};
     account_inventory(workspace, AccountProvider::Codex)?
         .into_iter()
@@ -533,6 +584,8 @@ fn state_dir(profile: &Path) -> Result<PathBuf> {
 }
 
 fn load(dir: &Path) -> Result<Config> {
+    #[cfg(test)]
+    CONFIG_LOADS.with(|n| n.set(n.get() + 1));
     serde_json::from_slice(&std::fs::read(dir.join("workspace.json"))?)
         .context("invalid private workspace identity; preserve state for operator recovery")
 }

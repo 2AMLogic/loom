@@ -28,9 +28,8 @@
 //! [`disposition`] (#9222) one span per ready-queue row's disposition, on
 //! transition or periodic refresh. [`ratelimit`] (#10022) exports GitHub
 //! rate-limit breaker trips, quota gauges (per bucket since W1) and breaker
-//! skips, [`forge_calls`] (W1) the facade's `loom.forge.calls` counter, and
-//! [`redate_chain`] (#10163) #8508 re-date pressure (re-dated PRs, re-dates
-//! per PR, time to land), [`reader_withdrawal`] (W4-A) one
+//! skips, [`forge_calls`] (W1) the facade's `loom.forge.calls` counter,
+//! [`reader_withdrawal`] (W4-A) one
 //! `forge.reader.withdrawn` span per reader withdrawal, and [`reader_spill`]
 //! (W4-B) one `forge.reader.spill` span per read-pool spill-latch
 //! transition. [`ipc_latency`] (#10765) exports IPC request latency by
@@ -38,12 +37,15 @@
 //! `build_gate.run` span per host-side run of `buildGate.command`. [`feed`]
 //! (#12152) counts the narration sink's public-feed completions by trigger
 //! and its merge-reconciliation passes by outcome. [`reaper`] (#12461) one
-//! `reaper.pass` span per worktree-reaper pass. A new emitter adds a `MetricName`/`SpanName`
+//! `reaper.pass` span per worktree-reaper pass. [`bootstrap`] (#16377) reads
+//! every OpenCode `opencode.log` and exports the `bootstrapping`→`init`
+//! distribution. A new emitter adds a `MetricName`/`SpanName`
 //! variant and calls the same two functions.
 //!
 //! Tests observe what a seam emitted through the global functions with
 //! [`capture::capture`], a per-thread recorder (test builds only).
 
+pub mod bootstrap;
 pub mod build_gate;
 pub mod busy_slots;
 #[cfg(test)]
@@ -71,7 +73,6 @@ pub mod read_shed;
 pub mod reader_spill;
 pub mod reader_withdrawal;
 pub mod reaper;
-pub mod redate_chain;
 pub mod safehouse_forge_lookup;
 pub mod scope_memory;
 pub mod stage_entry;

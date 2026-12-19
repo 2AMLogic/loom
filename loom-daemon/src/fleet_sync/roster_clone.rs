@@ -11,7 +11,7 @@
 //! # What it keeps
 //!
 //! - **Fail closed.** It acts only on a [`Plan`] built by the fail-closed
-//!   roster pass ([`super::roster_pass`]), so a firewall record, a both-flags
+//!   roster pass (`super::roster_half`), so a firewall record, a both-flags
 //!   roster or an unconfirmable snapshot never reaches it. With `autoApply`
 //!   off ([`summarize`]'s `auto_apply == false`) it does nothing at all, and
 //!   the report is byte-identical to the pre-#11218 one.
@@ -319,31 +319,14 @@ pub struct CloneAttempt {
     pub detail: Option<String>,
 }
 
-/// `owner/name` from a GitHub remote: `git@github.com:o/n(.git)`,
-/// `ssh://git@github.com/o/n(.git)` or `https://github.com/o/n(.git)`.
-/// `None` for anything else (another host, extra path segments, odd
-/// characters), which is then reported rather than guessed at.
+/// `owner/name` from a GitHub remote, in whichever form
+/// [`crate::forge_slug::github_slug_from_url`] accepts (`git@github.com:o/n`,
+/// `ssh://git@github.com[:22]/o/n`, `https://github.com/o/n`, each with an
+/// optional `.git`). `None` for anything else (another host, extra path
+/// segments, odd characters), which is then reported rather than guessed at.
 #[must_use]
 pub fn github_slug(remote: &str) -> Option<String> {
-    let r = remote.trim();
-    let rest = [
-        "git@github.com:",
-        "ssh://git@github.com/",
-        "https://github.com/",
-    ]
-    .iter()
-    .find_map(|p| r.strip_prefix(p))?;
-    let rest = rest.strip_suffix('/').unwrap_or(rest);
-    let rest = rest.strip_suffix(".git").unwrap_or(rest);
-    let (owner, name) = rest.split_once('/')?;
-    let ok = |s: &str| {
-        !s.is_empty()
-            && !s.starts_with('.')
-            && !s.starts_with('-')
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    };
-    (ok(owner) && ok(name)).then(|| format!("{owner}/{name}"))
+    crate::forge_slug::github_slug_from_url(remote, "github.com")
 }
 
 /// The URL a clone uses, whatever form the record's remote took.
@@ -354,7 +337,6 @@ pub fn https_url(slug: &str) -> String {
 
 /// Turn a [`Plan`] into a [`RosterPass`], applying it through `apply` when
 /// `auto_apply` is set and cloning a missing clone through `clones` first.
-/// [`super::summarize_roster`] is this with [`Clones::off`].
 pub fn summarize(
     plan: &Plan,
     auto_apply: bool,

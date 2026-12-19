@@ -101,10 +101,7 @@ pub const VERDICT_TREE_CARVEOUT_ENABLED_ENV: &str = "LOOM_VERDICT_TREE_CARVEOUT"
 /// [`VERDICT_TREE_CARVEOUT_ENABLED_ENV`].
 #[must_use]
 pub fn verdict_tree_carveout_enabled() -> bool {
-    match std::env::var(VERDICT_TREE_CARVEOUT_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(VERDICT_TREE_CARVEOUT_ENABLED_ENV)
 }
 
 /// Is `s` a plausible commit SHA — 7-40 lowercase hex digits, the same shape

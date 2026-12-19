@@ -74,19 +74,56 @@ fn a_checkout_already_at_the_version_closes_the_resync_pull_request() {
     );
 }
 
+fn fill_first_page(fx: &Fixture) {
+    for n in 1..=100 {
+        open_pr(fx, n, "docs: unrelated", &format!("topic-{n}"), "");
+    }
+}
+
+fn assert_no_resync_branch(fx: &Fixture) {
+    let branch = format!("refs/heads/chore/loom-resync-v{RUNNING}");
+    assert!(git(&fx.origin, &["for-each-ref", &branch]).is_empty(), "{branch} was pushed");
+}
+
 #[test]
-fn a_pull_request_for_a_newer_version_than_the_running_one_is_left_alone() {
+fn a_newer_resync_on_a_later_page_prevents_the_older_branch_and_pr() {
     let fx = Fixture::new(STALE);
     refuse_main_only(&fx);
-    resync_pr(&fx, 5, "0.19.881");
+    fill_first_page(&fx);
+    resync_pr(&fx, 101, "0.19.881");
     let host = Host::new(&fx, "host-a");
-    host.pass();
+    let pass = host.pass();
+    assert_no_resync_branch(&fx);
+    assert_eq!(fx.forge.pulls.borrow().len(), 101);
+    let why = reason(only(&pass));
+    assert!(why.contains("#101") && why.contains("0.19.881"), "{why}");
+    assert!(host.memory.borrow().backoff.is_empty());
     assert!(fx.forge.closed.borrow().is_empty());
     assert!(comments(&fx).is_empty());
     assert!(fx
         .forge
         .ref_sha("refs/heads/chore/loom-resync-v0.19.881")
         .is_some());
+}
+
+#[test]
+fn an_unreadable_later_page_aborts_and_retries_on_the_next_tick() {
+    // A 200 with a JSON object instead of the PR array is also an unreadable page.
+    for fault in [Fault::Status(503), Fault::Status(200), Fault::Unreachable] {
+        let fx = Fixture::new(STALE);
+        refuse_main_only(&fx);
+        fill_first_page(&fx);
+        fx.forge.fault("per_page=100&page=2", fault);
+        let host = Host::new(&fx, "host-a");
+
+        let pass = host.pass();
+        assert_no_resync_branch(&fx);
+        assert_eq!(fx.forge.pulls.borrow().len(), 100);
+        assert!(reason(only(&pass)).contains("page 2"), "{pass:?}");
+        host.now.set(t0() + ChronoDuration::seconds(60));
+        let retry = host.pass();
+        assert!(reason(only(&retry)).contains("resync pull request open"), "{retry:?}");
+    }
 }
 
 #[test]
@@ -107,8 +144,17 @@ fn pull_requests_that_are_not_this_daemons_resync_are_left_alone() {
         "chore/loom-resync-vnext",
         trailer,
     );
+    // A lookalike at a higher version must not block the real PR either.
+    open_pr(
+        &fx,
+        15,
+        "chore(loom): resync installed Loom to v0.19.990",
+        "chore/loom-resync-v0.19.990",
+        "no trailer here",
+    );
     let host = Host::new(&fx, "host-a");
-    host.pass();
+    let pass = host.pass();
+    assert!(reason(only(&pass)).contains("resync pull request open"), "{pass:?}");
     assert!(fx.forge.closed.borrow().is_empty(), "{:?}", fx.forge.closed);
     assert!(comments(&fx).is_empty());
 }

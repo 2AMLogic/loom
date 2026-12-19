@@ -1,0 +1,440 @@
+use super::*;
+use ed25519_dalek::{Signer, SigningKey};
+use rustix::fs::{fcntl_add_seals, memfd_create, MemfdFlags};
+use serde_json::{json, Value};
+use std::io::{Seek, Write};
+use std::os::unix::fs::{symlink, PermissionsExt};
+use tempfile::TempDir;
+
+#[path = "../../../../tests/support/replay_bundle.rs"]
+mod replay_bundle;
+
+const NOW: i64 = 1_900_000_000;
+const AUTH_BYTES: &[u8] = br#"{"access_token":"synthetic-seat-17"}"#;
+
+fn location(path: &Path) -> Value {
+    let m = path.metadata().unwrap();
+    json!({"path": path.canonicalize().unwrap(), "device": m.dev(), "inode": m.ino()})
+}
+
+struct Stage {
+    temp: TempDir,
+    clone: PathBuf,
+    home: PathBuf,
+    scripts: PathBuf,
+    record: Value,
+    signer: SigningKey,
+}
+
+impl Stage {
+    fn new() -> Self {
+        Self::cloned_with("--no-local")
+    }
+
+    fn cloned_with(mode: &str) -> Self {
+        // A real reservation keeps its credential outside every git checkout,
+        // even when the builder's TMPDIR happens to be inside its worktree.
+        let tmp = std::env::temp_dir();
+        let parent = [tmp.as_path(), Path::new("/tmp")]
+            .into_iter()
+            .filter_map(|path| path.canonicalize().ok())
+            .find(|path| !crate::tokens_pool::paths::is_inside_git_worktree(path))
+            .expect("a fixture directory outside any Git checkout");
+        let temp = tempfile::tempdir_in(parent).unwrap();
+        let seed = temp.path().join("seed");
+        let clone = temp.path().join("workspace");
+        let home = temp.path().join("reserved-profile");
+        let scripts = temp.path().join("bundle/scripts");
+        for dir in [&seed, &home] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let bundle_sha256 = replay_bundle::unpack(&temp.path().join("bundle"));
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        let auth = home.join("auth.json");
+        fs::write(&auth, AUTH_BYTES).unwrap();
+        fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
+        git(&seed, &["init"]).unwrap();
+        git(
+            &seed,
+            &[
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        )
+        .unwrap();
+        assert!(Command::new("/usr/bin/git")
+            .env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["clone", "--quiet", mode])
+            .arg(seed)
+            .arg(&clone)
+            .status()
+            .unwrap()
+            .success());
+        git(
+            &clone,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "http://127.0.0.1:3123/fixture/replay.git",
+            ],
+        )
+        .unwrap();
+        let proc = Process::current().unwrap();
+        let record = json!({
+            "version": 1, "job": "job17", "attempt": "arm2", "role": "builder",
+            "stage_uid": 17,
+            "issued_at": NOW-1, "expires_at": NOW+30, "reservation_expires_at": NOW+600,
+            "process": {"pid": proc.pid, "start_ticks": proc.start_ticks, "boot_id": proc.boot_id,
+                "pid_namespace": proc.pid_namespace, "mount_namespace": proc.mount_namespace,
+                "net_namespace": proc.net_namespace},
+            "workspace": location(&clone), "git_dir": location(&clone.join(".git")),
+            "forge_port": 3123, "repository": "fixture/replay",
+            "base": git(&clone, &["rev-parse", "HEAD"]).unwrap().trim_end(),
+            "account": "seat17", "codex_home": location(&home),
+            "auth_file": location(&home.join("auth.json")),
+            "auth_sha256": hex::encode(Sha256::digest(AUTH_BYTES)),
+            "bundle_sha256": bundle_sha256,
+            "daemon": location(Path::new("/proc/self/exe")),
+            "selector": location(&scripts.join("spawn-worker.sh")),
+            "adapter": location(&scripts.join("spawn-codex.sh")),
+        });
+        Self {
+            temp,
+            clone,
+            home,
+            scripts,
+            record,
+            signer: SigningKey::from_bytes(&[17; 32]),
+        }
+    }
+
+    fn envelope(&self) -> Vec<u8> {
+        let json = serde_json::to_vec(&self.record).unwrap();
+        let signature = self.signer.sign(&[DOMAIN, &json].concat());
+        [signature.to_bytes().as_slice(), &json].concat()
+    }
+
+    fn authenticate(&self) -> Record {
+        authenticate(memfd(&self.envelope(), true), &self.signer.verifying_key()).unwrap()
+    }
+
+    fn env(&self, key: &str) -> Option<OsString> {
+        let value = match key {
+            "LOOM_RUNTIME" => "codex",
+            "LOOM_ROLE" => self.record["role"].as_str().unwrap(),
+            "LOOM_REPLAY_JOB" => "job17",
+            "LOOM_REPLAY_ATTEMPT" => "arm2",
+            "LOOM_ACCOUNT_NAME" => "seat17",
+            "LOOM_FORGE_TYPE" => "gitea",
+            "GITEA_URL" => "http://127.0.0.1:3123",
+            "CODEX_HOME" => return Some(self.home.as_os_str().into()),
+            _ => return None,
+        };
+        Some(value.into())
+    }
+}
+
+fn memfd(bytes: &[u8], seal: bool) -> File {
+    let mut file = File::from(memfd_create("loom-test", MemfdFlags::ALLOW_SEALING).unwrap());
+    file.write_all(bytes).unwrap();
+    if seal {
+        fcntl_add_seals(
+            &file,
+            SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL,
+        )
+        .unwrap();
+    }
+    file.rewind().unwrap();
+    file
+}
+
+#[test]
+fn signed_packaged_job_matches_this_process_clone_and_reserved_profile() {
+    let mut stage = Stage::new();
+    for role in ["builder", "judge"] {
+        stage.record["role"] = json!(role);
+        let record = stage.authenticate();
+        record
+            .verify_process(&Process::current().unwrap(), PROFILE, NOW)
+            .unwrap();
+        record.verify_clone(&stage.clone, |k| stage.env(k)).unwrap();
+        let home = record
+            .selected_home(&stage.clone, |k| stage.env(k))
+            .unwrap();
+        record
+            .verify_inputs(&stage.scripts, &home, Path::new("/proc/self/exe"))
+            .unwrap();
+    }
+}
+
+#[test]
+fn seal_signature_and_protocol_are_all_required() {
+    let mut stage = Stage::new();
+    let key = stage.signer.verifying_key();
+    let mut envelope = stage.envelope();
+    assert_eq!(
+        authenticate(memfd(&envelope, false), &key).err(),
+        Some("immutable launch record required")
+    );
+    let other = SigningKey::from_bytes(&[18; 32]).verifying_key();
+    assert_eq!(
+        authenticate(memfd(&envelope, true), &other).err(),
+        Some("invalid supervisor signature")
+    );
+    envelope.push(b' ');
+    assert_eq!(
+        authenticate(memfd(&envelope, true), &key).err(),
+        Some("invalid supervisor signature")
+    );
+    assert!(authenticate(memfd(&vec![0; MAX_RECORD as usize + 1], true), &key).is_err());
+    stage.record["unexpected"] = json!("private-fixture-value");
+    assert_eq!(
+        authenticate(memfd(&stage.envelope(), true), &key).err(),
+        Some("invalid launch record schema")
+    );
+}
+
+#[test]
+fn process_reservation_and_enforcement_cannot_be_replayed() {
+    let mut stage = Stage::new();
+    let process = Process::current().unwrap();
+    let record = stage.authenticate();
+    for now in [NOW - 2, NOW + 30, NOW + 80] {
+        assert!(record.verify_process(&process, PROFILE, now).is_err());
+    }
+    for label in [
+        "eda-replay-model-v1 (complain)",
+        "unconfined",
+        "docker-default (enforce)",
+        "",
+    ] {
+        assert!(record.verify_process(&process, label, NOW).is_err());
+    }
+    for (field, other) in [
+        ("pid", json!(0)),
+        ("start_ticks", json!(u64::MAX)),
+        ("boot_id", json!("other")),
+        ("pid_namespace", json!(0)),
+        ("mount_namespace", json!(0)),
+        ("net_namespace", json!(0)),
+    ] {
+        let old = stage.record["process"][field].take();
+        stage.record["process"][field] = other;
+        assert!(stage
+            .authenticate()
+            .verify_process(&process, PROFILE, NOW)
+            .is_err());
+        stage.record["process"][field] = old;
+    }
+    for (field, other) in [
+        ("version", json!(2)),
+        ("role", json!("driver")),
+        ("reservation_expires_at", json!(NOW)),
+        ("issued_at", json!(NOW - 300)),
+    ] {
+        let old = stage.record[field].take();
+        stage.record[field] = other;
+        assert!(stage
+            .authenticate()
+            .verify_process(&process, PROFILE, NOW)
+            .is_err());
+        stage.record[field] = old;
+    }
+}
+
+#[test]
+fn refuse_wrong_job_or_seat_and_replaced_launch_inputs() {
+    let stage = Stage::new();
+    let record = stage.authenticate();
+    for wrong in [
+        "LOOM_RUNTIME",
+        "LOOM_RUNTIME_BUILDER",
+        "LOOM_ROLE",
+        "LOOM_REPLAY_JOB",
+        "LOOM_REPLAY_ATTEMPT",
+        "LOOM_ACCOUNT_NAME",
+        "LOOM_CODEX_HOME",
+        "LOOM_ACCOUNT_PROVIDER",
+        "LOOM_CODEX_SESSION_EXEC",
+        "LOOM_PRIVATE_LEASE_FD",
+        "LOOM_WORKSPACE",
+    ] {
+        assert!(record
+            .selected_home(&stage.clone, |k| {
+                if k == wrong {
+                    Some("private-fixture-value".into())
+                } else {
+                    stage.env(k)
+                }
+            })
+            .is_err());
+    }
+    let daemon = Path::new("/proc/self/exe");
+    let auth = stage.home.join("auth.json");
+    let original = auth.with_extension("original");
+    fs::rename(&auth, &original).unwrap();
+    fs::write(&auth, AUTH_BYTES).unwrap();
+    fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(record
+        .verify_inputs(&stage.scripts, &stage.home, daemon)
+        .is_err());
+    fs::rename(original, auth).unwrap();
+    assert!(record
+        .verify_inputs(&stage.scripts, &stage.clone, daemon)
+        .is_err());
+    let alias = stage.clone.join("scripts");
+    symlink(&stage.scripts, &alias).unwrap();
+    assert!(record.verify_inputs(&alias, &stage.home, daemon).is_err());
+    let adapter = stage.scripts.join("spawn-codex.sh");
+    fs::rename(&adapter, adapter.with_extension("old")).unwrap();
+    fs::write(&adapter, "replacement").unwrap();
+    assert!(record
+        .verify_inputs(&stage.scripts, &stage.home, daemon)
+        .is_err());
+}
+
+#[test]
+fn refuse_credential_rewritten_in_place_after_issuance() {
+    let stage = Stage::new();
+    let record = stage.authenticate();
+    let auth = stage.home.join("auth.json");
+    let before = auth.metadata().unwrap();
+    fs::write(&auth, br#"{"access_token":"synthetic-seat-18"}"#).unwrap();
+    let after = auth.metadata().unwrap();
+    assert_eq!(
+        (after.dev(), after.ino(), after.mode(), after.len()),
+        (before.dev(), before.ino(), before.mode(), before.len())
+    );
+    assert_eq!(
+        record.verify_inputs(&stage.scripts, &stage.home, Path::new("/proc/self/exe")),
+        Err("reserved account credential binding mismatch")
+    );
+}
+
+#[test]
+fn clone_identity_base_fetch_and_push_must_all_match() {
+    let stage = Stage::new();
+    let mut record = stage.authenticate();
+    let env = |k: &str| stage.env(k);
+    assert!(record.verify_clone(&stage.home, env).is_err());
+    record.base = "1".repeat(40);
+    assert!(record.verify_clone(&stage.clone, env).is_err());
+    let record = stage.authenticate();
+    git(
+        &stage.clone,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "http://127.0.0.1:3123/another/repo.git",
+        ],
+    )
+    .unwrap();
+    assert!(record.verify_clone(&stage.clone, env).is_err());
+    git(&stage.clone, &["config", "--unset-all", "remote.origin.pushurl"]).unwrap();
+    git(
+        &stage.clone,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "http://127.0.0.1:3124/fixture/replay.git",
+        ],
+    )
+    .unwrap();
+    assert!(record.verify_clone(&stage.clone, env).is_err());
+}
+
+#[test]
+fn matching_git_origin_does_not_override_a_different_forge_api() {
+    let stage = Stage::new();
+    let record = stage.authenticate();
+    record
+        .verify_clone(&stage.clone, |k| match k {
+            "GITEA_URL" => Some("http://127.0.0.1:3123/".into()),
+            _ => stage.env(k),
+        })
+        .unwrap();
+    for (variable, value) in [
+        ("GITEA_URL", Some("http://127.0.0.1:3124")),
+        ("GITEA_URL", None),
+        ("LOOM_FORGE_TYPE", Some("github")),
+        ("LOOM_FORGE_TYPE", None),
+    ] {
+        assert_eq!(
+            record.verify_clone(&stage.clone, |k| {
+                if k == variable {
+                    value.map(OsString::from)
+                } else {
+                    stage.env(k)
+                }
+            }),
+            Err("replay forge API endpoint or type mismatch")
+        );
+    }
+}
+
+#[test]
+fn refuse_clone_with_a_borrowed_object_store() {
+    let stage = Stage::cloned_with("--shared");
+    let record = stage.authenticate();
+    assert_eq!(
+        git(&stage.clone, &["rev-parse", "--verify", "HEAD^{commit}"]).unwrap(),
+        format!("{}\n", record.base)
+    );
+    assert_eq!(
+        record.verify_clone(&stage.clone, |k| stage.env(k)),
+        Err("replay clone must own its Git objects")
+    );
+}
+
+#[test]
+fn refuse_environment_object_store_override() {
+    let stage = Stage::new();
+    let record = stage.authenticate();
+    for variable in ["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"] {
+        assert_eq!(
+            record.verify_clone(&stage.clone, |k| {
+                if k == variable {
+                    Some(stage.temp.path().join("seed/.git/objects").into())
+                } else {
+                    stage.env(k)
+                }
+            }),
+            Err("replay clone must own its Git objects")
+        );
+    }
+}
+
+#[test]
+fn runtime_and_trust_anchor_require_protected_ancestry_and_an_unprivileged_worker() {
+    assert!(protected_file(Path::new("/usr/bin/git")));
+    let temp = tempfile::tempdir().unwrap();
+    let alias = temp.path().join("git");
+    symlink("/usr/bin/git", &alias).unwrap();
+    assert!(!protected_file(&alias));
+    let file = temp.path().join("key");
+    fs::write(&file, [0; 32]).unwrap();
+    assert!(!protected_file(&file));
+    let status = "Uid:\t17 17 17 17\nCapPrm:\t0\nCapEff:\t0\nCapAmb:\t0\nNoNewPrivs:\t1\n";
+    assert!(unprivileged(status, 17));
+    assert!(!unprivileged(status, 18));
+    for (before, after) in [
+        ("17 17", "17 0"),
+        ("CapEff:\t0", "CapEff:\t1"),
+        ("CapPrm:\t0", "CapPrm:\t1"),
+        ("NoNewPrivs:\t1", "NoNewPrivs:\t0"),
+    ] {
+        assert!(!unprivileged(&status.replace(before, after), 17));
+    }
+}

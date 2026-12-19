@@ -6,6 +6,7 @@ use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use super::super::docker_cli;
+use crate::session_reconcile::skew::DaemonVersion;
 
 /// Budget for the long `exec`s (`setup`, `prepare`): a clone or fetch inside
 /// the session legitimately outlasts a reconcile-sized call.
@@ -117,12 +118,20 @@ pub(super) fn inspect_id(id: &str) -> Result<Option<Value>> {
 }
 
 pub(super) fn validate(config: &Config, state: &Value) -> Result<()> {
-    validate_settings(config, state)?;
-    validate_volume(config)?;
-    validate_ownership(config)
+    validate_replacing(config, state, None)
 }
 
-fn validate_ownership(config: &Config) -> Result<()> {
+pub(super) fn validate_replacing(
+    config: &Config,
+    state: &Value,
+    retained: Option<&str>,
+) -> Result<()> {
+    validate_settings(config, state)?;
+    validate_volume(config)?;
+    validate_ownership(config, retained)
+}
+
+fn validate_ownership(config: &Config, retained: Option<&str>) -> Result<()> {
     let mut sources = vec![
         config.volume.clone(),
         config.profile.to_string_lossy().into_owned(),
@@ -139,7 +148,14 @@ fn validate_ownership(config: &Config) -> Result<()> {
             "--format",
             "{{.Names}}",
         ])?;
-        if peers.lines().any(|peer| peer != config.container) {
+        for peer in peers.lines().filter(|peer| *peer != config.container) {
+            // Only the roll that holds this account's lease may share attachments
+            // with the exact container it stopped. No other peer is permissible.
+            if let Some(id) = retained {
+                if inspect(peer)?.is_some_and(|s| s["Id"] == id && s["State"]["Running"] == false) {
+                    continue;
+                }
+            }
             bail!("private workspace or account profile is attached to another container; refuse shared ownership");
         }
     }
@@ -191,6 +207,7 @@ pub(super) fn validate_settings(config: &Config, state: &Value) -> Result<()> {
     let expected = 2
         + bundle::PROFILE_CONTROLS.len()
         + usize::from(config.gh_config.is_some())
+        + usize::from(config.gh_gateway.is_some())
         + config.extra_mounts.len()
         // One read-only bind per origin object mirror the container was
         // created with (#14680): each is verified below against its exact
@@ -218,6 +235,11 @@ pub(super) fn validate_settings(config: &Config, state: &Value) -> Result<()> {
                     && mount["RW"] == true
             }
             GH_CONFIG => config.gh_config.as_ref().is_some_and(|path| {
+                mount["Type"] == "bind"
+                    && bind_source_matches(config, mount, path)
+                    && mount["RW"] == false
+            }),
+            GH_GATEWAY => config.gh_gateway.as_ref().is_some_and(|path| {
                 mount["Type"] == "bind"
                     && bind_source_matches(config, mount, path)
                     && mount["RW"] == false
@@ -721,9 +743,35 @@ pub(super) fn image_present_with(image: &str, timeout: Duration) -> Result<()> {
         .with_context(|| format!("recorded session image {image} is not available locally"))
 }
 
+/// Make sure `image` is on hand before a seat is torn down to be recreated
+/// from it (#14112): present locally, else pulled within the `pull` budget.
+/// Unlike [`image_present`], which only ever checks (recovery never pulls),
+/// this obtains the image a daemon roll has just published.
+///
+/// # Errors
+/// Docker cannot be asked, or the pull fails.
+pub(super) fn ensure_image(image: &str) -> Result<()> {
+    match image_present(image) {
+        Ok(()) => Ok(()),
+        Err(error) if error.downcast_ref::<docker_cli::DockerTimedOut>().is_some() => Err(error),
+        Err(error) => {
+            log::debug!("session image {image} is not on hand ({error:#}); pulling it");
+            command(&["pull", image])
+                .with_context(|| format!("pulling session image {image} failed"))?;
+            image_present(image)
+        }
+    }
+}
+
 pub(super) fn create(config: &Config, image: &str) -> Result<()> {
+    create_replacing(config, image, None)
+}
+
+pub(crate) const REPLACES_LABEL: &str = "loom.roll-replaces";
+
+pub(super) fn create_replacing(config: &Config, image: &str, retained: Option<&str>) -> Result<()> {
     let volumes = command(&["volume", "ls", "--format", "{{.Name}}"])?;
-    if volumes.lines().any(|name| name == config.volume) {
+    if retained.is_some() || volumes.lines().any(|name| name == config.volume) {
         validate_volume(config)?;
     } else {
         command(&[
@@ -761,7 +809,7 @@ pub(super) fn create(config: &Config, image: &str) -> Result<()> {
             ROOT,
         ])?;
     }
-    validate_ownership(config)?;
+    validate_ownership(config, retained)?;
     // `--restart unless-stopped` (#14912): on a session-only host no daemon
     // runs the reconcile pass, so Docker's own policy is what returns the
     // seat after an engine restart or host reboot — the same policy the
@@ -782,6 +830,22 @@ pub(super) fn create(config: &Config, image: &str) -> Result<()> {
         "ALL".into(),
         "--security-opt".into(),
         "no-new-privileges".into(),
+    ];
+    // The same cap every other session container carries (#16274): the
+    // worker-containment rule, with `--memory-swap` equal so the cap is the
+    // real ceiling. A private-clone seat lives for days, so an unbounded one
+    // can take the host with it. The profile dir holds no repo config, so the
+    // host-tier override (`LOOM_SWEEP_CONTAINER_MEMORY`, private defaults) and
+    // the computed host share are what size it.
+    if let Some(memory) = super::super::session_lifecycle::session_memory_limit(&config.profile) {
+        args.extend([
+            "--memory".into(),
+            memory.clone(),
+            "--memory-swap".into(),
+            memory,
+        ]);
+    }
+    args.extend([
         "--tmpfs".into(),
         "/tmp:rw,nosuid,nodev,size=512m".into(),
         "--mount".into(),
@@ -796,7 +860,7 @@ pub(super) fn create(config: &Config, image: &str) -> Result<()> {
         format!("loom.account={}", config.account),
         "--label".into(),
         format!("loom.repository={}", config.repository),
-    ];
+    ]);
     // Read-only binds over the profile's own control files. They must already
     // exist on the host: `provision_controls` below is what guarantees that,
     // and it runs before this in a container that does NOT carry these binds
@@ -815,14 +879,18 @@ pub(super) fn create(config: &Config, image: &str) -> Result<()> {
         // container's `$HOME`, which is `/home/loom` here. Point the store at
         // the cache volume so Loom's own lock stays out of the work tree.
         "LOOM_LEASE_RENEW_STATE_DIR=/workspace/cache/lease-renew".into(),
-        // The seat's 512 MB `/tmp` tmpfs filled with caches that live for the
-        // container's whole multi-day life (#14929): uv's cache alone was
-        // 395 MB after two days. Pin every long-lived cache and Loom state
-        // dir to the persistent cache volume (each consumer creates its dir
-        // on demand, so a seat created before this change needs no migration).
-        // `UV_PROJECT_ENVIRONMENT` stays on /tmp deliberately: it is one
-        // per-container venv uv recreates on repo switch, not a growing cache.
+        // The seat's 512 MB `/tmp` tmpfs filled with caches and large Python
+        // environments that live across multi-day container lifetimes (#14929):
+        // uv's cache alone was 395 MB after two days, and an EDA Python repo's
+        // `UV_PROJECT_ENVIRONMENT` (`/tmp/loom-uv-venv`) reaches ~332 MiB (65%
+        // of `/tmp`, forcing cross-filesystem copies instead of hardlinks and
+        // leaving <180 MiB before PreToolUse `mktemp` fails with ENOSPC /
+        // `masker-failed`). Pin every long-lived cache, the shared per-seat uv
+        // venv (`/workspace/cache/uv-venv`, outside `/workspace/repo` and on
+        // the same volume as `/workspace/cache/uv`), and Loom state dirs to the
+        // persistent cache volume.
         "UV_CACHE_DIR=/workspace/cache/uv".into(),
+        UV_PROJECT_ENV.into(),
         "GH_CACHE_DIR=/workspace/cache/gh".into(),
         "LOOM_LISTING_CACHE_DIR=/workspace/cache/forge-listing".into(),
         "LOOM_FORGE_CALL_STATS_DIR=/workspace/cache/forge-call-stats".into(),
@@ -838,6 +906,17 @@ pub(super) fn create(config: &Config, image: &str) -> Result<()> {
             "--env".into(),
             format!("GH_CONFIG_DIR={GH_CONFIG}"),
         ]);
+    }
+    if let Some(path) = &config.gh_gateway {
+        args.extend([
+            "--mount".into(),
+            format!("type=bind,src={},dst={GH_GATEWAY},readonly", path.display()),
+            "--env".into(),
+            format!("{}={GH_GATEWAY}", crate::forge_gateway::DIR_ENV),
+        ]);
+    }
+    if let Some(id) = retained {
+        args.extend(["--label".into(), format!("{REPLACES_LABEL}={id}")]);
     }
     // The configured extra mounts, always read-only (#14451). Their JSON is
     // labelled only when there are any, so an unconfigured create is
@@ -1019,6 +1098,31 @@ fn observe_control(id: &str) -> Result<bundle::Report> {
         .context("private control endpoint is not the supported protocol; update the session image")
 }
 
+/// Whether the RUNNING container's own `loom-daemon` supports the
+/// sealed-registration launch path (#15397). A private session container is
+/// not recreated when the host daemon rolls (#14112), so its image may
+/// predate sealed support; this asks the binary that would have to run it,
+/// addressed by immutable ID like every other worker probe. Fails closed:
+/// an exec that cannot run — including the unknown-subcommand refusal of an
+/// older image — unparseable output, or anything but an explicit `true`
+/// reads as unsupported, so the host never admits `Trust::Sealed` on the
+/// container's behalf.
+pub(super) fn supports_sealed_trust(id: &str) -> bool {
+    let Ok(output) = command(&[
+        "exec",
+        id,
+        "loom-daemon",
+        "private-workspace",
+        "capabilities",
+    ]) else {
+        return false;
+    };
+    serde_json::from_str::<Value>(&output)
+        .ok()
+        .and_then(|report| report["sealed_trust"].as_bool())
+        .unwrap_or(false)
+}
+
 /// Verify the session's versioned control boundary and return the identity to
 /// bind to the account lease. Every claim in the report is re-derived inside
 /// the container from the image-owned bundle, and its view of the account
@@ -1050,6 +1154,45 @@ pub(super) fn prepare(
     prepare_target(config, workspace, &config.primary(), id, branch)
 }
 
+/// Free the image's legacy venv before preparation probes the seat's temp
+/// space. The caller holds the account lease, has proved this seat idle and
+/// has recorded its immutable ID. Use the image's standard tools so this can
+/// run on seats whose baked daemon predates the migration.
+pub(super) fn reclaim_legacy_uv_venv(state: &Value, id: &str) -> Result<()> {
+    if !state["Config"]["Env"].as_array().is_some_and(|env| {
+        env.iter()
+            .any(|entry| entry == "UV_PROJECT_ENVIRONMENT=/tmp/loom-uv-venv")
+    }) {
+        return Ok(());
+    }
+
+    // The legacy path is independent of TMPDIR. Select only a real directory
+    // immediately below /tmp, with no symlink traversal, and leave any
+    // same-named directory under another temp base alone.
+    command(&[
+        "exec",
+        id,
+        "/usr/bin/find",
+        "-P",
+        "/tmp",
+        "-maxdepth",
+        "1",
+        "-name",
+        "loom-uv-venv",
+        "-type",
+        "d",
+        "-exec",
+        "/usr/bin/rm",
+        "-rf",
+        "--one-file-system",
+        "--",
+        "{}",
+        "+",
+    ])
+    .context("could not reclaim the legacy private-session uv environment")?;
+    Ok(())
+}
+
 /// Prepare one repository of the account: the primary, or a lazily cloned
 /// additional one. Credentials stay scoped to THAT repository's forge via the
 /// exec's own `LOOM_PRIVATE_REPOSITORY`, never widened on the container.
@@ -1062,7 +1205,20 @@ pub(super) fn prepare_target(
 ) -> Result<String> {
     // Resolved per exec (#13916): an App installation token outlives no job.
     let auth = forge_auth::ExecAuth::resolve(workspace, &target.repository);
-    prepare_with(config, target, id, branch, &auth)
+    // A relay Git route for this repository (#14935), resolved per exec the
+    // same way: the Git-enabled profile's key is read, never cached in
+    // state. A configured route that cannot be read refuses preparation —
+    // the direct fetch it exists to replace must not run silently.
+    let relay = git_relay::RelayRoute::resolve(workspace, &target.repository)?;
+    if let Some(relay) = &relay {
+        log::info!(
+            "private session {}: preparing {} with Git reads relayed through {}",
+            config.account,
+            target.repository,
+            relay.host()
+        );
+    }
+    prepare_with(config, target, id, branch, &auth, relay.as_ref())
 }
 
 /// Drive one clone's `private-workspace recover` verb under the job's auth
@@ -1129,16 +1285,115 @@ pub(super) fn recover_target(
         .context("private workspace recover returned an invalid report")
 }
 
+/// The clone-eviction flags the host drives the in-container
+/// `private-workspace seat-reclaim` verb with, in the order their releases
+/// introduced them: `--clone-max-age-secs` (#16005) and
+/// `--clone-remove-after-secs` (#16145). An image older than a flag's release
+/// rejects the whole invocation as an unknown argument — which reached the
+/// host as a failed exec, so every seat on an older image was skipped for
+/// good (#17166) — and the verb is then driven once more with the flags the
+/// container's daemon knows.
+pub(super) const CLONE_FLAG_SINCE: [(&str, &str); 2] = [
+    ("--clone-max-age-secs", "0.20.62"),
+    ("--clone-remove-after-secs", "0.20.67"),
+];
+
+/// The release whose image first shipped the in-container verb (#14678): the
+/// oldest a session image can be and still take the seat pass.
+pub(super) const SEAT_RECLAIM_SINCE: &str = "0.20.14";
+
+/// How long the in-container `loom-daemon --version` probe may take.
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How one `private-workspace seat-reclaim` exec ended.
+enum SeatVerb {
+    /// The verb answered on stdout; its report is the caller's to read.
+    Answered(String),
+    /// `docker exec` exited non-zero: the container's daemon rejected the
+    /// invocation — an image older than a flag refuses the whole command line
+    /// — or the exec failed inside Docker. The reason is on stderr, which the
+    /// host never forwards.
+    Rejected,
+    /// Docker itself could not be asked: unavailable, timed out, interrupted.
+    Unavailable(anyhow::Error),
+}
+
 /// Drive the in-volume `private-workspace seat-reclaim` verb (#14678) under
 /// the credential scope of the account's primary repository — the same exec
 /// shape as [`recover_target`] with **no preparation step**: the verb must
 /// run in a dirty seat too, so nothing here calls [`prepare_target`].
+///
+/// The verb is first driven with both clone-eviction flags. An image older
+/// than one of them refuses the whole command line, which is all the host
+/// learns from the failed exec, so the container's daemon is then probed once
+/// ([`in_container_version`]) and the verb driven **once more** with the
+/// flags that release knows (#17166): scratch and merged-worktree reclaim
+/// keep working on an older image and only clone eviction is lost. Nothing
+/// else is retried — a verb that answered, an engine that could not be
+/// asked, a probe that read no version, a daemon that already accepts every
+/// flag or one older than the verb itself — and the failure names the daemon.
 pub(super) fn seat_reclaim(
     config: &Config,
     max_age_secs: i64,
+    clone_max_age_secs: i64,
+    clone_remove_after_secs: i64,
     grace_secs: i64,
     auth: &forge_auth::ExecAuth,
 ) -> Result<super::seat_reclaim::SeatReclaimOutcome> {
+    let clone_max_age = clone_max_age_secs.to_string();
+    let clone_remove_after = clone_remove_after_secs.to_string();
+    let windows = [clone_max_age.as_str(), clone_remove_after.as_str()];
+    match exec_seat_reclaim(config, auth, &windows, max_age_secs, grace_secs) {
+        SeatVerb::Answered(output) => seat_reclaim_report(&output),
+        SeatVerb::Unavailable(error) => Err(error),
+        SeatVerb::Rejected => {
+            let probed = in_container_version(config);
+            let known = probed.as_ref().and_then(seat_reclaim_fallback);
+            match known {
+                None => Err(seat_reclaim_rejected(probed.as_ref())),
+                Some(known) => {
+                    let retry = exec_seat_reclaim(
+                        config,
+                        auth,
+                        &windows[..known],
+                        max_age_secs,
+                        grace_secs,
+                    );
+                    let outcome = match retry {
+                        SeatVerb::Answered(output) => seat_reclaim_report(&output),
+                        SeatVerb::Unavailable(error) => Err(error),
+                        SeatVerb::Rejected => Err(seat_reclaim_rejected(probed.as_ref())),
+                    };
+                    if let (Ok(_), Some(version)) = (&outcome, &probed) {
+                        let missing: Vec<&str> = CLONE_FLAG_SINCE[known..]
+                            .iter()
+                            .map(|(flag, _)| *flag)
+                            .collect();
+                        log::info!(
+                            "private session {}: drove `private-workspace seat-reclaim` without \
+                             {} — in-container loom-daemon {version} predates them (#17166); \
+                             scratch and merged worktrees are reclaimed, clone eviction waits \
+                             for a session image update",
+                            config.account,
+                            missing.join(" and "),
+                        );
+                    }
+                    outcome
+                }
+            }
+        }
+    }
+}
+
+/// Exec the verb once with `clone_windows`: the value of each of
+/// [`CLONE_FLAG_SINCE`], in that order, as many of them as given.
+fn exec_seat_reclaim(
+    config: &Config,
+    auth: &forge_auth::ExecAuth,
+    clone_windows: &[&str],
+    max_age_secs: i64,
+    grace_secs: i64,
+) -> SeatVerb {
     let scope = format!("LOOM_PRIVATE_REPOSITORY={}", config.repository);
     let max_age = max_age_secs.to_string();
     let grace = grace_secs.to_string();
@@ -1155,13 +1410,24 @@ pub(super) fn seat_reclaim(
         &config.account,
         "--max-age-secs",
         &max_age,
-        "--grace-secs",
-        &grace,
     ]);
-    let output = command_env(&args, &auth.child_env(), EXEC_TIMEOUT).context(
-        "private workspace endpoint failed; use a current session image supporting private-workspace protocol",
-    )?;
-    let result: Value = serde_json::from_str(&output)
+    for ((flag, _), value) in CLONE_FLAG_SINCE.iter().zip(clone_windows) {
+        args.extend([*flag, *value]);
+    }
+    args.extend(["--grace-secs", &grace]);
+    match command_status_env(&args, &auth.child_env(), EXEC_TIMEOUT) {
+        Ok((true, output)) => SeatVerb::Answered(output),
+        Ok((false, _)) => SeatVerb::Rejected,
+        Err(error) => SeatVerb::Unavailable(error.context(
+            "private workspace endpoint failed; use a current session image supporting \
+             private-workspace protocol",
+        )),
+    }
+}
+
+/// Read the verb's protocol envelope.
+fn seat_reclaim_report(output: &str) -> Result<super::seat_reclaim::SeatReclaimOutcome> {
+    let result: Value = serde_json::from_str(output)
         .context("private workspace endpoint unavailable; update the session image before reuse")?;
     if result["protocol"] != PROTOCOL {
         bail!("private workspace endpoint protocol mismatch; update session image");
@@ -1171,6 +1437,103 @@ pub(super) fn seat_reclaim(
     }
     serde_json::from_value(result["outcome"].clone())
         .context("private workspace seat-reclaim returned an invalid report")
+}
+
+/// The `loom-daemon` release inside the session container, from
+/// `loom-daemon --version` there (the probe of #11727): `None` when it did
+/// not answer a version — the container is gone, or its output names none.
+fn in_container_version(config: &Config) -> Option<DaemonVersion> {
+    let args = [
+        "exec",
+        "--workdir",
+        ROOT,
+        config.container.as_str(),
+        "loom-daemon",
+        "--version",
+    ];
+    let output = command_with(&args, VERSION_PROBE_TIMEOUT).ok()?;
+    DaemonVersion::from_version_output(&output)
+}
+
+/// After a rejected exec, how many of [`CLONE_FLAG_SINCE`] to drive the verb
+/// with once more (#17166): those the container's daemon `version` accepts.
+/// `None` when the rejection is not about the flags: an image older than the
+/// verb, or one that already accepts them all. Pure.
+fn seat_reclaim_fallback(version: &DaemonVersion) -> Option<usize> {
+    let verb = DaemonVersion::parse(SEAT_RECLAIM_SINCE)?;
+    if version < &verb {
+        return None;
+    }
+    let floors: Vec<DaemonVersion> = CLONE_FLAG_SINCE
+        .iter()
+        .map(|(_, since)| DaemonVersion::parse(since))
+        .collect::<Option<_>>()?;
+    let accepted = floors.iter().take_while(|floor| version >= *floor).count();
+    (accepted < floors.len()).then_some(accepted)
+}
+
+/// The error of a `seat-reclaim` exec that exited non-zero — the same for
+/// every rejection, since the reason is on stderr and never reaches the host
+/// — naming the daemon the probe read inside the container (#17166).
+fn seat_reclaim_rejected(version: Option<&DaemonVersion>) -> anyhow::Error {
+    let version = version.map_or_else(|| "version unknown".to_owned(), ToString::to_string);
+    anyhow::anyhow!(
+        "Docker exec failed; inspect the session with Docker locally; in-container loom-daemon \
+         {version}"
+    )
+    .context(
+        "private workspace endpoint failed; use a current session image supporting \
+         private-workspace protocol",
+    )
+}
+
+/// #17166: which clone-eviction flags a rejected exec is retried with.
+#[cfg(test)]
+mod seat_reclaim_fallback_tests {
+    use super::*;
+
+    fn v(text: &str) -> DaemonVersion {
+        DaemonVersion::parse(text).expect("a dotted release")
+    }
+
+    #[test]
+    fn a_rejection_is_retried_with_exactly_the_flags_the_containers_daemon_accepts() {
+        for (version, known) in [
+            ("0.20.14", Some(0)),
+            ("0.20.61", Some(0)),
+            ("0.20.62", Some(1)),
+            ("0.20.66", Some(1)),
+            ("0.20.67", None),
+            ("0.21.0", None),
+            ("1.0.0", None),
+        ] {
+            assert_eq!(seat_reclaim_fallback(&v(version)), known, "{version}");
+        }
+    }
+
+    #[test]
+    fn an_image_older_than_the_verb_is_not_retried() {
+        for version in ["0.20.13", "0.19.1313", "0.9.0"] {
+            assert_eq!(seat_reclaim_fallback(&v(version)), None, "{version}");
+        }
+    }
+
+    #[test]
+    fn the_flag_floors_are_dotted_releases_that_postdate_the_verb_in_order() {
+        let verb = v(SEAT_RECLAIM_SINCE);
+        let floors: Vec<DaemonVersion> = CLONE_FLAG_SINCE
+            .iter()
+            .map(|(flag, since)| {
+                let floor = v(since);
+                assert!(floor > verb, "{flag} postdates the verb");
+                floor
+            })
+            .collect();
+        assert!(
+            floors.windows(2).all(|pair| pair[0] < pair[1]),
+            "in the order their releases introduced them: {floors:?}"
+        );
+    }
 }
 
 /// Drive the in-volume `private-workspace rebind` verb (#14357) under the
@@ -1229,6 +1592,7 @@ pub(super) fn prepare_with(
     id: &str,
     branch: Option<&str>,
     auth: &forge_auth::ExecAuth,
+    relay: Option<&git_relay::RelayRoute>,
 ) -> Result<String> {
     let scope = format!("LOOM_PRIVATE_REPOSITORY={}", target.repository);
     let mut args = vec!["exec", "--workdir", ROOT, "--env", &scope];
@@ -1238,6 +1602,15 @@ pub(super) fn prepare_with(
     // our captured output.
     for name in auth.names() {
         args.extend(["--env", name]);
+    }
+    // The relay route rides the same bare-name mechanism (#14935): its two
+    // variables reach this exec alone, never the container's persisted
+    // environment, and the key never reaches argv or a log.
+    let mut child_env = auth.child_env();
+    if let Some(relay) = relay {
+        args.extend(["--env", git_relay::RELAY_URL_ENV]);
+        args.extend(["--env", git_relay::RELAY_HEADER_ENV]);
+        child_env.extend(relay.env());
     }
     args.extend([
         &config.container,
@@ -1266,7 +1639,7 @@ pub(super) fn prepare_with(
     if let Some(objects) = bound_mirror.as_deref() {
         args.extend(["--mirror-objects", objects]);
     }
-    let output = command_env(&args, &auth.child_env(), EXEC_TIMEOUT).context("private workspace endpoint failed; use a current session image supporting private-workspace protocol")?;
+    let output = command_env(&args, &child_env, EXEC_TIMEOUT).context("private workspace endpoint failed; use a current session image supporting private-workspace protocol")?;
     prepare_result(&output, |path| {
         log::info!(
             "private session {}: reaped finished-PR worktree {path} in {}",
@@ -1321,6 +1694,62 @@ mod prepare_tests {
             assert_eq!(error.to_string(), "private workspace preparation refused: seat_dirty");
             assert_eq!(reported, paths.unwrap_or_default());
         }
+    }
+}
+
+/// #15397: the sealed-trust capability probe fails closed on anything but an
+/// explicit `true` from the RUNNING container's own binary — including the
+/// nonzero exit an older image's clap produces for the unknown subcommand —
+/// and addresses the container by its immutable ID.
+#[cfg(test)]
+mod capabilities_probe_tests {
+    use super::*;
+
+    const ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn with_fake(
+        handler: impl FnMut(&[&str]) -> anyhow::Result<String> + 'static,
+    ) -> docker::fake::Guard {
+        docker::fake::install(Box::new(handler))
+    }
+
+    #[test]
+    fn the_probe_addresses_the_container_id_and_reads_sealed_trust() {
+        let _fake = with_fake(|args| {
+            assert_eq!(
+                args,
+                [
+                    "exec",
+                    ID,
+                    "loom-daemon",
+                    "private-workspace",
+                    "capabilities"
+                ],
+                "the probe must address the immutable container id"
+            );
+            Ok("{\"sealed_trust\":true}".into())
+        });
+        assert!(supports_sealed_trust(ID));
+    }
+
+    #[test]
+    fn the_probe_fails_closed_on_everything_but_true() {
+        for body in [
+            "{\"sealed_trust\":false}",
+            "not json at all",
+            "{\"sealed_trust\":null}",
+            "{\"sealed_trust\":\"true\"}",
+            "",
+        ] {
+            let _fake = with_fake(move |_| Ok(body.to_owned()));
+            assert!(!supports_sealed_trust(ID), "{body}");
+        }
+        // A failed exec — the unknown-subcommand refusal of a pre-#15397
+        // image included — reads as unsupported, never as an error.
+        let _failed = with_fake(|_| bail!("fake Docker: unknown subcommand"));
+        assert!(!supports_sealed_trust(ID));
+        // No engine reachable at all: still unsupported, not an error.
+        assert!(!supports_sealed_trust(ID));
     }
 }
 

@@ -32,10 +32,15 @@ fn input(issue: Option<u32>, pr: Option<u32>, verdict: Verdict) -> DrawInput {
             send_back: false,
             story_points: None,
             hold_auth: None,
+            hold_observation: None,
             pr_review: false,
             operator_hold_issue: None,
+            inputs: None,
+            second_review: None,
+            cycle_grant: None,
         },
         labels: Vec::new(),
+        host_constraint: crate::host_affinity::HostConstraint::default(),
         created_at: Some(t("2026-10-01T00:00:00Z")),
         stage_entry: None,
     }
@@ -46,6 +51,8 @@ fn workspace(idx: usize, inputs: &[DrawInput], cooldowns: StepCooldowns) -> Step
         now: now(),
         build_backoff_engaged: false,
         pool_exhausted_roles: BTreeSet::new(),
+        parked_roles: BTreeSet::new(),
+        host_id: "host-a".into(),
         workspace_idx: idx,
         cooldowns,
     };
@@ -95,6 +102,8 @@ fn pooled_and_weight_zero_items_each_get_a_row_with_their_gate() {
                 step: StepRole::ChampionMerge,
                 rung: 2,
                 next,
+                observation: None,
+                head: None,
             },
         )]),
     );
@@ -149,6 +158,8 @@ fn an_issue_promote_marker_is_read_for_the_issue_row() {
                 step: StepRole::ChampionPromote,
                 rung: 4,
                 next,
+                observation: None,
+                head: None,
             },
         )]),
     )]);
@@ -249,6 +260,7 @@ fn held_review_pr_names_its_gate_and_actual_holding_issue_in_telemetry() {
         .map(|item| DrawInput {
             item,
             labels: Vec::new(),
+            host_constraint: crate::host_affinity::HostConstraint::default(),
             created_at: None,
             stage_entry: None,
         })

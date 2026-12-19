@@ -5,9 +5,9 @@ use super::*;
 use crate::forge_etag_store::{
     cache_key, disk_cache_path, read_disk_entry, repo_scope, resolve_target,
 };
+use crate::test_git_helpers::run as git;
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::process::Command;
 
 thread_local! {
     /// Test hook run by `list_issues_cached_once` between the request and the
@@ -240,14 +240,16 @@ fn caches_etag_and_serves_304_from_cache() {
 
     // Round 1: 200 → parsed + cached.
     let first =
-        list_issues_cached(&gh, Some(dir.path()), Some(&repo), "loom:issue", "open").unwrap();
+        list_issues_cached_as("test", &gh, Some(dir.path()), Some(&repo), "loom:issue", "open")
+            .unwrap();
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].number, 7);
 
     // Round 2: fake gh sees our If-None-Match and answers 304 + exit 1;
     // the listing must come back identical, straight from the cache.
     let second =
-        list_issues_cached(&gh, Some(dir.path()), Some(&repo), "loom:issue", "open").unwrap();
+        list_issues_cached_as("test", &gh, Some(dir.path()), Some(&repo), "loom:issue", "open")
+            .unwrap();
     assert_eq!(second, first);
 }
 
@@ -272,9 +274,15 @@ fn disk_cache_persists_etag_and_serves_304_across_processes() {
     let repo = format!("test/disk-flow-{}", std::process::id());
 
     // Round 1: 200 → parsed + written to disk (not truncated: 1 row).
-    let first =
-        list_issues_cached_persistent(&gh, Some(dir.path()), Some(&repo), "loom:issue", "open")
-            .unwrap();
+    let first = list_issues_cached_persistent_as(
+        "test",
+        &gh,
+        Some(dir.path()),
+        Some(&repo),
+        "loom:issue",
+        "open",
+    )
+    .unwrap();
     assert_eq!(first.issues.len(), 1);
     assert_eq!(first.issues[0].number, 7);
     assert!(!first.truncated);
@@ -283,9 +291,15 @@ fn disk_cache_persists_etag_and_serves_304_across_processes() {
 
     // Round 2: the fake gh answers 304 to the presented If-None-Match; the
     // listing must come back identical, reconstructed from the disk body.
-    let second =
-        list_issues_cached_persistent(&gh, Some(dir.path()), Some(&repo), "loom:issue", "open")
-            .unwrap();
+    let second = list_issues_cached_persistent_as(
+        "test",
+        &gh,
+        Some(dir.path()),
+        Some(&repo),
+        "loom:issue",
+        "open",
+    )
+    .unwrap();
     assert_eq!(second.issues, first.issues);
     std::env::remove_var("LOOM_LISTING_CACHE_DIR");
 }
@@ -363,18 +377,30 @@ fn a_transient_single_read_shrink_never_reaches_the_caller_or_the_disk() {
     let repo = format!("test/shrink-guard-{}", std::process::id());
 
     // Round 1: establishes the correct 3-item cache entry (gen1).
-    let first =
-        list_issues_cached_persistent(&gh, Some(dir.path()), Some(&repo), "loom:epic", "open")
-            .unwrap();
+    let first = list_issues_cached_persistent_as(
+        "test",
+        &gh,
+        Some(dir.path()),
+        Some(&repo),
+        "loom:epic",
+        "open",
+    )
+    .unwrap();
     assert_eq!(first.issues.len(), 3);
 
     // Round 2: the underlying `gh` answers with the transient empty
     // read (invocation #2) — the guard must issue its own corroborating
     // re-fetch (invocation #3, which reverts to gen1/3-items) and return
     // the CORRECT listing to the caller, never the flaky `[]`.
-    let second =
-        list_issues_cached_persistent(&gh, Some(dir.path()), Some(&repo), "loom:epic", "open")
-            .unwrap();
+    let second = list_issues_cached_persistent_as(
+        "test",
+        &gh,
+        Some(dir.path()),
+        Some(&repo),
+        "loom:epic",
+        "open",
+    )
+    .unwrap();
     assert_eq!(
         second.issues.len(),
         3,
@@ -395,9 +421,15 @@ fn a_transient_single_read_shrink_never_reaches_the_caller_or_the_disk() {
     // state) — every further call in the "alternation window" from the
     // bug report must keep returning 3, never flip back to empty.
     for _ in 0..4 {
-        let round =
-            list_issues_cached_persistent(&gh, Some(dir.path()), Some(&repo), "loom:epic", "open")
-                .unwrap();
+        let round = list_issues_cached_persistent_as(
+            "test",
+            &gh,
+            Some(dir.path()),
+            Some(&repo),
+            "loom:epic",
+            "open",
+        )
+        .unwrap();
         assert_eq!(round.issues.len(), 3, "no post-settle alternation back to empty");
     }
 
@@ -447,14 +479,26 @@ esac
     }
     let repo = format!("test/real-shrink-{}", std::process::id());
 
-    let first =
-        list_issues_cached_persistent(&path, Some(dir.path()), Some(&repo), "loom:epic", "open")
-            .unwrap();
+    let first = list_issues_cached_persistent_as(
+        "test",
+        &path,
+        Some(dir.path()),
+        Some(&repo),
+        "loom:epic",
+        "open",
+    )
+    .unwrap();
     assert_eq!(first.issues.len(), 1);
 
-    let second =
-        list_issues_cached_persistent(&path, Some(dir.path()), Some(&repo), "loom:epic", "open")
-            .unwrap();
+    let second = list_issues_cached_persistent_as(
+        "test",
+        &path,
+        Some(dir.path()),
+        Some(&repo),
+        "loom:epic",
+        "open",
+    )
+    .unwrap();
     assert_eq!(
         second.issues.len(),
         0,
@@ -471,23 +515,16 @@ esac
 /// `git init` + an `origin` remote pointing at `owner_repo`, so
 /// [`crate::credential_preflight::nwo_from_git_remote`] resolves it.
 fn init_git_repo_with_remote(dir: &Path, owner_repo: &str) {
-    assert!(Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(dir)
-        .status()
-        .unwrap()
-        .success());
-    assert!(Command::new("git")
-        .args([
+    git(dir, &["init", "-q"]);
+    git(
+        dir,
+        &[
             "remote",
             "add",
             "origin",
-            &format!("https://github.com/{owner_repo}.git")
-        ])
-        .current_dir(dir)
-        .status()
-        .unwrap()
-        .success());
+            &format!("https://github.com/{owner_repo}.git"),
+        ],
+    );
 }
 
 #[test]
@@ -574,7 +611,7 @@ esac
 
 /// Regression for #7275: two different fixture repos, each with its own
 /// `origin` remote and disjoint issue data, querying the IDENTICAL
-/// `(label, state)` combo through [`list_issues_cached_persistent`] and
+/// `(label, state)` combo through [`list_issues_cached_persistent_as`] and
 /// sharing ONE on-disk cache directory (exactly the "multi-repo fleet
 /// host" scenario from the bug report) must never read or serve the
 /// other's listing — each gets its own file, keyed by its resolved
@@ -611,9 +648,11 @@ fn two_repos_sharing_a_disk_cache_never_cross_contaminate() {
     // `--repo` override, the identical UNRESOLVED URL — the exact
     // precondition the bug report describes.
     let listing_a =
-        list_issues_cached_persistent(&gh_a, Some(&repo_a), None, "loom:issue", "open").unwrap();
+        list_issues_cached_persistent_as("test", &gh_a, Some(&repo_a), None, "loom:issue", "open")
+            .unwrap();
     let listing_b =
-        list_issues_cached_persistent(&gh_b, Some(&repo_b), None, "loom:issue", "open").unwrap();
+        list_issues_cached_persistent_as("test", &gh_b, Some(&repo_b), None, "loom:issue", "open")
+            .unwrap();
 
     assert_eq!(listing_a.issues.len(), 1);
     assert_eq!(listing_a.issues[0].number, 100);
@@ -630,9 +669,11 @@ fn two_repos_sharing_a_disk_cache_never_cross_contaminate() {
     // Re-querying each repo presents its OWN etag and gets a 304,
     // reconstructing its OWN (never the other repo's) cached body.
     let listing_a_again =
-        list_issues_cached_persistent(&gh_a, Some(&repo_a), None, "loom:issue", "open").unwrap();
+        list_issues_cached_persistent_as("test", &gh_a, Some(&repo_a), None, "loom:issue", "open")
+            .unwrap();
     let listing_b_again =
-        list_issues_cached_persistent(&gh_b, Some(&repo_b), None, "loom:issue", "open").unwrap();
+        list_issues_cached_persistent_as("test", &gh_b, Some(&repo_b), None, "loom:issue", "open")
+            .unwrap();
     assert_eq!(listing_a_again.issues, listing_a.issues);
     assert_eq!(listing_b_again.issues, listing_b.issues);
 
@@ -657,7 +698,8 @@ fn errors_carry_stderr_for_the_rate_limit_classifier() {
     }
     let repo = format!("test/limit-{}", std::process::id());
     let err =
-        list_issues_cached(&path, Some(dir.path()), Some(&repo), "loom:issue", "open").unwrap_err();
+        list_issues_cached_as("test", &path, Some(dir.path()), Some(&repo), "loom:issue", "open")
+            .unwrap_err();
     assert!(crate::rate_limit_breaker::indicates_rate_limit(&err.to_string()));
 }
 
@@ -714,7 +756,8 @@ fn a_404_with_no_git_remote_never_retries_and_returns_the_original_error() {
     let repo = format!("test/404-no-remote-{}", std::process::id());
 
     let err =
-        list_issues_cached(&gh, Some(dir.path()), Some(&repo), "loom:issue", "open").unwrap_err();
+        list_issues_cached_as("test", &gh, Some(dir.path()), Some(&repo), "loom:issue", "open")
+            .unwrap_err();
     assert!(err.to_string().contains("HTTP 404"));
     assert_eq!(
         std::fs::read_to_string(&calls_log).unwrap().lines().count(),
@@ -733,7 +776,8 @@ fn a_404_with_cwd_none_never_attempts_a_retry() {
     let gh = write_fake_gh_always_404(dir.path(), &calls_log);
     let repo = format!("test/404-cwd-none-{}", std::process::id());
 
-    let err = list_issues_cached(&gh, None, Some(&repo), "loom:issue", "open").unwrap_err();
+    let err =
+        list_issues_cached_as("test", &gh, None, Some(&repo), "loom:issue", "open").unwrap_err();
     assert!(err.to_string().contains("HTTP 404"));
     assert_eq!(std::fs::read_to_string(&calls_log).unwrap().lines().count(), 1);
 }
@@ -763,12 +807,16 @@ fn a_non_404_failure_never_attempts_a_retry() {
     }
     let repo = format!("test/403-{}", std::process::id());
     let err =
-        list_issues_cached(&path, Some(dir.path()), Some(&repo), "loom:issue", "open").unwrap_err();
+        list_issues_cached_as("test", &path, Some(dir.path()), Some(&repo), "loom:issue", "open")
+            .unwrap_err();
     assert!(err.to_string().contains("HTTP 403"));
     assert_eq!(std::fs::read_to_string(&calls_log).unwrap().lines().count(), 1);
 }
 
+// The forced refresh publishes a writer that the pinned retry reads back.
+// Keep fixtures that clear the owner registry out of that interval.
 #[test]
+#[serial_test::serial]
 fn a_registered_workspace_404_forces_one_refresh_and_retries_successfully() {
     // #6171 end-to-end (mirrors the reported repro): a per-owner
     // credential minted before a workspace was registered 404s on the
@@ -805,24 +853,17 @@ fn a_registered_workspace_404_forces_one_refresh_and_retries_successfully() {
     crate::credential_preflight::register_primary_workspace_root(workspace_root.path());
 
     let repo_root = tempfile::tempdir().unwrap();
-    assert!(Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(repo_root.path())
-        .status()
-        .unwrap()
-        .success());
+    git(repo_root.path(), &["init", "-q"]);
     let owner_repo = format!("test-owner-{}/retry-repo", std::process::id());
-    assert!(Command::new("git")
-        .args([
+    git(
+        repo_root.path(),
+        &[
             "remote",
             "add",
             "origin",
-            &format!("https://github.com/{owner_repo}.git")
-        ])
-        .current_dir(repo_root.path())
-        .status()
-        .unwrap()
-        .success());
+            &format!("https://github.com/{owner_repo}.git"),
+        ],
+    );
 
     let calls_log = repo_root.path().join("calls.log");
     let fake_gh = repo_root.path().join("fake-gh-then-recovers.sh");
@@ -845,7 +886,8 @@ fn a_registered_workspace_404_forces_one_refresh_and_retries_successfully() {
         std::fs::set_permissions(&fake_gh, perms).unwrap();
     }
 
-    let issues = list_issues_cached(
+    let issues = list_issues_cached_as(
+        "test",
         &fake_gh,
         Some(repo_root.path()),
         Some(&owner_repo),
@@ -886,17 +928,15 @@ fn a_registered_workspace_404_forces_one_refresh_and_retries_successfully() {
     std::fs::write(&calls_log, "").unwrap();
     let root = repo_root.path().to_path_buf();
     set_after_send_hook(Some(Box::new(move || {
-        assert!(Command::new("git")
-            .args([
+        git(
+            &root,
+            &[
                 "remote",
                 "set-url",
                 "origin",
-                "https://github.com/other-owner/retargeted"
-            ])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success());
+                "https://github.com/other-owner/retargeted",
+            ],
+        );
     })));
     let result = list_issues_cached_all_for_target_as(
         "t",
@@ -1023,21 +1063,16 @@ fn a_pinned_listing_keeps_its_host_and_repo_after_a_mid_walk_retarget() {
     crate::forge_repo_facts::set_test_enabled(true);
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let git = |args: &[&str]| {
-        assert!(Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .status()
-            .unwrap()
-            .success());
-    };
-    git(&["init", "-q"]);
-    git(&[
-        "remote",
-        "add",
-        "origin",
-        "https://forge-one.invalid/acme/pinned-listing",
-    ]);
+    git(root, &["init", "-q"]);
+    git(
+        root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://forge-one.invalid/acme/pinned-listing",
+        ],
+    );
     let pin = resolve_target(Some(root), None);
     assert_eq!(pin.host.as_deref(), Some("forge-one.invalid"));
     assert_eq!(pin.repo.as_deref(), Some("acme/pinned-listing"));
@@ -1047,17 +1082,15 @@ fn a_pinned_listing_keeps_its_host_and_repo_after_a_mid_walk_retarget() {
     let mut to_move = Some(root.to_path_buf());
     set_after_send_hook(Some(Box::new(move || {
         if let Some(root) = to_move.take() {
-            assert!(Command::new("git")
-                .args([
+            git(
+                &root,
+                &[
                     "remote",
                     "set-url",
                     "origin",
-                    "https://forge-two.invalid/other/retargeted"
-                ])
-                .current_dir(root)
-                .status()
-                .unwrap()
-                .success());
+                    "https://forge-two.invalid/other/retargeted",
+                ],
+            );
         }
     })));
     let rows = list_issues_cached_all_for_target_as("t", &gh, root, &pin, "loom:triage", "open");

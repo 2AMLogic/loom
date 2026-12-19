@@ -132,18 +132,9 @@ pub fn workspace_root() -> Option<PathBuf> {
         return Some(root);
     }
     let cwd = std::env::current_dir().ok();
-    let common = std::process::Command::new("git")
-        .args(["rev-parse", "--git-common-dir"])
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
-    if let (Some(common), Some(cwd)) = (common, cwd.as_ref()) {
-        if let Some(parent) = cwd.join(common).parent() {
-            return Some(parent.to_path_buf());
-        }
+    let common = cwd.as_deref().and_then(crate::git_utils::git_common_dir);
+    if let Some(parent) = common.and_then(|c| c.parent().map(Path::to_path_buf)) {
+        return Some(parent);
     }
     env_dir("CLAUDE_PROJECT_DIR").or(cwd)
 }

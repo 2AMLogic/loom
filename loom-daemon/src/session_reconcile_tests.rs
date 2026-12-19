@@ -87,6 +87,7 @@ fn a_binding_needs_a_current_running_observation_of_the_recorded_private_seat() 
         volume: "private-volume".into(),
         profile: account.credential_reference.clone(),
         gh_config: None,
+        gh_gateway: None,
         session_image: None,
         extra_mounts: Vec::new(),
         mirror_binds: Vec::new(),
@@ -256,6 +257,8 @@ esac
 mod drift_tests;
 #[path = "session_reconcile_hold_tests.rs"]
 mod hold_tests;
+#[path = "session_reconcile_private_image_tests.rs"]
+mod private_image_tests;
 #[path = "session_reconcile_removal_tests.rs"]
 mod removal_tests;
 #[path = "session_reconcile_safety_tests.rs"]
@@ -277,6 +280,9 @@ impl Deref for Fake {
 #[derive(Default)]
 struct FakeState {
     containers: Mutex<HashMap<String, ContainerState>>,
+    /// Containers a private image roll created, with the original they replace
+    /// (the `loom.roll-replaces` label).
+    replaces: Mutex<HashMap<String, String>>,
     /// Workspace bind destinations per container (path parity).
     mounts: Mutex<HashMap<String, Vec<PathBuf>>>,
     /// The workspace registry the pass and `create` see.
@@ -377,6 +383,8 @@ impl FakeState {
         Ok(intended)
     }
     fn hold_if_racing_a_stop(&self) {
+        // test fake: the arm writes the hold file; nothing re-locks
+        #[allow(clippy::significant_drop_in_scrutinee)]
         if let Some(profile) = self.hold_during_start.lock().unwrap().take() {
             session_hold::write_hold(&profile, session_hold::now_unix_ms()).unwrap();
         }
@@ -402,6 +410,8 @@ impl FakeState {
     fn read(&self, containers: &mut HashMap<String, ContainerState>) {
         self.log("inspect");
         let n = self.count("inspect");
+        // test fake: the arm writes the hold file and edits locals; nothing re-locks
+        #[allow(clippy::significant_drop_in_scrutinee)]
         if let Some((at, profile)) = self.stop_on_inspect.lock().unwrap().clone() {
             if n == at {
                 session_hold::write_hold(&profile, session_hold::now_unix_ms()).unwrap();
@@ -414,6 +424,8 @@ impl FakeState {
     }
     /// The pass's one read: every container as a `docker inspect` object.
     fn snapshot(&self, registered: &[PathBuf]) -> Snapshot {
+        // test fake: the arm logs (self.calls) and returns; different mutex
+        #[allow(clippy::significant_drop_in_scrutinee)]
         if let Some(error) = self.fail_inspect.lock().unwrap().clone() {
             self.log("inspect");
             return Snapshot::Unavailable(format!("docker ps failed: {error}"));
@@ -424,8 +436,11 @@ impl FakeState {
         let map: BTreeMap<String, Observed> = containers
             .iter()
             .map(|(name, state)| {
-                let inspect =
+                let mut inspect =
                     inspect_json(name, state, mounts.get(name).map_or(&[], Vec::as_slice));
+                if let Some(original) = self.replaces.lock().unwrap().get(name) {
+                    inspect["Config"]["Labels"]["loom.roll-replaces"] = original.clone().into();
+                }
                 let observed = Observed::of(inspect, &DriftInputs::registry(registered));
                 (name.clone(), observed)
             })
@@ -458,6 +473,8 @@ impl session_image::BundleProbe for Fake {}
 
 impl ContainerRunner for Fake {
     fn inspect(&self, container: &str) -> Result<Option<ContainerState>> {
+        // test fake: the arm logs (self.calls) and bails; different mutex
+        #[allow(clippy::significant_drop_in_scrutinee)]
         if let Some(error) = self.fail_inspect.lock().unwrap().clone() {
             self.log("inspect");
             bail!("docker inspect {container} failed: {error}");
@@ -675,6 +692,7 @@ fn fake_inputs<'a>(
         index,
         is_private_clone: private,
         recover_private: &|_, _, _| Ok(()),
+        roll_private: &|_, _, _| Ok(private_workspace::Rolled::Unchanged),
         fallback_workspace: fallback,
         registered: Some(registered),
         denials_for: &|_| Ok(drift::Denials::default()),

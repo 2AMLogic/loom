@@ -287,10 +287,9 @@ pub fn read_docker_retention_config(repo_root: &Path) -> DockerRetentionConfig {
 /// Resolve whether the pass runs — precedence **env > config > default(true)**.
 #[must_use]
 pub fn resolve_enabled(config: &DockerRetentionConfig) -> bool {
-    if let Ok(v) = std::env::var(DOCKER_RETENTION_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.enabled.unwrap_or(true)
+    crate::env_flag::env_flag(DOCKER_RETENTION_ENABLE_ENV)
+        .or(config.enabled)
+        .unwrap_or(true)
 }
 
 /// Resolve how many newest tagged images survive per tracked repository —
@@ -307,10 +306,7 @@ pub fn resolve_keep_last_n(config: &DockerRetentionConfig) -> usize {
 /// Resolve the cooldown — precedence **env > config > default**.
 #[must_use]
 pub fn resolve_min_interval_secs(config: &DockerRetentionConfig) -> u64 {
-    std::env::var(DOCKER_RETENTION_MIN_INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(DOCKER_RETENTION_MIN_INTERVAL_ENV)
         .or(config.min_interval_secs)
         .unwrap_or(DEFAULT_MIN_INTERVAL_SECS)
 }

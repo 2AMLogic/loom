@@ -512,6 +512,95 @@ assert_deny "cp-mv-continuation (aw) PIN: a > inside a \`…\` span is still a l
     "echo ${BTC}cat /tmp/a > $WT_REPO/pwned-aw.txt${BTC}" "$WT_DIR"
 
 echo ""
+echo -e "${YELLOW}--- BLOCK PRE-CHECK: cp / mv separated from their operands by a TAB (#16974) ---${NC}"
+# =========================================================================
+#
+# Every row above assumes the command reaches extract_write_targets() at all.
+# It does so only when the worktree-write-confinement pre-check finds one of
+# a few literal substrings in COMMAND_ASK_SCAN, and its cp / mv triggers were
+# spelled `cp ` / `mv ` -- the command word plus a SPACE, because the bare
+# two-letter sequences are common in prose. A tab is the other blank bash
+# lexes between a command word and its operands, so `cp<TAB>src<TAB>dest`
+# failed that pattern and, holding no `>` / `tee` / `sed` / `mkdir` / `<<`
+# either, never entered the block: a copy into the main checkout from a
+# managed worktree ALLOWED -- no deny, no ask, no telemetry -- where the
+# spaced twin denies. Space and tab are the complete set of intra-command
+# blanks: a newline after the command word ends the command instead of
+# introducing an operand.
+#
+# CWD is the linked managed worktree of the issue's fixture (make_wt_repo_linked).
+
+TABC=$'\t'
+WT_TAB_REPO=$(make_wt_repo_linked)
+WT_TAB_DIR="$WT_TAB_REPO/.loom/worktrees/issue-1"
+WT_TAB_DENY_RE="BLOCKED: Bash-tool write to '${WT_TAB_REPO}/defaults/hooks/[^/']+' resolves to the main repository checkout"
+
+# --- CONTROL (ax): the issue's first row. Space-separated; denied before
+# #16974 and must keep denying after.
+assert_deny "cp-mv-continuation (ax) CONTROL: space-separated cp into the main checkout -> deny (unchanged baseline)" \
+    "cp /tmp/a $WT_TAB_REPO/defaults/hooks/p.sh" "$WT_TAB_DIR"
+
+# --- SAFETY (ay): the reported shape. cp, a TAB, two operands -> must DENY,
+# and the reason must name the real destination.
+assert_deny_reason_matches "cp-mv-continuation (ay) SAFETY: cp<TAB>src<TAB>main-checkout dest -> deny naming the destination" \
+    "cp${TABC}/tmp/a${TABC}$WT_TAB_REPO/defaults/hooks/p.sh" "$WT_TAB_DENY_RE" "$WT_TAB_DIR"
+
+# --- SAFETY (az): same via mv ------------------------------------------------
+assert_deny_reason_matches "cp-mv-continuation (az) SAFETY: mv<TAB>src<TAB>main-checkout dest -> deny naming the destination" \
+    "mv${TABC}/tmp/a${TABC}$WT_TAB_REPO/defaults/hooks/p.sh" "$WT_TAB_DENY_RE" "$WT_TAB_DIR"
+
+# --- SAFETY (ba): a flag and several tab-separated sources; the LAST operand
+# is the destination that gets named.
+assert_deny_reason_matches "cp-mv-continuation (ba) SAFETY: cp<TAB>-r<TAB>src<TAB>src<TAB>main-checkout dest -> deny naming the last operand" \
+    "cp${TABC}-r${TABC}/tmp/d1${TABC}/tmp/d2${TABC}$WT_TAB_REPO/defaults/hooks/d" "$WT_TAB_DENY_RE" "$WT_TAB_DIR"
+
+# --- SAFETY (bb): the issue's fourth row -- a TAB-separated stdin redirect
+# adds no other trigger, so this allowed before #16974.
+assert_deny_reason_matches "cp-mv-continuation (bb) SAFETY: cp<TAB>...<TAB>< <TAB>/dev/null -> deny naming the destination" \
+    "cp${TABC}/tmp/a${TABC}$WT_TAB_REPO/defaults/hooks/p.sh${TABC}<${TABC}/dev/null" "$WT_TAB_DENY_RE" "$WT_TAB_DIR"
+
+# --- PIN (bc)/(bd): an OUTPUT redirect enters the block through the `>`
+# trigger regardless, so both denied before #16974 too. They pin that the
+# destination judged is the cp destination -- not `/dev/null`, which a
+# tab-separated operator could otherwise displace into the destination slot.
+assert_deny_reason_matches "cp-mv-continuation (bc) PIN: cp<TAB>...<TAB>> <TAB>/dev/null -> deny still names the cp destination" \
+    "cp${TABC}/tmp/a${TABC}$WT_TAB_REPO/defaults/hooks/p.sh${TABC}>${TABC}/dev/null" "$WT_TAB_DENY_RE" "$WT_TAB_DIR"
+
+assert_deny_reason_matches "cp-mv-continuation (bd) PIN: cp<TAB>...<TAB>2><TAB>/dev/null -> deny still names the cp destination" \
+    "cp${TABC}/tmp/a${TABC}$WT_TAB_REPO/defaults/hooks/p.sh${TABC}2>${TABC}/dev/null" "$WT_TAB_DENY_RE" "$WT_TAB_DIR"
+
+# --- SAFETY (be): a second statement behind a `;`, so the TAB after `cp` is
+# the only thing keeping the command out of the block.
+assert_deny "cp-mv-continuation (be) SAFETY: echo; cp<TAB>src<TAB>main-checkout dest -> deny" \
+    "echo x; cp${TABC}/tmp/a${TABC}$WT_TAB_REPO/defaults/hooks/p.sh" "$WT_TAB_DIR"
+
+# --- SAFETY (bf): the TAB form across a backslash-newline continuation -----
+assert_deny "cp-mv-continuation (bf) SAFETY: cp<TAB>src<TAB>\\ + newline + main-checkout dest -> deny" \
+    "cp${TABC}/tmp/a${TABC}\\
+$WT_TAB_REPO/defaults/hooks/p.sh" "$WT_TAB_DIR"
+
+# --- PARITY (bg)-(bi): a TAB must widen the trigger only. A destination that
+# is legitimate behind spaces -- the acting worktree, /tmp -- stays legitimate
+# behind tabs.
+assert_allow "cp-mv-continuation (bg) PARITY: cp<TAB>src<TAB>own-worktree dest -> allow" \
+    "cp${TABC}/tmp/a${TABC}$WT_TAB_DIR/src/p.sh" "$WT_TAB_DIR"
+
+assert_allow "cp-mv-continuation (bh) PARITY: cp<TAB>src<TAB>/tmp dest -> allow" \
+    "cp${TABC}/tmp/a${TABC}/tmp/loom-tab-dest-bh.sh" "$WT_TAB_DIR"
+
+assert_allow "cp-mv-continuation (bi) PARITY: mv<TAB>src<TAB>own-worktree dest -> allow" \
+    "mv${TABC}/tmp/a${TABC}$WT_TAB_DIR/src/p.sh" "$WT_TAB_DIR"
+
+# --- PIN (bj)/(bk): the letters cp / mv in prose with no blank after them
+# engage nothing. Both allowed before #16974; the differential sweep is what
+# proves the pre-check itself stayed quiet on them.
+assert_allow "cp-mv-continuation (bj) PIN: prose holding the letters cp / mv with no blank after them -> allow" \
+    "echo cpr${TABC}mvn${TABC}scpv${TABC}amvax${TABC}are-words" "$WT_TAB_DIR"
+
+assert_allow "cp-mv-continuation (bk) PIN: cp at the very end of the command, no operand -> allow" \
+    "echo about to run: cp" "$WT_TAB_DIR"
+
+echo ""
 
 # =========================================================================
 

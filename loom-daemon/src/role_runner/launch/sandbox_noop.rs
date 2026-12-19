@@ -38,6 +38,13 @@
 //!    affected; they never reach the walk.
 //! 3. Account health is untouched: `SANDBOX_UNAVAILABLE` records no hold and
 //!    no `last_success` (`tokens_pool::health`).
+//! 4. The seat the tick ran on is held (`tokens_pool::sandbox_seat_hold`,
+//!    #14455/#14500) — by `provider_health_feedback`, the seam that holds the
+//!    verified account, exactly as the sweep path arms it. A role pinned to
+//!    Codex never reaches the walk, so this is what makes its next tick draw
+//!    another seat instead of the same broken one. The hold ends when it ages
+//!    out, when a tick on that seat runs a command, or when an operator
+//!    restarts the seat's session (`accounts session start`).
 //!
 //! A Codex tick whose terminal record is `SUCCESS` **and** whose region shows
 //! a shell command that ran to a ` succeeded in` result proves the sandbox
@@ -48,9 +55,7 @@
 //! sandbox registry lock with no exec echoed, and they must not clear a hold a
 //! real no-op armed.
 
-use super::super::read_role_log;
 use crate::tokens_pool::TerminalClassification;
-use std::path::Path;
 
 /// Leading text of every no-op failure detail, so the daemon log, the
 /// `role_tick.outcome` record and `fleet-check` can count these ticks
@@ -75,18 +80,19 @@ pub(super) enum Verdict {
     NoOpinion,
 }
 
-/// Pure core of [`detect`]: classify `contents` (the whole role log) for the
-/// tick whose header carries `tick_anchor`.
+/// Pure classifier: inspect `contents` (this tick's appended slice of the role
+/// log) for the tick whose header carries `tick_anchor`.
 pub(super) fn verdict_in(contents: &str, runtime: &str, tick_anchor: &str) -> Verdict {
     if runtime != "codex" || tick_anchor.is_empty() {
         return Verdict::NoOpinion;
     }
-    let Some(result) = crate::sweep_registry::parse_terminal_result_after(contents, tick_anchor)
+    let Some(region) = super::super::model_resolution::role_log_section(contents, tick_anchor)
     else {
         return Verdict::NoOpinion;
     };
-    // `parse_terminal_result_after` already proved the anchor is present.
-    let region = contents.rfind(tick_anchor).map_or("", |at| &contents[at..]);
+    let Some(result) = crate::sweep_registry::parse_terminal_result_in(region) else {
+        return Verdict::NoOpinion;
+    };
     match result.category {
         TerminalClassification::SandboxUnavailable => {
             let shape = region
@@ -123,23 +129,6 @@ fn describe(runtime: &str, shape: &str) -> String {
          call, so nothing ran ({shape}) — reported as a failed tick, not a success; {runtime} \
          is passed over by the preference walk until the hold ages out (#10003, cause #9979)"
     )
-}
-
-/// Filesystem wrapper over [`verdict_in`] for a just-exited-0 tick. An
-/// unreadable log is no opinion, never a failure.
-pub(super) fn detect(
-    log_path: &Path,
-    admission: Option<&crate::runtime_admission::ResolvedRuntime>,
-    tick_anchor: &str,
-) -> Verdict {
-    let Some(admission) = admission else {
-        return Verdict::NoOpinion;
-    };
-    // Cheap pre-check before reading a potentially large role log.
-    if admission.runtime != "codex" {
-        return Verdict::NoOpinion;
-    }
-    verdict_in(&read_role_log(log_path), &admission.runtime, tick_anchor)
 }
 
 /// Apply a verdict's side effect on the host-wide sandbox hold and return the

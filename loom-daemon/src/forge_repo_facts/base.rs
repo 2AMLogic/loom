@@ -13,23 +13,13 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::git_utils::checkout_facts::{stamp, FileStamp};
 use crate::write_scope::target::{gh_target, nwo_from_repo_arg, parse_remote_config, Remote};
 
 use super::{state, GhRepoEnv};
 
 /// Deadline for one resolver `git` child.
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// `(dev, inode, length, mtime in ns)` of one file — enough to see a
-/// rewrite: git writes config through a lock file and a rename, so even a
-/// same-length edit moves the inode and the mtime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct FileStamp {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime_ns: i128,
-}
 
 /// What a resolved base repo depends on: every config file git read (system,
 /// global, includes, the repo's own `config` and `config.worktree`, present
@@ -45,34 +35,6 @@ impl ConfigFp {
     /// Re-stat every file (no fork) and compare.
     pub(crate) fn still_valid(&self, gh_repo: Option<&str>) -> bool {
         self.gh_repo.as_deref() == gh_repo && self.files.iter().all(|(p, s)| stamp(p) == *s)
-    }
-}
-
-fn stamp(path: &Path) -> Option<FileStamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some(FileStamp {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            len: meta.len(),
-            mtime_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let mtime_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos() as i128);
-        Some(FileStamp {
-            dev: 0,
-            ino: 0,
-            len: meta.len(),
-            mtime_ns,
-        })
     }
 }
 
@@ -305,18 +267,11 @@ pub(crate) fn base_repo(root: &Path, env: GhRepoEnv) -> Option<BaseRepo> {
 }
 
 /// `origin`'s `(host, owner/repo)` as `git remote get-url origin` reports it
-/// (insteadOf applied), memoised per root until the fingerprint changes.
-/// Only successes are memoised, as before.
+/// (insteadOf applied). The effective URL is the shared per-checkout one
+/// (#16638) — cached there on the config files it was read from, so an
+/// origin moved with `git remote set-url` is seen without a restart — and
+/// only the parsing happens here.
 pub(crate) fn origin_identity(root: &Path) -> Option<(String, String)> {
-    let key = root.to_path_buf();
-    if let Some((fp, v)) = state::with(|s| s.origin_memo.get(&key).cloned()) {
-        if fp.still_valid(None) {
-            return Some(v);
-        }
-    }
-    let snap = snapshot(root, None)?;
-    let url = git(root, &["remote", "get-url", "origin"])?;
-    let resolved = crate::forge_etag_store::parse_remote_url(&String::from_utf8_lossy(&url))?;
-    state::with(|s| s.origin_memo.insert(key, (snap.fp, resolved.clone())));
-    Some(resolved)
+    let url = crate::git_utils::origin_url_bounded(root, GIT_TIMEOUT)?;
+    crate::forge_etag_store::parse_remote_url(&url)
 }

@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 
-use super::claude_seat::{seat_root, CONTAINER_CLAUDE_HOME};
+use super::claude_seat::{seat_root as claude_seat_root, CONTAINER_CLAUDE_HOME};
+use super::opencode_seat::{seat_root as opencode_seat_root, CONTAINER_SEAT_ROOT};
 use super::paths::{codex_profile_root, per_repo_tokens_dir, shared_tokens_dir};
 use super::private_workspace::bundle::CONTROL_ROOT;
 use super::session_image::ExtraMount;
@@ -111,8 +112,9 @@ fn normalize_source(path: &Path) -> Result<PathBuf> {
 /// * **Container target** — never shadows, and is never shadowed-by-or-
 ///   nested-in, the workspace mounts (path parity), the `CODEX_HOME`
 ///   profile (whose three control files are read-only mount points), the
-///   Claude seat home ([`CONTAINER_CLAUDE_HOME`]), the sealed control
-///   bundle ([`CONTROL_ROOT`]), or a credential path.
+///   Claude seat home ([`CONTAINER_CLAUDE_HOME`]), the OpenCode seat root
+///   ([`CONTAINER_SEAT_ROOT`]), the sealed control bundle
+///   ([`CONTROL_ROOT`]), or a credential path.
 /// * **Among themselves** — no two extra mounts overlap: Docker mounts
 ///   them in argv order, so a nested pair would make one of the two
 ///   silently not what the operator asked for.
@@ -156,6 +158,7 @@ pub fn check_extra_mount_denials(
         .collect();
     forbidden.push(PathBuf::from(CONTAINER_CODEX_HOME));
     forbidden.push(PathBuf::from(CONTAINER_CLAUDE_HOME));
+    forbidden.push(PathBuf::from(CONTAINER_SEAT_ROOT));
     forbidden.push(PathBuf::from(CONTROL_ROOT));
     let mut destinations: Vec<PathBuf> = Vec::with_capacity(mounts.len());
     for mount in mounts {
@@ -264,7 +267,8 @@ fn check_configured_extra_mounts(
     let mut accounts = vec![per_repo_tokens_dir(workspace)];
     accounts.extend(shared_tokens_dir());
     accounts.extend(codex_profile_root());
-    accounts.extend(seat_root());
+    accounts.extend(claude_seat_root());
+    accounts.extend(opencode_seat_root());
     check_extra_mount_denials(
         mounts,
         denials.home.as_deref(),

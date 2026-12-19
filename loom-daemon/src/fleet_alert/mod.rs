@@ -172,15 +172,6 @@ impl Default for Settings {
     }
 }
 
-fn env_u64(name: &str) -> Option<u64> {
-    std::env::var(name)
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .filter(|n| *n > 0)
-}
-
 impl Settings {
     /// Resolve from an `autonomous.fleetAlert` block (or `None`) plus env.
     #[must_use]
@@ -199,14 +190,14 @@ impl Settings {
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(d.enabled),
         };
-        let hours = env_u64(REMINDER_HOURS_ENV)
+        let hours = crate::env_flag::env_positive::<u64>(REMINDER_HOURS_ENV)
             .or_else(|| cfg("reminderHours").filter(|n| *n > 0))
             .unwrap_or(DEFAULT_REMINDER_HOURS);
-        let debounce = env_u64(DEBOUNCE_ENV)
+        let debounce = crate::env_flag::env_positive::<u64>(DEBOUNCE_ENV)
             .or_else(|| cfg("debounceTicks").filter(|n| *n > 0))
             .and_then(|n| u32::try_from(n).ok())
             .unwrap_or(DEFAULT_DEBOUNCE_TICKS);
-        let interval = env_u64(INTERVAL_ENV)
+        let interval = crate::env_flag::env_positive::<u64>(INTERVAL_ENV)
             .or_else(|| cfg("intervalSecs").filter(|n| *n > 0))
             .unwrap_or(DEFAULT_INTERVAL_SECS);
         Self {

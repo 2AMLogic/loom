@@ -51,7 +51,7 @@ fn parents_from_records_keeps_stackable_pinnable_records_newest_first() {
 
 #[test]
 fn defer_dedupe_matches_both_this_pass_and_the_shell_body() {
-    // The shell's byte-frozen deferral (stacked_reconcile's defer_comment).
+    // The shell's byte-frozen deferral (the retired stacked-reconcile verb's defer_comment).
     let shell = crate::merge_pr::reconcile::defer_comment("905", "7", "feature/issue-904", "T");
     assert!(defer_already_posted(std::slice::from_ref(&shell), "feature/issue-904", 7));
     // This pass's own body.
@@ -515,10 +515,8 @@ fn a_child_cut_from_a_mid_branch_parent_commit_does_not_match() {
     assert_ne!(a1, a2);
 }
 
-/// A Builder-active child (loom:building + a live lease) gets its rebase
-/// DEFERRED with one comment and nothing pushed — the stacked-reconcile
-/// decision — and neither this pass's nor the shell's earlier deferral is
-/// duplicated on a later tick.
+/// When a Builder holds the child's lease, two ticks leave its head and base
+/// in place and post the manual reconciliation command just once.
 #[test]
 fn builder_active_child_defers_once_and_pushes_nothing() {
     let fx = Fixture::new();
@@ -570,8 +568,8 @@ fn builder_active_child_defers_once_and_pushes_nothing() {
     assert_eq!(fx.origin_rev(B), b);
 }
 
-/// The deferral the SHELL's own post-merge pass posted suppresses this pass's
-/// deferral too — script-then-tick converges on one comment (overlap).
+/// A deferral left by the retired shell pass suppresses a duplicate on the
+/// next daemon tick.
 #[test]
 fn a_shell_deferral_suppresses_the_daemon_deferral() {
     let fx = Fixture::new();
@@ -997,8 +995,7 @@ fn a_replay_the_rebase_guard_empties_is_flagged_and_nothing_is_pushed() {
     assert_eq!(worktree_count(&fx.repo), 1, "the scratch worktree is removed");
 }
 
-/// An already-reconciled child (rebased by the shell or by hand after the
-/// merge) contains the merge commit and is left entirely alone.
+/// A child that already contains the merge commit needs no further restack.
 #[test]
 fn an_already_reconciled_child_is_untouched() {
     let fx = Fixture::new();
@@ -1007,7 +1004,7 @@ fn an_already_reconciled_child_is_untouched() {
     fx.clone_repo();
     let squash = fx.advance_main("a.txt", "parent\n");
     run(&fx.author, &["push", "-q", "origin", "--delete", A]);
-    // The shell's reconcile-stack.sh already replayed the child onto main.
+    // Model an operator who already replayed the child onto main.
     run(&fx.author, &["checkout", "-q", "-B", B, "main"]);
     commit_file(&fx.author, "b.txt", "child\n", "child rebased");
     run(&fx.author, &["push", "-q", "-f", "origin", &format!("{B}:{B}")]);

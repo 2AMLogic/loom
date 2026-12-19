@@ -54,7 +54,7 @@ pub(crate) fn branch_holders_checked(repo_root: &Path) -> Option<HashMap<String,
             }
         }
     }
-    let common = common_git_dir(repo_root)?;
+    let common = crate::git_utils::git_common_dir(repo_root)?;
     for (dir, owner) in admin_dirs(&common)? {
         let owner = owner.unwrap_or_else(|| dir.clone());
         for b in in_progress_branches_in(&dir) {
@@ -62,27 +62,6 @@ pub(crate) fn branch_holders_checked(repo_root: &Path) -> Option<HashMap<String,
         }
     }
     Some(holders)
-}
-
-/// Absolute common git directory of the repository at `repo_root`.
-fn common_git_dir(repo_root: &Path) -> Option<PathBuf> {
-    let out = Command::new("git")
-        .args(["rev-parse", "--git-common-dir"])
-        .current_dir(repo_root)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if raw.is_empty() {
-        return None;
-    }
-    Some(if Path::new(&raw).is_absolute() {
-        PathBuf::from(raw)
-    } else {
-        repo_root.join(raw)
-    })
 }
 
 /// Every git-state directory of the repository: the common dir itself and each

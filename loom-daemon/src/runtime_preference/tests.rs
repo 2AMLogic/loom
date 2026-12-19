@@ -725,6 +725,7 @@ fn an_exhausted_claude_pool_falls_through_instead_of_holding() {
         resolution,
         backstop: None,
         draw: None,
+        escalation: None,
     }
     .marker_line()
     .unwrap();
@@ -1228,6 +1229,7 @@ fn dispatch_resolve(root: &Path, role: &str) -> Decision {
     let context = super::DispatchContext {
         intent: ceiling::Intent::Dispatch,
         role_tick: false,
+        ..Default::default()
     };
     super::resolve_runtime_for(root, role, None, 0, context).unwrap()
 }
@@ -1495,6 +1497,9 @@ fn resolve_for_dispatch_hands_the_slot_to_the_launch_and_the_next_dispatch_sees_
 
 #[path = "session_down_tests.rs"]
 mod session_down;
+
+#[path = "seat_readiness_tests.rs"]
+mod seat_readiness;
 
 /// #13916: a containment refusal names its obligation in both the dispatch
 /// diagnostic (uncapped) and the preference marker (capped, one line), not

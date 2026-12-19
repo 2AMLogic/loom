@@ -12,14 +12,16 @@
 //!
 //! # Counted attempts: the host-local ledger
 //!
-//! A session that ran and left no usable review — [`WithheldClass::OutputMissing`],
+//! An attempt that left no posted review — [`WithheldClass::OutputMissing`],
 //! [`WithheldClass::VerdictInvalid`], [`WithheldClass::VerdictPlaceholder`],
-//! or a launched [`WithheldClass::InvocationFailed`] whose class the PR may
-//! have caused (a timeout, an exit code, a refusal; [`counts_toward_cap`]) —
-//! is one **counted attempt** for its `(repo, pr, head, key)`. At most
-//! [`MAX_COUNTED_ATTEMPTS_PER_WINDOW`] counted attempts are dispatched per
-//! `(repo, pr, head, key)` in any trailing [`ATTEMPT_WINDOW_HOURS`]: once that
-//! many are on record the key is **capped** and not dispatched until the
+//! a [`WithheldClass::VerdictTooLong`] review (too long to post whole), a
+//! launched [`WithheldClass::InvocationFailed`] whose class the PR may
+//! have caused (a timeout, an exit code, a refusal; [`counts_toward_cap`]), or
+//! a [`WithheldClass::PostFailed`] key (#15329) — is one **counted attempt**
+//! for its `(repo, pr, head, key)`. At
+//! most [`MAX_COUNTED_ATTEMPTS_PER_WINDOW`] counted attempts are dispatched
+//! per `(repo, pr, head, key)` in any trailing [`ATTEMPT_WINDOW_HOURS`]: once
+//! that many are on record the key is **capped** and not dispatched until the
 //! oldest of them ages out, or at once on a new head (records name the head
 //! they were counted at). The ledger is a small JSON file per workspace,
 //! [`ledger_path`], written atomically. Nothing is posted to the PR.
@@ -42,9 +44,12 @@
 //!   a launched session that failed with an account, pool, credential or
 //!   host class ([`is_host_failure_class`]), or one the role timeout stopped
 //!   on a saturated host ([`AttemptFailure::HostLoad`]): the key, for that
-//!   repo;
-//! - a forge post that failed ([`WithheldClass::PostFailed`]): that
-//!   `(repo, pr, head, key)` only.
+//!   repo.
+//!
+//! A post failure ([`WithheldClass::PostFailed`]) is a counted attempt
+//! instead (#15329, reversing amendment D1): a parsed review the forge would
+//! not take costs its session again on every retry, and a dispatch withheld
+//! on an unread re-read is the same class, so it counts too.
 //!
 //! A version roll stopping a session is neither counted nor backed off.
 //! Backoffs reset with the daemon.
@@ -97,28 +102,33 @@ pub fn ledger_path(root: &Path) -> PathBuf {
         .join("attempts.json")
 }
 
-/// Whether a withheld key is a counted attempt: the session ran and left no
-/// usable review. That is every [`WithheldClass::OutputMissing`],
-/// [`WithheldClass::VerdictInvalid`] and [`WithheldClass::VerdictPlaceholder`],
-/// and an [`WithheldClass::InvocationFailed`] session that launched and failed
-/// with a class the PR may have caused — `timeout-ceiling`, an `exit-<n>`,
-/// `runtime-fatal`, `model-refusal`, `killed-by-signal`, an unclassified
-/// failure — so a head whose session always fails that way is still bounded
-/// (#15315 scope 4). Never counted: launch refusals and pre-launch failures,
-/// a launched host failure ([`is_host_failure_class`]), a timeout on a
-/// saturated host ([`AttemptFailure::HostLoad`]), a version-roll stop, and a
-/// post failure (amendment D1).
+/// Whether a withheld key is a counted attempt. That is every
+/// [`WithheldClass::OutputMissing`], [`WithheldClass::VerdictInvalid`] and
+/// [`WithheldClass::VerdictPlaceholder`], every [`WithheldClass::VerdictTooLong`]
+/// (a review too long to post whole is one the PR will likely get again,
+/// #16143), an [`WithheldClass::InvocationFailed`] session that launched and
+/// failed with a class the PR may have caused — `timeout-ceiling`, an
+/// `exit-<n>`, `runtime-fatal`, `model-refusal`, `killed-by-signal`, an
+/// unclassified failure — so a head whose session always fails that way is
+/// still bounded (#15315 scope 4), and every [`WithheldClass::PostFailed`]
+/// (#15329): a parsed review the forge would not take costs its session
+/// again on every retry, and a dispatch withheld on an unread re-read is the
+/// same class. Never counted: launch refusals and pre-launch failures, a
+/// launched host failure ([`is_host_failure_class`]), a timeout on a
+/// saturated host ([`AttemptFailure::HostLoad`]) and a version-roll stop.
 #[must_use]
 pub fn counts_toward_cap(class: WithheldClass, failure: Option<&AttemptFailure>) -> bool {
     match class {
         WithheldClass::OutputMissing
         | WithheldClass::VerdictInvalid
-        | WithheldClass::VerdictPlaceholder => true,
+        | WithheldClass::VerdictPlaceholder
+        | WithheldClass::VerdictTooLong
+        | WithheldClass::PostFailed => true,
         WithheldClass::InvocationFailed => matches!(
             failure,
             Some(AttemptFailure::Launched(c)) if !c.as_deref().is_some_and(is_host_failure_class)
         ),
-        WithheldClass::PreLaunchFailed | WithheldClass::PostFailed => false,
+        WithheldClass::PreLaunchFailed => false,
     }
 }
 
@@ -178,10 +188,11 @@ pub fn backoff_for(class: WithheldClass, failure: Option<&AttemptFailure>) -> Ba
             Some(AttemptFailure::HostLoad | AttemptFailure::Launched(Some(_))) => Backoff::Key,
             _ => Backoff::Pr,
         },
-        WithheldClass::PostFailed => Backoff::Pr,
-        WithheldClass::OutputMissing
+        WithheldClass::PostFailed
+        | WithheldClass::OutputMissing
         | WithheldClass::VerdictInvalid
-        | WithheldClass::VerdictPlaceholder => Backoff::None,
+        | WithheldClass::VerdictPlaceholder
+        | WithheldClass::VerdictTooLong => Backoff::None,
     }
 }
 
@@ -338,9 +349,11 @@ fn pin_id(pin: &Pin) -> PinId {
 }
 
 /// What the lane remembers between passes, in process memory: the
-/// pinned-instruction cache, the backoffs and ledger records whose save
-/// failed. One per process ([`process_memory`]), shared by every root and
-/// locked only briefly, never across a session (critique A9).
+/// pinned-instruction cache, the backoffs, ledger records whose save
+/// failed and what selection settled about each PR at its head
+/// ([`super::ratification_settled`], #15864). One per process
+/// ([`process_memory`]), shared by every root and locked only briefly, never
+/// across a session or a forge read (critique A9).
 #[derive(Debug, Default)]
 pub struct LaneMemory {
     /// Pinned instruction bodies: content at a full 40-hex commit never
@@ -350,12 +363,21 @@ pub struct LaneMemory {
     pin_backoff: HashMap<PinId, DateTime<Utc>>,
     /// `(repo, key)` after a launch refusal or a host failure, until when.
     key_backoff: HashMap<(String, Key), DateTime<Utc>>,
-    /// `(repo, pr, head, key)` after a post failure or an uncounted session
-    /// failure, until when.
+    /// `(repo, pr, head, key)` after an uncounted session failure with no
+    /// evidence of how it failed ([`Backoff::Pr`]), until when.
     pr_backoff: HashMap<(String, u64, String, Key), DateTime<Utc>>,
     /// Ledger records whose save failed, by ledger path: merged into the
     /// next load so a host still stops at the cap when the disk refuses.
     unsaved: HashMap<PathBuf, Vec<AttemptRecord>>,
+    /// What selection settled about each `(repo, pr, head)`, so an unchanged
+    /// PR is not read again on every tick (#15864).
+    pub(super) settled: super::ratification_settled::SettledMemo,
+    /// `(repo, pr, head)` -> the listing's `updated_at` the PR's comments were last
+    /// read under (#17493): a PR the predicate passed over is read for an
+    /// operator's request again once the listing shows a later one.
+    pub(super) thread_read_at: HashMap<(String, u64, String), String>,
+    /// Idempotent terminal records the forge has not acknowledged yet.
+    pub(super) request_receipts: HashMap<(String, u64, String), Vec<String>>,
 }
 
 /// One key of one candidate PR, as the backoffs key it.
@@ -404,19 +426,30 @@ impl LaneMemory {
         }
     }
 
-    /// Drop expired backoffs and, when `current` is given, `repo`'s per-PR
-    /// backoffs whose `(pr, head)` is not in it (critique A10).
+    /// Drop expired backoffs and settled verdicts and, when the sets are
+    /// given, `repo`'s per-PR backoffs whose `(pr, head)` is not in
+    /// `current` and verdicts whose `(pr, head, base)` is not in
+    /// `at_bases` (critique A10).
     pub fn prune(
         &mut self,
         repo: &str,
         now: DateTime<Utc>,
         current: Option<&HashSet<(u64, String)>>,
+        at_bases: Option<&HashSet<(u64, String, Option<String>)>>,
     ) {
         self.pin_backoff.retain(|_, until| *until > now);
         self.key_backoff.retain(|_, until| *until > now);
         self.pr_backoff.retain(|(r, pr, head, _), until| {
             *until > now && (r != repo || current.is_none_or(|c| c.contains(&(*pr, head.clone()))))
         });
+        // A PR the forge no longer lists open is forgotten; its thread is
+        // read afresh if it is listed again.
+        let still_open = |(r, pr, head): &(String, u64, String)| {
+            r != repo || current.is_none_or(|c| c.contains(&(*pr, head.clone())))
+        };
+        self.thread_read_at.retain(|slot, _| still_open(slot));
+        self.request_receipts.retain(|slot, _| still_open(slot));
+        self.settled.prune(repo, now, at_bases);
     }
 
     /// Records kept for `path` because their save failed.
@@ -491,6 +524,12 @@ impl InstructionSource for CachedInstructions<'_> {
         let v = self.inner.repo_is_private(repo);
         self.visibility.borrow_mut().insert(repo.to_string(), v);
         v
+    }
+
+    /// Not cached (#17448): the central rubric is read once per session
+    /// launch, and a target rubric once per head — nothing a pass repeats.
+    fn blob_sha(&self, repo: &str, commit: &str, path: &str) -> Result<Option<String>, String> {
+        self.inner.blob_sha(repo, commit, path)
     }
 }
 

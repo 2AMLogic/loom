@@ -48,8 +48,10 @@ fn restore_once(role: StepRole, item: u32) -> String {
     let dir = tempfile::tempdir().unwrap();
     let claim = role.claim_label().unwrap_or("loom:pr");
     let (gh, log) = fake_gh(dir.path(), "open", &format!("\"{claim}\""));
-    let registry = registry_with(&gh, dir.path());
-    let release = registry.restore_step_claim(item, role, "step-x").unwrap();
+    let mut registry = registry_with(&gh, dir.path());
+    let release = registry
+        .restore_step_claim(item, role, "step-x", Utc::now())
+        .unwrap();
     assert_eq!(release, ClaimRelease::Released);
     std::fs::read_to_string(log).unwrap_or_default()
 }
@@ -115,11 +117,11 @@ fn builder_step_restores_building_to_issue_through_the_shared_release() {
 fn builder_step_with_an_open_pr_keeps_building_even_with_the_veto_switched_off() {
     let dir = tempfile::tempdir().unwrap();
     let (gh, log) = fake_gh(dir.path(), "open", "\"loom:building\"");
-    let registry = registry_with(&gh, dir.path());
+    let mut registry = registry_with(&gh, dir.path());
     registry.record_open_pr_memo(506, OpenPrProbe::Open(9506));
     let prior = std::env::var(crate::release_veto::OPEN_PR_VETO_ENV).ok();
     std::env::set_var(crate::release_veto::OPEN_PR_VETO_ENV, "0");
-    let release = registry.restore_step_claim(506, StepRole::Builder, "step-x");
+    let release = registry.restore_step_claim(506, StepRole::Builder, "step-x", Utc::now());
     match prior {
         Some(v) => std::env::set_var(crate::release_veto::OPEN_PR_VETO_ENV, v),
         None => std::env::remove_var(crate::release_veto::OPEN_PR_VETO_ENV),
@@ -199,8 +201,10 @@ fn release_with(role: StepRole, item: u32, labels: Option<&str>) -> (ClaimReleas
         Some(l) => fake_gh(dir.path(), "open", l),
         None => fake_gh_unreadable(dir.path()),
     };
-    let registry = registry_with(&gh, dir.path());
-    let release = registry.restore_step_claim(item, role, "step-x").unwrap();
+    let mut registry = registry_with(&gh, dir.path());
+    let release = registry
+        .restore_step_claim(item, role, "step-x", Utc::now())
+        .unwrap();
     let edits = std::fs::read_to_string(log)
         .unwrap_or_default()
         .lines()
@@ -268,6 +272,289 @@ fn a_builder_step_with_a_failed_read_writes_nothing() {
     let (release, edits) = release_with(StepRole::Builder, 606, None);
     assert_eq!(release, ClaimRelease::Untouched);
     assert!(edits.is_empty(), "{edits:?}");
+}
+
+/// #15818: the marker is a step's own only if it was written during the step.
+/// It is untracked and outlives its pass, and an earlier pass's must not turn
+/// a later crash into a no-op.
+#[test]
+#[serial_test::serial]
+fn a_marker_counts_only_for_the_step_that_wrote_it() {
+    use std::time::{Duration, SystemTime};
+    let dir = tempfile::tempdir().unwrap();
+    let worktree = dir.path().join(".loom/worktrees/issue-701");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let now = Utc::now();
+    let started = now - chrono::Duration::minutes(20);
+    assert_eq!(step_noop_marker(dir.path(), 701, started), None);
+    let marker = worktree.join(".no-changes-needed");
+    std::fs::write(&marker, "Bug is already fixed on main").unwrap();
+    assert_eq!(step_noop_marker(dir.path(), 701, started), Some(worktree.clone()));
+    // A step that started after the marker was written: not its marker, give
+    // or take the clock slack.
+    assert_eq!(step_noop_marker(dir.path(), 701, now + chrono::Duration::minutes(5)), None);
+    assert_eq!(
+        step_noop_marker(dir.path(), 701, now + chrono::Duration::seconds(30)),
+        Some(worktree.clone())
+    );
+    // An earlier pass's marker, by its time.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&marker)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(3600))
+        .unwrap();
+    assert_eq!(step_noop_marker(dir.path(), 701, started), None);
+    // An empty marker is still the signal; only its note is absent.
+    std::fs::write(&marker, "").unwrap();
+    assert_eq!(step_noop_marker(dir.path(), 701, started), Some(worktree.clone()));
+    // Another issue's worktree does not answer.
+    assert_eq!(step_noop_marker(dir.path(), 702, started), None);
+}
+
+/// #15881: the probe reads the worktree where `worktree.sh` made it — under
+/// the configured root, namespaced by repo basename — so a marker there is
+/// the step's own, and one at the historical `.loom/worktrees` path is not.
+#[test]
+#[serial_test::serial]
+fn a_marker_is_found_under_an_overridden_worktree_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("my-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let over = dir.path().join("ext");
+    std::fs::create_dir_all(&over).unwrap();
+    let _env = crate::env_test_support::EnvGuard::set("LOOM_WORKTREE_ROOT", &over);
+    let started = Utc::now() - chrono::Duration::minutes(1);
+    assert_eq!(step_noop_marker(&repo, 705, started), None);
+    let literal = repo.join(".loom/worktrees/issue-705");
+    std::fs::create_dir_all(&literal).unwrap();
+    std::fs::write(literal.join(".no-changes-needed"), "not this one").unwrap();
+    assert_eq!(step_noop_marker(&repo, 705, started), None);
+    let worktree = over.join("my-repo").join("issue-705");
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::write(worktree.join(".no-changes-needed"), "Bug is already fixed on main").unwrap();
+    assert_eq!(step_noop_marker(&repo, 705, started), Some(worktree.clone()));
+}
+
+/// #15881: a relative override is no override — the resolver's fallback is
+/// the probe's, so the marker is read under the default root.
+#[test]
+#[serial_test::serial]
+fn a_relative_worktree_root_override_falls_back_to_the_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("my-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let _env = crate::env_test_support::EnvGuard::set("LOOM_WORKTREE_ROOT", "relative/path");
+    let worktree = repo.join(".loom/worktrees/issue-709");
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::write(worktree.join(".no-changes-needed"), "nothing to do").unwrap();
+    let started = Utc::now() - chrono::Duration::minutes(1);
+    assert_eq!(step_noop_marker(&repo, 709, started), Some(worktree.clone()));
+}
+
+/// #15881: a Builder step's marker is found where its worktree was made, so
+/// on an overridden root the release is the same no-op as on the default.
+#[test]
+#[serial_test::serial]
+fn a_marker_only_builder_step_is_released_as_a_noop_under_an_overridden_root() {
+    use crate::step_dispatch::outcome_ledger::PostState;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("my-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let over = dir.path().join("ext");
+    std::fs::create_dir_all(&over).unwrap();
+    let _env = crate::env_test_support::EnvGuard::set("LOOM_WORKTREE_ROOT", &over);
+    let worktree = over.join("my-repo").join("issue-708");
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::write(worktree.join(".no-changes-needed"), "Bug is already fixed on main").unwrap();
+    let (gh, log) = fake_gh(dir.path(), "open", "\"loom:building\"");
+    let mut registry = registry_with(&gh, &repo);
+    registry.set_noop_cooldown_config(NoopCooldownConfig {
+        hold_threshold: 0,
+        ..NoopCooldownConfig::default()
+    });
+    let release = registry
+        .restore_step_claim(708, StepRole::Builder, "step-builder-708-1", Utc::now())
+        .unwrap();
+    assert_eq!(release, ClaimRelease::Released);
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert!(
+        calls.contains("issue edit 708 --remove-label loom:building --add-label loom:issue"),
+        "{calls}"
+    );
+    assert!(registry.noop_release_covers_dispatch(708, "step-builder-708-1"));
+    assert_eq!(
+        registry.noop_cooldown[&708].reason.as_deref(),
+        Some("Bug is already fixed on main")
+    );
+    let post = crate::sweep_registry::step_spawn::ended::take_post(&repo, "step-builder-708-1");
+    assert_eq!(
+        post,
+        Some(Some(PostState {
+            moved: false,
+            closed: false,
+            claim_held: false,
+            noop_marker: true,
+        }))
+    );
+}
+
+/// #15818: a Builder step that wrote its marker and exited with the claim
+/// still on is released as a no-op: `loom:building` for `loom:issue`, the
+/// no-op release recorded for the dispatch, and a post-state the ledger
+/// classifies as `noop` although the label was on the issue when it was read.
+#[test]
+#[serial_test::serial]
+fn a_marker_only_builder_step_is_released_as_a_noop() {
+    use crate::step_dispatch::outcome_ledger::PostState;
+    let dir = tempfile::tempdir().unwrap();
+    let worktree = dir.path().join(".loom/worktrees/issue-703");
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::write(worktree.join(".no-changes-needed"), "Bug is already fixed on main").unwrap();
+    let (gh, log) = fake_gh(dir.path(), "open", "\"loom:building\"");
+    let mut registry = registry_with(&gh, dir.path());
+    // The hold's streak is not under test; its forge read is not faked.
+    registry.set_noop_cooldown_config(NoopCooldownConfig {
+        hold_threshold: 0,
+        ..NoopCooldownConfig::default()
+    });
+    let release = registry
+        .restore_step_claim(703, StepRole::Builder, "step-builder-703-1", Utc::now())
+        .unwrap();
+    assert_eq!(release, ClaimRelease::Released);
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert!(
+        calls.contains("issue edit 703 --remove-label loom:building --add-label loom:issue"),
+        "{calls}"
+    );
+    // Recorded for this dispatch, as `record-noop-release.sh` records a
+    // sweep's: the #8912 carve-outs see it, the window is armed, and the
+    // reason is the marker's text.
+    assert!(registry.noop_release_covers_dispatch(703, "step-builder-703-1"));
+    assert!(registry.noop_cooldown_remaining(703, Utc::now()).is_some());
+    assert_eq!(
+        registry.noop_cooldown[&703].reason.as_deref(),
+        Some("Bug is already fixed on main")
+    );
+    let post =
+        crate::sweep_registry::step_spawn::ended::take_post(dir.path(), "step-builder-703-1");
+    assert_eq!(
+        post,
+        Some(Some(PostState {
+            moved: false,
+            closed: false,
+            claim_held: false,
+            noop_marker: true,
+        }))
+    );
+}
+
+fn markered_registry(dir: &Path, item: u32, state: &str, labels: &str) -> (SweepRegistry, PathBuf) {
+    let worktree = dir.join(".loom/worktrees").join(format!("issue-{item}"));
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::write(worktree.join(".no-changes-needed"), "nothing to do").unwrap();
+    let (gh, log) = fake_gh(dir, state, labels);
+    let mut registry = registry_with(&gh, dir);
+    registry.set_noop_cooldown_config(NoopCooldownConfig {
+        hold_threshold: 0,
+        ..NoopCooldownConfig::default()
+    });
+    (registry, log)
+}
+
+fn noted(dir: &Path, sweep_id: &str) -> crate::step_dispatch::outcome_ledger::PostState {
+    crate::sweep_registry::step_spawn::ended::take_post(dir, sweep_id)
+        .expect("the release noted its read")
+        .expect("the read succeeded")
+}
+
+/// Without a marker the same labels are a held claim: the post-state the
+/// ledger classifies as `failed`.
+#[test]
+#[serial_test::serial]
+fn a_builder_step_without_a_marker_notes_a_held_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gh, _) = fake_gh(dir.path(), "open", "\"loom:building\"");
+    let mut registry = registry_with(&gh, dir.path());
+    registry
+        .restore_step_claim(702, StepRole::Builder, "step-builder-702-1", Utc::now())
+        .unwrap();
+    let post = noted(dir.path(), "step-builder-702-1");
+    assert!(!post.moved && !post.closed && post.claim_held && !post.noop_marker);
+    assert!(!registry.noop_release_covers_dispatch(702, "step-builder-702-1"));
+}
+
+/// #15818: a marker does not speak for a release the shared restore holds
+/// back. A parked issue keeps its hold and gains no queue label; an issue
+/// whose PR is open keeps `loom:building`; a closed issue stays closed. None
+/// is recorded a no-op, and none leaves the marker in the post-state.
+#[test]
+#[serial_test::serial]
+fn a_marker_does_not_release_a_parked_open_pr_or_closed_issue() {
+    // Parked: the claim goes, the hold stays, `loom:issue` is not added.
+    let dir = tempfile::tempdir().unwrap();
+    let (mut registry, log) =
+        markered_registry(dir.path(), 704, "open", "\"loom:building\",\"loom:blocked\"");
+    let release = registry
+        .restore_step_claim(704, StepRole::Builder, "step-builder-704-1", Utc::now())
+        .unwrap();
+    assert_eq!(release, ClaimRelease::Released);
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert!(calls.contains("issue edit 704 --remove-label loom:building"), "{calls}");
+    assert!(!calls.contains("--add-label"), "{calls}");
+    assert!(!registry.noop_release_covers_dispatch(704, "step-builder-704-1"));
+    let post = noted(dir.path(), "step-builder-704-1");
+    assert!(post.claim_held && !post.noop_marker);
+
+    // Open PR: nothing is written, the claim stays.
+    let dir = tempfile::tempdir().unwrap();
+    let (mut registry, log) = markered_registry(dir.path(), 705, "open", "\"loom:building\"");
+    registry.record_open_pr_memo(705, OpenPrProbe::Open(9505));
+    let release = registry
+        .restore_step_claim(705, StepRole::Builder, "step-builder-705-1", Utc::now())
+        .unwrap();
+    assert_eq!(release, ClaimRelease::HeldByOpenPr(9505));
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert!(!calls.contains("edit 705"), "{calls}");
+    assert!(!registry.noop_release_covers_dispatch(705, "step-builder-705-1"));
+    let post = noted(dir.path(), "step-builder-705-1");
+    assert!(post.moved && !post.claim_held && !post.noop_marker);
+
+    // Closed: the claim goes, nothing is added, and it is a verdict.
+    let dir = tempfile::tempdir().unwrap();
+    let (mut registry, log) = markered_registry(dir.path(), 706, "closed", "\"loom:building\"");
+    registry
+        .restore_step_claim(706, StepRole::Builder, "step-builder-706-1", Utc::now())
+        .unwrap();
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert!(!calls.contains("--add-label"), "{calls}");
+    assert!(!registry.noop_release_covers_dispatch(706, "step-builder-706-1"));
+    let post = noted(dir.path(), "step-builder-706-1");
+    assert!(post.closed && !post.claim_held && !post.noop_marker);
+}
+
+/// #15818: the step's marker predates a crash. An earlier pass's marker on
+/// disk does not make a later step's death a no-op.
+#[test]
+#[serial_test::serial]
+fn an_earlier_passes_marker_does_not_release_the_next_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut registry, log) = markered_registry(dir.path(), 707, "open", "\"loom:building\"");
+    // This step started after the marker was written.
+    let started = Utc::now() + chrono::Duration::minutes(5);
+    let release = registry
+        .restore_step_claim(707, StepRole::Builder, "step-builder-707-2", started)
+        .unwrap();
+    assert_eq!(release, ClaimRelease::Released);
+    // A crash's release: the claim goes back to the queue, nothing is recorded.
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert!(
+        calls.contains("issue edit 707 --remove-label loom:building --add-label loom:issue"),
+        "{calls}"
+    );
+    assert!(!registry.noop_release_covers_dispatch(707, "step-builder-707-2"));
+    let post = noted(dir.path(), "step-builder-707-2");
+    assert!(post.claim_held && !post.noop_marker);
 }
 
 /// #11969: a promote that wrote `revise` (`loom:triage`) and died before

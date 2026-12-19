@@ -153,11 +153,7 @@ pub fn resolve_wait() -> Duration {
 #[must_use]
 pub fn resolve_stale() -> Duration {
     Duration::from_secs(
-        std::env::var(BUILD_SLOT_STALE_SECS_ENV)
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|&s| s > 0)
-            .unwrap_or(DEFAULT_STALE_SLOT_SECS),
+        crate::env_flag::env_positive(BUILD_SLOT_STALE_SECS_ENV).unwrap_or(DEFAULT_STALE_SLOT_SECS),
     )
 }
 
@@ -165,9 +161,7 @@ pub fn resolve_stale() -> Duration {
 /// [`BUILD_SLOT_HELD_ENV`]).
 #[must_use]
 pub fn is_held_here() -> bool {
-    std::env::var(BUILD_SLOT_HELD_ENV).is_ok_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
-    })
+    crate::env_flag::env_flag(BUILD_SLOT_HELD_ENV).unwrap_or(false)
 }
 
 /// The machine-wide slot directory: [`BUILD_SLOT_DIR_ENV`] when set, else

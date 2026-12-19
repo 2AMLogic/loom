@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{cleanup_all_loom_sessions, TestClient, TestDaemon};
+use common::{cleanup_all_loom_sessions, TestClient, TestDaemon, IPC_RESPONSE_TIMEOUT};
 use serial_test::serial;
 
 /// Cleanup helper to run before/after each test.
@@ -205,13 +205,17 @@ async fn test_reject_malicious_json() {
     let mut reader = BufReader::new(stream);
     let mut response = String::new();
     let read_result =
-        tokio::time::timeout(tokio::time::Duration::from_secs(2), reader.read_line(&mut response))
-            .await;
+        tokio::time::timeout(IPC_RESPONSE_TIMEOUT, reader.read_line(&mut response)).await;
 
     // The daemon must answer the unparseable request with an error response
     // (serde_json's recursion limit rejects the nesting), not silently accept it.
     let read_len = read_result
-        .expect("Daemon did not respond to deeply nested JSON within 2s")
+        .unwrap_or_else(|e| {
+            panic!(
+                "Daemon did not respond to deeply nested JSON within {}s: {e}",
+                IPC_RESPONSE_TIMEOUT.as_secs()
+            )
+        })
         .expect("Failed to read response");
     assert!(read_len > 0, "Daemon closed the connection without an error response");
     assert!(

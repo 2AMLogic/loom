@@ -58,7 +58,6 @@ const ENTRY_POINTS: &[&str] = &[
     "loom",
     "star",
     "sweep",
-    "sweep-arguments",
     "watch",
 ];
 
@@ -72,16 +71,22 @@ const REFERENCE_SUBDOCS: &[&str] = &[
     "architect-reference",
     "champion-reference",
     "ci-refusals-reference",
+    "doctor-reference",
+    "guide-documents",
     "hermit-patterns",
+    "judge-docs-only-fast-path",
     "judge-reference",
     "sweep-reference",
     // builder sub-docs
     "builder-complexity",
     "builder-pr",
+    "builder-pr-checks",
+    "builder-workflow",
     "builder-worktree",
     // champion-* helpers (everything but `champion` itself)
     "champion-common",
     "champion-critical-file-hold",
+    "champion-docs-only-fast-path",
     "champion-epic",
     "champion-epic-guard-invariants",
     "champion-epic-standdown",
@@ -90,13 +95,42 @@ const REFERENCE_SUBDOCS: &[&str] = &[
     "champion-merge-risk-shadow",
     "champion-premise-false-evidence",
     "champion-pr-merge",
+    "champion-protected-merge",
     "champion-ratification-hold",
     "champion-targeted",
     // curator helpers
+    "curator-activities",
+    "curator-dependencies",
     "curator-estimate",
+    "curator-finding-work",
     "curator-rate-budget",
-    // sweep-* detail pages (the `sweep` / `sweep-arguments` entry points
-    // excepted)
+    // doctor helpers
+    "doctor-finding-work",
+    "doctor-resync-gate",
+    "doctor-worktree",
+    // guide helpers
+    "guide-orphans",
+    "guide-unblocking",
+    "guide-unblocking-pr",
+    // hermit helpers
+    "hermit-templates",
+    // judge helpers
+    "judge-ci-pending",
+    "judge-ci-red",
+    "judge-claims",
+    "judge-env-gap",
+    "judge-fallback",
+    "judge-merge-conflicts",
+    "judge-pr-linking",
+    "judge-review-reconciliation",
+    "judge-trivial-fixes",
+    "judge-verdicts",
+    "judge-claim",
+    "judge-evaluation",
+    "judge-rebase",
+    "judge-worktree",
+    // sweep-* detail pages
+    "sweep-arguments",
     "sweep-backend-detection",
     "sweep-doctor-glm-escalation",
     "sweep-dry-run",
@@ -107,12 +141,13 @@ const REFERENCE_SUBDOCS: &[&str] = &[
     "sweep-scheduling-signals",
     "sweep-summary-output",
     "sweep-wave-lifecycle",
+    // watch helpers
+    "watch-playbook",
     // standalone reference pages
     "cargo-target-isolation",
     "comment-body-literal-path",
-    "judge-ci-red",
     "orphan-stack-replacement",
-    "probe-protocol",
+    "resync-pr-upstream-defects",
 ];
 
 fn commands_dir() -> PathBuf {

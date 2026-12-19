@@ -6,7 +6,7 @@ use super::super::{AccessIntent, GhCompletion, GhInvocation, GhTarget, Operation
 use crate::cmd_out::{CmdOutcome, Unavailable};
 use crate::forge_bucket_book::Resource;
 use crate::forge_identity::{
-    ExhaustCause, Failure, Placement, ReadClass, RouteDecision, RouteRequest,
+    Evidence, ExhaustCause, Failure, Placement, ReadClass, RouteDecision, RouteRequest,
 };
 use crate::proc_exec::Completion;
 use std::cell::RefCell;
@@ -192,6 +192,23 @@ fn is_rate_limited(f: &Failure) -> bool {
 // ===== spill, shed, gate =====
 
 #[test]
+fn a_budgeted_read_withdraws_the_failed_reader_and_retries_on_the_next_call() {
+    let p = pool(OK, LIMITED, OK);
+    let now = SystemTime::now();
+    let read = || p.read("budgeted", ReadClass::Hygiene).single_attempt();
+    let (out, withdrawn, _) = p.run(read(), &[], now);
+    assert!(
+        matches!(out, GhCompletion::Captured(Completion::Exited(out)) if !out.status.success())
+    );
+    assert_eq!(p.who(), [Who::R2]);
+    assert_eq!(withdrawn.len(), 1);
+    assert!(is_rate_limited(&withdrawn[0].2));
+    let (out, _, _) = p.run(read(), &[&withdrawn[0].0], now);
+    assert!(matches!(out, GhCompletion::Captured(Completion::Exited(out)) if out.status.success()));
+    assert_eq!(p.who(), [Who::R2, Who::R1]);
+}
+
+#[test]
 fn a_hygiene_read_spills_to_the_next_reader_then_sheds_without_the_writer() {
     let p = pool(OK, LIMITED, OK);
     let (out, withdrawn, asked) =
@@ -360,6 +377,8 @@ fn real_scoped_withdrawals_require_primary_only_graphql_evidence() {
         retry_after: None,
         remaining: Some(0),
         graphql_primary_message: false,
+        http_status: None,
+        evidence: Evidence::Unattributed,
     };
     let primary = primary_for(120);
     let secondary = Failure::RateLimited {
@@ -369,6 +388,8 @@ fn real_scoped_withdrawals_require_primary_only_graphql_evidence() {
         retry_after: Some(Duration::from_secs(10)),
         remaining: None,
         graphql_primary_message: false,
+        http_status: None,
+        evidence: Evidence::Unattributed,
     };
     let headroom = Failure::RateLimited {
         resource: Resource::Graphql,
@@ -377,6 +398,8 @@ fn real_scoped_withdrawals_require_primary_only_graphql_evidence() {
         retry_after: None,
         remaining: Some(12),
         graphql_primary_message: false,
+        http_status: None,
+        evidence: Evidence::Unattributed,
     };
     let classify = |stderr, status| {
         forge_identity::classify_failure_in(

@@ -70,6 +70,14 @@ impl LlmBilling {
     /// that reads a provider credential is metered (`api`/`api-key`) — the
     /// documented default — and a credential-less profile is `unknown`.
     /// `credential_source` is `worker_spawn::credential::Source::as_str()`.
+    ///
+    /// The declaration is read first and the LLM gateway is only the default
+    /// (#16194, operator ruling 2026-12-01, reversing #10749's "a gateway
+    /// route is always `api`"): the gateway holds the provider's key but does
+    /// not change how the vendor bills the seat, so a declared `subscription`
+    /// stays `subscription`/`api-key` through it. Every other gateway launch
+    /// — undeclared, `api`, `local`, `unknown` or an unrecognised value — is
+    /// `api`/`api-key`, as before.
     #[must_use]
     pub fn native(
         profile: Option<&str>,
@@ -77,7 +85,9 @@ impl LlmBilling {
         has_credential_env: bool,
         credential_source: &str,
     ) -> Self {
-        if credential_source == "gateway" {
+        if credential_source == "gateway"
+            && declared.and_then(known_billing) != Some("subscription")
+        {
             return Self::new("api", Some("api-key"), profile);
         }
         let credentialed = has_credential_env && credential_source != "none";

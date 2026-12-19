@@ -207,10 +207,15 @@ pub fn outcome_notice_body_keeping(
                     inline(&run.sweep_id),
                 )
                 });
+            // #15818: whether this step's `.no-changes-needed` marker was in
+            // its worktree is its claim release's finding (`step_restore.rs`),
+            // and a step whose forge read failed never had one made. So the
+            // body asserts no marker check — the #8912 rule — only what the
+            // ledger recorded.
             Some(format!(
-                "{marker}\n**Builder step ended without a PR** (reason: `{reason}`). It left no \
-                 `.no-changes-needed` conclusion, so this is a failed pass, not a deliberate \
-                 no-op.{observed} The daemon will retry under its failure ladder.{}",
+                "{marker}\n**Builder step ended without a PR** (reason: `{reason}`). The daemon \
+                 recorded this pass as failed, not as a deliberate no-op.{observed} The daemon \
+                 will retry under its failure ladder.{}",
                 attempts_block(prior, attempt_line(run), keep)
             ))
         }
@@ -238,10 +243,7 @@ impl SweepRegistry {
         {
             return;
         }
-        let worktree = self
-            .config
-            .workspace_root
-            .join(".loom/worktrees")
+        let worktree = crate::worktree_root::worktree_root_readable(&self.config.workspace_root)
             .join(format!("issue-{}", run.item));
         let excerpt = marker_excerpt(&worktree);
         let issue_arg = run.item.to_string();

@@ -45,6 +45,7 @@ pub(crate) fn claim_args(
     role: StepRole,
     sweep_id: &str,
     watch_pid: Option<u32>,
+    runtime: Option<&str>,
 ) -> Vec<String> {
     let verb = if watch_pid.is_some() {
         "attach"
@@ -65,6 +66,12 @@ pub(crate) fn claim_args(
     ];
     if let Some(pid) = watch_pid {
         args.extend(["--watch-pid".to_string(), pid.to_string()]);
+    }
+    // #16709: a Judge step's lease records the runtime the daemon admitted,
+    // the dispatch record `forge verdict-proof` binds each counted approval
+    // to. The session never writes this flag.
+    if let Some(runtime) = runtime.filter(|_| role == StepRole::Judge) {
+        args.extend(["--runtime".to_string(), runtime.to_string()]);
     }
     args.extend([
         "--workspace".to_string(),
@@ -248,10 +255,11 @@ impl SweepRegistry {
         item: u32,
         role: StepRole,
         sweep_id: &str,
+        runtime: Option<&str>,
     ) -> Option<Command> {
         let root = &self.config.workspace_root;
         let _ = std::fs::remove_file(pr_lease_reap::path_for(root, sweep_id));
-        let args = claim_args(root, item, role, sweep_id, None);
+        let args = claim_args(root, item, role, sweep_id, None, runtime);
         self.lease_command(sweep_id, &args, true)
     }
 
@@ -265,6 +273,7 @@ impl SweepRegistry {
         sweep_id: &str,
         pid: u32,
         log_path: &Path,
+        runtime: Option<&str>,
     ) {
         if self.config.skip_label_flip {
             return;
@@ -273,7 +282,8 @@ impl SweepRegistry {
             drop(self.start_lease_renewal_loop(item, sweep_id, pid, log_path));
             return;
         }
-        let args = claim_args(&self.config.workspace_root, item, role, sweep_id, Some(pid));
+        let args =
+            claim_args(&self.config.workspace_root, item, role, sweep_id, Some(pid), runtime);
         let Some(cmd) = self.lease_command(sweep_id, &args, false) else {
             return;
         };

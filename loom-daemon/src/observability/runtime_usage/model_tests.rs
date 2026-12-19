@@ -19,6 +19,7 @@ fn model(name: &str, input: i64, output: i64, read: i64, w5: i64, w1: i64) -> Mo
         cache_write_5m: w5,
         cache_write_1h: w1,
         output,
+        ..ModelUsageTotals::default()
     }
 }
 
@@ -99,13 +100,50 @@ fn an_unknown_model_gets_its_tokens_but_no_fabricated_cost() {
     assert_eq!(spans.len(), 2);
     for span in &spans {
         assert!(span.attributes.contains_key("loom.tokens.total"));
+        // #16149: the gap is on the span, not only in the log.
+        assert_eq!(span.attributes["loom.pricing.source"], "unpriced");
         for key in [
             "loom.cost.usd_estimate",
             "gen_ai.cost.usd_estimate",
             "loom.pricing.verified_on",
-            "loom.pricing.source",
         ] {
             assert!(!span.attributes.contains_key(key), "{key} on {:?}", span.attributes);
+        }
+    }
+}
+
+/// #16149: the fleet's glm-5.4 rows — the 646-span "(empty)" column in the
+/// issue — carry a non-zero plan-credit estimate and name their gap on both
+/// cards, and every key they carry survives the export allowlists whole.
+/// 1,000 uncached input + 1,000 output of glm-5.4 at 4.6 / 16:
+/// (4,600 + 16,000) / 10,000 = 2.06 credits.
+#[test]
+fn glm_5_4_usage_spans_carry_plan_credits_and_the_unpriced_marker_on_both_cards() {
+    let shipped = PricingCard::load(&shipped_asset_path()).unwrap();
+    for pricing in [Pricing::with(None), Pricing::with(Some(&shipped))] {
+        let spans = spans_for(
+            &[
+                model("glm-5.4", 1000, 1000, 0, 0, 0),
+                model("zai-coding-plan/glm-5.4", 1000, 1000, 0, 0, 0),
+            ],
+            &pricing,
+        );
+        assert_eq!(spans.len(), 2, "one span per model spelling");
+        for span in &spans {
+            assert_eq!(
+                span.attributes["loom.cost.plan_credits_estimate"], "2.0600",
+                "{:?}",
+                span.attributes["loom.model"]
+            );
+            assert_eq!(
+                span.attributes["loom.pricing.plan_credits_verified_on"],
+                crate::activity::resource_usage::PLAN_CREDITS_VERIFIED_ON
+            );
+            // No published list price, so no dollars — and the span says so
+            // rather than reading as a $0 model.
+            assert_eq!(span.attributes["loom.pricing.source"], "unpriced");
+            assert!(!span.attributes.contains_key("loom.cost.usd_estimate"));
+            assert_eq!(span.clone().bounded(), *span, "every key survives the span allowlist");
         }
     }
 }
@@ -176,7 +214,7 @@ fn glm_flash_usage_spans_carry_a_usd_estimate_on_both_cards() {
 /// publishes a write price, so a write bills at the uncached INPUT rate while
 /// a read bills at the much cheaper cached rate — equal 1k buckets must not
 /// fold into one rate. glm-5.3: 0.00026 + 0.0014 + 0.0014 = 0.00306;
-/// gemini-4-carbon: 0.0001 + 0.002 + 0.002 = 0.0041.
+/// gemini-4-carbon: 0.0002 + 0.004 + 0.004 = 0.0082.
 #[test]
 fn glm_and_gemini_cache_reads_and_writes_bill_at_disjoint_rates() {
     let shipped = PricingCard::load(&shipped_asset_path()).unwrap();
@@ -187,7 +225,55 @@ fn glm_and_gemini_cache_reads_and_writes_bill_at_disjoint_rates() {
 
         let spans = spans_for(&[model("google/gemini-4-carbon", 0, 0, 1000, 1000, 1000)], &pricing);
         assert_eq!(spans.len(), 1);
-        assert!((usd(&spans[0]) - 0.0041).abs() < 1e-9, "{}", usd(&spans[0]));
+        assert!((usd(&spans[0]) - 0.0082).abs() < 1e-9, "{}", usd(&spans[0]));
+    }
+}
+
+/// #16165: an `agy` usage row carries the model id the CLI resolved — on
+/// build 1.5.18 a bare `gemini-4-neon` resolves to `gemini-4-neon-medium`
+/// (#15474). Google lists low/medium/high/xhigh as the thinking LEVELS of the
+/// one `gemini-4-neon` SKU and publishes a single Standard price for it, so
+/// every spelling carries that row's estimate on BOTH cards: 1,000 uncached
+/// input + 1,000 output tokens at $3/$15 per MTok = USD 0.018000, with the
+/// variant intact in `loom.model`. A near-miss keeps its tokens and gets no
+/// estimate.
+#[test]
+fn gemini_4_neon_thinking_level_variants_carry_a_usd_estimate_on_both_cards() {
+    let shipped = PricingCard::load(&shipped_asset_path()).unwrap();
+    for pricing in [Pricing::with(None), Pricing::with(Some(&shipped))] {
+        for id in [
+            "gemini-4-neon-low",
+            "google/gemini-4-neon-low",
+            "gemini-4-neon-medium",
+            "google/gemini-4-neon-medium",
+            "gemini-4-neon-high",
+            "google/gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "google/gemini-4-neon-xhigh",
+        ] {
+            assert!(pricing.rates(id).is_some(), "{id} on the {} card", pricing.source());
+            let spans = spans_for(&[model(id, 1000, 1000, 0, 0, 0)], &pricing);
+            assert_eq!(spans.len(), 1, "{id}");
+            assert_eq!(spans[0].attributes["loom.model"], id, "the variant is never stripped");
+            assert_eq!(
+                spans[0].attributes["loom.cost.usd_estimate"],
+                "0.018000",
+                "{id} on the {} card",
+                pricing.source()
+            );
+            assert_eq!(spans[0].attributes["gen_ai.cost.usd_estimate"], "0.018000", "{id}");
+            assert_eq!(spans[0].attributes["loom.pricing.source"], pricing.source());
+        }
+        for id in ["gemini-4-neon-medium-lite", "google/gemini-4-neon-foo"] {
+            assert!(pricing.rates(id).is_none(), "{id} must stay unpriced");
+            let spans = spans_for(&[model(id, 1000, 1000, 0, 0, 0)], &pricing);
+            assert_eq!(spans.len(), 1, "{id}");
+            assert!(spans[0].attributes.contains_key("loom.tokens.total"), "{id}");
+            assert!(
+                !spans[0].attributes.contains_key("loom.cost.usd_estimate"),
+                "{id} must get no fabricated estimate"
+            );
+        }
     }
 }
 
@@ -332,6 +418,10 @@ fn a_codex_row_that_did_report_cache_writes_keeps_them() {
     assert_eq!(span.attributes["loom.tokens.cache_write"], "50");
     assert_eq!(span.attributes["loom.tokens.cache_write_5m"], "50");
     assert_eq!(span.attributes["gen_ai.usage.cache_creation_input_tokens"], "50");
+    assert!(
+        !span.attributes.contains_key("loom.usage.prompt_cache_ttl"),
+        "codex flat cache writes must not fabricate a prompt_cache_ttl"
+    );
 }
 
 #[test]
@@ -345,4 +435,104 @@ fn a_runtime_that_reports_cache_writes_keeps_a_measured_zero() {
             assert_eq!(span.attributes[key], "0", "{runtime}: a measured zero is exported: {key}");
         }
     }
+}
+
+#[test]
+fn prompt_cache_ttl_emits_only_for_measured_claude_rows() {
+    // Non-Claude runtimes map TTL-less flat writes into 5m or 1h for pricing;
+    // they must never fabricate loom.usage.prompt_cache_ttl.
+    for (runtime, w5, w1) in [("codex", 50, 0), ("opencode", 0, 50), ("kimi", 50, 0)] {
+        let spans = spans_for_runtime(runtime, &[model("m", 10, 5, 20, w5, w1)]);
+        assert!(
+            !spans[0]
+                .attributes
+                .contains_key("loom.usage.prompt_cache_ttl"),
+            "{runtime} must not fabricate prompt_cache_ttl: {:?}",
+            spans[0].attributes
+        );
+    }
+
+    // Legacy flat-only Claude fallback (cache_write_ttl_measured == false) also omits TTL.
+    let legacy_claude = model("claude-opus-5", 10, 5, 20, 0, 500);
+    let legacy_spans = spans_for_runtime("claude", &[legacy_claude]);
+    assert!(
+        !legacy_spans[0]
+            .attributes
+            .contains_key("loom.usage.prompt_cache_ttl"),
+        "flat-only Claude fallback must not fabricate prompt_cache_ttl"
+    );
+
+    // Measured Claude splits emit 5m / 1h / mixed, and omit when both writes are 0.
+    for (w5, w1, expected) in [
+        (500, 0, Some("5m")),
+        (0, 500, Some("1h")),
+        (200, 300, Some("mixed")),
+        (0, 0, None),
+    ] {
+        let mut row = model("claude-opus-5", 10, 5, 20, w5, w1);
+        row.cache_write_ttl_measured = true;
+        let spans = spans_for_runtime("claude", &[row]);
+        assert_eq!(
+            spans[0]
+                .attributes
+                .get("loom.usage.prompt_cache_ttl")
+                .map(String::as_str),
+            expected,
+            "w5={w5} w1={w1}"
+        );
+    }
+}
+
+#[test]
+fn zero_turn_row_omits_turn_and_first_turn_attributes() {
+    let spans = spans_for_runtime("claude", &[model("claude-opus-5", 10, 5, 20, 0, 0)]);
+    let attrs = &spans[0].attributes;
+    for key in [
+        "loom.usage.turn_count",
+        "loom.tokens.first_turn_cache_read",
+        "loom.tokens.first_turn_cache_write",
+    ] {
+        assert!(!attrs.contains_key(key), "0-turn row must omit {key}: {attrs:?}");
+    }
+}
+
+#[test]
+fn per_model_keeps_chronologically_earliest_first_turn_across_tiers() {
+    use chrono::TimeZone;
+
+    let t1 = Utc.with_ymd_and_hms(2026, 12, 7, 1, 0, 0).unwrap();
+    let t2 = Utc.with_ymd_and_hms(2026, 12, 7, 1, 5, 0).unwrap();
+    // "fast" sorts before "standard" in BTreeMap order, even though "standard" ran first.
+    let fast_later = ModelUsageTotals {
+        model: "claude-opus-5".into(),
+        speed: "fast".into(),
+        service_tier: "standard".into(),
+        turn_count: 2,
+        first_turn_cache_read: Some(90_000),
+        first_turn_cache_write: Some(1_000),
+        first_turn_at: Some(t2),
+        cache_write_5m: 1_000,
+        cache_write_ttl_measured: true,
+        ..ModelUsageTotals::default()
+    };
+    let standard_earlier = ModelUsageTotals {
+        model: "claude-opus-5".into(),
+        speed: "standard".into(),
+        service_tier: "standard".into(),
+        turn_count: 1,
+        first_turn_cache_read: Some(10_000),
+        first_turn_cache_write: Some(45_000),
+        first_turn_at: Some(t1),
+        cache_write_5m: 45_000,
+        cache_write_ttl_measured: true,
+        ..ModelUsageTotals::default()
+    };
+
+    let folded = per_model(&[fast_later, standard_earlier]);
+    assert_eq!(folded.len(), 1);
+    assert_eq!(folded[0].turn_count, 3);
+    assert_eq!(folded[0].first_turn_at, Some(t1));
+    assert_eq!(folded[0].first_turn_cache_read, Some(10_000));
+    assert_eq!(folded[0].first_turn_cache_write, Some(45_000));
+    assert!(folded[0].cache_write_ttl_measured);
 }

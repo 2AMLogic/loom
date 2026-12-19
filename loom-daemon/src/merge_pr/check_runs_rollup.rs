@@ -188,7 +188,8 @@ pub fn check_suite_id(row: &Value) -> Option<u64> {
 /// newer authority run that superseded a visible failed one, and the
 /// superseded suites of [`super::superseded_runs::superseded_suites`] are
 /// excluded — a run a newer verdict replaced is not this commit's verdict
-/// either.
+/// either. A later `skipped` run is no verdict and replaces nothing
+/// (#17354), so a failed run it follows stays listed.
 #[must_use]
 pub fn failed_runs<'a>(payload: &'a Value, sha: &str) -> Vec<(u64, &'a Value)> {
     let Some(runs) = payload.get("workflow_runs").and_then(Value::as_array) else {

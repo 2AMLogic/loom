@@ -206,9 +206,7 @@ pub(crate) fn running_binary() -> Option<std::path::PathBuf> {
 /// gets that as the reason, which is what keeps the tick falling back to
 /// source rather than reporting a forge problem.
 fn artifact_fetch_disabled() -> bool {
-    std::env::var("LOOM_DAEMON_UPDATE_FETCH")
-        .map(|v| matches!(v.trim(), "0" | "false" | "no" | "off"))
-        .unwrap_or(false)
+    !crate::env_flag::env_default_on("LOOM_DAEMON_UPDATE_FETCH")
 }
 
 #[cfg(test)]
@@ -275,14 +273,17 @@ mod tests {
 
     #[test]
     fn fetch_disabled_reads_the_documented_spellings_only() {
-        // The shell honoured 0/false/no/off. A stray "disabled" must not
-        // silently turn the artifact path off fleet-wide.
+        // The shell honoured 0/false/no/off; this reader also folds case, like
+        // every other default-on kill switch (#16223). A stray "disabled" must
+        // not silently turn the artifact path off fleet-wide.
         for (v, want) in [
             ("0", true),
             ("false", true),
             ("no", true),
             ("off", true),
             (" 0 ", true),
+            ("FALSE", true),
+            ("OFF", true),
             ("1", false),
             ("true", false),
             ("", false),

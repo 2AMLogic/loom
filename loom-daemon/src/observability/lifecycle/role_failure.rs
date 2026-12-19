@@ -24,13 +24,26 @@
 
 use std::cell::RefCell;
 
+use crate::ram_peaks::ScopeMemory;
 use crate::role_runner::RoleTickOutcome;
 use crate::telemetry::trace::{TraceAttributes, STATUS_MESSAGE};
 
 /// `loom.failure_class`: why a failed attempt failed, from a closed vocabulary.
 pub const FAILURE_CLASS: &str = "loom.failure_class";
+/// The class of an agent the kernel killed at its scope's `MemoryMax`
+/// (#16273): one name on a role tick's `loom.role_attempt`, a step's
+/// `loom.sweep` close and its `role_tick.outcome`, wherever the scope's
+/// `memory.events` or a touched limit says the SIGKILL was the ceiling's.
+pub const MEMORY_CEILING_CLASS: &str = "memory-ceiling";
 /// `loom.exit_code`: the child's exit code, when it exited with one.
 pub const EXIT_CODE: &str = "loom.exit_code";
+/// `loom.scope.peak_bytes` / `loom.scope.limit_bytes`: on a `memory-ceiling`
+/// failure (#16273), the scope's `memory.peak` and its `MemoryMax` at the
+/// death — the same keys the `scope.memory` record carries, so a backend
+/// reads the kill and its size from the span alone. The limit is absent when
+/// the scope had none.
+pub const SCOPE_PEAK_BYTES: &str = "loom.scope.peak_bytes";
+pub const SCOPE_LIMIT_BYTES: &str = "loom.scope.limit_bytes";
 /// The explicit fallback class: the tick failed after its launch, and no site
 /// recorded why. Prefixed like the sweep's synthesized labels so it cannot be
 /// mistaken for a classifier verdict.
@@ -49,7 +62,12 @@ pub const UNCLASSIFIED_STEP: &str = "unclassified:step";
 /// The exported span attributes a role failure adds (the status message
 /// travels as the OTLP status description instead). Each must survive the
 /// daemon allowlist and the gateway's span `keep_keys` (contract-tested).
-pub const ROLE_FAILURE_ATTRIBUTE_KEYS: &[&str] = &[FAILURE_CLASS, EXIT_CODE];
+pub const ROLE_FAILURE_ATTRIBUTE_KEYS: &[&str] = &[
+    FAILURE_CLASS,
+    EXIT_CODE,
+    SCOPE_PEAK_BYTES,
+    SCOPE_LIMIT_BYTES,
+];
 
 /// The span-facing description of one failed role tick.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +75,9 @@ pub struct RoleFailure {
     class: String,
     exit_code: Option<i32>,
     message: String,
+    /// The scope's `memory.peak` and `MemoryMax` at a `memory-ceiling`
+    /// death (#16273); absent for every other class.
+    scope: Option<(u64, Option<u64>)>,
 }
 
 impl RoleFailure {
@@ -70,6 +91,24 @@ impl RoleFailure {
             class: class.into(),
             exit_code,
             message: one_line(message),
+            scope: None,
+        }
+    }
+
+    /// The `memory-ceiling` failure of an agent whose scope the kernel killed
+    /// at its `MemoryMax` (#16273): `memory` is the scope's facts at the
+    /// death, `exit_code` the child's (a step's 137; a signal death has
+    /// none). From a fixed template plus the two sizes.
+    #[must_use]
+    pub fn memory_ceiling(memory: &ScopeMemory, exit_code: Option<i32>) -> Self {
+        Self {
+            class: MEMORY_CEILING_CLASS.to_string(),
+            exit_code,
+            message: one_line(&format!(
+                "agent was killed at its scope's memory ceiling ({} bytes)",
+                memory.describe()
+            )),
+            scope: Some((memory.peak_bytes, memory.limit_bytes)),
         }
     }
 
@@ -88,6 +127,12 @@ impl RoleFailure {
         &self.message
     }
 
+    /// The scope's `(memory.peak, MemoryMax)` at a `memory-ceiling` death.
+    #[must_use]
+    pub fn scope(&self) -> Option<(u64, Option<u64>)> {
+        self.scope
+    }
+
     /// The attributes this failure adds to a span close.
     #[must_use]
     pub fn attributes(&self) -> TraceAttributes {
@@ -95,6 +140,12 @@ impl RoleFailure {
         attrs.insert(FAILURE_CLASS.to_owned(), self.class.clone());
         if let Some(code) = self.exit_code {
             attrs.insert(EXIT_CODE.to_owned(), code.to_string());
+        }
+        if let Some((peak, limit)) = self.scope {
+            attrs.insert(SCOPE_PEAK_BYTES.to_owned(), peak.to_string());
+            if let Some(limit) = limit {
+                attrs.insert(SCOPE_LIMIT_BYTES.to_owned(), limit.to_string());
+            }
         }
         if !self.message.is_empty() {
             attrs.insert(STATUS_MESSAGE.to_owned(), self.message.clone());
@@ -301,11 +352,38 @@ pub mod step {
         class: "step-no-outcome-line-pr-opened",
         message: "step exited cleanly and opened a PR but wrote no outcome line",
     };
+    /// #17036: the session pushed its branch and exited with no PR; before
+    /// the claim was released, the daemon opened one from that branch.
+    pub const PR_RECOVERED: StepSite = StepSite {
+        class: "step-pr-recovered",
+        message: "builder step pushed its branch without a PR; the daemon opened it",
+    };
+    /// #17036: the same branch, and the adopt path refused — the work stays
+    /// on the branch, out of review.
+    pub const NO_PR_PUSHED_BRANCH: StepSite = StepSite {
+        class: "step-no-pr-pushed-branch",
+        message: "builder step pushed its branch but opened no PR, and none could be opened",
+    };
     /// #13966: the step died because its api-key seat was exhausted — the
     /// provider refused the launch and the seat is marked to its reset.
     pub const PROVIDER_EXHAUSTED: StepSite = StepSite {
         class: "step-provider-exhausted",
         message: "step ended on provider exhaustion; its api-key seat is marked to the reset",
+    };
+    /// #16599: the step ended on its provider's rate limit — the harness
+    /// retried the refusal and never recovered. Charged like an exhausted
+    /// seat (#13966): the item is not at fault.
+    pub const RATE_LIMITED: StepSite = StepSite {
+        class: "step-rate-limited",
+        message: "step ended on a provider rate limit; its api-key seat is marked past the limit",
+    };
+    /// #16273: the step's scope killed it at its `MemoryMax` — the kernel's
+    /// OOM kill, or a SIGKILL behind a limit the scope touched. Sized by
+    /// [`super::RoleFailure::memory_ceiling`] (the peak and the limit ride
+    /// the failure), never by [`StepSite::failure`].
+    pub const MEMORY_CEILING: StepSite = StepSite {
+        class: "memory-ceiling",
+        message: "step was killed at its scope's memory ceiling",
     };
 
     /// Every step class, for the contract tests.
@@ -318,7 +396,11 @@ pub mod step {
         NO_PR,
         NO_OUTCOME_LINE,
         NO_OUTCOME_LINE_PR_OPENED,
+        PR_RECOVERED,
+        NO_PR_PUSHED_BRANCH,
         PROVIDER_EXHAUSTED,
+        RATE_LIMITED,
+        MEMORY_CEILING,
     ];
 
     impl StepSite {

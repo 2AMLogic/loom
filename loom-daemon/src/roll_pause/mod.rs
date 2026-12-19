@@ -369,16 +369,9 @@ fn project_root() -> PathBuf {
             return PathBuf::from(root);
         }
     }
-    let common = std::process::Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
-    match common.as_deref().and_then(Path::parent) {
-        Some(root) => root.to_path_buf(),
-        None => std::env::current_dir().unwrap_or_default(),
-    }
+    crate::git_utils::git_common_dir(Path::new("."))
+        .and_then(|common| common.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
 }
 
 /// The hook's decision for one event.

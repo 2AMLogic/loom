@@ -137,6 +137,68 @@ fn a_valid_block_parses_owners_lowercased_and_accepts_key_refs() {
 }
 
 #[test]
+fn git_key_refs_parse_apart_from_the_relay_keys_and_feed_the_fingerprint() {
+    // #14935: the Git-enabled profile's key is a separate ref block; the
+    // relay API keys of `keyRefs` have no Git access and stay unchanged.
+    let v = json!({"forge": {"gateway": {"origin": "gw.example.com",
+        "keyRefs": {"acme": "file:/k/api"},
+        "git": {"keyRefs": {"2AMLogic": "file:/k/git", "rjwalters": "ssm:///gp/r/git"}}}}});
+    let (c, w) = parse(&v);
+    let c = c.unwrap();
+    assert!(w.is_empty(), "{w:?}");
+    assert!(!c.git_key_refs.contains_key("acme"), "relay API keys do not gain git access");
+    assert_eq!(c.git_key_refs["2amlogic"], KeyRef::File("/k/git".into()));
+    assert_eq!(c.git_key_refs["rjwalters"], KeyRef::Ssm("/gp/r/git".into()));
+
+    let alias = json!({"forge": {"gateway": {"origin": "gw.example.com",
+        "keyRefs": {"acme": "file:/k/api"}, "git": {"key_refs": {"acme": "file:/k/git"}}}}});
+    assert_eq!(parse(&alias).0.unwrap().git_key_refs.len(), 1);
+
+    // The fingerprint covers the git refs: a rotated git key republishes.
+    let without = parse(&cfg(&[("acme", "file:/k/api")])).0.unwrap();
+    assert_ne!(c.fingerprint(), without.fingerprint());
+
+    // A git block that names no usable owner keeps the gateway on for API
+    // reads and every owner on the direct Git path.
+    for (block, warnings) in [
+        (
+            json!({"git": {"keyRefs": {"bad owner": "file:/k"}}}),
+            vec!["forge.gateway.git.keyRefs: bad owner is not an owner; dropped".to_owned(),
+                 "forge.gateway.git.keyRefs names no usable owner; Git reads keep today's direct path".to_owned()],
+        ),
+        (
+            json!({"git": {"keyRefs": {"acme": "vault:x"}}}),
+            vec!["forge.gateway.git.keyRefs.acme: use file:<path> or ssm://<parameter>; dropped".to_owned(),
+                 "forge.gateway.git.keyRefs names no usable owner; Git reads keep today's direct path".to_owned()],
+        ),
+        (
+            json!({"git": "nope"}),
+            vec!["forge.gateway.git must be an object, not \"nope\"; Git reads keep today's direct path".to_owned()],
+        ),
+        (
+            json!({"git": {"keyRefs": "nope"}}),
+            vec!["forge.gateway.git.keyRefs must map owner -> key ref; Git reads keep today's direct path".to_owned()],
+        ),
+    ] {
+        let v = json!({"forge": {"gateway": {"origin": "gw.example.com",
+            "keyRefs": {"acme": "file:/k/api"}}}});
+        let v = {
+            let mut forge = v["forge"]["gateway"].clone();
+            forge["git"] = block["git"].clone();
+            json!({"forge": {"gateway": forge}})
+        };
+        let (c, w) = parse(&v);
+        let c = c.unwrap();
+        assert!(c.git_key_refs.is_empty(), "the git block stays empty");
+        assert_eq!(w, warnings, "{block}");
+    }
+
+    // No git block at all: nothing warns, nothing routes.
+    let (c, w) = parse(&cfg(&[("acme", "file:/k/api")]));
+    assert!(c.unwrap().git_key_refs.is_empty() && w.is_empty(), "{w:?}");
+}
+
+#[test]
 fn an_origin_that_could_send_a_key_elsewhere_is_refused() {
     for bad in [
         "http://gw.example.com",
@@ -517,6 +579,65 @@ fn a_front_routes_only_when_its_gh_is_the_checked_one() {
     assert!(!publish::gh_marker_matches(&tmp.path().join("none"), &gh));
 }
 
+/// #17271: when a host's `.loom/gh-config-gateway` is bind-mounted into a
+/// Linux session container from a host whose `gh` lives at a path that does
+/// not exist inside the container (e.g. `/opt/homebrew/bin/gh` on macOS),
+/// `gh_marker_matches` verifies the container's `gh --version >= 2.100.0`.
+/// When the recorded path *does* exist, another `gh` is still rejected even
+/// if it reports a recent version.
+#[test]
+fn gh_marker_cross_os_fallback_verifies_version_only_when_recorded_path_is_absent() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let fake_gh = |name: &str, version: &str, status: u8| {
+        let p = tmp.path().join(name);
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+test "$#" = 1
+test "$1" = --version
+test "$GH_CONFIG_DIR" -ef "${{0%/*}}"
+test "$GH_NO_UPDATE_NOTIFIER" = 1
+test -z "${{GH_TOKEN+x}}${{GITHUB_TOKEN+x}}${{GH_ENTERPRISE_TOKEN+x}}${{GITHUB_ENTERPRISE_TOKEN+x}}"
+echo 'gh version {version} (2026-10-01)'
+exit {status}
+"#
+        );
+        std::fs::write(&p, script).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    let good_gh = fake_gh("gh-good", "2.102.0", 0);
+    let old_gh = fake_gh("gh-old", "2.99.0", 0);
+    let failed_gh = fake_gh("gh-failed", "2.102.0", 1);
+    // Host path does not exist in this container: version probe decides.
+    std::fs::write(tmp.path().join("gh-ok"), "/nonexistent-host/opt/homebrew/bin/gh").unwrap();
+    assert!(publish::gh_marker_matches(tmp.path(), &good_gh));
+    assert!(!publish::gh_marker_matches(tmp.path(), &old_gh));
+    assert!(!publish::gh_marker_matches(tmp.path(), &failed_gh));
+    // Host path DOES exist: a different binary is still refused even if >= 2.100.0.
+    let existing = fake_gh("gh-recorded", "2.102.0", 0);
+    std::fs::write(
+        tmp.path().join("gh-ok"),
+        std::fs::canonicalize(&existing)
+            .unwrap()
+            .to_string_lossy()
+            .as_bytes(),
+    )
+    .unwrap();
+    assert!(publish::gh_marker_matches(tmp.path(), &existing));
+    assert!(!publish::gh_marker_matches(tmp.path(), &good_gh));
+}
+
+#[test]
+fn uid_trusted_accepts_root_only_inside_container() {
+    assert!(publish::uid_trusted(1000, 1000, false));
+    assert!(!publish::uid_trusted(0, 1000, false));
+    assert!(publish::uid_trusted(0, 1000, true));
+    assert!(publish::uid_trusted(1000, 1000, true));
+    assert!(!publish::uid_trusted(1001, 1000, true));
+}
+
 /// 2AMLogic/2am#4367: a CLI run by a host job routes through the daemon's
 /// published profiles only on the front's terms: the variable is set, its
 /// marker names the `gh` the facade will exec, and no front outage holds.
@@ -538,6 +659,7 @@ fn a_cli_routes_only_through_a_checked_gh_and_outside_an_outage() {
             .as_bytes(),
     )
     .unwrap();
+    set_mode(&base.join("gh-ok"), 0o600);
     let env = Some(base.clone().into_os_string());
     let now = SystemTime::now();
     let gh_s = gh.to_str().unwrap();
@@ -585,6 +707,7 @@ fn a_cli_under_the_front_checks_the_gh_the_front_execs() {
             .as_bytes(),
     )
     .unwrap();
+    set_mode(&base.join("gh-ok"), 0o600);
     let env = Some(base.clone().into_os_string());
     let now = SystemTime::now();
     let via_front = shim.join("gh");
@@ -624,6 +747,7 @@ fn published(root: &std::path::Path, gh: &std::path::Path) -> PathBuf {
             .as_bytes(),
     )
     .unwrap();
+    set_mode(&base.join("gh-ok"), 0o600);
     base
 }
 
@@ -740,13 +864,7 @@ fn a_profile_path_is_never_committable() {
     assert!(crate::init::is_credential_path(&path), "{path}");
     assert!(crate::init::is_credential_path(&format!(".loom/{DIR_NAME}/")));
     let tmp = tempfile::tempdir().unwrap();
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .args(args)
-            .current_dir(tmp.path())
-            .output()
-            .unwrap()
-    };
+    let git = |args: &[&str]| crate::test_git_helpers::git_out(tmp.path(), args);
     assert!(git(&["init", "-q"]).status.success());
     crate::init::update_gitignore(tmp.path()).unwrap();
     for p in [path.as_str(), &format!(".loom/{DIR_NAME}/gh-ok")] {

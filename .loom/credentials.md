@@ -23,6 +23,8 @@ value. Safe to commit: every row below is a placeholder name, not a secret.
 | Gitea qualification read-only identity API token (#9769) | env var `GITEA_QUAL_READONLY_TOKEN` | must be rejected on any mutating call |
 | Gitea qualification untrusted-reviewer identity login (#9769) | env var `GITEA_QUAL_REVIEWER_LOGIN` | outside-collaborator / fork-review trust-boundary tests |
 | Gitea qualification untrusted-reviewer identity API token (#9769) | env var `GITEA_QUAL_REVIEWER_TOKEN` | comments/reviews from this identity must never be treated as a trusted collaborator's |
+| SigNoz telemetry-reader base URL for post-deploy checks (#16173) | env var `TELEMETRY_READER_URL` (or host-local config `telemetry.signoz.endpoint`) | non-secret bare `https://host[:port]` base for `loom-daemon telemetry-query`, `telemetry-hold-transitions` and `telemetry-join` |
+| SigNoz telemetry-reader read credential headers (#16173, read-only, unprovisioned until the operator mints the key) | env var `TELEMETRY_READER_HEADERS_FILE` (or host-local config `telemetry.signoz.headersFile`, an absolute path) → owner-only `0600` file outside every checkout; conventional path `~/.config/loom/telemetry-reader-headers` | `Name: value` HTTP auth header lines (an Access service-token pair, `Authorization: Bearer …`, or an API-key header; never `X-ClickHouse-*`) read in-process by `loom-daemon`'s `signoz_read`; never pass on argv, embed in a URL, or print |
 
 **Where these resolve:** the self-hosted `gitea-1` forge (2AMLogic/2am#1793),
 not a hosted tenant — the hosted trial was dropped (#9788, operator 2026-10-03).

@@ -1,23 +1,20 @@
-//! Stacked children of a parent that merged outside `merge-pr.sh` (#14903,
-//! child of #14900): the daemon-side counterpart of the shell's post-merge
-//! stacked reconcile, for a merge the shell never made — and for the children
-//! the shell's own pass deferred because a Builder was still active.
+//! The daemon reconciles stacked children of any merged parent it observes,
+//! whether the merge came from `merge-pr.sh`, a merge queue, or the forge UI
+//! (#14903, #14905).
 //!
 //! # The gap this closes
 //!
-//! `merge-pr.sh` brackets every merge it makes with stacked-child care: the
-//! pre-merge guard pins the parent tip to `refs/loom/parent/<branch>`
-//! ([`crate::merge_pr::stacked_children`]), the post-merge pass rebases or
-//! defers each child ([`crate::merge_pr::stacked_reconcile`]), and the
-//! pre-delete pass retargets every remaining child before the branch ref is
-//! removed ([`crate::merge_pr::retarget_children`]). A merge made directly on
-//! the forge — GitHub's own merge button, a queue-merged PR, a human — runs
-//! none of that. With `delete_branch_on_merge` the branch and the child
-//! relationship vanish synchronously inside the merge call: GitHub retargets
-//! each open child onto the parent's own base, but nothing rebases it, so the
-//! child still carries the parent's (now squash-merged) commits on top of a
-//! base that already contains their content. Without auto-delete the children
-//! keep targeting a branch whose PR is merged and will never advance.
+//! Before an attended merge, `merge-pr.sh` pins the stacked parent's tip to
+//! `refs/loom/parent/<branch>` ([`crate::merge_pr::stacked_children`]).
+//! Before deleting the branch, the script retargets any remaining children
+//! ([`crate::merge_pr::retarget_children`]). If no daemon watches the
+//! workspace, the script tells the operator to run
+//! `./.loom/scripts/reconcile-stack.sh <child-pr> <parent-branch>` for each child.
+//!
+//! With `delete_branch_on_merge`, GitHub moves each open child onto the
+//! parent's base when it deletes the branch. After a squash merge, the child
+//! still carries the original parent commits. If the branch survives, a
+//! child can still target it after the parent's PR has merged.
 //!
 //! This pass runs inside the per-workspace reconciliation tick, AFTER
 //! [`super::pass_loop::merge_observation`] so a merge observed this tick is
@@ -40,9 +37,7 @@
 //!   commits or one of the best common ancestors with the default branch —
 //!   while the merge commit is not an ancestor of it: exactly the state "was
 //!   stacked on that parent, has not been replayed onto the merged default
-//!   branch". A child that already contains the merge commit has been
-//!   reconciled (by the shell, by hand, or by an earlier tick) and is left
-//!   alone.
+//!   branch". A child that already contains the merge commit needs no replay.
 //!
 //! # Parent-tip evidence: preserve or positively recover
 //!
@@ -57,25 +52,23 @@
 //! ancestry check ([`super::orphan_stack_git::guarded_replay`]) is what makes
 //! a wrong boundary refuse rather than replay the wrong range.
 //!
-//! # Defer vs retarget-before-delete — the distinction is kept
+//! # Child rebases and base changes
 //!
-//! The shell's two decisions stay exactly where they were, and this pass
-//! keeps them apart the same way: a Builder-active child
-//! ([`crate::merge_pr::reconcile::child_route`] + [`route_with_lease`], the
-//! stacked-reconcile decision) gets its rebase DEFERRED and one comment; a
-//! child whose base must move gets a RETARGET. This pass never deletes a
-//! branch ref, so the shell's pre-delete guard — including its unanswered
-//! final child query keeping the branch — remains the only path that can.
+//! In rebase mode, this pass uses [`crate::merge_pr::reconcile::child_route`]
+//! and [`crate::merge_pr::reconcile::route_with_lease`] to defer a child with
+//! an active Builder and post one deferral comment. In merge mode it only
+//! retargets children that still use the parent branch as their base.
+//! Separately, the shell's pre-delete guard keeps the parent branch if it
+//! cannot confirm that all children have been retargeted.
 //!
-//! # Idempotency and overlap with the shell
+//! # Idempotency
 //!
 //! A restacked child contains the merge commit afterwards, so no record
 //! matches it again (no duplicate push); a retargeted child's base is the
-//! default branch, so the still-based discovery no longer matches it. The
-//! deferral comment is deduplicated against BOTH bodies — this pass's and the
-//! shell's byte-frozen [`crate::merge_pr::reconcile::defer_comment`], which
-//! share their heading and hand command — so a shell deferral followed by a
-//! tick (or vice versa) posts one comment, not two. A push whose retarget
+//! default branch, so the still-based discovery no longer matches it.
+//! Before posting a deferral, the daemon looks for the heading and manual
+//! command shared by its own comment and the retired shell's
+//! [`crate::merge_pr::reconcile::defer_comment`]. A push whose retarget
 //! failed leaves a pushed marker naming the new head, and the next tick
 //! retries the retarget alone instead of misreading the rebased branch as a
 //! rewritten parent (the #12769 shape).
@@ -109,9 +102,8 @@ use crate::merge_pr::stacked_children::{is_stackable_parent_branch, pin_ref, try
 /// Kill switch for this pass (`0`/`false`/`no`/`off` disables). Defaults ON.
 pub const MERGED_STACK_ENABLED_ENV: &str = "LOOM_MERGED_STACK_RECONCILE";
 
-/// Prefix of the marker on a deferral comment (this pass's own; the shell's
-/// byte-frozen deferral is matched by content instead — see
-/// [`defer_already_posted`]).
+/// Marker for this pass's deferral comments. [`defer_already_posted`] also
+/// recognizes deferrals left by the retired shell implementation.
 pub const DEFERRED_MARKER_PREFIX: &str = "<!-- loom:merged-stack deferred";
 
 /// Prefix of the marker on the comment that reports a successful restack.
@@ -134,10 +126,7 @@ pub const MAX_CASCADE_DEPTH: usize = stack_reconcile::MAX_CASCADE_DEPTH;
 /// Is this pass enabled? See [`MERGED_STACK_ENABLED_ENV`].
 #[must_use]
 pub fn merged_stack_enabled() -> bool {
-    match std::env::var(MERGED_STACK_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(MERGED_STACK_ENABLED_ENV)
 }
 
 /// The recorded identity of one merged parent, from whichever discovery
@@ -237,12 +226,8 @@ pub fn already_flagged(bodies: &[String], parent: u32, head: &str) -> bool {
     stack_reconcile::already_flagged(FLAGGED_MARKER_PREFIX, bodies, parent, head)
 }
 
-/// Was this child already deferred for `parent_branch` — by this pass OR by
-/// the shell's byte-frozen `defer_comment`? Both bodies carry the heading
-/// `## Stacked parent merged — reconciliation deferred` and the hand command
-/// `./.loom/scripts/reconcile-stack.sh <pr> <parent_branch>`, and those two
-/// lines are the key: content, not authorship, is what overlap dedupe needs
-/// (script-then-tick and tick-then-script must converge on one comment).
+/// Checks for an existing deferral for this child and parent branch. Both the
+/// daemon and legacy shell comments carry the same heading and manual command.
 #[must_use]
 pub fn defer_already_posted(bodies: &[String], parent_branch: &str, child_pr: u32) -> bool {
     let command = format!("./.loom/scripts/reconcile-stack.sh {child_pr} {parent_branch}");
@@ -497,9 +482,8 @@ pub fn retargeted_comment_body(parent: u32, parent_branch: &str, default_branch:
     )
 }
 
-/// The deferral comment body. Same heading and hand command as the shell's
-/// byte-frozen `defer_comment` — that overlap is what
-/// [`defer_already_posted`] dedupes on.
+/// Builds a deferral with the heading and manual command that
+/// [`defer_already_posted`] also recognizes in legacy shell comments.
 #[must_use]
 pub fn defer_comment_body(
     child_issue: &str,

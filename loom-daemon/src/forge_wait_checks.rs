@@ -33,13 +33,17 @@
 //!
 //! `--timeout 0` takes exactly one poll (a snapshot). A RED is reported as
 //! soon as a failing check is terminal, without waiting for the rest —
-//! unless `--settle-red` (#12011): then RED only once nothing observed is
-//! pending (the required set does not hold it back, #12022); a failure seen while
-//! the run is still going keeps the wait pending (→ `TIMEOUT`, with a
-//! `wait-checks: --settle-red: already failing: …` stderr note). The Judge
-//! uses it before a changes-requested verdict, which must name the failing
-//! test from a finished log; refusing callers (approval, merge) keep the
-//! early RED. See [`verdict::decide_settled`].
+//! unless `--settle-red` (#12011): then a failing check whose job an Actions
+//! read can address is RED at once, whatever is still pending (its job has
+//! completed, and `GET …/actions/jobs/<job_id>/logs` serves its log while
+//! the run goes on — operator ruling 2026-11-30, #15946), while a failing
+//! check with no Actions run id (a non-Actions check, a legacy status) keeps
+//! the wait pending while any other check runs (→ `TIMEOUT`, with a
+//! `wait-checks: --settle-red: already failing: …` stderr note): it fails
+//! closed, since no Actions read can name its test. The Judge uses it before
+//! a changes-requested verdict, which must name the failing test or step
+//! from that job's log; refusing callers (approval, merge) keep the early
+//! RED. See [`verdict::decide_settled`].
 //!
 //! # Zero rows
 //!
@@ -224,7 +228,9 @@ impl Clock for RealClock {
 pub struct Opts {
     pub timeout: Duration,
     pub required_only: bool,
-    /// `--settle-red` (#12011): no RED while anything is still pending.
+    pub require_configured: bool,
+    /// `--settle-red` (#12011): a RED waits while anything is pending only if
+    /// a failing check has no Actions run id (#15946); see [`verdict::decide_settled`].
     pub settle_red: bool,
     /// Base branch for the required-context lookup in SHA mode; `None` =
     /// the repository's default branch.
@@ -245,6 +251,7 @@ pub struct WaitArgs {
     pub base: Option<String>,
     pub timeout: u64,
     pub required_only: bool,
+    pub require_configured: bool,
     pub settle_red: bool,
     pub min_interval: Option<u64>,
     pub max_interval: Option<u64>,
@@ -283,6 +290,7 @@ fn run_cli(args: &WaitArgs) -> (Outcome, Vec<String>) {
     let opts = Opts {
         timeout: Duration::from_secs(args.timeout),
         required_only: args.required_only,
+        require_configured: args.require_configured,
         settle_red: args.settle_red,
         base: args.base.clone(),
         min_interval,
@@ -350,7 +358,8 @@ struct State {
     /// check-runs only and never asks again.
     statuses_denied: Option<String>,
     /// `--settle-red`: failures already seen on the latest poll while the
-    /// run was still going, for the stderr note on `TIMEOUT`.
+    /// decision was still `Pending` (every failing check, not only those no
+    /// Actions read can address), for the stderr note on `TIMEOUT`.
     early_red: Vec<String>,
     notes: Vec<String>,
 }
@@ -538,6 +547,17 @@ fn poll(
             "required-lookup-failed: {}",
             st.lookup_error
         ))));
+    }
+    if opts.require_configured
+        && required
+            .as_ref()
+            .is_some_and(|names| verdict::without_authorization(names).is_empty())
+    {
+        return Ok(Poll::Done(Outcome::Error(if st.required_unreadable {
+            "required CI configuration unreadable".into()
+        } else {
+            "no required CI contexts configured".into()
+        })));
     }
     if opts.required_only && required.as_ref().is_some_and(Vec::is_empty) {
         note(

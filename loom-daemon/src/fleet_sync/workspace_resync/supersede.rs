@@ -1,4 +1,4 @@
-//! Close the resync pull requests a newer resync supersedes (#13488).
+//! Keep a lagging host from opening an older resync PR, and close superseded PRs.
 //!
 //! A host that rolls before its last resync PR landed opens the next one for
 //! the new version and leaves the old one open. Champion's after-merge step
@@ -6,9 +6,11 @@
 //! held, nothing does. This runs under the claim, once the pass has settled at
 //! the running version, and closes every older daemon resync PR in the repo.
 //!
-//! Best effort throughout: a failed list, comment, close or branch delete is
+//! Closing is best effort: a failed list, comment, close or branch delete is
 //! logged and the pass outcome is unchanged; the next pass retries.
 
+use anyhow::{ensure, Context, Result};
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::git::{self, TRAILER_VERSION};
@@ -17,21 +19,68 @@ use crate::install_compat::Version;
 
 const TITLE_PREFIX: &str = "chore(loom): resync installed Loom to v";
 
+const PAGE_SIZE: usize = 100;
+
+#[derive(Deserialize)]
+pub(super) struct OpenPull {
+    pub(super) number: u64,
+    pub(super) html_url: Option<String>,
+    title: String,
+    head: Head,
+    body: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Head {
+    #[serde(rename = "ref")]
+    branch: String,
+}
+
+pub(super) fn list_open_pulls(claimant: &Claimant<'_>, query: &str) -> Result<Vec<OpenPull>> {
+    let path = format!("repos/{}/pulls?{query}", claimant.repo);
+    let reply = claimant.read.get(&path, None, None)?;
+    ensure!(reply.status == 200, "HTTP {}", reply.status);
+    serde_json::from_str(&reply.body).context("invalid pull request list")
+}
+
+fn open_page(claimant: &Claimant<'_>, page: usize) -> Result<Vec<OpenPull>> {
+    list_open_pulls(claimant, &format!("state=open&per_page={PAGE_SIZE}&page={page}"))
+        .with_context(|| format!("listing open PRs on page {page}"))
+}
+
+/// A newer open resync blocks both opening and landing this host's older PR.
+pub(super) fn higher_open_resync(
+    claimant: &Claimant<'_>,
+    running: Version,
+) -> Result<Option<(u64, Version)>> {
+    let mut page = 1;
+    loop {
+        let pulls = open_page(claimant, page)?;
+        for pr in &pulls {
+            if let Some(version) = resync_version(pr).filter(|v| *v > running) {
+                return Ok(Some((pr.number, version)));
+            }
+        }
+        if pulls.len() < PAGE_SIZE {
+            return Ok(None);
+        }
+        page += 1;
+    }
+}
+
 /// The version a daemon resync PR proposes, or `None` when `pr` is not one.
 ///
 /// A daemon resync PR has the title [`git::resync_message`] emits, the head
 /// branch [`git::resync_branch`] names for that version, and the version
 /// trailer in its body. The trailer stands in for the author: the daemon's
 /// login is not known here, and nobody else writes it.
-fn resync_version(pr: &Value) -> Option<Version> {
-    let title = pr.get("title")?.as_str()?;
-    let text = title.strip_prefix(TITLE_PREFIX)?;
+fn resync_version(pr: &OpenPull) -> Option<Version> {
+    let text = pr.title.strip_prefix(TITLE_PREFIX)?;
     let version = Version::parse(text).filter(|v| v.to_string() == text)?;
-    let head = pr.pointer("/head/ref")?.as_str()?;
-    if head != git::resync_branch(&version.to_string()) {
+    if pr.head.branch != git::resync_branch(&version.to_string()) {
         return None;
     }
-    let body = pr.get("body")?.as_str()?;
+    let body = pr.body.as_deref()?;
     let trailer = format!("{TRAILER_VERSION}: {version}");
     body.lines().any(|l| l.trim() == trailer).then_some(version)
 }
@@ -44,29 +93,15 @@ fn resync_version(pr: &Value) -> Option<Version> {
 /// never touched.
 pub(super) fn close_superseded(claimant: &Claimant<'_>, running: Version, keep: Option<u64>) {
     let nwo = claimant.repo;
-    let listed =
-        match claimant
-            .read
-            .get(&format!("repos/{nwo}/pulls?state=open&per_page=100"), None, None)
-        {
-            Ok(reply) if reply.status == 200 => reply,
-            Ok(reply) => {
-                log::warn!(
-                    "workspace_resync: {nwo}: listing resync PRs to supersede: HTTP {}",
-                    reply.status
-                );
-                return;
-            }
-            Err(e) => {
-                log::warn!("workspace_resync: {nwo}: listing resync PRs to supersede: {e:#}");
-                return;
-            }
-        };
-    let pulls: Value = serde_json::from_str(&listed.body).unwrap_or_default();
-    for pr in pulls.as_array().into_iter().flatten() {
-        let Some(number) = pr.get("number").and_then(Value::as_u64) else {
-            continue;
-        };
+    let pulls = match open_page(claimant, 1) {
+        Ok(pulls) => pulls,
+        Err(e) => {
+            log::warn!("workspace_resync: {nwo}: listing resync PRs to supersede: {e:#}");
+            return;
+        }
+    };
+    for pr in &pulls {
+        let number = pr.number;
         let Some(version) = resync_version(pr) else {
             continue;
         };

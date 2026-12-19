@@ -44,6 +44,8 @@ fn child_env(
             Some(admission),
             None,
             resume,
+            None,
+            None,
         )
         .unwrap();
     assert!(spawned.child.wait().unwrap().success());
