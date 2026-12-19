@@ -565,37 +565,153 @@ fn notification_requires_a_confirmed_stage_before_claiming_success() {
 }
 
 #[test]
-fn notification_still_posts_when_the_readback_after_release_fails() {
+fn notification_retries_an_unconfirmed_release_for_the_matching_trigger() {
     compare(|f, bin| {
         f.set("body", PARK);
         f.set("labels", r#"["loom:blocked","loom:triage"]"#);
         f.set("fail-read-after-release", "");
-        let (out, _) = f.call_traced(bin, NOTIFY, &[]);
-        assert!(out.status.success(), "{out:?}");
+        let (first, attrs) = f.call_traced(bin, NOTIFY, &[]);
+        assert!(first.status.success(), "{first:?}");
         assert_eq!(f.get("labels"), r#"["loom:triage"]"#);
-        // Discovery no longer lists the issue, so the notice must not be lost.
-        assert_eq!(f.get("comments").lines().count(), 1);
-        vec![out]
+        assert!(f.get("comments").is_empty());
+        assert!(!attrs.contains_key("loom.output.labels"));
+        fs::remove_file(f.root().join("fail-read-after-release")).unwrap();
+
+        f.set("calls", "");
+        let other = f.call(bin, &["notify-cleared-blockers", "--closed", "8"], &[]);
+        let preview = f.call(bin, &["notify-cleared-blockers", "--resweep", "--dry-run"], &[]);
+        assert!(f.get("comments").is_empty());
+        assert!(String::from_utf8_lossy(&preview.stdout).contains("would notify issue #12"));
+        assert!(!String::from_utf8_lossy(&preview.stdout).contains("would unpark"));
+
+        let (retry, attrs) = f.call_traced(bin, NOTIFY, &[]);
+        assert!(
+            String::from_utf8_lossy(&retry.stdout).contains("unparked to loom:triage"),
+            "{retry:?}"
+        );
+        let notice = f.get("comments");
+        assert_eq!(notice.lines().count(), 1);
+        assert!(
+            notice.contains("returned to Curator") && notice.contains("loom:blocker-cleared:#10")
+        );
+        assert!(!attrs.contains_key("loom.output.labels"), "recovery did not edit labels");
+        let again = f.call(bin, NOTIFY, &[]);
+        assert_eq!(f.get("comments"), notice);
+        assert!(!f.get("calls").contains("\"edit\""));
+        vec![first, other, preview, retry, again]
     });
 }
 
 #[test]
-fn an_unreadable_release_does_not_announce_a_destination() {
+fn notification_resweep_waits_for_the_expected_stage_after_an_unreadable_release() {
     compare(|f, bin| {
         f.set("body", PARK);
         f.set("labels", r#"["loom:blocked","loom:triage","loom:curated"]"#);
         f.set("labels-after-edit", "[]");
         f.set("fail-read-after-release", "");
-        let (out, attrs) = f.call_traced(bin, NOTIFY, &[]);
-        assert!(out.status.success(), "{out:?}");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(!stdout.contains("unparked to"), "{stdout}");
-        let comment = f.get("comments");
-        assert_eq!(comment.lines().count(), 1, "{comment}");
-        assert!(!comment.contains("returned to Curator"), "{comment}");
-        assert!(comment.contains("unconfirmed"), "{comment}");
-        assert!(!attrs.contains_key("loom.output.labels"), "{attrs:?}");
+        let (first, attrs) = f.call_traced(bin, NOTIFY, &[]);
+        assert_eq!(f.get("labels"), "[]");
+        assert!(f.get("comments").is_empty());
+        assert!(!attrs.contains_key("loom.output.labels"));
+        fs::remove_file(f.root().join("fail-read-after-release")).unwrap();
+        let resweep = &["notify-cleared-blockers", "--resweep"];
+        let mismatch = f.call(bin, resweep, &[]);
+        assert!(String::from_utf8_lossy(&mismatch.stderr).contains("labels differ from the edit"));
+        assert!(f.get("comments").is_empty());
+        f.set("labels", r#"["loom:triage"]"#);
+        let confirmed = f.call(bin, resweep, &[]);
+        assert!(String::from_utf8_lossy(&confirmed.stdout).contains("notified issue #12"));
+        let again = f.call(bin, resweep, &[]);
+        let notice = f.get("comments");
+        assert_eq!(notice.lines().count(), 1);
+        assert!(notice.contains("returned to Curator") && !notice.contains("unconfirmed"));
+        vec![first, mismatch, confirmed, again]
+    });
+}
+
+#[test]
+fn notification_recovers_from_failed_or_unacknowledged_writes() {
+    for failure in ["reject-comment", "lose-comment-reply", "lose-release-reply"] {
+        compare(|f, bin| {
+            f.set("body", PARK);
+            f.set("labels", r#"["loom:blocked","loom:curated"]"#);
+            f.set(failure, "");
+            let first = f.call(bin, NOTIFY, &[]);
+            assert!(String::from_utf8_lossy(&first.stderr).contains("retained for retry"));
+            assert_eq!(f.get("labels"), r#"["loom:curated"]"#);
+            assert_eq!(
+                f.get("comments").lines().count(),
+                usize::from(failure == "lose-comment-reply")
+            );
+            fs::remove_file(f.root().join(failure)).unwrap();
+            let recovered = f.call(bin, &["notify-cleared-blockers", "--resweep"], &[]);
+            let again = f.call(bin, NOTIFY, &[]);
+            let notice = f.get("comments");
+            assert_eq!(notice.lines().count(), 1);
+            assert!(notice.contains("`loom:curated` restored"));
+            vec![first, recovered, again]
+        });
+    }
+}
+
+#[test]
+fn notification_keeps_the_hold_if_it_cannot_save_the_notice() {
+    compare(|f, bin| {
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked","loom:triage"]"#);
+        let invalid_dir = f.root().join("body"); // already a regular file
+        let out = f.call(bin, NOTIFY, &[("XDG_STATE_HOME", invalid_dir.to_str().unwrap())]);
+        assert!(!out.stderr.is_empty());
+        assert_eq!(f.get("labels"), r#"["loom:blocked","loom:triage"]"#);
+        assert!(f.get("comments").is_empty());
+        assert!(!f.get("calls").contains("\"edit\""));
         vec![out]
+    });
+}
+
+#[test]
+fn notification_concurrent_retries_share_one_delivery() {
+    let f = Forge::new();
+    f.set("body", PARK);
+    f.set("labels", r#"["loom:blocked","loom:triage"]"#);
+    f.set("fail-read-after-release", "");
+    let first = f.call(TOOLS, NOTIFY, &[]);
+    assert!(first.status.success() && f.get("comments").is_empty());
+    fs::remove_file(f.root().join("fail-read-after-release")).unwrap();
+    // A concurrent documentation edit leaves the same Curator park.
+    f.set("body", &format!("Updated description.\n{PARK}"));
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| f.call(TOOLS, NOTIFY, &[]));
+        let b = scope.spawn(|| f.call(DAEMON, &["notify-cleared-blockers", "--resweep"], &[]));
+        let outputs = [a.join().unwrap(), b.join().unwrap()];
+        assert!(outputs.iter().all(|o| o.status.success()));
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|o| String::from_utf8_lossy(&o.stdout).contains("notified issue #12"))
+                .count(),
+            1,
+            "{outputs:?}"
+        );
+    });
+    assert_eq!(f.get("comments").lines().count(), 1);
+}
+
+#[test]
+fn notification_retires_a_pending_notice_when_the_park_is_replaced() {
+    compare(|f, bin| {
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked","loom:triage"]"#);
+        f.set("fail-read-after-release", "");
+        let first = f.call(bin, NOTIFY, &[]);
+        fs::remove_file(f.root().join("fail-read-after-release")).unwrap();
+        f.set("body", &PARK.replace("#10", "#11"));
+        let superseded = f.call(bin, NOTIFY, &[]);
+        assert!(String::from_utf8_lossy(&superseded.stderr).contains("park changed"));
+        f.set("body", PARK);
+        let again = f.call(bin, NOTIFY, &[]);
+        assert!(f.get("comments").is_empty());
+        vec![first, superseded, again]
     });
 }
 

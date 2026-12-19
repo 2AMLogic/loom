@@ -960,6 +960,13 @@ writer re-reads the open issue before editing and routes on the live
 labels. It confirms the destination before clearing the hold and verifies
 the resulting stage again before posting the unpark notice.
 
+Before releasing the hold, the local writer saves the pending notice under
+the user's state directory, keyed by forge, repository and dependent issue.
+A repeated close event for a cited blocker, or `--resweep` on the same host
+and user account, can then find the notice after the issue leaves the
+blocked listing. Recovery checks trusted comments for the delivery marker
+and verifies the current park and stage before posting. It never edits labels.
+
 The fleet client uses the writer's optional response field
 `unpark: {destination, added, removed}` for the report and label journal.
 `destination` is `loom:triage` or `loom:curated`, and `added` and `removed`

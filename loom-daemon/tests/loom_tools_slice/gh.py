@@ -69,9 +69,15 @@ if args[:2] in (["issue", "edit"], ["issue", "comment"], ["pr", "comment"]):
             save(names)
             if (root / "labels-after-edit").exists():
                 save(json.loads((root / "labels-after-edit").read_text()))
+            if (root / "lose-release-reply").exists():
+                sys.exit(1)
     else:
+        if (root / "reject-comment").exists():
+            sys.exit(1)
         with (root / "comments").open("a") as f:
             print(json.dumps(args[args.index("--body") + 1]), file=f)
+        if (root / "lose-comment-reply").exists():
+            sys.exit(1)
     sys.exit(0)
 
 assert args[0] == "api"

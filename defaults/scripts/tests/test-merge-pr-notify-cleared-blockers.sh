@@ -306,6 +306,7 @@ git init -q
 git remote add origin https://github.com/owner/repo.git
 mkdir -p .loom
 export LOOM_WRITE_SCOPE_CACHE_DIR="$STUB_DIR/write-scope"
+export XDG_STATE_HOME="$STUB_DIR/state"
 
 echo "Testing _notify_cleared_blockers behavior..."
 

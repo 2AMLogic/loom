@@ -53,7 +53,9 @@
 //! Each posted comment carries one `<!-- loom:blocker-cleared:#<N> -->` marker
 //! per closed number it reports. A candidate already carrying the marker for
 //! every closed number it cites is skipped, so a re-run (or a retried merge)
-//! never double-posts.
+//! never double-posts. Before the local writer releases a hold it saves the
+//! notice in user state. A matching close event or a resweep on that host
+//! can finish an interrupted delivery after the issue leaves the listing.
 //!
 //! # Best-effort, always exit 0
 //!
@@ -63,7 +65,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::cmd_out::CmdOutcome;
 use crate::fleet_curation_broker::{Broker, Transport, UnparkDestination as Destination};
@@ -76,6 +78,8 @@ use crate::tools_mode::{curation_broker, workflow_gate, Entry};
 use crate::write_scope::Verdict as Scope;
 
 use super::stale_blocked::DEFAULT_LIMIT;
+
+mod pending;
 
 #[derive(clap::Args)]
 pub struct NotifyClearedBlockersArgs {
@@ -173,10 +177,15 @@ struct Dispatch<'a> {
     eligible: bool,
     labels: &'a [String],
     body: &'a str,
+    writer: &'a LocalWriter<'a>,
+}
+
+struct LocalWriter<'a> {
     root: &'a Path,
     repo: Option<&'a str>,
     scanned: Option<&'a str>,
-    permission: &'a std::cell::OnceCell<Scope>,
+    permission: std::cell::OnceCell<Scope>,
+    pending: Option<pending::Store>,
 }
 
 impl NotifyClearedBlockersArgs {
@@ -230,13 +239,20 @@ impl NotifyClearedBlockersArgs {
                 .filter(|r| !r.trim().is_empty())
         });
         let repo = repo.as_deref();
-        let scanned = crate::forge_etag_store::resolve_target(Some(&root), repo).repo;
-        let permission = std::cell::OnceCell::new();
+        let target = crate::forge_etag_store::resolve_target(Some(&root), repo);
+        let scanned = target.repo.as_deref();
+        let writer = LocalWriter {
+            root: &root,
+            repo,
+            scanned,
+            permission: std::cell::OnceCell::new(),
+            pending: pending::Store::for_target(&target),
+        };
         let mut closed = self.closed.clone();
         let mut unread: Vec<String> = Vec::new();
         if let Some(pr) = self.pr {
             closed.push(pr);
-            match pr_close_targets(pr, scanned.as_deref(), &root) {
+            match pr_close_targets(pr, scanned, &root) {
                 Ok(targets) => closed.extend(targets),
                 Err(why) => unread.push(format!("PR #{pr} closing references: {why}")),
             }
@@ -264,6 +280,22 @@ impl NotifyClearedBlockersArgs {
         }
 
         let mut notified: Vec<Notified> = Vec::new();
+        // A released issue has already disappeared from the blocked listing.
+        // Replay only the matching close event, or all pending notices on a resweep.
+        if let Some(store) = writer.pending.as_ref().filter(|_| broker.is_none()) {
+            match store.numbers() {
+                Ok(numbers) => {
+                    for number in numbers {
+                        match store.retry(number, &closed, self, &writer) {
+                            Ok(Some(n)) => notified.push(n),
+                            Ok(None) => {}
+                            Err(why) => unread.push(format!("issue #{number}: {why:#}")),
+                        }
+                    }
+                }
+                Err(why) => unread.push(format!("pending unpark notices: {why}")),
+            }
+        }
         for g in gathering.items {
             let evidence = match g.evidence {
                 Ok(e) => e,
@@ -315,10 +347,7 @@ impl NotifyClearedBlockersArgs {
                     eligible,
                     labels: &g.labels,
                     body: &g.body,
-                    root: &root,
-                    repo,
-                    scanned: scanned.as_deref(),
-                    permission: &permission,
+                    writer: &writer,
                 },
             ) {
                 WriteOutcome::Preview => {
@@ -366,96 +395,50 @@ impl NotifyClearedBlockersArgs {
             reasons,
             evidence,
             eligible,
-            root,
-            repo,
-            scanned,
-            permission,
+            writer,
             ..
         } = d;
-        let record = |posted: bool, delta: Option<(Vec<String>, Vec<String>)>| {
-            use crate::telemetry::trace::journal::forge_output::{
-                record_ambient, record_labels, ForgeOutput,
-            };
-            let Ok(item) = u64::try_from(number) else {
-                return;
-            };
-            if posted {
-                record_ambient(&ForgeOutput::Comment(item));
-            }
-            if let Some((added, removed)) = delta {
-                record_labels(item, added, removed);
-            }
-        };
         let kind_label = kind.label();
         if self.dry_run {
             return WriteOutcome::Preview;
         }
         let Some(broker) = broker else {
             // The local route: scope both mutations to the resolved target.
-            let target = match permission.get_or_init(|| {
-                crate::write_scope::may_write_from_at(root, repo, "notify-cleared-blockers")
-            }) {
-                Scope::Allow(nwo) if scanned.is_some_and(|r| r.eq_ignore_ascii_case(nwo)) => {
-                    nwo.as_str()
-                }
-                Scope::Allow(nwo) => {
-                    let scanned = scanned.unwrap_or("unresolved");
-                    return WriteOutcome::Skipped(format!(
-                        "{kind_label} #{number}: write target {nwo} differs from scanned repository {scanned}"
-                    ));
-                }
-                Scope::Deny(why) => {
-                    return WriteOutcome::Skipped(format!("{kind_label} #{number}: {why}"));
-                }
+            let target = match writer.target() {
+                Ok(target) => target,
+                Err(why) => return WriteOutcome::Skipped(format!("{kind_label} #{number}: {why}")),
             };
-            let (edit, split_children) = if eligible {
-                match unpark_local(target, &d) {
-                    Ok(result) => result,
+            if eligible {
+                match unpark_local(target, &d, self.resweep) {
+                    Ok(Some(edit)) => {
+                        return WriteOutcome::Done {
+                            posted: true,
+                            unparked: Some(Unparked::To(edit.destination)),
+                            why: None,
+                        };
+                    }
+                    Ok(None) => {}
                     Err(why) => {
-                        return WriteOutcome::Skipped(format!("{kind_label} #{number}: {why}"));
+                        return WriteOutcome::Skipped(format!("{kind_label} #{number}: {why:#}"))
                     }
                 }
-            } else {
-                (None, Vec::new())
-            };
-            // Resweep has no marker short-circuit, so a comment posted after a
-            // failed unpark would repeat on every run. Report it instead.
-            if resweep_skips_comment(self.resweep, self.dry_run, edit.is_some()) {
+            }
+            if self.resweep {
                 return WriteOutcome::Skipped(format!(
                     "{kind_label} #{number}: unpark failed; no comment posted"
                 ));
             }
-            let body = comment_body_for(
-                kind,
-                cited,
-                reasons,
-                edit.as_ref(),
-                self.resweep,
-                &split_children,
-            );
-            let posted = post_comment(kind, number, &body, target, root);
-            let unconfirmed = edit.as_ref().is_some_and(|edit| edit.unconfirmed);
-            let delta = edit.as_ref().filter(|edit| !edit.unconfirmed).map(|edit| {
-                (
-                    edit.added().into_iter().map(str::to_owned).collect(),
-                    edit.removed().into_iter().map(str::to_owned).collect(),
-                )
-            });
-            record(posted, delta);
+            let body = comment_body_for(kind, cited, reasons, None, false, &[]);
+            let posted = post_comment(kind, number, &body, target, writer.root);
+            record(number, posted, None);
             return WriteOutcome::Done {
                 posted,
-                unparked: edit.map(|edit| {
-                    if unconfirmed {
-                        Unparked::UnknownDestination
-                    } else {
-                        Unparked::To(edit.destination)
-                    }
-                }),
+                unparked: None,
                 why: None,
             };
         };
         // The fleet route (#14465): one broker call per (dependent, closed).
-        let Some(repo) = scanned else {
+        let Some(repo) = writer.scanned else {
             return WriteOutcome::Skipped(format!(
                 "{kind_label} #{number}: no resolved repository to name for the fleet broker"
             ));
@@ -488,6 +471,7 @@ impl NotifyClearedBlockersArgs {
                     }
                     if !outcome.replayed {
                         record(
+                            number,
                             commented,
                             transition.map(|confirmed| (confirmed.added, confirmed.removed)),
                         );
@@ -511,6 +495,38 @@ impl NotifyClearedBlockersArgs {
             unparked,
             why,
         }
+    }
+}
+
+impl LocalWriter<'_> {
+    fn target(&self) -> Result<&str> {
+        match self.permission.get_or_init(|| {
+            crate::write_scope::may_write_from_at(self.root, self.repo, "notify-cleared-blockers")
+        }) {
+            Scope::Allow(nwo) if self.scanned.is_some_and(|r| r.eq_ignore_ascii_case(nwo)) => {
+                Ok(nwo)
+            }
+            Scope::Allow(nwo) => anyhow::bail!(
+                "write target {nwo} differs from scanned repository {}",
+                self.scanned.unwrap_or("unresolved")
+            ),
+            Scope::Deny(why) => anyhow::bail!("{why}"),
+        }
+    }
+}
+
+fn record(number: i64, posted: bool, delta: Option<(Vec<String>, Vec<String>)>) {
+    use crate::telemetry::trace::journal::forge_output::{
+        record_ambient, record_labels, ForgeOutput,
+    };
+    let Ok(item) = u64::try_from(number) else {
+        return;
+    };
+    if posted {
+        record_ambient(&ForgeOutput::Comment(item));
+    }
+    if let Some((added, removed)) = delta {
+        record_labels(item, added, removed);
     }
 }
 
@@ -662,13 +678,6 @@ fn comment_body_for(
             "\n**Unparked**: every blocker in this issue's Curator park record has resolved, so ",
         );
         match edit.destination {
-            _ if edit.unconfirmed => {
-                body.push_str(
-                    "`loom:blocked` was removed, but the resulting stage labels could not be \
-                     read back, so the destination is unconfirmed. Check that the issue \
-                     carries exactly one of `loom:triage` or `loom:curated`. ",
-                );
-            }
             Destination::Curated => {
                 body.push_str("`loom:blocked` was removed and `loom:curated` restored (#13331). ");
             }
@@ -746,13 +755,7 @@ fn post_comment(kind: Artifact, number: i64, body: &str, repo: &str, root: &Path
 /// action only settles the issue on one of its two stage labels
 /// ([`Destination`]) and approves nothing. Pure, so tested.
 fn unpark_eligible(kind: Artifact, labels: &[String], body: &str, ev: &Evidence) -> bool {
-    let has = |l: &str| has_label(labels, l);
-    if kind != Artifact::Issue
-        || !has("loom:blocked")
-        || has("loom:operator")
-        || has("loom:frozen")
-        || crate::hard_exclusion::is_hard_excluded(labels)
-    {
+    if kind != Artifact::Issue || !has_label(labels, "loom:blocked") || unpark_protected(labels) {
         return false;
     }
     let records = crate::park_record::parse(body);
@@ -805,6 +808,12 @@ fn has_label(labels: &[String], name: &str) -> bool {
     labels.iter().any(|label| label == name)
 }
 
+fn unpark_protected(labels: &[String]) -> bool {
+    has_label(labels, "loom:operator")
+        || has_label(labels, "loom:frozen")
+        || crate::hard_exclusion::is_hard_excluded(labels)
+}
+
 impl Destination {
     /// `loom:triage` wins whenever it is present, `loom:curated` beside it or
     /// not. Every writer of that label means Curator's turn, and the work
@@ -827,9 +836,9 @@ impl Destination {
 }
 
 /// One unpark's label edit: the single source of the `gh` argv
-/// ([`Self::args`]), the comment's transition sentence and the label journal
+/// ([`Self::release_args`]), the comment's transition sentence and the label journal
 /// ([`Self::added`], [`Self::removed`]), so each states what the others do.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct UnparkEdit {
     destination: Destination,
     /// The issue carries `loom:curated` today.
@@ -838,9 +847,6 @@ struct UnparkEdit {
     /// (#17222): the children carry the code, so the tracker must not stay
     /// dispatchable.
     drop_issue: bool,
-    /// The release write landed but the labels could not be read back, so the
-    /// resulting stage is unknown and must not be announced or journaled.
-    unconfirmed: bool,
 }
 
 impl UnparkEdit {
@@ -850,7 +856,6 @@ impl UnparkEdit {
             destination: Destination::of(labels),
             had_curated: has_label(labels, "loom:curated"),
             drop_issue,
-            unconfirmed: false,
         }
     }
 
@@ -922,7 +927,13 @@ struct LiveLabel {
     name: String,
 }
 
-fn read_open_issue(number: i64, repo: &str, root: &Path) -> Result<(String, Vec<String>)> {
+impl LiveIssue {
+    fn label_names(&self) -> Vec<String> {
+        self.labels.iter().map(|label| label.name.clone()).collect()
+    }
+}
+
+fn read_issue(number: i64, repo: &str, root: &Path) -> Result<LiveIssue> {
     let endpoint = format!("repos/{repo}/issues/{number}");
     let CmdOutcome::Ran(out) = gh_read("notify.issue", &["api", &endpoint], root, false) else {
         anyhow::bail!("issue read unavailable");
@@ -930,32 +941,35 @@ fn read_open_issue(number: i64, repo: &str, root: &Path) -> Result<(String, Vec<
     anyhow::ensure!(out.status.success(), "issue read exited {}", out.status);
     let issue: LiveIssue = serde_json::from_slice(&out.stdout)?;
     anyhow::ensure!(
-        issue.number == number && issue.state == "open" && issue.pull_request.is_none(),
-        "expected open issue #{number}"
+        issue.number == number && issue.pull_request.is_none(),
+        "expected issue #{number}"
     );
-    Ok((
-        issue.body.unwrap_or_default(),
-        issue.labels.into_iter().map(|label| label.name).collect(),
-    ))
+    Ok(issue)
 }
 
 /// Recheck the dependent after the blocker and split reads. A changed body
 /// needs a new discovery pass, since the prior evidence is about the old park.
 /// Route on the live stage labels, then verify the result before posting a
 /// marker or journaling the transition.
-fn unpark_local(repo: &str, d: &Dispatch<'_>) -> Result<(Option<UnparkEdit>, Vec<u32>), String> {
-    let split_children = finished_split_children(d.root, Some(repo), d.number, d.labels);
-    let eligible_labels = || -> Result<Vec<String>, String> {
-        let (body, labels) = read_open_issue(d.number, repo, d.root)
-            .map_err(|why| format!("unpark deferred: {why}"))?;
-        if body != d.body
-            || !unpark_eligible(d.kind, &labels, &body, d.evidence)
-            || (has_label(&labels, "loom:issue") && !has_label(d.labels, "loom:issue"))
-        {
-            return Err(
-                "unpark deferred: the park or its eligibility changed during discovery".into()
-            );
-        }
+fn unpark_local(repo: &str, d: &Dispatch<'_>, resweep: bool) -> Result<Option<UnparkEdit>> {
+    let store = d
+        .writer
+        .pending
+        .as_ref()
+        .context("no state directory for pending unpark notices")?;
+    let split_children = finished_split_children(d.writer.root, Some(repo), d.number, d.labels);
+    let _lock = store.lock()?;
+    let eligible_labels = || -> Result<Vec<String>> {
+        let issue = read_issue(d.number, repo, d.writer.root).context("unpark deferred")?;
+        let labels = issue.label_names();
+        let body = issue.body.as_deref().unwrap_or_default();
+        anyhow::ensure!(
+            issue.state == "open"
+                && body == d.body
+                && unpark_eligible(d.kind, &labels, body, d.evidence)
+                && (!has_label(&labels, "loom:issue") || has_label(d.labels, "loom:issue")),
+            "unpark deferred: the park or its eligibility changed during discovery"
+        );
         Ok(labels)
     };
     let labels = eligible_labels()?;
@@ -971,35 +985,33 @@ fn unpark_local(repo: &str, d: &Dispatch<'_>) -> Result<(Option<UnparkEdit>, Vec
         // Keep the hold while changing the stage. This covers both a failed
         // addition and triage disappearing while the redundant label is removed.
         let args = ["issue", "edit", &number, flag, "loom:curated"];
-        if !write(d.number, repo, d.root, "notify.unpark", &args) {
-            return Ok((None, Vec::new()));
+        if !write(d.number, repo, d.writer.root, "notify.unpark", &args) {
+            return Ok(None);
         }
         let labels = eligible_labels()?;
         if !edit.confirms_stage(&labels) || has_label(&labels, "loom:issue") != has_issue {
-            return Err("unpark deferred: labels changed while settling the stage".into());
+            anyhow::bail!("unpark deferred: labels changed while settling the stage");
         }
     }
-    if !write(d.number, repo, d.root, "notify.unpark", &edit.release_args(&number)) {
-        return Ok((None, Vec::new()));
-    }
-    // The release has landed: discovery lists only open `loom:blocked` issues,
-    // so a skipped notice could never be retried. A failed readback therefore
-    // keeps the edit (the write exited 0) and still posts the notice. A
-    // readable result that differs from the edit is still refused.
-    match read_open_issue(d.number, repo, d.root) {
-        Ok((_, labels)) if !edit.confirmed(&labels) => {
-            Err("unpark result could not be confirmed: issue labels differ from the edit".into())
+    let comment =
+        comment_body_for(d.kind, d.cited, d.reasons, Some(&edit), resweep, &split_children);
+    let notice = pending::Notice::new(d.cited, edit, d.body, comment);
+    store
+        .save(d.number, &notice)
+        .context("cannot persist the unpark notice before release")?;
+    if !write(d.number, repo, d.writer.root, "notify.unpark", &edit.release_args(&number)) {
+        // A timeout can lose the response to an applied write. Only fall back
+        // to a comment-only advisory when the issue is positively still held.
+        let issue =
+            read_issue(d.number, repo, d.writer.root).context("unpark release unconfirmed")?;
+        if has_label(&issue.label_names(), "loom:blocked") {
+            store.retire(d.number)?;
+            return Ok(None);
         }
-        Ok(_) => Ok((Some(edit), split_children)),
-        // Unreadable: post the notice without naming a destination.
-        Err(_) => Ok((
-            Some(UnparkEdit {
-                unconfirmed: true,
-                ..edit
-            }),
-            split_children,
-        )),
+        anyhow::bail!("unpark release unconfirmed; retained for retry");
     }
+    notice.deliver(store, repo, d.number, d.writer.root, pending::Delivery::New)?;
+    Ok(Some(edit))
 }
 
 /// Stdout: what was notified (or nothing). Stderr: what could not be read or

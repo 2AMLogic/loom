@@ -271,7 +271,7 @@ pub struct NotifyUnpark {
 }
 
 /// The stage an unpark leaves on the dependent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum UnparkDestination {
     #[serde(rename = "loom:triage")]
     Triage,
