@@ -5206,6 +5206,68 @@ cat "${{0%/*}}/$body"
 
     #[cfg(unix)]
     #[test]
+    fn status_from_a_linked_worktree_uses_the_primary_config_and_attempts() {
+        use super::super::ratification_attempts::{self, AttemptRecord, Ledger};
+        use crate::cli::ratification_lane_cmd::status_from_cwd;
+        use crate::git_utils::git_run;
+
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("primary checkout");
+        let linked = dir.path().join("linked checkout");
+        std::fs::create_dir(&primary).unwrap();
+        let git = |args: &[&str]| {
+            let out = git_run(&primary, args).unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init"]);
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "commit",
+            "--allow-empty",
+            "--no-gpg-sign",
+            "-m",
+            "fixture",
+        ]);
+        git(&["remote", "add", "origin", "https://github.com/o/r.git"]);
+        git(&["worktree", "add", "--detach", linked.to_str().unwrap()]);
+        let subdir = linked.join("src");
+        std::fs::create_dir(&subdir).unwrap();
+
+        let program = write_pass_gh(&primary, "[]");
+        enable_status_lane(&primary);
+        std::fs::create_dir(primary.join(".loom-local")).unwrap();
+        std::fs::rename(primary.join(".loom/config.json"), primary.join(".loom-local/local.json"))
+            .unwrap();
+        let mut ledger = Ledger::default();
+        for _ in 0..ratification_attempts::MAX_COUNTED_ATTEMPTS_PER_WINDOW {
+            ledger.record(AttemptRecord {
+                repo: "o/r".into(),
+                pr: 7,
+                head_sha: SHA.into(),
+                key: "ee".into(),
+                class: "output_missing".into(),
+                at: chrono::Utc::now(),
+            });
+        }
+        ratification_attempts::save(&ratification_attempts::ledger_path(&primary), &ledger)
+            .unwrap();
+
+        let _routing = lane_routing(&primary, program);
+        let reader = fixture_reader(&primary);
+        let _store = crate::forge_etag_store::install_test_route(move |_| reader.clone());
+        let expected = status_from_cwd(&primary, None, 7).unwrap();
+        assert!(expected.contains("LANE: ELIGIBLE"), "{expected}");
+        assert!(expected.contains("ee: CAPPED") && expected.contains("3/3"), "{expected}");
+        for cwd in [&linked, &subdir] {
+            assert_eq!(status_from_cwd(cwd, None, 7).unwrap(), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn status_uses_one_comment_snapshot_and_only_selects_open_prs() {
         use crate::cli::ratification_lane_cmd::status_report;
         use crate::forge_etag_store;

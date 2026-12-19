@@ -80,8 +80,8 @@ pub(crate) enum Action {
         #[arg(long, value_name = "NWO")]
         repo: Option<String>,
 
-        /// Workspace root for config and trust resolution. Defaults to the
-        /// current directory.
+        /// Workspace root for config, trust and attempts. Defaults to the
+        /// primary checkout of the current Git workspace.
         #[arg(long, value_name = "PATH")]
         root: Option<PathBuf>,
     },
@@ -127,9 +127,11 @@ pub(crate) enum Action {
 pub(crate) fn handle(action: Action) -> Result<()> {
     match action {
         Action::Status { pr, repo, root } => {
-            let root = workspace_root(root)?;
-            let nwo = resolve_repo(repo.as_deref(), &root)?;
-            print!("{}", status_report(&root, &nwo, pr)?);
+            let report = match root {
+                Some(root) => status_report(&root, &resolve_repo(repo.as_deref(), &root)?, pr)?,
+                None => status_from_cwd(&std::env::current_dir()?, repo.as_deref(), pr)?,
+            };
+            print!("{report}");
             Ok(())
         }
         Action::Request {
@@ -152,6 +154,20 @@ fn workspace_root(root: Option<PathBuf>) -> Result<PathBuf> {
         },
         Ok,
     )
+}
+
+/// Resolve the target from the invoking checkout and read the daemon's
+/// shared workspace state from the primary checkout.
+pub(crate) fn status_from_cwd(cwd: &Path, repo: Option<&str>, pr: u64) -> Result<String> {
+    let checkout = crate::session_scratch::repo_root_for(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let nwo = resolve_repo(repo, &checkout)?;
+    let common = crate::git_utils::git_common_dir(&checkout);
+    let root = common
+        .as_deref()
+        .filter(|dir| dir.ends_with(".git"))
+        .and_then(Path::parent)
+        .unwrap_or(&checkout);
+    status_report(root, &nwo, pr)
 }
 
 fn resolve_repo(repo: Option<&str>, root: &Path) -> Result<String> {

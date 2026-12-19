@@ -47,10 +47,11 @@ merge or approval. `Partially Ratified` is that status too (#17492): an
 operator ruling can ratify part of a record and leave the rest proposed, and
 the record's own clause still decides whether its merge is the ratification
 act — a partial status by itself holds nothing. The wording is read across a
-Markdown soft wrap. A blank line ends the paragraph, so a status heading
-without a final period and a deferral below it are separate passages. A
+Markdown soft wrap. Blank lines, hard breaks and list items keep clauses
+separate, so adjacent metadata fields do not form a declaration. A
 conditional heading or paragraph still governs the deferral immediately below
-it, including when the condition is soft-wrapped or ends in a colon. The
+it, including when the condition is soft-wrapped or contains an abbreviation
+such as `Acme Inc.`. The
 detector skips a match only when the entire passage explicitly denies ratification by this
 merge or defers it to a separate PR, as in DR-015 (#15377). Mixed or ambiguous
 wording still holds, even when the denial and an affirmative declaration share a

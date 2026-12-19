@@ -335,69 +335,78 @@ pub fn declares_ratification(content: &str, cfg: &Config) -> bool {
     let mut conditional = false;
     for paragraph in PARAGRAPH_BREAK.split(&text) {
         // #15430: the reviewer pair required on this record's own PR.
-        if (ratif.is_match(paragraph) && pair.is_match(paragraph) && own_pr.is_match(paragraph))
-            || has_merge_clause(paragraph, conditional, &clause, &status)
-        {
+        if ratif.is_match(paragraph) && pair.is_match(paragraph) && own_pr.is_match(paragraph) {
             return true;
         }
-        conditional = ends_with_condition(paragraph);
+        for block in clause_blocks(paragraph) {
+            if has_merge_clause(&block, conditional, &clause, &status) {
+                return true;
+            }
+            conditional = ends_with_condition(&block);
+        }
     }
     false
 }
 
-/// A condition in the last sentence of the last Markdown block governs a
-/// deferral immediately below it, including when the condition is a heading.
-fn ends_with_condition(paragraph: &str) -> bool {
+/// Carry a conditional lead into the next block. A heading is one lead.
+/// In prose a dot followed by a lowercase continuation (e.g. "Acme Inc.
+/// withholds consent") is ambiguous, so keep it in the lead.
+fn ends_with_condition(block: &str) -> bool {
     static CONDITION: LazyLock<Regex> = LazyLock::new(|| {
         compile(r"\b(if|unless|when|until|should|provided|once|except|only|whether)\b")
     });
-    clause_blocks(paragraph).last().is_some_and(|block| {
-        // A heading is one lead, even when it includes an abbreviation.
-        // In prose a dot inside a token (e.g. a version) ends no sentence.
-        if block.starts_with('#') {
-            return CONDITION.is_match(block);
-        }
-        let start = block
-            .rmatch_indices(['.', '!', '?'])
-            .find(|(i, _)| block[i + 1..].starts_with(char::is_whitespace))
-            .map_or(0, |(i, _)| i + 1);
-        CONDITION.is_match(&block[start..])
-    })
+    if block.starts_with('#') {
+        return CONDITION.is_match(block);
+    }
+    let start = block
+        .rmatch_indices(['.', '!', '?'])
+        .find(|(i, mark)| {
+            let tail = &block[i + 1..];
+            tail.starts_with(char::is_whitespace)
+                && (*mark != "." || tail.trim_start().starts_with(char::is_uppercase))
+        })
+        .map_or(0, |(i, _)| i + 1);
+    CONDITION.is_match(&block[start..])
 }
 
-/// Open soft wraps within a block. Headings and list items start new blocks.
+/// Open soft wraps. Hard breaks, headings and list items keep their boundary.
 fn clause_blocks(passage: &str) -> Vec<String> {
     let mut blocks: Vec<String> = Vec::new();
-    for line in passage
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-    {
-        let starts_block = line.starts_with("- ")
+    let mut starts_block = true;
+    for raw in passage.lines() {
+        let backslashes = raw.bytes().rev().take_while(|&b| b == b'\\').count();
+        let escaped_break = !backslashes.is_multiple_of(2);
+        let line = if escaped_break {
+            &raw[..raw.len() - 1]
+        } else {
+            raw
+        }
+        .trim();
+        if line.is_empty() {
+            continue;
+        }
+        let heading = line.starts_with('#');
+        let list_item = line.starts_with("- ")
             || line.starts_with("* ")
             || line.starts_with("+ ")
-            || line.starts_with('#')
             || line.split_once(['.', ')']).is_some_and(|(n, rest)| {
                 !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && rest.starts_with(' ')
             });
-        if let Some(block) = blocks.last_mut().filter(|_| !starts_block) {
+        if starts_block || heading || list_item {
+            blocks.push(line.to_owned());
+        } else if let Some(block) = blocks.last_mut() {
             block.push(' ');
             block.push_str(line);
-        } else {
-            blocks.push(line.to_owned());
         }
+        starts_block = heading || escaped_break || raw.ends_with("  ");
     }
     blocks
 }
 
-/// Read the sentences of one paragraph. A soft wrap renders as a space.
-/// An explicit deferral must cover its whole passage within this paragraph.
+/// An explicit deferral must cover its whole sentence in this block.
 fn has_merge_clause(text: &str, conditional: bool, clause: &Regex, status: &Regex) -> bool {
     let holds = |previous: Option<&str>, passage: &str| {
-        if !clause_blocks(passage)
-            .iter()
-            .any(|block| clause.is_match(block))
-        {
+        if !clause.is_match(passage) {
             return false;
         }
         if !EXPLICIT_DEFERRAL.is_match(passage.trim()) {

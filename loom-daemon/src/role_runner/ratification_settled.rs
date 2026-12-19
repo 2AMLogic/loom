@@ -27,9 +27,10 @@
 //!   are not read again. The comment history still is, on every tick: whether
 //!   a key is missing, capped or backed off changes with time, not with the
 //!   head.
-//! - **Complete**: a Hold whose keys are both marked at this head. Nothing is
-//!   read until the thread moves or the completion expires. Either event
-//!   rechecks the markers against the remembered Hold files.
+//! - **Complete**: both keys are marked at this head, even when the files
+//!   declare no obligation and an operator requested the reviews. The thread
+//!   is read again when it moves or the completion expires. The file verdict
+//!   can still be reused.
 //!
 //! A new head, a retargeted base or a changed detector config is a different
 //! question and is read from the forge: `pulls/{n}/files` is `base..head`, so
@@ -92,8 +93,10 @@ pub enum Recall {
     Clear,
     /// They do; these are the files the hold scanned.
     Hold(Vec<ChangedFile>),
-    /// They do, and both keys are marked at this head.
+    /// Both keys are marked at this head.
     Complete,
+    /// The files are Clear, but the cached completion expired.
+    RefreshThread,
 }
 
 /// One remembered verdict.
@@ -154,10 +157,13 @@ impl SettledMemo {
         if entry.hold != *hold || entry.until <= now {
             return Recall::Unknown;
         }
+        if entry.complete_until.is_some_and(|u| u > now) {
+            return Recall::Complete;
+        }
         match &entry.held {
-            None => Recall::Clear,
-            Some(_) if entry.complete_until.is_some_and(|u| u > now) => Recall::Complete,
             Some(files) => Recall::Hold(files.clone()),
+            None if entry.complete_until.is_some() => Recall::RefreshThread,
+            None => Recall::Clear,
         }
     }
 
@@ -205,28 +211,26 @@ impl SettledMemo {
         true
     }
 
-    /// Remember that both keys are marked at this head. Only a live Hold can
-    /// be complete; anything else keeps nothing.
+    /// Remember both keys for a live file verdict at this head.
     pub fn complete(&mut self, at: &PrAt<'_>, now: DateTime<Utc>) {
         let Some(base) = at.base() else {
             return;
         };
-        if let Some(entry) = self.entries.get_mut(&id(at, base)) {
-            if entry.held.is_some() && entry.until > now {
-                entry.complete_until = Some(now + TimeDelta::minutes(COMPLETE_MINUTES));
-            }
+        if let Some(entry) = self
+            .entries
+            .get_mut(&id(at, base))
+            .filter(|entry| entry.until > now)
+        {
+            entry.complete_until = Some(now + TimeDelta::minutes(COMPLETE_MINUTES));
         }
     }
 
     /// A changed thread can remove or replace a marker without changing
     /// the PR files. Keep the detector verdict and recheck completion.
-    fn forget_completion(&mut self, at: &PrAt<'_>) {
-        if let Some(entry) = at
-            .base()
+    fn forget_completion(&mut self, at: &PrAt<'_>) -> bool {
+        at.base()
             .and_then(|base| self.entries.get_mut(&id(at, base)))
-        {
-            entry.complete_until = None;
-        }
+            .is_some_and(|entry| entry.complete_until.take().is_some())
     }
 
     /// Drop expired verdicts and, when `current` is given, `repo`'s verdicts
@@ -399,7 +403,19 @@ impl PrSource for Remembered<'_> {
             if thread_moved {
                 memory.settled.forget_completion(&at);
             }
-            memory.settled.recall(&at, hold, now)
+            let recalled = memory.settled.recall(&at, hold, now);
+            if matches!(recalled, Recall::RefreshThread | Recall::Unknown)
+                && memory.settled.forget_completion(&at)
+            {
+                // Even with the same listing timestamp, refresh the thread
+                // when its completion or the associated file verdict expires.
+                memory.thread_read_at.remove(&(
+                    self.repo.to_string(),
+                    pr,
+                    at.head_sha.to_ascii_lowercase(),
+                ));
+            }
+            recalled
         };
         match recalled {
             // A clear PR may have gained an operator request. Count it as
@@ -416,6 +432,7 @@ impl PrSource for Remembered<'_> {
                 self.answered.borrow_mut().insert(pr, verdict);
                 return Ok(Vec::new());
             }
+            Recall::RefreshThread => return Ok(Vec::new()),
             Recall::Hold(files) => return Ok(files),
             Recall::Unknown => {}
         }

@@ -925,7 +925,7 @@ fn the_memo_keeps_only_a_verdict() {
         "the kept files scan to the verdict the full list did"
     );
 
-    // Complete is a Hold with both keys, for an hour.
+    // Both keys complete a Hold for an hour.
     memo.complete(&at(1, HEAD, Some("main")), t0());
     assert_eq!(
         memo.recall(&at(1, HEAD, Some("main")), &hold, mins(COMPLETE_MINUTES - 1)),
@@ -936,11 +936,15 @@ fn the_memo_keeps_only_a_verdict() {
         Recall::Hold(kept)
     );
 
-    // A Clear PR cannot be complete, and an unknown one keeps nothing.
+    // Both keys also complete a Clear PR. An unknown one keeps nothing.
     assert!(memo.settle(&at(2, HEAD, Some("main")), &hold, &code(), t0()));
     memo.complete(&at(2, HEAD, Some("main")), t0());
     memo.complete(&at(3, HEAD, Some("main")), t0());
-    assert_eq!(memo.recall(&at(2, HEAD, Some("main")), &hold, t0()), Recall::Clear);
+    assert_eq!(memo.recall(&at(2, HEAD, Some("main")), &hold, t0()), Recall::Complete);
+    assert_eq!(
+        memo.recall(&at(2, HEAD, Some("main")), &hold, mins(COMPLETE_MINUTES)),
+        Recall::RefreshThread
+    );
     assert_eq!(memo.recall(&at(3, HEAD, Some("main")), &hold, t0()), Recall::Unknown);
     assert_eq!(memo.len(), 2);
 
@@ -1108,6 +1112,34 @@ fn a_request_on_a_settled_pr_is_seen_on_the_next_tick_and_spent() {
     let pass = bench.pass(&forge, &mut r, mins(10));
     assert!(pass.results.is_empty() && pass.held == 0);
     assert_eq!(forge.take_reads(), (vec![], vec![1]));
+    assert_eq!(
+        (pass.decisions[0].token(), pass.decisions[0].reason()),
+        ("complete", Some("marked"))
+    );
+
+    // An unchanged code-only PR keeps the same outcome without another read.
+    let pass = bench.pass(&forge, &mut r, mins(15));
+    assert_eq!(forge.take_reads(), (vec![], vec![]));
+    assert_eq!(
+        (pass.decisions[0].token(), pass.decisions[0].reason()),
+        ("complete", Some("settled"))
+    );
+
+    // Completion expires even when the file verdict and thread timestamp
+    // are unchanged. A lost marker is observed without re-reading the files.
+    forge
+        .comments
+        .borrow_mut()
+        .insert(1, Ok(vec![marker("ee", HEAD)]));
+    let pass = bench.pass(&forge, &mut r, mins(10 + COMPLETE_MINUTES));
+    assert_eq!(forge.take_reads(), (vec![], vec![1]));
+    assert_eq!(pass.decisions[0].token(), "clear");
+    let pass = bench.pass(&forge, &mut r, mins(15 + COMPLETE_MINUTES));
+    assert_eq!(forge.take_reads(), (vec![], vec![]));
+    assert_eq!(
+        (pass.decisions[0].token(), pass.decisions[0].reason()),
+        ("clear", Some("settled"))
+    );
 }
 
 /// #17493: a PR the lane settled as Clear whose thread is touched but cannot

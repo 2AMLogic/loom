@@ -120,7 +120,7 @@ per `(repo, PR, head, base)`:
 |---|---|
 | **Clear**: no changed file declares ratification-by-merge | the comment history while a requested key is missing, or when the listing's `updated_at` changes (#17493) |
 | **Hold**, a key still missing | the comment history only; the scanned files are kept |
-| **Complete**: Hold, and both keys marked at this head | the comment history when the listing's `updated_at` changes |
+| **Complete**: both keys marked at this head, including on a detector-clear PR | the comment history when the listing's `updated_at` changes or completion expires |
 
 A PR is read from the forge again when it has a new head, when it is
 retargeted to another base (`pulls/{n}/files` is `base..head`, so a PR moved
@@ -995,8 +995,9 @@ an ordinary code PR with no key shows the same `GATE: HOLD` as a ratification
 PR, and a ratification PR can sit at that line for days when the lane's
 selection passes its head over. So while a key is missing the report also
 prints the lane's own decision for the head — `LANE:` — read by the rule a
-tick applies (the [flow](#flow) above), under the `--root` workspace's lane
-configuration and the same trust policy:
+tick applies (the [flow](#flow) above). The report reads lane configuration,
+trust policy and attempt history from the primary checkout by default, including
+when invoked from a linked worktree. Use `--root` to select a workspace explicitly.
 
 ```
 LANE: ELIGIBLE — spec/decision-records/DR-0001-target-spec.md: ratification-by-merge is declared at this head; the lane's selection would dispatch: ee, market.

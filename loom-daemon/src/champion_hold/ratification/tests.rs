@@ -446,6 +446,9 @@ fn a_conditional_heading_scopes_the_deferral_and_bullets_stay_apart() {
         "If the board\r\n  withholds consent:",
         "### If the board withholds consent.",
         "### If Acme Inc. withholds consent:",
+        "If Acme Inc. withholds consent:",
+        "If Acme Inc.\nwithholds consent:",
+        "If Acme Incorporated withholds consent:",
         "If version 1.2 fails review:",
     ] {
         let body = format!("**Status**: Proposed.\n\n{lead}\n\n{deferral}");
@@ -455,6 +458,7 @@ fn a_conditional_heading_scopes_the_deferral_and_bullets_stay_apart() {
         "## Ratification",
         "**Owner**: Alice",
         "If needed, contact us.\nOwner: Alice",
+        "If needed, contact us. Owner: Alice",
         "- If the board withholds consent\n- Owner: Alice",
     ] {
         let body = format!("**Status**: PARTIALLY RATIFIED\n\n{neutral}\n\n{deferral}");
@@ -469,6 +473,27 @@ fn a_conditional_heading_scopes_the_deferral_and_bullets_stay_apart() {
             let body =
                 format!("{marker} **Status**: PARTIALLY RATIFIED{sep}{marker} **Operator**: Alice");
             assert!(!held(&body), "{body:?}");
+        }
+    }
+}
+
+#[test]
+fn a_hard_break_keeps_metadata_fields_separate() {
+    for separator in ["  \n", "\\\n", "  \r\n", "\n\n"] {
+        for policy in [DR_DEFERRAL, MERGE_DECLARATION] {
+            let body = format!(
+                "**Status**: PARTIALLY RATIFIED{separator}**Operator**: Alice\n\n{policy}."
+            );
+            let verdict = scan(&[file(PARTIAL_DR, "modified", Some(&body))], &Config::default());
+            assert_eq!(
+                verdict,
+                if policy == DR_DEFERRAL {
+                    Verdict::Clear
+                } else {
+                    Verdict::Hold(vec![PARTIAL_DR.into()])
+                },
+                "{body:?}"
+            );
         }
     }
 }
