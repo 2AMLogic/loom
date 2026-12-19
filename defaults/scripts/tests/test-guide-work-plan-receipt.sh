@@ -374,17 +374,21 @@ assert_contains "$(guide_docs_pr_body)" '- **WORK_PLAN check**: NOT RUN (render-
 assert_eq "$(git -C "$GDP_WT" show --name-only --format= HEAD)" 'WORK_LOG.md' \
     "3b-f: only the work log was committed"
 
-# 3b-g. Git runs clean filters at the worktree root. Exercise both the
-# optional driver's silent fallback and the required driver's hard error
-# when the tracked rules file is missing from the filtering context.
+# 3b-g. Git runs clean filters at the worktree root with the tracked path.
+# Exercise both the root attributes file and a relative core.attributesFile.
 for required in false true; do
     tick "filter-$required"
-    printf 'WORK_PLAN.md filter=plan\n' > "$GDP_WT/.gitattributes"
+    attributes=.gitattributes
+    if [[ "$required" == true ]]; then
+        attributes=plan.attributes
+        git -C "$GDP_WT" config core.attributesFile "$attributes"
+    fi
+    printf 'WORK_PLAN.md filter=plan\n' > "$GDP_WT/$attributes"
     printf 's/working title/canonical title/g\n' > "$GDP_WT/plan-clean.sed"
-    git -C "$GDP_WT" config filter.plan.clean 'sed -f plan-clean.sed'
+    git -C "$GDP_WT" config filter.plan.clean 'test %f = WORK_PLAN.md && sed -f plan-clean.sed'
     git -C "$GDP_WT" config filter.plan.required "$required"
     printf '<!-- guide:plan-body:start -->\nold title\n<!-- guide:plan-body:end -->\n' > "$GDP_WT/WORK_PLAN.md"
-    git -C "$GDP_WT" add -- .gitattributes plan-clean.sed WORK_PLAN.md
+    git -C "$GDP_WT" add -- "$attributes" plan-clean.sed WORK_PLAN.md
     git -C "$GDP_WT" commit -qm 'Add plan filter fixture'
     if ! verb_hash="$(printf '%s\nworking title\n' "$GDP_STAMP" | \
         "$LOOM_DAEMON_SELF_BIN" guide work-plan-splice --docs-worktree "$GDP_WT")"; then
@@ -709,6 +713,19 @@ run_plan_update() (
     verify_plan_provenance() { return 0; }
     LOOM_WORK_PLAN_DEBOUNCE_SECS=3600
     LOOM_WORK_PLAN_DEBOUNCE_NOW="${2:-1003601}"
+    if [[ -n "${3:-}" ]]; then
+        export LOOM_TEST_PLAN_PREVIEW_PID_FILE="$3"
+        # Record the PID that execs the real preview so the test filter can
+        # interrupt it during clean conversion.
+        loom-daemon() {
+            if [[ "$*" == 'guide work-plan-splice '* && "${*: -1}" == --check ]]; then
+                sh -c 'printf "%s\n" "$$" > "$LOOM_TEST_PLAN_PREVIEW_PID_FILE"
+                    exec "$@"' preview "$LOOM_DAEMON_SELF_BIN" "$@"
+            else
+                "$LOOM_DAEMON_SELF_BIN" "$@"
+            fi
+        }
+    fi
     update_work_plan
 )
 for mode in lf crlf legacy verbatim verbatim-trailing-crlf clean ident ident-window retry retry-crlf; do
@@ -770,6 +787,7 @@ for mode in lf crlf legacy verbatim verbatim-trailing-crlf clean ident ident-win
             "6e ($mode): Git expanded the identifier on checkout"
     fi
     cp "$GDP_WT/WORK_PLAN.md" "$GDP_SANDBOX/plan-before"
+    ln "$GDP_WT/WORK_PLAN.md" "$GDP_SANDBOX/plan-inode"
     tick_time=1003601
     case "$mode" in
         ident-window) tick_time=1000100 ;;
@@ -796,6 +814,13 @@ for mode in lf crlf legacy verbatim verbatim-trailing-crlf clean ident ident-win
     else
         fail "6e ($mode): the unchanged plan was rewritten"
     fi
+    if [[ "$mode" != retry* ]]; then
+        if [[ "$GDP_WT/WORK_PLAN.md" -ef "$GDP_SANDBOX/plan-inode" ]]; then
+            pass "6e ($mode): a current preview keeps the original file"
+        else
+            fail "6e ($mode): a current preview replaced the original file"
+        fi
+    fi
     guide_docs_pr_run
     assert_eq "$GDP_RC" 0 "6e ($mode): Step 5 succeeds with the pending work-log edit"
     assert_eq "$(git -C "$GDP_WT" show --name-only --format= HEAD)" WORK_LOG.md \
@@ -805,6 +830,58 @@ for mode in lf crlf legacy verbatim verbatim-trailing-crlf clean ident ident-win
     assert_contains "$(guide_docs_pr_body)" "- **WORK_PLAN check**: current (render-hash $current_hash, " \
         "6e ($mode): the docs PR reports the unchanged plan as current"
 done
+
+# Interrupt a prospective change inside the debounce window. The clean
+# filter observes the candidate on stdin and signals the preview process
+# before it can return to Step 3, without relying on timing or a sleep.
+tick interrupted-preview
+git -C "$GDP_WT" config core.autocrlf false
+printf 'WORK_PLAN.md text eol=lf filter=interrupt\n' > "$GDP_WT/.gitattributes"
+cat > "$GDP_WT/interrupt-preview.sh" <<'FILTER'
+set -eu
+if [[ -z "${LOOM_TEST_PLAN_PREVIEW_PID_FILE:-}" ]]; then
+    exec cat
+fi
+body="$(cat)"
+if [[ "$body" == *'## In Progress'* ]]; then
+    printf 'converting\n' > "$LOOM_TEST_PLAN_PREVIEW_PID_FILE.signal"
+    kill -TERM "$(cat "$LOOM_TEST_PLAN_PREVIEW_PID_FILE")"
+fi
+printf '%s\n' "$body"
+FILTER
+git -C "$GDP_WT" config filter.interrupt.clean 'bash interrupt-preview.sh'
+git -C "$GDP_WT" config filter.interrupt.required true
+render=$'## Ready\n\n- **#42**: Example issue'
+printf '%s<!-- guide:plan-body:start -->\n%s\n%s\n<!-- guide:plan-body:end -->\n' \
+    "$INLINE_PREAMBLE" "$STAMP_LINE" "$render" > "$GDP_WT/WORK_PLAN.md"
+git -C "$GDP_WT" add -- .gitattributes WORK_PLAN.md
+git -C "$GDP_WT" commit -qm 'Seed Ready plan for interruption test'
+cp "$GDP_WT/WORK_PLAN.md" "$GDP_SANDBOX/plan-before"
+changed_render="${render/Ready/In Progress}"
+rc=0
+run_plan_update "$changed_render" 1000100 "$GDP_SANDBOX/preview.pid" \
+    > "$GDP_SANDBOX/step3-interrupted.out" 2>&1 || rc=$?
+assert_eq "$rc" 1 "6e (interrupted): Step 3 exits without publishing"
+assert_eq "$(cat "$GDP_SANDBOX/preview.pid.signal" 2>/dev/null)" converting \
+    "6e (interrupted): the test signals the preview during candidate conversion"
+assert_eq "$("$LOOM_DAEMON_SELF_BIN" guide work-plan-receipt read --docs-worktree "$GDP_WT" --field receipt)" \
+    write-failed "6e (interrupted): the preview did not finish conversion"
+if cmp -s "$GDP_SANDBOX/plan-before" "$GDP_WT/WORK_PLAN.md"; then
+    pass "6e (interrupted): the original plan and stamp survive the interruption"
+else
+    fail "6e (interrupted): a prospective render escaped into the live plan"
+fi
+rc=0
+run_plan_update "$changed_render" 1000100 > "$GDP_SANDBOX/step3-retry.out" 2>&1 || rc=$?
+assert_eq "$rc" 1 "6e (interrupted): retry suppresses the candidate inside the debounce window"
+assert_eq "$("$LOOM_DAEMON_SELF_BIN" guide work-plan-receipt read --docs-worktree "$GDP_WT" --field receipt)" \
+    'debounced (elapsed 100s < window 3600s)' "6e (interrupted): the retry records debounced"
+guide_docs_pr_run
+assert_eq "$GDP_RC" 0 "6e (interrupted): Step 5 succeeds after the retry"
+assert_eq "$(git -C "$GDP_WT" show --name-only --format= HEAD)" WORK_LOG.md \
+    "6e (interrupted): Step 5 committed only the work log"
+assert_contains "$(git -C "$GDP_WT" show HEAD:WORK_LOG.md)" '- **PR #10**: newer' \
+    "6e (interrupted): the pending entry survived in the commit"
 
 # A genuine render change still writes the original bytes and publishes the
 # staged-blob hash, even if the comparison normalized CRLF.

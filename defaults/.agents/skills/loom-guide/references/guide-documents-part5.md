@@ -86,11 +86,10 @@ update_work_plan() {
     echo "WORK_PLAN.md NOT written: open-PR inventory unreadable — preserving the last good plan (#14785)." >&2
     return 1
   fi
-  # Compare the staged candidate with the committed region before debounce.
-  # Git's checkout and clean filters can make the two representations differ
-  # in the working file even when the committed content would be identical.
-  # A current result also restores the committed region if a retry superseded
-  # an earlier render in this worktree.
+  # Compare the candidate after Git conversion with the committed region
+  # before debounce. The preview stages it privately and leaves the live
+  # plan in place. A current result restores the committed region if a
+  # previous attempt left a superseded render in this worktree.
   stamp="$(plan_stamp_line)"
   spliced_region="$(printf '%s\n%s\n' "$stamp" "$new_body")"
   if ! splice_result="$(splice_plan_body "$spliced_region" --check)"; then

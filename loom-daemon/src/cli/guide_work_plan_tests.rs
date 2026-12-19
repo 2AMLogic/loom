@@ -590,6 +590,19 @@ fn a_splice_must_leave_a_readable_staged_plan_region() {
 }
 
 #[test]
+fn a_splice_refuses_an_ignored_untracked_plan() {
+    let dir = git_worktree();
+    let path = dir.path().join(PLAN_FILE);
+    fs::write(dir.path().join(".gitignore"), "WORK_PLAN.md\n").unwrap();
+    fs::write(&path, MARKED_PLAN).unwrap();
+
+    let err = splice_file(dir.path(), "NEW").unwrap_err().to_string();
+    assert!(err.contains("ignored"), "{err}");
+    assert_eq!(read(dir.path(), PLAN_FILE), MARKED_PLAN);
+    assert!(!dir.path().join(RECEIPT_FILE).exists());
+}
+
+#[test]
 fn a_splice_whose_hash_cannot_be_derived_writes_nothing_and_publishes_no_written() {
     let dir = git_worktree();
     fs::write(dir.path().join(PLAN_FILE), MARKED_PLAN).unwrap();
