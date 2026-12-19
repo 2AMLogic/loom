@@ -11,8 +11,19 @@ fn trusted() -> Option<String> {
     Some(IMAGE.into())
 }
 
+/// The walk cadence the collector schedules when nothing configures it
+/// (#17497).
+fn default_interval() -> Duration {
+    Duration::from_secs(crate::observability::DEFAULT_SEAT_VOLUME_SAMPLE_INTERVAL_SECS)
+}
+
 fn sample(samples: &mut SeatVolumeSamples) -> SeatVolumeUsage {
-    samples.sample_until(Instant::now() + SEAT_VOLUME_SAMPLE_INTERVAL, Instant::now, trusted)
+    samples.sample_until(
+        default_interval(),
+        Instant::now() + SEAT_VOLUME_PASS_BUDGET,
+        Instant::now,
+        trusted,
+    )
 }
 
 fn infos(volumes: &[&str], created: &str) -> String {
@@ -190,12 +201,12 @@ fn reader_image_is_refused_before_any_workspace_is_mounted() {
         }
         unexpected => panic!("unexpected Docker request: {unexpected:?}"),
     }));
-    assert_eq!(reader_image(Some(IMAGE), Instant::now() + SEAT_VOLUME_SAMPLE_INTERVAL), None);
+    assert_eq!(reader_image(Some(IMAGE), Instant::now() + SEAT_VOLUME_PASS_BUDGET), None);
     let _absent = docker::fake::install(Box::new(|args| match args {
         ["image", "inspect", ..] => anyhow::bail!("no such image"),
         unexpected => panic!("pulled or probed an absent image: {unexpected:?}"),
     }));
-    assert_eq!(reader_image(Some(IMAGE), Instant::now() + SEAT_VOLUME_SAMPLE_INTERVAL), None);
+    assert_eq!(reader_image(Some(IMAGE), Instant::now() + SEAT_VOLUME_PASS_BUDGET), None);
 }
 
 #[test]
@@ -209,7 +220,7 @@ fn stock_reader_candidates_include_versioned_tags_newest_first() {
     }
     }));
     assert_eq!(
-        local_stock_images(Instant::now() + SEAT_VOLUME_SAMPLE_INTERVAL, &Instant::now),
+        local_stock_images(Instant::now() + SEAT_VOLUME_PASS_BUDGET, &Instant::now),
         [
             "ghcr.io/2amlogic/loom-worker-session:latest",
             "ghcr.io/2amlogic/loom-worker-session:0.19.1209",
@@ -224,7 +235,7 @@ fn seat_volume_usage_does_not_measure_after_the_budget_or_fabricate_an_inventory
     {
         let _fake = docker::fake::install(Box::new(|_| panic!("budget exhausted")));
         assert_eq!(
-            samples.sample_until(Instant::now(), Instant::now, trusted),
+            samples.sample_until(default_interval(), Instant::now(), Instant::now, trusted),
             SeatVolumeUsage::default()
         );
     }
@@ -274,8 +285,8 @@ fn seat_volume_usage_rotates_the_recorded_cold_range_into_a_total() {
             }
             ["run", .., "/usr/bin/timeout", "--", IMAGE, "--kill-after=1s", cap, "/usr/bin/du", "-skx", "--", ROOT] =>
             {
-                let n = scan.get();
-                scan.set(n + 1);
+                let n = scan.get() % SEATS as usize;
+                scan.set(scan.get() + 1);
                 let milliseconds = if timeout.get() {
                     COLD_MILLIS[6]
                 } else {
@@ -293,26 +304,117 @@ fn seat_volume_usage_rotates_the_recorded_cold_range_into_a_total() {
             unexpected => panic!("unexpected Docker request: {unexpected:?}"),
         }
     }));
-    let mut samples = SeatVolumeSamples::default();
-    for i in 0..SEATS {
-        let tick = start + SEAT_VOLUME_SAMPLE_INTERVAL * i;
+    // The default cadence, then the shortest one admitted: the pass budget.
+    // `rotation` counts completed runs from zero.
+    for (rotation, interval) in [default_interval(), SEAT_VOLUME_PASS_BUDGET]
+        .into_iter()
+        .enumerate()
+    {
+        let mut samples = SeatVolumeSamples::default();
+        for i in 0..SEATS {
+            let tick = start + interval * i;
+            clock.set(tick);
+            let result = samples.sample_until(
+                interval,
+                tick + SEAT_VOLUME_PASS_BUDGET,
+                || clock.get(),
+                trusted,
+            );
+            assert!(clock.get() < tick + SEAT_VOLUME_PASS_BUDGET);
+            assert_eq!(result.seats, [(format!("seat-{i:02}"), REPORTED_KIB * 1024)]);
+            assert_eq!(
+                result.total,
+                (i + 1 == SEATS).then_some(i64::from(SEATS) * REPORTED_KIB * 1024)
+            );
+        }
+        // Each earlier rotation ran sixteen walks plus the two after this check.
+        assert_eq!(attempts.get(), (rotation + 1) * SEATS as usize + rotation * 2);
+        // A walk that outlasts the `du` cap reports nothing, and the walk
+        // after it moves on to the next seat rather than retrying.
+        inject_timeout.set(true);
+        let tick = start + interval * SEATS;
         clock.set(tick);
-        let result =
-            samples.sample_until(tick + SEAT_VOLUME_SAMPLE_INTERVAL, || clock.get(), trusted);
-        assert!(clock.get() < tick + SEAT_VOLUME_SAMPLE_INTERVAL);
-        assert_eq!(result.seats, [(format!("seat-{i:02}"), REPORTED_KIB * 1024)]);
+        let mut walk = |tick: Instant| {
+            samples.sample_until(interval, tick + SEAT_VOLUME_PASS_BUDGET, || clock.get(), trusted)
+        };
+        assert_eq!(walk(tick), SeatVolumeUsage::default());
+        assert!(clock.get() < tick + SEAT_VOLUME_PASS_BUDGET);
+        inject_timeout.set(false);
+        let after = tick + interval;
+        clock.set(after);
+        let next = walk(after);
+        assert_eq!(next.seats, [("seat-01".to_owned(), REPORTED_KIB * 1024)]);
+        assert_eq!(next.total, None, "the failed seat has no reading");
+        clock.set(start);
+    }
+}
+
+/// #17497: at the default cadence, a steady 15-seat inventory whose every
+/// walk reads to the `du` cap keeps the sampler's reads under a fifth of the
+/// schedule, completes a total inside six hours, and keeps that total through
+/// the next rotation. The clock is fake, so 3 h 45 min pass at once.
+#[test]
+fn default_cadence_bounds_the_read_duty_cycle_and_rotates_fifteen_seats_within_six_hours() {
+    const SEATS: u32 = 15;
+    const REPORTED_KIB: i64 = 39_786_660;
+    let interval = default_interval();
+    // The slowest read a pass permits is its whole `du` cap, once a cadence.
+    let cap = Duration::from_secs(MAX_DU_SECS);
+    assert!(cap * 5 < interval);
+    assert!(interval * SEATS < Duration::from_secs(6 * 60 * 60));
+
+    let start = Instant::now();
+    let clock = Rc::new(Cell::new(start));
+    let elapsed = Rc::clone(&clock);
+    let walks = Rc::new(Cell::new(0));
+    let walked = Rc::clone(&walks);
+    let _fake = docker::fake::install(Box::new(move |args| {
+        elapsed.set(elapsed.get() + Duration::from_millis(18));
+        match args {
+            ["volume", "ls", ..] => Ok((0..SEATS)
+                .map(|n| workspace_volume_name(&format!("seat-{n:02}")))
+                .collect::<Vec<_>>()
+                .join("\n")),
+            ["info", "--format", "{{.DockerRootDir}}"] => Ok(ENGINE_ROOT.into()),
+            ["volume", "inspect", "--format", VOLUME_FORMAT, volumes @ ..] => {
+                Ok(infos(volumes, CREATED))
+            }
+            ["run", .., "/usr/bin/timeout", "--", IMAGE, "--kill-after=1s", cap, "/usr/bin/du", "-skx", "--", ROOT] =>
+            {
+                // Preparation time is already spent, so the cap is a little
+                // shorter than 175 s; the read runs to all of it.
+                let seconds = cap.strip_suffix('s').unwrap().parse::<u64>().unwrap();
+                assert!((1..=MAX_DU_SECS).contains(&seconds), "the cap is unchanged");
+                walked.set(walked.get() + 1);
+                elapsed.set(elapsed.get() + Duration::from_secs(seconds));
+                Ok(format!("{REPORTED_KIB}\t/workspace\n"))
+            }
+            unexpected => panic!("unexpected Docker request: {unexpected:?}"),
+        }
+    }));
+    let mut samples = SeatVolumeSamples::default();
+    let mut walking = Duration::ZERO;
+    for tick in 0..SEATS * 2 {
+        let now = start + interval * tick;
+        clock.set(now);
+        let usage =
+            samples.sample_until(interval, now + SEAT_VOLUME_PASS_BUDGET, || clock.get(), trusted);
+        walking += clock.get() - now;
+        assert!(
+            clock.get() < now + SEAT_VOLUME_PASS_BUDGET,
+            "walk {tick} overran the pass budget"
+        );
+        assert_eq!(usage.seats, [(format!("seat-{:02}", tick % SEATS), REPORTED_KIB * 1024)]);
+        // The total appears once every seat has a reading, and stays.
         assert_eq!(
-            result.total,
-            (i + 1 == SEATS).then_some(i64::from(SEATS) * REPORTED_KIB * 1024)
+            usage.total,
+            (tick + 1 >= SEATS).then_some(i64::from(SEATS) * REPORTED_KIB * 1024)
         );
     }
-    assert_eq!(attempts.get(), SEATS as usize);
-    inject_timeout.set(true);
-    let tick = start + SEAT_VOLUME_SAMPLE_INTERVAL * SEATS;
-    clock.set(tick);
-    let result = samples.sample_until(tick + SEAT_VOLUME_SAMPLE_INTERVAL, || clock.get(), trusted);
-    assert_eq!(result, SeatVolumeUsage::default());
-    assert!(clock.get() < tick + SEAT_VOLUME_SAMPLE_INTERVAL);
+    assert_eq!(interval * SEATS, Duration::from_secs(3 * 3600 + 45 * 60));
+    assert_eq!(walks.get(), (SEATS * 2) as usize, "one walk per cadence");
+    // Under a fifth of two rotations was spent walking.
+    assert!(walking * 5 < interval * SEATS * 2, "{walking:?}");
 }
 
 #[test]
@@ -343,35 +445,38 @@ fn seat_volume_usage_invalidates_failed_expired_and_removed_readings() {
         ["run", ..] => Ok("3\t/workspace\n".into()),
         unexpected => panic!("unexpected Docker request: {unexpected:?}"),
     }));
-    let start = Instant::now();
-    let mut samples = SeatVolumeSamples::default();
-    let mut at = |tick| {
-        let now = start + SEAT_VOLUME_SAMPLE_INTERVAL * tick;
-        samples.sample_until(now + SEAT_VOLUME_SAMPLE_INTERVAL, || now, trusted)
-    };
-    assert_eq!(at(0).total, None);
-    assert_eq!(at(1).total, Some(6144));
-    fail.set(true);
-    assert_eq!(at(2), SeatVolumeUsage::default());
-    fail.set(false);
-    assert_eq!(at(3).total, None);
-    assert_eq!(at(4).total, Some(6144));
-    assert_eq!(at(6).total, None); // Alice is exactly one roster rotation old.
-    assert_eq!(at(7).total, Some(6144));
+    // The default cadence, then the shortest one admitted: the pass budget.
+    for interval in [default_interval(), SEAT_VOLUME_PASS_BUDGET] {
+        let start = Instant::now();
+        let mut samples = SeatVolumeSamples::default();
+        let mut at = |tick: u32| {
+            let now = start + interval * tick;
+            samples.sample_until(interval, now + SEAT_VOLUME_PASS_BUDGET, || now, trusted)
+        };
+        assert_eq!(at(0).total, None);
+        assert_eq!(at(1).total, Some(6144));
+        fail.set(true);
+        assert_eq!(at(2), SeatVolumeUsage::default());
+        fail.set(false);
+        assert_eq!(at(3).total, None);
+        assert_eq!(at(4).total, Some(6144));
+        assert_eq!(at(6).total, None); // Alice is exactly one roster rotation old.
+        assert_eq!(at(7).total, Some(6144));
 
-    inventory.set(Inventory::Bob);
-    assert_eq!(at(8).total, Some(3072));
-    inventory.set(Inventory::All);
-    assert_eq!(at(9).total, Some(6144));
+        inventory.set(Inventory::Bob);
+        assert_eq!(at(8).total, Some(3072));
+        inventory.set(Inventory::All);
+        assert_eq!(at(9).total, Some(6144));
 
-    inventory.set(Inventory::Alice);
-    assert_eq!(at(10).total, Some(3072));
-    inventory.set(Inventory::All);
-    assert_eq!(at(11).total, Some(6144));
-    inventory.set(Inventory::Missing);
-    assert_eq!(at(12), SeatVolumeUsage::default());
-    inventory.set(Inventory::All);
-    assert_eq!(at(13).total, None);
+        inventory.set(Inventory::Alice);
+        assert_eq!(at(10).total, Some(3072));
+        inventory.set(Inventory::All);
+        assert_eq!(at(11).total, Some(6144));
+        inventory.set(Inventory::Missing);
+        assert_eq!(at(12), SeatVolumeUsage::default());
+        inventory.set(Inventory::All);
+        assert_eq!(at(13).total, None);
+    }
 }
 
 #[test]
@@ -417,17 +522,17 @@ fn partial_batch_retains_only_confirmed_readings_and_recovers_without_a_rotation
         Ok((true, reply))
     }));
     let now = Instant::now();
-    let deadline = now + SEAT_VOLUME_SAMPLE_INTERVAL;
+    let deadline = now + SEAT_VOLUME_PASS_BUDGET;
     let mut samples = SeatVolumeSamples::default();
     for _ in 0..6 {
-        samples.sample_until(deadline, || now, trusted);
+        samples.sample_until(default_interval(), deadline, || now, trusted);
     }
     assert_eq!(samples.readings.len(), 6);
     let c = samples.readings["c"].clone();
 
     phase.set(1);
     assert_eq!(
-        samples.sample_until(deadline, || now, trusted),
+        samples.sample_until(default_interval(), deadline, || now, trusted),
         SeatVolumeUsage {
             seats: vec![("a".into(), 1024)],
             total: None,
@@ -445,7 +550,7 @@ fn partial_batch_retains_only_confirmed_readings_and_recovers_without_a_rotation
 
     phase.set(2);
     assert_eq!(
-        samples.sample_until(deadline, || now, trusted),
+        samples.sample_until(default_interval(), deadline, || now, trusted),
         SeatVolumeUsage {
             seats: vec![("b".into(), 2048)],
             total: Some(6144),
@@ -542,6 +647,7 @@ fn reader_selection_shares_one_deadline_across_local_probes_and_bundle_checks() 
     let mut samples = SeatVolumeSamples::default();
     assert_eq!(
         samples.sample_until(
+            default_interval(),
             deadline,
             || clock.get(),
             || { reader_image_until(None, deadline, &|| clock.get()) }
@@ -572,58 +678,64 @@ fn reader_selection_caps_listing_and_presence_by_the_remaining_budget() {
 
 #[test]
 fn configuration_failure_preserves_only_readings_still_fresh_on_recovery() {
-    for recovery in [Duration::from_secs(40), SEAT_VOLUME_SAMPLE_INTERVAL * 2] {
-        let config_valid = Rc::new(Cell::new(true));
-        let valid = Rc::clone(&config_valid);
-        let _fake = docker::fake::install(Box::new(move |args| {
-            assert!(valid.get(), "invalid config must not invoke Docker");
-            match args {
-                ["volume", "ls", ..] => {
-                    Ok("loom-codex-workspace-alice\nloom-codex-workspace-bob\n".into())
+    // The default cadence, then the shortest one admitted: the pass budget.
+    for interval in [default_interval(), SEAT_VOLUME_PASS_BUDGET] {
+        for (within_rotation, recovery) in [(true, Duration::from_secs(40)), (false, interval * 2)]
+        {
+            let config_valid = Rc::new(Cell::new(true));
+            let valid = Rc::clone(&config_valid);
+            let _fake = docker::fake::install(Box::new(move |args| {
+                assert!(valid.get(), "invalid config must not invoke Docker");
+                match args {
+                    ["volume", "ls", ..] => {
+                        Ok("loom-codex-workspace-alice\nloom-codex-workspace-bob\n".into())
+                    }
+                    ["volume", "inspect", "--format", VOLUME_FORMAT, volumes @ ..] => {
+                        Ok(infos(volumes, CREATED))
+                    }
+                    ["info", "--format", "{{.DockerRootDir}}"] => Ok(ENGINE_ROOT.into()),
+                    ["run", ..] => Ok("1\t/workspace\n".into()),
+                    unexpected => panic!("unexpected Docker request: {unexpected:?}"),
                 }
-                ["volume", "inspect", "--format", VOLUME_FORMAT, volumes @ ..] => {
-                    Ok(infos(volumes, CREATED))
-                }
-                ["info", "--format", "{{.DockerRootDir}}"] => Ok(ENGINE_ROOT.into()),
-                ["run", ..] => Ok("1\t/workspace\n".into()),
-                unexpected => panic!("unexpected Docker request: {unexpected:?}"),
+            }));
+            let start = Instant::now();
+            let mut samples = SeatVolumeSamples::default();
+            let mut pass = |now, config| {
+                samples.sample_configured_until(
+                    config,
+                    interval,
+                    now + SEAT_VOLUME_PASS_BUDGET,
+                    || now,
+                    |_, _| trusted(),
+                )
+            };
+            assert_eq!(
+                pass(start, Ok(SessionImageConfig::default()))
+                    .unwrap()
+                    .total,
+                None
+            );
+            config_valid.set(false);
+            assert_eq!(
+                pass(
+                    start + Duration::from_secs(20),
+                    Err(anyhow::anyhow!("invalid configuration"))
+                ),
+                None
+            );
+            config_valid.set(true);
+            let after = pass(start + recovery, Ok(SessionImageConfig::default())).unwrap();
+            assert_eq!(after.seats, [("bob".into(), 1024)]);
+            if within_rotation {
+                assert_eq!(after.total, Some(2048));
+            } else {
+                // Two cadences on, Alice's reading is exactly one rotation old.
+                assert_eq!(after.total, None);
+                let next =
+                    pass(start + recovery + interval, Ok(SessionImageConfig::default())).unwrap();
+                assert_eq!(next.seats, [("alice".into(), 1024)]);
+                assert_eq!(next.total, Some(2048));
             }
-        }));
-        let start = Instant::now();
-        let mut samples = SeatVolumeSamples::default();
-        let mut pass = |now, config| {
-            samples.sample_configured_until(
-                config,
-                now + SEAT_VOLUME_SAMPLE_INTERVAL,
-                || now,
-                |_, _| trusted(),
-            )
-        };
-        assert_eq!(
-            pass(start, Ok(SessionImageConfig::default()))
-                .unwrap()
-                .total,
-            None
-        );
-        config_valid.set(false);
-        assert_eq!(
-            pass(start + Duration::from_secs(20), Err(anyhow::anyhow!("invalid configuration"))),
-            None
-        );
-        config_valid.set(true);
-        let after = pass(start + recovery, Ok(SessionImageConfig::default())).unwrap();
-        assert_eq!(after.seats, [("bob".into(), 1024)]);
-        if recovery < SEAT_VOLUME_SAMPLE_INTERVAL * 2 {
-            assert_eq!(after.total, Some(2048));
-        } else {
-            assert_eq!(after.total, None);
-            let next = pass(
-                start + recovery + SEAT_VOLUME_SAMPLE_INTERVAL,
-                Ok(SessionImageConfig::default()),
-            )
-            .unwrap();
-            assert_eq!(next.seats, [("alice".into(), 1024)]);
-            assert_eq!(next.total, Some(2048));
         }
     }
 }

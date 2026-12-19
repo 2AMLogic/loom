@@ -60,7 +60,8 @@
 //! on the pair arms the same doubling refusal cooldown; it still redraws.
 //!
 //! So does a spawn-time admission refusal (#14032): `runtime_rejected`,
-//! `model_runtime_mismatch` and `admission_refused` map to the ledger's
+//! `model_runtime_mismatch`, `admission_refused` and (#17336)
+//! `runtime_excluded` map to the ledger's
 //! `admission` reason (`step_end::ledger_reason`) and fall through to this
 //! effect — a launch the runtime will not take says the pair cannot run now,
 //! so redrawing it on every tick only burns slots.
@@ -558,6 +559,11 @@ pub struct PostState {
 ///   the forge does not show is `failed`; no line at all is the Builder's
 ///   marker `noop` ([`PostState::noop_marker`], #15818), else `failed`
 ///   ([`UNCLASSIFIED`]).
+/// - Outside this table: the PR a Builder step's claim release opened from
+///   its pushed branch replaces the classification altogether
+///   (`step_end::run_of`, #17036): [`PR_RECOVERED`] is a `verdict` the forge
+///   need not be asked to confirm, and a recovery the adopt path refused
+///   names the branch, [`PUSHED_NO_PR`], where the line said nothing.
 #[must_use]
 pub fn classify(line: Option<&StepOutcome>, post: Option<PostState>) -> StepOutcome {
     let failed_unclassified = StepOutcome::new(OutcomeClass::Failed, UNCLASSIFIED);
@@ -609,6 +615,19 @@ pub const NO_CHANGES_NEEDED: &str = "no_changes_needed";
 /// The reason of a refusal that, by its role's contract, wrote nothing:
 /// Champion's `not-eligible` (folded to `not_eligible`).
 pub const NO_WRITE_REFUSAL: &str = "not_eligible";
+
+/// The verdict reason of a Builder step whose pushed branch the daemon put
+/// in a PR at the step's end (#17036): the session left its work on
+/// `feature/issue-N` and exited without opening the PR. Daemon-synthesized
+/// from the claim release's recovery, not an outcome-line token.
+pub const PR_RECOVERED: &str = "pr_recovered";
+
+/// The failure reason of a Builder step that pushed its branch, opened no
+/// PR, and got none from the daemon's recovery (#17036): the adopt path
+/// refused, so the work stays on `feature/issue-N`. It replaces
+/// [`UNCLASSIFIED`], which says nothing: the step's end looked at the branch
+/// and knows what it holds. Daemon-synthesized, not an outcome-line token.
+pub const PUSHED_NO_PR: &str = "pushed_no_pr";
 
 /// Whether `line` is a refusal that wrote nothing ([`NO_WRITE_REFUSAL`]).
 fn is_no_write_refusal(line: &StepOutcome) -> bool {
@@ -789,12 +808,20 @@ pub struct LedgerCounters {
     pub repeat_capped: u64,
 }
 
+/// A copy of a captain refusal, bound to the claim this worker made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CaptainHold {
+    until: DateTime<Utc>,
+    revision: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default)]
 struct Entry {
     /// Non-verdict runs inside the repeat window, oldest first.
     runs: Vec<DateTime<Utc>>,
     /// The last successfully written ladder marker, capped locally at 24 hours.
-    mirror: Option<(DateTime<Utc>, Option<String>)>,
+    mirror: Option<super::reeval_ladder::Reeval>,
+    captain: Option<CaptainHold>,
     /// Independent cooldowns remain in force when the PR leaves the mirrored head.
     until: Option<(DateTime<Utc>, CooldownCause)>,
     /// Consecutive fast failures of a non-Builder step ([`Effect::FastFailWindow`]):
@@ -809,14 +836,28 @@ struct Entry {
 
 impl Entry {
     fn window(&self, head: Option<&str>) -> Option<(DateTime<Utc>, CooldownCause)> {
+        self.window_for_draw(head, None, None)
+    }
+
+    fn window_for_draw(
+        &self,
+        head: Option<&str>,
+        observation: Option<super::reeval_ladder::HoldObservation>,
+        revision: Option<u64>,
+    ) -> Option<(DateTime<Utc>, CooldownCause)> {
         let mirror = self
             .mirror
             .as_ref()
-            .filter(|(_, written)| super::reeval_ladder::head_matches(written.as_deref(), head))
-            .map(|(until, _)| (*until, CooldownCause::ForgeLadder));
+            .filter(|r| r.binds_for_draw(head, observation))
+            .map(|r| (r.next, CooldownCause::ForgeLadder));
+        let captain = self
+            .captain
+            .filter(|c| revision.is_none() || revision == c.revision)
+            .map(|c| (c.until, CooldownCause::CaptainHold));
         self.until
             .into_iter()
             .chain(mirror)
+            .chain(captain)
             .max_by_key(|(until, _)| *until)
     }
 }
@@ -853,6 +894,9 @@ pub struct PersistedPair {
     /// still accepts the `forge_ladder_fallback` cause that #12519 wrote.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fallback: bool,
+    /// Independent of local failures and the forge ladder mirror.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captain: Option<CaptainHold>,
     /// #16802: the issue's streak of failed GLM-route Builder attempts, kept
     /// on its `(item, builder)` pair. A daemon older than #16802 ignores the
     /// field and restores an empty pair. Absent once the streak is reset.
@@ -1135,8 +1179,38 @@ impl OutcomeLedger {
         rung: &super::reeval_ladder::Reeval,
         now: DateTime<Utc>,
     ) {
-        self.entries.entry((item, rung.step)).or_default().mirror =
-            Some((rung.next.min(add(now, MAX_SHORT_COOLDOWN)), rung.head.clone()));
+        let mut mirror = rung.clone();
+        mirror.next = mirror.next.min(add(now, MAX_SHORT_COOLDOWN));
+        self.entries.entry((item, rung.step)).or_default().mirror = Some(mirror);
+    }
+
+    /// A grant supersedes the worker's cached refusal, even if the inputs
+    /// later return to the revision that received that refusal.
+    pub(crate) fn clear_captain(&mut self, item: u32, step: StepRole) -> bool {
+        self.entries
+            .get_mut(&(item, step))
+            .and_then(|e| e.captain.take())
+            .is_some()
+    }
+
+    /// Replace a refusal for a different observation, and only extend one
+    /// for the same observation. Other local cooldowns keep their deadlines.
+    pub fn arm_captain(
+        &mut self,
+        item: u32,
+        step: StepRole,
+        until: DateTime<Utc>,
+        revision: Option<u64>,
+        now: DateTime<Utc>,
+    ) {
+        let until = until.min(add(now, MAX_SHORT_COOLDOWN));
+        let entry = self.entries.entry((item, step)).or_default();
+        if entry
+            .captain
+            .is_none_or(|c| c.revision != revision || c.until < until)
+        {
+            entry.captain = Some(CaptainHold { until, revision });
+        }
     }
 
     /// Arm `(item, step)` until `until`, capped at `now + MAX_SHORT_COOLDOWN`.
@@ -1151,10 +1225,20 @@ impl OutcomeLedger {
         now: DateTime<Utc>,
     ) -> DateTime<Utc> {
         let until = until.min(add(now, MAX_SHORT_COOLDOWN));
+        if cause == CooldownCause::CaptainHold {
+            self.arm_captain(item, step, until, None, now);
+            return self.cooling_until(item, step, now).unwrap_or(until);
+        }
         let entry = self.entries.entry((item, step)).or_default();
         if cause == CooldownCause::ForgeLadder {
-            if entry.mirror.as_ref().is_none_or(|(prev, _)| until > *prev) {
-                entry.mirror = Some((until, None));
+            if entry.mirror.as_ref().is_none_or(|r| until > r.next) {
+                entry.mirror = Some(super::reeval_ladder::Reeval {
+                    step,
+                    next: until,
+                    rung: 0,
+                    head: None,
+                    observation: None,
+                });
             }
         } else if entry.until.is_none_or(|(prev, _)| until > prev) {
             entry.until = Some((until, cause));
@@ -1232,6 +1316,11 @@ impl OutcomeLedger {
                 let live = e
                     .until
                     .filter(|(u, _)| *u > now)
+                    .or_else(|| {
+                        e.captain
+                            .filter(|c| c.until > now)
+                            .map(|c| (c.until, CooldownCause::CaptainHold))
+                    })
                     .or_else(|| e.window(None).filter(|(u, _)| *u > now));
                 (!runs.is_empty() || live.is_some()).then(|| PersistedPair {
                     item,
@@ -1243,6 +1332,7 @@ impl OutcomeLedger {
                         c => c,
                     }),
                     fallback: live.is_some_and(|(_, c)| c == CooldownCause::ForgeLadderFallback),
+                    captain: e.captain.filter(|c| c.until > now),
                     glm_streak: None,
                 })
             })
@@ -1260,6 +1350,7 @@ impl OutcomeLedger {
                     until: None,
                     cause: None,
                     fallback: false,
+                    captain: None,
                     glm_streak: Some(streak.clone()),
                 }),
             }
@@ -1298,17 +1389,37 @@ impl OutcomeLedger {
                 entry.runs.sort_unstable();
                 entry.runs.dedup();
             }
+            if let Some(c) = p.captain.filter(|c| c.until > now) {
+                self.arm_captain(p.item, p.step, c.until, c.revision, now);
+            }
             if let Some(until) = p.until.filter(|u| *u > now) {
                 let cause = match p.cause.unwrap_or(CooldownCause::RepeatCap) {
                     CooldownCause::ForgeLadder if p.fallback => CooldownCause::ForgeLadderFallback,
                     c => c,
                 };
-                if cause == CooldownCause::ForgeLadder {
+                if cause == CooldownCause::ForgeLadder
+                    || (cause == CooldownCause::CaptainHold && p.captain.is_some())
+                {
                     continue;
                 }
                 self.arm(p.item, p.step, until, cause, now);
             }
         }
+    }
+
+    /// Local windows that still apply to this draw. Compare before taking
+    /// the longest window so a lifted mirror never hides an independent gate.
+    pub(crate) fn draw_window(
+        &self,
+        item: u32,
+        step: StepRole,
+        head: Option<&str>,
+        observation: Option<super::reeval_ladder::HoldObservation>,
+        revision: Option<u64>,
+    ) -> Option<(DateTime<Utc>, CooldownCause)> {
+        self.entries
+            .get(&(item, step))?
+            .window_for_draw(head, observation, revision)
     }
 
     /// Every local cooldown in force at `at`, as the draw's query.
@@ -1358,7 +1469,7 @@ impl StepCooldowns {
 
     /// [`Self::insert`] with the cause the ledger recorded for the window,
     /// `None` for a window it did not arm.
-    fn insert_caused(
+    pub(super) fn insert_caused(
         &mut self,
         item: u32,
         step: StepRole,

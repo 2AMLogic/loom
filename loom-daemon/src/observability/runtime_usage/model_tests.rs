@@ -19,6 +19,7 @@ fn model(name: &str, input: i64, output: i64, read: i64, w5: i64, w1: i64) -> Mo
         cache_write_5m: w5,
         cache_write_1h: w1,
         output,
+        ..ModelUsageTotals::default()
     }
 }
 
@@ -417,6 +418,10 @@ fn a_codex_row_that_did_report_cache_writes_keeps_them() {
     assert_eq!(span.attributes["loom.tokens.cache_write"], "50");
     assert_eq!(span.attributes["loom.tokens.cache_write_5m"], "50");
     assert_eq!(span.attributes["gen_ai.usage.cache_creation_input_tokens"], "50");
+    assert!(
+        !span.attributes.contains_key("loom.usage.prompt_cache_ttl"),
+        "codex flat cache writes must not fabricate a prompt_cache_ttl"
+    );
 }
 
 #[test]
@@ -430,4 +435,104 @@ fn a_runtime_that_reports_cache_writes_keeps_a_measured_zero() {
             assert_eq!(span.attributes[key], "0", "{runtime}: a measured zero is exported: {key}");
         }
     }
+}
+
+#[test]
+fn prompt_cache_ttl_emits_only_for_measured_claude_rows() {
+    // Non-Claude runtimes map TTL-less flat writes into 5m or 1h for pricing;
+    // they must never fabricate loom.usage.prompt_cache_ttl.
+    for (runtime, w5, w1) in [("codex", 50, 0), ("opencode", 0, 50), ("kimi", 50, 0)] {
+        let spans = spans_for_runtime(runtime, &[model("m", 10, 5, 20, w5, w1)]);
+        assert!(
+            !spans[0]
+                .attributes
+                .contains_key("loom.usage.prompt_cache_ttl"),
+            "{runtime} must not fabricate prompt_cache_ttl: {:?}",
+            spans[0].attributes
+        );
+    }
+
+    // Legacy flat-only Claude fallback (cache_write_ttl_measured == false) also omits TTL.
+    let legacy_claude = model("claude-opus-5", 10, 5, 20, 0, 500);
+    let legacy_spans = spans_for_runtime("claude", &[legacy_claude]);
+    assert!(
+        !legacy_spans[0]
+            .attributes
+            .contains_key("loom.usage.prompt_cache_ttl"),
+        "flat-only Claude fallback must not fabricate prompt_cache_ttl"
+    );
+
+    // Measured Claude splits emit 5m / 1h / mixed, and omit when both writes are 0.
+    for (w5, w1, expected) in [
+        (500, 0, Some("5m")),
+        (0, 500, Some("1h")),
+        (200, 300, Some("mixed")),
+        (0, 0, None),
+    ] {
+        let mut row = model("claude-opus-5", 10, 5, 20, w5, w1);
+        row.cache_write_ttl_measured = true;
+        let spans = spans_for_runtime("claude", &[row]);
+        assert_eq!(
+            spans[0]
+                .attributes
+                .get("loom.usage.prompt_cache_ttl")
+                .map(String::as_str),
+            expected,
+            "w5={w5} w1={w1}"
+        );
+    }
+}
+
+#[test]
+fn zero_turn_row_omits_turn_and_first_turn_attributes() {
+    let spans = spans_for_runtime("claude", &[model("claude-opus-5", 10, 5, 20, 0, 0)]);
+    let attrs = &spans[0].attributes;
+    for key in [
+        "loom.usage.turn_count",
+        "loom.tokens.first_turn_cache_read",
+        "loom.tokens.first_turn_cache_write",
+    ] {
+        assert!(!attrs.contains_key(key), "0-turn row must omit {key}: {attrs:?}");
+    }
+}
+
+#[test]
+fn per_model_keeps_chronologically_earliest_first_turn_across_tiers() {
+    use chrono::TimeZone;
+
+    let t1 = Utc.with_ymd_and_hms(2026, 12, 7, 1, 0, 0).unwrap();
+    let t2 = Utc.with_ymd_and_hms(2026, 12, 7, 1, 5, 0).unwrap();
+    // "fast" sorts before "standard" in BTreeMap order, even though "standard" ran first.
+    let fast_later = ModelUsageTotals {
+        model: "claude-opus-5".into(),
+        speed: "fast".into(),
+        service_tier: "standard".into(),
+        turn_count: 2,
+        first_turn_cache_read: Some(90_000),
+        first_turn_cache_write: Some(1_000),
+        first_turn_at: Some(t2),
+        cache_write_5m: 1_000,
+        cache_write_ttl_measured: true,
+        ..ModelUsageTotals::default()
+    };
+    let standard_earlier = ModelUsageTotals {
+        model: "claude-opus-5".into(),
+        speed: "standard".into(),
+        service_tier: "standard".into(),
+        turn_count: 1,
+        first_turn_cache_read: Some(10_000),
+        first_turn_cache_write: Some(45_000),
+        first_turn_at: Some(t1),
+        cache_write_5m: 45_000,
+        cache_write_ttl_measured: true,
+        ..ModelUsageTotals::default()
+    };
+
+    let folded = per_model(&[fast_later, standard_earlier]);
+    assert_eq!(folded.len(), 1);
+    assert_eq!(folded[0].turn_count, 3);
+    assert_eq!(folded[0].first_turn_at, Some(t1));
+    assert_eq!(folded[0].first_turn_cache_read, Some(10_000));
+    assert_eq!(folded[0].first_turn_cache_write, Some(45_000));
+    assert!(folded[0].cache_write_ttl_measured);
 }

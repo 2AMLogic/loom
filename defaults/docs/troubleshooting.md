@@ -3216,10 +3216,11 @@ This is a **detect → fix** pair:
   no longer conflict on `git merge`/`git pull`; the file is fully re-derived by the
   next resync regardless of which side "wins" (#4528). One guard exception
   (#4041): the vendored generic guard `hooks/guard-destructive-generic.sh` is
-  **not** resynced (and any stale copy is removed) in a repo where the canonical
-  Repo Skills guard (`.claude/skills/repo/hooks/guard-destructive.sh`, carrying the
-  rjwalters/repo#29 fix) is installed — the `guard-destructive.sh` dispatcher
-  defers to the canonical guard there.
+  kept through an upgrade whenever the installed and incoming dispatchers
+  differ (#17473). Once they match and the canonical Repo Skills guard
+  (`.claude/skills/repo/hooks/guard-destructive.sh`) passes the running
+  release’s compatibility probes, resync can remove an untracked vendored
+  copy. Git-tracked copies remain in place.
 
 **Out of scope** (resync never touches these — they update by other mechanisms):
 `.loom/config.json` (operator-owned; needs merge-semantics design), `CLAUDE.md`
@@ -3291,8 +3292,9 @@ worktree on.
 ```bash
 ./.loom/scripts/resync-installed.sh --output /tmp/loom-resync-staging
 cd /tmp/loom-resync-staging
-git checkout -b chore/resync-installed-$(date +%Y%m%d)
-# Stage an ALLOWLIST of what the run actually wrote — the exact `git add -- …`
+# If the staging worktree already has indexed changes, resync withholds the
+# commit recipe. Inspect them with git diff --cached before proceeding.
+# Stage an ALLOWLIST of what the run actually wrote — the exact `git --literal-pathspecs add -- …`
 # command is printed in the run's own next-steps block, so copy it from there
 # rather than retyping a path list. Never `git add -A` / `git add .` here, and
 # never `-A` with a `':!<credential path>'` exclusion list either (#9141): an
@@ -3301,8 +3303,9 @@ git checkout -b chore/resync-installed-$(date +%Y%m%d)
 # (21 live `.token` files) into a resync commit — the exclusion named
 # `.loom/tokens` and the copy was its sibling. An allowlist has no "everything
 # else" to leak, so no future credential location has to be predicted.
-git add -- <the paths the run's next-steps block listed>
+git --literal-pathspecs add -- <the paths the run's next-steps block listed>
 git commit -m 'chore: resync installed Loom surfaces'
+git checkout -b chore/resync-installed-$(date +%Y%m%d)
 git push -u origin HEAD   # open a PR from here
 cd - && git worktree remove /tmp/loom-resync-staging   # from the primary checkout when done
 ```

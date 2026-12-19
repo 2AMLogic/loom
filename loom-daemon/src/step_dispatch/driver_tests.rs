@@ -165,6 +165,7 @@ fn the_final_champion_gate_is_reported_once_per_transition() {
                 step,
                 rung: 4,
                 next: until,
+                observation: None,
                 head: Some("aaaaaaa".into()),
             },
         )]),

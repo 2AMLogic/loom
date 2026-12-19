@@ -506,11 +506,10 @@ The `ci.job.log` scrub stage (#8825) is contract-tested in the fan-out file:
 pinned gateway and asserts, at **both** sinks, that the raw secret bytes are
 absent **and** the `[REDACTED:<class>]` marker is present — absence alone
 would also pass if the gateway simply dropped the record — while a clean
-build-log line survives byte-identical. Two no-Docker tests
-(`gateway_scrubs_exactly_the_declared_ci_log_classes` there, and
-`ci_telemetry::tests::collector_scrub_classes_match_the_declared_list` in the
-daemon) pin the config's class list, its order, and each statement's
-`ci.job.log` scope guard to `CI_LOG_SCRUB_CLASSES`.
+build-log line survives byte-identical. A no-Docker test
+(`gateway_scrubs_exactly_the_declared_ci_log_classes`) pins the config's class
+list, its order, and each statement's `ci.job.log` scope guard to
+`CI_LOG_SCRUB_CLASSES`.
 
 It runs the production config verbatim (only the two OTLP-HTTP exporters are
 swapped for a local `file` sink), mounts synthetic Codex/pi/Claude session

@@ -52,18 +52,21 @@ pub(crate) fn candidate(labels: &[String]) -> bool {
 /// Reconstruct the currently admissible operation from fresh, trusted records.
 /// A distinct hold episode, any intervening verdict, and release signals all
 /// invalidate an earlier intent. The hold's recorded head must be the same
-/// head as the still-standing approval.
+/// head as the still-standing approval. A PR Doctor must stop working — the
+/// cycle cap, or the thrash bound at `thrash_heads` (#17167) — is not routed
+/// back to Judge: the PR is a person's.
 fn classify(
     snapshot: &Snapshot,
     park_body: &str,
     comments: &[Value],
     expected: &str,
+    thrash_heads: usize,
 ) -> Option<(Intent, bool)> {
     if !same_sha(&snapshot.head_sha, expected) || !candidate(&snapshot.labels) {
         return None;
     }
     let bodies = crate::comment_trust::records::bodies(comments);
-    if bodies.len() != comments.len() || champion_hold::doctor_cycle_capped(&bodies) {
+    if bodies.len() != comments.len() || champion_hold::doctor_stopped(&bodies, thrash_heads) {
         return None;
     }
     let kind = standing_hold(&bodies)?;
@@ -119,6 +122,8 @@ pub(crate) struct Observation {
     pub(crate) trusted: Vec<Value>,
     /// Doctor mode owns the live lease, or recovery mode sees no live role.
     pub(crate) can_act: bool,
+    /// The thrash bound's streak length in force for the checkout (#17167).
+    pub(crate) thrash_heads: usize,
 }
 
 pub(crate) trait Forge {
@@ -145,7 +150,8 @@ pub(crate) enum Outcome {
 }
 
 fn eligible(obs: Observation, mode: Mode, expected: &str) -> Option<(Intent, bool, Snapshot)> {
-    let (intent, recorded) = classify(&obs.snapshot, &obs.park_body, &obs.trusted, expected)?;
+    let (intent, recorded) =
+        classify(&obs.snapshot, &obs.park_body, &obs.trusted, expected, obs.thrash_heads)?;
     if !obs.can_act || (mode == Mode::Doctor && !obs.snapshot.has(CLAIM)) {
         return None;
     }
@@ -186,7 +192,8 @@ pub(crate) fn route(forge: &mut impl Forge, mode: Mode, expected: &str) -> Outco
     let not_owner = mode == Mode::Doctor
         && !obs.can_act
         && obs.snapshot.has(CLAIM)
-        && classify(&obs.snapshot, &obs.park_body, &obs.trusted, expected).is_some();
+        && classify(&obs.snapshot, &obs.park_body, &obs.trusted, expected, obs.thrash_heads)
+            .is_some();
     let Some((intent, recorded, _)) = eligible(obs, mode, expected) else {
         return if not_owner {
             Outcome::Interrupted

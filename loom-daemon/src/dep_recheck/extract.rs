@@ -56,6 +56,23 @@ pub struct Input {
     pub body: String,
     #[serde(default)]
     pub comments: Vec<Comment>,
+    /// The artifact's label **names** (`["loom:epic-phase"]`, not `gh --json
+    /// labels`'s object array). Absent from the `--stdin` shape by default, so
+    /// [`extract_with`] only drops a parent link when a caller that knows the
+    /// labels passes them (#17442).
+    #[serde(default)]
+    pub labels: Vec<String>,
+}
+
+impl Input {
+    /// Whether this is an epic's phase child (#17442): the
+    /// `loom:epic-phase` label `champion-epic.md` / `epic.md` put on it, which
+    /// is the only machine-readable sign that a `**Epic** #N` line names its
+    /// **parent** rather than a blocker.
+    #[must_use]
+    pub fn is_epic_phase(&self) -> bool {
+        self.labels.iter().any(|l| l == EPIC_PHASE_LABEL)
+    }
 }
 
 /// The fixed machine-readable dependency phrasings, as a bare regex
@@ -67,6 +84,16 @@ pub struct Input {
 /// dependency reference is exactly how `- [ ] Blocked by #N` came to be a
 /// reference here and invisible there.
 pub const DEPENDENCY_PHRASES: &str = r"Blocked by|Depends on|Requires|\*\*Epic\*\*";
+
+/// The label on an epic's phase children (`.github/labels.yml`).
+pub const EPIC_PHASE_LABEL: &str = "loom:epic-phase";
+
+/// The one member of [`DEPENDENCY_PHRASES`] that is a *containment* link
+/// rather than a dependency: every phase issue's body opens with
+/// `**Epic**: #<parent>`, and the parent stays open until every phase closes.
+/// On a `loom:epic-phase` issue ([`Input::is_epic_phase`]) it is not a
+/// blocker (#17442); elsewhere it keeps counting, unchanged.
+pub const PARENT_LINK_PHRASE: &str = "**Epic**";
 
 /// The fixed machine-readable phrasings ([`DEPENDENCY_PHRASES`]) followed by a
 /// `#N`. A bare prose mention (a backtick-quoted `owner/repo#123`, say)
@@ -213,6 +240,10 @@ pub fn extract(input: &Input, bot_login: &str) -> String {
 }
 
 /// [`extract`] excluding every fleet identity's comments (#9537).
+///
+/// On a `loom:epic-phase` issue a `**Epic** #N` match is the parent link, not
+/// a dependency, and is dropped (#17442). The drop is per match, never per
+/// number: the same `#N` cited again as `Blocked by #N` still counts.
 #[must_use]
 pub fn extract_with(input: &Input, fleet: &crate::forge_identity::FleetLogins) -> String {
     let mut text = input.body.clone();
@@ -223,8 +254,12 @@ pub fn extract_with(input: &Input, fleet: &crate::forge_identity::FleetLogins) -
         }
     }
 
+    let drop_parent_link = input.is_epic_phase();
     let numbers: BTreeSet<u64> = phrase_re()
         .captures_iter(&text)
+        .filter(|c| {
+            !(drop_parent_link && c.get(1).is_some_and(|m| m.as_str() == PARENT_LINK_PHRASE))
+        })
         .filter_map(|c| c.get(2)?.as_str().parse().ok())
         .collect();
 

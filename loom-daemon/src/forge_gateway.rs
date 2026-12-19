@@ -102,8 +102,9 @@ pub mod outage;
 mod publish;
 #[path = "forge_gateway/session.rs"]
 pub mod session;
+pub(crate) use publish::probe_gh_version as publish_probe_gh_version;
 pub use publish::{
-    gateway_hosts_yaml, parse_gh_version, profile_api_host, publish_profile, refresh,
+    gateway_hosts_yaml, parse_gh_version, profile_api_host, publish_profile, refresh, safe_base,
     spawn_refresh, teardown, Deps, GhVersion, PassOutcome, Refresher, GATEWAY_CONFIG_YAML,
     MIN_GH_VERSION,
 };

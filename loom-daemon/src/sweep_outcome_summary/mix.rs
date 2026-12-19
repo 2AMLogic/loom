@@ -239,6 +239,7 @@ mod tests {
             cache_write_5m: 0,
             cache_write_1h: 0,
             output: 1,
+            ..ModelUsageTotals::default()
         }]
     }
 

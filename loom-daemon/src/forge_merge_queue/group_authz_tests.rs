@@ -109,7 +109,7 @@ impl FakeQueue {
         let c = self.group_of(pr).commit;
         self.statuses.borrow_mut().insert((c, CI.into()), s);
     }
-    /// Loom's check (workflow or daemon) runs on `pr`'s group and posts.
+    /// The daemon evaluates `pr`'s group and posts its authorization status.
     fn run_authz(&self, store: &dyn GrantStore, pr: u32) -> GroupConclusion {
         let g = self.group_of(pr);
         let others = Ok(vec![(CI.to_string(), self.state(&g.commit, CI))]);

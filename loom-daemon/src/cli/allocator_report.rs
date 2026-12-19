@@ -110,6 +110,9 @@ struct Meta {
     daemon_started: Option<String>,
     done: Option<u64>,
     process_changed: Option<u64>,
+    /// Set when the file names the process more than once and the names
+    /// disagree, or a process-identity line does not parse.
+    identity_conflict: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -220,7 +223,9 @@ struct Report {
     /// Samples carrying all four jemalloc columns.
     jemalloc_paired_samples: usize,
     buckets: Vec<Bucket>,
-    /// Last minus first counting bucket's RSS median in MiB.
+    /// Buckets in the longest run of consecutive counting buckets.
+    window_buckets: usize,
+    /// Last minus first bucket's RSS median in MiB, over that run.
     net_rss_mib: Option<f64>,
     tolerance_mib: f64,
     /// Least-squares slope of post-warm-up RSS against daemon age.
@@ -294,13 +299,39 @@ fn parse_rfc3339(text: &str) -> Option<DateTime<Utc>> {
 }
 
 impl Meta {
+    /// Record one process-identity value; a later line may repeat it but not
+    /// change it, and an unparseable value is never read as absent.
+    fn identity<T: std::str::FromStr + PartialEq + std::fmt::Display>(
+        slot: &mut Option<T>,
+        conflict: &mut Option<String>,
+        key: &str,
+        value: &str,
+    ) {
+        match (value.trim().parse::<T>().ok(), slot.as_ref()) {
+            (None, _) => {
+                conflict.get_or_insert_with(|| format!("`# {key}={value}` is not a valid number"));
+            }
+            (Some(new), Some(old)) if new != *old => {
+                conflict.get_or_insert_with(|| {
+                    format!("`# {key}=` changes from {old} to {new} within one file")
+                });
+            }
+            (Some(new), _) => *slot = Some(new),
+        }
+    }
+
     fn note(&mut self, meta: &str) {
         let Some((key, value)) = meta.split_once('=') else {
             return;
         };
         match key {
-            "pid" => self.pid = value.trim().parse().ok(),
-            "start_time_ticks" => self.start_time_ticks = value.trim().parse().ok(),
+            "pid" => Self::identity(&mut self.pid, &mut self.identity_conflict, "pid", value),
+            "start_time_ticks" => Self::identity(
+                &mut self.start_time_ticks,
+                &mut self.identity_conflict,
+                "start_time_ticks",
+                value,
+            ),
             "interval_secs" => self.interval_secs = value.trim().parse().ok(),
             "daemon_started" => {
                 self.daemon_started = if value == "NA" {
@@ -417,6 +448,16 @@ fn resolve_start(
 }
 
 fn incomplete_reason(capture: &Capture) -> Option<String> {
+    if let Some(conflict) = &capture.meta.identity_conflict {
+        return Some(format!(
+            "the process identity is not consistent ({conflict}); a PID change starts a new window"
+        ));
+    }
+    if capture.meta.pid.is_none() {
+        return Some(
+            "the file names no valid `# pid=`, so one process cannot be established".to_owned(),
+        );
+    }
     if let Some(rows) = capture.meta.process_changed {
         return Some(format!(
             "the sampled process ended or its PID was reused after {rows} row(s); a PID change \
@@ -493,6 +534,8 @@ fn buckets(
     interval_secs: Option<u64>,
     opts: &Options,
 ) -> Vec<Bucket> {
+    // A cadence longer than the bucket is refused by `decide`; the clamp only
+    // keeps the division defined.
     let expected = interval_secs.map_or(1, |i| (opts.bucket_secs / i.max(1)).max(1));
     let mut by_index: BTreeMap<u64, Vec<&Sample>> = BTreeMap::new();
     for &sample in post {
@@ -527,6 +570,24 @@ fn buckets(
             }
         })
         .collect()
+}
+
+/// The longest run of consecutive counting buckets (the earliest on a tie):
+/// the only stretch whose first and last medians bound a continuous window.
+fn longest_counting_run(buckets: &[Bucket]) -> &[Bucket] {
+    let mut best = 0..0;
+    let mut start = 0;
+    for i in 0..buckets.len() {
+        if !buckets[i].counting {
+            start = i + 1;
+        } else if i > start && buckets[i].index != buckets[i - 1].index + 1 {
+            start = i;
+        }
+        if buckets[i].counting && i + 1 - start > best.len() {
+            best = start..i + 1;
+        }
+    }
+    &buckets[best]
 }
 
 fn slope_per_hour(points: &[(f64, f64)]) -> Option<f64> {
@@ -597,10 +658,11 @@ fn build_report(
         _ => 0,
     };
     let buckets = buckets(&post, origin, interval_secs, opts);
-    let counting: Vec<&Bucket> = buckets.iter().filter(|b| b.counting).collect();
-    let net_rss_mib = counting
+    let window = longest_counting_run(&buckets);
+    let window_buckets = window.len();
+    let net_rss_mib = window
         .first()
-        .zip(counting.last())
+        .zip(window.last())
         .map(|(a, b)| b.rss_median - a.rss_median);
     let slope_mib_per_hour = slope_per_hour(
         &post
@@ -632,6 +694,7 @@ fn build_report(
         series,
         jemalloc_paired_samples,
         buckets,
+        window_buckets,
         net_rss_mib,
         tolerance_mib: opts.tolerance_mib,
         slope_mib_per_hour,
@@ -668,12 +731,24 @@ fn decide(report: &Report, opts: &Options) -> Verdict {
             report.post_gaps, report.post_longest_gap_secs
         ));
     }
-    let counting = report.buckets.iter().filter(|b| b.counting).count();
-    if counting < 2 {
+    if report.interval_secs.is_some_and(|i| i > opts.bucket_secs) {
         return Verdict::Inconclusive(format!(
-            "only {counting} post-warm-up bucket(s) reach {}% coverage; the first-to-last \
-             comparison needs two",
+            "the sampling cadence of {} s is longer than the {} s bucket, so no bucket can reach \
+             {}% coverage",
+            report.interval_secs.unwrap_or(0),
+            opts.bucket_secs,
             (MIN_BUCKET_COVERAGE * 100.0) as u64
+        ));
+    }
+    let needed = opts.min_duration_secs.div_ceil(opts.bucket_secs).max(2) as usize;
+    if report.window_buckets < needed {
+        return Verdict::Inconclusive(format!(
+            "the longest run of consecutive post-warm-up buckets with {}% coverage is {} \
+             bucket(s) of {} s; {needed} are needed to cover {} s",
+            (MIN_BUCKET_COVERAGE * 100.0) as u64,
+            report.window_buckets,
+            opts.bucket_secs,
+            opts.min_duration_secs
         ));
     }
     let Some(net) = report.net_rss_mib.filter(|n| n.is_finite()) else {
@@ -818,7 +893,7 @@ fn render(out: &mut String, report: &Report, verdict: &Verdict) {
     }
     let _ = writeln!(
         out,
-        "net_rss_median_change={} MiB (last counting bucket minus first) tolerance={:.0} MiB",
+        "net_rss_median_change={} MiB (last minus first bucket of the longest counting run) tolerance={:.0} MiB",
         signed(report.net_rss_mib),
         report.tolerance_mib
     );
@@ -1189,5 +1264,62 @@ mod tests {
         ] {
             assert!(out.contains(needle), "missing {needle:?} in:\n{out}");
         }
+    }
+
+    #[test]
+    fn an_undersampled_tail_or_a_long_cadence_cannot_decide() {
+        // 100 MiB for two hours then 800 MiB, one sample in nine kept after
+        // daemon age 3 h: the last hours fall under 50% coverage.
+        let mut capture =
+            seven_hours(|i| [if i < 1440 { 100.0 } else { 800.0 }, 650.0, 300.0, 500.0]);
+        capture.samples.retain(|s| {
+            let age = s.epoch - T0;
+            age < 3 * 3600 || (age % 45) == 0
+        });
+        capture.meta.done = Some(capture.samples.len() as u64);
+        let (report, verdict) = summarise(&capture, None, None, &opts());
+        assert!(report.window_buckets < 6, "{}", report.window_buckets);
+        assert!(matches!(verdict, Verdict::Inconclusive(_)), "{verdict:?}");
+
+        let mut sparse = seven_hours(flat);
+        sparse.meta.interval_secs = Some(10_800);
+        sparse
+            .samples
+            .retain(|s| matches!(s.epoch - T0, 3600 | 14400));
+        sparse.meta.done = Some(sparse.samples.len() as u64);
+        let (_, verdict) = summarise(&sparse, None, None, &opts());
+        assert!(
+            matches!(verdict, Verdict::Inconclusive(ref r) if r.contains("longer than")),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn a_missing_or_changing_process_identity_cannot_decide() {
+        let good = probe(T0 + 600, Some(T0), 5, 5041, "# done rows=5041\n", flat);
+        let no_pid = parse_tsv(&good.replace("# pid=4242\n", "")).unwrap();
+        let (_, verdict) = summarise(&no_pid, None, None, &opts());
+        assert!(
+            matches!(verdict, Verdict::Inconclusive(ref r) if r.contains("`# pid=`")),
+            "{verdict:?}"
+        );
+
+        let swapped = good.replacen("\n# done", "\n# pid=4243\n# done", 1);
+        let (_, verdict) = summarise(&parse_tsv(&swapped).unwrap(), None, None, &opts());
+        assert!(
+            matches!(verdict, Verdict::Inconclusive(ref r) if r.contains("not consistent")),
+            "{verdict:?}"
+        );
+
+        let reused = good.replacen("\n# done", "\n# start_time_ticks=999\n# done", 1);
+        let (_, verdict) = summarise(&parse_tsv(&reused).unwrap(), None, None, &opts());
+        assert!(
+            matches!(verdict, Verdict::Inconclusive(ref r) if r.contains("start_time_ticks")),
+            "{verdict:?}"
+        );
+
+        let repeated = good.replacen("\n# done", "\n# pid=4242\n# done", 1);
+        let (report, _) = summarise(&parse_tsv(&repeated).unwrap(), None, None, &opts());
+        assert_eq!(report.incomplete_reason, None, "repeating the same identity is fine");
     }
 }

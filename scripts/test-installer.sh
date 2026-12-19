@@ -2813,7 +2813,7 @@ CFG_EOF
     fi
 
     # Newly shipped template keys must still be delivered on upgrade.
-    if grep -q 'health_monitoring' "$MERGED_CFG"; then
+    if grep -q '"terminals"' "$MERGED_CFG"; then
       pass "template keys still delivered alongside preserved consumer keys (#3598)"
     else
       fail "template keys missing after merge (#3598)"

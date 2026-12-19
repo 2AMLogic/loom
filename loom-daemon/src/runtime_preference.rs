@@ -471,7 +471,7 @@ pub fn resolve_for_dispatch_with(
     let context = DispatchContext {
         intent: Intent::Dispatch,
         role_tick: false,
-        escalation: None,
+        ..Default::default()
     };
     let mut decision = resolve_runtime_contained(root, role, explicit, now, context, preparer)?;
     if let Some(marker) = decision.marker_line() {
@@ -676,6 +676,8 @@ pub struct DispatchContext<'a> {
     /// lands on Claude; with no Codex headroom it fails closed. An operator
     /// pin still wins, as it does over every preference.
     pub escalation: Option<&'a crate::step_dispatch::glm_escalation::Escalation>,
+    /// Runtimes that have already approved this head, excluded from independent review.
+    pub exclude_runtimes: &'a [String],
 }
 
 /// The operator pin in force for `role`, if any — the three tiers that
@@ -798,13 +800,14 @@ impl ContainmentPreparer for NoContainment {
 /// satisfy the rejection. The binding is unchanged, so an explicit operator
 /// pin stays a pin: a contained retry is always for the SAME runtime the
 /// binding chose, never a fall-through to a different one.
-fn admit_static(
+pub(crate) fn admit_static(
     root: &Path,
     role: &str,
     explicit: Option<&str>,
     model_profile: Option<&str>,
     drawn_model: Option<&str>,
     preparer: &mut dyn ContainmentPreparer,
+    exclude_runtimes: &[String],
 ) -> Result<ResolvedRuntime, RuntimeRejection> {
     // `model_profile` is a preference tap's own profile (#11400), so the
     // profile's `excludedRoles` is judged against the profile the launch will
@@ -816,7 +819,18 @@ fn admit_static(
         model_profile,
         crate::runtime_admission::AdmissionContext::Host,
     ) {
-        Err(rejection) if rejection.containment_eligible() => {
+        Ok(admitted) if exclude_runtimes.contains(&admitted.runtime) => Err(RuntimeRejection {
+            role: admitted.role,
+            runtime: admitted.runtime,
+            source: admitted.source,
+            unmet_capabilities: vec![],
+            reason: "runtime already reviewed this head".into(),
+            exhausted_summary_line: None,
+        }),
+        Err(rejection)
+            if rejection.containment_eligible()
+                && !exclude_runtimes.contains(&rejection.runtime) =>
+        {
             preparer.contain(role, explicit, drawn_model, rejection)
         }
         other => other,
@@ -989,6 +1003,7 @@ pub(crate) fn probe_candidate(
         tap.model_profile.as_deref(),
         tap.model.as_deref(),
         preparer,
+        context.exclude_runtimes,
     )
     .map_err(|rejection| SkipReason::NotAdmitted {
         unmet: rejection.unmet_capabilities.clone(),
@@ -1075,7 +1090,15 @@ fn resolve_runtime_in(
         // never moves the launch to a different runtime (#8787).
         return Ok(Decision::Static {
             reason: StaticReason::OperatorPin(pin),
-            result: admit_static(root, role, explicit, None, None, preparer),
+            result: admit_static(
+                root,
+                role,
+                explicit,
+                None,
+                None,
+                preparer,
+                context.exclude_runtimes,
+            ),
         });
     }
     let config = crate::config_resolver::resolve_effective_config(root);
@@ -1087,7 +1110,9 @@ fn resolve_runtime_in(
     let draw_plan = context
         .escalation
         .is_none()
-        .then(|| role_draw::prepare(root, canonical, now, context.role_tick))
+        .then(|| {
+            role_draw::prepare(root, canonical, now, context.role_tick, context.exclude_runtimes)
+        })
         .flatten();
     let (source, taps) = if context.escalation.is_some() {
         (
@@ -1110,7 +1135,15 @@ fn resolve_runtime_in(
         let Some(listed) = listed else {
             return Ok(Decision::Static {
                 reason: StaticReason::NoPreferenceConfigured,
-                result: admit_static(root, role, None, None, None, preparer),
+                result: admit_static(
+                    root,
+                    role,
+                    None,
+                    None,
+                    None,
+                    preparer,
+                    context.exclude_runtimes,
+                ),
             });
         };
         listed
@@ -1142,6 +1175,7 @@ fn resolve_runtime_in(
                 tap.model_profile.as_deref(),
                 tap.model.as_deref(),
                 *preparer.borrow_mut(),
+                context.exclude_runtimes,
             )
             .map(|mut admitted| {
                 // The walk chose among candidates; it is not the operator

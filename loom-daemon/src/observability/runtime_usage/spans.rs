@@ -24,6 +24,7 @@ use chrono::{DateTime, Utc};
 use super::cost::Pricing;
 use super::TokenUsage;
 use crate::script_helpers::sweep_experiment::ModelUsageTotals;
+use crate::script_helpers::transcript_usage::{combine_cache_write_ttl_measured, merge_first_turn};
 use crate::telemetry::trace::journal::Journal;
 use crate::telemetry::trace::{SpanName, SpanRecord, SpanStatus, TraceAttributes, TraceContext};
 
@@ -56,11 +57,26 @@ pub fn per_model(rows: &[ModelUsageTotals]) -> Vec<ModelUsageTotals> {
                 model: row.model.clone(),
                 ..ModelUsageTotals::default()
             });
+        let prev_writes = entry.cache_write_5m.saturating_add(entry.cache_write_1h);
+        let row_writes = row.cache_write_5m.saturating_add(row.cache_write_1h);
+        entry.cache_write_ttl_measured = combine_cache_write_ttl_measured(
+            prev_writes,
+            entry.cache_write_ttl_measured,
+            row_writes,
+            row.cache_write_ttl_measured,
+        );
+        merge_first_turn(
+            entry,
+            row.first_turn_at,
+            row.first_turn_cache_read,
+            row.first_turn_cache_write,
+        );
         entry.input = entry.input.saturating_add(row.input);
         entry.output = entry.output.saturating_add(row.output);
         entry.cache_read = entry.cache_read.saturating_add(row.cache_read);
         entry.cache_write_5m = entry.cache_write_5m.saturating_add(row.cache_write_5m);
         entry.cache_write_1h = entry.cache_write_1h.saturating_add(row.cache_write_1h);
+        entry.turn_count = entry.turn_count.saturating_add(row.turn_count);
     }
     by_model.into_values().collect()
 }
@@ -105,6 +121,14 @@ fn cache_write_is_measured(runtime: Option<&str>, row: &ModelUsageTotals) -> boo
     runtime != Some("codex") || row.cache_write_5m != 0 || row.cache_write_1h != 0
 }
 
+/// Whether `row`'s `cache_write_5m` / `cache_write_1h` split reflects a
+/// runtime-measured TTL breakdown rather than a flat cache-write counter
+/// bucketed for pricing (Codex, OpenCode, Kimi, or legacy flat-only Claude
+/// transcripts).
+fn prompt_cache_ttl_is_measured(runtime: Option<&str>, row: &ModelUsageTotals) -> bool {
+    runtime == Some("claude") && row.cache_write_ttl_measured
+}
+
 /// One `loom.runtime.usage` span per model in `rows`, children of `parent`
 /// over `window`. `common` (e.g. `loom.runtime`, `loom.role`, `loom.attempt`,
 /// `loom.sweep_id`, `loom.issue`) goes on every span. Empty `rows` → no spans.
@@ -124,10 +148,30 @@ pub fn model_usage_spans(
             let mut attributes = common.clone();
             attributes.retain(|_, v| !v.is_empty());
             attributes.extend(counter_attributes(row));
-            if !cache_write_is_measured(common.get("loom.runtime").map(String::as_str), row) {
+            let runtime = common.get("loom.runtime").map(String::as_str);
+            if !cache_write_is_measured(runtime, row) {
                 for key in CACHE_WRITE_KEYS {
                     attributes.remove(key);
                 }
+            } else if prompt_cache_ttl_is_measured(runtime, row)
+                && (row.cache_write_5m > 0 || row.cache_write_1h > 0)
+            {
+                let ttl = match (row.cache_write_5m > 0, row.cache_write_1h > 0) {
+                    (true, false) => "5m",
+                    (false, true) => "1h",
+                    (true, true) => "mixed",
+                    (false, false) => unreachable!(),
+                };
+                attributes.insert("loom.usage.prompt_cache_ttl".into(), ttl.into());
+            }
+            if row.turn_count > 0 {
+                attributes.insert("loom.usage.turn_count".into(), row.turn_count.to_string());
+            }
+            if let Some(read) = row.first_turn_cache_read {
+                attributes.insert("loom.tokens.first_turn_cache_read".into(), read.to_string());
+            }
+            if let Some(write) = row.first_turn_cache_write {
+                attributes.insert("loom.tokens.first_turn_cache_write".into(), write.to_string());
             }
             attributes.extend(pricing.attributes(row));
             attributes.insert("loom.model".into(), row.model.clone());

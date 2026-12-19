@@ -1,0 +1,37 @@
+==== loom-daemon dispatch: 2026-11-25T19:18:12.044635256+00:00 sweep_id=step-judge-4242-1795634287 item=4242 step=judge ====
+spawn-worker: runtime=claude (from global-environment)
+# LOOM_RUNTIME_RESOLVED runtime=claude
+[2026-11-25T19:18:15Z] [INFO] Pre-flight complete, launching Claude CLI...
+[2026-11-25T19:18:15Z] [INFO] Starting Claude CLI with resilient wrapper
+[2026-11-25T19:18:15Z] [INFO] Configuration: max_retries=5, initial_wait=60s, max_wait=1800s, multiplier=2x
+[2026-11-25T19:18:15Z] [INFO] Attempt 1/5: Starting Claude CLI
+# CLAUDE_CLI_START
+# LOOM_CLI_START runtime=claude
+[2026-11-25T19:18:15Z] [INFO] No TTY available, running claude directly (non-interactive mode)
+Permission deny rule (--disallowed-tools): Write(//~/.ssh/**) is not matched by file permission checks — only Edit(path) rules are. Use Edit(//~/.ssh/**) instead (Edit rules cover all file-editing tools).
+Permission deny rule (--disallowed-tools): Write(//~/.aws/**) is not matched by file permission checks — only Edit(path) rules are. Use Edit(//~/.aws/**) instead (Edit rules cover all file-editing tools).
+Permission deny rule (--disallowed-tools): Write(//~/.gnupg/**) is not matched by file permission checks — only Edit(path) rules are. Use Edit(//~/.gnupg/**) instead (Edit rules cover all file-editing tools).
+Permission deny rule (--disallowed-tools): Write(//~/.config/gh/**) is not matched by file permission checks — only Edit(path) rules are. Use Edit(//~/.config/gh/**) instead (Edit rules cover all file-editing tools).
+The `/loom:judge` slash command isn't installed in this session (there's no `.claude/commands/loom/` in this workspace), so nothing ran as a command — I did the Judge pass by hand following `.loom/roles/judge.md` + `judge-ci-red.md`.
+
+## Verdict: changes-requested on PR #4242 (CI failing)
+
+**PR**: `chore(deps): Bump esbuild, vite and vitest in /quickstarts/desktop` (Dependabot, carries `loom:review-requested`). Real change: `vite ^6.0.6 → ^8.3.8`, `vitest ^4.1.11 → ^4.1.12`, `esbuild` dropped from the lock.
+
+**Steps taken**: gate probe (open PR, no `loom:frozen`/`loom:operator`) → lease re-attach (`step-judge-4242-1795634287`, pre-taken by the daemon step) → `loom:reviewing` → CI pre-check → CAS recheck at the same head → `post-verdict.sh` (exit 0) → `loom:ci-failure` companion → lease released.
+
+**Why it's red** (run 10000000001, attempt 1, finished, head `abc1234`):
+- `Node Packages (MCP server, dashboard)` / **Install quickstart desktop dependencies** — `npm ci` dies with `ERESOLVE`: `@vitejs/plugin-react@4.7.0` peer-requires `vite ^4.2 || ^5 || ^6 || ^7`, which `vite@^8.3.8` can't satisfy.
+- Same job / **Typecheck quickstart desktop** — cascade: with no `node_modules`, `npx tsc --noEmit` pulled the unrelated `tsc@2.0.4` package.
+- `CI Result` — aggregator: `node-packages: failure`.
+
+Not a flake: deterministic install gate, and the diff *is* the manifest it resolves — a rerun can't change it. So no rerun was requested; `loom:changes-requested` + `loom:ci-failure` applied, body marked `<!-- loom:ci-gate-only -->` so the daemon re-queues it when the head goes green.
+
+**Fix I pointed at in the verdict**: `@vitejs/plugin-react` has to come along — `^5.2.0` adds `vite ^8` to its peer range, `^6.x` (latest 6.3.0) is vite-8-only. Either bump it in this PR and regenerate the lock (node 24 in CI satisfies vite 8's `^20.19 || >=22.12` engine), or decline the major (`@dependabot ignore this major version` for vite) and take the vitest patch alone — this is a quickstart template, not shipped Loom code, so declining is cheap.
+
+Two side observations, neither acted on:
+- `gh run view <id> --json jobs` returns **HTTP 401 Bad credentials** on this host while `--log-failed`, `gh pr checks` and other reads work fine — looks like the active token lacks the Actions *jobs* endpoint. I worked around it via `gh pr checks` + `--log-failed`; worth a look if other roles depend on that JSON.
+- `.github/workflows/ci.yml`'s typecheck step uses bare `npx tsc --noEmit`, which silently installs a wrong `tsc` from the registry when install failed. Pre-existing, out of this PR's scope, so I kept it out of the verdict rather than hand Doctor an out-of-scope edit.
+[2026-11-25T19:22:38Z] [INFO] Claude CLI completed successfully
+[2026-11-25T19:22:39Z] [INFO] Claude wrapper exiting with code 0
+[claude-wrapper] reaping 3 residual process(es) in process group 424242 at exit (#6192): 111 222 333

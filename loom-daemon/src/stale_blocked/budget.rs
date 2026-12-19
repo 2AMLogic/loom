@@ -126,7 +126,12 @@ pub fn project(selected: &[(Artifact, RestIssue)]) -> Projection {
         .count() as u64;
     let comment_pages: u64 = selected
         .iter()
-        .map(|(_, r)| u64::from(r.comments).div_ceil(COMMENT_PAGE))
+        .map(|(_, r)| {
+            r.comments
+                .map_or(u64::from(super::batch::COMMENT_MAX_PAGES), |count| {
+                    u64::from(count).div_ceil(COMMENT_PAGE)
+                })
+        })
         .sum();
     Projection {
         graphql: issues.div_ceil(CLOSING_BATCH as u64),

@@ -22,10 +22,11 @@
 # `.claude/commands/loom/` is a Loom-owned namespace: one whole-directory symlink
 # (`~/.claude/commands/loom`) is the minimal surface, keeps `.claude/commands/`
 # itself a real directory that a co-installed tool can write siblings into, and
-# preserves the relative cross-references between skill files (e.g. one skill
-# `@`-including `probe-protocol.md`). `~/.claude/agents/`, by contrast, is SHARED
-# with the operator's own agents, so it cannot be wholesale-symlinked — each
-# `loom-<role>.md` is linked individually and non-Loom agents are left untouched.
+# preserves the relative cross-references between skill files (e.g. a role
+# prompt linking a sibling sub-doc such as `judge-reference.md`).
+# `~/.claude/agents/`, by contrast, is SHARED with the operator's own agents, so
+# it cannot be wholesale-symlinked — each `loom-<role>.md` is linked individually
+# and non-Loom agents are left untouched.
 #
 # ── Why link THROUGH the checkout path, not $LOOM_ROOT ────────────────────────
 # The links target `<checkout>/defaults/...` (default checkout

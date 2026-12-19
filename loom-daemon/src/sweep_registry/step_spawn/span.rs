@@ -55,6 +55,50 @@ use crate::sweep_registry::resume_handle::ResumeHandle;
 use crate::sweep_registry::{LockOwner, SweepKind, SweepRegistry};
 use crate::telemetry::trace::{TraceAttributes, TraceContext};
 
+/// Match a command diagnostic as the entire CLI reply. A review can mention
+/// the very same diagnostic and still do the work by hand.
+pub(super) fn only_command_error(section: &str, role: StepRole, item: u32) -> bool {
+    let mut lines = section.lines().map(str::trim);
+    if !lines.any(|line| line == "# LOOM_CLI_START runtime=claude") {
+        return false;
+    }
+    let mut reply = lines.filter(|line| {
+        if line.is_empty()
+            || line.starts_with("[claude-wrapper] reaping ")
+            || (line.starts_with("Permission deny rule (--disallowed-tools): Write(")
+                && line.ends_with("(Edit rules cover all file-editing tools)."))
+        {
+            return false;
+        }
+        let info = line
+            .strip_prefix('[')
+            .and_then(|s| s.split_once("] [INFO] "));
+        !info.is_some_and(|(_, message)| {
+            matches!(
+                message,
+                "No TTY available, running claude directly (non-interactive mode)"
+                    | "Claude CLI completed successfully"
+                    | "Claude wrapper exiting with code 0"
+            )
+        })
+    });
+    let Some(command) = reply.next().and_then(|line| {
+        line.strip_prefix("Unknown command: ")
+            .or_else(|| line.strip_prefix("Unknown skill: "))
+    }) else {
+        return false;
+    };
+    // Split on the namespace separator rather than matching a label-style
+    // `loom:` prefix literal; this is a command name, not a forge label.
+    let named_role = command
+        .strip_prefix('/')
+        .unwrap_or(command)
+        .split_once(':')
+        .filter(|(namespace, _)| *namespace == "loom")
+        .map(|(_, name)| name);
+    (named_role == Some(role.role_name()) || command == role.prompt(item)) && reply.next().is_none()
+}
+
 /// Why a step failed, on its `loom.sweep` close. A step whose provider
 /// feedback said its api-key seat refused the launch (`provider_refusal`;
 /// #13966, #16599) carries that refusal's class instead of its exit shape —
@@ -179,7 +223,8 @@ pub(crate) fn sweep_close(
 ) -> (String, TraceAttributes) {
     let (result, _) = crate::role_tick_telemetry::classify(outcome);
     let result = crate::role_tick_telemetry::result_label(result);
-    let mut close = lifecycle::attributes(&[("loom.role", role.role_name())]);
+    let mut close =
+        lifecycle::attributes(&[("loom.role", role.role_name()), ("loom.lane", "step")]);
     if let Some(runtime) = runtime.filter(|r| !r.is_empty()) {
         close.insert(
             crate::observability::lifecycle::role_runtime::RUNTIME.into(),
@@ -196,6 +241,14 @@ pub(crate) fn sweep_close(
         (None, None) => ("none", ""),
     };
     close.insert("loom.step.outcome.class".into(), outcome_class.to_owned());
+    let effective_class = if outcome_class == "none"
+        && verdict.is_some_and(|v| matches!(v.reason.as_str(), "approved" | "changes_requested"))
+    {
+        "verdict"
+    } else {
+        outcome_class
+    };
+    close.insert("loom.step.outcome.effective_class".into(), effective_class.to_owned());
     if !outcome_reason.is_empty() {
         close.insert("loom.step.outcome.reason".into(), outcome_reason.to_owned());
     }

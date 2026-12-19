@@ -111,7 +111,11 @@ fn notify_posts_the_documented_contract_and_parses_a_null_comment() {
 fn refusals_transport_and_unreadable_answers_map_to_distinct_errors() {
     let fake = Fake::new(vec![
         Err("dns: no such host".to_owned()),
-        Ok((403, r#"{"error":"label_refused","message":"carries loom:operator"}"#.to_owned())),
+        Ok((
+            403,
+            r#"{"error":"label_refused","detail":"carries loom:operator","status":403,"request_id":"r-1"}"#
+                .to_owned(),
+        )),
         Ok((502, "not json".to_owned())),
         ok("also not the documented shape"),
     ]);
@@ -124,14 +128,104 @@ fn refusals_transport_and_unreadable_answers_map_to_distinct_errors() {
         BrokerError::Refused {
             status: 403,
             code: "label_refused".to_owned(),
-            message: "carries loom:operator".to_owned(),
+            detail: "carries loom:operator".to_owned(),
+            request_id: Some("r-1".to_owned()),
+            applied: None,
         }
     );
-    assert!(e.to_string().contains("403 label_refused"));
+    assert!(
+        e.to_string()
+            .contains("403 label_refused): carries loom:operator"),
+        "{}",
+        e
+    );
     let e = broker.complete_curation("r", 1, 2).unwrap_err();
-    assert!(matches!(e, BrokerError::Refused { status: 502, .. }), "{e:?}");
+    assert!(
+        matches!(e, BrokerError::Refused { status: 502, ref code, ref detail, request_id: None, applied: None } if code == "unknown" && detail.is_empty()),
+        "{e:?}"
+    );
+    assert_eq!(e.to_string(), "fleet broker refused (502 unknown)");
     let e = broker.complete_curation("r", 1, 2).unwrap_err();
     assert!(matches!(e, BrokerError::Unreadable(_)), "{e:?}");
+}
+
+/// The broker's one error shape (2am#9336): `detail` on a 4xx, neither on a
+/// 5xx but a `request_id` that finds the log line, and `applied` on a marker
+/// edit that failed after a write. The sketch's `message` is not read.
+#[test]
+fn a_marker_edit_refusal_reads_detail_request_id_and_the_confirmed_steps() {
+    let edit = |fake: &Fake| {
+        Broker::with_transport("http://x", "k", fake).apply_marker_edit(
+            "acme/widgets",
+            7,
+            Some("b"),
+            &[],
+            &[],
+        )
+    };
+    let request_id = |status: u16, answer: &str| -> BrokerError {
+        let fake = Fake::new(vec![Ok((status, answer.to_owned()))]);
+        edit(&fake).unwrap_err()
+    };
+
+    let e = request_id(
+        403,
+        r#"{"error":"pr_target_rejected","detail":"acme/widgets#7 is a pull request; v1 writes to issues only","status":403,"request_id":"r-2"}"#,
+    );
+    assert_eq!(
+        e.to_string(),
+        "fleet broker refused (403 pr_target_rejected): acme/widgets#7 is a pull request; v1 \
+         writes to issues only"
+    );
+
+    let e = request_id(
+        502,
+        r#"{"error":"partially_applied","status":502,"request_id":"r-3","applied":{"body":true,"labels_added":["loom:blocked"],"labels_removed":[]}}"#,
+    );
+    assert_eq!(
+        e,
+        BrokerError::Refused {
+            status: 502,
+            code: "partially_applied".to_owned(),
+            detail: String::new(),
+            request_id: Some("r-3".to_owned()),
+            applied: Some(Box::new(AppliedSteps {
+                body: true,
+                labels_added: vec!["loom:blocked".to_owned()],
+                labels_removed: vec![],
+            })),
+        }
+    );
+    assert_eq!(
+        e.to_string(),
+        "fleet broker refused (502 partially_applied); the broker kept its reason for its log, \
+         under request_id r-3; confirmed on the issue before the failure: body written, labels \
+         added [loom:blocked], labels removed []; re-run the command to finish the edit"
+    );
+
+    let e = request_id(502, r#"{"error":"github_error","status":502,"request_id":"r-4"}"#);
+    assert_eq!(
+        e.to_string(),
+        "fleet broker refused (502 github_error); the broker kept its reason for its log, under \
+         request_id r-4"
+    );
+
+    // A failure with no confirmed step says nothing about the issue.
+    let e = request_id(
+        502,
+        r#"{"error":"partially_applied","status":502,"request_id":"r-5","applied":{"body":false,"labels_added":[],"labels_removed":[]}}"#,
+    );
+    assert_eq!(e.applied(), Some(&AppliedSteps::default()));
+    assert!(!e.to_string().contains("confirmed on the issue"), "{}", e);
+
+    // An `applied` that is not the documented shape confirms nothing.
+    let e = request_id(502, r#"{"error":"partially_applied","applied":"yes"}"#);
+    assert_eq!(e.applied(), None);
+    assert!(!e.to_string().contains("confirmed on the issue"), "{}", e);
+
+    // The sketch's `message` was never the broker's field name.
+    let e = request_id(403, r#"{"error":"label_refused","message":"codex-pilot"}"#);
+    assert_eq!(e.to_string(), "fleet broker refused (403 label_refused)");
 }
 
 #[test]
@@ -247,7 +341,8 @@ fn apply_marker_edit_fails_closed_on_every_unusable_answer() {
         Err("connection refused".to_owned()),
         Ok((
             403,
-            r#"{"error":"label_refused","message":"codex-pilot is not a loom: label"}"#.to_owned(),
+            r#"{"error":"label_refused","detail":"codex-pilot is not a loom: label","status":403,"request_id":"r-6"}"#
+                .to_owned(),
         )),
         Ok((502, "bad gateway".to_owned())),
         ok(r#"{"body_changed":true}"#),
@@ -261,7 +356,9 @@ fn apply_marker_edit_fails_closed_on_every_unusable_answer() {
         BrokerError::Refused {
             status: 403,
             code: "label_refused".to_owned(),
-            message: "codex-pilot is not a loom: label".to_owned(),
+            detail: "codex-pilot is not a loom: label".to_owned(),
+            request_id: Some("r-6".to_owned()),
+            applied: None,
         }
     );
     assert!(matches!(edit().unwrap_err(), BrokerError::Refused { status: 502, .. }));

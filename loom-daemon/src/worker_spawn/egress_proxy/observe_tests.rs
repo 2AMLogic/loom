@@ -727,39 +727,6 @@ fn egress_journals(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     found
 }
 
-/// Clears, for one test, every input outside the workspace's own config
-/// that decides whether it exports traces (#11904): the observability env
-/// overrides a fleet host's daemon or shell may carry, and the machine-level
-/// defaults tier (an explicit `LOOM_CONFIG_DEFAULTS_FILE` would otherwise
-/// still be read under test). Restored on drop.
-struct TraceEnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
-
-impl TraceEnvGuard {
-    fn hermetic() -> Self {
-        use crate::observability as obs;
-        let cleared = [obs::ENABLED_ENV, obs::ENDPOINT_ENV, obs::EXPORTER_ENV];
-        let defaults = crate::config_resolver::PRIVATE_DEFAULTS_ENV;
-        let mut previous: Vec<_> = cleared.iter().map(|k| (*k, std::env::var_os(k))).collect();
-        previous.push((defaults, std::env::var_os(defaults)));
-        for key in cleared {
-            std::env::remove_var(key);
-        }
-        std::env::set_var(defaults, "");
-        Self(previous)
-    }
-}
-
-impl Drop for TraceEnvGuard {
-    fn drop(&mut self) {
-        for (key, value) in &self.0 {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
-    }
-}
-
 /// A workspace that does not export traces gets no journal: the daemon would
 /// never drain one, so writing it would only leak files. The OTLP exporter is
 /// compiled unconditionally (#10700), so an exporting workspace always gets
@@ -775,7 +742,17 @@ fn a_journal_is_named_only_when_the_workspace_exports_traces() {
     #[serial_test::serial]
     fn inner() {
         let _g = super::super::tests::env_lock();
-        let _env = TraceEnvGuard::hermetic();
+        // Clears, for one test, every input outside the workspace's own config
+        // that decides whether it exports traces (#11904): the observability env
+        // overrides a fleet host's daemon or shell may carry, and the machine-level
+        // defaults tier (an explicit `LOOM_CONFIG_DEFAULTS_FILE` would otherwise
+        // still be read under test). Restored on drop.
+        let _env = crate::env_test_support::EnvGuard::clear(&[
+            crate::observability::ENABLED_ENV,
+            crate::observability::ENDPOINT_ENV,
+            crate::observability::EXPORTER_ENV,
+        ])
+        .and_set(crate::config_resolver::PRIVATE_DEFAULTS_ENV, Some(std::ffi::OsStr::new("")));
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".loom")).unwrap();
         assert_eq!(context().with_journal(tmp.path()).journal_dir, None);

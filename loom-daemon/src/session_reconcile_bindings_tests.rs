@@ -181,6 +181,7 @@ fn absent_account_wait_transitions_to_the_recorded_seat_and_retains_a_raced_dead
         volume: "volume-alice".into(),
         profile: "/fixture/alice".into(),
         gh_config: None,
+        gh_gateway: None,
         session_image: None,
         extra_mounts: Vec::new(),
         mirror_binds: Vec::new(),
@@ -1083,4 +1084,424 @@ fn a_fallback_only_email_cannot_join_an_acting_seats_batch() {
         1,
     );
     assert_eq!(outcomes(&retry), [Outcome::Present, Outcome::Present]);
+}
+
+#[test]
+fn absent_account_across_multiple_bindings_logs_one_warn_on_cold_start_and_recovers() {
+    const THIRD: &str = "https://github.com/acme/sprockets";
+    const FOURTH: &str = "https://github.com/acme/cogs";
+
+    let declared = parse(&config(&json!({
+        "alice": [{"repository": URL}, {"repository": OTHER}, {"repository": THIRD}],
+        "bob": [{"repository": URL}, {"repository": OTHER}],
+    })));
+    let phase = Rc::new(Cell::new(0u8));
+    let current = Rc::clone(&phase);
+    let fake = Fake::new(move |binding| match (current.get(), binding.account.as_str()) {
+        (0, _) => Err(AccountAbsent::ActingRoots.into()),
+        (1, "alice") => Err(AccountAbsent::SelectedRoot.into()),
+        (1, _) => Err(AccountAbsent::ActingRoots.into()),
+        (2, "alice") => Ok(Converged::Registered),
+        (2, _) => Err(AccountAbsent::ActingRoots.into()),
+        (3, "alice") => Err(AccountAbsent::SelectedRoot.into()),
+        _ => Err(AccountAbsent::ActingRoots.into()),
+    });
+    let index = index_of(&[]);
+    let mut state = ReconcileState::default();
+
+    let mut pass = Pass::default();
+    let cold_logs = crate::test_log_capture::capture_logs(|| {
+        pass = fake.run(&declared, &index, &mut state, 1_000);
+    });
+    assert_eq!(pass.reports.len(), 5);
+    assert!(pass
+        .reports
+        .iter()
+        .all(|r| matches!(r.outcome, Outcome::Failed { .. })));
+    assert_eq!(state.bindings.memory.len(), 5);
+    assert!(state.bindings.memory.values().all(|m| {
+        m.failures == 1
+            && m.retry_at == 1_000 + BACKOFF_BASE_SECS
+            && m.waiting == Some(WaitReason::AccountAbsent)
+    }));
+
+    let cold_warns: Vec<&str> = cold_logs
+        .iter()
+        .filter(|(level, _)| *level == log::Level::Warn)
+        .map(|(_, msg)| msg.as_str())
+        .collect();
+    let cold_debugs: Vec<&str> = cold_logs
+        .iter()
+        .filter(|(level, _)| *level == log::Level::Debug)
+        .map(|(_, msg)| msg.as_str())
+        .collect();
+    assert_eq!(cold_warns.len(), 2, "one WARN per absent account: {cold_warns:?}");
+    assert!(
+        cold_warns[0].contains(&format!("{KEY}.alice (3 bindings, first {URL})"))
+            && cold_warns[0].contains("retrying in 120s"),
+        "{}",
+        cold_warns[0]
+    );
+    assert!(
+        cold_warns[1].contains(&format!("{KEY}.bob (2 bindings, first {URL})"))
+            && cold_warns[1].contains("retrying in 120s"),
+        "{}",
+        cold_warns[1]
+    );
+    assert_eq!(cold_debugs.len(), 3, "remaining N-1 bindings at DEBUG: {cold_debugs:?}");
+    assert!(cold_debugs
+        .iter()
+        .any(|m| m.contains(&format!("{KEY}.alice ({OTHER})"))));
+    assert!(cold_debugs
+        .iter()
+        .any(|m| m.contains(&format!("{KEY}.alice ({THIRD})"))));
+    assert!(cold_debugs
+        .iter()
+        .any(|m| m.contains(&format!("{KEY}.bob ({OTHER})"))));
+
+    phase.set(1);
+    let expanded = parse(&config(&json!({
+        "alice": [
+            {"repository": URL},
+            {"repository": OTHER},
+            {"repository": THIRD},
+            {"repository": FOURTH},
+        ],
+        "bob": [{"repository": URL}, {"repository": OTHER}],
+    })));
+    let retry_logs = crate::test_log_capture::capture_logs(|| {
+        pass = fake.run(&expanded, &index, &mut state, 1_000 + BACKOFF_BASE_SECS);
+    });
+    assert!(pass
+        .reports
+        .iter()
+        .all(|r| matches!(r.outcome, Outcome::Failed { .. })));
+    assert!(
+        !retry_logs
+            .iter()
+            .any(|(level, _)| *level == log::Level::Warn),
+        "same episode must not re-WARN on retry or newly added binding: {retry_logs:?}"
+    );
+    let retry_debugs = retry_logs
+        .iter()
+        .filter(|(level, _)| *level == log::Level::Debug)
+        .count();
+    assert_eq!(retry_debugs, 6);
+
+    phase.set(2);
+    let recovered = fake.run_ready(
+        &declared,
+        &index,
+        &mut state,
+        1_000 + BACKOFF_BASE_SECS + 1,
+        &mut |account, _| {
+            if account == "alice" {
+                Ready
+            } else {
+                Missing
+            }
+        },
+    );
+    assert_eq!(
+        outcomes(&recovered)[..3],
+        [
+            Outcome::Registered,
+            Outcome::Registered,
+            Outcome::Registered
+        ]
+    );
+
+    phase.set(3);
+    let new_episode_logs = crate::test_log_capture::capture_logs(|| {
+        pass = fake.run(&declared, &index, &mut state, 1_000 + BACKOFF_BASE_SECS + 2);
+    });
+    let new_warns: Vec<&str> = new_episode_logs
+        .iter()
+        .filter(|(level, _)| *level == log::Level::Warn)
+        .map(|(_, msg)| msg.as_str())
+        .collect();
+    let new_debugs: Vec<&str> = new_episode_logs
+        .iter()
+        .filter(|(level, _)| *level == log::Level::Debug)
+        .map(|(_, msg)| msg.as_str())
+        .collect();
+    assert_eq!(new_warns.len(), 1, "new absence episode warns once: {new_warns:?}");
+    assert!(new_warns[0].contains(&format!("{KEY}.alice (3 bindings, first {URL})")));
+    assert_eq!(new_debugs.len(), 2, "remaining bindings debugged: {new_debugs:?}");
+}
+
+#[test]
+fn distinct_per_repo_failures_for_present_account_still_warn_per_binding() {
+    const THIRD: &str = "https://github.com/acme/sprockets";
+
+    let declared = parse(&config(&json!({
+        "alice": [{"repository": URL}, {"repository": OTHER}, {"repository": THIRD}],
+    })));
+    let phase = Rc::new(Cell::new(0u8));
+    let current = Rc::clone(&phase);
+    let fake = Fake::new(move |binding| match (current.get(), binding.repository.as_str()) {
+        (_, URL) => Err(anyhow::anyhow!("firewalled repository")),
+        (0, OTHER) => Err(anyhow::anyhow!("conflicting base")),
+        (_, OTHER) => Err(anyhow::anyhow!("slug collision")),
+        (_, _) => Err(anyhow::anyhow!("firewalled repository")),
+    });
+    let index = index_of(&[]);
+    let mut state = ReconcileState::default();
+
+    let mut pass = Pass::default();
+    let first_logs = crate::test_log_capture::capture_logs(|| {
+        pass = fake.run(&declared, &index, &mut state, 1_000);
+    });
+    assert!(pass
+        .reports
+        .iter()
+        .all(|r| matches!(r.outcome, Outcome::Failed { .. })));
+    let first_warns: Vec<&str> = first_logs
+        .iter()
+        .filter(|(level, _)| *level == log::Level::Warn)
+        .map(|(_, msg)| msg.as_str())
+        .collect();
+    assert_eq!(first_warns.len(), 3, "each binding WARNs on first failure: {first_warns:?}");
+    assert!(first_warns[0].contains(&format!("{KEY}.alice ({URL}): firewalled repository")));
+    assert!(first_warns[1].contains(&format!("{KEY}.alice ({OTHER}): conflicting base")));
+    assert!(first_warns[2].contains(&format!("{KEY}.alice ({THIRD}): firewalled repository")));
+
+    let repeat_logs = crate::test_log_capture::capture_logs(|| {
+        fake.run(&declared, &index, &mut state, 1_000 + BACKOFF_BASE_SECS);
+    });
+    assert!(
+        !repeat_logs
+            .iter()
+            .any(|(level, _)| *level == log::Level::Warn),
+        "unchanged per-repo failures stay at DEBUG: {repeat_logs:?}"
+    );
+    assert_eq!(
+        repeat_logs
+            .iter()
+            .filter(|(level, _)| *level == log::Level::Debug)
+            .count(),
+        3
+    );
+
+    phase.set(1);
+    let changed_logs = crate::test_log_capture::capture_logs(|| {
+        fake.run(&declared, &index, &mut state, 1_000 + BACKOFF_BASE_SECS + 240);
+    });
+    let changed_warns: Vec<&str> = changed_logs
+        .iter()
+        .filter(|(level, _)| *level == log::Level::Warn)
+        .map(|(_, msg)| msg.as_str())
+        .collect();
+    assert_eq!(changed_warns.len(), 1, "only the changed repo error WARNs: {changed_warns:?}");
+    assert!(changed_warns[0].contains(&format!("{KEY}.alice ({OTHER}): slug collision")));
+    assert_eq!(
+        changed_logs
+            .iter()
+            .filter(|(level, _)| *level == log::Level::Debug)
+            .count(),
+        2
+    );
+}
+
+/// #17464: a refusal the seat hands to every pending binding (a retained
+/// stale lease) is one fact about the seat. A pass WARNs it once, naming the
+/// seat — a name and its email alias are one seat, a second seat gets its own
+/// WARN — while a repository-specific failure in the same batch keeps its own
+/// WARN and an already-registered binding still reports `Present`. Every
+/// affected binding keeps its own failure, backoff and silent unchanged retry.
+#[test]
+fn a_retained_stale_lease_refusal_is_warned_once_per_seat_and_pass() {
+    const THIRD: &str = "https://github.com/acme/sprockets";
+    const FOURTH: &str = "https://github.com/acme/cogs";
+
+    let declared = parse(&config(&json!({
+        "alice": [{"repository": URL}, {"repository": OTHER}],
+        "alice@example.com": [{"repository": THIRD}, {"repository": FOURTH}],
+        "bob": [{"repository": URL}, {"repository": OTHER}],
+    })));
+    let mut alice = descriptor("alice", Path::new("/profiles/alice"), true);
+    alice.email = Some("alice@example.com".into());
+    let index = index_of(&[alice]);
+    // What `Lease::recover` answers while a worker outlives the job that
+    // leased the seat. The next check names the newer exec, so the refusal
+    // text changes from check to check.
+    let retained = |exec: &str| {
+        format!(
+            "stale lease still has a surviving or unverified container worker \
+             (container exec {exec} is running); retain lease and workspace"
+        )
+    };
+    let phase = Rc::new(Cell::new(0u8));
+    let current = Rc::clone(&phase);
+    let fake =
+        Fake::new(move |binding| match (binding.account.as_str(), binding.repository.as_str()) {
+            ("alice", OTHER) => Ok(Converged::Present),
+            (_, FOURTH) => Err(anyhow::anyhow!("slug collision")),
+            (_, _) if current.get() == 0 || binding.account == "bob" => {
+                Err(SeatRefused(retained("7f")).into())
+            }
+            (_, _) => Err(SeatRefused(retained("9a")).into()),
+        });
+    let mut state = ReconcileState::default();
+    let failure = |outcome: &Outcome| match outcome {
+        Outcome::Failed { error } => error.clone(),
+        other => panic!("expected a failure, got {other:?}"),
+    };
+    let warned = |logs: &[(log::Level, String)]| -> Vec<String> {
+        logs.iter()
+            .filter(|(level, _)| *level == log::Level::Warn)
+            .map(|(_, message)| message.clone())
+            .collect()
+    };
+    let debugged = |logs: &[(log::Level, String)]| -> Vec<String> {
+        logs.iter()
+            .filter(|(level, _)| *level == log::Level::Debug)
+            .map(|(_, message)| message.clone())
+            .collect()
+    };
+
+    // First occurrence: one WARN per seat, naming the seat and the refusal.
+    let mut pass = Pass::default();
+    let first_logs = crate::test_log_capture::capture_logs(|| {
+        pass = fake.run(&declared, &index, &mut state, 1_000);
+    });
+    assert_eq!(
+        *fake.batches.borrow(),
+        [("alice".to_owned(), 4), ("bob".to_owned(), 2)],
+        "one batch per seat: the alias joins alice's"
+    );
+    let first = outcomes(&pass);
+    assert_eq!(first[1], Outcome::Present, "an already-converged binding");
+    assert_eq!(failure(&first[0]), format!("{KEY}.alice ({URL}): {}", retained("7f")));
+    assert_eq!(
+        failure(&first[2]),
+        format!("{KEY}.alice@example.com ({THIRD}): {}", retained("7f"))
+    );
+    assert_eq!(
+        failure(&first[3]),
+        format!("{KEY}.alice@example.com ({FOURTH}): slug collision")
+    );
+    assert_eq!(failure(&first[4]), format!("{KEY}.bob ({URL}): {}", retained("7f")));
+    assert_eq!(failure(&first[5]), format!("{KEY}.bob ({OTHER}): {}", retained("7f")));
+    let warns = warned(&first_logs);
+    assert_eq!(warns.len(), 3, "one per seat, plus the repository failure: {warns:?}");
+    assert!(
+        warns[0].contains(&format!("{KEY}.alice (2 bindings, first {URL}): {}", retained("7f")))
+            && warns[0].contains("retrying in 120s"),
+        "{}",
+        warns[0]
+    );
+    assert!(
+        warns[1].contains(&format!("{KEY}.alice@example.com ({FOURTH}): slug collision")),
+        "the repository-specific failure keeps its own WARN: {}",
+        warns[1]
+    );
+    assert!(
+        warns[2].contains(&format!("{KEY}.bob (2 bindings, first {URL}): {}", retained("7f"))),
+        "a second seat with the same refusal gets its own WARN: {}",
+        warns[2]
+    );
+    let debugs = debugged(&first_logs);
+    assert_eq!(debugs.len(), 2, "the rest of each seat's batch shares its WARN: {debugs:?}");
+    assert!(debugs
+        .iter()
+        .any(|m| m.contains(&format!("{KEY}.alice@example.com ({THIRD}): "))));
+    assert!(debugs
+        .iter()
+        .any(|m| m.contains(&format!("{KEY}.bob ({OTHER}): "))));
+    for binding in declared
+        .bindings
+        .iter()
+        .filter(|b| b.repository != OTHER || b.account != "alice")
+    {
+        let memory = &state.bindings.memory[&(binding.account.clone(), binding.key.clone())];
+        assert_eq!(
+            memory.failures, 1,
+            "{}: each affected binding backs off on its own",
+            binding.repository
+        );
+        assert_eq!(memory.retry_at, 1_000 + BACKOFF_BASE_SECS);
+        assert_eq!(memory.waiting, None, "a seat refusal is not polled early");
+    }
+    let present = &state.bindings.memory
+        [&(declared.bindings[1].account.clone(), declared.bindings[1].key.clone())];
+    assert!(
+        present.failures == 0 && present.retry_at == 0 && present.last_error.is_none(),
+        "the present binding keeps no failure: {present:?}"
+    );
+
+    // Before the retry is due nothing is offered to the seat again.
+    let waiting_logs = crate::test_log_capture::capture_logs(|| {
+        pass = fake.run(&declared, &index, &mut state, 1_000 + BACKOFF_BASE_SECS - 1);
+    });
+    assert_eq!(
+        outcomes(&pass),
+        [
+            Outcome::BackingOff { retry_at: 1_120 },
+            Outcome::Present,
+            Outcome::BackingOff { retry_at: 1_120 },
+            Outcome::BackingOff { retry_at: 1_120 },
+            Outcome::BackingOff { retry_at: 1_120 },
+            Outcome::BackingOff { retry_at: 1_120 },
+        ]
+    );
+    assert_eq!(
+        fake.batches.borrow()[2..],
+        [("alice".to_owned(), 1)],
+        "only the present binding is re-offered"
+    );
+    assert!(warned(&waiting_logs).is_empty(), "{waiting_logs:?}");
+    assert!(!waiting_logs
+        .iter()
+        .any(|(_, message)| message.contains("stale lease")));
+
+    // An unchanged refusal retries when due and stays silent.
+    let retry_logs = crate::test_log_capture::capture_logs(|| {
+        pass = fake.run(&declared, &index, &mut state, 1_000 + BACKOFF_BASE_SECS);
+    });
+    assert_eq!(outcomes(&pass), first, "the retry reports each binding's own failure");
+    assert_eq!(fake.batches.borrow()[3..], [("alice".to_owned(), 4), ("bob".to_owned(), 2)]);
+    assert!(warned(&retry_logs).is_empty(), "unchanged retry: {retry_logs:?}");
+    let debugs = debugged(&retry_logs);
+    assert_eq!(debugs.len(), 5, "each affected binding still reports at DEBUG: {debugs:?}");
+    assert!(debugs
+        .iter()
+        .all(|m| m.contains("stale lease") || m.contains("slug collision")));
+    assert!(state
+        .bindings
+        .memory
+        .values()
+        .all(|m| m.failures == 0 || m.retry_at == 1_120 + 2 * BACKOFF_BASE_SECS));
+    assert_eq!(
+        state
+            .bindings
+            .memory
+            .values()
+            .map(|m| m.failures)
+            .sum::<u32>(),
+        10,
+        "five affected bindings, two failures each"
+    );
+
+    // The next check names a newer exec on alice's seat alone: that seat
+    // re-WARNs once, bob's unchanged refusal stays at DEBUG.
+    phase.set(1);
+    let changed_logs = crate::test_log_capture::capture_logs(|| {
+        pass = fake.run(&declared, &index, &mut state, 1_120 + 2 * BACKOFF_BASE_SECS);
+    });
+    assert_eq!(failure(&outcomes(&pass)[0]), format!("{KEY}.alice ({URL}): {}", retained("9a")));
+    assert_eq!(failure(&outcomes(&pass)[5]), format!("{KEY}.bob ({OTHER}): {}", retained("7f")));
+    let warns = warned(&changed_logs);
+    assert_eq!(warns.len(), 1, "only the seat whose refusal changed: {warns:?}");
+    assert!(
+        warns[0].contains(&format!("{KEY}.alice (2 bindings, first {URL}): {}", retained("9a")))
+            && warns[0].contains("retrying in 480s"),
+        "{}",
+        warns[0]
+    );
+    let debugs = debugged(&changed_logs);
+    assert_eq!(debugs.len(), 4, "{debugs:?}");
+    assert!(debugs
+        .iter()
+        .any(|m| m.contains(&format!("{KEY}.bob ({URL}): "))));
 }

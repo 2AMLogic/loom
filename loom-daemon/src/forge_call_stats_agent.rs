@@ -116,6 +116,15 @@ pub fn container_mount(sink: &std::path::Path) -> Option<(PathBuf, PathBuf)> {
     is_owner_only_dir(&contained).then(|| (contained, sink.to_path_buf()))
 }
 
+/// The read-only view of [`container_mount`]. Until the launcher creates a
+/// missing subdirectory, its planned bind covers an empty directory.
+pub(crate) fn planned_container_mount(sink: &std::path::Path) -> Option<(PathBuf, PathBuf)> {
+    let contained = sink.join(CONTAINED_SUBDIR);
+    let missing = std::fs::symlink_metadata(&contained)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    (missing || is_owner_only_dir(&contained)).then(|| (contained, sink.to_path_buf()))
+}
+
 /// `-v <dir>/contained:<dir>` (read-write) for a `docker run` whose
 /// environment (`env`, injectable) names the daemon's own sink in
 /// [`SINK_DIR_ENV`] — what `gh-shim container-mount` prints for
