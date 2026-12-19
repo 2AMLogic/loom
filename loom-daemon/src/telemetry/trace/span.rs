@@ -425,6 +425,8 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                 // #16859: which key and outcome on a `ratification_lane.key`
                 // span; its repo, PR and head ride the generic keys above.
                 // #15329: the same keys on `ratification_lane.post_failed`.
+                // #17499: and the rubric check's class and two blob SHAs on
+                // the key span of a dispatched key.
                 || crate::role_runner::ratification_lane::KEY_SPAN_KEYS.contains(&key.as_str())
                 || super::journal::forge_output::KEYS.contains(&key.as_str())
                 || super::provenance::KEYS.contains(&key.as_str()))
