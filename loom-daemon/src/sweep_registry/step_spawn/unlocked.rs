@@ -146,9 +146,12 @@ impl SweepRegistry {
             }
             reg.config.clone()
         };
-        if role == StepRole::Builder && !config.skip_label_flip {
+        if role == StepRole::Builder {
             if let Err(e) = blocking(|| config.check_builder_worktree()) {
-                return Err(refuse(StepRefusal::new("install_incompatible", e.to_string())));
+                return Err(refuse(StepRefusal::new(
+                    crate::step_dispatch::tick::REFUSAL_INSTALL_INCOMPATIBLE,
+                    e.to_string(),
+                )));
             }
         }
         let inputs = request.inputs.clone();
