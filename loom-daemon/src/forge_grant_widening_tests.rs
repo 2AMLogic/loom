@@ -204,8 +204,14 @@ fn non_grant_permissions_maps_are_not_grants() {
 
 // ---- diff lines
 
-fn patch_widenings(patch: &str) -> Vec<LineWidening<'_>> {
-    line_widenings(&EditLines::read(patch.as_bytes()))
+fn patch_widenings(patch: &str) -> Vec<String> {
+    let files =
+        entries(serde_json::json!([{"filename":"tool.sh", "status":"modified", "patch":patch}]));
+    match decide_files(&files, no_read, no_read, no_recovery) {
+        Verdict::NoWidening => Vec::new(),
+        Verdict::Widening(reasons) => reasons,
+        Verdict::Unreadable(why) => panic!("unexpected unreadable patch: {why}"),
+    }
 }
 
 #[test]
@@ -654,11 +660,8 @@ fn a_unified_diff_splits_into_hunks_by_head_path() {
     );
     assert_eq!(files["scripts/a b.sh"][0].hunks, hunks.as_bytes());
     assert_eq!(
-        patch_widenings(hunks)
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>(),
-        vec!["added grant: gh auth refresh --scopes admin:org"]
+        patch_widenings(hunks),
+        ["tool.sh: added grant: gh auth refresh --scopes admin:org"]
     );
     assert!(files["scripts/mode b.sh"][0].hunks.is_empty());
     assert!(!files["scripts/mode b.sh"][0].binary);
@@ -1166,57 +1169,104 @@ fn a_non_utf8_addition_can_keep_a_restriction_in_the_same_file() {
 }
 
 #[cfg(unix)]
+fn move_files(display: &str, inline_source: bool, inline_dest: bool) -> serde_json::Value {
+    serde_json::json!([
+        {"filename":"source.sh", "status":"removed", "additions":0, "deletions":1,
+         "patch":inline_source.then(|| format!("@@ -1 +0,0 @@\n-{display}\n"))},
+        {"filename":"dest.sh", "status":"added", "additions":1, "deletions":0,
+         "patch":inline_dest.then(|| format!("@@ -0,0 +1 @@\n+{display}\n"))},
+    ])
+}
+
+#[cfg(unix)]
+fn move_verdict(files: &serde_json::Value, source: &[u8], dest: Option<&[u8]>) -> Verdict {
+    let diff = dest.map(|dest| {
+        [
+            b"diff --git a/source.sh b/source.sh\ndeleted file mode 100644\n@@ -1 +0,0 @@\n-",
+            source,
+            b"\ndiff --git a/dest.sh b/dest.sh\nnew file mode 100644\n@@ -0,0 +1 @@\n+",
+            dest,
+            b"\n",
+        ]
+        .concat()
+    });
+    let dir = tempdir().unwrap();
+    verb_with_bytes(dir.path(), &files.to_string(), diff.as_deref(), None)
+}
+
+#[cfg(unix)]
 #[test]
 fn a_colored_line_move_is_independent_of_inline_patch_availability() {
     const DISPLAY: &str = "echo '^[[31m contents: write'";
-    const RAW: &str = "echo '\x1b[31m contents: write'";
-    let files = |inline_source: bool, inline_dest: bool| {
-        serde_json::json!([
-            {"filename":"source.sh", "status":"removed", "additions":0, "deletions":1,
-             "patch":inline_source.then(|| format!("@@ -1 +0,0 @@\n-{DISPLAY}\n"))},
-            {"filename":"dest.sh", "status":"added", "additions":1, "deletions":0,
-             "patch":inline_dest.then(|| format!("@@ -0,0 +1 @@\n+{DISPLAY}\n"))},
-        ])
-        .to_string()
-    };
-    let diff = |dest: &str| {
-        format!(
-            "diff --git a/source.sh b/source.sh\ndeleted file mode 100644\n@@ -1 +0,0 @@\n-{RAW}\n\
-             diff --git a/dest.sh b/dest.sh\nnew file mode 100644\n@@ -0,0 +1 @@\n+{dest}\n"
-        )
-    };
+    const RAW: &[u8] = b"echo '\x1b[31m contents: write'";
     for inline_source in [true, false] {
         for inline_dest in [true, false] {
-            let dir = tempdir().unwrap();
-            assert_eq!(
-                verb(dir.path(), &files(inline_source, inline_dest), Some(&diff(RAW)), None),
-                Verdict::NoWidening,
-                "inline source: {inline_source}, inline destination: {inline_dest}",
-            );
+            let files = move_files(DISPLAY, inline_source, inline_dest);
+            assert_eq!(move_verdict(&files, RAW, Some(RAW)), Verdict::NoWidening);
         }
     }
     // Literal caret notation and an actual escape can render identically in inline patches.
-    let dir = tempdir().unwrap();
     assert_eq!(
-        verb(dir.path(), &files(true, false), Some(&diff(DISPLAY)), None),
+        move_verdict(&move_files(DISPLAY, true, false), RAW, Some(DISPLAY.as_bytes())),
         Verdict::Widening(vec![format!("dest.sh: added grant: {DISPLAY}")])
     );
-
-    let dir = tempdir().unwrap();
-    assert!(
-        matches!(verb(dir.path(), &files(true, true), None, None), Verdict::Unreadable(why)
-                 if why.contains("dest.sh") && why.contains("HTTP 502"))
-    );
-    let dir = tempdir().unwrap();
-    let mut independent: serde_json::Value = serde_json::from_str(&files(true, true)).unwrap();
-    independent.as_array_mut().unwrap().push(serde_json::json!({
+    let mut files = move_files(DISPLAY, true, true);
+    assert!(matches!(
+        move_verdict(&files, RAW, None), Verdict::Unreadable(why)
+        if why.contains("dest.sh") && why.contains("HTTP 502")
+    ));
+    files.as_array_mut().unwrap().push(serde_json::json!({
         "filename":"independent.sh", "status":"added", "additions":1, "deletions":0,
         "patch":"@@ -0,0 +1 @@\n+echo 'issues: write'\n",
     }));
     assert_eq!(
-        verb(dir.path(), &independent.to_string(), None, None),
+        move_verdict(&files, RAW, None),
         Verdict::Widening(vec!["independent.sh: added grant: echo 'issues: write'".into()]),
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_latin1_line_move_is_independent_of_inline_patch_availability() {
+    const DISPLAY: &str = "echo 'caf\u{fffd} contents: write'";
+    const RAW: &[u8] = b"echo 'caf\xe9 contents: write'";
+    for inline_source in [false, true] {
+        for inline_dest in [false, true] {
+            let files = move_files(DISPLAY, inline_source, inline_dest);
+            assert_eq!(
+                move_verdict(&files, RAW, Some(RAW)),
+                Verdict::NoWidening,
+                "inline source: {inline_source}, inline destination: {inline_dest}"
+            );
+            // A literal UTF-8 replacement character is distinct from the original byte.
+            assert_eq!(
+                move_verdict(&files, RAW, Some(DISPLAY.as_bytes())),
+                Verdict::Widening(vec![format!("dest.sh: added grant: {DISPLAY}")])
+            );
+            // Neither different non-UTF-8 bytes nor a missing comparison prove identity.
+            assert!(matches!(
+                move_verdict(&files, RAW, Some(b"echo 'caf\xe8 contents: write'")),
+                Verdict::Unreadable(_)
+            ));
+            assert!(matches!(
+                move_verdict(&files, RAW, None),
+                Verdict::Unreadable(why) if why.contains("HTTP 502")
+            ));
+        }
+    }
+    // The source bytes alone cannot resolve the destination's inline rendering.
+    let files = move_files(DISPLAY, false, true);
+    let diff = [
+        b"diff --git a/source.sh b/source.sh\ndeleted file mode 100644\n@@ -1 +0,0 @@\n-",
+        RAW,
+        b"\n",
+    ]
+    .concat();
+    let dir = tempdir().unwrap();
+    assert!(matches!(
+        verb_with_bytes(dir.path(), &files.to_string(), Some(&diff), None),
+        Verdict::Unreadable(why) if why.contains("dest.sh") && why.contains("no section")
+    ));
 }
 
 #[cfg(unix)]

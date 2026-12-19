@@ -1185,40 +1185,76 @@ fn short(line: &str) -> String {
     s
 }
 
+/// Only an unambiguous line can prove the other side of a move. Keep the bytes
+/// even when we cannot interpret the edit as a grant or restriction.
+#[derive(Clone, Copy)]
+enum EditLine<'a> {
+    Text(&'a str),
+    Rendered(&'a str),
+    NonUtf8(&'a [u8]),
+}
+
+impl<'a> EditLine<'a> {
+    fn read(raw: &'a [u8], inline: bool) -> Option<Self> {
+        let text = String::from_utf8_lossy(raw);
+        let trimmed = text.trim();
+        if trimmed.is_empty() || is_comment(trimmed) {
+            return None;
+        }
+        Some(match text {
+            Cow::Borrowed(text) => {
+                let line = text.trim();
+                if inline
+                    && (line.contains(CARET_ESCAPE) || line.contains(char::REPLACEMENT_CHARACTER))
+                {
+                    Self::Rendered(line)
+                } else {
+                    Self::Text(line)
+                }
+            }
+            Cow::Owned(_) => Self::NonUtf8(raw),
+        })
+    }
+
+    fn readable(self) -> Option<&'a str> {
+        match self {
+            Self::Text(line) => Some(line),
+            // Rendering ESC as caret notation preserves the grant patterns.
+            Self::Rendered(line) if !line.contains(char::REPLACEMENT_CHARACTER) => Some(line),
+            _ => None,
+        }
+    }
+
+    fn bytes(self) -> &'a [u8] {
+        match self {
+            Self::Text(s) | Self::Rendered(s) => s.as_bytes(),
+            Self::NonUtf8(raw) => raw,
+        }
+    }
+}
+
 #[derive(Default)]
 struct EditLines<'a> {
-    added: Vec<&'a str>,
-    removed: Vec<&'a str>,
-    undecodable_additions: Vec<String>,
-    undecodable_removal: bool,
+    added: Vec<EditLine<'a>>,
+    removed: Vec<EditLine<'a>>,
 }
 
 impl<'a> EditLines<'a> {
-    /// Decode edits individually. Lossy text can identify a comment or an ASCII restriction
-    /// key, but never supplies a grant or the exact other side of a move.
-    fn read(patch: &'a [u8]) -> Self {
+    fn read(patch: &'a [u8], inline: bool) -> Self {
         let mut edits = Self::default();
         for line in patch.split(|&byte| byte == b'\n') {
             let Some((&sign @ (b'+' | b'-'), raw)) = line.split_first() else {
                 continue;
             };
-            let text = String::from_utf8_lossy(raw);
-            let trimmed = text.trim();
-            if trimmed.is_empty() || is_comment(trimmed) {
-                continue;
-            }
-            match (sign == b'+', text) {
-                (true, Cow::Borrowed(line)) => edits.added.push(line.trim()),
-                (false, Cow::Borrowed(line)) => edits.removed.push(line.trim()),
-                (true, Cow::Owned(line)) => edits.undecodable_additions.push(line),
-                (false, Cow::Owned(_)) => edits.undecodable_removal = true,
+            if let Some(line) = EditLine::read(raw, inline) {
+                if sign == b'+' {
+                    edits.added.push(line);
+                } else {
+                    edits.removed.push(line);
+                }
             }
         }
         edits
-    }
-
-    fn has_undecodable_edits(&self) -> bool {
-        self.undecodable_removal || !self.undecodable_additions.is_empty()
     }
 }
 
@@ -1249,46 +1285,39 @@ fn is_pattern_definition(line: &str) -> bool {
     literal.iter().any(|p| line.starts_with(p)) && !line.contains("gh auth ")
 }
 
-enum LineWidening<'a> {
-    AddedGrant(&'a str),
-    RemovedRestriction(&'a str),
+enum Candidate<'a> {
+    Addition(EditLine<'a>),
+    Removal(EditLine<'a>),
 }
 
-impl fmt::Display for LineWidening<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::AddedGrant(line) => write!(f, "added grant: {}", short(line)),
-            Self::RemovedRestriction(line) => write!(f, "removed restriction: {}", short(line)),
-        }
-    }
-}
-
-/// Candidate widenings before checking for moves across the PR.
-fn line_widenings<'a>(edits: &EditLines<'a>) -> Vec<LineWidening<'a>> {
+/// An unreadable edit also needs a move check: identical bytes on the other
+/// side settle it without interpreting either line.
+fn line_candidates<'a>(edits: &EditLines<'a>) -> Vec<Candidate<'a>> {
     let mut out = Vec::new();
     for &line in &edits.added {
-        if grant_patterns()
-            .iter()
-            .any(|re| re.is_match(grant_text(line)))
-            && !is_pattern_definition(line)
-        {
-            out.push(LineWidening::AddedGrant(line));
+        if line.readable().is_none_or(|s| {
+            grant_patterns().iter().any(|re| re.is_match(grant_text(s)))
+                && !is_pattern_definition(s)
+        }) {
+            out.push(Candidate::Addition(line));
         }
     }
     for &line in &edits.removed {
+        let Some(s) = line.readable() else {
+            out.push(Candidate::Removal(line));
+            continue;
+        };
         for re in restrict_patterns() {
-            let Some(key) = re.captures(line).and_then(|c| c.get(1)) else {
+            let Some(key) = re.captures(s).and_then(|c| c.get(1)) else {
                 continue;
             };
             let key = key.as_str().to_ascii_lowercase();
-            if !edits
-                .added
-                .iter()
-                .copied()
-                .chain(edits.undecodable_additions.iter().map(String::as_str))
-                .any(|a| a.to_ascii_lowercase().contains(&key))
-            {
-                out.push(LineWidening::RemovedRestriction(line));
+            if !edits.added.iter().any(|a| {
+                String::from_utf8_lossy(a.bytes())
+                    .to_ascii_lowercase()
+                    .contains(&key)
+            }) {
+                out.push(Candidate::Removal(line));
             }
         }
     }
@@ -1392,32 +1421,39 @@ fn render_escape(line: &str) -> Cow<'_, str> {
     }
 }
 
-/// GitHub can render ESC as literal caret notation. Both spellings have the same grant and
-/// restriction pattern matches, but line identity needs the original bytes.
+/// Exact keys prove moves. Display keys only identify pairs that need the pinned diff.
 #[derive(Default)]
 struct MoveLines<'a> {
-    exact: HashSet<&'a str>,
-    ambiguous: HashSet<&'a str>,
+    exact: HashSet<&'a [u8]>,
+    ambiguous: HashSet<Cow<'a, str>>,
     rendered: HashSet<String>,
 }
 
 impl<'a> MoveLines<'a> {
-    fn insert(&mut self, line: &'a str, ambiguous: bool) {
-        if ambiguous {
-            self.ambiguous.insert(line);
-        } else if self.exact.insert(line) && line.contains('\x1b') {
-            self.rendered.insert(line.replace('\x1b', CARET_ESCAPE));
+    fn insert(&mut self, line: EditLine<'a>) {
+        match line {
+            EditLine::Rendered(text) => {
+                self.ambiguous.insert(render_escape(text));
+            }
+            EditLine::Text(text) => {
+                if self.exact.insert(text.as_bytes()) && text.contains('\x1b') {
+                    self.rendered.insert(text.replace('\x1b', CARET_ESCAPE));
+                }
+            }
+            EditLine::NonUtf8(raw) => {
+                self.exact.insert(raw);
+            }
         }
     }
 
-    fn possibly_contains(&self, line: &str, ambiguous: bool) -> bool {
-        if ambiguous {
-            self.ambiguous.contains(line)
-                || self.exact.contains(line)
-                || self.rendered.contains(line)
-        } else {
-            self.ambiguous.contains(render_escape(line).as_ref())
-        }
+    fn contains_exact(&self, line: EditLine<'_>) -> bool {
+        !matches!(line, EditLine::Rendered(_)) && self.exact.contains(line.bytes())
+    }
+
+    fn possibly_contains(&self, line: EditLine<'_>, rendered: &str) -> bool {
+        self.ambiguous.contains(rendered)
+            || (matches!(line, EditLine::Rendered(_))
+                && (self.exact.contains(rendered.as_bytes()) || self.rendered.contains(rendered)))
     }
 
     /// Ambiguous and exact lines that render identically might be the same line.
@@ -1426,7 +1462,9 @@ impl<'a> MoveLines<'a> {
             + self
                 .ambiguous
                 .iter()
-                .filter(|&&line| !self.exact.contains(line) && !self.rendered.contains(line))
+                .filter(|line| {
+                    !self.exact.contains(line.as_bytes()) && !self.rendered.contains(line.as_ref())
+                })
                 .count()
     }
 }
@@ -1451,9 +1489,9 @@ impl<'a> MissingCounterparts<'a> {
     }
 
     /// Retain the candidate and the reason to defer if a missing patch could explain it.
-    fn possible_move(&mut self, line: &'a str, ambiguous: bool, file: &'a str) -> Option<&str> {
+    fn possible_move(&mut self, line: EditLine<'a>, file: &'a str) -> Option<&str> {
         let why = self.first_error.as_deref()?;
-        self.candidates.insert(line, ambiguous);
+        self.candidates.insert(line);
         self.files.insert(file);
         Some(why)
     }
@@ -1473,12 +1511,6 @@ enum Patch<'a> {
     Inline(&'a str),
     Recovered(Vec<u8>),
     Missing(String),
-}
-
-impl Patch<'_> {
-    fn is_ambiguous(&self, line: &str) -> bool {
-        matches!(self, Self::Inline(_)) && line.contains(CARET_ESCAPE)
-    }
 }
 
 struct ExaminedFile<'a> {
@@ -1509,8 +1541,8 @@ fn scan_lines(files: &[ExaminedFile<'_>]) -> LineScan {
     for file in files {
         let e = file.entry;
         let lines = match &file.patch {
-            Patch::Inline(text) => EditLines::read(text.as_bytes()),
-            Patch::Recovered(bytes) => EditLines::read(bytes),
+            Patch::Inline(text) => EditLines::read(text.as_bytes(), true),
+            Patch::Recovered(bytes) => EditLines::read(bytes, false),
             Patch::Missing(why) => {
                 // File-list status and totals bound what an unavailable patch could match.
                 let additions = if e.status == "removed" {
@@ -1529,12 +1561,11 @@ fn scan_lines(files: &[ExaminedFile<'_>]) -> LineScan {
                 continue;
             }
         };
-        // An undecodable edit cannot equal a readable UTF-8 line.
         for &line in &lines.added {
-            added_all.insert(line, file.patch.is_ambiguous(line));
+            added_all.insert(line);
         }
         for &line in &lines.removed {
-            removed_all.insert(line, file.patch.is_ambiguous(line));
+            removed_all.insert(line);
         }
         edits.push(Some(lines));
     }
@@ -1552,31 +1583,36 @@ fn scan_lines(files: &[ExaminedFile<'_>]) -> LineScan {
         let Some(edits) = edits else {
             continue;
         };
-        if edits.has_undecodable_edits() {
-            scan.unreadable
-                .get_or_insert_with(|| format!("{path}: contains non-UTF-8 changed lines"));
-        }
-        for change in line_widenings(&edits) {
-            let (line, counterparts, missing) = match change {
-                LineWidening::AddedGrant(line) => (line, &removed_all, &mut missing_removals),
-                LineWidening::RemovedRestriction(line) => {
-                    (line, &added_all, &mut missing_additions)
+        for candidate in line_candidates(&edits) {
+            let (line, change, counterparts, missing) = match candidate {
+                Candidate::Addition(line) => {
+                    (line, "added grant", &removed_all, &mut missing_removals)
+                }
+                Candidate::Removal(line) => {
+                    (line, "removed restriction", &added_all, &mut missing_additions)
                 }
             };
-            let ambiguous = file.patch.is_ambiguous(line);
-            if !ambiguous && counterparts.exact.contains(line) {
+            if counterparts.contains_exact(line) {
                 continue;
             }
-            if counterparts.possibly_contains(line, ambiguous) {
-                scan.ambiguous_moves
-                    .insert(render_escape(line).into_owned());
-                scan.unreadable.get_or_insert_with(|| {
-                    format!("{path}: a possible move has ambiguous GitHub escape notation")
+            let Some(text) = line.readable() else {
+                scan.unreadable.get_or_insert_with(|| match line {
+                    EditLine::Rendered(_) => format!("{path}: the inline patch may contain replacement characters for non-UTF-8 bytes"),
+                    _ => format!("{path}: contains non-UTF-8 changed lines"),
                 });
-            } else if let Some(why) = missing.possible_move(line, ambiguous, path) {
+                continue;
+            };
+            let rendered = render_escape(text);
+            if counterparts.possibly_contains(line, &rendered) {
+                scan.ambiguous_moves.insert(rendered.into_owned());
+                scan.unreadable.get_or_insert_with(|| {
+                    format!("{path}: the original bytes of a GitHub-rendered edit are needed")
+                });
+            } else if let Some(why) = missing.possible_move(line, path) {
                 scan.unreadable.get_or_insert_with(|| why.to_owned());
             } else {
-                scan.found.push(format!("{path}: {change}"));
+                scan.found
+                    .push(format!("{path}: {change}: {}", short(text)));
             }
         }
     }
@@ -1628,7 +1664,7 @@ where
         })
         .collect();
     let mut scan = scan_lines(&evidence);
-    if !scan.ambiguous_moves.is_empty() && scan.found.is_empty() {
+    if scan.unreadable.is_some() && scan.found.is_empty() {
         let mut recovery_error = None;
         let mut recovered = false;
         for file in &mut evidence {
@@ -1636,8 +1672,12 @@ where
                 continue;
             };
             if !text.lines().any(|line| {
-                line.strip_prefix(['+', '-'])
-                    .is_some_and(|edit| scan.ambiguous_moves.contains(edit.trim()))
+                line.strip_prefix(['+', '-']).is_some_and(|edit| {
+                    let edit = edit.trim();
+                    // A replacement character doesn't identify which bytes, or how many, were lost.
+                    (edit.contains(char::REPLACEMENT_CHARACTER) && !is_comment(edit))
+                        || scan.ambiguous_moves.contains(render_escape(edit).as_ref())
+                })
             }) {
                 continue;
             }
@@ -1647,17 +1687,15 @@ where
                     recovered = true;
                 }
                 Err(why) => {
-                    recovery_error.get_or_insert(why);
+                    recovery_error.get_or_insert_with(|| format!("{}: {why}", file.entry.filename));
                 }
             }
         }
         if recovered {
             scan = scan_lines(&evidence);
         }
-        if !scan.ambiguous_moves.is_empty() {
-            if let (Some(reason), Some(why)) = (&mut scan.unreadable, recovery_error) {
-                reason.push_str(&format!("; {why}"));
-            }
+        if let (Some(reason), Some(why)) = (&mut scan.unreadable, recovery_error) {
+            reason.push_str(&format!("; {why}"));
         }
     }
     let LineScan {
