@@ -204,27 +204,21 @@ fn non_grant_permissions_maps_are_not_grants() {
 
 // ---- diff lines
 
-fn set<'a>(lines: &[&'a str]) -> HashSet<&'a str> {
-    lines.iter().copied().collect()
+fn patch_widenings(patch: &str) -> Vec<LineWidening<'_>> {
+    line_widenings(&EditLines::read(patch.as_bytes()))
 }
 
 #[test]
-fn added_grant_lines_widen_unless_moved() {
+fn added_grant_lines_widen() {
     let patch = "@@ -1 +1 @@\n+  body='{permissions:{contents:\"write\"}}'\n";
-    assert_eq!(line_widenings(patch, &set(&[]), &set(&[])).len(), 1);
-    let moved = "body='{permissions:{contents:\"write\"}}'";
-    assert!(line_widenings(patch, &set(&[moved]), &set(&[])).is_empty());
+    assert_eq!(patch_widenings(patch).len(), 1);
     for line in [
         "+gh auth refresh -h github.com --scopes admin:org",
         "+  \"repository_selection\": \"all\",",
         "+permissions: write-all",
         "+    \"oauth_scopes\": [\"repo\"]",
     ] {
-        assert_eq!(
-            line_widenings(&format!("@@\n{line}\n"), &set(&[]), &set(&[])).len(),
-            1,
-            "{line}"
-        );
+        assert_eq!(patch_widenings(&format!("@@\n{line}\n")).len(), 1, "{line}");
     }
     // Reads, comments and unrelated code are not grants.
     for line in [
@@ -233,10 +227,7 @@ fn added_grant_lines_widen_unless_moved() {
         "+let level = Level::Write;",
         "+mode: write",
     ] {
-        assert!(
-            line_widenings(&format!("@@\n{line}\n"), &set(&[]), &set(&[])).is_empty(),
-            "{line}"
-        );
+        assert!(patch_widenings(&format!("@@\n{line}\n")).is_empty(), "{line}");
     }
 }
 
@@ -244,10 +235,10 @@ fn added_grant_lines_widen_unless_moved() {
 fn removing_a_restriction_widens_unless_it_is_kept() {
     let dropped =
         "@@\n-  --data '{repositories:[$repo], permissions:{contents:\"read\"}}'\n+  --data '{}'\n";
-    assert!(!line_widenings(dropped, &set(&[]), &set(&[])).is_empty());
+    assert!(!patch_widenings(dropped).is_empty());
     // Narrowing a kept restriction: the restriction key is still added in the file.
     let narrowed = "@@\n-  permissions:{contents:\"write\"}\n+  permissions:{contents:\"read\"}\n";
-    assert!(line_widenings(narrowed, &set(&[]), &set(&[])).is_empty());
+    assert!(patch_widenings(narrowed).is_empty());
 }
 
 // ---- the whole-PR decision
@@ -262,7 +253,7 @@ fn no_read(_: &str) -> Result<String, String> {
 
 /// Nothing here needs its patch recovered: every file the line scan reads is inline, a
 /// structural file is compared at base and head, and a skipped file is not read.
-fn no_recovery(e: &FileEntry) -> Result<String, String> {
+fn no_recovery(e: &FileEntry) -> Result<Vec<u8>, String> {
     panic!("{}: no patch to recover", e.filename)
 }
 
@@ -378,7 +369,7 @@ fn an_omitted_patch_decides_like_the_same_patch_inline() {
     let recovering = |patch: &'static str| {
         move |e: &FileEntry| {
             assert_eq!(e.filename, HOOK, "only a file without an inline patch is recovered");
-            Ok(patch.to_string())
+            Ok(patch.as_bytes().to_vec())
         }
     };
     // A non-grant edit: no widening, as with the same patch inline.
@@ -434,7 +425,8 @@ fn a_line_moved_between_an_inline_and_a_recovered_patch_is_not_a_widening() {
             } else {
                 ADDED
             }
-            .to_string())
+            .as_bytes()
+            .to_vec())
         };
         assert_eq!(decide_files(&files, no_read, no_read, recover), Verdict::NoWidening);
     }
@@ -446,7 +438,7 @@ fn a_line_moved_between_an_inline_and_a_recovered_patch_is_not_a_widening() {
     ]));
     let fresh = move |e: &FileEntry| {
         assert_eq!(e.filename, "scripts/lib/b.sh");
-        Ok(ADDED.to_string())
+        Ok(ADDED.as_bytes().to_vec())
     };
     assert!(matches!(
         decide_files(&not_moved, no_read, no_read, fresh),
@@ -472,7 +464,7 @@ fn an_omitted_workflow_patch_still_accounts_for_moves_to_a_script() {
         let recover = |e: &FileEntry| {
             assert!(patch.is_none());
             assert_eq!(e.filename, WORKFLOW);
-            Ok(removed.clone())
+            Ok(removed.as_bytes().to_vec())
         };
         assert_eq!(decide_files(&files, read_base, read_head, recover), Verdict::NoWidening);
         // Recovering the moved line does not clear a separate structural permission increase.
@@ -593,7 +585,7 @@ fn a_patch_that_cannot_be_recovered_defers_naming_the_file_and_why() {
     ));
     let pure = |e: &FileEntry| {
         assert_eq!(e.status, "renamed");
-        Ok(String::new())
+        Ok(Vec::new())
     };
     assert_eq!(decide_files(&renamed, no_read, no_read, pure), Verdict::NoWidening);
     // A skipped or structural file without an inline patch needs none recovered.
@@ -662,7 +654,7 @@ fn a_unified_diff_splits_into_hunks_by_head_path() {
     );
     assert_eq!(files["scripts/a b.sh"][0].hunks, hunks.as_bytes());
     assert_eq!(
-        line_widenings(hunks, &set(&[]), &set(&[]))
+        patch_widenings(hunks)
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>(),
@@ -904,10 +896,7 @@ fn lines_that_interpret_or_define_grants_are_not_grants() {
         r##"+            r#"(?i)\b(?:oauth|token)[_-]scopes\b|x-oauth-scopes|["']scopes["']\s*:"#.to_string(),"##,
         r#"+            r"(?i)\bwrite-all\b".to_string(),"#,
     ] {
-        assert!(
-            line_widenings(&format!("@@\n{line}\n"), &set(&[]), &set(&[])).is_empty(),
-            "{line}"
-        );
+        assert!(patch_widenings(&format!("@@\n{line}\n")).is_empty(), "{line}");
     }
     // A match arm whose body requests a grant, or a plain line, is still one.
     for line in [
@@ -915,11 +904,7 @@ fn lines_that_interpret_or_define_grants_are_not_grants() {
         r#"+        "x" | "y" => "write-all","#,
         r#"+write-all"#,
     ] {
-        assert_eq!(
-            line_widenings(&format!("@@\n{line}\n"), &set(&[]), &set(&[])).len(),
-            1,
-            "{line}"
-        );
+        assert_eq!(patch_widenings(&format!("@@\n{line}\n")).len(), 1, "{line}");
     }
 }
 
@@ -929,7 +914,7 @@ fn this_detectors_own_source_does_not_widen() {
     let patch: String = std::iter::once("@@\n".to_string())
         .chain(source.lines().map(|l| format!("+{l}\n")))
         .collect();
-    assert!(line_widenings(&patch, &set(&[]), &set(&[])).is_empty());
+    assert!(patch_widenings(&patch).is_empty());
 }
 
 // ---- OAuth scope lists compare by effective scope (#16717)
@@ -1125,6 +1110,63 @@ fn recovery_only_decodes_changed_lines() {
 
 #[cfg(unix)]
 #[test]
+fn intact_inline_edits_need_no_compare_for_unrelated_caret_notation() {
+    for (extra, expected) in [
+        ("", Verdict::NoWidening),
+        (
+            "+echo 'contents: write'\n",
+            Verdict::Widening(vec!["tool.sh: added grant: echo 'contents: write'".into()]),
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let additions = 1 + usize::from(!extra.is_empty());
+        let files = serde_json::json!([
+            {"filename":"tool.sh", "status":"modified", "additions":additions, "deletions":1,
+             "patch":format!("@@ -1 +1,{additions} @@\n-echo old\n+pattern='^[0-9]+$'\n{extra}")},
+        ]);
+        assert_eq!(verb(dir.path(), &files.to_string(), None, None), expected);
+        let argv = std::fs::read_to_string(dir.path().join("argv.log")).unwrap();
+        assert!(!argv.contains("application/vnd.github.diff"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_recovered_non_utf8_edit_preserves_other_evidence() {
+    let files = r#"[{"filename":"tool.sh","status":"added","additions":2,"deletions":0}]"#;
+    let header = b"diff --git a/tool.sh b/tool.sh\nnew file mode 100644\n@@ -0,0 +1,2 @@\n";
+    for (body, expected) in [
+        (b"+  # caf\xe9\n+echo new\n".as_slice(), Verdict::NoWidening),
+        (
+            b"+  # caf\xe9\n+echo 'contents: write'\n",
+            Verdict::Widening(vec!["tool.sh: added grant: echo 'contents: write'".into()]),
+        ),
+        (
+            b"+caf\xe9\n+echo 'contents: write'\n",
+            Verdict::Widening(vec!["tool.sh: added grant: echo 'contents: write'".into()]),
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let diff = [header.as_slice(), body].concat();
+        assert_eq!(verb_with_bytes(dir.path(), files, Some(&diff), None), expected);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_addition_can_keep_a_restriction_in_the_same_file() {
+    let files = r#"[{"filename":"tool.sh","status":"modified","additions":1,"deletions":1}]"#;
+    let diff = b"diff --git a/tool.sh b/tool.sh\n@@ -1 +1 @@\n\
+                 -permissions: read\n+permissions: read # caf\xe9\n";
+    let dir = tempdir().unwrap();
+    assert!(matches!(
+        verb_with_bytes(dir.path(), files, Some(diff), None),
+        Verdict::Unreadable(why) if why.contains("tool.sh") && why.contains("non-UTF-8")
+    ));
+}
+
+#[cfg(unix)]
+#[test]
 fn a_colored_line_move_is_independent_of_inline_patch_availability() {
     const DISPLAY: &str = "echo '^[[31m contents: write'";
     const RAW: &str = "echo '\x1b[31m contents: write'";
@@ -1158,6 +1200,22 @@ fn a_colored_line_move_is_independent_of_inline_patch_availability() {
     assert_eq!(
         verb(dir.path(), &files(true, false), Some(&diff(DISPLAY)), None),
         Verdict::Widening(vec![format!("dest.sh: added grant: {DISPLAY}")])
+    );
+
+    let dir = tempdir().unwrap();
+    assert!(
+        matches!(verb(dir.path(), &files(true, true), None, None), Verdict::Unreadable(why)
+                 if why.contains("dest.sh") && why.contains("HTTP 502"))
+    );
+    let dir = tempdir().unwrap();
+    let mut independent: serde_json::Value = serde_json::from_str(&files(true, true)).unwrap();
+    independent.as_array_mut().unwrap().push(serde_json::json!({
+        "filename":"independent.sh", "status":"added", "additions":1, "deletions":0,
+        "patch":"@@ -0,0 +1 @@\n+echo 'issues: write'\n",
+    }));
+    assert_eq!(
+        verb(dir.path(), &independent.to_string(), None, None),
+        Verdict::Widening(vec!["independent.sh: added grant: echo 'issues: write'".into()]),
     );
 }
 
@@ -1256,14 +1314,14 @@ fn hunkless_recovery_requires_content_identity() {
     assert_eq!(
         verb(dir.path(), &serde_json::to_string(&files).unwrap(), Some(&incomplete), None),
         Verdict::Unreadable(format!(
-            "tool.sh: the complete diff {MERGE_BASE}...{HEAD} has no text hunks for changed blobs"
+            "tool.sh: the complete diff {MERGE_BASE}...{HEAD} has no text hunks for changed file contents"
         ))
     );
 }
 
 #[cfg(unix)]
 #[test]
-fn a_rename_outside_the_recursive_tree_listing_checks_its_blob_by_path() {
+fn hunkless_renames_verify_leaf_type_and_id_in_both_tree_lookups() {
     const SUBTREE: &str = "5555555555555555555555555555555555555555";
     let files = r#"[{"filename":"runtime/new tool.sh","previous_filename":"runtime/old tool.sh",
                     "status":"renamed","additions":0,"deletions":0}]"#;
@@ -1280,25 +1338,38 @@ fn a_rename_outside_the_recursive_tree_listing_checks_its_blob_by_path() {
             {"path":"runtime","type":"tree","sha":SUBTREE}
         ]}),
     );
-    write(
-        &format!("tree-{SUBTREE}.json"),
-        serde_json::json!({"truncated":false, "tree":[
-            {"path":"old tool.sh","type":"blob","sha":BASE}
-        ]}),
-    );
-    for (sha, expected) in [
-        (BASE, Verdict::NoWidening),
-        (HEAD, Verdict::Unreadable(format!(
-            "runtime/new tool.sh: the complete diff {MERGE_BASE}...{HEAD} has no text hunks for changed blobs"
-        ))),
-    ] {
+    for kind in ["blob", "commit"] {
+        write(
+            &format!("tree-{SUBTREE}.json"),
+            serde_json::json!({"truncated":false, "tree":[
+                {"path":"old tool.sh","type":kind,"sha":BASE}
+            ]}),
+        );
+        for (new_kind, sha) in [(kind, BASE), (kind, HEAD), ("tree", BASE)] {
+            write(
+                "head-tree.json",
+                serde_json::json!({"truncated":false, "tree":[
+                    {"path":"runtime/new tool.sh","type":new_kind,"sha":sha}
+                ]}),
+            );
+            let verdict = verb(dir.path(), files, Some(diff), None);
+            if new_kind == kind && sha == BASE {
+                assert_eq!(verdict, Verdict::NoWidening);
+            } else {
+                assert!(
+                    matches!(verdict, Verdict::Unreadable(why) if why.contains("runtime/new tool.sh"))
+                );
+            }
+        }
+        // A gitlink may point outside the repository. Its object type still has to match.
+        let other_kind = if kind == "blob" { "commit" } else { "blob" };
         write(
             "head-tree.json",
             serde_json::json!({"truncated":false, "tree":[
-                {"path":"runtime/new tool.sh","type":"blob","sha":sha}
+                {"path":"runtime/new tool.sh","type":other_kind,"sha":BASE}
             ]}),
         );
-        assert_eq!(verb(dir.path(), files, Some(diff), None), expected);
+        assert!(matches!(verb(dir.path(), files, Some(diff), None), Verdict::Unreadable(_)));
     }
 }
 
