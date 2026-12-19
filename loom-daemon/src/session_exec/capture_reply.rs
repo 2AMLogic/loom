@@ -10,7 +10,7 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::{net::UnixStream, process::ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, Command};
-use std::sync::{atomic::Ordering, mpsc};
+use std::sync::{atomic::Ordering, mpsc, Arc, Weak};
 use std::thread;
 
 const MAX_REPLY_LINE_BYTES: usize = 8 * 1024;
@@ -26,6 +26,10 @@ pub struct Args {
     cli_args: Vec<std::ffi::OsString>,
 }
 
+pub(super) fn valid_capture_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Runtime {
     Claude,
@@ -37,14 +41,7 @@ pub(super) fn run(runtime: Runtime, args: Args) -> Result<i32> {
         Runtime::Claude => ("claude", "LOOM_CLAUDE_STDOUT"),
         Runtime::Codex => ("codex", "LOOM_CODEX_STDOUT"),
     };
-    ensure!(
-        !args.id.is_empty()
-            && args
-                .id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
-        "invalid {program} capture ID"
-    );
+    ensure!(valid_capture_id(&args.id), "invalid {program} capture ID");
     let mut argv = args.cli_args.into_iter();
     // The Codex adapter passes its complete invocation, including any
     // configured sandbox launcher. The Claude CLI takes its print-mode args.
@@ -86,10 +83,7 @@ pub(super) fn run(runtime: Runtime, args: Args) -> Result<i32> {
     thread::Builder::new().spawn(move || {
         let result = relay_output(readers, runtime, monitor).and_then(|line| {
             if exited.recv() == Ok(true) {
-                let mut record = format!("\n# {prefix}_BEGIN {}\n", args.id).into_bytes();
-                record.extend_from_slice(&line.last);
-                record.extend_from_slice(format!("\n# {prefix}_END {}\n", args.id).as_bytes());
-                io::stderr().write_all(&record)?;
+                line.publish(prefix, &args.id, true)?;
             }
             Ok(())
         });
@@ -188,15 +182,66 @@ fn supervise(
     }
 }
 
-fn relay_output(
-    mut readers: Vec<UnixStream>,
+/// The session host supervises the worker while this thread forwards stdout.
+/// Only the adapter that observes host success may close the reply fence.
+pub(super) struct SessionStdout {
+    result: mpsc::Receiver<Result<TerminalLine>>,
+    input: Weak<File>,
+}
+
+impl SessionStdout {
+    pub(super) fn start(stdout: std::process::ChildStdout) -> Self {
+        let stdout = Arc::new(File::from(OwnedFd::from(stdout)));
+        let input = Arc::downgrade(&stdout);
+        let (done, result) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = done.send(relay_output(vec![&*stdout], Runtime::Codex, None));
+        });
+        Self { result, input }
+    }
+
+    /// Docker can still be flushing buffered stdout when the worker has
+    /// reaped the CLI. Drain it so a blocked forwarder cannot keep the Docker
+    /// client from delivering its cleanup acknowledgement and exiting.
+    pub(super) fn discard_on_cancel(&self) {
+        if let Some(input) = self.input.upgrade() {
+            thread::spawn(move || {
+                let _ = io::copy(&mut &*input, &mut io::sink());
+            });
+        }
+    }
+
+    pub(super) fn finish(self, id: &str, code: i32, cancelled: impl Fn() -> bool) -> Result<i32> {
+        loop {
+            // The worker has acknowledged cleanup. Its exit can precede a
+            // cancellation while the caller is still blocking the last write.
+            if cancelled() {
+                return Ok(143);
+            }
+            match self.result.recv_timeout(POLL) {
+                Ok(result) => {
+                    let line = result?;
+                    if code == 0 {
+                        line.publish("LOOM_CODEX_STDOUT", id, false)?;
+                    }
+                    return Ok(code);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("stdout relay stopped"),
+            }
+        }
+    }
+}
+
+fn relay_output<R: Read + AsFd>(
+    mut readers: Vec<R>,
     runtime: Runtime,
     mut monitor: Option<File>,
 ) -> Result<TerminalLine> {
     let mut poll_fds: Vec<_> = readers
         .iter()
         .map(|reader| libc::pollfd {
-            fd: reader.as_raw_fd(),
+            fd: reader.as_fd().as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         })
@@ -268,6 +313,16 @@ struct TerminalLine {
 }
 
 impl TerminalLine {
+    fn publish(&self, prefix: &str, id: &str, close: bool) -> io::Result<()> {
+        let mut record = format!("\n# {prefix}_BEGIN {id}\n").into_bytes();
+        record.extend_from_slice(&self.last);
+        record.push(b'\n');
+        if close {
+            writeln!(record, "# {prefix}_END {id}")?;
+        }
+        io::stderr().write_all(&record)
+    }
+
     fn push(&mut self, chunk: &[u8], runtime: Runtime) {
         for &byte in chunk {
             if byte == b'\n' {

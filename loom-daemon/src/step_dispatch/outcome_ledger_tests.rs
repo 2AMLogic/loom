@@ -129,7 +129,7 @@ fn wrapped_champion_lines_extract_last_occurrence_and_head_without_prose_bleed()
         r#"{{"type":"item.completed","item":{{"id":"item_1","type":"agent_message","text":"Held PR #7 after checking CHAMPION-STEP (reason=wrong).\n\nCHAMPION-STEP mode=pr item=7 outcome=held head={head}"}}}}"#
     );
     let claude_json = format!(
-        r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"Held PR #7 after checking CHAMPION-STEP (reason=wrong).\n\n`CHAMPION-STEP mode=pr item=7 outcome=held head={head}`\n"}}]}}}}"#
+        r#"{{"type":"assistant","message":{{"role":"assistant","stop_reason":"end_turn","content":[{{"type":"text","text":"Held PR #7 after checking CHAMPION-STEP (reason=wrong).\n\n`CHAMPION-STEP mode=pr item=7 outcome=held head={head}`\n"}}]}}}}"#
     );
     for (name, line) in [
         ("codex-backtick", codex_backtick.as_str()),
@@ -142,7 +142,7 @@ fn wrapped_champion_lines_extract_last_occurrence_and_head_without_prose_bleed()
         assert_eq!(parsed.evaluated_head.as_deref(), Some(head), "{name}");
         assert_eq!(reason, None, "{name}");
     }
-    let with_trailing_json_field = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Done.\n\nCHAMPION-STEP mode=pr item=7 outcome=requeued"}]},"note":"see reason=stale"}"#;
+    let with_trailing_json_field = r#"{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"Done.\n\nCHAMPION-STEP mode=pr item=7 outcome=requeued"}]},"note":"see reason=stale"}"#;
     let (parsed, reason) =
         parse_champion_line(with_trailing_json_field, StepRole::ChampionMerge, 7).unwrap();
     assert_eq!(parsed, out(OutcomeClass::Noop, "requeued"));
@@ -202,6 +202,33 @@ fn legacy_codex_transcripts_distinguish_command_json_and_interleaved_token_count
     let reply = format!("{interrupted}\ncodex\ntokens used\nChecked.\n{held}\n2,502\n");
     assert_eq!(parse(&reply), Some(out(OutcomeClass::Noop, "held")));
     assert_eq!(parse(&format!("{reply}42\n")), None, "a later numeric reply is terminal");
+}
+
+#[test]
+fn compatibility_text_requires_completion_in_the_same_dispatch() {
+    let held = "CHAMPION-STEP mode=pr item=7 outcome=held";
+    let start = "# LOOM_CLI_START runtime=codex transport=direct output_format=text";
+    let success = "# LOOM_TERMINAL_RESULT v=2 provider=codex account=unknown category=SUCCESS exit_code=0 model=none";
+    let header = "==== loom-daemon dispatch: t sweep_id=current item=7 ====\n";
+    let later = "==== loom-daemon dispatch: t sweep_id=later item=7 ====\n";
+    for (launch, trailer, expected) in [
+        (start.to_owned(), success.to_owned(), Some(held)),
+        (start.to_owned(), success.replace("exit_code=0", "exit_code=143"), None),
+        (start.to_owned(), String::new(), None),
+        (
+            format!("{start} completion_id=current"),
+            format!("{later}# LOOM_CODEX_TEXT_END current\n"),
+            None,
+        ),
+        (
+            format!("{start} completion_id=current"),
+            format!("# LOOM_CODEX_TEXT_END old\n{success}"),
+            None,
+        ),
+    ] {
+        let text = format!("{header}{launch}\ncodex\n{held}\n{trailer}");
+        assert_eq!(champion_dispatch_line(&text, "current").as_deref(), expected, "{text}");
+    }
 }
 
 #[test]

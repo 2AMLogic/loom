@@ -271,7 +271,7 @@ pub(crate) fn exec_command(args: &HostArgs, id: &str) -> Command {
     for env in &args.env {
         command.args(["--env", env]);
     }
-    if args.stderr_file.is_none() && combined_log() {
+    if args.stderr_file.is_none() && args.codex_stdout_id.is_none() && combined_log() {
         command.args(["--env", &format!("{COMBINED_LOG}=1")]);
     }
     command.envs(args.child_env.iter().map(|(k, v)| (k, v)));
@@ -590,6 +590,12 @@ fn run_supervised(
     seat: Option<&dyn Seat>,
     mut codex: CodexAdmission,
 ) -> Result<i32> {
+    ensure!(
+        args.codex_stdout_id
+            .as_deref()
+            .is_none_or(capture_reply::valid_capture_id),
+        "invalid codex capture ID"
+    );
     signals();
     let parent = unsafe { libc::getppid() };
     // A unique temporary marker revokes the captured shell's invocation without
@@ -747,12 +753,17 @@ fn run_supervised(
     if refusal_nonce.is_some() {
         args.env.push(format!("{WORKER_STARTUP_ACK}=1"));
     }
-    let mut child = exec_command(&args, &id)
+    let mut docker = exec_command(&args, &id);
+    if args.codex_stdout_id.is_some() {
+        docker.stdout(Stdio::piped());
+    }
+    let mut child = docker
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
         .spawn()
         .context("start supervised Docker exec")?;
+    let reply = child.stdout.take().map(capture_reply::SessionStdout::start);
     codex.admitted();
     let mut input = child.stdin.take().unwrap();
     unsafe {
@@ -770,6 +781,12 @@ fn run_supervised(
         };
         let _ = reader_done.send(result);
     });
+    let cancelled = || {
+        SIGNAL.load(Ordering::Relaxed) != 0
+            || unsafe { libc::getppid() } != parent
+            || !owner.alive()
+            || shell_cancelled()
+    };
     let mut last_beat = Instant::now() - Duration::from_secs(1);
     let mut stopping = None;
     loop {
@@ -797,18 +814,16 @@ fn run_supervised(
             if let Some(timing) = &timing {
                 timing.finish();
             }
-            return Ok(if stopping.is_some() {
-                143
-            } else {
-                status.code().unwrap_or(128 + status.signal().unwrap_or(1))
-            });
+            if stopping.is_some() {
+                return Ok(143);
+            }
+            let code = status.code().unwrap_or(128 + status.signal().unwrap_or(1));
+            return match (reply, args.codex_stdout_id.as_deref()) {
+                (Some(stdout), Some(id)) => stdout.finish(id, code, cancelled),
+                _ => Ok(code),
+            };
         }
-        if stopping.is_none()
-            && (SIGNAL.load(Ordering::Relaxed) != 0
-                || unsafe { libc::getppid() } != parent
-                || !owner.alive()
-                || shell_cancelled())
-        {
+        if stopping.is_none() && cancelled() {
             let trigger = if SIGNAL.load(Ordering::Relaxed) != 0 {
                 "host-signal"
             } else if unsafe { libc::getppid() } != parent {
@@ -820,6 +835,9 @@ fn run_supervised(
             };
             eprintln!("session-exec: cancelling dispatch (trigger={trigger})");
             let _ = input.write_all(b"cancel\n");
+            if let Some(stdout) = &reply {
+                stdout.discard_on_cancel();
+            }
             stopping = Some(Instant::now());
         }
         if stopping.is_none() && last_beat.elapsed() >= Duration::from_millis(250) {

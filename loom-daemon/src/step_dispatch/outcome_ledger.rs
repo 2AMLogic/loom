@@ -585,6 +585,9 @@ fn reply_event<'a>(event: &'a serde_json::Value, runtime: Option<&str>) -> Reply
             _ => Metadata,
         },
         Some("claude") => match kind {
+            // Claude emits an assistant event when a text block closes,
+            // while the turn can still be interrupted before its result.
+            Some("assistant") if !event["message"]["stop_reason"].is_string() => Boundary,
             Some("assistant") => completed_message_text(&event["message"]).into(),
             Some("result")
                 if event["is_error"] != true
@@ -639,9 +642,8 @@ fn reply_event<'a>(event: &'a serde_json::Value, runtime: Option<&str>) -> Reply
 enum ReplyFormat<'a> {
     /// Historical mixed logs and already extracted status markers.
     Legacy,
-    Text {
-        codex_transcript: bool,
-    },
+    Text,
+    CodexText,
     Json {
         runtime: &'a str,
     },
@@ -724,6 +726,31 @@ fn captured_stdout_reply<'a>(
     last_reply_line(after_begin.split_once(&legacy)?.0)
 }
 
+/// Compatibility launches mix Codex stdout with stderr commentary. Read the
+/// transcript only up to this dispatch's successful completion.
+fn completed_codex_text<'a>(output: &'a str, id: Option<&str>) -> Option<&'a str> {
+    if let Some(id) = id {
+        return output
+            .split_once(&format!("\n# LOOM_CODEX_TEXT_END {id}\n"))
+            .map(|(reply, _)| reply);
+    }
+
+    // Historical explicit text launches had no ID. Require the adapter's
+    // successful terminal record at the end, after the candidate reply.
+    use crate::role_runner::ratification_lane::is_wrapper_line;
+    use crate::sweep_registry::crash_signals::TERMINAL_RESULT_MARKER;
+    let (reply, trailer) = output.split_at(output.rfind(TERMINAL_RESULT_MARKER)?);
+    let mut lines = trailer.lines();
+    let record = lines.next()?;
+    (reply.ends_with('\n')
+        && is_wrapper_line(record)
+        && ["provider=codex", "category=SUCCESS", "exit_code=0"]
+            .iter()
+            .all(|field| record.split_ascii_whitespace().any(|f| f == *field))
+        && lines.all(|line| line.trim().is_empty() || is_launcher_trailer(line)))
+    .then_some(reply)
+}
+
 /// Select the reply using the launch's runtime and declared framing. Only
 /// the dispatch-local capture announcement may authorize reading its fences
 /// past a line that resembles a dispatch header.
@@ -757,10 +784,15 @@ fn champion_reply<'a>(section: &'a str, suffix: &'a str) -> Option<Cow<'a, str>>
                 )
                 .map(Cow::Borrowed);
             }
+            ("codex", Some("output_format=text")) => {
+                let id = fields.find_map(|f| f.strip_prefix("completion_id="));
+                return terminal_reply_line(
+                    completed_codex_text(rest, id)?,
+                    ReplyFormat::CodexText,
+                );
+            }
             // Older Freehand launches also printed the already-decoded summary.
-            (_, Some("output_format=text")) | ("freehand", None) => ReplyFormat::Text {
-                codex_transcript: runtime == "codex",
-            },
+            (_, Some("output_format=text")) | ("freehand", None) => ReplyFormat::Text,
             (_, Some("output_format=json" | "output_format=stream-json"))
             | ("agy" | "opencode" | "pi" | "kimi", None) => ReplyFormat::Json { runtime },
             (_, Some("output_format=unknown")) => return None,
@@ -777,13 +809,7 @@ fn champion_reply<'a>(section: &'a str, suffix: &'a str) -> Option<Cow<'a, str>>
 fn terminal_reply_line<'a>(output: &'a str, format: ReplyFormat<'_>) -> Option<Cow<'a, str>> {
     use crate::role_runner::ratification_lane::is_wrapper_line;
 
-    let codex_transcript = matches!(
-        format,
-        ReplyFormat::Legacy
-            | ReplyFormat::Text {
-                codex_transcript: true
-            }
-    );
+    let codex_transcript = matches!(format, ReplyFormat::Legacy | ReplyFormat::CodexText);
     let all: Vec<&str> = output.lines().map(str::trim).collect();
     // Older plain Codex adapters combined streams as they arrived. Stdout
     // could land between the stderr token header and its count.

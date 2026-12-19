@@ -3395,16 +3395,26 @@ Prose after a status line makes that status nonterminal. If no journal
 evidence supplies an outcome, the verdict reports `no_step_line`. Older
 logs without a format marker use the legacy reader. In Claude JSON mode,
 the reply comes from the result object or the final result in a verbose
-event array. Plain Claude Champion launches use `session-exec capture-claude`
+event array. In Claude stream-JSON, a closed assistant text block with a
+null stop reason can precede the end of the turn. A terminal stop reason
+or the successful result carrying the final reply supplies the outcome.
+Plain Claude Champion launches use `session-exec capture-claude`
 to forward stdout live and bind the last stdout line of a successful attempt
 to the launch ID. The same command feeds the retry monitor for wrapped
 launches. Direct Codex launches use `session-exec capture-codex` to stream
 stdout and mirror stderr to the launcher's transcript monitor. At CLI exit,
 both direct capture commands close inherited writers and drain queued output.
 Cancellation can reach the CLI while its caller has paused the output reader.
-Direct launches leave process-group cleanup to their caller. Older binaries
-without the capture command use the ordinary text log. Both capture paths
-announce the ID before the CLI starts and retain up to 8 KiB of terminal evidence. Codex
+Direct launches leave process-group cleanup to their caller. The Codex
+session host uses the same bounded stdout reader while it supervises worker
+cleanup. A paused stdout reader can delay delivery after a successful run.
+Cancellation returns after worker cleanup even if that reader stays paused.
+Claude falls back to its ordinary text log when native capture is unavailable.
+For older binaries, the Codex adapter marks the text log with a launch ID
+and writes the matching completion line only after a successful exit.
+An interrupted compatibility launch therefore supplies no outcome.
+The native captures announce the ID before the CLI starts and retain up to
+8 KiB of terminal evidence. Codex
 normalizes horizontal whitespace for the capture. The matching fences let the
 reader find the reply even when command output repeats a dispatch header.
 An oversized terminal line supersedes any earlier status. Empty or incomplete

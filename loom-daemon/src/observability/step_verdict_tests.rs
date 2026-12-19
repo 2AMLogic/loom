@@ -1843,7 +1843,7 @@ fn wrapped_champion_merge_outcomes_reach_span_and_verdict() {
                 id,
                 item,
                 &format!(
-                    r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"Summary for PR #{item}.\n\n{line}\n"}}]}}}}"#
+                    r#"{{"type":"assistant","message":{{"role":"assistant","stop_reason":"end_turn","content":[{{"type":"text","text":"Summary for PR #{item}.\n\n{line}\n"}}]}}}}"#
                 ),
             )
         }),
@@ -2111,6 +2111,13 @@ fn claude_output_mode_and_journal_drain_preserve_champion_reply_provenance() {
         serde_json::json!({"type": "result", "subtype": "success", "is_error": false, "result": text})
             .to_string()
     };
+    let stream = "output_format=stream-json";
+    let closed_block = serde_json::json!({
+        "type": "assistant",
+        "message": {"stop_reason": null, "content": [
+            {"type": "text", "text": format!("Previous hold:\n{held}")}
+        ]}
+    });
     let quote = format!("CI is pending. A previous run reported:\n{}", codex_agent_message(&held));
     let with_header = format!(
         "I checked the previous dispatch:\n{}\nCurrent result:\n{held}",
@@ -2138,6 +2145,15 @@ fn claude_output_mode_and_journal_drain_preserve_champion_reply_provenance() {
     let text = "stdout_capture=capture-1 capture_lines=1";
     let json = "output_format=json";
     for (format, reply, exit_code, relay_failed, expect_hold) in [
+        (stream, closed_block.to_string(), 143, false, false),
+        (
+            stream,
+            format!("{closed_block}\n{}", claude_result("Still checking CI.")),
+            0,
+            false,
+            false,
+        ),
+        (stream, format!("{closed_block}\n{}", claude_result(&held)), 0, false, true),
         (json, claude_result(&quote), 0, false, false),
         (text, quote.clone(), 0, false, false),
         (text, format!("Previous Claude run:\n{}", claude_result(&held)), 0, false, false),

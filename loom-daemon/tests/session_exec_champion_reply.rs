@@ -172,12 +172,28 @@ fn native_capture_forwards_termination_and_never_completes_the_fence() {
 #[cfg(target_os = "linux")]
 #[test]
 fn direct_claude_cancels_while_the_stdout_pipe_stays_full() {
-    use std::os::fd::AsRawFd;
-
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
+    write_blocked_writer(&dir.join("claude"));
+    let log = dir.join("stderr");
+    let mut child = fixture_command(script("spawn-claude.sh"), dir)
+        .args(["-p", "/loom:champion --pr 7"])
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    cancel_with_full_stdout(&mut child);
+    assert!(dir.join("terminated").is_file());
+    assert!(!fs::read_to_string(log)
+        .unwrap()
+        .contains("LOOM_CLAUDE_STDOUT_END"));
+}
+
+#[cfg(target_os = "linux")]
+fn write_blocked_writer(path: &Path) {
     exec_support::write_executable(
-        &dir.join("claude"),
+        path,
         r#"#!/usr/bin/env python3
 import os, signal, sys
 if "--help" in sys.argv:
@@ -190,14 +206,12 @@ while True:
     os.write(1, b"x" * 65536)
 "#,
     );
-    let log = dir.join("stderr");
-    let mut child = fixture_command(script("spawn-claude.sh"), dir)
-        .args(["-p", "/loom:champion --pr 7"])
-        .process_group(0)
-        .stdout(Stdio::piped())
-        .stderr(File::create(&log).unwrap())
-        .spawn()
-        .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn cancel_with_full_stdout(child: &mut Child) {
+    use std::os::fd::AsRawFd;
+
     // Leave the reader open and unread, including through child shutdown.
     let fd = child.stdout.as_ref().unwrap().as_raw_fd();
     let capacity = unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) };
@@ -212,16 +226,12 @@ while True:
         if Instant::now() >= deadline {
             unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
             child.wait().unwrap();
-            panic!("Claude fixture never filled the pipe");
+            panic!("CLI fixture never filled stdout");
         }
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
-    assert_eq!(wait_for_exit(&mut child).code(), Some(143));
-    assert!(dir.join("terminated").is_file());
-    assert!(!fs::read_to_string(log)
-        .unwrap()
-        .contains("LOOM_CLAUDE_STDOUT_END"));
+    assert_eq!(wait_for_exit(child).code(), Some(143));
 }
 
 #[cfg(target_os = "linux")]
@@ -285,39 +295,14 @@ fn supervised_claude_holds_keep_the_evaluated_head_and_forge_ladder() {
     .unwrap();
     exec_support::write_executable(&dir.join("curl"), "#!/bin/sh\nexit 0\n");
     exec_support::write_executable(&dir.join("claude"), "#!/bin/sh\ncat reply\n");
-    // Docker alone is a transport double. Execute the worker with the env the
-    // host put on docker exec, in the directory reported mounted by inspect.
-    exec_support::write_executable(
-        &dir.join("docker"),
-        r#"#!/bin/sh
-set -eu
-case "$1" in
-    inspect) printf '[{"State":{"Running":true},"Mounts":[{"Destination":"%s"}]}]\n' "$PWD"; exit ;;
-    exec) shift ;;
-    *) exit 2 ;;
-esac
-while [ "$1" != fixture ]; do
-    case "$1" in
-        --env) export "$2"; shift 2 ;;
-        --workdir) cd "$2"; shift 2 ;;
-        -i) shift ;;
-        *) exit 2 ;;
-    esac
-done
-shift
-test "$1" = loom-daemon
-shift
-exec "$TEST_DAEMON" "$@"
-"#,
-    );
+    write_session_transport(dir);
     const ID: &str = "step-champion_merge-7-1";
     const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let held = format!("CHAMPION-STEP mode=pr item=7 outcome=held head={HEAD}");
     let text =
         format!("Previous log:\n==== loom-daemon dispatch: t sweep_id=old item=7 ====\n`{held}`");
     let json = serde_json::json!({"type":"result", "subtype":"success", "result":text});
-    let stream =
-        serde_json::json!({"type":"assistant","message":{"content":[{"type":"text","text":text}]}});
+    let stream = serde_json::json!({"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":text}]}});
     let role = StepRole::ChampionMerge;
     let log = dir.join("step.log");
     for (args, reply) in [
@@ -359,6 +344,99 @@ exec "$TEST_DAEMON" "$@"
         assert_eq!(row.step.ledger_class.as_deref(), Some("noop"));
         assert_eq!(row.reason.as_deref(), Some("held"));
     }
+}
+
+#[cfg(target_os = "linux")]
+fn write_session_transport(dir: &Path) {
+    // Docker alone is a transport double. Execute the worker with the env the
+    // host put on docker exec, in the directory reported mounted by inspect.
+    exec_support::write_executable(
+        &dir.join("docker"),
+        r#"#!/bin/sh
+set -eu
+case "$1" in
+    inspect) printf '[{"State":{"Running":true},"Mounts":[{"Destination":"%s"}]}]\n' "$PWD"; exit ;;
+    exec) shift ;;
+    *) exit 2 ;;
+esac
+while [ "$1" != fixture ] && [ "$1" != loom-codex-session-fixture ]; do
+    case "$1" in
+        --env) export "$2"; shift 2 ;;
+        --workdir) cd "$2"; shift 2 ;;
+        -i) shift ;;
+        *) exit 2 ;;
+    esac
+done
+shift
+test "$1" = loom-daemon
+shift
+if [ "$2" = worker ]; then
+    status=0
+    "$TEST_DAEMON" "$@" || status=$?
+    # Docker may still have queued stdout to flush after the worker exits.
+    if [ "$status" -eq 143 ] && [ -f transport-backlog ]; then cat transport-backlog; fi
+    touch worker-exited
+    exit "$status"
+fi
+exec "$TEST_DAEMON" "$@"
+"#,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn supervised_codex_cancels_while_the_stdout_pipe_stays_full() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    write_session_transport(dir);
+    write_blocked_writer(&dir.join("codex"));
+    fs::write(dir.join("transport-backlog"), vec![b'x'; 256 * 1024]).unwrap();
+    let profile = dir.join("fixture");
+    fs::create_dir(&profile).unwrap();
+    fs::write(profile.join("auth.json"), "{}").unwrap();
+    let log = dir.join("stderr");
+    let mut launch = fixture_command(script("spawn-codex.sh"), dir);
+    launch
+        .env_remove("LOOM_SPAWN_NO_EXPORT")
+        .env("CODEX_HOME", &profile)
+        .env("LOOM_CODEX_CONTAINER_SANDBOX", "codex")
+        .env("LOOM_CODEX_SESSION_EXEC", "1")
+        .env("LOOM_DOCKER_BIN", dir.join("docker"))
+        .env("TEST_DAEMON", DAEMON)
+        .args(["-p", "/loom:champion --pr 7"])
+        .process_group(0);
+    let mut child = launch
+        .stdout(Stdio::piped())
+        .stderr(File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    cancel_with_full_stdout(&mut child);
+    let stderr = fs::read_to_string(&log).unwrap();
+    assert!(dir.join("terminated").is_file(), "{stderr}");
+    assert!(dir.join("worker-exited").is_file(), "{stderr}");
+    assert!(stderr.contains("# LOOM_SESSION_CODEX_STARTED"), "{stderr}");
+    assert!(!stderr.contains("LOOM_CODEX_STDOUT_END"), "{stderr}");
+
+    // With a completed worker, the host must deliver stdout and publish the
+    // same terminal line as direct capture, including its evaluated head.
+    let reply = format!("{HELD} head={}", "a".repeat(40));
+    fs::write(dir.join("reply"), &reply).unwrap();
+    exec_support::write_executable(&dir.join("codex"), "#!/bin/sh\ncat reply\n");
+    let output = launch
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(output.stdout, reply.as_bytes());
+    assert_eq!(
+        parse_champion_line(&stderr, StepRole::ChampionMerge, 7)
+            .unwrap()
+            .0
+            .evaluated_head,
+        Some("a".repeat(40))
+    );
 }
 
 fn project_log(
@@ -503,6 +581,66 @@ fn direct_codex_with_an_older_daemon_keeps_its_text_output_and_exit_code() {
     assert_eq!(output.stdout, HELD.as_bytes());
     assert!(stderr.contains("runtime=codex transport=direct output_format=text"), "{stderr}");
     assert!(!stderr.contains("LOOM_CODEX_STDOUT_END"), "{stderr}");
+}
+
+#[test]
+fn older_daemon_codex_text_needs_a_completed_launch_before_recording_a_hold() {
+    const SWEEP: &str = "step-champion_merge-7-1";
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let log = dir.join("step.log");
+    let head = "a".repeat(40);
+    let held = format!("{HELD} head={head}");
+    let quoted = format!("{HELD} head={}", "b".repeat(40));
+    exec_support::write_executable(
+        &dir.join("codex"),
+        r#"#!/bin/sh
+printf 'codex\nPrevious run reported:\n%s\n' "$QUOTED" >&2
+if [ "$FINISH" != yes ]; then
+    trap 'exit 143' TERM
+    echo "$$" > ready
+    while :; do sleep 0.05; done
+fi
+printf 'codex\n%s\ntokens used\n1,234\n' "$REPLY" >&2
+printf '%s\n' "$REPLY"
+"#,
+    );
+    for finish in [false, true] {
+        let mut sink = File::create(&log).unwrap();
+        sink.write_all(dispatch_header(SWEEP).as_bytes()).unwrap();
+        let mut child = fixture_command(script("spawn-codex.sh"), dir)
+            .env("LOOM_DAEMON_SELF_BIN", "/usr/bin/false")
+            .env("FINISH", if finish { "yes" } else { "no" })
+            .env("QUOTED", &quoted)
+            .env("REPLY", &held)
+            .args(["-p", "/loom:champion --pr 7"])
+            .process_group(0)
+            .stdout(sink.try_clone().unwrap())
+            .stderr(sink)
+            .spawn()
+            .unwrap();
+        if !finish {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !dir.join("ready").exists()
+                || !fs::read_to_string(&log).unwrap().contains(&quoted)
+            {
+                assert!(Instant::now() < deadline, "missing commentary");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let cli_pid = fs::read_to_string(dir.join("ready")).unwrap();
+            assert_eq!(unsafe { libc::kill(cli_pid.trim().parse().unwrap(), libc::SIGTERM) }, 0);
+        }
+        assert_eq!(wait_for_exit(&mut child).code(), Some(if finish { 0 } else { 143 }));
+        let release = JournalEntry::Released {
+            at: chrono::Utc::now(),
+            number: 7,
+            outcome: "skipped".into(),
+            reason: Some("ci_pending".into()),
+        };
+        let (outcome, row) = project_log(&log, SWEEP, vec![release]);
+        assert_eq!(outcome.evaluated_head.as_ref(), finish.then_some(&head));
+        assert_eq!(row.reason.as_deref(), Some(if finish { "held" } else { "ci_pending" }));
+    }
 }
 
 #[test]

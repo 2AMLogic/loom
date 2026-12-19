@@ -1271,20 +1271,17 @@ if [[ "$CODEX_DROP_PINNED_MODEL" == "true" ]]; then
 else
     CODEX_ARGS+=(${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"})
 fi
-# A plain Champion reply is the CLI's stdout. Keep it separate until stderr
-# has drained, even when the dispatcher's log uses one file for both streams.
-# The capture id distinguishes this launch from earlier logs quoted by a tool.
-# JSON mode already streams structured events and must remain live.
-_capture_reply=false
-_champion_reply=false
-_output_format=text
-if [[ "$_hook_role" == champion || "$PROMPT" == "/loom:champion "* ]]; then
-    _capture_reply=true
-    _champion_reply=true
+# Capture only the terminal stdout line of a plain Champion run. Structured
+# mode already identifies the reply, and older hosts can attest a text run's
+# successful exit without buffering or rewriting the CLI's output.
+_reply_format=""
+if [[ "$HAS_PROMPT" == true && -z "${LOOM_CODEX_NO_CAPTURE:-}" && -z "${LOOM_CODEX_NO_EXEC:-}" ]] &&
+    [[ "$_hook_role" == champion || "$PROMPT" == "/loom:champion "* ]]; then
+    _reply_format=capture
+    for _arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
+        case "$_arg" in --json|--experimental-json) _reply_format=json ;; esac
+    done
 fi
-for _arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
-    case "$_arg" in --json|--experimental-json) _output_format=json; _capture_reply=false ;; esac
-done
 if [[ "$HAS_PROMPT" == "true" && -f "${_SCRIPT_DIR}/lib/expand-role-prompt.sh" ]]; then
     # shellcheck source=lib/expand-role-prompt.sh
     source "${_SCRIPT_DIR}/lib/expand-role-prompt.sh"
@@ -1299,6 +1296,19 @@ fi
 [[ "$HAS_PROMPT" != "true" ]] || CODEX_ARGS+=(${LOOM_RESUME_SESSION_ID:+"$LOOM_RESUME_SESSION_ID"} "$PROMPT")
 # The resume identity is consumed (argv above); a nested spawn must not inherit it (#10830).
 unset LOOM_RESUME_SESSION_ID LOOM_RESUME_PROMPT
+
+if [[ "$_reply_format" == capture ]]; then
+    _capture_id="$$-$RANDOM-$RANDOM-$RANDOM"
+    # requires-daemon: session-exec optional — older hosts use completion-bound text.
+    if [[ "$CODEX_SESSION_EXEC" == true ]]; then
+        "${LOOM_DAEMON_SELF_BIN:-loom-daemon}" session-exec host --codex-stdout-id probe --help >/dev/null 2>&1 || _reply_format=text
+    else
+        _capture_bin="$(loom_resolve_self_daemon_bin 2>/dev/null)" || _capture_bin=""
+        if [[ -z "$_capture_bin" ]] || ! "$_capture_bin" session-exec capture-codex --help >/dev/null 2>&1; then
+            _reply_format=text
+        fi
+    fi
+fi
 
 # --- Session-exec invocation assembly (issue #6926) ---
 # Bare-metal: `codex <CODEX_ARGS...>`. Session-exec: `docker exec <container>
@@ -1351,6 +1361,7 @@ if [[ "$CODEX_SESSION_EXEC" == "true" ]]; then
     # journal writes (a Judge's `forge verdict-labels --sha`) inside the
     # container.
     for _v in LOOM_ROLE LOOM_RUNTIME LOOM_TERMINAL_ID LOOM_SWEEP_ID LOOM_WORKTREE_PATH LOOM_WORKTREE_ROOT LOOM_PROJECT_ROOT LOOM_SWEEP_CLAIM_OWNED LOOM_SWEEP_LEASE_RENEW_DISPATCHED GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL LOOM_ACCOUNT_NAME LOOM_ACCOUNT_PROVIDER LOOM_DAEMON_ITEM_ID LOOM_HOST_ID LOOM_LEASE_HOST_ID LOOM_LEASE_PUBLISH_HOSTNAME LOOM_ROLE_PR_LEASE_FILE LOOM_PICK_JOURNAL LOOM_ROLL_PAUSE_DIR LOOM_ROLL_PAUSE_BIN LOOM_MERGE_QUEUE_BROKER_REQUIRED CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG; do [[ -n "${!_v:-}" ]] && CODEX_INVOKE+=(--env "$_v=${!_v}"); done
+    [[ "$_reply_format" != capture ]] || CODEX_INVOKE+=(--codex-stdout-id "$_capture_id")
     CODEX_INVOKE+=(--)
 fi
 CODEX_INVOKE+=(codex ${CODEX_ARGS[@]+"${CODEX_ARGS[@]}"})
@@ -1458,56 +1469,25 @@ trap 'rm -f "$_stderr_file" "$_stderr_file.cancel"' EXIT
 # same line: a nested spawn's watcher would overwrite this session's handle.
 [[ -z "${LOOM_RESUME_HANDLE_FILE:-}" ]] || LOOM_CODEX_SANDBOX_MODE="${SANDBOX_MODE:-}" exec "$(loom_resolve_self_daemon_bin)" agent-resume capture-codex --stderr-file "$_stderr_file" --handle-file "$LOOM_RESUME_HANDLE_FILE" --watch-pid $$ --codex-home "${CODEX_HOME:-}" --account "${CODEX_PROFILE_NAME:-}" --container "${CODEX_SESSION_CONTAINER:-}" </dev/null >/dev/null 2>&1 & unset LOOM_RESUME_HANDLE_FILE
 
-# The supervised transport owns worker and descendant cleanup. Tap its stdout
-# beside the host so the host can still verify its launcher's ancestry.
-# The analysis copy normalizes horizontal whitespace, caps each line at
-# one byte past the status limit, and retains the last
-# nonblank line. An oversized line clears any earlier status. fd 3 below is
-# the pipe to tr, so tee never reopens or truncates the caller's output file.
-capture_session_reply() {
-    export LC_ALL=C
-    {
-        { tee /dev/fd/3 >&4; } 3>&1 \
-            | tr -s '\011\013\014\015 ' ' ' \
-            | cut -b 1-8193 \
-            | awk -v id="$_capture_id" 'NF { last = length($0) <= 8192 ? $0 : "" }
-                  END { printf "\n# LOOM_CODEX_STDOUT_BEGIN %s\n%s\n", id, last }' >&2
-    } 4>&1
-}
-
 run_direct_codex() {
     { "${CODEX_INVOKE[@]}" </dev/null 2>&1 1>&3 3>&- \
         | tee "$_stderr_file" >&2; } 3>&1
     return "${PIPESTATUS[0]}"
 }
 
-if [[ "$_capture_reply" == true && "$CODEX_SESSION_EXEC" != true ]]; then
-    # requires-daemon: session-exec optional — older binaries use the ordinary direct text log.
-    _capture_bin="$(loom_resolve_self_daemon_bin 2>/dev/null)" || _capture_bin=""
-    if [[ -z "$_capture_bin" ]] || ! "$_capture_bin" session-exec capture-codex --help >/dev/null 2>&1; then
-        _capture_reply=false
-    fi
-fi
-
 set +e
-if [[ "$_capture_reply" == true ]]; then
-    _capture_id="$$-$RANDOM-$RANDOM-$RANDOM"
-    echo "$_cli_start_marker stdout_capture=$_capture_id capture_lines=1" >&2
-elif [[ "$_champion_reply" == true ]]; then
-    echo "$_cli_start_marker output_format=$_output_format" >&2
-else
-    echo "$_cli_start_marker" >&2
-fi
+case "$_reply_format" in
+    capture) echo "$_cli_start_marker stdout_capture=$_capture_id capture_lines=1" >&2 ;;
+    text)    echo "$_cli_start_marker output_format=text completion_id=$_capture_id" >&2 ;;
+    json)    echo "$_cli_start_marker output_format=json" >&2 ;;
+    *)       echo "$_cli_start_marker" >&2 ;;
+esac
 if [[ "$CODEX_SESSION_EXEC" == "true" ]]; then
-    # The host verifies its parent, tees stderr, and owns worker cleanup. Keep
-    # the stdout reader beside it so neither the ancestry nor cancellation changes.
+    # Wait for the host itself. It owns the stdout relay, heartbeats and the
+    # worker cleanup acknowledgement, including when the caller stops reading.
     _session_cancelled=0
     trap '_wait_interrupted=true; _session_cancelled=143; : > "$_stderr_file.cancel"' TERM INT HUP
-    if [[ "$_capture_reply" == true ]]; then
-        LOOM_SESSION_STDERR_FILE="$_stderr_file" "${CODEX_INVOKE[@]}" </dev/null | capture_session_reply &
-    else
-        LOOM_SESSION_STDERR_FILE="$_stderr_file" "${CODEX_INVOKE[@]}" </dev/null &
-    fi
+    LOOM_SESSION_STDERR_FILE="$_stderr_file" "${CODEX_INVOKE[@]}" </dev/null &
     _session_pid=$!
     while true; do
         _wait_interrupted=false
@@ -1516,7 +1496,7 @@ if [[ "$CODEX_SESSION_EXEC" == "true" ]]; then
     done
     [[ "$_session_cancelled" -eq 0 ]] || _exit_code="$_session_cancelled"
     trap - TERM INT HUP
-elif [[ "$_capture_reply" == true ]]; then
+elif [[ "$_reply_format" == capture ]]; then
     "$_capture_bin" session-exec capture-codex --id "$_capture_id" --monitor "$_stderr_file" \
         -- "${CODEX_INVOKE[@]}" </dev/null
     _exit_code=$?
@@ -1524,8 +1504,12 @@ else
     run_direct_codex
     _exit_code=$?
 fi
-if [[ "$_capture_reply" == true && "$CODEX_SESSION_EXEC" == true && "$_exit_code" -eq 0 ]]; then
-    printf '# LOOM_CODEX_STDOUT_END %s\n' "$_capture_id" >&2
+if [[ "$_exit_code" -eq 0 ]]; then
+    if [[ "$_reply_format" == text ]]; then
+        printf '\n# LOOM_CODEX_TEXT_END %s\n' "$_capture_id" >&2
+    elif [[ "$_reply_format" == capture && "$CODEX_SESSION_EXEC" == true ]]; then
+        printf '# LOOM_CODEX_STDOUT_END %s\n' "$_capture_id" >&2
+    fi
 fi
 set -e
 
