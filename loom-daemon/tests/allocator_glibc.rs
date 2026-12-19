@@ -112,6 +112,18 @@ fn run_child(pin: &str) -> HashMap<String, String> {
             "--nocapture",
         ])
         .env("LOOM_GLIBC_CHURN_PIN", pin)
+        // The launcher's malloc tunables would change glibc's defaults for the control child
+        // and pre-empt the pin in the other; start both from the same known environment.
+        .env_remove("MALLOC_ARENA_MAX")
+        .env_remove("MALLOC_ARENA_TEST")
+        .env_remove("MALLOC_TOP_PAD_")
+        .env_remove("MALLOC_TRIM_THRESHOLD_")
+        .env_remove("MALLOC_MMAP_THRESHOLD_")
+        .env_remove("MALLOC_MMAP_MAX_")
+        .env_remove("MALLOC_PERTURB_")
+        .env_remove("MALLOC_CHECK_")
+        .env_remove("GLIBC_TUNABLES")
+        .env_remove("LD_PRELOAD")
         .stdin(Stdio::null())
         .output()
         .expect("run the churn child");

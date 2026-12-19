@@ -576,16 +576,15 @@ fn buckets(
         .collect()
 }
 
-/// At a fixed cadence, N samples cover N intervals, including the final sample's interval.
-fn sampled_span(first: i64, last: i64, interval_secs: Option<u64>) -> u64 {
-    let elapsed = u64::try_from(last.saturating_sub(first)).unwrap_or(0);
-    elapsed.saturating_add(interval_secs.unwrap_or(0))
+/// Seconds between the first and last observation of the process. Nothing vouches for the
+/// process after its last reading, so no sampling interval is credited beyond it.
+fn sampled_span(first: i64, last: i64) -> u64 {
+    u64::try_from(last.saturating_sub(first)).unwrap_or(0)
 }
 
 fn comparison_window(
     buckets: &[Bucket],
-    interval_secs: Option<u64>,
-    bucket_secs: u64,
+    post: &[&Sample],
 ) -> Result<ComparisonWindow, &'static str> {
     let mut counting = buckets.iter().filter(|b| b.counting);
     let (Some(first), Some(last)) = (counting.next(), counting.next_back()) else {
@@ -596,10 +595,17 @@ fn comparison_window(
     if counting.count() as u64 + 2 != bucket_count {
         return Err("a bucket between the first and last counting buckets is missing or too thin");
     }
-    let observed = sampled_span(first.first_epoch, last.last_epoch, interval_secs);
     Ok(ComparisonWindow {
-        // Crediting the last sample's cadence cannot create another reporting bucket.
-        span_secs: observed.min(bucket_count.saturating_mul(bucket_secs)),
+        // The reading that follows the last qualifying bucket (the post-warm-up samples are
+        // gap-free whenever a verdict is given) proves the process lived to that instant;
+        // without one, the last reading is the end of what was observed.
+        span_secs: sampled_span(
+            first.first_epoch,
+            post.iter()
+                .map(|s| s.epoch)
+                .find(|e| *e > last.last_epoch)
+                .unwrap_or(last.last_epoch),
+        ),
         net_rss_mib: last.rss_median - first.rss_median,
     })
 }
@@ -630,7 +636,7 @@ fn build_report(
     let last_epoch = samples.last().map(|s| s.epoch);
     let interval_secs = capture.meta.interval_secs.filter(|i| *i > 0);
     let span_secs = match (first_epoch, last_epoch) {
-        (Some(a), Some(b)) => sampled_span(a, b, interval_secs),
+        (Some(a), Some(b)) => sampled_span(a, b),
         _ => 0,
     };
     let (gap_count, longest_gap_secs) = gaps(samples, interval_secs);
@@ -668,7 +674,7 @@ fn build_report(
     let post_owned: Vec<Sample> = post.iter().map(|s| **s).collect();
     let (post_gaps, post_longest_gap_secs) = gaps(&post_owned, interval_secs);
     let buckets = buckets(&post, origin, interval_secs, opts);
-    let comparison = comparison_window(&buckets, interval_secs, opts.bucket_secs);
+    let comparison = comparison_window(&buckets, &post);
     let slope_mib_per_hour = slope_per_hour(
         &post
             .iter()
@@ -1106,7 +1112,7 @@ mod tests {
     }
 
     #[test]
-    fn the_final_interval_cannot_extend_the_window_beyond_its_buckets() {
+    fn the_final_interval_is_not_credited_beyond_the_last_observation() {
         let opts = Options {
             warmup_secs: 0,
             bucket_secs: 60,
@@ -1116,8 +1122,38 @@ mod tests {
         let mut capture = parse_tsv(&probe(T0, Some(T0), 60, 2, "# done rows=2\n", flat)).unwrap();
         capture.samples[1].epoch = T0 + 110;
         let (report, verdict) = summarise(&capture, None, None, &opts);
-        assert_eq!(report.comparison.unwrap().span_secs, 120);
+        assert_eq!(report.comparison.unwrap().span_secs, 110);
         assert!(matches!(verdict, Verdict::Inconclusive(_)));
+    }
+
+    #[test]
+    fn a_short_lived_pid_is_not_credited_a_final_interval() {
+        // Rows at ages 0, 3 and 6 s: the process was never seen at 9 s.
+        let opts = Options {
+            warmup_secs: 0,
+            bucket_secs: 3,
+            min_duration_secs: 9,
+            ..opts()
+        };
+        let capture = parse_tsv(&probe(T0, Some(T0), 3, 3, "# done rows=3\n", flat)).unwrap();
+        let (report, verdict) = summarise(&capture, None, None, &opts);
+        assert_eq!(report.comparison.unwrap().span_secs, 6);
+        assert!(matches!(verdict, Verdict::Inconclusive(_)), "{verdict:?}");
+    }
+
+    #[test]
+    fn a_closing_reading_in_the_next_bucket_ends_the_window() {
+        // The reading at age 3600 s shifts one second late: the next bucket's first reading
+        // still proves the process lived through the end of the sixth bucket.
+        let mut capture = seven_hours(flat);
+        for s in &mut capture.samples {
+            if s.epoch == T0 + 600 + 3600 {
+                s.epoch += 1;
+            }
+        }
+        let (report, verdict) = summarise(&capture, None, None, &opts());
+        assert!(report.comparison.unwrap().span_secs >= 6 * 3600);
+        assert_eq!(verdict, Verdict::WithinTolerance);
     }
 
     #[test]
