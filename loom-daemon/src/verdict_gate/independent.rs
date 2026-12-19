@@ -115,6 +115,24 @@ pub struct DispatchRecord {
     pub comment: u64,
 }
 
+/// The session and runtime on a lease that could bind a verdict. The proof
+/// also requires a trusted App author and an earlier comment id. Pruning
+/// uses the same marker grammar to retain potential bindings.
+pub(crate) fn dispatch_identity(body: &str) -> Option<(&str, String)> {
+    use crate::sweep_registry::step_lease_owner::{role_lease_fields, RoleLeaseKind};
+
+    let mut fields = role_lease_fields(body)?;
+    if fields.kind == RoleLeaseKind::Yield
+        || fields.role != "judge"
+        || !fields.sweep.starts_with(JUDGE_STEP_PREFIX)
+        || fields.rest.next() != Some("step=judge")
+    {
+        return None;
+    }
+    let runtime = token(fields.rest.next()?.strip_prefix("runtime="))?;
+    Some((fields.sweep, runtime))
+}
+
 /// The daemon's Judge dispatch records among `comments`, by session (sweep)
 /// id: every App-authored `loom:pr-lease` / `loom:pr-lease-released` comment
 /// of role `judge`, `step=judge` and a `runtime=` token, whose sweep is a
@@ -123,7 +141,6 @@ pub struct DispatchRecord {
 /// are not records. Pure.
 #[must_use]
 pub fn dispatch_records(comments: &[Value]) -> BTreeMap<String, BTreeSet<DispatchRecord>> {
-    use crate::sweep_registry::step_lease_owner::{role_lease_fields, RoleLeaseKind};
     let mut out: BTreeMap<String, BTreeSet<DispatchRecord>> = BTreeMap::new();
     for c in comments {
         let by_app = c
@@ -138,27 +155,10 @@ pub fn dispatch_records(comments: &[Value]) -> BTreeMap<String, BTreeSet<Dispatc
         if !by_app {
             continue;
         }
-        let Some(f) = role_lease_fields(body) else {
+        let Some((session, runtime)) = dispatch_identity(body) else {
             continue;
         };
-        if f.kind == RoleLeaseKind::Yield
-            || f.role != "judge"
-            || !f.sweep.starts_with(JUDGE_STEP_PREFIX)
-        {
-            continue;
-        }
-        let mut rest = f.rest;
-        if rest.next() != Some("step=judge") {
-            continue;
-        }
-        let Some(runtime) = rest
-            .next()
-            .and_then(|t| t.strip_prefix("runtime="))
-            .and_then(|r| token(Some(r)))
-        else {
-            continue;
-        };
-        out.entry(f.sweep.to_string())
+        out.entry(session.to_string())
             .or_default()
             .insert(DispatchRecord {
                 runtime,
@@ -203,7 +203,7 @@ fn waiting_protected_head(bodies: &[String]) -> Option<String> {
 
 /// The verdict writer only needs protected-review evidence while the PR is
 /// approved and held. Champion may have released the hold between reads.
-pub(super) fn approved_hold_labels(labels: &[String]) -> bool {
+pub(crate) fn approved_hold_labels(labels: &[String]) -> bool {
     let has = |want: &str| labels.iter().any(|label| label == want);
     has("loom:pr")
         && crate::work_finder::is_blocked_hold(labels)
@@ -288,6 +288,9 @@ pub fn own_runtime() -> Option<String> {
 /// `None` when there is none or either field is unknown or malformed.
 #[must_use]
 pub fn attribution(body: &str) -> Option<Attribution> {
+    if !body.contains(RUNTIME_MARKER) {
+        return None;
+    }
     let re = regex::Regex::new(
         r"<!-- loom:verdict-runtime runtime=([A-Za-z0-9._:-]+) session=([A-Za-z0-9._:-]+) -->",
     )
@@ -301,12 +304,23 @@ pub fn attribution(body: &str) -> Option<Attribution> {
 
 /// The runtime and session a comment's attribution names, if any.
 #[must_use]
-pub(super) fn comment_attribution(record: &Value) -> Option<Attribution> {
+pub(crate) fn comment_attribution(record: &Value) -> Option<Attribution> {
     let body = record.get("body")?.as_str()?;
     match confirm_approval(body) {
         Some(pending) => attribution(&pending),
         None => attribution(body),
     }
+}
+
+/// Only the releasing Judge's pending approval at this head needs a fresh
+/// comment body. Other sessions and older heads have their own accounting.
+pub(crate) fn pending_approval_by(record: &Value, head: &str, reviewer: &Reviewer<'_>) -> bool {
+    record["body"].as_str().is_some_and(approval_pending)
+        && comment_attribution(record).is_some_and(|a| {
+            a.session == reviewer.session && Some(a.runtime.as_str()) == reviewer.runtime
+        })
+        && super::latest_marker_for(std::slice::from_ref(record), head)
+            .is_some_and(|m| m.verdict == VerdictKind::Approved)
 }
 
 /// Whether two runtimes are both known and differ: the only case in which a
@@ -438,9 +452,27 @@ pub fn prove(comments: Option<&[Value]>, live_head: Option<&str>, reviewed: Opti
             };
         }
     }
-    let Ok(re) = regex::Regex::new(VERDICT_RE) else {
+    let Some(evidence) = accepted_approvals(comments, &head) else {
         return Proof::Unread("the verdict marker pattern did not compile".into());
     };
+    proof_from_approvals(head, evidence)
+}
+
+/// The proof's accepted, dispatch-bound sessions before collapsing them by
+/// runtime. A pass can deliver an accepted approval on an already-counted
+/// runtime while the overall proof still needs another runtime.
+struct ApprovalEvidence {
+    sessions: BTreeMap<String, (String, Option<u64>)>,
+    approvals: usize,
+    superseded_by: Option<String>,
+    unattributed: usize,
+    retries: usize,
+    conflicted: usize,
+    unbound: BTreeSet<String>,
+}
+
+fn accepted_approvals(comments: &[Value], head: &str) -> Option<ApprovalEvidence> {
+    let re = regex::Regex::new(VERDICT_RE).ok()?;
     // Oldest first. A listing with ids is ordered by them (forge order, no
     // clock); one without keeps the listing's own order.
     let mut ordered: Vec<&Value> = comments.iter().collect();
@@ -456,7 +488,7 @@ pub fn prove(comments: Option<&[Value]>, live_head: Option<&str>, reviewed: Opti
         let Some(body) = c.get("body").and_then(Value::as_str) else {
             continue;
         };
-        let (approved, rejected) = verdicts_at(body, &head, &re);
+        let (approved, rejected) = verdicts_at(body, head, &re);
         let id = c.get("id").and_then(Value::as_u64);
         if rejected {
             // A same-head changes-requested supersedes every approval before
@@ -509,6 +541,27 @@ pub fn prove(comments: Option<&[Value]>, live_head: Option<&str>, reviewed: Opti
         }
         ok
     });
+    Some(ApprovalEvidence {
+        sessions,
+        approvals: approvals.len(),
+        superseded_by,
+        unattributed,
+        retries,
+        conflicted: conflicted.len(),
+        unbound,
+    })
+}
+
+fn proof_from_approvals(head: String, evidence: ApprovalEvidence) -> Proof {
+    let ApprovalEvidence {
+        sessions,
+        approvals,
+        superseded_by,
+        unattributed,
+        retries,
+        conflicted,
+        unbound,
+    } = evidence;
     // The first approving session of each runtime (lowest comment id).
     let mut by_runtime: BTreeMap<String, CountedReview> = BTreeMap::new();
     for (session, (runtime, id)) in &sessions {
@@ -542,11 +595,8 @@ pub fn prove(comments: Option<&[Value]>, live_head: Option<&str>, reviewed: Opti
     if retries > 0 {
         notes.push(format!("{retries} same-session retr(y/ies) collapsed into one review"));
     }
-    if !conflicted.is_empty() {
-        notes.push(format!(
-            "{} session(s) recorded two runtimes and count for nothing",
-            conflicted.len()
-        ));
+    if conflicted > 0 {
+        notes.push(format!("{conflicted} session(s) recorded two runtimes and count for nothing"));
     }
     if !unbound.is_empty() {
         notes.push(format!(
@@ -562,7 +612,7 @@ pub fn prove(comments: Option<&[Value]>, live_head: Option<&str>, reviewed: Opti
         ));
     }
     let lead = match (runtimes.as_slice(), &superseded_by) {
-        ([], Some(id)) if approvals.is_empty() => format!(
+        ([], Some(id)) if approvals == 0 => format!(
             "superseded: the changes-requested verdict in comment {id} at {head} supersedes \
              every earlier approval; awaiting-review"
         ),
@@ -630,7 +680,11 @@ pub struct SecondReview {
 /// superseding rejection never requests one. Dispatch rechecks the live head.
 #[must_use]
 pub fn second_review_wanted(comments: &[Value], hold_head: &str) -> Option<SecondReview> {
-    match prove(Some(comments), Some(hold_head), None) {
+    wanted_review(prove(Some(comments), Some(hold_head), None))
+}
+
+fn wanted_review(proof: Proof) -> Option<SecondReview> {
+    match proof {
         Proof::Incomplete {
             head,
             runtimes,
@@ -644,6 +698,72 @@ pub fn second_review_wanted(comments: &[Value], hold_head: &str) -> Option<Secon
             })
         }
         _ => None,
+    }
+}
+
+/// What a Judge pass on a held approval owes the protected second review at
+/// its end (#17488). The dispatcher's question
+/// ([`second_review_wanted`]) is asked of the same trusted comments, with
+/// one answer added for the pass itself: its own bound approval of the head
+/// is a pass that delivered, whatever the proof still lacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecondReviewDebt {
+    /// The review is still owed at this head: a pass that ran and ended here
+    /// reached no second verdict.
+    Wanted,
+    /// Nothing is owed: this pass's own bound approval stands, the proof is
+    /// complete, or the hold no longer waits at this head.
+    Settled,
+    /// The evidence could not be read: neither a miss nor a delivery.
+    Unread(String),
+}
+
+/// The session whose Judge pass is ending, as its lease records it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reviewer<'a> {
+    /// The dispatch id (`sweep=`): `step-judge-<pr>-<epoch>` for a daemon
+    /// step, anything else for an attended session.
+    pub session: &'a str,
+    /// The runtime the daemon admitted for the session (`runtime=` on its
+    /// pre-claimed lease); `None` for an attended session, whose approval
+    /// nothing binds.
+    pub runtime: Option<&'a str>,
+}
+
+/// What the Judge pass of `reviewer` still owes the protected second review
+/// at `head` (#17488), from the PR's trusted comments (`None` when they
+/// could not be read). Nothing is owed unless Champion's hold waits at that
+/// very head: a head that moved, or a hold reassessed since, follows its own
+/// path. Pure.
+#[must_use]
+pub fn second_review_debt(
+    comments: Option<&[Value]>,
+    head: &str,
+    reviewer: &Reviewer<'_>,
+) -> SecondReviewDebt {
+    let Some(comments) = comments else {
+        return SecondReviewDebt::Unread("the PR's trusted comments could not be read".into());
+    };
+    let bodies = crate::comment_trust::records::bodies(comments);
+    let Some(waiting) = waiting_protected_head(&bodies) else {
+        return SecondReviewDebt::Settled;
+    };
+    if !same_sha(&waiting, head) {
+        return SecondReviewDebt::Settled;
+    }
+    let Some(evidence) = accepted_approvals(comments, head) else {
+        return SecondReviewDebt::Unread("the verdict marker pattern did not compile".into());
+    };
+    if evidence
+        .sessions
+        .get(reviewer.session)
+        .is_some_and(|(runtime, _)| Some(runtime.as_str()) == reviewer.runtime)
+    {
+        return SecondReviewDebt::Settled;
+    }
+    match wanted_review(proof_from_approvals(head.to_string(), evidence)) {
+        Some(_) => SecondReviewDebt::Wanted,
+        None => SecondReviewDebt::Settled,
     }
 }
 
