@@ -2,7 +2,7 @@
 //! No PID files or account-wide cancellation: Linux subreaping keeps even
 //! setsid/double-fork descendants owned until they have all been reaped.
 
-mod capture_claude;
+mod capture_reply;
 mod claude;
 pub(crate) use claude::{verified_container as verified_claude_container, EXPECTED_CONTAINER_ENV};
 mod host;
@@ -65,7 +65,9 @@ pub enum SessionExecCommand {
     /// Run the Claude adapter in the host-selected account's persistent seat.
     ClaudeSeat(claude::Args),
     /// Stream a Claude print-mode invocation and record its last stdout line.
-    CaptureClaude(capture_claude::Args),
+    CaptureClaude(capture_reply::Args),
+    /// Stream a direct Codex invocation and record its last stdout line.
+    CaptureCodex(capture_reply::Args),
     /// Run the native dispatcher (`spawn-worker.sh`) in the named OpenCode
     /// seat's persistent container (issue #14370).
     ///
@@ -120,7 +122,8 @@ impl SessionExecCommand {
                 Ok(0)
             }
             Self::ClaudeSeat(args) => claude::run(args),
-            Self::CaptureClaude(args) => capture_claude::run(args),
+            Self::CaptureClaude(args) => capture_reply::run(capture_reply::Runtime::Claude, args),
+            Self::CaptureCodex(args) => capture_reply::run(capture_reply::Runtime::Codex, args),
             Self::OpenCodeSeat(args) => opencode::run(args),
             Self::Host(args) => crate::tokens_pool::private_workspace::transport::run(args),
             Self::Posture(args) => Ok(posture::run(&args)),

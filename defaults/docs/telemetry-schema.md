@@ -3383,6 +3383,10 @@ The span close, `pass.verdict`, and local ledger settlement use the same
 terminal reply reader (#17410). The launcher identifies the runtime and
 output format. Structured launches decode replies from their runtime's
 events, and text launches read the last nonblank line of the reply as text.
+For Codex events that carry a message phase, only `final_answer` supplies a
+reply. An interruption after `commentary` leaves the outcome missing, so a
+typed journal release can still supply the verdict. Older events without a
+phase use their completed agent message.
 Prose after a status line makes that status nonterminal. If no journal
 evidence supplies an outcome, the verdict reports `no_step_line`. Older
 logs without a format marker use the legacy reader. In Claude JSON mode,
@@ -3390,10 +3394,13 @@ the reply comes from the result object or the final result in a verbose
 event array. Plain Claude Champion launches use `session-exec capture-claude`
 to forward stdout live and bind the last stdout line of a successful attempt
 to the launch ID. The same command feeds the retry monitor for wrapped
-launches. Direct launches leave process-group cleanup to their caller. Older
-binaries that lack capture still run Claude and record the ordinary text log.
-Plain Codex also forwards stdout live. Both capture paths announce the ID
-before the CLI starts and retain up to 8 KiB of terminal evidence. Codex
+launches. Direct Codex launches use `session-exec capture-codex` to stream
+stdout and mirror stderr to the launcher's transcript monitor. At CLI exit,
+both direct capture commands close inherited writers and drain queued output.
+Cancellation can reach the CLI while its caller has paused the output reader.
+Direct launches leave process-group cleanup to their caller. Older binaries
+without the capture command use the ordinary text log. Both capture paths
+announce the ID before the CLI starts and retain up to 8 KiB of terminal evidence. Codex
 normalizes horizontal whitespace for the capture. The matching fences let the
 reader find the reply even when command output repeats a dispatch header.
 An oversized terminal line supersedes any earlier status. Empty or incomplete

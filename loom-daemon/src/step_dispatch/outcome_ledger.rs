@@ -569,7 +569,14 @@ fn reply_event<'a>(event: &'a serde_json::Value, runtime: Option<&str>) -> Reply
         },
         Some("codex") => match kind {
             Some("item.completed") if event["item"]["type"] == "agent_message" => {
-                event["item"]["text"].as_str().into()
+                let item = &event["item"];
+                // Older Codex events have no phase. A phased message that
+                // precedes a final answer cannot settle an interrupted turn.
+                if item["phase"].is_null() || item["phase"] == "final_answer" {
+                    item["text"].as_str().into()
+                } else {
+                    Boundary
+                }
             }
             Some(
                 "thread.started" | "turn.started" | "turn.failed" | "item.started" | "item.updated"

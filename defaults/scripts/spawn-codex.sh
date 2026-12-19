@@ -1458,12 +1458,13 @@ trap 'rm -f "$_stderr_file" "$_stderr_file.cancel"' EXIT
 # same line: a nested spawn's watcher would overwrite this session's handle.
 [[ -z "${LOOM_RESUME_HANDLE_FILE:-}" ]] || LOOM_CODEX_SANDBOX_MODE="${SANDBOX_MODE:-}" exec "$(loom_resolve_self_daemon_bin)" agent-resume capture-codex --stderr-file "$_stderr_file" --handle-file "$LOOM_RESUME_HANDLE_FILE" --watch-pid $$ --codex-home "${CODEX_HOME:-}" --account "${CODEX_PROFILE_NAME:-}" --container "${CODEX_SESSION_CONTAINER:-}" </dev/null >/dev/null 2>&1 & unset LOOM_RESUME_HANDLE_FILE
 
-# Tee stdout to the caller immediately. Only the analysis copy passes through
-# the text filters: normalize horizontal whitespace (including a long blank
-# line), cap each line at one byte past the status limit, and retain the last
+# The supervised transport owns worker and descendant cleanup. Tap its stdout
+# beside the host so the host can still verify its launcher's ancestry.
+# The analysis copy normalizes horizontal whitespace, caps each line at
+# one byte past the status limit, and retains the last
 # nonblank line. An oversized line clears any earlier status. fd 3 below is
 # the pipe to tr, so tee never reopens or truncates the caller's output file.
-capture_codex_reply() {
+capture_session_reply() {
     export LC_ALL=C
     {
         { tee /dev/fd/3 >&4; } 3>&1 \
@@ -1480,9 +1481,17 @@ run_direct_codex() {
     return "${PIPESTATUS[0]}"
 }
 
+if [[ "$_capture_reply" == true && "$CODEX_SESSION_EXEC" != true ]]; then
+    # requires-daemon: session-exec optional — older binaries use the ordinary direct text log.
+    _capture_bin="$(loom_resolve_self_daemon_bin 2>/dev/null)" || _capture_bin=""
+    if [[ -z "$_capture_bin" ]] || ! "$_capture_bin" session-exec capture-codex --help >/dev/null 2>&1; then
+        _capture_reply=false
+    fi
+fi
+
 set +e
 if [[ "$_capture_reply" == true ]]; then
-    _capture_id="${_stderr_file##*/}"
+    _capture_id="$$-$RANDOM-$RANDOM-$RANDOM"
     echo "$_cli_start_marker stdout_capture=$_capture_id capture_lines=1" >&2
 elif [[ "$_champion_reply" == true ]]; then
     echo "$_cli_start_marker output_format=$_output_format" >&2
@@ -1495,7 +1504,7 @@ if [[ "$CODEX_SESSION_EXEC" == "true" ]]; then
     _session_cancelled=0
     trap '_wait_interrupted=true; _session_cancelled=143; : > "$_stderr_file.cancel"' TERM INT HUP
     if [[ "$_capture_reply" == true ]]; then
-        LOOM_SESSION_STDERR_FILE="$_stderr_file" "${CODEX_INVOKE[@]}" </dev/null | capture_codex_reply &
+        LOOM_SESSION_STDERR_FILE="$_stderr_file" "${CODEX_INVOKE[@]}" </dev/null | capture_session_reply &
     else
         LOOM_SESSION_STDERR_FILE="$_stderr_file" "${CODEX_INVOKE[@]}" </dev/null &
     fi
@@ -1508,13 +1517,14 @@ if [[ "$CODEX_SESSION_EXEC" == "true" ]]; then
     [[ "$_session_cancelled" -eq 0 ]] || _exit_code="$_session_cancelled"
     trap - TERM INT HUP
 elif [[ "$_capture_reply" == true ]]; then
-    run_direct_codex | capture_codex_reply
+    "$_capture_bin" session-exec capture-codex --id "$_capture_id" --monitor "$_stderr_file" \
+        -- "${CODEX_INVOKE[@]}" </dev/null
     _exit_code=$?
 else
     run_direct_codex
     _exit_code=$?
 fi
-if [[ "$_capture_reply" == true && "$_exit_code" -eq 0 ]]; then
+if [[ "$_capture_reply" == true && "$CODEX_SESSION_EXEC" == true && "$_exit_code" -eq 0 ]]; then
     printf '# LOOM_CODEX_STDOUT_END %s\n' "$_capture_id" >&2
 fi
 set -e
