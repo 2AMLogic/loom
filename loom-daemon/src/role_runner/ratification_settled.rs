@@ -52,7 +52,7 @@
 //! marked Complete under that session.
 
 use super::ratification_attempts::{lock, LaneMemory};
-use super::ratification_lane::{builder_sessions, missing_keys, OpenPr, PrSource};
+use super::ratification_lane::{builder_sessions, missing_keys, OpenPr, PrSource, Settled};
 use crate::champion_hold::ratification::{self, ChangedFile, Comment, Verdict};
 use chrono::{DateTime, TimeDelta, Utc};
 use std::cell::{Cell, RefCell};
@@ -259,6 +259,10 @@ pub(super) struct Remembered<'a> {
     settled: Cell<usize>,
     /// PRs with at least one forge read this pass.
     read: RefCell<HashSet<u64>>,
+    /// `pr` -> what memory answered its file list with this pass, with no
+    /// forge read (#17492). Selection reads an empty list for a settled
+    /// `Clear` and a settled `Complete` alike; this is what tells them apart.
+    answered: RefCell<HashMap<u64, Settled>>,
 }
 
 impl<'a> Remembered<'a> {
@@ -278,6 +282,7 @@ impl<'a> Remembered<'a> {
             listed: RefCell::default(),
             settled: Cell::new(0),
             read: RefCell::default(),
+            answered: RefCell::default(),
         }
     }
 
@@ -346,6 +351,7 @@ impl PrSource for Remembered<'_> {
     fn files(&self, pr: u64, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
         let Some((head, base)) = self.listed_at(pr) else {
             self.read.borrow_mut().insert(pr);
+            self.answered.borrow_mut().remove(&pr);
             return self.inner.files(pr, hold);
         };
         let now = (self.clock)();
@@ -358,15 +364,23 @@ impl PrSource for Remembered<'_> {
         let recalled = lock(self.memory).settled.recall(&at, hold, now);
         match recalled {
             // No file to scan is `Clear` to selection: the PR is passed over
-            // and its comments are not read.
-            Recall::Clear | Recall::Complete => {
+            // and its comments are not read. Which of the two it was stays
+            // answerable through [`PrSource::settled`] (#17492).
+            Recall::Clear => {
                 self.settled.set(self.settled.get() + 1);
+                self.answered.borrow_mut().insert(pr, Settled::Clear);
+                return Ok(Vec::new());
+            }
+            Recall::Complete => {
+                self.settled.set(self.settled.get() + 1);
+                self.answered.borrow_mut().insert(pr, Settled::Complete);
                 return Ok(Vec::new());
             }
             Recall::Hold(files) => return Ok(files),
             Recall::Unknown => {}
         }
         self.read.borrow_mut().insert(pr);
+        self.answered.borrow_mut().remove(&pr);
         // An `Err` returns here with nothing kept; so does a PR without a
         // base (`settle` keeps nothing it cannot key).
         let files = self.inner.files(pr, hold)?;
@@ -403,6 +417,10 @@ impl PrSource for Remembered<'_> {
 
     fn read_failure(&self, pr: u64, path: &str) -> Option<String> {
         self.inner.read_failure(pr, path)
+    }
+
+    fn settled(&self, pr: u64) -> Option<Settled> {
+        self.answered.borrow().get(&pr).copied()
     }
 
     fn nwo(&self) -> Option<&str> {

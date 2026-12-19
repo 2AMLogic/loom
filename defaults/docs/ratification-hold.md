@@ -41,11 +41,16 @@ does a bare `Status: Proposed`. A fenced or quoted example of the phrase still
 holds: a false hold costs one operator comment, a false pass ratifies a spec.
 
 On a candidate path, a built-in or repository-configured phrase anywhere in the
-file always holds. The fallback checks a proposed or ratified status together
-with wording that links ratification to merge or approval. It skips a match
-only when the entire passage explicitly denies ratification by this merge or
-defers it to a separate PR, as in DR-015 (#15377). Mixed or ambiguous wording
-still holds, even when the denial and an affirmative declaration share a
+file always holds. The fallback checks a `Proposed`, `Ratified` or
+`Partially Ratified` status together with wording that links ratification to
+merge or approval. `Partially Ratified` is that status too (#17492): an
+operator ruling can ratify part of a record and leave the rest proposed, and
+the record's own clause still decides whether its merge is the ratification
+act — a partial status by itself holds nothing. The wording is read across a
+Markdown soft wrap, so a clause holds however an editor wrapped it. It skips a
+match only when the entire passage explicitly denies ratification by this
+merge or defers it to a separate PR, as in DR-015 (#15377). Mixed or ambiguous
+wording still holds, even when the denial and an affirmative declaration share a
 sentence. A period after a word such as `Inc.` can belong to an abbreviation.
 The scanner keeps the hold if a denial starts after such a period, unless the
 preceding passage ends with the status field or is itself a recognized denial

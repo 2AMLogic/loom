@@ -4689,10 +4689,16 @@ mod bound {
 
     // ---- #16859: one span per key outcome ----------------------------------
 
-    /// The lane's two span names: one `ratification_lane.key` per key
-    /// decision, and one `ratification_lane.post_failed` per counted post
-    /// failure (#15329).
-    const LANE_SPANS: [&str; 2] = ["ratification_lane.key", "ratification_lane.post_failed"];
+    /// The lane's own span names: one `ratification_lane.key` per key
+    /// decision, one `ratification_lane.post_failed` per counted post
+    /// failure (#15329) and one `ratification_lane.select` per PR selection
+    /// decided (#17492). The last is read through [`rows_of`] by name, so
+    /// the per-key assertions below are untouched by it.
+    const LANE_SPANS: [&str; 3] = [
+        "ratification_lane.key",
+        "ratification_lane.post_failed",
+        "ratification_lane.select",
+    ];
 
     /// Every span `f` emitted, each of the lane's own and a sampled root.
     fn lane_spans_of<T>(f: impl FnOnce() -> T) -> Vec<crate::telemetry::trace::SpanRecord> {

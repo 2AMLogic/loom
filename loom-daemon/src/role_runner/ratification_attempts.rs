@@ -372,7 +372,15 @@ pub struct LaneMemory {
     /// What selection settled about each `(repo, pr, head)`, so an unchanged
     /// PR is not read again on every tick (#15864).
     pub(super) settled: super::ratification_settled::SettledMemo,
+    /// The selection decision last recorded for each `(repo, pr, head)`, and
+    /// when: its `ratification_lane.select` span goes out on a change and at
+    /// a refresh ([`Self::record_decision`]), not on every tick (#17492).
+    decisions: HashMap<(String, u64, String), (String, DateTime<Utc>)>,
 }
+
+/// How long a PR's unchanged selection decision goes unrecorded before its
+/// `ratification_lane.select` span is emitted again (#17492).
+pub const DECISION_REFRESH_HOURS: i64 = 6;
 
 /// One key of one candidate PR, as the backoffs key it.
 #[derive(Debug, Clone, Copy)]
@@ -436,7 +444,34 @@ impl LaneMemory {
         self.pr_backoff.retain(|(r, pr, head, _), until| {
             *until > now && (r != repo || current.is_none_or(|c| c.contains(&(*pr, head.clone()))))
         });
+        self.decisions.retain(|(r, pr, head), _| {
+            r != repo || current.is_none_or(|c| c.contains(&(*pr, head.clone())))
+        });
         self.settled.prune(repo, now, at_bases);
+    }
+
+    /// Whether `pr`'s selection `decision` at `head_sha` is to be recorded
+    /// at `now`: it differs from the one last recorded, or that record is
+    /// [`DECISION_REFRESH_HOURS`] old. Remembers that it was either way.
+    pub fn record_decision(
+        &mut self,
+        repo: &str,
+        pr: u64,
+        head_sha: &str,
+        decision: &str,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let id = (repo.to_string(), pr, head_sha.to_ascii_lowercase());
+        let record = match self.decisions.get(&id) {
+            Some((last, at)) => {
+                last != decision || *at + TimeDelta::hours(DECISION_REFRESH_HOURS) <= now
+            }
+            None => true,
+        };
+        if record {
+            self.decisions.insert(id, (decision.to_string(), now));
+        }
+        record
     }
 
     /// Records kept for `path` because their save failed.

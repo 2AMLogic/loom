@@ -217,8 +217,10 @@ a candidate's dispatch withholds that PR's whole dispatch as `post_failed`,
 and a shed re-read right before a marker is posted withholds that key as
 `post_failed` ([below](#duplicate-mints-16859)), never reviewing or minting
 on an unread history. The next tick reads again.
-`ratification-lane status` reads the same endpoints as **Gate**: it is a
-report an operator acts on, not a pass, and takes any usable reader.
+`ratification-lane status` reads the same endpoints as **Gate** — and, for a
+head a key is missing at, the change list and head content its `LANE:` row is
+decided on: it is a report an operator acts on, not a pass, and takes any
+usable reader.
 
 The memory is per daemon. Every host that manages a repo still runs the lane
 over it, so each host reads a new head once.
@@ -654,6 +656,64 @@ here: `ratification_lane.post_failed`, with the same five attributes
 key per tick; the post-failure span is the event the operator's `count`
 ruling is measured by, one per failure.
 
+### Selection spans (#17492)
+
+The key span exists only for a PR selection made a candidate. A PR the gate
+held for keys but selection passed over — a decision record whose status the
+detector did not know — produced no span of any kind, so telemetry could say
+that the lane ran and keyed other repositories, and nothing about why it never
+looked at that head. Every open PR a pass's selection decides is therefore
+one `ratification_lane.select` span: an instant, its own root, through the
+ops sink, carrying
+
+| Attribute | Value |
+|---|---|
+| `loom.repo` | the repo under review, `owner/name` |
+| `loom.pr_number` | the PR |
+| `loom.head_sha` | the head the decision was made at, lowercase |
+| `loom.ratification.decision` | `eligible`, `clear`, `complete`, `unreadable` or `refused` |
+| `loom.ratification.decision_reason` | what qualifies it, absent when nothing does |
+
+`eligible` is a head that declares ratification with keys missing — the keys
+themselves, and what the attempt cap, a backoff or a session then did to each,
+are the per-key spans above. `clear` is the ratification hold's detector
+finding no declaration in the change list. `complete` is both keys marked.
+`unreadable` is a failed read (`files`, `content` or `comments`), and
+`refused` is the independence rule (`builder_session`). A `clear` or
+`complete` answered from the settled memory rather than read this tick carries
+`settled`; a `complete` read this tick carries `marked`. Closed tokens only:
+never a file path, a read failure's text, a session id or a comment body —
+`ratification-lane status <PR>` names those. The two keys are registered in
+the daemon's export allowlist and in the gateway collector's span
+`keep_keys` (both contract-tested).
+
+A span goes out when the recorded decision for a `(repo, pr, head)` changes
+and again after six hours, never once per PR per tick: an unchanged open PR
+is answered from memory on every tick between, and one span per tick per
+open PR would be the tick's volume again. To see why a head is not being
+keyed:
+
+```sql
+SELECT attributes_string['loom.repo'] AS repo,
+       attributes_string['loom.pr_number'] AS pr,
+       attributes_string['loom.head_sha'] AS head,
+       attributes_string['loom.ratification.decision'] AS decision,
+       attributes_string['loom.ratification.decision_reason'] AS reason,
+       count() AS records,
+       max(timestamp) AS last_seen
+FROM signoz_traces.signoz_index_v3
+WHERE name = 'ratification_lane.select'
+  AND attributes_string['loom.daemon.revision'] = '<deployed-sha>'
+  AND timestamp >= now() - INTERVAL 1 DAY
+GROUP BY repo, pr, head, decision, reason
+ORDER BY last_seen DESC
+```
+
+A head whose latest row is `clear` while `ratification-lane status` prints
+`GATE: HOLD` is the shape of #17492: the detector does not read the record's
+declaration, and the record's wording belongs in a detector test. A row of
+`unreadable` names which read to look at on the host that emitted it.
+
 ## Marker format
 
 The first line of the comment is the marker, in the one grammar every reader
@@ -796,10 +856,37 @@ anything, and it never releases a hold. If the PR head or the comment history
 cannot be read (including a torn later page or a malformed record), it reports
 the error and exits non-zero rather than guessing.
 
-Its two reads (`ratification.pr_head`, `ratification.pr_comments`) are
-**Gate** reads of the reader router, unlike the
-lane's own: the headroom reserve (`shedPct`) never sheds them, only a reader
-that is actually out of budget or withdrawn does (#15928).
+**What the lane would do** (#17492). The gate is the two keys' markers alone:
+an ordinary code PR with no key shows the same `GATE: HOLD` as a ratification
+PR, and a ratification PR can sit at that line for days when the lane's
+selection passes its head over. So while a key is missing the report also
+prints the lane's own decision for the head — `LANE:` — read by the rule a
+tick applies (the [flow](#flow) above), under the `--root` workspace's lane
+configuration and the same trust policy:
+
+```
+LANE: ELIGIBLE — spec/decision-records/DR-0001-target-spec.md: ratification-by-merge is declared at this head; the lane's selection would dispatch: ee, market.
+```
+
+| `LANE:` | What it means |
+|---|---|
+| `ELIGIBLE` | A changed candidate file declares ratification-by-merge (named), and these keys have no marker at the head: the lane's selection dispatches them. |
+| `not eligible` | The ratification hold's detector is `Clear`: no changed candidate file declares ratification-by-merge. The lane passes the head over whatever the gate says. |
+| `settled` | Both keys are marked at this head, whatever their verdicts: nothing is left to dispatch. |
+| `unknown` | A read failed — the change list, a candidate file's head content, or the trusted comment history, each named with why. The lane selects nothing it could not read and tries again on its next tick. |
+| `off` | The lane is not enabled in this workspace's configuration: no lane dispatches a key from here. |
+
+`ELIGIBLE` states the **head's** eligibility and never promises a launch. A
+key this host's ledger holds at the attempt cap is named on the row, and the
+cap prints in the attempt block below. What only the lane daemon holds is
+neither shown nor promised: a backoff and the settled verdicts live in its
+memory, and the independence rule reads its session id.
+
+Its reads — the PR record, the comment history and, while a key is missing,
+the change list with each candidate file's head content — are **Gate** reads
+of the reader router, unlike the lane's own: the headroom reserve (`shedPct`)
+never sheds them, only a reader that is actually out of budget or withdrawn
+does (#15928).
 
 After the gate it prints this host's [attempt bound](#attempt-bound-15315)
 for that head, read from the workspace's ledger with the same rule the lane
@@ -890,7 +977,7 @@ trusted markers at its **current head**:
 No operator sign-off is a gate fact (operator ruling 2026-12-03, #16708;
 #16711). The operator's control is the [post-merge veto](#the-post-merge-veto),
 not a review before the merge. `ratification-lane status` prints `GATE: PASS`
-when both keys approve, and `GATE: HOLD — waiting on: …` naming what is
+when both keys approve, or `GATE: HOLD — waiting on: …` naming what is
 missing, with a non-approving verdict quoted. The status command is a report:
 it exits non-zero only when something could not be read. The Champion
 ratification hold reads the same gate

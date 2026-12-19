@@ -143,9 +143,33 @@ pub const DEFAULT_PHRASES: [&str; 3] = [
 
 /// A `Status: Proposed|Ratified` line: a hold only when the file also carries
 /// a ratification clause ([`CLAUSE`]), so a bare status line never holds.
-pub(crate) const STATUS: &str = r"status:\s*(proposed|ratified)\b";
-/// "ratif…" within one clause of a merge / approval / operator.
+/// `Partially Ratified` is that status too (#17492): an operator ruling can
+/// ratify part of a record and leave the rest proposed, and the record's own
+/// clause still decides whether its merge is the ratification act.
+pub(crate) const STATUS: &str = r"status:\s*(proposed|ratified|partially[\s-]+ratified)\b";
+/// "ratif…" within one clause of a merge / approval / operator. The caller
+/// bounds a clause at sentence ends and opens its soft wraps first
+/// ([`unwrapped`]), so the same words match however an editor wrapped them
+/// (#17492).
 const CLAUSE: &str = r"ratif\w*[^.\n]{0,80}\b(merge|merging|merged|approv\w*|operator)\b";
+
+/// `passage` with its Markdown soft wraps opened to spaces (#17492): a line
+/// break that does not end a paragraph renders as a space, so a clause reads
+/// the same however it was wrapped. A blank line stays a break, so the
+/// clause-bound regex still cannot cross a paragraph.
+fn unwrapped(passage: &str) -> String {
+    let mut out = String::with_capacity(passage.len());
+    let mut lines = passage.lines().peekable();
+    while let Some(line) = lines.next() {
+        out.push_str(line);
+        match lines.peek() {
+            Some(next) if next.trim().is_empty() => out.push('\n'),
+            Some(_) => out.push(' '),
+            None => {}
+        }
+    }
+    out
+}
 
 /// Complete denials and deferrals in proposed decision records. Both anchors
 /// matter: a qualifier or a second declaration makes the passage ambiguous.
@@ -321,7 +345,7 @@ pub fn declares_ratification(content: &str, cfg: &Config) -> bool {
     }
     let clause = compile(CLAUSE);
     let holds = |previous: &str, passage: &str| {
-        if !clause.is_match(passage) {
+        if !clause.is_match(&unwrapped(passage)) {
             return false;
         }
         if !EXPLICIT_DEFERRAL.is_match(passage.trim()) {

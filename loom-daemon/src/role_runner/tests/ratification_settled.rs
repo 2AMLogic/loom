@@ -3,16 +3,17 @@
 //! positively read is ever kept.
 
 use crate::champion_hold::ratification::{self, ChangedFile, Comment};
-use crate::role_runner::ratification_attempts::{lock, LaneMemory};
+use crate::role_runner::ratification_attempts::{lock, LaneMemory, DECISION_REFRESH_HOURS};
 use crate::role_runner::ratification_dispatch::InstructionSource;
 use crate::role_runner::ratification_lane::{
     run_lane_stats_with, tick_span, CommentSink, Config, Key, KeyPost, LanePass, LaneState, OpenPr,
-    Pin, PrSource, TickOutcome,
+    Pin, PrSource, TickOutcome, KEY_DECISION, KEY_DECISION_REASON,
 };
 use crate::role_runner::ratification_settled::{
     verdict_until, PrAt, Recall, SettledMemo, COMPLETE_MINUTES, VERDICT_HOURS,
 };
 use crate::role_runner::{RoleInvocationRunner, RoleTickOutcome};
+use crate::telemetry::trace::{SpanName, SpanRecord};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::json;
 use std::cell::RefCell;
@@ -310,6 +311,137 @@ fn a_second_tick_over_unchanged_prs_reads_nothing_per_pr() {
         assert!(pass.results.is_empty());
     }
     assert!(r.calls.is_empty(), "no session for a complete or a clear PR");
+}
+
+/// #17492: a pass keeps a decision for every PR it looked at. The settled
+/// memory answers a PR whose keys are both marked with the same empty file
+/// list as a PR that declares nothing, and the decision still tells them
+/// apart. The `ratification_lane.select` span goes out when the recorded
+/// decision changes and again at a refresh — never once per PR per tick.
+#[test]
+fn decisions_name_every_pr_and_a_settled_complete_is_not_a_settled_clear() {
+    use crate::observability::ops::capture::capture;
+
+    let forge = Forge::default();
+    forge.open(1, HEAD, code(), vec![]);
+    forge.open(2, &"2".repeat(40), request(), both_keys(&"2".repeat(40)));
+    forge.open(3, &"3".repeat(40), request(), vec![]);
+    let bench = Bench::default();
+    let mut r = Runner::reviewing();
+    let tokens = |pass: &LanePass| -> Vec<(u64, &'static str, Option<&'static str>)> {
+        pass.decisions
+            .iter()
+            .map(|d| (d.pr, d.token(), d.reason()))
+            .collect()
+    };
+    let select_spans = |spans: &[SpanRecord]| -> Vec<(u64, String, Option<String>)> {
+        spans
+            .iter()
+            .filter(|s| s.name == SpanName::RatificationLaneSelect)
+            .map(|s| {
+                (
+                    s.attributes["loom.pr_number"].parse().unwrap(),
+                    s.attributes[KEY_DECISION].clone(),
+                    s.attributes.get(KEY_DECISION_REASON).cloned(),
+                )
+            })
+            .collect()
+    };
+
+    // Every PR read, every decision recorded once.
+    let (first, emitted) = capture(|| bench.pass(&forge, &mut r, mins(0)));
+    assert_eq!(first.settled, 0, "nothing was settled yet");
+    assert_eq!(
+        tokens(&first),
+        [
+            (1, "clear", None),
+            (2, "complete", Some("marked")),
+            (3, "eligible", None)
+        ]
+    );
+    assert_eq!(
+        select_spans(&emitted.spans),
+        [
+            (1, "clear".into(), None),
+            (2, "complete".into(), Some("marked".into())),
+            (3, "eligible".into(), None)
+        ],
+        "{:?}",
+        emitted.spans
+    );
+
+    // The next tick answers PRs 1 and 2 from memory and says so — a settled
+    // Complete is `complete`, never `clear`. PR 3's own posted keys settle
+    // only once they are read back, which is this tick's one read.
+    let (second, emitted) = capture(|| bench.pass(&forge, &mut r, mins(5)));
+    assert_eq!((second.read, second.settled), (1, 2));
+    assert_eq!(
+        tokens(&second),
+        [
+            (1, "clear", Some("settled")),
+            (2, "complete", Some("settled")),
+            (3, "complete", Some("marked")),
+        ]
+    );
+    assert_eq!(
+        select_spans(&emitted.spans),
+        [
+            (1, "clear".into(), Some("settled".into())),
+            (2, "complete".into(), Some("settled".into())),
+            (3, "complete".into(), Some("marked".into()))
+        ],
+        "each change from the read answer is recorded once"
+    );
+
+    // The tick after that reads nothing per PR; PR 3's answer is now from
+    // memory too, and that one change is the only record.
+    let (third, emitted) = capture(|| bench.pass(&forge, &mut r, mins(10)));
+    assert_eq!((third.read, third.settled), (0, 3));
+    assert_eq!(
+        tokens(&third),
+        [
+            (1, "clear", Some("settled")),
+            (2, "complete", Some("settled")),
+            (3, "complete", Some("settled"))
+        ]
+    );
+    assert_eq!(select_spans(&emitted.spans), [(3, "complete".into(), Some("settled".into()))]);
+    // An unchanged decision is not recorded again.
+    let (same, emitted) = capture(|| bench.pass(&forge, &mut r, mins(15)));
+    assert_eq!(tokens(&same), tokens(&third));
+    assert!(select_spans(&emitted.spans).is_empty(), "{:?}", emitted.spans);
+
+    // A new head is a new decision, recorded at once; its keys posted and
+    // read back, then answered from memory — each a change, each recorded.
+    forge.open(3, &"4".repeat(40), request(), vec![]);
+    let (moved, emitted) = capture(|| bench.pass(&forge, &mut r, mins(20)));
+    assert_eq!(tokens(&moved)[2], (3, "eligible", None));
+    assert_eq!(select_spans(&emitted.spans), [(3, "eligible".into(), None)]);
+    let (read_back, emitted) = capture(|| bench.pass(&forge, &mut r, mins(25)));
+    assert_eq!(tokens(&read_back)[2], (3, "complete", Some("marked")));
+    assert_eq!(select_spans(&emitted.spans), [(3, "complete".into(), Some("marked".into()))]);
+    let (quiet, emitted) = capture(|| bench.pass(&forge, &mut r, mins(30)));
+    assert_eq!(tokens(&quiet)[2], (3, "complete", Some("settled")));
+    assert_eq!(select_spans(&emitted.spans), [(3, "complete".into(), Some("settled".into()))]);
+
+    // After the refresh interval every decision is recorded again, and
+    // until then none is.
+    let (unchanged, emitted) = capture(|| bench.pass(&forge, &mut r, mins(35)));
+    assert_eq!(tokens(&unchanged), tokens(&quiet));
+    assert!(select_spans(&emitted.spans).is_empty());
+    let refresh = mins(35 + 60 * DECISION_REFRESH_HOURS);
+    let (refreshed, emitted) = capture(|| bench.pass(&forge, &mut r, refresh));
+    assert_eq!(tokens(&refreshed)[0], (1, "clear", Some("settled")));
+    assert_eq!(
+        select_spans(&emitted.spans),
+        [
+            (1, "clear".into(), Some("settled".into())),
+            (2, "complete".into(), Some("marked".into())),
+            (3, "complete".into(), Some("marked".into()))
+        ],
+        "{:?}",
+        emitted.spans
+    );
 }
 
 #[test]

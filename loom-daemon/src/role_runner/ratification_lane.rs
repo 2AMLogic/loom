@@ -43,6 +43,16 @@
 //! of those reads is booked measured — charged or failed, never
 //! `unmeasured` — and the caller gets the body alone.
 //!
+//! # What a pass decided (#17492)
+//!
+//! Every open PR a pass's selection decides is one [`Decision`]
+//! ([`find_candidates_decided`]) — the candidate no less than the PR passed
+//! over: the detector's `Clear`, both keys marked, a failed read, the
+//! independence rule. [`decide_pr`] is the one rule a tick and the read-only
+//! status report both apply, and each decision is one
+//! `ratification_lane.select` span ([`decision_span`]) when it changes and at
+//! a refresh, so a `GATE: HOLD` the lane is not working on can be explained.
+//!
 //! # Read class (#15928)
 //!
 //! Every read a tick makes is a [`ReadClass::Hygiene`] read: the lane is a
@@ -220,6 +230,14 @@ pub trait PrSource {
     fn read_failure(&self, _pr: u64, _path: &str) -> Option<String> {
         None
     }
+    /// What the last [`Self::files`] call for `pr` was answered from when it
+    /// did not read the forge (#15864): `None` when it was read. Selection
+    /// reads an empty list for a settled `Clear` and a settled `Complete`
+    /// alike, so only this tells them apart (#17492). Just
+    /// [`super::ratification_settled::Remembered`] answers `Some`.
+    fn settled(&self, _pr: u64) -> Option<Settled> {
+        None
+    }
 }
 
 /// Log-once-per-change gate. A failure repeats on every tick; the WARN is
@@ -279,6 +297,125 @@ pub enum Selection {
     Refused { pr: u64, reason: String },
 }
 
+/// What selection decided for one open PR (#17492), and why. The gate can
+/// hold for keys at a head the lane passes over, and neither the tick's
+/// counts nor a key span said which PR was passed over or for what reason.
+/// [`Self::token`] and [`Self::reason`] are the bounded values a span
+/// carries; `files` and `why` are for the read-only report and never leave
+/// the process as telemetry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decision {
+    pub pr: u64,
+    /// The head it was decided at.
+    pub head_sha: String,
+    pub outcome: Outcome,
+    /// Answered from what an earlier pass settled, with no forge read
+    /// (#15864); only a [`Outcome::Clear`] or an [`Outcome::Complete`] is.
+    pub settled: bool,
+    /// The files the decision names: those that declare ratification, or
+    /// those whose head content could not be read.
+    pub files: Vec<String>,
+    /// Why an unreadable change list or comment history could not be read.
+    pub why: String,
+}
+
+/// The decision itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// The head declares ratification and `missing` carry no marker at it: a
+    /// pass dispatches exactly these keys.
+    Eligible { missing: Vec<Key> },
+    /// No changed candidate file declares ratification-by-merge: the hold's
+    /// detector is `Clear`, so nothing here waits on a key.
+    Clear,
+    /// Both keys are marked at this head: nothing is left to dispatch.
+    Complete,
+    /// A read failed, so nothing is selected (fail closed).
+    Unreadable(Unread),
+    /// The lane session is the session that built the PR.
+    Refused { session: String },
+}
+
+/// Which read of a PR failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unread {
+    /// The PR's change list.
+    Files,
+    /// The head content of a candidate file.
+    Content,
+    /// The trusted comment history.
+    Comments,
+}
+
+impl Unread {
+    /// What the read is, for the status report.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Unread::Files => "change list",
+            Unread::Content => "head content",
+            Unread::Comments => "trusted comment history",
+        }
+    }
+}
+
+impl Decision {
+    /// What a pass does with it: the candidate to dispatch, the refusal to
+    /// count, or nothing.
+    #[must_use]
+    fn selection(&self) -> Option<Selection> {
+        match &self.outcome {
+            Outcome::Eligible { missing } => Some(Selection::Candidate {
+                pr: self.pr,
+                head_sha: self.head_sha.clone(),
+                missing: missing.clone(),
+            }),
+            Outcome::Refused { session } => Some(Selection::Refused {
+                pr: self.pr,
+                reason: format!("lane session {session} is the session that built the PR"),
+            }),
+            Outcome::Clear | Outcome::Complete | Outcome::Unreadable(_) => None,
+        }
+    }
+
+    /// The decision token of a `ratification_lane.select` span.
+    #[must_use]
+    pub fn token(&self) -> &'static str {
+        match &self.outcome {
+            Outcome::Eligible { .. } => "eligible",
+            Outcome::Clear => "clear",
+            Outcome::Complete => "complete",
+            Outcome::Unreadable(_) => "unreadable",
+            Outcome::Refused { .. } => "refused",
+        }
+    }
+
+    /// What qualifies the token on the span: how a `complete` was reached or
+    /// which read failed. `None` when the decision needs no qualification.
+    #[must_use]
+    pub fn reason(&self) -> Option<&'static str> {
+        match (&self.outcome, self.settled) {
+            (_, true) => Some("settled"),
+            (Outcome::Complete, false) => Some("marked"),
+            (Outcome::Unreadable(Unread::Files), false) => Some("files"),
+            (Outcome::Unreadable(Unread::Content), false) => Some("content"),
+            (Outcome::Unreadable(Unread::Comments), false) => Some("comments"),
+            (Outcome::Refused { .. }, false) => Some("builder_session"),
+            (Outcome::Eligible { .. } | Outcome::Clear, false) => None,
+        }
+    }
+}
+
+/// What a pass had settled about a PR's files and answered without a forge
+/// read (#15864).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+    /// Nothing at this head declares ratification.
+    Clear,
+    /// Something does, and both keys are marked at this head.
+    Complete,
+}
+
 /// Whether Champion's ratification hold would hold this PR. An unreadable
 /// candidate file is not selected (fail closed: never marker an unread file)
 /// and is logged.
@@ -286,16 +423,19 @@ pub enum Selection {
 pub fn matches_pr(pr: u64, files: &[ChangedFile], hold: &ratification::Config) -> bool {
     !matches!(
         match_state(pr, "", files, hold, &|_| None),
-        MatchState::Clear | MatchState::Unreadable
+        MatchState::Clear | MatchState::Unreadable(_)
     )
 }
 
 /// Selection's view of one PR.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum MatchState {
-    Hold,
+    /// The files that declare ratification.
+    Hold(Vec<String>),
     Clear,
-    Unreadable,
+    /// The candidate files whose head content could not be read, each with
+    /// its read failure where the source recorded one.
+    Unreadable(String),
 }
 
 /// [`ratification::scan`] plus the unreadable WARN, with each path's read
@@ -308,7 +448,7 @@ fn match_state(
     detail: &dyn Fn(&str) -> Option<String>,
 ) -> MatchState {
     match ratification::scan(files, hold) {
-        Verdict::Hold(_) => MatchState::Hold,
+        Verdict::Hold(paths) => MatchState::Hold(paths),
         Verdict::Clear => MatchState::Clear,
         Verdict::Unreadable(paths) => {
             let reason = paths
@@ -322,7 +462,7 @@ fn match_state(
             if warn_once(pr, head_sha, "unreadable", &reason) {
                 log::warn!("ratification_lane: PR #{pr} not selected; unreadable: [{reason}]");
             }
-            MatchState::Unreadable
+            MatchState::Unreadable(reason)
         }
     }
 }
@@ -399,77 +539,148 @@ pub fn find_candidates_counted(
     lane_session: Option<&str>,
     src: &dyn PrSource,
 ) -> (Vec<Selection>, usize) {
+    let found = find_candidates_decided(cfg, lane_session, src);
+    (found.selections, found.unreadable)
+}
+
+/// What one run of selection found (#17492).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Found {
+    /// The candidates to dispatch and the refusals, in listing order.
+    pub selections: Vec<Selection>,
+    /// PRs not selected because their file list, a candidate file or their
+    /// comment history was unreadable.
+    pub unreadable: usize,
+    /// One [`Decision`] per open PR the listing served, in its order.
+    pub decisions: Vec<Decision>,
+}
+
+/// [`find_candidates_counted`] with a [`Decision`] for every open PR the
+/// listing served, passed over no less than selected. A disabled `cfg`
+/// finds nothing and never touches the source.
+#[must_use]
+pub fn find_candidates_decided(
+    cfg: &Config,
+    lane_session: Option<&str>,
+    src: &dyn PrSource,
+) -> Found {
+    let mut found = Found::default();
     if !cfg.enabled {
-        return (Vec::new(), 0);
+        return found;
     }
-    let mut out = Vec::new();
-    let mut unreadable = 0;
     for pr in src.open_prs() {
-        let files = match src.files(pr.number, &cfg.hold) {
-            Ok(f) => f,
-            Err(reason) => {
-                // Fail closed (#15864): an unread file list says nothing
-                // about the PR, so it is counted, never read as `Clear`.
-                unreadable += 1;
-                if warn_once(pr.number, &pr.head_sha, "files-unreadable", &reason) {
-                    log::warn!(
-                        "ratification_lane: PR #{} not selected; file list unreadable: {reason}",
-                        pr.number
-                    );
-                }
-                continue;
-            }
-        };
-        let detail = |path: &str| src.read_failure(pr.number, path);
-        match match_state(pr.number, &pr.head_sha, &files, &cfg.hold, &detail) {
-            MatchState::Hold => {}
-            MatchState::Clear => continue,
-            MatchState::Unreadable => {
-                unreadable += 1;
-                continue;
-            }
-        }
-        let comments = match src.trusted_comments(pr.number) {
-            Ok(c) => c,
-            Err(reason) => {
-                // Fail closed (#14797): an unreadable comment list cannot
-                // establish marker state or the builder-session check, so it
-                // must not authorize a rerun.
-                unreadable += 1;
-                if warn_once(pr.number, &pr.head_sha, "comments-unreadable", &reason) {
-                    log::warn!(
-                        "ratification_lane: PR #{} not selected; comment list unreadable: {reason}",
-                        pr.number
-                    );
-                }
-                continue;
-            }
-        };
-        if let Some(sid) =
-            lane_session.filter(|l| builder_sessions(&comments).iter().any(|b| b == l))
-        {
-            out.push(Selection::Refused {
-                pr: pr.number,
-                reason: format!("lane session {sid} is the session that built the PR"),
-            });
-            continue;
-        }
-        // The marker's `block=` must name exactly this PR. A source that
-        // cannot name its repository (`PrSource::nwo`) yields an identity no
-        // marker carries, so a `block=` marker never completes a key through
-        // it — the fail-closed side (the key is dispatched again).
-        let block_id = pr_block(src.nwo(), pr.number);
-        let missing = missing_keys(&comments, &pr.head_sha, &block_id);
-        if missing.is_empty() {
-            continue;
-        }
-        out.push(Selection::Candidate {
-            pr: pr.number,
-            head_sha: pr.head_sha,
-            missing,
-        });
+        let decision = decide_enabled(cfg, lane_session, src, pr.number, &pr.head_sha);
+        found.unreadable += usize::from(matches!(decision.outcome, Outcome::Unreadable(_)));
+        found.selections.extend(decision.selection());
+        found.decisions.push(decision);
     }
-    (out, unreadable)
+    found
+}
+
+/// The lane's decision for one open PR at `head_sha` (#17492): the one rule
+/// a pass applies to it, read in the pass's own order — the change list, the
+/// detector, the trusted comments, the builder session, the markers — so the
+/// read-only status report and a tick cannot disagree about a head. `None`
+/// for a disabled `cfg`: the lane never touches a source for one.
+pub fn decide_pr(
+    cfg: &Config,
+    lane_session: Option<&str>,
+    src: &dyn PrSource,
+    pr: u64,
+    head_sha: &str,
+) -> Option<Decision> {
+    cfg.enabled
+        .then(|| decide_enabled(cfg, lane_session, src, pr, head_sha))
+}
+
+/// [`decide_pr`] for an enabled `cfg`.
+fn decide_enabled(
+    cfg: &Config,
+    lane_session: Option<&str>,
+    src: &dyn PrSource,
+    pr: u64,
+    head_sha: &str,
+) -> Decision {
+    let mut decision = Decision {
+        pr,
+        head_sha: head_sha.to_string(),
+        outcome: Outcome::Clear,
+        settled: false,
+        files: Vec::new(),
+        why: String::new(),
+    };
+    let files = match src.files(pr, &cfg.hold) {
+        Ok(f) => f,
+        Err(reason) => {
+            // Fail closed (#15864): an unread file list says nothing
+            // about the PR, so it is counted, never read as `Clear`.
+            if warn_once(pr, head_sha, "files-unreadable", &reason) {
+                log::warn!(
+                    "ratification_lane: PR #{pr} not selected; file list unreadable: {reason}"
+                );
+            }
+            decision.outcome = Outcome::Unreadable(Unread::Files);
+            decision.why = reason;
+            return decision;
+        }
+    };
+    let detail = |path: &str| src.read_failure(pr, path);
+    match match_state(pr, head_sha, &files, &cfg.hold, &detail) {
+        MatchState::Hold(paths) => decision.files = paths,
+        MatchState::Clear => {
+            // An empty list is also what the settled memory answers for a
+            // PR whose keys are both marked: the source says which it was.
+            let settled = src.settled(pr);
+            decision.outcome = if settled == Some(Settled::Complete) {
+                Outcome::Complete
+            } else {
+                Outcome::Clear
+            };
+            decision.settled = settled.is_some();
+            return decision;
+        }
+        MatchState::Unreadable(reason) => {
+            decision.outcome = Outcome::Unreadable(Unread::Content);
+            decision.why = reason;
+            return decision;
+        }
+    }
+    let comments = match src.trusted_comments(pr) {
+        Ok(c) => c,
+        Err(reason) => {
+            // Fail closed (#14797): an unreadable comment list cannot
+            // establish marker state or the builder-session check, so it
+            // must not authorize a rerun.
+            if warn_once(pr, head_sha, "comments-unreadable", &reason) {
+                log::warn!(
+                    "ratification_lane: PR #{pr} not selected; comment list unreadable: {reason}"
+                );
+            }
+            decision.outcome = Outcome::Unreadable(Unread::Comments);
+            decision.why = reason;
+            return decision;
+        }
+    };
+    if let Some(session) =
+        lane_session.filter(|l| builder_sessions(&comments).iter().any(|b| b == l))
+    {
+        decision.outcome = Outcome::Refused {
+            session: session.to_string(),
+        };
+        return decision;
+    }
+    // The marker's `block=` must name exactly this PR. A source that
+    // cannot name its repository (`PrSource::nwo`) yields an identity no
+    // marker carries, so a `block=` marker never completes a key through
+    // it — the fail-closed side (the key is dispatched again).
+    let block_id = pr_block(src.nwo(), pr);
+    let missing = missing_keys(&comments, head_sha, &block_id);
+    decision.outcome = if missing.is_empty() {
+        Outcome::Complete
+    } else {
+        Outcome::Eligible { missing }
+    };
+    decision
 }
 
 // ---------------------------------------------------------------------------
@@ -1525,6 +1736,9 @@ pub struct LanePass {
     /// Open PRs with at least one forge read: a file list (and the head
     /// content it leads to) or a comment history.
     pub read: usize,
+    /// What selection decided for every open PR it looked at, in listing
+    /// order (#17492): the selected no less than the passed over.
+    pub decisions: Vec<Decision>,
 }
 
 /// The bounded lane pass (#15315): selection exactly as
@@ -1588,14 +1802,16 @@ pub fn run_lane_stats_with(
         lane_session,
         state.clock,
     );
-    let (selections, unreadable) = find_candidates_counted(cfg, lane_session, &prs);
+    let found = find_candidates_decided(cfg, lane_session, &prs);
+    record_decisions(target_repo, &found.decisions, state);
     let mut pass = LanePass {
-        unreadable,
+        unreadable: found.unreadable,
         settled: prs.settled(),
         read: prs.read(),
+        decisions: found.decisions,
         ..LanePass::default()
     };
-    for sel in selections {
+    for sel in found.selections {
         match sel {
             Selection::Refused { pr, reason } => {
                 pass.refused += 1;
@@ -2146,6 +2362,16 @@ pub const KEY_OUTCOME: &str = "loom.ratification.outcome";
 /// namespaced and registered in `bounded_attributes()`; bare keys are
 /// dropped at export.
 pub const KEY_SPAN_KEYS: [&str; 2] = [KEY_REVIEW_KEY, KEY_OUTCOME];
+/// The selection decision on a `ratification_lane.select` span (#17492): a
+/// [`Decision::token`].
+pub const KEY_DECISION: &str = "loom.ratification.decision";
+/// What qualifies it on that span: a [`Decision::reason`], absent when
+/// nothing does.
+pub const KEY_DECISION_REASON: &str = "loom.ratification.decision_reason";
+/// The selection span's own attribute keys, on `ratification_lane.select`.
+/// They must be namespaced and registered in `bounded_attributes()`; bare
+/// keys are dropped at export.
+pub const DECISION_SPAN_KEYS: [&str; 2] = [KEY_DECISION, KEY_DECISION_REASON];
 /// The per-key outcome of a missing key the attempt cap kept from dispatch.
 pub const OUTCOME_CAPPED: &str = "capped";
 /// The per-key outcome of a missing key a backoff kept from dispatch.
@@ -2208,6 +2434,77 @@ pub fn post_failed_span(
     )
 }
 
+/// The `ratification_lane.select` span (#17492): what one pass's selection
+/// decided for one open PR at one head — an instant, its own root, keyed by
+/// repo, PR, head, the decision, its reason and the instant
+/// (`trace-identity.md`). It is the record the tick's counts and the key
+/// spans could not give: which PR a pass looked at and why it was passed
+/// over — the detector found no ratification declaration, both keys are
+/// marked, a read failed, or the lane's own session built the PR — or why it
+/// is eligible with keys missing. Closed tokens only: never a file path, a
+/// read failure's text, a session id or a comment body. The host is the
+/// resource attributes the ops sink stamps on every envelope.
+#[must_use]
+pub fn decision_span(
+    repo: &str,
+    decision: &Decision,
+    at: chrono::DateTime<chrono::Utc>,
+) -> crate::telemetry::trace::SpanRecord {
+    let reason = decision.reason().unwrap_or("");
+    let mut span = pr_span(
+        crate::telemetry::trace::SpanName::RatificationLaneSelect,
+        repo,
+        decision.pr,
+        &decision.head_sha,
+        &[decision.token(), reason],
+        at,
+    );
+    span.attributes
+        .insert(KEY_DECISION.into(), decision.token().to_string());
+    if let Some(reason) = decision.reason() {
+        span.attributes
+            .insert(KEY_DECISION_REASON.into(), reason.to_string());
+    }
+    span
+}
+
+/// The construction behind [`lane_span`] and [`decision_span`]: an instant,
+/// its own root, named `name`, carrying the repo, PR and head and keyed by
+/// them, `key` and the instant.
+fn pr_span(
+    name: crate::telemetry::trace::SpanName,
+    repo: &str,
+    pr: u64,
+    head_sha: &str,
+    key: &[&str],
+    at: chrono::DateTime<chrono::Utc>,
+) -> crate::telemetry::trace::SpanRecord {
+    use crate::telemetry::trace::{instant, SpanRecord, SpanStatus, TraceAttributes, TraceContext};
+    let pr = pr.to_string();
+    let head_sha = head_sha.to_ascii_lowercase();
+    let mut parts = vec![repo, pr.as_str(), head_sha.as_str()];
+    parts.extend_from_slice(key);
+    let instant = instant(at);
+    parts.push(instant.as_str());
+    let context = TraceContext::derived(name.as_str(), &parts);
+    let mut attributes = TraceAttributes::new();
+    attributes.insert("loom.repo".into(), repo.to_string());
+    attributes.insert("loom.pr_number".into(), pr);
+    attributes.insert("loom.head_sha".into(), head_sha);
+    crate::telemetry::trace::provenance::stamp(&mut attributes);
+    SpanRecord {
+        context,
+        parent_span_id: None,
+        name,
+        started_at: at,
+        ended_at: at,
+        status: SpanStatus::Ok,
+        attributes,
+        events: Vec::new(),
+        links: Vec::new(),
+    }
+}
+
 /// The construction behind [`key_span`] and [`post_failed_span`]: an
 /// instant, its own root, named `name` and keyed by repo, PR, head, key,
 /// outcome and the instant.
@@ -2220,30 +2517,35 @@ fn lane_span(
     outcome: &str,
     at: chrono::DateTime<chrono::Utc>,
 ) -> crate::telemetry::trace::SpanRecord {
-    use crate::telemetry::trace::{instant, SpanRecord, SpanStatus, TraceAttributes, TraceContext};
-    let pr = pr.to_string();
-    let head_sha = head_sha.to_ascii_lowercase();
-    let context = TraceContext::derived(
-        name.as_str(),
-        &[repo, &pr, &head_sha, key.wire(), outcome, &instant(at)],
-    );
-    let mut attributes = TraceAttributes::new();
-    attributes.insert("loom.repo".into(), repo.to_string());
-    attributes.insert("loom.pr_number".into(), pr);
-    attributes.insert("loom.head_sha".into(), head_sha);
-    attributes.insert(KEY_REVIEW_KEY.into(), key.wire().to_string());
-    attributes.insert(KEY_OUTCOME.into(), outcome.to_string());
-    crate::telemetry::trace::provenance::stamp(&mut attributes);
-    SpanRecord {
-        context,
-        parent_span_id: None,
-        name,
-        started_at: at,
-        ended_at: at,
-        status: SpanStatus::Ok,
-        attributes,
-        events: Vec::new(),
-        links: Vec::new(),
+    let mut span = pr_span(name, repo, pr, head_sha, &[key.wire(), outcome], at);
+    span.attributes
+        .insert(KEY_REVIEW_KEY.into(), key.wire().to_string());
+    span.attributes
+        .insert(KEY_OUTCOME.into(), outcome.to_string());
+    span
+}
+
+/// Emit one `ratification_lane.select` span per PR selection decided, when
+/// spans are exported on this host: on a change or at a refresh
+/// ([`ratification_attempts::DECISION_REFRESH_HOURS`]), never one per PR
+/// per tick — an unchanged open PR's decision is the same on every tick it
+/// is answered from memory (#17492).
+fn record_decisions(repo: &str, decisions: &[Decision], state: &LaneState<'_>) {
+    if !crate::observability::ops::spans_exported() {
+        return;
+    }
+    let now = (state.clock)();
+    for decision in decisions {
+        let token = format!("{}:{}", decision.token(), decision.reason().unwrap_or(""));
+        if ratification_attempts::lock(state.memory).record_decision(
+            repo,
+            decision.pr,
+            &decision.head_sha,
+            &token,
+            now,
+        ) {
+            crate::observability::ops::emit_span(decision_span(repo, decision, now));
+        }
     }
 }
 
@@ -2884,6 +3186,11 @@ impl GhPrSource<'_> {
     /// Sent as `gh api --include` (#17244), so the facade books the read with
     /// its HTTP status and rate-limit headers; the status block is split off
     /// before the record is parsed.
+    ///
+    /// The head read here is also the one the head-content reads use for
+    /// `pr` ([`Self::files`]), as the open-PR listing's is for a pass: the
+    /// status report reads one PR's record instead of the listing, and
+    /// without this it would find every candidate file unread (#17492).
     pub fn pr_record(&self, pr: u64) -> Result<PrRecord, String> {
         let endpoint = format!("repos/{}/pulls/{pr}", self.nwo);
         let gh = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
@@ -2900,8 +3207,10 @@ impl GhPrSource<'_> {
         if !is_full_sha(sha) {
             return Err("head sha in the PR record is not a full 40-hex SHA".to_string());
         }
+        let head_sha = sha.to_ascii_lowercase();
+        self.refs.borrow_mut().insert(pr, head_sha.clone());
         Ok(PrRecord {
-            head_sha: sha.to_ascii_lowercase(),
+            head_sha,
             author: crate::comment_trust::Author::from_json(&record),
         })
     }
@@ -4537,6 +4846,15 @@ cat "${{0%/*}}/$body"
                 "ratification.pr_reviews"
             ]
         );
+
+        // #17492: the record read names the head the head-content reads use,
+        // as the listing does for a pass. The status report reads one PR's
+        // record and no listing; without this its selection decision would
+        // find every candidate file unread.
+        assert_eq!(source.refs.borrow().get(&7).map(String::as_str), Some(SHA));
+        let files = source.files(7, &ratification::Config::default()).unwrap();
+        assert_eq!(files[0].head_content.as_deref(), Some("This record is ratified on merge."));
+        assert_eq!(*routed.borrow().last().unwrap(), ReadClass::Gate);
     }
 
     /// #15928: a shed read is an unread one, however far a pass gets before
@@ -5220,5 +5538,229 @@ cat "${{0%/*}}/$body"
         }
         // A different lane session is fine.
         assert_eq!(find_candidates(&enabled(), Some("lane-1"), &src).len(), 1);
+    }
+
+    /// #17492: the incident's decision record, reconstructed — an operator
+    /// ruling ratifies part of the spec and leaves the rest proposed, so the
+    /// status reads `PARTIALLY RATIFIED`, and the record's own head reviews
+    /// and merge are the ratification act. The files live in a private repo
+    /// and are not copied.
+    const PARTIAL_DR: &str = "spec/decision-records/DR-0001-target-spec.md";
+    const PARTIAL_RECORD: &str = "- **Status**: PARTIALLY RATIFIED — row 1 (supply) and the global\n  conditions of the target spec are ratified; rows 2–8 stay **proposed**\n  (operator ruling on PR #7, 2026-12-16: partial ratification). The ratification act is the EE and market\n  review recorded on that head, the operator's ratification, and the merge\n  commit; this line states the status that merges with them.";
+    const ROW_STATUS: &str =
+        "Status: row 1 and the verification conditions are ratified; rows 2–8 are proposed.";
+
+    /// #17492: the detector read that head as `Clear`, so the lane keyed no
+    /// head of the PR while the gate waited on both keys. With both markers
+    /// at an older head only, the enabled lane selects it through its
+    /// ordinary candidate path and each missing key reaches dispatch.
+    #[test]
+    fn a_partially_ratified_head_is_selected_and_both_missing_keys_reach_dispatch() {
+        use crate::role_runner::ratification_dispatch::InstructionSource;
+        use crate::role_runner::{RoleInvocationRunner, RoleTickOutcome};
+        use std::cell::RefCell;
+
+        struct Inputs;
+        impl InstructionSource for Inputs {
+            fn fetch(&self, _pin: &Pin) -> Result<String, String> {
+                Ok("fixture instructions".into())
+            }
+            fn repo_is_private(&self, _repo: &str) -> Option<bool> {
+                Some(false)
+            }
+        }
+        #[derive(Default)]
+        struct Sink(RefCell<Vec<(u64, String)>>);
+        impl CommentSink for Sink {
+            fn post(&self, pr: u64, body: &str) -> Result<(), String> {
+                self.0.borrow_mut().push((pr, body.into()));
+                Ok(())
+            }
+        }
+        /// Both sessions write a valid review; the roles asked are kept.
+        #[derive(Default)]
+        struct Reviewing(Vec<String>);
+        impl RoleInvocationRunner for Reviewing {
+            fn invoke(&mut self, role: &str, _prompt: &str) -> RoleTickOutcome {
+                self.0.push(role.into());
+                RoleTickOutcome::Success
+            }
+            fn last_output(&self) -> Option<String> {
+                Some(
+                    match self.0.last().map(String::as_str) {
+                        Some("ratification-market") => {
+                            "## Market-key review: fixture\n\n**Overall verdict:** competitive\n"
+                        }
+                        _ => "## EE-key review: fixture\n\n**Overall verdict:** approve\n",
+                    }
+                    .into(),
+                )
+            }
+        }
+
+        // Both keys were keyed at an earlier head of this PR, never this one.
+        let older = format!("75d386ad{}", "0".repeat(32));
+        let src = one_pr(
+            "alice",
+            vec![
+                file("spec/README.md", ROW_STATUS),
+                file(PARTIAL_DR, PARTIAL_RECORD),
+                file("spec/target-spec.md", "**Status**: PARTIALLY RATIFIED — by DR-0001"),
+            ],
+            vec![marker("ee", &older), marker("market", &older)],
+        );
+        let mut cfg = enabled();
+        cfg.ee.as_mut().unwrap().commit = SHA.into();
+        cfg.market.as_mut().unwrap().commit = SHA.into();
+        assert_eq!(
+            find_candidates(&cfg, None, &src),
+            vec![Selection::Candidate {
+                pr: 7,
+                head_sha: SHA.into(),
+                missing: vec![Key::Ee, Key::Market]
+            }]
+        );
+
+        let sink = Sink::default();
+        let mut runner = Reviewing::default();
+        let (results, refused, unreadable) =
+            run_lane_stats(&cfg, None, "fixture/example", &src, &Inputs, &sink, &mut runner);
+        assert_eq!((refused, unreadable), (0, 0));
+        assert_eq!(runner.0, ["ratification-ee", "ratification-market"]);
+        assert_eq!(
+            results,
+            vec![(7, vec![(Key::Ee, KeyPost::Posted), (Key::Market, KeyPost::Posted)])]
+        );
+        let posts = sink.0.borrow();
+        assert_eq!(posts.len(), 2, "one marker per dispatched key: {posts:?}");
+        for (key, verdict) in [("ee", "approve"), ("market", "competitive")] {
+            assert!(
+                posts
+                    .iter()
+                    .any(|(pr, body)| *pr == 7 && body.starts_with(&format!(
+                        "<!-- RATIFY-KEY: {key} verdict={verdict} block=fixture/example#7 sha={SHA} "
+                    ))),
+                "{key}: {posts:?}"
+            );
+        }
+    }
+
+    /// #17492: every PR a pass looks at has a decision naming why it was
+    /// selected or passed over, with the report's detail beside it, and the
+    /// tick's `unreadable` count is the same set.
+    #[test]
+    fn every_pr_selection_looked_at_has_a_decision_and_a_reason() {
+        /// A forge whose reads can fail per PR.
+        #[derive(Default)]
+        struct Failing {
+            prs: Vec<OpenPr>,
+            files: HashMap<u64, Result<Vec<ChangedFile>, String>>,
+            comments: HashMap<u64, Result<Vec<Comment>, String>>,
+        }
+        impl PrSource for Failing {
+            fn open_prs(&self) -> Vec<OpenPr> {
+                self.prs.clone()
+            }
+            fn files(
+                &self,
+                pr: u64,
+                _hold: &ratification::Config,
+            ) -> Result<Vec<ChangedFile>, String> {
+                self.files.get(&pr).cloned().unwrap_or(Ok(Vec::new()))
+            }
+            fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
+                self.comments.get(&pr).cloned().unwrap_or(Ok(Vec::new()))
+            }
+            fn read_failure(&self, _pr: u64, path: &str) -> Option<String> {
+                Some(format!("exit 1: HTTP 404 for {path}"))
+            }
+        }
+
+        let lease = Comment::new(
+            "loom-bot[bot]",
+            "<!-- loom:pr-lease-released role=builder host=h sweep=step-builder-9-1 -->",
+        );
+        let mut unreadable = file("spec/target-spec.md", "");
+        unreadable.head_content = None;
+        let forge = Failing {
+            prs: (1..=7)
+                .map(|number| OpenPr {
+                    number,
+                    author: "alice".into(),
+                    head_sha: SHA.into(),
+                    base_ref: Some("main".into()),
+                })
+                .collect(),
+            files: HashMap::from([
+                (1, Ok(vec![file(PARTIAL_DR, PARTIAL_RECORD)])),
+                (2, Ok(vec![file("src/lib.rs", "fn main(){}")])),
+                (3, Ok(request())),
+                (4, Ok(vec![unreadable])),
+                (5, Err("exit 1: HTTP 502".into())),
+                (6, Ok(request())),
+                (7, Ok(request())),
+            ]),
+            comments: HashMap::from([
+                (3, Ok(vec![marker("ee", SHA), marker("market", SHA)])),
+                (6, Err("exit 1: HTTP 503".into())),
+                (7, Ok(vec![lease])),
+            ]),
+        };
+        let found = find_candidates_decided(&enabled(), Some("step-builder-9-1"), &forge);
+        assert_eq!(found.unreadable, 3);
+        let rows = |pass: &[Decision]| -> Vec<(u64, &'static str, Option<&'static str>, bool)> {
+            pass.iter()
+                .map(|d| (d.pr, d.token(), d.reason(), d.settled))
+                .collect()
+        };
+        assert_eq!(
+            rows(&found.decisions),
+            [
+                (1, "eligible", None, false),
+                (2, "clear", None, false),
+                (3, "complete", Some("marked"), false),
+                (4, "unreadable", Some("content"), false),
+                (5, "unreadable", Some("files"), false),
+                (6, "unreadable", Some("comments"), false),
+                (7, "refused", Some("builder_session"), false),
+            ]
+        );
+        assert_eq!(
+            found.decisions[0].outcome,
+            Outcome::Eligible {
+                missing: vec![Key::Ee, Key::Market]
+            }
+        );
+        assert_eq!(
+            found.decisions[0].files,
+            [PARTIAL_DR],
+            "the report names the file that declares"
+        );
+        assert_eq!(found.decisions[1].files, Vec::<String>::new());
+        assert!(
+            found.decisions[3]
+                .why
+                .contains("spec/target-spec.md (exit 1: HTTP 404"),
+            "{}",
+            found.decisions[3].why
+        );
+        assert_eq!(found.decisions[4].why, "exit 1: HTTP 502");
+        assert_eq!(found.decisions[5].why, "exit 1: HTTP 503");
+        // The selections are what the decisions say, no more.
+        assert_eq!(found.selections.len(), 2);
+        assert!(matches!(
+            &found.selections[0],
+            Selection::Candidate { pr: 1, head_sha, missing }
+                if head_sha == SHA && missing == &[Key::Ee, Key::Market]
+        ));
+        assert!(matches!(&found.selections[1], Selection::Refused { pr: 7, .. }));
+        // One PR on its own — the status report's read of the same rule.
+        assert_eq!(
+            decide_pr(&enabled(), None, &forge, 2, SHA).map(|d| (d.token(), d.reason())),
+            Some(("clear", None))
+        );
+        // A disabled lane decides nothing and touches no source.
+        assert_eq!(decide_pr(&Config::disabled(), None, &forge, 1, SHA), None);
+        assert_eq!(find_candidates_decided(&Config::disabled(), None, &forge), Found::default());
     }
 }

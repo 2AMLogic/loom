@@ -365,6 +365,87 @@ fn a_bare_status_or_an_ordinary_review_request_stays_clear() {
     }
 }
 
+/// #17492: an operator ruling can ratify part of a record and leave the rest
+/// proposed, so its status line reads `PARTIALLY RATIFIED`. The detector knew
+/// only `Proposed` and `Ratified`, so a record whose own head-and-merge is the
+/// ratification act scanned `Clear`, Champion cleared and the lane keyed no
+/// head of the PR while the gate waited on both keys. Minimal reconstructions
+/// of that record's wording; the files live in a private repo and are not
+/// copied.
+const PARTIAL_DR: &str = "spec/decision-records/DR-0001-target-spec.md";
+const PARTIAL_RECORD: &str = "- **Status**: PARTIALLY RATIFIED — row 1 (supply) and the global\n  conditions of the target spec are ratified; rows 2–8 stay **proposed**\n  (operator ruling on PR #7, 2026-12-16: partial ratification). Set in this\n  pull request's head before review was requested, per `CLAUDE.md`. The ratification act is the EE and market\n  review recorded on that head, the operator's ratification, and the merge\n  commit; this line states the status that merges with them.";
+const PARTIAL_SPEC: &str = "spec/target-spec.md";
+const PARTIAL_TARGET: &str = "- **Status**: PARTIALLY RATIFIED — by\n  [DR-0001](decision-records/DR-0001-target-spec.md), on the pull request\n  that carries both files (operator ruling, PR #7, 2026-12-16). **Ratified:**\n  row 1 (supply), the global conditions (§1). **Proposed, not ratified:**\n  rows 2–8 (area); their numbers are targets under review until block-level\n  evidence exists and a later decision record ratifies them.";
+
+#[test]
+fn a_partially_ratified_record_whose_merge_ratifies_is_held() {
+    let cfg = Config::default();
+    // The decision record: its own head's reviews and its merge are the act.
+    let verdict = scan(&[file(PARTIAL_DR, "modified", Some(PARTIAL_RECORD))], &cfg);
+    assert_eq!(verdict, Verdict::Hold(vec![PARTIAL_DR.to_string()]));
+    assert_eq!(decide(&verdict, &[], HEAD, Keys::NONE), Action::Hold);
+    // The policy reads the same however an editor soft-wraps it.
+    for width in [100usize, 80, 72, 60, 40] {
+        let body = soft_wrapped(PARTIAL_RECORD, width);
+        let verdict = scan(&[file(PARTIAL_DR, "modified", Some(&body))], &cfg);
+        assert_eq!(verdict, Verdict::Hold(vec![PARTIAL_DR.to_string()]), "{body}");
+    }
+    // The spec's status bullet names the record and the ruling and no act of
+    // its own PR: alone it holds nothing.
+    let spec = scan(&[file(PARTIAL_SPEC, "modified", Some(PARTIAL_TARGET))], &cfg);
+    assert_eq!(spec, Verdict::Clear);
+    // The PR's whole change list, as the lane and Champion read it: the
+    // record holds it, the README's row-status line does not.
+    let readme =
+        "Status: row 1 and the verification conditions are ratified; rows 2–8 are proposed.";
+    let files = [
+        file("spec/README.md", "modified", Some(readme)),
+        file(PARTIAL_DR, "modified", Some(PARTIAL_RECORD)),
+        file(PARTIAL_SPEC, "modified", Some(PARTIAL_TARGET)),
+    ];
+    assert_eq!(scan(&files, &cfg), Verdict::Hold(vec![PARTIAL_DR.to_string()]));
+}
+
+/// A partial status is a status, not a declaration: by itself it creates no
+/// review obligation, and neither does a record that defers the rest of its
+/// ratification to another PR.
+#[test]
+fn a_partial_status_alone_or_with_a_deferral_stays_clear() {
+    let cfg = Config::default();
+    for body in [
+        "**Status**: PARTIALLY RATIFIED",
+        "**Status**: PARTIALLY RATIFIED — row 1 is ratified; rows 2–8 stay **proposed**.",
+        &format!("**Status**: PARTIALLY RATIFIED. {DR_DEFERRAL}"),
+        &format!("**Status**: PARTIALLY RATIFIED. {DR_DEFERRAL}."),
+        "**Status**: PARTIALLY RATIFIED. Not ratified by merging this PR.",
+        "**Status**: PARTIALLY RATIFIED. Does not ratify on merge.",
+        "Status: row 1 RATIFIED; rows 2–8 PROPOSED (see Status above).",
+    ] {
+        let verdict = scan(&[file(PARTIAL_DR, "modified", Some(body))], &cfg);
+        assert_eq!(verdict, Verdict::Clear, "{body}");
+        assert_eq!(decide(&verdict, &[], HEAD, Keys::NONE), Action::None, "{body}");
+    }
+}
+
+/// The partial status carries the same requirements any other status does:
+/// the reviewer pair of the record's own PR, or a merge clause, holds it.
+#[test]
+fn a_partial_status_keeps_the_clause_and_key_requirements() {
+    let cfg = Config::default();
+    for body in [
+        // The reviewer pair of the record's own PR (#15430).
+        "**Status**: PARTIALLY RATIFIED\n\nRatification of rows 2–8 takes both independent reviewer keys on the PR that carries it, before merge.",
+        // A merge clause, hyphenated status.
+        "**Status**: Partially-Ratified\n\nRatification happens on the operator's merge",
+        // A deferral does not clear an independent declaration.
+        "**Status**: PARTIALLY RATIFIED. Ratification is a separate, operator-approved PR that flips this status line. Ratification happens on the operator's merge.",
+    ] {
+        let verdict = scan(&[file(PARTIAL_DR, "modified", Some(body))], &cfg);
+        assert_eq!(verdict, Verdict::Hold(vec![PARTIAL_DR.into()]), "{body}");
+        assert_eq!(decide(&verdict, &[], HEAD, Keys::NONE), Action::Hold, "{body}");
+    }
+}
+
 /// #15456: the reviewer-pair phrase matrix, each through `scan` on a candidate
 /// decision record. The sentence carries no merge, approval or operator
 /// wording, so only the reviewer-pair path can hold it.
