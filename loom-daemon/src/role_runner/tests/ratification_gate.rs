@@ -49,7 +49,9 @@ fn posted_as_comments(sink: &Sink) -> Vec<MarkerComment> {
             id: 100 + i as u64,
             created_at: at + chrono::TimeDelta::seconds(i as i64),
             url: format!("https://example/o/r/pull/7#issuecomment-{}", 100 + i as u64),
+            author: "loom[bot]".into(),
             body: body.clone(),
+            operator: false,
         })
         .collect()
 }
@@ -61,7 +63,9 @@ fn mc(id: u64, body: &str) -> MarkerComment {
             .unwrap()
             .with_timezone(&chrono::Utc),
         url: format!("https://example/o/r/pull/7#issuecomment-{id}"),
+        author: "loom[bot]".into(),
         body: body.into(),
+        operator: false,
     }
 }
 
@@ -296,8 +300,8 @@ fn the_status_command_passes_on_two_keys_holds_on_one_and_reads_only() {
             r#"printf '%s\n' "$*" >> '{calls}'
 test "$1" = api || exit 64
 case "$2" in
-  repos/o/r/pulls/9) cat "${{0%/*}}/pr" ;;
   --include) case "$3" in
+    repos/o/r/pulls/9) printf 'HTTP/2.0 200 OK\r\n\r\n'; cat "${{0%/*}}/pr"; exit 0 ;;
     *'/issues/9/comments?per_page=100&page=1') printf 'HTTP/2.0 200 OK\r\nEtag: W/"c9"\r\n\r\n'; cat "${{0%/*}}/comments" ;;
     *) exit 64 ;;
   esac ;;
@@ -383,7 +387,7 @@ esac"#,
     assert_eq!(
         own_reads,
         vec![
-            "api repos/o/r/pulls/9",
+            "api --include repos/o/r/pulls/9",
             "api --include repos/o/r/issues/9/comments?per_page=100&page=1",
         ],
         "{seen}"

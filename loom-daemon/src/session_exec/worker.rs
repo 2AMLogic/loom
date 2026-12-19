@@ -129,6 +129,15 @@ fn read_lease(
     None
 }
 
+fn acknowledge_no_launch(id: &str) -> std::io::Result<()> {
+    let frame = if std::env::var_os(WORKER_STARTUP_ACK).is_some() {
+        unlaunched_ack(id)
+    } else {
+        ack(id)
+    };
+    std::io::stderr().write_all(&frame)
+}
+
 pub(super) fn run(args: WorkerArgs) -> Result<i32> {
     // The ID binds only the acknowledgement, never a PID lookup or kill target.
     uuid::Uuid::parse_str(&args.id).context("invalid invocation ID")?;
@@ -149,6 +158,10 @@ pub(super) fn run(args: WorkerArgs) -> Result<i32> {
     let mut expiry = 0;
     let mut received = Instant::now();
     let start = Instant::now();
+    let launches_codex = args
+        .command
+        .first()
+        .is_some_and(|command| command == "codex");
     let mut lease_valid = false;
     let mut startup_trigger = "";
     // STALL_MS, not LEASE_MS: a docker exec attach under CI load can take
@@ -189,7 +202,7 @@ pub(super) fn run(args: WorkerArgs) -> Result<i32> {
             expiry,
             now_ms()
         );
-        std::io::stderr().write_all(&ack(&args.id))?;
+        acknowledge_no_launch(&args.id)?;
         return Ok(143);
     }
     // Entries this invocation can own are created at/after this instant
@@ -199,10 +212,15 @@ pub(super) fn run(args: WorkerArgs) -> Result<i32> {
         .filter(|scratch| scratch.create());
     let child = step_command(&args, scratch.as_ref()).spawn();
     let root = match child {
-        Ok(child) => child.id() as i32,
+        Ok(child) => {
+            if launches_codex {
+                eprintln!("{}", super::CODEX_STARTED_MARKER);
+            }
+            child.id() as i32
+        }
         Err(error) => {
             eprintln!("session-exec: worker launch failed: {error}");
-            std::io::stderr().write_all(&ack(&args.id))?;
+            acknowledge_no_launch(&args.id)?;
             return Ok(127);
         }
     };
@@ -291,6 +309,7 @@ fn step_command(args: &WorkerArgs, scratch: Option<&StepScratch>) -> Command {
     if let Some(scratch) = scratch {
         command.env("TMPDIR", &scratch.dir);
     }
+    super::worker_env::apply(&mut command);
     command
 }
 
@@ -582,15 +601,6 @@ mod tests {
         let verdict = root.path().join("judge-9661.json");
         std::fs::write(&verdict, "verdict").unwrap();
 
-        let env: Vec<(String, Option<String>)> = step_command_for(Some(&scratch), &["true"])
-            .get_envs()
-            .map(|(k, v)| {
-                (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))
-            })
-            .collect();
-        assert_eq!(env, vec![("TMPDIR".into(), Some(scratch.dir.display().to_string()))]);
-        assert_eq!(step_command_for(None, &["true"]).get_envs().count(), 0);
-
         // The control: with no step scratch directory the same command lands
         // in the inherited temp base, where no pass of the seat volume reaches.
         let inherited = mktemp_as_the_step(None, &["-d"]);
@@ -712,7 +722,9 @@ mod tests {
         let scratch = StepScratch::named(file.to_str().unwrap(), Some(&name)).unwrap();
 
         assert!(!scratch.create());
-        assert_eq!(step_command_for(None, &["true"]).get_envs().count(), 0);
+        assert!(step_command_for(None, &["true"])
+            .get_envs()
+            .all(|(key, _)| key != "TMPDIR"));
     }
 
     #[test]

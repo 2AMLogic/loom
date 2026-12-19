@@ -600,7 +600,7 @@ fn row(number: u32, is_pr: bool, labels: &[&str]) -> crate::forge_listing::RestI
         author: None,
         author_association: None,
         is_pull_request: is_pr,
-        comments: 0,
+        comments: Some(0),
         open_sub_issues: None,
         labels_at: None,
         draft: false,
@@ -1336,7 +1336,7 @@ fn quiet_champion_and_guide_still_run_periodic_full_passes() {
                 // and a stale claim. Only the full pass reads their verdict and
                 // label history to distinguish them from ordinary targeted work.
                 let mut approved = row(1, false, &["loom:curated"]);
-                approved.comments = 1;
+                approved.comments = Some(1);
                 let stale = row(2, false, &["loom:evaluating"]);
                 Ok([("loom:curated", approved), ("loom:evaluating", stale)]
                     .into_iter()

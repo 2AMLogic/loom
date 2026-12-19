@@ -742,6 +742,7 @@ fn setup() -> Env {
         volume: "loom-codex-workspace-alice".into(),
         profile: profile.clone(),
         gh_config: None,
+        gh_gateway: None,
         session_image: None,
         extra_mounts: Vec::new(),
         mirror_binds: Vec::new(),
@@ -771,6 +772,122 @@ fn setup() -> Env {
 
 fn message(error: &anyhow::Error) -> String {
     format!("{error:#}")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial]
+fn an_updated_host_reclaims_the_legacy_uv_venv_before_preparing_a_reused_seat() {
+    use crate::env_test_support::EnvGuard;
+
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let _environment = EnvGuard::clear(&[
+        "CODEX_HOME",
+        "LOOM_CODEX_HOME",
+        "LOOM_CODEX_PROFILE",
+        "LOOM_CODEX_NO_EXEC",
+        "LOOM_CODEX_SESSION_EXEC",
+        "LOOM_SPAWN_NO_EXPORT",
+    ]);
+    let _probe = EnvGuard::set("LOOM_CODEX_SESSION_PROBE", "0");
+    let env = setup();
+    let root = env.workspace.path();
+    let git = crate::test_git_helpers::run;
+    git(root, &["init", "-q"]);
+    git(root, &["remote", "add", "origin", &env.config.repository]);
+    install_codex_dispatch_manifest(root);
+    super::super::session_lifecycle::mark_session_managed(
+        &env.config.profile,
+        &env.config.container,
+    )
+    .unwrap();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+
+    let container_tmp = tempfile::tempdir().unwrap();
+    let alternate_tmp = tempfile::tempdir().unwrap();
+    let legacy = container_tmp.path().join("loom-uv-venv");
+    let unrelated = alternate_tmp.path().join("loom-uv-venv");
+    std::fs::create_dir(&legacy).unwrap();
+    std::fs::create_dir(&unrelated).unwrap();
+    std::fs::write(legacy.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+    let sentinel = unrelated.join("keep");
+    std::fs::write(&sentinel, "keep").unwrap();
+    env.with(|engine| {
+        engine.containers.get_mut(&env.config.container).unwrap()["Config"]["Env"] = json!([
+            "UV_PROJECT_ENVIRONMENT=/tmp/loom-uv-venv",
+            format!("TMPDIR={}", alternate_tmp.path().display())
+        ]);
+    });
+
+    let engine = env.engine.clone();
+    let lease_dir = env.dir.clone();
+    let tmp_path = container_tmp.path().to_owned();
+    let tmp_override = alternate_tmp.path().to_owned();
+    let old_venv = legacy.clone();
+    let _engine = docker::fake::install(Box::new(move |args| match args {
+        ["exec", CONTAINER_ID, "/usr/bin/find", "-P", "/tmp", find_args @ ..] => {
+            assert!(lease::Lease::acquire(&lease_dir).is_err());
+            assert_eq!(lease::read(&lease_dir)?.unwrap().container_id, CONTAINER_ID);
+            // Run the real cleanup argv, mapping the container's /tmp mount
+            // to this test's fixture. The alternate TMPDIR stays distinct.
+            let status = std::process::Command::new("/usr/bin/find")
+                .arg("-P")
+                .arg(&tmp_path)
+                .args(find_args)
+                .env("TMPDIR", &tmp_override)
+                .status()?;
+            anyhow::ensure!(status.success(), "legacy venv cleanup failed");
+            Ok(String::new())
+        }
+        ["exec", rest @ ..] if rest.contains(&"prepare") => {
+            assert!(!std::fs::symlink_metadata(&old_venv).is_ok_and(|meta| meta.is_dir()));
+            engine.borrow_mut().handle(args)
+        }
+        _ => engine.borrow_mut().handle(args),
+    }));
+    let prepare = || {
+        dispatch::Selection::prepare_named(
+            root,
+            &env.config,
+            JobKind::Role,
+            None,
+            "test-uv-migration",
+            dispatch::ForgeNeed::Any,
+        )
+    };
+
+    env.with(|engine| {
+        engine
+            .processes
+            .get_mut(&env.config.container)
+            .unwrap()
+            .push("codex exec".into());
+    });
+    let error = prepare()
+        .err()
+        .expect("a busy seat must refuse preparation");
+    assert!(error.is::<AccountBusy>(), "{error:#}");
+    assert!(legacy.is_dir());
+    env.with(|engine| {
+        engine
+            .processes
+            .insert(env.config.container.clone(), idle_processes());
+    });
+
+    let selection = prepare().unwrap().unwrap();
+    assert!(selection.lease().is_some());
+    assert!(!legacy.exists());
+    assert!(sentinel.exists());
+    assert_eq!(env.engine().containers[&env.config.container]["Id"], CONTAINER_ID);
+    drop(selection);
+
+    // A same-named symlink in the legacy location is left intact on reuse.
+    std::os::unix::fs::symlink(&unrelated, &legacy).unwrap();
+    let selection = prepare().unwrap().unwrap();
+    assert!(selection.lease().is_some());
+    assert!(std::fs::symlink_metadata(&legacy).unwrap().is_symlink());
+    assert!(sentinel.exists());
 }
 
 #[test]
@@ -889,6 +1006,7 @@ fn a_missing_private_session_is_recreated_only_against_its_surviving_volume() {
     // in the clone when the tmpfs filled.
     for pinned in [
         "UV_CACHE_DIR=/workspace/cache/uv",
+        "UV_PROJECT_ENVIRONMENT=/workspace/cache/uv-venv",
         "GH_CACHE_DIR=/workspace/cache/gh",
         "LOOM_LISTING_CACHE_DIR=/workspace/cache/forge-listing",
         "LOOM_FORGE_CALL_STATS_DIR=/workspace/cache/forge-call-stats",
@@ -896,14 +1014,6 @@ fn a_missing_private_session_is_recreated_only_against_its_surviving_volume() {
     ] {
         assert!(envs.contains(&pinned), "missing cache-volume pin {pinned}: {envs:?}");
     }
-    // The per-container venv is NOT a growing cache and stays on /tmp
-    // (curator scope: `UV_PROJECT_ENVIRONMENT` unchanged).
-    assert!(
-        !envs
-            .iter()
-            .any(|e| e.starts_with("UV_PROJECT_ENVIRONMENT=")),
-        "{envs:?}"
-    );
     // What it made passes the same validation a reused container must.
     let state = env.engine().containers[&env.config.container].clone();
     docker::validate_settings(&env.config, &state).unwrap();
@@ -3403,6 +3513,9 @@ fn install_role_draw_fixture(env: &Env, role: &str) {
         .parent()
         .unwrap()
         .join("defaults");
+    let command = Path::new(".claude/commands/loom").join(format!("{role}.md"));
+    std::fs::create_dir_all(root.join(command.parent().unwrap())).unwrap();
+    std::fs::copy(shipped.join(&command), root.join(command)).unwrap();
     for file in [
         format!("roles/{role}.json"),
         "runtimes/codex.json".to_owned(),
@@ -3477,8 +3590,7 @@ fn a_broker_required_champion_reserves_only_host_seats() {
         .unwrap();
         SweepRegistry::resolve_step_launch(
             &config,
-            role,
-            &crate::types::SweepKind::Step { item: 7, role },
+            &crate::sweep_registry::step_spawn::StepSpawnRequest::new(7, role),
             None,
         )
     };
@@ -3574,7 +3686,7 @@ fn concurrent_judge_draws_share_one_idle_seat() {
                 DispatchContext {
                     intent: Intent::Dispatch,
                     role_tick: true,
-                    escalation: None,
+                    ..Default::default()
                 },
                 &mut preparer,
             )
@@ -3827,6 +3939,7 @@ fn seed_seat(env: &Env, name: &str, id: &str, trusted: bool) -> Seat {
         volume: format!("loom-codex-workspace-{name}"),
         profile: profile.clone(),
         gh_config: None,
+        gh_gateway: None,
         session_image: None,
         extra_mounts: Vec::new(),
         mirror_binds: Vec::new(),
@@ -3903,7 +4016,7 @@ fn builder_draw(
                 crate::runtime_preference::DispatchContext {
                     intent: crate::runtime_preference::Intent::Dispatch,
                     role_tick: true,
-                    escalation: None,
+                    ..Default::default()
                 },
                 &mut preparer,
             )
@@ -4163,8 +4276,8 @@ fn builder_pool_recovery_backs_off_busy_seats_and_excludes_exhausted_accounts() 
 
     let role = StepRole::Builder;
     let item = 8715;
-    let kind = crate::types::SweepKind::Step { item, role };
-    let refusal = SweepRegistry::resolve_step_launch(reg.config(), role, &kind, None)
+    let request = StepSpawnRequest::new(item, role);
+    let refusal = SweepRegistry::resolve_step_launch(reg.config(), &request, None)
         .err()
         .unwrap();
     assert_eq!(refusal.reason, "pool_exhausted", "{refusal}");
@@ -4172,7 +4285,6 @@ fn builder_pool_recovery_backs_off_busy_seats_and_excludes_exhausted_accounts() 
     reg.record_role_tick_pool_exhausted("builder");
     let registry = Arc::new(Mutex::new(reg));
     let now = chrono::Utc::now();
-    let request = StepSpawnRequest::new(item, role);
     // A busy-seat refusal cools even the first launch, before any probe.
     record_refusal(root, &registry, &request, Some(&refusal), false);
     let cooldowns = registry.lock().unwrap().step_cooldowns(now);
@@ -4425,7 +4537,7 @@ fn judge_draw(
                 crate::runtime_preference::DispatchContext {
                     intent: crate::runtime_preference::Intent::Dispatch,
                     role_tick: true,
-                    escalation: None,
+                    ..Default::default()
                 },
                 &mut preparer,
             )
@@ -4957,7 +5069,7 @@ fn a_judge_draw_on_a_workspace_without_a_writer_keeps_its_earlier_path() {
                 DispatchContext {
                     intent: Intent::Dispatch,
                     role_tick: true,
-                    escalation: None,
+                    ..Default::default()
                 },
                 &mut preparer,
             )
@@ -5202,6 +5314,30 @@ fn seed_mirror(root: &Path, slug: &str) -> PathBuf {
     objects
 }
 
+/// A mirror store a proof once created for `repository` (#17218): marker,
+/// pinned grant and a real objects directory — what a seat finds when the
+/// next prove or refresh fails.
+fn seed_proved_mirror(root: &Path, repository: &str) -> RepoId {
+    let id = identify(repository).unwrap();
+    let grant = read_authority::ReadGrant {
+        identity: read_authority::RepositoryIdentity {
+            provider: read_authority::Provider::Gitea,
+            base: read_authority::ForgeBase::of_repository_url(repository).unwrap(),
+            repository_id: "42".into(),
+        },
+        scope: read_authority::ReadScope::GiteaCodeRead,
+        principal: read_authority::Principal::GiteaUser {
+            user_id: "7".into(),
+        },
+    };
+    mirror::MirrorStore::open(root, &id)
+        .unwrap()
+        .seed_proved(&grant)
+        .unwrap();
+    seed_mirror(root, &id.slug);
+    id
+}
+
 /// A start with `accounts.session.objectMirrors` on binds exactly the
 /// repository's own mirror read-only, records the bind, and hands the
 /// in-container preparation exactly that objects path.
@@ -5240,8 +5376,9 @@ fn a_start_with_mirrors_binds_them_read_only_and_hands_them_down() {
     }));
 }
 
-/// A mirror that cannot be populated is skipped, not fatal: the seat starts
-/// with a fully private clone (no bind, no alternate handed down).
+/// A mirror that cannot be populated and was never proved is skipped, not
+/// fatal: the seat starts with a fully private clone (no bind, no alternate
+/// handed down).
 #[test]
 #[serial]
 fn an_unusable_mirror_keeps_the_seat_fully_private() {
@@ -5263,6 +5400,58 @@ fn an_unusable_mirror_keeps_the_seat_fully_private() {
         .calls
         .iter()
         .any(|c| c.contains(&"--mirror-objects".to_owned())));
+}
+
+/// #17218: a seat recreated while its repository's mirror cannot be
+/// re-established is still created with the read-only bind of the store that
+/// repository was proved for once, and preparation is handed that store — so
+/// a clone on the surviving volume that already borrows keeps preparing.
+#[test]
+#[serial]
+fn a_start_that_cannot_re_establish_a_proved_mirror_still_binds_it() {
+    let env = setup();
+    env.seed_volume();
+    let mirrors = tempfile::tempdir().unwrap();
+    let _root = MirrorRoot::set(mirrors.path());
+    let id = seed_proved_mirror(mirrors.path(), &env.config.repository);
+    let _fake = mirror::fake::install(Box::new(|_| bail!("origin unreachable")));
+    configure_session(&env, None, &[], true);
+    let status = operator_start(&env, None).unwrap();
+    assert!(status.running);
+    let runs = created_runs(&env);
+    let bind = runs[0]
+        .mounts
+        .iter()
+        .find(|m| m["Destination"] == mirror::in_container_objects(&id.slug))
+        .expect("the retained store is still bound");
+    assert_eq!(bind["RW"], json!(false));
+    assert_eq!(bind["Source"], json!(mirror::objects_dir(mirrors.path(), &id.slug)));
+    assert_eq!(recorded(&env).mirror_binds, vec![id.slug.clone()]);
+    assert!(
+        prepare_execs(&env).iter().any(|c| {
+            c.contains(&"--mirror-objects".to_owned())
+                && c.contains(&mirror::in_container_objects(&id.slug))
+        }),
+        "the in-container prepare verb is told exactly this objects path"
+    );
+}
+
+/// #17218: the firewall roster outranks a retained store. A repository it
+/// marks `firewall: true` is never bound, proved store or not, and its
+/// prove+refresh leg never runs.
+#[test]
+#[serial]
+fn a_firewalled_repository_is_not_bound_to_its_retained_store() {
+    let env = setup();
+    let mirrors = tempfile::tempdir().unwrap();
+    let _root = MirrorRoot::set(mirrors.path());
+    seed_proved_mirror(mirrors.path(), &env.config.repository);
+    let (seen, _fake) = record_mirrors();
+    let _roster = seed_firewall_roster(&env.config.repository);
+    let (binds, counts) = mirror::plan_binds(env.workspace.path(), &env.config, None);
+    assert!(binds.is_empty(), "{binds:?}");
+    assert_eq!(counts, mirror::RefreshCounts::default());
+    assert!(seen.borrow().is_empty(), "a firewalled repository never reaches the prove leg");
 }
 
 /// The recorded binds are checked against Docker's own mount inventory: a
@@ -5580,6 +5769,60 @@ fn a_known_account_that_is_busy_held_or_missing_reports_present_and_the_typed_re
     assert!(results
         .iter()
         .all(|r| r.as_ref().unwrap_err().is::<AccountAbsent>()));
+}
+
+/// #17464: a stale lease retained because a worker is still alive refuses
+/// every pending binding of the batch with one typed seat refusal (what the
+/// reconciler WARNs once per seat), while the registered primary reports
+/// `Present`. The job and the workspace survive the refusal, and the retry
+/// registers the batch once the worker is gone.
+#[test]
+#[serial]
+fn a_retained_stale_lease_refuses_the_pending_batch_with_one_seat_refusal() {
+    let primary = "https://forge.example/a/b";
+    let mut all = vec![primary];
+    all.extend(&BATCH_REPOS[..2]);
+    let pairs: Vec<(&str, &str)> = all.iter().map(|r| (*r, "main")).collect();
+
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    save(&env.dir.join("job.json"), &stale_job(CONTAINER_ID)).unwrap();
+    let live = exec_id(2);
+    env.seed_exec(&live, exec_record(&live, CONTAINER_ID, true, json!(null), 99));
+    let results = converge_batch(env.workspace.path(), "alice", &pairs, &|| Ok(()), None);
+    assert!(matches!(results[0], Ok(Converged::Present)), "{results:?}");
+    let refusal = SeatRefused(format!(
+        "stale lease still has a surviving or unverified container worker \
+         (container exec {live} is running); retain lease and workspace"
+    ));
+    assert!(results.len() == 3);
+    for result in &results[1..] {
+        let error = result.as_ref().unwrap_err();
+        assert_eq!(error.downcast_ref::<SeatRefused>(), Some(&refusal), "{error:#}");
+    }
+    // The durable lease and the workspace survive the refusal intact.
+    assert!(env.dir.join("job.json").exists());
+    assert!(!env.dir.join("last-job.json").exists());
+    assert!(registered(&env).is_empty(), "nothing was written");
+    assert_eq!(env.mutations(), Vec::<String>::new());
+
+    // The worker gone, the same batch converges and archives the stale job.
+    let mirrors = tempfile::tempdir().unwrap();
+    let _root = MirrorRoot::set(mirrors.path());
+    let (_refreshed, _fake) = record_mirrors();
+    env.seed_exec(&live, exec_record(&live, CONTAINER_ID, false, json!(0), 99));
+    let results = converge_batch(env.workspace.path(), "alice", &pairs, &|| Ok(()), None);
+    assert!(matches!(results[0], Ok(Converged::Present)), "{results:?}");
+    assert!(
+        results[1..]
+            .iter()
+            .all(|r| matches!(r, Ok(Converged::Registered))),
+        "{results:?}"
+    );
+    assert!(!env.dir.join("job.json").exists());
+    assert!(env.dir.join("last-job.json").exists());
+    assert_eq!(registered(&env), &BATCH_REPOS[..2]);
 }
 
 #[test]

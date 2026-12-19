@@ -104,9 +104,9 @@ fn host_health_carries_captainless_singleton_jobs_only_when_present_9014() {
     let empty = serde_json::to_value(&health).unwrap();
     assert!(empty.get("captainless_singleton_jobs").is_none());
 
-    health.captainless_singleton_jobs = vec!["ci-telemetry-poll".to_string()];
+    health.captainless_singleton_jobs = vec!["intake-reconcile".to_string()];
     let value = serde_json::to_value(&health).unwrap();
-    assert_eq!(value["captainless_singleton_jobs"], serde_json::json!(["ci-telemetry-poll"]));
+    assert_eq!(value["captainless_singleton_jobs"], serde_json::json!(["intake-reconcile"]));
     let back: HostHealthRecord = serde_json::from_value(value).unwrap();
-    assert_eq!(back.captainless_singleton_jobs, vec!["ci-telemetry-poll".to_string()]);
+    assert_eq!(back.captainless_singleton_jobs, vec!["intake-reconcile".to_string()]);
 }

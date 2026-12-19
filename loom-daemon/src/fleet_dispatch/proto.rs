@@ -98,11 +98,17 @@ pub const REFUSE_REASONS: &[&str] = &[
     "peer_active",
     "backstop_hold",
     "claim_unverified",
+    crate::step_dispatch::doctor_grant::REASON_UNVERIFIED,
+    crate::step_dispatch::doctor_grant::REASON_CONSUMED,
+    crate::step_dispatch::doctor_grant::REASON_STALE,
+    crate::step_dispatch::doctor_grant::REASON_GONE,
+    crate::step_dispatch::doctor_grant::REASON_ROUTING,
     "writer_rate_limited",
     "roll_paused",
     "spawn_failed",
     "label_flip_failed",
     "workspace_commands_missing",
+    crate::sweep_registry::step_spawn::UNRESOLVED,
     "install_incompatible",
     "token_selection_failed",
     "no_token_pool",
@@ -208,6 +214,15 @@ pub struct HeartbeatRequest {
     /// `account-health.json` already holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_holds: Option<Vec<crate::tokens_pool::health::CodexAccountHold>>,
+    /// Plan-headroom observations this worker holds (#16472), so a release
+    /// learned here (the session watch's live seat reading, or a manual
+    /// `accounts check --live --ranking`) reaches the captain's workspaces
+    /// and every other worker the way an exhaustion does. Evidence keyed by
+    /// account and the original observation time; the receiver clears a
+    /// plan-exhaustion hold only for a strictly newer measurement. Absent on
+    /// an old worker (an old captain ignores it); holds ride unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_releases: Option<Vec<crate::tokens_pool::health::CodexQuotaRelease>>,
 }
 
 /// The heartbeat's answer.
@@ -234,6 +249,13 @@ pub struct HeartbeatResponse {
     /// hold is live) and ignored by an old worker. No credential material.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_holds: Option<Vec<crate::tokens_pool::health::CodexAccountHold>>,
+    /// The fleet's plan-headroom observations (#16472): the captain's own plus
+    /// every worker's, newest per account, with the original observation
+    /// time preserved. A worker applies them before merging `codex_holds`;
+    /// holds the evidence supersedes are omitted. Absent on an old captain
+    /// and ignored by an old worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_releases: Option<Vec<crate::tokens_pool::health::CodexQuotaRelease>>,
 }
 
 /// `POST /v1/claim`: "may I claim this item I drew?"
@@ -764,6 +786,38 @@ mod tests {
     /// #13942: the snapshot rides the heartbeat answer as an optional field.
     /// An old captain omits it (this build's writer with `None` does too), so
     /// an old worker sees exactly the body it always did.
+    /// Release evidence is optional both ways (#16472): an old worker's
+    /// request omits it, a new one's round-trips with the original
+    /// observation time, and a request without it serializes as before.
+    #[test]
+    fn release_evidence_is_optional_and_keeps_its_observation_time() {
+        let old: HeartbeatRequest = serde_json::from_value(
+            json!({"host_id": "h", "live": [], "free_slots": 1, "roles_ok": []}),
+        )
+        .unwrap();
+        assert_eq!(old.codex_releases, None);
+        let new: HeartbeatRequest = serde_json::from_value(json!({
+            "host_id": "h", "live": [], "free_slots": 1, "roles_ok": [],
+            "codex_releases": [{"name": "agent-1", "observed_at": 1234}]
+        }))
+        .unwrap();
+        assert_eq!(
+            new.codex_releases,
+            Some(vec![crate::tokens_pool::health::CodexQuotaRelease {
+                name: "agent-1".into(),
+                observed_at: 1234,
+            }])
+        );
+        assert!(serde_json::to_value(&old)
+            .unwrap()
+            .get("codex_releases")
+            .is_none());
+        assert_eq!(
+            serde_json::to_value(&new).unwrap()["codex_releases"][0]["observed_at"],
+            json!(1234)
+        );
+    }
+
     #[test]
     fn a_heartbeat_answer_without_the_probe_field_is_the_old_contract() {
         let resp: HeartbeatResponse =
@@ -774,6 +828,7 @@ mod tests {
             grace: false,
             token_probe: None,
             codex_holds: None,
+            codex_releases: None,
         })
         .unwrap();
         assert_eq!(none, json!({"server_epoch": "e1", "grace": false}));
@@ -805,6 +860,7 @@ mod tests {
             grace: false,
             token_probe: Some(snapshot.clone()),
             codex_holds: None,
+            codex_releases: None,
         })
         .unwrap();
         assert_eq!(

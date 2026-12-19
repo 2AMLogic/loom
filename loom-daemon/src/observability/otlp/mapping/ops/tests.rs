@@ -306,3 +306,51 @@ fn restored_step_occupancy_points_reapply_process_identity_policy() {
     assert_eq!(string_attr(&points[3].attributes, "pool"), Some("step"));
     assert_eq!(string_attr(&points[3].attributes, "role"), Some("judge"));
 }
+
+#[test]
+fn host_root_volume_gauges_export_bytes_and_shared_indicator_without_extra_labels() {
+    let batch = vec![
+        points_envelope(
+            "host-a",
+            vec![
+                MetricPoint::int(MetricName::HostWorktreeVolumeFreeBytes, 4096),
+                MetricPoint::int(MetricName::HostWorktreeVolumeTotalBytes, 8192),
+            ],
+        ),
+        points_envelope(
+            "host-a",
+            vec![
+                MetricPoint::int(MetricName::HostRootVolumeFreeBytes, 0),
+                MetricPoint::int(MetricName::HostRootVolumeTotalBytes, 16384),
+                MetricPoint::int(MetricName::HostRootVolumeSharedWithWorktree, 0),
+            ],
+        ),
+    ];
+    let request = build_metrics_request(&batch).expect("host root gauges yield a request");
+    assert_eq!(request.resource_metrics.len(), 1);
+    let rm = &request.resource_metrics[0];
+    let resource_attrs = &rm.resource.as_ref().unwrap().attributes;
+    assert_eq!(string_attr(resource_attrs, "host.id"), Some("host-a"));
+
+    let metrics = &rm.scope_metrics[0].metrics;
+    let check_gauge = |name: &str, expected_unit: &str, expected_value: i64| {
+        let metric = metrics.iter().find(|m| m.name == name).unwrap_or_else(|| {
+            panic!("missing metric {name}");
+        });
+        assert_eq!(metric.unit, expected_unit);
+        let Some(metric::Data::Gauge(gauge)) = &metric.data else {
+            panic!("{name} must be a Gauge");
+        };
+        assert_eq!(gauge.data_points.len(), 1);
+        assert_eq!(
+            gauge.data_points[0].value,
+            Some(number_data_point::Value::AsInt(expected_value))
+        );
+        assert!(gauge.data_points[0].attributes.is_empty());
+    };
+    check_gauge("loom.host.worktree_volume.free_bytes", "By", 4096);
+    check_gauge("loom.host.worktree_volume.total_bytes", "By", 8192);
+    check_gauge("loom.host.root_volume.free_bytes", "By", 0);
+    check_gauge("loom.host.root_volume.total_bytes", "By", 16384);
+    check_gauge("loom.host.root_volume.shared_with_worktree", "1", 0);
+}

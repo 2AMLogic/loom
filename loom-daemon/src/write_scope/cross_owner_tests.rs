@@ -262,6 +262,7 @@ fn the_ladder_write_on_a_cross_owner_repo_runs_and_is_vetted_under_the_item_owne
             StepRole::ChampionMerge,
             chrono::Utc::now(),
             Some(LADDER_HEAD),
+            None,
         );
         assert!(rec.is_ok(), "register_root={register_root}: {rec:?}");
         assert_eq!(rec.unwrap().head.as_deref(), Some(LADDER_HEAD));
@@ -318,6 +319,7 @@ fn the_refusal_ledger_write_targets_the_item_repo_and_runs_under_the_owners_writ
             StepRole::ChampionMerge,
             chrono::Utc::now(),
             Some(LADDER_HEAD),
+            None,
         );
         assert!(rec.is_ok(), "register_root={register_root}: {rec:?}");
 
@@ -495,6 +497,7 @@ fn a_refused_ladder_write_exports_a_record_with_both_owners_body() {
             StepRole::ChampionMerge,
             chrono::Utc::now(),
             Some(LADDER_HEAD),
+            None,
         )
         .unwrap_err();
         assert!(err.error.contains("refusing the write (#9548)"), "{}", err.error);

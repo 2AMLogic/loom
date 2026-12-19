@@ -56,6 +56,9 @@ impl Fixture {
             .env("HOME", self.root.path())
             .env("LOOM_CONFIG_DEFAULTS_FILE", "")
             .env("LOOM_GUARD_DECISION_LOG", "0")
+            // The Rust guard's shadow span (guard_shadow_hook.rs) would also
+            // land in this journal; this test counts guard.verdict alone.
+            .env("LOOM_GUARD_RUST_SHADOW", "0")
             .env("LOOM_ROLE", "builder")
             .env("LOOM_RUNTIME", "claude")
             .env("LOOM_SWEEP_ID", "step-builder-17177-1")

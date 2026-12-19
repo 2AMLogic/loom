@@ -79,6 +79,8 @@ fn build(
 /// PR-by-label listings (`claim.pr_list_claimed`, `verdict.pr_list`,
 /// `*.pr_list`, `snapshot.*`) — the inventory has no single-issue-view or
 /// PR-list-by-label row — plus `star.api` (a generic `gh api` passthrough).
+/// `aged_hold.activity` reads base-branch force pushes from the repository
+/// activity endpoint, which also has no inventory row.
 /// `heal.issue_view` is absent because it is an ETag'd REST read that names
 /// its own `issue.view-state` op (#10507); the `*.pr_view` dispatch arms are
 /// gone (#10507).
@@ -91,6 +93,7 @@ pub(crate) fn forge_op_for(op: &str) -> Option<ForgeOp> {
         | "outcome.label_timeline"
         | "restore.label_timeline"
         | "sequence.label_timeline"
+        | "aged_hold.label_timeline"
         | "intake.label_events"
         | "champion.label_events"
         | "verdict.pr_timeline"
@@ -111,8 +114,12 @@ pub(crate) fn forge_op_for(op: &str) -> Option<ForgeOp> {
         | "orphan_stack.comments"
         | "merged_obs.issue_comments"
         | "merged_obs.comments_trusted"
-        | "merged_stack.comments" => ops::COMMENT_LIST,
-        "claim.pr_labels" | "sequence.predecessor" | "ratification.pr_head" => ops::PR_VIEW_STATE,
+        | "merged_stack.comments"
+        | "review_conflict.orphan_signal"
+        | "aged_hold.trusted_bodies" => ops::COMMENT_LIST,
+        "claim.pr_labels" | "sequence.predecessor" | "ratification.pr_head" | "aged_hold.pull" => {
+            ops::PR_VIEW_STATE
+        }
         // The ratification lane's head-content read (#15877): a
         // `GET contents/{path}?ref=` of a candidate file at its head, and the
         // same read of a pinned instruction file; and its pin's own commit
@@ -126,6 +133,8 @@ pub(crate) fn forge_op_for(op: &str) -> Option<ForgeOp> {
         "glm.issue_inputs" => ops::ISSUE_VIEW_STATE,
         "glm.pr_head_inputs" => ops::PR_LIST_BY_HEAD,
         "orphan_stack.retarget" | "merged_stack.retarget" => ops::PR_EDIT_BASE,
+        // The aged-hold scan's ancestry proof of a base force push (#17035).
+        "aged_hold.compare" => ops::PR_COMMITS_AND_COMPARE,
         "park_hold.issue_view"
         | "release_veto.issue_labels"
         | "intake.recheck"

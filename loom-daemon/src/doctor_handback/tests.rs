@@ -52,6 +52,7 @@ struct Fake {
     head_by_read: Vec<&'static str>,
     /// The heads [`Forge::pushed_head`] reported, in order.
     confirmed: Vec<String>,
+    grant_receipt: Option<Result<(), String>>,
     reads: usize,
     reads_fail_from: Option<usize>,
     calls: Vec<String>,
@@ -101,6 +102,13 @@ impl Forge for Fake {
             labels: self.labels.clone(),
             head_sha,
         })
+    }
+    fn record_grant_head(&mut self, head: &str) -> Result<(), String> {
+        if let Some(result) = &self.grant_receipt {
+            self.calls.push(format!("record grant head {head}"));
+            return result.clone();
+        }
+        Ok(())
     }
     fn pushed_head(&mut self, head: &str) {
         self.confirmed.push(head.to_string());
@@ -1125,4 +1133,27 @@ fn only_the_outcomes_past_the_head_check_are_at_the_pushed_head() {
     ] {
         assert!(!not.at_pushed_head(), "{not:?}");
     }
+}
+
+#[test]
+fn grant_handback_pins_the_verified_head_before_releasing_for_review() {
+    let head = "a".repeat(40);
+    let mut f = Fake::new(&[CHANGES, CLAIM], &head);
+    f.grant_receipt = Some(Ok(()));
+    assert_eq!(run(&mut f, &head), Outcome::HandedBack);
+    assert_eq!(f.writes()[0], format!("record grant head {head}"));
+
+    let mut failed = Fake::new(&[CHANGES, CLAIM], &head);
+    failed.grant_receipt = Some(Err("receipt unavailable".into()));
+    assert_eq!(run(&mut failed, &head), Outcome::Failed("receipt unavailable".into()));
+    assert_eq!(failed.writes(), vec![format!("record grant head {head}")]);
+    assert!(matches!(run(&mut failed, &"b".repeat(40)), Outcome::HeadMoved(_)));
+    assert_eq!(
+        failed
+            .calls
+            .iter()
+            .filter(|c| c.starts_with("record grant"))
+            .count(),
+        1
+    );
 }

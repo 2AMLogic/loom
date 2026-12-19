@@ -198,6 +198,12 @@ header() {
 #                    -- this Loom checkout's defaults/ tree ships a file at the
 #                       corresponding path, so the file is unambiguously Loom's.
 #
+# A pin does not reach that far when defaults/ ships the path: the uninstall
+# step still leaves the file alone, but a reinstall copies the shipped version
+# over the pinned edit (#16917). _pin_edit_discarded_on_reinstall below decides
+# when that is what happens next, so the output can say so instead of
+# "preserving".
+#
 # The Rust installer (loom-daemon init's clean sweep) applies the identical
 # rule -- see loom-daemon/src/init/repo_owned.rs.
 _is_repo_owned() {
@@ -219,6 +225,49 @@ _is_repo_owned() {
 _is_shipped_by_defaults() {
   # $1 = repo-relative path under .loom/, e.g. ".loom/hooks/guard-destructive.sh"
   [[ -f "$LOOM_ROOT/defaults/${1#.loom/}" ]]
+}
+
+# True when a reinstall refreshes a pinned path from defaults/ over the pinned
+# edit (#16917). loom-daemon init cleans each managed directory and copies the
+# current defaults/ back in without consulting .loom/resync-ignore, so a pin
+# only ever holds against resync-installed.sh.
+#
+#   * a managed directory (roles/, scripts/, hooks/, docs/, runtimes/) is read
+#     straight off defaults/<dir>/ -- the same source file init copies;
+#   * every other .loom/ payload path is answered by the ownership set, the
+#     manifest walk's exact translation (.loom/README.md ships as
+#     defaults/.loom-README.md, .loom/bin/ under defaults/.loom/bin/);
+#   * .loom/config.json and .loom/config/ are consumer configuration: init
+#     merges the one and leaves the others alone, so no edit is lost there.
+#
+# Requires LOOM_OWNERSHIP_SET to be set by the caller.
+_pin_edit_discarded_on_reinstall() {
+  # $1 = repo-relative path, e.g. ".loom/roles/README.md"
+  local rel="${1#.loom/}"
+  case "$rel" in
+    config.json|config/*)
+      return 1
+      ;;
+    roles/*|scripts/*|hooks/*|docs/*|runtimes/*)
+      _is_shipped_by_defaults "$1"
+      ;;
+    *)
+      [[ "$1" == .loom/* && -n "$LOOM_OWNERSHIP_SET" ]] \
+        && grep -Fxq -- "$1" <<<"$LOOM_OWNERSHIP_SET"
+      ;;
+  esac
+}
+
+# Remember a pinned path a reinstall refreshes, once: under --clean the
+# installed_files loop and the directory sweep both reach the same file.
+_queue_refreshed_pin() {
+  local rel="$1" queued
+  for queued in ${REFRESHED_PINNED[@]+"${REFRESHED_PINNED[@]}"}; do
+    if [[ "$queued" == "$rel" ]]; then
+      return 0
+    fi
+  done
+  REFRESHED_PINNED+=("$rel")
 }
 
 # ── Managed directory symlinks (linked install mode, issue #16391) ──────────
@@ -436,6 +485,9 @@ if [[ "$USE_MANIFEST" == "true" ]]; then
   LOOM_OWNERSHIP_SET="$(_emit_loom_ownership_set)"
   PRESERVED_NOT_OWNED=()
   PRESERVED_DECLARED=()
+  # Pinned, but shipped by the current defaults/ -- left in place here, then
+  # refreshed over the pin by the reinstall (#16917).
+  REFRESHED_PINNED=()
 
   while IFS= read -r -d '' file_path; do
     [[ -z "$file_path" ]] && continue
@@ -487,9 +539,15 @@ if [[ "$USE_MANIFEST" == "true" ]]; then
 
     # Issue #5971: an explicit repo-owned declaration outranks the manifest. A
     # legacy over-broad manifest can list a path the repo actually owns; if the
-    # repo said so in .loom/resync-ignore, never delete it.
+    # repo said so in .loom/resync-ignore, never delete it. Issue #16917: when
+    # the current defaults/ ships that path the reinstall refreshes it anyway,
+    # so it is reported as a refresh rather than as preserved.
     if _is_repo_owned "$file_path"; then
-      PRESERVED_DECLARED+=("$file_path")
+      if _pin_edit_discarded_on_reinstall "$file_path"; then
+        _queue_refreshed_pin "$file_path"
+      else
+        PRESERVED_DECLARED+=("$file_path")
+      fi
       continue
     fi
 
@@ -637,6 +695,10 @@ if [[ "$USE_MANIFEST" == "true" ]]; then
         rel_file="${file#$TARGET_PATH/}"
 
         if _is_repo_owned "$rel_file"; then
+          if _pin_edit_discarded_on_reinstall "$rel_file"; then
+            _queue_refreshed_pin "$rel_file"
+            continue
+          fi
           PRESERVED_REPO_OWNED+=("$rel_file (declared repo-owned in .loom/resync-ignore)")
           continue
         fi
@@ -665,6 +727,17 @@ if [[ "$USE_MANIFEST" == "true" ]]; then
         warning "preserving ${f}"
       done
     fi
+  fi
+
+  # Issue #16917: a pin on a path the current defaults/ ships does not survive
+  # the reinstall. This step leaves the file alone, and `loom-daemon init`
+  # then copies the shipped version over it, so "preserving" would be false
+  # about what happens next. Printed after the --clean sweep so a file both
+  # loops reached is named once.
+  if (( ${#REFRESHED_PINNED[@]} > 0 )); then
+    for f in "${REFRESHED_PINNED[@]}"; do
+      warning "not removing ${f} (declared repo-owned in .loom/resync-ignore), but current defaults/ ships it: a reinstall refreshes it from defaults/ and the pinned edit is discarded"
+    done
   fi
 
 else

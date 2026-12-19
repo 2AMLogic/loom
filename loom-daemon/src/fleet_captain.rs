@@ -81,8 +81,8 @@
 //! # Two arm registries (#8901)
 //!
 //! [`arm_singleton_job`]'s registry is **process-lifetime**: correct for a
-//! job ticking *inside* the daemon (see [`crate::ci_telemetry`]'s poller, the
-//! first real consumer), but a `loom-daemon fleet-captain <job>` invocation
+//! job ticking *inside* the daemon (the intake-reconcile singleton is the
+//! live consumer), but a `loom-daemon fleet-captain <job>` invocation
 //! from a shell wrapper is its own short-lived process that exits
 //! immediately — recording an arm in a process-lifetime registry there would
 //! be written and lost in the same breath, which is why `cli/fleet_captain_cmd.rs`'s
@@ -90,8 +90,8 @@
 //!
 //! [`record_shell_arm`] is the durable, cross-process half that closes that
 //! gap: a JSON file under `<root>/.loom/state/fleet-captain/armed.json`
-//! (never git-tracked — same per-host-runtime-state class as
-//! `.loom/state/ci-telemetry/`), keyed by job name, holding only
+//! (never git-tracked — same per-host-runtime-state class as the rest of
+//! `.loom/state/`), keyed by job name, holding only
 //! `last_armed_at`. The CLI's `run()` writes it after a successful (`Armed`)
 //! gate check; [`shell_armed_job_names`] is the read side
 //! [`armed_singleton_job_names_for_host`] merges into `host.health` alongside
@@ -368,8 +368,8 @@ struct ShellArmEntry {
 type ShellArmRegistry = BTreeMap<String, ShellArmEntry>;
 
 /// `<root>/.loom/state/fleet-captain/armed.json` — durable, per-host, never
-/// git-tracked (added to `EPHEMERAL_PATTERNS` in `init/post_init.rs`
-/// alongside its `ci-telemetry` sibling): committing one host's arm state
+/// git-tracked (added to `EPHEMERAL_PATTERNS` in `init/post_init.rs`,
+/// which ignores `.loom/state/` wholesale): committing one host's arm state
 /// would hand it to every other host as a false starting fact.
 pub(crate) fn shell_arm_registry_path(root: &Path) -> PathBuf {
     root.join(".loom")
@@ -462,7 +462,7 @@ pub fn shell_armed_job_names(root: &Path, now: DateTime<Utc>, ttl: Duration) -> 
 
 /// Every singleton job name currently armed on this host, merging the
 /// in-process registry ([`armed_singleton_job_names`], in-daemon jobs like
-/// [`crate::ci_telemetry`]'s poller) with the durable shell-arm registry
+/// the intake-reconcile singleton) with the durable shell-arm registry
 /// ([`shell_armed_job_names`], not yet stale per `root`'s
 /// `fleet.captainArmTtlSecs`) — the single source
 /// [`crate::observability::collector::sample_host_health`] samples into

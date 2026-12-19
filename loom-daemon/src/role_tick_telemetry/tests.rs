@@ -733,6 +733,39 @@ fn a_successful_tick_carries_runtime_provider_and_profile_from_its_own_log() {
     assert_eq!(records[0].profile.as_deref(), Some("zai-flash"));
 }
 
+/// Tick close can still attribute Agy and Pi after the captured log is gone.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(opencode_db_env, codex_home_env)]
+fn tick_close_attributes_stream_usage_from_the_captured_invocation() {
+    let start = Utc::now() - chrono::Duration::seconds(10);
+    let event = |at: DateTime<Utc>| {
+        serde_json::json!({"type":"message_end", "message":{
+        "role":"assistant","model":"pi-model","timestamp":at.timestamp_millis(),
+        "usage":{"input":5,"output":2}}})
+    };
+    let pi = format!(
+        "{}\n{}",
+        event(start + chrono::Duration::seconds(1)),
+        event(start - chrono::Duration::seconds(1))
+    );
+    let agy = include_str!("../../tests/fixtures/agy/stream-json-1.5.18-6386224290725888.jsonl");
+    for (runtime, stream, model, input) in [
+        ("agy", agy, "gemini-4-neon", 11_850),
+        ("pi", pi.as_str(), "pi-model", 5),
+    ] {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("repo");
+        fs::create_dir_all(&root).unwrap();
+        let (journal, _env) = stage_tick_env(dir.path(), &root, "judge", &role_head("judge"));
+        let own = invocation(runtime, Some(&launch_line(runtime, "provider", "profile")), stream);
+        emit_for_tick(&root, "judge", start, &RoleTickOutcome::Success, Some(launched(&own)));
+        let records = crate::sweep_outcomes::read_all_role_tick_outcomes(&journal);
+        let rows = records[0].tokens_by_model.as_ref().unwrap();
+        assert_eq!((rows.len(), rows[0].model.as_str(), rows[0].input), (1, model, input));
+    }
+}
+
 /// Issue #16307 AC2: a Claude invocation that follows native ones in the
 /// per-role log has no launch record of its own, and must not be attributed
 /// the last native tick's — neither on the record's `runtime`/`provider`/

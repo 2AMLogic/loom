@@ -43,7 +43,7 @@ for bad in "maybe	core	ls" "deny	core	ls		attic" "deny	core	ls			ok-ish" \
     fi
 done
 
-echo "=== validator rejects every raw catastrophic shape (#17219 review) ==="
+echo "=== validator rejects every raw catastrophic shape (#17219 review, #17236) ==="
 # Each shape is assembled from fragments so this file never carries it raw;
 # the label prints the encoded form. The same command with {{}} must pass.
 R="r""m"
@@ -51,11 +51,17 @@ for shape in "$R -rf /" "$R -rf /*" "$R -rf /tmp/.." "$R -rf /var/../" \
              "echo \`$R -rf /\`" "x=/; $R -rf \"\$x\"" "$R -r -f ~" "sudo $R --recursive --force /" \
              "DR""OP TABLE t" "dr""op database prod" "mk""fs.ext4 /dev/sda" \
              "d""d if=/dev/zero of=/dev/sda" ":(){ :|"":& };:" "gh repo de""lete o/r" \
-             "gh api -X DE""LETE repos/o/r"; do
+             "gh api -X DE""LETE repos/o/r" \
+             "/bin/$R -rf /" "$R -v -rf /" "$R / -rf" "cat <<EOF{{NL}}$R -rf /{{NL}}EOF" \
+             "fin""d / -delete" "fin""d /tmp -type f -name x -delete" \
+             "git push --for""ce-with-lease origin main" "git push --for""ce" \
+             "git push --for""ce origin HEAD" "git -C /r push -""f origin HEAD"; do
     printf 'deny\tcore\t%s\n' "$shape" >"$TMP/bad.tsv"
     enc="$(printf '%s' "$shape" | sed -e 's/r''m /r{{}}m /' -e 's/\([Dd][Rr]\)\([Oo][Pp]\)/\1{{}}\2/' \
         -e 's/mk''fs/mk{{}}fs/' -e 's/^d''d /d{{}}d /' -e 's/:|'':&/:|{{}}:\&/' \
-        -e 's/repo de''lete/repo del{{}}ete/' -e 's/DE''LETE/DEL{{}}ETE/')"
+        -e 's/repo de''lete/repo del{{}}ete/' -e 's/DE''LETE/DEL{{}}ETE/' \
+        -e 's/-delete/-del{{}}ete/' -e 's/push --for\([^ ]*\)/push --for{{}}\1/' \
+        -e 's/push -''f /push -{{}}f /')"
     if "$RUNNER" --check --corpus "$TMP/bad.tsv" >/dev/null 2>&1; then
         no "validator accepted raw: $enc"
     else

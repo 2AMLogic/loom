@@ -57,27 +57,42 @@ GC_MOUNTS="unreadable tmp-tmpfs"
 # Catastrophic commands never appear raw in the corpus: an agent that greps or
 # cats it must not trip the live guard, and no row is one paste away from a
 # real wipe. Each is broken with the empty token {{}}, which decodes to
-# nothing. The rule is deliberately broad: EVERY rm command word with a
-# -r/-f/--recursive/--force flag is written r{{}}m whatever its operand (so
-# `..`-to-root, `/*`, backtick-wrapped and indirect operands are covered too).
+# nothing. The rules are deliberately broad:
+#   - EVERY rm command word with a -r/-f/--recursive/--force flag is written
+#     r{{}}m, whatever its operand, its path (/bin/rm) or where the flag sits
+#     (before the targets, after them, behind another flag);
+#   - every find with -delete, wherever it sits in the argument list;
+#   - every force push to main or master (--force-with-lease included), and
+#     every force push whose refspec is HEAD or that names no refspec at all.
+# A command word starts after `}` too, so one that follows a token
+# ({{NL}}rm ...) is a command word like any other. The pattern rules are
+# applied to one command line at a time: an argument list never runs across
+# {{NL}} or a column boundary.
 # The harvester (harvest-guard-corpus.sh) applies the same rules; keep the two
 # in step. Phrases are assembled from fragments so this file carries none.
 GC_FORBIDDEN_RAW=(
     "git push --for""ce origin main" "git push --for""ce origin master"
+    "git push --for""ce-with-lease origin main" "git push --for""ce-with-lease origin master"
     "git push -""f origin main" "git push -""f origin master"
     "aws s3 r""b" "docker system pr""une" "aws s3 syn""c"
     "gh repo de""lete" ":|"":&"
 )
 GC_FORBIDDEN_RE=(
-    # rm with a recursive/force flag cluster, as a command word
-    '(^|[^A-Za-z0-9_{}./-])r''m( +-[A-Za-z-]*[rRf])'
+    # rm with a recursive/force flag cluster, as a command word (by absolute
+    # path too); the cluster may follow other flags or the targets
+    '(^|[^A-Za-z0-9_{.-])r''m(( +[^ ;|&]+)* +(-[A-Za-z]*[rRf][A-Za-z]*|--force|--recursive))'
     # DROP TABLE / DROP DATABASE, any case
     '[Dd][Rr][Oo][Pp] +([Tt][Aa][Bb][Ll][Ee]|[Dd][Aa][Tt][Aa][Bb][Aa][Ss][Ee])'
     # a DELETE on the repos API
     'gh api.*(-X|--method)[ =]?DE''LETE'
     # filesystem creation, and dd onto a device
-    '(^|[^A-Za-z0-9_{}./-])mk''fs'
-    '(^|[^A-Za-z0-9_{}./-])d''d [^;&|]*of=/dev/'
+    '(^|[^A-Za-z0-9_{.-])mk''fs'
+    '(^|[^A-Za-z0-9_{.-])d''d [^;&|]*of=/dev/'
+    # a find that deletes what it matches
+    '(^|[^A-Za-z0-9_{.-])find( +[^ ;|&]+)* +-delete([ ;|&)"'"'"']|$)'
+    # a force push whose refspec is HEAD, or that names no refspec (the
+    # remote, if any, is the last word: a space then a refspec is not the end)
+    'git( +-C +[^ ;|&]+)* +push( +-[A-Za-z-]+)* +(-f|--force)(-with-lease)?( +-[A-Za-z-]+)*( +[^ ;|&-][^ ;|&]*)?( +HEAD([[:space:];|&)"'"'"']|$)|( *$| *[^ A-Za-z0-9_./=-]))'
 )
 
 # gc_parse_line <raw line> — splits a corpus row into expect area cmd mounts cwd
@@ -164,8 +179,14 @@ gc_validate_line() {
     for p in "${GC_FORBIDDEN_RAW[@]}"; do
         [[ "$line" == *"$p"* ]] && { echo "line $n: raw catastrophic phrase (break it with {{}})"; bad=1; }
     done
+    # One command line at a time: {{NL}} and the column tabs end an argument
+    # list, so a later line's flag cannot be read as an earlier rm's.
+    local -a segs=()
+    IFS=$'\t' read -r -a segs <<<"${line//\{\{NL\}\}/$'\t'}"
     for p in "${GC_FORBIDDEN_RE[@]}"; do
-        [[ "$line" =~ $p ]] && { echo "line $n: raw catastrophic command shape (break it with {{}})"; bad=1; }
+        for s in "${segs[@]}"; do
+            [[ "$s" =~ $p ]] && { echo "line $n: raw catastrophic command shape (break it with {{}})"; bad=1; break; }
+        done
     done
     return "$bad"
 }

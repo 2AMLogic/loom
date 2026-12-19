@@ -301,8 +301,23 @@ pub fn converge(
         .unwrap_or_else(|| Err(anyhow!("no convergence result")))
 }
 
+/// A refusal that belongs to the seat, not to one repository: the batch hands
+/// it to every binding that still needed registering (a retained stale lease,
+/// a failed start), so the reconciler reports it once per seat, not per binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SeatRefused(pub(crate) String);
+
+impl std::fmt::Display for SeatRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SeatRefused {}
+
 /// An error a batch hands to several bindings: typed errors the reconciler
-/// matches on survive the copy, anything else keeps its full message.
+/// matches on survive the copy, anything else keeps its full message as a
+/// [`SeatRefused`].
 fn replicate(error: &anyhow::Error) -> anyhow::Error {
     if let Some(absent) = error.downcast_ref::<AccountAbsent>() {
         return (*absent).into();
@@ -316,7 +331,7 @@ fn replicate(error: &anyhow::Error) -> anyhow::Error {
     if let Some(missing) = error.downcast_ref::<ConfiguredSeatMissing>() {
         return missing.clone().into();
     }
-    anyhow!("{error:#}")
+    SeatRefused(format!("{error:#}")).into()
 }
 
 struct StartSeat<'a> {
@@ -632,6 +647,7 @@ fn start_batch(
             volume: workspace_volume_name(&account.id.name),
             profile,
             gh_config,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -697,6 +713,13 @@ fn start_batch(
         // Resume the interrupted creation with its chosen image and binds,
         // even if the daemon version or live session settings have changed.
         start_image = Some(serde_json::from_slice(&std::fs::read(&pending_path)?)?);
+        if config
+            .gh_gateway
+            .as_ref()
+            .is_some_and(|p| !crate::forge_gateway::safe_base(p))
+        {
+            config.gh_gateway = None;
+        }
         check_extra_mounts(workspace, &config)?;
         if let Some(configured) = &config.session_image {
             docker::verify_image(configured)?;
@@ -714,6 +737,7 @@ fn start_batch(
             None
         };
         config.extra_mounts = configured.extra_mounts;
+        config.gh_gateway = resolve_gh_gateway(workspace);
         check_extra_mounts(workspace, &config)?;
         if let Some(configured) = &config.session_image {
             docker::verify_image(configured)?;
@@ -722,8 +746,10 @@ fn start_batch(
         // proved, refreshed and attached here, under this account's lease, so
         // the binds are in place before Docker exposes the objects
         // directories. A repository whose mirror cannot be established keeps
-        // a fully private clone (no bind, no alternate); the session is
-        // never refused for a mirror's sake.
+        // a fully private clone (no bind, no alternate) — unless the host
+        // still holds a store that repository was proved for once, which is
+        // bound as-is so a clone that already borrows keeps preparing
+        // (#17218); the session is never refused for a mirror's sake.
         mirrors_planned = configured.object_mirrors;
         config.mirror_binds = if configured.object_mirrors {
             let plan_started = std::time::Instant::now();
@@ -935,6 +961,56 @@ fn daemon_owned_gh_config(workspace: &Path, primary_root: Option<&Path>, path: &
         })
 }
 
+/// The host's published gateway read-profile directory
+/// (`<root>/.loom/gh-config-gateway`) a newly created or rolled private
+/// session binds read-only at [`GH_GATEWAY`], or `None` when no trusted
+/// publication is present (#17271).
+fn resolve_gh_gateway(workspace: &Path) -> Option<PathBuf> {
+    resolve_gh_gateway_with(
+        workspace,
+        crate::forge_gateway::active().map(|a| a.base),
+        std::env::var_os(crate::forge_gateway::DIR_ENV),
+        crate::credential_preflight::primary_workspace_root(),
+        std::env::var_os("LOOM_WORKSPACE"),
+    )
+}
+
+pub(super) fn resolve_gh_gateway_with(
+    workspace: &Path,
+    active_base: Option<PathBuf>,
+    env_gateway: Option<std::ffi::OsString>,
+    primary_root: Option<PathBuf>,
+    loom_workspace: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(base) = active_base {
+        candidates.push(base);
+    }
+    if let Some(env) = env_gateway.filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(env));
+    }
+    for root in [
+        primary_root,
+        loom_workspace.filter(|v| !v.is_empty()).map(PathBuf::from),
+        Some(workspace.to_path_buf()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        candidates.push(crate::forge_gateway::base_dir(&root));
+    }
+    candidates.into_iter().find_map(|dir| {
+        let loom_is_real_dir = dir
+            .parent()
+            .and_then(|p| p.symlink_metadata().ok())
+            .is_some_and(|m| m.file_type().is_dir());
+        if !loom_is_real_dir || !crate::forge_gateway::safe_base(&dir) {
+            return None;
+        }
+        dir.canonicalize().ok()
+    })
+}
+
 /// Unattended recovery of an already-configured private session whose
 /// container is stopped or gone (#12772). Unlike [`start`] it never provisions:
 /// it resolves the persisted identity, resumes a stopped container or recreates
@@ -957,7 +1033,7 @@ pub fn recover(
     image: Option<&str>,
     check_hold: &dyn Fn() -> Result<()>,
 ) -> Result<Status> {
-    let (config, dir) = resolve(workspace, name)?;
+    let (mut config, dir) = resolve(workspace, name)?;
     let lease = lease::Lease::acquire(&dir)?;
     let held = || -> Result<()> {
         if session_hold::held_across(std::slice::from_ref(&config.profile)) {
@@ -1007,6 +1083,14 @@ pub fn recover(
             }
             check_extra_mounts(workspace, &config)?;
             held()?;
+            if config
+                .gh_gateway
+                .as_ref()
+                .is_some_and(|p| !crate::forge_gateway::safe_base(p))
+            {
+                config.gh_gateway = None;
+                save(&dir.join("workspace.json"), &config)?;
+            }
             // The recreation must install exactly the mirror binds the lost
             // container carried (#14680): a clone that shed published objects
             // into its mirror needs that store back, so a missing one is
@@ -1213,7 +1297,12 @@ pub fn roll(
         return Err(lease::AccountBusy(ROLL_CHANGED).into());
     }
     held()?;
-    image_roll::replace(&config, &now, image)?;
+    let mut target_config = config.clone();
+    target_config.gh_gateway = resolve_gh_gateway(workspace);
+    image_roll::replace(&config, &target_config, &now, image)?;
+    if target_config != config {
+        save(&dir.join("workspace.json"), &target_config)?;
+    }
     log::warn!(
         "private session {}: ran {}; recreated it from {} against its existing volume, clones \
                  and profile",
@@ -1237,6 +1326,7 @@ fn check_extra_mounts(workspace: &Path, config: &Config) -> Result<()> {
         PathBuf::from(ROOT),
         PathBuf::from(PROFILE),
         PathBuf::from(GH_CONFIG),
+        PathBuf::from(GH_GATEWAY),
         // The origin mirror bind namespace (#14680): an operator extra mount
         // must never squat on a mirror's `MIRRORS/<slug>/objects` path.
         PathBuf::from(MIRRORS),
@@ -1653,6 +1743,7 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
     // Publish before clone/fetch/branch operations; a host crash cannot turn a
     // still-running preparation exec into an apparently free account.
     lease.begin(&job)?;
+    docker::reclaim_legacy_uv_venv(&state, id)?;
     job.base_revision =
         docker::prepare_target(&config, workspace, &target, id, args.branch.as_deref())?;
     job.control = docker::control(&config, id)?;
@@ -1667,6 +1758,7 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
     env.extend(bundle::policy_env());
     env.push(format!("LOOM_PRIVATE_CONTROL={}", job.control));
     env.push(format!("LOOM_PRIVATE_REPOSITORY={}", target.repository));
+    env.push(UV_PROJECT_ENV.into());
     docker::recheck_control(&config, id, &job.control)?;
     let code = crate::session_exec::run_host(crate::session_exec::HostArgs {
         owner_pid: None,
