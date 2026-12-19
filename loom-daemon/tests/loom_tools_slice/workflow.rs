@@ -564,6 +564,21 @@ fn notification_requires_a_confirmed_stage_before_claiming_success() {
     });
 }
 
+#[test]
+fn notification_still_posts_when_the_readback_after_release_fails() {
+    compare(|f, bin| {
+        f.set("body", PARK);
+        f.set("labels", r#"["loom:blocked","loom:triage"]"#);
+        f.set("fail-read-after-release", "");
+        let (out, _) = f.call_traced(bin, NOTIFY, &[]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(f.get("labels"), r#"["loom:triage"]"#);
+        // Discovery no longer lists the issue, so the notice must not be lost.
+        assert_eq!(f.get("comments").lines().count(), 1);
+        vec![out]
+    });
+}
+
 /// #17441: the routing changed nothing about eligibility. A triage issue
 /// whose Curator park still names an open blocker keeps its hold — and, on the
 /// two-label shape, keeps both stage labels: the notice is the comment-only

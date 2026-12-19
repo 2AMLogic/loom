@@ -964,14 +964,16 @@ fn unpark_local(repo: &str, d: &Dispatch<'_>) -> Result<(Option<UnparkEdit>, Vec
     if !write(d.number, repo, d.root, "notify.unpark", &edit.release_args(&number)) {
         return Ok((None, Vec::new()));
     }
-    let (_, labels) = read_open_issue(d.number, repo, d.root)
-        .map_err(|why| format!("unpark result could not be confirmed: {why}"))?;
-    if !edit.confirmed(&labels) {
-        return Err(
-            "unpark result could not be confirmed: issue labels differ from the edit".into()
-        );
+    // The release has landed: discovery lists only open `loom:blocked` issues,
+    // so a skipped notice could never be retried. A failed readback therefore
+    // keeps the edit (the write exited 0) and still posts the notice. A
+    // readable result that differs from the edit is still refused.
+    match read_open_issue(d.number, repo, d.root) {
+        Ok((_, labels)) if !edit.confirmed(&labels) => {
+            Err("unpark result could not be confirmed: issue labels differ from the edit".into())
+        }
+        Ok(_) | Err(_) => Ok((Some(edit), split_children)),
     }
-    Ok((Some(edit), split_children))
 }
 
 /// Stdout: what was notified (or nothing). Stderr: what could not be read or

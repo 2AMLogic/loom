@@ -152,6 +152,8 @@ if path == f"{prefix}/issues/10":
 if path == f"{prefix}/issues/11":
     reply({"number": 11, "state": "open", "labels": []})
 if path == f"{prefix}/issues/12":
+    if (root / "fail-read-after-release").exists() and "loom:blocked" not in labels():
+        sys.exit(1)
     reply(
         {
             "number": 12,
