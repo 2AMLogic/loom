@@ -83,6 +83,7 @@ fn args(dir: &TempDir) -> LeaseEnsureArgs {
         watch_pid: NO_SUCH_PID,
         max_age: DEFAULT_MAX_AGE_SECS,
         force: false,
+        require_ownership: false,
         workspace: dir.path().to_string_lossy().into_owned(),
         deferred: false,
         retry_interval: 60,
@@ -416,6 +417,30 @@ const PUBLISH_GH_FAILS: &str = r#"#!/usr/bin/env bash
 n=$(cat publish-attempts 2>/dev/null || echo 0); echo "$((n + 1))" > publish-attempts
 exit 2
 "#;
+
+/// #14376: `--require-ownership` tells a definitive peer refusal (publish exit
+/// 4) from an admitted claim and from an availability failure (publish exit 2).
+#[test]
+fn ownership_verdict_separates_owned_peer_and_indeterminate() {
+    let owned = args(&checkout(PUBLISH_OK, RENEW_OK)).ensure(&in_session());
+    assert_eq!(owned.ownership(), Ownership::Owned);
+
+    let peer = args(&checkout(PUBLISH_PEER_HOLDS, RENEW_OK)).ensure(&in_session());
+    assert_eq!(peer.ownership(), Ownership::PeerOwned);
+
+    let down = args(&checkout(PUBLISH_GH_FAILS, RENEW_OK)).ensure(&in_session());
+    assert_eq!(down.ownership(), Ownership::Indeterminate);
+
+    let no_session = args(&checkout(PUBLISH_OK, RENEW_OK)).ensure(&SessionEnv::default());
+    assert_eq!(no_session.ownership(), Ownership::Indeterminate);
+
+    let dispatched = SessionEnv {
+        dispatched_issue: Some("8193".into()),
+        ..Default::default()
+    };
+    let d = args(&checkout(PUBLISH_OK, RENEW_OK)).ensure(&dispatched);
+    assert_eq!(d.ownership(), Ownership::Owned);
+}
 
 fn attempts(dir: &TempDir) -> u32 {
     argv(dir, "publish-attempts").map_or(0, |s| s.trim().parse().unwrap())
@@ -784,8 +809,8 @@ fn a_dead_owners_lock_never_orphans_another_sessions_declined_publish() {
         Ok(1)
     });
     assert!(line.contains("will retry"), "{line}");
-    let a_id = session_sweep_id(a.watch_pid).expect("A's session identity");
-    let b_id = session_sweep_id(b.watch_pid).expect("B's session identity");
+    let a_id = session_sweep_id_with_conversation(a.watch_pid, None).expect("A's session identity");
+    let b_id = session_sweep_id_with_conversation(b.watch_pid, None).expect("B's session identity");
     let log = || {
         let root = crate::repo_root::resolve_repo_root(&a.workspace).unwrap();
         fs::read_to_string(deferred::log_path(&root, 8193)).unwrap_or_default()
@@ -1045,6 +1070,23 @@ fn ensure_with_a_live_orchestrator_lease_publishes_and_renews_nothing() {
 }
 
 #[test]
+fn strict_admission_does_not_reuse_a_different_same_host_session() {
+    let dir = checkout(PUBLISH_PEER_HOLDS, RENEW_OK);
+    let mut a = args(&dir);
+    a.require_ownership = true;
+    let host = crate::cli::lease_release::my_host_ids().remove(0);
+    let env = SessionEnv {
+        lease_rows: Some(vec![lease_row(&host, "another-session", 30)]),
+        ..in_session()
+    };
+    assert_eq!(a.ensure(&env), Outcome::PublishDeclined(Some(4)));
+    assert!(argv(&dir, "publish-argv")
+        .unwrap()
+        .contains("--require-ownership"));
+    assert!(argv(&dir, "renew-argv").is_none());
+}
+
+#[test]
 #[serial_test::serial(loom_auto_update_env)]
 fn the_reuse_decision_follows_the_lease_ttl_env() {
     let env_var = crate::claim_reconciliation::LEASE_TTL_MINUTES_ENV;
@@ -1093,4 +1135,325 @@ fn spawning_the_deferred_publisher_logs_a_self_spawn_start_line_only() {
     );
     assert!(!starts[0].1.contains("hunter2"), "{}", starts[0].1);
     assert!(!logs.iter().any(|(_, m)| m.starts_with("self_spawn exit")), "{logs:?}");
+}
+
+// --- Strict admission of a dispatched claim (#14376) ---------------------------
+
+fn dispatched_outcome(rows: &[crate::cli::lease_co_occupancy::LeaseRow]) -> Outcome {
+    dispatched_claimant_outcome(rows, chrono::Utc::now(), ttl(), &mine(), "original-session")
+}
+
+#[test]
+fn a_dispatcher_that_still_owns_the_lease_is_admitted() {
+    let rows = [lease_row("h-me", "original-session", 30)];
+    assert_eq!(dispatched_outcome(&rows), Outcome::AlreadyDispatched);
+}
+
+#[test]
+fn a_displaced_dispatcher_is_a_peer_owned_refusal() {
+    // The original lease lapsed and a same-host sibling acquired the claim.
+    let rows = [
+        lease_row("h-me", "original-session", 3600),
+        lease_row("h-me", "peer-session", 30),
+    ];
+    let outcome = dispatched_outcome(&rows);
+    assert_eq!(
+        outcome,
+        Outcome::DispatchedDisplaced {
+            host: "h-me".to_string(),
+            sweep_id: "peer-session".to_string()
+        }
+    );
+    assert_eq!(outcome.ownership(), Ownership::PeerOwned);
+    // A live peer beside a live original is still a refusal.
+    let both = [
+        lease_row("h-me", "original-session", 30),
+        lease_row("h-other", "peer-session", 30),
+    ];
+    assert_eq!(dispatched_outcome(&both).ownership(), Ownership::PeerOwned);
+}
+
+#[test]
+fn a_dispatched_claim_with_no_live_own_lease_is_indeterminate() {
+    assert_eq!(dispatched_outcome(&[]).ownership(), Ownership::Indeterminate);
+    let expired = [lease_row("h-me", "original-session", 3600)];
+    assert_eq!(dispatched_outcome(&expired).ownership(), Ownership::Indeterminate);
+    // Same sweep id from another host is not the dispatched claimant.
+    let other_host = [lease_row("h-other", "original-session", 30)];
+    assert_eq!(dispatched_outcome(&other_host).ownership(), Ownership::PeerOwned);
+}
+
+#[test]
+fn strict_dispatched_admission_without_evidence_is_indeterminate_but_plain_ensure_is_unchanged() {
+    let dir = checkout(PUBLISH_OK, RENEW_OK);
+    let env = SessionEnv {
+        dispatched_issue: Some("8193".to_string()),
+        session_present: true,
+        ..Default::default()
+    };
+    let mut strict = args(&dir);
+    strict.require_ownership = true;
+    assert_eq!(strict.ensure(&env).ownership(), Ownership::Indeterminate);
+    // Gitea trusts the matching dispatch marker. See
+    // https://github.com/2AMLogic/loom/blob/main/defaults/docs/lease-record.md#builder-leases-on-a-gitea-checkout-14941
+    let gitea = SessionEnv {
+        lease_rows_unsupported: true,
+        ..env
+    };
+    assert_eq!(strict.ensure(&gitea), Outcome::AlreadyDispatched);
+}
+
+#[test]
+fn antigravity_markers_admit_publication_and_scope_sweep_id() {
+    let dir = checkout(PUBLISH_OK, RENEW_OK);
+    assert!(matches!(
+        args(&dir).ensure(&env_with("ANTIGRAVITY_AGENT", "1")),
+        Outcome::Renewing { .. }
+    ));
+    assert_eq!(
+        args(&dir).ensure(&env_with("ANTIGRAVITY_AGENT", "   ")),
+        Outcome::NoAgentSession
+    );
+    assert!(matches!(
+        args(&dir).ensure(&env_with(
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "e4f0f6ac-2a3a-47c4-8f75-acce7a72056b"
+        )),
+        Outcome::Renewing { .. }
+    ));
+
+    let pid = std::process::id();
+    let env_for = |conv: &'static str| {
+        SessionEnv::from_lookup(move |k| match k {
+            "ANTIGRAVITY_AGENT" => Some("1".to_string()),
+            "ANTIGRAVITY_CONVERSATION_ID" => Some(conv.to_string()),
+            _ => None,
+        })
+    };
+
+    let dir_a = checkout(PUBLISH_OK, RENEW_OK);
+    let mut a = args(&dir_a);
+    a.watch_pid = pid;
+    assert!(matches!(
+        a.ensure_with_proc(&env_for("11111111-2222-3333-4444-555555555555"), |_| None),
+        Outcome::Renewing { .. }
+    ));
+    let argv_a = argv(&dir_a, "publish-argv").unwrap();
+
+    let dir_b = checkout(PUBLISH_OK, RENEW_OK);
+    let mut b = args(&dir_b);
+    b.watch_pid = pid;
+    assert!(matches!(
+        b.ensure_with_proc(&env_for("99999999-2222-3333-4444-555555555555"), |_| None),
+        Outcome::Renewing { .. }
+    ));
+    let argv_b = argv(&dir_b, "publish-argv").unwrap();
+
+    assert!(argv_a.contains(&format!("--sweep-id sweep-insession-s{pid}-")), "{argv_a}");
+    assert!(argv_b.contains(&format!("--sweep-id sweep-insession-s{pid}-")), "{argv_b}");
+    assert_ne!(
+        argv_a, argv_b,
+        "distinct conversations sharing one watch_pid must get distinct sweep IDs"
+    );
+}
+
+#[test]
+fn agy_ancestor_resolution_parses_ps_and_proc_stat_and_walks_bounded_hops() {
+    use session::{
+        conversation_tag, find_agy_ancestor_with, format_session_sweep_id, is_agy_comm,
+        normalize_watch_pid_with, parse_proc_stat_ppid_comm, parse_ps_ppid_comm,
+        resolve_optional_watch_pid_with, ProcInfo,
+    };
+
+    assert!(is_agy_comm("agy"));
+    assert!(is_agy_comm("/Users/rwalters/.local/bin/agy"));
+    assert!(is_agy_comm("/Applications/Antigravity.app/Contents/MacOS/Antigravity"));
+    assert!(is_agy_comm("antigravity-cli"));
+    assert!(is_agy_comm("-agy"));
+    assert!(!is_agy_comm("zsh"));
+    assert!(!is_agy_comm("bash"));
+
+    assert_eq!(
+        parse_ps_ppid_comm("  58174 /Users/rwalters/.local/bin/agy\n"),
+        Some(ProcInfo {
+            ppid: 58174,
+            comm: "/Users/rwalters/.local/bin/agy".to_string()
+        })
+    );
+    assert_eq!(parse_ps_ppid_comm("   \n"), None);
+
+    assert_eq!(
+        parse_proc_stat_ppid_comm("200 (agy) S 100 200 200 0 -1 4194304 1 0 0 0"),
+        Some(ProcInfo {
+            ppid: 100,
+            comm: "agy".to_string(),
+        })
+    );
+    assert_eq!(
+        parse_proc_stat_ppid_comm("201 (my (sub) proc) S 200 201 201"),
+        Some(ProcInfo {
+            ppid: 200,
+            comm: "my (sub) proc".to_string(),
+        })
+    );
+
+    assert_eq!(
+        session::parse_proc_cmdline_agy(b"agy\0--dangerously-skip-permissions\0"),
+        Some("agy".to_string())
+    );
+    assert_eq!(
+        session::parse_proc_cmdline_agy(b"bash\0/tmp/agy-sim/agy\0/tmp/agy-sim/child.pid\0"),
+        Some("agy".to_string()),
+        "#!/usr/bin/env bash agy wrapper on Linux must resolve as agy"
+    );
+    assert_eq!(
+        session::parse_proc_cmdline_agy(
+            b"/usr/bin/node\0--no-warnings\0/opt/bin/antigravity-cli\0"
+        ),
+        Some("agy".to_string()),
+        "#!/usr/bin/env node antigravity-cli wrapper must resolve as agy"
+    );
+    assert_eq!(
+        session::parse_proc_cmdline_agy(b"/bin/zsh\0-c\0/tmp/agy-sim/agy\0"),
+        None,
+        "shell -c command strings must never be mistaken for an agy host process"
+    );
+    assert_eq!(
+        session::parse_proc_cmdline_agy(b"bash\0.loom/scripts/worktree.sh\x0042\0"),
+        None
+    );
+
+    let tree = |pid: u32| -> Option<ProcInfo> {
+        match pid {
+            900 => Some(ProcInfo {
+                ppid: 800,
+                comm: "bash".into(),
+            }),
+            800 => Some(ProcInfo {
+                ppid: 700,
+                comm: "zsh".into(),
+            }),
+            700 => Some(ProcInfo {
+                ppid: 600,
+                comm: "/Users/rwalters/.local/bin/agy".into(),
+            }),
+            600 => Some(ProcInfo {
+                ppid: 1,
+                comm: "login".into(),
+            }),
+            // Exceeds MAX_AGY_ANCESTOR_HOPS (8): 20 -> 19 -> ... -> 10 (agy)
+            11..=20 => Some(ProcInfo {
+                ppid: pid - 1,
+                comm: "zsh".into(),
+            }),
+            10 => Some(ProcInfo {
+                ppid: 1,
+                comm: "agy".into(),
+            }),
+            _ => None,
+        }
+    };
+
+    assert_eq!(find_agy_ancestor_with(700, tree), Some(700));
+    assert_eq!(find_agy_ancestor_with(800, tree), Some(700));
+    assert_eq!(find_agy_ancestor_with(900, tree), Some(700));
+    assert_eq!(find_agy_ancestor_with(20, tree), None, "must stop at 8 hops");
+    assert_eq!(find_agy_ancestor_with(4_999_999, tree), None);
+
+    let agy_env = |k: &str| match k {
+        "ANTIGRAVITY_AGENT" => Some("1".into()),
+        "ANTIGRAVITY_CONVERSATION_ID" => Some("e4f0f6ac-2a3a-47c4-8f75-acce7a72056b".into()),
+        _ => None,
+    };
+    assert_eq!(normalize_watch_pid_with(900, agy_env, tree), 700);
+    assert_eq!(normalize_watch_pid_with(700, agy_env, tree), 700);
+    assert_eq!(
+        normalize_watch_pid_with(4_999_999, agy_env, tree),
+        4_999_999,
+        "synthetic PID with no agy ancestor stays unchanged"
+    );
+
+    let explicit_env = |k: &str| match k {
+        "ANTIGRAVITY_AGENT" => Some("1".into()),
+        "LOOM_AGENT_SESSION_PID" => Some("900".into()),
+        _ => None,
+    };
+    assert_eq!(
+        normalize_watch_pid_with(900, explicit_env, tree),
+        900,
+        "explicit LOOM_AGENT_SESSION_PID suppresses ancestor normalization"
+    );
+
+    assert_eq!(resolve_optional_watch_pid_with(None, 900, true, agy_env, tree), Some(700));
+    assert_eq!(resolve_optional_watch_pid_with(None, 900, false, agy_env, tree), None);
+
+    assert_eq!(
+        conversation_tag("e4f0f6ac-2a3a-47c4-8f75-acce7a72056b").as_deref(),
+        Some("e4f0f6ac")
+    );
+    assert_ne!(conversation_tag("subagent-thread-1"), conversation_tag("subagent-thread-2"));
+    assert_eq!(
+        format_session_sweep_id(
+            700,
+            "lstart:MonDec7",
+            Some("e4f0f6ac-2a3a-47c4-8f75-acce7a72056b")
+        )
+        .as_deref(),
+        Some("sweep-insession-s700-MonDec7-ce4f0f6ac")
+    );
+    assert_eq!(
+        format_session_sweep_id(700, "lstart:MonDec7", None).as_deref(),
+        Some("sweep-insession-s700-MonDec7")
+    );
+}
+
+#[test]
+fn ensure_normalizes_direct_and_child_script_watch_pids_to_agy_ancestor() {
+    use session::ProcInfo;
+
+    // Real live process stands in for persistent `agy` so `start_identity`
+    // succeeds while synthetic child PID `900001` simulates a transient `zsh -c`
+    // subshell passed by a child script (`worktree.sh`).
+    let agy_pid = std::process::id();
+    let child_pid = agy_pid + 100_000;
+    let fake_tree = |pid: u32| -> Option<ProcInfo> {
+        if pid == child_pid {
+            Some(ProcInfo {
+                ppid: agy_pid,
+                comm: "zsh".into(),
+            })
+        } else if pid == agy_pid {
+            Some(ProcInfo {
+                ppid: 1,
+                comm: "agy".into(),
+            })
+        } else {
+            None
+        }
+    };
+    let env = SessionEnv::from_lookup(|k| match k {
+        "ANTIGRAVITY_AGENT" => Some("1".into()),
+        "ANTIGRAVITY_CONVERSATION_ID" => Some("e4f0f6ac-2a3a-47c4-8f75-acce7a72056b".into()),
+        _ => None,
+    });
+
+    let dir_direct = checkout(PUBLISH_OK, RENEW_OK);
+    let mut direct = args(&dir_direct);
+    direct.watch_pid = agy_pid;
+    assert!(matches!(direct.ensure_with_proc(&env, fake_tree), Outcome::Renewing { .. }));
+
+    let dir_child = checkout(PUBLISH_OK, RENEW_OK);
+    let mut from_script = args(&dir_child);
+    from_script.watch_pid = child_pid;
+    assert!(matches!(
+        from_script.ensure_with_proc(&env, fake_tree),
+        Outcome::Renewing { .. }
+    ));
+
+    assert_eq!(argv(&dir_direct, "publish-argv"), argv(&dir_child, "publish-argv"));
+    assert_eq!(argv(&dir_direct, "renew-argv"), argv(&dir_child, "renew-argv"));
+    let renew = argv(&dir_child, "renew-argv").unwrap();
+    assert!(renew.contains(&format!("--watch-pid {agy_pid}")), "{renew}");
+    let publish = argv(&dir_child, "publish-argv").unwrap();
+    assert!(publish.contains("-ce4f0f6ac"), "{publish}");
 }

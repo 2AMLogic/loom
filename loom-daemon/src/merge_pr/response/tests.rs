@@ -23,6 +23,22 @@ const GITHUB_REST_BASE: &[u8] =
     b"Error: Base branch was modified. Review and try the merge again. (HTTP 409)";
 const GITHUB_REST_405: &[u8] = b"Error: Merge already in progress (HTTP 405)";
 
+/// The strict-base refusal, as the 2AMLogic fleet incident recorded it
+/// (2AMLogic/sky130-gcedram#341, 2026-11-16: ruleset `required-checks` with
+/// `strict_required_status_checks_policy: true`, all four required checks
+/// `pass` on the head, `mergeable_state: "behind"`, three Champion merge
+/// attempts ending in `merge-pr.sh` exit 5). It is the operator's rendering of
+/// `gh api`'s status line plus the body's message line — the raw body was
+/// never captured, and #17231 says so — and it is the only verbatim record of
+/// the wording.
+const STRICT_BASE_REFUSAL: &[u8] =
+    b"405 Repository rule violations found\n\n4 of 4 required status checks are expected.";
+
+/// The same forge's ordinary refusal: a required check that has not reported
+/// on an up-to-date head. The words are the same family as the strict one,
+/// which is exactly why the text alone cannot route.
+const PENDING_CHECK_REFUSAL: &[u8] = b"Required status check \"ci/unit\" is expected.";
+
 #[test]
 fn each_forge_head_mismatch_string_routes_to_head_mismatch() {
     for body in [GITHUB_REST_HEAD, GITEA_HEAD, GITHUB_GRAPHQL_HEAD] {
@@ -162,6 +178,123 @@ fn a_marker_split_across_a_newline_does_not_match() {
     assert_eq!(classify(b"Head branch was modified\n."), MergeResponseKind::Other);
 }
 
+/// #17231, the text half on its own: the captured strict refusal matches the
+/// loop's fourth matcher and NOTHING else, so the text-only ladder still
+/// answers `Other` for it exactly as the retired three `grep`s did. If this
+/// ever prints a route of its own, the frozen differential
+/// (`tests/merge_pr_response_differential.rs`) is the thing that goes red.
+#[test]
+fn the_captured_strict_refusal_is_indistinguishable_from_a_pending_check_by_text() {
+    assert!(is_required_status_check_response(STRICT_BASE_REFUSAL));
+    assert_eq!(classify(STRICT_BASE_REFUSAL), MergeResponseKind::Other);
+    assert!(is_required_status_check_response(PENDING_CHECK_REFUSAL));
+    assert_eq!(classify(PENDING_CHECK_REFUSAL), MergeResponseKind::Other);
+}
+
+/// The strict-base kind needs BOTH halves: the required-check text and a head
+/// the forge reports BEHIND. Either alone keeps the pre-#17231 answer, which
+/// is what stops a non-strict repo's hold from ever becoming a branch update.
+#[test]
+fn strict_base_stale_needs_the_text_and_a_behind_head() {
+    assert_eq!(
+        classify_with_state(STRICT_BASE_REFUSAL, MergeState::Behind),
+        MergeResponseKind::StrictBaseStale
+    );
+    assert_eq!(
+        classify_with_state(STRICT_BASE_REFUSAL, MergeState::NotBehind),
+        MergeResponseKind::Other
+    );
+    // Behind, but refused for some other reason: never an update.
+    assert_eq!(
+        classify_with_state(b"gh: Pull Request is not mergeable", MergeState::Behind),
+        MergeResponseKind::Other
+    );
+    assert_eq!(classify_with_state(b"", MergeState::Behind), MergeResponseKind::Other);
+}
+
+fn reported_state(json: &str) -> MergeState {
+    MergeState::from_pr(&serde_json::from_str(json).unwrap_or_default())
+}
+
+/// A PR that is BEHIND in git terms but whose base is not strict reads
+/// `clean`, so the same words stay the plain required-check hold (#12063's
+/// "a BEHIND PR merges as it is" holds for every non-strict repo).
+#[test]
+fn a_pending_check_on_a_non_strict_base_is_never_strict_base_stale() {
+    for state in ["clean", "blocked", "unstable", "dirty", "unknown", ""] {
+        let pr_json = if state.is_empty() {
+            r#"{"merged":false}"#.to_string()
+        } else {
+            format!(r#"{{"merged":false,"mergeable_state":"{state}"}}"#)
+        };
+        assert_eq!(reported_state(&pr_json), MergeState::NotBehind, "{state}");
+        assert_eq!(
+            classify_with_state(PENDING_CHECK_REFUSAL, reported_state(&pr_json)),
+            MergeResponseKind::Other,
+            "{state}"
+        );
+    }
+}
+
+/// The live state widens exactly one answer and no other: every body the
+/// text ladder already routed keeps that route whatever the state says.
+#[test]
+fn the_state_never_overrides_an_existing_route() {
+    // A head that moved past the approved SHA is never answered with an
+    // update (#5579) — the dangerous direction.
+    let moved: &[u8] = b"Head branch was modified. Review and try the merge again. (HTTP 409)\n4 of 4 required status checks are expected.";
+    assert_eq!(classify_with_state(moved, MergeState::Behind), MergeResponseKind::HeadMismatch);
+    // 405 and base-modified keep their own arms, as the loop always ordered them.
+    let in_progress: &[u8] = b"Merge already in progress; required status check failed";
+    assert_eq!(
+        classify_with_state(in_progress, MergeState::Behind),
+        MergeResponseKind::MergeInProgress
+    );
+    let base_moved: &[u8] = b"Base branch was modified; required status check failed";
+    assert_eq!(
+        classify_with_state(base_moved, MergeState::Behind),
+        MergeResponseKind::BaseModified
+    );
+}
+
+/// Only a literal lowercase `behind` counts. GitHub's other states, a missing
+/// field (Gitea sends none), a body that is not JSON, and look-alikes all read
+/// `NotBehind`: "could not tell" never updates a branch.
+#[test]
+fn mergeable_state_reads_only_a_literal_behind() {
+    let behind = r#"{"merged":false,"mergeable_state":"behind","head":{"sha":"abc"}}"#;
+    assert_eq!(reported_state(behind), MergeState::Behind);
+
+    for other in [
+        r#"{"mergeable_state":"BEHIND"}"#,
+        r#"{"mergeable_state":"behind_by"}"#,
+        r#"{"mergeable_state":" behind"}"#,
+        r#"{"mergeable_state":true}"#,
+        r#"{"mergeStateStatus":"BEHIND"}"#,
+        r#"{"merged":true}"#,
+        r#"[]"#,
+        "not json",
+        "",
+    ] {
+        assert_eq!(reported_state(other), MergeState::NotBehind, "{other}");
+    }
+}
+
+/// The fourth matcher, `grep`-fidelity pins (moved here from `merge_exec`).
+#[test]
+fn required_status_check_pattern_matches_exact_ascii_cases() {
+    assert!(is_required_status_check_response(b"Required status check \"ci\" is expected"));
+    assert!(is_required_status_check_response(
+        b"4 of 4 required status checks are expected."
+    ));
+    assert!(is_required_status_check_response(b"\xff\xfe Required status check failed \xc3"));
+    assert!(!is_required_status_check_response(b"REQUIRED STATUS CHECK"));
+    assert!(!is_required_status_check_response(b"Required status-check"));
+    assert!(!is_required_status_check_response(b"status check"));
+    assert!(!is_required_status_check_response(b"Required status\ncheck"));
+    assert!(!is_required_status_check_response(b""));
+}
+
 /// The wire tokens are a cross-file protocol (`merge-pr.sh` compares against
 /// them literally) and two files that roll independently cannot renegotiate
 /// one. Pinned so a rename shows up here rather than as a silent `Other`.
@@ -170,5 +303,6 @@ fn wire_tokens_are_pinned() {
     assert_eq!(MergeResponseKind::MergeInProgress.token(), "merge-in-progress");
     assert_eq!(MergeResponseKind::HeadMismatch.token(), "head-mismatch");
     assert_eq!(MergeResponseKind::BaseModified.token(), "base-modified");
+    assert_eq!(MergeResponseKind::StrictBaseStale.token(), "strict-base-stale");
     assert_eq!(MergeResponseKind::Other.token(), "other");
 }

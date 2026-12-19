@@ -1,5 +1,12 @@
 use std::io::Write;
 
+/// jemalloc on Linux (#16587): glibc malloc fragmented the daemon's per-thread
+/// arenas into multi-GB RSS growth; jemalloc returns freed memory. Only this
+/// binary sets it; other `loom-daemon` package bins keep the system allocator.
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 mod daemon_service;
 // The lib's test-only env guard, compiled into this bin's test build too.
 #[cfg(test)]
@@ -37,8 +44,18 @@ mod test_log_capture;
 /// destructors); the log file needs no such care because `env_logger` flushes
 /// each record as it writes it — the same assumption every other
 /// `std::process::exit` path in this daemon already makes.
+///
+/// `loom-daemon guard …` (epic #17177, ADR 0028) is dispatched first, before
+/// the tokio runtime and the jemalloc reader exist: it runs on every Bash
+/// call an agent makes, so its budget is process start alone.
+fn main() {
+    loom_daemon::guard_shadow::dispatch_if_guard();
+    run();
+}
+
 #[tokio::main]
-async fn main() {
+async fn run() {
+    loom_daemon::allocator::jemalloc::install_global_reader();
     if let Err(err) = daemon_service::run_daemon().await {
         eprintln!("Error: {err:?}");
         let _ = std::io::stderr().flush();

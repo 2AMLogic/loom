@@ -78,8 +78,6 @@ pub const PROTECTION_READ_EFFECTIVE_RULES: ForgeOp =
     ForgeOp::inventoried("protection.read-effective-rules");
 /// Job logs, run artifacts and artifact downloads.
 pub const CI_RUN_LOGS_AND_ARTIFACTS: ForgeOp = ForgeOp::inventoried("ci.run-logs-and-artifacts");
-/// `GET orgs/{o}/repos` / `GET users/{u}/repos`.
-pub const REPO_LIST_FOR_OWNER: ForgeOp = ForgeOp::inventoried("repo.list-for-owner");
 /// `GET installation/repositories` — every repo a credential's App
 /// installation reaches (the W8 per-credential snapshot).
 pub const REPO_LIST_FOR_INSTALLATION: ForgeOp = ForgeOp::inventoried("repo.list-for-installation");
@@ -99,6 +97,8 @@ pub const QUOTA_RATE_LIMIT_READING: ForgeOp = ForgeOp::inventoried("quota.rate-l
 pub const PR_LIST_BY_HEAD: ForgeOp = ForgeOp::inventoried("pr.list-by-head");
 /// `GET repos/{o}/{r}/pulls?state=open` — every open PR (#10382).
 pub const PR_LIST_OPEN: ForgeOp = ForgeOp::inventoried("pr.list-open");
+/// `POST repos/{o}/{r}/pulls` — open a PR for a pushed branch.
+pub const PR_CREATE: ForgeOp = ForgeOp::inventoried("pr.create");
 /// `PATCH repos/{o}/{r}/pulls/{n}` with a new `base` (#12769).
 pub const PR_EDIT_BASE: ForgeOp = ForgeOp::inventoried("pr.edit-base");
 /// Add / remove labels on one issue or PR (a PR's labels are issue labels).
@@ -146,7 +146,6 @@ pub const ALL_INVENTORIED: &[ForgeOp] = &[
     PROTECTION_READ_EFFECTIVE_RULES,
     CI_RUN_LOGS_AND_ARTIFACTS,
     CI_RERUN,
-    REPO_LIST_FOR_OWNER,
     REPO_LIST_FOR_INSTALLATION,
     GIT_READ_OBJECTS,
     GIT_DEFAULT_BRANCH_HEADS,
@@ -154,6 +153,7 @@ pub const ALL_INVENTORIED: &[ForgeOp] = &[
     TIMELINE_READ,
     QUOTA_RATE_LIMIT_READING,
     PR_LIST_BY_HEAD,
+    PR_CREATE,
     PR_EDIT_BASE,
     PR_LIST_OPEN,
     ISSUE_EDIT_LABELS,

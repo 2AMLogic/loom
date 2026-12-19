@@ -342,6 +342,9 @@ pub fn save(root: &Path, ledger: &Ledger) -> std::io::Result<()> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotedSession {
     pub session_id: String,
+    /// `true` when this launch resumed an existing Claude session rather than
+    /// pinning a fresh UUID (#16652).
+    pub resumed: bool,
 }
 
 type Noted = std::collections::HashMap<(PathBuf, String), NotedSession>;
@@ -360,6 +363,17 @@ pub fn note_session(root: &Path, sweep_id: &str, session: NotedSession) {
         n.clear();
     }
     n.insert((root.to_path_buf(), sweep_id.to_string()), session);
+}
+
+/// Peek at the session noted for `sweep_id` without removing it (so
+/// `take_session` still hands it to `step_end::settle`, #16652).
+#[must_use]
+pub fn peek_session(root: &Path, sweep_id: &str) -> Option<NotedSession> {
+    noted()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(root.to_path_buf(), sweep_id.to_string()))
+        .cloned()
 }
 
 /// The session noted for `sweep_id`, removed.

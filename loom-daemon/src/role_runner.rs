@@ -134,7 +134,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::script_helpers::log_filter::strip_ansi;
-use crate::sweep_registry::{self, SweepRegistryConfig};
+use crate::sweep_registry::{self, reaper::send_group_signal, SweepRegistryConfig};
 use crate::types::{RoleLastTick, RoleOnIdlePromotionStatus, RoleTickRecord};
 use crate::workspace_registry::{filter_missing_roots, WorkspaceRegistry};
 
@@ -1093,30 +1093,31 @@ use launch::run_role_with_timeout;
 /// evidence is never treated as "the host is loaded". Either outcome carries
 /// the same log-tail detail (AC2: distinguishing which phase — e.g. mid-test
 /// vs. still starting up — the invocation was in when the ceiling hit).
-fn terminate_timed_out(
+pub(crate) fn terminate_timed_out(
     child: &mut Child,
     pid: u32,
     script: &Path,
     log_path: &Path,
     load_per_core: Option<f64>,
+    on_terminated: impl FnOnce(bool),
 ) -> RoleTickOutcome {
     send_group_signal(pid, 15);
     let grace_start = Instant::now();
-    loop {
+    let observed_exit = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(_)) => break true,
             Ok(None) => {
                 if grace_start.elapsed() >= TERMINATE_GRACE {
                     send_group_signal(pid, 9);
                     let _ = child.kill();
-                    let _ = child.wait();
-                    break;
+                    break child.wait().is_ok();
                 }
                 std::thread::sleep(INVOCATION_POLL_INTERVAL);
             }
-            Err(_) => break,
+            Err(_) => break false,
         }
-    }
+    };
+    on_terminated(observed_exit);
     let tail = clean_and_cap_detail(&tail_of_file(log_path));
     match load_per_core {
         Some(lpc) if lpc.is_finite() && lpc >= ROLE_TIMEOUT_LOAD_SATURATION_THRESHOLD => {
@@ -1133,49 +1134,93 @@ fn terminate_timed_out(
     }
 }
 
-/// Send `sig` to the process GROUP led by `pgid` (mirrors
-/// `sweep_registry::send_group_signal` — duplicated here in miniature rather
-/// than exposed cross-module, since this module's only need is "best-effort
-/// tear down a timed-out invocation", not the full cancel-lifecycle
-/// bookkeeping `sweep_registry` owns). `pgid == 0` is rejected: `kill(0,
-/// sig)` would target the *daemon's own* group.
-#[cfg(unix)]
-fn send_group_signal(pgid: u32, sig: i32) -> bool {
-    if pgid == 0 {
-        return false;
-    }
-    let Ok(pgid_t): Result<i32, _> = pgid.try_into() else {
-        return false;
+/// Read only the bytes appended to `path` after `cursor`, falling back to a
+/// full read from byte 0 if the file was truncated, replaced, or overwritten
+/// (`CursorAction::Reset`). Returns an empty string without opening `path`
+/// when the file is unchanged (`CursorAction::Unchanged`).
+#[must_use]
+fn read_role_log_since(
+    path: &Path,
+    cursor: &crate::observability::ops::quota::tail::FileCursor,
+    tick_anchor: &str,
+) -> String {
+    use crate::observability::ops::quota::tail::CursorAction;
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(meta) = std::fs::metadata(path) else {
+        return String::new();
     };
-    // SAFETY: kill(2) with a negative pid targets the process group; this is
-    // a documented POSIX signal-delivery call with no memory-safety concerns.
-    unsafe { extern_kill(-pgid_t, sig) == 0 }
+    if cursor.classify(&meta) == CursorAction::Unchanged {
+        return String::new();
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return String::new();
+    };
+    if let CursorAction::Append(offset) = cursor.classify(&meta) {
+        if file.seek(SeekFrom::Start(offset)).is_err() {
+            return String::new();
+        }
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_err() {
+            return String::new();
+        }
+        let section = String::from_utf8_lossy(&buf);
+        if let Some(invocation) = model_resolution::role_log_invocation(&section, tick_anchor) {
+            return invocation.to_owned();
+        }
+        // Truncation and regrowth may put this tick's header before the old EOF.
+        if file.rewind().is_err() {
+            return String::new();
+        }
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    model_resolution::role_log_invocation(&String::from_utf8_lossy(&buf), tick_anchor)
+        .unwrap_or_default()
+        .to_owned()
 }
 
-#[cfg(not(unix))]
-fn send_group_signal(_pgid: u32, _sig: i32) -> bool {
-    false
-}
-
-#[cfg(unix)]
-extern "C" {
-    #[link_name = "kill"]
-    fn extern_kill(pid: i32, sig: i32) -> i32;
-}
-
-/// Read the full contents of `path` (a role's own log file), for failure-
-/// detail construction that needs more than the retained tail — e.g.
-/// [`find_failure_sentinel`]'s full-file search (issues #6757, #8123). Empty string
-/// if unreadable, never panics — mirrors [`tail_of_file`]'s existing
-/// fail-safe read (the same underlying read this function factors out of).
+/// Read the full contents of `path` (a role's own log file) for unit tests
+/// that drive file-path wrappers directly.
+#[cfg(test)]
 #[must_use]
 fn read_role_log(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
-/// Read the last [`MAX_OUTPUT_TAIL_BYTES`] of `path` for a failure log line.
+/// Read the last [`MAX_OUTPUT_TAIL_BYTES`] of `path` for a failure log line
+/// by seeking near EOF instead of reading the entire append-only role log.
 fn tail_of_file(path: &Path) -> String {
-    truncate_tail(&read_role_log(path))
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(meta) = std::fs::metadata(path) else {
+        return String::new();
+    };
+    let len = meta.len();
+    if len == 0 {
+        return String::new();
+    }
+    // +4 bytes covers any broken multi-byte UTF-8 sequence at the seek point
+    // while keeping `len - MAX_OUTPUT_TAIL_BYTES` at the exact same offset as
+    // a full-file read.
+    let window = (MAX_OUTPUT_TAIL_BYTES + 4) as u64;
+    let start = len.saturating_sub(window);
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    if file.take(window).read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    truncate_tail(&String::from_utf8_lossy(&buf))
 }
 
 /// Truncate captured output to the last [`MAX_OUTPUT_TAIL_BYTES`] bytes (the
@@ -1557,8 +1602,7 @@ pub fn resolve_enabled(config: &RoleRunnerConfig) -> bool {
 /// it is.
 #[must_use]
 pub fn resolve_enabled_with_source(config: &RoleRunnerConfig) -> (bool, EnabledSource) {
-    if let Ok(v) = std::env::var(ROLE_RUNNER_ENABLE_ENV) {
-        let enabled = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+    if let Some(enabled) = crate::env_flag::env_flag(ROLE_RUNNER_ENABLE_ENV) {
         return (enabled, EnabledSource::Env);
     }
     match config.enabled {
@@ -1581,8 +1625,7 @@ pub fn resolve_enabled_with_source(config: &RoleRunnerConfig) -> (bool, EnabledS
 /// WARN in this module) name the true cause instead.
 #[must_use]
 pub fn host_env_override() -> Option<bool> {
-    let v = std::env::var(ROLE_RUNNER_ENABLE_ENV).ok()?;
-    Some(matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    crate::env_flag::env_flag(ROLE_RUNNER_ENABLE_ENV)
 }
 
 /// Compute which [`DEFAULT_ROLES`] entries are absent from an explicit
@@ -2956,11 +2999,7 @@ fn invoke_with_collision_probe<R: RoleInvocationRunner + ?Sized>(
     crate::role_collision::record_run_started(root, role, chrono::Utc::now());
     let outcome = runner.invoke(role, prompt);
     crate::role_collision::record_run_finished(root, role, chrono::Utc::now());
-    let invocation = invocation::InvocationOutcome::capture(outcome, runner);
-    if role == "champion" {
-        ratification_lane::tick_for_root(root, runner);
-    }
-    invocation
+    invocation::InvocationOutcome::capture(outcome, runner)
 }
 
 /// Run one idle-triggered role tick on the blocking thread and close its
@@ -2987,6 +3026,9 @@ fn run_idle_invocation<R: RoleInvocationRunner + ?Sized>(
 ) -> RoleTickOutcome {
     let started_at = begin_role_tick();
     let invocation = invoke_with_collision_probe(runner, root, role, prompt, interval);
+    if role == "champion" {
+        ratification_lane::tick_for_root(root, runner);
+    }
     close_role_tick(root, role, started_at, invocation)
 }
 
@@ -3371,14 +3413,11 @@ pub(crate) fn spawn_multi_role_task_with(
                 continue;
             }
 
-            let roots = WorkspaceRegistry::load_default()
-                .unwrap_or_else(|e| {
-                    log::warn!(
-                        "role_runner: could not load workspace registry ({e}); using fallback"
-                    );
-                    WorkspaceRegistry::default()
-                })
-                .effective_roots(&fallback_root);
+            let roots = WorkspaceRegistry::load_effective_roots_or_warn(
+                "role_runner",
+                module_path!(),
+                &fallback_root,
+            );
             // Skip registered roots whose directory no longer exists on disk
             // (#4326) so a dangling entry cannot burn every tick forever —
             // warn-and-skip, never auto-remove (`loom-daemon status` flags it,
@@ -3906,11 +3945,13 @@ pub mod champion_mode;
 
 // Ratification reviewer lane selection layer (#13187); see
 // `role_runner/ratification_lane.rs`. The gate the lane's markers feed is
-// `role_runner/ratification_gate.rs` (#15870).
+// `role_runner/ratification_gate.rs` (#15870), and the operator's request to
+// run the keys at a head is `role_runner/ratification_request.rs` (#17493).
 pub mod ratification_attempts;
 pub mod ratification_dispatch;
 pub mod ratification_gate;
 pub mod ratification_lane;
+pub mod ratification_request;
 pub mod ratification_settled;
 
 #[cfg(test)]

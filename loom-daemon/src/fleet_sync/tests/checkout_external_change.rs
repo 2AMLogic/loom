@@ -272,6 +272,7 @@ fn apply_pass(
         elapsed: &|| Duration::ZERO,
         clock: &Utc::now,
         pr_head: &|_, _| None,
+        expected_origin: &|_| None,
     };
     super::super::run(&env, std::slice::from_ref(root), memory)
 }
@@ -688,6 +689,7 @@ fn a_pass_over_the_root_reports_the_change() {
             elapsed: &|| Duration::ZERO,
             clock: &Utc::now,
             pr_head: &|_, _| None,
+            expected_origin: &|_| None,
         };
         super::super::run(&env, &roots, memory)
     };

@@ -128,6 +128,10 @@ impl Sandbox {
             "LOOM_GH_FRONT_ACTIVE",
             "LOOM_REPO",
             "GH_REPO",
+            "GIT_DIR",
+            "GIT_COMMON_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
             "GH_HOST",
             "STUB_EXIT",
             "GH_FORCE_TTY",
@@ -811,6 +815,50 @@ fn a_session_row_lands_in_the_host_sink_not_under_the_session_tmpdir() {
     assert!(bare.output().unwrap().status.success());
     assert_eq!(rows_in(&session_sink).len(), 1, "the unexported default follows TMPDIR");
     assert_eq!(rows_in(&host_sink).len(), 1, "and the host sink did not see it");
+}
+
+#[test]
+fn fresh_passthrough_processes_each_book_the_checkout_with_one_git_call() {
+    let s = Sandbox::new();
+    for args in [
+        &["init", "-q"][..],
+        &["remote", "add", "origin", "https://github.com/o/r.git"],
+    ] {
+        assert!(s
+            .command(Path::new("git"), args, &[])
+            .status()
+            .unwrap()
+            .success());
+    }
+    let trace = s.p("git.trace");
+    let sink = s.p("sink");
+    for _ in 0..3 {
+        let out = s.gh(
+            &["issue", "close", "1"],
+            &[
+                ("GIT_TRACE2_EVENT", trace.to_str().unwrap()),
+                ("LOOM_FORGE_CALL_STATS_DIR", sink.to_str().unwrap()),
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("LOOM_ROLE", "builder"),
+            ],
+        );
+        assert!(out.status.success(), "{out:?}");
+    }
+    let starts = std::fs::read_to_string(trace)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|event| event["event"] == "start")
+        .count();
+    assert_eq!(starts, 3);
+    let rows = s.agent_rows();
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows.iter()
+            .all(|row| row["rp"] == "o/r" && row["ro"] == "remote"),
+        "{rows:?}"
+    );
 }
 
 /// #10607: a passthrough's one ledger row (W5) is stamped with the agent

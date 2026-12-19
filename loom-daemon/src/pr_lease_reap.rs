@@ -61,6 +61,12 @@ pub const REASON_LAUNCH_REJECTED: &str = "launch_rejected";
 /// exhausted (#13966, #14951): the run died on the provider, not on the PR.
 pub const REASON_PROVIDER_EXHAUSTED: &str = "provider_exhausted";
 
+/// The reap reason of a step whose launch ended on its provider's rate
+/// limit (#16599): like an exhausted seat (#13966), the run died on the
+/// provider, not on the PR — whether or not the model was reached first.
+/// The ledger's own token, so the release and the reap never disagree.
+pub const REASON_RATE_LIMITED: &str = crate::step_dispatch::outcome_ledger::RATE_LIMITED;
+
 /// The reap reason of a step whose own terminal record said its seat's
 /// sandbox refused every tool call (#14455, #16163): the session exited 0
 /// having run nothing, so the PR was never reviewed. The ledger's own token,
@@ -68,22 +74,55 @@ pub const REASON_PROVIDER_EXHAUSTED: &str = "provider_exhausted";
 pub const REASON_SANDBOX_UNAVAILABLE: &str =
     crate::step_dispatch::outcome_ledger::SANDBOX_UNAVAILABLE;
 
-/// Whether a reap `reason` says the run never reached a review: the seat
-/// refused it (`seat_busy`), its launch was rejected, the provider was
-/// exhausted, or its sandbox refused every tool call. Such a pass reviewed
-/// nothing, so a Judge's reap writes no no-verdict record for it (#14951,
-/// #16163); the backstop bounds re-runs of a Judge that *ran* and ended
-/// without a verdict (`exited`, `timeout`), not a runtime fault that is
-/// unrelated to the PR.
+/// The reap reason of a Judge step whose own outcome line was `failed` /
+/// `probe_failed` (#17488): every Judge contract runs its gates — the
+/// issue read, the protected second review's eligibility probe — before
+/// `lease pr claim`, so a failed probe means the session never took the
+/// claim and reviewed nothing. One stalled protected PR took fourteen such
+/// dispatches in five days on a runtime whose session ran an older daemon
+/// than its prompt required; each was reaped as `exited`, the word a pass
+/// that ran earns.
+pub const REASON_PROBE_FAILED: &str = crate::step_dispatch::outcome_ledger::PROBE_FAILED;
+
+/// The daemon could not start the process after pre-claiming its lease.
+pub const REASON_SPAWN_FAILED: &str = "spawn_failed";
+
+/// The Judge's fresh admission probe found that no review was eligible.
+pub const REASON_ALREADY_JUDGED: &str = "already_judged";
+
+/// The Judge lost the lease claim to a peer before reviewing.
+pub const REASON_CLAIMED: &str = "claimed";
+
+/// Refusals at the Judge's kind, state and lease gates, before the review.
+pub(crate) fn pre_review_refusal(reason: &str) -> Option<&'static str> {
+    match reason {
+        REASON_CLAIMED => Some(REASON_CLAIMED),
+        "closed" => Some("closed"),
+        "frozen" => Some("frozen"),
+        "target_is_issue" => Some("target_is_issue"),
+        _ => None,
+    }
+}
+
+/// Whether a reap `reason` says the run was stopped by its launch, provider,
+/// sandbox or admission gate. Such a pass reviewed nothing the PR is
+/// answerable for, so a Judge's reap writes no no-verdict
+/// record for it (#14951, #16163, #16599, #17488); the backstop bounds
+/// re-runs of a Judge that *ran* and ended without a verdict (`exited`,
+/// `timeout`), not a runtime fault that is unrelated to the PR.
 #[must_use]
 pub fn reason_never_reviewed(reason: &str) -> bool {
     matches!(
         reason,
         REASON_LAUNCH_REJECTED
             | REASON_PROVIDER_EXHAUSTED
+            | REASON_RATE_LIMITED
             | REASON_SANDBOX_UNAVAILABLE
+            | REASON_PROBE_FAILED
+            | REASON_SPAWN_FAILED
+            | REASON_ALREADY_JUDGED
             | crate::session_exec::refusal::SEAT_BUSY_REASON
-    )
+    ) || pre_review_refusal(reason).is_some()
 }
 
 /// The deadline for one `lease pr reap` child: a bounded lease read (three

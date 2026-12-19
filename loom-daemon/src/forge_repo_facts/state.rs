@@ -23,8 +23,6 @@ pub(super) struct State {
     /// The resolved base repo per `(root, env)`, valid while its fingerprint
     /// still matches (`None` = the checkout has no usable remote).
     pub(super) base_memo: HashMap<RootEnv, (ConfigFp, Option<BaseRepo>)>,
-    /// `origin`'s `(host, owner/repo)` per root, for the ETag store's key.
-    pub(super) origin_memo: HashMap<PathBuf, (ConfigFp, (String, String))>,
     /// Canonical records by [`super::record::record_key`] (the hot layer over
     /// the disk store).
     pub(super) records: HashMap<String, Record>,
@@ -153,13 +151,16 @@ mod test_seams {
 
     /// Environment for the resolver's `git` children on THIS thread (a test
     /// points `GIT_CONFIG_GLOBAL` at a fixture so the host's own global
-    /// config cannot leak into the answer).
+    /// config cannot leak into the answer). The shared origin-URL read
+    /// (`git_utils::checkout_facts`) needs the same isolation, so it is set
+    /// there too.
     pub(crate) fn set_test_git_env(vars: &[(&str, &str)]) {
         let v = vars
             .iter()
             .map(|(k, val)| ((*k).to_string(), (*val).to_string()))
             .collect();
         GIT_ENV.with(|g| *g.borrow_mut() = v);
+        crate::git_utils::checkout_facts::set_test_git_env(vars);
     }
 
     /// Move THIS thread's clock forward.

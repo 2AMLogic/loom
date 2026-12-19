@@ -254,6 +254,9 @@ impl GhInvocation {
                 if fault == crate::forge_gateway::outage::Fault::Withdraw {
                     super::withdraw_gateway_outage(self.operation.as_str());
                 }
+                if self.single_attempt {
+                    return Ok(first);
+                }
                 primary_graphql_failures_only = false;
                 tried.insert(app_id.clone());
                 last_app = Some(app_id);
@@ -282,6 +285,9 @@ impl GhInvocation {
             };
             if checksum_asset && checksum_retry::is_asset_refusal(&first, failure) {
                 let until = checksum_retry::hold(&slug, &endpoint, &app_id, now);
+                if self.single_attempt {
+                    return Ok(first);
+                }
                 cooldowns.push((app_id.clone(), until));
                 tried.insert(app_id.clone());
                 last_app = Some(app_id);
@@ -323,6 +329,9 @@ impl GhInvocation {
             // only on coverage) and ask the router for the next one.
             primary_graphql_failures_only &= failure.is_primary_graphql();
             withdraw(&app_id, &slug, failure, &why);
+            if self.single_attempt {
+                return Ok(first);
+            }
             tried.insert(app_id.clone());
             last_app = Some(app_id);
             last_failure = Some(failure);

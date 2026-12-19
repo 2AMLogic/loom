@@ -499,11 +499,9 @@ mod agy {
             ] {
                 std::fs::copy(src.join(name), scripts.join(name)).unwrap();
             }
-            std::fs::copy(
-                src.join("lib/locate-daemon-bin.sh"),
-                scripts.join("lib/locate-daemon-bin.sh"),
-            )
-            .unwrap();
+            for lib in ["lib/locate-daemon-bin.sh", "lib/repo-root.sh"] {
+                std::fs::copy(src.join(lib), scripts.join(lib)).unwrap();
+            }
             for name in [
                 "spawn-agy.sh",
                 "spawn-generic-launch.sh",
@@ -523,6 +521,12 @@ mod agy {
             // under the isolated HOME. The capture path travels by
             // environment: it sits in the workspace, whose name some tests
             // make unquotable in shell source.
+            let hooks_dir = root.path().join(".loom/hooks");
+            std::fs::create_dir_all(&hooks_dir).unwrap();
+            let bridge_src = repo.join("defaults/hooks/guard-agy-bridge.sh");
+            let bridge_dst = hooks_dir.join("guard-agy-bridge.sh");
+            std::fs::copy(&bridge_src, &bridge_dst).unwrap();
+            std::fs::set_permissions(&bridge_dst, std::fs::Permissions::from_mode(0o755)).unwrap();
             let capture = root.path().join("agy-capture.txt");
             std::fs::write(
                 bin.path().join("agy"),
@@ -533,9 +537,11 @@ printf 'HOME=%s\n' "$HOME" >>"$AGY_CAPTURE"
 printf 'KEY=%s\n' "${GEMINI_API_KEY:-<unset>}" >>"$AGY_CAPTURE"
 printf 'UPDATER=%s\n' "${AGY_CLI_DISABLE_AUTO_UPDATE:-<unset>}" >>"$AGY_CAPTURE"
 printf 'HANDOFF=%s\n' "${LOOM_SPAWN_WORKER_DAEMON_BIN-<unset>}" >>"$AGY_CAPTURE"
+printf 'SESSION_PID=%s\n' "${LOOM_AGENT_SESSION_PID-<unset>}" >>"$AGY_CAPTURE"
 printf 'SETTINGS=%s\n' "$(flat "$HOME/settings.json")" >>"$AGY_CAPTURE"
 printf 'DEFAULT_SETTINGS=%s\n' "$(flat "$HOME/.gemini/antigravity-cli/settings.json")" >>"$AGY_CAPTURE"
 printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AGY_CAPTURE"
+printf 'HOOKS_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/hooks.json")" >>"$AGY_CAPTURE"
 "#,
             )
             .unwrap();
@@ -567,7 +573,10 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
                 .env("LOOM_WORKSPACE", self.root.path())
                 .env("LOOM_RUNTIME", "agy")
                 .env_remove("LOOM_ROLE")
+                .env_remove("LOOM_WORKTREE_PATH")
+                .env_remove("LOOM_AGY_CONTAINMENT")
                 .env_remove("LOOM_MODEL")
+                .env_remove("LOOM_EFFORT")
                 .env_remove("LOOM_MODEL_PROFILE")
                 .env("LOOM_CONFIG_DEFAULTS_FILE", "")
                 .env("LOOM_SHARED_API_KEYS_DIR", "")
@@ -642,12 +651,22 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
             assert_eq!(args[3], "--output-format", "{args:?}");
             assert_eq!(args[4], "stream-json", "{args:?}");
             assert_eq!(args.iter().filter(|a| *a == "--output-format").count(), 1, "{args:?}");
-            assert_eq!(self.policy(), expected_policy(&self.workspace()));
+            assert_eq!(self.policy(), expected_hooks_policy(&self.workspace()));
             // The same policy sits at the CLI's documented default settings
             // location, so it holds whether or not the binary honours
             // `--settings`.
             assert_eq!(self.fact("DEFAULT_SETTINGS="), self.fact("SETTINGS="));
             assert_eq!(self.fact("UPDATER="), updater);
+            assert_ne!(self.fact("SESSION_PID="), "<unset>");
+            let hooks_raw = self.fact("HOOKS_CONFIG=");
+            let hooks: serde_json::Value = serde_json::from_str(&hooks_raw)
+                .unwrap_or_else(|e| panic!("hooks.json is not JSON ({e}): {hooks_raw}"));
+            assert_eq!(hooks["loom-guards"]["PreToolUse"][0]["matcher"], "*");
+            let pre_cmd = hooks["loom-guards"]["PreToolUse"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap_or("");
+            assert!(pre_cmd.contains("guard-agy-bridge.sh"), "{pre_cmd}");
+            assert!(pre_cmd.contains("--project-root"), "{pre_cmd}");
         }
 
         /// The physical workspace path: what the adapter's shell reports as
@@ -699,10 +718,29 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
         }
     }
 
+    /// Default Tier-2 hook-guarded native policy (#17277): allows scoped
+    /// `read_file` + `write_file` plus `command(*)` while `guard-agy-bridge.sh`
+    /// enforces tool/workflow/worktree guards via `hooks.json`.
+    fn expected_hooks_policy(workspace: &Path) -> serde_json::Value {
+        serde_json::json!({
+            "modelProvider": "gemini",
+            "agentMode": "",
+            "toolPermission": "request-review",
+            "permissions": {
+                "allow": [
+                    format!("read_file({})", workspace.display()),
+                    format!("write_file({})", workspace.display()),
+                    "command(*)",
+                ],
+                "deny": [],
+            }
+        })
+    }
+
     /// The worker policy spawn-agy.sh pins for a role that declares
-    /// `runtimeRequirements` (#16158), on the #16157 verdict: the native
-    /// write and command denials of the read-only policy kept, this launch's
-    /// guarded server as the ONE MCP allow, and no `mcp(*)` deny — which
+    /// `runtimeRequirements` (#16158) under `--native-mcp`, on the #16157 verdict:
+    /// the native write and command denials of the read-only policy kept, this
+    /// launch's guarded server as the ONE MCP allow, and no `mcp(*)` deny — which
     /// would beat that allow.
     fn expected_worker_policy(worktree: &Path, server: &str) -> serde_json::Value {
         serde_json::json!({
@@ -719,10 +757,7 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
         })
     }
 
-    /// The read-only policy spawn-agy.sh pins (#15474): the gemini provider,
-    /// the default execution mode, and explicit rules that hold in every
-    /// mode — the workspace readable through the file-read tool, file
-    /// writes, shell commands and MCP tools denied.
+    /// The legacy `--native-mcp` read-only policy spawn-agy.sh pins (#15474).
     fn expected_policy(workspace: &Path) -> serde_json::Value {
         serde_json::json!({
             "modelProvider": "gemini",
@@ -1101,7 +1136,7 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
             let out = w
                 .worker_as(role, &worktree)
                 .env("GEMINI_API_KEY", AMBIENT_KEY)
-                .args(["-p", "hello"])
+                .args(["--native-mcp", "-p", "hello"])
                 .output()
                 .unwrap();
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1133,8 +1168,18 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
             assert_eq!(w.fact("KEY="), POOL_KEY, "{role}");
             // The registration: the Kimi binding's shape, anchored to the
             // workspace and running in the worktree.
-            let daemon = std::fs::canonicalize(env!("CARGO_BIN_EXE_loom-daemon")).unwrap();
-            let daemon = daemon.display().to_string();
+            let mcp = w
+                .mcp_config()
+                .unwrap_or_else(|| panic!("{role}: no server was registered"));
+            let daemon = mcp["mcpServers"][&server]["command"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            assert_eq!(
+                std::fs::canonicalize(&daemon).unwrap(),
+                std::fs::canonicalize(env!("CARGO_BIN_EXE_loom-daemon")).unwrap(),
+                "{role}: command must be the running loom-daemon binary"
+            );
             let root = w.workspace().display().to_string();
             let worktree = worktree.display().to_string();
             let mut servers = serde_json::Map::new();
@@ -1147,16 +1192,13 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
                     "env": {
                         "LOOM_WORKSPACE": root,
                         "LOOM_NATIVE_TOOL_BIN": daemon,
-                        "LOOM_NATIVE_GUARD_DIR": format!("{root}/defaults/hooks"),
+                        "LOOM_NATIVE_GUARD_DIR": format!("{root}/.loom/hooks"),
                         "LOOM_DAEMON_SELF_BIN": daemon,
                     },
                     "disabled": false,
                 }),
             );
             let expected = serde_json::json!({ "mcpServers": servers });
-            let mcp = w
-                .mcp_config()
-                .unwrap_or_else(|| panic!("{role}: no server was registered"));
             assert_eq!(mcp, expected, "{role}");
             assert_eq!(launch_field(&stderr, "credentialSource"), "pool", "{role}");
             for haystack in [
@@ -1186,6 +1228,7 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
             let scratch = tempfile::tempdir().unwrap();
             let out = w
                 .worker_as(role, Path::new(""))
+                .env("LOOM_AGY_CONTAINMENT", "native-mcp")
                 .env_remove("LOOM_WORKTREE_PATH")
                 .env("TMPDIR", scratch.path())
                 .args(["-p", "hello"])
@@ -1212,13 +1255,42 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
         w.register_pool("alpha");
         let out = w
             .worker_as("curator", Path::new("relative/nowhere"))
+            .env("LOOM_AGY_CONTAINMENT", "native-mcp")
             .args(["-p", "hello"])
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{stderr}");
-        w.assert_launches_with_pinned_policy(&w.args(), "true");
+        assert_eq!(w.policy(), expected_policy(&w.workspace()));
         assert_eq!(w.fact("MCP_CONFIG="), "absent", "a read-only launch registers no server");
+    }
+
+    /// #17277: in default Tier-2 hook-guarded mode, worker and read-only roles
+    /// launch cleanly without LOOM_WORKTREE_PATH, provision hooks.json pointing
+    /// at guard-agy-bridge.sh, and forward LOOM_EFFORT via `--effort`.
+    #[test]
+    fn tier2_default_hooks_mode_launches_all_roles_without_worktree_and_forwards_effort() {
+        for role in ["builder", "doctor", "judge", "curator"] {
+            let w = AgyWorkspace::new();
+            w.register_pool("alpha");
+            let out = w
+                .worker_as(role, Path::new(""))
+                .env_remove("LOOM_WORKTREE_PATH")
+                .env("LOOM_EFFORT", "high")
+                .args(["-p", "hello"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{role}: {stderr}");
+            let args = w.args();
+            w.assert_launches_with_pinned_policy(&args, "true");
+            assert_eq!(w.fact("MCP_CONFIG="), "absent", "{role}: Tier-2 registers no MCP server");
+            let effort_idx = args
+                .iter()
+                .position(|a| a == "--effort")
+                .unwrap_or_else(|| panic!("{role}: missing --effort in {args:?}"));
+            assert_eq!(args[effort_idx + 1], "high", "{role}: {args:?}");
+        }
     }
 
     /// Direct native `loom-daemon spawn-worker` (without `spawn-worker.sh`)
@@ -1264,5 +1336,144 @@ printf 'MCP_CONFIG=%s\n' "$(flat "$HOME/.gemini/config/mcp_config.json")" >>"$AG
                 .any(|l| l == "child_env LOOM_SPAWN_WORKER_DAEMON_BIN="),
             "{stdout}"
         );
+    }
+
+    /// #16152 AC 4: through the real `spawn-agy.sh` -> `spawn-generic-launch.sh`
+    /// -> `spawn-generic.sh` chain, when `agy` emits the recorded stream-json
+    /// capture (requesting bare `gemini-4-neon`) and writes its private CLI log
+    /// under the per-launch `HOME`, `spawn-agy.sh` copies only this launch's
+    /// `model alias` line onto `stderr` (never `stdout`, never other private
+    /// CLI log lines) so the launch-log-only `loom_daemon::agy_usage::close`
+    /// reports `gemini-4-neon-medium`.
+    #[test]
+    fn headless_agy_launch_copies_only_the_resolved_alias_line_so_close_reports_effort_variant() {
+        use loom_daemon::script_helpers::sweep_experiment::ModelUsageTotals;
+
+        let w = AgyWorkspace::new();
+        w.register_pool("alpha");
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        std::fs::copy(
+            repo.join("defaults/scripts/lib/classify-error.sh"),
+            w.root.path().join(".loom/scripts/lib/classify-error.sh"),
+        )
+        .unwrap();
+        let stream_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/agy/stream-json-1.5.18-6386224290725888.jsonl");
+        assert!(stream_fixture.is_file(), "missing fixture: {stream_fixture:?}");
+
+        let private_before = "private-cli-canary-before-must-not-leave-home";
+        let private_after = "private-cli-canary-after-must-not-leave-home";
+        let same_line_before = "same-line-canary-before-must-not-leave-home";
+        let same_line_after = "same-line-canary-after-must-not-leave-home";
+        let alias_line = "model alias \"gemini-4-neon\" resolved to \"gemini-4-neon-medium\"";
+        let cli_log_line = format!(
+            "I1202 02:12:25.293054       1 model_resolver.go:155] {same_line_before} {alias_line} {same_line_after}"
+        );
+        std::fs::write(
+            w.bin.path().join("agy"),
+            format!(
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 mkdir -p \"$HOME/.gemini/antigravity-cli/log\"\n\
+                 cat >\"$HOME/.gemini/antigravity-cli/log/cli-20261202_021225.log\" <<'EOF'\n\
+                 I1202 02:12:25.100000       1 auth.go:12] {private_before}\n\
+                 {cli_log_line}\n\
+                 I1202 02:12:32.900000       1 main.go:99] {private_after}\n\
+                 EOF\n\
+                 cat \"$AGY_STREAM_FIXTURE\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(w.bin.path().join("agy"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        let log_path = w.root.path().join(".loom/logs/step-builder-16152.log");
+        std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+        let log_file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .unwrap();
+        let status = w
+            .worker()
+            .env("AGY_STREAM_FIXTURE", &stream_fixture)
+            .stdout(log_file.try_clone().unwrap())
+            .stderr(log_file)
+            .args(["-p", "hello"])
+            .status()
+            .unwrap();
+        let log_text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(status.success(), "worker failed:\n{log_text}");
+        assert_eq!(launch_field(&log_text, "model"), "gemini-4-neon");
+
+        let result_pos = log_text
+            .find("\"event\":\"result\"")
+            .expect("launch log must contain the stream result event");
+        let terminal_pos = log_text
+            .find("# LOOM_TERMINAL_RESULT ")
+            .expect("launch log must contain the terminal result marker");
+        for canary in [same_line_before, same_line_after, "model_resolver.go"] {
+            assert!(
+                !log_text.contains(canary),
+                "same-line private CLI log text {canary} leaked into the launch log:\n{log_text}"
+            );
+        }
+        let alias_pos = log_text
+            .find(alias_line)
+            .expect("launch log must contain the copied alias line");
+        assert!(
+            result_pos < terminal_pos && terminal_pos < alias_pos,
+            "the copied alias line must follow result and LOOM_TERMINAL_RESULT in the launch log:\n{log_text}"
+        );
+
+        assert_eq!(
+            loom_daemon::agy_usage::close(&log_path),
+            Ok(vec![ModelUsageTotals {
+                model: "gemini-4-neon-medium".to_string(),
+                speed: "standard".to_string(),
+                service_tier: "standard".to_string(),
+                input: 11_850,
+                cache_read: 7_502,
+                cache_write_5m: 0,
+                cache_write_1h: 0,
+                output: 237,
+                ..Default::default()
+            }])
+        );
+
+        // Without `--log`, stdout and stderr remain split: the alias line must
+        // land on stderr only, leaving stdout pure stream-json NDJSON.
+        let split = w
+            .worker()
+            .env("AGY_STREAM_FIXTURE", &stream_fixture)
+            .args(["-p", "hello"])
+            .output()
+            .unwrap();
+        let split_stdout = String::from_utf8_lossy(&split.stdout);
+        let split_stderr = String::from_utf8_lossy(&split.stderr);
+        assert!(split.status.success(), "{split_stderr}");
+        assert!(
+            split_stderr.lines().any(|l| l == alias_line),
+            "alias line must be emitted on stderr: {split_stderr}"
+        );
+        assert!(
+            !split_stdout.contains("model alias"),
+            "alias line must never be emitted on stdout: {split_stdout}"
+        );
+        assert!(
+            split_stdout
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .all(|l| l.starts_with('{')),
+            "stdout must stay pure NDJSON: {split_stdout}"
+        );
+
+        for haystack in [&log_text, split_stdout.as_ref(), split_stderr.as_ref()] {
+            assert!(!haystack.contains(POOL_KEY), "pool key leaked: {haystack}");
+            assert!(
+                !haystack.contains(private_before) && !haystack.contains(private_after),
+                "private CLI log lines leaked: {haystack}"
+            );
+        }
     }
 }

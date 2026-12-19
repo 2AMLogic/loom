@@ -62,9 +62,9 @@
 //! [`crate::limit_calibration::compute_with_fallback`]: claude-monitor's
 //! `usage_history` where that companion is installed, else #8347's persisted
 //! `weekly_point_samples` joined against #8062's daily cost-equivalent by
-//! #8348's pure `calibrate()` — one more best-effort *local* input, never
-//! part of the IPC round-trip, degrading to `None` ("not collected") when
-//! neither source is readable.
+//! the same [`crate::limit_calibration::join_daily_series`] — one more
+//! best-effort *local* input, never part of the IPC round-trip, degrading to
+//! `None` ("not collected") when neither source is readable.
 //!
 //! It is **conditional**, the same way [`health::assess_observability`]
 //! (#4830) is: no line at all renders when the signal is simply not
@@ -363,8 +363,9 @@ async fn collect(window: Duration) -> HealthReport {
     //    best-effort *local* input, never part of the IPC round-trip:
     //    claude-monitor's `usage_history` (#8366) where that companion is
     //    installed, else #8347's persisted `weekly_point_samples` joined
-    //    against the activity DB's daily cost-equivalent (#8062) by #8348's
-    //    pure `calibrate()`. Assessed as a conditional section by
+    //    against the activity DB's daily cost-equivalent (#8062) by the same
+    //    `join_daily_series` + `detect_step_change` the claude-monitor path
+    //    uses. Assessed as a conditional section by
     //    `health::assess_limit_calibration`; neither source readable means
     //    `None` ("not collected") — no section, no exit-code impact.
     let since =
@@ -415,7 +416,7 @@ async fn collect(window: Duration) -> HealthReport {
     //     this always collects rather than pre-filtering.
     let tmpfs_visibility_status = Some(crate::tmpfs_visibility::collect());
 
-    // 13. Each managed root's `.loom/resync-ignore` pins (#11970) — local
+    // 12. Each managed root's `.loom/resync-ignore` pins (#11970) — local
     //     file reads, from the roots the daemon reported.
     let resync_pins = status
         .iter()
@@ -423,7 +424,7 @@ async fn collect(window: Duration) -> HealthReport {
         .map(|r| (r.root.display().to_string(), crate::resync_pin::read_pins(&r.root)))
         .collect();
 
-    // 14. Managed-checkout owner drift (#14223) — the canonical-owner
+    // 13. Managed-checkout owner drift (#14223) — the canonical-owner
     //     comparison over the roots the daemon reported: per-root bounded
     //     `git remote get-url` reads plus one cached `GET repos/{nwo}` per
     //     distinct repo, on a blocking thread like this command's other
@@ -471,9 +472,7 @@ async fn collect(window: Duration) -> HealthReport {
         codex_accounts: probe_codex_accounts(),
         transcript_ingest: transcript_ingest_status,
         tmpfs_visibility: tmpfs_visibility_status,
-        // 11. CI-telemetry poller health (#9014) — local status.json read.
-        ci_telemetry: Some(crate::ci_telemetry::collect_health(&transcript_ingest_repo_root)),
-        // 12. The last fleet-sync snapshot (#11740) — local file read.
+        // 11. The last fleet-sync snapshot (#11740) — local file read.
         fleet_sync: crate::fleet_sync::probe_status(),
         resync_pins,
         owner_drift,

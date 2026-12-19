@@ -86,6 +86,10 @@ pub(crate) fn touch_sweep_command(workspace: &Path) {
     let dir = workspace.join(".claude").join("commands").join("loom");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("sweep.md"), "# /loom:sweep (test fixture)\n").unwrap();
+    let scripts = workspace.join(".loom/scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::write(scripts.join("worktree.sh"), crate::install_compat::STRICT_BUILDER_CAPABILITY)
+        .unwrap();
     install_runtime_admission_fixture(workspace);
 }
 
@@ -187,6 +191,24 @@ exit 0
     // Confine the #4704 sweep.outcome telemetry journal likewise.
     config.outcome_telemetry_path = Some(workspace.join("test-sweep-outcome-telemetry.jsonl"));
     (SweepRegistry::new(config), record_log)
+}
+
+/// A fixture registry whose lock a panicked task has left poisoned — the
+/// state a daemon is in after a tick unwinds under the lock (#17313): a
+/// thread panics while holding it, as a real panicking tick would.
+pub(crate) fn poisoned_registry(
+    workspace: &Path,
+) -> std::sync::Arc<std::sync::Mutex<SweepRegistry>> {
+    let (reg, _) = fixture_registry(workspace);
+    let registry = std::sync::Arc::new(std::sync::Mutex::new(reg));
+    let held = std::sync::Arc::clone(&registry);
+    let _ = std::thread::spawn(move || {
+        let _guard = held.lock().unwrap();
+        panic!("poison the registry lock");
+    })
+    .join();
+    assert!(registry.is_poisoned());
+    registry
 }
 
 /// Wait until `path` exists AND contains `needle`. Returns true on
@@ -2081,8 +2103,9 @@ pub(crate) fn posted_lease_yield(gh_calls: &str) -> bool {
 
 /// Like [`lease_order_dispatch_registry`], but its fake `gh` ALSO answers the
 /// two forge reads [`crate::claim_reconciliation::forge::reconcile_workspace`]
-/// needs — `gh api --include <listing-url>` ([`crate::forge_listing::list_issues_cached`],
-/// which `list_building_issues` wraps) and the `.../comments` lease query
+/// needs — `gh api --include <listing-url>`
+/// ([`crate::forge_listing::list_issues_only_cached_as`], which
+/// `list_building_issues` wraps) and the `.../comments` lease query
 /// ([`crate::claim_reconciliation::forge::fetch_freshest_lease_updated_at`];
 /// since #9548 it reads the same NDJSON, author included, as
 /// [`super::guards::SweepRegistry::read_lease_comments`], so one store answers

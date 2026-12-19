@@ -188,15 +188,21 @@ seat's resolved temp directory (`/tmp` on the container's 512 MB tmpfs unless
 `TMPDIR` says otherwise) cannot hold a private probe directory, before any
 clone work is touched (#14929). A full or read-only temp dir previously
 surfaced downstream as a misleading `workspace Git fetch failed` or dirty
-clone refusal; the preflight names the actual cause. Two standing rules keep
-the temp dir from filling in the first place: every long-lived cache and Loom
-state dir the seat grows (`UV_CACHE_DIR`, `GH_CACHE_DIR`, the forge listing
-cache, the forge-call sink, the write-scope cache, the lease-renew store) is
-pinned to `/workspace/cache/*` at container create — only the per-container uv
-venv stays on `/tmp` — and a relative `TMPDIR` is ignored by every
-`host_tmp_base()` resolver so a state dir can never resolve into the job's
-working directory. Per-run step scratch on the temp base is drained by the
-session-exec worker when the invocation's lease ends (below).
+clone refusal. The preflight names the actual cause. Container creation pins
+long-lived caches, Loom state directories, and the per-seat uv venv
+(`UV_PROJECT_ENVIRONMENT=/workspace/cache/uv-venv`) to the cache volume.
+
+When an updated host admits a job on an existing seat with the legacy
+`UV_PROJECT_ENVIRONMENT=/tmp/loom-uv-venv` image setting, it removes the real
+directory at that exact path under the idle account lease before the temp
+space probe. The host sets the cache path on the job's Docker exec, so a
+worker baked into an older image inherits it on the next admission.
+
+The `host_tmp_base()` resolvers ignore a relative `TMPDIR` so state directories
+stay out of the job's working directory. Since #17174 the host names a scratch
+directory on the cache volume and the worker points the step's `TMPDIR` there
+([below](#a-steps-scratch-directory-17174)). The session-exec worker drains
+the two step-scratch shapes when the invocation's lease ends.
 
 ### Who reaps what: preparation vs the periodic seat pass
 
@@ -301,6 +307,17 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   "ran out of candidates" into "the seat pass could not run" with that
   cause; a walk whose seats ran and found nothing keeps the old wording.
 
+The walk exports the same facts to the store (#17217): one `loom.seat_reclaim`
+span per seat, ran or skipped — the seat's account name, the host, the
+session image (the in-container verb's version proxy), the outcome, the bytes
+and the scratch / worktree / tree / clone counts it freed, and the attempt's
+wall time. Every span of a walk that reached no seat, with at least one skip
+an operator must act on, is an **error**, so an alert rule can match a host
+whose reclaim is not running at all; before this the completion line was the
+only record, and days of `skip(image)` walks filled seat volumes to `ENOSPC`
+unseen (the incident behind #17217). The attributes and the outcome
+vocabulary are in [`telemetry-schema.md`](telemetry-schema.md).
+
 The preservation guarantee — a dirty, unpublished, open-PR or
 closed-unmerged worktree is never removed — is the **seat pass's** rule. A
 dirty worktree whose tip is published at a merged PR past grace is the
@@ -308,16 +325,62 @@ dividing case: preparation may force-remove it at the next admission of that
 clone, the seat pass preserves and reports it. `.identity` records and the
 no-alternates / private-clone invariants are untouched by both paths.
 
+### A step's scratch directory (#17174)
+
+A private-clone seat's `/tmp` is a 512 MB tmpfs that no in-volume pass sees,
+and the drain below knows two name shapes only. Thirteen of fourteen seats
+were observed full of finished steps' `mktemp` scratch
+(`loom-judge-1414.VITbTlZZ`, `judge497-release.vWFeYu`,
+`tpor574-loom.nUOMhzok`), none of a shape anything removed, until the
+container was recreated. So a step's scratch no longer goes there. The host's
+exec env builder (`private_workspace::transport::child_env`) names each job a
+directory on the seat's cache volume,
+`LOOM_PRIVATE_SCRATCH=/workspace/cache/<role>-<issue>.<id>` (the role from
+`LOOM_ROLE`, the issue from the job lease, `step-0` without either), and the
+session-exec worker creates it, points the step's process `TMPDIR` at it and,
+once the invocation's process tree is reaped, removes it whole — contents
+whatever their names. Everything in the step that honours `TMPDIR` (a bare
+`mktemp`, `mktemp -t <name>.XXXXXXXX`, Python's `tempfile`) lands there and is
+gone at the step's end. A command that names `/tmp` by an explicit path still
+writes to the tmpfs, which nothing removes but the two-shape drain below or a
+container recreation. One consequence for a step that tries to clean up after
+itself: the rm-scope guard's built-in ephemeral allowlist is lexical
+(`/tmp/*`, `/var/tmp/*`, `/var/folders/*`), so a literal `rm -rf` of a path
+under the relocated directory is denied as outside-repo like any other
+out-of-repo literal path — the directory needs no such command, and a target
+the guard can prove `mktemp`-rooted in the same command is unaffected.
+
+Three properties carry the design:
+
+- **The worker acts only on a directory it can vouch for.** It uses the entry
+  only when it is exactly one step-scratch-shaped component directly under
+  `/workspace/cache` (`is_step_scratch_dir`), refuses a link or a file in its
+  place, and — when it cannot create the directory — leaves `TMPDIR` alone and
+  names the cause on stderr, so the step runs as before. It touches no other
+  entry on the volume: scratch a step writes directly under `cache/` stays
+  with the age-gated seat pass above.
+- **A killed worker's leftover is reclaimed.** The name is a step-scratch
+  shape, so `seat-reclaim`'s scratch pass removes the directory once it is
+  older than `scratchReclaim.maxAgeHours`, like any other `cache/<role>-<n>.*`
+  entry, and records it the same way.
+- **Host and image may differ in age.** The entry is a Loom name, not `TMPDIR`
+  itself: a session image whose worker predates #17174 ignores it and runs on
+  the container's own temp base exactly as before, whereas a `TMPDIR` naming a
+  directory nobody had created would have failed every `mktemp` in the step.
+
+The worker's own environment is left untouched, so the drain below keeps
+reading the temp base it always did.
+
 A third, smaller drain runs at a different cadence again: when the
 session-exec worker has reaped the invocation's whole process tree and the
 job's lease is over, it removes that run's step scratch (`<role>-<n>.*`,
 `*-tmp`) from the resolved **temp base** only (#14929), and only entries modified at/after the
 invocation started — the temp base is not a Loom-owned namespace (a seat's
 `/tmp` holds the long-lived `tmux-<uid>` socket dir, which matches the scratch
-name shape), so a pre-existing resident is never drained. Volume-side scratch
-stays with the age-gated seat pass above — the worker never touches the
-volume — and the shapes never match the long-lived caches, which live on the
-cache volume.
+name shape), so a pre-existing resident is never drained. On the volume the
+worker touches nothing but its own scratch directory (above): volume-side
+scratch stays with the age-gated seat pass, and the shapes never match the
+long-lived caches, which live on the cache volume.
 
 ## Rebinding a registration after a repository transfer
 

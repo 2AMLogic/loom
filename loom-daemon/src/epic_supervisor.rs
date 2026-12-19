@@ -1109,9 +1109,7 @@ pub async fn tick_multi<S: EpicSource, D: EpicDispatcher>(
 /// Off by default (opt-in) — see [`SUPERVISOR_ENABLE_ENV`].
 #[must_use]
 pub fn supervisor_enabled() -> bool {
-    std::env::var(SUPERVISOR_ENABLE_ENV).is_ok_and(|v| {
-        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
-    })
+    crate::env_flag::env_flag(SUPERVISOR_ENABLE_ENV).unwrap_or(false)
 }
 
 /// Resolve the supervisor tick interval from [`SUPERVISOR_INTERVAL_ENV`],
@@ -1310,12 +1308,8 @@ where
 
             while !shutdown_thread.load(Ordering::Relaxed) {
                 // Resolve the current workspace set fresh each tick (hot-apply).
-                let registry = WorkspaceRegistry::load_default().unwrap_or_else(|e| {
-                    log::warn!(
-                        "epic_supervisor: could not load workspace registry ({e}); using cwd"
-                    );
-                    WorkspaceRegistry::default()
-                });
+                let registry =
+                    WorkspaceRegistry::load_default_or_warn("epic_supervisor", module_path!());
                 let current = registry.effective_roots(&fallback_root);
 
                 // Drop cached supervisors whose workspace was deregistered.

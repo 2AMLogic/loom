@@ -5,10 +5,10 @@
 //! | outcome | stdout | exit |
 //! |---|---|---|
 //! | every required context green | `LOOM-REQUIRED-CHECKS-CLEAN` | 0 |
-//! | red only on `--allow-red-required` contexts | `LOOM-REQUIRED-CHECKS-BYPASSED …` (audit comment posted) | 0 |
+//! | red only on `--allow-red-required` and/or missing/pending only on `--allow-missing-required` | `LOOM-REQUIRED-CHECKS-BYPASSED …` (audit comment posted) | 0 |
 //! | an unallowed required context concluded red | the refusal naming it | 1 |
 //! | the forge could not be read | `LOOM-REQUIRED-CHECKS-UNREADABLE …` | 2 |
-//! | a required context missing or pending | `LOOM-REQUIRED-CHECKS-HOLD …` | 3 (caller holds, exit 5) |
+//! | an unallowed required context missing or pending | `LOOM-REQUIRED-CHECKS-HOLD …` | 3 (caller holds, exit 5) |
 //!
 //! `--dry-run` and `--from-stdin` never post the audit comment. `--from-stdin`
 //! reads `{"required": [...], "check_runs": [{name, status, conclusion,
@@ -19,8 +19,9 @@
 //! diagnostics are written to stderr so stdout stays machine-readable.
 
 use crate::merge_pr::checks_failure::required::{
-    assess, bypass_comment, hold_reason, list, live_inputs, parse_check_runs, parse_statuses,
-    refusal, status_disagreements, Inputs, Verdict, BYPASSED, CLEAN, HOLD, UNREADABLE,
+    assess, bypass_comment, bypass_flags, bypass_summary, hold_reason, live_inputs,
+    parse_check_runs, parse_statuses, refusal, status_disagreements, Inputs, Verdict, BYPASSED,
+    CLEAN, HOLD, UNREADABLE,
 };
 use anyhow::Result;
 use serde_json::Value;
@@ -47,6 +48,10 @@ pub(crate) struct RequiredChecksArgs {
     /// Override a red conclusion of this required context (repeatable).
     #[arg(long, value_name = "CONTEXT")]
     allow_red_required: Vec<String>,
+
+    /// Override a missing or pending state of this required context (repeatable, #17273).
+    #[arg(long, value_name = "CONTEXT")]
+    allow_missing_required: Vec<String>,
 
     /// Report only; post no audit comment.
     #[arg(long)]
@@ -104,7 +109,13 @@ impl RequiredChecksArgs {
             for note in status_disagreements(&self.pr, &self.head_sha, &required, &runs) {
                 let _ = writeln!(stderr, "{note}");
             }
-            assess(&required, &runs, &statuses, &self.allow_red_required)
+            assess(
+                &required,
+                &runs,
+                &statuses,
+                &self.allow_red_required,
+                &self.allow_missing_required,
+            )
         });
         let code = match verdict {
             Ok(Verdict::Clean) => {
@@ -112,12 +123,7 @@ impl RequiredChecksArgs {
                 0
             }
             Ok(Verdict::Bypassed(bypassed)) => {
-                writeln!(
-                    stdout,
-                    "{BYPASSED} PR #{}: red required context(s) {} overridden by --allow-red-required (#10688).",
-                    self.pr,
-                    list(&bypassed)
-                )?;
+                writeln!(stdout, "{BYPASSED} {}", bypass_summary(&self.pr, &bypassed))?;
                 if !self.dry_run && !self.from_stdin {
                     let body = bypass_comment(&self.pr, &self.head_sha, &bypassed);
                     if let Err(e) = crate::forge_comment::post_comment(
@@ -125,7 +131,8 @@ impl RequiredChecksArgs {
                     ) {
                         let _ = writeln!(
                             stderr,
-                            "Warning: could not post the --allow-red-required audit comment on PR #{}: {e}",
+                            "Warning: could not post the {} audit comment on PR #{}: {e}",
+                            bypass_flags(&bypassed),
                             self.pr
                         );
                     }
@@ -154,22 +161,31 @@ impl RequiredChecksArgs {
 mod tests {
     use super::*;
 
-    fn args(allow: &[&str]) -> RequiredChecksArgs {
+    fn args(allow_red: &[&str], allow_missing: &[&str]) -> RequiredChecksArgs {
         RequiredChecksArgs {
             pr: "430".into(),
             repo: String::new(),
             head_sha: "1e847cee".into(),
             base_ref: "main".into(),
-            allow_red_required: allow.iter().map(|s| (*s).into()).collect(),
+            allow_red_required: allow_red.iter().map(|s| (*s).into()).collect(),
+            allow_missing_required: allow_missing.iter().map(|s| (*s).into()).collect(),
             dry_run: false,
             from_stdin: true,
         }
     }
 
     fn eval(json_raw: &str) -> (i32, String, String) {
+        eval_with(json_raw, &[], &[])
+    }
+
+    fn eval_with(
+        json_raw: &str,
+        allow_red: &[&str],
+        allow_missing: &[&str],
+    ) -> (i32, String, String) {
         let doc: Value = serde_json::from_str(json_raw).unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = args(&[])
+        let code = args(allow_red, allow_missing)
             .finish(parse_stdin_doc(&doc), &mut out, &mut err)
             .unwrap();
         (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
@@ -180,15 +196,16 @@ mod tests {
         use serde_json::json;
 
         let completed = |conclusion: &str| json!([{"name": "lint", "status": "completed", "conclusion": conclusion}]);
-        for (runs, allow, expected_code, prefix) in [
-            (completed("success"), &[][..], 0, CLEAN),
-            (completed("failure"), &["lint"][..], 0, BYPASSED),
-            (completed("failure"), &[], 1, "Merge blocked:"),
-            (Value::Null, &[], 2, UNREADABLE),
-            (json!([]), &[], 3, HOLD),
+        for (runs, allow_red, allow_missing, expected_code, prefix) in [
+            (completed("success"), &[][..], &[][..], 0, CLEAN),
+            (completed("failure"), &["lint"][..], &[][..], 0, BYPASSED),
+            (json!([]), &[][..], &["lint"][..], 0, BYPASSED),
+            (completed("failure"), &[][..], &[][..], 1, "Merge blocked:"),
+            (Value::Null, &[][..], &[][..], 2, UNREADABLE),
+            (json!([]), &[][..], &[][..], 3, HOLD),
         ] {
             let inputs = parse_stdin_doc(&json!({"required": ["lint"], "check_runs": runs}));
-            let args = args(allow);
+            let args = args(allow_red, allow_missing);
             let mut out = Vec::new();
             let code = args
                 .finish(inputs.clone(), &mut out, &mut io::sink())
@@ -247,5 +264,87 @@ mod tests {
             assert!(stdout.starts_with("LOOM-REQUIRED-CHECKS-HOLD "), "{stdout}");
             assert!(stdout.contains("`lint` (in_progress)"), "{stdout}");
         }
+    }
+
+    /// #17354: this gate does not share `forge wait-checks`' twin rule
+    /// (`merge_pr::superseded_runs`). It reads no workflow runs and decides a
+    /// context by its latest check run (the #10688 contract), so a required
+    /// job that failed and was skipped by a later label-triggered run reads
+    /// green here while `wait-checks` reads it RED. Pinned so the difference
+    /// between the two readers stays a visible decision.
+    #[test]
+    fn a_later_skipped_run_satisfies_a_required_context() {
+        let raw = r#"{"required":["lint"],"check_runs":[{"name":"lint","status":"completed","conclusion":"failure","started_at":"2026-12-10T10:00:00Z"},{"name":"lint","status":"completed","conclusion":"skipped","started_at":"2026-12-10T10:00:05Z"}]}"#;
+        let (code, stdout, _) = eval(raw);
+        assert_eq!(code, 0, "{stdout}");
+        assert_eq!(stdout, "LOOM-REQUIRED-CHECKS-CLEAN\n");
+    }
+
+    #[test]
+    fn cli_parses_repeatable_allow_missing_and_allow_red_flags() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: RequiredChecksArgs,
+        }
+
+        let parsed = Wrapper::try_parse_from([
+            "required-checks",
+            "--pr",
+            "430",
+            "--repo",
+            "2AMLogic/loom",
+            "--head-sha",
+            "1e847cee",
+            "--allow-missing-required",
+            "CI Result",
+            "--allow-missing-required",
+            "Lint / ubuntu (1)",
+            "--allow-red-required",
+            "Bypass",
+            "--dry-run",
+        ])
+        .expect("clap must accept repeatable --allow-missing-required and --allow-red-required");
+
+        assert_eq!(parsed.args.allow_missing_required, vec!["CI Result", "Lint / ubuntu (1)"]);
+        assert_eq!(parsed.args.allow_red_required, vec!["Bypass"]);
+        assert!(parsed.args.dry_run);
+    }
+
+    #[test]
+    fn cli_allow_missing_required_bypasses_missing_and_pending_but_not_red() {
+        let missing_raw = r#"{"required":["CI Result","Lint"],"check_runs":[]}"#;
+        let (code, stdout, _) = eval_with(missing_raw, &[], &["CI Result", "Lint"]);
+        assert_eq!(code, 0, "{stdout}");
+        assert!(stdout.starts_with("LOOM-REQUIRED-CHECKS-BYPASSED "), "{stdout}");
+        assert!(stdout.contains("--allow-missing-required"), "{stdout}");
+        assert!(stdout.contains("`CI Result` (not reported)"), "{stdout}");
+        assert!(stdout.contains("`Lint` (not reported)"), "{stdout}");
+
+        // Partial missing override still holds on the unnamed context.
+        let (code, stdout, _) = eval_with(missing_raw, &[], &["CI Result"]);
+        assert_eq!(code, 3, "{stdout}");
+        assert!(stdout.starts_with("LOOM-REQUIRED-CHECKS-HOLD "), "{stdout}");
+        assert!(stdout.contains("`Lint` (not reported)"), "{stdout}");
+        assert!(!stdout.contains("`CI Result`"), "{stdout}");
+
+        // --allow-missing-required must never override a red context.
+        let red_raw = r#"{"required":["CI Result"],"check_runs":[{"name":"CI Result","status":"completed","conclusion":"failure","started_at":"2026-10-11T10:00:00Z"}]}"#;
+        let (code, stdout, _) = eval_with(red_raw, &[], &["CI Result"]);
+        assert_eq!(code, 1, "{stdout}");
+        assert!(stdout.starts_with("Merge blocked: PR #430"), "{stdout}");
+        assert!(stdout.contains("`CI Result` (failure)"), "{stdout}");
+
+        // --allow-red-required and --allow-missing-required compose cleanly.
+        let mixed_raw = r#"{"required":["Red Gate","Missing Gate"],"check_runs":[{"name":"Red Gate","status":"completed","conclusion":"failure","started_at":"2026-10-11T10:00:00Z"}]}"#;
+        let (code, stdout, _) = eval_with(mixed_raw, &["Red Gate"], &["Missing Gate"]);
+        assert_eq!(code, 0, "{stdout}");
+        assert!(stdout.starts_with("LOOM-REQUIRED-CHECKS-BYPASSED "), "{stdout}");
+        assert!(stdout.contains("--allow-red-required"), "{stdout}");
+        assert!(stdout.contains("--allow-missing-required"), "{stdout}");
+        assert!(stdout.contains("`Red Gate` (failure)"), "{stdout}");
+        assert!(stdout.contains("`Missing Gate` (not reported)"), "{stdout}");
     }
 }

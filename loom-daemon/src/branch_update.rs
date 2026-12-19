@@ -275,7 +275,7 @@ fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
 
 /// `owner/repo` from `origin`'s URL — offline, no API call.
 fn origin_nwo(dir: &Path) -> Option<String> {
-    let url = git_out(dir, &["remote", "get-url", "origin"])?;
+    let url = crate::git_utils::origin_url(dir)?;
     crate::forge_cmd::parse_nwo_from_remote_url(&url)
 }
 

@@ -15,7 +15,7 @@ fn root(n: u8) -> PathBuf {
 
 fn row(number: u32, is_pull_request: bool) -> RestIssue {
     RestIssue {
-        comments: 0,
+        comments: Some(0),
         number,
         title: None,
         labels: Vec::new(),
@@ -221,7 +221,7 @@ fn operator_held_prs_are_not_merge_debt() {
     // reads. Review debt is unaffected by the same labels (changes debt has
     // its own, narrower park set — see `parked_prs_are_not_changes_debt`).
     let labelled = |n: u32, label: &str| RestIssue {
-        comments: 0,
+        comments: Some(0),
         labels: vec!["loom:pr".to_string(), label.to_string()],
         ..row(n, true)
     };
@@ -256,7 +256,7 @@ fn parked_prs_are_not_changes_debt() {
     // not hold the build back-off engaged. #11861: `loom:operator` is a park
     // on a PR too. `loom:treating` is a live claim: it counts.
     let labelled = |n: u32, label: &str| RestIssue {
-        comments: 0,
+        comments: Some(0),
         labels: vec!["loom:changes-requested".to_string(), label.to_string()],
         ..row(n, true)
     };
@@ -322,6 +322,22 @@ fn a_champion_hold_out_at_doctor_opens_the_changes_gate() {
         ..queue_row(3, label, &["loom:blocked", "loom:operator"])
     };
     assert!(!listing_has_work(label, &[operator]), "a human hold beside it wins");
+    // #17037: a park record newer than the hold (an operator's `by=human`
+    // park) supersedes it, and the row is no longer Doctor work; one from
+    // before the hold episode is an older leftover.
+    let park =
+        |at: &str| crate::park_record::render_park(&[], Some("human"), Some(at), Some("wait"));
+    let superseded = RestIssue {
+        body: Some(format!("A change.\n\n{record}\n\n{}\n", park("2026-12-05T04:27:21Z"))),
+        ..queue_row(4, label, &["loom:blocked"])
+    };
+    assert!(!listing_has_work(label, std::slice::from_ref(&superseded)));
+    assert_eq!(count_axis_rows(DebtAxis::Changes, std::slice::from_ref(&superseded)), 0);
+    let older = RestIssue {
+        body: Some(format!("A change.\n\n{}\n\n{record}\n", park("2026-10-01T00:00:00Z"))),
+        ..queue_row(5, label, &["loom:blocked"])
+    };
+    assert!(listing_has_work(label, std::slice::from_ref(&older)));
 }
 
 /// #11861 review: Doctor hands the held PR back to review with `loom:blocked`
@@ -452,7 +468,7 @@ fn review_debt_skips_parked_prs() {
     // #11861: Judge's `pr-queue` drops every parked PR, `loom:operator`
     // included, so none of them is review debt.
     let labelled = |n: u32, label: &str| RestIssue {
-        comments: 0,
+        comments: Some(0),
         labels: vec!["loom:review-requested".to_string(), label.to_string()],
         ..row(n, true)
     };

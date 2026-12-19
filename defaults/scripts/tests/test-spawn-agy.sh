@@ -191,10 +191,11 @@ fi
 # A fake repo with the adapter chain installed at `.loom/scripts/` — the layout
 # of a real consumer install, the same fixture shape as
 # test-spawn-generic-launch.sh (#8700): spawn-generic-launch.sh resolves the
-# manifest root from its OWN location, so the installed copy and the manifests
-# must be one tree.
+# manifest root through lib/repo-root.sh (#16397: $LOOM_PROJECT_ROOT, else the
+# cwd's git root), and every launch below runs with its cwd here, so the
+# resolved root and the manifests are one tree.
 FAKE_ROOT="$TMPROOT/fakerepo"
-mkdir -p "$FAKE_ROOT/.loom/runtimes" "$FAKE_ROOT/.loom/scripts"
+mkdir -p "$FAKE_ROOT/.loom/runtimes" "$FAKE_ROOT/.loom/scripts" "$FAKE_ROOT/.loom/hooks"
 git init -q "$FAKE_ROOT" >/dev/null 2>&1 || {
     echo "FATAL: could not git init the test fixture at $FAKE_ROOT" >&2
     exit 1
@@ -204,6 +205,8 @@ cp "$SCRIPTS_DIR/spawn-agy.sh" "$SCRIPTS_DIR/spawn-generic-launch.sh" \
 cp -R "$SCRIPTS_DIR/lib" "$FAKE_ROOT/.loom/scripts/lib"
 chmod +x "$FAKE_ROOT/.loom/scripts/spawn-agy.sh" \
     "$FAKE_ROOT/.loom/scripts/spawn-generic-launch.sh" "$FAKE_ROOT/.loom/scripts/spawn-generic.sh"
+cp "$SCRIPTS_DIR/../hooks/guard-agy-bridge.sh" "$FAKE_ROOT/.loom/hooks/guard-agy-bridge.sh"
+chmod +x "$FAKE_ROOT/.loom/hooks/guard-agy-bridge.sh"
 # The shipped manifest: defaults/runtimes/agy.json in the source tree, or the
 # resynced .loom/runtimes/ copy beside an installed suite (#4688). With neither,
 # the suite relies on the daemon's compiled-in fallback -- except in a source
@@ -269,13 +272,22 @@ if [[ -r "$marker" ]] && kill -0 "$(cat "$marker" 2>/dev/null)" 2>/dev/null; the
 else
     echo "stub-agy: marker=absent"
 fi
-# The server registration a worker-role launch writes (#16158): flattened,
-# or `absent` for the read-only launch, which writes none.
+# The server registration a native-mcp worker launch writes (#16158), or absent.
 if [[ -f "$HOME/.gemini/config/mcp_config.json" ]]; then
     echo "stub-agy: mcp-config=$(tr -d '\n\r' <"$HOME/.gemini/config/mcp_config.json")"
 else
     echo "stub-agy: mcp-config=absent"
 fi
+# The Tier-2 hooks.json file (#17277): flattened, or absent.
+if [[ -f "$HOME/.gemini/config/hooks.json" ]]; then
+    echo "stub-agy: hooks-config=$(tr -d '\n\r' <"$HOME/.gemini/config/hooks.json")"
+else
+    echo "stub-agy: hooks-config=absent"
+fi
+echo "stub-agy: session-pid=${LOOM_AGENT_SESSION_PID:-<unset>}"
+echo "stub-agy: git-config-global=${GIT_CONFIG_GLOBAL:-<unset>}"
+echo "stub-agy: gh-config-dir=${GH_CONFIG_DIR:-<unset>}"
+echo "stub-agy: gh-gateway-dir=${LOOM_GH_GATEWAY_DIR:-<unset>}"
 MOCK
 chmod +x "$MOCK_BIN/agy"
 
@@ -298,23 +310,32 @@ chmod +x "$MOCK_BIN/agy"
 # (AGY_TEST_ROLE, AGY_TEST_WORKTREE, AGY_TEST_WORKSPACE, AGY_TEST_GUARD_DIR),
 # so a suite run from inside a Builder session launches the read-only policy
 # exactly like CI does.
+CALLER_HOME="$TMPROOT/caller-home"
+mkdir -p "$CALLER_HOME"
 launch() {
     local path="$MOCK_BIN:$PATH"
+    local _extra_argv=()
+    if [[ -n "${AGY_TEST_EXTRA_ARGV:-}" ]]; then
+        IFS=' ' read -r -a _extra_argv <<<"${AGY_TEST_EXTRA_ARGV}" || true
+    fi
     if [[ -n "${2:-}" ]]; then
         path="$2:$path"
     fi
     (cd "$FAKE_ROOT" && env -u LOOM_GENERIC_CLI_BIN \
         -u LOOM_GENERIC_PROMPT_FLAG -u LOOM_ROLE -u LOOM_WORKTREE_PATH \
-        -u LOOM_WORKSPACE -u LOOM_NATIVE_GUARD_DIR \
-        PATH="$path" TMPDIR="$1" \
+        -u LOOM_WORKSPACE -u LOOM_NATIVE_GUARD_DIR -u LOOM_AGY_CONTAINMENT \
+        -u LOOM_EFFORT -u GIT_CONFIG_GLOBAL -u GH_CONFIG_DIR -u LOOM_GH_GATEWAY_DIR \
+        HOME="$CALLER_HOME" PATH="$path" TMPDIR="$1" \
         LOOM_GENERIC_EXTRA_ARGS="${AGY_TEST_EXTRA_ARGS:-}" \
         LOOM_MODEL="${AGY_TEST_MODEL:-}" \
+        LOOM_EFFORT="${AGY_TEST_EFFORT:-}" \
         LOOM_ROLE="${AGY_TEST_ROLE:-}" \
         LOOM_WORKTREE_PATH="${AGY_TEST_WORKTREE:-}" \
         LOOM_WORKSPACE="${AGY_TEST_WORKSPACE:-}" \
         LOOM_NATIVE_GUARD_DIR="${AGY_TEST_GUARD_DIR:-}" \
+        LOOM_AGY_CONTAINMENT="${AGY_TEST_CONTAINMENT:-}" \
         LOOM_SPAWN_WORKER_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" \
-        LOOM_SWEEP_NICE="${AGY_TEST_SWEEP_NICE:-0}" bash "$SPAWN_AGY" -p "hi" 2>&1)
+        LOOM_SWEEP_NICE="${AGY_TEST_SWEEP_NICE:-0}" bash "$SPAWN_AGY" ${_extra_argv[@]+"${_extra_argv[@]}"} -p "hi" 2>&1)
 }
 
 # stub_argv <output> — the stub CLI's argv as the one flattened line it
@@ -452,7 +473,7 @@ for d in "$LEGACY" "$MARKED" "$DEAD" "$ABANDONED" "$MALFORMED" "$EMPTY" "$ZERO" 
     backdate "$d" "$STALE_SECONDS"
 done
 set +e
-find "$SWEEP" -mindepth 1 -maxdepth 1 -name 'loom-agy-dead' -mmin +1440 | grep -q .
+grep -q . < <(find "$SWEEP" -mindepth 1 -maxdepth 1 -name 'loom-agy-dead' -mmin +1440)
 fixture_stale=$?
 set -e
 assert_eq "0" "$fixture_stale" "fixture precondition: the backdated HOME is past the cutoff"
@@ -534,7 +555,7 @@ mkdir -p "$PLAIN" "$SHADOWED"
 # identical between two launches once the random mktemp suffix and this
 # test's own scratch-directory names are erased, whereas the adapter's own log
 # lines carry a timestamp.
-norm() { grep '^stub-agy:' | sed -E 's#loom-agy-[A-Za-z0-9]{6}#loom-agy-XXXXXX#g; s#/(plain|shadowed)/#/#'; }
+norm() { grep '^stub-agy:' | sed -E 's#loom-agy-[A-Za-z0-9]{6}#loom-agy-XXXXXX#g; s#/(plain|shadowed)/#/#; s#session-pid=[0-9]+#session-pid=PID#'; }
 set +e
 launch "$PLAIN" >"$LIVE/control.raw"
 control_rc=$?
@@ -660,25 +681,124 @@ assert_contains "$out" "[LOOM_GENERIC_EXTRA_ARGS] '--output-format=stream-json'"
 assert_eq "0" "$(count_homes "$OFMT")" "still no per-launch HOME"
 
 echo ""
-echo "Testing the policy profile follows the role's own runtimeRequirements (#16158)..."
-# The profile is read from the role manifest, the fact admission reads, so
-# Builder, Doctor and Judge (and the aliases admission resolves to them) get
-# the worker policy and every other launch keeps the read-only one.
+echo "Testing Tier-2 default hooks mode: scoped settings, hooks.json, env forwarding, and --effort (#17277)..."
+T2="$TMPROOT/homes-tier2"
+mkdir -p "$T2"
 PHYS_ROOT="$(cd "$FAKE_ROOT" && pwd -P)"
 WORKTREE="$FAKE_ROOT/wt issue-42"
 mkdir -p "$WORKTREE"
 PHYS_WT="$(cd "$WORKTREE" && pwd -P)"
-
-# home_of <output> — the per-launch HOME the stub reported ("" when the
-# launch never reached the stub).
 home_of() { printf '%s\n' "$1" | sed -n 's/^stub-agy: home=//p'; }
 
-# expect_profile <role> <worker|read-only> <label> — launch as <role> from
-# the worktree and assert the policy profile the launch wrote.
+# Builder, Doctor, Judge, Curator, Guide, Champion, and role-less launches ALL
+# run cleanly in Tier-2 hooks mode without requiring LOOM_WORKTREE_PATH.
+for r in builder doctor judge curator guide champion auditor ""; do
+    set +e
+    out="$(AGY_TEST_ROLE="$r" launch "$T2")"
+    rc=$?
+    set -e
+    assert_eq "0" "$rc" "Tier-2 default (${r:-none}) launches without LOOM_WORKTREE_PATH"
+    h="$(home_of "$out")"
+    assert_eq "absent" "$(printf '%s\n' "$out" | sed -n 's/^stub-agy: mcp-config=//p')" \
+        "Tier-2 default (${r:-none}) does not register native-mcp"
+    assert_eq "[]" "$(jq -Sc '.permissions.deny' "$h/settings.json")" \
+        "Tier-2 default (${r:-none}) has empty deny array"
+    assert_eq 'true' "$(jq -e --arg ws "$PHYS_ROOT" '
+        (.permissions.allow | index("read_file(" + $ws + ")") != null) and
+        (.permissions.allow | index("write_file(" + $ws + ")") != null) and
+        (.permissions.allow | index("command(*)") != null)
+    ' "$h/settings.json")" "Tier-2 default (${r:-none}) allows scoped read/write and command(*)"
+    assert_eq 'true' "$(jq -e --arg root "$PHYS_ROOT" '
+        .["loom-guards"].PreToolUse[0].matcher == "*" and
+        (.["loom-guards"].PreToolUse[0].hooks[0].command | contains("guard-agy-bridge.sh")) and
+        (.["loom-guards"].PreToolUse[0].hooks[0].command | contains("--project-root")) and
+        (.["loom-guards"].PreToolUse[0].hooks[0].command | contains($root)) and
+        (.["loom-guards"].Stop[0].command | contains("guard-agy-bridge.sh"))
+    ' "$h/.gemini/config/hooks.json")" "Tier-2 default (${r:-none}) wires hooks.json to guard-agy-bridge.sh"
+    assert_eq "600" "$(mode_of "$h/.gemini/config/hooks.json")" "hooks.json is mode 600"
+done
+
+# When LOOM_WORKTREE_PATH is set in Tier-2 mode, write_file is scoped to it.
+set +e
+out="$(AGY_TEST_ROLE=builder AGY_TEST_WORKTREE="$WORKTREE" launch "$T2")"
+rc=$?
+set -e
+assert_eq "0" "$rc" "Tier-2 builder with LOOM_WORKTREE_PATH succeeds"
+h="$(home_of "$out")"
+assert_eq 'true' "$(jq -e --arg wt "$PHYS_WT" '
+    (.permissions.allow | index("write_file(" + $wt + ")") != null) and
+    (.permissions.allow | index("command(*)") != null)
+' "$h/settings.json")" "Tier-2 builder with worktree scopes write_file to worktree"
+
+# Missing guard-agy-bridge.sh fails closed at exit 78 in Tier-2 hooks mode.
+mv "$FAKE_ROOT/.loom/hooks/guard-agy-bridge.sh" "$FAKE_ROOT/.loom/hooks/guard-agy-bridge.sh.away"
+MISSING_BR="$TMPROOT/homes-missing-bridge"
+mkdir -p "$MISSING_BR"
+set +e
+out="$(launch "$MISSING_BR")"
+rc=$?
+set -e
+mv "$FAKE_ROOT/.loom/hooks/guard-agy-bridge.sh.away" "$FAKE_ROOT/.loom/hooks/guard-agy-bridge.sh"
+assert_eq "78" "$rc" "Tier-2 refuses at 78 when guard-agy-bridge.sh is missing"
+assert_contains "$out" "guard-agy-bridge.sh" "refusal names missing guard-agy-bridge.sh"
+assert_eq "0" "$(count_homes "$MISSING_BR")" "no isolated HOME created when bridge missing"
+
+# Effort forwarding (LOOM_EFFORT and explicit --effort) bypasses spawn-generic stripping.
+EFF_DIR="$TMPROOT/homes-effort"
+mkdir -p "$EFF_DIR"
+set +e
+out="$(AGY_TEST_EFFORT=high launch "$EFF_DIR")"
+rc=$?
+set -e
+assert_eq "0" "$rc" "LOOM_EFFORT=high launch succeeds"
+assert_contains "$(stub_argv "$out")" "--effort high" "LOOM_EFFORT=high reaches agy argv"
+
+set +e
+out="$(AGY_TEST_EXTRA_ARGV="--effort=xhigh" launch "$EFF_DIR")"
+rc=$?
+set -e
+assert_eq "0" "$rc" "explicit --effort=xhigh launch succeeds"
+assert_contains "$(stub_argv "$out")" "--effort xhigh" "explicit --effort=xhigh reaches agy argv"
+
+# Env forwarding: LOOM_AGENT_SESSION_PID, GIT_CONFIG_GLOBAL, GH_CONFIG_DIR, LOOM_GH_GATEWAY_DIR, OAuth seeding.
+ORIG_HOME_FX="$TMPROOT/orig-home"
+mkdir -p "$ORIG_HOME_FX/.config/gh" "$ORIG_HOME_FX/.gemini/antigravity-cli"
+printf '[user]\n\tname = Test\n' > "$ORIG_HOME_FX/.gitconfig"
+printf '{"token":"dummy-oauth"}\n' > "$ORIG_HOME_FX/.gemini/antigravity-cli/antigravity-oauth-token"
+ENV_FWD_TMP="$TMPROOT/homes-env-fwd"
+mkdir -p "$ENV_FWD_TMP"
+set +e
+out="$(cd "$FAKE_ROOT" && env -u LOOM_GENERIC_CLI_BIN -u LOOM_GENERIC_PROMPT_FLAG \
+    -u GEMINI_API_KEY -u GIT_CONFIG_GLOBAL -u GH_CONFIG_DIR -u LOOM_AGY_CONTAINMENT \
+    HOME="$ORIG_HOME_FX" TMPDIR="$ENV_FWD_TMP" PATH="$MOCK_BIN:$PATH" \
+    LOOM_GH_GATEWAY_DIR="$TMPROOT/gw" LOOM_SPAWN_WORKER_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" \
+    LOOM_SWEEP_NICE=0 bash "$SPAWN_AGY" -p "hi" 2>&1)"
+rc=$?
+set -e
+assert_eq "0" "$rc" "env forwarding + keyless OAuth launch exits 0"
+assert_contains "$out" "stub-agy: git-config-global=$ORIG_HOME_FX/.gitconfig" "GIT_CONFIG_GLOBAL defaults to caller .gitconfig"
+assert_contains "$out" "stub-agy: gh-config-dir=$ORIG_HOME_FX/.config/gh" "GH_CONFIG_DIR defaults to caller .config/gh"
+assert_contains "$out" "stub-agy: gh-gateway-dir=$TMPROOT/gw" "LOOM_GH_GATEWAY_DIR forwarded"
+ENV_H="$(home_of "$out")"
+if [[ "$(printf '%s\n' "$out" | sed -n 's/^stub-agy: session-pid=//p')" =~ ^[1-9][0-9]*$ ]]; then
+    pass "LOOM_AGENT_SESSION_PID exported"
+else
+    fail "LOOM_AGENT_SESSION_PID exported (got: $out)"
+fi
+assert_eq "400" "$(mode_of "$ENV_H/.gemini/antigravity-cli/antigravity-oauth-token")" "OAuth token seeded read-only (0400)"
+assert_eq "null" "$(jq -r '.modelProvider // "null"' "$ENV_H/settings.json")" "keyless OAuth omits modelProvider=gemini"
+
+echo ""
+echo "Testing opt-in legacy --native-mcp policy profile follows runtimeRequirements (#16158)..."
+# When opted in via LOOM_AGY_CONTAINMENT=native-mcp (or --native-mcp), Builder, Doctor,
+# and Judge get the legacy worker MCP policy and non-worker roles keep read-only.
+
+# expect_profile <role> <worker|read-only> <label> — launch under native-mcp as
+# <role> from the worktree and assert the policy profile the launch wrote.
 expect_profile() {
     local out home rc
     set +e
-    out="$(AGY_TEST_ROLE="$1" AGY_TEST_WORKTREE="$WORKTREE" launch "$MATRIX")"
+    out="$(AGY_TEST_CONTAINMENT=native-mcp AGY_TEST_ROLE="$1" AGY_TEST_WORKTREE="$WORKTREE" launch "$MATRIX")"
     rc=$?
     set -e
     assert_eq "0" "$rc" "$3: the launch reaches the stub agy"
@@ -704,6 +824,10 @@ expect_profile development-worker worker "the development-worker alias, admitted
 expect_profile pr-fixer worker "the pr-fixer alias, admitted against Doctor's manifest"
 expect_profile sweep-lifecycle worker "a sweep-lifecycle launch, admitted against Builder's manifest"
 expect_profile Builder worker "a role name matched case-insensitively"
+mkdir -p "$FAKE_ROOT/.loom-project/roles"
+printf '{"runtimeRequirements":["loomControl"]}\n' > "$FAKE_ROOT/.loom-project/roles/curator.json"
+AGY_TEST_CONTAINMENT=native-mcp AGY_TEST_WORKSPACE="$FAKE_ROOT" expect_profile curator worker "the project role manifest takes precedence"
+rm "$FAKE_ROOT/.loom-project/roles/curator.json"
 expect_profile curator read-only "Curator (no runtimeRequirements)"
 expect_profile guide read-only "Guide (no runtimeRequirements)"
 expect_profile architect read-only "Architect (no runtimeRequirements)"
@@ -722,7 +846,7 @@ echo "Testing a worker-role launch writes the worker policy and this launch's gu
 WK="$TMPROOT/homes-worker"
 mkdir -p "$WK"
 set +e
-out="$(AGY_TEST_ROLE=builder AGY_TEST_WORKTREE="$WORKTREE" launch "$WK")"
+out="$(AGY_TEST_CONTAINMENT=native-mcp AGY_TEST_ROLE=builder AGY_TEST_WORKTREE="$WORKTREE" launch "$WK")"
 rc=$?
 set -e
 assert_eq "0" "$rc" "a Builder launch that names its worktree reaches the stub agy and exits with its status"
@@ -751,10 +875,10 @@ assert_eq "$(jq -Scn --arg root "$PHYS_ROOT" --arg wt "$PHYS_WT" '["native-mcp",
     "$(jq -Sc ".mcpServers[\"$SERVER\"].args" "$MCP_JSON")" \
     "the worktree path reaches the server as it expects: --workspace is the checkout, --cwd the worktree"
 assert_eq "$PHYS_WT" "$(jq -r ".mcpServers[\"$SERVER\"].cwd" "$MCP_JSON")" "the server's own cwd is the worktree"
-assert_eq "$(jq -Scn --arg root "$PHYS_ROOT" --arg bin "$LOOM_DAEMON_SELF_BIN" --arg guard "$PHYS_ROOT/defaults/hooks" \
+assert_eq "$(jq -Scn --arg root "$PHYS_ROOT" --arg bin "$LOOM_DAEMON_SELF_BIN" --arg guard "$PHYS_ROOT/.loom/hooks" \
     '{LOOM_WORKSPACE: $root, LOOM_NATIVE_TOOL_BIN: $bin, LOOM_NATIVE_GUARD_DIR: $guard, LOOM_DAEMON_SELF_BIN: $bin}')" \
     "$(jq -Sc ".mcpServers[\"$SERVER\"].env" "$MCP_JSON")" \
-    "the server's environment names the root, the tool binary, the daemon its guard hooks call and the guard directory (the installed hooks are absent here, so defaults/hooks)"
+    "the server's environment names the root, the tool binary, the daemon its guard hooks call and the guard directory (.loom/hooks)"
 assert_eq "false" "$(jq -r ".mcpServers[\"$SERVER\"].disabled" "$MCP_JSON")" "the server is enabled"
 assert_not_contains "$(cat "$MCP_JSON")" "GEMINI" "no credential variable is named in the registration"
 assert_eq "600" "$(mode_of "$MCP_JSON")" "the registration is owner-only"
@@ -765,7 +889,7 @@ assert_eq "600" "$(mode_of "$WK_HOME/settings.json")" "the policy file is owner-
 RO="$TMPROOT/homes-readonly"
 mkdir -p "$RO"
 set +e
-out="$(launch "$RO")"
+out="$(AGY_TEST_CONTAINMENT=native-mcp launch "$RO")"
 rc=$?
 set -e
 assert_eq "0" "$rc" "a launch with no role reaches the stub agy"
@@ -782,10 +906,10 @@ echo "Testing the workspace root and guard directory of the server registration.
 # LOOM_WORKSPACE names the root when the dispatcher set it; the guard
 # directory is an inherited LOOM_NATIVE_GUARD_DIR, else the installed hooks,
 # else defaults/hooks — the daemon's own `guard::directory` rule.
-ELSEWHERE="$TMPROOT/elsewhere"
-mkdir -p "$ELSEWHERE" "$FAKE_ROOT/.loom/hooks" "$MATRIX"
+mkdir -p "$TMPROOT/elsewhere" "$FAKE_ROOT/.loom/hooks" "$MATRIX"
+ELSEWHERE="$(cd "$TMPROOT/elsewhere" && pwd -P)"
 set +e
-out="$(AGY_TEST_ROLE=builder AGY_TEST_WORKTREE="$WORKTREE" AGY_TEST_WORKSPACE="$ELSEWHERE" launch "$MATRIX")"
+out="$(AGY_TEST_CONTAINMENT=native-mcp AGY_TEST_ROLE=builder AGY_TEST_WORKTREE="$WORKTREE" AGY_TEST_WORKSPACE="$ELSEWHERE" launch "$MATRIX")"
 rc=$?
 set -e
 assert_eq "0" "$rc" "a Builder launch with LOOM_WORKSPACE set reaches the stub agy"
@@ -795,7 +919,7 @@ jq -r ".mcpServers[\"$srv\"].args[2], .mcpServers[\"$srv\"].env.LOOM_WORKSPACE, 
 assert_eq "$(printf '%s\n' "$ELSEWHERE" "$ELSEWHERE" "$ELSEWHERE/defaults/hooks")" "$(cat "$MATRIX/roots.txt")" \
     "LOOM_WORKSPACE is the server's --workspace and LOOM_WORKSPACE, and the guard directory follows it"
 set +e
-out="$(AGY_TEST_ROLE=builder AGY_TEST_WORKTREE="$WORKTREE" launch "$MATRIX")"
+out="$(AGY_TEST_CONTAINMENT=native-mcp AGY_TEST_ROLE=builder AGY_TEST_WORKTREE="$WORKTREE" launch "$MATRIX")"
 rc=$?
 set -e
 assert_eq "0" "$rc" "a Builder launch with LOOM_WORKSPACE unset reaches the stub agy"
@@ -804,7 +928,7 @@ assert_eq "$PHYS_ROOT/.loom/hooks" \
     "$(jq -r ".mcpServers[\"$srv\"].env.LOOM_NATIVE_GUARD_DIR" "$(home_of "$out")/.gemini/config/mcp_config.json")" \
     "with no LOOM_NATIVE_GUARD_DIR and an installed .loom/hooks, that is the guard directory"
 set +e
-out="$(AGY_TEST_ROLE=builder AGY_TEST_WORKTREE="$WORKTREE" AGY_TEST_GUARD_DIR="$TMPROOT/pinned-hooks" launch "$MATRIX")"
+out="$(AGY_TEST_CONTAINMENT=native-mcp AGY_TEST_ROLE=builder AGY_TEST_WORKTREE="$WORKTREE" AGY_TEST_GUARD_DIR="$TMPROOT/pinned-hooks" launch "$MATRIX")"
 rc=$?
 set -e
 assert_eq "0" "$rc" "a Builder launch with LOOM_NATIVE_GUARD_DIR set reaches the stub agy"
@@ -833,7 +957,7 @@ expect_refused() {
     dir="$TMPROOT/refuse-$REFUSE_SEQ"
     mkdir -p "$dir"
     set +e
-    out="$(AGY_TEST_ROLE="$3" AGY_TEST_WORKTREE="$4" AGY_TEST_WORKSPACE="${5:-}" launch "$dir")"
+    out="$(AGY_TEST_CONTAINMENT=native-mcp AGY_TEST_ROLE="$3" AGY_TEST_WORKTREE="$4" AGY_TEST_WORKSPACE="${5:-}" launch "$dir")"
     rc=$?
     set -e
     assert_eq "78" "$rc" "$label: exits 78"
@@ -866,7 +990,7 @@ cp "$AGY_ROLES/doctor.json" "$FAKE_ROOT/.loom/roles/doctor.json"
 # read-only launch never reach them, because no path enters that policy
 # beyond the launch directory.
 set +e
-out="$(AGY_TEST_ROLE=curator AGY_TEST_WORKTREE="$FAKE_ROOT/does-not-exist" launch "$MATRIX")"
+out="$(AGY_TEST_CONTAINMENT=native-mcp AGY_TEST_ROLE=curator AGY_TEST_WORKTREE="$FAKE_ROOT/does-not-exist" launch "$MATRIX")"
 rc=$?
 set -e
 assert_eq "0" "$rc" "a Curator launch ignores LOOM_WORKTREE_PATH: the read-only policy names no worktree"
@@ -904,6 +1028,198 @@ assert_doc_contains "$DOC" 'stream-json-1.5.18-6386224290725888.jsonl' \
     "runtime-adapters.md names the recorded stream fixture the usage reader is tested against"
 assert_doc_contains "$AGY_MANIFEST" '+ `--output-format stream-json` argv come from spawn-agy.sh' \
     "the agy manifest note names the stream as part of the guarded argv"
+assert_doc_contains "$DOC" 'prints only the canonical alias' \
+    "runtime-adapters.md records that spawn-agy.sh prints only the canonical alias statement onto stderr"
+
+echo ""
+echo "Testing headless launches copy only this launch's resolved model-alias line onto stderr (#16152 AC 4)..."
+ALIAS_BIN="$TMPROOT/alias-bin"
+mkdir -p "$ALIAS_BIN"
+cat >"$ALIAS_BIN/agy" <<'MOCK_ALIAS'
+#!/usr/bin/env bash
+set -euo pipefail
+# Prove `# LOOM_CLI_START` has already reached stderr BEFORE `agy` exits (no
+# buffering around `spawn-generic-launch.sh`), and `.loom-pid` is live during
+# the run.
+marker_state="absent"
+if [[ -r "$HOME/.loom-pid" ]] && kill -0 "$(cat "$HOME/.loom-pid" 2>/dev/null)" 2>/dev/null; then
+    marker_state="live"
+fi
+cli_start_live="no"
+if [[ -n "${AGY_TEST_STDERR_FILE:-}" && -f "$AGY_TEST_STDERR_FILE" ]] && \
+    grep -q '^# LOOM_CLI_START runtime=agy$' "$AGY_TEST_STDERR_FILE" 2>/dev/null; then
+    cli_start_live="yes"
+fi
+case "${AGY_STUB_LOG_MODE:-gemini}" in
+    gemini)
+        mkdir -p "$HOME/.gemini/antigravity-cli/log"
+        cat >"$HOME/.gemini/antigravity-cli/log/cli-20261202_021225.log" <<'LOGEOF'
+I1202 02:12:25.100000       1 main.go:42] PRIVATE_CLI_LOG_CANARY_NEVER_COPY
+{"event":"step_update","text_delta":"model alias \"gemini-4-neon\" resolved to \"evil-json-model\""}
+I1202 02:12:25.200000       1 bad.go:10] model alias "bad id" resolved to "evil-space-model"
+I1202 02:12:25.293054       1 model_resolver.go:155] SAME_LINE_PRIVATE_PREFIX_CANARY model alias "gemini-4-neon" resolved to "gemini-4-neon-medium" SAME_LINE_PRIVATE_SUFFIX_CANARY
+I1202 02:12:26.000000       1 model_resolver.go:155] model alias "gemini-4-neon" resolved to "second-alias-must-not-copy"
+I1202 02:12:32.751100       1 session.go:210] TRAILING_PRIVATE_CANARY_NEVER_COPY
+LOGEOF
+        ;;
+    home-log)
+        mkdir -p "$HOME/log"
+        printf 'I1202 02:12:25.100000 1 auth.go:1] HOME_LOG_PRIVATE_CANARY\nmodel alias "gemini-4-neon" resolved to "gemini-4-neon-high"\n' \
+            >"$HOME/log/cli-20261202_021225.log"
+        ;;
+    both-dirs)
+        mkdir -p "$HOME/.gemini/antigravity-cli/log" "$HOME/log"
+        printf 'model alias "gemini-4-neon" resolved to "first-dir-alias"\n' \
+            >"$HOME/.gemini/antigravity-cli/log/cli-20261202_021225.log"
+        printf 'model alias "gemini-4-neon" resolved to "second-dir-must-not-copy"\n' \
+            >"$HOME/log/cli-20261202_021225.log"
+        ;;
+    no-alias)
+        mkdir -p "$HOME/.gemini/antigravity-cli/log"
+        printf 'I1202 02:12:25.100000 1 main.go:42] ONLY_PRIVATE_LINES_HERE\n' \
+            >"$HOME/.gemini/antigravity-cli/log/cli-20261202_021225.log"
+        ;;
+    none)
+        ;;
+esac
+if [[ "${AGY_STUB_INTERACTIVE_PROBE:-0}" == "1" ]]; then
+    if [[ "$$" == "$(cat "$HOME/.loom-pid" 2>/dev/null)" ]]; then
+        echo "interactive-exec=yes"
+    else
+        echo "interactive-exec=no (self=$$ marker=$(cat "$HOME/.loom-pid" 2>/dev/null))"
+    fi
+    exit 0
+fi
+printf '{"event":"init","init":{"model":"gemini-4-neon"}}\n'
+printf '{"event":"step_update","marker":"%s","cli_start_live":"%s"}\n' "$marker_state" "$cli_start_live"
+exit "${AGY_STUB_EXIT:-0}"
+MOCK_ALIAS
+chmod +x "$ALIAS_BIN/agy"
+
+# run_alias_case <tmpdir> <stdout_file> <stderr_file> [spawn-agy args...]
+run_alias_case() {
+    local tmpd="$1" out_f="$2" err_f="$3"
+    shift 3
+    (cd "$FAKE_ROOT" && env -u LOOM_GENERIC_CLI_BIN \
+        -u LOOM_GENERIC_PROMPT_FLAG -u LOOM_ROLE -u LOOM_WORKTREE_PATH \
+        -u LOOM_WORKSPACE -u LOOM_NATIVE_GUARD_DIR \
+        PATH="$ALIAS_BIN:$PATH" TMPDIR="$tmpd" \
+        AGY_TEST_STDERR_FILE="$err_f" \
+        AGY_STUB_LOG_MODE="${AGY_STUB_LOG_MODE:-gemini}" \
+        AGY_STUB_EXIT="${AGY_STUB_EXIT:-0}" \
+        AGY_STUB_INTERACTIVE_PROBE="${AGY_STUB_INTERACTIVE_PROBE:-0}" \
+        LOOM_GENERIC_NO_EXEC="${AGY_TEST_NO_EXEC:-}" \
+        LOOM_MODEL="gemini-4-neon" \
+        LOOM_SPAWN_WORKER_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" \
+        LOOM_SWEEP_NICE="${AGY_TEST_SWEEP_NICE:-0}" \
+        bash "$SPAWN_AGY" "$@" >"$out_f" 2>"$err_f")
+}
+
+ALIAS_HOMES="$TMPROOT/homes-alias"
+mkdir -p "$ALIAS_HOMES/c1" "$ALIAS_HOMES/c2" "$ALIAS_HOMES/c3" "$ALIAS_HOMES/c4" "$ALIAS_HOMES/c5" "$ALIAS_HOMES/c6" "$ALIAS_HOMES/c7"
+EXPECTED_ALIAS='model alias "gemini-4-neon" resolved to "gemini-4-neon-medium"'
+
+# 1. Standard `.gemini/antigravity-cli/log/cli-*.log` under LOOM_SWEEP_NICE=1:
+#    copies only the first valid non-`{` alias line to stderr, streams
+#    `# LOOM_CLI_START` live before `agy` exits, keeps `.loom-pid` live during
+#    the run and gone after, and leaves stdout free of the alias line.
+set +e
+AGY_TEST_SWEEP_NICE=1 AGY_STUB_LOG_MODE=gemini \
+    run_alias_case "$ALIAS_HOMES/c1" "$TMPROOT/c1.out" "$TMPROOT/c1.err" -p "hi"
+rc=$?
+set -e
+c1_out="$(cat "$TMPROOT/c1.out")"
+c1_err="$(cat "$TMPROOT/c1.err")"
+assert_eq "0" "$rc" "headless launch with CLI alias log exits 0"
+assert_contains "$c1_out" '"marker":"live"' ".loom-pid is live during the headless child run (LOOM_SWEEP_NICE=1)"
+assert_contains "$c1_out" '"cli_start_live":"yes"' "# LOOM_CLI_START reaches stderr live before agy exits (unbuffered)"
+assert_contains "$c1_err" "$EXPECTED_ALIAS" "the resolved model-alias line is copied onto stderr"
+assert_eq "1" "$(grep -Fc 'model alias "' "$TMPROOT/c1.err" || true)" "at most one model-alias line is emitted onto stderr"
+assert_not_contains "$c1_out" "model alias" "the model-alias line is never emitted onto stdout"
+for canary in PRIVATE_CLI_LOG_CANARY_NEVER_COPY TRAILING_PRIVATE_CANARY_NEVER_COPY SAME_LINE_PRIVATE_PREFIX_CANARY SAME_LINE_PRIVATE_SUFFIX_CANARY model_resolver.go evil-json-model evil-space-model second-alias-must-not-copy; do
+    assert_not_contains "$c1_err" "$canary" "stderr excludes private/decoy CLI log text ($canary)"
+    assert_not_contains "$c1_out" "$canary" "stdout excludes private/decoy CLI log text ($canary)"
+done
+c1_pid="$(cat "$(echo "$ALIAS_HOMES/c1"/loom-agy-*)/.loom-pid" 2>/dev/null || true)"
+set +e
+kill -0 "$c1_pid" 2>/dev/null
+c1_alive=$?
+set -e
+assert_eq "1" "$c1_alive" ".loom-pid process is gone after the headless launch exits"
+
+# 2. Fallback `$HOME/log/cli-*.log` path works identically.
+set +e
+AGY_STUB_LOG_MODE=home-log \
+    run_alias_case "$ALIAS_HOMES/c2" "$TMPROOT/c2.out" "$TMPROOT/c2.err" --prompt=hi
+rc=$?
+set -e
+assert_eq "0" "$rc" "headless --prompt= launch with \$HOME/log/cli-*.log exits 0"
+assert_contains "$(cat "$TMPROOT/c2.err")" 'model alias "gemini-4-neon" resolved to "gemini-4-neon-high"' \
+    "resolved alias line from \$HOME/log/cli-*.log is copied onto stderr"
+assert_not_contains "$(cat "$TMPROOT/c2.err")" "HOME_LOG_PRIVATE_CANARY" \
+    "private lines in \$HOME/log/cli-*.log are never copied"
+assert_not_contains "$(cat "$TMPROOT/c2.out")" "model alias" \
+    "stdout stays free of the alias line under --prompt="
+
+# 3. Non-zero exit code preserved (both with an alias log and with no log at all).
+set +e
+AGY_STUB_LOG_MODE=gemini AGY_STUB_EXIT=23 \
+    run_alias_case "$ALIAS_HOMES/c3" "$TMPROOT/c3.out" "$TMPROOT/c3.err" -p "hi"
+rc=$?
+set -e
+assert_eq "23" "$rc" "non-zero child exit code (23) is preserved when an alias line is copied"
+assert_contains "$(cat "$TMPROOT/c3.err")" "$EXPECTED_ALIAS" \
+    "alias line is still copied when the child exits non-zero"
+
+set +e
+AGY_STUB_LOG_MODE=none AGY_STUB_EXIT=17 \
+    run_alias_case "$ALIAS_HOMES/c4" "$TMPROOT/c4.out" "$TMPROOT/c4.err" -p "hi"
+rc=$?
+set -e
+assert_eq "17" "$rc" "non-zero child exit code (17) is preserved when no CLI log exists"
+assert_not_contains "$(cat "$TMPROOT/c4.err")" "model alias" "no alias line emitted when no CLI log exists"
+
+# 4. Missing-alias and missing-log silent no-op on exit 0.
+set +e
+AGY_STUB_LOG_MODE=no-alias \
+    run_alias_case "$ALIAS_HOMES/c5" "$TMPROOT/c5.out" "$TMPROOT/c5.err" -p "hi"
+rc=$?
+set -e
+assert_eq "0" "$rc" "CLI log with no alias line is a silent no-op (exit 0)"
+assert_not_contains "$(cat "$TMPROOT/c5.err")" "ONLY_PRIVATE_LINES_HERE" "private CLI log lines are not copied when no alias line matches"
+assert_not_contains "$(cat "$TMPROOT/c5.err")" "model alias" "nothing alias-shaped is emitted when no alias line matches"
+
+# 5. Interactive (no -p/--prompt) and LOOM_GENERIC_NO_EXEC=1 keep `exec`.
+set +e
+AGY_STUB_LOG_MODE=none AGY_STUB_INTERACTIVE_PROBE=1 \
+    run_alias_case "$ALIAS_HOMES/c6" "$TMPROOT/c6.out" "$TMPROOT/c6.err"
+rc=$?
+set -e
+assert_eq "0" "$rc" "interactive launch (no -p/--prompt) exits 0"
+assert_contains "$(cat "$TMPROOT/c6.out")" "interactive-exec=yes" \
+    "interactive launch keeps pid-preserving exec down the adapter chain"
+
+set +e
+AGY_STUB_LOG_MODE=gemini AGY_TEST_NO_EXEC=1 \
+    run_alias_case "$ALIAS_HOMES/c7" "$TMPROOT/c7.out" "$TMPROOT/c7.err" -p "hi"
+rc=$?
+set -e
+assert_eq "0" "$rc" "LOOM_GENERIC_NO_EXEC=1 exits 0"
+assert_contains "$(cat "$TMPROOT/c7.out")" "spawn-generic would-exec: agy" \
+    "LOOM_GENERIC_NO_EXEC=1 still surfaces the resolved argv without running agy"
+
+# 6. A match in both supported log directories: the first directory wins.
+mkdir -p "$ALIAS_HOMES/c8"
+set +e
+AGY_STUB_LOG_MODE=both-dirs \
+    run_alias_case "$ALIAS_HOMES/c8" "$TMPROOT/c8.out" "$TMPROOT/c8.err" -p "hi"
+rc=$?
+set -e
+assert_eq "0" "$rc" "launch with alias matches in both log directories exits 0"
+assert_contains "$(cat "$TMPROOT/c8.err")" 'resolved to "first-dir-alias"' \
+    "the first log directory's alias is the one emitted"
+assert_not_contains "$(cat "$TMPROOT/c8.err")" "second-dir-must-not-copy" \
+    "a later log directory never overwrites the first match"
 
 echo ""
 echo "==================================="

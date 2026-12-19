@@ -233,10 +233,6 @@ pub fn run_with(payload: &Payload, dest: &Path, dry_run: bool) -> Result<Report>
         .iter()
         .map(|skip| match &skip.why {
             SkipReason::Unusable(why) => format!("{} ({why})", skip.path),
-            SkipReason::NoInstallDate => format!(
-                "{} (records no install date, so it is not re-rendered; reinstall to refresh it)",
-                skip.path
-            ),
             SkipReason::MalformedMarkers(why) => format!(
                 "{} (NOT refreshed: {why}; fix its BEGIN/END markers by hand and resync again)",
                 skip.path

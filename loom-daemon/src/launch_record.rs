@@ -280,6 +280,63 @@ pub fn step_log_path(
         .join(format!("step-{role}-{item}.log"))
 }
 
+/// Whether `path` is a Loom launch log a log-reading usage module may open: a
+/// `sweep-issue-<digits>.log` ([`sweep_log_path`]), `role-<name>.log`, or
+/// `step-<role>-<digits>.log` ([`step_log_path`]) whose parent directory is
+/// `logs` inside a `.loom` directory. Everything else — any provider's own
+/// state or credential tree included — is refused before any open.
+///
+/// Lives beside [`sweep_log_path`] and [`step_log_path`] so every log-reading
+/// usage module (`pi_usage`, `agy_usage`) shares one canonical gate without
+/// importing a sibling `*_usage` reader, and so a future log-shape change
+/// cannot drift away from the gate the way #11898 did before #16164.
+#[must_use]
+pub fn is_launch_log_path(path: &std::path::Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let in_loom_logs = parent.file_name().is_some_and(|n| n == "logs")
+        && parent
+            .parent()
+            .and_then(std::path::Path::file_name)
+            .is_some_and(|n| n == ".loom");
+    if !in_loom_logs {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(stem) = name.strip_suffix(".log") else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if let Some(issue) = stem.strip_prefix("sweep-issue-") {
+        return digits(issue);
+    }
+    if let Some(role) = stem.strip_prefix("role-") {
+        return is_name_segment(role);
+    }
+    if let Some(step) = stem.strip_prefix("step-") {
+        // Split at the LAST `-`, so a role that itself contains one still
+        // parses whole; the item is always the digit-only tail.
+        let Some((role, item)) = step.rsplit_once('-') else {
+            return false;
+        };
+        return is_name_segment(role) && digits(item);
+    }
+    false
+}
+
+/// A role-shaped log-name segment: non-empty, and only the characters a role
+/// name is written with — which also rules out every path separator and dot,
+/// so no `..` can ride in through a name.
+fn is_name_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Parse the credential attribution out of a per-sweep log's `contents`,
 /// scanning only the region at/after this dispatch's header (`header_anchor`,
 /// e.g. `sweep_id=<id>`).
@@ -910,6 +967,64 @@ mod tests {
             .ends_with(".loom/logs/step-builder-42.log"));
         assert!(step_log_path(root, 7, crate::step_role::StepRole::ChampionMerge)
             .ends_with(".loom/logs/step-champion_merge-7.log"));
+    }
+
+    #[test]
+    fn is_launch_log_path_accepts_every_constructed_log_path() {
+        let root = std::path::Path::new("/w/loom");
+        assert!(is_launch_log_path(&sweep_log_path(root, 1)));
+        assert!(is_launch_log_path(&sweep_log_path(root, 16541)));
+        for role in crate::step_role::StepRole::ALL {
+            let path = step_log_path(root, 16541, role);
+            assert!(is_launch_log_path(&path), "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn is_launch_log_path_admits_canonical_shapes_and_refuses_decoys() {
+        let logs = std::path::Path::new("/w/loom/.loom/logs");
+        for accepted in [
+            "sweep-issue-8594.log",
+            "role-curator.log",
+            "role-judge_2.log",
+            "role-custom-role.log",
+            "step-builder-16164.log",
+            "step-judge-7.log",
+            "step-champion_promote-7.log",
+            "step-champion_merge-7.log",
+            "step-custom-role-7.log",
+        ] {
+            assert!(is_launch_log_path(&logs.join(accepted)), "{accepted}");
+        }
+        for refused in [
+            // right directory, wrong name / malformed shape / traversal / wrong extension
+            logs.join("auth.json"),
+            logs.join("settings.json"),
+            logs.join("sweep-issue-.log"),
+            logs.join("sweep-issue-12a.log"),
+            logs.join("sweep-issue-1.log.bak"),
+            logs.join("role-.log"),
+            logs.join("role-../../x.log"),
+            logs.join("step-builder.log"),
+            logs.join("step-builder-.log"),
+            logs.join("step--1.log"),
+            logs.join("step-builder-x.log"),
+            logs.join("step-..-1.log"),
+            logs.join("step-builder-1.log.bak"),
+            logs.join("step-builder-1.jsonl"),
+            logs.join("daemon.log"),
+            // right name, wrong directory
+            std::path::PathBuf::from("/w/loom/logs/sweep-issue-1.log"),
+            std::path::PathBuf::from("/w/loom/.loom/sweep-issue-1.log"),
+            std::path::PathBuf::from("/w/loom/logs/role-curator.log"),
+            std::path::PathBuf::from("/w/loom/.loom/role-curator.log"),
+            std::path::PathBuf::from("/w/loom/logs/step-builder-1.log"),
+            std::path::PathBuf::from("/w/loom/.loom/step-builder-1.log"),
+            std::path::PathBuf::from("sweep-issue-1.log"),
+            std::path::PathBuf::from("/sweep-issue-1.log"),
+        ] {
+            assert!(!is_launch_log_path(&refused), "{}", refused.display());
+        }
     }
 
     // ========================================================================

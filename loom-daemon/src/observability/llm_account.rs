@@ -13,6 +13,10 @@
 //! Codex also keeps [`CODEX_KEY`], #15291's original key, as a transition
 //! alias carrying the identical value.
 //!
+//! [`POOL_KEY`] (#16598) is narrower: the API-key pool's own selection, which
+//! a subscription launch never carries, so a provider-exhausted attempt can
+//! be counted per API account.
+//!
 //! The seat is the account **resolved for the child**, never the launcher's
 //! own environment: a name the launcher merely inherited may name a seat the
 //! pool is about to refuse. Most launches resolve before their spans open (the
@@ -33,6 +37,14 @@ pub const KEY: &str = "llm.account";
 /// #15291's original Codex-only key, kept beside [`KEY`] on Codex spans with
 /// the same value while consumers move over.
 pub const CODEX_KEY: &str = "loom.codex.account";
+/// `loom.pool.key` (#16598): the label of the API-key pool account a launch
+/// selected. [`KEY`] names whichever seat the launch resolved — a Claude or
+/// Codex subscription seat included — so it cannot group provider-exhausted
+/// attempts by API account; this key names the API-key pool's selection
+/// alone, and is absent for every other credential source. The launcher
+/// stamps it on the `loom.runtime.run` span; the journal copies it onto the
+/// `loom.role_attempt` above at the close (`trace::journal::role_model`).
+pub const POOL_KEY: &str = "loom.pool.key";
 
 /// The seat for a launch, when `account` is a valid name.
 #[must_use]
@@ -50,6 +62,14 @@ pub fn stamp(attributes: &mut TraceAttributes, runtime: &str, account: Option<&s
         if runtime == "codex" {
             attributes.insert(CODEX_KEY.into(), name);
         }
+    }
+}
+
+/// Stamp [`POOL_KEY`] on a launch's attributes: the API-key pool label the
+/// launch selected, and nothing else. No-op for an invalid or empty name.
+pub fn stamp_pool_key(attributes: &mut TraceAttributes, account: Option<&str>) {
+    if let Some(label) = seat(account) {
+        attributes.insert(POOL_KEY.into(), label);
     }
 }
 
@@ -80,6 +100,19 @@ pub fn agreed<'a>(launches: impl IntoIterator<Item = &'a TraceAttributes>) -> Op
     agreed_under(launches, KEY)
 }
 
+/// Whether `tokens.cacheAffinity` matched its preferred account (`"true"` /
+/// `"false"`), stamped on `loom.runtime.run` at seat draw and propagated to
+/// `loom.runtime.usage`. Absent when affinity was disabled or pinned.
+pub const CACHE_AFFINITY_HIT_KEY: &str = "loom.tokens.cache_affinity_hit";
+
+/// Stamp [`CACHE_AFFINITY_HIT_KEY`] on a launch's attributes (`"true"` /
+/// `"false"`). No-op when prompt-cache affinity was inactive or bypassed.
+pub fn stamp_cache_affinity_hit(attributes: &mut TraceAttributes, hit: Option<bool>) {
+    if let Some(hit) = hit {
+        attributes.insert(CACHE_AFFINITY_HIT_KEY.into(), if hit { "true" } else { "false" }.into());
+    }
+}
+
 /// Stamp the seats `launches` agree on onto a usage span's attributes, each
 /// key on its own terms.
 pub fn stamp_agreed<'a>(
@@ -87,7 +120,7 @@ pub fn stamp_agreed<'a>(
     launches: impl IntoIterator<Item = &'a TraceAttributes>,
 ) {
     let launches: Vec<&TraceAttributes> = launches.into_iter().collect();
-    for key in [KEY, CODEX_KEY] {
+    for key in [KEY, CODEX_KEY, CACHE_AFFINITY_HIT_KEY] {
         if let Some(name) = agreed_under(launches.iter().copied(), key) {
             attributes.insert(key.into(), name);
         }
@@ -102,11 +135,23 @@ pub fn stamp_agreed<'a>(
 /// launched under is annotated. Best-effort: an untraced launch, a span that
 /// is already closed or an unreadable journal leaves the seat unstamped.
 pub fn record_drawn_seat(root: &Path, runtime: &str, account: &str) {
+    record_drawn_seat_with_affinity(root, runtime, account, None);
+}
+
+/// Same as [`record_drawn_seat`], also stamping `loom.tokens.cache_affinity_hit`
+/// when prompt-cache affinity was active for this draw.
+pub fn record_drawn_seat_with_affinity(
+    root: &Path,
+    runtime: &str,
+    account: &str,
+    cache_affinity_hit: Option<bool>,
+) {
     let Some((journal, _, launch)) = super::lifecycle::inherited_context(root) else {
         return;
     };
     let mut attributes = TraceAttributes::new();
     stamp(&mut attributes, runtime, Some(account));
+    stamp_cache_affinity_hit(&mut attributes, cache_affinity_hit);
     if attributes.is_empty() {
         return;
     }

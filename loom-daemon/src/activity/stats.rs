@@ -619,8 +619,10 @@ mod tests {
         Ok(())
     }
 
-    /// #13100: a quality row recorded through `record_quality_from_output`
-    /// with a real input id must join to its `agent_inputs` row.
+    /// #13100: a historical `quality_metrics` row joined on a real input id
+    /// must reach its `agent_inputs` row. The row is seeded directly: the
+    /// terminal-output recorder that used to write it was retired (#15568),
+    /// and `loom-daemon stats` still reads rows that predate it.
     #[test]
     fn test_quality_from_output_joins_effectiveness_rows() -> rusqlite::Result<()> {
         let (conn, _temp_dir) = setup_test_db()?;
@@ -630,10 +632,11 @@ mod tests {
             [],
         )?;
         let input_id: i64 = conn.last_insert_rowid();
-        let output = "running 2 tests\ntest result: ok. 2 passed; 0 failed; 0 ignored\n";
-        let recorded = super::super::quality::record_quality_from_output(&conn, input_id, output)
-            .expect("record quality");
-        assert!(recorded.is_some());
+        conn.execute(
+            r"INSERT INTO quality_metrics (input_id, timestamp, tests_passed, tests_failed, tests_skipped, test_runner)
+              VALUES (?1, datetime('now'), 2, 0, 0, 'cargo')",
+            [input_id],
+        )?;
 
         let rows = query_effectiveness_rows(&conn, Some("builder"), "all", false)?;
         assert_eq!(rows.len(), 1);

@@ -2,6 +2,8 @@
 //! Other worktree-cleaning callers use best-effort probes with different semantics.
 
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 
 #[cfg(unix)]
 pub(super) fn pid_alive(pid: u32) -> Option<bool> {
@@ -58,6 +60,17 @@ fn unrestricted_proc_mount(mounts: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 pub(super) fn scan_proc(procfs: &Path, root: &Path) -> Option<bool> {
+    scan_proc_with(procfs, root, |path| std::fs::read_link(path))
+}
+
+/// [`scan_proc`] with only the `cwd` read replaced, so a test can deny it
+/// without a process the test user cannot inspect.
+#[cfg(target_os = "linux")]
+fn scan_proc_with(
+    procfs: &Path,
+    root: &Path,
+    read_cwd: impl Fn(&Path) -> std::io::Result<PathBuf>,
+) -> Option<bool> {
     use std::io::ErrorKind::NotFound;
     let mut saw_process = false;
     for entry in std::fs::read_dir(procfs).ok()? {
@@ -67,7 +80,7 @@ pub(super) fn scan_proc(procfs: &Path, root: &Path) -> Option<bool> {
         }
         saw_process = true;
         let process = entry.path();
-        match process_uses_root(&process, root) {
+        match process_uses_root(&process, root, &read_cwd) {
             Ok(true) => return Some(true),
             Ok(false) => {}
             Err(e) if e.kind() == NotFound && matches!(process.try_exists(), Ok(false)) => {}
@@ -78,8 +91,12 @@ pub(super) fn scan_proc(procfs: &Path, root: &Path) -> Option<bool> {
 }
 
 #[cfg(target_os = "linux")]
-fn process_uses_root(process: &Path, root: &Path) -> std::io::Result<bool> {
-    match std::fs::read_link(process.join("cwd")) {
+fn process_uses_root(
+    process: &Path,
+    root: &Path,
+    read_cwd: &dyn Fn(&Path) -> std::io::Result<PathBuf>,
+) -> std::io::Result<bool> {
+    match read_cwd(&process.join("cwd")) {
         Ok(cwd) if cwd.starts_with(root) => return Ok(true),
         Ok(_) => {}
         // An exited child awaiting its parent's wait() keeps its /proc entry
@@ -411,6 +428,23 @@ mod tests {
         std::fs::remove_dir_all(zombie.join("task/43")).unwrap();
         symlink(root.join("build.log"), idle.join("fd/5")).unwrap();
         assert_eq!(scan_proc(&procfs, &root), Some(true));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_scan_is_inconclusive_when_another_users_cwd_is_permission_denied() {
+        use std::io::{Error, ErrorKind::PermissionDenied};
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("candidate");
+        let procfs = tmp.path().join("proc");
+        let idle = procfs.join("40");
+        std::fs::create_dir_all(idle.join("fd")).unwrap();
+        symlink(tmp.path(), idle.join("cwd")).unwrap();
+        symlink(tmp.path().join("worker"), idle.join("exe")).unwrap();
+        std::fs::write(idle.join("maps"), "100-200 rw-p 0 00:00 0 [heap]\n").unwrap();
+        assert_eq!(scan_proc(&procfs, &root), Some(false));
+        assert_eq!(scan_proc_with(&procfs, &root, |_| Err(Error::from(PermissionDenied))), None);
     }
 
     #[test]

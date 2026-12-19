@@ -495,57 +495,6 @@ impl TerminalManager {
         Ok(())
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::unused_self)]
-    pub fn get_terminal_output(
-        &self,
-        id: &TerminalId,
-        start_byte: Option<usize>,
-    ) -> Result<(Vec<u8>, usize)> {
-        use std::fs;
-        use std::io::{Read, Seek};
-
-        // Use config_id directly for filename
-        let output_file = format!("/tmp/loom-{id}.out");
-        log::debug!("Reading terminal output from: {output_file}");
-
-        let mut file = match fs::File::open(&output_file) {
-            Ok(f) => f,
-            Err(e) => {
-                // File doesn't exist yet, return empty
-                log::debug!("Output file doesn't exist yet: {e}");
-                return Ok((Vec::new(), 0));
-            }
-        };
-
-        // Get file size
-        let metadata = file.metadata()?;
-        let file_size = metadata.len() as usize;
-        log::debug!("Output file size: {file_size} bytes");
-
-        // If start_byte is specified, seek to that position and read from there
-        let bytes_to_read = if let Some(start) = start_byte {
-            if start >= file_size {
-                // No new data
-                log::debug!("No new data (start_byte={start} >= file_size={file_size})");
-                return Ok((Vec::new(), file_size));
-            }
-            file.seek(std::io::SeekFrom::Start(start as u64))?;
-            let bytes = file_size - start;
-            log::debug!("Seeking to byte {start} and reading {bytes} bytes");
-            file_size - start
-        } else {
-            // Read entire file
-            log::debug!("Reading entire file ({file_size} bytes)");
-            file_size
-        };
-
-        let mut buffer = vec![0u8; bytes_to_read];
-        file.read_exact(&mut buffer)?;
-        log::debug!("Read {len} bytes successfully", len = buffer.len());
-
-        Ok((buffer, file_size))
-    }
-
     /// Restore terminals from existing tmux sessions.
     ///
     /// By default (no filter), imports ALL `loom-*` sessions for backward compatibility.
@@ -782,63 +731,6 @@ impl TerminalManager {
         }
 
         Ok(cleaned)
-    }
-
-    /// Check if a tmux session exists for the given terminal ID
-    pub fn has_tmux_session(&self, id: &TerminalId) -> Result<bool> {
-        log::info!("🔍 has_tmux_session called for terminal id: '{id}'");
-        log::info!(
-            "📋 Registry has {} terminals: {:?}",
-            self.terminals.len(),
-            self.terminals.keys().collect::<Vec<_>>()
-        );
-
-        // First check if we have this terminal registered
-        if let Some(info) = self.terminals.get(id) {
-            // Terminal is registered - check its specific tmux session
-            log::info!(
-                "✅ Terminal '{}' found in registry, checking session: '{}'",
-                id,
-                info.tmux_session
-            );
-            let output = Command::new("tmux")
-                .args(["-L", "loom"])
-                .args(["has-session", "-t", &info.tmux_session])
-                .output()?;
-
-            let result = output.status.success();
-            log::info!("📊 tmux has-session result for '{}': {}", info.tmux_session, result);
-            return Ok(result);
-        }
-
-        // Terminal not registered yet - check if ANY loom session with this ID exists
-        // This handles the race condition where frontend creates state before daemon registers
-        log::warn!("⚠️  Terminal '{id}' NOT found in registry, checking tmux sessions directly");
-
-        let output = Command::new("tmux")
-            .args(["-L", "loom"])
-            .args(["list-sessions", "-F", "#{session_name}"])
-            .output()?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            Self::handle_tmux_error(&stderr, "has_tmux_session");
-
-            return Ok(false);
-        }
-
-        let sessions = String::from_utf8_lossy(&output.stdout);
-        let prefix = format!("loom-{id}-");
-
-        // Check if any session matches our terminal ID prefix
-        let has_session = sessions.lines().any(|s| s.starts_with(&prefix));
-
-        log::debug!(
-            "Terminal {id} tmux session check (unregistered): {}",
-            if has_session { "found" } else { "not found" }
-        );
-
-        Ok(has_session)
     }
 }
 

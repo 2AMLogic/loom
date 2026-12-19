@@ -102,6 +102,7 @@ fn tick(runtime: &str) -> String {
         None,
         None,
         None,
+        &mut crate::role_runner::launch::TickOutput::default(),
     );
     std::env::remove_var("LOOM_LLM_GATEWAY_URL");
     std::env::remove_var("LOOM_LLM_GATEWAY_VK");

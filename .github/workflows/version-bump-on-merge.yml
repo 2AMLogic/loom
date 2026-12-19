@@ -41,12 +41,16 @@ name: Version Bump on Merge
 # and event_name push / schedule / workflow_dispatch. No secret is read here.
 # There is no fallback to a direct push: a refusal fails the run red.
 #
-# Two jobs, because every step of a job holding `id-token: write` can mint a
+# Three jobs, because every step of a job holding `id-token: write` can mint a
 # token for that audience (PR review of 2AMLogic/2am#4621). `bump-version`
 # needs the toolchain actions (cargo and npm regenerate the lockfiles) and
 # gets no id-token; `publish` has `id-token: write` and runs NO action at all,
 # only its own shell: it clones main with plain git, re-runs the cadence gate,
-# applies the computed bump and calls the publisher.
+# applies the computed bump and calls the publisher; `notify-failure` (#16320)
+# runs only when `bump-version` or `publish` fails (`if: failure()`), has its
+# own `issues: write` + `actions: read` permissions and NO `id-token`, and
+# invokes `scripts/version-bump-notify-failure.sh` to open or update one
+# deduplicated tracking issue per failure streak.
 #
 # Releasing is not this workflow's job (#10826): a version in a bump commit is
 # released only if that commit, or a later `main` commit carrying the same
@@ -59,8 +63,9 @@ name: Version Bump on Merge
 # every `defaults/` merge cut a version (52 bumps, ~955 workflow runs in one
 # day), each bump commit its own `main` CI run plus a release. Now merges
 # inside the window just accumulate, unreleased; scripts/version-bump-gate.sh
-# decides, from local git history only (no forge calls: this workflow makes
-# no `gh` call at all and is off the bypass ledger), whether this run bumps:
+# decides, from local git history only (no forge calls on the normal path;
+# failure notification is delegated to `scripts/version-bump-notify-failure.sh`
+# so this workflow file stays off the bypass ledger), whether this run bumps:
 #   push              bump if the window has elapsed, else `deferred:` (exit 0)
 #   schedule (hourly) the catch-up for a quiet day: bump if the window has
 #                     elapsed AND a release path changed since the last bump
@@ -423,3 +428,34 @@ jobs:
           done
 
           die "no publish after $attempts attempts -- main kept moving or the publisher kept failing"
+
+  # Raises a single deduplicated tracking issue when `bump-version` or
+  # `publish` fails, so a broken bump pipeline cannot fail silently all day
+  # (#16320). Separate from `publish` so the OIDC-holding job keeps its
+  # minimal, action-free surface: this job has NO `id-token` and NO
+  # `contents: write`. On deferred/nothing/green/cancelled runs `failure()`
+  # is false and this job is skipped at zero cost.
+  notify-failure:
+    name: Notify on version bump failure
+    needs: [bump-version, publish]
+    if: failure()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts/version-bump-notify-failure.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Open or update failure tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          bash scripts/version-bump-notify-failure.sh

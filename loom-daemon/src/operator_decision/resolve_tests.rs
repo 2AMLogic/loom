@@ -1,7 +1,7 @@
 use super::*;
 use crate::comment_trust::TrustPolicy;
 use crate::forge_identity::FleetLogins;
-use crate::operator_decision::resolution::tests::body;
+use crate::operator_decision::resolution::tests::{body, graphql_history};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -14,6 +14,7 @@ struct State {
     comments: Vec<(u64, Value)>,
     /// The body's edit history, any order (the fallback sorts it).
     history: Vec<BodyEdit>,
+    permissions: HashMap<(String, String), String>,
     /// Author JSON stamped on a comment this fake posts.
     poster: Value,
     log: Vec<String>,
@@ -42,6 +43,13 @@ impl ResolveForge for Fake {
         let mut s = self.0.borrow_mut();
         s.log.push("history".into());
         Ok(s.history.clone())
+    }
+    fn collaborator_permission(&mut self, repo: &str, login: &str) -> Option<String> {
+        self.0
+            .borrow()
+            .permissions
+            .get(&(repo.to_owned(), login.to_owned()))
+            .cloned()
     }
     fn post_comment(&mut self, issue: u64, b: &str) -> Result<(), String> {
         let mut s = self.0.borrow_mut();
@@ -318,6 +326,22 @@ fn a_ruling_that_replaced_the_block_resolves_from_the_history() {
 }
 
 #[test]
+fn resolve_recovers_a_graphql_edit_by_a_repository_writer() {
+    let s = state(operator());
+    {
+        let mut state = s.borrow_mut();
+        state.view.body = ruled_body();
+        state.history = graphql_history("repo-writer", "User", &body("w"));
+        state
+            .permissions
+            .insert(("acme/widgets".into(), "repo-writer".into()), "write".into());
+    }
+    let o = run(&s, &req("keep"), &mut yes);
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(o.out.contains("VERIFIED=true"), "{}", o.out);
+}
+
+#[test]
 fn no_block_and_no_recoverable_history_refuses_naming_the_fix() {
     let s = state(operator());
     s.borrow_mut().view.body = "just a ruling, the block is gone".into();
@@ -361,6 +385,7 @@ fn batch(items: &[(u64, &str)], dry_run: bool) -> BatchRequest {
             .iter()
             .map(|(n, opt)| ResolveItem {
                 repo: "acme/widgets".into(),
+                repo_explicit: Some(true),
                 issue: *n,
                 option: (*opt).into(),
             })
@@ -378,7 +403,7 @@ fn run_batch(
 ) -> Out {
     let (mut o, mut e) = (Vec::new(), Vec::new());
     let policy = policy();
-    let mut forge_for = |_: &str| -> Box<dyn ResolveForge> { Box::new(Fake(s.clone())) };
+    let mut forge_for = |_: &ResolveItem| -> Box<dyn ResolveForge> { Box::new(Fake(s.clone())) };
     let code = resolve_batch(&mut forge_for, &policy, req, confirm, &mut o, &mut e);
     Out {
         code,
@@ -463,11 +488,13 @@ fn parse_items_reads_lines_comments_and_blank_lines() {
         vec![
             ResolveItem {
                 repo: "acme/widgets".into(),
+                repo_explicit: Some(true),
                 issue: 7,
                 option: "keep".into()
             },
             ResolveItem {
                 repo: "other/repo".into(),
+                repo_explicit: Some(true),
                 issue: 12,
                 option: "drop".into()
             },
@@ -569,6 +596,10 @@ impl ResolveForge for MultiRepoFake {
         Ok(Vec::new())
     }
 
+    fn collaborator_permission(&mut self, _: &str, _: &str) -> Option<String> {
+        unreachable!("this forge returns an empty edit history")
+    }
+
     fn post_comment(&mut self, issue: u64, b: &str) -> Result<(), String> {
         let key = (self.repo.to_ascii_lowercase(), issue);
         let mut s = self.state.borrow_mut();
@@ -603,9 +634,9 @@ fn run_multi_batch(
 ) -> Out {
     let (mut o, mut e) = (Vec::new(), Vec::new());
     let policy = policy();
-    let mut forge_for = |repo: &str| -> Box<dyn ResolveForge> {
+    let mut forge_for = |item: &ResolveItem| -> Box<dyn ResolveForge> {
         Box::new(MultiRepoFake {
-            repo: repo.to_string(),
+            repo: item.repo.clone(),
             state: s.clone(),
         })
     };
@@ -622,6 +653,7 @@ fn multi_items(specs: &[(&str, u64, &str)]) -> Vec<ResolveItem> {
         .iter()
         .map(|(repo, issue, opt)| ResolveItem {
             repo: (*repo).to_string(),
+            repo_explicit: Some(true),
             issue: *issue,
             option: (*opt).to_string(),
         })
@@ -1123,11 +1155,13 @@ fn ledger() -> Ledger {
     Ledger { dir, store }
 }
 
-fn multi_forge(s: &Rc<RefCell<MultiRepoState>>) -> impl FnMut(&str) -> Box<dyn ResolveForge> {
+fn multi_forge(
+    s: &Rc<RefCell<MultiRepoState>>,
+) -> impl FnMut(&ResolveItem) -> Box<dyn ResolveForge> {
     let s = s.clone();
-    move |repo: &str| -> Box<dyn ResolveForge> {
+    move |item: &ResolveItem| -> Box<dyn ResolveForge> {
         Box::new(MultiRepoFake {
-            repo: repo.to_string(),
+            repo: item.repo.clone(),
             state: s.clone(),
         })
     }
@@ -1583,6 +1617,14 @@ fn a_dispatched_marker_closes_the_attested_gate_too() {
     }
 }
 
+#[test]
+fn the_attended_explicit_waiver_is_closed_by_any_dispatched_marker() {
+    assert!(attended_explicit_allowed(None));
+    for v in UNATTENDED_ENV {
+        assert!(!attended_explicit_allowed(Some(v)), "{v}");
+    }
+}
+
 // --- #16032: `--attended-session`, recording the session's ruling ---
 
 const ROUND_ID: &str = "20261126-r21";
@@ -1792,6 +1834,9 @@ impl ResolveForge for DriftingFake {
     fn body_history(&mut self, issue: u64) -> Result<Vec<BodyEdit>, String> {
         self.inner.body_history(issue)
     }
+    fn collaborator_permission(&mut self, repo: &str, login: &str) -> Option<String> {
+        self.inner.collaborator_permission(repo, login)
+    }
     fn post_comment(&mut self, issue: u64, b: &str) -> Result<(), String> {
         self.inner.post_comment(issue, b)
     }
@@ -1804,10 +1849,10 @@ impl ResolveForge for DriftingFake {
 fn a_session_run_rereads_each_item_and_refuses_one_that_changed() {
     let s = MultiRepoState::with_issues(ROUND_ISSUES, operator());
     let reads = Rc::new(RefCell::new(HashMap::new()));
-    let mut forge_for = |repo: &str| -> Box<dyn ResolveForge> {
+    let mut forge_for = |item: &ResolveItem| -> Box<dyn ResolveForge> {
         Box::new(DriftingFake {
             inner: MultiRepoFake {
-                repo: repo.to_string(),
+                repo: item.repo.clone(),
                 state: s.clone(),
             },
             drift: "acme/beta",

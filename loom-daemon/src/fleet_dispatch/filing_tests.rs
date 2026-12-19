@@ -255,38 +255,35 @@ fn the_one_shot_cli_path_emits_the_acquire_span_to_the_queue() {
         panic!("granted");
     };
 
+    let capacity = crate::observability::resolve_queue_capacity(&config);
     let queue = crate::observability::queue::DurableQueue::open(
         dir.path()
             .join(".loom/logs/filing-lock-test-ops-queue.0.jsonl"),
-        100,
+        capacity,
     );
-    let queued = queue.peek_batch(10);
-    assert_eq!(queued.len(), 1, "the acquire's span was queued: {queued:?}");
-    let crate::telemetry::TelemetryRecord::Span(span) = &queued[0].record else {
-        panic!("a span record, got {:?}", queued[0].record);
-    };
+    let queued = queue.peek_batch(capacity);
+    fn attribute<'a>(span: &'a crate::telemetry::trace::SpanRecord, key: &str) -> Option<&'a str> {
+        span.attributes.get(key).map(String::as_str)
+    }
+    let acquire_spans = queued
+        .iter()
+        .filter_map(|envelope| match &envelope.record {
+            crate::telemetry::TelemetryRecord::Span(span) => Some(span),
+            _ => None,
+        })
+        .filter(|span| {
+            attribute(span, "loom.fleet_dispatch.endpoint") == Some(proto::FILING_LOCK_PATH)
+                && attribute(span, "loom.fleet_dispatch.side") == Some("worker")
+        })
+        .collect::<Vec<_>>();
     assert_eq!(
-        span.attributes
-            .get("loom.fleet_dispatch.endpoint")
-            .map(String::as_str),
-        Some(proto::FILING_LOCK_PATH)
+        acquire_spans.len(),
+        1,
+        "the acquire's worker filing-lock span was queued: {queued:?}"
     );
-    assert_eq!(
-        span.attributes
-            .get("loom.fleet_dispatch.result")
-            .map(String::as_str),
-        Some("granted")
-    );
-    assert_eq!(
-        span.attributes
-            .get("loom.fleet_dispatch.side")
-            .map(String::as_str),
-        Some("worker")
-    );
-    assert_eq!(
-        span.attributes
-            .get("loom.fleet_dispatch.reason")
-            .map(String::as_str),
-        Some("granted")
-    );
+    let span = acquire_spans[0];
+    assert_eq!(attribute(span, "loom.fleet_dispatch.endpoint"), Some(proto::FILING_LOCK_PATH));
+    assert_eq!(attribute(span, "loom.fleet_dispatch.result"), Some("granted"));
+    assert_eq!(attribute(span, "loom.fleet_dispatch.side"), Some("worker"));
+    assert_eq!(attribute(span, "loom.fleet_dispatch.reason"), Some("granted"));
 }

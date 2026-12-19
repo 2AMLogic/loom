@@ -53,71 +53,33 @@ command -v jq >/dev/null 2>&1 || { echo "jq is required" >&2; exit 2; }
 [[ -r "$VENDORED" ]] || { echo "vendored guard not readable: $VENDORED" >&2; exit 2; }
 [[ -r "$CORPUS" ]] || { echo "corpus not readable: $CORPUS" >&2; exit 2; }
 
+# Corpus format, fixture tree and the verdict probe are shared with
+# run-guard-corpus.sh (#17181): tests/hooks/lib/guard-corpus.sh.
+# shellcheck source=lib/guard-corpus.sh
+. "$HERE/lib/guard-corpus.sh"
+# Row fields, assigned by gc_parse_line.
+# shellcheck disable=SC2034  # note: parsed, not reported
+expect="" area="" cmd="" mounts="" cwd="" envs="" status="" source="" note="" config=""
+if ! problems="$(gc_validate_file "$CORPUS")"; then
+    echo "$problems" >&2; echo "corpus invalid: $CORPUS" >&2; exit 2
+fi
 # Hermetic env: ambient guard overrides must not skew either engine.
-unset LOOM_FORCE_SCOPE LOOM_DEFAULT_BRANCH LOOM_GUARD_SQL LOOM_GUARD_CLOUD \
-      LOOM_GUARD_REVERSIBLE_GH LOOM_RM_SCOPE LOOM_GUARD_READONLY_FASTPATH \
-      LOOM_GUARD_WORKTREE_ISOLATION LOOM_WORKTREE_PATH LOOM_WORKTREE_ROOT \
-      LOOM_GUARD_DECISION_LOG LOOM_GUARD_DECISION_LOG_FILE LOOM_GUARD_STASH_SCOPE \
-      LOOM_ROLE LOOM_GUARD_CARGO_CLEAN CARGO_TARGET_DIR LOOM_GUARD_SCRATCH_ROOT \
-      LOOM_GUARD_TMPFS_SCRATCH REPO_GUARD_TMPFS_SCRATCH
+gc_hermetic_env
 
-WORK="$(mktemp -d)"
-# The `tmp-tmpfs` rows need a cwd that the fixture table classifies as NOT RAM: the
-# guard stays silent when the acting cwd sits on the same RAM mount as the target
-# (the "already in RAM" exemption), and the default repo lives under $TMPDIR. A
-# second repo under /var/tmp (ext4 in every fixture table) gives that cwd.
-ALT="$(mktemp -d /var/tmp/guard-compare.XXXXXX 2>/dev/null)" \
-    || { echo "a writable /var/tmp is required for the tmp-tmpfs rows" >&2; exit 2; }
-trap 'rm -rf "$WORK" "$ALT"' EXIT
-init_repo() { # <dir>
-    mkdir -p "$1"
-    git -C "$1" init -q
-    git -C "$1" checkout -q -b main 2>/dev/null || true
-    git -C "$1" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
-}
-init_repo "$WORK/repo"
-init_repo "$ALT/repo"
-TEST_REPO="$(cd "$WORK/repo" && pwd -P)"
-ALT_REPO="$(cd "$ALT/repo" && pwd -P)"
-
-# Fixture mount table (same format as /proc/mounts).
-MOUNTS="$WORK/mounts"
-cat >"$MOUNTS" <<'M'
-/dev/root / ext4 rw 0 0
-tmpfs /dev/shm tmpfs rw 0 0
-tmpfs /run/user/1000 tmpfs rw 0 0
-ramfs /mnt/ramdisk ramfs rw 0 0
-M
-# Variant tables selected by the corpus' optional 4th column:
-#   unreadable - a path that does not exist (macOS / no /proc/mounts): must be silent
-#   tmp-tmpfs  - /tmp is tmpfs but /dev/shm is NOT a mount (systemd-style host),
-#                so classification must follow the mount type, never a /dev/shm prefix
-MOUNTS_UNREADABLE="$WORK/no-such-mount-table"
-MOUNTS_TMP="$WORK/mounts-tmp-tmpfs"
-cat >"$MOUNTS_TMP" <<'M'
-/dev/root / ext4 rw 0 0
-tmpfs /tmp tmpfs rw 0 0
-M
-
-mounts_for() { # <variant> -> path of the mount table to expose to the guard
-    case "$1" in
-        unreadable) printf '%s' "$MOUNTS_UNREADABLE" ;;
-        tmp-tmpfs)  printf '%s' "$MOUNTS_TMP" ;;
-        *)          printf '%s' "$MOUNTS" ;;
-    esac
+WORK="$(gc_fixture_root)"
+trap 'rm -rf "$WORK"' EXIT
+gc_build_fixture "$WORK/fix-default"
+fixture_for() { # <config-json> — builds a per-config fixture once, then uses it
+    local fx="$WORK/fix-default"
+    if [[ -n "$1" ]]; then
+        fx="$WORK/fix-$(printf '%s' "$1" | cksum | cut -d' ' -f1)"
+        [[ -d "$fx" ]] || gc_build_fixture "$fx" "$1"
+    fi
+    gc_use_fixture "$fx"
 }
 
-verdict() { # <guard> <command> [mounts-variant]
-    local out mt cwd="$TEST_REPO"
-    mt="$(mounts_for "${3:-}")"
-    [[ "${3:-}" == tmp-tmpfs ]] && cwd="$ALT_REPO"
-    local out
-    out="$(jq -n --arg c "$2" --arg d "$cwd" \
-        '{tool_name:"Bash",tool_input:{command:$c},cwd:$d}' \
-        | REPO_GUARD_MOUNTS_FILE="$mt" LOOM_GUARD_MOUNTS_FILE="$mt" \
-          bash "$1" 2>/dev/null)"
-    if [[ -z "$out" ]]; then echo allow; return; fi
-    printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision // "allow"' 2>/dev/null || echo allow
+verdict() { # <guard> — for the row parsed into the caller's variables
+    gc_verdict "bash $(printf '%q' "$1")" "$cmd" "$mounts" "$cwd" "$envs"
 }
 
 sha() { sha256sum "$1" | cut -c1-12; }
@@ -142,14 +104,18 @@ echo "corpus   : $CORPUS"
 printf '%-13s %-7s %-12s %-12s %s\n' STATUS EXPECT VENDORED CANONICAL "AREA | COMMAND"
 
 bad=0; n=0
-while IFS=$'\t' read -r expect area cmd variant; do
-    [[ -z "${expect// }" || "$expect" == \#* ]] && continue
+while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "${line// }" || "$line" == \#* ]] && continue
+    gc_parse_line "$line"
+    # pending-verdict rows have no settled expectation: compare engines only.
+    [[ "$status" == pending-verdict ]] && expect=any
+    fixture_for "$config"
     n=$((n + 1))
-    v="$(verdict "$VENDORED" "$cmd" "$variant")"
+    v="$(verdict "$VENDORED")"
     if [[ "$INCOMPLETE" -eq 1 ]]; then
         c="not-measured"
     else
-        c="$(verdict "$CANONICAL" "$cmd" "$variant")"
+        c="$(verdict "$CANONICAL")"
     fi
     if [[ "$expect" == any ]]; then
         if [[ "$INCOMPLETE" -eq 1 ]]; then status="incomplete"

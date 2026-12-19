@@ -82,6 +82,10 @@ These run but are not required, and each says why it is advisory:
 - **`release.yml`** reads `CI`'s conclusion on `main` through `workflow_run`;
   it is a consumer of the contract, not part of it. `hosted-build-gate.yml` is a
   reusable workflow called from it.
+- **`rust-cache-prune.yml`** (`Rust Cache Prune`) runs after every completed
+  `CI` on `main` through `workflow_run`, red or green; it is a consumer of the
+  contract, not part of it. Housekeeping only: it deletes superseded
+  rust-cache entries, and both steps are `continue-on-error`.
 
 ## Cut rules
 

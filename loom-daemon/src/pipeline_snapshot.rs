@@ -36,7 +36,7 @@
 //! # Forge cost (Issue #9253)
 //!
 //! The label counts come from the disk-persistent REST + ETag listing
-//! ([`crate::forge_listing::list_issues_cached_persistent`]), so an unchanged
+//! ([`crate::forge_listing::list_issues_cached_persistent_as`]), so an unchanged
 //! root answers them with free `304`s. What REST cannot serve stays on
 //! GraphQL — the merged-in-window search, and `mergeable` for held PRs (only
 //! when any exist) — so an unchanged root costs at most ~2 billable calls.

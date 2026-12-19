@@ -61,8 +61,8 @@ pub(super) fn fake_defaults(root: &Path) -> PathBuf {
     write(&d.join("runtimes/r.json"), "{}\n");
     write(&d.join(".loom/bin/loom"), "#!/bin/sh\n");
     write(&d.join(".loom/biome.jsonc"), "{}\n");
-    // Scaffolded (template-substituted), never part of the payload diff.
-    write(&d.join(".loom/CLAUDE.md"), "installed {{INSTALL_DATE}}\n");
+    // Written as its template renders, never part of the payload diff.
+    write(&d.join(".loom/CLAUDE.md"), "installed guide\n");
     write(&d.join(".claude/commands/loom/builder.md"), "cmd\n");
     write(&d.join(".claude/commands/loom/internal.md"), "internal\n");
     write(&d.join(".loom-internal.list"), ".claude/commands/loom/internal.md\n");
@@ -1128,9 +1128,15 @@ fn payload_surface_covers_everything_the_installer_writes() {
         .collect();
     assert!(
         extra.iter().all(|p| p.starts_with(".agents/skills/loom-")
+            || *p == ".agents/hooks.json"
             || *p == ".claude/biome.jsonc"
             || *p == ".github/labels.yml"),
         "{extra:?}"
+    );
+    assert!(
+        extra.iter().any(|p| *p == ".agents/hooks.json"),
+        "the real payload backfills .agents/hooks.json when guard-agy-bridge.sh is shipped: \
+         {extra:?}"
     );
     assert!(extra.len() > 10, "the real payload backfills its generated skills: {extra:?}");
     for absent in [

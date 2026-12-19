@@ -64,6 +64,9 @@
 mod contained_tests;
 pub mod exec;
 #[cfg(test)]
+#[path = "fleet_tests.rs"]
+mod fleet_tests;
+#[cfg(test)]
 #[path = "native_tests.rs"]
 mod native_tests;
 pub mod observe;
@@ -653,14 +656,16 @@ fn prepare_scoped(
     // pool-selected, `resolved.provider` is already the pool's own provider
     // namespace (the first arm of the `provider` fallback chain above), so no
     // separate field is needed to carry it into the bad-mark call.
-    let pool_attribution = (resolved.source == credential::Source::Pool)
-        .then(|| resolved.account.clone())
-        .flatten()
-        .map(|account| PoolAttribution {
-            workspace_root: root.to_path_buf(),
-            account,
-            model_class: bad_marks::normalize_model_class(&selection.model),
-        });
+    let pool_attribution = match (resolved.site(), &resolved.account) {
+        (Some(site), Some(account)) if resolved.source == credential::Source::Pool => {
+            Some(PoolAttribution {
+                site: site.clone(),
+                account: account.clone(),
+                model_class: bad_marks::normalize_model_class(&selection.model),
+            })
+        }
+        _ => None,
+    };
     let observe = (declared.observe && observe::enabled(config)).then(|| {
         let seat = pool_attribution
             .as_ref()
@@ -705,12 +710,14 @@ fn observe_context(runtime: &str, selection: &Selection, seat: &str) -> observe:
 }
 
 /// The pool attribution [`arm`] needs so the proxy can bad-mark this launch's
-/// account on a 429/quota-exhausted response (#8699). `None` for a
-/// non-pool-selected credential (an env export, #8363) or a non-pool-capable
-/// caller (`exec::build`'s Claude path, #8697) — the proxy bad-marks nothing
-/// in either case.
+/// account on a 429/quota-exhausted response (#8699), release it when the
+/// provider accepts a request again, and tell the fleet either (#16597).
+/// `None` for a non-pool-selected credential (an env export, #8363) or a
+/// non-pool-capable caller (`exec::build`'s Claude path, #8697) — the proxy
+/// marks and releases nothing in either case.
 struct PoolAttribution {
-    workspace_root: std::path::PathBuf,
+    /// The pool the credential was selected from, as the selection resolved it.
+    site: crate::api_keys_pool::fleet::Site,
     account: String,
     model_class: Option<String>,
 }
@@ -759,7 +766,7 @@ fn arm(
         Record::new(launch_id.clone(), provider, upstream.clone(), declared.header, secret);
     if let Some(attribution) = pool_attribution {
         record = record.with_pool_account(
-            attribution.workspace_root,
+            attribution.site,
             attribution.account,
             attribution.model_class,
         );

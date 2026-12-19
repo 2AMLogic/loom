@@ -34,7 +34,7 @@ fn row(number: u32, labels: &[&str], body: &str, pr: bool) -> RestIssue {
         author: None,
         author_association: None,
         is_pull_request: pr,
-        comments: 0,
+        comments: Some(0),
         open_sub_issues: None,
         labels_at: None,
         draft: false,
@@ -785,6 +785,33 @@ fn a_missing_role_command_reads_as_workspace_commands_missing() {
     assert_eq!(disposition_of("workspace_commands_missing"), Qd::WorkspaceCommandsMissing);
 }
 
+/// #16709: a second-review Judge step refused because the draw admitted an
+/// excluded runtime (`runtime_excluded`) is a host constraint, like
+/// `runtime_rejected`: on a single-runtime host it waits for another runtime
+/// or host, and never counts as a dispatch error.
+#[test]
+fn a_runtime_excluded_refusal_is_a_host_constraint_not_an_error() {
+    assert_eq!(disposition_of("runtime_excluded"), Qd::HostConstraint);
+    assert_eq!(disposition_of("runtime_excluded"), disposition_of("runtime_rejected"));
+    assert_eq!(refusal_skip("runtime_excluded"), PickSkipReason::Quota);
+    let rows: Vec<RestIssue> = (1..=4)
+        .map(|n| row(n, &["loom:triage"], "", false))
+        .collect();
+    let mut spawner = FakeSpawner {
+        refuse_first: Some((1, "runtime_excluded")),
+        ..FakeSpawner::default()
+    };
+    let tick = run_with(vec![workspace(0, "acme/one", &rows)], limits(1), &mut spawner);
+    assert_eq!(tick.report.dispatched, 1);
+    assert_eq!(tick.report.errors, 0, "an excluded runtime is not a dispatch error");
+    assert!(tick
+        .report
+        .queue
+        .iter()
+        .any(|r| r.disposition == Some(Qd::HostConstraint)
+            && r.detail.as_deref() == Some("runtime_excluded")));
+}
+
 fn many(n: u32) -> Vec<RestIssue> {
     (1..=n)
         .map(|i| row(i, &["loom:triage"], "", false))
@@ -1421,6 +1448,73 @@ fn a_ci_pending_refusal_is_free_and_is_a_capacity_wait() {
             && r.detail.as_deref() == Some(REFUSAL_CI_PENDING)));
 }
 
+/// #17336: an independent-review Judge step refused `runtime_excluded` (every
+/// other runtime out of quota) is a cheap pass on its own bound, so more of
+/// them than `MAX_PASSES_PER_TICK` at the top of the draw do not end the tick
+/// at `pass_limit` before the eligible item behind them. It is still counted
+/// in the tick's passes and reads as a host constraint, not a dispatch error.
+#[test]
+fn a_runtime_excluded_refusal_is_free_and_does_not_end_the_tick() {
+    assert_eq!(disposition_of(REFUSAL_RUNTIME_EXCLUDED), Qd::HostConstraint);
+    assert_eq!(refusal_skip(REFUSAL_RUNTIME_EXCLUDED), PickSkipReason::Quota);
+    let n = MAX_PASSES_PER_TICK + 8;
+    let rows: Vec<RestIssue> = (1..=n + 5)
+        .map(|n| row(n, &["loom:triage"], "", false))
+        .collect();
+    let mut spawner = FakeSpawner {
+        refuse_first: Some((n as usize, REFUSAL_RUNTIME_EXCLUDED)),
+        ..FakeSpawner::default()
+    };
+    let tick = run_with(vec![workspace(0, "acme/one", &rows)], limits(1), &mut spawner);
+    assert_eq!(tick.report.dispatched, 1, "the excluded-runtime draws cost no pass");
+    assert_ne!(tick.stop, TickStop::PassLimit);
+    assert_eq!(tick.passes.get(REFUSAL_RUNTIME_EXCLUDED), Some(&(n as usize)));
+    assert_eq!(tick.report.errors, 0, "an excluded runtime is not a dispatch error");
+    assert!(tick
+        .report
+        .queue
+        .iter()
+        .any(|r| r.disposition == Some(Qd::HostConstraint)
+            && r.detail.as_deref() == Some(REFUSAL_RUNTIME_EXCLUDED)));
+}
+
+/// #17336: the free bound is a bound. Past it a refusal is an ordinary draw
+/// again, so a tick whose every draw is excluded still ends (the slot gives up
+/// after its draws); and in fleet-dispatch fallback none is free, as for the
+/// other free passes.
+#[test]
+fn a_runtime_excluded_refusal_is_bounded_and_not_free_in_fallback() {
+    let n = MAX_FREE_RUNTIME_EXCLUDED_PER_TICK + MAX_PASSES_PER_TICK + 8;
+    let rows: Vec<RestIssue> = (1..=n + 5)
+        .map(|n| row(n, &["loom:triage"], "", false))
+        .collect();
+    let mut spawner = FakeSpawner {
+        refuse_first: Some((n as usize, REFUSAL_RUNTIME_EXCLUDED)),
+        ..FakeSpawner::default()
+    };
+    let tick = run_with(vec![workspace(0, "acme/one", &rows)], limits(1), &mut spawner);
+    assert_eq!(tick.report.dispatched, 0);
+    assert_eq!(tick.stop, TickStop::SlotDraws);
+    assert_eq!(
+        tick.passes.get(REFUSAL_RUNTIME_EXCLUDED),
+        Some(&((MAX_FREE_RUNTIME_EXCLUDED_PER_TICK + MAX_DRAWS_PER_SLOT) as usize)),
+        "the free bound, then the slot's own draws"
+    );
+
+    let mut spawner = FakeSpawner {
+        refuse_first: Some((10, REFUSAL_RUNTIME_EXCLUDED)),
+        ..FakeSpawner::default()
+    };
+    let fallback = StepTickLimits {
+        fallback: true,
+        ..limits(1)
+    };
+    let tick = run_with(vec![workspace(0, "acme/one", &rows)], fallback, &mut spawner);
+    assert_eq!(tick.report.dispatched, 0, "the slot gives up after its draws");
+    assert_eq!(tick.stop, TickStop::SlotDraws);
+    assert_eq!(spawner.asked.len(), MAX_DRAWS_PER_SLOT as usize);
+}
+
 #[test]
 fn captain_not_eligible_draws_do_not_starve_builders() {
     let n = MAX_PASSES_PER_TICK + 5;
@@ -1909,7 +2003,10 @@ fn doctor_workspace(
         rows,
         pulls,
         &IssueFacts::default(),
-        RepoInput { main_red: true },
+        RepoInput {
+            main_red: true,
+            ..RepoInput::default()
+        },
         HostInput::default(),
     );
     let items = draw_inputs(step_item::classify(&inputs), rows, |_, _| None);

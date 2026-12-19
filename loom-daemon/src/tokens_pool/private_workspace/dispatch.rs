@@ -147,17 +147,14 @@ enum SeatPolicy<'a> {
     /// Containment admission (#8787): every eligible seat is tried at most
     /// once, and a candidate only wins when a containment proof can be taken
     /// for it — the winning lease, proof and launch stay bound to one seat.
-    Contained {
-        role: &'a str,
-    },
+    Contained { role: &'a str },
     /// Launch through the admitted runtime's own preparation: a busy seat is
     /// passed over for the next eligible one, with no containment requirement
     /// of its own.
-    Existing {
-        role: Option<&'a str>,
-    },
+    Existing { role: Option<&'a str> },
     Idle {
         role: &'a str,
+        host_only: Option<&'a str>,
     },
     /// The one account a caller resolved by name and must launch on: never
     /// walks, so a busy named seat refuses with its own reason instead of
@@ -255,6 +252,7 @@ impl Selection {
             volume: "v".into(),
             profile: PathBuf::from("/nonexistent"),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -335,6 +333,7 @@ impl Selection {
 
     /// Reserve a seat for a host-admitted read-only launch. Try each eligible
     /// seat at most once, and keep the successful lease through the spawn.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_idle(
         root: &Path,
         model: Option<&str>,
@@ -343,17 +342,26 @@ impl Selection {
         owner: &str,
         role: &str,
         need: ForgeNeed,
+        host_only: Option<&str>,
     ) -> Result<Option<Self>> {
-        Self::prepare_with(
+        let selection = Self::prepare_with(
             root,
             "codex",
             model,
             kind,
             issue,
             owner,
-            SeatPolicy::Idle { role },
+            SeatPolicy::Idle { role, host_only },
             need,
-        )
+        )?;
+        // A launch without a selection can draw again in worker_spawn. Only
+        // leave that choice open when the inventory has no private seats.
+        if let (None, Some(why)) = (&selection, host_only) {
+            if uses_private(root)? {
+                bail!("{why}");
+            }
+        }
+        Ok(selection)
     }
 
     /// Prepare a selection for containment admission (#8787, #14578): the
@@ -421,13 +429,17 @@ impl Selection {
             export::check_failover(root, issue, "skip-resolution")?;
             return Ok(None);
         }
+        let host_only = match policy {
+            SeatPolicy::Idle { host_only, .. } => host_only,
+            _ => None,
+        };
         let pinned = std::env::var_os("LOOM_CODEX_HOME")
             .filter(|v| !v.is_empty())
             .or_else(|| std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()));
         if runtime == "codex" {
             if let Some(profile) = &pinned {
                 let profile = PathBuf::from(profile).canonicalize()?;
-                if !state_dir(&profile)?.join("workspace.json").exists() {
+                if host_only.is_none() && !state_dir(&profile)?.join("workspace.json").exists() {
                     export::check_failover(root, issue, "legacy-explicit-profile")?;
                     return Ok(None);
                 }
@@ -454,11 +466,11 @@ impl Selection {
                 }
             }
             let mut selection =
-                Self::prepare_profile(root, name, profile, kind, issue, owner, need)?;
+                Self::prepare_profile(root, name, profile, kind, issue, owner, need, host_only)?;
             match policy {
                 // A guarded read-only reservation must already prove
                 // containment for its own seat (#14481).
-                SeatPolicy::Idle { role }
+                SeatPolicy::Idle { role, .. }
                     if codex_guard::guarded(role) && selection.lease().is_some() =>
                 {
                     selection.contain(root)?;
@@ -516,7 +528,7 @@ impl Selection {
                 return prepare(config.account.clone(), config.profile.clone()).map(Some);
             }
             SeatPolicy::Existing { role } => role,
-            SeatPolicy::Idle { role } | SeatPolicy::Contained { role } => Some(role),
+            SeatPolicy::Idle { role, .. } | SeatPolicy::Contained { role } => Some(role),
         };
 
         let logical = logical_repository(root);
@@ -536,6 +548,9 @@ impl Selection {
                 if matches!(route, RepositoryRoute::Host) {
                     host_mode.set(host_mode.get() + 1);
                 }
+                if host_only.is_some() && !matches!(route, RepositoryRoute::Host) {
+                    return false;
+                }
                 let eligible = route.serves(contained);
                 if eligible != Some(false) {
                     routing_miss.set(false);
@@ -549,6 +564,11 @@ impl Selection {
                     // own diagnosis on every policy. It is judged from the
                     // selector's snapshot, before health/model filtering, and
                     // can only hold while nothing has been tried yet.
+                    if let Some(why) = host_only {
+                        if passed_over.is_empty() {
+                            bail!("{why}");
+                        }
+                    }
                     if contained && tried.is_empty() && (logical.is_none() || routing_miss.get()) {
                         return Err(
                             error.context(contained_refusal(logical.as_deref(), host_mode.get()))
@@ -585,9 +605,7 @@ impl Selection {
                 }
                 other => other?,
             };
-            let AccountBinding::CodexHome { directory } = account.binding else {
-                unreachable!()
-            };
+            let AccountBinding::CodexHome { directory } = account.binding;
             match prepare(account.id.name.clone(), directory) {
                 Ok(selection) => return Ok(Some(selection)),
                 Err(error) => {
@@ -613,6 +631,7 @@ impl Selection {
         issue: Option<u64>,
         owner: &str,
         need: ForgeNeed,
+        host_only: Option<&str>,
     ) -> Result<Self> {
         let mut selection = Self {
             name,
@@ -624,6 +643,11 @@ impl Selection {
         if !dir.join("workspace.json").exists() {
             export::check_failover(root, issue, &selection.name)?;
             return Ok(selection);
+        }
+        // Recheck at preparation, including for an explicit profile pin
+        // that did not go through the inventory filter.
+        if let Some(why) = host_only {
+            bail!("{why}");
         }
         adapter::check(Some(&selection.profile))?;
         let (config, resolved_dir) = lifecycle::resolve(root, &selection.name)?;
@@ -671,6 +695,7 @@ impl Selection {
             repository: job_repository(&target),
         };
         lease.begin(&job)?;
+        docker::reclaim_legacy_uv_venv(&state, id)?;
         // The issue helper owns creation of its worktree/branch in the clone.
         job.base_revision = docker::prepare_target(&config, root, &target, id, None)?;
         docker::setup(&config)?;
@@ -725,9 +750,7 @@ impl Selection {
     ) -> Result<Self> {
         let selected =
             crate::runtime_preference::codex_guard::select_shared(root, model, Some(role))?;
-        let crate::tokens_pool::AccountBinding::CodexHome { directory } = selected.binding else {
-            unreachable!()
-        };
+        let crate::tokens_pool::AccountBinding::CodexHome { directory } = selected.binding;
         Ok(Self {
             name: selected.id.name,
             profile: directory,
@@ -994,6 +1017,7 @@ mod tests {
             volume: workspace_volume_name(name),
             profile: profile.canonicalize().unwrap(),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -1372,6 +1396,73 @@ mod tests {
         }
         assert_eq!(refusal(), contained_refusal(Some(missing), 4));
     }
+
+    /// The Docker fixture's bare-host shape (#15356): the registry names
+    /// accounts, but none is provisioned under the acting profile root, so the
+    /// inventory is empty. A `LOOM_CODEX_PROFILE` pin keeps binding and never
+    /// walks, so it is refused for the pin itself; only an unpinned draw
+    /// reaches the walk that names the pool's missing registration.
+    #[test]
+    #[serial_test::serial]
+    fn a_contained_draw_on_an_unprovisioned_root_refuses_for_the_pin_or_the_pool() {
+        use super::super::super::paths::SHARED_ACCOUNTS_ROOT_ENV;
+        let _fork = super::super::tests::fork_guard();
+        let here = "https://github.com/2AMLogic/gf180-parasynth";
+        let ws = workspace_with_origin(&format!("{here}.git"));
+        let shared_root = tempfile::tempdir().unwrap();
+        let accounts = ["unprovisioned-a", "unprovisioned-b"]
+            .iter()
+            .map(|name| {
+                format!(
+                    r#"{{"provider":"codex","name":"{name}","credential_kind":"codex_home","credential_reference":"{name}","enabled":true}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        std::fs::create_dir_all(ws.path().join(".loom")).unwrap();
+        std::fs::write(
+            ws.path().join(".loom/accounts.json"),
+            format!(r#"{{"version":1,"accounts":[{accounts}]}}"#),
+        )
+        .unwrap();
+        let manifests = ws.path().join(".loom/runtimes");
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::write(manifests.join("codex.json"), r#"{"accountProvider":"codex"}"#).unwrap();
+        let _shared =
+            crate::env_test_support::EnvGuard::set(SHARED_ACCOUNTS_ROOT_ENV, shared_root.path());
+        let _pins = crate::env_test_support::EnvGuard::clear(&[
+            "CODEX_HOME",
+            "LOOM_CODEX_HOME",
+            "LOOM_CODEX_PROFILE",
+            "LOOM_CODEX_NO_EXEC",
+            "LOOM_PRIVATE_LEASE_FD",
+            "LOOM_SPAWN_NO_EXPORT",
+        ]);
+        let empty = tempfile::tempdir().unwrap();
+        let _profile_root = crate::tokens_pool::profile_root_env::ProfileRootEnv::set(empty.path());
+        let refusal = || {
+            Selection::prepare_contained(
+                ws.path(),
+                None,
+                JobKind::Role,
+                None,
+                "fixture",
+                "builder",
+                ForgeNeed::of_role("builder"),
+            )
+            .err()
+            .expect("containment requires a provisioned private clone")
+            .to_string()
+        };
+        // The pinned account is not provisioned under this root: the pin is
+        // refused for itself, exactly as on a pool that does own clones.
+        let _pin = crate::env_test_support::EnvGuard::set("LOOM_CODEX_PROFILE", "unprovisioned-a");
+        assert_eq!(refusal(), "Codex account not found");
+        drop(_pin);
+        // Unpinned: the walk diagnoses the pool. Nothing registers the
+        // repository, and no host-mode seat was offered to count either.
+        assert_eq!(refusal(), contained_refusal(logical_repository(ws.path()).as_deref(), 0));
+    }
     fn fixture_config() -> Config {
         Config {
             schema_version: 1,
@@ -1385,6 +1476,7 @@ mod tests {
             volume: "v".into(),
             profile: PathBuf::from("/nonexistent"),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),

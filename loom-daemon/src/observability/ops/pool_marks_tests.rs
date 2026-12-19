@@ -103,12 +103,15 @@ fn feedback(classification: Classification, marked: bool) -> LaunchFeedback {
         account: "alice-SECRET-ACCOUNT".into(),
         model_class: None,
         classification,
+        terminal_rate_limit: false,
         mark: marked.then(|| crate::api_keys_pool::bad_marks::BadMark {
             name: "alice-SECRET-ACCOUNT".into(),
             reason: "planted log text: 429 for alice".into(),
             marked_at: 1,
             resets_at: Some(61),
             model_class: None,
+            observed_at: None,
+            operator: None,
         }),
         detail: "api-keys pool: bad-marked zai/alice-SECRET-ACCOUNT".into(),
     }

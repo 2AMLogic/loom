@@ -96,3 +96,42 @@ pub fn run_inherited<A: AsRef<OsStr>>(
     }
     cmd.status()
 }
+
+/// Stream stdin unchanged to the child while inspecting the same bytes. The
+/// observer never owns the child's exit code. A child that exits before
+/// consuming stdin must not leave its parent waiting on the caller's pipe.
+pub fn run_observing_stdin(
+    program: &Path,
+    args: &[OsString],
+    env: &[(&str, OsString)],
+    observe: fn(&mut dyn io::Read) -> bool,
+) -> io::Result<(std::process::ExitStatus, bool)> {
+    use io::{Read, Write};
+    use std::process::{ChildStdin, Stdio};
+
+    struct Forward<R>(R, ChildStdin);
+    impl<R: Read> Read for Forward<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let size = self.0.read(buf)?;
+            self.1.write_all(&buf[..size])?;
+            Ok(size)
+        }
+    }
+
+    let mut cmd = Command::new(program);
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    let mut child = cmd.args(args).stdin(Stdio::piped()).spawn()?;
+    let stdin = child.stdin.take().expect("piped child stdin");
+    let (sender, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut input = io::BufReader::new(Forward(io::stdin().lock(), stdin));
+        let observed = observe(&mut input);
+        // A malformed request can stop the observer early. gh still owns it.
+        let _ = io::copy(&mut input, &mut io::sink());
+        // Send before EOF: gh can have completed its input only after this.
+        let _ = sender.send(observed);
+    });
+    Ok((child.wait()?, result.try_recv().unwrap_or(false)))
+}

@@ -219,6 +219,42 @@ pub(crate) fn decode_contents(body: &[u8]) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 
+pub(crate) fn read_at(
+    op: &'static str,
+    gh: &Path,
+    repo: &str,
+    file: &str,
+    sha: &str,
+) -> Result<String, String> {
+    if !safe_path(file) {
+        return Err("unsafe file path".into());
+    }
+    let path = format!("repos/{repo}/contents/{file}?ref={sha}");
+    decode_contents(&crate::verdict_equivalence::gh_api_checked(op, gh, None, &path)?)
+}
+
+/// The merge base of the two pinned commits in the PR.
+pub(crate) fn merge_base(
+    op: &'static str,
+    gh: &Path,
+    repo: &str,
+    base: &str,
+    head: &str,
+) -> Result<String, String> {
+    let body = crate::verdict_equivalence::gh_api_checked(
+        op,
+        gh,
+        None,
+        &format!("repos/{repo}/compare/{base}...{head}"),
+    )?;
+    let data: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    data.pointer("/merge_base_commit/sha")
+        .and_then(|s| s.as_str())
+        .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .ok_or_else(|| "missing merge base SHA".into())
+}
+
 /// The PR head SHA, read under `op`.
 fn gh_head_sha(op: &'static str, gh_bin: &Path, repo: &str, pr: u32) -> Result<String, String> {
     let body = crate::verdict_equivalence::gh_api_checked(
@@ -270,14 +306,7 @@ impl<'a> PrHeadReader<'a> {
             self.sha = Some(gh_head_sha(self.op, self.gh_bin, self.repo, self.pr)?);
         }
         let sha = self.sha.as_deref().unwrap_or_default();
-        let repo = self.repo;
-        let path = format!("repos/{repo}/contents/{file}?ref={sha}");
-        decode_contents(&crate::verdict_equivalence::gh_api_checked(
-            self.op,
-            self.gh_bin,
-            None,
-            &path,
-        )?)
+        read_at(self.op, self.gh_bin, self.repo, file, sha)
     }
 }
 

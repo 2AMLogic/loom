@@ -203,11 +203,12 @@ otherwise relies on. `loom-daemon health`'s `limit_calibration` section
 that: a daily $-eq-per-weekly-point series, sourced from claude-monitor's
 `usage_history` table joined against the activity DB's daily cost-equivalent —
 or, on a host without claude-monitor (#8349), from the activity DB's own
-persisted `weekly_point_samples` (#8347) joined by #8348's pure `calibrate()` —
-with a warning when the metric moves more than 1.5x over its trailing 3-day
-baseline. A representative sample accrued while that section reported a step
-change should be treated as suspect and re-measured after the new baseline
-settles, rather than fed into the §2 inequality as-is.
+persisted `weekly_point_samples` (#8347), both joined by the same
+`limit_calibration` join and step-change detector — with a warning when the
+metric moves more than 1.5x over its trailing 3-day baseline. A representative
+sample accrued while that section reported a step change should be treated as
+suspect and re-measured after the new baseline settles, rather than fed into
+the §2 inequality as-is.
 
 The section is **conditional**, like `observability`: it prints only on a host
 that has both halves of the join — claude-monitor's `usage.db` (or

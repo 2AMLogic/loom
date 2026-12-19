@@ -1809,31 +1809,37 @@ else
     dlw_assert "live-backtick --body value still left unredacted in the decision log (#7495)" 1 "command: ${_dlw_cmd:-<none>}"
 fi
 
-# (h-#7882) DEFAULT decision-log path (no LOOM_GUARD_DECISION_LOG_FILE seam)
-# must not depend on whether the guard ran from an INSTALLED copy
-# (.loom/hooks/) or from its SOURCE location (defaults/hooks/). The old
-# ${SCRIPT_DIR}/../logs expression sent a source-location invocation's live
-# telemetry into defaults/logs/ — inside the VENDORED tree that is
-# copy-installed into every consumer repo and scanned by
-# scripts/check-vendored-private-refs.sh. Resolution is kept in lockstep with
-# guard-destructive-generic.sh, so this mirrors that suite's (k)/(l) cases.
+# (h-#7882/#16394) DEFAULT decision-log path (no LOOM_GUARD_DECISION_LOG_FILE
+# seam) must land in the CONSUMER's .loom/logs — the repo the guard is deciding
+# about — never in a directory derived from the guard's own location, whether
+# that is an INSTALLED copy (.loom/hooks/), the SOURCE location (defaults/hooks/,
+# whose old ${SCRIPT_DIR}/../logs expression sent live telemetry into
+# defaults/logs/, the VENDORED tree scanned by
+# scripts/check-vendored-private-refs.sh), or a `.loom/hooks` SYMLINK into a
+# read-only host install (linked install mode, where a write under the hook's
+# own tree would be a write into the link root). The consumer root is named by
+# LOOM_PROJECT_ROOT (hook-wiring.sh / the settings.json launcher), then
+# CLAUDE_PROJECT_DIR. Resolution is kept in lockstep with
+# guard-destructive-generic.sh, so this mirrors that suite's (k)/(l)/(m)/(o).
 _dlw_nonrepo="$(mktemp -d)"
 _dlw_resolver="$REPO_ROOT/defaults/scripts/lib/config-resolver.sh"
+_dlw_home="$(mktemp -d)"
+_dlw_entries_under() { find "$1" 2>/dev/null | wc -l | tr -d ' '; }
+_dlw_last_decision() { tail -1 "$1" 2>/dev/null | jq -r '.decision' 2>/dev/null || true; }
 
 _dlw_src_root="$(mktemp -d)"
 mkdir -p "$_dlw_src_root/defaults/hooks" "$_dlw_src_root/defaults/scripts/lib"
 cp "$GUARD" "$_dlw_src_root/defaults/hooks/guard-loom-workflow.sh"
 cp "$_dlw_resolver" "$_dlw_src_root/defaults/scripts/lib/config-resolver.sh" 2>/dev/null || true
 make_input "gh pr merge 123" "$_dlw_nonrepo" | \
-    env LOOM_GUARD_DECISION_LOG=1 \
+    env LOOM_GUARD_DECISION_LOG=1 LOOM_PROJECT_ROOT="$_dlw_src_root" \
         "$_dlw_src_root/defaults/hooks/guard-loom-workflow.sh" >/dev/null 2>&1 || true
-_dlw_src_rec="$(tail -1 "$_dlw_src_root/.loom/logs/guard-decisions.log" 2>/dev/null)" || _dlw_src_rec=""
 if [[ ! -e "$_dlw_src_root/defaults/logs" ]] && \
-   [[ "$(printf '%s' "$_dlw_src_rec" | jq -r '.decision' 2>/dev/null)" == "deny" ]]; then
-    dlw_assert "#7882: source layout (defaults/hooks/) logs to .loom/logs/, never defaults/logs/" 0
+   [[ "$(_dlw_last_decision "$_dlw_src_root/.loom/logs/guard-decisions.log")" == "deny" ]]; then
+    dlw_assert "#7882: source layout (defaults/hooks/) logs to the consumer's .loom/logs/, never defaults/logs/" 0
 else
-    dlw_assert "#7882: source layout (defaults/hooks/) logs to .loom/logs/, never defaults/logs/" 1 \
-        "defaults/logs present: $( [[ -e "$_dlw_src_root/defaults/logs" ]] && echo yes || echo no ); record: ${_dlw_src_rec:-<none>}"
+    dlw_assert "#7882: source layout (defaults/hooks/) logs to the consumer's .loom/logs/, never defaults/logs/" 1 \
+        "defaults/logs present: $( [[ -e "$_dlw_src_root/defaults/logs" ]] && echo yes || echo no ); record: $(tail -1 "$_dlw_src_root/.loom/logs/guard-decisions.log" 2>/dev/null)"
 fi
 
 _dlw_inst_root="$(mktemp -d)"
@@ -1841,21 +1847,146 @@ mkdir -p "$_dlw_inst_root/.loom/hooks" "$_dlw_inst_root/.loom/scripts/lib"
 cp "$GUARD" "$_dlw_inst_root/.loom/hooks/guard-loom-workflow.sh"
 cp "$_dlw_resolver" "$_dlw_inst_root/.loom/scripts/lib/config-resolver.sh" 2>/dev/null || true
 make_input "gh pr merge 123" "$_dlw_nonrepo" | \
-    env LOOM_GUARD_DECISION_LOG=1 \
+    env LOOM_GUARD_DECISION_LOG=1 LOOM_PROJECT_ROOT="$_dlw_inst_root" \
         "$_dlw_inst_root/.loom/hooks/guard-loom-workflow.sh" >/dev/null 2>&1 || true
-_dlw_inst_rec="$(tail -1 "$_dlw_inst_root/.loom/logs/guard-decisions.log" 2>/dev/null)" || _dlw_inst_rec=""
-if [[ "$(printf '%s' "$_dlw_inst_rec" | jq -r '.decision' 2>/dev/null)" == "deny" ]]; then
-    dlw_assert "#7882: installed layout (.loom/hooks/) still logs to .loom/logs/" 0
+if [[ "$(_dlw_last_decision "$_dlw_inst_root/.loom/logs/guard-decisions.log")" == "deny" ]]; then
+    dlw_assert "#7882: installed layout (.loom/hooks/) logs to the consumer's .loom/logs/ via LOOM_PROJECT_ROOT" 0
 else
-    dlw_assert "#7882: installed layout (.loom/hooks/) still logs to .loom/logs/" 1 \
-        "record: ${_dlw_inst_rec:-<none>}"
+    dlw_assert "#7882: installed layout (.loom/hooks/) logs to the consumer's .loom/logs/ via LOOM_PROJECT_ROOT" 1 \
+        "record: $(tail -1 "$_dlw_inst_root/.loom/logs/guard-decisions.log" 2>/dev/null)"
+fi
+rm -f "$_dlw_inst_root/.loom/logs/guard-decisions.log"
+make_input "gh pr merge 123" "$_dlw_nonrepo" | \
+    env LOOM_GUARD_DECISION_LOG=1 CLAUDE_PROJECT_DIR="$_dlw_inst_root" \
+        "$_dlw_inst_root/.loom/hooks/guard-loom-workflow.sh" >/dev/null 2>&1 || true
+if [[ "$(_dlw_last_decision "$_dlw_inst_root/.loom/logs/guard-decisions.log")" == "deny" ]]; then
+    dlw_assert "#16394: installed layout logs to the consumer's .loom/logs/ via CLAUDE_PROJECT_DIR too" 0
+else
+    dlw_assert "#16394: installed layout logs to the consumer's .loom/logs/ via CLAUDE_PROJECT_DIR too" 1 \
+        "record: $(tail -1 "$_dlw_inst_root/.loom/logs/guard-decisions.log" 2>/dev/null)"
 fi
 
-for _dlw_fixture in "$_dlw_src_root" "$_dlw_inst_root" "$_dlw_nonrepo"; do
-    [[ -n "$_dlw_fixture" && "$_dlw_fixture" != "/" && -d "$_dlw_fixture" ]] && rm -rf "$_dlw_fixture"
+# A READ-ONLY hooks tree — the linked-install shape, where `.loom/hooks` is a
+# symlink into a host install nothing may write to: the DECISION record and
+# the ERROR record both land in the consumer, the deny itself is unchanged, and
+# nothing appears under the host tree.
+_dlw_host_root="$(mktemp -d)"
+_dlw_host="$_dlw_host_root/missing link root/loom/versions/0.20.68"
+mkdir -p "$_dlw_host/hooks" "$_dlw_host/scripts/lib"
+cp "$GUARD" "$_dlw_host/hooks/guard-loom-workflow.sh"
+cp "$_dlw_resolver" "$_dlw_host/scripts/lib/config-resolver.sh" 2>/dev/null || true
+chmod -R a-w "$_dlw_host"
+_dlw_consumer="$(mktemp -d)"
+mkdir -p "$_dlw_consumer/.loom"
+ln -s "$_dlw_host/hooks" "$_dlw_consumer/.loom/hooks"
+_dlw_host_before="$(_dlw_entries_under "$_dlw_host")"
+_dlw_out="$(make_input "gh pr merge 123" "$_dlw_nonrepo" | \
+    env LOOM_GUARD_DECISION_LOG=1 LOOM_PROJECT_ROOT="$_dlw_consumer" \
+        "$_dlw_consumer/.loom/hooks/guard-loom-workflow.sh" 2>/dev/null)" || true
+make_input "gh pr merge 123" "/nonexistent-cwd-16394" | \
+    env LOOM_GUARD_DECISION_LOG=1 LOOM_PROJECT_ROOT="$_dlw_consumer" \
+        "$_dlw_consumer/.loom/hooks/guard-loom-workflow.sh" >/dev/null 2>&1 || true
+if [[ "$(_dlw_last_decision "$_dlw_consumer/.loom/logs/guard-decisions.log")" == "deny" ]] \
+    && grep -q "cwd does not exist" "$_dlw_consumer/.loom/logs/hook-errors.log" 2>/dev/null; then
+    dlw_assert "#16394: read-only linked hooks tree — decision AND error records land in the consumer's .loom/logs/" 0
+else
+    dlw_assert "#16394: read-only linked hooks tree — decision AND error records land in the consumer's .loom/logs/" 1 \
+        "decision: $(_dlw_last_decision "$_dlw_consumer/.loom/logs/guard-decisions.log"); errors: $(cat "$_dlw_consumer/.loom/logs/hook-errors.log" 2>/dev/null)"
+fi
+if [[ "$(printf '%s' "$_dlw_out" | jq -r '.hookSpecificOutput.permissionDecision' 2>/dev/null)" == "deny" ]]; then
+    dlw_assert "#16394: read-only linked hooks tree — the deny decision itself is unchanged" 0
+else
+    dlw_assert "#16394: read-only linked hooks tree — the deny decision itself is unchanged" 1 "out=$_dlw_out"
+fi
+_dlw_host_after="$(_dlw_entries_under "$_dlw_host")"
+if [[ "$_dlw_host_after" == "$_dlw_host_before" && ! -e "$_dlw_host/logs" ]]; then
+    dlw_assert "#16394: read-only linked hooks tree — nothing is written or created under the hooks tree" 0
+else
+    dlw_assert "#16394: read-only linked hooks tree — nothing is written or created under the hooks tree" 1 \
+        "entries before=$_dlw_host_before after=$_dlw_host_after"
+fi
+
+# Neither env var set: from a NON-repo cwd the log goes to $HOME/.loom/logs;
+# from inside a linked WORKTREE, to the main checkout's .loom/logs.
+( cd "$_dlw_nonrepo" && make_input "gh pr merge 123" "$_dlw_nonrepo" | \
+    env -u LOOM_PROJECT_ROOT -u CLAUDE_PROJECT_DIR LOOM_GUARD_DECISION_LOG=1 HOME="$_dlw_home" \
+        "$_dlw_inst_root/.loom/hooks/guard-loom-workflow.sh" >/dev/null 2>&1 ) || true
+if [[ "$(_dlw_last_decision "$_dlw_home/.loom/logs/guard-decisions.log")" == "deny" ]] \
+    && [[ ! -e "$_dlw_inst_root/.loom/hooks/logs" ]]; then
+    dlw_assert "#16394: no env, non-repo cwd — logs to \$HOME/.loom/logs, never under the hooks dir" 0
+else
+    dlw_assert "#16394: no env, non-repo cwd — logs to \$HOME/.loom/logs, never under the hooks dir" 1 \
+        "record: $(_dlw_last_decision "$_dlw_home/.loom/logs/guard-decisions.log")"
+fi
+_dlw_main="$(mktemp -d)"
+git -C "$_dlw_main" init -q
+git -C "$_dlw_main" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m init
+git -C "$_dlw_main" worktree add -q "$_dlw_main-wt" -b wt 2>/dev/null
+( cd "$_dlw_main-wt" && make_input "gh pr merge 123" "$_dlw_main-wt" | \
+    env -u LOOM_PROJECT_ROOT -u CLAUDE_PROJECT_DIR LOOM_GUARD_DECISION_LOG=1 HOME="$_dlw_home" \
+        "$_dlw_inst_root/.loom/hooks/guard-loom-workflow.sh" >/dev/null 2>&1 ) || true
+if [[ "$(_dlw_last_decision "$_dlw_main/.loom/logs/guard-decisions.log")" == "deny" ]] \
+    && [[ ! -e "$_dlw_main-wt/.loom" ]]; then
+    dlw_assert "#16394: no env, inside a linked worktree — logs to the MAIN checkout's .loom/logs" 0
+else
+    dlw_assert "#16394: no env, inside a linked worktree — logs to the MAIN checkout's .loom/logs" 1 \
+        "main record: $(_dlw_last_decision "$_dlw_main/.loom/logs/guard-decisions.log")"
+fi
+
+for _dlw_fixture in "$_dlw_src_root" "$_dlw_inst_root" "$_dlw_nonrepo" "$_dlw_home" "$_dlw_consumer" "$_dlw_main" "$_dlw_main-wt" "$_dlw_host_root"; do
+    if [[ -n "$_dlw_fixture" && "$_dlw_fixture" != "/" && -d "$_dlw_fixture" ]]; then
+        chmod -R u+w "$_dlw_fixture" 2>/dev/null || true
+        rm -rf "$_dlw_fixture"
+    fi
 done
 
 [[ -n "$DLW_DIR" && "$DLW_DIR" != "/" && -d "$DLW_DIR" ]] && rm -rf "$DLW_DIR"
+
+# --- Source shape: no per-character substr() walk (#16267) ------------------
+# The one-true-awk makes every substr() walk the string (u8_char2byte from its
+# start, then u8_strlen over all of it -- upstream d322b2b 2022-05-31,
+# 56dbbc2 2023-10-28), so a substr-per-character walk is O(n^2) there: the
+# #15570 budget fixture above (a ~100 KB loop) took 76 s per masking pass on
+# one-true-awk 20251225 / 20260426 / 20261106, in every locale, and 0.04 s per
+# 40 KB on 20200816 (Apple awk's lineage, which predates the change). gawk
+# cannot see that by timing (its substr is O(1)), so what CI on gawk CAN see is
+# the shape: each walker indexes an array from split(s, C, "") and holds no
+# per-character substr(x, i, 1). Comment lines are skipped so prose may name
+# the idiom. Sister rows live in test-guard-destructive-primary-checkout.sh.
+_wf_walk_pat='substr\([A-Za-z_0-9]+, *[a-z]( *\+ *1)?, *1\)'
+for _wf_fn in mask_command_positional_args mask_for_loop_list_items strip_literal_text mask_data_flag_values; do
+    _wf_body=$(awk -v f="$_wf_fn() {" '$0 == f { p = 1 } p { print } p && /^}/ { exit }' "$GUARD")
+    TOTAL=$((TOTAL + 1))
+    if [[ -n "$_wf_body" ]] && ! printf '%s\n' "$_wf_body" | grep -vE '^[[:space:]]*#' | grep -qE "$_wf_walk_pat"; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: $_wf_fn indexes a split() array, no per-character substr (#16267)"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: $_wf_fn walks with substr(x, i, 1) -- quadratic on the one-true-awk (#16267)"
+    fi
+done
+unset _wf_fn _wf_body _wf_walk_pat
+
+# --- Fail closed when a masker answers nothing (#16267) ----------------------
+# GH_PR_MERGE_SCAN_TEXT is five awk passes deep. An awk that exits without output
+# (a parse error on a stricter awk -- the #16172 class) leaves it empty, and every
+# check that reads it (the merge-redirect fallback, the secret scan, the cargo
+# target-dir scan) would then see an empty command and allow: the silent-allow
+# direction. The hook must deny instead and name the masker, in either engine
+# mode. COMMAND itself is read with jq, so only the maskers lose their awk here.
+# Every assert_allow row above is the negative test: with a working awk this
+# never fires.
+_wf_stub_dir=$(mktemp -d)
+printf '%s\n' '#!/bin/sh' 'exit 2' > "$_wf_stub_dir/awk"
+chmod +x "$_wf_stub_dir/awk"
+TOTAL=$((TOTAL + 1))
+_wf_masker_out=$(PATH="$_wf_stub_dir:$PATH" make_input 'gh pr merge 123' | PATH="$_wf_stub_dir:$PATH" "$GUARD" 2>&1) || true
+if echo "$_wf_masker_out" | jq -e '.hookSpecificOutput.permissionDecision == "deny"' >/dev/null 2>&1 && echo "$_wf_masker_out" | grep -q 'masker-failed'; then
+    PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC}: a masker awk that answers nothing denies instead of allowing (#16267)"
+else
+    FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC}: a masker awk that answers nothing denies instead of allowing (#16267)"
+    echo -e "       Got: $_wf_masker_out"
+fi
+rm -rf "$_wf_stub_dir"
+unset _wf_masker_out
 
 echo ""
 

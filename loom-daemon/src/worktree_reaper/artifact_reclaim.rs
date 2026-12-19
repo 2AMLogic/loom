@@ -568,9 +568,7 @@ fn floor_reached(artifact: &ArtifactDir, floor_gb: u64) -> Option<String> {
 /// whose scheduled pass is in flight is skipped (#7512).
 #[must_use]
 pub fn reclaim_idle_targets_below_floor(fallback_root: &Path, floor_gb: u64) -> ReclaimReport {
-    let roots = crate::workspace_registry::WorkspaceRegistry::load_default()
-        .unwrap_or_default()
-        .effective_roots(fallback_root);
+    let roots = crate::workspace_registry::WorkspaceRegistry::load_effective_roots(fallback_root);
     let stop = |a: &ArtifactDir| floor_reached(a, floor_gb);
     reclaim_idle_targets(&roots, false, &production_artifact_probes(), &stop)
 }

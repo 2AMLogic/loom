@@ -82,7 +82,7 @@ After deduplication, file the draft with `"${AUDIT_SCRIPTS:?}/create-issue.sh" -
 
 ## Guard-Decision Telemetry Review (Standing Policy, #3898)
 
-On a scheduled pass, if `.loom/logs/guard-decisions.log` exists and is nonempty, group new entries by `.pattern`, then inspect representative redacted events. Follow the standing one-issue-per-distinct-trigger policy, checking for prior coverage first. Record whether the observed guard should stand or whether a demonstrated false positive warrants a narrowly scoped proposal. Genuine destructive or unsafe actions retain their protections. Route a new finding through `loom:triage` or `loom:auditor` as applicable.
+On a scheduled pass, if `.loom/logs/guard-decisions.log` exists and is nonempty, group new entries by `.pattern`, then inspect representative redacted events. Reuse prior coverage under the deduplication rule above. File one issue per uncovered trigger, even when the guard acted correctly. In that issue, explain why the trigger should stay flagged or propose a narrow correction for a demonstrated false positive. Genuine destructive or unsafe actions retain their protections. Route a new finding through `loom:triage` or `loom:auditor` as applicable.
 
 ## Bounded Rejection-Review (Standing Policy, #5859)
 
@@ -91,7 +91,3 @@ On scheduled passes, read new `loom:changes-requested` label-add events. Pair ea
 ## Report the pass
 
 Give the audit SHA, the local checks and results, exact-commit CI evidence, skipped or unverified checks and why, and links for any issue or substantive comment. A pass with clean checks and an untested GPU path reports both facts. Never mark an unrun check as passed.
-
-## Terminal Probe Protocol
-
-Respond to a probe with `AGENT:Auditor:<brief-task>`. See [probe protocol](probe-protocol.md).

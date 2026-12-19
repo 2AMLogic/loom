@@ -395,7 +395,8 @@ fn events(journal: &Journal) -> Vec<(u32, Option<bool>, Event)> {
             | JournalEntry::Hold { .. }
             // #14898: the reviewed head, read as evidence below — not a
             // write, so it is not an event and never moves the item.
-            | JournalEntry::Reviewed { .. } => None,
+            | JournalEntry::Reviewed { .. }
+            | JournalEntry::DoctorProof { .. } => None,
         })
         .collect()
 }

@@ -118,8 +118,9 @@ pub struct StaleBlockedArgs {
     #[arg(long)]
     pub no_prs: bool,
 
-    /// Report what Guide's named-blocker PR sweep can release or must leave
-    /// parked. Read-only; unnamed parks and issue rows are outside this mode.
+    /// Report what Guide's PR unblock sweep can release, hand off to Doctor,
+    /// or must leave parked (named-blocker parks and eligible role-authored
+    /// reason-only conflicting parks). Read-only; issue rows are outside this mode.
     #[arg(long, conflicts_with = "no_prs")]
     pub pr_resweep: bool,
 
@@ -282,7 +283,47 @@ fn pr_resweep_row(pr: &batch::Gathered, conflict_route_enabled: bool) -> PrReswe
         blockers: blockers.iter().map(ToString::to_string).collect(),
     };
     if blockers.is_empty() {
-        return row("outside-scope", "no named park record".into());
+        if !crate::stale_blocked::is_reason_only_conflict_park(&pr.body) {
+            return row("outside-scope", "no named park record".into());
+        }
+        let e = match &pr.evidence {
+            Ok(e) => e,
+            Err(why) => return row("unevaluated", why.clone()),
+        };
+        if let Some(hold) = e.champion_hold {
+            return row("held", hold.reason().into());
+        }
+        if crate::work_finder::is_operator_hold(&pr.labels)
+            || pr.labels.iter().any(|l| l == "loom:frozen")
+        {
+            return row("held", "operator or frozen hold".into());
+        }
+        if e.permanent_block {
+            return row("held", crate::stale_blocked::PERMANENT_BLOCK.into());
+        }
+        if let Some(hold) = &e.hold {
+            return row("held", format!("trusted hold comment (`<!-- {} -->`)", hold.marker));
+        }
+        return match &e.pr_resweep_state {
+            Some(PrResweepState::Conflict(conflict)) => {
+                if conflict_route_enabled {
+                    row(
+                        "routable-to-doctor",
+                        format!(
+                            "{conflict}; Guide can hand off reason-only park to Doctor with \
+                             loom:merge-conflict"
+                        ),
+                    )
+                } else {
+                    row("held", format!("{conflict}; Doctor conflict routing is disabled"))
+                }
+            }
+            Some(PrResweepState::Mergeable) => {
+                row("held", "reason-only park is mergeable; not routed to Doctor".into())
+            }
+            Some(PrResweepState::Held(reason)) => row("held", reason.clone()),
+            None => row("unevaluated", "the PR has no confirmed mergeability".into()),
+        };
     }
     let e = match &pr.evidence {
         Ok(e) => e,
@@ -897,6 +938,40 @@ mod tests {
         pr.body.push_str(own_diff);
         assert_eq!(pr_resweep_row(&pr, true).disposition, "held");
         pr.body = own_diff.into();
+        assert_eq!(pr_resweep_row(&pr, true).disposition, "outside-scope");
+
+        let reason_only_dated = "<!-- loom:park Blocked by: (unstated) by=judge \
+            at=2026-10-29T22:50:42Z reason=\"judge token gets 401 on Actions log endpoints\" -->";
+        pr.body = reason_only_dated.into();
+        pr.evidence = Ok(Evidence {
+            pr_resweep_state: Some(PrResweepState::Conflict("merge conflict".into())),
+            ..Evidence::default()
+        });
+        assert_eq!(pr_resweep_row(&pr, true).disposition, "routable-to-doctor");
+        assert_eq!(
+            conflict_dependencies(&[pr_resweep_row(&pr, true)], &issue_parks, "fixture/loom"),
+            [ConflictDependency {
+                issue: 694,
+                blocked_pr: 5991
+            }]
+        );
+        assert_eq!(pr_resweep_row(&pr, false).disposition, "held");
+        pr.evidence.as_mut().unwrap().pr_resweep_state = Some(PrResweepState::Mergeable);
+        assert_eq!(pr_resweep_row(&pr, true).disposition, "held");
+        pr.evidence.as_mut().unwrap().pr_resweep_state =
+            Some(PrResweepState::Conflict("merge conflict".into()));
+        pr.evidence.as_mut().unwrap().permanent_block = true;
+        assert_eq!(pr_resweep_row(&pr, true).disposition, "held");
+        pr.evidence.as_mut().unwrap().permanent_block = false;
+        pr.evidence.as_mut().unwrap().champion_hold = Some(HoldKind::Ratification);
+        assert_eq!(pr_resweep_row(&pr, true).disposition, "held");
+        pr.evidence.as_mut().unwrap().champion_hold = None;
+        pr.labels.push("loom:operator".into());
+        assert_eq!(pr_resweep_row(&pr, true).disposition, "held");
+        pr.labels.pop();
+        pr.body = "<!-- loom:park Blocked by: (unstated) by=human \
+            at=2026-10-29T22:50:42Z reason=\"wait for operator\" -->"
+            .into();
         assert_eq!(pr_resweep_row(&pr, true).disposition, "outside-scope");
 
         pr.body = named;

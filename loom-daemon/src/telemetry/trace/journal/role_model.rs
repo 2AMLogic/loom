@@ -1,5 +1,5 @@
 //! The model a role attempt launched with, on its `loom.role_attempt` span
-//! (#16148).
+//! (#16148), and the API-key pool account it launched on (#16598).
 //!
 //! The outcome span named a model only when the role draw pinned one
 //! (`loom.role_draw.model`). An OpenCode tick — whose model the native model
@@ -30,6 +30,18 @@
 //! model, and a run that names none (a CLI picking its own default) leaves
 //! the key absent rather than filled with a guess. The draw's own selection
 //! (`loom.role_draw.model`) is untouched beside it.
+//!
+//! #16598 rides the same copy for `loom.pool.key`, the label of the API-key
+//! pool account the launch selected. The 2026-12-02 incident counted 133
+//! `provider-exhausted` OpenCode launches across eight hosts and could only
+//! infer, from agreeing reset times, that one key was rediscovered host by
+//! host: no span said which account a run used. `llm.account` cannot answer
+//! that — it names whichever seat the launch resolved, a Claude or Codex
+//! subscription seat included — so the launcher stamps the pool's label alone
+//! under [`POOL_KEY`], and the attempt takes it off its run spans exactly as
+//! it takes the model. The two keys are read on their own terms: a run may
+//! name a label and no model, and the label does not depend on the runs
+//! agreeing on a model.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -38,33 +50,58 @@ use crate::telemetry::trace::{SpanId, SpanName, SpanRecord};
 
 /// `loom.model`: the key the launch's `loom.runtime.run` span carries.
 pub const MODEL: &str = "loom.model";
+/// `loom.pool.key` (#16598): the API-key pool label the run span carries,
+/// carried onto the attempt beside the model, on its own terms.
+pub const POOL_KEY: &str = crate::observability::llm_account::POOL_KEY;
 
-/// The one model `runs` agree on. `None` when they name none, or disagree (a
-/// containment re-exec that changed model is two launches, and neither speaks
-/// for the attempt); a run that names none does not contradict the one that
-/// does.
+/// The one value `runs` agree on under `key`. `None` when they name none, or
+/// disagree (a containment re-exec that changed model is two launches, and
+/// neither speaks for the attempt); a run that names none does not
+/// contradict the one that does.
 #[must_use]
-pub fn agreed_model<'a>(runs: impl IntoIterator<Item = &'a SpanRecord>) -> Option<String> {
-    let models: BTreeSet<&str> = runs
+pub fn agreed_under<'a>(
+    runs: impl IntoIterator<Item = &'a SpanRecord>,
+    key: &str,
+) -> Option<String> {
+    let values: BTreeSet<&str> = runs
         .into_iter()
-        .filter_map(|run| run.attributes.get(MODEL))
+        .filter_map(|run| run.attributes.get(key))
         .map(String::as_str)
         .map(str::trim)
-        .filter(|model| !model.is_empty())
+        .filter(|value| !value.is_empty())
         .collect();
-    match (models.iter().next(), models.len()) {
-        (Some(model), 1) => Some((*model).to_owned()),
+    match (values.iter().next(), values.len()) {
+        (Some(value), 1) => Some((*value).to_owned()),
         _ => None,
     }
 }
 
+/// What a closing `loom.role_attempt` copies off its own `loom.runtime.run`
+/// spans, each key on its own terms.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Launched {
+    /// `loom.model`: the one model the runs agree on.
+    pub model: Option<String>,
+    /// `loom.pool.key`: the one API-key pool label the runs agree on.
+    pub pool_key: Option<String>,
+}
+
+impl Launched {
+    /// Whether the runs agreed on nothing, so a parent holding this is not
+    /// worth an entry.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none() && self.pool_key.is_none()
+    }
+}
+
 /// Per span that has `loom.runtime.run` spans directly under it, their
-/// [`agreed_model`], keyed by that parent's span id. A run's started and
-/// completed entries both count: a run never loses its model, so they agree.
-/// Nothing else names a launch (a tool child's `loom.model` is not the
-/// launch's), and a run under some other span is not this attempt's; the
-/// journal consults the map for `loom.role_attempt` spans only.
-pub(super) fn by_parent(entries: &[Entry]) -> BTreeMap<String, String> {
+/// [`Launched`] facts, keyed by that parent's span id. A run's started and
+/// completed entries both count: a run never loses its model or its label, so
+/// they agree. Nothing else names a launch (a tool child's `loom.model` is
+/// not the launch's), and a run under some other span is not this attempt's;
+/// the journal consults the map for `loom.role_attempt` spans only.
+pub(super) fn by_parent(entries: &[Entry]) -> BTreeMap<String, Launched> {
     let mut runs: BTreeMap<&str, Vec<&SpanRecord>> = BTreeMap::new();
     for record in entries.iter().filter_map(|entry| match entry {
         Entry::Started(active) => Some(&active.record),
@@ -78,7 +115,13 @@ pub(super) fn by_parent(entries: &[Entry]) -> BTreeMap<String, String> {
         }
     }
     runs.into_iter()
-        .filter_map(|(parent, runs)| Some((parent.to_owned(), agreed_model(runs)?)))
+        .filter_map(|(parent, runs)| {
+            let launched = Launched {
+                model: agreed_under(runs.iter().copied(), MODEL),
+                pool_key: agreed_under(runs.iter().copied(), POOL_KEY),
+            };
+            (!launched.is_empty()).then(|| (parent.to_owned(), launched))
+        })
         .collect()
 }
 

@@ -281,6 +281,22 @@ fn auto_init_missing_sweep_command(canonical: &std::path::Path) -> Result<()> {
         );
         return Ok(());
     }
+    // A linked consumer (#16399) holds no payload to install: its Loom files
+    // are the host install's, behind the symlinks it commits. This step runs
+    // only when `/loom:sweep` looks missing, which for a linked consumer means
+    // the links do not resolve on this host — a copy install would silently
+    // switch the mode and would not fix that.
+    if crate::init::linked::consumer::linked_consumer(canonical).is_some() {
+        println!(
+            "  {} is a linked consumer: its Loom payload is the host install's, reached through \
+             the symlinks it commits, so there is nothing to auto-initialize here. {} does not \
+             resolve on this host — install the host tree (loom-daemon linked-install install) \
+             before dispatching into this repository.",
+            canonical.display(),
+            canonical.join(".claude/commands/loom/sweep.md").display()
+        );
+        return Ok(());
+    }
     let canonical_str = canonical
         .to_str()
         .ok_or_else(|| anyhow!("workspace path is not valid UTF-8: {}", canonical.display()))?;
@@ -344,8 +360,10 @@ fn report_session_mount_drift(registry: &crate::workspace_registry::WorkspaceReg
 /// Handle the `workspace` subcommand — mutate/inspect the machine-level
 /// workspace registry (`~/.loom/workspaces.json`) directly on the filesystem.
 /// This runs whether or not the daemon is up; a running daemon re-reads the
-/// same file on its next tick (hot-apply), and its `RegisterWorkspace` /
-/// `DeregisterWorkspace` / `ListWorkspaces` IPC handlers touch the same file.
+/// same file on its next tick (hot-apply). The daemon's IPC socket carries no
+/// workspace-registry request (#16643), and `remove` edits the file only: the
+/// removed repo's pooled sweep registry stays in memory until the daemon
+/// restarts.
 ///
 /// `Add`/`SetWeight`/`Remove`/`Hold`/`Release` are gated by
 /// [`refuse_if_daemon_admin_delegated`] (issue #5345) — `List` is read-only

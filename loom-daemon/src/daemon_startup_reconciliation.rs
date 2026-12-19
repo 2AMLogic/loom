@@ -239,8 +239,7 @@ pub fn spawn_startup_passes(fallback_root: PathBuf) -> watch::Receiver<StartupPa
 /// this daemon. Local file reads only; the same fact is the `review_role_pins`
 /// warning in `loom-daemon health`.
 fn run_startup_review_role_pins_pass(fallback_root: &Path) {
-    let registry = crate::workspace_registry::WorkspaceRegistry::load_default().unwrap_or_default();
-    for root in registry.effective_roots(fallback_root) {
+    for root in crate::workspace_registry::WorkspaceRegistry::load_effective_roots(fallback_root) {
         let pins = crate::health::pinned_review_roles(&root);
         if !pins.is_empty() {
             log::warn!(
@@ -261,8 +260,9 @@ fn run_startup_review_role_pins_pass(fallback_root: &Path) {
 /// daemon's service environment is the one that matters, and an operator's
 /// interactive shell may not carry it. Local file reads only.
 fn run_startup_forge_identity_warnings_pass(fallback_root: &Path) {
-    let registry = crate::workspace_registry::WorkspaceRegistry::load_default().unwrap_or_default();
-    log_forge_identity_warnings(&registry.effective_roots(fallback_root));
+    log_forge_identity_warnings(
+        &crate::workspace_registry::WorkspaceRegistry::load_effective_roots(fallback_root),
+    );
 }
 
 /// [`run_startup_forge_identity_warnings_pass`] over an explicit root list.
@@ -294,9 +294,7 @@ fn run_startup_quarantine_pass(fallback_root: &Path) {
         );
         return;
     }
-    let workspace_registry =
-        crate::workspace_registry::WorkspaceRegistry::load_default().unwrap_or_default();
-    let roots = workspace_registry.effective_roots(fallback_root);
+    let roots = crate::workspace_registry::WorkspaceRegistry::load_effective_roots(fallback_root);
     let gh_bin = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
     let crate::quarantine_reconciliation::deferred::Sweep {
         checked: total_checked,
@@ -413,9 +411,7 @@ fn run_startup_profile_provisioning_pass(fallback_root: &Path) {
 /// it here bounds that to the ordinary closed-entry retention instead. Scans
 /// every registered workspace; a workspace with no join directory is a no-op.
 fn run_startup_trace_join_reconciliation_pass(fallback_root: &Path) {
-    let workspace_registry =
-        crate::workspace_registry::WorkspaceRegistry::load_default().unwrap_or_default();
-    let roots = workspace_registry.effective_roots(fallback_root);
+    let roots = crate::workspace_registry::WorkspaceRegistry::load_effective_roots(fallback_root);
     let mut total_closed = 0usize;
     for root in &roots {
         total_closed += crate::observability::runtime_usage::join::close_orphaned_entries(root);

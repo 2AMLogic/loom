@@ -335,10 +335,8 @@ pub fn list_in_flight_sweeps(
     workspace_pool: &Arc<WorkspacePool>,
     fallback_root: &Path,
 ) -> Vec<String> {
-    let workspace_registry =
-        crate::workspace_registry::WorkspaceRegistry::load_default().unwrap_or_default();
     let mut out = Vec::new();
-    for root in &workspace_registry.effective_roots(fallback_root) {
+    for root in &crate::workspace_registry::WorkspaceRegistry::load_effective_roots(fallback_root) {
         let registry = workspace_pool.get_or_provision(root);
         let sr = registry
             .lock()

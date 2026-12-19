@@ -23,6 +23,11 @@
 //! [`take`] reads the file and deletes it. Outside a role tick
 //! ([`PICK_JOURNAL_ENV`] unset) every writer is a no-op, and every write is
 //! best-effort: a journal failure never changes what the caller prints or runs.
+//!
+//! A run inside a session container cannot reach the host's file, so it is
+//! given the container's own copy of it and the session transport appends
+//! that copy to the host's file once the run has exited
+//! (`crate::session_exec::journal_relay`, #17083).
 
 use std::cell::RefCell;
 use std::ffi::OsString;
@@ -43,7 +48,7 @@ pub const PICK_JOURNAL_ENV: &str = "LOOM_PICK_JOURNAL";
 pub const PICK_JOURNAL_DIR_ENV: &str = "LOOM_PICK_JOURNAL_DIR";
 
 /// A journal stops growing past this many bytes.
-const MAX_JOURNAL_BYTES: u64 = 1 << 20;
+pub(crate) const MAX_JOURNAL_BYTES: u64 = 1 << 20;
 
 /// Rows kept per journal line.
 const MAX_ROWS_PER_ENTRY: usize = 200;
@@ -132,6 +137,17 @@ pub enum JournalEntry {
         number: u32,
         /// The reviewed head SHA.
         head_sha: String,
+    },
+    /// Identity returned by the forge after posting a Doctor's no-fix proof.
+    /// No comment text or other author's activity is recorded here.
+    DoctorProof {
+        repo: String,
+        pr: u64,
+        head: String,
+        id: u64,
+        updated_at: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_digest: Option<String>,
     },
     /// A PR lease release a daemon subcommand made (`lease pr release`,
     /// #14639): the typed outcome Champion's release records on its marker.
@@ -262,10 +278,12 @@ fn step_file_name(root: &Path, sweep_id: &str) -> String {
     format!("step-{workspace}-{name}.jsonl")
 }
 
-/// Give a step's launch its journal ([`step_path`]). A no-op without an
-/// OTLP exporter, like [`attach`].
+/// Give a step its journal. Doctor also needs its posted evidence receipt
+/// for a no-fix release when telemetry export is off.
 pub fn attach_step(command: &mut Command, root: &Path, sweep_id: &str) {
-    if super::ops::global_ops_sink().is_some()
+    use crate::step_role::StepRole;
+    let doctor = matches!(StepRole::parse_sweep_id(sweep_id), Some((StepRole::Doctor, _)));
+    if (doctor || super::ops::global_ops_sink().is_some())
         && crate::forge_etag_store::private_dir(&journal_dir(), true)
     {
         command.env(PICK_JOURNAL_ENV, step_path(root, sweep_id));
@@ -414,6 +432,55 @@ fn append_to(path: &Path, entry: &JournalEntry) {
         // One write per line: concurrent appenders never interleave a line.
         let _ = f.write_all(line.as_bytes());
     }
+}
+
+/// Append journal lines relayed out of a session container to the host's
+/// journal `host` (#17083): the complete lines of `raw` — a trailing partial
+/// line is dropped — each one that decodes as a [`JournalEntry`], in order,
+/// up to the size cap every writer keeps. The session transport calls it
+/// once the container's run has exited (`session_exec::journal_relay`).
+/// Best-effort like every writer: a host file that cannot be opened appends
+/// nothing. Returns the number of lines appended.
+pub(crate) fn append_relayed(host: &Path, raw: &[u8]) -> usize {
+    let mut kept: Vec<&[u8]> = Vec::new();
+    let mut rest = raw;
+    while let Some(end) = rest.iter().position(|b| *b == b'\n') {
+        let line = &rest[..=end];
+        if serde_json::from_slice::<JournalEntry>(line).is_ok() {
+            kept.push(line);
+        }
+        rest = &rest[end + 1..];
+    }
+    let room = MAX_JOURNAL_BYTES.saturating_sub(std::fs::metadata(host).map_or(0, |m| m.len()));
+    let mut used = 0u64;
+    let mut fits = 0;
+    for line in &kept {
+        used += line.len() as u64;
+        if used > room {
+            break;
+        }
+        fits += 1;
+    }
+    kept.truncate(fits);
+    if kept.is_empty() {
+        return 0;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let Ok(mut f) = options.open(host) else {
+        return 0;
+    };
+    // One write per line, like a writer's own: a reader never sees a tear.
+    let appended = kept.len();
+    for line in kept {
+        let _ = f.write_all(line);
+    }
+    appended
 }
 
 fn row_labels(row: &Value) -> Vec<String> {
@@ -718,6 +785,39 @@ pub fn record_marker(number: u64, is_pr: bool, body: &str) {
             head_sha: head_sha.clone(),
         });
     }
+}
+
+/// Use the authenticated POST response. A transport without the comment's
+/// identity or a writer outside the trusted listing leaves the retry timed.
+pub(crate) fn record_doctor_proof(repo: &str, pr: u64, posted: &Value, root: &Path) {
+    let (Some(id), Some(updated_at), Some(body)) =
+        (posted["id"].as_u64(), posted["updated_at"].as_str(), posted["body"].as_str())
+    else {
+        return;
+    };
+    let Some(head) = crate::champion_hold::doctor_grant::no_fix_head(body) else {
+        return;
+    };
+    if journal_path().is_none() || head.len() != 40 || !head.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return;
+    }
+    if updated_at.is_empty()
+        || !crate::comment_trust::TrustPolicy::for_root(root).trusts_json(posted)
+    {
+        return;
+    }
+    if crate::step_dispatch::input_fingerprint::is_bookkeeping_comment(body) {
+        return;
+    }
+    append(&JournalEntry::DoctorProof {
+        repo: repo.to_string(),
+        pr,
+        head: head.to_string(),
+        id,
+        updated_at: updated_at.to_string(),
+        body_digest: Some(crate::short_hash::short_sha16(body)),
+    });
 }
 
 /// Journal a Judge approval refused by the exact-head CI gate (#13274):

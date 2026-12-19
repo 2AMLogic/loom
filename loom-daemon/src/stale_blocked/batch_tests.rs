@@ -144,7 +144,7 @@ pub(super) fn row(number: u32, body: &str, comments: u32, pr: bool, labels: &[&s
         author: None,
         author_association: None,
         is_pull_request: pr,
-        comments,
+        comments: Some(comments),
         open_sub_issues: None,
         labels_at: None,
         draft: false,
@@ -260,6 +260,53 @@ fn named_pr_resweep_reads_only_exact_park_dependencies() {
     assert!(fake.closing_calls.is_empty());
     assert!(fake.merge_calls.is_empty());
     assert_eq!(fake.resweep_calls, vec![5991]);
+}
+
+#[test]
+fn pr_resweep_gathers_dated_role_reason_only_parks_and_skips_ineligible_unnamed_parks() {
+    let mut fake = Fake {
+        rows: vec![
+            row(
+                77,
+                "<!-- loom:park Blocked by: (unstated) by=judge at=2026-10-29T22:50:42Z reason=\"Actions logs 401\" -->",
+                0,
+                true,
+                &["loom:blocked", "loom:review-requested"],
+            ),
+            row(
+                78,
+                "<!-- loom:park Blocked by: (unstated) by=human at=2026-10-29T22:50:42Z reason=\"wait\" -->",
+                1,
+                true,
+                &["loom:blocked", "loom:review-requested"],
+            ),
+            row(
+                79,
+                "<!-- loom:park Blocked by: (unstated) by=judge at=2026-10-29T22:50:42Z reason=\"ci-gate\" -->",
+                1,
+                true,
+                &["loom:blocked"],
+            ),
+        ],
+        resweep: HashMap::from([(77, PrResweepState::Conflict("DIRTY".into()))]),
+        ..Fake::default()
+    };
+    let report = gather_pr_resweep(
+        &mut fake,
+        &fleet(),
+        Options {
+            limit: 1000,
+            no_prs: false,
+            floor: Floor::default(),
+        },
+    );
+    let ev77 = find(&report.items, 77)
+        .evidence
+        .as_ref()
+        .expect("77 gathered");
+    assert_eq!(ev77.pr_resweep_state, Some(PrResweepState::Conflict("DIRTY".into())));
+    assert_eq!(fake.resweep_calls, vec![77]);
+    assert!(fake.comment_calls.is_empty());
 }
 
 #[test]
@@ -787,6 +834,121 @@ fn a_body_record_with_a_reason_and_no_blocker_is_held_with_reason() {
         }
     );
     assert_eq!(verdict_of(find(&out, 2)), Verdict::Undocumented);
+}
+
+// --- #17442: an epic-phase child's parent link is not a blocker ----------------
+
+/// iapyx#8's shape: `[Epic #7] …` carries `loom:epic-phase`, opens with the
+/// `**Epic**` line naming its parent, and is parked on #5.
+const EPIC_PHASE_BODY: &str = "**Epic**: #7 — Conformance and differential infrastructure\n\n\
+                              ## Dependencies\n\nPart of epic #7. Phase 1, no blocking \
+                              dependencies inside the epic.\n\n\
+                              <!-- loom:park Blocked by: #5 by=curator reason=\"needs #5\" -->";
+
+pub(super) fn epic_phase_child(number: u32, extra: &str, labels: &[&str]) -> RestIssue {
+    row(number, &format!("{EPIC_PHASE_BODY}\n{extra}"), 0, false, labels)
+}
+
+pub(super) fn cited(evidence: &super::Evidence) -> Vec<(i64, String)> {
+    evidence
+        .prose
+        .iter()
+        .map(|r| (r.number, r.state.clone()))
+        .collect()
+}
+
+#[test]
+fn an_epic_phase_child_is_cleared_by_its_park_blocker_not_held_by_its_parent() {
+    // #7 stays open until every phase closes; #5 has just closed.
+    let mut fake = Fake::default();
+    fake.rows
+        .push(epic_phase_child(8, "", &["loom:blocked", "loom:epic-phase"]));
+    fake.states.insert((None, 5), state("CLOSED"));
+    fake.states.insert((None, 7), state("OPEN"));
+
+    let (out, err) = run(&mut fake);
+    assert!(err.is_none());
+    let g = find(&out, 8);
+    let evidence = g.evidence.as_ref().unwrap();
+    assert_eq!(cited(evidence), vec![(5, "CLOSED".to_string())]);
+    assert_eq!(evidence.declared, vec![crate::park_record::BlockerRef::local(5)]);
+    assert!(!undeclared(evidence), "the park record still declares #5");
+    match verdict_of(g) {
+        Verdict::Stale(r) => {
+            assert_eq!(r.len(), 1, "{r:?}");
+            assert!(r[0].contains("5:CLOSED"), "{r:?}");
+            assert!(!r[0].contains("7:OPEN"), "the parent is not a cited blocker: {r:?}");
+        }
+        v => panic!("8: {v:?}"),
+    }
+    // Not a blocker, so never read as one.
+    assert_eq!(fake.state_calls, vec![(None, 5)]);
+}
+
+#[test]
+fn an_open_explicit_blocker_beside_the_parent_link_still_holds() {
+    let phase = ["loom:blocked", "loom:epic-phase"];
+    let park_nine = "<!-- loom:park Blocked by: #9 by=curator -->";
+
+    // Also parked on #9, still open: nothing has cleared.
+    let mut fake = Fake::default();
+    fake.rows.push(epic_phase_child(9, park_nine, &phase));
+    fake.states.insert((None, 5), state("OPEN"));
+    fake.states.insert((None, 7), state("OPEN"));
+    fake.states.insert((None, 9), state("OPEN"));
+    let (out, _) = run(&mut fake);
+    assert_eq!(
+        cited(find(&out, 9).evidence.as_ref().unwrap()),
+        vec![(5, "OPEN".into()), (9, "OPEN".into())]
+    );
+    assert_eq!(verdict_of(find(&out, 9)), Verdict::StillBlocked);
+
+    // #5 closed, #9 still open: partially resolved, and #9 is still named.
+    let mut fake = Fake::default();
+    fake.rows.push(epic_phase_child(10, park_nine, &phase));
+    fake.states.insert((None, 5), state("CLOSED"));
+    fake.states.insert((None, 9), state("OPEN"));
+    let (out, _) = run(&mut fake);
+    match verdict_of(find(&out, 10)) {
+        Verdict::Stale(r) => {
+            assert_eq!(r.len(), 1, "{r:?}");
+            assert!(r[0].contains("5:CLOSED") && r[0].contains("9:OPEN"), "{r:?}");
+            assert!(!r[0].contains("7:OPEN"), "{r:?}");
+        }
+        v => panic!("10: {v:?}"),
+    }
+
+    // A prose `Blocked by` outside any record, open: honoured, not Undocumented.
+    let mut fake = Fake::default();
+    fake.rows
+        .push(epic_phase_child(11, "Blocked by #12 for the oracle.", &phase));
+    fake.states.insert((None, 5), state("OPEN"));
+    fake.states.insert((None, 12), state("OPEN"));
+    let (out, _) = run(&mut fake);
+    let prose = find(&out, 11).evidence.as_ref().unwrap();
+    assert_eq!(cited(prose), vec![(5, "OPEN".into()), (12, "OPEN".into())]);
+    assert_eq!(verdict_of(find(&out, 11)), Verdict::StillBlocked);
+}
+
+#[test]
+fn an_epic_link_still_counts_on_an_issue_without_the_phase_label() {
+    // The same body without `loom:epic-phase`: unchanged (#17442 AC 4).
+    let mut fake = Fake::default();
+    fake.rows
+        .push(epic_phase_child(13, "", &["loom:blocked", "loom:important"]));
+    fake.states.insert((None, 5), state("CLOSED"));
+    fake.states.insert((None, 7), state("OPEN"));
+
+    let (out, _) = run(&mut fake);
+    let g = find(&out, 13);
+    assert_eq!(
+        cited(g.evidence.as_ref().unwrap()),
+        vec![(5, "CLOSED".into()), (7, "OPEN".into())]
+    );
+    match verdict_of(g) {
+        Verdict::Stale(r) => assert!(r[0].contains("7:OPEN"), "{r:?}"),
+        v => panic!("13: {v:?}"),
+    }
 }
 
 // --- #13889: permanent-block marker and post-resolution hold comments ---------

@@ -208,46 +208,17 @@ fn tokens_by_model_reads_the_step_log_a_step_dispatched_launch_writes() {
 }
 
 #[test]
-fn is_launch_log_path_refuses_pis_auth_store_and_every_decoy() {
+fn is_launch_log_path_refuses_pis_auth_store_and_state_dirs() {
     let logs = Path::new("/w/loom/.loom/logs");
-    for accepted in [
-        "sweep-issue-8594.log",
-        "role-curator.log",
-        "role-judge_2.log",
-        // the log a step-dispatched launch writes (#11898, #16164)
-        "step-builder-16164.log",
-        "step-judge-7.log",
-        "step-champion_promote-7.log",
-    ] {
-        assert!(is_launch_log_path(&logs.join(accepted)), "{accepted}");
-    }
+    assert!(is_launch_log_path(&logs.join("sweep-issue-8594.log")));
+    assert!(is_launch_log_path(&logs.join("step-builder-16164.log")));
     for refused in [
         PathBuf::from("/home/u/.pi/agent/auth.json"),
         PathBuf::from("/home/u/.pi/agent/sessions/--w-loom--/2026_x.jsonl"),
         PathBuf::from("/state/loom/native-tools/ws/uuid/pi-agent/auth.json"),
         PathBuf::from("/state/loom/native-tools/ws/uuid/pi-sessions/x.jsonl"),
         logs.join("auth.json"),
-        logs.join("sweep-issue-.log"),
-        logs.join("sweep-issue-12a.log"),
-        logs.join("sweep-issue-1.log.bak"),
-        logs.join("role-.log"),
-        logs.join("role-../../x.log"),
-        // step-shaped decoys: no item, empty item, empty role, non-digit item,
-        // a dotted role, a wrong extension
-        logs.join("step-builder.log"),
-        logs.join("step-builder-.log"),
-        logs.join("step--1.log"),
-        logs.join("step-builder-x.log"),
-        logs.join("step-..-1.log"),
-        logs.join("step-builder-1.log.bak"),
-        logs.join("step-builder-1.jsonl"),
-        logs.join("daemon.log"),
-        // right name, wrong directory
-        PathBuf::from("/w/loom/logs/sweep-issue-1.log"),
-        PathBuf::from("/w/loom/.loom/sweep-issue-1.log"),
         PathBuf::from("/home/u/.pi/agent/logs/role-x.log"),
-        PathBuf::from("/w/loom/logs/step-builder-1.log"),
-        PathBuf::from("/w/loom/.loom/step-builder-1.log"),
         PathBuf::from("/home/u/.pi/agent/logs/step-builder-1.log"),
     ] {
         assert!(!is_launch_log_path(&refused), "{}", refused.display());

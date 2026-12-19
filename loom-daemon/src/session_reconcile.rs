@@ -211,7 +211,7 @@ pub fn resolve_enabled(config: &SessionReconcileConfig) -> bool {
 
 fn resolve_enabled_from(env: Option<&str>, config: &SessionReconcileConfig) -> bool {
     match env {
-        Some(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+        Some(v) => crate::env_flag::parse_truthy(v),
         None => config.enabled.unwrap_or(true),
     }
 }
@@ -1370,24 +1370,49 @@ fn converge_bindings(
     if state.docker_retry_at > now {
         return bindings::Pass::default();
     }
-    let converge = |binding: &bindings::Binding, hold: &dyn Fn() -> anyhow::Result<()>| {
-        let (root, _) = binding_account(inventories, &binding.account)
-            .ok_or(private_workspace::AccountAbsent::ActingRoots)?;
-        private_workspace::converge(
-            root,
-            &binding.account,
-            &binding.repository,
-            &binding.base,
-            hold,
-        )
-    };
+    // Host mirrors refreshed so far this pass: a repository several idle
+    // seats all just registered is fetched into its shared store once.
+    let refreshed_mirrors = std::cell::RefCell::new(HashSet::new());
+    // The hold index includes fallback-only inventories. Resolve each declared
+    // spelling against the acting roots before deciding which seat it can use.
+    let mut routes = HashMap::new();
+    for binding in &declared.bindings {
+        let reference = binding.account.as_str();
+        routes
+            .entry(reference)
+            .or_insert_with(|| binding_account(inventories, reference));
+    }
+    let route = |reference: &str| routes.get(reference).copied().flatten();
+    let converge_account =
+        |account: &str, due: &[&bindings::Binding], hold: &dyn Fn() -> anyhow::Result<()>| {
+            let Some((root, descriptor)) = route(account) else {
+                // No profile exists to read registrations from: every due
+                // binding reports the absence and keeps its early retry.
+                return due
+                    .iter()
+                    .map(|_| Err(private_workspace::AccountAbsent::ActingRoots.into()))
+                    .collect();
+            };
+            let requested: Vec<(&str, &str)> = due
+                .iter()
+                .map(|binding| (binding.repository.as_str(), binding.base.as_str()))
+                .collect();
+            private_workspace::converge_batch_on_profile(
+                root,
+                account,
+                Some(descriptor),
+                &requested,
+                hold,
+                Some(&mut refreshed_mirrors.borrow_mut()),
+            )
+        };
     let registered = |account: &str| {
-        binding_account(inventories, account)
+        route(account)
             .map_or(Ok(None), |(root, _)| private_workspace::registered_repositories(root, account))
     };
     let mut observed = HashMap::new();
     let mut ready = |reference: &str, wait: &bindings::WaitReason| {
-        let Some((_, account)) = binding_account(inventories, reference) else {
+        let Some((_, account)) = route(reference) else {
             return if inventory_complete {
                 BindingReadiness::Missing
             } else {
@@ -1405,7 +1430,10 @@ fn converge_bindings(
         declared,
         &mut bindings::Inputs {
             index,
-            converge: &converge,
+            seat: &|reference| {
+                route(reference).map(|(root, a)| (root, a.credential_reference.as_path()))
+            },
+            converge_account: &converge_account,
             ready: &mut ready,
             registered: &registered,
         },

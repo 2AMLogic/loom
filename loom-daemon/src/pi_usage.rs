@@ -120,63 +120,7 @@ const USAGE_EVENT: &str = "message_end";
 /// The stream's header line type (`{"type":"session","version":3,"id":…}`).
 const SESSION_HEADER: &str = "session";
 
-/// Whether `path` is a Loom launch log this reader may open: a
-/// `sweep-issue-<digits>.log`, `role-<name>.log` or `step-<role>-<item>.log`
-/// whose parent directory is `logs` inside a `.loom` directory. Everything
-/// else — Pi's own state tree included — is refused before any open.
-///
-/// The step shape is here because the daemon dispatches every role session as
-/// a step (#11898), logging to `step-<role>-<item>.log`
-/// ([`crate::launch_record::step_log_path`]): a gate without it refused the
-/// very file a step-dispatched Pi launch writes, so that step's usage was
-/// never attributable (#16164).
-#[must_use]
-pub fn is_launch_log_path(path: &Path) -> bool {
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    let in_loom_logs = parent.file_name().is_some_and(|n| n == "logs")
-        && parent
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|n| n == ".loom");
-    if !in_loom_logs {
-        return false;
-    }
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let Some(stem) = name.strip_suffix(".log") else {
-        return false;
-    };
-    if let Some(issue) = stem.strip_prefix("sweep-issue-") {
-        return !issue.is_empty() && issue.bytes().all(|b| b.is_ascii_digit());
-    }
-    if let Some(role) = stem.strip_prefix("role-") {
-        return is_name_segment(role);
-    }
-    if let Some(step) = stem.strip_prefix("step-") {
-        // Split at the LAST `-`, so a role that itself contains one still
-        // parses whole; the item is always the digit-only tail.
-        let Some((role, item)) = step.rsplit_once('-') else {
-            return false;
-        };
-        return is_name_segment(role)
-            && !item.is_empty()
-            && item.bytes().all(|b| b.is_ascii_digit());
-    }
-    false
-}
-
-/// A role-shaped log-name segment: non-empty, and only the characters a role
-/// name is written with — which also rules out every path separator and dot,
-/// so no `..` can ride in through a name.
-fn is_name_segment(segment: &str) -> bool {
-    !segment.is_empty()
-        && segment
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
+pub use crate::launch_record::is_launch_log_path;
 
 /// Read a launch log, or `None` when `path` is not one ([`is_launch_log_path`])
 /// or cannot be read. The single file open in this module.

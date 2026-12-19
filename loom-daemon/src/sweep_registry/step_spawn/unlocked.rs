@@ -16,7 +16,10 @@
 //!    Judge step's CI-pending check ([`ci_pending_at_spawn`], #15972);
 //! 3. **locked**: the sweep id, the item's lock, and the pre-claim
 //!    command;
-//! 4. **unlocked**: the pre-claim (non-Builder roles);
+//! 4. **unlocked**: the pre-claim (non-Builder roles), then a granted Doctor
+//!    step's consumption of its cycle grant (#17447,
+//!    `step_dispatch::doctor_grant::consume`): the one forge write that
+//!    makes the grant single-use, made only once this step holds the lease;
 //! 5. **locked**: the roll gate again (a roll may have paused spawns while the
 //!    lock was released), a Builder's claim flip and lease comment (the same
 //!    phase a sweep takes it in), the stagger and the spawn;
@@ -63,7 +66,7 @@ pub struct StepSpawnTimings {
     /// Phase 5 but the Builder's claim: the roll gate, the stagger, the
     /// spawn.
     pub launch: Duration,
-    /// Phases 6 and 7: the account-selection poll and the record.
+    /// Phases 6 and 7: the preflight poll, grant settlement and the record.
     pub account: Duration,
 }
 
@@ -126,6 +129,8 @@ impl SweepRegistry {
                 refusal.claim.as_deref(),
                 refusal.assignment_id.as_deref(),
                 refusal.captain.as_deref(),
+                refusal.ci_gate.as_deref(),
+                refusal.escalation.as_deref(),
             );
             log::info!(
                 "sweep_registry: {} step on #{} not spawned — {refusal}",
@@ -143,7 +148,8 @@ impl SweepRegistry {
             }
             reg.config.clone()
         };
-        match blocking(|| captain_claim(&config.workspace_root, item, role)) {
+        let inputs = request.inputs.clone();
+        match blocking(|| captain_claim(&config.workspace_root, item, role, inputs.as_ref())) {
             Ok(Some(granted)) => {
                 let _ = grant.set(granted);
             }
@@ -158,13 +164,34 @@ impl SweepRegistry {
         let target = (role == StepRole::Builder)
             .then(|| locked(registry).open_pr_listing_target())
             .flatten();
-        if let Some(pr) = target.and_then(|t| blocking(|| landed_at_spawn(&t, item))) {
+        let landed = target
+            .as_ref()
+            .and_then(|t| blocking(|| landed_at_spawn(t, item)));
+        if let Some(pr) = landed {
             lap(&mut timings.resolve);
             locked(registry).hold_landed_builder(item);
             return Err(refuse(landed_refusal(item, pr)));
         }
-        let resolved = blocking(|| Self::resolve_step_launch(&config, role, &kind));
+        // #16802: an issue whose streak of failed GLM-route Builder attempts
+        // reached the threshold draws on Codex. The streak is read under the
+        // lock, the issue inputs that can reset it with the lock released.
+        let escalation =
+            if role == StepRole::Builder && locked(registry).builder_escalation_pending(item) {
+                let inputs = target
+                    .as_ref()
+                    .map_or_else(glm_escalation::Inputs::default, |t| {
+                        blocking(|| glm_escalation::inputs_at(&t.0, &t.1, &t.2, item))
+                    });
+                let escalation = locked(registry).resolve_builder_escalation(item, &inputs);
+                note_builder_escalation(item, escalation.as_ref());
+                escalation
+            } else {
+                None
+            };
+        let resolved =
+            blocking(|| Self::resolve_step_launch(&config, request, escalation.as_ref()));
         lap(&mut timings.resolve);
+        locked(registry).note_command_resolution(role, &resolved);
         let launch = match resolved {
             Ok(launch) => launch,
             Err(refusal) => {
@@ -180,12 +207,16 @@ impl SweepRegistry {
         // A Judge step whose head's CI still runs is refused here (#15972):
         // after the launch admission (a busy seat makes no forge call), before
         // any lock, claim or session.
-        if role == StepRole::Judge {
+        let ci_gate = (role == StepRole::Judge).then(|| {
             let target = locked(registry).open_pr_listing_target();
-            if let Some(head) = target.and_then(|t| blocking(|| ci_pending_at_spawn(&t, item))) {
-                return Err(refuse(ci_pending_refusal(item, &head)));
-            }
+            Box::new(blocking(|| {
+                target.map_or_else(CiGateReading::default, |t| ci_pending_at_spawn(&t, item))
+            }))
+        });
+        if let Some(head) = ci_gate.as_ref().and_then(|reading| reading.pending_head()) {
+            return Err(refuse(ci_pending_refusal(item, head).with_ci_gate(ci_gate)));
         }
+        let refuse = |refusal: StepRefusal| refuse(refusal.with_ci_gate(ci_gate.clone()));
         let sweep_id = generate_sweep_id(&kind);
         // Every forge call below (lock, claim, pre-claim) is made for this
         // sweep: stamp its `invoke github` spans (#13171). `blocking` stays
@@ -204,7 +235,7 @@ impl SweepRegistry {
                 return Err(refuse(StepRefusal::new("claimed", format!("{e:#}"))));
             }
             (role != StepRole::Builder && !config.skip_label_flip)
-                .then(|| reg.step_claim_command(item, role, &sweep_id))
+                .then(|| reg.step_claim_command(item, role, &sweep_id, launch.runtime()))
         };
         let mut claim = None;
         if let Some(cmd) = claim_cmd {
@@ -219,45 +250,46 @@ impl SweepRegistry {
             }
         }
         lap(&mut timings.claim);
-        let mut prepared = {
-            let mut reg = locked(registry);
-            // A roll may have paused spawns while the lock was released (B5):
-            // admit again before the child, under the same lock the spawn's
-            // `MidSpawn` is entered under.
-            if let Err(e) = reg.roll_gate.admit(&kind) {
-                reg.unwind_step_claim(item, role, &sweep_id, role != StepRole::Builder);
-                drop(reg);
-                return Err(refuse(StepRefusal::new("roll_paused", e)));
-            }
-            if role == StepRole::Builder {
-                lap(&mut timings.launch);
-                let claimed = reg.pre_claim_step(item, role, &sweep_id);
-                lap(&mut timings.claim);
-                if let Err(refusal) = claimed {
-                    reg.unwind_step_claim(item, role, &sweep_id, false);
-                    drop(reg);
-                    return Err(refuse(refusal));
-                }
-            }
-            let spawned = reg.spawn_prepared_step(request, &sweep_id, launch, host_gate);
-            lap(&mut timings.launch);
-            match spawned {
-                Ok(p) => p,
-                Err(refusal) => {
-                    drop(reg);
-                    return Err(refuse(refusal));
-                }
-            }
-        };
-        prepared.claim = claim;
-        prepared.assignment = grant.get().cloned();
-        let (token_name, runtime, death) = blocking(|| {
-            poll_and_classify_spawned_child(
-                &mut prepared.child,
-                &prepared.log_path,
-                &prepared.header_anchor,
+        let target = request
+            .cycle_grant
+            .as_ref()
+            .and_then(|_| locked(registry).open_pr_listing_target());
+        let mut claimed = role != StepRole::Builder;
+        let spawned = blocking(|| {
+            request.launch_claimed(
+                target.as_ref(),
+                claim.as_ref().map(|_| sweep_id.as_str()),
+                |nonce| {
+                    let mut reg = locked(registry);
+                    // A roll can pause dispatch during the preclaim or reservation.
+                    // A refusal here returns the grant before releasing the lease.
+                    reg.roll_gate
+                        .admit(&kind)
+                        .map_err(|e| StepRefusal::new("roll_paused", e))?;
+                    if role == StepRole::Builder {
+                        lap(&mut timings.launch);
+                        let result = reg.pre_claim_step(item, role, &sweep_id, launch.runtime());
+                        lap(&mut timings.claim);
+                        result?;
+                        claimed = true;
+                    }
+                    reg.spawn_prepared_step(request, &sweep_id, launch, host_gate, nonce)
+                },
             )
         });
+        lap(&mut timings.launch);
+        let (mut prepared, reservation) = match spawned {
+            Ok(p) => p,
+            Err(refusal) => {
+                locked(registry).unwind_step_claim(item, role, &sweep_id, claimed);
+                return Err(refuse(refusal));
+            }
+        };
+        prepared.grant_reservation = reservation;
+        prepared.claim = claim;
+        prepared.assignment = grant.get().cloned();
+        prepared.ci_gate = ci_gate;
+        let (token_name, runtime, death) = blocking(|| prepared.poll());
         let finished = locked(registry).finish_step_spawn(prepared, token_name, runtime, death);
         lap(&mut timings.account);
         finished
@@ -313,6 +345,45 @@ mod tests {
         for id in ids {
             let _ = reg.cancel(&id, Duration::from_millis(50));
         }
+    }
+
+    /// #17447: a granted Doctor step spends its grant through the forge, once
+    /// it holds the PR's lease. A registry with no listing target can verify
+    /// nothing, so the step is refused before any launch and the grant is
+    /// unspent: the same request is refused the same way again, and no
+    /// child ever carried `--cycle-grant`.
+    #[test]
+    #[serial]
+    fn a_granted_doctor_step_without_a_listing_target_is_refused_before_the_launch() {
+        let dir = tempdir().unwrap();
+        let (reg, record) = fixture_registry(dir.path());
+        let registry = Arc::new(Mutex::new(reg));
+        let mut request = StepSpawnRequest::new(9_400, StepRole::Doctor);
+        request.cycle_grant = Some(crate::champion_hold::doctor_grant::Grant {
+            head: "1".repeat(40),
+            scope: "the bias relay only".into(),
+            id: 7,
+            by: "rjwalters".into(),
+            at: 2,
+        });
+        for _ in 0..2 {
+            let refused = SweepRegistry::spawn_step_unlocked(&registry, &request)
+                .unwrap_err()
+                .downcast::<StepRefusal>()
+                .unwrap();
+            assert_eq!(refused.reason, "grant_unverified", "{refused}");
+        }
+        assert!(
+            !registry
+                .lock()
+                .unwrap()
+                .entries
+                .values()
+                .any(|e| matches!(e.kind, SweepKind::Step { item: 9_400, .. })),
+            "nothing launched"
+        );
+        let log = std::fs::read_to_string(&record).unwrap_or_default();
+        assert!(!log.contains("--cycle-grant"), "{log}");
     }
 
     /// #12298: concurrent spawns in two repos' registries launch through the

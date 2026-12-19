@@ -72,7 +72,7 @@ The script automatically highlights important events:
 - Client disconnected: IPC cleanup
 
 // Low priority (gray)
-- SendInput / GetTerminalOutput: Polling traffic (noisy)
+- SendInput: Per-request traffic (noisy)
 ```
 
 ### 🛠 Development Benefits

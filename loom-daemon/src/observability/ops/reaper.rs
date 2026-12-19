@@ -19,13 +19,20 @@
 //! The span is an instant (the log seam has no start time), its own root, keyed
 //! like every derived ID on the facts that name it, and carries the daemon's
 //! version and full SHA through [`provenance::stamp`](crate::telemetry::trace::provenance::stamp).
+//!
+//! [`SeatAttempt`] / [`seat_reclaim_span`] build the `loom.seat_reclaim` span
+//! (#17217) beside these: one per seat a private-workspace seat-reclaim walk
+//! reached **or skipped**, so "is reclaim running, and what does it free?" is
+//! answerable from the store. A seat the walk skipped emits nothing above —
+//! `report_seat` publishes the per-seat passes only for an outcome — which is
+//! how days of `skip(image)` went unseen (2AMLogic/.loom#822).
 
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
 
 use crate::telemetry::trace::{
-    SpanName, SpanRecord, SpanStatus, TraceAttributes, TraceContext, TraceId,
+    SpanName, SpanRecord, SpanStatus, TraceAttributes, TraceContext, TraceId, STATUS_MESSAGE,
 };
 
 /// The removal pass.
@@ -263,6 +270,111 @@ pub fn publish_removal(repo_root: &Path, r: &Removal<'_>) -> Option<TraceId> {
     let trace_id = span.context.trace_id.clone();
     super::emit_span(span);
     Some(trace_id)
+}
+
+/// One seat's attempt in a private-workspace seat-reclaim walk (#17217), as
+/// its `loom.seat_reclaim` span reports it — for a seat the walk reached and
+/// for one it skipped alike, since a walk that skipped every seat freed
+/// nothing and used to leave no trace outside the host log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeatAttempt<'a> {
+    /// The seat's account name, never a host path (account names are
+    /// validated to `[A-Za-z0-9._-]`).
+    pub account: &'a str,
+    /// The completion line's per-seat class: `reclaimed` (the in-container
+    /// verb ran to a usable report, whether or not it freed anything), a
+    /// fixed `skip(<class>)` (`skip(image)`, `skip(busy)`, `skip(stopped)`,
+    /// `skip(not-idle)`), or `error`. Never the skip's free-text reason.
+    pub outcome: &'a str,
+    /// The session image reference the container runs (`Config.Image`) — the
+    /// in-container verb's version proxy, since a stock release image is
+    /// tagged with the `loom-daemon` version it ships. Absent when the walk
+    /// never inspected the container.
+    pub image: Option<&'a str>,
+    /// Bytes the attempt freed; `0` for a skipped seat.
+    pub bytes: u64,
+    /// Step-scratch entries the attempt removed; `0` for a skipped seat.
+    pub scratch_removed: usize,
+    /// Linked worktrees the attempt removed; `0` for a skipped seat.
+    pub worktrees_removed: usize,
+    /// Idle clone working trees the attempt evicted; `0` for a skipped seat.
+    pub trees_removed: usize,
+    /// Idle clones the attempt removed whole; `0` for a skipped seat.
+    pub clones_removed: usize,
+    /// How long the attempt took, skip or run.
+    pub elapsed: std::time::Duration,
+    /// The walk reached no seat and at least one skip needs an operator:
+    /// `(such seats, seats in the walk)`. Every seat span of such a walk is
+    /// an error, so one alert rule matches a host whose reclaim is not
+    /// running at all; a walk where any seat ran, or whose skips were all
+    /// benign, emits `ok` spans.
+    pub walk_unreachable: Option<(usize, usize)>,
+}
+
+/// The span for one seat attempt `s` on `host`, at `at`: an instant, its own
+/// root, keyed like every derived ID on the facts that name it.
+#[must_use]
+pub fn seat_reclaim_span(s: &SeatAttempt<'_>, host: &str, at: DateTime<Utc>) -> SpanRecord {
+    let name = SpanName::SeatReclaim;
+    let instant = crate::telemetry::trace::instant(at);
+    let pid = std::process::id().to_string();
+    let context = TraceContext::derived(
+        name.as_str(),
+        &[host, s.account, s.outcome, instant.as_str(), pid.as_str()],
+    );
+    let mut attributes = TraceAttributes::new();
+    attributes.insert("loom.seat_reclaim.seat".into(), s.account.to_string());
+    attributes.insert("loom.seat_reclaim.host".into(), host.to_string());
+    attributes.insert("loom.seat_reclaim.outcome".into(), s.outcome.to_string());
+    if let Some(image) = s.image {
+        attributes.insert("loom.seat_reclaim.image".into(), image.to_string());
+    }
+    attributes.insert("loom.seat_reclaim.bytes".into(), s.bytes.to_string());
+    attributes.insert("loom.seat_reclaim.scratch_removed".into(), s.scratch_removed.to_string());
+    attributes
+        .insert("loom.seat_reclaim.worktrees_removed".into(), s.worktrees_removed.to_string());
+    attributes.insert("loom.seat_reclaim.trees_removed".into(), s.trees_removed.to_string());
+    attributes.insert("loom.seat_reclaim.clones_removed".into(), s.clones_removed.to_string());
+    attributes.insert("loom.seat_reclaim.duration_ms".into(), s.elapsed.as_millis().to_string());
+    let status = if let Some((unreachable, seats)) = s.walk_unreachable {
+        // A fixed template plus the two counts: never a skip's wording.
+        attributes.insert(
+            STATUS_MESSAGE.to_owned(),
+            format!(
+                "seat reclaim reached no seat: {unreachable} of {seats} seat(s) skipped, at \
+                 least one for a reason an operator must act on"
+            ),
+        );
+        SpanStatus::Error
+    } else {
+        SpanStatus::Ok
+    };
+    crate::telemetry::trace::provenance::stamp(&mut attributes);
+    SpanRecord {
+        context,
+        parent_span_id: None,
+        name,
+        started_at: at,
+        ended_at: at,
+        status,
+        attributes,
+        events: Vec::new(),
+        links: Vec::new(),
+    }
+}
+
+/// Export one walk's seat attempts through the daemon's ops sink: one span
+/// per attempt, all under one report instant and this host's id, resolved
+/// once. Never fails; nothing is built without a sink.
+pub fn publish_seat_reclaim<'a>(seats: impl IntoIterator<Item = SeatAttempt<'a>>) {
+    if !super::spans_exported() {
+        return;
+    }
+    let host = crate::host_identity::host_identity();
+    let at = Utc::now();
+    for seat in seats {
+        super::emit_span(seat_reclaim_span(&seat, &host, at));
+    }
 }
 
 #[cfg(test)]
@@ -545,5 +657,187 @@ mod tests {
         assert_eq!(captured.spans.len(), 1);
         assert_eq!(trace_id.as_ref(), Some(&captured.spans[0].context.trace_id));
         assert_eq!(captured.spans[0].name.as_str(), "reaper.removal");
+    }
+
+    /// #17217: a helper with every field set, so each test varies only what
+    /// it is about.
+    fn attempt<'a>(account: &'a str, outcome: &'a str) -> SeatAttempt<'a> {
+        SeatAttempt {
+            account,
+            outcome,
+            image: Some("ghcr.io/2amlogic/loom-worker-session:0.20.101"),
+            bytes: 4096,
+            scratch_removed: 2,
+            worktrees_removed: 1,
+            trees_removed: 3,
+            clones_removed: 4,
+            elapsed: std::time::Duration::from_millis(1400),
+            walk_unreachable: None,
+        }
+    }
+
+    /// #17217 AC: one span per seat of `{ran, skip(image), skip(busy)}`,
+    /// each naming the seat, the host, the image, the outcome, the bytes, the
+    /// four counts and the wall time, and every key surviving the export bound.
+    #[test]
+    fn one_seat_reclaim_span_per_seat_ran_or_skipped() {
+        let seats = [
+            attempt("agent-1", "reclaimed"),
+            attempt("agent-2", "skip(image)"),
+            attempt("agent-3", "skip(busy)"),
+        ];
+        let mut trace_ids = Vec::new();
+        for s in &seats {
+            let span = seat_reclaim_span(s, "loom-crew-3", at());
+            assert_eq!(span.name.as_str(), "loom.seat_reclaim");
+            assert_eq!(span.status, SpanStatus::Ok, "{s:?}");
+            assert!(span.parent_span_id.is_none(), "its own root");
+            assert_eq!(span.started_at, span.ended_at, "an instant");
+            assert!(span.validate().is_ok());
+            let bounded = span.clone().bounded();
+            for (key, want) in [
+                ("loom.seat_reclaim.seat", s.account),
+                ("loom.seat_reclaim.host", "loom-crew-3"),
+                ("loom.seat_reclaim.outcome", s.outcome),
+                ("loom.seat_reclaim.image", "ghcr.io/2amlogic/loom-worker-session:0.20.101"),
+                ("loom.seat_reclaim.bytes", "4096"),
+                ("loom.seat_reclaim.scratch_removed", "2"),
+                ("loom.seat_reclaim.worktrees_removed", "1"),
+                ("loom.seat_reclaim.trees_removed", "3"),
+                ("loom.seat_reclaim.clones_removed", "4"),
+                ("loom.seat_reclaim.duration_ms", "1400"),
+            ] {
+                assert_eq!(bounded.attributes.get(key).map(String::as_str), Some(want), "{key}");
+                assert!(
+                    crate::telemetry::ops::OPS_SPAN_ATTRIBUTE_KEYS.contains(&key),
+                    "{key} is not exportable"
+                );
+            }
+            assert!(!bounded.attributes.contains_key(STATUS_MESSAGE));
+            assert!(
+                span.attributes
+                    .contains_key(crate::telemetry::trace::provenance::DAEMON_VERSION)
+                    && span
+                        .attributes
+                        .contains_key(crate::telemetry::trace::provenance::DAEMON_REVISION),
+                "the host daemon's version and full SHA"
+            );
+            // The builder takes no path at all: the seat is its account name.
+            assert!(
+                !span
+                    .attributes
+                    .values()
+                    .any(|v| v.contains("/private-workspace-seats") || v.contains("/origin")),
+                "no path: {:?}",
+                span.attributes
+            );
+            assert_eq!(
+                span.context,
+                seat_reclaim_span(s, "loom-crew-3", at()).context,
+                "deterministic"
+            );
+            trace_ids.push(span.context.trace_id.as_str().to_owned());
+        }
+        assert_eq!(
+            trace_ids
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            seats.len(),
+            "one walk's seats are one span each, never one deduplicated span"
+        );
+    }
+
+    /// #17217 AC: a skipped seat has no bytes or counts, and the span says
+    /// so with zeros rather than dropping the attributes.
+    #[test]
+    fn a_seat_never_inspected_carries_zeros_and_no_image() {
+        let s = SeatAttempt {
+            image: None,
+            bytes: 0,
+            scratch_removed: 0,
+            worktrees_removed: 0,
+            trees_removed: 0,
+            clones_removed: 0,
+            elapsed: std::time::Duration::from_millis(12),
+            ..attempt("agent-1", "skip(busy)")
+        };
+        let bounded = seat_reclaim_span(&s, "h", at()).bounded();
+        for key in [
+            "loom.seat_reclaim.bytes",
+            "loom.seat_reclaim.scratch_removed",
+            "loom.seat_reclaim.worktrees_removed",
+            "loom.seat_reclaim.trees_removed",
+            "loom.seat_reclaim.clones_removed",
+        ] {
+            assert_eq!(bounded.attributes.get(key).map(String::as_str), Some("0"), "{key}");
+        }
+        assert_eq!(bounded.attributes["loom.seat_reclaim.duration_ms"], "12");
+        // Unknown is absent, never a placeholder.
+        assert!(!bounded.attributes.contains_key("loom.seat_reclaim.image"));
+    }
+
+    /// #17217 AC: a walk that reached no seat, with at least one skip an
+    /// operator must act on, marks every one of its seat spans an error with
+    /// a fixed status message; a walk where a seat ran, or whose skips were
+    /// all benign, marks none.
+    #[test]
+    fn a_walk_that_reached_no_seat_marks_its_seat_spans_as_errors() {
+        for outcome in ["skip(image)", "skip(busy)", "error"] {
+            let s = SeatAttempt {
+                walk_unreachable: Some((12, 13)),
+                ..attempt("agent-1", outcome)
+            };
+            let span = seat_reclaim_span(&s, "h", at());
+            assert_eq!(span.status, SpanStatus::Error, "{outcome}");
+            let bounded = span.bounded();
+            assert_eq!(
+                bounded.attributes.get(STATUS_MESSAGE).map(String::as_str),
+                Some(
+                    "seat reclaim reached no seat: 12 of 13 seat(s) skipped, at least one for a \
+                     reason an operator must act on"
+                ),
+                "{outcome}"
+            );
+        }
+        for outcome in [
+            "reclaimed",
+            "skip(image)",
+            "skip(busy)",
+            "skip(stopped)",
+            "skip(not-idle)",
+        ] {
+            let span = seat_reclaim_span(&attempt("agent-1", outcome), "h", at());
+            assert_eq!(span.status, SpanStatus::Ok, "{outcome}");
+            assert!(!span.attributes.contains_key(STATUS_MESSAGE), "{outcome}");
+        }
+    }
+
+    #[test]
+    fn seat_reclaim_publish_goes_to_the_ops_sink_when_one_is_registered() {
+        let seats = [
+            attempt("agent-7", "skip(image)"),
+            attempt("agent-8", "reclaimed"),
+        ];
+        let ((), captured) =
+            super::super::capture::capture(|| publish_seat_reclaim(seats.iter().cloned()));
+        assert_eq!(captured.spans.len(), 2, "one per seat attempt");
+        for (span, s) in captured.spans.iter().zip(&seats) {
+            assert_eq!(span.name.as_str(), "loom.seat_reclaim");
+            assert_eq!(span.attributes["loom.seat_reclaim.seat"], s.account);
+            assert_eq!(span.attributes["loom.seat_reclaim.outcome"], s.outcome);
+            assert_eq!(
+                span.attributes["loom.seat_reclaim.host"],
+                crate::host_identity::host_identity()
+            );
+        }
+        assert_eq!(
+            captured.spans[0].started_at, captured.spans[1].started_at,
+            "one walk, one report instant"
+        );
+        assert_ne!(
+            captured.spans[0].context.trace_id, captured.spans[1].context.trace_id,
+            "and still one trace per seat"
+        );
     }
 }

@@ -133,6 +133,74 @@ fn workflow_only_changes_select_the_native_regression_suite() {
     }
 }
 
+/// #16316. The two compile-only Rust jobs gate on `rust`, which carries no
+/// `defaults/**`, so a defaults-only PR skips them; `backend-tests` keeps
+/// `backend`, which still carries it because the unit tests embed and read
+/// it. `rust` may carry nothing `backend` lacks except the two Cargo-side
+/// inputs no group had before, so a PR that lints still tests.
+#[test]
+fn compile_only_rust_jobs_gate_on_rust_and_unit_tests_keep_backend() {
+    let (ci, _) = workflows();
+    let ci = &ci;
+    let gate = |job: &str| at(ci, &["jobs", job, "if"]).as_str().unwrap();
+    for job in ["backend-lint-and-check", "macos-check"] {
+        let condition = gate(job);
+        assert!(
+            condition.contains("needs.changes.outputs.rust == 'true'"),
+            "{job} must gate on `rust`: {condition}"
+        );
+        assert!(
+            !condition.contains("outputs.backend"),
+            "{job} still gates on `backend`: {condition}"
+        );
+    }
+    for job in ["backend-tests", "backend-integration-tests"] {
+        let condition = gate(job);
+        assert!(
+            condition.contains("needs.changes.outputs.backend == 'true'"),
+            "{job} must keep `backend`: {condition}"
+        );
+        assert!(
+            !condition.contains("outputs.rust"),
+            "{job} must not gate on `rust`: {condition}"
+        );
+    }
+
+    let filters = yaml::parse(
+        at(ci, &["jobs", "changes", "env", "PR_PATH_FILTERS"])
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let group = |name: &str| -> Vec<&str> {
+        at(&filters, &[name])
+            .items()
+            .iter()
+            .filter_map(Node::as_str)
+            .collect()
+    };
+    let (rust, backend) = (group("rust"), group("backend"));
+    assert!(rust.contains(&"loom-daemon/**"), "`rust` must carry the sources: {rust:?}");
+    assert!(
+        rust.contains(&".github/workflows/ci.yml"),
+        "a ci.yml edit must exercise the jobs it defines: {rust:?}"
+    );
+    assert!(
+        !rust.iter().any(|p| p.starts_with("defaults/")),
+        "`rust` must not carry `defaults/**`: {rust:?}"
+    );
+    assert!(
+        backend.contains(&"defaults/**"),
+        "`backend` must keep `defaults/**`: {backend:?}"
+    );
+    for path in &rust {
+        assert!(
+            backend.contains(path) || matches!(*path, ".cargo/config.toml" | "rustfmt.toml"),
+            "`rust` carries {path}, which `backend` lacks: a PR touching it would lint without testing"
+        );
+    }
+}
+
 #[test]
 fn all_five_actual_guards_enable_the_canonical_repository_and_refuse_forks() {
     let (ci, release) = workflows();
@@ -310,5 +378,69 @@ fn images_publish_under_the_lowercased_repository_owner_namespace() {
                 .contains("${GITHUB_REPOSITORY_OWNER,,}"),
             "{job}: the owner must be lower-cased"
         );
+    }
+}
+
+/// #16790. Each overlay job prepares its own base — downloads the `loom-daemon`
+/// binaries, stages them per arch and rebuilds `loom-worker` locally — only
+/// when `build-worker-image` publishes none for it to pull. A canonical
+/// publish has that base in the registry; a dry run and a fork's own release
+/// do not. Columns: canonical publish, dry run, fork's own release.
+#[test]
+fn overlay_jobs_prepare_a_local_base_only_when_the_prerequisite_publishes_none() {
+    let (_, release) = workflows();
+    for job in ["build-session-image", "build-native-image"] {
+        let steps = at(&release, &["jobs", job, "steps"]).items();
+        let step = |name: &str| {
+            steps
+                .iter()
+                .find(|step| step.get("name").and_then(Node::as_str) == Some(name))
+                .unwrap_or_else(|| panic!("{job}: no step named {name}"))
+        };
+        for (name, [canonical_publish, dry_run, fork_release]) in [
+            ("Download loom-daemon release assets (release event)", [false, false, true]),
+            (
+                "Download loom-daemon build artifact - amd64 (workflow_dispatch)",
+                [false, true, false],
+            ),
+            (
+                "Download loom-daemon build artifact - arm64 (workflow_dispatch)",
+                [false, true, false],
+            ),
+            (
+                "Verify binaries are present, executable, and staged per-arch",
+                [false, true, true],
+            ),
+            ("Build loom-worker base image (local, for FROM)", [false, true, true]),
+            ("Smoke-test the built image", [true, true, true]),
+        ] {
+            for (scenario, expected) in [
+                (Scenario::default(), canonical_publish),
+                (
+                    Scenario {
+                        publish: "false",
+                        ..Scenario::default()
+                    },
+                    dry_run,
+                ),
+                (
+                    Scenario {
+                        repo: "contributor/loom",
+                        ..Scenario::default()
+                    },
+                    fork_release,
+                ),
+            ] {
+                let runs = match step(name).get("if") {
+                    Some(condition) => eval(condition.as_str().unwrap(), &scenario).truth(),
+                    None => Truth::True,
+                };
+                assert_eq!(
+                    runs,
+                    if expected { Truth::True } else { Truth::False },
+                    "{job}: {name}"
+                );
+            }
+        }
     }
 }

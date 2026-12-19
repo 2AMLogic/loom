@@ -52,6 +52,10 @@ enum WorkerCommand {
     /// `spawn-claude.sh`'s contained dispatch; fails closed (exit 78).
     ProxyExec(super::egress_proxy::exec::ExecArgs),
 
+    /// Emit the bind-mount arguments used by the ephemeral Claude adapter.
+    #[command(hide = true)]
+    ClaudeEphemeralMounts(super::claude_ephemeral::MountArgs),
+
     /// From inside a proxied container (#8818): ask the host-side egress
     /// proxy to bad-mark this launch's current account and swap in another
     /// behind the same placeholder. Prints `export LOOM_TOKEN_NAME='…'`.
@@ -290,6 +294,9 @@ pub fn cli(args: WorkerArgs) -> anyhow::Result<()> {
         WorkerCommand::ProfileCheck { name, runtime } => (name, runtime),
         WorkerCommand::Readiness(args) => return args.run(),
         WorkerCommand::ProxyExec(args) => return super::egress_proxy::exec::cli(args),
+        WorkerCommand::ClaudeEphemeralMounts(args) => {
+            return super::claude_ephemeral::print_mount_args(args)
+        }
         WorkerCommand::ProxyRotate(args) => return super::egress_proxy::rotate_client::cli(args),
         WorkerCommand::Run(args) => return super::phase_run::cli(args),
     };

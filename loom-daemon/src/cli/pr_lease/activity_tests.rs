@@ -32,6 +32,7 @@ fn who(role: Role, sweep: &str) -> Identity {
         host: HOST.into(),
         sweep: sweep.into(),
         step: None,
+        runtime: None,
     }
 }
 
@@ -266,6 +267,7 @@ fn ctx(dir: &Path, me: Identity) -> Ctx {
             watch_pid: None,
             sweep_id: Some(me.sweep.clone()),
             workspace: dir.to_path_buf(),
+            runtime: None,
         },
         me,
         gh: Gh {

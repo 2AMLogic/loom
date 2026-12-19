@@ -248,6 +248,35 @@ named none (an adapter left on its CLI's own default) or the attempt's run
 spans disagree; `loom.role_draw.model` beside it stays the draw's *selection*,
 not the launch.
 
+Every `loom.role_attempt` also carries `loom.pool.key` (#16598) whenever its
+launch selected an API-key pool account: the account's label, copied at the
+same close off the same `loom.runtime.run` child and on the same rule — the
+attempt's run spans must agree on one label, and the key is absent when they
+name none or disagree. It is narrower than `llm.account`
+([`telemetry-schema.md`](telemetry-schema.md#pool-seat-15291-15418)), which
+also names a Claude or Codex subscription seat, so `GROUP BY loom.pool.key` on
+`loom.role_attempt` — with `loom.failure_class = step-provider-exhausted` —
+counts repeat discoveries per account with no join. The label is read on its
+own: it does not depend on the attempt naming a model. Absent for a credential
+from the environment, the LLM gateway or a subscription.
+
+When a launch is confirmed to have reached a runtime session (#16652), its
+`loom.runtime.run` child (when present) and its parent `loom.role_attempt` also
+carry `loom.runtime.session_id` (the Claude Code session UUID, Codex rollout
+session id, or OpenCode `session.id` row key) and `loom.runtime.session_store`
+(a path-free store label: `claude-projects`, `claude-seat:<name>`,
+`codex-profile:<name>`, `codex-sessions`, `opencode-db:<ver>`,
+`opencode-seat:<name>`, `opencode-db`, or `opencode-db:ephemeral`). For
+attempts with a `loom.runtime.run` child, the journal copies the agreed pair on
+attempt close via `role_session::by_parent` (the same parentage rule as
+`loom.model`); attempts without a run span attach it directly from their
+isolated launch evidence. The worker records the span context at launch so a
+sibling attempt cannot inherit this session. Both keys stay unset on a preflight
+refusal, an ambiguous launch, or an explicit Codex home outside the ambient
+store and the direct children of the configured profile root. An OpenCode
+database pin must point to a known store layout for its session to be recorded.
+The default archive covers `~/.local/share/opencode/opencode.db`.
+
 A launched **Judge** role-runner `loom.role_attempt` (#12362) also says whether
 the tick did anything, from local state only (its pick journal and role log;
 no forge read):

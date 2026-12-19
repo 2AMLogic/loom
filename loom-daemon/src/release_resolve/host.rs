@@ -1,7 +1,7 @@
 //! Host facts release resolution needs: the target triple, the repo slug, and
 //! a file's sha256 (epic #7810, PR 5).
 
-use crate::script_helpers::run_git;
+use crate::cmd_out::DEFAULT_TIMEOUT;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
@@ -40,10 +40,11 @@ pub fn target_triple_for(os: &str, arch: &str) -> Option<&'static str> {
 /// Handles the `git@github.com:`, `https://github.com/`, `http://github.com/`
 /// and `ssh://git@github.com/` forms the shell enumerated. A non-GitHub remote
 /// yields `None`: releases are resolved through `gh`, so a slug that `gh`
-/// cannot address is worse than no slug.
+/// cannot address is worse than no slug. The URL itself is the shared cached
+/// read (#16638), under the same hang ceiling as before.
 #[must_use]
 pub fn repo_slug(repo_root: &Path) -> Option<String> {
-    let url = run_git(repo_root, &["remote", "get-url", "origin"]).ok_stdout_trimmed()?;
+    let url = crate::git_utils::origin_url_bounded(repo_root, DEFAULT_TIMEOUT)?;
     slug_from_remote_url(&url)
 }
 

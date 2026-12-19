@@ -84,9 +84,26 @@ fn an_empty_token_file_fails_closed() {
 fn a_name_that_is_not_a_plain_account_name_is_refused() {
     isolate();
     let tmp = make_pool(&["alpha"]);
-    for bad in ["", "../alpha", "a/b", ".ranking", "al pha"] {
+    for bad in ["", ".", "..", "../alpha", "a/b", "al pha"] {
         let err = select_pinned_token(tmp.path(), bad, None).unwrap_err();
         assert!(err.0.contains("not a valid account name"), "{bad}: {err}");
     }
+    restore();
+}
+
+#[test]
+#[serial]
+fn pin_matches_the_token_stem_even_for_a_dot_prefixed_account() {
+    isolate();
+    let tmp = make_pool(&[".night", "alpha"]);
+    fs::write(pool_dir(tmp.path()).join(".ranking"), "alpha|available|0.1\n").unwrap();
+    assert_eq!(
+        select_pinned_token(tmp.path(), ".night", None)
+            .unwrap()
+            .name,
+        ".night"
+    );
+    let err = select_pinned_token(tmp.path(), ".ranking", None).unwrap_err();
+    assert!(err.0.contains("no .ranking.token"), "{err}");
     restore();
 }

@@ -75,7 +75,7 @@ pub const CLOSING_FIRST: usize = 100;
 
 /// Comment pages are read until one is short; the cap bounds a runaway.
 const COMMENT_PAGE: usize = 100;
-const COMMENT_MAX_PAGES: u32 = 50;
+pub(super) const COMMENT_MAX_PAGES: u32 = 50;
 
 /// Deadline for one GraphQL batch.
 const GRAPHQL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -361,9 +361,10 @@ fn gather_filtered_for(
             cost.projected.graphql = selected
                 .iter()
                 .filter(|(_, row)| {
-                    row.body
-                        .as_deref()
-                        .is_some_and(|b| !crate::park_record::blockers(b).is_empty())
+                    row.body.as_deref().is_some_and(|b| {
+                        !crate::park_record::blockers(b).is_empty()
+                            || super::is_reason_only_conflict_park(b)
+                    })
                 })
                 .count() as u64;
         }
@@ -454,10 +455,10 @@ fn read_text(
         failed: None,
         row,
     };
-    if named_pr_resweep && p.declared.is_empty() {
+    if named_pr_resweep && p.declared.is_empty() && !super::is_reason_only_conflict_park(&p.body) {
         return (p, None);
     }
-    let comments = if p.row.comments == 0 {
+    let comments = if p.row.comments == Some(0) {
         Vec::new()
     } else {
         if let Err(stop) = guard.core_stop(&forge.meter()) {
@@ -494,7 +495,11 @@ fn read_text(
             .collect::<Vec<_>>();
         p.champion_hold = crate::champion_hold::standing_hold(&trusted);
     }
-    let input = extract::Input { body, comments };
+    let input = extract::Input {
+        body,
+        comments,
+        labels: p.row.labels.clone(),
+    };
     // A qualified park-record blocker is read in its own repo via `declared`,
     // never as a local `#N` (#10443). An issue's `## Dependencies` checklist
     // lines are judged by the checklist rule alone, never also as prose: a
@@ -507,6 +512,7 @@ fn read_text(
     let masked = extract::Input {
         body: crate::park_record::mask_qualified(&prose_body),
         comments: input.comments.clone(),
+        labels: input.labels.clone(),
     };
     p.prose = if named_pr_resweep {
         p.declared
@@ -768,18 +774,27 @@ fn evidence_for(
             evidence.resolved_at = resolution_time(forge, p, states, guard);
         }
     }
-    if p.kind == Artifact::Pr && matches!(classify(&evidence), Verdict::Stale(_)) {
+    if p.kind == Artifact::Pr {
         if named_pr_resweep {
-            if evidence.prose.iter().all(|r| super::resolved(&r.state))
-                && evidence.remote.iter().all(|r| super::resolved(&r.state))
-            {
+            let named_ready = !p.declared.is_empty()
+                && matches!(classify(&evidence), Verdict::Stale(_))
+                && evidence.prose.iter().all(|r| super::resolved(&r.state))
+                && evidence.remote.iter().all(|r| super::resolved(&r.state));
+            let reason_only_ready = p.declared.is_empty()
+                && super::is_reason_only_conflict_park(&p.body)
+                && !evidence.permanent_block
+                && evidence.champion_hold.is_none()
+                && evidence.hold.is_none()
+                && !crate::work_finder::is_operator_hold(&p.row.labels)
+                && !crate::work_finder::is_frozen(&p.row.labels);
+            if named_ready || reason_only_ready {
                 guard.graphql_stop(&forge.meter())?;
                 evidence.pr_resweep_state =
                     Some(forge.pr_resweep_state(p.row.number, &p.body).map_err(|e| {
                         format!("PR #{} direct state is unevaluated: {e}", p.row.number)
                     })?);
             }
-        } else {
+        } else if matches!(classify(&evidence), Verdict::Stale(_)) {
             guard.core_stop(&forge.meter())?;
             evidence.self_block = self_block(forge, &p.row)?;
         }
@@ -1147,8 +1162,7 @@ fn owner_name(slug: &str) -> Option<(&str, &str)> {
 }
 
 /// One aliased query (`i<N>: issue(number: N)`), with `gh`'s own
-/// `closedByPullRequestsReferences` arguments. Modelled on
-/// `ci_telemetry::story::closing_refs_query`, which asks the mirror relation.
+/// `closedByPullRequestsReferences` arguments, asking the mirror relation.
 #[must_use]
 pub fn closing_refs_query(owner: &str, name: &str, issues: &[u32]) -> String {
     let fields: String = issues

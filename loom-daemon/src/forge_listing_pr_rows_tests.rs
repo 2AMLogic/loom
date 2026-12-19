@@ -55,9 +55,7 @@ const PR_DECISION_MARKERS: &[&str] = &[
 /// The raw listing entry points that hand back UNFILTERED rows (issues *and*
 /// pull requests).
 const RAW_LISTING_CALLS: &[&str] = &[
-    "list_issues_cached(",
     "list_issues_cached_as(",
-    "list_issues_cached_persistent(",
     "list_issues_cached_persistent_as(",
 ];
 
@@ -109,7 +107,7 @@ fn every_raw_listing_call_site_decides_about_pull_requests() {
             Err(e) => panic!("cannot read {}: {e}", path.display()),
         };
         // Only lines that actually CALL a raw listing count — a doc comment
-        // naming one (`[\`list_issues_cached\`]`) is prose, not a call.
+        // naming one (`[\`list_issues_cached_as\`]`) is prose, not a call.
         let calls_raw = text.lines().any(|line| {
             let code = line.trim_start();
             !code.starts_with("//")

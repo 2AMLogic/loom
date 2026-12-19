@@ -7,8 +7,8 @@
 //! the additive behavior of a failed fetch — run real `git` against
 //! disposable local origins, which is exactly what the store shells out to.
 use super::mirror::{
-    fetch_origin, refresh_session_mirrors, MirrorFetch, MirrorStore, Refreshed, MIRROR_ROOT_ENV,
-    PROTOCOL as MIRROR_PROTOCOL,
+    fake, fetch_origin, plan_binds, refresh_session_mirrors, MirrorFetch, MirrorStore,
+    RefreshCounts, Refreshed, RefreshedMirrors, MIRROR_ROOT_ENV, PROTOCOL as MIRROR_PROTOCOL,
 };
 use super::read_authority::{self, Credential, ReadProof, Verification};
 use super::*;
@@ -615,6 +615,7 @@ fn refreshing_a_session_skips_unproved_mirrors_without_creating_anything() {
         volume: "private-volume".into(),
         profile: "/external/account".into(),
         gh_config: None,
+        gh_gateway: None,
         session_image: None,
         extra_mounts: Vec::new(),
         mirror_binds: Vec::new(),
@@ -630,4 +631,188 @@ fn refreshing_a_session_skips_unproved_mirrors_without_creating_anything() {
         .join(identify("https://github.com/acme/other").unwrap().slug)
         .exists());
     assert!(root.path().read_dir().unwrap().next().is_none());
+}
+
+// --- Retained binds (#17218) ----------------------------------------------
+
+/// The session [`plan_binds`] plans for: `REPO_URL` as its only repository.
+fn planned_session() -> Config {
+    Config {
+        schema_version: 2,
+        account: "account".into(),
+        container: "session".into(),
+        engine: "engine".into(),
+        docker_desktop: false,
+        repository: REPO_URL.into(),
+        base: "main".into(),
+        repositories: Vec::new(),
+        volume: "private-volume".into(),
+        profile: "/external/account".into(),
+        gh_config: None,
+        gh_gateway: None,
+        session_image: None,
+        extra_mounts: Vec::new(),
+        mirror_binds: Vec::new(),
+    }
+}
+
+/// Point the host mirror root at `root`, reading no fleet roster from the
+/// ambient environment, until dropped.
+fn mirror_root_at(root: &Path) -> crate::env_test_support::EnvGuard {
+    crate::env_test_support::EnvGuard::set(MIRROR_ROOT_ENV, root)
+        .and_set("LOOM_FLEET_REPO", None)
+        .and_set("LOOM_FLEET_REF", None)
+}
+
+/// Plan the session's binds while the prove+refresh leg fails with `error`:
+/// the binds, the counts, and every line the pass logged.
+fn plan_failed(
+    workspace: &Path,
+    error: &'static str,
+) -> (Vec<String>, RefreshCounts, Vec<(log::Level, String)>) {
+    let _fake = fake::install(Box::new(move |_| bail!("{error}")));
+    let mut planned = None;
+    let records = crate::test_log_capture::capture_logs(|| {
+        planned = Some(plan_binds(workspace, &planned_session(), None));
+    });
+    let (binds, counts) = planned.unwrap();
+    (binds, counts, records)
+}
+
+/// #17218: a seat recreated while its repository's mirror cannot be
+/// re-established is still bound to the store that repository was proved for
+/// once. Objects are immutable and a refresh only adds, so the retained set
+/// serves every object a clone already shed into it, and a clone that already
+/// borrows keeps preparing instead of being refused over a stale mirror.
+#[test]
+#[serial_test::serial]
+fn a_failed_plan_keeps_the_bind_to_a_store_the_repository_was_proved_for() {
+    let _fork = tests::fork_guard();
+    let workspace = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let store = store(root.path());
+    store
+        .refresh_with(&default_proof(), at(1_800_000_000), &RecordingFetch::ok())
+        .unwrap();
+    let objects = store.objects_dir();
+    let _env = mirror_root_at(root.path());
+    let (binds, counts, records) =
+        plan_failed(workspace.path(), "mirror fetch from the proved origin failed");
+    assert_eq!(binds, vec![id().slug]);
+    assert_eq!(
+        counts,
+        RefreshCounts::default(),
+        "nothing was fetched, so the pass reports no refresh"
+    );
+    // The admission that records a borrower needs the proof which just
+    // failed; nothing is written on the seat's behalf.
+    assert!(!store.dir().join("borrowers").join("account.json").exists());
+    let kept =
+        format!("mirror bind for {} kept on the retained store {}", id().key, objects.display());
+    assert!(
+        records
+            .iter()
+            .any(|(level, message)| *level == log::Level::Warn
+                && message.contains(&kept)
+                && message.contains("mirror fetch from the proved origin failed")),
+        "the warning names the retained store and the failure: {records:?}"
+    );
+    // A retained store was not refreshed, so a later seat of the same pass
+    // does not take it as done.
+    let _fake = fake::install(Box::new(|_| bail!("origin unreachable")));
+    let mut done = RefreshedMirrors::default();
+    let (binds, _) = plan_binds(workspace.path(), &planned_session(), Some(&mut done));
+    assert_eq!(binds, vec![id().slug]);
+    assert!(done.is_empty(), "a retained store must not join the pass's refreshed set");
+}
+
+/// The retained bind needs a store THIS repository was proved for once and an
+/// objects directory a container can bind as it stands. Any other store —
+/// never proved, foreign, unreadable, missing, linked or itself borrowing —
+/// leaves the repository unbound, exactly as before #17218.
+#[test]
+#[serial_test::serial]
+fn a_failed_plan_without_a_proved_usable_store_still_skips_the_bind() {
+    let _fork = tests::fork_guard();
+    let workspace = tempfile::tempdir().unwrap();
+    for shape in [
+        "never-proved",
+        "foreign-directory",
+        "another-repositorys-store",
+        "no-pinned-grant",
+        "unreadable-grant",
+        "no-objects-dir",
+        "objects-not-a-directory",
+        "symlinked-objects-dir",
+        "indirect-store",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let id = id();
+        let dir = root.path().join(&id.slug);
+        let objects = store(root.path()).objects_dir();
+        let elsewhere = tempfile::tempdir().unwrap();
+        match shape {
+            "never-proved" => {}
+            "foreign-directory" => {
+                std::fs::create_dir_all(&objects).unwrap();
+                std::fs::write(dir.join("someone-else"), "work").unwrap();
+            }
+            "another-repositorys-store" => {
+                std::fs::create_dir_all(&objects).unwrap();
+                std::fs::write(
+                    dir.join("mirror.json"),
+                    serde_json::json!({"protocol": MIRROR_PROTOCOL, "key": "github.com/other/repo"})
+                        .to_string(),
+                )
+                .unwrap();
+            }
+            "no-pinned-grant" => {
+                std::fs::create_dir_all(&objects).unwrap();
+                store_after_marker(root.path());
+            }
+            "unreadable-grant" => {
+                store_after_marker(root.path());
+                std::fs::write(dir.join("grant.json"), "not json").unwrap();
+                std::fs::create_dir_all(&objects).unwrap();
+            }
+            _ => {
+                store(root.path())
+                    .refresh_with(&default_proof(), at(1_800_000_000), &RecordingFetch::ok())
+                    .unwrap();
+                std::fs::remove_dir_all(&objects).unwrap();
+                match shape {
+                    "objects-not-a-directory" => {
+                        std::fs::write(&objects, "not a directory").unwrap();
+                    }
+                    "symlinked-objects-dir" => {
+                        std::os::unix::fs::symlink(elsewhere.path(), &objects).unwrap();
+                    }
+                    "indirect-store" => {
+                        std::fs::create_dir_all(objects.join("info")).unwrap();
+                        std::fs::write(objects.join("info/alternates"), "/elsewhere/objects\n")
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let _env = mirror_root_at(root.path());
+        let (binds, counts, records) = plan_failed(workspace.path(), "origin unreachable");
+        assert!(binds.is_empty(), "{shape}: {binds:?}");
+        assert_eq!(counts, RefreshCounts::default(), "{shape}");
+        assert!(
+            !records
+                .iter()
+                .any(|(_, message)| message.contains("kept on the retained store")),
+            "{shape}: nothing retained may be bound: {records:?}"
+        );
+        assert!(
+            records
+                .iter()
+                .any(|(level, message)| *level == log::Level::Warn
+                    && message.contains("not established")
+                    && message.contains("origin unreachable")),
+            "{shape}: the failure is still reported: {records:?}"
+        );
+    }
 }

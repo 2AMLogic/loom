@@ -23,8 +23,10 @@
 //! wide hold of its own, so it is not double-armed.
 
 use super::super::model_resolution::role_log_section;
+#[cfg(test)]
 use super::super::read_role_log;
 use crate::codex_sandbox_noop::is_exec_result;
+#[cfg(test)]
 use std::path::Path;
 
 /// Leading text of the failure detail, greppable in the daemon log.
@@ -84,14 +86,23 @@ pub(super) fn verdict_in(region: &str) -> Option<String> {
     ))
 }
 
-/// Filesystem wrapper for a just-exited-0 tick. An unreadable log is no
-/// opinion (`None`), never a failure.
+/// Pure wrapper for a just-exited-0 tick over its already-read log slice.
+pub(super) fn detect_in(contents: &str, tick_anchor: &str) -> Option<String> {
+    if tick_anchor.is_empty() {
+        return None;
+    }
+    verdict_in(role_log_section(contents, tick_anchor)?)
+}
+
+/// Filesystem wrapper for a just-exited-0 tick (used by unit tests). An
+/// unreadable log is no opinion (`None`), never a failure.
+#[cfg(test)]
 pub(super) fn detect(log_path: &Path, tick_anchor: &str) -> Option<String> {
     if tick_anchor.is_empty() {
         return None;
     }
     let full_log = read_role_log(log_path);
-    verdict_in(role_log_section(&full_log, tick_anchor)?)
+    detect_in(&full_log, tick_anchor)
 }
 
 #[cfg(test)]

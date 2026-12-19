@@ -25,6 +25,7 @@
 //! for #8058 Phase 2's class-scoped `class_cooldowns` marks.
 
 use super::*;
+use crate::sweep_registry::step_spawn::ended::ProviderRefusal;
 use crate::tokens_pool::codex_reset::exhaustion_reset_horizon_in;
 
 /// One live sweep's in-run watcher and the mark it wrote, if any (#11286).
@@ -231,10 +232,30 @@ impl SweepRegistry {
         // same evidence resolves the deadline already written instead of
         // `exit time + window` (which would extend the hold and re-count).
         let (live_mark, evidence_at) = forget_in_run_watch(sweep_id);
-        let Some(feedback) = crate::api_keys_pool::ingest::ingest_launch_log_at_since(
+        let Ok(contents) = std::fs::read_to_string(log_path) else {
+            return;
+        };
+        // #16599: read only this dispatch's own section of an append-mode log.
+        // `rfind("sweep_id=<id>")` takes the last mention to EOF, so a tool
+        // result echoing the id hides the current launch and a later dispatch's
+        // refusal can be read as this one's. A log with dispatch headers none
+        // of which names this sweep carries no evidence about it.
+        let (region, anchor) = match crate::step_dispatch::outcome_ledger::dispatch_section(
+            &contents,
+            sweep_id.as_str(),
+        ) {
+            crate::step_dispatch::outcome_ledger::DispatchSection::Section(text) => {
+                (text, String::new())
+            }
+            crate::step_dispatch::outcome_ledger::DispatchSection::Absent => return,
+            crate::step_dispatch::outcome_ledger::DispatchSection::Headerless(text) => {
+                (text, format!("sweep_id={sweep_id}"))
+            }
+        };
+        let Some(feedback) = crate::api_keys_pool::ingest::ingest_launch_log_since(
             &self.config.workspace_root,
-            log_path,
-            &format!("sweep_id={sweep_id}"),
+            region,
+            &anchor,
             exit_code,
             evidence_at,
         ) else {
@@ -242,15 +263,33 @@ impl SweepRegistry {
         };
         // #13966: a step whose launch died on an exhausted seat carries that
         // fact to its own end, so the release says `provider_exhausted` and
-        // the item is charged nothing. Only a step's end consumes it; an
-        // issue sweep's feedback notes nothing.
-        if feedback.classification == crate::api_keys_pool::classify::Classification::Exhausted
-            && self
+        // the item is charged nothing. #16599: so does a step whose launch
+        // ended on a rate limit the harness never recovered from — a
+        // transient 429 the harness retried past is not the run's outcome,
+        // which is why the classification alone is not enough and only the
+        // terminal reading (`terminal_rate_limit`) counts. Only a step's end
+        // consumes it; an issue sweep's feedback notes nothing.
+        let refusal = match feedback.classification {
+            crate::api_keys_pool::classify::Classification::Exhausted => {
+                Some(ProviderRefusal::Exhausted)
+            }
+            crate::api_keys_pool::classify::Classification::RateLimited
+                if feedback.terminal_rate_limit =>
+            {
+                Some(ProviderRefusal::RateLimited)
+            }
+            _ => None,
+        };
+        if let Some(refusal) = refusal {
+            if self
                 .entries
                 .get(sweep_id)
                 .is_some_and(|info| matches!(info.kind, SweepKind::Step { .. }))
-        {
-            crate::sweep_registry::step_spawn::capture::note_step_provider_exhaustion(sweep_id);
+            {
+                crate::sweep_registry::step_spawn::capture::note_step_provider_refusal(
+                    sweep_id, refusal,
+                );
+            }
         }
         // `record_api_key` counts only a `Some` mark, so an exit that finds
         // the hold lapsed (`mark: None`) is not counted either.

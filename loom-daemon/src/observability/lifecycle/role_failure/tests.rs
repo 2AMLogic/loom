@@ -400,3 +400,74 @@ fn a_roll_stopped_failure_reports_roll_interrupted() {
     assert_eq!(for_roll_stopped(&failed).unwrap().class(), "roll-interrupted");
     assert_eq!(for_roll_stopped(&RoleTickOutcome::Success), None);
 }
+
+#[test]
+#[serial_test::serial]
+fn claude_and_codex_runtime_run_errors_carry_failure_class_and_status_message() {
+    use super::super::{
+        attributes, role_child_exited, role_child_spawned, role_command, role_invocation, Journal,
+        RoleSlot, ROLE_CONTEXT,
+    };
+    use crate::telemetry::trace::{store::TraceStore, SpanName, SpanStatus};
+    use std::process::Command;
+
+    for (runtime, result, expected_class) in [
+        ("claude", "failure", UNCLASSIFIED),
+        ("codex", "failure", UNCLASSIFIED),
+        ("claude", "signal", "killed-by-signal"),
+        ("codex", "signal", "killed-by-signal"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".loom")).unwrap();
+        std::fs::write(
+            dir.path().join(".loom/config.json"),
+            r#"{"observability":{"enabled":true,"exporter":"otlp","endpoint":"http://127.0.0.1:4318"}}"#,
+        )
+        .unwrap();
+
+        let (_, trace) = role_invocation(dir.path(), "judge", || {
+            let mut cmd = Command::new("true");
+            role_command(&mut cmd);
+            role_child_spawned(std::process::id());
+            ROLE_CONTEXT.with(|slot| {
+                let slot = slot.borrow();
+                let Some(RoleSlot::Open(attempt)) = slot.as_ref() else {
+                    panic!("attempt open");
+                };
+                let _run = attempt
+                    .child(SpanName::RuntimeRun, attributes(&[("loom.runtime", runtime)]))
+                    .unwrap();
+            });
+            role_child_exited(result);
+            RoleTickOutcome::Failure("boom".into())
+        });
+        let trace = trace.unwrap();
+        let store = TraceStore::new(dir.path());
+        let journal = Journal::for_context(&store.path(dir.path(), &trace.execution));
+        let mut spans = Vec::new();
+        journal
+            .drain(|s| {
+                spans.push(s);
+                Ok(())
+            })
+            .unwrap();
+        let run = spans
+            .into_iter()
+            .find(|s| s.name == SpanName::RuntimeRun)
+            .unwrap_or_else(|| panic!("expected RuntimeRun span for {runtime}/{result}"));
+        assert_eq!(run.status, SpanStatus::Error, "{runtime}/{result}");
+        assert_eq!(
+            run.attributes.get(FAILURE_CLASS).map(String::as_str),
+            Some(expected_class),
+            "{runtime}/{result} missing failure_class: {:?}",
+            run.attributes
+        );
+        assert!(
+            run.attributes
+                .get(STATUS_MESSAGE)
+                .is_some_and(|m| m.contains(expected_class)),
+            "{runtime}/{result} missing status_message: {:?}",
+            run.attributes
+        );
+    }
+}

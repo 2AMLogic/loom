@@ -387,6 +387,8 @@ pub enum Exclusion {
     /// a peer's (#12494; design §6): deferred before the draw, so it costs
     /// no draw and no pass.
     MergeInFlight,
+    /// The repository currently draws only red-main fixes for this step.
+    RedMainOnly,
     /// A Judge or Doctor step in a repo whose review lane is parked
     /// (`step_dispatch::review_lane_park`, #15971): too many of its PRs are
     /// held for one repo-level cause. A red-main fix's own step is exempt.
@@ -411,6 +413,7 @@ impl Exclusion {
             Self::BuildBackoff => "build_backoff",
             Self::CoolingDown => "cooling_down",
             Self::MergeInFlight => "merge_in_flight",
+            Self::RedMainOnly => "red_main_only",
             Self::ReviewLaneParked => "review_lane_parked",
             Self::HostConstraint => "host_constraint",
         }

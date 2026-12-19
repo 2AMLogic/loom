@@ -490,9 +490,28 @@ pub(super) fn guarded_tick<P: AutoUpdateProbe, T: RollTrigger>(
     let idle = loop_mode::idle_reason(tuning.chase_enabled, state.floor.fleet_host());
     let is_idle = idle.is_some();
     state.freshness.set_tuning(tuning.freshness, started_at);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match idle {
-        Some(note) => idle_tick(state, status, note),
-        None => run_tick(state, status, probe, trigger, tuning.settle, tuning.defer_deadline),
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut summary = match idle {
+            Some(note) => idle_tick(state, status, note),
+            None => run_tick(state, status, probe, trigger, tuning.settle, tuning.defer_deadline),
+        };
+        // A version or config roll already supplies the supervised restart.
+        // Only a tick that would otherwise skip or defer needs its own RSS roll.
+        let restart = match summary.decision {
+            TickDecisionKind::Skip | TickDecisionKind::Defer | TickDecisionKind::StaleRepo => {
+                request_rss_restart(state, probe, trigger, tuning)
+            }
+            _ => None,
+        };
+        if let Some(note) = restart {
+            summary.decision = TickDecisionKind::RssRestart;
+            summary.roll_armed = true;
+            summary.note = format!("{note}. {}", summary.note);
+            let mut snapshot = status.snapshot();
+            snapshot.note = Some(summary.note.clone());
+            status.publish(snapshot);
+        }
+        summary
     }));
     let mut summary = result.unwrap_or_else(|payload| {
         let note = format!(
@@ -527,6 +546,30 @@ pub(super) fn guarded_tick<P: AutoUpdateProbe, T: RollTrigger>(
     state.persist_state();
     tick_telemetry::emit(&summary, state.consecutive_failures, started_at, started.elapsed());
     summary
+}
+
+/// Request a same-version restart when RSS alone calls for one. The pause path
+/// arbitrates a concurrent drain and refuses an unsupervised restart.
+fn request_rss_restart(
+    state: &AutoUpdateState,
+    probe: &impl AutoUpdateProbe,
+    trigger: &impl RollTrigger,
+    tuning: &TickTuning,
+) -> Option<String> {
+    let threshold = tuning.restart_above_rss_bytes?;
+    if trigger.roll_in_progress() {
+        return None;
+    }
+    let rss = probe.current_rss_bytes().filter(|&rss| rss > threshold)?;
+    state.persist_before_arm(&RebuildOutcome::Success);
+    let target = RollTarget::rss_restart(env!("CARGO_PKG_VERSION"));
+    if !trigger.trigger_pause_roll(&target) {
+        return None;
+    }
+    let note =
+        format!("daemon RSS {rss} bytes exceeds {threshold} bytes; requested a supervised restart");
+    log::warn!("auto_update: {note}");
+    Some(note)
 }
 
 /// A tick that checks nothing (#10954, [`loop_mode::idle_reason`]): no

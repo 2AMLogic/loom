@@ -120,8 +120,8 @@ pub mod session_state;
 pub mod status_order;
 
 pub use account_registry::{
-    account_inventory, account_inventory_quiet, select_account, AccountBinding, AccountDescriptor,
-    AccountId, AccountProvider, CredentialKind, InventoryProvenance, SelectedAccount,
+    account_inventory, account_inventory_quiet, AccountBinding, AccountDescriptor, AccountId,
+    AccountProvider, CredentialKind, InventoryProvenance, SelectedAccount,
 };
 pub use health::{
     account_health, clear_reauth, health_snapshot, provider_capacity_at, record_availability_at,

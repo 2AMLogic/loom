@@ -459,6 +459,126 @@ fn a_stale_verdict_cannot_remove_the_lock_another_waiter_took_in_its_gap() {
     assert!(!lock.exists(), "A's own release still works");
 }
 
+// --- #16312: an age verdict must not outlive the lock it was about ---
+
+#[test]
+fn an_age_verdict_cannot_remove_the_lock_another_waiter_took_in_its_gap() {
+    // The interleaving of #16312, on the leg #15838 did not cover. Waiter B
+    // has read the age of a lock nobody can read and judged it stale on age
+    // alone; before it acts on that, waiter A breaks the lock and takes it.
+    // B must not then act on the age IT read by removing what is now A's
+    // live lock.
+    let d = repo();
+    let lock = lock_path(d.path());
+    stage_unreadable(&lock, "empty");
+    backdate(&lock, 3600);
+    let token_a = OnceLock::new();
+
+    let b = acquire_with(d.path(), 2, std::process::id(), FAST, POLL, record_owner, &|| {
+        // B has judged the lock stale on its age. Before it acts on that, A
+        // does the whole of what the winner does: break the aged lock, take
+        // it.
+        let won = acquire(d.path(), 1, std::process::id(), FAST, POLL)
+            .expect("A breaks the aged lock and takes it");
+        token_a
+            .set(won)
+            .expect("B judges the lock stale only once: A's is readable and names a live pid");
+    });
+
+    let token_a = token_a.get().expect("A took the lock");
+    match b {
+        Err(AcquireError::Timeout { holder_pid }) => assert_eq!(
+            holder_pid,
+            Some(std::process::id()),
+            "B must wait behind A and name A, the holder it can see, when it gives up"
+        ),
+        other => panic!(
+            "B must not hold the lock A holds — two concurrent `git worktree add`: {other:?}"
+        ),
+    }
+    let still = recorded(&lock).expect("A's lock must have survived B's age verdict");
+    assert_eq!(still.token, *token_a, "the lock must still be A's");
+    assert!(
+        !break_guard_path(&lock).exists(),
+        "B must take the guard back off the disk when it declines"
+    );
+    release(d.path(), token_a);
+    assert!(!lock.exists(), "A's own release still works");
+}
+
+#[test]
+fn an_aged_lock_nobody_can_read_is_not_stolen_from_under_a_held_guard() {
+    // The age leg takes the same guard as the dead-PID leg (#16312), so it
+    // waits on it the same way: a breaker inside its microsecond hold owns
+    // the break, and the lock is neither removed nor taken from under it.
+    let d = repo();
+    let lock = lock_path(d.path());
+    stage_unreadable(&lock, "empty");
+    backdate(&lock, 3600);
+    let guard = break_guard_path(&lock);
+    std::fs::create_dir(&guard).unwrap();
+
+    let err = acquire(d.path(), 2, std::process::id(), FAST, POLL)
+        .expect_err("an aged lock is not this waiter's to break while another holds the guard");
+    assert!(matches!(err, AcquireError::Timeout { holder_pid: None }), "got {err:?}");
+    assert!(lock.is_dir(), "the lock is untouched");
+    assert!(recorded(&lock).is_none(), "and still records nobody");
+    assert!(guard.is_dir(), "a guard in use is left alone");
+}
+
+#[test]
+fn an_aged_lock_that_vanished_in_the_gap_is_simply_taken_on_the_next_round() {
+    // The lock can also just be released between the age read and the guard.
+    // Nothing is left to remove and nothing to match, so the verdict no
+    // longer holds: B declines, takes its guard back off the disk, and takes
+    // the free lock on its next round like any waiter — no error.
+    let d = repo();
+    let lock = lock_path(d.path());
+    stage_unreadable(&lock, "empty");
+    backdate(&lock, 3600);
+
+    let token_b = acquire_with(d.path(), 2, std::process::id(), FAST, POLL, record_owner, &|| {
+        std::fs::remove_dir_all(&lock).unwrap();
+    })
+    .expect("a lock released in the gap is free to take");
+
+    assert_eq!(
+        recorded(&lock).expect("B's own record").token,
+        token_b,
+        "the lock is B's own acquisition"
+    );
+    assert!(!break_guard_path(&lock).exists(), "no guard left behind");
+    release(d.path(), &token_b);
+}
+
+#[test]
+fn an_aged_lock_under_a_guard_a_killed_breaker_left_behind_is_reclaimed() {
+    // The age leg takes the guard too (#16312), so an abandoned one must not
+    // wedge it — that would be #15836's wedge back in a new shape. A guard
+    // held for this long was left by a breaker killed mid-break, and is
+    // reclaimed the same way as on the dead-PID leg.
+    let d = repo();
+    let lock = lock_path(d.path());
+    stage_unreadable(&lock, "empty");
+    backdate(&lock, 3600);
+    let guard = break_guard_path(&lock);
+    std::fs::create_dir(&guard).unwrap();
+    std::fs::File::open(&guard)
+        .unwrap()
+        .set_modified(SystemTime::now() - BREAK_GUARD_STALE_AFTER - Duration::from_secs(1))
+        .unwrap();
+
+    let token = acquire(d.path(), 2, std::process::id(), FAST, POLL)
+        .expect("an abandoned guard must not wedge the age leg");
+    assert_eq!(
+        recorded(&lock).expect("readable").token,
+        token,
+        "the aged lock was broken and taken"
+    );
+    assert!(!guard.exists(), "and the guard, reclaimed, was taken back off the disk");
+    release(d.path(), &token);
+}
+
 #[test]
 fn a_lock_recreated_with_the_same_pid_is_not_the_one_judged_stale() {
     // What tells "the same acquisition" from "the same pid again" is the

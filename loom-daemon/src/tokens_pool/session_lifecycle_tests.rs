@@ -1392,6 +1392,50 @@ fn gh_credential_dirs_mounts_only_daemon_owned_app_token_dirs() {
 }
 
 #[test]
+fn gh_credential_dirs_mounts_gateway_dir_read_only_and_refuses_symlinks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let daemon = tmp.path().join("loom-daemon");
+    let gw = daemon.join(".loom/gh-config-gateway");
+    std::fs::create_dir_all(&gw).unwrap();
+    std::fs::create_dir_all(daemon.join(".loom/gh-config")).unwrap();
+
+    // Discovered from owners and from a gateway-shaped env path.
+    assert_eq!(
+        gh_credential_dirs(std::slice::from_ref(&daemon), None),
+        vec![daemon.join(".loom/gh-config"), gw.clone()]
+    );
+    assert_eq!(
+        gh_credential_dirs(&[], Some(&gw)),
+        vec![daemon.join(".loom/gh-config"), gw.clone()]
+    );
+
+    // Mounted read-only in host_session_run_args.
+    let args = host_session_run_args(
+        "c",
+        "img",
+        Path::new("/p"),
+        &daemon,
+        std::slice::from_ref(&daemon),
+        &gh_credential_dirs(std::slice::from_ref(&daemon), None),
+        &[],
+        Some("2048m"),
+    );
+    let gw_s = gw.display().to_string();
+    assert!(args.contains(&format!("{gw_s}:{gw_s}:ro")), "{args:?}");
+
+    // A symlinked gh-config-gateway is never mounted.
+    #[cfg(unix)]
+    {
+        let planted = tmp.path().join("planted");
+        std::fs::create_dir_all(planted.join(".loom")).unwrap();
+        let target = tmp.path().join("secret");
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, planted.join(".loom/gh-config-gateway")).unwrap();
+        assert!(gh_credential_dirs(std::slice::from_ref(&planted), None).is_empty());
+    }
+}
+
+#[test]
 fn check_mount_denials_refuses_home_its_ancestors_and_the_root() {
     let tmp = tempfile::tempdir().unwrap();
     let home = crate::workspace_registry::normalize_path(tmp.path()).join("home/u");

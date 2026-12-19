@@ -352,11 +352,30 @@ pub mod step {
         class: "step-no-outcome-line-pr-opened",
         message: "step exited cleanly and opened a PR but wrote no outcome line",
     };
+    /// #17036: the session pushed its branch and exited with no PR; before
+    /// the claim was released, the daemon opened one from that branch.
+    pub const PR_RECOVERED: StepSite = StepSite {
+        class: "step-pr-recovered",
+        message: "builder step pushed its branch without a PR; the daemon opened it",
+    };
+    /// #17036: the same branch, and the adopt path refused — the work stays
+    /// on the branch, out of review.
+    pub const NO_PR_PUSHED_BRANCH: StepSite = StepSite {
+        class: "step-no-pr-pushed-branch",
+        message: "builder step pushed its branch but opened no PR, and none could be opened",
+    };
     /// #13966: the step died because its api-key seat was exhausted — the
     /// provider refused the launch and the seat is marked to its reset.
     pub const PROVIDER_EXHAUSTED: StepSite = StepSite {
         class: "step-provider-exhausted",
         message: "step ended on provider exhaustion; its api-key seat is marked to the reset",
+    };
+    /// #16599: the step ended on its provider's rate limit — the harness
+    /// retried the refusal and never recovered. Charged like an exhausted
+    /// seat (#13966): the item is not at fault.
+    pub const RATE_LIMITED: StepSite = StepSite {
+        class: "step-rate-limited",
+        message: "step ended on a provider rate limit; its api-key seat is marked past the limit",
     };
     /// #16273: the step's scope killed it at its `MemoryMax` — the kernel's
     /// OOM kill, or a SIGKILL behind a limit the scope touched. Sized by
@@ -377,7 +396,10 @@ pub mod step {
         NO_PR,
         NO_OUTCOME_LINE,
         NO_OUTCOME_LINE_PR_OPENED,
+        PR_RECOVERED,
+        NO_PR_PUSHED_BRANCH,
         PROVIDER_EXHAUSTED,
+        RATE_LIMITED,
         MEMORY_CEILING,
     ];
 

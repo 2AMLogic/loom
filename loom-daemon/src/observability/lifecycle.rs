@@ -505,11 +505,22 @@ pub(crate) fn inherited_context(root: &Path) -> Option<(Journal, TraceContext, T
     Some((journal, saved.context, parent))
 }
 
+/// Whether `role` is one the step engine dispatches a worker under: every
+/// [`StepRole`]'s launch role, read from that enum rather than a hand-kept
+/// literal (#17194). The literal spelled the merge step `"merge"`, which no
+/// launcher sets — `StepRole::ChampionMerge` launches as `champion` — so a
+/// Champion merge step's worker ran with no `loom.role_attempt`, and
+/// `forge_output::record_ambient` (which only folds into an active
+/// `RoleAttempt` ancestor) dropped its `loom.output.merges`.
+fn step_launch_role(role: &str) -> bool {
+    crate::step_role::StepRole::ALL
+        .iter()
+        .any(|step| step.role_name() == role)
+}
+
 /// Semantic phase parenting is separate from the launcher tool's causal link.
 pub fn worker_attempt(root: &Path, role: &str) -> Option<Span> {
-    if !super::tracing::enabled(root)
-        || !matches!(role, "curator" | "builder" | "judge" | "doctor" | "merge")
-    {
+    if !super::tracing::enabled(root) || !step_launch_role(role) {
         return None;
     }
     let (journal, root_context, launcher) = inherited_context(root)?;
@@ -1019,6 +1030,15 @@ pub fn finish_execution(
     finish_execution_observing(root, execution, result, metadata, None)
 }
 
+/// How a closing execution supplies runtime session evidence (#16652).
+#[derive(Debug, Default)]
+enum SessionClose<'a> {
+    #[default]
+    None,
+    Resolved(role_session::BoundSession),
+    Evidence(&'a role_session::LaunchSessionEvidence<'a>),
+}
+
 /// [`finish_execution`] for a close that observed the step's end (#14407):
 /// `step_end` is what the swept phase/attempt spans mirror. `None` is a close
 /// that observed nothing (a kill, orphan recovery, host loss), which keeps
@@ -1029,6 +1049,36 @@ pub fn finish_execution_observing(
     result: &str,
     metadata: TraceAttributes,
     step_end: Option<&StepEndObserved>,
+) -> Option<TraceContext> {
+    finish_execution_inner(root, execution, result, metadata, step_end, SessionClose::None)
+}
+
+/// [`finish_execution_observing`] carrying launch-scoped session evidence so
+/// any still-active `loom.runtime.run` (or a `loom.role_attempt` with no run
+/// child) records `loom.runtime.session_id` and `loom.runtime.session_store`
+/// (#16652).
+pub fn finish_execution_observing_with_evidence(
+    root: &Path,
+    execution: &str,
+    result: &str,
+    metadata: TraceAttributes,
+    step_end: Option<&StepEndObserved>,
+    evidence: Option<&role_session::LaunchSessionEvidence<'_>>,
+) -> Option<TraceContext> {
+    let source = match evidence {
+        Some(ev) => SessionClose::Evidence(ev),
+        None => SessionClose::None,
+    };
+    finish_execution_inner(root, execution, result, metadata, step_end, source)
+}
+
+fn finish_execution_inner(
+    root: &Path,
+    execution: &str,
+    result: &str,
+    metadata: TraceAttributes,
+    step_end: Option<&StepEndObserved>,
+    session_source: SessionClose<'_>,
 ) -> Option<TraceContext> {
     // #10964: the execution is over, so its relay token stops working —
     // before the tracing gate, which the relay does not depend on.
@@ -1046,7 +1096,21 @@ pub fn finish_execution_observing(
     // at the timeout ceiling from a normal completion without having to align
     // the separate ~30 s `host.health` sample against the span's end time.
     let host = host_attributes();
-    for active in journal.active().ok()? {
+    let mut active_spans = journal.active().ok()?;
+    let bound = match session_source {
+        SessionClose::Evidence(ev) => role_session::bind(ev, &active_spans, None),
+        SessionClose::Resolved(bound) => Some(bound),
+        SessionClose::None => None,
+    };
+    // #16652: close still-active `loom.runtime.run` spans before
+    // `loom.role_attempt` so `Journal::finish` copies the run's session
+    // metadata onto its parent attempt via `role_session::by_parent`.
+    active_spans.sort_by_key(|s| match s.record.name {
+        SpanName::RuntimeRun => 0_u8,
+        SpanName::RoleAttempt => 1,
+        _ => 2,
+    });
+    for active in active_spans {
         let root_span = active.record.context == saved.context;
         let mut attrs = if root_span {
             metadata.clone()
@@ -1095,6 +1159,9 @@ pub fn finish_execution_observing(
                     attrs.insert(key, value);
                 }
             }
+        }
+        if let Some(bound) = bound.as_ref().filter(|b| b.target == active.record.context) {
+            bound.session.stamp(&mut attrs);
         }
         attrs
             .insert("loom.result".into(), if observed { result } else { "exit_unobserved" }.into());
@@ -1158,6 +1225,16 @@ pub fn execution_adopted(root: &Path, execution: &str) {
 }
 
 pub fn child_exited(root: &Path, execution: &str, result: &str) {
+    child_exited_with_evidence(root, execution, result, None, None);
+}
+
+pub fn child_exited_with_evidence(
+    root: &Path,
+    execution: &str,
+    result: &str,
+    log: Option<&Path>,
+    evidence: Option<&role_session::LaunchSessionEvidence<'_>>,
+) {
     super::agent_relay::end_execution(execution);
     let store = TraceStore::new(root);
     if let Ok(saved) = TraceStore::load(&store.path(root, execution)) {
@@ -1165,14 +1242,23 @@ pub fn child_exited(root: &Path, execution: &str, result: &str) {
             &Journal::for_context(&store.path(root, execution)),
             &saved.context,
             result,
+            log,
+            evidence,
+            false,
         );
     }
 }
 
-fn finish_owned_runtime(journal: &Journal, root: &TraceContext, result: &str) {
-    let Ok(active) = journal.active() else {
-        return;
-    };
+fn finish_owned_runtime(
+    journal: &Journal,
+    root: &TraceContext,
+    result: &str,
+    log: Option<&Path>,
+    evidence: Option<&role_session::LaunchSessionEvidence<'_>>,
+    role_tick: bool,
+) -> Option<role_session::BoundSession> {
+    let active = journal.active().ok()?;
+    let bound = evidence.and_then(|ev| role_session::bind(ev, &active, role_tick.then_some(root)));
     let owner = active
         .iter()
         .find(|s| s.record.context == *root)
@@ -1185,26 +1271,87 @@ fn finish_owned_runtime(journal: &Journal, root: &TraceContext, result: &str) {
     for span in active {
         if span.record.name == SpanName::RuntimeRun
             && owner.is_some_and(|pid| pid > 0 && pid == span.owner_pid)
+            && bound
+                .as_ref()
+                .is_none_or(|b| b.target == *root || b.target == span.record.context)
         {
+            let opencode = span
+                .record
+                .attributes
+                .get("loom.runtime")
+                .is_some_and(|r| r == "opencode");
+            if role_tick && result == "timeout" && !opencode {
+                continue;
+            }
             let status = if result == "success" {
                 SpanStatus::Ok
             } else {
                 SpanStatus::Error
             };
+            let exited_at = Utc::now();
             let mut finish = attributes(&[
                 ("loom.result", result),
                 ("loom.timing_source", "child_exit_observed"),
             ]);
+            if status == SpanStatus::Error {
+                let class = match result {
+                    "timeout" => "timeout-ceiling",
+                    "signal" => "killed-by-signal",
+                    _ if opencode => log
+                        .and_then(|path| opencode::terminal_class(&span.record.context, path))
+                        .unwrap_or(UNCLASSIFIED),
+                    _ => UNCLASSIFIED,
+                };
+                finish.insert(FAILURE_CLASS.into(), class.into());
+                finish.insert(
+                    crate::telemetry::trace::STATUS_MESSAGE.into(),
+                    format!("runtime run ended with {result} ({class})"),
+                );
+            }
             finish.extend(host.clone());
-            let _ = journal.finish(&span, Utc::now(), status, finish);
+            if let Some(bound) = bound.as_ref().filter(|b| b.target == span.record.context) {
+                bound.session.stamp(&mut finish);
+            }
+            let _ = journal.finish(&span, exited_at, status, finish);
         }
     }
+    bound
 }
 
 pub fn role_child_exited(result: &str) {
+    role_child_exited_with_evidence(result, None, None);
+}
+
+pub fn role_child_exited_with_evidence(
+    result: &str,
+    log: Option<&Path>,
+    evidence: Option<&role_session::LaunchSessionEvidence<'_>>,
+) {
     ROLE_CONTEXT.with(|slot| {
         if let Some(RoleSlot::Open(span)) = slot.borrow().as_ref() {
-            finish_owned_runtime(&span.journal, span.context(), result);
+            role_session::note(finish_owned_runtime(
+                &span.journal,
+                span.context(),
+                result,
+                log,
+                evidence,
+                true,
+            ));
+        }
+    });
+}
+
+/// A timeout whose child exit could not be observed still has launch evidence
+/// for the terminal sweep of its spans.
+pub fn role_note_session_evidence(evidence: &role_session::LaunchSessionEvidence<'_>) {
+    ROLE_CONTEXT.with(|slot| {
+        if let Some(RoleSlot::Open(span)) = slot.borrow().as_ref() {
+            let bound = span
+                .journal
+                .active()
+                .ok()
+                .and_then(|active| role_session::bind(evidence, &active, Some(span.context())));
+            role_session::note(bound);
         }
     });
 }
@@ -1269,6 +1416,38 @@ fn running_step(root: &Path, journal: &Journal) -> bool {
         .is_some_and(|id| crate::sweep_registry::step_spawn::span::step_still_running(root, id))
 }
 
+/// A journal can be unreadable or empty, with no sweep span to name
+/// its owner. Step launches key their context file on the lock's sweep ID.
+fn running_step_owns_path(root: &Path, journal: &Journal) -> bool {
+    let locks = match std::fs::read_dir(root.join(".loom/locks")) {
+        Ok(locks) => locks,
+        // No locks directory means no claims.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        // Ownership cannot be established: keep the journal for retry.
+        Err(_) => return true,
+    };
+    let store = TraceStore::new(root);
+    for entry in locks {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let bytes = match std::fs::read(entry.path().join("owner.json")) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return true,
+        };
+        let Ok(owner) = serde_json::from_slice::<crate::sweep_registry::LockOwner>(&bytes) else {
+            return true;
+        };
+        if store.path(root, &owner.sweep_id).with_extension("jsonl") == journal.path()
+            && crate::sweep_registry::step_spawn::span::step_still_running(root, &owner.sweep_id)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// The sweep id on a journal's open `loom.sweep` root, when it names a step.
 fn step_sweep_id(active: &[ActiveSpan]) -> Option<&str> {
     active
@@ -1285,6 +1464,40 @@ const STALE_JOURNAL_AGE: std::time::Duration = std::time::Duration::from_secs(24
 /// A zero-byte journal with no running step is removed once this old, so a
 /// journal just created by a live step is never raced.
 const EMPTY_JOURNAL_GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
+/// How often a pending trace journal retry is logged at `warn` per journal
+/// path; repeats within the window log at `debug` so a transient queue hold
+/// or in-grace journal does not flood `daemon.log`.
+const PENDING_JOURNAL_WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+fn pending_journal_warn_map(
+) -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, std::time::Instant>> {
+    static LAST: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    LAST.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn pending_journal_warn_due(path: &Path, now: std::time::Instant) -> bool {
+    let Ok(mut map) = pending_journal_warn_map().lock() else {
+        return false;
+    };
+    if map.len() > 256 {
+        map.retain(|_, &mut at| now.saturating_duration_since(at) < PENDING_JOURNAL_WARN_EVERY);
+    }
+    match map.get(path) {
+        Some(&at) if now.saturating_duration_since(at) < PENDING_JOURNAL_WARN_EVERY => false,
+        _ => {
+            map.insert(path.to_path_buf(), now);
+            true
+        }
+    }
+}
+
+fn clear_pending_journal_warn(path: &Path) {
+    if let Ok(mut map) = pending_journal_warn_map().lock() {
+        map.remove(path);
+    }
+}
 
 pub fn backfill(root: &Path, queue: &dyn super::queue::QueueSink) -> usize {
     if !super::tracing::enabled(root) {
@@ -1301,24 +1514,32 @@ pub fn backfill(root: &Path, queue: &dyn super::queue::QueueSink) -> usize {
             continue;
         }
         let journal = Journal::from_path(path);
-        if !running_step(root, &journal) {
+        let journal_path = journal.path().to_path_buf();
+        let step_was_running = running_step(root, &journal);
+        if !step_was_running {
             roll_interruption::recover(&journal, &mut rolls);
         }
-        match journal.drain(|span| {
-            let context = span.context.clone();
-            let mut envelope = TelemetryEnvelope::new(
-                crate::sweep_registry::host_identity(),
-                TelemetryRecord::Span(span),
-            );
-            envelope.trace_context = Some(context);
-            queue.offer_durable(envelope)?;
-            Ok(())
-        }) {
-            Ok(n) => {
+        let step_owns_journal = || step_was_running || running_step_owns_path(root, &journal);
+        match journal.drain_or_quarantine(
+            |span| {
+                let context = span.context.clone();
+                let mut envelope = TelemetryEnvelope::new(
+                    crate::sweep_registry::host_identity(),
+                    TelemetryRecord::Span(span),
+                );
+                envelope.trace_context = Some(context);
+                queue.offer_durable(envelope)?;
+                Ok(())
+            },
+            STALE_JOURNAL_AGE,
+            step_owns_journal,
+        ) {
+            Ok(Some(n)) => {
+                clear_pending_journal_warn(&journal_path);
                 count += n;
                 let retired = journal.retire_if_drained();
                 if !matches!(retired, Ok(true))
-                    && !running_step(root, &journal)
+                    && !step_owns_journal()
                     && matches!(
                         journal.retire_stale(EMPTY_JOURNAL_GRACE, STALE_JOURNAL_AGE),
                         Ok(true)
@@ -1330,7 +1551,14 @@ pub fn backfill(root: &Path, queue: &dyn super::queue::QueueSink) -> usize {
                     log::warn!("observability: completed trace journal retained");
                 }
             }
-            Err(_) => log::warn!("observability: trace journal remains pending for retry"),
+            Ok(None) => clear_pending_journal_warn(&journal_path),
+            Err(_) => {
+                if pending_journal_warn_due(&journal_path, std::time::Instant::now()) {
+                    log::warn!("observability: trace journal remains pending for retry");
+                } else {
+                    log::debug!("observability: trace journal remains pending for retry");
+                }
+            }
         }
     }
     count
@@ -1475,6 +1703,7 @@ pub fn role_invocation_classified(
     role_failure::clear();
     role_draw::clear();
     role_runtime::clear();
+    role_session::clear();
     role_target::clear();
     ROLE_CONTEXT.with(|slot| {
         *slot.borrow_mut() = Some(RoleSlot::Pending {
@@ -1487,6 +1716,7 @@ pub fn role_invocation_classified(
     let outcome = invoke();
     let noted = role_failure::take();
     let drawn = role_draw::take();
+    let session = role_session::take();
     let resumed_from = roll_interruption::take_resumed_from();
     let pr = role_target::take().or_else(|| role_target::take_handoff(root, &execution));
     let issue = role_target::take_issue();
@@ -1554,15 +1784,27 @@ pub fn role_invocation_classified(
         roll.apply(&mut close);
         roll_interruption::RESULT.to_owned()
     });
-    finish_execution(root, &execution, &result, close);
+    finish_execution_inner(
+        root,
+        &execution,
+        &result,
+        close,
+        None,
+        match session {
+            Some(s) => SessionClose::Resolved(s),
+            None => SessionClose::None,
+        },
+    );
     (outcome, trace, rolled)
 }
 
 pub mod git_facts;
 pub mod judge_tick;
+pub(crate) mod opencode;
 pub mod role_draw;
 mod role_failure;
 pub mod role_runtime;
+pub mod role_session;
 pub mod role_target;
 pub mod roll_interruption;
 pub use role_failure::{

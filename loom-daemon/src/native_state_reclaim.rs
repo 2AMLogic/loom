@@ -209,10 +209,9 @@ pub fn read_native_state_reclaim_config(repo_root: &Path) -> NativeStateReclaimC
 /// Resolve whether the pass runs — precedence **env > config > default(true)**.
 #[must_use]
 pub fn resolve_enabled(config: &NativeStateReclaimConfig) -> bool {
-    if let Ok(v) = std::env::var(NATIVE_STATE_RECLAIM_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.enabled.unwrap_or(true)
+    crate::env_flag::env_flag(NATIVE_STATE_RECLAIM_ENABLE_ENV)
+        .or(config.enabled)
+        .unwrap_or(true)
 }
 
 /// Resolve the cooldown (seconds) — precedence **env > config > default**. A
@@ -320,6 +319,20 @@ pub const SHARED_SCCACHE_LEAF: &str = "sccache";
 #[must_use]
 pub fn shared_sccache_tmp() -> PathBuf {
     pinned_tmp_base().join(SHARED_SCCACHE_LEAF)
+}
+
+/// Leaf name, under [`pinned_tmp_base`], of the directory holding the
+/// `sccache` shim link a dispatched worker's `RUSTC_WRAPPER` points at
+/// (#17211). Like [`SHARED_SCCACHE_LEAF`] it is deliberately **not**
+/// hex-shaped: the shim must outlive every per-run `TMPDIR`, so the sweep
+/// must never treat it as an orphan candidate.
+pub const SHARED_SCCACHE_SHIM_LEAF: &str = "sccache-shim";
+
+/// The directory of the `sccache` shim link, `<pinned_tmp_base>/sccache-shim`.
+/// See [`SHARED_SCCACHE_SHIM_LEAF`].
+#[must_use]
+pub fn shared_sccache_shim_dir() -> PathBuf {
+    pinned_tmp_base().join(SHARED_SCCACHE_SHIM_LEAF)
 }
 
 /// Whether a launch's session directory (named `uuid`) still exists under any
@@ -752,10 +765,13 @@ mod tests {
     }
 
     #[test]
-    fn shared_sccache_leaf_is_not_a_reclaimable_entry_name() {
-        assert!(!is_pinned_tmp_entry_id(SHARED_SCCACHE_LEAF));
-        assert!(!is_launch_id(SHARED_SCCACHE_LEAF));
+    fn shared_sccache_leaves_are_not_reclaimable_entry_names() {
+        for leaf in [SHARED_SCCACHE_LEAF, SHARED_SCCACHE_SHIM_LEAF] {
+            assert!(!is_pinned_tmp_entry_id(leaf), "{leaf}");
+            assert!(!is_launch_id(leaf), "{leaf}");
+        }
         assert_eq!(shared_sccache_tmp(), pinned_tmp_base().join(SHARED_SCCACHE_LEAF));
+        assert_eq!(shared_sccache_shim_dir(), pinned_tmp_base().join(SHARED_SCCACHE_SHIM_LEAF));
     }
 
     #[test]
@@ -767,6 +783,9 @@ mod tests {
         let stable = pinned_base.join(SHARED_SCCACHE_LEAF);
         std::fs::create_dir_all(&stable).unwrap();
         std::fs::write(stable.join("sccache-scratch"), b"in use").unwrap();
+        let shim = pinned_base.join(SHARED_SCCACHE_SHIM_LEAF);
+        std::fs::create_dir_all(&shim).unwrap();
+        std::fs::write(shim.join("sccache"), b"the shim link").unwrap();
         let orphan_hex = pinned_base.join(pinned_tmp_entry_id(LAUNCH));
         std::fs::create_dir_all(&orphan_hex).unwrap();
         std::fs::create_dir_all(pinned_base.join(LAUNCH)).unwrap();
@@ -776,6 +795,7 @@ mod tests {
         assert_eq!(removed, 2, "both orphaned shapes are still reclaimed");
         assert!(!orphan_hex.exists());
         assert!(stable.join("sccache-scratch").is_file(), "the stable root is never reaped");
+        assert!(shim.join("sccache").is_file(), "the shim directory is never reaped");
     }
 
     #[test]

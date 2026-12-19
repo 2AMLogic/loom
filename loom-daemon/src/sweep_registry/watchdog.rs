@@ -580,10 +580,9 @@ pub fn resolve_dispatch_stagger(config: &StartupRaceConfig) -> Duration {
 /// but can be disabled entirely via env or config.
 #[must_use]
 pub fn resolve_watchdog_enabled(config: &StartupRaceConfig) -> bool {
-    if let Ok(v) = std::env::var(WATCHDOG_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.watchdog_enabled.unwrap_or(true)
+    crate::env_flag::env_flag(WATCHDOG_ENABLE_ENV)
+        .or(config.watchdog_enabled)
+        .unwrap_or(true)
 }
 
 /// Resolve the watchdog no-progress timeout, precedence **env > config >
@@ -613,10 +612,9 @@ pub fn resolve_watchdog_interval(config: &StartupRaceConfig) -> Duration {
 /// `autonomous.watchdog.reviewStall = false`.
 #[must_use]
 pub fn resolve_review_stall_enabled(config: &StartupRaceConfig) -> bool {
-    if let Ok(v) = std::env::var(REVIEW_STALL_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.review_stall_enabled.unwrap_or(true)
+    crate::env_flag::env_flag(REVIEW_STALL_ENABLE_ENV)
+        .or(config.review_stall_enabled)
+        .unwrap_or(true)
 }
 
 /// Resolve the review-phase stall (log-silence) timeout, precedence **env >
@@ -647,10 +645,9 @@ pub fn resolve_startup_proof_grace(config: &StartupRaceConfig) -> Duration {
 /// `LOOM_SWEEP_STALE_SWEEP=0` or `autonomous.watchdog.staleSweep = false`.
 #[must_use]
 pub fn resolve_stale_sweep_enabled(config: &StartupRaceConfig) -> bool {
-    if let Ok(v) = std::env::var(STALE_SWEEP_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.stale_sweep_enabled.unwrap_or(true)
+    crate::env_flag::env_flag(STALE_SWEEP_ENABLE_ENV)
+        .or(config.stale_sweep_enabled)
+        .unwrap_or(true)
 }
 
 /// Resolve the stale-sweep age sanity ceiling, precedence **env > config >
@@ -673,7 +670,9 @@ pub fn resolve_stale_sweep_age(config: &StartupRaceConfig) -> Duration {
 /// watchdog** (#3910, when `review_stall_timeout` is `Some`) cancels +
 /// re-dispatches (once, bounded) any still-running sweep past startup whose log
 /// has gone silent past that timeout — the hung-Judge/Doctor case. Mirrors
-/// [`spawn_reaper_task`]: brief lock per tick, never held across the sleep.
+/// [`spawn_reaper_task`]: brief lock per tick, never held across the sleep,
+/// and a tick that meets the registry lock poisoned reads on through it
+/// rather than end the watchdog (#17313).
 pub fn spawn_watchdog_task(
     registry: Arc<Mutex<SweepRegistry>>,
     timeout: Duration,
@@ -702,6 +701,7 @@ pub fn spawn_watchdog_task(
         // First tick fires immediately; skip it so we don't act at boot before
         // any sweep has had a chance to start.
         ticker.tick().await;
+        let mut poison_reported = false;
         loop {
             ticker.tick().await;
             // Same tick runs all four liveness backstops: the startup-hang
@@ -714,21 +714,17 @@ pub fn spawn_watchdog_task(
             // it). All hold the registry lock only briefly, never across the
             // sleep.
             let (restarted, recovered, unstalled, reaped_stale) = {
-                match registry.lock() {
-                    Ok(mut r) => {
-                        let restarted = r.watchdog_once(timeout);
-                        let recovered = r.midbuild_watchdog_once();
-                        let unstalled =
-                            review_stall_timeout.map_or(0, |t| r.review_stall_watchdog_once(t));
-                        let reaped_stale = stale_sweep_params
-                            .map_or(0, |(age, silence)| r.stale_sweep_watchdog_once(age, silence));
-                        (restarted, recovered, unstalled, reaped_stale)
-                    }
-                    Err(poisoned) => {
-                        log::error!("sweep_registry: watchdog mutex poisoned ({poisoned:?})");
-                        return;
-                    }
-                }
+                let mut r = super::reaper::lock_recovering_poison(
+                    &registry,
+                    "watchdog",
+                    &mut poison_reported,
+                );
+                let restarted = r.watchdog_once(timeout);
+                let recovered = r.midbuild_watchdog_once();
+                let unstalled = review_stall_timeout.map_or(0, |t| r.review_stall_watchdog_once(t));
+                let reaped_stale = stale_sweep_params
+                    .map_or(0, |(age, silence)| r.stale_sweep_watchdog_once(age, silence));
+                (restarted, recovered, unstalled, reaped_stale)
             };
             if restarted > 0 {
                 log::warn!(
