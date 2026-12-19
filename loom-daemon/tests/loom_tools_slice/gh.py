@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Stateful gh fixture for the workflow commands. Reject every unexpected mutation."""
 
+import fcntl
 import json
 import os
 import sys
@@ -36,6 +37,24 @@ def objects(names):
     return [{"name": name} for name in names]
 
 
+# Publish the queued fixture change on the first forge call made under the
+# writer's real repository lock. This avoids sleeps or process scheduling races.
+after_lock = root / "after-lock"
+if after_lock.is_dir():
+    for path in root.rglob("unpark-notices/*/lock"):
+        with path.open() as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                for change in after_lock.iterdir():
+                    change.replace(root / change.name)
+                after_lock.rmdir()
+        break
+
+if args[:2] == ["issue", "list"] and (root / "split-child-state").exists():
+    assert '"loom:parent #12" in:body' in args
+    print("RAW 0")
+    sys.exit(0)
 if args[:2] == ["pr", "list"]:
     if "merged" in args and (root / "merged-prs").exists():
         reply(json.loads((root / "merged-prs").read_text()))
@@ -162,7 +181,14 @@ if path == f"{prefix}/issues/10":
     reply({"number": 10, "state": "closed", "labels": []})
 if path == f"{prefix}/issues/11":
     reply({"number": 11, "state": "open", "labels": []})
+if path == f"{prefix}/issues/12/sub_issues" and (root / "split-child-state").exists():
+    assert "--jq" in args
+    print("13", (root / "split-child-state").read_text())
+    sys.exit(0)
 if path == f"{prefix}/issues/12":
+    if "--jq" in args and '.body // ""' in args:
+        print((root / "body").read_text())
+        sys.exit(0)
     if (root / "fail-read-after-release").exists() and "loom:blocked" not in labels():
         sys.exit(1)
     reply(
@@ -173,6 +199,7 @@ if path == f"{prefix}/issues/12":
             "user": {"login": "maintainer"},
             "author_association": "OWNER",
             "labels": objects(labels()),
+            "comments": len(comments),
         }
     )
 if path.endswith("/comments") and (root / "calibration-comments").exists():

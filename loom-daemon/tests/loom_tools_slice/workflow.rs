@@ -528,6 +528,71 @@ fn notification_rereads_blockers_after_the_lock_wait() {
 }
 
 #[test]
+fn notification_checks_a_blocker_added_to_the_thread_before_releasing() {
+    let labels = r#"["loom:blocked","loom:triage","loom:curated"]"#;
+    let comment = "\"Blocked by #11\"\n";
+    // A new comment and an edited comment with the same count must both
+    // contribute their current citations after the lock wait.
+    for initial in [comment, "", "\"Investigating\"\n"] {
+        compare(|f, bin| {
+            f.set("body", PARK);
+            f.set("labels", labels);
+            f.set("comments", initial);
+            if initial != comment {
+                fs::create_dir(f.root().join("after-lock")).unwrap();
+                f.set("after-lock/comments", comment);
+            }
+            let out = f.call(bin, NOTIFY, &[]);
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(f.get("labels"), labels);
+            assert!(!f.get("calls").contains("\"edit\""));
+            assert!(f.get("calls").contains("/issues/11"), "new citation was never read");
+            assert!(!f.get("comments").contains("**Unparked**"));
+            if initial != comment {
+                assert_eq!(f.get("comments"), comment, "no notice from stale discovery");
+                assert!(String::from_utf8_lossy(&out.stderr).contains("unpark deferred"));
+            }
+            vec![out]
+        });
+    }
+}
+
+#[test]
+fn notification_removes_the_queue_label_only_for_a_currently_finished_split() {
+    for (initial, reopen) in [("CLOSED", false), ("OPEN", false), ("CLOSED", true)] {
+        compare(|f, bin| {
+            f.set("body", PARK);
+            f.set("labels", r#"["loom:blocked","loom:triage","loom:issue"]"#);
+            f.set("split-child-state", initial);
+            if reopen {
+                fs::create_dir(f.root().join("after-lock")).unwrap();
+                f.set("after-lock/split-child-state", "OPEN");
+            }
+            let (out, attrs) = f.call_traced(bin, NOTIFY, &[]);
+            assert!(out.status.success(), "{out:?}");
+            let closed = initial == "CLOSED" && !reopen;
+            let expected = if closed {
+                vec!["loom:triage"]
+            } else {
+                vec!["loom:issue", "loom:triage"]
+            };
+            assert_eq!(serde_json::from_str::<Vec<String>>(&f.get("labels")).unwrap(), expected);
+            let comment = f.get("comments");
+            assert_eq!(comment.lines().count(), 1);
+            assert!(comment.contains("has returned to Curator"));
+            assert_eq!(comment.contains("children are all closed (#13)"), closed);
+            let journal = if closed {
+                "12:-loom:blocked,-loom:issue"
+            } else {
+                "12:-loom:blocked"
+            };
+            assert_eq!(attrs.get("loom.output.labels").map(String::as_str), Some(journal));
+            vec![out]
+        });
+    }
+}
+
+#[test]
 fn notification_leaves_a_new_hold_in_place() {
     compare(|f, bin| {
         f.set("body", PARK);

@@ -955,10 +955,12 @@ label remains. An issue that still carries `loom:triage` keeps it — a
 `loom:curated` beside it is removed — so a park that preceded a finished
 curation pass, or a Champion send-back, returns to Curator with no points
 label or curation marker; with no `loom:triage`, `loom:curated` is kept when
-present and restored when lost. The notice says which happened. Locally the
-writer re-reads the open issue before editing and routes on the live
-labels. It confirms the destination before clearing the hold and verifies
-the resulting stage again before posting the unpark notice.
+present and restored when lost. The notice says which happened.
+Under the repository lock, the local writer rechecks the issue body, comment
+thread and cited blockers. A change in the evidence defers the release. The
+writer also checks the split children before removing a finished tracker's
+queue label. It routes on the live stage labels, confirms the destination
+before clearing the hold and verifies it again before posting the notice.
 
 Before releasing the hold, the local writer saves the pending notice under
 the user's state directory, keyed by forge, repository and dependent issue.

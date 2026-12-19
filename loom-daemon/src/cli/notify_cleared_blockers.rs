@@ -30,9 +30,9 @@
 //! ETag'd REST listing, a comment walk only where there are comments (mostly
 //! `304`s, and warmed by the sweep's `check-stale-blocked` pass), and at most
 //! one GraphQL point per 100 citers. The one remaining GraphQL read of the
-//! scan is `--pr`'s closing references. The local writer reads an eligible
-//! issue again at the label-edit boundary and after releasing it. An issue that
-//! still carries `loom:issue` also needs the split state's two reads (below).
+//! scan is `--pr`'s closing references. A local unpark repeats the evidence
+//! reads for that issue under the writer lock. An issue carrying `loom:issue`
+//! also needs its split state checked before the writer removes that label.
 //!
 //! # This command WRITES, unlike `check-stale-blocked`
 //!
@@ -175,7 +175,6 @@ struct Dispatch<'a> {
     reasons: &'a [String],
     evidence: &'a Evidence,
     eligible: bool,
-    labels: &'a [String],
     body: &'a str,
     writer: &'a LocalWriter<'a>,
 }
@@ -345,7 +344,6 @@ impl NotifyClearedBlockersArgs {
                     reasons: &reasons,
                     evidence: &evidence,
                     eligible,
-                    labels: &g.labels,
                     body: &g.body,
                     writer: &writer,
                 },
@@ -913,106 +911,69 @@ impl UnparkEdit {
     }
 }
 
-#[derive(serde::Deserialize)]
-struct LiveIssue {
-    number: i64,
-    state: String,
-    body: Option<String>,
-    labels: Vec<LiveLabel>,
-    pull_request: Option<serde_json::Value>,
-}
-
-#[derive(serde::Deserialize)]
-struct LiveLabel {
-    name: String,
-}
-
-impl LiveIssue {
-    fn label_names(&self) -> Vec<String> {
-        self.labels.iter().map(|label| label.name.clone()).collect()
-    }
-}
-
-fn read_issue(number: i64, repo: &str, root: &Path) -> Result<LiveIssue> {
+fn read_issue(number: i64, repo: &str, root: &Path) -> Result<crate::forge_listing::RestIssue> {
     let endpoint = format!("repos/{repo}/issues/{number}");
     let CmdOutcome::Ran(out) = gh_read("notify.issue", &["api", &endpoint], root, false) else {
         anyhow::bail!("issue read unavailable");
     };
     anyhow::ensure!(out.status.success(), "issue read exited {}", out.status);
-    let issue: LiveIssue = serde_json::from_slice(&out.stdout)?;
+    let issue: crate::forge_listing::RestIssue = serde_json::from_slice(&out.stdout)?;
     anyhow::ensure!(
-        issue.number == number && issue.pull_request.is_none(),
+        i64::from(issue.number) == number
+            && !issue.is_pull_request
+            && matches!(issue.state.as_str(), "open" | "closed"),
         "expected issue #{number}"
     );
     Ok(issue)
 }
 
-/// The evidence with every blocker state read again. Unreadable is an error.
-fn refresh_blockers(ev: &Evidence, repo: &str, root: &Path) -> Result<Evidence> {
-    // The same REST read the gatherer uses; an unreadable blocker is an error.
-    let read = |target: &str, number: i64| -> Result<String> {
-        let endpoint = format!("repos/{target}/issues/{number}");
-        let unread = || format!("unpark deferred: cannot reread blocker {target}#{number}");
-        let CmdOutcome::Ran(out) = gh_read("notify.blocker", &["api", &endpoint], root, false)
-        else {
-            anyhow::bail!(unread());
-        };
-        anyhow::ensure!(out.status.success(), unread());
-        #[derive(serde::Deserialize)]
-        struct State {
-            state: String,
-        }
-        let State { state } = serde_json::from_slice(&out.stdout).with_context(unread)?;
-        Ok(state.to_ascii_uppercase())
-    };
-    let mut fresh = ev.clone();
-    for r in &mut fresh.prose {
-        r.state = read(repo, r.number)?;
-    }
-    for dep in fresh.named.iter_mut().filter(|d| !d.checked) {
-        dep.state = Some(read(dep.repo.as_deref().unwrap_or(repo), dep.number)?);
-    }
-    for r in &mut fresh.remote {
-        r.state = read(&r.repo, r.number)?;
-    }
-    Ok(fresh)
-}
-
-/// Recheck the dependent after the blocker and split reads. A changed body
-/// needs a new discovery pass, since the prior evidence is about the old park.
-/// Route on the live stage labels, then verify the result before posting a
-/// marker or journaling the transition.
+/// Revalidate the discovery evidence under the lock before authorizing an edit.
+/// A changed park, thread citation or blocker needs a new discovery pass so
+/// the release, notice and reported reasons all describe the same evidence.
 fn unpark_local(repo: &str, d: &Dispatch<'_>, resweep: bool) -> Result<Option<UnparkEdit>> {
     let store = d
         .writer
         .pending
         .as_ref()
         .context("no state directory for pending unpark notices")?;
-    let split_children = finished_split_children(d.writer.root, Some(repo), d.number, d.labels);
     let _lock = store.lock()?;
-    // The blocker states were read before the lock wait. Reread them now, so a
-    // blocker reopened meanwhile defers the release (fail closed on unreadable).
-    let evidence = &refresh_blockers(d.evidence, repo, d.writer.root)?;
+    let root = d.writer.root;
+    let issue = read_issue(d.number, repo, root).context("unpark deferred")?;
+    anyhow::ensure!(
+        issue.state == "open"
+            && issue.body.as_deref() == Some(d.body)
+            && has_label(&issue.labels, "loom:blocked")
+            && !unpark_protected(&issue.labels),
+        "unpark deferred: the park or its eligibility changed during discovery"
+    );
+    let fleet = crate::forge_identity::FleetLogins::for_root(root);
+    let mut forge = batch::GhStaleBlockedForge::new(root, Some(repo));
+    let (input, evidence) =
+        batch::recheck_issue_blockers(&mut forge, &fleet, issue).context("unpark deferred")?;
+    anyhow::ensure!(
+        unpark_eligible(d.kind, &input.labels, &input.body, &evidence)
+            && classify(&evidence) == classify(d.evidence)
+            && (resweep || !d.cited.iter().any(|n| notify::has_marker(&input, *n))),
+        "unpark deferred: blocker evidence or notification markers changed during discovery"
+    );
+    let split_children = finished_split_children(root, Some(repo), d.number, &input.labels);
     let eligible_labels = || -> Result<Vec<String>> {
-        let issue = read_issue(d.number, repo, d.writer.root).context("unpark deferred")?;
-        let labels = issue.label_names();
-        let body = issue.body.as_deref().unwrap_or_default();
+        let issue = read_issue(d.number, repo, root).context("unpark deferred")?;
         anyhow::ensure!(
             issue.state == "open"
-                && body == d.body
-                && unpark_eligible(d.kind, &labels, body, evidence)
-                && (!has_label(&labels, "loom:issue") || has_label(d.labels, "loom:issue")),
-            "unpark deferred: the park or its eligibility changed during discovery"
+                && issue.body.as_deref() == Some(d.body)
+                && issue
+                    .comments
+                    .is_none_or(|n| n as usize == input.comments.len())
+                && unpark_eligible(d.kind, &issue.labels, d.body, &evidence)
+                && has_label(&issue.labels, "loom:issue") == has_label(&input.labels, "loom:issue")
+                && has_label(&issue.labels, crate::dep_recheck::extract::EPIC_PHASE_LABEL)
+                    == input.is_epic_phase(),
+            "unpark deferred: the park or its eligibility changed during the write"
         );
-        Ok(labels)
+        Ok(issue.labels)
     };
     let labels = eligible_labels()?;
-    let has_issue = has_label(&labels, "loom:issue");
-    let split_children = if has_issue {
-        split_children
-    } else {
-        Vec::new()
-    };
     let edit = UnparkEdit::new(&labels, !split_children.is_empty());
     let number = d.number.to_string();
     if let Some(flag) = edit.curated_flag() {
@@ -1023,7 +984,7 @@ fn unpark_local(repo: &str, d: &Dispatch<'_>, resweep: bool) -> Result<Option<Un
             return Ok(None);
         }
         let labels = eligible_labels()?;
-        if !edit.confirms_stage(&labels) || has_label(&labels, "loom:issue") != has_issue {
+        if !edit.confirms_stage(&labels) {
             anyhow::bail!("unpark deferred: labels changed while settling the stage");
         }
     }
@@ -1038,7 +999,7 @@ fn unpark_local(repo: &str, d: &Dispatch<'_>, resweep: bool) -> Result<Option<Un
         // to a comment-only advisory when the issue is positively still held.
         let issue =
             read_issue(d.number, repo, d.writer.root).context("unpark release unconfirmed")?;
-        if has_label(&issue.label_names(), "loom:blocked") {
+        if has_label(&issue.labels, "loom:blocked") {
             store.retire(d.number)?;
             return Ok(None);
         }

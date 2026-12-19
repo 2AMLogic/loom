@@ -186,7 +186,7 @@ impl Notice {
         // Read labels last, after the potentially paginated comment walk.
         let issue =
             read_issue(number, repo, root).context("unpark result could not be confirmed")?;
-        let labels = issue.label_names();
+        let labels = issue.labels;
         if issue.state != "open"
             || has_label(&labels, "loom:blocked")
             || park_fingerprint(issue.body.as_deref().unwrap_or_default()) != self.park
