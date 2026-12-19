@@ -181,6 +181,89 @@ check "an older daemon: falls back to recorded trust and refuses the untrusted s
 check "…without ever passing the waiver" lacks "$WAIVER"
 SPAWN_ENV=()
 
+# Replay reaches the adapter with an existing recorded-trust profile and a
+# pinned model. Count every CLI invocation, including login and catalog probes.
+REPLAY_PROFILE="$TMPROOT/profiles/replay-seat"
+mkdir -p "$REPLAY_PROFILE" "$TMPROOT/recording-bin"
+printf '%s\n' '{"token":"synthetic-replay-seat"}' > "$REPLAY_PROFILE/auth.json"
+bash "$PROVISION_SCRIPT" install --codex-home "$REPLAY_PROFILE" --workspace "$WS" >/dev/null 2>&1
+cat > "$REPLAY_PROFILE/config.toml" <<CONFIG
+cli_auth_credentials_store = "file"
+[hooks.state."$REPLAY_PROFILE/hooks.json:pre_tool_use:0:0"]
+trusted_hash = "fixture-recorded-trust"
+CONFIG
+"$REAL_BIN" codex-hooks verify --codex-home "$REPLAY_PROFILE" --workspace "$WS" >/dev/null 2>&1
+cat > "$TMPROOT/recording-bin/codex" <<'RECORD'
+#!/usr/bin/env bash
+printf '%s\n' "$1" >> "$REPLAY_CALLS"
+printf '%s\n' "$CODEX_HOME" "$@" > "$REPLAY_ARGV"
+[[ "$1" != login ]] || printf '%s\n' "Logged in using ChatGPT"
+RECORD
+chmod +x "$TMPROOT/recording-bin/codex"
+REPLAY_CALLS="$TMPROOT/replay-calls"
+REPLAY_ARGV="$TMPROOT/replay-argv"
+
+replay_spawn() {
+    : > "$REPLAY_CALLS"
+    : > "$REPLAY_ARGV"
+    rc=0
+    OUT="$(cd "$WS" && env -u LOOM_CODEX_HOME -u LOOM_CODEX_PROFILE -u LOOM_CODEX_NO_EXEC \
+        -u LOOM_PRIVATE_LEASE_FD -u LOOM_SPAWN_NO_EXPORT -u LOOM_RESUME_SESSION_ID \
+        LOOM_2AM_REPLAY=admit-v1 LOOM_CODEX_SESSION_EXEC=0 LOOM_CODEX_NO_CAPTURE=1 \
+        LOOM_SWEEP_NICE=0 LOOM_WORKSPACE="$WS" LOOM_MODEL=fixture-model LOOM_CODEX_AUTH_MODE_CHECK=1 \
+        LOOM_DAEMON_SELF_BIN="$2" CODEX_HOME="$REPLAY_PROFILE" LOOM_ROLE="$1" \
+        PATH="$TMPROOT/recording-bin:$PATH" REPLAY_CALLS="$REPLAY_CALLS" REPLAY_ARGV="$REPLAY_ARGV" \
+        bash "$SPAWN_CODEX" -p 'replay fixture prompt' 2>&1)" || rc=$?
+}
+no_replay_calls() { [[ ! -s "$REPLAY_CALLS" ]]; }
+one_replay_exec() { [[ "$(cat "$REPLAY_CALLS")" == "exec" ]]; }
+replay_arg() { grep -Fxq -- "$1" "$REPLAY_ARGV"; }
+
+# Exercise both adapter outcomes without a live AppArmor supervisor. The
+# success double represents only the daemon's seal response. The refusal
+# checks exercise the real daemon both directly and through the adapter.
+REPLAY_VERIFIER="$TMPROOT/replay-verifier"
+cat > "$REPLAY_VERIFIER" <<'VERIFIER'
+#!/usr/bin/env bash
+[[ "$1 $2" == "codex-hooks verify" && " $* " == *" --allow-sealed "* ]] || exit 78
+printf '%s\n' '{"ready":true,"bypassHookTrust":true}'
+VERIFIER
+UNSEALED_VERIFIER="$TMPROOT/replay-unsealed-verifier"
+cat > "$UNSEALED_VERIFIER" <<'VERIFIER'
+#!/usr/bin/env bash
+printf '%s\n' '{"ready":true,"bypassHookTrust":false}'
+VERIFIER
+chmod +x "$REPLAY_VERIFIER" "$UNSEALED_VERIFIER"
+
+for role in builder judge; do
+    rc=0
+    OUT="$(cd "$WS" && LOOM_2AM_REPLAY=admit-v1 LOOM_ROLE="$role" CODEX_HOME="$REPLAY_PROFILE" \
+        "$REAL_BIN" codex-hooks verify --codex-home "$REPLAY_PROFILE" --workspace "$WS" \
+        --allow-sealed --cwd "$WS" --json 2>/dev/null)" || rc=$?
+    check "$role verifier refuses recorded trust without the replay boundary" rc_is 78
+    check "$role verifier reports an unready verdict" jq -e '.ready == false and .bypassHookTrust == false' <<< "$OUT"
+
+    replay_spawn "$role" "$REAL_BIN"
+    check "$role replay with recorded trust and no boundary refuses" rc_is 78
+    check "$role replay refusal makes zero CLI calls" no_replay_calls
+
+    replay_spawn "$role" "$OLD"
+    check "$role replay with an older verifier refuses" rc_is 78
+    check "$role replay with an older verifier makes zero CLI calls" no_replay_calls
+
+    replay_spawn "$role" "$UNSEALED_VERIFIER"
+    check "$role replay with a ready but unsealed verdict refuses" rc_is 78
+    check "$role replay with an unsealed verdict makes zero CLI calls" no_replay_calls
+
+    replay_spawn "$role" "$REPLAY_VERIFIER"
+    check "$role replay with a sealed verdict proceeds" rc_is 0
+    check "$role replay invokes only Codex exec" one_replay_exec
+    check "$role replay retains the reserved profile" replay_arg "$REPLAY_PROFILE"
+    check "$role replay retains the pinned model" replay_arg fixture-model
+    check "$role replay passes the hook waiver" replay_arg --dangerously-bypass-hook-trust
+    check "$role replay disables plugins" replay_arg features.plugins=false
+done
+
 echo ""
 echo "Tests run: $TESTS_RUN, failed: $TESTS_FAILED"
 [[ "$TESTS_FAILED" -eq 0 ]]

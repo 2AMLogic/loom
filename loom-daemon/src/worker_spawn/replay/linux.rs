@@ -77,26 +77,30 @@ impl Process {
     }
 }
 
-/// `(pid, start_ticks)` of every ancestor of `pid`, nearest first.
-fn ancestor_chain(pid: u32) -> Check<Vec<(u32, u64)>> {
+/// Walk only as far as the signed worker. The supervisor above it may be
+/// outside the confined UID's procfs access.
+fn has_worker_ancestor(
+    mut pid: u32,
+    worker: &Process,
+    read_stat: impl Fn(u32) -> std::io::Result<String>,
+) -> Check<bool> {
     let err = "cannot identify worker process";
-    let mut out = Vec::new();
-    let mut at = pid;
-    while out.len() < 64 {
-        let stat = fs::read_to_string(format!("/proc/{at}/stat")).map_err(|_| err)?;
-        let ppid: u32 = stat
+    for depth in 0..=64 {
+        let stat = read_stat(pid).map_err(|_| err)?;
+        let ticks = crate::allocator::procfs::parse_start_time_ticks(&stat).map_err(|_| err)?;
+        if depth > 0 && pid == worker.pid {
+            return Ok(ticks == worker.start_ticks);
+        }
+        pid = stat
             .rsplit_once(')')
             .and_then(|(_, rest)| rest.split_whitespace().nth(1))
             .and_then(|p| p.parse().ok())
             .ok_or(err)?;
-        if ppid == 0 {
+        if pid == 0 {
             break;
         }
-        let ticks = crate::allocator::procfs::start_time_ticks(ppid).map_err(|_| err)?;
-        out.push((ppid, ticks));
-        at = ppid;
     }
-    Ok(out)
+    Ok(false)
 }
 
 // The DAC checks on packaged controls assume an unprivileged worker through exec.
@@ -136,22 +140,45 @@ impl Location {
     }
 }
 
-// All callers pass absolute paths. Check from the filesystem root downward:
-// once a parent is protected, a stage user cannot swap the next component.
-fn protected_file(path: &Path) -> bool {
+// Walk from the root down. A root-owned name in a root-owned sticky
+// directory cannot be replaced by the unprivileged stage UID.
+fn protected_path(path: &Path, leaf: impl Fn(&fs::Metadata) -> bool) -> bool {
     let chain: Vec<_> = path.ancestors().collect();
     path.is_absolute()
         && chain.into_iter().rev().all(|part| {
             fs::symlink_metadata(part).is_ok_and(|m| {
                 m.uid() == 0
-                    && m.mode() & 0o022 == 0
                     && if part == path {
-                        m.is_file()
+                        leaf(&m)
                     } else {
-                        m.is_dir()
+                        m.is_dir() && (m.mode() & 0o022 == 0 || m.mode() & libc::S_ISVTX != 0)
                     }
             })
         })
+}
+
+fn protected_file(path: &Path) -> bool {
+    protected_path(path, |m| m.is_file() && m.mode() & 0o022 == 0)
+}
+
+fn protected_directory(path: &Path) -> bool {
+    protected_path(path, |m| m.is_dir() && m.mode() & 0o022 == 0)
+}
+
+fn immutable(file: &File) -> bool {
+    // The kernel returns an int, even on architectures where the ioctl
+    // request encodes the size of long.
+    let mut flags: libc::c_int = 0;
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) };
+    const FS_IMMUTABLE_FL: libc::c_int = 0x0000_0010;
+    rc == 0 && flags & FS_IMMUTABLE_FL != 0
+}
+
+fn open_control(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
 }
 
 fn issuer() -> Check<VerifyingKey> {
@@ -187,15 +214,109 @@ fn authenticate(file: File, issuer: &VerifyingKey) -> Check<Record> {
     serde_json::from_slice(json).map_err(|_| "invalid launch record schema")
 }
 
+const GIT_ENV: [(&str, &str); 4] = [
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_NO_REPLACE_OBJECTS", "1"),
+    ("GIT_NO_LAZY_FETCH", "1"),
+];
+
+fn git_env(workspace: &Path) -> Check<impl Iterator<Item = (&'static str, OsString)>> {
+    let workspace = workspace
+        .to_str()
+        .ok_or("unsupported replay workspace path")?;
+    // Git's own single-quoted parameter format keeps the safe-directory
+    // setting intact when the Codex shell filters *_KEY_* environment names.
+    let safe_directory = crate::shell_quote::shell_quote(&format!("safe.directory={workspace}"));
+    Ok(GIT_ENV
+        .into_iter()
+        .map(|(key, value)| (key, OsString::from(value)))
+        .chain(std::iter::once(("GIT_CONFIG_PARAMETERS", safe_directory.into()))))
+}
+
+fn unbound_git_env(key: &std::ffi::OsStr) -> bool {
+    key.as_encoded_bytes().starts_with(b"GIT_")
+        && !matches!(
+            key.to_str(),
+            Some(
+                "GIT_AUTHOR_NAME"
+                    | "GIT_AUTHOR_EMAIL"
+                    | "GIT_AUTHOR_DATE"
+                    | "GIT_COMMITTER_NAME"
+                    | "GIT_COMMITTER_EMAIL"
+                    | "GIT_COMMITTER_DATE"
+            )
+        )
+}
+
+fn pin_git_env(command: &mut Command, workspace: &Path) -> Check<()> {
+    let overrides: Vec<_> = std::env::vars_os()
+        .map(|(key, _)| key)
+        .chain(command.get_envs().map(|(key, _)| key.to_owned()))
+        .filter(|key| unbound_git_env(key))
+        .collect();
+    for key in overrides {
+        command.env_remove(key);
+    }
+    command.envs(git_env(workspace)?);
+    Ok(())
+}
+
+fn check_git_env(
+    workspace: &Path,
+    env: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Check<()> {
+    let expected: BTreeMap<_, _> = git_env(workspace)?.collect();
+    let actual: BTreeMap<_, _> = env
+        .into_iter()
+        .filter(|(key, _)| unbound_git_env(key))
+        .collect();
+    if actual.len() != expected.len()
+        || expected
+            .iter()
+            .any(|(key, value)| actual.get(std::ffi::OsStr::new(key)) != Some(value))
+    {
+        return Err("replay Git environment does not match the verified clone");
+    }
+    Ok(())
+}
+
+fn verify_exec_environment(env: impl Fn(&str) -> Option<OsString>) -> Check<()> {
+    let path = env("PATH").ok_or("replay requires a protected executable search path")?;
+    if !std::env::split_paths(&path).all(|dir| protected_directory(&dir))
+        || crate::fs_util::find_executable_in("git", &path).as_deref()
+            != Some(Path::new("/usr/bin/git"))
+        || !crate::fs_util::find_executable_in("codex", &path).is_some_and(|p| protected_file(&p))
+    {
+        return Err(
+            "replay requires a protected executable search path with system Git and packaged Codex",
+        );
+    }
+    if [
+        "BASH_ENV",
+        "ENV",
+        "CDPATH",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "CODEX_API_KEY",
+        "OPENAI_API_KEY",
+        "CODEX_ACCESS_TOKEN",
+        "OPENAI_ACCESS_TOKEN",
+        "LOOM_RESUME_SESSION_ID",
+        "LOOM_RESUME_PROMPT",
+    ]
+    .iter()
+    .any(|key| env(key).is_some_and(|value| !value.is_empty()))
+    {
+        return Err("conflicting replay shell, credential or session inputs");
+    }
+    Ok(())
+}
+
 fn git(root: &Path, args: &[&str]) -> Check<String> {
-    // Query the real clone with the system Git. Ignore parent-supplied Git
-    // directories, rewrites, replacement objects, and credential helpers.
     let mut cmd = Command::new("/usr/bin/git");
     cmd.env_clear()
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_NO_LAZY_FETCH", "1")
+        .envs(git_env(root)?)
         .env("GIT_ALLOW_PROTOCOL", "")
         .current_dir(root)
         .args(args);
@@ -255,6 +376,13 @@ impl Record {
     }
 
     fn verify_process(&self, process: &Process, profile: &str, now: i64) -> Check<()> {
+        if &self.process != process {
+            return Err("worker process identity mismatch");
+        }
+        self.verify_record(profile, now)
+    }
+
+    fn verify_record(&self, profile: &str, now: i64) -> Check<()> {
         if self.version != 1
             || !slug(&self.job)
             || !slug(&self.attempt)
@@ -264,9 +392,6 @@ impl Record {
             || !hex_digest(&self.bundle_sha256, 64)
         {
             return Err("unsupported launch record");
-        }
-        if &self.process != process {
-            return Err("worker process identity mismatch");
         }
         if profile.trim_end_matches('\n') != PROFILE {
             return Err("required AppArmor profile is not enforced");
@@ -347,17 +472,13 @@ impl Record {
         Ok(())
     }
 
-    fn verify_auth(&self, home: &Path) -> Check<()> {
+    fn verify_auth(&self, home: &Path, admission: bool) -> Check<()> {
         let err = "reserved account credential binding mismatch";
         let auth = home.join("auth.json");
         if self.auth_file.path != auth {
             return Err(err);
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-            .open(&auth)
-            .map_err(|_| err)?;
+        let file = open_control(&auth).map_err(|_| err)?;
         let before = file.metadata().map_err(|_| err)?;
         if !before.is_file()
             || !(1..=MAX_AUTH_BYTES).contains(&before.len())
@@ -365,6 +486,16 @@ impl Record {
             || (before.dev(), before.ino()) != (self.auth_file.device, self.auth_file.inode)
         {
             return Err(err);
+        }
+
+        if admission
+            && (before.uid() != self.stage_uid
+                || !home.parent().is_some_and(protected_directory)
+                || !immutable(&file))
+        {
+            return Err(
+                "reserved account credential and profile path require supervisor protection",
+            );
         }
 
         // Match the supervisor's signed digest against the opened file.
@@ -388,11 +519,17 @@ impl Record {
         Ok(())
     }
 
-    fn verify_inputs(&self, scripts: &Path, home: &Path, daemon: &Path) -> Check<()> {
+    fn verify_inputs(
+        &self,
+        scripts: &Path,
+        home: &Path,
+        daemon: &Path,
+        admission: bool,
+    ) -> Check<()> {
         if self.codex_home.path != home
             || !self.codex_home.matches(home)
             || !home
-                .metadata()
+                .symlink_metadata()
                 .is_ok_and(|m| m.is_dir() && m.mode() & 0o077 == 0)
             || !home
                 .join(".session-managed.json")
@@ -403,7 +540,7 @@ impl Record {
         {
             return Err("reserved profile mismatch");
         }
-        self.verify_auth(home)?;
+        self.verify_auth(home, admission)?;
         let selector = scripts.join("spawn-worker.sh");
         let adapter = scripts.join("spawn-codex.sh");
         if self.selector.path != selector
@@ -440,28 +577,30 @@ impl Record {
             return Err("unprivileged replay worker required");
         }
         let current = Process::current()?;
-        let ancestors = ancestor_chain(current.pid)?;
-        self.verify_hook_process(&current, &ancestors, &profile, chrono::Utc::now().timestamp())
+        self.verify_hook_process(&current, &profile, chrono::Utc::now().timestamp(), |pid| {
+            fs::read_to_string(format!("/proc/{pid}/stat"))
+        })
     }
 
-    /// `ancestors` is `(pid, start_ticks)` for each ancestor of `current`.
     fn verify_hook_process(
         &self,
         current: &Process,
-        ancestors: &[(u32, u64)],
         profile: &str,
         now: i64,
+        read_stat: impl Fn(u32) -> std::io::Result<String>,
     ) -> Check<()> {
         let bound = &self.process;
         let same_kernel = current.boot_id == bound.boot_id
             && current.pid_namespace == bound.pid_namespace
             && current.mount_namespace == bound.mount_namespace
             && current.net_namespace == bound.net_namespace;
-        if !same_kernel || !ancestors.contains(&(bound.pid, bound.start_ticks)) {
+        if current.pid == bound.pid
+            || !same_kernel
+            || !has_worker_ancestor(current.pid, bound, read_stat)?
+        {
             return Err("worker process identity mismatch");
         }
-        // Reuse the shared record/profile/time checks against the bound identity.
-        self.verify_process(&self.process.clone(), profile, now)
+        self.verify_record(profile, now)
     }
 
     fn verify_bound(
@@ -469,10 +608,14 @@ impl Record {
         cwd: &Path,
         scripts: &Path,
         env: impl Fn(&str) -> Option<OsString>,
+        admission: bool,
     ) -> Check<()> {
         let home = self.selected_home(cwd, &env)?;
+        if admission {
+            verify_exec_environment(&env)?;
+        }
         self.verify_clone(cwd, &env)?;
-        self.verify_inputs(scripts, &home, Path::new("/proc/self/exe"))?;
+        self.verify_inputs(scripts, &home, Path::new("/proc/self/exe"), admission)?;
         if ![&self.daemon.path, &self.selector.path, &self.adapter.path]
             .into_iter()
             .all(|p| protected_file(p))
@@ -482,42 +625,90 @@ impl Record {
         self.verify_time(chrono::Utc::now().timestamp())
     }
 
-    /// Profile control files (`hooks.json`, `config.toml`,
-    /// `loom-codex-hooks.json`) must be root-owned, non-writable by group or
-    /// other, regular files with `FS_IMMUTABLE_FL` set, so the unprivileged
-    /// stage process cannot modify, unlink or rename over them in its writable
-    /// `CODEX_HOME` directory.
-    fn verify_controls(&self) -> Check<()> {
+    /// Pin the clone's project-layer boundary. The root-owned .git directory
+    /// and its HEAD marker remain in place while Git updates other metadata.
+    /// The empty immutable .codex prevents a project source from appearing.
+    fn verify_project_controls(&self) -> Check<()> {
+        let err =
+            "replay clone requires a protected Git root and an empty immutable .codex directory";
+        if !protected_file(&self.git_dir.path.join("HEAD")) {
+            return Err(err);
+        }
+        let dot = self.workspace.path.join(".codex");
+        let dir = open_control(&dot).map_err(|_| err)?;
+        if !dir.metadata().is_ok_and(|m| m.is_dir() && m.uid() == 0)
+            || !immutable(&dir)
+            || !dot
+                .read_dir()
+                .is_ok_and(|mut entries| entries.next().is_none())
+        {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn scripts(&self) -> Check<&Path> {
+        self.adapter.path.parent().ok_or("missing packaged adapter")
+    }
+
+    fn verify_replay_controls(&self, scripts: &Path) -> Check<()> {
+        verify_guard_bundle(scripts)?;
+        self.verify_project_controls()?;
         verify_protected_controls(&self.codex_home.path)
     }
 }
 
+/// Verify the paths from which the adapter and replay bridge load code.
+fn verify_guard_bundle(scripts: &Path) -> Check<()> {
+    use crate::tokens_pool::private_workspace::bundle::sealed_assets;
+    let err = "replay hooks require a protected runtime bundle";
+    let bundle = scripts.parent().ok_or(err)?;
+    if !sealed_assets()
+        .chain([
+            "scripts/lib/locate-daemon-bin.sh",
+            "scripts/lib/repo-root.sh",
+            "roles/builder.json",
+            "roles/judge.json",
+        ])
+        .all(|name| protected_file(&bundle.join(name)))
+        || !protected_directory(&scripts.join("lib"))
+        || !protected_directory(&bundle.join("hooks"))
+    {
+        return Err(err);
+    }
+    // The protected directories keep optional helpers' absence stable.
+    for name in [
+        "scripts/lib/expand-role-prompt.sh",
+        "scripts/lib/sandbox-wrap.sh",
+        "scripts/lib/script-helper.sh",
+        "hooks/roll-pause.sh",
+    ] {
+        let path = bundle.join(name);
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) if protected_file(&path) => {}
+            _ => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 /// Every control file in `codex_home` is a root-owned, non-writable regular
-/// file with `FS_IMMUTABLE_FL` set. `codex_home` itself stays stage-owned for
-/// `auth.json` and Codex's session state; `FS_IMMUTABLE_FL` prevents even the
-/// directory's owner from modifying, unlinking or renaming over the file.
+/// file with `FS_IMMUTABLE_FL` set. The stage can write session state in
+/// `codex_home`, but cannot modify, unlink or rename over these controls.
 pub(crate) fn verify_protected_controls(codex_home: &Path) -> Check<()> {
     use crate::tokens_pool::private_workspace::bundle::PROFILE_CONTROLS;
     for name in PROFILE_CONTROLS {
         let path = codex_home.join(name);
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-            .open(&path)
-            .map_err(|_| "profile control file is missing or unreadable")?;
+        let file =
+            open_control(&path).map_err(|_| "profile control file is missing or unreadable")?;
         let meta = file
             .metadata()
             .map_err(|_| "profile control file is unreadable")?;
         if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
             return Err("profile control file must be root-owned and read-only");
         }
-        let mut flags: libc::c_long = 0;
-        let rc = unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) };
-        if rc != 0 {
-            return Err("profile control file immutability cannot be verified");
-        }
-        const FS_IMMUTABLE_FL: libc::c_long = 0x0000_0010;
-        if flags & FS_IMMUTABLE_FL == 0 {
+        if !immutable(&file) {
             return Err("profile control file is not immutable");
         }
     }
@@ -527,25 +718,52 @@ pub(crate) fn verify_protected_controls(codex_home: &Path) -> Check<()> {
 /// Authenticate the signed replay launch record on descriptor 3 and prove its
 /// kernel, process, workspace, forge, account and immutable profile-control
 /// bindings for `codex-hooks verify --allow-sealed`.
-pub(crate) fn verify_for_hooks(codex_home: &Path, launch_dir: &Path) -> Check<()> {
+pub(crate) fn verify_for_hooks(codex_home: &Path, launch_dir: &Path) -> Check<String> {
+    let record = launch_record()?;
+    record.verify_hook_kernel()?;
+    if launch_dir != record.workspace.path
+        || std::env::current_dir().ok().as_deref() != Some(launch_dir)
+        || codex_home != record.codex_home.path
+    {
+        return Err("replay hook workspace or reserved profile mismatch");
+    }
+    check_git_env(launch_dir, std::env::vars_os())?;
+    let scripts = record.scripts()?;
+    record.verify_bound(launch_dir, scripts, |key| std::env::var_os(key), true)?;
+    record.verify_replay_controls(scripts)?;
+    record.verify_time(chrono::Utc::now().timestamp())?;
+    let bridge = scripts
+        .parent()
+        .ok_or("missing packaged bridge")?
+        .join("hooks/guard-codex-bridge.sh");
+    hook_command(&bridge, launch_dir, &record.daemon.path)
+}
+
+fn hook_command(bridge: &Path, workspace: &Path, daemon: &Path) -> Check<String> {
+    fn quote(path: &Path) -> Check<String> {
+        let text = path
+            .to_str()
+            .filter(|s| !s.chars().any(char::is_control))
+            .ok_or("unsupported replay hook path")?;
+        Ok(crate::shell_quote::shell_quote(text))
+    }
+
+    Ok(format!(
+        "exec /usr/bin/env -u BASH_ENV -u ENV -u CDPATH LOOM_DAEMON_SELF_BIN={} /bin/bash {} --project-root {} --loom-hook-version 1 --replay-protected",
+        quote(daemon)?,
+        quote(bridge)?,
+        quote(workspace)?
+    ))
+}
+
+fn launch_record() -> Check<Record> {
+    // Reopening descriptor 3 starts at offset zero with a CLOEXEC handle.
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
         .open("/proc/self/fd/3")
         .map_err(|_| "missing launch record")?;
-    let record = authenticate(file, &issuer()?)?;
-    record.verify_hook_kernel()?;
-    let home = record.selected_home(launch_dir, |key| std::env::var_os(key))?;
-    if home != codex_home && codex_home.canonicalize().ok().as_deref() != Some(home.as_path()) {
-        return Err("reserved profile mismatch");
-    }
-    if record.codex_home.path != home {
-        return Err("reserved profile mismatch");
-    }
-    record.verify_clone(launch_dir, |key| std::env::var_os(key))?;
-    record.verify_auth(&home)?;
-    record.verify_controls()?;
-    record.verify_time(chrono::Utc::now().timestamp())
+    authenticate(file, &issuer()?)
 }
 
 // The obligations the signed record binds for one launch, for the admission
@@ -564,6 +782,10 @@ pub(super) struct Launch {
 impl Launch {
     pub(super) fn account(&self) -> &str {
         &self.record.account
+    }
+
+    pub(super) fn workspace(&self) -> &Path {
+        &self.record.workspace.path
     }
 
     /// Whether this proof may satisfy a requirement of `role` on `runtime`.
@@ -595,12 +817,22 @@ impl Launch {
     }
 
     /// Re-verify every binding against the process about to be exec'd.
-    pub(super) fn hold(&self, command: &Command) -> Check<()> {
+    pub(super) fn hold(&self, command: &mut Command) -> Check<()> {
+        self.record.verify_kernel()?;
+        pin_git_env(command, self.workspace())?;
+        command
+            .env("LOOM_WORKSPACE", self.workspace())
+            .env("LOOM_DAEMON_SELF_BIN", &self.record.daemon.path)
+            .envs(crate::tokens_pool::private_workspace::bundle::POLICY);
         let cwd = std::env::current_dir().map_err(|_| "workspace unavailable")?;
         let cwd = command.get_current_dir().unwrap_or(&cwd);
-        self.record.verify_kernel()?;
-        self.record
-            .verify_bound(cwd, &self.scripts, |key| super::super::child_env(command, key))?;
+        self.record.verify_bound(
+            cwd,
+            &self.scripts,
+            |key| super::super::child_env(command, key),
+            true,
+        )?;
+        self.record.verify_replay_controls(&self.scripts)?;
         // No alias, wrapper or rewritten argument may stand in for the
         // packaged adapter the record and the bundle identity named.
         if Path::new(command.get_program()) != self.record.adapter.path {
@@ -616,22 +848,18 @@ impl Launch {
     }
 }
 
-pub(super) fn launch(args: &WorkerArgs) -> Check<Launch> {
-    // Reopening the fixed descriptor starts at offset zero and takes an owned
-    // CLOEXEC handle. O_NONBLOCK avoids waiting on a substituted FIFO.
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open("/proc/self/fd/3")
-        .map_err(|_| "missing launch record")?;
-    let record = authenticate(file, &issuer()?)?;
+pub(super) fn launch(args: &WorkerArgs, admission: bool) -> Check<Launch> {
+    let record = launch_record()?;
     let scripts = args
         .scripts_dir
         .as_deref()
         .ok_or("missing packaged selector")?;
     let cwd = std::env::current_dir().map_err(|_| "workspace unavailable")?;
     record.verify_kernel()?;
-    record.verify_bound(&cwd, scripts, |key| std::env::var_os(key))?;
+    record.verify_bound(&cwd, scripts, |key| std::env::var_os(key), admission)?;
+    if admission {
+        record.verify_replay_controls(scripts)?;
+    }
     Ok(Launch {
         record,
         scripts: scripts.to_path_buf(),
@@ -640,7 +868,7 @@ pub(super) fn launch(args: &WorkerArgs) -> Check<Launch> {
 }
 
 pub(super) fn check(args: &WorkerArgs) -> Check<()> {
-    launch(args).map(|_| ())
+    launch(args, false).map(|_| ())
 }
 
 #[cfg(test)]

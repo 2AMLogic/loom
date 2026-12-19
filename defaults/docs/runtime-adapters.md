@@ -1344,8 +1344,8 @@ The 2am replay supervisor can submit a signed per-job launch record through
 the standard worker selector for qualification (`LOOM_2AM_REPLAY=qualify-v1`,
 which always exits 78 before Codex) or admitted replay launch
 (`LOOM_2AM_REPLAY=admit-v1`, which satisfies Builder's `worktreeIsolation`
-requirement for the verified clone and enables sealed hook verification on
-immutable profile controls). The [replay launch contract](guardrail-parity-codex.md#2am-replay-launch-qualification-and-admission)
+requirement for the verified clone and requires a protected profile, account,
+and sealed managed hook before either role invokes Codex). The [replay launch contract](guardrail-parity-codex.md#2am-replay-launch-qualification-and-admission)
 defines the issuer, descriptor format, worker bindings and hook verification.
 
 Standalone periodic roles support per-role bindings:

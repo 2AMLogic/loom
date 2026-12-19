@@ -1047,7 +1047,9 @@ _codex_read_catalog() {
     fi
     return 0
 }
-if [[ -n "$EFFECTIVE_MODEL" && -z "${LOOM_CODEX_NO_EXEC:-}" \
+# The supervisor pins replay's model. Every invocation of the replay CLI
+# must follow the mandatory hook check below, including authentication probes.
+if [[ "${LOOM_2AM_REPLAY:-}" != "admit-v1" && -n "$EFFECTIVE_MODEL" && -z "${LOOM_CODEX_NO_EXEC:-}" \
       && "${LOOM_CODEX_AUTH_MODE_CHECK:-1}" != "0" ]] \
     && command -v "${_codex_bin[0]}" >/dev/null 2>&1; then
     _auth_mode_bounded_run_lib="${_SCRIPT_DIR}/lib/bounded-run.sh"
@@ -1153,7 +1155,27 @@ _hook_status="unknown"
 _hook_reason=""
 _hook_trust_bypass="never"
 
-if [[ -n "${LOOM_PRIVATE_LEASE_FD:-}" && "$CODEX_SESSION_EXEC" == "true" ]]; then
+if [[ "${LOOM_2AM_REPLAY:-}" == "admit-v1" ]]; then
+    if [[ "$CODEX_SESSION_EXEC" == "true" || -z "${CODEX_HOME:-}" || -z "${LOOM_DAEMON_SELF_BIN:-}" ]]; then
+        log_error "Replay requires its reserved host profile and packaged verifier."
+        exit 78
+    fi
+    # Replay's seal is mandatory even when the profile has recorded trust.
+    # Use the daemon pinned by the selector rather than a checkout helper.
+    _hook_verify_out="$("$LOOM_DAEMON_SELF_BIN" codex-hooks verify \
+        --codex-home "$CODEX_HOME" --runtime-codex-home "$CODEX_HOME" \
+        --allow-sealed --cwd "$PWD" --json -- ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"} 2>/dev/null)" || {
+        _hook_reason="$(jq -r '.reason // empty' <<< "$_hook_verify_out" 2>/dev/null)" || _hook_reason=""
+        log_error "Replay hook verification failed${_hook_reason:+: $_hook_reason}."
+        exit 78
+    }
+    if ! jq -e '.ready == true and .bypassHookTrust == true' <<< "$_hook_verify_out" >/dev/null 2>&1; then
+        log_error "Replay requires a sealed managed hook verdict."
+        exit 78
+    fi
+    _hook_status="ready"; _hook_trust_bypass="sealed"
+    _hook_reason="replay boundary and protected managed hook verified"
+elif [[ -n "${LOOM_PRIVATE_LEASE_FD:-}" && "$CODEX_SESSION_EXEC" == "true" ]]; then
     # Private-clone session (issue #8787). The managed hook this launch runs
     # under is NOT the one this check would look at: it is registered in the
     # account profile for `/workspace/repo`, naming the image-owned bridge at
@@ -1199,18 +1221,12 @@ else
     # with, so name where THIS launch runs, never the derived default (#9390).
     _hook_runtime_home="/home/loom/.codex-profile"
     [[ "$CODEX_SESSION_EXEC" == "true" ]] || _hook_runtime_home="$(cd -P -- "$CODEX_HOME" 2>/dev/null && pwd -P)" || _hook_runtime_home="$CODEX_HOME"
-    # Sealed registration (#10102): asked for only once posture proved a
-    # hardened host-mode container (so verify can check the container's own
-    # copies), or under an explicitly opted-in 2am replay admission boundary
-    # (`LOOM_2AM_REPLAY=admit-v1`, where verify authenticates fd 3 and checks
-    # immutable profile controls), and only with jq to read back whether the
-    # waiver is required.
+    # The Docker seal (#10102) needs hardened host-mode posture so verify
+    # can check the container's copies, and jq to read the waiver verdict.
     _hook_seal=()
     if command -v jq >/dev/null 2>&1; then
         if [[ "$CODEX_SESSION_EXEC" == "true" && "${_posture_mode:-}" == "mode=host" ]]; then
             _hook_seal=(--allow-sealed --cwd "$PWD" --container "$CODEX_SESSION_CONTAINER" --docker "$_posture_docker" -- ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"})
-        elif [[ "$CODEX_SESSION_EXEC" != "true" && "${LOOM_2AM_REPLAY:-}" == "admit-v1" ]]; then
-            _hook_seal=(--allow-sealed --cwd "$PWD" -- ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"})
         fi
     fi
     _hook_verify() { bash "$_hook_provisioner" verify --codex-home "$CODEX_HOME" --workspace "$WORKSPACE" --runtime-codex-home "$_hook_runtime_home" --json "$@" 2>/dev/null; }

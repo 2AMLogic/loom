@@ -171,7 +171,7 @@ fn signed_packaged_job_matches_this_process_clone_and_reserved_profile() {
             .selected_home(&stage.clone, |k| stage.env(k))
             .unwrap();
         record
-            .verify_inputs(&stage.scripts, &home, Path::new("/proc/self/exe"))
+            .verify_inputs(&stage.scripts, &home, Path::new("/proc/self/exe"), false)
             .unwrap();
     }
 }
@@ -285,20 +285,22 @@ fn refuse_wrong_job_or_seat_and_replaced_launch_inputs() {
     fs::write(&auth, AUTH_BYTES).unwrap();
     fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(record
-        .verify_inputs(&stage.scripts, &stage.home, daemon)
+        .verify_inputs(&stage.scripts, &stage.home, daemon, false)
         .is_err());
     fs::rename(original, auth).unwrap();
     assert!(record
-        .verify_inputs(&stage.scripts, &stage.clone, daemon)
+        .verify_inputs(&stage.scripts, &stage.clone, daemon, false)
         .is_err());
     let alias = stage.clone.join("scripts");
     symlink(&stage.scripts, &alias).unwrap();
-    assert!(record.verify_inputs(&alias, &stage.home, daemon).is_err());
+    assert!(record
+        .verify_inputs(&alias, &stage.home, daemon, false)
+        .is_err());
     let adapter = stage.scripts.join("spawn-codex.sh");
     fs::rename(&adapter, adapter.with_extension("old")).unwrap();
     fs::write(&adapter, "replacement").unwrap();
     assert!(record
-        .verify_inputs(&stage.scripts, &stage.home, daemon)
+        .verify_inputs(&stage.scripts, &stage.home, daemon, false)
         .is_err());
 }
 
@@ -315,7 +317,7 @@ fn refuse_credential_rewritten_in_place_after_issuance() {
         (before.dev(), before.ino(), before.mode(), before.len())
     );
     assert_eq!(
-        record.verify_inputs(&stage.scripts, &stage.home, Path::new("/proc/self/exe")),
+        record.verify_inputs(&stage.scripts, &stage.home, Path::new("/proc/self/exe"), false),
         Err("reserved account credential binding mismatch")
     );
 }
@@ -484,49 +486,142 @@ fn protected_controls_refuse_missing_or_unprivileged_control_files() {
 }
 
 #[test]
-fn hook_verifier_binds_to_an_ancestor_worker_not_to_itself() {
+fn admission_requires_lifetime_protection_for_the_matching_credential() {
+    let stage = Stage::new();
+    let mut record = stage.authenticate();
+    record.stage_uid = stage.home.join("auth.json").metadata().unwrap().uid();
+    assert_eq!(record.verify_auth(&stage.home, false), Ok(()));
+    assert_eq!(
+        record.verify_auth(&stage.home, true),
+        Err("reserved account credential and profile path require supervisor protection")
+    );
+}
+
+#[test]
+fn ambient_git_rewrite_cannot_reach_the_replay_worker() {
+    let stage = Stage::new();
+    let expected = "http://127.0.0.1:3123/fixture/replay.git\n";
+    let mut command = Command::new("/usr/bin/git");
+    command
+        .env_clear()
+        .env("GIT_DIR", stage.home.join(".git"))
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "url.http://elsewhere.invalid/.insteadOf")
+        .env("GIT_CONFIG_VALUE_0", "http://127.0.0.1:3123/")
+        .env("GIT_CONFIG_GLOBAL", stage.home.join("gitconfig"))
+        .current_dir(&stage.clone)
+        .args(["remote", "get-url", "origin"]);
+    pin_git_env(&mut command, &stage.clone).unwrap();
+    let env = || {
+        command
+            .get_envs()
+            .filter_map(|(key, value)| Some((key.to_owned(), value?.to_owned())))
+    };
+    assert_eq!(check_git_env(&stage.clone, env()), Ok(()));
+    assert!(check_git_env(
+        &stage.clone,
+        env().chain([("GIT_CONFIG_GLOBAL".into(), "/fixture/ambient-gitconfig".into())])
+    )
+    .is_err());
+    let out = command.output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+}
+
+#[test]
+fn replay_hook_command_pins_bundle_paths_and_quotes_workspace_as_data() {
+    let command = hook_command(
+        Path::new("/bundle/hooks/guard-codex-bridge.sh"),
+        Path::new("/replay/job's clone"),
+        Path::new("/bundle/bin/loom-daemon"),
+    )
+    .unwrap();
+    assert!(command.contains("LOOM_DAEMON_SELF_BIN='/bundle/bin/loom-daemon'"));
+    assert!(command.contains("/bin/bash '/bundle/hooks/guard-codex-bridge.sh'"));
+    let workspace = crate::shell_quote::shell_quote("/replay/job's clone");
+    assert!(command.contains(&format!("--project-root {workspace}")));
+    assert!(command.ends_with("--loom-hook-version 1 --replay-protected"));
+}
+
+fn proc_stat(parent: u32, ticks: u64) -> String {
+    format!("17 (test process with ) character) S {parent} {} {ticks}", ["0"; 17].join(" "))
+}
+
+#[test]
+fn hook_verifier_stops_at_the_signed_worker_and_refuses_bad_ancestry() {
     let stage = Stage::new();
     let record = stage.authenticate();
-    let worker = record.process.clone();
-    // The hooks verifier is a descendant: a different pid and start time.
+    let worker = &record.process;
     let child = Process {
-        pid: worker.pid + 1,
+        pid: worker.pid + 2,
         start_ticks: worker.start_ticks + 5,
         ..worker.clone()
     };
-    let chain = [(worker.pid + 7, 1), (worker.pid, worker.start_ticks)];
+    let intermediate = worker.pid + 1;
+    let read = |pid| {
+        if pid == child.pid {
+            Ok(proc_stat(intermediate, child.start_ticks))
+        } else if pid == intermediate {
+            Ok(proc_stat(worker.pid, worker.start_ticks + 1))
+        } else if pid == worker.pid {
+            Ok(proc_stat(1, worker.start_ticks))
+        } else {
+            panic!("must not read the supervisor after matching the signed worker")
+        }
+    };
     assert!(record.verify_process(&child, PROFILE, NOW).is_err());
     record
-        .verify_hook_process(&child, &chain, PROFILE, NOW)
+        .verify_hook_process(&child, PROFILE, NOW, read)
         .unwrap();
-    // Not under the worker, a recycled worker pid, another namespace/boot,
-    // or an unenforced profile all refuse.
     assert!(record
-        .verify_hook_process(&child, &[], PROFILE, NOW)
+        .verify_hook_process(worker, PROFILE, NOW, read)
         .is_err());
-    let recycled = [(worker.pid, worker.start_ticks + 1)];
     assert!(record
-        .verify_hook_process(&child, &recycled, PROFILE, NOW)
+        .verify_hook_process(&child, "unconfined", NOW, read)
         .is_err());
-    let other_ns = Process {
+    assert!(record
+        .verify_hook_process(&child, PROFILE, NOW + 10_000, read)
+        .is_err());
+    let outside_namespace = Process {
         mount_namespace: worker.mount_namespace + 1,
         ..child.clone()
     };
     assert!(record
-        .verify_hook_process(&other_ns, &chain, PROFILE, NOW)
+        .verify_hook_process(&outside_namespace, PROFILE, NOW, read)
         .is_err());
+    for refused in [
+        Ok(proc_stat(0, child.start_ticks)),
+        Err(std::io::ErrorKind::PermissionDenied.into()),
+    ] {
+        let read = |_| {
+            refused
+                .as_ref()
+                .cloned()
+                .map_err(|e: &std::io::Error| e.kind().into())
+        };
+        assert!(record
+            .verify_hook_process(&child, PROFILE, NOW, read)
+            .is_err());
+    }
+    let recycled_worker = |pid| {
+        if pid == worker.pid {
+            Ok(proc_stat(1, worker.start_ticks + 42))
+        } else {
+            read(pid)
+        }
+    };
     assert!(record
-        .verify_hook_process(&child, &chain, "unconfined", NOW)
-        .is_err());
-    assert!(record
-        .verify_hook_process(&child, &chain, PROFILE, NOW + 10_000)
+        .verify_hook_process(&child, PROFILE, NOW, recycled_worker)
         .is_err());
 }
 
 #[test]
-fn ancestor_chain_includes_the_parent_with_its_start_time() {
-    let chain = ancestor_chain(std::process::id()).unwrap();
-    let ppid = std::os::unix::process::parent_id();
-    let ticks = crate::allocator::procfs::start_time_ticks(ppid).unwrap();
-    assert_eq!(chain.first(), Some(&(ppid, ticks)));
+fn ancestor_walk_reads_the_real_parent_and_its_start_time() {
+    let mut parent = Process::current().unwrap();
+    parent.pid = std::os::unix::process::parent_id();
+    parent.start_ticks = crate::allocator::procfs::start_time_ticks(parent.pid).unwrap();
+    assert!(has_worker_ancestor(std::process::id(), &parent, |pid| {
+        fs::read_to_string(format!("/proc/{pid}/stat"))
+    })
+    .unwrap());
 }

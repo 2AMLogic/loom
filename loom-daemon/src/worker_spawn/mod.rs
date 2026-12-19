@@ -878,7 +878,10 @@ pub fn run(args: WorkerArgs) -> Result<(), LaunchError> {
         Some(mode) => Some(replay::enter(&mode, &args)?),
         None => None,
     };
-    let root = workspace(args.scripts_dir.as_deref())?;
+    let root = match &replay_proof {
+        Some(proof) => proof.workspace().to_path_buf(),
+        None => workspace(args.scripts_dir.as_deref())?,
+    };
     let role = nonempty_env("LOOM_ROLE").or_else(|| {
         Options::parse(&args.args).ok().and_then(|o| {
             o.prompt
@@ -2036,7 +2039,7 @@ fn run_preflight(
         .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))?;
     rejection::Reporter::scrub(&mut command);
     if let Some(proof) = replay_proof {
-        proof.hold(&command)?;
+        proof.hold(&mut command)?;
     }
     let result = if let Some(prepared) = native_prepared {
         // #11300 slice 3, item 5: this launcher stays alive as the harness's

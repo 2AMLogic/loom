@@ -119,13 +119,29 @@ pub fn vet(codex_home: &Path, runtime_home: &Path, request: &Request) -> Result<
         .launch_dir
         .as_deref()
         .ok_or("no launch directory was named, so project-layer hook sources cannot be vetted")?;
-    if request.replay_boundary {
-        crate::worker_spawn::replay::verify_for_hooks(codex_home, launch)
-            .map_err(|reason| format!("replay boundary hook seal refused: {reason}"))?;
+    let replay_command = if request.replay_boundary {
+        if runtime_home != codex_home || request.container.is_some() || request.command.is_some() {
+            return Err("replay hooks require the bound host profile and packaged command".into());
+        }
+        Some(
+            crate::worker_spawn::replay::verify_for_hooks(codex_home, launch)
+                .map_err(|reason| format!("replay boundary hook seal refused: {reason}"))?,
+        )
     } else {
         require_session_home(runtime_home)?;
-    }
-    let seal = vet_registration(codex_home, runtime_home, request)?;
+        None
+    };
+    let command = replay_command
+        .as_deref()
+        .or(request.command.as_deref())
+        .unwrap_or(SHARED_COMMAND);
+    let seal = vet_registration(
+        codex_home,
+        runtime_home,
+        command,
+        &request.codex_args,
+        request.replay_boundary,
+    )?;
     vet_project_layers(launch)?;
     Ok(seal)
 }
@@ -145,7 +161,13 @@ pub fn vet_profile(
     request: &Request,
 ) -> Result<Seal, String> {
     require_session_home(runtime_home)?;
-    vet_registration(codex_home, runtime_home, request)
+    vet_registration(
+        codex_home,
+        runtime_home,
+        request.command.as_deref().unwrap_or(SHARED_COMMAND),
+        &request.codex_args,
+        false,
+    )
 }
 
 fn require_session_home(runtime_home: &Path) -> Result<(), String> {
@@ -160,9 +182,10 @@ fn require_session_home(runtime_home: &Path) -> Result<(), String> {
 fn vet_registration(
     codex_home: &Path,
     runtime_home: &Path,
-    request: &Request,
+    command: &str,
+    codex_args: &[String],
+    replay: bool,
 ) -> Result<Seal, String> {
-    let command = request.command.as_deref().unwrap_or(SHARED_COMMAND);
     let mut bytes = BTreeMap::new();
     for name in PROFILE_CONTROLS {
         let read = std::fs::read(codex_home.join(name))
@@ -172,7 +195,24 @@ fn vet_registration(
     let hooks = vet_hooks_json_for(&bytes["hooks.json"], command)?;
     vet_receipt(&bytes[RECEIPT], command)?;
     vet_user_config(&bytes["config.toml"], &hooks, runtime_home)?;
-    vet_session_flags(&request.codex_args)?;
+    if replay {
+        let config: toml::Table = std::str::from_utf8(&bytes["config.toml"])
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .ok_or("config.toml does not parse")?;
+        if config
+            .get("cli_auth_credentials_store")
+            .and_then(toml::Value::as_str)
+            != Some("file")
+            || config.contains_key("model_providers")
+            || config
+                .get("model_provider")
+                .is_some_and(|v| v.as_str() != Some("openai"))
+        {
+            return Err("replay config must use the reserved OpenAI profile's auth.json".into());
+        }
+    }
+    vet_session_flags(codex_args)?;
     Ok(Seal {
         controls: bytes
             .into_iter()

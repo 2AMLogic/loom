@@ -20,6 +20,8 @@ use super::{LaunchError, LaunchStage, WorkerArgs};
 pub struct ReplayProof {
     #[cfg(target_os = "linux")]
     inner: linux::Launch,
+    #[cfg(not(target_os = "linux"))]
+    _private: (),
 }
 
 impl std::fmt::Debug for ReplayProof {
@@ -36,6 +38,16 @@ impl ReplayProof {
 
     #[cfg(not(target_os = "linux"))]
     pub(crate) fn account(&self) -> &str {
+        unreachable!("ReplayProof cannot be constructed outside Linux")
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn workspace(&self) -> &Path {
+        self.inner.workspace()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn workspace(&self) -> &Path {
         unreachable!("ReplayProof cannot be constructed outside Linux")
     }
 
@@ -69,7 +81,7 @@ impl ReplayProof {
 
     /// Re-verify every bound input against the `Command` about to be exec'd.
     #[cfg(target_os = "linux")]
-    pub(super) fn hold(&self, command: &Command) -> Result<(), LaunchError> {
+    pub(super) fn hold(&self, command: &mut Command) -> Result<(), LaunchError> {
         self.inner.hold(command).map_err(|reason| {
             LaunchError::config(format!("replay admission: {reason}"))
                 .with_stage(LaunchStage::Containment)
@@ -77,7 +89,7 @@ impl ReplayProof {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(super) fn hold(&self, _command: &Command) -> Result<(), LaunchError> {
+    pub(super) fn hold(&self, _command: &mut Command) -> Result<(), LaunchError> {
         Err(LaunchError::config("replay admission: Linux confinement required")
             .with_stage(LaunchStage::Containment))
     }
@@ -120,12 +132,18 @@ pub(super) fn enter(mode: &OsStr, args: &WorkerArgs) -> Result<ReplayProof, Laun
 /// Verify the signed replay launch record and immutable profile controls for
 /// `codex-hooks verify --allow-sealed` under `LOOM_2AM_REPLAY=admit-v1`.
 #[cfg(target_os = "linux")]
-pub(crate) fn verify_for_hooks(codex_home: &Path, launch_dir: &Path) -> Result<(), &'static str> {
+pub(crate) fn verify_for_hooks(
+    codex_home: &Path,
+    launch_dir: &Path,
+) -> Result<String, &'static str> {
     linux::verify_for_hooks(codex_home, launch_dir)
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn verify_for_hooks(_codex_home: &Path, _launch_dir: &Path) -> Result<(), &'static str> {
+pub(crate) fn verify_for_hooks(
+    _codex_home: &Path,
+    _launch_dir: &Path,
+) -> Result<String, &'static str> {
     Err("Linux confinement required")
 }
 
@@ -146,7 +164,7 @@ fn check(args: &WorkerArgs) -> Result<(), &'static str> {
 
 #[cfg(target_os = "linux")]
 fn admit(args: &WorkerArgs) -> Result<ReplayProof, &'static str> {
-    linux::launch(args).map(|inner| ReplayProof { inner })
+    linux::launch(args, true).map(|inner| ReplayProof { inner })
 }
 
 #[cfg(target_os = "linux")]

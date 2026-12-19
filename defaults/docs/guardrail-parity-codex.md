@@ -1020,14 +1020,12 @@ the packaged `spawn-worker.sh` in the disposable clone with `-p PROMPT` (or
   mode=replay-boundary ...`, keeps the verified bindings intact through exec,
   and re-verifies the process, workspace, forge, runtime files, adapter path,
   and arguments immediately before `exec`.
-- In `spawn-codex.sh`, `LOOM_2AM_REPLAY=admit-v1` lets `loom-daemon codex-hooks
-  verify --allow-sealed` accept a sealed registration when fd 3 authenticates
-  and all three profile control files (`hooks.json`, `config.toml`,
-  `loom-codex-hooks.json`) are root-owned, non-writable (`mode & 0o022 == 0`),
-  regular files with `FS_IMMUTABLE_FL` set (preventing the stage user from
-  modifying, unlinking, or renaming over them even inside its writable
-  `CODEX_HOME`), in addition to vetting `hooks.json`, `config.toml`, the
-  receipt, CLI flags, and project `.codex/` layers. When sealed, `spawn-codex.sh`
+- For Builder and Judge, `spawn-codex.sh` requires a sealed replay verdict
+  from the packaged `loom-daemon codex-hooks verify --allow-sealed` before
+  invoking Codex. The verifier authenticates fd 3 and walks its process
+  ancestry only as far as the signed worker. Recorded hook trust cannot
+  substitute for the replay seal. The adapter keeps the supervisor's model
+  pin and skips login and model-catalog probes. The session invocation
   passes `--dangerously-bypass-hook-trust -c features.plugins=false`.
 - Refusals identify the failed check without echoing record contents and exit
   78 before Codex. An unset `LOOM_2AM_REPLAY` selects the ordinary worker path.
@@ -1037,7 +1035,9 @@ the packaged `spawn-worker.sh` in the disposable clone with `-p PROMPT` (or
 the pinned supervisor. Its private key stays outside the stage's readable
 paths and inherited descriptors. Loom reads the raw 32-byte public key from
 `/etc/loom/2am-replay/supervisor.pub`. The file and every ancestor must be
-root-owned, free of symlinks and free of group/other write permission.
+root-owned and free of symlinks. The file is non-writable by group or other.
+A writable ancestor must be sticky so the stage cannot replace a
+root-owned name within it.
 
 Before signing, the supervisor checks the planned runtime archive's SHA-256,
 the job's exclusive workspace and account reservation, the loaded confinement
@@ -1064,7 +1064,7 @@ are refused.
 | --- | --- |
 | `version`, `job`, `attempt`, `role` | Integer 1, supervisor job and attempt identifiers, and `builder` or `judge`. Match `LOOM_REPLAY_JOB`, `LOOM_REPLAY_ATTEMPT`, `LOOM_ROLE` and `LOOM_RUNTIME=codex`. Job and attempt use 1–128 ASCII letters, digits, periods, underscores or hyphens, excluding `.` and `..`. |
 | `issued_at`, `expires_at`, `reservation_expires_at` | Unix seconds. The launch interval includes issuance, excludes expiry, spans at most 120 seconds and ends within the seat reservation. |
-| `process`, `stage_uid` | Process object with `boot_id`, `pid`, `start_ticks` (field 22 of proc stat), and inode numbers `pid_namespace`, `mount_namespace`, `net_namespace`. All must match the verifier. Its kernel label must be `eda-replay-model-v1 (enforce)`, with all four UIDs equal to the nonzero stage UID, zero permitted, effective and ambient capabilities, and `NoNewPrivs` set. |
+| `process`, `stage_uid` | Process object with `boot_id`, `pid`, `start_ticks` (field 22 of proc stat), and inode numbers `pid_namespace`, `mount_namespace`, `net_namespace`. The selector must match the record exactly. The hook verifier matches the boot and namespaces and proves descent from the recorded PID and start ticks. Its kernel label must be `eda-replay-model-v1 (enforce)`, with all four UIDs equal to the nonzero stage UID, zero permitted, effective and ambient capabilities, and `NoNewPrivs` set. |
 | `workspace`, `git_dir`, `forge_port`, `repository`, `base` | Locations of the cwd and its own `.git` directory, a nonzero TCP port, `owner/name` and a lowercase 40-hex commit. Check the top level, common directory, HEAD and the sole effective fetch and push origin against `http://127.0.0.1:<port>/<owner>/<name>.git`. The clone must own its object store. V1 allows no object alternates or object directory overrides. The supervisor sets `LOOM_FORGE_TYPE=gitea` and `GITEA_URL=http://127.0.0.1:<port>` with an optional trailing slash. |
 | `account`, `codex_home`, `auth_file`, `auth_sha256` | Reserved account name, process-mode profile directory outside all checkouts, the location of its `auth.json`, and the SHA-256 of the exact credential bytes as 64 lowercase hex digits. Both paths require owner-only permissions. Match `LOOM_ACCOUNT_NAME`, the canonical `CODEX_HOME`, and the opened file's identity and digest. The verifier accepts a file from 1 byte to 1 MiB. Omit alternative profile selectors, private leases and `LOOM_SPAWN_NO_EXPORT`. |
 | `bundle_sha256`, `daemon`, `selector`, `adapter` | Supervisor-verified archive digest (64 lowercase hex digits) and locations of the running daemon, packaged `spawn-worker.sh` and `spawn-codex.sh`. These three files require the same protected ancestry as the public key. |
@@ -1077,8 +1077,42 @@ and the packaged daemon pinned. The scripts-directory argument lets Loom
 compare the selected files, while the supervisor controls what executed
 before Loom started. The downstream profile needs read access to the public
 key, sealed descriptor, its own kernel identity and protected bundle.
-Clone checks use system Git with global and system config disabled. A future
-admitted launch must retain the verified Git transport and account bindings.
+The verifier and the exec'd adapter use system Git with global and system
+config disabled and `safe.directory` scoped to the signed clone. The adapter
+receives these settings in place of inherited Git configuration overrides.
+Keep the packaged Codex executable and each directory in the worker's
+`PATH` under supervisor ownership.
+
+**Session inputs for admission.** The supervisor prepares the following
+files and paths before releasing the worker:
+
+- Keep the location of the stage-owned, owner-only `CODEX_HOME` stable by
+  placing it directly under a protected root-owned directory. Give the
+  stage-owned `auth.json` owner-only permissions and set `FS_IMMUTABLE_FL`.
+  Provision a credential valid through the reserved session, since the
+  stage cannot replace it during a refresh. Set
+  `cli_auth_credentials_store = "file"` in the protected Codex config and
+  use the OpenAI provider. Only the session state in the profile needs to
+  remain writable.
+- Make `hooks.json`, `config.toml` and `loom-codex-hooks.json` root-owned
+  regular files, non-writable by group or other, with `FS_IMMUTABLE_FL`.
+  Register one `PreToolUse` handler using the protected runtime bundle.
+  With each path single-quoted and any internal quote shell-escaped, the
+  command is:
+
+  ```sh
+  exec /usr/bin/env -u BASH_ENV -u ENV -u CDPATH LOOM_DAEMON_SELF_BIN='<daemon>' /bin/bash '<bundle>/hooks/guard-codex-bridge.sh' --project-root '<clone>' --loom-hook-version 1 --replay-protected
+  ```
+
+  Put the exact command's SHA-256 in the Loom receipt. The bridge loads
+  the packaged generic destructive guard and its packaged dependencies.
+- Keep the clone root, `.git` directory and `.git/HEAD` marker
+  root-owned. A stage-writable directory in this chain must be sticky.
+  Keep `.git/HEAD` read-only to the stage so Codex always finds the same
+  project root. Grant the stage write access to the clone and remaining
+  Git metadata as needed. Supply an empty, root-owned `.codex` directory with
+  `FS_IMMUTABLE_FL` at the clone root so project hook sources cannot appear
+  after verification. The signed clone root is the Codex launch directory.
 
 Process-mode admission still requires downstream packaged-stage evidence
 that the same invocation retains these bindings through exec, protects the
