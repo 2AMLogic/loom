@@ -547,6 +547,49 @@ fn a_refused_splice_leaves_no_written_receipt_behind() {
 }
 
 #[test]
+fn a_splice_must_leave_a_readable_working_plan_region() {
+    let dir = git_worktree();
+    let path = dir.path().join(PLAN_FILE);
+    fs::write(dir.path().join(".gitattributes"), "WORK_PLAN.md -text\n").unwrap();
+    // Both inputs are readable. The replacement must remain readable after
+    // it supplies a final LF and inserts the complete body.
+    for (plan, body) in [
+        (format!("{INLINE_PREAMBLE_PLAN}{BODY_END}\r"), "NEW".to_owned()),
+        (INLINE_PREAMBLE_PLAN.to_owned(), format!("NEW\n{BODY_END}\r\nmore")),
+        (INLINE_PREAMBLE_PLAN.to_owned(), format!("NEW\n{BODY_START}\r")),
+    ] {
+        fs::write(&path, INLINE_PREAMBLE_PLAN).unwrap();
+        splice_file(dir.path(), &stamped_region(STAMP)).unwrap();
+        fs::write(&path, &plan).unwrap();
+        assert_eq!(read_plan_region(dir.path()).unwrap(), "OLD");
+        assert!(splice_file(dir.path(), &body).is_err(), "refused for {plan:?}, {body:?}");
+        assert_eq!(read(dir.path(), PLAN_FILE), plan, "file untouched");
+        assert!(!dir.path().join(RECEIPT_FILE).exists(), "no earlier receipt survives");
+    }
+}
+
+#[test]
+fn a_splice_must_leave_a_readable_staged_plan_region() {
+    let dir = git_worktree();
+    let path = dir.path().join(PLAN_FILE);
+    fs::write(dir.path().join(".gitattributes"), "WORK_PLAN.md text eol=lf\n").unwrap();
+    fs::write(&path, INLINE_PREAMBLE_PLAN).unwrap();
+    splice_file(dir.path(), &stamped_region(STAMP)).unwrap();
+    // Git's clean conversion removes one CR. The extra line then becomes
+    // a duplicate marker to the working-file reader even though Judge's
+    // LF-only hash extraction could still succeed.
+    let plan = format!("{INLINE_PREAMBLE_PLAN}{BODY_END}\r\r\n");
+    fs::write(&path, &plan).unwrap();
+    assert_eq!(read_plan_region(dir.path()).unwrap(), "OLD");
+    let candidate = splice_text(&plan, "NEW").unwrap();
+    assert!(matches!(extract_plan_region(&candidate), PlanRegion::Present(_)));
+    let err = splice_file(dir.path(), "NEW").unwrap_err().to_string();
+    assert!(err.contains("cannot derive"), "{err}");
+    assert_eq!(read(dir.path(), PLAN_FILE), plan, "file untouched after staging failure");
+    assert!(!dir.path().join(RECEIPT_FILE).exists(), "no earlier receipt survives");
+}
+
+#[test]
 fn a_splice_whose_hash_cannot_be_derived_writes_nothing_and_publishes_no_written() {
     let dir = git_worktree();
     fs::write(dir.path().join(PLAN_FILE), MARKED_PLAN).unwrap();

@@ -152,9 +152,9 @@ spliced region's first line is a fixed-shape stamp,
 `plan_stamp_line()` helper below). It is written ONLY by the splice step at the
 bottom of `update_work_plan()`, never emitted by `render_plan_body()`. That
 split is load-bearing: `old_body` is normalized through `strip_plan_stamp()`
-before the `new_body = old_body` comparison, so wall-clock text participates in
-NEITHER side of the equality test and cannot make an unchanged tick look
-changed. Emitting the stamp from `render_plan_body()` instead would put a fresh
+before comparison with the render. Both bodies use LF/CRLF-normalized lines,
+and wall-clock text participates in neither side of the equality test.
+Emitting the stamp from `render_plan_body()` instead would put a fresh
 timestamp into `new_body` on every tick, making that comparison permanently
 false — the #5413 dead-skip failure replayed as one content-free docs PR per
 debounce window (the #5930/#5890 churn class, throttled by the debounce but

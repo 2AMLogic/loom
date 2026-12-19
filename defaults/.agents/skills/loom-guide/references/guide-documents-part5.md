@@ -92,7 +92,7 @@ update_work_plan() {
   # branch was dead code, and every tick unconditionally rewrote the file.
   # Comparing the SAME rendered text on both sides is what makes the skip real;
   # a hash buys nothing here, so compare the strings directly.
-  local new_body old_body stamp written_render_hash
+  local new_body old_body comparison_body stamp written_render_hash
   new_body="$(render_plan_body)"
   # #14204 RECEIPT: fingerprint the rendered body once, up front, so every
   # outcome below that does NOT write — current, debounced,
@@ -127,7 +127,13 @@ update_work_plan() {
     echo "WORK_PLAN.md NOT written: cannot read the plan-body region." >&2
     return 1
   fi
-  if [ "$new_body" = "$old_body" ]; then
+  # Compare the render using the reader's and Step 5's logical lines.
+  # The splice adds a final LF, which may complete a CRLF. Normalize CRLF
+  # and let command substitution trim trailing LFs just as for old_body.
+  # Keep new_body's original bytes for the receipt hash and actual write.
+  comparison_body="$new_body"$'\n'
+  comparison_body="$(printf '%s' "${comparison_body//$'\r\n'/$'\n'}")"
+  if [ "$comparison_body" = "$old_body" ]; then
     record_work_plan_receipt "current"
     echo "WORK_PLAN.md is current (no label changes detected)."
     return 1

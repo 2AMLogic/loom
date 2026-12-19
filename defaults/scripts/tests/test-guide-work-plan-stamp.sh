@@ -12,7 +12,7 @@
 #      by the splice step at the bottom of update_work_plan(), never by
 #      render_plan_body().
 #   2. strip_plan_stamp() conditionally drops that line from old_body (line 1
-#      only, never an unconditional `1d`), so the new_body == old_body
+#      only, never an unconditional `1d`), so the normalized render == old_body
 #      comparison stays purely about label-derived content.
 #   3. The stamp is prepended only after BOTH the no-change skip branch and
 #      the #5890 debounce gate pass, so it never refreshes on an unchanged
@@ -284,7 +284,7 @@ assert_eq "$OUT" "$(printf '%s\n%s' "## Ready" "$STALE_STAMP")" \
 # ---------------------------------------------------------------------------
 work_plan_tick() {
     local rendered="$1" plan_file="$2" last_merged_epoch="$3" now_epoch="$4" debounce_secs="$5" out_file="$6"
-    local new_body old_body stamp DOCS_WT
+    local new_body old_body comparison_body stamp DOCS_WT
     new_body="$rendered"
     if [[ ! -e "$plan_file" ]]; then
         echo "CREATE"
@@ -296,7 +296,9 @@ work_plan_tick() {
         loom-daemon guide work-plan-region --docs-worktree "$DOCS_WT" 2>/dev/null | strip_plan_stamp)"; then
         return 1
     fi
-    if [ "$new_body" = "$old_body" ]; then
+    comparison_body="$new_body"$'\n'
+    comparison_body="$(printf '%s' "${comparison_body//$'\r\n'/$'\n'}")"
+    if [ "$comparison_body" = "$old_body" ]; then
         echo "SKIP-current"
         return 0
     fi
@@ -495,8 +497,8 @@ echo ""
 echo "Test 6: the splice (stamp) step is ordered after the debounce gate"
 
 UWP_BODY="$(awk '/^update_work_plan\(\) \{/{flag=1} flag{print} /^\}/{if(flag){exit}}' "$GUIDE_MD")"
-assert_contains "$UWP_BODY" 'new_body" = "$old_body"' \
-    "update_work_plan() still performs the byte-for-byte equality test (normalized old_body)"
+assert_contains "$UWP_BODY" 'comparison_body" = "$old_body"' \
+    "update_work_plan() still compares the two normalized bodies directly"
 
 DEBOUNCE_POS="$(printf '%s\n' "$UWP_BODY" | grep -boF 'lt "$debounce_secs" ]' | head -1 | cut -d: -f1)"
 STAMP_POS="$(printf '%s\n' "$UWP_BODY" | grep -boF 'plan_stamp_line' | tail -1 | cut -d: -f1)"

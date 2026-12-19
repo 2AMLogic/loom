@@ -117,11 +117,11 @@ else
 fi
 
 # update_work_plan() must call last_work_plan_write_epoch() AFTER the
-# new_body == old_body check (the debounce must never suppress the
+# comparison_body == old_body check (the debounce must never suppress the
 # "nothing changed" fast path, only genuine diffs).
 UWP_BODY="$(awk '/^update_work_plan\(\) \{/{flag=1} flag{print} /^\}/{if(flag){exit}}' "$GUIDE_MD")"
-if [[ "$UWP_BODY" == *'new_body" = "$old_body"'*'last_work_plan_write_epoch'* ]]; then
-    pass "the no-change fast path (new_body == old_body) is checked BEFORE the debounce"
+if [[ "$UWP_BODY" == *'comparison_body" = "$old_body"'*'last_work_plan_write_epoch'* ]]; then
+    pass "the no-change fast path (normalized render == old_body) is checked BEFORE the debounce"
 else
     fail "expected the no-change check to precede the debounce call inside update_work_plan()"
 fi

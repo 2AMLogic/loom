@@ -26,10 +26,10 @@
 //! kept, everything outside untouched). A marker is a line that is exactly
 //! the marker, the same boundary the region is read back with: marker text
 //! quoted inside another line is static content, not a marker (#17505).
-//! Fails non-zero with the file untouched when the standalone marker pair
-//! is missing, duplicated or out of order, or when the spliced plan has no
-//! single, in-order, whole-line marker pair to derive a hash from; leaves
-//! no scratch file behind on success or failure.
+//! Fails non-zero with the file untouched when the original or replacement
+//! plan has a missing, duplicated or out-of-order standalone marker pair,
+//! or when the staged blob cannot provide a valid render hash; leaves no
+//! scratch file behind on success or failure.
 //!
 //! `written` receipt ownership (#17358): the role prompt used to hash the
 //! rendered body in inline shell and hand the result to `record`, which
@@ -87,8 +87,9 @@ pub(crate) enum GuideCommand {
     /// The verb owns the scratch file and the atomic replace; fails
     /// non-zero with the file untouched when the standalone marker pair
     /// (a line that is exactly each marker) is missing, duplicated or out
-    /// of order — marker text quoted inside another line is static content,
-    /// not a marker (#17505). On success it records the `written` receipt
+    /// of order in the original or replacement plan — marker text quoted
+    /// inside another line is static content, not a marker (#17505).
+    /// On success it records the `written` receipt
     /// with a render hash derived from the plan body it wrote — stamp
     /// removed, one trailing newline, as the #15220 gate recomputes it — and
     /// prints that hash; no failure leaves a `written` receipt (#17358).
@@ -312,12 +313,12 @@ fn standalone_marker_line(lines: &[&str], marker: &str) -> Result<usize> {
 }
 
 /// The new plan text with `body` spliced between the markers, or an error
-/// naming the offending marker. Pure: reads nothing, writes nothing.
+/// describing the invalid marker pair. Pure: reads nothing, writes nothing.
 ///
-/// The boundary is the one the region is read back with
-/// ([`extract_plan_region_lines`], and Judge's #15220 gate with it): a
-/// marker is a line that is exactly the marker, and the plan must carry one
-/// such `BODY_START` line followed by one such `BODY_END` line. Marker text
+/// The boundary is the one the working region is read back with
+/// ([`extract_plan_region`]): a marker is a line that is exactly the marker,
+/// and the plan must carry one such `BODY_START` line followed by one such
+/// `BODY_END` line. Marker text
 /// quoted inside another line — a `git log -L` example in the static
 /// preamble (#17505) — is static content like any other: neither a boundary
 /// nor a duplicate, before the region, after it or inside the old body.
@@ -325,8 +326,9 @@ fn standalone_marker_line(lines: &[&str], marker: &str) -> Result<usize> {
 /// On a plan whose only marker text is the standalone pair, the output is
 /// byte-identical to the awk this verb retired (issue #13923): the
 /// start-marker line is kept and the body inserted after it, the old lines
-/// up to the end-marker line are dropped, everything else passes through. Every emitted line is newline-terminated, so a plan missing its
-/// final newline is normalized exactly as the awk's `print` normalized it.
+/// up to the end-marker line are dropped, everything else passes through.
+/// Every emitted line is newline-terminated, so a plan missing its final
+/// newline is normalized exactly as the awk's `print` normalized it.
 /// Everything else is a deliberate divergence from that awk, which matched
 /// the marker mid-line: a second standalone marker meant a corrupt plan the
 /// awk silently emptied (it never re-read the body file after the first
@@ -360,6 +362,12 @@ pub(crate) fn splice_text(plan: &str, body: &str) -> Result<String> {
                 out.push('\n');
             }
         }
+    }
+    // Adding LF to an unterminated line or inserting a CRLF-terminated
+    // marker in the body can create a duplicate marker. Validate the
+    // complete candidate with the same reader used on the next Guide tick.
+    if !matches!(extract_plan_region(&out), PlanRegion::Present(_)) {
+        bail!("replacement {PLAN_FILE} has an invalid standalone marker pair; refusing to write");
     }
     Ok(out)
 }
@@ -468,6 +476,14 @@ fn plan_git(docs_worktree: &Path, setup: impl FnOnce(&mut Command)) -> Result<Ve
 /// Interior blank lines are kept, and the stamp is the only part two
 /// renders of one body differ in, so they hash alike.
 pub(super) fn written_render_hash(plan: &str) -> Result<String> {
+    // Clean filters can change marker boundaries too. The staged blob
+    // must remain readable under the working-file rules used by Step 5
+    // and the next tick, including CRLF lines.
+    if !matches!(extract_plan_region(plan), PlanRegion::Present(_)) {
+        bail!(
+            "cannot derive the {PLAN_FILE} render hash: its staged marker pair is invalid under LF/CRLF line rules"
+        );
+    }
     // Judge's shell extraction splits on LF only and keeps any CR, so do the
     // same: CRLF marker lines are not markers and a CR in a body line is hashed.
     let PlanRegion::Present(lines) = extract_plan_region_lines(plan.split('\n')) else {
