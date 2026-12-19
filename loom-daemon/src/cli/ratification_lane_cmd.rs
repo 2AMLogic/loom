@@ -80,8 +80,8 @@ pub(crate) enum Action {
         #[arg(long, value_name = "NWO")]
         repo: Option<String>,
 
-        /// Workspace root for config, trust and attempts. Defaults to the
-        /// primary checkout of the current Git workspace.
+        /// Workspace for the repository's config, trust and attempts.
+        /// Defaults to its primary checkout or a matching registered workspace.
         #[arg(long, value_name = "PATH")]
         root: Option<PathBuf>,
     },
@@ -127,10 +127,8 @@ pub(crate) enum Action {
 pub(crate) fn handle(action: Action) -> Result<()> {
     match action {
         Action::Status { pr, repo, root } => {
-            let report = match root {
-                Some(root) => status_report(&root, &resolve_repo(repo.as_deref(), &root)?, pr)?,
-                None => status_from_cwd(&std::env::current_dir()?, repo.as_deref(), pr)?,
-            };
+            let cwd = root.map_or_else(std::env::current_dir, Ok)?;
+            let report = status_from_cwd(&cwd, repo.as_deref(), pr)?;
             print!("{report}");
             Ok(())
         }
@@ -159,15 +157,9 @@ fn workspace_root(root: Option<PathBuf>) -> Result<PathBuf> {
 /// Resolve the target from the invoking checkout and read the daemon's
 /// shared workspace state from the primary checkout.
 pub(crate) fn status_from_cwd(cwd: &Path, repo: Option<&str>, pr: u64) -> Result<String> {
-    let checkout = crate::session_scratch::repo_root_for(cwd).unwrap_or_else(|| cwd.to_path_buf());
-    let nwo = resolve_repo(repo, &checkout)?;
-    let common = crate::git_utils::git_common_dir(&checkout);
-    let root = common
-        .as_deref()
-        .filter(|dir| dir.ends_with(".git"))
-        .and_then(Path::parent)
-        .unwrap_or(&checkout);
-    status_report(root, &nwo, pr)
+    let nwo = resolve_repo(repo, cwd)?;
+    let root = crate::forge_cmd::canonical_repo_root(Some(cwd));
+    status_report(&root, &nwo, pr)
 }
 
 fn resolve_repo(repo: Option<&str>, root: &Path) -> Result<String> {
@@ -325,7 +317,31 @@ fn checked_context(response: &serde_json::Value) -> Result<(String, String)> {
 /// The whole report for `nwo#pr`: every forge read it needs, then the text.
 /// Each line ends with a newline.
 pub(crate) fn status_report(root: &Path, nwo: &str, pr: u64) -> Result<String> {
-    let policy = crate::comment_trust::TrustPolicy::for_root(root);
+    use crate::comment_trust::TrustPolicy;
+    use crate::forge_identity::{FleetLogins, Roster};
+
+    let matches_repo = |path: &Path| {
+        crate::credential_preflight::nwo_from_git_remote(path)
+            .is_some_and(|origin| origin.eq_ignore_ascii_case(nwo))
+    };
+    let workspace = if matches_repo(root) {
+        Some(root.to_path_buf())
+    } else {
+        crate::workspace_registry::WorkspaceRegistry::load_default_or_warn(
+            "ratification-lane status",
+            module_path!(),
+        )
+        .roots()
+        .into_iter()
+        .find(|path| matches_repo(path))
+    };
+    // The invoking directory can still route reads for an unregistered repo.
+    // Its local trust extensions and attempt ledger belong to its own origin.
+    let root = workspace.as_deref().unwrap_or(root);
+    let policy = workspace.as_deref().map_or_else(
+        || TrustPolicy::new(FleetLogins::of(&Roster::default()), None, Vec::new()),
+        TrustPolicy::for_root,
+    );
     let source = GhPrSource::new(root, nwo, &policy);
     let record = source
         .pr_record(pr)
@@ -334,7 +350,10 @@ pub(crate) fn status_report(root: &Path, nwo: &str, pr: u64) -> Result<String> {
         .marker_comments(pr)
         .map_err(|why| anyhow!("{nwo}#{pr}: {why}"))?;
     let path = ledger_path(root);
-    let ledger = crate::role_runner::ratification_attempts::load(&path);
+    let local = workspace.as_deref().map(|root| LocalLane {
+        config: Config::from_effective(&crate::config_resolver::resolve_effective_config(root)),
+        ledger: crate::role_runner::ratification_attempts::load(&path),
+    });
     let view = AttemptsView {
         path: &path,
         nwo,
@@ -342,24 +361,20 @@ pub(crate) fn status_report(root: &Path, nwo: &str, pr: u64) -> Result<String> {
         head: &record.head_sha,
         now: chrono::Utc::now(),
     };
-    let lane = Config::from_effective(&crate::config_resolver::resolve_effective_config(root));
-    Ok(report_text(
-        &record,
-        &comments,
-        &lane,
-        &source,
-        ledger.as_ref().map_err(String::as_str),
-        &view,
-    ))
+    Ok(report_text(&record, &comments, local.as_ref(), &source, &view))
+}
+
+struct LocalLane {
+    config: Config,
+    ledger: Result<Ledger, String>,
 }
 
 /// The report's text from what its reads found; `view` names the PR.
 fn report_text(
     record: &PrRecord,
     comments: &[MarkerComment],
-    lane: &Config,
+    local: Option<&LocalLane>,
     source: &dyn PrSource,
-    ledger: Result<&Ledger, &str>,
     view: &AttemptsView<'_>,
 ) -> String {
     let status = resolve_status(&record.head_sha, view.nwo, view.pr, comments);
@@ -374,6 +389,9 @@ fn report_text(
     let mut out = format!("{}#{}\n", view.nwo, view.pr);
     out.push_str(&format!("Reviewed head: {}\n", status.head_sha));
     out.push_str(&format!("PR author: {}\n", author_label(&record.author)));
+    if local.is_none() {
+        out.push_str("Target workspace unavailable. Marker and gate rows use repository author associations and the default fleet Apps.\n");
+    }
     out.push_str(&key_row(&status.ee));
     out.push('\n');
     out.push_str(&key_row(&status.market));
@@ -381,7 +399,10 @@ fn report_text(
     out.push_str(&verdict_row(&gate, &status));
     out.push('\n');
     if !gate.passes() {
-        if record.state.as_deref() == Some("open") {
+        if record.state.as_deref() != Some("open") {
+            out.push_str("LANE: not eligible — the lane selects only open PRs. The forge did not report this PR as open.");
+        } else if let Some(local) = local {
+            let lane = &local.config;
             let decision = lane.enabled.then(|| {
                 let at = PrAt {
                     repo: view.nwo,
@@ -401,15 +422,22 @@ fn report_text(
                     })
                 })
             });
-            out.push_str(&lane_row(decision.as_ref(), &capped_keys(ledger, view)));
+            out.push_str(&lane_row(
+                decision.as_ref(),
+                &capped_keys(local.ledger.as_ref().map_err(String::as_str), view),
+            ));
         } else {
-            out.push_str("LANE: not eligible — the lane selects only open PRs. The forge did not report this PR as open.");
+            out.push_str(&format!("LANE: unknown — workspace configuration for {} is unavailable. Use --root with its checkout.", view.nwo));
         }
         out.push('\n');
     }
     out.push_str(&request_rows);
     out.push('\n');
-    out.push_str(&attempts_block(ledger, view));
+    if let Some(local) = local {
+        out.push_str(&attempts_block(local.ledger.as_ref().map_err(String::as_str), view));
+    } else {
+        out.push_str("Attempts on this host: target workspace ledger unavailable.");
+    }
     out.push('\n');
     out
 }
@@ -1226,9 +1254,11 @@ mod tests {
                 author: Default::default(),
             },
             &forge.comments,
-            cfg,
+            Some(&LocalLane {
+                config: cfg.clone(),
+                ledger: Ok(ledger),
+            }),
             forge,
-            Ok(&ledger),
             &view("2026-11-22T13:00:00Z"),
         )
     }

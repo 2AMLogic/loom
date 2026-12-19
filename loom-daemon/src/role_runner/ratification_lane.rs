@@ -217,7 +217,8 @@ impl Config {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenPr {
     pub number: u64,
-    pub author: String,
+    /// May be absent for a deleted account. Selection uses session identity.
+    pub author: Option<String>,
     pub head_sha: String,
     /// The branch the PR targets (`base.ref`). `None` when the listing shows
     /// none: such a PR is still reviewed, fresh on every tick — it is only
@@ -2998,8 +2999,8 @@ fn list_open(
     }
 }
 
-/// The shared listing's rows as the lane reads them. A row without an
-/// author or a head cannot be reviewed at a head and is left out. A row
+/// The shared listing's rows as the lane reads them. A row without a
+/// head cannot be reviewed at a head and is left out. A row
 /// without a base is kept, as `base_ref: None`: its head is known, so the
 /// PR still gets its review — only never from memory (#15877).
 fn open_prs_from(pulls: Vec<crate::forge_pull_listing::RestPull>) -> Vec<OpenPr> {
@@ -3008,7 +3009,7 @@ fn open_prs_from(pulls: Vec<crate::forge_pull_listing::RestPull>) -> Vec<OpenPr>
         .filter_map(|p| {
             Some(OpenPr {
                 number: u64::from(p.number),
-                author: p.author?,
+                author: p.author,
                 head_sha: p.head_sha.filter(|h| !h.is_empty())?,
                 base_ref: p.base_ref.filter(|b| !b.is_empty()),
                 updated_at: p.updated_at.filter(|u| !u.trim().is_empty()),
@@ -4125,7 +4126,7 @@ mod tests {
         let mut f = Fake::default();
         f.prs.push(OpenPr {
             number: 7,
-            author: author.into(),
+            author: Some(author.into()),
             head_sha: SHA.into(),
             base_ref: Some("main".into()),
             updated_at: None,
@@ -4306,7 +4307,7 @@ mod tests {
     }
 
     #[test]
-    fn open_prs_from_keeps_only_rows_with_an_author_and_a_head() {
+    fn open_prs_from_keeps_every_head_even_without_an_author_or_base() {
         use crate::forge_pull_listing::RestPull;
         let row =
             |number: u32, author: Option<&str>, head: Option<&str>, base: Option<&str>| RestPull {
@@ -4327,9 +4328,9 @@ mod tests {
             row(11, Some("carol"), Some(SHA), None),
             row(12, Some("dan"), Some(SHA), Some("")),
         ]);
-        let pr = |number: u64, author: &str, base: Option<&str>| OpenPr {
+        let pr = |number: u64, author: Option<&str>, base: Option<&str>| OpenPr {
             number,
-            author: author.into(),
+            author: author.map(str::to_owned),
             head_sha: SHA.into(),
             base_ref: base.map(str::to_string),
             updated_at: None,
@@ -4337,9 +4338,10 @@ mod tests {
         assert_eq!(
             prs,
             vec![
-                pr(7, "alice", Some("main")),
-                pr(11, "carol", None),
-                pr(12, "dan", None)
+                pr(7, Some("alice"), Some("main")),
+                pr(8, None, Some("main")),
+                pr(11, Some("carol"), None),
+                pr(12, Some("dan"), None)
             ]
         );
     }
@@ -4381,7 +4383,7 @@ esac
             first,
             vec![OpenPr {
                 number: 7,
-                author: "alice".into(),
+                author: Some("alice".into()),
                 head_sha: SHA.into(),
                 base_ref: Some("main".into()),
                 updated_at: None
@@ -5213,6 +5215,20 @@ cat "${{0%/*}}/$body"
         .unwrap();
     }
 
+    fn init_status_checkout(root: &std::path::Path, nwo: &str) {
+        use crate::test_git_helpers::run;
+        run(root, &["init", "-q"]);
+        run(
+            root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                &format!("https://github.com/{nwo}.git"),
+            ],
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn status_from_a_linked_worktree_uses_the_primary_config_and_attempts() {
@@ -5277,6 +5293,106 @@ cat "${{0%/*}}/$body"
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial]
+    fn status_for_an_explicit_repo_uses_its_workspace_or_reports_unknown() {
+        use crate::cli::ratification_lane_cmd::status_from_cwd;
+        use crate::workspace_registry::REGISTRY_PATH_ENV;
+
+        let caller = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        init_status_checkout(caller.path(), "o/caller");
+        init_status_checkout(target.path(), "o/r");
+        enable_status_lane(caller.path());
+        let registry = caller.path().join("workspaces.json");
+        let _env = crate::env_test_support::EnvGuard::set(REGISTRY_PATH_ENV, &registry);
+
+        // Only the invoking checkout trusts this account. Its marker must
+        // not satisfy a key for the requested repository.
+        let config = caller.path().join(".loom/config.json");
+        let mut settings: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        settings["forge"] = json!({"trustedCommenters": ["caller-reviewer"]});
+        std::fs::write(config, settings.to_string()).unwrap();
+        let comments = json!([{
+            "id": 11, "user": {"login":"caller-reviewer", "type":"User"}, "author_association":"NONE",
+            "created_at":"2026-12-18T12:00:00Z", "html_url":"https://example.test/comment/11",
+            "body":format!("<!-- ratify:key=ee sha={SHA} -->")
+        }, {
+            "id": 12, "user": {"login":"loom-fleet-dispatch[bot]", "type":"Bot"}, "author_association":"NONE",
+            "created_at":"2026-12-18T12:01:00Z", "html_url":"https://example.test/comment/12",
+            "body":format!("<!-- RATIFY-KEY: market verdict=competitive block=o/r#7 sha={SHA} reviewer=review-session date=2026-12-18 -->")
+        }]);
+        let gh = write_pass_gh(caller.path(), &comments.to_string());
+        let _routing = lane_routing(caller.path(), gh);
+        let reader = fixture_reader(caller.path());
+        let _store = crate::forge_etag_store::install_test_route(move |_| reader.clone());
+        let report = || status_from_cwd(caller.path(), Some("o/r"), 7).unwrap();
+
+        let unknown = report();
+        assert!(unknown.contains("LANE: unknown — workspace configuration for o/r"), "{unknown}");
+        assert!(
+            unknown.contains("ee: MISSING") && unknown.contains("market: effective"),
+            "{unknown}"
+        );
+        assert!(unknown.contains("GATE: HOLD — waiting on: ee key."), "{unknown}");
+        assert!(unknown.contains("target workspace ledger unavailable"), "{unknown}");
+
+        std::fs::write(&registry, json!({"workspaces":[{"root":target.path()}]}).to_string())
+            .unwrap();
+        let from_target = status_from_cwd(target.path(), None, 7).unwrap();
+        assert!(from_target.contains("LANE: off"), "{from_target}");
+        assert!(from_target.contains("ee: MISSING"), "{from_target}");
+        assert_eq!(report(), from_target);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_head_without_a_listed_author_gets_the_same_decision_as_status() {
+        use crate::cli::ratification_lane_cmd::status_from_cwd;
+
+        let declaring = "Status: Proposed.\n\nMerging the PR that carries this record ratifies it with the operator's consent.";
+        let deferred = "Status: PARTIALLY RATIFIED.\n\nRatification is a separate, operator-approved PR that flips this status line. Both independent reviews are required before that later PR merges.";
+        for (head, body, token, row) in [
+            (SHA, declaring, "eligible", "selection would dispatch: ee, market"),
+            (
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                deferred,
+                "clear",
+                "LANE: not eligible",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            init_status_checkout(root, "o/r");
+            enable_status_lane(root);
+            let gh = write_pass_gh(root, "[]");
+            let pr = json!({"number":7, "state":"open", "user":null, "head":{"sha":head}, "base":{"ref":"main"}});
+            std::fs::write(root.join("pr.json"), pr.to_string()).unwrap();
+            std::fs::write(root.join("listing.json"), json!([pr]).to_string()).unwrap();
+            std::fs::write(root.join("head.txt"), body).unwrap();
+            let _routing = lane_routing(root, gh);
+            let reader = fixture_reader(root);
+            let _store = crate::forge_etag_store::install_test_route(move |_| reader.clone());
+            let policy = lane_policy();
+            let source = GhPrSource::new(root, "o/r", &policy).with_read_class(ReadClass::Hygiene);
+            let found = find_candidates_decided(&enabled(), None, &source);
+            assert_eq!(found.decisions.len(), 1);
+            let decision = &found.decisions[0];
+            assert_eq!(
+                (decision.pr, decision.head_sha.as_str(), decision.token()),
+                (7, head, token)
+            );
+            assert_eq!(
+                (found.selections.len(), found.unreadable),
+                (usize::from(token == "eligible"), 0)
+            );
+            let report = status_from_cwd(root, None, 7).unwrap();
+            assert!(report.contains("PR author: unknown") && report.contains(row), "{report}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn status_uses_one_comment_snapshot_and_only_selects_open_prs() {
         use crate::cli::ratification_lane_cmd::status_report;
         use crate::forge_etag_store;
@@ -5293,6 +5409,7 @@ cat "${{0%/*}}/$body"
         for state in ["open", "closed"] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
+            init_status_checkout(root, "o/r");
             let program = write_pass_gh(root, &json!([request]).to_string());
             enable_status_lane(root);
             std::fs::write(
@@ -5356,6 +5473,7 @@ cat "${{0%/*}}/$body"
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
             let program = write_pass_gh(root, "[]");
+            init_status_checkout(root, "o/r");
             enable_status_lane(root);
             let _routing = lane_routing(root, program);
             let reader = fixture_reader(root);
@@ -6375,7 +6493,7 @@ cat "${{0%/*}}/$body"
             prs: (1..=7)
                 .map(|number| OpenPr {
                     number,
-                    author: "alice".into(),
+                    author: Some("alice".into()),
                     head_sha: SHA.into(),
                     base_ref: Some("main".into()),
                     updated_at: None,

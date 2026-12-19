@@ -998,8 +998,13 @@ PR, and a ratification PR can sit at that line for days when the lane's
 selection passes its head over. So while a key is missing the report also
 prints the lane's own decision for the head — `LANE:` — read by the rule a
 tick applies (the [flow](#flow) above). The report reads lane configuration,
-trust policy and attempt history from the primary checkout by default, including
-when invoked from a linked worktree. Use `--root` to select a workspace explicitly.
+trust policy and attempt history from the requested repository's workspace.
+From a linked worktree it uses the primary checkout. When `--repo` names a
+different repository, it looks for a matching origin in the workspace registry.
+Use `--root` to point it at the target checkout directly. If it cannot locate
+that workspace, it reports the lane and attempt history as unknown. The marker
+and gate rows then use the forge's owner, member and collaborator associations
+and the default fleet Apps.
 
 ```
 LANE: ELIGIBLE — spec/decision-records/DR-0001-target-spec.md: ratification-by-merge is declared at this head; the lane's selection would dispatch: ee, market.
@@ -1222,7 +1227,8 @@ Judge verdict; a marker from an untrusted author is prose.
 ## Independence rule
 
 The two keys are separate sessions, and neither is the session that built the
-PR. Author login is not the test: in a fleet the Builder opens the PR as the
+PR. An open PR with a known head still gets a selection decision when the
+forge omits its author. Author login is not the test: in a fleet the Builder opens the PR as the
 same identity that dispatches the lane. The builder's sweep id is read from the
 PR's `<!-- loom:pr-lease[-released] role=builder ... sweep=<id> -->` comment;
 a lane session (`LOOM_SWEEP_ID`) equal to it is refused before any session is

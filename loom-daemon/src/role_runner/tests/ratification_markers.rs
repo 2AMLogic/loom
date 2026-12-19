@@ -33,7 +33,7 @@ impl PrSource for Prs {
         *self.listed.borrow_mut() += 1;
         vec![OpenPr {
             number: 7,
-            author: self.author.into(),
+            author: Some(self.author.into()),
             head_sha: HEAD.into(),
             base_ref: Some("main".into()),
             updated_at: None,
@@ -1961,7 +1961,7 @@ impl PrSource for Feed {
     fn open_prs(&self) -> Vec<OpenPr> {
         vec![OpenPr {
             number: 7,
-            author: self.author.into(),
+            author: Some(self.author.into()),
             head_sha: self.head.clone(),
             base_ref: Some("main".into()),
             updated_at: Some("2026-12-18T10:00:00Z".into()),
@@ -4076,7 +4076,7 @@ mod bound {
                 .iter()
                 .map(|(number, head)| OpenPr {
                     number: *number,
-                    author: "alice".into(),
+                    author: Some("alice".into()),
                     head_sha: head.clone(),
                     base_ref: Some("main".into()),
                     updated_at: None,
@@ -5674,7 +5674,7 @@ mod request {
         fn open_prs(&self) -> Vec<OpenPr> {
             vec![OpenPr {
                 number: 7,
-                author: "alice".into(),
+                author: Some("alice".into()),
                 head_sha: HEAD.into(),
                 base_ref: Some("main".into()),
                 updated_at: Some("2026-12-18T10:00:00Z".into()),

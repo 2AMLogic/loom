@@ -129,6 +129,10 @@ fn a_bare_status_line_needs_a_ratification_clause() {
 fn the_merge_of_this_pr_can_be_the_subject_of_the_declaration() {
     for clause in [
         "The merge of this PR ratifies the record with the operator's consent.",
+        "Merging the PR that carries this record ratifies it with the operator's consent.",
+        "The merge of the pull request that carries it will ratify the decision.",
+        "After both checks, merging the change ratifies this record with the operator’s consent.",
+        "This PR ratifies the decision with the consent of the operator.",
         "The merge of this pull request\nratifies the record.",
         "This PR’s merge will ratify the record.",
     ] {
@@ -140,11 +144,45 @@ fn the_merge_of_this_pr_can_be_the_subject_of_the_declaration() {
     for clause in [
         "The merge of a later PR ratifies the record.",
         "The merge of this PR documents who ratified the record last year.",
+        "Merging the PR that carries this record documents who ratified it last year.",
+        "The merge of a later PR ratifies the record with the operator's consent.",
+        "The board ratifies the annual plan with the operator's consent.",
     ] {
         assert!(!declares_ratification(
             &format!("Status: Proposed\n\n{clause}"),
             &Config::default()
         ));
+    }
+}
+
+#[test]
+fn reviewer_requirements_belong_to_the_pr_they_name() {
+    // An ATX heading can supply the paragraph's ratification context.
+    assert!(declares_ratification(
+        "Status: Proposed\n\n## Ratification\nThis PR requires both keys.",
+        &Config::default()
+    ));
+    for (policy, holds) in [
+        ("Both independent reviews are required before that later PR merges.", false),
+        ("Both keys must ratify the decision before the separate PR is merged.", false),
+        ("Both independent reviews are required before it merges.", false),
+        ("Both independent reviews are required before this PR merges.", true),
+        ("Before that later PR merges it needs both keys, but ratification happens on the operator's merge.", true),
+    ] {
+        let body = format!("Status: PARTIALLY RATIFIED.\n\n{DR_DEFERRAL}. {policy}");
+        let expected = if holds {
+            Verdict::Hold(vec![DR_PATH.into()])
+        } else {
+            Verdict::Clear
+        };
+        for width in [40, 72, 120] {
+            let body = soft_wrapped(&body, width);
+            assert_eq!(
+                scan(&[file(DR_PATH, "added", Some(&body))], &Config::default()),
+                expected,
+                "{body}"
+            );
+        }
     }
 }
 

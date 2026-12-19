@@ -174,7 +174,7 @@ impl PrSource for Forge {
             .iter()
             .map(|(number, head, base)| OpenPr {
                 number: *number,
-                author: "alice".into(),
+                author: Some("alice".into()),
                 head_sha: head.clone(),
                 base_ref: base.clone(),
                 updated_at: Some(

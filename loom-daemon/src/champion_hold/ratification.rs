@@ -147,17 +147,25 @@ pub const DEFAULT_PHRASES: [&str; 3] = [
 /// ratify part of a record and leave the rest proposed, and the record's own
 /// clause still decides whether its merge is the ratification act.
 pub(crate) const STATUS: &str = r"status:\s*(proposed|ratified|partially[\s-]+ratified)\b";
+/// The record can identify its own PR directly or by what that PR carries.
+const CURRENT_PR: &str = concat!(
+    r"(?:\b(?:this|the\s+current|(?:that|the|its|their|this)\s+(?:same|own|record['’]s\s+own))",
+    r"\s+(?:pr|pull\s+request)\b",
+    r"|\bthe\s+(?:pr|pull\s+request)\s+(?:(?:that|which)\s+carries|carrying)",
+    r"\s+(?:it|(?:this|the)\s+(?:decision(?:\s+record)?|record|spec(?:ification)?))\b)",
+);
 /// "ratif…" within one clause of a merge / approval / operator. The caller
 /// bounds a clause at paragraph and sentence ends and opens its soft wraps,
 /// so the same words match however an editor wrapped them
 /// (#17492).
-const CLAUSE: &str = concat!(
-    r"ratif\w*[^.\n]{0,80}\b(merge|merging|merged|approv\w*|operator(?:'s)?\s+ratif\w*)\b",
-    // The merge itself can be the subject of the ratifying verb.
-    r"|\b(?:(?:merge\s+of|merging)\s+this\s+(?:pr|pull\s+request)",
-    r"|this\s+(?:pr|pull\s+request)['’]s\s+merge)\s+",
-    r"(?:ratifies|will\s+ratify|is\s+the\s+ratification)\b",
-);
+static CLAUSE: LazyLock<Regex> = LazyLock::new(|| {
+    let act =
+        r"ratif\w*[^.\n]{0,80}\b(merge|merging|merged|approv\w*|operator(?:['’]s)?\s+ratif\w*)\b";
+    let subject = format!(r"(?:\b(?:merge\s+of|merging)\s+{CURRENT_PR}|{CURRENT_PR}['’]s\s+merge)");
+    compile(&format!(
+        r"{act}|{subject}\s+(?:ratifies|will\s+ratify|is\s+the\s+ratification)\b"
+    ))
+});
 
 /// A Markdown blank line, including a whitespace-only line or a CRLF break.
 static PARAGRAPH_BREAK: LazyLock<Regex> = LazyLock::new(|| compile(r"\n\s*\n"));
@@ -289,11 +297,14 @@ const KEY_REVIEWS: &str = concat!(
 
 /// #15430: the record's own PR — its merge, or the PR named as such. A
 /// "separate" or "later" PR is a deferral, not this PR.
-const OWN_PR: &str = concat!(
-    r"\b(?:merges?|merging|merged)\b",
-    r"|\bthis\s+PR\b",
-    r"|\b(?:that|the|its|their|this)\s+(?:same\s+|own\s+|record's\s+own\s+)PR\b",
-);
+static OWN_PR: LazyLock<Regex> = LazyLock::new(|| compile(CURRENT_PR));
+static MERGE: LazyLock<Regex> = LazyLock::new(|| compile(r"\b(?:merges?|merging|merged)\b"));
+static RATIFICATION: LazyLock<Regex> = LazyLock::new(|| compile(r"ratif\w*"));
+static OTHER_PR: LazyLock<Regex> = LazyLock::new(|| {
+    compile(
+        r"\b(?:later|separate|future|subsequent|next|another|follow[- ]up)(?:,\s*operator-approved)?\s+(?:pr|pull\s+request)\b",
+    )
+});
 
 /// Whether `content` declares that merging ratifies it, or that the record
 /// requires the reviewer pair of its own PR before it merges. Markdown
@@ -314,21 +325,15 @@ pub fn declares_ratification(content: &str, cfg: &Config) -> bool {
     if !status.is_match(&text) {
         return false;
     }
-    let ratif = compile(r"ratif\w*");
-    let pair = compile(KEY_REVIEWS);
-    let own_pr = compile(OWN_PR);
-    // #15430: the reviewer pair required on this record's own PR.
-    if PARAGRAPH_BREAK.split(&text).any(|paragraph| {
-        ratif.is_match(paragraph) && pair.is_match(paragraph) && own_pr.is_match(paragraph)
-    }) {
-        return true;
-    }
-
-    let clause = compile(CLAUSE);
     let mut conditional_heading = None;
     let mut conditional_lead = false;
     for paragraph in PARAGRAPH_BREAK.split(content) {
-        for block in clause_blocks(paragraph) {
+        let blocks = clause_blocks(paragraph);
+        let ratification = blocks
+            .iter()
+            .any(|block| RATIFICATION.is_match(&block.text));
+        let mut reviews = ReviewRequirement::default();
+        for block in blocks {
             let condition = ends_with_condition(&block);
             if let Some(level) = block.heading_level {
                 // A subheading inherits its parent's condition. A sibling or
@@ -338,15 +343,20 @@ pub fn declares_ratification(content: &str, cfg: &Config) -> bool {
                 }
                 conditional_lead = false;
             }
-            if has_merge_clause(
-                &block.text,
-                conditional_heading.is_some() || conditional_lead,
-                &clause,
-                &status,
-            ) {
+            if ratification
+                && declares_in_block(
+                    &block.text,
+                    conditional_heading.is_some() || conditional_lead,
+                    &status,
+                    &mut reviews,
+                )
+            {
                 return true;
             }
             conditional_lead = condition;
+        }
+        if reviews.pair && reviews.own_merge_or_pr {
+            return true;
         }
     }
     false
@@ -450,48 +460,120 @@ fn clause_blocks(passage: &str) -> Vec<ClauseBlock> {
     blocks
 }
 
-/// An explicit deferral must cover its whole sentence in this block.
-fn has_merge_clause(text: &str, conditional: bool, clause: &Regex, status: &Regex) -> bool {
-    let holds = |previous: Option<&str>, passage: &str| {
-        if !clause.is_match(passage) {
-            return false;
+/// A reviewer requirement follows the PR named in the prose. After a
+/// deferral, "before it merges" still refers to that other PR.
+#[derive(Default)]
+struct ReviewRequirement {
+    other_pr: bool,
+    pair: bool,
+    own_merge_or_pr: bool,
+}
+
+impl ReviewRequirement {
+    /// Accumulate the paragraph's same-PR evidence. Return whether this
+    /// particular review clause belongs to another PR.
+    fn observe(&mut self, part: &str) -> bool {
+        static PAIR: LazyLock<Regex> = LazyLock::new(|| compile(KEY_REVIEWS));
+        let own = OWN_PR.is_match(part);
+        if own || OTHER_PR.is_match(part) {
+            self.other_pr = !own;
         }
-        if conditional || !EXPLICIT_DEFERRAL.is_match(passage.trim()) {
-            return true;
+        let pair = PAIR.is_match(part);
+        if !self.other_pr {
+            self.pair |= pair;
+            self.own_merge_or_pr |= own || MERGE.is_match(part);
         }
-        let Some(previous) = previous else {
-            return false;
-        };
-        // A word-final dot can belong to an abbreviation ("Acme Inc. this PR ...").
-        // An ordered list marker ("1. This PR ...") can likewise separate a
-        // denial from the condition introducing the list.
-        let previous = previous.trim();
-        (previous.ends_with(char::is_alphabetic) || ends_in_list_ordinal(previous))
-            && !status
-                .find_iter(previous)
-                .any(|m| m.end() == previous.len())
-            && !EXPLICIT_DEFERRAL.is_match(previous)
-    };
-    let mut previous = None;
-    let mut start = 0;
-    for (dot, _) in text.match_indices('.') {
-        let before = &text[start..dot];
-        let after = &text[dot + 1..];
-        // Keep ellipses (including spaced ones) and dots inside tokens such
-        // as item 5.1 in the passage, so a condition on either side survives.
-        if before.trim_end().ends_with('.')
-            || after.trim_start().starts_with('.')
-            || !(after.is_empty() || after.starts_with(char::is_whitespace))
-        {
-            continue;
-        }
-        if holds(previous, before) {
-            return true;
-        }
-        previous = Some(before);
-        start = dot + 1;
+        self.other_pr && pair
     }
-    holds(previous, &text[start..])
+}
+
+fn declares_in_block(
+    text: &str,
+    conditional: bool,
+    status: &Regex,
+    reviews: &mut ReviewRequirement,
+) -> bool {
+    static COORDINATION: LazyLock<Regex> =
+        LazyLock::new(|| compile(r";|,\s*(?:and|while)\s+|\s+\b(?:but|whereas)\s+"));
+    let mut previous = "";
+    for sentence in sentences(text) {
+        let mut deferred_reviews = false;
+        let mut independent_act = false;
+        for part in COORDINATION.split(sentence) {
+            if reviews.observe(part) && !conditional {
+                deferred_reviews = true;
+            } else {
+                independent_act |=
+                    merge_act(part.trim(), previous, conditional, reviews.other_pr, status);
+            }
+        }
+        // An unqualified denial must cover the whole sentence. When some
+        // wording belongs to a future PR's reviews, check the remaining
+        // clauses for a separate declaration about this merge.
+        let holds = if deferred_reviews {
+            independent_act
+        } else {
+            merge_act(sentence, previous, conditional, reviews.other_pr, status)
+        };
+        if holds {
+            return true;
+        }
+        previous = sentence;
+    }
+    false
+}
+
+fn merge_act(
+    passage: &str,
+    previous: &str,
+    conditional: bool,
+    other_pr: bool,
+    status: &Regex,
+) -> bool {
+    static RATIFY_WITH_CONSENT: LazyLock<Regex> = LazyLock::new(|| {
+        compile(concat!(
+            r"\b(?:ratifies|ratify)\b[^.\n]{0,80}",
+            r"\b(?:operator['’]s\s+consent|consent\s+of\s+the\s+operator)\b",
+        ))
+    });
+    let consent = !other_pr
+        && RATIFY_WITH_CONSENT.is_match(passage)
+        && (OWN_PR.is_match(passage) || MERGE.is_match(passage));
+    if !CLAUSE.is_match(passage) && !consent {
+        return false;
+    }
+    if conditional || !EXPLICIT_DEFERRAL.is_match(passage) {
+        return true;
+    }
+    // A word-final dot can belong to an abbreviation ("Acme Inc. this PR ...").
+    // An ordered list marker ("1. This PR ...") can introduce a conditional list.
+    (previous.ends_with(char::is_alphabetic) || ends_in_list_ordinal(previous))
+        && !status
+            .find_iter(previous)
+            .any(|m| m.end() == previous.len())
+        && !EXPLICIT_DEFERRAL.is_match(previous)
+}
+
+/// Split at sentence-ending dots. Ellipses (including spaced ones) and dots
+/// inside tokens such as item 5.1 keep the surrounding condition together.
+fn sentences(text: &str) -> impl Iterator<Item = &str> {
+    let mut start = 0;
+    text.match_indices('.')
+        .map(|(dot, _)| dot)
+        .chain(std::iter::once(text.len()))
+        .filter_map(move |end| {
+            let before = &text[start..end];
+            if let Some(after) = text.get(end + 1..) {
+                if before.trim_end().ends_with('.')
+                    || after.trim_start().starts_with('.')
+                    || !(after.is_empty() || after.starts_with(char::is_whitespace))
+                {
+                    return None;
+                }
+            }
+            start = end + 1;
+            Some(before.trim())
+        })
 }
 
 /// Scan a PR's change list. Only files the PR adds, modifies or renames count:

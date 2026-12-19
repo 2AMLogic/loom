@@ -48,7 +48,8 @@ operator ruling can ratify part of a record and leave the rest proposed, and
 the record's own clause still decides whether its merge is the ratification
 act — a partial status by itself holds nothing. The wording is read across a
 Markdown soft wrap. The merge can be the subject of the declaration, as in
-“The merge of this PR ratifies the record.” Blank lines, hard breaks and list
+“The merge of this PR ratifies the record” or “Merging the PR that carries
+this record ratifies it with the operator's consent.” Blank lines, hard breaks and list
 items keep clauses separate, so adjacent metadata fields do not form a
 declaration. An unordered bullet has the same meaning as its text in prose.
 A conditional heading governs its section, including metadata and
@@ -313,7 +314,9 @@ holds, whatever its wording, emphasis or line wrapping:
   for one holds: the false hold costs one operator comment;
 - the record's own PR: a merge word, or `this PR`, `that same PR`, `its own
   PR`, `this record's own PR`. A "separate" or "later" PR is a deferral, not
-  this PR.
+  this PR. Reviews required before that later PR merges belong to it, even
+  when the deferral and review requirement share a paragraph. An explicit
+  requirement for reviews before this PR merges still holds.
 
 The status line is still required, so a process description in a README and a
 bare `Status: Proposed` do not hold. A paragraph that names the pair, the PR
