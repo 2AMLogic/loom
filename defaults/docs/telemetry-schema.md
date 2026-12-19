@@ -2008,8 +2008,8 @@ Every other name is a **`Gauge`**:
 | `loom.host.worktree_volume.free_bytes`, `loom.host.worktree_volume.total_bytes` | bytes | `host.health` interval |
 | `loom.host.root_volume.free_bytes`, `loom.host.root_volume.total_bytes` | bytes | `host.health` interval |
 | `loom.host.root_volume.shared_with_worktree` | `1` (boolean gauge) | `host.health` interval |
-| `loom.host.codex_workspace_volume.used_bytes` (`account` = seat name) | bytes | when that seat is measured, one seat attempted every three minutes |
-| `loom.host.codex_workspace_volume.total_used_bytes` | bytes | after a pass with fresh readings for the complete inventory |
+| `loom.host.codex_workspace_volume.used_bytes` (`account` = seat name) | bytes | when that seat is measured: one seat attempted per pass, one pass every 900 s by default (`observability.seatVolumeSampleIntervalSecs`, #17497) |
+| `loom.host.codex_workspace_volume.total_used_bytes` | bytes | after a pass with fresh readings for the complete inventory: absent until the first full rotation, and whenever a seat's reading is missing or older than one rotation |
 | `loom.queue.issues` | count | every work-finder tick |
 | `loom.queue.listing_failed_repos` | count | every work-finder tick |
 | `loom.queue.listing_incomplete_repos` | count | every work-finder tick |
@@ -2044,22 +2044,58 @@ older readers that reject unknown `MetricName` variants retain the existing
 host and worktree points.
 
 The Codex workspace volume gauges (#14678) report allocated bytes on the
-worker's discovered private workspace volumes. Each three-minute tick advances
-one seat, including after a failed attempt. Reads run off the host-health loop
-with no overlapping passes. The sampler verifies volume ownership and the
+worker's discovered private workspace volumes. Each pass advances one seat,
+including after a failed attempt. One pass is scheduled every
+`observability.seatVolumeSampleIntervalSecs` (#17497: whole seconds from 180
+to 86,400, default 900; before that a fixed 180 s), independently of the
+`host.health` cadence and the 5 s host-status sample. Reads run off the
+host-health loop with no overlapping passes: a tick that finds the preceding
+pass still running is skipped, and ticks missed while the collector was busy
+are not replayed. The sampler verifies volume ownership and the
 Docker-managed backing path, then mounts just that directory read-only in a
-short-lived container. It uses the local session image and never pulls an
-image during a sample. Volumes can be measured with or without a live seat.
-Each read has up to 175 seconds, covering the observed 33–147-second cold scans
-while leaving time to verify the volume identity again before reporting.
+short-lived, automatically removed container. It uses the local session image
+and never pulls an image during a sample. Volumes can be measured with or
+without a live seat.
+
+A pass costs a few metadata calls — one inventory listing, a batched
+identity inspection of the volumes behind retained readings, two inspections
+of the chosen volume, `docker info` for the data root, the reader-image presence and bundle checks
+(candidate discovery is skipped when `accounts.session.image` is configured) — plus
+one `du -skx` of that seat's directory. That walk is a metadata and
+directory-tree traversal of many small reads, no file data. Each read has up
+to 175 seconds, covering the observed 33–147-second cold scans while leaving
+time to verify the volume identity again before reporting, and the pass as a
+whole ends within 180 s whatever happens. The sampler therefore occupies the
+disk for at most 175 s of each interval: 19% at the default cadence, against
+97% at the former one.
 
 An unavailable image, an unverified or replaced volume, a timeout or nonzero
 du exit yields no point and invalidates the previous reading. A successful
 empty measurement can report zero. The host total requires a successful
 reading from every volume in the latest inventory and expires readings at one
-full inventory rotation. Removed volumes are dropped and new volumes need
-their own readings. The rolling total combines readings taken at different
-times.
+full inventory rotation — `interval × seats`, since one seat is measured per
+pass. Removed volumes are dropped and new volumes need their own readings. A
+15-seat host at the default cadence therefore warms its total over 3 h 45 min,
+and a complete rotation is that old at most. The rolling total combines
+readings taken at different times. A per-seat gauge is a point at measurement
+time: expect a gap of about `interval × seats` between two points of the same
+`account`, and treat a longer absence as a failed or skipped walk rather than
+a zero.
+
+`loom.host.disk_io_busy` counts the sampler's reads like any other workload's.
+Each sample takes the maximum cumulative I/O-milliseconds counter
+(`/proc/diskstats`) across whole disks and the gauge differences those maxima
+over elapsed time, so it is not the busiest disk in the window: with disk A
+fixed at 10,000 ms while disk B goes from 0 to 5,000 ms in five seconds, it
+reads zero. Check the seat-volume device on its own during the 24-hour
+observation when it is not the largest-counter disk. A metadata walk keeps a request in flight nearly continuously at low throughput
+and sub-millisecond latency. The raw gauge and its 30 s EWMA can therefore
+read high for the length of a cold walk without the disk being saturated:
+read them with `loom.host.disk_read_bytes_per_sec` and the host's I/O
+pressure-stall `full` line. At the default cadence the EWMA decays within
+roughly two minutes of a walk's end, so the daily median on an otherwise idle
+host is expected to stay below 0.10 (the #17497 acceptance target, pending a
+day of samples on a deployed host).
 
 `loom.queue.issues` (Issue #8852, phase 2) is the ready-queue depth. It has
 one point per queue disposition, labelled `state` (`running`, `ready`,
