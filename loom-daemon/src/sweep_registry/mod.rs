@@ -392,9 +392,12 @@ impl SweepRegistryConfig {
 
     /// An old installed prompt may never pass the strict worktree argument.
     /// Refuse the Builder dispatch before its claim in such a workspace.
-    fn check_builder_worktree(
+    pub(crate) fn check_builder_worktree(
         &self,
     ) -> Result<(), crate::workspace_hold::WorkspaceHeldDispatchError> {
+        if self.skip_label_flip {
+            return Ok(());
+        }
         crate::install_compat::require_builder_worktree(
             &self.workspace_root.join(".loom/scripts/worktree.sh"),
         )
