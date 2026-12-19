@@ -2587,7 +2587,7 @@ fn key_span_names_the_repo_pr_head_key_and_outcome_and_survives_bounding() {
     let upper = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
     let head = upper.to_ascii_lowercase();
     let at = chrono::Utc::now();
-    let span = key_span("example-org/part-repo", 485, upper, Key::Ee, "superseded", at);
+    let span = key_span("example-org/part-repo", 485, upper, Key::Ee, "superseded", None, at);
     assert_eq!(span.name, SpanName::RatificationLaneKey);
     assert_eq!(span.name.as_str(), "ratification_lane.key");
     assert!((span.parent_span_id.is_none() && span.started_at == at && span.ended_at == at));
@@ -2612,9 +2612,9 @@ fn key_span_names_the_repo_pr_head_key_and_outcome_and_survives_bounding() {
     assert_eq!(own.len(), 5, "{:?}", span.attributes);
     // Derived ids (`trace-identity.md`): the same facts give the same span,
     // and the other key at the same instant is another one.
-    let again = key_span("example-org/part-repo", 485, upper, Key::Ee, "superseded", at);
+    let again = key_span("example-org/part-repo", 485, upper, Key::Ee, "superseded", None, at);
     assert_eq!(again.context, span.context);
-    let market = key_span("example-org/part-repo", 485, upper, Key::Market, "superseded", at);
+    let market = key_span("example-org/part-repo", 485, upper, Key::Market, "superseded", None, at);
     assert_ne!(market.context, span.context);
 }
 
@@ -2657,7 +2657,8 @@ fn post_failed_span_is_its_own_queryable_root_naming_the_failed_key() {
     assert_ne!(ee.context, span.context);
     // Its name is part of its identity: the failed post is not the trace of
     // the key decision that reported it.
-    let decision = key_span("example-org/part-repo", 485, upper, Key::Market, "post_failed", at);
+    let decision =
+        key_span("example-org/part-repo", 485, upper, Key::Market, "post_failed", None, at);
     assert_ne!(decision.context, span.context);
 }
 
@@ -4780,6 +4781,159 @@ mod bound {
         .collect();
         expected.sort();
         assert_eq!(rows, expected);
+    }
+
+    /// #17499: a dispatched key's `ratification_lane.key` span carries what
+    /// its rubric check found before the session — the class for each key,
+    /// the two blob SHAs on a `mismatch` alone, never a failed read's
+    /// reason — and a key the pass did not dispatch carries none: capped,
+    /// or its pinned instructions failed closed before the check ran.
+    #[test]
+    fn a_dispatched_key_span_carries_its_rubric_class_and_an_undispatched_one_none() {
+        use crate::role_runner::ratification_lane::{
+            KEY_OUTCOME, KEY_RUBRIC, KEY_RUBRIC_CENTRAL_BLOB, KEY_RUBRIC_TARGET_BLOB,
+        };
+        use std::collections::HashMap;
+
+        const STALE: &str = "3333333333333333333333333333333333333333";
+        const CENTRAL_EE: &str = "1111111111111111111111111111111111111111";
+        const CENTRAL_MK: &str = "2222222222222222222222222222222222222222";
+        const OTHER: &str = "dddddddddddddddddddddddddddddddddddddddd";
+        const THIRD: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        const SHED: &str = "fixture: read shed at the headroom reserve";
+
+        /// A source that answers each rubric lookup from what the test filed
+        /// for that `(commit, path)`: a blob SHA, absence, or a failed read.
+        /// A lookup it did not file is a path the tree does not carry.
+        #[derive(Default)]
+        struct Blobs(
+            HashMap<(&'static str, &'static str), Result<Option<&'static str>, &'static str>>,
+        );
+
+        impl InstructionSource for Blobs {
+            fn fetch(
+                &self,
+                _: &crate::role_runner::ratification_lane::Pin,
+            ) -> Result<String, String> {
+                Ok("INSTR".into())
+            }
+            fn repo_is_private(&self, _: &str) -> Option<bool> {
+                Some(true)
+            }
+            fn blob_sha(
+                &self,
+                _repo: &str,
+                commit: &str,
+                path: &str,
+            ) -> Result<Option<String>, String> {
+                match self.0.get(&(commit, path)) {
+                    Some(Ok(Some(sha))) => Ok(Some((*sha).to_string())),
+                    Some(Ok(None)) => Ok(None),
+                    Some(Err(reason)) => Err((*reason).to_string()),
+                    None => Ok(None),
+                }
+            }
+        }
+
+        /// Every `ratification_lane.key` span `f` emitted, after the export
+        /// bound, as `pr → (key, outcome, rubric, target blob, central blob)`.
+        fn rubric_rows<T>(f: impl FnOnce() -> T) -> Vec<[String; 6]> {
+            let mut rows: Vec<[String; 6]> = lane_spans_of(f)
+                .into_iter()
+                .filter(|s| s.name.as_str() == "ratification_lane.key")
+                .map(|s| {
+                    let s = s.bounded();
+                    let blank = |k: &str| s.attributes.get(k).cloned().unwrap_or_default();
+                    [
+                        blank("loom.pr_number"),
+                        blank(KEY_REVIEW_KEY),
+                        blank(KEY_OUTCOME),
+                        blank(KEY_RUBRIC),
+                        blank(KEY_RUBRIC_TARGET_BLOB),
+                        blank(KEY_RUBRIC_CENTRAL_BLOB),
+                    ]
+                })
+                .collect();
+            rows.sort();
+            rows
+        }
+
+        /// One span's row: `(pr, key) → outcome, rubric, target blob,
+        /// central blob`, the three rubric cells empty when not carried.
+        fn assert_row(
+            rows: &[[String; 6]],
+            pr: &str,
+            key: &str,
+            outcome: &str,
+            rubric: &str,
+            target: &str,
+            central: &str,
+        ) {
+            let row = rows
+                .iter()
+                .find(|row| row[0] == pr && row[1] == key)
+                .unwrap_or_else(|| panic!("no span for PR {pr} key {key}: {rows:?}"));
+            assert_eq!(
+                row.as_slice(),
+                [pr, key, outcome, rubric, target, central],
+                "PR {pr} key {key}"
+            );
+        }
+
+        // The central rubric beside each pin, at each pin's commit.
+        let mut blobs = Blobs::default();
+        blobs.0.extend([
+            ((EE_SHA, "rubric.md"), Ok(Some(CENTRAL_EE))),
+            ((MKT_SHA, "rubric.md"), Ok(Some(CENTRAL_MK))),
+        ]);
+        // PR 7: a stale market rubric. PR 8: the central EE rubric in the
+        // tree, no market one. PR 9: both target reads fail.
+        blobs.0.extend([
+            ((HEAD, "ratification/market-key/rubric.md"), Ok(Some(STALE))),
+            ((OTHER, "ratification/ee-key/rubric.md"), Ok(Some(CENTRAL_EE))),
+            ((THIRD, "ratification/ee-key/rubric.md"), Err(SHED)),
+            ((THIRD, "ratification/market-key/rubric.md"), Err(SHED)),
+        ]);
+
+        let bench = Bench::new();
+        // PR 7's ee key is at the cap: not dispatched.
+        bench.seed(
+            (0..MAX_COUNTED_ATTEMPTS_PER_WINDOW)
+                .map(|i| rec(7, HEAD, Key::Ee, mins(i as i64)))
+                .collect(),
+        );
+        let prs = Heads(RefCell::new(vec![(7, HEAD.into()), (8, OTHER.into()), (9, THIRD.into())]));
+        let mut r = Scripted::new(Ends::Review, Ends::Review);
+        let rows = rubric_rows(|| {
+            bench.run(&prs, &blobs, &bench.sink, &mut r, &|| mins(0));
+        });
+        assert_eq!(r.take().len(), 5, "every key but the capped one ran once");
+        assert_eq!(rows.len(), 6, "{rows:?}");
+        // Not dispatched: no class is invented for a capped key.
+        assert_row(&rows, "7", "ee", "capped", "", "", "");
+        assert_row(&rows, "7", "market", "posted", "mismatch", STALE, CENTRAL_MK);
+        assert_row(&rows, "8", "ee", "posted", "match", "", "");
+        assert_row(&rows, "8", "market", "posted", "absent", "", "");
+        assert_row(&rows, "9", "ee", "posted", "failed", "", "");
+        assert_row(&rows, "9", "market", "posted", "failed", "", "");
+        assert!(
+            !rows.iter().flatten().any(|cell| cell.contains(SHED)),
+            "a failed read's reason reached a span: {rows:?}"
+        );
+
+        // A key whose pinned instructions fail closed never reaches the
+        // check, so its span carries no class; its sibling's still does.
+        let bench = Bench::new();
+        let prs = Heads::one();
+        let instr = Instr { fail_market: true };
+        let mut r = Scripted::new(Ends::Review, Ends::Review);
+        let rows = rubric_rows(|| {
+            bench.run(&prs, &instr, &bench.sink, &mut r, &|| mins(0));
+        });
+        assert_eq!(r.take(), [EE], "the market session never launched");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_row(&rows, "7", "ee", "posted", "failed", "", "");
+        assert_row(&rows, "7", "market", "pre_launch_failed", "", "", "");
     }
 
     /// `key_spans_of`'s rows, spelled as literals.
