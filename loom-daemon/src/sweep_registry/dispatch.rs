@@ -2160,12 +2160,19 @@ pub(crate) fn dispatch_model_releasing_poll_lock(
     depends_on: Option<u32>,
     origin: DispatchOrigin,
 ) -> Result<DispatchOutcome> {
+    let prepare = || {
+        private_dispatch::prepare(
+            registry,
+            kind,
+            idempotency_key.as_deref(),
+            model,
+            Default::default(),
+        )
+    };
     let prepared_launch = if tokio::runtime::Handle::try_current().is_ok() {
-        tokio::task::block_in_place(|| {
-            private_dispatch::prepare(registry, kind, idempotency_key.as_deref(), model)
-        })?
+        tokio::task::block_in_place(prepare)?
     } else {
-        private_dispatch::prepare(registry, kind, idempotency_key.as_deref(), model)?
+        prepare()?
     };
     // Phase 1 (lock taken only for the local steps): idempotency dedup, guard
     // chain, claim lock, label flip, dispatch stagger, `Command::spawn()`.

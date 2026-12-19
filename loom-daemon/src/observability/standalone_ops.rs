@@ -318,6 +318,19 @@ pub fn flush_pending(
     tag: &str,
     timeout: Duration,
 ) -> Option<Delivery> {
+    flush_pending_guarded(config, workspace_root, tag, timeout, ())
+}
+
+/// Keep the caller's exclusive queue ownership until the sender stops.
+/// A sender may still acknowledge a batch after the caller's timeout.
+#[must_use]
+pub(crate) fn flush_pending_guarded(
+    config: &ObservabilityConfig,
+    workspace_root: &Path,
+    tag: &str,
+    timeout: Duration,
+    guard: impl Send + 'static,
+) -> Option<Delivery> {
     let planned = plan(config, tag);
     if planned.is_empty() {
         return None;
@@ -325,7 +338,7 @@ pub fn flush_pending(
     let Some(busy) = Busy::acquire() else {
         return Some(Delivery::Queued);
     };
-    Some(flush(config, workspace_root, tag, planned, timeout, busy).delivery())
+    Some(flush(config, workspace_root, tag, planned, timeout, (busy, guard)).delivery())
 }
 
 /// Drain each planned exporter's queue on a private runtime and thread,
@@ -337,7 +350,7 @@ fn flush(
     tag: &str,
     planned: Vec<Planned>,
     timeout: Duration,
-    busy: Busy,
+    guard: impl Send + 'static,
 ) -> Report {
     let indices: Vec<usize> = planned.iter().map(|p| p.index).collect();
     let capacity = resolve_queue_capacity(config);
@@ -350,7 +363,7 @@ fn flush(
     let spawned = std::thread::Builder::new()
         .name(format!("{tag}-otlp-flush"))
         .spawn(move || {
-            let _busy = busy;
+            let _guard = guard;
             let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -629,6 +642,29 @@ mod tests {
         assert!(second.is_err());
         assert_eq!(queued(d.path(), 0), vec!["r:open"], "no record dropped or added");
         held.join().unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn a_timed_out_job_keeps_its_guard_until_the_sender_stops() {
+        use std::sync::mpsc::{channel, RecvTimeoutError, TryRecvError};
+
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let cfg = config(dir.path(), &endpoint, &dead_endpoint());
+        open_queue(dir.path(), TAG, 0, 100)
+            .push_durable(TelemetryEnvelope::new("host", record("r", "open")))
+            .unwrap();
+        let (guard, released) = channel::<()>();
+        assert_eq!(
+            flush_pending_guarded(&cfg, dir.path(), TAG, Duration::from_millis(100), guard),
+            Some(Delivery::Queued),
+        );
+        assert_eq!(released.try_recv(), Err(TryRecvError::Empty));
+        drop(listener);
+        assert_eq!(released.recv_timeout(T), Err(RecvTimeoutError::Disconnected));
+        assert_eq!(queued(dir.path(), 0), vec!["r:open"]);
     }
 
     /// #14129: the one-shot counterpart of `start` registers the global sink

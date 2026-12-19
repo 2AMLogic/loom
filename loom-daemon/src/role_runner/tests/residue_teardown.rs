@@ -32,6 +32,7 @@ fn tick(body: &str, timeout: Duration) -> (RoleTickOutcome, u32, Vec<ExitReq>) {
         Some(0.0),
         None,
         None,
+        &Default::default(),
         None,
         &mut crate::role_runner::launch::TickOutput::default(),
     );

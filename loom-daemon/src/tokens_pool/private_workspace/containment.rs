@@ -451,6 +451,7 @@ pub fn admit_new(
         owner,
         role,
         dispatch::ForgeNeed::of_role(role),
+        &Default::default(),
     );
     admit_selection(root, role, explicit, rejection, selection)
 }
@@ -541,6 +542,7 @@ pub fn admit_with(
 /// selection is held at a time; a candidate the preference walk passes over
 /// releases it (and its lease) before the walk moves on.
 pub struct Preparer<'a> {
+    pub(crate) maintenance: super::seat_reclaim::AdmissionBudget,
     root: PathBuf,
     kind: JobKind,
     issue: Option<u64>,
@@ -562,6 +564,7 @@ impl<'a> Preparer<'a> {
         model_for: ModelFor<'a>,
     ) -> Self {
         Self {
+            maintenance: Default::default(),
             root: root.to_owned(),
             kind,
             issue,
@@ -650,6 +653,7 @@ impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
             &self.owner,
             role,
             dispatch::ForgeNeed::of_role(role),
+            &self.maintenance,
         );
         self.note_seat_availability(&selection);
         let (admitted, selection, proof) =
@@ -677,6 +681,7 @@ impl crate::runtime_preference::ContainmentPreparer for Preparer<'_> {
             &admitted.role,
             dispatch::ForgeNeed::of_role(&admitted.role),
             self.barred,
+            &self.maintenance,
         );
         self.note_seat_availability(&selection);
         let selection = selection.map_err(|error| RuntimeRejection {

@@ -260,6 +260,15 @@ pub fn resolve_maintenance_window_secs(config: &ScratchReclaimConfig) -> Option<
         .map(|secs| secs.min(MAX_MAINTENANCE_WINDOW_SECS))
 }
 
+/// Extra time a job admission may spend on maintenance, after the master switch.
+#[must_use]
+pub fn enabled_maintenance_window(config: &ScratchReclaimConfig) -> Option<std::time::Duration> {
+    if !resolve_enabled(config) {
+        return None;
+    }
+    resolve_maintenance_window_secs(config).map(std::time::Duration::from_secs)
+}
+
 /// Resolve dry-run mode for [`crate::scratch_root_reaper::run_for`].
 /// The environment overrides config and the default is preview. An invalid
 /// environment value also selects preview.

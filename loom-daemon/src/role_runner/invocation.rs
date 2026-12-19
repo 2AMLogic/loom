@@ -305,6 +305,7 @@ impl RoleInvocationRunner for ScriptRoleInvocationRunner {
                     self.load_per_core_override,
                     backstop,
                     containment.take().map(|(selection, _)| selection),
+                    &containment.maintenance,
                     self.roll_resume.as_ref(),
                     &mut output,
                 )

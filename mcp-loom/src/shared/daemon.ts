@@ -206,23 +206,45 @@ export async function sendDaemonRequest(
       reject(error);
     };
 
-    // Settle on the FIRST complete newline-delimited response frame, mirroring
-    // the framing `sendDaemonStreamRequest` and the Rust CLI (main.rs:1477)
-    // already use. The daemon writes one `\n`-terminated JSON response per
-    // request line and then keeps the socket open for reuse — it never closes
-    // after answering — so waiting for `end` here would hang forever against
-    // the real daemon even though the response is already in `buffer` (#4043).
+    // New dispatch clients accept one bounded maintenance notice. Older
+    // daemons answer with only the final frame. Both frames may arrive together.
+    const started = performance.now();
+    let acceptsNotice = requestType === "DispatchSweep" &&
+      (request as { payload?: { maintenance_notice?: boolean } }).payload?.maintenance_notice === true;
+    const armTimer = (totalMs: number) => {
+      clearTimer();
+      timer = setTimeout(() => {
+        settleReject(new Error(
+          `Loom daemon did not respond within ${totalMs}ms at ${SOCKET_PATH} ` +
+          `(request type ${requestType})` + timeoutOutcomeNote(requestType, dispatchSweepIdempotencyKey)
+        ));
+      }, Math.max(0, totalMs - (performance.now() - started)));
+    };
+
     socket.on("data", (data) => {
       if (settled) return;
       buffer += data.toString();
-      const nl = buffer.indexOf("\n");
-      if (nl === -1) return; // frame not complete yet
-      const line = buffer.slice(0, nl);
-      try {
-        const response = JSON.parse(line);
-        settleResolve(response);
-      } catch (error) {
-        settleReject(new Error(`Failed to parse daemon response: ${error}`));
+      let nl: number;
+      while ((nl = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, nl);
+        buffer = buffer.slice(nl + 1);
+        try {
+          const response = JSON.parse(line);
+          if (acceptsNotice && response?.type === "DispatchMaintenanceWindow") {
+            const seconds = response.payload?.seconds;
+            // Mirrors scratch_reclaim::MAX_MAINTENANCE_WINDOW_SECS.
+            if (!Number.isSafeInteger(seconds) || seconds < 0 || seconds > 600) {
+              throw new Error("invalid dispatch maintenance window");
+            }
+            acceptsNotice = false;
+            armTimer(effectiveTimeout + seconds * 1000);
+            continue;
+          }
+          settleResolve(response);
+        } catch (error) {
+          settleReject(new Error(`Failed to parse daemon response: ${error}`));
+        }
+        return;
       }
     });
 
@@ -247,15 +269,7 @@ export async function sendDaemonRequest(
 
     // Arm the timer up front so it bounds the entire operation — connect,
     // write, and the wait for the response frame.
-    timer = setTimeout(() => {
-      settleReject(
-        new Error(
-          `Loom daemon did not respond within ${effectiveTimeout}ms at ${SOCKET_PATH} ` +
-            `(request type ${requestType})` +
-            timeoutOutcomeNote(requestType, dispatchSweepIdempotencyKey)
-        )
-      );
-    }, effectiveTimeout);
+    armTimer(effectiveTimeout);
 
     socket.connect(SOCKET_PATH, () => {
       socket.write(JSON.stringify(request));

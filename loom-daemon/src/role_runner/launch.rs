@@ -142,6 +142,7 @@ pub(super) fn run_role_with_timeout(
     load_per_core_override: Option<f64>,
     backstop: Option<crate::runtime_preference::Reservation>,
     contained: Option<crate::tokens_pool::private_workspace::dispatch::Selection>,
+    maintenance: &crate::tokens_pool::private_workspace::seat_reclaim::AdmissionBudget,
     resume: Option<&roll_resume::RoleRollResume>,
     output: &mut TickOutput,
 ) -> RoleTickOutcome {
@@ -191,6 +192,7 @@ pub(super) fn run_role_with_timeout(
             &format!("role-{role}-{}", uuid::Uuid::new_v4()),
             Some(role),
             crate::tokens_pool::private_workspace::dispatch::ForgeNeed::of_role(role),
+            maintenance,
         ),
     };
     let selection = match prepared {
@@ -812,6 +814,7 @@ mod tests {
             None,
             None,
             None,
+            &Default::default(),
             None,
             &mut crate::role_runner::launch::TickOutput::default(),
         );
@@ -850,6 +853,7 @@ mod tests {
             None,
             None,
             None,
+            &Default::default(),
             None,
             &mut crate::role_runner::launch::TickOutput::default(),
         );
@@ -919,6 +923,7 @@ mod tests {
             None,
             None,
             Some(selection),
+            &Default::default(),
             None,
             &mut crate::role_runner::launch::TickOutput::default(),
         );

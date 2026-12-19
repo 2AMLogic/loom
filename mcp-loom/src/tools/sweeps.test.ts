@@ -200,6 +200,7 @@ describe("buildDispatchSweepPayload", () => {
       workspace_root: null,
       force: false,
       dispatch_origin: "operator",
+      maintenance_notice: true,
     });
   });
 });

@@ -28,6 +28,7 @@ pub(crate) fn prepare(
     kind: &SweepKind,
     idempotency_key: Option<&str>,
     model: DispatchModel<'_>,
+    maintenance: crate::tokens_pool::private_workspace::seat_reclaim::AdmissionBudget,
 ) -> Result<Option<PreparedLaunch>> {
     let config = {
         let registry = registry
@@ -73,6 +74,7 @@ pub(crate) fn prepare(
             model.resolve_for_runtime(&config, kind, Some(runtime))
         }),
     );
+    containment.maintenance = maintenance;
     let admission = match crate::runtime_preference::resolve_for_dispatch_with(
         &config.workspace_root,
         "sweep-lifecycle",
@@ -106,6 +108,7 @@ pub(crate) fn prepare(
         } else {
             // Nothing was held: release any transient lease the walk took and
             // fall back to the unchanged preparation path.
+            let maintenance = std::mem::take(&mut containment.maintenance);
             drop(containment);
             let resolved = model.resolve(&config, kind, admission.admitted.as_ref());
             let selection = Selection::prepare_for_role(
@@ -120,6 +123,7 @@ pub(crate) fn prepare(
                 &owner,
                 Some("sweep-lifecycle"),
                 crate::tokens_pool::private_workspace::dispatch::ForgeNeed::of_kind(JobKind::Sweep),
+                &maintenance,
             )?;
             (selection, resolved)
         };
@@ -234,7 +238,8 @@ mod tests {
             &registry,
             &SweepKind::Issue(7),
             Some("same-key"),
-            DispatchModel::Request(None)
+            DispatchModel::Request(None),
+            Default::default(),
         )
         .unwrap()
         .is_none());

@@ -271,6 +271,7 @@ fn issue_dispatch(issue: u32, workspace_root: Option<&std::path::Path>) -> Reque
         depends_on: None,
         workspace_root: workspace_root.map(|root| root.to_string_lossy().into_owned()),
         force: false,
+        maintenance_notice: false,
         dispatch_origin: None,
     }
 }
@@ -1440,6 +1441,7 @@ fn test_handle_request_dispatch_sweep_accepts_prset() {
             depends_on: None,
             workspace_root: None,
             force: false,
+            maintenance_notice: false,
             dispatch_origin: None,
         },
         &ctx.terminal_manager,
@@ -1645,6 +1647,7 @@ async fn dispatch_sweep_nonblocking_burst_acks_well_under_the_client_deadline() 
                 None,
                 false,
                 crate::sweep_registry::DispatchOrigin::Unknown,
+                None,
             )
             .await
         }));
@@ -1759,6 +1762,7 @@ async fn list_sweeps_is_not_starved_behind_a_concurrent_dispatch_burst() {
                 None,
                 false,
                 crate::sweep_registry::DispatchOrigin::Unknown,
+                None,
             )
             .await
         }));
@@ -1921,12 +1925,11 @@ fn test_dispatch_sweep_deserializes_without_model_field() {
             idempotency_key,
             model,
             effort,
-            depends_on: _,
-            workspace_root: _,
-            force: _,
-            dispatch_origin: _,
+            maintenance_notice,
+            ..
         } => {
             assert!(matches!(kind, SweepKind::Issue(42)));
+            assert!(!maintenance_notice, "legacy clients expect a single reply");
             assert!(idempotency_key.is_none());
             assert!(model.is_none(), "absent model field must default to None");
             assert!(effort.is_none(), "absent effort field must default to None");
@@ -1945,6 +1948,7 @@ fn test_dispatch_sweep_serde_round_trip_with_model() {
         depends_on: None,
         workspace_root: None,
         force: false,
+        maintenance_notice: false,
         dispatch_origin: None,
     };
     let json = serde_json::to_string(&request).expect("serialize");
@@ -1955,10 +1959,7 @@ fn test_dispatch_sweep_serde_round_trip_with_model() {
             idempotency_key,
             model,
             effort,
-            depends_on: _,
-            workspace_root: _,
-            force: _,
-            dispatch_origin: _,
+            ..
         } => {
             assert!(matches!(kind, SweepKind::Issue(7)));
             assert_eq!(idempotency_key.as_deref(), Some("key-B"));
@@ -1979,6 +1980,7 @@ fn test_dispatch_sweep_serde_round_trip_without_model() {
         depends_on: None,
         workspace_root: None,
         force: false,
+        maintenance_notice: false,
         dispatch_origin: None,
     };
     let json = serde_json::to_string(&request).expect("serialize");
@@ -2017,6 +2019,7 @@ fn test_dispatch_sweep_serde_round_trip_with_effort() {
         depends_on: None,
         workspace_root: None,
         force: false,
+        maintenance_notice: false,
         dispatch_origin: None,
     };
     let json = serde_json::to_string(&request).expect("serialize");
@@ -2040,6 +2043,7 @@ fn test_dispatch_sweep_serde_round_trip_with_empty_effort() {
         depends_on: None,
         workspace_root: None,
         force: false,
+        maintenance_notice: false,
         dispatch_origin: None,
     };
     let json = serde_json::to_string(&request).expect("serialize");
@@ -2081,6 +2085,7 @@ fn test_dispatch_sweep_serde_round_trip_with_depends_on() {
         depends_on: Some(3726),
         workspace_root: None,
         force: false,
+        maintenance_notice: false,
         dispatch_origin: None,
     };
     let json = serde_json::to_string(&request).expect("serialize");

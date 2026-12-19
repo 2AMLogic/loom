@@ -1,4 +1,5 @@
 //! The selected account and its preparation lease travel together to spawn.
+use super::seat_reclaim::AdmissionBudget;
 use super::*;
 use std::cell::Cell;
 use std::os::fd::AsRawFd;
@@ -305,7 +306,17 @@ impl Selection {
         need: ForgeNeed,
     ) -> Result<Option<Self>> {
         let role = std::env::var("LOOM_ROLE").ok();
-        Self::prepare_for_role(root, runtime, model, kind, issue, owner, role.as_deref(), need)
+        Self::prepare_for_role(
+            root,
+            runtime,
+            model,
+            kind,
+            issue,
+            owner,
+            role.as_deref(),
+            need,
+            &AdmissionBudget::new(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -318,6 +329,7 @@ impl Selection {
         owner: &str,
         role: Option<&str>,
         need: ForgeNeed,
+        maintenance: &AdmissionBudget,
     ) -> Result<Option<Self>> {
         Self::prepare_with(
             root,
@@ -328,6 +340,7 @@ impl Selection {
             owner,
             SeatPolicy::Existing { role },
             need,
+            maintenance,
         )
     }
 
@@ -343,6 +356,7 @@ impl Selection {
         role: &str,
         need: ForgeNeed,
         host_only: Option<&str>,
+        maintenance: &AdmissionBudget,
     ) -> Result<Option<Self>> {
         let selection = Self::prepare_with(
             root,
@@ -353,6 +367,7 @@ impl Selection {
             owner,
             SeatPolicy::Idle { role, host_only },
             need,
+            maintenance,
         )?;
         // A launch without a selection can draw again in worker_spawn. Only
         // leave that choice open when the inventory has no private seats.
@@ -371,6 +386,7 @@ impl Selection {
     /// pins keep binding: they never walk. The winning proof is carried on
     /// the returned selection (#14626): admission consumes it through
     /// [`Selection::proof_for_admission`] instead of re-proving the seat.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_contained(
         root: &Path,
         model: Option<&str>,
@@ -379,6 +395,7 @@ impl Selection {
         owner: &str,
         role: &str,
         need: ForgeNeed,
+        maintenance: &AdmissionBudget,
     ) -> Result<Option<Self>> {
         Self::prepare_with(
             root,
@@ -389,6 +406,7 @@ impl Selection {
             owner,
             SeatPolicy::Contained { role },
             need,
+            maintenance,
         )
     }
 
@@ -403,7 +421,17 @@ impl Selection {
         owner: &str,
         need: ForgeNeed,
     ) -> Result<Option<Self>> {
-        Self::prepare_with(root, "codex", None, kind, issue, owner, SeatPolicy::Named(config), need)
+        Self::prepare_with(
+            root,
+            "codex",
+            None,
+            kind,
+            issue,
+            owner,
+            SeatPolicy::Named(config),
+            need,
+            &AdmissionBudget::new(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -416,6 +444,7 @@ impl Selection {
         owner: &str,
         policy: SeatPolicy<'_>,
         need: ForgeNeed,
+        maintenance: &AdmissionBudget,
     ) -> Result<Option<Self>> {
         export::check_runtime(root, issue, runtime)?;
         if runtime == "codex" {
@@ -457,8 +486,7 @@ impl Selection {
         use crate::runtime_preference::codex_guard;
 
         let try_idle_seats = matches!(policy, SeatPolicy::Idle { .. });
-        let mut maintenance_deadline = None;
-        let mut prepare = |name, profile: PathBuf| -> Result<Self> {
+        let prepare = |name, profile: PathBuf| -> Result<Self> {
             // Explicit pins may confirm a named launch. A conflicting pin
             // cannot substitute a different account before we take a lease.
             if let SeatPolicy::Named(config) = policy {
@@ -475,7 +503,7 @@ impl Selection {
                 owner,
                 need,
                 host_only,
-                &mut maintenance_deadline,
+                maintenance,
             )?;
             match policy {
                 // A guarded read-only reservation must already prove
@@ -642,7 +670,7 @@ impl Selection {
         owner: &str,
         need: ForgeNeed,
         host_only: Option<&str>,
-        maintenance_deadline: &mut Option<std::time::Instant>,
+        maintenance: &AdmissionBudget,
     ) -> Result<Self> {
         let mut selection = Self {
             name,
@@ -688,7 +716,8 @@ impl Selection {
         if state["State"]["Running"] != true {
             bail!("private account session is not running; workspace was not claimed");
         }
-        if !docker::idle(Some(&state), &config.container)? {
+        let window = maintenance.get_or_init(|| super::seat_reclaim::AdmissionWindow::new(root));
+        if !lease.idle_for_mutation(&config, Some(&state), Some(window.deadline()))? {
             return Err(
                 AccountBusy("private account session is busy; workspace was not claimed").into()
             );
@@ -696,15 +725,7 @@ impl Selection {
         // #17486: the seat's maintenance turn, if it is due one, runs here —
         // under this lease and idle proof, before the job begins — so the
         // verb runs between two jobs and this one is admitted right after.
-        docker::settle_previous_maintenance(&dir, &state)?;
-        super::seat_reclaim::admission_maintenance(
-            root,
-            &config,
-            &target,
-            &dir,
-            &state,
-            maintenance_deadline,
-        )?;
+        super::seat_reclaim::maintenance_turn(root, &config, &target, &dir, &state, window)?;
         let id = state["Id"].as_str().context("container ID missing")?;
         let mut job = lease::Job {
             owner: owner.into(),
@@ -1407,6 +1428,7 @@ mod tests {
                 "fixture",
                 "builder",
                 ForgeNeed::of_role("builder"),
+                &Default::default(),
             )
             .err()
             .expect("containment requires a matching private clone")
@@ -1472,6 +1494,7 @@ mod tests {
                 "fixture",
                 "builder",
                 ForgeNeed::of_role("builder"),
+                &Default::default(),
             )
             .err()
             .expect("containment requires a provisioned private clone")

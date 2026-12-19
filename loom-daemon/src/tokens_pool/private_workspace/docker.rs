@@ -1478,20 +1478,33 @@ fn clear_maintenance_launch(path: &Path) {
     }
 }
 
+pub(super) const SETTLE_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Reacquiring the account lease does not settle an earlier Docker request.
 /// Keep its launch authorization on disk across connection and host failures.
-pub(super) fn settle_previous_maintenance(dir: &Path, state: &Value) -> Result<()> {
+/// Returns true when settlement also proved the current container idle.
+pub(super) fn settle_previous_maintenance(
+    dir: &Path,
+    state: Option<&Value>,
+    admission_deadline: Option<Instant>,
+) -> Result<bool> {
     let path = dir.join(MAINTENANCE_LAUNCH);
-    let deadline = Instant::now() + Duration::from_secs(1);
-    let settle = || -> Result<()> {
+    let limit = Instant::now() + SETTLE_TIMEOUT;
+    let deadline = admission_deadline.map_or(limit, |deadline| deadline.min(limit));
+    let settle = || -> Result<bool> {
         match path.symlink_metadata() {
             Ok(meta) => anyhow::ensure!(meta.is_file(), "invalid maintenance launch record"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error.into()),
         }
         let pending: MaintenanceLaunch = serde_json::from_slice(&std::fs::read(&path)?)?;
         let id = pending.container_id.as_str();
-        if state["Id"] == id {
+        let same_container = state.filter(|state| state["Id"] == id);
+        if let Some(state) = same_container {
+            anyhow::ensure!(
+                state["State"]["Running"] == true,
+                "prior maintenance container is stopped"
+            );
             pending.prove_settled(deadline)?;
         } else {
             anyhow::ensure!(
@@ -1500,7 +1513,7 @@ pub(super) fn settle_previous_maintenance(dir: &Path, state: &Value) -> Result<(
             );
         }
         clear_maintenance_launch(&path);
-        Ok(())
+        Ok(same_container.is_some())
     };
     settle().map_err(|error| {
         let reason = if error.is::<docker_cli::DockerTimedOut>() || Instant::now() >= deadline {
@@ -1521,6 +1534,18 @@ pub(super) fn fake_boot_millis() -> u64 {
 
 #[cfg(test)]
 pub(super) const TEST_BOOT_ID: &str = "00000000-0000-0000-0000-000000000001";
+
+/// The clock is read before any mutating exec is submitted.
+#[derive(Debug)]
+pub(super) struct AdmissionClockUnavailable;
+
+impl std::fmt::Display for AdmissionClockUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("admission maintenance clock unavailable")
+    }
+}
+
+impl std::error::Error for AdmissionClockUnavailable {}
 
 /// Drive the verb against the inspected container ID. Older versions can
 /// still take a walk; admission sends one bounded request with no retry.
@@ -1573,7 +1598,8 @@ pub(super) fn seat_reclaim(
     };
     if let Some((target, dir)) = drive.admission {
         let worker_deadline = exec_deadline - reserve / 2;
-        let (boot_id, boot_ms) = container_boot_sample(id, worker_deadline)?;
+        let (boot_id, boot_ms) =
+            container_boot_sample(id, worker_deadline).context(AdmissionClockUnavailable)?;
         let runtime = time_left(worker_deadline, EXEC_TIMEOUT, "exec")?;
         let cutoff = boot_ms.saturating_add(runtime.as_millis() as u64) / 10 * 10;
         let expiry = cutoff.to_string();

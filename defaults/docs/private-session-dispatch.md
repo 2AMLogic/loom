@@ -362,22 +362,26 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   admission never preempts it and the verb never enters a volume a job is
   using. The reclaim gates are the walk's own — clean, published, unlocked,
   in-volume, past grace — and nothing here calls `prepare`.
-- **Bounded.** One deadline covers maintenance-specific credential lookup,
-  the bounded exec and the final idle proof, including across candidate seats
-  in an unpinned admission. Credential lookup uses the configured or default
-  daemon socket without process discovery. The watchdog kills and reaps the
+- **Bounded.** One deadline covers settlement of a previous launch,
+  maintenance-specific credential lookup, the bounded exec and the final idle
+  proof across all candidate seats in an unpinned admission. Credential
+  lookup uses the configured or default daemon socket without process discovery. The watchdog kills and reaps the
   reclaim process tree. The host saves the launch deadline and Linux boot
   ID in `seat-maintenance-launch.json`. The watchdog rejects a launch from a
   previous boot. After a lost result the host waits for the expiry or a boot
-  ID change and then rechecks idleness before preparing the job, even if the
-  setting is now off. This also recovers a seat whose Docker container kept
-  its ID across a reboot. A Docker timeout leaves the record in place for
-  the next attempt. If a legacy record has no boot ID and cannot settle,
+  ID change and then rechecks idleness before a job or session lifecycle
+  operation can mutate the volume, even if the setting is now off. This
+  also recovers a seat whose Docker container kept its ID across a reboot.
+  A Docker timeout leaves the record in place for the next attempt. If a
+  legacy record has no boot ID and cannot settle,
   an operator can replace the old container while retaining its volume with
   `accounts session stop` followed by `accounts session start`. The configured
   window is capped at 600 seconds. Admission requires an image that supports
   `seat-reclaim-clock --with-boot-id`. Older images retain the periodic
   walk's version-probed compatibility path.
+- **Dispatch acknowledgement.** The CLI and MCP add the window advertised by
+  the daemon to their ordinary dispatch timeout. Clients that expect a single
+  reply skip the optional turn and still have to settle any earlier launch.
 - **Recoverable.** Admission keeps the queued job's clone out of tree and
   whole-clone eviction. Reclaim's Git checks disable optional index locks.
   Removing a linked worktree during admission stages its checkout and then
@@ -389,8 +393,14 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   that turn. Periodic walks record and honor this cooldown even in a
   workspace with admission maintenance disabled, so two workspaces that
   share a seat respect each other's turns. A walk reports `skip(recent)`
-  while the record is current. Admission skips optional maintenance when
-  it cannot read or reserve the seat's turn.
+  while the record is current. If the admission clock probe fails before a
+  reclaim exec, the cooldown applies only to admissions. An idle walk can
+  still run the periodic verb on that image. Admission skips optional
+  maintenance when it cannot read or reserve the seat's turn.
+- **Standalone telemetry.** With OTLP enabled, `accounts session job` queues
+  the turn's span for the configured exporters and drains its per-seat queue
+  when the command finishes, including when preparation fails. Unsent spans
+  stay queued for the next enabled job in that workspace.
 - **Stopped seats stay operator-triggered.** Nothing here starts a container,
   execs into one that is down, or touches its volume: the walk still skips a
   stopped seat `skip(stopped)` and a present-but-exited one `skip(not-idle)`,

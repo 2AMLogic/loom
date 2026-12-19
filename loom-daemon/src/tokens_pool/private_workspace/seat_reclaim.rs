@@ -113,7 +113,7 @@
 //! A seat that is re-admitted job after job never qualifies for the pass
 //! above: the lease is held, so every walk skips it `busy` and its volume
 //! only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
-//! **opt-in and bounded** ([`admission_maintenance`]): with
+//! **opt-in and bounded** ([`maintenance_turn`]): with
 //! `autonomous.worktreeReaper.scratchReclaim.maintenanceWindowSecs` set, a
 //! job admission that has just taken the seat's lease and proven it running
 //! and idle — the moment between two jobs, when nothing can be preempted —
@@ -2041,6 +2041,9 @@ pub struct SeatMaintenance {
     /// The interval chosen by the workspace that reserved this turn.
     #[serde(default)]
     pub next_eligible_at_ms: Option<u64>,
+    /// A failed read-only admission probe backs off only other admissions.
+    #[serde(default)]
+    pub admission_probe_only: bool,
     /// That turn's outcome token ([`MaintenanceTurn::token`]).
     pub last_outcome: String,
 }
@@ -2137,23 +2140,34 @@ pub(super) fn read_maintenance(dir: &Path) -> anyhow::Result<Option<SeatMaintena
     Ok(Some(record))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TurnSource {
+    Admission,
+    Walk,
+}
+
 /// Reserve the seat's next eligible time before launching any work. Every
 /// workspace uses the same record under the seat's exclusive account lease.
 pub(super) fn reserve_turn(
     dir: &Path,
     min_interval_secs: u64,
+    source: TurnSource,
 ) -> Result<SeatMaintenance, SeatSkip> {
     let record = read_maintenance(dir).map_err(|error| {
         SeatSkip::Other(format!("could not read seat maintenance record: {error}"))
     })?;
     let now = crate::tokens_pool::session_hold::now_unix_ms();
-    if !turn_due(record.as_ref(), now, min_interval_secs) {
+    let relevant = record
+        .as_ref()
+        .filter(|record| source == TurnSource::Admission || !record.admission_probe_only);
+    if !turn_due(relevant, now, min_interval_secs) {
         return Err(SeatSkip::Recent);
     }
     let reservation = SeatMaintenance {
         schema_version: 1,
         last_turn_at_ms: now,
         next_eligible_at_ms: Some(now.saturating_add(min_interval_secs.saturating_mul(1000))),
+        admission_probe_only: false,
         last_outcome: "started".into(),
     };
     super::save(&dir.join(MAINTENANCE), &reservation).map_err(|error| {
@@ -2168,6 +2182,44 @@ pub(super) fn finish_turn(dir: &Path, mut record: SeatMaintenance, token: &str) 
         log::warn!(
             "private_workspace seat_reclaim: could not update the reserved turn ({error:#})"
         );
+    }
+}
+
+/// Shared by settlement and every optional turn in a single admission.
+pub(crate) type AdmissionBudget = std::cell::OnceCell<AdmissionWindow>;
+
+pub(crate) struct AdmissionWindow {
+    deadline: std::cell::OnceCell<Instant>,
+    pub(crate) window: Option<Duration>,
+    min_interval_secs: u64,
+}
+
+impl AdmissionWindow {
+    /// Begin timing on first use under a seat lease. Ordinary dispatch work
+    /// before that lease cannot consume the proof budget on every retry.
+    pub(super) fn deadline(&self) -> Instant {
+        *self
+            .deadline
+            .get_or_init(|| Instant::now() + self.window.unwrap_or(super::docker::SETTLE_TIMEOUT))
+    }
+
+    /// Old IPC clients expect one reply within their ordinary ack timeout.
+    pub(crate) fn settlement_only() -> Self {
+        Self {
+            deadline: Default::default(),
+            window: None,
+            min_interval_secs: 0,
+        }
+    }
+
+    pub(crate) fn new(workspace: &Path) -> Self {
+        let scratch = crate::scratch_reclaim::read_scratch_reclaim_config(workspace);
+        let window = crate::scratch_reclaim::enabled_maintenance_window(&scratch);
+        Self {
+            deadline: Default::default(),
+            window,
+            min_interval_secs: crate::scratch_reclaim::resolve_min_interval_secs(&scratch),
+        }
     }
 }
 
@@ -2189,39 +2241,30 @@ pub(super) fn maintenance_turn(
     target: &super::Target,
     dir: &Path,
     state: &serde_json::Value,
-    admission_deadline: &mut Option<Instant>,
+    admission: &AdmissionWindow,
 ) -> anyhow::Result<MaintenanceTurn> {
     use crate::observability::ops::reaper;
 
-    let scratch = crate::scratch_reclaim::read_scratch_reclaim_config(workspace);
-    if !crate::scratch_reclaim::resolve_enabled(&scratch) {
-        return Ok(MaintenanceTurn::Off);
-    }
-    let Some(secs) = crate::scratch_reclaim::resolve_maintenance_window_secs(&scratch) else {
+    let Some(window) = admission.window else {
         return Ok(MaintenanceTurn::Off);
     };
-    let min_interval_secs = crate::scratch_reclaim::resolve_min_interval_secs(&scratch);
-    let window = Duration::from_secs(secs).min(super::docker::EXEC_TIMEOUT);
-    // Start the extra-delay budget at the first due turn, before any
-    // maintenance-specific lookup. An unpinned admission carries this same
-    // deadline across candidate seats, never granting each a full window.
     let started = Instant::now();
-    let deadline = admission_deadline.unwrap_or(started + window);
+    let deadline = admission.deadline();
     if started >= deadline {
         return Ok(MaintenanceTurn::Off);
     }
-    let reservation = match reserve_turn(dir, min_interval_secs) {
-        Ok(record) => record,
-        Err(SeatSkip::Recent) => return Ok(MaintenanceTurn::Recent),
-        Err(skip) => {
-            log::warn!(
-                "private_workspace seat_reclaim: skipping optional maintenance for {}: {skip}",
-                config.account
-            );
-            return Ok(MaintenanceTurn::Failed(skip));
-        }
-    };
-    admission_deadline.get_or_insert(deadline);
+    let mut reservation =
+        match reserve_turn(dir, admission.min_interval_secs, TurnSource::Admission) {
+            Ok(record) => record,
+            Err(SeatSkip::Recent) => return Ok(MaintenanceTurn::Recent),
+            Err(skip) => {
+                log::warn!(
+                    "private_workspace seat_reclaim: skipping optional maintenance for {}: {skip}",
+                    config.account
+                );
+                return Ok(MaintenanceTurn::Failed(skip));
+            }
+        };
     let VerbWindows {
         max_age_secs,
         clone_max_age_secs,
@@ -2238,6 +2281,9 @@ pub(super) fn maintenance_turn(
         &auth,
         super::docker::SeatReclaimDrive::admission(state, deadline, target, dir),
     );
+    reservation.admission_probe_only = result
+        .as_ref()
+        .is_err_and(|error| error.is::<super::docker::AdmissionClockUnavailable>());
     let elapsed = started.elapsed();
     let image = state["Config"]["Image"].as_str();
     let (turn, refusal) = match result {
@@ -2312,21 +2358,6 @@ pub(super) fn maintenance_turn(
         return Err(error);
     }
     Ok(turn)
-}
-
-/// Called under the admission's exclusive lease and initial idle proof.
-/// The drive's fresh proof after uncertain exec results binds to the same
-/// container identity; an unproven seat refuses preparation.
-pub(super) fn admission_maintenance(
-    workspace: &Path,
-    config: &super::Config,
-    target: &super::Target,
-    dir: &Path,
-    state: &serde_json::Value,
-    deadline: &mut Option<Instant>,
-) -> anyhow::Result<()> {
-    maintenance_turn(workspace, config, target, dir, state, deadline)?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -5909,8 +5940,15 @@ exec sleep 15
         let mut out = None;
         let logs = crate::test_log_capture::capture_logs(|| {
             out = Some(capture(|| {
-                maintenance_turn(workspace, config, &config.primary(), dir, state, &mut None)
-                    .unwrap()
+                maintenance_turn(
+                    workspace,
+                    config,
+                    &config.primary(),
+                    dir,
+                    state,
+                    &AdmissionWindow::new(workspace),
+                )
+                .unwrap()
             }));
         });
         let (turn, spans) = out.unwrap();
@@ -5943,6 +5981,7 @@ exec sleep 15
             schema_version: 1,
             last_turn_at_ms: at_ms,
             next_eligible_at_ms: None,
+            admission_probe_only: false,
             last_outcome: "reclaimed".into(),
         };
         assert!(!turn_due(Some(&record(now)), now, 1800));
@@ -5960,7 +5999,7 @@ exec sleep 15
         assert!(read_maintenance(temp.path()).unwrap().is_none());
         std::fs::write(temp.path().join(MAINTENANCE), "{not json").unwrap();
         assert!(read_maintenance(temp.path()).is_err());
-        assert!(reserve_turn(temp.path(), 1800).is_err());
+        assert!(reserve_turn(temp.path(), 1800, TurnSource::Walk).is_err());
     }
 
     /// AC #17486: with the setting absent, an admission is exactly what it
@@ -5980,17 +6019,18 @@ exec sleep 15
             anyhow::bail!("no Docker call is expected: {args:?}")
         }));
         let logs = crate::test_log_capture::capture_logs(|| {
-            let ((), spans) = capture(|| {
-                admission_maintenance(
+            let (turn, spans) = capture(|| {
+                maintenance_turn(
                     &workspace,
                     &config,
                     &config.primary(),
                     &dir,
                     &state,
-                    &mut None,
+                    &AdmissionWindow::new(&workspace),
                 )
                 .unwrap()
             });
+            assert_eq!(turn, MaintenanceTurn::Off);
             assert!(spans.spans.is_empty(), "{:?}", spans.spans);
         });
         assert_eq!(calls.get(), 0);
@@ -6034,8 +6074,15 @@ exec sleep 15
             let mut out = None;
             let logs = crate::test_log_capture::capture_logs(|| {
                 out = Some(capture(|| {
-                    maintenance_turn(&workspace, &config, &config.primary(), dir, &state, &mut None)
-                        .unwrap()
+                    maintenance_turn(
+                        &workspace,
+                        &config,
+                        &config.primary(),
+                        dir,
+                        &state,
+                        &AdmissionWindow::new(&workspace),
+                    )
+                    .unwrap()
                 }));
             });
             let (turn, spans) = out.unwrap();
@@ -6148,8 +6195,15 @@ exec sleep 15
             Ok((true, a_report_that_freed_scratch()))
         }));
         assert!(matches!(
-            maintenance_turn(&workspace, &config, &config.primary(), &dir, &state, &mut None)
-                .unwrap(),
+            maintenance_turn(
+                &workspace,
+                &config,
+                &config.primary(),
+                &dir,
+                &state,
+                &AdmissionWindow::new(&workspace)
+            )
+            .unwrap(),
             MaintenanceTurn::Ran(_)
         ));
         assert!((std::time::Duration::from_secs(597)..std::time::Duration::from_secs(600))
@@ -6220,8 +6274,15 @@ exec sleep 15
         );
 
         let (again, spans) = capture(|| {
-            maintenance_turn(&workspace, &config, &config.primary(), &dir, &state, &mut None)
-                .unwrap()
+            maintenance_turn(
+                &workspace,
+                &config,
+                &config.primary(),
+                &dir,
+                &state,
+                &AdmissionWindow::new(&workspace),
+            )
+            .unwrap()
         });
         assert_eq!(again, MaintenanceTurn::Recent);
         assert!(spans.spans.is_empty());
@@ -6270,8 +6331,15 @@ exec sleep 15
         assert_eq!(argv.borrow().len(), 1, "admission does not probe the version or retry");
 
         let (again, spans) = capture(|| {
-            maintenance_turn(&workspace, &config, &config.primary(), &dir, &state, &mut None)
-                .unwrap()
+            maintenance_turn(
+                &workspace,
+                &config,
+                &config.primary(),
+                &dir,
+                &state,
+                &AdmissionWindow::new(&workspace),
+            )
+            .unwrap()
         });
         assert_eq!(again, MaintenanceTurn::Recent);
         assert!(spans.spans.is_empty());

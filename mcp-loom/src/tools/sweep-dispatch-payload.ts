@@ -23,6 +23,7 @@ export interface DispatchSweepArgs extends DispatchOptions {
 export function buildDispatchSweepPayload(args: DispatchSweepArgs): Record<string, unknown> {
   return {
     kind: args.kind,
+    maintenance_notice: true,
     idempotency_key: args.idempotency_key ?? null,
     // Issue #3477 (Phase 1): optional model override. `null` (the
     // default) means the daemon emits NO --model flag and the spawned

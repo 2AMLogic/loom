@@ -119,23 +119,48 @@ pub(crate) async fn query_daemon_bounded(
     let (reader, mut writer) = stream.into_split();
 
     let request_json = serde_json::to_string(request)?;
-    let roundtrip = async move {
+    let started = tokio::time::Instant::now();
+    let mut lines = BufReader::new(reader).lines();
+    let first = async {
         writer.write_all(request_json.as_bytes()).await?;
         writer.write_all(b"\n").await?;
         writer.flush().await?;
-
-        let mut lines = BufReader::new(reader).lines();
-        let line = lines
-            .next_line()
-            .await?
-            .ok_or_else(|| anyhow!("daemon closed the connection without responding"))?;
-        let response: Response = serde_json::from_str(&line)?;
-        Ok::<Response, anyhow::Error>(response)
+        read_reply(&mut lines).await
     };
-
-    tokio::time::timeout(timeout, roundtrip)
+    let response = tokio::time::timeout(timeout, first)
         .await
-        .map_err(|_| anyhow!("round-trip timed out after {}s", timeout.as_secs()))?
+        .map_err(|_| anyhow!("round-trip timed out after {}s", timeout.as_secs()))??;
+    if let (
+        Request::DispatchSweep {
+            maintenance_notice: true,
+            ..
+        },
+        Response::DispatchMaintenanceWindow { seconds },
+    ) = (request, &response)
+    {
+        anyhow::ensure!(
+            *seconds <= crate::scratch_reclaim::MAX_MAINTENANCE_WINDOW_SECS,
+            "invalid dispatch maintenance window"
+        );
+        let total = timeout.saturating_add(Duration::from_secs(*seconds));
+        return tokio::time::timeout(
+            total.saturating_sub(started.elapsed()),
+            read_reply(&mut lines),
+        )
+        .await
+        .map_err(|_| anyhow!("dispatch round-trip timed out after {}s", total.as_secs()))?;
+    }
+    Ok(response)
+}
+
+async fn read_reply(
+    lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+) -> Result<Response> {
+    let line = lines
+        .next_line()
+        .await?
+        .ok_or_else(|| anyhow!("daemon closed the connection without responding"))?;
+    Ok(serde_json::from_str(&line)?)
 }
 
 /// Total budget for the root request, from connect through the complete reply.

@@ -830,6 +830,7 @@ async fn handle_client(
             workspace_root,
             force,
             dispatch_origin,
+            maintenance_notice,
         } = request
         {
             let response = dispatch_sweep_nonblocking(
@@ -845,6 +846,7 @@ async fn handle_client(
                 force,
                 // #11444: absent on the wire records `unknown`, never `operator`.
                 crate::sweep_registry::DispatchOrigin::from_request(dispatch_origin),
+                maintenance_notice.then_some(&mut writer),
             )
             .await;
             let response_json = serde_json::to_string(&response)?;
@@ -2595,6 +2597,7 @@ fn handle_request(
             workspace_root,
             force,
             dispatch_origin,
+            ..
         } => {
             // Shared with `dispatch_sweep_nonblocking` (#15850): the
             // rate-limit breaker, then dispatch-only registry resolution.

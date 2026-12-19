@@ -448,21 +448,16 @@ request (`resolve_cli_dispatch_workspace` in `main.rs`). This is what makes
 daemon's own seeded default points elsewhere. A cwd outside every registered
 root leaves `--workspace` unset, and the daemon-side resolution above applies.
 
-**Bounded ack timeout (never hangs).** The CLI waits at most **30s** for the
-daemon to ack the dispatch, then exits **nonzero** with a clear
-`Daemon did not ack the dispatch within 30s (...) — is loom-daemon running?`
-message rather than blocking. The 30s default mirrors the `mcp__loom__dispatch_sweep`
-tool's own `DISPATCH_TIMEOUT_MS` for the identical IPC call, and exists because
-`SweepRegistry::dispatch()` does real synchronous work *before* it acks — a
-blocking `gh issue edit` label flip, up to a 2s dispatch stagger, and up to a 5s
-token-name capture window — so a legitimate, successful dispatch can take several
-seconds to ack. A tighter bound (the original 5s) would false-report those real
-successes as `did not ack`. Operators on a slow forge or a heavily-loaded daemon
-can *raise* the bound with `LOOM_DAEMON_IPC_TIMEOUT_MS=<ms>` (the same env var
-`mcp-loom` honors); it only ever raises above the 30s floor, never lowers it (a
-lower value would reintroduce the false negative). The timeout is always a
-bounded, finite value: the MCP `dispatch_sweep` path once wedged for **1800s**
-(#3945), and this command must never reproduce that hang.
+**Dispatch acknowledgement timeout.** The CLI and MCP wait 30 seconds for the
+daemon to prepare the seat, claim the issue and start the child. A positive
+`LOOM_DAEMON_IPC_TIMEOUT_MS` can raise this initial timeout. When the target
+workspace enables admission maintenance, the daemon sends one
+`DispatchMaintenanceWindow` frame with the effective window in seconds.
+Both clients add that duration to the original deadline and keep waiting for
+the final dispatch result on the same connection. A 60-second maintenance
+window gives a default total of 90 seconds. Legacy clients receive a single
+reply and skip the optional turn. A timeout can occur after the daemon has
+accepted work. Check the sweep registry before retrying.
 
 **Replaces the hand-rolled pattern.** Before #3952 the only non-MCP alternative
 was to reproduce the daemon's dispatch by hand — flip the label, export
@@ -10245,8 +10240,8 @@ what the mirror lacks. Either window at `0` is that eviction's off switch.
 the periodic pass keeps finding busy (#17486): the longest a job admission
 waits for one turn of the same reclaim verb, between two jobs, before it
 admits the job. Off by default and gated by the master reclaim switch. A
-single deadline covers maintenance lookup, execution, and idle verification
-across candidate seats. An in-container watchdog terminates and reaps the
+single deadline covers settlement of previous launches, maintenance lookup,
+execution, and idle verification across candidate seats. An in-container watchdog terminates and reaps the
 verb's process tree before the window expires (`abandoned`), allowing
 admission after a fresh idle proof. The periodic walk and admission share the
 per-seat `minIntervalSecs` cooldown. Stopped seats remain operator-triggered.

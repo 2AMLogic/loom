@@ -24,6 +24,7 @@ fn build_dispatch_request(
     force: bool,
 ) -> Request {
     Request::DispatchSweep {
+        maintenance_notice: true,
         kind: SweepKind::Issue(issue),
         // The daemon derives its own idempotency key from the issue when this is
         // absent; an operator dispatching by hand has no key to supply.
@@ -251,13 +252,8 @@ pub async fn handle_dispatch_command(
             std::process::exit(1);
         }
         Err(e) => {
-            eprintln!(
-                "Daemon did not ack the dispatch within {}s ({e}) — is loom-daemon running?",
-                ack_timeout.as_secs()
-            );
-            eprintln!();
-            eprintln!("Start it with:");
-            eprintln!("  ./.loom/scripts/cli/loom-daemon-start.sh");
+            eprintln!("Daemon did not acknowledge the dispatch ({e}).");
+            eprintln!("Check the sweep registry before retrying. The daemon may have accepted it.");
             std::process::exit(1);
         }
     }
@@ -302,6 +298,7 @@ mod dispatch_tests {
                 workspace_root,
                 force,
                 dispatch_origin,
+                ..
             } => {
                 assert_eq!(kind, SweepKind::Issue(3952));
                 assert_eq!(idempotency_key, None);
@@ -609,6 +606,55 @@ mod dispatch_tests {
         let result = query_daemon_bounded(&socket_path, &request, Duration::from_millis(500)).await;
 
         assert!(result.is_err(), "expected a connect error, got {result:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dispatch_notice_allows_one_slow_successful_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let request = BufReader::new(reader)
+                .lines()
+                .next_line()
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                serde_json::from_str(&request),
+                Ok(Request::DispatchSweep {
+                    maintenance_notice: true,
+                    ..
+                })
+            ));
+            writer
+                .write_all(
+                    b"{\"type\":\"DispatchMaintenanceWindow\",\"payload\":{\"seconds\":1}}\n",
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            let reply = Response::SweepDispatched {
+                sweep_id: "maintained".into(),
+                pid: 42,
+                token_name: "alice".into(),
+                log_path: "job.log".into(),
+            };
+            writer
+                .write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes())
+                .await
+                .unwrap();
+        });
+        let request = build_dispatch_request(17486, None, None, None, None, false);
+        let response = query_daemon_bounded(&socket, &request, Duration::from_millis(250))
+            .await
+            .unwrap();
+        assert!(
+            matches!(response, Response::SweepDispatched { sweep_id, .. } if sweep_id == "maintained")
+        );
+        server.await.unwrap();
     }
 
     /// The documented middle case (issue #3952 review): a **legitimate, slow**
