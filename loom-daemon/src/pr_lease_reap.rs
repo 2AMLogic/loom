@@ -90,6 +90,9 @@ pub const REASON_SPAWN_FAILED: &str = "spawn_failed";
 /// The Judge's fresh admission probe found that no review was eligible.
 pub const REASON_ALREADY_JUDGED: &str = "already_judged";
 
+/// The Judge lost the lease claim to a peer before reviewing.
+pub const REASON_CLAIMED: &str = "claimed";
+
 /// Whether a reap `reason` says the run was stopped by its launch, provider,
 /// sandbox or admission gate. Such a pass reviewed nothing the PR is
 /// answerable for, so a Judge's reap writes no no-verdict
@@ -107,6 +110,7 @@ pub fn reason_never_reviewed(reason: &str) -> bool {
             | REASON_PROBE_FAILED
             | REASON_SPAWN_FAILED
             | REASON_ALREADY_JUDGED
+            | REASON_CLAIMED
             | crate::session_exec::refusal::SEAT_BUSY_REASON
     )
 }

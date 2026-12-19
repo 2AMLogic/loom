@@ -1475,7 +1475,7 @@ fn a_judge_step_that_never_started_writes_no_no_verdict_record() {
     use crate::cli::pr_lease::backstop::reaped_release_fields;
     use crate::cli::pr_lease::Role;
     use crate::pr_lease_reap::{
-        REASON_ALREADY_JUDGED, REASON_LAUNCH_REJECTED, REASON_PROBE_FAILED,
+        REASON_ALREADY_JUDGED, REASON_CLAIMED, REASON_LAUNCH_REJECTED, REASON_PROBE_FAILED,
         REASON_PROVIDER_EXHAUSTED, REASON_RATE_LIMITED, REASON_SANDBOX_UNAVAILABLE,
         REASON_SPAWN_FAILED, REASON_TIMEOUT,
     };
@@ -1546,6 +1546,17 @@ fn a_judge_step_that_never_started_writes_no_no_verdict_record() {
         REASON_TIMEOUT
     );
     assert_eq!(reason(StepEnd::Cancelled, line.as_ref(), false, None, false, fast), "cancelled");
+    let claimed =
+        parse_outcome_line("LOOM_STEP_OUTCOME role=judge target=7 class=refused reason=claimed");
+    assert_eq!(
+        reason(StepEnd::Exited(Some(0)), claimed.as_ref(), false, None, false, slow),
+        REASON_CLAIMED
+    );
+    assert_eq!(judge_admission_stop(StepRole::Doctor, exit78, claimed.as_ref()), None);
+    assert_eq!(
+        reason(StepEnd::TimedOut, claimed.as_ref(), false, None, false, slow),
+        REASON_TIMEOUT
+    );
     let crashed =
         parse_outcome_line("LOOM_STEP_OUTCOME role=judge target=7 class=failed reason=crashed");
     assert_eq!(
@@ -1634,6 +1645,7 @@ fn a_judge_step_that_never_started_writes_no_no_verdict_record() {
         REASON_SANDBOX_UNAVAILABLE,
         REASON_PROBE_FAILED,
         REASON_ALREADY_JUDGED,
+        REASON_CLAIMED,
         REASON_SPAWN_FAILED,
     ] {
         assert!(!recorded(r), "{r} must not stamp a record");

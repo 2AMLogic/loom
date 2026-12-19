@@ -46,7 +46,8 @@
 //! rewrites the records themselves to `verdict=cleared` — the release for a
 //! hold whose cause (a runtime fault, say) is fixed without touching the PR.
 //! Removing and re-adding the same label leaves the set — and the hold —
-//! unchanged: to force a re-review of an unchanged PR, push, or run the Judge
+//! unchanged unless the operator releases a per-head hold. To force a
+//! re-review of an unchanged PR, push, or run the Judge
 //! with [`DISABLE_ENV`]`=0`. A pass whose head still has a check run in
 //! progress that started within [`PENDING_EXEMPT_HOURS`], or a legacy commit
 //! status pending that long, is not recorded (CI settling changes neither
@@ -97,7 +98,9 @@
 //! line. The label is the hold: no role draws a `loom:operator` PR. The
 //! daemon lifts its own hold when the head moves or when the head's CI state
 //! changes ([`hold_release`]), which buys one more look; time alone never
-//! does, and a human removing the label does too. The count is not reset at
+//! does, and a human removing the label does too. Once the label is gone,
+//! records through that hold's timestamp stop contributing to the windowed
+//! cooldown. They still feed the per-head bound. The count is not reset at
 //! a head except through `backstop-clear`, which rewrites the records inside
 //! `WINDOW_HOURS`; an older record at the same head survives it.
 
@@ -907,7 +910,95 @@ pub fn hold(
     (best.0 > now).then_some(best)
 }
 
-/// [`hold_until`] over trusted REST comment objects (`body`, `updated_at`).
+type CommentRow<'a> = (u64, DateTime<Utc>, &'a str);
+
+/// The trusted lease and hold rows use the same timestamps and ids as the
+/// full comment thread available to the dispatcher.
+fn lease_comments(
+    rows: &[crate::sweep_registry::step_lease_owner::RoleLeaseRow],
+) -> impl Iterator<Item = CommentRow<'_>> + Clone {
+    rows.iter()
+        .map(|row| (row.id, row.updated_at, row.body.as_str()))
+}
+
+/// Read confirmed daemon Judge misses once per host, dispatch and head,
+/// including records written before release began coalescing lease rows.
+fn release_records<'a>(
+    rows: impl Iterator<Item = CommentRow<'a>>,
+) -> Vec<(u64, DateTime<Utc>, NoVerdict)> {
+    use crate::sweep_registry::step_lease_owner::role_lease_fields;
+    use crate::verdict_gate::independent::JUDGE_STEP_PREFIX;
+
+    let mut records: Vec<_> = rows
+        .filter_map(|(id, at, body)| Some((id, at, parse(body)?, body)))
+        .collect();
+    records.sort_unstable_by_key(|(id, at, _, _)| (*at, *id));
+
+    let mut seen = std::collections::HashSet::new();
+    records
+        .into_iter()
+        .filter_map(|(id, at, record, body)| {
+            if record.role == PassRole::Judge && record.refused.is_none() {
+                if let Some(fields) = role_lease_fields(body) {
+                    if fields.sweep.starts_with(JUDGE_STEP_PREFIX)
+                        && !seen.insert((fields.host, fields.sweep, record.head.clone()))
+                    {
+                        return None;
+                    }
+                }
+            }
+            Some((id, at, record))
+        })
+        .collect()
+}
+
+pub(crate) fn records_from_lease_rows(
+    rows: &[crate::sweep_registry::step_lease_owner::RoleLeaseRow],
+) -> Vec<(DateTime<Utc>, NoVerdict)> {
+    release_records(lease_comments(rows))
+        .into_iter()
+        .map(|(_, at, record)| (at, record))
+        .collect()
+}
+
+fn hold_from_rows<'a, S: AsRef<str>>(
+    rows: impl Iterator<Item = CommentRow<'a>> + Clone,
+    head: &str,
+    labels: &[S],
+    now: DateTime<Utc>,
+) -> Option<(DateTime<Utc>, Option<String>)> {
+    // Once the operator label is gone, the newest hold at this head buys one
+    // more look. Earlier records still count toward the per-head bound; only
+    // the windowed cooldown starts afresh. Use the id to break timestamp ties
+    // when the last pass and the hold were written in the same forge second.
+    let cutoff = if human_hold_in(labels).is_none() {
+        rows.clone()
+            .filter(|(_, _, body)| {
+                parse_hold(body).is_some_and(|hold| head.eq_ignore_ascii_case(&hold.head))
+            })
+            .max_by_key(|(id, _, _)| *id)
+            .map(|(id, at, _)| (at, id))
+    } else {
+        None
+    };
+    let records: Vec<_> = release_records(rows)
+        .into_iter()
+        .filter(|(id, at, _)| cutoff.is_none_or(|cutoff| (*at, *id) > cutoff))
+        .map(|(_, at, record)| (at, record))
+        .collect();
+    hold(&records, head, &label_digest(labels), now)
+}
+
+pub(crate) fn hold_from_lease_rows(
+    rows: &[crate::sweep_registry::step_lease_owner::RoleLeaseRow],
+    head: &str,
+    labels: &[String],
+    now: DateTime<Utc>,
+) -> Option<(DateTime<Utc>, Option<String>)> {
+    hold_from_rows(lease_comments(rows), head, labels, now)
+}
+
+/// [`hold_until`] over trusted REST comment objects (`id`, `body`, `updated_at`).
 #[must_use]
 pub fn hold_from_comments(
     comments: &[Value],
@@ -915,15 +1006,13 @@ pub fn hold_from_comments(
     labels: &[&str],
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
-    let records: Vec<(DateTime<Utc>, NoVerdict)> = comments
-        .iter()
-        .filter_map(|c| {
-            let record = parse(c.get("body")?.as_str()?)?;
-            let when = DateTime::parse_from_rfc3339(c.get("updated_at")?.as_str()?).ok()?;
-            Some((when.with_timezone(&Utc), record))
-        })
-        .collect();
-    hold_until(&records, head, &label_digest(labels), now)
+    let rows = comments.iter().filter_map(|c| {
+        let id = c.get("id").and_then(Value::as_u64).unwrap_or_default();
+        let body = c.get("body")?.as_str()?;
+        let when = DateTime::parse_from_rfc3339(c.get("updated_at")?.as_str()?).ok()?;
+        Some((id, when.with_timezone(&Utc), body))
+    });
+    hold_from_rows(rows, head, labels, now).map(|(until, _)| until)
 }
 
 // ---------------------------------------------------------------------------

@@ -139,10 +139,11 @@ pub(crate) const EXIT_PEER: i32 = 4;
 /// `--watch-pid`/`--sweep-id`, #13132). The lease is untouched.
 pub(crate) const EXIT_MISMATCH: i32 = 8;
 
-/// Dead (released, expired or standdown) lease records of one host kept per PR
-/// when a new claim prunes (#13245); the rest are deleted so a PR or issue
-/// redrawn many times cannot approach the forge's per-thread comment cap.
+/// The number of disposable dead records kept per host when a claim prunes
+/// (#13245). Confirmed no-change records are retained for the per-head bound.
 pub(crate) const KEEP_DEAD_RECORDS: usize = 3;
+
+const UNKNOWN_SWEEP: &str = "pr-lease-unknown";
 
 /// Bounded read retries (mirrors `LEASE_ORDER_OWN_COMMENT_MAX_ATTEMPTS`).
 const READ_ATTEMPTS: u32 = 3;
@@ -405,6 +406,39 @@ pub(crate) fn lease_head(body: &str) -> Option<String> {
     Some(head.to_ascii_lowercase())
 }
 
+/// The one row that can record this pass at `head`. An expired and a
+/// reacquired lease can both need release. Prefer a pinned row with the
+/// dispatch runtime, then the earliest claim. A pass already recorded at
+/// this head needs only lease cleanup.
+fn release_record_row(rows: &[RoleLeaseRow], me: &Identity, head: &str) -> Option<u64> {
+    let mut candidate = None;
+    for row in rows {
+        match parse_record(&row.body) {
+            Some(Record::Lease(who)) if who == *me => {
+                let pin = lease_head(&row.body);
+                if pin
+                    .as_deref()
+                    .is_none_or(|sha| sha.eq_ignore_ascii_case(head))
+                {
+                    let order = (pin.is_some(), who.runtime.is_some(), std::cmp::Reverse(row.id));
+                    candidate = candidate.max(Some(order));
+                }
+            }
+            Some(Record::Released(who))
+                if who == *me
+                    && me.sweep != UNKNOWN_SWEEP
+                    && crate::judge_backstop::parse(&row.body).is_some_and(|pass| {
+                        pass.refused.is_none() && pass.head.eq_ignore_ascii_case(head)
+                    }) =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    candidate.map(|(_, _, id)| id.0)
+}
+
 /// A live lease: in-TTL by its forge `updated_at`, not followed by a yield
 /// record from the same identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -449,8 +483,9 @@ pub(crate) fn live_leases(
 
 /// Comment ids a new claim from `host` may delete (#13245): that host's own
 /// dead records beyond the newest `keep`. Dead = released, a lease past `ttl`,
-/// or a yield whose identity has no unexpired lease. A live lease, another
-/// host's record and the newest `keep` dead ones are never listed. Pure.
+/// or a yield whose identity has no unexpired lease. Live leases, other
+/// hosts' records, confirmed no-change passes and the newest `keep` of the
+/// remaining dead records are retained. The per-head bound has no age limit.
 pub(crate) fn prune_candidates(
     rows: &[RoleLeaseRow],
     host: &str,
@@ -466,7 +501,11 @@ pub(crate) fn prune_candidates(
     let mut dead: Vec<u64> = parsed
         .iter()
         .filter(|(r, rec)| match rec {
-            Record::Released(who) => who.host == host,
+            Record::Released(who) => {
+                who.host == host
+                    && !crate::judge_backstop::parse(&r.body)
+                        .is_some_and(|pass| pass.refused.is_none())
+            }
             Record::Lease(who) => who.host == host && !live(r),
             Record::Yield(who) => {
                 who.host == host
@@ -639,7 +678,7 @@ pub(crate) fn resolve_sweep(
     }
     watch_pid
         .and_then(|pid| super::lease_ensure::session_sweep_id_from_lookup(pid, &env))
-        .unwrap_or_else(|| "pr-lease-unknown".to_string())
+        .unwrap_or_else(|| UNKNOWN_SWEEP.to_string())
 }
 
 /// Use the same session identity for a lease verb and a read-only reattachment
@@ -759,7 +798,7 @@ pub(crate) fn with_doctor_reconciliation_lease<T>(
 /// (#13264): `post-verdict.sh` re-checks with `--watch-pid`, resolves a
 /// different identity, and sees the Judge's own lease as a peer's (exit 10).
 pub(crate) fn unknown_identity_warning(role: Role, sweep: &str) -> Option<&'static str> {
-    (role == Role::Judge && sweep == "pr-lease-unknown").then_some(
+    (role == Role::Judge && sweep == UNKNOWN_SWEEP).then_some(
         "lease pr: warning: this Judge claim has no sweep identity (no --sweep-id, \
          LOOM_SWEEP_RUN_ID or --watch-pid), so post-verdict.sh approvals will refuse it as a \
          peer's lease (exit 10); pass --watch-pid \"${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}\" \
@@ -887,7 +926,7 @@ impl Gh {
         // Writes name their repo and always run on the writer.
     }
 
-    /// Every trusted `loom:pr-lease*` comment on `pr`; `None` on any failure.
+    /// Trusted lease and no-change hold comments on `pr`; `None` on any failure.
     pub(crate) fn read_rows(&self, pr: u64, policy: &TrustPolicy) -> Option<Vec<RoleLeaseRow>> {
         self.read_rows_why(pr, policy).ok()
     }
@@ -900,7 +939,8 @@ impl Gh {
         policy: &TrustPolicy,
     ) -> Result<Vec<RoleLeaseRow>, String> {
         let jq = format!(
-            r#".[] | select(.body != null and (.body | startswith("{FAMILY_PREFIX}"))) | {{id: .id, updated_at: .updated_at, body: .body, {AUTHOR_JQ}}}"#
+            r#".[] | select(.body != null and (.body | startswith("{FAMILY_PREFIX}") or contains("{HOLD_PREFIX}"))) | {{id: .id, updated_at: .updated_at, body: .body, {AUTHOR_JQ}}}"#,
+            HOLD_PREFIX = crate::judge_backstop::HOLD_PREFIX,
         );
         let slug = self.read_slug();
         let target = slug
@@ -1583,6 +1623,22 @@ impl Ctx {
             _ => None,
         };
         let head = state.and_then(|(open, head, _)| open.then_some(head));
+        // A Judge reacquiring an expired lease is still the same dispatch.
+        // Keep its assignment even if the live PR moved during the expiry.
+        let head = if self.me.role == Role::Judge && self.me.sweep != UNKNOWN_SWEEP {
+            rows.iter()
+                .flatten()
+                .filter_map(|row| {
+                    let pin = lease_head(&row.body)?;
+                    matches!(parse_record(&row.body), Some(Record::Lease(who)) if who == self.me)
+                        .then_some((row.id, pin))
+                })
+                .min_by_key(|(id, _)| *id)
+                .map(|(_, pin)| pin)
+                .or(head)
+        } else {
+            head
+        };
         let body = lease_body(&self.me, self.pr(), None, head.as_deref());
         // Before the post, so the renewer's guard never overestimates the
         // lease's remaining life.
@@ -1934,8 +1990,8 @@ impl Ctx {
             }
             pr_state.get_or_init(|| self.gh.pr_head(self.pr())).clone()
         };
-        // The no-change records this release wrote, as the marker will carry them.
-        let mut recorded: Vec<crate::judge_backstop::NoVerdict> = Vec::new();
+        let record_row = std::cell::OnceCell::new();
+        let mut recorded = None;
         for row in &rows {
             // Our own lease, whatever step it named (ownership ignores it).
             let holder = match parse_record(&row.body) {
@@ -1953,30 +2009,41 @@ impl Ctx {
             // review; what the pass still owed is asked of the PR's trusted
             // comments, by the session this lease names.
             let owed = |head: &str| self.second_review_debt(head, &holder);
-            let extra = match reaped {
-                None => {
-                    let skipped = crate::judge_backstop::skipped_for_pending_ci(skip_reason);
-                    let refused = crate::judge_backstop::refusal_token(skip_reason);
-                    backstop::release_fields(
+            let state = pr_state_of();
+            let unattempted = reaped.is_some_and(crate::pr_lease_reap::reason_never_reviewed);
+            let records_pass = *record_row.get_or_init(|| {
+                state
+                    .as_ref()
+                    .and_then(|(_, head, _)| release_record_row(&rows, &self.me, head))
+            }) == Some(row.id);
+            let extra = if records_pass || unattempted {
+                match reaped {
+                    None => {
+                        let skipped = crate::judge_backstop::skipped_for_pending_ci(skip_reason);
+                        let refused = crate::judge_backstop::refusal_token(skip_reason);
+                        backstop::release_fields(
+                            self.me.role,
+                            state,
+                            refused.as_deref(),
+                            |sha| {
+                                self.gh
+                                    .release_ci_state(self.pr(), sha, skipped)
+                                    .exempts(skipped)
+                            },
+                            claimed_head.as_deref(),
+                            owed,
+                        )
+                    }
+                    Some(reason) => backstop::reaped_release_fields(
                         self.me.role,
-                        pr_state_of(),
-                        refused.as_deref(),
-                        |sha| {
-                            self.gh
-                                .release_ci_state(self.pr(), sha, skipped)
-                                .exempts(skipped)
-                        },
+                        state,
+                        reason,
                         claimed_head.as_deref(),
                         owed,
-                    )
+                    ),
                 }
-                Some(reason) => backstop::reaped_release_fields(
-                    self.me.role,
-                    pr_state_of(),
-                    reason,
-                    claimed_head.as_deref(),
-                    owed,
-                ),
+            } else {
+                String::new()
             };
             let record = crate::judge_backstop::parse(&holder.released_marker_with(&extra));
             // The released marker keeps the lease's own step.
@@ -2006,7 +2073,7 @@ impl Ctx {
                 // #15967: a no-change record landed (a gate-refused pass is
                 // not one); the per-head bound counts it below.
                 if let Some(record) = record.filter(|r| r.refused.is_none()) {
-                    recorded.push(record);
+                    recorded = Some(record);
                 }
                 // Ownership ignores step tags so older leases can still be
                 // released. Telemetry requires a confirmed merge step on
@@ -2042,7 +2109,7 @@ impl Ctx {
             self.cancelled_ci(skip, pr_state.get().and_then(Option::as_ref));
         }
         self.say(&release_summary(verb, released, already_released, stopped));
-        self.no_change_hold(pr_state.get().and_then(Option::as_ref), &rows, &recorded);
+        self.no_change_hold(pr_state.get().and_then(Option::as_ref), &rows, recorded.as_ref());
         (EXIT_HELD, released)
     }
 
@@ -2080,36 +2147,33 @@ impl Ctx {
         &self,
         pr_state: Option<&(bool, String, Vec<String>)>,
         rows: &[RoleLeaseRow],
-        recorded: &[crate::judge_backstop::NoVerdict],
+        recorded: Option<&crate::judge_backstop::NoVerdict>,
     ) {
         use crate::judge_backstop as rules;
         use rules::{Hold, Pass};
-        if recorded.is_empty() || !rules::enabled() {
+        let Some(recorded) = recorded.filter(|_| rules::enabled()) else {
             return;
-        }
+        };
         let Some((true, head, labels)) = pr_state else {
             return;
         };
         let limit = crate::hyperparams::no_change_passes_per_head(&self.gh.root);
-        let records: Vec<(DateTime<Utc>, rules::NoVerdict)> = rows
-            .iter()
-            .filter_map(|r| rules::parse(&r.body).map(|nv| (r.updated_at, nv)))
-            .collect();
+        let records = rules::records_from_lease_rows(rows);
         let passes = rules::no_change_passes(&records, head);
-        if !rules::reaches_hold(passes.len(), recorded.len(), limit) {
+        if !rules::reaches_hold(passes.len(), 1, limit) {
             return;
         }
         if let Some(held) = rules::human_hold_in(labels) {
             self.say(&format!(
                 "NO_CHANGE_HOLD: {} no-change review passes at head {head} (limit {limit}) but \
                  the PR already carries `{held}`; nothing applied (#15967)",
-                passes.len() + recorded.len(),
+                passes.len() + 1,
             ));
             return;
         }
         let now = (self.now)();
         let mut evidence: Vec<Pass> = passes.iter().map(|(at, nv)| Pass::of(*at, nv)).collect();
-        evidence.extend(recorded.iter().map(|nv| Pass::of(now, nv)));
+        evidence.push(Pass::of(now, recorded));
         evidence.sort_by_key(|p| p.at);
         let count = evidence.len();
         let ci = self.gh.head_ci(head);
@@ -2119,7 +2183,7 @@ impl Ctx {
                 .as_ref()
                 .map_or_else(|| rules::CI_UNREADABLE.to_string(), |c| c.fingerprint.clone()),
             count,
-            role: recorded[0].role,
+            role: recorded.role,
             released: None,
         };
         let body = rules::hold_comment(&hold, &evidence, ci.as_ref(), limit);

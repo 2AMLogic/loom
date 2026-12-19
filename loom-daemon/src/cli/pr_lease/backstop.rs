@@ -549,11 +549,7 @@ pub(crate) fn hold_with_reason(
     if !open {
         return None;
     }
-    let records: Vec<_> = rows
-        .iter()
-        .filter_map(|r| backstop::parse(&r.body).map(|nv| (r.updated_at, nv)))
-        .collect();
-    backstop::hold(&records, &head, &backstop::label_digest(&labels), now)
+    backstop::hold_from_lease_rows(rows, &head, &labels, now)
 }
 
 /// The comment ids `backstop-clear` rewrites on a PR whose current head is

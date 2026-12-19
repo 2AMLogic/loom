@@ -167,12 +167,15 @@ fn a_reaped_second_review_records_the_reason_with_the_miss() {
 /// the next eligible Judge can claim immediately.
 #[test]
 fn a_second_review_the_session_never_reached_leaves_its_reason_and_no_hold() {
-    use crate::pr_lease_reap::{REASON_ALREADY_JUDGED, REASON_PROBE_FAILED, REASON_SPAWN_FAILED};
+    use crate::pr_lease_reap::{
+        REASON_ALREADY_JUDGED, REASON_CLAIMED, REASON_PROBE_FAILED, REASON_SPAWN_FAILED,
+    };
 
     for (reason, token) in [
         (REASON_PROBE_FAILED, "probefailed"),
         (REASON_SPAWN_FAILED, "spawnfailed"),
         (REASON_ALREADY_JUDGED, "alreadyjudged"),
+        (REASON_CLAIMED, "claimed"),
     ] {
         let dir = TempDir::new().unwrap();
         fake_gh(dir.path());
@@ -198,6 +201,8 @@ fn only_this_sessions_bound_approval_settles_the_pass() {
     let unbound = owed_thread() + &approval(6, HEAD, "codex", "step-judge-7-201");
     // This session's approval, after the lease the daemon pre-claimed for it.
     let delivered = owed_thread() + &approval(6, HEAD, "codex", SECOND);
+    // A session that claims two runtimes is rejected by the proof.
+    let conflicted = delivered.clone() + &approval(7, HEAD, "opencode", SECOND);
     // An outsider claiming the correct runtime and session cannot settle it.
     let forged = owed_thread()
         + &approval(6, HEAD, "codex", SECOND).replace(
@@ -209,6 +214,7 @@ fn only_this_sessions_bound_approval_settles_the_pass() {
         (unbound, THREAD + 2, true),
         (forged, THREAD + 2, true),
         (delivered, THREAD + 2, false),
+        (conflicted, THREAD + 3, true),
     ] {
         let dir = TempDir::new().unwrap();
         fake_gh(dir.path());
@@ -255,12 +261,11 @@ fn a_second_review_uses_the_issue_count_when_the_pull_count_is_unreadable() {
     }
 }
 
-/// A real pre-claim binds its lease to the reviewed head. Re-attaching on a
-/// later head preserves the original pin; neither release nor reap can charge
-/// head B when a fresh protected hold now waits there.
+/// Both re-attaching and reacquiring an expired lease preserve the assigned
+/// head. A later protected hold cannot be charged by this dispatch.
 #[test]
 fn a_late_second_review_cannot_charge_a_newly_held_head() {
-    for reaped in [false, true] {
+    for (reaped, expired) in [(false, false), (true, false), (false, true), (true, true)] {
         let dir = TempDir::new().unwrap();
         fake_gh(dir.path());
         held_state(dir.path(), HEAD, THREAD);
@@ -270,7 +275,16 @@ fn a_late_second_review_cannot_charge_a_newly_held_head() {
         assert_eq!(claimant.claim(), EXIT_HELD);
         assert_eq!(posted(dir.path()), vec![judge.lease_marker_at(Some(HEAD))]);
 
-        let rows = fs::read_to_string(dir.path().join("rows")).unwrap();
+        let rows = if expired {
+            owed_thread()
+                + &row_at(
+                    500,
+                    Utc::now() - ttl() - chrono::Duration::seconds(1),
+                    &judge.lease_marker_at(Some(HEAD)),
+                )
+        } else {
+            fs::read_to_string(dir.path().join("rows")).unwrap()
+        };
         let new_first = "step-judge-7-300";
         let new_thread = first_dispatch(501).replace(FIRST, new_first)
             + &approval(502, OTHER_HEAD, "claude", new_first)
@@ -278,9 +292,11 @@ fn a_late_second_review_cannot_charge_a_newly_held_head() {
         fs::write(dir.path().join("rows"), rows + &new_thread).unwrap();
         fs::write(dir.path().join("next"), "504").unwrap();
         held_state(dir.path(), OTHER_HEAD, THREAD * 2 + 1);
-        assert_eq!(claimant.claim(), EXIT_HELD, "re-attach to the original lease");
+        assert_eq!(claimant.claim(), EXIT_HELD);
+        refresh_comment_count(dir.path());
         let rows = claimant.gh.read_rows(77, &claimant.policy).unwrap();
-        let live = rows.iter().find(|row| row.id == 500).unwrap();
+        let live_id = if expired { 504 } else { 500 };
+        let live = rows.iter().find(|row| row.id == live_id).unwrap();
         assert_eq!(lease_head(&live.body).as_deref(), Some(HEAD));
         assert_eq!(
             lease_head(&lease_body(&judge, 77, Some(Utc::now()), Some(HEAD))).as_deref(),
@@ -426,6 +442,196 @@ fn repeated_second_review_misses_hold_the_pr_for_the_operator() {
         "{:?}",
         label_writes(dir.path())
     );
+}
+
+/// Keep the fake pull object's count in sync after real claims and pruning.
+fn refresh_comment_count(dir: &Path) -> String {
+    let rows = fs::read_to_string(dir.join("rows")).unwrap();
+    fs::write(dir.join("pullcomments"), rows.lines().count().to_string()).unwrap();
+    rows
+}
+
+#[test]
+fn pruning_keeps_confirmed_misses_past_the_cooldown_window() {
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    let now = Utc::now();
+    let judge = second_judge();
+    let mut rows = owed_thread();
+    for i in 1..=2 {
+        rows.push_str(&row_at(
+            300 + i,
+            now - chrono::Duration::hours(30 - i as i64),
+            &first_line_of(&earlier_miss(i, "")).replace("host-z", &judge.host),
+        ));
+    }
+    for i in 1..=4 {
+        let probe = on(&judge.host, &format!("step-judge-7-3{i}"));
+        rows.push_str(&comment(400 + i, &probe.released_marker_with(" reaped=probefailed")));
+    }
+    held_state(dir.path(), HEAD, rows.lines().count());
+    fs::write(dir.path().join("rows"), rows).unwrap();
+
+    let claimant = ctx(dir.path(), judge);
+    assert_eq!(claimant.claim(), EXIT_HELD);
+    let rows = refresh_comment_count(dir.path());
+    assert_eq!(rows.matches("verdict=none").count(), 2, "{rows}");
+    assert_eq!(rows.matches("reaped=probefailed").count(), 3, "{rows}");
+    assert_eq!(claimant.reap("exited"), EXIT_HELD);
+    assert!(posted(dir.path())
+        .iter()
+        .any(|body| body.starts_with("Operator reason: decision — 3 review passes")));
+    assert!(label_writes(dir.path())
+        .iter()
+        .any(|l| l.contains("labels[]=loom:operator")));
+}
+
+#[test]
+fn reacquired_leases_record_one_miss_per_dispatch_on_release_or_reap() {
+    for reaped in [false, true] {
+        let dir = TempDir::new().unwrap();
+        fake_gh(dir.path());
+        let judge = second_judge();
+        let expired = row_at(
+            4,
+            Utc::now() - ttl() - chrono::Duration::seconds(1),
+            &judge.lease_marker_at(Some(HEAD)),
+        );
+        held_state(dir.path(), HEAD, THREAD + 1);
+        fs::write(dir.path().join("rows"), owed_thread() + &expired).unwrap();
+        let claimant = ctx(dir.path(), judge.clone());
+        assert_eq!(claimant.claim(), EXIT_HELD);
+        refresh_comment_count(dir.path());
+
+        let end = || {
+            if reaped {
+                claimant.reap("exited")
+            } else {
+                claimant.release(None, None, None)
+            }
+        };
+        assert_eq!(end(), EXIT_HELD);
+        let rows = refresh_comment_count(dir.path());
+        assert_eq!(rows.matches("verdict=none").count(), 1, "{rows}");
+        assert!(rows.contains(&judge.released_marker()), "{rows}");
+        assert!(!rows.contains(&judge.lease_marker_at(Some(HEAD))), "{rows}");
+        // Another row for the same dispatch may become visible after release.
+        // Retrying must clean it up without charging the head a second time.
+        fs::write(
+            dir.path().join("rows"),
+            rows + &comment(502, &judge.lease_marker_at(Some(HEAD))),
+        )
+        .unwrap();
+        refresh_comment_count(dir.path());
+        assert_eq!(end(), EXIT_HELD);
+        let rows = refresh_comment_count(dir.path());
+        assert_eq!(rows.matches("verdict=none").count(), 1, "{rows}");
+        assert!(!rows.contains(&judge.lease_marker_at(Some(HEAD))), "{rows}");
+    }
+}
+
+#[test]
+fn reacquiring_a_lease_without_runtime_metadata_preserves_accepted_delivery() {
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    let judge = second_judge();
+    let expired = row_at(
+        4,
+        Utc::now() - ttl() - chrono::Duration::seconds(1),
+        &judge.lease_marker_at(Some(HEAD)),
+    );
+    // The first approval is legacy. The reacquiring Judge's approval is
+    // accepted through the original dispatch record, while the proof still
+    // needs another runtime.
+    let rows = approval(2, HEAD, "unknown", "unknown")
+        + &waiting_hold(3, HEAD)
+        + &expired
+        + &approval(5, HEAD, "codex", SECOND);
+    held_state(dir.path(), HEAD, rows.lines().count());
+    fs::write(dir.path().join("rows"), rows).unwrap();
+
+    let claimant = ctx(dir.path(), on(&judge.host, &judge.sweep));
+    assert_eq!(claimant.claim(), EXIT_HELD);
+    refresh_comment_count(dir.path());
+    assert_eq!(claimant.release(None, None, None), EXIT_HELD);
+    assert!(!next_judge_held(dir.path()));
+}
+
+#[test]
+fn old_duplicate_misses_do_not_extend_the_window_or_trip_the_per_head_limit() {
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    let now = Utc::now();
+    let body = first_line_of(&earlier_miss(1, ""));
+    let earlier = row_at(301, now - chrono::Duration::hours(2), &body)
+        + &row_at(302, now - chrono::Duration::hours(2), &body);
+    held_state(dir.path(), HEAD, THREAD + 2);
+    fs::write(dir.path().join("rows"), owed_thread() + &earlier).unwrap();
+    let claimant = ctx(dir.path(), second_judge());
+    assert_eq!(claimant.claim(), EXIT_HELD, "one earlier miss has finished cooling");
+    refresh_comment_count(dir.path());
+    assert_eq!(claimant.reap("exited"), EXIT_HELD);
+    assert!(!label_writes(dir.path())
+        .iter()
+        .any(|l| l.contains("labels[]=loom:operator")));
+}
+
+#[test]
+fn a_losing_second_review_claim_reaps_without_spending_an_attempt() {
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    let winner = on("host-a", "step-judge-7-199");
+    let judge = second_judge();
+    let rows = owed_thread()
+        + &comment(4, &winner.lease_marker_at(Some(HEAD)))
+        + &comment(5, &judge.lease_marker_at(Some(HEAD)));
+    held_state(dir.path(), HEAD, rows.lines().count());
+    fs::write(dir.path().join("rows"), rows).unwrap();
+
+    let loser = ctx(dir.path(), judge);
+    assert_eq!(loser.claim(), EXIT_PEER);
+    assert_eq!(loser.reap(crate::pr_lease_reap::REASON_CLAIMED), EXIT_HELD);
+    let rows = refresh_comment_count(dir.path());
+    assert!(rows.contains("reaped=claimed -->"), "{rows}");
+    assert!(!rows.contains("verdict=none"), "{rows}");
+    assert!(rows.contains(&winner.lease_marker_at(Some(HEAD))), "{rows}");
+}
+
+#[test]
+fn removing_only_the_operator_label_admits_one_more_second_review() {
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    let now = Utc::now();
+    let mut rows = owed_thread();
+    for i in 1..=3 {
+        rows.push_str(&row_at(
+            300 + i,
+            now - chrono::Duration::hours(9 - i as i64),
+            &first_line_of(&earlier_miss(i, "")),
+        ));
+    }
+    let hold_at = now - chrono::Duration::hours(6);
+    let hold = crate::judge_backstop::Hold {
+        head: HEAD.into(),
+        ci: "-".into(),
+        count: 3,
+        role: crate::judge_backstop::PassRole::Judge,
+        released: None,
+    };
+    rows.push_str(&row_at(304, hold_at, &crate::judge_backstop::hold_marker(&hold)));
+    held_state(dir.path(), HEAD, rows.lines().count());
+    fs::write(dir.path().join("rows"), rows).unwrap();
+
+    let claimant = ctx(dir.path(), second_judge());
+    assert_eq!(claimant.claim(), EXIT_HELD, "old misses cannot block the one-more-look release");
+    refresh_comment_count(dir.path());
+    assert_eq!(claimant.reap("exited"), EXIT_HELD);
+    assert!(posted(dir.path())
+        .iter()
+        .any(|body| body.starts_with("Operator reason: decision — 4 review passes")));
+    assert!(label_writes(dir.path())
+        .iter()
+        .any(|l| l.contains("labels[]=loom:operator")));
 }
 
 fn first_line_of(row: &str) -> String {

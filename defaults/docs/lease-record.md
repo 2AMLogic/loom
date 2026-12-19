@@ -1028,8 +1028,9 @@ only when an App-authored record like this names its session and runtime.
   → concluded, or a different failing check set — the step tick reads held
   PRs, bounded per tick, and lifts its own hold for exactly one more look); on
   `backstop-clear`; or when a **human removes the label**. Time alone never
-  lifts it. A look that changes nothing again writes another record and trips
-  the bound again (a new hold record with the CI now seen). A PR already
+  lifts it. When the operator label comes off, the windowed cooldown uses
+  only releases after the hold record. Earlier misses still count toward
+  the per-head limit, so an unsuccessful look trips a new hold. A PR already
   carrying `loom:operator` is left alone, an unreadable record list fails
   open (nothing held), unreadable CI does not (the hold is still applied with
   `ci=-` and released by a new head only), and `LOOM_JUDGE_BACKSTOP=0` turns the hold off
@@ -1049,9 +1050,10 @@ only when an App-authored record like this names its session and runtime.
   miss. A pass that ran and left the review owing writes the ordinary record with
   `review=second` added: `head=<sha> verdict=none labels=<digest>
   review=second [reaped=<reason>]`, or `refused=<token> review=second` for
-  a verdict a gate refused. The first runtime's approval alone never
-  settles a pass; a bound approval of the releasing session itself does,
-  even when the proof is still one runtime short (a legacy first approval).
+  a verdict a gate refused. Each dispatch can record one confirmed miss
+  per head, even if its lease expires and is reacquired. An approval from
+  the releasing session settles its pass only when the shared proof accepts
+  that session, even if the proof still needs another runtime.
   A hold that waits at another head, a PR head that changed since the lease
   was claimed, or a hold reassessed since records nothing. Unreadable proof
   evidence also records nothing and reports `SECOND_REVIEW: … could not be read`
@@ -1188,9 +1190,9 @@ delete only logs; the claim proceeds):
 
 - Issue leases (`loom:lease`): comments whose own `updated_at` is past the TTL.
 - PR/step leases (`loom:pr-lease*`): released records, expired leases, and
-  yields whose lease is no longer live.
+  yields whose lease is no longer live. Confirmed no-change records are kept
+  at any age because they feed the per-head bound.
 
-A live lease, another host's record and the newest 3 dead ones are never
-deleted, so the released markers the Judge backstop and step-lease owner
-read back survive. The Builder step-outcome comment
+The newest three disposable dead records remain available to the backstop
+and lease readers. The Builder step-outcome comment
 (`loom:builder-step-outcome`) is edited in place instead of re-posted.

@@ -950,6 +950,63 @@ mod backstop_hold {
         assert_eq!(held, 0);
         assert_eq!(judge(&items), Verdict::Step(Step::Judge));
     }
+
+    #[test]
+    fn a_removed_operator_hold_allows_one_more_draw_of_the_held_second_review() {
+        use crate::judge_backstop::{hold_marker, Hold, PassRole};
+        let at = now() - chrono::Duration::minutes(10);
+        let miss = |id| {
+            json!({
+                "id": id,
+                "body": format!(
+                    "<!-- loom:pr-lease-released role=judge host=h sweep=step-judge-5-{id}                      head={HEAD} verdict=none labels=blocked,pr review=second -->"
+                ),
+                "updated_at": at.to_rfc3339(),
+            })
+        };
+        let hold = Hold {
+            head: HEAD.into(),
+            ci: "-".into(),
+            count: 3,
+            role: PassRole::Judge,
+            released: None,
+        };
+        let mut records = vec![
+            miss(1),
+            miss(2),
+            miss(3),
+            json!({
+                "id": 4,
+                "body": hold_marker(&hold),
+                "updated_at": at.to_rfc3339(),
+            }),
+        ];
+        let labels = HashMap::from([(5, vec!["loom:blocked".to_string(), "loom:pr".to_string()])]);
+        let draw = |records: &[serde_json::Value]| {
+            let mut items = judge_and_issue();
+            items
+                .iter_mut()
+                .find(|i| i.pr == Some(5))
+                .unwrap()
+                .second_review = Some(crate::work_finder::step_item::SecondReview {
+                head: HEAD.into(),
+                exclude_runtimes: vec!["claude".into()],
+            });
+            hold_judge_backstop(
+                &mut items,
+                &heads(),
+                &labels,
+                0,
+                now(),
+                |_| Some(records.to_vec()),
+                |_| panic!("no read"),
+            );
+            judge(&items)
+        };
+        assert_eq!(draw(&records), Verdict::Step(Step::Judge));
+        records.push(miss(5));
+        assert_eq!(draw(&records), Verdict::Pass(PassReason::BackstopHeld));
+    }
 }
 
 /// #12074: a failed open-PR listing keeps the last good PR set but never

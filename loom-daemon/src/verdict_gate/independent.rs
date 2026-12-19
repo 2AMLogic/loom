@@ -438,9 +438,27 @@ pub fn prove(comments: Option<&[Value]>, live_head: Option<&str>, reviewed: Opti
             };
         }
     }
-    let Ok(re) = regex::Regex::new(VERDICT_RE) else {
+    let Some(evidence) = accepted_approvals(comments, &head) else {
         return Proof::Unread("the verdict marker pattern did not compile".into());
     };
+    proof_from_approvals(head, evidence)
+}
+
+/// The proof's accepted, dispatch-bound sessions before collapsing them by
+/// runtime. A pass can deliver an accepted approval on an already-counted
+/// runtime while the overall proof still needs another runtime.
+struct ApprovalEvidence {
+    sessions: BTreeMap<String, (String, Option<u64>)>,
+    approvals: usize,
+    superseded_by: Option<String>,
+    unattributed: usize,
+    retries: usize,
+    conflicted: usize,
+    unbound: BTreeSet<String>,
+}
+
+fn accepted_approvals(comments: &[Value], head: &str) -> Option<ApprovalEvidence> {
+    let re = regex::Regex::new(VERDICT_RE).ok()?;
     // Oldest first. A listing with ids is ordered by them (forge order, no
     // clock); one without keeps the listing's own order.
     let mut ordered: Vec<&Value> = comments.iter().collect();
@@ -456,7 +474,7 @@ pub fn prove(comments: Option<&[Value]>, live_head: Option<&str>, reviewed: Opti
         let Some(body) = c.get("body").and_then(Value::as_str) else {
             continue;
         };
-        let (approved, rejected) = verdicts_at(body, &head, &re);
+        let (approved, rejected) = verdicts_at(body, head, &re);
         let id = c.get("id").and_then(Value::as_u64);
         if rejected {
             // A same-head changes-requested supersedes every approval before
@@ -509,6 +527,27 @@ pub fn prove(comments: Option<&[Value]>, live_head: Option<&str>, reviewed: Opti
         }
         ok
     });
+    Some(ApprovalEvidence {
+        sessions,
+        approvals: approvals.len(),
+        superseded_by,
+        unattributed,
+        retries,
+        conflicted: conflicted.len(),
+        unbound,
+    })
+}
+
+fn proof_from_approvals(head: String, evidence: ApprovalEvidence) -> Proof {
+    let ApprovalEvidence {
+        sessions,
+        approvals,
+        superseded_by,
+        unattributed,
+        retries,
+        conflicted,
+        unbound,
+    } = evidence;
     // The first approving session of each runtime (lowest comment id).
     let mut by_runtime: BTreeMap<String, CountedReview> = BTreeMap::new();
     for (session, (runtime, id)) in &sessions {
@@ -542,11 +581,8 @@ pub fn prove(comments: Option<&[Value]>, live_head: Option<&str>, reviewed: Opti
     if retries > 0 {
         notes.push(format!("{retries} same-session retr(y/ies) collapsed into one review"));
     }
-    if !conflicted.is_empty() {
-        notes.push(format!(
-            "{} session(s) recorded two runtimes and count for nothing",
-            conflicted.len()
-        ));
+    if conflicted > 0 {
+        notes.push(format!("{conflicted} session(s) recorded two runtimes and count for nothing"));
     }
     if !unbound.is_empty() {
         notes.push(format!(
@@ -562,7 +598,7 @@ pub fn prove(comments: Option<&[Value]>, live_head: Option<&str>, reviewed: Opti
         ));
     }
     let lead = match (runtimes.as_slice(), &superseded_by) {
-        ([], Some(id)) if approvals.is_empty() => format!(
+        ([], Some(id)) if approvals == 0 => format!(
             "superseded: the changes-requested verdict in comment {id} at {head} supersedes \
              every earlier approval; awaiting-review"
         ),
@@ -630,7 +666,11 @@ pub struct SecondReview {
 /// superseding rejection never requests one. Dispatch rechecks the live head.
 #[must_use]
 pub fn second_review_wanted(comments: &[Value], hold_head: &str) -> Option<SecondReview> {
-    match prove(Some(comments), Some(hold_head), None) {
+    wanted_review(prove(Some(comments), Some(hold_head), None))
+}
+
+fn wanted_review(proof: Proof) -> Option<SecondReview> {
+    match proof {
         Proof::Incomplete {
             head,
             runtimes,
@@ -676,35 +716,6 @@ pub struct Reviewer<'a> {
     pub runtime: Option<&'a str>,
 }
 
-/// Whether a pass of `reviewer` posted an approval of `head` the proof
-/// counts: an approval comment attributed to its `(runtime, session)`, bound
-/// to its one dispatch record posted before it. `None` for a reviewer with
-/// no runtime. Pure.
-#[must_use]
-fn delivered_second_review(comments: &[Value], head: &str, reviewer: &Reviewer<'_>) -> bool {
-    let Some(runtime) = reviewer.runtime else {
-        return false;
-    };
-    let Ok(re) = regex::Regex::new(VERDICT_RE) else {
-        return false;
-    };
-    let attribution = Attribution {
-        runtime: runtime.to_string(),
-        session: reviewer.session.to_string(),
-    };
-    let records = dispatch_records(comments);
-    comments.iter().any(|c| {
-        let Some(body) = c.get("body").and_then(Value::as_str) else {
-            return false;
-        };
-        let (approved, _) = verdicts_at(body, head, &re);
-        approved
-            && !approval_pending(body)
-            && comment_attribution(c) == Some(attribution.clone())
-            && bound(&attribution, c.get("id").and_then(Value::as_u64), &records)
-    })
-}
-
 /// What the Judge pass of `reviewer` still owes the protected second review
 /// at `head` (#17488), from the PR's trusted comments (`None` when they
 /// could not be read). Nothing is owed unless Champion's hold waits at that
@@ -726,10 +737,17 @@ pub fn second_review_debt(
     if !same_sha(&waiting, head) {
         return SecondReviewDebt::Settled;
     }
-    if delivered_second_review(comments, head, reviewer) {
+    let Some(evidence) = accepted_approvals(comments, head) else {
+        return SecondReviewDebt::Unread("the verdict marker pattern did not compile".into());
+    };
+    if evidence
+        .sessions
+        .get(reviewer.session)
+        .is_some_and(|(runtime, _)| Some(runtime.as_str()) == reviewer.runtime)
+    {
         return SecondReviewDebt::Settled;
     }
-    match second_review_wanted(comments, head) {
+    match wanted_review(proof_from_approvals(head.to_string(), evidence)) {
         Some(_) => SecondReviewDebt::Wanted,
         None => SecondReviewDebt::Settled,
     }
