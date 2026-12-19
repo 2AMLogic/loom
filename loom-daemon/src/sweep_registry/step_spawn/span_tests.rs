@@ -1252,8 +1252,8 @@ mod champion {
         assert!(config.contains(&format!("\"{GATE}\"")));
     }
 
-    // Replay the launcher's own markers, including the copy of a Champion's
-    // terminal line, through the step close that records the diagnosis.
+    // Replay the launcher's own markers through the step close that records
+    // the diagnosis.
     #[cfg(unix)]
     #[test]
     fn claude_command_errors_survive_direct_and_retry_launcher_framing() {
@@ -1304,6 +1304,26 @@ mod champion {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn claude_command_errors_accept_only_a_repeated_diagnostic_from_capture() {
+        let role = StepRole::ChampionMerge;
+        let diagnostic = "Unknown command: /loom:champion";
+        let launch = "# LOOM_CLI_START runtime=claude stdout_capture=fixture capture_lines=1";
+        let capture = format!(
+            "# LOOM_CLAUDE_STDOUT_BEGIN fixture\n{diagnostic}\n# LOOM_CLAUDE_STDOUT_END fixture"
+        );
+        for (reply, reason) in [
+            (diagnostic.to_string(), "command_unresolved"),
+            (format!("The review quoted this error:\n{diagnostic}"), "no_outcome_line"),
+        ] {
+            let body = format!("{launch}\n{reply}\n\n{capture}\n");
+            assert_eq!(
+                closed_step(role, 7, "", &body).attributes["loom.step.missing_outcome.reason"],
+                reason
+            );
         }
     }
 

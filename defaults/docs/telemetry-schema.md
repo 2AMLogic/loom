@@ -3382,19 +3382,24 @@ suppressed keeps the stored identity's reason and `first_refused_at`.
 The span close, `pass.verdict`, and local ledger settlement use the same
 terminal reply reader (#17410). The launcher identifies the runtime and
 output format. Structured launches decode replies from their runtime's
-events, and text launches read the last line of the reply as text. Older
+events, and text launches read the last nonblank line of the reply as text.
+Prose after a status line makes that status nonterminal. If no journal
+evidence supplies an outcome, the verdict reports `no_step_line`. Older
 logs without a format marker use the legacy reader. In Claude JSON mode,
 the reply comes from the result object or the final result in a verbose
-event array. Plain Claude Champion launches bind the last stdout line of
-a successful attempt to the launch ID. A dispatch header quoted in the
-reply cannot cut off that line. Plain Codex launches
-tag the stdout capture with an ID announced before the CLI starts, so the
-reader can find the reply even if command output repeats a dispatch header.
-Codex forwards stdout live and retains up to 8 KiB of the last nonblank
-line after whitespace normalization. An oversized Codex line supersedes any
-earlier status. Empty or incomplete captures supply no status line. When
-stdout and stderr share a dispatch log, the session worker joins them before
-transport so the launch marker and reply keep their write order. Launcher
+event array. Plain Claude Champion launches use `session-exec capture-claude`
+to forward stdout live and bind the last stdout line of a successful attempt
+to the launch ID. The same command feeds the retry monitor for wrapped
+launches. Direct launches leave process-group cleanup to their caller. Older
+binaries that lack capture still run Claude and record the ordinary text log.
+Plain Codex also forwards stdout live. Both capture paths announce the ID
+before the CLI starts and retain up to 8 KiB of terminal evidence. Codex
+normalizes horizontal whitespace for the capture. The matching fences let the
+reader find the reply even when command output repeats a dispatch header.
+An oversized terminal line supersedes any earlier status. Empty or incomplete
+captures supply no status line. When stdout and stderr share a dispatch log,
+the session worker joins them before transport so the launch marker and reply
+keep their write order. Launcher
 diagnostics, including a failed journal read-back, leave a complete reply intact.
 `pass.verdict` selects the status line before applying the log tail limit.
 

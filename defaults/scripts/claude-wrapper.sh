@@ -48,72 +48,11 @@
 
 set -euo pipefail
 
-# The retry monitor reads both streams live, but only stdout is the
-# print-mode reply. Publish its last line after a successful CLI exit.
+# spawn-claude passes these only for a supported print-mode capture.
 _reply_id="${LOOM_CLAUDE_REPLY_ID:-}"
-unset LOOM_CLAUDE_REPLY_ID
-run_claude_with_reply() {
-    # The retry monitor consumes the forwarded streams. Its SIGINT goes to
-    # this direct child of the wrapper, which forwards it to the running CLI.
-    "$LOOM_PYTHON" -c '
-import contextlib, selectors, signal, socket, subprocess, sys
-
-monitor, tag = sys.argv[1], sys.argv[2].encode()
-# Keep the writer ends in the capture process. Once Claude exits, shut
-# them down to drain pending bytes even if a residual child inherited them.
-stdout_reader, stdout_writer = socket.socketpair()
-stderr_reader, stderr_writer = socket.socketpair() if monitor else (None, None)
-writers = [stdout_writer]
-with selectors.DefaultSelector() as ready, (open(monitor, "ab", buffering=0) if monitor else contextlib.nullcontext()) as log:
-    ready.register(stdout_reader, selectors.EVENT_READ)
-    if stderr_reader is not None:
-        ready.register(stderr_reader, selectors.EVENT_READ)
-        writers.append(stderr_writer)
-    # Preserve the descriptors the shell would have passed to Claude.
-    child = subprocess.Popen(["claude", *sys.argv[3:]],
-                             stdout=stdout_writer, stderr=stderr_writer,
-                             close_fds=False)
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, lambda sig, frame: child.send_signal(sig))
-
-    partial, last = bytearray(), b""
-    while ready.get_map():
-        if child.poll() is not None:
-            for writer in writers:
-                writer.shutdown(socket.SHUT_WR)
-                writer.close()
-            writers.clear()
-
-        for key, _ in ready.select(timeout=0.1):
-            source = key.fileobj
-            data = source.recv(65536)
-            if not data:
-                ready.unregister(source)
-                source.close()
-                continue
-            # The retry monitor receives the combined output, as with tee.
-            sys.stdout.buffer.write(data)
-            sys.stdout.buffer.flush()
-            if log is not None:
-                try:
-                    log.write(data)
-                except OSError as error:
-                    print(f"[claude-wrapper] cannot write retry monitor: {error}", file=sys.stderr)
-                    log = None
-            if source is stdout_reader:
-                partial.extend(data)
-                if b"\n" in data:
-                    *lines, partial = partial.split(b"\n")
-                    last = next((line for line in reversed(lines) if line.strip()), last)
-
-    code = child.wait()
-    if code == 0:
-        last = partial if partial.strip() else last
-        sys.stderr.buffer.write(b"\n# LOOM_CLAUDE_STDOUT_BEGIN " + tag + b"\n" + last
-                                + b"\n# LOOM_CLAUDE_STDOUT_END " + tag + b"\n")
-    sys.exit(code if code >= 0 else 128 - code)
-' "$1" "$_reply_id" "${@:2}"
-}
+_capture_bin="${LOOM_CLAUDE_CAPTURE_BIN:-}"
+unset LOOM_CLAUDE_REPLY_ID LOOM_CLAUDE_CAPTURE_BIN
+[[ -n "$_capture_bin" ]] || _reply_id=""
 
 # Self-reap the wrapper's own process GROUP at exit (Issue #6192): this is the
 # primary daemon-dispatch path (dispatch.rs appends `--use-wrapper` by
@@ -2716,9 +2655,7 @@ run_with_retry() {
         # distinguish wrapper pre-flight output from actual Claude CLI output.
         # The "# " prefix means it is also filtered as a header line.
         echo "# CLAUDE_CLI_START" >&2
-        if [[ -n "$_reply_id" ]]; then
-            echo "# LOOM_CLI_START runtime=claude stdout_capture=$_reply_id" >&2
-        else
+        if [[ -z "$_reply_id" ]]; then
             case "${LOOM_CLAUDE_OUTPUT_FORMAT:-}" in
                 text|json|stream-json|unknown)
                     echo "# LOOM_CLI_START runtime=claude output_format=$LOOM_CLAUDE_OUTPUT_FORMAT" >&2 ;;
@@ -2774,7 +2711,7 @@ run_with_retry() {
         trap _flush_output_on_signal SIGHUP SIGTERM
 
         if [[ -n "$_reply_id" ]]; then
-            run_claude_with_reply "${temp_output}" "$@"
+            "$_capture_bin" session-exec capture-claude --id "$_reply_id" --monitor "$temp_output" -- "$@"
             exit_code=$?
         elif [ -t 0 ]; then
             # No prompt, TTY available - use script to preserve interactive mode
@@ -3128,14 +3065,6 @@ export_headless_session_marker() {
 main() {
     # Ensure retry state file is cleaned up on exit (normal or abnormal)
     trap _wrapper_exit_cleanup EXIT
-
-    # Direct launches share the wrapper's cleanup but skip preflight and retries.
-    if [[ "${1:-}" == --loom-capture-reply && -n "$_reply_id" ]]; then
-        shift
-        RETRY_STATE_FILE=""
-        run_claude_with_reply "" "$@"
-        return
-    fi
 
     log_info "Claude wrapper starting"
     log_info "Arguments: $*"

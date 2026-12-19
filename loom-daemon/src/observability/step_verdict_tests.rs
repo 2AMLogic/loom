@@ -1982,11 +1982,13 @@ fn champion_ignores_quoted_outcomes_and_keeps_terminal_line_diagnostics() {
     }]);
     let prose = format!("Previous run reported `{OLD_LINE}`. This run stopped.");
     let quoted = format!("Previous run reported:\n> {OLD_LINE}\n\nThis run stopped.");
+    let courtesy = format!("I checked the PR.\n{OLD_LINE}\n\nThanks for reviewing.");
     let missing = format!("{OLD_LINE}\n\nCHAMPION-STEP mode=pr item=7");
     let unknown = format!("{OLD_LINE}\n\nCHAMPION-STEP mode=pr item=7 outcome=bogus");
     for (reply, diagnostic) in [
         (prose, "no_step_line"),
         (quoted, "no_step_line"),
+        (courtesy, "no_step_line"),
         (format!("{OLD_LINE}\n\nThis run stopped."), "no_step_line"),
         (missing, "missing_outcome"),
         (unknown, "unknown_outcome:bogus"),
@@ -2074,33 +2076,19 @@ fn interrupted_champion_replies_leave_room_for_the_typed_release() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn claude_output_mode_and_journal_drain_preserve_champion_reply_provenance() {
     use crate::step_dispatch::{
         outcome_ledger::{effect_of, Effect},
         step_end,
     };
-    use std::{fs, io::Write, process::Command};
+    use std::{fs, io::Write};
 
     const ITEM: u32 = 7;
     const SWEEP: &str = "step-champion_merge-7-1";
     const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("step.log");
-    let adapter = Path::new(env!("CARGO_MANIFEST_DIR")).join("../defaults/scripts/spawn-claude.sh");
-    let scripts = dir.path().join(".loom/scripts");
-    fs::create_dir_all(&scripts).unwrap();
-    std::os::unix::fs::symlink(
-        adapter.with_file_name("claude-wrapper.sh"),
-        scripts.join("claude-wrapper.sh"),
-    )
-    .unwrap();
-    crate::exec_test_support::write_executable(&dir.path().join("curl"), "#!/bin/sh\nexit 0\n");
-    crate::exec_test_support::write_executable(
-        &dir.path().join("claude"),
-        "#!/bin/sh\nprintf '%s\\n' \"$REPLY\"\nprintf '%s\\n' 'CLI diagnostic' >&2\nexit \"${CLI_STATUS:-0}\"\n",
-    );
     let held = format!("CHAMPION-STEP mode=pr item={ITEM} outcome=held head={HEAD}");
     let claude_result = |text: &str| {
         serde_json::json!({"type": "result", "subtype": "success", "is_error": false, "result": text})
@@ -2130,40 +2118,28 @@ fn claude_output_mode_and_journal_drain_preserve_champion_reply_provenance() {
     let ended = champion_test_step(&log, SWEEP, ITEM);
     let post = step_end::post_state(ended.role, &["loom:pr".into()], false);
 
-    let default = &[][..];
-    let text = &["--output-format", "text"][..];
-    let wrapped = &["--use-wrapper", "--output-format", "text"][..];
-    let json = &["--output-format", "json"][..];
-    let verbose_json = &["--output-format", "json", "--verbose"][..];
-    for (args, reply, exit_code, relay_failed, expect_hold) in [
-        (default, quote.clone(), 0, false, false),
-        (text, quote.clone(), 0, false, false),
+    let text = "stdout_capture=capture-1 capture_lines=1";
+    let json = "output_format=json";
+    for (format, reply, exit_code, relay_failed, expect_hold) in [
         (json, claude_result(&quote), 0, false, false),
+        (text, quote.clone(), 0, false, false),
         (text, format!("Previous Claude run:\n{}", claude_result(&held)), 0, false, false),
         (text, held.clone(), 0, true, true),
-        (default, with_header.clone(), 0, false, true),
-        (text, with_header.clone(), 0, true, true),
-        (wrapped, with_header, 0, false, true),
-        (wrapped, quote.clone(), 0, false, false),
+        (text, with_header, 0, true, true),
+        (text, format!("{held}\nThanks for reviewing."), 0, false, false),
         (text, held.clone(), 23, false, false),
         (text, String::new(), 0, false, false),
-        (verbose_json, verbose(success.clone()).to_string(), 0, false, true),
+        (json, verbose(success.clone()).to_string(), 0, false, true),
+        (json, serde_json::to_string_pretty(&verbose(success)).unwrap(), 0, true, true),
         (
-            verbose_json,
-            serde_json::to_string_pretty(&verbose(success)).unwrap(),
-            0,
-            true,
-            true,
-        ),
-        (
-            verbose_json,
+            json,
             verbose(serde_json::json!({"type":"result","is_error":true})).to_string(),
             0,
             false,
             false,
         ),
         (
-            verbose_json,
+            json,
             verbose(serde_json::json!({"type":"result","subtype":"success","result":quote}))
                 .to_string(),
             0,
@@ -2173,7 +2149,7 @@ fn claude_output_mode_and_journal_drain_preserve_champion_reply_provenance() {
         (json, claude_result(&held), 0, false, true),
         (json, claude_result(&held), 0, true, true),
         (
-            &["--output-format", "stream-json", "--verbose"][..],
+            "output_format=stream-json",
             format!("{}\n{}", claude_result(&held), codex_agent_message("foreign event")),
             0,
             true,
@@ -2183,28 +2159,20 @@ fn claude_output_mode_and_journal_drain_preserve_champion_reply_provenance() {
         let mut sink = fs::File::create(&log).unwrap();
         sink.write_all(champion_dispatch_header(SWEEP, ITEM).as_bytes())
             .unwrap();
-        let exit = Command::new("bash")
-            .arg(&adapter)
-            .args(["-p", "/loom:champion --pr 7"])
-            .args(args)
-            .current_dir(dir.path())
-            .env_clear()
-            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
-            .env("HOME", dir.path())
-            // A direct text launch must retain its stdout evidence even when
-            // a capture file cannot be created. Retry mode has its own monitor.
-            .env("TMPDIR", if args == default { log.as_path() } else { dir.path() })
-            .env("LOOM_WORKSPACE", dir.path())
-            .env("LOOM_SPAWN_NO_EXPORT", "1")
-            .env("LOOM_SWEEP_NICE", "0")
-            .env("REPLY", reply)
-            .env("CLI_STATUS", exit_code.to_string())
-            .env("LOOM_SHEPHERD_TASK_ID", "test")
-            .stdout(sink.try_clone().unwrap())
-            .stderr(sink.try_clone().unwrap())
-            .status()
+        writeln!(sink, "# LOOM_CLI_START runtime=claude {format}\n{reply}\nCLI diagnostic")
             .unwrap();
-        assert_eq!(exit.code(), Some(exit_code), "{}", fs::read_to_string(&log).unwrap());
+        if format == text && exit_code == 0 {
+            let last = reply
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("");
+            writeln!(
+                sink,
+                "\n# LOOM_CLAUDE_STDOUT_BEGIN capture-1\n{last}\n# LOOM_CLAUDE_STDOUT_END capture-1"
+            )
+            .unwrap();
+        }
         if relay_failed {
             // The host supervisor reports a failed drain on stderr after
             // the session's stdout has finished, without changing its exit.
@@ -2236,20 +2204,19 @@ fn claude_output_mode_and_journal_drain_preserve_champion_reply_provenance() {
         let run = step_end::run_of(&ended, line.as_ref(), Some(post));
         let effect = effect_of(ended.role, &run.outcome, ended.ran_for, &Default::default());
         if expect_hold {
-            assert_eq!(span["loom.step.outcome.reason"], "held", "{args:?}");
-            assert_eq!(class_reason(&row), ("noop", "held"), "{args:?}");
-            assert_eq!(run.outcome.evaluated_head.as_deref(), Some(HEAD), "{args:?}");
-            assert_eq!(effect, Effect::ForgeLadder, "{args:?}");
+            assert_eq!(span["loom.step.outcome.reason"], "held", "{format}: {reply}");
+            assert_eq!(class_reason(&row), ("noop", "held"), "{format}: {reply}");
+            assert_eq!(run.outcome.evaluated_head.as_deref(), Some(HEAD), "{format}: {reply}");
+            assert_eq!(effect, Effect::ForgeLadder, "{format}: {reply}");
         } else {
-            assert_eq!(span["loom.step.outcome.class"], "none", "{args:?}");
-            assert_eq!(class_reason(&row), ("noop", "ci_pending"), "{args:?}");
-            assert_eq!(line, None, "{args:?}");
-            assert_eq!(effect, Effect::FastFailWindow, "{args:?}");
+            assert_eq!(span["loom.step.outcome.class"], "none", "{format}: {reply}");
+            assert_eq!(class_reason(&row), ("noop", "ci_pending"), "{format}: {reply}");
+            assert_eq!(line, None, "{format}: {reply}");
+            assert_eq!(effect, Effect::FastFailWindow, "{format}: {reply}");
         }
     }
 }
 
-#[cfg(unix)]
 fn champion_test_step(
     log: &Path,
     sweep_id: &str,
