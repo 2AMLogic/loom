@@ -27,7 +27,7 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 - **PR #17502**: feat(ratification-lane): export the rubric-check class on the key span
 - **PR #17496**: feat(ratification-lane): operator request to run the keys at a PR's head
 - **Issue #17457** (closed): Verify epic #12304 with fleet discovery rollout measurements
-- **Issue #15652** (closed): Retire unreferenced SweepRegistry::spawn_step / begin_step_spawn and wire check_role_command into sweep_step_unlocked_timed
+- **Issue #15652** (closed): Retire unreferenced SweepRegistry::spawn_step / begin_step_spawn and wire check_role_command into spawn_step_unlocked_timed
 - **Issue #16182** (closed): agy: measure --sandbox availability on the worker host class for the 1.5.18 pin
 - **Issue #11112** (closed): Remove the safehouse (Matrix) integration from Loom: narration, ChatOps/Concierge, peer-claim channel (forge leases remain)
 - **Issue #17504** (closed): Champion released-hold census joins PR numbers across REST pages
