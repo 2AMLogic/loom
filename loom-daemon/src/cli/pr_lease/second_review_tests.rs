@@ -186,17 +186,24 @@ fn a_second_review_the_session_never_reached_leaves_its_reason_and_no_hold() {
 }
 
 /// The first runtime's approval alone never settles the pass, and neither
-/// does an approval of this session that no dispatch record binds; a bound
-/// approval of this very session does.
+/// does an unbound or untrusted approval; a trusted, bound approval of
+/// this very session does.
 #[test]
 fn only_this_sessions_bound_approval_settles_the_pass() {
     // An approval attributed to a session no dispatch record names.
     let unbound = owed_thread() + &approval(6, HEAD, "codex", "step-judge-7-201");
     // This session's approval, after the lease the daemon pre-claimed for it.
     let delivered = owed_thread() + &approval(6, HEAD, "codex", SECOND);
+    // An outsider claiming the correct runtime and session cannot settle it.
+    let forged = owed_thread()
+        + &approval(6, HEAD, "codex", SECOND).replace(
+            AUTHOR,
+            r#""user":{"login":"outsider","type":"User"},"author_association":"CONTRIBUTOR""#,
+        );
     for (rows, comments, recorded) in [
         (owed_thread(), THREAD + 1, true),
         (unbound, THREAD + 2, true),
+        (forged, THREAD + 2, true),
         (delivered, THREAD + 2, false),
     ] {
         let dir = TempDir::new().unwrap();
