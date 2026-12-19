@@ -202,7 +202,7 @@ impl PickSkipReason {
             Exclusion::PoolExhausted => Self::Quota,
             Exclusion::MergeInFlight => Self::InFlight,
             Exclusion::RedMainOnly => Self::Halted,
-            Exclusion::HostConstraint => Self::HostConstraint,
+            Exclusion::HostConstraint | Exclusion::InstallIncompatible => Self::HostConstraint,
             // #15971: a parked review lane is held for the operator — the
             // repo-level item the breaker files is what clears it by hand.
             Exclusion::ReviewLaneParked => Self::OperatorHold,
