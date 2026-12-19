@@ -397,7 +397,17 @@ pub trait Source {
         let text = self
             .repo_text(crate::resync_pin::IGNORE_FILE, sha)?
             .unwrap_or_default();
-        Ok(crate::resync_pin::pin_entries(&text)
+        // Trimmed as the installer's `is_ignored()` does (`[:space:]`, ASCII
+        // here), not with Unicode `trim`, so the parity of a pin holds.
+        Ok(text
+            .lines()
+            .map(|l| {
+                l.split('#')
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b')
+            })
+            .filter(|l| !l.is_empty())
             .map(str::to_owned)
             .collect())
     }
@@ -496,14 +506,22 @@ fn pinned(entries: &[String], path: &str) -> bool {
     })
 }
 
-/// The installer's exact pin semantics (`resync_pin::canonical_label`), used
-/// where a pin *admits* a differing file: unlike `pinned`, no alias widening,
-/// so `loom/hooks/x.sh` does not pin `.loom/hooks/x.sh`.
+/// The installer's exact pin semantics (`is_ignored()` in `resync-installed.sh`),
+/// used where a pin *admits* a differing file: unlike `pinned`, no alias
+/// widening, so `loom/hooks/x.sh` does not pin `.loom/hooks/x.sh`, and
+/// `.loom/.loom/hooks/x.sh` does not either. Entries are taken as the
+/// installer reads them (ASCII whitespace trimmed), so a trailing U+00A0 is
+/// part of the name and misses.
 fn pinned_exact(entries: &[String], path: &str) -> bool {
-    let want = crate::resync_pin::canonical_label(path);
-    entries
-        .iter()
-        .any(|raw| !raw.trim().is_empty() && crate::resync_pin::canonical_label(raw) == want)
+    let rel = path.strip_prefix(".loom/").unwrap_or(path);
+    entries.iter().any(|line| {
+        let dotless = line.strip_prefix("./").unwrap_or(line);
+        let normalized = dotless.strip_prefix(".loom/").unwrap_or(dotless);
+        !line.is_empty()
+            && (line == rel
+                || dotless == path
+                || (normalized != line && normalized.contains('/') && normalized == rel))
+    })
 }
 
 fn no(why: impl Into<String>) -> Verdict {
@@ -616,7 +634,7 @@ fn settings_wiring(src: &dyn Source, head: &str, base: &str, tag: &str) -> Resul
     let base_pins = src
         .resync_ignore(base)
         .map_err(|e| format!("{} unreadable at base: {e}", crate::resync_pin::IGNORE_FILE))?;
-    let expected = expectation(src, head, tag, &declared, &base_text, &pins, &base_pins)?;
+    let expected = expectation(src, head, base, tag, &declared, &base_text, (&pins, &base_pins))?;
     if same_wiring(&head_text, &expected)? {
         return Ok(());
     }
@@ -628,14 +646,14 @@ fn settings_wiring(src: &dyn Source, head: &str, base: &str, tag: &str) -> Resul
 fn expectation(
     src: &dyn Source,
     head: &str,
+    base_sha: &str,
     tag: &str,
     wiring: &Wiring,
     base: &str,
-    pins: &[String],
-    base_pins: &[String],
+    (pins, base_pins): (&[String], &[String]),
 ) -> Result<String, String> {
     use crate::init::hook_wiring::Wired;
-    let verified = verified_scripts(src, head, tag, wiring, pins, base_pins)?;
+    let verified = verified_scripts(src, head, base_sha, tag, wiring, pins, base_pins)?;
     Ok(match wiring.wire(base, |name| verified.contains(name)) {
         Wired::Unchanged => base.to_string(),
         Wired::Changed(text) => text,
@@ -683,6 +701,7 @@ fn declared_wiring(src: &dyn Source, tag: &str) -> Result<Wiring, String> {
 fn verified_scripts<'w>(
     src: &dyn Source,
     head: &str,
+    base_sha: &str,
     tag: &str,
     wiring: &'w Wiring,
     pins: &[String],
@@ -705,12 +724,16 @@ fn verified_scripts<'w>(
                 verified.insert(name);
             }
             Ok(_) if pinned_exact(pins, &path) && pinned_exact(base_pins, &path) => {
-                match src.repo_mode(&path, head) {
-                    Ok(Some(mode)) if REGULAR.contains(&mode.as_str()) => {
-                        verified.insert(name);
-                    }
-                    Ok(_) => {}
-                    Err(e) => return Err(format!("{path} unreadable at head: {e}")),
+                // The installer starting from the base skips a pinned path,
+                // so a hook the pin names but the base did not carry stays
+                // absent: it must be a regular file at both commits.
+                let at = |sha: &str, which: &str| match src.repo_mode(&path, sha) {
+                    Ok(Some(mode)) => Ok(REGULAR.contains(&mode.as_str())),
+                    Ok(None) => Ok(false),
+                    Err(e) => Err(format!("{path} unreadable at {which}: {e}")),
+                };
+                if at(head, "head")? && at(base_sha, "base")? {
+                    verified.insert(name);
                 }
             }
             Ok(_) => {}

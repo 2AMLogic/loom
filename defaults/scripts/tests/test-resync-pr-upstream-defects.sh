@@ -412,13 +412,31 @@ JSON
     # entry for it, so the replay includes it too.
     # pinned_copy <name> <from-dir> <pin> -- a copy of <from-dir> whose
     # .loom/resync-ignore holds <pin>, under a comment and blank lines.
+    # The pin is read from the commits, as the installer saw it: committed at
+    # HEAD, and present at a base that also carries the hook. PB_NOPIN=1 leaves
+    # it out of the base, PB_NOHOOK=1 leaves the hook out, PB_UNCOMMITTED=1
+    # leaves it in the checkout only (an ignored local pin file).
     pinned_copy() {
-        rm -rf "$WORKDIR/hp-$1"; mkdir -p "$WORKDIR/hp-$1"; cp -a "$2/." "$WORKDIR/hp-$1/"
-        printf '# local overrides\n\n%s  # maintained here\n' "$3" > "$WORKDIR/hp-$1/.loom/resync-ignore"
+        local hk="$WORKDIR/hp-$1" tree blob idx="$WORKDIR/pb-index" pin_blob hook_blob
+        rm -rf "$hk"; mkdir -p "$hk"; cp -a "$2/." "$hk/"
+        printf '# local overrides\n\n%s  # maintained here\n' "$3" > "$hk/.loom/resync-ignore"
+        pin_blob="$(git -C "$hk" hash-object -w "$hk/.loom/resync-ignore")"
+        hook_blob="$(git -C "$hk" hash-object -w "$hk/.loom/hooks/guard-worktree-paths.sh")"
+        rm -f "$idx"; GIT_INDEX_FILE="$idx" git -C "$hk" read-tree "$BASE"
+        [[ -n "${PB_NOPIN:-}" ]] || GIT_INDEX_FILE="$idx" git -C "$hk" update-index --add --cacheinfo "100644,$pin_blob,.loom/resync-ignore"
+        [[ -n "${PB_NOHOOK:-}" ]] || GIT_INDEX_FILE="$idx" git -C "$hk" update-index --add --cacheinfo "100755,$hook_blob,.loom/hooks/guard-worktree-paths.sh"
+        tree="$(GIT_INDEX_FILE="$idx" git -C "$hk" write-tree)"
+        git -C "$hk" -c user.name=t -c user.email=t@t commit-tree "$tree" -p "$BASE" -m "pinned base" > "$WORKDIR/hp-$1.base"
+        if [[ -z "${PB_UNCOMMITTED:-}" ]]; then
+            git -C "$hk" add -A >/dev/null 2>&1
+            git -C "$hk" -c user.name=t -c user.email=t@t commit -qm "head" >/dev/null 2>&1
+        fi
     }
+    # swp <name> <list> -- sw over a pinned_copy fixture, against its own base.
+    swp() { sw "$WORKDIR/hp-$1" "$2" "$(<"$WORKDIR/hp-$1.base")"; }
     for hookpin in hooks/guard-worktree-paths.sh .loom/hooks/guard-worktree-paths.sh; do
         pinned_copy pinned "$WORKDIR/hp-edited" "$hookpin"
-        OUT="$(sw "$WORKDIR/hp-pinned" "$SETLIST")"
+        OUT="$(swp pinned "$SETLIST")"
         assert_eq MANAGED "$(cls_of "$OUT" .claude/settings.json)" "a wired script that differs from the release but is pinned ($hookpin) -> MANAGED"
         assert_eq clean "$(last "$OUT")" "$hookpin: the diff is clean"
     done
@@ -426,27 +444,39 @@ JSON
     # The pin admits the script and nothing else: each extra still fails.
     pinned_copy pinned-perm "$WORKDIR/hp-pinned" hooks/guard-worktree-paths.sh
     jq '.permissions.allow += ["Bash(rm:*)"]' "$HP/.claude/settings.json" > "$WORKDIR/hp-pinned-perm/.claude/settings.json"
-    assert_eq OFF_SURFACE "$(cls_of "$(sw "$WORKDIR/hp-pinned-perm" "$SETLIST")" .claude/settings.json)" "a pinned hook plus an extra permission -> OFF_SURFACE"
+    assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-perm "$SETLIST")" .claude/settings.json)" "a pinned hook plus an extra permission -> OFF_SURFACE"
     pinned_copy pinned-hook "$WORKDIR/hp-pinned" hooks/guard-worktree-paths.sh
     jq '.hooks.Notification = [{"matcher":"","hooks":[{"type":"command","command":"./extra.sh"}]}]' "$HP/.claude/settings.json" > "$WORKDIR/hp-pinned-hook/.claude/settings.json"
-    assert_eq OFF_SURFACE "$(cls_of "$(sw "$WORKDIR/hp-pinned-hook" "$SETLIST")" .claude/settings.json)" "a pinned hook plus an extra hook -> OFF_SURFACE"
+    assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-hook "$SETLIST")" .claude/settings.json)" "a pinned hook plus an extra hook -> OFF_SURFACE"
     pinned_copy pinned-tmo "$WORKDIR/hp-pinned" hooks/guard-worktree-paths.sh
     jq '.hooks.PreToolUse |= map(.hooks |= map(if (.command | contains(".loom/hooks/guard-worktree-paths.sh")) then .timeout = 600 else . end))' "$HP/.claude/settings.json" > "$WORKDIR/hp-pinned-tmo/.claude/settings.json"
-    assert_eq OFF_SURFACE "$(cls_of "$(sw "$WORKDIR/hp-pinned-tmo" "$SETLIST")" .claude/settings.json)" "a pinned hook plus an edited timeout -> OFF_SURFACE"
+    assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-tmo "$SETLIST")" .claude/settings.json)" "a pinned hook plus an edited timeout -> OFF_SURFACE"
     # Absent from disk or a symlink, a pinned hook is not wired, as an unpinned
     # one is not; and the launcher stays the release's, pin or no pin.
-    rm -rf "$WORKDIR/hp-pinned-gone"; cp -a "$WORKDIR/hp-pinned" "$WORKDIR/hp-pinned-gone"
+    rm -rf "$WORKDIR/hp-pinned-gone"; cp -a "$WORKDIR/hp-pinned" "$WORKDIR/hp-pinned-gone"; cp "$WORKDIR/hp-pinned.base" "$WORKDIR/hp-pinned-gone.base"
     rm -f "$WORKDIR/hp-pinned-gone/.loom/hooks/guard-worktree-paths.sh"
-    assert_eq OFF_SURFACE "$(cls_of "$(sw "$WORKDIR/hp-pinned-gone" "$SETLIST")" .claude/settings.json)" "a pinned hook the head does not carry -> OFF_SURFACE"
-    rm -rf "$WORKDIR/hp-pinned-link"; cp -a "$WORKDIR/hp-pinned" "$WORKDIR/hp-pinned-link"
+    assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-gone "$SETLIST")" .claude/settings.json)" "a pinned hook the head does not carry -> OFF_SURFACE"
+    rm -rf "$WORKDIR/hp-pinned-link"; cp -a "$WORKDIR/hp-pinned" "$WORKDIR/hp-pinned-link"; cp "$WORKDIR/hp-pinned.base" "$WORKDIR/hp-pinned-link.base"
     rm -f "$WORKDIR/hp-pinned-link/.loom/hooks/guard-worktree-paths.sh"
     ln -s "$REL6/defaults/hooks/guard-worktree-paths.sh" "$WORKDIR/hp-pinned-link/.loom/hooks/guard-worktree-paths.sh"
-    assert_eq OFF_SURFACE "$(cls_of "$(sw "$WORKDIR/hp-pinned-link" "$SETLIST")" .claude/settings.json)" "a pinned hook that is a symlink -> OFF_SURFACE"
+    assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-link "$SETLIST")" .claude/settings.json)" "a pinned hook that is a symlink -> OFF_SURFACE"
     pinned_copy pinned-launcher "$WORKDIR/hp-launcher" hooks/hook-wiring.sh
-    assert_eq OFF_SURFACE "$(cls_of "$(sw "$WORKDIR/hp-pinned-launcher" "$SETLIST")" .claude/settings.json)" "a pinned launcher that differs from the release -> OFF_SURFACE"
+    assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-launcher "$SETLIST")" .claude/settings.json)" "a pinned launcher that differs from the release -> OFF_SURFACE"
     # A pin for something else admits nothing.
     pinned_copy pinned-other "$WORKDIR/hp-edited" hooks/post-worktree.sh
-    assert_eq OFF_SURFACE "$(cls_of "$(sw "$WORKDIR/hp-pinned-other" "$SETLIST")" .claude/settings.json)" "a differing script that some other pin does not name -> OFF_SURFACE"
+    assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-other "$SETLIST")" .claude/settings.json)" "a differing script that some other pin does not name -> OFF_SURFACE"
+    # The proof reads the pin and the hook from the commits (#17200 review).
+    PB_NOPIN=1 pinned_copy pinned-nobasepin "$WORKDIR/hp-edited" hooks/guard-worktree-paths.sh
+    assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-nobasepin "$SETLIST")" .claude/settings.json)" "a pin the PR itself adds (absent at the base) -> OFF_SURFACE"
+    PB_NOHOOK=1 pinned_copy pinned-nobasehook "$WORKDIR/hp-edited" hooks/guard-worktree-paths.sh
+    assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-nobasehook "$SETLIST")" .claude/settings.json)" "an existing pin whose hook first appears in the PR -> OFF_SURFACE"
+    PB_UNCOMMITTED=1 pinned_copy pinned-local "$WORKDIR/hp-edited" hooks/guard-worktree-paths.sh
+    assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-local "$SETLIST")" .claude/settings.json)" "a pin file only in the checkout (not in HEAD) -> OFF_SURFACE"
+    # Entries the installer does not honour for .loom/hooks/x.sh.
+    pinned_copy pinned-double "$WORKDIR/hp-edited" .loom/.loom/hooks/guard-worktree-paths.sh
+    assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-double "$SETLIST")" .claude/settings.json)" "a .loom/.loom/ doubled pin -> OFF_SURFACE (the installer misses it)"
+    pinned_copy pinned-nbsp "$WORKDIR/hp-edited" $'hooks/guard-worktree-paths.sh\xc2\xa0'
+    assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-nbsp "$SETLIST")" .claude/settings.json)" "a pin followed by U+00A0 -> OFF_SURFACE (the installer misses it)"
 
     # Inputs it cannot read or parse.
     rm -rf "$WORKDIR/hp-bad"; cp -a "$HP" "$WORKDIR/hp-bad"

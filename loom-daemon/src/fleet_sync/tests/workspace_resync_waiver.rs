@@ -778,6 +778,8 @@ fn pinned_hook_pr() -> Fake {
         .push((format!("defaults/hooks/{PINNED}"), "p1-at-the-tag".to_string()));
     f.modes
         .push((hook(PINNED), HEAD.to_string(), "100755".to_string()));
+    f.modes
+        .push((hook(PINNED), BASE.to_string(), "100755".to_string()));
     f
 }
 
@@ -850,6 +852,45 @@ fn a_pinned_hook_absent_from_disk_or_not_a_regular_file_is_not_wired() {
     pin(&mut f, &format!("hooks/{PINNED}"));
     f.modes[0].2 = "120000".to_string();
     holds(&f, SETTINGS);
+}
+
+#[test]
+fn a_pinned_hook_the_base_did_not_carry_as_a_regular_file_is_not_wired() {
+    // An existing pin naming a hook that first appears in the PR: the installer
+    // skips the pinned path, so the base's replay never wires it.
+    let mut f = pinned_hook_pr();
+    pin(&mut f, &format!("hooks/{PINNED}"));
+    f.modes.retain(|(_, s, _)| s != BASE);
+    holds(&f, SETTINGS);
+    assert_ne!(land(&f, &Fx::new(Checks::Green, Ok(())), 1).word(), "landed-by-daemon");
+    // A symlink at the base is no regular file either.
+    let mut f = pinned_hook_pr();
+    pin(&mut f, &format!("hooks/{PINNED}"));
+    f.modes.iter_mut().for_each(|m| {
+        if m.1 == BASE {
+            m.2 = "120000".to_string();
+        }
+    });
+    holds(&f, SETTINGS);
+}
+
+#[test]
+fn a_pin_the_installer_does_not_honour_does_not_admit_a_hook() {
+    // `.loom/.loom/hooks/x.sh` and a trailing U+00A0 both miss in the installer.
+    for entry in [
+        format!(".loom/.loom/hooks/{PINNED}"),
+        format!("hooks/{PINNED}\u{a0}"),
+        format!("\u{a0}hooks/{PINNED}"),
+    ] {
+        let mut f = pinned_hook_pr();
+        pin(&mut f, &entry);
+        holds(&f, SETTINGS);
+        assert_ne!(
+            land(&f, &Fx::new(Checks::Green, Ok(())), 1).word(),
+            "landed-by-daemon",
+            "{entry:?}"
+        );
+    }
 }
 
 #[test]

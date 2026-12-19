@@ -91,6 +91,38 @@ _resync_hit() {
   return 1
 }
 
+# _resync_blob_mode <root> <rev> <path> -- print the git tree mode of <path> at
+# <rev> when it is a blob (a symlink is 120000, a directory is no blob); nothing
+# otherwise. Reads the commit, never the checkout.
+_resync_blob_mode() {
+  local m t _
+  read -r m t _ < <(git -C "$1" ls-tree "$2" -- "$3" 2>/dev/null) || return 1
+  [[ "$t" == blob ]] && printf '%s\n' "$m"
+}
+
+# _resync_exact_pin <root> <rev> <installed-path> -- succeed when the pin file
+# AT <rev> pins <installed-path> by the installer's own is_ignored() rules, not
+# the wider _resync_hit aliases: for ".loom/hooks/x.sh" (rel "hooks/x.sh"), an
+# entry equal to the rel, equal to the path after one leading "./", or equal to
+# the rel after stripping one "./" and one ".loom/". Entries are trimmed of
+# [:space:] exactly as the installer does. The file is read from the commit, so
+# an ignored checkout-local pin file proves nothing.
+_resync_exact_pin() {
+  local line normalized rel="${3#.loom/}"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%%#*}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -z "$line" ]] && continue
+    normalized="${line#./}"; normalized="${normalized#.loom/}"
+    if [[ "$line" == "$rel" || "${line#./}" == "$3" \
+        || ( "$normalized" != "$line" && "$normalized" == */* && "$normalized" == "$rel" ) ]]; then
+      return 0
+    fi
+  done < <(git -C "$1" show "$2:.loom/resync-ignore" 2>/dev/null)
+  return 1
+}
+
 # _resync_retired_hit <retired-entries> <path> -- succeed when a listed retirement
 # installs at <path>. Entries are report-relative ("docs/eta.md"); the installer's
 # retired_target_path() maps them to the installed path (".loom/docs/eta.md"), so
@@ -117,7 +149,8 @@ _resync_retired_hit() {
 # repo-owned and is no byte-copy of any defaults/ file, so the proof replays
 # the installer: in a scratch directory, the base's settings plus the hook
 # scripts the head carries byte-identical to the release's defaults/hooks/ --
-# or pinned in .loom/resync-ignore (<pins>, its entries; #17157) -- go through
+# or pinned in the commits' .loom/resync-ignore (<pins> is no longer read: the
+# pin file comes from the base and HEAD trees, #17157) -- go through
 # the release's own ensure_project_hook_wiring, and the whole result must
 # equal the head's file as JSON (keys sorted, array order kept). The entry the
 # installer renders is a function of the hook's event and name alone, so a
@@ -129,7 +162,7 @@ _resync_retired_hit() {
 # every write lands under the scratch directory. Any read, parse or provenance
 # failure fails: the caller reads that as dirty.
 _resync_settings_wiring() {
-  local rel root base pins lib head hooks scratch name rc=1
+  local rel root base pins lib head hooks scratch name mode rev rc=1
   rel="$(cd "${1:-}" 2>/dev/null && pwd)" && root="$(cd "${2:-}" 2>/dev/null && pwd)" || return 1
   base="${3:-}"
   pins="${4:-}"
@@ -153,7 +186,18 @@ _resync_settings_wiring() {
     source "$lib" >/dev/null 2>&1 || exit 1
     for name in "${_PHOOK_NAMES[@]}"; do
       [[ -f "$hooks/$name" && ! -L "$hooks/$name" ]] || continue
-      cmp -s "$hooks/$name" "$rel/defaults/hooks/$name" || _resync_hit "$pins" ".loom/hooks/$name" || continue
+      if ! cmp -s "$hooks/$name" "$rel/defaults/hooks/$name"; then
+        # A differing script is the repo's own only if a pin the repo already
+        # had (the commit's pin file at the base AND at HEAD, never the
+        # checkout's) names it and it is a regular file in both trees: the
+        # installer skips a pinned path, so a hook the PR first adds stays
+        # absent from the base's replay.
+        for rev in "$base" HEAD; do
+          mode="$(_resync_blob_mode "$root" "$rev" ".loom/hooks/$name")" || continue 2
+          [[ "$mode" == 100644 || "$mode" == 100755 ]] || continue 2
+          _resync_exact_pin "$root" "$rev" ".loom/hooks/$name" || continue 2
+        done
+      fi
       cp "$hooks/$name" ".loom/hooks/$name" || exit 1
     done
     ensure_project_hook_wiring "$scratch" >/dev/null 2>&1 || exit 1
