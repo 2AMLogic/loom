@@ -6234,7 +6234,7 @@ fn standalone_job_exports_its_admission_span_over_otlp() {
     let stub = env._root.path().join("gh-test-token");
     crate::exec_test_support::write_executable(
         &stub,
-        &format!(
+        format!(
             r#"#!/bin/sh
 [ "$1 $2" = "auth token" ] || exit 2
 [ "$GH_CONFIG_DIR" = "{}" ] || exit 3
