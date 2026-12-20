@@ -200,25 +200,14 @@ fn probe_scope(
     probe_unit: &str,
     mut run_probe: impl FnMut(&[OsString]) -> Result<(), String>,
 ) -> Scope {
-    let probe_unit_flag = format!("--unit={probe_unit}");
-    let unit_flag = format!("--unit={unit}");
-    let slice_flag = format!("--slice={AGENTS_SLICE}");
-    let probe_head = [
-        "--user",
-        "--scope",
-        "--quiet",
-        &probe_unit_flag,
-        &slice_flag,
-    ];
-    let named_head = ["--user", "--scope", "--quiet", &unit_flag, &slice_flag];
     // THREE-WAY outcome, not two (issue #6129): naming is an ergonomics
     // layer over the functional containment, so a host that rejects
     // `--unit=`/`--slice=` is re-probed with the unnamed form before giving
     // up — scope kept, enumeration degraded.
-    let named_err = match run_probe(&systemd_run(&probe_head, props, Some("true"))) {
+    let named_err = match run_probe(&systemd_run(Some(probe_unit), props, Some("true"))) {
         Ok(()) => {
             return Scope {
-                prefix: Some(systemd_run(&named_head, props, None)),
+                prefix: Some(systemd_run(Some(unit), props, None)),
                 decision: Some(format!(
                     "spawn-worker: scope unit={unit} slice={AGENTS_SLICE} {memory} (issue #16272)"
                 )),
@@ -226,10 +215,9 @@ fn probe_scope(
         }
         Err(error) => error,
     };
-    let unnamed_head = ["--user", "--scope", "--quiet"];
-    match run_probe(&systemd_run(&unnamed_head, props, Some("true"))) {
+    match run_probe(&systemd_run(None, props, Some("true"))) {
         Ok(()) => Scope {
-            prefix: Some(systemd_run(&unnamed_head, props, None)),
+            prefix: Some(systemd_run(None, props, None)),
             decision: Some(format!(
                 "spawn-worker: scope UNNAMED — this host rejected --unit=/--slice= ({named_err}); \
                  scope enumeration unavailable, use loom-daemon-quiesce.sh's process scan to \
@@ -279,12 +267,20 @@ fn props(memory_max_mb: Option<u64>) -> Vec<String> {
     props
 }
 
-/// One `systemd-run` invocation: `head`, the properties, then `--` and
-/// either `command` (a probe's `true`) or nothing — the real wrap ends at
-/// `--`, where the harness binary takes over.
-fn systemd_run(head: &[&str], props: &[String], command: Option<&str>) -> Vec<OsString> {
-    let mut argv: Vec<OsString> = vec!["systemd-run".into()];
-    argv.extend(head.iter().map(OsString::from));
+/// The probe runs `true`. The launch prefix ends at `--` for the harness.
+fn systemd_run(unit: Option<&str>, props: &[String], command: Option<&str>) -> Vec<OsString> {
+    // The default description includes the harness argv, which may contain the prompt.
+    let mut argv = vec![
+        "systemd-run".into(),
+        "--user".into(),
+        "--scope".into(),
+        "--quiet".into(),
+        "--description=Loom agent".into(),
+    ];
+    if let Some(unit) = unit {
+        argv.push(format!("--unit={unit}").into());
+        argv.push(format!("--slice={AGENTS_SLICE}").into());
+    }
     argv.extend(props.iter().map(OsString::from));
     argv.push("--".into());
     if let Some(command) = command {
@@ -384,7 +380,7 @@ mod tests {
     #[test]
     fn real_wrap_ends_where_the_harness_takes_over() {
         let props = props(Some(4096));
-        let named = systemd_run(&["--user", "--scope", "--quiet", "--unit=u"], &props, None);
+        let named = systemd_run(Some("u"), &props, None);
         assert_eq!(
             strings(&named),
             [
@@ -392,7 +388,9 @@ mod tests {
                 "--user",
                 "--scope",
                 "--quiet",
+                "--description=Loom agent",
                 "--unit=u",
+                "--slice=loom-agents.slice",
                 "-p",
                 "OOMPolicy=continue",
                 "-p",
@@ -400,7 +398,7 @@ mod tests {
                 "--"
             ]
         );
-        let probe = systemd_run(&["--user", "--scope", "--quiet"], &props, Some("true"));
+        let probe = systemd_run(None, &props, Some("true"));
         assert_eq!(strings(&probe).pop(), Some("true".into()));
         assert_eq!(probe[probe.len() - 2].to_string_lossy(), "--");
     }
@@ -424,7 +422,7 @@ mod tests {
         assert_eq!(plain.get_args().count(), 0);
 
         let scope = Scope {
-            prefix: Some(systemd_run(&["--user", "--scope", "--unit=u"], &props(None), None)),
+            prefix: Some(systemd_run(Some("u"), &props(None), None)),
             decision: None,
         };
         let exe = std::env::current_exe().unwrap();
@@ -435,7 +433,10 @@ mod tests {
             [
                 "--user",
                 "--scope",
+                "--quiet",
+                "--description=Loom agent",
                 "--unit=u",
+                "--slice=loom-agents.slice",
                 "-p",
                 "OOMPolicy=continue",
                 "--",

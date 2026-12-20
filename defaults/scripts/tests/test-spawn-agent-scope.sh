@@ -9,7 +9,8 @@
 #
 # Hermetic: stub systemd-run / systemctl / loom-daemon / codex under a temp
 # PATH, with LOOM_SYSTEMD_FORCE=1 taking the "systemd host" branch on any
-# platform (lib/systemd-user.sh's test seam). No real scope is ever made.
+# platform (lib/systemd-user.sh's test seam). The unnamed fallback uses the
+# built daemon for its MemoryMax decision. No real scope is ever made.
 # Pattern: test-spawn-claude-memory-max.sh.
 set -uo pipefail
 
@@ -27,6 +28,9 @@ mkdir -p "$WS/.loom" "$T/bin"
 echo '{"runtimes": {"containment": {"enabled": false}}}' >"$WS/.loom/config.json"
 ln -s "$SCRIPTS_DIR" "$WS/.loom/scripts"
 
+source "$SCRIPTS_DIR/tests/lib/require-daemon-bin.sh"
+loom_test_require_daemon_bin --self-only "$SCRIPTS_DIR" ram-scope-limit
+
 SYSTEMD_RUN_LOG="$T/systemd-run.log"
 DAEMON_LOG="$T/daemon.log"
 
@@ -42,11 +46,14 @@ if [[ "$*" == "--expand-environment=no --version" ]]; then
 fi
 echo "$*" >>"$SYSTEMD_RUN_LOG"
 expand=1
+description=
 while [[ $# -gt 0 && "$1" != "--" ]]; do
     case "$1" in
+        --description=*) description="${1#--description=}" ;;
         --expand-environment=no)
             [[ "${STUB_OLD_SYSTEMD:-0}" == 0 ]] || exit 1
             expand=0 ;;
+        --unit=*) [[ "${STUB_REJECT_UNIT:-0}" == 0 ]] || exit 1 ;;
         --slice=*) [[ "${STUB_REJECT_SLICE:-0}" == 0 ]] || exit 1 ;;
     esac
     shift
@@ -65,6 +72,7 @@ if [[ "${STUB_OLD_SYSTEMD:-0}" == 0 && "$expand" == 1 ]]; then
     ref='${SCOPE_EXAMPLE}'
     args=("${args[@]//"$ref"/${SCOPE_EXAMPLE:-}}")
 fi
+export STUB_SCOPE_DESCRIPTION="$description"
 exec "${args[@]}"
 STUB
 printf '#!/usr/bin/env bash\nexit 0\n' >"$T/bin/systemctl"
@@ -93,6 +101,7 @@ cat >"$T/bin/fake-cli" <<'MOCK'
 #!/usr/bin/env bash
 echo "fake-cli ran scope-unit=${LOOM_AGENT_SCOPE_UNIT:-unset}"
 printf 'arg=<%s>\n' "$@"
+printf 'unit description=<%s>\n' "${STUB_SCOPE_DESCRIPTION:-}"
 MOCK
 # Fake codex (test-spawn-codex-sandbox-noop.sh's): final message on stdout,
 # exit \$MOCK_RC.
@@ -114,9 +123,9 @@ last_call() { tail -n1 "$SYSTEMD_RUN_LOG"; }
 # only resolves the manifest defaults ahead of it (test-spawn-generic-launch.sh).
 generic_headless() {
     reset_logs
-    env "${SCRUB[@]}" "$@" WORKSPACE="$WS" LOOM_GENERIC_RUNTIME_NAME=aider \
+    env "${SCRUB[@]}" LOOM_DAEMON_BIN="$T/bin/loom-daemon" "$@" WORKSPACE="$WS" LOOM_GENERIC_RUNTIME_NAME=aider \
         LOOM_GENERIC_CLI_BIN="${GENERIC_CLI_BIN:-fake-cli}" LOOM_GENERIC_PROMPT_FLAG=--message LOOM_SWEEP_NICE=0 \
-        LOOM_DAEMON_BIN="$T/bin/loom-daemon" PATH="$T/bin:$PATH" \
+        PATH="$T/bin:$PATH" \
         "$SCRIPTS_DIR/spawn-generic.sh" -p "${GENERIC_PROMPT:-hi}" 2>&1
 }
 generic_interactive() {
@@ -158,6 +167,9 @@ for reject_slice in 0 1; do
         if [[ "$FINAL" == *"-- fake-cli --message $prompt" && "$OUT" == *"arg=<$prompt>"* ]]; then
             ok "literal prompt delivered in scope (reject_slice=$reject_slice old_systemd=$old_systemd)"
         else bad "literal prompt (reject_slice=$reject_slice old_systemd=$old_systemd): $FINAL / $OUT"; fi
+        if grep -Fxq 'unit description=<Loom agent>' <<<"$OUT"; then
+            ok "scope description is fixed (reject_slice=$reject_slice old_systemd=$old_systemd)"
+        else bad "scope description (reject_slice=$reject_slice old_systemd=$old_systemd): $OUT"; fi
     done
 done
 
@@ -208,10 +220,11 @@ if [[ "$(last_call)" != *MemoryMax* && "$OUT" == *"fake-cli ran"* ]]; then
     ok "any other exit (an older binary): no MemoryMax, the launch proceeds"
 else bad "unknown exit: $(last_call)"; fi
 
-OUT="$(generic_headless STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_SYSTEMD_FORCE=1 STUB_REJECT_SLICE=1)"
+# Reject only explicit unit names, including the daemon's own property probe.
+OUT="$(generic_headless LOOM_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" LOOM_SWEEP_MEMORY_MAX=128 LOOM_SYSTEMD_FORCE=1 STUB_REJECT_UNIT=1)"
 FINAL="$(last_call)"
 if [[ "$FINAL" != *"--unit="* && "$FINAL" != *"--slice="* && "$FINAL" == *"OOMPolicy=continue"* \
-        && "$FINAL" == *"MemoryMax=4096M"* && "$FINAL" == *"-- fake-cli --message hi" \
+        && "$FINAL" == *"-p MemoryMax=128M"* && "$FINAL" == *"-- fake-cli --message hi" \
         && "$OUT" == *"UNNAMED systemd --user scope"* && "$OUT" == *"fake-cli ran"* ]]; then
     ok "a host that rejects --unit=/--slice= keeps the scope (and its MemoryMax) unnamed, with a warning"
 else bad "unnamed fallback: $FINAL / $OUT"; fi

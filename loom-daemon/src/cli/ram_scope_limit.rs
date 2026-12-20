@@ -118,24 +118,28 @@ fn observed_peak(workspace: &Path) -> Option<u64> {
 }
 
 /// Whether systemd accepts a single property on a throwaway `--user` scope.
-/// The unit name carries `spawn-claude.sh`'s probe prefix so the daemon's
-/// scope discovery skips it.
+/// Try a probe unit the daemon's scope discovery skips. If the manager
+/// rejects explicit unit names, the unnamed scope can still enforce the property.
 fn systemd_accepts(property: &str) -> bool {
-    let unit = format!(
-        "loom-agent-probe-{}-{}.scope",
+    let unit_arg = format!(
+        "--unit=loom-agent-probe-{}-{}.scope",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos())
     );
-    Command::new("systemd-run")
-        .args(["--user", "--scope", "--quiet", &format!("--unit={unit}")])
-        .args(["-p", property, "--", "true"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let accepts = |unit: Option<&str>| {
+        Command::new("systemd-run")
+            .args(["--user", "--scope", "--quiet"])
+            .args(unit)
+            .args(["-p", property, "--", "true"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    accepts(Some(&unit_arg)) || accepts(None)
 }
 
 /// The one-line account of the decision and the source that made it.

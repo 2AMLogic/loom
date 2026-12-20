@@ -232,9 +232,10 @@ loom_agent_scope_wrap() {
     local _probe_unit="loom-agent-probe-$$-${RANDOM}${RANDOM}.scope"
     local _scope_props=(--slice="$_slice")
 
+    # The default description includes the CLI argv, which may contain the prompt.
+    local _scope_cmd=(systemd-run --user --scope --quiet "--description=Loom agent")
     # systemd 258 expands environment references in scope argv by default.
     # Ask the local runner's option parser so older runners keep their scope.
-    local _scope_cmd=(systemd-run --user --scope --quiet)
     if systemd-run --expand-environment=no --version >/dev/null 2>&1; then
         _scope_cmd+=(--expand-environment=no)
     fi

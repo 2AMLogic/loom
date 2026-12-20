@@ -124,18 +124,24 @@ fn kimi_config_alias_profile_passes_m_and_never_touches_env_family_vars() {
 fn scoped_worker(root: &std::path::Path) -> Command {
     let runner = r#"#!/bin/sh
 set -eu
-unit='' literal=no
+unit=unnamed literal=no memory=unset description=unset
 while [ "$1" != -- ]; do
     case "$1" in
         --version) exit 0 ;;
-        --unit=*) unit=${1#--unit=} ;;
+        --unit=*)
+            [ "${REJECT_UNIT:-0}" = 0 ] || exit 1
+            unit=${1#--unit=} ;;
+        MemoryMax=*)
+            [ "${REJECT_MEMORY:-0}" = 0 ] || exit 1
+            memory=${1#MemoryMax=} ;;
+        --description=*) description=${1#--description=} ;;
         --expand-environment=no) literal=yes ;;
     esac
     shift
 done
 shift
 if [ "$1" != true ]; then
-    printf '%s %s\n' "$unit" "$literal" >> "$SCOPE_LOG"
+    printf '%s literal=%s memory=%s description=%s\n' "$unit" "$literal" "$memory" "$description" >> "$SCOPE_LOG"
     # systemd-run reports its own exit 1 when it cannot execute the CLI.
     target=$(command -v "$1") && [ -x "$target" ] || exit 1
 fi
@@ -188,12 +194,37 @@ fn nested_harness_gets_its_own_scope_and_literal_argv() {
     let scopes = std::fs::read_to_string(root.join("scopes")).unwrap();
     let units: Vec<_> = scopes.lines().collect();
     assert_eq!(units.len(), 2, "{scopes}");
-    assert_eq!(units[0], format!("{assigned} yes"), "{scopes}");
-    assert!(
-        units[1].starts_with("loom-agent-") && units[1].ends_with(".scope yes"),
-        "{scopes}"
-    );
+    let properties = "literal=yes memory=unset description=Loom agent";
+    assert_eq!(units[0], format!("{assigned} {properties}"), "{scopes}");
+    let (unit, child_properties) = units[1].split_once(' ').unwrap();
+    assert!(unit.starts_with("loom-agent-") && unit.ends_with(".scope"), "{scopes}");
+    assert_eq!(child_properties, properties);
     assert_ne!(units[0], units[1], "{scopes}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unnamed_scope_keeps_supported_memory_limit_and_fixed_description() {
+    for (reject_memory, expected_memory) in [("0", "128M"), ("1", "unset")] {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        kimi_alias_profile(root);
+        let prompt = "sample prompt for the harness";
+        let out = scoped_worker(root)
+            .env("LOOM_SWEEP_MEMORY_MAX", "128")
+            .env("REJECT_UNIT", "1")
+            .env("REJECT_MEMORY", reject_memory)
+            .args(["-p", prompt])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("arg={prompt:?}")));
+        let scopes = std::fs::read_to_string(root.join("scopes")).unwrap();
+        assert_eq!(
+            scopes.trim_end(),
+            format!("unnamed literal=yes memory={expected_memory} description=Loom agent")
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
