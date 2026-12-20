@@ -302,10 +302,25 @@ const KEY_REVIEWS: &str = concat!(
 static OWN_PR: LazyLock<Regex> = LazyLock::new(|| compile(CURRENT_PR));
 static MERGE: LazyLock<Regex> = LazyLock::new(|| compile(r"\b(?:merges?|merging|merged)\b"));
 static RATIFICATION: LazyLock<Regex> = LazyLock::new(|| compile(r"ratif\w*"));
-static OTHER_PR: LazyLock<Regex> = LazyLock::new(|| {
-    compile(
-        r"\b(?:later|separate|future|subsequent|next|another|follow[- ]up)(?:,\s*operator-approved)?\s+(?:pr|pull\s+request)\b",
-    )
+const FUTURE_PR: &str = concat!(
+    r"\b(?:(?:a|the|that)\s+)?(?:later|separate|future|subsequent|next|another|follow[- ]up)",
+    r"(?:,\s*operator-approved)?\s+(?:pr|pull\s+request)\b",
+);
+static OTHER_PR: LazyLock<Regex> = LazyLock::new(|| compile(FUTURE_PR));
+
+/// Bind a future PR to the action it performs or supplies. A reference to a
+/// future PR elsewhere in the clause does not defer a current merge.
+static FUTURE_PR_ACTION: LazyLock<Regex> = LazyLock::new(|| {
+    compile(&format!(
+        concat!(
+            r"\b(?:merge\s+of|approval\s+of|merging|approving|ratified\s+(?:in|on|by)",
+            r"|ratification\s+(?:is(?:\s+deferred\s+to)?|(?:happens|occurs)\s+in))\s+{pr}",
+            r"|{pr}(?:['’]s\s+(?:merge|approval)",
+            r"|\s+(?:(?:is|gets|has\s+been|will(?:\s+be)?)\s+)?",
+            r"(?:merge[ds]?|approve[ds]?|ratif(?:y|ies)))\b",
+        ),
+        pr = FUTURE_PR,
+    ))
 });
 
 /// Whether `content` declares that merging ratifies it, or that the record
@@ -472,10 +487,9 @@ struct ReviewRequirement {
 }
 
 impl ReviewRequirement {
-    /// Accumulate requirements for this PR and identify clauses about another
-    /// PR. Reviews and references such as "when it is merged" can refer back
-    /// to a previously named PR.
-    fn observe(&mut self, part: &str) -> bool {
+    /// Accumulate requirements for this PR and identify the action attached
+    /// to another PR. "When it is merged" can refer back to that PR.
+    fn observe(&mut self, part: &str) -> Option<&'static Regex> {
         static PAIR: LazyLock<Regex> = LazyLock::new(|| compile(KEY_REVIEWS));
         static MERGE_REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
             compile(
@@ -483,16 +497,21 @@ impl ReviewRequirement {
             )
         });
         let own = OWN_PR.is_match(part);
-        let names_other_pr = !own && OTHER_PR.is_match(part);
-        if own || names_other_pr {
-            self.other_pr = names_other_pr;
+        let future_action = if FUTURE_PR_ACTION.is_match(part) {
+            Some(&*FUTURE_PR_ACTION)
+        } else if !own && self.other_pr && MERGE_REFERENCE.is_match(part) {
+            Some(&*MERGE_REFERENCE)
+        } else {
+            None
+        };
+        if own || OTHER_PR.is_match(part) {
+            self.other_pr = future_action.is_some() || !own;
         }
-        let pair = PAIR.is_match(part);
         if !self.other_pr {
-            self.pair |= pair;
+            self.pair |= PAIR.is_match(part);
             self.own_merge_or_pr |= own || MERGE.is_match(part);
         }
-        names_other_pr || (self.other_pr && (pair || MERGE_REFERENCE.is_match(part)))
+        future_action
     }
 }
 
@@ -513,11 +532,18 @@ fn declares_in_block(
         let mut deferred = false;
         let mut independent_act = false;
         for part in COORDINATION.split(sentence) {
-            if reviews.observe(part) && !conditional && !DEFERRAL_QUALIFIER.is_match(part) {
+            let future_action = reviews.observe(part);
+            if let Some(future_action) =
+                future_action.filter(|_| !conditional && !DEFERRAL_QUALIFIER.is_match(part))
+            {
                 deferred = true;
+                // Evaluate either side of the future action independently.
+                // Its merge cannot supply the merge evidence for this PR.
+                independent_act |= future_action
+                    .split(part)
+                    .any(|rest| merge_act(rest.trim(), previous, conditional, status));
             } else {
-                independent_act |=
-                    merge_act(part.trim(), previous, conditional, reviews.other_pr, status);
+                independent_act |= merge_act(part.trim(), previous, conditional, status);
             }
         }
         // Scope a later PR's ratifying act and reviews to that PR. Check
@@ -526,7 +552,7 @@ fn declares_in_block(
         let holds = if deferred && !EXPLICIT_DEFERRAL.is_match(sentence) {
             independent_act
         } else {
-            merge_act(sentence, previous, conditional, reviews.other_pr, status)
+            merge_act(sentence, previous, conditional, status)
         };
         if holds {
             return true;
@@ -536,13 +562,7 @@ fn declares_in_block(
     false
 }
 
-fn merge_act(
-    passage: &str,
-    previous: &str,
-    conditional: bool,
-    other_pr: bool,
-    status: &Regex,
-) -> bool {
+fn merge_act(passage: &str, previous: &str, conditional: bool, status: &Regex) -> bool {
     static RATIFY_WITH_OPERATOR_APPROVAL: LazyLock<Regex> = LazyLock::new(|| {
         compile(concat!(
             r"\b(?:ratifies|ratify)\b[^.\n]{0,80}",
@@ -550,8 +570,7 @@ fn merge_act(
             r"|(?:consent|sign[- ]off)\s+of\s+the\s+operator)\b",
         ))
     });
-    let operator_approval = !other_pr
-        && RATIFY_WITH_OPERATOR_APPROVAL.is_match(passage)
+    let operator_approval = RATIFY_WITH_OPERATOR_APPROVAL.is_match(passage)
         && (OWN_PR.is_match(passage) || MERGE.is_match(passage));
     if !CLAUSE.is_match(passage) && !operator_approval {
         return false;

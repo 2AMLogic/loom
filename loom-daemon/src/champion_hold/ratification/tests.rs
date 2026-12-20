@@ -184,6 +184,53 @@ fn ratifying_acts_belong_to_the_pr_they_name() {
 }
 
 #[test]
+fn a_later_pr_preserves_an_independent_current_merge_declaration() {
+    for wording in [
+        "Ratification happens on the operator's merge of this change",
+        "Ratification happens on the operator's merge of this change and a later PR updates the index",
+        "Ratification happens on the operator's merge of this change and a later PR merges the index",
+        "The remaining rows are ratified when a later PR is merged and this PR ratifies the introduction with the operator's consent",
+    ] {
+        let body = format!("Status: Proposed. {wording}.");
+        for width in [40, 120] {
+            let body = soft_wrapped(&body, width);
+            let verdict = scan_complete(
+                &[file(DR_PATH, "modified", Some(&body))],
+                &Config::default(),
+            );
+            assert_eq!(verdict, Verdict::Hold(vec![DR_PATH.into()]), "{body}");
+            assert_eq!(decide(&verdict, &[], HEAD, Keys::NONE), Action::Hold);
+        }
+    }
+}
+
+#[test]
+fn recording_a_later_merge_preserves_the_ratification_deferral() {
+    for wording in [
+        "The remaining rows are ratified when the later PR is merged.",
+        "This PR records that the remaining rows are ratified when the later PR is merged.",
+        "This PR records that the remaining rows are ratified once the later PR has been merged.",
+        "This PR records that the merge of the later PR ratifies the remaining rows with the operator's consent.",
+        "This PR records that ratification of the remaining rows depends on approval of the later PR.",
+        "This PR records that ratification is deferred to a later PR for operator approval.",
+        "This PR records that both keys must ratify the remaining rows before the later PR is merged.",
+    ] {
+        for deferral in [String::new(), format!("{DR_DEFERRAL}. ")] {
+            let body = format!("Status: Partially Ratified. {deferral}{wording}");
+            for width in [40, 120] {
+                let body = soft_wrapped(&body, width);
+                let verdict = scan_complete(
+                    &[file(DR_PATH, "modified", Some(&body))],
+                    &Config::default(),
+                );
+                assert_eq!(verdict, Verdict::Clear, "{body}");
+                assert_eq!(decide(&verdict, &[], HEAD, Keys::NONE), Action::None);
+            }
+        }
+    }
+}
+
+#[test]
 fn reviewer_requirements_belong_to_the_pr_they_name() {
     // An ATX heading can supply the paragraph's ratification context.
     assert!(declares_ratification(
