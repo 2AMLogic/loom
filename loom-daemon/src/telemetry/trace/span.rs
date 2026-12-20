@@ -190,6 +190,12 @@ pub enum SpanName {
     /// head and key (`ee` / `market`) of the failure.
     #[serde(rename = "ratification_lane.post_failed")]
     RatificationLanePostFailed,
+    /// What one ratification-lane pass's selection decided for one open PR
+    /// (Issue #17492): an instant span, its own root, naming the repo, PR,
+    /// head, the decision (`eligible` / `clear` / `complete` / `unreadable`
+    /// / `reserved` / `refused`) and what qualifies it.
+    #[serde(rename = "ratification_lane.select")]
+    RatificationLaneSelect,
     /// One change to a repo's parked review lane (Issue #15971): an instant
     /// span, its own root, naming the repo, the cause's `ci=` token, how many
     /// PRs it holds, the action (`parked` / `unparked` / `filed` / `closed` /
@@ -268,6 +274,7 @@ impl SpanName {
             Self::RatificationLaneTick => "ratification_lane.tick",
             Self::RatificationLaneKey => "ratification_lane.key",
             Self::RatificationLanePostFailed => "ratification_lane.post_failed",
+            Self::RatificationLaneSelect => "ratification_lane.select",
             Self::ReviewLanePark => "review_lane.park",
             Self::ReviewThrashPark => "review_thrash.park",
             Self::ReviewThrashHead => "review_thrash.head",
@@ -428,6 +435,9 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                 // #17499: and the rubric check's class and two blob SHAs on
                 // the key span of a dispatched key.
                 || crate::role_runner::ratification_lane::KEY_SPAN_KEYS.contains(&key.as_str())
+                // #17492: which selection decision, and what qualifies it,
+                // on a `ratification_lane.select` span.
+                || crate::role_runner::ratification_lane::DECISION_SPAN_KEYS.contains(&key.as_str())
                 || super::journal::forge_output::KEYS.contains(&key.as_str())
                 || super::provenance::KEYS.contains(&key.as_str()))
                 && value.len() <= 256
