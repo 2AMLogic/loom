@@ -868,6 +868,7 @@ if [[ -n "\$_stdin" ]]; then echo "MOCK-SAW-STDIN:\$_stdin" >&2; fi
   echo "sandbox: read-only"
   [[ -z "\${MOCK_QUOTED_BANNER:-}" ]] || echo "\$MOCK_QUOTED_BANNER"
   [[ -n "\${MOCK_NO_BANNER:-}" ]] || echo "session id: $MOCK_SESSION"
+  [[ -z "\${MOCK_LONG_LINE_KB:-}" ]] || head -c "\$((MOCK_LONG_LINE_KB * 1024))" /dev/zero | tr '\\0' 'x'; [[ -z "\${MOCK_LONG_LINE_KB:-}" ]] || echo
   echo "--------"
   echo "tokens used"
   echo "2,502"
@@ -891,6 +892,18 @@ run_mock() {
         ${envs[@]+"${envs[@]}"} \
         bash "$SPAWN_CODEX" "$@"
 }
+
+# A multi-MiB single diagnostic line must not reach the capture file (read by
+# metadata readers outside the step's memory scope) at full length, and the
+# session id / token count around it must still be reported.
+long_stderr="$({ run_mock MOCK_LONG_LINE_KB=2048 -- -p "hi" >/dev/null; } 2>&1)"
+assert_contains "spawn-codex: session=$MOCK_SESSION" "$long_stderr" \
+    "session id is still reported around a very long diagnostic line"
+assert_contains "spawn-codex: tokens_used=2502" "$long_stderr" \
+    "token count is still reported after a very long diagnostic line"
+long_max="$(printf '%s\n' "$long_stderr" | awk '{ if (length($0) > m) m = length($0) } END { print m + 0 }')"
+long_capped=no; (( long_max > 65536 )) || long_capped=yes
+assert_eq "yes" "$long_capped" "stderr lines are capped at 64 KiB (longest=$long_max)"
 
 # stdout carries ONLY the agent's final message — the banner/session/token
 # lines must not contaminate it (a caller pipes this).

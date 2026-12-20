@@ -1500,9 +1500,14 @@ trap 'rm -f "$_stderr_file" "$_stderr_file.cancel"' EXIT
 # same line: a nested spawn's watcher would overwrite this session's handle.
 [[ -z "${LOOM_RESUME_HANDLE_FILE:-}" ]] || LOOM_CODEX_SANDBOX_MODE="${SANDBOX_MODE:-}" exec "$(loom_resolve_self_daemon_bin)" agent-resume capture-codex --stderr-file "$_stderr_file" --handle-file "$LOOM_RESUME_HANDLE_FILE" --watch-pid $$ --codex-home "${CODEX_HOME:-}" --account "${CODEX_PROFILE_NAME:-}" --container "${CODEX_SESSION_CONTAINER:-}" </dev/null >/dev/null 2>&1 & unset LOOM_RESUME_HANDLE_FILE
 
+# Every stderr line is capped at 64 KiB before it reaches the capture file (and
+# the caller's stderr). The metadata readers below run OUTSIDE the step's
+# memory scope, and `grep` memory grows with the longest line, so one huge
+# diagnostic line must not be able to inflate them or the tmpfs capture.
+# `cut -b` streams byte by byte, so the cap itself needs no line buffer.
 run_direct_codex() {
     { "${CODEX_INVOKE[@]}" </dev/null 2>&1 1>&3 3>&- \
-        | tee "$_stderr_file" >&2; } 3>&1
+        | LC_ALL=C cut -b1-65536 | tee "$_stderr_file" >&2; } 3>&1
     return "${PIPESTATUS[0]}"
 }
 
