@@ -155,12 +155,12 @@ esac"#,
         let prs = source.open_prs();
         assert_eq!(prs.len(), 1, "the fixture listing is served");
         step("ratification.pr_comments", source.trusted_comments(7).is_err());
-        let files = source.files(7, &hold).unwrap();
-        let raw_unread = files[0].head_content.is_none()
-            && source
-                .read_failure(7, "ratification/requests/a.md")
-                .is_some_and(|why| why.contains("loom-shed"));
+        let reread = source.files(prs[0].at("acme/shed"), &hold).unwrap_err();
+        let raw_unread = source
+            .read_failure(7, "ratification/requests/a.md")
+            .is_some_and(|why| why.contains("loom-shed"));
         step("ratification.raw", raw_unread);
+        assert!(reread.contains("loom-shed"), "{reread}");
         let instructions = GhInstructionSource { root: lane.path() };
         step("ratification.pin_commit", instructions.fetch(&pin).is_err());
         step("ratification.repo_private", instructions.repo_is_private("acme/shed").is_none());
