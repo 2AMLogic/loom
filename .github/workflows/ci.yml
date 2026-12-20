@@ -2463,6 +2463,9 @@ jobs:
       - name: generic runtime adapter through native worker dispatcher (#8362)
         if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
         run: bash defaults/scripts/tests/test-spawn-generic.sh
+      - name: Generic and Codex agent scopes (#16272)
+        if: ${{ !cancelled() && steps.daemon-bin.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-spawn-agent-scope.sh
       # #8671: spawn-generic-launch.sh resolves a tier-3 runtime's launch shape
       # via `loom-daemon runtime-launch-env` before reaching spawn-generic.sh,
       # so this suite needs the binary this job downloads. It pins it via

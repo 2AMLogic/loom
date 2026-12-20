@@ -122,6 +122,7 @@ test-spawn-codex-session-exec.sh  Needs a built loom-daemon since #9979: the ses
 
 test-loom-dispatcher.sh  Wired through scripts/test-installer.sh in Installer Integration Tests; requires the Rust spawn-worker dispatcher (#8362).
 test-spawn-generic.sh  Wired in native-port equivalence job; requires the Rust spawn-worker dispatcher (#8362).
+test-spawn-agent-scope.sh  Runs in native-suites-agents with the checkout-built loom-daemon to verify MemoryMax on an unnamed scope (#16272).
 test-spawn-generic-launch.sh  Wired in the "Native Port Suites" job alongside test-spawn-generic.sh; spawn-generic-launch.sh resolves a tier-3 runtime's launch shape via `loom-daemon runtime-launch-env` (#8671), so this suite needs the binary that job builds. It pins one via loom_test_require_daemon_bin and FAILS rather than skips without it.
 test-spawn-agy.sh  Wired in the "Native Port Suites" job alongside test-spawn-generic-launch.sh (#15109); spawn-agy.sh execs into spawn-generic-launch.sh, which resolves the launch shape via `loom-daemon runtime-launch-env` (#8671), so this suite needs the binary that job builds. It pins one via loom_test_require_daemon_bin and FAILS rather than skips without it.
 
