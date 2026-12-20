@@ -249,9 +249,12 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   with a reason (dirty, unpublished, open PR, closed-unmerged, grace not
   passed, state unreadable). A registered checkout inside a candidate, an
   unfinished Git operation, or worktree-local refs keep the candidate in
-  place. The pass inventories all recorded clones before removing worktrees.
-  An unreadable or foreign-account identity stops that inspection. The PR
-  lookup requires the clone's current origin to match its recorded repository.
+  place. The pass also preserves a checkout when its Git index marks a path
+  `assume-unchanged` or `skip-worktree`, since status can omit tracked edits.
+  Before removing worktrees, the pass inventories their registrations across
+  the seat. A missing, unreadable, or foreign-account identity for an existing
+  clone stops that inspection. The PR lookup requires the clone's current
+  origin to match its recorded repository.
   A detached candidate's PR marker must be a local, untracked regular file
   with the format written by `pr-worktree.sh`.
 
@@ -269,7 +272,8 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   An additional clone's working tree is evicted only when the clone has no
   dirty files, unpublished branch or stranded detached commit (the checks in
   `accounts session recover`), no linked worktree, no stash (#16145), and no
-  worktree-local refs. It also must host no surviving registered checkout,
+  worktree-local refs. The same index flag check applies to eviction and
+  whole-clone removal. The clone must also host no surviving registered checkout,
   including checkouts registered to other clones. Its recorded
   `work/.identity/<slug>.json` last-preparation timestamp must be at least
   `cloneMaxAgeHours` old (clock-skewed future timestamps are never evicted);

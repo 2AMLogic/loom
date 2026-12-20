@@ -635,10 +635,12 @@ struct VolumeClone {
 
 /// Every clone of the volume with its recorded repository: the legacy primary
 /// (`repo`, identity at the volume root) and each `work/<slug>` carrying a
-/// `work/.identity/<slug>.json` record. A staging dir (`.cloning-*`) and an
-/// unrecorded directory are not ours to touch and are not enumerated. An
-/// unreadable or foreign record makes the whole inventory incomplete.
+/// `work/.identity/<slug>.json` record. Skip staging directories and
+/// ordinary files and directories under `work`. A missing, unreadable, or
+/// foreign identity record on an existing clone makes the inventory incomplete.
 fn volume_clones(root: &Path, account: &str) -> Result<Vec<VolumeClone>, String> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+
     let mut candidates = vec![(root.join("repo"), root.join("identity.json"), true)];
     let work = root.join("work");
     match std::fs::read_dir(&work) {
@@ -659,7 +661,7 @@ fn volume_clones(root: &Path, account: &str) -> Result<Vec<VolumeClone>, String>
                 ));
             }
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == NotFound => {}
         Err(error) => return Err(stopped_at("work", error)),
     }
 
@@ -668,13 +670,19 @@ fn volume_clones(root: &Path, account: &str) -> Result<Vec<VolumeClone>, String>
         let rel = relative(root, &path);
         let metadata = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if error.kind() == NotFound => continue,
             Err(error) => return Err(stopped_at(&rel, error)),
         };
         let Some(repository) = repository::recorded_identity(&identity_record, account)
             .map_err(|error| stopped_at(&rel, error))?
         else {
-            continue;
+            // Even an unrecorded clone can own a worktree inside a candidate.
+            // Skip ordinary files and directories only when there is no .git.
+            match path.join(".git").symlink_metadata() {
+                Err(error) if matches!(error.kind(), NotFound | NotADirectory) => continue,
+                Err(error) => return Err(stopped_at(&rel, error)),
+                Ok(_) => return Err(stopped_at(&rel, "clone identity record missing")),
+            }
         };
         // Preparation requires a real clone and private Git directory. Do
         // not inventory another repository through a symlink or a gitfile.
@@ -771,6 +779,7 @@ fn checkout_id(root: &Path, clone: &Path, path: &Path, index: usize) -> String {
 
 const MANAGED_MARKER: &str = ".loom-managed";
 const MARKER_READ_LIMIT: u64 = 4096;
+const INDEX_FLAGS_REASON: &str = "Git index flags can hide tracked changes";
 
 /// Read only the local regular-file sentinel written by `pr-worktree.sh`.
 /// Follow the bounded control-record read in `export`: a symlink or FIFO
@@ -922,6 +931,10 @@ fn inspect_entry(
     };
     if !repository::worktree_status(path)?.is_empty() {
         preserve(outcome, id, "uncommitted changes in worktree");
+        return Ok(false);
+    }
+    if repository::index_hides_tracked_paths(path)? {
+        preserve(outcome, id, INDEX_FLAGS_REASON);
         return Ok(false);
     }
     match repository::origin_matches(repo, clone.repository) {
@@ -1148,6 +1161,9 @@ fn unclean_reason(
     let work = repository::inspect_recoverable_work(root, canonical)?;
     if !work.dirty_worktrees.is_empty() {
         return Ok(Some(format!("uncommitted changes in clone ({rel})")));
+    }
+    if repository::index_hides_tracked_paths(canonical)? {
+        return Ok(Some(format!("{INDEX_FLAGS_REASON} ({rel})")));
     }
     if let Some(first) = work.branches.first() {
         return Ok(Some(format!("unpushed commits on branch {} ({rel})", first.branch)));
@@ -2959,9 +2975,65 @@ mod tests {
     }
 
     #[test]
+    fn reclaim_preserves_tracked_edits_hidden_by_the_worktree_index() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let repo = volume.repo();
+        let tip = raw_git(&repo, &["rev-parse", "HEAD"]);
+        let attached = volume.worktree("attached", true);
+        let assumed = detached_review_checkout(&repo, "assumed", &tip, 99);
+        let skipped = detached_review_checkout(&repo, "skipped", &tip, 99);
+        let clean = detached_review_checkout(&repo, "clean", &tip, 99);
+        for (checkout, flag) in [
+            (&attached, "--assume-unchanged"),
+            (&assumed, "--assume-unchanged"),
+            (&skipped, "--skip-worktree"),
+        ] {
+            raw_git(checkout, &["update-index", flag, "--", "fixture"]);
+            std::fs::write(checkout.join("fixture"), "local edit").unwrap();
+            assert!(repository::worktree_status(checkout).unwrap().is_empty());
+        }
+
+        let outcome = seat_reclaim(
+            &volume.root,
+            &args(0, 0),
+            &|_, _, _, _| PrAtHead::Merged(merged_days_ago(30)),
+            &|_, _, _, sha| {
+                assert_eq!(sha, tip);
+                PrAtHead::Merged(merged_days_ago(30))
+            },
+            Utc::now(),
+        )
+        .unwrap();
+
+        assert!(!clean.exists());
+        let registrations = repository::worktree_entries(&repo).unwrap();
+        for checkout in [attached, assumed, skipped] {
+            assert_eq!(std::fs::read_to_string(checkout.join("fixture")).unwrap(), "local edit");
+            assert!(registrations.iter().any(|entry| entry.path == checkout));
+            assert!(outcome.checkouts.iter().any(|note| {
+                note.path == relative(&volume.root, &checkout)
+                    && note.disposition == PRESERVED
+                    && note.reason == "Git index flags can hide tracked changes"
+            }));
+        }
+        assert_eq!((outcome.worktrees_removed, outcome.worktrees_failed), (1, 0));
+    }
+
+    #[test]
+    fn unrecorded_non_clone_entries_do_not_block_the_inventory() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("repo")).unwrap();
+        std::fs::create_dir_all(root.path().join("work/notes")).unwrap();
+        std::fs::write(root.path().join("work/README"), "notes").unwrap();
+        assert!(volume_clones(root.path(), "fixture").unwrap().is_empty());
+    }
+
+    #[test]
     fn invalid_clone_identity_stops_the_inventory_before_any_worktree_decisions() {
         let _fork = super::super::tests::fork_guard();
         for invalid in [
+            "missing",
             "malformed",
             "account",
             "protocol",
@@ -2991,6 +3063,7 @@ mod tests {
             let mut identity: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
             match invalid {
+                "missing" => std::fs::remove_file(&record).unwrap(),
                 "malformed" => std::fs::write(&record, "{").unwrap(),
                 "account" | "protocol" => {
                     identity[invalid] = serde_json::json!("foreign");
@@ -3028,9 +3101,16 @@ mod tests {
             assert_eq!(outcome.trees_scanned + outcome.clones_scanned, 0);
             let error = outcome.inspection_error.as_deref().unwrap();
             assert!(error.starts_with("work/other: "), "{invalid}: {error}");
+            if invalid == "missing" {
+                assert_eq!(error, "work/other: clone identity record missing");
+            }
             assert_eq!(outcome.inspection_phase(), Some(InspectionPhase::Reap));
             assert!(outcome.inspection_incomplete());
             assert!(parent.is_dir() && eligible.is_dir());
+            assert!(repository::worktree_entries(&repo)
+                .unwrap()
+                .iter()
+                .any(|entry| entry.path == parent));
             assert_eq!(std::fs::read_to_string(child.join("draft")).unwrap(), "unpublished draft");
             assert!(repository::worktree_entries(&other)
                 .unwrap()
@@ -6776,6 +6856,39 @@ mod tests {
         assert_eq!(outcome.bytes, 0);
         assert!(untouched.join("fixture").is_file());
         assert!(untouched.join(".git").is_dir());
+    }
+
+    #[test]
+    fn idle_clone_eviction_preserves_tracked_edits_hidden_by_the_index() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        let (materialized, tree_record, _) = volume.additional_clone("materialized");
+        let (evicted, clone_record, _) = volume.additional_clone("evicted");
+        let entries = repository::working_tree_entries(&evicted).unwrap();
+        repository::evict_working_tree(&evicted, &entries).unwrap();
+        for (path, record, flag) in [
+            (&materialized, &tree_record, "--assume-unchanged"),
+            (&evicted, &clone_record, "--skip-worktree"),
+        ] {
+            std::fs::write(path.join("fixture"), "local edit").unwrap();
+            raw_git(path, &["update-index", flag, "--", "fixture"]);
+            assert!(repository::worktree_status(path).unwrap().is_empty());
+            set_mtime(record, now - Duration::days(60));
+        }
+
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 0), &|_, _, _, _| PrAtHead::NoPr, &no_pr, now)
+                .unwrap();
+
+        assert_eq!((outcome.trees_scanned, outcome.clones_scanned), (1, 1));
+        assert_eq!((outcome.trees_removed, outcome.clones_removed), (0, 0));
+        assert_eq!(outcome.trees_preserved, [format!("{INDEX_FLAGS_REASON} (work/materialized)")]);
+        assert_eq!(outcome.clones_preserved, [format!("{INDEX_FLAGS_REASON} (work/evicted)")]);
+        for path in [materialized, evicted] {
+            assert_eq!(std::fs::read_to_string(path.join("fixture")).unwrap(), "local edit");
+        }
+        assert!(tree_record.is_file() && clone_record.is_file());
     }
 
     /// A clone with a stash keeps its working tree too (#16145: the issue's

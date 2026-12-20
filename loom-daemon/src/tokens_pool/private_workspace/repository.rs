@@ -1208,6 +1208,14 @@ pub(super) fn working_tree_entries(repo: &Path) -> std::io::Result<Vec<PathBuf>>
     Ok(out)
 }
 
+/// Only ordinary cached entries (`H`) let status compare every tracked file.
+/// `ls-files -v` uses lowercase tags for assume-unchanged and `S` for
+/// skip-worktree. C-quoting keeps each path on one UTF-8 line.
+pub(super) fn index_hides_tracked_paths(path: &Path) -> Result<bool> {
+    let entries = git(path, &["-c", "core.quotePath=true", "ls-files", "-v"])?;
+    Ok(entries.lines().any(|entry| !entry.starts_with("H ")))
+}
+
 /// Explicit refs private to a worktree are destroyed with its Git directory.
 /// Publication of HEAD alone says nothing about the commits these refs name.
 pub(super) fn has_worktree_private_refs(path: &Path) -> Result<bool> {
