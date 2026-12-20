@@ -243,7 +243,9 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   its index permits Git to check every tracked path. A checkout with an
   `assume-unchanged` or `skip-worktree` entry keeps its working tree.
   Reclaim also retains checkouts with an active Git operation, including a
-  paused rebase whose autostash holds uncommitted work.
+  paused rebase whose autostash holds uncommitted work. A linked worktree
+  with private Git refs keeps its checkout and administration directory
+  because those named refs disappear with the registration.
   Eviction also requires the `work/.identity/<slug>.json` last-preparation
   timestamp to be at least `cloneMaxAgeHours` old (future timestamps are never
   evicted); otherwise the clone is preserved and the report names why (`linked
@@ -270,9 +272,12 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   gates as the tree eviction apply first (no linked worktree, dirty files,
   unpublished branch, stranded detached commit or stash). Whole removal also
   requires every object reachable from local refs to be reachable from an
-  origin remote-tracking ref. This includes directly tagged blobs and trees
-  and annotated tag objects. Reclaim keeps the clone when it cannot verify
-  publication and reports `unpushed objects on local refs` when the sets differ.
+  origin remote-tracking ref or an origin tag whose exact object ID is
+  verified against the remote. This includes directly tagged blobs and trees
+  and annotated tag objects. The same tag name or peeled commit alone cannot
+  prove publication of an annotation. Reclaim keeps the clone when it cannot
+  verify publication and reports `unpushed objects on local refs` when the
+  sets differ.
   Removal renames the clone to a fresh `work/.removing-*` directory, then
   drops the record and deletes the directory. After an interruption the seat
   can clone again, and future removals use their own staging directories.
@@ -441,9 +446,10 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   The writer retries buffered records in their original journals before
   acknowledging the flush. A journal failure or writer timeout is logged.
   Persisted spans the exporter cannot send stay queued for the next enabled
-  job in that workspace. A direct launcher that prepares a seat
-  before replacing its process journals the attempt and aggregate counts for
-  daemon backfill, then writes removal spans in size-bounded journal files.
+  job in that workspace. A direct launcher hands the report to a separate
+  publisher process before replacing itself. The publisher journals the
+  attempt and aggregate counts for daemon backfill, then writes removal
+  spans in size-bounded journal files independently of worker launch.
 - **Stopped seats stay operator-triggered.** Nothing here starts a container,
   execs into one that is down, or touches its volume: the walk still skips a
   stopped seat `skip(stopped)` and a present-but-exited one `skip(not-idle)`,

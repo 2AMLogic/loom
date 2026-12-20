@@ -324,22 +324,29 @@ impl DeferredSpans {
             .push((delivery, span));
     }
 
-    /// Direct launchers backfill through a fresh journal of completed spans.
-    /// Use that journal for ambient execution spans too, avoiding contention
-    /// with another writer to the original execution journal.
-    pub(crate) fn publish(self, mut journal: Option<&mut Vec<SpanRecord>>) {
-        let pending = std::mem::take(
+    fn take(&self) -> Vec<(Delivery, SpanRecord)> {
+        std::mem::take(
             &mut *self
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        for (delivery, span) in pending {
-            if let (Delivery::Journal(_), Some(records)) = (&delivery, journal.as_deref_mut()) {
-                records.push(span);
-            } else {
-                delivery.publish(span);
-            }
+        )
+    }
+
+    /// Transfer sampled, sanitized spans to a direct launch's journal
+    /// publisher. The original journal path is irrelevant to this fresh
+    /// journal (and can contain non-UTF-8 filesystem bytes).
+    pub(crate) fn into_journal_records(self) -> Vec<SpanRecord> {
+        self.take()
+            .into_iter()
+            .filter_map(|(delivery, span)| (!matches!(delivery, Delivery::None)).then_some(span))
+            .collect()
+    }
+
+    /// Deliver through the destinations originally chosen by the lookup.
+    pub(crate) fn publish(self) {
+        for (delivery, span) in self.take() {
+            delivery.publish(span);
         }
     }
 }

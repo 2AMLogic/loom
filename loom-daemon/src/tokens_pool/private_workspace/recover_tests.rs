@@ -6367,12 +6367,56 @@ fn configure_admission_export(env: &Env, endpoint: &str) {
     save(&path, &settings).unwrap();
 }
 
+/// A direct launcher hands its report off before the journals are complete.
+fn wait_for_admission_spans(
+    root: &Path,
+    expected: usize,
+) -> Vec<crate::telemetry::trace::SpanRecord> {
+    use crate::telemetry::trace::journal::Journal;
+    use std::time::{Duration, Instant};
+
+    let dir = root.join(".loom/logs/trace-context");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let spans: Vec<_> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+            .flat_map(|path| Journal::from_path(path).completed().unwrap())
+            .collect();
+        if spans.len() >= expected {
+            return spans;
+        }
+        assert!(Instant::now() < deadline, "missing admission spans: {spans:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 #[serial_test::serial]
 fn direct_worker_admission_journals_its_spans_without_an_ops_sink() {
     use crate::env_test_support::EnvGuard;
     use crate::observability::ops::capture::without_global_sink;
-    use crate::telemetry::trace::{journal::Journal, SpanName};
+    use crate::telemetry::trace::SpanName;
+    use std::time::{Duration, Instant};
+
+    // Isolate the process-global logger from the rest of the test suite.
+    const CHILD: &str = "LOOM_TEST_SLOW_ADMISSION_AUDIT";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tokens_pool::private_workspace::recover_tests::direct_worker_admission_journals_its_spans_without_an_ops_sink", "--nocapture"])
+            .env(CHILD, "1")
+            .output().unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    seat_reclaim::install_slow_admission_logger();
 
     let _env_lock = super::super::codex_home_env::lock();
     let (_runtime, _probe) = admission_env();
@@ -6397,6 +6441,16 @@ fn direct_worker_admission_journals_its_spans_without_an_ops_sink() {
         );
     });
 
+    let engine = env.engine.clone();
+    let prepared_at = Rc::new(std::cell::Cell::new(None));
+    let prepared_at_in_engine = prepared_at.clone();
+    let _fake = docker::fake::install_timed(Box::new(move |args, _| {
+        let result = engine.borrow_mut().handle(args);
+        if args.first() == Some(&"exec") && args.contains(&"prepare") {
+            prepared_at_in_engine.set(Some(Instant::now()));
+        }
+        result.map(|out| (true, out))
+    }));
     let selected = without_global_sink(|| {
         dispatch::Selection::prepare_as(
             root,
@@ -6411,15 +6465,15 @@ fn direct_worker_admission_journals_its_spans_without_an_ops_sink() {
     .unwrap()
     .unwrap();
     assert!(selected.lease().is_some());
-    let journals: Vec<_> = std::fs::read_dir(root.join(".loom/logs/trace-context"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
-    assert_eq!(journals.len(), 2);
-    let spans: Vec<_> = journals
-        .into_iter()
-        .flat_map(|path| Journal::from_path(path).completed().unwrap())
-        .collect();
+    let after_prepare = prepared_at
+        .get()
+        .expect("the engine prepared the worker")
+        .elapsed();
+    assert!(
+        after_prepare < Duration::from_secs(1),
+        "return to the launcher waited for the audit sink: {after_prepare:?}"
+    );
+    let spans = wait_for_admission_spans(root, 4);
     assert_eq!(spans.len(), 4);
     let attempt = spans
         .iter()
@@ -6439,7 +6493,7 @@ fn direct_worker_admission_journals_its_spans_without_an_ops_sink() {
 fn an_admission_with_a_broken_maintenance_record_journals_one_error_and_proceeds() {
     use crate::env_test_support::EnvGuard;
     use crate::observability::ops::capture::without_global_sink;
-    use crate::telemetry::trace::{journal::Journal, SpanName};
+    use crate::telemetry::trace::SpanName;
 
     let _env_lock = super::super::codex_home_env::lock();
     let (_runtime, _probe) = admission_env();
@@ -6468,12 +6522,7 @@ fn an_admission_with_a_broken_maintenance_record_journals_one_error_and_proceeds
     assert!(seat_reclaim_execs(&env).is_empty());
     assert_eq!(std::fs::read_to_string(&record).unwrap(), "{invalid json");
 
-    let journals: Vec<_> = std::fs::read_dir(root.join(".loom/logs/trace-context"))
-        .expect("an attempted turn must journal its outcome")
-        .map(|entry| entry.unwrap().path())
-        .collect();
-    assert_eq!(journals.len(), 1);
-    let spans = Journal::from_path(journals[0].clone()).completed().unwrap();
+    let spans = wait_for_admission_spans(root, 1);
     assert_eq!(spans.len(), 1);
     assert_eq!(spans[0].name, SpanName::SeatReclaim);
     assert_eq!(spans[0].attributes["loom.seat_reclaim.trigger"], "admission");

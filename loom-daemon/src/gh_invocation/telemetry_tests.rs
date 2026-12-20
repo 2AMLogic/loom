@@ -316,8 +316,7 @@ fn deferred_completion_keeps_credential_lookup_off_a_contended_trace_journal() {
     assert!(started.elapsed() < Duration::from_secs(1), "lookup waited for the journal lock");
     // A direct launcher collects the completed record in its new backfill
     // journal even if the ambient execution journal is still locked.
-    let mut batch = Vec::new();
-    deferred.publish(Some(&mut batch));
+    let batch = deferred.into_journal_records();
     assert_eq!(batch.len(), 1);
     assert_eq!(batch[0].context.trace_id, sweep.trace_id);
     assert_eq!(batch[0].parent_span_id.as_ref(), Some(&sweep.span_id));

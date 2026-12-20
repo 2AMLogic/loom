@@ -12,7 +12,7 @@ graphql-parser = "0.4"
 # other OS, which broke the aarch64-apple-darwin build. task_dump.rs already
 # gates the dump itself to Linux and degrades to "unavailable" elsewhere.
 tokio = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["preserve_order"] }
 # YAML parsing: Champion reads workflow permission values without interpreting
 # arbitrary workflow text (cli/forge_workflow_permissions.rs), and workflow-lint

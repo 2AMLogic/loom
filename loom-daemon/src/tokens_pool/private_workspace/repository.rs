@@ -61,6 +61,12 @@ pub enum WorkerCommand {
     /// clean, published, merged-past-grace linked worktrees inside this
     /// volume. Host-driven, under the seat lease, while the seat is idle.
     SeatReclaim(super::seat_reclaim::SeatReclaimArgs),
+    /// Publish a direct launch's completed admission report from stdin.
+    #[command(hide = true)]
+    PublishSeatAdmission {
+        #[arg(long)]
+        journal_dir: PathBuf,
+    },
     /// Read the boot clock for a bounded seat maintenance launch.
     SeatReclaimClock {
         /// Include the Linux boot identity so the expiry stays bound to this boot.
@@ -241,6 +247,9 @@ impl WorkerCommand {
                         println!("{}", json!({"protocol": PROTOCOL, "error": error.to_string()}))
                     }
                 }
+            }
+            Self::PublishSeatAdmission { journal_dir } => {
+                seat_reclaim::publish_admission_from_stdin(&journal_dir)?;
             }
             Self::SeatReclaimClock { with_boot_id: true } => {
                 let clock = seat_reclaim::MaintenanceClock {
@@ -1088,9 +1097,9 @@ pub(super) fn ahead_of_origin(repo: &Path, revision: &str) -> Result<u64> {
 }
 
 /// The objects reachable from all refs (and HEAD) include every object
-/// reachable from origin's tracking refs. Under the seat lease, equal counts
-/// prove the two sets are identical, including directly tagged blobs and trees
-/// and annotated tag objects. A negative commit walk alone cannot prove that.
+/// reachable from origin's tracking refs and any verified origin tag that
+/// is present locally. Equal counts prove the sets are identical, including
+/// directly tagged blobs and trees and annotated tag objects.
 pub(super) fn has_unpublished_ref_objects(repo: &Path) -> Result<bool> {
     let count = |revisions: &[&str]| -> Result<u64> {
         let mut args = vec![
@@ -1112,7 +1121,39 @@ pub(super) fn has_unpublished_ref_objects(repo: &Path) -> Result<bool> {
     if count(&["--max-count=1", "--all", "--not", "--remotes=origin"])? == 0 {
         return Ok(false);
     }
-    Ok(count(&["--all"])? != count(&["--remotes=origin"])?)
+    let local = count(&["--all"])?;
+    if local == count(&["--remotes=origin"])? {
+        return Ok(false);
+    }
+
+    // Tags are shared local refs, with no remote-tracking namespace. Only
+    // an exact object ID advertised by origin proves the tag object itself
+    // was published. In particular, a peeled commit or a matching tag name
+    // alone cannot prove publication of an annotated tag.
+    let local_tags = git(repo, &["for-each-ref", "--format=%(objectname)", "refs/tags/"])?;
+    if local_tags.is_empty() {
+        return Ok(true);
+    }
+    let local_tags: std::collections::BTreeSet<_> = local_tags.lines().collect();
+    let advertised = git(repo, &["ls-remote", "--tags", "--refs", "origin"])?;
+    let mut published = std::collections::BTreeSet::new();
+    for line in advertised.lines() {
+        let (oid, name) = line
+            .split_once('\t')
+            .context("invalid origin tag listing")?;
+        anyhow::ensure!(
+            matches!(oid.len(), 40 | 64)
+                && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && name.starts_with("refs/tags/"),
+            "invalid origin tag listing"
+        );
+        if local_tags.contains(oid) {
+            published.insert(oid);
+        }
+    }
+    let mut revisions = vec!["--remotes=origin"];
+    revisions.extend(published);
+    Ok(local != count(&revisions)?)
 }
 
 /// The clone paths a `recover` call acts on. Unlike `additional_paths` this
@@ -1997,6 +2038,44 @@ pub(super) fn contains_other_checkout(
     Ok(false)
 }
 
+/// Worktree-private refs are named local state stored in the Git admin
+/// directory itself (refs/worktree, refs/bisect and refs/rewritten). Unlike
+/// a branch, they disappear when the admin directory does. Preserve them
+/// even when their objects also exist elsewhere: their names and purpose
+/// cannot be reconstructed from the shared object database.
+pub(super) fn has_private_worktree_refs(admin: &Path) -> Result<bool> {
+    use std::io::ErrorKind::NotFound;
+
+    // Packed or reftable storage is also private here. A detached removal
+    // may no longer have a valid common-dir pointer for Git enumeration.
+    for name in ["packed-refs", "reftable"] {
+        match admin.join(name).symlink_metadata() {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    let refs = admin.join("refs");
+    match refs.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(true),
+        Err(error) if error.kind() == NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    }
+    let mut pending = vec![refs];
+    while let Some(directory) = pending.pop() {
+        for entry in directory.read_dir()? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                return Ok(true);
+            }
+            pending.push(entry.path());
+        }
+    }
+    Ok(false)
+}
+
 /// Local work hidden from porcelain status must survive recursive removal.
 pub(super) fn git_state_preserve_reason(path: &Path, admin: &Path) -> Result<Option<&'static str>> {
     use std::io::ErrorKind::NotFound;
@@ -2090,6 +2169,10 @@ fn registered_worktree(root: &Path, admin: &Path) -> Result<PathBuf> {
 }
 
 fn detach_reclaimed_worktree(root: &Path, staging: &Path, admin: &Path) -> Result<PathBuf> {
+    anyhow::ensure!(
+        !has_private_worktree_refs(admin)?,
+        "reclaimed worktree still contains private Git refs"
+    );
     let original = registered_worktree(root, admin)?;
     anyhow::ensure!(
         original
@@ -2158,27 +2241,41 @@ pub(super) fn recover_worktree_removals(root: &Path, repo: &Path) -> Result<()> 
     Ok(())
 }
 
-pub(super) fn sweep_worktree_removals(root: &Path) {
+pub(super) fn sweep_worktree_removals(root: &Path) -> Result<()> {
     let staging = root.join(WORKTREE_REMOVALS);
-    if !staging.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
-        return;
+    match staging.symlink_metadata() {
+        Ok(meta) => anyhow::ensure!(meta.is_dir(), "invalid worktree removal directory"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
     }
-    if let Ok(entries) = std::fs::read_dir(staging) {
-        for entry in entries.flatten() {
-            if uuid::Uuid::try_parse(&entry.file_name().to_string_lossy()).is_ok()
-                && entry.file_type().is_ok_and(|kind| kind.is_dir())
-                && entry
-                    .path()
-                    .join(WORKTREE_REMOVAL_MARKER)
-                    .symlink_metadata()
-                    .is_ok_and(|meta| meta.is_file() && meta.len() == 0)
-            {
-                if let Err(error) = purge_worktree_removal(&entry.path()) {
-                    log::debug!("seat reclaim could not finish removing a worktree: {error}");
-                }
-            }
+    for entry in std::fs::read_dir(staging)? {
+        let entry = entry?;
+        if uuid::Uuid::try_parse(&entry.file_name().to_string_lossy()).is_err()
+            || !entry.file_type()?.is_dir()
+        {
+            continue;
+        }
+        let slot = entry.path();
+        let marker = match slot.join(WORKTREE_REMOVAL_MARKER).symlink_metadata() {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if !marker.is_file() || marker.len() != 0 {
+            continue;
+        }
+        // An older worker could have detached an admin directory with
+        // private refs. Retain both its payload and the object databases
+        // on which those refs can depend; the owner is no longer registered.
+        anyhow::ensure!(
+            !has_private_worktree_refs(&slot.join(DETACHED_WORKTREE))?,
+            "staged worktree removal contains private Git refs"
+        );
+        if let Err(error) = purge_worktree_removal(&slot) {
+            log::debug!("seat reclaim could not finish removing a worktree: {error}");
         }
     }
+    Ok(())
 }
 
 fn purge_worktree_removal(slot: &Path) -> Result<()> {
@@ -2187,6 +2284,10 @@ fn purge_worktree_removal(slot: &Path) -> Result<()> {
     let detached = slot.join(DETACHED_WORKTREE);
     match detached.symlink_metadata() {
         Ok(meta) if meta.is_dir() => {
+            anyhow::ensure!(
+                !has_private_worktree_refs(&detached)?,
+                "staged worktree removal contains private Git refs"
+            );
             anyhow::ensure!(
                 !contains_other_checkout(&detached, Some(&detached.join(RECLAIMED_TREE)))?,
                 "staged worktree removal contains another checkout"

@@ -384,7 +384,10 @@ pub(super) fn seat_reclaim(
     let root = root.canonicalize()?;
     let mut outcome = SeatReclaimOutcome::default();
     reclaim_scratch(&root, args.max_age_secs, now, &mut outcome);
-    repository::sweep_worktree_removals(&root);
+    if let Err(error) = repository::sweep_worktree_removals(&root) {
+        outcome.inspection_error = Some(error.to_string());
+        return Ok(outcome);
+    }
     reap_merged_worktrees(&root, args, pr_at_head, now, &mut outcome);
     evict_idle_trees(&root, args, now, &mut outcome);
     Ok(outcome)
@@ -761,6 +764,9 @@ impl<'a> VolumeWorktrees<'a> {
             return Ok(Some("contains another Git checkout"));
         }
         if let RemovalRoot::LinkedWorktree(admin) = kind {
+            if repository::has_private_worktree_refs(admin)? {
+                return Ok(Some("worktree contains private Git refs"));
+            }
             if let Some(reason) = repository::git_state_preserve_reason(directory, admin)? {
                 return Ok(Some(reason));
             }
@@ -1277,7 +1283,7 @@ pub(super) fn github_pr_at_head(
 /// nothing for an operator to fix — and stay at `debug`. The other two are a
 /// seat the pass should have reached and could not, and are the ones a person
 /// must see (#15968).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SeatSkip {
     /// The account lease is held by a job; the next pass retries.
     Busy,
@@ -2334,7 +2340,7 @@ pub struct SeatMaintenance {
 pub(super) const MAINTENANCE: &str = "seat-maintenance.json";
 
 /// What one admission-time maintenance turn did (#17486).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MaintenanceTurn {
     /// `maintenanceWindowSecs` is off (the default): no turn was considered,
     /// and the admission is exactly what it was before #17486.
@@ -2518,7 +2524,8 @@ impl AdmissionWindow {
         let effective = crate::config_resolver::resolve_effective_config(workspace);
         let mut window = Self::from_effective_config(&effective);
         // A direct launcher can prepare a seat and then exec, with no ops
-        // sink of its own. Journal its spans for daemon backfill in one batch.
+        // sink of its own. A separate process journals its report for
+        // daemon backfill, surviving that exec without delaying launch.
         if window.turn.is_some()
             && !observability::ops::spans_exported()
             && observability::tracing::enabled_for(&observability::from_effective_config(
@@ -2684,24 +2691,29 @@ pub(super) fn maintenance_turn(
     Ok(turn)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct AdmissionReport {
     account: String,
     image: Option<String>,
     turn: MaintenanceTurn,
     elapsed: Duration,
     window: Duration,
+    #[serde(skip)]
     credential_spans: crate::gh_invocation::telemetry::DeferredSpans,
 }
 
 impl AdmissionReport {
-    fn publish(self, journal_dir: Option<&Path>) {
+    fn publish(self, journal: Option<(&Path, Vec<crate::telemetry::trace::SpanRecord>)>) {
         use crate::observability::ops::reaper;
-        let mut spans = match journal_dir {
-            Some(dir) => SeatSpans::Journal(
-                crate::telemetry::trace::journal::CompletedJournals::new(dir, "seat-admission"),
+        let (mut spans, credentials) = match journal {
+            Some((dir, records)) => (
+                SeatSpans::Journal(crate::telemetry::trace::journal::CompletedJournals::new(
+                    dir,
+                    "seat-admission",
+                )),
+                Some(records),
             ),
-            None => SeatSpans::Ops,
+            None => (SeatSpans::Ops, None),
         };
 
         let Self {
@@ -2712,14 +2724,12 @@ impl AdmissionReport {
             window,
             credential_spans,
         } = self;
-        if journal_dir.is_some() {
-            let mut credentials = Vec::new();
-            credential_spans.publish(Some(&mut credentials));
+        if let Some(credentials) = credentials {
             for record in credentials {
                 spans.emit(|| record);
             }
         } else {
-            credential_spans.publish(None);
+            credential_spans.publish();
         }
         let (bytes, scratch_removed, worktrees_removed, trees_removed, clones_removed) =
             freed(turn.ran());
@@ -2774,8 +2784,143 @@ impl AdmissionReport {
     }
 }
 
+/// The private handoff contains only completed span records, not the
+/// original destinations or live ops sink.
+#[derive(Serialize, Deserialize)]
+struct JournalAdmissionReport<T> {
+    report: T,
+    credentials: Vec<crate::telemetry::trace::SpanRecord>,
+}
+
+/// The direct launcher execs over itself, so a detached thread cannot
+/// reliably deliver its report. Transfer only the already-sanitized report
+/// through an anonymous file; the child owns all journal and log IO. Linux
+/// uses a memory-backed file so that a slow journal filesystem cannot delay
+/// the handoff. The file is never named on disk or passed in argv.
+fn spawn_admission_publisher(
+    report: &AdmissionReport,
+    journal_dir: &Path,
+) -> anyhow::Result<std::process::Child> {
+    use std::io::{BufWriter, Seek, Write};
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    #[cfg(target_os = "linux")]
+    let mut input = std::fs::File::from(rustix::fs::memfd_create(
+        "loom-seat-admission",
+        rustix::fs::MemfdFlags::CLOEXEC,
+    )?);
+    #[cfg(not(target_os = "linux"))]
+    let mut input = tempfile::tempfile()?;
+    {
+        let mut writer = BufWriter::new(&mut input);
+        let handoff = JournalAdmissionReport {
+            report,
+            credentials: report.credential_spans.clone().into_journal_records(),
+        };
+        serde_json::to_writer(&mut writer, &handoff)?;
+        writer.flush()?;
+    }
+    input.rewind()?;
+    let mut command = admission_publisher_command(journal_dir)?;
+    Ok(command
+        .stdin(Stdio::from(input))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()?)
+}
+
+#[cfg(not(test))]
+fn admission_publisher_command(journal_dir: &Path) -> anyhow::Result<std::process::Command> {
+    let binary = crate::daemon_bin_resolve::resolve_daemon_bin().map_err(anyhow::Error::msg)?;
+    let mut command = std::process::Command::new(binary);
+    command.args([
+        "private-workspace",
+        "publish-seat-admission",
+        "--journal-dir",
+    ]);
+    command.arg(journal_dir);
+    Ok(command)
+}
+
+#[cfg(test)]
+fn admission_publisher_command(journal_dir: &Path) -> anyhow::Result<std::process::Command> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command.args([
+        "--exact",
+        "tokens_pool::private_workspace::seat_reclaim::tests::admission_publisher_child",
+        "--nocapture",
+    ]);
+    command.env("LOOM_TEST_ADMISSION_JOURNAL_DIR", journal_dir);
+    Ok(command)
+}
+
+pub(super) fn publish_admission_from_stdin(journal_dir: &Path) -> anyhow::Result<()> {
+    #[cfg(not(test))]
+    {
+        // The short-lived publisher shares the daemon's audit log, but the
+        // daemon remains responsible for rotating that log.
+        use std::io::Write;
+        if let Some(file) = crate::health::resolve_daemon_log_path().and_then(|path| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .ok()
+        }) {
+            let _ =
+                env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+                    .target(env_logger::Target::Pipe(Box::new(file)))
+                    .format(|buf, record| {
+                        writeln!(
+                            buf,
+                            "[{}] [{}] {}",
+                            Utc::now().format(crate::health::DAEMON_LOG_STAMP_FORMAT),
+                            record.level(),
+                            record.args()
+                        )
+                    })
+                    .try_init();
+        }
+    }
+    let handoff: JournalAdmissionReport<AdmissionReport> =
+        serde_json::from_reader(std::io::stdin().lock())?;
+    handoff
+        .report
+        .publish(Some((journal_dir, handoff.credentials)));
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn install_slow_admission_logger() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct SlowAuditLog(AtomicBool);
+    impl log::Log for SlowAuditLog {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if record.target().ends_with("seat_reclaim")
+                && record.args().to_string().contains("seat alice removed")
+                && !self.0.swap(true, Ordering::SeqCst)
+            {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    log::set_boxed_logger(Box::new(SlowAuditLog(AtomicBool::new(false)))).unwrap();
+    log::set_max_level(log::LevelFilter::Info);
+}
+
 /// Reporting can write one durable record per removed item. Keep that IO
-/// off preparation. Short-lived callers join before leaving their process.
+/// off preparation. Standalone session jobs drain their reporters on exit,
+/// after the job and its lease have finished.
 #[derive(Default)]
 enum AuditDelivery {
     #[default]
@@ -2792,26 +2937,38 @@ struct AdmissionAudit {
 }
 
 impl AdmissionAudit {
-    fn journal_dir(&self) -> Option<&Path> {
-        match &self.delivery {
-            AuditDelivery::TraceJournal(dir) => Some(dir),
-            _ => None,
-        }
-    }
-
     fn start(&mut self, report: AdmissionReport) {
+        if let AuditDelivery::TraceJournal(dir) = &self.delivery {
+            match spawn_admission_publisher(&report, dir) {
+                Ok(mut child) => {
+                    // Reap the child when the host process lives long
+                    // enough. An exec replaces only this waiting thread.
+                    let _ = std::thread::Builder::new()
+                        .name("seat-reclaim-audit-reap".into())
+                        .spawn(move || {
+                            if !child.wait().is_ok_and(|status| status.success()) {
+                                log::warn!("seat reclaim publisher did not finish successfully");
+                            }
+                        });
+                }
+                Err(error) => log::warn!("could not hand off seat reclaim report: {error}"),
+            }
+            return;
+        }
+
         let pending = report.clone();
-        let journal_dir = self.journal_dir().map(Path::to_owned);
         match std::thread::Builder::new()
             .name("seat-reclaim-audit".into())
-            .spawn(move || pending.publish(journal_dir.as_deref()))
+            .spawn(move || pending.publish(None))
         {
-            Ok(worker) if !matches!(self.delivery, AuditDelivery::Background) => {
+            Ok(worker) if matches!(self.delivery, AuditDelivery::Standalone(_)) => {
                 self.workers.push(worker);
             }
             Ok(_) => {}
             Err(error) => {
-                self.deferred.push(report);
+                if matches!(self.delivery, AuditDelivery::Standalone(_)) {
+                    self.deferred.push(report);
+                }
                 log::warn!("could not start seat reclaim reporter: {error}");
             }
         }
@@ -2826,7 +2983,7 @@ impl Drop for AdmissionAudit {
             }
         }
         for report in std::mem::take(&mut self.deferred) {
-            report.publish(self.journal_dir());
+            report.publish(None);
         }
         if let AuditDelivery::Standalone(Some(export)) = std::mem::take(&mut self.delivery) {
             use crate::observability::standalone_ops::Delivery;
@@ -2986,6 +3143,17 @@ mod tests {
     }
 
     #[test]
+    fn admission_publisher_child() {
+        let Some(dir) = std::env::var_os("LOOM_TEST_ADMISSION_JOURNAL_DIR") else {
+            return;
+        };
+        if std::env::var_os("LOOM_TEST_SLOW_ADMISSION_AUDIT").is_some() {
+            install_slow_admission_logger();
+        }
+        publish_admission_from_stdin(Path::new(&dir)).unwrap();
+    }
+
+    #[test]
     fn direct_admission_journal_rollover_preserves_the_attempt_and_each_removal() {
         use crate::telemetry::trace::journal::{Journal, MAX_JOURNAL_BYTES};
         use crate::telemetry::trace::SpanName;
@@ -3017,7 +3185,11 @@ mod tests {
             window: std::time::Duration::from_secs(1),
             credential_spans: Default::default(),
         };
-        report.publish(Some(dir.path()));
+        let status = spawn_admission_publisher(&report, dir.path())
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(status.success(), "{status}");
 
         let mut attempts = 0;
         let mut passes = 0;
@@ -5671,6 +5843,192 @@ mod tests {
     }
 
     #[test]
+    fn reclaim_retains_worktree_private_refs_and_their_object_database() {
+        let _fork = super::super::tests::fork_guard();
+        for admission in [true, false] {
+            let volume = Volume::new();
+            let (sibling, record, remote) = volume.additional_clone("sibling");
+            let checkout = sibling.join(".loom/worktrees/private");
+            raw_git(
+                &sibling,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "feature/private",
+                    checkout.to_str().unwrap(),
+                ],
+            );
+            raw_git(&checkout, &["push", "origin", "feature/private"]);
+            raw_git(&sibling, &["fetch", "origin"]);
+            std::fs::write(sibling.join(".git/info/exclude"), "/.loom/worktrees/\n").unwrap();
+            std::fs::write(checkout.join("draft"), "only copy of a private note").unwrap();
+            let blob = raw_git(&checkout, &["hash-object", "-w", "draft"]);
+            raw_git(&checkout, &["update-ref", "refs/worktree/saved-note", &blob]);
+            std::fs::remove_file(checkout.join("draft")).unwrap();
+            assert!(repository::worktree_status(&checkout).unwrap().is_empty());
+            assert!(std::process::Command::new("git")
+                .arg("-C")
+                .arg(&remote)
+                .args(["cat-file", "-e", &blob])
+                .output()
+                .unwrap()
+                .status
+                .code()
+                .is_some_and(|code| code != 0));
+
+            let now = Utc::now();
+            let mut settings = args(0, 0);
+            if admission {
+                settings.admission_target = Some("repo".into());
+            }
+            set_mtime(&record, now - Duration::days(35));
+            for _ in 0..2 {
+                let result = seat_reclaim(
+                    &volume.root,
+                    &settings,
+                    &|_, _, _, _| PrAtHead::Merged((now - Duration::days(1)).to_rfc3339()),
+                    now,
+                )
+                .unwrap();
+                assert!(result.inspection_error.is_none(), "{result:?}");
+                assert_eq!(
+                    (result.worktrees_removed, result.trees_removed, result.clones_removed),
+                    (0, 0, 0),
+                    "{result:?}"
+                );
+                assert!(
+                    result
+                        .preserved
+                        .iter()
+                        .any(|r| r == "worktree contains private Git refs"),
+                    "{result:?}"
+                );
+                assert_eq!(
+                    raw_git(&checkout, &["cat-file", "blob", "refs/worktree/saved-note"]),
+                    "only copy of a private note"
+                );
+            }
+
+            // Once the named private work is explicitly cleared, ordinary
+            // merged-worktree and clone reclamation can proceed.
+            raw_git(&checkout, &["update-ref", "-d", "refs/worktree/saved-note"]);
+            let result = seat_reclaim(
+                &volume.root,
+                &settings,
+                &|_, _, _, _| PrAtHead::Merged((now - Duration::days(1)).to_rfc3339()),
+                now,
+            )
+            .unwrap();
+            assert_eq!(result.worktrees_removed, 1, "{result:?}");
+            assert_eq!(result.trees_removed, 1, "{result:?}");
+        }
+    }
+
+    #[test]
+    fn interrupted_worktree_removal_preserves_private_refs_and_clone_objects() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (sibling, record, _) = volume.additional_clone("sibling");
+        let checkout = sibling.join(".loom/worktrees/private");
+        raw_git(
+            &sibling,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/private",
+                checkout.to_str().unwrap(),
+            ],
+        );
+        raw_git(&checkout, &["push", "origin", "feature/private"]);
+        raw_git(&sibling, &["fetch", "origin"]);
+        std::fs::write(checkout.join("draft"), "only copy of the draft").unwrap();
+        let blob = raw_git(&checkout, &["hash-object", "-w", "draft"]);
+        raw_git(&checkout, &["update-ref", "refs/worktree/saved-note", &blob]);
+        std::fs::remove_file(checkout.join("draft")).unwrap();
+
+        // Simulate a crash just after an older worker detached the admin
+        // directory, when the shared object database no longer sees its ref.
+        let admin = repository::linked_worktree_admin(&volume.root, &sibling, &checkout).unwrap();
+        std::fs::rename(&checkout, admin.join("loom-reclaimed-tree")).unwrap();
+        let slot = volume
+            .root
+            .join(".loom-worktree-removals")
+            .join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::File::create_new(slot.join("loom-worktree-removal-v1")).unwrap();
+        std::fs::rename(admin, slot.join("detached")).unwrap();
+        repository::evict_working_tree(
+            &sibling,
+            &repository::working_tree_entries(&sibling).unwrap(),
+        )
+        .unwrap();
+        let now = Utc::now();
+        set_mtime(&record, now - Duration::days(35));
+        let mut settings = args(0, 0);
+        settings.admission_target = Some("repo".into());
+
+        for _ in 0..2 {
+            let result =
+                seat_reclaim(&volume.root, &settings, &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
+            assert_eq!(result.clones_removed, 0, "{result:?}");
+            assert!(result
+                .inspection_error
+                .as_deref()
+                .is_some_and(|e| e.contains("private Git refs")));
+            assert_eq!(
+                std::fs::read_to_string(slot.join("detached/refs/worktree/saved-note"))
+                    .unwrap()
+                    .trim(),
+                blob
+            );
+            assert_eq!(raw_git(&sibling, &["cat-file", "blob", &blob]), "only copy of the draft");
+        }
+    }
+
+    #[test]
+    fn reclaim_removes_idle_clone_with_verified_origin_annotation() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (sibling, record, remote) = volume.additional_clone("sibling");
+        raw_git(&remote, &["tag", "-a", "release", "-m", "published release"]);
+        raw_git(&sibling, &["fetch", "origin", "--tags"]);
+        let published = raw_git(&remote, &["rev-parse", "refs/tags/release"]);
+        assert_eq!(raw_git(&sibling, &["rev-parse", "refs/tags/release"]), published);
+        let now = Utc::now();
+        set_mtime(&record, now - Duration::days(35));
+        let mut settings = args(0, 0);
+        settings.admission_target = Some("repo".into());
+        let reclaim =
+            || seat_reclaim(&volume.root, &settings, &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
+        assert_eq!(reclaim().trees_removed, 1);
+
+        // Without a readable origin advertisement, the fetched tag alone
+        // does not prove that its annotation is currently published.
+        let unavailable = remote.with_extension("unavailable");
+        std::fs::rename(&remote, &unavailable).unwrap();
+        let uncertain = reclaim();
+        assert_eq!(uncertain.clones_removed, 0, "{uncertain:?}");
+        assert!(uncertain.inspection_error.is_some(), "{uncertain:?}");
+        assert!(sibling.is_dir());
+        std::fs::rename(&unavailable, &remote).unwrap();
+
+        // The same tag name and peeled commit do not publish a new annotation.
+        raw_git(&sibling, &["tag", "-f", "-a", "release", "-m", "local annotation"]);
+        assert_ne!(raw_git(&sibling, &["rev-parse", "refs/tags/release"]), published);
+        let retained = reclaim();
+        assert_eq!(retained.clones_removed, 0, "{retained:?}");
+        assert_eq!(retained.clones_preserved, ["unpushed objects on local refs (work/sibling)"]);
+
+        raw_git(&sibling, &["fetch", "origin", "+refs/tags/release:refs/tags/release"]);
+        assert_eq!(raw_git(&sibling, &["rev-parse", "refs/tags/release"]), published);
+        let removed = reclaim();
+        assert_eq!(removed.clones_removed, 1, "{removed:?}");
+        assert!(!sibling.exists());
+    }
+
+    #[test]
     fn admission_preserves_a_clone_with_an_unpublished_tagged_commit() {
         let _fork = super::super::tests::fork_guard();
         let volume = Volume::new();
@@ -6567,7 +6925,7 @@ exec sleep 15
         let slot = staging.read_dir().unwrap().next().unwrap().unwrap().path();
         std::fs::remove_file(slot.join("detached/gitdir")).unwrap();
         std::fs::remove_file(slot.join("detached/loom-reclaimed-tree/.git")).unwrap();
-        repository::sweep_worktree_removals(&volume.root);
+        repository::sweep_worktree_removals(&volume.root).unwrap();
         assert_eq!(staging.read_dir().unwrap().count(), 0);
     }
 
