@@ -4150,7 +4150,10 @@ host the SigNoz-to-lease join misses for that host.
 **`dropped_total` is durable** (Issue #11527). It sums the journal's
 `queue_overflow` count, its `capacity_shrink` count once a trim has been
 committed, and the remaining reasons in the configured queue's sibling
-`observability-queue[.<name>].loss.json` ledger. The journal replacement
+`observability-queue[.<name>].loss.json` ledger. Evictions of buffered
+offers can reach the ledger directly. Permanent envelope rejections commit
+with their journal acknowledgement and contribute once even while the
+ledger is catching up. The journal replacement
 that trims the FIFO also records the cumulative shrink count. HTTP 401/403
 leave batches queued for retry until the credential is fixed. Permanent status
 refusals, unreadable responses, partial rejection and queue capacity losses

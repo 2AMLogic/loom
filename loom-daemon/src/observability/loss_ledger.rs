@@ -1,28 +1,23 @@
 //! Durable, by-reason loss ledger for one exporter's queue (Issue #11527,
 //! slice A: "fail loud and never drop silently").
 //!
-//! [`super::queue::DurableQueue::dropped_total`] used to be an in-memory
-//! counter that reset on every restart, and transport-level losses (a 400 the
-//! OTLP sink will never accept) never reached it at all. The ledger is the
-//! fix: one JSON object per exporter at `<queue path>.loss.json`
-//! (`observability-queue.otlp.loss.json` next to
-//! `observability-queue.otlp.jsonl`), mapping each loss reason to its
-//! cumulative count. It is loaded on [`LossLedger::open`] (soft-fail — a
-//! missing file is a fresh start, an unreadable one defers persistence with
-//! a WARN) and rewritten atomically (temp + rename, the same pattern
-//! [`super::queue::persist_to`] uses) on every [`LossLedger::record_losses`]:
-//! a file sync and a directory sync per update for exporter-reported losses.
+//! The ledger stores cumulative counts by reason at `<queue stem>.loss.json`.
+//! Receiver responses can arrive while another process holds the ledger
+//! lock. Each response gets its own durable receipt under `.loss.json.pending/`.
+//! Folding records the receipt names and updated counts in one atomic rename.
 //!
-//! The journal checkpoints [`REASON_QUEUE_OVERFLOW`] and commits
-//! [`REASON_CAPACITY_SHRINK`] in the same replacement as a capacity trim.
-//! Historical values remain in the ledger for migration. Once the journal
-//! owns a reason its absolute count takes precedence, including on restart.
+//! The queue journal checkpoints capacity losses and acknowledges permanent
+//! envelope losses. Its cumulative envelope counts can be mirrored in the
+//! ledger after the ack commits. The optional `_loom` object tracks which
+//! counts have crossed that boundary. Rollback removes it after restoring
+//! the legacy reason-to-count map.
 //!
 //! `dropped_total` in `host.export` sums both sources and `dropped_by_reason` carries
 //! the joined map. See `defaults/docs/telemetry-schema.md` § `host.export`
 //! for the reader contract.
 
-use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -82,87 +77,166 @@ pub struct LossLedger {
     counts: Mutex<LedgerCounts>,
 }
 
-#[derive(Default)]
-struct LedgerCounts {
-    persisted: BTreeMap<String, u64>,
-    pending: BTreeMap<String, u64>,
-    /// Durable records of the part of `pending` this process wrote ahead of
-    /// waiting for the ledger lock (see [`LossLedger::spill`]).
-    spills: Vec<(PathBuf, BTreeMap<String, u64>)>,
+pub(super) type Counts = BTreeMap<String, u64>;
+
+/// Cumulative envelope losses committed by one generation of the queue journal.
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct JournalLosses {
+    id: uuid::Uuid,
+    counts: Counts,
 }
 
-fn sub_counts(counts: &mut BTreeMap<String, u64>, losses: &BTreeMap<String, u64>) {
-    for (reason, count) in losses {
-        if let Some(entry) = counts.get_mut(reason) {
-            *entry = entry.saturating_sub(*count);
+impl JournalLosses {
+    pub(super) fn advanced(previous: Option<&Self>, delta: &Counts) -> Self {
+        let mut next = previous.cloned().unwrap_or_else(|| Self {
+            id: uuid::Uuid::new_v4(),
+            counts: Counts::new(),
+        });
+        add_counts(&mut next.counts, delta);
+        next
+    }
+
+    fn outstanding<'a>(
+        &'a self,
+        cursor: Option<&'a Self>,
+    ) -> impl Iterator<Item = (&'a String, u64)> {
+        let prior = cursor.filter(|c| c.id == self.id);
+        self.counts.iter().filter_map(move |(reason, &count)| {
+            let before = prior
+                .and_then(|c| c.counts.get(reason))
+                .copied()
+                .unwrap_or(0);
+            let delta = count.saturating_sub(before);
+            (delta > 0).then_some((reason, delta))
+        })
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct DiskLedger {
+    #[serde(flatten)]
+    counts: Counts,
+    #[serde(default, rename = "_loom", skip_serializing_if = "Recovery::is_empty")]
+    recovery: Recovery,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct Recovery {
+    // Receipts included by the last fold. Drop an ID only after the pending
+    // directory has been synced and the receipt is known to be absent.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    applied: BTreeSet<String>,
+    // This portion of counts[queue_overflow] was never in a journal checkpoint.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    buffered_overflow: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    journal_cursor: Option<JournalLosses>,
+}
+
+impl Recovery {
+    fn is_empty(&self) -> bool {
+        self.applied.is_empty() && self.buffered_overflow == 0 && self.journal_cursor.is_none()
+    }
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+impl DiskLedger {
+    fn read(path: &Path) -> io::Result<Self> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(err),
         }
     }
-    counts.retain(|_, count| *count > 0);
+
+    fn legacy_counts(&self) -> Counts {
+        let mut counts = self.counts.clone();
+        if let Some(overflow) = counts.get_mut(REASON_QUEUE_OVERFLOW) {
+            *overflow = overflow.saturating_sub(self.recovery.buffered_overflow);
+        }
+        counts
+    }
+
+    fn apply_journal(&mut self, journal: &JournalLosses) {
+        for (reason, delta) in journal.outstanding(self.recovery.journal_cursor.as_ref()) {
+            let value = self.counts.entry(reason.clone()).or_default();
+            *value = value.saturating_add(delta);
+        }
+        match &mut self.recovery.journal_cursor {
+            Some(cursor) if cursor.id == journal.id => {
+                // A damaged tail may replay an older checkpoint.
+                for (reason, &n) in &journal.counts {
+                    let high = cursor.counts.entry(reason.clone()).or_default();
+                    *high = (*high).max(n);
+                }
+            }
+            cursor => *cursor = Some(journal.clone()),
+        }
+    }
 }
 
-fn add_counts(counts: &mut BTreeMap<String, u64>, losses: &BTreeMap<String, u64>) {
+#[derive(Default)]
+struct LedgerCounts {
+    persisted: DiskLedger,
+    // Only increments which have no receipt on disk.
+    pending: Counts,
+}
+
+fn add_counts(counts: &mut Counts, losses: &Counts) {
     for (reason, count) in losses {
-        let entry = counts.entry(reason.clone()).or_insert(0);
+        let entry = counts.entry(reason.clone()).or_default();
         *entry = entry.saturating_add(*count);
     }
 }
 
-pub(super) fn read_counts(path: &Path) -> io::Result<BTreeMap<String, u64>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-        Err(err) => Err(err),
-    }
+#[cfg(test)]
+fn read_counts(path: &Path) -> io::Result<Counts> {
+    Ok(DiskLedger::read(path)?.counts)
+}
+
+fn sync_dir(path: &Path) -> io::Result<()> {
+    std::fs::File::open(path)?.sync_all()
+}
+
+fn sync_parent(path: &Path) -> io::Result<()> {
+    sync_dir(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )
 }
 
 impl LossLedger {
-    /// Open a ledger. An unreadable file leaves the in-memory counters
-    /// empty until it can be read.
     #[must_use]
     pub fn open(path: PathBuf) -> Self {
-        let persisted = read_counts(&path).unwrap_or_else(|error| {
+        let persisted = DiskLedger::read(&path).unwrap_or_else(|error| {
             log::warn!("observability: loss ledger {} is unreadable: {error}", path.display());
-            BTreeMap::new()
+            DiskLedger::default()
         });
-        LossLedger {
+        let ledger = Self {
             path,
             counts: Mutex::new(LedgerCounts {
                 persisted,
-                pending: BTreeMap::new(),
-                spills: Vec::new(),
+                pending: Counts::new(),
             }),
-        }
-        .fold_spilled_on_open()
-    }
-
-    /// Spill files left by a process that exited while waiting for the
-    /// ledger lock. Folded when the lock is free; otherwise the next writer
-    /// does it.
-    fn fold_spilled_on_open(self) -> Self {
-        if self.spill_dir().is_dir() {
-            self.retry_pending();
-            if let Ok(counts) = read_counts(&self.path) {
-                self.lock().persisted = counts;
-            }
-        }
-        self
+        };
+        ledger.retry_pending();
+        ledger
     }
 
     fn spill_dir(&self) -> PathBuf {
         self.path.with_added_extension("pending")
     }
 
-    /// Write `losses` to a file of their own before waiting for the ledger
-    /// lock, so a one-shot exporter that exits first still leaves a durable
-    /// record for the next ledger writer to fold exactly once.
-    fn spill(&self, losses: &BTreeMap<String, u64>) -> io::Result<PathBuf> {
+    fn spill(&self, losses: &Counts) -> io::Result<PathBuf> {
         let dir = self.spill_dir();
         std::fs::create_dir_all(&dir)?;
-        let id = uuid::Uuid::new_v4();
-        let temporary = dir.join(format!("{id}.tmp"));
-        std::fs::write(&temporary, serde_json::to_vec(losses)?)?;
-        let target = dir.join(format!("{id}.json"));
-        std::fs::rename(temporary, &target)?;
+        sync_parent(&dir)?;
+        let target = dir.join(format!("{}.json", uuid::Uuid::new_v4()));
+        crate::fs_util::write_atomic(&target, &serde_json::to_vec(losses)?, Default::default())?;
         Ok(target)
     }
 
@@ -177,142 +251,169 @@ impl LossLedger {
     pub(super) fn legacy_counts(&self) -> io::Result<BTreeMap<String, u64>> {
         self.retry_pending();
         let mut guard = self.lock();
-        guard.persisted = read_counts(&self.path)?;
-        Ok(guard.persisted.clone())
+        guard.persisted = DiskLedger::read(&self.path)?;
+        Ok(guard.persisted.legacy_counts())
     }
 
-    /// Add `count` losses under `reason`, persisting atomically.
     pub fn record(&self, reason: &str, count: u64) {
-        self.record_losses(&BTreeMap::from([(reason.to_string(), count)]));
+        self.record_losses(&Counts::from([(reason.to_string(), count)]));
     }
 
-    /// Add every entry of `losses`, then persist once. An unreadable ledger
-    /// retains its on-disk data and the in-memory increments can be retried.
-    pub fn record_losses(&self, losses: &BTreeMap<String, u64>) {
-        if let Err(error) = self.try_record_losses(losses) {
-            self.warn_write(error);
-        }
-    }
-
-    fn try_record_losses(&self, losses: &BTreeMap<String, u64>) -> io::Result<()> {
-        self.try_record_spilled(losses, None)
-    }
-
-    fn try_record_spilled(
-        &self,
-        losses: &BTreeMap<String, u64>,
-        spill: Option<PathBuf>,
-    ) -> io::Result<()> {
-        {
-            let mut guard = self.lock();
-            add_counts(&mut guard.pending, losses);
-            if let Some(path) = spill {
-                guard.spills.push((path, losses.clone()));
-            }
-            if guard.pending.is_empty() {
-                return Ok(());
+    pub fn record_losses(&self, losses: &Counts) {
+        if !losses.is_empty() {
+            add_counts(&mut self.lock().pending, losses);
+            if let Err(error) = self.fold_blocking() {
+                self.warn_write(error);
             }
         }
-        let lock = FileLock::lock_exclusive(&self.path.with_added_extension("lock"))?;
-        self.persist_pending(lock)
     }
 
-    /// Once a receiver has answered, its count belongs to this process even
-    /// if shutdown cancels queue settlement. The blocking task owns the
-    /// pending write and never acknowledges any queue entries.
-    pub(super) async fn record_for_sender(
-        self: &Arc<Self>,
-        losses: &BTreeMap<String, u64>,
-    ) -> io::Result<()> {
+    fn fold_blocking(&self) -> io::Result<()> {
+        let _lock = FileLock::lock_exclusive(&self.path.with_added_extension("lock"))?;
+        self.fold_receipts()
+    }
+
+    /// The receiver counts responses, even if cancellation leaves every
+    /// envelope queued. Publish the receipt before yielding on the file lock.
+    pub(super) async fn record_for_sender(self: &Arc<Self>, losses: &Counts) -> io::Result<()> {
         if losses.is_empty() {
             return Ok(());
         }
-        // Durable before the first await: the caller may be cancelled, or the
-        // process may exit, while the blocking task waits for a peer's lock.
-        let spill = match self.spill(losses) {
-            Ok(path) => Some(path),
+        match self.spill(losses) {
+            Ok(receipt) => sync_parent(&receipt)?,
             Err(error) => {
                 self.warn_write(error);
-                None
+                add_counts(&mut self.lock().pending, losses);
             }
-        };
+        }
         let ledger = Arc::clone(self);
-        let losses = losses.clone();
-        tokio::task::spawn_blocking(move || ledger.try_record_spilled(&losses, spill)).await?
+        tokio::task::spawn_blocking(move || ledger.fold_blocking()).await?
     }
 
-    /// An earlier write failure can be retried during a snapshot or migration.
-    /// Neither operation needs to wait for a peer updating the ledger.
     pub(super) fn retry_pending(&self) {
         if self.lock().pending.is_empty() && !self.spill_dir().is_dir() {
             return;
         }
         let lock = FileLock::try_lock_exclusive(&self.path.with_added_extension("lock"));
         if let Err(error) = lock.and_then(|lock| match lock {
-            Some(lock) => self.persist_pending(lock),
+            Some(_lock) => self.fold_receipts(),
             None => Ok(()),
         }) {
             self.warn_write(error);
         }
     }
 
-    // The stable sibling lock covers the read, addition and atomic replacement.
-    fn persist_pending(&self, _file_lock: FileLock) -> io::Result<()> {
+    // Caller owns the ledger file lock. Commit receipt names and counts in
+    // one rename, then unlink. Replaying either side of the unlink is safe.
+    fn fold_receipts(&self) -> io::Result<()> {
         let mut guard = self.lock();
-        // A peer that held the lock may already have folded our spill; its
-        // count is then in the ledger and must not be added again.
-        let mut owed = guard.pending.clone();
-        for (path, losses) in &guard.spills {
-            if !path.exists() {
-                sub_counts(&mut owed, losses);
-            }
-        }
-        let own: std::collections::HashSet<_> =
-            guard.spills.iter().map(|(path, _)| path.clone()).collect();
-        let mut foreign = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(self.spill_dir()) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().is_none_or(|ext| ext != "json") || own.contains(&path) {
-                    continue;
+        let mut disk = DiskLedger::read(&self.path)?;
+        let dir = self.spill_dir();
+        let mut present = BTreeSet::new();
+        match std::fs::read_dir(&dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let path = entry?.path();
+                    if path.extension().is_none_or(|ext| ext != "json") {
+                        continue;
+                    }
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .ok_or_else(|| io::Error::other("invalid pending receipt name"))?;
+                    if !disk.recovery.applied.contains(name) {
+                        add_counts(
+                            &mut disk.counts,
+                            &serde_json::from_slice(&std::fs::read(&path)?)?,
+                        );
+                    }
+                    present.insert(name.to_string());
                 }
-                match std::fs::read(&path)
-                    .map_err(io::Error::from)
-                    .and_then(|bytes| Ok(serde_json::from_slice::<BTreeMap<String, u64>>(&bytes)?))
-                {
-                    Ok(losses) => foreign.push((path, losses)),
-                    Err(error) => self.warn_write(error),
+                // Prior unlinks must survive before forgetting their IDs.
+                if !disk.recovery.applied.is_subset(&present) && !present.is_empty() {
+                    sync_dir(&dir)?;
                 }
             }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
-        if owed.is_empty() && foreign.is_empty() {
-            for (path, _) in guard.spills.drain(..) {
-                let _ = std::fs::remove_file(path);
+        if !guard.pending.is_empty() || (!present.is_empty() && disk.recovery.applied != present) {
+            add_counts(&mut disk.counts, &guard.pending);
+            if !present.is_empty() {
+                disk.recovery.applied.clone_from(&present);
             }
+            persist(&self.path, &disk)?;
             guard.pending.clear();
-            return Ok(());
         }
-        let mut counts = read_counts(&self.path)?;
-        add_counts(&mut counts, &owed);
-        for (_, losses) in &foreign {
-            add_counts(&mut counts, losses);
-        }
-        persist(&self.path, &counts)?;
-        guard.persisted = counts;
-        guard.pending.clear();
-        let spilled: Vec<_> = guard.spills.drain(..).map(|(path, _)| path).collect();
-        for path in spilled
-            .into_iter()
-            .chain(foreign.into_iter().map(|(path, _)| path))
-        {
-            // A leftover file would be folded again; report rather than hide it.
-            if let Err(error) = std::fs::remove_file(&path) {
-                if error.kind() != io::ErrorKind::NotFound {
-                    self.warn_write(error);
-                }
+        guard.persisted = disk;
+        if !present.is_empty() {
+            // Includes a retry of a previous post-rename sync failure.
+            self.sync_parent()?;
+            for name in present {
+                std::fs::remove_file(dir.join(name))?;
             }
+            sync_dir(&dir)?;
         }
         Ok(())
+    }
+
+    /// No durable occurrence is being removed. Save privately buffered losses
+    /// before allowing the in-memory acknowledgement to succeed.
+    pub(super) fn record_private(&self, overflow: u64, losses: &Counts) -> io::Result<()> {
+        let _lock = self.try_write_lock()?;
+        let mut disk = DiskLedger::read(&self.path)?;
+        disk.recovery.buffered_overflow = disk.recovery.buffered_overflow.saturating_add(overflow);
+        if overflow != 0 {
+            let total = disk.counts.entry(REASON_QUEUE_OVERFLOW.into()).or_default();
+            *total = total.saturating_add(overflow);
+        }
+        add_counts(&mut disk.counts, losses);
+        persist(&self.path, &disk)?;
+        self.lock().persisted = disk;
+        Ok(())
+    }
+
+    pub(super) fn sync_parent(&self) -> io::Result<()> {
+        sync_parent(&self.path)
+    }
+
+    fn try_write_lock(&self) -> io::Result<FileLock> {
+        FileLock::try_lock_exclusive(&self.path.with_added_extension("lock"))?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "loss ledger is busy"))
+    }
+
+    /// The journal already committed the acknowledgement and its losses.
+    /// A busy ledger can catch up from that same checkpoint on a later open.
+    pub(super) fn mirror_journal(
+        &self,
+        journal: &JournalLosses,
+        sync_journal: impl FnOnce() -> io::Result<()>,
+    ) {
+        if journal
+            .outstanding(self.lock().persisted.recovery.journal_cursor.as_ref())
+            .next()
+            .is_none()
+        {
+            return;
+        }
+        let update = || -> io::Result<()> {
+            let _lock = self.try_write_lock()?;
+            let mut disk = DiskLedger::read(&self.path)?;
+            if journal
+                .outstanding(disk.recovery.journal_cursor.as_ref())
+                .next()
+                .is_some()
+            {
+                sync_journal()?;
+                disk.apply_journal(journal);
+                persist(&self.path, &disk)?;
+            }
+            self.lock().persisted = disk;
+            Ok(())
+        };
+        if let Err(error) = update() {
+            self.warn_write(error);
+        }
     }
 
     fn warn_write(&self, error: io::Error) {
@@ -331,63 +432,128 @@ impl LossLedger {
             .fold(0u64, u64::saturating_add)
     }
 
-    /// Count each journal-owned reason once, including during migration.
+    /// Visit contributions in their public units. The pressure path can sum
+    /// them without allocating a map or cloning reason names.
+    fn visit_queue_losses(
+        &self,
+        overflow: u64,
+        shrink: Option<u64>,
+        journal: Option<&JournalLosses>,
+        mut add: impl FnMut(&str, u64),
+    ) {
+        let guard = self.lock();
+        let disk = &guard.persisted;
+        for (reason, &count) in disk.counts.iter().chain(&guard.pending) {
+            if reason != REASON_QUEUE_OVERFLOW
+                && !(shrink.is_some() && reason == REASON_CAPACITY_SHRINK)
+            {
+                add(reason, count);
+            }
+        }
+        let overflow = overflow.saturating_add(disk.recovery.buffered_overflow);
+        if overflow != 0 {
+            add(REASON_QUEUE_OVERFLOW, overflow);
+        }
+        if let Some(n) = shrink {
+            add(REASON_CAPACITY_SHRINK, n);
+        }
+        if let Some(journal) = journal {
+            for (reason, delta) in journal.outstanding(disk.recovery.journal_cursor.as_ref()) {
+                add(reason, delta);
+            }
+        }
+    }
+
     pub(super) fn total_with_journal_losses(
         &self,
         overflow: u64,
-        capacity_shrink: Option<u64>,
+        shrink: Option<u64>,
+        journal: Option<&JournalLosses>,
     ) -> u64 {
-        let counts = self.lock();
-        counts
-            .persisted
-            .iter()
-            .chain(&counts.pending)
-            .filter(|(key, _)| key.as_str() != REASON_QUEUE_OVERFLOW)
-            .filter(|(key, _)| capacity_shrink.is_none() || key.as_str() != REASON_CAPACITY_SHRINK)
-            .fold(overflow.saturating_add(capacity_shrink.unwrap_or(0)), |total, (_, n)| {
-                total.saturating_add(*n)
-            })
+        let mut total = 0u64;
+        self.visit_queue_losses(overflow, shrink, journal, |_, n| total = total.saturating_add(n));
+        total
     }
 
-    /// A clone of the by-reason counts, for `host.export`'s
-    /// `dropped_by_reason`.
     #[must_use]
-    pub fn by_reason(&self) -> BTreeMap<String, u64> {
+    pub fn by_reason(&self) -> Counts {
         let guard = self.lock();
-        let mut counts = guard.persisted.clone();
+        let mut counts = guard.persisted.counts.clone();
         add_counts(&mut counts, &guard.pending);
         counts
     }
+
+    pub(super) fn with_journal_losses(
+        &self,
+        overflow: u64,
+        shrink: Option<u64>,
+        journal: Option<&JournalLosses>,
+    ) -> Counts {
+        let mut counts = Counts::new();
+        self.visit_queue_losses(overflow, shrink, journal, |reason, n| {
+            let entry = counts.entry(reason.to_owned()).or_default();
+            *entry = entry.saturating_add(n);
+        });
+        counts
+    }
+
+    /// Rollback has stopped writers and holds the journal lock. Finish or
+    /// reject every outstanding receipt before exposing a legacy journal.
+    pub(super) fn fold_for_rollback(&self) -> io::Result<()> {
+        let _lock = self.try_write_lock()?;
+        self.fold_receipts()
+    }
+
+    pub(super) fn restore_journal_losses(
+        &self,
+        overflow: u64,
+        shrink: Option<u64>,
+        losses: Option<&JournalLosses>,
+    ) -> io::Result<()> {
+        let _lock = self.try_write_lock()?;
+        let mut disk = DiskLedger::read(&self.path)?;
+        let overflow = overflow.saturating_add(disk.recovery.buffered_overflow);
+        if overflow != 0 {
+            disk.counts
+                .insert(REASON_QUEUE_OVERFLOW.to_string(), overflow);
+        } else {
+            disk.counts.remove(REASON_QUEUE_OVERFLOW);
+        }
+        if let Some(n) = shrink {
+            disk.counts.insert(REASON_CAPACITY_SHRINK.to_string(), n);
+        }
+        if let Some(j) = losses {
+            disk.apply_journal(j);
+        }
+        persist(&self.path, &disk)
+    }
+
+    /// Only after the legacy journal is durable can its old reader take the
+    /// entire ledger as the migration baseline again.
+    pub(super) fn finish_rollback(&self) -> io::Result<()> {
+        let _lock = self.try_write_lock()?;
+        if self.spill_dir().try_exists()? {
+            sync_dir(&self.spill_dir())?;
+        }
+        let disk = DiskLedger::read(&self.path)?;
+        if !disk.recovery.is_empty() {
+            persist(
+                &self.path,
+                &DiskLedger {
+                    counts: disk.counts,
+                    ..Default::default()
+                },
+            )?;
+        }
+        sync_parent(&self.path)
+    }
 }
 
-/// Atomically rewrite `path` to contain exactly `counts` as one JSON object
-/// through [`crate::fs_util::write_atomic`]: one file sync and one directory
-/// sync per write, which is why a per-record loss must never land here.
-fn persist(path: &std::path::Path, counts: &BTreeMap<String, u64>) -> std::io::Result<()> {
+fn persist(path: &Path, disk: &DiskLedger) -> io::Result<()> {
     #[cfg(test)]
     tests::PERSISTS.with(|total| total.set(total.get() + 1));
-    let body = serde_json::to_string(counts)?;
-    crate::fs_util::write_atomic(path, body.as_bytes(), crate::fs_util::AtomicOpts::default())
-}
-
-/// Write authoritative journal counts back for a previous daemon. Refuse
-/// to replace an unreadable ledger, which might hold other loss reasons.
-pub(super) fn restore_journal_losses(
-    path: &Path,
-    overflow: u64,
-    capacity_shrink: Option<u64>,
-) -> io::Result<()> {
-    let _file_lock = FileLock::lock_exclusive(&path.with_added_extension("lock"))?;
-    let mut counts = read_counts(path)?;
-    if overflow != 0 {
-        counts.insert(REASON_QUEUE_OVERFLOW.to_string(), overflow);
-    } else {
-        counts.remove(REASON_QUEUE_OVERFLOW);
-    }
-    if let Some(shrink) = capacity_shrink {
-        counts.insert(REASON_CAPACITY_SHRINK.to_string(), shrink);
-    }
-    persist(path, &counts)
+    let body = serde_json::to_vec(disk)?;
+    crate::fs_util::write_atomic(path, &body, Default::default())
 }
 
 /// Test seams for the ledger's write cost (#16738): a burst that overflows
@@ -475,6 +641,22 @@ mod tests {
         assert_eq!(read_counts(&path).unwrap(), losses);
         drop(fresh);
         assert_eq!(LossLedger::open(path).by_reason(), losses, "folded exactly once");
+    }
+
+    #[test]
+    fn recovery_after_aggregate_commit_cannot_fold_the_same_receipt_twice() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("q.loss.json");
+        let losses = BTreeMap::from([(REASON_RECEIVER_REJECTED.to_string(), 1)]);
+        let receipt = LossLedger::open(path.clone()).spill(&losses).unwrap();
+        let bytes = std::fs::read(&receipt).unwrap();
+        // Reproduce the crash image between the aggregate commit and unlink.
+        let recovered = LossLedger::open(path.clone());
+        assert_eq!(recovered.by_reason(), losses);
+        for _ in 0..3 {
+            std::fs::write(&receipt, &bytes).unwrap();
+            assert_eq!(LossLedger::open(path.clone()).by_reason(), losses);
+        }
     }
 
     #[cfg(unix)]

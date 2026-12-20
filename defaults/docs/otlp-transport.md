@@ -80,9 +80,16 @@ the journal file and any pending rename before it reports success. If the
 configured journal is a file symlink, its loss ledger stays beside the
 configured name. Use that name for migration and rollback.
 
-Each receiver-reported rejection count is written to the loss ledger before
-the sender waits to acknowledge the batch. The ledger's sibling `.loss.json.lock`
-serializes updates from separate senders, including when the journal is busy.
+A sender writes receiver-reported signal rejections to individual receipts in
+`.loss.json.pending/` before waiting for the ledger lock. The aggregate ledger
+records which receipts it has counted, so recovery can retry a failed unlink.
+For permanent envelope losses such as HTTP 400, the journal acknowledgement
+commits the reason counts with the removal of the corresponding occurrences.
+If the ledger is busy, a later open or flush copies the outstanding counts
+once the lock is free. When an acknowledgement
+removes only buffered offers, the ledger takes any outstanding private
+evictions directly. Its optional `_loom` object holds recovery metadata.
+`host.export.dropped_by_reason` combines the ledger and journal counts.
 
 **Upgrading to journal acknowledgements.** Stop the daemon and all standalone
 writers that use its queues, including active workers and scheduled one-shot
@@ -94,17 +101,19 @@ compaction or acknowledgement.
 **Rolling back a daemon that writes ack records.** An older reader ignores
 acks and can evict a still-pending bulk record behind an already-sent role
 span. Stop the daemon and any standalone writers, and back up each exporter's
-journal with its sibling `.loss.json` file if present. Include queue-path
-overrides. With the newer binary, run the following command for each existing
-journal, substituting its configured path.
+journal, its sibling `.loss.json` file and the entire `.loss.json.pending/`
+directory when present. Include queue-path overrides and queues where only
+the loss files exist. With the newer binary, run the following command for
+each queue, using its configured journal path.
 
 ```sh
 loom-daemon telemetry-queue-rollback /path/to/observability-queue.jsonl
 ```
 
-The command restores journal-owned overflow and shrink counts to the legacy
-ledger, then atomically replaces the journal with its capacity header and pending
-envelopes in FIFO order. It can be retried after an interrupted conversion.
+The command folds pending receipts, restores the journal’s overflow, shrink
+and permanent envelope loss counts, and writes the surviving FIFO and legacy
+reason-to-count ledger. If a receipt is unreadable or a write fails, correct
+the storage error and retry the conversion.
 Start the older daemon only after every journal converts successfully.
 
 `observability_export.signal_counts` in daemon JSON status is keyed by
