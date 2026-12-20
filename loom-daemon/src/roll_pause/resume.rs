@@ -201,8 +201,7 @@ pub fn parse_codex_session_id(text: &str) -> Option<String> {
 }
 
 /// [`parse_codex_session_id`] over a file, streamed with bounded memory: the
-/// capture grows with the transcript and is re-read every poll, outside the
-/// agent scope (#16272).
+/// capture grows with the transcript and is re-read every poll.
 fn scan_codex_session_id(path: &Path) -> Option<String> {
     let file = std::fs::File::open(path).ok()?;
     let mut found = None;

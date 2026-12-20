@@ -29,8 +29,7 @@ pub(crate) struct CodexSandboxNoopArgs {
 impl CodexSandboxNoopArgs {
     /// Never returns: exits `0` with the verdict line, `1` otherwise.
     pub(crate) fn run(self) -> Result<()> {
-        // Streamed: the capture grows with the transcript, and this process
-        // runs in the launcher's cgroup, outside the agent scope (#16272).
+        // The capture grows with the transcript. Scan it with bounded memory.
         let Ok(verdict) = crate::codex_sandbox_noop::scan_file(&self.capture) else {
             std::process::exit(1);
         };

@@ -584,6 +584,77 @@ fn direct_codex_with_an_older_daemon_keeps_its_text_output_and_exit_code() {
 }
 
 #[test]
+fn headless_codex_streams_diagnostics_and_captures_a_late_session_while_running() {
+    const SESSION: &str = "019fafeb-bdff-7fc1-a1c2-fba0ae4e5f29";
+    for prompt in ["test", "/loom:champion --pr 7"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        // Keep evidence for the full-session classifier before both a large
+        // batch of ordinary lines and a single line larger than 64 KiB.
+        let diagnostics = format!(
+            " exited 1 in 0ms:\nbwrap: denied\n{}{}\nsession id: {SESSION}\n",
+            "ordinary progress\n".repeat(8192),
+            "x".repeat(2 * 1024 * 1024),
+        );
+        fs::write(dir.join("diagnostics"), &diagnostics).unwrap();
+        exec_support::write_executable(&dir.join("systemctl"), "#!/bin/sh\nexit 0\n");
+        exec_support::write_executable(
+            &dir.join("systemd-run"),
+            r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    case "$1" in --version) exit 0 ;; --) shift; break ;; esac
+    shift
+done
+export FIXTURE_IN_SCOPE=yes
+exec "$@"
+"#,
+        );
+        exec_support::write_executable(
+            &dir.join("codex"),
+            r#"#!/bin/sh
+set -eu
+[ "$FIXTURE_IN_SCOPE" = yes ]
+echo 'first live diagnostic' >&2
+i=0
+until grep -qx 'first live diagnostic' stderr; do
+    i=$((i+1)); [ "$i" -lt 200 ] || exit 41
+    sleep 0.025
+done
+cat diagnostics >&2
+i=0
+until [ -s handle.json ]; do
+    i=$((i+1)); [ "$i" -lt 200 ] || exit 42
+    sleep 0.025
+done
+printf 'tokens used\n2,502\n' >&2
+printf 'final reply\n'
+"#,
+        );
+        let output = fixture_command(script("spawn-codex.sh"), dir)
+            .args(["-p", prompt])
+            .env("LOOM_SYSTEMD_FORCE", "1")
+            .env("LOOM_RESUME_HANDLE_FILE", dir.join("handle.json"))
+            .stderr(File::create(dir.join("stderr")).unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{prompt}");
+        assert_eq!(output.stdout, b"final reply\n");
+        let handle: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("handle.json")).unwrap()).unwrap();
+        assert_eq!(handle["session_id"], SESSION);
+        let stderr = fs::read_to_string(dir.join("stderr")).unwrap();
+        assert!(stderr.contains(&diagnostics), "changed diagnostic bytes for {prompt}");
+        assert!(stderr.contains(&format!("spawn-codex: session={SESSION}")));
+        assert!(stderr.contains("spawn-codex: tokens_used=2502"));
+        assert!(stderr.contains("category=SANDBOX_UNAVAILABLE exit_code=0"));
+        assert_eq!(
+            stderr.contains("# LOOM_CODEX_STDOUT_END "),
+            prompt.starts_with("/loom:champion")
+        );
+    }
+}
+
+#[test]
 fn older_daemon_codex_text_needs_a_completed_launch_before_recording_a_hold() {
     const SWEEP: &str = "step-champion_merge-7-1";
     let root = tempfile::tempdir().unwrap();

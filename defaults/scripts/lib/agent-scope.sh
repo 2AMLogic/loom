@@ -21,12 +21,9 @@
 #
 #   loom_agent_scope_wrap <tag> <cli> <workspace> [--claude-limits] [-p PROP=VALUE ...]
 #       Probes this host for a working `systemd-run --user --scope` and, when
-#       it has one, sets LOOM_AGENT_SCOPE_WRAP to the argv prefix a launcher
-#       prepends to its FINAL exec of the CLI — the terminal-exec wrap
-#       spawn-claude.sh has always used, so only the CLI moves into the scope
-#       and no already-exported env (a token, a model flag, an MCP config)
-#       has to be re-plumbed through `systemd-run`, which does not inherit an
-#       arbitrary parent environment the way a plain `exec` does.
+#       it has one, sets LOOM_AGENT_SCOPE_WRAP to the argv prefix for the
+#       CLI or its capture stage. Headless Codex starts the capture stage in
+#       the scope so the CLI and transcript processing share one limit.
 #
 #       `<tag>` prefixes the log lines (the launcher's own name, e.g.
 #       `spawn-codex`). `<cli>` is the executable name or path. Claude builds

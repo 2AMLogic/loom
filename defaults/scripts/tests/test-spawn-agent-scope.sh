@@ -39,6 +39,7 @@ DAEMON_LOG="$T/daemon.log"
 # that rejects the probe / the slice) or execs its command like the real
 # `--scope` does — in place, same pid, same process group.
 export SYSTEMD_RUN_LOG
+export CODEX_SCOPE_LOG="$T/codex-scope.log"
 cat >"$T/bin/systemd-run" <<'STUB'
 #!/usr/bin/env bash
 if [[ "$*" == "--expand-environment=no --version" ]]; then
@@ -83,6 +84,9 @@ cat >"$T/bin/loom-daemon" <<STUB
 #!/usr/bin/env bash
 if [[ "\$1" == "--version" ]]; then echo "loom-daemon 0.0.0-test"; exit 0; fi
 echo "\$*" >>"$DAEMON_LOG"
+case "\$1" in
+    agent-resume|codex-sandbox-noop) echo "\$1 scope=\${STUB_SCOPE_DESCRIPTION:-unscoped}" >>"$CODEX_SCOPE_LOG" ;;
+esac
 if [[ "\$1" == ram-scope-limit ]]; then
     [[ -n "\${STUB_MEM_OUT:-}" ]] && echo "\$STUB_MEM_OUT"
     exit "\${STUB_MEM_RC:-0}"
@@ -91,6 +95,7 @@ if [[ "\$1" == session-exec && "\$2" == posture ]]; then
     echo "mode=container sandbox=danger-full-access gh=skip"
 fi
 if [[ "\$1" == session-exec && "\$2" == capture-codex && "\$3" != --help ]]; then
+    echo "monitor scope=\${STUB_SCOPE_DESCRIPTION:-unscoped}" >>"$CODEX_SCOPE_LOG"
     while [[ \$# -gt 0 && "\$1" != -- ]]; do shift; done
     shift || exit 1
     exec "\$@"
@@ -109,14 +114,27 @@ MOCK
 cat >"$T/bin/codex" <<'MOCK'
 #!/usr/bin/env bash
 cat >/dev/null
+echo "codex scope=${STUB_SCOPE_DESCRIPTION:-unscoped}" >>"$CODEX_SCOPE_LOG"
 echo "final message"
 exit "${MOCK_RC:-0}"
 MOCK
+# Record only tools touching the temporary Codex transcript. Their first
+# data write and their largest allocations must be charged to this step.
+for tool in tee grep tail; do
+    real_tool="$(type -P "$tool")"
+    cat >"$T/bin/$tool" <<STUB
+#!/usr/bin/env bash
+case "\${!#}" in
+    */loom-spawn-codex.*) echo "$tool scope=\${STUB_SCOPE_DESCRIPTION:-unscoped}" >>"$CODEX_SCOPE_LOG" ;;
+esac
+exec "$real_tool" "\$@"
+STUB
+done
 chmod +x "$T/bin/"*
 
 SCRUB=(-u LOOM_AGENT_SCOPE -u LOOM_AGENT_SCOPE_UNIT -u LOOM_SWEEP_MEMORY_MAX -u LOOM_SYSTEMD_FORCE
     -u LOOM_PROJECT_ROOT -u LOOM_GENERIC_SCOPE_HOME)
-reset_logs() { : >"$SYSTEMD_RUN_LOG"; : >"$DAEMON_LOG"; }
+reset_logs() { : >"$SYSTEMD_RUN_LOG"; : >"$CODEX_SCOPE_LOG"; : >"$DAEMON_LOG"; }
 calls() { wc -l <"$SYSTEMD_RUN_LOG" | tr -d ' '; }
 last_call() { tail -n1 "$SYSTEMD_RUN_LOG"; }
 
@@ -361,15 +379,15 @@ codex_run() {
     SPAWN_ERR="$(cat "$T/codex.err")"
 }
 
-codex_run 0 hi LOOM_SYSTEMD_FORCE=1 STUB_MEM_OUT=4096 STUB_MEM_RC=0
+codex_run 0 hi LOOM_SYSTEMD_FORCE=1 STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_RESUME_HANDLE_FILE="$T/handle.json"
 OUT="$SPAWN_OUT"
 ERR="$SPAWN_ERR"
 FINAL="$(last_call)"
 if [[ "$OUT" == *"final message"* && "$SPAWN_RC" == "0" ]]; then ok "headless bare-metal: codex ran, exit 0 passes through"; else bad "codex run: rc=$SPAWN_RC out=$OUT err=$ERR"; fi
 if [[ "$FINAL" == *"--unit=loom-agent-"* && "$FINAL" != *"probe"* && "$FINAL" == *"--slice=loom-agents.slice"* \
-        && "$FINAL" == *"-p OOMPolicy=continue"* && "$FINAL" == *"-p MemoryMax=4096M"* \
-        && "$FINAL" == *"-- codex "* ]]; then
-    ok "headless bare-metal: codex is exec'd behind the same scope argv"
+        && "$FINAL" == *"-p OOMPolicy=continue"* && "$FINAL" == *"-p MemoryMax=4096M"* ]] &&
+    grep -qx 'codex scope=Loom agent' "$CODEX_SCOPE_LOG"; then
+    ok "headless bare-metal: Codex inherits the configured step scope"
 else bad "codex wrap: $FINAL"; fi
 if [[ "$ERR" == *"spawn-codex: scope enforced via systemd --user scope unit=loom-agent-"* ]]; then
     ok "the outcome is logged under the launcher's name"
@@ -378,8 +396,14 @@ if grep -q -- "ram-scope-limit --workspace $WS --probe" "$DAEMON_LOG"; then
     ok "MemoryMax comes from loom-daemon ram-scope-limit, asked for this workspace"
 else bad "codex ram-scope-limit call: $(cat "$DAEMON_LOG")"; fi
 
-# The wrap sits at the head of the fd-3 tee pipeline, so the spawn's exit
-# status must still be codex's own (PIPESTATUS[0]), not systemd-run's.
+for tool in tee grep tail agent-resume codex-sandbox-noop; do
+    if grep -qx "$tool scope=Loom agent" "$CODEX_SCOPE_LOG" &&
+        ! grep -qx "$tool scope=unscoped" "$CODEX_SCOPE_LOG"; then
+        ok "direct Codex capture runs $tool inside the step scope"
+    else bad "scope for $tool: $(cat "$CODEX_SCOPE_LOG")"; fi
+done
+
+# The capture stage propagates the CLI status through the scope.
 codex_run 1 hi LOOM_SYSTEMD_FORCE=1 STUB_MEM_OUT=4096 STUB_MEM_RC=0
 if [[ "$SPAWN_RC" == "1" && "$SPAWN_OUT" == *"final message"* ]]; then ok "codex's own non-zero exit code passes through the wrap"; else bad "exit passthrough: rc=$SPAWN_RC"; fi
 
@@ -388,11 +412,14 @@ if [[ "$(last_call)" == *"--slice=loom-agents.slice"*"-- codex "* && "$SPAWN_OUT
     ok "direct exec without capture launches scoped Codex and preserves exit 23"
 else bad "direct exec: rc=$SPAWN_RC out=$SPAWN_OUT scope=$(last_call)"; fi
 
-# The reply monitor must launch the scoped CLI and propagate its output and status.
+# The reply monitor writes the transcript. It and its child must both be scoped.
 for rc in 0 23; do
     codex_run "$rc" '/loom:champion --pr 7' LOOM_SYSTEMD_FORCE=1
-    if grep -q '^session-exec capture-codex .* -- systemd-run ' "$DAEMON_LOG" &&
-        [[ "$(last_call)" == *"--slice=loom-agents.slice"*"-- codex "* && "$SPAWN_OUT" == "final message" && "$SPAWN_RC" == "$rc" ]]; then
+    if grep -qx 'monitor scope=Loom agent' "$CODEX_SCOPE_LOG" &&
+        grep -qx 'grep scope=Loom agent' "$CODEX_SCOPE_LOG" &&
+        ! grep -q 'scope=unscoped$' "$CODEX_SCOPE_LOG" &&
+        grep -qx 'codex scope=Loom agent' "$CODEX_SCOPE_LOG" &&
+        [[ "$(last_call)" == *"--slice=loom-agents.slice"* && "$SPAWN_OUT" == "final message" && "$SPAWN_RC" == "$rc" ]]; then
         ok "Champion reply capture launches scoped Codex and preserves exit $rc"
     else bad "capture: rc=$SPAWN_RC out=$SPAWN_OUT scope=$(last_call)"; fi
 done
