@@ -15,6 +15,7 @@ fn hold_body(head: &str, ci: &str, released: Option<&str>) -> String {
         ci: ci.into(),
         count: 3,
         role: backstop::PassRole::Judge,
+        label_applied: true,
         released: released.map(str::to_string),
     };
     format!("Operator reason: decision — …\n{}\nprose", backstop::hold_marker(&hold))

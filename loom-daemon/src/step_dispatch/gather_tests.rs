@@ -883,6 +883,131 @@ mod backstop_hold {
         assert_eq!(held, 0, "a PR with no known head is drawn unread");
         assert_eq!(judge(&items), Verdict::Step(Step::Judge));
     }
+
+    /// #17488: a protected hold's independent second review is held by its own
+    /// records, at the held shape's digest — the pass a second-runtime Judge
+    /// left without a verdict — like any other Judge step, instead of spending
+    /// a draw slot and a pre-claim only to be refused. One record is an hour.
+    #[test]
+    fn a_second_review_judge_step_is_held_by_its_own_records() {
+        let second = || {
+            Some(crate::work_finder::step_item::SecondReview {
+                head: HEAD.to_string(),
+                exclude_runtimes: vec!["claude".to_string()],
+            })
+        };
+        let labels = HashMap::from([(5, vec!["loom:blocked".to_string(), "loom:pr".to_string()])]);
+        let records = vec![json!({
+            "body": format!(
+                "<!-- loom:pr-lease-released role=judge host=h sweep=s step=judge runtime=codex \
+                 head={HEAD} verdict=none labels=blocked,pr review=second -->"
+            ),
+            "updated_at": (now() - chrono::Duration::minutes(10)).to_rfc3339(),
+        })];
+        let mut items = judge_and_issue();
+        items
+            .iter_mut()
+            .find(|i| i.pr == Some(5))
+            .unwrap()
+            .second_review = second();
+        let held = hold_judge_backstop(
+            &mut items,
+            &heads(),
+            &labels,
+            4,
+            now(),
+            |_| Some(records.clone()),
+            |_| panic!("no read"),
+        );
+        assert_eq!(held, 1);
+        assert_eq!(judge(&items), Verdict::Pass(PassReason::BackstopHeld));
+        assert_eq!(
+            items
+                .iter()
+                .find(|i| i.pr == Some(5))
+                .unwrap()
+                .second_review,
+            second(),
+            "the hold passes the step; it does not reclassify it"
+        );
+
+        // An hour later the record has aged into no hold.
+        let mut items = judge_and_issue();
+        items
+            .iter_mut()
+            .find(|i| i.pr == Some(5))
+            .unwrap()
+            .second_review = second();
+        let held = hold_judge_backstop(
+            &mut items,
+            &heads(),
+            &labels,
+            4,
+            now() + chrono::Duration::hours(2),
+            |_| Some(records.clone()),
+            |_| panic!("no read"),
+        );
+        assert_eq!(held, 0);
+        assert_eq!(judge(&items), Verdict::Step(Step::Judge));
+    }
+
+    #[test]
+    fn a_removed_operator_hold_allows_one_more_draw_of_the_held_second_review() {
+        use crate::judge_backstop::{hold_marker, Hold, PassRole};
+        let at = now() - chrono::Duration::minutes(10);
+        let miss = |id| {
+            json!({
+                "id": id,
+                "body": format!(
+                    "<!-- loom:pr-lease-released role=judge host=h sweep=step-judge-5-{id}                      head={HEAD} verdict=none labels=blocked,pr review=second -->"
+                ),
+                "updated_at": at.to_rfc3339(),
+            })
+        };
+        let hold = Hold {
+            head: HEAD.into(),
+            ci: "-".into(),
+            count: 3,
+            role: PassRole::Judge,
+            label_applied: true,
+            released: None,
+        };
+        let mut records = vec![
+            miss(1),
+            miss(2),
+            miss(3),
+            json!({
+                "id": 4,
+                "body": hold_marker(&hold),
+                "updated_at": at.to_rfc3339(),
+            }),
+        ];
+        let labels = HashMap::from([(5, vec!["loom:blocked".to_string(), "loom:pr".to_string()])]);
+        let draw = |records: &[serde_json::Value]| {
+            let mut items = judge_and_issue();
+            items
+                .iter_mut()
+                .find(|i| i.pr == Some(5))
+                .unwrap()
+                .second_review = Some(crate::work_finder::step_item::SecondReview {
+                head: HEAD.into(),
+                exclude_runtimes: vec!["claude".into()],
+            });
+            hold_judge_backstop(
+                &mut items,
+                &heads(),
+                &labels,
+                0,
+                now(),
+                |_| Some(records.to_vec()),
+                |_| panic!("no read"),
+            );
+            judge(&items)
+        };
+        assert_eq!(draw(&records), Verdict::Step(Step::Judge));
+        records.push(miss(5));
+        assert_eq!(draw(&records), Verdict::Pass(PassReason::BackstopHeld));
+    }
 }
 
 /// #12074: a failed open-PR listing keeps the last good PR set but never
@@ -2831,6 +2956,7 @@ mod held_at_head {
             ci: "p1:abc".into(),
             count: 3,
             role: PassRole::Judge,
+            label_applied: true,
             released: None,
         });
         let thread = vec![thread_comment(1, &record, RECORD_TIME, RECORD_TIME)];

@@ -351,6 +351,12 @@ fn step_command(args: &WorkerArgs, scratch: Option<&StepScratch>) -> Command {
         .args(&args.command[1..])
         .stdin(Stdio::null())
         .process_group(0);
+    // Join the child's writes here, before the transport can split a launch
+    // marker around the reply. The host forwards this channel to the same log.
+    if std::env::var(COMBINED_LOG).as_deref() == Ok("1") {
+        command.stdout(Stdio::from(std::io::stderr()));
+    }
+    command.env_remove(COMBINED_LOG);
     if let Some(scratch) = scratch {
         command.env("TMPDIR", &scratch.dir);
     }

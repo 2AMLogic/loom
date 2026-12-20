@@ -132,6 +132,94 @@ async fn non_2xx_status_from_either_endpoint_is_a_rejected_error() {
     assert!(matches!(error, ExportError::Transport(_)));
 }
 #[tokio::test]
+async fn receiver_rejections_survive_eviction_of_the_inflight_metric_envelope() {
+    use crate::observability::{
+        queue::DurableQueue,
+        sender::{try_flush, FlushOutcome},
+        ExportStatus,
+    };
+    struct EvictBeforeAck {
+        exporter: OtlpExporter,
+        producer: DurableQueue,
+    }
+    impl Exporter for EvictBeforeAck {
+        async fn emit_batch(&self, _: &[TelemetryEnvelope]) -> Result<(), ExportError> {
+            unreachable!()
+        }
+        async fn emit_batch_outcome(&self, batch: &[TelemetryEnvelope]) -> BatchOutcome {
+            let outcome = self.exporter.emit_batch_outcome(batch).await;
+            self.producer
+                .push_durable(sweep_started_envelope())
+                .unwrap();
+            outcome
+        }
+    }
+    let sink = MockSink::with_responses(vec![(
+        200,
+        r#"{"partialSuccess":{"rejectedDataPoints":"2"}}"#.to_string(),
+        Duration::ZERO,
+    )]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("q.jsonl");
+    let queue = DurableQueue::open(path.clone(), 1);
+    queue.push_durable(host_health_envelope()).unwrap();
+    let exporter = EvictBeforeAck {
+        exporter: OtlpExporter::new(sink.base_url(), "fixture-key".into()).unwrap(),
+        producer: DurableQueue::open(path.clone(), 1),
+    };
+    let status = ExportStatus::started("host", &sink.base_url(), "otlp", 30);
+    assert_eq!(try_flush(&queue, &exporter, 1, &status).await, FlushOutcome::Sent(1));
+    assert_eq!(status.snapshot().signal_counts["metric_data_points"].rejected, 2);
+    let reopened = DurableQueue::open(path, 1);
+    assert_eq!(reopened.len(), 1);
+    assert_eq!(
+        reopened.dropped_by_reason(),
+        [
+            ("queue_overflow".into(), 1),
+            ("receiver_rejected".into(), 2)
+        ]
+        .into()
+    );
+}
+
+#[tokio::test]
+async fn a_durable_receipt_settles_partial_logs_while_the_aggregate_is_unreadable() {
+    use crate::observability::{
+        queue::DurableQueue,
+        sender::{try_flush, FlushOutcome},
+        ExportStatus,
+    };
+
+    let sink = MockSink::with_responses(vec![(
+        200,
+        r#"{"partialSuccess":{"rejectedLogRecords":"1"}}"#.to_string(),
+        Duration::ZERO,
+    )]);
+    let exporter = OtlpExporter::new(sink.base_url(), "fixture-key".into()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("q.jsonl");
+    let queue = DurableQueue::open(path.clone(), 10);
+    queue.push(sweep_started_envelope());
+    queue.push(sweep_started_envelope());
+    let ledger = path.with_extension("loss.json");
+    std::fs::write(&ledger, b"unreadable").unwrap();
+    let status = ExportStatus::started("host", &sink.base_url(), "otlp", 30);
+    assert_eq!(try_flush(&queue, &exporter, 10, &status).await, FlushOutcome::Sent(2));
+    for _ in 0..2 {
+        assert_eq!(try_flush(&queue, &exporter, 10, &status).await, FlushOutcome::Empty);
+    }
+    assert_eq!(sink.requests().len(), 1);
+    assert_eq!(std::fs::read(&ledger).unwrap(), b"unreadable");
+    drop(queue);
+    std::fs::write(ledger, r#"{"receiver_rejected":4}"#).unwrap();
+    for _ in 0..2 {
+        let reopened = DurableQueue::open(path.clone(), 10);
+        assert!(reopened.is_empty());
+        assert_eq!(reopened.dropped_by_reason()["receiver_rejected"], 5);
+    }
+}
+
+#[tokio::test]
 async fn partial_logs_are_acknowledged_before_metrics_retry() {
     use crate::observability::{
         queue::DurableQueue,
@@ -194,7 +282,7 @@ async fn http_401_403_hold_the_batch() {
         // the credential so an operator knows what to fix.
         assert_eq!(result.acknowledged, 0, "nothing acked under {status_code}");
         assert_eq!(result.signals["log_records"].retry_scheduled, 1);
-        assert!(result.lost.is_empty(), "a held batch loses nothing");
+        assert!(result.lost().is_empty(), "a held batch loses nothing");
         let detail = result.error.unwrap().to_string();
         assert!(detail.contains("credential refused"), "{detail}");
         assert!(detail.contains(&status_code.to_string()), "{detail}");
@@ -265,7 +353,7 @@ async fn request_byte_limit_measures_the_exact_otlp_body() {
         assert_eq!(result.acknowledged, 2);
         assert_eq!(result.exported, 2);
         assert!(result.error.is_none());
-        assert!(result.lost.is_empty());
+        assert!(result.lost().is_empty());
         let bodies = sink
             .requests()
             .into_iter()
@@ -371,7 +459,10 @@ async fn non_size_and_overlong_400s_do_not_split() {
         assert_eq!(result.acknowledged, 2);
         assert_eq!(result.exported, 0);
         assert_eq!(sink.requests().len(), 1);
-        assert_eq!(result.lost, std::collections::BTreeMap::from([("status_400".to_string(), 2)]));
+        assert_eq!(
+            result.lost(),
+            std::collections::BTreeMap::from([("status_400".to_string(), 2)])
+        );
         assert_eq!(result.error.unwrap().to_string(), "transport error: OTLP HTTP 400");
     }
 }
@@ -446,13 +537,18 @@ async fn http_policy_drops_and_counts_poison_batches() {
         assert_eq!(result.acknowledged, 2);
         assert_eq!(result.signals["log_records"].dropped, 1);
         assert!(result.signals["metric_data_points"].accepted > 0);
-        assert!(!result.error.unwrap().to_string().contains("secret-key"));
+        assert!(!result
+            .error
+            .as_ref()
+            .unwrap()
+            .to_string()
+            .contains("secret-key"));
         // The refused logs group (the mock answers only the first request
         // with the status; metrics falls through to the default 200) counts
         // its envelope under `status_<code>` in the durable loss ledger's
         // feed (Issue #11527).
         assert_eq!(
-            result.lost,
+            result.lost(),
             std::collections::BTreeMap::from([(
                 if status_code == 413 {
                     crate::observability::loss_ledger::REASON_REQUEST_TOO_LARGE.to_string()
@@ -472,7 +568,7 @@ async fn http_policy_drops_and_counts_poison_batches() {
             .await;
         assert_eq!(result.acknowledged, 0);
         assert_eq!(result.signals["log_records"].retry_scheduled, 1);
-        assert!(result.lost.is_empty(), "a retried batch loses nothing");
+        assert!(result.lost().is_empty(), "a retried batch loses nothing");
     }
 }
 
@@ -560,7 +656,7 @@ async fn malformed_and_oversized_acknowledgments_are_not_success() {
         assert_eq!(result.acknowledged, 1);
         assert_eq!(result.exported, 0);
         assert_eq!(result.signals["log_records"].dropped, 1);
-        assert!(!result.lost.is_empty(), "a permanent drop always has a reason");
+        assert!(!result.lost().is_empty(), "a permanent drop always has a reason");
     }
 }
 
@@ -577,7 +673,12 @@ async fn timeout_leaves_request_pending() {
         .await;
     assert_eq!(result.acknowledged, 0);
     assert_eq!(result.signals["log_records"].retry_scheduled, 1);
-    assert!(result.error.unwrap().to_string().contains("timed out"));
+    assert!(result
+        .error
+        .as_ref()
+        .unwrap()
+        .to_string()
+        .contains("timed out"));
 }
 
 #[tokio::test]
@@ -597,7 +698,7 @@ async fn empty_token_snapshot_advances_without_fabricating_metrics() {
         .await;
     assert_eq!(result.acknowledged, 2);
     assert!(
-        result.lost.is_empty(),
+        result.lost().is_empty(),
         "kinds OTLP deliberately does not send are routing, not loss"
     );
     assert_eq!(sink.requests().len(), 1);

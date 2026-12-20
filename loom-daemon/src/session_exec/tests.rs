@@ -159,6 +159,7 @@ fn host_exec_sets_child_env_on_the_docker_child_never_in_argv() {
         env: vec!["GH_TOKEN".into(), "LOOM_ROLE=builder".into()],
         child_env: vec![("GH_TOKEN".into(), SECRET.into())],
         stderr_file: None,
+        codex_stdout_id: None,
         command: vec!["git".into(), "fetch".into()],
     };
     let command = host::exec_command(&args, "id-1");
@@ -213,6 +214,7 @@ fn seat_binding_passes_every_non_state_mount_source_to_the_mount_check() {
         env: vec![],
         child_env: vec![],
         stderr_file: None,
+        codex_stdout_id: None,
         command: vec![],
     };
     let mut checked = Vec::new();
@@ -295,6 +297,7 @@ fn forward_gateway_env_forwards_only_when_mounted_and_never_into_private_clones(
         env: vec![],
         child_env: vec![],
         stderr_file: None,
+        codex_stdout_id: None,
         command: vec![],
     };
     let gw = "/d/.loom/gh-config-gateway";

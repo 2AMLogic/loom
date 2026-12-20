@@ -24,8 +24,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::ingest_key::{resolve_for_planned, PlannedKey};
 use super::queue::DurableQueue;
@@ -183,47 +183,24 @@ pub fn register_sink(config: &ObservabilityConfig, workspace_root: &Path, tag: &
     }
 }
 
-/// The session CLI has two independent writers: jobs enqueue spans while an
-/// earlier process may still be awaiting an OTLP acknowledgement. Only the
-/// sender opens the export queues. Jobs and senders briefly lock the intake
-/// queues for local writes and reopen them under that lock to see prior writes.
+/// Jobs and the sender share each exporter's journal. Open it on the first
+/// report so a peer holding the journal lock cannot delay job preparation.
 struct JobIntake {
-    root: PathBuf,
-    tag: String,
-    indices: Vec<usize>,
+    queues: Vec<(PathBuf, OnceLock<DurableQueue>)>,
     capacity: usize,
-}
-
-impl JobIntake {
-    fn lock(&self) -> std::io::Result<crate::fs_util::FileLock> {
-        crate::fs_util::FileLock::lock_exclusive(
-            &queue_path(&self.root, &self.tag, 0).with_extension("lock"),
-        )
-    }
-
-    /// Both paths are in the same directory. The sender passes an empty
-    /// export queue and holds its lock until the last acknowledgement.
-    fn rotate(&self, index: usize, destination: &Path) -> std::io::Result<bool> {
-        let _lock = self.lock()?;
-        match std::fs::rename(queue_path(&self.root, &self.tag, index), destination) {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
 }
 
 impl super::queue::QueueSink for JobIntake {
     fn offer(&self, envelope: TelemetryEnvelope) {
         if let Err(error) = self.offer_durable(envelope) {
-            log::warn!("{}: could not queue session telemetry: {error}", self.tag);
+            log::warn!("could not queue session telemetry: {error}");
         }
     }
 
     fn offer_durable(&self, envelope: TelemetryEnvelope) -> std::io::Result<()> {
-        let _lock = self.lock()?;
-        for &index in &self.indices {
-            open_queue(&self.root, &self.tag, index, self.capacity)
+        for (path, queue) in &self.queues {
+            queue
+                .get_or_init(|| DurableQueue::open(path.clone(), self.capacity))
                 .push_durable(envelope.clone())?;
         }
         Ok(())
@@ -232,7 +209,8 @@ impl super::queue::QueueSink for JobIntake {
 
 pub(crate) struct JobExport {
     config: ObservabilityConfig,
-    intake: Arc<JobIntake>,
+    root: PathBuf,
+    tag: String,
     planned: Vec<Planned>,
 }
 
@@ -242,38 +220,40 @@ impl JobExport {
         if planned.is_empty() {
             return None;
         }
-        let intake = Arc::new(JobIntake {
-            root: root.to_owned(),
-            tag,
-            indices: planned.iter().map(|p| p.index).collect(),
+        let intake = JobIntake {
+            queues: planned
+                .iter()
+                .map(|p| (queue_path(root, &tag, p.index), OnceLock::new()))
+                .collect(),
             capacity: resolve_queue_capacity(&config),
-        });
+        };
         ops::register_global_ops_sink(ops::OpsSink::new(
-            intake.clone(),
+            Arc::new(intake),
             crate::sweep_registry::host_identity(),
         ));
         Some(Self {
             config,
-            intake,
+            root: root.to_owned(),
+            tag,
             planned,
         })
     }
 
     pub(crate) fn flush(self, timeout: Duration) -> std::io::Result<()> {
-        let root = &self.intake.root;
-        let sender_tag = format!("export-{}", self.intake.tag);
-        let lock_path = queue_path(root, &sender_tag, 0).with_extension("lock");
+        let deadline = Instant::now() + timeout;
+        let sender_tag = format!("export-{}", self.tag);
+        let lock_path = queue_path(&self.root, &sender_tag, 0).with_extension("lock");
         let Some(sender_lock) = crate::fs_util::FileLock::try_lock_exclusive(&lock_path)? else {
             return Ok(()); // The next enabled job can drain these durable records.
         };
         flush(
             &self.config,
-            root,
-            &sender_tag,
+            &self.root,
+            &self.tag,
             self.planned,
-            timeout,
+            deadline,
             sender_lock,
-            Some(self.intake.clone()),
+            Some(sender_tag),
         );
         Ok(())
     }
@@ -354,6 +334,7 @@ pub fn deliver(
     supersedes: impl Fn(&TelemetryRecord) -> bool,
     timeout: Duration,
 ) -> Result<Report, String> {
+    let deadline = Instant::now() + timeout;
     let Some(busy) = Busy::acquire() else {
         return Err("an earlier flush is still running".to_string());
     };
@@ -361,7 +342,7 @@ pub fn deliver(
     if planned.is_empty() {
         return Err("no OTLP exporter is configured".to_string());
     }
-    deliver_planned(config, workspace_root, tag, planned, record, only, supersedes, timeout, busy)
+    deliver_planned(config, workspace_root, tag, planned, record, only, supersedes, deadline, busy)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -373,7 +354,7 @@ fn deliver_planned(
     record: &TelemetryRecord,
     only: Option<&[usize]>,
     supersedes: impl Fn(&TelemetryRecord) -> bool,
-    timeout: Duration,
+    deadline: Instant,
     busy: Busy,
 ) -> Result<Report, String> {
     let capacity = resolve_queue_capacity(config);
@@ -381,24 +362,40 @@ fn deliver_planned(
     let mut targets = Vec::new();
     let mut unqueued = Vec::new();
     let mut last_error = String::new();
+    let mut prune_error: Option<String> = None;
     for p in planned {
-        let queue = open_queue(workspace_root, tag, p.index, capacity);
-        queue.retain(|e| !supersedes(&e.record));
-        if only.is_some_and(|only| !only.contains(&p.index)) {
-            continue;
-        }
-        match queue.push_durable(TelemetryEnvelope::new(host_id.clone(), record.clone())) {
-            Ok(()) => targets.push(p),
-            Err(e) => {
-                last_error = format!("{}: {e}", queue_path(workspace_root, tag, p.index).display());
+        let path = queue_path(workspace_root, tag, p.index);
+        let targeted = only.is_none_or(|only| only.contains(&p.index));
+        let offer = targeted.then(|| TelemetryEnvelope::new(host_id.clone(), record.clone()));
+        match DurableQueue::prune_and_offer(
+            &path,
+            capacity,
+            deadline,
+            |e| !supersedes(&e.record),
+            offer,
+        ) {
+            Ok(()) if targeted => targets.push(p),
+            Err(error) if targeted => {
+                last_error = format!("{}: {error}", path.display());
                 unqueued.push(p.index);
             }
+            Err(error) => {
+                log::warn!("{tag}: failed to prune {}: {error}", path.display());
+                prune_error = Some(format!("{}: {error}", path.display()));
+            }
+            Ok(()) => {}
         }
     }
     if targets.is_empty() && !unqueued.is_empty() {
         return Err(format!("could not queue the record durably ({last_error})"));
     }
-    let mut report = flush(config, workspace_root, tag, targets, timeout, busy, None);
+    // A queue we could not prune may still export a superseded record later.
+    // Surface that so the caller keeps its retry marker and the original
+    // recipient list instead of treating the call as settled.
+    if let Some(error) = prune_error {
+        return Err(format!("could not prune superseded records ({error})"));
+    }
+    let mut report = flush(config, workspace_root, tag, targets, deadline, busy, None);
     // A queue that would not take the record is still owed it.
     report.pending.extend(unqueued);
     Ok(report)
@@ -414,6 +411,7 @@ pub fn flush_pending(
     tag: &str,
     timeout: Duration,
 ) -> Option<Delivery> {
+    let deadline = Instant::now() + timeout;
     let planned = plan(config, tag);
     if planned.is_empty() {
         return None;
@@ -421,22 +419,28 @@ pub fn flush_pending(
     let Some(busy) = Busy::acquire() else {
         return Some(Delivery::Queued);
     };
-    Some(flush(config, workspace_root, tag, planned, timeout, busy, None).delivery())
+    Some(flush(config, workspace_root, tag, planned, deadline, busy, None).delivery())
 }
 
-/// Drain each planned exporter's queue on a private runtime and thread,
-/// waiting at most `timeout` overall; `busy` is released when the thread ends,
-/// however late. A queue whose export fails keeps its records.
+/// Drain each planned exporter's queue on a private runtime and thread.
+/// The caller waits until its deadline. The thread holds the sender guard
+/// until it finishes. A queue whose export fails keeps its records.
 fn flush(
     config: &ObservabilityConfig,
     workspace_root: &Path,
     tag: &str,
     planned: Vec<Planned>,
-    timeout: Duration,
+    deadline: Instant,
     guard: impl Send + 'static,
-    intake: Option<Arc<JobIntake>>,
+    prior_queue_tag: Option<String>,
 ) -> Report {
     let indices: Vec<usize> = planned.iter().map(|p| p.index).collect();
+    if indices.is_empty() || Instant::now() >= deadline {
+        return Report {
+            pending: indices,
+            ..Report::default()
+        };
+    }
     let capacity = resolve_queue_capacity(config);
     let batch = resolve_batch_size(config);
     let flush_secs = resolve_flush_interval_secs(config);
@@ -455,35 +459,30 @@ fn flush(
                 return;
             };
             for p in planned {
-                let mut queue = open_queue(&root, &tag, p.index, capacity);
-                let mut pending = intake.as_ref();
                 let status = ExportStatus::started(
                     &host_id,
                     &p.endpoint,
                     ExporterKind::Otlp.name(),
                     flush_secs,
                 );
-                let drained = loop {
-                    match rt.block_on(sender::try_flush(&queue, &p.exporter, batch, &status)) {
-                        sender::FlushOutcome::Sent(_) => {}
-                        sender::FlushOutcome::Empty => {
-                            let Some(intake) = pending.take() else {
-                                break true;
-                            };
-                            // Drain any older export first. Rotate once, so an
-                            // overlapping job can enqueue without waiting for OTLP.
-                            match intake.rotate(p.index, &queue_path(&root, &tag, p.index)) {
-                                Ok(true) => queue = open_queue(&root, &tag, p.index, capacity),
-                                Ok(false) => break true,
-                                Err(error) => {
-                                    log::warn!("{tag}: could not rotate telemetry queue: {error}");
-                                    break false;
-                                }
-                            }
+                // Earlier session jobs rotated a batch into a separate export
+                // journal. Drain that backlog first. Keep both journals at
+                // their original paths with their locks and loss ledgers.
+                let prior = prior_queue_tag.as_deref().filter(|prior| {
+                    queue_path(&root, prior, p.index)
+                        .try_exists()
+                        .unwrap_or(true)
+                });
+                let drained = prior.into_iter().chain([tag.as_str()]).all(|queue_tag| {
+                    let queue = open_queue(&root, queue_tag, p.index, capacity);
+                    loop {
+                        match rt.block_on(sender::try_flush(&queue, &p.exporter, batch, &status)) {
+                            sender::FlushOutcome::Sent(_) => {}
+                            sender::FlushOutcome::Empty => break true,
+                            sender::FlushOutcome::Failed => break false,
                         }
-                        sender::FlushOutcome::Failed => break false,
                     }
-                };
+                });
                 // Reported as each finishes, so a live exporter is not held
                 // up behind a dead one that eats the timeout.
                 let _ = tx.send((p.index, drained));
@@ -494,9 +493,8 @@ fn flush(
         report.pending = indices;
         return report;
     }
-    let deadline = std::time::Instant::now() + timeout;
     while report.drained.len() + report.pending.len() < indices.len() {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let left = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left) {
             Ok((index, true)) => report.drained.push(index),
             Ok((index, false)) => report.pending.push(index),
@@ -647,7 +645,7 @@ mod tests {
             record,
             only,
             same_rule(rule),
-            T,
+            Instant::now() + T,
             busy,
         )
     }
@@ -714,6 +712,76 @@ mod tests {
 
     #[test]
     #[serial]
+    fn prune_only_delivery_commits_the_trim_that_removed_a_superseded_alert() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut cfg = config(root, &dead_endpoint(), &dead_endpoint());
+        cfg.queue_capacity = Some(2);
+        let path = queue_path(root, TAG, 0);
+        let queue = DurableQueue::open(path.clone(), 8);
+        for rule in ["resolved-rule", "other-a", "other-b"] {
+            queue
+                .push_durable(TelemetryEnvelope::new("h", record(rule, "open")))
+                .unwrap();
+        }
+        let resolve = || {
+            deliver(
+                &cfg,
+                root,
+                TAG,
+                &record("resolved-rule", "resolved"),
+                Some(&[]),
+                same_rule("resolved-rule"),
+                T,
+            )
+        };
+        let temporary = path.with_extension(format!("jsonl.tmp-{}", std::process::id()));
+        std::fs::create_dir(&temporary).unwrap();
+        assert!(resolve().is_err(), "a failed trim must leave the watchdog's delivery retryable");
+        assert_eq!(queue.peek_batch(8).len(), 3);
+        std::fs::remove_dir(temporary).unwrap();
+        assert_eq!(resolve().unwrap().delivery(), Delivery::Exported);
+        assert_eq!(queued(root, 0), ["other-a:open", "other-b:open"]);
+        assert_eq!(DurableQueue::open(path, 8).dropped_by_reason()["capacity_shrink"], 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn deliver_returns_a_retryable_error_while_a_peer_holds_the_queue_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let path = queue_path(d.path(), TAG, 0);
+        let lock =
+            crate::fs_util::FileLock::lock_exclusive(&path.with_extension("jsonl.lock")).unwrap();
+        let cfg = config(d.path(), &live_endpoint(), &dead_endpoint());
+        let alert = record("r", "open");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let result = deliver(
+                    &cfg,
+                    d.path(),
+                    TAG,
+                    &alert,
+                    None,
+                    same_rule("r"),
+                    Duration::from_millis(60),
+                );
+                tx.send(result).unwrap();
+            });
+            let result = rx.recv_timeout(Duration::from_secs(1));
+            drop(lock);
+            result
+        });
+        let error = result.expect("delivery waited for the peer").unwrap_err();
+        assert!(error.contains("queue delivery deadline expired"), "{error}");
+        assert!(!path.exists(), "the timed-out offer never reached the journal");
+        let retry = deliver(&cfg, d.path(), TAG, &alert, None, same_rule("r"), T).unwrap();
+        assert_eq!(retry.delivery(), Delivery::Exported);
+    }
+
+    #[test]
+    #[serial]
     fn a_flush_that_outlives_its_timeout_keeps_the_queue_files_to_itself() {
         let d = tempfile::tempdir().unwrap();
         // Accepts and never answers: the flush thread outlives a short timeout.
@@ -741,6 +809,38 @@ mod tests {
         assert!(second.is_err());
         assert_eq!(queued(d.path(), 0), vec!["r:open"], "no record dropped or added");
         held.join().unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn session_job_exports_preserve_queue_overflow_across_flushes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut config = config(root, &live_endpoint(), &dead_endpoint());
+        config.queue_capacity = Some(1);
+        let prior = open_queue(root, &format!("export-{TAG}"), 0, 1);
+        prior
+            .push_durable(TelemetryEnvelope::new("host", record("older-job", "open")))
+            .unwrap();
+        for expected_losses in 1..=2 {
+            let queue = open_queue(root, TAG, 0, 1);
+            for rule in ["evicted", "survivor"] {
+                queue
+                    .push_durable(TelemetryEnvelope::new("host", record(rule, "open")))
+                    .unwrap();
+            }
+            let job = JobExport {
+                config: config.clone(),
+                planned: plan(&config, TAG),
+                root: root.to_owned(),
+                tag: TAG.to_owned(),
+            };
+            job.flush(T).unwrap();
+            assert!(prior.peek_batch(1).is_empty());
+            let queue = open_queue(root, TAG, 0, 1);
+            assert!(queue.is_empty());
+            assert_eq!(queue.dropped_by_reason().get("queue_overflow"), Some(&expected_losses));
+        }
     }
 
     /// #14129: the one-shot counterpart of `start` registers the global sink

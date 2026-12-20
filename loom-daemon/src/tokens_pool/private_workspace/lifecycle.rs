@@ -1790,6 +1790,7 @@ fn run_leased_job(
         env,
         child_env: auth.child_env(),
         stderr_file: None,
+        codex_stdout_id: None,
         command: args.command,
     })?;
     let after =

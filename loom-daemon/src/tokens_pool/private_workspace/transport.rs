@@ -705,6 +705,7 @@ mod tests {
             env: vec!["LOOM_WORKSPACE=/workspace/repo".into()],
             child_env: vec![],
             stderr_file: None,
+            codex_stdout_id: None,
             command: vec!["codex".into(), "exec".into()],
         }
     }
