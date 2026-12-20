@@ -316,8 +316,16 @@ fi
 set +e
 echo "# LOOM_CLI_START runtime=$RUNTIME_NAME" >&2
 ${LOOM_AGENT_SCOPE_WRAP[@]+"${LOOM_AGENT_SCOPE_WRAP[@]}"} "$CLI_BIN" ${CLI_ARGS[@]+"${CLI_ARGS[@]}"} </dev/null 2>&1 | cat
-_exit_code=${PIPESTATUS[0]}
+_pipe_status=("${PIPESTATUS[@]}")
+_exit_code=${_pipe_status[0]}
 set -e
+# A CLI that succeeded but whose output could not be delivered (cat failed,
+# e.g. ENOSPC or a closed pipe) must not report success: the caller would
+# accept an empty or truncated result. The CLI's own non-zero status wins.
+if [[ "$_exit_code" -eq 0 && "${_pipe_status[1]:-0}" -ne 0 ]]; then
+    log_warn "spawn-generic($RUNTIME_NAME): CLI exited 0 but its output could not be delivered (relay exit ${_pipe_status[1]})"
+    _exit_code=1
+fi
 
 # Tier-3 runtimes have no provider pattern table. Their SUCCESS, TIMEOUT and
 # RECOVERABLE categories depend only on exit status (contract point 3).

@@ -326,6 +326,13 @@ fi
 assert_contains "# LOOM_TERMINAL_RESULT v=1 provider=aider account=unknown category=RECOVERABLE exit_code=23" \
     "$(cat "$TMPROOT/launcher.err")" "the verbose CLI keeps its terminal classification"
 
+# A successful CLI whose output cannot be delivered must not report success.
+undeliverable_rc=0
+run_mock MOCK_RC=0 MOCK_MESSAGE="reply" -- -p hi > /dev/full 2> "$TMPROOT/undeliverable.err" || undeliverable_rc=$?
+assert_eq "1" "$undeliverable_rc" "an exit-0 CLI whose output cannot be delivered fails the launch"
+assert_contains "category=RECOVERABLE exit_code=1" "$(cat "$TMPROOT/undeliverable.err")" \
+    "the delivery failure is not classified SUCCESS"
+
 # ============================================================
 # Section 6: LOOM_RUNTIME=aider resolves through spawn-worker.sh with NO
 # changes to the dispatcher itself (issue #4780's central claim)
