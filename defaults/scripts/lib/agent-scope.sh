@@ -161,7 +161,9 @@ loom_agent_scope_wrap() {
     # shellcheck source=./locate-daemon-bin.sh
     source "$_loom_agent_scope_lib_dir/locate-daemon-bin.sh"
     local _mem_bin _mem_rc=0 _mem_max_mb
-    _mem_bin="$(loom_locate_daemon_bin "$workspace" 2>/dev/null || true)"
+    # The self pin first, as the launcher that called us resolves it: the memory
+    # policy must come from the executable that launched the worker.
+    _mem_bin="$(loom_daemon_self_bin_override 2>/dev/null || loom_locate_daemon_bin "$workspace" 2>/dev/null || true)"
     _mem_max_mb="$([[ -n "$_mem_bin" ]] && "$_mem_bin" ram-scope-limit --workspace "$workspace" --probe)" || _mem_rc=$?
     local _oom_policy=continue
     if [[ "$claude_limits" == 1 && "$_mem_rc:$_mem_max_mb" == 0:[0-9]* ]]; then

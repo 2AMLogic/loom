@@ -127,7 +127,7 @@ generic_headless() (
     reset_logs
     cd "$WS/src" || exit 1
     env -u WORKSPACE -u LOOM_WORKSPACE -u LOOM_DAEMON_WORKSPACE "${SCRUB[@]}" \
-        LOOM_DAEMON_BIN="$T/bin/loom-daemon" "$@" LOOM_GENERIC_RUNTIME_NAME=aider \
+        LOOM_DAEMON_SELF_BIN="$T/bin/loom-daemon" LOOM_DAEMON_BIN="$T/bin/loom-daemon" "$@" LOOM_GENERIC_RUNTIME_NAME=aider \
         LOOM_GENERIC_CLI_BIN="${GENERIC_CLI_BIN:-fake-cli}" LOOM_GENERIC_PROMPT_FLAG=--message LOOM_SWEEP_NICE=0 \
         PATH="$T/bin:$PATH" \
         "$SCRIPTS_DIR/spawn-generic.sh" -p "${GENERIC_PROMPT:-hi}" 2>&1
@@ -136,7 +136,7 @@ generic_interactive() {
     reset_logs
     env "${SCRUB[@]}" "$@" WORKSPACE="$WS" LOOM_GENERIC_RUNTIME_NAME=aider \
         LOOM_GENERIC_CLI_BIN="${GENERIC_CLI_BIN:-fake-cli}" LOOM_SWEEP_NICE=0 \
-        LOOM_DAEMON_BIN="$T/bin/loom-daemon" PATH="$T/bin:$PATH" \
+        LOOM_DAEMON_SELF_BIN="$T/bin/loom-daemon" LOOM_DAEMON_BIN="$T/bin/loom-daemon" PATH="$T/bin:$PATH" \
         "$SCRIPTS_DIR/spawn-generic.sh" --version 2>&1
 }
 
@@ -160,8 +160,20 @@ if grep -q -- "ram-scope-limit --workspace $WS --probe" "$DAEMON_LOG"; then
     ok "MemoryMax comes from loom-daemon ram-scope-limit, asked for this workspace"
 else bad "ram-scope-limit call: $(cat "$DAEMON_LOG")"; fi
 
+# Only the self pin names the launching daemon; LOOM_DAEMON_BIN is a decoy that
+# answers ram-scope-limit with nothing (a project fixture CLI). The memory
+# policy must come from the pinned executable (#16311).
+mkdir -p "$T/decoy"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$T/decoy/loom-daemon"
+chmod +x "$T/decoy/loom-daemon"
+OUT="$(generic_headless WORKSPACE="$WS" STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_SYSTEMD_FORCE=1 \
+    LOOM_DAEMON_SELF_BIN="$T/bin/loom-daemon" LOOM_DAEMON_BIN="$T/decoy/loom-daemon")"
+if [[ "$(last_call)" == *"-p MemoryMax=4096M"* ]]; then
+    ok "MemoryMax is resolved by the self-pinned daemon, not a different LOOM_DAEMON_BIN"
+else bad "self pin ignored: $(last_call)"; fi
+
 # The caller's cwd may be below the directory containing .loom/config.json.
-OUT="$(generic_headless LOOM_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" LOOM_SYSTEMD_FORCE=1)"
+OUT="$(generic_headless LOOM_DAEMON_SELF_BIN="$LOOM_DAEMON_SELF_BIN" LOOM_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" LOOM_SYSTEMD_FORCE=1)"
 if [[ "$(last_call)" == *"-p MemoryMax=192M "* && "$OUT" == *"fake-cli ran"* ]]; then
     ok "a launch from src/ without a workspace override uses the repository's 192 MiB ceiling"
 else bad "subdirectory launch: $(last_call) / $OUT"; fi
@@ -174,7 +186,7 @@ cat >"$WS/.loom/runtimes/aider.json" <<'JSON'
 JSON
 reset_logs
 if OUT="$(cd "$T/outside" && env -i HOME="$T/caller-home" PATH="$T/bin:$PATH" \
-    LOOM_PROJECT_ROOT="$WS" LOOM_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" \
+    LOOM_PROJECT_ROOT="$WS" LOOM_DAEMON_SELF_BIN="$LOOM_DAEMON_SELF_BIN" LOOM_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" \
     SYSTEMD_RUN_LOG="$SYSTEMD_RUN_LOG" LOOM_SYSTEMD_FORCE=1 LOOM_SWEEP_NICE=0 \
     "$SCRIPTS_DIR/spawn-aider.sh" -p hi 2>&1)" \
         && [[ "$(last_call)" == *"-p MemoryMax=192M "*"-- fake-cli --message hi" \
@@ -207,7 +219,7 @@ for memory_max in 192 auto; do
     if [[ "$memory_max" == auto ]]; then expected_mb=256; fi
     reset_logs
     if OUT="$(cd "$AGY_WS" && env -i HOME="$CALLER_HOME" TMPDIR="$T/agy-homes" PATH="$T/bin:$PATH" \
-        LOOM_WORKSPACE="$AGY_WS" LOOM_RUNTIME=agy LOOM_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" \
+        LOOM_WORKSPACE="$AGY_WS" LOOM_RUNTIME=agy LOOM_DAEMON_SELF_BIN="$LOOM_DAEMON_SELF_BIN" LOOM_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" \
         SYSTEMD_RUN_LOG="$SYSTEMD_RUN_LOG" LOOM_SYSTEMD_FORCE=1 LOOM_SWEEP_NICE=0 \
         "$LOOM_DAEMON_SELF_BIN" spawn-worker -- -p hi 2>&1)" \
             && [[ "$(last_call)" == *"-p MemoryMax=${expected_mb}M "*"-- agy "* \
@@ -281,7 +293,7 @@ if [[ "$(last_call)" != *MemoryMax* && "$OUT" == *"fake-cli ran"* ]]; then
 else bad "unknown exit: $(last_call)"; fi
 
 # Reject only explicit unit names, including the daemon's own property probe.
-OUT="$(generic_headless LOOM_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" LOOM_SWEEP_MEMORY_MAX=128 LOOM_SYSTEMD_FORCE=1 STUB_REJECT_UNIT=1)"
+OUT="$(generic_headless LOOM_DAEMON_SELF_BIN="$LOOM_DAEMON_SELF_BIN" LOOM_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" LOOM_SWEEP_MEMORY_MAX=128 LOOM_SYSTEMD_FORCE=1 STUB_REJECT_UNIT=1)"
 FINAL="$(last_call)"
 if [[ "$FINAL" != *"--unit="* && "$FINAL" != *"--slice="* && "$FINAL" == *"OOMPolicy=continue"* \
         && "$FINAL" == *"-p MemoryMax=128M"* && "$FINAL" == *"-- fake-cli --message hi" \

@@ -137,41 +137,125 @@ pub fn ran_a_command(text: &str) -> bool {
 /// Scan a Codex session's captured output. `Some` only for a no-op.
 #[must_use]
 pub fn scan(text: &str) -> Option<NoOp> {
-    let (mut ok, mut failed, mut denied) = (0usize, 0usize, 0usize);
-    let (mut userns_warning, mut full_access) = (false, false);
-    let mut awaiting_first_output = false;
+    let mut scanner = Scanner::default();
     for line in text.lines() {
-        if awaiting_first_output {
-            awaiting_first_output = false;
+        scanner.feed(line);
+    }
+    scanner.finish()
+}
+
+/// Longest line a streaming reader keeps; the rest of an over-long line is
+/// dropped (every classified line is a short prefix match).
+pub const MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// Call `f` on each line of `reader` with memory bounded by [`MAX_LINE_BYTES`]
+/// regardless of input size. Stops early when `f` returns `false`.
+///
+/// # Errors
+/// Read errors from `reader`.
+pub fn for_each_line_bounded<R: std::io::BufRead>(
+    mut reader: R,
+    mut f: impl FnMut(&str) -> bool,
+) -> std::io::Result<()> {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let mut total = 0usize;
+        loop {
+            let chunk = reader.fill_buf()?;
+            if chunk.is_empty() {
+                break;
+            }
+            let (used, done) = match chunk.iter().position(|&b| b == b'\n') {
+                Some(i) => (i + 1, true),
+                None => (chunk.len(), false),
+            };
+            let keep = MAX_LINE_BYTES.saturating_sub(buf.len()).min(used);
+            buf.extend_from_slice(&chunk[..keep]);
+            total += used;
+            reader.consume(used);
+            if done {
+                break;
+            }
+        }
+        if total == 0 {
+            return Ok(());
+        }
+        let line = String::from_utf8_lossy(&buf);
+        if !f(line.trim_end_matches(['\n', '\r'])) {
+            return Ok(());
+        }
+    }
+}
+
+/// [`scan`] over a file, streamed with bounded memory.
+///
+/// # Errors
+/// If the file cannot be opened or read.
+pub fn scan_file(path: &std::path::Path) -> std::io::Result<Option<NoOp>> {
+    let file = std::fs::File::open(path)?;
+    let mut scanner = Scanner::default();
+    for_each_line_bounded(std::io::BufReader::new(file), |l| {
+        scanner.feed(l);
+        true
+    })?;
+    Ok(scanner.finish())
+}
+
+#[derive(Default)]
+struct Scanner {
+    ok: usize,
+    failed: usize,
+    denied: usize,
+    userns_warning: bool,
+    full_access: bool,
+    awaiting_first_output: bool,
+}
+
+impl Scanner {
+    fn feed(&mut self, line: &str) {
+        if self.awaiting_first_output {
+            self.awaiting_first_output = false;
             if line.starts_with("bwrap:") {
-                denied += 1;
+                self.denied += 1;
             }
         }
         if is_exec_result(line, "succeeded") {
-            ok += 1;
+            self.ok += 1;
         } else if is_exec_result(line, "exited") {
-            failed += 1;
-            awaiting_first_output = true;
+            self.failed += 1;
+            self.awaiting_first_output = true;
         } else if line.starts_with("sandbox:") && line.contains("danger-full-access") {
-            full_access = true;
+            self.full_access = true;
         } else if line.starts_with("warning:") && line.contains(USERNS_WARNING) {
-            userns_warning = true;
+            self.userns_warning = true;
         }
     }
-    let execs = ok + failed;
-    let shape = if execs > 0 && ok == 0 && denied == failed {
-        Shape::ExecDenied
-    } else if execs == 0 && userns_warning && !full_access {
-        Shape::StartupWarning
-    } else {
-        return None;
-    };
-    Some(NoOp {
-        shape,
-        execs,
-        denied,
-        succeeded: ok,
-    })
+
+    fn finish(self) -> Option<NoOp> {
+        let Self {
+            ok,
+            failed,
+            denied,
+            userns_warning,
+            full_access,
+            ..
+        } = self;
+        let execs = ok + failed;
+        let shape = if execs > 0 && ok == 0 && denied == failed {
+            Shape::ExecDenied
+        } else if execs == 0 && userns_warning && !full_access {
+            Shape::StartupWarning
+        } else {
+            return None;
+        };
+        Some(NoOp {
+            shape,
+            execs,
+            denied,
+            succeeded: ok,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -331,5 +415,30 @@ mod tests {
         }
         assert!(is_exec_result(" exited -1 in 10ms:", "exited"));
         assert!(is_exec_result(" succeeded in 2m 3s:", "succeeded"));
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    #[test]
+    fn streamed_scan_matches_the_in_memory_scan_and_bounds_long_lines() {
+        let dir = std::env::temp_dir().join(format!("noop-stream-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cap");
+        let mut text = String::from("warning: x\n");
+        text.push_str(&"y".repeat(MAX_LINE_BYTES * 3));
+        text.push_str("\nlast line without newline");
+        std::fs::write(&path, &text).unwrap();
+        assert_eq!(scan_file(&path).unwrap(), scan(&text));
+        let mut seen = Vec::new();
+        for_each_line_bounded(std::io::Cursor::new(text.as_bytes()), |l| {
+            seen.push(l.len());
+            true
+        })
+        .unwrap();
+        assert_eq!(seen, vec![10, MAX_LINE_BYTES, 25]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

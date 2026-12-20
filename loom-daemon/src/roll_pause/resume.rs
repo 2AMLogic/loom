@@ -200,6 +200,19 @@ pub fn parse_codex_session_id(text: &str) -> Option<String> {
     })
 }
 
+/// [`parse_codex_session_id`] over a file, streamed with bounded memory: the
+/// capture grows with the transcript and is re-read every poll, outside the
+/// agent scope (#16272).
+fn scan_codex_session_id(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut found = None;
+    let _ = crate::codex_sandbox_noop::for_each_line_bounded(std::io::BufReader::new(file), |l| {
+        found = parse_codex_session_id(l);
+        found.is_none()
+    });
+    found
+}
+
 /// Inputs to [`capture_codex`].
 #[derive(Debug, Clone)]
 pub struct CaptureSpec {
@@ -263,10 +276,7 @@ pub(crate) fn release_lease_descriptor(value: Option<&str>, accepted: i32) -> bo
 pub fn capture_codex(spec: &CaptureSpec) -> CaptureOutcome {
     let deadline = Instant::now() + spec.timeout;
     loop {
-        let text = std::fs::read(&spec.stderr_file)
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default();
-        if let Some(id) = parse_codex_session_id(&text) {
+        if let Some(id) = scan_codex_session_id(&spec.stderr_file) {
             let handle = CapturedHandle {
                 runtime: "codex".to_string(),
                 session_id: id.clone(),
