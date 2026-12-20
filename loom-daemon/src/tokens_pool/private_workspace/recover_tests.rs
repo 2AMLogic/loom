@@ -5236,6 +5236,7 @@ fn a_named_manual_exec_refuses_on_its_own_busy_seat_never_another() {
             env: vec![format!("LOOM_WORKSPACE={}", root.display())],
             child_env: vec![],
             stderr_file: None,
+            codex_stdout_id: None,
             command: vec!["true".into()],
         })
         .expect_err("the manual launch must be refused")
