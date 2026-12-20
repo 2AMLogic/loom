@@ -280,7 +280,7 @@ impl LossLedger {
             return Ok(());
         }
         match self.spill(losses) {
-            Ok(receipt) => sync_parent(&receipt)?,
+            Ok(receipt) => return sync_parent(&receipt),
             Err(error) => {
                 self.warn_write(error);
                 add_counts(&mut self.lock().pending, losses);
@@ -357,8 +357,7 @@ impl LossLedger {
         Ok(())
     }
 
-    /// No durable occurrence is being removed. Save privately buffered losses
-    /// before allowing the in-memory acknowledgement to succeed.
+    /// Commit irreversible losses of entries which never reached the journal.
     pub(super) fn record_private(&self, overflow: u64, losses: &Counts) -> io::Result<()> {
         let _lock = self.try_write_lock()?;
         let mut disk = DiskLedger::read(&self.path)?;
@@ -628,14 +627,23 @@ mod tests {
     /// receiver's count was spilled first, so the next ledger folds it once.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_count_spilled_before_a_lock_wait_survives_the_process_exit() {
+    async fn a_sender_can_exit_after_publishing_its_receipt_while_the_ledger_is_busy() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("q.loss.json");
-        let losses = BTreeMap::from([("status_400".to_string(), 1)]);
-        // What an exporter leaves when it exits while a peer holds the lock.
-        let exited = LossLedger::open(path.clone());
-        exited.spill(&losses).unwrap();
-        drop(exited);
+        let losses = BTreeMap::from([(REASON_RECEIVER_REJECTED.to_string(), 1)]);
+        let held = FileLock::lock_exclusive(&path.with_added_extension("lock")).unwrap();
+        let sender = Arc::new(LossLedger::open(path.clone()));
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            sender.record_for_sender(&losses),
+        )
+        .await;
+        // Release even on failure so a blocked fallback task can finish.
+        drop(held);
+        result
+            .expect("a durable receipt releases the sender")
+            .unwrap();
+        drop(sender);
         let fresh = LossLedger::open(path.clone());
         assert_eq!(fresh.by_reason(), losses);
         assert_eq!(read_counts(&path).unwrap(), losses);
@@ -661,11 +669,13 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_cancelled_sender_leaves_its_contended_ledger_write_running() {
+    async fn a_cancelled_sender_without_a_receipt_keeps_its_ledger_write_running() {
         use std::time::Duration;
         let dir = tempdir().unwrap();
         let path = dir.path().join("q.loss.json");
         let ledger = Arc::new(LossLedger::open(path.clone()));
+        let receipts = ledger.spill_dir();
+        std::fs::write(&receipts, b"blocked").unwrap();
         let lock = FileLock::lock_exclusive(&path.with_added_extension("lock")).unwrap();
         let (release, held) = std::sync::mpsc::channel();
         let peer = std::thread::spawn(move || {
@@ -678,6 +688,7 @@ mod tests {
                 .await;
         assert!(result.is_err(), "the sender must yield while the ledger is locked");
         drop(ledger);
+        std::fs::remove_file(receipts).unwrap();
         release.send(()).unwrap();
         peer.join().unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {

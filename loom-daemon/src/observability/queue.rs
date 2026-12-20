@@ -246,6 +246,8 @@ struct QueueState {
     ack_lines: usize,
     /// Live offers at the last disk checkpoint, before any local, buffered changes.
     disk_live: usize,
+    /// Limit used by legacy replay. Grow the header before the FIFO outgrows it.
+    header_capacity: usize,
     /// The journal can accept a checkpoint. Buffered offers form a private suffix.
     file_ready: bool,
     /// The version we last read or wrote under the sibling lock.
@@ -324,7 +326,13 @@ impl QueueState {
                 if loom_queue_id.is_nil() {
                     return false;
                 }
-                if let Some(victim) = evict_oldest_bulk(&mut self.items, capacity) {
+                // The peer's checkpoint tells us whether it evicted a record.
+                // Its configured capacity can differ from ours.
+                let live = checkpoint.bulk.saturating_add(checkpoint.protected);
+                if live > capacity {
+                    return false; // full replay stages the local capacity trim
+                }
+                if let Some(victim) = evict_oldest_bulk(&mut self.items, live) {
                     self.protected -= usize::from(evicted_last(&victim.envelope));
                     self.overflow = self.overflow.saturating_add(1);
                 }
@@ -375,6 +383,11 @@ impl QueueState {
 
     fn journal_lines(&self) -> usize {
         self.offer_lines.saturating_add(self.ack_lines)
+    }
+
+    /// Space used, including the acknowledgement reserved for each survivor.
+    fn reserved_lines(&self) -> usize {
+        self.journal_lines().saturating_add(self.items.len())
     }
 
     fn has_sparse_history(&self) -> bool {
@@ -752,8 +765,18 @@ impl DurableQueue {
         let (mut state, journal) = self.lock_for_update();
         self.evict_if_full(&mut state);
         state.push_back(QueueEntry::new(envelope));
-        let _journal = journal?;
-        self.persist_offer(&mut state, durable)
+        let result = journal.and_then(|_lock| self.persist_offer(&mut state, durable));
+        if result.is_err() && state.buffered_evictions > 0 {
+            // Victims which never reached the journal are already lost, even
+            // if this exporter exits before it can acknowledge a single record.
+            let saved = self
+                .commit_private_losses(&mut state, &Counts::new())
+                .and_then(|_| self.ledger.sync_parent());
+            if let Err(error) = saved {
+                self.warn_io("save buffered evictions", &error);
+            }
+        }
+        result
     }
 
     /// Priority-aware drop-oldest for ordinary producers. Never reached by
@@ -806,6 +829,7 @@ impl DurableQueue {
         // An append can commit only its own offer. Earlier buffered entries
         // must reach disk in the same replacement before reporting success.
         if !state.file_ready
+            || state.items.len() > state.header_capacity
             || state
                 .items
                 .iter()
@@ -817,8 +841,7 @@ impl DurableQueue {
         }
         // Reserve one ack per survivor so the committed backlog can drain
         // one record at a time even if every subsequent compaction fails.
-        let room_to_append = state.journal_lines().saturating_add(state.items.len())
-            < self.capacity.saturating_mul(HARD_JOURNAL_LINES_FACTOR);
+        let room_to_append = state.reserved_lines() < self.journal_line_limit();
         if state.offer_lines >= self.capacity.saturating_mul(2) || !room_to_append {
             match self.rewrite(state, durable) {
                 Err(error) if room_to_append && state.has_buffered_offers() => {
@@ -1127,15 +1150,19 @@ impl DurableQueue {
         // occurrences we can subsequently remove from the queue.
         let receiver_losses = outcome.receiver_losses();
         self.ledger.record_for_sender(&receiver_losses).await?;
-        if outcome.acknowledged == 0 {
-            return Ok(receiver_losses);
+        let mut losses = Counts::new();
+        if outcome.acknowledged > 0 {
+            let (mut state, _journal) = self.sender_state(self.sender_lock().await)?;
+            let (start, removed) = Self::snapshot_offsets(&state, snapshot, outcome.acknowledged);
+            losses = outcome.envelope_loss_counts(|index| removed.binary_search(&index).is_ok());
+            self.ack_range(&mut state, start..start + removed.len(), &losses)?;
         }
-        let (mut state, _journal) = self.sender_state(self.sender_lock().await)?;
-        let (start, removed) = Self::snapshot_offsets(&state, snapshot, outcome.acknowledged);
-        let mut losses =
-            outcome.envelope_loss_counts(|index| removed.binary_search(&index).is_ok());
-        self.ack_range(&mut state, start..start + removed.len(), &losses)?;
-        losses.extend(receiver_losses);
+        if !receiver_losses.is_empty() {
+            // Settlement is complete. A busy or unreadable ledger can fold the
+            // durable receipt on a later flush or open.
+            self.ledger.retry_pending();
+            losses.extend(receiver_losses);
+        }
         Ok(losses)
     }
 
@@ -1188,6 +1215,10 @@ impl DurableQueue {
         (state, journal)
     }
 
+    fn journal_line_limit(&self) -> usize {
+        self.capacity.saturating_mul(HARD_JOURNAL_LINES_FACTOR)
+    }
+
     fn refresh(&self, state: &mut QueueState) -> io::Result<()> {
         let stamp = journal_stamp(&self.path)?;
         if stamp.as_ref() == state.observed.as_ref().map(|journal| &journal.stamp) {
@@ -1202,6 +1233,7 @@ impl DurableQueue {
                 file.seek(io::SeekFrom::Start(previous.stamp.len))?;
                 let tail = read_journal(&mut file)?;
                 if state.apply_tail(&tail, self.capacity) {
+                    state.file_ready = state.reserved_lines() <= self.journal_line_limit();
                     state.observed = Some(ObservedJournal { file, stamp });
                     return Ok(());
                 }
@@ -1228,10 +1260,12 @@ impl DurableQueue {
             let previous = std::mem::replace(&mut state.items, loaded.items);
             state.offer_lines = loaded.offer_lines;
             state.ack_lines = loaded.ack_lines;
+            state.header_capacity = loaded.header_capacity.unwrap_or(0);
             state.file_ready = !loaded.corrupt
                 && state.pending_trim == 0
                 && !state.needs_ids
-                && loaded.header_capacity == Some(self.capacity)
+                && state.header_capacity >= state.disk_live.max(1)
+                && state.reserved_lines() <= self.journal_line_limit()
                 && loaded.overflow.is_some();
             state.overflow = loaded
                 .overflow
@@ -1395,18 +1429,26 @@ impl DurableQueue {
         protected: usize,
         losses: &Counts,
     ) -> io::Result<()> {
-        let evictions = state.buffered_evictions;
-        if evictions != 0 || !losses.is_empty() {
-            self.ledger.record_private(evictions, losses)?;
-        }
-        state.overflow = state.overflow.saturating_sub(evictions);
-        state.buffered_evictions = 0;
+        let committed = self.commit_private_losses(state, losses)?;
         state.items.drain(range);
         state.protected -= protected;
-        if evictions != 0 || !losses.is_empty() {
+        if committed {
             self.ledger.sync_parent()?;
         }
         Ok(())
+    }
+
+    /// Transfer losses to the ledger only after its rename succeeds. A later
+    /// journal checkpoint then excludes the delta the ledger already owns.
+    fn commit_private_losses(&self, state: &mut QueueState, losses: &Counts) -> io::Result<bool> {
+        let evictions = state.buffered_evictions;
+        if evictions == 0 && losses.is_empty() {
+            return Ok(false);
+        }
+        self.ledger.record_private(evictions, losses)?;
+        state.overflow = state.overflow.saturating_sub(evictions);
+        state.buffered_evictions = 0;
+        Ok(true)
     }
 
     fn append(&self, state: &mut QueueState, line: &[u8]) -> io::Result<std::fs::File> {
@@ -1482,6 +1524,7 @@ impl DurableQueue {
             entry.buffered = false;
         }
         state.offer_lines = state.items.len();
+        state.header_capacity = self.capacity;
         state.ack_lines = 0;
         state.disk_live = state.items.len();
         state.file_ready = true;
@@ -2339,13 +2382,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn receiver_ledger_failure_leaves_the_prefix_retryable() {
+    async fn an_unrecorded_receiver_loss_leaves_the_prefix_retryable() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("q.jsonl");
         let queue = DurableQueue::open(path.clone(), 8);
         queue.push_durable(envelope(1)).unwrap();
         let batch = queue.sender_snapshot(1).await.unwrap();
         let ledger = loss_ledger_path(&path);
+        let receipts = ledger.with_added_extension("pending");
+        std::fs::write(&receipts, b"blocked").unwrap();
         std::fs::create_dir(&ledger).unwrap();
         assert!(queue
             .finish_export(&batch, &rejected_log_record())
@@ -2353,6 +2398,7 @@ mod tests {
             .is_err());
         assert_eq!(issues(&DurableQueue::open(path.clone(), 8)), [1]);
         std::fs::remove_dir(&ledger).unwrap();
+        std::fs::remove_file(receipts).unwrap();
         assert_eq!(queue.sender_snapshot(1).await.unwrap().ids, batch.ids);
         assert_eq!(DurableQueue::open(path, 8).dropped_by_reason()["receiver_rejected"], 1);
     }
@@ -2678,18 +2724,45 @@ mod tests {
     }
 
     #[test]
+    fn buffered_evictions_survive_restart_before_any_acknowledgement() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        let ledger = loss_ledger_path(&path);
+        std::fs::write(&ledger, r#"{"queue_overflow":7}"#).unwrap();
+        let queue = DurableQueue::open(path.clone(), 2);
+        let temporary = path.with_extension(format!("jsonl.tmp-{}", std::process::id()));
+        std::fs::create_dir(&temporary).unwrap();
+        for i in 0..6 {
+            queue.push(envelope(i));
+        }
+        assert_eq!(queue.dropped_total(), 11);
+        drop(queue);
+        std::fs::remove_dir(temporary).unwrap();
+
+        let reopened = DurableQueue::open(path.clone(), 2);
+        assert!(reopened.is_empty());
+        assert_eq!(reopened.dropped_by_reason()[REASON_QUEUE_OVERFLOW], 11);
+        for i in 0..3 {
+            reopened.push_durable(envelope(i)).unwrap();
+        }
+        prepare_rollback(&path).unwrap();
+        assert_eq!(LossLedger::open(ledger).total(), 12);
+        assert_eq!(DurableQueue::open(path, 2).dropped_total(), 12);
+    }
+
+    #[test]
     fn memory_only_ack_recovers_overflow_after_first_write_fails() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("q.jsonl");
         let temporary = path.with_extension(format!("jsonl.tmp-{}", std::process::id()));
         std::fs::create_dir(&temporary).unwrap();
         let queue = DurableQueue::open(path.clone(), 2);
+        let ledger = loss_ledger_path(&path);
+        std::fs::create_dir(&ledger).unwrap();
         for i in 0..6 {
             queue.push(envelope(i));
         }
         let snapshot = queue.peek_snapshot(2);
-        let ledger = loss_ledger_path(&path);
-        std::fs::create_dir(&ledger).unwrap();
         assert!(queue.try_ack_snapshot(&snapshot, 2).is_err());
         assert_eq!(issues(&queue), [4, 5]);
         std::fs::remove_dir(&ledger).unwrap();
@@ -3132,6 +3205,44 @@ mod tests {
         let reopened = DurableQueue::open(path, 2000);
         assert_eq!(issues(&first), issues(&reopened));
         assert_eq!(reopened.dropped_total(), 100);
+    }
+
+    #[test]
+    fn mixed_capacities_append_acknowledgements_and_refills() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        let sender = DurableQueue::open(path.clone(), 200);
+        for i in 0..200 {
+            sender.push(envelope(i));
+        }
+        let before = sender.journal_rewrite_stats();
+        let producer = DurableQueue::open(path.clone(), 201);
+        BYTES_WRITTEN.with(|n| n.set(0));
+        for i in 200..300 {
+            let batch = sender.peek_snapshot(1);
+            assert_eq!(sender.try_ack_snapshot(&batch, 1).unwrap(), 1);
+            producer.push_durable(envelope(i)).unwrap();
+        }
+        assert_eq!(sender.journal_rewrite_stats(), before);
+        assert_eq!(producer.journal_rewrite_stats().rewrites, 0);
+        let written = BYTES_WRITTEN.with(Cell::get);
+        assert!(written < 300 * line_of(1).len(), "{written} bytes for 100 ack/refill cycles");
+        assert_eq!(issues(&DurableQueue::open(path.clone(), 200)), (100..300).collect::<Vec<_>>());
+
+        // The larger reader can replay an eviction at the smaller writer's limit.
+        BYTES_WRITTEN.with(|n| n.set(0));
+        sender.push_durable(envelope(300)).unwrap();
+        BYTES_READ.with(|n| n.set(0));
+        assert_eq!(issues(&producer), (101..=300).collect::<Vec<_>>());
+        #[cfg(unix)]
+        assert_eq!(BYTES_READ.with(Cell::get), BYTES_WRITTEN.with(Cell::get));
+
+        // Growing past the old header must also preserve the FIFO for rollback.
+        producer.push_durable(envelope(301)).unwrap();
+        prepare_rollback(&path).unwrap();
+        let restored = DurableQueue::open(path, 201);
+        assert_eq!(issues(&restored), (101..=301).collect::<Vec<_>>());
+        assert_eq!(restored.dropped_total(), 1);
     }
 
     #[test]

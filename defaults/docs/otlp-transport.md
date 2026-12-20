@@ -63,7 +63,11 @@ routing, not loss.
 
 Writers sharing a journal serialize updates through its sibling `.lock`
 file. On Unix a handle reads only the appended bytes when a peer extends the
-same journal. Replacement or damage triggers full replay. Compaction also
+same journal. Writers with different capacities can append to the same
+journal while the surviving FIFO fits its header and the local line budget.
+A writer that must trim the FIFO or grow it beyond the header capacity
+writes a new snapshot.
+Replacement or damage triggers full replay. Compaction also
 prunes acknowledged history from sparse journals so short-lived processes
 can reopen them without reading a large backlog of already-sent records.
 A failed compaction can fall back to appending when the journal is intact.
@@ -71,7 +75,9 @@ Before appending an offer, the writer reserves one acknowledgement per
 surviving offer. The offer lines, acknowledgement lines and reservation must
 fit within four times the configured capacity, excluding the header.
 If the offer would exceed this budget and compaction fails, an ordinary
-offer stays buffered and a durable offer reports an error.
+offer stays buffered and a durable offer reports an error. If another failed
+offer evicts a buffered entry, a writable sibling loss ledger preserves the
+eviction count across restart, even before the first acknowledgement.
 Acknowledging a buffered offer alone consumes no journal space once the
 committed backlog has drained.
 Senders can drain offers held only in memory after a failed first write.
@@ -81,8 +87,10 @@ configured journal is a file symlink, its loss ledger stays beside the
 configured name. Use that name for migration and rollback.
 
 A sender writes receiver-reported signal rejections to individual receipts in
-`.loss.json.pending/` before waiting for the ledger lock. The aggregate ledger
-records which receipts it has counted, so recovery can retry a failed unlink.
+`.loss.json.pending/`. Once the receipt is durable, the sender can acknowledge
+the batch even if the aggregate ledger is busy or unreadable. A later flush
+or reopen retries the fold. The aggregate ledger records which receipts it
+has counted, so recovery can retry a failed unlink.
 For permanent envelope losses such as HTTP 400, the journal acknowledgement
 commits the reason counts with the removal of the corresponding occurrences.
 If the ledger is busy, a later open or flush copies the outstanding counts
