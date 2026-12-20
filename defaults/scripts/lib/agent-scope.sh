@@ -83,11 +83,9 @@
 # THREE-WAY outcome, not two (issue #6129): naming is an ergonomics layer
 # over the functional containment, so a host that rejects `--unit=` /
 # `--slice=` (an old systemd-run, a policy forbidding named transient units)
-# is re-probed with the pre-#6129 unnamed form before giving up — scope
-# kept, enumeration degraded. Only when that fails too does the launch run
-# unscoped, with a warning. A probe failure never fails the spawn: that is
-# today's behaviour on every host without a user manager (macOS, a bare SSH
-# login), and it stays it.
+# is re-probed with the unnamed form. Quiesce finds that scope by its
+# description. If both probes fail, the worker runs unscoped with a warning,
+# as on hosts without a user manager (macOS, a bare SSH login).
 #
 # Env:
 #   LOOM_AGENT_SCOPE=0      Off switch: no scope, one info line. For a host
@@ -103,7 +101,7 @@ loom_agent_scope_report() {
         enforced)
             log_info "$tag: scope enforced via systemd --user scope unit=$LOOM_AGENT_SCOPE_UNIT_NAME slice=loom-agents.slice (issue #16272)" ;;
         unnamed)
-            log_warn "$tag: scope enforced via an UNNAMED systemd --user scope — this host rejected --unit=/--slice= (issue #16272 scope enumeration unavailable, use loom-daemon-quiesce.sh's process scan to drain)" ;;
+            log_warn "$tag: scope enforced via an UNNAMED systemd --user scope — this host rejected --unit=/--slice= (loom-daemon-quiesce.sh finds this scope by its 'Loom agent' description)" ;;
         probe-failed)
             log_warn "$tag: systemd-run --user --scope probe failed; this launch runs with NO scope, so it is not memory-contained (issue #16272)" ;;
         no-systemd)
@@ -226,7 +224,7 @@ loom_agent_scope_wrap() {
     local _probe_unit="loom-agent-probe-$$-${RANDOM}${RANDOM}.scope"
     local _scope_props=(--slice="$_slice")
 
-    # The default description includes the CLI argv, which may contain the prompt.
+    # Quiesce matches this description exactly. The default can expose the prompt in the CLI argv.
     local _scope_cmd=(systemd-run --user --scope --quiet "--description=Loom agent")
     # systemd 258 expands environment references in scope argv by default.
     # Ask the local runner's option parser so older runners keep their scope.

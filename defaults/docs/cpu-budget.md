@@ -125,14 +125,13 @@ This is a real kernel cgroup quota on the whole scope — every process the
 sweep spawns, however many, collectively cannot exceed the budget. An agent
 that ignores `LOOM_SWEEP_CPU_BUDGET_CORES` and forks 8 CPU-bound children
 anyway is still contained: the cgroup throttles the group, not any one
-process. The scope itself — slice, unit naming, `MemoryMax`, `OOMPolicy`, the
-probe and its fallbacks — is built by `lib/agent-scope.sh`, which since
-#16272 `spawn-codex.sh`, `spawn-generic.sh` and the native-harness dispatcher
-(OpenCode / Pi / Kimi) use as well, so every agent runs in a
-`loom-agents.slice` scope of its own; the `CPUQuota` above stays the Claude
-launcher's, as the only one that computes a budget. Killing the scope (the orphan-reaping fix in sibling issue #5110)
-reaps every process inside it in one shot, since they all live in the same
-cgroup.
+process. The Claude, Codex and tier-3 launchers share the scope setup in
+`lib/agent-scope.sh`. The native dispatcher for OpenCode, Pi and Kimi sets
+the same memory policy and unit description. Each requests a named scope in
+`loom-agents.slice`. If the manager rejects the name or slice, the launcher
+tries an unnamed scope that quiesce can find by its `Loom agent` description.
+Only the Claude launcher computes the `CPUQuota` above. Stopping the scope
+reaps its processes together (#5110).
 
 On a host with no systemd --user manager — every macOS worker in this fleet
 today — there is no cgroup-equivalent primitive available without extra

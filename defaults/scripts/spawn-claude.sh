@@ -489,11 +489,10 @@ if [[ "${LOOM_SWEEP_CPU_QUOTA:-1}" != "0" ]]; then
             log_info "$_cpu_quota_msg" ;;
         # THREE-WAY outcome, not two (issue #6129): the helper re-probes the
         # pre-#6129 unnamed form before giving up, so a host that rejects
-        # --unit=/--slice= keeps its quota and loses only enumeration — it
-        # must not trade a #5111 regression for an ergonomics convenience.
+        # --unit=/--slice= keeps its quota. Quiesce can use the description.
         unnamed)
             CPU_QUOTA_WRAP=("${LOOM_AGENT_SCOPE_WRAP[@]}")
-            _cpu_quota_msg+=" via an UNNAMED systemd --user scope — this host rejected --unit=/--slice= (issue #5111 quota preserved; #6129 scope enumeration unavailable, use loom-daemon-quiesce.sh's process scan to drain)"
+            _cpu_quota_msg+=" via an UNNAMED systemd --user scope — this host rejected --unit=/--slice= (issue #5111 quota preserved). loom-daemon-quiesce.sh finds this scope by its 'Loom agent' description"
             [[ "$_cpu_wallclock" != "0" ]] && _cpu_quota_msg+=", RuntimeMaxSec=${_cpu_wallclock}s"
             log_warn "$_cpu_quota_msg" ;;
         probe-failed)

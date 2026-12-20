@@ -12547,16 +12547,14 @@ It never runs automatically and nothing else in this repo invokes it — a bare
 leave in-flight work running exactly as documented above; this is the
 opt-in "actually drain the host" tool an operator reaches for when the ordinary
 stop is not enough (host maintenance, cost, or — the incident's own trigger —
-stopping a host from continuing to draw on an exhausted token pool). Its two
-enumeration mechanisms:
-- **Linux systemd --user**: every active `loom-agent-*.scope` unit — the
-  predictable per-spawn naming (`loom-agent-<pid>-<rand>.scope`, grouped under
-  `loom-agents.slice`) `spawn-claude.sh`'s CPU-quota wrap assigns as of #6129
-  (and, since #16272, every other launcher too — the Codex and tier-3 adapters
-  through `lib/agent-scope.sh`, the native-harness dispatcher for OpenCode /
-  Pi / Kimi — so this reaches their agents as well), replacing the opaque
-  `run-r<hex>.scope` name systemd generates by default —
-  via `systemctl --user stop`.
+stopping a host from continuing to draw on an exhausted token pool). Quiesce
+finds workers in two ways.
+
+- **On Linux with systemd**, quiesce calls `systemctl --user stop` on active
+  scopes named `loom-agent-*.scope` or carrying the exact description `Loom agent`.
+  Claude, Codex, tier-3 and native launchers (OpenCode, Pi and Kimi) set this
+  description even when the manager rejects an explicit name or slice and assigns
+  a name such as `run-r<hex>.scope`. The name check also covers older workers.
 - **Every platform** (the *only* mechanism on launchd, which has no
   scope/unit construct): any process whose command line names a
   `claude`/`claude-wrapper.sh` binary AND a `-p /loom:` prompt flag — SIGTERM

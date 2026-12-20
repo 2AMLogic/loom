@@ -203,7 +203,7 @@ fn probe_scope(
     // THREE-WAY outcome, not two (issue #6129): naming is an ergonomics
     // layer over the functional containment, so a host that rejects
     // `--unit=`/`--slice=` is re-probed with the unnamed form before giving
-    // up — scope kept, enumeration degraded.
+    // up. Quiesce finds unnamed scopes by their fixed description.
     let named_err = match run_probe(&systemd_run(Some(probe_unit), props, Some("true"))) {
         Ok(()) => {
             return Scope {
@@ -220,8 +220,8 @@ fn probe_scope(
             prefix: Some(systemd_run(None, props, None)),
             decision: Some(format!(
                 "spawn-worker: scope UNNAMED — this host rejected --unit=/--slice= ({named_err}); \
-                 scope enumeration unavailable, use loom-daemon-quiesce.sh's process scan to \
-                 drain (#6129); {memory} (issue #16272)"
+                 loom-daemon-quiesce.sh finds this scope by its 'Loom agent' description. \
+                 {memory} (issue #16272)"
             )),
         },
         Err(error) => Scope::unscoped(Some(format!(
@@ -269,7 +269,7 @@ fn props(memory_max_mb: Option<u64>) -> Vec<String> {
 
 /// The probe runs `true`. The launch prefix ends at `--` for the harness.
 fn systemd_run(unit: Option<&str>, props: &[String], command: Option<&str>) -> Vec<OsString> {
-    // The default description includes the harness argv, which may contain the prompt.
+    // Quiesce matches this description exactly. The default can expose the prompt in the harness argv.
     let mut argv = vec![
         "systemd-run".into(),
         "--user".into(),
