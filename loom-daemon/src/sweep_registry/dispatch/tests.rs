@@ -4037,18 +4037,34 @@ fn old_builder_worktree_helper_refuses_sweep_and_builder_step_before_claim() {
         .dispatch(&SweepKind::Issue(42), None, None, None, None)
         .unwrap_err();
     assert!(err.to_string().contains("lacks strict Builder ownership"));
-    let step = crate::step_role::StepRole::Builder;
-    let err = reg
-        .begin_step_spawn(&crate::sweep_registry::step_spawn::StepSpawnRequest::new(42, step))
-        .err()
-        .expect("refuse Builder step");
-    assert!(err.to_string().contains("install_incompatible"));
+    let registry = Arc::new(Mutex::new(reg));
+    let request = crate::sweep_registry::step_spawn::StepSpawnRequest::new(
+        42,
+        crate::step_role::StepRole::Builder,
+    );
+    let err = SweepRegistry::spawn_step_unlocked(&registry, &request)
+        .unwrap_err()
+        .downcast::<crate::sweep_registry::step_spawn::StepRefusal>()
+        .unwrap();
+    assert_eq!(err.reason, "install_incompatible");
+    assert!(!registry
+        .lock()
+        .unwrap()
+        .config
+        .locks_dir()
+        .join("issue-42")
+        .exists());
     assert!(std::fs::read_to_string(gh_log)
         .unwrap_or_default()
         .is_empty());
 
     std::fs::write(script, include_str!("../../../../defaults/scripts/worktree.sh")).unwrap();
-    reg.config.check_builder_worktree().unwrap();
+    registry
+        .lock()
+        .unwrap()
+        .config
+        .check_builder_worktree()
+        .unwrap();
 }
 
 /// Regression guard: a workspace WITH the marker installed dispatches

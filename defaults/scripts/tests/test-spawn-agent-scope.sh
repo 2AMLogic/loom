@@ -81,6 +81,11 @@ fi
 if [[ "\$1" == session-exec && "\$2" == posture ]]; then
     echo "mode=container sandbox=danger-full-access gh=skip"
 fi
+if [[ "\$1" == session-exec && "\$2" == capture-codex && "\$3" != --help ]]; then
+    while [[ \$# -gt 0 && "\$1" != -- ]]; do shift; done
+    shift || exit 1
+    exec "\$@"
+fi
 exit 0
 STUB
 # Fake tier-3 CLI: proves it ran, and whether the unit name leaked to it.
@@ -245,11 +250,11 @@ if [[ "$(calls)" == "0" && "$OUT" == *"lib/agent-scope.sh not found"* && "$OUT" 
 else bad "missing helper: calls=$(calls) $OUT"; fi
 
 echo "spawn-codex: per-launch containment scope (#16272)"
-# codex_run <mock-rc> [ENV=VALUE ...] -> runs the launcher with stdout and
+# codex_run <mock-rc> <prompt> [ENV=VALUE ...] -> runs the launcher with stdout and
 # stderr captured to files, then sets SPAWN_RC / SPAWN_OUT / SPAWN_ERR (an
 # exit status cannot cross a command substitution, so nothing is echoed).
 codex_run() {
-    local rc="$1"; shift
+    local rc="$1" prompt="$2"; shift 2
     reset_logs
     # A fake HOME keeps a developer's real ~/.codex (an adopted profile, a
     # login) out of the run; the LOOM_RESUME_* scrub keeps a daemon-dispatched
@@ -259,18 +264,19 @@ codex_run() {
     # sibling suites' choice); the session-container case overrides it with
     # an empty value, because it must go through LOOM_CODEX_HOME resolution.
     env -u CODEX_HOME -u LOOM_CODEX_HOME -u LOOM_CODEX_PROFILE -u LOOM_ROLE -u LOOM_MODEL \
-        -u LOOM_CODEX_AUTH_MODE_CHECK -u LOOM_RUNTIME -u LOOM_RESUME_HANDLE_FILE \
+        -u LOOM_CODEX_AUTH_MODE_CHECK -u LOOM_CODEX_NO_CAPTURE -u LOOM_CODEX_NO_EXEC \
+        -u LOOM_RUNTIME -u LOOM_RESUME_HANDLE_FILE \
         -u LOOM_RESUME_SESSION_ID -u LOOM_RESUME_PROMPT "${SCRUB[@]}" \
         LOOM_SPAWN_NO_EXPORT=1 "$@" \
         LOOM_SWEEP_NICE=0 LOOM_WORKSPACE="$WS" HOME="$T/fake-home" \
         LOOM_DAEMON_SELF_BIN="$T/bin/loom-daemon" LOOM_DAEMON_BIN="$T/bin/loom-daemon" MOCK_RC="$rc" \
-        PATH="$T/bin:$PATH" bash "$SCRIPTS_DIR/spawn-codex.sh" -p hi >"$T/codex.out" 2>"$T/codex.err"
+        PATH="$T/bin:$PATH" bash "$SCRIPTS_DIR/spawn-codex.sh" -p "$prompt" >"$T/codex.out" 2>"$T/codex.err"
     SPAWN_RC=$?
     SPAWN_OUT="$(cat "$T/codex.out")"
     SPAWN_ERR="$(cat "$T/codex.err")"
 }
 
-codex_run 0 LOOM_SYSTEMD_FORCE=1 STUB_MEM_OUT=4096 STUB_MEM_RC=0
+codex_run 0 hi LOOM_SYSTEMD_FORCE=1 STUB_MEM_OUT=4096 STUB_MEM_RC=0
 OUT="$SPAWN_OUT"
 ERR="$SPAWN_ERR"
 FINAL="$(last_call)"
@@ -289,10 +295,24 @@ else bad "codex ram-scope-limit call: $(cat "$DAEMON_LOG")"; fi
 
 # The wrap sits at the head of the fd-3 tee pipeline, so the spawn's exit
 # status must still be codex's own (PIPESTATUS[0]), not systemd-run's.
-codex_run 1 LOOM_SYSTEMD_FORCE=1 STUB_MEM_OUT=4096 STUB_MEM_RC=0
+codex_run 1 hi LOOM_SYSTEMD_FORCE=1 STUB_MEM_OUT=4096 STUB_MEM_RC=0
 if [[ "$SPAWN_RC" == "1" && "$SPAWN_OUT" == *"final message"* ]]; then ok "codex's own non-zero exit code passes through the wrap"; else bad "exit passthrough: rc=$SPAWN_RC"; fi
 
-codex_run 0
+codex_run 23 hi LOOM_SYSTEMD_FORCE=1 LOOM_CODEX_NO_CAPTURE=1
+if [[ "$(last_call)" == *"--slice=loom-agents.slice"*"-- codex "* && "$SPAWN_OUT" == "final message" && "$SPAWN_RC" == 23 ]]; then
+    ok "direct exec without capture launches scoped Codex and preserves exit 23"
+else bad "direct exec: rc=$SPAWN_RC out=$SPAWN_OUT scope=$(last_call)"; fi
+
+# The reply monitor must launch the scoped CLI and propagate its output and status.
+for rc in 0 23; do
+    codex_run "$rc" '/loom:champion --pr 7' LOOM_SYSTEMD_FORCE=1
+    if grep -q '^session-exec capture-codex .* -- systemd-run ' "$DAEMON_LOG" &&
+        [[ "$(last_call)" == *"--slice=loom-agents.slice"*"-- codex "* && "$SPAWN_OUT" == "final message" && "$SPAWN_RC" == "$rc" ]]; then
+        ok "Champion reply capture launches scoped Codex and preserves exit $rc"
+    else bad "capture: rc=$SPAWN_RC out=$SPAWN_OUT scope=$(last_call)"; fi
+done
+
+codex_run 0 hi
 if [[ "$(calls)" == "0" && "$SPAWN_OUT" == *"final message"* ]]; then
     ok "no systemd --user manager: no probe, codex runs unwrapped (today's behaviour)"
 else bad "codex no manager: calls=$(calls) out=$SPAWN_OUT"; fi
@@ -324,7 +344,7 @@ printf '{"hooks":{}}\n' >"$PROFILE/hooks.json"
 printf '' >"$PROFILE/config.toml"
 printf '{}\n' >"$PROFILE/loom-codex-hooks.json"
 printf '{"schema_version":1,"container_name":"loom-codex-session-acct","adopted_at_unix":0}\n' >"$PROFILE/.session-managed.json"
-codex_run 0 LOOM_SYSTEMD_FORCE=1 LOOM_CODEX_HOME="$PROFILE" LOOM_SPAWN_NO_EXPORT=
+codex_run 0 hi LOOM_SYSTEMD_FORCE=1 LOOM_CODEX_HOME="$PROFILE" LOOM_SPAWN_NO_EXPORT=
 ERR="$SPAWN_ERR"
 if grep -q "^session-exec host " "$DAEMON_LOG" && [[ "$SPAWN_RC" == "0" ]]; then
     if [[ "$(calls)" == "0" ]]; then

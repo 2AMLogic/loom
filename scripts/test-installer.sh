@@ -3218,7 +3218,7 @@ echo ""
 #
 # install-loom.sh promotes a `check-links` failure to a hard installer error
 # (issue #4097's AC4). This section exercises cmd_check_links /
-# resolve_link_target / extract_link_targets directly (no full install run
+# resolve_link_target / emit_link_targets directly (no full install run
 # needed — the parsing logic operates on any git repo with a
 # .loom/docs/*.md tree, which the legacy directory-walk fallback in
 # collect_tracked_files() picks up without an install-metadata.json).

@@ -822,8 +822,13 @@ const NO_2XX_STATUS_BLOCK: &str = "exit 0 with no 2xx HTTP status block";
 /// `unmeasured`. The block is stripped here, so callers get the body alone; a
 /// non-2xx answer, or an exit 0 with no `2xx` status block to split, is an
 /// `Err`.
-fn read_gh(op: &'static str, root: &Path, args: &[&str]) -> Result<String, String> {
-    let out = send_gh(op, root, args);
+fn read_gh(
+    op: &'static str,
+    root: &Path,
+    class: ReadClass,
+    args: &[&str],
+) -> Result<String, String> {
+    let out = send_gh(op, root, class, args);
     match &out {
         crate::cmd_out::CmdOutcome::Ran(o) if o.status.success() => {
             let raw = String::from_utf8_lossy(&o.stdout);
@@ -844,10 +849,15 @@ fn read_gh(op: &'static str, root: &Path, args: &[&str]) -> Result<String, Strin
 
 /// The raw outcome of one `gh api --include` read through the lane's reader
 /// path, as [`read_gh`] and [`read_gh_status`] both send it.
-fn send_gh(op: &'static str, root: &Path, args: &[&str]) -> crate::cmd_out::CmdOutcome {
+fn send_gh(
+    op: &'static str,
+    root: &Path,
+    class: ReadClass,
+    args: &[&str],
+) -> crate::cmd_out::CmdOutcome {
     let gh = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
     crate::claim_reconciliation::gh_call::read(op, &gh, root)
-        .read_class(ReadClass::Hygiene)
+        .read_class(class)
         .args(["api", "--include"])
         .args(args.iter().copied())
         .run()
@@ -858,7 +868,7 @@ fn send_gh(op: &'static str, root: &Path, args: &[&str]) -> crate::cmd_out::CmdO
 /// answer too. A 404 triggers a separate tree lookup. A shed, spawn failure
 /// or truncated response without a complete status block returns `Err`.
 fn read_gh_status(op: &'static str, root: &Path, args: &[&str]) -> Result<(u16, String), String> {
-    let out = send_gh(op, root, args);
+    let out = send_gh(op, root, ReadClass::Hygiene, args);
     let crate::cmd_out::CmdOutcome::Ran(o) = &out else {
         return Err(gh_failure_detail(&out));
     };
@@ -872,10 +882,11 @@ fn read_gh_status(op: &'static str, root: &Path, args: &[&str]) -> Result<(u16, 
 }
 
 /// [`read_gh`] for the lane's head-content read (`ratification.raw`).
-pub(super) fn read_raw(root: &Path, endpoint: &str) -> Result<String, String> {
+pub(super) fn read_raw(root: &Path, class: ReadClass, endpoint: &str) -> Result<String, String> {
     read_gh(
         "ratification.raw",
         root,
+        class,
         &["-H", "Accept: application/vnd.github.raw", endpoint],
     )
 }
@@ -935,7 +946,7 @@ fn lookup_blob_in_tree(
     let mut components = path.split('/').peekable();
     while let Some(component) = components.next() {
         let endpoint = format!("repos/{repo}/git/trees/{treeish}");
-        let body = read_gh("ratification.raw", root, &[&endpoint])?;
+        let body = read_gh("ratification.raw", root, ReadClass::Hygiene, &[&endpoint])?;
         let tree: Tree = serde_json::from_str(&body)
             .map_err(|err| format!("invalid Git tree {treeish}: {err}"))?;
         if tree.truncated {
@@ -970,6 +981,7 @@ impl InstructionSource for GhInstructionSource<'_> {
         let commit = read_gh(
             "ratification.pin_commit",
             self.root,
+            ReadClass::Hygiene,
             &[
                 &format!("repos/{repo}/commits/{}", pin.commit),
                 "--jq",
@@ -982,13 +994,15 @@ impl InstructionSource for GhInstructionSource<'_> {
             return Err(format!("{repo}@{} resolved to {resolved}", pin.commit));
         }
         let path = format!("repos/{repo}/contents/{}?ref={}", pin.path, pin.commit);
-        read_raw(self.root, &path).map_err(|e| format!("fetch of {repo}:{} failed: {e}", pin.path))
+        read_raw(self.root, ReadClass::Hygiene, &path)
+            .map_err(|e| format!("fetch of {repo}:{} failed: {e}", pin.path))
     }
 
     fn repo_is_private(&self, repo: &str) -> Option<bool> {
         let out = read_gh(
             "ratification.repo_private",
             self.root,
+            ReadClass::Hygiene,
             &[&format!("repos/{repo}"), "--jq", ".private"],
         )
         .ok()?;

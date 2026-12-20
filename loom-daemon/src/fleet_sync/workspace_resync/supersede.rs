@@ -8,8 +8,12 @@
 //!
 //! Closing is best effort: a failed list, comment, close or branch delete is
 //! logged and the pass outcome is unchanged; the next pass retries.
+//!
+//! The closed history of the resync branch is read here too
+//! ([`closed_for_head`]): a PR that proposed a commit and was closed
+//! adjudicated it, so the same commit is never proposed again (#16556).
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -21,8 +25,9 @@ const TITLE_PREFIX: &str = "chore(loom): resync installed Loom to v";
 
 const PAGE_SIZE: usize = 100;
 
+/// One pull request as the list endpoint returns it: open or closed.
 #[derive(Deserialize)]
-pub(super) struct OpenPull {
+pub(super) struct Pull {
     pub(super) number: u64,
     pub(super) html_url: Option<String>,
     title: String,
@@ -34,18 +39,94 @@ pub(super) struct OpenPull {
 struct Head {
     #[serde(rename = "ref")]
     branch: String,
+    // Check these per row so malformed identity or SHA data can be ignored
+    // when the other field establishes that the PR is unrelated.
+    #[serde(default)]
+    repo: Value,
+    #[serde(default)]
+    sha: Value,
 }
 
-pub(super) fn list_open_pulls(claimant: &Claimant<'_>, query: &str) -> Result<Vec<OpenPull>> {
+impl Pull {
+    fn head_repo(&self) -> Option<&str> {
+        self.head
+            .repo
+            .get("full_name")
+            .and_then(Value::as_str)
+            .filter(|name| crate::forge_slug::valid_slug(name))
+    }
+
+    /// A full, non-null object ID in the same format as the locally read head.
+    fn head_sha(&self, oid_len: usize) -> Option<&str> {
+        self.head.sha.as_str().filter(|sha| {
+            sha.len() == oid_len
+                && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                && sha.bytes().any(|b| b != b'0')
+        })
+    }
+}
+
+pub(super) fn list_pulls(claimant: &Claimant<'_>, query: &str) -> Result<Vec<Pull>> {
     let path = format!("repos/{}/pulls?{query}", claimant.repo);
     let reply = claimant.read.get(&path, None, None)?;
     ensure!(reply.status == 200, "HTTP {}", reply.status);
     serde_json::from_str(&reply.body).context("invalid pull request list")
 }
 
-fn open_page(claimant: &Claimant<'_>, page: usize) -> Result<Vec<OpenPull>> {
-    list_open_pulls(claimant, &format!("state=open&per_page={PAGE_SIZE}&page={page}"))
+fn open_page(claimant: &Claimant<'_>, page: usize) -> Result<Vec<Pull>> {
+    list_pulls(claimant, &format!("state=open&per_page={PAGE_SIZE}&page={page}"))
         .with_context(|| format!("listing open PRs on page {page}"))
+}
+
+/// The closed PR that proposed `head` from this repo's `branch` into
+/// `base`, if its history has one (#16556).
+///
+/// The query narrows the history to the owner, head branch, base and closed
+/// state. Compare the head repository and SHA locally. If the search ends
+/// without a match and a page or potentially matching row was unreadable,
+/// the caller skips creation and retries on a later pass.
+pub(super) fn closed_for_head(
+    claimant: &Claimant<'_>,
+    branch: &str,
+    base: &str,
+    head: &str,
+) -> Result<Option<u64>> {
+    let owner = claimant.repo.split('/').next().unwrap_or_default();
+    let mut page = 1;
+    let mut unreadable = None;
+    loop {
+        let query = format!(
+            "head={owner}:{branch}&state=closed&base={base}&per_page={PAGE_SIZE}&page={page}"
+        );
+        let pulls = list_pulls(claimant, &query)
+            .with_context(|| format!("listing closed PRs for {branch} on page {page}"))?;
+        for pr in &pulls {
+            // The owner:branch filter can return heads from same-owner
+            // forks. Their SHAs are irrelevant to this repository.
+            let repo = pr.head_repo();
+            if repo.is_some_and(|repo| !repo.eq_ignore_ascii_case(claimant.repo)) {
+                continue;
+            }
+            let sha = pr.head_sha(head.len());
+            if sha.is_some_and(|sha| !sha.eq_ignore_ascii_case(head)) {
+                continue;
+            }
+            let field = match (repo, sha) {
+                (Some(_), Some(_)) => return Ok(Some(pr.number)),
+                (None, _) => "head repository",
+                (_, None) => "head SHA",
+            };
+            // Keep searching: a later PR can still establish a match.
+            unreadable.get_or_insert((pr.number, field));
+        }
+        if pulls.len() < PAGE_SIZE {
+            if let Some((number, field)) = unreadable {
+                bail!("closed PR #{number} for {branch} has an unreadable {field}");
+            }
+            return Ok(None);
+        }
+        page += 1;
+    }
 }
 
 /// A newer open resync blocks both opening and landing this host's older PR.
@@ -74,7 +155,7 @@ pub(super) fn higher_open_resync(
 /// branch [`git::resync_branch`] names for that version, and the version
 /// trailer in its body. The trailer stands in for the author: the daemon's
 /// login is not known here, and nobody else writes it.
-fn resync_version(pr: &OpenPull) -> Option<Version> {
+fn resync_version(pr: &Pull) -> Option<Version> {
     let text = pr.title.strip_prefix(TITLE_PREFIX)?;
     let version = Version::parse(text).filter(|v| v.to_string() == text)?;
     if pr.head.branch != git::resync_branch(&version.to_string()) {
