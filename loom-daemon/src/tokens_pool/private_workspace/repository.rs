@@ -420,7 +420,7 @@ fn git_envs(
 
 fn git_output(
     root: &Path,
-    args: &[&str],
+    args: &[impl AsRef<OsStr>],
     add: &[(String, String)],
     strip: &[&str],
 ) -> Result<Vec<u8>> {
@@ -443,7 +443,10 @@ fn git_output(
     for name in strip {
         command.env_remove(name);
     }
-    let operation = args.first().copied().unwrap_or("operation");
+    let operation = args
+        .first()
+        .and_then(|arg| arg.as_ref().to_str())
+        .unwrap_or("operation");
     if operation == "push" {
         command.env("LC_ALL", "C");
     }
@@ -460,6 +463,18 @@ fn git_output(
         );
     }
     Ok(result.stdout)
+}
+
+/// Use the exact registered path, including bytes that cannot be represented
+/// as UTF-8. Display spellings are only suitable for diagnostics.
+pub(super) fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
+    let mut args = vec![OsStr::new("worktree"), OsStr::new("remove")];
+    if force {
+        args.push(OsStr::new("--force"));
+    }
+    args.extend([OsStr::new("--"), path.as_os_str()]);
+    git_output(repo, &args, &[], &[])?;
+    Ok(())
 }
 
 /// The Git child shape a relay-routed preparation read uses (#14935): the
@@ -1160,7 +1175,7 @@ pub(super) fn recover(root: &Path, args: &RecoverArgs) -> Result<RecoverOutcome>
             );
         }
         for path in targets {
-            git(&repo, &["worktree", "remove", "--force", &path.display().to_string()])?;
+            remove_worktree(&repo, &path, true)?;
             outcome.removed_worktrees.push(path.display().to_string());
         }
     }
@@ -1679,7 +1694,7 @@ fn discard_branch(
 ) -> Result<()> {
     for (name, worktree) in &holds.worktrees {
         if name == branch {
-            git(repo, &["worktree", "remove", &worktree.display().to_string()])?;
+            remove_worktree(repo, worktree, false)?;
         }
     }
     // Move the checkout off the branch without touching any branch ref:
@@ -1802,6 +1817,26 @@ pub(super) struct WorktreeEntry {
 }
 
 pub(super) fn worktree_entries(repo: &Path) -> Result<Vec<WorktreeEntry>> {
+    // Git can give a successful, main-only list when its linked worktree
+    // admin directory cannot be read. Verify it was able to enumerate every
+    // registration before using the list to authorize any removal.
+    let admin = repo.join(".git/worktrees");
+    let mut linked = 0;
+    match admin.symlink_metadata() {
+        Ok(metadata) => {
+            anyhow::ensure!(metadata.is_dir(), "invalid Git worktree admin directory");
+            for entry in admin
+                .read_dir()
+                .context("list Git worktree registrations")?
+            {
+                let kind = entry?.file_type()?;
+                anyhow::ensure!(!kind.is_symlink(), "Git worktree registration is a symlink");
+                linked += usize::from(kind.is_dir());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     let output = git_output(repo, &["worktree", "list", "--porcelain", "-z"], &[], &[])?;
     let records = output
         .strip_suffix(b"\0\0")
@@ -1821,6 +1856,7 @@ pub(super) fn worktree_entries(repo: &Path) -> Result<Vec<WorktreeEntry>> {
             locked,
         });
     }
+    anyhow::ensure!(entries.len() == linked + 1, "incomplete Git worktree inventory");
     Ok(entries)
 }
 
@@ -1871,8 +1907,8 @@ const DETACHED_WORKTREE: &str = "detached";
 /// critical path or pruning anyone else's worktree.
 pub(super) fn reclaim_worktree(root: &Path, repo: &Path, path: &Path) -> Result<bool> {
     let worktrees = repo.join(".git/worktrees");
-    let git_dir = git(path, &["rev-parse", "--absolute-git-dir"])?;
-    let admin = Path::new(git_dir.trim_end_matches('\n'));
+    let git_dir = git_output(path, &["rev-parse", "--absolute-git-dir"], &[], &[])?;
+    let admin = Path::new(OsStr::from_bytes(git_dir.strip_suffix(b"\n").unwrap_or(&git_dir)));
     anyhow::ensure!(
         admin.parent() == Some(worktrees.as_path()) && admin.canonicalize()? == admin,
         "worktree admin directory is outside its clone",
@@ -1952,8 +1988,8 @@ fn worktree_removal_root(root: &Path) -> Result<PathBuf> {
 fn registered_worktree(root: &Path, admin: &Path) -> Result<PathBuf> {
     let backref = admin.join("gitdir");
     anyhow::ensure!(backref.symlink_metadata()?.is_file(), "invalid Git worktree backreference");
-    let gitfile = std::fs::read_to_string(backref)?;
-    let gitfile = Path::new(gitfile.trim_end_matches('\n'));
+    let gitfile = std::fs::read(backref)?;
+    let gitfile = Path::new(OsStr::from_bytes(gitfile.strip_suffix(b"\n").unwrap_or(&gitfile)));
     let original = gitfile
         .parent()
         .context("worktree has no registered path")?;
@@ -1983,17 +2019,19 @@ fn detach_reclaimed_worktree(root: &Path, staging: &Path, admin: &Path) -> Resul
         staged_gitfile.symlink_metadata()?.is_file(),
         "invalid staged worktree Git file"
     );
-    let contents = std::fs::read_to_string(staged_gitfile)?;
+    let contents = std::fs::read(staged_gitfile)?;
     let target = contents
-        .trim_end_matches('\n')
-        .strip_prefix("gitdir: ")
+        .strip_suffix(b"\n")
+        .unwrap_or(&contents)
+        .strip_prefix(b"gitdir: ")
         .context("invalid staged worktree registration")?;
+    let target = Path::new(OsStr::from_bytes(target));
     // A relative gitdir is relative to the original checkout, which has
     // already moved. Resolve it from the original parent after its first `..`.
-    let target = if Path::new(target).is_absolute() {
-        PathBuf::from(target)
+    let target = if target.is_absolute() {
+        target.to_path_buf()
     } else {
-        let relative = Path::new(target).strip_prefix("..")?;
+        let relative = target.strip_prefix("..")?;
         original
             .parent()
             .context("worktree has no parent")?
@@ -2248,9 +2286,11 @@ fn reap_finished_worktrees(
         }
         let tip = git(&path, &["rev-parse", "HEAD"])?;
         if has_finished_pr(repo, repository, &branch, tip.trim()) {
-            let display_path = path.display().to_string();
-            git(repo, &["worktree", "remove", "--force", &display_path])?;
-            reaped.push(display_path);
+            remove_worktree(repo, &path, true)?;
+            reaped.push(
+                path.to_str()
+                    .map_or_else(|| format!("{path:?}"), str::to_owned),
+            );
         }
     }
     Ok(())

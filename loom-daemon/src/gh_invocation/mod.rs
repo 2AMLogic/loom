@@ -465,6 +465,7 @@ pub struct GhInvocation {
     /// ([`GhInvocation::discovery`]) or built the call inside a
     /// [`purpose::discovery`] scope. Meaningful for reads only.
     discovery: bool,
+    deferred_spans: Option<telemetry::DeferredSpans>,
 }
 
 impl GhInvocation {
@@ -505,6 +506,7 @@ impl GhInvocation {
             disagree_counted: false,
             gateway_exempt: false,
             discovery: purpose::in_discovery_scope(),
+            deferred_spans: None,
         }
     }
 
@@ -880,6 +882,13 @@ impl GhInvocation {
     #[must_use]
     pub fn parent(mut self, parent: ParentContext) -> Self {
         self.parent = parent;
+        self
+    }
+
+    /// Defer completed span publication to a caller-owned reporter. The
+    /// invocation still accounts for the call and returns its normal result.
+    pub(crate) fn defer_spans(mut self, deferred: &telemetry::DeferredSpans) -> Self {
+        self.deferred_spans = Some(deferred.clone());
         self
     }
 

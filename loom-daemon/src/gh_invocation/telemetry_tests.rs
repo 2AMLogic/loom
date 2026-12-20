@@ -289,6 +289,44 @@ fn a_sweep_child_journals_its_span_into_the_ambient_execution_trace() {
 }
 
 #[test]
+fn deferred_completion_keeps_credential_lookup_off_a_contended_trace_journal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sweep = TraceContext::derived("sweep", &["acme/widgets", "credential-lookup"]);
+    let context_file = tmp.path().join("trace-context/sweep.json");
+    let journal = Journal::for_context(&context_file);
+    let held = crate::fs_util::FileLock::lock_exclusive(journal.path()).unwrap();
+    set_test_ambient(Some(&sweep.traceparent()), Some(context_file));
+    let deferred = DeferredSpans::default();
+    let program = stub(tmp.path(), "echo ghs_TESTONLY_deferred");
+    let started = std::time::Instant::now();
+    let out = without_global_sink(|| {
+        let inv = GhInvocation::new(
+            Operation::new("auth.token"),
+            AccessIntent::Read,
+            GhTarget::None,
+            Duration::from_secs(1),
+        )
+        .args(["auth", "token"])
+        .writer_identity()
+        .defer_spans(&deferred);
+        stdout_of(inv.execute_with(&program, GhBinSource::EnvOverride))
+    });
+    set_test_ambient(None, None);
+    assert_eq!(out.trim(), "ghs_TESTONLY_deferred");
+    assert!(started.elapsed() < Duration::from_secs(1), "lookup waited for the journal lock");
+    // A direct launcher collects the completed record in its new backfill
+    // journal even if the ambient execution journal is still locked.
+    let mut batch = Vec::new();
+    deferred.publish(Some(&mut batch));
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].context.trace_id, sweep.trace_id);
+    assert_eq!(batch[0].parent_span_id.as_ref(), Some(&sweep.span_id));
+    assert_eq!(attr(&batch[0], "github.operation"), Some("auth.token"));
+    drop(held);
+    assert!(journal.completed().unwrap().is_empty());
+}
+
+#[test]
 fn ambient_parsing_rejects_garbage_and_never_reads_third_party_traceparent() {
     assert_eq!(parse_ambient(Some("not-a-traceparent"), None), (None, None));
     assert_eq!(parse_ambient(None, Some(PathBuf::new())), (None, None));

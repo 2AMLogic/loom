@@ -6221,8 +6221,30 @@ fn standalone_job_exports_its_admission_span_over_otlp() {
         return;
     }
     let (_runtime, _probe) = admission_env();
-    let env = admitable();
+    let mut env = admitable();
+    env.config.repository = GITHUB_REPO.into();
+    save(&env.dir.join("workspace.json"), &env.config).unwrap();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
     let root = env.workspace.path();
+    crate::test_git_helpers::run(root, &["remote", "set-url", "origin", GITHUB_REPO]);
+    let primary = tempfile::tempdir().unwrap();
+    let _writer = writer_env(primary.path());
+    let writer = publish_writer(primary.path(), "2999-01-01T00:00:00Z");
+    let stub = env._root.path().join("gh-test-token");
+    crate::exec_test_support::write_executable(
+        &stub,
+        &format!(
+            r#"#!/bin/sh
+[ "$1 $2" = "auth token" ] || exit 2
+[ "$GH_CONFIG_DIR" = "{}" ] || exit 3
+touch "$GH_CONFIG_DIR/lookup-seen"
+printf '%s\n' ghs_TESTONLY_admission
+"#,
+            writer.display()
+        ),
+    );
+    let _gh = crate::env_test_support::EnvGuard::set("LOOM_GH_BIN", &stub);
     let first = AtomicBool::new(true);
     let (available, checked) = mpsc::channel();
     let (respond, wait) = mpsc::channel();
@@ -6277,21 +6299,21 @@ fn standalone_job_exports_its_admission_span_over_otlp() {
         delay
     });
     let engine = env.engine.clone();
-    let mut first_report: Option<Instant> = None;
+    let mut first_idle: Option<Instant> = None;
     let mut first_prepare = Some(prepared);
     let _fake = docker::fake::install(Box::new(move |args| {
         if args.contains(&"prepare") {
             if let Some(prepared) = first_prepare.take() {
                 assert!(
-                    prepared.send(first_report.unwrap().elapsed()).is_ok(),
+                    prepared.send(first_idle.unwrap().elapsed()).is_ok(),
                     "prepare waited for the audit queue"
                 );
             }
             anyhow::bail!("fixture preparation refusal");
         }
         let result = engine.borrow_mut().handle(args);
-        if args.contains(&"seat-reclaim") && first_report.is_none() {
-            first_report = Some(Instant::now());
+        if args.contains(&"top") && first_idle.is_none() {
+            first_idle = Some(Instant::now());
         }
         result
     }));
@@ -6319,10 +6341,8 @@ fn standalone_job_exports_its_admission_span_over_otlp() {
         .join()
         .unwrap()
         .expect("prepare started with the intake lock held");
-    assert!(
-        delay < Duration::from_secs(1),
-        "prepare took {delay:?} after the reclaim report"
-    );
+    assert!(delay < Duration::from_secs(1), "prepare took {delay:?} after the idle proof");
+    assert!(writer.join("lookup-seen").is_file(), "owner-scoped credential lookup ran");
     assert!(checked.recv_timeout(Duration::from_secs(2)).unwrap(), "collector held the seat");
     // The sender still awaits its response. The next CLI must reach job
     // preparation and durably enqueue its own turn.
@@ -6334,6 +6354,18 @@ fn standalone_job_exports_its_admission_span_over_otlp() {
     job(); // inside the cooldown: retry the queue without a third reclaim
     assert_eq!(seat_reclaim_execs(&env).len(), 2);
     let spans = admission_trace_spans(&receiver);
+    assert!(
+        spans
+            .iter()
+            .filter(|span| span["name"] == "invoke github"
+                && span["attributes"]
+                    .as_array()
+                    .is_some_and(|attrs| attrs.iter().any(|a| a["key"] == "github.operation"
+                        && a["value"]["stringValue"] == "auth.token")))
+            .count()
+            >= 5,
+        "credential lookup telemetry was delivered"
+    );
     let turns: Vec<_> = spans
         .iter()
         .filter(|span| span["name"] == "loom.seat_reclaim")

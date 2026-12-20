@@ -10,7 +10,7 @@ use std::process::Command;
 
 use tempfile::TempDir;
 
-pub fn git_out(dir: &Path, args: &[&str]) -> std::process::Output {
+pub fn git_out(dir: &Path, args: &[impl AsRef<std::ffi::OsStr>]) -> std::process::Output {
     Command::new("git")
         .args(args)
         .current_dir(dir)

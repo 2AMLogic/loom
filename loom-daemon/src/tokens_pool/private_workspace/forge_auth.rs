@@ -96,7 +96,12 @@ impl ExecAuth {
 
     /// Only maintenance-specific credential resolution uses the admission
     /// deadline. The normal job's credential handling retains its own budgets.
-    pub(super) fn resolve_before(workspace: &Path, repository: &str, deadline: Instant) -> Self {
+    pub(super) fn resolve_before(
+        workspace: &Path,
+        repository: &str,
+        deadline: Instant,
+        deferred: &crate::gh_invocation::telemetry::DeferredSpans,
+    ) -> Self {
         let left = |cap: Duration| {
             deadline
                 .checked_duration_since(Instant::now())
@@ -107,7 +112,7 @@ impl ExecAuth {
             workspace,
             repository,
             &|name| std::env::var_os(name),
-            &|dir| read_token_with_timeout(dir, None, left(TOKEN_READ_TIMEOUT)?),
+            &|dir| read_token_with_timeout(dir, None, left(TOKEN_READ_TIMEOUT)?, Some(deferred)),
             crate::credential_preflight::primary_workspace_root().as_deref(),
             &|| crate::cli::common::primary_workspace_root_from_daemon_before(deadline),
             Some(deadline),
@@ -824,13 +829,14 @@ fn remote_github_owner(url: &str, gh_host: &str) -> Option<String> {
 /// privately and returned only when it is a single printable token; it is
 /// never logged, and a failure says nothing about its content.
 pub(super) fn read_token(dir: &Path, program: Option<&Path>) -> Option<String> {
-    read_token_with_timeout(dir, program, TOKEN_READ_TIMEOUT)
+    read_token_with_timeout(dir, program, TOKEN_READ_TIMEOUT, None)
 }
 
 fn read_token_with_timeout(
     dir: &Path,
     program: Option<&Path>,
     timeout: Duration,
+    deferred: Option<&crate::gh_invocation::telemetry::DeferredSpans>,
 ) -> Option<String> {
     use crate::gh_invocation::{AccessIntent, GhCompletion, GhInvocation, GhTarget, Operation};
     use crate::proc_exec::Completion;
@@ -846,6 +852,9 @@ fn read_token_with_timeout(
     .writer_identity();
     if let Some(program) = program {
         invocation = invocation.program(program);
+    }
+    if let Some(deferred) = deferred {
+        invocation = invocation.defer_spans(deferred);
     }
     let output = match invocation.execute() {
         Ok(GhCompletion::Captured(Completion::Exited(output))) if output.status.success() => output,
@@ -1750,7 +1759,8 @@ mod tests {
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         let started = Instant::now();
         assert!(
-            read_token_with_timeout(dir.path(), Some(&stub), Duration::from_millis(100)).is_none()
+            read_token_with_timeout(dir.path(), Some(&stub), Duration::from_millis(100), None)
+                .is_none()
         );
         assert!(
             started.elapsed() < Duration::from_secs(2),

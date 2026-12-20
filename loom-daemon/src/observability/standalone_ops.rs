@@ -24,7 +24,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::ingest_key::{resolve_for_planned, PlannedKey};
@@ -183,35 +183,98 @@ pub fn register_sink(config: &ObservabilityConfig, workspace_root: &Path, tag: &
     }
 }
 
-/// Jobs and the sender share each exporter's journal. Open it on the first
-/// report so a peer holding the journal lock cannot delay job preparation.
+/// Jobs and the sender share each exporter's journal. All ordinary ops
+/// producers (including GhInvocation during credential lookup) enqueue to
+/// this writer without opening or locking a journal on the admission thread.
+/// The writer persists reports even while a long-running job is in flight.
 struct JobIntake {
-    queues: Vec<(PathBuf, OnceLock<DurableQueue>)>,
-    capacity: usize,
+    sender: mpsc::Sender<JobMessage>,
+}
+
+enum JobMessage {
+    Record(Box<TelemetryEnvelope>, Option<mpsc::Sender<std::io::Result<()>>>),
+    Drain(mpsc::Sender<()>),
+}
+
+fn intake_closed() -> std::io::Error {
+    std::io::Error::other("session telemetry writer stopped")
+}
+
+impl JobIntake {
+    fn start(paths: Vec<PathBuf>, capacity: usize) -> std::io::Result<Self> {
+        let (sender, receiver) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("session-ops-intake".into())
+            .spawn(move || {
+                let mut queues: Option<Vec<DurableQueue>> = None;
+                for message in receiver {
+                    match message {
+                        JobMessage::Record(envelope, completed) => {
+                            let queues = queues.get_or_insert_with(|| {
+                                paths
+                                    .iter()
+                                    .map(|path| DurableQueue::open(path.clone(), capacity))
+                                    .collect()
+                            });
+                            let result = queues
+                                .iter()
+                                .try_for_each(|queue| queue.push_durable((*envelope).clone()));
+                            if let Some(completed) = completed {
+                                let _ = completed.send(result);
+                            } else if let Err(error) = result {
+                                log::warn!("could not queue session telemetry: {error}");
+                            }
+                        }
+                        JobMessage::Drain(completed) => {
+                            let _ = completed.send(());
+                        }
+                    }
+                }
+            })?;
+        Ok(Self { sender })
+    }
+
+    /// All earlier offers have been processed by the durable writer before
+    /// the exit flush opens its queue. The lease and reporters are done.
+    fn drain(&self) -> std::io::Result<()> {
+        let (completed, wait) = mpsc::channel();
+        self.sender
+            .send(JobMessage::Drain(completed))
+            .map_err(|_| intake_closed())?;
+        wait.recv().map_err(|_| intake_closed())
+    }
 }
 
 impl super::queue::QueueSink for JobIntake {
     fn offer(&self, envelope: TelemetryEnvelope) {
-        if let Err(error) = self.offer_durable(envelope) {
-            log::warn!("could not queue session telemetry: {error}");
+        if self
+            .sender
+            .send(JobMessage::Record(Box::new(envelope), None))
+            .is_err()
+        {
+            log::warn!("could not queue session telemetry: {}", intake_closed());
         }
     }
 
     fn offer_durable(&self, envelope: TelemetryEnvelope) -> std::io::Result<()> {
-        for (path, queue) in &self.queues {
-            queue
-                .get_or_init(|| DurableQueue::open(path.clone(), self.capacity))
-                .push_durable(envelope.clone())?;
-        }
-        Ok(())
+        let (completed, wait) = mpsc::channel();
+        self.sender
+            .send(JobMessage::Record(Box::new(envelope), Some(completed)))
+            .map_err(|_| intake_closed())?;
+        wait.recv().map_err(|_| intake_closed())?
     }
 }
+
+// The session CLI registers a single process-global sink. Share its writer
+// on repeat registration, so the same sink's pending records are drained.
+static JOB_INTAKE: OnceLock<Option<Arc<JobIntake>>> = OnceLock::new();
 
 pub(crate) struct JobExport {
     config: ObservabilityConfig,
     root: PathBuf,
     tag: String,
     planned: Vec<Planned>,
+    intake: Arc<JobIntake>,
 }
 
 impl JobExport {
@@ -220,15 +283,24 @@ impl JobExport {
         if planned.is_empty() {
             return None;
         }
-        let intake = JobIntake {
-            queues: planned
-                .iter()
-                .map(|p| (queue_path(root, &tag, p.index), OnceLock::new()))
-                .collect(),
-            capacity: resolve_queue_capacity(&config),
-        };
+        let intake = JOB_INTAKE
+            .get_or_init(|| {
+                let paths = planned
+                    .iter()
+                    .map(|p| queue_path(root, &tag, p.index))
+                    .collect();
+                match JobIntake::start(paths, resolve_queue_capacity(&config)) {
+                    Ok(intake) => Some(Arc::new(intake)),
+                    Err(error) => {
+                        log::warn!("could not start session telemetry writer: {error}");
+                        None
+                    }
+                }
+            })
+            .as_ref()?
+            .clone();
         ops::register_global_ops_sink(ops::OpsSink::new(
-            Arc::new(intake),
+            intake.clone(),
             crate::sweep_registry::host_identity(),
         ));
         Some(Self {
@@ -236,10 +308,12 @@ impl JobExport {
             root: root.to_owned(),
             tag,
             planned,
+            intake,
         })
     }
 
     pub(crate) fn flush(self, timeout: Duration) -> std::io::Result<()> {
+        self.intake.drain()?;
         let deadline = Instant::now() + timeout;
         let sender_tag = format!("export-{}", self.tag);
         let lock_path = queue_path(&self.root, &sender_tag, 0).with_extension("lock");
@@ -822,18 +896,18 @@ mod tests {
         prior
             .push_durable(TelemetryEnvelope::new("host", record("older-job", "open")))
             .unwrap();
+        let intake = Arc::new(JobIntake::start(vec![queue_path(root, TAG, 0)], 1).unwrap());
         for expected_losses in 1..=2 {
-            let queue = open_queue(root, TAG, 0, 1);
+            use crate::observability::queue::QueueSink;
             for rule in ["evicted", "survivor"] {
-                queue
-                    .push_durable(TelemetryEnvelope::new("host", record(rule, "open")))
-                    .unwrap();
+                intake.offer(TelemetryEnvelope::new("host", record(rule, "open")));
             }
             let job = JobExport {
                 config: config.clone(),
                 planned: plan(&config, TAG),
                 root: root.to_owned(),
                 tag: TAG.to_owned(),
+                intake: intake.clone(),
             };
             job.flush(T).unwrap();
             assert!(prior.peek_batch(1).is_empty());

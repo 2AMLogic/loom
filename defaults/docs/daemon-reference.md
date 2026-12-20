@@ -454,13 +454,15 @@ prepare the seat, claim the issue and start the child. A positive
 admission maintenance, the daemon sends the CLI a `DispatchMaintenanceWindow`
 frame. The CLI adds that duration to its deadline.
 
-The MCP tool waits up to 55 seconds for a single daemon reply, leaving five
+By default, the MCP tool waits up to 55 seconds for a single daemon reply, leaving five
 seconds to return the result to a client with the SDK's default 60-second
 deadline. It offers the daemon up to 25 seconds for maintenance via
 `maintenance_budget_secs`. The daemon uses the smaller of that offer and the
 workspace's enabled maintenance window. A larger
 `LOOM_DAEMON_IPC_TIMEOUT_MS` reserves more of the 55 seconds for the ordinary
-acknowledgement and reduces the offer, down to zero.
+acknowledgement and reduces the offer, down to zero. An override above 55
+seconds is honored for the ordinary acknowledgement, with a zero maintenance
+offer. Such callers need a correspondingly longer MCP client deadline.
 
 Clients that send neither field and older daemons that do not recognize the
 offer reply without an optional turn. A timeout can occur after the daemon

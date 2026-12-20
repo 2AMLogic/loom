@@ -952,6 +952,45 @@ fn prepare_reaps_a_finished_pr_worktree_on_a_residue_shadowed_branch() {
     assert_eq!(git(&repo, &["rev-parse", "refs/remotes/pr344"]), tip);
 }
 
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(private_workspace_fork)]
+fn prepare_reaps_only_the_finished_worktree_when_paths_have_the_same_display() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let _fork = fork_guard();
+    let f = RepoFixture::new();
+    f.prepare().unwrap();
+    let repo = f.root.join("repo");
+    let finished = f.root.join(OsStr::from_bytes(b"issue-344-\xff"));
+    let active = f.root.join("issue-344-\u{fffd}");
+    assert_eq!(finished.to_string_lossy(), active.to_string_lossy());
+    for (branch, path) in [("finished", &finished), ("active", &active)] {
+        let output = crate::test_git_helpers::git_out(
+            &repo,
+            &[
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                OsStr::new("-b"),
+                OsStr::new(branch),
+                path.as_os_str(),
+            ],
+        );
+        assert!(output.status.success(), "{:?}", output.stderr);
+    }
+    let outcome = repository::prepare_with_pr_lookup(
+        &f.root,
+        &f.args,
+        &|_, _, branch, _| branch == "finished",
+        &temp_base(),
+    )
+    .unwrap();
+    assert_eq!(outcome.reaped, vec![format!("{finished:?}")]);
+    assert!(!finished.exists());
+    assert!(active.is_dir());
+    assert_eq!(repository::current_branch(&active).unwrap().as_deref(), Some("active"));
+}
+
 /// `holding_worktree` resolves a residue-shadowed holder by the branch's
 /// true name, so a preparation refusing on it names the cure (#15027).
 #[test]

@@ -53,8 +53,9 @@ import {
 //     window (grace_secs, default 30) before returning the completed-cancel
 //     ack.
 //
-// Cancel can raise its ack timeout through `LOOM_DAEMON_IPC_TIMEOUT_MS`.
-// Dispatch uses that override within the budget reserved for the MCP reply.
+// Both calls honor a longer acknowledgement timeout configured through
+// `LOOM_DAEMON_IPC_TIMEOUT_MS`. Dispatch independently caps the optional
+// maintenance turn to fit the default MCP client deadline.
 
 /** Fixed headroom added on top of a cancel's grace window. */
 const CANCEL_TIMEOUT_BUFFER_MS = 30_000;
@@ -532,7 +533,7 @@ async function dispatchSweep(args: DispatchSweepArgs): Promise<
     const response = (await sendDaemonRequest({
       type: "DispatchSweep",
       payload: buildDispatchSweepPayload(args),
-    }, DISPATCH_IPC_TIMEOUT_MS)) as DaemonResponse;
+    }, Math.max(DISPATCH_IPC_TIMEOUT_MS, resolveDaemonIpcTimeoutMs()))) as DaemonResponse;
 
     if (response.type === "SweepDispatched") {
       const payload = (response as DispatchResponse).payload;

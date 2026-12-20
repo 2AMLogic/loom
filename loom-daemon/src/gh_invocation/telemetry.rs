@@ -296,6 +296,54 @@ enum Delivery {
     None,
 }
 
+impl Delivery {
+    fn publish(self, span: SpanRecord) {
+        match self {
+            Self::OpsSink => crate::observability::ops::emit_span(span),
+            Self::Journal(file) => {
+                if let Err(error) = Journal::for_context(&file).append_completed(span) {
+                    log::debug!("gh_invocation: span not journalled: {error}");
+                }
+            }
+            Self::None => {}
+        }
+    }
+}
+
+/// A caller with a wall-clock admission budget can defer the completed span
+/// without changing the chosen identity, parent, sampling or command result.
+/// Its reporter later publishes the sanitized span off the admission path.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DeferredSpans(std::sync::Arc<std::sync::Mutex<Vec<(Delivery, SpanRecord)>>>);
+
+impl DeferredSpans {
+    fn push(&self, delivery: Delivery, span: SpanRecord) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((delivery, span));
+    }
+
+    /// Direct launchers backfill through a fresh journal of completed spans.
+    /// Use that journal for ambient execution spans too, avoiding contention
+    /// with another writer to the original execution journal.
+    pub(crate) fn publish(self, mut journal: Option<&mut Vec<SpanRecord>>) {
+        let pending = std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for (delivery, span) in pending {
+            if let (Delivery::Journal(_), Some(records)) = (&delivery, journal.as_deref_mut()) {
+                records.push(span);
+            } else {
+                delivery.publish(span);
+            }
+        }
+    }
+}
+
 fn delivery(parent: &ParentContext) -> Delivery {
     if crate::observability::ops::spans_exported() {
         return Delivery::OpsSink;
@@ -729,25 +777,21 @@ impl InvocationSpan {
         if outcome.is_failure() {
             record_failure(&FailureRecord::from_span(&span, inv, outcome, exit_code));
         }
-        match &self.delivery {
-            Delivery::OpsSink => {
-                if exported(inv, outcome, billing, &self.context.span_id) {
-                    crate::observability::ops::emit_span(span);
-                } else {
-                    log::debug!(
-                        "gh_invocation: {} read {} not exported (1 in {} successful reads)",
-                        inv.operation.as_str(),
-                        self.invocation,
-                        read_sample_every()
-                    );
-                }
-            }
-            Delivery::Journal(file) => {
-                if let Err(e) = Journal::for_context(file).append_completed(span) {
-                    log::debug!("gh_invocation: span not journalled: {e}");
-                }
-            }
-            Delivery::None => {}
+        if self.delivery == Delivery::OpsSink
+            && !exported(inv, outcome, billing, &self.context.span_id)
+        {
+            log::debug!(
+                "gh_invocation: {} read {} not exported (1 in {} successful reads)",
+                inv.operation.as_str(),
+                self.invocation,
+                read_sample_every()
+            );
+            return;
+        }
+        if let Some(deferred) = &inv.deferred_spans {
+            deferred.push(self.delivery, span);
+        } else {
+            self.delivery.publish(span);
         }
     }
 }

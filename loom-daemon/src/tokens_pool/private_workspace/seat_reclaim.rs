@@ -157,6 +157,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -486,14 +487,14 @@ fn reclaim_scratch(
     outcome: &mut SeatReclaimOutcome,
 ) {
     // A checkout rooted at a scratch inventory directory owns its contents.
-    if root.join(".git").symlink_metadata().is_ok() {
+    if !matches!(metadata_if_present(&root.join(".git")), Ok(None)) {
         return;
     }
     let max_age_secs = max_age_secs.max(0);
     let mut candidates: Vec<PathBuf> = Vec::new();
     let cache = root.join("cache");
     if cache.symlink_metadata().is_ok_and(|meta| meta.is_dir())
-        && cache.join(".git").symlink_metadata().is_err()
+        && matches!(metadata_if_present(&cache.join(".git")), Ok(None))
     {
         if let Ok(entries) = std::fs::read_dir(&cache) {
             for entry in entries.flatten() {
@@ -531,8 +532,14 @@ fn reclaim_scratch(
             // Registered checkouts go through the Git worktree safety gates.
             // Preserve the candidate if it is or contains a checkout, or if
             // the registrations could not be read.
-            let Ok(registered) = worktrees.get_or_init(|| registered_worktree_paths(root)) else {
-                continue;
+            let registered = match worktrees.get_or_init(|| registered_worktree_paths(root)) {
+                Ok(paths) => paths,
+                Err(error) => {
+                    outcome
+                        .inspection_error
+                        .get_or_insert_with(|| error.to_string());
+                    continue;
+                }
             };
             if registered
                 .iter()
@@ -579,35 +586,56 @@ struct VolumeClone {
     is_primary: bool,
 }
 
+/// Missing entries are normal on a partially prepared volume. Any other
+/// metadata failure leaves the inventory unproven.
+fn metadata_if_present(path: &Path) -> anyhow::Result<Option<std::fs::Metadata>> {
+    match path.symlink_metadata() {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("inspect {}", path.display())),
+    }
+}
+
 /// Clone paths in the volume's primary and additional-clone layout, with
 /// their expected identity record paths. Excludes transient clone staging.
-fn volume_clone_paths(root: &Path) -> Vec<(PathBuf, PathBuf, bool)> {
+/// A partial directory listing must never stand in for the full inventory.
+fn volume_clone_paths(root: &Path) -> anyhow::Result<Vec<(PathBuf, PathBuf, bool)>> {
     let mut clones = Vec::new();
     let primary = root.join("repo");
-    if primary.is_dir() {
+    if let Some(metadata) = metadata_if_present(&primary)? {
+        anyhow::ensure!(metadata.is_dir(), "invalid primary clone directory");
         clones.push((primary, root.join("identity.json"), true));
     }
     let work = root.join("work");
     let identities = work.join(".identity");
-    if let Ok(entries) = std::fs::read_dir(&work) {
-        for entry in entries.flatten() {
+    if let Some(metadata) = metadata_if_present(&work)? {
+        anyhow::ensure!(metadata.is_dir(), "invalid additional clone directory");
+        for entry in std::fs::read_dir(&work).context("list additional clones")? {
+            let entry = entry.context("read additional clone entry")?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if entry.path().is_dir() && super::safe_segment(name) && !name.contains("..") {
+            if !super::safe_segment(name) || name.contains("..") {
+                continue;
+            }
+            let kind = entry
+                .file_type()
+                .context("inspect additional clone entry")?;
+            anyhow::ensure!(!kind.is_symlink(), "additional clone path is a symlink");
+            if kind.is_dir() {
                 clones.push((entry.path(), identities.join(format!("{name}.json")), false));
             }
         }
     }
-    clones
+    Ok(clones)
 }
 
 /// Worktree reaping and clone eviction require a recorded repository
 /// identity. Scratch protection can also use Git state from a clone whose
 /// identity record is missing or unreadable.
-fn volume_clones(root: &Path) -> Vec<VolumeClone> {
-    volume_clone_paths(root)
+fn volume_clones(root: &Path) -> anyhow::Result<Vec<VolumeClone>> {
+    Ok(volume_clone_paths(root)?
         .into_iter()
         .filter_map(|(path, identity_record, is_primary)| {
             let (repository, _) = repository::recorded_identity(&identity_record).ok()??;
@@ -618,20 +646,24 @@ fn volume_clones(root: &Path) -> Vec<VolumeClone> {
                 is_primary,
             })
         })
-        .collect()
+        .collect())
 }
 
 fn registered_worktree_paths(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
-    for (clone, identity, _) in volume_clone_paths(root) {
-        if !clone.join(".git").exists() && !identity.exists() {
+    for (clone, identity, _) in volume_clone_paths(root)? {
+        if metadata_if_present(&clone.join(".git"))?.is_none()
+            && metadata_if_present(&identity)?.is_none()
+        {
             continue;
         }
         for entry in repository::worktree_entries(&clone)? {
-            if let Ok(canonical) = entry.path.canonicalize() {
-                if canonical != entry.path {
-                    paths.push(canonical);
-                }
+            let canonical = entry
+                .path
+                .canonicalize()
+                .context("resolve registered worktree path")?;
+            if canonical != entry.path {
+                paths.push(canonical);
             }
             paths.push(entry.path);
         }
@@ -652,7 +684,14 @@ fn reap_merged_worktrees(
     now: DateTime<Utc>,
     outcome: &mut SeatReclaimOutcome,
 ) {
-    'pass: for recorded in volume_clones(root) {
+    let clones = match volume_clones(root) {
+        Ok(clones) => clones,
+        Err(error) => {
+            outcome.inspection_error = Some(error.to_string());
+            return;
+        }
+    };
+    'pass: for recorded in clones {
         let clone = CloneUnderInspection {
             root,
             path: &recorded.path,
@@ -763,8 +802,7 @@ fn inspect_entry(
             let removed = if args.admission_target.is_some() {
                 repository::reclaim_worktree(root, repo, &canonical)
             } else {
-                repository::git(repo, &["worktree", "remove", &path.display().to_string()])
-                    .map(|_| true)
+                repository::remove_worktree(repo, path, false).map(|()| true)
             };
             if matches!(removed, Ok(true)) {
                 outcome.worktrees_removed += 1;
@@ -833,7 +871,14 @@ fn evict_idle_trees(
             outcome.bytes += swept;
         }
     }
-    for clone in volume_clones(root) {
+    let clones = match volume_clones(root) {
+        Ok(clones) => clones,
+        Err(error) => {
+            outcome.inspection_error = Some(error.to_string());
+            return;
+        }
+    };
+    for clone in clones {
         if clone.is_primary
             || clone.path.strip_prefix(root).ok() == args.admission_target.as_deref()
         {
@@ -2437,7 +2482,13 @@ pub(super) fn maintenance_turn(
         clone_remove_after_secs,
         grace_secs,
     } = verb;
-    let auth = super::forge_auth::ExecAuth::resolve_before(workspace, &config.repository, deadline);
+    let credential_spans = crate::gh_invocation::telemetry::DeferredSpans::default();
+    let auth = super::forge_auth::ExecAuth::resolve_before(
+        workspace,
+        &config.repository,
+        deadline,
+        &credential_spans,
+    );
     let result = super::docker::seat_reclaim(
         config,
         max_age_secs,
@@ -2479,6 +2530,7 @@ pub(super) fn maintenance_turn(
         turn: turn.clone(),
         elapsed: started.elapsed(),
         window,
+        credential_spans,
     });
     if let Some(error) = refusal {
         return Err(error);
@@ -2493,6 +2545,7 @@ pub(super) struct AdmissionReport {
     turn: MaintenanceTurn,
     elapsed: Duration,
     window: Duration,
+    credential_spans: crate::gh_invocation::telemetry::DeferredSpans,
 }
 
 impl AdmissionReport {
@@ -2509,7 +2562,12 @@ impl AdmissionReport {
             turn,
             elapsed,
             window,
+            credential_spans,
         } = self;
+        credential_spans.publish(match &mut spans {
+            SeatSpans::Journal(records) => Some(records),
+            SeatSpans::Ops => None,
+        });
         let (bytes, scratch_removed, worktrees_removed, trees_removed, clones_removed) =
             freed(turn.ran());
         spans.emit(|| {
@@ -3125,6 +3183,98 @@ mod tests {
     }
 
     #[test]
+    fn scratch_reclaim_preserves_directories_when_additional_clones_cannot_be_listed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (clone, _, _) = volume.additional_clone("extra");
+        let checkout = volume.root.join("issue-42");
+        raw_git(
+            &clone,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                "--lock",
+                checkout.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(checkout.join("draft"), "untracked work").unwrap();
+        let directory = volume.root.join("cache/judge-43");
+        std::fs::create_dir(&directory).unwrap();
+        let now = Utc::now() + Duration::days(2);
+        let work = volume.root.join("work");
+        let original = work.metadata().unwrap().permissions();
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o111)).unwrap();
+        // A privileged test runner can still list a traversal-only directory.
+        // Exercise another unproven layout in that case, keeping the same
+        // locked checkout and Git backreference reachable throughout.
+        if work.read_dir().is_ok() {
+            std::fs::set_permissions(&work, original.clone()).unwrap();
+            let moved = volume.root.join("work-real");
+            std::fs::rename(&work, &moved).unwrap();
+            std::os::unix::fs::symlink(moved, &work).unwrap();
+        }
+        let mut outcomes = Vec::new();
+        for admission_target in [None, Some(PathBuf::from("repo"))] {
+            let scratch_file = volume.root.join("cache/builder-44");
+            std::fs::write(&scratch_file, "scratch").unwrap();
+            let mut settings = args(86_400, 3600);
+            settings.admission_target = admission_target;
+            outcomes.push(seat_reclaim(&volume.root, &settings, &|_, _, _, _| PrAtHead::NoPr, now));
+        }
+        std::fs::set_permissions(&work, original).unwrap();
+        for outcome in outcomes {
+            let outcome = outcome.unwrap();
+            assert_eq!(outcome.scratch_removed, 1, "{outcome:?}");
+            assert!(outcome.inspection_error.is_some(), "{outcome:?}");
+        }
+        assert_eq!(std::fs::read_to_string(checkout.join("draft")).unwrap(), "untracked work");
+        assert!(directory.is_dir(), "an incomplete inventory must preserve directory candidates");
+    }
+
+    #[test]
+    fn scratch_reclaim_preserves_checkout_when_git_silently_omits_its_registration() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let checkout = volume.root.join("issue-42");
+        raw_git(
+            &volume.repo(),
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                "--lock",
+                checkout.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(checkout.join("draft"), "untracked work").unwrap();
+        let admin = volume.repo().join(".git/worktrees");
+        let original = admin.metadata().unwrap().permissions();
+        std::fs::set_permissions(&admin, std::fs::Permissions::from_mode(0o111)).unwrap();
+        if admin.read_dir().is_ok() {
+            // Root can list a traversal-only directory. A symlinked admin
+            // directory is another layout whose registrations are unproven.
+            std::fs::set_permissions(&admin, original.clone()).unwrap();
+            let moved = volume.repo().join(".git/worktrees-real");
+            std::fs::rename(&admin, &moved).unwrap();
+            std::os::unix::fs::symlink(moved, &admin).unwrap();
+        } else {
+            let list = raw_git(&volume.repo(), &["worktree", "list", "--porcelain"]);
+            assert!(!list.contains("issue-42"), "Git silently omitted the registration");
+        }
+        let mut outcome = SeatReclaimOutcome::default();
+        reclaim_scratch(&volume.root, 86_400, Utc::now() + Duration::days(2), &mut outcome);
+        std::fs::set_permissions(&admin, original).unwrap();
+        assert_eq!(outcome.scratch_removed, 0);
+        assert!(outcome.inspection_error.is_some(), "{outcome:?}");
+        assert_eq!(std::fs::read_to_string(checkout.join("draft")).unwrap(), "untracked work");
+    }
+
+    #[test]
     fn a_dirty_seat_still_reclaims_its_scratch() {
         let _fork = super::super::tests::fork_guard();
         let volume = Volume::new();
@@ -3294,6 +3444,55 @@ mod tests {
         assert!(!relative(root, &one).contains('\u{fffd}'));
         let valid = "cache/judge-42-\u{fffd}";
         assert_eq!(relative(root, &root.join(valid)), valid);
+    }
+
+    #[test]
+    fn reclaim_removes_the_proven_non_utf8_checkout_and_preserves_its_display_twin() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let _fork = super::super::tests::fork_guard();
+        for admission_target in [None, Some(PathBuf::from("repo"))] {
+            let volume = Volume::new();
+            let published = volume.worktree("published", true);
+            let active = volume.worktree("active", true);
+            let original = volume.root.join(OsStr::from_bytes(b"linked-\xff"));
+            let twin = volume.root.join("linked-\u{fffd}");
+            assert_eq!(original.to_string_lossy(), twin.to_string_lossy());
+            for (from, to) in [(&published, &original), (&active, &twin)] {
+                let output = crate::test_git_helpers::git_out(
+                    &volume.repo(),
+                    &[
+                        OsStr::new("worktree"),
+                        OsStr::new("move"),
+                        from.as_os_str(),
+                        to.as_os_str(),
+                    ],
+                );
+                assert!(output.status.success(), "{:?}", output.stderr);
+            }
+            let mut settings = args(86_400, 3600);
+            settings.admission_target = admission_target;
+            let outcome = seat_reclaim(
+                &volume.root,
+                &settings,
+                &|_, _, branch, _| {
+                    if branch == "feature/published" {
+                        PrAtHead::Merged(merged_days_ago(30))
+                    } else {
+                        PrAtHead::Open
+                    }
+                },
+                Utc::now(),
+            )
+            .unwrap();
+            assert_eq!(outcome.worktrees_removed, 1, "{outcome:?}");
+            assert!(!original.exists());
+            assert!(twin.join("active").is_file());
+            assert!(repository::worktree_entries(&volume.repo())
+                .unwrap()
+                .iter()
+                .any(|entry| entry.path == twin));
+        }
     }
 
     #[test]
@@ -6510,6 +6709,23 @@ exec sleep 15
     #[serial_test::serial]
     fn a_config_cache_miss_after_the_idle_check_does_not_delay_the_turn() {
         use crate::env_test_support::EnvGuard;
+        // The PATH shim is scoped to this child. Other real-Git tests in
+        // the parent process must never see its temporary executable.
+        const CHILD: &str = "LOOM_TEST_SLOW_CONFIG_GIT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tokens_pool::private_workspace::seat_reclaim::tests::a_config_cache_miss_after_the_idle_check_does_not_delay_the_turn", "--nocapture"])
+                .env(CHILD, "1")
+                .output().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let _env = no_window_env();
         let (temp, workspace, dir) = maintenance_fixture(Some(1));
         let admission = AdmissionWindow::new(&workspace);

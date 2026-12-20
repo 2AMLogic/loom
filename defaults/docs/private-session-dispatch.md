@@ -384,7 +384,9 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   to its ordinary dispatch timeout. The MCP tool offers up to 25 seconds for
   maintenance and receives a single reply, within its default client's
   60-second deadline. A larger ordinary acknowledgement budget reduces the
-  MCP offer. Legacy clients skip the optional turn. Every admission still
+  MCP offer. An explicit timeout above 55 seconds is honored with a zero
+  maintenance offer. The client needs a deadline large enough for that
+  acknowledgement. Legacy clients skip the optional turn. Every admission still
   has to settle any earlier launch.
 - **Recoverable.** Admission keeps the queued job's clone out of tree and
   whole-clone eviction. Reclaim's Git checks disable optional index locks.
@@ -394,7 +396,8 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   reserved by Loom and leaves unmarked directories alone. Worktrees with
   uninitialized submodules remain eligible. Reclaim preserves populated
   submodules and local changes. Scratch reclaim leaves registered worktrees
-  and their containing directories for the Git-aware reap.
+  and their containing directories for the Git-aware reap. It preserves
+  directory candidates if clone or Git registration enumeration is incomplete.
 - **Paced.** A walk or opted-in admission reserves the seat's next eligible
   time in `seat-maintenance.json` under the seat lease before the verb runs.
   At completion the full cooldown starts. The workspace that initiated
@@ -405,10 +408,11 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   reclaim exec, the cooldown applies only to admissions. An idle walk can
   still run the periodic verb on that image. Admission skips optional
   maintenance when it cannot read or reserve the seat's turn.
-- **Telemetry.** Admission reports the turn and its individual removals
-  independently of job preparation. With OTLP enabled, `accounts session job`
-  and named `session-exec host` release the seat before waiting for reporting
-  to finish and draining the per-seat queue, including when preparation fails.
+- **Telemetry.** Admission reports the turn, its individual removals and
+  maintenance credential lookup spans off the preparation path. With OTLP
+  enabled, `accounts session job` and named `session-exec host` queue ops
+  records through a background journal writer and release the seat before
+  waiting for reporting and export, including when preparation fails.
   Unsent spans stay queued for the next enabled job in that workspace. A direct launcher
   that prepares a seat before replacing its process journals the completed
   spans for daemon backfill.

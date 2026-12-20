@@ -10,6 +10,7 @@
  */
 
 import { describe, expect, it, vi } from "vitest";
+import * as daemon from "../shared/daemon.js";
 import { buildDispatchSweepPayload } from "./sweep-dispatch-payload.js";
 import {
   extractRuntimeRejection,
@@ -17,6 +18,7 @@ import {
   formatRuntimeRejection,
   formatStructuredError,
   formatSweepKind,
+  handleSweepTool,
   sweepTools,
   type SweepKind,
   type RuntimeRejection,
@@ -218,6 +220,31 @@ describe("buildDispatchSweepPayload", () => {
       const payload = buildDispatchSweepPayload({ kind: { type: "Issue", value: 7 } });
       expect(payload.maintenance_budget_secs).toBe(budget);
     } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+describe("dispatch_sweep acknowledgement timeout", () => {
+  it.each([
+    ["", 55_000, 25],
+    ["40000", 55_000, 15],
+    ["90000", 90_000, 0],
+  ])("honors the ordinary acknowledgement override %s", async (override, timeout, budget) => {
+    vi.stubEnv("LOOM_DAEMON_IPC_TIMEOUT_MS", override);
+    const request = vi.spyOn(daemon, "sendDaemonRequest").mockResolvedValue({
+      type: "SweepDispatched",
+      payload: { sweep_id: "accepted", pid: 123, token_name: "fixture", log_path: "fixture.log" },
+    });
+    try {
+      const [{ text }] = await handleSweepTool("dispatch_sweep", { kind: { Issue: 42 } });
+      expect(request).toHaveBeenCalledWith(expect.objectContaining({
+        type: "DispatchSweep",
+        payload: expect.objectContaining({ maintenance_budget_secs: budget }),
+      }), timeout);
+      expect(text).toContain("Sweep ID:   accepted");
+    } finally {
+      request.mockRestore();
       vi.unstubAllEnvs();
     }
   });
