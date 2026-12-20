@@ -6415,14 +6415,23 @@ fn direct_worker_admission_journals_its_spans_without_an_ops_sink() {
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
-    assert_eq!(journals.len(), 1);
-    let spans = Journal::from_path(journals[0].clone()).completed().unwrap();
+    assert_eq!(journals.len(), 2);
+    let spans: Vec<_> = journals
+        .into_iter()
+        .flat_map(|path| Journal::from_path(path).completed().unwrap())
+        .collect();
     assert_eq!(spans.len(), 4);
-    assert_eq!(spans[0].name, SpanName::SeatReclaim);
-    assert_eq!(spans[0].attributes["loom.seat_reclaim.trigger"], "admission");
-    assert_eq!(spans[0].attributes["loom.seat_reclaim.outcome"], "reclaimed");
-    assert_eq!(spans[3].name, SpanName::ReaperRemoval);
-    assert_eq!(spans[3].attributes["loom.reaper.removal.path"], "cache/doctor-42");
+    let attempt = spans
+        .iter()
+        .find(|span| span.name == SpanName::SeatReclaim)
+        .unwrap();
+    assert_eq!(attempt.attributes["loom.seat_reclaim.trigger"], "admission");
+    assert_eq!(attempt.attributes["loom.seat_reclaim.outcome"], "reclaimed");
+    let removal = spans
+        .iter()
+        .find(|span| span.name == SpanName::ReaperRemoval)
+        .unwrap();
+    assert_eq!(removal.attributes["loom.reaper.removal.path"], "cache/doctor-42");
 }
 
 #[test]

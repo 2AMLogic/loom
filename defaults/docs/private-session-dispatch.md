@@ -254,9 +254,11 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   mirror alternate) intact; each eviction is exported as a typed
   `reaper.removal` span (`kind = "tree"`, path `work/<slug>`, freed `bytes`)
   and folded into `PHASE_RECLAIM`. The next `prepare_target` on that clone
-  re-materializes the working tree from `.git` before running
-  `clean_worktrees`, while `accounts session recover` and `accounts session
-  rebind` treat an evicted clone as clean.
+  restores missing paths from the index, preserving staged changes and
+  surviving working-tree edits for the usual dirty-worktree check. A path
+  obstruction leaves the eviction marker in place so preparation can be
+  retried after recovery. Both `accounts session recover` and `accounts session
+  rebind` ignore the missing files left by eviction.
 - **Whole idle clone removal** (#16145). An additional clone whose tree an
   earlier pass evicted (`.git/info/loom-tree-evicted` still present) and whose
   last preparation is older still — at least
@@ -267,9 +269,10 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   and its `work/.identity/<slug>.json` record with it. The same cleanliness
   gates as the tree eviction apply first (no linked worktree, dirty files,
   unpublished branch, stranded detached commit or stash). Whole removal also
-  requires every commit reachable from local refs, including tags, to be
-  reachable from an origin remote-tracking ref. A clone with unpublished
-  ref history is kept whole with the reason `unpushed commits on local refs`.
+  requires every object reachable from local refs to be reachable from an
+  origin remote-tracking ref. This includes directly tagged blobs and trees
+  and annotated tag objects. Reclaim keeps the clone when it cannot verify
+  publication and reports `unpushed objects on local refs` when the sets differ.
   Removal renames the clone to a fresh `work/.removing-*` directory, then
   drops the record and deletes the directory. After an interruption the seat
   can clone again, and future removals use their own staging directories.
@@ -439,7 +442,8 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   acknowledging the flush. A journal failure or writer timeout is logged.
   Persisted spans the exporter cannot send stay queued for the next enabled
   job in that workspace. A direct launcher that prepares a seat
-  before replacing its process journals the completed spans for daemon backfill.
+  before replacing its process journals the attempt and aggregate counts for
+  daemon backfill, then writes removal spans in size-bounded journal files.
 - **Stopped seats stay operator-triggered.** Nothing here starts a container,
   execs into one that is down, or touches its volume: the walk still skips a
   stopped seat `skip(stopped)` and a present-but-exited one `skip(not-idle)`,

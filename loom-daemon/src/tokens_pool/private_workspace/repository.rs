@@ -418,12 +418,7 @@ fn git_envs(
         .context("workspace Git returned invalid text")
 }
 
-fn git_output(
-    root: &Path,
-    args: &[impl AsRef<OsStr>],
-    add: &[(String, String)],
-    strip: &[&str],
-) -> Result<Vec<u8>> {
+fn workspace_git(root: &Path) -> Command {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -434,9 +429,19 @@ fn git_output(
             "-c",
             "credential.helper=!loom-daemon private-workspace credential",
         ])
-        .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
+    command
+}
+
+fn git_output(
+    root: &Path,
+    args: &[impl AsRef<OsStr>],
+    add: &[(String, String)],
+    strip: &[&str],
+) -> Result<Vec<u8>> {
+    let mut command = workspace_git(root);
+    command.args(args);
     for (name, value) in add {
         command.env(name, value);
     }
@@ -1082,22 +1087,34 @@ pub(super) fn ahead_of_origin(repo: &Path, revision: &str) -> Result<u64> {
         .context("workspace Git returned a non-numeric ahead count")
 }
 
-/// Before deleting the Git database, check commits reached by every ref,
-/// including tags and other refs outside the branch and detached-HEAD checks.
-pub(super) fn has_unpublished_ref_commits(repo: &Path) -> Result<bool> {
-    let commits = git(
-        repo,
-        &[
+/// The objects reachable from all refs (and HEAD) include every object
+/// reachable from origin's tracking refs. Under the seat lease, equal counts
+/// prove the two sets are identical, including directly tagged blobs and trees
+/// and annotated tag objects. A negative commit walk alone cannot prove that.
+pub(super) fn has_unpublished_ref_objects(repo: &Path) -> Result<bool> {
+    let count = |revisions: &[&str]| -> Result<u64> {
+        let mut args = vec![
             "--no-replace-objects",
             "rev-list",
-            "--max-count=1",
-            "--all",
-            "--not",
-            "--remotes=origin",
-        ],
-    )?;
-    Ok(!commits.trim().is_empty())
+            "--use-bitmap-index",
+            "--objects",
+            "--count",
+        ];
+        args.extend_from_slice(revisions);
+        git(repo, &args)?
+            .trim()
+            .parse()
+            .context("workspace Git returned a non-numeric object count")
+    };
+    // A clean clone normally needs only a short difference walk. Without
+    // bitmaps Git can include an explicitly tagged blob even when origin
+    // reaches it via a commit, so confirm a nonempty difference exactly.
+    if count(&["--max-count=1", "--all", "--not", "--remotes=origin"])? == 0 {
+        return Ok(false);
+    }
+    Ok(count(&["--all"])? != count(&["--remotes=origin"])?)
 }
+
 /// The clone paths a `recover` call acts on. Unlike `additional_paths` this
 /// never creates anything: a clone that was never materialized has nothing
 /// to recover.
@@ -1293,16 +1310,36 @@ pub(super) fn is_tree_evicted(repo: &Path) -> bool {
     repo.join(TREE_EVICTED_MARKER).is_file()
 }
 
-/// Re-materialize an idle clone's working tree if `seat-reclaim` evicted it
-/// (#16005). Restores tracked files from `HEAD` without touching untracked
-/// files, then clears the marker before [`clean_worktrees`] runs.
+/// Restore only missing index entries. A writer may have recreated files or
+/// staged changes since eviction. Leave both versions for the normal dirty
+/// check, and keep the marker if an obstruction makes restoration incomplete.
 fn restore_evicted_tree(repo: &Path) -> Result<()> {
     if !is_tree_evicted(repo) {
         return Ok(());
     }
-    if git(repo, &["rev-parse", "--verify", "HEAD"]).is_ok() {
-        git(repo, &["checkout", "--force", "HEAD"])?;
-    }
+    // Stream literal path bytes to Git: a full eviction can exceed argv
+    // limits, and a tracked filename need not be UTF-8. Without --force,
+    // checkout-index refuses obstructions, including a symlinked parent.
+    let mut listing = workspace_git(repo)
+        .args(["ls-files", "--deleted", "-z"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let paths = listing
+        .stdout
+        .take()
+        .context("open list of evicted paths")?;
+    let restored = workspace_git(repo)
+        .args(["checkout-index", "--stdin", "-z"])
+        .stdin(paths)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let listed = listing.wait()?;
+    anyhow::ensure!(
+        listed.success() && restored?.success(),
+        "could not restore missing indexed paths; preserve the clone and resolve the obstruction"
+    );
     match std::fs::remove_file(repo.join(TREE_EVICTED_MARKER)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),

@@ -69,6 +69,56 @@ enum Entry {
     },
 }
 
+/// Backfill journals for a producer whose completed spans can exceed one
+/// file. Each flush publishes a fresh journal under one lock and sync.
+pub(crate) struct CompletedJournals<'a> {
+    dir: &'a Path,
+    prefix: &'a str,
+    pending: Vec<u8>,
+}
+
+impl<'a> CompletedJournals<'a> {
+    pub(crate) fn new(dir: &'a Path, prefix: &'a str) -> Self {
+        Self {
+            dir,
+            prefix,
+            pending: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, record: SpanRecord) -> Result<()> {
+        record.validate().map_err(anyhow::Error::msg)?;
+        let mut line = serde_json::to_vec(&Entry::Completed(record.bounded()))?;
+        line.push(b'\n');
+        anyhow::ensure!(line.len() <= MAX_ENTRY_BYTES, "trace journal entry exceeds bound");
+        if (self.pending.len() + line.len()) as u64 > MAX_JOURNAL_BYTES {
+            let full = std::mem::replace(&mut self.pending, line);
+            return self.write(&full);
+        }
+        self.pending.extend_from_slice(&line);
+        Ok(())
+    }
+
+    pub(crate) fn flush(&mut self) -> Result<()> {
+        let batch = std::mem::take(&mut self.pending);
+        if batch.is_empty() {
+            return Ok(());
+        }
+        self.write(&batch)
+    }
+
+    fn write(&self, batch: &[u8]) -> Result<()> {
+        let path = self
+            .dir
+            .join(format!("{}-{}.jsonl", self.prefix, uuid::Uuid::new_v4()));
+        let mut file = Journal::from_path(path).lock()?;
+        anyhow::ensure!(file.metadata()?.len() == 0, "trace journal already exists");
+        file.write_all(batch)?;
+        file.sync_data()?;
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Journal {
     path: PathBuf,
@@ -411,30 +461,6 @@ impl Journal {
         let mut file = self.lock()?;
         Self::append(&mut file, &Entry::Completed(record.bounded()))
     }
-    /// Append a producer's completed spans under one lock and sync.
-    pub(crate) fn append_completed_batch(&self, records: Vec<SpanRecord>) -> Result<()> {
-        let mut bytes = Vec::new();
-        for record in records {
-            record.validate().map_err(anyhow::Error::msg)?;
-            let start = bytes.len();
-            serde_json::to_writer(&mut bytes, &Entry::Completed(record.bounded()))?;
-            bytes.push(b'\n');
-            anyhow::ensure!(
-                bytes.len() - start <= MAX_ENTRY_BYTES && bytes.len() as u64 <= MAX_JOURNAL_BYTES,
-                "trace journal batch exceeds bounds"
-            );
-        }
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        let mut file = self.lock()?;
-        let size = file.seek(SeekFrom::End(0))?;
-        anyhow::ensure!(size + bytes.len() as u64 <= MAX_JOURNAL_BYTES, "trace journal full");
-        file.write_all(&bytes)?;
-        file.sync_data()?;
-        Ok(())
-    }
-
     pub fn has_checkpoint_observations(&self) -> Result<bool> {
         let mut file = self.lock()?;
         Ok(Self::entries(&mut file)?.iter().any(|entry| matches!(entry, Entry::Completed(span) if span.attributes.get("loom.timing_source").is_some_and(|v| matches!(v.as_str(), "checkpoint_write_observed" | "owned_start_checkpoint_completion")))))

@@ -1117,8 +1117,8 @@ fn clone_preserve_reason(
     if let Some(reason) = worktrees.preserve_reason(path, RemovalRoot::Clone)? {
         return Ok(Some(format!("{reason} ({rel})")));
     }
-    if whole_clone && repository::has_unpublished_ref_commits(path)? {
-        return Ok(Some(format!("unpushed commits on local refs ({rel})")));
+    if whole_clone && repository::has_unpublished_ref_objects(path)? {
+        return Ok(Some(format!("unpushed objects on local refs ({rel})")));
     }
     Ok(None)
 }
@@ -1669,12 +1669,12 @@ impl SeatReclaimReport {
     }
 }
 
-enum SeatSpans {
+enum SeatSpans<'a> {
     Ops,
-    Journal(Vec<crate::telemetry::trace::SpanRecord>),
+    Journal(crate::telemetry::trace::journal::CompletedJournals<'a>),
 }
 
-impl SeatSpans {
+impl SeatSpans<'_> {
     fn emit(
         &mut self,
         build: impl FnOnce() -> crate::telemetry::trace::SpanRecord,
@@ -1687,9 +1687,21 @@ impl SeatSpans {
         let trace_id = span.context.trace_id.clone();
         match self {
             Self::Ops => ops::emit_span(span),
-            Self::Journal(records) => records.push(span),
+            Self::Journal(writer) => {
+                if let Err(error) = writer.push(span) {
+                    log::warn!("could not journal seat reclaim span: {error}");
+                }
+            }
         }
         Some(trace_id)
+    }
+
+    fn flush(&mut self) {
+        if let Self::Journal(writer) = self {
+            if let Err(error) = writer.flush() {
+                log::warn!("could not journal seat reclaim spans: {error}");
+            }
+        }
     }
 }
 
@@ -1712,7 +1724,7 @@ fn report_seat_with_spans(
     account: &str,
     outcome: &SeatReclaimOutcome,
     elapsed: std::time::Duration,
-    spans: &mut SeatSpans,
+    spans: &mut SeatSpans<'_>,
 ) {
     use crate::observability::ops::reaper;
 
@@ -1770,6 +1782,8 @@ fn report_seat_with_spans(
             Utc::now(),
         )
     });
+    // Commit the attempt and aggregate counts before writing any item detail.
+    spans.flush();
     for item in &outcome.removed {
         let mut line = item.describe();
         let removal = item.removal();
@@ -2684,7 +2698,9 @@ impl AdmissionReport {
     fn publish(self, journal_dir: Option<&Path>) {
         use crate::observability::ops::reaper;
         let mut spans = match journal_dir {
-            Some(_) => SeatSpans::Journal(Vec::new()),
+            Some(dir) => SeatSpans::Journal(
+                crate::telemetry::trace::journal::CompletedJournals::new(dir, "seat-admission"),
+            ),
             None => SeatSpans::Ops,
         };
 
@@ -2696,10 +2712,15 @@ impl AdmissionReport {
             window,
             credential_spans,
         } = self;
-        credential_spans.publish(match &mut spans {
-            SeatSpans::Journal(records) => Some(records),
-            SeatSpans::Ops => None,
-        });
+        if journal_dir.is_some() {
+            let mut credentials = Vec::new();
+            credential_spans.publish(Some(&mut credentials));
+            for record in credentials {
+                spans.emit(|| record);
+            }
+        } else {
+            credential_spans.publish(None);
+        }
         let (bytes, scratch_removed, worktrees_removed, trees_removed, clones_removed) =
             freed(turn.ran());
         spans.emit(|| {
@@ -2749,13 +2770,7 @@ impl AdmissionReport {
             }
             MaintenanceTurn::Off | MaintenanceTurn::Recent => unreachable!("no turn was taken"),
         }
-        if let (Some(dir), SeatSpans::Journal(records)) = (journal_dir, spans) {
-            let path = dir.join(format!("seat-admission-{}.jsonl", uuid::Uuid::new_v4()));
-            let journal = crate::telemetry::trace::journal::Journal::from_path(path);
-            if let Err(error) = journal.append_completed_batch(records) {
-                log::warn!("could not journal seat reclaim spans: {error}");
-            }
-        }
+        spans.flush();
     }
 }
 
@@ -2968,6 +2983,83 @@ mod tests {
 
     fn merged_days_ago(days: i64) -> String {
         (Utc::now() - Duration::days(days)).to_rfc3339()
+    }
+
+    #[test]
+    fn direct_admission_journal_rollover_preserves_the_attempt_and_each_removal() {
+        use crate::telemetry::trace::journal::{Journal, MAX_JOURNAL_BYTES};
+        use crate::telemetry::trace::SpanName;
+
+        let dir = tempfile::tempdir().unwrap();
+        let count = 50_000;
+        let removed = (0..count)
+            .map(|i| RemovedItem {
+                kind: "scratch".into(),
+                path: format!("cache/doctor-{i}"),
+                branch: None,
+                tip: None,
+                bytes: Some(1),
+            })
+            .collect();
+        let outcome = SeatReclaimOutcome {
+            scratch_removed: count,
+            scratch_scanned: count,
+            scratch_bytes: count as u64,
+            bytes: count as u64,
+            removed,
+            ..Default::default()
+        };
+        let report = AdmissionReport {
+            account: "seat-a".into(),
+            image: None,
+            turn: MaintenanceTurn::Ran(Arc::new(outcome)),
+            elapsed: std::time::Duration::from_millis(100),
+            window: std::time::Duration::from_secs(1),
+            credential_spans: Default::default(),
+        };
+        report.publish(Some(dir.path()));
+
+        let mut attempts = 0;
+        let mut passes = 0;
+        let mut item_journals = 0;
+        let mut seen = vec![false; count];
+        for entry in dir.path().read_dir().unwrap() {
+            let entry = entry.unwrap();
+            assert!(entry.metadata().unwrap().len() <= MAX_JOURNAL_BYTES);
+            let spans = Journal::from_path(entry.path()).completed().unwrap();
+            if spans
+                .iter()
+                .any(|span| span.name == SpanName::ReaperRemoval)
+            {
+                item_journals += 1;
+                assert!(spans
+                    .iter()
+                    .all(|span| span.name == SpanName::ReaperRemoval));
+            }
+            for span in spans {
+                match span.name {
+                    SpanName::SeatReclaim => {
+                        attempts += 1;
+                        assert_eq!(
+                            span.attributes["loom.seat_reclaim.scratch_removed"],
+                            count.to_string()
+                        );
+                        assert_eq!(span.attributes["loom.seat_reclaim.trigger"], "admission");
+                    }
+                    SpanName::ReaperPass => passes += 1,
+                    SpanName::ReaperRemoval => {
+                        let path = &span.attributes["loom.reaper.removal.path"];
+                        let index: usize =
+                            path.strip_prefix("cache/doctor-").unwrap().parse().unwrap();
+                        assert!(!std::mem::replace(&mut seen[index], true), "duplicate {path}");
+                    }
+                    name => panic!("unexpected span {name:?}"),
+                }
+            }
+        }
+        assert_eq!((attempts, passes), (1, 2));
+        assert!(item_journals > 1);
+        assert!(seen.into_iter().all(|found| found));
     }
 
     // ===================================================================
@@ -5436,6 +5528,60 @@ mod tests {
     }
 
     #[test]
+    fn preparation_after_admission_eviction_preserves_worktree_and_index_edits() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (clone, record, remote) = volume.additional_clone("sibling");
+        let now = Utc::now();
+        set_mtime(&record, now - Duration::days(31));
+        let mut options = args(0, 0);
+        options.admission_target = Some("repo".into());
+        let reclaim = |options: &SeatReclaimArgs| {
+            seat_reclaim(&volume.root, options, &|_, _, _, _| PrAtHead::NoPr, now).unwrap()
+        };
+        assert_eq!(reclaim(&options).trees_removed, 1);
+
+        std::fs::write(clone.join("fixture"), "staged draft").unwrap();
+        raw_git(&clone, &["add", "fixture"]);
+        std::fs::write(clone.join("fixture"), "more recent edit").unwrap();
+        options.admission_target = Some("work/sibling".into());
+        assert_eq!(reclaim(&options).clones_removed, 0);
+        let prepare = repository::PrepareArgs {
+            repository: remote.to_str().unwrap().into(),
+            slug: Some("sibling".into()),
+            ..volume.primary_args()
+        };
+        let result = repository::prepare(&volume.root, &prepare);
+        assert_eq!(std::fs::read_to_string(clone.join("fixture")).unwrap(), "more recent edit");
+        assert_eq!(raw_git(&clone, &["show", ":fixture"]), "staged draft");
+        assert!(clone.join("src/lib.rs").is_file(), "missing indexed paths were restored");
+        assert!(result.unwrap_err().to_string().contains("dirty"));
+    }
+
+    #[test]
+    fn preparation_after_admission_eviction_retains_an_obstructing_parent() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (clone, _, remote) = volume.additional_clone("sibling");
+        repository::evict_working_tree(&clone, &repository::working_tree_entries(&clone).unwrap())
+            .unwrap();
+        // A new file occupies the directory Git needs to restore src/lib.rs.
+        std::fs::write(clone.join("src"), "save this file").unwrap();
+        let prepare = repository::PrepareArgs {
+            repository: remote.to_str().unwrap().into(),
+            slug: Some("sibling".into()),
+            ..volume.primary_args()
+        };
+        let result = repository::prepare(&volume.root, &prepare);
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(clone.join("src")).unwrap(), "save this file");
+        assert!(repository::is_tree_evicted(&clone), "incomplete restoration must be retried");
+        std::fs::rename(clone.join("src"), volume.root.join("rescued")).unwrap();
+        repository::prepare(&volume.root, &prepare).unwrap();
+        assert!(clone.join("src/lib.rs").is_file());
+    }
+
+    #[test]
     fn bounded_admission_reaps_only_clean_finished_linked_worktrees() {
         let _fork = super::super::tests::fork_guard();
         let volume = Volume::new();
@@ -5550,7 +5696,7 @@ mod tests {
         set_mtime(&record, now - Duration::days(31));
         let second = reclaim();
         assert_eq!(second.clones_removed, 0, "{second:?}");
-        assert_eq!(second.clones_preserved, ["unpushed commits on local refs (work/sibling)"]);
+        assert_eq!(second.clones_preserved, ["unpushed objects on local refs (work/sibling)"]);
         assert_eq!(tagged_commit(), draft);
         assert!(record.is_file());
 
@@ -5563,8 +5709,48 @@ mod tests {
             ],
         );
         raw_git(&sibling, &["fetch", "origin"]);
+        assert_eq!(reclaim().clones_removed, 0, "the local tag annotation is still unpublished");
+        raw_git(&sibling, &["tag", "-d", "draft"]);
         let published = reclaim();
         assert_eq!(published.clones_removed, 1, "{published:?}");
+    }
+
+    #[test]
+    fn whole_clone_reclaim_checks_blob_and_tree_tags_against_origin_objects() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (clone, record, remote) = volume.additional_clone("sibling");
+        std::fs::write(clone.join("draft"), "only copy").unwrap();
+        raw_git(&clone, &["add", "draft"]);
+        let tree = raw_git(&clone, &["write-tree"]);
+        let blob = raw_git(&clone, &["rev-parse", ":draft"]);
+        raw_git(&clone, &["tag", "draft-blob", &blob]);
+        raw_git(&clone, &["tag", "draft-tree", &tree]);
+        raw_git(&clone, &["reset", "--", "draft"]);
+        std::fs::remove_file(clone.join("draft")).unwrap();
+        let now = Utc::now();
+        set_mtime(&record, now - Duration::days(31));
+        let mut options = args(0, 0);
+        options.admission_target = Some("repo".into());
+        let reclaim =
+            || seat_reclaim(&volume.root, &options, &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
+        assert_eq!(reclaim().trees_removed, 1);
+        assert_eq!(reclaim().clones_removed, 0);
+        assert_eq!(raw_git(&clone, &["show", "draft-blob"]), "only copy");
+
+        raw_git(&clone, &["tag", "-d", "draft-blob"]);
+        raw_git(&clone, &["repack", "-adb"]);
+        assert_eq!(reclaim().clones_removed, 0, "the tree tag alone retains the clone");
+        assert_eq!(raw_git(&clone, &["show", "draft-tree:draft"]), "only copy");
+        raw_git(&clone, &["tag", "draft-blob", &blob]);
+        raw_git(&clone, &["tag", "-d", "draft-tree"]);
+        assert_eq!(reclaim().clones_removed, 0, "the blob tag alone retains the clone");
+
+        raw_git(&clone, &["tag", "draft-tree", &tree]);
+        crate::test_git_helpers::commit_file(&remote, "draft", "only copy", "publish the draft");
+        raw_git(&clone, &["fetch", "origin"]);
+        assert_eq!(raw_git(&clone, &["rev-parse", "origin/main^{tree}"]), tree);
+        assert_eq!(reclaim().clones_removed, 1, "origin now reaches both objects");
     }
 
     #[test]
