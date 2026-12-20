@@ -140,6 +140,10 @@ while [ "$1" != -- ]; do
     shift
 done
 shift
+if [ "${DBUS_SESSION_BUS_ADDRESS:-}" != unix:path=/fixture/bus ]; then
+    echo 'Failed to connect to bus' >&2
+    exit 1
+fi
 if [ "$1" != true ]; then
     printf '%s literal=%s memory=%s description=%s\n' "$unit" "$literal" "$memory" "$description" >> "$SCOPE_LOG"
     # systemd-run reports its own exit 1 when it cannot execute the CLI.
@@ -147,12 +151,12 @@ if [ "$1" != true ]; then
 fi
 exec "$@"
 "#;
-    exec_support::write_executable(&root.join("systemctl"), "#!/bin/sh\necho running\n");
     exec_support::write_executable(&root.join("systemd-run"), runner);
     let mut command = worker(root, "kimi");
     command
         .env("PATH", format!("{}:{}", root.display(), std::env::var("PATH").unwrap()))
-        .env("XDG_RUNTIME_DIR", root)
+        .env_remove("XDG_RUNTIME_DIR")
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/fixture/bus")
         .env("LOOM_AGENT_SCOPE", "1")
         .env("LOOM_SWEEP_MEMORY_MAX", "off")
         .env("LOOM_NATIVE_CONTAINERIZED", "0")
@@ -204,7 +208,7 @@ fn nested_harness_gets_its_own_scope_and_literal_argv() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn unnamed_scope_keeps_supported_memory_limit_and_fixed_description() {
+fn explicit_bus_supports_unnamed_scope_with_memory_limit_and_description() {
     for (reject_memory, expected_memory) in [("0", "128M"), ("1", "unset")] {
         let d = tempfile::tempdir().unwrap();
         let root = d.path();
@@ -225,6 +229,24 @@ fn unnamed_scope_keeps_supported_memory_limit_and_fixed_description() {
             format!("unnamed literal=yes memory={expected_memory} description=Loom agent")
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn offline_user_manager_falls_back_to_unscoped_launch() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    kimi_alias_profile(root);
+    let out = scoped_worker(root)
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .args(["-p", "hello"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("scope probe failed (Failed to connect to bus)"), "{stderr}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("arg=\"hello\""));
+    assert!(!root.join("scopes").exists(), "an offline manager cannot wrap the CLI");
 }
 
 #[cfg(target_os = "linux")]

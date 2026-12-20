@@ -155,12 +155,11 @@ fi
 
 SCOPES_STOPPED=0
 SCOPE_ERRORS=0
-if declare -f is_linux_systemd >/dev/null 2>&1 && is_linux_systemd; then
+# Try scope discovery directly. Check manager reachability only to classify a failed listing.
+if declare -f systemd_user_client_available >/dev/null 2>&1 &&
+    systemd_user_client_available systemctl &&
+    scope_ids=$(systemctl --user show --state=active --property=Id '*.scope' 2>/dev/null); then
     info "== loom-daemon-quiesce: step 2/2 -- enumerating active Loom agent scopes =="
-    if ! scope_ids=$(systemctl --user show --state=active --property=Id '*.scope'); then
-        err "Could not list active user scopes."
-        SCOPE_ERRORS=1
-    fi
     while IFS= read -r _id; do
         [[ "$_id" == Id=*.scope ]] || continue
         _unit=${_id#Id=}
@@ -193,6 +192,9 @@ if declare -f is_linux_systemd >/dev/null 2>&1 && is_linux_systemd; then
     if [[ "$SCOPES_STOPPED" -eq 0 && "$SCOPE_ERRORS" -eq 0 ]]; then
         echo "No active Loom agent scopes found."
     fi
+elif declare -f is_linux_systemd >/dev/null 2>&1 && is_linux_systemd; then
+    err "Could not list active user scopes."
+    SCOPE_ERRORS=1
 else
     info "== loom-daemon-quiesce: step 2/2 -- no reachable systemd --user manager; using the cross-platform process scan =="
 fi

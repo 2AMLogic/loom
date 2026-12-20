@@ -198,8 +198,8 @@
 # CPU-quota enforcement mechanism (issue #5111 — nothing bounded a sweep's
 # CPU, so an agent-written driver ran 8 concurrent `ngspice` processes and
 # saturated an entire 8-core host with no overall wall-clock/CPU limit).
-# When a Linux host with a reachable `systemd --user` manager is detected
-# (see lib/systemd-user.sh), the final `claude`/`claude-wrapper.sh` exec is
+# When the Linux scope probe succeeds (see lib/agent-scope.sh),
+# the final `claude`/`claude-wrapper.sh` exec is
 # wrapped in `systemd-run --user --scope -p CPUQuota=<budget*100>%`, an
 # ACTUAL kernel cgroup quota: the whole process tree the sweep spawns (this
 # script's own descendants, however many leaf processes it forks) can never
@@ -502,7 +502,7 @@ if [[ "${LOOM_SWEEP_CPU_QUOTA:-1}" != "0" ]]; then
         missing)
             log_warn "spawn-claude: lib/agent-scope.sh not found; running with NO scope (not memory-contained), CPU quota is advisory-only this spawn (issue #16272)" ;;
         *)
-            log_warn "spawn-claude: no reachable systemd --user manager on this host; CPU quota is advisory-only here (LOOM_SWEEP_CPU_BUDGET_CORES=${_cpu_budget_cores}, issue #5111)" ;;
+            log_warn "spawn-claude: systemd-run --user is unavailable on this host; CPU quota is advisory-only here (LOOM_SWEEP_CPU_BUDGET_CORES=${_cpu_budget_cores}, issue #5111)" ;;
     esac
 else
     log_info "spawn-claude: CPU quota mechanism disabled (LOOM_SWEEP_CPU_QUOTA=0, issue #5111)"

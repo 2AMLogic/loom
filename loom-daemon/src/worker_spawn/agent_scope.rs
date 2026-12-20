@@ -37,7 +37,7 @@ const AGENTS_SLICE: &str = crate::ram_peaks::AGENTS_SLICE;
 
 const LITERAL_ARGV: &str = "--expand-environment=no";
 
-const NO_MANAGER: &str = "spawn-worker: no scope — no reachable systemd --user manager on this host; the harness is not memory-contained (issue #16272)";
+const NO_RUNNER: &str = "spawn-worker: no scope — systemd-run --user is unavailable on this host; the harness is not memory-contained (issue #16272)";
 
 /// The wrap decided for one launch.
 #[derive(Debug)]
@@ -64,18 +64,17 @@ impl Scope {
             root,
             nonempty_env("LOOM_SPAWN_CONTAINERIZED").is_some(),
             nonempty_env("LOOM_AGENT_SCOPE").is_some_and(|v| v == "0"),
-            user_manager_reachable,
+            || cfg!(target_os = "linux") && resolves_executable(Path::new("systemd-run")),
         )
     }
 
-    /// [`Scope::resolve`] with its two environment flags and the host probe
-    /// passed in, so every decision short of a real `systemd-run` is
-    /// testable without one.
+    /// [`Scope::resolve`] with its two environment flags and the runner
+    /// availability check passed in for tests.
     fn resolve_with(
         root: &Path,
         containerized: bool,
         disabled: bool,
-        user_manager_reachable: impl FnOnce() -> bool,
+        runner_available: impl FnOnce() -> bool,
     ) -> Scope {
         // The in-container copy of a contained launch: the container is the
         // boundary and already carries its own memory limit
@@ -89,8 +88,8 @@ impl Scope {
                 "spawn-worker: agent scope disabled (LOOM_AGENT_SCOPE=0, issue #16272)".to_string(),
             ));
         }
-        if !user_manager_reachable() {
-            return Scope::unscoped(Some(NO_MANAGER.to_string()));
+        if !runner_available() {
+            return Scope::unscoped(Some(NO_RUNNER.to_string()));
         }
         scope_on_host(root)
     }
@@ -148,8 +147,8 @@ fn resolves_executable(bin: &Path) -> bool {
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| executable(&dir.join(bin))))
 }
 
-/// A host with a user manager: resolve the policy, then probe what systemd
-/// accepts, before trusting the harness to it.
+/// Resolve the policy, then ask systemd-run to create a throwaway scope.
+/// This checks both manager connectivity and support for the launch properties.
 fn scope_on_host(root: &Path) -> Scope {
     let decision = crate::cli::ram_scope_limit::decide(root, true);
     // The policy's own account already names the limit and its source
@@ -310,33 +309,6 @@ fn probe(argv: &[OsString]) -> Result<(), String> {
             .filter(|line| !line.is_empty())
             .map_or_else(|| format!("exit status {}", output.status), str::to_string)),
     }
-}
-
-/// Whether `systemd-run --user` has a manager to talk to — the shell
-/// helper's `is_linux_systemd` (`lib/systemd-user.sh`). A user manager runs
-/// only while the user has a session or lingers; without one every probe
-/// would fail the same way three times over.
-#[cfg(target_os = "linux")]
-fn user_manager_reachable() -> bool {
-    if std::env::var_os("XDG_RUNTIME_DIR").is_none_or(|dir| dir.is_empty()) {
-        return false;
-    }
-    match Command::new("systemctl")
-        .args(["--user", "is-system-running"])
-        .stderr(Stdio::null())
-        .output()
-    {
-        // It exits non-zero when "degraded", but the manager is reachable
-        // then: key on the reported state, not the exit code. Only "offline"
-        // (or no answer at all) means there is no bus to talk to.
-        Ok(output) => !matches!(String::from_utf8_lossy(&output.stdout).trim(), "offline" | ""),
-        Err(_) => false,
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn user_manager_reachable() -> bool {
-    false
 }
 
 #[cfg(test)]
@@ -548,13 +520,13 @@ mod tests {
     }
 
     #[test]
-    fn no_user_manager_unscopes_with_a_line() {
+    fn no_scope_runner_unscopes_with_a_line() {
         let scope = Scope::resolve_with(Path::new("/ws"), false, false, || false);
         assert!(scope.prefix().is_none());
         let decision = scope
             .decision()
             .expect("an uncontained launch is never silent");
-        assert!(decision.contains("no reachable systemd --user manager"), "{decision}");
+        assert!(decision.contains("systemd-run --user is unavailable"), "{decision}");
         assert!(decision.contains("not memory-contained"), "{decision}");
     }
 }

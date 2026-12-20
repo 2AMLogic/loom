@@ -7,7 +7,7 @@
 # test-spawn-claude.sh (quota, naming, three-way probe),
 # test-spawn-claude-memory-max.sh and test-spawn-claude-oom-policy.sh.
 #
-# Hermetic: stub systemd-run / systemctl / loom-daemon / codex under a temp
+# Hermetic: stub systemd-run / loom-daemon / codex under a temp
 # PATH, with LOOM_SYSTEMD_FORCE=1 taking the "systemd host" branch on any
 # platform (lib/systemd-user.sh's test seam). The unnamed fallback uses the
 # built daemon for its MemoryMax decision. No real scope is ever made.
@@ -47,6 +47,10 @@ if [[ "$*" == "--expand-environment=no --version" ]]; then
     exit $?
 fi
 echo "$*" >>"$SYSTEMD_RUN_LOG"
+if [[ "${STUB_REQUIRE_BUS:-0}" == 1 && "${DBUS_SESSION_BUS_ADDRESS:-}" != unix:path=/fixture/bus ]]; then
+    echo "Failed to connect to bus" >&2
+    exit 1
+fi
 expand=1
 description=
 while [[ $# -gt 0 && "$1" != "--" ]]; do
@@ -77,7 +81,6 @@ fi
 export STUB_SCOPE_DESCRIPTION="$description"
 exec "${args[@]}"
 STUB
-printf '#!/usr/bin/env bash\nexit 0\n' >"$T/bin/systemctl"
 # Stub daemon: answers ram-scope-limit per STUB_MEM_RC / STUB_MEM_OUT and
 # records its argv; every other subcommand succeeds silently.
 cat >"$T/bin/loom-daemon" <<STUB
@@ -133,7 +136,7 @@ done
 chmod +x "$T/bin/"*
 
 SCRUB=(-u LOOM_AGENT_SCOPE -u LOOM_AGENT_SCOPE_UNIT -u LOOM_SWEEP_MEMORY_MAX -u LOOM_SYSTEMD_FORCE
-    -u LOOM_PROJECT_ROOT -u LOOM_GENERIC_SCOPE_HOME)
+    -u LOOM_PROJECT_ROOT -u LOOM_GENERIC_SCOPE_HOME -u XDG_RUNTIME_DIR -u DBUS_SESSION_BUS_ADDRESS)
 reset_logs() { : >"$SYSTEMD_RUN_LOG"; : >"$CODEX_SCOPE_LOG"; : >"$DAEMON_LOG"; }
 calls() { wc -l <"$SYSTEMD_RUN_LOG" | tr -d ' '; }
 last_call() { tail -n1 "$SYSTEMD_RUN_LOG"; }
@@ -324,9 +327,16 @@ if [[ "$(calls)" == "3" && "$OUT" == *"probe failed"* && "$OUT" == *"NO scope"* 
     ok "both probes failing: the CLI runs unwrapped (today's behaviour) with a warning, never a failed spawn"
 else bad "probe failure: calls=$(calls) $OUT"; fi
 
-OUT="$(generic_headless STUB_MEM_OUT=4096 STUB_MEM_RC=0)"
-if [[ "$(calls)" == "0" && "$OUT" == *"no reachable systemd --user manager"* && "$OUT" == *"fake-cli ran"* ]]; then
-    ok "no systemd --user manager (macOS, a bare SSH login): no probe, the CLI runs unwrapped, a warning"
+if [[ "$(uname -s)" == Linux ]]; then
+    OUT="$(generic_headless STUB_MEM_OUT=4096 STUB_MEM_RC=0 STUB_REQUIRE_BUS=1 DBUS_SESSION_BUS_ADDRESS=unix:path=/fixture/bus)"
+    if [[ "$(last_call)" == *"MemoryMax=4096M"* && "$OUT" == *"unit description=<Loom agent>"* ]]; then
+        ok "an explicit session bus without XDG_RUNTIME_DIR enforces the memory limit"
+    else bad "explicit session bus: $(last_call) $OUT"; fi
+fi
+
+OUT="$(generic_headless STUB_MEM_OUT=4096 STUB_MEM_RC=0 STUB_REQUIRE_BUS=1 LOOM_SYSTEMD_FORCE=1)"
+if [[ "$OUT" == *"probe failed"* && "$OUT" == *"NO scope"* && "$OUT" == *"unit description=<>"* ]]; then
+    ok "no systemd --user manager: the CLI runs unwrapped with a warning"
 else bad "no manager: calls=$(calls) $OUT"; fi
 
 OUT="$(generic_headless STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_SYSTEMD_FORCE=1 LOOM_AGENT_SCOPE=0)"
@@ -424,11 +434,11 @@ for rc in 0 23; do
     else bad "capture: rc=$SPAWN_RC out=$SPAWN_OUT scope=$(last_call)"; fi
 done
 
-codex_run 0 hi
-if [[ "$(calls)" == "0" && "$SPAWN_OUT" == *"final message"* ]]; then
-    ok "no systemd --user manager: no probe, codex runs unwrapped (today's behaviour)"
+codex_run 0 hi LOOM_SYSTEMD_FORCE=1 STUB_REQUIRE_BUS=1
+if grep -qx 'codex scope=unscoped' "$CODEX_SCOPE_LOG" && [[ "$SPAWN_OUT" == *"final message"* ]]; then
+    ok "no systemd --user manager: Codex runs unwrapped"
 else bad "codex no manager: calls=$(calls) out=$SPAWN_OUT"; fi
-if [[ "$SPAWN_ERR" == *"no reachable systemd --user manager"* ]]; then ok "…with a warning"; else bad "codex no-manager warning: $SPAWN_ERR"; fi
+if [[ "$SPAWN_ERR" == *"probe failed"* && "$SPAWN_ERR" == *"NO scope"* ]]; then ok "…with a warning"; else bad "codex no-manager warning: $SPAWN_ERR"; fi
 
 # The test hook is checked before the scope is built: no probe for an
 # argv-only run.

@@ -105,7 +105,7 @@ loom_agent_scope_report() {
         probe-failed)
             log_warn "$tag: systemd-run --user --scope probe failed; this launch runs with NO scope, so it is not memory-contained (issue #16272)" ;;
         no-systemd)
-            log_warn "$tag: no reachable systemd --user manager on this host; this launch runs with NO scope, so it is not memory-contained (issue #16272)" ;;
+            log_warn "$tag: systemd-run --user is unavailable on this host; this launch runs with NO scope, so it is not memory-contained (issue #16272)" ;;
         disabled)
             log_info "$tag: agent scope disabled (LOOM_AGENT_SCOPE=0, issue #16272)" ;;
     esac
@@ -146,7 +146,7 @@ loom_agent_scope_wrap() {
 
     # shellcheck source=./systemd-user.sh
     source "$_loom_agent_scope_lib_dir/systemd-user.sh"
-    if ! command -v is_linux_systemd >/dev/null 2>&1 || ! is_linux_systemd; then
+    if ! systemd_user_client_available systemd-run; then
         LOOM_AGENT_SCOPE_OUTCOME="no-systemd"
         return 0
     fi

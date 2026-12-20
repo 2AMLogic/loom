@@ -93,7 +93,7 @@ fi
 # ---------- shared fixture: stub `ps` + `systemctl`, scoped to THIS suite ----------
 # BOTH stubs exist from the very first invocation below, not just in the
 # systemd-specific test. On a Linux host the quiesce script's step 2a runs
-# whenever `is_linux_systemd` succeeds, which is a function of the OS plus
+# on Linux whenever the systemctl client is available, a function of the OS plus
 # `command -v systemctl` -- so without a stub on PATH from the start, running
 # this suite on a real Linux fleet host would enumerate and stop that host's
 # REAL `loom-agent-*.scope` units, i.e. its live agents. The stub answers
@@ -119,7 +119,15 @@ export SD_STATE_FILE SD_UNITS_FIXTURE SD_STOP_LOG
 cat > "$STUB_DIR/systemctl" <<'EOF'
 #!/usr/bin/env bash
 [[ "${1:-}" == "--user" ]] && shift
+if [[ "${STUB_REQUIRE_BUS:-0}" == 1 && "${DBUS_SESSION_BUS_ADDRESS:-}" != unix:path=/fixture/bus ]]; then
+    [[ "$1" != is-system-running ]] || echo offline
+    exit 1
+fi
 case "$1" in
+  is-system-running)
+    [[ "${STUB_NO_MANAGER_STATUS:-0}" == 1 ]] || echo degraded
+    exit 1
+    ;;
   is-active)
     if [[ "${!#}" == *.scope ]]; then
         echo active
@@ -279,6 +287,22 @@ expected_scopes=$'loom-agent-1111-22.scope\nloom-agent-3333-44.scope\nrun-r123.s
 assert_eq "$expected_scopes" "$(sed -n 's/^DRY-RUN: would systemctl --user stop //p' <<<"$out4_preview")" \
     "systemd dry-run: preview names both legacy and unnamed Loom scopes only"
 assert_eq "" "$(cat "$SD_STOP_LOG")" "systemd dry-run: no scopes are stopped"
+
+if [[ "$(uname -s)" == Linux ]]; then
+    out_bus=$( cd "$WORKDIR" && env -u LOOM_SYSTEMD_FORCE -u XDG_RUNTIME_DIR \
+        PATH="$STUB_DIR:$PATH" STUB_REQUIRE_BUS=1 STUB_NO_MANAGER_STATUS=1 \
+        DBUS_SESSION_BUS_ADDRESS=unix:path=/fixture/bus \
+        bash "$QUIESCE_SCRIPT" --dry-run 2>&1 )
+    assert_eq "0" "$?" "systemd dry-run: an explicit session bus works without XDG_RUNTIME_DIR"
+    assert_eq "$expected_scopes" "$(sed -n 's/^DRY-RUN: would systemctl --user stop //p' <<<"$out_bus")" \
+        "systemd dry-run: the explicit bus finds the named and unnamed Loom scopes"
+
+    out_offline=$( cd "$WORKDIR" && env -u LOOM_SYSTEMD_FORCE -u XDG_RUNTIME_DIR -u DBUS_SESSION_BUS_ADDRESS \
+        PATH="$STUB_DIR:$PATH" STUB_REQUIRE_BUS=1 bash "$QUIESCE_SCRIPT" --dry-run 2>&1 )
+    assert_eq "0" "$?" "systemd dry-run: an offline manager allows the process scan"
+    assert_eq "" "$(sed -n 's/^DRY-RUN: would systemctl --user stop //p' <<<"$out_offline")" \
+        "systemd dry-run: no scope targets from an offline manager"
+fi
 
 out4=$( cd "$WORKDIR" && PATH="$STUB_DIR:$PATH" LOOM_SYSTEMD_FORCE=1 \
     bash "$QUIESCE_SCRIPT" 2>&1 )
