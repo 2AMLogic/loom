@@ -317,8 +317,8 @@ holds, whatever its wording, emphasis or line wrapping:
 - the record's own PR: a merge word, or `this PR`, `that same PR`, `its own
   PR`, `this record's own PR`. Ratification and reviews explicitly tied to a
   separate or later PR belong to that PR, including when the current PR
-  records the decision. A declaration for the current merge still holds when
-  the same sentence assigns an index update to a later PR.
+  records the decision. A declaration or review requirement for the current
+  merge still holds when the same sentence assigns an index update to a later PR.
 
 The status line is still required, so a process description in a README and a
 bare `Status: Proposed` do not hold. A paragraph that names the pair, the PR

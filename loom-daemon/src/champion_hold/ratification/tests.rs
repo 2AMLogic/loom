@@ -184,12 +184,14 @@ fn ratifying_acts_belong_to_the_pr_they_name() {
 }
 
 #[test]
-fn a_later_pr_preserves_an_independent_current_merge_declaration() {
+fn a_later_pr_preserves_an_independent_current_requirement() {
     for wording in [
         "Ratification happens on the operator's merge of this change",
         "Ratification happens on the operator's merge of this change and a later PR updates the index",
         "Ratification happens on the operator's merge of this change and a later PR merges the index",
         "The remaining rows are ratified when a later PR is merged and this PR ratifies the introduction with the operator's consent",
+        "Ratification requires both keys on this PR and a later PR merges the index",
+        "A later PR merges the index and this PR needs both keys for ratification",
     ] {
         let body = format!("Status: Proposed. {wording}.");
         for width in [40, 120] {

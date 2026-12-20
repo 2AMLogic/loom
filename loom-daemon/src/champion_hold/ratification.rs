@@ -523,6 +523,9 @@ fn declares_in_block(
 ) -> bool {
     static COORDINATION: LazyLock<Regex> =
         LazyLock::new(|| compile(r";|,\s*(?:and|while)\s+|\s+\b(?:but|whereas)\s+"));
+    static PR_COORDINATION: LazyLock<Regex> = LazyLock::new(|| {
+        compile(&format!(r"(?:,\s*|\s+)\b(?:and|while)\s+({CURRENT_PR}|{FUTURE_PR})"))
+    });
     // "When that PR merges" names the future merge. An exception or
     // prerequisite can leave the current PR's obligation ambiguous.
     static DEFERRAL_QUALIFIER: LazyLock<Regex> =
@@ -531,7 +534,10 @@ fn declares_in_block(
     for sentence in sentences(text) {
         let mut deferred = false;
         let mut independent_act = false;
-        for part in COORDINATION.split(sentence) {
+        // A conjunction introducing a PR can start a new clause without a
+        // comma. Keep conjunctions inside phrases like "EE and market keys".
+        let clauses = PR_COORDINATION.replace_all(sentence, "; $1");
+        for part in COORDINATION.split(&clauses) {
             let future_action = reviews.observe(part);
             if let Some(future_action) =
                 future_action.filter(|_| !conditional && !DEFERRAL_QUALIFIER.is_match(part))
