@@ -1767,6 +1767,7 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
         env,
         child_env: auth.child_env(),
         stderr_file: None,
+        codex_stdout_id: None,
         command: args.command,
     })?;
     let after =

@@ -26,8 +26,8 @@
 //!    worktree-relative paths it prints; any hook failure is fail-closed.
 //! 4. Nothing staged: release the lock and stop.
 //! 5. Step 3 bypass check (#16079): if `WORK_PLAN.md` is staged and its
-//!    `guide:plan-body` region changed with no `.loom-work-plan-receipt` (or
-//!    made a stamp-only edit to the region, matching #15220), fail closed
+//!    `guide:plan-body` region changed without a matching `written` receipt
+//!    or made a stamp-only edit to the region (#15220), fail closed
 //!    (discard the diff, release the lock, open no PR) naming Step 3's
 //!    `update_work_plan()`.
 //! 6. Pool pressure (#6135, #14162): at or above the threshold inside the
@@ -966,8 +966,8 @@ fn git_read_optional_blob(env: &DocsPrEnv, blob: GitBlob<'_>) -> Result<Option<S
 }
 
 /// Step 3 bypass check (#16079): refuse to open a docs PR when the staged diff
-/// changes `WORK_PLAN.md`'s `guide:plan-body` region without a Step 3 receipt
-/// file (`.loom-work-plan-receipt`), or makes a stamp-only region edit (#15220).
+/// changes `WORK_PLAN.md`'s `guide:plan-body` region without a matching
+/// `written` receipt, or makes a stamp-only region edit (#15220).
 fn verify_work_plan_region_receipt(
     env: &DocsPrEnv,
     changed: &[String],
@@ -1027,7 +1027,14 @@ fn verify_written_receipt_hash(
     staged: Option<&str>,
 ) -> Result<()> {
     let Some(receipt) = receipt.filter(|r| r.outcome == super::guide_work_plan::WRITTEN) else {
-        return Ok(());
+        return fail_closed(
+            env,
+            format!(
+                "refusing to open docs PR: staged {WORK_PLAN_PATH} changed the `guide:plan-body` \
+                 region without a `written` {RECEIPT_FILE}. Failing closed: discarding this tick's \
+                 staged docs diff, no docs PR. Run Step 3's update_work_plan() to regenerate the region."
+            ),
+        );
     };
     let actual = staged.map(super::guide_work_plan::written_render_hash);
     let claimed = receipt.render_hash.as_deref().unwrap_or("none");

@@ -48,6 +48,12 @@
 
 set -euo pipefail
 
+# spawn-claude passes these only for a supported print-mode capture.
+_reply_id="${LOOM_CLAUDE_REPLY_ID:-}"
+_capture_bin="${LOOM_CLAUDE_CAPTURE_BIN:-}"
+unset LOOM_CLAUDE_REPLY_ID LOOM_CLAUDE_CAPTURE_BIN
+[[ -n "$_capture_bin" ]] || _reply_id=""
+
 # Self-reap the wrapper's own process GROUP at exit (Issue #6192): this is the
 # primary daemon-dispatch path (dispatch.rs appends `--use-wrapper` by
 # default), and unlike `spawn-claude.sh`'s plain `exec claude`, this script
@@ -2649,7 +2655,13 @@ run_with_retry() {
         # distinguish wrapper pre-flight output from actual Claude CLI output.
         # The "# " prefix means it is also filtered as a header line.
         echo "# CLAUDE_CLI_START" >&2
-        echo "# LOOM_CLI_START runtime=claude" >&2
+        if [[ -z "$_reply_id" ]]; then
+            case "${LOOM_CLAUDE_OUTPUT_FORMAT:-}" in
+                text|json|stream-json|unknown)
+                    echo "# LOOM_CLI_START runtime=claude output_format=$LOOM_CLAUDE_OUTPUT_FORMAT" >&2 ;;
+                *) echo "# LOOM_CLI_START runtime=claude" >&2 ;;
+            esac
+        fi
         set +e  # Temporarily disable errexit to capture exit code
         unset CLAUDECODE  # Prevent nested session guard from blocking subprocess
         # Export per-agent config dir if set (for session isolation)
@@ -2698,7 +2710,10 @@ run_with_retry() {
         _FLUSH_PRE_LOG_LINES="${_pre_log_lines}"
         trap _flush_output_on_signal SIGHUP SIGTERM
 
-        if [ -t 0 ]; then
+        if [[ -n "$_reply_id" ]]; then
+            "$_capture_bin" session-exec capture-claude --id "$_reply_id" --monitor "$temp_output" -- "$@"
+            exit_code=$?
+        elif [ -t 0 ]; then
             # No prompt, TTY available - use script to preserve interactive mode
             _run_via_script "${temp_output}" claude "$@"
             exit_code=$?

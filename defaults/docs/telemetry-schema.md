@@ -993,6 +993,9 @@ same key and the same rules, so step duration and load can be read by size:
   `loom.dispatch.claude_skip_reason=command_unresolved`. A successful fallback
   names the selected `loom.runtime`. A refusal carries
   `loom.dispatch.reason=command_unresolved`.
+- A Builder refused at spawn because the installed worktree helper lacks strict
+  ownership support carries `loom.dispatch.reason=install_incompatible`. Builders
+  held before the draw are counted by `loom.dispatch.excluded_items` below.
 - **The model that launched** (#16148), so outcomes split by model with no
   join against `loom.runtime.usage`: a `loom.role_attempt` carries `loom.model`
   (copied off its own `loom.runtime.run` child at the close; see
@@ -2123,8 +2126,8 @@ workspace contributes none. Do not derive it from `loom:issue` label counts:
 the step classifier excludes an issue whose joined PR is parked, so the label
 count overstates it. `loom.dispatch.excluded_items` is the complement, per
 `repo` and `reason` (a `PassReason` name, or `pool_exhausted`,
-`build_backoff`, `cooling_down`, `merge_in_flight`, `review_lane_parked`,
-`host_constraint`). Both emit non-zero pairs
+`build_backoff`, `install_incompatible`, `cooling_down`, `merge_in_flight`,
+`review_lane_parked`, `host_constraint`). Both emit non-zero pairs
 only, so an absent series means zero. `repo` is the registered workspace
 slug; `step` and `reason` are closed sets, so cardinality is bounded.
 `loom.dispatch.candidates` is unchanged and still counts both together.
@@ -3125,16 +3128,17 @@ emitted nor forgotten. Weight drift (`iw`, `weight`) alone is not a change.
 An absent `gate_until`, `reeval_rung` or `reeval_next` means *no such gate is
 known* — never "now" or `0`. `exclusion` is `Exclusion::as_str()`: a classifier
 pass reason (`frozen`, `operator`, `claimed`, `shared_pr`, …), `pool_exhausted`,
-`build_backoff`, `cooling_down`, `merge_in_flight`, `review_lane_parked` or
+`build_backoff`, `install_incompatible`, `cooling_down`, `merge_in_flight`, `review_lane_parked` or
 `host_constraint` (a `loom:host:<id>` label or `<!-- loom:requires-host=<id>
 -->` marker that does not name this host, #7456). The
 Champion
 re-evaluation ladder's due time enters the draw through the cooldowns, so a
 not-yet-due merge/promote item surfaces as `cooling_down` with `gate_until`
-from `StepCooldowns::until`. `pool_exhausted`, `build_backoff`,
-`merge_in_flight`, `review_lane_parked` (a parked review lane, #15971) and
-`host_constraint` have
-no per-item end and carry no `gate_until`.
+from `StepCooldowns::until`. An `install_incompatible` exclusion holds Builders
+until the checkout's worktree helper supports strict Builder ownership. The
+scheduler reads the helper again on the next tick with eligible Builders.
+Like `pool_exhausted`, `build_backoff`, `merge_in_flight`, `review_lane_parked`
+and `host_constraint`, it has no per-item end and carries no `gate_until`.
 
 Envelopes carry `schema_version: 12`. The body is the record's JSON;
 `loom.repo`, `loom.repo.visibility` and `loom.issue` (or `loom.pr_number` for a
@@ -3315,13 +3319,55 @@ projected reason, so `passVerdictQuery` still parses both):
 | `reason_set` | `champion_merge_v4`, `champion_promotion_v1`, `champion_triage_v1`, `doctor_step_v1`, `curator_step_v1`, `judge_step_v1` or `judge_v1` |
 | `loom.sweep_id` | the step's sweep id, to join a verdict to its session (#12715) |
 | `reason_detail` | the raw `reason=` token of a `skipped` / `requeued` step (body `detail`), bounded to token characters (#12715). For a Champion merge step projected `failed unclassified`, why its catch-all was reached instead (#17195): `no_step_line` (no `CHAMPION-STEP` line for the item and no released lease naming an outcome), `missing_outcome` (a line with no `outcome=`) or `unknown_outcome:<word>` (a word no row matches, the word in token characters) |
-| `ledger_class` / `ledger_reason` | the outcome ledger's own classification. It can differ from `class` / `reason`: a red-CI rejection keeps `loom:pr`, so the ledger says `failed unclassified` where the projection says `refused ci_failing`. `probe_failed` when the mirror was not fresh |
+| `ledger_class` / `ledger_reason` | record-only reconstruction from the dispatch-local outcome line and the pick journal. A red-CI rejection can keep `loom:pr` and reconstruct as `failed / unclassified` while the projected verdict is `refused / ci_failing`. `failed / probe_failed` indicates that the journal could not supply a post-state. |
 | `criterion` (+ `reason_key` in the body) | the raw `champion:reject:<criterion>:<reason_key>` tokens |
 | `first_refused_at` | when this refusal identity was first seen on this head |
 | `proposal_label`, `body_hash` | promotion rows: which proposal label, and the `proposal-verdict:body-<hash>` |
 | `pre_labels`, `evaluated_at` | labels as read before acting; when the decision was knowable |
 | `fact_id` | derived, never random: `derived_hex(["loom.pass.verdict", mechanism, repo, number, head_sha, criterion_key, reason_key, evaluated_at hour], 32)`. A duplicate from another host dedups on read |
 | `version` / `revision` | the deciding build |
+
+**Record-only `ledger_class` / `ledger_reason` vs live control inputs (#17410).**
+`pass.verdict`'s `ledger_class` and `ledger_reason` are computed record-only at
+journal drain time (`observability/step_verdict.rs` `records_for`) by calling
+pure `outcome_ledger::parse_outcome_line` and `outcome_ledger::classify` with a
+post-state derived solely from the run's pick journal. A readable journal
+supplies a post-state when `front_expected=true` or a journaled action shows
+that the agent's `gh` front observed writes. The post-state sets `moved` for a
+non-marker event on the item, with `closed`, `claim_held` and `noop_marker` all
+false. An empty readable journal with `front_expected=true` supplies an
+unchanged post-state. An absent, unreadable or unobservable journal supplies
+no post-state, so `classify` produces `failed / probe_failed` except for
+no-write stops (`skipped`, `requeued`, `broker_unavailable`), which keep their
+`noop` class. These fields describe the reconstruction alone.
+
+Live control paths use separate evidence:
+
+- **Captain release and `loom.sweep` close**
+  (`sweep_registry/step_spawn/capture.rs` `end_step`) read the step's own
+  dispatch section of its log once (`section_outcome` / `read_outcome_line`)
+  and use that folded outcome for both the captain release
+  (`fleet_dispatch::worker::release`) and the span close (`span::sweep_close`),
+  independent of the pick journal.
+- **Local dispatch ledger settlement** (`step_dispatch/step_end.rs` `settle` →
+  `run_of` → `SweepRegistry::record_step_outcome` in
+  `sweep_registry/step_ledger.rs`) separately classifies the ended step using
+  the dispatch-local outcome line (`step_end::outcome_line`) and the **real
+  forge post-state** — the claim release's noted read (`ended::take_post`) or a
+  fresh forge REST read (`fetch_issue_object`). The registry applies the effect
+  selected by `outcome_ledger::effect_of`. For a Champion `held` outcome,
+  `Effect::ForgeLadder` writes a head-pinned
+  `<!-- loom:reeval ... head=<sha> -->` rung.
+
+To identify a settlement probe failure, look at the settlement log or the
+terminal `step.item.<N>.ended` bus event. When the claim release supplies no
+post-state and the fresh forge REST read is unavailable, `resolve_post`
+returns `None`. A step that requires that post-state settles as
+`failed / probe_failed`. Look for
+`work_finder: <role> step on #<N> (<sweep_id>) classified failed probe_failed`
+in the daemon settlement log. The bus event carries top-level `class=failed`
+and `reason=probe_failed`. A fast Champion settlement failure arms a local
+failure window.
 
 **Champion merge gate (`champion_merge_v4`, `step=champion_pr`).**
 `merged` is `verdict`. `refused` carries `ci_failing`, `conflict`, `label`,
@@ -3337,6 +3383,61 @@ ledgered `failed`, even with no readable journal. `failed` carries
 which case it is: `no_step_line`, `missing_outcome` or `unknown_outcome:<word>`
 (#17195). A rejection whose duplicate comment the guard
 suppressed keeps the stored identity's reason and `first_refused_at`.
+The span close, `pass.verdict`, and local ledger settlement use the same
+terminal reply reader (#17410). The launcher identifies the runtime and
+output format. Structured launches decode replies from their runtime's
+events, and text launches read the last nonblank line of the reply as text.
+For Codex events that carry a message phase, only `final_answer` supplies a
+reply. An interruption after `commentary` leaves the outcome missing, so a
+typed journal release can still supply the verdict. Older events without a
+phase use their completed agent message.
+Prose after a status line makes that status nonterminal. If no journal
+evidence supplies an outcome, the verdict reports `no_step_line`. Older
+logs without a format marker use the legacy reader. In Claude JSON mode,
+the reply comes from the result object or the final result in a verbose
+event array. In Claude stream-JSON, a closed assistant text block with a
+null stop reason can precede the end of the turn. A terminal stop reason
+or the successful result carrying the final reply supplies the outcome.
+Plain Claude Champion launches use `session-exec capture-claude`
+to forward stdout live and bind the last stdout line of a successful attempt
+to the launch ID. The same command feeds the retry monitor for wrapped
+launches. Direct Codex launches use `session-exec capture-codex` to stream
+stdout and mirror stderr to the launcher's transcript monitor. At CLI exit,
+both direct capture commands close inherited writers and drain queued output.
+Cancellation can reach the CLI while its caller has paused the output reader.
+Direct launches leave process-group cleanup to their caller. The Codex
+session host uses the same bounded stdout reader while it supervises worker
+cleanup. A paused stdout reader can delay delivery after a successful run.
+Cancellation returns after worker cleanup even if that reader stays paused.
+Claude falls back to its ordinary text log when native capture is unavailable.
+For older binaries, the Codex adapter marks the text log with a launch ID
+and writes the matching completion line only after a successful exit.
+An interrupted compatibility launch therefore supplies no outcome.
+The native captures announce the ID before the CLI starts and retain up to
+8 KiB of terminal evidence. Codex
+normalizes horizontal whitespace for the capture. The matching fences let the
+reader find the reply even when command output repeats a dispatch header.
+An oversized terminal line supersedes any earlier status. Empty or incomplete
+captures supply no status line. When stdout and stderr share a dispatch log,
+the session worker joins them before transport so the launch marker and reply
+keep their write order. Launcher
+diagnostics, including a failed journal read-back, leave a complete reply intact.
+`pass.verdict` selects the status line before applying the log tail limit.
+
+**Joining `loom.sweep` and `pass.verdict` for Champion merge steps (#17410).**
+Join by repository and sweep id (`loom.repo` and `loom.sweep_id` on both
+records, filtering `pass.verdict` to `mechanism=step:champion`,
+`step=champion_pr`). The table below distinguishes identical terminal outcomes
+from documented vocabulary correspondences and genuine missing lines:
+
+| Terminal evidence | `loom.sweep` (`class` / `reason` / `gate`) | `pass.verdict` (`class` / `reason` / detail) | Relationship |
+|---|---|---|---|
+| `merged`, `held`, `not-eligible`, `head-moved`, `failed` (terminal-line-only) | `verdict / merged`, `noop / held`, `refused / not_eligible`, `refused / head_moved`, `failed / failed` (no `gate`) | identical (`verdict / merged`, `noop / held`, `refused / not_eligible`, `refused / head_moved`, `failed / failed`) | exact agreement |
+| `skipped` / `requeued` + `reason=<gate>` (except `broker_unavailable`) | `noop / skipped` or `noop / requeued` + `gate=<bounded gate>` | `noop / <bounded gate>` + `reason_detail=<raw token>` | documented stop-gate correspondence (e.g. span `noop / skipped` + `gate=ci_pending` ↔ row `noop / ci_pending`) |
+| `skipped` / `requeued` + `reason=broker_unavailable` | `noop / broker_unavailable` (no `gate`) | `noop / broker_unavailable` + `reason_detail=broker_unavailable` | exact agreement |
+| `rejected` (+ optional journaled `champion:reject:*` / standing refusal) | `verdict / rejected` | `refused / <criterion>` (`ci_failing`, `conflict`, `label`, `size`, `critical_file`, `stale`, or `unknown` without a marker) | documented classification difference: the span folds `rejected` as a completed `verdict`, while `pass.verdict` classifies merge-gate refusal criteria under `refused` |
+| `triaged`, `triage-blocked`, `triage-operator` | `verdict / triaged`, `verdict / triage_blocked`, `verdict / triage_operator` | `champion_triage_v1`: `verdict / review_requested`, `refused / blocked`, `refused / operator` | documented PR-triage correspondence |
+| missing `CHAMPION-STEP` line (no journaled write or released lease) | `none` (no `reason`, no `gate`) | `failed / unclassified` + `reason_detail=no_step_line` | genuine missing terminal outcome |
 
 **`broker_unavailable` (v3, #16588).** The session that ran the step could not
 resolve or probe the status broker the target requires
@@ -4022,9 +4123,12 @@ elected, there are no caps, and no rate or estimate is computed in the daemon.
 | `exporters[].dropped_total` | integer | records lost over this exporter's lifetime, summed over every reason in `dropped_by_reason`; **durable** (#11527) — survives daemon restarts |
 | `exporters[].dropped_by_reason` | object | the by-reason breakdown behind `dropped_total` (#11527): `queue_overflow`, `capacity_shrink`, `status_<code>`, `non_json_response`, `response_too_large`, `invalid_response`, `trace_unmappable` (envelope counts) and `receiver_rejected` (OTLP partial rejection, in **signal units** — items, not envelopes); omitted when nothing has been lost, and on records from before #11527 |
 | `exporters[].last_flush_ok_at` | RFC3339? | last acked batch; omitted when none this process (unknown, not a fabricated time) |
+| `exporters[].journal_rewrites` | integer | full rewrites (temp + rename replacements of the whole file) of this exporter's queue journal since the daemon opened it (#16738); cumulative for the process and reset by a restart, so a reader computes a rate between two samples and treats a decrease as a reset. An acknowledged batch appends one small record and moves neither counter; a compaction increments both. `0` on records from before #16738 |
+| `exporters[].journal_rewrite_bytes` | integer | bytes written by `exporters[].journal_rewrites` |
 
 Attributes: `loom.host_export.exporters` (count), `.queue_depth` (sum),
-`.dropped_total` (sum), `.last_flush_ok_at` (latest), and `host.lease_id`
+`.dropped_total` (sum), `.journal_rewrites` (sum), `.journal_rewrite_bytes`
+(sum), `.last_flush_ok_at` (latest), and `host.lease_id`
 (#11530). The retired `fact_id_missing_total` field (#12741) may still appear
 on stored bodies and is ignored on decode; it is no longer emitted.
 
@@ -4043,16 +4147,19 @@ join matches only on hosts where both chains resolve to the same string, in
 practice roster hosts where `LOOM_HOST_ID` equals `fleet.hostId`. On any other
 host the SigNoz-to-lease join misses for that host.
 
-**`dropped_total` is durable** (Issue #11527). It is the sum of the
-exporter's on-disk loss ledger (`observability-queue[.<name>].loss.json` next
-to the queue file), so it survives a daemon restart instead of resetting to
-0; HTTP 401/403 no longer drop batches (they are held for retry until the
-credential is fixed), and every remaining loss path — permanent status
-refusals, unreadable responses, partial rejection, queue overflow — is
-counted in `dropped_by_reason`. A reader computing "drops in a window" should
-still treat a decrease as a counter reset (take the post-reset value, not a
-negative delta): only a removed or reset ledger file produces one now, but
-the defensive read stays correct for either shape. `dropped_by_reason` is
+**`dropped_total` is durable** (Issue #11527). It sums the journal's
+`queue_overflow` count, its `capacity_shrink` count once a trim has been
+committed, and the remaining reasons in the configured queue's sibling
+`observability-queue[.<name>].loss.json` ledger. Evictions of buffered
+offers can reach the ledger directly. Permanent envelope rejections commit
+with their journal acknowledgement and contribute once even while the
+ledger is catching up. The journal replacement
+that trims the FIFO also records the cumulative shrink count. HTTP 401/403
+leave batches queued for retry until the credential is fixed. Permanent status
+refusals, unreadable responses, partial rejection and queue capacity losses
+are counted in `dropped_by_reason`. Resetting the queue or ledger can reduce
+the counters. A reader computing drops in a window should use the post-reset
+value when a counter decreases. `dropped_by_reason` is
 additive (serde-defaulted), so records from before #11527 still parse and no
 `schema_version` bump is needed. The committed query is
 [`defaults/observability/signoz/host-export-queries.sql`](https://github.com/2AMLogic/loom/blob/main/defaults/observability/signoz/host-export-queries.sql):

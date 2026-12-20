@@ -216,7 +216,7 @@ impl AttemptRecord {
     fn is(&self, repo: &str, pr: u64, head_sha: &str, key: Key) -> bool {
         self.pr == pr
             && self.key == key.wire()
-            && self.repo == repo
+            && self.repo.eq_ignore_ascii_case(repo)
             && self.head_sha.eq_ignore_ascii_case(head_sha)
     }
 
@@ -372,6 +372,10 @@ pub struct LaneMemory {
     /// What selection settled about each `(repo, pr, head)`, so an unchanged
     /// PR is not read again on every tick (#15864).
     pub(super) settled: super::ratification_settled::SettledMemo,
+    /// The selection decision last recorded for each `(repo, pr, head)`, and
+    /// when: its `ratification_lane.select` span goes out on a change and at
+    /// a refresh ([`Self::record_decision`]), not on every tick (#17492).
+    decisions: HashMap<(String, u64, String), (String, DateTime<Utc>)>,
     /// `(repo, pr, head)` -> the listing's `updated_at` the PR's comments were last
     /// read under (#17493): a PR the predicate passed over is read for an
     /// operator's request again once the listing shows a later one.
@@ -379,6 +383,10 @@ pub struct LaneMemory {
     /// Idempotent terminal records the forge has not acknowledged yet.
     pub(super) request_receipts: HashMap<(String, u64, String), Vec<String>>,
 }
+
+/// How long a PR's unchanged selection decision goes unrecorded before its
+/// `ratification_lane.select` span is emitted again (#17492).
+pub const DECISION_REFRESH_HOURS: i64 = 6;
 
 /// One key of one candidate PR, as the backoffs key it.
 #[derive(Debug, Clone, Copy)]
@@ -449,7 +457,32 @@ impl LaneMemory {
         };
         self.thread_read_at.retain(|slot, _| still_open(slot));
         self.request_receipts.retain(|slot, _| still_open(slot));
+        self.decisions.retain(|slot, _| still_open(slot));
         self.settled.prune(repo, now, at_bases);
+    }
+
+    /// Whether `pr`'s selection `decision` at `head_sha` is to be recorded
+    /// at `now`: it differs from the one last recorded, or that record is
+    /// [`DECISION_REFRESH_HOURS`] old. Remembers that it was either way.
+    pub fn record_decision(
+        &mut self,
+        repo: &str,
+        pr: u64,
+        head_sha: &str,
+        decision: &str,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let id = (repo.to_string(), pr, head_sha.to_ascii_lowercase());
+        let record = match self.decisions.get(&id) {
+            Some((last, at)) => {
+                last != decision || *at + TimeDelta::hours(DECISION_REFRESH_HOURS) <= now
+            }
+            None => true,
+        };
+        if record {
+            self.decisions.insert(id, (decision.to_string(), now));
+        }
+        record
     }
 
     /// Records kept for `path` because their save failed.
