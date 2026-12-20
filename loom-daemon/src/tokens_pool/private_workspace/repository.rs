@@ -1352,11 +1352,9 @@ pub(super) fn remove_idle_clone(clone: &Path, record: &Path) -> std::io::Result<
 }
 
 /// Finish a whole-clone removal an earlier pass left behind (#16145): delete
-/// every `work/.removing-<slug>` directory under `work`. Such a directory is
-/// only ever written by `remove_idle_clone`, after the clone passed every
-/// idle and cleanliness gate, so its contents are garbage by construction. A
-/// symlink is never followed and never removed; a directory that still cannot
-/// be deleted is left for the next pass. Returns the bytes freed.
+/// staged clones under `work/.removing-<slug>`. A previous version may have
+/// staged a clone with a nested checkout. Recheck its contents before deletion.
+/// Leave symlinks and unreadable directories in place. Returns the bytes freed.
 pub(super) fn sweep_abandoned_removals(work: &Path) -> u64 {
     let mut freed = 0;
     let Ok(entries) = std::fs::read_dir(work) else {
@@ -1376,8 +1374,19 @@ pub(super) fn sweep_abandoned_removals(work: &Path) -> u64 {
         if !meta.is_dir() {
             continue;
         }
-        let bytes = crate::fs_util::dir_size_bytes(&entry.path()).unwrap_or(0);
-        match std::fs::remove_dir_all(entry.path()) {
+        let path = entry.path();
+        // The staged clone owned its Git directory. A Git file here belongs
+        // to a linked checkout and must also protect the root itself.
+        let expected = path
+            .join(".git")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir())
+            .then_some(path.as_path());
+        if !matches!(contains_other_checkout(&path, expected), Ok(false)) {
+            continue;
+        }
+        let bytes = crate::fs_util::dir_size_bytes(&path).unwrap_or(0);
+        match std::fs::remove_dir_all(&path) {
             Ok(()) => freed += bytes,
             Err(error) => log::debug!(
                 "seat_reclaim: could not finish removing {}: {error}",
@@ -1942,6 +1951,31 @@ pub(super) fn reclaim_worktree(root: &Path, repo: &Path, path: &Path) -> Result<
     Ok(true)
 }
 
+/// Look for Git files and directories in the data about to be removed.
+/// No registration lookup can enumerate every possible owner of a worktree.
+/// Never follow symlinks, and require a complete walk to return false.
+pub(super) fn contains_other_checkout(
+    directory: &Path,
+    expected_checkout: Option<&Path>,
+) -> Result<bool> {
+    let mut pending = vec![directory.to_owned()];
+    while let Some(parent) = pending.pop() {
+        for entry in parent
+            .read_dir()
+            .with_context(|| format!("inspect checkouts under {}", parent.display()))?
+        {
+            let entry = entry?;
+            if entry.file_name() == ".git" && Some(parent.as_path()) != expected_checkout {
+                return Ok(true);
+            }
+            if entry.file_type()?.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// A populated gitlink or retained submodule Git directory can contain work
 /// invisible to the superproject's status and refs, even after tree eviction.
 pub(super) fn has_submodule_data(path: &Path, admin: &Path) -> Result<bool> {
@@ -2105,7 +2139,13 @@ fn purge_worktree_removal(slot: &Path) -> Result<()> {
 
     let detached = slot.join(DETACHED_WORKTREE);
     match detached.symlink_metadata() {
-        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(detached)?,
+        Ok(meta) if meta.is_dir() => {
+            anyhow::ensure!(
+                !contains_other_checkout(&detached, Some(&detached.join(RECLAIMED_TREE)))?,
+                "staged worktree removal contains another checkout"
+            );
+            std::fs::remove_dir_all(detached)?;
+        }
         Ok(_) => bail!("invalid detached worktree directory"),
         Err(error) if error.kind() == NotFound => {}
         Err(error) => return Err(error.into()),
@@ -2303,13 +2343,13 @@ fn reap_finished_worktrees(
         if !has_finished_pr(repo, repository, &branch, tip.trim()) {
             continue;
         }
-        match worktrees.contains_descendant(&canonical) {
-            Ok(true) => continue,
-            Ok(false) => {}
+        match worktrees.preserve_reason(&canonical, seat_reclaim::RemovalRoot::Checkout) {
+            Ok(Some(_)) => continue,
+            Ok(None) => {}
             Err(error) => {
                 // Finished-PR cleanup is optional. Preserve the remaining
                 // checkouts and let preparation run its normal reuse checks.
-                log::warn!("skipping finished worktree removal: cannot verify the volume's registrations: {error:#}");
+                log::warn!("skipping finished worktree removal: cannot rule out a nested checkout: {error:#}");
                 break;
             }
         }

@@ -761,6 +761,24 @@ impl DurableQueue {
         self.push_inner(envelope, true)
     }
 
+    /// Hand off this writer's offers to an exporter that opens the journal
+    /// separately. Replay peer updates before committing any buffered suffix.
+    pub(super) fn sync_for_reopen(&self) -> io::Result<()> {
+        let (mut state, journal) = self.lock_for_update();
+        let _journal = journal?;
+        if state.has_buffered_offers() {
+            self.resolve_legacy_losses(&mut state);
+            return self.rewrite(&mut state, true);
+        }
+        // A durable append can fail its sync after the record reached the
+        // file. Complete that barrier too before acknowledging the handoff.
+        if let Some(observed) = &state.observed {
+            sync_counted(&observed.file)?;
+            self.sync_directory(&mut state)?;
+        }
+        Ok(())
+    }
+
     fn push_inner(&self, envelope: TelemetryEnvelope, durable: bool) -> std::io::Result<()> {
         let (mut state, journal) = self.lock_for_update();
         self.evict_if_full(&mut state);

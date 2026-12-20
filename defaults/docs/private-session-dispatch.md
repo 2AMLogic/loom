@@ -397,12 +397,12 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   reserved by Loom and leaves unmarked directories alone. Worktrees and clones
   with uninitialized submodules remain eligible. Reclaim preserves populated
   submodules and retains submodule Git data in previously evicted clones.
-  Scratch reclaim leaves registered worktrees and their containing directories
-  for the Git-aware reap. It preserves
-  directory candidates if clone or Git registration enumeration is incomplete.
-  Reclaim and finished-PR cleanup during preparation also preserve an enclosing
-  worktree or clone when any clone in the volume has a checkout registered
-  inside it, including in a Git-ignored directory.
+  Before recursively deleting a directory, reclaim and finished-PR cleanup
+  check the seat clones' worktree registrations and inspect the directory
+  for nested Git checkouts, including in ignored paths. A checkout registered
+  by a submodule or another repository protects its enclosing directory.
+  Scratch directories that are themselves checkouts are also preserved.
+  An incomplete inspection leaves the candidate in place.
 - **Paced.** A walk or opted-in admission reserves the seat's next eligible
   time in `seat-maintenance.json` under the seat lease before the verb runs.
   At completion the full cooldown starts. The workspace that initiated
@@ -419,9 +419,10 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   records through a background journal writer and release the seat before
   waiting for reporting and export, including when preparation fails.
   The two-second exit flush covers both the journal writer and export.
+  The writer retries buffered records in their original journals before
+  acknowledging the flush. A journal failure or writer timeout is logged.
   Persisted spans the exporter cannot send stay queued for the next enabled
-  job in that workspace. A writer that has yet to acknowledge the queue at
-  the deadline is reported in the log. A direct launcher that prepares a seat
+  job in that workspace. A direct launcher that prepares a seat
   before replacing its process journals the completed spans for daemon backfill.
 - **Stopped seats stay operator-triggered.** Nothing here starts a container,
   execs into one that is down, or touches its volume: the walk still skips a

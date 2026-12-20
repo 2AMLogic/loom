@@ -193,7 +193,7 @@ struct JobIntake {
 
 enum JobMessage {
     Record(Box<TelemetryEnvelope>, Option<mpsc::Sender<std::io::Result<()>>>),
-    Drain(mpsc::Sender<()>),
+    Drain(mpsc::Sender<std::io::Result<()>>),
 }
 
 fn intake_closed() -> std::io::Error {
@@ -218,7 +218,8 @@ impl JobIntake {
                             });
                             let result = queues
                                 .iter()
-                                .try_for_each(|queue| queue.push_durable((*envelope).clone()));
+                                .map(|queue| queue.push_durable((*envelope).clone()))
+                                .fold(Ok(()), Result::and);
                             if let Some(completed) = completed {
                                 let _ = completed.send(result);
                             } else if let Err(error) = result {
@@ -226,7 +227,12 @@ impl JobIntake {
                             }
                         }
                         JobMessage::Drain(completed) => {
-                            let _ = completed.send(());
+                            let result = queues
+                                .iter()
+                                .flatten()
+                                .map(DurableQueue::sync_for_reopen)
+                                .fold(Ok(()), Result::and);
+                            let _ = completed.send(result);
                         }
                     }
                 }
@@ -234,8 +240,8 @@ impl JobIntake {
         Ok(Self { sender })
     }
 
-    /// All earlier offers have been processed by the durable writer before
-    /// the exit flush opens its queue. The lease and reporters are done.
+    /// Confirm earlier offers reached their journals before the exit flush
+    /// opens separate queue handles. The lease and reporters are done.
     fn drain(&self, deadline: Instant) -> std::io::Result<()> {
         let (completed, wait) = mpsc::channel();
         self.sender
@@ -248,7 +254,7 @@ impl JobIntake {
                     "session telemetry writer did not acknowledge queued records before the flush deadline",
                 ),
                 mpsc::RecvTimeoutError::Disconnected => intake_closed(),
-            })
+            })?
     }
 }
 
@@ -926,6 +932,76 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         intake.drain(Instant::now() + T).unwrap();
         assert_eq!(queued(root, 0), ["blocked:open"]);
+    }
+
+    #[test]
+    #[serial]
+    fn session_job_flush_retries_a_failed_journal_write_before_reporting_delivery() {
+        use crate::observability::ops::reaper::{
+            seat_reclaim_span, SeatAttempt, SEAT_TRIGGER_ADMISSION,
+        };
+        use crate::observability::queue::QueueSink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = queue_path(root, TAG, 0);
+        let lock = path.with_extension("jsonl.lock");
+        std::fs::create_dir_all(&lock).unwrap();
+        let intake = Arc::new(JobIntake::start(vec![path.clone()], 10).unwrap());
+        let span = seat_reclaim_span(
+            &SeatAttempt {
+                account: "seat-a",
+                outcome: "reclaimed",
+                trigger: SEAT_TRIGGER_ADMISSION,
+                image: None,
+                bytes: 0,
+                scratch_removed: 0,
+                worktrees_removed: 0,
+                trees_removed: 0,
+                clones_removed: 0,
+                elapsed: Duration::ZERO,
+                walk_unreachable: None,
+            },
+            "host",
+            chrono::Utc::now(),
+        );
+        let envelope = TelemetryEnvelope::new("host", TelemetryRecord::Span(span));
+        intake.offer(envelope.clone());
+        let flush_to = |endpoint: &str| {
+            let config = config(root, endpoint, endpoint);
+            JobExport {
+                planned: plan(&config, TAG),
+                config,
+                root: root.to_owned(),
+                tag: TAG.to_owned(),
+                intake: intake.clone(),
+            }
+            .flush(T)
+        };
+        let offline = dead_endpoint();
+        let failed = flush_to(&offline);
+        std::fs::remove_dir(&lock).unwrap();
+        // Another process commits while this writer still has a buffered
+        // offer. Both records must survive a reopen, in order, exactly once.
+        let peer = TelemetryEnvelope::new("peer", record("other-job", "open"));
+        DurableQueue::open(path.clone(), 10)
+            .push_durable(peer.clone())
+            .unwrap();
+        assert_eq!(flush_to(&offline).unwrap(), Delivery::Queued);
+        assert_eq!(DurableQueue::open(path.clone(), 10).peek_batch(10), [peer, envelope]);
+        assert!(failed.is_err(), "{failed:?}");
+        let collector = crate::fleet_dispatch::test_server::TestServer::start(|_, _| {
+            (200, serde_json::json!({}))
+        });
+        assert_eq!(flush_to(&collector.url()).unwrap(), Delivery::Exported);
+        let traces = collector.requests_to("/v1/traces");
+        assert_eq!(traces.len(), 1);
+        let spans = traces[0]["resourceSpans"][0]["scopeSpans"][0]["spans"]
+            .as_array()
+            .unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0]["name"], "loom.seat_reclaim");
+        assert!(DurableQueue::open(path, 10).is_empty());
     }
 
     #[test]

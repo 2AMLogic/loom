@@ -513,7 +513,7 @@ fn reclaim_scratch(
             }
         }
     }
-    let worktrees = std::cell::OnceCell::new();
+    let mut worktrees = VolumeWorktrees::new(root);
     for path in candidates {
         outcome.scratch_scanned += 1;
         let Ok(metadata) = path.symlink_metadata() else {
@@ -529,24 +529,15 @@ fn reclaim_scratch(
         }
         let directory = metadata.is_dir();
         if directory {
-            // Registered checkouts go through the Git worktree safety gates.
-            // Preserve the candidate if it is or contains a checkout, or if
-            // the registrations could not be read.
-            let registered = match worktrees.get_or_init(|| registered_worktree_paths(root)) {
-                Ok(paths) => paths,
+            match worktrees.preserve_reason(&path, RemovalRoot::Scratch) {
+                Ok(None) => {}
+                Ok(Some(_)) => continue,
                 Err(error) => {
                     outcome
                         .inspection_error
                         .get_or_insert_with(|| error.to_string());
                     continue;
                 }
-            };
-            if registered
-                .iter()
-                .flat_map(RegisteredWorktree::spellings)
-                .any(|checkout| checkout.starts_with(&path) || path.starts_with(checkout))
-            {
-                continue;
             }
         }
         let bytes = if directory {
@@ -714,12 +705,17 @@ fn registered_worktree_paths(root: &Path) -> anyhow::Result<Vec<RegisteredWorktr
     Ok(paths)
 }
 
+pub(super) enum RemovalRoot {
+    Scratch,
+    Checkout,
+}
+
 /// Git status in one checkout cannot see another clone's registrations in
 /// ignored directories. Read the whole leased volume on the first removal
 /// candidate. Under the lease, cleanup can only remove registrations.
 pub(super) struct VolumeWorktrees<'a> {
     root: &'a Path,
-    paths: Option<Vec<RegisteredWorktree>>,
+    paths: Option<anyhow::Result<Vec<RegisteredWorktree>>>,
 }
 
 impl<'a> VolumeWorktrees<'a> {
@@ -727,21 +723,39 @@ impl<'a> VolumeWorktrees<'a> {
         Self { root, paths: None }
     }
 
-    pub(super) fn contains_descendant(&mut self, directory: &Path) -> anyhow::Result<bool> {
-        let paths = match &mut self.paths {
-            Some(paths) => paths,
-            slot @ None => slot.insert(registered_worktree_paths(self.root)?),
-        };
-        Ok(paths
+    /// Keep missing or aliased registrations as well as checkouts physically
+    /// present under the candidate. A submodule or a repository outside the
+    /// seat inventory has its own registrations. Only a known checkout's own
+    /// Git marker is expected in a removal.
+    pub(super) fn preserve_reason(
+        &mut self,
+        directory: &Path,
+        kind: RemovalRoot,
+    ) -> anyhow::Result<Option<&'static str>> {
+        let paths = self
+            .paths
+            .get_or_insert_with(|| registered_worktree_paths(self.root))
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+        let scratch = matches!(kind, RemovalRoot::Scratch);
+        if paths
             .iter()
             .flat_map(RegisteredWorktree::spellings)
-            .any(|path| path != directory && path.starts_with(directory)))
+            .any(|path| {
+                (path != directory && path.starts_with(directory))
+                    || (scratch && directory.starts_with(path))
+            })
+        {
+            return Ok(Some("contains another registered worktree"));
+        }
+        Ok(repository::contains_other_checkout(directory, (!scratch).then_some(directory))?
+            .then_some("contains another Git checkout"))
     }
 
     pub(super) fn worktree_removed(&mut self, removed: &Path) {
         // Drop just the registration Git removed, including its resolved
         // spelling. A parent can now be eligible without a second Git walk.
-        if let Some(paths) = &mut self.paths {
+        if let Some(Ok(paths)) = &mut self.paths {
             if let Some(index) = paths.iter().position(|entry| entry.path == removed) {
                 paths.swap_remove(index);
             }
@@ -866,10 +880,8 @@ fn inspect_entry(
                     .push("merged PR grace period not passed".into());
                 return Ok(());
             }
-            if worktrees.contains_descendant(&canonical)? {
-                outcome
-                    .preserved
-                    .push("contains another registered worktree".into());
+            if let Some(reason) = worktrees.preserve_reason(&canonical, RemovalRoot::Checkout)? {
+                outcome.preserved.push(reason.into());
                 return Ok(());
             }
             let held = crate::fs_util::dir_size_bytes(&canonical).unwrap_or(0);
@@ -1074,10 +1086,10 @@ fn inspect_idle_clone(
         .or_else(|| recently_used_reason(&clone.identity_record, &rel, window, now))
     {
         preserved.push(reason);
-    } else if worktrees.contains_descendant(&clone.path)? {
-        preserved.push(format!("contains another registered worktree ({rel})"));
     } else if repository::has_submodule_data(&clone.path, &clone.path.join(".git"))? {
         preserved.push(format!("contains submodule data ({rel})"));
+    } else if let Some(reason) = worktrees.preserve_reason(&clone.path, RemovalRoot::Checkout)? {
+        preserved.push(format!("{reason} ({rel})"));
     } else if whole_clone {
         remove_evicted_clone(&clone.path, &clone.identity_record, &rel, outcome);
     } else {
@@ -3263,6 +3275,32 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(checkout.join("draft")).unwrap(), "untracked work");
         assert!(directory.is_dir(), "an incomplete inventory must preserve directory candidates");
+    }
+
+    #[test]
+    fn scratch_checkout_inspection_preserves_unreadable_directories_and_skips_symlink_targets() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("volume");
+        let protected = root.join("doctor-42/private");
+        std::fs::create_dir_all(protected.join("checkout/.git")).unwrap();
+        let permissions = protected.metadata().unwrap().permissions();
+        std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let unreadable = protected.read_dir().is_err();
+
+        let scratch = root.join("builder-43");
+        std::fs::create_dir(&scratch).unwrap();
+        symlink(&protected, scratch.join("link")).unwrap();
+        let mut outcome = SeatReclaimOutcome::default();
+        reclaim_scratch(&root, 3600, Utc::now() + Duration::days(2), &mut outcome);
+
+        std::fs::set_permissions(&protected, permissions).unwrap();
+        assert_eq!(outcome.scratch_removed, 1, "{outcome:?}");
+        assert!(!scratch.exists());
+        assert!(protected.join("checkout/.git").is_dir());
+        // Privileged runners can inspect the directory and see the marker.
+        assert_eq!(outcome.inspection_error.is_some(), unreadable, "{outcome:?}");
     }
 
     #[test]
@@ -5544,6 +5582,96 @@ mod tests {
     }
 
     #[test]
+    fn admission_and_preparation_preserve_checkouts_registered_by_a_submodule() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (owner, _, _) = volume.additional_clone("owner");
+        raw_git(
+            &owner,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                volume.remote.to_str().unwrap(),
+                "module",
+            ],
+        );
+        let module = owner.join("module");
+        let scratch = volume.root.join("cache/judge-42");
+        let (idle, idle_record, _) = volume.additional_clone("idle");
+        let (evicted, evicted_record, _) = volume.additional_clone("evicted");
+        let merged = volume.worktree("merged", true);
+        let finished = volume.worktree("finished", true);
+        for repo in [&volume.repo(), &idle, &evicted] {
+            std::fs::write(repo.join(".git/info/exclude"), "/.loom/worktrees/\n").unwrap();
+        }
+        repository::evict_working_tree(
+            &evicted,
+            &repository::working_tree_entries(&evicted).unwrap(),
+        )
+        .unwrap();
+
+        // Simulate interrupted removals staged by an older worker. Both
+        // residue sweeps run in this same admission.
+        let staged_clone = volume.root.join("work/.removing-old");
+        let slot = volume
+            .root
+            .join(".loom-worktree-removals")
+            .join(uuid::Uuid::new_v4().to_string());
+        let staged_tree = slot.join("detached/loom-reclaimed-tree");
+        std::fs::create_dir_all(staged_clone.join(".git")).unwrap();
+        std::fs::create_dir_all(&staged_tree).unwrap();
+        std::fs::write(slot.join("loom-worktree-removal-v1"), "").unwrap();
+
+        let checkouts = [
+            &scratch,
+            &idle,
+            &evicted,
+            &merged,
+            &finished,
+            &staged_clone,
+            &staged_tree,
+        ]
+        .map(|parent| nested_locked_checkout(&module, parent));
+        let now = Utc::now();
+        for path in [&scratch, &idle_record, &evicted_record] {
+            set_mtime(path, now - Duration::days(90));
+        }
+        let mut settings = args(3600, 0);
+        settings.admission_target = Some("repo".into());
+        let outcome = seat_reclaim(
+            &volume.root,
+            &settings,
+            &|_, _, branch, _| {
+                if branch == "feature/merged" {
+                    PrAtHead::Merged(merged_days_ago(30))
+                } else {
+                    PrAtHead::Open
+                }
+            },
+            now,
+        )
+        .unwrap();
+
+        let prepared = repository::prepare_with_pr_lookup(
+            &volume.root,
+            &volume.primary_args(),
+            &|_, _, _, _| true,
+            volume._temp.path(),
+        )
+        .unwrap();
+        assert!(outcome.inspection_error.is_none(), "{outcome:?}");
+        assert!(outcome.removed.is_empty(), "{outcome:?}");
+        assert!(prepared.reaped.is_empty(), "{prepared:?}");
+        assert!(!repository::is_tree_evicted(&idle));
+        assert!(evicted_record.is_file());
+        for checkout in checkouts {
+            assert_eq!(std::fs::read_to_string(checkout.join("draft")).unwrap(), "unfinished work");
+        }
+    }
+
+    #[test]
     fn admission_reaps_an_eligible_parent_after_its_registered_child() {
         let _fork = super::super::tests::fork_guard();
         let volume = Volume::new();
@@ -5671,7 +5799,11 @@ mod tests {
             )
             .unwrap();
             assert_eq!(outcome.worktrees_removed, 1, "admission={admission}: {outcome:?}");
-            assert_eq!(outcome.worktrees_failed, 1, "admission={admission}: {outcome:?}");
+            assert_eq!(
+                outcome.preserved,
+                ["contains another Git checkout"],
+                "admission={admission}: {outcome:?}"
+            );
             assert!(!empty.exists());
             assert!(populated.join(submodule).join("fixture").is_file());
         }
