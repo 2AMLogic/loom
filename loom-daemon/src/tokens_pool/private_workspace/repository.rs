@@ -1910,11 +1910,9 @@ const WORKTREE_REMOVALS: &str = ".loom-worktree-removals";
 const WORKTREE_REMOVAL_MARKER: &str = "loom-worktree-removal-v1";
 const DETACHED_WORKTREE: &str = "detached";
 
-/// Move a proven clean worktree into its own Git admin directory. That
-/// atomic rename is also a recovery marker. From then on a fresh preparation
-/// can detach the registration atomically, without deleting files on its
-/// critical path or pruning anyone else's worktree.
-pub(super) fn reclaim_worktree(root: &Path, repo: &Path, path: &Path) -> Result<bool> {
+/// Git removes this directory along with the linked checkout, even though
+/// the two paths are separate. Verify the registration in both directions.
+pub(super) fn linked_worktree_admin(root: &Path, repo: &Path, path: &Path) -> Result<PathBuf> {
     let worktrees = repo.join(".git/worktrees");
     let git_dir = git_output(path, &["rev-parse", "--absolute-git-dir"], &[], &[])?;
     let admin = Path::new(OsStr::from_bytes(git_dir.strip_suffix(b"\n").unwrap_or(&git_dir)));
@@ -1926,21 +1924,25 @@ pub(super) fn reclaim_worktree(root: &Path, repo: &Path, path: &Path) -> Result<
         registered_worktree(root, admin)? == path,
         "Git worktree registration does not match the checkout"
     );
-    // Keep Git's protection for initialized submodules and untracked
-    // residue. An empty submodule checkout is safe to remove with its
-    // parent. The check and rename run under the exclusive seat lease.
-    if has_submodule_data(path, admin)?
-        || !git(
-            path,
-            &[
-                "--no-optional-locks",
-                "status",
-                "--porcelain=v1",
-                "--untracked-files=all",
-                "--ignore-submodules=none",
-            ],
-        )?
-        .is_empty()
+    Ok(admin.to_owned())
+}
+
+/// Move a proven clean worktree into its own Git admin directory. That
+/// atomic rename is also a recovery marker. From then on a fresh preparation
+/// can detach the registration atomically, without deleting files on its
+/// critical path or pruning anyone else's worktree.
+pub(super) fn reclaim_worktree(root: &Path, path: &Path, admin: &Path) -> Result<bool> {
+    if !git(
+        path,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )?
+    .is_empty()
     {
         return Ok(false);
     }
@@ -1958,19 +1960,31 @@ pub(super) fn contains_other_checkout(
     directory: &Path,
     expected_checkout: Option<&Path>,
 ) -> Result<bool> {
+    let expected_git_dir = expected_checkout.map(|checkout| checkout.join(".git"));
     let mut pending = vec![directory.to_owned()];
     while let Some(parent) = pending.pop() {
+        let (mut head, mut objects, mut refs) = (false, false, false);
         for entry in parent
             .read_dir()
             .with_context(|| format!("inspect checkouts under {}", parent.display()))?
         {
             let entry = entry?;
-            if entry.file_name() == ".git" && Some(parent.as_path()) != expected_checkout {
-                return Ok(true);
+            let kind = entry.file_type()?;
+            match entry.file_name().as_bytes() {
+                b".git" if Some(parent.as_path()) != expected_checkout => return Ok(true),
+                b"HEAD" => head = kind.is_file() || kind.is_symlink(),
+                b"objects" => objects = kind.is_dir() || kind.is_symlink(),
+                b"refs" => refs = kind.is_dir() || kind.is_symlink(),
+                _ => {}
             }
-            if entry.file_type()?.is_dir() {
+            if kind.is_dir() {
                 pending.push(entry.path());
             }
+        }
+        // Bare and separate Git directories have no enclosing .git marker.
+        // Their object store can back a checkout anywhere on the volume.
+        if head && objects && refs && Some(parent.as_path()) != expected_git_dir.as_deref() {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -2343,13 +2357,15 @@ fn reap_finished_worktrees(
         if !has_finished_pr(repo, repository, &branch, tip.trim()) {
             continue;
         }
-        match worktrees.preserve_reason(&canonical, seat_reclaim::RemovalRoot::Checkout) {
+        match linked_worktree_admin(root, repo, &canonical).and_then(|admin| {
+            worktrees.preserve_reason(&canonical, seat_reclaim::RemovalRoot::LinkedWorktree(&admin))
+        }) {
             Ok(Some(_)) => continue,
             Ok(None) => {}
             Err(error) => {
                 // Finished-PR cleanup is optional. Preserve the remaining
                 // checkouts and let preparation run its normal reuse checks.
-                log::warn!("skipping finished worktree removal: cannot rule out a nested checkout: {error:#}");
+                log::warn!("skipping finished worktree removal: cannot inspect checkout and Git directory: {error:#}");
                 break;
             }
         }

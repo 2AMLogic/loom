@@ -176,10 +176,11 @@ PR is removed even when it carries uncommitted or untracked files. The
 removal is forced (`git worktree remove --force`): those uncommitted and
 untracked files are deleted with the worktree, while the branch ref and its
 commits are kept. Locked worktrees, the primary clone, and worktrees with
-unpublished commits are never reaped; when such a worktree is dirty, the
-refusal above still applies. Every path the reap removes is reported to the
-host on both success and refusal. The host logs each removed path with its
-account and repository before returning the preparation result.
+unpublished commits are never reaped. Preparation also keeps a linked worktree
+whose Git directory holds a deinitialized submodule's history. A preserved,
+dirty worktree still triggers the refusal above. Every path the reap removes
+is reported to the host on both success and refusal. The host logs each removed
+path with its account and repository before returning the preparation result.
 
 ### An unwritable seat temp directory (`seat_temp_unwritable`)
 
@@ -399,8 +400,10 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   submodules and retains submodule Git data in previously evicted clones.
   Before recursively deleting a directory, reclaim and finished-PR cleanup
   check the seat clones' worktree registrations and inspect the directory
-  for nested Git checkouts, including in ignored paths. A checkout registered
-  by a submodule or another repository protects its enclosing directory.
+  for nested Git checkouts and backing repositories, including in ignored
+  paths. A checkout registered by a submodule or another repository protects
+  its enclosing directory. A locked checkout elsewhere on the seat retains its
+  Git database even when that database is a bare repository inside an idle clone.
   Scratch directories that are themselves checkouts are also preserved.
   An incomplete inspection leaves the candidate in place.
 - **Paced.** A walk or opted-in admission reserves the seat's next eligible

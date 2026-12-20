@@ -705,9 +705,11 @@ fn registered_worktree_paths(root: &Path) -> anyhow::Result<Vec<RegisteredWorktr
     Ok(paths)
 }
 
-pub(super) enum RemovalRoot {
+pub(super) enum RemovalRoot<'a> {
     Scratch,
-    Checkout,
+    Clone,
+    /// Removing a linked checkout also removes its per-worktree Git directory.
+    LinkedWorktree(&'a Path),
 }
 
 /// Git status in one checkout cannot see another clone's registrations in
@@ -730,7 +732,7 @@ impl<'a> VolumeWorktrees<'a> {
     pub(super) fn preserve_reason(
         &mut self,
         directory: &Path,
-        kind: RemovalRoot,
+        kind: RemovalRoot<'_>,
     ) -> anyhow::Result<Option<&'static str>> {
         let paths = self
             .paths
@@ -748,8 +750,18 @@ impl<'a> VolumeWorktrees<'a> {
         {
             return Ok(Some("contains another registered worktree"));
         }
-        Ok(repository::contains_other_checkout(directory, (!scratch).then_some(directory))?
-            .then_some("contains another Git checkout"))
+        if repository::contains_other_checkout(directory, (!scratch).then_some(directory))? {
+            return Ok(Some("contains another Git checkout"));
+        }
+        if let RemovalRoot::LinkedWorktree(admin) = kind {
+            if repository::has_submodule_data(directory, admin)? {
+                return Ok(Some("contains submodule data"));
+            }
+            if repository::contains_other_checkout(admin, None)? {
+                return Ok(Some("contains another Git checkout"));
+            }
+        }
+        Ok(None)
     }
 
     pub(super) fn worktree_removed(&mut self, removed: &Path) {
@@ -880,13 +892,16 @@ fn inspect_entry(
                     .push("merged PR grace period not passed".into());
                 return Ok(());
             }
-            if let Some(reason) = worktrees.preserve_reason(&canonical, RemovalRoot::Checkout)? {
+            let admin = repository::linked_worktree_admin(root, repo, &canonical)?;
+            if let Some(reason) =
+                worktrees.preserve_reason(&canonical, RemovalRoot::LinkedWorktree(&admin))?
+            {
                 outcome.preserved.push(reason.into());
                 return Ok(());
             }
             let held = crate::fs_util::dir_size_bytes(&canonical).unwrap_or(0);
             let removed = if args.admission_target.is_some() {
-                repository::reclaim_worktree(root, repo, &canonical)
+                repository::reclaim_worktree(root, &canonical, &admin)
             } else {
                 repository::remove_worktree(repo, path, false).map(|()| true)
             };
@@ -1088,7 +1103,7 @@ fn inspect_idle_clone(
         preserved.push(reason);
     } else if repository::has_submodule_data(&clone.path, &clone.path.join(".git"))? {
         preserved.push(format!("contains submodule data ({rel})"));
-    } else if let Some(reason) = worktrees.preserve_reason(&clone.path, RemovalRoot::Checkout)? {
+    } else if let Some(reason) = worktrees.preserve_reason(&clone.path, RemovalRoot::Clone)? {
         preserved.push(format!("{reason} ({rel})"));
     } else if whole_clone {
         remove_evicted_clone(&clone.path, &clone.identity_record, &rel, outcome);
@@ -5424,6 +5439,52 @@ mod tests {
     }
 
     #[test]
+    fn admission_preserves_the_bare_repository_of_a_locked_checkout() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (sibling, record, _) = volume.additional_clone("sibling");
+        std::fs::write(sibling.join(".git/info/exclude"), "/ignored/\n").unwrap();
+        raw_git(
+            &sibling,
+            &[
+                "clone",
+                "--bare",
+                volume.remote.to_str().unwrap(),
+                "ignored/store",
+            ],
+        );
+        let bare = sibling.join("ignored/store");
+        let checkout = volume.root.join("locked-checkout");
+        raw_git(
+            &bare,
+            &[
+                "worktree",
+                "add",
+                "--lock",
+                "-b",
+                "draft",
+                checkout.to_str().unwrap(),
+            ],
+        );
+        let draft =
+            crate::test_git_helpers::commit_file(&checkout, "draft", "unpublished work", "draft");
+        assert!(repository::worktree_status(&sibling).unwrap().is_empty());
+
+        let now = Utc::now();
+        set_mtime(&record, now - Duration::days(90));
+        let mut settings = args(0, 0);
+        settings.admission_target = Some("repo".into());
+        let outcome =
+            seat_reclaim(&volume.root, &settings, &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
+        assert!(outcome.inspection_error.is_none(), "{outcome:?}");
+        assert_eq!(raw_git(&checkout, &["rev-parse", "--verify", "HEAD^{commit}"]), draft);
+        assert!(raw_git(&bare, &["worktree", "list", "--porcelain"])
+            .lines()
+            .any(|line| line == "locked" || line.starts_with("locked ")));
+        assert_eq!(outcome.trees_removed, 0, "{outcome:?}");
+    }
+
+    #[test]
     fn admission_preserves_submodule_drafts_and_git_data_during_clone_eviction() {
         let _fork = super::super::tests::fork_guard();
         let volume = Volume::new();
@@ -5579,6 +5640,89 @@ mod tests {
             .unwrap()
             .iter()
             .any(|w| w.locked && w.path == nested));
+    }
+
+    #[test]
+    fn admission_and_preparation_preserve_deinitialized_submodule_history() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        std::fs::write(volume.repo().join(".git/info/exclude"), "/.loom/worktrees/\n").unwrap();
+        let parent = volume.worktree("finished", true);
+        raw_git(
+            &parent,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                volume.remote.to_str().unwrap(),
+                "module",
+            ],
+        );
+        raw_git(&parent, &["commit", "-m", "register submodule"]);
+        raw_git(&parent, &["push", "origin", "HEAD"]);
+        let module = parent.join("module");
+        let admin = raw_git(&module, &["rev-parse", "--absolute-git-dir"]);
+        raw_git(&module, &["switch", "-c", "draft"]);
+        let draft =
+            crate::test_git_helpers::commit_file(&module, "draft", "unpublished work", "draft");
+        raw_git(&parent, &["submodule", "deinit", "--force", "--", "module"]);
+        assert!(repository::worktree_status(&parent).unwrap().is_empty());
+        let read_draft = || {
+            raw_git(
+                &volume.repo(),
+                &[
+                    "--git-dir",
+                    &admin,
+                    "--work-tree",
+                    ".",
+                    "rev-parse",
+                    "--verify",
+                    "refs/heads/draft^{commit}",
+                ],
+            )
+        };
+
+        // The same gitlink in a never-initialized checkout owns no local data.
+        let empty = volume.root.join("uninitialized");
+        raw_git(
+            &parent,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "uninitialized",
+                empty.to_str().unwrap(),
+            ],
+        );
+        let mut settings = args(0, 0);
+        settings.admission_target = Some("repo".into());
+        let outcome = seat_reclaim(
+            &volume.root,
+            &settings,
+            &|_, _, branch, _| {
+                if branch == "feature/finished" {
+                    PrAtHead::Merged(merged_days_ago(30))
+                } else {
+                    PrAtHead::Open
+                }
+            },
+            Utc::now(),
+        )
+        .unwrap();
+        assert!(outcome.inspection_error.is_none(), "{outcome:?}");
+        assert_eq!(outcome.worktrees_removed, 0, "{outcome:?}");
+        assert_eq!(read_draft(), draft);
+        let prepared = repository::prepare_with_pr_lookup(
+            &volume.root,
+            &volume.primary_args(),
+            &|_, _, _, _| true,
+            volume._temp.path(),
+        )
+        .unwrap();
+        assert_eq!(read_draft(), draft);
+        assert_eq!(prepared.reaped, [empty.to_str().unwrap()]);
+        assert!(parent.exists());
     }
 
     #[test]
