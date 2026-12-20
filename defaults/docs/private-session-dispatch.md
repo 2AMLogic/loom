@@ -242,6 +242,8 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   unpublished branch, no stranded detached commit, and no stash (#16145) — and
   its index permits Git to check every tracked path. A checkout with an
   `assume-unchanged` or `skip-worktree` entry keeps its working tree.
+  Reclaim also retains checkouts with an active Git operation, including a
+  paused rebase whose autostash holds uncommitted work.
   Eviction also requires the `work/.identity/<slug>.json` last-preparation
   timestamp to be at least `cloneMaxAgeHours` old (future timestamps are never
   evicted); otherwise the clone is preserved and the report names why (`linked
@@ -268,10 +270,11 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   requires every commit reachable from local refs, including tags, to be
   reachable from an origin remote-tracking ref. A clone with unpublished
   ref history is kept whole with the reason `unpushed commits on local refs`.
-  Removal renames the clone to `work/.removing-<slug>` first, then
+  Removal renames the clone to a fresh `work/.removing-*` directory, then
   drops the record and deletes the directory. After an interruption the seat
-  can clone again. Before deleting a staged clone, reclaim repeats the local
-  work and publication checks and checks Git object connectivity. It
+  can clone again, and future removals use their own staging directories.
+  Before deleting a staged clone, reclaim repeats the local work and
+  publication checks and verifies Git object connectivity. It
   preserves incomplete databases and objects whose refs may already have
   been deleted. A completed whole-clone removal emits one `reaper.removal`
   span (`kind = "clone"`, path `work/<slug>`, the whole clone's `bytes`) in
@@ -364,7 +367,8 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   launchers that name an account all use the same turn. After acquiring the
   seat lease and proving the container is running and idle, admission takes
   **one turn of the same leased, idle-only verb the walk runs**, then begins
-  the job. A diagnostic `roles draw --explain` only checks seat availability.
+  the job. Preparation, setup and launch use the same container ID as the idle
+  proof. A diagnostic `roles draw --explain` only checks seat availability.
   The job in flight holds the lease until it ends. A manual `session-exec host`
   directed at a private container also holds that account's lease. If Loom
   cannot find the account registration, supply the account's workspace through

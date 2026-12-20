@@ -1330,7 +1330,7 @@ pub(super) fn has_stash(repo: &Path) -> Result<bool> {
 }
 
 /// The prefix of the directory an in-progress whole-clone removal moved the
-/// clone to (#16145): `work/.removing-<slug>`. It fails `safe_segment`, so
+/// clone to (#16145): `work/.removing-<unique>`. It fails `safe_segment`, so
 /// `seat_reclaim::volume_clones` never enumerates it, and `prepare` only
 /// ever looks at `.cloning-<slug>`.
 pub(super) const REMOVING_PREFIX: &str = ".removing-";
@@ -1339,9 +1339,8 @@ pub(super) const REMOVING_PREFIX: &str = ".removing-";
 /// record (#16145). The caller has proven the clone idle and clean; this is
 /// the mechanics, ordered so no failure can strand the seat on a half-state:
 ///
-/// 1. the clone is **renamed** out of its ready path into
-///    `work/.removing-<slug>` (atomic, same directory), so from here on
-///    `prepare` for this slug sees no clone and re-clones cleanly;
+/// 1. the clone is **renamed** atomically into a fresh sibling directory.
+///    `prepare` can re-clone the slug, and future removals get their own slot;
 /// 2. the identity record is removed (already absent is fine) — a record
 ///    without a clone is re-cloned too, so this order is safe either way;
 /// 3. the renamed directory is deleted. If that fails, the leftover is
@@ -1354,11 +1353,11 @@ pub(super) fn remove_idle_clone(clone: &Path, record: &Path) -> std::io::Result<
     let parent = clone.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "clone path has no parent directory")
     })?;
-    let name = clone.file_name().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "clone path has no file name")
-    })?;
-    let removing = parent.join(format!("{REMOVING_PREFIX}{}", name.to_string_lossy()));
-    std::fs::rename(clone, &removing)?;
+    let slot = tempfile::Builder::new()
+        .prefix(REMOVING_PREFIX)
+        .tempdir_in(parent)?;
+    std::fs::rename(clone, slot.path())?;
+    let removing = slot.keep();
     match std::fs::remove_file(record) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1962,9 +1961,28 @@ pub(super) fn contains_other_checkout(
 }
 
 /// Local work hidden from porcelain status must survive recursive removal.
-pub(super) fn index_preserve_reason(path: &Path, admin: &Path) -> Result<Option<&'static str>> {
+pub(super) fn git_state_preserve_reason(path: &Path, admin: &Path) -> Result<Option<&'static str>> {
     use std::io::ErrorKind::NotFound;
 
+    // A paused operation can have a clean index and a published HEAD while
+    // its only copy of local changes lives in the per-worktree Git directory.
+    for marker in [
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+        "REBASE_HEAD",
+        "MERGE_HEAD",
+        "MERGE_AUTOSTASH",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_START",
+    ] {
+        match admin.join(marker).symlink_metadata() {
+            Ok(_) => return Ok(Some("Git operation in progress")),
+            Err(error) if error.kind() == NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     match admin.join("modules").symlink_metadata() {
         Ok(_) => return Ok(Some("contains submodule data")),
         Err(error) if error.kind() == NotFound => {}

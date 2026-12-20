@@ -3055,7 +3055,7 @@ fn a_failed_replacement_restores_the_original_running_seat_before_returning() {
         assert_eq!(seat.container_id.as_deref(), Some(CONTAINER_ID));
         assert_eq!(seat.image.as_deref(), Some(LEGACY_LATEST));
         assert!(seat.running);
-        docker::setup(&env.config).unwrap();
+        docker::setup(CONTAINER_ID).unwrap();
         docker::control(&env.config, CONTAINER_ID).unwrap();
         assert_eq!(std::fs::read(env.dir.join("workspace.json")).unwrap(), record);
         assert!(env.config.profile.join("auth.json").is_file());
@@ -5629,20 +5629,21 @@ fn a_job_in_flight_is_never_preempted_and_the_queued_job_is_admitted_after_one_t
     let turns = seat_reclaim_execs(&env);
     assert_eq!(turns.len(), 1, "exactly one turn");
     {
+        let prepare = exec_of(&env, "prepare").expect("the target was prepared");
+        let setup = exec_of(&env, "setup").expect("the target was set up");
         let engine = env.engine();
-        let exec = &engine.calls[turns[0]];
-        let exec_target = &exec[exec.iter().position(|arg| arg == "loom-daemon").unwrap() - 1];
         let top = engine.calls[..turns[0]]
             .iter()
             .rfind(|args| args[0] == "top")
             .expect("reclaim requires an idle process list first");
-        assert_eq!(&top[1], exec_target, "idle proof and reclaim must address the same ID");
+        assert_eq!(top[1], job.container_id);
+        assert!(turns[0] < prepare && prepare < setup);
+        for index in [turns[0], prepare, setup] {
+            let exec = &engine.calls[index];
+            let target = &exec[exec.iter().position(|arg| arg == "loom-daemon").unwrap() - 1];
+            assert_eq!(target, &job.container_id, "wrong container for {exec:?}");
+        }
     }
-    assert!(
-        turns[0] < exec_of(&env, "prepare").expect("the target was prepared"),
-        "the turn runs before the job's own preparation: {:?}",
-        env.engine().calls
-    );
     assert_eq!(maintenance_record(&env).unwrap().last_outcome, "reclaimed");
     assert!(
         lease::Lease::acquire(&env.dir)
@@ -5659,6 +5660,86 @@ fn a_job_in_flight_is_never_preempted_and_the_queued_job_is_admitted_after_one_t
     assert_eq!(seat_reclaim_execs(&env).len(), 1, "no turn inside the interval");
     drop(next);
     drop(super::tests::reacquire(&env.dir));
+}
+
+#[test]
+#[serial]
+fn standalone_admission_launches_on_the_container_that_ran_maintenance() {
+    use crate::env_test_support::EnvGuard;
+
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let env = admitable();
+    let root = env.workspace.path();
+    set_maintenance_window(root, Some(45));
+
+    let fixture = tempfile::tempdir().unwrap();
+    let files = fixture.path();
+    std::fs::write(
+        files.join("inspect.json"),
+        json!([env.engine().containers[&env.config.container]]).to_string(),
+    )
+    .unwrap();
+    let cli = files.join("docker");
+    crate::exec_test_support::write_executable(
+        &cli,
+        r#"#!/bin/sh
+case "$1:$2" in
+  inspect:--type)
+    printf '%s\n' "$4" > "$LOOM_TEST_JOB_DOCKER/preflight-target"
+    exec /bin/cat "$LOOM_TEST_JOB_DOCKER/inspect.json"
+    ;;
+  exec:-i)
+    shift 4
+    while [ "$1" = --env ]; do shift 2; done
+    printf '%s\n' "$1" > "$LOOM_TEST_JOB_DOCKER/worker-target"
+    shift 5
+    IFS= read -r heartbeat || exit 97
+    printf '\036loom-session-clean:%s\037' "$1" >&2
+    ;;
+  exec:*)
+    printf '%s\n' "$2" > "$LOOM_TEST_JOB_DOCKER/protocol-target"
+    printf '%s\n' loom-session-exec-v1
+    ;;
+  *) exit 99 ;;
+esac
+"#,
+    );
+    let _docker = EnvGuard::set(crate::docker_bin::DOCKER_BIN_ENV, &cli)
+        .and_set(crate::tokens_pool::session_dispatch_lock::LOCK_DIR_ENV, Some(files.as_os_str()))
+        .and_set("LOOM_TEST_JOB_DOCKER", Some(files.as_os_str()));
+    let code = run_job(
+        root,
+        JobArgs {
+            name: "alice".into(),
+            kind: JobKind::Interactive,
+            owner: "operator".into(),
+            issue: None,
+            branch: None,
+            repository: None,
+            command: vec!["true".into()],
+        },
+    )
+    .unwrap();
+    assert_eq!(code, 0);
+    for probe in ["preflight-target", "protocol-target", "worker-target"] {
+        assert_eq!(
+            std::fs::read_to_string(files.join(probe)).unwrap().trim(),
+            CONTAINER_ID,
+            "{probe}"
+        );
+    }
+    let turns = seat_reclaim_execs(&env);
+    let prepare = exec_of(&env, "prepare").expect("the standalone target was prepared");
+    assert_eq!(turns.len(), 1);
+    assert!(turns[0] < prepare);
+    let engine = env.engine();
+    for index in [turns[0], prepare] {
+        let exec = &engine.calls[index];
+        let target = &exec[exec.iter().position(|arg| arg == "loom-daemon").unwrap() - 1];
+        assert_eq!(target, CONTAINER_ID, "wrong container for {exec:?}");
+    }
+    assert!(lease::read(&env.dir).unwrap().is_none());
 }
 
 #[test]

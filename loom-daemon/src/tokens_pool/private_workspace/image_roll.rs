@@ -186,7 +186,7 @@ fn verify_running(config: &Config, state: &Value, retained: Option<&str>) -> Res
     docker::validate_replacing(config, state, retained)?;
     ensure!(reports_running(Some(state)), "private session is not running");
     let id = state["Id"].as_str().context("container ID unavailable")?;
-    docker::setup(config)?;
+    docker::setup(id)?;
     docker::control(config, id)?;
     let current = docker::inspect(&config.container)?.context("verified session disappeared")?;
     ensure!(

@@ -24,7 +24,7 @@
 //!   (`autonomous.worktreeReaper.gracePeriodSecs`).
 //! - **Clone working trees** (#16005): additional clones (`work/<slug>`)
 //!   carrying no linked worktree, no dirty files, no unpublished branch,
-//!   stranded detached commit or stash, and unused past
+//!   stranded detached commit, stash or in-progress Git operation, and unused past
 //!   `autonomous.worktreeReaper.scratchReclaim.cloneMaxAgeHours` (default 168h
 //!   / 7d). Keeps `.git` intact; the next `prepare_target` re-materializes
 //!   the working tree. The single primary clone (`repo`) keeps its working
@@ -752,7 +752,7 @@ impl<'a> VolumeWorktrees<'a> {
         }
         if matches!(kind, RemovalRoot::Clone) {
             if let Some(reason) =
-                repository::index_preserve_reason(directory, &directory.join(".git"))?
+                repository::git_state_preserve_reason(directory, &directory.join(".git"))?
             {
                 return Ok(Some(reason));
             }
@@ -761,7 +761,7 @@ impl<'a> VolumeWorktrees<'a> {
             return Ok(Some("contains another Git checkout"));
         }
         if let RemovalRoot::LinkedWorktree(admin) = kind {
-            if let Some(reason) = repository::index_preserve_reason(directory, admin)? {
+            if let Some(reason) = repository::git_state_preserve_reason(directory, admin)? {
                 return Ok(Some(reason));
             }
             if repository::contains_other_checkout(admin, None)? {
@@ -1137,6 +1137,10 @@ fn sweep_abandoned_removals(worktrees: &mut VolumeWorktrees<'_>, outcome: &mut S
             continue;
         }
         let path = entry.path();
+        // An interruption can leave an empty reservation before the rename.
+        if std::fs::remove_dir(&path).is_ok() {
+            continue;
+        }
         let rel = relative(worktrees.root, &path);
         outcome.clones_scanned += 1;
         match staged_clone_preserve_reason(worktrees, &path, &rel) {
@@ -5561,6 +5565,113 @@ mod tests {
         raw_git(&sibling, &["fetch", "origin"]);
         let published = reclaim();
         assert_eq!(published.clones_removed, 1, "{published:?}");
+    }
+
+    #[test]
+    fn admission_preserves_a_paused_rebase_and_its_autostash() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (sibling, record, _) = volume.additional_clone("sibling");
+        raw_git(&sibling, &["switch", "-c", "topic"]);
+        crate::test_git_helpers::commit_file(&sibling, "topic", "published", "topic");
+        raw_git(&sibling, &["push", "origin", "topic"]);
+        raw_git(&sibling, &["fetch", "origin"]);
+        let draft = b"uncommitted edit saved only by the rebase";
+        std::fs::write(sibling.join("fixture"), draft).unwrap();
+        raw_git(
+            &sibling,
+            &[
+                "-c",
+                "sequence.editor=sed -i.bak s/^pick/edit/",
+                "rebase",
+                "-i",
+                "--autostash",
+                "HEAD^",
+            ],
+        );
+        let autostash = sibling.join(".git/rebase-merge/autostash");
+        let saved = std::fs::read_to_string(&autostash).unwrap();
+        assert_eq!(
+            raw_git(&sibling, &["show", &format!("{}:fixture", saved.trim())]).as_bytes(),
+            draft
+        );
+        assert!(raw_git(&sibling, &["status", "--porcelain"]).is_empty());
+        assert!(raw_git(&sibling, &["stash", "list"]).is_empty());
+        assert_eq!(repository::ahead_of_origin(&sibling, "HEAD").unwrap(), 0);
+
+        let now = Utc::now();
+        let mut settings = args(0, 0);
+        settings.admission_target = Some("repo".into());
+        let reclaim =
+            || seat_reclaim(&volume.root, &settings, &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
+
+        set_mtime(&record, now - Duration::days(10));
+        let eviction = reclaim();
+        assert_eq!(eviction.trees_removed, 0, "{eviction:?}");
+        assert_eq!(eviction.trees_preserved, ["Git operation in progress (work/sibling)"]);
+        assert!(sibling.join("fixture").is_file());
+
+        // Model an older eviction interrupted after it wrote the marker.
+        let marker = sibling.join(repository::TREE_EVICTED_MARKER);
+        std::fs::write(&marker, "1\n").unwrap();
+        set_mtime(&record, now - Duration::days(31));
+        let removal = reclaim();
+        assert_eq!(removal.clones_removed, 0, "{removal:?}");
+        assert_eq!(removal.clones_preserved, ["Git operation in progress (work/sibling)"]);
+        assert_eq!(std::fs::read_to_string(&autostash).unwrap(), saved);
+
+        std::fs::remove_file(marker).unwrap();
+        raw_git(&sibling, &["rebase", "--continue"]);
+        assert_eq!(std::fs::read(sibling.join("fixture")).unwrap(), draft);
+        assert!(!autostash.exists());
+    }
+
+    #[test]
+    fn admission_removes_a_clean_clone_beside_an_unverifiable_prior_removal() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (sibling, record, remote) = volume.additional_clone("sibling");
+        let draft = sibling.join("draft");
+        std::fs::write(&draft, b"recoverable prior work").unwrap();
+        let blob = raw_git(&sibling, &["hash-object", "-w", "draft"]);
+        repository::evict_working_tree(
+            &sibling,
+            &repository::working_tree_entries(&sibling).unwrap(),
+        )
+        .unwrap();
+        let staged = volume.root.join("work/.removing-sibling");
+        std::fs::rename(&sibling, &staged).unwrap();
+        std::fs::remove_file(staged.join(".git/HEAD")).unwrap();
+        std::fs::remove_file(&record).unwrap();
+        let object = staged
+            .join(".git/objects")
+            .join(&blob[..2])
+            .join(&blob[2..]);
+        let saved = std::fs::read(&object).unwrap();
+
+        repository::prepare(
+            &volume.root,
+            &repository::PrepareArgs {
+                repository: remote.to_str().unwrap().into(),
+                slug: Some("sibling".into()),
+                ..volume.primary_args()
+            },
+        )
+        .unwrap();
+        let now = Utc::now();
+        set_mtime(&record, now - Duration::days(31));
+        let mut settings = args(0, 0);
+        settings.admission_target = Some("repo".into());
+        let reclaim =
+            || seat_reclaim(&volume.root, &settings, &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
+
+        let eviction = reclaim();
+        assert_eq!(eviction.trees_removed, 1, "{eviction:?}");
+        let removal = reclaim();
+        assert_eq!(removal.clones_removed, 1, "{removal:?}");
+        assert!(!sibling.exists());
+        assert!(!record.exists());
+        assert_eq!(std::fs::read(object).unwrap(), saved);
     }
 
     #[test]

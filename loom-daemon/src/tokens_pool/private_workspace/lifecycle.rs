@@ -819,7 +819,7 @@ fn start_batch(
     // boundary this host supports: provisioning the managed hook and then
     // discovering the bundle is missing/stale would leave an apparently ready
     // session whose guard code lives in worker-writable paths (issue #8839).
-    docker::setup(&config)?;
+    docker::setup(id)?;
     docker::control(&config, id)?;
     if defer_save {
         save(&dir.join("workspace.json"), &config)?;
@@ -1109,7 +1109,7 @@ pub fn recover(
     }
     mark_session_managed(&config.profile, &config.container)?;
     let id = state["Id"].as_str().context("container id unavailable")?;
-    docker::setup(&config)?;
+    docker::setup(id)?;
     docker::control(&config, id)?;
     snapshot(config, &dir)
 }
@@ -1782,7 +1782,7 @@ fn run_leased_job(
     docker::recheck_control(config, id, &job.control)?;
     let code = crate::session_exec::run_host(crate::session_exec::HostArgs {
         owner_pid: None,
-        container: config.container.clone(),
+        container: id.to_owned(),
         workdir: target.path.clone(),
         env,
         child_env: auth.child_env(),

@@ -751,7 +751,7 @@ impl Selection {
         docker::reclaim_legacy_uv_venv(&state, id)?;
         // The issue helper owns creation of its worktree/branch in the clone.
         job.base_revision = docker::prepare_target(&config, root, &target, id, None)?;
-        docker::setup(&config)?;
+        docker::setup(id)?;
         // Bind the verified control boundary to this account/container/lease
         // BEFORE any mutable work is admitted. Spawn rechecks the same identity.
         job.control = docker::control(&config, id)?;

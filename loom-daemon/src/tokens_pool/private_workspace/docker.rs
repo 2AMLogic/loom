@@ -1084,17 +1084,9 @@ pub(super) fn verify_image_with(image: &str, timeout: Duration) -> Result<()> {
         .context("refusing to create a private session from the configured override image")
 }
 
-pub(super) fn setup(config: &Config) -> Result<()> {
-    let output = command_with(
-        &[
-            "exec",
-            &config.container,
-            "loom-daemon",
-            "private-workspace",
-            "setup",
-        ],
-        EXEC_TIMEOUT,
-    )?;
+pub(super) fn setup(id: &str) -> Result<()> {
+    let output =
+        command_with(&["exec", id, "loom-daemon", "private-workspace", "setup"], EXEC_TIMEOUT)?;
     report(&output)
 }
 
@@ -1995,7 +1987,7 @@ pub(super) fn prepare_with(
         child_env.extend(relay.env());
     }
     args.extend([
-        &config.container,
+        id,
         "loom-daemon",
         "private-workspace",
         "prepare",
