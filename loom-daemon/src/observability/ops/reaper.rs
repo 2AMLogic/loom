@@ -111,6 +111,11 @@ pub struct Pass<'a> {
     /// The backup refs that pass pushed, one per `backed_up` worktree — the
     /// restore handle, so an operator can find the content from the span.
     pub backup_refs: Vec<&'a str>,
+    /// The pass stopped before it evaluated every candidate it listed
+    /// (#17485), so its counts cover only part of them: the seat pass sets
+    /// it when a Git error stopped its inspection. What it did not reach
+    /// appears in neither `removed`, `failed` nor `preserved`.
+    pub incomplete: bool,
 }
 
 /// The workspace directory's name, lowercased: the repo identity a span can
@@ -152,6 +157,12 @@ pub fn pass_span(repo_root: &Path, p: &Pass<'_>, at: DateTime<Utc>) -> SpanRecor
     attributes.insert("loom.reaper.backed_up".into(), p.backed_up.to_string());
     if !p.backup_refs.is_empty() {
         attributes.insert("loom.reaper.backup_refs".into(), p.backup_refs.join(" "));
+    }
+    // #17485: absent when the pass ran to the end, like the per-reason
+    // counts — an operator reading a checkout's absence from every count
+    // needs to know whether the pass ever judged it.
+    if p.incomplete {
+        attributes.insert("loom.reaper.inspection_incomplete".into(), "true".to_owned());
     }
     for reason in PRESERVE_REASONS {
         let n = p
@@ -286,6 +297,12 @@ pub struct SeatAttempt<'a> {
     /// fixed `skip(<class>)` (`skip(image)`, `skip(busy)`, `skip(stopped)`,
     /// `skip(not-idle)`), or `error`. Never the skip's free-text reason.
     pub outcome: &'a str,
+    /// For an `error` outcome, the step that failed the seat as a fixed
+    /// token (`containment`, `container-identity`, …; #17485): the bounded
+    /// reason an operator can act on and an alert can group by, in place of
+    /// the free-text reason, which names host paths and never exports.
+    /// `None` for every other outcome.
+    pub error: Option<&'a str>,
     /// The session image reference the container runs (`Config.Image`) — the
     /// in-container verb's version proxy, since a stock release image is
     /// tagged with the `loom-daemon` version it ships. Absent when the walk
@@ -326,6 +343,12 @@ pub fn seat_reclaim_span(s: &SeatAttempt<'_>, host: &str, at: DateTime<Utc>) -> 
     attributes.insert("loom.seat_reclaim.seat".into(), s.account.to_string());
     attributes.insert("loom.seat_reclaim.host".into(), host.to_string());
     attributes.insert("loom.seat_reclaim.outcome".into(), s.outcome.to_string());
+    // #17485: the reason an `error` seat carries, in every walk — only a
+    // walk that reached no seat says so in its status, so a seat that failed
+    // beside one that ran used to be `error` with nothing else.
+    if let Some(error) = s.error {
+        attributes.insert("loom.seat_reclaim.error".into(), error.to_owned());
+    }
     if let Some(image) = s.image {
         attributes.insert("loom.seat_reclaim.image".into(), image.to_string());
     }
@@ -398,6 +421,7 @@ mod tests {
             bytes: 4096,
             backed_up: 0,
             backup_refs: Vec::new(),
+            incomplete: false,
         }
     }
 
@@ -430,6 +454,9 @@ mod tests {
             ("unpushed commits on HEAD", "not_merged"),
             ("PR closed without merging (not merged)", "not_merged"),
             ("no merged PR for the branch at this tip", "not_merged"),
+            // #17485: a Loom-managed detached checkout whose PR is not
+            // merged at the checked-out commit.
+            ("no merged PR at this commit", "not_merged"),
             ("merged PR grace period not passed", "grace"),
             ("worktree locked (in use)", "in_use"),
         ] {
@@ -458,6 +485,7 @@ mod tests {
             bytes: 2048,
             backed_up: 0,
             backup_refs: Vec::new(),
+            incomplete: false,
         };
         let span = pass_span(Path::new("/private-workspace-seats/agent-1"), &p, at());
         assert!(span.validate().is_ok());
@@ -554,6 +582,35 @@ mod tests {
     fn a_failed_removal_marks_the_span_an_error() {
         let span = pass_span(Path::new("/r/x"), &pass(vec![], 1), at());
         assert_eq!(span.status, SpanStatus::Error);
+    }
+
+    /// #17485: a pass whose inspection stopped early says so on its span —
+    /// an operator reading a checkout's absence from every count needs to
+    /// know whether the pass ever judged it — and one that ran to the end
+    /// carries nothing. The status stays the removals' own verdict.
+    #[test]
+    fn an_incomplete_pass_says_so_without_becoming_an_error() {
+        let stopped = Pass {
+            incomplete: true,
+            ..pass(vec![], 0)
+        };
+        let span = pass_span(Path::new("/r/x"), &stopped, at());
+        assert!(span.validate().is_ok());
+        assert_eq!(span.status, SpanStatus::Ok, "no removal failed");
+        let bounded = span.bounded();
+        assert_eq!(
+            bounded
+                .attributes
+                .get("loom.reaper.inspection_incomplete")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert!(crate::telemetry::ops::OPS_SPAN_ATTRIBUTE_KEYS
+            .contains(&"loom.reaper.inspection_incomplete"));
+        let complete = pass_span(Path::new("/r/x"), &pass(vec![], 0), at());
+        assert!(!complete
+            .attributes
+            .contains_key("loom.reaper.inspection_incomplete"));
     }
 
     #[test]
@@ -665,6 +722,7 @@ mod tests {
         SeatAttempt {
             account,
             outcome,
+            error: None,
             image: Some("ghcr.io/2amlogic/loom-worker-session:0.20.101"),
             bytes: 4096,
             scratch_removed: 2,
@@ -810,6 +868,58 @@ mod tests {
             let span = seat_reclaim_span(&attempt("agent-1", outcome), "h", at());
             assert_eq!(span.status, SpanStatus::Ok, "{outcome}");
             assert!(!span.attributes.contains_key(STATUS_MESSAGE), "{outcome}");
+        }
+    }
+
+    /// #17485: an `error` seat carries the step that failed it as a fixed
+    /// token — whatever the walk's severity, since only a walk that reached
+    /// no seat says anything in its status — and no other outcome carries
+    /// one. Two causes stay distinguishable; every key survives the bound.
+    #[test]
+    fn an_error_seat_carries_the_step_that_failed_it() {
+        for (class, walk_unreachable) in [
+            ("containment", None),
+            ("containment", Some((12, 13))),
+            ("container-identity", None),
+        ] {
+            let s = SeatAttempt {
+                error: Some(class),
+                walk_unreachable,
+                ..attempt("agent-1", "error")
+            };
+            let span = seat_reclaim_span(&s, "h", at());
+            assert!(span.validate().is_ok());
+            assert_eq!(
+                span.status,
+                if walk_unreachable.is_some() {
+                    SpanStatus::Error
+                } else {
+                    SpanStatus::Ok
+                },
+                "the walk's severity is the walk's own"
+            );
+            let bounded = span.bounded();
+            assert_eq!(
+                bounded
+                    .attributes
+                    .get("loom.seat_reclaim.error")
+                    .map(String::as_str),
+                Some(class)
+            );
+            assert_eq!(bounded.attributes["loom.seat_reclaim.outcome"], "error");
+        }
+        assert!(crate::telemetry::ops::OPS_SPAN_ATTRIBUTE_KEYS.contains(&"loom.seat_reclaim.error"));
+        // Any other outcome: the attribute is absent, never a placeholder.
+        for outcome in [
+            "reclaimed",
+            "error",
+            "skip(image)",
+            "skip(busy)",
+            "skip(stopped)",
+            "skip(not-idle)",
+        ] {
+            let span = seat_reclaim_span(&attempt("agent-1", outcome), "h", at());
+            assert!(!span.attributes.contains_key("loom.seat_reclaim.error"), "{outcome}");
         }
     }
 
