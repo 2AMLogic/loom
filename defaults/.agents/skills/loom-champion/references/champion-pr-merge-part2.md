@@ -8,6 +8,31 @@
 
 > **Part 2 of 12** of [`champion-pr-merge.md`](./champion-pr-merge.md).
 
+**Config** (optional; absent entirely by default). `champion.standingAuthorizations`,
+an array of classes, read from the **resolved effective config**
+(`loom-daemon config get champion.standingAuthorizations --json`, #12591), so a
+class declared only in the fleet / repo-class tier is honoured and a class in the
+committed `.loom/config.json` still works; if the verb is missing or fails the
+committed file is read directly:
+
+```json
+{
+  "champion": {
+    "standingAuthorizations": [
+      {
+        "id": "guard-hooks",
+        "description": "Guard hook script changes, given Judge approval and green CI",
+        "filePatterns": [
+          ".loom/hooks/guard-*.sh",
+          "defaults/hooks/guard-*.sh"
+        ],
+        "conditions": ["judgeApproval", "greenCi"]
+      }
+    ]
+  }
+}
+```
+
 **No `champion.standingAuthorizations` key, an empty array, or a missing
 `.loom/config.json`** — this whole section is a no-op and the `merge-risk` criterion's
 behavior is byte-for-byte unchanged from before #6850.

@@ -77,7 +77,9 @@ cat > "$TMP/bin/gh" <<S
 #!/usr/bin/env bash
 case "\$*" in
   "api --paginate repos/"*"/commits?per_page=100") echo '[]' ;;
-  "api repos/"*"/pulls/"*) printf '%s' "\${FAKE_PR_JSON:-}" ;;
+  "api repos/"*"/pulls/"*)
+    [ "\${FAKE_UNREAD_PR:-}" = "\${2##*/}" ] && exit 1
+    printf '%s' "\${FAKE_PR_JSON:-}" ;;
   *"--json headRefOid"*) echo HEAD_READ >> "$TMP/gh-calls"; echo "\${FAKE_HEAD:-1111111111111111111111111111111111111111}" ;;
 esac
 exit 0
@@ -298,24 +300,75 @@ check "failed pin cleanup exits before reporting an evaluated SHA" \
   eval '[[ "$pin_rc" -eq 1 && -d "$pin" ]] && hasnt "EVALUATED_SHA="'
 rmdir "$pin"
 
+awk '/^### 0\. PR facts:/{on=1} on&&/^```bash$/{inb=1;next} inb&&/^```$/{exit} inb{print}' "$PR_MERGE_MD" > "$TMP/facts-template"
+sed 's/<number>/42/g' "$TMP/facts-template" > "$TMP/facts-standalone.sh"
+check "single-PR facts caller checks the operation status" \
+  doc_has "$TARGETED_MD" 'read_pr_facts || exit 1'
+check "batch facts caller continues past a failed operation" \
+  doc_has "$PR_MERGE_MD" 'read_pr_facts || continue'
 {
-  awk '/^### 0\. PR facts:/{on=1} on&&/^```bash$/{inb=1;next} inb&&/^```$/{exit} inb{gsub(/<number>/,"42");print}' "$PR_MERGE_MD"
-  echo 'echo "PR facts ready"'
+  sed 's/^read_pr_facts$/read_pr_facts || exit 1/' "$TMP/facts-standalone.sh"
+  echo 'echo "PR facts ready #$PR_NUMBER"'
 } > "$TMP/facts.sh"
-bash -n "$TMP/facts.sh" || { echo "FAIL: PR facts block is not valid bash"; exit 1; }
+{
+  # The guard requires literal PR numbers in the paths, so render each row
+  # independently inside one shell loop.
+  echo 'for number in 42 43; do'
+  echo '  case "$number" in'
+  for number in 42 43; do
+    echo "    $number)"
+    sed "s/<number>/$number/g; /^read_pr_facts$/d" "$TMP/facts-template"
+    echo '      ;;'
+  done
+  echo '  esac'
+  echo '  read_pr_facts || continue'
+  echo '  echo "PR facts ready #$PR_NUMBER"'
+  echo 'done'
+} > "$TMP/facts-batch.sh"
+for script in "$TMP/facts-standalone.sh" "$TMP/facts.sh" "$TMP/facts-batch.sh"; do
+  bash -n "$script" || { echo "FAIL: PR facts block is not valid bash"; exit 1; }
+done
+run_facts() { # script [unread PR number]
+  out=$(cd "$TMP" && FAKE_PR_JSON="$eligible_pr" FAKE_UNREAD_PR="${2:-}" PATH="$TMP/bin:$PATH" bash "$1" 2>&1)
+  facts_rc=$?
+}
 facts="$PIN_DIR/facts-pr-42.json"
+second_facts="$PIN_DIR/facts-pr-43.json"
 ln -s "$TMP/missing-facts-target" "$facts"
-out=$(cd "$TMP" && FAKE_PR_JSON="$eligible_pr" PATH="$TMP/bin:$PATH" bash "$TMP/facts.sh" 2>&1)
+run_facts "$TMP/facts.sh"
 check "the facts write replaces a dangling symlink with the current PR facts" \
-  eval '[[ -f "$facts" && ! -L "$facts" && ! -e "$TMP/missing-facts-target" ]] &&
+  eval '[[ "$facts_rc" -eq 0 && -f "$facts" && ! -L "$facts" && ! -e "$TMP/missing-facts-target" ]] &&
+        has "PR facts ready #42" &&
         jq -e --arg sha "$EVAL_SHA" ".headRefOid == \$sha" "$facts" >/dev/null'
 rm -- "$facts"
 mkdir "$facts"
-out=$(cd "$TMP" && FAKE_PR_JSON="$eligible_pr" PATH="$TMP/bin:$PATH" bash "$TMP/facts.sh" 2>&1)
-facts_rc=$?
-check "failed facts cleanup skips the PR before using facts" \
+run_facts "$TMP/facts.sh"
+check "failed facts cleanup stops the single-PR caller before using facts" \
   eval '[[ "$facts_rc" -eq 1 && -d "$facts" ]] && has "stale PR facts could not be removed" && hasnt "PR facts ready"'
+run_facts "$TMP/facts-batch.sh"
+check "failed facts cleanup skips only the affected batch row and visits the healthy row" \
+  eval '[[ "$facts_rc" -eq 0 && -d "$facts" ]] &&
+        has "SKIP #42: stale PR facts could not be removed" && hasnt "PR facts ready #42" &&
+        has "PR facts ready #43" &&
+        jq -e --arg sha "$EVAL_SHA" ".headRefOid == \$sha" "$second_facts" >/dev/null'
 rmdir "$facts"
+rm -- "$second_facts"
+
+printf 'stale\n' > "$facts"
+run_facts "$TMP/facts-standalone.sh" 42
+check "a failed forge read returns nonzero from the standalone facts operation" \
+  eval '[[ "$facts_rc" -eq 1 && ! -e "$facts" ]] && has "SKIP #42: PR facts unread"'
+printf 'stale\n' > "$facts"
+run_facts "$TMP/facts.sh" 42
+check "a failed forge read stops the single-PR caller before using facts" \
+  eval '[[ "$facts_rc" -eq 1 && ! -e "$facts" ]] && has "SKIP #42: PR facts unread" && hasnt "PR facts ready"'
+printf 'stale\n' > "$facts"
+run_facts "$TMP/facts-batch.sh" 42
+check "a failed forge read skips only the affected batch row and visits the healthy row" \
+  eval '[[ "$facts_rc" -eq 0 && ! -e "$facts" ]] &&
+        has "SKIP #42: PR facts unread" && hasnt "PR facts ready #42" &&
+        has "PR facts ready #43" &&
+        jq -e --arg sha "$EVAL_SHA" ".headRefOid == \$sha" "$second_facts" >/dev/null'
 
 run_step1 "$(pr_json open false)"
 check "a same-repo PR by the owner is not an untrusted fork" has "UNTRUSTED_FORK=no"

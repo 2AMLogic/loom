@@ -415,6 +415,15 @@ the `judge-approval` criterion refuses a file older than 30 minutes. The merge i
 re-checks with single targeted reads (Step 3's hold classify and
 `--expected-head`, and `gh pr checks`).
 
+Run the definition and call below in the same shell. `read_pr_facts` returns a
+nonzero status and prints a skip reason if cleanup, setup or a read fails.
+Only run the remaining criteria after exit 0. For a standalone tool call,
+inspect its exit status. When running the criteria in the same shell, replace
+the final call with `read_pr_facts || exit 1` for a single PR, or
+`read_pr_facts || continue` inside the batch's PR loop. In either case, record
+the skipped PR in the pass summary. A single-PR step finishes with
+`outcome=skipped reason=facts_unread` and its normal lease release.
+
 ```bash
 PR_NUMBER=<number>
 # Pin and facts files live under a per-repo dir in `/tmp`, never under `.git`: a guard that
@@ -423,19 +432,31 @@ PR_NUMBER=<number>
 # the PR number is written out as digits in the written/removed paths below.
 # Remove existing files and dangling symlinks with `rm --`. Codex's command
 # review can refuse force-style `rm` (#17033).
-CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | sha256sum | cut -c1-12)
-mkdir -p -m 700 /tmp/loom-champion "/tmp/loom-champion/$CHAMPION_KEY"
-if [ -e "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" ] || [ -L "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" ]; then rm -- "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" || { echo "SKIP #$PR_NUMBER: stale PR facts could not be removed"; exit 1; }; fi  # single-PR step: outcome=skipped reason=facts_unread
-# gh's `--json` shape, so every reader below is unchanged. Comments: TRUSTED
-# authors only (#9548). Any failed read -> skip the PR this pass.
-P=$(gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER") &&
-K=$(gh api --paginate "repos/{owner}/{repo}/pulls/$PR_NUMBER/commits?per_page=100") &&
-C=$(loom-daemon forge trusted-comments --fetch "$PR_NUMBER" --gh-shape) &&
-printf '%s\n' "$P" "$K" "$C" | jq -s '.[0] as $p | {labels: [$p.labels[] | {name}], headRefOid: $p.head.sha,
-  mergeable: (if $p.mergeable == true then "MERGEABLE" elif $p.mergeable == false then "CONFLICTING" else "UNKNOWN" end),
-  createdAt: $p.created_at, updatedAt: $p.updated_at, additions: $p.additions, deletions: $p.deletions,
-  commits: [.[1:-1][][] | {oid: .sha, committedDate: .commit.committer.date}], comments: .[-1]}' > "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" \
-  || { if [ -e "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" ] || [ -L "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" ]; then rm -- "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json"; fi; echo "SKIP #$PR_NUMBER: PR facts unread (or comments unauthenticated) — no merge, no comment"; continue; }  # single-PR step: outcome=skipped reason=facts_unread
+read_pr_facts() {
+  local P K C
+  CHAMPION_KEY=$(git rev-parse --path-format=absolute --git-common-dir | sha256sum | cut -c1-12)
+  mkdir -p -m 700 /tmp/loom-champion "/tmp/loom-champion/$CHAMPION_KEY" || { echo "SKIP #$PR_NUMBER: PR facts directory unavailable"; return 1; }
+  if [ -e "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" ] || [ -L "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" ]; then
+    rm -- "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" || { echo "SKIP #$PR_NUMBER: stale PR facts could not be removed"; return 1; }
+  fi
+  # gh's `--json` shape, so every reader below is unchanged. Comments: TRUSTED
+  # authors only (#9548). Any failed read -> skip the PR this pass.
+  P=$(gh api "repos/{owner}/{repo}/pulls/$PR_NUMBER") &&
+  K=$(gh api --paginate "repos/{owner}/{repo}/pulls/$PR_NUMBER/commits?per_page=100") &&
+  C=$(loom-daemon forge trusted-comments --fetch "$PR_NUMBER" --gh-shape) &&
+  printf '%s\n' "$P" "$K" "$C" | jq -s '.[0] as $p | {labels: [$p.labels[] | {name}], headRefOid: $p.head.sha,
+    mergeable: (if $p.mergeable == true then "MERGEABLE" elif $p.mergeable == false then "CONFLICTING" else "UNKNOWN" end),
+    createdAt: $p.created_at, updatedAt: $p.updated_at, additions: $p.additions, deletions: $p.deletions,
+    commits: [.[1:-1][][] | {oid: .sha, committedDate: .commit.committer.date}], comments: .[-1]}' > "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" \
+    || {
+      if [ -e "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" ] || [ -L "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" ]; then
+        rm -- "/tmp/loom-champion/$CHAMPION_KEY/facts-pr-<number>.json" || true
+      fi
+      echo "SKIP #$PR_NUMBER: PR facts unread (or comments unauthenticated) — no merge, no comment"
+      return 1
+    }
+}
+read_pr_facts
 ```
 
 The other blocks re-derive the path with the same `PR_FACTS=` line, because
@@ -5180,6 +5201,10 @@ fi
 Evaluate `loom-daemon pr-queue --role champion` rows in order (`.loom/docs/pr-planning.md`). Continue past holds and CI/dependency waits.
 
 After each completed/skipped PR, refresh the queue and take the next unvisited row; keep a per-pass visited set. Continue past individual merge failures.
+
+If "0. PR facts" returns nonzero, record the skip and visit the next row.
+In a shell loop, call it with `read_pr_facts || continue` after marking the
+current PR visited.
 
 **Congestion signal, report-only.** At the start of the pass, run
 `loom-daemon forge pr-congestion` from the repo root and copy its verdict
