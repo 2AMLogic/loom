@@ -649,6 +649,27 @@ fn volume_clones(root: &Path) -> anyhow::Result<Vec<VolumeClone>> {
         .collect())
 }
 
+fn resolve_missing(path: &Path) -> anyhow::Result<PathBuf> {
+    let mut tail = Vec::new();
+    let mut ancestor = path;
+    loop {
+        match ancestor.canonicalize() {
+            Ok(mut resolved) => {
+                resolved.extend(tail.iter().rev());
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let (Some(parent), Some(name)) = (ancestor.parent(), ancestor.file_name()) else {
+                    return Ok(path.to_path_buf());
+                };
+                tail.push(name);
+                ancestor = parent;
+            }
+            Err(error) => return Err(error).context("resolve registered worktree path"),
+        }
+    }
+}
+
 fn registered_worktree_paths(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for (clone, identity, _) in volume_clone_paths(root)? {
@@ -658,10 +679,20 @@ fn registered_worktree_paths(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
             continue;
         }
         for entry in repository::worktree_entries(&clone)? {
-            let canonical = entry
-                .path
-                .canonicalize()
-                .context("resolve registered worktree path")?;
+            let canonical = match entry.path.canonicalize() {
+                Ok(canonical) => canonical,
+                // A checkout that is definitively gone (a prunable
+                // registration) must not block unrelated cleanup, but the
+                // candidate overlap check still needs its resolved spelling:
+                // canonicalize the deepest existing ancestor and re-append
+                // the missing tail. Any other error stays conservative.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    resolve_missing(&entry.path)?
+                }
+                Err(error) => {
+                    return Err(error).context("resolve registered worktree path");
+                }
+            };
             if canonical != entry.path {
                 paths.push(canonical);
             }
@@ -800,7 +831,25 @@ fn inspect_entry(
             }
             let held = crate::fs_util::dir_size_bytes(&canonical).unwrap_or(0);
             let removed = if args.admission_target.is_some() {
-                repository::reclaim_worktree(root, repo, &canonical)
+                // The rename deletes the whole directory: preserve it when
+                // any registered checkout (of any clone in the volume) lives
+                // inside it.
+                match registered_worktree_paths(root) {
+                    Ok(registered)
+                        if !registered.iter().any(|other| {
+                            other != &canonical && other != path && other.starts_with(&canonical)
+                        }) =>
+                    {
+                        repository::reclaim_worktree(root, repo, &canonical)
+                    }
+                    Ok(_) => {
+                        outcome
+                            .preserved
+                            .push("contains another registered worktree".into());
+                        return Ok(());
+                    }
+                    Err(error) => Err(error),
+                }
             } else {
                 repository::remove_worktree(repo, path, false).map(|()| true)
             };

@@ -1324,7 +1324,17 @@ pub(super) fn recover_target(
     for branch in branches {
         args.extend(["--branch", branch]);
     }
-    let worktree_flags: Vec<String> = worktrees.iter().map(|w| w.display().to_string()).collect();
+    let worktree_flags = worktrees
+        .iter()
+        .map(|w| {
+            w.to_str().map(str::to_owned).with_context(|| {
+                format!(
+                    "worktree {} is not valid UTF-8 and cannot be named unambiguously",
+                    w.display()
+                )
+            })
+        })
+        .collect::<Result<Vec<String>>>()?;
     for worktree in &worktree_flags {
         args.extend(["--worktree", worktree]);
     }

@@ -2138,7 +2138,10 @@ fn clean_worktrees(root: &Path, repo: &Path, account: &str) -> Result<()> {
         let guidance = recovery_guidance(
             account,
             &path.display().to_string(),
-            canonical != repo && !locked && ahead_of_origin(&path, "HEAD")? == 0,
+            canonical != repo
+                && !locked
+                && path.to_str().is_some()
+                && ahead_of_origin(&path, "HEAD")? == 0,
         );
         let account = crate::shell_quote::shell_quote(account);
         bail!(
@@ -2171,7 +2174,10 @@ fn dirty_worktrees(root: &Path, repo: &Path) -> Result<Vec<DirtyWorktree>> {
             tracked: status.len() - untracked,
             untracked,
             unpublished,
+            // A path that is not valid UTF-8 cannot be named unambiguously:
+            // its display spelling collides with a literal U+FFFD name.
             discardable: canonical != main
+                && path.to_str().is_some()
                 && canonical.starts_with(&root)
                 && !locked
                 && unpublished == 0,
@@ -2210,6 +2216,12 @@ fn named_worktrees(
             continue;
         }
         let path = &entry.path;
+        if path.to_str().is_none() {
+            bail!(
+                "worktree {} has a name that is not valid UTF-8 and cannot be named unambiguously; save or resolve its changes in place",
+                path.display()
+            );
+        }
         if *canonical == main {
             bail!(
                 "{} is the clone's main checkout; save or resolve its changes in place",
