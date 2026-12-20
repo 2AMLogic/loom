@@ -652,6 +652,17 @@ fn volume_clones(root: &Path, account: &str) -> Result<Vec<VolumeClone>, String>
                     continue;
                 };
                 if !super::safe_segment(name) || name.contains("..") {
+                    // No identity record can name this directory, but a clone
+                    // here may still own registrations the parent check must
+                    // see. Skip only when it holds no Git metadata.
+                    if !name.starts_with('.')
+                        && entry.path().join(".git").symlink_metadata().is_ok()
+                    {
+                        return Err(stopped_at(
+                            &relative(root, &entry.path()),
+                            "clone directory name is not a safe segment",
+                        ));
+                    }
                     continue;
                 }
                 candidates.push((
@@ -666,6 +677,7 @@ fn volume_clones(root: &Path, account: &str) -> Result<Vec<VolumeClone>, String>
     }
 
     let mut clones = Vec::new();
+    let mut deferred: Vec<(PathBuf, String)> = Vec::new();
     for (path, identity_record, is_primary) in candidates {
         let rel = relative(root, &path);
         let metadata = match std::fs::symlink_metadata(&path) {
@@ -681,7 +693,14 @@ fn volume_clones(root: &Path, account: &str) -> Result<Vec<VolumeClone>, String>
             match path.join(".git").symlink_metadata() {
                 Err(error) if matches!(error.kind(), NotFound | NotADirectory) => continue,
                 Err(error) => return Err(stopped_at(&rel, error)),
-                Ok(_) => return Err(stopped_at(&rel, "clone identity record missing")),
+                Ok(meta) => {
+                    if meta.is_file() {
+                        // Ownership is judged once every recorded clone is known.
+                        deferred.push((path, rel));
+                        continue;
+                    }
+                    return Err(stopped_at(&rel, "clone identity record missing"));
+                }
             }
         };
         // Preparation requires a real clone and private Git directory. Do
@@ -702,7 +721,49 @@ fn volume_clones(root: &Path, account: &str) -> Result<Vec<VolumeClone>, String>
             is_primary,
         });
     }
+    for (path, rel) in deferred {
+        if !gitfile_owned_by(&path, &clones) {
+            return Err(stopped_at(&rel, "clone identity record missing"));
+        }
+    }
     Ok(clones)
+}
+
+/// Whether `checkout/.git` is a gitfile whose registration lives in an
+/// already-inventoried clone's `.git/worktrees` and points back at it. Such a
+/// checkout is that clone's linked worktree, not a clone of its own.
+fn gitfile_owned_by(checkout: &Path, clones: &[VolumeClone]) -> bool {
+    let Ok(text) = std::fs::read_to_string(checkout.join(".git")) else {
+        return false;
+    };
+    let Some(gitdir) = text
+        .trim()
+        .strip_prefix("gitdir:")
+        .map(|g| PathBuf::from(g.trim()))
+    else {
+        return false;
+    };
+    let Ok(gitdir) = gitdir.canonicalize() else {
+        return false;
+    };
+    let Ok(back) = std::fs::read_to_string(gitdir.join("gitdir")) else {
+        return false;
+    };
+    let Ok(checkout_git) = checkout.join(".git").canonicalize() else {
+        return false;
+    };
+    if PathBuf::from(back.trim()).canonicalize().ok().as_deref() != Some(&checkout_git) {
+        return false;
+    }
+    clones.iter().any(|clone| {
+        clone
+            .path
+            .join(".git")
+            .join("worktrees")
+            .canonicalize()
+            .ok()
+            .is_some_and(|dir| gitdir.parent() == Some(dir.as_path()))
+    })
 }
 
 /// Inventory the whole seat before removing any worktree. Git can remove a
@@ -1176,6 +1237,9 @@ fn unclean_reason(
     }
     if repository::has_worktree_private_refs(canonical)? {
         return Ok(Some(format!("worktree-local refs present ({rel})")));
+    }
+    if repository::has_unpublished_other_refs(canonical)? {
+        return Ok(Some(format!("unpublished refs in clone ({rel})")));
     }
     Ok(None)
 }
@@ -6889,6 +6953,43 @@ mod tests {
             assert_eq!(std::fs::read_to_string(path.join("fixture")).unwrap(), "local edit");
         }
         assert!(tree_record.is_file() && clone_record.is_file());
+    }
+
+    /// A note (or any non-branch ref) only this clone holds blocks its removal.
+    #[test]
+    fn an_unpublished_notes_ref_is_unrecoverable_work() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (clone, _record, _) = volume.additional_clone("notes-clone-11111111");
+        assert!(!repository::has_unpublished_other_refs(&clone).unwrap());
+        raw_git(&clone, &["notes", "add", "-m", "only copy", "HEAD"]);
+        assert!(repository::has_unpublished_other_refs(&clone).unwrap());
+        let reason = unclean_reason(
+            &volume.root,
+            &clone.canonicalize().unwrap(),
+            "work/x",
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(reason.as_deref(), Some("unpublished refs in clone (work/x)"));
+    }
+
+    /// A clone directory whose name is not a safe segment, or a gitfile
+    /// checkout owned by a known clone, must not blind or abort the inventory.
+    #[test]
+    fn inventory_handles_unsafe_names_and_owned_checkouts() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (clone, _record, _) = volume.additional_clone("inv-clone-11111111");
+        let owned = volume.root.join("work/review");
+        raw_git(&clone, &["worktree", "add", "--detach", owned.to_str().unwrap()]);
+        let clones = volume_clones(&volume.root, "fixture").unwrap();
+        assert!(clones.iter().all(|c| c.path != owned), "owned checkout is not a clone");
+
+        let spaced = volume.root.join("work/Review Project");
+        std::fs::create_dir_all(spaced.join(".git")).unwrap();
+        let error = volume_clones(&volume.root, "fixture").err().unwrap();
+        assert!(error.contains("not a safe segment"), "{error}");
     }
 
     /// A clone with a stash keeps its working tree too (#16145: the issue's

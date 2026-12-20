@@ -1232,6 +1232,31 @@ pub(super) fn has_worktree_private_refs(path: &Path) -> Result<bool> {
     .is_empty())
 }
 
+/// Whether the Git directory holds a ref outside branches, remote-tracking
+/// refs and the stash (notes, tags, custom namespaces) naming an object that
+/// no remote-tracking ref reaches. Removing the clone would destroy the only
+/// copy. An object that cannot be resolved as a commit is treated as
+/// unrecoverable.
+pub(super) fn has_unpublished_other_refs(path: &Path) -> Result<bool> {
+    let refs = git(path, &["for-each-ref", "--format=%(objectname) %(refname)"])?;
+    for line in refs.lines() {
+        let Some((oid, name)) = line.split_once(' ') else {
+            continue;
+        };
+        if name.starts_with("refs/heads/")
+            || name.starts_with("refs/remotes/")
+            || name == "refs/stash"
+        {
+            continue;
+        }
+        match git(path, &["rev-list", "--max-count=1", oid, "--not", "--remotes"]) {
+            Ok(out) if out.trim().is_empty() => {}
+            _ => return Ok(true),
+        }
+    }
+    Ok(false)
+}
+
 /// Whether `repo` holds any stash (`refs/stash` reflog non-empty). A stash
 /// lives only in `.git`, so it survives a working-tree eviction but is lost
 /// with the clone: the seat pass preserves a stashed clone (#16145).
