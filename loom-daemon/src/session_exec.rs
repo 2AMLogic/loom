@@ -9,7 +9,7 @@ mod host;
 #[cfg(test)]
 pub(crate) use host::exec_command;
 pub use host::run as run_host;
-pub(crate) use host::{run_with_admission, CodexAdmission};
+pub(crate) use host::{run_fallback_with_admission, run_with_admission, CodexAdmission};
 pub(crate) mod journal_relay;
 mod opencode;
 mod owner;

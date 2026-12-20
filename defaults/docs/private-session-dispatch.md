@@ -355,14 +355,15 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   `scratchReclaim.enabled` / `LOOM_SCRATCH_RECLAIM` switch must also allow
   reclaim.
 - **Where the turn runs.** The daemon, `accounts session job` and direct worker
-  launchers all use the same turn. After acquiring the seat lease and
-  proving the container is running and idle, admission takes **one turn of the same leased,
-  idle-only verb the walk runs**, then begins the job. It is the moment
-  between two jobs. A diagnostic `roles draw --explain` checks seat availability
-  without taking this turn. The job in flight holds the lease until it ends, so an
-  admission never preempts it and the verb never enters a volume a job is
-  using. The reclaim gates are the walk's own — clean, published, unlocked,
-  in-volume, past grace — and nothing here calls `prepare`.
+  launchers that name an account all use the same turn. After acquiring the
+  seat lease and proving the container is running and idle, admission takes
+  **one turn of the same leased, idle-only verb the walk runs**, then begins
+  the job. A diagnostic `roles draw --explain` only checks seat availability.
+  The job in flight holds the lease until it ends. A manual `session-exec host`
+  directed at a private container also holds that account's lease. If Loom
+  cannot find the account registration, supply the account's workspace through
+  `LOOM_WORKSPACE`. The reclaim verb checks that candidates are clean,
+  published, unlocked, inside the volume and past grace.
 - **Bounded.** One deadline covers settlement of a previous launch,
   maintenance-specific credential lookup, the bounded exec and the final idle
   proof across all candidate seats in an unpinned admission. Credential
@@ -393,10 +394,11 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   Removing a linked worktree during admission stages its checkout and then
   atomically detaches its registration. Preparation can finish the detach
   after cancellation. The next reclaim collects detached files in slots
-  reserved by Loom and leaves unmarked directories alone. Worktrees with
-  uninitialized submodules remain eligible. Reclaim preserves populated
-  submodules and local changes. Scratch reclaim leaves registered worktrees
-  and their containing directories for the Git-aware reap. It preserves
+  reserved by Loom and leaves unmarked directories alone. Worktrees and clones
+  with uninitialized submodules remain eligible. Reclaim preserves populated
+  submodules and retains submodule Git data in previously evicted clones.
+  Scratch reclaim leaves registered worktrees and their containing directories
+  for the Git-aware reap. It preserves
   directory candidates if clone or Git registration enumeration is incomplete.
   Reclaim and finished-PR cleanup during preparation also preserve an enclosing
   worktree or clone when any clone in the volume has a checkout registered
@@ -416,9 +418,11 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   enabled, `accounts session job` and named `session-exec host` queue ops
   records through a background journal writer and release the seat before
   waiting for reporting and export, including when preparation fails.
-  Unsent spans stay queued for the next enabled job in that workspace. A direct launcher
-  that prepares a seat before replacing its process journals the completed
-  spans for daemon backfill.
+  The two-second exit flush covers both the journal writer and export.
+  Persisted spans the exporter cannot send stay queued for the next enabled
+  job in that workspace. A writer that has yet to acknowledge the queue at
+  the deadline is reported in the log. A direct launcher that prepares a seat
+  before replacing its process journals the completed spans for daemon backfill.
 - **Stopped seats stay operator-triggered.** Nothing here starts a container,
   execs into one that is down, or touches its volume: the walk still skips a
   stopped seat `skip(stopped)` and a present-but-exited one `skip(not-idle)`,

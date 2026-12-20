@@ -1942,7 +1942,9 @@ pub(super) fn reclaim_worktree(root: &Path, repo: &Path, path: &Path) -> Result<
     Ok(true)
 }
 
-fn has_submodule_data(path: &Path, admin: &Path) -> Result<bool> {
+/// A populated gitlink or retained submodule Git directory can contain work
+/// invisible to the superproject's status and refs, even after tree eviction.
+pub(super) fn has_submodule_data(path: &Path, admin: &Path) -> Result<bool> {
     use std::io::ErrorKind::NotFound;
 
     match admin.join("modules").symlink_metadata() {

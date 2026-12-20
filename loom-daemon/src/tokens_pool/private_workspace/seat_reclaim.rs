@@ -1076,6 +1076,8 @@ fn inspect_idle_clone(
         preserved.push(reason);
     } else if worktrees.contains_descendant(&clone.path)? {
         preserved.push(format!("contains another registered worktree ({rel})"));
+    } else if repository::has_submodule_data(&clone.path, &clone.path.join(".git"))? {
+        preserved.push(format!("contains submodule data ({rel})"));
     } else if whole_clone {
         remove_evicted_clone(&clone.path, &clone.identity_record, &rel, outcome);
     } else {
@@ -2702,8 +2704,13 @@ impl Drop for AdmissionAudit {
             report.publish(self.journal_dir());
         }
         if let AuditDelivery::Standalone(Some(export)) = std::mem::take(&mut self.delivery) {
-            if let Err(error) = export.flush(Duration::from_secs(2)) {
-                log::warn!("could not flush session job telemetry: {error}");
+            use crate::observability::standalone_ops::Delivery;
+            match export.flush(Duration::from_secs(2)) {
+                Ok(Delivery::Exported) => {}
+                Ok(Delivery::Queued) => {
+                    log::debug!("session job telemetry remains queued for export")
+                }
+                Err(error) => log::warn!("could not flush session job telemetry: {error}"),
             }
         }
     }
@@ -5376,6 +5383,115 @@ mod tests {
     #[test]
     fn admission_preserves_a_nested_checkout_during_whole_clone_removal() {
         check_nested_checkout_during_clone_eviction(true);
+    }
+
+    #[test]
+    fn admission_preserves_submodule_drafts_and_git_data_during_clone_eviction() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (populated, populated_record, _) = volume.additional_clone("populated-submodule");
+        let (evicted, evicted_record, _) = volume.additional_clone("evicted-submodule");
+        let (empty, empty_record, _) = volume.additional_clone("empty-submodule");
+        let module = "nested submodule";
+        let now = Utc::now();
+        for (clone, record) in [
+            (&populated, &populated_record),
+            (&evicted, &evicted_record),
+            (&empty, &empty_record),
+        ] {
+            raw_git(clone, &["switch", "-c", "fixture-submodule"]);
+            raw_git(
+                clone,
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    volume.remote.to_str().unwrap(),
+                    module,
+                ],
+            );
+            raw_git(
+                clone,
+                &[
+                    "config",
+                    "-f",
+                    ".gitmodules",
+                    &format!("submodule.{module}.ignore"),
+                    "untracked",
+                ],
+            );
+            raw_git(clone, &["add", ".gitmodules"]);
+            raw_git(clone, &["commit", "-m", "register submodule"]);
+            raw_git(clone, &["push", "origin", "HEAD"]);
+            raw_git(clone, &["fetch", "origin"]);
+            set_mtime(record, now - Duration::days(40));
+        }
+        // Match a genuinely uninitialized clone: checkout has an empty
+        // gitlink directory and no local submodule Git data.
+        raw_git(&empty, &["submodule", "deinit", "--", module]);
+        std::fs::remove_dir_all(empty.join(".git/modules")).unwrap();
+        // An old-form submodule stores its Git directory inside the checkout.
+        // Exercise the gitlink check independently of the .git/modules gate.
+        let populated_checkout = populated.join(module);
+        let populated_admin = populated.join(".git/modules");
+        raw_git(&populated_checkout, &["config", "--unset", "core.worktree"]);
+        std::fs::remove_file(populated_checkout.join(".git")).unwrap();
+        std::fs::rename(populated_admin.join(module), populated_checkout.join(".git")).unwrap();
+        std::fs::remove_dir(populated_admin).unwrap();
+        let draft = populated.join(module).join("draft.txt");
+        std::fs::write(&draft, "local draft").unwrap();
+        let module_checkout = evicted.join(module);
+        raw_git(&module_checkout, &["switch", "-c", "local-draft"]);
+        configure(&module_checkout);
+        std::fs::write(module_checkout.join("draft.txt"), "local commit").unwrap();
+        raw_git(&module_checkout, &["add", "draft.txt"]);
+        raw_git(&module_checkout, &["commit", "-m", "unpublished draft"]);
+        let tip = raw_git(&module_checkout, &["rev-parse", "HEAD"]);
+        raw_git(&evicted, &["-c", "protocol.file.allow=always", "submodule", "update"]);
+        for clone in [&populated, &evicted, &empty] {
+            assert!(repository::worktree_status(clone).unwrap().is_empty());
+        }
+        // Simulate a tree evicted by an earlier daemon, leaving only .git.
+        repository::evict_working_tree(
+            &evicted,
+            &repository::working_tree_entries(&evicted).unwrap(),
+        )
+        .unwrap();
+
+        let mut options = args_with_windows(
+            3600,
+            DEFAULT_CLONE_MAX_AGE_SECS,
+            DEFAULT_CLONE_REMOVE_AFTER_SECS,
+            3600,
+        );
+        options.admission_target = Some(PathBuf::from("repo"));
+        let reclaim =
+            || seat_reclaim(&volume.root, &options, &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
+        let first = reclaim();
+        assert_eq!(first.trees_removed, 1, "{first:?}");
+        assert_eq!(first.trees_preserved, ["contains submodule data (work/populated-submodule)"]);
+        assert!(repository::is_tree_evicted(&empty));
+        assert_eq!(std::fs::read_to_string(&draft).unwrap(), "local draft");
+
+        let second = reclaim();
+        assert_eq!(second.clones_removed, 1, "{second:?}");
+        assert_eq!(second.clones_preserved, ["contains submodule data (work/evicted-submodule)"]);
+        assert!(!empty.exists());
+        assert_eq!(
+            raw_git(
+                &evicted,
+                &[
+                    "--git-dir",
+                    evicted.join(".git/modules").join(module).to_str().unwrap(),
+                    "--work-tree",
+                    ".",
+                    "rev-parse",
+                    "refs/heads/local-draft"
+                ]
+            ),
+            tip,
+        );
     }
 
     #[test]

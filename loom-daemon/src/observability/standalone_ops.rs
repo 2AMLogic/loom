@@ -236,12 +236,19 @@ impl JobIntake {
 
     /// All earlier offers have been processed by the durable writer before
     /// the exit flush opens its queue. The lease and reporters are done.
-    fn drain(&self) -> std::io::Result<()> {
+    fn drain(&self, deadline: Instant) -> std::io::Result<()> {
         let (completed, wait) = mpsc::channel();
         self.sender
             .send(JobMessage::Drain(completed))
             .map_err(|_| intake_closed())?;
-        wait.recv().map_err(|_| intake_closed())
+        wait.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "session telemetry writer did not acknowledge queued records before the flush deadline",
+                ),
+                mpsc::RecvTimeoutError::Disconnected => intake_closed(),
+            })
     }
 }
 
@@ -312,15 +319,18 @@ impl JobExport {
         })
     }
 
-    pub(crate) fn flush(self, timeout: Duration) -> std::io::Result<()> {
-        self.intake.drain()?;
+    pub(crate) fn flush(self, timeout: Duration) -> std::io::Result<Delivery> {
         let deadline = Instant::now() + timeout;
+        self.intake.drain(deadline)?;
+        if Instant::now() >= deadline {
+            return Ok(Delivery::Queued);
+        }
         let sender_tag = format!("export-{}", self.tag);
         let lock_path = queue_path(&self.root, &sender_tag, 0).with_extension("lock");
         let Some(sender_lock) = crate::fs_util::FileLock::try_lock_exclusive(&lock_path)? else {
-            return Ok(()); // The next enabled job can drain these durable records.
+            return Ok(Delivery::Queued);
         };
-        flush(
+        Ok(flush(
             &self.config,
             &self.root,
             &self.tag,
@@ -328,8 +338,8 @@ impl JobExport {
             deadline,
             sender_lock,
             Some(sender_tag),
-        );
-        Ok(())
+        )
+        .delivery())
     }
 }
 
@@ -887,6 +897,39 @@ mod tests {
 
     #[test]
     #[serial]
+    fn session_job_flush_times_out_waiting_for_a_blocked_writer() {
+        use crate::observability::queue::QueueSink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = config(root, &live_endpoint(), &dead_endpoint());
+        let path = queue_path(root, TAG, 0);
+        let lock =
+            crate::fs_util::FileLock::lock_exclusive(&path.with_extension("jsonl.lock")).unwrap();
+        let intake = Arc::new(JobIntake::start(vec![path], 10).unwrap());
+        intake.offer(TelemetryEnvelope::new("host", record("blocked", "open")));
+        let job = JobExport {
+            planned: plan(&config, TAG),
+            config,
+            root: root.to_owned(),
+            tag: TAG.to_owned(),
+            intake: intake.clone(),
+        };
+        let (done, result) = mpsc::channel();
+        let flush = std::thread::spawn(move || {
+            done.send(job.flush(Duration::from_millis(100))).unwrap();
+        });
+        let finished_while_locked = result.recv_timeout(Duration::from_secs(2));
+        drop(lock);
+        flush.join().unwrap();
+        let error = finished_while_locked.unwrap().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        intake.drain(Instant::now() + T).unwrap();
+        assert_eq!(queued(root, 0), ["blocked:open"]);
+    }
+
+    #[test]
+    #[serial]
     fn session_job_exports_preserve_queue_overflow_across_flushes() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -909,7 +952,7 @@ mod tests {
                 tag: TAG.to_owned(),
                 intake: intake.clone(),
             };
-            job.flush(T).unwrap();
+            assert_eq!(job.flush(T).unwrap(), Delivery::Exported);
             assert!(prior.peek_batch(1).is_empty());
             let queue = open_queue(root, TAG, 0, 1);
             assert!(queue.is_empty());

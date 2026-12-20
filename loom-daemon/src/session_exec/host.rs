@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
@@ -295,7 +295,17 @@ pub fn run(args: HostArgs) -> Result<i32> {
 }
 
 pub(crate) fn run_with_admission(args: HostArgs, codex: CodexAdmission) -> Result<i32> {
-    run_supervised(args, None, codex)
+    run_supervised(args, None, codex, None)
+}
+
+/// The host fallback has no inherited or prepared private account lease.
+/// A private container identified by preflight must acquire one here.
+pub(crate) fn run_fallback_with_admission(
+    args: HostArgs,
+    codex: CodexAdmission,
+    roots: &[PathBuf],
+) -> Result<i32> {
+    run_supervised(args, None, codex, Some(roots))
 }
 
 /// A per-seat launch (Claude #14371, OpenCode #14370): what the supervisor
@@ -582,13 +592,14 @@ impl Drop for CodexAdmission {
 }
 
 pub(super) fn run_with_seat(args: HostArgs, seat: Option<&dyn Seat>) -> Result<i32> {
-    run_supervised(args, seat, CodexAdmission { pending: false })
+    run_supervised(args, seat, CodexAdmission { pending: false }, None)
 }
 
 fn run_supervised(
     mut args: HostArgs,
     seat: Option<&dyn Seat>,
     mut codex: CodexAdmission,
+    fallback_roots: Option<&[PathBuf]>,
 ) -> Result<i32> {
     ensure!(
         args.codex_stdout_id
@@ -657,8 +668,15 @@ fn run_supervised(
     // #17083: the launch's pick journal, when its container cannot reach the
     // host's file. The same inspect says which host directories the container
     // binds at their own paths.
+    let _private_lease;
     let relay = match preflight {
         Preflight::Ready(state) => {
+            _private_lease = match fallback_roots {
+                Some(roots) => crate::tokens_pool::private_workspace::transport::bind_fallback(
+                    &mut args, roots, &state,
+                )?,
+                None => None,
+            };
             if let Some(seat) = seat {
                 seat.bind_launch(&mut args, &state)?;
             }

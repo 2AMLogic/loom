@@ -1,8 +1,10 @@
 //! Host session adapter boundary. No worker-controlled filesystem export paths.
 use super::*;
-use crate::session_exec::{run_with_admission, CodexAdmission};
+use crate::session_exec::{
+    run_fallback_with_admission, run_with_admission, CodexAdmission, HostArgs,
+};
 
-pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
+pub fn run(mut args: HostArgs) -> Result<i32> {
     // Bind the admission before a private launch wraps the Codex command.
     let admission = CodexAdmission::new(&args.command);
     let root = std::env::var_os("LOOM_WORKSPACE")
@@ -34,14 +36,11 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
             roots.push(machine);
         }
     }
-    let host = |mut args: crate::session_exec::HostArgs, admission| {
+    let host = |args, admission| {
         if leased {
             bail!("a private account lease was inherited but this session is not a configured private clone; refusing a non-private launch");
         }
-        if let Some((root, config)) = session_for_container(&roots, &args.container) {
-            authorize_unleased(&mut args, &root, &config, &forge_auth::ExecAuth::resolve);
-        }
-        run_with_admission(args, admission)
+        run_fallback_with_admission(args, admission, &roots)
     };
     let (Some(root), Some(name)) = (root, name) else {
         return host(args, admission);
@@ -174,20 +173,67 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
     result
 }
 
+/// Bind a manual host launch to the inspected private seat and hold its
+/// account lease until the supervisor finishes. The initial inspect may
+/// predate the lease, so reread liveness and the registration under the lock.
+pub(crate) fn bind_fallback(
+    args: &mut HostArgs,
+    roots: &[PathBuf],
+    inspected: &serde_json::Value,
+) -> Result<Option<lease::Lease>> {
+    use crate::tokens_pool::session_state::{container_running, is_private_clone};
+
+    if !is_private_clone(inspected) {
+        return Ok(None);
+    }
+    let name = inspected["Name"]
+        .as_str()
+        .and_then(|name| name.strip_prefix('/'))
+        .context("private session inspect did not identify the container name")?;
+    let (root, account, dir) = session_for_container(roots, name).context(
+        "cannot find the private session account for this container; supply its Loom workspace",
+    )?;
+    let lease = lease::Lease::acquire(&dir)?;
+    let (config, current_dir) = lifecycle::resolve(root, &account)?;
+    anyhow::ensure!(
+        current_dir == dir && config.container == name,
+        "private session registration changed before launch"
+    );
+    let state = docker::inspect(name)?.context("private session disappeared before launch")?;
+    let id = state["Id"]
+        .as_str()
+        .filter(|id| !id.is_empty() && inspected["Id"] == *id)
+        .context("private session identity changed before launch")?;
+    anyhow::ensure!(container_running(&state), "private session stopped before launch");
+    docker::validate(&config, &state)?;
+    lease.recover(&config, Some(&state))?;
+    if !lease.idle_for_mutation(&config, Some(&state), None)? {
+        return Err(AccountBusy("private session is active; retry when it is idle").into());
+    }
+    authorize_fallback(args, root, &config, &forge_auth::ExecAuth::resolve);
+    args.container = id.to_owned();
+    Ok(Some(lease))
+}
+
 /// The private-clone session whose container `container` is, found from the
-/// persisted session identity of each Codex account under `roots`. `None` for
-/// any other container (a shared-mount session, a non-Loom container), which
-/// keeps its plain exec.
-fn session_for_container(roots: &[PathBuf], container: &str) -> Option<(PathBuf, Config)> {
+/// persisted session identity of each Codex account under `roots`.
+fn session_for_container<'a>(
+    roots: &'a [PathBuf],
+    container: &str,
+) -> Option<(&'a Path, String, PathBuf)> {
     use super::super::account_registry::{account_inventory_quiet, AccountProvider};
     roots.iter().find_map(|root| {
         account_inventory_quiet(root, AccountProvider::Codex)
             .ok()?
             .into_iter()
             .find_map(|account| {
-                let config = load(&state_dir(&account.credential_reference).ok()?).ok()?;
-                (config.container == container && config.account == account.id.name)
-                    .then(|| (root.clone(), config))
+                let dir = state_dir(&account.credential_reference).ok()?;
+                let config = load(&dir).ok()?;
+                (config.container == container && config.account == account.id.name).then_some((
+                    root.as_path(),
+                    config.account,
+                    dir,
+                ))
             })
     })
 }
@@ -208,7 +254,7 @@ fn target_for_workdir(config: &Config, workdir: &str) -> Option<Target> {
         .and_then(|r| config.target(Some(&r.repository)).ok())
 }
 
-/// An exec into a private-clone session that is NOT a leased private launch
+/// An exec into a private-clone session that did not use named preparation
 /// (a hand-run `loom-daemon session-exec host`, or a launcher that names no
 /// account) carries the same owner-scoped forge credential a leased job gets
 /// (#13937): resolved for the clone `args.workdir` is in, set on the `docker`
@@ -219,8 +265,8 @@ fn target_for_workdir(config: &Config, workdir: &str) -> Option<Target> {
 /// The owner rule is [`forge_auth::ExecAuth`]'s: no directory proven to hold
 /// THIS repository owner's token means nothing is forwarded. A caller that
 /// already passed a token value itself is left alone.
-fn authorize_unleased(
-    args: &mut crate::session_exec::HostArgs,
+fn authorize_fallback(
+    args: &mut HostArgs,
     root: &Path,
     config: &Config,
     resolve: &dyn Fn(&Path, &str) -> forge_auth::ExecAuth,
@@ -742,7 +788,7 @@ mod tests {
             )
         };
         let mut args = host_args("/workspace/repo/.loom/worktrees/issue-14");
-        authorize_unleased(&mut args, stale.path(), &config, &resolve);
+        authorize_fallback(&mut args, stale.path(), &config, &resolve);
         assert_eq!(seen.borrow().as_deref(), Some(fresh_dir.as_path()));
         let command = crate::session_exec::exec_command(&args, "id-1");
         let argv: Vec<String> = command
@@ -782,7 +828,7 @@ mod tests {
         };
         let mut args = host_args("/workspace/repo");
         let before = args.env.clone();
-        authorize_unleased(&mut args, primary.path(), &config, &resolve);
+        authorize_fallback(&mut args, primary.path(), &config, &resolve);
         assert!(args.child_env.is_empty());
         assert_eq!(args.env, before);
     }
@@ -815,7 +861,7 @@ mod tests {
         let resolve =
             |_: &Path, _: &str| -> forge_auth::ExecAuth { panic!("resolved outside a clone") };
         let mut args = host_args("/tmp");
-        authorize_unleased(&mut args, Path::new("/nonexistent"), &config, &resolve);
+        authorize_fallback(&mut args, Path::new("/nonexistent"), &config, &resolve);
         assert!(args.child_env.is_empty());
     }
 

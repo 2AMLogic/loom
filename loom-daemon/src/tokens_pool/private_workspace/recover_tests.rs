@@ -5645,6 +5645,93 @@ fn a_job_in_flight_is_never_preempted_and_the_queued_job_is_admitted_after_one_t
 
 #[test]
 #[serial]
+fn an_unnamed_host_launch_cannot_enter_a_seat_during_its_maintenance_turn() {
+    use crate::env_test_support::EnvGuard;
+
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let _name = EnvGuard::clear(&["LOOM_ACCOUNT_NAME"]);
+    let env = admitable();
+    let root = env.workspace.path().to_owned();
+    set_maintenance_window(&root, Some(45));
+
+    // Real host preflight and supervisor, backed by the same seat identity as
+    // the fake engine used by admission. No Docker exec can escape the fixture.
+    let fixture = tempfile::tempdir().unwrap();
+    let inspect = fixture.path().join("inspect.json");
+    let launched = fixture.path().join("launched");
+    std::fs::write(&inspect, json!([env.engine().containers[&env.config.container]]).to_string())
+        .unwrap();
+    let cli = fixture.path().join("docker");
+    crate::exec_test_support::write_executable(
+        &cli,
+        r#"#!/bin/sh
+case "$1:$2" in
+  inspect:--type) exec /bin/cat "$LOOM_TEST_FALLBACK_INSPECT" ;;
+  exec:-i)
+    while [ "$#" -gt 1 ] && [ "$1" != --id ]; do shift; done
+    [ "$1" = --id ] || exit 98
+    IFS= read -r heartbeat || exit 97
+    : > "$LOOM_TEST_FALLBACK_LAUNCHED"
+    printf '\036loom-session-clean:%s\037' "$2" >&2
+    ;;
+  exec:*) printf '%s\n' loom-session-exec-v1 ;;
+  *) exit 99 ;;
+esac
+"#,
+    );
+    let _docker = EnvGuard::set(crate::docker_bin::DOCKER_BIN_ENV, cli)
+        .and_set(
+            crate::tokens_pool::session_dispatch_lock::LOCK_DIR_ENV,
+            Some(fixture.path().as_os_str()),
+        )
+        .and_set("LOOM_TEST_FALLBACK_INSPECT", Some(inspect.as_os_str()))
+        .and_set("LOOM_TEST_FALLBACK_LAUNCHED", Some(launched.as_os_str()));
+    let manual = move |container: &str| {
+        transport::run(crate::session_exec::HostArgs {
+            owner_pid: None,
+            container: container.into(),
+            workdir: "/tmp".into(),
+            env: vec![format!("LOOM_WORKSPACE={}", root.display())],
+            child_env: vec![],
+            stderr_file: None,
+            codex_stdout_id: None,
+            command: vec!["true".into()],
+        })
+    };
+    let attempted = Rc::new(std::cell::Cell::new(false));
+    let in_turn = attempted.clone();
+    let during_maintenance = manual.clone();
+    let engine = env.engine.clone();
+    let name = env.config.container.clone();
+    let _fake = docker::fake::install(Box::new(move |args| {
+        if args.contains(&"seat-reclaim") {
+            in_turn.set(true);
+            for container in [name.as_str(), CONTAINER_ID] {
+                let refused =
+                    during_maintenance(container).expect_err("maintenance owns the account lease");
+                assert!(refused.is::<AccountBusy>(), "{refused:#}");
+            }
+        }
+        engine.borrow_mut().handle(args)
+    }));
+    let selected = admit(&env, "admit-with-maintenance").unwrap().unwrap();
+    assert!(attempted.get(), "the unnamed launch arrived during reclaim");
+    assert!(!launched.exists(), "no supervised exec started during reclaim");
+    drop(selected);
+    drop(super::tests::reacquire(&env.dir));
+
+    assert_eq!(
+        manual(CONTAINER_ID).unwrap(),
+        0,
+        "the same unnamed launch can use the idle seat"
+    );
+    assert!(launched.is_file());
+    drop(super::tests::reacquire(&env.dir));
+}
+
+#[test]
+#[serial]
 fn a_reclaim_longer_than_its_interval_still_spares_the_following_job() {
     let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
     let (_runtime, _probe) = admission_env();

@@ -44,7 +44,7 @@ impl std::error::Error for AccountBusy {}
 
 /// The open file owns process exclusion; the durable JSON owns uncertainty
 /// after a crash. Never unlink a lock inode: two callers must lock the same one.
-pub(super) struct Lease {
+pub(crate) struct Lease {
     _file: File,
     pub dir: PathBuf,
 }
