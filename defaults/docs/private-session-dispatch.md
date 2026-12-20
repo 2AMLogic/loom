@@ -240,8 +240,10 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   evicted only when the same cleanliness/unpublished check as
   `accounts session recover` passes — no linked worktree, no dirty files, no
   unpublished branch, no stranded detached commit, and no stash (#16145) — and
-  its recorded `work/.identity/<slug>.json` last-preparation timestamp is at
-  least `cloneMaxAgeHours` old (clock-skewed future timestamps are never
+  its index permits Git to check every tracked path. A checkout with an
+  `assume-unchanged` or `skip-worktree` entry keeps its working tree.
+  Eviction also requires the `work/.identity/<slug>.json` last-preparation
+  timestamp to be at least `cloneMaxAgeHours` old (future timestamps are never
   evicted); otherwise the clone is preserved and the report names why (`linked
   worktree in use`, `uncommitted changes in clone`, `unpushed commits on
   branch …`, `unpushed commits on detached HEAD`, `stash in clone`, `clone used
@@ -267,10 +269,12 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   reachable from an origin remote-tracking ref. A clone with unpublished
   ref history is kept whole with the reason `unpushed commits on local refs`.
   Removal renames the clone to `work/.removing-<slug>` first, then
-  drops the record, then deletes the directory — so a failure in the last step
-  leaves the seat re-clonable and the next pass finishes the residue (never
-  followed through a symlink). It is one `reaper.removal` span (`kind =
-  "clone"`, path `work/<slug>`, the whole clone's `bytes`) in
+  drops the record and deletes the directory. After an interruption the seat
+  can clone again. Before deleting a staged clone, reclaim repeats the local
+  work and publication checks and checks Git object connectivity. It
+  preserves incomplete databases and objects whose refs may already have
+  been deleted. A completed whole-clone removal emits one `reaper.removal`
+  span (`kind = "clone"`, path `work/<slug>`, the whole clone's `bytes`) in
   `PHASE_RECLAIM`, and the per-seat line and walk summary count it
   (`… {} clone(s)`) with its bytes folded into the seat's total. The next
   `prepare_target` for that repository writes a fresh identity record and
@@ -382,7 +386,11 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   `accounts session stop` followed by `accounts session start`. The configured
   window is capped at 600 seconds. Admission requires an image that supports
   `seat-reclaim-clock --with-boot-id`. Older images retain the periodic
-  walk's version-probed compatibility path.
+  walk's version-probed compatibility path. Each periodic attempt, including
+  a compatibility retry, records a unique launch ticket and creates it in
+  the container's temporary filesystem. The worker must consume the ticket
+  before starting reclaim. After an uncertain result the host revokes the
+  ticket and proves the same container idle before retrying or admitting a job.
 - **Dispatch acknowledgement.** The CLI adds the advertised maintenance window
   to its ordinary dispatch timeout. The MCP tool offers up to 25 seconds for
   maintenance and receives a single reply, within its default client's

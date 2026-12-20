@@ -750,12 +750,19 @@ impl<'a> VolumeWorktrees<'a> {
         {
             return Ok(Some("contains another registered worktree"));
         }
+        if matches!(kind, RemovalRoot::Clone) {
+            if let Some(reason) =
+                repository::index_preserve_reason(directory, &directory.join(".git"))?
+            {
+                return Ok(Some(reason));
+            }
+        }
         if repository::contains_other_checkout(directory, (!scratch).then_some(directory))? {
             return Ok(Some("contains another Git checkout"));
         }
         if let RemovalRoot::LinkedWorktree(admin) = kind {
-            if repository::has_submodule_data(directory, admin)? {
-                return Ok(Some("contains submodule data"));
+            if let Some(reason) = repository::index_preserve_reason(directory, admin)? {
+                return Ok(Some(reason));
             }
             if repository::contains_other_checkout(admin, None)? {
                 return Ok(Some("contains another Git checkout"));
@@ -956,22 +963,9 @@ fn evict_idle_trees(
     if tree_window <= 0 && clone_window <= 0 {
         return;
     }
-    // Off means off: the residue of a whole-clone removal is only ever
-    // touched while the removal itself is enabled.
+    let mut worktrees = VolumeWorktrees::new(root);
     if clone_window > 0 {
-        // A removal whose last step failed left `work/.removing-<slug>`
-        // behind (#16145); finish it first, so what this pass frees is
-        // reported with everything else.
-        let swept = repository::sweep_abandoned_removals(&root.join("work"));
-        if swept > 0 {
-            log::debug!(
-                "seat_reclaim: finished an earlier whole-clone removal under {}, freed {}",
-                root.join("work").display(),
-                crate::fs_util::human_size(swept)
-            );
-            outcome.clone_bytes += swept;
-            outcome.bytes += swept;
-        }
+        sweep_abandoned_removals(&mut worktrees, outcome);
     }
     let clones = match volume_clones(root) {
         Ok(clones) => clones,
@@ -980,7 +974,6 @@ fn evict_idle_trees(
             return;
         }
     };
-    let mut worktrees = VolumeWorktrees::new(root);
     for clone in clones {
         if clone.is_primary
             || clone.path.strip_prefix(root).ok() == args.admission_target.as_deref()
@@ -1097,24 +1090,105 @@ fn inspect_idle_clone(
         return Ok(());
     };
     let rel = relative(worktrees.root, &clone.path);
-    if let Some(reason) = unclean_reason(worktrees.root, &clone.path, &rel)?
-        .or_else(|| recently_used_reason(&clone.identity_record, &rel, window, now))
+    let recent = recently_used_reason(&clone.identity_record, &rel, window, now);
+    if let Some(reason) = clone_preserve_reason(worktrees, &clone.path, &rel, whole_clone, recent)?
     {
         preserved.push(reason);
-    } else if repository::has_submodule_data(&clone.path, &clone.path.join(".git"))? {
-        preserved.push(format!("contains submodule data ({rel})"));
-    } else if let Some(reason) = worktrees.preserve_reason(&clone.path, RemovalRoot::Clone)? {
-        preserved.push(format!("{reason} ({rel})"));
     } else if whole_clone {
-        if repository::has_unpublished_ref_commits(&clone.path)? {
-            preserved.push(format!("unpushed commits on local refs ({rel})"));
-        } else {
-            remove_evicted_clone(&clone.path, &clone.identity_record, &rel, outcome);
-        }
+        remove_evicted_clone(&clone.path, &clone.identity_record, &rel, outcome);
     } else {
         evict_clone_tree(&clone.path, entries, &rel, outcome);
     }
     Ok(())
+}
+
+/// Recheck the same local work and publication evidence after a rename as
+/// before it. Older workers could stage data this version would preserve.
+fn clone_preserve_reason(
+    worktrees: &mut VolumeWorktrees<'_>,
+    path: &Path,
+    rel: &str,
+    whole_clone: bool,
+    recent: Option<String>,
+) -> anyhow::Result<Option<String>> {
+    if let Some(reason) = unclean_reason(worktrees.root, path, rel)?.or(recent) {
+        return Ok(Some(reason));
+    }
+    if let Some(reason) = worktrees.preserve_reason(path, RemovalRoot::Clone)? {
+        return Ok(Some(format!("{reason} ({rel})")));
+    }
+    if whole_clone && repository::has_unpublished_ref_commits(path)? {
+        return Ok(Some(format!("unpushed commits on local refs ({rel})")));
+    }
+    Ok(None)
+}
+
+fn sweep_abandoned_removals(worktrees: &mut VolumeWorktrees<'_>, outcome: &mut SeatReclaimOutcome) {
+    let Ok(entries) = std::fs::read_dir(worktrees.root.join("work")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(repository::REMOVING_PREFIX.as_bytes())
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            continue;
+        }
+        let path = entry.path();
+        let rel = relative(worktrees.root, &path);
+        outcome.clones_scanned += 1;
+        match staged_clone_preserve_reason(worktrees, &path, &rel) {
+            Ok(None) => {
+                let bytes = crate::fs_util::dir_size_bytes(&path).unwrap_or(0);
+                if std::fs::remove_dir_all(&path).is_ok() {
+                    outcome.clone_bytes += bytes;
+                    outcome.bytes += bytes;
+                } else {
+                    outcome.clones_failed += 1;
+                }
+            }
+            Ok(Some(reason)) => outcome.clones_preserved.push(reason),
+            Err(_) => outcome
+                .clones_preserved
+                .push(format!("staged clone state unverified ({rel})")),
+        }
+    }
+}
+
+fn staged_clone_preserve_reason(
+    worktrees: &mut VolumeWorktrees<'_>,
+    path: &Path,
+    rel: &str,
+) -> anyhow::Result<Option<String>> {
+    // Require the evicted checkout itself; never let Git discover a parent.
+    anyhow::ensure!(
+        path.join(".git").symlink_metadata()?.is_dir()
+            && repository::is_tree_evicted(path)
+            && repository::working_tree_entries(path)?.is_empty(),
+        "incomplete staged clone"
+    );
+    repository::git(path, &["--git-dir=.git", "rev-parse", "--verify", "HEAD^{commit}"])?;
+    if let Some(reason) = clone_preserve_reason(worktrees, path, rel, true, None)? {
+        return Ok(Some(reason));
+    }
+    // Recursive deletion may already have unlinked a ref, leaving its commit
+    // or blob recoverable only by object ID. Require intact, connected objects
+    // before continuing a deletion whose original authorization is unknown.
+    let dangling = repository::git(
+        path,
+        &[
+            "--no-replace-objects",
+            "--git-dir=.git",
+            "fsck",
+            "--connectivity-only",
+            "--no-reflogs",
+            "--dangling",
+            "--no-progress",
+        ],
+    )?;
+    Ok((!dangling.is_empty()).then(|| format!("staged clone has unreachable objects ({rel})")))
 }
 
 fn evict_clone_tree(
@@ -4269,6 +4343,9 @@ mod tests {
 
     fn maintenance_idle_read(args: &[&str]) -> Option<String> {
         match args.first().copied() {
+            Some("exec") if matches!(args.get(2), Some(&"/usr/bin/mkdir" | &"/usr/bin/rm")) => {
+                Some(String::new())
+            }
             Some("exec") if args.ends_with(&["seat-reclaim-clock", "--with-boot-id"]) => Some(
                 serde_json::json!({
                     "boot_id": super::super::docker::TEST_BOOT_ID,
@@ -4360,7 +4437,7 @@ mod tests {
                 DEFAULT_CLONE_REMOVE_AFTER_SECS,
                 60,
                 &auth,
-                docker::SeatReclaimDrive::walk(&maintenance_state()),
+                docker::SeatReclaimDrive::walk(&maintenance_state(), workspace.path()),
             ),
             image,
         )
@@ -4405,7 +4482,7 @@ mod tests {
                 DEFAULT_CLONE_REMOVE_AFTER_SECS,
                 60,
                 &auth,
-                docker::SeatReclaimDrive::walk(&maintenance_state()),
+                docker::SeatReclaimDrive::walk(&maintenance_state(), workspace.path()),
             ),
             image,
         )
@@ -4460,7 +4537,7 @@ mod tests {
                     2_592_000,
                     60,
                     &auth,
-                    docker::SeatReclaimDrive::walk(&maintenance_state()),
+                    docker::SeatReclaimDrive::walk(&maintenance_state(), workspace.path()),
                 ),
                 image,
             )
@@ -4591,7 +4668,7 @@ mod tests {
                     2_592_000,
                     60,
                     &auth,
-                    docker::SeatReclaimDrive::walk(&maintenance_state()),
+                    docker::SeatReclaimDrive::walk(&maintenance_state(), workspace.path()),
                 ),
                 image,
             )
@@ -4689,7 +4766,7 @@ mod tests {
                 DEFAULT_CLONE_REMOVE_AFTER_SECS,
                 60,
                 &auth,
-                docker::SeatReclaimDrive::walk(&maintenance_state()),
+                docker::SeatReclaimDrive::walk(&maintenance_state(), workspace.path()),
             ),
             Some("example/private-session:0.20.9"),
         )
@@ -5484,6 +5561,72 @@ mod tests {
         raw_git(&sibling, &["fetch", "origin"]);
         let published = reclaim();
         assert_eq!(published.clones_removed, 1, "{published:?}");
+    }
+
+    #[test]
+    fn admission_retains_staged_removal_with_an_unpublished_tag() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (sibling, record, _) = volume.additional_clone("sibling");
+        raw_git(&sibling, &["switch", "--detach", "origin/main"]);
+        let draft =
+            crate::test_git_helpers::commit_file(&sibling, "draft", "unpublished work", "draft");
+        raw_git(&sibling, &["tag", "saved-draft"]);
+        raw_git(&sibling, &["checkout", "--detach", "origin/main"]);
+        repository::evict_working_tree(
+            &sibling,
+            &repository::working_tree_entries(&sibling).unwrap(),
+        )
+        .unwrap();
+        let staged = volume.root.join("work/.removing-sibling");
+        std::fs::rename(&sibling, &staged).unwrap();
+        std::fs::remove_file(record).unwrap();
+
+        let mut settings = args(0, 0);
+        settings.admission_target = Some("repo".into());
+        let reclaim = || {
+            seat_reclaim(&volume.root, &settings, &|_, _, _, _| PrAtHead::NoPr, Utc::now()).unwrap()
+        };
+        reclaim();
+        assert!(staged.is_dir(), "the only copy of a tagged draft was purged");
+        assert_eq!(raw_git(&staged, &["rev-parse", "saved-draft"]), draft);
+
+        // A partial removal can already have unlinked the tag itself.
+        raw_git(&staged, &["tag", "-d", "saved-draft"]);
+        let partial = reclaim();
+        assert_eq!(
+            partial.clones_preserved,
+            ["staged clone has unreachable objects (work/.removing-sibling)"]
+        );
+        assert_eq!(raw_git(&staged, &["cat-file", "-t", &draft]), "commit");
+        raw_git(&staged, &["tag", "saved-draft", &draft]);
+
+        raw_git(&staged, &["push", "origin", "saved-draft:refs/heads/published"]);
+        raw_git(&staged, &["fetch", "origin"]);
+        let after = reclaim();
+        assert!(!staged.exists(), "{after:?}");
+        assert!(after.clone_bytes > 0);
+    }
+
+    #[test]
+    fn admission_retains_tracked_edits_hidden_by_index_flags() {
+        let _fork = super::super::tests::fork_guard();
+        for flag in ["--assume-unchanged", "--skip-worktree"] {
+            let volume = Volume::new();
+            let (sibling, record, _) = volume.additional_clone("sibling");
+            raw_git(&sibling, &["update-index", flag, "fixture"]);
+            let edited = b"local work hidden from status";
+            std::fs::write(sibling.join("fixture"), edited).unwrap();
+            assert!(raw_git(&sibling, &["status", "--porcelain"]).is_empty());
+            let now = Utc::now();
+            set_mtime(&record, now - Duration::days(10));
+            let mut settings = args(0, 0);
+            settings.admission_target = Some("repo".into());
+            let outcome =
+                seat_reclaim(&volume.root, &settings, &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
+            assert_eq!(outcome.trees_removed, 0, "{flag}: {outcome:?}");
+            assert_eq!(std::fs::read(sibling.join("fixture")).unwrap(), edited);
+        }
     }
 
     #[test]
@@ -6957,9 +7100,16 @@ exec sleep 15
     fn abandoned_removal_residue_is_finished_only_while_removal_is_enabled() {
         let _fork = super::super::tests::fork_guard();
         let volume = Volume::new();
-        let residue = volume.root.join("work/.removing-acme-widget-01234567");
-        std::fs::create_dir_all(residue.join(".git/objects")).unwrap();
-        std::fs::write(residue.join(".git/objects/pack-1.pack"), vec![0u8; 4096]).unwrap();
+        let (clone, _, _) = volume.additional_clone("old");
+        repository::evict_working_tree(&clone, &repository::working_tree_entries(&clone).unwrap())
+            .unwrap();
+        let residue = volume.root.join("work/.removing-old");
+        std::fs::rename(clone, &residue).unwrap();
+        let bytes = crate::fs_util::dir_size_bytes(&residue).unwrap();
+        // A partial Git database can still hold the only copy of local objects.
+        let partial = volume.root.join("work/.removing-partial/.git/objects");
+        std::fs::create_dir_all(&partial).unwrap();
+        std::fs::write(partial.join("pack-1.pack"), vec![1u8; 4096]).unwrap();
         // A symlink of the same shape is not ours to follow.
         let elsewhere = volume._temp.path().join("elsewhere");
         std::fs::create_dir_all(&elsewhere).unwrap();
@@ -6974,7 +7124,7 @@ exec sleep 15
         )
         .unwrap();
         assert_eq!(off.bytes, 0);
-        assert!(residue.join(".git/objects/pack-1.pack").is_file(), "off leaves the residue");
+        assert!(residue.is_dir(), "off leaves the residue");
 
         let on = seat_reclaim(
             &volume.root,
@@ -6989,8 +7139,9 @@ exec sleep 15
         )
         .unwrap();
         assert!(!residue.exists(), "the residue is finished");
-        assert_eq!(on.clone_bytes, 4096, "{on:?}");
-        assert_eq!(on.bytes, 4096);
+        assert!(partial.join("pack-1.pack").is_file(), "keep unverifiable objects");
+        assert_eq!(on.clone_bytes, bytes, "{on:?}");
+        assert_eq!(on.bytes, bytes);
         assert_eq!(on.clones_removed, 0, "no clone was removed this pass");
         assert!(
             volume

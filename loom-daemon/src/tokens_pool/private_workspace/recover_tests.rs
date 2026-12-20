@@ -331,8 +331,16 @@ impl Engine {
                 Ok(json!({"boot_id": docker::TEST_BOOT_ID, "boot_ms": docker::fake_boot_millis()})
                     .to_string())
             }
+            ["exec", id, "/usr/bin/mkdir" | "/usr/bin/rm", ..] => {
+                assert_eq!(self.find(id).context("no such container")?["Id"], *id);
+                Ok(String::new())
+            }
             ["exec", rest @ ..] if rest.contains(&"seat-reclaim") => {
-                let id = rest[rest.iter().position(|arg| *arg == "loom-daemon").unwrap() - 1];
+                let id = rest[rest
+                    .iter()
+                    .position(|arg| matches!(*arg, "/bin/sh" | "loom-daemon"))
+                    .unwrap()
+                    - 1];
                 assert_eq!(self.find(id).context("no such container")?["Id"], id);
                 Ok(self.seat_reclaim_response.clone().unwrap_or_else(|| {
                     json!({"protocol": PROTOCOL, "outcome": seat_reclaim::SeatReclaimOutcome::default()})
@@ -6072,6 +6080,98 @@ fn a_never_started_exec_must_expire_before_admission_or_retry() {
     assert_eq!(seat_reclaim_execs(&env).len(), 1);
     assert!(!launch.exists());
     drop(selection);
+}
+
+#[test]
+#[serial]
+fn a_delayed_periodic_exec_cannot_outlive_its_walk_or_compatibility_retry() {
+    let _codex_home_lock = crate::tokens_pool::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    for lose_retry in [false, true] {
+        let env = admitable();
+        let engine = env.engine.clone();
+        let container = env.config.container.clone();
+        let state_dir = env.dir.clone();
+        let revocation_available = Rc::new(std::cell::Cell::new(false));
+        let can_revoke = revocation_available.clone();
+        let pending = Rc::new(std::cell::Cell::new(false));
+        let delayed = pending.clone();
+        let attempts = Rc::new(std::cell::Cell::new(0));
+        let issued = attempts.clone();
+        let mut last_ticket = String::new();
+        let _fake = docker::fake::install_timed(Box::new(move |args, _| {
+            if args.get(2) == Some(&"/usr/bin/mkdir") {
+                assert_eq!(args[1], CONTAINER_ID);
+                let record: Value = serde_json::from_slice(
+                    &std::fs::read(state_dir.join("seat-maintenance-launch.json")).unwrap(),
+                )
+                .unwrap();
+                let path =
+                    format!("/tmp/.loom-seat-reclaim-{}", record["walk_ticket"].as_str().unwrap());
+                assert_ne!(path, last_ticket);
+                assert_eq!(args.last(), Some(&path.as_str()));
+                last_ticket = path;
+            }
+            if args.contains(&"seat-reclaim") {
+                assert!(args
+                    .windows(2)
+                    .any(|pair| pair == [last_ticket.as_str(), "loom-daemon"]));
+                issued.set(issued.get() + 1);
+                if lose_retry && issued.get() == 1 {
+                    return Ok((false, String::new()));
+                }
+                let id = "c".repeat(64);
+                let mut engine = engine.borrow_mut();
+                engine.containers.get_mut(&container).unwrap()["ExecIDs"] = json!([id]);
+                engine.execs.insert(
+                    id,
+                    json!({
+                        "ContainerID": CONTAINER_ID, "Running": false, "Pid": 0, "ExitCode": null
+                    }),
+                );
+                delayed.set(true);
+                return Err(anyhow::anyhow!("connection lost after create"));
+            }
+            if args.contains(&"--version") {
+                return Ok((true, "loom-daemon 0.20.59".into()));
+            }
+            if args.get(2) == Some(&"/usr/bin/rm") {
+                assert_eq!(args[1], CONTAINER_ID);
+                assert_eq!(args.last(), Some(&last_ticket.as_str()));
+                if delayed.get() && !can_revoke.get() {
+                    return Err(anyhow::anyhow!("engine unavailable for revocation"));
+                }
+                delayed.set(false);
+            }
+            engine.borrow_mut().handle(args).map(|out| (true, out))
+        }));
+        let seats = super::lifecycle::seat_reclaim(env.workspace.path(), 3600, 604800, 2592000, 60);
+        assert!(seats[0].result.is_err());
+        assert_eq!(attempts.get(), if lose_retry { 2 } else { 1 });
+        assert!(pending.get());
+        assert!(admit(&env, "queued").is_err(), "the queued job raced a delayed start");
+        assert!(exec_of(&env, "prepare").is_none());
+        revocation_available.set(true);
+        if lose_retry {
+            // The retry may have consumed its ticket just before revocation.
+            // Its running process still prevents the job from preparing.
+            let id = "c".repeat(64);
+            env.with(|engine| engine.execs.get_mut(&id).unwrap()["Running"] = json!(true));
+            assert!(admit(&env, "queued").is_err());
+            assert!(!pending.get());
+            assert!(exec_of(&env, "prepare").is_none());
+            env.with(|engine| {
+                let exec = engine.execs.get_mut(&id).unwrap();
+                exec["Running"] = json!(false);
+                exec["ExitCode"] = json!(0);
+            });
+        }
+        let job = admit(&env, "queued").unwrap().unwrap();
+        assert!(!pending.get());
+        assert!(exec_of(&env, "prepare").is_some());
+        assert!(!env.dir.join("seat-maintenance-launch.json").exists());
+        drop(job);
+    }
 }
 
 #[test]

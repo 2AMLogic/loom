@@ -1384,15 +1384,17 @@ const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 pub(super) struct SeatReclaimDrive<'a> {
     state: &'a Value,
     deadline: Instant,
-    admission: Option<(&'a Target, &'a Path)>,
+    dir: &'a Path,
+    admission_target: Option<&'a Target>,
 }
 
 impl<'a> SeatReclaimDrive<'a> {
-    pub(super) fn walk(state: &'a Value) -> Self {
+    pub(super) fn walk(state: &'a Value, dir: &'a Path) -> Self {
         Self {
             state,
             deadline: Instant::now() + EXEC_TIMEOUT,
-            admission: None,
+            dir,
+            admission_target: None,
         }
     }
 
@@ -1405,7 +1407,8 @@ impl<'a> SeatReclaimDrive<'a> {
         Self {
             state,
             deadline,
-            admission: Some((target, dir)),
+            dir,
+            admission_target: Some(target),
         }
     }
 }
@@ -1458,30 +1461,71 @@ const MAINTENANCE_LAUNCH: &str = "seat-maintenance-launch.json";
 #[derive(serde::Deserialize, serde::Serialize)]
 struct MaintenanceLaunch {
     container_id: String,
-    // Earlier launch records carry only the boot-relative deadline.
-    boot_id: Option<String>,
-    expires_boot_ms: u64,
+    #[serde(flatten)]
+    authorization: ReclaimAuthorization,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+enum ReclaimAuthorization {
+    BootDeadline {
+        // Records from earlier hosts have no boot ID.
+        boot_id: Option<String>,
+        expires_boot_ms: u64,
+    },
+    Walk {
+        walk_ticket: uuid::Uuid,
+    },
+}
+
+// The periodic walk also supports images predating the deadline-aware verb.
+// Both contenders remove the same empty directory on the container's tmpfs.
+// Once revoked, even a Docker exec that has yet to start cannot consume it.
+const CONSUME_WALK_TICKET: &str = r#"/bin/rmdir "$0" && exec "$@""#;
+
+fn walk_ticket_path(ticket: uuid::Uuid) -> String {
+    format!("/tmp/.loom-seat-reclaim-{ticket}")
 }
 
 impl MaintenanceLaunch {
     fn prove_settled(&self, deadline: Instant) -> Result<()> {
         let id = &self.container_id;
-        let expired = match &self.boot_id {
-            Some(boot_id) => {
-                let recorded = uuid::Uuid::parse_str(boot_id)
-                    .context("invalid maintenance launch boot identity")?;
-                let (current, boot_ms) = container_boot_sample(id, deadline)?;
-                current != recorded || boot_ms >= self.expires_boot_ms
+        match &self.authorization {
+            ReclaimAuthorization::Walk { walk_ticket } => {
+                command_before(
+                    &[
+                        "exec",
+                        id,
+                        "/usr/bin/rm",
+                        "-df",
+                        "--",
+                        &walk_ticket_path(*walk_ticket),
+                    ],
+                    Some(deadline),
+                )?;
             }
-            None => {
-                let boot_ms: u64 = container_boot_clock(id, deadline, false)?
-                    .trim()
-                    .parse()
-                    .context("invalid container boot clock")?;
-                boot_ms >= self.expires_boot_ms
+            ReclaimAuthorization::BootDeadline {
+                boot_id,
+                expires_boot_ms,
+            } => {
+                let expired = match boot_id {
+                    Some(boot_id) => {
+                        let recorded = uuid::Uuid::parse_str(boot_id)
+                            .context("invalid maintenance launch boot identity")?;
+                        let (current, boot_ms) = container_boot_sample(id, deadline)?;
+                        current != recorded || boot_ms >= *expires_boot_ms
+                    }
+                    None => {
+                        let boot_ms: u64 = container_boot_clock(id, deadline, false)?
+                            .trim()
+                            .parse()
+                            .context("invalid container boot clock")?;
+                        boot_ms >= *expires_boot_ms
+                    }
+                };
+                anyhow::ensure!(expired, "maintenance launch authorization is still live");
             }
-        };
-        anyhow::ensure!(expired, "maintenance launch authorization is still live");
+        }
         require_reclaim_idle(id, deadline)
     }
 }
@@ -1585,13 +1629,14 @@ pub(super) fn seat_reclaim(
     let max_age = max_age_secs.to_string();
     let grace = grace_secs.to_string();
     let scope = format!("LOOM_PRIVATE_REPOSITORY={}", config.repository);
-    let exec = |windows: &[&str], admission: &[&str]| -> Result<Option<String>> {
+    let exec = |windows: &[&str], prefix: &[&str], admission: &[&str]| -> Result<Option<String>> {
         let mut args = vec!["exec", "--workdir", ROOT, "--env", &scope];
         for name in auth.names() {
             args.extend(["--env", name]);
         }
+        args.push(id);
+        args.extend_from_slice(prefix);
         args.extend([
-            id,
             "loom-daemon",
             "private-workspace",
             "seat-reclaim",
@@ -1611,7 +1656,8 @@ pub(super) fn seat_reclaim(
         )?;
         Ok(success.then_some(output))
     };
-    if let Some((target, dir)) = drive.admission {
+    let pending = drive.dir.join(MAINTENANCE_LAUNCH);
+    if let Some(target) = drive.admission_target {
         let worker_deadline = exec_deadline - reserve / 2;
         let (boot_id, boot_ms) =
             container_boot_sample(id, worker_deadline).context(AdmissionClockUnavailable)?;
@@ -1623,16 +1669,18 @@ pub(super) fn seat_reclaim(
             .strip_prefix(ROOT)?
             .to_str()
             .context("invalid seat target path")?;
-        let pending = dir.join(MAINTENANCE_LAUNCH);
         let launch = MaintenanceLaunch {
             container_id: id.to_owned(),
-            boot_id: Some(boot_id.clone()),
-            expires_boot_ms: cutoff,
+            authorization: ReclaimAuthorization::BootDeadline {
+                boot_id: Some(boot_id.clone()),
+                expires_boot_ms: cutoff,
+            },
         };
         super::save(&pending, &launch)
             .context("could not persist the bounded maintenance launch")?;
         let output = exec(
             &windows,
+            &[],
             &[
                 "--deadline-boot-ms",
                 &expiry,
@@ -1672,30 +1720,45 @@ pub(super) fn seat_reclaim(
         return Err(failure);
     }
 
-    let finish = |result: Result<super::seat_reclaim::SeatReclaimOutcome>| {
-        if result.is_err() {
-            require_reclaim_idle(id, drive.deadline)?;
+    let walk_exec = |windows: &[&str]| -> Result<Option<super::seat_reclaim::SeatReclaimOutcome>> {
+        let ticket = uuid::Uuid::new_v4();
+        let path = walk_ticket_path(ticket);
+        let launch = MaintenanceLaunch {
+            container_id: id.to_owned(),
+            authorization: ReclaimAuthorization::Walk {
+                walk_ticket: ticket,
+            },
+        };
+        super::save(&pending, &launch).context("could not persist the periodic reclaim launch")?;
+        let result = (|| {
+            command_before(
+                &["exec", id, "/usr/bin/mkdir", "-m", "700", "--", &path],
+                Some(exec_deadline),
+            )?;
+            // Pass the path and verb as argv. The shell stays visible to the
+            // idle proof from before the atomic consumption until exec.
+            exec(windows, &["/bin/sh", "-c", CONSUME_WALK_TICKET, &path], &[])?
+                .map(|output| seat_reclaim_report(&output))
+                .transpose()
+        })();
+        if !matches!(result, Ok(Some(_))) {
+            launch
+                .prove_settled(drive.deadline)
+                .context(AccountBusy(MAINTENANCE_BUSY))?;
         }
+        clear_maintenance_launch(&pending);
         result
     };
-    match exec(&windows, &[]) {
-        Ok(Some(output)) => finish(seat_reclaim_report(&output)),
-        Err(error) => finish(Err(error)),
-        Ok(None) => {
-            require_reclaim_idle(id, drive.deadline)?;
-            let probed = match in_container_version(id, exec_deadline) {
-                Ok(probed) => probed,
-                Err(error) => return finish(Err(error)),
-            };
+    match walk_exec(&windows)? {
+        Some(outcome) => Ok(outcome),
+        None => {
+            let probed = in_container_version(id, exec_deadline)?;
             let Some(known) = probed.as_ref().and_then(seat_reclaim_fallback) else {
-                return finish(Err(seat_reclaim_rejected(probed.as_ref())));
+                return Err(seat_reclaim_rejected(probed.as_ref()));
             };
             require_reclaim_idle(id, drive.deadline)?;
-            let outcome = match exec(&windows[..known], &[]) {
-                Ok(Some(output)) => finish(seat_reclaim_report(&output)),
-                Ok(None) => finish(Err(seat_reclaim_rejected(probed.as_ref()))),
-                Err(error) => finish(Err(error)),
-            };
+            let outcome =
+                walk_exec(&windows[..known])?.ok_or_else(|| seat_reclaim_rejected(probed.as_ref()));
             if let (Ok(_), Some(version)) = (&outcome, &probed) {
                 let missing: Vec<&str> = CLONE_FLAG_SINCE[known..]
                     .iter()
@@ -1786,6 +1849,33 @@ mod seat_reclaim_fallback_tests {
 
     fn v(text: &str) -> DaemonVersion {
         DaemonVersion::parse(text).expect("a dotted release")
+    }
+
+    #[test]
+    fn periodic_worker_requires_a_live_single_use_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        let ticket = dir.path().join("ticket");
+        let ran = dir.path().join("ran");
+        let launch = || {
+            std::process::Command::new("sh")
+                .args(["-c", super::CONSUME_WALK_TICKET])
+                .arg(&ticket)
+                .arg("touch")
+                .arg(&ran)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+
+        std::fs::create_dir(&ticket).unwrap();
+        assert!(launch() && ran.is_file());
+        std::fs::remove_file(&ran).unwrap();
+        assert!(!launch() && !ran.exists(), "a delayed start needs its own live ticket");
+
+        std::fs::create_dir(&ticket).unwrap();
+        std::fs::remove_dir(&ticket).unwrap();
+        assert!(!launch() && !ran.exists(), "revocation won the race to consume the ticket");
     }
 
     #[test]

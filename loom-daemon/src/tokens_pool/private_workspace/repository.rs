@@ -1345,8 +1345,8 @@ pub(super) const REMOVING_PREFIX: &str = ".removing-";
 /// 2. the identity record is removed (already absent is fine) — a record
 ///    without a clone is re-cloned too, so this order is safe either way;
 /// 3. the renamed directory is deleted. If that fails, the leftover is
-///    outside every enumeration and the next pass finishes it through
-///    `sweep_abandoned_removals`.
+///    outside every enumeration. A later pass can finish it after proving the
+///    clone safe to delete.
 ///
 /// Returns the bytes the whole clone held, measured before the rename.
 pub(super) fn remove_idle_clone(clone: &Path, record: &Path) -> std::io::Result<u64> {
@@ -1366,52 +1366,6 @@ pub(super) fn remove_idle_clone(clone: &Path, record: &Path) -> std::io::Result<
     }
     std::fs::remove_dir_all(&removing)?;
     Ok(bytes)
-}
-
-/// Finish a whole-clone removal an earlier pass left behind (#16145): delete
-/// staged clones under `work/.removing-<slug>`. A previous version may have
-/// staged a clone with a nested checkout. Recheck its contents before deletion.
-/// Leave symlinks and unreadable directories in place. Returns the bytes freed.
-pub(super) fn sweep_abandoned_removals(work: &Path) -> u64 {
-    let mut freed = 0;
-    let Ok(entries) = std::fs::read_dir(work) else {
-        return 0;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if !name.starts_with(REMOVING_PREFIX) {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if !meta.is_dir() {
-            continue;
-        }
-        let path = entry.path();
-        // The staged clone owned its Git directory. A Git file here belongs
-        // to a linked checkout and must also protect the root itself.
-        let expected = path
-            .join(".git")
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_dir())
-            .then_some(path.as_path());
-        if !matches!(contains_other_checkout(&path, expected), Ok(false)) {
-            continue;
-        }
-        let bytes = crate::fs_util::dir_size_bytes(&path).unwrap_or(0);
-        match std::fs::remove_dir_all(&path) {
-            Ok(()) => freed += bytes,
-            Err(error) => log::debug!(
-                "seat_reclaim: could not finish removing {}: {error}",
-                entry.path().display()
-            ),
-        }
-    }
-    freed
 }
 
 /// Evict `repo`'s checked-out working tree while keeping `.git` intact
@@ -2007,19 +1961,26 @@ pub(super) fn contains_other_checkout(
     Ok(false)
 }
 
-/// A populated gitlink or retained submodule Git directory can contain work
-/// invisible to the superproject's status and refs, even after tree eviction.
-pub(super) fn has_submodule_data(path: &Path, admin: &Path) -> Result<bool> {
+/// Local work hidden from porcelain status must survive recursive removal.
+pub(super) fn index_preserve_reason(path: &Path, admin: &Path) -> Result<Option<&'static str>> {
     use std::io::ErrorKind::NotFound;
 
     match admin.join("modules").symlink_metadata() {
-        Ok(_) => return Ok(true),
+        Ok(_) => return Ok(Some("contains submodule data")),
         Err(error) if error.kind() == NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let index = git_output(path, &["ls-files", "--stage", "-z"], &[], &[])?;
-    for entry in index.split(|&byte| byte == b'\0') {
-        if !entry.starts_with(b"160000 ") {
+    let index = git_output(path, &["ls-files", "-v", "--stage", "-z"], &[], &[])?;
+    for entry in index
+        .split(|&byte| byte == b'\0')
+        .filter(|entry| !entry.is_empty())
+    {
+        // With -v, lowercase tags mark assume-unchanged and S marks skip-worktree.
+        // Inspect bytes so non-UTF-8 paths receive the same protection.
+        if entry[0].is_ascii_lowercase() || entry[0] == b'S' {
+            return Ok(Some("Git index suppresses change detection"));
+        }
+        if !entry[1..].starts_with(b" 160000 ") {
             continue;
         }
         let separator = entry
@@ -2030,15 +1991,15 @@ pub(super) fn has_submodule_data(path: &Path, admin: &Path) -> Result<bool> {
         match checkout.symlink_metadata() {
             Ok(meta) if meta.is_dir() => {
                 if checkout.read_dir()?.next().transpose()?.is_some() {
-                    return Ok(true);
+                    return Ok(Some("contains submodule data"));
                 }
             }
-            Ok(_) => return Ok(true),
+            Ok(_) => return Ok(Some("contains submodule data")),
             Err(error) if error.kind() == NotFound => {}
             Err(error) => return Err(error.into()),
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn worktree_removal_root(root: &Path) -> Result<PathBuf> {

@@ -1931,7 +1931,7 @@ fn seat_reclaim_one(
             clone_remove_after_secs,
             grace_secs,
             &auth,
-            docker::SeatReclaimDrive::walk(&state),
+            docker::SeatReclaimDrive::walk(&state, &dir),
         ),
         state["Config"]["Image"].as_str(),
     );
