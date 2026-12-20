@@ -3,7 +3,7 @@ use super::*;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::process::{Command, Stdio};
 
 #[derive(clap::Subcommand)]
@@ -237,10 +237,12 @@ impl WorkerCommand {
             }
             Self::SeatReclaim(args) => {
                 let lookup = seat_reclaim::github_pr_at_head;
+                let by_number = seat_reclaim::github_pr_by_number;
                 match seat_reclaim::seat_reclaim(
                     Path::new(ROOT),
                     &args,
                     &lookup,
+                    &by_number,
                     chrono::Utc::now(),
                 ) {
                     Ok(outcome) => {
@@ -299,6 +301,21 @@ fn git_failure_cause(operation: &str, stderr: &[u8]) -> Option<&'static str> {
     Some(fallback)
 }
 
+fn worktree_removal_cause(stderr: &[u8]) -> Option<&'static str> {
+    for line in String::from_utf8_lossy(stderr).lines() {
+        if line == "fatal: working trees containing submodules cannot be moved or removed" {
+            return Some("initialized submodule");
+        }
+        if line.ends_with(" contains modified or untracked files, use --force to delete it") {
+            return Some("modified or untracked files");
+        }
+        if line.starts_with("fatal: cannot remove a locked working tree") {
+            return Some("worktree locked");
+        }
+    }
+    None
+}
+
 pub(super) fn git(root: &Path, args: &[&str]) -> Result<String> {
     git_envs(root, args, &[], &[])
 }
@@ -320,7 +337,7 @@ fn git_envs(
     for name in strip {
         command.env_remove(name);
     }
-    git_output(&mut command, args.first().copied().unwrap_or("operation"))
+    git_output(&mut command, args)
 }
 
 fn git_command(root: &Path, args: &[&str]) -> Command {
@@ -337,18 +354,29 @@ fn git_command(root: &Path, args: &[&str]) -> Command {
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
-    if args.first() == Some(&"push") {
-        command.env("LC_ALL", "C");
-    }
     command
 }
 
-fn git_output(command: &mut Command, operation: &str) -> Result<String> {
+fn git_output(command: &mut Command, args: &[&str]) -> Result<String> {
+    let subcommand = match args {
+        ["-c", _, subcommand @ ..] => subcommand,
+        _ => args,
+    };
+    let operation = subcommand.first().copied().unwrap_or("operation");
+    let removing_worktree = subcommand.starts_with(&["worktree", "remove"]);
+    if operation == "push" || removing_worktree {
+        command.env("LC_ALL", "C");
+    }
     let result = command.output().context("start workspace Git operation")?;
     if !result.status.success() {
         // Neither URLs nor Git's stderr are emitted: a configured helper may
         // include a secret in its own diagnostic. Preserve the clone in place.
-        let cause = git_failure_cause(operation, &result.stderr)
+        let cause = if removing_worktree {
+            worktree_removal_cause(&result.stderr)
+        } else {
+            git_failure_cause(operation, &result.stderr)
+        };
+        let cause = cause
             .map(|cause| format!(", cause: {cause}"))
             .unwrap_or_default();
         bail!(
@@ -357,6 +385,10 @@ fn git_output(command: &mut Command, operation: &str) -> Result<String> {
         );
     }
     String::from_utf8(result.stdout).context("workspace Git returned invalid text")
+}
+
+pub(super) fn origin_matches(repo: &Path, expected: &str) -> Result<bool> {
+    Ok(git(repo, &["remote", "get-url", "origin"])?.trim() == expected)
 }
 
 /// The Git child shape a relay-routed preparation read uses (#14935): the
@@ -612,7 +644,7 @@ fn prepare_revision(
     if Path::new(git(&repo, &["rev-parse", "--show-toplevel"])?.trim()).canonicalize()? != repo {
         bail!("workspace clone is not its own independent Git root");
     }
-    if git(&repo, &["remote", "get-url", "origin"])?.trim() != args.repository {
+    if !origin_matches(&repo, &args.repository)? {
         bail!("private clone origin changed; preserve work and restore its verified identity");
     }
     // A fresh clone borrows from its mirror: normalize the alternate git
@@ -1503,7 +1535,7 @@ fn prove_connected(
                     .env("GIT_OBJECT_DIRECTORY", objects)
                     .env("GIT_NO_REPLACE_OBJECTS", "1")
                     .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES"),
-                "fsck",
+                &args,
             )?;
             if batches.len() == 0 {
                 break;
@@ -1986,6 +2018,113 @@ pub(super) fn working_tree_entries(repo: &Path) -> std::io::Result<Vec<PathBuf>>
     Ok(out)
 }
 
+/// Only ordinary cached entries (`H`) let status compare every tracked file.
+/// `ls-files -v` uses lowercase tags for assume-unchanged and `S` for
+/// skip-worktree. C-quoting keeps each path on one UTF-8 line.
+pub(super) fn index_hides_tracked_paths(path: &Path) -> Result<bool> {
+    let entries = git(path, &["-c", "core.quotePath=true", "ls-files", "-v"])?;
+    Ok(entries.lines().any(|entry| !entry.starts_with("H ")))
+}
+
+/// Explicit refs private to a worktree are destroyed with its Git directory.
+/// Publication of HEAD alone says nothing about the commits these refs name.
+pub(super) fn has_worktree_private_refs(path: &Path) -> Result<bool> {
+    Ok(!git(
+        path,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/worktree",
+            "refs/bisect",
+            "refs/rewritten",
+        ],
+    )?
+    .is_empty())
+}
+
+/// Check one advertisement from the verified origin. Tags, notes and other
+/// custom refs need their exact name and object. Before discarding the object
+/// store, HEAD and all branch and origin-tracking tips also need a live ref
+/// that reaches their commit. The tracking cache itself cannot prove that.
+pub(super) fn has_unpublished_refs(path: &Path, remove_whole: bool) -> Result<bool> {
+    use std::collections::HashSet;
+
+    let refs = git(path, &["for-each-ref", "--format=%(objectname)%09%(refname)"])?;
+    let mut tips = HashSet::new();
+    let mut other_refs = Vec::new();
+    for reference in refs.lines() {
+        let (oid, name) = reference
+            .split_once('\t')
+            .context("workspace Git returned an invalid ref listing")?;
+        if name.starts_with("refs/heads/") || name.starts_with("refs/remotes/origin/") {
+            tips.insert(oid);
+        } else {
+            other_refs.push(reference);
+        }
+    }
+    if !remove_whole && other_refs.is_empty() {
+        return Ok(false);
+    }
+    let advertised = git(path, &["ls-remote", "--refs", "origin"])?;
+    let published: HashSet<_> = advertised.lines().collect();
+    if other_refs
+        .into_iter()
+        .any(|reference| !published.contains(reference))
+    {
+        return Ok(true);
+    }
+    if !remove_whole {
+        return Ok(false);
+    }
+    let head = git(path, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    tips.insert(head.trim());
+    let mut live = HashSet::new();
+    for row in published {
+        let (oid, _) = row.split_once('\t').context("invalid origin ref listing")?;
+        anyhow::ensure!(
+            matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid origin object ID"
+        );
+        live.insert(oid);
+    }
+    tips.retain(|tip| !live.contains(tip));
+    let live: Vec<_> = live.into_iter().collect();
+    for tip in tips {
+        if !live_ref_contains(path, tip, &live)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn live_ref_contains(path: &Path, tip: &str, live: &[&str]) -> Result<bool> {
+    // Resolve the positive commit strictly. --ignore-missing below only
+    // permits advertised tips the clone never fetched to supply no evidence.
+    let commit = git(path, &["rev-parse", "--verify", &format!("{tip}^{{commit}}")])?;
+    if commit.trim() != tip {
+        return Ok(false); // Peeling a tag would discard its annotation.
+    }
+    // Bound argv even for an origin advertising tens of thousands of refs.
+    // A tip is recoverable if any one group contains its entire history.
+    for group in live.chunks(512) {
+        let mut args = vec![
+            "--no-replace-objects",
+            "rev-list",
+            "--max-count=1",
+            "--ignore-missing",
+            commit.trim(),
+            "--not",
+        ];
+        args.extend_from_slice(group);
+        args.push("--");
+        let ahead = git_envs(path, &args, &[("GIT_GRAFT_FILE".into(), "/dev/null".into())], &[])?;
+        if ahead.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether `repo` holds any stash (`refs/stash` reflog non-empty). A stash
 /// lives only in `.git`, so it survives a working-tree eviction but is lost
 /// with the clone: the seat pass preserves a stashed clone (#16145).
@@ -1994,9 +2133,9 @@ pub(super) fn has_stash(repo: &Path) -> Result<bool> {
 }
 
 /// The prefix of the directory an in-progress whole-clone removal moved the
-/// clone to (#16145): `work/.removing-<slug>`. It fails `safe_segment`, so
-/// `seat_reclaim::volume_clones` never enumerates it, and `prepare` only
-/// ever looks at `.cloning-<slug>`.
+/// clone to (#16145): `work/.removing-<slug>`. It is a reserved residue path,
+/// never a ready clone name. Seat reclaim checks it for registrations before
+/// cleanup, and `prepare` only ever looks at `.cloning-<slug>`.
 pub(super) const REMOVING_PREFIX: &str = ".removing-";
 
 /// Remove an additional clone whole, `.git` included, with its identity
@@ -2036,9 +2175,13 @@ pub(super) fn remove_idle_clone(clone: &Path, record: &Path) -> std::io::Result<
 /// every `work/.removing-<slug>` directory under `work`. Such a directory is
 /// only ever written by `remove_idle_clone`, after the clone passed every
 /// idle and cleanliness gate, so its contents are garbage by construction. A
-/// symlink is never followed and never removed; a directory that still cannot
+/// symlink is never followed and never removed, and a surviving registered
+/// checkout protects its containing directory. A directory that still cannot
 /// be deleted is left for the next pass. Returns the bytes freed.
-pub(super) fn sweep_abandoned_removals(work: &Path) -> u64 {
+pub(super) fn sweep_abandoned_removals(
+    work: &Path,
+    protected_paths: &std::collections::BTreeSet<PathBuf>,
+) -> u64 {
     let mut freed = 0;
     let Ok(entries) = std::fs::read_dir(work) else {
         return 0;
@@ -2048,7 +2191,10 @@ pub(super) fn sweep_abandoned_removals(work: &Path) -> u64 {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if !name.starts_with(REMOVING_PREFIX) {
+        let Some(slug) = name.strip_prefix(REMOVING_PREFIX) else {
+            continue;
+        };
+        if !safe_segment(slug) || slug.contains("..") || protected_paths.contains(&entry.path()) {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -2150,10 +2296,25 @@ fn local_work(path: &Path) -> Result<LocalWork> {
 }
 
 fn read_identity(record: &Path, account: &str) -> Result<Option<Identity>> {
-    if !record.exists() {
-        return Ok(None);
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(record)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !file.metadata()?.is_file() {
+        bail!("private clone identity must be a regular file");
     }
-    let identity: Identity = serde_json::from_slice(&std::fs::read(record)?)?;
+    let mut bytes = Vec::new();
+    file.take(65537).read_to_end(&mut bytes)?;
+    if bytes.len() > 65536 {
+        bail!("private clone identity exceeds 64 KiB");
+    }
+    let identity: Identity = serde_json::from_slice(&bytes)
+        .context("invalid private clone identity; preserve state for operator recovery")?;
     if identity.protocol != PROTOCOL || identity.account != account {
         bail!("private clone identity mismatch; do not reset or remove unknown work");
     }
@@ -2499,7 +2660,16 @@ pub(super) struct WorktreeEntry {
 }
 
 pub(super) fn worktree_entries(repo: &Path) -> Result<Vec<WorktreeEntry>> {
-    Ok(git(repo, &["worktree", "list", "--porcelain", "-z"])?
+    Ok(parse_worktree_entries(&git(repo, &["worktree", "list", "--porcelain", "-z"])?))
+}
+
+pub(super) fn bare_worktree_entries(repo: &Path) -> Result<Vec<WorktreeEntry>> {
+    let listing = git(repo, &["--git-dir=.", "worktree", "list", "--porcelain", "-z"])?;
+    Ok(parse_worktree_entries(&listing))
+}
+
+fn parse_worktree_entries(listing: &str) -> Vec<WorktreeEntry> {
+    listing
         .split("\0\0")
         .filter_map(|record| {
             let mut fields = record.split('\0');
@@ -2514,7 +2684,7 @@ pub(super) fn worktree_entries(repo: &Path) -> Result<Vec<WorktreeEntry>> {
             }
             Some(WorktreeEntry { path, locked, head })
         })
-        .collect())
+        .collect()
 }
 
 /// The dirty refusal names at most this many paths, so an operator can tell
@@ -2678,23 +2848,12 @@ fn finished_pr(repo: &Path, repository: &str, branch: &str, tip: &str) -> bool {
     crate::worktree_ops::clean_owner::finished_pr_at_head(repo, &host, &slug, branch, tip)
 }
 
-/// `(repository, account)` recorded for one clone by its identity record
-/// (the legacy primary's at the volume root, an additional clone's under
-/// `work/.identity/`), or `None` when no record exists. A record that exists
-/// but is invalid or foreign is an error — the caller preserves the clone.
-pub(super) fn recorded_identity(record: &Path) -> Result<Option<(String, String)>> {
-    match std::fs::read(record) {
-        Ok(bytes) => {
-            let identity: Identity = serde_json::from_slice(&bytes)
-                .context("invalid private clone identity; preserve state for operator recovery")?;
-            if identity.protocol != PROTOCOL {
-                bail!("private clone identity protocol mismatch; preserve state for operator recovery");
-            }
-            Ok(Some((identity.repository, identity.account)))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+/// The repository recorded for a clone belonging to this account (the
+/// primary's record is at the volume root, an additional clone's under
+/// `work/.identity/`), or `None` when no record exists. An unreadable or
+/// foreign record is an error: the seat's inventory cannot be trusted.
+pub(super) fn recorded_identity(record: &Path, account: &str) -> Result<Option<String>> {
+    Ok(read_identity(record, account)?.map(|identity| identity.repository))
 }
 
 /// Reclaim only an in-volume linked checkout whose tip is published and

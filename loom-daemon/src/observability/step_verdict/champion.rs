@@ -11,6 +11,7 @@
 //! such line, the typed outcome of the step's own released lease (#14639).
 
 use super::{projection, sanitize_detail, Event, Evidence, Projection, Projector, StoreOp};
+use crate::step_dispatch::outcome_ledger::champion_status;
 
 /// The merge gate's reason set.
 pub const MERGE_REASON_SET: &str = "champion_merge_v4";
@@ -109,9 +110,6 @@ pub const PROPOSAL_LABELS: [&str; 4] = [
     "loom:auditor",
 ];
 
-/// The step-end line Champion ends every mode with.
-const STEP_LINE: &str = "CHAMPION-STEP";
-
 pub(super) const PROJECTOR: Projector = Projector {
     step_name,
     project,
@@ -127,31 +125,12 @@ fn step_name(is_pr: bool) -> &'static str {
     }
 }
 
-/// Outcome and optional reason from the same, last matching step line.
-fn step_words(text: &str, is_pr: bool, item: u32) -> Option<(&str, Option<&str>)> {
-    let mode = if is_pr { "pr" } else { "issue" };
-    text.lines().rev().find_map(|line| {
-        let mut words = line.split_whitespace();
-        if words.next()? != STEP_LINE {
-            return None;
-        }
-        let field = |key: &str| {
-            words
-                .clone()
-                .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
-        };
-        // A matching line with a missing outcome stays unclassified.
-        (field("mode")? == mode && field("item")?.parse::<u32>().ok()? == item)
-            .then(|| (field("outcome").unwrap_or_default(), field("reason")))
-    })
-}
-
 fn outcome_word(text: &str, is_pr: bool, item: u32) -> Option<String> {
-    step_words(text, is_pr, item).map(|(outcome, _)| outcome.to_string())
+    Some(champion_status(text, is_pr, item)?.outcome)
 }
 
 fn reason_word(text: &str, is_pr: bool, item: u32) -> Option<String> {
-    step_words(text, is_pr, item)?.1.map(str::to_string)
+    champion_status(text, is_pr, item)?.reason
 }
 
 /// The merge-gate reason a stop names (`requeued` / `skipped`): a

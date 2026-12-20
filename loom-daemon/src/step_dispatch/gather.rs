@@ -598,7 +598,10 @@ pub fn hold_ci_pending(
 /// a held PR stops spending the tick's draw slots and a pre-claim subprocess
 /// only to be refused `EXIT_BACKSTOP`. One rule, not a second: the hold is
 /// [`crate::judge_backstop::hold_from_comments`] over the PR's trusted
-/// comments. `heads` maps a PR to its head SHA and `labels` to its label
+/// comments. A protected hold's independent second review is held the same
+/// way (#17488): its passes record at the head and label digest like any
+/// Judge's, and a pre-claim refused `EXIT_BACKSTOP` spawns no session.
+/// `heads` maps a PR to its head SHA and `labels` to its label
 /// set; `known` asks the cache for a PR's trusted comments (free), `read`
 /// asks the forge and is called at most `max_reads` times. Fails open: a PR
 /// with no head or labels, past the budget, or whose comments cannot be
@@ -615,7 +618,7 @@ pub fn hold_judge_backstop<'a>(
     let mut reads = 0usize;
     let mut held = 0usize;
     for item in items {
-        if item.step() != Some(Step::Judge) || item.second_review.is_some() {
+        if item.step() != Some(Step::Judge) {
             continue;
         }
         let Some(pr) = item.target() else { continue };

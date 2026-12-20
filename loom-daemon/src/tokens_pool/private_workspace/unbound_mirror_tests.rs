@@ -612,6 +612,7 @@ fn an_object_origin_no_longer_serves_refuses_with_the_remedy_and_keeps_the_clone
                 .expect_err("a dropped object cannot be restored");
             let text = failure.to_string();
             assert!(text.contains(repository::UNBOUND_BORROWER), "{text}");
+            assert!(text.contains("workspace Git fsck failed"), "{text}");
             assert!(text.contains("recreate the seat with its mirror bind"), "{text}");
             assert!(text.contains(&format!("accounts session attach {}", seat.account)), "{text}");
             assert!(text.contains("git fsck --connectivity-only --no-reflogs"), "{text}");

@@ -654,3 +654,127 @@ fn protected_second_review_admits_only_uncapped_waiting_protected_holds() {
     assert!(ordinary_approval_noop("o/r", 7, &mk_labels(&["loom:pr"])).is_some());
     assert!(ordinary_approval_noop("o/r", 7, &held_labels).is_none());
 }
+
+/// #17488: a protected PR approved by one runtime, Champion's hold waiting at
+/// that head — the fixture a second-runtime Judge is drawn into.
+fn waiting_hold(sha: &str) -> Value {
+    json!({
+        "id": 50,
+        "body": format!(
+            "<!-- champion:merge-risk-hold -->\n<!-- champion:hold-state head={sha} -->\n<!-- champion:protected-merge state=waiting head={sha} -->"
+        ),
+    })
+}
+
+/// #17488: what a second-review pass still owes is read from the proof, not
+/// the labels. The first runtime's approval alone never settles a new pass;
+/// the pass's own bound approval does, even where the proof is still short.
+#[test]
+fn a_second_review_pass_is_owed_until_its_own_bound_approval_lands() {
+    let first = verdict(10, HEAD, "approved", Some("claude"), "step-judge-7-100");
+    let codex = Reviewer {
+        session: "step-judge-7-200",
+        runtime: Some("codex"),
+    };
+    let owed = |cs: &[Value], who: &Reviewer<'_>| second_review_debt(Some(cs), HEAD, who);
+
+    let mut waiting = dispatched(std::slice::from_ref(&first));
+    waiting.push(waiting_hold(HEAD));
+    assert_eq!(owed(&waiting, &codex), SecondReviewDebt::Wanted);
+    // Another pass on the already-counted runtime owes the review too.
+    assert_eq!(
+        owed(
+            &waiting,
+            &Reviewer {
+                session: "step-judge-7-300",
+                runtime: Some("claude"),
+            }
+        ),
+        SecondReviewDebt::Wanted
+    );
+    // An approval of this session that nothing dispatches (no lease record
+    // before it) is no delivery: the proof counts it for nothing.
+    let mut unbound = waiting.clone();
+    unbound.push(verdict(40, HEAD, "approved", Some("codex"), "step-judge-7-200"));
+    assert_eq!(owed(&unbound, &codex), SecondReviewDebt::Wanted);
+    // Posted but not yet confirmed by the writer.
+    let mut pending = waiting.clone();
+    pending.push(lease(30, "step-judge-7-200", "codex"));
+    pending.push(json!({
+        "id": 40,
+        "body": format!(
+            "review\n<!-- loom:verdict-runtime-pending runtime=codex session=step-judge-7-200 -->\n<!-- loom:verdict-sha sha={HEAD} verdict=approved -->"
+        ),
+    }));
+    assert_eq!(owed(&pending, &codex), SecondReviewDebt::Wanted);
+    // An attended session has no runtime a dispatch record could bind.
+    assert_eq!(
+        owed(
+            &waiting,
+            &Reviewer {
+                session: "attended",
+                runtime: None,
+            }
+        ),
+        SecondReviewDebt::Wanted
+    );
+
+    // Delivered: the daemon's lease first, then this session's approval.
+    let mut done = waiting.clone();
+    done.push(lease(30, "step-judge-7-200", "codex"));
+    done.push(verdict(40, HEAD, "approved", Some("codex"), "step-judge-7-200"));
+    assert_eq!(owed(&done, &codex), SecondReviewDebt::Settled);
+    // The proof complete, no later pass owes anything either.
+    assert_eq!(
+        owed(
+            &done,
+            &Reviewer {
+                session: "step-judge-7-300",
+                runtime: Some("opencode"),
+            }
+        ),
+        SecondReviewDebt::Settled
+    );
+
+    // A legacy first approval: the proof still lacks a second runtime after
+    // this session's bound approval, but this pass delivered what it could.
+    let mut legacy = vec![
+        verdict(10, HEAD, "approved", None, ""),
+        waiting_hold(HEAD),
+        lease(30, "step-judge-7-200", "codex"),
+        verdict(40, HEAD, "approved", Some("codex"), "step-judge-7-200"),
+    ];
+    assert_eq!(owed(&legacy, &codex), SecondReviewDebt::Settled);
+    // ...and before it delivered, the review was owed.
+    legacy.truncate(2);
+    assert_eq!(owed(&legacy, &codex), SecondReviewDebt::Wanted);
+
+    // Nothing is owed at a head the hold does not wait at: it moved.
+    let mut moved = dispatched(std::slice::from_ref(&first));
+    moved.push(waiting_hold(OLD));
+    assert_eq!(owed(&moved, &codex), SecondReviewDebt::Settled);
+    // ...or the hold was reassessed for the operator.
+    let mut reassessed = waiting.clone();
+    reassessed.push(json!({
+        "id": 60,
+        "body": format!(
+            "<!-- champion:protected-assessment kind=merge-risk -->\n<!-- champion:protected-merge state=operator head={HEAD} -->"
+        ),
+    }));
+    assert_eq!(owed(&reassessed, &codex), SecondReviewDebt::Settled);
+    // ...or the PR carries no hold at all (a plain approval).
+    assert_eq!(
+        owed(&dispatched(std::slice::from_ref(&first)), &codex),
+        SecondReviewDebt::Settled
+    );
+    // A newest rejection is the Doctor's turn, not an owed review.
+    let mut rejected = waiting.clone();
+    rejected.push(verdict(40, HEAD, "changes-requested", Some("codex"), "step-judge-7-200"));
+    assert_eq!(owed(&rejected, &codex), SecondReviewDebt::Settled);
+
+    // Unread evidence is neither.
+    assert_eq!(
+        second_review_debt(None, HEAD, &codex),
+        SecondReviewDebt::Unread("the PR's trusted comments could not be read".into())
+    );
+}

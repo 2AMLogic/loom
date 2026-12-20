@@ -8,6 +8,7 @@
 //! binaries that install `tikv_jemallocator::Jemalloc` as `#[global_allocator]`
 //! (`loom-daemon` on Linux, #16587 / #16645).
 
+pub mod glibc;
 pub mod jemalloc;
 pub mod procfs;
 
@@ -18,6 +19,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+use glibc::GlibcPolicy;
 
 /// Monitor cadence in seconds; `0` disables the periodic `allocator:` log line.
 pub const MONITOR_INTERVAL_ENV: &str = "LOOM_DAEMON_ALLOCATOR_MONITOR_SECS";
@@ -69,18 +72,25 @@ pub fn jemalloc_stats() -> Option<JemallocStats> {
 pub struct Snapshot {
     pub pid: u32,
     pub memory: Option<procfs::ProcMemory>,
+    /// Resident bytes inside 64 MiB-aligned anonymous reservations — glibc's
+    /// thread arenas, which serve the C libraries' allocations.
+    pub glibc_heaps: Option<procfs::HeapBreakdown>,
     pub jemalloc: Option<JemallocStats>,
 }
 
 impl Snapshot {
-    /// Capture `/proc/<pid>/smaps_rollup` alongside fresh in-process jemalloc
-    /// counters (only paired when `pid` is the current process).
+    /// Capture `/proc/<pid>/smaps_rollup` and its 64 MiB reservations alongside
+    /// fresh in-process jemalloc counters (only paired when `pid` is the
+    /// current process).
     #[must_use]
     pub fn capture(pid: u32) -> Self {
         let jemalloc = (pid == std::process::id()).then(jemalloc_stats).flatten();
         Self {
             pid,
             memory: procfs::proc_memory(pid).ok(),
+            glibc_heaps: procfs::mappings(pid)
+                .ok()
+                .map(|m| procfs::heap_breakdown(&m)),
             jemalloc,
         }
     }
@@ -96,6 +106,9 @@ impl Snapshot {
         let anon_kb = opt_u64(self.memory.map(|m| m.anon_kb));
         let vmhwm_kb = opt_u64(self.memory.and_then(|m| m.vm_hwm_kb));
         let threads = opt_u64(self.memory.and_then(|m| m.threads.map(u64::from)));
+        let heap_regions = opt_u64(self.glibc_heaps.map(|h| u64::from(h.heap_regions)));
+        let heap_rss_kb = opt_u64(self.glibc_heaps.map(|h| h.rss_kb));
+        let glibc = glibc::policy().map_or_else(GlibcPolicy::na_fields, |p| p.log_fields());
         let epoch = opt_u64(self.jemalloc.map(|j| j.epoch));
         let allocated = opt_u64(self.jemalloc.map(|j| j.allocated_bytes));
         let active = opt_u64(self.jemalloc.map(|j| j.active_bytes));
@@ -105,7 +118,8 @@ impl Snapshot {
         let mapped = opt_u64(self.jemalloc.map(|j| j.mapped_bytes));
         format!(
             "allocator: site={site} pid={} rss_kb={rss_kb} pss_kb={pss_kb} anon_kb={anon_kb} \
-             vmhwm_kb={vmhwm_kb} threads={threads} jemalloc_epoch={epoch} \
+             vmhwm_kb={vmhwm_kb} threads={threads} heap_regions={heap_regions} \
+             heap_rss_kb={heap_rss_kb} {glibc} jemalloc_epoch={epoch} \
              allocated_bytes={allocated} active_bytes={active} resident_bytes={resident} \
              retained_bytes={retained} metadata_bytes={metadata} mapped_bytes={mapped}",
             self.pid

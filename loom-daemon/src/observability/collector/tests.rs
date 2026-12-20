@@ -64,6 +64,48 @@ tokio::task_local! {
 
 const FIXTURE_ROOT: &str = "/stage-scan-14795/warm";
 
+/// #17497: the cadence the collector's seat-volume timer runs at, when
+/// nothing configures it.
+const SEAT_VOLUME_INTERVAL: Duration =
+    Duration::from_secs(crate::observability::DEFAULT_SEAT_VOLUME_SAMPLE_INTERVAL_SECS);
+
+/// Every seat-volume tick the collector under test services while scoped:
+/// the paused-clock instant it fired and the cadence its sampler was built
+/// with (#17497).
+#[derive(Default)]
+pub(super) struct SeatVolumeTicks {
+    pub(super) fired: Mutex<Vec<(TokioInstant, Duration)>>,
+    /// The ops sink the walks run against, so they are real (#17497).
+    pub(super) sink: Option<OpsSink>,
+    /// What each walk handed the sampler, observed at the sampling boundary.
+    pub(super) walks: Arc<crate::observability::ops::host::SeatVolumeWalks>,
+}
+
+impl SeatVolumeTicks {
+    /// Wait (in real time) for every walk started so far to end, so the next
+    /// paused-clock tick cannot find one still active.
+    fn settle(&self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let started = self.walks.started.lock().unwrap().len();
+            if self.walks.finished.load(Ordering::Acquire) == started {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "a walk never ended");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn walk_intervals(&self) -> Vec<Duration> {
+        self.settle();
+        self.walks.started.lock().unwrap().clone()
+    }
+}
+
+tokio::task_local! {
+    pub(super) static SEAT_VOLUME_TICKS: Arc<SeatVolumeTicks>;
+}
+
 impl SnapshotFixture {
     fn publish(&self, source_second: i64, present: bool) {
         let at = DateTime::from_timestamp(source_second, 0).unwrap();
@@ -154,7 +196,10 @@ async fn held_stage_scan_preserves_fast_disposition_and_has_no_backlog() {
             fixture.disposition.clone(),
             tmp.path().to_path_buf(),
             "fixture-host".to_owned(),
-            crate::observability::SNAPSHOT_INTERVAL,
+            Cadences {
+                snapshot: crate::observability::SNAPSHOT_INTERVAL,
+                seat_volume: SEAT_VOLUME_INTERVAL,
+            },
             Instant::now(),
             workspace_pool,
         ),
@@ -205,6 +250,131 @@ async fn held_stage_scan_preserves_fast_disposition_and_has_no_backlog() {
     assert_eq!(fixture.completed.load(Ordering::Relaxed), 1);
     assert_eq!(fixture.scans.load(Ordering::Relaxed), 2);
     assert_eq!(fixture.disposition.0.lock().unwrap().len(), 2);
+}
+
+/// #17497: the collector's own timer runs the private workspace volume walk
+/// at the cadence the operator setting resolves to, hands that cadence to the
+/// sampler, and fires once rather than in a burst when ticks were missed.
+/// Paused time makes the default's quarter hours pass in milliseconds.
+#[test]
+#[serial]
+fn seat_volume_timer_runs_at_the_resolved_cadence_and_skips_missed_ticks() {
+    use crate::observability::ops::capture;
+    use crate::observability::SEAT_VOLUME_SAMPLE_INTERVAL_SECS_ENV;
+    use crate::observability::{resolve_seat_volume_sample_interval, ObservabilityConfig};
+
+    // The live collector samples the token pool, which resolves the Codex
+    // profile root: disable it for this test rather than touch a home dir.
+    let _profile_root = crate::tokens_pool::profile_root_env::ProfileRootEnv::set("");
+
+    let seconds = Duration::from_secs;
+    let configured = ObservabilityConfig {
+        seat_volume_sample_interval_secs: Some(300),
+        ..ObservabilityConfig::default()
+    };
+    for (env, config, interval) in [
+        (None, ObservabilityConfig::default(), seconds(900)),
+        (None, configured.clone(), seconds(300)),
+        (Some("600"), configured, seconds(600)),
+    ] {
+        std::env::remove_var(SEAT_VOLUME_SAMPLE_INTERVAL_SECS_ENV);
+        if let Some(env) = env {
+            std::env::set_var(SEAT_VOLUME_SAMPLE_INTERVAL_SECS_ENV, env);
+        }
+        let resolved = resolve_seat_volume_sample_interval(&config);
+        assert_eq!(resolved, interval, "the setting the collector receives");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        capture::without_global_sink(|| {
+            runtime.block_on(async {
+                let start = TokioInstant::now();
+                let ticks = Arc::new(SeatVolumeTicks {
+                    fired: Mutex::default(),
+                    sink: Some(OpsSink::new(Arc::new(DispositionQueue::default()), "fixture-host")),
+                    walks: Arc::default(),
+                });
+                let bus = Arc::new(EventBus::new());
+                let workspace_pool =
+                    Arc::new(WorkspacePool::new(bus.clone(), tokio::runtime::Handle::current()));
+                let tmp = tempfile::tempdir().unwrap();
+                // A refused session image: each walk returns before its first
+                // Docker request, yet runs through the production sampler.
+                std::fs::create_dir_all(tmp.path().join(".loom")).unwrap();
+                std::fs::write(
+                    tmp.path().join(".loom").join("config.json"),
+                    r#"{"accounts":{"session":{"image":"loom-worker-session:latest"}}}"#,
+                )
+                .unwrap();
+                let collector = tokio::spawn(SEAT_VOLUME_TICKS.scope(
+                    ticks.clone(),
+                    run_collector(
+                        bus.subscribe(["sweep"]),
+                        Arc::new(DispositionQueue::default()),
+                        tmp.path().to_path_buf(),
+                        "fixture-host".to_owned(),
+                        Cadences {
+                            snapshot: crate::observability::SNAPSHOT_INTERVAL,
+                            seat_volume: resolved,
+                        },
+                        Instant::now(),
+                        workspace_pool,
+                    ),
+                ));
+                let fired = |ticks: &Arc<SeatVolumeTicks>| {
+                    ticks
+                        .fired
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|(at, cadence)| (at.duration_since(start), *cadence))
+                        .collect::<Vec<_>>()
+                };
+                // Walks the sampler started, each with the interval it was
+                // handed: removing the dispatch, or building the sampler with
+                // any other interval, fails here.
+                let tick_count = |ticks: &Arc<SeatVolumeTicks>| ticks.walk_intervals().len();
+
+                // The first walk is due at once; each later one a cadence later.
+                for due_ticks in 1..=3_u32 {
+                    let due = interval * due_ticks;
+                    time::sleep_until(start + due - seconds(1)).await;
+                    assert_eq!(tick_count(&ticks), due_ticks as usize, "none before {due:?}");
+                    time::sleep_until(start + due + seconds(1)).await;
+                    assert_eq!(tick_count(&ticks), due_ticks as usize + 1, "one at {due:?}");
+                }
+
+                // A collector held past two ticks (here by jumping the clock)
+                // fires one walk when it resumes, not one per missed tick, and
+                // returns to the schedule rather than drifting from the resume.
+                let resumed = interval * 5 + interval / 2;
+                time::advance(resumed - interval * 3 - seconds(1)).await;
+                time::sleep_until(start + resumed + seconds(1)).await;
+                assert_eq!(
+                    fired(&ticks),
+                    [
+                        (seconds(0), interval),
+                        (interval, interval),
+                        (interval * 2, interval),
+                        (interval * 3, interval),
+                        (resumed, interval),
+                    ],
+                    "one walk after the hold, at the resumed instant"
+                );
+                assert_eq!(ticks.walk_intervals(), vec![interval; 5], "the sampler's interval");
+                time::sleep_until(start + interval * 6 - seconds(1)).await;
+                assert_eq!(tick_count(&ticks), 5, "no walk between the resume and the schedule");
+                time::sleep_until(start + interval * 6 + seconds(1)).await;
+                assert_eq!(tick_count(&ticks), 6, "the next walk is back on the schedule");
+
+                assert_eq!(ticks.walk_intervals(), vec![interval; 6], "the sampler's interval");
+                collector.abort();
+            });
+        });
+    }
+    std::env::remove_var(SEAT_VOLUME_SAMPLE_INTERVAL_SECS_ENV);
 }
 
 #[test]

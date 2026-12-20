@@ -2618,34 +2618,11 @@ remove_retired_files() {
     done < "$list"
 }
 
-# ---------- canonical Repo Skills guard detection (#4041, #4894, #5916, #5974) ----------
+# ---------- canonical Repo Skills guard detection (#17473) ----------
 #
-# When the canonical generic guard is installed in this repo AND passes ALL
-# FOUR runtime probes the guard-destructive.sh dispatcher requires — the
-# rjwalters/repo#29 VERSION marker, the `worktree-write-confinement`
-# CAPABILITY marker (proving it actually implements the Loom-only Bash-tool
-# write-confinement category, issue #4178, not just the unrelated repo#29 fix),
-# the `--comment|--search` / `--arg|--argjson` CAPABILITY markers (proving
-# it actually masks `gh --search`/`jq --arg`/`--argjson` quoted values before
-# the catastrophic/ask scans, issue #5916, not just the unrelated
-# version/write-confinement fixes), and the `gh-comment-body-literal-at`
-# CAPABILITY marker (proving it actually carries the `--body @path`
-# literal-string hard deny, issue #4523/#5974, not just the unrelated
-# version/write-confinement/search-mask fixes) — Loom's vendored generic guard
-# (guard-destructive-generic.sh) is intentionally NOT installed — the
-# guard-destructive.sh dispatcher defers to the canonical guard at runtime.
-# Resync must therefore neither resurrect the vendored copy nor leave a stale
-# one behind. Same four-probe check the dispatcher/installer use, so all
-# four agree on which guard wins (#4894: requiring only the version probe
-# here would strip the vendored fallback out from under the dispatcher the
-# moment a canonical guard picked up repo#29 without write-confinement,
-# leaving zero coverage instead of the intended fallback; #5916 closes the
-# same class of gap for the search/jq masking capability; #5974 closes it
-# again for the --body @path hard-deny capability — see
-# defaults/hooks/guard-destructive.sh's header comment for why a single
-# `gh-comment-body-literal-at` marker is an adequate proxy for that whole
-# rule family rather than a probe per decision-tag).
-#
+# Either dispatcher can be active during the sync. Keep the vendored engine
+# across dispatcher changes, then check compatibility once the release settles.
+
 # Guard against #4403: the canonical Repo Skills guard is a LOCAL, typically
 # gitignored, per-host install (`.claude/skills/repo/`), but the vendored guard
 # it defers to (`.loom/hooks/guard-destructive-generic.sh`) can be git-tracked in
@@ -2665,13 +2642,21 @@ remove_retired_files() {
 # that genuinely wants posture (b) drops the vendored copy deliberately with
 # `git rm .loom/hooks/guard-destructive-generic.sh`, after which this branch stops
 # firing entirely.
+
+# Read the two hooks as data, including during --dry-run. Only load code
+# shipped alongside the running resync, just like its other script libraries.
+_incoming_dispatcher="$DEFAULTS_DIR/hooks/guard-destructive.sh"
+_canonical_guard="$REPO_ROOT/.claude/skills/repo/hooks/guard-destructive.sh"
 CANONICAL_GUARD_PRESENT=0
-if [[ -r "$REPO_ROOT/.claude/skills/repo/hooks/guard-destructive.sh" ]] && \
-   grep -q 'repo#29' "$REPO_ROOT/.claude/skills/repo/hooks/guard-destructive.sh" 2>/dev/null && \
-   grep -q 'worktree-write-confinement' "$REPO_ROOT/.claude/skills/repo/hooks/guard-destructive.sh" 2>/dev/null && \
-   grep -qF -- '--comment|--search' "$REPO_ROOT/.claude/skills/repo/hooks/guard-destructive.sh" 2>/dev/null && \
-   grep -qF -- '--arg|--argjson' "$REPO_ROOT/.claude/skills/repo/hooks/guard-destructive.sh" 2>/dev/null && \
-   grep -q -- 'gh-comment-body-literal-at' "$REPO_ROOT/.claude/skills/repo/hooks/guard-destructive.sh" 2>/dev/null; then
+if [[ -f "$_canonical_guard" && -r "$_canonical_guard" ]] \
+    && [[ -f "$INSTALLED_HOOKS/guard-destructive.sh" && -f "$_incoming_dispatcher" ]] \
+    && cmp -s "$INSTALLED_HOOKS/guard-destructive.sh" "$_incoming_dispatcher" \
+    && (
+        # shellcheck source=lib/guard-probes.sh
+        source "$(dirname "${BASH_SOURCE[0]}")/lib/guard-probes.sh" &&
+            _guard_dispatcher_matches_probes "$_incoming_dispatcher" &&
+            _canonical_guard_compatible "$_canonical_guard"
+    ); then
     CANONICAL_GUARD_PRESENT=1
 fi
 

@@ -9282,7 +9282,10 @@ background ratification lane's reads (#15928: `ratification.pr_list`,
 `ratification.pr_files`, `ratification.pr_comments`, `ratification.raw`,
 `ratification.pin_commit` and `ratification.repo_private`, each failing
 closed on a shed — nothing selected, settled or posted — while
-`ratification-lane status` reads the same endpoints as `Gate`), and
+`ratification-lane status` reads the same endpoints as `Gate`, and
+`ratification-lane request` (#17493) vets the target, then reads the open
+PR's head and the posting account's permission in one writer-scoped query
+before posting), and
 `clean.pr_by_number_rest` / `worktree.issue_state_rest` /
 `worktree.issue_closed_at` on a root without a repo fact; Observability —
 the events
@@ -15207,7 +15210,8 @@ zero-syscall no-op, exactly like `autonomous.idleExit` above.
     "exporter": "otlp",
     "batchSize": 50,
     "flushIntervalSecs": 30,
-    "queueCapacity": 2000
+    "queueCapacity": 2000,
+    "seatVolumeSampleIntervalSecs": 900
   }
 }
 ```
@@ -15216,9 +15220,13 @@ Precedence is **env > config > default**, same convention as every other
 `autonomous.*`-style block: `LOOM_OBSERVABILITY_ENABLED` /
 `LOOM_OBSERVABILITY_ENDPOINT` / `LOOM_OBSERVABILITY_INGEST_KEY_FILE` /
 `LOOM_OBSERVABILITY_BATCH_SIZE` / `LOOM_OBSERVABILITY_FLUSH_INTERVAL_SECS` /
-`LOOM_OBSERVABILITY_QUEUE_CAPACITY` override the matching config key, which
+`LOOM_OBSERVABILITY_QUEUE_CAPACITY` / `LOOM_OBSERVABILITY_SEAT_VOLUME_SAMPLE_INTERVAL_SECS`
+override the matching config key, which
 overrides the built-in default (`false` / *(none)* / `$HOME/.loom/observability/ingest.key`
-/ `50` / `30` / `2000`). The **bearer key is never inline in config** —
+/ `50` / `30` / `2000` / `900`). `seatVolumeSampleIntervalSecs` is the cadence
+of the private workspace volume walk — whole seconds from 180 to 86,400,
+applied at the next daemon start ([observability.md](observability.md) §3c,
+#17497). The **bearer key is never inline in config** —
 `ingestKeyFile` (the OTLP sink's token file; the name predates the OTLP-only
 pipeline) names a path the daemon reads once at startup; the key contents
 never appear in a log line or error message (only the *path* does), and
@@ -15274,9 +15282,11 @@ wiring in `main.rs`:
 Between them sits `observability::queue::DurableQueue` — a bounded,
 disk-backed FIFO (`<workspace>/.loom/logs/observability-queue.jsonl`,
 override `LOOM_OBSERVABILITY_QUEUE_PATH`) that survives a clean daemon
-restart across host sleep/idle-shutdown (#4467/#4697): every push/ack
-atomically rewrites the file (temp-file + rename, mirroring
-`idle_exit::write_marker`). Once `queueCapacity` is reached, the **oldest
+restart across host sleep/idle-shutdown (#4467/#4697): every push appends
+one line and every ack appends one ack record (#11137, #16738), and a
+compaction once the file holds `2 x capacity` lines atomically rewrites it to
+the live queue (temp-file + rename, mirroring `idle_exit::write_marker`). Once
+`queueCapacity` is reached, the **oldest
 queued record that is not a role outcome/usage span** is dropped
 (`loom.role_attempt`, `loom.runtime.run`, `loom.runtime.usage` and
 `loom.dispatch.step` go last, and only when nothing else is queued; #13538)

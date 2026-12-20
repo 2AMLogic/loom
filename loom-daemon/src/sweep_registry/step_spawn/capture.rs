@@ -206,10 +206,21 @@ pub fn read_outcome_line(
     role: StepRole,
     item: u32,
 ) -> Option<StepOutcomeLine> {
+    use crate::step_dispatch::outcome_ledger::{self, DispatchSection};
     let text = String::from_utf8_lossy(&std::fs::read(log).ok()?).into_owned();
-    let section = match crate::step_dispatch::outcome_ledger::dispatch_section(&text, sweep_id) {
-        crate::step_dispatch::outcome_ledger::DispatchSection::Section(section) => section,
-        _ => return None,
+    // A generic outcome line takes precedence over CHAMPION-STEP at span
+    // close. On a Champion step it too must come from the terminal reply.
+    let terminal;
+    let section = if role.role_name() == "champion" {
+        terminal = outcome_ledger::champion_dispatch_line(&text, sweep_id)?;
+        let line = terminal.trim_matches('`');
+        line.strip_prefix(OUTCOME_PREFIX)?;
+        line
+    } else {
+        match outcome_ledger::dispatch_section(&text, sweep_id) {
+            DispatchSection::Section(section) => section,
+            _ => return None,
+        }
     };
     section.lines().rev().find_map(|line| {
         match outcome_line_verdict(line, role.role_name(), item) {
@@ -322,6 +333,30 @@ pub(crate) fn never_started_reason(
         Some(REASON_SANDBOX_UNAVAILABLE)
     } else {
         None
+    }
+}
+
+/// The Judge's own pre-claim admission result (#17488). A failed probe or
+/// a refusal at a kind, state or claim gate ends the session before review,
+/// even when the daemon pre-claimed its lease. Timeouts and cancellations
+/// still count.
+#[must_use]
+pub(crate) fn judge_admission_stop(
+    role: StepRole,
+    end: StepEnd,
+    line: Option<&StepOutcomeLine>,
+) -> Option<&'static str> {
+    use crate::pr_lease_reap::{pre_review_refusal, REASON_ALREADY_JUDGED, REASON_PROBE_FAILED};
+
+    if role != StepRole::Judge || !matches!(end, StepEnd::Exited(_)) {
+        return None;
+    }
+    let line = line?;
+    match (line.class, line.reason.as_str()) {
+        (StepOutcomeClass::Failed, REASON_PROBE_FAILED) => Some(REASON_PROBE_FAILED),
+        (StepOutcomeClass::Noop, REASON_ALREADY_JUDGED) => Some(REASON_ALREADY_JUDGED),
+        (StepOutcomeClass::Refused, reason) => pre_review_refusal(reason),
+        _ => None,
     }
 }
 
@@ -459,24 +494,22 @@ pub(crate) fn section_outcome(
     use crate::step_dispatch::outcome_ledger::{self, DispatchSection};
     let bytes = std::fs::read(log).ok()?;
     let text = String::from_utf8_lossy(&bytes);
+    if role.role_name() == "champion" {
+        let line = outcome_ledger::champion_dispatch_line(&text, sweep_id)?;
+        let (outcome, raw) = outcome_ledger::parse_champion_reply(&line, role, item)?;
+        let gate = matches!(outcome.reason.as_str(), "requeued" | "skipped")
+            .then(|| crate::observability::step_verdict::champion::stop_reason(raw.as_deref()));
+        return Some(SectionOutcome { outcome, gate });
+    }
     // No section of this sweep in the log — none, or only other
     // dispatches' — so a later dispatch's outcome is not its own.
     let DispatchSection::Section(section) = outcome_ledger::dispatch_section(&text, sweep_id)
     else {
         return None;
     };
-    if role.role_name() != "champion" {
-        return outcome_ledger::parse_outcome_line(section, role, item).map(|outcome| {
-            SectionOutcome {
-                outcome,
-                gate: None,
-            }
-        });
-    }
-    outcome_ledger::parse_champion_line(section, role, item).map(|(outcome, raw)| {
-        let gate = matches!(outcome.reason.as_str(), "requeued" | "skipped")
-            .then(|| crate::observability::step_verdict::champion::stop_reason(raw));
-        SectionOutcome { outcome, gate }
+    outcome_ledger::parse_outcome_line(section, role, item).map(|outcome| SectionOutcome {
+        outcome,
+        gate: None,
     })
 }
 
@@ -997,6 +1030,8 @@ impl SweepRegistry {
                 .map(|_| crate::pr_lease_reap::REASON_LAUNCH_REJECTED)
                 .or(seat_busy)
                 .or(never_started)
+                // #17488: the Judge's own gate stopped it before its claim.
+                .or(judge_admission_stop(role, end, line.as_ref()))
                 .unwrap_or(match end {
                     StepEnd::TimedOut => crate::pr_lease_reap::REASON_TIMEOUT,
                     StepEnd::Cancelled => "cancelled",
