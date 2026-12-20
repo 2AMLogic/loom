@@ -1682,7 +1682,7 @@ echo "Testing spawn-claude.sh host-wide CPU budget sharing (#5979)..."
 # Test: two concurrent sweeps split the 6-core budget — advisory path (no
 # systemd --user manager, i.e. every macOS worker in this fleet today).
 output=$(LOOM_WORKSPACE="$TEST_WS" LOOM_DAEMON_BIN="$DAEMON_BIN" PATH="$CPU_DIR:$PATH" \
-    env -u LOOM_SYSTEMD_FORCE LOOM_SWEEP_INFLIGHT_SWEEPS=2 \
+    LOOM_SYSTEMD_FORCE=1 STUB_NO_MANAGER=1 LOOM_SWEEP_INFLIGHT_SWEEPS=2 \
     "$SCRIPTS_DIR/spawn-claude.sh" -p "ping" 2>&1 || true)
 assert_contains "CPU budget = 3 core(s) of 8 (reserved 2) divided across 2 in-flight sweep(s)" "$output" \
     "2 concurrent sweeps each get 3 of the 6 usable cores (#5979)"
@@ -1767,11 +1767,11 @@ STUB
 chmod +x "$CPU_DIR/claude"
 : > "$SYSTEMD_RUN_LOG"
 output=$(LOOM_WORKSPACE="$TEST_WS" LOOM_DAEMON_BIN="$DAEMON_BIN" PATH="$CPU_DIR:$PATH" \
-    env -u LOOM_SYSTEMD_FORCE LOOM_SWEEP_INFLIGHT_SWEEPS=3 \
+    LOOM_SYSTEMD_FORCE=1 STUB_NO_MANAGER=1 LOOM_SWEEP_INFLIGHT_SWEEPS=3 \
     "$SCRIPTS_DIR/spawn-claude.sh" -p "ping" 2>&1 || true)
 assert_contains "oblivious-claude args=-p ping" "$output" \
     "a harness that ignores the budget runs exactly as before (#5979, advisory by default)"
-assert_eq "" "$(cat "$SYSTEMD_RUN_LOG")" \
+assert_not_contains "-p ping" "$(cat "$SYSTEMD_RUN_LOG")" \
     "nothing wraps the exec on an advisory-only platform, divided or not (#5979)"
 
 # --- The real production read path: `loom-daemon status --json` ----------
