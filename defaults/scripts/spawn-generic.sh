@@ -291,10 +291,16 @@ fi
 # copy of the Claude block. Placed after the test hook and the binary check
 # so neither creates a scope for a launch that never runs.
 LOOM_AGENT_SCOPE_WRAP=()
+# An adapter can isolate its CLI's home while the scope policy still reads
+# the caller's machine defaults and peak history.
+_scope_home="${LOOM_GENERIC_SCOPE_HOME-${HOME:-}}"
+unset LOOM_GENERIC_SCOPE_HOME
 if [[ -f "$_SCRIPT_DIR/lib/agent-scope.sh" ]]; then
     # shellcheck source=./lib/agent-scope.sh
     source "$_SCRIPT_DIR/lib/agent-scope.sh"
-    loom_agent_scope_wrap "spawn-generic($RUNTIME_NAME)" "$CLI_BIN" "${WORKSPACE:-$(_resolve_generic_trusted_workspace)}"
+    # Honor the same explicit project that selects the runtime manifest.
+    _scope_workspace="${LOOM_PROJECT_ROOT:-${WORKSPACE:-$(_resolve_generic_trusted_workspace)}}"
+    HOME="$_scope_home" loom_agent_scope_wrap "spawn-generic($RUNTIME_NAME)" "$CLI_BIN" "$_scope_workspace"
     loom_agent_scope_report "spawn-generic($RUNTIME_NAME)"
     # The unit name is baked into the wrap; left in the environment it would
     # make a nested spawn reuse, and collide with, this launch's unit.

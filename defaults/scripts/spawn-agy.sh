@@ -687,6 +687,7 @@ if [[ "${LOOM_GH_SHIM:-1}" != "0" && -x "$_AGY_WORKER_BIN" ]]; then
 fi
 
 export LOOM_GENERIC_EXTRA_ARGS=""
+export LOOM_GENERIC_SCOPE_HOME="$_AGY_ORIG_HOME"
 export HOME="$AGY_HOME"
 
 # _agy_has_prompt <arg>... -- status 0 when spawn-generic.sh will treat this

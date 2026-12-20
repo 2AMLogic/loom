@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests the per-launch containment scope lib/agent-scope.sh puts the tier-3
-# launcher (spawn-generic.sh) and bare-metal Codex (spawn-codex.sh) in
-# (#16272): the systemd-run argv each one execs the CLI behind, and every
+# launcher (including Antigravity) and bare-metal Codex in (#16272): the
+# systemd-run argv each one execs the CLI behind, and every
 # fallback. The Claude side of the same helper — the refactor that moved
 # spawn-claude.sh's own scope block into it — is covered where it always was:
 # test-spawn-claude.sh (quota, naming, three-way probe),
@@ -30,7 +30,7 @@ echo '{"runtimes":{"containment":{"enabled":false}},"autonomous":{"agentMemoryMa
 ln -s "$SCRIPTS_DIR" "$WS/.loom/scripts"
 
 source "$SCRIPTS_DIR/tests/lib/require-daemon-bin.sh"
-loom_test_require_daemon_bin --self-only "$SCRIPTS_DIR" ram-scope-limit
+loom_test_require_daemon_bin --self-only "$SCRIPTS_DIR" ram-scope-limit runtime-launch-env spawn-worker
 
 SYSTEMD_RUN_LOG="$T/systemd-run.log"
 DAEMON_LOG="$T/daemon.log"
@@ -114,7 +114,8 @@ exit "${MOCK_RC:-0}"
 MOCK
 chmod +x "$T/bin/"*
 
-SCRUB=(-u LOOM_AGENT_SCOPE -u LOOM_AGENT_SCOPE_UNIT -u LOOM_SWEEP_MEMORY_MAX -u LOOM_SYSTEMD_FORCE)
+SCRUB=(-u LOOM_AGENT_SCOPE -u LOOM_AGENT_SCOPE_UNIT -u LOOM_SWEEP_MEMORY_MAX -u LOOM_SYSTEMD_FORCE
+    -u LOOM_PROJECT_ROOT -u LOOM_GENERIC_SCOPE_HOME)
 reset_logs() { : >"$SYSTEMD_RUN_LOG"; : >"$DAEMON_LOG"; }
 calls() { wc -l <"$SYSTEMD_RUN_LOG" | tr -d ' '; }
 last_call() { tail -n1 "$SYSTEMD_RUN_LOG"; }
@@ -164,6 +165,56 @@ OUT="$(generic_headless LOOM_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" LOOM_SYSTEMD_FOR
 if [[ "$(last_call)" == *"-p MemoryMax=192M "* && "$OUT" == *"fake-cli ran"* ]]; then
     ok "a launch from src/ without a workspace override uses the repository's 192 MiB ceiling"
 else bad "subdirectory launch: $(last_call) / $OUT"; fi
+
+# An explicit project selects both the runtime manifest and the memory policy
+# even when the caller starts outside that project's Git checkout.
+mkdir -p "$T/outside" "$WS/.loom/runtimes" "$T/caller-home"
+cat >"$WS/.loom/runtimes/aider.json" <<'JSON'
+{"runtime":"aider","capabilities":{},"launch":{"cliBin":"fake-cli","promptFlag":"--message"}}
+JSON
+reset_logs
+if OUT="$(cd "$T/outside" && env -i HOME="$T/caller-home" PATH="$T/bin:$PATH" \
+    LOOM_PROJECT_ROOT="$WS" LOOM_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" \
+    SYSTEMD_RUN_LOG="$SYSTEMD_RUN_LOG" LOOM_SYSTEMD_FORCE=1 LOOM_SWEEP_NICE=0 \
+    "$SCRIPTS_DIR/spawn-aider.sh" -p hi 2>&1)" \
+        && [[ "$(last_call)" == *"-p MemoryMax=192M "*"-- fake-cli --message hi" \
+        && "$OUT" == *"fake-cli ran"* ]]; then
+    ok "Aider uses the explicit project's manifest and 192 MiB ceiling from outside Git"
+else bad "Aider explicit project: $(last_call) / $OUT"; fi
+
+# The real worker selects a fixture pool key. The CLI's home is isolated,
+# while the machine defaults and default peak store live in the caller's home.
+AGY_WS="$T/agy-ws"
+CALLER_HOME="$T/caller-home"
+MACHINE_CONFIG="$CALLER_HOME/.local/share/loom/config/defaults.json"
+mkdir -p "$AGY_WS/.loom" "$T/agy-homes" "$CALLER_HOME/.local/share/loom/config" \
+    "$CALLER_HOME/.loom/api-keys/gemini"
+ln -s "$SCRIPTS_DIR" "$AGY_WS/.loom/scripts"
+ln -s "$SCRIPTS_DIR/../hooks" "$AGY_WS/.loom/hooks"
+printf '%s\n' '{"runtimes":{"containment":{"enabled":false}}}' >"$AGY_WS/.loom/config.json"
+( umask 077; printf '%s\n' 'GEMINI_API_KEY=fake-agy-scope-test-key' >"$CALLER_HOME/.loom/api-keys/gemini/test.env" )
+cat >"$T/bin/agy" <<'MOCK'
+#!/usr/bin/env bash
+[[ -r "$HOME/settings.json" && -z "${LOOM_GENERIC_SCOPE_HOME+x}" ]] || exit 1
+printf 'agy home=<%s>\n' "$HOME"
+MOCK
+chmod +x "$T/bin/agy"
+# A 128 MiB recorded peak gives a 256 MiB auto limit with a lowered floor.
+printf '%s\n' '{"repos":{"agy-ws":[134217728]}}' >"$CALLER_HOME/.loom/ram-peaks.json"
+for memory_max in 192 auto; do
+    printf '{"autonomous":{"agentMemoryMax":"%s","agentMemoryMaxMinMb":128}}\n' "$memory_max" >"$MACHINE_CONFIG"
+    expected_mb=192
+    if [[ "$memory_max" == auto ]]; then expected_mb=256; fi
+    reset_logs
+    if OUT="$(cd "$AGY_WS" && env -i HOME="$CALLER_HOME" TMPDIR="$T/agy-homes" PATH="$T/bin:$PATH" \
+        LOOM_WORKSPACE="$AGY_WS" LOOM_RUNTIME=agy LOOM_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" \
+        SYSTEMD_RUN_LOG="$SYSTEMD_RUN_LOG" LOOM_SYSTEMD_FORCE=1 LOOM_SWEEP_NICE=0 \
+        "$LOOM_DAEMON_SELF_BIN" spawn-worker -- -p hi 2>&1)" \
+            && [[ "$(last_call)" == *"-p MemoryMax=${expected_mb}M "*"-- agy "* \
+            && "$OUT" == *"agy home=<$T/agy-homes/loom-agy-"* ]]; then
+        ok "Antigravity keeps its isolated home and applies ${expected_mb} MiB from the caller's home (mode $memory_max)"
+    else bad "Antigravity mode $memory_max: $(last_call) / $OUT"; fi
+done
 
 # A prompt containing an environment reference must reach the CLI literally.
 # Exercise both scope shapes and a runner too old to accept the opt-out.
