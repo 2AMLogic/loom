@@ -944,8 +944,8 @@ only when an App-authored record like this names its session and runtime.
   `outcome=none`. The step engine pre-claims that lease for the session, and a
   session can end without releasing it — believing the lease is not its own,
   or dying on its release. The daemon's `reap` then records what the step
-  itself wrote: it reads the step's own `CHAMPION-STEP` line in its dispatch's
-  section of the step log and hands the word and the gate to `lease pr reap`
+  itself wrote: it reads the terminal `CHAMPION-STEP` line of the completed
+  reply in that dispatch and hands the word and gate to `lease pr reap`
   (`--outcome`, `--gate`), and every such reaped record names why the daemon
   released it, `reaped=<reason>` (`exited`, `timeout`, `cancelled`,
   `launch_rejected`, `provider_exhausted`, `rate_limited`,
@@ -953,11 +953,10 @@ only when an App-authored record like this names its session and runtime.
   `outcome=none reaped=<reason>`. The visible comment also gives the outcome,
   any stop reason and the reason for the reap. If the step supplied no outcome,
   the comment says so. Only the matching PR and sweep receive the step's outcome.
-  The daemon reads standalone reports in plain replies or the assistant's text
-  in supported runtime events. Tool calls and results can quote an earlier report
-  for the same PR. On Codex, the adapter marks those diagnostics on stderr so only
-  the final reply on stdout can supply a report. Older Codex launches that mixed
-  both streams without that marking supply no attributable report.
+  Current Codex launches use the adapter's stdout capture. Compatibility
+  text launches require completion evidence in the same dispatch. When
+  the daemon reports a sandbox failure alongside a completed reply, the
+  reap reason and the step's reported gate both appear on the lease.
   A failed release leaves the lease on the daemon's list so it can retry the
   forge update when the step ends.
   Readers of the identity read the first three tokens only, and nothing

@@ -1447,7 +1447,7 @@ fn a_champion_that_only_read_a_previous_report_reaps_with_no_outcome() {
     )
     .unwrap();
     let typed = section_outcome(&log, &dead.sweep, StepRole::ChampionMerge, 77)
-        .map(|report| report.lease_outcome(77, &dead.sweep));
+        .and_then(|report| report.lease_outcome);
     fs::write(dir.path().join("rows"), live_row(100, &dead)).unwrap();
     assert_eq!(
         ctx(dir.path(), dead.clone()).reap(
@@ -1551,6 +1551,35 @@ fn a_reaped_champion_stop_records_its_outcome_and_gate() {
     let patched = fs::read_to_string(dir.path().join("patched")).unwrap();
     assert!(patched.contains(&judge.released_marker_with("")), "{patched}");
     assert!(!patched.contains("outcome="), "{patched}");
+}
+
+#[test]
+fn champion_reap_comment_records_the_gate_and_the_sandbox_failure() {
+    let dir = TempDir::new().unwrap();
+    fake_gh(dir.path());
+    let dead = who(Role::Champion, "sweep-c");
+    fs::write(dir.path().join("rows"), live_row(100, &dead)).unwrap();
+    assert_eq!(
+        ctx(dir.path(), dead.clone()).reap(
+            crate::pr_lease_reap::REASON_SANDBOX_UNAVAILABLE,
+            Some("skipped"),
+            Some("facts_unread"),
+        ),
+        EXIT_HELD
+    );
+    let patched = patched(dir.path());
+    assert!(
+        patched.contains(&dead.released_marker_with(
+            " outcome=skipped reason=facts_unread reaped=sandbox_unavailable"
+        )),
+        "{patched}"
+    );
+    let (_, visible) = patched.split_once('\n').unwrap();
+    assert!(visible.contains("reported `skipped` with reason `facts_unread`."), "{visible}");
+    assert!(
+        visible.contains("The daemon's reap reason was `sandbox_unavailable`."),
+        "{visible}"
+    );
 }
 
 #[test]

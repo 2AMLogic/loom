@@ -427,7 +427,7 @@ pub(crate) fn excluded_runtime_refusal(
 /// A spawned step awaiting its account-selection poll, which the caller runs
 /// with the registry lock released ([`poll_and_classify_spawned_child`]),
 /// then hands back to [`SweepRegistry::finish_step_spawn`] (#6592's split).
-pub struct PreparedStep {
+pub(super) struct PreparedStep {
     pub child: Child,
     pub header_anchor: String,
     pub log_path: PathBuf,
@@ -690,162 +690,6 @@ pub(crate) fn launch_refusal(
 }
 
 impl SweepRegistry {
-    /// Spawn one step: resolve, claim, launch, poll and record. Holds `&mut
-    /// self` across the account-selection poll; a caller that must not do
-    /// that runs [`Self::begin_step_spawn`], the poll and
-    /// [`Self::finish_step_spawn`] itself.
-    ///
-    /// # Errors
-    /// A [`StepRefusal`] (downcastable) naming why nothing ran.
-    pub fn spawn_step(&mut self, request: &StepSpawnRequest) -> Result<DispatchOutcome> {
-        let mut prepared = self.begin_step_spawn(request)?;
-        let (token_name, runtime, death) = prepared.poll();
-        self.finish_step_spawn(prepared, token_name, runtime, death)
-    }
-
-    /// Resolve, claim and launch a step, up to a live child.
-    ///
-    /// # Errors
-    /// A [`StepRefusal`]: every side effect taken so far is undone.
-    pub fn begin_step_spawn(&mut self, request: &StepSpawnRequest) -> Result<PreparedStep> {
-        self.begin_step_spawn_inner(request).map_err(|refusal| {
-            self.record_step_dispatch(
-                request,
-                dispatch_step::RESULT_REFUSED,
-                refusal.reason,
-                None,
-                refusal.claim.as_deref(),
-                refusal.assignment_id.as_deref(),
-                refusal.captain.as_deref(),
-                refusal.ci_gate.as_deref(),
-                refusal.escalation.as_deref(),
-            );
-            log::info!(
-                "sweep_registry: {} step on #{} not spawned — {refusal}",
-                request.role,
-                request.item
-            );
-            anyhow::Error::new(refusal)
-        })
-    }
-
-    fn begin_step_spawn_inner(
-        &mut self,
-        request: &StepSpawnRequest,
-    ) -> std::result::Result<PreparedStep, StepRefusal> {
-        let (item, role, kind) = (request.item, request.role, request.kind());
-        if role == StepRole::Builder && !self.config.skip_label_flip {
-            self.config
-                .check_builder_worktree()
-                .map_err(|err| StepRefusal::new("install_incompatible", err.to_string()))?;
-        }
-        self.roll_gate
-            .admit(&kind)
-            .map_err(|e| StepRefusal::new("roll_paused", e))?;
-        let grant =
-            captain_claim(&self.config.workspace_root, item, role, request.inputs.as_ref())?;
-        match self.begin_granted_step(request) {
-            Ok(mut prepared) => {
-                prepared.assignment = grant;
-                Ok(prepared)
-            }
-            Err(refusal) => Err(give_back(grant.as_ref(), refusal)),
-        }
-    }
-
-    /// [`Self::begin_step_spawn_inner`] past the captain: today's path.
-    fn begin_granted_step(
-        &mut self,
-        request: &StepSpawnRequest,
-    ) -> std::result::Result<PreparedStep, StepRefusal> {
-        let (item, role) = (request.item, request.role);
-        if role == StepRole::Builder {
-            if let Some(pr) = self
-                .open_pr_listing_target()
-                .and_then(|t| landed_at_spawn(&t, item))
-            {
-                self.hold_landed_builder(item);
-                return Err(landed_refusal(item, pr));
-            }
-        }
-        // #16802: only a Builder draw escalates.
-        let escalation = (role == StepRole::Builder)
-            .then(|| self.builder_escalation(item))
-            .flatten();
-        let launch = Self::resolve_step_launch(&self.config, request, escalation.as_ref());
-        self.note_command_resolution(role, &launch);
-        let launch = launch?;
-        // After the launch admission (a busy seat refuses with no forge call),
-        // before any lock, claim or session.
-        let ci_gate = (role == StepRole::Judge).then(|| {
-            Box::new(
-                self.open_pr_listing_target()
-                    .map_or_else(CiGateReading::default, |t| ci_pending_at_spawn(&t, item)),
-            )
-        });
-        if let Some(head) = ci_gate.as_ref().and_then(|reading| reading.pending_head()) {
-            return Err(ci_pending_refusal(item, head).with_ci_gate(ci_gate));
-        }
-        self.claim_and_launch_step(request, launch, ci_gate)
-    }
-
-    fn claim_and_launch_step(
-        &mut self,
-        request: &StepSpawnRequest,
-        launch: StepLaunch,
-        ci_gate: Option<Box<CiGateReading>>,
-    ) -> std::result::Result<PreparedStep, StepRefusal> {
-        let (item, role) = (request.item, request.role);
-        let sweep_id = generate_sweep_id(&request.kind());
-        let gated = |refusal: StepRefusal| refusal.with_ci_gate(ci_gate.clone());
-        let locked = if role.acts_on_pr() {
-            self.acquire_pr_lock(item, &sweep_id)
-        } else {
-            self.acquire_lock(item, &sweep_id)
-        };
-        locked.map_err(|e| gated(StepRefusal::new("claimed", format!("{e:#}"))))?;
-        let claim = match self.pre_claim_step(item, role, &sweep_id, launch.runtime()) {
-            Ok(claim) => claim,
-            Err(refusal) => {
-                self.unwind_step_claim(item, role, &sweep_id, false);
-                return Err(gated(refusal));
-            }
-        };
-        let target = request
-            .cycle_grant
-            .as_ref()
-            .and_then(|_| self.open_pr_listing_target());
-        let spawned = request.launch_claimed(
-            target.as_ref(),
-            claim.as_ref().map(|_| sweep_id.as_str()),
-            |nonce| self.spawn_prepared_step(request, &sweep_id, launch, false, nonce),
-        );
-        let (mut prepared, reservation) = spawned.map_err(|refusal| {
-            self.unwind_step_claim(item, role, &sweep_id, true);
-            gated(refusal)
-        })?;
-        prepared.grant_reservation = reservation;
-        prepared.claim = claim;
-        prepared.ci_gate = ci_gate;
-        Ok(prepared)
-    }
-
-    /// #16802: the Codex pin of the next Builder draw on `item`, decided
-    /// before the launch admission: nothing while the issue's streak of failed
-    /// GLM-route attempts is under the threshold; past it, the issue's inputs
-    /// are read and a change since the last failure resets the streak.
-    /// Holds the lock across that forge read, as [`Self::begin_granted_step`]'s
-    /// landed check does; the unlocked spawn ([`unlocked`]) releases it.
-    fn builder_escalation(&mut self, item: u32) -> Option<Escalation> {
-        if !self.builder_escalation_pending(item) {
-            return None;
-        }
-        let inputs = self.step_inputs(item).unwrap_or_default();
-        let escalation = self.resolve_builder_escalation(item, &inputs);
-        note_builder_escalation(item, escalation.as_ref());
-        escalation
-    }
-
     fn note_command_resolution(
         &mut self,
         role: StepRole,
@@ -967,31 +811,6 @@ impl SweepRegistry {
         }
     }
 
-    /// Take the step's claim on the forge (B1, module docs).
-    fn pre_claim_step(
-        &mut self,
-        item: u32,
-        role: StepRole,
-        sweep_id: &str,
-        runtime: Option<&str>,
-    ) -> std::result::Result<Option<lease::ClaimFacts>, StepRefusal> {
-        if self.config.skip_label_flip {
-            return Ok(None);
-        }
-        match role {
-            // The Builder's claim is a label flip and a lease comment, not a
-            // `lease pr claim` run: no claim facts to record.
-            StepRole::Builder => self.pre_claim_builder_step(item, sweep_id).map(|()| None),
-            StepRole::Curator
-            | StepRole::ChampionPromote
-            | StepRole::Judge
-            | StepRole::Doctor
-            | StepRole::ChampionMerge => self
-                .pre_claim_step_lease(item, role, sweep_id, runtime)
-                .map(Some),
-        }
-    }
-
     /// A Builder step's claim, claim-then-verify and FAIL CLOSED (#12133). The
     /// label flip is idempotent, so every host "wins" it; the lease comment's
     /// forge order is the only cross-host mutex. So after the flip and the
@@ -1011,6 +830,9 @@ impl SweepRegistry {
         sweep_id: &str,
     ) -> std::result::Result<(), StepRefusal> {
         use builder_rollback::Loss;
+        if self.config.skip_label_flip {
+            return Ok(());
+        }
         let episode_start = Utc::now();
         self.flip_label_to_building(item)
             .map_err(|e| StepRefusal::new("label_flip_failed", format!("{e:#}")))?;
@@ -1097,7 +919,7 @@ impl SweepRegistry {
     /// # Errors
     /// A [`StepRefusal`] when the child died in its token-selection preflight;
     /// its claim is undone.
-    pub fn finish_step_spawn(
+    pub(super) fn finish_step_spawn(
         &mut self,
         prepared: PreparedStep,
         token_name: String,

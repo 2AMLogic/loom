@@ -349,7 +349,8 @@ pub(crate) enum ScriptPortCommand {
     /// prompt's code blocks are pasted into a Bash tool call verbatim — or,
     /// on a runtime that reads them as a spec, hand-written around: `guide
     /// work-plan-receipt record|reset|read` owns the
-    /// `.loom-work-plan-receipt` file and `work-plan-splice` replaces the
+    /// `.loom-work-plan-receipt` file, `work-plan-region` reads the current
+    /// plan body for change detection, and `work-plan-splice` replaces the
     /// `guide:plan-body` marker region from stdin (Step 3, #15219 — the
     /// inline `rm`/redirect/`mktemp` shapes it used were denied by the
     /// default guard before execution, leaving the #13923 provenance gate

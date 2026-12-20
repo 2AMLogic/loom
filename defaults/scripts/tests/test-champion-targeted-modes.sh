@@ -76,6 +76,7 @@ S
 cat > "$TMP/bin/gh" <<S
 #!/usr/bin/env bash
 case "\$*" in
+  "api --paginate repos/"*"/commits?per_page=100") echo '[]' ;;
   "api repos/"*"/pulls/"*) printf '%s' "\${FAKE_PR_JSON:-}" ;;
   *"--json headRefOid"*) echo HEAD_READ >> "$TMP/gh-calls"; echo "\${FAKE_HEAD:-1111111111111111111111111111111111111111}" ;;
 esac
@@ -84,6 +85,7 @@ S
 cat > "$TMP/bin/loom-daemon" <<S
 #!/usr/bin/env bash
 case "\$*" in
+  "forge trusted-comments --fetch "*) echo '[]'; exit 0 ;;
   "forge merge-queue step "*) printf '%s\n' "\$*" >> "$TMP/queue-argv"; echo LOOM-MERGE-QUEUE-DIRECT; exit 0 ;;
   "champion-hold classify "*) echo "LOOM-CHAMPION-HOLD state=clear pr=42 detail=-"; exit 0 ;;
 esac
@@ -199,10 +201,11 @@ check "--pr: a lost pin is outcome requeued, never merged" doc_has "$TARGETED_MD
 # #17033: the removal is `rm --` behind an existence test, never `rm -f`. The Codex CLI's
 # command review refuses force-style rm, so the first block of a --pr step was rejected on
 # that runtime and approved PRs ended `skipped reason=guard_refused` before any criterion ran.
+PIN_CLEANUP='if [ -e "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N" ] || [ -L "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N" ]; then rm -- "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N" || exit 1; fi'
 check "--pr: the pin file is removed at the end of every step, by a literal command" \
-  doc_has "$TARGETED_MD" '`if [ -e "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N" ]; then rm -- "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N"; fi`'
+  doc_has "$TARGETED_MD" "\`$PIN_CLEANUP\`"
 check "--pr: the step-1 block clears a stale pin the same way, never with rm -f (#17033)" \
-  doc_has "$TARGETED_MD" 'if [ -e "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N" ]; then rm -- "/tmp/loom-champion/$CHAMPION_KEY/pin-pr-N"; fi'
+  doc_has "$TARGETED_MD" "   $PIN_CLEANUP"
 check "--pr: no Champion state file is removed with rm -f, which a runtime's command review refuses (#17033)" \
   doc_lacks "$TARGETED_MD" 'rm -f "/tmp/loom-champion/'
 check "PR facts: no Champion state file is removed with rm -f (#17033)" \
@@ -279,6 +282,40 @@ run_step1 "$(pr_json closed false)"
 check "a closed PR is not a triage" has "TRIAGE=no"
 run_step1 "$(pr_json open false loom:pr)"
 check "a loom:pr PR still takes the merge path, pinned" eval 'has "TRIAGE=no" && has "EVALUATED_SHA=$EVAL_SHA"'
+
+echo "--- Pin and facts cleanup before writing (#17033) ---"
+eligible_pr="$(pr_json open false loom:pr)"
+pin="$PIN_DIR/pin-pr-N"
+ln -s "$TMP/missing-pin-target" "$pin"
+out=$(cd "$TMP" && FAKE_PR_JSON="$eligible_pr" PATH="$TMP/bin:$PATH" bash "$TMP/step1.sh" 2>&1)
+check "the pin replaces a dangling symlink with the evaluated SHA" \
+  eval '[[ -f "$pin" && ! -L "$pin" && ! -e "$TMP/missing-pin-target" && $(cat "$pin") == "$EVAL_SHA "* ]]'
+rm -- "$pin"
+mkdir "$pin"
+out=$(cd "$TMP" && FAKE_PR_JSON="$eligible_pr" PATH="$TMP/bin:$PATH" bash "$TMP/step1.sh" 2>&1)
+pin_rc=$?
+check "failed pin cleanup exits before reporting an evaluated SHA" \
+  eval '[[ "$pin_rc" -eq 1 && -d "$pin" ]] && hasnt "EVALUATED_SHA="'
+rmdir "$pin"
+
+{
+  awk '/^### 0\. PR facts:/{on=1} on&&/^```bash$/{inb=1;next} inb&&/^```$/{exit} inb{gsub(/<number>/,"42");print}' "$PR_MERGE_MD"
+  echo 'echo "PR facts ready"'
+} > "$TMP/facts.sh"
+bash -n "$TMP/facts.sh" || { echo "FAIL: PR facts block is not valid bash"; exit 1; }
+facts="$PIN_DIR/facts-pr-42.json"
+ln -s "$TMP/missing-facts-target" "$facts"
+out=$(cd "$TMP" && FAKE_PR_JSON="$eligible_pr" PATH="$TMP/bin:$PATH" bash "$TMP/facts.sh" 2>&1)
+check "the facts write replaces a dangling symlink with the current PR facts" \
+  eval '[[ -f "$facts" && ! -L "$facts" && ! -e "$TMP/missing-facts-target" ]] &&
+        jq -e --arg sha "$EVAL_SHA" ".headRefOid == \$sha" "$facts" >/dev/null'
+rm -- "$facts"
+mkdir "$facts"
+out=$(cd "$TMP" && FAKE_PR_JSON="$eligible_pr" PATH="$TMP/bin:$PATH" bash "$TMP/facts.sh" 2>&1)
+facts_rc=$?
+check "failed facts cleanup skips the PR before using facts" \
+  eval '[[ "$facts_rc" -eq 1 && -d "$facts" ]] && has "stale PR facts could not be removed" && hasnt "PR facts ready"'
+rmdir "$facts"
 
 run_step1 "$(pr_json open false)"
 check "a same-repo PR by the owner is not an untrusted fork" has "UNTRUSTED_FORK=no"

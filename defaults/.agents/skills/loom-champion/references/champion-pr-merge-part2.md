@@ -8,6 +8,10 @@
 
 > **Part 2 of 12** of [`champion-pr-merge.md`](./champion-pr-merge.md).
 
+**No `champion.standingAuthorizations` key, an empty array, or a missing
+`.loom/config.json`** — this whole section is a no-op and the `merge-risk` criterion's
+behavior is byte-for-byte unchanged from before #6850.
+
 - `id` — a short slug. Name it in the rationale when a class is used
   (`STANDING_AUTH_ID` below) — never invoke a standing authorization
   silently.

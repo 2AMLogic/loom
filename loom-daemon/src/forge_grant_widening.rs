@@ -41,7 +41,12 @@
 //!   scope list widens unless the same line was removed elsewhere in the PR (a move). A removed
 //!   line that *restricts* a token (`permissions`, `repositories`, `repository_ids`) widens
 //!   unless the same file still adds a line naming that restriction, or the line moved. Markdown
-//!   and plain text grant nothing; test and fixture paths run nowhere with a credential.
+//!   and plain text grant nothing; test and fixture paths run nowhere with a credential. The
+//!   forge omits a file's patch when its diff is too large; the hunks are then read from the
+//!   complete diff between the merge base and the head (#17429) and compared exactly like an
+//!   inline patch, moves included. Recovery requires a unique section for the expected paths,
+//!   complete text hunks, and agreement with the forge's addition and deletion counts. A
+//!   hunkless section also requires matching Git objects or an empty blob at the pinned commits.
 //!
 //! Scope comparison is "effective": a named scope at the head is wider only when its level is
 //! above the base's named level **and** above the base's `*` level, so trading `write-all` for
@@ -55,10 +60,12 @@
 //! - `1`, `GRANT_WIDENING=1` and one `GRANT_WIDENING_REASON=<file>: <what>` line per finding: a
 //!   grant widened. Human-approved class.
 //! - `3`, `GRANT_WIDENING=unknown` and `GRANT_WIDENING_REASON=<why>`: the evidence could not be
-//!   read (a forge error, a truncated list, an unparseable workflow, a missing patch, a head that
+//!   read (a forge error, a truncated list, an unparseable workflow, a patch neither the file
+//!   list nor the complete diff carries, an incomplete or binary diff, a head or base that
 //!   moved). The decision is deferred, never taken as "no widening".
 //! - clap's `2` (a daemon predating the verb) and `126`/`127` (no binary) are also "defer".
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::path::Path;
@@ -1178,14 +1185,118 @@ fn short(line: &str) -> String {
     s
 }
 
-/// The `+` / `-` lines of a unified-diff patch, trimmed, comments dropped.
-fn patch_lines(patch: &str, sign: char) -> Vec<&str> {
-    patch
-        .lines()
-        .filter_map(|l| l.strip_prefix(sign))
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !is_comment(l))
-        .collect()
+/// Only an unambiguous line can prove the other side of a move. Keep the bytes
+/// even when we cannot interpret the edit as a grant or restriction.
+#[derive(Clone, Copy)]
+enum EditLine<'a> {
+    Text(&'a str),
+    Rendered(&'a str),
+    NonUtf8(&'a [u8]),
+}
+
+impl<'a> EditLine<'a> {
+    fn read(raw: &'a [u8], inline: bool) -> Option<Self> {
+        let text = String::from_utf8_lossy(raw);
+        let trimmed = text.trim();
+        if trimmed.is_empty() || is_comment(trimmed) {
+            return None;
+        }
+        Some(match text {
+            Cow::Borrowed(text) => {
+                let line = text.trim();
+                if inline
+                    && (line.contains(CARET_ESCAPE) || line.contains(char::REPLACEMENT_CHARACTER))
+                {
+                    Self::Rendered(line)
+                } else {
+                    Self::Text(line)
+                }
+            }
+            // Trim like the text branch so a CRLF/LF change compares equal.
+            Cow::Owned(_) => Self::NonUtf8(raw.trim_ascii()),
+        })
+    }
+
+    fn readable(self) -> Option<&'a str> {
+        match self {
+            Self::Text(line) => Some(line),
+            // Rendering ESC as caret notation preserves the grant patterns.
+            Self::Rendered(line) if !line.contains(char::REPLACEMENT_CHARACTER) => Some(line),
+            _ => None,
+        }
+    }
+
+    /// The lossy text of a non-UTF-8 line: only matches that avoid every
+    /// replacement character are evidence.
+    fn lossy(self) -> Option<String> {
+        match self {
+            Self::NonUtf8(raw) => Some(String::from_utf8_lossy(raw).into_owned()),
+            _ => None,
+        }
+    }
+
+    /// A grant (`removal == false`) or removed restriction the intact ASCII
+    /// portion of a non-UTF-8 line proves by itself, e.g. before a Latin-1 comment.
+    fn proven_in_lossy(self, removal: bool, added: &[EditLine<'_>]) -> Option<String> {
+        let text = self.lossy()?;
+        let clean = |m: &str| !m.contains(char::REPLACEMENT_CHARACTER);
+        if !removal {
+            let t = text.trim();
+            let hit = grant_patterns()
+                .iter()
+                .any(|re| re.find(grant_text(t)).is_some_and(|m| clean(m.as_str())));
+            return (hit && !is_pattern_definition(t)).then(|| t.to_owned());
+        }
+        for re in restrict_patterns() {
+            let Some(key) = re.captures(&text).and_then(|c| c.get(1)) else {
+                continue;
+            };
+            if !clean(key.as_str()) {
+                continue;
+            }
+            let key = key.as_str().to_ascii_lowercase();
+            if !added.iter().any(|a| {
+                String::from_utf8_lossy(a.bytes())
+                    .to_ascii_lowercase()
+                    .contains(&key)
+            }) {
+                return Some(text.trim().to_owned());
+            }
+        }
+        None
+    }
+
+    fn bytes(self) -> &'a [u8] {
+        match self {
+            Self::Text(s) | Self::Rendered(s) => s.as_bytes(),
+            Self::NonUtf8(raw) => raw,
+        }
+    }
+}
+
+#[derive(Default)]
+struct EditLines<'a> {
+    added: Vec<EditLine<'a>>,
+    removed: Vec<EditLine<'a>>,
+}
+
+impl<'a> EditLines<'a> {
+    fn read(patch: &'a [u8], inline: bool) -> Self {
+        let mut edits = Self::default();
+        for line in patch.split(|&byte| byte == b'\n') {
+            let Some((&sign @ (b'+' | b'-'), raw)) = line.split_first() else {
+                continue;
+            };
+            if let Some(line) = EditLine::read(raw, inline) {
+                if sign == b'+' {
+                    edits.added.push(line);
+                } else {
+                    edits.removed.push(line);
+                }
+            }
+        }
+        edits
+    }
 }
 
 /// The part of a line that can issue a grant. A Rust match arm (`"write-all" => body`) only
@@ -1215,36 +1326,43 @@ fn is_pattern_definition(line: &str) -> bool {
     literal.iter().any(|p| line.starts_with(p)) && !line.contains("gh auth ")
 }
 
-/// Line-pattern widenings of one file's patch. `removed_anywhere` / `added_anywhere` are the
-/// PR-wide trimmed removed/added lines, so a line that only moved is not a change.
-fn line_widenings(
-    patch: &str,
-    removed_anywhere: &HashSet<String>,
-    added_anywhere: &HashSet<String>,
-) -> Vec<String> {
-    let added = patch_lines(patch, '+');
+enum Candidate<'a> {
+    Addition(EditLine<'a>),
+    Removal(EditLine<'a>),
+}
+
+/// An unreadable edit also needs a move check: identical bytes on the other
+/// side settle it without interpreting either line.
+fn candidate_removal(change: &str) -> bool {
+    change == "removed restriction"
+}
+
+fn line_candidates<'a>(edits: &EditLines<'a>) -> Vec<Candidate<'a>> {
     let mut out = Vec::new();
-    for line in &added {
-        if grant_patterns()
-            .iter()
-            .any(|re| re.is_match(grant_text(line)))
-            && !is_pattern_definition(line)
-            && !removed_anywhere.contains(*line)
-        {
-            out.push(format!("added grant: {}", short(line)));
+    for &line in &edits.added {
+        if line.readable().is_none_or(|s| {
+            grant_patterns().iter().any(|re| re.is_match(grant_text(s)))
+                && !is_pattern_definition(s)
+        }) {
+            out.push(Candidate::Addition(line));
         }
     }
-    for line in patch_lines(patch, '-') {
-        if added_anywhere.contains(line) {
+    for &line in &edits.removed {
+        let Some(s) = line.readable() else {
+            out.push(Candidate::Removal(line));
             continue;
-        }
+        };
         for re in restrict_patterns() {
-            let Some(key) = re.captures(line).and_then(|c| c.get(1)) else {
+            let Some(key) = re.captures(s).and_then(|c| c.get(1)) else {
                 continue;
             };
             let key = key.as_str().to_ascii_lowercase();
-            if !added.iter().any(|a| a.to_ascii_lowercase().contains(&key)) {
-                out.push(format!("removed restriction: {}", short(line)));
+            if !edits.added.iter().any(|a| {
+                String::from_utf8_lossy(a.bytes())
+                    .to_ascii_lowercase()
+                    .contains(&key)
+            }) {
+                out.push(Candidate::Removal(line));
             }
         }
     }
@@ -1333,84 +1451,350 @@ pub enum Verdict {
     Unreadable(String),
 }
 
+/// The path a file had at the merge base: its own, or the one it was renamed from.
+fn base_path(e: &FileEntry) -> &str {
+    e.previous_filename.as_deref().unwrap_or(&e.filename)
+}
+
+const CARET_ESCAPE: &str = "^[";
+
+fn render_escape(line: &str) -> Cow<'_, str> {
+    if line.contains('\x1b') {
+        Cow::Owned(line.replace('\x1b', CARET_ESCAPE))
+    } else {
+        Cow::Borrowed(line)
+    }
+}
+
+/// Exact keys prove moves. Display keys only identify pairs that need the pinned diff.
+#[derive(Default)]
+struct MoveLines<'a> {
+    exact: HashSet<&'a [u8]>,
+    ambiguous: HashSet<Cow<'a, str>>,
+    rendered: HashSet<String>,
+    /// A non-UTF-8 line on this side might be the other side's moved line.
+    non_utf8: bool,
+}
+
+impl<'a> MoveLines<'a> {
+    fn insert(&mut self, line: EditLine<'a>) {
+        match line {
+            EditLine::Rendered(text) => {
+                self.non_utf8 = true;
+                self.ambiguous.insert(render_escape(text));
+            }
+            EditLine::Text(text) => {
+                if self.exact.insert(text.as_bytes()) && text.contains('\x1b') {
+                    self.rendered.insert(text.replace('\x1b', CARET_ESCAPE));
+                }
+            }
+            EditLine::NonUtf8(raw) => {
+                self.non_utf8 = true;
+                self.exact.insert(raw);
+            }
+        }
+    }
+
+    fn contains_exact(&self, line: EditLine<'_>) -> bool {
+        !matches!(line, EditLine::Rendered(_)) && self.exact.contains(line.bytes())
+    }
+
+    fn possibly_contains(&self, line: EditLine<'_>, rendered: &str) -> bool {
+        self.ambiguous.contains(rendered)
+            || (matches!(line, EditLine::Rendered(_))
+                && (self.exact.contains(rendered.as_bytes()) || self.rendered.contains(rendered)))
+    }
+
+    /// Ambiguous and exact lines that render identically might be the same line.
+    fn distinct_lower_bound(&self) -> usize {
+        self.exact.len()
+            + self
+                .ambiguous
+                .iter()
+                .filter(|line| {
+                    !self.exact.contains(line.as_bytes()) && !self.rendered.contains(line.as_ref())
+                })
+                .count()
+    }
+}
+
+/// How many distinct, otherwise unmatched lines could still be moves in one direction.
+#[derive(Default)]
+struct MissingCounterparts<'a> {
+    max_lines: usize,
+    first_error: Option<String>,
+    candidates: MoveLines<'a>,
+    files: BTreeSet<&'a str>,
+}
+
+impl<'a> MissingCounterparts<'a> {
+    fn include_patch(&mut self, count: Option<usize>, file: &str, why: &str) {
+        if count != Some(0) {
+            // Without a file-list count there is no upper bound on this side of the patch.
+            self.max_lines = self.max_lines.saturating_add(count.unwrap_or(usize::MAX));
+            self.first_error
+                .get_or_insert_with(|| format!("{file}: {why}"));
+        }
+    }
+
+    /// Retain the candidate and the reason to defer if a missing patch could explain it.
+    fn possible_move(&mut self, line: EditLine<'a>, file: &'a str) -> Option<&str> {
+        let why = self.first_error.as_deref()?;
+        self.candidates.insert(line);
+        self.files.insert(file);
+        Some(why)
+    }
+
+    fn proven_excess(&self, change: &str) -> Option<String> {
+        let distinct = self.candidates.distinct_lower_bound();
+        (distinct > self.max_lines).then(|| {
+            // We can prove a widening across these files, but cannot name which line moved.
+            let files = self.files.iter().copied().collect::<Vec<_>>().join(", ");
+            let excess = distinct - self.max_lines;
+            format!("{files}: at least {excess} of {distinct} distinct {change} lines cannot be explained by moves")
+        })
+    }
+}
+
+enum Patch<'a> {
+    Inline(&'a str),
+    Recovered(Vec<u8>),
+    Missing(String),
+}
+
+struct ExaminedFile<'a> {
+    entry: &'a FileEntry,
+    base_kind: Kind,
+    head_kind: Kind,
+    patch: Patch<'a>,
+}
+
+impl ExaminedFile<'_> {
+    fn structural(&self) -> bool {
+        structural(self.base_kind) || structural(self.head_kind)
+    }
+}
+
+#[derive(Default)]
+struct LineScan {
+    found: Vec<String>,
+    unreadable: Option<String>,
+    ambiguous_moves: HashSet<String>,
+}
+
+fn scan_lines(files: &[ExaminedFile<'_>]) -> LineScan {
+    let (mut added_all, mut removed_all) = (MoveLines::default(), MoveLines::default());
+    let (mut missing_additions, mut missing_removals) =
+        (MissingCounterparts::default(), MissingCounterparts::default());
+    let mut edits = Vec::with_capacity(files.len());
+    for file in files {
+        let e = file.entry;
+        let lines = match &file.patch {
+            Patch::Inline(text) => EditLines::read(text.as_bytes(), true),
+            Patch::Recovered(bytes) => EditLines::read(bytes, false),
+            Patch::Missing(why) => {
+                // File-list status and totals bound what an unavailable patch could match.
+                let additions = if e.status == "removed" {
+                    Some(0)
+                } else {
+                    e.additions
+                };
+                let deletions = if e.status == "added" {
+                    Some(0)
+                } else {
+                    e.deletions
+                };
+                missing_additions.include_patch(additions, &e.filename, why);
+                missing_removals.include_patch(deletions, &e.filename, why);
+                edits.push(None);
+                continue;
+            }
+        };
+        for &line in &lines.added {
+            added_all.insert(line);
+        }
+        for &line in &lines.removed {
+            removed_all.insert(line);
+        }
+        edits.push(Some(lines));
+    }
+
+    let mut scan = LineScan::default();
+    for (file, edits) in files.iter().zip(edits) {
+        if file.structural() {
+            continue;
+        }
+        let path = &file.entry.filename;
+        if let Patch::Missing(why) = &file.patch {
+            scan.unreadable
+                .get_or_insert_with(|| format!("{path}: {why}"));
+        }
+        let Some(edits) = edits else {
+            continue;
+        };
+        for candidate in line_candidates(&edits) {
+            let (line, change, counterparts, missing) = match candidate {
+                Candidate::Addition(line) => {
+                    (line, "added grant", &removed_all, &mut missing_removals)
+                }
+                Candidate::Removal(line) => {
+                    (line, "removed restriction", &added_all, &mut missing_additions)
+                }
+            };
+            if counterparts.contains_exact(line) {
+                continue;
+            }
+            let Some(text) = line.readable() else {
+                if let Some(why) = (!counterparts.non_utf8)
+                    .then(|| line.proven_in_lossy(candidate_removal(change), &edits.added))
+                    .flatten()
+                {
+                    scan.found
+                        .push(format!("{path}: {change}: {}", short(&why)));
+                    continue;
+                }
+                scan.unreadable.get_or_insert_with(|| match line {
+                    EditLine::Rendered(_) => format!("{path}: the inline patch may contain replacement characters for non-UTF-8 bytes"),
+                    _ => format!("{path}: contains non-UTF-8 changed lines"),
+                });
+                continue;
+            };
+            let rendered = render_escape(text);
+            if counterparts.possibly_contains(line, &rendered) {
+                scan.ambiguous_moves.insert(rendered.into_owned());
+                scan.unreadable.get_or_insert_with(|| {
+                    format!("{path}: the original bytes of a GitHub-rendered edit are needed")
+                });
+            } else if let Some(why) = missing.possible_move(line, path) {
+                scan.unreadable.get_or_insert_with(|| why.to_owned());
+            } else {
+                scan.found
+                    .push(format!("{path}: {change}: {}", short(text)));
+            }
+        }
+    }
+    scan.found
+        .extend(missing_removals.proven_excess("added grant"));
+    scan.found
+        .extend(missing_additions.proven_excess("removed restriction"));
+    scan
+}
+
 /// Decide over the whole file list. `read_base` / `read_head` return a file's text at the merge
-/// base / the PR head.
-pub(crate) fn decide_files<B, H>(
+/// base / the PR head. The line scan and its PR-wide move comparison use `read_patch` for
+/// missing inline patches and to resolve ambiguous matches between lines.
+pub(crate) fn decide_files<B, H, R>(
     entries: &[FileEntry],
     mut read_base: B,
     mut read_head: H,
+    mut read_patch: R,
 ) -> Verdict
 where
     B: FnMut(&str) -> Result<String, String>,
     H: FnMut(&str) -> Result<String, String>,
+    R: FnMut(&FileEntry) -> Result<Vec<u8>, String>,
 {
     // A line only "moved" when it left one file and entered another that is itself examined:
     // deleting a grant from prose or a test must not excuse adding it to a script.
-    let collect = |sign: char| -> HashSet<String> {
-        entries
-            .iter()
-            .filter(|e| {
-                let base_path = e.previous_filename.as_deref().unwrap_or(&e.filename);
-                kind(base_path) != Kind::Skip || kind(&e.filename) != Kind::Skip
-            })
-            .filter_map(|e| e.patch.as_deref())
-            .flat_map(|p| patch_lines(p, sign))
-            .map(str::to_string)
-            .collect()
-    };
-    let (removed_all, added_all) = (collect('-'), collect('+'));
-    let mut found = Vec::new();
-    let mut unreadable = None;
-    for e in entries {
-        let base_path = e.previous_filename.as_deref().unwrap_or(&e.filename);
-        let (base_kind, head_kind) = (kind(base_path), kind(&e.filename));
-        if structural(base_kind) || structural(head_kind) {
-            let side =
-                |present: bool,
-                 k: Kind,
-                 path: &str,
-                 read: &mut dyn FnMut(&str) -> Result<String, String>| {
-                    if !present || !structural(k) {
-                        return Ok([Grants::default(), Grants::default()]);
-                    }
-                    read(path).and_then(|text| grants_of(k, &text))
-                };
-            let base = side(e.status != "added", base_kind, base_path, &mut read_base);
-            let head = side(e.status != "removed", head_kind, &e.filename, &mut read_head);
-            match (base, head) {
-                (Ok(b), Ok(h)) => match compare(&b, &h) {
-                    Cmp::Widens(ws) => {
-                        found.extend(ws.into_iter().map(|w| format!("{}: {w}", e.filename)));
-                    }
-                    Cmp::Unknown(why) => {
-                        unreadable.get_or_insert(format!("{}: {why}", e.filename));
-                    }
-                    Cmp::Same => {}
+    let examined: Vec<_> = entries
+        .iter()
+        .map(|e| (e, kind(base_path(e)), kind(&e.filename)))
+        .filter(|(_, base, head)| *base != Kind::Skip || *head != Kind::Skip)
+        .collect();
+    let has_line_scan = examined
+        .iter()
+        .any(|(_, base, head)| !structural(*base) && !structural(*head));
+    let mut evidence: Vec<_> = examined
+        .into_iter()
+        .map(|(entry, base_kind, head_kind)| ExaminedFile {
+            entry,
+            base_kind,
+            head_kind,
+            patch: match entry.patch.as_deref() {
+                Some(patch) => Patch::Inline(patch),
+                None if has_line_scan => match read_patch(entry) {
+                    Ok(bytes) => Patch::Recovered(bytes),
+                    Err(why) => Patch::Missing(why),
                 },
-                (Err(why), _) => {
-                    unreadable.get_or_insert(format!("{base_path} at the merge base: {why}"));
+                None => Patch::Inline(""),
+            },
+        })
+        .collect();
+    let mut scan = scan_lines(&evidence);
+    if scan.unreadable.is_some() && scan.found.is_empty() {
+        let mut recovery_error = None;
+        let mut recovered = false;
+        for file in &mut evidence {
+            let Patch::Inline(text) = file.patch else {
+                continue;
+            };
+            if !text.lines().any(|line| {
+                line.strip_prefix(['+', '-']).is_some_and(|edit| {
+                    let edit = edit.trim();
+                    // A replacement character doesn't identify which bytes, or how many, were lost.
+                    (edit.contains(char::REPLACEMENT_CHARACTER) && !is_comment(edit))
+                        || scan.ambiguous_moves.contains(render_escape(edit).as_ref())
+                })
+            }) {
+                continue;
+            }
+            match read_patch(file.entry) {
+                Ok(bytes) => {
+                    file.patch = Patch::Recovered(bytes);
+                    recovered = true;
                 }
-                (_, Err(why)) => {
-                    unreadable.get_or_insert(format!("{} at the head: {why}", e.filename));
+                Err(why) => {
+                    recovery_error.get_or_insert_with(|| format!("{}: {why}", file.entry.filename));
                 }
             }
-            continue;
         }
-        if head_kind == Kind::Skip && base_kind == Kind::Skip {
-            continue;
+        if recovered {
+            scan = scan_lines(&evidence);
         }
-        match e.patch.as_deref() {
-            Some(patch) => found.extend(
-                line_widenings(patch, &removed_all, &added_all)
-                    .into_iter()
-                    .map(|w| format!("{}: {w}", e.filename)),
-            ),
-            None if e.status == "renamed" => {} // a pure rename has no patch and changes no line
-            None => {
-                unreadable.get_or_insert(format!(
-                    "{}: the forge returned no patch (binary or too large)",
-                    e.filename
-                ));
+        if let (Some(reason), Some(why)) = (&mut scan.unreadable, recovery_error) {
+            reason.push_str(&format!("; {why}"));
+        }
+    }
+    let LineScan {
+        mut found,
+        mut unreadable,
+        ..
+    } = scan;
+
+    for file in evidence.iter().filter(|file| file.structural()) {
+        let ExaminedFile {
+            entry: e,
+            base_kind,
+            head_kind,
+            ..
+        } = *file;
+        let base_path = base_path(e);
+        let side = |present: bool,
+                    k: Kind,
+                    path: &str,
+                    read: &mut dyn FnMut(&str) -> Result<String, String>| {
+            if !present || !structural(k) {
+                return Ok([Grants::default(), Grants::default()]);
+            }
+            read(path).and_then(|text| grants_of(k, &text))
+        };
+        let base = side(e.status != "added", base_kind, base_path, &mut read_base);
+        let head = side(e.status != "removed", head_kind, &e.filename, &mut read_head);
+        match (base, head) {
+            (Ok(b), Ok(h)) => match compare(&b, &h) {
+                Cmp::Widens(ws) => {
+                    found.extend(ws.into_iter().map(|w| format!("{}: {w}", e.filename)));
+                }
+                Cmp::Unknown(why) => {
+                    unreadable.get_or_insert(format!("{}: {why}", e.filename));
+                }
+                Cmp::Same => {}
+            },
+            (Err(why), _) => {
+                unreadable.get_or_insert(format!("{base_path} at the merge base: {why}"));
+            }
+            (_, Err(why)) => {
+                unreadable.get_or_insert(format!("{} at the head: {why}", e.filename));
             }
         }
     }
@@ -1420,6 +1804,497 @@ where
         Verdict::Unreadable(why)
     } else {
         Verdict::NoWidening
+    }
+}
+
+// ---------------------------------------------------------------- the complete diff
+
+/// One file's section of a unified diff.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FileDiff {
+    /// Base and head paths, initialized from `diff --git` and refined by the file headers.
+    old_path: Option<String>,
+    new_path: Option<String>,
+    /// The `@@` hunks. Decode only the requested file, since its neighbors may use other encodings.
+    hunks: Vec<u8>,
+    /// `Binary files … differ`: there is no text to read.
+    binary: bool,
+}
+
+impl FileDiff {
+    /// Take one line of the section that follows its `diff --git` header.
+    fn absorb(&mut self, raw: &[u8]) {
+        if !self.hunks.is_empty() || raw.starts_with(b"@@") {
+            self.hunks.extend_from_slice(raw);
+            return;
+        }
+        let Ok(metadata) = std::str::from_utf8(raw) else {
+            return;
+        };
+        let line = metadata.trim_end_matches(['\n', '\r']);
+        if line.starts_with("new file mode ") {
+            self.old_path = None;
+        } else if line.starts_with("deleted file mode ") {
+            self.new_path = None;
+        } else if let Some(p) = line.strip_prefix("--- ") {
+            self.old_path = diff_path(p, b'a');
+        } else if let Some(p) = line.strip_prefix("+++ ") {
+            self.new_path = diff_path(p, b'b');
+        } else if let Some(p) = line
+            .strip_prefix("rename to ")
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            self.new_path = unquoted(p);
+        } else if let Some(p) = line
+            .strip_prefix("rename from ")
+            .or_else(|| line.strip_prefix("copy from "))
+        {
+            self.old_path = unquoted(p);
+        } else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
+            self.binary = true;
+        }
+    }
+
+    /// A type change may have a deletion and an addition at the same filename.
+    fn matches_entry(&self, entry: &FileEntry) -> bool {
+        let path = Some(entry.filename.as_str());
+        let sides = match entry.status.as_str() {
+            "added" => (None, path),
+            "removed" => (path, None),
+            "modified" | "changed" | "unchanged" => (path, path),
+            "renamed" | "copied" if entry.previous_filename.is_some() => {
+                (entry.previous_filename.as_deref(), path)
+            }
+            _ => return false,
+        };
+        (self.old_path.as_deref(), self.new_path.as_deref()) == sides
+    }
+
+    fn checked_edits(&self, entry: &FileEntry) -> Result<Vec<u8>, String> {
+        if self.binary {
+            return Err("holds a binary diff for it".into());
+        }
+        let (Some(additions), Some(deletions)) = (entry.additions, entry.deletions) else {
+            return Err("cannot be verified without the file-list additions and deletions".into());
+        };
+        let (added, deleted) = hunk_counts(&self.hunks)?;
+        if (added, deleted) != (additions, deletions) {
+            return Err(format!(
+                "contains +{added}/-{deleted} lines, expected +{additions}/-{deletions} from the file list"
+            ));
+        }
+        // Keep only the edit bytes. The line scan decodes each changed line separately.
+        Ok(self
+            .hunks
+            .split_inclusive(|&b| b == b'\n')
+            .filter(|line| matches!(line.first(), Some(b'+' | b'-')))
+            .flatten()
+            .copied()
+            .collect())
+    }
+}
+
+/// Count edits only after each hunk supplies exactly its declared old and new lines.
+/// The file totals also catch a compare response cut short between complete hunks.
+fn hunk_counts(hunks: &[u8]) -> Result<(usize, usize), &'static str> {
+    static HEADER: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {
+        regex::bytes::Regex::new(r"^@@ -[0-9]+(?:,([0-9]+))? \+[0-9]+(?:,([0-9]+))? @@(?: |$)")
+            .expect("valid unified diff hunk header pattern")
+    });
+    let (mut old_left, mut new_left) = (0usize, 0usize);
+    let (mut added, mut deleted) = (0, 0);
+    for raw in hunks.split_inclusive(|&b| b == b'\n') {
+        let line = raw
+            .strip_suffix(b"\n")
+            .ok_or("ends in the middle of a hunk line")?;
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        match line.first() {
+            Some(b'@') => {
+                if (old_left, new_left) != (0, 0) {
+                    return Err("contains an incomplete hunk");
+                }
+                let header = HEADER
+                    .captures(line)
+                    .ok_or("contains an invalid hunk header")?;
+                let count = |i| {
+                    header.get(i).map_or(Ok(1), |n| {
+                        std::str::from_utf8(n.as_bytes())
+                            .ok()
+                            .and_then(|n| n.parse::<usize>().ok())
+                            .ok_or("contains an invalid hunk length")
+                    })
+                };
+                (old_left, new_left) = (count(1)?, count(2)?);
+            }
+            Some(b'+') if new_left > 0 => {
+                new_left -= 1;
+                added += 1;
+            }
+            Some(b'-') if old_left > 0 => {
+                old_left -= 1;
+                deleted += 1;
+            }
+            Some(b' ') if old_left > 0 && new_left > 0 => {
+                old_left -= 1;
+                new_left -= 1;
+            }
+            _ if line == br"\ No newline at end of file" => {}
+            _ => return Err("contains an invalid hunk body"),
+        }
+    }
+    if (old_left, new_left) != (0, 0) {
+        return Err("ends before the last hunk is complete");
+    }
+    Ok((added, deleted))
+}
+
+/// A path as git writes it: bare, or C-quoted (`"…"`) when it holds other special characters.
+fn unquoted(s: &str) -> Option<String> {
+    match s.strip_prefix('"') {
+        None => Some(s.to_string()),
+        Some(q) => unquote(q).and_then(|(path, rest)| rest.is_empty().then_some(path)),
+    }
+}
+
+/// The content of a C-quoted string and what follows its closing quote.
+fn unquote(s: &str) -> Option<(String, &str)> {
+    let mut bytes = Vec::new();
+    let mut chars = s.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => return Some((String::from_utf8(bytes).ok()?, &s[i + 1..])),
+            '\\' => {
+                let escaped = chars.next()?.1;
+                match escaped {
+                    '"' => bytes.push(b'"'),
+                    '\\' => bytes.push(b'\\'),
+                    't' => bytes.push(b'\t'),
+                    'n' => bytes.push(b'\n'),
+                    'r' => bytes.push(b'\r'),
+                    'a' => bytes.push(7),
+                    'b' => bytes.push(8),
+                    'f' => bytes.push(12),
+                    'v' => bytes.push(11),
+                    '0'..='7' => {
+                        let mut v = escaped as u8 - b'0';
+                        for _ in 0..2 {
+                            match chars.clone().next() {
+                                Some((_, d @ '0'..='7')) => {
+                                    v = v.checked_mul(8)?.checked_add(d as u8 - b'0')?;
+                                    chars.next();
+                                }
+                                _ => break,
+                            }
+                        }
+                        bytes.push(v);
+                    }
+                    _ => return None,
+                }
+            }
+            c => bytes.extend_from_slice(c.encode_utf8(&mut [0u8; 4]).as_bytes()),
+        }
+    }
+    None
+}
+
+/// The path of a `--- a/<path>` / `+++ b/<path>` header, `None` for `/dev/null`. Git ends a
+/// path that holds a space with a tab.
+fn diff_path(field: &str, side: u8) -> Option<String> {
+    let path = unquoted(field.strip_suffix('\t').unwrap_or(field))?;
+    if path == "/dev/null" {
+        return None;
+    }
+    path.strip_prefix(side as char)
+        .and_then(|p| p.strip_prefix('/'))
+        .map(str::to_string)
+}
+
+/// The two paths of a `diff --git a/<old> b/<new>` header, prefixes dropped. An unquoted path
+/// may hold spaces: the split that leaves the same path on both sides is the right one, else
+/// the first.
+fn header_paths(rest: &str) -> (Option<String>, Option<String>) {
+    let side = |s: &str, c: u8| {
+        unquoted(s).and_then(|p| {
+            p.strip_prefix(c as char)
+                .and_then(|p| p.strip_prefix('/'))
+                .map(str::to_string)
+        })
+    };
+    if let Some(q) = rest.strip_prefix('"') {
+        let Some((old, tail)) = unquote(q) else {
+            return (None, None);
+        };
+        let old = old.strip_prefix("a/").map(str::to_string);
+        let new = tail
+            .strip_prefix(' ')
+            .and_then(unquoted)
+            .and_then(|p| p.strip_prefix("b/").map(str::to_string));
+        return (old, new);
+    }
+    let mut first = None;
+    for (i, _) in rest.match_indices(" b/") {
+        let pair = (side(&rest[..i], b'a'), side(&rest[i + 1..], b'b'));
+        if let (Some(o), Some(n)) = &pair {
+            if o == n {
+                return pair;
+            }
+        }
+        if first.is_none() && pair.0.is_some() {
+            first = Some(pair);
+        }
+    }
+    first.unwrap_or((None, None))
+}
+
+/// Keep all sections for each file-list path (head for a rename, base for a deletion).
+type DiffSections = BTreeMap<String, Vec<FileDiff>>;
+
+fn split_diff(diff: &[u8]) -> DiffSections {
+    fn keep(out: &mut DiffSections, f: FileDiff) {
+        if let Some(path) = f.new_path.as_ref().or(f.old_path.as_ref()) {
+            out.entry(path.clone()).or_default().push(f);
+        }
+    }
+    let mut out = DiffSections::new();
+    let mut current: Option<FileDiff> = None;
+    for line in diff.split_inclusive(|b| *b == b'\n') {
+        if let Some(rest) = line.strip_prefix(b"diff --git ") {
+            if let Some(f) = current.take() {
+                keep(&mut out, f);
+            }
+            let Ok(rest) = std::str::from_utf8(rest) else {
+                continue;
+            };
+            let (old_path, new_path) = header_paths(rest.trim_end_matches(['\n', '\r']));
+            current = Some(FileDiff {
+                old_path,
+                new_path,
+                ..Default::default()
+            });
+        } else if let Some(f) = current.as_mut() {
+            f.absorb(line);
+        }
+    }
+    if let Some(f) = current {
+        keep(&mut out, f);
+    }
+    out
+}
+
+/// The complete diff between the PR's merge base and its head, read once when an inline
+/// patch is missing or may contain rendered escapes (#17429).
+struct CompleteDiff<'a> {
+    op: &'static str,
+    gh: &'a Path,
+    repo: &'a str,
+    base: DiffSide<'a>,
+    head: DiffSide<'a>,
+    sections: Option<Result<DiffSections, String>>,
+}
+
+/// Leaf objects for one pinned commit, read only when a section has no hunks. Git trees give
+/// the object at the exact path, including symlinks and gitlinks, without reading its contents.
+struct DiffSide<'a> {
+    commit: &'a str,
+    leaves: Option<Result<LeafListing, String>>,
+    directories: BTreeMap<String, Result<GitTree, String>>,
+}
+
+struct LeafListing {
+    leaves: BTreeMap<String, GitObject>,
+    truncated: bool,
+}
+
+#[derive(Deserialize)]
+struct GitTree {
+    tree: Vec<GitTreeEntry>,
+    truncated: bool,
+}
+
+#[derive(Deserialize)]
+struct GitTreeEntry {
+    path: String,
+    #[serde(flatten)]
+    object: GitObject,
+}
+
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+struct GitObject {
+    #[serde(rename = "type")]
+    kind: GitObjectKind,
+    sha: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum GitObjectKind {
+    Blob,
+    Commit,
+    Tree,
+    #[serde(other)]
+    Other,
+}
+
+impl GitObject {
+    fn is_leaf(&self) -> bool {
+        matches!(self.kind, GitObjectKind::Blob | GitObjectKind::Commit)
+    }
+
+    fn is_empty_blob(&self) -> bool {
+        self.kind == GitObjectKind::Blob && self.sha == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    }
+}
+
+impl GitTree {
+    fn read(
+        op: &'static str,
+        gh: &Path,
+        repo: &str,
+        sha: &str,
+        recursive: bool,
+    ) -> Result<Self, String> {
+        let query = if recursive { "?recursive=1" } else { "" };
+        let route = format!("repos/{repo}/git/trees/{sha}{query}");
+        let body = crate::verdict_equivalence::gh_api_checked(op, gh, None, &route)?;
+        let mut tree: Self = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+        tree.tree
+            .retain(|entry| entry.object.sha.len() == 40 && is_sha(&entry.object.sha));
+        Ok(tree)
+    }
+}
+
+impl<'a> DiffSide<'a> {
+    fn new(commit: &'a str) -> Self {
+        Self {
+            commit,
+            leaves: None,
+            directories: BTreeMap::new(),
+        }
+    }
+
+    fn leaf(
+        &mut self,
+        op: &'static str,
+        gh: &Path,
+        repo: &str,
+        path: Option<&str>,
+    ) -> Result<Option<GitObject>, String> {
+        let Some(path) = path else {
+            return Ok(None);
+        };
+
+        let commit = self.commit;
+        let listing = self
+            .leaves
+            .get_or_insert_with(|| {
+                let tree = GitTree::read(op, gh, repo, commit, true)?;
+                Ok(LeafListing {
+                    truncated: tree.truncated,
+                    leaves: tree
+                        .tree
+                        .into_iter()
+                        .filter(|entry| entry.object.is_leaf())
+                        .map(|entry| (entry.path, entry.object))
+                        .collect(),
+                })
+            })
+            .as_ref()
+            .map_err(|why| format!("could not verify {path} at {commit}: {why}"))?;
+        if let Some(object) = listing.leaves.get(path) {
+            return Ok(Some(object.clone()));
+        }
+        if listing.truncated {
+            return self
+                .walk_to_leaf(op, gh, repo, path)
+                .map(Some)
+                .map_err(|why| format!("could not verify {path} at {commit}: {why}"));
+        }
+        Err(format!("no readable leaf object for {path} at {commit}"))
+    }
+
+    /// A recursive tree can omit this path. Walk from the pinned root through just its
+    /// ancestors, using object IDs in the API paths so even symlinks and unusual names work.
+    fn walk_to_leaf(
+        &mut self,
+        op: &'static str,
+        gh: &Path,
+        repo: &str,
+        path: &str,
+    ) -> Result<GitObject, String> {
+        let mut sha = self.commit.to_owned();
+        let mut components = path.split('/').peekable();
+        while let Some(component) = components.next() {
+            let tree = self
+                .directories
+                .entry(sha.clone())
+                .or_insert_with(|| GitTree::read(op, gh, repo, &sha, false))
+                .as_ref()
+                .map_err(Clone::clone)?;
+            let is_leaf = components.peek().is_none();
+            let entry = tree
+                .tree
+                .iter()
+                .find(|entry| {
+                    entry.path == component
+                        && if is_leaf {
+                            entry.object.is_leaf()
+                        } else {
+                            entry.object.kind == GitObjectKind::Tree
+                        }
+                })
+                .ok_or_else(|| format!("tree {sha} has no readable entry for {component}"))?;
+            if is_leaf {
+                return Ok(entry.object.clone());
+            }
+            sha.clone_from(&entry.object.sha);
+        }
+        Err("missing leaf path".into())
+    }
+}
+
+impl CompleteDiff<'_> {
+    /// The checked edit lines for `entry`, or why they could not be read.
+    fn patch(&mut self, entry: &FileEntry) -> Result<Vec<u8>, String> {
+        let (op, gh, repo) = (self.op, self.gh, self.repo);
+        let (base, head) = (self.base.commit, self.head.commit);
+        let named = format!("the complete diff {base}...{head}");
+        let sections = self.sections.get_or_insert_with(|| {
+            forge_pr_diff::gh_fetch_diff(op, gh, repo, base, head)
+                .map(|d| split_diff(&d))
+                .map_err(|why| format!("{named} could not be read: {why}"))
+        });
+        let sections = sections.as_ref().map_err(Clone::clone)?;
+        let candidates = sections
+            .get(&entry.filename)
+            .ok_or_else(|| format!("{named} has no section for it"))?;
+        let mut matches = candidates.iter().filter(|f| f.matches_entry(entry));
+        let file = matches.next().ok_or_else(|| {
+            format!("{named} has no {} section with the expected paths", entry.status)
+        })?;
+        if matches.next().is_some() {
+            return Err(format!(
+                "{named} has multiple {} sections with the expected paths",
+                entry.status
+            ));
+        }
+        let edits = file
+            .checked_edits(entry)
+            .map_err(|why| format!("{named} {why}"))?;
+        if edits.is_empty() {
+            // Line totals of +0/-0 also describe binary changes. Only identical objects
+            // or adding/removing an empty blob prove a hunkless section has no edits.
+            let old = self.base.leaf(op, gh, repo, file.old_path.as_deref())?;
+            let new = self.head.leaf(op, gh, repo, file.new_path.as_deref())?;
+            let unchanged = match (old, new) {
+                (Some(old), Some(new)) => old == new,
+                (Some(object), None) | (None, Some(object)) => object.is_empty_blob(),
+                (None, None) => false,
+            };
+            if !unchanged {
+                return Err(format!("{named} has no text hunks for changed file contents"));
+            }
+        }
+        Ok(edits)
     }
 }
 
@@ -1440,23 +2315,22 @@ fn is_sha(s: &str) -> bool {
     s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn json_field(body: &[u8], pointer: &str) -> Result<String, String> {
-    let v: serde_json::Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
-    v.pointer(pointer)
-        .and_then(|s| s.as_str())
-        .filter(|s| is_sha(s))
-        .map(str::to_string)
-        .ok_or_else(|| format!("{pointer} missing"))
-}
-
 fn run(gh: &Path, repo: &str, args: &Args) -> Verdict {
     let pr = args.pr;
     let pr_path = format!("repos/{repo}/pulls/{pr}");
-    let head_sha = || {
-        crate::verdict_equivalence::gh_api_checked(OP, gh, None, &pr_path)
-            .and_then(|b| json_field(&b, "/head/sha").map(|h| (h, b)))
+    let read_pr_shas = || -> Result<(String, String), String> {
+        let body = crate::verdict_equivalence::gh_api_checked(OP, gh, None, &pr_path)?;
+        let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+        let sha = |pointer| {
+            v.pointer(pointer)
+                .and_then(|s| s.as_str())
+                .filter(|s| is_sha(s))
+                .map(str::to_owned)
+                .ok_or_else(|| format!("{pointer} missing"))
+        };
+        Ok((sha("/head/sha")?, sha("/base/sha")?))
     };
-    let (head, body) = match head_sha() {
+    let (head, base) = match read_pr_shas() {
         Ok(v) => v,
         Err(why) => return Verdict::Unreadable(format!("could not read the PR: {why}")),
     };
@@ -1465,10 +2339,6 @@ fn run(gh: &Path, repo: &str, args: &Args) -> Verdict {
             return Verdict::Unreadable(format!("the PR head moved: {head} != {want}"));
         }
     }
-    let base = match json_field(&body, "/base/sha") {
-        Ok(b) => b,
-        Err(why) => return Verdict::Unreadable(format!("could not read the PR base: {why}")),
-    };
     let merge_base = match forge_pr_diff::merge_base(OP, gh, repo, &base, &head) {
         Ok(m) => m,
         Err(why) => return Verdict::Unreadable(format!("could not read the merge base: {why}")),
@@ -1484,21 +2354,35 @@ fn run(gh: &Path, repo: &str, args: &Args) -> Verdict {
             return Verdict::Unreadable("the PR's file list may be truncated".into())
         }
     };
+    let mut complete = CompleteDiff {
+        op: OP,
+        gh,
+        repo,
+        base: DiffSide::new(&merge_base),
+        head: DiffSide::new(&head),
+        sections: None,
+    };
     let verdict = decide_files(
         &entries,
         |f| forge_pr_diff::read_at(OP, gh, repo, f, &merge_base),
         |f| forge_pr_diff::read_at(OP, gh, repo, f, &head),
+        |e| complete.patch(e),
     );
-    // The file list is read live; a push while it was read makes it a different PR.
-    match head_sha() {
-        Ok((now, _)) if now == head => verdict,
-        Ok((now, _)) => Verdict::Unreadable(format!("the PR head moved while reading: {now}")),
-        Err(why) => Verdict::Unreadable(format!("could not re-read the PR head: {why}")),
+    // The file list is live, so either endpoint moving can invalidate the pinned comparison.
+    match read_pr_shas() {
+        Ok((now, _)) if now != head => {
+            Verdict::Unreadable(format!("the PR head moved while reading: {now}"))
+        }
+        Ok((_, now)) if now != base => {
+            Verdict::Unreadable(format!("the PR base moved while reading: {base} -> {now}"))
+        }
+        Ok(_) => verdict,
+        Err(why) => Verdict::Unreadable(format!("could not re-read the PR head and base: {why}")),
     }
 }
 
 fn one_line(s: &str) -> String {
-    s.replace(['\n', '\r'], " ")
+    s.replace(char::is_control, " ")
 }
 
 /// Handle `loom-daemon forge grant-widening <pr> [--head SHA] [--repo OWNER/REPO]`. Never

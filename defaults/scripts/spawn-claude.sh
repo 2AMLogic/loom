@@ -1515,12 +1515,14 @@ export CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS
 # Env vars set before `exec` are inherited by the replacing process image, and
 # the harness passes its own environment down to hook subprocesses.
 _loom_print_mode=false
+_reply_role=""
 for _arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
     case "$_arg" in
         -p | --print | --print=* | --prompt | --prompt=*) _loom_print_mode=true; break ;;
     esac
 done
 if [[ "$_loom_print_mode" == "true" ]]; then
+    _reply_role="${LOOM_ROLE:-}"
     export LOOM_HEADLESS_SESSION=1
 
     # --- Headless prompt-cache TTL & static system prompt (issue #17085) ---
@@ -1571,6 +1573,7 @@ if [[ "$_loom_print_mode" == "true" ]]; then
             esac
         done
         _prof_role="$(loom_extract_prompt_role "$_prof_prompt")"
+        _reply_role="${_prof_role:-$_reply_role}"
         _prof_req="$(loom_read_configured_prompt_profile "${WORKSPACE:-$(pwd)}" "$_prof_role")"
         _prof_eff="$(loom_resolve_effective_prompt_profile "$_prof_req" "claude" "$_prof_model" "$_prof_prompt")"
         if [[ "$_prof_eff" == "slim-tools" || "$_prof_eff" == "minimal" || "$_prof_eff" == "freehand" ]]; then
@@ -1955,20 +1958,8 @@ fi
 # shipped default) treats `"${arr[@]}"` on a truly empty array as an
 # unbound-variable error without it.
 #
-# Process-group self-reap scope note (Issue #6192): both branches below end
-# in a plain `exec`, which REPLACES this process's image — nothing is left
-# alive afterward to trap the leaf command's exit and reap any children it
-# leaves behind, so `lib/reap-process-group.sh`'s self-reap cannot be wired in
-# here without restructuring `exec` into a fork+wait, a materially riskier
-# change to this script's signal/tty semantics than this issue's scope
-# justifies. This is not a gap in practice for the primary daemon-dispatch
-# path: `sweep_registry::dispatch` appends `--use-wrapper` by default (see
-# `dispatch_appends_use_wrapper_flag`), so daemon-dispatched sweeps take the
-# `USE_WRAPPER` branch into `claude-wrapper.sh`, which already runs `claude`
-# as a managed child (never exec-replaces itself) and carries the self-reap
-# trap directly (see its own header comment). Only a manual/interactive
-# invocation that explicitly omits `--use-wrapper` reaches the raw `exec`
-# below without that backstop.
+# The retry wrapper owns the process-group reap (#6192). Direct launches
+# preserve the caller's process group, including when they capture a reply.
 #
 # Proxied containment (#8697) dispatches first: the host-selected token is in
 # CLAUDE_CODE_OAUTH_TOKEN now, and `worker proxy-exec` overwrites it with a
@@ -2023,21 +2014,61 @@ else
     }
 fi
 loom_sandbox_wrap "$WORKSPACE" || exit $?
+# Record the mode the CLI will use. Text replies may themselves contain JSON.
+_output_format=text
+_next_is_format=false
+for _arg in ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"}; do
+    if [[ "$_next_is_format" == "true" ]]; then
+        _output_format="$_arg"
+        _next_is_format=false
+        continue
+    fi
+    case "$_arg" in
+        --output-format) _next_is_format=true ;;
+        --output-format=*) _output_format="${_arg#*=}" ;;
+        --) break ;;
+    esac
+done
+case "$_output_format" in
+    text|json|stream-json) ;;
+    *) _output_format=unknown ;;
+esac
+unset LOOM_CLAUDE_REPLY_ID LOOM_CLAUDE_CAPTURE_BIN
+_capture_bin=""
+if [[ "$_reply_role" == champion && "$_output_format" == text ]]; then
+    # requires-daemon: session-exec optional — older installs still launch Claude and write the ordinary text log.
+    _capture_bin="$(loom_resolve_self_daemon_bin)"
+    if [[ -n "$_capture_bin" ]] && "$_capture_bin" session-exec capture-claude --help >/dev/null 2>&1; then
+        # One id per launch, including all its wrapper retries. Only a
+        # successful CLI attempt writes the matching record.
+        _capture_id="$$-$RANDOM-$RANDOM-$RANDOM"
+    else
+        _capture_bin=""
+    fi
+fi
 if [[ "$USE_WRAPPER" == "true" ]]; then
     _wrapper="${WORKSPACE}/.loom/scripts/claude-wrapper.sh"
     if [[ ! -x "$_wrapper" ]]; then
         log_error "Cannot find executable claude-wrapper.sh at $_wrapper"
         exit 1
     fi
+    export LOOM_CLAUDE_OUTPUT_FORMAT="$_output_format"
+    if [[ -n "$_capture_bin" ]]; then
+        export LOOM_CLAUDE_CAPTURE_BIN="$_capture_bin" LOOM_CLAUDE_REPLY_ID="$_capture_id"
+    fi
     exec ${SLEEP_INHIBIT_WRAP[@]+"${SLEEP_INHIBIT_WRAP[@]}"} ${CPU_QUOTA_WRAP[@]+"${CPU_QUOTA_WRAP[@]}"} ${SANDBOX_WRAP[@]+"${SANDBOX_WRAP[@]}"} "$_wrapper" "${PASSTHROUGH_ARGS[@]}"
 fi
 
-# Default: exec the `claude` CLI directly.
+# Direct dispatch, with reply capture when available.
 if ! command -v claude >/dev/null 2>&1; then
     log_error "'claude' command not found in PATH."
     log_error "Install Claude Code or pass --use-wrapper to invoke claude-wrapper.sh."
     exit 127
 fi
-echo "# LOOM_CLI_START runtime=claude" >&2
 unset LOOM_CLAUDE_SESSION_ID # #10830: pinned via --session-id above; must not reach nested spawns
+if [[ -n "$_capture_bin" ]]; then
+    exec ${SLEEP_INHIBIT_WRAP[@]+"${SLEEP_INHIBIT_WRAP[@]}"} ${CPU_QUOTA_WRAP[@]+"${CPU_QUOTA_WRAP[@]}"} ${SANDBOX_WRAP[@]+"${SANDBOX_WRAP[@]}"} \
+        "$_capture_bin" session-exec capture-claude --id "$_capture_id" -- "${PASSTHROUGH_ARGS[@]}"
+fi
+echo "# LOOM_CLI_START runtime=claude output_format=$_output_format" >&2
 exec ${SLEEP_INHIBIT_WRAP[@]+"${SLEEP_INHIBIT_WRAP[@]}"} ${CPU_QUOTA_WRAP[@]+"${CPU_QUOTA_WRAP[@]}"} ${SANDBOX_WRAP[@]+"${SANDBOX_WRAP[@]}"} claude "${PASSTHROUGH_ARGS[@]}"

@@ -292,13 +292,20 @@ fn fixture_capacity_registry(root: &std::path::Path, repo: &str) -> SweepRegistr
         "head": {"ref": "fixture", "sha": "fixture-head"},
         "user": {"login": "fixture"}
     }]);
+    // An old installation can still serve Champion even with Builder work queued.
+    let issues = serde_json::json!([row[0], {
+        "number": 8,
+        "state": "open",
+        "labels": [{"name": "loom:issue"}]
+    }]);
     std::fs::write(
         &gh,
         format!(
             r#"#!/bin/sh
 case "$*" in
   'repo view'*) printf '%s\n' '{repo}' ;;
-  *'/issues?state=open'*|*'/pulls?state=open'*)
+  *'/issues?state=open'*) printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' '{issues}' ;;
+  *'/pulls?state=open'*)
     printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' '{row}' ;;
   *) exit 1 ;;
 esac
@@ -626,6 +633,11 @@ fn fleet_role_capacity_advertises_champion_for_a_healthy_workspace() {
         .excluded
         .iter()
         .any(|item| item.repo == repos[0] && item.reason == "pool_exhausted"));
+    for repo in &repos {
+        assert!(draw.excluded.iter().any(|item| {
+            item.repo == *repo && item.reason == "install_incompatible" && item.count == 1
+        }));
+    }
     let decision = capacity_claim(&heartbeat, &repos[1]);
     eprintln!("mixed pools: {:?}; {drawn:?}; {decision:?}", heartbeat.roles_ok);
     assert!(matches!(decision, ClaimDecision::Granted { .. }), "{decision:?}");
