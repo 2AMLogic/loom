@@ -31,6 +31,10 @@ pub const HOST_EXPORT_LOG_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.host_export.exporters",
     "loom.host_export.queue_depth",
     "loom.host_export.dropped_total",
+    // #16738: queue journal rewrite churn, so a queue that rewrites its whole
+    // file per ack shows up as a rate here instead of in host PSI readings.
+    "loom.host_export.journal_rewrites",
+    "loom.host_export.journal_rewrite_bytes",
     "loom.host_export.last_flush_ok_at",
     // #11530: `opaque_host_id(host)`, the `host-XXXXXXXX` form `loom:lease`
     // comments publish, derived in the OTLP mapping (no wire field).
@@ -61,6 +65,17 @@ pub struct ExporterExport {
     /// acked this process: unknown, never a fabricated time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_flush_ok_at: Option<DateTime<Utc>>,
+    /// Full rewrites of this exporter's queue journal (temp + rename
+    /// replacements of the whole file) since the daemon opened it (#16738),
+    /// and the bytes they wrote. Cumulative for the process, reset by a
+    /// restart: a reader computes a rate between two samples and treats a
+    /// decrease as a reset. An acknowledged batch appends one small record
+    /// and moves neither; a compaction increments both.
+    #[serde(default)]
+    pub journal_rewrites: u64,
+    /// See [`Self::journal_rewrites`].
+    #[serde(default)]
+    pub journal_rewrite_bytes: u64,
 }
 
 /// The `host.export` record.
@@ -83,6 +98,10 @@ pub struct QueueStats {
     pub dropped_total: u64,
     /// The by-reason breakdown behind `dropped_total` (Issue #11527).
     pub dropped_by_reason: BTreeMap<String, u64>,
+    /// Journal rewrites since the daemon opened the queue, and their bytes
+    /// (#16738).
+    pub journal_rewrites: u64,
+    pub journal_rewrite_bytes: u64,
 }
 
 impl HostExportRecord {
@@ -108,6 +127,8 @@ impl HostExportRecord {
                     dropped_total: stats.dropped_total,
                     dropped_by_reason: stats.dropped_by_reason,
                     last_flush_ok_at,
+                    journal_rewrites: stats.journal_rewrites,
+                    journal_rewrite_bytes: stats.journal_rewrite_bytes,
                 }
             })
             .collect();
@@ -122,6 +143,18 @@ impl HostExportRecord {
     #[must_use]
     pub fn queue_depth_sum(&self) -> u64 {
         self.exporters.iter().map(|e| e.queue_depth).sum()
+    }
+
+    /// Sum of journal rewrites across exporters.
+    #[must_use]
+    pub fn journal_rewrites_sum(&self) -> u64 {
+        self.exporters.iter().map(|e| e.journal_rewrites).sum()
+    }
+
+    /// Sum of journal rewrite bytes across exporters.
+    #[must_use]
+    pub fn journal_rewrite_bytes_sum(&self) -> u64 {
+        self.exporters.iter().map(|e| e.journal_rewrite_bytes).sum()
     }
 
     /// Sum of `dropped_total` across exporters.

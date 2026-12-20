@@ -108,6 +108,7 @@ pub(super) fn run(request: Args) -> Result<i32> {
             env,
             child_env,
             stderr_file: None,
+            codex_stdout_id: None,
             command,
         },
         Some(&binding),

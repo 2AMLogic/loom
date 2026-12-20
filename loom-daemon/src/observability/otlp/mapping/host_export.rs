@@ -29,6 +29,8 @@ pub(super) fn log_parts(
         kv_int("loom.host_export.exporters", to_i64(r.exporters.len() as u64)),
         kv_int("loom.host_export.queue_depth", to_i64(r.queue_depth_sum())),
         kv_int("loom.host_export.dropped_total", to_i64(r.dropped_total_sum())),
+        kv_int("loom.host_export.journal_rewrites", to_i64(r.journal_rewrites_sum())),
+        kv_int("loom.host_export.journal_rewrite_bytes", to_i64(r.journal_rewrite_bytes_sum())),
         kv_string("host.lease_id", opaque_host_id(&r.host)),
     ];
     if let Some(at) = r.last_flush_ok_at() {
@@ -53,6 +55,7 @@ mod tests {
 
     #[test]
     fn attributes_are_declared_and_the_collector_keeps_them() {
+        use opentelemetry_proto::tonic::common::v1::any_value::Value;
         const CONFIG: &str =
             include_str!("../../../../../defaults/observability/collector/config.yaml");
         let record = TelemetryRecord::HostExport(HostExportRecord {
@@ -63,11 +66,25 @@ mod tests {
                 queue_depth: 4,
                 dropped_total: 7,
                 dropped_by_reason: [("status_400".to_string(), 7)].into(),
+                journal_rewrites: 3,
+                journal_rewrite_bytes: 1234,
                 last_flush_ok_at: Some(chrono::Utc::now()),
             }],
         });
         let (_, _, _, attributes, body) = log_parts(&record).unwrap();
         assert!(body.contains("\"dropped_total\":7"), "{body}");
+        assert!(
+            body.contains(r#""journal_rewrites":3,"journal_rewrite_bytes":1234"#),
+            "the rewrite counters ride the per-exporter body: {body}"
+        );
+        let int = |key: &str| {
+            attributes
+                .iter()
+                .find(|kv| kv.key == key)
+                .and_then(|kv| kv.value.as_ref()?.value.clone())
+        };
+        assert_eq!(int("loom.host_export.journal_rewrites"), Some(Value::IntValue(3)));
+        assert_eq!(int("loom.host_export.journal_rewrite_bytes"), Some(Value::IntValue(1234)));
         assert!(!body.contains("fact_id_missing_total"), "{body}");
         assert!(
             attributes

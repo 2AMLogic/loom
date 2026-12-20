@@ -92,15 +92,23 @@ fn resolve_post(
     noted.flatten().or_else(read_now)
 }
 
-/// The session's outcome line in its log, read only in its own dispatch's
-/// section of the append-mode per-item log (#14874): text after the next
-/// dispatch header is a later dispatch's, not this step's. A log that never
+/// The session's outcome line in its own dispatch's log evidence (#14874).
+/// Champion uses the shared terminal-reply reader. A log that never
 /// carried a header is a launch-time refusal's whole text (the headerless
 /// fallback [`seat_dirty_line`] exists for); a log whose headers name only
 /// other dispatches supplies no evidence at all.
-fn outcome_line(step: &EndedStep) -> Option<outcome_ledger::StepOutcome> {
+pub(crate) fn outcome_line(step: &EndedStep) -> Option<outcome_ledger::StepOutcome> {
     let text = String::from_utf8_lossy(&std::fs::read(&step.log_path).ok()?).into_owned();
+    let champion = step.role.role_name() == "champion";
+    if champion {
+        let outcome = outcome_ledger::champion_dispatch_line(&text, &step.sweep_id)
+            .and_then(|line| outcome_ledger::parse_champion_reply(&line, step.role, step.item));
+        if let Some((outcome, _)) = outcome {
+            return Some(outcome);
+        }
+    }
     match outcome_ledger::dispatch_section(&text, &step.sweep_id) {
+        outcome_ledger::DispatchSection::Section(section) if champion => seat_dirty_line(section),
         outcome_ledger::DispatchSection::Section(section) => {
             outcome_ledger::parse_outcome_line(section, step.role, step.item)
                 .or_else(|| seat_dirty_line(section))
