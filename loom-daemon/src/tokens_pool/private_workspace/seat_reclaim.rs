@@ -634,13 +634,20 @@ struct VolumeClone {
     entries: Vec<repository::WorktreeEntry>,
 }
 
+struct VolumeInventory {
+    clones: Vec<VolumeClone>,
+    /// Bare repositories and their linked checkouts can contain local work.
+    /// Neither they nor their containing directories are reclaim candidates.
+    protected_paths: BTreeSet<PathBuf>,
+}
+
 /// Every clone of the volume with its recorded repository: the legacy primary
 /// (`repo`, identity at the volume root) and each `work/<slug>` carrying a
 /// `work/.identity/<slug>.json` record. Inspect Git metadata regardless of the
 /// directory name: an unrecorded clone can own a checkout inside a recorded
 /// one. A gitfile is allowed only for a verified registration of a known
 /// clone. An incomplete inventory prevents every worktree removal.
-fn volume_clones(root: &Path, account: &str) -> Result<Vec<VolumeClone>, String> {
+fn volume_inventory(root: &Path, account: &str) -> Result<VolumeInventory, String> {
     use std::io::ErrorKind::{NotADirectory, NotFound};
 
     let mut candidates = vec![(root.join("repo"), Some(root.join("identity.json")), true)];
@@ -674,6 +681,7 @@ fn volume_clones(root: &Path, account: &str) -> Result<Vec<VolumeClone>, String>
     }
 
     let mut clones = Vec::new();
+    let mut protected_paths = BTreeSet::new();
     let mut deferred: Vec<(PathBuf, String)> = Vec::new();
     for (path, identity_record, is_primary) in candidates {
         let rel = relative(root, &path);
@@ -687,6 +695,10 @@ fn volume_clones(root: &Path, account: &str) -> Result<Vec<VolumeClone>, String>
             Err(error) if matches!(error.kind(), NotFound | NotADirectory) => None,
             Err(error) => return Err(stopped_at(&rel, error)),
         };
+        if git_metadata.is_none() && (metadata.is_dir() || metadata.is_symlink()) {
+            protect_bare_repository(&path, &mut protected_paths)
+                .map_err(|error| stopped_at(&rel, error))?;
+        }
         if !is_primary
             && git_metadata
                 .as_ref()
@@ -760,7 +772,36 @@ fn volume_clones(root: &Path, account: &str) -> Result<Vec<VolumeClone>, String>
             return Err(stopped_at(&rel, "checkout missing from its owner's Git registrations"));
         }
     }
-    Ok(clones)
+    Ok(VolumeInventory {
+        clones,
+        protected_paths,
+    })
+}
+
+/// A bare owner has Git's administrative files directly under its root.
+/// Ask Git for its registrations even when the path has no clone identity.
+/// The inventory only uses these paths to protect data from recursive removal.
+fn protect_bare_repository(path: &Path, protected: &mut BTreeSet<PathBuf>) -> anyhow::Result<()> {
+    let head = path.join("HEAD").try_exists()?;
+    let objects = path.join("objects").try_exists()?;
+    // A damaged owner can still hold registrations. Let a failed Git
+    // listing stop the inventory rather than ignoring a missing HEAD.
+    if !(head && objects || (head || objects) && path.join("worktrees").try_exists()?) {
+        return Ok(());
+    }
+    anyhow::ensure!(path.canonicalize()? == path, "bare Git directory is a symlink");
+    let entries = repository::bare_worktree_entries(path)?;
+    anyhow::ensure!(
+        entries.first().is_some_and(|entry| entry.path == path),
+        "Git did not list the bare repository"
+    );
+    for entry in entries {
+        let canonical = entry.path.canonicalize().ok();
+        for registered in std::iter::once(&entry.path).chain(canonical.as_ref()) {
+            protected.extend(registered.ancestors().map(Path::to_path_buf));
+        }
+    }
+    Ok(())
 }
 
 /// Preparation and interrupted removal use reserved, non-ready paths. They
@@ -837,9 +878,12 @@ fn reap_merged_worktrees(
     now: DateTime<Utc>,
     outcome: &mut SeatReclaimOutcome,
 ) -> Result<(Vec<VolumeClone>, BTreeSet<PathBuf>), String> {
-    let clones = volume_clones(root, &args.account)?;
+    let VolumeInventory {
+        clones,
+        protected_paths,
+    } = volume_inventory(root, &args.account)?;
     let mut inventory = Vec::new();
-    let mut checkout_ancestors = BTreeSet::new();
+    let mut checkout_ancestors = protected_paths.clone();
     for clone in &clones {
         let checkouts: Vec<_> = clone
             .entries
@@ -859,7 +903,7 @@ fn reap_merged_worktrees(
             .collect();
         inventory.push((clone, checkouts));
     }
-    let mut surviving_paths = BTreeSet::new();
+    let mut surviving_paths = protected_paths;
     for (recorded, checkouts) in inventory {
         let clone = CloneUnderInspection {
             root,
@@ -1223,45 +1267,36 @@ fn evict_idle_trees(
         // for whole removal once idle past the second window. With that
         // window off it falls through to the tree path, which only ever
         // evicts what the same gates let past.
-        if clone_window > 0 && repository::is_tree_evicted(&canonical) {
+        let remove_whole = clone_window > 0 && repository::is_tree_evicted(&canonical);
+        let (window, preserved, phase) = if remove_whole {
             outcome.clones_scanned += 1;
-            let candidate = CloneRemovalCandidate {
-                root,
-                canonical: &canonical,
-                identity_record: &clone.identity_record,
-                repository: &clone.repository,
-                surviving_paths,
-                rel: &rel,
-            };
-            if let Err(error) = inspect_evicted_clone(&candidate, clone_window, now, outcome) {
+            (clone_window, &mut outcome.clones_preserved, "clone-removal")
+        } else if tree_window > 0 && !entries.is_empty() {
+            outcome.trees_scanned += 1;
+            (tree_window, &mut outcome.trees_preserved, "clone-tree-eviction")
+        } else {
+            continue;
+        };
+        if let Some(reason) = recently_used_reason(&clone.identity_record, &rel, window, now) {
+            preserved.push(reason);
+            continue;
+        }
+        match unclean_reason(root, clone, &rel, surviving_paths, remove_whole) {
+            Ok(Some(reason)) => {
+                preserved.push(reason);
+                continue;
+            }
+            Err(error) => {
                 outcome.clone_inspection_error =
-                    Some(CloneInspectionError::new("clone-removal", &rel, error));
+                    Some(CloneInspectionError::new(phase, &rel, error));
                 break;
             }
-            continue;
+            Ok(None) => {}
         }
-        if entries.is_empty() {
-            // An empty or unborn clone without the eviction marker was never
-            // evicted and is not ours to remove.
-            continue;
-        }
-        if tree_window <= 0 {
-            continue;
-        }
-        outcome.trees_scanned += 1;
-        let candidate = CloneTreeCandidate {
-            root,
-            canonical: &canonical,
-            identity_record: &clone.identity_record,
-            repository: &clone.repository,
-            entries: &entries,
-            surviving_paths,
-            rel: &rel,
-        };
-        if let Err(error) = inspect_clone_tree(&candidate, tree_window, now, outcome) {
-            outcome.clone_inspection_error =
-                Some(CloneInspectionError::new("clone-tree-eviction", &rel, error));
-            break;
+        if remove_whole {
+            remove_clone(&canonical, &clone.identity_record, &rel, outcome);
+        } else {
+            evict_tree(&canonical, &entries, &rel, outcome);
         }
     }
 }
@@ -1274,21 +1309,22 @@ fn evict_idle_trees(
 /// `Err` is a Git inspection failure, which stops the whole pass.
 fn unclean_reason(
     root: &Path,
-    canonical: &Path,
+    clone: &VolumeClone,
     rel: &str,
-    expected_origin: &str,
     surviving_paths: &BTreeSet<PathBuf>,
+    remove_whole: bool,
 ) -> anyhow::Result<Option<String>> {
+    let canonical = &clone.path;
     // A checkout owned by another clone is invisible to this clone's Git
     // listing. Its registration must still protect the containing clone.
     if surviving_paths.contains(canonical)
         || repository::worktree_entries(canonical)?
             .iter()
-            .any(|w| w.path.canonicalize().ok().as_deref() != Some(canonical))
+            .any(|w| w.path.canonicalize().ok().as_deref() != Some(canonical.as_path()))
     {
         return Ok(Some(format!("linked worktree in use ({rel})")));
     }
-    match repository::origin_matches(canonical, expected_origin) {
+    match repository::origin_matches(canonical, &clone.repository) {
         Ok(true) => {}
         Ok(false) => {
             return Ok(Some(format!("clone origin differs from its recorded repository ({rel})")));
@@ -1314,7 +1350,7 @@ fn unclean_reason(
     if repository::has_worktree_private_refs(canonical)? {
         return Ok(Some(format!("worktree-local refs present ({rel})")));
     }
-    if repository::has_unpublished_other_refs(canonical)? {
+    if repository::has_unpublished_refs(canonical, remove_whole)? {
         return Ok(Some(format!("unpublished refs in clone ({rel})")));
     }
     Ok(None)
@@ -1342,39 +1378,7 @@ fn recently_used_reason(
     None
 }
 
-struct CloneTreeCandidate<'a> {
-    root: &'a Path,
-    canonical: &'a Path,
-    identity_record: &'a Path,
-    repository: &'a str,
-    entries: &'a [PathBuf],
-    surviving_paths: &'a BTreeSet<PathBuf>,
-    rel: &'a str,
-}
-
-fn inspect_clone_tree(
-    candidate: &CloneTreeCandidate<'_>,
-    clone_max_age_secs: i64,
-    now: DateTime<Utc>,
-    outcome: &mut SeatReclaimOutcome,
-) -> anyhow::Result<()> {
-    let CloneTreeCandidate {
-        root,
-        canonical,
-        identity_record,
-        repository,
-        entries,
-        surviving_paths,
-        rel,
-    } = *candidate;
-    if let Some(reason) = unclean_reason(root, canonical, rel, repository, surviving_paths)? {
-        outcome.trees_preserved.push(reason);
-        return Ok(());
-    }
-    if let Some(reason) = recently_used_reason(identity_record, rel, clone_max_age_secs, now) {
-        outcome.trees_preserved.push(reason);
-        return Ok(());
-    }
+fn evict_tree(canonical: &Path, entries: &[PathBuf], rel: &str, outcome: &mut SeatReclaimOutcome) {
     match repository::evict_working_tree(canonical, entries) {
         Ok(bytes) => {
             outcome.trees_removed += 1;
@@ -1396,49 +1400,14 @@ fn inspect_clone_tree(
             outcome.trees_failed += 1;
         }
     }
-    Ok(())
 }
 
-/// One tree-evicted additional clone under inspection for whole removal
-/// (#16145): the volume root for the cleanliness gates, the clone's canonical
-/// path, its identity record and its volume-relative path.
-struct CloneRemovalCandidate<'a> {
-    root: &'a Path,
-    canonical: &'a Path,
-    identity_record: &'a Path,
-    repository: &'a str,
-    surviving_paths: &'a BTreeSet<PathBuf>,
-    rel: &'a str,
-}
-
-/// A tree-evicted clone's gates and, when every gate passes, its whole
-/// removal (#16145). The same cleanliness gates as the working-tree eviction
-/// — a stash included, since it lives only in the `.git` this removes — then
-/// the second, longer idle window on the same identity-record timestamp.
-/// Preserve decisions land in `outcome.clones_preserved`; an `Err` is a Git
-/// inspection failure, which stops the whole pass.
-fn inspect_evicted_clone(
-    candidate: &CloneRemovalCandidate<'_>,
-    clone_remove_after_secs: i64,
-    now: DateTime<Utc>,
+fn remove_clone(
+    canonical: &Path,
+    identity_record: &Path,
+    rel: &str,
     outcome: &mut SeatReclaimOutcome,
-) -> anyhow::Result<()> {
-    let CloneRemovalCandidate {
-        root,
-        canonical,
-        identity_record,
-        repository,
-        surviving_paths,
-        rel,
-    } = *candidate;
-    if let Some(reason) = unclean_reason(root, canonical, rel, repository, surviving_paths)? {
-        outcome.clones_preserved.push(reason);
-        return Ok(());
-    }
-    if let Some(reason) = recently_used_reason(identity_record, rel, clone_remove_after_secs, now) {
-        outcome.clones_preserved.push(reason);
-        return Ok(());
-    }
+) {
     match repository::remove_idle_clone(canonical, identity_record) {
         Ok(bytes) => {
             outcome.clones_removed += 1;
@@ -1457,7 +1426,6 @@ fn inspect_evicted_clone(
             outcome.clones_failed += 1;
         }
     }
-    Ok(())
 }
 
 /// The GitHub host and `owner/name` slug of a clone's own repository URL —
@@ -3001,6 +2969,62 @@ mod tests {
     }
 
     #[test]
+    fn bare_owner_protects_its_nested_checkout_without_blocking_other_reviews() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let repo = volume.repo();
+        let tip = raw_git(&repo, &["rev-parse", "HEAD"]);
+        let (host, record, _) = volume.additional_clone("host");
+        let host_tip = raw_git(&host, &["rev-parse", "HEAD"]);
+        let parent = detached_review_checkout(&host, "parent", &host_tip, 99);
+        let child = parent.join(".loom/worktrees/draft");
+        let bare = volume.root.join("work/team.git");
+        raw_git(&repo, &["clone", "--bare", ".", bare.to_str().unwrap()]);
+        raw_git(
+            &bare,
+            &[
+                "worktree",
+                "add",
+                "--lock",
+                "--detach",
+                child.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(child.join("draft"), "local draft").unwrap();
+        ignore_locally(&host, ".loom/worktrees/");
+        let control = detached_review_checkout(&repo, "finished", &tip, 100);
+        let now = Utc::now();
+        set_mtime(&record, now - Duration::days(60));
+
+        let outcome = seat_reclaim(
+            &volume.root,
+            &args(0, 0),
+            &|_, _, _, _| panic!("unexpected branch lookup"),
+            &|_, _, pr, _| {
+                assert_eq!(pr, 100, "the parent of a locked checkout reached the forge");
+                PrAtHead::Merged(merged_days_ago(30))
+            },
+            now,
+        )
+        .unwrap();
+
+        assert!(!outcome.inspection_incomplete(), "{outcome:?}");
+        assert_eq!(outcome.worktrees_removed, 1);
+        assert!(!control.exists());
+        assert!(host.join("fixture").is_file() && record.is_file());
+        assert!(parent.is_dir());
+        assert_eq!(std::fs::read_to_string(child.join("draft")).unwrap(), "local draft");
+        assert!(repository::worktree_entries(&host)
+            .unwrap()
+            .iter()
+            .any(|w| w.path == parent));
+        assert!(repository::worktree_entries(&bare)
+            .unwrap()
+            .iter()
+            .any(|w| w.path == child && w.locked));
+    }
+
+    #[test]
     fn clone_eviction_keeps_foreign_registered_worktrees_after_reaping_its_own() {
         let _fork = super::super::tests::fork_guard();
         for already_evicted in [false, true] {
@@ -3170,7 +3194,10 @@ mod tests {
         std::fs::create_dir(root.path().join("repo")).unwrap();
         std::fs::create_dir_all(root.path().join("work/notes")).unwrap();
         std::fs::write(root.path().join("work/README"), "notes").unwrap();
-        assert!(volume_clones(root.path(), "fixture").unwrap().is_empty());
+        assert!(volume_inventory(root.path(), "fixture")
+            .unwrap()
+            .clones
+            .is_empty());
     }
 
     #[test]
@@ -3964,7 +3991,8 @@ mod tests {
         for phase in ["clone-tree-eviction", "clone-removal"] {
             let volume = Volume::new();
             let removed = volume.worktree("finished", true);
-            let (broken, _, _) = volume.additional_clone("broken");
+            let (broken, record, _) = volume.additional_clone("broken");
+            set_mtime(&record, Utc::now() - Duration::days(60));
             if phase == "clone-removal" {
                 let entries = repository::working_tree_entries(&broken).unwrap();
                 repository::evict_working_tree(&broken, &entries).unwrap();
@@ -7053,7 +7081,7 @@ mod tests {
         ] {
             let (clone, record, remote) = volume.additional_clone(name);
             let tip = raw_git(&clone, &["rev-parse", "HEAD"]);
-            assert!(!repository::has_unpublished_other_refs(&clone).unwrap());
+            assert!(!repository::has_unpublished_refs(&clone, true).unwrap());
             match name {
                 "note" => {
                     raw_git(&clone, &["notes", "add", "-m", "only copy", "HEAD"]);
@@ -7087,7 +7115,7 @@ mod tests {
                 raw_git(&clone, &["push", "origin", "refs/loom/published-blob"]);
             }
             assert_eq!(
-                repository::has_unpublished_other_refs(&clone).unwrap(),
+                repository::has_unpublished_refs(&clone, true).unwrap(),
                 name != "published",
                 "{name}"
             );
@@ -7128,6 +7156,103 @@ mod tests {
                     .contains(&format!("unpublished refs in clone (work/{name})")));
             }
         }
+    }
+
+    #[test]
+    fn whole_clone_removal_rechecks_branch_and_detached_tips_against_live_origin() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        let mut clones = Vec::new();
+        for name in ["branch", "detached", "reachable"] {
+            let (clone, record, remote) = volume.additional_clone(name);
+            raw_git(&remote, &["switch", "-c", "saved-review"]);
+            raw_git(&remote, &["commit", "--allow-empty", "-m", "saved commit"]);
+            let saved = raw_git(&remote, &["rev-parse", "HEAD"]);
+            raw_git(&clone, &["fetch", "origin"]);
+            if name == "detached" {
+                raw_git(&clone, &["switch", "--detach", &saved]);
+            } else {
+                raw_git(&clone, &["branch", "keep-local", &saved]);
+            }
+            ignore_locally(&clone, ".loom/worktrees/");
+            detached_review_checkout(&clone, "finished", &saved, 99);
+            set_mtime(&record, now - Duration::days(60));
+            clones.push((name, clone, record, remote, saved));
+        }
+        let reclaim = || {
+            seat_reclaim(
+                &volume.root,
+                &args(0, 0),
+                &|_, _, _, _| PrAtHead::NoPr,
+                &|_, _, _, _| PrAtHead::Merged(merged_days_ago(30)),
+                now,
+            )
+            .unwrap()
+        };
+        let first = reclaim();
+        assert_eq!((first.worktrees_removed, first.trees_removed), (3, 3), "{first:?}");
+        for (name, clone, _, remote, saved) in &clones {
+            if *name == "reachable" {
+                // A different, live branch contains the older local tip.
+                raw_git(remote, &["switch", "-c", "archive"]);
+                raw_git(remote, &["commit", "--allow-empty", "-m", "later"]);
+                raw_git(clone, &["fetch", "origin"]);
+            } else {
+                raw_git(remote, &["switch", "main"]);
+            }
+            raw_git(remote, &["branch", "-D", "saved-review"]);
+            assert_eq!(raw_git(clone, &["rev-parse", "origin/saved-review"]), *saved);
+        }
+        let second = reclaim();
+        assert_eq!(second.clones_removed, 1, "{second:?}");
+        assert!(!second.clone_inspection_incomplete(), "{second:?}");
+        for (name, clone, record, _, saved) in clones {
+            if name == "reachable" {
+                assert!(!clone.exists() && !record.exists());
+            } else {
+                assert!(record.is_file());
+                let reference = if name == "detached" {
+                    "HEAD"
+                } else {
+                    "refs/heads/keep-local"
+                };
+                assert_eq!(raw_git(&clone, &["rev-parse", reference]), saved);
+            }
+        }
+    }
+
+    #[test]
+    fn recent_clones_do_not_probe_an_unavailable_origin_in_either_window() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        for name in ["recent-tree", "recent-whole", "old-tree", "old-whole"] {
+            let (clone, record, remote) = volume.additional_clone(name);
+            raw_git(&clone, &["tag", "published"]);
+            raw_git(&clone, &["push", "origin", "refs/tags/published"]);
+            if name.ends_with("whole") {
+                let entries = repository::working_tree_entries(&clone).unwrap();
+                repository::evict_working_tree(&clone, &entries).unwrap();
+            }
+            if name.starts_with("old") {
+                set_mtime(&record, now - Duration::days(60));
+            } else {
+                std::fs::rename(&remote, remote.with_extension("offline")).unwrap();
+                set_mtime(&record, now - Duration::hours(1));
+            }
+        }
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 0), &|_, _, _, _| PrAtHead::NoPr, &no_pr, now)
+                .unwrap();
+        assert!(!outcome.clone_inspection_incomplete(), "{outcome:?}");
+        assert_eq!((outcome.trees_scanned, outcome.clones_scanned), (2, 2));
+        assert_eq!((outcome.trees_removed, outcome.clones_removed), (1, 1));
+        let work = volume.root.join("work");
+        assert!(work.join("recent-tree/fixture").is_file());
+        assert!(work.join("recent-whole/.git").is_dir());
+        assert!(repository::is_tree_evicted(&work.join("old-tree")));
+        assert!(!work.join("old-whole").exists());
     }
 
     #[test]
@@ -7298,7 +7423,7 @@ mod tests {
         let registration = repo.join(".git/worktrees/review");
         let back = registration.join("gitdir");
         let original = std::fs::read(&back).unwrap();
-        let clones = volume_clones(&volume.root, "fixture").unwrap();
+        let clones = volume_inventory(&volume.root, "fixture").unwrap().clones;
         assert!(gitfile_owner(&checkout, &clones).is_some());
 
         // A valid-looking registration outside a known clone must never be
@@ -7331,7 +7456,7 @@ mod tests {
             .status()
             .unwrap()
             .success());
-        assert!(volume_clones(&volume.root, "fixture").is_err());
+        assert!(volume_inventory(&volume.root, "fixture").is_err());
     }
 
     /// A clone with a stash keeps its working tree too (#16145: the issue's

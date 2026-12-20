@@ -256,7 +256,9 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   clone stops that inspection, including Git metadata in directories with
   hidden or otherwise invalid clone names. A linked checkout at a top-level
   `work/` path is recognized by its reciprocal Git registration regardless of
-  its name. The PR lookup and clone eviction require the clone's current
+  its name. Bare repositories under `work/` also contribute their checkout
+  registrations. These protect both the checkout and its containing directories.
+  The PR lookup and clone eviction require the clone's current
   origin to match its recorded repository.
   A detached candidate's PR marker must be a local, untracked regular file
   with the format written by `pr-worktree.sh`.
@@ -277,7 +279,8 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   `accounts session recover`), no linked worktree, no stash (#16145), and no
   worktree-local refs. For other refs such as tags, notes and custom refs,
   the pass checks the exact ref name and object ID in one live listing of
-  the recorded origin. An absent, different or unverifiable ref preserves
+  the recorded origin. Both eviction paths check their idle window before
+  contacting the origin. An absent, different or unverifiable ref preserves
   the clone. The same index flag check applies to eviction and whole-clone
   removal. The clone must also host no surviving registered checkout,
   including checkouts registered to other clones. Its recorded
@@ -304,9 +307,10 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   passed to `private-workspace seat-reclaim` as `--clone-remove-after-secs`,
   default `2592000`) — is removed **whole**: `work/<slug>` with its `.git`,
   and its `work/.identity/<slug>.json` record with it. The same cleanliness
-  gates as the tree eviction apply first (no linked worktree, dirty files,
-  unpublished branch, stranded detached commit or stash), so only a clone
-  whose every byte is reproducible from origin goes; a clone with a stash is
+  gates as the tree eviction apply. Before deleting `.git`, the pass also
+  verifies that HEAD and every local branch and origin-tracking tip are
+  reachable from currently advertised origin refs. A stale tracking ref
+  cannot vouch for a deleted or force-pushed branch. A clone with a stash is
   kept whole, where the tree eviction alone would have kept the stash in
   `.git`. Removal renames the clone to `work/.removing-<slug>` first, then
   drops the record, then deletes the directory — so a failure in the last step
