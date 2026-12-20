@@ -398,6 +398,9 @@ volume only grows (#17485). Per the operator ruling of 2026-12-18 the cure is
   submodules and local changes. Scratch reclaim leaves registered worktrees
   and their containing directories for the Git-aware reap. It preserves
   directory candidates if clone or Git registration enumeration is incomplete.
+  Reclaim and finished-PR cleanup during preparation also preserve an enclosing
+  worktree or clone when any clone in the volume has a checkout registered
+  inside it, including in a Git-ignored directory.
 - **Paced.** A walk or opted-in admission reserves the seat's next eligible
   time in `seat-maintenance.json` under the seat lease before the verb runs.
   At completion the full cooldown starts. The workspace that initiated

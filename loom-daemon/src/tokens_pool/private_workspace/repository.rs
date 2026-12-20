@@ -2285,6 +2285,7 @@ fn reap_finished_worktrees(
     has_finished_pr: &dyn Fn(&Path, &str, &str, &str) -> bool,
     reaped: &mut Vec<String>,
 ) -> Result<()> {
+    let mut worktrees = seat_reclaim::VolumeWorktrees::new(root);
     for WorktreeEntry { path, locked } in worktree_entries(repo)? {
         let canonical = path.canonicalize()?;
         if locked || canonical == repo || !canonical.starts_with(root) {
@@ -2297,13 +2298,25 @@ fn reap_finished_worktrees(
             continue;
         }
         let tip = git(&path, &["rev-parse", "HEAD"])?;
-        if has_finished_pr(repo, repository, &branch, tip.trim()) {
-            remove_worktree(repo, &path, true)?;
-            reaped.push(
-                path.to_str()
-                    .map_or_else(|| format!("{path:?}"), str::to_owned),
-            );
+        if !has_finished_pr(repo, repository, &branch, tip.trim()) {
+            continue;
         }
+        match worktrees.contains_descendant(&canonical) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(error) => {
+                // Finished-PR cleanup is optional. Preserve the remaining
+                // checkouts and let preparation run its normal reuse checks.
+                log::warn!("skipping finished worktree removal: cannot verify the volume's registrations: {error:#}");
+                break;
+            }
+        }
+        remove_worktree(repo, &path, true)?;
+        worktrees.worktree_removed(&path);
+        reaped.push(
+            path.to_str()
+                .map_or_else(|| format!("{path:?}"), str::to_owned),
+        );
     }
     Ok(())
 }

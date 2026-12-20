@@ -1801,6 +1801,55 @@ fn session_recover_surfaces_worker_refusals_and_scoped_noops() {
 
 #[test]
 #[serial]
+fn session_recover_refuses_a_non_utf8_name_before_addressing_its_display_twin() {
+    use crate::test_git_helpers::{git_out, run};
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let _fork = super::tests::fork_guard();
+    let env = setup();
+    env.seed_volume();
+    env.seed_container(CONTAINER_ID, true);
+    let volume = tempfile::tempdir().unwrap();
+    let repo = volume.path().join("repo");
+    run(volume.path(), &["init", "-b", "main", "repo"]);
+    run(&repo, &["commit", "--allow-empty", "-m", "initial"]);
+    let original = volume.path().join(OsStr::from_bytes(b"checkout-\xff"));
+    let twin = volume.path().join("checkout-\u{fffd}");
+    assert_eq!(original.to_string_lossy(), twin.to_string_lossy());
+    for (path, draft) in [(&original, "first"), (&twin, "second")] {
+        let result = git_out(
+            &repo,
+            &[
+                "worktree".as_ref(),
+                "add".as_ref(),
+                "--detach".as_ref(),
+                path.as_os_str(),
+            ],
+        );
+        assert!(result.status.success(), "{:?}", result.stderr);
+        std::fs::write(path.join("draft"), draft).unwrap();
+    }
+    let error = session_recover(
+        env.workspace.path(),
+        "alice",
+        RecoverAction::Discard,
+        None,
+        &[],
+        std::slice::from_ref(&original),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("not valid UTF-8"), "{error:#}");
+    assert!(!env
+        .engine()
+        .calls
+        .iter()
+        .any(|args| args.iter().any(|a| a == "recover")));
+    assert_eq!(std::fs::read_to_string(original.join("draft")).unwrap(), "first");
+    assert_eq!(std::fs::read_to_string(twin.join("draft")).unwrap(), "second");
+}
+
+#[test]
+#[serial]
 fn a_worktree_refusal_in_a_second_clone_prevents_any_discard_exec() {
     let env = setup();
     env.seed_volume();
