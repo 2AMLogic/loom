@@ -19,7 +19,7 @@
 # Source this file (do not exec). It uses the caller's `log_info` /
 # `log_warn`. Defines:
 #
-#   loom_agent_scope_wrap <tag> <cli> [--claude-limits] [-p PROP=VALUE ...]
+#   loom_agent_scope_wrap <tag> <cli> <workspace> [--claude-limits] [-p PROP=VALUE ...]
 #       Probes this host for a working `systemd-run --user --scope` and, when
 #       it has one, sets LOOM_AGENT_SCOPE_WRAP to the argv prefix a launcher
 #       prepends to its FINAL exec of the CLI — the terminal-exec wrap
@@ -31,6 +31,8 @@
 #       `<tag>` prefixes the log lines (the launcher's own name, e.g.
 #       `spawn-codex`). `<cli>` is the executable name or path. Claude builds
 #       its scope before choosing its wrapper and passes an empty `<cli>`.
+#       `<workspace>` is the resolved repository root for the memory policy
+#       and peak history, even when the CLI starts in a subdirectory.
 #       `--claude-limits` retains Claude's OOM group and task limit (#17367).
 #       Claude passes its CPUQuota and optional RuntimeMaxSec as additional
 #       `-p PROP=VALUE` arguments.
@@ -94,10 +96,6 @@
 #   LOOM_AGENT_SCOPE=0      Off switch: no scope, one info line. For a host
 #                           on which the wrapper itself misbehaves.
 #   LOOM_AGENT_SCOPE_UNIT   See Naming.
-#   WORKSPACE               The launch's workspace, handed to ram-scope-limit
-#                           as the history key. Falls back to LOOM_WORKSPACE;
-#                           with neither the subcommand applies its own
-#                           default.
 #   LOOM_SYSTEMD_FORCE=1    TEST-ONLY seam owned by lib/systemd-user.sh.
 
 _loom_agent_scope_lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -124,8 +122,8 @@ loom_agent_scope_report() {
 # shellcheck disable=SC2034
 
 loom_agent_scope_wrap() {
-    local tag="$1" cli="$2"
-    shift 2
+    local tag="$1" cli="$2" workspace="$3"
+    shift 3
     local claude_limits=0
     if [[ "${1:-}" == --claude-limits ]]; then
         claude_limits=1
@@ -162,12 +160,9 @@ loom_agent_scope_wrap() {
     # means any non-0/3 exit leaves the scope unlimited, exactly as before.
     # shellcheck source=./locate-daemon-bin.sh
     source "$_loom_agent_scope_lib_dir/locate-daemon-bin.sh"
-    local _workspace="${WORKSPACE:-${LOOM_WORKSPACE:-}}"
-    local _workspace_args=()
-    [[ -n "$_workspace" ]] && _workspace_args=(--workspace "$_workspace")
     local _mem_bin _mem_rc=0 _mem_max_mb
-    _mem_bin="$(loom_locate_daemon_bin "$_workspace" 2>/dev/null || true)"
-    _mem_max_mb="$([[ -n "$_mem_bin" ]] && "$_mem_bin" ram-scope-limit ${_workspace_args[@]+"${_workspace_args[@]}"} --probe)" || _mem_rc=$?
+    _mem_bin="$(loom_locate_daemon_bin "$workspace" 2>/dev/null || true)"
+    _mem_max_mb="$([[ -n "$_mem_bin" ]] && "$_mem_bin" ram-scope-limit --workspace "$workspace" --probe)" || _mem_rc=$?
     local _oom_policy=continue
     if [[ "$claude_limits" == 1 && "$_mem_rc:$_mem_max_mb" == 0:[0-9]* ]]; then
         if systemd-run --user --scope --quiet -p "OOMPolicy=kill" -- true >/dev/null 2>&1; then

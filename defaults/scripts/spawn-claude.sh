@@ -478,7 +478,7 @@ if [[ "${LOOM_SWEEP_CPU_QUOTA:-1}" != "0" ]]; then
         if [[ "$_cpu_wallclock" != "0" ]]; then
             _cpu_quota_props+=(-p "RuntimeMaxSec=${_cpu_wallclock}")
         fi
-        loom_agent_scope_wrap spawn-claude "" --claude-limits "${_cpu_quota_props[@]}"
+        loom_agent_scope_wrap spawn-claude "" "$WORKSPACE" --claude-limits "${_cpu_quota_props[@]}"
     fi
     _cpu_quota_msg="spawn-claude: enforcing CPUQuota=${_cpu_quota_pct}%"
     case "$LOOM_AGENT_SCOPE_OUTCOME" in

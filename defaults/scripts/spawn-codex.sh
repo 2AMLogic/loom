@@ -1445,7 +1445,7 @@ if [[ "$CODEX_SESSION_EXEC" != "true" ]]; then
     if [[ -f "$_agent_scope_lib" ]]; then
         # shellcheck source=./lib/agent-scope.sh
         source "$_agent_scope_lib"
-        loom_agent_scope_wrap "spawn-codex" codex
+        loom_agent_scope_wrap "spawn-codex" codex "$WORKSPACE"
         loom_agent_scope_report "spawn-codex"
         CODEX_INVOKE=(${LOOM_AGENT_SCOPE_WRAP[@]+"${LOOM_AGENT_SCOPE_WRAP[@]}"} "${CODEX_INVOKE[@]}")
         # The unit name is baked into the wrap; left in the environment it

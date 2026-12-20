@@ -294,7 +294,7 @@ LOOM_AGENT_SCOPE_WRAP=()
 if [[ -f "$_SCRIPT_DIR/lib/agent-scope.sh" ]]; then
     # shellcheck source=./lib/agent-scope.sh
     source "$_SCRIPT_DIR/lib/agent-scope.sh"
-    loom_agent_scope_wrap "spawn-generic($RUNTIME_NAME)" "$CLI_BIN"
+    loom_agent_scope_wrap "spawn-generic($RUNTIME_NAME)" "$CLI_BIN" "${WORKSPACE:-$(_resolve_generic_trusted_workspace)}"
     loom_agent_scope_report "spawn-generic($RUNTIME_NAME)"
     # The unit name is baked into the wrap; left in the environment it would
     # make a nested spawn reuse, and collide with, this launch's unit.
@@ -310,36 +310,24 @@ if [[ "$HAS_PROMPT" != "true" ]]; then
     exec ${LOOM_AGENT_SCOPE_WRAP[@]+"${LOOM_AGENT_SCOPE_WRAP[@]}"} "$CLI_BIN" ${CLI_ARGS[@]+"${CLI_ARGS[@]}"}
 fi
 
-# Headless run: neutralize stdin (a dispatched worker's stdin is a pipe
-# nobody writes to; see spawn-codex.sh's "Neutralize stdin" adapter-author
-# lesson in runtime-adapters.md). Captured as a child (not `exec`) so the
-# exit code can still be classified below.
-#
-# Deliberate tier-3 simplification: stdout and stderr are COMBINED (2>&1)
-# before being replayed on this script's stdout. A verified tier-2 adapter
-# must empirically check its stream split (spawn-codex.sh's "Check which
-# stream your runtime's metadata is on" lesson) because a caller pipes its
-# stdout; a tier-3 template has no verified split to preserve, so it makes
-# the conservative choice of never silently dropping half the runtime's
-# output rather than guessing which stream carries what.
+# A headless CLI gets EOF on stdin and a single non-terminal output pipe,
+# even when the caller is at a terminal. Stream both channels to the caller
+# so the launcher never holds the transcript outside the CLI's memory scope.
 set +e
 echo "# LOOM_CLI_START runtime=$RUNTIME_NAME" >&2
-_output="$(${LOOM_AGENT_SCOPE_WRAP[@]+"${LOOM_AGENT_SCOPE_WRAP[@]}"} "$CLI_BIN" ${CLI_ARGS[@]+"${CLI_ARGS[@]}"} </dev/null 2>&1)"
-_exit_code=$?
+${LOOM_AGENT_SCOPE_WRAP[@]+"${LOOM_AGENT_SCOPE_WRAP[@]}"} "$CLI_BIN" ${CLI_ARGS[@]+"${CLI_ARGS[@]}"} </dev/null 2>&1 | cat
+_exit_code=${PIPESTATUS[0]}
 set -e
-printf '%s\n' "$_output"
 
-# --- Error classification (contract point 3: generic-transient fallthrough
-# ONLY — a tier-3 runtime deliberately gets no bespoke pattern table). Passing
-# $RUNTIME_NAME as the provider is safe by construction: classify_error
-# matches no table for an unregistered provider and falls straight through to
-# the shared engine's exit-code-first ordering and generic transients. ---
+# Tier-3 runtimes have no provider pattern table. Their SUCCESS, TIMEOUT and
+# RECOVERABLE categories depend only on exit status (contract point 3).
 _classifier_lib="${_SCRIPT_DIR}/lib/classify-error.sh"
 if [[ -f "$_classifier_lib" ]]; then
     # shellcheck source=./lib/classify-error.sh
     source "$_classifier_lib"
-    _category="$(classify_error "$_output" "$_exit_code" "$RUNTIME_NAME")"
-    printf '# LOOM_TERMINAL_RESULT v=1 provider=%s account=unknown category=%s exit_code=%s\n' \
+    _category="$(classify_error "" "$_exit_code" "$RUNTIME_NAME")"
+    # A CLI can end mid-line and the caller can merge stderr into stdout.
+    printf '\n# LOOM_TERMINAL_RESULT v=1 provider=%s account=unknown category=%s exit_code=%s\n' \
         "$RUNTIME_NAME" "$_category" "$_exit_code" >&2
 fi
 

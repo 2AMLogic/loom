@@ -24,8 +24,9 @@ T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 
 WS="$T/ws"
-mkdir -p "$WS/.loom" "$T/bin"
-echo '{"runtimes": {"containment": {"enabled": false}}}' >"$WS/.loom/config.json"
+git init -q "$WS"
+mkdir -p "$WS/.loom" "$WS/src" "$T/bin"
+echo '{"runtimes":{"containment":{"enabled":false}},"autonomous":{"agentMemoryMax":192}}' >"$WS/.loom/config.json"
 ln -s "$SCRIPTS_DIR" "$WS/.loom/scripts"
 
 source "$SCRIPTS_DIR/tests/lib/require-daemon-bin.sh"
@@ -121,13 +122,15 @@ last_call() { tail -n1 "$SYSTEMD_RUN_LOG"; }
 # generic_headless / generic_interactive [ENV=VALUE ...] -> the launcher's
 # combined output. Drives spawn-generic.sh directly: spawn-generic-launch.sh
 # only resolves the manifest defaults ahead of it (test-spawn-generic-launch.sh).
-generic_headless() {
+generic_headless() (
     reset_logs
-    env "${SCRUB[@]}" LOOM_DAEMON_BIN="$T/bin/loom-daemon" "$@" WORKSPACE="$WS" LOOM_GENERIC_RUNTIME_NAME=aider \
+    cd "$WS/src" || exit 1
+    env -u WORKSPACE -u LOOM_WORKSPACE -u LOOM_DAEMON_WORKSPACE "${SCRUB[@]}" \
+        LOOM_DAEMON_BIN="$T/bin/loom-daemon" "$@" LOOM_GENERIC_RUNTIME_NAME=aider \
         LOOM_GENERIC_CLI_BIN="${GENERIC_CLI_BIN:-fake-cli}" LOOM_GENERIC_PROMPT_FLAG=--message LOOM_SWEEP_NICE=0 \
         PATH="$T/bin:$PATH" \
         "$SCRIPTS_DIR/spawn-generic.sh" -p "${GENERIC_PROMPT:-hi}" 2>&1
-}
+)
 generic_interactive() {
     reset_logs
     env "${SCRUB[@]}" "$@" WORKSPACE="$WS" LOOM_GENERIC_RUNTIME_NAME=aider \
@@ -137,7 +140,7 @@ generic_interactive() {
 }
 
 echo "spawn-generic: per-launch containment scope (#16272)"
-OUT="$(generic_headless STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_SYSTEMD_FORCE=1)"
+OUT="$(generic_headless WORKSPACE="$WS" STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_SYSTEMD_FORCE=1)"
 FINAL="$(last_call)"
 if [[ "$FINAL" == *"-p OOMPolicy=continue"* && "$FINAL" == *"-p MemoryMax=4096M"* \
         && "$FINAL" == *"--unit=loom-agent-"* && "$FINAL" != *"probe"* \
@@ -155,6 +158,12 @@ else bad "outcome log: $OUT"; fi
 if grep -q -- "ram-scope-limit --workspace $WS --probe" "$DAEMON_LOG"; then
     ok "MemoryMax comes from loom-daemon ram-scope-limit, asked for this workspace"
 else bad "ram-scope-limit call: $(cat "$DAEMON_LOG")"; fi
+
+# The caller's cwd may be below the directory containing .loom/config.json.
+OUT="$(generic_headless LOOM_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" LOOM_SYSTEMD_FORCE=1)"
+if [[ "$(last_call)" == *"-p MemoryMax=192M "* && "$OUT" == *"fake-cli ran"* ]]; then
+    ok "a launch from src/ without a workspace override uses the repository's 192 MiB ceiling"
+else bad "subdirectory launch: $(last_call) / $OUT"; fi
 
 # A prompt containing an environment reference must reach the CLI literally.
 # Exercise both scope shapes and a runner too old to accept the opt-out.
