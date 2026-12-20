@@ -166,7 +166,7 @@ pub fn run(mut args: HostArgs) -> Result<i32> {
     // the host process exits. A later admission must prove the old worker idle.
     if result.is_ok()
         && after.as_ref().is_some_and(|s| s["Id"] == job.container_id)
-        && docker::idle(after.as_ref(), &config.container)?
+        && docker::idle(after.as_ref())?
     {
         lease.finish()?;
     }
@@ -206,8 +206,8 @@ pub(crate) fn bind_fallback(
         .context("private session identity changed before launch")?;
     anyhow::ensure!(container_running(&state), "private session stopped before launch");
     docker::validate(&config, &state)?;
-    lease.recover(&config, Some(&state))?;
-    if !lease.idle_for_mutation(&config, Some(&state), None)? {
+    lease.recover(Some(&state))?;
+    if !lease.idle_for_mutation(Some(&state), None)? {
         return Err(AccountBusy("private session is active; retry when it is idle").into());
     }
     authorize_fallback(args, root, &config, &forge_auth::ExecAuth::resolve);

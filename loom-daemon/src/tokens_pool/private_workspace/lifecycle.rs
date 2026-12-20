@@ -681,8 +681,8 @@ fn start_batch(
         }
         docker::validate(&config, state)?;
     }
-    lease.recover(&config, state.as_ref())?;
-    if !lease.idle_for_mutation(&config, state.as_ref(), None)? {
+    lease.recover(state.as_ref())?;
+    if !lease.idle_for_mutation(state.as_ref(), None)? {
         return Err(lease::AccountBusy(
             "session has an unleased worker; stop it before preparing the workspace",
         )
@@ -1046,8 +1046,8 @@ pub fn recover(
     if let Some(state) = &state {
         docker::validate(&config, state)?;
     }
-    lease.recover(&config, state.as_ref())?;
-    if !lease.idle_for_mutation(&config, state.as_ref(), None)? {
+    lease.recover(state.as_ref())?;
+    if !lease.idle_for_mutation(state.as_ref(), None)? {
         bail!("private session has an unleased or unverified worker; not recovering it");
     }
     match &state {
@@ -1266,10 +1266,10 @@ pub fn roll(
     docker::validate(&config, &state)?;
     // A released flock can leave a live worker named in job.json. Defer before
     // stale-lease recovery so its record survives and the next pass retries.
-    if !lease.idle_for_mutation(&config, Some(&state), None)? {
+    if !lease.idle_for_mutation(Some(&state), None)? {
         return Err(lease::AccountBusy(ROLL_BUSY).into());
     }
-    lease.recover(&config, Some(&state))?;
+    lease.recover(Some(&state))?;
     held()?;
     match docker::ensure_image(image) {
         Ok(()) => {}
@@ -1290,10 +1290,7 @@ pub fn roll(
     // the same container, still running, still provably idle.
     let now = docker::inspect(&config.container)?
         .context("private session disappeared while its image roll was prepared")?;
-    if !reports_running(Some(&now))
-        || now["Id"] != state["Id"]
-        || !docker::idle(Some(&now), &config.container)?
-    {
+    if !reports_running(Some(&now)) || now["Id"] != state["Id"] || !docker::idle(Some(&now))? {
         return Err(lease::AccountBusy(ROLL_CHANGED).into());
     }
     held()?;
@@ -1392,7 +1389,7 @@ pub fn session_recover(
     let state = docker::inspect(&config.container)?
         .context("private session is stopped; start it first")?;
     docker::validate(&config, &state)?;
-    if state["State"]["Running"] != true || !lease.idle_for_mutation(&config, Some(&state), None)? {
+    if state["State"]["Running"] != true || !lease.idle_for_mutation(Some(&state), None)? {
         bail!("private session is not running and idle; refuse recover admission");
     }
     // Resolved per exec (an installation token outlives no job), but checked
@@ -1570,7 +1567,7 @@ pub fn rebind(
     let state = docker::inspect(&config.container)?
         .context("private session is stopped; start it first")?;
     docker::validate(&config, &state)?;
-    if state["State"]["Running"] != true || !lease.idle_for_mutation(&config, Some(&state), None)? {
+    if state["State"]["Running"] != true || !lease.idle_for_mutation(Some(&state), None)? {
         return Err(
             lease::AccountBusy("private session is not running and idle; try again later").into()
         );
@@ -1676,12 +1673,12 @@ pub fn stop(workspace: &Path, name: &str, force: bool) -> Result<Status> {
     let lease = lease::Lease::acquire(&dir)?;
     let state = docker::inspect(&config.container)?;
     if state.is_none() {
-        lease.recover(&config, None)?;
+        lease.recover(None)?;
     }
     if let Some(state) = &state {
         docker::validate(&config, state)?;
     }
-    if !force && !docker::idle(state.as_ref(), &config.container)? {
+    if !force && !docker::idle(state.as_ref())? {
         bail!("private session has a surviving worker; wait for cleanup or explicitly use --force");
     }
     // A stop is deliberate, so it stays down: the operator hold is written
@@ -1721,9 +1718,9 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
     let state = docker::inspect(&config.container)?
         .context("private session is stopped; start it first")?;
     docker::validate(&config, &state)?;
-    lease.recover(&config, Some(&state))?;
+    lease.recover(Some(&state))?;
     if state["State"]["Running"] != true
-        || !lease.idle_for_mutation(&config, Some(&state), Some(maintenance.deadline()))?
+        || !lease.idle_for_mutation(Some(&state), Some(maintenance.deadline()))?
     {
         bail!("private session is not running and idle; refuse job admission");
     }
@@ -1795,7 +1792,7 @@ fn run_leased_job(
     })?;
     let after =
         docker::inspect(&config.container)?.context("session disappeared before lease release")?;
-    if after["Id"] != id || !docker::idle(Some(&after), &config.container)? {
+    if after["Id"] != id || !docker::idle(Some(&after))? {
         bail!("worker returned but account idle state is unproven; retain lease for recovery");
     }
     lease.finish()?;
@@ -1898,11 +1895,11 @@ fn seat_reclaim_one(
     *image = state["Config"]["Image"].as_str().map(str::to_owned);
     docker::validate(config, &state).map_err(|e| SeatSkip::Other(e.to_string()))?;
     lease
-        .recover(config, Some(&state))
+        .recover(Some(&state))
         .map_err(|e| SeatSkip::Other(e.to_string()))?;
     if state["State"]["Running"] != true
         || !lease
-            .idle_for_mutation(config, Some(&state), None)
+            .idle_for_mutation(Some(&state), None)
             .map_err(|error| {
                 if error.is::<AccountBusy>() {
                     SeatSkip::NotIdle
@@ -1912,9 +1909,6 @@ fn seat_reclaim_one(
             })?
     {
         return Err(SeatSkip::NotIdle);
-    }
-    if state["Id"].as_str().is_none() {
-        return Err(SeatSkip::Other("container id unavailable".into()));
     }
     let scratch = crate::scratch_reclaim::read_scratch_reclaim_config(workspace);
     let min_interval_secs = crate::scratch_reclaim::resolve_min_interval_secs(&scratch);

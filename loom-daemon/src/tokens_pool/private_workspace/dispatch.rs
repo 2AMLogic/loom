@@ -714,11 +714,11 @@ impl Selection {
         let state = docker::inspect(&config.container)?
             .context("private account session is unavailable (container stopped or missing)")?;
         docker::validate(&config, &state)?;
-        lease.recover(&config, Some(&state))?;
+        lease.recover(Some(&state))?;
         if state["State"]["Running"] != true {
             bail!("private account session is not running; workspace was not claimed");
         }
-        if !lease.idle_for_mutation(&config, Some(&state), Some(window.deadline()))? {
+        if !lease.idle_for_mutation(Some(&state), Some(window.deadline()))? {
             return Err(
                 AccountBusy("private account session is busy; workspace was not claimed").into()
             );

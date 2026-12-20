@@ -1412,29 +1412,12 @@ fn ambiguous_lease_is_durable_and_stopped_container_recovery_retains_last_owner(
     drop(lease);
     let lease = reacquire(root.path());
     assert_eq!(lease::read(root.path()).unwrap().unwrap().owner, "sweep-a");
-    let config = Config {
-        schema_version: 1,
-        account: "a".into(),
-        container: "unused".into(),
-        engine: "engine".into(),
-        docker_desktop: false,
-        repository: "https://example.com/a/b".into(),
-        base: "main".into(),
-        repositories: vec![],
-        volume: "volume".into(),
-        profile: "/external/profile".into(),
-        gh_config: None,
-        gh_gateway: None,
-        session_image: None,
-        extra_mounts: Vec::new(),
-        mirror_binds: Vec::new(),
-    };
     assert!(lease
-        .recover(&config, Some(&serde_json::json!({"Id":"new", "State":{"Running":false}})))
+        .recover(Some(&serde_json::json!({"Id":"new", "State":{"Running":false}})))
         .is_err());
     assert!(lease::read(root.path()).unwrap().is_some());
     lease
-        .recover(&config, Some(&serde_json::json!({"Id":"old", "State":{"Running":false}})))
+        .recover(Some(&serde_json::json!({"Id":"old", "State":{"Running":false}})))
         .unwrap();
     assert!(lease::read(root.path()).unwrap().is_none());
     assert!(root.path().join("last-job.json").exists());

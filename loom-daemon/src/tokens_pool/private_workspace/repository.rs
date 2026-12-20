@@ -1081,6 +1081,23 @@ pub(super) fn ahead_of_origin(repo: &Path, revision: &str) -> Result<u64> {
         .parse::<u64>()
         .context("workspace Git returned a non-numeric ahead count")
 }
+
+/// Before deleting the Git database, check commits reached by every ref,
+/// including tags and other refs outside the branch and detached-HEAD checks.
+pub(super) fn has_unpublished_ref_commits(repo: &Path) -> Result<bool> {
+    let commits = git(
+        repo,
+        &[
+            "--no-replace-objects",
+            "rev-list",
+            "--max-count=1",
+            "--all",
+            "--not",
+            "--remotes=origin",
+        ],
+    )?;
+    Ok(!commits.trim().is_empty())
+}
 /// The clone paths a `recover` call acts on. Unlike `additional_paths` this
 /// never creates anything: a clone that was never materialized has nothing
 /// to recover.

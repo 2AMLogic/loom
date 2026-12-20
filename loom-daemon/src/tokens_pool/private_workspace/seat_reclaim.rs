@@ -1106,7 +1106,11 @@ fn inspect_idle_clone(
     } else if let Some(reason) = worktrees.preserve_reason(&clone.path, RemovalRoot::Clone)? {
         preserved.push(format!("{reason} ({rel})"));
     } else if whole_clone {
-        remove_evicted_clone(&clone.path, &clone.identity_record, &rel, outcome);
+        if repository::has_unpublished_ref_commits(&clone.path)? {
+            preserved.push(format!("unpushed commits on local refs ({rel})"));
+        } else {
+            remove_evicted_clone(&clone.path, &clone.identity_record, &rel, outcome);
+        }
     } else {
         evict_clone_tree(&clone.path, entries, &rel, outcome);
     }
@@ -2514,15 +2518,24 @@ pub(super) fn maintenance_turn(
     if started >= deadline {
         return Ok(MaintenanceTurn::Off);
     }
+    let image = state["Config"]["Image"].as_str();
+    let report_turn = |turn: &MaintenanceTurn, credential_spans| {
+        report(AdmissionReport {
+            account: config.account.clone(),
+            image: image.map(str::to_owned),
+            turn: turn.clone(),
+            elapsed: started.elapsed(),
+            window,
+            credential_spans,
+        });
+    };
     let mut reservation = match reserve_turn(dir, min_interval_secs, TurnSource::Admission) {
         Ok(record) => record,
         Err(SeatSkip::Recent) => return Ok(MaintenanceTurn::Recent),
         Err(skip) => {
-            log::warn!(
-                "private_workspace seat_reclaim: skipping optional maintenance for {}: {skip}",
-                config.account
-            );
-            return Ok(MaintenanceTurn::Failed(skip));
+            let turn = MaintenanceTurn::Failed(skip);
+            report_turn(&turn, Default::default());
+            return Ok(turn);
         }
     };
     let VerbWindows {
@@ -2550,7 +2563,6 @@ pub(super) fn maintenance_turn(
     reservation.admission_probe_only = result
         .as_ref()
         .is_err_and(|error| error.is::<super::docker::AdmissionClockUnavailable>());
-    let image = state["Config"]["Image"].as_str();
     let (turn, refusal) = match result {
         Ok(outcome) => (MaintenanceTurn::Ran(Arc::new(outcome)), None),
         Err(error) => {
@@ -2573,14 +2585,7 @@ pub(super) fn maintenance_turn(
     };
     finish_turn(dir, reservation, turn.token(), min_interval_secs);
 
-    report(AdmissionReport {
-        account: config.account.clone(),
-        image: image.map(str::to_owned),
-        turn: turn.clone(),
-        elapsed: started.elapsed(),
-        window,
-        credential_spans,
-    });
+    report_turn(&turn, credential_spans);
     if let Some(error) = refusal {
         return Err(error);
     }
@@ -5436,6 +5441,49 @@ mod tests {
     #[test]
     fn admission_preserves_a_nested_checkout_during_whole_clone_removal() {
         check_nested_checkout_during_clone_eviction(true);
+    }
+
+    #[test]
+    fn admission_preserves_a_clone_with_an_unpublished_tagged_commit() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let (sibling, record, _) = volume.additional_clone("sibling");
+        raw_git(&sibling, &["switch", "--detach", "origin/main"]);
+        let draft =
+            crate::test_git_helpers::commit_file(&sibling, "draft", "unpublished work", "draft");
+        raw_git(&sibling, &["tag", "-a", "draft", "-m", "keep the draft"]);
+        raw_git(&sibling, &["switch", "--detach", "origin/main"]);
+        let tagged_commit =
+            || raw_git(&sibling, &["rev-parse", "--verify", "refs/tags/draft^{commit}"]);
+        let mut settings = args(0, 0);
+        settings.admission_target = Some("repo".into());
+        let now = Utc::now();
+        let reclaim =
+            || seat_reclaim(&volume.root, &settings, &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
+
+        set_mtime(&record, now - Duration::days(10));
+        let first = reclaim();
+        assert_eq!(first.trees_removed, 1, "{first:?}");
+        assert_eq!(tagged_commit(), draft);
+
+        set_mtime(&record, now - Duration::days(31));
+        let second = reclaim();
+        assert_eq!(second.clones_removed, 0, "{second:?}");
+        assert_eq!(second.clones_preserved, ["unpushed commits on local refs (work/sibling)"]);
+        assert_eq!(tagged_commit(), draft);
+        assert!(record.is_file());
+
+        raw_git(
+            &sibling,
+            &[
+                "push",
+                "origin",
+                "refs/tags/draft^{commit}:refs/heads/saved-draft",
+            ],
+        );
+        raw_git(&sibling, &["fetch", "origin"]);
+        let published = reclaim();
+        assert_eq!(published.clones_removed, 1, "{published:?}");
     }
 
     #[test]

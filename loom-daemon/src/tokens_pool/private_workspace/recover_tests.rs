@@ -5620,6 +5620,16 @@ fn a_job_in_flight_is_never_preempted_and_the_queued_job_is_admitted_after_one_t
     assert_eq!(job.owner, "queued-job");
     let turns = seat_reclaim_execs(&env);
     assert_eq!(turns.len(), 1, "exactly one turn");
+    {
+        let engine = env.engine();
+        let exec = &engine.calls[turns[0]];
+        let exec_target = &exec[exec.iter().position(|arg| arg == "loom-daemon").unwrap() - 1];
+        let top = engine.calls[..turns[0]]
+            .iter()
+            .rfind(|args| args[0] == "top")
+            .expect("reclaim requires an idle process list first");
+        assert_eq!(&top[1], exec_target, "idle proof and reclaim must address the same ID");
+    }
     assert!(
         turns[0] < exec_of(&env, "prepare").expect("the target was prepared"),
         "the turn runs before the job's own preparation: {:?}",
@@ -6232,6 +6242,52 @@ fn direct_worker_admission_journals_its_spans_without_an_ops_sink() {
     assert_eq!(spans[0].attributes["loom.seat_reclaim.outcome"], "reclaimed");
     assert_eq!(spans[3].name, SpanName::ReaperRemoval);
     assert_eq!(spans[3].attributes["loom.reaper.removal.path"], "cache/doctor-42");
+}
+
+#[test]
+#[serial_test::serial]
+fn an_admission_with_a_broken_maintenance_record_journals_one_error_and_proceeds() {
+    use crate::env_test_support::EnvGuard;
+    use crate::observability::ops::capture::without_global_sink;
+    use crate::telemetry::trace::{journal::Journal, SpanName};
+
+    let _env_lock = super::super::codex_home_env::lock();
+    let (_runtime, _probe) = admission_env();
+    let _profile = EnvGuard::set("LOOM_CODEX_PROFILE", "alice");
+    let env = admitable();
+    let root = env.workspace.path();
+    configure_admission_export(&env, "http://127.0.0.1:4318");
+    let record = env.dir.join(seat_reclaim::MAINTENANCE);
+    std::fs::write(&record, "{invalid json").unwrap();
+
+    let selected = without_global_sink(|| {
+        dispatch::Selection::prepare_as(
+            root,
+            "codex",
+            None,
+            JobKind::Role,
+            None,
+            "fixture-worker",
+            dispatch::ForgeNeed::Any,
+        )
+    })
+    .unwrap()
+    .unwrap();
+    assert!(selected.lease().is_some());
+    assert!(exec_of(&env, "prepare").is_some());
+    assert!(seat_reclaim_execs(&env).is_empty());
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), "{invalid json");
+
+    let journals: Vec<_> = std::fs::read_dir(root.join(".loom/logs/trace-context"))
+        .expect("an attempted turn must journal its outcome")
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(journals.len(), 1);
+    let spans = Journal::from_path(journals[0].clone()).completed().unwrap();
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].name, SpanName::SeatReclaim);
+    assert_eq!(spans[0].attributes["loom.seat_reclaim.trigger"], "admission");
+    assert_eq!(spans[0].attributes["loom.seat_reclaim.outcome"], "error");
 }
 
 fn admission_trace_spans(receiver: &crate::fleet_dispatch::test_server::TestServer) -> Vec<Value> {

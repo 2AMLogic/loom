@@ -90,17 +90,16 @@ impl Lease {
     /// Operator stop can instead revoke the launch by removing the container.
     pub(super) fn idle_for_mutation(
         &self,
-        config: &Config,
         state: Option<&serde_json::Value>,
         admission_deadline: Option<std::time::Instant>,
     ) -> Result<bool> {
         if docker::settle_previous_maintenance(&self.dir, state, admission_deadline)? {
             return Ok(true);
         }
-        docker::idle(state, &config.container)
+        docker::idle(state)
     }
 
-    pub fn recover(&self, config: &Config, state: Option<&serde_json::Value>) -> Result<()> {
+    pub fn recover(&self, state: Option<&serde_json::Value>) -> Result<()> {
         if let Some(job) = read(&self.dir)? {
             // A different live container is not evidence the original worker
             // died. Same engine + absent old container, or exact idle proof,
@@ -118,7 +117,7 @@ impl Lease {
                     }
                 }
             }
-            if let Some(reason) = docker::idle_refusal(state, &config.container)? {
+            if let Some(reason) = docker::idle_refusal(state)? {
                 bail!(
                     "stale lease still has a surviving or unverified container worker ({reason}); retain lease and workspace"
                 );

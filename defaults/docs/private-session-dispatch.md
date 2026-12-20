@@ -262,10 +262,11 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   default `2592000`) — is removed **whole**: `work/<slug>` with its `.git`,
   and its `work/.identity/<slug>.json` record with it. The same cleanliness
   gates as the tree eviction apply first (no linked worktree, dirty files,
-  unpublished branch, stranded detached commit or stash), so only a clone
-  whose every byte is reproducible from origin goes; a clone with a stash is
-  kept whole, where the tree eviction alone would have kept the stash in
-  `.git`. Removal renames the clone to `work/.removing-<slug>` first, then
+  unpublished branch, stranded detached commit or stash). Whole removal also
+  requires every commit reachable from local refs, including tags, to be
+  reachable from an origin remote-tracking ref. A clone with unpublished
+  ref history is kept whole with the reason `unpushed commits on local refs`.
+  Removal renames the clone to `work/.removing-<slug>` first, then
   drops the record, then deletes the directory — so a failure in the last step
   leaves the seat re-clonable and the next pass finishes the residue (never
   followed through a symlink). It is one `reaper.removal` span (`kind =

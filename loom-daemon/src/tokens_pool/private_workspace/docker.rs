@@ -133,8 +133,12 @@ pub(super) fn inspect_id(id: &str) -> Result<Option<Value>> {
     inspect_id_before(id, None)
 }
 
+fn is_full_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn inspect_id_before(id: &str, deadline: Option<Instant>) -> Result<Option<Value>> {
-    if id.len() != 64 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+    if !is_full_id(id) {
         bail!("lease has an invalid container identity; preserve it for operator recovery");
     }
     let ids = command_before(&["container", "ls", "-aq", "--no-trunc"], deadline)?;
@@ -363,8 +367,8 @@ fn control_mounts(config: &Config) -> Vec<String> {
 
 /// Whether a live session is provably idle, alone. Every other caller wants
 /// the refusal's own clause too, so it goes through [`idle_refusal`].
-pub(super) fn idle(state: Option<&Value>, container: &str) -> Result<bool> {
-    Ok(idle_refusal(state, container)?.is_none())
+pub(super) fn idle(state: Option<&Value>) -> Result<bool> {
+    Ok(idle_refusal(state)?.is_none())
 }
 
 /// Why a live session is NOT provably idle, or `None` when it is. The clause
@@ -372,15 +376,11 @@ pub(super) fn idle(state: Option<&Value>, container: &str) -> Result<bool> {
 /// and its classified state, with an explicit unknown when inspection could
 /// not answer — and it rides the stale-lease refusal on both the admission
 /// path and `roles draw --explain` verbatim (#14943).
-pub(super) fn idle_refusal(state: Option<&Value>, container: &str) -> Result<Option<String>> {
-    idle_refusal_before(state, container, None)
+pub(super) fn idle_refusal(state: Option<&Value>) -> Result<Option<String>> {
+    idle_refusal_before(state, None)
 }
 
-fn idle_refusal_before(
-    state: Option<&Value>,
-    container: &str,
-    deadline: Option<Instant>,
-) -> Result<Option<String>> {
+fn idle_refusal_before(state: Option<&Value>, deadline: Option<Instant>) -> Result<Option<String>> {
     let Some(state) = state else { return Ok(None) };
     if state["State"]["Running"] == false {
         return Ok(None);
@@ -391,6 +391,11 @@ fn idle_refusal_before(
     if state["State"]["Running"] != true {
         return Ok(Some("session container running state is unverified".into()));
     }
+    // A name can move after inspect. Prove the process list of the exact
+    // container whose state and exec records were inspected.
+    let Some(container_id) = state["Id"].as_str().filter(|id| is_full_id(id)) else {
+        return Ok(Some("session container identity is unverified".into()));
+    };
     // Docker never garbage-collects an exec record that was created but never
     // started, so a non-empty `ExecIDs` is NOT by itself a busy proof: each
     // record is inspected, and only a live, pending or unresolvable one
@@ -400,14 +405,13 @@ fn idle_refusal_before(
     // that starts after this check is the same race `docker top` already has
     // against it, and its process still fails the baseline check below.
     if let Some(ids) = state["ExecIDs"].as_array() {
-        let container_id = state["Id"].as_str().unwrap_or_default();
         for id in ids.iter().filter_map(Value::as_str) {
             if let Some(refusal) = exec_record(id, container_id, deadline).refusal(id) {
                 return Ok(Some(refusal));
             }
         }
     }
-    let output = command_before(&["top", container, "-o", "pid,args"], deadline)?;
+    let output = command_before(&["top", container_id, "-o", "pid,args"], deadline)?;
     let processes: Vec<_> = output
         .lines()
         .skip(1)
@@ -480,7 +484,7 @@ impl ExecRecord {
 /// session busy — a stranded seat is recoverable by hand, a guessed-at idle
 /// proof is not.
 fn exec_record(id: &str, container_id: &str, deadline: Option<Instant>) -> ExecRecord {
-    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_full_id(id) {
         return ExecRecord::Unknown("exec id is malformed");
     }
     match exec_inspect_body(id, deadline) {
@@ -1415,7 +1419,7 @@ fn require_reclaim_idle(id: &str, deadline: Instant) -> Result<()> {
             after["Id"] == id && after["State"]["Running"] == true,
             "seat is no longer the inspected running container"
         );
-        if let Some(reason) = idle_refusal_before(Some(after), id, Some(deadline))? {
+        if let Some(reason) = idle_refusal_before(Some(after), Some(deadline))? {
             bail!("{reason}");
         }
         Ok(())
@@ -1570,6 +1574,7 @@ pub(super) fn seat_reclaim(
 ) -> Result<super::seat_reclaim::SeatReclaimOutcome> {
     let id = drive.state["Id"]
         .as_str()
+        .filter(|id| is_full_id(id))
         .context("container id unavailable")?;
     let remaining = drive.deadline.saturating_duration_since(Instant::now());
     let reserve = (remaining / 3).min(Duration::from_secs(2));
@@ -2043,6 +2048,18 @@ mod capabilities_probe_tests {
 #[cfg(test)]
 mod exec_probe_tests {
     use super::*;
+
+    #[test]
+    fn a_running_container_without_a_full_id_cannot_be_proven_idle() {
+        let _fake = fake::install(Box::new(|_| {
+            Ok("PID ARGS\n1 /usr/bin/tini -- /bin/sleep infinity\n2 /bin/sleep infinity\n".into())
+        }));
+        for id in [Value::Null, json!("a".repeat(12)), json!("z".repeat(64))] {
+            let state = json!({"Id": id, "State": {"Running": true}});
+            assert!(!idle(Some(&state)).unwrap(), "{state}");
+        }
+        assert!(fake::seen_env().is_empty(), "unverified identities must not reach Docker");
+    }
 
     #[test]
     fn endpoint_uris_parse_to_openable_transports_only() {
