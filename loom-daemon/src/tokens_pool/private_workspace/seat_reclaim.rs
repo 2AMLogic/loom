@@ -457,8 +457,8 @@ pub(super) fn seat_reclaim(
     let mut outcome = SeatReclaimOutcome::default();
     reclaim_scratch(&root, args.max_age_secs, now, &mut outcome);
     match reap_merged_worktrees(&root, args, pr_at_head, pr_by_number, now, &mut outcome) {
-        Ok((clones, surviving_ancestors)) => {
-            evict_idle_trees(&root, &clones, &surviving_ancestors, args, now, &mut outcome);
+        Ok((clones, surviving_paths)) => {
+            evict_idle_trees(&root, &clones, &surviving_paths, args, now, &mut outcome);
         }
         Err(error) => {
             outcome.inspection_error = Some(error);
@@ -631,45 +631,42 @@ struct VolumeClone {
     repository: String,
     identity_record: PathBuf,
     is_primary: bool,
+    entries: Vec<repository::WorktreeEntry>,
 }
 
 /// Every clone of the volume with its recorded repository: the legacy primary
 /// (`repo`, identity at the volume root) and each `work/<slug>` carrying a
-/// `work/.identity/<slug>.json` record. Skip staging directories and
-/// ordinary files and directories under `work`. A missing, unreadable, or
-/// foreign identity record on an existing clone makes the inventory incomplete.
+/// `work/.identity/<slug>.json` record. Inspect Git metadata regardless of the
+/// directory name: an unrecorded clone can own a checkout inside a recorded
+/// one. A gitfile is allowed only for a verified registration of a known
+/// clone. An incomplete inventory prevents every worktree removal.
 fn volume_clones(root: &Path, account: &str) -> Result<Vec<VolumeClone>, String> {
     use std::io::ErrorKind::{NotADirectory, NotFound};
 
-    let mut candidates = vec![(root.join("repo"), root.join("identity.json"), true)];
+    let mut candidates = vec![(root.join("repo"), Some(root.join("identity.json")), true)];
     let work = root.join("work");
+    match work.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() => {}
+        Err(error) if error.kind() == NotFound => {}
+        Ok(_) => return Err(stopped_at("work", "not a real directory")),
+        Err(error) => return Err(stopped_at("work", error)),
+    }
+    match work.join(".identity").symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() => {}
+        Err(error) if error.kind() == NotFound => {}
+        Ok(_) => return Err(stopped_at("work/.identity", "not a real directory")),
+        Err(error) => return Err(stopped_at("work/.identity", error)),
+    }
     match std::fs::read_dir(&work) {
         Ok(entries) => {
             for entry in entries {
                 let entry = entry.map_err(|error| stopped_at("work", error))?;
                 let name = entry.file_name();
-                let Some(name) = name.to_str() else {
-                    continue;
-                };
-                if !super::safe_segment(name) || name.contains("..") {
-                    // No identity record can name this directory, but a clone
-                    // here may still own registrations the parent check must
-                    // see. Skip only when it holds no Git metadata.
-                    if !name.starts_with('.')
-                        && entry.path().join(".git").symlink_metadata().is_ok()
-                    {
-                        return Err(stopped_at(
-                            &relative(root, &entry.path()),
-                            "clone directory name is not a safe segment",
-                        ));
-                    }
-                    continue;
-                }
-                candidates.push((
-                    entry.path(),
-                    work.join(".identity").join(format!("{name}.json")),
-                    false,
-                ));
+                let identity_record = name
+                    .to_str()
+                    .filter(|name| super::safe_segment(name) && !name.contains(".."))
+                    .map(|name| work.join(".identity").join(format!("{name}.json")));
+                candidates.push((entry.path(), identity_record, false));
             }
         }
         Err(error) if error.kind() == NotFound => {}
@@ -685,32 +682,40 @@ fn volume_clones(root: &Path, account: &str) -> Result<Vec<VolumeClone>, String>
             Err(error) if error.kind() == NotFound => continue,
             Err(error) => return Err(stopped_at(&rel, error)),
         };
+        let git_metadata = match path.join(".git").symlink_metadata() {
+            Ok(metadata) => Some(metadata),
+            Err(error) if matches!(error.kind(), NotFound | NotADirectory) => None,
+            Err(error) => return Err(stopped_at(&rel, error)),
+        };
+        if !is_primary
+            && git_metadata
+                .as_ref()
+                .is_some_and(std::fs::Metadata::is_file)
+        {
+            // The checkout's name is irrelevant. Verify its registration once
+            // every recorded clone is known, before using any clone name rule.
+            deferred.push((path, rel));
+            continue;
+        }
+        let Some(identity_record) = identity_record else {
+            if git_metadata.is_some() && !unregistered_residue(&path) {
+                return Err(stopped_at(&rel, "clone directory name is not a safe segment"));
+            }
+            continue;
+        };
         let Some(repository) = repository::recorded_identity(&identity_record, account)
             .map_err(|error| stopped_at(&rel, error))?
         else {
-            // Even an unrecorded clone can own a worktree inside a candidate.
-            // Skip ordinary files and directories only when there is no .git.
-            match path.join(".git").symlink_metadata() {
-                Err(error) if matches!(error.kind(), NotFound | NotADirectory) => continue,
-                Err(error) => return Err(stopped_at(&rel, error)),
-                Ok(meta) => {
-                    if meta.is_file() {
-                        // Ownership is judged once every recorded clone is known.
-                        deferred.push((path, rel));
-                        continue;
-                    }
-                    return Err(stopped_at(&rel, "clone identity record missing"));
-                }
+            if git_metadata.is_none() {
+                continue;
             }
+            return Err(stopped_at(&rel, "clone identity record missing"));
         };
         // Preparation requires a real clone and private Git directory. Do
         // not inventory another repository through a symlink or a gitfile.
         if !metadata.is_dir()
             || path.canonicalize().ok().as_deref() != Some(&path)
-            || !path
-                .join(".git")
-                .symlink_metadata()
-                .is_ok_and(|metadata| metadata.is_dir())
+            || !git_metadata.is_some_and(|metadata| metadata.is_dir())
         {
             return Err(stopped_at(&rel, "missing or invalid private Git directory"));
         }
@@ -719,59 +724,111 @@ fn volume_clones(root: &Path, account: &str) -> Result<Vec<VolumeClone>, String>
             repository,
             identity_record,
             is_primary,
+            entries: Vec::new(),
         });
     }
+    let mut owned = Vec::new();
     for (path, rel) in deferred {
-        if !gitfile_owned_by(&path, &clones) {
-            return Err(stopped_at(&rel, "clone identity record missing"));
+        let owner = gitfile_owner(&path, &clones)
+            .ok_or_else(|| stopped_at(&rel, "checkout ownership cannot be verified"))?;
+        owned.push((path, rel, owner.path.clone()));
+    }
+    // Read every known clone's registrations once. In addition to the
+    // reciprocal gitfiles, Git itself must list each deferred checkout.
+    for clone in &mut clones {
+        clone.entries = repository::worktree_entries(&clone.path)
+            .map_err(|error| stopped_at(&relative(root, &clone.path), error))?;
+        if !clone
+            .entries
+            .first()
+            .is_some_and(|entry| entry.path.canonicalize().ok().as_deref() == Some(&clone.path))
+        {
+            return Err(stopped_at(
+                &relative(root, &clone.path),
+                "Git did not list its primary checkout",
+            ));
+        }
+    }
+    for (path, rel, owner) in owned {
+        if !clones.iter().any(|clone| {
+            clone.path == owner
+                && clone
+                    .entries
+                    .iter()
+                    .any(|entry| entry.path.canonicalize().ok().as_deref() == Some(path.as_path()))
+        }) {
+            return Err(stopped_at(&rel, "checkout missing from its owner's Git registrations"));
         }
     }
     Ok(clones)
 }
 
-/// Whether `checkout/.git` is a gitfile whose registration lives in an
-/// already-inventoried clone's `.git/worktrees` and points back at it. Such a
-/// checkout is that clone's linked worktree, not a clone of its own.
-fn gitfile_owned_by(checkout: &Path, clones: &[VolumeClone]) -> bool {
-    let Ok(text) = std::fs::read_to_string(checkout.join(".git")) else {
+/// Preparation and interrupted removal use reserved, non-ready paths. They
+/// may be skipped only if their real Git directory holds no registrations.
+fn unregistered_residue(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
-    let Some(gitdir) = text
-        .trim()
-        .strip_prefix("gitdir:")
-        .map(|g| PathBuf::from(g.trim()))
+    let Some(slug) = name
+        .strip_prefix(".cloning-")
+        .or_else(|| name.strip_prefix(repository::REMOVING_PREFIX))
     else {
         return false;
     };
-    let Ok(gitdir) = gitdir.canonicalize() else {
-        return false;
-    };
-    let Ok(back) = std::fs::read_to_string(gitdir.join("gitdir")) else {
-        return false;
-    };
-    let Ok(checkout_git) = checkout.join(".git").canonicalize() else {
-        return false;
-    };
-    if PathBuf::from(back.trim()).canonicalize().ok().as_deref() != Some(&checkout_git) {
+    if !super::safe_segment(slug)
+        || slug.contains("..")
+        || path.canonicalize().ok().as_deref() != Some(path)
+        || !path
+            .join(".git")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir())
+    {
         return false;
     }
-    clones.iter().any(|clone| {
-        clone
-            .path
-            .join(".git")
-            .join("worktrees")
-            .canonicalize()
-            .ok()
-            .is_some_and(|dir| gitdir.parent() == Some(dir.as_path()))
-    })
+    let registrations = path.join(".git/worktrees");
+    match registrations.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(metadata) if metadata.is_dir() => {
+            std::fs::read_dir(registrations).is_ok_and(|mut entries| entries.next().is_none())
+        }
+        _ => false,
+    }
+}
+
+/// Resolve the checkout's reciprocal Git registration. Check that the
+/// registration belongs to a known clone before opening its back-pointer.
+/// Both gitfiles are bounded regular files, even for an invalid checkout.
+fn gitfile_owner<'a>(checkout: &Path, clones: &'a [VolumeClone]) -> Option<&'a VolumeClone> {
+    if checkout.canonicalize().ok().as_deref() != Some(checkout) {
+        return None;
+    }
+    let checkout_git = checkout.join(".git");
+    let text = read_small_regular(&checkout_git, 65536)?;
+    let gitdir = checkout
+        .join(
+            text.strip_prefix("gitdir: ")?
+                .trim_end_matches(['\r', '\n']),
+        )
+        .canonicalize()
+        .ok()?;
+    let owner = clones
+        .iter()
+        .find(|clone| gitdir.parent() == Some(clone.path.join(".git/worktrees").as_path()))?;
+    let back = read_small_regular(&gitdir.join("gitdir"), 65536)?;
+    let registered_gitfile = gitdir
+        .join(back.trim_end_matches(['\r', '\n']))
+        .canonicalize()
+        .ok()?;
+    (registered_gitfile == checkout_git).then_some(owner)
 }
 
 /// Inventory the whole seat before removing any worktree. Git can remove a
 /// clean parent with a linked checkout in an ignored directory, even if the
 /// child is locked or registered to a different clone. A failed listing
 /// therefore stops the pass before any worktree removal can take place.
-/// Return the same clone inventory and the ancestors of all registrations
-/// that survived, so clone eviction cannot undo a worktree's preservation.
+/// Return the same clone inventory and the protected paths of all
+/// registrations that survived, so clone eviction cannot undo a worktree's
+/// preservation.
 fn reap_merged_worktrees(
     root: &Path,
     args: &SeatReclaimArgs,
@@ -784,10 +841,9 @@ fn reap_merged_worktrees(
     let mut inventory = Vec::new();
     let mut checkout_ancestors = BTreeSet::new();
     for clone in &clones {
-        let entries = repository::worktree_entries(&clone.path)
-            .map_err(|error| stopped_at(&relative(root, &clone.path), error))?;
-        let checkouts: Vec<_> = entries
-            .into_iter()
+        let checkouts: Vec<_> = clone
+            .entries
+            .iter()
             .enumerate()
             .map(|(index, entry)| {
                 let canonical = entry.path.canonicalize().ok();
@@ -803,7 +859,7 @@ fn reap_merged_worktrees(
             .collect();
         inventory.push((clone, checkouts));
     }
-    let mut surviving_ancestors = BTreeSet::new();
+    let mut surviving_paths = BTreeSet::new();
     for (recorded, checkouts) in inventory {
         let clone = CloneUnderInspection {
             root,
@@ -816,11 +872,19 @@ fn reap_merged_worktrees(
                 inspect_entry(&clone, &checkout, args, pr_at_head, pr_by_number, now, outcome)
                     .map_err(|error| stopped_at(&checkout.id, error))?;
             if !removed {
-                checkout.add_ancestors(&mut surviving_ancestors);
+                checkout.add_ancestors(&mut surviving_paths);
+                if checkout.entry.path != recorded.path {
+                    surviving_paths.insert(checkout.entry.path.clone());
+                }
+                if let Some(canonical) = &checkout.canonical {
+                    if canonical != &recorded.path {
+                        surviving_paths.insert(canonical.clone());
+                    }
+                }
             }
         }
     }
-    Ok((clones, surviving_ancestors))
+    Ok((clones, surviving_paths))
 }
 
 fn stopped_at(id: &str, error: impl std::fmt::Display) -> String {
@@ -842,29 +906,31 @@ const MANAGED_MARKER: &str = ".loom-managed";
 const MARKER_READ_LIMIT: u64 = 4096;
 const INDEX_FLAGS_REASON: &str = "Git index flags can hide tracked changes";
 
-/// Read only the local regular-file sentinel written by `pr-worktree.sh`.
 /// Follow the bounded control-record read in `export`: a symlink or FIFO
-/// must not turn a read of the sentinel into a read of another resource.
-fn read_managed_pr(path: &Path) -> Option<u64> {
+/// must not turn a read into a read of another resource.
+fn read_small_regular(path: &Path, limit: u64) -> Option<String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
 
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path.join(MANAGED_MARKER))
+        .open(path)
         .ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
     let mut bytes = Vec::new();
-    file.take(MARKER_READ_LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MARKER_READ_LIMIT {
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > limit {
         return None;
     }
-    let text = std::str::from_utf8(&bytes).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+/// Read only the local regular-file sentinel written by `pr-worktree.sh`.
+fn read_managed_pr(path: &Path) -> Option<u64> {
+    let text = read_small_regular(&path.join(MANAGED_MARKER), MARKER_READ_LIMIT)?;
     let number = text
         .strip_prefix(
             "# Loom-managed worktree marker\n# Created by .loom/scripts/pr-worktree.sh\n# PR: ",
@@ -900,13 +966,13 @@ struct CloneUnderInspection<'a> {
     checkout_ancestors: &'a BTreeSet<PathBuf>,
 }
 
-struct RegisteredCheckout {
-    entry: repository::WorktreeEntry,
+struct RegisteredCheckout<'a> {
+    entry: &'a repository::WorktreeEntry,
     canonical: Option<PathBuf>,
     id: String,
 }
 
-impl RegisteredCheckout {
+impl RegisteredCheckout<'_> {
     fn add_ancestors(&self, ancestors: &mut BTreeSet<PathBuf>) {
         // Keep the registered name even if the checkout cannot be resolved,
         // and account for aliases too.
@@ -925,7 +991,7 @@ impl RegisteredCheckout {
 /// registration, so later clone eviction protects all surviving worktrees.
 fn inspect_entry(
     clone: &CloneUnderInspection<'_>,
-    checkout: &RegisteredCheckout,
+    checkout: &RegisteredCheckout<'_>,
     args: &SeatReclaimArgs,
     pr_at_head: &PrLookup<'_>,
     pr_by_number: &PrNumberLookup<'_>,
@@ -1090,7 +1156,7 @@ fn inspect_entry(
 fn evict_idle_trees(
     root: &Path,
     clones: &[VolumeClone],
-    surviving_ancestors: &BTreeSet<PathBuf>,
+    surviving_paths: &BTreeSet<PathBuf>,
     args: &SeatReclaimArgs,
     now: DateTime<Utc>,
     outcome: &mut SeatReclaimOutcome,
@@ -1106,7 +1172,7 @@ fn evict_idle_trees(
         // A removal whose last step failed left `work/.removing-<slug>`
         // behind (#16145); finish it first, so what this pass frees is
         // reported with everything else.
-        let swept = repository::sweep_abandoned_removals(&root.join("work"));
+        let swept = repository::sweep_abandoned_removals(&root.join("work"), surviving_paths);
         if swept > 0 {
             log::debug!(
                 "seat_reclaim: finished an earlier whole-clone removal under {}, freed {}",
@@ -1163,7 +1229,8 @@ fn evict_idle_trees(
                 root,
                 canonical: &canonical,
                 identity_record: &clone.identity_record,
-                surviving_ancestors,
+                repository: &clone.repository,
+                surviving_paths,
                 rel: &rel,
             };
             if let Err(error) = inspect_evicted_clone(&candidate, clone_window, now, outcome) {
@@ -1186,8 +1253,9 @@ fn evict_idle_trees(
             root,
             canonical: &canonical,
             identity_record: &clone.identity_record,
+            repository: &clone.repository,
             entries: &entries,
-            surviving_ancestors,
+            surviving_paths,
             rel: &rel,
         };
         if let Err(error) = inspect_clone_tree(&candidate, tree_window, now, outcome) {
@@ -1208,16 +1276,24 @@ fn unclean_reason(
     root: &Path,
     canonical: &Path,
     rel: &str,
-    surviving_ancestors: &BTreeSet<PathBuf>,
+    expected_origin: &str,
+    surviving_paths: &BTreeSet<PathBuf>,
 ) -> anyhow::Result<Option<String>> {
     // A checkout owned by another clone is invisible to this clone's Git
     // listing. Its registration must still protect the containing clone.
-    if surviving_ancestors.contains(canonical)
+    if surviving_paths.contains(canonical)
         || repository::worktree_entries(canonical)?
             .iter()
             .any(|w| w.path.canonicalize().ok().as_deref() != Some(canonical))
     {
         return Ok(Some(format!("linked worktree in use ({rel})")));
+    }
+    match repository::origin_matches(canonical, expected_origin) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Ok(Some(format!("clone origin differs from its recorded repository ({rel})")));
+        }
+        Err(_) => return Ok(Some(format!("clone origin unreadable ({rel})"))),
     }
     let work = repository::inspect_recoverable_work(root, canonical)?;
     if !work.dirty_worktrees.is_empty() {
@@ -1270,8 +1346,9 @@ struct CloneTreeCandidate<'a> {
     root: &'a Path,
     canonical: &'a Path,
     identity_record: &'a Path,
+    repository: &'a str,
     entries: &'a [PathBuf],
-    surviving_ancestors: &'a BTreeSet<PathBuf>,
+    surviving_paths: &'a BTreeSet<PathBuf>,
     rel: &'a str,
 }
 
@@ -1285,11 +1362,12 @@ fn inspect_clone_tree(
         root,
         canonical,
         identity_record,
+        repository,
         entries,
-        surviving_ancestors,
+        surviving_paths,
         rel,
     } = *candidate;
-    if let Some(reason) = unclean_reason(root, canonical, rel, surviving_ancestors)? {
+    if let Some(reason) = unclean_reason(root, canonical, rel, repository, surviving_paths)? {
         outcome.trees_preserved.push(reason);
         return Ok(());
     }
@@ -1328,7 +1406,8 @@ struct CloneRemovalCandidate<'a> {
     root: &'a Path,
     canonical: &'a Path,
     identity_record: &'a Path,
-    surviving_ancestors: &'a BTreeSet<PathBuf>,
+    repository: &'a str,
+    surviving_paths: &'a BTreeSet<PathBuf>,
     rel: &'a str,
 }
 
@@ -1348,10 +1427,11 @@ fn inspect_evicted_clone(
         root,
         canonical,
         identity_record,
-        surviving_ancestors,
+        repository,
+        surviving_paths,
         rel,
     } = *candidate;
-    if let Some(reason) = unclean_reason(root, canonical, rel, surviving_ancestors)? {
+    if let Some(reason) = unclean_reason(root, canonical, rel, repository, surviving_paths)? {
         outcome.clones_preserved.push(reason);
         return Ok(());
     }
@@ -6955,41 +7035,303 @@ mod tests {
         assert!(tree_record.is_file() && clone_record.is_file());
     }
 
-    /// A note (or any non-branch ref) only this clone holds blocks its removal.
+    /// Reaping the last review checkout must not make the clone's only copy
+    /// of a note, tag annotation, custom ref or blob eligible for deletion.
     #[test]
-    fn an_unpublished_notes_ref_is_unrecoverable_work() {
+    fn evicted_clones_with_unpublished_non_branch_refs_survive() {
         let _fork = super::super::tests::fork_guard();
         let volume = Volume::new();
-        let (clone, _record, _) = volume.additional_clone("notes-clone-11111111");
-        assert!(!repository::has_unpublished_other_refs(&clone).unwrap());
-        raw_git(&clone, &["notes", "add", "-m", "only copy", "HEAD"]);
-        assert!(repository::has_unpublished_other_refs(&clone).unwrap());
-        let reason = unclean_reason(
+        let now = Utc::now();
+        let mut saved = Vec::new();
+        for (name, reference) in [
+            ("note", "refs/notes/commits"),
+            ("tag", "refs/tags/review"),
+            ("changed-tag", "refs/tags/review"),
+            ("blob", "refs/loom/saved"),
+            ("custom", "refs/loom/saved"),
+            ("published", "refs/tags/review"),
+        ] {
+            let (clone, record, remote) = volume.additional_clone(name);
+            let tip = raw_git(&clone, &["rev-parse", "HEAD"]);
+            assert!(!repository::has_unpublished_other_refs(&clone).unwrap());
+            match name {
+                "note" => {
+                    raw_git(&clone, &["notes", "add", "-m", "only copy", "HEAD"]);
+                }
+                "tag" | "changed-tag" | "published" => {
+                    if name == "changed-tag" {
+                        raw_git(&remote, &["tag", "-a", "review", "-m", "remote annotation"]);
+                    }
+                    raw_git(&clone, &["tag", "-a", "review", "-m", "local annotation"]);
+                    if name == "published" {
+                        raw_git(&clone, &["push", "origin", reference]);
+                    }
+                }
+                "blob" => {
+                    let contents = volume._temp.path().join("unpublished-blob");
+                    std::fs::write(&contents, "only in the local clone").unwrap();
+                    let oid = raw_git(&clone, &["hash-object", "-w", contents.to_str().unwrap()]);
+                    raw_git(&clone, &["update-ref", reference, &oid]);
+                }
+                "custom" => {
+                    raw_git(&clone, &["update-ref", reference, &tip]);
+                }
+                _ => unreachable!(),
+            }
+            let oid = raw_git(&clone, &["rev-parse", reference]);
+            if name == "published" {
+                // Even a non-commit ref is recoverable when origin advertises
+                // its exact name and object. Exercise a positive blob control.
+                let blob = raw_git(&clone, &["rev-parse", "HEAD:fixture"]);
+                raw_git(&clone, &["update-ref", "refs/loom/published-blob", &blob]);
+                raw_git(&clone, &["push", "origin", "refs/loom/published-blob"]);
+            }
+            assert_eq!(
+                repository::has_unpublished_other_refs(&clone).unwrap(),
+                name != "published",
+                "{name}"
+            );
+            // An older pass left the tree evicted. The next pass will reap
+            // its last finished review, then another may remove it whole.
+            let entries = repository::working_tree_entries(&clone).unwrap();
+            repository::evict_working_tree(&clone, &entries).unwrap();
+            ignore_locally(&clone, ".loom/worktrees/");
+            let checkout = detached_review_checkout(&clone, "finished", &tip, 99);
+            set_mtime(&record, now - Duration::days(60));
+            saved.push((name, clone, record, reference, oid, checkout));
+        }
+
+        let first = seat_reclaim(
             &volume.root,
-            &clone.canonicalize().unwrap(),
-            "work/x",
-            &BTreeSet::new(),
+            &args_with_windows(0, 0, 0, 0),
+            &|_, _, _, _| panic!("unexpected branch lookup"),
+            &|_, _, _, _| PrAtHead::Merged(merged_days_ago(30)),
+            now,
         )
         .unwrap();
-        assert_eq!(reason.as_deref(), Some("unpublished refs in clone (work/x)"));
+        assert_eq!(first.worktrees_removed, saved.len(), "{first:?}");
+        let second =
+            seat_reclaim(&volume.root, &args(0, 0), &|_, _, _, _| PrAtHead::NoPr, &no_pr, now)
+                .unwrap();
+        assert_eq!(second.clones_scanned, saved.len(), "{second:?}");
+        assert_eq!(second.clones_removed, 1, "{second:?}");
+        assert!(second.clone_inspection_error.is_none(), "{second:?}");
+        for (name, clone, record, reference, oid, checkout) in saved {
+            assert!(!checkout.exists());
+            if name == "published" {
+                assert!(!clone.exists() && !record.exists());
+            } else {
+                assert!(clone.join(".git").is_dir() && record.is_file(), "{name}");
+                assert_eq!(raw_git(&clone, &["rev-parse", reference]), oid, "{name}");
+                assert!(second
+                    .clones_preserved
+                    .contains(&format!("unpublished refs in clone (work/{name})")));
+            }
+        }
     }
 
-    /// A clone directory whose name is not a safe segment, or a gitfile
-    /// checkout owned by a known clone, must not blind or abort the inventory.
     #[test]
-    fn inventory_handles_unsafe_names_and_owned_checkouts() {
+    fn whole_clone_removal_requires_ref_evidence_from_its_recorded_origin() {
         let _fork = super::super::tests::fork_guard();
         let volume = Volume::new();
-        let (clone, _record, _) = volume.additional_clone("inv-clone-11111111");
-        let owned = volume.root.join("work/review");
-        raw_git(&clone, &["worktree", "add", "--detach", owned.to_str().unwrap()]);
-        let clones = volume_clones(&volume.root, "fixture").unwrap();
-        assert!(clones.iter().all(|c| c.path != owned), "owned checkout is not a clone");
+        let (clone, record, remote) = volume.additional_clone("review");
+        let now = Utc::now();
+        raw_git(&clone, &["tag", "-a", "review", "-m", "annotation"]);
+        raw_git(&clone, &["push", "origin", "refs/tags/review"]);
+        let entries = repository::working_tree_entries(&clone).unwrap();
+        repository::evict_working_tree(&clone, &entries).unwrap();
+        set_mtime(&record, now - Duration::days(60));
+        let moved = volume._temp.path().join("moved-remote");
+        std::fs::rename(&remote, &moved).unwrap();
 
-        let spaced = volume.root.join("work/Review Project");
-        std::fs::create_dir_all(spaced.join(".git")).unwrap();
-        let error = volume_clones(&volume.root, "fixture").err().unwrap();
-        assert!(error.contains("not a safe segment"), "{error}");
+        let reclaim = || {
+            seat_reclaim(&volume.root, &args(0, 0), &|_, _, _, _| PrAtHead::NoPr, &no_pr, now)
+                .unwrap()
+        };
+        let unreadable = reclaim();
+        assert_eq!(unreadable.clones_removed, 0);
+        assert!(unreadable.clone_inspection_error.is_some(), "{unreadable:?}");
+        assert!(clone.join(".git").is_dir() && record.is_file());
+
+        raw_git(&clone, &["remote", "set-url", "origin", moved.to_str().unwrap()]);
+        let changed = reclaim();
+        assert_eq!(changed.clones_removed, 0);
+        assert_eq!(
+            changed.clones_preserved,
+            ["clone origin differs from its recorded repository (work/review)"]
+        );
+        assert!(clone.join(".git").is_dir() && record.is_file());
+    }
+
+    /// A top-level linked checkout belongs to its registered owner regardless
+    /// of the directory name. Report each lock and reap a separate control.
+    #[test]
+    fn inventory_recognizes_owned_checkouts_before_clone_name_rules() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let repo = volume.repo();
+        let tip = raw_git(&repo, &["rev-parse", "HEAD"]);
+        let mut locked = Vec::new();
+        for name in [
+            "review",
+            "Review Project",
+            ".review-cache",
+            ".removing-review",
+            ".removing-container/review",
+        ] {
+            let checkout = volume.root.join("work").join(name);
+            raw_git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "--lock",
+                    "--detach",
+                    checkout.to_str().unwrap(),
+                ],
+            );
+            std::fs::write(checkout.join("draft"), "unpublished draft").unwrap();
+            locked.push(checkout);
+        }
+        let control = detached_review_checkout(&repo, "finished", &tip, 99);
+        let outcome = seat_reclaim(
+            &volume.root,
+            &args(0, 0),
+            &|_, _, _, _| panic!("unexpected branch lookup"),
+            &|_, _, _, _| PrAtHead::Merged(merged_days_ago(30)),
+            Utc::now(),
+        )
+        .unwrap();
+        assert!(outcome.inspection_error.is_none(), "{outcome:?}");
+        assert_eq!(outcome.worktrees_scanned, locked.len() + 1);
+        assert_eq!(outcome.worktrees_removed, 1);
+        assert!(!control.exists());
+        let entries = repository::worktree_entries(&repo).unwrap();
+        for checkout in locked {
+            assert_eq!(
+                std::fs::read_to_string(checkout.join("draft")).unwrap(),
+                "unpublished draft"
+            );
+            assert!(entries
+                .iter()
+                .any(|entry| entry.path == checkout && entry.locked));
+            assert!(outcome.checkouts.iter().any(|note| {
+                note.path == relative(&volume.root, &checkout)
+                    && note.reason == "worktree locked (in use)"
+            }));
+        }
+    }
+
+    /// A clone with any unsafe name can own a registered child. The parent
+    /// must stay if the seat cannot verify the complete ownership inventory.
+    #[test]
+    fn inventory_stops_for_unrecorded_owners_regardless_of_name() {
+        use std::os::unix::ffi::OsStringExt;
+        let _fork = super::super::tests::fork_guard();
+        for name in [
+            "Review Project".into(),
+            ".review-cache".into(),
+            ".cloning-review".into(),
+            ".removing-review".into(),
+            std::ffi::OsString::from_vec(b"review-\xff".to_vec()),
+        ] {
+            let volume = Volume::new();
+            let repo = volume.repo();
+            let tip = raw_git(&repo, &["rev-parse", "HEAD"]);
+            let (other, _, _) = volume.additional_clone("other");
+            let hidden = volume.root.join("work").join(&name);
+            std::fs::rename(other, &hidden).unwrap();
+            ignore_locally(&repo, ".loom/worktrees/");
+            let parent = detached_review_checkout(&repo, "parent", &tip, 99);
+            let child = parent.join(".loom/worktrees/draft");
+            raw_git(
+                &hidden,
+                &[
+                    "worktree",
+                    "add",
+                    "--lock",
+                    "--detach",
+                    child.to_str().unwrap(),
+                ],
+            );
+            std::fs::write(child.join("draft"), "unpublished draft").unwrap();
+            assert!(raw_git(&parent, &["status", "--porcelain"]).is_empty());
+            let registrations = raw_git(&hidden, &["worktree", "list", "--porcelain", "-z"]);
+            let registered_child = format!("worktree {}\0", child.display());
+            assert!(
+                registrations
+                    .split("\0\0")
+                    .any(|entry| entry.starts_with(&registered_child)
+                        && entry
+                            .split('\0')
+                            .any(|field| field == "locked" || field.starts_with("locked "))),
+                "{name:?}: {registrations:?}"
+            );
+
+            let outcome = seat_reclaim(
+                &volume.root,
+                &args(0, 0),
+                &|_, _, _, _| panic!("unexpected branch lookup"),
+                &|_, _, _, _| panic!("an incomplete inventory reached the forge"),
+                Utc::now(),
+            )
+            .unwrap();
+            assert!(outcome.inspection_incomplete(), "{name:?}: {outcome:?}");
+            assert_eq!(outcome.worktrees_scanned, 0);
+            assert_eq!(outcome.trees_scanned + outcome.clones_scanned, 0);
+            assert_eq!(std::fs::read_to_string(child.join("draft")).unwrap(), "unpublished draft");
+            assert!(repository::worktree_entries(&repo)
+                .unwrap()
+                .iter()
+                .any(|entry| entry.path == parent));
+            assert_eq!(raw_git(&hidden, &["worktree", "list", "--porcelain", "-z"]), registrations);
+        }
+    }
+
+    #[test]
+    fn checkout_ownership_refuses_unverified_or_unsafe_gitfiles() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let checkout = volume.root.join("work/review");
+        let repo = volume.repo();
+        raw_git(&repo, &["worktree", "add", "--detach", checkout.to_str().unwrap()]);
+        let registration = repo.join(".git/worktrees/review");
+        let back = registration.join("gitdir");
+        let original = std::fs::read(&back).unwrap();
+        let clones = volume_clones(&volume.root, "fixture").unwrap();
+        assert!(gitfile_owner(&checkout, &clones).is_some());
+
+        // A valid-looking registration outside a known clone must never be
+        // opened. This FIFO would block an unbounded read of its back-pointer.
+        let outside = volume._temp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        assert!(Command::new("mkfifo")
+            .arg(outside.join("gitdir"))
+            .status()
+            .unwrap()
+            .success());
+        let gitfile = checkout.join(".git");
+        let original_gitfile = std::fs::read(&gitfile).unwrap();
+        std::fs::write(&gitfile, format!("gitdir: {}\n", outside.display())).unwrap();
+        assert!(gitfile_owner(&checkout, &clones).is_none());
+        std::fs::write(&gitfile, &original_gitfile).unwrap();
+
+        // The reciprocal file must be small, local, regular and exact even
+        // when its containing registration belongs to a known clone.
+        std::fs::write(&back, [original.as_slice(), &vec![b' '; 65536]].concat()).unwrap();
+        assert!(gitfile_owner(&checkout, &clones).is_none());
+        let saved = volume._temp.path().join("saved-gitdir");
+        std::fs::rename(&back, &saved).unwrap();
+        std::fs::write(&saved, &original).unwrap();
+        std::os::unix::fs::symlink(&saved, &back).unwrap();
+        assert!(gitfile_owner(&checkout, &clones).is_none());
+        std::fs::remove_file(&back).unwrap();
+        assert!(Command::new("mkfifo")
+            .arg(&back)
+            .status()
+            .unwrap()
+            .success());
+        assert!(volume_clones(&volume.root, "fixture").is_err());
     }
 
     /// A clone with a stash keeps its working tree too (#16145: the issue's

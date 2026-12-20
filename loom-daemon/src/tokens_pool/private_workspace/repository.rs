@@ -1232,29 +1232,30 @@ pub(super) fn has_worktree_private_refs(path: &Path) -> Result<bool> {
     .is_empty())
 }
 
-/// Whether the Git directory holds a ref outside branches, remote-tracking
-/// refs and the stash (notes, tags, custom namespaces) naming an object that
-/// no remote-tracking ref reaches. Removing the clone would destroy the only
-/// copy. An object that cannot be resolved as a commit is treated as
-/// unrecoverable.
+/// A commit's reachability says nothing about the recoverability of a tag
+/// annotation, a note, a blob, or the ref name itself. For refs outside the
+/// ordinary branch and origin-tracking namespaces, require the exact name
+/// and object ID on the verified origin. One advertisement covers all refs,
+/// including the unpeeled object IDs of annotated tags.
 pub(super) fn has_unpublished_other_refs(path: &Path) -> Result<bool> {
-    let refs = git(path, &["for-each-ref", "--format=%(objectname) %(refname)"])?;
-    for line in refs.lines() {
-        let Some((oid, name)) = line.split_once(' ') else {
-            continue;
-        };
-        if name.starts_with("refs/heads/")
-            || name.starts_with("refs/remotes/")
-            || name == "refs/stash"
-        {
-            continue;
-        }
-        match git(path, &["rev-list", "--max-count=1", oid, "--not", "--remotes"]) {
-            Ok(out) if out.trim().is_empty() => {}
-            _ => return Ok(true),
+    let refs = git(path, &["for-each-ref", "--format=%(objectname)%09%(refname)"])?;
+    let mut other_refs = Vec::new();
+    for reference in refs.lines() {
+        let (_, name) = reference
+            .split_once('\t')
+            .context("workspace Git returned an invalid ref listing")?;
+        if !name.starts_with("refs/heads/") && !name.starts_with("refs/remotes/origin/") {
+            other_refs.push(reference);
         }
     }
-    Ok(false)
+    if other_refs.is_empty() {
+        return Ok(false);
+    }
+    let advertised = git(path, &["ls-remote", "--refs", "origin"])?;
+    let published: std::collections::HashSet<_> = advertised.lines().collect();
+    Ok(other_refs
+        .iter()
+        .any(|reference| !published.contains(reference)))
 }
 
 /// Whether `repo` holds any stash (`refs/stash` reflog non-empty). A stash
@@ -1265,9 +1266,9 @@ pub(super) fn has_stash(repo: &Path) -> Result<bool> {
 }
 
 /// The prefix of the directory an in-progress whole-clone removal moved the
-/// clone to (#16145): `work/.removing-<slug>`. It fails `safe_segment`, so
-/// `seat_reclaim::volume_clones` never enumerates it, and `prepare` only
-/// ever looks at `.cloning-<slug>`.
+/// clone to (#16145): `work/.removing-<slug>`. It is a reserved residue path,
+/// never a ready clone name. Seat reclaim checks it for registrations before
+/// cleanup, and `prepare` only ever looks at `.cloning-<slug>`.
 pub(super) const REMOVING_PREFIX: &str = ".removing-";
 
 /// Remove an additional clone whole, `.git` included, with its identity
@@ -1307,9 +1308,13 @@ pub(super) fn remove_idle_clone(clone: &Path, record: &Path) -> std::io::Result<
 /// every `work/.removing-<slug>` directory under `work`. Such a directory is
 /// only ever written by `remove_idle_clone`, after the clone passed every
 /// idle and cleanliness gate, so its contents are garbage by construction. A
-/// symlink is never followed and never removed; a directory that still cannot
+/// symlink is never followed and never removed, and a surviving registered
+/// checkout protects its containing directory. A directory that still cannot
 /// be deleted is left for the next pass. Returns the bytes freed.
-pub(super) fn sweep_abandoned_removals(work: &Path) -> u64 {
+pub(super) fn sweep_abandoned_removals(
+    work: &Path,
+    protected_paths: &std::collections::BTreeSet<PathBuf>,
+) -> u64 {
     let mut freed = 0;
     let Ok(entries) = std::fs::read_dir(work) else {
         return 0;
@@ -1319,7 +1324,10 @@ pub(super) fn sweep_abandoned_removals(work: &Path) -> u64 {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if !name.starts_with(REMOVING_PREFIX) {
+        let Some(slug) = name.strip_prefix(REMOVING_PREFIX) else {
+            continue;
+        };
+        if !safe_segment(slug) || slug.contains("..") || protected_paths.contains(&entry.path()) {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
