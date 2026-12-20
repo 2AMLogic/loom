@@ -232,6 +232,10 @@ struct QueueState {
     ack_lines: usize,
     /// Live offers at the last disk checkpoint, before any local, buffered changes.
     disk_live: usize,
+    /// The cumulative overflow the journal itself records. It trails
+    /// `overflow` while evictions are buffered and must reach disk even when
+    /// an acknowledgement empties the backlog.
+    disk_overflow: u64,
     /// The journal can accept a checkpoint. Buffered offers form a private suffix.
     file_ready: bool,
     /// The version we last read or wrote under the sibling lock.
@@ -344,6 +348,7 @@ impl QueueState {
             }
         }
         self.disk_live = self.items.len();
+        self.disk_overflow = self.overflow;
         true
     }
 
@@ -806,6 +811,7 @@ impl DurableQueue {
         state.items.back_mut().expect("just appended").buffered = false;
         state.offer_lines += 1;
         state.disk_live = state.items.len();
+        state.disk_overflow = state.overflow;
         state.buffered_evictions = 0;
         if durable {
             sync_counted(&file)?;
@@ -1165,6 +1171,7 @@ impl DurableQueue {
             let mut loaded = replay(&bytes);
             let observed = ObservedJournal::new(file)?;
             state.disk_live = loaded.items.len();
+            state.disk_overflow = loaded.overflow.unwrap_or(0);
             state.pending_trim = loaded.items.len().saturating_sub(self.capacity);
             loaded.items.drain(..state.pending_trim);
             state.capacity_shrink = loaded.capacity_shrink;
@@ -1253,6 +1260,7 @@ impl DurableQueue {
         if state.memory_only() {
             state.items.drain(range);
             state.protected -= protected;
+            self.persist_unrecorded_overflow(state);
             return Ok(());
         }
         self.resolve_legacy_losses(state);
@@ -1275,11 +1283,15 @@ impl DurableQueue {
                 }
             }
             let disk_live = checkpoint.bulk + checkpoint.protected;
-            if disk_live < state.disk_live {
+            // An ack that empties the backlog must still carry an overflow
+            // count the journal has not recorded: the evictions behind it
+            // were buffered and no later offer will write them.
+            if disk_live < state.disk_live || checkpoint.overflow != state.disk_overflow {
                 let record = format!("{}\n", serde_json::json!({ ACK_KEY: checkpoint }));
                 self.append(state, record.as_bytes())?;
                 state.ack_lines += 1;
                 state.disk_live = disk_live;
+                state.disk_overflow = checkpoint.overflow;
                 state.buffered_evictions = 0;
             }
             state.items.drain(..count);
@@ -1302,6 +1314,16 @@ impl DurableQueue {
             }
         }
         Ok(())
+    }
+
+    /// A drained queue has no later write to carry its evictions. Replace
+    /// the journal with a header holding the count while the storage allows.
+    fn persist_unrecorded_overflow(&self, state: &mut QueueState) {
+        if state.items.is_empty() && state.overflow != state.disk_overflow {
+            if let Err(error) = self.rewrite(state, false) {
+                self.warn_io("record overflow", &error);
+            }
+        }
     }
 
     fn append(&self, state: &mut QueueState, line: &[u8]) -> io::Result<std::fs::File> {
@@ -1370,6 +1392,7 @@ impl DurableQueue {
         state.offer_lines = state.items.len();
         state.ack_lines = 0;
         state.disk_live = state.items.len();
+        state.disk_overflow = state.overflow;
         state.file_ready = true;
         state.directory_sync_pending = true;
         state.rewrites += 1;
@@ -2504,6 +2527,35 @@ mod tests {
         queue.ack(2);
         queue.push_durable(envelope(1016)).unwrap();
         assert_eq!(issues(&DurableQueue::open(path, capacity)), (1010..=1016).collect::<Vec<_>>());
+    }
+
+    /// Evictions made while the journal cannot be written must reach disk
+    /// even when the acknowledgement that follows empties the backlog.
+    #[test]
+    fn an_ack_that_drains_the_backlog_still_records_buffered_overflow() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        let queue = DurableQueue::open(path.clone(), 2);
+        for i in 1..=4 {
+            queue.push_durable(envelope(i)).unwrap();
+        }
+        let temporary = path.with_extension(format!("jsonl.tmp-{}", std::process::id()));
+        std::fs::create_dir(&temporary).unwrap();
+        for i in 5..=8 {
+            queue.push(envelope(i));
+        }
+        let live = queue.len();
+        queue.ack(live);
+        queue.push(envelope(9));
+        queue.push(envelope(10));
+        let live = queue.len();
+        queue.ack(live);
+        assert!(queue.is_empty());
+        let before = queue.dropped_by_reason().get("queue_overflow").copied();
+        assert_eq!(before, Some(6));
+        std::fs::remove_dir(temporary).unwrap();
+        let reopened = DurableQueue::open(path, 2);
+        assert_eq!(reopened.dropped_by_reason().get("queue_overflow").copied(), before);
     }
 
     /// A compaction that keeps failing must not let the journal grow without

@@ -86,6 +86,18 @@ pub struct LossLedger {
 struct LedgerCounts {
     persisted: BTreeMap<String, u64>,
     pending: BTreeMap<String, u64>,
+    /// Durable records of the part of `pending` this process wrote ahead of
+    /// waiting for the ledger lock (see [`LossLedger::spill`]).
+    spills: Vec<(PathBuf, BTreeMap<String, u64>)>,
+}
+
+fn sub_counts(counts: &mut BTreeMap<String, u64>, losses: &BTreeMap<String, u64>) {
+    for (reason, count) in losses {
+        if let Some(entry) = counts.get_mut(reason) {
+            *entry = entry.saturating_sub(*count);
+        }
+    }
+    counts.retain(|_, count| *count > 0);
 }
 
 fn add_counts(counts: &mut BTreeMap<String, u64>, losses: &BTreeMap<String, u64>) {
@@ -117,8 +129,41 @@ impl LossLedger {
             counts: Mutex::new(LedgerCounts {
                 persisted,
                 pending: BTreeMap::new(),
+                spills: Vec::new(),
             }),
         }
+        .fold_spilled_on_open()
+    }
+
+    /// Spill files left by a process that exited while waiting for the
+    /// ledger lock. Folded when the lock is free; otherwise the next writer
+    /// does it.
+    fn fold_spilled_on_open(self) -> Self {
+        if self.spill_dir().is_dir() {
+            self.retry_pending();
+            if let Ok(counts) = read_counts(&self.path) {
+                self.lock().persisted = counts;
+            }
+        }
+        self
+    }
+
+    fn spill_dir(&self) -> PathBuf {
+        self.path.with_added_extension("pending")
+    }
+
+    /// Write `losses` to a file of their own before waiting for the ledger
+    /// lock, so a one-shot exporter that exits first still leaves a durable
+    /// record for the next ledger writer to fold exactly once.
+    fn spill(&self, losses: &BTreeMap<String, u64>) -> io::Result<PathBuf> {
+        let dir = self.spill_dir();
+        std::fs::create_dir_all(&dir)?;
+        let id = uuid::Uuid::new_v4();
+        let temporary = dir.join(format!("{id}.tmp"));
+        std::fs::write(&temporary, serde_json::to_vec(losses)?)?;
+        let target = dir.join(format!("{id}.json"));
+        std::fs::rename(temporary, &target)?;
+        Ok(target)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, LedgerCounts> {
@@ -150,9 +195,20 @@ impl LossLedger {
     }
 
     fn try_record_losses(&self, losses: &BTreeMap<String, u64>) -> io::Result<()> {
+        self.try_record_spilled(losses, None)
+    }
+
+    fn try_record_spilled(
+        &self,
+        losses: &BTreeMap<String, u64>,
+        spill: Option<PathBuf>,
+    ) -> io::Result<()> {
         {
             let mut guard = self.lock();
             add_counts(&mut guard.pending, losses);
+            if let Some(path) = spill {
+                guard.spills.push((path, losses.clone()));
+            }
             if guard.pending.is_empty() {
                 return Ok(());
             }
@@ -171,15 +227,24 @@ impl LossLedger {
         if losses.is_empty() {
             return Ok(());
         }
+        // Durable before the first await: the caller may be cancelled, or the
+        // process may exit, while the blocking task waits for a peer's lock.
+        let spill = match self.spill(losses) {
+            Ok(path) => Some(path),
+            Err(error) => {
+                self.warn_write(error);
+                None
+            }
+        };
         let ledger = Arc::clone(self);
         let losses = losses.clone();
-        tokio::task::spawn_blocking(move || ledger.try_record_losses(&losses)).await?
+        tokio::task::spawn_blocking(move || ledger.try_record_spilled(&losses, spill)).await?
     }
 
     /// An earlier write failure can be retried during a snapshot or migration.
     /// Neither operation needs to wait for a peer updating the ledger.
     pub(super) fn retry_pending(&self) {
-        if self.lock().pending.is_empty() {
+        if self.lock().pending.is_empty() && !self.spill_dir().is_dir() {
             return;
         }
         let lock = FileLock::try_lock_exclusive(&self.path.with_added_extension("lock"));
@@ -194,12 +259,58 @@ impl LossLedger {
     // The stable sibling lock covers the read, addition and atomic replacement.
     fn persist_pending(&self, _file_lock: FileLock) -> io::Result<()> {
         let mut guard = self.lock();
-        if !guard.pending.is_empty() {
-            let mut counts = read_counts(&self.path)?;
-            add_counts(&mut counts, &guard.pending);
-            persist(&self.path, &counts)?;
-            guard.persisted = counts;
+        // A peer that held the lock may already have folded our spill; its
+        // count is then in the ledger and must not be added again.
+        let mut owed = guard.pending.clone();
+        for (path, losses) in &guard.spills {
+            if !path.exists() {
+                sub_counts(&mut owed, losses);
+            }
+        }
+        let own: std::collections::HashSet<_> =
+            guard.spills.iter().map(|(path, _)| path.clone()).collect();
+        let mut foreign = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(self.spill_dir()) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_none_or(|ext| ext != "json") || own.contains(&path) {
+                    continue;
+                }
+                match std::fs::read(&path)
+                    .map_err(io::Error::from)
+                    .and_then(|bytes| Ok(serde_json::from_slice::<BTreeMap<String, u64>>(&bytes)?))
+                {
+                    Ok(losses) => foreign.push((path, losses)),
+                    Err(error) => self.warn_write(error),
+                }
+            }
+        }
+        if owed.is_empty() && foreign.is_empty() {
+            for (path, _) in guard.spills.drain(..) {
+                let _ = std::fs::remove_file(path);
+            }
             guard.pending.clear();
+            return Ok(());
+        }
+        let mut counts = read_counts(&self.path)?;
+        add_counts(&mut counts, &owed);
+        for (_, losses) in &foreign {
+            add_counts(&mut counts, losses);
+        }
+        persist(&self.path, &counts)?;
+        guard.persisted = counts;
+        guard.pending.clear();
+        let spilled: Vec<_> = guard.spills.drain(..).map(|(path, _)| path).collect();
+        for path in spilled
+            .into_iter()
+            .chain(foreign.into_iter().map(|(path, _)| path))
+        {
+            // A leftover file would be folded again; report rather than hide it.
+            if let Err(error) = std::fs::remove_file(&path) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    self.warn_write(error);
+                }
+            }
         }
         Ok(())
     }
@@ -345,6 +456,25 @@ mod tests {
         let ledger = LossLedger::open(path.clone());
         ledger.record_losses(&BTreeMap::new());
         assert!(!path.exists());
+    }
+
+    /// A one-shot exporter can exit while a peer holds the ledger lock. The
+    /// receiver's count was spilled first, so the next ledger folds it once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_count_spilled_before_a_lock_wait_survives_the_process_exit() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("q.loss.json");
+        let losses = BTreeMap::from([("status_400".to_string(), 1)]);
+        // What an exporter leaves when it exits while a peer holds the lock.
+        let exited = LossLedger::open(path.clone());
+        exited.spill(&losses).unwrap();
+        drop(exited);
+        let fresh = LossLedger::open(path.clone());
+        assert_eq!(fresh.by_reason(), losses);
+        assert_eq!(read_counts(&path).unwrap(), losses);
+        drop(fresh);
+        assert_eq!(LossLedger::open(path).by_reason(), losses, "folded exactly once");
     }
 
     #[cfg(unix)]
