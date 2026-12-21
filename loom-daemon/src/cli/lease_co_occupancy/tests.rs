@@ -10,8 +10,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::time::Instant;
 use tempfile::TempDir;
 
-use crate::comment_trust::records::AUTHOR_JQ;
+use crate::comment_trust::TrustPolicy;
+use crate::forge_check_claim::parse_lease_rows;
 use crate::forge_identity::{FleetLogins, Roster};
+use serde_json::Value;
 
 const ISSUE: u64 = 5781;
 
@@ -172,40 +174,211 @@ fn fake_gh(dir: &Path, script: &str) -> PathBuf {
     path
 }
 
+/// A fake `gh` that serves the comment listing page by page, the way the
+/// REST API does: `pages/<n>.json` is page `n`, and a page with no file is
+/// empty. A `page-<n>-failed`, `page-<n>-malformed` or `page-<n>-hang`
+/// marker file makes that page fail (exit 1), answer something that is not a
+/// listing, or never answer. Every page number requested is appended to
+/// `pages-read`.
+fn paged_gh(dir: &Path, pages: &[Vec<Value>]) -> PathBuf {
+    fs::create_dir_all(dir.join("pages")).unwrap();
+    for (n, page) in pages.iter().enumerate() {
+        fs::write(
+            dir.join("pages").join(format!("{}.json", n + 1)),
+            serde_json::to_string(page).unwrap(),
+        )
+        .unwrap();
+    }
+    fake_gh(
+        dir,
+        r#"
+for a in "$@"; do case "$a" in *'comments?per_page='*) page="${a##*page=}" ;; esac; done
+printf '%s\n' "$page" >> pages-read
+[ ! -f "page-$page-failed" ] || { echo 'HTTP 502' >&2; exit 1; }
+[ ! -f "page-$page-malformed" ] || { printf 'not a listing'; exit 0; }
+[ ! -f "page-$page-hang" ] || exec sleep 30
+if [ -f "pages/$page.json" ]; then cat "pages/$page.json"; else echo '[]'; fi
+"#,
+    )
+}
+
+fn read(dir: &Path, gh: &Path, timeout: Duration) -> Option<Vec<LeaseRow>> {
+    read_rows(gh, dir, ISSUE, timeout, &policy())
+}
+
+fn pages_read(dir: &Path) -> Vec<usize> {
+    fs::read_to_string(dir.join("pages-read"))
+        .unwrap()
+        .lines()
+        .map(|l| l.parse().unwrap())
+        .collect()
+}
+
 #[test]
 fn read_rows_parses_a_successful_gh_read() {
     let dir = TempDir::new().unwrap();
-    let gh = fake_gh(
-        dir.path(),
-        &format!("printf '%s\\n' '{}'\n", row("<!-- loom:lease host=h sweep=s -->", FLEET_APP)),
-    );
-    let rows = read_rows(&gh, dir.path(), ISSUE, Duration::from_secs(10), &policy()).unwrap();
+    let gh = paged_gh(dir.path(), &[vec![lease_comment("h", "s", FLEET_APP)]]);
+    let rows = read(dir.path(), &gh, Duration::from_secs(10)).unwrap();
     assert_eq!(rows.len(), 1);
+    assert!(rows[0]
+        .body
+        .starts_with("<!-- loom:lease host=h sweep=s -->"));
+    assert_eq!(pages_read(dir.path()), [1], "a short first page is the whole listing");
 }
 
 #[test]
 fn read_rows_is_none_when_gh_fails() {
     let dir = TempDir::new().unwrap();
-    let gh = fake_gh(dir.path(), "echo 'HTTP 502' >&2\nexit 1\n");
-    assert!(read_rows(&gh, dir.path(), ISSUE, Duration::from_secs(10), &policy()).is_none());
+    let gh = paged_gh(dir.path(), &[ordinary(1)]);
+    fs::write(dir.path().join("page-1-failed"), "").unwrap();
+    assert!(read(dir.path(), &gh, Duration::from_secs(10)).is_none());
 }
 
 #[test]
 fn read_rows_is_none_when_gh_is_missing() {
     let dir = TempDir::new().unwrap();
     let missing = dir.path().join("no-such-gh");
-    assert!(read_rows(&missing, dir.path(), ISSUE, Duration::from_secs(10), &policy()).is_none());
+    assert!(read(dir.path(), &missing, Duration::from_secs(10)).is_none());
 }
 
 #[test]
 fn read_rows_gives_up_at_its_deadline() {
     let dir = TempDir::new().unwrap();
-    let gh = fake_gh(dir.path(), "sleep 30\n");
+    let gh = paged_gh(dir.path(), &[ordinary(1)]);
+    fs::write(dir.path().join("page-1-hang"), "").unwrap();
     let start = Instant::now();
-    assert!(read_rows(&gh, dir.path(), ISSUE, Duration::from_millis(300), &policy()).is_none());
+    assert!(read(dir.path(), &gh, Duration::from_millis(300)).is_none());
     assert!(
         start.elapsed() < Duration::from_secs(10),
         "a hung read must not stall worktree.sh"
+    );
+}
+
+// ---- #17520: the walk does not depend on `gh --paginate` or a Link header ----
+
+#[test]
+fn read_rows_reads_past_a_full_first_page_of_ordinary_comments() {
+    // The 2AMLogic/sg13g2-lc-pll#97 shape: 100 ordinary comments, then the
+    // lease record. A `--jq` projection of page 1 would be empty, which is
+    // exactly what the old reader took for "no record on the issue".
+    let dir = TempDir::new().unwrap();
+    let gh = paged_gh(
+        dir.path(),
+        &[
+            ordinary(PER_PAGE),
+            vec![
+                comment("a reply", FLEET_APP),
+                lease_comment("h", "s", FLEET_APP),
+            ],
+        ],
+    );
+    let rows = read(dir.path(), &gh, Duration::from_secs(10)).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]
+        .body
+        .starts_with("<!-- loom:lease host=h sweep=s -->"));
+    assert_eq!(pages_read(dir.path()), [1, 2]);
+}
+
+#[test]
+fn read_rows_reads_a_listing_that_is_an_exact_multiple_to_its_empty_page() {
+    let dir = TempDir::new().unwrap();
+    let mut last = ordinary(PER_PAGE - 1);
+    last.push(lease_comment("h", "s", FLEET_APP));
+    let gh = paged_gh(dir.path(), &[ordinary(PER_PAGE), last]);
+    let rows = read(dir.path(), &gh, Duration::from_secs(10)).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        pages_read(dir.path()),
+        [1, 2, 3],
+        "a full last page needs the empty one after it"
+    );
+}
+
+#[test]
+fn read_rows_keeps_records_and_yields_from_different_pages() {
+    let dir = TempDir::new().unwrap();
+    let mut first = ordinary(PER_PAGE - 1);
+    first.push(lease_comment("h1", "sweep-a", FLEET_APP));
+    let gh = paged_gh(
+        dir.path(),
+        &[
+            first,
+            vec![
+                lease_comment("h2", "sweep-b", FLEET_APP),
+                yield_comment("h2", "sweep-b", FLEET_APP),
+            ],
+        ],
+    );
+    let rows = read(dir.path(), &gh, Duration::from_secs(10)).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(live_pairs(&rows, Utc::now(), chrono::Duration::days(3650)).len(), 1);
+}
+
+#[test]
+fn read_rows_is_none_when_a_required_page_fails() {
+    // Page 1 is full and already holds the lease: that partial read must
+    // never come back as the whole listing.
+    for failure in ["failed", "malformed", "hang"] {
+        let dir = TempDir::new().unwrap();
+        let mut first = ordinary(PER_PAGE - 1);
+        first.push(lease_comment("h", "s", FLEET_APP));
+        let gh = paged_gh(dir.path(), &[first, ordinary(2)]);
+        fs::write(dir.path().join(format!("page-2-{failure}")), "").unwrap();
+        let start = Instant::now();
+        assert!(
+            read(dir.path(), &gh, Duration::from_millis(1500)).is_none(),
+            "a {failure} required page is a failed read"
+        );
+        assert!(start.elapsed() < Duration::from_secs(10), "the walk stays bounded: {failure}");
+        assert_eq!(pages_read(dir.path()), [1, 2], "{failure}");
+    }
+}
+
+#[test]
+fn read_rows_is_none_when_a_page_is_not_a_listing_of_comments() {
+    for body in [
+        "[1, 2]",
+        r#"{"message": "Moved Permanently"}"#,
+        "null",
+        "not a listing",
+    ] {
+        let dir = TempDir::new().unwrap();
+        let gh = paged_gh(dir.path(), &[]);
+        fs::write(dir.path().join("pages/1.json"), body).unwrap();
+        assert!(read(dir.path(), &gh, Duration::from_secs(10)).is_none(), "{body}");
+    }
+}
+
+#[test]
+fn read_rows_is_none_when_every_page_is_full() {
+    let dir = TempDir::new().unwrap();
+    let mut last = ordinary(PER_PAGE - 1);
+    last.push(lease_comment("h", "s", FLEET_APP));
+    let mut pages: Vec<Vec<Value>> = vec![ordinary(PER_PAGE); MAX_COMMENT_PAGES - 1];
+    pages.push(last);
+    let gh = paged_gh(dir.path(), &pages);
+    let rows = read(dir.path(), &gh, Duration::from_secs(30));
+    assert!(
+        rows.is_none(),
+        "a listing that fills the page budget is incomplete, not a listing: {rows:?}"
+    );
+    assert_eq!(pages_read(dir.path()).len(), MAX_COMMENT_PAGES);
+}
+
+#[test]
+fn the_forge_read_asks_for_each_page_by_number() {
+    let dir = TempDir::new().unwrap();
+    let args = dir.path().join("args");
+    let gh = fake_gh(dir.path(), &format!("printf '%s\\n' \"$@\" > '{}'\n", args.display()));
+    read(dir.path(), &gh, Duration::from_secs(10));
+    let recorded = fs::read_to_string(&args).unwrap();
+    let endpoint =
+        format!("repos/{{owner}}/{{repo}}/issues/{ISSUE}/comments?per_page={PER_PAGE}&page=1");
+    assert_eq!(
+        recorded.lines().collect::<Vec<_>>(),
+        vec!["api", endpoint.as_str()],
+        "completeness is this reader's to judge, never a Link header's"
     );
 }
 
@@ -231,18 +404,30 @@ const FOREIGN_APP: &str =
 /// No author fields at all (e.g. a deleted account's `user: null`).
 const NO_AUTHOR: &str = r#""user":null"#;
 
-/// One NDJSON line as the real `--jq` projection emits it.
-fn row(body: &str, author: &str) -> String {
+/// One comment as a REST listing page carries it: its `body`, the fixed
+/// `updated_at`, and the author fields the trust filter reads.
+fn comment(body: &str, author: &str) -> Value {
     let body = serde_json::to_string(body).unwrap();
-    format!(r#"{{"updated_at":"2026-09-28T11:59:00Z","body":{body},{author}}}"#)
+    serde_json::from_str(&format!(
+        r#"{{"id": 1, "updated_at": "2026-09-28T11:59:00Z", "body": {body}, {author}}}"#
+    ))
+    .unwrap()
 }
 
-fn lease_line(host: &str, sweep: &str, author: &str) -> String {
-    row(&format!("<!-- loom:lease host={host} sweep={sweep} -->\nprose"), author)
+/// `n` ordinary comments by the fleet's App: none is a record, so a page of
+/// them projects to nothing while still counting toward a full page.
+fn ordinary(n: usize) -> Vec<Value> {
+    (0..n)
+        .map(|i| comment(&format!("comment {i}"), FLEET_APP))
+        .collect()
 }
 
-fn yield_line(host: &str, sweep: &str, author: &str) -> String {
-    row(
+fn lease_comment(host: &str, sweep: &str, author: &str) -> Value {
+    comment(&format!("<!-- loom:lease host={host} sweep={sweep} -->\nprose"), author)
+}
+
+fn yield_comment(host: &str, sweep: &str, author: &str) -> Value {
+    comment(
         &format!(
             "<!-- loom:lease-yield host={host} sweep={sweep} earliest_host=h0 \
              earliest_sweep=s0 -->\nprose"
@@ -251,94 +436,80 @@ fn yield_line(host: &str, sweep: &str, author: &str) -> String {
     )
 }
 
-/// `read_rows` over a fake `gh` that prints `lines`, then the verdict.
-fn verdict_for(lines: &[String]) -> Verdict {
+/// `read_rows` over a fake `gh` that serves `pages`, then the verdict.
+fn verdict_for(pages: &[Vec<Value>]) -> Verdict {
     let dir = TempDir::new().unwrap();
-    let fixture = dir.path().join("rows.ndjson");
-    fs::write(&fixture, lines.join("\n") + "\n").unwrap();
-    let gh = fake_gh(dir.path(), &format!("cat '{}'\n", fixture.display()));
-    let rows = read_rows(&gh, dir.path(), ISSUE, Duration::from_secs(10), &policy());
+    let gh = paged_gh(dir.path(), pages);
+    let rows = read(dir.path(), &gh, Duration::from_secs(10));
     assert!(rows.is_some(), "a successful read is evidence, not a failure");
     decide(ISSUE, rows.as_deref(), Utc::now(), chrono::Duration::days(3650), false, false)
 }
 
 #[test]
 fn trusted_fleet_app_and_owner_leases_are_honoured() {
-    let v = verdict_for(&[
-        lease_line("h1", "sweep-a", FLEET_APP),
-        lease_line("h2", "sweep-b", OWNER),
-    ]);
+    let v = verdict_for(&[vec![
+        lease_comment("h1", "sweep-a", FLEET_APP),
+        lease_comment("h2", "sweep-b", OWNER),
+    ]]);
     assert_eq!(v.exit_code, 1, "two trusted fresh leases are a real co-occupancy");
 }
 
 #[test]
 fn spoofed_leases_from_an_outsider_cannot_force_a_refusal() {
-    let v = verdict_for(&[
-        lease_line("h1", "sweep-a", FLEET_APP),
-        lease_line("evil", "spoof-1", OUTSIDER),
-        lease_line("evil", "spoof-2", OUTSIDER),
-    ]);
+    let v = verdict_for(&[vec![
+        lease_comment("h1", "sweep-a", FLEET_APP),
+        lease_comment("evil", "spoof-1", OUTSIDER),
+        lease_comment("evil", "spoof-2", OUTSIDER),
+    ]]);
     assert_eq!(v.exit_code, 0, "an outsider's lease is prose: {:?}", v.stderr);
 }
 
 #[test]
 fn a_look_alike_foreign_app_lease_is_ignored() {
-    let v = verdict_for(&[
-        lease_line("h1", "sweep-a", FLEET_APP),
-        lease_line("h9", "sweep-z", FOREIGN_APP),
-    ]);
+    let v = verdict_for(&[vec![
+        lease_comment("h1", "sweep-a", FLEET_APP),
+        lease_comment("h9", "sweep-z", FOREIGN_APP),
+    ]]);
     assert_eq!(v.exit_code, 0, "{:?}", v.stderr);
 }
 
 #[test]
 fn a_lease_with_no_author_is_untrusted() {
-    let v = verdict_for(&[
-        lease_line("h1", "sweep-a", FLEET_APP),
-        lease_line("h2", "sweep-b", NO_AUTHOR),
+    let v = verdict_for(&[vec![
+        lease_comment("h1", "sweep-a", FLEET_APP),
+        lease_comment("h2", "sweep-b", NO_AUTHOR),
         // Pre-#9631 shape: no author fields at all.
-        r#"{"updated_at":"2026-09-28T11:59:00Z","body":"<!-- loom:lease host=h3 sweep=sweep-c -->"}"#
-            .to_string(),
-    ]);
+        serde_json::json!({
+            "updated_at": "2026-09-28T11:59:00Z",
+            "body": "<!-- loom:lease host=h3 sweep=sweep-c -->",
+        }),
+    ]]);
     assert_eq!(v.exit_code, 0, "{:?}", v.stderr);
 }
 
 #[test]
 fn a_spoofed_yield_cannot_excuse_a_real_live_lease() {
-    let v = verdict_for(&[
-        lease_line("h1", "sweep-a", FLEET_APP),
-        lease_line("h2", "sweep-b", FLEET_APP),
-        yield_line("h2", "sweep-b", OUTSIDER),
-    ]);
+    let v = verdict_for(&[vec![
+        lease_comment("h1", "sweep-a", FLEET_APP),
+        lease_comment("h2", "sweep-b", FLEET_APP),
+        yield_comment("h2", "sweep-b", OUTSIDER),
+    ]]);
     assert_eq!(v.exit_code, 1, "an outsider cannot stand a real claimant down");
 }
 
 #[test]
 fn a_trusted_yield_still_excuses_its_own_lease() {
-    let v = verdict_for(&[
-        lease_line("h1", "sweep-a", FLEET_APP),
-        lease_line("h2", "sweep-b", FLEET_APP),
-        yield_line("h2", "sweep-b", FLEET_APP),
-    ]);
+    let v = verdict_for(&[vec![
+        lease_comment("h1", "sweep-a", FLEET_APP),
+        lease_comment("h2", "sweep-b", FLEET_APP),
+        yield_comment("h2", "sweep-b", FLEET_APP),
+    ]]);
     assert_eq!(v.exit_code, 0, "{:?}", v.stderr);
 }
 
 #[test]
 fn every_row_untrusted_is_an_empty_read_not_a_failed_one() {
     let dir = TempDir::new().unwrap();
-    let fixture = dir.path().join("rows.ndjson");
-    fs::write(&fixture, lease_line("evil", "s", OUTSIDER) + "\n").unwrap();
-    let gh = fake_gh(dir.path(), &format!("cat '{}'\n", fixture.display()));
-    let rows = read_rows(&gh, dir.path(), ISSUE, Duration::from_secs(10), &policy());
-    assert_eq!(rows, Some(Vec::new()));
-}
-
-#[test]
-fn the_forge_read_projects_the_author() {
-    // Without the author in the projection every row would be dropped.
-    let dir = TempDir::new().unwrap();
-    let args = dir.path().join("args");
-    let gh = fake_gh(dir.path(), &format!("printf '%s\\n' \"$@\" > '{}'\n", args.display()));
-    read_rows(&gh, dir.path(), ISSUE, Duration::from_secs(10), &policy());
-    let recorded = fs::read_to_string(&args).unwrap();
-    assert!(recorded.contains(AUTHOR_JQ), "{recorded}");
+    let gh = paged_gh(dir.path(), &[vec![lease_comment("evil", "s", OUTSIDER)]]);
+    assert_eq!(read(dir.path(), &gh, Duration::from_secs(10)), Some(Vec::new()));
 }

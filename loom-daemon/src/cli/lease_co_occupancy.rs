@@ -41,16 +41,29 @@
 //!
 //! ## Only trusted authors' records count (#9631)
 //!
-//! Every row is attributed (the shared `issue_lease_comments_jq` projection
-//! attaches the author) and passed through [`TrustPolicy`] before any marker
-//! is parsed, exactly like `sweep_registry::guards`' lease reader
-//! (#9593/#9548): a lease or lease-yield from an untrusted author reads as
-//! absent, and a row with no author at all is untrusted. Otherwise an outsider
-//! could post two fresh "leases" to wedge every Builder dispatch on the
-//! issue, or a fake yield to
+//! Every row is attributed (a raw REST comment carries its author) and
+//! passed through [`TrustPolicy`] before any marker is parsed, exactly like
+//! `sweep_registry::guards`' lease reader (#9593/#9548): a lease or
+//! lease-yield from an untrusted author reads as absent, and a row with no
+//! author at all is untrusted. Otherwise an outsider could post two fresh
+//! "leases" to wedge every Builder dispatch on the issue, or a fake yield to
 //! excuse a real peer's live lease. Trust fails closed (nothing an
 //! unresolved roster cannot vouch for is believed); the verdict itself stays
 //! fail-open on a failed read, as above.
+//!
+//! ## The listing is walked, never trusted to `--paginate` (#17520)
+//!
+//! `gh api --paginate` follows the response's `rel="next"` link. Answered
+//! with none on a full 100-row page while more pages exist (as a forge proxy
+//! has been seen to do), it returns page 1 and exits `0`, so a lease record
+//! past the 100th comment read as absent and strict Builder admission
+//! (`lease ensure --require-ownership`) answered `INDETERMINATE` on every
+//! dispatch to such an issue. A `--jq` projection cannot notice: it drops the
+//! ordinary comments whose count is the only evidence that a page is full.
+//! [`read_rows`] therefore asks for each page by number and judges
+//! completeness itself: a page shorter than the page size is the last one, a
+//! full one makes the next page required, and a required page that fails, is
+//! malformed or times out fails the whole read.
 //!
 //! ## Why this is Rust and not a `lib/*.sh` helper
 //!
@@ -63,25 +76,25 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::comment_trust::TrustPolicy;
-use crate::forge_check_claim::issue_lease_comments_jq;
+use crate::forge_check_claim::{is_lease_record, parse_yield_marker_line};
+use crate::forge_pull_listing::{parse_comment_page, MAX_COMMENT_PAGES, PER_PAGE};
 use crate::sweep_registry::SweepRegistry;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 
-/// The lease-comment row type, its NDJSON parser, and the first-line
-/// yield-marker parser are the claim guard's (`forge_check_claim`), shared
-/// here since #14580 so a record-format change needs one edit. Re-exported
-/// crate-locally so `lease ensure` / `lease release` keep their
+/// The lease-comment row type is the claim guard's (`forge_check_claim`),
+/// shared here since #14580 so a record-format change needs one edit.
+/// Re-exported crate-locally so `lease ensure` / `lease release` keep their
 /// `cli::lease_co_occupancy` paths.
-pub(crate) use crate::forge_check_claim::{parse_lease_rows, parse_yield_marker_line, LeaseRow};
+pub(crate) use crate::forge_check_claim::LeaseRow;
 
 /// Set to `1` to proceed despite a detected co-occupancy.
 pub(crate) const OVERRIDE_ENV: &str = "WORKTREE_ALLOW_SHARED_LEASE";
 
-/// Bound, in seconds, on the one `gh api` read this makes.
+/// Bound, in seconds, on the whole comments walk [`read_rows`] makes.
 const TIMEOUT_ENV: &str = "LOOM_WORKTREE_LEASE_GUARD_TIMEOUT";
 const DEFAULT_TIMEOUT_SECS: u64 = 10;
 
@@ -126,8 +139,16 @@ pub(crate) fn live_pairs(
 
 /// Read the issue's lease + lease-yield comments written by authors `policy`
 /// trusts (#9631); every other row is dropped before its marker is read.
-/// `None` on ANY failure — spawn error, nonzero exit, or the deadline — which
-/// the caller treats as "no evidence" (fail open), never as "no marker".
+/// `None` on ANY failure — spawn error, nonzero exit, a page that is not a
+/// listing of comments, a listing that fills the page budget, or the
+/// deadline — which the caller treats as "no evidence" (fail open), never as
+/// "no marker". Nothing already read survives a failure: rows from an
+/// incomplete walk are never handed back as if they were the whole thread.
+///
+/// The listing is walked one `?per_page=…&page=N` request at a time (the
+/// `forge_pull_listing::pull_comments_cached_as` shape, #17520): the walk
+/// stops at the first page shorter than [`PER_PAGE`], and a full page makes
+/// the next one required. `timeout` bounds the whole walk.
 pub(crate) fn read_rows(
     gh_bin: &Path,
     repo: &Path,
@@ -136,32 +157,48 @@ pub(crate) fn read_rows(
     policy: &TrustPolicy,
 ) -> Option<Vec<LeaseRow>> {
     use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
-    // Counted as `lease.co_occupancy_comments` (#10089). The facade supplies
-    // the cross-owner `GH_CONFIG_DIR` from `repo` (#5401) and the `LOOM_REPO`
-    // -> `GH_REPO` override, nulls stdin, and bounds the call by `timeout`.
-    let outcome = GhInvocation::new(
-        Operation::new("lease.co_occupancy_comments"),
-        AccessIntent::Read,
-        GhTarget::None,
-        timeout,
-    )
-    .forge_op(crate::forge_call_stats::ops::COMMENT_LIST)
-    .program(gh_bin)
-    .arg("api")
-    .arg(format!("repos/{{owner}}/{{repo}}/issues/{issue}/comments"))
-    .arg("--paginate")
-    .arg("--jq")
-    .arg(issue_lease_comments_jq())
-    .current_dir(repo)
-    .run();
-    match outcome.ok_output() {
-        Some(out) => {
-            // #9631: an untrusted (or unattributed) row is prose.
-            let trusted = policy.trusted_ndjson(&out.stdout);
-            Some(parse_lease_rows(&String::from_utf8_lossy(&trusted)))
+
+    let started = Instant::now();
+    let mut rows = Vec::new();
+    for page in 1..=MAX_COMMENT_PAGES {
+        let left = timeout
+            .checked_sub(started.elapsed())
+            .filter(|d| !d.is_zero())?;
+        // Count each page as its own facade read; keep the fetch and the trust
+        // filter together so the raw comments cannot escape this reader.
+        let outcome = GhInvocation::new(
+            Operation::new("lease.co_occupancy_comments"),
+            AccessIntent::Read,
+            GhTarget::None,
+            left,
+        )
+        .forge_op(crate::forge_call_stats::ops::COMMENT_LIST)
+        .program(gh_bin)
+        .arg("api")
+        .arg(format!(
+            "repos/{{owner}}/{{repo}}/issues/{issue}/comments?per_page={PER_PAGE}&page={page}"
+        ))
+        .current_dir(repo)
+        .run();
+        let output = outcome.ok_output()?;
+        let batch = parse_comment_page(&String::from_utf8_lossy(&output.stdout)).ok()?;
+        // Judged on the unfiltered page: the projection keeps only the
+        // records, and a page of ordinary comments is still a full page.
+        let full = batch.len() >= PER_PAGE;
+        // #9631: an untrusted (or unattributed) row is prose.
+        rows.extend(policy.filter(batch).into_iter().filter_map(|row| {
+            let body = row.get("body")?.as_str()?;
+            is_lease_record(body)
+                .then(|| LeaseRow::from_json(&row))
+                .flatten()
+        }));
+        if !full {
+            return Some(rows);
         }
-        _ => None,
     }
+    // Every page was full: "exactly MAX_COMMENT_PAGES pages" cannot be told
+    // from "more", and a prefix must never read as the whole listing.
+    None
 }
 
 /// What the caller should do, and what to tell it.
