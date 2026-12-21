@@ -19,6 +19,13 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-21
 
+- **PR #16954**: fix: ratification lane sessions and recovered runs record usage or why it is missing
+- **PR #17551**: docs: refresh the roadmap to 2026-12-21
+- **PR #16771**: feat: record failure category, model, artifacts, cost and stderr
+- **PR #17292**: fix(wait-checks): supersede a jobless failed run by any completed twin
+- **Issue #16734** (closed): Builder failure spans: record exit code, model, failure category, artifact state and cost
+- **Issue #17518** (closed): Investigate Claude prompt-cache affinity and first-turn reuse after the 5m rollout
+- **Issue #17279** (closed): wait-checks: a newer zero-job startup_failure run pins a head RED forever (vanished-run fold vs. created_at supersession)
 - **PR #17543**: build(deps): Bump actions/setup-node from 7.1.0 to 7.2.0 in the github-actions group across 1 directory
 - **PR #17540**: build(deps): Bump the cargo-minor-patch group across 1 directory with 2 updates
 - **PR #17530**: fix(gateway): shed reads behind a withdrawn gateway on a gateway-only host

@@ -453,6 +453,14 @@ impl<'de> Deserialize<'de> for Y {
             fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
                 Ok(Y::Str(v.to_string()))
             }
+            // Integers outside the 64-bit range arrive through these two, and read as their
+            // decimal text like any other integer.
+            fn visit_i128<E: de::Error>(self, v: i128) -> Result<Self::Value, E> {
+                Ok(Y::Str(v.to_string()))
+            }
+            fn visit_u128<E: de::Error>(self, v: u128) -> Result<Self::Value, E> {
+                Ok(Y::Str(v.to_string()))
+            }
             fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
                 Ok(Y::Other)
             }
@@ -507,6 +515,9 @@ fn parse_yaml(text: &str) -> Result<Y, String> {
     let options = serde_saphyr::options! {
         with_snippet: false,
         reject_unsupported_tags: true,
+        // An uppercase radix prefix (`0X10`) does not make a number: the scalar keeps its text,
+        // so a name spelled that way is not read as the integer it happens to spell.
+        lowercase_radix_prefixes_only: true,
         budget: serde_saphyr::budget! {
             max_reader_input_bytes: Some(MAX_BYTES),
             max_documents: 1,
