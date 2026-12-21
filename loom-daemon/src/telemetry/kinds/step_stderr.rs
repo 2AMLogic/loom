@@ -21,6 +21,13 @@
 //!    summaries and diagnostic-shaped lines such as `error:` and `fatal:`.
 //!    The log combines stdout and stderr. Outside a recognized block, an
 //!    assistant reply written in the shape of a diagnostic can be selected.
+//!    Only the section's last `tokens used` trailer ends a block, because a
+//!    command's output inside a block can print an older trailer. One case
+//!    stays open to any line-based reader: if a session dies inside a block
+//!    after a command printed a trailer, that printed trailer is the last
+//!    one. The diagnostic-shaped lines after it are then selected. The safe
+//!    result would be to export nothing from an unterminated block, but the
+//!    real trailer and a printed one are the same text.
 //! 2. **The producer scrubs, then bounds.** Selected text passes
 //!    [`crate::telemetry::kinds::session_output::redact::scrub`] before it is
 //!    clipped to [`MAX_STDERR_TAIL_BYTES`] (`2,000` UTF-8 bytes, matching
@@ -268,11 +275,36 @@ fn codex_token_count(raw: &str) -> bool {
     }
 }
 
+/// Whether `raw` is the first line of the Codex `tokens used` trailer.
+fn is_codex_trailer(raw: &str) -> bool {
+    without_timestamp(strip_ansi_and_controls(raw).trim()) == "tokens used"
+}
+
+/// The index of the section's last complete trailer: a `tokens used` line
+/// followed by its count line.
+fn last_codex_trailer(source: &[&str]) -> Option<usize> {
+    (0..source.len()).rev().find(|&at| {
+        is_codex_trailer(source[at]) && source.get(at + 1).is_some_and(|n| codex_token_count(n))
+    })
+}
+
 /// Select the diagnostic lines of a step's dispatch `section`.
 ///
 /// A Codex transcript's `user`, `codex`, `thinking` and `exec` blocks can
 /// contain arbitrary text, including JSON error events and terminal banners.
-/// Skip their contents until the `tokens used` trailer and its count.
+/// Skip their contents until the trailer: the section's last `tokens used`
+/// line followed by its count. Codex does not escape command output, so an
+/// `exec` block can contain an earlier trailer, for example an agent running
+/// `cat` on an older Codex log. A `tokens used` line and count before the
+/// last pair leave the block state unchanged. A section with more than one
+/// Codex session therefore skips everything from the first block to the last
+/// session's trailer, including earlier sessions' own terminal errors.
+///
+/// Residual: if a session dies inside a block after a command printed a
+/// trailer, the printed trailer is the section's last pair. No line-based
+/// reader can tell it from a real trailer. The diagnostic-shaped lines after
+/// it are selected, although the safe result would be to export nothing from
+/// the unterminated block.
 ///
 /// Outside those blocks, keep JSON error summaries and plain lines matching
 /// [`diagnostic_shape`]. Since stdout and stderr share the log, an unframed
@@ -280,8 +312,12 @@ fn codex_token_count(raw: &str) -> bool {
 fn diagnostic_lines(section: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut in_codex_block = false;
-    let mut source = section.lines().peekable();
-    while let Some(raw) = source.next() {
+    let source: Vec<&str> = section.lines().collect();
+    let final_trailer = last_codex_trailer(&source);
+    let mut at = 0;
+    while let Some(&raw) = source.get(at) {
+        let index = at;
+        at += 1;
         let cleaned = strip_ansi_and_controls(raw);
         let trimmed = cleaned.trim();
         match without_timestamp(trimmed) {
@@ -290,7 +326,15 @@ fn diagnostic_lines(section: &str) -> Vec<String> {
                 continue;
             }
             "tokens used" => {
-                in_codex_block = source.next_if(|line| codex_token_count(line)).is_none();
+                if final_trailer == Some(index) {
+                    in_codex_block = false;
+                    at += 1;
+                } else if source.get(at).is_some_and(|n| codex_token_count(n)) {
+                    // An earlier pair: block content, or a stray count line.
+                    at += 1;
+                } else {
+                    in_codex_block = true;
+                }
                 continue;
             }
             _ if in_codex_block => continue,

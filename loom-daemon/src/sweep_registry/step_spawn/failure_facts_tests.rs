@@ -728,6 +728,59 @@ fn stderr_tail_ignores_diagnostic_lookalikes_inside_codex_blocks() {
     }
 }
 
+/// Codex does not escape command output, so an `exec` block can print an
+/// older session's `tokens used` trailer. Only the section's last trailer ends
+/// a block (review comment 7903142408).
+#[test]
+fn stderr_tail_ignores_a_trailer_printed_inside_a_codex_block() {
+    use crate::telemetry::kinds::step_stderr::extract_stderr_tail;
+
+    let probe = "user\n\
+                 /loom:doctor 7\n\
+                 exec\n\
+                 bash -lc 'cat .loom/logs/old.log' in /ws\n \
+                 succeeded in 10ms:\n\
+                 codex\n\
+                 old reply\n\
+                 tokens used\n\
+                 4,321\n\
+                 error: PROSE_FORGED_TRAILER_LEAK from the old log\n\
+                 fatal: PROSE_FORGED_2\n\
+                 codex\n\
+                 I read the log.\n\
+                 tokens used\n\
+                 12,345\n";
+    assert_eq!(extract_stderr_tail(probe), None);
+
+    let (tail, _) = extract_stderr_tail(&format!("{probe}ERROR: stream disconnected GENUINE\n"))
+        .expect("the banner after the last trailer is kept");
+    assert_eq!(tail, "ERROR: stream disconnected GENUINE");
+
+    // The printed log holds two older sessions, banners included.
+    let nested = "OpenAI Codex v0.162.0\n\
+                  user\n\
+                  /loom:judge 9\n\
+                  exec\n\
+                  bash -lc 'cat .loom/logs/role-judge.log' in /ws\n\
+                  OpenAI Codex v0.160.0\n\
+                  codex\n\
+                  tokens used\n\
+                  1,000\n\
+                  error: PROSE_FORGED_SESSION_ONE\n\
+                  OpenAI Codex v0.161.0\n\
+                  codex\n\
+                  tokens used\n\
+                  2,000\n\
+                  fatal: PROSE_FORGED_SESSION_TWO\n\
+                  codex\n\
+                  Done.\n\
+                  tokens used\n\
+                  3,000\n\
+                  ERROR: stream disconnected GENUINE\n";
+    let (tail, _) = extract_stderr_tail(nested).expect("the genuine banner is kept");
+    assert_eq!(tail, "ERROR: stream disconnected GENUINE");
+}
+
 #[test]
 fn stderr_tail_keeps_a_utf8_suffix_when_the_raw_cut_splits_a_character() {
     use crate::telemetry::kinds::step_stderr::{extract_stderr_tail, MAX_STDERR_TAIL_BYTES};

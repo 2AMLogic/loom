@@ -1680,9 +1680,16 @@ the daemon emits one `ERROR` log record (`loom.kind = step.stderr`,
 `trace_id` and `span_id`:
 
 - **Selected, scrubbed, bounded (`<= 2,000` UTF-8 bytes).** The producer skips
-  Codex `user`, `codex`, `thinking` and `exec` blocks until the `tokens used`
-  trailer and its count. A step that ends inside a block can therefore omit
-  a genuine terminal error. Outside those blocks the producer selects
+  Codex `user`, `codex`, `thinking` and `exec` blocks until the section's
+  last `tokens used` trailer and its count. An earlier trailer, such as one
+  printed by a command inside an `exec` block, does not end a block. A step
+  that ends inside a block can therefore omit a genuine terminal error, and
+  so can an earlier Codex session in the same section. One residual remains
+  for any line-based reader. If a session dies inside a block after a
+  command printed a trailer, that printed trailer is the last one, and the
+  diagnostic-shaped lines after it are selected. The safe result would be to
+  export nothing from the unterminated block, but a printed trailer cannot be
+  told from a real one. Outside those blocks the producer selects
   `{"type":"error",...}` summaries and diagnostic-shaped lines, including
   `error:`, `fatal:`, a panic, a traceback or a signal death. The step log
   combines stdout and stderr, so an unframed assistant reply in one of
@@ -1691,7 +1698,7 @@ the daemon emits one `ERROR` log record (`loom.kind = step.stderr`,
   limit, the body reads `[oversized diagnostic line omitted]`. A cut inside
   a private-key block redacts the remainder of that block. Selected
   lines pass `session_output::redact::scrub` (`loom.step.stderr.redaction =
-  producer/v1`) before clipping to the last 2,000 bytes
+  producer/v2`) before clipping to the last 2,000 bytes
   (`loom.step.stderr.truncated_bytes` records any dropped front bytes), and
   `transform/step_stderr_redaction` re-scrubs the body at the collector
   gateway ahead of `transform/privacy`.
