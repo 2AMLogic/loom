@@ -575,20 +575,22 @@ fn a_recorded_outage_withdraws_a_configured_gateway_instead_of_removing_it_child
     // No workspace and no reader root: there is no reader pool at all.
     let acme = RouteRequest::gate("acme/r", None, Resource::Core);
     let someone = RouteRequest::gate("someone/r", None, Resource::Core);
+    let enterprise = RouteRequest::gate("acme/r", Some("enterprise.example"), Resource::Core);
     let gateway = |d: &RouteDecision| matches!(d, RouteDecision::Reader { ref app_id, .. } if app_id == GATEWAY_APP_ID);
     let now = SystemTime::now();
     assert!(gateway(&route_read(&acme, now)), "{:?}", route_read(&acme, now));
     assert_eq!(profile_for("Acme"), Some(base.join("acme")));
-    assert!(published_for("Acme"));
+    assert_eq!(published_profile("Acme"), Some(base.join("acme")));
     assert_eq!(route_read(&someone, now), RouteDecision::NoPool);
+    assert_eq!(route_read(&enterprise, now), RouteDecision::NoPool);
 
     outage::note_front_outage(&base);
     let now = SystemTime::now();
     assert!(adopted(), "the base is adopted through the outage");
     assert!(!any_live(), "but nothing is live in it");
     assert_eq!(profile_for("Acme"), None, "no live profile during the outage");
-    assert!(published_for("Acme"), "the owner's profile is still published");
-    assert!(!published_for("Someone"));
+    assert_eq!(published_profile("Acme"), Some(base.join("acme")));
+    assert_eq!(published_profile("Someone"), None);
     let RouteDecision::Exhausted { until, cause } = route_read(&acme, now) else {
         panic!(
             "a withdrawn gateway with no pool behind it must exhaust, got {:?}",
@@ -603,11 +605,12 @@ fn a_recorded_outage_withdraws_a_configured_gateway_instead_of_removing_it_child
     // The window is the marker's own.
     assert_eq!(outage::front_outage_until(&base, now), Some(until));
     assert_eq!(outage::front_outage_until(&base, until), None);
+    assert_eq!(route_read(&enterprise, now), RouteDecision::NoPool);
     // An owner with no gateway profile keeps today's answer: for it the
     // writer is still the only credential there is.
     assert_eq!(route_read(&someone, now), RouteDecision::NoPool);
     // Past the window the base is live again.
-    assert!(front_base_at(until).is_some());
+    assert!(gateway(&route_read(&acme, until)));
 }
 
 /// A fleet store can preserve the operator's mixed-case repository name.
@@ -632,7 +635,16 @@ fn a_mixed_case_fleet_store_owner_sheds_during_a_front_outage_child() {
     std::fs::write(
         &gh,
         format!(
-            "#!/bin/sh\necho called >> '{}'\nprintf 'HTTP/2.0 200 OK\\r\\n\\r\\n{{}}'\n",
+            r#"#!/bin/sh
+case "$GH_CONFIG_DIR" in
+  */store-owner)
+    echo gateway >> '{0}'
+    printf 'HTTP/2.0 502 Bad Gateway\r\n\r\n'
+    exit 1;;
+esac
+echo direct >> '{0}'
+printf 'HTTP/2.0 200 OK\r\n\r\n{{}}'
+"#,
             log.display()
         ),
     )
@@ -641,18 +653,25 @@ fn a_mixed_case_fleet_store_owner_sheds_during_a_front_outage_child() {
     let base = published(ws, &gh);
     std::fs::write(ws.join(".loom/config.json"), r#"{"forge":{"identities":{"readers":[]}}}"#)
         .unwrap();
-    outage::note_front_outage(&base);
     std::env::set_var(DIR_ENV, &base);
     std::env::set_var("LOOM_GH_BIN", &gh);
     enable_front(&gh);
 
-    let repo = "Acme/fleet-state";
-    let path = "repos/Acme/fleet-state/contents/fleet.json";
+    let repo = "Store-Owner/fleet-state";
+    let path = "repos/Store-Owner/fleet-state/contents/fleet.json";
     let transport = GhTransport::new(ws, repo);
+    let profile = base.join("store-owner");
+    publish_profile(&profile, KEY, "gw.example.com").unwrap();
     let err = transport.get(path, None, None).unwrap_err();
     assert!(err.to_string().contains("was shed"), "{err:#}");
-    assert!(!log.exists(), "the read reached gh during the outage");
-    assert!(transport.last_credential().is_none());
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "gateway\n");
+
+    outage::note_front_outage(&base);
+    let during_outage = GhTransport::new(ws, repo);
+    let err = during_outage.get(path, None, None).unwrap_err();
+    assert!(err.to_string().contains("was shed"), "{err:#}");
+    assert!(during_outage.last_credential().is_none());
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "gateway\n");
 
     // The test-only constructor must ignore the adopted gateway altogether.
     let isolated = GhTransport::with_test_readers(
@@ -663,7 +682,85 @@ fn a_mixed_case_fleet_store_owner_sheds_during_a_front_outage_child() {
         Box::new(|_, _, _, _| {}),
     );
     assert_eq!(isolated.get(path, None, None).unwrap().status, 200);
-    assert_eq!(std::fs::read_to_string(&log).unwrap(), "called\n");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "gateway\ndirect\n");
+
+    // Withdrawing a profile and removing it are different. Break-glass
+    // removal restores the direct route on the very same transport.
+    std::fs::remove_file(profile.join("hosts.yml")).unwrap();
+    assert_eq!(during_outage.get(path, None, None).unwrap().status, 200);
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "gateway\ndirect\ndirect\n");
+}
+
+#[test]
+fn a_gateway_coverage_refusal_sheds_subsequent_reads_of_only_that_repo() {
+    in_a_child_process("a_gateway_coverage_refusal_sheds_subsequent_reads_of_only_that_repo_child");
+}
+
+#[test]
+#[ignore = "runs in a child process with its own gateway and withdrawal table"]
+fn a_gateway_coverage_refusal_sheds_subsequent_reads_of_only_that_repo_child() {
+    use crate::gh_invocation::{AccessIntent, GhCompletion, GhInvocation, GhTarget, Operation};
+
+    forget_inherited_credentials();
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("calls.log");
+    let gh = tmp.path().join("gh-stub");
+    std::fs::write(
+        &gh,
+        format!(
+            r#"#!/bin/sh
+echo "${{GH_CONFIG_DIR:-direct}} $*" >> '{}'
+case "$GH_CONFIG_DIR $*" in
+  */acme*repos/acme/blocked/*)
+    echo 'gh: Resource not accessible by integration (HTTP 403)' >&2
+    exit 1;;
+esac
+echo '{{}}'
+"#,
+            log.display()
+        ),
+    )
+    .unwrap();
+    set_mode(&gh, 0o755);
+    let base = published(tmp.path(), &gh);
+    std::env::set_var(DIR_ENV, &base);
+    enable_front(&gh);
+    let read = |repo: &str| {
+        GhInvocation::new(
+            Operation::new("issue.view"),
+            AccessIntent::Read,
+            GhTarget::repo(repo).unwrap(),
+            Duration::from_secs(10),
+        )
+        .program(&gh)
+        .args(["api".into(), format!("repos/{repo}/issues/1")])
+        .execute()
+        .unwrap()
+    };
+    for _ in 0..2 {
+        let result = read("acme/blocked");
+        assert!(matches!(result, GhCompletion::Shed { .. }), "{result:?}");
+    }
+    let now = SystemTime::now();
+    let held_repo = RouteRequest::gate("acme/blocked", None, Resource::Core);
+    let until = crate::forge_identity::repo_withdrawn_until(GATEWAY_APP_ID, "acme/blocked", now)
+        .expect("the coverage refusal held this repository");
+    assert_eq!(
+        route_read(&held_repo, now),
+        RouteDecision::Exhausted {
+            until,
+            cause: ExhaustCause::Withdrawn
+        }
+    );
+    assert!(matches!(route_read(&held_repo, until), RouteDecision::Reader { .. }));
+    let result = read("acme/covered");
+    assert!(
+        matches!(result, GhCompletion::Captured(crate::proc_exec::Completion::Exited(out)) if out.status.success())
+    );
+    let profile = base.join("acme");
+    let profile = profile.display();
+    assert_eq!(std::fs::read_to_string(log).unwrap(),
+        format!("{profile} api repos/acme/blocked/issues/1\n{profile} api repos/acme/covered/issues/1\n"));
 }
 
 /// #17514, the daemon's half: `forge.gateway` set, no reader in
@@ -695,7 +792,7 @@ fn a_withdrawn_gateway_with_no_reader_pool_sheds_the_read_in_the_daemon_child() 
         r.pass_with(ws, &config, Instant::now(), &fake),
         PassOutcome::Published { .. }
     ));
-    assert!(published_for("GWT-A"));
+    assert_eq!(published_profile("GWT-A"), Some(base_dir(ws).join("gwt-a")));
     // No workspace root in this process: there is no reader pool at all.
     let req = RouteRequest::gate("gwt-a/r", None, Resource::Core);
     let now = SystemTime::now();

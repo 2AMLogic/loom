@@ -86,7 +86,7 @@ const MAX_READERS_TRIED: usize = 8;
 /// The next usable reader for the transport's repo: `(GH_CONFIG_DIR, app id)`.
 type NextReader = dyn Fn() -> Option<(PathBuf, String)>;
 
-/// The live gateway profile directory for an owner, if any.
+/// The published gateway profile for an owner, including during a withdrawal.
 type GatewayLookup = dyn Fn(&str) -> Option<PathBuf>;
 
 /// `(app id, owner/repo, failure, why)` → withdraw that reader.
@@ -150,10 +150,6 @@ pub struct GhTransport {
     /// The workspace has a reader pool (#12584): its reads never run on the
     /// writer.
     pooled: bool,
-    /// No reader pool, but a gateway profile is published for the store's
-    /// owner (#17514): the gateway is the read route, so a cacheable read it
-    /// cannot answer is shed, never run on the writer.
-    gateway_only: bool,
     /// The reader the next read runs on.
     reader: RefCell<Option<(PathBuf, String)>>,
     next_reader: Box<NextReader>,
@@ -164,8 +160,8 @@ pub struct GhTransport {
     bootstrap_error: RefCell<Option<String>>,
     writer: RefCell<Option<Credential>>,
     last_used: RefCell<Option<Credential>>,
-    /// The live gateway profile directory for an owner (2am#4367 P4);
-    /// [`crate::forge_gateway::profile_for`] in production.
+    /// Looked up for each cacheable read so a transport follows publication
+    /// and removal of its owner's profile.
     gateway: Box<GatewayLookup>,
 }
 
@@ -238,14 +234,11 @@ impl GhTransport {
         withdraw: Box<WithdrawReader>,
     ) -> Self {
         let reader = if pooled { next_reader() } else { None };
-        let gateway_only = !pooled
-            && crate::forge_gateway::published_for(crate::credential_preflight::owner_of_nwo(repo));
         Self {
             gh_bin: std::env::var("LOOM_GH_BIN").unwrap_or_else(|_| "gh".to_string()),
             workspace_root: workspace_root.to_path_buf(),
             repo: repo.to_string(),
             pooled,
-            gateway_only,
             reader: RefCell::new(reader),
             next_reader,
             bootstrap,
@@ -253,7 +246,7 @@ impl GhTransport {
             withdraw,
             writer: RefCell::new(None),
             last_used: RefCell::new(None),
-            gateway: Box::new(crate::forge_gateway::profile_for),
+            gateway: Box::new(crate::forge_gateway::published_profile),
         }
     }
 
@@ -270,7 +263,6 @@ impl GhTransport {
     ) -> Self {
         let mut t = Self::with_readers(workspace_root, repo, pooled, next_reader, None, withdraw);
         t.gateway = Box::new(|_| None);
-        t.gateway_only = false;
         t
     }
 
@@ -421,10 +413,18 @@ impl GhTransport {
     /// cannot answer) [`Self::read_direct`]. On a gateway-only host there is
     /// no direct route to fall back to: the read is shed (#17514).
     fn read(&self, api_path: &str, accept: Option<&str>, etag: Option<&str>) -> Result<Reply> {
-        if let Some(reply) = self.gateway_read(api_path, accept, etag) {
-            return Ok(reply);
+        let request = RouteRequest::gate(&self.repo, None, Resource::Core);
+        let now = SystemTime::now();
+        match crate::forge_gateway::gateway_decision(&request, now, &*self.gateway) {
+            RouteDecision::NoPool => return self.read_direct(api_path, accept, etag),
+            RouteDecision::Reader { dir, .. } => {
+                if let Some(reply) = self.gateway_read(dir, api_path, accept, etag, now) {
+                    return Ok(reply);
+                }
+            }
+            RouteDecision::Exhausted { .. } => {}
         }
-        if self.gateway_only {
+        if !self.pooled {
             anyhow::bail!(
                 "gh api {api_path} was shed: the gateway did not answer and no reader is behind \
                  it for {} (the writer is never used for reads, #12394; 2am#4581)",
@@ -437,12 +437,9 @@ impl GhTransport {
     /// The cacheable read on the gateway profile, with its `If-None-Match`
     /// intact so the relay answers an unchanged file from its ETag cache.
     ///
-    /// `None` means "ask the readers instead": no live gateway for the owner,
-    /// or the gateway did not answer. A gateway that is down, slow, refuses
-    /// the credential or cannot see the repository never fails the read (the
-    /// store never *depends* on the gateway); a fault it signals itself
-    /// withdraws it, as for every other read. Only an answer (`2xx`/`304`)
-    /// is returned: a `404` is left to the readers, which judge coverage.
+    /// `None` leaves the read to any available readers. The gateway returns
+    /// an answer here for `2xx` or `304`. The readers judge coverage on a
+    /// `404`. A fault the gateway signals itself withdraws it.
     ///
     /// The serving route is the attempt's accounting row: `route=gateway`
     /// for this attempt, `route=direct_read` for a fallback's, each its own
@@ -450,18 +447,13 @@ impl GhTransport {
     /// withdraws the gateway, recorded with the withdrawal.
     fn gateway_read(
         &self,
+        dir: PathBuf,
         api_path: &str,
         accept: Option<&str>,
         etag: Option<&str>,
+        now: SystemTime,
     ) -> Option<Reply> {
         use crate::forge_gateway::{outage, GATEWAY_APP_ID};
-        let now = SystemTime::now();
-        let request = RouteRequest::gate(&self.repo, None, Resource::Core);
-        let Some(RouteDecision::Reader { dir, .. }) =
-            crate::forge_gateway::decide(&request, now, &*self.gateway)
-        else {
-            return None;
-        };
         let cred = Credential::ConfigDir {
             dir,
             label: format!("gateway app {GATEWAY_APP_ID}"),

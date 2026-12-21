@@ -428,8 +428,8 @@ fn serve(raw: &[OsString], next: &Path) -> Option<Served> {
 /// Run a classified read under `dir` — its owner's gateway profile
 /// (`gateway`) or a reader App's directory — with every env token removed
 /// (one would outrank the profile), and replay its output. `None` when the
-/// attempt failed with a `5xx` or a transport error: the caller then tries
-/// the next credential. When a gateway signalled the fault itself, the
+/// attempt encountered a transport error, a `5xx`, or a reader refusal:
+/// the caller then tries the next read credential. A gateway-signalled
 /// outage is also recorded beside the profiles so the next calls skip the
 /// gateway ([`crate::forge_gateway::outage`]); a reader's fault records
 /// nothing there, as that file belongs to the gateway base. Output is
@@ -460,29 +460,18 @@ fn run_on_profile(
     } else {
         crate::forge_gateway::outage::fault(response.as_ref(), &stdout, &stderr)
     };
-    // A reader also hands the read on when it is the reader's own refusal —
-    // not covering the repo, a refused token, a spent bucket — as the
-    // served reads' reader-then-writer chain does. The front is a new
-    // process per call, so no withdrawal remembers it: this is decided on
-    // every call.
-    // That is also why a reader's 404 is always shed here (#12511): the
-    // facade lets a 404 through as the item's own answer when the reader
-    // recently served the repo (`served::judge_coverage`), but that evidence
-    // is a process-local map and this process has just started, so it is
-    // always empty. Applying the rule would only ever say "no evidence", so a
-    // genuinely missing item (a new-branch probe) exits 75 until the call is
-    // made through the facade.
-    let refused = !gateway
-        && !out.status.success()
+    // Either profile can refuse its credential, exhaust its budget, or
+    // lack repository coverage. The front starts fresh for each call and
+    // has no prior coverage evidence to treat a 404 as an item answer.
+    let refused = !out.status.success()
         && read_route::reader_refused(
             &stderr,
             response.as_ref().map(|r| r.status),
             read_route::resource_of(raw),
         );
     if fault.reruns() || refused {
-        // Any 5xx or transport error is run again on the next credential.
-        // Only a fault the gateway itself signalled keeps the next calls off
-        // it.
+        // A credential refusal alone does not mark the gateway down for
+        // other owners.
         if gateway && fault == crate::forge_gateway::outage::Fault::Withdraw {
             if let Some(base) = dir.parent() {
                 crate::forge_gateway::outage::note_front_outage(base);

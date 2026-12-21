@@ -132,7 +132,6 @@ esac
                 d
             });
             t.gateway = Box::new(move |_| dir.clone());
-            t.gateway_only = !pooled && gateway.is_some();
             t
         }
     }

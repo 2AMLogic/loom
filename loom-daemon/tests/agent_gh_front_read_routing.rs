@@ -334,6 +334,49 @@ fn a_readers_own_refusal_sheds_the_read_and_never_uses_the_writer() {
 }
 
 #[test]
+fn a_gateway_credential_refusal_sheds_or_uses_the_next_reader() {
+    let sb = Sandbox::new();
+    let (base, gateway) = sb.publish_gateway("acme");
+    let mut env = vec![
+        ("LOOM_GH_GATEWAY_DIR", base.as_path()),
+        ("STUB_FAIL_DIR", gateway.as_path()),
+        ("STUB_FAIL_MSG", Path::new("gh: Bad credentials (HTTP 401)")),
+    ];
+    let refused = sb.gh(DIFF, &env);
+    shed(&refused);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("(loom-shed)"));
+    assert_eq!(sb.dirs_for("pr diff"), std::slice::from_ref(&gateway));
+    assert!(!base.join("outage-until").exists());
+
+    let reader = sb.publish_reader("acme");
+    let ws = sb.p("ws");
+    env.push(("LOOM_GH_READER_ROOT", &ws));
+    let retried = sb.gh(DIFF, &env);
+    ok(&retried);
+    assert_eq!(retried.stdout, b"ok\n");
+    assert!(!String::from_utf8_lossy(&retried.stderr).contains("Bad credentials"));
+    assert_eq!(sb.dirs_for("pr diff"), [gateway.clone(), gateway, reader]);
+}
+
+#[test]
+fn a_gateway_validation_error_is_returned_to_the_caller() {
+    let sb = Sandbox::new();
+    let (base, gateway) = sb.publish_gateway("acme");
+    let message = "gh: Validation failed (HTTP 422)";
+    let answer = sb.gh(
+        DIFF,
+        &[
+            ("LOOM_GH_GATEWAY_DIR", &base),
+            ("STUB_FAIL_DIR", &gateway),
+            ("STUB_FAIL_MSG", Path::new(message)),
+        ],
+    );
+    assert_eq!(answer.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&answer.stderr).trim(), message);
+    assert_eq!(sb.dirs_for("pr diff"), [gateway]);
+}
+
+#[test]
 fn a_passthrough_read_skips_a_reader_directory_others_can_write_and_sheds() {
     let sb = Sandbox::new();
     let reader = sb.publish_reader("acme");

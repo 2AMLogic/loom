@@ -829,15 +829,15 @@ fn repo_withdrawals() -> &'static Mutex<std::collections::HashMap<(String, Strin
 pub const REPO_WITHDRAWAL: Duration = Duration::from_secs(3600);
 
 pub(crate) fn repo_withdrawn_at(app_id: &str, owner_repo: &str, now: SystemTime) -> bool {
-    let Ok(map) = repo_withdrawals().lock() else {
-        return false;
-    };
-    map.get(&(app_id.to_string(), owner_repo.to_ascii_lowercase()))
-        .is_some_and(|&until| now < until)
+    repo_withdrawn_until(app_id, owner_repo, now).is_some()
 }
 
 /// When reader `app_id`'s withdrawal from `owner_repo` ends, if live at `now`.
-fn repo_withdrawn_until(app_id: &str, owner_repo: &str, now: SystemTime) -> Option<SystemTime> {
+pub(crate) fn repo_withdrawn_until(
+    app_id: &str,
+    owner_repo: &str,
+    now: SystemTime,
+) -> Option<SystemTime> {
     let map = repo_withdrawals().lock().ok()?;
     map.get(&(app_id.to_string(), owner_repo.to_ascii_lowercase()))
         .copied()
