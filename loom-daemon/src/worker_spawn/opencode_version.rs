@@ -66,8 +66,13 @@ pub struct Probed {
 }
 
 /// Probe `bin --version`, then admit the launch for the reported major.
-pub fn detect(bin: &Path, guarded: bool) -> Result<Probed, LaunchError> {
-    let mut probe = Command::new(bin);
+pub(crate) fn detect(
+    bin: &Path,
+    guarded: bool,
+    scope: &super::agent_scope::Scope,
+) -> Result<Probed, LaunchError> {
+    // Same containment as the launch: the CLI and its output buffers run in the step's scope.
+    let mut probe = scope.probe_command(bin);
     probe.arg("--version").stdin(Stdio::null());
     let probe = crate::proc_exec::run_bounded(probe, PROBE_TIMEOUT);
     let version =

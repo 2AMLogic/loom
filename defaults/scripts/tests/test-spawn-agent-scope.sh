@@ -166,7 +166,7 @@ OUT="$(generic_headless WORKSPACE="$WS" STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_SYS
 FINAL="$(last_call)"
 if [[ "$FINAL" == *"-p OOMPolicy=continue"* && "$FINAL" == *"-p MemoryMax=4096M"* \
         && "$FINAL" == *"--unit=loom-agent-"* && "$FINAL" != *"probe"* \
-        && "$FINAL" == *"--slice=loom-agents.slice"* && "$FINAL" == *"-- fake-cli --message hi" ]]; then
+        && "$FINAL" == *"--slice=loom-agents.slice"* && "$FINAL" == *"-- env -- fake-cli --message hi" ]]; then
     ok "headless: the CLI is exec'd behind systemd-run --user --scope, named, in loom-agents.slice, with MemoryMax + OOMPolicy=continue"
 else bad "headless wrap: $FINAL"; fi
 if [[ "$OUT" == *"fake-cli ran"* ]]; then ok "headless: the CLI still runs"; else bad "headless: the CLI still runs: $OUT"; fi
@@ -210,7 +210,7 @@ if OUT="$(cd "$T/outside" && env -i HOME="$T/caller-home" PATH="$T/bin:$PATH" \
     LOOM_PROJECT_ROOT="$WS" LOOM_DAEMON_SELF_BIN="$LOOM_DAEMON_SELF_BIN" LOOM_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" \
     SYSTEMD_RUN_LOG="$SYSTEMD_RUN_LOG" LOOM_SYSTEMD_FORCE=1 LOOM_SWEEP_NICE=0 \
     "$SCRIPTS_DIR/spawn-aider.sh" -p hi 2>&1)" \
-        && [[ "$(last_call)" == *"-p MemoryMax=192M "*"-- fake-cli --message hi" \
+        && [[ "$(last_call)" == *"-p MemoryMax=192M "*"-- env -- fake-cli --message hi" \
         && "$OUT" == *"fake-cli ran"* ]]; then
     ok "Aider uses the explicit project's manifest and 192 MiB ceiling from outside Git"
 else bad "Aider explicit project: $(last_call) / $OUT"; fi
@@ -257,7 +257,7 @@ for reject_slice in 0 1; do
         OUT="$(GENERIC_PROMPT="$prompt" generic_headless SCOPE_EXAMPLE=expanded LOOM_SYSTEMD_FORCE=1 \
             STUB_REJECT_SLICE="$reject_slice" STUB_OLD_SYSTEMD="$old_systemd")"
         FINAL="$(last_call)"
-        if [[ "$FINAL" == *"-- fake-cli --message $prompt" && "$OUT" == *"arg=<$prompt>"* ]]; then
+        if [[ "$FINAL" == *"-- env -- fake-cli --message $prompt" && "$OUT" == *"arg=<$prompt>"* ]]; then
             ok "literal prompt delivered in scope (reject_slice=$reject_slice old_systemd=$old_systemd)"
         else bad "literal prompt (reject_slice=$reject_slice old_systemd=$old_systemd): $FINAL / $OUT"; fi
         if grep -Fxq 'unit description=<Loom agent>' <<<"$OUT"; then
@@ -268,7 +268,7 @@ done
 
 OUT="$(generic_interactive STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_SYSTEMD_FORCE=1)"
 FINAL="$(last_call)"
-if [[ "$FINAL" == *"--slice=loom-agents.slice"* && "$FINAL" == *"-- fake-cli --version" && "$OUT" == *"fake-cli ran"* ]]; then
+if [[ "$FINAL" == *"--slice=loom-agents.slice"* && "$FINAL" == *"-- env -- fake-cli --version" && "$OUT" == *"fake-cli ran"* ]]; then
     ok "interactive: the pid-preserving exec is wrapped the same way"
 else bad "interactive wrap: $FINAL"; fi
 
@@ -317,7 +317,7 @@ else bad "unknown exit: $(last_call)"; fi
 OUT="$(generic_headless LOOM_DAEMON_SELF_BIN="$LOOM_DAEMON_SELF_BIN" LOOM_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" LOOM_SWEEP_MEMORY_MAX=128 LOOM_SYSTEMD_FORCE=1 STUB_REJECT_UNIT=1)"
 FINAL="$(last_call)"
 if [[ "$FINAL" != *"--unit="* && "$FINAL" != *"--slice="* && "$FINAL" == *"OOMPolicy=continue"* \
-        && "$FINAL" == *"-p MemoryMax=128M"* && "$FINAL" == *"-- fake-cli --message hi" \
+        && "$FINAL" == *"-p MemoryMax=128M"* && "$FINAL" == *"-- env -- fake-cli --message hi" \
         && "$OUT" == *"UNNAMED systemd --user scope"* && "$OUT" == *"fake-cli ran"* ]]; then
     ok "a host that rejects --unit=/--slice= keeps the scope (and its MemoryMax) unnamed, with a warning"
 else bad "unnamed fallback: $FINAL / $OUT"; fi
@@ -477,6 +477,34 @@ if grep -q "^session-exec host " "$DAEMON_LOG" && [[ "$SPAWN_RC" == "0" ]]; then
 else
     bad "session-exec fixture did not reach its dispatch: rc=$SPAWN_RC daemon=$(cat "$DAEMON_LOG") err=$ERR"
 fi
+
+echo "exec lookup and exit status inside the scope (#16311 review)"
+# A stale entry point (shebang interpreter removed) ahead of a working install of
+# the same name on PATH: plain exec falls through to the working one, so the
+# scope must too; a CLI's own nonzero status and a missing interpreter's 127
+# must survive the wrap unchanged.
+LK="$T/lookup"; mkdir -p "$LK/stale" "$LK/good"
+printf '#!/nonexistent/interpreter\n' >"$LK/stale/lk-cli"; chmod +x "$LK/stale/lk-cli"
+printf '#!/bin/sh\nexit "${LK_RC:-0}"\n' >"$LK/good/lk-cli"; chmod +x "$LK/good/lk-cli"
+lookup_rc() { # <PATH-dirs> [LK_RC]
+    (
+        export LOOM_SYSTEMD_FORCE=1 LK_RC="${2:-0}" STUB_MEM_OUT=4096 STUB_MEM_RC=0
+        export LOOM_DAEMON_SELF_BIN="$T/bin/loom-daemon" LOOM_DAEMON_BIN="$T/bin/loom-daemon"
+        export PATH="$1:$T/bin:$PATH"
+        log_info() { :; }; log_warn() { :; }
+        # shellcheck source=../lib/agent-scope.sh
+        source "$SCRIPTS_DIR/lib/agent-scope.sh"
+        loom_agent_scope_wrap lookup lk-cli "$T" || exit 99
+        [[ -n "${LOOM_AGENT_SCOPE_WRAP[0]:-}" ]] || exit 98
+        "${LOOM_AGENT_SCOPE_WRAP[@]}" lk-cli
+    ) >/dev/null 2>&1
+}
+lookup_rc "$LK/stale:$LK/good" 0; RC1=$?
+lookup_rc "$LK/stale" 0; RC2=$?
+lookup_rc "$LK/good" 23; RC3=$?
+if [[ $RC1 == 0 ]]; then ok "scoped: a working install behind a stale entry point still runs"; else bad "stale-then-good rc=$RC1"; fi
+if [[ $RC2 == 127 ]]; then ok "scoped: a missing interpreter keeps the unscoped 127"; else bad "stale-only rc=$RC2"; fi
+if [[ $RC3 == 23 ]]; then ok "scoped: the CLI's own nonzero status passes through"; else bad "own status rc=$RC3"; fi
 
 echo "passed=$PASS failed=$FAIL"
 [[ $FAIL -eq 0 ]]

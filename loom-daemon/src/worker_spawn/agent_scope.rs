@@ -112,7 +112,35 @@ impl Scope {
             return Command::new(bin);
         };
         let mut command = Command::new(runner);
-        command.args(rest).arg(bin);
+        // `env` execs with execvp semantics (falls through a stale entry
+        // point, 126/127 keep their meaning); systemd-run's own lookup would
+        // report exit 1. It execs in place, so pid and status are unchanged.
+        command.args(rest).arg("env").arg("--").arg(bin);
+        command
+    }
+
+    /// A command for a short helper invocation of the harness (e.g. its
+    /// version check), contained by the same scope as the launch.
+    ///
+    /// It gets its own throwaway unit name (`loom-agent-probe-…`, skipped by
+    /// `crate::ram_peaks`) with the same properties, so it can neither collide
+    /// with the real launch's unit nor escape its `MemoryMax`.
+    pub(crate) fn probe_command(&self, bin: &Path) -> Command {
+        let Some([runner, rest @ ..]) = self.prefix() else {
+            return Command::new(bin);
+        };
+        let mut command = Command::new(runner);
+        for arg in rest {
+            match arg.to_str().and_then(|a| a.strip_prefix("--unit=")) {
+                Some(unit) => command.arg(format!(
+                    "--unit=loom-agent-probe-{}-{}.scope",
+                    std::process::id(),
+                    suffix_of(unit)
+                )),
+                None => command.arg(arg),
+            };
+        }
+        command.arg("env").arg("--").arg(bin);
         command
     }
 
@@ -246,6 +274,14 @@ fn unit_name(env: Option<&OsStr>, pid: u32, suffix: &str) -> String {
 /// `crate::ram_peaks` skips it and it never collides with the real unit.
 fn probe_unit_name(pid: u32, suffix: &str) -> String {
     format!("loom-agent-probe-{pid}-{suffix}.scope")
+}
+
+/// A name fragment derived from a unit name, unique per unit.
+fn suffix_of(unit: &str) -> String {
+    unit.trim_end_matches(".scope")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
 }
 
 /// Distinguishes two launches whose pid was reused within a tick.
@@ -412,9 +448,23 @@ mod tests {
                 "-p",
                 "OOMPolicy=continue",
                 "--",
+                "env",
+                "--",
                 exe.to_str().unwrap()
             ]
         );
+
+        // The version check shares the scope's properties under its own throwaway unit.
+        let probe = scope.probe_command(&exe);
+        let args = strings(probe.get_args());
+        assert!(args.iter().any(|a| a == "OOMPolicy=continue"));
+        assert!(args
+            .iter()
+            .any(|a| a.starts_with("--unit=loom-agent-probe-")));
+        assert!(!args.iter().any(|a| a == "--unit=u"));
+        assert_eq!(args[args.len() - 3..], ["env", "--", exe.to_str().unwrap()]);
+        let plain_probe = Scope::unscoped(None).probe_command(Path::new("opencode"));
+        assert_eq!(plain_probe.get_program(), "opencode");
     }
 
     #[test]

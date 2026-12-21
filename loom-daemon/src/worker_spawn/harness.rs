@@ -163,7 +163,7 @@ impl Harness {
             Self::OpenCode => {
                 // Probed before anything is provisioned: the launch `exec`s, so an
                 // unsupported CLI (or an unverified guard) can only be refused here.
-                let probed = super::opencode_version::detect(&bin, guarded)?;
+                let probed = super::opencode_version::detect(&bin, guarded, &scope)?;
                 let major = probed.major;
                 if prompt.is_some() {
                     command.args(["run", "--format", "json"]);

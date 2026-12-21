@@ -246,4 +246,11 @@ loom_agent_scope_wrap() {
     else
         LOOM_AGENT_SCOPE_OUTCOME="probe-failed"
     fi
+    # systemd-run resolves the executable itself (first PATH hit by file mode)
+    # and reports its own exit 1 when exec fails. `env` uses execvp, so lookup
+    # falls through a stale entry point and 126/127 keep their meaning; it
+    # execs in place, so the CLI's own status and pid are unchanged.
+    if [[ -n "$cli" && -n "${LOOM_AGENT_SCOPE_WRAP[0]:-}" ]]; then
+        LOOM_AGENT_SCOPE_WRAP+=(env --)
+    fi
 }
