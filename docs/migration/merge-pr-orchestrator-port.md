@@ -393,8 +393,8 @@ Design decisions a later slice should know about:
   body, and the wrapper sets the same three globals the shell function set.
   That write moves with the required-context gate, in the next slice.
 - **At most one override audit comment per run, from either side.** The verb
-  prints `OVERRIDE-COMMENT` BEFORE it posts, and the wrapper sets
-  `_LOOM_PR_OVERRIDE_COMMENTED=true` on seeing it. A run that then ends
+  writes and flushes `OVERRIDE-COMMENT` before calling the forge helper.
+  The wrapper sets `_LOOM_PR_OVERRIDE_COMMENTED=true` on seeing it. A run that ends
   without a terminator falls back to the shell guards with that flag kept, so
   `_check_loom_pr_label` does not post a second. A crash between the claim and
   the post can lose the note, never duplicate it; that is the fail-open
@@ -434,15 +434,18 @@ Suites: `test-merge-pr-loom-pr-label-guard.sh` and
 each retires its one source-order assertion under the three-part test
 (`retired()`) with a named successor:
 `merge_pr_review_signal_guards_differential::live_wrapper_guarded_entry_point_table`
-drives the real wrapper under `set -euo pipefail` and requires each guard's
-refusal and the sequencing hold to stop the script at the dispatch with no
-forge write, and an approved fixture to reach the forge exactly once — the
-table the 2026-12-03 Hermit note asked for. `hold-state-trust`,
-`label-freshness`, `release-hold` and `required-checks` are untouched: their
-`awk`/`grep` anchors are the retained functions' own lines. The differential
-(`loom-daemon/tests/merge_pr_review_signal_guards_differential.rs`) runs the
-frozen shell and the live wrapper against the same compiled binary, stub `gh`
-and recording forge-write stub over 26 scenarios; the skew matrix drives the
-real wrapper with a missing, lacking, muted, crashed, truncated and
+checks that the script invokes the review guards before the merge. It drives
+the wrapper under `set -euo pipefail` and checks that a refusal or sequencing
+hold exits at the dispatch and an approval continues. The `hold-state-trust`,
+`label-freshness`, `release-hold` and `required-checks` suites still exercise
+the retained functions.
+
+The differential (`loom-daemon/tests/merge_pr_review_signal_guards_differential.rs`)
+runs the frozen shell and the live wrapper against the same compiled binary,
+stub `gh` and recording forge helper. Its cases include multi-label overrides
+and dry runs with several refusals. An interruption test stops the compiled
+daemon after the helper records the override and checks that the shell
+fallback posts no duplicate. The skew matrix drives the real wrapper with
+a missing, lacking, muted, crashed, truncated and
 unresolvable binary, a daemon that claims the override comment and then dies,
 and a terminator spelled inside an announced payload.

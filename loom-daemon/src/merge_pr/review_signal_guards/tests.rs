@@ -98,6 +98,32 @@ impl Host for FakeHost {
     }
 }
 
+struct RunResult {
+    records: Vec<Record>,
+    outcome: Outcome,
+}
+
+impl RunResult {
+    fn wire(&self) -> String {
+        let mut bytes = Vec::new();
+        for record in &self.records {
+            record.write_wire(&mut bytes).unwrap();
+        }
+        self.outcome.write_wire(&mut bytes).unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+}
+
+fn run(inputs: &Inputs, host: &dyn Host) -> RunResult {
+    let mut records = Vec::new();
+    let outcome = super::run(inputs, host, |record| {
+        records.push(record);
+        Ok(())
+    })
+    .unwrap();
+    RunResult { records, outcome }
+}
+
 fn inputs(labels: &str) -> Inputs {
     Inputs {
         repo: "owner/repo".to_string(),
@@ -118,7 +144,7 @@ fn warnings(records: &[Record]) -> Vec<String> {
     records
         .iter()
         .filter_map(|r| match r {
-            Record::Warning(t) | Record::WarningLines(t) => Some(t.clone()),
+            Record::Warning(t) => Some(t.clone()),
             _ => None,
         })
         .collect()
@@ -164,7 +190,7 @@ fn an_approved_pr_reads_the_trusted_comments_once_and_proceeds() {
     let host = FakeHost::new();
     let result = run(&inputs("loom:pr"), &host);
     assert_eq!(result.outcome, Outcome::Proceed);
-    assert_eq!(result.exit_code(), 0);
+    assert_eq!(result.outcome.exit_code(), 0);
     assert!(result.records.is_empty(), "{:?}", result.records);
     assert_eq!(host.calls(), ["comments owner/repo 42"]);
 }
@@ -193,7 +219,7 @@ fn a_marker_naming_this_head_says_nothing() {
 fn a_missing_loom_pr_blocks_before_any_later_guard_or_read() {
     let host = FakeHost::new();
     let result = run(&inputs("loom:other"), &host);
-    assert_eq!(result.exit_code(), 1);
+    assert_eq!(result.outcome.exit_code(), 1);
     let Outcome::Blocked(msg) = &result.outcome else {
         panic!("expected a block")
     };
@@ -212,7 +238,7 @@ fn dry_run_reports_a_missing_loom_pr_as_one_warning_and_proceeds() {
     let w = warnings(&result.records);
     assert_eq!(w.len(), 1);
     assert!(w[0].starts_with("[dry-run] Would BLOCK merge of PR #42: Merge blocked: PR #42"));
-    assert!(matches!(&result.records[0], Record::WarningLines(_)));
+    assert!(result.wire().starts_with("WARNING-LINES\t"));
     assert!(host.calls().is_empty(), "a preview has zero forge side effects");
 }
 
@@ -234,6 +260,22 @@ fn an_override_posts_its_audit_comment_once_per_run() {
     };
     assert!(warnings(&result.records)[0].contains(&override_message));
     assert_eq!(result.records, [Record::Warning(override_message), Record::OverrideComment]);
+}
+
+#[test]
+fn a_failed_override_claim_stops_before_the_forge_write() {
+    let host = FakeHost::new();
+    let mut i = inputs("documentation");
+    i.allow_unapproved = true;
+    let result = super::run(&i, &host, |record| {
+        if record == Record::OverrideComment {
+            Err(io::ErrorKind::BrokenPipe.into())
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    assert!(host.calls().is_empty());
 }
 
 #[test]
@@ -314,7 +356,7 @@ fn a_release_hands_the_write_back_and_strips_loom_blocked_for_the_next_guard() {
 fn without_release_hold_the_same_labels_are_a_contradiction() {
     let host = FakeHost::new();
     let result = run(&inputs("loom:pr\nloom:blocked"), &host);
-    assert_eq!(result.exit_code(), 1);
+    assert_eq!(result.outcome.exit_code(), 1);
     let Outcome::Blocked(msg) = result.outcome else {
         panic!("expected a block")
     };
@@ -380,7 +422,7 @@ fn a_refused_release_blocks_and_leaves_the_label_set_alone() {
     };
     assert!(msg.starts_with("Merge blocked: --release-hold refused for PR #42"));
     assert!(msg.ends_with("Nothing was written."));
-    assert_eq!(result.exit_code(), 1);
+    assert_eq!(result.outcome.exit_code(), 1);
     assert!(!result
         .records
         .iter()
@@ -429,7 +471,7 @@ fn a_sequenced_only_contradiction_holds_with_exit_7() {
     host.after = Some(41);
     let result = run(&inputs("loom:pr\nloom:sequenced"), &host);
     assert_eq!(result.outcome, Outcome::SequencedHold);
-    assert_eq!(result.exit_code(), 7);
+    assert_eq!(result.outcome.exit_code(), 7);
     assert_eq!(host.calls(), ["comments owner/repo 42", "after owner/repo 42"]);
     assert_eq!(
         result.records,
@@ -444,7 +486,7 @@ fn a_sequenced_only_contradiction_holds_with_exit_7() {
             Record::StderrWarningLines(EXITING_7.to_string()),
         ]
     );
-    let wire = String::from_utf8(result.render_wire()).unwrap();
+    let wire = result.wire();
     assert!(wire.ends_with("LOOM-REVIEW-SIGNAL-GUARDS SEQUENCED-HOLD\n"));
 }
 
@@ -472,7 +514,7 @@ fn an_empty_repo_keeps_a_sequenced_contradiction_at_exit_1() {
     let mut i = inputs("loom:pr\nloom:sequenced");
     i.repo = String::new();
     let result = run(&i, &host);
-    assert_eq!(result.exit_code(), 1);
+    assert_eq!(result.outcome.exit_code(), 1);
     assert_eq!(host.calls(), ["comments  42"]);
 }
 
@@ -480,7 +522,7 @@ fn an_empty_repo_keeps_a_sequenced_contradiction_at_exit_1() {
 fn a_sequenced_label_beside_another_blocker_still_refuses() {
     let host = FakeHost::new();
     let result = run(&inputs("loom:pr\nloom:sequenced\nloom:changes-requested"), &host);
-    assert_eq!(result.exit_code(), 1);
+    assert_eq!(result.outcome.exit_code(), 1);
     assert_eq!(
         host.calls(),
         ["comments owner/repo 42"],
@@ -499,7 +541,7 @@ fn the_wire_announces_every_multi_line_payload_and_its_count() {
     let mut i = inputs("loom:pr\nloom:blocked");
     i.release_hold = true;
     let result = run(&i, &host);
-    let wire = String::from_utf8(result.render_wire()).unwrap();
+    let wire = result.wire();
     let mut lines = wire.lines();
     let head = lines.next().unwrap();
     let count: usize = head
@@ -524,7 +566,7 @@ fn a_terminator_spelled_inside_an_announced_payload_is_only_payload() {
         records: vec![Record::Labels(forged.clone())],
         outcome: Outcome::Proceed,
     };
-    let wire = String::from_utf8(result.render_wire()).unwrap();
+    let wire = result.wire();
     assert_eq!(wire, format!("LABELS-LINES\t3\n{forged}\n{DONE}\n"));
 }
 
@@ -543,12 +585,12 @@ fn a_release_with_a_lower_case_hold_still_strips() {
 fn the_refusal_payload_is_verbatim_and_the_done_terminator_has_none() {
     let host = FakeHost::new();
     let result = run(&inputs("loom:other"), &host);
-    let wire = String::from_utf8(result.render_wire()).unwrap();
+    let wire = result.wire();
     let Outcome::Blocked(msg) = result.outcome else {
         panic!("expected a block")
     };
     assert_eq!(wire, format!("{BLOCK}\n{msg}\n"));
-    assert!(String::from_utf8(run(&inputs("loom:pr"), &FakeHost::new()).render_wire())
-        .unwrap()
+    assert!(run(&inputs("loom:pr"), &FakeHost::new())
+        .wire()
         .ends_with(&format!("{DONE}\n")));
 }

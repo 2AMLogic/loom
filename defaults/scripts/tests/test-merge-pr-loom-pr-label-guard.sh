@@ -486,7 +486,7 @@ assert_contains "$guard_call_line" '${flags[@]+"${flags[@]}"}' \
 retired "merge-pr.sh's source invokes _check_loom_pr_label on its own line, before '# Handle auto-merge mode'" \
   "the loom:pr review-signal guard must run before the merge is attempted, or a head no Judge reviewed can be squash-merged (#7419)" \
   "the invocation is now the first guard of the sequence in loom-daemon/src/merge_pr/review_signal_guards.rs, reached through _run_review_signal_guards; this function remains only as the fallback a daemon predating the verb takes, and the scan above cannot see the call inside that dispatch" \
-  "merge_pr::review_signal_guards::tests::a_missing_loom_pr_blocks_before_any_later_guard_or_read requires a missing loom:pr to stop the sequence before any later guard or forge read, merge_pr_review_signal_guards_differential::live_wrapper_guarded_entry_point_table drives the real wrapper under set -euo pipefail and requires that refusal to exit 1 with nothing after the dispatch and no forge write (and an approved fixture to reach the forge exactly once), and differential_corpus_matches_the_retired_shell_byte_for_byte compares every warning, refusal, forge call and exit code with the frozen shell that this assertion used to guard."
+  "merge_pr_review_signal_guards_differential::live_wrapper_guarded_entry_point_table checks that the script invokes _run_review_signal_guards before _execute_merge_and_verify and exercises the wrapper under set -euo pipefail. The missing approval exits 1 before any subsequent statement. An approved fixture continues past the dispatch."
 
 # --- Summary ---
 echo ""

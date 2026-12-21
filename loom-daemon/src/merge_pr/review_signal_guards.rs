@@ -70,6 +70,8 @@
 //! can lose the note, never duplicate it; the warning above it is still the
 //! log record, which is the fail-open direction this comment always had.
 
+use std::io::{self, Write};
+
 use super::hold_release::{self, Decision, Freshness, Lineage};
 use super::hold_state;
 use super::labels;
@@ -129,10 +131,8 @@ pub struct Inputs {
 /// One replayable output record; see the protocol table in the module docs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Record {
-    /// One `warning "$text"` call. The text carries no newline.
+    /// One `warning "$text"` call, including any embedded newlines.
     Warning(String),
-    /// ONE `warning "$text"` call over a multi-line text.
-    WarningLines(String),
     /// One bare `echo "$text"`.
     Plain(String),
     /// ONE `warning "$text" >&2` call over a multi-line text.
@@ -157,68 +157,47 @@ pub enum Outcome {
     SequencedHold,
 }
 
-/// The records emitted before the terminal outcome, and the outcome itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunResult {
-    pub records: Vec<Record>,
-    pub outcome: Outcome,
+impl Record {
+    /// Write one complete record, counting payload lines wherever the text
+    /// can contain newlines.
+    pub fn write_wire(&self, out: &mut impl Write) -> io::Result<()> {
+        fn announced(out: &mut impl Write, tag: &str, extra: &str, text: &str) -> io::Result<()> {
+            let count = text.split('\n').count();
+            writeln!(out, "{tag}\t{count}{extra}\n{text}")
+        }
+
+        match self {
+            Self::Warning(text) if text.contains('\n') => announced(out, "WARNING-LINES", "", text),
+            Self::Warning(text) => writeln!(out, "WARNING\t{text}"),
+            Self::Plain(text) => writeln!(out, "PLAIN\t{text}"),
+            Self::StderrWarningLines(text) => announced(out, "STDERR-WARNING-LINES", "", text),
+            Self::OverrideComment => writeln!(out, "OVERRIDE-COMMENT"),
+            Self::HoldRelease { operator, body } => {
+                announced(out, "HOLD-RELEASE-LINES", &format!("\t{operator}"), body)
+            }
+            Self::Labels(text) => announced(out, "LABELS-LINES", "", text),
+        }
+    }
 }
 
-impl RunResult {
+impl Outcome {
     /// Exit code matching `merge-pr.sh`'s exit-code contract.
     #[must_use]
     pub fn exit_code(&self) -> i32 {
-        match self.outcome {
-            Outcome::Proceed => 0,
-            Outcome::Blocked(_) => EXIT_BLOCKED,
-            Outcome::SequencedHold => EXIT_SEQUENCED_HOLD,
+        match self {
+            Self::Proceed => 0,
+            Self::Blocked(_) => EXIT_BLOCKED,
+            Self::SequencedHold => EXIT_SEQUENCED_HOLD,
         }
     }
 
-    /// Render the wire protocol consumed by `merge-pr.sh`'s
-    /// `_run_review_signal_guards` wrapper.
-    #[must_use]
-    pub fn render_wire(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        fn line(out: &mut Vec<u8>, prefix: &[u8], text: &str) {
-            out.extend_from_slice(prefix);
-            out.extend_from_slice(text.as_bytes());
-            out.push(b'\n');
+    /// Write the terminator and, for a refusal, its message.
+    pub fn write_wire(&self, out: &mut impl Write) -> io::Result<()> {
+        match self {
+            Self::Proceed => writeln!(out, "{DONE}"),
+            Self::Blocked(message) => writeln!(out, "{BLOCK}\n{message}"),
+            Self::SequencedHold => writeln!(out, "{SEQUENCED_HOLD}"),
         }
-        /// `head<count><tail>`, then the text verbatim.
-        fn announced(out: &mut Vec<u8>, head: &str, tail: &str, text: &str) {
-            let count = text.split('\n').count();
-            line(out, format!("{head}{count}{tail}").as_bytes(), "");
-            out.extend_from_slice(text.as_bytes());
-            out.push(b'\n');
-        }
-        for record in &self.records {
-            match record {
-                Record::Warning(text) => line(&mut out, b"WARNING\t", text),
-                Record::WarningLines(text) => announced(&mut out, "WARNING-LINES\t", "", text),
-                Record::Plain(text) => line(&mut out, b"PLAIN\t", text),
-                Record::StderrWarningLines(text) => {
-                    announced(&mut out, "STDERR-WARNING-LINES\t", "", text)
-                }
-                Record::OverrideComment => out.extend_from_slice(b"OVERRIDE-COMMENT\n"),
-                Record::HoldRelease { operator, body } => {
-                    announced(&mut out, "HOLD-RELEASE-LINES\t", &format!("\t{operator}"), body)
-                }
-                Record::Labels(text) => announced(&mut out, "LABELS-LINES\t", "", text),
-            }
-        }
-        match &self.outcome {
-            Outcome::Proceed => out.extend_from_slice(format!("{DONE}\n").as_bytes()),
-            Outcome::Blocked(message) => {
-                out.extend_from_slice(format!("{BLOCK}\n").as_bytes());
-                out.extend_from_slice(message.as_bytes());
-                out.push(b'\n');
-            }
-            Outcome::SequencedHold => {
-                out.extend_from_slice(format!("{SEQUENCED_HOLD}\n").as_bytes());
-            }
-        }
-        out
     }
 }
 
@@ -279,21 +258,14 @@ pub fn without_blocked(labels: &str) -> String {
         .join("\n")
 }
 
-/// One `warning` call: the single-line record when the text is one line, the
-/// count-announced form when it is not.
-fn warn(records: &mut Vec<Record>, text: String) {
-    if text.contains('\n') {
-        records.push(Record::WarningLines(text));
-    } else {
-        records.push(Record::Warning(text));
-    }
-}
-
-/// Run the three guards in the shell's order, stopping at the first refusal
-/// or hold.
-#[must_use]
-pub fn run(inputs: &Inputs, host: &dyn Host) -> RunResult {
-    let mut records = Vec::new();
+/// Run the guards in order. Each record must reach the caller before
+/// `emit` returns, so a fallback can see the claim even if the process
+/// stops during the subsequent audit post. A reporting error stops the run.
+pub fn run(
+    inputs: &Inputs,
+    host: &dyn Host,
+    mut emit: impl FnMut(Record) -> io::Result<()>,
+) -> io::Result<Outcome> {
     let mut labels = inputs.labels.clone();
     let pr = inputs.pr.as_str();
 
@@ -308,14 +280,14 @@ pub fn run(inputs: &Inputs, host: &dyn Host) -> RunResult {
                 .to_string();
             if !comments.is_empty() {
                 if let Some(msg) = hold_state::assess(pr, &comments, &inputs.head_sha) {
-                    records.push(Record::Warning(msg));
+                    emit(Record::Warning(msg))?;
                 }
             }
         }
         Verdict::Overridden(msg) => {
-            records.push(Record::Warning(msg));
+            emit(Record::Warning(msg))?;
             if !inputs.dry_run && !inputs.override_commented {
-                records.push(Record::OverrideComment);
+                emit(Record::OverrideComment)?;
                 let body = loom_pr_guard::override_comment(
                     pr,
                     &inputs.head_sha,
@@ -323,25 +295,18 @@ pub fn run(inputs: &Inputs, host: &dyn Host) -> RunResult {
                     &host.now_timestamp(),
                 );
                 if !host.post_override_comment(&inputs.repo, pr, &body) {
-                    records.push(Record::Warning(format!(
+                    emit(Record::Warning(format!(
                         "Could not post loom:pr override audit comment on PR #{pr} (merge \
 proceeds anyway; the warning above is still the log record)"
-                    )));
+                    )))?;
                 }
             }
         }
         Verdict::Blocked(msg) => {
-            if inputs.dry_run {
-                warn(&mut records, format!("[dry-run] Would BLOCK merge of PR #{pr}: {msg}"));
-                return RunResult {
-                    records,
-                    outcome: Outcome::Proceed,
-                };
+            if !inputs.dry_run {
+                return Ok(Outcome::Blocked(msg));
             }
-            return RunResult {
-                records,
-                outcome: Outcome::Blocked(msg),
-            };
+            emit(Record::Warning(format!("[dry-run] Would BLOCK merge of PR #{pr}: {msg}")))?;
         }
     }
 
@@ -374,35 +339,31 @@ proceeds anyway; the warning above is still the log record)"
         ) {
             Decision::Release(body) => {
                 if inputs.allow_stale_checks {
-                    records.push(Record::Warning(format!(
+                    emit(Record::Warning(format!(
                         "--allow-stale-checks: PR #{pr} is being released WITHOUT the \
 stale-check guard (#16144); the audit comment records the override."
-                    )));
+                    )))?;
                 }
                 if inputs.dry_run {
-                    records.push(Record::Warning(format!(
+                    emit(Record::Warning(format!(
                         "[dry-run] Would release the Champion hold on PR #{pr} as @{operator} \
 (comment + remove loom:blocked), then merge"
-                    )));
+                    )))?;
                 } else {
                     // `${out#*$'\n'}` of a `$(...)`: every trailing newline gone.
-                    records.push(Record::HoldRelease {
+                    emit(Record::HoldRelease {
                         operator,
                         body: body.trim_end_matches('\n').to_string(),
-                    });
+                    })?;
                 }
                 labels = without_blocked(&labels);
-                records.push(Record::Labels(labels.clone()));
+                emit(Record::Labels(labels.clone()))?;
             }
             Decision::Refuse(msg) => {
-                if inputs.dry_run {
-                    warn(&mut records, format!("[dry-run] Would BLOCK merge of PR #{pr}: {msg}"));
-                } else {
-                    return RunResult {
-                        records,
-                        outcome: Outcome::Blocked(msg),
-                    };
+                if !inputs.dry_run {
+                    return Ok(Outcome::Blocked(msg));
                 }
+                emit(Record::Warning(format!("[dry-run] Would BLOCK merge of PR #{pr}: {msg}")))?;
             }
         }
     }
@@ -414,40 +375,23 @@ stale-check guard (#16144); the audit comment records the override."
             let after = host.sequenced_after(&inputs.repo, pr);
             let line = labels::sequenced_hold_line(pr, after);
             if inputs.dry_run {
-                warn(
-                    &mut records,
-                    format!("[dry-run] Would HOLD merge of PR #{pr} (exit 7): {line}\n{refusal}"),
-                );
-                return RunResult {
-                    records,
-                    outcome: Outcome::Proceed,
-                };
+                emit(Record::Warning(format!(
+                    "[dry-run] Would HOLD merge of PR #{pr} (exit 7): {line}\n{refusal}"
+                )))?;
+                return Ok(Outcome::Proceed);
             }
-            records.push(Record::Plain(line));
-            records.push(Record::StderrWarningLines(refusal));
-            records.push(Record::StderrWarningLines(EXITING_7.to_string()));
-            return RunResult {
-                records,
-                outcome: Outcome::SequencedHold,
-            };
+            emit(Record::Plain(line))?;
+            emit(Record::StderrWarningLines(refusal))?;
+            emit(Record::StderrWarningLines(EXITING_7.to_string()))?;
+            return Ok(Outcome::SequencedHold);
         }
-        if inputs.dry_run {
-            warn(&mut records, format!("[dry-run] Would BLOCK merge of PR #{pr}: {refusal}"));
-            return RunResult {
-                records,
-                outcome: Outcome::Proceed,
-            };
+        if !inputs.dry_run {
+            return Ok(Outcome::Blocked(refusal));
         }
-        return RunResult {
-            records,
-            outcome: Outcome::Blocked(refusal),
-        };
+        emit(Record::Warning(format!("[dry-run] Would BLOCK merge of PR #{pr}: {refusal}")))?;
     }
 
-    RunResult {
-        records,
-        outcome: Outcome::Proceed,
-    }
+    Ok(Outcome::Proceed)
 }
 
 #[cfg(test)]

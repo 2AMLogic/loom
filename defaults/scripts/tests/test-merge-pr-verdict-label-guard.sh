@@ -365,7 +365,7 @@ assert_not_contains "$src" '"$1" == "--allow-verdict-contradiction"' \
 retired "merge-pr.sh's source invokes _check_verdict_label_contradiction on its own line, before '# Handle auto-merge mode'" \
   "the verdict-label contradiction guard must run before the merge is attempted, or a PR a reviewer explicitly refused can merge beside its loom:pr (#8112)" \
   "the invocation is now the last guard of the sequence in loom-daemon/src/merge_pr/review_signal_guards.rs, reached through _run_review_signal_guards; this function remains only as the fallback a daemon predating the verb takes, and the scan above cannot see the call inside that dispatch" \
-  "merge_pr::review_signal_guards::tests::without_release_hold_the_same_labels_are_a_contradiction and a_sequenced_only_contradiction_holds_with_exit_7 pin the refusal and the exit-7 hold over the label set the guards before it left, merge_pr_review_signal_guards_differential::live_wrapper_guarded_entry_point_table drives the real wrapper under set -euo pipefail and requires the contradiction to exit 1 and the sequencing hold to exit 7 with nothing after the dispatch, and differential_corpus_matches_the_retired_shell_byte_for_byte compares every warning, refusal, forge call and exit code with the frozen shell that this assertion used to guard."
+  "merge_pr_review_signal_guards_differential::live_wrapper_guarded_entry_point_table checks that the script invokes _run_review_signal_guards before _execute_merge_and_verify and exercises the wrapper under set -euo pipefail. The contradiction exits 1 and the sequencing hold exits 7 before any subsequent statement."
 
 # --- Summary ---
 echo ""

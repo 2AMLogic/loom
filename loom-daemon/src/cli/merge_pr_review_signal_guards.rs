@@ -251,13 +251,14 @@ impl ReviewSignalGuardsArgs {
             override_commented: self.override_commented,
         };
         let host = SystemHost::new(self.forge_type, self.forge_helpers);
-        let result = review_signal_guards::run(&inputs, &host);
-        let exit_code = result.exit_code();
-        {
-            let mut out = std::io::stdout().lock();
-            out.write_all(&result.render_wire())?;
-            out.flush()?;
-        }
+        let mut out = std::io::stdout().lock();
+        let outcome = review_signal_guards::run(&inputs, &host, |record| {
+            record.write_wire(&mut out)?;
+            out.flush()
+        })?;
+        outcome.write_wire(&mut out)?;
+        out.flush()?;
+        let exit_code = outcome.exit_code();
         if exit_code != 0 {
             std::process::exit(exit_code);
         }

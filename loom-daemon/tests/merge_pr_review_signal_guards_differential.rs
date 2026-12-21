@@ -19,7 +19,8 @@
 //!    announced payload is only payload.
 //! 3. **The guarded entry point**, table-driven: each guard's refusal and the
 //!    sequencing hold stop the script at the dispatch with no forge write; an
-//!    approved fixture reaches the forge once. The named successor of the two
+//!    approved fixture continues. The test also checks dispatch order in the
+//!    full script. The named successor of the two
 //!    source-order assertions the slice retires.
 
 use std::fs;
@@ -97,7 +98,10 @@ else
        on { print }
        on && /^unset _REVIEW_SIGNAL_GUARDS_RC _RSG_LABELS_BEFORE$/ { ok=1; exit }
        END { if (!ok) exit 99 }' "$mp" >> "$D/wrapper.sh"
-  _check_loom_pr_label() { echo "FALLBACK loom-pr" >> "$D/out.trace"; }
+  # Run the real override fallback against the same recording comment helper.
+  source <(awk '/^_check_loom_pr_label\(\) \{/ { on=1 }
+                on { print }
+                on && /^}$/ { exit }' "$mp")
   _release_champion_hold() { echo "FALLBACK release" >> "$D/out.trace"; }
   _check_verdict_label_contradiction() { echo "FALLBACK verdict" >> "$D/out.trace"; }
   # shellcheck source=/dev/null
@@ -205,6 +209,10 @@ fn corpus() -> Vec<Scenario> {
         Scenario::new("missing_loom_pr_blocked", "loom:other"),
         Scenario::new("missing_loom_pr_dry_run", "loom:other").dry_run(),
         Scenario::new("override_real", "loom:other").allow_unapproved(),
+        Scenario::new("override_multiple_labels", "documentation\nenhancement").allow_unapproved(),
+        Scenario::new("dry_run_missing_approval_and_blocked", "loom:blocked")
+            .dry_run()
+            .release_hold(),
         Scenario::new("override_dry_run", "loom:other")
             .allow_unapproved()
             .dry_run(),
@@ -418,6 +426,33 @@ fn release_hold_requires_a_trusted_approval_even_with_a_trusted_hold() {
         live.trace
     );
     assert!(live.writes.is_empty(), "{}", live.writes);
+}
+
+#[test]
+fn interrupted_daemon_leaves_the_override_claim_for_the_shell_fallback() {
+    let sc = Scenario::new("interrupted_override", "documentation").allow_unapproved();
+    let dir = tmp(sc.name);
+    build(&sc, dir.path());
+    // The daemon launches bash to call the helper. Interrupt that daemon
+    // immediately after its helper has recorded the write, before it returns.
+    fs::write(
+        dir.path().join("forge-helpers.sh"),
+        r#"
+forge_detect() { :; }
+forge_gh_comment_rl_safe() {
+    printf 'COMMENT\t%s\n' "$3" >> "$D/write.trace"
+    kill -TERM "$PPID"
+}
+"#,
+    )
+    .unwrap();
+
+    let live = run_side("live", &sc, dir.path());
+    assert_eq!(live.rc, 0);
+    assert!(live.trace.contains("gave no result"), "{}", live.trace);
+    assert!(live.trace.contains("FALLBACK verdict"), "{}", live.trace);
+    assert_eq!(live.writes.matches("COMMENT\t").count(), 1, "{}", live.writes);
+    assert!(live.trace.contains("commented=true"), "{}", live.trace);
 }
 
 #[test]
@@ -718,6 +753,18 @@ exit 1
 #[test]
 #[allow(clippy::type_complexity)] // one fixed-shape table of fixtures
 fn live_wrapper_guarded_entry_point_table() {
+    // The extracted dispatch below must guard the actual merge entry point.
+    let script = fs::read_to_string(merge_pr_path()).unwrap();
+    let dispatch = script
+        .lines()
+        .position(|line| line.starts_with("_run_review_signal_guards ||"))
+        .expect("top-level review guard dispatch");
+    let merge = script
+        .lines()
+        .position(|line| line == "_execute_merge_and_verify")
+        .expect("top-level merge invocation");
+    assert!(dispatch < merge, "review guards must run before the forge merge");
+
     const GUARD_BLOCK: &str = r#"
 if [[ "$1" == "merge-pr" && "$2" == "--help" ]]; then printf '  review-signal-guards\n'; exit 0; fi
 printf '%s\n' "$*" >> "$D/dispatch.log"
