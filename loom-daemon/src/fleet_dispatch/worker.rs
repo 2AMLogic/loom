@@ -263,6 +263,9 @@ pub fn refusal_token(reason: RefusalReason) -> &'static str {
         // #17575: the fleet-wide hold on content-creating writes stands; no
         // forge call ran.
         RefusalReason::WriteHeld => "captain_write_held",
+        // #17578: the writer identity's content-creation budget has no
+        // permit for the lease comment; no forge call ran.
+        RefusalReason::WriteQueued => "captain_write_queued",
         RefusalReason::Other => "captain_refused",
     }
 }

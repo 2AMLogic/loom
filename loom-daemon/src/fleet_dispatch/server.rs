@@ -32,6 +32,12 @@
 //! arms it, and while it stands every `claim` is refused `write_held` and
 //! `next` answers empty — until its time passes, one claim goes through as
 //! the probe, and that probe's `refuse` or `release` ends it.
+//!
+//! The content-creation budget ([`super::write_budget`], #17578) sits behind
+//! the same gate ([`super::write_gate`]): every claim spends one of its
+//! writer identity's permits on its lease comment, and is refused
+//! `write_queued` with `retry_after_s` when none is free; a direct write
+//! asks for its own on `/v1/write-permit`.
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -57,9 +63,10 @@ use super::proto::{
     FilingLockResponse, FilingUnlockRequest, HeartbeatRequest, HeartbeatResponse,
     KeyMarksReadRequest, KeyMarksReadResponse, KeyMarksRequest, KeyMarksResponse, NextRequest,
     NextResponse, ParkEndedRequest, RefusalReason, RefuseRequest, ReleaseRequest,
-    TokensRefreshRequest, TokensRefreshResponse, CLAIM_PATH, FILING_LOCK_PATH, FILING_UNLOCK_PATH,
-    HEARTBEAT_PATH, KEY_MARKS_PATH, KEY_MARKS_READ_PATH, MAX_HOLDER_LEN, NEXT_PATH,
-    PARK_ENDED_PATH, PATHS, REFUSE_PATH, RELEASE_PATH, TOKENS_REFRESH_PATH,
+    TokensRefreshRequest, TokensRefreshResponse, WritePermitRequest, WritePermitResponse,
+    CLAIM_PATH, FILING_LOCK_PATH, FILING_UNLOCK_PATH, HEARTBEAT_PATH, KEY_MARKS_PATH,
+    KEY_MARKS_READ_PATH, MAX_HOLDER_LEN, NEXT_PATH, PARK_ENDED_PATH, PATHS, REFUSE_PATH,
+    RELEASE_PATH, TOKENS_REFRESH_PATH, WRITE_PERMIT_PATH,
 };
 use super::queue::{Queue, DEFAULT_REFRESH_SECS};
 use super::roster::{Roster, RosterSource};
@@ -67,7 +74,9 @@ use super::table::{
     ClaimDecision, ExpiredAssignment, Inputs, Mono, Policy, RefuseOutcome, RowState, Table,
 };
 use super::telemetry::{self, Call, Counters, HoldFacts};
-use super::write_hold::{self, WriteHold};
+use super::write_budget::{self, check_writer, Class, Decision, Rate};
+use super::write_gate::{Permit, WriteGate};
+use super::write_hold;
 use crate::step_role::StepRole;
 use crate::telemetry::ops::MetricPoint;
 use crate::tokens_pool::health::{CodexAccountHold, CodexQuotaRelease};
@@ -207,10 +216,10 @@ pub struct Server<I: Identity> {
     /// pool (#16596). `None` on a server built without one: no account can
     /// be confirmed, so every key-mark report is refused (fail closed).
     account_registry: Option<AccountRegistry>,
-    /// The fleet-wide hold on content-creating writes (#17575): armed by the
-    /// first host GitHub's content-creation block refuses, gating every
-    /// claim until one probe write lands. Soft state like the rest.
-    write_hold: Mutex<WriteHold>,
+    /// The one gate a content-creating permit passes (#17578): the fleet-wide
+    /// hold on a content-creation block (#17575), then the writer identity's
+    /// budget. Soft state like the rest.
+    write_gate: Mutex<WriteGate>,
 }
 
 /// Answers whether a pool account is registered, from names alone.
@@ -245,6 +254,7 @@ impl<I: Identity> Server<I> {
         epoch: String,
     ) -> Self {
         let table = Table::new(epoch.clone(), policy, clock.now(), roster.fleet_mode_hosts());
+        let write_budget = roster.write_budget();
         Self {
             identity,
             clock,
@@ -264,7 +274,7 @@ impl<I: Identity> Server<I> {
             token_refresh_slot: tokio::sync::Mutex::new(TokenRefreshSlot::default()),
             key_marks: Mutex::new(Exchange::new()),
             account_registry: None,
-            write_hold: Mutex::new(WriteHold::new(write_hold::DEFAULT_HOLD)),
+            write_gate: Mutex::new(WriteGate::new(write_hold::DEFAULT_HOLD, write_budget)),
         }
     }
 
@@ -274,7 +284,23 @@ impl<I: Identity> Server<I> {
     /// `Retry-After`. Clamped to [`write_hold::MAX_HOLD`].
     #[must_use]
     pub fn with_write_hold(mut self, default_hold: Duration) -> Self {
-        self.write_hold = Mutex::new(WriteHold::new(default_hold));
+        self.write_gate
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_default_hold(default_hold);
+        self
+    }
+
+    /// The content-creation budget's rate (#17578): writes an hour the
+    /// captain grants per writer identity. Served from the roster's, which is
+    /// the fleet store's `fleetDispatch.writeBudgetPerHour`; this is for a
+    /// server built without one.
+    #[must_use]
+    pub fn with_write_budget(mut self, rate: Rate) -> Self {
+        self.write_gate
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_rate(self.clock.now(), rate);
         self
     }
 
@@ -569,9 +595,19 @@ impl<I: Identity> Server<I> {
         &self.epoch
     }
 
-    /// Replace the roster (a reload).
+    /// Replace the roster (a reload), and apply the fleet store's
+    /// content-creation budget rate from now (#17578).
     pub fn set_roster(&self, roster: Roster) {
         let expected = roster.fleet_mode_hosts();
+        let (rate, warning) =
+            (roster.write_budget(), roster.write_budget_warning().map(str::to_string));
+        self.write_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_rate(self.clock.now(), rate);
+        if let Some(warning) = warning {
+            log::warn!("fleet-dispatch: {warning}");
+        }
         if let Ok(mut r) = self.roster.write() {
             *r = Arc::new(roster);
         }
@@ -641,7 +677,7 @@ impl<I: Identity> Server<I> {
         // #17575: a probe claim whose row expired answered like a release.
         let now = self.clock.now();
         let event = self
-            .write_hold
+            .write_gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .expired(now, row);
@@ -799,6 +835,7 @@ impl<I: Identity> Server<I> {
             PARK_ENDED_PATH => self.park_ended(host, body, &mut call),
             FILING_LOCK_PATH => self.filing_lock(host, body, &mut call),
             FILING_UNLOCK_PATH => self.filing_unlock(host, body, &mut call),
+            WRITE_PERMIT_PATH => self.write_permit(host, body, &mut call),
             TOKENS_REFRESH_PATH => Err(self
                 .error(404, "the tokens-refresh route is served async (Server::tokens_refresh)")),
             KEY_MARKS_PATH => self.key_marks_report(host, body),
@@ -856,21 +893,31 @@ impl<I: Identity> Server<I> {
                     && row.state != RowState::Held
                     && row.step == req.step
             });
-            let mut hold = self
-                .write_hold
+            let mut gate = self
+                .write_gate
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (gate, lapsed) = hold.gate(now);
+            // #17578: the lease comment's permit passes the one gate — the
+            // hold, then the writer identity's budget — and is spent only
+            // once the table grants the claim.
+            let (permit, lapsed) = gate.permit(now, write_budget::DEFAULT_WRITER, Class::Verdict);
             hold_event = lapsed;
             if !renews_own {
-                if let write_hold::Gate::Held { retry_after_s }
-                | write_hold::Gate::Wait { retry_after_s } = gate
-                {
-                    counters.claim_refused(RefusalReason::WriteHeld);
-                    call.reason = Some(RefusalReason::WriteHeld.as_str().to_string());
+                let refused = match permit {
+                    Permit::Held { retry_after_s } => {
+                        Some((RefusalReason::WriteHeld, retry_after_s))
+                    }
+                    Permit::Queued { retry_after_s } => {
+                        Some((RefusalReason::WriteQueued, retry_after_s))
+                    }
+                    Permit::Open | Permit::Probe => None,
+                };
+                if let Some((reason, retry_after_s)) = refused {
+                    counters.claim_refused(reason);
+                    call.reason = Some(reason.as_str().to_string());
                     call.retry_after_s = Some(retry_after_s);
                     return ClaimDecision::Refused {
-                        reason: RefusalReason::WriteHeld,
+                        reason,
                         held_by: None,
                         holder_assignment_id: None,
                         retry_after_s,
@@ -907,13 +954,16 @@ impl<I: Identity> Server<I> {
             if step_is_merge(&req.step) {
                 call.merge_slot_holder = Some(slot_holder(t, &req.repo));
             }
-            // The claim the gate offered as the probe, once granted: every
-            // other claim now waits for its lease comment's answer.
+            // A granted claim spends its lease comment's permit. The one the
+            // gate offered as the probe, once granted: every other claim now
+            // waits for its lease comment's answer.
             if !renews_own {
-                if let (write_hold::Gate::Probe, ClaimDecision::Granted { assignment_id, .. }) =
-                    (&gate, &d)
-                {
-                    hold_event = Some(hold.probe_started(now, host, assignment_id));
+                if let ClaimDecision::Granted { assignment_id, .. } = &d {
+                    let spent = gate.take(now, write_budget::DEFAULT_WRITER, Class::Verdict);
+                    debug_assert!(matches!(spent, Decision::Granted));
+                    if permit == Permit::Probe {
+                        hold_event = Some(gate.probe_started(now, host, assignment_id));
+                    }
                 }
             }
             d
@@ -959,7 +1009,9 @@ impl<I: Identity> Server<I> {
     /// is skipped; the grace window answers empty. An empty list is an
     /// answer, never an error. The fleet-wide write hold (#17575) answers
     /// empty while it stands or a probe is in flight, and offers at most one
-    /// item as the probe once its time passed.
+    /// item as the probe once its time passed. The content-creation budget
+    /// (#17578) stops the offers once the writer identity has no permit
+    /// free (`write_queued`, with the wait).
     fn next(&self, host: &str, body: &[u8], call: &mut Call) -> Result<Reply, Reply> {
         let req: NextRequest = self.parse(host, body)?;
         let (mut by_repo, age) = {
@@ -981,22 +1033,22 @@ impl<I: Identity> Server<I> {
         let mut hold_event = None;
         let assignments = self.with_table(|t, now, counters| {
             let mut out: Vec<Assignment> = Vec::new();
-            let mut hold = self
-                .write_hold
+            let mut gate = self
+                .write_gate
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (gate, lapsed) = hold.gate(now);
+            // #17578: every offer begins with a lease comment, so each takes
+            // a permit through the one gate; with none free, nothing more is
+            // offered this call.
+            let (permit, lapsed) = gate.permit(now, write_budget::DEFAULT_WRITER, Class::Verdict);
             hold_event = lapsed;
-            let probe = match gate {
-                write_hold::Gate::Open => false,
-                write_hold::Gate::Probe => true,
-                write_hold::Gate::Held { retry_after_s }
-                | write_hold::Gate::Wait { retry_after_s } => {
-                    call.reason = Some(RefusalReason::WriteHeld.as_str().to_string());
-                    call.retry_after_s = Some(retry_after_s);
-                    return out;
-                }
-            };
+            let probe = permit == Permit::Probe;
+            let mut permit = permit;
+            if let Permit::Held { retry_after_s } | Permit::Queued { retry_after_s } = permit {
+                call.reason = Some(refusal_reason(permit).as_str().to_string());
+                call.retry_after_s = Some(retry_after_s);
+                return out;
+            }
             let slots = if probe { slots.min(1) } else { slots };
             'rounds: while out.len() < slots {
                 let mut progressed = false;
@@ -1012,12 +1064,23 @@ impl<I: Identity> Server<I> {
                         {
                             continue;
                         }
+                        match permit {
+                            Permit::Open | Permit::Probe => {}
+                            Permit::Held { retry_after_s } | Permit::Queued { retry_after_s } => {
+                                call.reason = Some(refusal_reason(permit).as_str().to_string());
+                                call.retry_after_s = Some(retry_after_s);
+                                break 'rounds;
+                            }
+                        }
                         match t.claim(now, host, &e.repo, item, step) {
                             ClaimDecision::Granted {
                                 assignment_id,
                                 ttl_s,
                                 ..
                             } => {
+                                let spent =
+                                    gate.take(now, write_budget::DEFAULT_WRITER, Class::Verdict);
+                                debug_assert!(matches!(spent, Decision::Granted));
                                 out.push(Assignment {
                                     assignment_id,
                                     repo: e.repo.clone(),
@@ -1039,10 +1102,13 @@ impl<I: Identity> Server<I> {
                 if !progressed {
                     break;
                 }
+                permit = gate
+                    .permit(now, write_budget::DEFAULT_WRITER, Class::Verdict)
+                    .0;
             }
             if probe {
                 if let Some(a) = out.first() {
-                    hold_event = Some(hold.probe_started(now, host, &a.assignment_id));
+                    hold_event = Some(gate.probe_started(now, host, &a.assignment_id));
                 }
             }
             out
@@ -1088,7 +1154,7 @@ impl<I: Identity> Server<I> {
             // hold whatever the row says; a probe refused for any other
             // reason still proves its write landed.
             hold_event = self
-                .write_hold
+                .write_gate
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .refused(now, host, &req.assignment_id, blocked, req.retry_after_s);
@@ -1254,6 +1320,81 @@ impl<I: Identity> Server<I> {
         }))
     }
 
+    /// `POST /v1/write-permit` (#17578): a content-creating write that stays
+    /// direct asks for its permit, through the one gate a claim's lease
+    /// comment passes — the hold, then the writer identity's budget. A
+    /// refusal is an answer, not an error. Not gated on the start-up grace
+    /// window: the gate is soft state, like the filing slot. A grant that is
+    /// the hold's one probe write carries a `permit_id` the caller answers
+    /// through `/v1/release` or `/v1/refuse`.
+    fn write_permit(&self, host: &str, body: &[u8], call: &mut Call) -> Result<Reply, Reply> {
+        let req: WritePermitRequest = self.parse(host, body)?;
+        check_writer(&req.writer).map_err(|m| self.error(400, m))?;
+        let now = self.clock.now();
+        let mut counters = self
+            .counters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (response, event) = {
+            let mut gate = self
+                .write_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (permit, lapsed) = gate.permit(now, &req.writer, req.class);
+            let mut probe = None;
+            let response = match permit {
+                Permit::Open | Permit::Probe => {
+                    let permit_id = (permit == Permit::Probe).then(new_permit_id);
+                    let spent = gate.take(now, &req.writer, req.class);
+                    debug_assert!(matches!(spent, Decision::Granted));
+                    if let Some(id) = &permit_id {
+                        call.assignment_id = Some(id.clone());
+                        probe = Some(gate.probe_started(now, host, id));
+                    }
+                    log::debug!(
+                        "fleet-dispatch: write permit to {host} ({} as {}, {} left)",
+                        req.class.as_str(),
+                        req.writer,
+                        gate.level(now, &req.writer)
+                    );
+                    call.result = "granted";
+                    call.reason = Some(req.class.as_str().to_string());
+                    WritePermitResponse {
+                        server_epoch: self.epoch.clone(),
+                        granted: true,
+                        reason: None,
+                        retry_after_s: None,
+                        permit_id,
+                    }
+                }
+                Permit::Held { retry_after_s } | Permit::Queued { retry_after_s } => {
+                    let reason = refusal_reason(permit);
+                    counters.permit_refused(reason);
+                    call.result = "refused";
+                    call.reason = Some(reason.as_str().to_string());
+                    call.retry_after_s = Some(retry_after_s);
+                    log::info!(
+                        "fleet-dispatch: write permit to {host} refused {} (retry in {retry_after_s}s)",
+                        reason.as_str()
+                    );
+                    WritePermitResponse {
+                        server_epoch: self.epoch.clone(),
+                        granted: false,
+                        reason: Some(reason),
+                        retry_after_s: Some(retry_after_s),
+                        permit_id: None,
+                    }
+                }
+            };
+            (response, probe.or(lapsed))
+        };
+        drop(counters);
+        if let Some(event) = event {
+            self.report_write_hold(&event);
+        }
+        Ok(self.ok(&response))
+    }
+
     fn release(&self, host: &str, body: &[u8], call: &mut Call) -> Result<Reply, Reply> {
         let req: ReleaseRequest = self.parse(host, body)?;
         call.assignment_id = Some(req.assignment_id.clone());
@@ -1273,7 +1414,7 @@ impl<I: Identity> Server<I> {
             }
             // #17575: the probe's step ran, so its lease comment landed.
             hold_event = self
-                .write_hold
+                .write_gate
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .released(now, host, &req.assignment_id);
@@ -1409,6 +1550,20 @@ impl<I: Identity> Server<I> {
     }
 }
 
+/// Why the gate refused a permit: the hold stands, or the budget is out.
+fn refusal_reason(permit: Permit) -> RefusalReason {
+    match permit {
+        Permit::Held { .. } => RefusalReason::WriteHeld,
+        Permit::Queued { .. } | Permit::Open | Permit::Probe => RefusalReason::WriteQueued,
+    }
+}
+
+/// A probe permit's id, which its caller answers `/v1/release` and
+/// `/v1/refuse` with in place of an assignment id.
+fn new_permit_id() -> String {
+    format!("write-{}", uuid::Uuid::new_v4().simple())
+}
+
 /// A filing `holder` id: non-empty and bounded.
 fn check_holder(holder: &str) -> Result<(), &'static str> {
     if holder.is_empty() || holder.len() > MAX_HOLDER_LEN {
@@ -1452,7 +1607,8 @@ host_body!(
     FilingUnlockRequest,
     TokensRefreshRequest,
     KeyMarksRequest,
-    KeyMarksReadRequest
+    KeyMarksReadRequest,
+    WritePermitRequest
 );
 
 /// A parsed request head.

@@ -1434,6 +1434,215 @@ fn the_hold_takes_the_configured_default_and_believes_a_report_without_a_row() {
     refused_write_held(&s, B, 7, 300);
 }
 
+// ---- the content-creation budget (#17578) -------------------------------
+
+/// A server past its grace window whose writer identity may spend 48 writes
+/// an hour, 12 at a time (a proposal leaves the lower 6).
+fn budgeted_server(node_name: &str, clock: &Arc<ManualClock>) -> Arc<Server<StaticIdentity>> {
+    let s = Arc::new(
+        Server::new(identity(node_name), clock.clone(), roster(), Policy::default(), "e".into())
+            .with_write_budget(super::super::write_budget::Rate::new(48)),
+    );
+    clock.set(100);
+    s
+}
+
+fn permit_body(host: &str, writer: &str, class: &str) -> Value {
+    json!({"host_id": host, "writer": writer, "class": class})
+}
+
+/// Ask `/v1/write-permit`; the parsed answer and the captain's span facts.
+fn ask_permit(s: &Server<StaticIdentity>, host: &str, writer: &str, class: &str) -> (Value, Call) {
+    let (reply, call) = s.handle(
+        host,
+        "/v1/write-permit",
+        permit_body(host, writer, class).to_string().as_bytes(),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(call.endpoint, "/v1/write-permit");
+    (serde_json::from_str(&reply.body).unwrap(), call)
+}
+
+/// A claim spends one of its writer identity's permits on its lease comment:
+/// the burst granted, the next claim is refused `write_queued` with the wait
+/// for a permit, and `next` stops offering the same way. The refusal is a
+/// free pass (counted, no forge call) and the refill serves the next claim.
+#[test]
+fn claims_spend_the_budget_and_queue_when_it_is_out() {
+    let clock = Arc::new(ManualClock::default());
+    let s = budgeted_server("node-a", &clock);
+    s.queue()
+        .refresh_repos([&next_snapshot("acme/w", &(1..=40).collect::<Vec<_>>())]);
+    for item in 1..=12u64 {
+        granted_id(&ask_claim(&s, if item % 2 == 0 { A } else { B }, item, "builder"));
+    }
+    let (reply, call) =
+        s.handle(A, "/v1/claim", claim_body(A, 13, "builder").to_string().as_bytes());
+    let refused: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(refused["granted"], json!(false), "{refused}");
+    assert_eq!(refused["reason"], json!("write_queued"));
+    assert_eq!(refused["retry_after_s"], json!(75), "one write's refill at 48 an hour");
+    assert_eq!(
+        (call.result, call.reason.as_deref(), call.retry_after_s),
+        ("refused", Some("write_queued"), Some(75))
+    );
+    // `next` offers nothing while the identity is out, and says why.
+    let (reply, call) =
+        s.handle(B, "/v1/next", next_body(B, 4, &["builder"]).to_string().as_bytes());
+    let next: Value = serde_json::from_str(&reply.body).unwrap();
+    assert!(offered(&next).is_empty(), "{next}");
+    assert_eq!(
+        (call.result, call.reason.as_deref(), call.retry_after_s),
+        ("ok", Some("write_queued"), Some(75))
+    );
+    let c = s.counters.lock().unwrap().clone();
+    assert_eq!(c.refusals.get(&("claim", "write_queued".to_string())), Some(&1));
+    // The hold stands open: it is the budget that refused, not GitHub.
+    assert_eq!(
+        s.write_gate
+            .lock()
+            .unwrap()
+            .level(clock.now(), "fleet-writer"),
+        0
+    );
+    // One permit refilled: granted, and `next` offers that one and stops.
+    clock.set(175);
+    granted_id(&ask_claim(&s, A, 13, "builder"));
+    clock.set(250);
+    let (reply, call) =
+        s.handle(B, "/v1/next", next_body(B, 4, &["builder"]).to_string().as_bytes());
+    let next: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(offered(&next).len(), 1, "{next}");
+    assert_eq!(call.result, "granted");
+    clock.set(250 + 150);
+    let (reply, call) =
+        s.handle(B, "/v1/next", next_body(B, 4, &["builder"]).to_string().as_bytes());
+    let next: Value = serde_json::from_str(&reply.body).unwrap();
+    // Two permits in hand: two offers, then the budget stops the round.
+    assert_eq!(offered(&next).len(), 2, "{next}");
+    assert_eq!((call.result, call.reason.as_deref()), ("granted", Some("write_queued")));
+}
+
+/// `/v1/write-permit` is one gate with the claim's lease comment: the hold
+/// comes first and answers `write_held`, then the budget answers
+/// `write_queued`, and a grant past the hold's time is the one probe,
+/// answered by `/v1/release` with its `permit_id`.
+#[tokio::test]
+async fn a_permit_passes_the_hold_then_the_budget_and_may_be_the_probe() {
+    use super::super::write_budget::DEFAULT_WRITER;
+    let clock = Arc::new(ManualClock::default());
+    let s = budgeted_server("node-a", &clock);
+    // The claims of the fleet spent the identity's burst: a direct verdict
+    // queues behind them, with the wait.
+    for item in 1..=12u64 {
+        granted_id(&ask_claim(&s, A, item, "builder"));
+    }
+    let (queued, call) = ask_permit(&s, B, DEFAULT_WRITER, "verdict");
+    assert_eq!(
+        queued,
+        json!({"server_epoch": "e", "granted": false, "reason": "write_queued",
+                              "retry_after_s": 75})
+    );
+    assert_eq!((call.result, call.retry_after_s), ("refused", Some(75)));
+    // Another writer identity has its own budget.
+    let (granted, call) = ask_permit(&s, B, "app-2", "proposal");
+    assert_eq!(granted, json!({"server_epoch": "e", "granted": true}));
+    assert_eq!((call.result, call.reason.as_deref()), ("granted", Some("proposal")));
+    // A claim's grant is refused: GitHub blocked its lease comment, so the
+    // hold stands, and the gate answers `write_held` before any budget.
+    let a = granted_id(&ask_claim(&s, A, 1, "builder"));
+    let _ = s.handle(A, "/v1/refuse", blocked_refusal(A, &a, Some(60)).to_string().as_bytes());
+    let (held, call) = ask_permit(&s, B, "app-2", "verdict");
+    assert_eq!(held["reason"], json!("write_held"));
+    assert_eq!(held["retry_after_s"], json!(60));
+    assert_eq!((call.result, call.reason.as_deref()), ("refused", Some("write_held")));
+    let c = s.counters.lock().unwrap().clone();
+    assert_eq!(c.refusals.get(&("permit", "write_queued".to_string())), Some(&1));
+    assert_eq!(c.refusals.get(&("permit", "write_held".to_string())), Some(&1));
+    // The hold's time passed: the next write, a direct one, is the probe.
+    clock.set(160);
+    let (probe, call) = ask_permit(&s, B, "app-2", "verdict");
+    assert_eq!(probe["granted"], json!(true));
+    let permit_id = probe["permit_id"].as_str().unwrap().to_string();
+    assert!(permit_id.starts_with("write-"), "{probe}");
+    assert_eq!(call.assignment_id.as_deref(), Some(permit_id.as_str()));
+    refused_write_held(&s, A, 13, write_hold::PROBE_WAIT_S);
+    let (held, _) = ask_permit(&s, A, "app-2", "verdict");
+    assert_eq!(held["reason"], json!("write_held"));
+    // The probe's write landed: its caller says so by the permit id, and
+    // the hold lifts for everyone.
+    let release = json!({"host_id": B, "assignment_id": permit_id, "outcome": "success"});
+    let (reply, _) = s.handle(B, "/v1/release", release.to_string().as_bytes());
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["known"], json!(false));
+    // One permit refilled for the fleet's writer: the claim goes through.
+    clock.set(175);
+    granted_id(&ask_claim(&s, A, 13, "builder"));
+    // Identity is the roster's (loopback is node-a), and the writer is a
+    // bounded token.
+    let addr = listen(Arc::clone(&s)).await;
+    let (status, body) = post(addr, "/v1/write-permit", &permit_body(A, "app-2", "verdict")).await;
+    assert_eq!((status, &body["granted"]), (200, &json!(true)), "{body}");
+    let (status, body) = post(addr, "/v1/write-permit", &permit_body(B, "app-2", "verdict")).await;
+    assert_eq!(status, 403, "host_id is not the caller's: {body}");
+    let (status, _) = post(addr, "/v1/write-permit", &permit_body(A, "", "verdict")).await;
+    assert_eq!(status, 400);
+    let (status, _) = post(addr, "/v1/write-permit", &permit_body(A, "app 2", "verdict")).await;
+    assert_eq!(status, 400);
+    let (status, _) = post(addr, "/v1/write-permit", &permit_body(A, "app-2", "letter")).await;
+    assert_eq!(status, 400);
+}
+
+/// Under contention a proposal queues while a verdict on the same identity
+/// is granted: the proposal may spend only the upper half of the burst.
+#[test]
+fn a_proposal_permits_waits_while_a_verdict_is_granted() {
+    let clock = Arc::new(ManualClock::default());
+    let s = budgeted_server("node-a", &clock);
+    for _ in 0..6 {
+        let (granted, _) = ask_permit(&s, A, "app-1", "verdict");
+        assert_eq!(granted["granted"], json!(true));
+    }
+    let (proposal, call) = ask_permit(&s, A, "app-1", "proposal");
+    assert_eq!(proposal["reason"], json!("write_queued"), "{proposal}");
+    assert_eq!(call.retry_after_s, Some(75));
+    let (verdict, _) = ask_permit(&s, A, "app-1", "verdict");
+    assert_eq!(verdict["granted"], json!(true), "{verdict}");
+}
+
+/// A reload of the fleet store applies its rate from now: the captain's
+/// buckets refill at it, keeping what they hold.
+#[test]
+fn a_roster_reload_sets_the_budget_rate() {
+    let clock = Arc::new(ManualClock::default());
+    let s = budgeted_server("node-a", &clock);
+    let host = |node: &str, fleet_mode: bool| RosterHost {
+        tailnet_node: Some(node.to_string()),
+        fleet_mode,
+    };
+    let slower = Roster::with_write_budget(
+        BTreeMap::from([
+            (A.to_string(), host("node-a", true)),
+            (B.to_string(), host("node-b", true)),
+        ]),
+        super::super::write_budget::Rate::new(24),
+    );
+    s.set_roster(slower);
+    let mut gate = s.write_gate.lock().unwrap();
+    assert_eq!(gate.level(clock.now(), "fleet-writer"), 12, "a bucket of 12 at 24 an hour");
+    gate.set_rate(clock.now(), super::super::write_budget::Rate::new(400));
+    assert_eq!(gate.level(clock.now(), "fleet-writer"), 12);
+    drop(gate);
+    for item in 1..=12u64 {
+        granted_id(&ask_claim(&s, A, item, "builder"));
+    }
+    let (reply, _) = s.handle(A, "/v1/claim", claim_body(A, 13, "builder").to_string().as_bytes());
+    let refused: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(
+        (refused["reason"].clone(), refused["retry_after_s"].clone()),
+        (json!("write_queued"), json!(9))
+    );
+}
+
 /// Identity is the same `whois` as for claims, and the holder id is bounded.
 #[tokio::test]
 async fn filing_calls_need_a_roster_host_and_a_bounded_holder() {

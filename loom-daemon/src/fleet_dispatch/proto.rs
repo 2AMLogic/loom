@@ -18,6 +18,7 @@
 //! | [`TOKENS_REFRESH_PATH`] | [`TokensRefreshRequest`] | [`TokensRefreshResponse`] |
 //! | [`KEY_MARKS_PATH`] | [`KeyMarksRequest`] | [`KeyMarksResponse`] |
 //! | [`KEY_MARKS_READ_PATH`] | [`KeyMarksReadRequest`] | [`KeyMarksReadResponse`] |
+//! | [`WRITE_PERMIT_PATH`] | [`WritePermitRequest`] | [`WritePermitResponse`] |
 //!
 //! A `claim` refusal is an **answer** (HTTP 200, `granted: false`), never a
 //! failure. Non-200 statuses carry an [`ErrorResponse`]: `400` malformed,
@@ -29,6 +30,14 @@
 //! ([`super::write_hold`]): every host's claim is then refused
 //! [`RefusalReason::WriteHeld`] until the hold ends and one probe write
 //! lands.
+//!
+//! A content-creating write that stays direct asks the captain for a permit
+//! first (#17578): `/v1/write-permit` names its writer identity and its
+//! class, and the captain answers `granted: true`, or `granted: false` with
+//! `write_held` (the hold stands) or `write_queued` (the identity's budget
+//! has no permit free) and `retry_after_s`. A claim takes its lease
+//! comment's permit through the same gate, so a claim can be refused
+//! [`RefusalReason::WriteQueued`] the same way.
 //!
 //! Readers are tolerant: unknown fields are ignored, so a later phase can add
 //! fields without breaking an older peer. `step` travels as the step wire
@@ -73,8 +82,11 @@ pub const KEY_MARKS_PATH: &str = "/v1/key-marks";
 /// (#16596): what every host reported, for a host about to choose a key.
 pub const KEY_MARKS_READ_PATH: &str = "/v1/key-marks-read";
 
+/// `POST` path of a content-creating write's permit request (#17578).
+pub const WRITE_PERMIT_PATH: &str = "/v1/write-permit";
+
 /// Every path.
-pub const PATHS: [&str; 11] = [
+pub const PATHS: [&str; 12] = [
     HEARTBEAT_PATH,
     CLAIM_PATH,
     REFUSE_PATH,
@@ -86,6 +98,7 @@ pub const PATHS: [&str; 11] = [
     TOKENS_REFRESH_PATH,
     KEY_MARKS_PATH,
     KEY_MARKS_READ_PATH,
+    WRITE_PERMIT_PATH,
 ];
 
 /// The `refuse` reason that holds the item for the forge lease TTL: someone
@@ -316,6 +329,12 @@ pub enum RefusalReason {
     /// in flight). A worker that predates it reads it as [`Self::Other`]
     /// and still refuses.
     WriteHeld,
+    /// The writer identity's content-creation budget has no permit free
+    /// (#17578): a claim begins with a lease comment, so it waits for one
+    /// like any direct write. `retry_after_s` is when a permit will be. A
+    /// worker that predates it reads it as [`Self::Other`] and still
+    /// refuses.
+    WriteQueued,
     /// A reason this build does not know (a newer server). Never sent by
     /// this server.
     #[serde(other)]
@@ -334,6 +353,7 @@ impl RefusalReason {
             Self::Cooldown => "cooldown",
             Self::Unchanged => "unchanged",
             Self::WriteHeld => "write_held",
+            Self::WriteQueued => "write_queued",
             Self::Other => "other",
         }
     }
@@ -526,6 +546,41 @@ pub struct FilingLockResponse {
     /// Seconds before asking again is worthwhile, on a refusal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_s: Option<u64>,
+}
+
+/// `POST /v1/write-permit`: a content-creating write that stays direct
+/// asks for its permit (#17578). `writer` is the identity GitHub will count
+/// the write against (an `app-<id>`, a bot's login); `class` says which
+/// kind of write, so a proposal waits before a claim, a verdict or a merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WritePermitRequest {
+    pub host_id: String,
+    pub writer: String,
+    pub class: super::write_budget::Class,
+}
+
+/// The answer to a permit request: `{granted: true}` or `{granted: false,
+/// reason, retry_after_s}`, with `server_epoch`. A refusal is an answer
+/// (HTTP 200), never a failure. `reason` is [`RefusalReason::WriteHeld`] or
+/// [`RefusalReason::WriteQueued`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WritePermitResponse {
+    pub server_epoch: String,
+    pub granted: bool,
+    /// [`RefusalReason::WriteHeld`] or [`RefusalReason::WriteQueued`], on a
+    /// refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<RefusalReason>,
+    /// Seconds before asking again is worthwhile, on a refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_s: Option<u64>,
+    /// Set when the grant is the hold's one probe write (#17575): the
+    /// caller answers it with `/v1/release` (`outcome: success`) when its
+    /// write landed, or `/v1/refuse` (`content_creation_blocked`) when GitHub
+    /// refused it, naming this as `assignment_id`. Unanswered, it lapses in
+    /// 120 s like a probe claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permit_id: Option<String>,
 }
 
 /// `POST /v1/filing-unlock`: the burst ended (#13918). Holder-scoped: a no-op
@@ -787,6 +842,7 @@ pub struct ErrorResponse {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::fleet_dispatch::write_budget::Class;
     use serde_json::json;
 
     #[test]
@@ -948,6 +1004,7 @@ mod tests {
             RefusalReason::Cooldown,
             RefusalReason::Unchanged,
             RefusalReason::WriteHeld,
+            RefusalReason::WriteQueued,
         ] {
             assert_eq!(serde_json::to_value(r).unwrap(), json!(r.as_str()));
         }
@@ -1073,6 +1130,57 @@ mod tests {
         .unwrap();
         assert!(!held.granted && held.ttl_s.is_none());
         assert!(PATHS.contains(&FILING_LOCK_PATH) && PATHS.contains(&FILING_UNLOCK_PATH));
+    }
+
+    /// #17578: a permit request names its writer and class; a grant is bare
+    /// unless it is the hold's probe, and a refusal is `write_held` or
+    /// `write_queued` with `retry_after_s`.
+    #[test]
+    fn a_write_permit_round_trips_and_each_answer_serialises_only_its_half() {
+        let req: WritePermitRequest = serde_json::from_value(json!({
+            "host_id": "worker-a", "writer": "app-4486636", "class": "proposal", "extra": 1
+        }))
+        .unwrap();
+        assert_eq!(req.class, Class::Proposal);
+        let grant = WritePermitResponse {
+            server_epoch: "e".into(),
+            granted: true,
+            reason: None,
+            retry_after_s: None,
+            permit_id: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&grant).unwrap(),
+            json!({"server_epoch": "e", "granted": true})
+        );
+        let probe = WritePermitResponse {
+            permit_id: Some("w-1".into()),
+            ..grant.clone()
+        };
+        assert_eq!(
+            serde_json::to_value(&probe).unwrap(),
+            json!({"server_epoch": "e", "granted": true, "permit_id": "w-1"})
+        );
+        let queued = WritePermitResponse {
+            granted: false,
+            reason: Some(RefusalReason::WriteQueued),
+            retry_after_s: Some(15),
+            ..grant
+        };
+        assert_eq!(
+            serde_json::to_value(&queued).unwrap(),
+            json!({"server_epoch": "e", "granted": false, "reason": "write_queued", "retry_after_s": 15})
+        );
+        let held: WritePermitResponse = serde_json::from_value(json!({
+            "server_epoch": "e", "granted": false, "reason": "write_held", "retry_after_s": 60
+        }))
+        .unwrap();
+        assert_eq!(held.reason, Some(RefusalReason::WriteHeld));
+        assert!(serde_json::from_value::<WritePermitRequest>(
+            json!({"host_id": "worker-a", "writer": "app-1", "class": "letter"})
+        )
+        .is_err());
+        assert!(PATHS.contains(&WRITE_PERMIT_PATH));
     }
 
     /// #16722: the fingerprint and kind are additive both ways. An old
