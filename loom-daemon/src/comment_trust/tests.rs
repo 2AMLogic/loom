@@ -234,6 +234,9 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         ("claim_reconciliation/trusted_comments_tests.rs", "test"),
         // #16144: in-memory fixtures for the release-hold staleness guard; no forge read.
         ("merge_pr/hold_release/tests.rs", "test fixture"),
+        // FakeHost supplies in-memory hold and approval markers. The live
+        // SystemHost filters the forge listing through TrustPolicy::trusted_bodies.
+        ("merge_pr/review_signal_guards/tests.rs", "test fixture"),
         // #10235: in-memory `PrComment` fixtures for the liveness predicate; no forge read.
         ("claim_reconciliation/liveness_tests.rs", "test fixture"),
         ("claim_reconciliation/read_cache_tests.rs", "test"),
