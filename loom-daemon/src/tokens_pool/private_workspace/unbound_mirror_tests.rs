@@ -615,7 +615,7 @@ fn an_object_origin_no_longer_serves_refuses_with_the_remedy_and_keeps_the_clone
             assert!(text.contains("workspace Git fsck failed"), "{text}");
             assert!(text.contains("recreate the seat with its mirror bind"), "{text}");
             assert!(text.contains(&format!("accounts session attach {}", seat.account)), "{text}");
-            assert!(text.contains("git fsck --connectivity-only --no-reflogs"), "{text}");
+            assert!(text.contains("git fsck --connectivity-only`"), "{text}");
             assert!(!text.contains(SEAT_DIRTY_REASON), "{text}");
             assert_eq!(seat.tracking_refs(), refs, "proof refusal keeps all tracking refs");
             assert_eq!(seat.object_files(), objects, "proof refusal installs no origin packs");
@@ -780,6 +780,92 @@ fn an_unfinished_linked_merge_keeps_its_parent_and_can_use_an_advertised_pull_re
     assert!(!repo.join(".git/objects/info/alternates").exists());
     git(&work.worktree, &["commit", "--no-edit"]);
     assert_eq!(git(&work.worktree, &["rev-parse", "HEAD^2"]), work.published);
+}
+
+/// #17513: the connectivity proof reads what detaching the alternate would
+/// orphan — a root-level ref (`ORIG_HEAD` on its own, or a custom
+/// `SAVED_HEAD`) and every reflog entry — by the operator's ruling. A commit
+/// origin no longer serves, named only there, refuses the recovery before
+/// anything is installed; once origin serves it again the recovery
+/// completes and the name still resolves. A remote-tracking reflog, which
+/// recovery replaces as `fetch --prune` would, refuses nothing (the
+/// force-pushed tracking tip above), and an entry that cannot be read at
+/// all refuses the same way, until it is moved aside.
+#[test]
+#[serial(private_workspace_fork)]
+fn root_refs_and_reflogs_are_proven_before_the_alternate_is_detached() {
+    use std::io::Write;
+
+    let _fork = super::tests::fork_guard();
+    for name in ["ORIG_HEAD", "SAVED_HEAD", "reflog"] {
+        let (seat, work) = BorrowingSeat::new(Layout::Primary, false);
+        seat.remove_feature_worktree(&work);
+        let repo = seat.repo();
+        seat.restore_test_mirror();
+        let dropped = work.published.clone();
+        let git_dir = repo.join(".git");
+        if name == "reflog" {
+            let head = git(&repo, &["rev-parse", "HEAD"]);
+            let mut log = std::fs::read(git_dir.join("logs/HEAD")).unwrap();
+            assert!(!log.windows(40).any(|window| window == dropped.as_bytes()));
+            writeln!(
+                log,
+                "{head} {dropped} Loom Test <loom@example.com> 1 +0000\tcommit (amend): draft"
+            )
+            .unwrap();
+            std::fs::write(git_dir.join("logs/HEAD"), log).unwrap();
+        } else {
+            std::fs::write(git_dir.join(name), format!("{dropped}\n")).unwrap();
+        }
+        seat.write_alternate(&repo, &seat.canonical());
+        // The commit origin squash-merges away exists nowhere the clone
+        // can reach: not on origin's refs, not in the (dropped) mirror.
+        seat.squash_and_delete_feature();
+        seat.drop_host_mirror();
+
+        let failure = seat
+            .prepare()
+            .expect_err("a name for what origin no longer serves must be proven");
+        let text = failure.to_string();
+        assert!(text.contains("could not prove local work connects"), "{name}: {text}");
+        assert!(repo.join(".git/objects/info/alternates").exists(), "{name}");
+
+        seat.push_origin("feat:feat");
+        assert!(seat.prepare().unwrap().recovered, "{name}");
+        assert!(!repo.join(".git/objects/info/alternates").exists(), "{name}");
+        git(&repo, &["cat-file", "-e", &dropped]);
+        git(&repo, &["fsck", "--full"]);
+        match name {
+            "reflog" => {
+                assert!(git(&repo, &["reflog", "show", "--format=%H", "HEAD"]).contains(&dropped))
+            }
+            // A preparation that moves HEAD may rewrite ORIG_HEAD itself.
+            "ORIG_HEAD" => {}
+            _ => assert_eq!(git(&repo, &["rev-parse", name]), dropped),
+        }
+    }
+
+    let (seat, work) = BorrowingSeat::new(Layout::Primary, false);
+    seat.remove_feature_worktree(&work);
+    let repo = seat.repo();
+    let mystery = repo.join(".git/mystery");
+    std::fs::create_dir(&mystery).unwrap();
+    let failure = seat
+        .prepare()
+        .expect_err("an entry that cannot be read refuses the proof");
+    let text = failure.to_string();
+    assert!(text.contains("Git metadata entry mystery in "), "{text}");
+    assert!(
+        text.contains("is an unrecognized directory; move it aside before recovering"),
+        "{text}"
+    );
+    assert!(repo.join(".git/objects/info/alternates").exists());
+    assert!(mystery.is_dir());
+    std::fs::remove_dir(&mystery).unwrap();
+    assert!(
+        seat.prepare().unwrap().recovered,
+        "with the entry moved aside the recovery runs"
+    );
 }
 
 #[test]

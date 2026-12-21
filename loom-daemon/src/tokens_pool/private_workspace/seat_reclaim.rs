@@ -28,7 +28,13 @@
 //!   exactly the checked-out SHA — the same evidence the branch path needs,
 //!   asked by PR number, since a merged PR's source branch is often deleted
 //!   and leaves no branch name to ask by. The directory's own name is never
-//!   read.
+//!   read. The checkout's administration directory must also name no
+//!   unpublished work outside `refs/` (#17513): neither a root-level ref
+//!   (`ORIG_HEAD`, a `SAVED_HEAD` made with `update-ref`) nor a reflog entry
+//!   may hold a commit that neither the checkout's own HEAD nor the clone's
+//!   live origin reaches — the operator's ruling keeps an amended or
+//!   reset-away draft while anything still names it — and an entry the pass
+//!   cannot classify or read keeps the checkout too.
 //! - **Clone working trees** (#16005): additional clones (`work/<slug>`)
 //!   carrying no linked worktree, no dirty files, no unpublished branch,
 //!   stranded detached commit or stash, and unused past
@@ -44,7 +50,9 @@
 //!   (default 720h / 30d) — and that still passes the same cleanliness check
 //!   is removed whole, `.git` and identity record included; the next
 //!   `prepare_target` for that repository clones it again. The primary
-//!   clone is never removed. Each window resolves to `0` = off.
+//!   clone is never removed. Before the object store goes, the pass also
+//!   proves the clone's own root-level refs and reflogs published, by the
+//!   same rule as a worktree's (#17513). Each window resolves to `0` = off.
 //!
 //! The pass runs in two halves. The container half ([`seat_reclaim`]) is a
 //! `private-workspace seat-reclaim` verb driven like `prepare`/`recover`; it
@@ -1076,6 +1084,36 @@ fn inspect_entry(
         preserve(outcome, id, "worktree-local refs present");
         return Ok(false);
     }
+    // Root-level refs and reflogs of the worktree's own administration
+    // directory (#17513): `git worktree remove` deletes that directory, and
+    // a draft named only by `ORIG_HEAD`, a `SAVED_HEAD` or a reflog entry
+    // goes with it. An entry the pass cannot read keeps the checkout.
+    let admin_dir = match repository::linked_admin_dir(repo, canonical)? {
+        Some(admin_dir) => admin_dir,
+        None => {
+            preserve(outcome, id, "worktree state unreadable");
+            return Ok(false);
+        }
+    };
+    let head = repository::head_commit(path)?;
+    let kept = match repository::unpublished_root_work(path, &admin_dir, head.as_deref())? {
+        None => None,
+        Some(repository::RootWork::Blocked(repository::AdminBlock::Operation(_))) => {
+            Some("Git operation in progress".into())
+        }
+        Some(repository::RootWork::OriginUnreadable) => Some("clone origin unreadable".into()),
+        Some(repository::RootWork::Blocked(repository::AdminBlock::Entry { name, reason })) => {
+            Some(format!("worktree metadata unreadable ({name}: {reason})"))
+        }
+        Some(repository::RootWork::Reference(name)) => {
+            Some(format!("unpublished work in worktree root ref {name}"))
+        }
+        Some(repository::RootWork::Reflog) => Some("unpublished work in worktree reflog".into()),
+    };
+    if let Some(reason) = kept {
+        preserve(outcome, id, &reason);
+        return Ok(false);
+    }
 
     enum PrTarget<'a> {
         Branch(&'a str),
@@ -1305,8 +1343,11 @@ fn evict_idle_trees(
 /// of it, its working tree (#16005) or the whole clone (#16145): no linked
 /// worktree, no dirty files, no unpublished branch, no stranded detached
 /// commit and no stash — a stash lives only in `.git`, so it would be lost
-/// with the clone. `Ok(Some(reason))` preserves the clone with that wording;
-/// `Err` is a Git inspection failure, which stops the whole pass.
+/// with the clone. A whole removal also reads the root-level refs and
+/// reflogs of the clone's own `.git`, which go with its object store
+/// (#17513); a tree eviction keeps both in place. `Ok(Some(reason))`
+/// preserves the clone with that wording; `Err` is a Git inspection
+/// failure, which stops the whole pass.
 fn unclean_reason(
     root: &Path,
     clone: &VolumeClone,
@@ -1353,7 +1394,36 @@ fn unclean_reason(
     if repository::has_unpublished_refs(canonical, remove_whole)? {
         return Ok(Some(format!("unpublished refs in clone ({rel})")));
     }
-    Ok(None)
+    if !remove_whole {
+        return Ok(None);
+    }
+    // The root-level refs and reflogs of the clone's own `.git` go with its
+    // object store (#17513), where a tree eviction keeps both: a draft a
+    // reset, an amend or `update-ref` left behind would be unreadable after.
+    let head = repository::head_commit(canonical)?;
+    let kept = match repository::unpublished_root_work(
+        canonical,
+        &canonical.join(".git"),
+        head.as_deref(),
+    )? {
+        None => None,
+        Some(repository::RootWork::Blocked(repository::AdminBlock::Operation(_))) => {
+            Some(format!("Git operation in progress ({rel})"))
+        }
+        Some(repository::RootWork::OriginUnreadable) => {
+            Some(format!("clone origin unreadable ({rel})"))
+        }
+        Some(repository::RootWork::Blocked(repository::AdminBlock::Entry { name, reason })) => {
+            Some(format!("clone metadata unreadable ({name}: {reason}) ({rel})"))
+        }
+        Some(repository::RootWork::Reference(name)) => {
+            Some(format!("unpublished work in clone root ref {name} ({rel})"))
+        }
+        Some(repository::RootWork::Reflog) => {
+            Some(format!("unpublished work in clone reflog ({rel})"))
+        }
+    };
+    Ok(kept)
 }
 
 /// The idle gate both clone windows share: `None` when the clone's identity
@@ -3140,6 +3210,207 @@ mod tests {
             assert!(registrations.iter().any(|entry| entry.path == checkout));
             assert_eq!(raw_git(&repo, &["rev-parse", "--verify", &reference]), unpublished);
         }
+    }
+
+    /// The administration directory of the linked checkout at `path`.
+    fn admin_dir(checkout: &Path) -> PathBuf {
+        PathBuf::from(raw_git(checkout, &["rev-parse", "--absolute-git-dir"]))
+    }
+
+    /// #17513: `for-each-ref` lists neither a root-level ref nor a reflog
+    /// entry, and a non-forced `git worktree remove` deletes the directory
+    /// holding both. A draft named only by `ORIG_HEAD`, only by a custom
+    /// `SAVED_HEAD`, or only by a reflog entry each keeps an otherwise
+    /// eligible checkout past two passes — each on its own, so one cannot
+    /// mask a failure to detect another — and stays readable through its
+    /// name. A checkout whose metadata names published work only still goes.
+    #[test]
+    fn root_refs_and_reflogs_keep_an_otherwise_eligible_checkout() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let repo = volume.repo();
+        let tip = raw_git(&repo, &["rev-parse", "HEAD"]);
+
+        // A detached managed checkout at `tip` that committed a draft and
+        // reset away from it; `keep` decides what still names the draft.
+        let drafted = |name: &str, keep: fn(&Path, &str)| -> (PathBuf, String) {
+            let checkout = detached_review_checkout(&repo, name, &tip, 99);
+            raw_git(&checkout, &["commit", "-q", "--allow-empty", "-m", "draft"]);
+            let draft = raw_git(&checkout, &["rev-parse", "HEAD"]);
+            raw_git(&checkout, &["reset", "-q", "--hard", &tip]);
+            assert_eq!(raw_git(&checkout, &["rev-parse", "HEAD"]), tip);
+            assert!(raw_git(&checkout, &["status", "--porcelain"]).is_empty());
+            keep(&admin_dir(&checkout), &draft);
+            (checkout, draft)
+        };
+        let orig_only = drafted("orig-only", |admin, draft| {
+            assert_eq!(
+                std::fs::read_to_string(admin.join("ORIG_HEAD"))
+                    .unwrap()
+                    .trim(),
+                draft
+            );
+            std::fs::remove_dir_all(admin.join("logs")).unwrap();
+        });
+        let saved_only = drafted("saved-only", |admin, draft| {
+            std::fs::write(admin.join("SAVED_HEAD"), format!("{draft}\n")).unwrap();
+            std::fs::remove_file(admin.join("ORIG_HEAD")).unwrap();
+            std::fs::remove_dir_all(admin.join("logs")).unwrap();
+        });
+        let reflog_only = drafted("reflog-only", |admin, _| {
+            std::fs::remove_file(admin.join("ORIG_HEAD")).unwrap();
+        });
+        assert_eq!(raw_git(&reflog_only.0, &["rev-parse", "HEAD@{1}"]), reflog_only.1);
+        let kept = [
+            (&orig_only.0, "unpublished work in worktree root ref ORIG_HEAD"),
+            (&saved_only.0, "unpublished work in worktree root ref SAVED_HEAD"),
+            (&reflog_only.0, "unpublished work in worktree reflog"),
+        ];
+        for round in ["control", "control-again"] {
+            // Ordinary Git metadata: `ORIG_HEAD` and `FETCH_HEAD` naming
+            // published commits, a stale lock and a reflog of published
+            // history.
+            let control = detached_review_checkout(&repo, round, &tip, 100);
+            let admin = admin_dir(&control);
+            std::fs::write(admin.join("ORIG_HEAD"), format!("{tip}\n")).unwrap();
+            std::fs::write(admin.join("FETCH_HEAD"), format!("{tip}\t\tbranch 'main' of origin\n"))
+                .unwrap();
+            std::fs::write(admin.join("index.lock"), "").unwrap();
+
+            let asked: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(Vec::new());
+            let by_number = |_: &Path, _: &str, pr: u64, sha: &str| -> PrAtHead {
+                asked.borrow_mut().push(pr);
+                assert_eq!(sha, tip);
+                match pr {
+                    99 | 100 => PrAtHead::Merged(merged_days_ago(30)),
+                    _ => PrAtHead::NoPr,
+                }
+            };
+            let outcome = seat_reclaim(
+                &volume.root,
+                &args(0, 3600),
+                &|_, _, _, _| PrAtHead::NoPr,
+                &by_number,
+                Utc::now(),
+            )
+            .unwrap();
+
+            assert_eq!(
+                (outcome.worktrees_removed, outcome.worktrees_failed),
+                (1, 0),
+                "{outcome:?}"
+            );
+            assert!(!control.exists(), "a checkout naming published work only still goes");
+            let notes: std::collections::BTreeMap<String, &str> = outcome
+                .checkouts
+                .iter()
+                .map(|note| (note.path.clone(), note.reason.as_str()))
+                .collect();
+            for (path, reason) in &kept {
+                let id = relative(&volume.root, path);
+                assert_eq!(notes.get(&id).copied(), Some(*reason), "{outcome:?}");
+            }
+            assert_eq!(
+                *asked.borrow(),
+                [100],
+                "a checkout holding a draft never reaches the forge"
+            );
+            let registrations = repository::worktree_entries(&repo).unwrap();
+            for path in kept.iter().map(|(path, _)| path) {
+                assert!(path.is_dir(), "{} must stay", path.display());
+                assert!(registrations.iter().any(|entry| entry.path == **path));
+            }
+            assert_eq!(raw_git(&orig_only.0, &["rev-parse", "ORIG_HEAD"]), orig_only.1);
+            assert_eq!(raw_git(&saved_only.0, &["rev-parse", "SAVED_HEAD"]), saved_only.1);
+            assert_eq!(raw_git(&reflog_only.0, &["rev-parse", "HEAD@{1}"]), reflog_only.1);
+            for (_, draft) in [&orig_only, &saved_only, &reflog_only] {
+                assert_eq!(raw_git(&repo, &["cat-file", "-t", draft]), "commit");
+            }
+        }
+    }
+
+    /// #17513: an administration-directory entry that could name work and
+    /// cannot be classified or read keeps an otherwise eligible checkout
+    /// with a bounded reason — an unknown directory, a file that is no ref,
+    /// a symlink, a FIFO and an oversized entry alike, and whatever its name
+    /// is, of which the reason carries at most a bounded part.
+    #[test]
+    fn an_unreadable_worktree_metadata_entry_keeps_the_checkout_with_a_bounded_reason() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let repo = volume.repo();
+        let tip = raw_git(&repo, &["rev-parse", "HEAD"]);
+        let kept = [
+            (
+                "unknown-dir",
+                "worktree metadata unreadable (mystery: an unrecognized directory)",
+            ),
+            ("not-a-ref", "worktree metadata unreadable (SAVED: no object name in it)"),
+            ("symlink", "worktree metadata unreadable (LINK_HEAD: a symbolic link)"),
+            ("fifo", "worktree metadata unreadable (FIFO_HEAD: not a regular file)"),
+            ("oversized", "worktree metadata unreadable (BIG_HEAD: too large)"),
+        ];
+        let mut paths = Vec::new();
+        for (name, _) in &kept {
+            let checkout = detached_review_checkout(&repo, name, &tip, 99);
+            let admin = admin_dir(&checkout);
+            match *name {
+                "unknown-dir" => std::fs::create_dir(admin.join("mystery")).unwrap(),
+                "not-a-ref" => std::fs::write(admin.join("SAVED"), "not a ref\n").unwrap(),
+                "symlink" => {
+                    std::os::unix::fs::symlink(repo.join(".git/HEAD"), admin.join("LINK_HEAD"))
+                        .unwrap()
+                }
+                "fifo" => {
+                    let path =
+                        std::ffi::CString::new(admin.join("FIFO_HEAD").to_str().unwrap()).unwrap();
+                    // A FIFO at a ref's path is the shape the read refuses.
+                    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+                }
+                _ => std::fs::write(admin.join("BIG_HEAD"), "x".repeat(1024 * 1024 + 1)).unwrap(),
+            }
+            paths.push(checkout);
+        }
+        let long = detached_review_checkout(&repo, "long-name", &tip, 99);
+        std::fs::write(admin_dir(&long).join("L".repeat(200)), "x").unwrap();
+        let control = detached_review_checkout(&repo, "control", &tip, 100);
+
+        let asked: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(Vec::new());
+        let outcome = seat_reclaim(
+            &volume.root,
+            &args(0, 3600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            &|_, _, pr, _| {
+                asked.borrow_mut().push(pr);
+                PrAtHead::Merged(merged_days_ago(30))
+            },
+            Utc::now(),
+        )
+        .unwrap();
+
+        assert_eq!((outcome.worktrees_removed, outcome.worktrees_failed), (1, 0), "{outcome:?}");
+        assert!(!control.exists());
+        assert_eq!(*asked.borrow(), [100]);
+        let reason = |path: &Path| {
+            let id = relative(&volume.root, path);
+            outcome
+                .checkouts
+                .iter()
+                .find(|note| note.path == id)
+                .unwrap_or_else(|| panic!("no note for {id}"))
+                .reason
+                .clone()
+        };
+        for (path, (name, expected)) in paths.iter().zip(&kept) {
+            assert!(path.is_dir(), "{name} must stay");
+            assert_eq!(reason(path), *expected, "{name}");
+        }
+        let long_reason = reason(&long);
+        assert!(long.is_dir());
+        assert!(
+            long_reason.starts_with(&format!("worktree metadata unreadable ({}…", "L".repeat(64)))
+        );
+        assert!(long_reason.len() < 64 + 60, "{long_reason}");
     }
 
     #[test]
@@ -7219,6 +7490,145 @@ mod tests {
                 };
                 assert_eq!(raw_git(&clone, &["rev-parse", reference]), saved);
             }
+        }
+    }
+
+    /// #17513: whole-clone removal deletes the object store, so the clone's
+    /// own root-level refs and reflogs get the read a worktree's do — each
+    /// independent, with no linked checkout — and keep `.git`, the draft and
+    /// the identity record through the removal window. An unrecognized entry
+    /// keeps the clone as well; a tree eviction, which keeps `.git`, is not
+    /// held back by any of them; and a clone naming published work only goes.
+    #[test]
+    fn whole_clone_removal_keeps_a_clone_whose_own_root_refs_or_reflogs_name_a_draft() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        let evict = |clone: &Path| {
+            let entries = repository::working_tree_entries(clone).unwrap();
+            repository::evict_working_tree(clone, &entries).unwrap();
+            assert!(materialized_entries(clone).is_empty());
+        };
+
+        // An additional clone that committed a draft on `main` and reset
+        // away from it; `keep` decides what still names the draft.
+        let drafted = |slug: &str, keep: fn(&Path, &str)| -> (PathBuf, PathBuf, String) {
+            let (clone, record, _) = volume.additional_clone(slug);
+            let base = raw_git(&clone, &["rev-parse", "HEAD"]);
+            raw_git(&clone, &["commit", "-q", "--allow-empty", "-m", "draft"]);
+            let draft = raw_git(&clone, &["rev-parse", "HEAD"]);
+            raw_git(&clone, &["reset", "-q", "--hard", &base]);
+            keep(&clone.join(".git"), &draft);
+            evict(&clone);
+            (clone, record, draft)
+        };
+        let orig_only = drafted("orig-head-11111111", |git_dir, draft| {
+            assert_eq!(
+                std::fs::read_to_string(git_dir.join("ORIG_HEAD"))
+                    .unwrap()
+                    .trim(),
+                draft
+            );
+            std::fs::remove_dir_all(git_dir.join("logs")).unwrap();
+        });
+        let saved_only = drafted("saved-head-22222222", |git_dir, draft| {
+            std::fs::write(git_dir.join("SAVED_HEAD"), format!("{draft}\n")).unwrap();
+            std::fs::remove_file(git_dir.join("ORIG_HEAD")).unwrap();
+            std::fs::remove_dir_all(git_dir.join("logs")).unwrap();
+        });
+        let reflog_only = drafted("reflog-only-33333333", |git_dir, _| {
+            std::fs::remove_file(git_dir.join("ORIG_HEAD")).unwrap();
+        });
+        // A prepared clone sits at a detached HEAD, so the reflog that
+        // names the draft is HEAD's own.
+        assert_eq!(raw_git(&reflog_only.0, &["rev-parse", "HEAD@{1}"]), reflog_only.2);
+
+        // No draft at all, but an entry Git does not document.
+        let (unrecognized, unrecognized_rec, _) = volume.additional_clone("unrecognized-44444444");
+        std::fs::create_dir(unrecognized.join(".git/mystery")).unwrap();
+        evict(&unrecognized);
+
+        // The control: `ORIG_HEAD` and `FETCH_HEAD` naming published commits.
+        let (control, control_rec, _) = volume.additional_clone("control-55555555");
+        let base = raw_git(&control, &["rev-parse", "HEAD"]);
+        std::fs::write(control.join(".git/ORIG_HEAD"), format!("{base}\n")).unwrap();
+        raw_git(&control, &["fetch", "origin"]);
+        evict(&control);
+
+        // Ten days idle with a draft in its reflog and its tree still in
+        // place: the tree goes, `.git` stays.
+        let (tree, tree_rec, _) = volume.additional_clone("tree-evicted-66666666");
+        raw_git(&tree, &["commit", "-q", "--allow-empty", "-m", "draft"]);
+        let tree_draft = raw_git(&tree, &["rev-parse", "HEAD"]);
+        let tree_base = raw_git(&tree, &["rev-parse", "HEAD@{1}"]);
+        raw_git(&tree, &["reset", "-q", "--hard", &tree_base]);
+        std::fs::remove_file(tree.join(".git/ORIG_HEAD")).unwrap();
+
+        for record in [
+            &orig_only.1,
+            &saved_only.1,
+            &reflog_only.1,
+            &unrecognized_rec,
+            &control_rec,
+        ] {
+            set_mtime(record, now - Duration::days(31));
+        }
+        set_mtime(&tree_rec, now - Duration::days(10));
+        set_mtime(&volume.root.join("identity.json"), now - Duration::days(60));
+
+        for removed in [1, 0] {
+            let outcome = seat_reclaim(
+                &volume.root,
+                &args_with_windows(
+                    24 * 3600,
+                    DEFAULT_CLONE_MAX_AGE_SECS,
+                    DEFAULT_CLONE_REMOVE_AFTER_SECS,
+                    3600,
+                ),
+                &|_, _, _, _| PrAtHead::NoPr,
+                &no_pr,
+                now,
+            )
+            .unwrap();
+
+            assert_eq!(outcome.clones_removed, removed, "{outcome:?}");
+            assert_eq!(outcome.trees_removed, if removed == 1 { 1 } else { 0 }, "{outcome:?}");
+            assert!(!outcome.clone_inspection_incomplete(), "{outcome:?}");
+            // The second pass meets the tree it evicted as a clone still
+            // inside its removal window.
+            assert_eq!(
+                outcome.clones_preserved.len(),
+                if removed == 1 { 4 } else { 5 },
+                "{outcome:?}"
+            );
+            let reasons = outcome.clones_preserved.join("\n");
+            for expected in [
+                "unpublished work in clone root ref ORIG_HEAD (work/orig-head-11111111)",
+                "unpublished work in clone root ref SAVED_HEAD (work/saved-head-22222222)",
+                "unpublished work in clone reflog (work/reflog-only-33333333)",
+                "clone metadata unreadable (mystery: an unrecognized directory) \
+                 (work/unrecognized-44444444)",
+            ] {
+                assert!(reasons.contains(expected), "missing {expected:?} in:\n{reasons}");
+            }
+            assert!(!control.exists() && !control_rec.exists(), "the control went whole");
+            for (clone, record, draft) in [
+                (&orig_only.0, &orig_only.1, &orig_only.2),
+                (&saved_only.0, &saved_only.1, &saved_only.2),
+                (&reflog_only.0, &reflog_only.1, &reflog_only.2),
+            ] {
+                assert!(clone.join(".git").is_dir(), "{} lost .git", clone.display());
+                assert!(record.is_file(), "{} lost its identity record", clone.display());
+                assert_eq!(raw_git(clone, &["cat-file", "-t", draft]), "commit", "{clone:?}");
+            }
+            assert!(unrecognized.join(".git").is_dir() && unrecognized_rec.is_file());
+            assert_eq!(raw_git(&orig_only.0, &["rev-parse", "ORIG_HEAD"]), orig_only.2);
+            assert_eq!(raw_git(&saved_only.0, &["rev-parse", "SAVED_HEAD"]), saved_only.2);
+            assert_eq!(raw_git(&reflog_only.0, &["rev-parse", "HEAD@{1}"]), reflog_only.2);
+            // The tree eviction kept `.git`, the draft's only name.
+            assert!(materialized_entries(&tree).is_empty());
+            assert!(tree.join(".git").is_dir() && tree_rec.is_file());
+            assert_eq!(raw_git(&tree, &["rev-parse", "HEAD@{1}"]), tree_draft);
         }
     }
 
