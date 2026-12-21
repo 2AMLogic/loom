@@ -192,8 +192,10 @@ fn a_noted_session_is_taken_once() {
         "step-1",
         NotedSession {
             session_id: SID.into(),
+            resumed: false,
         },
     );
+    assert_eq!(peek_session(root, "step-1").unwrap().session_id, SID);
     assert_eq!(take_session(root, "step-1").unwrap().session_id, SID);
     assert!(take_session(root, "step-1").is_none());
 }

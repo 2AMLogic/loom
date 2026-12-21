@@ -231,13 +231,17 @@ deletion is irreversible.
    wt=/abs/path/.loom/worktrees/issue-N        # as the refusal printed it
    git worktree list --porcelain
    git -C "$wt" status --short --branch
-   git worktree list --porcelain | grep -Fx "worktree $wt"
+   git worktree list --porcelain | grep -Fx "worktree $(cd "$wt" && pwd -P)"
    ```
 
    Confirm it is a registered linked worktree (the `grep` above matches) on
-   the expected branch (`branch refs/heads/feature/issue-N`). Then choose
-   `$saved`, an unused path **outside** Loom's worktree root, and a new, unused
-   `$recovery_branch`.
+   the expected branch (`branch refs/heads/feature/issue-N`). The `pwd -P`
+   matters: `git worktree list` prints each checkout's physical path with
+   symlinks resolved, while the refusal echoes the path as this host spells
+   it — on macOS a checkout under `/tmp` or `/var` is listed under
+   `/private/tmp` or `/private/var` — so a literal `worktree $wt` matches
+   nothing there. Then choose `$saved`, an unused path **outside** Loom's
+   worktree root, and a new, unused `$recovery_branch`.
 3. **Move it aside, work intact — no force flags.** `git worktree move` is a
    rename(2): it fails on a missing parent or across filesystems, so create
    the parent first and keep it on the main checkout's filesystem.
@@ -769,27 +773,33 @@ that Loom removes itself, and can otherwise build into its worktree's
 `target/` (#8370, `cargo-target-isolation.md`). This section is for an
 interactive session that has neither.
 
-**Fix**: put the private target dir at the one out-of-repo path the guard can
-prove you own — `<scratch-root>/<your session id>`, marked with a
-`.loom-session-scratch` file naming that session — and it becomes removable by
-*your* session and by no other:
+**Fix**: `loom-daemon scratch dir cargo-target` (#16718). It creates the one
+out-of-repo location the guard can prove you own — `<scratch-root>/<your
+session id>/cargo-target`, with the `.loom-session-scratch` marker naming your
+session — prints its absolute path, and lets the Cargo guard build there. It
+becomes removable by *your* session and by no other:
 
 ```bash
-# Read-only: print your session's scratch dir, then use the printed value
-# LITERALLY below (the rm-scope check fails closed on an unexpanded variable).
-echo "${LOOM_GUARD_SCRATCH_ROOT:-$HOME/.cache/loom/session-scratch}/$CLAUDE_CODE_SESSION_ID"
+loom-daemon scratch dir cargo-target
+# → /home/you/.cache/loom/session-scratch/<session-id>/cargo-target
 
-mkdir -p <printed-path>
-printf 'session=%s\n' '<session-id>' > <printed-path>/.loom-session-scratch
-CARGO_TARGET_DIR=<printed-path> cargo test --workspace
-rm -rf <printed-path>        # admitted — this session owns it
+# Shell-quote the printed path so spaces stay in one argument. The rm-scope
+# check requires a literal path here.
+CARGO_TARGET_DIR='/home/you/.cache/loom/session-scratch/<session-id>/cargo-target' cargo test --workspace
+rm -rf '/home/you/.cache/loom/session-scratch/<session-id>/cargo-target'   # admitted — this session owns it
 ```
 
-The root defaults to `$HOME/.cache/loom/session-scratch` and is overridable per
-repo (`guards.scratchRoot`) or per host (`LOOM_GUARD_SCRATCH_ROOT`). Only your
-own directory is removable: not the root itself, not another session's
-directory under the same root, and not anything a symlink inside yours points
-at. Full admission rule, the rejected-root shapes, and why this is a guard
+It exits 1 and creates nothing when it has no `CLAUDE_CODE_SESSION_ID`, the
+name is not one path segment, or the root is unusable; `loom-daemon guards
+status` shows the effective root, where it came from, and how much space is
+left on it. The root defaults to `$HOME/.cache/loom/session-scratch` and is
+overridable per repo (`guards.scratchRoot`) or per host
+(`LOOM_GUARD_SCRATCH_ROOT`). Only your own directory is removable: not the root
+itself, not another session's directory under the same root, and not anything a
+symlink inside yours points at. If your hook supplies no session identity,
+use your worktree's `target/` for Cargo builds. If the helper is unavailable
+and you know your hook's session id, use the four-step hand recipe.
+Full admission rule, the rejected-root shapes, and why removal is a guard
 carve-out rather than a `loom-daemon` subcommand:
 [`guard-hooks.md` → Session-owned scratch directories](guard-hooks.md#session-owned-scratch-directories-8460).
 
@@ -1055,7 +1065,36 @@ when the target PID matches (`NA` on daemons predating `--enable-stats` or
 non-daemon PIDs), and exits `4` if the PID changes mid-window. Compare
 `allocated_bytes` (live Rust heap) against `resident_bytes` and `anon_kb`;
 `retained_bytes` is decommitted virtual address space (`MADV_DONTNEED`), not
-resident RAM. The measurements and remaining live verification are in
+resident RAM.
+
+**The rest is glibc's arenas, and they are pinned at startup.** `#[global_allocator]`
+only moves Rust allocations to jemalloc; the C libraries the binary bundles
+(`libsqlite3-sys`, `zstd-sys`, `aws-lc-sys`, `ring`) still allocate through glibc
+malloc, which opens a 64 MiB arena per concurrently allocating thread and never
+shrinks one once its dynamic thresholds have ratcheted up. The `allocator:` line
+counts them as `heap_regions` / `heap_rss_kb` (resident bytes inside 64 MiB-aligned
+anonymous reservations) beside the `glibc_arena_max` / `glibc_trim_threshold_bytes`
+/ `glibc_mmap_threshold_bytes` policy the daemon applied before starting its
+runtime (`NA` on a daemon that predates the pin). So a daemon whose
+`allocated_bytes` is flat while `anon_kb` climbs is growing in the C libraries'
+arenas; check `heap_rss_kb` against that gap first.
+
+**Turn a capture into the issue's verdict.** `loom-daemon allocator-report` reads a
+probe TSV back, drops the daemon's first hour (`--warmup-secs`) from every median,
+and reports per-bucket medians and peaks of RSS, PSS and anonymous memory beside
+the paired jemalloc counters, the last-minus-first post-warm-up RSS median against
+a tolerance, and the RSS slope:
+
+```bash
+loom-daemon allocator-report /tmp/alloc-probe.tsv   # six hours, hourly buckets, 300 MiB
+```
+
+It exits `0` within tolerance and `6` over it. The samples in the first through
+last counting buckets must cover `--min-duration-secs`, with at least 50% coverage
+in each intervening bucket. A short or interrupted window, a PID change, or
+insufficient bucket coverage gives exit `3`. For a short paired capture
+of a young daemon, say `--warmup-secs 0 --bucket-secs 300 --min-duration-secs 1800`.
+The measurements and remaining live verification are in
 [`docs/notes/linux-daemon-memory-attribution-16591.md`](https://github.com/2AMLogic/loom/blob/main/docs/notes/linux-daemon-memory-attribution-16591.md).
 
 ### A worktree vanished mid-session — who removed it? (#5950)
@@ -3178,10 +3217,11 @@ This is a **detect → fix** pair:
   no longer conflict on `git merge`/`git pull`; the file is fully re-derived by the
   next resync regardless of which side "wins" (#4528). One guard exception
   (#4041): the vendored generic guard `hooks/guard-destructive-generic.sh` is
-  **not** resynced (and any stale copy is removed) in a repo where the canonical
-  Repo Skills guard (`.claude/skills/repo/hooks/guard-destructive.sh`, carrying the
-  rjwalters/repo#29 fix) is installed — the `guard-destructive.sh` dispatcher
-  defers to the canonical guard there.
+  kept through an upgrade whenever the installed and incoming dispatchers
+  differ (#17473). Once they match and the canonical Repo Skills guard
+  (`.claude/skills/repo/hooks/guard-destructive.sh`) passes the running
+  release’s compatibility probes, resync can remove an untracked vendored
+  copy. Git-tracked copies remain in place.
 
 **Out of scope** (resync never touches these — they update by other mechanisms):
 `.loom/config.json` (operator-owned; needs merge-semantics design), `CLAUDE.md`
@@ -3253,8 +3293,9 @@ worktree on.
 ```bash
 ./.loom/scripts/resync-installed.sh --output /tmp/loom-resync-staging
 cd /tmp/loom-resync-staging
-git checkout -b chore/resync-installed-$(date +%Y%m%d)
-# Stage an ALLOWLIST of what the run actually wrote — the exact `git add -- …`
+# If the staging worktree already has indexed changes, resync withholds the
+# commit recipe. Inspect them with git diff --cached before proceeding.
+# Stage an ALLOWLIST of what the run actually wrote — the exact `git --literal-pathspecs add -- …`
 # command is printed in the run's own next-steps block, so copy it from there
 # rather than retyping a path list. Never `git add -A` / `git add .` here, and
 # never `-A` with a `':!<credential path>'` exclusion list either (#9141): an
@@ -3263,8 +3304,9 @@ git checkout -b chore/resync-installed-$(date +%Y%m%d)
 # (21 live `.token` files) into a resync commit — the exclusion named
 # `.loom/tokens` and the copy was its sibling. An allowlist has no "everything
 # else" to leak, so no future credential location has to be predicted.
-git add -- <the paths the run's next-steps block listed>
+git --literal-pathspecs add -- <the paths the run's next-steps block listed>
 git commit -m 'chore: resync installed Loom surfaces'
+git checkout -b chore/resync-installed-$(date +%Y%m%d)
 git push -u origin HEAD   # open a PR from here
 cd - && git worktree remove /tmp/loom-resync-staging   # from the primary checkout when done
 ```

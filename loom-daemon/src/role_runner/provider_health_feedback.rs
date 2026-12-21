@@ -50,9 +50,9 @@ use crate::tokens_pool::{self, AccountId, AccountProvider};
 /// Claude-runtime tick, or a test invocation that opted out of admission
 /// entirely (a `spawn_bin` override, which leaves `admission` as `None`),
 /// reaches neither.
-pub(super) fn apply_role_tick_provider_health_feedback(
+pub(super) fn apply_role_tick_provider_health_feedback_in(
     workspace_root: &Path,
-    log_path: &Path,
+    contents: &str,
     admission: Option<&crate::runtime_admission::ResolvedRuntime>,
     tick_anchor: &str,
     exit_code: Option<i32>,
@@ -61,9 +61,9 @@ pub(super) fn apply_role_tick_provider_health_feedback(
         return;
     };
     if crate::worker_spawn::is_native(&admission.runtime) {
-        apply_role_tick_api_key_feedback(
+        apply_role_tick_api_key_feedback_in(
             workspace_root,
-            log_path,
+            contents,
             admission,
             tick_anchor,
             exit_code,
@@ -73,16 +73,13 @@ pub(super) fn apply_role_tick_provider_health_feedback(
     if admission.runtime != "codex" {
         return;
     }
-    let Ok(contents) = std::fs::read_to_string(log_path) else {
-        return;
-    };
     // The account the real spawn selected, captured the same way the sweep
     // path captures `SweepInfo::token_name` (from the adapter's own
     // `# LOOM_ACCOUNT name=…` log line) — independent of the terminal
     // record's own self-reported `account=`, so a stale or malformed
     // terminal line can never claim a hold for an account this tick did not
     // actually use.
-    let Some(region) = model_resolution::role_log_section(&contents, tick_anchor) else {
+    let Some(region) = model_resolution::role_log_section(contents, tick_anchor) else {
         return;
     };
     let Some(expected_account) = sweep_registry::parse_token_name_in(region) else {
@@ -102,6 +99,26 @@ pub(super) fn apply_role_tick_provider_health_feedback(
     );
 }
 
+#[cfg(test)]
+pub(super) fn apply_role_tick_provider_health_feedback(
+    workspace_root: &Path,
+    log_path: &Path,
+    admission: Option<&crate::runtime_admission::ResolvedRuntime>,
+    tick_anchor: &str,
+    exit_code: Option<i32>,
+) {
+    let Ok(contents) = std::fs::read_to_string(log_path) else {
+        return;
+    };
+    apply_role_tick_provider_health_feedback_in(
+        workspace_root,
+        &contents,
+        admission,
+        tick_anchor,
+        exit_code,
+    );
+}
+
 /// The native-runtime half (#8424 item 1): ingest this tick's own region of
 /// the role log and let [`crate::api_keys_pool::ingest`] decide whether the
 /// account it spawned against should be bad-marked.
@@ -110,18 +127,19 @@ pub(super) fn apply_role_tick_provider_health_feedback(
 /// only, never an exit-0 run, auth failures surfaced without a mark), so this
 /// is a call site and a log line — nothing here decides anything about an
 /// account.
-fn apply_role_tick_api_key_feedback(
+fn apply_role_tick_api_key_feedback_in(
     workspace_root: &Path,
-    log_path: &Path,
+    contents: &str,
     admission: &crate::runtime_admission::ResolvedRuntime,
     tick_anchor: &str,
     exit_code: Option<i32>,
 ) {
-    let Some(feedback) = crate::api_keys_pool::ingest::ingest_launch_log_at(
+    let Some(feedback) = crate::api_keys_pool::ingest::ingest_launch_log_since(
         workspace_root,
-        log_path,
+        contents,
         tick_anchor,
         exit_code,
+        None,
     ) else {
         return;
     };

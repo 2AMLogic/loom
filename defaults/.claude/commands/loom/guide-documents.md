@@ -265,8 +265,9 @@ WORK_LOG_ROTATE_OLDER_THAN_DAYS=60   # `work-docs archive` default; the verb its
 WORK_LOG_ROTATE_MARGIN_DAYS=15       # required headroom of the cutoff over the lookback
 
 # Exact archive pattern from the layout doc — the files the two presence
-# checks above fall back to, and the ones `create_docs_pr()` stages one file
-# at a time (Step 2b); NEVER widen it to `work_log/` or `git add -A`.
+# checks above fall back to, and the ones Step 5's verb
+# (`loom-daemon guide create-docs-pr`) stages one file at a time (Step 2b);
+# NEVER widen it to `work_log/` or `git add -A`.
 WORK_LOG_ARCHIVE_GLOB='work_log/WORK_LOG_[0-9][0-9][0-9][0-9]-[0-9][0-9].md'
 ```
 
@@ -307,7 +308,8 @@ host's local lock was continuously held. The cross-host mitigation is a
 **second, immediate re-check of this exact open-docs-PR search in Step 5**,
 positioned right before `gh pr create` (not just here in Step 1) and using an
 **uncached** `gh` call so `gh-cached`'s read TTL can never mask a PR another
-host opened moments ago. See Step 5's `create_docs_pr()` for the recheck and
+host opened moments ago. See Step 5's `loom-daemon guide create-docs-pr` for the
+recheck and
 the header comment in `docs-guide-lock.sh` for the full rationale.
 
 ```bash
@@ -320,10 +322,11 @@ if ! ./.loom/scripts/docs-guide-lock.sh acquire; then
 fi
 
 # From this point on, EVERY exit path from the Document Maintenance phase —
-# every early `return` below, the end of Step 5 (create_docs_pr, both its
-# "no changes" and its success paths), and any error path — MUST call
-# `./.loom/scripts/docs-guide-lock.sh release` before ending the turn. There
-# is no shell `trap` that can cover this automatically: Steps 1-5 run as
+# every early `return` below and any error path before Step 5 — MUST call
+# `./.loom/scripts/docs-guide-lock.sh release` before ending the turn. Step
+# 5's verb (`loom-daemon guide create-docs-pr`) releases it itself on every
+# exit, so a tick that reaches Step 5 has nothing left to release. There is
+# no shell `trap` that can cover this automatically: Steps 1-5 run as
 # separate Bash tool invocations (interleaved with Edit tool calls to write
 # the docs) within one Guide turn, not one continuous process. If a tick
 # crashes without releasing, the NEXT tick's `acquire` reaps the lock
@@ -444,7 +447,8 @@ initially asked for a generic lease/claim primitive for this phase, "the way
 sweeps now have it" (#6165). Verification against live forge history found
 that premise incomplete: single-writer discipline for THIS phase already
 exists — the same-host `docs-guide-lock.sh` mkdir lock above plus Step 5's
-uncached `OPEN_DOCS_PR_RECHECK` (#5615, just above) together bound the
+uncached open-docs-PR recheck inside `loom-daemon guide create-docs-pr`
+(#5615, just above) together bound the
 cross-host race, and `test-guide-docs-pr-race.sh` regression-tests that
 combination the way #6315 did for the sweep-side lease fencing check. The
 observed duplication was sequential, debounce-respecting churn (every host
@@ -534,8 +538,9 @@ step earlier, before the PR exists. Zero new entries skips the gate trivially
 #
 # Excluded by BOTH identifying marks the phase controls: the head-branch prefix
 # `docs-worktree.sh` creates (`docs/guide-update-<timestamp>` — the same prefix
-# Step 1's open-docs-PR guard matches on) and the exact title `create_docs_pr`
-# passes to `gh pr create` in Step 5. Either one alone is enough; requiring only
+# Step 1's open-docs-PR guard matches on) and the exact title
+# `loom-daemon guide create-docs-pr` gives the docs PR in Step 5. Either one
+# alone is enough; requiring only
 # one to match keeps the filter working if a docs PR is ever retitled or lands
 # from a differently-named branch.
 #
@@ -556,7 +561,7 @@ GUIDE_DOCS_PR_EXCLUDE='((.headRefName // "") | startswith("docs/guide-update")) 
 # a patch there is exactly what every future resync overwrites (rjwalters/repo
 # #280, restored after being stripped in #391 and #398).
 #
-# Mirrors curator.md's "Multi-phase sweep dependency check" (`git show
+# Mirrors curator-finding-work.md's "Multi-phase sweep dependency check" (`git show
 # origin/main:path` instead of trusting the local checkout) and
 # check-main-freshness.sh's bounded-fetch convention (`timeout 5`, degrade to
 # the local value on any failure — offline, no `timeout` binary, detached
@@ -624,6 +629,11 @@ last_work_log_write_epoch() {
   date -u -d "$ts" +%s 2>/dev/null || date -u -j -f '%Y-%m-%dT%H:%M:%SZ' "$ts" +%s 2>/dev/null || echo 0
 }
 
+```
+
+Load the pagination and work-log functions in the same shell.
+
+```bash
 # #6097 BUG, DO NOT REINTRODUCE: bumping `--limit` on the closed-issue query
 # (#6086 raised it 200 -> 1000, believing 1000 was "well above realistic
 # per-window volume") is not a durable fix — this repo's actual 30-day
@@ -1328,7 +1338,7 @@ rotate_work_log() {
 Call it after `update_work_log()`, passing `1` when that function returned 0
 and `0` otherwise. Its result does not change whether the tick proceeds: the
 debounce (#6133), the `$GUIDE_DOCS_PR_EXCLUDE` self-loop filter and the
-docs-guide lock are untouched, and `create_docs_pr()` still opens no PR when
+docs-guide lock are untouched, and Step 5's verb still opens no PR when
 nothing differs from `origin`.
 
 **Interrupted ticks need no special handling.** Rotation is repeatable (a second
@@ -1398,21 +1408,12 @@ bootstrap seed uses the same distinction).
 
 **#13909 stamp-on-write — the region carries its own generated-at line.** The
 spliced region's first line is a fixed-shape stamp,
-`_Generated: <UTC instant> (snapshot; compare against live labels)_` (the
-`plan_stamp_line()` helper below). It is written ONLY by the splice step at the
-bottom of `update_work_plan()`, never emitted by `render_plan_body()`. That
-split is load-bearing: `old_body` is normalized through `strip_plan_stamp()`
-before the `new_body = old_body` comparison, so wall-clock text participates in
-NEITHER side of the equality test and cannot make an unchanged tick look
-changed. Emitting the stamp from `render_plan_body()` instead would put a fresh
-timestamp into `new_body` on every tick, making that comparison permanently
-false — the #5413 dead-skip failure replayed as one content-free docs PR per
-debounce window (the #5930/#5890 churn class, throttled by the debounce but
-still pure noise). Because the stamp is written only when the body otherwise
-changed, it dates the last genuine label-state rewrite — never the last time
-Guide looked — so the committed snapshot is self-describing at zero churn
-cost. That is the line the `WORK_PLAN.md` header caveat (#13894) points readers
-at.
+`_Generated: <UTC instant> (snapshot; compare against live labels)_`.
+`update_work_plan()` builds the candidate with `plan_stamp_line()`. The
+splice compares the candidate after Git conversion with the committed region,
+ignoring the stamp. Only a substantive update that passes debounce and
+provenance publishes a fresh stamp. The committed stamp dates the last
+label-state rewrite referenced by the `WORK_PLAN.md` header (#13894).
 
 The generated region is never archived (`defaults/docs/work-docs-archive.md`, "WORK_PLAN").
 
@@ -1423,7 +1424,7 @@ the markers as hand-written prose, updated by *appending* a fresh
 That defeated the #5890 debounce below entirely: the debounce only ever
 gated `render_plan_body()`'s output, and an appended paragraph is by
 construction never byte-identical to what came before, so
-`git diff --cached --quiet` in `create_docs_pr()` (Step 5) always found
+`git diff --cached --quiet` in Step 5 always found
 something to commit — ~30 `docs: Guide document maintenance update` PRs
 merged in one day, driven almost entirely by that section, with no
 corresponding change in which PRs were actually held. The fix folds it into
@@ -1466,8 +1467,8 @@ otherwise it skips this tick's rewrite exactly as if `new_body` had matched
 (`last_docs_pr_merged_epoch()`) looked at the merge time of ANY
 docs-maintenance PR, including one whose commit only touched WORK_LOG.md
 (Step 5 stages `WORK_LOG.md WORK_PLAN.md README.md` together, but only files
-that actually changed end up non-empty in the diff — see `create_docs_pr()`
-below — so a WORK_LOG-only tick still produces a docs PR with no WORK_PLAN.md
+that actually changed end up non-empty in the diff — so a WORK_LOG-only tick
+still produces a docs PR with no WORK_PLAN.md
 in it). On a repo with sustained merge cadence, WORK_LOG-only docs PRs kept
 landing every 15-40 minutes, which kept resetting the debounce clock forever
 even though WORK_PLAN.md's own content had gone stale far longer ago — an
@@ -1533,6 +1534,7 @@ last_work_plan_write_epoch() {
 #
 # `stage` summarizes the PR's own state for the listing section, in this
 # precedence: held (`loom:operator`/`loom:blocked`) > approved (`loom:pr`)
+# > fix in progress (`loom:treating`) > changes requested (`loom:changes-requested`)
 # > in review (`loom:review-requested`) > draft (`isDraft`) > unlabeled.
 open_pr_linkage_rows() {
   jq -c '
@@ -1552,6 +1554,8 @@ open_pr_linkage_rows() {
       | {issue: ., pr: $pr.number,
          stage: (if any($pr.labels[]?.name; . == "loom:operator" or . == "loom:blocked") then "held"
                  elif any($pr.labels[]?.name; . == "loom:pr") then "approved"
+                 elif any($pr.labels[]?.name; . == "loom:treating") then "fix in progress"
+                 elif any($pr.labels[]?.name; . == "loom:changes-requested") then "changes requested"
                  elif any($pr.labels[]?.name; . == "loom:review-requested") then "in review"
                  elif ($pr.isDraft // false) then "draft"
                  else "unlabeled" end)} ]
@@ -1894,34 +1898,22 @@ render_plan_body() {
     "| Active epics | $(count "$epics") |")"
 }
 
-# #13909 stamp-on-write, part 1: the generated region's FIRST line is a
-# generated-at stamp in this exact fixed shape (see the "#13909 stamp-on-write"
-# note above Step 3's code). Called ONLY by the splice step at the bottom of
-# update_work_plan() — part 2 below is why it must never be called from
-# render_plan_body().
+```
+
+Load the plan update and provenance functions in the same shell.
+
+```bash
+# #13909: the first line of a candidate region uses this fixed stamp shape.
 plan_stamp_line() {
   printf '_Generated: %s (snapshot; compare against live labels)_' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-}
-
-# #13909 stamp-on-write, part 2: strip that stamp line from a committed plan
-# body so update_work_plan()'s equality test compares ONLY label-derived
-# content. Applied to old_body alone — new_body comes straight from
-# render_plan_body() and never carries a stamp. The line-1 match is
-# conditional, never an unconditional `1d`: a region with no stamp (written
-# before #13909, or the empty first-ever region) passes through byte-identical
-# and still compares equal. The splice writes the stamp directly on line 1
-# with no blank line after it — exactly `stamp\n` + body — so one conditional
-# delete is the whole normalization.
-strip_plan_stamp() {
-  sed -e '1{/^_Generated: .* (snapshot; compare against live labels)_$/d;}'
 }
 
 # #14259 FILE-BACKED RECEIPT: the two WORK_PLAN_* globals below are process-local
 # shell state, so a tick that runs Step 3 and Step 5 as two separate shell
 # invocations would lose them and render `NOT RUN` on a tick that DID run the
 # check. Mirror them into `$DOCS_WT/.loom-work-plan-receipt` (`key=value`, one
-# per line) so Step 5 can recover them. The file is never staged:
-# stage_docs_paths() / the archive loop add by EXACT path, and
+# per line) so Step 5's verb can read it. The file is never staged:
+# Step 5 stages by EXACT path, and
 # docs-worktree.sh's `clean -fd` removes it on the next reset.
 #
 # #15219: every write to and read of that file goes through
@@ -1933,7 +1925,8 @@ strip_plan_stamp() {
 
 # Record outcome $1 (the classification) in the global AND, through the verb,
 # the receipt file. The render hash is read from the global update_work_plan()
-# set earlier in the same call.
+# set earlier in the same call. Never called with `written`: the splice verb
+# records that outcome itself, and `record` refuses it (#17358).
 record_work_plan_receipt() {
   WORK_PLAN_RECEIPT="$1"
   loom-daemon guide work-plan-receipt record --docs-worktree "$DOCS_WT" \
@@ -1964,25 +1957,17 @@ update_work_plan() {
   # variable-built `$DOCS_WT` path is denied by the default guard.)
   loom-daemon guide work-plan-receipt reset --docs-worktree "$DOCS_WT" 2>/dev/null || true
 
-  # Change detection: compare the freshly-rendered body against the body already
-  # committed between the markers. No gitignored side-car (which resets to "" on
-  # every fresh checkout) — the committed file IS the state.
-  #
-  # #5413 BUG, DO NOT REINTRODUCE: this used to hash the bare concatenation
-  # `${urgent}${ready}${proposed}${epics}` and compare it to a hash of
-  # `sed -n '/start/,/end/p' WORK_PLAN.md` — bullet lines with no headings vs. a
-  # file region *with* marker lines, headings and blurbs. Those two strings are
-  # different by construction, so the hashes could never be equal, the "skip"
-  # branch was dead code, and every tick unconditionally rewrote the file.
-  # Comparing the SAME rendered text on both sides is what makes the skip real;
-  # a hash buys nothing here, so compare the strings directly.
-  local new_body old_body stamp
+  local new_body stamp spliced_region splice_result
   new_body="$(render_plan_body)"
-  # #14204 RECEIPT: fingerprint the rendered body once, up front, so EVERY
-  # outcome below carries the same content hash into Step 5's `WORK_PLAN
-  # check:` PR-body line — including the ones that refuse to write. Same
+  # #14204 RECEIPT: fingerprint the rendered body once, up front, so every
+  # outcome below that does NOT write — current, debounced,
+  # provenance-refused, inventory-unreadable, write-failed — carries the same
+  # content hash into Step 5's `WORK_PLAN check:` PR-body line. Same
   # portability fallback the park-record hash uses (sha256sum on Linux,
   # shasum on macOS). Deliberately NOT local: it must survive into Step 5.
+  # #17358: this is NOT the hash of a written plan. That one belongs to the
+  # splice verb, which derives it from the body it wrote; on a successful
+  # write the verb's value replaces this one below.
   WORK_PLAN_RENDER_HASH="$(printf '%s\n' "$new_body" | { sha256sum 2>/dev/null || shasum -a 256; } 2>/dev/null | cut -c1-12)"
   # #14785: an unreadable open-PR inventory means the Ready filter above is
   # unsubstantiated — refuse to rewrite the plan over it. The last good plan
@@ -1995,19 +1980,19 @@ update_work_plan() {
     echo "WORK_PLAN.md NOT written: open-PR inventory unreadable — preserving the last good plan (#14785)." >&2
     return 1
   fi
-  # `sed '1d;$d'` drops the two marker lines, leaving only the generated region;
-  # `strip_plan_stamp` (#13909) then drops the region's generated-at stamp line
-  # so the comparison below sees ONLY label-derived content on both sides.
-  # new_body needs no such filter — render_plan_body() never emits a stamp, and
-  # if it ever did, the equality test below would go permanently false and
-  # every tick would rewrite the file (the #5413 dead-skip bug, replayed as one
-  # stamp-only docs PR per debounce window).
-  old_body="$(sed -n '/<!-- guide:plan-body:start -->/,/<!-- guide:plan-body:end -->/p' \
-    "$DOCS_WT/WORK_PLAN.md" 2>/dev/null | sed '1d;$d' | strip_plan_stamp)"
-
-  if [ "$new_body" = "$old_body" ]; then
+  # Compare the candidate after Git conversion with the committed region
+  # before debounce. The preview stages it privately and leaves the live
+  # plan in place. A current result restores the committed region if a
+  # previous attempt left a superseded render in this worktree.
+  stamp="$(plan_stamp_line)"
+  spliced_region="$(printf '%s\n%s\n' "$stamp" "$new_body")"
+  if ! splice_result="$(splice_plan_body "$spliced_region" --check)"; then
+    record_work_plan_receipt "write-failed"
+    return 1
+  fi
+  if [ "$splice_result" = current ]; then
     record_work_plan_receipt "current"
-    echo "WORK_PLAN.md is current (no label changes detected)."
+    echo "WORK_PLAN.md is current after Git conversion."
     return 1
   fi
 
@@ -2052,38 +2037,20 @@ update_work_plan() {
     return 1
   fi
 
-  # Replace ONLY the text between the markers in "$DOCS_WT/WORK_PLAN.md" with
-  # $new_body (keep both marker lines, and everything outside them, untouched).
-  # Both sides above are `$(...)`-captured, so trailing newlines are stripped on
-  # both — only the internal structure has to match.
-  #
-  # #13909 stamp-on-write: the spliced region's FIRST line is a fresh
-  # "$(plan_stamp_line)", directly above $new_body's first line with NO blank
-  # line between (strip_plan_stamp's shape contract). This is the ONLY place a
-  # stamp is ever written, and it runs only after BOTH gates above passed:
-  #   stamp="$(plan_stamp_line)"
-  #   spliced_region="$(printf '%s\n%s\n' "$stamp" "$new_body")"
-  # A no-change tick never reaches here, so the committed stamp is never
-  # refreshed in place and no PR's only diff can be a timestamp; a
-  # debounce-suppressed tick reaches it even less. Never hand-write the stamp
-  # either — a hand-written timestamp freezes at typing time and then asserts
-  # a specific wrong time; it appears only on the next genuine generation.
-  #
-  # #13923 SCRATCH DISCIPLINE: splice via `splice_plan_body`, which hands the
-  # body to `loom-daemon guide work-plan-splice` — the verb stages its scratch
-  # inside the docs worktree and replaces the region atomically. NEVER stage
-  # the body or the spliced file at a literal repo-independent path
-  # (`/tmp/body.md`, `/tmp/plan.new`): sibling repos' ticks share /tmp, and a
-  # tick whose own write was denied then consumes another repo's stale file.
-  # Never read a scratch file this tick did not write. (#15219: the splice
-  # lives in the verb precisely because the inline mktemp/rm/redirect shapes
-  # were denied by the default guard before they could execute.)
-  # A failed splice must not leave a stale receipt implying a write happened;
-  # classify it too (#14204).
-  stamp="$(plan_stamp_line)"
-  splice_plan_body "$(printf '%s\n%s\n' "$stamp" "$new_body")" || { record_work_plan_receipt "write-failed"; return 1; }
-
-  record_work_plan_receipt "written"
+  # Publish the stamped region only after both gates pass. The native
+  # splice stages through a private index and records its own `written`
+  # receipt from the staged blob's stamp-free hash (#17358).
+  if ! splice_result="$(splice_plan_body "$spliced_region")"; then
+    record_work_plan_receipt "write-failed"
+    return 1
+  fi
+  if [ "$splice_result" = current ]; then
+    record_work_plan_receipt "current"
+    echo "WORK_PLAN.md is current after Git conversion."
+    return 1
+  fi
+  WORK_PLAN_RENDER_HASH="$splice_result"
+  WORK_PLAN_RECEIPT="written"
 
   return 0
 }
@@ -2190,9 +2157,14 @@ verify_plan_provenance() {
 # the awk splice semantics it replaces live in the verb
 # (loom-daemon/src/cli/guide_work_plan.rs) — #15219 moved it out of the pasted
 # block because its inline mktemp/rm/redirect shapes were denied by the
-# default guard before execution.
+# default guard before execution. #17358: the verb also records the `written`
+# receipt, with a render hash it derives from the body it wrote, and prints
+# that hash on stdout. With --if-changed it prints `current` for a
+# stamp-free match with HEAD. Pass --check to preview a prospective change.
 splice_plan_body() {
-  printf '%s\n' "$1" | loom-daemon guide work-plan-splice --docs-worktree "$DOCS_WT"
+  local region="$1"
+  shift
+  printf '%s\n' "$region" | loom-daemon guide work-plan-splice --docs-worktree "$DOCS_WT" --if-changed "$@"
 }
 ```
 
@@ -2203,33 +2175,61 @@ comparison mismatches until the file catches up). Adding a section means editing
 `render_plan_body` **and** the committed file in the same change.
 
 **Receipt (#14204, file-backed by #14259).** `update_work_plan()` records its
-outcome for Step 5 in two globals — machine-recorded state, never prose — and
-mirrors both into `$DOCS_WT/.loom-work-plan-receipt` (`receipt=` and
-`render_hash=` lines) through `record_work_plan_receipt`, because shell globals
-do not survive when Step 3 and Step 5 run as separate shell invocations (the
-usual shape for an LLM-driven multi-step bash phase). The file itself is owned
-by `loom-daemon guide work-plan-receipt` (#15219): the wrapper functions call
-the verb's `record` / `read` / `reset` subcommands with the literal
+outcome and render hash in `$DOCS_WT/.loom-work-plan-receipt`. Step 5 reads
+the file’s `receipt=` and `render_hash=` lines, including when both steps run
+in the same shell.
+The file itself is owned by `loom-daemon guide work-plan-receipt` (#15219): the wrapper functions call
+the verb's `record` (every outcome but `written`) / `read` / `reset`
+subcommands with the literal
 `--docs-worktree` path, because the inline `rm` and `>` shapes on the
 variable-built `$DOCS_WT` path are denied by the default guard before they
 execute. `WORK_PLAN_RECEIPT` is the
 outcome classification: `written`, `current`, `debounced (elapsed <X>s <
 window <Y>s)`, `provenance-refused`, `inventory-unreadable` (#14785: the
 open-PR inventory read failed, so the render's Ready filter is
-unsubstantiated and the last good plan is preserved), or `write-failed` (a
-splice that failed —
+unsubstantiated and the last good plan is preserved), or `write-failed` (the
+plan region could not be read for comparison or the splice failed —
 leaving a stale value there would read as a write that never happened).
 `WORK_PLAN_RENDER_HASH` is the first 12 hex of the rendered body's sha256, so
-the PR body can identify *which* render an outcome refers to. The function
-resets the file on entry, before any early return (the `skipDocs` one
+the PR body can identify *which* render an outcome refers to. For every
+outcome but `written` the prompt computes it, in `update_work_plan()`. The
+function resets the file on entry, before any early return (the `skipDocs` one
 included), so a previous tick's file can never be read as this tick's outcome;
 the file is never staged (staging is by exact path, and the docs worktree reset
 removes it). Initialize `WORK_PLAN_RECEIPT="NOT RUN"` before calling the
-function: a tick that never reaches it must surface as NOT RUN in the docs PR
-body instead of silently reading as a successful no-op. Step 5 uses a global
-that carries a real outcome, otherwise the file, otherwise `NOT RUN` /
-`none`, and renders the result verbatim as the PR body's `WORK_PLAN check:`
-line; nothing else in that body may state WORK_PLAN's status (see Step 5).
+function. If Step 5 cannot read an outcome from the file, it renders
+`NOT RUN` with render hash `none`. A recorded outcome with a missing hash
+also uses `none`. The PR body reports WORK_PLAN’s status only on its
+`WORK_PLAN check:` line (see Step 5).
+
+**The `written` receipt comes from the write, never from the prompt
+(#17358).** `update_work_plan()` used to hash the rendered body in inline
+shell and hand the result to `work-plan-receipt record`, which persisted
+whatever it was given. A tick that hashed the text between the markers
+instead — its `_Generated:` stamp included — still published a syntactically
+valid receipt, and Judge's #15220 gate, which strips the stamp, did not
+reproduce the hash: a correct docs PR paid a full review. So the write is now
+the only producer of that outcome. `loom-daemon guide work-plan-splice`
+derives the hash from the plan body it wrote — the leading stamp removed if
+line 1 carries one, interior blank lines kept, trailing newlines normalized
+to one, first 12 lowercase hex of the sha256 — records `receipt=written`
+itself and prints the hash, which `update_work_plan()` captures into
+`WORK_PLAN_RENDER_HASH`. Two renders of one body with different stamps
+therefore hash alike, exactly as the gate computes it.
+`work-plan-receipt record` refuses `written`, so a caller-supplied hash of
+the stamped region can no longer be published as the hash of a successful
+write. The verb clears any earlier receipt before it writes, writes the
+plan, derives the hash from the staged result and records the receipt only
+if that succeeds. With `--if-changed` it compares the staged region with HEAD
+using Step 5's stamp-free comparison. A match keeps the committed generated
+region and its stamp, restoring that region when an earlier render is still
+in the worktree. The caller records `current` with its original render hash.
+The `--check` pass also reports prospective changes before the caller runs
+debounce and provenance. A failure restores the previous plan. A refused
+splice, a region whose hash cannot be derived (markers missing, duplicated,
+unordered or not alone on their lines) or a failed write leaves no `written`
+receipt — fresh or stale — and is classified `write-failed`. Every other
+outcome is still classified and hashed by `update_work_plan()` as before.
 
 ### Step 4: Check README.md Staleness
 
@@ -2286,571 +2286,151 @@ Guide-filed PR still has to clear Judge (and possibly Doctor), so filing one
 at exactly the worst time competes with substantive work for the resource
 under the most pressure.
 
-**Cheap by construction (AC4):** `loom-daemon tokens pressure` parses the
+**Cheap by construction (AC4):** the pool-pressure read parses the
 **already-written** ranking file — the running daemon self-refreshes it on
 its own ~10-minute loop (`autonomous.tokenRankingRefresh`, see
 `.loom/docs/token-pool.md`) — rather than
 invoking `loom-daemon tokens check --ranking`, which would trigger a fresh
 per-account probe (a real, if minimal, request against the very pool this
-check exists to protect) on every dry-queue tick. The verb is filesystem-only
+check exists to protect) on every dry-queue tick. The read is filesystem-only
 and costs nothing. Two different answers must not be confused (#14162): when
-the ranking data is absent or unparseable the verb *succeeds* and prints `0`
+the ranking data is absent or unparseable the fraction is `0`
 — a valid no-pressure reading, and starving doc maintenance over a missing
 telemetry file would be worse than occasionally filing without one. But a
-read that never produces a number at all — a denied or failed call, empty
-output, or non-numeric output — is not a reading:
-`pool_pressure_fraction()` reports it as `unavailable`, and
-`should_defer_for_pool_pressure()` fail-**closes**, treating
+read that never produces a number at all — empty output, or non-numeric
+output — is not a reading: `loom-daemon guide create-docs-pr` classifies it
+as pressure-UNKNOWN and fail-**closes**, treating
 pressure-unknown like pressure (defer, bounded by the max-defer ceiling
-below), so a denied or broken read can never silently become "proceed".
+below), so a broken read can never silently become "proceed".
 
-**Why a verb (#13839):** pool pressure is read only through
-`loom-daemon tokens pressure`. The verb resolves the same pool the ranking
-writer targets — repo-local, else the shared machine-level pool — so the
-number it prints is correct on every host shape, and it prints only that
-number: no account names, no statuses, no token material. That narrow
-output is precisely why a role whose `toolPolicy.allowedCapabilities` is
-empty may call it: the verb needs no `credential-store` capability.
-`guide.json` stays unchanged.
+**Where the check lives.** `loom-daemon guide create-docs-pr` (Step 5) runs
+it in-process, through the same code as `loom-daemon tokens pressure` — the
+same pool resolution, the same fraction — so the role reads no pool file
+itself and needs no `credential-store` capability. `guide.json` stays
+unchanged (#13839).
 
-```bash
-# Fraction of pool accounts NOT `available` (0.0-1.0), obtained from
-# `loom-daemon tokens pressure` -- a filesystem-only read of the ranking the
-# daemon already refreshes (token-pool.md "Account health probe + ranking"),
-# never a fresh probe. The verb resolves the pool the SAME way the ranking
-# writer does, and it prints only this number, so no `credential-store`
-# capability is needed (#13839).
-#
-# Prints the fraction verbatim whenever the verb succeeds with a bare
-# decimal number -- including "0", the verb's own (valid) answer for an
-# absent or unparseable ranking and for a healthy pool. Prints
-# "unavailable" for anything that is not a reading (#14162): a daemon too
-# old to know the verb (exit != 0), a verb that printed nothing, or output
-# that is not a well-formed number (a warning line, a malformed decimal
-# like "0.7.5"). The caller MUST treat "unavailable" as pressure-UNKNOWN,
-# never as "no pressure" -- see should_defer_for_pool_pressure().
-pool_pressure_fraction() {
-  local out
-  out="$(loom-daemon tokens pressure --workspace "$(git rev-parse --show-toplevel 2>/dev/null || echo .)" 2>/dev/null)" \
-    || { echo "unavailable"; return; }
-  # A reading is a bare decimal number: digits with at most one embedded
-  # "." followed by digits ("0", "0.7500"). Empty output, stray text, or a
-  # malformed decimal ("0.7.5", ".5", "5.") is not a reading.
-  if [[ ! "$out" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
-    echo "unavailable"
-    return
-  fi
-  echo "$out"
-}
+**The knobs** (environment > `guide.docsMaintenance` in `.loom/config.json` >
+default):
 
-# Epoch seconds of the most recently MERGED docs-maintenance PR of ANY kind
-# (WORK_LOG, WORK_PLAN, and/or README), or 0 if none has ever merged.
-# Deliberately NOT filtered to a specific file the way
-# last_work_log_write_epoch()/last_work_plan_write_epoch() are (#5929) --
-# this anchors the pool-pressure MAX-DEFER ceiling below, which asks "how
-# long has Guide gone without shipping ANYTHING", not "since this one file
-# last changed". Reuses GUIDE_DOCS_PR_EXCLUDE (Step 2) so the "is this a
-# docs-maintenance PR" predicate stays defined in exactly one place.
-last_docs_maintenance_merge_epoch() {
-  local ts
-  ts=$("$GH_READ" pr list --state merged --limit 30 --json number,title,mergedAt,headRefName \
-    --jq "[.[] | select($GUIDE_DOCS_PR_EXCLUDE)] | sort_by(.mergedAt) | reverse | .[0].mergedAt // empty")
-  [ -z "$ts" ] && { echo 0; return; }
-  date -u -d "$ts" +%s 2>/dev/null || date -u -j -f '%Y-%m-%dT%H:%M:%SZ' "$ts" +%s 2>/dev/null || echo 0
-}
+- `LOOM_GUIDE_POOL_PRESSURE_THRESHOLD` /
+  `guide.docsMaintenance.poolPressureThreshold` (default `0.7`): the fraction
+  of pool accounts NOT `available` at/above which a pending doc-maintenance
+  PR is deferred instead of filed this tick (AC2).
+- `LOOM_GUIDE_POOL_PRESSURE_MAX_DEFER_SECS` /
+  `guide.docsMaintenance.poolPressureMaxDeferSecs` (default `14400` = 4h):
+  an ABSOLUTE ceiling on how long doc maintenance can be deferred for
+  pressure alone — once this much time has elapsed since the last
+  docs-maintenance PR merged, it files anyway regardless of pressure (AC3,
+  the "never starves permanently" guarantee).
 
-# Two knobs read config > env > default, precedence noted inline. Mirrors the
-# buildGate.loadThreshold/buildGate.maxDeferSeconds precedent already in
-# .loom/config.json:
-#   - guide.docsMaintenance.poolPressureThreshold (default 0.70): fraction of
-#     pool accounts NOT `available` at/above which a pending doc-maintenance
-#     PR is deferred instead of filed this tick (AC2).
-#   - guide.docsMaintenance.poolPressureMaxDeferSecs (default 14400 = 4h): an
-#     ABSOLUTE ceiling on how long doc maintenance can be deferred for
-#     pressure alone -- once this much time has elapsed since the last
-#     docs-maintenance PR merged, it files anyway regardless of pressure
-#     (AC3, the "never starves permanently" guarantee).
-# `LOOM_GUIDE_POOL_PRESSURE_NOW` is a test seam only (mirrors
-# `LOOM_WORK_LOG_DEBOUNCE_NOW`) -- never set it in normal operation.
-#
-# #14162: a pressure read that fails or is denied never reads as "no
-# pressure". An `unavailable` result from pool_pressure_fraction() is
-# pressure-UNKNOWN and fail-CLOSES into the same bounded backoff as a real
-# at/above-threshold reading: defer now, file once the max-defer ceiling
-# elapses. The deferral/filing messages name the cause, so the skip is
-# visible in the tick's output rather than only in a PR body.
-should_defer_for_pool_pressure() {
-  local threshold max_defer
-  threshold="${LOOM_GUIDE_POOL_PRESSURE_THRESHOLD:-$(jq -r '.guide.docsMaintenance.poolPressureThreshold // 0.7' .loom/config.json 2>/dev/null)}"
-  max_defer="${LOOM_GUIDE_POOL_PRESSURE_MAX_DEFER_SECS:-$(jq -r '.guide.docsMaintenance.poolPressureMaxDeferSecs // 14400' .loom/config.json 2>/dev/null)}"
-  [ -n "$threshold" ] || threshold=0.7
-  [ -n "$max_defer" ] || max_defer=14400
+`LOOM_GUIDE_POOL_PRESSURE_NOW` is a test seam only (mirrors
+`LOOM_WORK_LOG_DEBOUNCE_NOW`) — never set it in normal operation.
 
-  local fraction
-  fraction="$(pool_pressure_fraction)"
-
-  # Split a real reading from no reading (#14162). A valid number below
-  # threshold proceeds exactly as before; an `unavailable` read is NOT "no
-  # pressure" and joins the at/above-threshold path below so the bounded
-  # ceiling decides.
-  local pressure_reason
-  if [ "$fraction" = "unavailable" ]; then
-    pressure_reason="Pool pressure UNAVAILABLE ('loom-daemon tokens pressure' failed, was denied, or printed no number) -- treating the unknown as pressure (#14162)"
-  elif awk -v f="$fraction" -v t="$threshold" 'BEGIN { exit !(f < t) }'; then
-    # Valid reading below threshold -- proceed exactly as before.
-    return 1
-  else
-    pressure_reason="Token pool pressure ${fraction} >= threshold ${threshold}"
-  fi
-
-  # At/above threshold, or pressure-unknown -- bounded backoff. The
-  # max-defer ceiling ALWAYS wins once it has elapsed, so doc maintenance
-  # never starves permanently no matter how long the pool stays under
-  # pressure -- or unreadable (AC3).
-  local last_merged_epoch now_epoch elapsed
-  last_merged_epoch="$(last_docs_maintenance_merge_epoch)"
-  now_epoch="${LOOM_GUIDE_POOL_PRESSURE_NOW:-$(date -u +%s)}"
-  elapsed=$(( now_epoch - last_merged_epoch ))
-
-  if [ "$last_merged_epoch" -gt 0 ] && [ "$elapsed" -lt "$max_defer" ]; then
-    echo "${pressure_reason}, and only ${elapsed}s since the last docs-maintenance PR merged (< ${max_defer}s max-defer ceiling) -- deferring document maintenance to a later tick."
-    return 0
-  fi
-
-  echo "${pressure_reason}, but the ${max_defer}s max-defer ceiling has elapsed (or no prior docs-maintenance PR ever merged) -- filing anyway."
-  return 1
-}
-```
-
-This is called from `create_docs_pr()` (Step 5) immediately after confirming
-there is a real delta to file — see "before opening a WORK_LOG/WORK_PLAN PR"
-(AC1) — so the pressure check never runs, and never influences behavior, on a
-tick that would not have filed a PR anyway.
+The check runs inside the verb immediately after it confirms there is a real
+delta to file — "before opening a WORK_LOG/WORK_PLAN PR" (AC1) — so the
+pressure check never runs, and never influences behavior, on a tick that
+would not have filed a PR anyway. A deferred tick has its docs diff
+discarded and the docs-guide lock released, and the verb's output names the
+pressure reading, the elapsed time and the ceiling.
 
 ### Step 5: Create Bundled Docs PR
 
 If any documents were updated, bundle all changes into a single PR.
 
-Every git operation runs against `$DOCS_WT` via `git -C`. The branch already
-exists — `docs-worktree.sh` created it — so **never** `git checkout -b` in the
-main checkout: that mutates the shared primary clone that concurrent sweeps,
-`check-main-clean.sh`, and the operator all assume is sitting on the default
-branch.
+**Step 5 is one command. Run it exactly as written.**
 
 ```bash
-# find_open_docs_pr <gh-command> -- Step 5's OWN copy (#15863).
-# Byte-identical to the definition in Step 1's fence; edit one, edit both.
-# test-guide-docs-pr-race.sh extracts the two copies and fails on any drift.
-# Why a second copy rather than relying on Step 1's: Steps 1-5 run as
-# separate Bash invocations (Step 1's lock note), so a function defined only
-# in Step 1's fence may simply not exist in the shell that runs
-# create_docs_pr(). Until #15863 that was the only copy, and the recheck in
-# create_docs_pr() depended on it crossing four steps. With its own, this
-# fence stands alone. The full contract -- paging, early stop, and exit 1
-# on any unread page -- is documented above Step 1's definition; the call
-# site in create_docs_pr() carries the #5615 / #7354 / #15841 rationale.
-find_open_docs_pr() {
-  local gh_cmd="$1" page=1 page_json match count
-  while :; do
-    if ! page_json="$("$gh_cmd" api "repos/{owner}/{repo}/pulls?state=open&per_page=100&page=$page")"; then
-      return 1
-    fi
-    match="$(jq -r '[.[] | select(.head.ref | startswith("docs/guide-update")) | .number][0] // empty' <<<"$page_json" 2>/dev/null)" || return 1
-    if [ -n "$match" ]; then
-      echo "$match"
-      return 0
-    fi
-    count="$(jq 'length' <<<"$page_json" 2>/dev/null)" || return 1
-    case "$count" in ''|*[!0-9]*) return 1 ;; esac
-    [ "$count" -lt 100 ] && return 0
-    page=$((page + 1))
-  done
-}
-
-# #13897 evidence pinning: some repos pin tracked files into committed
-# evidence records — the file's content hash is recorded in a committed
-# attestation/report, and CI re-derives the hash on every PR and fails if it
-# drifts. Staging such a path into a docs PR authors a PR that can never pass
-# CI, and once it goes red it wedges the whole phase (see Step 1's
-# unmergeable-PR WARNING above). `guide.docsMaintenance.pinnedPaths` (JSON
-# array of repo-relative paths, default `[]`) is how a repo declares them to
-# Guide — one mechanism, config only. Same env > config > default shape as
-# the poolPressure knobs in Step 4b; LOOM_GUIDE_DOCS_PINNED_PATHS is a test
-# seam only, never set it in normal operation.
-docs_pinned_paths() {
-  echo "${LOOM_GUIDE_DOCS_PINNED_PATHS:-$(jq -r '.guide.docsMaintenance.pinnedPaths // [] | join(" ")' .loom/config.json 2>/dev/null)}"
-}
-
-# Stage the three fixed doc paths minus any the repo declared evidence-pinned
-# (#13897). A pinned path is NEVER staged; when this tick's edits touched one,
-# say so loudly — naming the path and pointing at the repo's own regeneration
-# duty — instead of authoring a change CI will reject. A diff touching ONLY
-# pinned paths stages nothing and falls through to create_docs_pr()'s existing
-# "No document changes to commit." path, so no PR is opened for it.
-# The set is space-joined, so a pinned path containing a space can never match
-# one of the three fixed doc names (none contains a space) — it fails safe:
-# nothing is wrongly excluded from staging.
-stage_docs_paths() {
-  local pinned_paths doc_path staged_paths=""
-  pinned_paths="$(docs_pinned_paths)"
-  for doc_path in WORK_LOG.md WORK_PLAN.md README.md; do
-    case " $pinned_paths " in
-      *" $doc_path "*)
-        if ! git -C "$DOCS_WT" diff --quiet -- "$doc_path" 2>/dev/null; then
-          echo "WARNING: $doc_path is evidence-pinned (guide.docsMaintenance.pinnedPaths) and has document-maintenance edits this tick — NOT staging it into the docs PR. Regenerate it via this repo's own evidence regeneration recipe; Guide will not author a change to a pinned path (a PR that edits one can never pass CI)."
-        fi
-        ;;
-      *)
-        staged_paths="$staged_paths $doc_path"
-        ;;
-    esac
-  done
-  # $staged_paths is a space-joined subset of the three fixed names above —
-  # word-splitting is the point and no element can contain a space.
-  if [ -n "${staged_paths# }" ]; then
-    git -C "$DOCS_WT" add -- $staged_paths
-  fi
-}
-
-create_docs_pr() {
-  local branch
-  branch="$(git -C "$DOCS_WT" branch --show-current)"
-
-  # Stage all document changes (paths are relative to the worktree root, which
-  # is what `git -C "$DOCS_WT"` makes them) — via stage_docs_paths(), which
-  # excludes any path the repo declared evidence-pinned (#13897).
-  stage_docs_paths
-
-  # Archive files (#12634): staged by EXACT pattern, one file at a time -- never
-  # `git add -A` or the `work_log/` directory, so an unrelated file placed there
-  # is not swept into the docs PR.
-  local archive_file archive_rel pinned_paths
-  pinned_paths="$(docs_pinned_paths)"
-  for archive_file in "$DOCS_WT"/$WORK_LOG_ARCHIVE_GLOB; do
-    [ -f "$archive_file" ] || continue
-    archive_rel="work_log/${archive_file##*/}"
-    # #13897: an evidence-pinned path is never staged here either.
-    case " $pinned_paths " in
-      *" $archive_rel "*) continue ;;
-    esac
-    git -C "$DOCS_WT" add -- "$archive_rel"
-  done
-
-  # Post-stage hook (#13892): a consuming repo can place any of the files this
-  # function stages under a CI integrity check satisfiable only by staging an
-  # additional, tool-produced file in the same PR (e.g. a freshness envelope
-  # pinning content hashes). The tick's fixed staging set cannot produce that
-  # file, so the arbitration surface is this hook: if the repo provides an
-  # executable script at `.loom/docs-post-stage.sh`, run it now — cwd is the
-  # docs worktree and `$DOCS_WT` is exported — AFTER the staging above and
-  # BEFORE the `diff --cached` snapshot below, so anything it adds lands in
-  # DOCS_CHANGED_FILES telemetry. The script prints the paths to stage, one
-  # per line, worktree-relative; EACH is staged by exact path — never
-  # `git add -A`, and nothing it modified without printing is staged, so the
-  # hook cannot silently widen the PR's file set. No script ⇒ behaviour
-  # identical to a repo without the hook. ANY failure — exists but not
-  # executable, non-zero exit, a printed path that is absolute, contains
-  # `..`, or cannot be staged — is fail-closed: discard the staged diff,
-  # release the lock, and abort the tick WITHOUT opening a PR, because the PR
-  # would just fail the repo's integrity check anyway. The repo that places a
-  # tick-staged file under an integrity check owns the recovery (regenerate +
-  # print the covered file); this tick only carries it.
-  local hook_script="$DOCS_WT/.loom/docs-post-stage.sh"
-  if [ -e "$hook_script" ]; then
-    if [ ! -f "$hook_script" ] || [ ! -x "$hook_script" ]; then
-      echo "Docs post-stage hook .loom/docs-post-stage.sh exists but is not an executable regular file — failing closed: no docs PR this tick. chmod +x it or remove it; the next tick retries." >&2
-      git -C "$DOCS_WT" reset --hard HEAD
-      ./.loom/scripts/docs-guide-lock.sh release
-      return 1
-    fi
-    local hook_output hook_rc hook_path
-    hook_output="$(cd "$DOCS_WT" && DOCS_WT="$DOCS_WT" "$hook_script")" && hook_rc=0 || hook_rc=$?
-    if [ "$hook_rc" -ne 0 ]; then
-      echo "Docs post-stage hook exited $hook_rc — failing closed: discarding this tick's staged docs diff, no docs PR. Fix .loom/docs-post-stage.sh; the next tick retries." >&2
-      git -C "$DOCS_WT" reset --hard HEAD
-      ./.loom/scripts/docs-guide-lock.sh release
-      return 1
-    fi
-    while IFS= read -r hook_path; do
-      [ -n "$hook_path" ] || continue
-      if [[ "$hook_path" = /* || "$hook_path" == *..* ]]; then
-        echo "Docs post-stage hook printed an unsafe path ('$hook_path') — only worktree-relative paths without '..' are staged. Failing closed: no docs PR this tick." >&2
-        git -C "$DOCS_WT" reset --hard HEAD
-        ./.loom/scripts/docs-guide-lock.sh release
-        return 1
-      fi
-      if ! git -C "$DOCS_WT" add -- "$hook_path"; then
-        echo "Docs post-stage hook printed '$hook_path' but it could not be staged (missing? outside the worktree?). Failing closed: no docs PR this tick." >&2
-        git -C "$DOCS_WT" reset --hard HEAD
-        ./.loom/scripts/docs-guide-lock.sh release
-        return 1
-      fi
-    done <<< "$hook_output"
-  fi
-
-  # Snapshot which of the three files actually changed, for the telemetry
-  # record below (issue #6136) — captured now, before the `diff --cached`
-  # check below consumes the staged diff.
-  DOCS_CHANGED_FILES="$(git -C "$DOCS_WT" diff --cached --name-only | paste -sd, -)"
-
-  # Check if there are actual changes to commit
-  if git -C "$DOCS_WT" diff --cached --quiet; then
-    echo "No document changes to commit."
-    # Release the docs-guide lock (see Step 1) — nothing left for this tick
-    # to do, and a held lock would needlessly block the next one.
-    ./.loom/scripts/docs-guide-lock.sh release
-    return
-  fi
-
-  # #6135: back off when the token pool is under pressure (see Step 4b for
-  # should_defer_for_pool_pressure()'s full rationale/knobs) -- checked HERE,
-  # right after confirming there IS a real delta, so it gates exactly "before
-  # opening a WORK_LOG/WORK_PLAN PR" (AC1) and never touches a tick that
-  # would not have filed one anyway.
-  if should_defer_for_pool_pressure; then
-    # Nothing was pushed or created -- unstage/discard the local diff so this
-    # worktree is left clean. docs-worktree.sh resets $DOCS_WT to a fresh
-    # branch off origin on the NEXT tick regardless (see "Where This Phase
-    # Writes"), so nothing here needs to survive; Steps 2-4 simply recompute
-    # the same delta (plus anything new) against the still-unwritten
-    # committed WORK_LOG.md/WORK_PLAN.md then.
-    git -C "$DOCS_WT" reset --hard HEAD
-    ./.loom/scripts/docs-guide-lock.sh release
-    return
-  fi
-
-  # Commit locally first — deliberately BEFORE pushing, so the cross-host
-  # recheck below can bail out without ever pushing a branch or opening a PR
-  # (nothing to clean up on the remote if it does; docs-worktree.sh resets
-  # this worktree's branch on the next tick regardless).
-  git -C "$DOCS_WT" commit -m "docs: update WORK_LOG, WORK_PLAN, and README
-
-Automated document maintenance by Guide triage agent."
-
-  # #5615 CROSS-HOST GUARD, DO NOT REMOVE: docs-guide-lock.sh (held since
-  # Step 1) only ever serializes ticks on THIS host — see its header comment.
-  # A different fleet host's tick can commit/push/open its own docs PR at any
-  # point up to this line without ever touching this host's lock. Re-run the
-  # EXACT same open-docs-PR check Step 1 used, as the LAST check before
-  # push+create, to shrink the TOCTOU window this local lock cannot close
-  # from "the full Step 1-5 phase" down to "the gap between this line and
-  # `gh pr create` below" — the same narrowing tactic Judge/Champion's
-  # Verdict-Time CAS Recheck uses for the analogous PR-label race, not a hard
-  # guarantee. Deliberately uses plain `gh`, NOT `$GH_READ` — `$GH_READ` may
-  # resolve to `gh-cached`, whose default 30s read TTL is scoped per-host and
-  # would happily hand back a stale "no open PR" answer even though another
-  # host opened one seconds ago; only an uncached read is trustworthy here.
-  #
-  # #7354 BUG, DO NOT REINTRODUCE: this used to be `--search
-  # "head:docs/guide-update"`. That routes through GitHub's search/issues
-  # index, which is a SEPARATE, eventually-consistent store from the primary
-  # Pulls List API `gh pr create` writes to — a bare `gh`, uncached call
-  # through `--search` can still return a stale "no open PR" result for
-  # minutes after another host's `gh pr create` actually landed, because
-  # "uncached" only means "not read through gh-cached's local TTL", not "not
-  # subject to GitHub's own index-propagation lag" (#7352/#7353 recurred with
-  # exactly this shape: two PRs, ~2m28s apart, each recheck presumably
-  # querying the search index before it had caught up). Filtering
-  # client-side on the head branch against a plain open-pulls listing
-  # avoids the search index entirely — same rationale as Step 1's check
-  # above, restated here because bare `gh` alone was never sufficient.
-  #
-  # #15841: this is the SAME helper Step 1 calls (`find_open_docs_pr` — this
-  # fence's own byte-identical copy, defined at its top), so the recheck pages
-  # through the WHOLE open listing too and stops at the first match — a docs
-  # PR at rank 101+ is no longer invisible to either guard. Its exit status
-  # matters as much as its output: exit 1 means a page could not be read,
-  # i.e. "unknown", and an unknown recheck must stop this tick BEFORE the push
-  # below exactly like a found PR does — never fall through to push and create
-  # on a check that did not complete.
-  #
-  # #15863: confirm the helper actually exists in THIS shell before the call.
-  # Steps 1-5 run as separate Bash invocations (Step 1's lock note), and until
-  # #15863 the only definition lived in Step 1's fence, four steps away. Had
-  # it not carried this far, the call below exited 127 and the `if !` fired
-  # anyway — fail-closed (lock released, nothing pushed), but the message
-  # blamed "a page failed", i.e. the forge, and document maintenance silently
-  # never filed a PR again. Name the real cause instead.
-  if ! declare -F find_open_docs_pr >/dev/null; then
-    echo "find_open_docs_pr() is not defined in this shell — Step 5's fence carries its own copy at its top, and this block ran without it (#15863). Discarding this tick's local commit instead of pushing or opening a PR: the open-PR listing was never checked, and an unchecked listing is not 'no docs PR open'."
-    ./.loom/scripts/docs-guide-lock.sh release
-    return
-  fi
-  if ! OPEN_DOCS_PR_RECHECK="$(find_open_docs_pr gh)"; then
-    echo "Could not re-read the whole open-PR listing before pushing (a page failed). Discarding this tick's local commit instead of pushing or opening a PR on an unverified check."
-    ./.loom/scripts/docs-guide-lock.sh release
-    return
-  fi
-  if [ -n "$OPEN_DOCS_PR_RECHECK" ]; then
-    echo "Docs PR #$OPEN_DOCS_PR_RECHECK appeared (likely another fleet host's tick) since Step 1's check. Discarding this tick's local commit instead of opening a duplicate PR."
-    ./.loom/scripts/docs-guide-lock.sh release
-    return
-  fi
-
-  git -C "$DOCS_WT" push -u origin "$branch"
-
-  # Create PR. `gh pr create` infers the head branch from the working
-  # directory, so run it from inside the docs worktree. Captured on stdout
-  # (the PR URL, `gh pr create`'s normal success output) so the doc-
-  # maintenance telemetry record below (issue #6136) can be tagged with the
-  # PR number instead of just "a docs PR happened".
-  # #14204: the body is assembled into a variable first (heredoc delimiter
-  # quoted, so nothing inside expands) and the WORK_PLAN receipt line is
-  # spliced in afterwards — the quoted delimiter would not interpolate the
-  # receipt in place. The receipt is machine-recorded by update_work_plan()
-  # (Step 3); this body never free-texts a plan-status claim of its own.
-  DOCS_PR_BODY="$(cat <<'PRBODY'
-<!-- loom:docs-only-fast-path -->
-## Summary
-
-Automated document maintenance by the Guide triage agent.
-
-### Changes
-<!-- Keyword safety (#14176): never put a closing keyword (close, closes, or the fix/resolve families in any tense) immediately before an issue or PR reference — GitHub parses `<keyword> #N` as a closing link, and merging this docs-only PR would then close the referenced issue. Describe dropped or merged items as "drops completed <refs>" or "drops <refs>"; the intervening word breaks the link. -->
-- **WORK_LOG.md**: Appended entries for recently merged PRs and closed issues
-@@WORK_PLAN_RECEIPT_LINE@@
-- **README.md**: Updated if architectural changes were detected
-- Plus any files reported by the repo's `.loom/docs-post-stage.sh` hook, if installed (e.g. a regenerated freshness envelope)
-
-### Context
-This PR is generated automatically by the Guide role as part of its triage cycle.
-See 2AMLogic/loom#1784 for the feature specification (this template ships to every Loom-managed repo, so the reference must be fully qualified).
-
-This PR normally stages only `WORK_LOG.md`/`WORK_PLAN.md`/`README.md` (see
-`create_docs_pr()`'s `git add` above), so it qualifies for the docs-only fast
-path (2AMLogic/loom#6134) Judge and Champion apply to any PR whose
-changed-file list matches that exact set — EXCEPT when the repo's
-`.loom/docs-post-stage.sh` hook (2AMLogic/loom#13892) reported additional
-files (e.g. a regenerated integrity envelope): those land in the same PR,
-which simply falls off the fast path to a full review. The
-`<!-- loom:docs-only-fast-path -->` marker above is informational only —
-Judge and Champion never trust it (or this section's prose) and always
-re-derive the changed-file list themselves from the paginated files API
-before taking the fast path.
-
----
-*Automated by Guide role - document maintenance phase*
-PRBODY
-)"
-  # #14204 WORK_PLAN receipt: the ONLY plan-status claim this PR body makes.
-  # Splice update_work_plan()'s machine-recorded outcome (Step 3) in place of
-  # the placeholder above; when the tick never ran Step 3's check the
-  # fallbacks read NOT RUN / none, so a missing run is visible instead of
-  # silent. Never move this claim into prose elsewhere in the body, and never
-  # reintroduce a fixed bullet asserting a regeneration that may not have
-  # happened.
-  # #14259: a global that carries a real outcome wins (single-shell execution is
-  # unchanged); when Step 3 and Step 5 ran as separate shell invocations the
-  # globals are unset (or still hold the tick's `NOT RUN` initialization, which
-  # carries no information), so recover the receipt from the file
-  # update_work_plan() wrote. No file => the NOT RUN / none fallbacks below.
-  local wp_receipt="${WORK_PLAN_RECEIPT:-}" wp_hash="${WORK_PLAN_RENDER_HASH:-}" wp_file_val
-  if [ -z "$wp_receipt" ] || [ "$wp_receipt" = "NOT RUN" ]; then
-    wp_file_val="$(read_work_plan_receipt_field receipt)"
-    if [ -n "$wp_file_val" ]; then
-      wp_receipt="$wp_file_val"
-      wp_hash="$(read_work_plan_receipt_field render_hash)"
-    fi
-  fi
-  WORK_PLAN_CHECK_LINE="- **WORK_PLAN check**: ${wp_receipt:-NOT RUN} (render-hash ${wp_hash:-none}, $(date -u '+%Y-%m-%dT%H:%M:%SZ'))"
-  DOCS_PR_BODY="${DOCS_PR_BODY/"@@WORK_PLAN_RECEIPT_LINE@@"/$WORK_PLAN_CHECK_LINE}"
-
-  DOCS_PR_URL=$(cd "$DOCS_WT" && gh pr create \
-    --title "docs: Guide document maintenance update" \
-    --label "loom:review-requested" \
-    --body "$DOCS_PR_BODY")
-  echo "$DOCS_PR_URL"
-  DOCS_PR_NUMBER="${DOCS_PR_URL##*/}"
-
-  # Fleet observability (issue #6136): emit doc-maintenance telemetry BEFORE
-  # releasing the lock, so `docs-guide-lock.sh age` still reports this tick's
-  # elapsed Document Maintenance time (Step 1's acquire through here) — a
-  # proxy for the agent/token spend this tick consumed. This is purely
-  # additive visibility: it does not change what the phase does, only what an
-  # operator can observe about it afterward (see guide-docs-telemetry.sh's
-  # header comment and .loom/docs/observability.md for the full rationale and
-  # how to query it). A failure here (e.g. `jq` missing) must never block the
-  # PR that already exists — best-effort, errors suppressed.
-  if [[ "$DOCS_PR_NUMBER" =~ ^[0-9]+$ ]]; then
-    DOCS_PHASE_AGE_SECS="$(./.loom/scripts/docs-guide-lock.sh age 2>/dev/null || echo "")"
-    ./.loom/scripts/guide-docs-telemetry.sh record \
-      --pr "$DOCS_PR_NUMBER" \
-      --duration-sec "$DOCS_PHASE_AGE_SECS" \
-      --files "${DOCS_CHANGED_FILES:-WORK_LOG.md,WORK_PLAN.md,README.md}" \
-      || echo "guide-docs-telemetry.sh record failed — non-fatal, PR #$DOCS_PR_NUMBER already exists"
-  fi
-
-  # Keyword-safety backstop (issue #14176): a docs-only PR must never close
-  # an issue. If the model rewrote a `### Changes` bullet into a closing
-  # keyword sitting directly before an issue reference, GitHub parsed it as
-  # a closing link and merging would close an unrelated issue. Comment
-  # naming the numbers and close the PR — the next tick regenerates it with
-  # reworded bullets. Non-fatal to the tick: the telemetry above and the
-  # lock release below still run. A failed read is reported, NOT treated as
-  # clean.
-  if [[ "$DOCS_PR_NUMBER" =~ ^[0-9]+$ ]]; then
-    if ! DOCS_CLOSING_REFS="$(gh pr view "$DOCS_PR_NUMBER" --json closingIssuesReferences --jq '[.closingIssuesReferences[].number]' 2>/dev/null)"; then
-      echo "guide: WARNING (#14176) — could not read closingIssuesReferences for PR #$DOCS_PR_NUMBER; closing-link check inconclusive, not treated as clean."
-    elif [[ "$DOCS_CLOSING_REFS" != "[]" ]]; then
-      echo "guide: WARNING (#14176) — docs PR #$DOCS_PR_NUMBER would close issue(s) $DOCS_CLOSING_REFS via a closing keyword in its body. Commenting and closing it; the next tick regenerates."
-      gh pr comment "$DOCS_PR_NUMBER" --body "Closing this docs-only PR: its body has a closing keyword directly before an issue reference, so merging it would close unrelated issue(s) $DOCS_CLOSING_REFS. The next Guide tick regenerates it with reworded \`### Changes\` bullets (no closing keyword immediately before a reference)." >/dev/null 2>&1 \
-        || echo "guide: comment on PR #$DOCS_PR_NUMBER failed — non-fatal"
-      gh pr close "$DOCS_PR_NUMBER" >/dev/null 2>&1 \
-        || echo "guide: closing PR #$DOCS_PR_NUMBER failed — non-fatal"
-    fi
-  fi
-
-  # Release the docs-guide lock (see Step 1) now that the PR exists. Step 1's
-  # open-docs-PR check — not this lock — is what prevents the NEXT tick from
-  # creating another one while this PR is still open; this lock's only job
-  # was to keep concurrent ticks from racing each other to this point.
-  ./.loom/scripts/docs-guide-lock.sh release
-
-  # No side-car state to update — the committed WORK_LOG.md / WORK_PLAN.md carried
-  # in this PR ARE the durable state the next tick reads back.
-  #
-  # Nothing to "return to": the main checkout was never switched off its branch,
-  # and the docs worktree is a persistent slot that the next tick resets.
-}
+# Stage, commit, recheck, push and open the docs PR; releases the docs-guide
+# lock on every exit. Never hand-write the commit or the `gh pr create` call.
+loom-daemon guide create-docs-pr --docs-worktree "$DOCS_WT"
 ```
+
+**Never-list (#16436)**
+
+Only `loom-daemon guide create-docs-pr` composes
+the docs-PR body. Never stage or push the documents by hand or open the PR
+with a hand-run `gh pr create`. The `WORK_PLAN check:` line is never
+hand-typed. When Step 3 has left no machine receipt, the only permitted
+text is the verb's own `NOT RUN` fallback. A hand-written body can lose
+the receipt or footer and send a docs-only change to full review (#15851).
+
+The verb exits `0` when the tick is over — the PR is open, there was nothing
+to commit, the tick deferred for pool pressure (Step 4b), or another host's
+docs PR appeared first — and prints which. It exits non-zero when a step
+failed. Either way it has already released the docs-guide lock: after this
+command there is nothing left for the tick to do.
+
+**What the verb does, in order** (each step is what this section used to
+spell out inline; none was dropped):
+
+1. Checks that `--docs-worktree` resolves to this workspace’s registered
+   `<worktree-root>/docs-guide` slot and carries the `.loom-managed` sentinel.
+2. Stages `WORK_LOG.md`, `WORK_PLAN.md` and `README.md`, minus the paths the
+   repo declared evidence-pinned (#13897:
+   `guide.docsMaintenance.pinnedPaths` in `.loom/config.json`, a JSON array;
+   `LOOM_GUIDE_DOCS_PINNED_PATHS` is a test seam only) — a pinned path with
+   edits is named in a WARNING and never staged — then the
+   `work_log/WORK_LOG_YYYY-MM.md` archives by exact pattern (#12634), pinned
+   ones skipped. Never `git add -A`, never the `work_log/` directory.
+3. Runs the repo's `.loom/docs-post-stage.sh` hook (#13892) and stages the
+   worktree-relative paths it prints; any failure is fail-closed (diff
+   discarded, lock released, no PR).
+4. Nothing staged: prints `No document changes to commit.` and stops.
+5. Step 3 bypass check (#16079): if the staged diff changes `WORK_PLAN.md`'s
+   `guide:plan-body` region without a matching `written` receipt, or makes a
+   stamp-only edit to the region (#15220), the verb discards the staged diff,
+   releases the lock, and exits before opening a PR. Regenerate the region
+   through Step 3's `update_work_plan()`.
+6. Pool pressure (#6135, Step 4b): at or above the threshold inside the
+   max-defer ceiling, discards the diff, releases the lock and defers.
+7. Verifies write access to the docs worktree's repository, commits
+   `docs: update WORK_LOG, WORK_PLAN, and README`, re-runs Step 1's
+   exact open-docs-PR check (#5615, #7354) — paged through the whole open
+   listing and fail-closed, as Step 1's `find_open_docs_pr()` is (#15841,
+   #15863) — and pushes the branch. A docs PR that appeared meanwhile
+   (another fleet host's tick) ends the tick without pushing, and so does a
+   listing page that could not be read: an unread page is "unknown", never
+   "absent".
+8. Opens the PR titled `docs: Guide document maintenance update` with the
+   `loom:review-requested` label, the template body, the `WORK_PLAN check`
+   receipt line and the footer.
+9. Records the doc-maintenance telemetry (#6136), runs the closing-keyword
+   backstop (#14176), and releases the docs-guide lock.
+
+Every git operation runs against `$DOCS_WT`, inside the verb. The branch
+already exists — `docs-worktree.sh` created it — so **never** `git checkout
+-b` in the main checkout: that mutates the shared primary clone that
+concurrent sweeps, `check-main-clean.sh`, and the operator all assume is
+sitting on the default branch.
 
 **The `WORK_PLAN check:` line (#14204) is the PR body's only plan-status
 claim.** `update_work_plan()` (Step 3) machine-records its outcome into
-`WORK_PLAN_RECEIPT` and fingerprints the rendered body into
-`WORK_PLAN_RENDER_HASH` (mirrored into `$DOCS_WT/.loom-work-plan-receipt`, #14259,
-so it survives Step 3 and Step 5 running in separate shells);
-`create_docs_pr()` renders them verbatim as
+`WORK_PLAN_RECEIPT` and its render hash into `WORK_PLAN_RENDER_HASH` — for a
+written plan both come from the splice verb, which derives the hash from the
+body it wrote (#17358) — mirrored into `$DOCS_WT/.loom-work-plan-receipt`,
+#14259, which is where the verb reads it; the verb renders them verbatim as
 `- **WORK_PLAN check**: <receipt> (render-hash <hash>, <UTC time>)`. A tick
-that never ran Step 3's check renders `NOT RUN` — visible, not silent — and a
-debounced or provenance-refused tick says so by classification, with the
+that never ran Step 3's check renders `NOT RUN` — visible, not silent — and
+a debounced or provenance-refused tick says so by classification, with the
 elapsed/window figures and the refused render's hash, instead of a confident
 sentence an LLM wrote. Never assert WORK_PLAN is "regenerated", "current",
-"unchanged" (or any other status) anywhere else in the body; that free text is
-exactly the unverifiable claim this line exists to replace, and it replaced a
-fixed bullet that claimed "Regenerated backlog snapshot from current GitHub
-label state" on every PR regardless of what actually happened.
-
-**Never-list (#16436) — the docs-PR body is composed by `create_docs_pr()`
-only.** Never open the docs PR with a hand-run `gh pr create`, and never
-compose that body anywhere but inside `create_docs_pr()` (or
-`loom-daemon guide create-docs-pr`, the verb that replaces the inline function
-once #15858 lands). The `WORK_PLAN check:` line is never hand-typed,
-paraphrased or "corrected" — not as a `written` claim, and not as a
-`NOT RUN (...)` with a reason of the tick's own. If no machine receipt exists,
-the only permitted text is the function's own `NOT RUN` fallback; a tick that
-skipped Step 3 says so through that fallback and nothing else.
+"unchanged" (or any other status) anywhere else in the body, and never add a
+plan-status claim of your own to the PR: that free text is exactly the
+unverifiable claim this line exists to replace, and it replaced a fixed
+bullet that claimed "Regenerated backlog snapshot from current GitHub label
+state" on every PR regardless of what actually happened.
 
 #### Post-stage hook (optional, repo-provided) — #13892
 
-`create_docs_pr()` supports one arbitration surface for a conflict the tick
-cannot resolve on its own: a repo that places a tick-staged file (`WORK_LOG.md`,
-`WORK_PLAN.md`, `README.md`, a `work_log/` archive) under a CI integrity check
-that is only satisfiable by staging an additional, tool-produced file in the
-same PR — for example a freshness envelope pinning content hashes. The tick's
-staging set is fixed and cannot be widened or narrowed by the tick, so without
-this hook such a PR could never be made green by the tick that opened it. The
-repo that installs the integrity check **owns the recovery**; this hook is how
-it expresses it.
+`loom-daemon guide create-docs-pr` supports one arbitration surface for a
+conflict the tick cannot resolve on its own: a repo that places a tick-staged
+file (`WORK_LOG.md`, `WORK_PLAN.md`, `README.md`, a `work_log/` archive)
+under a CI integrity check that is only satisfiable by staging an additional,
+tool-produced file in the same PR — for example a freshness envelope pinning
+content hashes. The tick's staging set is fixed and cannot be widened or
+narrowed by the tick, so without this hook such a PR could never be made
+green by the tick that opened it. The repo that installs the integrity check
+**owns the recovery**; this hook is how it expresses it.
 
 - **Path**: `.loom/docs-post-stage.sh`, relative to the repo root (committed,
   so it is present in the docs worktree). Deliberately NOT under
@@ -2858,24 +2438,24 @@ it expresses it.
   surfaces; a repo-provided hook there could be overwritten or orphaned by a
   resync.
 - **When it runs**: whenever Step 5 stages, after the fixed staging set and the
-  `work_log/` archive loop and BEFORE the `diff --cached` check — so anything
-  it adds is included in `DOCS_CHANGED_FILES` telemetry and counted by the
-  nothing-to-commit early return.
+  `work_log/` archive loop and BEFORE the nothing-to-commit check — so
+  anything it adds is included in the telemetry's file list and counted by
+  that check.
 - **Contract**: run with cwd = the docs worktree and `$DOCS_WT` exported
   (absolute worktree path). Exit `0` = success. On stdout it prints the paths
   to stage, one per line, worktree-relative (blank lines ignored). Each
   printed path is staged by exact path — never `git add -A`, and nothing the
   hook modified without printing is staged, so the hook cannot silently widen
   the PR's file set. (A hook that stages with `git add` itself also works —
-  the `diff --cached` check sees it — but the printed-path contract above is
+  the nothing-to-commit check sees it — but the printed-path contract above is
   the supported interface.)
 - **Fail-closed**: any failure aborts the tick before commit/push — no PR is
-  opened, the staged diff is discarded (`reset --hard`), the docs-guide lock
-  is released, and the tick's output says so. Failure means: the file exists
-  but is not an executable regular file; a non-zero exit; a printed path that
-  is absolute or contains `..` (paths must resolve inside the worktree); or a
-  printed path that cannot be staged. Aborting beats shipping, because the PR
-  would fail the repo's integrity check anyway; the next tick retries.
+  opened, the staged diff is discarded, the docs-guide lock is released, and
+  the verb's output says so. Failure means: the file exists but is not an
+  executable regular file; a non-zero exit; a printed path that is absolute
+  or contains `..` (paths must resolve inside the worktree); or a printed
+  path that cannot be staged. Aborting beats shipping, because the PR would
+  fail the repo's integrity check anyway; the next tick retries.
 - **No script** ⇒ behaviour byte-identical to a repo without the hook.
 - **Review impact**: a PR carrying hook-produced files falls off the docs-only
   fast path (2AMLogic/loom#6134) to a full review — by design; Judge and
@@ -2900,7 +2480,8 @@ it expresses it.
   protection across different fleet hosts, each of which has its own
   checkout and its own lock (#5615)
 - **Cross-host guard: an uncached recheck immediately before `gh pr create`**
-  (#5615) — `create_docs_pr()` re-runs Step 1's exact open-docs-PR check a
+  (#5615) — `loom-daemon guide create-docs-pr` re-runs Step 1's exact
+  open-docs-PR check a
   second time, right after committing but before pushing/creating, using
   plain `gh` (never `$GH_READ`/`gh-cached`, whose per-host read TTL could mask
   a PR another host just opened). If that recheck finds a PR, this tick
@@ -2909,21 +2490,21 @@ it expresses it.
   the gap between the recheck and the create call, the same narrowing tactic
   Judge/Champion's Verdict-Time CAS Recheck uses for the analogous PR-label
   race. **Both this recheck and Step 1's check read the plain Pulls List API
-  (`pr list --state open` + a client-side `headRefName` filter), never
-  `--search`** (#7354) — GitHub's search/issues index is a separate,
+  (`repos/{owner}/{repo}/pulls?state=open`, paged 100 rows at a time, + a
+  client-side head-branch filter), never `--search`** (#7354, #15841) — GitHub's search/issues index is a separate,
   eventually-consistent store that can lag the primary Pulls List API by
   minutes, so an uncached `--search` call is not actually a fresh read of PR
   existence; #7352/#7353 (two byte-identical docs PRs, 2m28s apart) recurred
   for exactly this reason
 - Only one docs PR open at a time (prevents accumulation) — the open-PR check
   matches the `docs/guide-update` branch **prefix**, filtered client-side out
-  of `pr list --state open --json number,headRefName`, so it catches the
+  of the paged open-pulls listing, so it catches the
   timestamped branches `docs-worktree.sh` creates. This is distinct from the
   lock above: the lock stops concurrent ticks from racing each other, this
   check stops a later tick from piling a second PR onto a still-open one from
   an earlier, non-racing tick
 - **Doc-maintenance throughput is separately observable** (issue #6136) — each
-  successful `create_docs_pr()` records a local telemetry line (PR number,
+  successful Step 5 records a local telemetry line (PR number,
   repo, files changed, and the phase's elapsed lock-hold time as an
   agent/token-spend proxy) via `guide-docs-telemetry.sh record`, appended to
   `.loom/logs/guide-docs-telemetry.jsonl`. Query it with
@@ -2960,8 +2541,11 @@ it expresses it.
   machine-recorded `WORK_PLAN check:` receipt line** (#14204) —
   `update_work_plan()` (Step 3) classifies its own outcome into
   `WORK_PLAN_RECEIPT` (written / current / debounced / provenance-refused /
-  write-failed) and hashes the rendered body into `WORK_PLAN_RENDER_HASH`;
-  mirrors both into `$DOCS_WT/.loom-work-plan-receipt` (#14259) so a Step 3 /
+  write-failed); for a written plan the splice verb records `written` with
+  the hash it derives from the body it wrote (#17358), and for every other
+  outcome the prompt hashes the rendered body into
+  `WORK_PLAN_RENDER_HASH` and records it through the verb;
+  both land in `$DOCS_WT/.loom-work-plan-receipt` (#14259) so a Step 3 /
   Step 5 split across shell invocations still renders them; Step 5 renders
   those verbatim. Never free-text a claim like "WORK_PLAN.md is
   unchanged/current" anywhere else in the body, and never reintroduce a fixed
@@ -2973,9 +2557,9 @@ it expresses it.
 - **Never-list (#16436) — `guide work-plan-splice` is internal to
   `update_work_plan()` and fed only by `render_plan_body()`, never a
   hand-written region; the docs-PR body is composed only by
-  `create_docs_pr()`, never a hand-run `gh pr create`; and the
+  `loom-daemon guide create-docs-pr`, never a hand-run `gh pr create`; and the
   `WORK_PLAN check:` line is never hand-typed** — with no machine receipt, only
-  the function's own `NOT RUN` fallback is permitted (see Step 3 and Step 5)
+  the verb's own `NOT RUN` fallback is permitted (see Step 3 and Step 5)
 - **A pending WORK_LOG.md delta is batched, not written on every tick that
   finds one** (#6133) — WORK_LOG is append-only/event-driven (unlike
   WORK_PLAN's periodic full-regenerate), so the gate combines two knobs
@@ -3010,10 +2594,10 @@ it expresses it.
   (#6135, Step 4b) — filing a docs-maintenance PR still costs a Judge pass
   (and possibly Doctor), competing with substantive work for the pool's
   scarcest capacity at exactly the moment other roles are retrying against
-  a shrinking set of available accounts. Gated on `pool_pressure_fraction()`
-  (`loom-daemon tokens pressure`: a filesystem-only read of the
-  already-refreshed ranking, never a fresh probe — it prints only a number,
-  so it needs no `credential-store` capability, #13839) against
+  a shrinking set of available accounts. Gated on the pool-pressure fraction
+  (the same filesystem-only read of the already-refreshed ranking as
+  `loom-daemon tokens pressure`, never a fresh probe — and in-process, so the
+  role needs no `credential-store` capability, #13839) against
   `guide.docsMaintenance.poolPressureThreshold`
   (default 0.70), and bounded by an absolute
   `guide.docsMaintenance.poolPressureMaxDeferSecs` ceiling (default 14400 =

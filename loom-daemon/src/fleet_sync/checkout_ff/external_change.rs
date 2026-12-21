@@ -54,6 +54,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use sha2::{Digest, Sha256};
 
 use crate::cmd_out::{run_command, CmdOutcome};
+use crate::telemetry::kinds::checkout_branch_parked::CheckoutBranchParkedRecord;
 use crate::telemetry::kinds::checkout_external_change::{
     is_loom_reflog_message, loom_reflog_action, CheckoutExternalChangeRecord, DiscardedCommits,
     MAX_DISCARDED_SUBJECTS, REFLOG_ACTION_SEPARATOR,
@@ -306,7 +307,7 @@ fn discarded(root: &Path, from: &str) -> Option<DiscardedCommits> {
 /// Fleet-specific normalization first — the recorded URL may carry trailing
 /// slashes and repeated `.git` suffixes, which the checkout pass must keep
 /// accepting — then the one shared parser (issue #15372).
-fn repo_slug(root: &Path) -> Option<String> {
+pub(super) fn repo_slug(root: &Path) -> Option<String> {
     let url =
         crate::git_utils::checkout_facts::checkout_origin_url("external_change", root, TIMEOUT)?;
     let url = url.trim_end_matches('/').trim_end_matches(".git");
@@ -467,6 +468,65 @@ pub(super) fn publish_fast_forward(record: &CheckoutFastForwardRecord) {
         ));
     } else {
         log::warn!("checkout_ff: dropped checkout.fast_forward record: invalid provenance");
+    }
+}
+
+/// Inputs for building one [`CheckoutBranchParkedRecord`] (#16000).
+pub(super) struct ParkedBranch<'a> {
+    pub root: &'a Path,
+    pub host: &'a str,
+    pub branch: &'a str,
+    pub default_branch: &'a str,
+    pub rescue_ref: &'a str,
+    pub unpushed_commits: u64,
+    pub from_sha: &'a str,
+    pub to_sha: &'a str,
+    pub at: DateTime<Utc>,
+}
+
+/// The `checkout.branch_parked` record for a clean non-default branch parked
+/// by `checkout_ff` self-heal (#16000).
+pub(super) fn branch_parked_record(parked: &ParkedBranch<'_>) -> CheckoutBranchParkedRecord {
+    let ref_name = format!("refs/heads/{}", parked.branch);
+    let mut h = Sha256::new();
+    for part in [
+        parked.root.to_string_lossy().as_ref(),
+        ref_name.as_str(),
+        parked.from_sha,
+        parked.to_sha,
+        &parked.at.timestamp().to_string(),
+    ] {
+        h.update(part.as_bytes());
+        h.update([0]);
+    }
+    let id = hex::encode(&h.finalize()[..8]);
+    CheckoutBranchParkedRecord {
+        change_id: id,
+        repo: repo_slug(parked.root),
+        visibility: RepoVisibility::Private,
+        root: parked.root.display().to_string(),
+        host: parked.host.to_string(),
+        branch: parked.branch.to_string(),
+        ref_name,
+        default_branch: parked.default_branch.to_string(),
+        rescue_ref: parked.rescue_ref.to_string(),
+        unpushed_commits: parked.unpushed_commits,
+        from_sha: parked.from_sha.to_string(),
+        to_sha: parked.to_sha.to_string(),
+        at: parked.at,
+        loom: Provenance::current(),
+    }
+}
+
+/// Emit one `checkout.branch_parked` record. Best-effort: a record without
+/// valid provenance is dropped, and nothing about the move depends on it.
+pub(super) fn publish_branch_parked(record: &CheckoutBranchParkedRecord) {
+    if record.has_provenance() {
+        crate::observability::ops::emit_record(TelemetryRecord::CheckoutBranchParked(
+            record.clone(),
+        ));
+    } else {
+        log::warn!("checkout_ff: dropped checkout.branch_parked record: invalid provenance");
     }
 }
 

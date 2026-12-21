@@ -7,6 +7,7 @@ use std::cell::Cell;
 use super::super::{plan_repo, release_comment_body, SEQUENCE_LABEL};
 use super::*;
 use crate::merge_pr::sequence::marker_text;
+use crate::tokens_pool::rng::Rng;
 
 fn sha(n: u32) -> String {
     format!("{n:040x}")
@@ -336,23 +337,12 @@ fn the_tick_cache_reads_each_pr_once_and_remembers_a_failed_read() {
 
 // --- Property test ---------------------------------------------------------
 
-/// SplitMix64: a tiny deterministic generator (no crate, #10077).
-struct Rng(u64);
+fn below(rng: &mut Rng, n: u64) -> u64 {
+    rng.next_u64() % n
+}
 
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-    fn chance(&mut self, pct: u64) -> bool {
-        self.below(100) < pct
-    }
+fn chance(rng: &mut Rng, pct: u64) -> bool {
+    below(rng, 100) < pct
 }
 
 const POOL: [&str; 6] = [
@@ -365,17 +355,17 @@ const POOL: [&str; 6] = [
 ];
 
 fn gen_case(rng: &mut Rng) -> (Vec<SequencePr>, BTreeMap<u32, BTreeSet<String>>) {
-    let n = 3 + rng.below(10) as u32; // 3..=12
+    let n = 3 + below(rng, 10) as u32; // 3..=12
     let mut prs: Vec<SequencePr> = (1..=n)
         .map(|i| {
-            let created = format!("2026-01-{:02}T{:02}:00:00Z", 1 + rng.below(3), rng.below(24));
-            let labels: &[&str] = if rng.chance(30) { &["loom:pr"] } else { &[] };
+            let created = format!("2026-01-{:02}T{:02}:00:00Z", 1 + below(rng, 3), below(rng, 24));
+            let labels: &[&str] = if chance(rng, 30) { &["loom:pr"] } else { &[] };
             pr(100 + i, &created, labels)
         })
         .collect();
     for i in 0..prs.len() {
-        if rng.chance(15) {
-            let j = rng.below(prs.len() as u64) as usize;
+        if chance(rng, 15) {
+            let j = below(rng, prs.len() as u64) as usize;
             if j != i {
                 prs[i].base_ref = prs[j].head_ref.clone();
             }
@@ -383,12 +373,12 @@ fn gen_case(rng: &mut Rng) -> (Vec<SequencePr>, BTreeMap<u32, BTreeSet<String>>)
     }
     let mut files = BTreeMap::new();
     for p in &prs {
-        if rng.chance(5) {
+        if chance(rng, 5) {
             continue; // a failed read: no entry
         }
-        let k = 1 + rng.below(3);
+        let k = 1 + below(rng, 3);
         let s: BTreeSet<String> = (0..k)
-            .map(|_| POOL[rng.below(POOL.len() as u64) as usize].to_string())
+            .map(|_| POOL[below(rng, POOL.len() as u64) as usize].to_string())
             .collect();
         files.insert(p.number, s);
     }
@@ -426,7 +416,7 @@ fn check(prs: &[SequencePr], files: &BTreeMap<u32, BTreeSet<String>>) -> Result<
 fn seeded_property_every_edge_is_a_stacked_pair_sharing_a_file() {
     const SEED: u64 = 0x1007_7a11_5eed_0001;
     const CASES: usize = 600;
-    let mut rng = Rng(SEED);
+    let mut rng = Rng::seeded(SEED);
     let mut total = 0;
     for i in 0..CASES {
         let (prs, files) = gen_case(&mut rng);

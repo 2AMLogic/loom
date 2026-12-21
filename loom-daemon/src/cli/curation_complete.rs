@@ -11,6 +11,8 @@ use crate::forge_call_stats::ops::{self, ForgeOp};
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 use crate::points_marker::resolve_points;
 use crate::story_points::POINTS_LABEL_PREFIX;
+use crate::telemetry::trace::journal::forge_output::record_labels;
+use crate::tools_mode::{curation_broker, workflow_gate, Entry};
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
@@ -52,6 +54,19 @@ impl CurationCompleteArgs {
         })
     }
 
+    /// Run on the route `mode` selects for `entry` (#14465, #15254): the
+    /// fleet route carries the label projection to the scoped broker
+    /// ([`Self::run_fleet`]); every other route is [`Self::run`]. The broker
+    /// resolves once the gate chose that route, and before the first forge
+    /// read, so a missing caller key is the actionable error.
+    pub fn run_gated(self, entry: Entry) -> Result<()> {
+        if workflow_gate(&self.workspace_root, true, entry)? {
+            self.run_fleet(&curation_broker()?)
+        } else {
+            self.run()
+        }
+    }
+
     /// The fleet route (#14465): the reads (issue body, trusted comments)
     /// still run through the fleet reader the mode gate configured, and the
     /// label projection goes to the broker's scoped `complete_curation`
@@ -74,11 +89,31 @@ impl CurationCompleteArgs {
     ) -> Result<()> {
         crate::forge_cmd::decline_gitea(Some(&self.workspace_root));
         let policy = TrustPolicy::for_root(&self.workspace_root);
-        self.run_with(gh, &policy, None, &|_issue, points| {
-            broker
+        self.run_with(gh, &policy, None, &|issue, points| {
+            let result = broker
                 .complete_curation(&self.repo, self.issue, points)
-                .map(|_| ())
-                .map_err(|e| anyhow::anyhow!("fleet curation write failed: {e}"))
+                .map_err(|e| anyhow::anyhow!("fleet curation write failed: {e}"))?;
+            if result.changed && !result.replayed {
+                let mut added = Vec::new();
+                let wanted = format!("{POINTS_LABEL_PREFIX}{points}");
+                if !result.previous_points.contains(&wanted) {
+                    added.push(wanted.clone());
+                }
+                if result.curated
+                    && issue["labels"].as_array().is_some_and(|labels| {
+                        labels.iter().all(|label| label["name"] != "loom:curated")
+                    })
+                {
+                    added.push("loom:curated".to_string());
+                }
+                let removed = result
+                    .previous_points
+                    .into_iter()
+                    .filter(|label| label != &wanted)
+                    .collect();
+                record_labels(self.issue.into(), added, removed);
+            }
+            Ok(())
         })
     }
 
@@ -147,14 +182,25 @@ impl CurationCompleteArgs {
             AccessIntent::Write,
             &args,
         )?;
-        let stale = issue
+        let previous = issue
             .get("labels")
             .and_then(serde_json::Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(|l| l.get("name").and_then(serde_json::Value::as_str))
-            .filter(|name| name.starts_with(POINTS_LABEL_PREFIX) && *name != wanted);
-        for name in stale {
+            .collect::<Vec<_>>();
+        if issue["labels"].is_array() {
+            let added = [wanted.as_str(), "loom:curated"]
+                .into_iter()
+                .filter(|label| !previous.contains(label))
+                .map(str::to_owned)
+                .collect();
+            record_labels(self.issue.into(), added, vec![]);
+        }
+        for name in previous
+            .into_iter()
+            .filter(|name| name.starts_with(POINTS_LABEL_PREFIX) && *name != wanted)
+        {
             let path = format!("{path}/{}", super::labels_migrate::enc(name));
             let args = ["api", "-X", "DELETE", &path, "--silent"];
             if let Err(e) = self.gh(
@@ -168,6 +214,8 @@ impl CurationCompleteArgs {
                 if !format!("{e:#}").contains("404") {
                     return Err(e);
                 }
+            } else {
+                record_labels(self.issue.into(), vec![], vec![name.to_owned()]);
             }
         }
         Ok(())

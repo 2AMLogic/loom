@@ -51,8 +51,74 @@ use crate::role_runner::RoleTickOutcome;
 use crate::step_dispatch::outcome_ledger::{self, OutcomeClass, PostState, StepOutcome};
 use crate::step_role::StepRole;
 use crate::sweep_registry::reaper::pid_identity;
-use crate::sweep_registry::{LockOwner, SweepRegistry};
+use crate::sweep_registry::resume_handle::ResumeHandle;
+use crate::sweep_registry::{LockOwner, SweepKind, SweepRegistry};
 use crate::telemetry::trace::{TraceAttributes, TraceContext};
+
+/// Match a command diagnostic as the entire CLI reply. A review can mention
+/// the very same diagnostic and still do the work by hand.
+pub(super) fn only_command_error(section: &str, role: StepRole, item: u32) -> bool {
+    let mut lines = section.lines().map(str::trim);
+    let Some(launch) =
+        lines.find(|line| lifecycle::role_session::cli_start_runtime(line) == Some("claude"))
+    else {
+        return false;
+    };
+    let capture = launch
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("stdout_capture="));
+    let mut reply = lines.filter(|line| {
+        if line.is_empty()
+            || line.starts_with("[claude-wrapper] reaping ")
+            || (line.starts_with("Permission deny rule (--disallowed-tools): Write(")
+                && line.ends_with("(Edit rules cover all file-editing tools)."))
+        {
+            return false;
+        }
+        let info = line
+            .strip_prefix('[')
+            .and_then(|s| s.split_once("] [INFO] "));
+        !info.is_some_and(|(_, message)| {
+            matches!(
+                message,
+                "No TTY available, running claude directly (non-interactive mode)"
+                    | "Claude CLI completed successfully"
+                    | "Claude wrapper exiting with code 0"
+            )
+        })
+    });
+    let Some(diagnostic) = reply.next() else {
+        return false;
+    };
+    let Some(command) = diagnostic
+        .strip_prefix("Unknown command: ")
+        .or_else(|| diagnostic.strip_prefix("Unknown skill: "))
+    else {
+        return false;
+    };
+    // Split on the namespace separator rather than matching a label-style
+    // `loom:` prefix literal; this is a command name, not a forge label.
+    let named_role = command
+        .strip_prefix('/')
+        .unwrap_or(command)
+        .split_once(':')
+        .filter(|(namespace, _)| *namespace == "loom")
+        .map(|(_, name)| name);
+    if named_role != Some(role.role_name()) && command != role.prompt(item) {
+        return false;
+    }
+    if let Some(id) = capture {
+        // A text capture repeats the terminal line. Verify the whole copy so
+        // explanatory prose containing the diagnostic never counts as the error.
+        if reply.next() != Some(&format!("# LOOM_CLAUDE_STDOUT_BEGIN {id}"))
+            || reply.next() != Some(diagnostic)
+            || reply.next() != Some(&format!("# LOOM_CLAUDE_STDOUT_END {id}"))
+        {
+            return false;
+        }
+    }
+    reply.next().is_none()
+}
 
 /// Why a step failed, on its `loom.sweep` close. A step whose provider
 /// feedback said its api-key seat refused the launch (`provider_refusal`;
@@ -155,7 +221,9 @@ pub(crate) fn step_failure(
 /// trace-only reader recovers it; the raw line class below is unchanged, so
 /// a posted verdict that survived a missing line reads `class=none` with its
 /// verdict beside it. `None` for any other role, or a Judge step whose
-/// projection is not a verdict. Pure.
+/// projection is not a verdict. `escalation` (#16802) marks a Builder step
+/// that was escalated to Codex with `loom.role_draw.escalated*`, so a reader
+/// scores escalated runs by result from the span alone. Pure.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sweep_close(
@@ -172,10 +240,12 @@ pub(crate) fn sweep_close(
     post: Option<PostState>,
     verdict: Option<&Projection>,
     champion: Option<&SectionOutcome>,
+    escalation: Option<&crate::step_dispatch::glm_escalation::Escalation>,
 ) -> (String, TraceAttributes) {
     let (result, _) = crate::role_tick_telemetry::classify(outcome);
     let result = crate::role_tick_telemetry::result_label(result);
-    let mut close = lifecycle::attributes(&[("loom.role", role.role_name())]);
+    let mut close =
+        lifecycle::attributes(&[("loom.role", role.role_name()), ("loom.lane", "step")]);
     if let Some(runtime) = runtime.filter(|r| !r.is_empty()) {
         close.insert(
             crate::observability::lifecycle::role_runtime::RUNTIME.into(),
@@ -192,6 +262,14 @@ pub(crate) fn sweep_close(
         (None, None) => ("none", ""),
     };
     close.insert("loom.step.outcome.class".into(), outcome_class.to_owned());
+    let effective_class = if outcome_class == "none"
+        && verdict.is_some_and(|v| matches!(v.reason.as_str(), "approved" | "changes_requested"))
+    {
+        "verdict"
+    } else {
+        outcome_class
+    };
+    close.insert("loom.step.outcome.effective_class".into(), effective_class.to_owned());
     if !outcome_reason.is_empty() {
         close.insert("loom.step.outcome.reason".into(), outcome_reason.to_owned());
     }
@@ -231,6 +309,9 @@ pub(crate) fn sweep_close(
     } else if let StepEnd::Exited(Some(code)) = end {
         close.insert(lifecycle::EXIT_CODE.into(), code.to_string());
     }
+    if let Some(escalation) = escalation {
+        close.extend(lifecycle::role_draw::escalation_attributes(escalation));
+    }
     (result, close)
 }
 
@@ -253,6 +334,80 @@ fn ledger_class(class: StepOutcomeClass) -> OutcomeClass {
 }
 
 impl SweepRegistry {
+    /// Read this launch's persisted handle while the lock is still available.
+    /// A superseding owner supplies no evidence for the previous launch.
+    pub(crate) fn session_handle(&self, sweep_id: &str, kind: &SweepKind) -> Option<ResumeHandle> {
+        let (namespace, item) = match kind {
+            SweepKind::Issue(item) => ("issue", item),
+            SweepKind::Step { item, role } => {
+                (if role.acts_on_pr() { "pr" } else { "issue" }, item)
+            }
+            SweepKind::PrSet(_) => return None,
+        };
+        let path = self
+            .config
+            .locks_dir()
+            .join(format!("{namespace}-{item}/owner.json"));
+        let owner: LockOwner = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        if owner.sweep_id == sweep_id {
+            owner.resume_handle
+        } else {
+            None
+        }
+    }
+
+    /// Gather launch-scoped session evidence for `sweep_id` from its own
+    /// dispatch log region, its noted Claude session (or lock `resume_handle`
+    /// for adopted runs / issue sweeps), and its Codex handle file (#16652).
+    pub(crate) fn session_evidence(
+        &self,
+        sweep_id: &str,
+        log_path: Option<&Path>,
+        lock_handle: Option<&ResumeHandle>,
+    ) -> lifecycle::role_session::OwnedSessionEvidence {
+        let info = self.entries.get(sweep_id);
+        let runtime = info
+            .map(|i| i.runtime.as_str())
+            .filter(|r| !r.is_empty() && !r.eq_ignore_ascii_case("unknown"))
+            .map(str::to_owned);
+        let log_region =
+            log_path.and_then(|path| outcome_ledger::read_dispatch_region(path, sweep_id));
+        let noted = crate::step_dispatch::session_ledger::peek_session(
+            &self.config.workspace_root,
+            sweep_id,
+        );
+        let (claude_session_id, claude_resumed) = match noted {
+            Some(n) => (Some(n.session_id), n.resumed),
+            None => match lock_handle.filter(|h| h.runtime == "claude") {
+                Some(h) => (h.session_id.clone(), h.resume_count > 0),
+                None => (None, false),
+            },
+        };
+        let codex_account = lock_handle
+            .filter(|h| h.runtime == "codex")
+            .and_then(|h| h.account.clone());
+        let codex_home = lock_handle
+            .filter(|h| h.runtime == "codex")
+            .and_then(|h| h.session_store.as_deref())
+            .map(std::path::PathBuf::from);
+        let codex_handle_file = crate::roll_pause::valid_item_id(sweep_id).then(|| {
+            crate::roll_pause::item_dir(
+                &crate::roll_pause::default_pause_root(&self.config.workspace_root),
+                sweep_id,
+            )
+            .join(crate::roll_pause::HANDLE_FILE)
+        });
+        lifecycle::role_session::OwnedSessionEvidence {
+            runtime,
+            log_region,
+            claude_session_id,
+            claude_resumed,
+            codex_account,
+            codex_home,
+            codex_handle_file,
+        }
+    }
+
     /// Close a finished step's `loom.sweep` span with its real outcome, at
     /// the moment its end is seen. A step a roll stopped (`pid`, the leader
     /// H4 noted) closes as `interrupted_by_roll` instead. A no-op when
@@ -263,6 +418,7 @@ impl SweepRegistry {
         pid: Option<u32>,
         result: String,
         mut close: TraceAttributes,
+        evidence: &lifecycle::role_session::LaunchSessionEvidence<'_>,
     ) -> Option<TraceContext> {
         let result = match pid.and_then(roll_interruption::take_stopped) {
             Some(roll) => {
@@ -286,12 +442,13 @@ impl SweepRegistry {
                 .filter(|r| r.as_str() != "unknown")
                 .cloned(),
         });
-        lifecycle::finish_execution_observing(
+        lifecycle::finish_execution_observing_with_evidence(
             &self.config.workspace_root,
             sweep_id,
             &result,
             close,
             observed.as_ref(),
+            Some(evidence),
         )
     }
 }

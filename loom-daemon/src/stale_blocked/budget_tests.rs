@@ -299,6 +299,12 @@ fn projection_is_an_upper_bound_per_bucket() {
     assert!(refusal(&budget(1010, 1000), project(&selected), floor).is_some());
     // Nothing projected on a bucket, nothing refused on it.
     assert!(refusal(&budget(0, 0), Projection::default(), floor).is_none());
+    let mut unknown = row(4, "", 0, false, &[]);
+    unknown.comments = None;
+    assert_eq!(
+        project(&[(Artifact::Issue, unknown)]).core,
+        u64::from(super::batch::COMMENT_MAX_PAGES) + 2
+    );
 }
 
 /// #12036: the typed stop renders exactly the strings the run has always

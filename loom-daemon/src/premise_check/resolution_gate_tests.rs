@@ -31,6 +31,7 @@ fn decision() -> Ranked {
         recommended: Some("keep".into()),
         deadline: None,
         context_links: vec![],
+        reversal: None,
     }
 }
 

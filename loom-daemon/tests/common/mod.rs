@@ -603,25 +603,6 @@ impl TestClient {
 
         anyhow::bail!("Expected Success or InputSent, got: {response:?}");
     }
-
-    /// Helper: Check session health for a terminal ID
-    #[allow(dead_code)]
-    pub async fn check_session_health(&mut self, id: &str) -> Result<bool> {
-        let request = serde_json::json!({
-            "type": "CheckSessionHealth",
-            "payload": { "id": id }
-        });
-
-        let response = self.send_request(request).await?;
-
-        if let Some(payload) = response.get("payload") {
-            if let Some(has_session) = payload.get("has_session") {
-                return Ok(has_session.as_bool().unwrap_or(false));
-            }
-        }
-
-        anyhow::bail!("Unexpected response: {response:?}");
-    }
 }
 
 /// Helper: Check if a tmux session exists

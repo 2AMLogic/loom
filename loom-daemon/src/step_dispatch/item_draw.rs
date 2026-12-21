@@ -381,12 +381,16 @@ pub enum Exclusion {
     PoolExhausted,
     /// A Builder step in a repo whose build back-off is engaged.
     BuildBackoff,
+    /// The installed worktree helper cannot enforce Builder ownership.
+    InstallIncompatible,
     /// The outcome ledger has the `(item, step)` cooling down (#11900).
     CoolingDown,
     /// A Champion merge step in a repo with a merge in flight, this host's or
     /// a peer's (#12494; design §6): deferred before the draw, so it costs
     /// no draw and no pass.
     MergeInFlight,
+    /// The repository currently draws only red-main fixes for this step.
+    RedMainOnly,
     /// A Judge or Doctor step in a repo whose review lane is parked
     /// (`step_dispatch::review_lane_park`, #15971): too many of its PRs are
     /// held for one repo-level cause. A red-main fix's own step is exempt.
@@ -409,8 +413,10 @@ impl Exclusion {
             Self::Pass(reason) => reason.as_str(),
             Self::PoolExhausted => "pool_exhausted",
             Self::BuildBackoff => "build_backoff",
+            Self::InstallIncompatible => super::tick::REFUSAL_INSTALL_INCOMPATIBLE,
             Self::CoolingDown => "cooling_down",
             Self::MergeInFlight => "merge_in_flight",
+            Self::RedMainOnly => "red_main_only",
             Self::ReviewLaneParked => "review_lane_parked",
             Self::HostConstraint => "host_constraint",
         }
@@ -508,6 +514,33 @@ pub struct Weighing {
     pub excluded_items: Vec<ExcludedItem>,
     /// The cap's demotions, in item order.
     pub demotions: Vec<ViDemotion>,
+}
+
+impl Weighing {
+    /// Remove matching candidates and keep their identities and reason for tick reporting.
+    pub(super) fn exclude_where(
+        &mut self,
+        exclusion: Exclusion,
+        matches: impl Fn(&Candidate) -> bool,
+    ) -> usize {
+        let before = self.pool.len();
+        self.pool.retain(|candidate| {
+            if !matches(candidate) {
+                return true;
+            }
+            self.excluded_items.push(ExcludedItem {
+                item: candidate.item.clone(),
+                exclusion,
+                gate_until: None,
+            });
+            false
+        });
+        let removed = before - self.pool.len();
+        if removed > 0 {
+            *self.excluded.entry(exclusion).or_default() += removed;
+        }
+        removed
+    }
 }
 
 fn rfc3339(at: DateTime<Utc>) -> String {

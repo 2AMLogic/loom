@@ -10,7 +10,7 @@
 //! `FETCH_HEAD`). Nothing here runs `reset`, `rebase`, `stash` or `clean`,
 //! makes a merge commit, or removes a lock file.
 //!
-//! Two commands use the network: [`remote_head`] and [`fetch`]. Every ref
+//! Network reads use `ls-remote` or [`fetch`]. Every ref
 //! operand that comes from the remote sits behind a standalone `--` (#9106,
 //! #9479), and the default branch's name is checked with
 //! [`crate::refname::check_refname`] before it is used at all.
@@ -183,6 +183,30 @@ pub(crate) fn default_branch(root: &Path, timeout: Duration) -> Option<String> {
     name.strip_prefix("origin/")
         .filter(|b| crate::refname::check_refname(b).is_ok())
         .map(str::to_string)
+}
+
+/// The default advertised by the current origin. After a URL repair the
+/// clone's origin/HEAD may still describe the old repository or be missing.
+pub(super) fn advertised_default_branch(root: &Path, timeout: Duration) -> Option<String> {
+    let listed = ok(
+        root,
+        &[
+            "ls-remote",
+            "--symref",
+            "--exit-code",
+            "--",
+            "origin",
+            "HEAD",
+        ],
+        timeout,
+    )
+    .ok()?;
+    let branch = listed.lines().find_map(|line| {
+        line.strip_prefix("ref: refs/heads/")?
+            .strip_suffix("\tHEAD")
+    })?;
+    // origin/HEAD itself cannot be the destination of the branch fetch.
+    (branch != "HEAD" && crate::refname::check_refname(branch).is_ok()).then(|| branch.to_owned())
 }
 
 /// The commit `refs/heads/<branch>` is at on the remote, by `git ls-remote`:

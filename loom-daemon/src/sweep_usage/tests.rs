@@ -247,6 +247,7 @@ fn flatten_folds_every_billing_input_counter_onto_tokens_in() {
             cache_write_5m: 5,
             cache_write_1h: 7,
             output: 3,
+            ..ModelUsageTotals::default()
         },
         ModelUsageTotals {
             model: "b".into(),
@@ -257,6 +258,7 @@ fn flatten_folds_every_billing_input_counter_onto_tokens_in() {
             cache_write_5m: 0,
             cache_write_1h: 0,
             output: 2,
+            ..ModelUsageTotals::default()
         },
     ];
     // 10+100+5+7 + 1 = 123 in; 3 + 2 = 5 out.

@@ -1,6 +1,6 @@
 //! #11971: Judge is not served a PR while CI is pending at its head.
 use super::ci_gate::{
-    cached, ci_gate, ci_gate_required, ci_pending, clear_cache, CI_SCREENED_ROWS,
+    cached, cached_facts, ci_gate, ci_gate_required, ci_pending, clear_cache, CI_SCREENED_ROWS,
 };
 use super::*;
 use crate::judge_backstop::{CiState, CI_PAGE};
@@ -165,6 +165,7 @@ fn a_cache_hit_carries_the_original_state_and_counts() {
         statuses: 0,
         pending_rows: 1,
         cache_hit: false,
+        ..CiGateFacts::default()
     };
     let mut reads = 0;
     let mut ask = || {
@@ -205,6 +206,12 @@ fn the_facts_name_what_the_gate_read() {
         statuses,
         pending_rows,
         cache_hit: false,
+        ..CiGateFacts::default()
+    };
+    // The counts only: the row digest has tests of its own (#16781).
+    let counts = |f: CiGateFacts| CiGateFacts {
+        rows_digest: 0,
+        ..f
     };
 
     let mut fetched = 0;
@@ -217,7 +224,7 @@ fn the_facts_name_what_the_gate_read() {
         })
     });
     assert_eq!(
-        refused,
+        counts(refused),
         facts(CiState::Young, false, 2, 0, 1),
         "young, with no failure to lift it"
     );
@@ -240,7 +247,7 @@ fn the_facts_name_what_the_gate_read() {
         })
     });
     assert_eq!(
-        admitted,
+        counts(admitted),
         facts(CiState::Young, true, CI_PAGE + 2, 0, 1),
         "young, lifted by a failure on the page the pending rule never reached"
     );
@@ -257,7 +264,7 @@ fn the_facts_name_what_the_gate_read() {
         })
     });
     assert_eq!(
-        by_status,
+        counts(by_status),
         facts(CiState::Young, false, 1, 2, 1),
         "a young legacy status holds the head too"
     );
@@ -271,7 +278,7 @@ fn the_facts_name_what_the_gate_read() {
             page(vec![row("ci", "queued", None, &stale)])
         })
     });
-    assert_eq!(stuck, facts(CiState::Stuck, false, 1, 0, 1));
+    assert_eq!(counts(stuck), facts(CiState::Stuck, false, 1, 0, 1));
     assert!(!stuck.pending());
 
     let required = vec!["sim".to_string()];
@@ -284,13 +291,13 @@ fn the_facts_name_what_the_gate_read() {
     };
     let missing = ci_gate_required(HEAD, now, &required, get);
     assert_eq!(
-        missing,
+        counts(missing),
         facts(CiState::Young, false, 1, 0, 0),
         "a required context that never registered: young with no pending row"
     );
     assert!(missing.pending());
     assert_eq!(
-        ci_gate_required(HEAD, now, &[], get),
+        counts(ci_gate_required(HEAD, now, &[], get)),
         facts(CiState::Settled, false, 1, 0, 0),
         "the same head without a required set is concluded"
     );
@@ -307,7 +314,7 @@ fn the_facts_name_what_the_gate_read() {
             page(vec![green.clone()])
         })
     });
-    assert_eq!(concluded, facts(CiState::Settled, false, 1, 0, 0));
+    assert_eq!(counts(concluded), facts(CiState::Settled, false, 1, 0, 0));
     assert_eq!(concluded.state_token(), "settled");
 }
 
@@ -445,7 +452,10 @@ fn a_judge_spawn_reads_its_own_head_for_running_ci() {
     let reading = ask();
     assert_eq!(reading.pending_head(), Some(head.as_str()), "CI running at the head");
     assert_eq!(
-        reading.facts,
+        CiGateFacts {
+            rows_digest: 0,
+            ..reading.facts
+        },
         CiGateFacts {
             state: Some(CiState::Young),
             settled_red: false,
@@ -453,6 +463,7 @@ fn a_judge_spawn_reads_its_own_head_for_running_ci() {
             statuses: 0,
             pending_rows: 1,
             cache_hit: false,
+            ..CiGateFacts::default()
         }
     );
     set_checks(root, &runs("completed", ago(1)));
@@ -509,4 +520,94 @@ fn a_required_context_not_yet_registered_holds_the_head_from_judge() {
     assert!(!ask(None), "unreadable: served");
     // Without a required set the gate is unchanged.
     assert!(!ci_pending(HEAD, now, |_, _| Some(page(vec![row("CodeQL", "success", 1)]))));
+}
+
+/// #16781: the facts carry a digest of every row's conclusion, so a settled
+/// head whose runs go from green to red at the same counts reads as a
+/// change, while the same rows in another page order do not.
+#[test]
+fn the_rows_digest_sees_a_flipped_conclusion_and_not_the_page_order() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 3, 12, 0, 0).unwrap();
+    let row = |name: &str, conclusion: &str| {
+        json!({"name": name, "status": "completed", "conclusion": conclusion,
+               "started_at": "2026-12-03T10:00:00Z"})
+    };
+    let statuses = json!({"state": "success", "total_count": 1,
+                          "statuses": [{"context": "ext", "state": "success"}]});
+    let gate = |runs: Vec<Value>| {
+        let page = json!({"total_count": runs.len(), "check_runs": runs});
+        let statuses = statuses.clone();
+        ci_gate(HEAD, now, move |_, path| {
+            Some(if path.contains("/status?") {
+                statuses.clone()
+            } else {
+                page.clone()
+            })
+        })
+    };
+    let green = gate(vec![row("lint", "success"), row("test", "success")]);
+    let reordered = gate(vec![row("test", "success"), row("lint", "success")]);
+    let red = gate(vec![row("lint", "success"), row("test", "failure")]);
+    assert_eq!(green.state, Some(CiState::Settled));
+    assert!(green.complete, "{green:?}");
+    assert_ne!(green.rows_digest, 0);
+    assert_eq!(green.rows_digest, reordered.rows_digest, "page order is not a change");
+    assert_eq!((green.check_runs, green.statuses), (red.check_runs, red.statuses));
+    assert_ne!(green.rows_digest, red.rows_digest, "a flipped conclusion is a change");
+}
+
+/// #16781: a read cut short is never complete: a failed page, a check-run
+/// listing stopped at `MAX_CHECK_RUN_PAGES`, a combined status listing fewer
+/// statuses than its `total_count`.
+#[test]
+fn a_read_cut_short_is_not_complete() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 3, 12, 0, 0).unwrap();
+    let green = json!({"name": "lint", "status": "completed", "conclusion": "success",
+                       "started_at": "2026-12-03T10:00:00Z"});
+    let one = json!({"total_count": 1, "check_runs": [green.clone()]});
+    let whole = json!({"state": "success", "total_count": 0, "statuses": []});
+    let short = json!({"state": "success", "total_count": 3, "statuses": []});
+    let gate = |runs: Option<Value>, status: Option<Value>| {
+        ci_gate(HEAD, now, move |_, path| {
+            if path.contains("/status?") {
+                status.clone()
+            } else {
+                runs.clone()
+            }
+        })
+    };
+    assert!(gate(Some(one.clone()), Some(whole.clone())).complete);
+    assert!(!gate(Some(one.clone()), None).complete, "statuses unread");
+    assert!(!gate(None, Some(whole.clone())).complete, "check runs unread");
+    assert!(!gate(Some(one.clone()), Some(short)).complete, "statuses cut short");
+    let full_page = vec![green; CI_PAGE];
+    let pages = crate::judge_backstop::MAX_CHECK_RUN_PAGES;
+    let truncated = json!({"total_count": CI_PAGE * pages + 1, "check_runs": full_page});
+    let facts = gate(Some(truncated), Some(whole));
+    assert_eq!(facts.check_runs, CI_PAGE * pages, "read as far as the page cap");
+    assert!(!facts.complete, "the listing stopped at the page cap");
+}
+
+/// #16781: the cache peek never reads, and a hit keeps the original read
+/// instant, so a reader can tell a read of its own pass from an earlier one.
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn the_cache_peek_returns_the_original_read_instant() {
+    let root = Path::new("/nonexistent/ci-gate-peek");
+    clear_cache();
+    assert_eq!(cached_facts(root, HEAD), None);
+    let before = std::time::Instant::now();
+    let read = CiGateFacts {
+        state: Some(CiState::Settled),
+        check_runs: 1,
+        rows_digest: 7,
+        complete: true,
+        ..CiGateFacts::default()
+    };
+    cached(root, HEAD, || read);
+    let (facts, at) = cached_facts(root, HEAD).unwrap();
+    assert_eq!(facts, read);
+    assert!(at >= before);
+    cached(root, HEAD, || unreachable!("a hit reads nothing"));
+    assert_eq!(cached_facts(root, HEAD).unwrap().1, at, "a hit keeps the read instant");
 }

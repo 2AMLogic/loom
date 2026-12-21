@@ -116,6 +116,7 @@ fn recorded_row() -> ModelUsageTotals {
         cache_write_5m: 0,
         cache_write_1h: 0,
         output: 237,
+        ..ModelUsageTotals::default()
     }
 }
 
@@ -129,6 +130,7 @@ fn row(model: &str, input: i64, output: i64) -> ModelUsageTotals {
         cache_write_5m: 0,
         cache_write_1h: 0,
         output,
+        ..ModelUsageTotals::default()
     }
 }
 

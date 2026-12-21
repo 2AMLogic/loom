@@ -12,15 +12,16 @@
 //!
 //! # Counted attempts: the host-local ledger
 //!
-//! A session that ran and left no usable review — [`WithheldClass::OutputMissing`],
+//! An attempt that left no posted review — [`WithheldClass::OutputMissing`],
 //! [`WithheldClass::VerdictInvalid`], [`WithheldClass::VerdictPlaceholder`],
-//! a [`WithheldClass::VerdictTooLong`] review (too long to post whole), or a
+//! a [`WithheldClass::VerdictTooLong`] review (too long to post whole), a
 //! launched [`WithheldClass::InvocationFailed`] whose class the PR may
-//! have caused (a timeout, an exit code, a refusal; [`counts_toward_cap`]) —
-//! is one **counted attempt** for its `(repo, pr, head, key)`. At most
-//! [`MAX_COUNTED_ATTEMPTS_PER_WINDOW`] counted attempts are dispatched per
-//! `(repo, pr, head, key)` in any trailing [`ATTEMPT_WINDOW_HOURS`]: once that
-//! many are on record the key is **capped** and not dispatched until the
+//! have caused (a timeout, an exit code, a refusal; [`counts_toward_cap`]), or
+//! a [`WithheldClass::PostFailed`] key (#15329) — is one **counted attempt**
+//! for its `(repo, pr, head, key)`. At
+//! most [`MAX_COUNTED_ATTEMPTS_PER_WINDOW`] counted attempts are dispatched
+//! per `(repo, pr, head, key)` in any trailing [`ATTEMPT_WINDOW_HOURS`]: once
+//! that many are on record the key is **capped** and not dispatched until the
 //! oldest of them ages out, or at once on a new head (records name the head
 //! they were counted at). The ledger is a small JSON file per workspace,
 //! [`ledger_path`], written atomically. Nothing is posted to the PR.
@@ -43,9 +44,12 @@
 //!   a launched session that failed with an account, pool, credential or
 //!   host class ([`is_host_failure_class`]), or one the role timeout stopped
 //!   on a saturated host ([`AttemptFailure::HostLoad`]): the key, for that
-//!   repo;
-//! - a forge post that failed ([`WithheldClass::PostFailed`]): that
-//!   `(repo, pr, head, key)` only.
+//!   repo.
+//!
+//! A post failure ([`WithheldClass::PostFailed`]) is a counted attempt
+//! instead (#15329, reversing amendment D1): a parsed review the forge would
+//! not take costs its session again on every retry, and a dispatch withheld
+//! on an unread re-read is the same class, so it counts too.
 //!
 //! A version roll stopping a session is neither counted nor backed off.
 //! Backoffs reset with the daemon.
@@ -98,31 +102,33 @@ pub fn ledger_path(root: &Path) -> PathBuf {
         .join("attempts.json")
 }
 
-/// Whether a withheld key is a counted attempt: the session ran and left no
-/// usable review. That is every [`WithheldClass::OutputMissing`],
-/// [`WithheldClass::VerdictInvalid`] and [`WithheldClass::VerdictPlaceholder`],
-/// every [`WithheldClass::VerdictTooLong`] (a review too long to post whole
-/// is one the PR will likely get again, #16143), and an
-/// [`WithheldClass::InvocationFailed`] session that launched and failed
-/// with a class the PR may have caused — `timeout-ceiling`, an `exit-<n>`,
-/// `runtime-fatal`, `model-refusal`, `killed-by-signal`, an unclassified
-/// failure — so a head whose session always fails that way is still bounded
-/// (#15315 scope 4). Never counted: launch refusals and pre-launch failures,
-/// a launched host failure ([`is_host_failure_class`]), a timeout on a
-/// saturated host ([`AttemptFailure::HostLoad`]), a version-roll stop, and a
-/// post failure (amendment D1).
+/// Whether a withheld key is a counted attempt. That is every
+/// [`WithheldClass::OutputMissing`], [`WithheldClass::VerdictInvalid`] and
+/// [`WithheldClass::VerdictPlaceholder`], every [`WithheldClass::VerdictTooLong`]
+/// (a review too long to post whole is one the PR will likely get again,
+/// #16143), an [`WithheldClass::InvocationFailed`] session that launched and
+/// failed with a class the PR may have caused — `timeout-ceiling`, an
+/// `exit-<n>`, `runtime-fatal`, `model-refusal`, `killed-by-signal`, an
+/// unclassified failure — so a head whose session always fails that way is
+/// still bounded (#15315 scope 4), and every [`WithheldClass::PostFailed`]
+/// (#15329): a parsed review the forge would not take costs its session
+/// again on every retry, and a dispatch withheld on an unread re-read is the
+/// same class. Never counted: launch refusals and pre-launch failures, a
+/// launched host failure ([`is_host_failure_class`]), a timeout on a
+/// saturated host ([`AttemptFailure::HostLoad`]) and a version-roll stop.
 #[must_use]
 pub fn counts_toward_cap(class: WithheldClass, failure: Option<&AttemptFailure>) -> bool {
     match class {
         WithheldClass::OutputMissing
         | WithheldClass::VerdictInvalid
         | WithheldClass::VerdictPlaceholder
-        | WithheldClass::VerdictTooLong => true,
+        | WithheldClass::VerdictTooLong
+        | WithheldClass::PostFailed => true,
         WithheldClass::InvocationFailed => matches!(
             failure,
             Some(AttemptFailure::Launched(c)) if !c.as_deref().is_some_and(is_host_failure_class)
         ),
-        WithheldClass::PreLaunchFailed | WithheldClass::PostFailed => false,
+        WithheldClass::PreLaunchFailed => false,
     }
 }
 
@@ -182,8 +188,8 @@ pub fn backoff_for(class: WithheldClass, failure: Option<&AttemptFailure>) -> Ba
             Some(AttemptFailure::HostLoad | AttemptFailure::Launched(Some(_))) => Backoff::Key,
             _ => Backoff::Pr,
         },
-        WithheldClass::PostFailed => Backoff::Pr,
-        WithheldClass::OutputMissing
+        WithheldClass::PostFailed
+        | WithheldClass::OutputMissing
         | WithheldClass::VerdictInvalid
         | WithheldClass::VerdictPlaceholder
         | WithheldClass::VerdictTooLong => Backoff::None,
@@ -210,7 +216,7 @@ impl AttemptRecord {
     fn is(&self, repo: &str, pr: u64, head_sha: &str, key: Key) -> bool {
         self.pr == pr
             && self.key == key.wire()
-            && self.repo == repo
+            && self.repo.eq_ignore_ascii_case(repo)
             && self.head_sha.eq_ignore_ascii_case(head_sha)
     }
 
@@ -357,8 +363,8 @@ pub struct LaneMemory {
     pin_backoff: HashMap<PinId, DateTime<Utc>>,
     /// `(repo, key)` after a launch refusal or a host failure, until when.
     key_backoff: HashMap<(String, Key), DateTime<Utc>>,
-    /// `(repo, pr, head, key)` after a post failure or an uncounted session
-    /// failure, until when.
+    /// `(repo, pr, head, key)` after an uncounted session failure with no
+    /// evidence of how it failed ([`Backoff::Pr`]), until when.
     pr_backoff: HashMap<(String, u64, String, Key), DateTime<Utc>>,
     /// Ledger records whose save failed, by ledger path: merged into the
     /// next load so a host still stops at the cap when the disk refuses.
@@ -366,7 +372,21 @@ pub struct LaneMemory {
     /// What selection settled about each `(repo, pr, head)`, so an unchanged
     /// PR is not read again on every tick (#15864).
     pub(super) settled: super::ratification_settled::SettledMemo,
+    /// The selection decision last recorded for each `(repo, pr, head)`, and
+    /// when: its `ratification_lane.select` span goes out on a change and at
+    /// a refresh ([`Self::record_decision`]), not on every tick (#17492).
+    decisions: HashMap<(String, u64, String), (String, DateTime<Utc>)>,
+    /// `(repo, pr, head)` -> the listing's `updated_at` the PR's comments were last
+    /// read under (#17493): a PR the predicate passed over is read for an
+    /// operator's request again once the listing shows a later one.
+    pub(super) thread_read_at: HashMap<(String, u64, String), String>,
+    /// Idempotent terminal records the forge has not acknowledged yet.
+    pub(super) request_receipts: HashMap<(String, u64, String), Vec<String>>,
 }
+
+/// How long a PR's unchanged selection decision goes unrecorded before its
+/// `ratification_lane.select` span is emitted again (#17492).
+pub const DECISION_REFRESH_HOURS: i64 = 6;
 
 /// One key of one candidate PR, as the backoffs key it.
 #[derive(Debug, Clone, Copy)]
@@ -430,7 +450,39 @@ impl LaneMemory {
         self.pr_backoff.retain(|(r, pr, head, _), until| {
             *until > now && (r != repo || current.is_none_or(|c| c.contains(&(*pr, head.clone()))))
         });
+        // A PR the forge no longer lists open is forgotten; its thread is
+        // read afresh if it is listed again.
+        let still_open = |(r, pr, head): &(String, u64, String)| {
+            r != repo || current.is_none_or(|c| c.contains(&(*pr, head.clone())))
+        };
+        self.thread_read_at.retain(|slot, _| still_open(slot));
+        self.request_receipts.retain(|slot, _| still_open(slot));
+        self.decisions.retain(|slot, _| still_open(slot));
         self.settled.prune(repo, now, at_bases);
+    }
+
+    /// Whether `pr`'s selection `decision` at `head_sha` is to be recorded
+    /// at `now`: it differs from the one last recorded, or that record is
+    /// [`DECISION_REFRESH_HOURS`] old. Remembers that it was either way.
+    pub fn record_decision(
+        &mut self,
+        repo: &str,
+        pr: u64,
+        head_sha: &str,
+        decision: &str,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let id = (repo.to_string(), pr, head_sha.to_ascii_lowercase());
+        let record = match self.decisions.get(&id) {
+            Some((last, at)) => {
+                last != decision || *at + TimeDelta::hours(DECISION_REFRESH_HOURS) <= now
+            }
+            None => true,
+        };
+        if record {
+            self.decisions.insert(id, (decision.to_string(), now));
+        }
+        record
     }
 
     /// Records kept for `path` because their save failed.
@@ -505,6 +557,12 @@ impl InstructionSource for CachedInstructions<'_> {
         let v = self.inner.repo_is_private(repo);
         self.visibility.borrow_mut().insert(repo.to_string(), v);
         v
+    }
+
+    /// Not cached (#17448): the central rubric is read once per session
+    /// launch, and a target rubric once per head — nothing a pass repeats.
+    fn blob_sha(&self, repo: &str, commit: &str, path: &str) -> Result<Option<String>, String> {
+        self.inner.blob_sha(repo, commit, path)
     }
 }
 

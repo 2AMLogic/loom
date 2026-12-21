@@ -111,11 +111,11 @@
 //!
 //! # Cost
 //!
-//! A row is priced by the existing `observability::runtime_usage::cost` path
-//! off the same Gemini rows the OpenCode route uses. A row published under
-//! the bare alias (`gemini-4-neon`) matches the card; one under an effort
-//! variant (`gemini-4-neon-medium`) is unpriced, and warned about, until the
-//! effort ids are aliased onto that row (#16165).
+//! `observability::runtime_usage::cost` uses the same Gemini rates as OpenCode.
+//! The card prices `gemini-4-neon` and its low, medium, high and xhigh thinking
+//! levels at the Neon rate, including a resolved `gemini-4-neon-medium` (#16165).
+//! An unlisted model such as `gemini-4-neon-medium-lite` stays unpriced and
+//! logs a warning the first time it has token usage.
 
 use std::collections::BTreeMap;
 use std::io::Read;

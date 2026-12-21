@@ -20,21 +20,18 @@
 //! An open PR is linked to issue `N` when it survives the H14 trust rule
 //! (#9548: drop a FORK PR whose author is known and untrusted) and either
 //!
-//! - its body carries a #6216 linking phrase for `#N`
-//!   ([`super::gh::linkage_phrase_regex`]: `Closes/Fixes/Resolves #N`, `Part
-//!   of #N`, `Contributes to #N`) — the filter the timeline leg already applied
-//!   to the same body, so a bare `#N` mention still does not count (#8940); or
+//! - its body declares a local issue link (`Closes/Fixes/Resolves #N`, `Part
+//!   of #N`, `Contributes to #N`). Same-repository `OWNER/REPO#N` counts, as do
+//!   full issue URLs on GitHub.com. Markdown code examples are skipped; or
 //! - its head is the Builder branch `feature/issue-N` in this same repo. This
 //!   is a deliberate widening over the closes-graph/timeline union: a Builder
 //!   PR whose body lost its `Closes #N` still holds the guard.
 //!
 //! # Coverage the listing does not have
 //!
-//! The closes-graph also sees Development-sidebar manual links, `Closes
-//! owner/repo#N` / URL-form closing references, and cross-repo closing PRs.
-//! The listing sees none of them. The fleet always writes `Closes #N` in the
-//! PR body, and the timeline leg already missed all three, so this is
-//! accepted rather than paid for with a GraphQL call on every probe.
+//! The closes-graph also sees Development-sidebar manual links and cross-repo
+//! closing PRs. Those links require data beyond this listing's local PR body
+//! declarations.
 //!
 //! # Failure
 //!
@@ -54,7 +51,7 @@
 //! workspace's dispatch for the tick. [`probe`] never reuses: its `NoneOpen`
 //! is the dispatch guard's permit, and a stale permit is a guess.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -62,8 +59,9 @@ use std::time::{Duration, Instant};
 use crate::claim_reconciliation::open_pr_listing::MAX_PAGES;
 use crate::comment_trust::TrustPolicy;
 use crate::forge_pull_listing::{list_open_pulls_cached_within, RestPull};
+use crate::verdict_gate::{declared_links, github_issue_urls};
 
-use super::gh::{linkage_phrase_regex, LinkageKind, OpenPrProbe};
+use super::gh::{LinkageKind, OpenPrProbe};
 use super::naming::branch_name;
 
 /// Leg 0 for `issue` in `owner_repo` (`owner/name`): `Some(Open(pr))` /
@@ -91,7 +89,8 @@ pub(crate) fn probe(
 ) -> Option<OpenPrProbe> {
     let rows = read_rows(caller, gh_bin, root, owner_repo, timeout)?;
     let policy = TrustPolicy::for_root(root);
-    match classify_open_linked_pr_rows(&rows, issue, owner_repo, &policy) {
+    let github_urls = github_issue_urls(root);
+    match classify_open_linked_pr_rows(&rows, issue, owner_repo, &policy, github_urls) {
         OpenPrProbe::ProbeFailed => None,
         verdict => Some(verdict),
     }
@@ -141,11 +140,19 @@ pub(crate) fn probe_many(
         }
     };
     let policy = TrustPolicy::for_root(root);
-    let verified = issues.iter().filter_map(|&issue| {
-        match classify_open_linked_pr_rows(&rows, issue, owner_repo, &policy) {
-            OpenPrProbe::ProbeFailed => None,
-            verdict => Some((issue, verdict)),
-        }
+    let mut by_issue = HashMap::<u32, u32>::new();
+    for (issue, pr) in open_pr_links(&rows, owner_repo, &policy, github_issue_urls(root)) {
+        by_issue
+            .entry(issue)
+            .and_modify(|old| *old = (*old).min(pr))
+            .or_insert(pr);
+    }
+    let verified = issues.iter().map(|&issue| {
+        let verdict = by_issue
+            .get(&issue)
+            .copied()
+            .map_or(OpenPrProbe::NoneOpen, OpenPrProbe::Open);
+        (issue, verdict)
     });
     Some(ManyVerdicts {
         verdicts: verified.collect(),
@@ -264,58 +271,73 @@ fn mark_listing(root: &Path, ok: bool) {
 
 /// The verdict for `issue` over the open-PR listing `rows` of `owner_repo`:
 /// the lowest-numbered linked PR (see the module docs for what links), else
-/// [`OpenPrProbe::NoneOpen`]. [`OpenPrProbe::ProbeFailed`] only when the
-/// phrase regex cannot be built.
+/// [`OpenPrProbe::NoneOpen`].
 #[must_use]
 pub(crate) fn classify_open_linked_pr_rows(
     rows: &[RestPull],
     issue: u32,
     owner_repo: &str,
     policy: &TrustPolicy,
+    github_issue_urls: bool,
 ) -> OpenPrProbe {
-    let Some(phrase) = linkage_phrase_regex(issue) else {
-        return OpenPrProbe::ProbeFailed;
-    };
-    let branch = branch_name(issue);
-    let linked = rows
-        .iter()
-        .filter(|row| row.state.eq_ignore_ascii_case("open"))
-        .filter(|row| {
-            let same_repo = is_same_repo(row, owner_repo);
-            if !same_repo && policy.known_untrusted(&author_json(row)) {
-                return false;
-            }
-            let by_body = row.body.as_deref().is_some_and(|b| phrase.is_match(b));
-            let by_branch = same_repo && row.head_ref.as_deref() == Some(branch.as_str());
-            by_body || by_branch
-        })
-        .map(|row| row.number)
-        .min();
-    linked.map_or(OpenPrProbe::NoneOpen, OpenPrProbe::Open)
+    open_pr_links(rows, owner_repo, policy, github_issue_urls)
+        .filter_map(|(number, pr)| (number == issue).then_some(pr))
+        .min()
+        .map_or(OpenPrProbe::NoneOpen, OpenPrProbe::Open)
 }
 
-/// Every issue one open PR links to under [`classify_open_linked_pr_rows`]'s
-/// rules, by issue number, with how it links: the issues its body names with
-/// a linking phrase ([`super::gh::linkage_refs`], the same phrase families as
-/// [`linkage_phrase_regex`]), plus the Builder branch's issue when the head is
-/// in this same repo. The branch counts only when [`branch_name`] reproduces
-/// it exactly (`feature/issue-0123` names no issue), and it links as
-/// [`LinkageKind::Closes`]: it is that issue's Builder PR. Nothing for a fork
-/// PR by a known-untrusted author (H14). The step engine's item join (#11895,
-/// design #11894) reads it, so the join and the open-PR guard cannot disagree
-/// on what links.
+fn open_pr_links<'a>(
+    rows: &'a [RestPull],
+    owner_repo: &'a str,
+    policy: &'a TrustPolicy,
+    github_issue_urls: bool,
+) -> impl Iterator<Item = (u32, u32)> + 'a {
+    rows.iter()
+        .filter(|row| row.state.eq_ignore_ascii_case("open"))
+        .flat_map(move |row| {
+            let (same_repo, untrusted) = link_facts(row, owner_repo, policy);
+            linked_issues(
+                owner_repo,
+                row.body.as_deref(),
+                row.head_ref.as_deref(),
+                same_repo,
+                untrusted,
+                github_issue_urls,
+            )
+            .into_keys()
+            .map(|issue| (issue, row.number))
+        })
+}
+
+/// Local issues linked by the PR body or its same-repository Builder branch,
+/// shared by the step engine and targeted Judge. Closing links take precedence
+/// over partial links. The Builder branch must match [`branch_name`] exactly.
+/// A fork PR from a known-untrusted author supplies no links (H14).
 #[must_use]
 pub(crate) fn linked_issues(
+    owner_repo: &str,
     body: Option<&str>,
     head_ref: Option<&str>,
     same_repo: bool,
     known_untrusted: bool,
-) -> std::collections::BTreeMap<u32, LinkageKind> {
-    let mut linked = std::collections::BTreeMap::new();
+    github_issue_urls: bool,
+) -> BTreeMap<u32, LinkageKind> {
+    let mut linked = BTreeMap::<u32, LinkageKind>::new();
     if !same_repo && known_untrusted {
         return linked;
     }
-    linked.extend(body.map(super::gh::linkage_refs).unwrap_or_default());
+    for (target, kind) in declared_links(body.unwrap_or_default(), github_issue_urls) {
+        let target = target.in_pr_repo(owner_repo);
+        let Ok(number) = u32::try_from(target.number) else {
+            continue;
+        };
+        if target.repo.is_none() {
+            linked
+                .entry(number)
+                .and_modify(|old| *old = (*old).min(kind))
+                .or_insert(kind);
+        }
+    }
     let branch_issue =
         head_ref.and_then(|h| super::naming::issue_from_branch(h).filter(|&n| branch_name(n) == h));
     if let (true, Some(n)) = (same_repo, branch_issue) {

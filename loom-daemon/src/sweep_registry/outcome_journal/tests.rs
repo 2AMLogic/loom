@@ -1154,6 +1154,7 @@ fn models_used_lifts_distinct_models_from_the_token_rows() {
             cache_write_5m: 0,
             cache_write_1h: 0,
             output: 1,
+            ..Default::default()
         };
     // Same model twice under different speeds must collapse to one id.
     let rows = vec![

@@ -117,6 +117,15 @@ impl TickWatch {
         self.state.store(tick << 1, Ordering::Release);
     }
 
+    /// The number of the newest tick that began, in flight or not; `None`
+    /// before the first. A panicking tick's guard has already marked it
+    /// complete by the time anyone asks, so this is how the loop's supervisor
+    /// names the tick a panic most likely came from (#17310).
+    pub(super) fn last_tick(&self) -> Option<u64> {
+        let state = self.state.load(Ordering::Acquire);
+        (state != 0).then_some(state >> 1)
+    }
+
     /// The in-flight tick at `now`, when it has outlived `factor` times its
     /// budget plus its allowance. A stalled tick never holds anything this reads.
     pub(super) fn stalled(&self, now: Instant, factor: u32) -> Option<Stall> {
@@ -256,6 +265,19 @@ mod tests {
             .recv_timeout(Duration::from_secs(10))
             .expect("the watchdog must report a tick that never completes");
         assert!(line.starts_with("work_finder: tick 7 stalled host_id=\"host-a\""), "{line}");
+    }
+
+    #[test]
+    fn last_tick_survives_the_guard_dropping_on_a_panic() {
+        let watch = TickWatch::new();
+        assert_eq!(watch.last_tick(), None);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _tick = watch.begin(12, BUDGET, Duration::ZERO);
+            panic!("tick body panicked");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(watch.stalled(Instant::now() + BUDGET * 100, STALL_FACTOR), None);
+        assert_eq!(watch.last_tick(), Some(12));
     }
 
     #[test]

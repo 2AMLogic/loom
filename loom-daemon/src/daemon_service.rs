@@ -94,6 +94,10 @@ mod gh_token_guard_tests;
 /// in the IPC accept loop (which only returns on a startup failure — a running
 /// daemon leaves via one of the `std::process::exit` paths instead).
 pub(crate) async fn run_daemon() -> Result<()> {
+    // #17211: started as `sccache` (a dispatched worker's `RUSTC_WRAPPER`
+    // shim) — before anything else, since it is on every `rustc` the worker
+    // runs; it execs the real `sccache` and never returns.
+    loom_daemon::worker_spawn::sccache_server::dispatch_if_shim();
     // #10331: started as `gh`, or `loom-daemon gh|gh-shim …` — before clap.
     loom_daemon::agent_gh::dispatch_if_front();
     let cli = Cli::parse();
@@ -986,12 +990,11 @@ pub(crate) async fn run_daemon() -> Result<()> {
         };
 
     // Fleet-captain singleton tasks that own their loop (`fleet_singletons`):
-    // the GitHub Actions CI telemetry poller (Issue #8824): FLAGS-OFF
-    // (`autonomous.ciTelemetry.enabled`), no task and zero side effects when
-    // off; and the intake reconcile singleton (W7), a config read per tick
-    // unless `fleet.intakeReconcile.singleton` makes this host the producer.
+    // the intake reconcile singleton (W7), a config read per tick unless
+    // `fleet.intakeReconcile.singleton` makes this host the producer.
     // (The `loom:blocked` release task that used to start here was retired,
-    // #11301.) The role-runner decision is resolved here, once, and reused below.
+    // #11301, and the CI telemetry poller with it, #17199.) The role-runner
+    // decision is resolved here, once, and reused below.
     let role_runner_config = role_runner::read_role_runner_config(&sweep_workspace);
     let role_runner_on = role_runner::resolve_enabled(&role_runner_config);
     let _fleet = loom_daemon::fleet_singletons::spawn(sweep_workspace.clone());

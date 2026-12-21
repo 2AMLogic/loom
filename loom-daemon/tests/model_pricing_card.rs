@@ -36,6 +36,9 @@ const CASES: &[&str] = &[
     "gpt-6.2-astra",
     "openai/gpt-6.2-astra",
     "codex/gpt-6.2-astra",
+    "gpt-6.3-astra",
+    "openai/gpt-6.3-astra",
+    "codex/gpt-6.3-astra",
     "mystery",
 ];
 

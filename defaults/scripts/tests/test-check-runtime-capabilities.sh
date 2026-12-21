@@ -194,6 +194,19 @@ else
     fail "defaults/runtimes/claude.json not found -- cannot verify real fixtures"
 fi
 
+# Default workspace selection honors the same project manifest as daemon admission.
+repo=$(mktemp -d)
+git -C "$repo" init -q
+mkdir -p "$repo"/.loom/{roles,runtimes} "$repo/.loom-project/roles"
+printf '{}\n' > "$repo/.loom/roles/curator.json"
+printf '{"runtimeRequirements":["mcp"]}\n' > "$repo/.loom-project/roles/curator.json"
+printf '{"runtime":"fixture","capabilities":{"mcp":"no"}}\n' > "$repo/.loom/runtimes/fixture.json"
+rc=0
+(cd "$repo" && "$CHECK_SCRIPT" --role curator --runtime fixture) >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "78" "project role requirements win over the installed role"
+(cd "$repo" && "$CHECK_SCRIPT" --role curator --runtime fixture --dir "$repo/.loom") >/dev/null 2>&1
+assert_eq "$?" "0" "an explicit manifest directory retains precedence"
+
 # --- Test 7: --json machine-readable decision output (#4494) ---
 # The daemon's native admission path compares its unmet-capability SET against
 # this checker's, so the JSON shape (and specifically the `unmet` array) is a
@@ -273,15 +286,25 @@ if [[ -f "$DEFAULTS_DIR/runtimes/agy.json" ]]; then
     set -e
     assert_eq "$code" "0" "real agy.json still admits curator, which declares no runtimeRequirements"
     assert_contains "declares no runtimeRequirements" "$output" "the curator admit is the no-requirements path"
-    # The flip is exactly two capabilities: mcp stays "no" (it declares Loom's
-    # operator MCP servers, none wired for agy), and the pool declaration the
-    # launch refuses without is untouched.
+    # Tier-2 hook-guarded promotion (#17277): mcp/subagents/skills/worktreeIsolation/loomControl
+    # are "yes", hooks is "partial", launch.effortFlag is "--effort", and the
+    # mandatory gemini credentialPool stays intact.
+    assert_eq "2" "$(jq -r '.tier' "$DEFAULTS_DIR/runtimes/agy.json")" \
+        "agy.json declares tier 2"
     assert_eq "yes" "$(jq -r '.capabilities.worktreeIsolation' "$DEFAULTS_DIR/runtimes/agy.json")" \
         "agy.json declares worktreeIsolation yes"
     assert_eq "yes" "$(jq -r '.capabilities.loomControl' "$DEFAULTS_DIR/runtimes/agy.json")" \
         "agy.json declares loomControl yes"
-    assert_eq "no" "$(jq -r '.capabilities.mcp' "$DEFAULTS_DIR/runtimes/agy.json")" \
-        "agy.json keeps mcp no"
+    assert_eq "yes" "$(jq -r '.capabilities.mcp' "$DEFAULTS_DIR/runtimes/agy.json")" \
+        "agy.json declares mcp yes"
+    assert_eq "yes" "$(jq -r '.capabilities.subagents' "$DEFAULTS_DIR/runtimes/agy.json")" \
+        "agy.json declares subagents yes"
+    assert_eq "partial" "$(jq -r '.capabilities.hooks' "$DEFAULTS_DIR/runtimes/agy.json")" \
+        "agy.json declares hooks partial"
+    assert_eq "yes" "$(jq -r '.capabilities.skills' "$DEFAULTS_DIR/runtimes/agy.json")" \
+        "agy.json declares skills yes"
+    assert_eq "--effort" "$(jq -r '.launch.effortFlag' "$DEFAULTS_DIR/runtimes/agy.json")" \
+        "agy.json declares launch.effortFlag --effort"
     assert_eq "gemini" "$(jq -r '.credentialPool' "$DEFAULTS_DIR/runtimes/agy.json")" \
         "agy.json keeps the mandatory gemini credentialPool"
 else
