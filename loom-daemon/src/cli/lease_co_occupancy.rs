@@ -156,14 +156,32 @@ pub(crate) fn read_rows(
     timeout: Duration,
     policy: &TrustPolicy,
 ) -> Option<Vec<LeaseRow>> {
+    use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
+
     let started = Instant::now();
     let mut rows = Vec::new();
     for page in 1..=MAX_COMMENT_PAGES {
         let left = timeout
             .checked_sub(started.elapsed())
             .filter(|d| !d.is_zero())?;
-        let listing = read_page(gh_bin, repo, issue, page, left)?;
-        let batch = parse_comment_page(&listing).ok()?;
+        // Count each page as its own facade read; keep the fetch and the trust
+        // filter together so the raw comments cannot escape this reader.
+        let outcome = GhInvocation::new(
+            Operation::new("lease.co_occupancy_comments"),
+            AccessIntent::Read,
+            GhTarget::None,
+            left,
+        )
+        .forge_op(crate::forge_call_stats::ops::COMMENT_LIST)
+        .program(gh_bin)
+        .arg("api")
+        .arg(format!(
+            "repos/{{owner}}/{{repo}}/issues/{issue}/comments?per_page={PER_PAGE}&page={page}"
+        ))
+        .current_dir(repo)
+        .run();
+        let output = outcome.ok_output()?;
+        let batch = parse_comment_page(&String::from_utf8_lossy(&output.stdout)).ok()?;
         // Judged on the unfiltered page: the projection keeps only the
         // records, and a page of ordinary comments is still a full page.
         let full = batch.len() >= PER_PAGE;
@@ -181,37 +199,6 @@ pub(crate) fn read_rows(
     // Every page was full: "exactly MAX_COMMENT_PAGES pages" cannot be told
     // from "more", and a prefix must never read as the whole listing.
     None
-}
-
-/// Page `page` of the issue's comment listing as `gh api` printed it, `None`
-/// when it could not be read. Counted as `lease.co_occupancy_comments`
-/// (#10089), once per page. The facade supplies the cross-owner
-/// `GH_CONFIG_DIR` from `repo` (#5401) and the `LOOM_REPO` -> `GH_REPO`
-/// override, nulls stdin, and bounds the call by `timeout`.
-fn read_page(
-    gh_bin: &Path,
-    repo: &Path,
-    issue: u64,
-    page: usize,
-    timeout: Duration,
-) -> Option<String> {
-    use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
-    GhInvocation::new(
-        Operation::new("lease.co_occupancy_comments"),
-        AccessIntent::Read,
-        GhTarget::None,
-        timeout,
-    )
-    .forge_op(crate::forge_call_stats::ops::COMMENT_LIST)
-    .program(gh_bin)
-    .arg("api")
-    .arg(format!(
-        "repos/{{owner}}/{{repo}}/issues/{issue}/comments?per_page={PER_PAGE}&page={page}"
-    ))
-    .current_dir(repo)
-    .run()
-    .ok_output()
-    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// What the caller should do, and what to tell it.
