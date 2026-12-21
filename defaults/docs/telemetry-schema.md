@@ -1795,13 +1795,12 @@ operator.
 | `payload` | object | The event's own payload, exactly as published on the bus — see `event_bus.rs`'s topic table for each topic's shape. One documented exception, below. |
 
 Since #12222 the same record also carries `daemon.work_finder.first_tick`, once
-per daemon start: `{ "secs_since_start": 94.2, "gate_wait_secs": 90.0,
+per daemon start: `{ "secs_since_start": 94.2, "gate_wait_secs": 87.0,
 "jitter_delay_secs": 3, "startup_reconcile_cap_fired": true }` — the time from
-daemon start to the work finder's first completed tick, how much of it the
-startup gate held the tick past the startup jitter (#14560; the gate runs
-inside the jitter, so a jitter that outlasts the cap reads `0.0` even when the
-cap fired), the host's startup jitter (#12073; absent when
-never armed), and whether the gate stopped waiting for the startup
+daemon start to the work finder's first completed tick, the time the
+startup gate stayed closed past the jitter deadline (#14560), the host's
+startup jitter (#12073, absent when never armed), and whether the gate
+stopped waiting for the startup
 claim-reconciliation pass at its cap (#12230 added the middle two).
 
 **The one payload field that is not carried verbatim**:

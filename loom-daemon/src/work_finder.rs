@@ -1873,17 +1873,11 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
     tokio::spawn(async move {
         // #12073: a per-host delay before the first gather, so a fleet that
         // restarts together does not gather all at once. First run only.
-        // Resolves to whether a jitter was actually waited: `prologue` spaces
-        // the first tick by it (#14560).
-        let jitter = async {
-            if start != supervisor::Start::First {
-                return false;
+        let jitter_deadline = match start {
+            supervisor::Start::First => {
+                crate::startup_jitter::first_run_deadline(&fallback_root, "work_finder")
             }
-            let pending = !crate::startup_jitter::arm(&fallback_root)
-                .remaining(tokio::time::Instant::now())
-                .is_zero();
-            crate::startup_jitter::wait_first_run(&fallback_root, "work_finder").await;
-            pending
+            supervisor::Start::Respawn => None,
         };
         // Block the loop's first REAL tick body until the startup passes
         // have finished (#6615/#7974) — but the forge-bound claim pass only
@@ -1891,12 +1885,12 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
         // open-PR claims. Ticking past the cap is safe; see `startup_gate`.
         // Only the first tick waits; a respawned loop (#17310) skips the gate
         // once a run has passed it. #14560: the jitter and the gate start
-        // together, so the gate's wait does not follow the jitter; the first
-        // tick stays spaced by this host's jitter (`first_tick_due`).
+        // together. The first tick keeps this host's jitter offset from the
+        // fleet's shared cap.
         let gate = (!gate_passed.load(std::sync::atomic::Ordering::SeqCst))
             .then(|| (&mut startup_reconciliation_ready, startup_gate::wait_cap(&fallback_root)));
         let (mut ticker, mut first_tick) =
-            startup_gate::prologue(interval, jitter, gate, spawned_at).await;
+            startup_gate::prologue(interval, jitter_deadline, gate, spawned_at).await;
         if first_tick.is_some() {
             gate_passed.store(true, std::sync::atomic::Ordering::SeqCst);
         }
