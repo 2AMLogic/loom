@@ -388,6 +388,48 @@ fn matching_git_origin_does_not_override_a_different_forge_api() {
 }
 
 #[test]
+fn forge_api_repository_must_match_the_signed_origin_and_is_pinned_on_exec() {
+    let stage = Stage::new();
+    let record = stage.authenticate();
+    for value in [None, Some(""), Some("fixture/replay")] {
+        assert_eq!(
+            record.verify_clone(&stage.clone, |key| {
+                if key == "LOOM_REPO" {
+                    value.map(OsString::from)
+                } else {
+                    stage.env(key)
+                }
+            }),
+            Ok(())
+        );
+        let mut command = Command::new("/usr/bin/git");
+        if let Some(value) = value {
+            command.env("LOOM_REPO", value);
+        } else {
+            command.env_remove("LOOM_REPO");
+        }
+        record.pin_repository(&mut command).unwrap();
+        assert_eq!(
+            crate::worker_spawn::child_env(&command, "LOOM_REPO"),
+            Some("fixture/replay".into())
+        );
+    }
+    assert_eq!(
+        record.verify_clone(&stage.clone, |key| {
+            if key == "LOOM_REPO" {
+                Some("fixture/another".into())
+            } else {
+                stage.env(key)
+            }
+        }),
+        Err("replay forge repository mismatch")
+    );
+    let mut command = Command::new("/usr/bin/git");
+    command.env("LOOM_REPO", "fixture/another");
+    assert_eq!(record.pin_repository(&mut command), Err("replay forge repository mismatch"));
+}
+
+#[test]
 fn refuse_clone_with_a_borrowed_object_store() {
     let stage = Stage::cloned_with("--shared");
     let record = stage.authenticate();
@@ -527,6 +569,128 @@ fn ambient_git_rewrite_cannot_reach_the_replay_worker() {
     let out = command.output().unwrap();
     assert!(out.status.success());
     assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+}
+
+#[test]
+fn replay_builder_can_branch_into_a_worktree_with_read_only_git_config() {
+    let stage = Stage::new();
+    git(&stage.clone, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
+    git(&stage.clone, &["config", "branch.autoSetupMerge", "true"]).unwrap();
+    let base = stage.authenticate().base;
+    let git_dir = stage.clone.join(".git");
+    let config = git_dir.join("config");
+    let config_bytes = fs::read(&config).unwrap();
+    fs::create_dir(git_dir.join("worktrees")).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    // The clone's refs, objects and worktrees remain writable. Exercise the
+    // exact fresh-branch invocation in worktree.sh with pinned replay Git.
+    let worktree = stage.temp.path().join("issue-17");
+    let mut command = Command::new("/usr/bin/git");
+    command
+        .env_clear()
+        .current_dir(&stage.clone)
+        .args(["worktree", "add"])
+        .arg(&worktree)
+        .args(["-b", "feature/issue-17", "origin/main"]);
+    pin_git_env(&mut command, &stage.clone).unwrap();
+    let output = command.output();
+    fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o644)).unwrap();
+    let output = output.unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(fs::read(&config).unwrap(), config_bytes);
+    assert_eq!(git(&worktree, &["rev-parse", "HEAD"]).unwrap().trim_end(), base);
+    assert_eq!(
+        git(&worktree, &["branch", "--show-current"])
+            .unwrap()
+            .trim_end(),
+        "feature/issue-17"
+    );
+}
+
+#[test]
+fn replay_requires_provably_absent_system_codex_configuration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let etc = tmp.path();
+    let codex = etc.join("codex");
+    let verify = || verify_no_system_config(etc, |path| path == etc);
+    assert_eq!(verify(), Ok(()));
+    assert!(verify_no_system_config(etc, |_| false).is_err());
+    fs::create_dir(&codex).unwrap();
+    assert!(verify().is_err(), "even an empty host layer is refused");
+    fs::write(codex.join("config.toml"), "[features]\nhooks = false\n").unwrap();
+    assert!(verify().is_err());
+    fs::remove_file(codex.join("config.toml")).unwrap();
+    fs::remove_dir(&codex).unwrap();
+    symlink(etc.join("missing"), &codex).unwrap();
+    assert!(verify().is_err(), "a dangling entry is not absence");
+    fs::remove_file(&codex).unwrap();
+    fs::set_permissions(etc, fs::Permissions::from_mode(0o000)).unwrap();
+    let inaccessible = verify();
+    fs::set_permissions(etc, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(inaccessible.is_err(), "an uninspectable host layer is refused");
+}
+
+#[test]
+fn replay_bundle_requires_readable_guards_and_protects_the_capture_classifier() {
+    use crate::tokens_pool::private_workspace::bundle::sealed_assets;
+    let temp = tempfile::tempdir().unwrap();
+    let bundle = temp.path();
+    let scripts = bundle.join("scripts");
+    for name in sealed_assets().chain([
+        "scripts/spawn-worker.sh",
+        "scripts/spawn-codex.sh",
+        "scripts/lib/locate-daemon-bin.sh",
+        "scripts/lib/repo-root.sh",
+        "roles/builder.json",
+        "roles/judge.json",
+    ]) {
+        let path = bundle.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "fixture").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    for dir in [scripts.join("lib"), bundle.join("hooks")] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // Ordinary CI cannot install a root-owned bundle. Supply the supervisor
+    // ownership check for this fixture while exercising real read access,
+    // file types and permissions as the unprivileged test process.
+    let file = |path: &Path| {
+        path.symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.mode() & 0o022 == 0)
+    };
+    let directory = |path: &Path| {
+        path.symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && m.mode() & 0o022 == 0)
+    };
+    let verify = || verify_guard_bundle(&scripts, file, directory);
+    assert_eq!(verify(), Ok(()));
+    for name in [
+        "hooks/guard-codex-bridge.sh",
+        "hooks/guard-loom-workflow.sh",
+        "scripts/lib/canonical-path.sh",
+    ] {
+        let path = bundle.join(name);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(file(&path), "the protection check alone accepts {name}");
+        assert!(verify().is_err(), "{name} must be readable by the stage");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let classifier = scripts.join("lib/classify-error.sh");
+    fs::write(&classifier, "fixture classifier").unwrap();
+    fs::set_permissions(&classifier, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(verify(), Ok(()));
+    for mode in [0o000, 0o666] {
+        fs::set_permissions(&classifier, fs::Permissions::from_mode(mode)).unwrap();
+        assert!(verify().is_err(), "classifier with mode {mode:o}");
+    }
+    fs::remove_file(&classifier).unwrap();
+    symlink(bundle.join("hooks/guard-codex-bridge.sh"), &classifier).unwrap();
+    assert!(verify().is_err(), "classifier cannot be a symlink");
+    fs::remove_file(&classifier).unwrap();
+    assert_eq!(verify(), Ok(()), "protected absence is permitted");
 }
 
 #[test]

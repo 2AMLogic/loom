@@ -1083,6 +1083,11 @@ key, sealed descriptor, its own kernel identity and protected bundle.
 The verifier and the exec'd adapter use system Git with global and system
 config disabled and `safe.directory` scoped to the signed clone. The adapter
 receives these settings in place of inherited Git configuration overrides.
+It also receives `branch.autoSetupMerge=false` so Builder can create a fresh
+worktree from a remote-tracking ref without attempting to modify the protected
+local configuration. The selector pins `LOOM_REPO=owner/name` to the signed
+repository for the adapter's default forge API target. A conflicting
+repository override refuses admission.
 Each directory in the worker's `PATH` must be supervisor-protected.
 The protected bundle must contain an executable regular file at
 `<bundle>/bin/codex`, alongside the bundle's `scripts/` and `hooks/`
@@ -1116,6 +1121,13 @@ files and paths before releasing the worker:
   destructive guard and its packaged dependencies. Both command and
   file-write guards consult only the protected bundle's role JSON. A
   workspace role declaration cannot replace the sealed policy.
+  Every required script and policy file in the bundle must be readable under
+  the unprivileged stage identity. Optional sourced helpers, including the
+  adapter's capture-path `scripts/lib/classify-error.sh`, must have the same
+  protection and readability when installed.
+- Keep `/etc` supervisor-protected and `/etc/codex` absent in the stage's
+  mount namespace. Replay refuses any existing or uninspectable system Codex
+  configuration layer before granting the sealed hook-trust waiver.
 - Keep the clone root, `.git` directory, `.git/HEAD` marker and `.git/config`
   root-owned. A stage-writable directory in this chain must be sticky.
   Keep `.git/HEAD` read-only to the stage so Codex always finds the same

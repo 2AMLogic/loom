@@ -225,13 +225,16 @@ fn git_env(workspace: &Path) -> Check<impl Iterator<Item = (&'static str, OsStri
     let workspace = workspace
         .to_str()
         .ok_or("unsupported replay workspace path")?;
-    // Git's own single-quoted parameter format keeps the safe-directory
-    // setting intact when the Codex shell filters *_KEY_* environment names.
+    // Git's own single-quoted parameter format keeps these settings intact
+    // when the Codex shell filters *_KEY_* environment names. A fresh Builder
+    // worktree must not try to write upstream tracking into the protected
+    // local config when it branches from origin/main.
     let safe_directory = crate::shell_quote::shell_quote(&format!("safe.directory={workspace}"));
+    let parameters = format!("{safe_directory} 'branch.autoSetupMerge=false'");
     Ok(GIT_ENV
         .into_iter()
         .map(|(key, value)| (key, OsString::from(value)))
-        .chain(std::iter::once(("GIT_CONFIG_PARAMETERS", safe_directory.into()))))
+        .chain(std::iter::once(("GIT_CONFIG_PARAMETERS", parameters.into()))))
 }
 
 fn unbound_git_env(key: &std::ffi::OsStr) -> bool {
@@ -473,6 +476,19 @@ impl Record {
         Ok(())
     }
 
+    fn verify_repository(&self, repo: Option<OsString>) -> Check<()> {
+        if repo.is_some_and(|value| !value.is_empty() && value != self.repository.as_str()) {
+            return Err("replay forge repository mismatch");
+        }
+        Ok(())
+    }
+
+    fn pin_repository(&self, command: &mut Command) -> Check<()> {
+        self.verify_repository(super::super::child_env(command, "LOOM_REPO"))?;
+        command.env("LOOM_REPO", &self.repository);
+        Ok(())
+    }
+
     fn verify_clone(&self, cwd: &Path, env: impl Fn(&str) -> Option<OsString>) -> Check<()> {
         let repo = self.repository.split_once('/');
         if self.forge_port == 0
@@ -493,6 +509,7 @@ impl Record {
         {
             return Err("replay forge API endpoint or type mismatch");
         }
+        self.verify_repository(env("LOOM_REPO"))?;
         let dot_git = cwd.join(".git");
         if !self.workspace.matches(cwd)
             || !self.git_dir.matches(&dot_git)
@@ -717,32 +734,59 @@ impl Record {
     }
 
     fn verify_replay_controls(&self, scripts: &Path) -> Check<()> {
-        verify_guard_bundle(scripts)?;
+        verify_no_system_config(Path::new("/etc"), protected_directory)?;
+        verify_guard_bundle(scripts, protected_file, protected_directory)?;
         self.verify_project_controls()?;
         verify_protected_controls(&self.codex_home.path)
     }
 }
 
+/// The Docker seal has no system or managed Codex configuration layer.
+/// Replay must establish the same absence under a protected /etc, including
+/// rejecting an unreadable entry or a dangling symlink.
+fn verify_no_system_config(etc: &Path, is_protected: impl FnOnce(&Path) -> bool) -> Check<()> {
+    if !is_protected(etc)
+        || !etc
+            .join("codex")
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Err("replay requires protected /etc with no system Codex configuration");
+    }
+    Ok(())
+}
+
 /// Verify the paths from which the adapter and replay bridge load code.
-fn verify_guard_bundle(scripts: &Path) -> Check<()> {
+fn verify_guard_bundle(
+    scripts: &Path,
+    is_protected_file: impl Fn(&Path) -> bool,
+    is_protected_directory: impl Fn(&Path) -> bool,
+) -> Check<()> {
     use crate::tokens_pool::private_workspace::bundle::sealed_assets;
-    let err = "replay hooks require a protected runtime bundle";
+    let err = "replay hooks require a protected, readable runtime bundle";
     let bundle = scripts.parent().ok_or(err)?;
-    if !sealed_assets()
-        .chain([
-            "scripts/lib/locate-daemon-bin.sh",
-            "scripts/lib/repo-root.sh",
-            "roles/builder.json",
-            "roles/judge.json",
-        ])
-        .all(|name| protected_file(&bundle.join(name)))
-        || !protected_directory(&scripts.join("lib"))
-        || !protected_directory(&bundle.join("hooks"))
+    // This runs under the restricted stage identity. A protected file can
+    // still be unreadable to Bash (e.g. root-owned mode 0600) or denied by
+    // AppArmor. Open it, after proving its name is protected, to check access.
+    let readable = |path: &Path| is_protected_file(path) && open_control(path).is_ok();
+    if !is_protected_directory(&scripts.join("lib"))
+        || !is_protected_directory(&bundle.join("hooks"))
+        || !sealed_assets()
+            .chain([
+                "scripts/spawn-worker.sh",
+                "scripts/spawn-codex.sh",
+                "scripts/lib/locate-daemon-bin.sh",
+                "scripts/lib/repo-root.sh",
+                "roles/builder.json",
+                "roles/judge.json",
+            ])
+            .all(|name| readable(&bundle.join(name)))
     {
         return Err(err);
     }
     // The protected directories keep optional helpers' absence stable.
     for name in [
+        "scripts/lib/classify-error.sh",
         "scripts/lib/expand-role-prompt.sh",
         "scripts/lib/sandbox-wrap.sh",
         "scripts/lib/script-helper.sh",
@@ -751,7 +795,7 @@ fn verify_guard_bundle(scripts: &Path) -> Check<()> {
         let path = bundle.join(name);
         match path.symlink_metadata() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(_) if protected_file(&path) => {}
+            Ok(_) if readable(&path) => {}
             _ => return Err(err),
         }
     }
@@ -793,6 +837,9 @@ pub(crate) fn verify_for_hooks(codex_home: &Path, launch_dir: &Path) -> Check<St
         return Err("replay hook workspace or reserved profile mismatch");
     }
     check_git_env(launch_dir, std::env::vars_os())?;
+    if std::env::var_os("LOOM_REPO").as_deref() != Some(record.repository.as_ref()) {
+        return Err("replay forge repository mismatch");
+    }
     let scripts = record.scripts()?;
     record.verify_bound(launch_dir, scripts, |key| std::env::var_os(key), true)?;
     record.verify_replay_controls(scripts)?;
@@ -886,6 +933,7 @@ impl Launch {
     pub(super) fn hold(&self, command: &mut Command) -> Check<()> {
         self.record.verify_kernel()?;
         pin_git_env(command, self.workspace())?;
+        self.record.pin_repository(command)?;
         command
             .env("LOOM_WORKSPACE", self.workspace())
             .env("LOOM_DAEMON_SELF_BIN", &self.record.daemon.path)

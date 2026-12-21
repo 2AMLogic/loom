@@ -224,7 +224,7 @@ replay_spawn() {
     rc=0
     OUT="$(cd "$WS" && env -u LOOM_CODEX_HOME -u LOOM_CODEX_PROFILE -u LOOM_CODEX_NO_EXEC \
         -u LOOM_PRIVATE_LEASE_FD -u LOOM_SPAWN_NO_EXPORT -u LOOM_RESUME_SESSION_ID \
-        LOOM_2AM_REPLAY=admit-v1 LOOM_CODEX_SESSION_EXEC=0 LOOM_CODEX_NO_CAPTURE=1 \
+        LOOM_2AM_REPLAY=admit-v1 LOOM_CODEX_SESSION_EXEC=0 LOOM_CODEX_NO_CAPTURE="${REPLAY_NO_CAPTURE-1}" \
         LOOM_SWEEP_NICE=0 LOOM_WORKSPACE="$WS" LOOM_MODEL=fixture-model LOOM_CODEX_AUTH_MODE_CHECK=1 \
         LOOM_DAEMON_SELF_BIN="$2" CODEX_HOME="$REPLAY_PROFILE" LOOM_ROLE="$1" \
         PATH="$TMPROOT/recording-bin:$REPLAY_BUNDLE/bin:$PATH" REPLAY_CALLS="$REPLAY_CALLS" REPLAY_ARGV="$REPLAY_ARGV" \
@@ -278,6 +278,12 @@ for role in builder judge; do
     check "$role replay retains the pinned model" replay_arg fixture-model
     check "$role replay passes the hook waiver" replay_arg --dangerously-bypass-hook-trust
     check "$role replay disables plugins" replay_arg features.plugins=false
+
+    REPLAY_NO_CAPTURE="" replay_spawn "$role" "$REPLAY_VERIFIER"
+    check "$role captured replay proceeds with a sealed verdict" rc_is 0
+    check "$role captured replay invokes only the packaged Codex exec" one_replay_exec
+    check "$role captured replay retains the hook waiver" replay_arg --dangerously-bypass-hook-trust
+    check "$role captured replay runs the packaged terminal classifier" has "category=SUCCESS exit_code=0 model=fixture-model"
 
     replay_spawn "$role" "$REPLAY_VERIFIER" --help
     check "$role replay with an option-shaped prompt proceeds" rc_is 0
