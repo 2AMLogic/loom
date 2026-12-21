@@ -410,14 +410,27 @@ executing the committed SQL verbatim against the same pinned ClickHouse
   ids. "Per rule" is per engine (sections 9 and 10), and the two spans join on
   the execution **and** the command hash, `(trace_id, loom.guard.command_sha)`;
   the test shows the hash alone matching another execution's deny.
-- **A retry is a second invocation.** Sections 4 and 5 count each bash
-  catastrophic deny once against the shadow rows of its execution and command
-  hash; the spans do not say which call a row belongs to, so mixed answers are
-  listed as `ambiguous`.
+- **Per-rule Rust figures are selected-rule counts.** When several Rust rules
+  match one call, the pinned engine keeps every match but exports only the
+  highest-ranked one (an enforcing rule before a log-mode one, deny before
+  ask) as `loom.guard.rule` / `loom.guard.would`. Sections 2, 3 and 10 count
+  the calls on which a rule was **selected** (section 10's column is
+  `selected_calls`), not every call it matched: a rule can match every
+  recorded call and still have no row of its own. A rule-promotion review must
+  not read "never fired" from these sections.
+- **A retry is a second invocation, and order matters.** Sections 4 and 5
+  count each bash catastrophic deny once against the shadow rows of its
+  execution and command hash. The bash hook records its verdict before its
+  EXIT trap runs the shadow, so a shadow row can answer only for a deny at or
+  before it, and for one deny at most; an earlier call's shadow row never
+  clears a later deny. Within that, the counts are the worst case for the
+  gate, and a pairing the spans cannot resolve is listed as `ambiguous`.
 - **Absence is not zero.** A bash deny with no shadow row is counted apart
   from one where Rust disagreed (sections 4 and 5); a denied step whose
   `loom.sweep` close is not in the store yet is left out of the failed-step
-  share's denominator, and the share over no closed step is NULL, never 0
+  share's denominator, and so is a planned roll's `interrupted_by_roll` close
+  (`steps_rolled`), which `tracing.md` excludes from failure rates. The share
+  is over `steps_counted` and is NULL, never 0, when that is empty
   (section 9).
 - **Every span attribute is a string**, `loom.guard.eval_us` included. The
   test's negative control reads it from `attributes_number` and observes 0 on

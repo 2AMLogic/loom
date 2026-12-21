@@ -24,6 +24,11 @@
 //!   NULL.
 //! - **Replayed delivery.** One shadow span is in the fixture twice,
 //!   byte-identical, and every section must count it once.
+//! - **Event order.** The bash hook records a deny before its EXIT trap runs
+//!   the shadow, so a shadow row earlier than a deny cannot answer for it, and
+//!   each shadow row answers for one deny at most.
+//! - **Planned rolls.** An `interrupted_by_roll` close is not in the failed
+//!   share's denominator.
 //! - **The window edge.** A deny at `until - 1 s` whose shadow row lands
 //!   just past `until` is matched, not "no shadow row".
 //! - **Every attribute is a string.** The negative control reads `eval_us`
@@ -386,6 +391,8 @@ fn committed_guard_soak_queries_lay_out_the_switch_over_gates_on_real_clickhouse
     assert_eq!(strings(rm, "sample_hashes"), ["c00000000005", "c00000000007"]);
     assert_eq!(num(rm, "steps_with_deny"), 2.0, "{rm:?}");
     assert_eq!(num(rm, "steps_closed"), 2.0, "{rm:?}");
+    assert_eq!(num(rm, "steps_rolled"), 0.0, "{rm:?}");
+    assert_eq!(num(rm, "steps_counted"), 2.0, "{rm:?}");
     assert_eq!(num(rm, "steps_failed"), 1.0, "T2 failed, T3 succeeded: {rm:?}");
     assert_eq!(num(rm, "failed_share"), 0.5, "{rm:?}");
     let rm_last = by2(bash, "week", w1, "bash_rule", "rm-scope-outside-repo");
@@ -419,8 +426,13 @@ fn committed_guard_soak_queries_lay_out_the_switch_over_gates_on_real_clickhouse
     // ---- 10. rust rules per week -------------------------------------------
     let rust = &s[10];
     assert_eq!(rust.len(), 9, "{rust:?}");
+    assert!(
+        rust.iter().all(|r| !r.contains_key("fires")),
+        "a shadow row carries only the SELECTED rule, so section 10 must not call its count \
+         `fires`: {rust:?}"
+    );
     let rm = by2(rust, "week", w2, "rust_rule", "rm-protected-path");
-    assert_eq!(num(rm, "fires"), 5.0, "{rm:?}");
+    assert_eq!(num(rm, "selected_calls"), 5.0, "{rm:?}");
     assert_eq!(num(rm, "enforced_asks"), 0.0);
     assert_eq!(num(rm, "enforced_denies"), 1.0, "{rm:?}");
     assert_eq!(num(rm, "would_asks"), 1.0, "{rm:?}");
@@ -574,30 +586,119 @@ fn missed_counts(script: &str) -> [f64; 5] {
     .map(|column| num(&rows[0], column))
 }
 
-/// A retry is a second invocation: one shadow deny must not answer for both,
-/// and since the spans do not say which call a row belongs to, both are listed.
+/// The rows section 5 lists for `command_sha`, as (denied_at, outcome).
+fn listed_for(script: &str, command_sha: &str) -> Vec<(String, String)> {
+    run(&format!("{script}\n{}", statements(QUERIES)[5]))
+        .iter()
+        .filter(|row| text(row, "command_sha") == command_sha)
+        .map(|row| (text(row, "denied_at").to_owned(), text(row, "outcome").to_owned()))
+        .collect()
+}
+
+/// A retry is a second invocation: one shadow deny must not answer for both.
+/// V1's shadow row (00:10:00.1) precedes the retry (00:11:00), so it can only
+/// be V1's: the retry is certainly unanswered, not ambiguous. When the retry
+/// has a shadow row of its own on which Rust allows, that row could answer
+/// either call, so both are listed as ambiguous.
 #[test]
 #[ignore = "requires Docker: CI explicitly invokes this test with --ignored"]
 fn a_retried_catastrophic_deny_is_accounted_once_per_invocation() {
     if !hub_image::available(CLICKHOUSE_IMAGE) {
         return;
     }
-    for (extra, counts) in [
-        (RETRY_DENY.to_owned(), [6.0, 2.0, 2.0, 2.0, 2.0]),
-        (format!("{RETRY_DENY}\n{RETRY_ALLOWED}"), [6.0, 2.0, 3.0, 1.0, 2.0]),
-    ] {
-        assert_eq!(missed_counts(&extra), counts, "{extra}");
-        let listed = run(&format!("{extra}\n{}", statements(QUERIES)[5]));
-        let retried: Vec<&Row> = listed
-            .iter()
-            .filter(|row| text(row, "command_sha") == "c00000000001")
-            .collect();
-        assert_eq!(retried.len(), 2, "either call may be the miss: {listed:?}");
-        for row in retried {
-            assert_eq!(text(row, "outcome"), "ambiguous", "{row:?}");
-            assert_eq!(num(row, "unmatched_calls"), 1.0, "{row:?}");
-        }
+    assert_eq!(missed_counts(RETRY_DENY), [6.0, 2.0, 2.0, 2.0, 0.0]);
+    assert_eq!(
+        listed_for(RETRY_DENY, "c00000000001"),
+        [("2026-12-07 00:11:00.000000000".to_owned(), "no shadow row".to_owned())],
+        "only the retry is unanswered; V1's earlier shadow row is V1's"
+    );
+
+    let both = format!("{RETRY_DENY}\n{RETRY_ALLOWED}");
+    assert_eq!(missed_counts(&both), [6.0, 2.0, 3.0, 1.0, 2.0], "{both}");
+    let listed = run(&format!("{both}\n{}", statements(QUERIES)[5]));
+    let retried: Vec<&Row> = listed
+        .iter()
+        .filter(|row| text(row, "command_sha") == "c00000000001")
+        .collect();
+    assert_eq!(retried.len(), 2, "either call may be the miss: {listed:?}");
+    for row in retried {
+        assert_eq!(text(row, "outcome"), "ambiguous", "{row:?}");
+        assert_eq!(num(row, "unmatched_calls"), 1.0, "{row:?}");
     }
+}
+
+/// One `guard.shadow` row (Rust denies) and one bash catastrophic deny in a
+/// fresh execution with one command hash, at the given instants.
+fn shadow_then_deny(trace: &str, shadow_at: &str, deny_at: &str) -> String {
+    format!(
+        "INSERT INTO signoz_traces.signoz_index_v3 \
+         (timestamp, trace_id, span_id, name, attributes_string) VALUES \
+         ('{shadow_at}', '{trace}', '{trace}-S', 'guard.shadow', \
+          {{'loom.guard.verdict': 'deny', 'loom.guard.bash_verdict': 'deny', \
+           'loom.guard.bash_rule': 'catastrophic:rm:h777777777777', \
+           'loom.guard.command_sha': 'c00000000077'}}), \
+         ('{deny_at}', '{trace}', '{trace}-V', 'guard.verdict', \
+          {{'loom.guard.verdict': 'deny', 'loom.guard.category': 'catastrophic', \
+           'loom.guard.rule': 'catastrophic:rm:h777777777777', \
+           'loom.guard.command_sha': 'c00000000077'}});"
+    )
+}
+
+/// The bash hook records its verdict BEFORE its EXIT trap runs the shadow, so
+/// a shadow row earlier than a deny cannot be that deny's. Counted by
+/// execution and hash alone, such a row cleared the later deny.
+#[test]
+#[ignore = "requires Docker: CI explicitly invokes this test with --ignored"]
+fn an_earlier_shadow_row_cannot_clear_a_later_catastrophic_deny() {
+    if !hub_image::available(CLICKHOUSE_IMAGE) {
+        return;
+    }
+    let earlier = shadow_then_deny("TX", "2026-12-08 00:04:00.050", "2026-12-08 00:06:00");
+    assert_eq!(
+        missed_counts(&earlier),
+        [6.0, 2.0, 2.0, 2.0, 0.0],
+        "the 00:06 deny has no shadow row at or after it: {earlier}"
+    );
+    assert_eq!(
+        listed_for(&earlier, "c00000000077"),
+        [("2026-12-08 00:06:00.000000000".to_owned(), "no shadow row".to_owned())]
+    );
+
+    // The control: the same two rows in emission order are a match, and a
+    // shadow row at the deny's own instant still answers it.
+    for shadow_at in ["2026-12-08 00:06:00.050", "2026-12-08 00:06:00"] {
+        let ordered = shadow_then_deny("TX", shadow_at, "2026-12-08 00:06:00");
+        assert_eq!(missed_counts(&ordered), [6.0, 3.0, 2.0, 1.0, 0.0], "{ordered}");
+        assert!(listed_for(&ordered, "c00000000077").is_empty(), "{ordered}");
+    }
+}
+
+/// A complete earlier pair whose deny falls just before the one-hour grace
+/// and whose shadow row falls just inside it: that shadow row is read, its
+/// deny is not, and it must not answer for a later deny in the window.
+#[test]
+#[ignore = "requires Docker: CI explicitly invokes this test with --ignored"]
+fn a_pair_straddling_the_grace_start_cannot_clear_a_deny_in_the_window() {
+    if !hub_image::available(CLICKHOUSE_IMAGE) {
+        return;
+    }
+    let pair = shadow_then_deny("TY", "2026-12-06 23:00:00.200", "2026-12-06 22:59:59.900");
+    let later = "INSERT INTO signoz_traces.signoz_index_v3 \
+        (timestamp, trace_id, span_id, name, attributes_string) VALUES \
+        ('2026-12-07 00:05:00', 'TY', 'TY-V2', 'guard.verdict', \
+         {'loom.guard.verdict': 'deny', 'loom.guard.category': 'catastrophic', \
+          'loom.guard.rule': 'catastrophic:rm:h777777777777', \
+          'loom.guard.command_sha': 'c00000000077'});";
+    let script = format!("{pair}\n{later}");
+    assert_eq!(
+        missed_counts(&script),
+        [6.0, 2.0, 2.0, 2.0, 0.0],
+        "the in-window deny has no shadow row of its own: {script}"
+    );
+    assert_eq!(
+        listed_for(&script, "c00000000077"),
+        [("2026-12-07 00:05:00.000000000".to_owned(), "no shadow row".to_owned())]
+    );
 }
 
 /// `join_use_nulls` is a caller setting that turns an unmatched right side into
@@ -635,6 +736,54 @@ fn a_failed_step_is_counted_when_its_guard_spans_carry_no_repo() {
     let rm = by2(&rows, "week", "2026-12-14", "bash_rule", "rm-scope-outside-repo");
     assert_eq!(num(rm, "steps_closed"), 2.0, "{rm:?}");
     assert_eq!(num(rm, "steps_failed"), 1.0, "{rm:?}");
+}
+
+/// A planned roll's `interrupted_by_roll` close is not a step outcome
+/// (defaults/docs/tracing.md excludes it from failure rates): it is counted
+/// as a close but kept out of the failed share's denominator, and a rule
+/// whose only closes are roll interruptions has a NULL share, never 0.
+#[test]
+#[ignore = "requires Docker: CI explicitly invokes this test with --ignored"]
+fn a_planned_roll_interruption_is_not_in_the_failed_share_denominator() {
+    if !hub_image::available(CLICKHOUSE_IMAGE) {
+        return;
+    }
+    let t2 = "'loom.sweep_id': 'step-judge-102-1', 'loom.role': 'judge', 'loom.result': 'failure'}";
+    let t3 =
+        "'loom.sweep_id': 'step-builder-103-1', 'loom.role': 'builder', 'loom.result': 'success'}";
+    assert!(FIXTURE.contains(t2) && FIXTURE.contains(t3), "T2's or T3's close changed");
+    let rolled = |text: &str| {
+        text.replace("'failure'}", "'interrupted_by_roll'}")
+            .replace("'success'}", "'interrupted_by_roll'}")
+    };
+    let week = |fixture: &str| -> Row {
+        let rows: Vec<Row> =
+            clickhouse(&format!("{fixture}\n{};", statements(QUERIES)[9]), "JSONEachRow")
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("JSONEachRow line"))
+                .collect();
+        by2(&rows, "week", "2026-12-14", "bash_rule", "rm-scope-outside-repo").clone()
+    };
+
+    let t3_rolled = week(&FIXTURE.replace(t3, &rolled(t3)));
+    assert_eq!(num(&t3_rolled, "steps_closed"), 2.0, "{t3_rolled:?}");
+    assert_eq!(num(&t3_rolled, "steps_rolled"), 1.0, "{t3_rolled:?}");
+    assert_eq!(num(&t3_rolled, "steps_counted"), 1.0, "{t3_rolled:?}");
+    assert_eq!(num(&t3_rolled, "steps_failed"), 1.0, "{t3_rolled:?}");
+    assert_eq!(
+        num(&t3_rolled, "failed_share"),
+        1.0,
+        "T2 failed and T3 was a planned roll: the share is 1 of 1, not 1 of 2: {t3_rolled:?}"
+    );
+
+    let both_rolled = week(&FIXTURE.replace(t2, &rolled(t2)).replace(t3, &rolled(t3)));
+    assert_eq!(num(&both_rolled, "steps_closed"), 2.0, "{both_rolled:?}");
+    assert_eq!(num(&both_rolled, "steps_rolled"), 2.0, "{both_rolled:?}");
+    assert_eq!(num(&both_rolled, "steps_counted"), 0.0, "{both_rolled:?}");
+    assert!(
+        is_null(&both_rolled, "failed_share"),
+        "no counted step: the share is NULL, never 0: {both_rolled:?}"
+    );
 }
 
 /// A measured zero is a timing; no timing at all is NULL, never 0.

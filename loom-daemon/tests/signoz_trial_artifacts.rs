@@ -1443,6 +1443,37 @@ fn every_guard_soak_section_exists_and_the_readme_cites_the_file() {
     );
 }
 
+/// A `guard.shadow` row carries only the rule the pinned engine SELECTED
+/// among a call's matches (`Verdict.rule`), so the per-rule Rust figures are
+/// selected-rule counts. Calling section 10's count `fires`, or leaving the
+/// limit out of the file and README, lets a promotion review read "this rule
+/// never fired" off a rule that matched every call behind a higher-ranked one.
+#[test]
+fn guard_soak_per_rule_rust_figures_are_named_and_documented_as_selected_rule_counts() {
+    let section_10 = GUARD_SOAK
+        .split("\n-- 10. ")
+        .nth(1)
+        .expect("guard-soak.sql has a section 10");
+    assert!(
+        section_10.contains("AS selected_calls"),
+        "section 10's per-rule count must be named `selected_calls`"
+    );
+    assert!(
+        !section_10.contains("AS fires"),
+        "section 10 counts calls on which a rule was SELECTED, not every call it fired on"
+    );
+    for (file, text) in [("guard-soak.sql", GUARD_SOAK), ("README.md", SIGNOZ_README)] {
+        assert!(
+            text.contains("SELECTED") || text.contains("**selected**"),
+            "{file} must state that the per-rule Rust figures count the selected rule only"
+        );
+    }
+    assert!(
+        SIGNOZ_README.contains("selected-rule counts"),
+        "the SigNoz README must name the per-rule Rust figures as selected-rule counts"
+    );
+}
+
 // Fail this test binary on any spawn of the real `gh` (#10225, extends #10138).
 #[allow(dead_code)]
 #[path = "../src/live_gh_guard.rs"]

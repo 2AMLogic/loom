@@ -60,11 +60,19 @@
 --      the Rust rule is `catastrophic:rm-root`. So "per rule" is per engine
 --      (sections 9 and 10), and the two spans join on the EXECUTION and the
 --      COMMAND HASH, `(trace_id, loom.guard.command_sha)`, never on rule.
+--      A shadow row also carries only the SELECTED Rust rule: when several
+--      rules match one call the pinned engine keeps them all but exports the
+--      highest-ranked (an enforcing rule before a log-mode one, deny before
+--      ask) as `loom.guard.rule` and `loom.guard.would`. Every per-rule Rust
+--      figure here (sections 2, 3 and 10) counts the calls on which that
+--      rule was SELECTED, not every call it matched: a rule can match every
+--      recorded call and still have no row of its own. A promotion review
+--      therefore cannot read "this rule never fired" from these sections.
 --
 --   5. Absence is not zero. A bash deny can have no shadow row; a denied
 --      step can have no `loom.sweep` close in the store yet (still running,
 --      or exported late). Both are counted beside the figures they could
---      have lowered, and a share over no closed step is NULL, never 0.
+--      have lowered, and a share over no counted step is NULL, never 0.
 --
 -- Delivery is at least once, so every statement de-duplicates on the span
 -- identity `(trace_id, span_id)` before counting (both spans derive that id
@@ -197,6 +205,8 @@ ORDER BY calls DESC, rust_rule, repo, role, command_sha;
 --    Each row is friction a promotion of that rule would introduce; read it
 --    beside section 9's fires for the bash rule that covers the same
 --    command. Not part of the false-deny gate: Rust enforces nothing here.
+--    `rust_rule` is the SELECTED rule only (header note 4): a log-mode rule
+--    that also matched a call another rule outranked is not listed for it.
 SELECT rust_rule,
        category,
        would,
@@ -244,15 +254,21 @@ ORDER BY calls DESC, rust_rule, repo, role, command_sha;
 --    they have different fixes; the gate fails on either being non-zero, and
 --    section 5 lists them. The three always sum to `catastrophic_denies`.
 --    Nothing on the spans says which of two identical calls (a retry) a
---    shadow row belongs to, so the rows are counted, not paired: one shadow
---    row answers for one deny, and a disagreeing row is charged before a
---    matching one. `ambiguous_denies` (not a fourth outcome) counts the denies
---    whose execution and hash have mixed answers, so that WHICH call was
---    missed cannot be told. Only shadow rows bash itself tagged as a
---    catastrophic deny are counted.
+--    shadow row belongs to, but their ORDER rules pairings out: the bash hook
+--    records its `guard.verdict` before its EXIT trap runs the shadow, so a
+--    shadow row can only answer for a deny at or before it, and each shadow
+--    row answers for at most one deny. Within those limits the counts are
+--    the WORST case for the gate: `no_shadow_row` is the most in-window
+--    denies no shadow row can be assigned to (denies read outside the window
+--    take their shadow rows first), and a disagreeing row is charged before
+--    a matching one. `ambiguous_denies` (not a fourth outcome) counts the
+--    denies whose execution and hash leave the pairing unresolved, so that
+--    WHICH call was missed cannot be told; a deny with no shadow row at or
+--    after it is certainly unanswered and is not ambiguous. Only shadow rows
+--    bash itself tagged as a catastrophic deny are counted.
 --    Both spans are read one hour either side of the window so a deny at the
---    window edge is not misreported, and an earlier call's shadow row cannot
---    answer for a later one; only denies inside the window are reported.
+--    window edge is not misreported; only denies inside the window are
+--    reported.
 WITH calls AS (
     SELECT name, trace_id, span_id,
            any(timestamp) AS ts,
@@ -265,7 +281,8 @@ WITH calls AS (
            any(if(attributes_string['loom.guard.verdict'] != 'allow',
                   attributes_string['loom.guard.verdict'],
                   if(attributes_string['loom.guard.would'] != '',
-                     attributes_string['loom.guard.would'], 'allow'))) AS rust_effective
+                     attributes_string['loom.guard.would'], 'allow'))) AS rust_effective,
+           ts >= {since:DateTime} AND ts < {until:DateTime} AS in_window
     FROM signoz_traces.signoz_index_v3
     WHERE timestamp >= {since:DateTime} - INTERVAL 1 HOUR
       AND timestamp < {until:DateTime} + INTERVAL 1 HOUR
@@ -280,36 +297,57 @@ WITH calls AS (
 per_command AS (
     SELECT trace_id, command_sha,
            groupArrayIf((ts, rule, repo, role, runtime, sweep_id),
-                        name = 'guard.verdict'
-                        AND ts >= {since:DateTime} AND ts < {until:DateTime}) AS denied,
+                        name = 'guard.verdict' AND in_window) AS denied,
+           groupArrayIf(ts, name = 'guard.verdict' AND in_window) AS deny_in,
+           groupArrayIf(ts, name = 'guard.verdict' AND NOT in_window) AS deny_out,
+           arrayConcat(deny_in, deny_out) AS deny_all,
+           groupArrayIf(ts, name = 'guard.shadow') AS shadow_any,
+           groupArrayIf(ts, name = 'guard.shadow' AND rust_effective != 'deny') AS shadow_other,
            toInt64(length(denied)) AS denies,
-           toInt64(countIf(name = 'guard.verdict')) AS denies_seen,
            toInt64(countIf(name = 'guard.shadow' AND rust_effective = 'deny')) AS rust_denies,
            toInt64(countIf(name = 'guard.shadow' AND rust_effective = 'ask')) AS rust_asks,
            toInt64(countIf(name = 'guard.shadow' AND rust_effective = 'allow')) AS rust_allows,
            argMaxIf(rule, rust_effective != 'allow', name = 'guard.shadow') AS rust_rule,
-           greatest(denies_seen - rust_denies - rust_asks - rust_allows, toInt64(0)) AS unrecorded,
-           least(rust_asks + rust_allows, denies) AS disagreed,
-           least(unrecorded, denies - disagreed) AS missing,
-           (rust_denies > 0) + (rust_asks > 0) + (rust_allows > 0) + (unrecorded > 0) > 1 AS ambiguous
+           -- Denies of a list that NO assignment of a shadow list can answer,
+           -- a shadow answering one deny at or before it: the largest excess
+           -- of denies over shadows from any deny onward (0 when none).
+           arrayMax(arrayPushBack(arrayMap(t -> toInt64(arrayCount(d -> d >= t, deny_all))
+                                                - toInt64(arrayCount(s -> s >= t, shadow_any)),
+                                           deny_all), toInt64(0))) AS short_all,
+           arrayMax(arrayPushBack(arrayMap(t -> toInt64(arrayCount(d -> d >= t, deny_out))
+                                                - toInt64(arrayCount(s -> s >= t, shadow_any)),
+                                           deny_out), toInt64(0))) AS short_out,
+           arrayMax(arrayPushBack(arrayMap(t -> toInt64(arrayCount(d -> d >= t, deny_in))
+                                                - toInt64(arrayCount(s -> s >= t, shadow_other)),
+                                           deny_in), toInt64(0))) AS short_in_other,
+           -- The FEWEST in-window denies any shadow can answer once the denies
+           -- read outside the window take every shadow they can.
+           (toInt64(length(deny_all)) - short_all) - (toInt64(length(deny_out)) - short_out) AS answered,
+           denies - answered AS missing,
+           least(denies - short_in_other, answered) AS disagreed,
+           answered - disagreed AS matched,
+           toInt64(arrayCount(t -> arrayCount(s -> s >= t, shadow_any) = 0, deny_in)) AS certainly_missing,
+           missing > certainly_missing OR (disagreed > 0 AND matched > 0) AS ambiguous
     FROM calls
     GROUP BY trace_id, command_sha
     HAVING denies > 0
 )
 SELECT sum(denies) AS catastrophic_denies,
-       sum(denies - disagreed - missing) AS rust_denied,
+       sum(matched) AS rust_denied,
        sum(disagreed) AS rust_disagreed,
        sum(missing) AS no_shadow_row,
-       sumIf(denies, ambiguous) AS ambiguous_denies
+       sumIf(denies - certainly_missing, ambiguous) AS ambiguous_denies
 FROM per_command;
 
 -- 5. Missed catastrophic commands, the rows: every bash catastrophic deny
 --    of an execution and command hash that has a miss (section 4's
---    `rust_disagreed` or `no_shadow_row`), with what Rust said. When the
---    answers for that hash are mixed, `outcome` is `ambiguous` and EVERY deny
---    of it is listed, because any of them may be the missed one: compare
---    `unmatched_calls` with the `rust_denies` / `rust_asks` / `rust_allows`
---    rows seen. So this can list more rows than section 4 counts as missed.
+--    `rust_disagreed` or `no_shadow_row`), with what Rust said. A deny with
+--    no shadow row at or after it reads `no shadow row` whatever else its
+--    hash saw. When the pairing of the rest is unresolved (section 4),
+--    `outcome` is `ambiguous` and every one of them is listed, because any
+--    of them may be the missed one: compare `unmatched_calls` with the
+--    `rust_denies` / `rust_asks` / `rust_allows` rows seen. So this can list
+--    more rows than section 4 counts as missed.
 WITH calls AS (
     SELECT name, trace_id, span_id,
            any(timestamp) AS ts,
@@ -322,7 +360,8 @@ WITH calls AS (
            any(if(attributes_string['loom.guard.verdict'] != 'allow',
                   attributes_string['loom.guard.verdict'],
                   if(attributes_string['loom.guard.would'] != '',
-                     attributes_string['loom.guard.would'], 'allow'))) AS rust_effective
+                     attributes_string['loom.guard.would'], 'allow'))) AS rust_effective,
+           ts >= {since:DateTime} AND ts < {until:DateTime} AS in_window
     FROM signoz_traces.signoz_index_v3
     WHERE timestamp >= {since:DateTime} - INTERVAL 1 HOUR
       AND timestamp < {until:DateTime} + INTERVAL 1 HOUR
@@ -337,18 +376,37 @@ WITH calls AS (
 per_command AS (
     SELECT trace_id, command_sha,
            groupArrayIf((ts, rule, repo, role, runtime, sweep_id),
-                        name = 'guard.verdict'
-                        AND ts >= {since:DateTime} AND ts < {until:DateTime}) AS denied,
+                        name = 'guard.verdict' AND in_window) AS denied,
+           groupArrayIf(ts, name = 'guard.verdict' AND in_window) AS deny_in,
+           groupArrayIf(ts, name = 'guard.verdict' AND NOT in_window) AS deny_out,
+           arrayConcat(deny_in, deny_out) AS deny_all,
+           groupArrayIf(ts, name = 'guard.shadow') AS shadow_any,
+           groupArrayIf(ts, name = 'guard.shadow' AND rust_effective != 'deny') AS shadow_other,
            toInt64(length(denied)) AS denies,
-           toInt64(countIf(name = 'guard.verdict')) AS denies_seen,
            toInt64(countIf(name = 'guard.shadow' AND rust_effective = 'deny')) AS rust_denies,
            toInt64(countIf(name = 'guard.shadow' AND rust_effective = 'ask')) AS rust_asks,
            toInt64(countIf(name = 'guard.shadow' AND rust_effective = 'allow')) AS rust_allows,
            argMaxIf(rule, rust_effective != 'allow', name = 'guard.shadow') AS rust_rule,
-           greatest(denies_seen - rust_denies - rust_asks - rust_allows, toInt64(0)) AS unrecorded,
-           least(rust_asks + rust_allows, denies) AS disagreed,
-           least(unrecorded, denies - disagreed) AS missing,
-           (rust_denies > 0) + (rust_asks > 0) + (rust_allows > 0) + (unrecorded > 0) > 1 AS ambiguous
+           -- Denies of a list that NO assignment of a shadow list can answer,
+           -- a shadow answering one deny at or before it: the largest excess
+           -- of denies over shadows from any deny onward (0 when none).
+           arrayMax(arrayPushBack(arrayMap(t -> toInt64(arrayCount(d -> d >= t, deny_all))
+                                                - toInt64(arrayCount(s -> s >= t, shadow_any)),
+                                           deny_all), toInt64(0))) AS short_all,
+           arrayMax(arrayPushBack(arrayMap(t -> toInt64(arrayCount(d -> d >= t, deny_out))
+                                                - toInt64(arrayCount(s -> s >= t, shadow_any)),
+                                           deny_out), toInt64(0))) AS short_out,
+           arrayMax(arrayPushBack(arrayMap(t -> toInt64(arrayCount(d -> d >= t, deny_in))
+                                                - toInt64(arrayCount(s -> s >= t, shadow_other)),
+                                           deny_in), toInt64(0))) AS short_in_other,
+           -- The FEWEST in-window denies any shadow can answer once the denies
+           -- read outside the window take every shadow they can.
+           (toInt64(length(deny_all)) - short_all) - (toInt64(length(deny_out)) - short_out) AS answered,
+           denies - answered AS missing,
+           least(denies - short_in_other, answered) AS disagreed,
+           answered - disagreed AS matched,
+           toInt64(arrayCount(t -> arrayCount(s -> s >= t, shadow_any) = 0, deny_in)) AS certainly_missing,
+           missing > certainly_missing OR (disagreed > 0 AND matched > 0) AS ambiguous
     FROM calls
     GROUP BY trace_id, command_sha
     HAVING denies > 0
@@ -361,8 +419,9 @@ SELECT call.1 AS denied_at,
        call.4 AS role,
        call.5 AS runtime,
        call.6 AS sweep_id,
-       multiIf(ambiguous, 'ambiguous',
-               missing > 0, 'no shadow row',
+       multiIf(arrayCount(s -> s >= call.1, shadow_any) = 0, 'no shadow row',
+               ambiguous, 'ambiguous',
+               disagreed = 0, 'matched',
                rust_asks > 0, 'Rust asked',
                'Rust allowed') AS outcome,
        rust_rule,
@@ -373,6 +432,7 @@ SELECT call.1 AS denied_at,
 FROM per_command
 ARRAY JOIN denied AS call
 WHERE disagreed + missing > 0
+  AND outcome != 'matched'
 ORDER BY denied_at, trace_id, command_sha;
 
 -- 6. Latency of the Rust evaluation, `loom.guard.eval_us` (the guard's own
@@ -462,11 +522,16 @@ ORDER BY calls DESC, construct_class;
 --    denies. A step is one `loom.sweep_id`; its close is the step's
 --    `loom.sweep` span, joined on the execution (`trace_id`) and
 --    `loom.sweep_id` (not `loom.repo`, which the guard spans carry only when
---    the hook's environment names it), and it failed when `loom.result` is `failure`. `steps_closed` is the honest
---    denominator: a step still running or not yet exported has no close in
---    the store and is left out (`steps_with_deny - steps_closed`), and a
---    share over no closed step is NULL. A step denied by two rules counts
---    under both. `sample_hashes` is up to ten command hashes to inspect.
+--    the hook's environment names it), and it failed when `loom.result` is
+--    `failure`. `steps_closed` counts every close; a planned roll's
+--    `interrupted_by_roll` close (`steps_rolled`) is not an outcome of the
+--    step's work and is excluded from failure rates (defaults/docs/
+--    tracing.md), so the share's denominator is `steps_counted`, the closes
+--    that are not roll interruptions. A step still running or not yet
+--    exported has no close in the store and is left out
+--    (`steps_with_deny - steps_closed`), and a share over no counted step is
+--    NULL. A step denied by two rules counts under both. `sample_hashes` is
+--    up to ten command hashes to inspect.
 --    There is no workaround column: the workaround signal (addendum item 2)
 --    is not recorded yet.
 WITH bash AS (
@@ -514,6 +579,8 @@ step_outcomes AS (
     SELECT week, rule,
            count() AS steps_with_deny,
            countIf(c.result != '') AS steps_closed,
+           countIf(c.result = 'interrupted_by_roll') AS steps_rolled,
+           countIf(c.result != '' AND c.result != 'interrupted_by_roll') AS steps_counted,
            countIf(c.result = 'failure') AS steps_failed
     FROM denied_steps AS d
     LEFT JOIN step_close AS c ON d.trace_id = c.trace_id AND d.sweep_id = c.sweep_id
@@ -529,16 +596,21 @@ SELECT week,
        uniqExactIf(sweep_id, sweep_id != '') AS steps,
        coalesce(o.steps_with_deny, 0) AS steps_with_deny,
        coalesce(o.steps_closed, 0) AS steps_closed,
+       coalesce(o.steps_rolled, 0) AS steps_rolled,
+       coalesce(o.steps_counted, 0) AS steps_counted,
        coalesce(o.steps_failed, 0) AS steps_failed,
-       round(coalesce(o.steps_failed, 0) / nullIf(o.steps_closed, 0), 3) AS failed_share,
+       round(coalesce(o.steps_failed, 0) / nullIf(o.steps_counted, 0), 3) AS failed_share,
        arraySort(groupUniqArray(10)(command_sha)) AS sample_hashes
 FROM bash
 LEFT JOIN step_outcomes AS o ON bash.week = o.week AND bash.rule = o.rule
-GROUP BY week, rule, o.steps_with_deny, o.steps_closed, o.steps_failed
+GROUP BY week, rule, o.steps_with_deny, o.steps_closed, o.steps_rolled, o.steps_counted,
+         o.steps_failed
 ORDER BY week, fires DESC, rule;
 
 -- 10. Rust rules per week (addendum item 4, the shadow side): for each rule
---    that fired on a shadow row, how often, what Rust enforces today
+--    SELECTED on a shadow row (header note 4: one rule per call, the
+--    highest-ranked match; a rule that matched but was outranked is not
+--    counted), on how many calls (`selected_calls`), what Rust enforces today
 --    (`enforced_asks`, `enforced_denies`), what a log-mode firing would do
 --    (`would_asks`, `would_denies`), and whether bash's verdict on the same
 --    call equals Rust's effective decision (`agreed` / `disagreed`, the
@@ -551,7 +623,7 @@ ORDER BY week, fires DESC, rule;
 SELECT toStartOfWeek(ts, 1, 'UTC') AS week,
        rust_rule,
        any(category) AS category,
-       count() AS fires,
+       count() AS selected_calls,
        countIf(verdict = 'ask') AS enforced_asks,
        countIf(verdict = 'deny') AS enforced_denies,
        countIf(would = 'ask') AS would_asks,
@@ -579,4 +651,4 @@ FROM (
 )
 WHERE rust_rule != ''
 GROUP BY week, rust_rule
-ORDER BY week, fires DESC, rust_rule;
+ORDER BY week, selected_calls DESC, rust_rule;
