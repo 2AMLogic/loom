@@ -1,4 +1,4 @@
-//! Producer-edge redaction for `session.output` (#9764) — **redaction v1**.
+//! Producer-edge redaction for `session.output` (#9764) — **redaction v2**.
 //!
 //! # Why the producer, when `ci.job.log` redacts at the gateway
 //!
@@ -32,12 +32,14 @@ use regex::Regex;
 /// ([`SessionOutputRecord::redaction`](super::SessionOutputRecord::redaction)).
 /// Bump this whenever a class is added or changed, so a consumer can tell
 /// which rows were produced under which policy.
-pub const POLICY: &str = "producer/v1";
+pub const POLICY: &str = "producer/v2";
 
-/// One redaction class: a pattern and the marker it is replaced with. The
-/// marker text is part of the contract — a consumer may key on it, and the
-/// gateway's patterns deliberately cannot match a marker (none contains `[`),
-/// so a doubly-scrubbed body is stable rather than progressively mangled.
+/// One redaction class: a pattern and what a match is replaced with — the
+/// marker, optionally wrapped in captured context the class keeps
+/// (`url-userinfo` replaces the password alone). The marker text is part of
+/// the contract — a consumer may key on it, and the gateway's patterns
+/// deliberately cannot match a marker (none contains `[`), so a
+/// doubly-scrubbed body is stable rather than progressively mangled.
 struct Class {
     pattern: Regex,
     marker: &'static str,
@@ -57,6 +59,7 @@ struct Class {
 /// fails if the gateway and this list ever disagree, in either direction.
 pub const SESSION_OUTPUT_SCRUB_CLASSES: &[&str] = &[
     "authorization",
+    "url-userinfo",
     "bearer-token",
     "github-token",
     "anthropic-key",
@@ -83,6 +86,21 @@ fn classes() -> &'static [Class] {
         // so an earlier marker is never re-redacted.
         let specs: &[(&str, &str)] = &[
             (r#"(?i)authorization["' ]*[:=][^\n]*"#, "[REDACTED:authorization]"),
+            // #17521: the password of `scheme://user:password@host`, on any
+            // host shape. It runs ahead of the token classes and `email` on
+            // purpose. A token in the userinfo (`https://<pat>:<pw>@…`) must
+            // be scrubbed as a password before the token class replaces it
+            // with a marker no later class may match, or the password beside
+            // that marker survives. On a dotted host, `email` would otherwise
+            // take `pw@db.example.com` for an address — the password and the
+            // host together, under the wrong label; on a single-label host it
+            // needs a dot that is not there, and the password survived
+            // verbatim. Only the password is replaced, so the scheme, user,
+            // host, port and path stay readable.
+            (
+                r#"(?i)([a-z][a-z0-9+.-]*://[^\s/:@"'()\[\]]*:)[^\s/@"'()\[?#]+(@)"#,
+                "${1}[REDACTED:url-userinfo]${2}",
+            ),
             (r"(?i)bearer\s+[A-Za-z0-9._~+/-]{16,}=*", "[REDACTED:bearer-token]"),
             (r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED:github-token]"),
             (r"github_pat_[A-Za-z0-9_]{20,}", "[REDACTED:github-token]"),
@@ -204,7 +222,14 @@ mod tests {
     fn every_class_compiles() {
         // `classes()` drops a class that fails to compile rather than
         // panicking; this is the test that makes that degradation unreachable.
-        assert_eq!(classes().len(), 16, "a class silently failed to compile");
+        assert_eq!(classes().len(), 17, "a class silently failed to compile");
+    }
+
+    #[test]
+    fn the_policy_stamp_is_pinned_as_a_literal() {
+        // The stamp is what a consumer keys on, so it moves only through a
+        // deliberate edit here — `producer/v2` added `url-userinfo` (#17521).
+        assert_eq!(POLICY, "producer/v2");
     }
 
     #[test]
@@ -235,6 +260,7 @@ mod tests {
             ),
             ("password: hunter2hunter2", "[REDACTED:credential]"),
             ("someone@example.com", "[REDACTED:email]"),
+            ("postgres://u:pw123456@localhost:5432/db", "[REDACTED:url-userinfo]"),
         ] {
             let body = format!("I ran the command and got {secret} back");
             let scrubbed = scrub(&body);
@@ -290,6 +316,68 @@ mod tests {
     fn ordinary_prose_is_untouched() {
         let body = "Reading builder.md, then running cargo check in the worktree.";
         assert_eq!(scrub(body), body);
+    }
+
+    #[test]
+    fn a_url_password_is_redacted_whatever_the_host_shape() {
+        // #17521. A single-label host gives `email` no dot to require, so the
+        // password used to survive verbatim; a dotted host lost the password
+        // and the host together, labelled as an email address.
+        for url in [
+            "postgres://u:pw123456@localhost:5432/db",
+            "postgres://u:pw123456@localhost/db",
+            "postgres://u:pw123456@db.example.com:5432/db",
+            "postgres://u:pw123456@db.example.com/db",
+        ] {
+            let expected = url.replace("pw123456", "[REDACTED:url-userinfo]");
+            assert_eq!(scrub(&format!("x {url} y")), format!("x {expected} y"));
+        }
+        assert_eq!(
+            scrub("DATABASE_URL=postgres://loomu:PWFAKE99@localhost:5432/db"),
+            "DATABASE_URL=postgres://loomu:[REDACTED:url-userinfo]@localhost:5432/db"
+        );
+        // Another scheme, an IPv6 host, a query string, and prose around it.
+        assert_eq!(
+            scrub("set MONGODB_URI=mongodb+srv://app:s3cret@[::1]:27017/db?tls=true now"),
+            "set MONGODB_URI=mongodb+srv://app:[REDACTED:url-userinfo]@[::1]:27017/db?tls=true now"
+        );
+    }
+
+    #[test]
+    fn a_scrubbed_url_is_stable_when_the_gateway_scrubs_it_again() {
+        // The gateway re-applies every class to a body this producer already
+        // scrubbed; the marker must not be taken for a password a second time.
+        let once = scrub("x postgres://u:pw123456@db.example.com:5432/db y");
+        assert_eq!(once, "x postgres://u:[REDACTED:url-userinfo]@db.example.com:5432/db y");
+        assert_eq!(scrub(&once), once);
+    }
+
+    #[test]
+    fn a_token_in_the_userinfo_is_scrubbed_as_a_password_first() {
+        // Order is load-bearing: with `github-token` first, its marker would
+        // stand where the user was, no later class may match a marker, and the
+        // password beside it would survive. The token is assembled at run time
+        // like the AWS fixture in `collector_fanout`, so no scanner sees one.
+        let token = concat!("ghp_", "abcdefghijklmnopqrstuvwxyz012345");
+        assert_eq!(
+            scrub(&format!("https://{token}:hunter2hunter2@github.com/o/r")),
+            "https://[REDACTED:github-token]:[REDACTED:url-userinfo]@github.com/o/r"
+        );
+    }
+
+    #[test]
+    fn a_plain_email_is_still_redacted_and_a_url_without_credentials_survives() {
+        // Same fixture as the URL shapes above: the classes that neighbour
+        // `url-userinfo` keep their own behaviour.
+        assert_eq!(
+            scrub("mail someone@example.com or read postgres://localhost:5432/db and postgres://u@localhost/db"),
+            "mail [REDACTED:email] or read postgres://localhost:5432/db and postgres://u@localhost/db"
+        );
+        // A path may carry an `@` and a port; neither makes it a password.
+        assert_eq!(
+            scrub("https://git.example.com:443/@app/repo/pull/7"),
+            "https://git.example.com:443/@app/repo/pull/7"
+        );
     }
 
     #[test]

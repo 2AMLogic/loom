@@ -264,6 +264,59 @@ fn serde_json_escape(text: &str) -> String {
         .collect()
 }
 
+/// One `(body as it reaches the gateway, body the gateway must export)` pair
+/// for the #17521 URL-password contract. The first four are the password on a
+/// single-label and a dotted host, each with and without a port; the last
+/// pair sits beside them to show the classes around `url-userinfo` still do
+/// their own job. Every value is synthetic.
+const SESSION_OUTPUT_URL_FIXTURE: &[(&str, &str)] = &[
+    (
+        "x postgres://u:pw123456@localhost:5432/db y",
+        "x postgres://u:[REDACTED:url-userinfo]@localhost:5432/db y",
+    ),
+    (
+        "x postgres://u:pw123456@localhost/db y",
+        "x postgres://u:[REDACTED:url-userinfo]@localhost/db y",
+    ),
+    (
+        "x postgres://u:pw123456@db.example.com:5432/db y",
+        "x postgres://u:[REDACTED:url-userinfo]@db.example.com:5432/db y",
+    ),
+    (
+        "x postgres://u:pw123456@db.example.com/db y",
+        "x postgres://u:[REDACTED:url-userinfo]@db.example.com/db y",
+    ),
+    (
+        "mail someone@example.com or read postgres://localhost:5432/db",
+        "mail [REDACTED:email] or read postgres://localhost:5432/db",
+    ),
+];
+
+/// A `session.output` OTLP logs batch with one record per `body`. The
+/// `loom.session.output.event_id` attribute is the predicate the gateway's
+/// `transform/session_output_redaction` stage is scoped by, so it is what
+/// makes this batch a session.output batch at all.
+fn session_output_batch(bodies: &[&str]) -> String {
+    let resource = r#"{"attributes":[{"key":"service.name","value":{"stringValue":"loom-daemon"}},{"key":"host.id","value":{"stringValue":"fixture-host"}}]}"#;
+    let records: Vec<String> = bodies
+        .iter()
+        .enumerate()
+        .map(|(index, body)| {
+            let attrs = format!(
+                r#"[{{"key":"loom.session.output.event_id","value":{{"stringValue":"fixture-{index}"}}}}]"#
+            );
+            let body = serde_json_escape(body);
+            format!(
+                r#"{{"timeUnixNano":"1790000000000000000","eventName":"session.output","body":{{"stringValue":"{body}"}},"attributes":{attrs}}}"#
+            )
+        })
+        .collect();
+    format!(
+        r#"{{"resourceLogs":[{{"resource":{resource},"scopeLogs":[{{"logRecords":[{}]}}]}}]}}"#,
+        records.join(",")
+    )
+}
+
 struct Response {
     status: u16,
     body: String,
@@ -680,6 +733,19 @@ fn gateway_scrubs_exactly_the_declared_session_output_classes() {
         all_statements.len() >= SESSION_OUTPUT_SCRUB_CLASSES.len(),
         "the collector has fewer body-rewriting statements than declared session.output scrub classes"
     );
+    // The collector expands every `${NAME}` in a config value as an
+    // environment variable before OTTL sees the string, so a capture-group
+    // reference in a replacement has to arrive as `$${N}`. Unescaped, the
+    // gateway refuses to load this file at all — found against the pinned
+    // 0.161.0 while adding `url-userinfo` (#17521), and a Docker-only test
+    // would not say so until the daily run.
+    for statement in &all_statements {
+        assert!(
+            !statement.replace("$$", "").contains("${"),
+            "a bare ${{NAME}} in the collector config is an environment-variable reference, \
+             not a capture group; write it as $${{N}}: {statement}"
+        );
+    }
     const SESSION_OUTPUT_GUARD: &str =
         r#"attributes["loom.session.output.event_id"] != nil and IsString(body)"#;
     let statements: Vec<&str> = all_statements
@@ -730,6 +796,93 @@ fn gateway_scrubs_exactly_the_declared_session_output_classes() {
         .find("transform/privacy")
         .expect("transform/privacy must be in the logs pipeline");
     assert!(scrub < privacy, "the scrub stage must precede transform/privacy: {pipeline}");
+}
+
+/// Issue #17521, no Docker: the producer half of the URL-password contract,
+/// on the same fixture the gateway test below sends. The producer must turn
+/// each raw body into the expected one, and must leave an expected body
+/// alone — that is what a body from this producer then looks like at the
+/// gateway, which re-scrubs it.
+#[test]
+fn session_output_url_passwords_are_scrubbed_by_the_producer() {
+    use loom_daemon::telemetry::kinds::session_output::redact;
+
+    for (raw, expected) in SESSION_OUTPUT_URL_FIXTURE {
+        assert_eq!(redact::scrub(raw), *expected, "producer: {raw}");
+        assert_eq!(redact::scrub(expected), *expected, "producer re-scrubbed: {expected}");
+    }
+}
+
+/// Issue #17521, the half that needs a real Collector: a **raw** synthetic
+/// `session.output` body — one no producer has scrubbed — must leave the
+/// gateway's `transform/session_output_redaction` stage with the URL password
+/// replaced by its `[REDACTED:url-userinfo]` marker and the scheme, host,
+/// port, path and surrounding text intact, on a single-label host and on a
+/// dotted one. A body the producer already scrubbed must arrive byte-identical
+/// at **both** sinks: the gateway re-scrubs, it never rewrites a second time.
+///
+/// The parity test above compares class names and order only. This is what
+/// checks the rewritten body itself, so a pattern that is listed, ordered and
+/// never matches still fails here.
+#[test]
+#[ignore = "requires Docker; starts three isolated pinned Collector containers"]
+fn session_output_url_passwords_are_scrubbed_at_the_gateway() {
+    use loom_daemon::telemetry::kinds::session_output::redact;
+
+    if !hub_image::available(IMAGE) {
+        return;
+    }
+    let mut trial = Trial::new();
+    let a = trial.start("clickstack", &sink_config(true), "clickstack-collector");
+    let b = trial.start("signoz", &sink_config(false), "signoz-otel-collector");
+    let config = CONFIG
+        .replace("limit_mib: 384", "limit_mib: 160")
+        .replace("spike_limit_mib: 96", "spike_limit_mib: 32");
+    ready(&trial.endpoint(&a, "4318"));
+    ready(&trial.endpoint(&b, "4318"));
+    let gateway = trial.start("gateway", &config, "gateway");
+    let endpoint = trial.endpoint(&gateway, "4318");
+    ready(&endpoint);
+
+    // One record per body: `raw-N` reaches the gateway exactly as written,
+    // `producer-N` after the producer's own scrub. The prefix is what tells
+    // the two apart in the sink, so a rewritten record cannot be mistaken for
+    // a dropped one.
+    let mut bodies = vec!["session-output-url-userinfo-canary".to_string()];
+    for (index, (raw, _)) in SESSION_OUTPUT_URL_FIXTURE.iter().enumerate() {
+        bodies.push(format!("raw-{index} {raw}"));
+        bodies.push(format!("producer-{index} {}", redact::scrub(raw)));
+    }
+    let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
+    let response = http(
+        &format!("{endpoint}/v1/logs"),
+        Some(&session_output_batch(&bodies)),
+        "fixture-loom-key",
+    );
+    assert!(
+        response.success(),
+        "gateway refused the session.output batch: {}",
+        response.body
+    );
+
+    for sink in ["clickstack", "signoz"] {
+        trial.wait_for(sink, "session-output-url-userinfo-canary");
+        let data = trial.contents(sink);
+        assert!(
+            !data.contains("pw123456"),
+            "{sink}: a URL password survived the gateway: {data}"
+        );
+        for (index, (_, expected)) in SESSION_OUTPUT_URL_FIXTURE.iter().enumerate() {
+            assert!(
+                data.contains(&format!("raw-{index} {expected}")),
+                "{sink}: the gateway did not rewrite a raw body to {expected}: {data}"
+            );
+            assert!(
+                data.contains(&format!("producer-{index} {expected}")),
+                "{sink}: a producer-scrubbed body was not forwarded as written: {data}"
+            );
+        }
+    }
 }
 
 /// Issue #8824 fan-out contract, no Docker: the gateway's `transform/privacy`

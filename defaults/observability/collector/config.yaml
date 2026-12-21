@@ -228,6 +228,21 @@ processors:
       - context: log
         statements:
           - 'replace_pattern(body, "(?i)authorization[\"'' ]*[:=].*", "[REDACTED:authorization]") where attributes["loom.session.output.event_id"] != nil and IsString(body)'
+          # `url-userinfo` (#17521) replaces the password of
+          # `scheme://user:password@host` and keeps everything else, so it is
+          # the one statement whose replacement carries captured context:
+          # `${1}` is the scheme plus the user and colon, `${2}` the `@`. Each
+          # is written with a leading `$$` because the collector first expands
+          # `${NAME}` in every config value as an environment variable, and
+          # `$$` is its escape for a literal `$` — unescaped, the gateway
+          # refuses to load this file. It runs second, ahead of the token
+          # patterns and `email`, for the same reason as in the producer: a
+          # token in the userinfo must be scrubbed as a password before a
+          # token pattern replaces it with a marker, and on a dotted host
+          # `email` would otherwise take `pw@db.example.com` for an address.
+          # Contract-tested on a raw body by
+          # `session_output_url_passwords_are_scrubbed_at_the_gateway`.
+          - 'replace_pattern(body, "(?i)([a-z][a-z0-9+.-]*://[^\\s/:@\"''()\\[\\]]*:)[^\\s/@\"''()\\[?#]+(@)", "$${1}[REDACTED:url-userinfo]$${2}") where attributes["loom.session.output.event_id"] != nil and IsString(body)'
           - 'replace_pattern(body, "(?i)bearer\\s+[A-Za-z0-9._~+/-]{16,}=*", "[REDACTED:bearer-token]") where attributes["loom.session.output.event_id"] != nil and IsString(body)'
           - 'replace_pattern(body, "(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED:github-token]") where attributes["loom.session.output.event_id"] != nil and IsString(body)'
           - 'replace_pattern(body, "github_pat_[A-Za-z0-9_]{20,}", "[REDACTED:github-token]") where attributes["loom.session.output.event_id"] != nil and IsString(body)'
