@@ -1,6 +1,6 @@
 //! Check the contents of Cargo namespaces before treating them as disposable.
-//! In particular, rustdoc, Cargo subcommands and build scripts can all write
-//! into existing directories that also contain unrelated files.
+//! Cargo and build scripts can write into existing directories that also
+//! contain unrelated files. A format shared with user data is ambiguous.
 
 use std::fs;
 use std::io::Read;
@@ -49,10 +49,10 @@ fn hex_digits(text: &str, len: usize) -> bool {
 }
 
 fn compiler_output(bytes: &[u8]) -> bool {
-    // ELF, ar archives, Rust metadata, wasm and the 64-bit Mach-O magics.
+    // ELF, Rust metadata, wasm and the 64-bit Mach-O magics. An ar archive
+    // can contain arbitrary files, and Cargo has no content manifest for it.
     [
         b"\x7fELF".as_slice(),
-        b"!<arch>\n",
         b"rust\0",
         b"\0asm",
         b"\xcf\xfa\xed\xfe",
@@ -154,109 +154,4 @@ pub(super) fn profile_file(rel: &Path, header: &[u8]) -> bool {
     }
     (ext.is_none() || ext.is_some_and(|ext| super::PROFILE_FILE_EXTS.contains(&ext)))
         && compiler_output(header)
-}
-
-pub(super) fn rustdoc_dir(root: &Path) -> bool {
-    if !known_rustdoc_assets(&root.join("static.files")) {
-        return false;
-    }
-    let index = root.join("crates.js");
-    if !index
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_file() && m.len() <= 1024 * 1024)
-    {
-        return fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_none());
-    }
-    let Ok(index) = fs::read_to_string(index) else {
-        return false;
-    };
-    let crates = index
-        .lines()
-        .next()
-        .and_then(|line| line.strip_prefix("window.ALL_CRATES = "))
-        .and_then(|list| list.strip_suffix(';'))
-        .and_then(|list| serde_json::from_str::<Vec<String>>(list).ok());
-    crates.is_some_and(|crates| files_match(root, |rel, header| rustdoc_file(rel, header, &crates)))
-}
-
-fn rustdoc_file(rel: &Path, header: &[u8], crates: &[String]) -> bool {
-    let Some(path) = rel.to_str() else {
-        return false;
-    };
-    let text = String::from_utf8_lossy(header);
-    if path.ends_with(".html") {
-        let in_crate = path
-            .strip_prefix("src/")
-            .unwrap_or(path)
-            .split_once('/')
-            .is_some_and(|(name, _)| crates.iter().any(|c| c == name));
-        return (matches!(path, "help.html" | "settings.html") || in_crate)
-            && text.starts_with("<!DOCTYPE html>")
-            && text.contains(r#"<meta name="generator" content="rustdoc">"#);
-    }
-    if path.starts_with("static.files/") {
-        // rustdoc_dir already verified the entire distributed bundle.
-        return true;
-    }
-    if let Some(index) = path.strip_prefix("search.index/") {
-        if index == "root.js" {
-            return text.starts_with("rr_('");
-        }
-        return index
-            .split_once('/')
-            .and_then(|(_, file)| file.strip_suffix(".js"))
-            .is_some_and(|id| hex_digits(id, 10))
-            && text.starts_with("rd_(");
-    }
-    match path {
-        ".lock" => header.is_empty(),
-        "crates.js" => text.starts_with("window.ALL_CRATES = ["),
-        "src-files.js" => text.starts_with("createSrcSidebar("),
-        _ => path.ends_with("/sidebar-items.js") && text.starts_with("window.SIDEBAR_ITEMS = {"),
-    }
-}
-
-/// Rustdoc ships fonts, licenses, minified scripts and styles as a single
-/// immutable bundle. Verify it as a unit: neither a familiar filename nor
-/// an extension distinguishes an installed resource from a user's edit.
-/// Hash each sorted filename, NUL, and the SHA-256 of its complete contents.
-fn known_rustdoc_assets(dir: &Path) -> bool {
-    use sha2::{Digest, Sha256};
-    use std::collections::BTreeMap;
-
-    match dir.symlink_metadata() {
-        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
-        Ok(meta) if !meta.is_dir() => return false,
-        Ok(_) => {}
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return false;
-    };
-    let mut files = BTreeMap::new();
-    for entry in entries {
-        let Ok(entry) = entry else { return false };
-        let Ok(meta) = entry.path().symlink_metadata() else {
-            return false;
-        };
-        if !meta.is_file() || meta.len() > 4 * 1024 * 1024 || files.len() >= 128 {
-            return false;
-        }
-        let Ok(bytes) = fs::read(entry.path()) else {
-            return false;
-        };
-        files.insert(entry.file_name(), Sha256::digest(bytes));
-    }
-    let mut hash = Sha256::new();
-    for (name, digest) in files {
-        hash.update(name.as_encoded_bytes());
-        hash.update([0]);
-        hash.update(digest);
-    }
-    // Untouched static.files produced by cargo doc --no-deps on the seat
-    // toolchains. New or modified bundles are retained until recognized.
-    matches!(
-        hex::encode(hash.finalize()).as_str(),
-        "2779148b0cbae60c6338a918acae8febab364937c82ca91d6cfcec6c5417ac28" // rustdoc 1.98.1
-        | "bfa446e2b3a94ab6a0b1da704157f8e9e003caade0dfa97d46d3b0d2c09b40b0" // rustdoc 1.99.0
-    )
 }

@@ -274,6 +274,9 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         // review, PullMarkers::from_trusted passes TrustedComments::records().
         ("verdict_gate/independent.rs", "parses already-filtered records"),
         ("verdict_gate/independent/tests.rs", "test fixture"),
+        // #17488: synthetic second-review comment rows served by fake gh;
+        // the production reader (Gh::proof_comments) filters through TrustPolicy.
+        ("cli/pr_lease/second_review_tests.rs", "test fixture"),
         ("work_finder/step_item_tests.rs", "test fixture"),
         // #12900: `unreleased_hold_head` takes the PR's trusted bodies only; its
         // sole caller (`PullMarkers::from_trusted`) passes `TrustedComments::bodies()`.

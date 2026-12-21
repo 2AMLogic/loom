@@ -106,6 +106,7 @@ pub(super) fn run(request: Args) -> Result<i32> {
             env,
             child_env,
             stderr_file: None,
+            codex_stdout_id: None,
             command,
         },
         Some(&binding),
@@ -179,6 +180,7 @@ mod tests {
             env: vec![],
             child_env: vec![],
             stderr_file: None,
+            codex_stdout_id: None,
             command: vec![],
         };
         OpenCodeSeat {
@@ -209,6 +211,7 @@ mod tests {
             env: vec![],
             child_env: vec![],
             stderr_file: None,
+            codex_stdout_id: None,
             command: vec![],
         };
         let dir = tempfile::tempdir().unwrap();

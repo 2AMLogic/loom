@@ -264,7 +264,12 @@ fn a_shed_plain_read_fails_closed_and_a_shed_pin_launches_nothing() {
     let err = src.fetch(&pin("ee.md", EE_SHA)).unwrap_err();
     assert!(err.contains("could not resolve keys/instructions@"), "{err}");
     assert!(err.contains("loom-shed"), "{err}");
-    let err = read_raw(root.path(), "repos/keys/instructions/contents/ee.md?ref=x").unwrap_err();
+    let err = read_raw(
+        root.path(),
+        crate::forge_identity::ReadClass::Hygiene,
+        "repos/keys/instructions/contents/ee.md?ref=x",
+    )
+    .unwrap_err();
     assert!(err.contains("loom-shed"), "{err}");
     // #17448: a shed rubric-blob read is a failed lookup, never "not there".
     let err = src
@@ -676,7 +681,10 @@ fn the_head_content_read_is_booked_with_its_http_evidence() {
     use crate::role_runner::ratification_dispatch::read_raw;
     let endpoint = "repos/keys/instructions/contents/ee.md?ref=x";
     let (lines, argv) = plain_reads(|root| {
-        assert_eq!(read_raw(root, endpoint).unwrap(), "Review the key.");
+        assert_eq!(
+            read_raw(root, crate::forge_identity::ReadClass::Hygiene, endpoint).unwrap(),
+            "Review the key."
+        );
     });
     assert_measured(booked(&lines, "ratification.raw"), "git.read-objects");
     assert_eq!(
@@ -738,7 +746,8 @@ fn a_zero_exit_without_a_2xx_status_block_fails_closed() {
         let reader = dir.path().join("reader");
         std::fs::create_dir(&reader).unwrap();
         sink_lines_under(program, &reader, || {
-            let err = read_raw(dir.path(), endpoint).unwrap_err();
+            let err = read_raw(dir.path(), crate::forge_identity::ReadClass::Hygiene, endpoint)
+                .unwrap_err();
             assert!(err.contains("2xx HTTP status block"), "{name}: {err}");
         });
     }
@@ -765,7 +774,7 @@ fn a_truncated_response_is_an_error_but_an_empty_file_is_not() {
         let reader = dir.path().join("reader");
         std::fs::create_dir(&reader).unwrap();
         sink_lines_under(program, &reader, || {
-            let got = read_raw(dir.path(), endpoint);
+            let got = read_raw(dir.path(), crate::forge_identity::ReadClass::Hygiene, endpoint);
             if want_ok {
                 assert_eq!(got.as_deref(), Ok(""), "{name}");
             } else {
@@ -931,6 +940,64 @@ fn a_matching_target_rubric_follows_the_normal_path() {
             "{prompt}"
         );
     }
+}
+
+/// #17499: each dispatched key's rubric result leaves `dispatch` beside its
+/// outcome, for that key's `ratification_lane.key` span — the class, and on
+/// a mismatch both blobs — with a wire token per class; a key whose pinned
+/// instructions failed closed before the check, or that was not selected,
+/// carries none, so no class is invented for it.
+#[test]
+fn each_dispatched_key_keeps_its_rubric_result_and_an_unchecked_one_none() {
+    const STALE: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    assert_eq!(
+        [
+            RubricFound::Absent.wire(),
+            RubricFound::Match.wire(),
+            RubricFound::Mismatch {
+                target_blob: String::new(),
+                central_blob: String::new(),
+            }
+            .wire(),
+            RubricFound::Failed(String::new()).wire(),
+        ],
+        ["absent", "match", "mismatch", "failed"]
+    );
+
+    let mut src = Src::ok(Some(true));
+    src.set_target(Key::Ee, Ok(Some(STALE.into())));
+    src.set_target(Key::Market, Err("fixture shed reason".into()));
+    let (d, r) = run(&src, &pin("ee.md", EE_SHA), &pin("market.md", MKT_SHA));
+    assert_eq!(r.calls.len(), 2, "a failed check withholds nothing");
+    assert_eq!(
+        d.rubric(Key::Ee),
+        Some(&RubricFound::Mismatch {
+            target_blob: STALE.into(),
+            central_blob: EE_RUBRIC.into(),
+        })
+    );
+    assert!(matches!(d.rubric(Key::Market), Some(RubricFound::Failed(_))));
+
+    let mut src = Src::ok(Some(true));
+    src.set_target(Key::Ee, Ok(Some(EE_RUBRIC.into())));
+    let (d, _) = run(&src, &pin("ee.md", EE_SHA), &pin("market.md", MKT_SHA));
+    assert_eq!(d.rubric(Key::Ee), Some(&RubricFound::Match));
+    assert_eq!(d.rubric(Key::Market), Some(&RubricFound::Absent));
+
+    let mut src = Src::ok(Some(true));
+    src.files.insert("market.md".into(), Err("HTTP 404".into()));
+    let (d, r) = run(&src, &pin("ee.md", EE_SHA), &pin("market.md", MKT_SHA));
+    assert_eq!(r.calls.len(), 1);
+    assert_eq!(d.rubric(Key::Ee), Some(&RubricFound::Absent));
+    assert_eq!(d.rubric(Key::Market), None, "the check never ran for market");
+
+    let src = Src::ok(Some(true));
+    let mut r = Recorder::default();
+    let d =
+        dispatch(None, Some(&pin("market.md", MKT_SHA)), "owner/repo", HEAD, PR_REF, &src, &mut r);
+    assert_eq!(r.calls.len(), 1);
+    assert_eq!(d.rubric(Key::Ee), None, "not selected, not checked");
+    assert_eq!(d.rubric(Key::Market), Some(&RubricFound::Absent));
 }
 
 /// No `ratification/<key>-key/` tree in the PR's head: nothing to compare,

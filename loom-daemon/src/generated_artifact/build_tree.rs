@@ -21,8 +21,8 @@
 //!    directory with a Cargo cache tag or profile and only Cargo output.
 //!    Anything else — a `.rs` file, a `src/`, a symlink, a stray note —
 //!    fails the proof and the directory is kept as user work. The proof
-//!    checks files inside profile and rustdoc directories, and preserves
-//!    unrecognized tool or build-script output.
+//!    checks files inside profiles and preserves populated rustdoc output,
+//!    which can include edited or copied pages.
 //!
 //! Neither answer authorizes removing a worktree by itself. The `pr-<N>`
 //! classifier uses [`has_untracked_user_work`] only to stop proven build
@@ -54,8 +54,16 @@ const DISCOVERY_SKIP: &[&str] = &[".git", "node_modules", ".venv"];
 const CACHE_TAG: &str = "CACHEDIR.TAG";
 const RUSTDOC_FINGERPRINT: &str = ".rustdoc_fingerprint.json";
 
-/// Output directories cargo (or a cargo subcommand) owns at a target root.
-const TOOL_DIRS: &[&str] = &["package", "tmp", "nextest", "criterion", "llvm-cov-target"];
+/// Output namespaces Cargo or a subcommand can populate at a target root.
+/// A populated namespace can hold user files (including edited rustdoc pages).
+const TOOL_DIRS: &[&str] = &[
+    "doc",
+    "package",
+    "tmp",
+    "nextest",
+    "criterion",
+    "llvm-cov-target",
+];
 
 /// Directories inside a profile directory (`debug/`, `release/`, `<custom>/`).
 const PROFILE_SUBDIRS: &[&str] = &[".fingerprint", "build", "deps", "examples", "incremental"];
@@ -211,6 +219,10 @@ fn root_file(dir: &Path, name: &str) -> bool {
     }
 }
 
+fn empty_dir(path: &Path) -> bool {
+    fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
+}
+
 /// A target-triple directory can include profiles, docs and Cargo metadata.
 /// Its own cache tag or a proven profile establishes that Cargo wrote there.
 fn is_triple_dir(dir: &Path) -> bool {
@@ -228,7 +240,7 @@ fn is_triple_dir(dir: &Path) -> bool {
         has_cargo_output |= match entry.file_name().to_str() {
             Some(CACHE_TAG) if is_regular_marker(dir, CACHE_TAG) => true,
             Some(RUSTDOC_FINGERPRINT) if root_file(dir, RUSTDOC_FINGERPRINT) => false,
-            Some("doc") if file_type.is_dir() && contents::rustdoc_dir(&entry.path()) => false,
+            Some("doc") if file_type.is_dir() && empty_dir(&entry.path()) => false,
             Some(CACHE_TAG | RUSTDOC_FINGERPRINT | "doc") => return false,
             _ if file_type.is_dir() && is_profile_dir(&entry.path()) => true,
             _ => return false,
@@ -271,10 +283,7 @@ pub fn prove_build_tree(dir: &Path) -> Result<(), String> {
         } else if file_type.is_dir() {
             let path = entry.path();
             match name.as_str() {
-                "doc" => contents::rustdoc_dir(&path),
-                tool if TOOL_DIRS.contains(&tool) => {
-                    fs::read_dir(path).is_ok_and(|mut it| it.next().is_none())
-                }
+                tool if TOOL_DIRS.contains(&tool) => empty_dir(&path),
                 _ => is_profile_dir(&path) || is_triple_dir(&path),
             }
         } else {

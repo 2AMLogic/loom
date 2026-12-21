@@ -115,6 +115,9 @@ _has_symlink_ancestor_under() {
 # located relative to this file, so it resolves however this file is sourced.
 # shellcheck source=../../defaults/scripts/lib/install-metadata-json.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../../defaults/scripts/lib" && pwd)/install-metadata-json.sh"
+# Read the compatibility predicate from the dispatcher we ship (#17473).
+# shellcheck source=../../defaults/scripts/lib/guard-probes.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../../defaults/scripts/lib" && pwd)/guard-probes.sh"
 
 # _parse_installed_files <metadata_path>
 #   Prints the "installed_files" entries of an install-metadata.json as a
@@ -209,29 +212,12 @@ _emit_installed_files_manifest() {
   local internal_skip_paths
   internal_skip_paths="$(_read_loom_internal_skip_list "$defaults_dir")"
 
-  # Issue #4041: the vendored generic guard (hooks/guard-destructive-generic.sh)
-  # is NOT installed when the canonical Repo Skills guard is present in the
-  # target AND passes ALL THREE runtime probes the guard-destructive.sh
-  # dispatcher requires (#4894, #5916) — the rjwalters/repo#29 version marker,
-  # the `worktree-write-confinement` capability marker (proving the canonical
-  # guard actually implements the Loom-only Bash-tool write-confinement
-  # category, not just the unrelated repo#29 fix), AND the
-  # `--comment|--search` / `--arg|--argjson` capability markers (proving the
-  # canonical guard actually masks `gh --search`/`jq --arg`/`--argjson`
-  # quoted values, issue #5916). Requiring all three keeps this in lockstep
-  # with the dispatcher: a canonical guard missing any one of the three must
-  # NOT be treated as "vendored copy skippable" here, or the dispatcher's
-  # fallback would have nothing to fall back to. The manifest must reflect
-  # what is ACTUALLY installed, so the #3287 metadata reconciliation does not
-  # hard-fail on a file that was intentionally skipped, and uninstall does
-  # not chase it.
+  # The manifest skips the vendored guard when the canonical guard satisfies
+  # the shipped dispatcher (#4041, #17473). This keeps metadata reconciliation
+  # and uninstall aligned with the installed files (#3287).
   local _canonical_guard_present=false
   local _canonical_guard="${TARGET_PATH:-}/.claude/skills/repo/hooks/guard-destructive.sh"
-  if [[ -n "${TARGET_PATH:-}" && -r "$_canonical_guard" ]] \
-      && grep -q 'repo#29' "$_canonical_guard" 2>/dev/null \
-      && grep -q 'worktree-write-confinement' "$_canonical_guard" 2>/dev/null \
-      && grep -qF -- '--comment|--search' "$_canonical_guard" 2>/dev/null \
-      && grep -qF -- '--arg|--argjson' "$_canonical_guard" 2>/dev/null; then
+  if [[ -n "${TARGET_PATH:-}" ]] && _canonical_guard_compatible "$_canonical_guard"; then
     _canonical_guard_present=true
   fi
 
@@ -503,10 +489,17 @@ _verify_installed_tree() {
   # files it would check were already gone by the time anyone read it. Non-quiet
   # puts the '<file> -> <target>' list into the install log itself, while the
   # tree still exists. On the passing path it costs one extra summary line.
+  #
+  # Exit 6 is EXIT_DANGLING_LINKS in verify-install.sh. For other failures
+  # the status and the checker's output are the diagnostics available here.
   info "Checking intra-repo links in installed files..."
-  if ./.loom/scripts/verify-install.sh check-links; then
+  local links_status=0
+  ./.loom/scripts/verify-install.sh check-links || links_status=$?
+  if [[ "$links_status" -eq 0 ]]; then
     success "All intra-repo links resolve"
-  else
+  elif [[ "$links_status" -eq 6 ]]; then
     error "Some intra-repo links in installed files are dangling (listed above, as '<installed file> -> <unresolvable target>'). Re-run with LOOM_INSTALL_KEEP_WORKTREE=1 to keep the install worktree for inspection."
+  else
+    error "Link checker failed (exit $links_status): see the checker output above. Re-run with LOOM_INSTALL_KEEP_WORKTREE=1 to keep the install worktree for inspection."
   fi
 }

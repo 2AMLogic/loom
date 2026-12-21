@@ -58,6 +58,8 @@ const PREPARE_DEADLINE: Duration = Duration::from_secs(3);
 /// engine's `docker exec` round trip, short enough never to hold the end.
 const DRAIN_DEADLINE: Duration = Duration::from_secs(10);
 
+pub(crate) const DRAIN_FAILURE_PREFIX: &str = "session-exec: pick journal not relayed from ";
+
 /// One launch's pick journal: the host's file, and the copy its container
 /// writes.
 pub(super) struct Relay {
@@ -147,7 +149,7 @@ impl Relay {
         };
         pick_journal::append_relayed(&self.host, &stdout);
         if let Some(why) = failed {
-            eprintln!("session-exec: pick journal not relayed from {container} ({why})");
+            eprintln!("{DRAIN_FAILURE_PREFIX}{container} ({why})");
         }
     }
 }

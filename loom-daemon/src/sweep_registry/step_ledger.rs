@@ -410,17 +410,6 @@ impl SweepRegistry {
         escalation
     }
 
-    /// #16802: the inputs of issue `item`, for the Builder escalation
-    /// decision. A forge read: the callers that can run it with the registry
-    /// lock released.
-    pub(crate) fn step_inputs(
-        &self,
-        item: u32,
-    ) -> Option<crate::step_dispatch::glm_escalation::Inputs> {
-        let (gh_bin, root, slug) = self.open_pr_listing_target()?;
-        Some(crate::step_dispatch::glm_escalation::inputs_at(&gh_bin, &root, &slug, item))
-    }
-
     /// Drop the ledger's lapsed entries (each reaper tick).
     pub fn prune_step_ledger(&mut self) {
         self.step_ledger.prune(Utc::now());

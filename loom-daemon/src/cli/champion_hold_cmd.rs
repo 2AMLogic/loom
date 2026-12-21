@@ -314,8 +314,8 @@ impl ChampionHoldCommand {
 /// The ratification verb's stdout line; exits 3 on any failed read.
 fn ratification_line(t: &TargetArgs, root: &Path) -> String {
     use crate::champion_hold::ratification::{
-        decide, episode, notice_covers_reviews, scan, unreadable_candidates, Action, ChangedFile,
-        Comment, Config, Episode, Verdict, HOLD_MARKER,
+        decide, episode, notice_covers_reviews, scan_complete, Action, ChangedFile, Comment,
+        Config, Episode, Verdict, HOLD_MARKER,
     };
     let repo = t.repo();
     let fail = |what: &str| -> ! { unreadable("ratification", t.pr, what) };
@@ -358,14 +358,16 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
     // A candidate whose head content could not be read must fail closed
     // (#13932): exit 3, the documented read-failed path, even when other
     // files already hold — never a truncated `files=` list at rc=0.
-    if !unreadable_candidates(&files, &cfg).is_empty() {
-        fail("head content");
-    }
+    let verdict = scan_complete(&files, &cfg);
+    let (name, listed) = match &verdict {
+        Verdict::Clear => ("clear", "-".to_string()),
+        Verdict::Hold(paths) => ("hold", paths.join(",")),
+        Verdict::Unreadable(_) => fail("head content"),
+    };
     let policy = TrustPolicy::for_root(root);
     let records =
         trusted_comments(repo, t.pr, root, &policy).unwrap_or_else(|| fail("trusted comments"));
     let comments: Vec<Comment> = records.iter().filter_map(Comment::from_record).collect();
-    let verdict = scan(&files, &cfg);
     let action_for = |keys| decide(&verdict, &comments, &head, keys);
     let cols = key_cols(&pull, &head, t.pr, &records, |status| {
         // Check authors only if this rejection would otherwise route to Doctor.
@@ -421,19 +423,6 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
         &head,
         &crate::champion_hold::doctor_grant::block_id(&pull, t.pr),
     );
-    let (name, hit) = match &verdict {
-        Verdict::Clear => ("clear", Vec::new()),
-        Verdict::Hold(h) => ("hold", h.clone()),
-        // Normally gated by `unreadable_candidates` above (exit 3 before
-        // `scan` runs); if that gate ever stops preceding `scan`, degrade to
-        // the same reported refusal rather than panic the merge gate.
-        Verdict::Unreadable(_) => fail("head content"),
-    };
-    let listed = if hit.is_empty() {
-        "-".to_string()
-    } else {
-        hit.join(",")
-    };
     format!(
         "LOOM-CHAMPION-RATIFICATION verdict={name} action={} pr={} head={head} files={listed} \
          keys={} ee={} market={} ee_url={} market_url={} gate={} retry_pending={retry_pending} held={held} reviews={}",

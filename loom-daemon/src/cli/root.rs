@@ -794,6 +794,15 @@ pub enum Commands {
     /// ends or its PID is reused before the window closes.
     AllocatorProbe(super::allocator_probe::AllocatorProbeArgs),
 
+    /// Summarise a captured `allocator-probe` TSV by the daemon's age (issue
+    /// #16591): per-bucket medians and peaks of RSS, PSS and anonymous memory
+    /// in MiB beside the paired jemalloc counters, the change between the first
+    /// and the last post-warm-up bucket's RSS median against a tolerance, and
+    /// how much of the anonymous change sits in jemalloc's resident pages. The
+    /// warm-up is the daemon's first hour. Exits `6` over the tolerance, `3`
+    /// when the window is too short, interrupted or too thin to decide.
+    AllocatorReport(super::allocator_report::AllocatorReportArgs),
+
     /// Native port of `loom-cleanup` (Issue #4272): log archival, the only
     /// cleanup.py functionality that survived the daemon-brain retirement
     /// (#3396). Purely file-based; does not require a running daemon.
@@ -849,9 +858,10 @@ pub enum Commands {
         action: ForgeAction,
     },
 
-    /// Read-only ratification-lane inspection (#14834): `ratification-lane
-    /// status <PR>` names the effective ee/market key markers for a PR's
-    /// current head and flags superseded duplicates.
+    /// Ratification-lane inspection and the operator's key request:
+    /// `ratification-lane status <PR>` names the effective ee/market key
+    /// markers for a PR's current head and flags superseded duplicates
+    /// (#14834); `request <PR>` asks the lane to run the keys there (#17493).
     RatificationLane {
         #[command(subcommand)]
         action: super::ratification_lane_cmd::Action,
@@ -2500,6 +2510,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
             super::tmpfs_scratch_gc::handle_tmpfs_scratch_gc_command(staleness_secs, dry_run, json)
         }
         Commands::AllocatorProbe(args) => args.run(),
+        Commands::AllocatorReport(args) => args.run(),
         Commands::Cleanup { action } => handle_cleanup_command(action),
         Commands::RecoverOrphans {
             workspace,

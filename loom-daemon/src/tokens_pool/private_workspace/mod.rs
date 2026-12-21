@@ -33,6 +33,8 @@ pub(crate) mod seat_reclaim;
 #[cfg(test)]
 mod tests;
 pub mod transport;
+#[cfg(test)]
+mod unbound_mirror_tests;
 mod volume_usage;
 mod worker_setup;
 
@@ -55,7 +57,7 @@ pub use read_authority::{
 pub(crate) use repository::verify_alternates;
 pub use repository::WorkerCommand;
 pub(crate) use volume_usage::{
-    reader_image, SeatVolumeSamples, SeatVolumeUsage, SEAT_VOLUME_SAMPLE_INTERVAL,
+    reader_image, SeatVolumeSamples, SeatVolumeUsage, SEAT_VOLUME_PASS_BUDGET,
 };
 
 use anyhow::{bail, Context, Result};

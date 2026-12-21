@@ -25,9 +25,9 @@ pub(crate) fn cargo_tree(dir: &Path) {
     write(&dir.join("CACHEDIR.TAG"), SIG.as_bytes());
     write(&dir.join(".rustc_info.json"), RUSTC_INFO.as_bytes());
     write(&dir.join("debug/.fingerprint/x-1234567890abcdef/lib-x"), b"1234567890abcdef");
-    let mut archive = vec![7u8; 4096];
-    archive[..8].copy_from_slice(b"!<arch>\n");
-    write(&dir.join("debug/deps/libx-1.rlib"), &archive);
+    let mut metadata = vec![7u8; 4096];
+    metadata[..5].copy_from_slice(b"rust\0");
+    write(&dir.join("debug/deps/libx-1.rmeta"), &metadata);
     fs::create_dir_all(dir.join("debug/build")).unwrap();
     write(&dir.join("debug/incremental/x-1/s-1/dep-graph.bin"), b"RSIC");
     write(&dir.join("debug/.cargo-lock"), b"");
@@ -39,8 +39,7 @@ pub(crate) fn cargo_tree(dir: &Path) {
         b"1234567890abcdef",
     );
     write(&dir.join("x86_64-unknown-linux-gnu/release/deps/liby-1.rmeta"), b"rust\0");
-    write(&dir.join("doc/crates.js"), br#"window.ALL_CRATES = ["x"];"#);
-    write(&dir.join("doc/x/index.html"), RUSTDOC_HTML);
+    fs::create_dir_all(dir.join("doc")).unwrap();
 }
 
 /// A tagged directory carrying user-authored source beside cargo output.
@@ -167,7 +166,7 @@ fn proof_accepts_only_cargo_layout() {
 }
 
 #[test]
-fn proof_accepts_cargo_documentation_and_explicit_target_layouts() {
+fn proof_accepts_target_layouts_and_preserves_populated_doc_directories() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let triple = root.join("x86_64-unknown-linux-gnu");
@@ -187,7 +186,8 @@ fn proof_accepts_cargo_documentation_and_explicit_target_layouts() {
     write(&triple.join(".rustdoc_fingerprint.json"), rustdoc_fingerprint);
     write(&triple.join("doc/crates.js"), br#"window.ALL_CRATES = ["x"];"#);
     write(&triple.join("doc/x/index.html"), RUSTDOC_HTML);
-    assert_eq!(prove_build_tree(root), Ok(()));
+    assert!(prove_build_tree(root).is_err());
+    fs::remove_dir_all(triple.join("doc")).unwrap();
 
     // A forged or malformed tag is not evidence, even beside a profile.
     write(&triple.join("CACHEDIR.TAG"), b"not a cache tag");
@@ -197,7 +197,7 @@ fn proof_accepts_cargo_documentation_and_explicit_target_layouts() {
 }
 
 #[test]
-fn rustdoc_output_is_recognized_and_an_extra_or_edited_asset_keeps_it() {
+fn populated_rustdoc_output_is_retained() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("target");
     let source = tmp.path().join("example.rs");
@@ -211,20 +211,7 @@ fn rustdoc_output_is_recognized_and_an_extra_or_edited_asset_keeps_it() {
         .output()
         .unwrap();
     assert!(produced.status.success(), "{}", String::from_utf8_lossy(&produced.stderr));
-    assert_eq!(prove_build_tree(&root), Ok(()));
-
-    let notes = doc.join("field-notes.md");
-    write(&notes, b"unpublished");
-    assert!(prove_build_tree(&root).is_err());
-    fs::remove_file(notes).unwrap();
-    let asset = fs::read_dir(doc.join("static.files"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    write(&asset, b"unpublished edit to a shipped resource");
-    assert!(prove_build_tree(&root).is_err());
+    assert!(prove_build_tree(&root).unwrap_err().contains("`doc`"));
 }
 
 #[test]

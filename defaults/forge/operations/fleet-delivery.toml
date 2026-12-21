@@ -63,6 +63,9 @@ unknowns = [
 notes = "The qualified identity (provider + origin host + login) is what distinguishes two accounts with the same slug on different forges."
 [[operation.callers]]
 kind = "rust"
+path = "loom-daemon/src/cli/ratification_lane_cmd.rs"
+[[operation.callers]]
+kind = "rust"
 path = "loom-daemon/src/forge_identity.rs"
 [[operation.callers]]
 kind = "rust"
