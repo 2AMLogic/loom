@@ -164,15 +164,8 @@ struct MessageUsage {
 /// attributes tokens to — is keyed on its role.
 #[must_use]
 pub fn slash_command_role(first_user_text: &str) -> Option<String> {
-    const NAME_OPEN: &str = "<command-name>/loom:";
-    let at = first_user_text.find(NAME_OPEN)?;
-    let rest = &first_user_text[at + NAME_OPEN.len()..];
-    let name = rest
-        .split('<')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let (raw_name, _) = crate::transcript_tokens::extract_loom_invocation(first_user_text)?;
+    let name = raw_name.trim().to_ascii_lowercase();
     ROLE_KEYWORDS.contains(&name.as_str()).then_some(name)
 }
 
@@ -227,13 +220,7 @@ pub fn attribute_role(first_user_text: &str) -> Option<String> {
 /// attribution is worse than an absent one for cost reporting.
 #[must_use]
 pub fn attribute_issue(first_user_text: &str) -> Option<i32> {
-    const ARGS_OPEN: &str = "<command-args>";
-    if !first_user_text.contains("<command-name>/loom:") {
-        return None;
-    }
-    let at = first_user_text.find(ARGS_OPEN)?;
-    let args = &first_user_text[at + ARGS_OPEN.len()..];
-    let args = args.split("</command-args>").next().unwrap_or(args);
+    let (_, args) = crate::transcript_tokens::extract_loom_invocation(first_user_text)?;
     args.split_whitespace().next()?.parse::<i32>().ok()
 }
 

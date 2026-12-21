@@ -58,7 +58,7 @@
 //! subscription, no queue file, no HTTP client construction, zero syscalls —
 //! whenever the resolved config is disabled or under-configured (no OTLP
 //! exporter, no endpoint, no credential). This is the same "disabled means
-//! truly inert" contract [`crate::safehouse::spawn_sink`] and
+//! truly inert" contract [`crate::safehouse::spawn_merge_reporter`] and
 //! [`crate::idle_exit::spawn_task`]'s callers already rely on.
 //!
 //! # Read-only invariant
@@ -96,6 +96,7 @@ pub mod hold_transition;
 mod ingest_key;
 pub mod lane_wait;
 pub mod lifecycle;
+pub mod llm_account;
 pub mod llm_billing;
 pub mod loss_ledger;
 pub mod ops;
@@ -151,19 +152,39 @@ pub const ENDPOINT_ENV: &str = "LOOM_OBSERVABILITY_ENDPOINT";
 pub const INGEST_KEY_FILE_ENV: &str = "LOOM_OBSERVABILITY_INGEST_KEY_FILE";
 /// `observability.batchSize` env override.
 pub const BATCH_SIZE_ENV: &str = "LOOM_OBSERVABILITY_BATCH_SIZE";
+/// `observability.maxBatchBytes` and per-exporter byte-limit env override.
+pub const MAX_BATCH_BYTES_ENV: &str = "LOOM_OBSERVABILITY_MAX_BATCH_BYTES";
 /// `observability.flushIntervalSecs` env override.
 pub const FLUSH_INTERVAL_SECS_ENV: &str = "LOOM_OBSERVABILITY_FLUSH_INTERVAL_SECS";
 /// `observability.queueCapacity` env override.
 pub const QUEUE_CAPACITY_ENV: &str = "LOOM_OBSERVABILITY_QUEUE_CAPACITY";
 /// `observability.exporter` env override (#4858) — `"https"` or `"otlp"`.
 pub const EXPORTER_ENV: &str = "LOOM_OBSERVABILITY_EXPORTER";
+/// `observability.seatVolumeSampleIntervalSecs` env override (#17497).
+pub const SEAT_VOLUME_SAMPLE_INTERVAL_SECS_ENV: &str =
+    "LOOM_OBSERVABILITY_SEAT_VOLUME_SAMPLE_INTERVAL_SECS";
 
-/// Default batch size (envelopes per HTTP POST) when unset at every tier.
+/// Default number of queued envelopes considered per flush.
 pub const DEFAULT_BATCH_SIZE: usize = 50;
+/// Default maximum bytes of encoded OTLP JSON per HTTP POST.
+pub const DEFAULT_MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 /// Default flush interval when unset at every tier.
 pub const DEFAULT_FLUSH_INTERVAL_SECS: u64 = 30;
 /// Default queue capacity when unset at every tier.
 pub const DEFAULT_QUEUE_CAPACITY: usize = 2000;
+/// Default `observability.seatVolumeSampleIntervalSecs` (#17497): one
+/// private workspace volume walk every 15 minutes. A walk reads for at most
+/// the sampler's pass budget, so its scheduled share of the disk is at most
+/// a fifth of the time.
+pub const DEFAULT_SEAT_VOLUME_SAMPLE_INTERVAL_SECS: u64 = 15 * 60;
+/// The shortest accepted cadence: a pass may read for its whole budget, so a
+/// faster timer would only tick while that pass is still running and would
+/// scan tightly whenever a pass fails at once.
+pub const MIN_SEAT_VOLUME_SAMPLE_INTERVAL_SECS: u64 =
+    crate::tokens_pool::private_workspace::SEAT_VOLUME_PASS_BUDGET.as_secs();
+/// The longest accepted cadence: with one seat measured per pass, a slower
+/// rotation leaves the host total incomplete for days.
+pub const MAX_SEAT_VOLUME_SAMPLE_INTERVAL_SECS: u64 = 24 * 60 * 60;
 /// How often the collector samples `tokens.snapshot` / `host.health` — not
 /// operator-tunable in this issue's config surface (only the six documented
 /// `observability.*` keys are), so this is a fixed, generous cadence.
@@ -178,6 +199,7 @@ pub struct ObservabilityConfig {
     pub endpoint: Option<String>,
     pub ingest_key_file: Option<String>,
     pub batch_size: Option<usize>,
+    pub max_batch_bytes: Option<usize>,
     pub flush_interval_secs: Option<u64>,
     pub queue_capacity: Option<usize>,
     /// Raw `observability.exporter` string, resolved by [`resolve_exporters`]
@@ -201,6 +223,11 @@ pub struct ObservabilityConfig {
     /// `observability.otlp_failure_window_minutes`: the no-success window
     /// after which OTLP export is `failing` (default 15).
     pub otlp_failure_window_minutes: Option<u64>,
+    /// Raw `observability.seatVolumeSampleIntervalSecs` (#17497): seconds
+    /// between private workspace volume walks. Kept unparsed beyond the
+    /// integer so `resolve_seat_volume_sample_interval` can name an
+    /// out-of-range value in its warning.
+    pub seat_volume_sample_interval_secs: Option<u64>,
 }
 
 /// One raw `observability.exporters` entry as parsed from config (Issue
@@ -209,6 +236,7 @@ pub struct ObservabilityConfig {
 /// posture) plus an optional per-exporter endpoint override.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawExporterEntry {
+    pub max_batch_bytes: Option<usize>,
     pub kind: String,
     /// Per-exporter endpoint; `None` ⇒ this entry uses the shared
     /// `observability.endpoint`.
@@ -224,6 +252,7 @@ pub struct RawExporterEntry {
 /// per-entry endpoint override carried through.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExporterEntry {
+    pub max_batch_bytes: usize,
     pub kind: ExporterKind,
     /// Per-exporter endpoint override; `None` ⇒ use the shared
     /// `observability.endpoint`.
@@ -298,6 +327,7 @@ pub fn read_config(root: &Path) -> ObservabilityConfig {
             .and_then(serde_json::Value::as_u64)
             .and_then(|v| usize::try_from(v).ok())
             .filter(|v| *v > 0),
+        max_batch_bytes: block.get("maxBatchBytes").and_then(positive_json_usize),
         flush_interval_secs: block
             .get("flushIntervalSecs")
             .and_then(serde_json::Value::as_u64)
@@ -326,7 +356,16 @@ pub fn read_config(root: &Path) -> ObservabilityConfig {
             .iter()
             .find_map(|k| block.get(*k))
             .and_then(serde_json::Value::as_u64),
+        seat_volume_sample_interval_secs: block
+            .get("seatVolumeSampleIntervalSecs")
+            .and_then(serde_json::Value::as_u64),
     }
+}
+
+fn positive_json_usize(value: &serde_json::Value) -> Option<usize> {
+    usize::try_from(value.as_u64()?)
+        .ok()
+        .filter(|value| *value > 0)
 }
 
 /// Parse the `observability.exporters` array (Issue #8756). Each element is
@@ -342,6 +381,7 @@ fn parse_raw_exporters(value: &serde_json::Value) -> Option<Vec<RawExporterEntry
         .iter()
         .filter_map(|entry| match entry {
             serde_json::Value::String(kind) => Some(RawExporterEntry {
+                max_batch_bytes: None,
                 kind: kind.clone(),
                 endpoint: None,
                 headers_file: None,
@@ -360,6 +400,7 @@ fn parse_raw_exporters(value: &serde_json::Value) -> Option<Vec<RawExporterEntry
                     .find_map(|key| fields.get(*key))
                     .map(|value| value.as_str().unwrap_or_default().to_string());
                 Some(RawExporterEntry {
+                    max_batch_bytes: fields.get("maxBatchBytes").and_then(positive_json_usize),
                     kind,
                     endpoint,
                     headers_file,
@@ -431,6 +472,44 @@ pub fn resolve_queue_capacity(config: &ObservabilityConfig) -> usize {
         .filter(|v: &usize| *v > 0)
         .or(config.queue_capacity)
         .unwrap_or(DEFAULT_QUEUE_CAPACITY)
+}
+
+/// **env > config > default** ([`DEFAULT_SEAT_VOLUME_SAMPLE_INTERVAL_SECS`])
+/// for the private workspace volume walk cadence (#17497).
+///
+/// A value is usable only as whole seconds within
+/// [`MIN_SEAT_VOLUME_SAMPLE_INTERVAL_SECS`]..=[`MAX_SEAT_VOLUME_SAMPLE_INTERVAL_SECS`].
+/// An unusable value is named in a warning and gives way to the next tier, so
+/// a typo can neither stop the walks nor run them back to back.
+#[must_use]
+pub fn resolve_seat_volume_sample_interval(config: &ObservabilityConfig) -> Duration {
+    let usable = |secs: u64| {
+        (MIN_SEAT_VOLUME_SAMPLE_INTERVAL_SECS..=MAX_SEAT_VOLUME_SAMPLE_INTERVAL_SECS)
+            .contains(&secs)
+            .then(|| Duration::from_secs(secs))
+    };
+    let default = || Duration::from_secs(DEFAULT_SEAT_VOLUME_SAMPLE_INTERVAL_SECS);
+    if let Some(raw) = env_nonempty(SEAT_VOLUME_SAMPLE_INTERVAL_SECS_ENV) {
+        if let Some(interval) = raw.parse::<u64>().ok().and_then(usable) {
+            return interval;
+        }
+        log::warn!(
+            "observability: {SEAT_VOLUME_SAMPLE_INTERVAL_SECS_ENV}={raw:?} is not a whole number of \
+             seconds from {MIN_SEAT_VOLUME_SAMPLE_INTERVAL_SECS} to \
+             {MAX_SEAT_VOLUME_SAMPLE_INTERVAL_SECS} — ignoring it"
+        );
+    }
+    match config.seat_volume_sample_interval_secs {
+        Some(secs) => usable(secs).unwrap_or_else(|| {
+            log::warn!(
+                "observability: seatVolumeSampleIntervalSecs={secs} is not a whole number of seconds \
+                 from {MIN_SEAT_VOLUME_SAMPLE_INTERVAL_SECS} to \
+                 {MAX_SEAT_VOLUME_SAMPLE_INTERVAL_SECS} — using the default"
+            );
+            default()
+        }),
+        None => default(),
+    }
 }
 
 // ============================================================================
@@ -592,12 +671,15 @@ pub fn global_export_queue_stats(
         .map(|map| {
             map.iter()
                 .map(|(name, queue)| {
+                    let rewrites = queue.journal_rewrite_stats();
                     (
                         name.clone(),
                         crate::telemetry::kinds::host_export::QueueStats {
                             depth: u64::try_from(queue.len()).unwrap_or(u64::MAX),
                             dropped_total: queue.dropped_total(),
                             dropped_by_reason: queue.dropped_by_reason(),
+                            journal_rewrites: rewrites.rewrites,
+                            journal_rewrite_bytes: rewrites.bytes,
                         },
                     )
                 })
@@ -628,6 +710,7 @@ pub fn global_export_queue_stats(
 pub fn resolve_exporters(config: &ObservabilityConfig) -> Vec<ExporterEntry> {
     let raw: Vec<RawExporterEntry> = if let Some(env) = env_nonempty(EXPORTER_ENV) {
         vec![RawExporterEntry {
+            max_batch_bytes: None,
             kind: env,
             endpoint: None,
             headers_file: None,
@@ -639,12 +722,14 @@ pub fn resolve_exporters(config: &ObservabilityConfig) -> Vec<ExporterEntry> {
             .exporter
             .iter()
             .map(|singular| RawExporterEntry {
+                max_batch_bytes: None,
                 kind: singular.clone(),
                 endpoint: None,
                 headers_file: None,
             })
             .collect()
     };
+    let env_max_batch_bytes = crate::env_flag::env_positive(MAX_BATCH_BYTES_ENV);
     let mut resolved: Vec<ExporterEntry> = Vec::with_capacity(raw.len());
     for entry in raw {
         match ExporterKind::parse_lenient(&entry.kind) {
@@ -657,6 +742,10 @@ pub fn resolve_exporters(config: &ObservabilityConfig) -> Vec<ExporterEntry> {
                     );
                 } else {
                     resolved.push(ExporterEntry {
+                        max_batch_bytes: env_max_batch_bytes
+                            .or(entry.max_batch_bytes.filter(|value| *value > 0))
+                            .or(config.max_batch_bytes.filter(|value| *value > 0))
+                            .unwrap_or(DEFAULT_MAX_BATCH_BYTES),
                         kind,
                         endpoint: entry.endpoint,
                         headers_file: entry.headers_file,
@@ -901,6 +990,7 @@ pub fn spawn_task(
     let batch_size = resolve_batch_size(config);
     let flush_interval = Duration::from_secs(resolve_flush_interval_secs(config));
     let capacity = resolve_queue_capacity(config);
+    let seat_volume_interval = resolve_seat_volume_sample_interval(config);
     let exporter_names = entries
         .iter()
         .map(|entry| entry.kind.name())
@@ -908,8 +998,10 @@ pub fn spawn_task(
         .join(", ");
     log::info!(
         "observability: enabled (exporters=[{exporter_names}], endpoint={shared_endpoint:?}, \
-         batch_size={batch_size}, flush_interval={}s, queue_capacity={capacity})",
-        flush_interval.as_secs()
+         batch_size={batch_size}, flush_interval={}s, queue_capacity={capacity}, \
+         seat_volume_interval={}s)",
+        flush_interval.as_secs(),
+        seat_volume_interval.as_secs()
     );
 
     // Per-exporter construction (Issue #8756): each planned entry opens its
@@ -942,10 +1034,11 @@ pub fn spawn_task(
                 // `misconfigured` detail (path and line only). The ingest key
                 // is `None` when no surviving entry needed one (#11555): the
                 // file's headers are then this entry's whole authentication.
-                match otlp::OtlpExporter::with_headers_file(
+                match otlp::OtlpExporter::with_max_batch_bytes(
                     endpoint.clone(),
                     ingest_key.clone(),
                     entry.headers_file.as_deref(),
+                    entry.max_batch_bytes,
                 ) {
                     Ok(exporter) => sender::spawn_task(
                         queue.clone(),
@@ -1025,19 +1118,6 @@ pub fn spawn_task(
     // start an exporter, least of all the managed HTTPS one.
     session_output::register_sink(otlp_queues.clone(), &host_id);
     ops_handles.extend(session_output::spawn_task(bus, workspace_root.clone()));
-    // `eta.dispatch_eligibility` (#12790): the dispatcher's schedulability
-    // decision per waiting ready item, OTLP-only, sampled by the collector
-    // below on the same cadence as `queue.snapshot`.
-    dispatch_eligibility::register_sink(otlp_queues.clone(), &host_id);
-    // `eta.dispatch_state` (#12918): each classified item's dispatch gate and
-    // its release time, OTLP-only, emitted by the step driver's tick.
-    dispatch_state::register_sink(otlp_queues.clone(), &host_id);
-    // `eta.stage_occupancy` (#12866): the pre-ready stage occupancy gauge,
-    // OTLP-only, sampled by the collector on the same cadence.
-    stage_occupancy::register_sink(otlp_queues.clone(), &host_id);
-    // `eta.stage_entry` (#12869): arrivals diffed from the step driver's
-    // per-tick discovery snapshot, OTLP-only.
-    stage_entry_fact::register_sink(otlp_queues.clone(), &host_id);
     if let Some(sink) = ops::sink_for_otlp_queues(otlp_queues, &host_id) {
         ops::register_global_ops_sink(sink);
         // Slot turnaround (#8929): a bus subscriber, OTLP-only like the sink.
@@ -1047,6 +1127,9 @@ pub fn spawn_task(
         ops_handles.push(ops::liveness::spawn_task());
         // IPC request latency by kind (#10765), on its own ticker too.
         ops_handles.push(ops::ipc_latency::spawn_task());
+        // OpenCode `bootstrapping`→`init` from every `opencode.log` on the
+        // host (#16377), on its own ticker for the same reason.
+        ops_handles.push(ops::bootstrap::spawn_task());
     }
     // `daemon.start` (#11197): exactly one lifecycle record per process,
     // offered once the exporters are up — every disabled/under-configured
@@ -1070,7 +1153,10 @@ pub fn spawn_task(
         fanout,
         workspace_root,
         host_id.clone(),
-        SNAPSHOT_INTERVAL,
+        collector::Cadences {
+            snapshot: SNAPSHOT_INTERVAL,
+            seat_volume: seat_volume_interval,
+        },
         daemon_started_at,
         workspace_pool,
     );

@@ -226,8 +226,8 @@ fn a_passed_through_gh_listing_journals_its_rows() {
     assert_eq!(gh_listing_rows("search", "{\"number\":1}"), None, "an object is not rows");
 }
 
-/// #11906: a step's journal, named by its sweep id, drains through the same
-/// `take` a role tick uses once the step's end adopts it on its thread.
+/// #11906: a step's journal drains through the same `take` a role tick uses
+/// once the step's end adopts it on its thread.
 #[test]
 fn an_adopted_step_journal_drains_like_a_role_ticks() {
     let dir = tempfile::tempdir().unwrap();
@@ -241,7 +241,26 @@ fn an_adopted_step_journal_drains_like_a_role_ticks() {
     assert!(got.read);
     assert_eq!(got.entries.len(), 1);
     assert!(!path.exists(), "drained");
-    assert!(step_path("step-judge-7-1").ends_with("step-step-judge-7-1.jsonl"));
+    assert!(step_path(root, "step-judge-7-1")
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .ends_with("-step-judge-7-1.jsonl"));
+}
+
+#[test]
+fn step_journal_uses_the_same_root_for_the_checkout_and_its_linked_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let gitdir = root.join(".git/worktrees/issue-42");
+    let worktree = dir.path().join("worktree");
+    std::fs::create_dir_all(&gitdir).unwrap();
+    std::fs::create_dir_all(root.join(".loom")).unwrap();
+    std::fs::create_dir(&worktree).unwrap();
+    std::fs::write(worktree.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+
+    let sweep = "step-champion_merge-42-1";
+    assert_eq!(step_path(&root, sweep), step_path(&worktree, sweep));
 }
 
 #[test]
@@ -272,4 +291,72 @@ fn dispatch_journals_the_pr_queue_only_for_a_journaled_pr_role() {
         record_queue_with(&cmd, role, |_| rows());
     }
     assert_eq!(queue_entries(&journal), 3);
+}
+
+/// #17083: the host half of the session relay appends what a container
+/// journaled — complete lines that decode as entries, nothing else, in
+/// order, after whatever the host already holds, and never past the cap.
+#[test]
+fn relayed_lines_append_complete_decoding_entries_in_order_under_the_cap() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = dir.path().join("j.jsonl");
+    let line = |entry: &JournalEntry| format!("{}\n", serde_json::to_string(entry).unwrap());
+    let review = JournalEntry::Reviewed {
+        at: Utc::now(),
+        number: 31,
+        head_sha: "aaa111".to_string(),
+    };
+    let verdict = JournalEntry::Applied {
+        at: Utc::now(),
+        number: 31,
+        is_pr: true,
+        action: "approved".to_string(),
+        by: VERDICT_LABELS_BY.to_string(),
+        head_sha: Some("aaa111".to_string()),
+    };
+
+    // Nothing that decodes: nothing appended, and no file appears.
+    assert_eq!(append_relayed(&host, b"not json\n{"), 0);
+    assert!(!host.exists());
+    // An empty read-back (the run journaled nothing).
+    assert_eq!(append_relayed(&host, b""), 0);
+    assert!(!host.exists());
+
+    // A line that does not decode and a torn tail are dropped; the rest
+    // keeps its order.
+    let mut raw = format!("{}garbage\n{}", line(&review), line(&verdict));
+    raw.push_str("{\"kind\":\"applied\",\"at\":\"2026");
+    assert_eq!(append_relayed(&host, raw.as_bytes()), 2);
+    assert_eq!(
+        parse(&std::fs::read_to_string(&host).unwrap()),
+        [review.clone(), verdict.clone()]
+    );
+    assert_eq!(
+        std::fs::metadata(&host).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "a relayed journal is as private as a written one"
+    );
+    // A later relay appends after what the host already holds.
+    assert_eq!(append_relayed(&host, line(&review).as_bytes()), 1);
+    assert_eq!(
+        parse(&std::fs::read_to_string(&host).unwrap()),
+        [review.clone(), verdict, review.clone()]
+    );
+
+    // The cap is the writers': whole lines that fit, then a stop.
+    for (room, expected) in [
+        (0, 0),
+        (line(&review).len() as u64 - 1, 0),
+        (line(&review).len() as u64, 1),
+        (u64::MAX, 2),
+    ] {
+        let capped = dir.path().join(format!("capped-{room}.jsonl"));
+        std::fs::write(&capped, vec![b'x'; MAX_JOURNAL_BYTES.saturating_sub(room) as usize])
+            .unwrap();
+        let both = format!("{}{}", line(&review), line(&review));
+        assert_eq!(append_relayed(&capped, both.as_bytes()), expected, "room {room}");
+        assert!(std::fs::metadata(&capped).unwrap().len() <= MAX_JOURNAL_BYTES, "room {room}");
+    }
 }

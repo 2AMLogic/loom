@@ -102,9 +102,7 @@ pub fn base_ref(worktree: &Path, base: Option<&str>) -> String {
     if let Some(b) = base.map(str::trim).filter(|b| !b.is_empty()) {
         return format!("origin/{}", b.trim_start_matches("origin/"));
     }
-    git(worktree, &["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"])
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    crate::git_utils::remote_head_short(worktree, "origin")
         .unwrap_or_else(|| "origin/main".to_string())
 }
 

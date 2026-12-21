@@ -41,11 +41,15 @@ use crate::merge_pr::checks_failure::{self, Verdict as RequiredVerdict};
 
 /// Conclusions that count as success for a `completed` check-run (gh's
 /// `pass` and `skipping` buckets).
-const SUCCESS_CONCLUSIONS: [&str; 3] = ["success", "neutral", "skipped"];
+pub(crate) const SUCCESS_CONCLUSIONS: [&str; 3] = ["success", "neutral", "skipped"];
 
 /// One failing check, as printed on stderr after a `RED` sentinel:
-/// `<name>\t<html_url>\t<run_id>` so `gh run view <run_id> --log-failed`
-/// works directly. `run_id` is `-` for a non-Actions check or a legacy status.
+/// `<name>\t<html_url>\t<run_id>`, so the failing job's log is one read away
+/// whether or not the run has finished: `gh run view <run_id> --log-failed`
+/// once it has, `GET …/actions/runs/<run_id>/jobs` then
+/// `GET …/actions/jobs/<job_id>/logs` while it is still going (an Actions
+/// `html_url` ends in `/runs/<run_id>/job/<job_id>`). `run_id` is `-` for a
+/// non-Actions check or a legacy status, which neither read can address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failed {
     pub name: String,
@@ -54,7 +58,7 @@ pub struct Failed {
 }
 
 /// One poll's classified rollup.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Rollup {
     /// Rows the forge reported (check-runs plus legacy statuses).
     pub total: u64,
@@ -95,6 +99,24 @@ impl Rollup {
     pub fn blocking_cancelled(&self) -> Vec<String> {
         without_authorization(&self.cancelled)
     }
+
+    /// Whether a `Red` on `failing` waits under `--settle-red` while
+    /// anything is pending (#12011, #15946): a failing check whose job no
+    /// Actions read can address — `run_id` `-` (a non-Actions check, a legacy
+    /// status, an unparseable `details_url`), or no detail row at all — fails
+    /// closed to the rule before the 2026-11-30 ruling. A failing check with
+    /// a run id never waits: its completed job's log is readable through
+    /// `GET …/actions/jobs/<job_id>/logs` while its run (or any other) is
+    /// still going.
+    #[must_use]
+    fn holds_red(&self, failing: &[String]) -> bool {
+        failing.iter().any(|name| {
+            self.failed_detail
+                .iter()
+                .find(|f| f.name == *name)
+                .is_none_or(|f| f.run_id == "-")
+        })
+    }
 }
 
 /// `names` minus [`REQUIRED_CHECK_CONTEXT`] (#12552).
@@ -115,36 +137,7 @@ pub fn without_authorization(names: &[String]) -> Vec<String> {
 /// A human-readable reason when either payload is outside the contract — the
 /// caller turns it into `LOOM-CHECKS-ERROR`, never a settled verdict.
 pub fn fold(check_runs: &Value, status: &Value) -> Result<Rollup, String> {
-    let mut rows: Vec<Value> = match check_runs.get("check_runs") {
-        Some(Value::Array(a)) => a.clone(),
-        _ => return Err("unreadable: `check_runs` is missing or not an array".to_string()),
-    };
-    let runs_total = check_runs
-        .get("total_count")
-        .and_then(Value::as_u64)
-        .ok_or("unreadable: check-runs `total_count` is missing or not an integer")?;
-    let statuses: Vec<Value> = match status.get("statuses") {
-        Some(Value::Array(a)) => a.clone(),
-        None | Some(Value::Null) => Vec::new(),
-        Some(_) => return Err("unreadable: `statuses` is not an array".to_string()),
-    };
-    // A legacy status becomes a synthetic check-run row, so ONE classifier
-    // answers for both sources (gh pr checks shows both side by side).
-    for s in &statuses {
-        let state = s.get("state").and_then(Value::as_str).unwrap_or("");
-        let (st, conclusion) = match state {
-            "success" => ("completed", json!("success")),
-            "failure" | "error" => ("completed", json!("failure")),
-            _ => ("in_progress", Value::Null),
-        };
-        rows.push(json!({
-            "name": s.get("context").cloned().unwrap_or(Value::Null),
-            "status": st,
-            "conclusion": conclusion,
-            "details_url": s.get("target_url").cloned().unwrap_or(Value::Null),
-        }));
-    }
-    let total = runs_total + statuses.len() as u64;
+    let (rows, total) = combined_rows(check_runs, status)?;
     let doc = json!({ "total_count": total, "check_runs": rows });
     let rollup =
         check_runs_rollup::classify(&doc.to_string()).map_err(|r| format!("unreadable: {r}"))?;
@@ -190,11 +183,58 @@ fn conclusion_of(row: &Value) -> Option<&str> {
     row.get("conclusion").and_then(Value::as_str)
 }
 
+/// The per-row view of one poll's payloads: every check-run row plus one
+/// synthetic row per legacy commit status (so ONE classifier answers for both
+/// sources), and the total a rollup counts them under. Extracted from
+/// [`fold`] so the ci-gate update path (#14813) can extract per-name failure
+/// signatures from the same rows the rollup classified — the two can never
+/// disagree about what a row is.
+///
+/// # Errors
+///
+/// Same shape contract as [`fold`]: a human-readable reason when either
+/// payload is outside it.
+pub(crate) fn combined_rows(
+    check_runs: &Value,
+    status: &Value,
+) -> Result<(Vec<Value>, u64), String> {
+    let mut rows: Vec<Value> = match check_runs.get("check_runs") {
+        Some(Value::Array(a)) => a.clone(),
+        _ => return Err("unreadable: `check_runs` is missing or not an array".to_string()),
+    };
+    let runs_total = check_runs
+        .get("total_count")
+        .and_then(Value::as_u64)
+        .ok_or("unreadable: check-runs `total_count` is missing or not an integer")?;
+    let statuses: Vec<Value> = match status.get("statuses") {
+        Some(Value::Array(a)) => a.clone(),
+        None | Some(Value::Null) => Vec::new(),
+        Some(_) => return Err("unreadable: `statuses` is not an array".to_string()),
+    };
+    // A legacy status becomes a synthetic check-run row, so ONE classifier
+    // answers for both sources (gh pr checks shows both side by side).
+    for s in &statuses {
+        let state = s.get("state").and_then(Value::as_str).unwrap_or("");
+        let (st, conclusion) = match state {
+            "success" => ("completed", json!("success")),
+            "failure" | "error" => ("completed", json!("failure")),
+            _ => ("in_progress", Value::Null),
+        };
+        rows.push(json!({
+            "name": s.get("context").cloned().unwrap_or(Value::Null),
+            "status": st,
+            "conclusion": conclusion,
+            "details_url": s.get("target_url").cloned().unwrap_or(Value::Null),
+        }));
+    }
+    Ok((rows, runs_total + statuses.len() as u64))
+}
+
 /// A row that is a failure verdict about the commit: `failure` /
 /// `timed_out` / `action_required` (as the classifier reads them, settled or
 /// not), or a settled row with any other non-success conclusion except
 /// `cancelled`.
-fn genuinely_failing(row: &Value) -> bool {
+pub(crate) fn genuinely_failing(row: &Value) -> bool {
     match conclusion_of(row) {
         Some("cancelled") => false,
         Some("failure" | "timed_out" | "action_required") => true,
@@ -309,33 +349,49 @@ pub fn decide(r: &Rollup, required: Option<&[String]>, required_only: bool) -> D
 }
 
 /// [`decide`] under `--settle-red` (#12011): a `Red` stands only once the
-/// run has finished — nothing observed is still pending. Until then it is
-/// `Pending` on what is still running (so the wait ends `TIMEOUT`, never an
-/// early `RED`). Every other decision is [`decide`]'s, unchanged.
+/// failing job's log is readable, so the verdict on it can name the failing
+/// test. Until then it is `Pending` on everything still running (so the wait
+/// ends `TIMEOUT`, never an early `RED`). Every other decision is
+/// [`decide`]'s, unchanged.
 ///
-/// Only observed pending checks hold a `Red` back (#12022): the job log is
-/// readable once they finish, whatever the required set. An unknown or
+/// Only observed pending checks can hold a `Red` back (#12022): an unknown or
 /// unregistered required set must not — nothing would ever resolve it once
 /// the run is over, so a finished red would `TIMEOUT` on every pass and never
 /// reach the Doctor. The required-set fail-closed rules stay in [`decide`],
 /// where they keep `Green` honest.
 ///
+/// Readable means addressable (`Rollup::holds_red`, #15946). A failing
+/// check with an Actions run id is `RED` at once, whatever is still pending
+/// in its own run or another: its job has completed, and
+/// `GET …/actions/jobs/<job_id>/logs` serves a completed job's log while the
+/// run goes on (measured 2026-11-30; `gh run view --log-failed` refuses until
+/// the whole run completes, which is what the per-head rule used to wait for
+/// — on a repo with an hour-long check, one empty Judge step per re-dispatch
+/// for a head whose verdict was already final). A failing check with no run
+/// id (a non-Actions check, a legacy status) keeps waiting on every pending
+/// check: no Actions read can name its test, so it fails closed. Operator
+/// ruling 2026-11-30 authorizes the mid-run verdict on the condition that the
+/// Judge reads that job's log through the API and names the failing test or
+/// step; a run where nothing has failed yet is not covered and stays
+/// `Pending`.
+///
 /// Why opt-in: an early `RED` is right for a caller that only *refuses* on it
 /// (the approval gate, `merge-pr.sh`, Champion), but wrong as the trigger for
-/// a changes-requested verdict — a Judge cannot read a job log (`gh run view
-/// --log-failed`) until the whole run completes, so it cannot name the
-/// failing test, nor tell a tracked flake from a regression (#12011).
+/// a changes-requested verdict unless the failing test can be read — a
+/// non-Actions failure cannot be while its siblings run, so a Judge could
+/// neither name the failing test nor tell a tracked flake from a regression
+/// (#12011).
 #[must_use]
 pub fn decide_settled(r: &Rollup, required: Option<&[String]>, required_only: bool) -> Decision {
     let d = decide(r, required, required_only);
-    if !matches!(d, Decision::Red(_)) {
+    let Decision::Red(names) = &d else {
         return d;
-    }
+    };
     let pending = r.blocking_pending();
-    if pending.is_empty() {
-        d
-    } else {
+    if !pending.is_empty() && r.holds_red(names) {
         Decision::Pending(pending)
+    } else {
+        d
     }
 }
 
@@ -413,7 +469,10 @@ fn lines(rendered: &str) -> BTreeSet<String> {
         .collect()
 }
 
-fn name_of(row: &Value) -> String {
+/// A row's check name, `"null"` for a row without one (the rollup's own
+/// spelling — kept identical here so a signature can never name a check the
+/// rollup classified under a different string).
+pub(crate) fn name_of(row: &Value) -> String {
     row.get("name")
         .and_then(Value::as_str)
         .unwrap_or("null")
@@ -622,11 +681,13 @@ mod tests {
         );
     }
 
-    /// #12011: under `--settle-red` a failure is not RED while anything else
-    /// is still running (the PR #11974 replay); once the run has finished it
-    /// is. Without the flag the same rollup is RED at once, as before.
+    /// #12011 / #15946: under `--settle-red` a completed failure whose job
+    /// an Actions read can address is RED while its run is still going (the
+    /// PR #11974 replay, after the 2026-11-30 ruling: that job's log is
+    /// readable through the API); one with no Actions run id waits for the
+    /// rest. Without the flag the same rollup is RED at once, as before.
     #[test]
-    fn settle_red_waits_for_the_run_to_finish_before_red() {
+    fn settle_red_is_red_on_a_completed_failure_while_its_run_runs() {
         let none: &[String] = &[];
         let partial = vec![
             run("Rust Unit Tests (2/3)", "completed", Some("failure")),
@@ -636,7 +697,7 @@ mod tests {
         let r = fold(&runs(partial), &no_status()).unwrap();
         assert_eq!(
             decide_settled(&r, Some(none), false),
-            Decision::Pending(vec!["Rust Unit Tests (1/3)".into()])
+            Decision::Red(vec!["Rust Unit Tests (2/3)".into()])
         );
         assert_eq!(
             decide(&r, Some(none), false),
@@ -650,6 +711,16 @@ mod tests {
         assert_eq!(
             decide_settled(&r, Some(none), false),
             Decision::Red(vec!["Rust Unit Tests (2/3)".into()])
+        );
+        // Fail closed: a failing check no Actions read can address, beside a
+        // pending one, still waits.
+        let external = json!({"name": "lint", "status": "completed", "conclusion": "failure",
+            "html_url": "https://ci.example/build/9", "details_url": "https://ci.example/build/9"});
+        let r =
+            fold(&runs(vec![external, run("Backend", "in_progress", None)]), &no_status()).unwrap();
+        assert_eq!(
+            decide_settled(&r, Some(none), false),
+            Decision::Pending(vec!["Backend".into()])
         );
     }
 

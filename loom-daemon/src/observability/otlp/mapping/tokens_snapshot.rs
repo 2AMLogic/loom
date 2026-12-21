@@ -4,19 +4,46 @@
 
 use opentelemetry_proto::tonic::metrics::v1::number_data_point;
 
-use super::{kv_int, kv_string, MetricSample};
+use super::{kv_string, MetricSample};
 use crate::telemetry::TokenSnapshotRecord;
 
 /// The per-account gauge samples for one `tokens.snapshot` record.
 pub(super) fn samples(r: &TokenSnapshotRecord, time_unix_nano: u64) -> Vec<MetricSample> {
     let mut samples = Vec::new();
+    // #13942: the fleet-probe drift signal beside the per-account series —
+    // absent when this host has no fleet sidecar, per the absent-not-zero
+    // rule. Host-level: no `account` attribute, so it compares across hosts.
+    if let Some(age_secs) = r.fleet_probe_age_secs {
+        samples.push(MetricSample {
+            name: "loom.tokens.fleet_probe_age",
+            description:
+                "Age of the fleet token-probe snapshot this host applied (sample time minus the captain's probe).",
+            unit: "s",
+            attributes: Vec::new(),
+            value: number_data_point::Value::AsInt(age_secs),
+            time_unix_nano,
+        });
+    }
     for account in &r.accounts {
-        let mut attributes = vec![
+        // Stable identity labels only (`account`, `provider`). Mutable `rank`
+        // must never ride as a metric attribute on utilization/reset/exhausted
+        // gauges — every rank swap mints a new time series per host (60+ series
+        // for 22 Claude accounts). Rank is emitted as its own `loom.tokens.rank`
+        // gauge below instead.
+        let attributes = vec![
             kv_string("account", account.account.clone()),
             kv_string("provider", account.provider.clone()),
         ];
         if let Some(rank) = account.rank {
-            attributes.push(kv_int("rank", i64::from(rank)));
+            samples.push(MetricSample {
+                name: "loom.tokens.rank",
+                description:
+                    "Current 0-based position of the account in the pool rotation ranking (lower = preferred).",
+                unit: "1",
+                attributes: attributes.clone(),
+                value: number_data_point::Value::AsInt(i64::from(rank)),
+                time_unix_nano,
+            });
         }
         if let Some(usage_fraction) = account.usage_fraction {
             samples.push(MetricSample {

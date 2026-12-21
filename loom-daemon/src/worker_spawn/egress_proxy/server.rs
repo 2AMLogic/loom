@@ -3,8 +3,10 @@
 //!
 //! Hand-rolled HTTP/1.1 over [`tokio::net::TcpListener`], for the same reason
 //! [`crate::serve`] is: this daemon has no HTTP framework and one narrow
-//! forwarding surface does not justify adding one. The outbound half reuses the
-//! `reqwest` client already vendored for the observability exporter.
+//! forwarding surface does not justify adding one. The framing itself — head,
+//! `Content-Length`, `chunked` — is [`crate::http1_frame`], shared with the
+//! OTLP relay receiver (#16519). The outbound half reuses the `reqwest`
+//! client already vendored for the observability exporter.
 //!
 //! # What this listener will and will not do
 //!
@@ -44,19 +46,32 @@
 //! [`crate::api_keys_pool::ingest`] uses post-hoc on a whole launch log — plus
 //! a plain HTTP 429 check ([`classify_response`]). A hit bad-marks the
 //! account immediately, here, rather than waiting for the child to exit and a
-//! log to be read: [`Record::begin_bad_mark`] guards a launch from being
-//! marked twice at the same strength by a racing pair of 429s, and both
-//! writers go through [`crate::api_keys_pool::escalate_bad_for_class`], which
-//! skips a mark an active one already covers and never shortens a horizon —
-//! so the exit-code-driven path neither duplicates the proxy's mark nor
-//! downgrades a stronger one.
+//! log to be read. Both writers use the mark store's locked comparison of
+//! evidence for the same account and scope, so duplicate evidence does not
+//! rewrite a mark and a weaker signal cannot shorten a stronger hold.
+//!
+//! # Recovery, and the fleet (#16597)
+//!
+//! The same attribution makes a 2xx the opposite evidence: the provider
+//! admitted a request on the key, at the instant its answer arrived
+//! (`forward`'s `answered_at`) — not when the stream ended, so a request
+//! taken *before* a later refusal proves nothing about it.
+//! `recover_at_proxy` drops the automatic marks that admission proves over
+//! ([`crate::api_keys_pool::fleet::recovered`]) and, for the fleet's shared
+//! pool, `bad_mark_at_proxy` publishes a mark once it is written: the next
+//! host reads it before it launches. A per-repo pool's marks never leave the
+//! host, an operator's hold is never released, and a failed publication
+//! leaves the mark in force here.
 
 use super::observe;
 use super::registry::{Record, Refusal, Registry, CREDENTIAL_HEADERS};
 use super::rotation::{self, ControlRefusal, RotateRequest};
+use crate::api_keys_pool::bad_marks::normalize_model_class;
 use crate::api_keys_pool::classify::{self, Classification};
+use crate::api_keys_pool::fleet::{self, Delivery};
+use crate::http1_frame::{self, FrameError, Head, MissingLength};
 use std::net::SocketAddr;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 
 /// Cap on the request head (request line + headers). Generous for an LLM API
@@ -155,32 +170,48 @@ async fn handle(
     registry: &Registry,
     client: &reqwest::Client,
 ) -> std::io::Result<()> {
-    let Some((head, leftover)) = read_head(&mut stream).await? else {
-        return Ok(());
+    let (raw, leftover) = match http1_frame::read_head(&mut stream, MAX_HEAD_BYTES).await {
+        Ok(read) => read,
+        // A peer that closed before presenting a head gets no answer.
+        Err(FrameError::Closed) => return Ok(()),
+        Err(error) => {
+            return write_status(&mut stream, frame_status(error), "request head rejected").await
+        }
     };
-    let Some(request) = Head::parse(&head) else {
+    let Some(request) = Head::parse(&raw) else {
         return refuse(&mut stream, Refusal::MethodNotAllowed, peer, None).await;
     };
-    if is_control(&request.path_and_query()) {
+    if is_control(&path_and_query(&request)) {
         return control(&mut stream, &request, leftover, peer, registry).await;
     }
+    let presented = presented_credentials(&request);
     let record = match registry.authorize(
         &request.method,
-        &request.presented,
-        request.requested_authority().as_deref(),
+        &presented,
+        requested_authority(&request).as_deref(),
     ) {
         Ok(record) => record,
         Err(refusal) => {
             let launch = registry
-                .authorize(&request.method, &request.presented, None)
+                .authorize(&request.method, &presented, None)
                 .ok()
                 .map(|r| r.launch_id);
             return refuse(&mut stream, refusal, peer, launch.as_deref()).await;
         }
     };
-    let body = match read_body(&mut stream, &request, leftover).await {
+    let body = match http1_frame::read_body(
+        &mut stream,
+        &request,
+        leftover,
+        MAX_BODY_BYTES,
+        MissingLength::Empty,
+    )
+    .await
+    {
         Ok(body) => body,
-        Err(status) => return write_status(&mut stream, status, "request body rejected").await,
+        Err(error) => {
+            return write_status(&mut stream, frame_status(error), "request body rejected").await
+        }
     };
     forward(&mut stream, &request, body, &record, client, registry).await
 }
@@ -202,10 +233,11 @@ async fn control(
     registry: &Registry,
 ) -> std::io::Result<()> {
     let outcome = async {
+        let presented = presented_credentials(head);
         registry
-            .authorize(&head.method, &head.presented, head.requested_authority().as_deref())
+            .authorize(&head.method, &presented, requested_authority(head).as_deref())
             .map_err(ControlRefusal::Auth)?;
-        if head.path_and_query() != rotation::ROTATE_PATH {
+        if path_and_query(head) != rotation::ROTATE_PATH {
             return Err(ControlRefusal::NotFound);
         }
         if !head.method.eq_ignore_ascii_case("POST") {
@@ -213,7 +245,6 @@ async fn control(
         }
         let body = read_control_body(stream, head, leftover).await?;
         let request = RotateRequest::parse(&body)?;
-        let presented = head.presented.clone();
         let registry = registry.clone();
         let rotated = tokio::task::spawn_blocking(move || registry.rotate(&presented, request))
             .await
@@ -244,207 +275,85 @@ async fn control(
 }
 
 /// A control body must declare a small `Content-Length`; chunked or oversized
-/// bodies are refused before a byte of them is buffered.
+/// bodies are refused before a byte of them are buffered.
 async fn read_control_body(
     stream: &mut TcpStream,
     head: &Head,
     leftover: Vec<u8>,
 ) -> Result<Vec<u8>, ControlRefusal> {
-    if head.header("transfer-encoding").is_some() {
-        return Err(ControlRefusal::BadRequest);
+    match head.single_header("transfer-encoding") {
+        Ok(None) => {}
+        Ok(Some(_)) | Err(_) => return Err(ControlRefusal::BadRequest),
     }
-    let len: usize = head
-        .header("content-length")
-        .ok_or(ControlRefusal::BadRequest)?
-        .trim()
-        .parse()
-        .map_err(|_| ControlRefusal::BadRequest)?;
-    if len > rotation::MAX_CONTROL_BODY {
-        return Err(ControlRefusal::PayloadTooLarge);
-    }
-    read_body(stream, head, leftover)
-        .await
-        .map_err(|_| ControlRefusal::BadRequest)
+    http1_frame::read_body(
+        stream,
+        head,
+        leftover,
+        rotation::MAX_CONTROL_BODY,
+        MissingLength::RequireLength,
+    )
+    .await
+    .map_err(|error| match error {
+        FrameError::TooLarge => ControlRefusal::PayloadTooLarge,
+        _ => ControlRefusal::BadRequest,
+    })
 }
 
-/// Read up to the blank line that ends the head. Returns the head plus any
-/// body bytes that arrived in the same read.
-async fn read_head(stream: &mut TcpStream) -> std::io::Result<Option<(String, Vec<u8>)>> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        let read = stream.read(&mut chunk).await?;
-        if read == 0 {
-            return Ok(None);
-        }
-        buf.extend_from_slice(&chunk[..read]);
-        if let Some(end) = find_head_end(&buf) {
-            let head = String::from_utf8_lossy(&buf[..end]).into_owned();
-            return Ok(Some((head, buf[end..].to_vec())));
-        }
-        if buf.len() > MAX_HEAD_BYTES {
-            return Ok(None);
-        }
-    }
-}
-
-fn find_head_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
-}
-
-/// A parsed request head. Header names are lowercased; values keep their case.
-struct Head {
-    method: String,
-    target: String,
-    headers: Vec<(String, String)>,
-    /// Every credential-shaped value the request carried, in header order.
-    presented: Vec<String>,
-}
-
-impl Head {
-    fn parse(raw: &str) -> Option<Self> {
-        let mut lines = raw.split("\r\n");
-        let mut parts = lines.next()?.split_whitespace();
-        let method = parts.next()?.to_string();
-        let target = parts.next()?.to_string();
-        let mut headers = Vec::new();
-        let mut presented = Vec::new();
-        for line in lines {
-            if line.is_empty() {
-                break;
-            }
-            let (name, value) = line.split_once(':')?;
-            let name = name.trim().to_ascii_lowercase();
-            let value = value.trim().to_string();
-            if CREDENTIAL_HEADERS.contains(&name.as_str()) {
-                // Accept both `Bearer <x>` and a bare value: the harness picks
-                // the shape, and the placeholder is the same either way.
-                let bare = value
-                    .split_once(' ')
-                    .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-                    .map_or(value.as_str(), |(_, rest)| rest.trim());
-                if !bare.is_empty() {
-                    presented.push(bare.to_string());
-                }
-            }
-            headers.push((name, value));
-        }
-        Some(Self {
-            method,
-            target,
-            headers,
-            presented,
+/// Every credential-shaped value the head carried, in header order. Both
+/// `Bearer <x>` and a bare `<x>` are presented: the harness picks the shape,
+/// and the placeholder is the same either way.
+fn presented_credentials(head: &Head) -> Vec<String> {
+    head.headers
+        .iter()
+        .filter(|(name, _)| CREDENTIAL_HEADERS.contains(&name.as_str()))
+        .filter_map(|(_, value)| {
+            let bare = value
+                .split_once(' ')
+                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+                .map_or(value.as_str(), |(_, rest)| rest.trim());
+            (!bare.is_empty()).then(|| bare.to_string())
         })
-    }
-
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v.as_str())
-    }
-
-    /// The authority this request named for itself: the absolute-form target's
-    /// authority when it used one, else its `Host:` header.
-    fn requested_authority(&self) -> Option<String> {
-        if let Some(rest) = self
-            .target
-            .split_once("://")
-            .map(|(_, rest)| rest)
-            .filter(|_| !self.target.starts_with('/'))
-        {
-            return Some(rest.split('/').next().unwrap_or(rest).to_string());
-        }
-        // `CONNECT host:port` has no scheme but is refused before this runs.
-        self.header("host").map(str::to_string)
-    }
-
-    /// Origin-form path + query, whatever form the client used.
-    fn path_and_query(&self) -> String {
-        if self.target.starts_with('/') {
-            return self.target.clone();
-        }
-        match self.target.split_once("://") {
-            Some((_, rest)) => match rest.find('/') {
-                Some(i) => rest[i..].to_string(),
-                None => "/".to_string(),
-            },
-            None => format!("/{}", self.target.trim_start_matches('/')),
-        }
-    }
+        .collect()
 }
 
-/// Buffer the request body. `Err(status)` is a client error with a fixed reply.
-async fn read_body(stream: &mut TcpStream, head: &Head, leftover: Vec<u8>) -> Result<Vec<u8>, u16> {
-    if head
-        .header("transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+/// The authority this request named for itself: the absolute-form target's
+/// authority when it used one, else its `Host:` header.
+fn requested_authority(head: &Head) -> Option<String> {
+    if let Some(rest) = head
+        .target
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .filter(|_| !head.target.starts_with('/'))
     {
-        return read_chunked(stream, leftover).await;
+        return Some(rest.split('/').next().unwrap_or(rest).to_string());
     }
-    let Some(len) = head.header("content-length") else {
-        return Ok(Vec::new());
-    };
-    let len: usize = len.trim().parse().map_err(|_| 400u16)?;
-    if len > MAX_BODY_BYTES {
-        return Err(413);
-    }
-    let mut body = leftover;
-    body.truncate(len.min(body.len()));
-    while body.len() < len {
-        let mut chunk = vec![0u8; (len - body.len()).min(64 * 1024)];
-        let read = stream.read(&mut chunk).await.map_err(|_| 400u16)?;
-        if read == 0 {
-            return Err(400);
-        }
-        body.extend_from_slice(&chunk[..read]);
-    }
-    Ok(body)
+    // `CONNECT host:port` has no scheme but is refused before this runs.
+    head.headers
+        .iter()
+        .find(|(name, _)| name == "host")
+        .map(|(_, value)| value.clone())
 }
 
-/// Minimal de-chunker: the body is reassembled and re-sent with a
-/// `Content-Length`, so no chunk framing is ever forwarded verbatim.
-async fn read_chunked(stream: &mut TcpStream, leftover: Vec<u8>) -> Result<Vec<u8>, u16> {
-    let mut raw = leftover;
-    let mut body = Vec::new();
-    let mut cursor = 0usize;
-    loop {
-        let line_end = loop {
-            if let Some(i) = raw[cursor..].windows(2).position(|w| w == b"\r\n") {
-                break cursor + i;
-            }
-            if !fill(stream, &mut raw).await? {
-                return Err(400);
-            }
-        };
-        let size_line = String::from_utf8_lossy(&raw[cursor..line_end]).into_owned();
-        let size_hex = size_line.split(';').next().unwrap_or("").trim().to_string();
-        let size = usize::from_str_radix(&size_hex, 16).map_err(|_| 400u16)?;
-        cursor = line_end + 2;
-        if size == 0 {
-            return Ok(body);
-        }
-        if body.len() + size > MAX_BODY_BYTES {
-            return Err(413);
-        }
-        while raw.len() < cursor + size + 2 {
-            if !fill(stream, &mut raw).await? {
-                return Err(400);
-            }
-        }
-        body.extend_from_slice(&raw[cursor..cursor + size]);
-        cursor += size + 2;
+/// Origin-form path + query, whatever form the client used.
+fn path_and_query(head: &Head) -> String {
+    if head.target.starts_with('/') {
+        return head.target.clone();
+    }
+    match head.target.split_once("://") {
+        Some((_, rest)) => match rest.find('/') {
+            Some(i) => rest[i..].to_string(),
+            None => "/".to_string(),
+        },
+        None => format!("/{}", head.target.trim_start_matches('/')),
     }
 }
 
-async fn fill(stream: &mut TcpStream, raw: &mut Vec<u8>) -> Result<bool, u16> {
-    let mut chunk = [0u8; 8192];
-    let read = stream.read(&mut chunk).await.map_err(|_| 400u16)?;
-    if read == 0 {
-        return Ok(false);
+/// The client-error status a framing failure answers with.
+fn frame_status(error: FrameError) -> u16 {
+    match error {
+        FrameError::TooLarge => 413,
+        _ => 400,
     }
-    raw.extend_from_slice(&chunk[..read]);
-    Ok(true)
 }
 
 async fn forward(
@@ -456,11 +365,18 @@ async fn forward(
     registry: &Registry,
 ) -> std::io::Result<()> {
     let request_bytes = body.len() as u64;
-    let url = record.upstream.url_for(&head.path_and_query());
+    let url = record.upstream.url_for(&path_and_query(head));
     let method = match reqwest::Method::from_bytes(head.method.as_bytes()) {
         Ok(method) => method,
         Err(_) => return write_status(stream, 405, "method not allowed").await,
     };
+    let model = record
+        .pool_account()
+        .and_then(|_| reqwest::Url::parse(&url).ok())
+        .and_then(|url| {
+            let path = url.path().strip_prefix(record.upstream.base_path())?;
+            generation_model(&head.method, path, &body)
+        });
     let mut request = client.request(method, &url);
     for (name, value) in &head.headers {
         if HOP_BY_HOP.contains(&name.as_str()) || CREDENTIAL_HEADERS.contains(&name.as_str()) {
@@ -494,6 +410,12 @@ async fn forward(
         }
     };
     let status = response.status();
+    // When the provider answered this request (#16597): the instant a refusal
+    // is evidence from, and a 2xx is recovery evidence from. The answer, not
+    // the end of the stream, is the evidence — so a request the provider took
+    // before it refused a later one is ordered before that refusal, and
+    // cannot clear its mark.
+    let answered_at = crate::api_keys_pool::bad_marks::epoch_now();
     // Evidence for a later rotation request (#8818): what the upstream said
     // about THIS credential generation, observed here, never reported by the
     // container.
@@ -560,8 +482,9 @@ async fn forward(
         if let Some((context, observation)) = &error_observation {
             observe::publish(context, &record.provider, &record.launch_id, observation);
         }
-        if let Some(classification) = classification {
-            bad_mark_at_proxy(record.clone(), classification, reset_text).await;
+        if let (Some(classification), Some(model)) = (classification, model) {
+            bad_mark_at_proxy(record.clone(), classification, reset_text, answered_at, &model)
+                .await;
         }
         return replied;
     }
@@ -618,7 +541,41 @@ async fn forward(
         let observation = tap.finish(status.as_u16(), None);
         observe::publish(context, &record.provider, &record.launch_id, &observation);
     }
+    // Reply first, weigh second: the weigh-in may ask the captain (a bounded
+    // but multi-second round trip), which must never sit ahead of the first
+    // byte the harness sees. This runs whether or not the client is still
+    // connected, so a harness that exits on this response still has its
+    // success weighed.
+    if let Some(model) = model {
+        recover_at_proxy(record.clone(), model, answered_at).await;
+    }
     streamed
+}
+
+/// The actual model of a generation request. Metadata, token counts and
+/// other operations can use different allowances even for the same model.
+fn generation_model(method: &str, path: &str, body: &[u8]) -> Option<String> {
+    if !method.eq_ignore_ascii_case("POST") {
+        return None;
+    }
+    let path = path.trim_end_matches('/');
+    if let Some((_, resource)) = path.rsplit_once("/models/") {
+        let (model, action) = resource.rsplit_once(':')?;
+        if !model.contains('/') && matches!(action, "generateContent" | "streamGenerateContent") {
+            return normalize_model_class(model);
+        }
+        return None;
+    }
+    let endpoint = path.strip_prefix("/v1").unwrap_or(path);
+    if !matches!(endpoint, "/messages" | "/chat/completions" | "/completions" | "/responses") {
+        return None;
+    }
+    #[derive(serde::Deserialize)]
+    struct GenerationRequest {
+        model: String,
+    }
+    let request: GenerationRequest = serde_json::from_slice(body).ok()?;
+    normalize_model_class(&request.model)
 }
 
 /// Buffer up to `cap` bytes of `response`'s body. Only ever called on an
@@ -727,26 +684,37 @@ fn reset_evidence(
 
 /// Bad-mark this launch's pool account at the proxy (#8699 AC2), the moment a
 /// 429/quota-exhausted response is seen — never waiting for the child to
-/// exit. A no-op when the launch's credential was not pool-selected
-/// ([`Record::pool_account`] is `None`), and — via
-/// [`Record::begin_bad_mark`] — for every request on the same launch that is
-/// not strictly stronger than one already marked.
+/// exit. Only a pool-selected credential produces a mark. The store checks
+/// every observation against the current mark and any releases for its scope.
+///
+/// `observed_at` is when the provider gave this answer. It is what the mark
+/// is ordered by: against a release of its scope, should this host have let
+/// the key go since the evidence — and, for a fleet-shared pool (#16597),
+/// what the captain orders it by once this host holds it. The publication
+/// waits for the acknowledgement here, on the blocking thread: a launcher
+/// process may `exec` or exit right after the reply, and a handed-off call
+/// would not outlive it.
 ///
 /// The horizon is [`crate::api_keys_pool::reset::resolve_cooldown`]'s
 /// (#11286): a reset the provider named in `reset_text`, else the account's
 /// configured plan window, else the classification's default.
 ///
 /// Runs the actual pool write on a blocking thread:
-/// [`crate::api_keys_pool::escalate_bad_for_class`] takes a filesystem
+/// [`crate::api_keys_pool::bad_marks::escalate_bad_until_for_class`] takes a filesystem
 /// `mkdir` lock that can retry for seconds under
 /// contention, which must never stall this listener's async reactor (it runs
 /// on a two-worker-thread runtime, see [`super::run_with_proxy`]).
-async fn bad_mark_at_proxy(record: Record, classification: Classification, reset_text: String) {
-    use crate::api_keys_pool::reset;
-    let (Some(root), Some(account)) = (
-        record.workspace_root().map(std::path::Path::to_path_buf),
-        record.pool_account().map(str::to_string),
-    ) else {
+async fn bad_mark_at_proxy(
+    record: Record,
+    classification: Classification,
+    reset_text: String,
+    observed_at: u64,
+    model: &str,
+) {
+    use crate::api_keys_pool::{reset, MarkWrite};
+    let (Some(site), Some(account)) =
+        (record.site().cloned(), record.pool_account().map(str::to_string))
+    else {
         return;
     };
     if !classification.marks_bad() {
@@ -754,47 +722,68 @@ async fn bad_mark_at_proxy(record: Record, classification: Classification, reset
     }
     let provider = record.provider.clone();
     let launch_id = record.launch_id.clone();
-    let model_class = record.model_class().map(str::to_string);
+    // #15572: a weekly/monthly exhaustion is account-wide. A class refusal
+    // stays with the model the request actually used.
+    let model_class =
+        classify::mark_scope_class(classification, &reset_text, Some(model)).map(str::to_string);
+    let (marked_provider, marked_account) = (provider.clone(), account.clone());
     let outcome = tokio::task::spawn_blocking(move || {
-        let provider_root = crate::api_keys_pool::paths::resolve_provider_root(&root, &provider)
-            .map_err(|e| e.to_string())?;
-        let window = reset::configured_window(&provider_root, &provider, &account);
-        let now = crate::api_keys_pool::bad_marks::epoch_now();
+        // The window is read from the host's limits file merged with the
+        // launch's workspace config (#14932). Resolved here on the blocking
+        // thread, since reading every config tier can shell out to git.
+        let configured =
+            crate::api_keys_pool::limits::ConfiguredLimits::from_workspace(&site.workspace);
+        let window =
+            reset::configured_window(&site.root, &marked_provider, &marked_account, &configured);
         let Some((cooldown, source)) =
-            reset::resolve_cooldown(classification, &reset_text, now, window)
+            reset::resolve_cooldown(classification, &reset_text, observed_at, window)
         else {
-            return Ok(None);
+            return Ok::<Option<MarkWrite>, String>(None);
         };
-        if !record.begin_bad_mark(Some(cooldown)) {
-            return Ok(None);
-        }
-        crate::api_keys_pool::escalate_bad_for_class(
-            &provider_root,
-            &provider,
-            &account,
+        record.note_bad_mark(model_class.as_deref(), observed_at);
+        // The deadline is measured from the answer, as the log ingest's is.
+        let written = crate::api_keys_pool::bad_marks::escalate_bad_until_for_class(
+            &site.root,
+            &marked_provider,
+            &marked_account,
             &format!(
                 "{} (classified at the egress proxy; {})",
                 classification.label(),
                 source.label()
             ),
-            Some(cooldown),
+            observed_at.saturating_add(cooldown),
             model_class.as_deref(),
-        )
-        .map(|write| Some((provider, account, write)))
+            observed_at,
+        )?;
+        // #16597: the fleet learns of the mark once this host holds it — and
+        // only of one actually written: a mark an active one already covered
+        // was published when that mark was.
+        if let MarkWrite::Written(mark) = &written {
+            fleet::publish_mark(&site, &marked_provider, mark, classification, Delivery::Awaited);
+        }
+        Ok(Some(written))
     })
     .await;
     match outcome {
         Ok(Ok(None)) => {}
-        Ok(Ok(Some((provider, account, crate::api_keys_pool::MarkWrite::Written(_))))) => {
+        Ok(Ok(Some(MarkWrite::Written(_)))) => {
             log::warn!(
                 "egress-proxy: bad-marked {provider}/{account} as {} launch={launch_id}",
                 classification.label()
             );
         }
-        Ok(Ok(Some((provider, account, crate::api_keys_pool::MarkWrite::AlreadyCovered(_))))) => {
+        Ok(Ok(Some(MarkWrite::AlreadyCovered(_)))) => {
             log::info!(
                 "egress-proxy: {provider}/{account} already bad-marked at least as long as {} \
                  — not re-marked launch={launch_id}",
+                classification.label()
+            );
+        }
+        Ok(Ok(Some(MarkWrite::Superseded(release)))) => {
+            log::info!(
+                "egress-proxy: {provider}/{account} was released at {} after this {} answer \
+                 ({observed_at}) — not re-marked launch={launch_id}",
+                release.released_at,
                 classification.label()
             );
         }
@@ -802,6 +791,41 @@ async fn bad_mark_at_proxy(record: Record, classification: Classification, reset
             log::warn!("egress-proxy: could not bad-mark for launch={launch_id}: {error}");
         }
         Err(error) => log::warn!("egress-proxy: bad-mark task failed launch={launch_id}: {error}"),
+    }
+}
+
+/// The provider accepted a request on this launch's pool account (#16597):
+/// let this host's matching automatic marks go, and tell the fleet.
+///
+/// Evidence is the admission itself — a 2xx is the provider saying the key is
+/// good — stamped [`forward`]'s `answered_at`, before the body streamed. What
+/// it releases is [`crate::api_keys_pool::fleet::recovered`]'s: the automatic
+/// marks of this account, on this class or account-wide, that were seen
+/// strictly before it. An operator's hold and any newer refusal still stand.
+async fn recover_at_proxy(record: Record, model: String, observed_at: u64) {
+    let (Some(site), Some(account)) =
+        (record.site().cloned(), record.pool_account().map(str::to_string))
+    else {
+        return;
+    };
+    let provider = record.provider.clone();
+    let launch_id = record.launch_id.clone();
+    let (marked, key) = (provider.clone(), account.clone());
+    let outcome = tokio::task::spawn_blocking(move || {
+        fleet::recovered(&site, &marked, &key, Some(&model), observed_at)
+    })
+    .await;
+    match outcome {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => {
+            log::warn!(
+                "egress-proxy: could not release {provider}/{account} launch={launch_id}: \
+                 {error}"
+            );
+        }
+        Err(error) => {
+            log::warn!("egress-proxy: release task failed launch={launch_id}: {error}");
+        }
     }
 }
 
@@ -863,5 +887,32 @@ mod reset_evidence_tests {
             resolve_cooldown(classification, &text, seen, None),
             Some((171, CooldownSource::ProviderReset))
         );
+    }
+}
+
+#[cfg(test)]
+mod generation_model_tests {
+    use super::*;
+
+    #[test]
+    fn generation_evidence_requires_a_supported_operation_and_uses_its_model() {
+        let body = br#"{"model":"GLM-5.3-Flash#high","messages":[]}"#;
+        for endpoint in ["/v1/messages", "/chat/completions", "/v1/responses"] {
+            assert_eq!(generation_model("POST", endpoint, body).as_deref(), Some("glm-5.3-flash"));
+        }
+        for action in ["generateContent", "streamGenerateContent"] {
+            let path = format!("/v1beta/models/gemini-3.5-flash:{action}");
+            assert_eq!(generation_model("POST", &path, body).as_deref(), Some("gemini-3.5-flash"));
+        }
+        for (method, path) in [
+            ("GET", "/v1/models"),
+            ("POST", "/v1/messages/count_tokens"),
+            ("POST", "/v1beta/models/gemini-3.5-flash:countTokens"),
+            ("POST", "/v1/embeddings"),
+            ("POST", "/v1/batches/responses"),
+        ] {
+            assert_eq!(generation_model(method, path, body), None, "{method} {path}");
+        }
+        assert_eq!(generation_model("POST", "/v1/messages", b"{}"), None);
     }
 }

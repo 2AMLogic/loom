@@ -66,6 +66,15 @@ pub(super) static HEAD_PUSH: ReadCache<DateTime<Utc>> = ReadCache::new(CLAIM_MAX
 /// Both halves are computed AFTER trusted-author filtering, so a change to
 /// the comment-trust configuration is not seen here until the entry expires.
 pub(super) static VERDICT_SCAN: ReadCache<(Option<String>, bool)> = ReadCache::new(MAX_AGE);
+/// A held approval whose trusted comments contain no repair intent for the listed head.
+pub(super) static NO_HELD_INTENT: ReadCache<()> = ReadCache::new(CLAIM_MAX_AGE);
+/// A would-invalidate `changes-requested` PR's operator send-back scan
+/// (#15068): `Some(evidence)` = a trusted human's label pins the verdict to
+/// the current head. Only a positive answer is cached: the fetch returns
+/// `None` both for a failed walk and for "no send-back", so neither is stored
+/// and both are re-walked next tick — fail closed is never cached.
+pub(super) static VERDICT_SEND_BACK: ReadCache<Option<super::OperatorSendBack>> =
+    ReadCache::new(MAX_AGE);
 /// An open PR's changed paths. Keyed on the base branch NAME, not its SHA —
 /// an approximation: a base that advances without the head moving keeps the
 /// cached set until [`MAX_AGE`] (the PR's own diff rarely changes from that).
@@ -97,6 +106,13 @@ pub(crate) type QuarantineScan = (bool, Option<DateTime<Utc>>, Option<DateTime<U
 /// [`CLAIM_MAX_AGE`]: a comments read lagging our own flag delays the
 /// return to review by at most about one tick (never a wrong write).
 pub(super) static CONFLICT_FLAG_OURS: ReadCache<bool> = ReadCache::new(CLAIM_MAX_AGE);
+/// A mergeable review-queue PR's orphan-stack recovery signal
+/// (`review_conflict::orphan_flag_at_head`), beside a stale
+/// `loom:merge-conflict` (#17035). Both answers are stored, keyed by the
+/// PR's `updatedAt` — a flag posted later is a new comment and moves it.
+/// [`CLAIM_MAX_AGE`] only bounds how long a cached "no signal" can outlive a
+/// flag whose comment landed in the same second as the version stamp.
+pub(super) static CONFLICT_ORPHAN_SIGNAL: ReadCache<bool> = ReadCache::new(CLAIM_MAX_AGE);
 /// A sequence holder's newest trusted marker (`None` = a manual hold).
 /// [`CLAIM_MAX_AGE`]: a marker missed by a lagging comments read keeps the
 /// hold in place (fail closed) for at most about one tick.
@@ -183,14 +199,7 @@ pub(crate) fn key_of(parts: &[&str]) -> Option<String> {
 
 #[cfg(not(test))]
 fn enabled() -> bool {
-    !matches!(
-        std::env::var(READ_CACHE_ENV)
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "0" | "false" | "off" | "no"
-    )
+    crate::env_flag::env_default_on(READ_CACHE_ENV)
 }
 
 /// Test builds: off unless the current test thread opts in, so the many

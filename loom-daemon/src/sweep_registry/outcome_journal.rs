@@ -325,6 +325,23 @@ impl SweepRegistry {
         crate::launch_record::parse_launch_runtime_after(&contents, &format!("sweep_id={sweep_id}"))
     }
 
+    /// What `loom-daemon sandbox exec` reported for this sweep's launch
+    /// (#17187), read off the sweep's own log. `None` when the sandbox flag was
+    /// off, the log is gone, or no `# LOOM_SANDBOX` line follows this sweep's
+    /// header.
+    pub(crate) fn resolve_sandbox_signal(
+        &self,
+        sweep_id: &str,
+        issue: u32,
+    ) -> Option<super::containment_signal::SandboxSignal> {
+        let log_path = self
+            .entries
+            .get(sweep_id)
+            .map_or_else(|| self.compute_log_path(issue), |i| i.log_path.clone());
+        let contents = std::fs::read_to_string(log_path).ok()?;
+        super::containment_signal::parse_sandbox_after(&contents, &format!("sweep_id={sweep_id}"))
+    }
+
     /// The OAuth/token account this sweep actually ran on (Issue #8056), for
     /// both terminal journals' account attribution.
     ///
@@ -492,6 +509,19 @@ impl SweepRegistry {
             }
             if let Some(account) = &credential.account {
                 config.insert("credential_account".to_string(), account.clone());
+            }
+        }
+        // Issue #17187: the Landlock launcher's verdict for this launch, in the
+        // same free-form map (additive per #4703). Keys are omitted when the
+        // sandbox flag was off, so a flag-off record keeps its exact key set and
+        // "not sandboxed" stays distinguishable from `sandbox=unsupported`.
+        if let Some(sandbox) = self.resolve_sandbox_signal(sweep_id, issue) {
+            config.insert("sandbox".to_string(), sandbox.status);
+            if let Some(ruleset) = sandbox.ruleset {
+                config.insert("sandbox_ruleset".to_string(), ruleset);
+            }
+            if let Some(denied) = sandbox.denied_writes {
+                config.insert("sandbox_denied_writes".to_string(), denied.to_string());
             }
         }
         // Issue #8556: the tap this sweep's spend belongs to, plus whatever its
@@ -1180,6 +1210,13 @@ impl SweepRegistry {
             sweep_id,
             started_at,
             outcome_record.tokens_by_model.as_deref(),
+            // #14566: an unreadable sweep says why, so the gap is countable.
+            (outcome_record.tokens_status == Some(crate::telemetry::TokensStatus::Unattributable))
+                .then_some(outcome_record.tokens_status_reason.as_deref())
+                .flatten()
+                .and_then(
+                    crate::observability::runtime_usage::missing::UsageMissing::from_sweep_reason,
+                ),
             span_runtime.as_deref(),
         );
         let trace_context = crate::observability::lifecycle::finish_execution(
@@ -1507,9 +1544,7 @@ impl PhaseWindow {
 mod tests;
 
 // End-to-end tests for the #8222 label-timeline sourcing, in their own sibling
-// file rather than appended to `tests` above: that module is already near the
-// file-size ratchet's threshold (`scripts/check-file-size-budget.sh`), and the
-// rule there is to add a new sibling module rather than grow a big one.
+// file rather than appended to `tests` above.
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -1519,8 +1554,7 @@ mod tests;
 )]
 mod timeline_tests;
 
-// API-key-pool credential attribution (#8447), in its own sibling module for
-// the same file-size reason as `timeline_tests` above.
+// API-key-pool credential attribution (#8447), in its own sibling module.
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -1531,8 +1565,7 @@ mod timeline_tests;
 mod credential_tests;
 
 // Runtime/provider/profile attribution + the OpenCode `tokens_by_model`
-// dispatch seam (Issue #8507), in its own sibling module for the same
-// file-size reason as `credential_tests` above.
+// dispatch seam (Issue #8507), in its own sibling module.
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -1543,7 +1576,7 @@ mod credential_tests;
 mod runtime_tests;
 
 // Per-phase token attribution + `tokens_unattributed` (#9443), in its own
-// sibling module for the same file-size reason as `runtime_tests` above.
+// sibling module.
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -1565,7 +1598,7 @@ mod phase_usage_tests;
 mod phase_effort_tests;
 
 // Tap-attributed usage accounting (#8556) end-to-end across both terminal
-// journals, in its own sibling module for the same file-size reason.
+// journals, in its own sibling module.
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -1576,7 +1609,7 @@ mod phase_effort_tests;
 mod tap_usage_tests;
 
 // End-to-end tests for the issue-signal sourcing (`story_points`), in their own
-// sibling file for the same file-size reason as `timeline_tests` above.
+// sibling file.
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -1587,8 +1620,7 @@ mod tap_usage_tests;
 mod complexity_tests;
 
 // End-to-end tests for the #9056 issue write-back (posting, idempotency, the
-// `Success`-only gate), in their own sibling file for the same file-size
-// reason as `timeline_tests` above. `writeback`'s own
+// `Success`-only gate), in their own sibling file. `writeback`'s own
 // pure/unit tests live inline in those modules instead.
 #[cfg(test)]
 #[allow(
@@ -1600,8 +1632,7 @@ mod complexity_tests;
 mod writeback_tests;
 
 // End-to-end tests for the #9441 `disposition` field as it lands on a real
-// journal record, in their own sibling file for the same file-size reason as
-// `timeline_tests` above. The classifier's own exhaustive contract tests are
+// journal record, in their own sibling file. The classifier's own exhaustive contract tests are
 // pure and live with it, in `telemetry::disposition`.
 #[cfg(test)]
 #[allow(
@@ -1614,7 +1645,7 @@ mod disposition_tests;
 
 // End-to-end tests for the #9440 `tokens_status` axis (a failed/cancelled
 // sweep's token counters and the absence-case discriminator), in their own
-// sibling file for the same file-size reason as `timeline_tests` above.
+// sibling file.
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -1625,8 +1656,7 @@ mod disposition_tests;
 mod tokens_status_tests;
 
 // Contract tests for the #9465 PR-linkage and actually-ran-model derivation
-// (`pr_numbers`, `model` vs. `config["arm"]`), in their own sibling file for
-// the same file-size reason as `timeline_tests` above.
+// (`pr_numbers`, `model` vs. `config["arm"]`), in their own sibling file.
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -1635,3 +1665,7 @@ mod tokens_status_tests;
     unused_imports
 )]
 mod pr_link_tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, unused_imports)]
+mod sandbox_tests;

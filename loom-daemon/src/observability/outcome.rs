@@ -34,20 +34,46 @@ pub struct BatchOutcome {
     pub acknowledged: usize,
     pub exported: usize,
     pub signals: BTreeMap<String, SignalCounts>,
-    /// Envelopes permanently lost by this flush, by reason (Issue #11527):
-    /// the sender feeds this map into the queue's durable loss ledger, so a
-    /// loss is counted across restarts and reported in `host.export`'s
-    /// `dropped_by_reason`. Reasons are the vocabulary in
-    /// [`super::loss_ledger`] (`status_400`, `non_json_response`, …). Counts
-    /// are **envelopes**, except `receiver_rejected` which the receiver
-    /// reports in signal units (items, not envelopes). Empty means nothing
-    /// was lost: a retryable failure (transient status, timeout, held
-    /// credential refusal) keeps its batch queued and loses nothing, and a
-    /// kind the exporter deliberately does not send is routing, not loss.
-    pub lost: BTreeMap<String, u64>,
+    /// Permanent envelope losses keyed by position in the original batch.
+    /// A sender charges the reason only if it removed that occurrence.
+    /// Receiver rejections have signal units and live in `signals`.
+    pub envelope_losses: BTreeMap<usize, String>,
     pub error: Option<ExportError>,
 }
 impl BatchOutcome {
+    /// Envelope losses belong to the occurrences this acknowledgement settled.
+    pub(super) fn envelope_loss_counts(
+        &self,
+        removed: impl Fn(usize) -> bool,
+    ) -> BTreeMap<String, u64> {
+        let mut counts = BTreeMap::new();
+        for (index, reason) in &self.envelope_losses {
+            if removed(*index) {
+                *counts.entry(reason.clone()).or_default() += 1;
+            }
+        }
+        counts
+    }
+
+    /// Receiver counts belong to the response, even if no occurrence is settled.
+    pub(super) fn receiver_losses(&self) -> BTreeMap<String, u64> {
+        let rejected = self
+            .signals
+            .values()
+            .fold(0u64, |sum, signal| sum.saturating_add(signal.rejected));
+        if rejected == 0 {
+            return BTreeMap::new();
+        }
+        BTreeMap::from([(super::loss_ledger::REASON_RECEIVER_REJECTED.to_string(), rejected)])
+    }
+
+    /// All loss reasons reported by this response, before queue settlement.
+    pub fn lost(&self) -> BTreeMap<String, u64> {
+        let mut counts = self.envelope_loss_counts(|_| true);
+        counts.extend(self.receiver_losses());
+        counts
+    }
+
     pub fn accepted(envelopes: usize) -> Self {
         Self {
             acknowledged: envelopes,

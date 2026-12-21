@@ -71,7 +71,7 @@ use crate::telemetry::{
     RoleTickHealth, SweepResult, SweepStartedRecord, TelemetryEnvelope, TelemetryRecord,
     TokenAccountState, TokenSnapshotRecord,
 };
-use crate::tokens_pool::{account_inventory, health_snapshot, AccountProvider};
+use crate::tokens_pool::{account_inventory, AccountProvider};
 use crate::types::{Event, RoleTickRecord, SweepKind};
 use crate::workspace_pool::WorkspacePool;
 
@@ -100,11 +100,23 @@ pub(crate) struct DispatchState {
     trace_context: Option<crate::telemetry::trace::TraceContext>,
 }
 
+/// The collector's periodic cadences, none of them driven by a bus event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cadences {
+    /// `tokens.snapshot` / `host.health` sampling ([`super::SNAPSHOT_INTERVAL`]).
+    pub snapshot: Duration,
+    /// Private workspace volume walks (#17497): one bounded pass per tick,
+    /// missed ticks skipped.
+    pub seat_volume: Duration,
+}
+
 /// Spawn the collector task on the shared daemon runtime. Subscribes to the
 /// frozen `sweep.global.dispatch` / `sweep.issue.*` topics and periodically
-/// (every `snapshot_interval`) samples host-level records. `daemon_started_at`
-/// is used only to compute `host.health`'s `uptime_sec` (approximated as this
-/// task's own uptime — see [`super::spawn_task`]'s doc comment).
+/// samples host-level records: `host.health` every [`Cadences::snapshot`] and
+/// one private workspace volume walk every [`Cadences::seat_volume`].
+/// `daemon_started_at` is used only to compute `host.health`'s `uptime_sec`
+/// (approximated as this task's own uptime — see [`super::spawn_task`]'s doc
+/// comment).
 ///
 /// `queue` is the fan-out sink (Issue #8756): with N exporters configured
 /// this is a [`super::queue::FanoutQueue`] cloning every envelope into each
@@ -120,7 +132,7 @@ pub fn spawn_task(
     queue: Arc<dyn QueueSink>,
     workspace_root: PathBuf,
     host_id: String,
-    snapshot_interval: Duration,
+    cadences: Cadences,
     daemon_started_at: Instant,
     workspace_pool: Arc<WorkspacePool>,
 ) -> tokio::task::JoinHandle<()> {
@@ -130,7 +142,7 @@ pub fn spawn_task(
         queue,
         workspace_root,
         host_id,
-        snapshot_interval,
+        cadences,
         daemon_started_at,
         workspace_pool,
     ))
@@ -141,20 +153,43 @@ async fn run_collector(
     queue: Arc<dyn QueueSink>,
     workspace_root: PathBuf,
     host_id: String,
-    snapshot_interval: Duration,
+    cadences: Cadences,
     daemon_started_at: Instant,
     workspace_pool: Arc<WorkspacePool>,
 ) {
+    #[cfg(test)]
+    let fixture = tests::SNAPSHOT_FIXTURE.try_with(Arc::clone).ok();
+    #[cfg(test)]
+    let seat_volume_ticks = tests::SEAT_VOLUME_TICKS.try_with(Arc::clone).ok();
+    // A seat-volume test isolates the timer under test: the unrelated host
+    // probes (disk, GPU, identity, rate limits) neither run nor publish.
+    #[cfg(test)]
+    let sample_host = fixture.is_none() && seat_volume_ticks.is_none();
+    #[cfg(not(test))]
+    let sample_host = true;
+    #[cfg(test)]
+    let sample_seat_volumes = fixture.is_none();
+    #[cfg(not(test))]
+    let sample_seat_volumes = true;
     let mut dispatches: HashMap<DispatchKey, DispatchState> = HashMap::new();
     let mut slug_cache: HashMap<String, String> = HashMap::new();
     let mut identities = identity::Sampler::default();
     let mut identity_timer = tokio::time::interval(Duration::from_secs(5));
     identity_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut snapshot_timer = tokio::time::interval(snapshot_interval);
+    let mut snapshot_timer = tokio::time::interval(cadences.snapshot);
     snapshot_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    #[allow(unused_mut)]
+    let mut seat_volume_sampler = super::ops::host::SeatVolumeSampler::new(cadences.seat_volume);
+    #[cfg(test)]
+    if let Some(ticks) = &seat_volume_ticks {
+        seat_volume_sampler.observe_walks(ticks.walks.clone());
+    }
+    let mut seat_volume_timer = tokio::time::interval(cadences.seat_volume);
+    seat_volume_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut disposition_sampler = super::ops::disposition::Sampler::default();
     let mut disposition_timer = tokio::time::interval(DISPOSITION_INTERVAL);
     disposition_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut stage_scan: Option<super::stage_occupancy::Scan> = None;
     // GitHub quota gauges + breaker-skip flush (Issue #10022), OTLP-only.
     let mut ratelimit_timer = tokio::time::interval(super::ops::ratelimit::TICK);
     ratelimit_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -169,7 +204,9 @@ async fn run_collector(
     // record to reach the export queue. Blocking here is fine — this is a
     // bounded, local-disk-only read (no network, no `gh`) and runs once at
     // task startup.
-    run_backfill(&queue, &workspace_root, &workspace_pool).await;
+    if sample_host {
+        run_backfill(&queue, &workspace_root, &workspace_pool).await;
+    }
 
     loop {
         tokio::select! {
@@ -198,12 +235,12 @@ async fn run_collector(
                 }
             }
 
-            _ = identity_timer.tick() => {
+            _ = identity_timer.tick(), if sample_host => {
                 identities.sample(queue.as_ref(), &host_id, &workspace_pool, &mut slug_cache)
                     .await;
             }
 
-            _ = host_status_timer.tick() => {
+            _ = host_status_timer.tick(), if sample_host => {
                 // Sampled and published even without an OTLP exporter:
                 // admission readers (#12114) need the filtered record. Only the
                 // telemetry offer is exporter-gated.
@@ -223,32 +260,95 @@ async fn run_collector(
                 }
             }
 
-            _ = ratelimit_timer.tick() => {
+            _ = ratelimit_timer.tick(), if sample_host => {
                 super::ops::ratelimit::record(&workspace_root).await;
             }
 
+            // Reap a ready scan before a simultaneous snapshot tick. Other
+            // ready branches pause polling without discarding the future.
+            // Shutdown drops it, so no further listings or offers can start.
+            slugs = async {
+                if let Some(scan) = &mut stage_scan {
+                    scan.await
+                } else {
+                    Vec::new()
+                }
+            }, if stage_scan.is_some() => {
+                stage_scan = None;
+                for (root, slug) in slugs {
+                    slug_cache.entry(root).or_insert(slug);
+                }
+            }
+
             _ = snapshot_timer.tick() => {
-                sample_snapshots(
-                    queue.as_ref(),
-                    &workspace_root,
-                    &host_id,
-                    daemon_started_at,
-                    &workspace_pool,
-                    &mut slug_cache,
-                    &mut disposition_sampler,
-                )
-                .await;
+                if sample_host {
+                    sample_snapshots(
+                        queue.as_ref(),
+                        &workspace_root,
+                        &host_id,
+                        daemon_started_at,
+                        &workspace_pool,
+                        &mut slug_cache,
+                        &mut disposition_sampler,
+                    )
+                    .await;
+                }
+                #[cfg(test)]
+                if let Some(fixture) = &fixture {
+                    fixture.record(&mut disposition_sampler).await;
+                }
+
+                // A slow all-pages scan must not hold the snapshot arm open.
+                // Keep only the in-flight future, with no queue of old ticks.
+                if stage_scan.is_none() {
+                    #[cfg(test)]
+                    let fixture_scan = fixture.as_ref().map(|fixture| fixture.stage_scan());
+                    #[cfg(not(test))]
+                    let fixture_scan: Option<super::stage_occupancy::Scan> = None;
+                    stage_scan = match fixture_scan {
+                        Some(scan) => Some(scan),
+                        None => super::stage_occupancy::prepare(&workspace_pool, &slug_cache),
+                    };
+                }
+
                 // Periodic backfill (Issue #5084), same cadence as the host
                 // snapshot: self-heals any terminal record the live
                 // event-bus path missed or mis-attributed, not just the
                 // first-boot case above (e.g. a sweep whose terminal
                 // transition raced this task's own startup).
-                run_backfill(&queue, &workspace_root, &workspace_pool).await;
+                if sample_host {
+                    run_backfill(&queue, &workspace_root, &workspace_pool).await;
+                }
+            }
+
+            _ = seat_volume_timer.tick(), if sample_seat_volumes => {
+                #[cfg(test)]
+                if let Some(ticks) = &seat_volume_ticks {
+                    ticks.fired
+                        .lock()
+                        .unwrap()
+                        .push((tokio::time::Instant::now(), cadences.seat_volume));
+                }
+                #[cfg(test)]
+                let sink = seat_volume_ticks
+                    .as_ref()
+                    .and_then(|ticks| ticks.sink.clone())
+                    .or_else(|| super::ops::global_ops_sink().cloned());
+                #[cfg(not(test))]
+                let sink = super::ops::global_ops_sink().cloned();
+                seat_volume_sampler
+                    .record_if_due(sink, &workspace_root)
+                    .await;
             }
 
             _ = disposition_timer.tick() => {
                 // The same sampler owns both timers. Only the snapshot path
                 // can resolve repo references on the forge.
+                #[cfg(test)]
+                if let Some(fixture) = &fixture {
+                    fixture.record(&mut disposition_sampler).await;
+                    continue;
+                }
                 super::ops::disposition::record(&mut disposition_sampler, None).await;
             }
         }
@@ -894,6 +994,22 @@ fn terminal_records(
     ]
 }
 
+/// Abort a queued blocking read if its owning future goes away. Tokio
+/// cannot interrupt a read that already started, so it keeps its own bound.
+pub(super) async fn run_owned_blocking<T: Send + 'static>(
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    struct AbortQueued(tokio::task::AbortHandle);
+    impl Drop for AbortQueued {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let task = tokio::task::spawn_blocking(read);
+    let _abort_queued = AbortQueued(task.abort_handle());
+    task.await
+}
+
 /// [`fetch_repo_slug`] with a process-lifetime cache keyed by workspace root
 /// path (a repo's slug does not change while the daemon runs — same
 /// rationale as [`crate::safehouse`]'s own `slug_cache`).
@@ -905,14 +1021,26 @@ pub(super) async fn resolve_repo_slug_cached(
     cache: &mut HashMap<String, String>,
     workspace_root: &str,
 ) -> Option<String> {
+    resolve_repo_slug_with_fact(cache, workspace_root)
+        .await
+        .map(|(slug, _)| slug)
+}
+
+/// The same lookup, retaining the host and configured name when repo facts
+/// establish them. Stage occupancy needs this proof to join a listing to its
+/// canonical telemetry identity across a rename or transfer.
+pub(super) async fn resolve_repo_slug_with_fact(
+    cache: &mut HashMap<String, String>,
+    workspace_root: &str,
+) -> Option<(String, Option<crate::forge_repo_facts::Fact>)> {
     if crate::forge_repo_facts::enabled() {
         use crate::forge_repo_facts::{canonical, GhRepoEnv, Lookup};
         let root = std::path::PathBuf::from(workspace_root);
-        match tokio::task::spawn_blocking(move || canonical(&root, GhRepoEnv::Ignore)).await {
+        match run_owned_blocking(move || canonical(&root, GhRepoEnv::Ignore)).await {
             Ok(Lookup::Fact(f)) => {
                 let slug = f.full_name();
                 cache.insert(workspace_root.to_string(), slug.clone());
-                return Some(slug);
+                return Some((slug, Some(f)));
             }
             // `Unavailable` (a failed verify, or its backoff) keeps the
             // last-known slug or the legacy lookup rather than dropping
@@ -921,11 +1049,11 @@ pub(super) async fn resolve_repo_slug_cached(
         }
     }
     if let Some(slug) = cache.get(workspace_root) {
-        return Some(slug.clone());
+        return Some((slug.clone(), None));
     }
     let slug = fetch_repo_slug(Path::new(workspace_root)).await?;
     cache.insert(workspace_root.to_string(), slug.clone());
-    Some(slug)
+    Some((slug, None))
 }
 
 /// Best-effort `gh repo view --json nameWithOwner --jq .nameWithOwner` lookup
@@ -937,7 +1065,7 @@ async fn fetch_repo_slug(workspace_root: &Path) -> Option<String> {
     // #10089: through the facade (counted, bounded); it also points the child
     // at the owner-correct credential for a cross-owner managed repo (#5431).
     let op = Operation::new("collector.repo_slug");
-    let outcome = GhInvocation::new(op, AccessIntent::Read, GhTarget::None, SLUG_FETCH_TIMEOUT)
+    let invocation = GhInvocation::new(op, AccessIntent::Read, GhTarget::None, SLUG_FETCH_TIMEOUT)
         .forge_op(crate::forge_call_stats::ops::REPO_VIEW)
         .current_dir(workspace_root)
         .args([
@@ -947,9 +1075,8 @@ async fn fetch_repo_slug(workspace_root: &Path) -> Option<String> {
             "nameWithOwner",
             "--jq",
             ".nameWithOwner",
-        ])
-        .run_async()
-        .await;
+        ]);
+    let outcome = run_owned_blocking(move || invocation.run()).await.ok()?;
     let output = outcome.ok_output()?;
     let slug = String::from_utf8_lossy(&output.stdout).trim().to_string();
     (!slug.is_empty() && slug.contains('/')).then_some(slug)
@@ -964,7 +1091,7 @@ async fn fetch_repo_slug(workspace_root: &Path) -> Option<String> {
 /// "repo is actually private".
 pub(super) async fn resolve_visibility(slug: &str) -> RepoVisibility {
     let owned = slug.to_string();
-    match tokio::task::spawn_blocking(move || derive_visibility(&owned)).await {
+    match run_owned_blocking(move || derive_visibility(&owned)).await {
         Ok(visibility) => visibility,
         Err(join_error) => {
             log::warn!(
@@ -1009,13 +1136,14 @@ async fn sample_snapshots(
     // OTLP-only ops sink — a no-op (no reads at all) without an OTLP exporter.
     super::ops::quota::record(workspace_root, &token_record.accounts).await;
     queue.offer(TelemetryEnvelope::new(host_id, TelemetryRecord::TokensSnapshot(token_record)));
-    // ONE `df -Pk` sample per tick feeds both host.health's GB fields and the
-    // ops byte gauges (#8857 — it used to run twice).
+    // Reuse the worktree reading for both host.health's GB fields and the byte
+    // gauges (#8857). The root gauges use their own reading of `/`.
     let root = workspace_root.to_path_buf();
-    let worktree_volume =
-        tokio::task::spawn_blocking(move || crate::disk_headroom::worktree_root_disk_bytes(&root))
+    let host_disks =
+        tokio::task::spawn_blocking(move || crate::disk_headroom::sample_host_disks(&root))
             .await
-            .unwrap_or((None, None));
+            .unwrap_or_default();
+    let worktree_volume = (host_disks.worktree_free, host_disks.worktree_total);
     let health_record = sample_host_health(
         workspace_root,
         daemon_started_at,
@@ -1036,12 +1164,9 @@ async fn sample_snapshots(
             &super::global_export_queue_stats(),
         )),
     ));
-    // Memory/swap/worktree-volume gauges (Issue #8860), same cadence, through
-    // the OTLP-only ops sink — a no-op when no OTLP exporter is running.
-    super::ops::host::record(worktree_volume).await;
-    // Merge-chain re-date pressure (Issue #10163), OTLP-only: local `git log`
-    // reads, no forge call; a no-op without the ops sink.
-    super::ops::redate_chain::record(workspace_pool).await;
+    // Memory/swap/worktree-volume/root-volume gauges (Issue #8860, #17404), same
+    // cadence, through the OTLP-only ops sink — a no-op when no OTLP exporter is running.
+    super::ops::host::record(host_disks).await;
     // Resolve disposition repo references at the existing snapshot cadence,
     // and offer rows if the faster sample has not consumed this summary yet.
     super::ops::disposition::record(disposition_sampler, Some(slug_cache)).await;
@@ -1050,11 +1175,6 @@ async fn sample_snapshots(
     // work-ahead. Reads only the repo-ref cache warmed above, so
     // it makes no forge call; a no-op without the OTLP sink or a fresh tick.
     super::dispatch_eligibility::record();
-    // Per-stage occupancy gauge (Issue #12866), OTLP-only: the items still
-    // waiting in triage / approval / operator hold. Counts come from the
-    // mirror snapshot or ETag-cached all-pages label listings; a no-op
-    // without the OTLP sink.
-    super::stage_occupancy::record(workspace_pool, slug_cache).await;
     // Per-account Codex session-container state (Issue #10455): export the
     // gauge from the always-on watch's newest observations. No docker call
     // here (the watch owns the bounded snapshot), so a wedged Docker cannot
@@ -1124,9 +1244,19 @@ fn sample_token_snapshot(workspace_root: &Path) -> TokenSnapshotRecord {
             });
         }
     }
+    // #13942: the fleet-convergence drift signal. Next to the usage series so
+    // "how stale is the probe every host is acting on" is one query, not a
+    // log read across workers. Absent sidecar ⇒ absent field, never zero.
+    let fleet_probe_age_secs =
+        crate::tokens_pool::fleet_probe::read_sidecar(&pool_dir).map(|snapshot| {
+            Utc::now()
+                .signed_duration_since(snapshot.probed_at)
+                .num_seconds()
+        });
     TokenSnapshotRecord {
         captured_at: Utc::now(),
         accounts,
+        fleet_probe_age_secs,
     }
 }
 
@@ -1145,11 +1275,6 @@ fn sample_token_snapshot(workspace_root: &Path) -> TokenSnapshotRecord {
 /// health file degrades to no rows for that provider rather than an error,
 /// matching the `.ranking` soft-fail above.
 fn sample_registry_provider_accounts(workspace_root: &Path) -> Vec<TokenAccountState> {
-    // One consistent read for the whole sample. A failed read is unknown
-    // capacity; only a successfully read snapshot can imply no health hold.
-    let Ok(health) = health_snapshot(workspace_root) else {
-        return Vec::new();
-    };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -1160,6 +1285,11 @@ fn sample_registry_provider_accounts(workspace_root: &Path) -> Vec<TokenAccountS
             continue;
         }
         let Ok(inventory) = account_inventory(workspace_root, provider) else {
+            continue;
+        };
+        let Ok(health) =
+            crate::tokens_pool::health::inventory_health_snapshot(workspace_root, &inventory, now)
+        else {
             continue;
         };
         for descriptor in inventory.into_iter().filter(|account| account.enabled) {
@@ -1200,11 +1330,8 @@ async fn sample_host_health(
     // `spawn_blocking` per the exact pattern `work_finder`'s dynamic-cap tick
     // already uses.
     let _ = tokio::task::spawn_blocking(crate::cpu_headroom::refresh_cpu_util_cache).await;
-    // Free AND total (#5356) come from the SAME `df -Pk` sample — one
-    // subprocess spawn, not two — so the pair can never disagree about which
-    // filesystem or point in time they describe. The caller took that sample
-    // in bytes (#8857) so the ops gauges share it; GB here is the same integer
-    // floor `disk_headroom::parse_df_*_gb` applies (`kb / 1024 / 1024`).
+    // Both fields come from the same filesystem reading (#5356) used by the
+    // ops byte gauges (#8857). Convert the byte counts to whole GiB.
     let (worktree_root_free_gb, worktree_root_total_gb) = (
         worktree_volume_bytes
             .0

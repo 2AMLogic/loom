@@ -13,6 +13,7 @@
 //! The #6201 tests in `role_runner/tests.rs` are deliberately untouched: they
 //! drive a `FakeRunner` that bypasses the walk and the launch path, so the
 //! hold cannot reach them. This is their sibling for the path that does.
+use crate::env_test_support::EnvGuard;
 use crate::exec_test_support::write_executable;
 use crate::role_runner::{
     new_in_progress_guard, spawn_multi_role_task_with, RoleInvocationRunner, RoleSpec,
@@ -49,32 +50,19 @@ const ISOLATED: [&str; 12] = [
     launch_failure_hold::THRESHOLD_ENV,
 ];
 
-struct Env(Vec<(&'static str, Option<String>)>);
+struct Env(#[allow(dead_code)] EnvGuard);
 
 impl Env {
     fn new() -> Self {
-        let prior = ISOLATED
-            .iter()
-            .map(|key| {
-                let prior = std::env::var(key).ok();
-                std::env::remove_var(key);
-                (*key, prior)
-            })
-            .collect();
+        let env = EnvGuard::clear(&ISOLATED);
         launch_failure_hold::reset_for_tests();
-        Self(prior)
+        Self(env)
     }
 }
 
 impl Drop for Env {
     fn drop(&mut self) {
         launch_failure_hold::reset_for_tests();
-        for (key, value) in self.0.drain(..) {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
     }
 }
 
@@ -86,45 +74,27 @@ impl Drop for Env {
 /// and dispatches fail-open instead of reaching the real forge. Callers
 /// must be `#[serial]` with the other tests that set these.
 struct LoopIsolation {
+    _env: EnvGuard,
     _scratch: tempfile::TempDir,
-    prior: Vec<(&'static str, Option<std::ffi::OsString>)>,
 }
 
 impl LoopIsolation {
     fn new(gh_bin: &Path) -> Self {
         let scratch = tempfile::tempdir().unwrap();
-        let keys: [(&'static str, std::path::PathBuf); 3] = [
-            (
-                crate::workspace_registry::REGISTRY_PATH_ENV,
-                scratch.path().join("workspaces.json"),
-            ),
-            (crate::auto_update::AUTO_UPDATE_STATE_DIR_ENV, scratch.path().join("state")),
-            // The queue gate resolves its `gh` through `LOOM_GH_BIN`
-            // (`concurrent_dispatch::gate_gh_bin`).
-            ("LOOM_GH_BIN", gh_bin.to_path_buf()),
-        ];
-        let prior = keys
-            .iter()
-            .map(|(key, value)| {
-                let prior = std::env::var_os(key);
-                std::env::set_var(key, value);
-                (*key, prior)
-            })
-            .collect();
+        let env = EnvGuard::set(
+            crate::workspace_registry::REGISTRY_PATH_ENV,
+            scratch.path().join("workspaces.json"),
+        )
+        .and_set(
+            crate::auto_update::AUTO_UPDATE_STATE_DIR_ENV,
+            Some(scratch.path().join("state").as_os_str()),
+        )
+        // The queue gate resolves its `gh` through `LOOM_GH_BIN`
+        // (`concurrent_dispatch::gate_gh_bin`).
+        .and_set("LOOM_GH_BIN", Some(gh_bin.as_os_str()));
         Self {
+            _env: env,
             _scratch: scratch,
-            prior,
-        }
-    }
-}
-
-impl Drop for LoopIsolation {
-    fn drop(&mut self) {
-        for (key, value) in self.prior.drain(..) {
-            match value {
-                Some(v) => std::env::set_var(key, v),
-                None => std::env::remove_var(key),
-            }
         }
     }
 }

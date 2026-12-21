@@ -163,8 +163,8 @@ tail -f "$DAEMON_LOG_FILE" 2>/dev/null | while IFS= read -r line; do
     echo -e "${GRAY}${line}${NC}"
   elif echo "$line" | grep -q "CreateTerminal\|DestroyTerminal"; then
     echo -e "${BLUE}${line}${NC}"
-  elif echo "$line" | grep -q "SendInput\|GetTerminalOutput"; then
-    # Skip high-frequency polling messages (or show in gray)
+  elif echo "$line" | grep -q "SendInput"; then
+    # Per-request traffic: show in gray
     echo -e "${GRAY}${line}${NC}"
   else
     echo "$line"

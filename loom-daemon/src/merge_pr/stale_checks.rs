@@ -16,15 +16,24 @@ use chrono::{DateTime, Utc};
 ///
 /// `started_at` is `None` for a run that has not started yet (GitHub leaves it
 /// null while a run is queued) and for API responses that omitted it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckRun {
     pub name: String,
-    /// `completed`, `in_progress`, `queued`, …
+    /// `completed`, `in_progress`, `queued`, … — preserved verbatim so a
+    /// settled row whose raw `status` disagreed can still report it (#15371).
     pub status: String,
+    /// Whether [`super::check_runs_rollup::is_settled`] classified the raw row
+    /// as terminal (`status == "completed"`, or a string `conclusion` with a
+    /// non-null `completed_at`, #13758 / #15371).
+    pub settled: bool,
     /// `Some("success")`, `Some("failure")`, …; `None` until completed.
     pub conclusion: Option<String>,
     /// When the run started; `None` until it has.
     pub started_at: Option<DateTime<Utc>>,
+    /// When the run completed; `None` until it has. The `--release-hold`
+    /// stale-check guard (#16144) compares it against the base tip's commit
+    /// time.
+    pub completed_at: Option<DateTime<Utc>>,
 }
 
 pub mod fetch;

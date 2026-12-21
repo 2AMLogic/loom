@@ -835,6 +835,16 @@ fn log_probe_reads_the_newest_work_finder_line() {
     assert_eq!(work_finder_log_tick_age_secs(log, log_now()), Some(29));
 }
 
+/// #16434: the watchdog's stall line carries `work_finder:` but means the loop
+/// is wedged; it must never read as corroborating liveness.
+#[test]
+fn log_probe_ignores_the_watchdog_stall_line() {
+    let stall = "[2026-07-31T14:29:59.000Z] [ERROR] work_finder: tick 17 stalled host_id=\"h\" age_s=1200\n";
+    assert_eq!(work_finder_log_tick_age_secs(stall, log_now()), None);
+    let mixed = format!("[2026-07-31T14:20:00.000Z] [INFO] work_finder: tick — cap 16\n{stall}");
+    assert_eq!(work_finder_log_tick_age_secs(&mixed, log_now()), Some(600));
+}
+
 #[test]
 fn log_probe_returns_none_without_a_work_finder_line() {
     let log = "[2026-07-31T14:29:59.000Z] [INFO] sweep_registry: reaped 1 finished sweep\n";

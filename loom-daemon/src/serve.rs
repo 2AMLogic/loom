@@ -120,8 +120,8 @@ const PEERS_PATH: &str = "/api/peers";
 /// Path the consolidated health-verdict endpoint answers (Issue #4761).
 const HEALTH_PATH: &str = "/api/health";
 
-/// The API-key pool account view (Issue #8447) — its own module so this file,
-/// already over the file-size ratchet's threshold, keeps only the route.
+/// The API-key pool account view (Issue #8447) — its own module so this file
+/// keeps only the route.
 pub mod api_keys;
 
 /// Every route this listener answers (used for the 404 dispatch check).
@@ -287,9 +287,7 @@ pub fn build_snapshot(report: DaemonStatusReport) -> StatusSnapshot {
 #[cfg(test)]
 mod dashboard_queue_tests;
 /// The `DaemonStatus` round-trip and its root-scaled budget (Issue #8224),
-/// extracted to a sibling module because this file is frozen by the file-size
-/// ratchet (`scripts/check-file-size-budget.sh`; see
-/// `.loom/docs/file-size-policy.md`).
+/// extracted to a sibling module.
 mod status_fetch;
 use status_fetch::fetch_report;
 
@@ -706,11 +704,14 @@ async fn handle_health(
         // tmpfs mount) this daemon-authoritative route does not gather, so no
         // `tmpfs_visibility` section renders here.
         tmpfs_visibility: None,
-        ci_telemetry: None,
         // #11740: the in-process last fleet-sync pass, so the dashboard's
         // health route raises `fleet_identity` too.
         fleet_sync: crate::fleet_sync::cached_status(),
         resync_pins,
+        // #14223: the canonical-owner drift check needs the CLI-side git
+        // reads + per-repo forge probes; this in-daemon route threads `None`
+        // ("not collected here"), like `limit_calibration` above.
+        owner_drift: None,
     });
 
     let mut body = serde_json::to_value(&health)?;

@@ -18,6 +18,22 @@
 //! (`LOOM_MACHINE_CHECKOUT`) so a dispatched child on a pristine fleet host
 //! can still find the refreshed owner dir.
 //!
+//! What this seam deliberately does **not** pin is a worktree. No dispatched
+//! child — a sweep, a step, a role tick, a `worker run` — is handed a
+//! `LOOM_WORKTREE_PATH`: the only place the daemon sets it is the tmux
+//! terminal path (`agent_session::spawn`), and `session_exec::host`'s
+//! `seat_context_env` merely forwards a value already present. The `agy`
+//! adapter (`defaults/scripts/spawn-agy.sh`) refuses a worker-role launch at
+//! exit 78 unless that variable names an existing absolute directory, and
+//! #16159 records keeping that refusal as the **only** gate a worker-role
+//! `agy` entry in a preference or draw list has — rather than wiring a pin
+//! here, which for a Builder step would have the daemon create the issue
+//! worktree before the session that owns it runs, and for a Judge step, which
+//! has none, confine the guarded write surface to the primary checkout. A pin
+//! added here would end that decision without a sign, so
+//! `tests::a_dispatched_child_is_pinned_to_no_worktree_path` asserts the
+//! absence instead of leaving it to a grep.
+//!
 //! # Why the marker travels in the environment
 //!
 //! The ordered-preference walk (#8436/#8554) runs in the **daemon's** process,
@@ -38,6 +54,32 @@ use std::process::Command;
 /// It is observability payload, deliberately named apart from `LOOM_RUNTIME`
 /// so it can never be mistaken for one.
 pub const PREFERENCE_MARKER_ENV: &str = "LOOM_RUNTIME_PREFERENCE_MARKER";
+
+/// Truthful wall-clock budget environment variables exported to dispatched
+/// worker sessions so agents can pace work against their real reaper ceiling (#17334).
+pub const STEP_STARTED_UTC_ENV: &str = "LOOM_STEP_STARTED_UTC";
+pub const STEP_TIMEOUT_SECS_ENV: &str = "LOOM_STEP_TIMEOUT_SECS";
+pub const STEP_DEADLINE_UTC_ENV: &str = "LOOM_STEP_DEADLINE_UTC";
+
+/// Export `LOOM_STEP_STARTED_UTC`, `LOOM_STEP_TIMEOUT_SECS`, and
+/// `LOOM_STEP_DEADLINE_UTC` onto `cmd` when `timeout` is non-zero (#17334).
+pub fn apply_time_budget_env(
+    cmd: &mut Command,
+    started_at: chrono::DateTime<chrono::Utc>,
+    timeout: std::time::Duration,
+) {
+    let secs = timeout.as_secs();
+    if secs == 0 {
+        return;
+    }
+    let started_str = started_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let clamped_secs = i64::try_from(secs).unwrap_or(i64::MAX);
+    let deadline_str = (started_at + chrono::Duration::seconds(clamped_secs))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    cmd.env(STEP_STARTED_UTC_ENV, started_str)
+        .env(STEP_TIMEOUT_SECS_ENV, secs.to_string())
+        .env(STEP_DEADLINE_UTC_ENV, deadline_str);
+}
 
 /// Pin `cmd`'s environment to the already-admitted launch, log the admission,
 /// and warn on a declared-vs-admitted runtime divergence.
@@ -176,6 +218,7 @@ mod tests {
             model_profile: Some("zai-metered".into()),
             model: None,
             draw: None,
+            escalation: None,
         }
     }
 
@@ -191,6 +234,7 @@ mod tests {
             model_profile: None,
             model: None,
             draw: None,
+            escalation: None,
         }
     }
 
@@ -381,6 +425,41 @@ mod tests {
         assert!(env_of(&opted_out).is_empty(), "{:?}", env_of(&opted_out));
     }
 
+    /// #16159: a dispatched child is pinned to **no** worktree. The `agy`
+    /// adapter refuses a worker-role launch at exit 78 unless
+    /// `LOOM_WORKTREE_PATH` names an existing absolute directory, and that
+    /// refusal — not a pin on this seam — is the recorded gate that keeps a
+    /// worker-role `agy` entry in a preference or draw list from launching
+    /// anything. Handing a step a path here would void the decision without
+    /// a sign: the launch would proceed with the guarded tools confined to
+    /// whatever was pinned. So the absence is asserted, in every admission
+    /// shape, as set **or** removed (`get_envs` reports an explicit removal
+    /// as a `None` value, which `env_of` filters away): neither may appear.
+    #[test]
+    fn a_dispatched_child_is_pinned_to_no_worktree_path() {
+        for admission in [
+            admitted(None),
+            admitted(Some(stamp())),
+            admitted(Some(bare_stamp())),
+        ] {
+            let mut cmd = Command::new("/bin/true");
+            apply_launch_env(&mut cmd, Some(&admission), "test");
+            assert!(
+                !cmd.get_envs()
+                    .any(|(name, _)| name.to_str() == Some("LOOM_WORKTREE_PATH")),
+                "INVARIANT (#16159): apply_launch_env must neither set nor remove \
+                 LOOM_WORKTREE_PATH — the agy adapter's exit 78 is the recorded gate \
+                 for a worker-role launch: {:?}",
+                env_of(&cmd)
+            );
+        }
+
+        // The opt-out stays a no-op on the whole environment, this var included.
+        let mut opted_out = Command::new("/bin/true");
+        apply_launch_env(&mut opted_out, None, "test");
+        assert!(opted_out.get_envs().next().is_none());
+    }
+
     /// #12207: an admitted launch carries the front's read routing, set or
     /// removed, so `spawn-worker.sh` hands it on to the agent; before, no
     /// dispatched agent ever saw the gateway.
@@ -413,5 +492,23 @@ mod tests {
             Some(std::ffi::OsStr::new("/w/.loom/gh-config-gateway"))
         )));
         assert!(envs.contains(&(std::ffi::OsStr::new("X"), None)), "None removes: {envs:?}");
+    }
+
+    #[test]
+    fn time_budget_env_exports_truthful_started_timeout_and_deadline() {
+        use chrono::TimeZone;
+        let started = chrono::Utc.with_ymd_and_hms(2026, 12, 9, 18, 0, 0).unwrap();
+        let mut cmd = Command::new("/bin/true");
+        apply_time_budget_env(&mut cmd, started, std::time::Duration::from_secs(1800));
+        let map: std::collections::BTreeMap<_, _> = env_of(&cmd).into_iter().collect();
+        assert_eq!(map.get(STEP_STARTED_UTC_ENV).map(String::as_str), Some("2026-12-09T18:00:00Z"));
+        assert_eq!(map.get(STEP_TIMEOUT_SECS_ENV).map(String::as_str), Some("1800"));
+        assert_eq!(
+            map.get(STEP_DEADLINE_UTC_ENV).map(String::as_str),
+            Some("2026-12-09T18:30:00Z")
+        );
+        assert!(crate::daemon_start::envh::is_session_scoped_env_key(STEP_STARTED_UTC_ENV));
+        assert!(crate::daemon_start::envh::is_session_scoped_env_key(STEP_TIMEOUT_SECS_ENV));
+        assert!(crate::daemon_start::envh::is_session_scoped_env_key(STEP_DEADLINE_UTC_ENV));
     }
 }

@@ -27,8 +27,8 @@
 //! matching (claims, leases, "already commented" checks, Judge/Champion author
 //! checks), auto-merge arming, and the audit trail. The measured drain is
 //! almost entirely reads. So this module is consulted **only** on read paths,
-//! and [`select_for_repo`] is deliberately not reachable from any write call
-//! site — one write identity survives.
+//! and the [`crate::forge_identity`] read-routing entry point is deliberately
+//! not reachable from any write call site — one write identity survives.
 //!
 //! # Absent ⇒ nothing changes
 //!
@@ -219,34 +219,6 @@ pub fn spill_index(owner_repo: &str, affinity_key: &str, len: usize) -> Option<u
     keyed_index(b"loom-read-pool/spill/v1:", owner_repo, affinity_key, len)
 }
 
-/// Pick the member that should serve reads for `owner_repo`, skipping any
-/// member currently withdrawn.
-///
-/// Walks forward from the hashed index so the fallback order is itself
-/// deterministic: two hosts that both see the same member withdrawn land on the
-/// same replacement. Returns `None` when the pool is empty **or every member is
-/// withdrawn** — the caller then falls back to the primary/pinned App, and it is
-/// that fallback, not this function, that lets the rate-limit breaker trip only
-/// once nothing is left.
-#[must_use]
-pub fn select_for_repo<'a>(pool: &'a [PoolMember], owner_repo: &str) -> Option<&'a PoolMember> {
-    select_for_repo_at(pool, owner_repo, SystemTime::now())
-}
-
-/// [`select_for_repo`] with an injected clock, so the withdrawal behaviour is
-/// testable without sleeping.
-#[must_use]
-pub fn select_for_repo_at<'a>(
-    pool: &'a [PoolMember],
-    owner_repo: &str,
-    now: SystemTime,
-) -> Option<&'a PoolMember> {
-    let start = assignment_index(owner_repo, pool.len())?;
-    walk_order(start, pool.len())
-        .map(|i| &pool[i])
-        .find(|member| !is_withdrawn_at(&member.app_id, now))
-}
-
 /// The one deterministic walk every reader choice uses (W4-B): `start`,
 /// then forward around a pool of `len`. Two hosts that agree on `start` and
 /// on which members are unusable land on the same member.
@@ -353,12 +325,71 @@ impl ResourceScope {
     }
 }
 
-/// `(app id, owner lowercased, scope)` -> the instant it becomes eligible.
+/// `(app id, owner lowercased, scope)` -> the current withdrawal and its evidence.
 type ScopedKey = (String, String, ResourceScope);
 
-fn scoped_withdrawals() -> &'static Mutex<HashMap<ScopedKey, SystemTime>> {
-    static SCOPED: OnceLock<Mutex<HashMap<ScopedKey, SystemTime>>> = OnceLock::new();
+#[derive(Clone, Copy)]
+struct PrimaryGraphql {
+    until: SystemTime,
+    observed_at: SystemTime,
+}
+
+struct ScopedWithdrawal {
+    until: SystemTime,
+    budget_until: Option<SystemTime>,
+    primary_graphql: Option<PrimaryGraphql>,
+    other_until: Option<SystemTime>,
+}
+
+enum ScopedCause {
+    Other,
+    Budget,
+    PrimaryGraphql { observed_at: SystemTime },
+}
+
+fn scoped_withdrawals() -> &'static Mutex<HashMap<ScopedKey, ScopedWithdrawal>> {
+    static SCOPED: OnceLock<Mutex<HashMap<ScopedKey, ScopedWithdrawal>>> = OnceLock::new();
     SCOPED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_scoped_withdrawal(
+    app_id: &str,
+    owner: &str,
+    scope: ResourceScope,
+    until: SystemTime,
+    cause: ScopedCause,
+) -> SystemTime {
+    let Ok(mut map) = scoped_withdrawals().lock() else {
+        return until; // a poisoned lock must not take reads down
+    };
+    let held = map
+        .entry((app_id.to_string(), owner.to_ascii_lowercase(), scope))
+        .or_insert(ScopedWithdrawal {
+            until,
+            budget_until: None,
+            primary_graphql: None,
+            other_until: None,
+        });
+    held.until = held.until.max(until);
+    if !matches!(cause, ScopedCause::Other) {
+        // Keep the generic budget hold at the effective withdrawal end.
+        held.budget_until = held.budget_until.max(Some(held.until));
+    }
+    if let ScopedCause::PrimaryGraphql { observed_at } = cause {
+        let evidence = held
+            .primary_graphql
+            .get_or_insert(PrimaryGraphql { until, observed_at });
+        // A newer observation may describe a different, shorter window.
+        // Keep its time and expiry together even while the generic hold stays longer.
+        if observed_at > evidence.observed_at {
+            *evidence = PrimaryGraphql { until, observed_at };
+        } else if observed_at == evidence.observed_at {
+            evidence.until = evidence.until.min(until);
+        }
+    } else {
+        held.other_until = held.other_until.max(Some(until));
+    }
+    held.until
 }
 
 /// Withdraw reader `app_id` from `owner`'s `scope` until `until`. Like
@@ -371,24 +402,7 @@ pub fn withdraw_scoped_until(
     scope: ResourceScope,
     until: SystemTime,
 ) -> SystemTime {
-    let Ok(mut map) = scoped_withdrawals().lock() else {
-        return until; // a poisoned lock must not take reads down
-    };
-    let held = map
-        .entry((app_id.to_string(), owner.to_ascii_lowercase(), scope))
-        .or_insert(until);
-    if until > *held {
-        *held = until;
-    }
-    *held
-}
-
-/// The scoped withdrawals that are about **budget** (a primary or secondary
-/// rate limit), as opposed to a refused credential. Same key and end as the
-/// entry [`withdraw_scoped_budget_until`] also writes to the scoped table.
-fn budget_withdrawals() -> &'static Mutex<HashMap<ScopedKey, SystemTime>> {
-    static BUDGET: OnceLock<Mutex<HashMap<ScopedKey, SystemTime>>> = OnceLock::new();
-    BUDGET.get_or_init(|| Mutex::new(HashMap::new()))
+    record_scoped_withdrawal(app_id, owner, scope, until, ScopedCause::Other)
 }
 
 /// [`withdraw_scoped_until`] for a rate limit: the reader is out of
@@ -401,16 +415,43 @@ pub fn withdraw_scoped_budget_until(
     scope: ResourceScope,
     until: SystemTime,
 ) -> SystemTime {
-    let held = withdraw_scoped_until(app_id, owner, scope, until);
-    if let Ok(mut map) = budget_withdrawals().lock() {
-        let slot = map
-            .entry((app_id.to_string(), owner.to_ascii_lowercase(), scope))
-            .or_insert(held);
-        if held > *slot {
-            *slot = held;
-        }
+    record_scoped_withdrawal(app_id, owner, scope, until, ScopedCause::Budget)
+}
+
+/// Record a positively observed primary GraphQL refusal. Its proof expires at
+/// its own end, even when other withdrawals keep the bucket ineligible longer.
+pub(crate) fn withdraw_primary_graphql_until(
+    app_id: &str,
+    owner: &str,
+    until: SystemTime,
+    observed_at: SystemTime,
+) -> SystemTime {
+    record_scoped_withdrawal(
+        app_id,
+        owner,
+        ResourceScope::Graphql,
+        until,
+        ScopedCause::PrimaryGraphql { observed_at },
+    )
+}
+
+/// A live primary-only proof for this installation. An overlapping All-scope
+/// or unqualified GraphQL hold prevents the narrower fallback authorization.
+pub(crate) fn primary_graphql_observed_at(
+    app_id: &str,
+    owner: &str,
+    now: SystemTime,
+) -> Option<SystemTime> {
+    let map = scoped_withdrawals().lock().ok()?;
+    let mut key = (app_id.to_string(), owner.to_ascii_lowercase(), ResourceScope::All);
+    if map.get(&key).is_some_and(|held| now < held.until) {
+        return None;
     }
-    held
+    key.2 = ResourceScope::Graphql;
+    let held = map.get(&key)?;
+    let proof = held.primary_graphql?;
+    (now < proof.until && !held.other_until.is_some_and(|until| now < until))
+        .then_some(proof.observed_at)
 }
 
 /// Whether reader `app_id` is withdrawn from `owner`'s `resource` at `now`
@@ -423,7 +464,7 @@ pub fn is_budget_withdrawn_at(
     resource: Resource,
     now: SystemTime,
 ) -> bool {
-    let Ok(map) = budget_withdrawals().lock() else {
+    let Ok(map) = scoped_withdrawals().lock() else {
         return false; // unknown cause: never shed on it
     };
     let owner = owner.to_ascii_lowercase();
@@ -431,7 +472,8 @@ pub fn is_budget_withdrawn_at(
         .into_iter()
         .any(|scope| {
             map.get(&(app_id.to_string(), owner.clone(), scope))
-                .is_some_and(|&until| now < until)
+                .and_then(|held| held.budget_until)
+                .is_some_and(|until| now < until)
         })
 }
 
@@ -452,7 +494,7 @@ pub fn is_withdrawn_scoped_at(
         .into_iter()
         .any(|scope| {
             map.get(&(app_id.to_string(), owner.clone(), scope))
-                .is_some_and(|&until| now < until)
+                .is_some_and(|held| now < held.until)
         })
 }
 
@@ -481,7 +523,7 @@ pub fn scoped_withdrawal_until(
         .into_iter()
         .filter_map(|scope| {
             map.get(&(app_id.to_string(), owner.clone(), scope))
-                .copied()
+                .map(|held| held.until)
         })
         .filter(|&until| now < until)
         .max()
@@ -498,8 +540,8 @@ pub fn live_scoped_withdrawals(
     };
     let mut out: Vec<_> = map
         .iter()
-        .filter(|(_, &until)| now < until)
-        .map(|((app, owner, scope), &until)| (app.clone(), owner.clone(), *scope, until))
+        .filter(|(_, held)| now < held.until)
+        .map(|((app, owner, scope), held)| (app.clone(), owner.clone(), *scope, held.until))
         .collect();
     out.sort_by(|a, b| (&a.0, &a.1, a.2).cmp(&(&b.0, &b.1, b.2)));
     out
@@ -525,18 +567,8 @@ pub fn gh_config_dir_for_owner_app(workspace_root: &Path, owner: &str, app_id: &
 mod tests {
     use super::*;
 
-    fn pool(ids: &[&str]) -> Vec<PoolMember> {
-        ids.iter()
-            .map(|id| PoolMember {
-                app_id: (*id).to_string(),
-                private_key_path: PathBuf::from(format!("/keys/{id}.pem")),
-            })
-            .collect()
-    }
-
     #[test]
     fn an_empty_pool_selects_nothing() {
-        assert_eq!(select_for_repo(&[], "2AMLogic/2am"), None);
         assert_eq!(assignment_index("2AMLogic/2am", 0), None);
     }
 
@@ -638,28 +670,6 @@ mod tests {
     // to itself. A shared "clear the map" helper would be the obvious
     // alternative and is the wrong one: it makes each test's correctness
     // depend on no sibling running concurrently.
-
-    #[test]
-    fn a_withdrawn_member_is_skipped_deterministically() {
-        let members = pool(&["skip-a", "skip-b", "skip-c"]);
-        let repo = "2AMLogic/2am";
-        let chosen = select_for_repo(&members, repo).unwrap().app_id.clone();
-
-        withdraw(&chosen);
-        let replacement = select_for_repo(&members, repo).unwrap();
-        assert_ne!(replacement.app_id, chosen);
-        // Deterministic fallback: the same replacement every time, so two
-        // hosts seeing the same withdrawal agree.
-        assert_eq!(select_for_repo(&members, repo).unwrap().app_id, replacement.app_id);
-    }
-
-    #[test]
-    fn every_member_withdrawn_selects_nothing() {
-        let members = pool(&["all-a", "all-b"]);
-        withdraw("all-a");
-        withdraw("all-b");
-        assert_eq!(select_for_repo(&members, "2AMLogic/2am"), None);
-    }
 
     #[test]
     fn a_withdrawal_expires() {

@@ -15,9 +15,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
+use serde_json::json;
 use tempfile::TempDir;
 
-use super::git::WORKTREE_PREFIX;
+use super::git::{resync_message, WORKTREE_PREFIX};
 use super::*;
 use crate::fleet_store::resync_claim::test_support::{FakeRefForge, Fault, Shared};
 use crate::fleet_store::resync_claim::{claim_message, CLAIM_REF};
@@ -749,6 +750,29 @@ fn a_release_that_changes_no_installed_file_makes_no_claim_and_no_commit() {
 }
 
 #[test]
+fn committed_stub_gitignore_matches_in_resync_export() {
+    let fx = Fixture::new(Seed {
+        current: true,
+        ..STALE
+    });
+    let manifest = "{\"name\":\"loom-workspace\"}\n";
+    fx.push_from_seed("install package stub", |root| {
+        write(&root.join("package.json"), manifest);
+        crate::init::update_gitignore(root).unwrap();
+    });
+    assert!(fx.origin_file(".gitignore").contains("/pnpm-lock.yaml"));
+
+    // The checkout can have different local contents from the commit the
+    // fleet pass is evaluating. The export must use the committed stub.
+    write(&fx.seed.join("package.json"), "{\"name\":\"consumer\"}\n");
+    let exported = TempDir::new().unwrap();
+    git::export_surfaces(&fx.seed, &fx.origin_head(), exported.path()).unwrap();
+    let diff = materialize_with(&payload_from(&fx.new_defaults), exported.path()).unwrap();
+    assert!(diff.is_empty(), "{diff:?}");
+    assert_eq!(fs::read_to_string(exported.path().join("package.json")).unwrap(), manifest);
+}
+
+#[test]
 fn an_empty_diff_is_w0_whatever_the_stamp_says() {
     // Files equal to the payload under a stamp no resync will ever rewrite:
     // one with no `requires_daemon` (ResyncOwed), one below the floor (W3 by
@@ -948,19 +972,46 @@ fn branch_protection_backs_off_at_the_cap_and_alerts_at_once() {
     assert!(host.resync_worktrees().is_empty());
 
     // Inside the backoff nothing is tried: no fetch, no claim, no new alert.
+    // Nor is the failure repeated: at the 60s cadence every pass still
+    // reports the reason, but the disposition is DEBUG (#17451).
     let calls = fx.forge.calls.borrow().len();
-    host.now.set(t0() + ChronoDuration::hours(5));
-    let waiting = host.pass();
-    assert_eq!(only(&waiting).state, WState::W1);
-    assert!(reason(only(&waiting)).starts_with("backoff until "));
-    assert!(waiting.alerts.is_empty());
+    let first = reason(report).to_string();
+    for minutes in [1i64, 2, 3, 60, 299] {
+        host.now.set(t0() + ChronoDuration::minutes(minutes));
+        let mut waiting = None;
+        let logs = crate::test_log_capture::capture_logs(|| waiting = Some(host.pass()));
+        let waiting = waiting.unwrap();
+        assert_eq!(only(&waiting).state, WState::W1, "{logs:?}");
+        assert_eq!(reason(only(&waiting)), first, "{logs:?}");
+        assert!(waiting.alerts.is_empty());
+        assert!(
+            logs.iter()
+                .all(|(l, _)| matches!(l, log::Level::Debug | log::Level::Info)),
+            "{logs:?}"
+        );
+        let lines: Vec<_> = logs
+            .iter()
+            .filter(|(_, m)| m.contains("not resynced this pass"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{logs:?}");
+        assert_eq!(lines[0].0, log::Level::Debug, "{logs:?}");
+    }
     assert_eq!(fx.forge.calls.borrow().len(), calls);
 
-    // After the backoff the rule still refuses. That is logged, and the repo
-    // backs off again, but a person is told once per repo, not every 6h.
+    // After the backoff the rule still refuses. That is a fresh failure, so
+    // it is logged again, and the repo backs off again, but a person is told
+    // once per repo, not every 6h.
     host.now.set(until + ChronoDuration::seconds(1));
-    let again = host.pass();
+    let mut again = None;
+    let logs = crate::test_log_capture::capture_logs(|| again = Some(host.pass()));
+    let again = again.unwrap();
     assert!(reason(only(&again)).contains("GH006"), "{again:?}");
+    assert!(
+        logs.iter()
+            .any(|(l, m)| matches!(l, log::Level::Warn | log::Level::Error)
+                && m.contains("branch rule")),
+        "{logs:?}"
+    );
     assert!(again.alerts.is_empty(), "no second alert for the same repo");
     assert_eq!(host.memory.borrow().backoff[&host.root].failures, 2);
 
@@ -1126,6 +1177,410 @@ fn a_resync_branch_left_without_a_pull_request_gets_its_pull_request() {
     let second = host.pass();
     assert!(reason(only(&second)).contains("resync pull request open: #1 "), "{second:?}");
     assert_eq!(fx.forge.pulls.borrow().len(), 1);
+}
+
+/// A resync commit for the running version that an earlier try left on
+/// `branch`, built wherever origin's `main` is when this runs. Another host's
+/// trailer, so it is never the commit the daemon under test would build, and
+/// a push to the branch is never a fast-forward.
+fn retain_resync_branch(fx: &Fixture, branch: &str) -> String {
+    git(&fx.seed, &["pull", "--quiet", "--ff-only", "origin", "main"]);
+    let outcome = resync_workspace_with(&payload_from(&fx.new_defaults), &fx.seed).unwrap();
+    assert!(matches!(outcome, ResyncOutcome::Applied { .. }), "{outcome:?}");
+    git(&fx.seed, &["add", "-A"]);
+    git(
+        &fx.seed,
+        &[
+            "commit",
+            "--quiet",
+            "-m",
+            &resync_message("another-host", RUNNING),
+        ],
+    );
+    git(
+        &fx.seed,
+        &[
+            "push",
+            "--quiet",
+            "origin",
+            &format!("HEAD:refs/heads/{branch}"),
+        ],
+    );
+    let head = git(&fx.origin, &["rev-parse", &format!("refs/heads/{branch}")]);
+    git(&fx.seed, &["reset", "--quiet", "--hard", "origin/main"]);
+    head
+}
+
+fn origin_branch_head(fx: &Fixture, branch: &str) -> String {
+    git(&fx.origin, &["rev-parse", &format!("refs/heads/{branch}")])
+}
+
+#[test]
+fn a_stale_resync_branch_opens_no_pull_request_and_is_never_rewritten() {
+    let fx = Fixture::new(STALE);
+    let branch = format!("chore/loom-resync-v{RUNNING}");
+    // An earlier try proposed its resync from the base `main` had then. Main
+    // has moved since, so that head no longer contains the base (#16139).
+    let retained = retain_resync_branch(&fx, &branch);
+    fx.push_from_seed("main moves on", |seed| write(&seed.join("src.txt"), "x\n"));
+    refuse_main_only(&fx);
+    let host = Host::new(&fx, "host-a");
+    let main = fx.origin_head();
+    let stale = "does not contain the current base";
+
+    let mut pass = None;
+    let logs = crate::test_log_capture::capture_logs(|| pass = Some(host.pass()));
+    let pass = pass.unwrap();
+    let report = only(&pass);
+    assert_eq!(report.state, WState::W1, "{report:?}");
+    let text = reason(report);
+    assert!(text.contains("pull-request route: "), "{text}");
+    for want in [branch.as_str(), &retained[..12], stale] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    assert!(
+        logs.iter()
+            .any(|l| l.0 == log::Level::Error && l.1.contains(stale)),
+        "{logs:?}"
+    );
+    assert!(fx.forge.pulls.borrow().is_empty(), "no PR for a stale head");
+    assert_eq!(pass.alerts.len(), 1, "a person is told once per repo");
+    assert_eq!(pass.alerts[0].kind, "branch-protection");
+    assert_eq!(fx.origin_head(), main, "main is untouched");
+    assert_eq!(origin_branch_head(&fx, &branch), retained, "never forced");
+    assert_eq!(fx.forge.ref_sha(CLAIM_REF), None, "claim released");
+    assert!(host.resync_worktrees().is_empty());
+
+    // Past the backoff the head is as stale as before: still no PR, and the
+    // branch is left alone.
+    host.now
+        .set(t0() + ChronoDuration::hours(6) + ChronoDuration::seconds(1));
+    let again = host.pass();
+    assert!(reason(only(&again)).contains(stale), "{again:?}");
+    assert!(fx.forge.pulls.borrow().is_empty(), "still no PR");
+    assert_eq!(origin_branch_head(&fx, &branch), retained, "still never forced");
+    assert_eq!(fx.origin_head(), main);
+    assert!(again.alerts.is_empty(), "alerted once per repo");
+    assert_eq!(host.memory.borrow().backoff[&host.root].failures, 2);
+}
+
+#[test]
+fn a_retained_resync_branch_that_contains_the_base_still_gets_its_pull_request() {
+    let fx = Fixture::new(STALE);
+    let branch = format!("chore/loom-resync-v{RUNNING}");
+    // An earlier try built its resync from the base this pass reads too, and
+    // opened no PR. The branch is kept as it is; the PR is what is missing.
+    let retained = retain_resync_branch(&fx, &branch);
+    refuse_main_only(&fx);
+    let host = Host::new(&fx, "host-a");
+    let main = fx.origin_head();
+
+    let pass = host.pass();
+    let report = only(&pass);
+    assert_eq!(report.state, WState::W1, "{report:?}");
+    assert!(reason(report).contains("resync pull request open: #1 "), "{report:?}");
+    assert_eq!(fx.forge.pulls.borrow().len(), 1);
+    assert_eq!(fx.origin_head(), main, "main is untouched");
+    assert_eq!(origin_branch_head(&fx, &branch), retained, "never forced");
+    assert_eq!(fx.forge.ref_sha(CLAIM_REF), None, "claim released");
+}
+
+/// A closed daemon resync PR on the forge, as Judge leaves one it closed as
+/// a duplicate: it proposed `sha` from `branch` into `base`.
+fn closed_pr(fx: &Fixture, number: u64, branch: &str, sha: &str, base: &str) {
+    let message = resync_message("another-host", RUNNING);
+    let (title, body) = message.split_once("\n\n").unwrap();
+    fx.forge.closed_pulls.borrow_mut().push((
+        branch.to_string(),
+        json!({
+            "number": number,
+            "html_url": format!("https://forge.test/pull/{number}"),
+            "title": title,
+            "body": body,
+            "state": "closed",
+            "head": {"ref": branch, "sha": sha, "repo": {"full_name": REPO}},
+            "base": {"ref": base},
+        }),
+    ));
+}
+
+/// Whether the pass asked the forge to create a pull request.
+fn asked_to_create(fx: &Fixture) -> bool {
+    fx.forge
+        .writes()
+        .iter()
+        .any(|c| c.starts_with("POST repos/acme/app/pulls"))
+}
+
+#[test]
+fn a_closed_pull_request_at_the_retained_head_prevents_another_on_every_pass() {
+    let fx = Fixture::new(STALE);
+    let branch = format!("chore/loom-resync-v{RUNNING}");
+    // An earlier try built its resync on the base this pass reads too, and
+    // the PR for it was closed unmerged. Nothing newer is open.
+    let retained = retain_resync_branch(&fx, &branch);
+    refuse_main_only(&fx);
+    closed_pr(&fx, 5, &branch, &retained, "main");
+    let host = Host::new(&fx, "host-a");
+    let main = fx.origin_head();
+
+    let pass = host.pass();
+    let report = only(&pass);
+    assert_eq!(report.state, WState::W1, "{report:?}");
+    let text = reason(report);
+    for want in ["pull-request route: ", "#5", &retained[..12], "was closed"] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    assert!(!asked_to_create(&fx), "{:?}", fx.forge.writes());
+    assert!(fx.forge.pulls.borrow().is_empty(), "no second PR");
+    assert!(fx.forge.labels.borrow().is_empty(), "no review label");
+    assert!(host.waived.borrow().is_empty() && host.landed.borrow().is_empty(), "no landing");
+    assert!(fx.forge.comments.borrow().is_empty());
+    assert_eq!(pass.alerts.len(), 1, "a person is told once per repo");
+    assert_eq!(pass.alerts[0].kind, "branch-protection");
+    assert_eq!(fx.origin_head(), main, "main is untouched");
+    assert_eq!(origin_branch_head(&fx, &branch), retained, "never forced");
+    assert_eq!(fx.forge.ref_sha(CLAIM_REF), None, "claim released");
+
+    // Past the backoff the same commit gets the same answer, and no alert
+    // twice.
+    host.now
+        .set(t0() + ChronoDuration::hours(6) + ChronoDuration::seconds(1));
+    let again = host.pass();
+    let text = reason(only(&again));
+    assert!(text.contains("#5") && text.contains(&retained[..12]), "{text}");
+    assert!(!asked_to_create(&fx));
+    assert!(fx.forge.pulls.borrow().is_empty(), "still no PR");
+    assert!(fx.forge.labels.borrow().is_empty());
+    assert!(host.waived.borrow().is_empty() && host.landed.borrow().is_empty());
+    assert!(again.alerts.is_empty(), "alerted once per repo");
+    assert_eq!(host.memory.borrow().backoff[&host.root].failures, 2);
+    assert_eq!(origin_branch_head(&fx, &branch), retained, "still never forced");
+    assert_eq!(fx.origin_head(), main);
+}
+
+#[test]
+fn a_closed_pull_request_at_another_commit_leaves_the_retained_head_eligible() {
+    let fx = Fixture::new(STALE);
+    let branch = format!("chore/loom-resync-v{RUNNING}");
+    let retained = retain_resync_branch(&fx, &branch);
+    refuse_main_only(&fx);
+    // The PR that was closed proposed some other commit from this branch.
+    closed_pr(&fx, 5, &branch, &"b".repeat(40), "main");
+    let host = Host::new(&fx, "host-a");
+
+    let pass = host.pass();
+    let report = only(&pass);
+    assert_eq!(report.state, WState::W1, "{report:?}");
+    assert!(reason(report).contains("resync pull request open: #1 "), "{report:?}");
+    assert_eq!(fx.forge.pulls.borrow().len(), 1, "a head never proposed opens, once");
+    assert_eq!(*fx.forge.labels.borrow(), vec![(1, "loom:review-requested".to_string())]);
+    assert_eq!(*host.landed.borrow(), vec![(REPO.to_string(), 1)]);
+    assert_eq!(origin_branch_head(&fx, &branch), retained, "never forced");
+    assert_eq!(fx.forge.ref_sha(CLAIM_REF), None, "claim released");
+
+    // Past the backoff the PR is open: reused, never a second one.
+    host.now.set(t0() + ChronoDuration::hours(7));
+    let again = host.pass();
+    assert!(reason(only(&again)).contains("resync pull request open: #1 "), "{again:?}");
+    assert_eq!(fx.forge.pulls.borrow().len(), 1);
+}
+
+#[test]
+fn closed_pull_requests_from_another_repository_leave_the_retained_head_eligible() {
+    let fx = Fixture::new(STALE);
+    let branch = format!("chore/loom-resync-v{RUNNING}");
+    let retained = retain_resync_branch(&fx, &branch);
+    refuse_main_only(&fx);
+    // GitHub's owner:branch filter also includes heads from other repos
+    // under the same owner. Neither a matching nor an unreadable SHA on
+    // that fork can say anything about the local resync proposal.
+    closed_pr(&fx, 5, &branch, &retained, "main");
+    closed_pr(&fx, 6, &branch, "", "main");
+    closed_pr(&fx, 7, &branch, "", "main");
+    for (_, pr) in fx.forge.closed_pulls.borrow_mut().iter_mut() {
+        pr["head"]["repo"]["full_name"] = json!("acme/app-fork");
+    }
+    fx.forge.closed_pulls.borrow_mut()[2].1["head"]["sha"] = json!({"invalid": true});
+    // Even without a readable repository, a different SHA rules out a match.
+    closed_pr(&fx, 8, &branch, &"b".repeat(40), "main");
+    fx.forge.closed_pulls.borrow_mut()[3].1["head"]["repo"] = json!(null);
+    let host = Host::new(&fx, "host-a");
+
+    let pass = host.pass();
+    let report = only(&pass);
+    assert_eq!(report.state, WState::W1, "{report:?}");
+    assert!(reason(report).contains("resync pull request open: #1 "), "{report:?}");
+    assert_eq!(fx.forge.pulls.borrow().len(), 1);
+    assert_eq!(*fx.forge.labels.borrow(), vec![(1, "loom:review-requested".to_string())]);
+    assert_eq!(*host.landed.borrow(), vec![(REPO.to_string(), 1)]);
+    assert_eq!(origin_branch_head(&fx, &branch), retained, "never forced");
+    assert_eq!(fx.forge.ref_sha(CLAIM_REF), None, "claim released");
+
+    host.now.set(t0() + ChronoDuration::hours(7));
+    let again = host.pass();
+    assert!(reason(only(&again)).contains("resync pull request open: #1 "), "{again:?}");
+    assert_eq!(
+        fx.forge
+            .writes()
+            .iter()
+            .filter(|c| c.starts_with("POST repos/acme/app/pulls"))
+            .count(),
+        1,
+        "the local PR is reused"
+    );
+}
+
+#[test]
+fn a_closed_pull_request_on_a_later_page_prevents_another() {
+    let fx = Fixture::new(STALE);
+    let branch = format!("chore/loom-resync-v{RUNNING}");
+    let retained = retain_resync_branch(&fx, &branch);
+    refuse_main_only(&fx);
+    // A hundred closed PRs from the branch fill the first page; the one that
+    // proposed the retained head is behind them.
+    // An unreadable row on page one must not hide a known match on page two.
+    closed_pr(&fx, 1, &branch, "", "main");
+    for n in 2..=100 {
+        closed_pr(&fx, n, &branch, &format!("{n:040x}"), "main");
+    }
+    closed_pr(&fx, 101, &branch, &retained, "main");
+    fx.forge.closed_pulls.borrow_mut()[1].1["head"]["repo"] = json!(null);
+    fx.forge.closed_pulls.borrow_mut()[1].1["head"]["sha"] = json!(retained);
+    fx.forge.closed_pulls.borrow_mut()[100].1["head"]["repo"]["full_name"] = json!("Acme/App");
+    let host = Host::new(&fx, "host-a");
+
+    let pass = host.pass();
+    let text = reason(only(&pass));
+    assert!(text.contains("#101") && text.contains(&retained[..12]), "{text}");
+    assert!(!asked_to_create(&fx));
+    assert!(fx.forge.pulls.borrow().is_empty());
+    assert!(fx.forge.labels.borrow().is_empty());
+    assert!(host.waived.borrow().is_empty() && host.landed.borrow().is_empty());
+    assert!(
+        fx.forge
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| c.contains("state=closed") && c.contains("page=2")),
+        "the history was read to its second page: {:?}",
+        fx.forge.calls
+    );
+    assert_eq!(origin_branch_head(&fx, &branch), retained, "never forced");
+}
+
+#[test]
+fn an_unreadable_closed_pull_request_sha_skips_creation_until_the_sha_is_available() {
+    let fx = Fixture::new(STALE);
+    let branch = format!("chore/loom-resync-v{RUNNING}");
+    let retained = retain_resync_branch(&fx, &branch);
+    refuse_main_only(&fx);
+    closed_pr(&fx, 5, &branch, &retained, "main");
+    let host = Host::new(&fx, "host-a");
+
+    // The last page has only readable nonmatches. An incomplete earlier page
+    // must still prevent creation when the search reaches the end.
+    for n in 6..=105 {
+        closed_pr(&fx, n, &branch, &format!("{n:040x}"), "main");
+    }
+    for mut head in [
+        json!({"ref": branch}),
+        json!({"ref": branch, "sha": null}),
+        json!({"ref": branch, "sha": ""}),
+        json!({"ref": branch, "sha": &retained[..12]}),
+        json!({"ref": branch, "sha": "z".repeat(40)}),
+        json!({"ref": branch, "sha": "0".repeat(40)}),
+        json!({"ref": branch, "sha": {"invalid": true}}),
+    ] {
+        head["repo"] = json!({"full_name": REPO});
+        fx.forge.closed_pulls.borrow_mut()[0].1["head"] = head;
+        let pass = host.pass();
+        assert!(!asked_to_create(&fx), "incomplete history opened a PR: {:?}", fx.forge.writes());
+        let text = reason(only(&pass));
+        assert!(text.contains("#5") && text.contains("head SHA"), "{text}");
+        assert!(host.memory.borrow().backoff.is_empty(), "retry on the next tick");
+        assert_eq!(fx.forge.ref_sha(CLAIM_REF), None, "claim released");
+        host.now.set(host.now.get() + ChronoDuration::seconds(60));
+    }
+
+    fx.forge.closed_pulls.borrow_mut()[0].1["head"]["sha"] = json!(retained);
+    let retry = host.pass();
+    let text = reason(only(&retry));
+    assert!(
+        text.contains("#5") && text.contains(&retained[..12]) && text.contains("was closed"),
+        "{text}"
+    );
+    assert!(!asked_to_create(&fx));
+}
+
+#[test]
+fn an_unreadable_closed_pull_request_repository_skips_creation_until_it_is_available() {
+    let fx = Fixture::new(STALE);
+    let branch = format!("chore/loom-resync-v{RUNNING}");
+    let retained = retain_resync_branch(&fx, &branch);
+    refuse_main_only(&fx);
+    closed_pr(&fx, 5, &branch, &retained, "main");
+    let host = Host::new(&fx, "host-a");
+
+    for head in [
+        json!({"ref": branch, "sha": retained}),
+        json!({"ref": branch, "sha": retained, "repo": null}),
+        json!({"ref": branch, "sha": retained, "repo": {}}),
+        json!({"ref": branch, "sha": retained, "repo": {"full_name": ""}}),
+        json!({"ref": branch, "sha": retained, "repo": {"full_name": "app"}}),
+        json!({"ref": branch, "sha": retained, "repo": {"full_name": 42}}),
+    ] {
+        fx.forge.closed_pulls.borrow_mut()[0].1["head"] = head;
+        let pass = host.pass();
+        let text = reason(only(&pass));
+        assert!(text.contains("#5") && text.contains("head repository"), "{text}");
+        assert!(!asked_to_create(&fx));
+        assert!(host.memory.borrow().backoff.is_empty(), "retry on the next tick");
+        assert_eq!(fx.forge.ref_sha(CLAIM_REF), None, "claim released");
+        host.now.set(host.now.get() + ChronoDuration::seconds(60));
+    }
+
+    fx.forge.closed_pulls.borrow_mut()[0].1["head"]["repo"] = json!({"full_name": REPO});
+    let retry = host.pass();
+    let text = reason(only(&retry));
+    assert!(
+        text.contains("#5") && text.contains(&retained[..12]) && text.contains("was closed"),
+        "{text}"
+    );
+    assert!(!asked_to_create(&fx));
+}
+
+#[test]
+fn an_unreadable_closed_pull_request_history_skips_creation_and_the_next_pass_reads_it() {
+    // A 200 with a JSON object instead of the PR array is also an unreadable page.
+    for fault in [Fault::Status(503), Fault::Status(200), Fault::Unreachable] {
+        let fx = Fixture::new(STALE);
+        let branch = format!("chore/loom-resync-v{RUNNING}");
+        let retained = retain_resync_branch(&fx, &branch);
+        refuse_main_only(&fx);
+        closed_pr(&fx, 5, &branch, &retained, "main");
+        fx.forge.fault("state=closed", fault);
+        let host = Host::new(&fx, "host-a");
+
+        let pass = host.pass();
+        let text = reason(only(&pass));
+        assert!(text.contains("listing closed PRs for "), "{text}");
+        assert!(!asked_to_create(&fx), "nothing is opened on an unreadable history");
+        assert!(fx.forge.pulls.borrow().is_empty());
+        assert!(fx.forge.labels.borrow().is_empty());
+        assert!(
+            host.memory.borrow().backoff.is_empty(),
+            "not a failure: the next tick reads it again"
+        );
+        assert_eq!(fx.forge.ref_sha(CLAIM_REF), None, "claim released");
+
+        host.now.set(t0() + ChronoDuration::seconds(60));
+        let retry = host.pass();
+        let text = reason(only(&retry));
+        assert!(text.contains("#5") && text.contains(&retained[..12]), "{text}");
+        assert!(!asked_to_create(&fx));
+        assert!(fx.forge.pulls.borrow().is_empty(), "still no second PR");
+    }
 }
 
 #[test]
@@ -1373,9 +1828,13 @@ mod dogfood;
 mod head_check;
 #[path = "workspace_resync_hold.rs"]
 mod hold_pass;
+#[path = "workspace_resync_linked.rs"]
+mod linked;
 #[path = "workspace_resync_online.rs"]
 mod online;
 #[path = "workspace_resync_supersede.rs"]
 mod supersede;
 #[path = "workspace_resync_surfaces.rs"]
 mod surfaces;
+#[path = "workspace_resync_wait.rs"]
+mod wait_note;

@@ -19,7 +19,6 @@ use crate::tokens_pool::rng::Rng;
 use super::exporter::Exporter;
 use super::queue::DurableQueue;
 use super::ExportStatus;
-use crate::telemetry::TelemetryEnvelope;
 
 /// Starting backoff after a failed export attempt.
 pub const MIN_BACKOFF: Duration = Duration::from_secs(5);
@@ -39,49 +38,6 @@ pub const ESCALATE_AFTER_FAILURES: u32 = 12;
 /// daemon produced trapped locally while nothing said so) keeps a heartbeat
 /// in daemon.log without re-firing per flush.
 pub const ESCALATE_EVERY_FAILURES: u32 = 24;
-
-/// Most bytes of envelopes (as the JSON array the HTTPS exporter POSTs) one
-/// batch carries (#10928), under `/ingest`'s 5 MiB body limit. `batch_size`
-/// counts envelopes, and a few large queued records (the since-removed
-/// `eta.snapshot` was capped at 1 MiB each, one per 5-minute pass
-/// while the sink was down) would otherwise make a batch the sink answers
-/// 413 to on every retry, wedging the queue for good.
-pub const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
-
-/// Bytes of `value`'s compact JSON, counted without buffering it.
-pub(crate) fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
-    struct Count(usize);
-    impl std::io::Write for Count {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0 += buf.len();
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count(0);
-    // Writing to a counter cannot fail, and a value that fails to serialize
-    // is rejected by the exporter itself; its partial length is harmless.
-    let _ = serde_json::to_writer(&mut count, value);
-    count.0
-}
-
-/// How many envelopes from the front of `batch` fit in `budget` bytes of
-/// JSON array. Always at least one: a lone envelope over the budget is still
-/// offered, and the sink decides. Stops serializing at the first that does
-/// not fit.
-fn byte_bounded_len(batch: &[TelemetryEnvelope], budget: usize) -> usize {
-    // `[` and `]`, then each envelope plus its comma.
-    let mut used = 2;
-    for (i, envelope) in batch.iter().enumerate() {
-        used += json_len(envelope) + usize::from(i > 0);
-        if i > 0 && used > budget {
-            return i;
-        }
-    }
-    batch.len()
-}
 
 /// Whether the `consecutive_failures`-th failed flush should fire the
 /// escalated warning. Pure so the cadence is unit-testable: first at
@@ -103,8 +59,8 @@ pub enum FlushOutcome {
     Failed,
 }
 
-/// Attempt to send one batch (up to `batch_size` envelopes and
-/// [`MAX_BATCH_BYTES`], peeked from the front of `queue`) via `exporter`. Only acks (removes) the batch from
+/// Attempt to send up to `batch_size` envelopes from the front of `queue`.
+/// Each exporter bounds the size of its own encoded requests. Only acks the batch from
 /// `queue` for the prefix acknowledged by the exporter. A retryable failure
 /// preserves the suffix; permanent OTLP rejection/drop advances the prefix.
 ///
@@ -121,24 +77,32 @@ pub async fn try_flush<E: Exporter>(
     batch_size: usize,
     status: &ExportStatus,
 ) -> FlushOutcome {
-    let mut snapshot = queue.peek_snapshot(batch_size);
-    // Only the prefix is sent, so only the prefix can be acked.
-    let fit = byte_bounded_len(&snapshot.envelopes, MAX_BATCH_BYTES);
-    snapshot.envelopes.truncate(fit);
+    let snapshot = match queue.sender_snapshot(batch_size).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            status.record_failure(&format!("reading export queue: {error}"));
+            return FlushOutcome::Failed;
+        }
+    };
     let batch = &snapshot.envelopes;
     if batch.is_empty() {
         return FlushOutcome::Empty;
     }
     let outcome = exporter.emit_batch_outcome(batch).await;
     let acknowledged = outcome.acknowledged.min(batch.len());
-    queue.ack_snapshot(&snapshot, acknowledged);
-    if !outcome.lost.is_empty() {
+    status.record_signals(&outcome.signals);
+    let losses = match queue.finish_export(&snapshot, &outcome).await {
+        Ok(losses) => losses,
+        Err(error) => {
+            status.record_failure(&format!("acknowledging export queue: {error}"));
+            return FlushOutcome::Failed;
+        }
+    };
+    if !losses.is_empty() {
         // Fail loud (Issue #11527): every permanently lost envelope is
         // counted durably by reason, and the flush says so — one line naming
         // the reasons and counts, not a silent ack-and-continue.
-        queue.record_losses(&outcome.lost);
-        let reasons = outcome
-            .lost
+        let reasons = losses
             .iter()
             .map(|(reason, count)| format!("{reason}={count}"))
             .collect::<Vec<_>>()
@@ -150,7 +114,6 @@ pub async fn try_flush<E: Exporter>(
             queue.len()
         );
     }
-    status.record_signals(&outcome.signals);
     if outcome.exported > 0 {
         status.record_success(outcome.exported);
         // Per-kind liveness (#12120): the acked prefix is what landed.
@@ -400,6 +363,275 @@ mod tests {
         assert!(snapshot.last_success_at.is_none());
         assert_eq!(snapshot.consecutive_failures, 0);
         assert_eq!(snapshot.records_exported, 0);
+    }
+
+    #[tokio::test]
+    async fn unavailable_journal_is_a_failed_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        DurableQueue::open(path.clone(), 8)
+            .push_durable(envelope())
+            .unwrap();
+        let lock = dir.path().join("q.jsonl.lock");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        let queue = DurableQueue::open(path, 8);
+        let exporter = FakeExporter::new(true);
+        let status = status_cell();
+        assert_eq!(try_flush(&queue, &exporter, 1, &status).await, FlushOutcome::Failed);
+        assert_eq!(exporter.call_count.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir(lock).unwrap();
+        assert_eq!(try_flush(&queue, &exporter, 1, &status).await, FlushOutcome::Sent(1));
+    }
+
+    #[tokio::test]
+    async fn sender_drains_a_memory_only_queue_while_its_first_write_is_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        let queue = DurableQueue::open(path.clone(), 8);
+        let temporary = path.with_extension(format!("jsonl.tmp-{}", std::process::id()));
+        std::fs::create_dir(&temporary).unwrap();
+        queue.push(envelope());
+        queue.push(envelope());
+        let exporter = FakeExporter::new(true);
+        let status = status_cell();
+        for _ in 0..2 {
+            assert_eq!(try_flush(&queue, &exporter, 1, &status).await, FlushOutcome::Sent(1));
+        }
+        assert_eq!(try_flush(&queue, &exporter, 1, &status).await, FlushOutcome::Empty);
+        assert_eq!(exporter.received.lock().unwrap().len(), 2);
+        std::fs::remove_dir(temporary).unwrap();
+        queue.push_durable(envelope()).unwrap();
+        assert_eq!(DurableQueue::open(path, 8).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sender_drains_an_appendable_journal_when_compaction_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        let queue = DurableQueue::open(path.clone(), 2);
+        let offer = |id: u32| {
+            let mut entry = envelope();
+            entry.host_id = id.to_string();
+            entry
+        };
+        for i in 1..=4 {
+            queue.push_durable(offer(i)).unwrap();
+        }
+        let temporary = path.with_extension(format!("jsonl.tmp-{}", std::process::id()));
+        std::fs::create_dir(&temporary).unwrap();
+        queue.push(offer(5));
+        let sender = DurableQueue::open(path.clone(), 2);
+        let exporter = FakeExporter::new(true);
+        let status = status_cell();
+        assert_eq!(try_flush(&sender, &exporter, 1, &status).await, FlushOutcome::Sent(1));
+        let reopened = DurableQueue::open(path.clone(), 2);
+        assert_eq!(reopened.peek_batch(1)[0].host_id, "5");
+        assert_eq!(try_flush(&queue, &exporter, 1, &status).await, FlushOutcome::Sent(1));
+        assert_eq!(try_flush(&queue, &exporter, 1, &status).await, FlushOutcome::Empty);
+        assert_eq!(
+            exporter
+                .received
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|e| e.host_id.as_str())
+                .collect::<Vec<_>>(),
+            ["4", "5"]
+        );
+        let reopened = DurableQueue::open(path, 2);
+        assert!(reopened.is_empty());
+        assert_eq!(reopened.dropped_by_reason()["queue_overflow"], 3);
+    }
+
+    #[tokio::test]
+    async fn receiver_rejections_survive_a_failed_settlement_and_empty_retry() {
+        use crate::observability::exporter::BatchOutcome;
+        use crate::observability::outcome::SignalCounts;
+        use std::path::Path;
+
+        struct RejectThenBreakLock<'a>(&'a Path);
+        impl Exporter for RejectThenBreakLock<'_> {
+            async fn emit_batch(&self, _: &[TelemetryEnvelope]) -> Result<(), ExportError> {
+                unreachable!()
+            }
+            async fn emit_batch_outcome(&self, _: &[TelemetryEnvelope]) -> BatchOutcome {
+                std::fs::remove_file(self.0).unwrap();
+                std::fs::create_dir(self.0).unwrap();
+                BatchOutcome {
+                    acknowledged: 1,
+                    signals: [(
+                        "metric_data_points".into(),
+                        SignalCounts {
+                            rejected: 2,
+                            ..SignalCounts::default()
+                        },
+                    )]
+                    .into(),
+                    ..BatchOutcome::default()
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        let lock = dir.path().join("q.jsonl.lock");
+        let queue = DurableQueue::open(path.clone(), 8);
+        queue.push_durable(envelope()).unwrap();
+        let status = status_cell();
+        assert_eq!(
+            try_flush(&queue, &RejectThenBreakLock(&lock), 1, &status).await,
+            FlushOutcome::Failed
+        );
+        assert_eq!(status.snapshot().signal_counts["metric_data_points"].rejected, 2);
+        std::fs::remove_dir(lock).unwrap();
+
+        // The response is already durable. Neither a peer settling its
+        // occurrence nor later empty flushes should charge it a second time.
+        let peer = DurableQueue::open(path.clone(), 8);
+        assert_eq!(peer.dropped_by_reason()["receiver_rejected"], 2);
+        peer.ack(1);
+        let exporter = FakeExporter::new(true);
+        for _ in 0..2 {
+            assert_eq!(try_flush(&queue, &exporter, 1, &status).await, FlushOutcome::Empty);
+        }
+        let reopened = DurableQueue::open(path, 8);
+        assert_eq!(reopened.dropped_by_reason()["receiver_rejected"], 2);
+    }
+
+    #[tokio::test]
+    async fn a_sender_drains_once_while_the_historical_shrink_ledger_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        let large = DurableQueue::open(path.clone(), 8);
+        for i in 1..=4 {
+            let mut entry = envelope();
+            entry.host_id = i.to_string();
+            large.push_durable(entry).unwrap();
+        }
+        let ledger = path.with_extension("loss.json");
+        std::fs::create_dir(&ledger).unwrap();
+        let queue = DurableQueue::open(path.clone(), 2);
+        let exporter = FakeExporter::new(true);
+        let status = status_cell();
+        assert_eq!(try_flush(&queue, &exporter, 2, &status).await, FlushOutcome::Sent(2));
+        assert_eq!(try_flush(&queue, &exporter, 2, &status).await, FlushOutcome::Empty);
+        assert_eq!(
+            exporter
+                .received
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|e| e.host_id.as_str())
+                .collect::<Vec<_>>(),
+            ["3", "4"]
+        );
+        std::fs::remove_dir(&ledger).unwrap();
+        std::fs::write(&ledger, r#"{"capacity_shrink":7}"#).unwrap();
+        let reopened = DurableQueue::open(path, 8);
+        assert!(reopened.is_empty());
+        assert_eq!(reopened.dropped_by_reason()["capacity_shrink"], 9);
+    }
+
+    #[tokio::test]
+    async fn overlapping_rejections_charge_only_the_occurrences_each_sender_removed() {
+        use crate::observability::exporter::BatchOutcome;
+        struct Reject<'a> {
+            wait: Option<(&'a tokio::sync::Notify, &'a tokio::sync::Notify)>,
+        }
+        impl Exporter for Reject<'_> {
+            async fn emit_batch(&self, _: &[TelemetryEnvelope]) -> Result<(), ExportError> {
+                unreachable!()
+            }
+            async fn emit_batch_outcome(&self, batch: &[TelemetryEnvelope]) -> BatchOutcome {
+                if let Some((started, settled)) = self.wait {
+                    started.notify_one();
+                    settled.notified().await;
+                }
+                BatchOutcome {
+                    acknowledged: batch.len(),
+                    envelope_losses: (0..batch.len())
+                        .map(|i| (i, if i == 1 { "status_404" } else { "status_400" }.into()))
+                        .collect(),
+                    ..BatchOutcome::default()
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        let queue = DurableQueue::open(path.clone(), 8);
+        queue.push_durable(envelope()).unwrap();
+        queue.push_durable(envelope()).unwrap();
+        let peer = DurableQueue::open(path.clone(), 8);
+        let started = tokio::sync::Notify::new();
+        let settled = tokio::sync::Notify::new();
+        let first = Reject {
+            wait: Some((&started, &settled)),
+        };
+        let status = status_cell();
+        let (long, short) = tokio::join!(try_flush(&queue, &first, 2, &status), async {
+            started.notified().await;
+            let result = try_flush(&peer, &Reject { wait: None }, 1, &status).await;
+            settled.notify_one();
+            result
+        });
+        assert_eq!(long, FlushOutcome::Sent(2));
+        assert_eq!(short, FlushOutcome::Sent(1));
+        let reopened = DurableQueue::open(path, 8);
+        assert!(reopened.is_empty());
+        assert_eq!(
+            reopened.dropped_by_reason(),
+            [("status_400".into(), 1), ("status_404".into(), 1)].into()
+        );
+    }
+
+    #[tokio::test]
+    async fn foreign_tail_offers_during_rejection_advance_each_acknowledged_record() {
+        use crate::observability::exporter::BatchOutcome;
+
+        struct RejectAndAppend {
+            queue: DurableQueue,
+            attempts: Mutex<Vec<String>>,
+        }
+
+        impl Exporter for RejectAndAppend {
+            async fn emit_batch(&self, _: &[TelemetryEnvelope]) -> Result<(), ExportError> {
+                unreachable!("sender calls emit_batch_outcome")
+            }
+
+            async fn emit_batch_outcome(&self, batch: &[TelemetryEnvelope]) -> BatchOutcome {
+                let mut attempts = self.attempts.lock().unwrap();
+                attempts.push(batch[0].host_id.clone());
+                let mut next = envelope();
+                next.host_id = attempts.len().to_string();
+                self.queue.push_durable(next).unwrap();
+                BatchOutcome {
+                    acknowledged: 1,
+                    envelope_losses: [(0, "status_400".into())].into(),
+                    ..BatchOutcome::default()
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        let queue = DurableQueue::open(path.clone(), 16);
+        let mut first = envelope();
+        first.host_id = "0".into();
+        queue.push_durable(first).unwrap();
+        let exporter = RejectAndAppend {
+            queue: DurableQueue::open(path.clone(), 16),
+            attempts: Mutex::new(Vec::new()),
+        };
+        let status = status_cell();
+        for _ in 0..4 {
+            assert_eq!(try_flush(&queue, &exporter, 1, &status).await, FlushOutcome::Sent(1));
+        }
+        assert_eq!(*exporter.attempts.lock().unwrap(), ["0", "1", "2", "3"]);
+        let reopened = DurableQueue::open(path, 16);
+        assert_eq!(reopened.len(), 1);
+        assert_eq!(reopened.peek_batch(1)[0].host_id, "4");
+        assert_eq!(reopened.dropped_by_reason().get("status_400"), Some(&4));
     }
 
     #[tokio::test]

@@ -179,7 +179,7 @@ fn failure_headers_beat_contradictory_full_rate_limit_body() {
         response_head: Some(EXHAUSTED_CORE_HEAD.to_owned()),
         ..installation_ctx()
     };
-    let r = report_failure(&h, PRIMARY_REST, "ci_telemetry", ctx, t(0));
+    let r = report_failure(&h, PRIMARY_REST, "fleet_store", ctx, t(0));
     assert_eq!(until_of(r), t(1500), "X-RateLimit-Reset of the failing response");
     assert_eq!(probe.calls(), 0, "authoritative headers need no probe");
 }
@@ -300,13 +300,20 @@ fn expired_and_secondary_readings_use_clamped_fallback() {
 #[test]
 fn a_new_trip_never_reuses_a_previous_trips_budget() {
     let b = breaker(true);
-    b.observe_failure(PRIMARY_GQL, "a", Some(snapshot((5000, 0), (0, 300))), t(0))
-        .unwrap();
+    let h = handle(
+        &b,
+        FixtureProbe::new(None, Some(snapshot((5000, 0), (0, 300)))),
+        ProbeMode::Inline,
+    );
+    let first = until_of(report_failure(&h, PRIMARY_GQL, "a", FailureContext::default(), t(0)));
+    assert_eq!(first, t(300));
+    assert_eq!(b.last_budget().map(|s| s.graphql_reset), Some(t(300)));
     assert!(b.observe_tick(t(300)).is_some());
     // Second trip with no reading: the fallback, not a floor-length window
     // derived from the first trip's long-past reset.
-    let tr = b.observe_failure(PRIMARY_GQL, "b", None, t(400)).unwrap();
-    assert_eq!(tr.until, Some(t(1300)));
+    let h = handle(&b, FixtureProbe::new(None, None), ProbeMode::Inline);
+    let second = until_of(report_failure(&h, PRIMARY_GQL, "b", FailureContext::default(), t(400)));
+    assert_eq!(second, t(1300));
 }
 
 // ===== no storms, no recursion, ordinary failures untouched =====

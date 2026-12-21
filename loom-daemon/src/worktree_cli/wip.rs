@@ -308,12 +308,7 @@ impl Layout {
 /// Run git in `dir` and hand back the completed output, or `None` if git could
 /// not be executed at all.
 pub fn git(dir: &Path, args: &[&str]) -> Option<std::process::Output> {
-    Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .ok()
+    crate::git_utils::git_run(dir, args).ok()
 }
 
 /// Whether git ran AND exited 0.

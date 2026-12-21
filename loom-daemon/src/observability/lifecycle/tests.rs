@@ -309,6 +309,13 @@ fn host_record(raw: &[(&str, f64)]) -> crate::telemetry::kinds::host_status::Hos
         raw: raw.iter().map(|(k, v)| ((*k).to_string(), *v)).collect(),
         filtered: Default::default(),
         volumes: Vec::new(),
+        daemon_rss_bytes: None,
+        cpu_package_energy_joules: None,
+        daemon_threads: None,
+        user_slice_tasks: None,
+        daemon_unit_pids_current: None,
+        daemon_unit_pids_max: None,
+        daemon_unit_pids_events_max: None,
     }
 }
 
@@ -442,6 +449,40 @@ fn spawn_budget_attributes_require_integers_of_at_least_one() {
     let half = spawn_budget_from(Some("4"), None);
     assert!(half.contains_key("loom.host.cpu_budget_cores"));
     assert!(!half.contains_key("loom.host.sweeps_in_flight"));
+}
+
+/// #15013's window at the registry's own child spawn (#16375). [`spawn_child`]
+/// runs `spawn_bin` — a `spawn-claude.sh` a sibling test thread may just have
+/// written — and under plain `cargo test` the kernel refuses to `exec` an
+/// inode that still has writers, which surfaced as a bare `command.spawn()`
+/// failing `ExecutableFileBusy`. Holding the script open for writing stands in
+/// for that sibling's copy of the write fd; the spawn must wait it out, not
+/// report the execution as `spawn_failed`.
+#[test]
+fn spawn_child_waits_out_a_fixture_still_open_for_writing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("spawn-me.sh");
+    crate::exec_test_support::write_executable(&script, "#!/bin/sh\nexit 0\n");
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&script)
+        .unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        drop(writer);
+    });
+    crate::exec_test_support::reset_refused_execs();
+
+    let spawned = spawn_child(&mut Command::new(&script), tmp.path(), "witness");
+    releaser.join().unwrap();
+
+    let mut child =
+        spawned.expect("a script a sibling is still writing must be waited for, not refused");
+    assert!(child.wait().unwrap().success());
+    assert!(
+        crate::exec_test_support::take_refused_execs() >= 1,
+        "the spawn was never refused, so no wait was exercised"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1047,11 +1088,12 @@ fn a_swept_step_attempt_mirrors_the_observed_step_end_and_runtime() {
         assert_eq!(s.attributes["loom.result"], "success", "{name:?}");
         assert_eq!(s.attributes["loom.runtime"], "codex", "{name:?}");
         assert_eq!(s.attributes["loom.engine"], "codex", "{name:?}");
+        assert!(!s.attributes.contains_key(FAILURE_CLASS), "{name:?}");
         assert_eq!(s.attributes["loom.timing_source"], "terminal_observed", "{name:?}");
     }
 
-    // A failed step end is mirrored as a failure, and an unknown runtime
-    // (no engine) is carried as-is without inventing an engine.
+    // The observed failure carries its OpenCode runtime. There is no
+    // engine or root failure class to copy.
     let (dir, span) = open("step-failed");
     let failed = StepEndObserved {
         result: "failure".into(),
@@ -1073,17 +1115,161 @@ fn a_swept_step_attempt_mirrors_the_observed_step_end_and_runtime() {
     assert_eq!(attempt.attributes["loom.result"], "failure");
     assert_eq!(attempt.attributes["loom.runtime"], "opencode");
     assert!(!attempt.attributes.contains_key("loom.engine"));
+    assert!(!attempt.attributes.contains_key(FAILURE_CLASS));
 
-    // Nothing observed (kill, orphan recovery, host loss): no result, no runtime.
+    // A recovery can classify its root even though the child's actual exit
+    // was never observed.
     let (dir, span) = open("step-unobserved");
-    finish_execution(dir.path(), "step-unobserved", "success", TraceAttributes::new()).unwrap();
+    let recovery = attributes(&[(FAILURE_CLASS, "supervisor-lost")]);
+    finish_execution(dir.path(), "step-unobserved", "process_lost", recovery).unwrap();
     let spans = drained_spans(&span.journal);
+    let sweep = spans.iter().find(|s| s.name == SpanName::Sweep).unwrap();
+    assert_eq!(sweep.attributes[FAILURE_CLASS], "supervisor-lost");
     for name in [SpanName::RoleAttempt, SpanName::Phase] {
         let s = spans.iter().find(|s| s.name == name).unwrap();
         assert_eq!(s.attributes["loom.result"], "exit_unobserved", "{name:?}");
         assert_eq!(s.attributes["loom.timing_source"], "terminal_observed", "{name:?}");
         assert!(!s.attributes.contains_key("loom.runtime"), "{name:?}");
+        assert!(!s.attributes.contains_key(FAILURE_CLASS), "{name:?}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// #17194: a step-dispatched Champion worker carries the merge it records
+// ---------------------------------------------------------------------------
+
+/// A workspace with tracing enabled, as the other step-dispatch tests use.
+fn step_traced_root() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".loom")).unwrap();
+    std::fs::write(
+        dir.path().join(".loom/config.json"),
+        r#"{"observability":{"enabled":true,"exporter":"otlp","endpoint":"http://127.0.0.1:4318"}}"#,
+    )
+    .unwrap();
+    dir
+}
+
+/// Point this process's ambient trace at `span`'s journal, as the step
+/// engine's launch environment does for the worker it spawns, until dropped.
+struct InheritedTrace {
+    traceparent: Option<std::ffi::OsString>,
+    context_file: Option<std::ffi::OsString>,
+}
+
+impl InheritedTrace {
+    fn of(span: &Span) -> Self {
+        let previous = Self {
+            traceparent: std::env::var_os(TRACEPARENT_ENV),
+            context_file: std::env::var_os(CONTEXT_FILE_ENV),
+        };
+        std::env::set_var(TRACEPARENT_ENV, span.context().traceparent());
+        std::env::set_var(CONTEXT_FILE_ENV, span.journal.path().with_extension("json"));
+        previous
+    }
+}
+
+impl Drop for InheritedTrace {
+    fn drop(&mut self) {
+        for (key, value) in [
+            (TRACEPARENT_ENV, &self.traceparent),
+            (CONTEXT_FILE_ENV, &self.context_file),
+        ] {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+/// Open a step's root span, then ask for the launch attempt of a worker the
+/// step dispatched under `role`. The root outlives the borrowed trace.
+fn step_worker_attempt(execution: &str, role: &str) -> (tempfile::TempDir, Span, Option<Span>) {
+    let dir = step_traced_root();
+    let span = begin(
+        dir.path(),
+        execution,
+        SpanName::Sweep,
+        attributes(&[("loom.pr_number", "17194"), ("loom.sweep_id", execution)]),
+    )
+    .unwrap();
+    let attempt = {
+        let _inherited = InheritedTrace::of(&span);
+        worker_attempt(dir.path(), role)
+    };
+    (dir, span, attempt)
+}
+
+/// Only the roles a step dispatches under open a worker attempt. The merge
+/// step launches as `champion` (`StepRole::ChampionMerge.role_name()`); the
+/// `"merge"` a hand-kept literal once listed is a name no launcher sets.
+#[test]
+fn only_step_launch_roles_open_a_worker_attempt() {
+    for role in ["curator", "champion", "builder", "judge", "doctor"] {
+        assert!(step_launch_role(role), "{role}");
+    }
+    for role in ["merge", "guide", "hermit", "sweep-lifecycle", ""] {
+        assert!(!step_launch_role(role), "{role}");
+    }
+}
+
+/// The step engine dispatches its merge step as role `champion`. Its worker
+/// gets the `loom.phase` + `loom.role_attempt` pair every other step role
+/// gets, and the merge that worker verifies — `merge-exec`'s
+/// `record_forge_output` from a forge call under the worker's
+/// `loom.runtime.run` — closes on that attempt as `loom.output.merges`.
+/// Without the pair there is no `RoleAttempt` ancestor to fold into, so the
+/// merge was dropped: every `champion_merge` step merged unattributed.
+#[test]
+#[serial_test::serial] // `inherited_context` reads the process-global trace env
+fn a_champion_merge_step_attempt_carries_the_merge_its_worker_recorded() {
+    use crate::telemetry::trace::journal::forge_output::{ForgeOutput, MERGES};
+
+    let execution = "step-champion_merge-17194-1796637576";
+    let (dir, span, attempt) = step_worker_attempt(execution, "champion");
+    let attempt = attempt.expect("a champion_merge step's worker gets an attempt");
+    assert_eq!(span.journal.active().unwrap().len(), 3, "root, phase and attempt are all open");
+    let opened = &attempt.active.record.attributes;
+    assert_eq!(opened["loom.role"], "champion");
+    assert_eq!(opened["loom.phase"], "champion");
+    assert_eq!(opened["loom.pr_number"], "17194");
+    assert_eq!(opened["loom.sweep_id"], execution);
+
+    // What `merge-pr merge-exec` sees: a forge call under the worker's run span.
+    let run = attempt
+        .child(SpanName::RuntimeRun, TraceAttributes::new())
+        .unwrap();
+    assert!(span
+        .journal
+        .record_forge_output(run.context(), &ForgeOutput::Merged(17194))
+        .unwrap());
+
+    // The step's end was observed, so the swept attempt mirrors it (#14407).
+    finish_execution_observing(
+        dir.path(),
+        execution,
+        "success",
+        TraceAttributes::new(),
+        Some(&StepEndObserved {
+            result: "success".into(),
+            runtime: None,
+        }),
+    )
+    .unwrap();
+    let spans = drained_spans(&span.journal);
+    let closed = spans
+        .iter()
+        .find(|s| s.name == SpanName::RoleAttempt)
+        .unwrap();
+    assert_eq!(closed.attributes[MERGES], "17194");
+    assert_eq!(closed.attributes["loom.role"], "champion");
+    assert_eq!(closed.attributes["loom.result"], "success");
+
+    // A role no step dispatches still opens nothing under a step root.
+    let (_dir, span, attempt) = step_worker_attempt("step-guide-17194-1", "guide");
+    assert!(attempt.is_none(), "guide");
+    assert_eq!(span.journal.active().unwrap().len(), 1, "only the root");
 }
 
 /// Parallel builders share one orchestrator journal: each issue's checkpoint
@@ -1545,6 +1731,243 @@ mod stale_journals {
         assert_eq!(std::fs::read_to_string(stale.join("j.jsonl")).unwrap(), "keep");
         assert_eq!(std::fs::read_dir(&stale).unwrap().count(), 3);
     }
+
+    struct FailingSink;
+
+    impl super::super::super::queue::QueueSink for FailingSink {
+        fn offer(&self, _: TelemetryEnvelope) {}
+        fn offer_durable(&self, _: TelemetryEnvelope) -> std::io::Result<()> {
+            Err(std::io::Error::other("queue rejected"))
+        }
+    }
+
+    #[test]
+    fn young_corrupt_journal_is_retained_for_retry() {
+        let root = traced_root();
+        let path = dir(root.path()).join("young-corrupt.jsonl");
+        std::fs::write(&path, "not valid json\n").unwrap();
+        age(&path, 2 * 3600);
+        assert_eq!(backfill(root.path(), &SpanSink::default()), 0);
+        assert!(path.exists());
+        assert!(!dir(root.path()).join("stale").exists());
+    }
+
+    #[test]
+    fn stale_corrupt_journal_is_retained_when_claim_lookup_is_inconclusive() {
+        let root = traced_root();
+        let path = dir(root.path()).join("stale-corrupt.jsonl");
+        std::fs::write(&path, "not valid json\n").unwrap();
+        age(&path, 48 * 3600);
+        let lock = root.path().join(".loom/locks/pr-9");
+        std::fs::create_dir_all(&lock).unwrap();
+        std::fs::write(lock.join("owner.json"), "{ unreadable").unwrap();
+
+        assert_eq!(backfill(root.path(), &SpanSink::default()), 0);
+        assert!(path.exists());
+        assert!(!dir(root.path()).join("stale").exists());
+
+        std::fs::remove_dir_all(root.path().join(".loom/locks")).unwrap();
+        assert_eq!(backfill(root.path(), &SpanSink::default()), 0);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn empty_journal_with_invalid_cursor_gets_the_full_retry_window() {
+        let root = traced_root();
+        let path = dir(root.path()).join("empty.jsonl");
+        let cursor = path.with_extension("cursor");
+        let context = path.with_extension("json");
+        std::fs::write(&path, "").unwrap();
+        std::fs::write(&cursor, "1").unwrap();
+        std::fs::write(&context, "{}").unwrap();
+
+        age(&path, 2 * 3600);
+        assert_eq!(backfill(root.path(), &SpanSink::default()), 0);
+        assert!(path.exists());
+        assert_eq!(std::fs::read_to_string(&cursor).unwrap(), "1");
+        assert_eq!(std::fs::read_to_string(&context).unwrap(), "{}");
+
+        age(&path, 48 * 3600);
+        assert_eq!(backfill(root.path(), &SpanSink::default()), 0);
+        let stale = dir(root.path()).join("stale");
+        assert!(!path.exists());
+        assert!(stale.join("empty.jsonl").exists());
+        assert_eq!(std::fs::read_to_string(stale.join("empty.cursor")).unwrap(), "1");
+        assert_eq!(std::fs::read_to_string(stale.join("empty.json")).unwrap(), "{}");
+    }
+
+    #[test]
+    fn busy_drainer_leaves_the_next_batch_for_backfill() {
+        let root = traced_root();
+        let sweep =
+            begin(root.path(), "two-batches", SpanName::Sweep, TraceAttributes::new()).unwrap();
+        let child = sweep
+            .child(SpanName::RoleAttempt, TraceAttributes::new())
+            .unwrap();
+        child.finish("ok", SpanStatus::Ok);
+        sweep.finish("ok", SpanStatus::Ok);
+        let journal = &sweep.journal;
+        // Put the child completion at entry 512 and the root completion at 513.
+        let entries = std::fs::read_to_string(journal.path()).unwrap();
+        let first_start = entries.split_inclusive('\n').next().unwrap();
+        std::fs::write(journal.path(), first_start.repeat(509) + &entries).unwrap();
+        age(journal.path(), 48 * 3600);
+
+        let n = journal
+            .drain(|record| {
+                assert_eq!(record.context, *child.context());
+                // The first delivery holds the drain lock throughout the competing
+                // pass. Even checking for retirement here would race its cursor.
+                let error = journal
+                    .drain_or_quarantine(
+                        |_| panic!("the competing pass acquired the drain lock"),
+                        STALE_JOURNAL_AGE,
+                        || panic!("lock contention entered quarantine"),
+                    )
+                    .unwrap_err();
+                assert!(error.is::<std::fs::TryLockError>());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(n, 1);
+        let sink = SpanSink::default();
+        assert_eq!(backfill(root.path(), &sink), 1);
+        assert_eq!(sink.0.lock().unwrap()[0].context, *sweep.context());
+        assert!(!dir(root.path()).join("stale").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_journal_is_retained_until_its_step_exits() {
+        use std::io::Write;
+
+        let root = traced_root();
+        let sweep_id = "step-doctor-61-1";
+        let sweep = begin(
+            root.path(),
+            sweep_id,
+            SpanName::Sweep,
+            attributes(&[("loom.sweep_id", sweep_id)]),
+        )
+        .unwrap();
+        let path = sweep.journal.path();
+        let lock = root.path().join(".loom/locks/pr-61");
+        std::fs::create_dir_all(&lock).unwrap();
+        let owner = crate::sweep_registry::LockOwner::new(61, std::process::id(), sweep_id);
+        std::fs::write(lock.join("owner.json"), serde_json::to_vec(&owner).unwrap()).unwrap();
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        writeln!(file, "malformed").unwrap();
+        drop(file);
+        age(path, 48 * 3600);
+        assert!(sweep.journal.active().is_err());
+
+        assert_eq!(backfill(root.path(), &SpanSink::default()), 0);
+        assert!(path.exists());
+        assert!(path.with_extension("json").exists());
+        // If the corrupt bytes precede the cursor, drain succeeds at EOF.
+        // Stale cleanup must honor the same owner on that path.
+        let cursor = path.with_extension("cursor");
+        std::fs::write(&cursor, path.metadata().unwrap().len().to_string()).unwrap();
+        assert_eq!(backfill(root.path(), &SpanSink::default()), 0);
+        assert!(path.exists());
+        std::fs::remove_file(cursor).unwrap();
+        std::fs::remove_dir_all(lock).unwrap();
+        assert_eq!(backfill(root.path(), &SpanSink::default()), 0);
+        assert!(!path.exists());
+        assert!(dir(root.path())
+            .join("stale")
+            .join(path.file_name().unwrap())
+            .exists());
+    }
+
+    #[test]
+    fn stale_corrupt_journal_is_retired_to_stale_dir() {
+        let root = traced_root();
+        let path = dir(root.path()).join("old-corrupt.jsonl");
+        let json_sidecar = path.with_extension("json");
+        let cursor_sidecar = path.with_extension("cursor");
+        std::fs::write(&path, "not valid json\n").unwrap();
+        std::fs::write(&json_sidecar, "{}").unwrap();
+        std::fs::write(&cursor_sidecar, "0").unwrap();
+        age(&path, 48 * 3600);
+        assert_eq!(backfill(root.path(), &SpanSink::default()), 0);
+        assert!(!path.exists());
+        assert!(!json_sidecar.exists());
+        assert!(!cursor_sidecar.exists());
+        assert!(!path.with_extension("drain-lock").exists());
+        let stale = dir(root.path()).join("stale");
+        assert!(stale.join("old-corrupt.jsonl").exists());
+        assert!(stale.join("old-corrupt.json").exists());
+        assert!(stale.join("old-corrupt.cursor").exists());
+    }
+
+    #[test]
+    fn queue_rejection_retains_young_and_retires_stale_journal() {
+        let root = traced_root();
+        let span =
+            begin(root.path(), "exec-queue-err", SpanName::Sweep, TraceAttributes::new()).unwrap();
+        let path = span.journal.path().to_path_buf();
+        span.finish("ok", SpanStatus::Ok);
+
+        age(&path, 2 * 3600);
+        assert_eq!(backfill(root.path(), &FailingSink), 0);
+        assert!(path.exists());
+        assert!(!dir(root.path()).join("stale").exists());
+
+        age(&path, 48 * 3600);
+        assert_eq!(backfill(root.path(), &FailingSink), 0);
+        assert!(!path.exists());
+        assert!(!path.with_extension("drain-lock").exists());
+        let stale = dir(root.path()).join("stale");
+        let name = path.file_name().unwrap();
+        assert!(stale.join(name).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn running_step_undrainable_journal_is_retained_when_stale() {
+        let root = traced_root();
+        let sweep_id = "step-builder-61-1";
+        let sweep = begin(
+            root.path(),
+            sweep_id,
+            SpanName::Sweep,
+            attributes(&[("loom.sweep_id", sweep_id)]),
+        )
+        .unwrap();
+        let path = sweep.journal.path().to_path_buf();
+        let child = sweep
+            .journal
+            .start(
+                sweep.context().child(),
+                Some(sweep.context()),
+                SpanName::RoleAttempt,
+                Utc::now(),
+                TraceAttributes::new(),
+            )
+            .unwrap();
+        sweep
+            .journal
+            .finish(&child, Utc::now(), SpanStatus::Ok, TraceAttributes::new())
+            .unwrap();
+
+        let lock = root.path().join(".loom/locks/issue-61");
+        std::fs::create_dir_all(&lock).unwrap();
+        let owner = crate::sweep_registry::LockOwner::new(61, std::process::id(), sweep_id);
+        std::fs::write(lock.join("owner.json"), serde_json::to_string(&owner).unwrap()).unwrap();
+
+        age(&path, 48 * 3600);
+        assert_eq!(backfill(root.path(), &FailingSink), 0);
+        assert!(path.exists());
+        assert!(!dir(root.path()).join("stale").exists());
+
+        std::fs::remove_dir_all(&lock).unwrap();
+        assert_eq!(backfill(root.path(), &FailingSink), 0);
+        assert!(!path.exists());
+        let stale = dir(root.path()).join("stale");
+        let name = path.file_name().unwrap();
+        assert!(stale.join(name).exists());
+    }
 }
 
 /// #13169: a step root names its PR, role and PR head from the moment it
@@ -1661,4 +2084,77 @@ fn a_step_roots_scope_wins_over_the_workspace_fallback() {
         checkpoint_begin_observation(&journal, &root, None, 4, "judge", None, None, "o/r").unwrap();
     assert_eq!(begun.record.attributes["loom.repo"], "Org/Repo");
     assert_eq!(begun.record.attributes["loom.pr_number"], "31");
+}
+
+/// #15291: a seat-refused Codex tick names the seat beside its (unchanged)
+/// closed-set reason; a refusal that names no valid seat carries none, and a
+/// non-session outcome never does.
+#[test]
+fn a_session_refusal_carries_its_seat_beside_the_reason() {
+    use crate::role_runner::RoleTickOutcome::{Failure, LoadSkipped};
+    let down = Failure(
+        "session-down: the Codex session container for account agent-2 was not running (#10455)"
+            .into(),
+    );
+    let attrs = admission_attributes(&down);
+    assert_eq!(attrs["loom.admission.reason"], "session-down");
+    assert_eq!(attrs["loom.codex.account"], "agent-2");
+
+    let stale = Failure(
+        "session-mount-stale: the Codex session container for account agent-3 does not mount \
+         this repository"
+            .into(),
+    );
+    let attrs = admission_attributes(&stale);
+    assert_eq!(attrs["loom.admission.reason"], "session-mount-stale");
+    assert_eq!(attrs["loom.codex.account"], "agent-3");
+
+    for reason in [
+        "session-down: no account named",
+        "session-down: the Codex session container for account  was not running",
+        "session-down: the Codex session container for account a;b was not running",
+    ] {
+        let attrs = admission_attributes(&Failure(reason.into()));
+        assert_eq!(attrs["loom.admission.reason"], "session-down");
+        assert!(!attrs.contains_key("loom.codex.account"), "{reason}");
+    }
+
+    let load = LoadSkipped {
+        load_per_core: 1.0,
+        detail: String::new(),
+    };
+    assert!(!admission_attributes(&load).contains_key("loom.codex.account"));
+}
+
+#[test]
+fn pending_journal_retry_warning_is_rate_limited_per_path_and_cleared_on_drain() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal_a = dir.path().join("sweep-a.jsonl");
+    let journal_b = dir.path().join("sweep-b.jsonl");
+    let t0 = std::time::Instant::now();
+
+    assert!(pending_journal_warn_due(&journal_a, t0));
+    assert!(
+        !pending_journal_warn_due(&journal_a, t0 + std::time::Duration::from_secs(60)),
+        "repeats within the hour must be suppressed from warn"
+    );
+    assert!(
+        pending_journal_warn_due(&journal_b, t0 + std::time::Duration::from_secs(60)),
+        "rate limit is per journal path"
+    );
+    assert!(
+        pending_journal_warn_due(&journal_a, t0 + PENDING_JOURNAL_WARN_EVERY),
+        "after the rate-limit window expires, warn fires again"
+    );
+
+    clear_pending_journal_warn(&journal_a);
+    assert!(
+        pending_journal_warn_due(
+            &journal_a,
+            t0 + PENDING_JOURNAL_WARN_EVERY + std::time::Duration::from_secs(1),
+        ),
+        "draining/retiring a journal resets its warning window"
+    );
+    clear_pending_journal_warn(&journal_a);
+    clear_pending_journal_warn(&journal_b);
 }

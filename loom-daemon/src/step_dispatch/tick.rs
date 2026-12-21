@@ -50,8 +50,9 @@
 //! (`loom.dispatch.budget`), so a tick with free slots and few attempts names
 //! its limit.
 //!
-//! A **captain refusal** (#12450, fleet dispatch on): `captain_held` and
-//! `captain_cooldown` (the no-progress hold, #12581) are cheap passes made
+//! A **captain refusal** (#12450, fleet dispatch on): `captain_held`,
+//! `captain_cooldown`, `skipped_unchanged` (#16722) and
+//! `captain_not_eligible` are cheap passes made
 //! with no forge call. They draw on their own bound,
 //! [`MAX_FREE_CAPTAIN_REFUSALS_PER_TICK`], not on the lost-claim one (#12700):
 //! the captain's highest-weight cooled-down items are drawn first every tick,
@@ -61,6 +62,25 @@
 //! same way; only an older captain sends it, since #12864 the captain
 //! applies no capacity limit and the worker's own budget is the only one. In fleet-dispatch fallback ([`StepTickLimits::fallback`]) no
 //! loss is free.
+//!
+//! A **running-CI refusal** ([`REFUSAL_CI_PENDING`], #15972: a Judge step
+//! whose head's CI is still running, refused at spawn before any claim) is a
+//! cheap pass on its own bound, [`MAX_FREE_CI_PENDING_PER_TICK`], for the
+//! same reason: a repo with dozens of PRs in CI would otherwise end every
+//! tick at `pass_limit` with its slots empty. The ledger cools each refused
+//! pair, so the same PR is not drawn again before the cooldown ends.
+//!
+//! An **excluded-runtime refusal** ([`REFUSAL_RUNTIME_EXCLUDED`], #17336: an
+//! independent second review drawn on a runtime the first approval already
+//! used, #16709) is a cheap pass on its own bound,
+//! [`MAX_FREE_RUNTIME_EXCLUDED_PER_TICK`]. It is refused at spawn before any
+//! lock, claim or session, and while every other runtime is out of quota the
+//! same Judge PRs stay at the top of the weighted draw: charged as ordinary
+//! passes, ~32 of them ended every tick at `pass_limit` with Claude-eligible
+//! work behind them unreached. The refusal is still counted in
+//! [`TickReport`]'s pass counts and reads as a `HostConstraint` row. The ledger
+//! cools each refused pair (`step_end::ledger_reason`), so steady state is one
+//! draw per pair per cooldown, not one per tick.
 //!
 //! An **unverifiable claim** ([`REFUSAL_CLAIM_UNVERIFIED`]) is the exception
 //! to "draw again" (#12260): the pre-claim's lease reads and post run on the
@@ -91,6 +111,9 @@ use crate::work_finder::step_item::{Lane, PassReason};
 use crate::work_finder::RepoDepth;
 use crate::work_finder::{PriorityCandidate, TickReport};
 
+/// The checkout's installed helper cannot enforce Builder worktree ownership.
+pub(crate) const REFUSAL_INSTALL_INCOMPATIBLE: &str = "install_incompatible";
+
 /// At most this many item draws fill one slot (design §4.2 step 4).
 pub const MAX_DRAWS_PER_SLOT: u32 = 8;
 /// At most this many passes in one tick (design §4.2 step 4).
@@ -102,13 +125,43 @@ pub const MAX_PASSES_PER_TICK: u32 = 32;
 /// `MAX_FREE_CLAIM_LOST_PER_TICK` refusals) while each loss still costs a
 /// claim subprocess.
 pub const MAX_FREE_CLAIM_LOST_PER_TICK: u32 = 16;
-/// At most this many captain refusals (`captain_held`, `captain_cooldown`) in
+/// At most this many captain refusals (`held`, `cooldown`, `not_eligible`) in
 /// one tick are free (#12700): they spend no pass and no slot draw. Unlike a
 /// lost claim, a captain refusal makes no forge call (one RPC to the
 /// captain), so its bound is separate and larger; the lost-claim bound, and
 /// the writer reads behind it, are unchanged. Draws stay without
 /// replacement, so a tick also stops when its pool drains.
 pub const MAX_FREE_CAPTAIN_REFUSALS_PER_TICK: u32 = 128;
+/// The spawn refusal of a Champion merge step no host-checkout session could
+/// take (#16588, `sweep_registry::step_spawn`): a host constraint.
+pub const REFUSAL_BROKER_UNAVAILABLE: &str =
+    crate::forge_merge_queue::status_route::BROKER_UNAVAILABLE_REASON;
+
+/// The spawn refusal of a Judge step whose head's CI is still running
+/// (#15972, `sweep_registry::step_spawn::CI_PENDING_REASON`): a cheap pass
+/// like a captain refusal.
+pub const REFUSAL_CI_PENDING: &str = crate::sweep_registry::step_spawn::CI_PENDING_REASON;
+/// At most this many [`REFUSAL_CI_PENDING`] refusals in one tick are free
+/// (#15972): the step-outcome ledger cools each refused pair for the
+/// `ci_pending` cooldown, and the read behind one is conditional, so a repo
+/// whose every PR is in CI (the 2026-11-29 gf180-parasynth incident: ~30 of
+/// ~44 Judge candidates pending) must not spend the tick's passes on them
+/// and end at `pass_limit` with its slots empty — the captain-refusal
+/// failure (#12700) in another coat. Its own bound: more than a lost claim's
+/// (no claim subprocess), fewer than a captain's (a forge read each).
+pub const MAX_FREE_CI_PENDING_PER_TICK: u32 = 64;
+/// The spawn refusal when no runtime on this host can serve an independent review:
+/// a host constraint, and a cheap pass like a captain refusal (#17336).
+pub const REFUSAL_RUNTIME_EXCLUDED: &str = "runtime_excluded";
+/// At most this many [`REFUSAL_RUNTIME_EXCLUDED`] refusals in one tick are
+/// free (#17336): they spend no pass and no slot draw. The refusal is made
+/// before any lock, claim or forge call, so, like a captain refusal, its bound
+/// is larger than a lost claim's. When every non-Claude runtime is out of
+/// quota the 2026-12-09 incident saw ~80 such PRs per host sit at the top of
+/// the draw; a bound above that reaches the Claude-eligible work behind them,
+/// and draws stay without replacement, so the tick still ends when its pool
+/// drains.
+pub const MAX_FREE_RUNTIME_EXCLUDED_PER_TICK: u32 = 128;
 /// The reason a second Champion merge in one repo is held back (design §6):
 /// the queue row's detail. Since #12494 it is not a pass: the item leaves the
 /// pool before the draw ([`exclude_claimed`], [`ItemDraw::close_steps`]).
@@ -161,6 +214,12 @@ pub const REFUSAL_CAPTAIN_HELD: &str = "captain_held";
 /// The fleet-dispatch server's refusal of an item under the no-progress
 /// hold (#12541, #12581): a cheap pass like [`REFUSAL_CAPTAIN_HELD`] (#12700).
 pub const REFUSAL_CAPTAIN_COOLDOWN: &str = "captain_cooldown";
+/// The fleet-dispatch server's refusal of an item whose inputs are unchanged
+/// since the last no-progress run of its kind (#16722): a hold like
+/// [`REFUSAL_CAPTAIN_COOLDOWN`], decided by input instead of by time alone.
+pub const REFUSAL_SKIPPED_UNCHANGED: &str = "skipped_unchanged";
+/// A captain does not consider this worker eligible for the requested role.
+pub const REFUSAL_CAPTAIN_NOT_ELIGIBLE: &str = "captain_not_eligible";
 /// The fleet-dispatch server's refusal of a host at its cap (#12450): every
 /// later claim this tick would be refused the same way, so the draw ends.
 /// The captain no longer sends it (#12864); kept for an older captain in a
@@ -423,6 +482,16 @@ pub struct StepTick {
     pub draws_unspawned: usize,
 }
 
+/// The inputs a step on `item` sends the captain (#16722): its kind (the
+/// step's wire name) and the fingerprint its gather computed. Pure.
+#[must_use]
+pub fn step_inputs(
+    step: crate::work_finder::step_item::Step,
+    item: &crate::work_finder::step_item::Item,
+) -> Option<crate::fleet_dispatch::table::Inputs> {
+    crate::fleet_dispatch::table::Inputs::from_wire(Some(step.as_str()), item.inputs.as_ref())
+}
+
 /// The queue disposition a pass reason reads as.
 #[must_use]
 pub fn disposition_of(reason: &str) -> Qd {
@@ -435,20 +504,39 @@ pub fn disposition_of(reason: &str) -> Qd {
         | "peer_active"
         | "backstop_hold"
         | REFUSAL_CAPTAIN_HELD
-        | REFUSAL_CAPTAIN_COOLDOWN => Qd::LeaseHeld,
-        "captain_not_eligible" => Qd::HostConstraint,
+        | REFUSAL_CAPTAIN_COOLDOWN
+        | REFUSAL_SKIPPED_UNCHANGED => Qd::LeaseHeld,
+        REFUSAL_CAPTAIN_NOT_ELIGIBLE => Qd::HostConstraint,
         REFUSAL_CAPTAIN_CAP | "captain_grace" | "captain_refused" => Qd::DeferredCapacity,
         // #13746: a writer rate limit is a waiting state, not an error — the
         // route holds until its reset, and the row names it.
         REFUSAL_WRITER_LIMITED => Qd::DeferredCapacity,
+        // #15972: CI still running at a Judge step's head is a wait too; the
+        // ledger cools the pair and the row names the reason.
+        REFUSAL_CI_PENDING => Qd::DeferredCapacity,
+        // #16802: a Builder draw escalated to Codex that found no Codex seat
+        // waits for headroom; it never falls back to Claude.
+        crate::step_dispatch::glm_escalation::WAIT_REASON => Qd::DeferredCapacity,
+        // #16588: no session on this host can reach the status broker a
+        // Champion merge step's target requires — this host's constraint.
+        REFUSAL_BROKER_UNAVAILABLE => Qd::HostConstraint,
+        // The installed helper may have changed since the pool was shaped.
+        REFUSAL_INSTALL_INCOMPATIBLE => Qd::HostConstraint,
+        // #16709: an independent second review refused because this draw
+        // admitted a runtime the first approval already used
+        // (`runtime_excluded`) waits for another runtime or host, like
+        // `runtime_rejected`; it is not a dispatch error.
         "pool_exhausted"
         | "no_token_pool"
         | "token_selection_failed"
         | "runtime_rejected"
+        | REFUSAL_RUNTIME_EXCLUDED
         | "model_runtime_mismatch"
         | "admission_refused" => Qd::HostConstraint,
         "roll_paused" => Qd::DeferredCapacity,
-        "workspace_commands_missing" => Qd::WorkspaceCommandsMissing,
+        "workspace_commands_missing" | crate::sweep_registry::step_spawn::UNRESOLVED => {
+            Qd::WorkspaceCommandsMissing
+        }
         crate::sweep_registry::ALREADY_LANDED_REASON => Qd::AlreadyLanded,
         PASS_MERGE => Qd::LeaseHeld,
         _ => Qd::DispatchError,
@@ -528,34 +616,18 @@ pub fn exclude_claimed(w: &mut Weighing, claims: &DrawClaims) {
 /// repo's open-PR listing failed, so a PR linked only by its branch is
 /// invisible and a Builder step could duplicate it. Pure.
 pub fn exclude_builders(w: &mut Weighing) -> usize {
-    use super::item_draw::{ExcludedItem, Exclusion};
-    let before = w.pool.len();
-    let mut taken: Vec<ExcludedItem> = Vec::new();
-    w.pool.retain(|c| {
-        if c.step != crate::work_finder::step_item::Step::Builder {
-            return true;
-        }
-        taken.push(ExcludedItem {
-            item: c.item.clone(),
-            exclusion: Exclusion::Pass(PassReason::SharedPr),
-            gate_until: None,
-        });
-        false
-    });
-    w.excluded_items.extend(taken);
-    let removed = before - w.pool.len();
-    if removed > 0 {
-        *w.excluded
-            .entry(Exclusion::Pass(PassReason::SharedPr))
-            .or_default() += removed;
-    }
-    removed
+    w.exclude_where(super::item_draw::Exclusion::Pass(PassReason::SharedPr), |c| {
+        c.step == crate::work_finder::step_item::Step::Builder
+    })
 }
 
 /// The closed-set skip reason a spawn refusal reads as on `pick.decision`.
 fn refusal_skip(reason: &str) -> PickSkipReason {
     match disposition_of(reason) {
         Qd::LeaseHeld => PickSkipReason::InFlight,
+        Qd::HostConstraint if reason == REFUSAL_INSTALL_INCOMPATIBLE => {
+            PickSkipReason::HostConstraint
+        }
         Qd::HostConstraint => PickSkipReason::Quota,
         Qd::DeferredCapacity => PickSkipReason::Cap,
         Qd::AlreadyLanded => PickSkipReason::AlreadyLanded,
@@ -569,23 +641,32 @@ fn count_exclusions(report: &mut TickReport, w: &Weighing) {
     use super::item_draw::Exclusion as E;
     for (reason, &n) in &w.excluded {
         let slot = match reason {
+            // The tick already reports this workspace's main-red halt.
+            E::RedMainOnly => continue,
             E::Pass(PassReason::Claimed | PassReason::Queued) | E::MergeInFlight => {
                 &mut report.skipped_in_flight
             }
             E::Pass(PassReason::SharedPr) => &mut report.skipped_pr_open,
-            E::Pass(PassReason::CapabilityMissing) | E::PoolExhausted => {
-                &mut report.skipped_host_constraint
-            }
+            E::Pass(PassReason::CapabilityMissing)
+            | E::PoolExhausted
+            | E::InstallIncompatible
+            | E::HostConstraint => &mut report.skipped_host_constraint,
             E::BuildBackoff => &mut report.deferred_build_backoff,
             E::CoolingDown
             | E::Pass(
                 PassReason::CiPending
+                | PassReason::BackstopHeld
                 | PassReason::HeldAtHead
                 | PassReason::AuthorGateHeld
                 | PassReason::Conflicting
-                | PassReason::Stacked,
+                | PassReason::Stacked
+                | PassReason::OrphanStackMarkersUnknown
+                | PassReason::OperatorLinkUnverified
+                | PassReason::QueueMembershipUnknown,
             ) => &mut report.skipped_noop_cooldown,
             E::Pass(PassReason::HardExclusion) => &mut report.skipped_declined,
+            // #15971: a parked review lane is an operator hold, like `Pass(Operator)`.
+            E::ReviewLaneParked => &mut report.skipped_labeled,
             E::Pass(
                 PassReason::Frozen
                 | PassReason::Operator
@@ -679,14 +760,28 @@ fn take_offered(
 /// is taken from the pool before the draw, spawned through the same spawner
 /// as a draw, and counts against the tick's free slots. The rest of the
 /// slots draw as before.
-#[allow(clippy::too_many_lines)] // one loop, kept whole so the pass rules read in order.
 pub fn run_with_offers(
+    workspaces: Vec<StepWorkspace>,
+    limits: StepTickLimits,
+    seed: &SeedBase,
+    knobs: &PoolKnobs,
+    spawner: &mut dyn StepSpawner,
+    offers: &[Offer],
+) -> StepTick {
+    run_with_role_holds(workspaces, limits, seed, knobs, spawner, offers, &BTreeSet::new())
+}
+
+/// As above, also skip worker-held roles in the local draw. A fresh captain
+/// offer may still take its candidate through the ordinary gates.
+#[allow(clippy::too_many_lines)] // one loop, kept whole so the pass rules read in order.
+pub(crate) fn run_with_role_holds(
     mut workspaces: Vec<StepWorkspace>,
     limits: StepTickLimits,
     seed: &SeedBase,
     knobs: &PoolKnobs,
     spawner: &mut dyn StepSpawner,
     offers: &[Offer],
+    local_role_holds: &BTreeSet<&str>,
 ) -> StepTick {
     let mut pass_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut draws_taken = 0usize;
@@ -757,6 +852,25 @@ pub fn run_with_offers(
     }
     let by_idx: BTreeMap<usize, &StepWorkspace> = workspaces.iter().map(|w| (w.idx, w)).collect();
     let offered = take_offered(&mut pool, &workspaces, offers, limits.free_slots);
+    if !limits.fallback && !local_role_holds.is_empty() {
+        let mut held_rows = BTreeSet::new();
+        pool.retain(|c| {
+            let held = local_role_holds.contains(StepRole::from(c.step).role_name());
+            if held {
+                held_rows.insert((c.workspace_idx, c.target()));
+            }
+            !held
+        });
+        for row in &mut report.queue {
+            if row.disposition.is_none()
+                && held_rows.contains(&(row.key.workspace_idx, row.key.number))
+            {
+                row.disposition = Some(Qd::HostConstraint);
+                row.detail = Some(REFUSAL_CAPTAIN_NOT_ELIGIBLE.to_string());
+                report.skipped_host_constraint += 1;
+            }
+        }
+    }
     let mut draw = ItemDraw::new(
         pool,
         repos,
@@ -810,6 +924,15 @@ pub fn run_with_offers(
             draw: None,
             story_points: c.item.story_points,
             hold_auth: c.item.hold_auth.clone(),
+            hold_observation: c.item.hold_observation,
+            inputs: step_inputs(c.step, &c.item),
+            exclude_runtimes: c
+                .item
+                .second_review
+                .as_ref()
+                .map(|r| r.exclude_runtimes.clone())
+                .unwrap_or_default(),
+            cycle_grant: c.item.cycle_grant.clone(),
         };
         match spawner.spawn(idx, &request) {
             SpawnResult::Spawned => {
@@ -877,12 +1000,14 @@ pub fn run_with_offers(
     // (that would change the pool, and its replay) but carried to the
     // head of the next round.
     let concurrency = limits.spawn_concurrency.max(1);
-    // Each open slot's draws and, of those, the free ones (`claim_lost` and
-    // captain refusals), in
-    // the order the slots opened.
+    // Each open slot's draws and, of those, the free ones (`claim_lost`,
+    // captain, running-CI and excluded-runtime refusals), in the order the
+    // slots opened.
     let mut open: Vec<(u32, u32)> = Vec::new();
     let mut free_losses = 0u32;
     let mut free_captain = 0u32;
+    let mut free_ci_pending = 0u32;
+    let mut free_runtime_excluded = 0u32;
     let mut captain_capped = false;
     let mut gave_up = 0usize;
     let mut opened = 0usize;
@@ -978,6 +1103,15 @@ pub fn run_with_offers(
                         }),
                         story_points: picked.item.story_points,
                         hold_auth: picked.item.hold_auth.clone(),
+                        hold_observation: picked.item.hold_observation,
+                        inputs: step_inputs(picked.step, &picked.item),
+                        exclude_runtimes: picked
+                            .item
+                            .second_review
+                            .as_ref()
+                            .map(|r| r.exclude_runtimes.clone())
+                            .unwrap_or_default(),
+                        cycle_grant: picked.item.cycle_grant.clone(),
                     },
                     key,
                 });
@@ -1070,16 +1204,32 @@ pub fn run_with_offers(
                     // without spending a pass or one of its draws.
                     // In fleet-dispatch fallback no loss is free (#12450).
                     // A captain refusal is cheaper still (#12700): no forge
-                    // call, so it has its own, larger bound.
-                    let captain =
-                        reason == REFUSAL_CAPTAIN_HELD || reason == REFUSAL_CAPTAIN_COOLDOWN;
+                    // call, so it has its own, larger bound. A running-CI
+                    // refusal (#15972) has its own too.
+                    let captain = matches!(
+                        reason.as_str(),
+                        REFUSAL_CAPTAIN_HELD
+                            | REFUSAL_CAPTAIN_COOLDOWN
+                            | REFUSAL_SKIPPED_UNCHANGED
+                            | REFUSAL_CAPTAIN_NOT_ELIGIBLE
+                    );
+                    let ci_pending = reason == REFUSAL_CI_PENDING;
+                    // An excluded-runtime refusal (#17336) has its own too.
+                    let runtime_excluded = reason == REFUSAL_RUNTIME_EXCLUDED;
                     let (spent, bound) = if captain {
                         (&mut free_captain, MAX_FREE_CAPTAIN_REFUSALS_PER_TICK)
+                    } else if ci_pending {
+                        (&mut free_ci_pending, MAX_FREE_CI_PENDING_PER_TICK)
+                    } else if runtime_excluded {
+                        (&mut free_runtime_excluded, MAX_FREE_RUNTIME_EXCLUDED_PER_TICK)
                     } else {
                         (&mut free_losses, MAX_FREE_CLAIM_LOST_PER_TICK)
                     };
                     let free_pass = !limits.fallback
-                        && (captain || reason == REFUSAL_CLAIM_LOST)
+                        && (captain
+                            || ci_pending
+                            || runtime_excluded
+                            || reason == REFUSAL_CLAIM_LOST)
                         && *spent < bound;
                     if free_pass {
                         *spent += 1;

@@ -17,10 +17,17 @@ use std::fs;
 use std::path::Path;
 
 use super::super::affinity as cache_affinity;
+// Enabling affinity needs no env var (see `enable_affinity` below), but every
+// draw still reads the process-global `LOOM_TOKEN_SPREAD_TOP_N` /
+// `LOOM_TOKEN_5H_LOAD_GATE` (`resolve_spread_top_n` / `resolve_load_gate`).
+// `select_tests` mutates both under `#[serial]`, and serial_test excludes only
+// other `#[serial]` tests, so an unserialized draw here can observe a concurrent
+// test's mutated value (#16279). Every drawing test therefore joins the same
+// default (unkeyed) group.
+use serial_test::serial;
 
-/// Enable affinity for `ws` via a real `.loom/config.json` — no process-global
-/// env var, so these tests need no `#[serial]` and cannot perturb a concurrent
-/// test's selection.
+/// Enable affinity for `ws` via a real `.loom/config.json`, not a process-global
+/// env var, so this helper perturbs no concurrent test's selection.
 fn enable_affinity(ws: &Path, extra_keys: &str) {
     fs::write(
         ws.join(".loom").join("config.json"),
@@ -73,18 +80,25 @@ fn make_ranking_stale(ws: &Path) {
 }
 
 #[test]
+#[serial]
 fn affinity_reuses_the_account_that_last_warmed_this_repo_role() {
     let tmp = make_pool(&["a", "b", "c", "d"]);
     enable_affinity(tmp.path(), "");
     rank_all(tmp.path(), &["a", "b", "c", "d"], 0.10);
     let mut rng = Rng::seeded(7);
     let first = select_token_for_role(tmp.path(), Some(&mut rng), Some("judge")).unwrap();
+    assert_eq!(
+        first.cache_affinity_hit,
+        Some(false),
+        "cold affinity state records a miss (false) while enabled"
+    );
     for _ in 0..10 {
         let sel = select_token_for_role(tmp.path(), Some(&mut rng), Some("judge")).unwrap();
         assert_eq!(
             sel.name, first.name,
             "every subsequent judge spawn must land on the account that warmed the cache"
         );
+        assert_eq!(sel.cache_affinity_hit, Some(true), "warm affinity match reports hit (true)");
     }
     // The key is (workspace, role): a second role gets its own record and is
     // likewise stable, rather than inheriting judge's.
@@ -102,6 +116,7 @@ fn affinity_reuses_the_account_that_last_warmed_this_repo_role() {
 }
 
 #[test]
+#[serial]
 fn affinity_is_honored_inside_the_ranked_tier() {
     let tmp = make_pool(&["a", "b", "c"]);
     enable_affinity(tmp.path(), "");
@@ -120,6 +135,7 @@ fn affinity_is_honored_inside_the_ranked_tier() {
 }
 
 #[test]
+#[serial]
 fn affinity_never_selects_a_bad_marked_account() {
     let tmp = make_pool(&["a", "b"]);
     enable_affinity(tmp.path(), "");
@@ -136,6 +152,7 @@ fn affinity_never_selects_a_bad_marked_account() {
 }
 
 #[test]
+#[serial]
 fn affinity_never_selects_a_ranking_hard_excluded_account() {
     let tmp = make_pool(&["a", "b"]);
     enable_affinity(tmp.path(), "");
@@ -159,6 +176,7 @@ fn affinity_never_selects_a_ranking_hard_excluded_account() {
 }
 
 #[test]
+#[serial]
 fn affinity_never_selects_an_account_outside_the_allowlist() {
     let tmp = make_pool(&["a", "b", "c"]);
     enable_affinity(tmp.path(), "");
@@ -188,6 +206,7 @@ fn affinity_never_selects_an_account_outside_the_allowlist() {
 }
 
 #[test]
+#[serial]
 fn affinity_steps_aside_once_the_quota_guard_trips() {
     let tmp = make_pool(&["a", "b"]);
     enable_affinity(tmp.path(), "");
@@ -233,6 +252,7 @@ fn affinity_steps_aside_once_the_quota_guard_trips() {
 /// Both neighbours of the boundary are asserted, because an off-by-one here is
 /// precisely the "mis-tuned quota guard" defect that would pass a looser test.
 #[test]
+#[serial]
 fn quota_guard_boundary_is_exclusive() {
     for (util, expected) in [("0.49", "a"), ("0.50", "b")] {
         let tmp = make_pool(&["a", "b"]);
@@ -259,6 +279,7 @@ fn quota_guard_boundary_is_exclusive() {
 /// off its affine account, the replacement becomes the new affine account and
 /// the key warms up there, rather than thrashing back on every tick.
 #[test]
+#[serial]
 fn the_record_follows_the_account_that_actually_ran() {
     let tmp = make_pool(&["a", "b"]);
     enable_affinity(tmp.path(), "");
@@ -281,6 +302,7 @@ fn the_record_follows_the_account_that_actually_ran() {
 /// the only one left and every rule against it, the pool still hands out what
 /// it would have handed out anyway.
 #[test]
+#[serial]
 fn affinity_never_turns_a_live_pool_into_an_empty_one() {
     let tmp = make_pool(&["a"]);
     enable_affinity(tmp.path(), "");
@@ -312,6 +334,7 @@ fn single_draw(enable: bool, seeded_record: Option<(&str, i64)>) -> String {
 }
 
 #[test]
+#[serial]
 fn affinity_past_the_ttl_leaves_selection_unchanged() {
     let expired = (cache_affinity::DEFAULT_TTL_SECS as i64) + 60;
     assert_eq!(
@@ -325,6 +348,7 @@ fn affinity_past_the_ttl_leaves_selection_unchanged() {
 }
 
 #[test]
+#[serial]
 fn unconfigured_pool_is_untouched_and_grows_no_state_file() {
     let tmp = make_pool(&["a", "b", "c"]);
     pin_rotation_cursor(tmp.path());

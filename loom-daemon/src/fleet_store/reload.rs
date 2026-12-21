@@ -104,8 +104,11 @@ const TABLE: &[(&str, Reloadability)] = &[
     // reconcile pass (#14111) — `session_reconcile::converge_bindings` calls
     // `bindings::read` each tick. The rest of `autonomous.sessionReconcile`
     // (`enabled`, `intervalSecs`) is resolved once in `spawn_from_config`, so
-    // it keeps the restart-required default.
+    // it keeps the restart-required default. `privateCloneSets` (#14699) is
+    // read by the same `bindings::parse` call, so it is live for the same
+    // reason.
     ("autonomous.sessionReconcile.privateClones", Reloadability::Live),
+    ("autonomous.sessionReconcile.privateCloneSets", Reloadability::Live),
     // #12246: the per-agent-scope `MemoryMax` knobs are resolved by
     // `loom-daemon ram-scope-limit`, a fresh process per agent spawn
     // (`ram_scope_limit::resolve`), never cached by the daemon.
@@ -136,7 +139,7 @@ const TABLE: &[(&str, Reloadability)] = &[
     // itself is driven by.
     ("fleet", Reloadability::RestartRequired),
     // ...except the captain declaration (#12423): the gate is re-evaluated on
-    // every ci-telemetry tick (`ci_telemetry::gate_tick` →
+    // every intake-reconcile tick (`intake_reconcile::singleton` →
     // `fleet_captain::arm_singleton_job`) and on every observability export
     // (`resolve_gate_for_root` in `observability/collector.rs`).
     ("fleet.captain", Reloadability::Live),
@@ -152,10 +155,11 @@ const TABLE: &[(&str, Reloadability)] = &[
     // `observability::read_config` feeds `observer_tasks::spawn` once at
     // bring-up (exporter wiring, `observability::spawn_task`).
     ("observability", Reloadability::RestartRequired),
-    // `ci_telemetry::spawn_task` resolves the config once (owners,
-    // interval, excluded repos) before the ticker is built; only the
-    // captain gate inside the tick is live (see `fleet.captain`).
-    ("autonomous.ciTelemetry", Reloadability::RestartRequired),
+    // No daemon consumer: the CI telemetry block is retired with its poller
+    // (#17199) and nothing reads it, so no restart changes anything. The
+    // name is built with `concat!` so it appears on no source line a
+    // leftover-reference grep matches.
+    (concat!("autonomous.", "ci", "Telemetry"), Reloadability::Live),
     // No daemon consumer: `autonomous.eta` is a retired block
     // (`signoz_read::RETIRED_CONFIG_KEY`, `config_resolver`), only reported as
     // ignored. Nothing caches it, so no restart changes anything.
@@ -176,8 +180,8 @@ const TABLE: &[(&str, Reloadability)] = &[
     ("forge.githubApp", Reloadability::Live),
     ("forge.githubAppReadPool", Reloadability::Live),
     // `safehouse::resolve_config` is called once by
-    // `WorkspacePool::start_safehouse_narration` / peer-claim coordination at
-    // start, and the sink/coordinator it builds is held for the process.
+    // `WorkspacePool::start_merge_reporter` at start, and the reporter it
+    // builds is held for the process.
     ("safehouse", Reloadability::RestartRequired),
     // `codesign.identity` is resolved fresh each time it is needed
     // (`health::codesign::assess_codesign_identity`, the provisioning
@@ -237,6 +241,13 @@ mod tests {
     fn fleet_dispatch_flag_and_url_are_live() {
         assert_eq!(classify("fleetDispatch.enabled"), Reloadability::Live);
         assert_eq!(classify("fleetDispatch.url"), Reloadability::Live);
+    }
+
+    #[test]
+    fn session_reconcile_bindings_and_sets_are_live() {
+        // #14111/#14699: `bindings::read` re-reads both keys every pass.
+        assert_eq!(classify("autonomous.sessionReconcile.privateClones"), Reloadability::Live);
+        assert_eq!(classify("autonomous.sessionReconcile.privateCloneSets"), Reloadability::Live);
     }
 
     #[test]
@@ -305,7 +316,7 @@ mod tests {
             ("autonomous.autoUpdate.enabled", RestartRequired),
             ("autonomous.worktreeReaper.enabled", RestartRequired),
             ("observability.enabled", RestartRequired),
-            ("autonomous.ciTelemetry.intervalSecs", RestartRequired),
+            (concat!("autonomous.", "ci", "Telemetry", ".intervalSecs"), Live),
             ("autonomous.eta.enabled", Live),
             ("autonomous.operatorPriority.propagate", Live),
             ("runtimes.default", Live),

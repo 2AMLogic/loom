@@ -17,7 +17,7 @@ pub const APPROVED_LABEL: &str = "loom:pr";
 /// Rework routed to Doctor (the existing conflict / CI-failure handler).
 pub const CHANGES_REQUESTED_LABEL: &str = "loom:changes-requested";
 /// "A human is needed" — the existing hold for an unexplained removal.
-pub const OPERATOR_LABEL: &str = "loom:operator";
+pub const OPERATOR_LABEL: &str = crate::work_finder::OPERATOR_HOLD_LABEL;
 /// A Judge review claim or a Doctor treating claim is in progress.
 pub const CLAIM_LABELS: [&str; 2] = ["loom:reviewing", "loom:treating"];
 /// Present next to `loom:pr`, these contradict the approval.
@@ -82,6 +82,11 @@ pub trait LifecycleForge {
     ///
     /// Any label write failed.
     fn edit_labels(&self, pr: u32, add: &[&str], remove: &[&str]) -> Result<(), String>;
+    /// Best-effort claim cleanup for this confirmed queue merge.
+    ///
+    /// # Errors
+    /// The closing-issue references could not be verified.
+    fn confirmed_merge_issue_claims(&self, pr: u32) -> Result<(), String>;
     /// Queue removals on the PR timeline, oldest first.
     ///
     /// # Errors

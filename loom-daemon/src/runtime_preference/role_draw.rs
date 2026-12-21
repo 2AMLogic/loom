@@ -78,7 +78,7 @@
 pub mod attempts;
 pub mod explain;
 
-use super::resolve::{Resolution, Tap};
+use super::resolve::{Resolution, SkipReason, Tap};
 use crate::config_resolver::{
     get_path, private_defaults_path, soft_read_json_object, FLEET_REPO_CONFIG_REL,
     LEGACY_CONFIG_REL, LOCAL_CONFIG_REL, PROJECT_CONFIG_REL,
@@ -397,9 +397,14 @@ impl DrawConfig {
     /// table is empty too, the originally named (empty) table is returned so
     /// the skip still carries its record and the EMPTY diagnostic.
     #[must_use]
-    pub fn effective_for(&self, role: &str, attempt: u32) -> Option<EffectiveTable> {
+    pub fn effective_for(
+        &self,
+        role: &str,
+        attempt: u32,
+        exclude_runtimes: &[String],
+    ) -> Option<EffectiveTable> {
         let first = self.table_for(role, attempt)?;
-        let named = self.effective(first);
+        let named = self.effective_excluding(first, exclude_runtimes);
         if !named.active.is_empty() {
             return Some(named);
         }
@@ -409,7 +414,7 @@ impl DrawConfig {
                 .map(|(_, table)| table)
         });
         for table in later {
-            let effective = self.effective(table);
+            let effective = self.effective_excluding(table, exclude_runtimes);
             if !effective.active.is_empty() {
                 return Some(effective);
             }
@@ -428,6 +433,14 @@ impl DrawConfig {
     /// Apply exclusions and weight-0 to `table`.
     #[must_use]
     pub fn effective(&self, table: &AttemptTable) -> EffectiveTable {
+        self.effective_excluding(table, &[])
+    }
+
+    fn effective_excluding(
+        &self,
+        table: &AttemptTable,
+        exclude_runtimes: &[String],
+    ) -> EffectiveTable {
         let mut out = EffectiveTable {
             attempt: table.attempt,
             layer: table.layer,
@@ -441,6 +454,9 @@ impl DrawConfig {
                     "excluded by runtimes.excludeProviders ({})",
                     self.exclude_layer.map_or("unknown", Layer::as_str)
                 )),
+                Ok(candidate) if exclude_runtimes.contains(&candidate.runtime) => {
+                    Some("already reviewed this head".to_string())
+                }
                 Ok(_) if *weight == 0 => Some("weight 0 (off)".to_string()),
                 Ok(candidate) => {
                     out.active.push((candidate, *weight));
@@ -524,6 +540,10 @@ pub struct RoleDrawRecord {
     /// Earlier picks the walk passed over, `key: reason`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub passed_over: Vec<String>,
+    /// Typed walk facts reduced to closed span reasons. Local records retain
+    /// only their existing human-readable `passed_over` field.
+    #[serde(skip)]
+    pub(crate) passed_over_for_span: Vec<(String, &'static str)>,
     /// The candidate key that launched; `None` when nothing could.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pick: Option<String>,
@@ -626,15 +646,25 @@ impl DrawPlan {
             .as_ref()
             .map_or(self.steps.len(), |chosen| chosen.tier + 1);
         record.steps = self.steps.into_iter().take(consumed).collect();
-        record.passed_over = resolution
-            .skipped
-            .iter()
-            .filter_map(|s| {
-                self.order
-                    .get(s.tier)
-                    .map(|c| format!("{}: {}", c.key, s.reason))
-            })
-            .collect();
+        for skip in &resolution.skipped {
+            if let Some(candidate) = self.order.get(skip.tier) {
+                let reason = match &skip.reason {
+                    SkipReason::NotAdmitted { .. } => "not-admitted",
+                    SkipReason::Unavailable { source, .. } => match source.as_str() {
+                        super::launch_failure_hold::SKIP_SOURCE => "launch-hold",
+                        "binary" => "runtime-unavailable",
+                        _ => "no-credential",
+                    },
+                    SkipReason::Ceiling { .. } => "ceiling",
+                };
+                record
+                    .passed_over
+                    .push(format!("{}: {}", candidate.key, skip.reason));
+                record
+                    .passed_over_for_span
+                    .push((candidate.key.clone(), reason));
+            }
+        }
         if let Some(chosen) = &resolution.chosen {
             if let Some(candidate) = self.order.get(chosen.tier) {
                 record.pick = Some(candidate.key.clone());
@@ -698,6 +728,7 @@ pub fn plan(
             seed_inputs,
             steps: Vec::new(),
             passed_over: Vec::new(),
+            passed_over_for_span: Vec::new(),
             pick: None,
             model: None,
         },
@@ -742,7 +773,13 @@ fn empty_table_first_sighting(
 /// ([`attempts::current`]); every other caller (sweep dispatch, phase runs,
 /// probes) draws attempt 1.
 #[must_use]
-pub fn prepare(root: &Path, role: &str, now: u64, role_tick: bool) -> Option<DrawPlan> {
+pub fn prepare(
+    root: &Path,
+    role: &str,
+    now: u64,
+    role_tick: bool,
+    exclude_runtimes: &[String],
+) -> Option<DrawPlan> {
     let config = DrawConfig::load(root);
     for warning in &config.warnings {
         log::debug!("role_draw: {warning} (#11726)");
@@ -752,8 +789,8 @@ pub fn prepare(root: &Path, role: &str, now: u64, role_tick: bool) -> Option<Dra
     } else {
         1
     };
-    let table = config.effective_for(role, attempt)?;
-    if table.active.is_empty() {
+    let table = config.effective_for(role, attempt, exclude_runtimes)?;
+    if table.active.is_empty() && exclude_runtimes.is_empty() {
         // A permanent config exclusion cannot change between ticks: WARN once
         // per (root, role, attempt, table-hash), DEBUG afterwards (#13463).
         let first = empty_table_first_sighting(root, role, attempt, &table);

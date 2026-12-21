@@ -1,8 +1,21 @@
 use super::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const REPO: &str = "/repo";
 const WT: &str = "/repo/.loom/worktrees/issue-42";
+/// The merge instant every [`inputs`] is cleaned up after (#15959).
+const MERGED_AT: &str = "2026-11-21T10:00:00Z";
+/// A fresh checkout's HEAD: `origin/main` after the merge, not the merged
+/// PR's head `deadbeef`.
+const MAIN_TIP: &str = "cafe0001";
+
+/// An RFC 3339 instant as the host reports file mtimes.
+fn at(rfc3339: &str) -> SystemTime {
+    chrono::DateTime::parse_from_rfc3339(rfc3339)
+        .unwrap()
+        .with_timezone(&chrono::Utc)
+        .into()
+}
 
 #[derive(Default)]
 struct Fake {
@@ -15,7 +28,14 @@ struct Fake {
     links: Vec<String>,
     cwd: Option<String>,
     teardown_fails: bool,
+    /// Each worktree's HEAD (#15959); absent = `git rev-parse` could not read it.
+    heads: HashMap<String, String>,
+    /// Each worktree's `.loom-managed` mtime (#15959); absent = unreadable.
+    mtimes: HashMap<String, SystemTime>,
     calls: RefCell<Vec<String>>,
+    /// The #15959 gate's reads, kept apart from `calls`: `calls` is the
+    /// effect log, and a read is not an effect.
+    reads: RefCell<Vec<String>>,
 }
 
 impl Fake {
@@ -29,13 +49,39 @@ impl Fake {
         f.porcelain = format!(
             "worktree {REPO}\nHEAD aaa\nbranch refs/heads/main\n\nworktree {WT}\nHEAD bbb\nbranch refs/heads/feature/issue-42\n"
         );
+        // The merged PR's own checkout: at its head, created the day before
+        // the merge.
+        f.own_checkout(WT);
         f
+    }
+    /// The merged PR's own checkout: at `deadbeef`, its sentinel
+    /// dated the day before the merge.
+    fn own_checkout(&mut self, path: &str) {
+        self.heads.insert(path.to_string(), "deadbeef".into());
+        self.mtimes
+            .insert(path.to_string(), at("2026-11-20T08:00:00Z"));
+    }
+    /// A managed worktree on disk that is the merged PR's own checkout.
+    fn managed(&mut self, path: &str) {
+        self.dirs.insert(path.to_string());
+        self.sentinels.insert(path.to_string());
+        self.own_checkout(path);
+    }
+    /// The #15959 shape: the same path, re-created after the merge as a
+    /// fresh checkout of `origin/main` — clean, and not at the merged head.
+    fn fresh_after_merge(&mut self, path: &str) {
+        self.heads.insert(path.to_string(), MAIN_TIP.into());
+        self.mtimes
+            .insert(path.to_string(), at("2026-11-21T10:05:00Z"));
     }
     fn calls(&self) -> Vec<String> {
         self.calls.borrow().clone()
     }
     fn called(&self, prefix: &str) -> bool {
         self.calls.borrow().iter().any(|c| c.starts_with(prefix))
+    }
+    fn reads(&self) -> Vec<String> {
+        self.reads.borrow().clone()
     }
 }
 
@@ -61,6 +107,14 @@ impl Host for Fake {
     }
     fn sentinel_present(&self, p: &str) -> bool {
         self.sentinels.contains(p)
+    }
+    fn worktree_head(&self, p: &str) -> Option<String> {
+        self.reads.borrow_mut().push(format!("worktree-head {p}"));
+        self.heads.get(p).cloned()
+    }
+    fn sentinel_mtime(&self, p: &str) -> Option<SystemTime> {
+        self.reads.borrow_mut().push(format!("sentinel-mtime {p}"));
+        self.mtimes.get(p).copied()
     }
     fn canonical(&self, p: &str) -> Option<String> {
         Some(p.to_string())
@@ -121,6 +175,7 @@ fn inputs() -> Inputs {
         preserve_env: false,
         worktree_path_override: String::new(),
         remove_ignored: false,
+        merged_at: Some(MERGED_AT.into()),
     }
 }
 
@@ -340,8 +395,7 @@ fn the_override_path_bypasses_the_sentinel_and_deletes_its_attached_branch_with_
 fn a_pr_only_branch_needs_no_forge_fact() {
     let mut host = Fake::healthy();
     let pr_wt = format!("{REPO}/.loom/worktrees/pr-99");
-    host.dirs.insert(pr_wt.clone());
-    host.sentinels.insert(pr_wt.clone());
+    host.managed(&pr_wt);
     let mut i = inputs();
     i.pr_branch = "docs/thing".into();
     let (_, _) = done(run(&i, &Facts::default(), &host));
@@ -420,6 +474,12 @@ fn an_unframeable_worktree_root_removes_nothing_but_still_runs_the_branch_step()
         }
         fn sentinel_present(&self, p: &str) -> bool {
             self.0.sentinel_present(p)
+        }
+        fn worktree_head(&self, p: &str) -> Option<String> {
+            self.0.worktree_head(p)
+        }
+        fn sentinel_mtime(&self, p: &str) -> Option<SystemTime> {
+            self.0.sentinel_mtime(p)
         }
         fn canonical(&self, p: &str) -> Option<String> {
             self.0.canonical(p)
@@ -523,4 +583,229 @@ fn managed_default_path_never_reads_ignored_files() {
     done(run(&inputs(), &closes_42(), &host));
     assert!(host.called("teardown"));
     assert!(!host.called("git-ignored"));
+}
+
+// --- #15959: the created-after-merge gate ------------------------------------
+//
+// The daemon's merge-observation pass replays this cleanup per recorded
+// merge, and a multi-increment issue reuses `feature/issue-<N>`, so the
+// convention path can hold a worktree created AFTER the merge being replayed.
+
+/// The issue's own shape: a `Part of #42` merge leaves #42 open, so the #6694
+/// landed override authorizes removal — the arm a fresh `origin/main`
+/// checkout passes, since its HEAD already contains the merged head.
+fn part_of_42_landed() -> Facts {
+    Facts {
+        close_targets: Some(String::new()),
+        issue_state: Some("OPEN".into()),
+        landed: Some(Landed {
+            landed: true,
+            verdict: "landed".into(),
+            evidence: "tree-equal".into(),
+        }),
+    }
+}
+
+fn gate_warnings(r: &[Record]) -> Vec<String> {
+    texts(r)
+        .into_iter()
+        .filter(|l| l.starts_with("WARNING:Preserving worktree at"))
+        .collect()
+}
+
+#[test]
+fn a_worktree_created_after_the_merge_is_preserved_however_landed_the_branch() {
+    let mut host = Fake::healthy();
+    host.fresh_after_merge(WT);
+    let (r, _) = done(run(&inputs(), &part_of_42_landed(), &host));
+    assert!(!host.called("teardown"), "a fresh checkout was removed");
+    assert!(!host.called("ledger"));
+    assert!(!host.called("reclaim"));
+    // The branch step still runs, as it does after every preserve disposition.
+    assert!(host.called("delete-branch feature/issue-42"));
+    // One warning names the reason: the ledger has no entry for a preserved
+    // worktree, so this line is the whole record of the skip.
+    let warnings = gate_warnings(&r);
+    assert_eq!(warnings.len(), 1, "{:?}", texts(&r));
+    let line = &warnings[0];
+    assert!(line.contains(&format!("at {WT} ")), "{line}");
+    assert!(line.contains("created after the merge of PR #99"), "{line}");
+    assert!(line.contains(&format!("(feature/issue-42 at {MERGED_AT})")), "{line}");
+    assert!(
+        line.contains(&format!("HEAD {MAIN_TIP} is not the merged head deadbeef")),
+        "{line}"
+    );
+    assert!(line.contains("sentinel is dated 2026-11-21T10:05:00Z"), "{line}");
+    assert!(line.contains("#15959"), "{line}");
+}
+
+#[test]
+fn the_gate_holds_for_a_close_target_too() {
+    // The gate is about the worktree's age, not the issue's state: a closed
+    // issue authorizes cleanup of the MERGED PR's worktree, nobody else's.
+    let mut host = Fake::healthy();
+    host.fresh_after_merge(WT);
+    let (r, _) = done(run(&inputs(), &closes_42(), &host));
+    assert!(!host.called("teardown"));
+    assert_eq!(gate_warnings(&r).len(), 1, "{:?}", texts(&r));
+    assert!(gate_warnings(&r)[0].contains("created after the merge"));
+}
+
+#[test]
+fn the_same_worktree_at_the_merged_head_is_removed() {
+    // The same sentinel age as the fresh checkout; only the HEAD differs.
+    let mut host = Fake::healthy();
+    host.fresh_after_merge(WT);
+    host.heads.insert(WT.to_string(), "deadbeef".into());
+    let (r, _) = done(run(&inputs(), &part_of_42_landed(), &host));
+    assert!(host.called("teardown"));
+    assert!(gate_warnings(&r).is_empty(), "{:?}", texts(&r));
+}
+
+#[test]
+fn a_worktree_that_predates_the_merge_is_removed_whatever_its_head() {
+    // A tip past the merged head on a checkout that existed before the merge
+    // (unpushed local commits): removed as before #15959, the ref left to the
+    // branch step's own landed check.
+    let mut host = Fake::healthy();
+    host.heads.insert(WT.to_string(), MAIN_TIP.into());
+    let (r, _) = done(run(&inputs(), &closes_42(), &host));
+    assert!(host.called("teardown"));
+    assert!(gate_warnings(&r).is_empty(), "{:?}", texts(&r));
+}
+
+#[test]
+fn an_unreadable_fact_preserves() {
+    for (case, fact) in [
+        ("head", Provenance::HEAD),
+        ("mtime", Provenance::SENTINEL_MTIME),
+        ("merged-at", Provenance::MERGED_AT),
+        ("merged-head", Provenance::MERGED_HEAD),
+    ] {
+        let mut host = Fake::healthy();
+        host.fresh_after_merge(WT);
+        let mut i = inputs();
+        match case {
+            "head" => {
+                host.heads.remove(WT);
+            }
+            "mtime" => {
+                host.mtimes.remove(WT);
+            }
+            "merged-at" => i.merged_at = Some("yesterday".into()),
+            "merged-head" => i.pr_head_sha = String::new(),
+            _ => unreachable!(),
+        };
+        let (r, _) = done(run(&i, &closes_42(), &host));
+        assert!(!host.called("teardown"), "{case}");
+        let warnings = gate_warnings(&r);
+        assert_eq!(warnings.len(), 1, "{case}: {:?}", texts(&r));
+        assert!(warnings[0].contains("could not be established"), "{case}");
+        assert!(warnings[0].contains(&format!("{fact} could not be read")), "{case}");
+    }
+}
+
+#[test]
+fn without_a_merge_instant_the_gate_is_not_armed() {
+    let mut host = Fake::healthy();
+    host.fresh_after_merge(WT);
+    let mut i = inputs();
+    i.merged_at = None;
+    let (r, _) = done(run(&i, &closes_42(), &host));
+    assert!(host.called("teardown"), "the pre-#15959 decision must stand");
+    assert!(host.reads().is_empty(), "an unarmed gate reads nothing");
+    assert!(gate_warnings(&r).is_empty());
+}
+
+#[test]
+fn the_gate_reads_only_when_the_decision_was_to_remove() {
+    // An open, unlanded issue already preserves: the gate is not consulted.
+    let host = Fake::healthy();
+    let facts = Facts {
+        close_targets: Some(String::new()),
+        issue_state: Some("OPEN".into()),
+        landed: Some(Landed {
+            landed: false,
+            verdict: "not-landed".into(),
+            evidence: "tree-differs".into(),
+        }),
+    };
+    done(run(&inputs(), &facts, &host));
+    assert!(host.reads().is_empty(), "{:?}", host.reads());
+}
+
+#[test]
+fn the_judge_review_worktree_is_gated_the_same_way() {
+    let judge = format!("{REPO}/.loom/worktrees/pr-99");
+    let mut host = Fake::healthy();
+    host.dirs.insert(judge.clone());
+    host.sentinels.insert(judge.clone());
+    host.fresh_after_merge(&judge);
+    let (r, _) = done(run(&inputs(), &closes_42(), &host));
+    // The Builder's checkout at the merged head goes; the Judge's, created
+    // after the merge at another tip, stays.
+    assert!(host.called(&format!("teardown {WT}")));
+    assert!(!host.called(&format!("teardown {judge}")));
+    assert_eq!(gate_warnings(&r).len(), 1, "{:?}", texts(&r));
+    assert!(gate_warnings(&r)[0].contains(&format!("at {judge} ")));
+}
+
+#[test]
+fn a_discovered_worktree_created_after_the_merge_is_preserved() {
+    let odd = "/elsewhere/hatch";
+    let mut host = Fake::healthy();
+    host.dirs.remove(WT);
+    host.dirs.insert(odd.into());
+    host.sentinels.insert(odd.into());
+    host.fresh_after_merge(odd);
+    host.porcelain = format!(
+        "worktree {REPO}\nHEAD aaa\nbranch refs/heads/main\n\nworktree {odd}\nHEAD {MAIN_TIP}\nbranch refs/heads/feature/issue-42\n"
+    );
+    let (r, _) = done(run(&inputs(), &closes_42(), &host));
+    assert!(!host.called("teardown"));
+    assert_eq!(gate_warnings(&r).len(), 1, "{:?}", texts(&r));
+}
+
+#[test]
+fn the_override_path_is_not_gated() {
+    // The caller named this path explicitly; it may be unmanaged, with no
+    // sentinel to date. Its guards are its own (#13599).
+    let mut host = Fake::healthy();
+    host.fresh_after_merge(WT);
+    host.sentinels.clear();
+    let (r, _) = done(run(&override_inputs(), &Facts::default(), &host));
+    assert!(host.called("teardown"));
+    assert!(host.reads().is_empty(), "{:?}", host.reads());
+    assert!(gate_warnings(&r).is_empty());
+}
+
+#[test]
+fn provenance_places_a_worktree_relative_to_the_merge() {
+    use Provenance::*;
+    let before = Some(at("2026-11-20T08:00:00Z"));
+    let after = Some(at("2026-11-21T10:05:00Z"));
+    // At the merged head: the merged PR's own checkout, whatever the dates
+    // or the merge time's readability.
+    assert_eq!(provenance("h", MERGED_AT, Some("h"), after), AtMergedHead);
+    assert_eq!(provenance("h", "not a time", Some("h"), None), AtMergedHead);
+    // Not at the merged head and datable: before the merge predates it,
+    // after it is a later checkout.
+    assert_eq!(provenance("h", MERGED_AT, Some("m"), before), PredatesMerge);
+    assert_eq!(provenance("h", MERGED_AT, Some("m"), after), CreatedAfterMerge);
+    // Exactly AT the merge instant is not after it.
+    assert_eq!(provenance("h", MERGED_AT, Some("m"), Some(at(MERGED_AT))), PredatesMerge);
+    // Anything unreadable preserves, naming the fact.
+    assert_eq!(provenance("h", MERGED_AT, None, after), Unestablished(Provenance::HEAD));
+    assert_eq!(
+        provenance("h", MERGED_AT, Some("m"), None),
+        Unestablished(Provenance::SENTINEL_MTIME)
+    );
+    assert_eq!(
+        provenance("h", "not a time", Some("m"), after),
+        Unestablished(Provenance::MERGED_AT)
+    );
+    assert_eq!(
+        provenance("", MERGED_AT, Some("m"), after),
+        Unestablished(Provenance::MERGED_HEAD)
+    );
 }

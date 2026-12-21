@@ -6,12 +6,10 @@
 //! PR, and the commit-status write that re-fails
 //! [`REQUIRED_CHECK_CONTEXT`] on each. [`GroupForge`] is that seam;
 //! [`GhLifecycleForge`] is the GitHub implementation, and
-//! [`revoke_for_transition_groups`] is what the Loom-owned transitions now call
-//! instead of the single-PR [`super::lifecycle::revoke_for_transition`].
+//! [`revoke_for_transition_groups`] is what the Loom-owned transitions call.
 //!
-//! Over-failing only ever withdraws authority, so every error path here
-//! leaves the PR *less* mergeable, never more. Direct mode returns before the
-//! first forge call.
+//! A failed withdrawal can leave a previous success effective. Direct mode
+//! returns before the first forge call.
 
 use super::authz::{Revocation, REQUIRED_CHECK_CONTEXT};
 use super::gh_lifecycle::GhLifecycleForge;
@@ -38,23 +36,26 @@ pub trait GroupForge: StatusApi {
     /// The queue could not be read or parsed.
     fn groups(&self) -> Result<Vec<MergeGroup>, String>;
 
-    /// The newest [`REQUIRED_CHECK_CONTEXT`] status on `commit` (state and
-    /// description as stored), `None` when it has none.
+    /// State and description of the newest authorization status on `commit`,
+    /// only when its creator is attributable to the configured publisher App.
     ///
     /// # Errors
     ///
     /// The statuses could not be read or parsed.
-    fn latest_status(&self, commit: &str) -> Result<Option<(StatusState, String)>, String>;
+    fn latest_writer_status(&self, commit: &str) -> Result<Option<(StatusState, String)>, String>;
 }
 
-/// The newest [`REQUIRED_CHECK_CONTEXT`] entry of a commit's statuses listing
-/// (GitHub lists newest first). `None` when the context is absent from it.
+/// GitHub lists commit statuses newest first. The REST `creator.id` is a user
+/// ID, so resolve the App bot's slug to its integration ID before accepting
+/// the entry as evidence of a previous write.
 ///
 /// # Errors
 ///
 /// A shape it cannot read, or a status with an unknown state.
 pub fn parse_latest_status(
     statuses: &serde_json::Value,
+    expected_app: Option<u64>,
+    app_for_slug: impl FnOnce(&str) -> Result<u64, String>,
 ) -> Result<Option<(StatusState, String)>, String> {
     let list = statuses.as_array().ok_or("unexpected statuses shape")?;
     let Some(s) = list.iter().find(|s| {
@@ -62,6 +63,12 @@ pub fn parse_latest_status(
     }) else {
         return Ok(None);
     };
+    let Some(expected) = expected_app else {
+        return Ok(None);
+    };
+    if !published_by(s, expected, app_for_slug)? {
+        return Ok(None);
+    }
     let state = match s.get("state").and_then(serde_json::Value::as_str) {
         Some("success") => StatusState::Success,
         Some("pending") => StatusState::Pending,
@@ -74,6 +81,31 @@ pub fn parse_latest_status(
         .unwrap_or("")
         .to_string();
     Ok(Some((state, desc)))
+}
+
+/// REST status creators carry a bot user ID. Resolve the bot login to its
+/// integration ID for both a newly created status and a previously seen one.
+fn published_by(
+    status: &serde_json::Value,
+    expected: u64,
+    app_for_slug: impl FnOnce(&str) -> Result<u64, String>,
+) -> Result<bool, String> {
+    let slug = status
+        .pointer("/creator/login")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|login| login.strip_suffix("[bot]"))
+        .filter(|slug| {
+            !slug.is_empty() && slug.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        });
+    let Some(slug) = slug.filter(|_| {
+        status
+            .pointer("/creator/type")
+            .and_then(serde_json::Value::as_str)
+            == Some("Bot")
+    }) else {
+        return Ok(false);
+    };
+    Ok(app_for_slug(slug)? == expected)
 }
 
 /// Entries carry the group commit (`headCommit`) built for them.
@@ -238,22 +270,15 @@ fn read_queue(fetch: &dyn Fn(Option<&str>) -> Result<serde_json::Value, String>)
     }
 }
 
-/// Read every page via `fetch` and build the groups from the complete queue.
-/// Discovery is all-or-nothing: a failed or unconfirmable later page is an
+/// Build the groups from one complete [`QueueRead`]. Discovery is
+/// all-or-nothing: a read that failed or could not confirm a later page is an
 /// error, never a shorter group list, because
 /// [`GroupRevocation::passed_checks_withdrawn`] reads an empty list as
 /// "nothing left to withdraw".
 ///
 /// # Errors
 ///
-/// A page that cannot be fetched or parsed, a cursor that repeats, or a queue
-/// deeper than [`MAX_PAGES`] pages.
-pub fn fetch_all_groups(
-    fetch: &dyn Fn(Option<&str>) -> Result<serde_json::Value, String>,
-) -> Result<Vec<MergeGroup>, String> {
-    groups_from_read(read_queue(fetch))
-}
-
+/// Whatever stopped the read.
 fn groups_from_read(read: QueueRead) -> Result<Vec<MergeGroup>, String> {
     match read.error {
         None => Ok(build_groups(read.entries)),
@@ -314,20 +339,6 @@ fn emit_observed(read: &QueueRead) {
     }
 }
 
-/// Decode a single-page [`GROUPS_QUERY`] response. Pure.
-///
-/// # Errors
-///
-/// As [`parse_page`], and a page that says more entries follow (use
-/// [`fetch_all_groups`] to read them).
-pub fn parse_groups(data: &serde_json::Value) -> Result<Vec<MergeGroup>, String> {
-    let (entries, next) = parse_page(data)?;
-    if next.is_some() {
-        return Err("merge queue has more pages; single-page parse is incomplete".to_string());
-    }
-    Ok(build_groups(entries))
-}
-
 impl GhLifecycleForge {
     /// The status write, via `forge.mergeQueue.statusCommand` when set (no
     /// fallback to the writer token, #12679) and `gh api` otherwise.
@@ -347,24 +358,73 @@ impl GhLifecycleForge {
             StatusState::Failure => "failure",
         };
         let desc: String = description.chars().take(STATUS_DESCRIPTION_MAX).collect();
+        let result = self.write_status_inner(pr, commit, state, &desc);
+        self.record_attempt(
+            "post_status",
+            if result.is_ok() {
+                "post_ok"
+            } else {
+                "post_failed"
+            },
+            pr,
+            Some(commit),
+        );
+        result
+    }
+
+    /// Read the newest `loom/merge-authorization` status on `commit` back and
+    /// require it to carry `state` and be attributable to the bound App.
+    fn confirm_broker_write(&self, commit: &str, state: &str) -> Result<(), String> {
+        let expected = match state {
+            "success" => StatusState::Success,
+            "pending" => StatusState::Pending,
+            _ => StatusState::Failure,
+        };
+        match self.latest_writer_status(commit)? {
+            Some((seen, _)) if seen == expected => Ok(()),
+            _ => Err(format!(
+                "broker status write on {commit} could not be confirmed: the newest \
+                 `{REQUIRED_CHECK_CONTEXT}` status is not `{state}` from the bound publisher App"
+            )),
+        }
+    }
+
+    fn write_status_inner(
+        &self,
+        pr: Option<u32>,
+        commit: &str,
+        state: &str,
+        desc: &str,
+    ) -> Result<(), String> {
         match self.status_command() {
             Err(e) => return Err(e.clone()),
             Ok(Some(cmd)) => {
-                return cmd.post(
-                    self.root(),
+                cmd.post(
+                    self.command_root(),
                     &StatusPost {
                         repo: &self.nwo(),
                         sha: commit,
                         context: REQUIRED_CHECK_CONTEXT,
                         state,
-                        description: &desc,
+                        description: desc,
                         pr,
                     },
-                );
+                )?;
+                // A bound route (`statusCommandAppId`) must prove the broker
+                // published as the ruleset-bound App: a zero exit alone could
+                // leave an earlier authorization from the bound App standing.
+                if cmd.app_id.is_some() {
+                    self.confirm_broker_write(commit, state)?;
+                }
+                return Ok(());
             }
             Ok(None) => {}
         }
-        self.ok(
+        let expected = self
+            .publisher_app_id
+            .ok_or("no verified direct publisher App ID")?;
+        let text = self.ok_in(
+            self.command_root(),
             "merge_queue.post_status",
             AccessIntent::Write,
             &[
@@ -379,8 +439,18 @@ impl GhLifecycleForge {
                 "-f".into(),
                 format!("description={desc}"),
             ],
-        )
-        .map(|_| ())
+        )?;
+        let status: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("unparseable status POST response: {e}"))?;
+        if status["context"] != REQUIRED_CHECK_CONTEXT || status["state"] != state {
+            return Err(
+                "status POST response did not confirm the requested context and state".into()
+            );
+        }
+        if !published_by(&status, expected, |slug| self.app_for_slug(slug))? {
+            return Err(format!("status POST response did not confirm publisher App {expected}"));
+        }
+        Ok(())
     }
 }
 
@@ -404,21 +474,69 @@ impl StatusApi for GhLifecycleForge {
         self.write_status(Some(pr), commit, state, description)
     }
 
+    fn begin_handoff(&self, pr: u32, head: &str) {
+        self.set_handoff(pr, head);
+    }
+
     fn can_post_statuses(&self) -> Result<(), String> {
+        let result = self.can_post_statuses_inner();
+        self.record_attempt(
+            "probe_status",
+            if result.is_ok() {
+                "probe_ok"
+            } else {
+                "probe_refused"
+            },
+            None,
+            None,
+        );
+        result
+    }
+
+    fn broker_unavailable(&self, why: &str) -> bool {
+        // #16588: a refused route (no command resolves for this target from
+        // this context) or a configured broker that failed its probe.
+        self.status_command().is_err() || why.starts_with(BROKER_PROBE_REFUSED)
+    }
+}
+
+/// How [`GhLifecycleForge`]'s probe refusal of a *configured* broker begins
+/// (#16588): the prefix [`StatusApi::broker_unavailable`] recognises.
+pub(super) const BROKER_PROBE_REFUSED: &str = "the status command refused its dry-run probe:";
+
+impl GhLifecycleForge {
+    fn app_for_slug(&self, slug: &str) -> Result<u64, String> {
+        let text = self.ok_in(
+            self.command_root(),
+            "merge_queue.status_publisher",
+            AccessIntent::Read,
+            &["api".into(), format!("apps/{slug}")],
+        )?;
+        let app: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("unparseable publisher App: {e}"))?;
+        app["id"]
+            .as_u64()
+            .ok_or_else(|| "publisher App has no id".to_string())
+    }
+
+    fn can_post_statuses_inner(&self) -> Result<(), String> {
         // A configured poster replaces the writer App's permission as the gate.
         match self.status_command() {
             Err(e) => return Err(e.clone()),
             Ok(Some(cmd)) => {
                 return cmd
-                    .probe(self.root(), &self.nwo(), REQUIRED_CHECK_CONTEXT)
-                    .map_err(|e| format!("the status command refused its dry-run probe: {e}"));
+                    .probe(self.command_root(), &self.nwo(), REQUIRED_CHECK_CONTEXT)
+                    .map_err(|e| format!("{BROKER_PROBE_REFUSED} {e}"));
             }
             Ok(None) => {}
         }
-        // Unreadable or no App writer: unknown, so leave it to the post.
+        self.publisher_app_id
+            .ok_or("no verified direct publisher App ID")?;
+        // When the installation permission cannot be read, the POST still
+        // has to confirm the configured publisher.
         match crate::merge_group_ci::eligibility::writer_statuses(
             self.gh(),
-            self.root(),
+            self.command_root(),
             self.owner(),
         ) {
             Some(level) if level != "write" => Err(format!(
@@ -432,7 +550,7 @@ impl StatusApi for GhLifecycleForge {
 }
 
 impl GroupForge for GhLifecycleForge {
-    fn latest_status(&self, commit: &str) -> Result<Option<(StatusState, String)>, String> {
+    fn latest_writer_status(&self, commit: &str) -> Result<Option<(StatusState, String)>, String> {
         if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!("not a commit sha: {commit:?}"));
         }
@@ -446,7 +564,7 @@ impl GroupForge for GhLifecycleForge {
         )?;
         let v: serde_json::Value =
             serde_json::from_str(&text).map_err(|e| format!("unparseable statuses: {e}"))?;
-        parse_latest_status(&v)
+        parse_latest_status(&v, self.publisher_app_id, |slug| self.app_for_slug(slug))
     }
 
     fn groups(&self) -> Result<Vec<MergeGroup>, String> {
@@ -545,7 +663,7 @@ mod tests {
         let c2 = "2".repeat(40);
         let data = json!({"data": {"repository": {"mergeQueue": {"entries": {"pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": [
             node(2, 20, Some(&c2)), node(1, 10, Some(&c1))]}}}}});
-        let g = parse_groups(&data).unwrap();
+        let g = groups_from_read(read_queue(&|_| Ok(data.clone()))).unwrap();
         assert_eq!(g.len(), 2);
         assert_eq!(g[0].commit, c1);
         assert_eq!(g[0].members.iter().map(|m| m.pr).collect::<Vec<_>>(), [10]);
@@ -557,7 +675,7 @@ mod tests {
         let c2 = "2".repeat(40);
         let data = json!({"data": {"repository": {"mergeQueue": {"entries": {"pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": [
             node(1, 10, None), node(2, 20, Some(&c2))]}}}}});
-        let g = parse_groups(&data).unwrap();
+        let g = groups_from_read(read_queue(&|_| Ok(data.clone()))).unwrap();
         assert_eq!(g.len(), 1);
         assert!(g[0].contains(10) && g[0].contains(20));
     }
@@ -565,12 +683,13 @@ mod tests {
     #[test]
     fn no_queue_is_no_groups_and_garbage_is_an_error() {
         let none = json!({"data": {"repository": {"mergeQueue": null}}});
-        assert!(parse_groups(&none).unwrap().is_empty());
-        assert!(parse_groups(&json!({"data": {}})).is_err());
-        assert!(parse_groups(&json!({"data": {"repository": {"mergeQueue": {}}}})).is_err());
+        let read = |v: serde_json::Value| groups_from_read(read_queue(&|_| Ok(v.clone())));
+        assert!(read(none).unwrap().is_empty());
+        assert!(read(json!({"data": {}})).is_err());
+        assert!(read(json!({"data": {"repository": {"mergeQueue": {}}}})).is_err());
         let bad = json!({"data": {"repository": {"mergeQueue": {"entries": {"pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": [
             {"position": 1, "pullRequest": {}}]}}}}});
-        assert!(parse_groups(&bad).is_err());
+        assert!(read(bad).is_err());
     }
 
     fn page(nodes: &[serde_json::Value], next: Option<&str>) -> serde_json::Value {
@@ -585,14 +704,14 @@ mod tests {
         let p1 = page(&[node(1, 10, Some(&c1)), node(2, 20, Some(&c2))], Some("cur1"));
         let p2 = page(&[node(3, 30, Some(&c3))], None);
         let seen = std::cell::RefCell::new(Vec::new());
-        let g = fetch_all_groups(&|after| {
+        let g = groups_from_read(read_queue(&|after| {
             seen.borrow_mut().push(after.map(str::to_string));
             Ok(if after.is_none() {
                 p1.clone()
             } else {
                 p2.clone()
             })
-        })
+        }))
         .unwrap();
         assert_eq!(*seen.borrow(), [None, Some("cur1".to_string())]);
         assert_eq!(g.len(), 3);
@@ -604,30 +723,28 @@ mod tests {
     fn later_page_failure_is_an_error_not_a_shorter_group_list() {
         let c1 = "1".repeat(40);
         let p1 = page(&[node(1, 10, Some(&c1))], Some("cur1"));
-        let r = fetch_all_groups(&|after| match after {
+        let r = groups_from_read(read_queue(&|after| match after {
             None => Ok(p1.clone()),
             Some(_) => Err("boom".to_string()),
-        });
+        }));
         assert_eq!(r.unwrap_err(), "boom");
     }
 
     #[test]
     fn unconfirmable_or_runaway_pagination_is_an_error() {
         let c1 = "1".repeat(40);
-        // Single-page parse refuses a page that says more follow.
-        assert!(parse_groups(&page(&[node(1, 10, Some(&c1))], Some("c"))).is_err());
         // Missing pageInfo cannot confirm completeness.
         let no_info = json!({"data": {"repository": {"mergeQueue": {"entries": {
             "nodes": [node(1, 10, Some(&c1))]}}}}});
-        assert!(fetch_all_groups(&|_| Ok(no_info.clone())).is_err());
+        assert!(groups_from_read(read_queue(&|_| Ok(no_info.clone()))).is_err());
         // A cursor that never advances.
         let stuck = page(&[node(1, 10, Some(&c1))], Some("same"));
-        let e = fetch_all_groups(&|_| Ok(stuck.clone())).unwrap_err();
+        let e = groups_from_read(read_queue(&|_| Ok(stuck.clone()))).unwrap_err();
         assert!(e.contains("did not advance"), "{e}");
         // hasNextPage without a cursor.
         let nocur = json!({"data": {"repository": {"mergeQueue": {"entries": {
             "pageInfo": {"hasNextPage": true, "endCursor": null}, "nodes": []}}}}});
-        assert!(fetch_all_groups(&|_| Ok(nocur.clone())).is_err());
+        assert!(groups_from_read(read_queue(&|_| Ok(nocur.clone()))).is_err());
     }
 
     fn prov() -> crate::telemetry::provenance::Provenance {

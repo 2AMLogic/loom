@@ -93,61 +93,25 @@ pub fn substitute_template_variables(
         .replace("{{INSTALL_DATE}}", &loom_metadata.install_date)
 }
 
-/// Rewrite repo-root-relative markdown link *targets* so they resolve
-/// correctly once written to `.loom/CLAUDE.md` (or `.loom/AGENTS.md`) — a
-/// destination one directory level deeper than the repo root the template's
-/// links are authored against.
-///
-/// `defaults/.loom/CLAUDE.md` is authored with link targets relative to
-/// **repo root** — the form that's correct for the short pointer injected
-/// into a consumer's root `CLAUDE.md`, and for this repo's own
-/// hand-maintained root `CLAUDE.md`. But the *full* template is also written
-/// verbatim to `<workspace>/.loom/CLAUDE.md`, one directory level deeper, so
-/// every root-relative link needs re-basing for that destination (issue
-/// #5975). Two shapes appear in the shipped template, each needing a
-/// different transform:
-///
-/// - `.loom/docs/...` — `docs/` is installed as a *sibling* of
-///   `.loom/CLAUDE.md` (`sync_managed_dir(&defaults, &loom_path, "docs", ...)`
-///   in `init/mod.rs`), so the leading `.loom/` segment is simply stripped:
-///   `.loom/docs/foo.md` -> `docs/foo.md`. This generalizes to any
-///   `.loom/`-nested target, not just `docs/`.
-/// - `.github/...` (and any other repo-root directory that is NOT nested
-///   under `.loom/`, e.g. `.github/CONFIGURATION.md`) — installed at repo
-///   root, unchanged, so the target needs a `../` prefix to climb back out
-///   of `.loom/`: `.github/CONFIGURATION.md` -> `../.github/CONFIGURATION.md`.
-///
-/// Only the markdown link *target* — the `(...)` portion — is rewritten, not
-/// the bracketed display text, so a link can still visibly describe the
-/// doc's repo-root-relative path (`` [`.loom/docs/foo.md`](docs/foo.md) ``)
-/// while resolving correctly from `.loom/CLAUDE.md`'s own location. Call this
-/// on content that is about to be written to a `.loom/`-nested destination
-/// only — never on content destined for repo root, which needs the
-/// original root-relative targets unchanged.
-pub fn localize_dotloom_doc_links(content: &str) -> String {
-    content
-        .replace("](.loom/", "](")
-        .replace("](.github/", "](../.github/")
-}
-
 /// Render a `.loom/`-nested guide (`.loom/CLAUDE.md`, `.loom/AGENTS.md`)
-/// from its template: substitute the variables, then re-base the links for
-/// the destination's depth. The one rendering `init` and the daemon resync
-/// (`payload::surfaces`, #10895) share, so a resync that re-renders an
-/// unchanged template with the recorded install date reproduces the installed
-/// file byte for byte.
+/// from its template: the one rendering `init` and the daemon resync
+/// (`payload::surfaces`, #10895) share.
+///
+/// The two shipped templates hold no placeholder and are authored in their
+/// installed form (link targets relative to `.loom/`, #16398), so for them
+/// this is the identity and the installed bytes are the template's: nothing
+/// in the file varies with the date, the repo or the host, which is what
+/// lets a release ship it as one immutable copy. A template that ever gains
+/// a placeholder is filled the same way on both paths, and the resync
+/// refuses one whose value it cannot reproduce
+/// (`surfaces::unreproducible_placeholders`).
 pub fn render_dotloom_guide(
     template: &str,
     repo_owner: Option<&str>,
     repo_name: Option<&str>,
     loom_metadata: &LoomMetadata,
 ) -> String {
-    localize_dotloom_doc_links(&substitute_template_variables(
-        template,
-        repo_owner,
-        repo_name,
-        loom_metadata,
-    ))
+    substitute_template_variables(template, repo_owner, repo_name, loom_metadata)
 }
 
 /// Template variable placeholders that must be substituted before a file is written.
@@ -236,63 +200,44 @@ mod tests {
     }
 
     #[test]
-    fn test_localize_dotloom_doc_links_rewrites_link_targets() {
-        // Issue #5975: a link authored for repo-root resolution must become
-        // repo-relative-to-.loom/ once written to .loom/CLAUDE.md.
-        let content = "See [`.loom/docs/daemon-reference.md`](.loom/docs/daemon-reference.md) \
-                        and [build-gate](.loom/docs/build-gate.md#section).";
-        let result = localize_dotloom_doc_links(content);
+    fn test_render_dotloom_guide_is_the_identity_on_a_placeholder_free_template() {
+        // #16398: the shipped guides carry no placeholder, so nothing in the
+        // rendered file may vary with the date, the repo or the host.
+        let template = "# Guide\n\nSee [`.loom/docs/x.md`](docs/x.md) and \
+                        [`.github/CONFIGURATION.md`](../.github/CONFIGURATION.md).\n";
+        let a = LoomMetadata {
+            version: Some("1.2.3".to_string()),
+            commit: Some("abc1234".to_string()),
+            install_date: "2024-01-15".to_string(),
+            requires_daemon: None,
+        };
+        let b = LoomMetadata {
+            version: None,
+            commit: None,
+            install_date: "1999-12-31".to_string(),
+            requires_daemon: None,
+        };
+        let on_a = render_dotloom_guide(template, Some("myorg"), Some("myrepo"), &a);
+        let on_b = render_dotloom_guide(template, None, None, &b);
+        assert_eq!(on_a, template);
+        assert_eq!(on_b, template);
+    }
 
-        assert!(
-            result.contains("](docs/daemon-reference.md)"),
-            "link target must be rewritten to docs/, got: {result}"
+    #[test]
+    fn test_render_dotloom_guide_fills_every_placeholder_from_the_metadata() {
+        // The mechanism stays: a template that names a variable is filled,
+        // the same on `init` and on the daemon resync.
+        let template = "v{{LOOM_VERSION}} {{INSTALL_DATE}} {{REPO_OWNER}}/{{REPO_NAME}}\n";
+        let meta = LoomMetadata {
+            version: Some("1.2.3".to_string()),
+            commit: None,
+            install_date: "2024-01-15".to_string(),
+            requires_daemon: None,
+        };
+        assert_eq!(
+            render_dotloom_guide(template, Some("myorg"), Some("myrepo"), &meta),
+            "v1.2.3 2024-01-15 myorg/myrepo\n"
         );
-        assert!(
-            result.contains("](docs/build-gate.md#section)"),
-            "anchor suffix must be preserved through the rewrite, got: {result}"
-        );
-        // No dangling `.loom/docs/` link targets should remain.
-        assert!(!result.contains("](.loom/docs/"), "got: {result}");
-    }
-
-    #[test]
-    fn test_localize_dotloom_doc_links_preserves_display_text() {
-        // Only the link TARGET (the `(...)` portion) is rewritten — the
-        // bracketed display text still describes the repo-root-relative
-        // path, which remains a useful, accurate description for a reader.
-        let content = "[`.loom/docs/daemon-reference.md`](.loom/docs/daemon-reference.md)";
-        let result = localize_dotloom_doc_links(content);
-        assert_eq!(result, "[`.loom/docs/daemon-reference.md`](docs/daemon-reference.md)");
-    }
-
-    #[test]
-    fn test_localize_dotloom_doc_links_rebases_github_links() {
-        // Issue #5975 follow-on: `.github/CONFIGURATION.md` is the same bug
-        // class as `.loom/docs/...` — it's installed at repo root (NOT
-        // nested under `.loom/`), so from `.loom/CLAUDE.md`'s location the
-        // link needs a `../` prefix rather than a stripped `.loom/` prefix.
-        let content = "[`.github/CONFIGURATION.md`](.github/CONFIGURATION.md)";
-        let result = localize_dotloom_doc_links(content);
-        assert_eq!(result, "[`.github/CONFIGURATION.md`](../.github/CONFIGURATION.md)");
-    }
-
-    #[test]
-    fn test_localize_dotloom_doc_links_leaves_prose_and_other_paths_untouched() {
-        // A bare backtick-quoted prose mention (not a markdown link target)
-        // must be left alone — it correctly describes the repo-root-relative
-        // convention and isn't a link that resolves anywhere.
-        let content = "Reference-tier detail lives in `.loom/docs/*`, installed alongside \
-                        this file. Full role definitions: `.loom/roles/*.md`.";
-        let result = localize_dotloom_doc_links(content);
-        assert_eq!(result, content, "non-link prose must be unchanged");
-    }
-
-    #[test]
-    fn test_localize_dotloom_doc_links_noop_on_already_correct_content() {
-        // Idempotent: content with no `.loom/docs/` link targets is returned
-        // unchanged (e.g. AGENTS.md, which has none as of #5975).
-        let content = "# AGENTS.md\n\nNo doc links here, just prose about `.loom/CLAUDE.md`.";
-        assert_eq!(localize_dotloom_doc_links(content), content);
     }
 
     #[test]

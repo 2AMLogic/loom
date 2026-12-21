@@ -2,8 +2,7 @@
 
 `gh issue create` is a **GraphQL-backed mutation**. GitHub's GraphQL quota
 (5000/hr, shared across every agent + tool) and its REST quota are
-**independent** — the same fact `judge.md`'s "GraphQL Rate-Limit
-Exhaustion — REST Fallback for Labels/Comments" section and #4856's
+**independent** — the same separation used by the Judge’s [forge error guidance](../roles/judge.md#posting-comments-and-handling-forge-errors) and #4856's
 `forge_gh_comment_rl_safe` / `forge_gh_reopen_issue_rl_safe` /
 `forge_gh_swap_label_rl_safe` already rely on for labels, comments, and
 reopen. Before #5047, issue **creation** was the one filing mutation left
@@ -145,13 +144,9 @@ Builders filed the same bug — #7957, #7960, #7968 — inside four minutes. A
 backstop at the single filing call site covers every caller, including roles
 nobody updates.
 
-The prompt-level alternative was also *structurally* unavailable: every file
-under `defaults/.claude/commands/loom/` is frozen at its current size by
-`scripts/check-markdown-token-budget.sh`, so a paragraph added to `builder.md`
-/ `doctor.md` / `judge.md` fails CI unless as much is deleted from the same
-file. `builder-pr.md`, `builder-complexity.md`, `doctor.md` and `judge.md`
-already link here from their issue-filing sites, so this page is where the
-detail belongs — and the backstop itself needs no prompt text to work.
+`builder-pr.md`, `builder-complexity.md`, `doctor.md` and `judge.md` already
+link here from their issue-filing sites, so this page is where the detail
+belongs — and the backstop itself needs no prompt text to work.
 
 **It fails OPEN on everything inconclusive**, so it can never become a new way
 for a filing to die:

@@ -22,11 +22,8 @@
 //!
 //! # Why the shell could not keep it
 //!
-//! `merge-pr.sh` is frozen by the file-size ratchet, and #7982 said so in its
-//! own comment: the pin/warn/block decision was "written densely on purpose" to
-//! land at a net code-line saving, because a sibling `.sh` was not an available
-//! remedy. A guard whose next fix has to be smaller than its last is the trap
-//! #8191 exists to break. The dense form also concentrated the fragility: one
+//! #7982's comment in `merge-pr.sh` says the pin/warn/block decision was
+//! "written densely on purpose". The dense form concentrated the fragility: one
 //! compound `if` chained `cat-file -e`, `fetch`, `cat-file -e` and `update-ref`
 //! with `&&`, and four operator-facing messages interpolated seven variables
 //! each. Both are what this module takes over.
@@ -69,7 +66,6 @@
 //! is wrong about is "repos with stacked PRs mid-flight", not "repos".
 
 use std::path::Path;
-use std::process::Command;
 
 /// The ref namespace `reconcile-stack.sh` reads its parent-tip fallback from.
 /// A plain ref (not `refs/worktree/…`) on purpose: every worktree of the repo
@@ -471,12 +467,7 @@ fn has_commit(repo_root: &Path, sha: &str) -> bool {
 }
 
 fn git(repo_root: &Path, args: &[&str]) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(args)
-        .output()
-        .is_ok_and(|o| o.status.success())
+    crate::git_utils::git_run(repo_root, args).is_ok_and(|o| o.status.success())
 }
 
 #[cfg(test)]

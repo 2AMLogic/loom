@@ -4,13 +4,13 @@
 //! module's docstring for the full "why" (one-daemon-many-repos cross-repo
 //! dispatch motivation); this is the mechanical Rust port.
 //!
-//! A near-identical (but private, capacity-sizing-only) resolver already
-//! lives in [`crate::tokens`]. That module predates this port (#3811) and
-//! solves a narrower problem (counting `*.token` files for the dynamic
-//! concurrency cap); this module is the full parity port consumed by
+//! This is the crate's one token-pool directory resolver, consumed by
 //! [`super::select`], [`super::bad_tokens`], [`super::allowlist`], and
-//! [`super::failure_counts`]. Keep both resolvers in lock-step with the
-//! Python source of truth if either changes.
+//! [`super::failure_counts`], and — for the dynamic concurrency cap — by
+//! [`crate::tokens::token_pool_size`], which delegates here instead of
+//! carrying a private copy of this resolution (#3811 predated the #4082 port).
+//! Keep it in lock-step with the Python source of truth,
+//! `loom_tools.tokens.paths`, if it changes.
 
 use std::path::{Path, PathBuf};
 
@@ -47,7 +47,7 @@ pub fn per_repo_accounts_file(workspace: &Path) -> PathBuf {
 pub fn shared_accounts_root() -> Option<PathBuf> {
     match std::env::var(SHARED_ACCOUNTS_ROOT_ENV) {
         Ok(value) if value.trim().is_empty() => None,
-        Ok(value) => Some(expand_tilde(value.trim())),
+        Ok(value) => Some(crate::fs_util::expand_tilde(value.trim())),
         #[cfg(test)]
         Err(_) => None,
         #[cfg(not(test))]
@@ -81,7 +81,7 @@ pub fn is_shared_accounts_root(workspace: &Path) -> bool {
 pub fn codex_profile_root() -> Option<PathBuf> {
     match std::env::var(CODEX_PROFILE_ROOT_ENV) {
         Ok(value) if value.trim().is_empty() => None,
-        Ok(value) => Some(expand_tilde(value.trim())),
+        Ok(value) => Some(crate::fs_util::expand_tilde(value.trim())),
         #[cfg(test)]
         Err(_) => panic!(
             "{CODEX_PROFILE_ROOT_ENV} unset in a test; refusing to resolve the real ~/.loom (issue #9964)"
@@ -185,11 +185,11 @@ pub fn in_worktree_pool_error(pool: &Path) -> String {
 ///
 /// `LOOM_SHARED_TOKENS_DIR` is a process-global env var, and every `#[test]`
 /// in this crate's `src/` links into one multi-threaded test binary. Several
-/// modules (`tokens.rs`, `ipc.rs`, `capacity.rs`, `tokens_pool/bad_tokens.rs`,
-/// this module) `set_var`/`remove_var` it — `#[serial]` only serializes
-/// serial-tagged tests against *each other*, so a transient window always
-/// exists where a concurrent, non-serial (or differently-keyed) test observes
-/// the var absent. In that window this function used to silently fall back to
+/// modules (`ipc.rs`, `capacity.rs`, `tokens_pool/bad_tokens.rs`, this module,
+/// and `crate::tokens`, which resolves through it) `set_var`/`remove_var` it —
+/// `#[serial]` only serializes serial-tagged tests against *each other*, so a
+/// transient window always exists where a concurrent, non-serial (or differently-keyed) test
+/// observes the var absent. In that window this function used to silently fall back to
 /// the *real* `~/.loom/tokens`, and a test workspace with no per-repo pool
 /// (e.g. `mark_bad`'s dir-missing test) would resolve straight to the
 /// operator's live machine-level pool and write test fixtures into it
@@ -207,7 +207,7 @@ pub fn shared_tokens_dir() -> Option<PathBuf> {
             if trimmed.is_empty() {
                 None
             } else {
-                Some(expand_tilde(trimmed))
+                Some(crate::fs_util::expand_tilde(trimmed))
             }
         }
         #[cfg(test)]
@@ -217,19 +217,20 @@ pub fn shared_tokens_dir() -> Option<PathBuf> {
     }
 }
 
-/// Minimal `~`/`~/` expansion (Python's `Path.expanduser()` equivalent for
-/// the cases this env var realistically carries).
-pub(super) fn expand_tilde(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(rest);
-        }
-    } else if raw == "~" {
-        if let Some(home) = dirs::home_dir() {
-            return home;
-        }
-    }
-    PathBuf::from(raw)
+/// `true` iff `entry` is a regular file whose name ends in `.token`.
+///
+/// The one predicate both halves of the pool-size contract share —
+/// [`has_token_files`] ("does this pool hold tokens?") and
+/// [`crate::tokens::token_pool_size_at_dir`] ("how many?") — so they cannot
+/// disagree: a directory named `*.token` is neither held nor counted, and the
+/// rotation bookkeeping siblings fail the suffix check.
+#[must_use]
+pub(crate) fn is_token_file(entry: &std::fs::DirEntry) -> bool {
+    entry.file_type().is_ok_and(|t| t.is_file())
+        && entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.ends_with(".token"))
 }
 
 /// Return `true` iff `tokens_dir` exists and holds at least one `*.token` file.
@@ -239,12 +240,9 @@ pub fn has_token_files(tokens_dir: &Path) -> bool {
         Ok(e) => e,
         Err(_) => return false,
     };
-    entries.filter_map(Result::ok).any(|entry| {
-        entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.ends_with(".token"))
-    })
+    entries
+        .filter_map(Result::ok)
+        .any(|entry| is_token_file(&entry))
 }
 
 /// Resolve the effective pool dir for `workspace` (issue #3938), with the
@@ -382,6 +380,15 @@ mod tests {
         assert!(has_token_files(tmp.path()));
     }
 
+    /// A directory whose *name* ends in `.token` (the shape a failed bootstrap
+    /// write leaves behind) is not a credential: only a regular file counts.
+    #[test]
+    fn has_token_files_ignores_a_token_subdirectory() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("a.token")).unwrap();
+        assert!(!has_token_files(tmp.path()));
+    }
+
     #[test]
     #[serial]
     fn resolve_prefers_per_repo_pool() {
@@ -396,6 +403,20 @@ mod tests {
     #[serial]
     fn resolve_falls_back_to_shared_when_per_repo_empty() {
         let repo = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        write_pool(shared.path(), &["s.token"]);
+        std::env::set_var(SHARED_TOKENS_DIR_ENV, shared.path().to_str().unwrap());
+        assert_eq!(resolve_tokens_dir(repo.path()), shared.path());
+        std::env::remove_var(SHARED_TOKENS_DIR_ENV);
+    }
+
+    /// A `*.token` *directory* in the per-repo pool must not pass for a
+    /// populated pool and shadow the shared one.
+    #[test]
+    #[serial]
+    fn resolve_ignores_a_token_subdirectory_and_falls_back_to_shared() {
+        let repo = tempfile::tempdir().unwrap();
+        fs::create_dir_all(per_repo_tokens_dir(repo.path()).join("a.token")).unwrap();
         let shared = tempfile::tempdir().unwrap();
         write_pool(shared.path(), &["s.token"]);
         std::env::set_var(SHARED_TOKENS_DIR_ENV, shared.path().to_str().unwrap());

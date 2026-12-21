@@ -30,7 +30,49 @@ fn drift() -> Changes {
         added: vec![".loom/docs/new.md".to_string()],
         changed: vec![".loom/scripts/a.sh".to_string()],
         removed: Vec::new(),
+        pruned: Vec::new(),
     }
+}
+
+/// A manifest over-claim with nothing else to write (#16309): the dry run
+/// names each prune and exits drift, the apply writes the metadata alone,
+/// and the next run is in sync.
+#[test]
+fn a_prune_only_run_is_named_previewed_and_then_in_sync() {
+    let tmp = TempDir::new().unwrap();
+    let (ws, payload) = drifted(&tmp, "0.19.880", "0.19.881");
+    // Put the payload back in sync with the files, so the prune is all that is left.
+    run_with(&payload, &ws, false).unwrap();
+    let mut meta = meta_json(&ws);
+    meta["installed_files"] = serde_json::json!([".loom/docs/new.md", ".loom/scripts/gone.sh"]);
+    write(&ws.join(META), &serde_json::to_string_pretty(&meta).unwrap());
+
+    let expect = Changes {
+        pruned: vec![".loom/scripts/gone.sh".to_string()],
+        ..Changes::default()
+    };
+    let before = freeze(&ws);
+    let report = run_with(&payload, &ws, true).unwrap();
+    assert_eq!(report.verdict, Verdict::WouldChange(expect.clone()));
+    assert_eq!(report.exit_code(), EXIT_DRIFT);
+    assert_eq!(touched(&ws, &before, &snapshot(&ws)), Vec::<String>::new());
+    let text = report.render(&ws);
+    assert!(text.contains("  would prune manifest entry .loom/scripts/gone.sh\n"), "{text}");
+    assert!(text.contains("DRY RUN: 0 file(s) would change"), "{text}");
+
+    let before = freeze(&ws);
+    let report = run_with(&payload, &ws, false).unwrap();
+    assert_eq!(report.verdict, Verdict::Applied(expect));
+    assert_eq!(report.exit_code(), EXIT_OK);
+    assert_eq!(touched(&ws, &before, &snapshot(&ws)), vec![META.to_string()]);
+    assert_eq!(meta_json(&ws)["installed_files"], serde_json::json!([".loom/docs/new.md"]));
+    assert!(report
+        .render(&ws)
+        .contains("  prune manifest entry .loom/scripts/gone.sh\n"));
+
+    let report = run_with(&payload, &ws, true).unwrap();
+    assert_eq!(report.verdict, Verdict::InSync);
+    assert_eq!(report.exit_code(), EXIT_OK);
 }
 
 #[test]

@@ -562,33 +562,67 @@ fn grant_for_another_head_is_not_a_noop() {
 }
 
 // ---- #12679: forge.mergeQueue.statusCommand replaces the writer-App gate
+// ---- #14632: ...resolved from a root verifiably of the exact target
 
 mod status_command_route {
     use super::*;
     use crate::forge_merge_queue::gh_lifecycle::GhLifecycleForge;
     use crate::forge_merge_queue::group_authz::revoke_refail_dequeue;
+    use crate::forge_merge_queue::status_route::ROUTE_LOG_RELATIVE_PATH;
+    use crate::test_git_helpers::run as git;
 
-    /// A repo root whose config routes status posts to a recording stub that
-    /// exits `exit`. The `gh` binary is a path that cannot run, so any status
-    /// call made with the daemon's own token would fail loudly.
+    /// A real git checkout of `nwo` (origin set) whose config routes status
+    /// posts to a recording stub that exits `exit`. The `gh` binary is a path
+    /// that cannot run, so any status call made with the daemon's own token
+    /// would fail loudly.
     struct Route {
         dir: tempfile::TempDir,
         forge: GhLifecycleForge,
     }
 
+    /// The recording broker argv, logging to `dir/calls.log` and exiting
+    /// `exit` for every post and probe.
+    fn broker_argv(dir: &std::path::Path, exit: i32) -> serde_json::Value {
+        let log = dir.join("calls.log");
+        let script = format!(
+            "echo \"$@\" >> '{}'; case \"$*\" in *--dry-run*) exit {exit};; esac; exit {exit}",
+            log.display()
+        );
+        serde_json::json!(["sh", "-c", script, "stub"])
+    }
+
+    /// A real git checkout of `nwo` with an (empty) committed config.
+    fn checkout_of(nwo: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q"]);
+        git(
+            dir.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                &format!("https://github.com/{nwo}.git"),
+            ],
+        );
+        std::fs::create_dir_all(dir.path().join(".loom")).unwrap();
+        std::fs::write(dir.path().join(".loom/config.json"), "{}").unwrap();
+        dir
+    }
+
     impl Route {
         fn new(exit: i32) -> Self {
-            let dir = tempfile::tempdir().unwrap();
-            let log = dir.path().join("calls.log");
-            let script = format!(
-                "echo \"$@\" >> '{}'; case \"$*\" in *--dry-run*) exit {exit};; esac; exit {exit}",
-                log.display()
-            );
-            let cfg = serde_json::json!({"forge": {"mergeQueue": {"statusCommand":
-                ["sh", "-c", script, "stub"]}}});
-            std::fs::create_dir_all(dir.path().join(".loom")).unwrap();
-            std::fs::write(dir.path().join(".loom/config.json"), cfg.to_string()).unwrap();
-            let forge = GhLifecycleForge::new("/nonexistent/gh", dir.path(), "o/r").unwrap();
+            let dir = checkout_of("o/r");
+            std::fs::write(
+                dir.path().join(".loom/config.json"),
+                serde_json::json!({"forge": {"mergeQueue": {"statusCommand":
+                    broker_argv(dir.path(), exit)}}})
+                .to_string(),
+            )
+            .unwrap();
+            // Registered roots supplied explicitly: hermetic, no host registry.
+            let forge =
+                GhLifecycleForge::new_with_registered("/nonexistent/gh", dir.path(), "o/r", &[])
+                    .unwrap();
             Self { dir, forge }
         }
         fn calls(&self) -> Vec<String> {
@@ -603,10 +637,10 @@ mod status_command_route {
     fn handoff_via(
         f: &FakeForge,
         s: &MemoryGrantStore,
-        r: &Route,
+        forge: &GhLifecycleForge,
     ) -> Result<EnqueueOutcome, HandoffError> {
         f.require_head_status.set(false);
-        authorize_and_enqueue(MergeMode::Queue, true, f, s, &r.forge, &|| f.read_facts(), PR, SHA1)
+        authorize_and_enqueue(MergeMode::Queue, true, f, s, forge, &|| f.read_facts(), PR, SHA1)
     }
 
     #[test]
@@ -614,7 +648,7 @@ mod status_command_route {
         let (f, s, r) = (FakeForge::new(), MemoryGrantStore::default(), Route::new(0));
         // The writer would be refused (`statuses: read`); the command gate ignores it.
         f.cannot_post.set(true);
-        assert!(matches!(handoff_via(&f, &s, &r), Ok(EnqueueOutcome::Enqueued { .. })));
+        assert!(matches!(handoff_via(&f, &s, &r.forge), Ok(EnqueueOutcome::Enqueued { .. })));
         let calls = r.calls();
         assert_eq!(calls.len(), 2, "dry-run probe, then the head success: {calls:?}");
         assert!(calls[0].contains("--dry-run"));
@@ -631,7 +665,7 @@ mod status_command_route {
     fn rollback_after_a_failed_enqueue_posts_pending_through_the_command() {
         let (f, s, r) = (FakeForge::new(), MemoryGrantStore::default(), Route::new(0));
         f.enqueue_fails.set(true);
-        assert!(handoff_via(&f, &s, &r).is_err());
+        assert!(handoff_via(&f, &s, &r.forge).is_err());
         let calls = r.calls();
         assert!(calls.last().unwrap().contains("--state pending"), "{calls:?}");
         assert!(calls.last().unwrap().contains(&format!("--pr {PR}")));
@@ -642,7 +676,7 @@ mod status_command_route {
         let (f, s, r) = (FakeForge::new(), MemoryGrantStore::default(), Route::new(0));
         f.revoke_on_enqueue.set(true);
         assert!(matches!(
-            handoff_via(&f, &s, &r),
+            handoff_via(&f, &s, &r.forge),
             Err(HandoffError::RevokedDuringEnqueue { .. })
         ));
         assert!(r.calls().last().unwrap().contains("--state failure"));
@@ -651,8 +685,8 @@ mod status_command_route {
     #[test]
     fn failing_command_refuses_the_gate_before_any_grant() {
         let (f, s, r) = (FakeForge::new(), MemoryGrantStore::default(), Route::new(1));
-        let e = handoff_via(&f, &s, &r).unwrap_err();
-        assert!(matches!(e, HandoffError::WriterCannotPostStatuses(_)), "{e:?}");
+        let e = handoff_via(&f, &s, &r.forge).unwrap_err();
+        assert!(matches!(e, HandoffError::BrokerUnavailable(_)), "{e:?}");
         assert_eq!(s.get(PR).unwrap(), None, "no grant written");
         assert!(f.queued.borrow().is_none(), "nothing enqueued");
     }
@@ -689,6 +723,39 @@ mod status_command_route {
     }
 
     #[test]
+    fn malformed_broker_app_id_refuses_probes_and_withdrawals_before_running_the_broker() {
+        use serde_json::json;
+
+        let dir = checkout_of("o/r");
+        for id in [
+            json!("42"),
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!(null),
+            json!(true),
+        ] {
+            let config = json!({"forge": {"mergeQueue": {
+                "statusCommand": broker_argv(dir.path(), 0),
+                "statusCommandAppId": id
+            }}});
+            std::fs::write(dir.path().join(".loom/config.json"), config.to_string()).unwrap();
+            let forge =
+                GhLifecycleForge::new_with_registered("/nonexistent/gh", dir.path(), "o/r", &[])
+                    .unwrap();
+            for result in [
+                forge.can_post_statuses(),
+                forge.post_status(SHA2, StatusState::Failure, "group withdrawn"),
+                forge.post_pr_status(PR, SHA1, StatusState::Failure, "head withdrawn"),
+            ] {
+                let error = result.unwrap_err();
+                assert!(error.contains("forge.mergeQueue.statusCommandAppId"), "{id}: {error}");
+            }
+            assert!(!dir.path().join("calls.log").exists(), "broker ran with {id}");
+        }
+    }
+
+    #[test]
     fn malformed_setting_fails_closed_instead_of_falling_back_to_the_writer() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".loom")).unwrap();
@@ -697,8 +764,436 @@ mod status_command_route {
             r#"{"forge":{"mergeQueue":{"statusCommand":"post-it"}}}"#,
         )
         .unwrap();
-        let forge = GhLifecycleForge::new("/nonexistent/gh", dir.path(), "o/r").unwrap();
+        let forge =
+            GhLifecycleForge::new_with_registered("/nonexistent/gh", dir.path(), "o/r", &[])
+                .unwrap();
         assert!(forge.can_post_statuses().is_err());
         assert!(forge.post_status(SHA1, StatusState::Success, "x").is_err());
+    }
+
+    // ---- #14632: the route follows the target, not the invocation root ----
+
+    /// A recording gh stub. Each test supplies the responses for its endpoints.
+    fn gh_stub(dir: &std::path::Path, responses: &str) -> String {
+        let path = dir.join("gh-stub.sh");
+        let log = dir.join("gh.log");
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\necho \"$@\" >> '{}'\n{responses}\n", log.display()),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.display().to_string()
+    }
+
+    fn logged(path: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The #14632 incident shape: a registered checkout of `o/r` whose
+    /// fleet-repo tier carries the recording broker, and an isolated
+    /// checkout of `o/r` with only tracked, command-less config.
+    struct TwoRoots {
+        registered: tempfile::TempDir,
+        isolated: tempfile::TempDir,
+    }
+
+    impl TwoRoots {
+        /// `exit` is the broker stub's exit code (0 posts, 1 refuses).
+        fn new(exit: i32) -> Self {
+            let registered = checkout_of("o/r");
+            std::fs::create_dir_all(registered.path().join(".loom-local")).unwrap();
+            std::fs::write(
+                registered.path().join(".loom-local/fleet-repo.json"),
+                serde_json::json!({"forge": {"mergeQueue": {"statusCommand":
+                    broker_argv(registered.path(), exit)}}})
+                .to_string(),
+            )
+            .unwrap();
+            let isolated = checkout_of("o/r");
+            Self {
+                registered,
+                isolated,
+            }
+        }
+        fn forge(&self) -> GhLifecycleForge {
+            GhLifecycleForge::new_with_registered(
+                "/nonexistent/gh",
+                self.isolated.path(),
+                "o/r",
+                &[self.registered.path().to_path_buf()],
+            )
+            .unwrap()
+        }
+        fn registered_calls(&self) -> Vec<String> {
+            logged(&self.registered.path().join("calls.log"))
+        }
+    }
+
+    #[test]
+    fn an_isolated_checkout_of_the_target_uses_the_registered_broker() {
+        let (f, s, t) = (FakeForge::new(), MemoryGrantStore::default(), TwoRoots::new(0));
+        let forge = t.forge();
+        assert!(matches!(handoff_via(&f, &s, &forge), Ok(EnqueueOutcome::Enqueued { .. })));
+        let calls = t.registered_calls();
+        assert_eq!(calls.len(), 2, "dry-run probe, then the head success: {calls:?}");
+        assert!(calls[0].contains("--dry-run"));
+        assert!(calls[1].contains(&format!("--sha {SHA1}")));
+        assert!(calls[1].contains("--repo o/r"));
+        assert!(calls[1].contains("--state success"));
+        assert!(f.head_status.borrow().is_empty(), "the fake writer was never used");
+        assert!(s.get(PR).unwrap().is_some(), "the grant stands");
+        assert!(f.queued.borrow().is_some(), "enqueued");
+    }
+
+    #[test]
+    fn the_registered_checkout_itself_uses_the_same_broker() {
+        let (f, s, t) = (FakeForge::new(), MemoryGrantStore::default(), TwoRoots::new(0));
+        let forge = GhLifecycleForge::new_with_registered(
+            "/nonexistent/gh",
+            t.registered.path(),
+            "o/r",
+            &[t.registered.path().to_path_buf()],
+        )
+        .unwrap();
+        assert!(matches!(handoff_via(&f, &s, &forge), Ok(EnqueueOutcome::Enqueued { .. })));
+        assert_eq!(t.registered_calls().len(), 2, "probe, then post");
+    }
+
+    #[test]
+    fn the_isolated_invocation_records_a_bounded_route_observation() {
+        let (f, s, t) = (FakeForge::new(), MemoryGrantStore::default(), TwoRoots::new(0));
+        handoff_via(&f, &s, &t.forge()).unwrap();
+        let text =
+            std::fs::read_to_string(t.isolated.path().join(ROUTE_LOG_RELATIVE_PATH)).unwrap();
+        assert!(!text.contains("calls.log"), "no command argv leaked: {text}");
+        assert!(!text.contains("sh -c"), "no command argv leaked: {text}");
+        assert!(
+            !text.contains(t.isolated.path().display().to_string().as_str()),
+            "no absolute path leaked: {text}"
+        );
+        let v: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(v["target"], "o/r");
+        assert_eq!(v["route"], "command");
+        assert_eq!(v["root_class"], "registered-other");
+        assert_eq!(v["root_matches_trusted"], false);
+        assert_eq!(v["command_tier"], "fleet-repo");
+        assert!(v["invocation_root_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:"));
+        assert!(v["trusted_root_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:"));
+    }
+
+    #[test]
+    fn an_untrusted_local_command_in_the_isolated_root_is_ignored_for_a_registered_target() {
+        let (f, s, t) = (FakeForge::new(), MemoryGrantStore::default(), TwoRoots::new(0));
+        // A second broker only the isolated clone's local tier knows. If the
+        // route were read from the invocation root, its probe would refuse.
+        std::fs::create_dir_all(t.isolated.path().join(".loom-local")).unwrap();
+        std::fs::write(
+            t.isolated.path().join(".loom-local/local.json"),
+            serde_json::json!({"forge": {"mergeQueue": {"statusCommand":
+                broker_argv(t.isolated.path(), 1)}}})
+            .to_string(),
+        )
+        .unwrap();
+        let forge = t.forge();
+        assert!(matches!(handoff_via(&f, &s, &forge), Ok(EnqueueOutcome::Enqueued { .. })));
+        assert_eq!(t.registered_calls().len(), 2, "the registered broker answered");
+        assert!(
+            logged(&t.isolated.path().join("calls.log")).is_empty(),
+            "the untrusted local broker was never invoked"
+        );
+    }
+
+    #[test]
+    fn grant_and_verdict_use_the_registered_targets_comment_policy() {
+        use crate::forge_merge_queue::forge::{read_facts, LifecycleForge};
+        use crate::forge_merge_queue::grants::{grant_body, CommentGrantStore};
+        use serde_json::json;
+
+        let target = checkout_of("o/r");
+        let invocation = checkout_of("o/r");
+        let mut comments = Vec::new();
+        for (dir, issuer, sha) in [
+            (target.path(), "target-reviewer", SHA1),
+            (invocation.path(), "local-reviewer", SHA2),
+        ] {
+            std::fs::write(
+                dir.join(".loom/config.json"),
+                json!({"forge":{"trustedCommenters":[issuer]}}).to_string(),
+            )
+            .unwrap();
+            for body in [
+                grant_body(PR, sha, 1, "2026-01-01T00:00:00Z"),
+                format!("<!-- loom:verdict-sha sha={sha} verdict=approved -->"),
+            ] {
+                comments.push(
+                    json!({"user":{"login":issuer}, "author_association":"NONE", "body":body}),
+                );
+            }
+        }
+        std::fs::write(
+            invocation.path().join("comments.json"),
+            serde_json::to_vec(&comments).unwrap(),
+        )
+        .unwrap();
+        let gh = gh_stub(
+            invocation.path(),
+            &format!(
+                r#"case "$*" in
+                */comments*) cat "$(dirname "$0")/comments.json";;
+                */pulls/{PR}) echo '{{"state":"open","head":{{"sha":"{SHA1}"}},"labels":[]}}';;
+                *) exit 1;;
+            esac"#
+            ),
+        );
+        let forge = GhLifecycleForge::new_with_registered(
+            &gh,
+            invocation.path(),
+            "o/r",
+            &[target.path().to_path_buf()],
+        )
+        .unwrap();
+        let store = CommentGrantStore::new(&forge, "test", chrono::Utc::now());
+        assert_eq!(store.get(PR).unwrap().unwrap().approved_sha, SHA1);
+        assert_eq!(read_facts(&forge, PR).unwrap().verdict_current, Fact::Known(true));
+
+        let unverified =
+            GhLifecycleForge::new_with_registered(&gh, invocation.path(), "o/other", &[]).unwrap();
+        assert!(unverified.trusted_comments(PR).is_err());
+    }
+
+    fn direct_writer(target: &std::path::Path, invocation: &std::path::Path) -> GhLifecycleForge {
+        std::fs::write(
+            target.join(".loom/config.json"),
+            r#"{"forge":{"githubApp":{"appId":"42","privateKeyPath":"/unused"}}}"#,
+        )
+        .unwrap();
+        let gh = gh_stub(
+            invocation,
+            r#"case "$*" in
+            *"POST repos/o/r/statuses/"*) cat post.json;;
+            "api apps/test-writer") echo '{"id":42}';;
+            "api apps/other-writer") echo '{"id":71}';;
+            *) exit 1;;
+        esac"#,
+        );
+        GhLifecycleForge::new_with_registered(&gh, invocation, "o/r", &[target.to_path_buf()])
+            .unwrap()
+    }
+
+    #[test]
+    fn fresh_group_and_head_withdrawals_require_the_bound_publisher() {
+        use crate::forge_merge_queue::group_authz::{Member, MergeGroup};
+        use serde_json::json;
+
+        let target = checkout_of("o/r");
+        let invocation = checkout_of("o/r");
+        let forge = direct_writer(target.path(), invocation.path());
+        let group = MergeGroup {
+            commit: SHA2.into(),
+            members: vec![Member {
+                pr: PR,
+                head: SHA1.into(),
+            }],
+        };
+        for (creator, confirmed) in [
+            (json!({"type":"Bot","login":"test-writer[bot]"}), true),
+            (json!({"type":"Bot","login":"other-writer[bot]","id":42}), false),
+            (json!({"type":"Bot","login":"unknown-app[bot]"}), false),
+            (json!({"type":"User","login":"test-writer"}), false),
+            (json!(null), false),
+        ] {
+            let status =
+                json!({"context": REQUIRED_CHECK_CONTEXT, "state":"failure", "creator":creator});
+            std::fs::write(target.path().join("post.json"), status.to_string()).unwrap();
+            let out = revoke_refail_dequeue(
+                MergeMode::Queue,
+                true,
+                &FakeForge::new(),
+                &MemoryGrantStore::default(),
+                &forge,
+                &|| Ok(vec![group.clone()]),
+                &|| Ok(SHA1.into()),
+                PR,
+            );
+            assert_eq!(out.refailed.is_ok(), confirmed, "{creator}");
+            assert_eq!(out.head_failed.is_ok(), confirmed, "{creator}");
+            assert_eq!(out.passed_checks_withdrawn(), confirmed, "{creator}");
+        }
+    }
+
+    #[test]
+    fn bound_broker_withdrawals_require_a_confirmed_bound_publisher() {
+        use crate::forge_merge_queue::group_authz::{Member, MergeGroup};
+        use serde_json::json;
+
+        let target = checkout_of("o/r");
+        let invocation = checkout_of("o/r");
+        std::fs::write(
+            target.path().join(".loom/config.json"),
+            json!({"forge": {"mergeQueue": {
+                "statusCommand": broker_argv(target.path(), 0),
+                "statusCommandAppId": 42}}})
+            .to_string(),
+        )
+        .unwrap();
+        let gh = gh_stub(
+            invocation.path(),
+            r#"case "$*" in
+            *"/statuses?per_page=100"*) cat statuses.json;;
+            "api apps/test-writer") echo '{"id":42}';;
+            "api apps/other-writer") echo '{"id":71}';;
+            *) exit 1;;
+        esac"#,
+        );
+        let forge = GhLifecycleForge::new_with_registered(
+            &gh,
+            invocation.path(),
+            "o/r",
+            &[target.path().to_path_buf()],
+        )
+        .unwrap();
+        let group = MergeGroup {
+            commit: SHA2.into(),
+            members: vec![Member {
+                pr: PR,
+                head: SHA1.into(),
+            }],
+        };
+        let creator_of = |c: serde_json::Value, state: &str| json!([{"context": REQUIRED_CHECK_CONTEXT, "state": state, "creator": c}]);
+        for (statuses, confirmed) in [
+            (creator_of(json!({"type":"Bot","login":"test-writer[bot]"}), "failure"), true),
+            (creator_of(json!({"type":"Bot","login":"other-writer[bot]"}), "failure"), false),
+            (creator_of(json!({"type":"Bot","login":"unknown-app[bot]"}), "failure"), false),
+            (creator_of(json!({"type":"User","login":"test-writer"}), "failure"), false),
+            // The bound App's newest status is still the earlier authorization.
+            (creator_of(json!({"type":"Bot","login":"test-writer[bot]"}), "success"), false),
+            (json!([]), false),
+        ] {
+            std::fs::write(invocation.path().join("statuses.json"), statuses.to_string()).unwrap();
+            let out = revoke_refail_dequeue(
+                MergeMode::Queue,
+                true,
+                &FakeForge::new(),
+                &MemoryGrantStore::default(),
+                &forge,
+                &|| Ok(vec![group.clone()]),
+                &|| Ok(SHA1.into()),
+                PR,
+            );
+            assert_eq!(out.refailed.is_ok(), confirmed, "{statuses}");
+            assert_eq!(out.head_failed.is_ok(), confirmed, "{statuses}");
+            assert_eq!(out.passed_checks_withdrawn(), confirmed, "{statuses}");
+        }
+    }
+
+    #[test]
+    fn a_target_intentionally_on_direct_status_keeps_it_from_an_isolated_root() {
+        // The registered root configures no broker: direct posting is the
+        // configured route and must keep working through the writer.
+        let (f, s) = (FakeForge::new(), MemoryGrantStore::default());
+        let registered = checkout_of("o/r");
+        let isolated = checkout_of("o/r");
+        let forge = direct_writer(registered.path(), isolated.path());
+        std::fs::write(
+            registered.path().join("post.json"),
+            r#"{"context":"loom/merge-authorization","state":"success","creator":{"type":"Bot","login":"test-writer[bot]"}}"#,
+        ).unwrap();
+        assert!(matches!(handoff_via(&f, &s, &forge), Ok(EnqueueOutcome::Enqueued { .. })));
+        let calls = logged(&isolated.path().join("gh.log"));
+        let post = calls
+            .iter()
+            .find(|c| c.contains("statuses") && c.contains("POST"))
+            .unwrap_or_else(|| panic!("the direct status post went through gh: {calls:?}"));
+        assert!(post.contains("loom/merge-authorization"), "{post}");
+        let text = std::fs::read_to_string(isolated.path().join(ROUTE_LOG_RELATIVE_PATH)).unwrap();
+        assert!(text.contains("\"route\":\"direct\""), "{text}");
+        assert!(text.contains("\"root_class\":\"registered-other\""), "{text}");
+    }
+
+    #[test]
+    fn a_command_in_a_checkout_of_another_repo_cannot_authorize_the_target() {
+        // The invocation runs in a checkout of other/repo that configures a
+        // working broker; the target o/r is registered nowhere on this machine
+        // (the foreign checkout is registered for its own sake only).
+        let (f, s) = (FakeForge::new(), MemoryGrantStore::default());
+        let foreign = checkout_of("other/repo");
+        std::fs::write(
+            foreign.path().join(".loom/config.json"),
+            serde_json::json!({"forge": {"mergeQueue": {"statusCommand":
+                broker_argv(foreign.path(), 0)}}})
+            .to_string(),
+        )
+        .unwrap();
+        let forge = GhLifecycleForge::new_with_registered(
+            "/nonexistent/gh",
+            foreign.path(),
+            "o/r",
+            &[foreign.path().to_path_buf()],
+        )
+        .unwrap();
+        let e = handoff_via(&f, &s, &forge).unwrap_err();
+        let HandoffError::BrokerUnavailable(why) = &e else {
+            panic!("expected a typed broker-unavailable refusal, got {e:?}")
+        };
+        assert!(why.contains("cannot authorize"), "{why}");
+        assert_eq!(s.get(PR).unwrap(), None, "no grant written");
+        assert!(f.queued.borrow().is_none(), "nothing enqueued");
+        assert!(f.head_status.borrow().is_empty(), "no status posted");
+        assert!(
+            logged(&foreign.path().join("calls.log")).is_empty(),
+            "the foreign broker was never invoked"
+        );
+        let text = std::fs::read_to_string(foreign.path().join(ROUTE_LOG_RELATIVE_PATH)).unwrap();
+        assert!(text.contains("\"route\":\"refused\""), "{text}");
+        assert!(text.contains("\"root_class\":\"unverified\""), "{text}");
+        assert!(text.contains("\"refusal\":\"untrusted-command\""), "{text}");
+    }
+
+    #[test]
+    fn a_refused_registered_broker_stops_before_any_grant_from_an_isolated_root() {
+        let (f, s, t) = (FakeForge::new(), MemoryGrantStore::default(), TwoRoots::new(1));
+        let e = handoff_via(&f, &s, &t.forge()).unwrap_err();
+        assert!(matches!(e, HandoffError::BrokerUnavailable(_)), "{e:?}");
+        assert_eq!(s.get(PR).unwrap(), None, "no grant written");
+        assert!(f.queued.borrow().is_none(), "nothing enqueued");
+        assert!(f.head_status.borrow().is_empty(), "no status posted");
+        assert_eq!(t.registered_calls().len(), 1, "only the refused probe");
+    }
+
+    #[test]
+    fn a_malformed_registered_broker_fails_closed_from_the_isolated_root() {
+        let (f, s) = (FakeForge::new(), MemoryGrantStore::default());
+        let registered = checkout_of("o/r");
+        std::fs::create_dir_all(registered.path().join(".loom-local")).unwrap();
+        std::fs::write(
+            registered.path().join(".loom-local/fleet-repo.json"),
+            r#"{"forge":{"mergeQueue":{"statusCommand":"post-it"}}}"#,
+        )
+        .unwrap();
+        let isolated = checkout_of("o/r");
+        let forge = GhLifecycleForge::new_with_registered(
+            "/nonexistent/gh",
+            isolated.path(),
+            "o/r",
+            &[registered.path().to_path_buf()],
+        )
+        .unwrap();
+        assert!(forge.can_post_statuses().is_err());
+        let e = handoff_via(&f, &s, &forge).unwrap_err();
+        assert!(matches!(e, HandoffError::BrokerUnavailable(_)), "{e:?}");
+        assert_eq!(s.get(PR).unwrap(), None, "no grant written");
+        assert!(f.queued.borrow().is_none(), "nothing enqueued");
     }
 }

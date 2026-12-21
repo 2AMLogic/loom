@@ -86,6 +86,10 @@ pub(crate) fn touch_sweep_command(workspace: &Path) {
     let dir = workspace.join(".claude").join("commands").join("loom");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("sweep.md"), "# /loom:sweep (test fixture)\n").unwrap();
+    let scripts = workspace.join(".loom/scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::write(scripts.join("worktree.sh"), crate::install_compat::STRICT_BUILDER_CAPABILITY)
+        .unwrap();
     install_runtime_admission_fixture(workspace);
 }
 
@@ -187,6 +191,24 @@ exit 0
     // Confine the #4704 sweep.outcome telemetry journal likewise.
     config.outcome_telemetry_path = Some(workspace.join("test-sweep-outcome-telemetry.jsonl"));
     (SweepRegistry::new(config), record_log)
+}
+
+/// A fixture registry whose lock a panicked task has left poisoned — the
+/// state a daemon is in after a tick unwinds under the lock (#17313): a
+/// thread panics while holding it, as a real panicking tick would.
+pub(crate) fn poisoned_registry(
+    workspace: &Path,
+) -> std::sync::Arc<std::sync::Mutex<SweepRegistry>> {
+    let (reg, _) = fixture_registry(workspace);
+    let registry = std::sync::Arc::new(std::sync::Mutex::new(reg));
+    let held = std::sync::Arc::clone(&registry);
+    let _ = std::thread::spawn(move || {
+        let _guard = held.lock().unwrap();
+        panic!("poison the registry lock");
+    })
+    .join();
+    assert!(registry.is_poisoned());
+    registry
 }
 
 /// Wait until `path` exists AND contains `needle`. Returns true on
@@ -556,25 +578,12 @@ pub(crate) fn insert_clean_exit_running(
     let sweep_id = format!("sweep-issue-{issue}-no-progress-{seq}");
     registry.entries.insert(
         sweep_id.clone(),
-        SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(issue),
+        SweepInfo::test_fixture(
+            sweep_id.clone(),
+            SweepKind::Issue(issue),
             pid,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(issue),
-            idempotency_key: None,
-            started_at: Utc::now(),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
-        },
+            registry.compute_log_path(issue),
+        ),
     );
     registry.children.insert(sweep_id.clone(), child);
     sweep_id
@@ -674,23 +683,13 @@ pub(crate) fn insert_running_at(
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(issue),
-            pid: std::process::id(), // any live-looking pid; list() never probes liveness
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(issue),
-            idempotency_key: None,
             started_at,
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                SweepKind::Issue(issue),
+                std::process::id(), // any live-looking pid; list() never probes liveness
+                registry.compute_log_path(issue),
+            )
         },
     );
     sweep_id
@@ -714,23 +713,13 @@ pub(crate) fn insert_running_with_pid_at(
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(issue),
-            pid,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(issue),
-            idempotency_key: None,
             started_at,
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                SweepKind::Issue(issue),
+                pid,
+                registry.compute_log_path(issue),
+            )
         },
     );
     sweep_id
@@ -778,23 +767,13 @@ pub(crate) fn insert_dead_running_at(
     registry.entries.insert(
         sweep_id.clone(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.clone(),
-            kind: SweepKind::Issue(issue),
-            pid: 2_147_483_640, // ~i32::MAX, almost certainly dead
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(issue),
-            idempotency_key: None,
             started_at,
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
+            ..SweepInfo::test_fixture(
+                sweep_id.clone(),
+                SweepKind::Issue(issue),
+                2_147_483_640, // ~i32::MAX, almost certainly dead
+                registry.compute_log_path(issue),
+            )
         },
     );
     sweep_id
@@ -1115,46 +1094,6 @@ pub(crate) fn install_fake_gh_env_logger(
     fake_gh
 }
 
-/// RAII guard that scrubs `GH_CONFIG_DIR` from the *test process's own*
-/// environment for the lifetime of the guard, restoring whatever value (or
-/// absence) preceded it on drop.
-///
-/// Mirrors `role_runner.rs`'s private `ClearedGhConfigDirEnv` (added for
-/// #5508), shared here for the `sweep_registry` "unregistered workspace root
-/// is a no-op" tests (guards.rs / quarantine.rs / watchdog.rs) that spawn
-/// [`install_fake_gh_env_logger`]'s fake `gh` and assert its child inherits
-/// `GH_CONFIG_DIR=<unset>`.
-///
-/// Without this guard, the assertion only holds on a clean CI runner. A real
-/// Loom fleet worker host runs the daemon (and any `cargo nextest` invoked
-/// directly on that host) with `GH_CONFIG_DIR` already exported
-/// host/process-wide (#4458) — that ambient value leaks straight through
-/// [`install_fake_gh_env_logger`]'s fake `gh` script, which logs its own
-/// *inherited* `GH_CONFIG_DIR`, and the "unset" assertion fails even though
-/// the production no-op behavior it exercises (`credential_preflight.rs`'s
-/// "child inherits the process-global `GH_CONFIG_DIR` untouched" contract)
-/// is unchanged (#5651). Every call site pairs this with the existing
-/// `#[serial]` attribute so the process-global scrub cannot race a
-/// concurrent test that depends on `GH_CONFIG_DIR`.
-pub(crate) struct ClearedGhConfigDirEnv(Option<String>);
-
-impl ClearedGhConfigDirEnv {
-    pub(crate) fn new() -> Self {
-        let prior = std::env::var("GH_CONFIG_DIR").ok();
-        std::env::remove_var("GH_CONFIG_DIR");
-        Self(prior)
-    }
-}
-
-impl Drop for ClearedGhConfigDirEnv {
-    fn drop(&mut self) {
-        match self.0.take() {
-            Some(v) => std::env::set_var("GH_CONFIG_DIR", v),
-            None => std::env::remove_var("GH_CONFIG_DIR"),
-        }
-    }
-}
-
 // --- dispatch-time live-claim guard (Issue #4556) ---
 
 /// Seed the machine-level sweep journal (confined to this fixture's tempdir)
@@ -1220,8 +1159,7 @@ pub(crate) use git_worktree_fixture::make_dirty_git_worktree;
 
 // `SweepRegistry::set_activity_window` — the test-only writer for the window
 // `make_quiet_dirty_git_worktree` pins below — lives in the child
-// `activity_window` module rather than in `sweep_registry/mod.rs`, which is
-// over the file-size ratchet's threshold (`.loom/docs/file-size-policy.md`).
+// `activity_window` module rather than in `sweep_registry/mod.rs`.
 // It is an inherent method, so there is nothing to re-export here.
 mod activity_window;
 
@@ -1261,26 +1199,17 @@ pub(crate) fn insert_terminal_issue(
     reg.entries.insert(
         sid.to_string(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sid.to_string(),
-            kind: SweepKind::Issue(issue),
-            pid: 2_147_483_640,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: reg.compute_log_path(issue),
-            idempotency_key: None,
-            started_at: Utc::now(),
             state: SweepState::Exited {
                 code: None,
                 at: Utc::now(),
             },
-            latest_phase: None,
             pr_number: pr,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
+            ..SweepInfo::test_fixture(
+                sid.to_string(),
+                SweepKind::Issue(issue),
+                2_147_483_640,
+                reg.compute_log_path(issue),
+            )
         },
     );
 }
@@ -2103,11 +2032,7 @@ pub(crate) fn lease_order_dispatch_registry(
              fi\n\
              if [[ \"$1\" == \"api\" && \"$*\" == *\"/comments\"* ]]; then\n\
              if [[ -f \"{store}\" ]]; then\n\
-             while IFS= read -r line; do\n\
-             [[ -z \"$line\" ]] && continue\n\
-             [[ \"$line\" != *'\"body\":\"<!-- loom:lease host='* ]] && continue\n\
-             printf '%s\\n' \"$line\"\n\
-             done < \"{store}\"\n\
+             jq -cs \"${{@: -1}}\" < \"{store}\" || exit $?\n\
              fi\n\
              exit 0\n\
              fi\n\
@@ -2168,10 +2093,19 @@ pub(crate) fn lease_order_dispatch_registry(
     (SweepRegistry::new(config), gh_log, spawn_log, comments_store)
 }
 
+/// A posted yield is an issue-comment write. The read projection also names
+/// the marker, so searching the whole invocation log would match a read.
+pub(crate) fn posted_lease_yield(gh_calls: &str) -> bool {
+    gh_calls
+        .lines()
+        .any(|line| line.starts_with("issue comment ") && line.contains("<!-- loom:lease-yield "))
+}
+
 /// Like [`lease_order_dispatch_registry`], but its fake `gh` ALSO answers the
 /// two forge reads [`crate::claim_reconciliation::forge::reconcile_workspace`]
-/// needs — `gh api --include <listing-url>` ([`crate::forge_listing::list_issues_cached`],
-/// which `list_building_issues` wraps) and the `.../comments` lease query
+/// needs — `gh api --include <listing-url>`
+/// ([`crate::forge_listing::list_issues_only_cached_as`], which
+/// `list_building_issues` wraps) and the `.../comments` lease query
 /// ([`crate::claim_reconciliation::forge::fetch_freshest_lease_updated_at`];
 /// since #9548 it reads the same NDJSON, author included, as
 /// [`super::guards::SweepRegistry::read_lease_comments`], so one store answers
@@ -2336,23 +2270,13 @@ pub(crate) fn insert_dead_running_entry(reg: &mut SweepRegistry, issue: u32, swe
     reg.entries.insert(
         sweep_id.to_string(),
         SweepInfo {
-            pgid: None,
-            sweep_id: sweep_id.to_string(),
-            kind: SweepKind::Issue(issue),
-            pid: 2_147_483_641,
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: reg.compute_log_path(issue),
-            idempotency_key: None,
             started_at: Utc::now() - chrono::Duration::seconds(5),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
+            ..SweepInfo::test_fixture(
+                sweep_id.to_string(),
+                SweepKind::Issue(issue),
+                2_147_483_641,
+                reg.compute_log_path(issue),
+            )
         },
     );
 }

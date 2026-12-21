@@ -25,6 +25,37 @@
 //! *measures* the cross-host collision rate and changes no behaviour, while this
 //! guard is the behavioural mitigation for the data-loss instance it quantifies.
 //!
+//! # The created-after-merge guard (#15959)
+//!
+//! The #5031 guard protects a worktree's *contents*; this one protects a
+//! worktree that has none yet. The cleanup names its target by branch
+//! (`feature/issue-<N>` → `.loom/worktrees/issue-<N>`), and the daemon's
+//! merge-observation pass (#14904) replays it per recorded merge, on a tick,
+//! asynchronously. For a multi-increment issue whose next Builder re-created
+//! that worktree AFTER the merge, the path holds a fresh checkout of
+//! `origin/main` — clean, and with a HEAD that already contains the merged
+//! head, so the #6694 landed override reads "landed" and the pass removes a
+//! live Builder's workspace. The dirty guard cannot see it: a fresh tree is
+//! clean.
+//!
+//! [`provenance`] places a convention worktree relative to the merge being
+//! cleaned up, from two facts the [`Host`] reads and two the caller supplies:
+//! the worktree's HEAD against the merged PR's head SHA, and the
+//! `.loom-managed` sentinel's mtime (`worktree.sh` writes it at creation and
+//! on every re-adoption) against the merge's `merged_at`. A worktree at the
+//! merged head, or whose sentinel predates the merge, is removed exactly as
+//! before; one that is NOT at the merged head AND whose sentinel is newer
+//! than the merge is a later checkout reusing the branch name, and is left
+//! alone with one warning naming why — the removal ledger has no entry for a
+//! preserved worktree, so that line is the whole record. The gate is armed by
+//! the caller supplying the merge instant ([`Inputs::merged_at`]): the
+//! observation pass always has it (the record's pinned `merged_at`),
+//! `merge-pr.sh` passes the forge's. Armed, it fails toward preserving: any
+//! fact it cannot read (the HEAD, the sentinel's mtime, an unparseable
+//! `merged_at`) preserves. The `--worktree-path` override is not gated — the
+//! caller named that path explicitly, and it is the one arm that may remove
+//! an unmanaged directory, which has no sentinel to date.
+//!
 //! # What stays in the shell, and the `LOOM-NEED` protocol
 //!
 //! Three facts come from forge-aware shell libraries that serve Gitea as well
@@ -52,6 +83,7 @@
 //! not an answer and is asked for.
 
 use std::cell::RefCell;
+use std::time::SystemTime;
 
 use super::{
     cleanup_paths, dirty_guard, discovered_worktree, issue_close_gate, remove_gate,
@@ -132,6 +164,71 @@ pub struct Inputs {
     /// `--remove-ignored` (#13599): skip the ignored-data guard on the
     /// `--worktree-path` override path.
     pub remove_ignored: bool,
+    /// The merged PR's `mergedAt` (RFC 3339) — the instant the
+    /// created-after-merge gate (#15959) dates the worktree's sentinel
+    /// against. `None` when the caller has no merge timestamp: the gate is
+    /// then not armed and the cleanup decides as it did before #15959.
+    pub merged_at: Option<String>,
+}
+
+/// Where a convention worktree stands relative to the merge being cleaned up
+/// (#15959) — see the module docs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provenance {
+    /// At the merged PR's head: the merged PR's own checkout.
+    AtMergedHead,
+    /// Its sentinel is no newer than the merge: it existed before the merge.
+    PredatesMerge,
+    /// Not at the merged head, and its sentinel is newer than the merge: a
+    /// later checkout reusing the branch name, not the merged PR's.
+    CreatedAfterMerge,
+    /// Armed, but the named fact could not be read.
+    Unestablished(&'static str),
+}
+
+impl Provenance {
+    /// The facts [`Provenance::Unestablished`] names.
+    pub const MERGED_HEAD: &'static str = "the merged PR's head SHA";
+    /// The facts [`Provenance::Unestablished`] names.
+    pub const MERGED_AT: &'static str = "a parseable merge time";
+    /// The facts [`Provenance::Unestablished`] names.
+    pub const HEAD: &'static str = "the worktree's HEAD";
+    /// The facts [`Provenance::Unestablished`] names.
+    pub const SENTINEL_MTIME: &'static str = "the .loom-managed sentinel's mtime";
+}
+
+/// Place the worktree at `head` with sentinel mtime `sentinel_mtime` relative
+/// to the merge of `merged_head` at `merged_at` (RFC 3339). The rule is the
+/// module's; every unreadable input resolves to [`Provenance::Unestablished`],
+/// which preserves.
+#[must_use]
+pub fn provenance(
+    merged_head: &str,
+    merged_at: &str,
+    head: Option<&str>,
+    sentinel_mtime: Option<SystemTime>,
+) -> Provenance {
+    if !merged_head.is_empty() && head == Some(merged_head) {
+        return Provenance::AtMergedHead;
+    }
+    if merged_head.is_empty() {
+        return Provenance::Unestablished(Provenance::MERGED_HEAD);
+    }
+    let Ok(merged_at) = chrono::DateTime::parse_from_rfc3339(merged_at.trim()) else {
+        return Provenance::Unestablished(Provenance::MERGED_AT);
+    };
+    if head.is_none() {
+        return Provenance::Unestablished(Provenance::HEAD);
+    }
+    let Some(mtime) = sentinel_mtime else {
+        return Provenance::Unestablished(Provenance::SENTINEL_MTIME);
+    };
+    let merged_at = merged_at.with_timezone(&chrono::Utc);
+    if chrono::DateTime::<chrono::Utc>::from(mtime) > merged_at {
+        Provenance::CreatedAfterMerge
+    } else {
+        Provenance::PredatesMerge
+    }
 }
 
 /// The world the orchestrator touches. A trait so the sequencing is tested
@@ -154,6 +251,14 @@ pub trait Host {
     /// Best-effort `du -sk` sum, in KiB, over `entries` under `path`.
     fn size_kib(&self, path: &str, entries: &[String]) -> u64;
     fn sentinel_present(&self, path: &str) -> bool;
+    /// `git -C <path> rev-parse HEAD` for a path that is its own git
+    /// toplevel (#15959): the worktree's HEAD SHA. `None` when it cannot be
+    /// read, or when `path` is not a checkout of its own (a directory inside
+    /// another checkout would answer with THAT checkout's HEAD).
+    fn worktree_head(&self, path: &str) -> Option<String>;
+    /// The mtime of `<path>/.loom-managed` (#15959) — when Loom created or
+    /// last re-adopted the worktree. `None` when it cannot be read.
+    fn sentinel_mtime(&self, path: &str) -> Option<SystemTime>;
     /// `cd <path> && pwd -P`.
     fn canonical(&self, path: &str) -> Option<String>;
     fn cwd(&self) -> Option<String>;
@@ -241,6 +346,17 @@ fn parse(rendered: &str) -> (&str, Vec<Record>) {
         })
         .collect();
     (first, records)
+}
+
+/// A sentinel mtime for the #15959 log lines, RFC 3339; `unreadable` when
+/// the host could not date it.
+fn show_mtime(mtime: Option<SystemTime>) -> String {
+    mtime
+        .map(|t| {
+            chrono::DateTime::<chrono::Utc>::from(t)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        })
+        .unwrap_or_else(|| "unreadable".to_string())
 }
 
 impl Run<'_> {
@@ -425,9 +541,38 @@ impl Run<'_> {
         let rendered = worktree_preserve::render(action, &lines);
         let (_, records) = parse(&rendered);
         self.extend(records);
-        if action == worktree_preserve::Action::Remove {
-            self.remove_loom_worktree(path, false);
+        if action != worktree_preserve::Action::Remove {
+            return Ok(());
         }
+        // #15959: the decision above read the branch's landing, not THIS
+        // worktree's age. A tree created after the merge at the same path is
+        // someone else's workspace whatever the branch says.
+        if let Some(merged_at) = i.merged_at.as_deref() {
+            let head = self.host.worktree_head(path);
+            let mtime = self.host.sentinel_mtime(path);
+            match provenance(&i.pr_head_sha, merged_at, head.as_deref(), mtime) {
+                Provenance::AtMergedHead | Provenance::PredatesMerge => {}
+                Provenance::CreatedAfterMerge => {
+                    self.warning(format!(
+                        "Preserving worktree at {path} — created after the merge of PR #{} ({} at {merged_at}): its HEAD {} is not the merged head {} and its .loom-managed sentinel is dated {}. It is a newer checkout reusing the branch name, not the merged PR's worktree, so the post-merge cleanup leaves it alone (#15959)",
+                        i.pr_number,
+                        i.pr_branch,
+                        head.as_deref().unwrap_or("unreadable"),
+                        i.pr_head_sha,
+                        show_mtime(mtime)
+                    ));
+                    return Ok(());
+                }
+                Provenance::Unestablished(fact) => {
+                    self.warning(format!(
+                        "Preserving worktree at {path} — whether it predates the merge of PR #{} ({} at {merged_at}) could not be established: {fact} could not be read. A worktree is never removed on an unreadable fact (#15959)",
+                        i.pr_number, i.pr_branch
+                    ));
+                    return Ok(());
+                }
+            }
+        }
+        self.remove_loom_worktree(path, false);
         Ok(())
     }
 
@@ -576,8 +721,32 @@ impl Run<'_> {
     }
 }
 
-/// Production wiring.
-pub struct SystemHost;
+/// Production wiring. The `mechanism` field names the caller in the
+/// worktree-removal ledger (#5950), so a removal the daemon's
+/// merge-observation pass (#14904) made is not misattributed to the shell
+/// that never ran.
+pub struct SystemHost {
+    /// The ledger `mechanism` string [`Host::record_removal`] writes.
+    pub mechanism: &'static str,
+}
+
+impl SystemHost {
+    /// `merge-pr post-merge-cleanup`'s identity: the shell verb.
+    pub const MERGE_PR: Self = Self {
+        mechanism: "merge-pr.sh",
+    };
+    /// The daemon's merge-observation pass (#14904): the same cleanup, run
+    /// from the reconciliation tick rather than the merge script.
+    pub const MERGE_OBSERVATION: Self = Self {
+        mechanism: "merge_observation",
+    };
+}
+
+impl Default for SystemHost {
+    fn default() -> Self {
+        Self::MERGE_PR
+    }
+}
 
 impl Host for SystemHost {
     fn is_dir(&self, path: &str) -> bool {
@@ -648,6 +817,33 @@ impl Host for SystemHost {
         std::path::Path::new(path).join(".loom-managed").is_file()
     }
 
+    fn worktree_head(&self, path: &str) -> Option<String> {
+        let o = std::process::Command::new("git")
+            .args(["-C", path, "rev-parse", "--show-toplevel", "HEAD"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !o.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&o.stdout);
+        let mut lines = stdout.lines();
+        let toplevel = std::fs::canonicalize(lines.next()?).ok()?;
+        if toplevel != std::fs::canonicalize(path).ok()? {
+            return None;
+        }
+        let head = lines.next()?.trim();
+        (!head.is_empty()).then(|| head.to_string())
+    }
+
+    fn sentinel_mtime(&self, path: &str) -> Option<SystemTime> {
+        std::fs::metadata(std::path::Path::new(path).join(".loom-managed"))
+            .ok()?
+            .modified()
+            .ok()
+    }
+
     fn canonical(&self, path: &str) -> Option<String> {
         std::fs::canonicalize(path)
             .ok()
@@ -710,7 +906,7 @@ impl Host for SystemHost {
     fn record_removal(&self, repo_root: &str, worktree: &str, branch: Option<&str>) {
         crate::worktree_ops::removal_log::record(
             std::path::Path::new(repo_root),
-            "merge-pr.sh",
+            self.mechanism,
             std::path::Path::new(worktree),
             branch,
             "post_merge_cleanup",

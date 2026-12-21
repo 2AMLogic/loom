@@ -111,6 +111,7 @@ mod host;
 pub mod landing_span;
 mod loom_ui;
 mod memory;
+mod provenance;
 mod supersede;
 mod w2;
 pub mod waiver;
@@ -127,6 +128,7 @@ use serde::{Deserialize, Serialize};
 use super::Mode;
 use crate::fleet_store::resync_claim::ClaimForge;
 use crate::forge_merge_queue::gh_lifecycle::Landed;
+use crate::init::payload::linked_roots::LinkedInstall;
 use crate::init::payload::{gate_metadata, materialize_with, Payload, ResyncRefusal};
 use crate::install_compat::{Compat, DaemonCompat, InstallMeta, Version, SUPPORTS_INSTALLED};
 
@@ -432,6 +434,57 @@ struct Candidate {
     commit: String,
 }
 
+/// Why a pass left a stale workspace not resynced (#14848): every such
+/// workspace records its disposition in `report.reason`. Abnormal stops
+/// ([`Self::Offline`], [`Self::Breaker`], [`Self::Deadline`]) warn per
+/// workspace; routine per-pass pacing ([`Self::Budget`], [`Self::AttemptSlot`])
+/// logs per workspace at DEBUG with one per-pass INFO summary (#17383). A
+/// workspace skipped for an active backoff alone is DEBUG too, with no summary
+/// (#17451): its diagnostic was logged, and alerted, when it failed. The
+/// classification half owns [`Self::Budget`]; the rest are the write half's
+/// early stops.
+#[derive(Debug, Clone, Copy)]
+enum Wait {
+    /// The classification budget was spent before this workspace was
+    /// reached: it keeps its last verdict and is first next pass.
+    Budget,
+    /// Remote checks stopped during classification, or an outage hold
+    /// already prevented them when the pass began.
+    Offline,
+    /// The forge rate-limit breaker is open: no head was asked, so nothing
+    /// went unanswered.
+    Breaker,
+    /// The pass was past its deadline by the time the write half reached it.
+    Deadline,
+    /// The pass's one attempt went to an earlier stale workspace.
+    AttemptSlot,
+}
+
+impl Wait {
+    /// The disposition text recorded on `report.reason` and logged for this
+    /// deferral.
+    fn note(self) -> &'static str {
+        match self {
+            Self::Budget => {
+                "not checked this pass: the classification budget was spent before it; it \
+                 keeps its last verdict and is first next pass"
+            }
+            Self::Offline => {
+                "not attempted this pass: remote checks are suspended after unanswered probes"
+            }
+            Self::Breaker => {
+                "not attempted this pass: the forge rate-limit breaker is open, so no remote \
+                 check was made"
+            }
+            Self::Deadline => "not attempted this pass: the pass was past its deadline",
+            Self::AttemptSlot => {
+                "not attempted this pass: the pass's one attempt went to an earlier stale \
+                 workspace"
+            }
+        }
+    }
+}
+
 /// What one pass has done on the network so far, and what it will publish.
 #[derive(Default)]
 struct Scan {
@@ -524,6 +577,11 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], mode: Mode, memory: &mut Memory) ->
     }
     let first = if count == 0 { 0 } else { memory.cursor % count };
     let mut reports: Vec<Option<WorkspaceReport>> = vec![None; count];
+    // Why each workspace was left for a later pass, when it was (#14848).
+    let mut wait: Vec<Option<Wait>> = vec![None; count];
+    // Which workspaces classification skipped for an active backoff alone
+    // (#17451): nothing was tried for them this pass.
+    let mut backing_off = vec![false; count];
     let mut candidates = Vec::new();
     let mut resume = None;
     for step in 0..count {
@@ -535,12 +593,14 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], mode: Mode, memory: &mut Memory) ->
             resume = Some(index);
         }
         let nwo = names.get(index).cloned().flatten();
-        let (report, found) = if resume.is_some() {
-            (carried(root, nwo, memory), None)
+        let (report, found, in_backoff) = if resume.is_some() {
+            wait[index] = Some(Wait::Budget);
+            (carried(root, nwo, memory), None, false)
         } else {
             let head = asked.remove(root).unwrap_or(Asked::No);
             classify(env, root, nwo, head, gate, memory, &mut scan)
         };
+        backing_off[index] = in_backoff;
         if let Some((nwo, branch, commit)) = found {
             candidates.push(Candidate {
                 index,
@@ -570,11 +630,21 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], mode: Mode, memory: &mut Memory) ->
                 .get(c.index)
                 .is_none_or(|w| w.state != WState::W3)
         });
-        for candidate in &candidates {
+        // Where the loop stopped, and why the candidates after it wait: they
+        // were never offered the attempt (#14848).
+        let mut stopped = candidates.len();
+        let mut stopped_why = None;
+        for (pos, candidate) in candidates.iter().enumerate() {
             let Some(report) = pass.workspaces.get_mut(candidate.index) else {
                 continue;
             };
             if !scan.online {
+                stopped = pos;
+                stopped_why = Some(if scan.breaker_open {
+                    Wait::Breaker
+                } else {
+                    Wait::Offline
+                });
                 break;
             }
             if (env.overdue)() {
@@ -583,11 +653,82 @@ pub fn run(env: &Env<'_>, roots: &[PathBuf], mode: Mode, memory: &mut Memory) ->
                      and the stale workspaces wait for the next pass",
                     PASS_DEADLINE.as_secs()
                 );
+                stopped = pos;
+                stopped_why = Some(Wait::Deadline);
                 break;
             }
             if attempt(env, candidate, report, memory, &mut scan) {
+                // This candidate had the pass's attempt; the ones after it
+                // are the ones deferred.
+                stopped = pos + 1;
+                stopped_why = Some(Wait::AttemptSlot);
                 break;
             }
+        }
+        if let Some(why) = stopped_why {
+            for candidate in &candidates[stopped..] {
+                wait[candidate.index] = Some(why);
+            }
+        }
+    }
+    if mode == Mode::Write {
+        // Every stale workspace names its disposition, including those
+        // classified from local clones while the host gate refused writes.
+        let host_refusal = gate.err().map(NotCurrent::host_note);
+        let mut deferred_slot = 0usize;
+        let mut deferred_budget = 0usize;
+        for (index, report) in pass.workspaces.iter_mut().enumerate() {
+            if !matches!(report.state, WState::W1 | WState::W3) {
+                continue;
+            }
+            let name = report
+                .repo
+                .clone()
+                .unwrap_or_else(|| report.root.display().to_string());
+            let had_reason = report.reason.is_some();
+            for note in [wait[index].map(Wait::note), host_refusal.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                report.reason = Some(match report.reason.take() {
+                    Some(reason) => format!("{note}; {reason}"),
+                    None => note.to_string(),
+                });
+            }
+            let why = report.reason.as_deref().unwrap_or("no reason recorded");
+            // A skip for an active backoff alone repeats a diagnostic that was
+            // logged, and alerted, when the failure happened (#17451). A host
+            // refusal, or anything this pass recorded afresh, is still WARN.
+            let routine = host_refusal.is_none() && (backing_off[index] || !had_reason);
+            let level = match (routine, wait[index]) {
+                (true, Some(Wait::AttemptSlot)) => {
+                    deferred_slot += 1;
+                    log::Level::Debug
+                }
+                (true, Some(Wait::Budget)) => {
+                    deferred_budget += 1;
+                    log::Level::Debug
+                }
+                (true, None) if backing_off[index] => log::Level::Debug,
+                _ => log::Level::Warn,
+            };
+            log::log!(
+                level,
+                "workspace_resync: {name}: {}, not resynced this pass: {why}",
+                report.state.as_str()
+            );
+        }
+        let deferred_total = deferred_slot + deferred_budget;
+        if deferred_total > 0 {
+            let detail = match (deferred_slot, deferred_budget) {
+                (s, 0) => format!("{s} attempt-slot"),
+                (0, b) => format!("{b} classification-budget"),
+                (s, b) => format!("{s} attempt-slot, {b} classification-budget"),
+            };
+            log::info!(
+                "workspace_resync: {deferred_total} stale workspace(s) deferred to a later pass \
+                 ({detail})"
+            );
         }
     }
     let outage = memory.note_network(
@@ -722,6 +863,9 @@ fn record_failure_at(
 
 /// Classify one workspace. The second value is set for a stale workspace that
 /// could be resynced: its repo, default branch and the commit that was read.
+/// The third says classification skipped the workspace because an earlier
+/// failure is still in backoff (#17451): nothing was tried for it this pass,
+/// and the report carries that failure's detail.
 fn classify(
     env: &Env<'_>,
     root: &Path,
@@ -730,12 +874,12 @@ fn classify(
     gate: std::result::Result<(), NotCurrent>,
     memory: &mut Memory,
     scan: &mut Scan,
-) -> (WorkspaceReport, Option<(String, String, String)>) {
+) -> (WorkspaceReport, Option<(String, String, String)>, bool) {
     let mut report = report_for(root);
     let skip = |mut report: WorkspaceReport, why: &str| {
         report.state = WState::Skipped;
         report.reason = Some(why.to_string());
-        (report, None)
+        (report, None, false)
     };
     if crate::init::is_loom_source_repo(root) {
         // Self-heal the gitignored dogfood symlinks (#11681): a source-repo
@@ -781,7 +925,7 @@ fn classify(
             report.refusal.clone_from(&b.refusal);
             report.reason =
                 Some(format!("backoff until {}: {}", stamp(b.next_attempt), b.last_error));
-            return (report, None);
+            return (report, None, true);
         }
     }
     // A pass that has stopped asking (three remotes in a row did not answer)
@@ -797,7 +941,7 @@ fn classify(
             if answered && found.is_none() {
                 memory.clear_refused(root);
             }
-            (report, found.map(|(branch, commit)| (nwo, branch, commit)))
+            (report, found.map(|(branch, commit)| (nwo, branch, commit)), false)
         }
         Err(e) => {
             if let Some(low) = e.downcast_ref::<git::LowDisk>() {
@@ -815,7 +959,7 @@ fn classify(
                     report = offline;
                 }
                 report.reason = Some(format!("low-disk: {}", low.0));
-                return (report, None);
+                return (report, None, false);
             }
             // Which kind of failure: the remote did not answer (the host's,
             // reported once for the pass), the remote or the forge refused
@@ -838,7 +982,7 @@ fn classify(
                 }
             }
             record_failure(env, &mut report, kind, &detail, memory, &mut scan.alerts);
-            (report, None)
+            (report, None, false)
         }
     }
 }
@@ -957,7 +1101,16 @@ fn evaluate(
         report.installed = meta.loom_version;
         report.requires_daemon = meta.requires_daemon;
     }
-    let compat = match gate_metadata(&raw, &daemon(env)) {
+    let gated = gate_metadata(&raw, &daemon(env));
+    // A linked consumer (#16389, #16392). The pure gate read its marker; its
+    // links are `commit`'s, which only this caller can see.
+    let gated = match gated {
+        Err(refusal @ ResyncRefusal::Linked { .. }) => {
+            Err(linked_refusal(&refusal, root, commit, &raw)?)
+        }
+        other => other,
+    };
+    let compat = match gated {
         Ok(compat) => compat,
         Err(ResyncRefusal::UnreadableMetadata(e)) => {
             return Err(anyhow!("install metadata on origin/{branch} is unreadable: {e}"));
@@ -998,6 +1151,39 @@ fn daemon(env: &Env<'_>) -> DaemonCompat {
     }
 }
 
+/// [`ResyncRefusal::Linked`] with the default branch's links looked at: the
+/// gate's refusal, with what `commit` records at each link
+/// ([`LinkedInstall::drift`]) in place of the marker's own problems. Any
+/// other refusal is passed through.
+fn linked_refusal(
+    gate: &ResyncRefusal,
+    root: &Path,
+    commit: &str,
+    raw: &str,
+) -> Result<ResyncRefusal> {
+    let ResyncRefusal::Linked { layout, .. } = gate else {
+        return Ok(gate.clone());
+    };
+    let Some(linked) = LinkedInstall::from_metadata(raw) else {
+        return Ok(gate.clone());
+    };
+    let problems = linked.drift(&|rel| {
+        git::link_seen(root, commit, rel).map_err(|e| std::io::Error::other(e.to_string()))
+    });
+    if !problems.is_empty() {
+        log::warn!(
+            "workspace_resync: {}: its linked install on {commit} is not intact, so it is not \
+             resynced (a copy-mode resync would overwrite it): {}",
+            root.display(),
+            problems.join("; ")
+        );
+    }
+    Ok(ResyncRefusal::Linked {
+        layout: *layout,
+        problems,
+    })
+}
+
 /// The state and reason for a workspace the gate refuses.
 fn refused(refusal: &ResyncRefusal) -> (WState, Option<String>) {
     match refusal {
@@ -1012,6 +1198,12 @@ fn refused(refusal: &ResyncRefusal) -> (WState, Option<String>) {
         ResyncRefusal::PendingAheadOfDaemon { .. } => {
             (WState::RepoAhead, Some(refusal.to_string()))
         }
+        // A linked consumer is never resynced (#16392): current while its
+        // layout is intact, and left alone, saying what is wrong, when not.
+        ResyncRefusal::Linked { problems, .. } if problems.is_empty() => {
+            (WState::W0, Some(refusal.to_string()))
+        }
+        ResyncRefusal::Linked { .. } => (WState::Skipped, Some(refusal.to_string())),
         other => (WState::Unknown, Some(other.to_string())),
     }
 }

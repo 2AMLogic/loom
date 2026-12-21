@@ -27,12 +27,35 @@
 //! provider-side ceiling the operator declared, which is the failure the cap
 //! exists to prevent.
 //!
+//! The ladder counts live spawns only. A role draw's reservation
+//! ([`super::reservation`], #14983) holds a slot *for* a launch that is on its
+//! way here, so counting it would refuse that launch; a successful selection
+//! retires one instead.
+//!
+//! Which cap tier 0 enforces is decided by [`super::limits::effective_limits`]:
+//! the host's `.limits.json` merged with the calling workspace's
+//! `runtimes.apiKeyLimits` block (#14932) — the stricter value where both
+//! declare one, and a block that cannot be parsed withholding the account
+//! like any other unreadable pool state.
+//!
 //! # Model-class scoping (#8424 item 3)
 //!
 //! Selection takes the model the spawn asked for and resolves bad marks
 //! *for that class*: an exhausted `glm-5.3-flash` allowance leaves the same
 //! account's `glm-5` allowance selectable. A class-less mark still blocks
 //! every class — see [`super::bad_marks`].
+//!
+//! # Fleet observations, read first (#16597)
+//!
+//! For the host's shared pool on a host in fleet mode, the selection reads
+//! the captain's API-key observations before it takes any local lock, lets go
+//! of the automatic marks a peer has since proved recovered, and withholds an
+//! account a peer's failure holds until its reset. The host's own reasons are
+//! the stronger statement — a disabled or locally marked account keeps its
+//! reason, and the concurrency cap stays tier 0's — and no fleet failure
+//! seen before a release this host has on record holds anything. Any failure
+//! of the exchange leaves the ladder exactly as it is without it. See
+//! [`super::fleet`].
 //!
 //! Failure is **fail-closed at exit 78** (`EX_CONFIG`), the same code and
 //! operator-diagnostic shape an empty Claude pool produces — but only once a
@@ -55,8 +78,8 @@ use crate::tokens_pool::{rng::Rng, rotation::next_rotation_index};
 use super::inflight::{self, Lease};
 use super::paths::{provider_dir, resolve_provider_root, resolve_provider_root_in, PoolReadError};
 use super::registry::{
-    list_provider, list_provider_for_class, provider_is_pooled, read_credential, ApiKeyAccount,
-    Credential, Ineligible, ALLOWLIST_FILE,
+    list_provider_for_class, provider_is_pooled, read_credential, ApiKeyAccount, Credential,
+    Ineligible, ALLOWLIST_FILE,
 };
 
 /// Exit code when no account is available (sysexits.h `EX_CONFIG`), identical
@@ -71,6 +94,11 @@ pub struct SelectedApiKey {
     pub name: String,
     pub credential: Credential,
     pub path: PathBuf,
+    /// The pool the account was selected from, with its workspace and fleet
+    /// link (#16597): what a later mark, release or publication about this
+    /// launch's key must speak for, resolved here so nothing downstream has to
+    /// resolve it again — or could resolve it differently.
+    pub site: super::fleet::Site,
     /// This spawn's hold on the account, counted by the concurrency cap
     /// (#8424 item 4). `None` when the lease store was unusable — the spawn
     /// proceeds uncapped, see [`super::inflight`].
@@ -138,6 +166,10 @@ pub fn select_api_key(
 /// `model_class` narrows bad marks to one model class (#8424 item 3) — pass
 /// the model id the spawn resolved (`glm-5.3-flash`); `None` keeps the
 /// account-wide behaviour, where any active mark withholds the account.
+///
+/// # Errors
+/// [`PoolReadError`] wrapped in [`EmptyApiKeyPoolError`] when a pool directory
+/// exists but cannot be read.
 pub fn select_api_key_for(
     workspace: &Path,
     provider: &str,
@@ -145,13 +177,46 @@ pub fn select_api_key_for(
     model_class: Option<&str>,
     rng: Option<&mut Rng>,
 ) -> Result<SelectedApiKey, EmptyApiKeyPoolError> {
+    let site = super::fleet::Site::resolve(workspace, provider)
+        .map_err(|e| EmptyApiKeyPoolError(e.to_string()))?;
+    select_api_key_in(&site, provider, expected_env, model_class, rng)
+}
+
+/// [`select_api_key_for`] over an already-resolved [`super::fleet::Site`]: the
+/// pool root, its workspace and its fleet link. Split out so the precedence
+/// rule and the fleet rules are testable without the process-global
+/// `LOOM_SHARED_API_KEYS_DIR`, which every concurrently running test reads.
+pub fn select_api_key_in(
+    site: &super::fleet::Site,
+    provider: &str,
+    expected_env: Option<&str>,
+    model_class: Option<&str>,
+    rng: Option<&mut Rng>,
+) -> Result<SelectedApiKey, EmptyApiKeyPoolError> {
+    let root = &site.root;
     let unreadable = |e: PoolReadError| EmptyApiKeyPoolError(e.to_string());
-    let root = resolve_provider_root(workspace, provider).map_err(unreadable)?;
+    // Tier 0's cap is whichever source declares it — the host's
+    // `.limits.json` or the workspace's `runtimes.apiKeyLimits` block
+    // (#14932). Resolved once here, where the workspace is in hand: the
+    // config belongs to the caller, so it caps a shared-pool account too.
+    let configured = super::limits::ConfiguredLimits::from_workspace(&site.workspace);
     // An unrecognisable model normalizes to `None` — i.e. account-wide marks,
     // today's behaviour — rather than failing the spawn.
     let model_class = model_class.and_then(super::bad_marks::normalize_model_class);
-    let mut accounts =
-        list_provider_for_class(&root, provider, model_class.as_deref()).map_err(unreadable)?;
+
+    // The fleet's observations, read before anything local is locked
+    // (#16597). A slow or absent captain delays this selection by its call
+    // deadline and nothing else: the capacity lock below is not held while
+    // the network is asked, so another local selection is never behind it.
+    // A local pool, a host without a captain and any failed read all yield an
+    // empty snapshot, which holds nothing and reconciles nothing.
+    let snapshot = super::fleet::Snapshot::fetch(&site.link);
+    // What a peer has since proved recovered is let go here first, so the
+    // listing below — which reads the marks file — already shows it gone.
+    super::fleet::reconcile(site, provider, &snapshot);
+
+    let mut accounts = list_provider_for_class(root, provider, model_class.as_deref(), &configured)
+        .map_err(unreadable)?;
     if let Some(expected) = expected_env {
         for account in &mut accounts {
             let Some(actual) = account.env_name.as_deref().filter(|a| *a != expected) else {
@@ -173,6 +238,7 @@ pub fn select_api_key_for(
             root.display()
         )));
     }
+    hold_for_fleet(site, provider, &snapshot, model_class.as_deref(), &mut accounts);
 
     let mut owned_rng;
     let rng: &mut Rng = match rng {
@@ -188,12 +254,12 @@ pub fn select_api_key_for(
     // cannot both read `in_flight == cap - 1` and both admit themselves.
     // `None` means "no cap is declared, or the lock store is unusable" — in
     // both cases selection proceeds exactly as it did before #8424.
-    let _cap_lock = capacity_lock(&root, provider, &accounts);
-    mark_accounts_at_capacity(&root, provider, &mut accounts);
+    let _cap_lock = capacity_lock(root, provider, &accounts);
+    mark_accounts_at_capacity(root, provider, &mut accounts);
 
     let eligible: Vec<&ApiKeyAccount> = accounts.iter().filter(|a| a.selectable()).collect();
     if eligible.is_empty() {
-        return Err(EmptyApiKeyPoolError(exhausted_detail(provider, &root, &accounts)));
+        return Err(EmptyApiKeyPoolError(exhausted_detail(provider, root, &accounts)));
     }
 
     // Tier 2: operator pin. An empty intersection is a stale pin, not a reason
@@ -201,7 +267,7 @@ pub fn select_api_key_for(
     // fail-safe the Claude pool applies to stale advisory exclusions.
     // An allowlist that exists but cannot be read is not a stale pin — the
     // operator's restriction is unknown, so do not guess past it.
-    let pinned = super::registry::read_list(&root, provider, ALLOWLIST_FILE)
+    let pinned = super::registry::read_list(root, provider, ALLOWLIST_FILE)
         .map_err(|e| EmptyApiKeyPoolError(format!("operator pin is unreadable: {e}")))?;
     let mut candidates: Vec<&ApiKeyAccount> = if pinned.is_empty() {
         eligible.clone()
@@ -221,11 +287,11 @@ pub fn select_api_key_for(
 
     // Tier 3: one-per-account round-robin across concurrent dispatches, reusing
     // the Claude pool's cursor implementation so both pools spread the same way.
-    let dir = provider_dir(&root, provider);
+    let dir = provider_dir(root, provider);
     let index = next_rotation_index(&dir, candidates.len(), rng);
     let chosen = candidates[index.min(candidates.len() - 1)];
 
-    let credential = read_credential(&root, provider, &chosen.name)
+    let credential = read_credential(root, provider, &chosen.name)
         .map_err(|e| EmptyApiKeyPoolError(format!("selected account became unreadable: {e}")))?;
     // Re-check against `expected_env` on the value just read, not only on the
     // earlier `describe` pass (issue #8450 item 7): narrows the window against
@@ -241,14 +307,72 @@ pub fn select_api_key_for(
         }
     }
     // Count this spawn against the chosen account, still under `_cap_lock`.
-    let lease = inflight::register(&root, provider, &chosen.name);
+    let lease = inflight::register(root, provider, &chosen.name);
+    // #14983: this acquire is what a role draw's reservation was holding the
+    // slot for. Retire one in the same locked step, so the slot is counted
+    // once (as the lease) instead of twice.
+    super::reservation::consume_one(root, provider);
     Ok(SelectedApiKey {
         provider: provider.to_string(),
         name: chosen.name.clone(),
         credential,
         path: chosen.path.clone(),
+        site: site.clone(),
         lease,
     })
+}
+
+/// Withhold every otherwise-selectable account a fleet failure holds
+/// (#16597), so the tiers below never offer it.
+///
+/// Run after the local listing, and only on accounts that survived it: a
+/// disabled, malformed or locally bad-marked account keeps its own, stronger
+/// reason, and an account at its concurrency cap is still tier 0's to skip.
+/// A hold released on this host — by a success seen after it, or by an
+/// operator's `unblock` — does not apply; the fleet's word is no newer than
+/// the host's own.
+fn hold_for_fleet(
+    site: &super::fleet::Site,
+    provider: &str,
+    snapshot: &super::fleet::Snapshot,
+    model_class: Option<&str>,
+    accounts: &mut [ApiKeyAccount],
+) {
+    if snapshot.observations.is_empty() {
+        return;
+    }
+    // A releases file that cannot be read frees nothing: every fleet failure
+    // then holds, which is the direction that only ever withholds.
+    let releases = match super::bad_marks::read_releases(&site.root, provider) {
+        Ok(releases) => releases,
+        Err(error) => {
+            log::warn!(
+                "api-keys pool: {error}; every fleet observation of provider {provider:?} \
+                 holds until it is repaired"
+            );
+            Vec::new()
+        }
+    };
+    let now = super::bad_marks::epoch_now();
+    for account in accounts.iter_mut().filter(|a| a.selectable()) {
+        let Some(hold) = snapshot.hold(provider, &account.name, model_class, now, &releases) else {
+            continue;
+        };
+        let Some(resets_at) = hold.resets_at else {
+            continue;
+        };
+        account.problem = Some(format!(
+            "held by a fleet observation from {}: {}{}, resets at unix {}",
+            hold.reported_by,
+            super::fleet::label(hold.kind),
+            hold.model_class
+                .as_deref()
+                .map_or_else(String::new, |class| format!(" [model-class:{class}]")),
+            resets_at
+        ));
+        account.ineligible = Some(Ineligible::FleetHeld);
+        account.resets_at = hold.resets_at;
+    }
 }
 
 /// Serialise the count-then-register window of tier 0, or `None` when there is
@@ -307,11 +431,19 @@ fn exhausted_detail(provider: &str, root: &Path, accounts: &[ApiKeyAccount]) -> 
                     a.problem.as_deref().unwrap_or("bad-marked"),
                     a.name
                 ),
+                // Nothing to unblock here: the mark is another host's. An
+                // operator who believes the key works unblocks it on the host
+                // that reported it, and that host's next launch proves it.
+                Some(Ineligible::FleetHeld) => format!(
+                    "{} — clears at its reset, or once a request on the key succeeds",
+                    a.problem
+                        .as_deref()
+                        .unwrap_or("held by a fleet observation")
+                ),
                 Some(Ineligible::AtCapacity) => format!(
-                    "{} — clears as soon as one of those spawns exits, or raise it with \
-                     `loom-daemon api-keys limit {provider} {} --max-concurrent <N>`",
+                    "{} — clears as soon as one of those spawns exits, or {}",
                     a.problem.as_deref().unwrap_or("at its concurrency cap"),
-                    a.name
+                    raise_cap_hint(provider, a)
                 ),
                 Some(Ineligible::Unverifiable) => format!(
                     "withheld, pool state unreadable — {}",
@@ -333,6 +465,23 @@ fn exhausted_detail(provider: &str, root: &Path, accounts: &[ApiKeyAccount]) -> 
     )
 }
 
+/// How to raise the cap that is actually holding `account` back. A cap the
+/// config declares binds over a looser file cap (#14932: the stricter value
+/// wins), so `api-keys limit` — which writes the file — would change nothing
+/// and the operator would be left believing it had.
+fn raise_cap_hint(provider: &str, account: &ApiKeyAccount) -> String {
+    match account.max_concurrent_source {
+        super::limits::LimitSource::Config | super::limits::LimitSource::BothConfig => format!(
+            "raise `runtimes.apiKeyLimits.{provider}.{}.maxConcurrent` in the workspace config",
+            account.name
+        ),
+        _ => format!(
+            "raise it with `loom-daemon api-keys limit {provider} {} --max-concurrent <N>`",
+            account.name
+        ),
+    }
+}
+
 /// Secret-free health snapshot for one provider.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -351,6 +500,23 @@ pub struct ProviderHealth {
     /// counted live here rather than derived from
     /// [`Ineligible::AtCapacity`], which only the selection ladder sets.
     pub at_capacity: usize,
+    /// Selectable accounts that are also under their declared concurrency cap
+    /// right now: what the selection ladder's tier 0 would actually offer a
+    /// spawn (#14944). [`Self::selectable`] alone ignores the cap (only the
+    /// ladder sets [`Ineligible::AtCapacity`]), so a caller deciding "would a
+    /// launch get a credential?" must read this. Not serialized: the health
+    /// JSON is unchanged, and `selectable` / `atCapacity` already carry both
+    /// halves for a human.
+    #[serde(skip)]
+    pub selectable_under_cap: usize,
+    /// Slots a draw could still take: the selectable accounts' declared caps,
+    /// minus live spawns, minus other draws' live reservations
+    /// ([`super::reservation`], #14983). `None` when a selectable account
+    /// declares no cap (no finite count) or none is selectable. A read like
+    /// [`Self::selectable_under_cap`]; only
+    /// [`super::reservation::try_reserve`] holds a slot. Not serialized.
+    #[serde(skip)]
+    pub unreserved_slots: Option<usize>,
     /// Accounts withheld because `.disabled` / `.bad_accounts.json` exists but
     /// cannot be read or parsed.
     pub unverifiable: usize,
@@ -381,7 +547,9 @@ pub struct ProviderHealth {
 }
 
 /// Every registered account visible from `workspace` (or just `provider`'s),
-/// each provider read from its own effective root.
+/// each provider read from its own effective root, with limits as the pool
+/// enforces them: `.limits.json` merged with `workspace`'s
+/// `runtimes.apiKeyLimits` block (#14932), each tagged with its source.
 ///
 /// # Errors
 /// [`PoolReadError`] when any pool directory involved exists but cannot be
@@ -390,7 +558,11 @@ pub fn list_accounts(
     workspace: &Path,
     provider: Option<&str>,
 ) -> Result<Vec<ApiKeyAccount>, PoolReadError> {
-    list_accounts_in(&super::paths::pool_roots(workspace), provider)
+    list_accounts_in(
+        &super::paths::pool_roots(workspace),
+        provider,
+        &super::limits::ConfiguredLimits::from_workspace(workspace),
+    )
 }
 
 /// [`list_accounts`] over an explicit, precedence-ordered root list.
@@ -401,11 +573,16 @@ pub fn list_accounts(
 /// and were unreachable from the repo (issue #8450 item 1). `--shared` on
 /// `list`/`health` passes `&[shared_api_keys_dir()]` here.
 ///
+/// `configured` is the calling workspace's `runtimes.apiKeyLimits` block
+/// (#14932) — the caller's, whoever owns the root, so a shared account is
+/// reported under the same cap selection would enforce on it.
+///
 /// # Errors
 /// [`PoolReadError`] when any pool directory involved exists but cannot be read.
 pub fn list_accounts_in(
     roots: &[std::path::PathBuf],
     provider: Option<&str>,
+    configured: &super::limits::ConfiguredLimits,
 ) -> Result<Vec<ApiKeyAccount>, PoolReadError> {
     let providers = match provider {
         Some(p) => vec![p.to_string()],
@@ -413,7 +590,12 @@ pub fn list_accounts_in(
     };
     let mut accounts = Vec::new();
     for p in &providers {
-        accounts.extend(list_provider(&resolve_provider_root_in(roots, p)?, p)?);
+        accounts.extend(list_provider_for_class(
+            &resolve_provider_root_in(roots, p)?,
+            p,
+            None,
+            configured,
+        )?);
     }
     Ok(accounts)
 }
@@ -422,23 +604,34 @@ pub fn list_accounts_in(
 /// is `None`. An unreadable provider directory is reported in its own entry
 /// ([`ProviderHealth::unreadable`]) so it cannot hide the healthy ones.
 ///
+/// Limits are read as the pool enforces them (#14932), from `workspace`'s
+/// resolved config — which is what makes a config-declared cap count toward
+/// `at_capacity`, `selectable_under_cap` and `unreserved_slots`.
+///
 /// # Errors
 /// [`PoolReadError`] when a pool *root* cannot be enumerated at all.
 pub fn health(
     workspace: &Path,
     provider: Option<&str>,
 ) -> Result<Vec<ProviderHealth>, PoolReadError> {
-    health_in(&super::paths::pool_roots(workspace), provider)
+    health_in(
+        &super::paths::pool_roots(workspace),
+        provider,
+        &super::limits::ConfiguredLimits::from_workspace(workspace),
+    )
 }
 
 /// [`health`] over an explicit, precedence-ordered root list — see
-/// [`list_accounts_in`] for why a management verb needs one (issue #8450 item 1).
+/// [`list_accounts_in`] for why a management verb needs one (issue #8450 item 1)
+/// and for what `configured` is (#14932). A caller that already resolved the
+/// workspace's config passes it here rather than resolving it a second time.
 ///
 /// # Errors
 /// [`PoolReadError`] when a pool *root* cannot be enumerated at all.
 pub fn health_in(
     roots: &[std::path::PathBuf],
     provider: Option<&str>,
+    configured: &super::limits::ConfiguredLimits,
 ) -> Result<Vec<ProviderHealth>, PoolReadError> {
     let providers = match provider {
         Some(p) => vec![p.to_string()],
@@ -447,8 +640,10 @@ pub fn health_in(
     Ok(providers
         .into_iter()
         .map(|provider| {
-            let resolved = resolve_provider_root_in(roots, &provider)
-                .and_then(|root| list_provider(&root, &provider).map(|accounts| (root, accounts)));
+            let resolved = resolve_provider_root_in(roots, &provider).and_then(|root| {
+                list_provider_for_class(&root, &provider, None, configured)
+                    .map(|accounts| (root, accounts))
+            });
             let (root, accounts, unreadable) = match resolved {
                 Ok((root, accounts)) => (root, accounts, None),
                 Err(e) => (
@@ -473,6 +668,10 @@ pub fn health_in(
                     Ok(list) => (list, None),
                     Err(e) => (Vec::new(), Some(e)),
                 };
+            let at_cap = |a: &ApiKeyAccount| {
+                a.max_concurrent
+                    .is_some_and(|cap| inflight::live_count(&root, &provider, &a.name) >= cap)
+            };
             ProviderHealth {
                 dir: provider_dir(&root, &provider),
                 total: accounts.len(),
@@ -480,14 +679,17 @@ pub fn health_in(
                 disabled: count(Ineligible::Disabled),
                 malformed: count(Ineligible::Malformed),
                 exhausted: count(Ineligible::Exhausted),
-                at_capacity: accounts
+                at_capacity: accounts.iter().filter(|a| at_cap(a)).count(),
+                selectable_under_cap: accounts
                     .iter()
-                    .filter(|a| {
-                        a.max_concurrent.is_some_and(|cap| {
-                            inflight::live_count(&root, &provider, &a.name) >= cap
-                        })
-                    })
+                    .filter(|a| a.selectable() && !at_cap(a))
                     .count(),
+                unreserved_slots: super::reservation::capped_slots(&root, &provider, &accounts)
+                    .map(|(slots, in_flight)| {
+                        slots
+                            .saturating_sub(in_flight)
+                            .saturating_sub(super::reservation::live_count(&root, &provider))
+                    }),
                 unverifiable: count(Ineligible::Unverifiable),
                 unreadable,
                 insecure_permissions: accounts

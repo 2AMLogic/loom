@@ -115,6 +115,10 @@ pub use stall::{stall_hours, MERGE_SEQUENCE_STALL_ENV};
 #[path = "merge_sequence_overlap.rs"]
 pub mod overlap;
 
+// Aged bare holds for Champion's operator digest (#17035).
+#[path = "merge_sequence_aged.rs"]
+pub mod aged;
+
 // Ready-first ordering and the not-ready release (#10371).
 #[path = "merge_sequence_ready.rs"]
 pub mod ready;
@@ -152,10 +156,7 @@ pub const SOURCE_PASS: &str = "pass";
 /// Is this pass enabled? See [`MERGE_SEQUENCE_ENABLED_ENV`].
 #[must_use]
 pub fn merge_sequence_enabled() -> bool {
-    match std::env::var(MERGE_SEQUENCE_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(MERGE_SEQUENCE_ENABLED_ENV)
 }
 
 /// The soft-hold expiry bound, in hours.
@@ -608,11 +609,6 @@ pub const REPLAN_NOTE_BODY: &str =
      <!-- loom:sequence replanned -->\n\n\
      ---\n\
      *Automated by loom-daemon claim reconciliation (#9686)*";
-
-/// The repair-deferral marker: written by the review-conflict pass when a
-/// base conflict is deferred behind an open predecessor instead of flagged.
-pub const DEFER_REPAIR_MARKER_FMT: &str =
-    "<!-- loom:sequence defer-repair plan=%PLAN% pred=%PRED% -->";
 
 /// The deferral comment body.
 #[must_use]

@@ -303,7 +303,7 @@ fn parse_only(text: &str) -> String {
     extract(
         &Input {
             body: text.to_string(),
-            comments: Vec::new(),
+            ..Input::default()
         },
         BOT_LOGIN,
     )
@@ -558,6 +558,7 @@ fn ported_extract_refs_diverges_from_the_retired_shell_only_in_known_ways() {
                     ..Comment::default()
                 })
                 .collect(),
+            ..Input::default()
         };
         let rust = extract(&input, &case.bot_login);
 

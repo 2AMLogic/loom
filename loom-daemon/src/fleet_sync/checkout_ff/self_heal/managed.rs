@@ -3,14 +3,16 @@
 //!
 //! # Why `installed_files` alone is not enough
 //!
-//! `installed_files` is written by the installer and never by a resync
-//! (`resync-installed.sh` leaves it to the installer). Every file a later
-//! release adds is therefore missing from it until the next full install: a
-//! new `.loom/scripts/tests/*.sh`, a new `.loom/docs/*.md`, and most of the
-//! `.agents/skills/loom-*/SKILL.md` mirror. A stranded `chore: resync installed
-//! Loom surfaces` commit always touches some of them, so a classifier that
-//! read `installed_files` only left every such commit alone, and the
-//! checkouts stayed `diverged` for days (loom-worker-1/2/3, 2026-10-15).
+//! `resync-installed.sh` never adds to `installed_files`. The installer writes
+//! it, and so does the daemon's payload resync, which records the payload
+//! files it writes (#10717, [`crate::init::payload`]). In a workspace that
+//! script resynced, or one that predates #10717, every file a later release
+//! added is therefore still missing from it: a new `.loom/scripts/tests/*.sh`,
+//! a new `.loom/docs/*.md`, and most of the `.agents/skills/loom-*/SKILL.md`
+//! mirror. A stranded `chore: resync installed Loom surfaces` commit from such
+//! a workspace touches some of them, so a classifier that read
+//! `installed_files` only left every such commit alone, and the checkouts
+//! stayed `diverged` for days (loom-worker-1/2/3, 2026-10-15).
 //!
 //! A path is Loom's here only when the payload embedded in this binary ships
 //! a file at that destination. The resync never touches a file with no
@@ -70,8 +72,9 @@ fn pinned(path: &str, pins: &[String]) -> bool {
     })
 }
 
-/// Every destination the embedded payload ships a file at. `None` when the
-/// payload cannot be staged: nothing is then owned beyond `installed_files`.
+/// Destinations the embedded payload ships and owns outright. A settings or
+/// labels file that Loom merges with repo content stays under repo control.
+/// `None` when the payload cannot be staged.
 fn shipped() -> Option<&'static BTreeSet<String>> {
     static SHIPPED: OnceLock<Option<BTreeSet<String>>> = OnceLock::new();
     SHIPPED
@@ -87,7 +90,14 @@ fn shipped() -> Option<&'static BTreeSet<String>> {
                 std::fs::write(file, "").ok()?;
             }
             let diff = materialize_with(&payload, dest.path()).ok()?;
-            Some(diff.added.iter().chain(&diff.changed).cloned().collect())
+            Some(
+                diff.added
+                    .iter()
+                    .chain(&diff.changed)
+                    .filter(|p| crate::init::payload::surfaces::records_ownership(p))
+                    .cloned()
+                    .collect(),
+            )
         })
         .as_ref()
 }
@@ -151,11 +161,7 @@ pub(super) fn opencode_schema_only(working: &str, head: &str) -> bool {
 /// hourly, and a checkout it keeps current is never behind for long. Days-old
 /// detached checkouts are the ones this is for.
 pub(super) fn detached_after() -> Duration {
-    let minutes = std::env::var(DETACHED_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(DEFAULT_DETACHED_MINUTES);
+    let minutes = crate::env_flag::env_positive(DETACHED_ENV).unwrap_or(DEFAULT_DETACHED_MINUTES);
     Duration::from_secs(minutes * 60)
 }
 
@@ -191,6 +197,8 @@ mod tests {
             ".agents/skills/loom-custom/SKILL.md",
             ".loom/config.json",
             ".claude/settings.json",
+            ".agents/hooks.json",
+            ".github/labels.yml",
             ".github/workflows/ci.yml",
             "CLAUDE.md",
             "src/lib.rs",

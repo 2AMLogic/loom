@@ -1,7 +1,10 @@
 //! Host session adapter boundary. No worker-controlled filesystem export paths.
 use super::*;
+use crate::session_exec::{run_with_admission, CodexAdmission};
 
 pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
+    // Bind the admission before a private launch wraps the Codex command.
+    let admission = CodexAdmission::new(&args.command);
     let root = std::env::var_os("LOOM_WORKSPACE")
         .map(PathBuf::from)
         .or_else(|| {
@@ -31,17 +34,17 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
             roots.push(machine);
         }
     }
-    let host = |mut args: crate::session_exec::HostArgs| {
+    let host = |mut args: crate::session_exec::HostArgs, admission| {
         if leased {
             bail!("a private account lease was inherited but this session is not a configured private clone; refusing a non-private launch");
         }
         if let Some((root, config)) = session_for_container(&roots, &args.container) {
             authorize_unleased(&mut args, &root, &config, &forge_auth::ExecAuth::resolve);
         }
-        crate::session_exec::run_host(args)
+        run_with_admission(args, admission)
     };
     let (Some(root), Some(name)) = (root, name) else {
-        return host(args);
+        return host(args, admission);
     };
     let private_profile = std::env::var_os("CODEX_HOME")
         .or_else(|| std::env::var_os("LOOM_CODEX_HOME"))
@@ -49,21 +52,24 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
     if private_profile.as_ref().is_some_and(|profile| {
         state_dir(profile).is_ok_and(|dir| !dir.join("workspace.json").exists())
     }) {
-        return host(args);
+        return host(args, admission);
     }
     if !configured(&root, &name)? {
-        return host(args);
+        return host(args, admission);
     }
     let (config, dir) = lifecycle::resolve(&root, &name)?;
-    let selection = if std::env::var_os("LOOM_PRIVATE_LEASE_FD").is_none() {
+    let selection = if !leased {
+        // The manual, unleased path launches on the account it resolved and
+        // no other: a busy named seat refuses with its own reason, never a
+        // different seat a pool walk would hand back (#14627).
         Some(
-            dispatch::Selection::prepare(
+            dispatch::Selection::prepare_named(
                 &root,
-                "codex",
-                None,
+                &config,
                 JobKind::Role,
                 None,
                 &format!("manual-{}", uuid::Uuid::new_v4()),
+                dispatch::ForgeNeed::of_role(&std::env::var("LOOM_ROLE").unwrap_or_default()),
             )?
             .context("private profile was not selected")?,
         )
@@ -77,7 +83,14 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
         .as_ref()
         .or_else(|| selection.as_ref().and_then(|s| s.lease()))
         .context("private dispatch has no owned account lease")?;
-    let job = lease::read(&dir)?.context("private dispatch lost its durable job identity")?;
+    if lease.dir != dir
+        || selection
+            .as_ref()
+            .is_some_and(|selection| selection.name != config.account)
+    {
+        bail!("{}", dispatch::WRONG_ACCOUNT);
+    }
+    let job = lease::read(&lease.dir)?.context("private dispatch lost its durable job identity")?;
     // The clone this job was prepared in, from the durable job the lease owns:
     // an empty repository is the legacy primary, anything else must still be a
     // registered clone of this account or the launch is refused.
@@ -135,7 +148,7 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
     if let Some(selection) = &selection {
         selection.spawned();
     }
-    let result = crate::session_exec::run_host(args);
+    let result = run_with_admission(args, admission);
     finished.store(true, std::sync::atomic::Ordering::Release);
     let _ = monitor.join();
     let outcome = match &result {
@@ -262,6 +275,7 @@ const FORWARDED_CONTEXT: &[&str] = &[
     "LOOM_SWEEP_LEASE_RENEW_DISPATCHED",
     "LOOM_LEASE_HOST_ID",
     "LOOM_LEASE_PUBLISH_HOSTNAME",
+    "LOOM_MERGE_QUEUE_BROKER_REQUIRED",
     "GIT_AUTHOR_NAME",
     "GIT_AUTHOR_EMAIL",
     "GIT_COMMITTER_NAME",
@@ -287,6 +301,9 @@ fn child_env(
         "LOOM_RUNTIME=codex".into(),
         "LOOM_PRIVATE_WORKSPACE=1".into(),
         "CARGO_INCREMENTAL=0".into(),
+        // Set on the host's Docker exec so a baked worker from before the
+        // migration also passes the cache-volume path to its child.
+        UV_PROJECT_ENV.into(),
         format!("LOOM_ACCOUNT_NAME={}", config.account),
         "LOOM_ACCOUNT_PROVIDER=codex".into(),
     ];
@@ -302,9 +319,34 @@ fn child_env(
             }
         }
     }
+    // #17083: the pick journal the dispatcher's process names crosses as the
+    // container's own copy of that file. Its name is the data identity; the
+    // host path stays here, and the session transport drains the copy back.
+    for item in input {
+        if let Some(host) = item
+            .strip_prefix(crate::observability::pick_journal::PICK_JOURNAL_ENV)
+            .and_then(|rest| rest.strip_prefix('='))
+        {
+            env.extend(crate::session_exec::journal_relay::container_entry(host));
+        }
+    }
     if let Some(issue) = job.issue {
         env.push(format!("LOOM_PRIVATE_ISSUE={issue}"));
     }
+    // #17174: the step's scratch directory on the seat's cache volume, which
+    // the worker creates and points the step's `TMPDIR` at. An older image
+    // ignores the name and runs as before on the container's own temp base,
+    // so this is a Loom name, never `TMPDIR` itself: a `TMPDIR` naming a
+    // directory nobody created would fail every `mktemp` in the step.
+    let role = input
+        .iter()
+        .find_map(|item| item.strip_prefix("LOOM_ROLE="));
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    env.push(format!(
+        "{}={}",
+        seat_reclaim::STEP_SCRATCH_ENV,
+        seat_reclaim::step_scratch_dir(role, job.issue, &id[..8])
+    ));
     // Forced guard policy and the bound control identity. Both are set by this
     // host on the container process itself, so no worker-writable configuration
     // tier can weaken a guard category and no in-container process can forge
@@ -348,8 +390,10 @@ mod tests {
             volume: "v".into(),
             profile: "/host/profile".into(),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
+            mirror_binds: Vec::new(),
         };
         let job = lease::Job {
             owner: "sweep-7".into(),
@@ -370,6 +414,7 @@ mod tests {
                 "LOOM_RUN_JOB_HOST=host".into(),
                 "LOOM_ROLE=guide".into(),
                 "LOOM_WORK_ORIGIN=autonomous".into(),
+                "UV_PROJECT_ENVIRONMENT=/host/venv".into(),
             ],
             &config,
             &job,
@@ -385,6 +430,16 @@ mod tests {
         // come from the host lease, never from caller-supplied environment.
         assert!(env.contains(&format!("LOOM_PRIVATE_CONTROL={}", "b".repeat(64))));
         assert!(env.contains(&"LOOM_PRIVATE_BASE_REVISION=".to_string()));
+        // The older worker inherits the Docker exec environment. The host
+        // must supply the pin even if the seat's image still defaults to /tmp.
+        let mut args = host_args(REPO);
+        args.container = job.container_id.clone();
+        args.env = env.clone();
+        let command = crate::session_exec::exec_command(&args, "id-1");
+        let argv = command.get_args().collect::<Vec<_>>();
+        assert!(argv.windows(2).any(|pair| {
+            pair[0] == "--env" && pair[1] == "UV_PROJECT_ENVIRONMENT=/workspace/cache/uv-venv"
+        }));
         assert!(!env
             .iter()
             .any(|v| v.contains("/host/") || v.starts_with("LOOM_RUN_JOB")));
@@ -407,8 +462,10 @@ mod tests {
             volume: "v".into(),
             profile: "/host/profile".into(),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
+            mirror_binds: Vec::new(),
         };
         let job = lease::Job {
             owner: "step-builder-20-1".into(),
@@ -427,6 +484,7 @@ mod tests {
             "LOOM_SWEEP_LEASE_RENEW_DISPATCHED=20",
             "LOOM_LEASE_HOST_ID=fleet-host-7",
             "LOOM_LEASE_PUBLISH_HOSTNAME=1",
+            "LOOM_MERGE_QUEUE_BROKER_REQUIRED=acme/repo",
             "GIT_AUTHOR_NAME=fleet-bot[bot]",
             "GIT_AUTHOR_EMAIL=1+fleet-bot[bot]@users.noreply.example.invalid",
             "GIT_COMMITTER_NAME=fleet-bot[bot]",
@@ -451,9 +509,119 @@ mod tests {
         for item in dropped {
             assert!(!env.contains(&item.to_string()), "{item} must not be carried");
         }
+        // #17083: the pick journal crosses as the container's own copy of the
+        // file, named for the file alone — never as the host's path.
+        assert!(
+            env.contains(&"LOOM_PICK_JOURNAL=/tmp/loom-pick-journal/journal".to_string()),
+            "{env:?}"
+        );
         // The value rule covers the new names too.
         let bad = ["GIT_AUTHOR_NAME=a\nb".to_string()];
         assert!(child_env(&bad, &config, &job, &config.primary(), &no_auth()).is_err());
+    }
+
+    /// #17174: a private-clone exec names the step a scratch directory on the
+    /// seat's cache volume — shaped so the idle seat pass reclaims a leftover
+    /// — carrying the job's role and issue, and never naming one twice.
+    #[test]
+    fn child_env_names_a_per_step_scratch_dir_on_the_seat_volume() {
+        let config = github_config("https://github.com/acme/widget");
+        let job = |issue: Option<u64>| lease::Job {
+            owner: "step-builder-17174-1".into(),
+            kind: JobKind::Sweep,
+            issue,
+            branch: None,
+            container_id: "a".repeat(64),
+            base_revision: "b".repeat(40),
+            host_pid: 1,
+            control: "c".repeat(64),
+            repository: String::new(),
+        };
+        let scratch = |input: &[&str], issue: Option<u64>| {
+            let input: Vec<String> = input.iter().map(|v| (*v).to_string()).collect();
+            let env =
+                child_env(&input, &config, &job(issue), &config.primary(), &no_auth()).unwrap();
+            env.into_iter()
+                .filter(|v| v.starts_with(&format!("{}=", seat_reclaim::STEP_SCRATCH_ENV)))
+                .map(|v| v.split_once('=').unwrap().1.to_owned())
+                .collect::<Vec<_>>()
+        };
+        let named = scratch(&["LOOM_ROLE=builder"], Some(17174));
+        assert_eq!(named.len(), 1, "{named:?}");
+        assert!(named[0].starts_with("/workspace/cache/builder-17174."), "{named:?}");
+        assert!(
+            seat_reclaim::is_step_scratch_dir(
+                crate::tokens_pool::private_workspace::CACHE,
+                &named[0]
+            ),
+            "{}",
+            named[0]
+        );
+        assert_ne!(named, scratch(&["LOOM_ROLE=builder"], Some(17174)), "each exec names its own");
+        // A role tick without an issue, a launch without a role, and a role
+        // that is not a plain identifier each still name a step-scratch shape.
+        for (input, issue, prefix) in [
+            (&["LOOM_ROLE=judge"][..], None, "/workspace/cache/judge-0."),
+            (&[][..], Some(7), "/workspace/cache/step-7."),
+            (
+                &["LOOM_ROLE=sweep-lifecycle"][..],
+                Some(9),
+                "/workspace/cache/sweep_lifecycle-9.",
+            ),
+        ] {
+            let named = scratch(input, issue);
+            assert_eq!(named.len(), 1, "{named:?}");
+            assert!(named[0].starts_with(prefix), "{named:?} does not start with {prefix}");
+            assert!(seat_reclaim::is_step_scratch_dir(
+                crate::tokens_pool::private_workspace::CACHE,
+                &named[0]
+            ));
+        }
+    }
+
+    /// #17083: the pick journal crosses a private clone as the container's
+    /// own copy — the file's name under the container's directory, whatever
+    /// the host's temp base is — and a value that is not an absolute path to
+    /// a plain file name crosses not at all, rather than as itself.
+    #[test]
+    fn child_env_names_the_pick_journal_copy_and_never_the_host_path() {
+        let config = github_config("https://github.com/acme/widget");
+        let job = lease::Job {
+            owner: "step-judge-17083-1".into(),
+            kind: JobKind::Sweep,
+            issue: Some(17083),
+            branch: None,
+            container_id: "a".repeat(64),
+            base_revision: "b".repeat(40),
+            host_pid: 1,
+            control: "c".repeat(64),
+            repository: String::new(),
+        };
+        let journal = |input: &[&str]| {
+            let input: Vec<String> = input.iter().map(|v| (*v).to_string()).collect();
+            let env = child_env(&input, &config, &job, &config.primary(), &no_auth()).unwrap();
+            env.into_iter()
+                .filter(|v| v.starts_with("LOOM_PICK_JOURNAL="))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            journal(&[
+                "LOOM_PICK_JOURNAL=/var/folders/ab/T/loom-pick-journal/step-6f1-17083.jsonl"
+            ]),
+            ["LOOM_PICK_JOURNAL=/tmp/loom-pick-journal/step-6f1-17083.jsonl"]
+        );
+        assert_eq!(
+            journal(&["LOOM_PICK_JOURNAL=/tmp/loom-pick-journal/judge-1.jsonl"]),
+            ["LOOM_PICK_JOURNAL=/tmp/loom-pick-journal/judge-1.jsonl"]
+        );
+        for unusable in [
+            "LOOM_PICK_JOURNAL=",
+            "LOOM_PICK_JOURNAL=relative.jsonl",
+            "LOOM_PICK_JOURNAL=/host/j/.hidden",
+            "LOOM_PICK_JOURNAL=/host/j/no\u{1}te.jsonl",
+        ] {
+            assert!(journal(&[unusable]).is_empty(), "{unusable:?}");
+        }
     }
 
     /// The launch environment names the SELECTED clone and its repository, so
@@ -473,8 +641,10 @@ mod tests {
             volume: "v".into(),
             profile: "/host/profile".into(),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
+            mirror_binds: Vec::new(),
         };
         let id = identify("https://example.invalid/o/second").unwrap();
         config.repositories.push(Registered {
@@ -516,8 +686,10 @@ mod tests {
             volume: "v".into(),
             profile: "/host/profile".into(),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
+            mirror_binds: Vec::new(),
         }
     }
 
@@ -529,6 +701,7 @@ mod tests {
             env: vec!["LOOM_WORKSPACE=/workspace/repo".into()],
             child_env: vec![],
             stderr_file: None,
+            codex_stdout_id: None,
             command: vec!["codex".into(), "exec".into()],
         }
     }
@@ -546,6 +719,11 @@ mod tests {
         let stale = forge_auth::published_owner_workspace(owner);
         let fresh_dir =
             crate::credential_preflight::github_app_gh_config_dir_for_owner(primary.path(), owner);
+        let stale_dir =
+            crate::credential_preflight::github_app_gh_config_dir_for_owner(stale.path(), owner);
+        let stale_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        forge_auth::stamp_hosts_yml(&stale_dir, stale_time);
+        forge_auth::stamp_hosts_yml(&fresh_dir, stale_time + std::time::Duration::from_secs(60));
         let checkout = primary.path().as_os_str().to_owned();
         let seen = std::cell::RefCell::new(None);
         let resolve = |root: &Path, repository: &str| {
@@ -654,8 +832,10 @@ mod tests {
             volume: "v".into(),
             profile: "/host/profile".into(),
             gh_config: None,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
+            mirror_binds: Vec::new(),
         };
         let job = lease::Job {
             owner: "o".into(),

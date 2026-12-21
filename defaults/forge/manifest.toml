@@ -11,7 +11,7 @@
 # Nothing here makes a forge call.
 
 schema_version = 1
-inventory_source = "rjwalters/loom#9769"
+inventory_source = "2AMLogic/loom#9769"
 
 # The commit epic #9769's source enumeration was verified against. Raise it
 # (and re-verify the rows) when the enumeration is refreshed.
@@ -42,7 +42,6 @@ target = "GitLab 17.x (no adapter; recorded for completeness)"
 daemon-forge = "loom-daemon forge transport, caching, identity and quota (loom-daemon/src/forge_*, rate_limit_breaker, credential_preflight)"
 daemon-sweep = "sweep dispatch, claims, leases and reconciliation (loom-daemon/src/sweep_registry, claim_reconciliation, work_finder)"
 daemon-landing = "guarded merge and landing safety (loom-daemon/src/merge_pr)"
-daemon-ci-telemetry = "CI run/job/log ingestion (loom-daemon/src/ci_telemetry)"
 daemon-fleet = "fleet state, workers and fleet-config proposals (loom-daemon/src/fleet*, fleet_store)"
 daemon-delivery = "release resolution, artifact fetch and self-update (loom-daemon/src/release_*, auto_update, daemon_update)"
 daemon-cli = "loom-daemon CLI subcommand handlers (loom-daemon/src/cli)"

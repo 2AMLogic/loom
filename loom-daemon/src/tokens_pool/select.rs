@@ -80,8 +80,9 @@ fn is_healthy_status(status: &str) -> bool {
 /// retry.
 ///
 /// `exhausted` (a hit weekly/monthly ceiling) is unconditional — it comes
-/// straight from a probe's own 7d-utilization reading, not from
-/// `.bad_tokens`, so there is nothing further to check: handing it out
+/// from a probe's 7d-utilization reading or a carried prior row, not from
+/// `.bad_tokens`. The writer bounds header-less 2xx / `unknown` carry-forward;
+/// this selector does not check its reset. Handing an exhausted account out
 /// "because the pool would otherwise be empty" does not produce a working
 /// spawn, it produces a spawn that burns its retry budget and dies.
 ///
@@ -143,6 +144,9 @@ pub struct SelectedToken {
     /// with no manifest row at all — a hand-provisioned pool never had one
     /// to carry, so this is never fabricated (issue #5609).
     pub upstream_id: Option<String>,
+    /// Whether `tokens.cacheAffinity` matched its preferred account (`Some(true)`),
+    /// missed (`Some(false)`), or was inert/pinned (`None`).
+    pub cache_affinity_hit: Option<bool>,
 }
 
 /// No tokens available — bootstrap has not been run, or all are bad.
@@ -605,7 +609,7 @@ fn shadowed_shared_pool_hint(tokens_dir: &Path) -> String {
     )
 }
 
-fn read_token_file(path: &Path) -> std::io::Result<String> {
+pub(crate) fn read_token_file(path: &Path) -> std::io::Result<String> {
     let raw = std::fs::read_to_string(path)?;
     Ok(raw.split_whitespace().collect::<Vec<_>>().join(""))
 }
@@ -913,6 +917,7 @@ fn collect_ranked_candidates(
             key,
             mode: "ranked",
             upstream_id,
+            cache_affinity_hit: None,
         });
         if let Some(cap) = cap {
             if out.len() >= cap {
@@ -1065,6 +1070,7 @@ fn try_allowlist(
             // available — `exclude` already strips non-Claude names before
             // this function ever sees them, so no filtering happens here.
             upstream_id: None,
+            cache_affinity_hit: None,
         });
     }
     None
@@ -1108,6 +1114,7 @@ fn try_random(
             mode: "random",
             // Patched by the caller (`select_token`) — see `try_allowlist`.
             upstream_id: None,
+            cache_affinity_hit: None,
         });
     }
     None
@@ -1212,6 +1219,16 @@ pub fn select_token_for_model_and_role(
     model: Option<&str>,
     role: Option<&str>,
 ) -> Result<SelectedToken, EmptyTokenPoolError> {
+    select_for_model_and_role(workspace, rng, model, role, true)
+}
+
+fn select_for_model_and_role(
+    workspace: &Path,
+    rng: Option<&mut Rng>,
+    model: Option<&str>,
+    role: Option<&str>,
+    record: bool,
+) -> Result<SelectedToken, EmptyTokenPoolError> {
     let model_class = match model.map(str::trim).filter(|m| !m.is_empty()) {
         Some(raw) => match super::bad_tokens::model_class_of(raw) {
             Some(class) => Some(class),
@@ -1225,7 +1242,7 @@ pub fn select_token_for_model_and_role(
         },
         None => None,
     };
-    select_token_for_class_and_role(workspace, rng, model_class.as_deref(), role)
+    select_for_class_and_role(workspace, rng, model_class.as_deref(), role, record)
 }
 
 /// The combined entry point both narrowings flow through: `model_class`
@@ -1244,13 +1261,115 @@ pub fn select_token_for_class_and_role(
     model_class: Option<&str>,
     role: Option<&str>,
 ) -> Result<SelectedToken, EmptyTokenPoolError> {
+    select_for_class_and_role(workspace, rng, model_class, role, true)
+}
+
+fn select_for_class_and_role(
+    workspace: &Path,
+    rng: Option<&mut Rng>,
+    model_class: Option<&str>,
+    role: Option<&str>,
+    record: bool,
+) -> Result<SelectedToken, EmptyTokenPoolError> {
     let tokens_dir = resolve_tokens_dir(workspace);
     let affinity = Affinity::resolve(workspace, &tokens_dir, role);
-    let selected = select_inner(workspace, &tokens_dir, rng, model_class, &affinity)?;
+    let mut selected = select_inner(workspace, &tokens_dir, rng, model_class, &affinity)?;
+    if affinity.is_enabled() {
+        selected.cache_affinity_hit = Some(affinity.preferred() == Some(selected.name.as_str()));
+    }
     // Record only after a token is actually in hand, so a failed selection
     // never rewrites the key and steals the next spawn's cache hit.
-    affinity.record(&tokens_dir, &selected.name);
+    if record {
+        affinity.record(&tokens_dir, &selected.name);
+    }
     Ok(selected)
+}
+
+/// The inputs of the one `tokens select` that draws a Claude launch's seat
+/// (#15975): `spawn-claude.sh`'s launch-time call and the launcher's own draw
+/// both build this, so the two cannot drift apart in what they ask for.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LaunchSeatRequest<'a> {
+    /// Raw model alias or pinned ID this launch will run (`--model`, issue
+    /// #8058), narrowing the `.bad_tokens` skip to that model's class.
+    pub model: Option<&'a str>,
+    /// The spawning role (`LOOM_ROLE`), the prompt-cache affinity key's
+    /// second half (issue #8146).
+    pub role: Option<&'a str>,
+    /// `--pin-account` (issue #14981): the one Claude account a session
+    /// resume may run in; `None` selects as usual.
+    pub pin_account: Option<&'a str>,
+    /// `--auto-unpin`: clear a pinned allowlist first when every pinned
+    /// account has hit the failure-count threshold.
+    pub auto_unpin: bool,
+    /// A draw made only to learn which seat would run (the command check).
+    /// It leaves the affinity key alone; the launch that really runs on the
+    /// seat commits it, through the `pin_account` path below.
+    pub probe: bool,
+}
+
+/// Select the Claude seat a launch will run on, exactly as `tokens select`
+/// does for `spawn-claude.sh` (#15975): the launcher's own draw and the
+/// adapter's `tokens select` both come through here, so the two cannot drift
+/// apart in what they ask the pool for.
+///
+/// In the adapter's order:
+///
+/// - **`auto_unpin`** (#4228): when every account on the allowlist has reached
+///   the consecutive-failure threshold, the pin is cleared and the counters
+///   reset, so an operator pin cannot trap the spawner on a set of exhausted
+///   accounts. Its advisory is printed to stderr, never treated as a failure.
+/// - **Routine `.bad_tokens` hygiene** (#4643): best effort — a cleanup
+///   failure never blocks a spawn, and `is_bad` already ignores aged-out
+///   entries, so this only bounds the file.
+/// - **`pin_account`** (#14981) replaces the draw with one named account and
+///   fails closed when it cannot be used; it never falls back to another.
+/// - Otherwise two orthogonal narrowings in one call: `model` (#8058) narrows
+///   the `.bad_tokens` skip to one model class — `None` or an unrecognized
+///   model degrades to account-wide, never an error — and `role` (#8146) only
+///   ever *reorders* accounts the tiers already found eligible. Both `None`
+///   is bit-for-bit [`select_token`].
+///
+/// # Errors
+/// [`EmptyTokenPoolError`] when no account can be honoured — an empty pool,
+/// every account bad for the requested class, or a `pin_account` that cannot
+/// be used (never a fallback to another account).
+pub fn select_launch_seat(
+    workspace: &Path,
+    request: LaunchSeatRequest<'_>,
+) -> Result<SelectedToken, EmptyTokenPoolError> {
+    if request.auto_unpin {
+        if let Some(msg) = super::maybe_auto_unpin(workspace) {
+            eprintln!("{msg}");
+        }
+    }
+    let _ = super::bad_tokens::cleanup_bad_tokens(
+        workspace,
+        super::bad_tokens::DEFAULT_CLEANUP_MAX_AGE_SECS,
+    );
+    match request.pin_account {
+        Some(pin) => {
+            let class = request
+                .model
+                .and_then(|m| super::bad_tokens::model_class_of(m.trim()));
+            let mut selected = select_pinned_token(workspace, pin, class.as_deref())?;
+            // The launch that really runs on the pinned seat owns the
+            // affinity key: measure the hit against it and commit it.
+            let tokens_dir = resolve_tokens_dir(workspace);
+            let affinity = Affinity::resolve(workspace, &tokens_dir, request.role);
+            if affinity.is_enabled() && selected.cache_affinity_hit.is_none() {
+                selected.cache_affinity_hit =
+                    Some(affinity.preferred() == Some(selected.name.as_str()));
+            }
+            if !request.probe {
+                affinity.record(&tokens_dir, &selected.name);
+            }
+            Ok(selected)
+        }
+        None => {
+            select_for_model_and_role(workspace, None, request.model, request.role, !request.probe)
+        }
+    }
 }
 
 /// The 3-tier algorithm proper. Split out of
@@ -1398,8 +1517,13 @@ fn select_inner(
 mod tests;
 
 /// Integration tests for the cache-affinity preference tier (#8146). A sibling
-/// of [`tests`] rather than a section of it: that file is over the file-size
-/// ratchet, so new tests go in a new module instead of growing it.
+/// of [`tests`] rather than a section of it.
 #[cfg(test)]
 #[path = "select_affinity_tests.rs"]
 mod affinity_tests;
+
+/// Account-pinned selection for a session resume (#14981). A child module so
+/// it reuses this file's private eligibility helpers.
+#[path = "select_pin.rs"]
+mod pin;
+pub use pin::select_pinned_token;

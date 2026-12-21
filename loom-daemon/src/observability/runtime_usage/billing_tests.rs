@@ -111,3 +111,69 @@ fn a_run_without_billing_states_unknown_on_its_usage_span() {
     assert_eq!(spans[0].attributes["llm.billing"], "unknown");
     assert!(!spans[0].attributes.contains_key("llm.credential.kind"));
 }
+
+/// #15291/#15418: the seat on a run reaches its execution usage span, for
+/// every pooled runtime; two runs on different seats, or a run without one,
+/// leave the usage span without one. Codex keeps its alias beside it.
+#[test]
+fn a_runs_seat_reaches_its_usage_span_only_when_unambiguous() {
+    use crate::observability::llm_account::{CODEX_KEY, KEY};
+    /// One execution's runs: `(runtime, the seat each run resolved, the seat
+    /// its usage span should name)`.
+    type Runs<'a> = (&'a str, &'a [Option<&'a str>], Option<&'a str>);
+    let seats: [Runs; 7] = [
+        ("codex", &[Some("agent-2")], Some("agent-2")),
+        ("codex", &[Some("agent-2"), Some("agent-2")], Some("agent-2")),
+        ("codex", &[Some("agent-2"), Some("agent-3")], None),
+        ("codex", &[None], None),
+        ("claude", &[Some("agent-2")], Some("agent-2")),
+        ("claude", &[Some("agent-2"), None], None),
+        ("opencode", &[Some("zai-seat-7")], Some("zai-seat-7")),
+    ];
+    for (i, (runtime, runs, expected)) in seats.iter().enumerate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let execution = format!("sweep-seat-{i}");
+        let store = TraceStore::new(tmp.path());
+        let saved = store.load_or_create(tmp.path(), &execution).unwrap();
+        let journal = Journal::for_context(&store.path(tmp.path(), &execution));
+        let t0 = Utc::now() - Duration::minutes(30);
+        for (n, seat) in runs.iter().enumerate() {
+            let mut attributes = TraceAttributes::new();
+            crate::observability::llm_account::stamp(&mut attributes, runtime, *seat);
+            let started = t0 + Duration::minutes(n as i64 * 5);
+            let run = journal
+                .start(
+                    saved.context.child(),
+                    Some(&saved.context),
+                    SpanName::RuntimeRun,
+                    started,
+                    attributes,
+                )
+                .unwrap();
+            journal
+                .finish(
+                    &run,
+                    started + Duration::minutes(4),
+                    SpanStatus::Ok,
+                    TraceAttributes::new(),
+                )
+                .unwrap();
+        }
+        let window = (Utc::now() - Duration::hours(1), Utc::now());
+        let spans =
+            journal_usage(tmp.path(), &execution, window, Some(&[row()]), Some(runtime)).unwrap();
+        assert!(!spans.is_empty());
+        for span in &spans {
+            assert_eq!(
+                span.attributes.get(KEY).map(String::as_str),
+                *expected,
+                "{runtime} {runs:?}"
+            );
+            assert_eq!(
+                span.attributes.get(CODEX_KEY).map(String::as_str),
+                (*runtime == "codex").then_some(*expected).flatten(),
+                "{runtime} {runs:?}"
+            );
+        }
+    }
+}

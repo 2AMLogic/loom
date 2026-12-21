@@ -1,4 +1,5 @@
 use super::*;
+use crate::env_test_support::EnvGuard;
 use crate::sweep_registry::test_support::*;
 use serial_test::serial;
 use std::os::unix::fs::PermissionsExt;
@@ -13,32 +14,6 @@ use tempfile::tempdir;
 // local copy this alias replaced cleared only the global var, never the per-role
 // `LOOM_RUNTIME_<ROLE>` pin that decides the same binding (#9360).
 use crate::runtime_selection_test_support::ClearedRuntimeSelectionEnv as ClearedLoomRuntimeEnv;
-
-/// As [`ClearedLoomRuntimeEnv`] but for `GH_CONFIG_DIR` (#6529): the test
-/// process — or a PREVIOUS test in this same `#[serial]` suite — may
-/// itself have a `GH_CONFIG_DIR` set, which would otherwise leak into a
-/// spawned fixture child's environment and make the "unregistered root
-/// leaves GH_CONFIG_DIR untouched" test below observe an ambient value
-/// instead of a genuine absence. Mirrors `role_runner::tests::
-/// ClearedGhConfigDirEnv`, added for the same reason by #5522.
-struct ClearedGhConfigDirEnv(Option<String>);
-
-impl ClearedGhConfigDirEnv {
-    fn new() -> Self {
-        let prior = std::env::var("GH_CONFIG_DIR").ok();
-        std::env::remove_var("GH_CONFIG_DIR");
-        Self(prior)
-    }
-}
-
-impl Drop for ClearedGhConfigDirEnv {
-    fn drop(&mut self) {
-        match self.0.take() {
-            Some(v) => std::env::set_var("GH_CONFIG_DIR", v),
-            None => std::env::remove_var("GH_CONFIG_DIR"),
-        }
-    }
-}
 
 #[test]
 #[serial]
@@ -314,7 +289,7 @@ fn dispatch_yields_claim_then_verify_order_tie_break_when_a_peer_lease_is_earlie
              {gh_calls}"
     );
     assert!(
-        gh_calls.contains("loom:lease-yield"),
+        posted_lease_yield(&gh_calls),
         "a standdown annotation must be posted when yielding; gh log: {gh_calls}"
     );
 
@@ -408,7 +383,7 @@ fn dispatch_proceeds_when_this_sweeps_own_lease_is_the_earliest() {
 
     let gh_calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
     assert!(
-        !gh_calls.contains("loom:lease-yield"),
+        !posted_lease_yield(&gh_calls),
         "a winning tie-break must never post a standdown annotation; gh log: {gh_calls}"
     );
 
@@ -799,7 +774,7 @@ fn dispatch_forwards_owner_gh_config_dir_for_a_registered_root() {
 #[test]
 #[serial]
 fn dispatch_leaves_gh_config_dir_untouched_for_an_unregistered_root() {
-    let _env_guard = ClearedGhConfigDirEnv::new();
+    let _env_guard = EnvGuard::clear(&["GH_CONFIG_DIR"]);
     let dir = tempdir().unwrap();
     crate::credential_preflight::clear_owner_root_registry();
 
@@ -2324,19 +2299,18 @@ fn resolve_dispatch_backoff_config_env_overrides() {
     assert_eq!(resolved.max, Duration::from_secs(30), "max clamped up to base");
 }
 
-/// Config-file parsing of `autonomous.workFinder.dispatchBackoff` (#4485),
-/// including the all-`None` (absent block) case that preserves env/default
-/// resolution for repos that never configure it.
+/// Config-file resolution of `autonomous.workFinder.dispatchBackoff` (#4485):
+/// the resolver folds a configured block in, knob for knob, and an absent
+/// block leaves the shipped defaults — the case for every repo that never
+/// configures it.
 #[test]
 #[serial]
-fn read_dispatch_backoff_file_config_parses_block() {
-    for var in [
+fn resolve_dispatch_backoff_config_reads_block() {
+    let _env = EnvGuard::clear(&[
         DISPATCH_BACKOFF_ENABLE_ENV,
         DISPATCH_BACKOFF_BASE_ENV,
         DISPATCH_BACKOFF_MAX_ENV,
-    ] {
-        std::env::remove_var(var);
-    }
+    ]);
 
     let dir = tempdir().unwrap();
     let loom = dir.path().join(".loom");
@@ -2347,19 +2321,13 @@ fn read_dispatch_backoff_file_config_parses_block() {
         )
         .unwrap();
 
-    let file = read_dispatch_backoff_file_config(dir.path());
-    assert_eq!(file.enabled, Some(false));
-    assert_eq!(file.base_secs, Some(15));
-    assert_eq!(file.max_secs, Some(300));
-
     let resolved = resolve_dispatch_backoff_config(dir.path());
     assert!(!resolved.enabled);
     assert_eq!(resolved.base, Duration::from_secs(15));
     assert_eq!(resolved.max, Duration::from_secs(300));
 
     let empty = tempdir().unwrap();
-    let absent = read_dispatch_backoff_file_config(empty.path());
-    assert_eq!(absent, DispatchBackoffFileConfig::default());
+    assert_eq!(resolve_dispatch_backoff_config(empty.path()), DispatchBackoffConfig::default());
 }
 
 /// The headline #4556 guard: a lock whose owner PID is **live** refuses a
@@ -4052,6 +4020,51 @@ fn dispatch_refuses_workspace_missing_sweep_command() {
         .downcast_ref::<WorkspaceCommandsMissingDispatchError>()
         .expect("refusal must carry the typed WorkspaceCommandsMissingDispatchError");
     assert_eq!(typed.workspace, ws);
+}
+
+#[test]
+#[serial]
+fn old_builder_worktree_helper_refuses_sweep_and_builder_step_before_claim() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path();
+    let (mut reg, gh_log) = closed_guard_registry(ws, &state_probe_json("open", false), 0);
+    let commands = ws.join(".claude/commands/loom");
+    std::fs::write(commands.join("builder.md"), "# builder").unwrap();
+    let script = ws.join(".loom/scripts/worktree.sh");
+    std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+
+    let err = reg
+        .dispatch(&SweepKind::Issue(42), None, None, None, None)
+        .unwrap_err();
+    assert!(err.to_string().contains("lacks strict Builder ownership"));
+    let registry = Arc::new(Mutex::new(reg));
+    let request = crate::sweep_registry::step_spawn::StepSpawnRequest::new(
+        42,
+        crate::step_role::StepRole::Builder,
+    );
+    let err = SweepRegistry::spawn_step_unlocked(&registry, &request)
+        .unwrap_err()
+        .downcast::<crate::sweep_registry::step_spawn::StepRefusal>()
+        .unwrap();
+    assert_eq!(err.reason, "install_incompatible");
+    assert!(!registry
+        .lock()
+        .unwrap()
+        .config
+        .locks_dir()
+        .join("issue-42")
+        .exists());
+    assert!(std::fs::read_to_string(gh_log)
+        .unwrap_or_default()
+        .is_empty());
+
+    std::fs::write(script, include_str!("../../../../defaults/scripts/worktree.sh")).unwrap();
+    registry
+        .lock()
+        .unwrap()
+        .config
+        .check_builder_worktree()
+        .unwrap();
 }
 
 /// Regression guard: a workspace WITH the marker installed dispatches

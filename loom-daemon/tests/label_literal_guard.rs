@@ -324,7 +324,7 @@ fn names_with_retired(prop: &str) -> BTreeSet<String> {
 /// park label or a de-held member fails here until the script is updated.
 #[test]
 fn verdict_staleness_guard_hold_set_is_bounded_by_the_registry() {
-    let anchor = Regex::new(r"for held in ").expect("regex");
+    let anchor = Regex::new(r"labels list --property hold .*\|\| echo loom:").expect("regex");
     let set = loop_label_set("verdict-staleness-guard.sh", &anchor);
     assert!(!set.is_empty());
     let park = names_with("park");
@@ -332,12 +332,12 @@ fn verdict_staleness_guard_hold_set_is_bounded_by_the_registry() {
     let missing_park: Vec<_> = park.difference(&set).collect();
     assert!(
         missing_park.is_empty(),
-        "park label(s) {missing_park:?} missing from verdict-staleness-guard.sh hold_label()"
+        "park label(s) {missing_park:?} missing from verdict-staleness-guard.sh hold_list()"
     );
     let not_hold: Vec<_> = set.difference(&hold).collect();
     assert!(
         not_hold.is_empty(),
-        "verdict-staleness-guard.sh hold_label() lists non-hold label(s) {not_hold:?}"
+        "verdict-staleness-guard.sh hold_list() lists non-hold label(s) {not_hold:?}"
     );
 }
 

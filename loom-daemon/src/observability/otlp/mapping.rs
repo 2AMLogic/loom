@@ -5,7 +5,9 @@
 mod alert_transition;
 mod auto_update;
 mod champion_run;
+mod checkout_branch_parked;
 mod checkout_external_change;
+mod checkout_fast_forward;
 mod checkout_freshness;
 mod ci;
 mod completion_narrated;
@@ -658,6 +660,8 @@ fn log_record_for(envelope: &TelemetryEnvelope) -> Option<LogRecord> {
         | TelemetryRecord::TokenRankingRefresh(_)
         | TelemetryRecord::HostExport(_)
         | TelemetryRecord::CheckoutExternalChange(_)
+        | TelemetryRecord::CheckoutFastForward(_)
+        | TelemetryRecord::CheckoutBranchParked(_)
         | TelemetryRecord::RosterChange(_)
         | TelemetryRecord::PassVerdict(_)
         | TelemetryRecord::PickDecision(_)
@@ -680,6 +684,8 @@ fn log_record_for(envelope: &TelemetryEnvelope) -> Option<LogRecord> {
                 .or_else(|| token_ranking::log_parts(r))
                 .or_else(|| host_export::log_parts(r))
                 .or_else(|| checkout_external_change::log_parts(r))
+                .or_else(|| checkout_fast_forward::log_parts(r))
+                .or_else(|| checkout_branch_parked::log_parts(r))
                 .or_else(|| roster_change::log_parts(r))
                 .or_else(|| pass::log_parts(r))
                 .or_else(|| pick_decision::log_parts(r))
@@ -811,12 +817,14 @@ fn log_record_for(envelope: &TelemetryEnvelope) -> Option<LogRecord> {
 /// `host_id`. Returns `None` when the batch carries no lifecycle-kind
 /// envelope at all (e.g. an all-metrics batch), so the caller can skip the
 /// `/v1/logs` POST entirely.
-pub(super) fn build_logs_request(
+pub(super) fn build_logs_request_indexed(
     envelopes: &[TelemetryEnvelope],
+    mapped: &mut Vec<usize>,
 ) -> Option<ExportLogsServiceRequest> {
     let mut by_host: BTreeMap<&str, Vec<LogRecord>> = BTreeMap::new();
-    for envelope in envelopes {
+    for (index, envelope) in envelopes.iter().enumerate() {
         if let Some(log_record) = log_record_for(envelope) {
+            mapped.push(index);
             by_host
                 .entry(envelope.host_id.as_str())
                 .or_default()
@@ -845,7 +853,7 @@ pub(super) fn build_logs_request(
 // ============================================================================
 
 /// One measured field, ready to become a `Gauge` `NumberDataPoint` once
-/// grouped by (`host_id`, `name`) in [`build_metrics_request`].
+/// grouped by (`host_id`, `name`) in [`build_metrics_request_indexed`].
 struct MetricSample {
     name: &'static str,
     description: &'static str,
@@ -1207,8 +1215,9 @@ fn histogram_point_for(
 /// host. Returns `None` when the batch carries no host-level envelope at all
 /// (e.g. an all-lifecycle-events batch), so the caller can skip the
 /// `/v1/metrics` POST entirely.
-pub(super) fn build_metrics_request(
+pub(super) fn build_metrics_request_indexed(
     envelopes: &[TelemetryEnvelope],
+    mapped: &mut Vec<usize>,
 ) -> Option<ExportMetricsServiceRequest> {
     let mut daemon_version_by_host: BTreeMap<&str, &str> = BTreeMap::new();
     for envelope in envelopes {
@@ -1226,11 +1235,12 @@ pub(super) fn build_metrics_request(
     let mut histograms_by_host: BTreeMap<&str, HistogramsForHost> = BTreeMap::new();
     // Generic `metric.points` (Issue #8860), keyed the same way.
     let mut ops_by_host: BTreeMap<&str, ops::OpsMetricsForHost> = BTreeMap::new();
-    for envelope in envelopes {
+    for (index, envelope) in envelopes.iter().enumerate() {
         if let Some(points) = ops::points_for(envelope) {
             if points.is_empty() {
                 continue;
             }
+            mapped.push(index);
             let host_ops = ops_by_host.entry(envelope.host_id.as_str()).or_default();
             for (name, point) in points {
                 host_ops.entry(name).or_default().push(point);
@@ -1238,6 +1248,7 @@ pub(super) fn build_metrics_request(
             continue;
         }
         if let Some((name, description, point)) = histogram_point_for(envelope) {
+            mapped.push(index);
             histograms_by_host
                 .entry(envelope.host_id.as_str())
                 .or_default()
@@ -1252,6 +1263,7 @@ pub(super) fn build_metrics_request(
         if samples.is_empty() {
             continue;
         }
+        mapped.push(index);
         let host_metrics = by_host.entry(envelope.host_id.as_str()).or_default();
         for sample in samples {
             let (_, _, data_points) = host_metrics.entry(sample.name).or_insert((
@@ -1319,6 +1331,9 @@ pub(super) fn build_metrics_request(
             .collect();
     Some(ExportMetricsServiceRequest { resource_metrics })
 }
+
+#[cfg(test)]
+pub(super) use tests::{build_logs_request, build_metrics_request};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

@@ -335,10 +335,7 @@ pub enum ContentVerdict {
 
 /// Run a `git` subcommand in `repo_root`, returning trimmed stdout on success.
 fn git_stdout(repo_root: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(repo_root)
-        .output()
+    let output = crate::git_utils::git_run(repo_root, args)
         .map_err(|e| format!("failed to spawn `git {}`: {e}", args.join(" ")))?;
     if !output.status.success() {
         return Err(format!(

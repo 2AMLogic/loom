@@ -10,8 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 /// Write an executable fake CLI with the given `/bin/sh` body.
 fn fake_cli(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::exec_test_support::write_executable(&path, format!("#!/bin/sh\n{body}\n"));
     path
 }
 
@@ -25,6 +24,13 @@ const TIMEOUT_SECS: u64 = 8;
 
 fn probe(bin: PathBuf, seconds: u64, network: NetworkMode) -> Probe {
     Probe::new(bin, Duration::from_secs(seconds), network, &[]).unwrap()
+}
+
+/// Re-run `recorder` capturing output, to inspect the child's view.
+fn recorder_output(state: &IsolatedState, recorder: &Path) -> std::process::Output {
+    let mut command = std::process::Command::new(recorder);
+    command.current_dir(state.package_root());
+    crate::proc_exec::output(&mut command).unwrap()
 }
 
 /// Variables `/bin/sh` itself exports into `env`'s view, which are not
@@ -333,16 +339,38 @@ fn package_resolution_runs_in_the_package_root_with_no_credential() {
     assert_eq!(probe.package_manager(), recorder.as_path());
     let observation = probe.resolve_packages(&state);
     assert!(matches!(observation, Observation::Measured { .. }), "{observation:?}");
-    // Re-run capturing output to inspect the child's view.
-    let mut command = std::process::Command::new(&recorder);
-    command.current_dir(state.package_root());
-    let output = command.output().unwrap();
+    let output = recorder_output(&state, &recorder);
     let cwd = String::from_utf8_lossy(&output.stdout);
     assert!(
         cwd.lines()
             .next()
             .is_some_and(|l| Path::new(l.trim()) == state.package_root().canonicalize().unwrap()),
         "{cwd}"
+    );
+}
+
+#[test]
+fn recorder_output_waits_out_a_fixture_still_open_for_writing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = state(tmp.path());
+    let recorder = fake_cli(tmp.path(), "fake-npm", "pwd\nexec env");
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&recorder)
+        .unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        drop(writer);
+    });
+    crate::exec_test_support::reset_refused_execs();
+
+    let output = recorder_output(&state, &recorder);
+    releaser.join().unwrap();
+
+    assert!(output.status.success());
+    assert!(
+        crate::exec_test_support::take_refused_execs() >= 1,
+        "the exec was never refused, so no wait was exercised"
     );
 }
 

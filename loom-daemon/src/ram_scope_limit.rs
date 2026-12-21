@@ -9,7 +9,7 @@
 //!
 //! | Env (wins when set and non-empty) | Config key | Default |
 //! |---|---|---|
-//! | [`MAX_ENV`] | [`MAX_KEY`]: `"off"`, `"auto"`, or a positive MiB value (a JSON number is accepted) | `auto` |
+//! | [`MAX_ENV`] | [`MAX_KEY`]: `"off"`, `"auto"`, `"backstop"`, or a positive MiB value (a JSON number is accepted) | `auto` |
 //! | [`PCT_ENV`] | [`PCT_KEY`]: multiple of the observed peak, `>= 100` | `200` |
 //! | [`MIN_MB_ENV`] | [`MIN_MB_KEY`]: floor for a derived limit, MiB | `4096` |
 //!
@@ -54,7 +54,7 @@ pub const MAX_ENV: &str = "LOOM_SWEEP_MEMORY_MAX";
 pub const PCT_ENV: &str = "LOOM_SWEEP_MEMORY_MAX_PCT";
 /// Env override for [`MIN_MB_KEY`].
 pub const MIN_MB_ENV: &str = "LOOM_SWEEP_MEMORY_MAX_MIN_MB";
-/// `"off"`, `"auto"`, or a positive MiB value.
+/// `"off"`, `"auto"`, `"backstop"`, or a positive MiB value.
 pub const MAX_KEY: &str = "autonomous.agentMemoryMax";
 /// Multiple of the observed peak, in percent.
 pub const PCT_KEY: &str = "autonomous.agentMemoryMaxPct";
@@ -67,14 +67,40 @@ pub const DAEMON_WORKSPACE_ENV: &str = "LOOM_DAEMON_WORKSPACE";
 pub const DEFAULT_PCT: u64 = 200;
 /// Default floor for a derived limit, MiB.
 pub const DEFAULT_FLOOR_MB: u64 = 4096;
+/// The fixed backstop as a share of host RAM, in percent (#16271): about
+/// 24 GiB on the fleet's 61 GiB hosts, so a 13 GiB compile still fits while
+/// no single runaway can take the host.
+pub const DEFAULT_BACKSTOP_PCT: u64 = 40;
+
+/// The fixed backstop for a host of `total_mb` MiB (#16271): the backstop
+/// share of host RAM, `None` when host RAM is unknown (`0`) or too small to
+/// yield a limit. It reads no history, so no observed peak can lower it. A
+/// share of host RAM is always below host RAM.
+#[must_use]
+pub fn backstop_mb(total_mb: u64) -> Option<u64> {
+    (total_mb > 0)
+        .then(|| total_mb.saturating_mul(DEFAULT_BACKSTOP_PCT) / 100)
+        .filter(|&mb| mb > 0)
+}
+
+/// Host RAM in MiB from `/proc/meminfo`, `0` when unreadable.
+pub fn host_total_mb() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|t| crate::host_pressure::parse_meminfo(&t).mem_total_kb)
+        .map_or(0, |kb| kb / 1024)
+}
 
 /// What [`MAX_KEY`] asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaxMode {
     /// No limit.
     Off,
-    /// Derive from the repo's observed peak (no history = no limit).
+    /// Derive from the repo's observed peak; with no history, the fixed
+    /// backstop ([`backstop_mb`]) (#16271).
     Auto,
+    /// Always the fixed backstop ([`backstop_mb`]); history is never read.
+    Backstop,
     /// An explicit limit in MiB; no history needed.
     Mib(u64),
 }
@@ -138,6 +164,7 @@ fn parse_max_str(raw: &str) -> Option<MaxMode> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "0" | "off" | "false" | "no" => Some(MaxMode::Off),
         "auto" => Some(MaxMode::Auto),
+        "backstop" => Some(MaxMode::Backstop),
         other => other
             .parse::<u64>()
             .ok()
@@ -427,10 +454,26 @@ mod tests {
             assert_eq!(parse_max_str(v), Some(MaxMode::Off), "{v}");
         }
         assert_eq!(parse_max_str("Auto"), Some(MaxMode::Auto));
+        assert_eq!(parse_max_str(" Backstop "), Some(MaxMode::Backstop));
         assert_eq!(parse_max_str("4096"), Some(MaxMode::Mib(4096)));
         assert_eq!(parse_max(&serde_json::json!(0)), Some(MaxMode::Off));
         assert_eq!(parse_max(&serde_json::json!(false)), Some(MaxMode::Off));
         assert_eq!(parse_max(&serde_json::json!(true)), None);
         assert_eq!(parse_max(&serde_json::json!(-5)), None);
+        assert_eq!(parse_max(&serde_json::json!("backstop")), Some(MaxMode::Backstop));
+    }
+
+    #[test]
+    fn backstop_is_a_share_of_host_ram() {
+        // The fleet's 61 GiB hosts get about 24 GiB (operator ruling, #16271).
+        assert_eq!(backstop_mb(62_464), Some(24_985));
+        assert_eq!(backstop_mb(65_536), Some(26_214));
+        // Always below host RAM, on any host.
+        for total in [3, 999, 4096, 30_000, 131_072, u64::MAX] {
+            assert!(backstop_mb(total).is_some_and(|b| b < total), "{total} MiB host");
+        }
+        // Unknown host RAM, or a host too small to yield a limit.
+        assert_eq!(backstop_mb(0), None);
+        assert_eq!(backstop_mb(2), None);
     }
 }

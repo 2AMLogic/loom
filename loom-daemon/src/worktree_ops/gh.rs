@@ -164,21 +164,34 @@ pub fn issue_state_rest(repo_root: &Path, issue: u32) -> String {
     }
 }
 
-/// The issue's REST `.closed_at`: its own close timestamp (issue #6653), REST
-/// rather than GraphQL for the same quota-isolation reason as
-/// [`issue_state_rest`], and the same fresh conditional read.
-///
-/// Used to gate the grace period for a closed issue whose worktree never had
-/// a PR opened at all (`clean::PrStatus::NoPr`) — there is no PR
-/// `closedAt`/`mergedAt` to read in that case, so the issue's own close time
-/// is the only timestamp available. `None` on any failure, an empty/`null`
-/// value, or an issue that is not (yet) closed — a probe failure must
-/// never be read as "grace period already elapsed".
+/// REST `.state` of an **explicitly named** repo's ticket — `OPEN` /
+/// `CLOSED` / `UNKNOWN` — for a repo that is not `repo_root`'s own (the
+/// scratch-root reaper's foreign-repo gate, #14952). `cwd` only anchors the
+/// bounded gh facade's accounting (and any host/auth resolution the CLI
+/// does); the API path names the repo, so it may be any directory. REST for
+/// the same quota-isolation reason as [`issue_state_rest`]; the issues
+/// endpoint answers for PRs too (a merged or closed PR reports `state:
+/// "closed"`), which is exactly the `MERGED or CLOSED` verdict the caller
+/// needs. Any failure — `404` (a ticket number from a different repo),
+/// timeout, malformed body — is `UNKNOWN`, and the caller preserves.
 #[must_use]
-pub fn issue_closed_at_rest(repo_root: &Path, issue: u32) -> Option<String> {
-    super::forge_state::issue_facts(repo_root, issue, "worktree.issue_closed_at")
-        .ok()?
-        .closed_at
+pub fn foreign_issue_state_rest(cwd: &Path, owner: &str, repo: &str, issue: u32) -> String {
+    let path = format!("repos/{owner}/{repo}/issues/{issue}");
+    let out =
+        bounded_hygiene("worktree.foreign_issue_state", cwd, ["api", &path, "--jq", ".state"]);
+    match out {
+        Some(o) if o.status.success() => {
+            let s = String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .to_ascii_uppercase();
+            match s.as_str() {
+                "OPEN" => "OPEN".to_string(),
+                "CLOSED" => "CLOSED".to_string(),
+                _ => "UNKNOWN".to_string(),
+            }
+        }
+        _ => "UNKNOWN".to_string(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -662,28 +675,13 @@ pub fn probe_open_linked_pr(repo_root: &Path, issue: u32) -> OpenPrProbe {
             None => return OpenPrProbe::ProbeFailed,
         },
     };
-    // Leg 0 (#10514): the cached open-PR listing, pinned to the repo just
-    // resolved (never `LOOM_REPO`, #5511). A read listing is decisive.
-    let nwo = format!("{owner}/{repo}");
-    let gh = gh_bin();
-    let listed = super::linked_pr_listing::probe(
-        "worktree.linked_pr_listing",
-        Path::new(&gh),
-        repo_root,
-        (&nwo, issue),
-        None,
-    );
-    let gone = std::cell::Cell::new(false);
-    let verdict = match listed {
-        Some(verdict) => verdict,
-        None => legacy_union(repo_root, &owner, &repo, issue, &gone),
-    };
+    let (verdict, gone) = probe_linked_pr_at(repo_root, &owner, &repo, issue, false);
     let Some(fact) = fact else {
         return verdict;
     };
     // W3a: a repo the forge could not resolve under the remembered name is
     // suspect, and nothing computed from it is a verdict.
-    if gone.get() {
+    if gone {
         facts::invalidate(repo_root, "linked-PR probe could not resolve the repository");
         return OpenPrProbe::ProbeFailed;
     }
@@ -699,6 +697,140 @@ pub fn probe_open_linked_pr(repo_root: &Path, issue: u32) -> OpenPrProbe {
     verdict
 }
 
+/// A deferred publisher needs evidence for the literal repo its POST would target.
+/// The ordinary worktree probe intentionally ignores the publisher's overrides.
+pub(crate) fn probe_open_linked_pr_for_lease(repo_root: &Path, issue: u32) -> OpenPrProbe {
+    use crate::forge_repo_facts::{self as facts, GhRepoEnv, Lookup};
+    let Some(target) = lease_publish_repo(repo_root) else {
+        return OpenPrProbe::ProbeFailed;
+    };
+    let host = crate::forge_etag_store::host_scope(&Default::default());
+    let env = GhRepoEnv::Honour;
+    // In the unambiguous case use the existing authenticated fact cache. An
+    // ambiguous root is resolved by the very endpoint and host the POST uses,
+    // without making a writer-side crosscheck merely to learn its target.
+    let lookup = match facts::base_repo(repo_root, env) {
+        Some(base)
+            if !base.ambiguous
+                && base.host.eq_ignore_ascii_case(&host)
+                && base.nwo.eq_ignore_ascii_case(&target) =>
+        {
+            facts::canonical(repo_root, env)
+        }
+        _ => Lookup::Legacy,
+    };
+    let nwo = match lookup {
+        Lookup::Fact(f)
+            if f.host.eq_ignore_ascii_case(&host)
+                && f.configured_nwo.eq_ignore_ascii_case(&target) =>
+        {
+            let canonical = f.full_name();
+            if !f.fresh {
+                let Some(current) = lease_reader_repo(repo_root, &target) else {
+                    return OpenPrProbe::ProbeFailed;
+                };
+                if !current.full_name.eq_ignore_ascii_case(&canonical)
+                    || f.repo_id.is_some_and(|id| current.id != Some(id))
+                {
+                    facts::invalidate(repo_root, "deferred lease target changed");
+                    return OpenPrProbe::ProbeFailed;
+                }
+            }
+            canonical
+        }
+        Lookup::Legacy => {
+            let Some(current) = lease_reader_repo(repo_root, &target) else {
+                return OpenPrProbe::ProbeFailed;
+            };
+            if !current.full_name.eq_ignore_ascii_case(&target) {
+                return OpenPrProbe::ProbeFailed;
+            }
+            current.full_name
+        }
+        _ => return OpenPrProbe::ProbeFailed,
+    };
+    let Some((owner, repo)) = nwo.split_once('/') else {
+        return OpenPrProbe::ProbeFailed;
+    };
+    let (verdict, gone) = probe_linked_pr_at(repo_root, owner, repo, issue, true);
+    if gone {
+        facts::invalidate(repo_root, "deferred linked-PR probe could not resolve the repository");
+        return OpenPrProbe::ProbeFailed;
+    }
+    if !lease_publish_repo(repo_root).is_some_and(|repo| repo.eq_ignore_ascii_case(&target)) {
+        return OpenPrProbe::ProbeFailed;
+    }
+    verdict
+}
+
+/// Reuse the publisher's local target resolution without invoking write
+/// permission or credential establishment. The publisher still checks both.
+fn lease_publish_repo(root: &Path) -> Option<String> {
+    use crate::write_scope::target;
+    match std::env::var("LOOM_REPO")
+        .ok()
+        .filter(|repo| !repo.trim().is_empty())
+    {
+        Some(repo) => target::nwo_from_repo_arg(&repo),
+        None => {
+            let remotes = target::read_remotes(root);
+            let repo = target::gh_target(&remotes, std::env::var("GH_REPO").ok().as_deref())?;
+            let origin = target::origin_nwo(&remotes)?;
+            repo.nwo.eq_ignore_ascii_case(&origin).then_some(repo.nwo)
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct LeaseReaderRepo {
+    full_name: String,
+    id: Option<u64>,
+}
+
+/// Read the literal publication endpoint on the default API host, just like
+/// the installed publisher's POST.
+fn lease_reader_repo(root: &Path, target: &str) -> Option<LeaseReaderRepo> {
+    let endpoint = format!("repos/{target}");
+    let result = invocation(
+        "lease.deferred_repo",
+        AccessIntent::Read,
+        root,
+        GH_CALL_TIMEOUT,
+        ["api", "--include", &endpoint],
+    )
+    .reader_repo(target)
+    .run();
+    let text = String::from_utf8_lossy(&result.ok_output()?.stdout);
+    let response = crate::forge_listing::parse_http_response(&text)?;
+    if response.status != 200 {
+        return None;
+    }
+    serde_json::from_str(response.body.trim()).ok()
+}
+
+fn probe_linked_pr_at(
+    repo_root: &Path,
+    owner: &str,
+    repo: &str,
+    issue: u32,
+    require_complete_absence: bool,
+) -> (OpenPrProbe, bool) {
+    let nwo = format!("{owner}/{repo}");
+    let gh = gh_bin();
+    let listed = super::linked_pr_listing::probe(
+        "worktree.linked_pr_listing",
+        Path::new(&gh),
+        repo_root,
+        (&nwo, issue),
+        None,
+    );
+    let gone = std::cell::Cell::new(false);
+    let verdict = listed.unwrap_or_else(|| {
+        legacy_union(repo_root, owner, repo, issue, &gone, require_complete_absence)
+    });
+    (verdict, gone.get())
+}
+
 /// The pre-#10514 GraphQL-then-timeline union of [`probe_open_linked_pr`], now
 /// only its fallback when the open-PR listing could not be read.
 fn legacy_union(
@@ -707,6 +839,7 @@ fn legacy_union(
     repo: &str,
     issue: u32,
     gone: &std::cell::Cell<bool>,
+    require_complete_absence: bool,
 ) -> OpenPrProbe {
     let graphql = run_probe_for(
         "worktree.linked_pr_graphql",
@@ -726,10 +859,9 @@ fn legacy_union(
         &|s| parse_open_linked_pr_timeline_trusted(s, issue, repo_root),
         gone,
     );
-    // A verified NoneOpen from leg 1 survives a leg-2 probe failure: leg 2
-    // is a superset *when it answers*, and an unanswered superset is no
-    // evidence.
-    if matches!(timeline, OpenPrProbe::ProbeFailed) {
+    // Leave ordinary callers' fallback unchanged. A deferred publisher
+    // requires absence of partial links too, which GraphQL cannot establish.
+    if matches!(timeline, OpenPrProbe::ProbeFailed) && !require_complete_absence {
         graphql
     } else {
         timeline
@@ -762,28 +894,15 @@ pub fn merged_branch_pr_args(owner: &str, repo: &str, issue: u32) -> Vec<String>
     ]
 }
 
-/// Classify the raw stdout of the [`merged_branch_pr_args`] listing.
+/// Every merged, unlinked PR in the [`merged_branch_pr_args`] listing as
+/// `(number, merged_at)`; `None` when the output is not a readable listing.
 ///
 /// A PR counts only when it is merged (`merged_at` non-null) and its body does
 /// not mention `issue` through [`linkage_refs`] at all: `Part of #N` /
 /// `Contributes to #N` declares a partial increment (slice-branch reuse is
 /// legitimate, #3667), and a closing keyword means GitHub closed the issue
 /// itself, so a still-open issue was reopened on purpose. Anything that is not
-/// a JSON array is [`MergedBranchPrProbe::ProbeFailed`], never an absence.
-#[must_use]
-pub fn parse_merged_branch_pr(stdout: &str, issue: u32) -> MergedBranchPrProbe {
-    match merged_branch_pr_candidates(stdout, issue) {
-        None => MergedBranchPrProbe::ProbeFailed,
-        Some(c) => c
-            .iter()
-            .map(|(n, _)| *n)
-            .min()
-            .map_or(MergedBranchPrProbe::NoneMerged, MergedBranchPrProbe::Merged),
-    }
-}
-
-/// Every merged, unlinked PR in the [`merged_branch_pr_args`] listing as
-/// `(number, merged_at)`; `None` when the output is not a readable listing.
+/// a JSON array is `None`, never an absence.
 fn merged_branch_pr_candidates(stdout: &str, issue: u32) -> Option<Vec<(u32, String)>> {
     let serde_json::Value::Array(prs) = serde_json::from_str::<serde_json::Value>(stdout).ok()?
     else {
@@ -850,9 +969,16 @@ fn filter_after_repromotion(
         };
         promoted = Some(promoted.map_or(dt, |p| p.max(dt)));
     }
+    merged_since(candidates, promoted)
+}
+
+pub(crate) fn merged_since(
+    candidates: &[(u32, String)],
+    promoted: Option<chrono::DateTime<chrono::Utc>>,
+) -> MergedBranchPrProbe {
     let mut lowest: Option<u32> = None;
     for (number, merged_at) in candidates {
-        let Some(merged) = parse(merged_at) else {
+        let Ok(merged) = chrono::DateTime::parse_from_rfc3339(merged_at) else {
             return MergedBranchPrProbe::ProbeFailed;
         };
         if promoted.is_some_and(|p| merged < p) {
@@ -1202,30 +1328,30 @@ mod tests {
     fn merged_branch_pr_classifies_blocked_clean_partial_and_malformed() {
         let merged_plain =
             r#"[{"number":12512,"merged_at":"2026-10-16T01:00:00Z","body":"Summary"}]"#;
-        assert_eq!(parse_merged_branch_pr(merged_plain, 12509), MergedBranchPrProbe::Merged(12512));
+        assert_eq!(
+            merged_branch_pr_candidates(merged_plain, 12509),
+            Some(vec![(12512, "2026-10-16T01:00:00Z".to_string())])
+        );
         // Closed unmerged is not a blocker.
         let unmerged = r#"[{"number":9,"merged_at":null,"body":"Summary"}]"#;
-        assert_eq!(parse_merged_branch_pr(unmerged, 5), MergedBranchPrProbe::NoneMerged);
-        assert_eq!(parse_merged_branch_pr("[]", 5), MergedBranchPrProbe::NoneMerged);
+        assert_eq!(merged_branch_pr_candidates(unmerged, 5), Some(vec![]));
+        assert_eq!(merged_branch_pr_candidates("[]", 5), Some(vec![]));
         // Partial increment and closing keyword both skip.
         let partial = r#"[{"number":9,"merged_at":"t","body":"Part of #5"}]"#;
-        assert_eq!(parse_merged_branch_pr(partial, 5), MergedBranchPrProbe::NoneMerged);
+        assert_eq!(merged_branch_pr_candidates(partial, 5), Some(vec![]));
         let closes = r#"[{"number":9,"merged_at":"t","body":"Closes #5"}]"#;
-        assert_eq!(parse_merged_branch_pr(closes, 5), MergedBranchPrProbe::NoneMerged);
+        assert_eq!(merged_branch_pr_candidates(closes, 5), Some(vec![]));
         // A partial reference to a different issue does not protect this one.
         let other = r#"[{"number":9,"merged_at":"t","body":"Part of #6"}]"#;
-        assert_eq!(parse_merged_branch_pr(other, 5), MergedBranchPrProbe::Merged(9));
+        assert_eq!(merged_branch_pr_candidates(other, 5), Some(vec![(9, "t".to_string())]));
         // Null body is a plain, non-linking PR.
         let nobody = r#"[{"number":9,"merged_at":"t","body":null}]"#;
-        assert_eq!(parse_merged_branch_pr(nobody, 5), MergedBranchPrProbe::Merged(9));
+        assert_eq!(merged_branch_pr_candidates(nobody, 5), Some(vec![(9, "t".to_string())]));
         // Not an array / unreadable number: no verdict.
-        assert_eq!(
-            parse_merged_branch_pr("{\"message\":\"x\"}", 5),
-            MergedBranchPrProbe::ProbeFailed
-        );
-        assert_eq!(parse_merged_branch_pr("garbage", 5), MergedBranchPrProbe::ProbeFailed);
+        assert_eq!(merged_branch_pr_candidates("{\"message\":\"x\"}", 5), None);
+        assert_eq!(merged_branch_pr_candidates("garbage", 5), None);
         let nonum = r#"[{"merged_at":"t","body":""}]"#;
-        assert_eq!(parse_merged_branch_pr(nonum, 5), MergedBranchPrProbe::ProbeFailed);
+        assert_eq!(merged_branch_pr_candidates(nonum, 5), None);
     }
 
     #[test]

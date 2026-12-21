@@ -13,7 +13,8 @@
 //! `/loom:release` skill was retired by #3563 / PR #3571, but existing consumer
 //! copies were deliberately not swept. This module removes such strays narrowly
 //! and safely, mirroring the shell-side block landed in
-//! `scripts/install-loom.sh` (PR #3575, the `LOOM_RETIRED_FILES` allowlist).
+//! `scripts/install/retired-files.sh` (PR #3575, the `LOOM_RETIRED_FILES`
+//! allowlist; moved out of `install-loom.sh` by #14846).
 //!
 //! # Gate
 //!
@@ -31,13 +32,13 @@
 //!
 //! [`RETIRED_FILES`] is the Rust source of truth. A `#[cfg(test)]` drift guard
 //! (see the `tests` module) parses the shell `LOOM_RETIRED_FILES` heredoc out
-//! of `scripts/install-loom.sh` and asserts set-equality with [`RETIRED_FILES`]
+//! of `scripts/install/retired-files.sh` and asserts set-equality with [`RETIRED_FILES`]
 //! in both directions, so neither surface can change without the other.
 
 use std::fs;
 use std::path::Path;
 
-use crate::init::InitReport;
+use crate::init::{has_symlink_ancestor_under, InitReport};
 use crate::tokens_pool::profile_ledger::sha256_hex;
 
 /// Frozen retired-file allowlist: `(relative path, sha256 hex digest)`.
@@ -45,7 +46,7 @@ use crate::tokens_pool::profile_ledger::sha256_hex;
 /// One row per shipped version; multiple rows per path enumerate every version
 /// Loom ever shipped at that path. Append-only — never remove a historical
 /// digest. This is the Rust mirror of the `LOOM_RETIRED_FILES` heredoc in
-/// `scripts/install-loom.sh`; the two are kept identical by a drift-guard test.
+/// `scripts/install/retired-files.sh`; the two are kept identical by a drift-guard test.
 ///
 /// `.claude/commands/loom/release.md` — every version shipped in the
 /// #3495 → #3563 window (retired by #3563 / PR #3571). release.md's only
@@ -163,6 +164,12 @@ fn cleanup_with_allowlist(
 
     for rel_path in seen {
         let target = workspace_path.join(rel_path);
+        // Linked install mode (#16390): `is_file()` follows symlinks, so a
+        // retired path reached through a symlinked directory (or a symlinked
+        // leaf) would read — and then unlink — inside the linked host install.
+        if has_symlink_ancestor_under(workspace_path, &target) {
+            continue;
+        }
         if !target.is_file() {
             continue; // absent → no-op (idempotent)
         }
@@ -308,6 +315,37 @@ mod tests {
         assert!(!digest.is_empty());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_retired_file_behind_a_symlinked_parent_directory_is_left_alone() {
+        // #16390: `target.is_file()` follows symlinks, so a `.claude/commands/loom`
+        // that is a directory symlink would have its target's matching file
+        // unlinked — a write through the link into a shared host install.
+        let temp = TempDir::new().unwrap();
+        let workspace = temp.path().join("ws");
+        fs::create_dir_all(workspace.join(".claude").join("commands")).unwrap();
+        let host = temp.path().join("host").join("commands-loom");
+        fs::create_dir_all(&host).unwrap();
+        let content = b"a specific retired-file body\n";
+        fs::write(host.join("release.md"), content).unwrap();
+        std::os::unix::fs::symlink(&host, workspace.join(".claude/commands/loom")).unwrap();
+        let digest = sha256_hex(content);
+        let allow: &[(&str, &str)] = &[(RETIRED_REL, digest.as_str())];
+
+        let mut report = InitReport::default();
+        cleanup_with_allowlist(&workspace, &mut report, allow);
+
+        assert!(
+            host.join("release.md").is_file(),
+            "a retired file reached through a symlinked directory must not be removed"
+        );
+        assert!(report.removed.is_empty(), "{report:?}");
+        assert!(
+            report.preserved.is_empty(),
+            "a linked path is neither removed nor preserved: {report:?}"
+        );
+    }
+
     #[test]
     fn test_loom_shepherd_preserved_when_modified() {
         // A consumer-customized loom-shepherd.md (content matching no shipped
@@ -363,11 +401,14 @@ mod tests {
     }
 
     /// Parse the shell `LOOM_RETIRED_FILES` heredoc out of
-    /// `scripts/install-loom.sh` into a `(path, digest)` set.
+    /// `scripts/install/retired-files.sh` into a `(path, digest)` set.
     fn parse_shell_allowlist() -> HashSet<(String, String)> {
         let manifest_dir = env!("CARGO_MANIFEST_DIR"); // .../loom-daemon
         let repo_root = Path::new(manifest_dir).parent().unwrap();
-        let script = repo_root.join("scripts").join("install-loom.sh");
+        let script = repo_root
+            .join("scripts")
+            .join("install")
+            .join("retired-files.sh");
         let text = fs::read_to_string(&script)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", script.display()));
 
@@ -419,7 +460,7 @@ mod tests {
         assert!(
             only_rust.is_empty() && only_shell.is_empty(),
             "retired-file allowlist DRIFT between Rust const and \
-             scripts/install-loom.sh.\n  Only in Rust: {only_rust:?}\n  Only in shell: {only_shell:?}\n\
+             scripts/install/retired-files.sh.\n  Only in Rust: {only_rust:?}\n  Only in shell: {only_shell:?}\n\
              Update both surfaces together (append-only)."
         );
         // Cardinality sanity: both sides carry the frozen 11 release.md digests

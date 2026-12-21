@@ -1,21 +1,20 @@
 //! `loom-tools`: the tools-only entry point (#12938, epic #12708; design
 //! `docs/design/loom-tools-cli-boundary.md` §6.2 step 4, §7.3, §10).
 //!
-//! Only `strip-ansi`, `checkpoint`, `config get` and `capabilities` (#12939), plus the
-//! install trio `release-fetch`, `install-binary` and `resync-payload` (#12940), plus
-//! `resolve-model` (#13878) and `resolve-role-model` (#13956): the
-//! tools-only installer (`scripts/install/provision-tools.sh`) has no daemon to call. The handlers are the
-//! library's own (the same functions `loom-daemon strip-ansi|checkpoint|config|resolve-model`
-//! call), so there is no second copy. This crate links `loom_daemon` and not
-//! `daemon_service`, which is private to the `loom-daemon` bin.
+//! The tools-only installer (`scripts/install/provision-tools.sh`) can run
+//! the commands advertised by `capabilities` without a daemon. Both binaries
+//! use the library's handlers, including the worktree operations in #14474.
 //!
-//! `forge <read verb>` (#14395) is the family of forge reads: the same
-//! `ForgeAction` tree and handler `loom-daemon forge` runs, minus the verbs
-//! that write (#14396). It and `checkpoint read` (§10.3) are the commands
-//! behind the mode gate, as are role-keyed PR leases. The gate resolves `mode` ([`tools_mode`])
-//! before `forge_gateway::enable_cli_reads()` is considered, and enables it
-//! only on the fleet route. `strip-ansi`, the other checkpoint actions and
-//! `config get` never route, and `config get mode` must work with `mode` unset.
+//! `forge <verb>` (#14395 reads, #14519 the shared non-queue writes) is the
+//! `forge` family: the same `ForgeAction` tree and handler `loom-daemon forge`
+//! runs, including the merge-queue verbs (#14520). Shared forge writes also
+//! record `loom.output.*` attributes onto the active `loom.role_attempt` span
+//! in the ambient trace journal (#16653, design §18). A forge verb that can
+//! reach the forge, `checkpoint read` (§10.3), or a role-keyed PR lease
+//! resolves `mode` ([`tools_mode`]) before forge read routing is enabled.
+//! Routing is enabled only in fleet mode. `strip-ansi`, the other checkpoint
+//! actions, `config get`, `verdict-lock` and `journal-ci-refusal` run
+//! without the mode gate.
 //!
 //! The top-level reads and config-inspection commands (#14429, §13.7) are
 //! the same story one level up: the same Args trees and handlers
@@ -25,7 +24,26 @@
 //! `migrate`) behind the same gate and the write forms (`labels generate
 //! --write`, `labels undeclared --prune`, `labels migrate --apply`,
 //! `forge-probe --live-write`, `forge-inventory gate --update`) refused with
-//! exit 64 before any handler runs, exactly as a `forge` write verb is.
+//! exit 64 before any handler runs.
+//!
+//! `champion-hold`, `curation-complete` and `notify-cleared-blockers` (#14465, §13.9)
+//! apply the same mode gate. On the local route the workflow writes run on the
+//! caller's scoped `gh` credential; on the fleet route they go to the scoped
+//! curation-write broker (`complete_curation`, `notify_cleared_blocker`),
+//! never an ambient credential, with no local fallback on broker failure.
+//!
+//! `gateway refresh|status|clean` (#14884) is the session-mode gateway
+//! publisher: a daemon-free pass of the same profile publisher the daemon's
+//! loop runs, into a session-owned destination. `refresh` resolves `mode`
+//! and requires `session`; `status` and `clean` run ungated (a leftover
+//! publication is reported and removed whatever the mode). No forge call.
+//!
+//! Worktree commands (#14474, §13.10) resolve mode at a nested forge read.
+//! Local worktree operations remain available offline. The installed
+//! `worktree.sh` wrapper reaches them with no daemon through a daemon-first
+//! backstop (#14476, §13.11); a mode refusal for `check-claim`, `check-open-pr`
+//! or `check-branch` is their `EX_PROBE_FAILED`, never the `1` that means a
+//! verified clear.
 
 use std::io::Write;
 
@@ -36,16 +54,16 @@ use loom_daemon::cli::{
     handle_forge_probe_read_command, handle_forge_read_command, handle_labels_read_command,
     handle_lease_command, handle_operator_decision_command, handle_park_record_command,
     handle_resolve_model_command, handle_resolve_role_model_command, handle_strip_ansi_command,
-    AffectedFilesCommand, CheckPointsMarkerArgs, CheckpointAction, ConfigArgs, DuplicateScanArgs,
-    ForgeInventoryCommand, ForgeProbeArgs, ForgeReadCli, GuardsCommand, HooksHomeArgs,
-    InstallBinaryCommand, InstallCompatCommand, LabelDuplicatesArgs, LabelsArgs, LeaseCli,
-    OperatorDecisionCli, ParkRecordCli, PrQueueArgs, PremiseCheckArgs, ReleaseFetchArgs,
-    ResolveModelArgs, ResolveRoleModelArgs, ResyncPayloadArgs, RolesCommand, SkipLabelsArgs,
-    StaleBlockedArgs,
+    AffectedFilesCommand, ChampionHoldCommand, CheckPointsMarkerArgs, CheckpointAction, ConfigArgs,
+    CurationCompleteArgs, DuplicateScanArgs, ForgeInventoryCommand, ForgeProbeArgs, ForgeReadCli,
+    GuardsCommand, HooksHomeArgs, InstallBinaryCommand, InstallCompatCommand, LabelDuplicatesArgs,
+    LabelsArgs, LeaseCli, NotifyClearedBlockersArgs, OperatorDecisionCli, ParkRecordCli,
+    PrQueueArgs, PremiseCheckArgs, ReleaseFetchArgs, ResolveModelArgs, ResolveRoleModelArgs,
+    ResyncPayloadArgs, RolesCommand, SkipLabelsArgs, StaleBlockedArgs, WorktreeCommands,
 };
 use loom_daemon::install_compat;
 use loom_daemon::script_helpers;
-use loom_daemon::tools_mode;
+use loom_daemon::tools_mode::{self, Entry};
 
 #[derive(Parser)]
 #[command(
@@ -93,16 +111,27 @@ enum ToolsCommands {
     /// resolve-role-model` (issue #13956), so `resolve-role-model.sh` works
     /// with no daemon binary installed.
     ResolveRoleModel(ResolveRoleModelArgs),
-    /// The read-only `forge` verbs (`check-claim`, `wait-checks`, `issue`, ...):
-    /// the same arguments, stdout, stdin and exit codes as `loom-daemon forge`
-    /// (#14395), on the person's own forge credential. A verb that writes is
-    /// refused with exit 64 (served by `loom-daemon forge` until #14396).
+    /// The `forge` verbs (`check-claim`, `wait-checks`, `comment`,
+    /// `create-issue`, `verdict-lock`, ...): the same arguments, stdout, stdin
+    /// and exit codes as `loom-daemon forge` (#14395 reads; #14519 the shared
+    /// non-queue writes; #14520 the merge-queue verbs). A verb that can
+    /// reach the forge resolves `mode` first. Local verbs, including
+    /// `verdict-lock` and `journal-ci-refusal`, run offline.
     Forge(ForgeReadCli),
+    /// Read Champion hold evidence for a pull request.
+    #[command(subcommand)]
+    ChampionHold(ChampionHoldCommand),
+    /// Project the trusted points estimate and curation labels.
+    CurationComplete(CurationCompleteArgs),
+    /// Notify dependents whose cited blockers have closed.
+    NotifyClearedBlockers(NotifyClearedBlockersArgs),
+
     /// Render, read, apply and retract the `loom:blocked` park record: the
     /// same arguments, stdin, stdout and exit codes as `loom-daemon
     /// park-record` (#14464). `render`, `parse`, `retract --file`, `released`
     /// and `decision` run offline; `apply` and a forge `retract` edit the body
-    /// (and `apply` the labels) on the person's own credential.
+    /// (and `apply` the labels) on the person's own credential, or in fleet
+    /// mode through the scoped write broker.
     ParkRecord(ParkRecordCli),
     /// Validate, apply and resolve an operator decision: the same arguments,
     /// stdin, stdout and exit codes as `loom-daemon operator-decision`
@@ -200,6 +229,8 @@ enum ToolsCommands {
         #[arg(value_name = "ARGS", trailing_var_arg = true)]
         args: Vec<String>,
     },
+    #[command(flatten)]
+    Worktree(WorktreeCommands),
     /// Print this binary's side of the install-compat contract as JSON: the
     /// same object `loom-daemon install-compat show --json` prints, so the
     /// shell wrappers carry no capability rules of their own.
@@ -213,6 +244,39 @@ enum ToolsCommands {
         #[arg(long, value_name = "PATH")]
         repo: Option<std::path::PathBuf>,
     },
+    /// The session-mode gateway read profiles (#14884): `refresh` publishes,
+    /// `status` inspects and `clean` withdraws the profiles a session-only
+    /// host publishes for itself — no daemon loop runs there, so its fleet
+    /// reads would otherwise fall back to a direct App token and its smaller
+    /// quota. Daemon-free, no forge call, and no credential in argv or
+    /// output; the profiles are the same read-only ones the daemon
+    /// publishes, at `<session root>/.loom/gh-config-gateway` (default root
+    /// `~/.local/share/loom/session`).
+    Gateway {
+        #[command(subcommand)]
+        action: GatewayAction,
+    },
+}
+
+/// The `gateway` verbs (#14884).
+#[derive(Subcommand)]
+enum GatewayAction {
+    /// Publish the gateway read profile of every owner configured in the
+    /// host defaults tier (`~/.local/share/loom/config/defaults.json`; a
+    /// repository setting cannot redirect it). Run at session start and
+    /// after a key rotation: a second invocation picks up a rotated key,
+    /// drops removed owners and withdraws a profile whose key no longer
+    /// resolves. Requires `mode` = session.
+    Refresh,
+    /// Report the publication — per owner current, due for refresh, stray or
+    /// missing, plus the `gh-ok` marker readers validate. Read-only; prints
+    /// no credentials. Freshness is the age of each owner's `hosts.yml`
+    /// against the 5-minute republish cadence the daemon's loop uses.
+    Status,
+    /// Remove the session publication (leaving session mode). That directory
+    /// only: a daemon host's workspace publication is never touched.
+    /// Idempotent.
+    Clean,
 }
 
 /// `capabilities`: one JSON object on stdout. Read-only, no forge call.
@@ -228,6 +292,103 @@ fn capabilities(repo: Option<&std::path::Path>) -> Result<()> {
     obj["binary"] = "loom-tools".into();
     println!("{obj}");
     Ok(())
+}
+
+/// `gateway refresh|status|clean` (#14884): the session-mode publication, a
+/// daemon-free pass of the same publisher the daemon's loop runs. `refresh`
+/// resolves `mode` first and requires `session` (it applies the session
+/// route like every gated command, discarding inherited fleet routing);
+/// `status` and `clean` run without the gate — a leftover publication is
+/// reported and removed whatever the mode. `status` prints nothing when
+/// there is no publication and the host is not in session mode, so a fleet
+/// host's `loom status` stays quiet.
+fn gateway(action: GatewayAction) -> Result<()> {
+    use loom_daemon::forge_gateway::{session, PassOutcome};
+
+    let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+    match action {
+        GatewayAction::Refresh => {
+            let mode = tools_mode::configure_forge_read_route(&cwd).map_err(anyhow::Error::msg)?;
+            if mode != "session" {
+                anyhow::bail!(
+                    "`gateway refresh` publishes the session profiles, but mode is {mode:?}; a \
+                     daemon or fleet host gets its profiles from its own route. Set mode to \
+                     \"session\" (env `LOOM_MODE` or the `mode` key in .loom-local/local.json) \
+                     to publish them here"
+                );
+            }
+            let base = session::checked_base().map_err(anyhow::Error::msg)?;
+            let host = session::host_tier_config();
+            let (outcome, warnings) = session::refresh_real(&base, &host);
+            for w in &warnings {
+                eprintln!("loom-tools gateway: {w}");
+            }
+            match outcome {
+                PassOutcome::Published { ref owners, .. } if !owners.is_empty() => {
+                    println!(
+                        "gateway read profiles published for [{}] into {}",
+                        owners.join(", "),
+                        base.display()
+                    );
+                    Ok(())
+                }
+                PassOutcome::Published { failed, .. } => anyhow::bail!(
+                    "no gateway profile could be published ({}); fix the key sources named \
+                     above and run 'loom-tools gateway refresh' again",
+                    failed.join(", ")
+                ),
+                PassOutcome::Off => anyhow::bail!(
+                    "forge.gateway is not set in the host defaults tier ({}); nothing \
+                     published. Configure it there — a repository tier cannot redirect a host \
+                     key",
+                    crate_defaults_path()
+                ),
+                PassOutcome::GhTooOld(seen) => anyhow::bail!(
+                    "gh {} is below the minimum {}; nothing published (an older gh ignores \
+                     api_host and would send the key to GitHub)",
+                    seen.map_or_else(|| "missing".to_string(), |v| v.to_string()),
+                    loom_daemon::forge_gateway::MIN_GH_VERSION
+                ),
+                PassOutcome::Unchanged => Ok(()),
+            }
+        }
+        GatewayAction::Status => {
+            let base = session::session_root()
+                .map(|root| session::session_base_at(&root))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "no session root resolves: {} is explicitly empty or no home directory \
+                         is set",
+                        session::SESSION_ROOT_ENV
+                    )
+                })?;
+            let st =
+                session::status(&base, &session::host_tier_config(), std::time::SystemTime::now());
+            let on_session_host = tools_mode::quiet_mode(&cwd).as_deref() == Some("session");
+            if st.exists || on_session_host {
+                for line in session::render_status(&st) {
+                    println!("{line}");
+                }
+            }
+            Ok(())
+        }
+        GatewayAction::Clean => {
+            let base = session::checked_base().map_err(anyhow::Error::msg)?;
+            if session::clean(&base) {
+                println!("removed the session gateway profiles at {}", base.display());
+            } else {
+                println!("no session gateway profiles at {}", base.display());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Where `gateway refresh` expected `forge.gateway`: the private defaults
+/// path, for its refusal text.
+fn crate_defaults_path() -> String {
+    loom_daemon::config_resolver::private_defaults_path()
+        .map_or_else(|| "(no host defaults file resolves)".to_string(), |p| p.display().to_string())
 }
 
 /// Resolve `mode`, then (fleet route only) adopt the exported read routing.
@@ -266,12 +427,31 @@ fn run() -> Result<()> {
         ToolsCommands::ResolveModel(args) => handle_resolve_model_command(&args),
         ToolsCommands::ResolveRoleModel(args) => handle_resolve_role_model_command(&args),
         ToolsCommands::Forge(cli) => {
-            // Refuse a write verb before the gate can enable any routing for it.
-            if cli.is_read() && cli.reaches_forge() {
-                mode_gate()?;
+            // Refuse an unserved verb before the gate can enable any routing
+            // for it; the local verbs (verdict-lock, journal-ci-refusal) are
+            // served but never gated.
+            if cli.is_served() && cli.reaches_forge() {
+                if let Err(err) = mode_gate() {
+                    // `check-claim`, `check-open-pr` and `check-branch` exit 1
+                    // to mean VERIFIED clear. A mode the gate cannot resolve
+                    // is no verdict, so for them the refusal takes the verb's
+                    // own `EX_PROBE_FAILED` instead of the generic error exit
+                    // (#14476): `worktree.sh` reads 1 as "clear to claim".
+                    if let Some(code) = cli.no_verdict_exit() {
+                        exit_with(err, code);
+                    }
+                    return Err(err);
+                }
             }
             handle_forge_read_command(cli)
         }
+        ToolsCommands::ChampionHold(cmd) => cmd.run_with_gate(|root| {
+            tools_mode::check_workflow_route(root, false, Entry::Tools).map(|_| ())
+        }),
+        // The workflow gate is the handlers' own (#15254): `loom-daemon` runs
+        // the same one for these two writes.
+        ToolsCommands::CurationComplete(args) => args.run_gated(Entry::Tools),
+        ToolsCommands::NotifyClearedBlockers(args) => args.run_gated(Entry::Tools),
         ToolsCommands::ParkRecord(cli) => handle_park_record_command(cli),
         ToolsCommands::OperatorDecision(cli) => {
             if cli.files_new_issue() {
@@ -284,20 +464,8 @@ fn run() -> Result<()> {
             // actions, and an `ensure` the environment settles by itself, never
             // resolve `mode`. PR leases resolve it for their own workspace.
             if cli.needs_issue_mode_gate() {
-                if let Err(err) = mode_gate() {
-                    // `ensure` always exits 0 and `co-occupancy` fails open with
-                    // 0 (its exit 1 means "refuse the shared worktree"): a mode
-                    // error must not alias either, so it is reported and the
-                    // verb ends as it does on any other unreadable forge.
-                    if cli.fails_open_on_mode_error() {
-                        eprintln!(
-                            "lease {}: {err:#} -- failing open (a lease is evidence, never a \
-                             precondition)",
-                            cli.verb()
-                        );
-                        return Ok(());
-                    }
-                    return Err(err);
+                if let Err(error) = mode_gate() {
+                    return cli.handle_issue_mode_error(error);
                 }
             }
             handle_lease_command(cli)
@@ -351,16 +519,25 @@ fn run() -> Result<()> {
             let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
             std::process::exit(script_helpers::claim::run(&cwd, command.as_deref(), &args));
         }
+        ToolsCommands::Worktree(commands) => commands.run_tools(),
         ToolsCommands::Capabilities { json: _, repo } => capabilities(repo.as_deref()),
+        ToolsCommands::Gateway { action } => gateway(action),
     }
 }
 
 fn main() {
     if let Err(err) = run() {
-        eprintln!("Error: {err:?}");
-        let _ = std::io::stderr().flush();
-        std::process::exit(1);
+        exit_with(err, 1);
     }
+}
+
+/// Report a command error exactly as `main` does and exit with `code`. The
+/// one caller that passes another code does so for a verb whose exit status
+/// is data, so its text must not change with it.
+fn exit_with(err: anyhow::Error, code: i32) -> ! {
+    eprintln!("Error: {err:?}");
+    let _ = std::io::stderr().flush();
+    std::process::exit(code);
 }
 
 #[cfg(test)]
@@ -469,19 +646,24 @@ mod tests {
         });
     }
 
-    /// #14464: both families keep the daemon's argv, and the mode gate is
+    /// #14464: both families keep the daemon's argv, and both gates are
     /// chosen from the parsed invocation's effects: only a form that can reach
-    /// the forge reports `reaches_forge`.
+    /// the forge reports `reaches_forge`, and only a form that edits an
+    /// existing issue or PR's marker record reports `edits_marker` — a
+    /// preview reads, a filing files, a resolution comments.
     #[test]
     fn park_record_and_operator_decision_classify_by_effect() {
         on_main_sized_stack(|| {
-            // (argv tail, reaches the forge?)
-            let park: [(&[&str], bool); 6] = [
-                (&["render", "--blocked-by", "5"], false),
-                (&["parse", "--json"], false),
-                (&["released", "--pr", "7"], false),
-                (&["decision", "--pr", "7", "--outcome", "hold"], false),
-                (&["apply", "--issue", "7", "--blocked-by", "5", "--dry-run"], true),
+            // (argv tail, reaches the forge?, edits a marker record?)
+            let park: [(&[&str], bool, bool); 9] = [
+                (&["render", "--blocked-by", "5"], false, false),
+                (&["parse", "--json"], false, false),
+                (&["released", "--pr", "7"], false, false),
+                (&["decision", "--pr", "7", "--outcome", "hold"], false, false),
+                (&["guide-conflict-route", "--base-ref", "main"], false, false),
+                (&["apply", "--issue", "7", "--blocked-by", "5", "--dry-run"], true, false),
+                (&["apply", "--issue", "7", "--blocked-by", "5"], true, true),
+                (&["apply", "--pr", "7", "--reason", "waiting"], true, true),
                 (
                     &[
                         "retract",
@@ -493,9 +675,10 @@ mod tests {
                         "r",
                     ],
                     true,
+                    true,
                 ),
             ];
-            for (tail, want) in park {
+            for (tail, want, edits) in park {
                 let mut argv = vec!["loom-tools", "park-record"];
                 argv.extend(tail);
                 let cli =
@@ -504,26 +687,49 @@ mod tests {
                     panic!("{argv:?}")
                 };
                 assert_eq!(c.reaches_forge(), want, "{argv:?}");
+                assert_eq!(c.edits_marker(), edits, "{argv:?}");
             }
-            let offline = ToolsCli::try_parse_from([
-                "loom-tools",
-                "park-record",
-                "retract",
-                "--file",
-                "-",
-                "--blocked-by",
-                "5",
-                "--reason",
-                "r",
-            ])
-            .unwrap();
-            let ToolsCommands::ParkRecord(c) = offline.command else {
-                panic!()
-            };
-            assert!(!c.reaches_forge(), "retract --file composes offline");
+            for (tail, reaches, edits) in [
+                (
+                    &[
+                        "retract",
+                        "--file",
+                        "-",
+                        "--blocked-by",
+                        "5",
+                        "--reason",
+                        "r",
+                    ][..],
+                    false,
+                    false,
+                ),
+                (
+                    &[
+                        "retract",
+                        "--issue",
+                        "7",
+                        "--blocked-by",
+                        "5",
+                        "--reason",
+                        "r",
+                        "--dry-run",
+                    ][..],
+                    true,
+                    false,
+                ),
+            ] {
+                let mut argv = vec!["loom-tools", "park-record"];
+                argv.extend(tail);
+                let cli = ToolsCli::try_parse_from(&argv).unwrap();
+                let ToolsCommands::ParkRecord(c) = cli.command else {
+                    panic!("{argv:?}")
+                };
+                assert_eq!(c.reaches_forge(), reaches, "{argv:?}");
+                assert_eq!(c.edits_marker(), edits, "{argv:?}");
+            }
 
-            let od: [(&[&str], bool, bool); 6] = [
-                (&["validate", "--input", "-"], false, false),
+            let od: [(&[&str], bool, bool, bool); 6] = [
+                (&["validate", "--input", "-"], false, false, false),
                 (
                     &[
                         "apply",
@@ -536,13 +742,14 @@ mod tests {
                     ],
                     false,
                     false,
+                    false,
                 ),
-                (&["apply", "--new", "--title", "T", "--input", "-"], true, true),
-                (&["apply", "7", "--input", "-"], true, false),
-                (&["apply", "7", "--input", "-", "--dry-run"], true, false),
-                (&["resolve", "7", "--option", "a", "--dry-run"], true, false),
+                (&["apply", "--new", "--title", "T", "--input", "-"], true, true, false),
+                (&["apply", "7", "--input", "-"], true, false, true),
+                (&["apply", "7", "--input", "-", "--dry-run"], true, false, false),
+                (&["resolve", "7", "--option", "a", "--dry-run"], true, false, false),
             ];
-            for (tail, reaches, files) in od {
+            for (tail, reaches, files, edits) in od {
                 let mut argv = vec!["loom-tools", "operator-decision"];
                 argv.extend(tail);
                 let cli =
@@ -552,6 +759,7 @@ mod tests {
                 };
                 assert_eq!(c.reaches_forge(), reaches, "{argv:?}");
                 assert_eq!(c.files_new_issue(), files, "{argv:?}");
+                assert_eq!(c.edits_marker(), edits, "{argv:?}");
             }
             // An unknown effect refuses before any forge call.
             let bad = ToolsCli::try_parse_from([
@@ -596,6 +804,54 @@ mod tests {
                     panic!("{argv:?}")
                 };
                 assert_eq!(c.needs_issue_mode_gate(), issue_gate, "{argv:?}");
+            }
+        });
+    }
+
+    /// #14476: a mode refusal takes the verb's own no-verdict code for the
+    /// three `0`/`1`/`5` forge verbs and stays a plain command error for the
+    /// rest. Exit `1` is those verbs' VERIFIED-clear answer, which
+    /// `worktree.sh`'s fresh-branch probe acts on.
+    #[test]
+    fn forge_data_verbs_refuse_a_mode_error_with_their_no_verdict_code() {
+        on_main_sized_stack(|| {
+            for tail in [
+                vec!["check-claim", "42"],
+                vec!["check-claim", "42", "--force-claim"],
+                vec!["check-open-pr", "42"],
+                vec!["check-branch", "42"],
+                vec![
+                    "check-branch",
+                    "42",
+                    "--branch",
+                    "feature/issue-42",
+                    "--closed-pr-head",
+                ],
+            ] {
+                let mut argv = vec!["loom-tools", "forge"];
+                argv.extend(tail);
+                let cli =
+                    ToolsCli::try_parse_from(&argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+                let ToolsCommands::Forge(c) = cli.command else {
+                    panic!("{argv:?}")
+                };
+                assert!(c.is_served() && c.reaches_forge(), "{argv:?}");
+                assert_eq!(c.no_verdict_exit(), Some(5), "{argv:?}");
+            }
+            for tail in [
+                vec!["issue", "view", "42"],
+                vec!["pr", "list"],
+                vec!["wait-checks", "7"],
+            ] {
+                let mut argv = vec!["loom-tools", "forge"];
+                argv.extend(tail);
+                let cli =
+                    ToolsCli::try_parse_from(&argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+                let ToolsCommands::Forge(c) = cli.command else {
+                    panic!("{argv:?}")
+                };
+                assert!(c.reaches_forge(), "{argv:?}");
+                assert_eq!(c.no_verdict_exit(), None, "{argv:?}");
             }
         });
     }

@@ -232,6 +232,8 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         ("claim_reconciliation/ci_gate_recovery_tests.rs", "test fixture"),
         ("claim_reconciliation/auto_merge_disarm.rs", "test fixture"),
         ("claim_reconciliation/trusted_comments_tests.rs", "test"),
+        // #16144: in-memory fixtures for the release-hold staleness guard; no forge read.
+        ("merge_pr/hold_release/tests.rs", "test fixture"),
         // #10235: in-memory `PrComment` fixtures for the liveness predicate; no forge read.
         ("claim_reconciliation/liveness_tests.rs", "test fixture"),
         ("claim_reconciliation/read_cache_tests.rs", "test"),
@@ -256,6 +258,10 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         // gh_lifecycle.rs`) filters through `TrustPolicy::for_root` before
         // `extract_latest_verdict_sha` sees a body.
         ("forge_merge_queue/lifecycle_tests.rs", "test fixture"),
+        // #16590: fixture only. Builds a canned verdict-marker body per trusted
+        // issuer to prove the grant and verdict readers follow the target
+        // checkout's comment policy; it reads no forge comments itself.
+        ("forge_merge_queue/authz_tests.rs", "test fixture"),
         // #10156: fixture only. Feeds a human comment carrying a verdict marker
         // through the real `COMMENTS_JQ` to prove the hold's fingerprint filter
         // excludes only its own marker; it reads no forge comments.
@@ -264,10 +270,25 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         // through `fetch_trusted_comments`; it fetches nothing itself.
         ("verdict_gate.rs", "parses already-filtered bodies"),
         ("verdict_gate/tests.rs", "test"),
+        // The proof receives records from fetch_trusted_comments. For the second
+        // review, PullMarkers::from_trusted passes TrustedComments::records().
+        ("verdict_gate/independent.rs", "parses already-filtered records"),
+        ("verdict_gate/independent/tests.rs", "test fixture"),
+        // #17488: synthetic second-review comment rows served by fake gh;
+        // the production reader (Gh::proof_comments) filters through TrustPolicy.
+        ("cli/pr_lease/second_review_tests.rs", "test fixture"),
+        ("work_finder/step_item_tests.rs", "test fixture"),
         // #12900: `unreleased_hold_head` takes the PR's trusted bodies only; its
         // sole caller (`PullMarkers::from_trusted`) passes `TrustedComments::bodies()`.
         // It fetches nothing itself.
         ("champion_hold.rs", "parses already-filtered bodies"),
+        // Step discovery, Doctor planning, and held handback all apply
+        // TrustPolicy before passing comment bodies to the thrash detector.
+        ("champion_hold/review_thrash.rs", "parses already-filtered bodies"),
+        ("champion_hold/review_thrash/tests.rs", "test fixture"),
+        ("step_dispatch/review_thrash_tests.rs", "test fixture"),
+        ("champion_hold/doctor_grant/tests.rs", "test fixture"),
+        ("step_dispatch/doctor_grant_tests.rs", "test fixture"),
         // #13517: `--release-hold` eligibility. `evaluate` takes comment bodies on
         // stdin from `merge-pr.sh`'s `_trusted_pr_comments` (trust-filtered; Gitea
         // reads as absent, so it refuses). It fetches nothing itself.
@@ -283,6 +304,26 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         ("doctor_handback.rs", "parses already-filtered records"),
         // In-memory records for the pure predicate and the `Fake` forge; no forge read.
         ("doctor_handback/tests.rs", "test fixture"),
+        // In-memory records and synthetic forge responses. These tests exercise
+        // held handback and reconciliation; neither reads live forge comments.
+        ("doctor_handback/held_review/tests.rs", "test fixture"),
+        ("claim_reconciliation/verdict_dedup_tests/held_recovery_e2e.rs", "test fixture"),
+        // #15068: the daemon port of the shell guard's operator send-back rule.
+        // Its marker lookup feeds the comment listing through
+        // `TrustPolicy::for_root(root)` before `body_carries_verdict_marker`
+        // sees a body, and the label actor's collaborator permission goes
+        // through the same predicate.
+        (
+            "claim_reconciliation/verdict_send_back.rs",
+            "reads comments through TrustPolicy",
+        ),
+        // Fixture only: a fake `gh` serving a canned comment listing.
+        ("claim_reconciliation/verdict_send_back_tests.rs", "test fixture"),
+        // GhOrphanForge delegates to GhStackForge::trusted_comments, which
+        // calls sequence::fetch_trusted_bodies_as and filters via TrustPolicy.
+        ("claim_reconciliation/orphan_stack.rs", "reads trusted comment bodies"),
+        ("claim_reconciliation/orphan_stack_tests.rs", "test fixture"),
+        ("step_dispatch/gather_tests.rs", "test fixture"),
         ("comment_trust.rs", "module docs"),
         ("comment_trust/tests.rs", "this test"),
     ];
@@ -366,10 +407,6 @@ fn apps_list_changes_digest_only_when_non_empty() {
     assert_eq!(base, empty);
     assert_ne!(base, one);
     assert_ne!(one, two);
-    assert!(policy(&[])
-        .with_admins(roster_with_apps(&["a[bot]"]))
-        .sources_consulted()
-        .contains("fleet trusted Apps list (1 entries"));
 }
 
 #[test]
@@ -399,12 +436,9 @@ fn roster_and_repo_allowlist_union() {
 }
 
 #[test]
-fn unavailable_roster_widens_nothing_and_is_reported() {
+fn unavailable_roster_widens_nothing() {
     let p = policy(&[]).with_admins(crate::fleet_store::admins::Admins::unavailable("no file"));
     assert!(!p.trusts_json(&rest("turian", "User", "CONTRIBUTOR")));
-    let s = p.sources_consulted();
-    assert!(s.contains("unavailable: no file") && s.contains("fleet/admins.json"), "{s}");
-    assert!(policy(&[]).sources_consulted().contains("not consulted"));
 }
 
 #[test]

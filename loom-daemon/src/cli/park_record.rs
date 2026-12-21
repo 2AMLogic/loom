@@ -56,6 +56,10 @@ pub(crate) enum ParkRecordCommand {
     /// no-op outside a role tick. Exit 0 always.
     Decision(DecisionArgs),
 
+    /// Report whether Guide may route a parked conflict to Doctor for this
+    /// base. Prints enabled, disabled, or stacked. Unreadable policy fails.
+    GuideConflictRoute(GuideConflictRouteArgs),
+
     /// Withdraw one declared blocker (#13895): wrap every live park marker
     /// naming `--blocked-by` in an inline code span — marker text unchanged,
     /// so `parse`/`blockers` stop reading it — and append one visible
@@ -66,6 +70,35 @@ pub(crate) enum ParkRecordCommand {
     /// the caller or Guide's unblock sweep does. Re-parking appends a fresh
     /// record with `apply --blocked-by`.
     Retract(RetractArgs),
+}
+
+#[derive(clap::Args)]
+pub(crate) struct GuideConflictRouteArgs {
+    /// The exact base ref name from a direct PR snapshot.
+    #[arg(long)]
+    base_ref: String,
+
+    /// Repository whose effective policy applies.
+    #[arg(long, default_value = ".")]
+    workspace: PathBuf,
+}
+
+impl GuideConflictRouteArgs {
+    fn run(self) -> Result<()> {
+        if self.base_ref.trim().is_empty() {
+            anyhow::bail!("the direct PR base ref is unknown");
+        }
+        let disposition =
+            if crate::merge_pr::stacked_children::is_stackable_parent_branch(&self.base_ref) {
+                "stacked"
+            } else if crate::stale_blocked::guide_conflict_route_enabled(&self.workspace)? {
+                "enabled"
+            } else {
+                "disabled"
+            };
+        println!("{disposition}");
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -256,6 +289,14 @@ impl ParkRecordCli {
     pub fn reaches_forge(&self) -> bool {
         self.command.reaches_forge()
     }
+
+    /// Whether this invocation edits an existing issue or PR's marker record:
+    /// the one write the fleet route carries through the scoped broker
+    /// (#14464). A preview reads but never edits.
+    #[must_use]
+    pub fn edits_marker(&self) -> bool {
+        self.command.edits_marker()
+    }
 }
 
 /// Run the park-record action through the one shared handler.
@@ -264,7 +305,7 @@ impl ParkRecordCli {
 /// Whatever the handler returns; most actions exit the process themselves with
 /// their documented exit codes.
 pub fn handle_park_record_command(cli: ParkRecordCli) -> Result<()> {
-    let writer = WorkflowWriter::for_tools(cli.reaches_forge())?;
+    let writer = WorkflowWriter::for_tools(cli.reaches_forge(), cli.edits_marker())?;
     cli.command.run(writer)
 }
 
@@ -277,10 +318,24 @@ impl ParkRecordCommand {
             ParkRecordCommand::Render(_)
             | ParkRecordCommand::Parse(_)
             | ParkRecordCommand::Released(_)
-            | ParkRecordCommand::Decision(_) => false,
+            | ParkRecordCommand::Decision(_)
+            | ParkRecordCommand::GuideConflictRoute(_) => false,
             ParkRecordCommand::Apply(_) => true,
             // `--file` composes against a local body: the forge is never read.
             ParkRecordCommand::Retract(args) => args.file.is_none(),
+        }
+    }
+
+    /// See [`ParkRecordCli::edits_marker`].
+    pub(crate) fn edits_marker(&self) -> bool {
+        match self {
+            ParkRecordCommand::Apply(args) => !args.dry_run,
+            ParkRecordCommand::Retract(args) => args.file.is_none() && !args.dry_run,
+            ParkRecordCommand::Render(_)
+            | ParkRecordCommand::Parse(_)
+            | ParkRecordCommand::Released(_)
+            | ParkRecordCommand::Decision(_)
+            | ParkRecordCommand::GuideConflictRoute(_) => false,
         }
     }
 
@@ -298,6 +353,7 @@ impl ParkRecordCommand {
                 Ok(())
             }
             ParkRecordCommand::Retract(args) => args.run(writer),
+            ParkRecordCommand::GuideConflictRoute(args) => args.run(),
         }
     }
 }

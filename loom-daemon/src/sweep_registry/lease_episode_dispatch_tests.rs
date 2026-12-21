@@ -122,7 +122,7 @@ fn dispatch_yields_to_a_renewed_in_session_lease_created_before_the_lookback() {
 
     let gh_calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
     assert!(
-        gh_calls.contains("loom:lease-yield"),
+        posted_lease_yield(&gh_calls),
         "a standdown annotation must record the yield; gh log: {gh_calls}"
     );
     assert!(
@@ -162,7 +162,7 @@ fn dispatch_yields_to_a_never_renewed_in_session_lease_in_its_first_interval() {
     assert_eq!(lease_err.earliest_host, "in-session-host");
     assert!(!spawn_log.exists(), "the yield must land before any builder spawn");
     let gh_calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
-    assert!(gh_calls.contains("loom:lease-yield"), "gh log: {gh_calls}");
+    assert!(posted_lease_yield(&gh_calls), "gh log: {gh_calls}");
 }
 
 /// The anti-wedge complement, and the property
@@ -193,7 +193,7 @@ fn dispatch_proceeds_past_an_old_never_renewed_lease() {
     );
     let gh_calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
     assert!(
-        !gh_calls.contains("loom:lease-yield"),
+        !posted_lease_yield(&gh_calls),
         "no standdown may be posted when nothing live was racing; gh log: {gh_calls}"
     );
 }
@@ -226,7 +226,7 @@ fn dispatch_proceeds_past_a_lease_whose_last_renewal_aged_out_of_the_ttl() {
     );
     let gh_calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
     assert!(
-        !gh_calls.contains("loom:lease-yield"),
+        !posted_lease_yield(&gh_calls),
         "an aged-out lease must not produce a standdown; gh log: {gh_calls}"
     );
 }
@@ -376,7 +376,7 @@ fn dispatch_yields_to_a_young_leaseless_foreign_building_claim() {
 
     let gh_calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
     assert!(
-        gh_calls.contains("loom:lease-yield"),
+        posted_lease_yield(&gh_calls),
         "a standdown annotation must record the yield; gh log: {gh_calls}"
     );
     assert!(
@@ -474,7 +474,7 @@ fn dispatch_proceeds_past_its_own_truncated_building_flip() {
     assert_eq!(registry.len(), 1, "the dispatched sweep must remain live");
     let gh_calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
     assert!(
-        !gh_calls.contains("loom:lease-yield")
+        !posted_lease_yield(&gh_calls)
             && !gh_calls.contains("--remove-label loom:building")
             && !gh_calls.contains("--add-label loom:issue"),
         "an own claim must stay building without yielding or resetting; gh log: {gh_calls}"
@@ -518,7 +518,7 @@ fn own_window_fleet_label_does_not_override_a_foreign_lease() {
     assert_eq!(lease_err.earliest_host, "peer-host");
     assert!(!spawn_log.exists());
     let calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
-    assert!(calls.contains("loom:lease-yield"));
+    assert!(posted_lease_yield(&calls));
     assert!(!calls.contains("--remove-label loom:building"));
 }
 
@@ -554,7 +554,7 @@ fn own_window_label_keeps_yield_when_fresh_lease_evidence_changes() {
         assert!(err.downcast_ref::<LeaseOrderDispatchError>().is_some(), "{mode}: {err:#}");
         assert!(!spawn_log.exists(), "{mode}: must not spawn");
         let calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
-        assert!(calls.contains("loom:lease-yield"), "{mode}: must yield");
+        assert!(posted_lease_yield(&calls), "{mode}: must yield");
         assert!(!calls.contains("--remove-label loom:building"), "{mode}: retain label");
     }
 }
@@ -600,7 +600,7 @@ fn dispatch_proceeds_past_a_leaseless_building_label_older_than_the_grace() {
     );
     let gh_calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
     assert!(
-        !gh_calls.contains("loom:lease-yield"),
+        !posted_lease_yield(&gh_calls),
         "no standdown may be posted for a claim label past the grace; gh log: {gh_calls}"
     );
 }
@@ -618,29 +618,6 @@ fn break_lease_comment_reads(ws: &Path, store: &Path) {
         "the shared harness's comment read-back arm changed shape; update this patch"
     );
     std::fs::write(&fake_gh, script.replacen(&marker, &format!("exit 1\n{marker}"), 1)).unwrap();
-}
-
-/// RAII guard for [`COLLISION_DETECT_ENV`], restoring whatever the ambient
-/// process environment actually had. Mirrors `HostIdentityEnvGuard` in
-/// `mod.rs`: a test that unconditionally `remove_var`s leaks into the next
-/// test's `resolve_collision_detection()` result.
-struct CollisionDetectEnvGuard(Option<String>);
-
-impl CollisionDetectEnvGuard {
-    fn enable() -> Self {
-        let prior = std::env::var(guards::COLLISION_DETECT_ENV).ok();
-        std::env::set_var(guards::COLLISION_DETECT_ENV, "1");
-        Self(prior)
-    }
-}
-
-impl Drop for CollisionDetectEnvGuard {
-    fn drop(&mut self) {
-        match &self.0 {
-            Some(v) => std::env::set_var(guards::COLLISION_DETECT_ENV, v),
-            None => std::env::remove_var(guards::COLLISION_DETECT_ENV),
-        }
-    }
 }
 
 /// **Concurrent promotion.** The incident's in-session sweep published its
@@ -669,7 +646,11 @@ fn a_renewed_lease_yields_the_dispatch_from_either_promotion_state() {
             INCIDENT_CREATED_SECS_AGO,
             INCIDENT_RENEWED_SECS_AGO,
         );
-        let _detect = CollisionDetectEnvGuard::enable();
+        // Restores whatever the ambient process environment actually had for
+        // `guards::COLLISION_DETECT_ENV` — the same shared guard `mod.rs`'s tests
+        // use as `HostIdentityEnvGuard`: a test that unconditionally `remove_var`s
+        // leaks into the next test's `resolve_collision_detection()` result.
+        let _detect = crate::env_test_support::EnvGuard::set(guards::COLLISION_DETECT_ENV, "1");
 
         let err = registry
             .dispatch(&SweepKind::Issue(issue), None, None, None, None)
@@ -718,7 +699,7 @@ fn an_unreadable_forge_fails_closed_without_spawning() {
     assert!(!spawn_log.exists(), "the stand-down must land before any builder spawn");
     let gh_calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
     assert!(
-        !gh_calls.contains("loom:lease-yield"),
+        !posted_lease_yield(&gh_calls),
         "no standdown may be posted when no peer won; gh log: {gh_calls}"
     );
 }

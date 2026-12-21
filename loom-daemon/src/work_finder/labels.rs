@@ -1,7 +1,5 @@
 //! Work-finder label constants — split out as a sibling module rather than
-//! appended to `work_finder.rs`: that module is over the 1000-line ratchet
-//! threshold and frozen at its current size (see
-//! `.loom/docs/file-size-policy.md`).
+//! appended to `work_finder.rs`.
 //!
 //! The label *sets* here ([`PARK_LABELS`], [`SKIP_LABELS`]) are derived from
 //! the label registry's `park` / `skip` properties (`defaults/labels.json`,
@@ -52,13 +50,25 @@ pub static PARK_LABELS: LabelSet = LabelSet::new(|| embedded_set_with_retired("p
 pub const BUILDING_LABEL: &str = "loom:building";
 
 /// The operator hold (#11795): a human must act or decide now, and only a
-/// human removes it. It is a park ([`PARK_LABELS`]) on issues and pull
-/// requests alike (#11861), so no role and no dispatch route acts on it:
-/// before the fold `loom:operator-only` carried the park and this label was
-/// skip-only, and a hold applied after dispatch was overridden by watchdog
-/// re-dispatch, checkpoint resume or the epic supervisor (#4366). Champion's
-/// own merge-risk and critical-file holds are [`BLOCKED_HOLD_LABEL`] plus a
-/// hold marker, not this label.
+/// human removes it — bar the one exception below. It is a park
+/// ([`PARK_LABELS`]) on issues and pull requests alike (#11861), so no role
+/// and no dispatch route acts on it: before the fold `loom:operator-only`
+/// carried the park and this label was skip-only, and a hold applied after
+/// dispatch was overridden by watchdog re-dispatch, checkpoint resume or the
+/// epic supervisor (#4366). Champion's own merge-risk and critical-file holds
+/// are [`BLOCKED_HOLD_LABEL`] plus a hold marker, not this label.
+///
+/// **The one hold the daemon both applies and lifts (#15967).** On a PR, a
+/// no-change review pass at one head that reaches
+/// `rework.noChangePassesPerHead` makes `lease pr release` / `reap` apply
+/// this label beside a `<!-- loom:no-change-hold … -->` evidence comment
+/// ([`crate::judge_backstop`]). The step tick then lifts that hold — and
+/// only that one, found by its own record, never a human's — on a new head
+/// or a change in the head's CI state ([`crate::step_dispatch::hold_release`]),
+/// and `lease pr backstop-clear` does too. The label still means "a human
+/// must act"; what no longer holds is "nothing but a human ever removes it".
+/// A reader deciding whether a `loom:operator` PR may be worked reads the
+/// park, not who removes it.
 ///
 /// What the human must do is read from the body, not from a sub-label: a
 /// ```` ```decision ```` block (#10057) makes it a decision, a capability

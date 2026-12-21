@@ -580,20 +580,16 @@ pub fn resolve_dispatch_stagger(config: &StartupRaceConfig) -> Duration {
 /// but can be disabled entirely via env or config.
 #[must_use]
 pub fn resolve_watchdog_enabled(config: &StartupRaceConfig) -> bool {
-    if let Ok(v) = std::env::var(WATCHDOG_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.watchdog_enabled.unwrap_or(true)
+    crate::env_flag::env_flag(WATCHDOG_ENABLE_ENV)
+        .or(config.watchdog_enabled)
+        .unwrap_or(true)
 }
 
 /// Resolve the watchdog no-progress timeout, precedence **env > config >
 /// default** (Issue #3887).
 #[must_use]
 pub fn resolve_watchdog_timeout(config: &StartupRaceConfig) -> Duration {
-    let secs = std::env::var(WATCHDOG_TIMEOUT_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    let secs = crate::env_flag::env_positive(WATCHDOG_TIMEOUT_ENV)
         .or(config.watchdog_timeout_secs)
         .unwrap_or(DEFAULT_WATCHDOG_TIMEOUT_SECS);
     Duration::from_secs(secs)
@@ -603,10 +599,7 @@ pub fn resolve_watchdog_timeout(config: &StartupRaceConfig) -> Duration {
 /// (Issue #3887).
 #[must_use]
 pub fn resolve_watchdog_interval(config: &StartupRaceConfig) -> Duration {
-    let secs = std::env::var(WATCHDOG_INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    let secs = crate::env_flag::env_positive(WATCHDOG_INTERVAL_ENV)
         .or(config.watchdog_interval_secs)
         .unwrap_or(DEFAULT_WATCHDOG_INTERVAL_SECS);
     Duration::from_secs(secs)
@@ -619,20 +612,16 @@ pub fn resolve_watchdog_interval(config: &StartupRaceConfig) -> Duration {
 /// `autonomous.watchdog.reviewStall = false`.
 #[must_use]
 pub fn resolve_review_stall_enabled(config: &StartupRaceConfig) -> bool {
-    if let Ok(v) = std::env::var(REVIEW_STALL_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.review_stall_enabled.unwrap_or(true)
+    crate::env_flag::env_flag(REVIEW_STALL_ENABLE_ENV)
+        .or(config.review_stall_enabled)
+        .unwrap_or(true)
 }
 
 /// Resolve the review-phase stall (log-silence) timeout, precedence **env >
 /// config > default** (Issue #3910).
 #[must_use]
 pub fn resolve_review_stall_timeout(config: &StartupRaceConfig) -> Duration {
-    let secs = std::env::var(REVIEW_STALL_TIMEOUT_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    let secs = crate::env_flag::env_positive(REVIEW_STALL_TIMEOUT_ENV)
         .or(config.review_stall_timeout_secs)
         .unwrap_or(DEFAULT_REVIEW_STALL_TIMEOUT_SECS);
     Duration::from_secs(secs)
@@ -642,10 +631,7 @@ pub fn resolve_review_stall_timeout(config: &StartupRaceConfig) -> Duration {
 /// config > default** (Issue #4003).
 #[must_use]
 pub fn resolve_startup_proof_grace(config: &StartupRaceConfig) -> Duration {
-    let secs = std::env::var(STARTUP_PROOF_GRACE_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    let secs = crate::env_flag::env_positive(STARTUP_PROOF_GRACE_ENV)
         .or(config.startup_proof_grace_secs)
         .unwrap_or(DEFAULT_STARTUP_PROOF_GRACE_SECS);
     Duration::from_secs(secs)
@@ -659,20 +645,16 @@ pub fn resolve_startup_proof_grace(config: &StartupRaceConfig) -> Duration {
 /// `LOOM_SWEEP_STALE_SWEEP=0` or `autonomous.watchdog.staleSweep = false`.
 #[must_use]
 pub fn resolve_stale_sweep_enabled(config: &StartupRaceConfig) -> bool {
-    if let Ok(v) = std::env::var(STALE_SWEEP_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.stale_sweep_enabled.unwrap_or(true)
+    crate::env_flag::env_flag(STALE_SWEEP_ENABLE_ENV)
+        .or(config.stale_sweep_enabled)
+        .unwrap_or(true)
 }
 
 /// Resolve the stale-sweep age sanity ceiling, precedence **env > config >
 /// default** (Issue #7529).
 #[must_use]
 pub fn resolve_stale_sweep_age(config: &StartupRaceConfig) -> Duration {
-    let secs = std::env::var(STALE_SWEEP_AGE_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    let secs = crate::env_flag::env_positive(STALE_SWEEP_AGE_ENV)
         .or(config.stale_sweep_age_secs)
         .unwrap_or(DEFAULT_STALE_SWEEP_AGE_SECS);
     Duration::from_secs(secs)
@@ -688,7 +670,9 @@ pub fn resolve_stale_sweep_age(config: &StartupRaceConfig) -> Duration {
 /// watchdog** (#3910, when `review_stall_timeout` is `Some`) cancels +
 /// re-dispatches (once, bounded) any still-running sweep past startup whose log
 /// has gone silent past that timeout — the hung-Judge/Doctor case. Mirrors
-/// [`spawn_reaper_task`]: brief lock per tick, never held across the sleep.
+/// [`spawn_reaper_task`]: brief lock per tick, never held across the sleep,
+/// and a tick that meets the registry lock poisoned reads on through it
+/// rather than end the watchdog (#17313).
 pub fn spawn_watchdog_task(
     registry: Arc<Mutex<SweepRegistry>>,
     timeout: Duration,
@@ -717,6 +701,7 @@ pub fn spawn_watchdog_task(
         // First tick fires immediately; skip it so we don't act at boot before
         // any sweep has had a chance to start.
         ticker.tick().await;
+        let mut poison_reported = false;
         loop {
             ticker.tick().await;
             // Same tick runs all four liveness backstops: the startup-hang
@@ -729,21 +714,17 @@ pub fn spawn_watchdog_task(
             // it). All hold the registry lock only briefly, never across the
             // sleep.
             let (restarted, recovered, unstalled, reaped_stale) = {
-                match registry.lock() {
-                    Ok(mut r) => {
-                        let restarted = r.watchdog_once(timeout);
-                        let recovered = r.midbuild_watchdog_once();
-                        let unstalled =
-                            review_stall_timeout.map_or(0, |t| r.review_stall_watchdog_once(t));
-                        let reaped_stale = stale_sweep_params
-                            .map_or(0, |(age, silence)| r.stale_sweep_watchdog_once(age, silence));
-                        (restarted, recovered, unstalled, reaped_stale)
-                    }
-                    Err(poisoned) => {
-                        log::error!("sweep_registry: watchdog mutex poisoned ({poisoned:?})");
-                        return;
-                    }
-                }
+                let mut r = super::reaper::lock_recovering_poison(
+                    &registry,
+                    "watchdog",
+                    &mut poison_reported,
+                );
+                let restarted = r.watchdog_once(timeout);
+                let recovered = r.midbuild_watchdog_once();
+                let unstalled = review_stall_timeout.map_or(0, |t| r.review_stall_watchdog_once(t));
+                let reaped_stale = stale_sweep_params
+                    .map_or(0, |(age, silence)| r.stale_sweep_watchdog_once(age, silence));
+                (restarted, recovered, unstalled, reaped_stale)
             };
             if restarted > 0 {
                 log::warn!(
@@ -2250,8 +2231,7 @@ impl SweepRegistry {
 )]
 mod tests;
 
-// #8413's own cases, in a sibling file because `tests.rs` is at its file-size
-// ratchet baseline (`.loom/docs/file-size-policy.md`).
+// #8413's own cases, in a sibling file beside `tests.rs`.
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -2262,7 +2242,7 @@ mod tests;
 mod liveness_tests;
 
 // #9533: the shared-liveness + drain-gate cases, beside (not inside)
-// `tests.rs`, which is at its file-size ratchet baseline.
+// `tests.rs`.
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,

@@ -164,12 +164,11 @@ fn entry_path(root: &Path, context: &TraceContext) -> PathBuf {
 }
 
 fn write(root: &Path, entry: &JoinEntry) -> anyhow::Result<()> {
-    let dir = root.join(JOIN_DIR);
-    std::fs::create_dir_all(&dir)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-    serde_json::to_writer(&mut tmp, entry)?;
-    tmp.persist(entry_path(root, &entry.context))
-        .map_err(|e| e.error)?;
+    crate::fs_util::write_atomic(
+        &entry_path(root, &entry.context),
+        &serde_json::to_vec(entry)?,
+        crate::fs_util::AtomicOpts::default(),
+    )?;
     Ok(())
 }
 

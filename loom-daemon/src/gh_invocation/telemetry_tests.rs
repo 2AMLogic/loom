@@ -3,7 +3,7 @@ use super::*;
 use crate::gh_invocation::{
     AccessIntent, GhBinSource, GhCompletion, GhInvocation, GhTarget, Operation, ParentContext,
 };
-use crate::observability::ops::capture::capture;
+use crate::observability::ops::capture::{capture, without_global_sink};
 use crate::telemetry::trace::journal::Journal;
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
@@ -205,6 +205,49 @@ fn a_spawn_failure_leaves_a_local_completion_record() {
     assert_eq!(attr(&captured.spans[0], "github.outcome"), Some("spawn_failed"));
     assert_eq!(attr(&captured.spans[0], "github.launcher"), Some("path"));
     assert_eq!(read_records(&records_dir)[0].outcome, Outcome::SpawnFailed);
+}
+
+#[test]
+fn failure_records_keep_their_hour_file_name_mode_and_retention() {
+    let tmp = tempfile::tempdir().unwrap();
+    let records_dir = tmp.path().to_path_buf();
+    std::fs::set_permissions(&records_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let hour = Utc::now().timestamp().div_euclid(3600);
+    let file = |h: i64| records_dir.join(format!("failures-{h}.jsonl"));
+    let calls_file = records_dir.join(format!("calls-{}.jsonl", hour - RETAIN_HOURS - 2));
+    std::fs::write(file(hour - RETAIN_HOURS - 1), "x\n").unwrap();
+    std::fs::write(file(hour - RETAIN_HOURS), "kept\n").unwrap();
+    std::fs::write(&calls_file, "kept\n").unwrap();
+    let record = FailureRecord {
+        t: hour * 3600,
+        operation: "issue.list".to_string(),
+        access_intent: "read".to_string(),
+        target: "acme/widgets".to_string(),
+        outcome: Outcome::ExitNonzero,
+        exit_code: Some(7),
+        duration_ms: 7,
+        context_source: "missing".to_string(),
+        trace_id: "trace".to_string(),
+        span_id: "span".to_string(),
+    };
+
+    set_test_record_dir(Some(records_dir.clone()));
+    record_failure(&record);
+    set_test_record_dir(None);
+
+    assert_eq!(
+        read_records(&records_dir),
+        vec![record],
+        "the record round-trips through its own hour file"
+    );
+    let mode = std::fs::metadata(file(hour)).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "a fresh hour file is owner-only");
+    assert!(
+        !file(hour - RETAIN_HOURS - 1).exists(),
+        "a fresh hour file prunes those past the retention window"
+    );
+    assert!(file(hour - RETAIN_HOURS).exists(), "the window's edge hour is kept");
+    assert!(calls_file.exists(), "another sink's files are not pruned");
 }
 
 #[test]
@@ -629,4 +672,191 @@ fn a_graphql_write_span_carries_the_explicit_pr_number() {
     // Without the explicit number, argv names none: the attribute is absent.
     let (_, spans, _) = run(graphql(false), "echo ok");
     assert_eq!(attr(&spans[0], "github.number"), None);
+}
+
+// #16167: a clean successful read is exported 1 in READ_SAMPLE_EVERY through
+// the ops sink; a failure, a write or an unusual billing always is.
+
+fn billed(class: super::super::billing::BillingClass) -> super::super::billing::Billing {
+    super::super::billing::Billing::sent(
+        Some(200),
+        "",
+        Some(1),
+        class,
+        "core",
+        &super::super::accounting::cred_of_with(None, false),
+        "reader",
+    )
+}
+
+/// A span for `inv` whose ID is (not) in the sample, found by trying
+/// invocation keys in order: the ID is derived, so the search is
+/// deterministic and the key found lands the same way every time.
+fn span_in_sample(inv: &GhInvocation, sampled: bool, at: DateTime<Utc>) -> InvocationSpan {
+    (0..10_000)
+        .map(|i| InvocationSpan::open_at(inv, at, format!("7.{i}")))
+        .find(|s| read_sampled(&s.context.span_id) == sampled)
+        .expect("some key lands in each residue class")
+}
+
+#[test]
+fn read_sampling_is_deterministic_uniform_and_exactly_the_residue_rule() {
+    set_test_read_sample_every(Some(READ_SAMPLE_EVERY));
+    let at = Utc::now();
+    let inv = read_op();
+    let spans: Vec<_> = (0..2_000)
+        .map(|i| InvocationSpan::open_at(&inv, at, format!("7.{i}")))
+        .collect();
+    let taken: Vec<_> = spans
+        .iter()
+        .map(|s| read_sampled(&s.context.span_id))
+        .collect();
+    // The same facts decide the same way, every time: a replay agrees.
+    for s in &spans {
+        let again = InvocationSpan::open_at(&inv, at, s.invocation.clone());
+        assert_eq!(read_sampled(&again.context.span_id), read_sampled(&s.context.span_id));
+    }
+    // Uniform: the share taken is the period's, give or take sampling noise.
+    let rate = taken.iter().filter(|t| **t).count() as f64 / taken.len() as f64;
+    assert!(
+        (rate - 1.0 / READ_SAMPLE_EVERY as f64).abs() < 0.03,
+        "took {rate} of {}",
+        taken.len()
+    );
+    assert!(taken.iter().any(|t| *t) && taken.iter().any(|t| !*t));
+    // The whole rule is the ID's residue.
+    for s in &spans {
+        let v = u64::from_str_radix(s.context.span_id.as_str(), 16).unwrap();
+        assert_eq!(read_sampled(&s.context.span_id), v.is_multiple_of(READ_SAMPLE_EVERY));
+    }
+    set_test_read_sample_every(None);
+}
+
+#[test]
+fn failures_writes_and_unusual_billing_are_always_exported_only_clean_reads_sample() {
+    use super::super::billing::BillingClass;
+    set_test_read_sample_every(Some(READ_SAMPLE_EVERY));
+    let at = Utc::now();
+    let not_sent = super::super::billing::Billing::not_sent(
+        "core",
+        &super::super::accounting::cred_of_with(None, false),
+        "reader",
+    );
+    for sampled in [true, false] {
+        let id = span_in_sample(&read_op(), sampled, at).context.span_id;
+        // A clean successful read, full-priced or a free 304: exactly the sample.
+        assert_eq!(exported(&read_op(), Outcome::Ok, &billed(BillingClass::Ok), &id), sampled);
+        assert_eq!(
+            exported(&read_op(), Outcome::NotModified, &billed(BillingClass::NotModified), &id),
+            sampled
+        );
+        // Every failure, whatever it was billed.
+        for outcome in Outcome::ALL.into_iter().filter(|o| o.is_failure()) {
+            assert!(exported(&read_op(), outcome, &not_sent, &id), "{outcome:?}");
+        }
+        // A write, clean or not.
+        for billing in [
+            BillingClass::Ok,
+            BillingClass::RateLimited,
+            BillingClass::Error,
+        ] {
+            assert!(exported(&api_op(AccessIntent::Write), Outcome::Ok, &billed(billing), &id));
+        }
+        // A read GitHub billed as a limit — the "rate-limited success" — or
+        // anything else unusual, on an ok process outcome.
+        for billing in [
+            BillingClass::RateLimited,
+            BillingClass::SecondaryLimited,
+            BillingClass::Error,
+            BillingClass::NotSent,
+        ] {
+            assert!(
+                exported(&read_op(), Outcome::Ok, &billed(billing), &id),
+                "{}",
+                billing.as_str()
+            );
+        }
+    }
+    set_test_read_sample_every(None);
+}
+
+#[test]
+fn a_sampled_out_read_is_dropped_on_the_ops_sink_path_only() {
+    set_test_read_sample_every(Some(READ_SAMPLE_EVERY));
+    let at = Utc::now();
+    let inv = read_op();
+    let clean = billed(super::super::billing::BillingClass::Ok);
+    let in_sample = span_in_sample(&inv, true, at).invocation;
+    let out_of_sample = span_in_sample(&inv, false, at).invocation;
+    assert_ne!(in_sample, out_of_sample);
+
+    // Ops sink: the in-sample read is emitted, the sampled-out one is not.
+    let (_, captured) = capture(|| {
+        InvocationSpan::open_at(&inv, at, in_sample.clone()).finish(
+            &inv,
+            GhBinSource::EnvOverride,
+            Outcome::Ok,
+            Some(0),
+            &clean,
+        )
+    });
+    assert_eq!(captured.spans.len(), 1);
+    let (_, captured) = capture(|| {
+        InvocationSpan::open_at(&inv, at, out_of_sample.clone()).finish(
+            &inv,
+            GhBinSource::EnvOverride,
+            Outcome::Ok,
+            Some(0),
+            &clean,
+        )
+    });
+    assert!(captured.spans.is_empty(), "a sampled-out successful read is not exported");
+
+    // A failed read at the same key: still an error span and a local record.
+    let tmp = tempfile::tempdir().unwrap();
+    let records = tmp.path().join("records");
+    set_test_record_dir(Some(records.clone()));
+    let (_, captured) = capture(|| {
+        InvocationSpan::open_at(&inv, at, out_of_sample.clone()).finish(
+            &inv,
+            GhBinSource::EnvOverride,
+            Outcome::ExitNonzero,
+            Some(1),
+            &billed(super::super::billing::BillingClass::Error),
+        )
+    });
+    set_test_record_dir(None);
+    assert_eq!(captured.spans.len(), 1);
+    assert_eq!(captured.spans[0].status, SpanStatus::Error);
+    assert_eq!(read_records(&records).len(), 1);
+
+    // The journal delivery never samples: the sampled-out key is journalled.
+    let sweep = TraceContext::derived("sweep", &["acme/widgets", "sweep-issue-16167-1"]);
+    let context_file = tmp
+        .path()
+        .join("trace-context")
+        .join("sweep-issue-16167-1.json");
+    set_test_ambient(Some(&sweep.traceparent()), Some(context_file.clone()));
+    let journalled = read_op().parent(ParentContext::Parent(sweep.clone()));
+    without_global_sink(|| {
+        InvocationSpan::open_at(&journalled, at, out_of_sample.clone()).finish(
+            &journalled,
+            GhBinSource::EnvOverride,
+            Outcome::Ok,
+            Some(0),
+            &clean,
+        )
+    });
+    set_test_ambient(None, None);
+    let spans = Journal::for_context(&context_file).completed().unwrap();
+    assert_eq!(spans.len(), 1, "the journal path is not sampled");
+    assert_eq!(spans[0].context.trace_id, sweep.trace_id);
+    set_test_read_sample_every(None);
+}
+
+#[test]
+fn read_sample_period_is_pinned_and_test_threads_default_to_every_read() {
+    assert_eq!(READ_SAMPLE_EVERY, 10, "see the constant's doc for the measurement behind it");
+    set_test_read_sample_every(None);
+    assert_eq!(read_sample_every(), 1);
 }

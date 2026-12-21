@@ -532,8 +532,8 @@ pub struct HealthInputs {
     /// `loom-daemon health` CLI collector via
     /// [`crate::limit_calibration::compute_with_fallback`] — claude-monitor's
     /// `usage_history` where present, else #8347's persisted
-    /// `weekly_point_samples` joined by #8348's
-    /// [`crate::activity::calibrate`] — and rendered by
+    /// `weekly_point_samples`, both joined by
+    /// [`crate::limit_calibration::join_daily_series`] — and rendered by
     /// [`calibration_section::assess_limit_calibration`].
     ///
     /// `None` means "not collected": neither source was readable on this
@@ -569,12 +569,6 @@ pub struct HealthInputs {
     /// nothing measurable (e.g. macOS, which has no `/proc` at all), the same
     /// silent-degrade contract [`crate::tmpfs_visibility`] documents.
     pub tmpfs_visibility: Option<crate::tmpfs_visibility::TmpfsVisibilitySnapshot>,
-    /// The CI-telemetry poller's health on this host (issue #9014), collected
-    /// by the `loom-daemon health` CLI via
-    /// [`crate::ci_telemetry::collect_health`] and rendered by
-    /// [`ci_telemetry_section::assess_ci_telemetry`] — no section unless the
-    /// poller is enabled here.
-    pub ci_telemetry: Option<crate::ci_telemetry::CiTelemetryHealth>,
     /// The last fleet-sync pass snapshot ([`crate::fleet_sync::probe_status`]),
     /// rendered by [`fleet_identity_section::assess_fleet_identity`] (#11740).
     pub fleet_sync: Option<crate::fleet_sync::FleetSyncStatus>,
@@ -582,6 +576,14 @@ pub struct HealthInputs {
     /// ([`crate::resync_pin::read_pins`]), for
     /// [`review_role_pins_section::assess_review_role_pins`] (#11970).
     pub resync_pins: Vec<(String, Vec<String>)>,
+    /// Managed checkouts whose `origin` names an owner the forge does not
+    /// answer under (#14223), collected by the `loom-daemon health` CLI via
+    /// [`crate::credential_preflight::owner_drift::collect_canonical_drift`]
+    /// from the daemon-reported roots, and rendered by
+    /// [`owner_drift_section::assess_owner_drift`]. `None` when the
+    /// collection could not run at all (the daemon did not answer, so there
+    /// is no root list) — no section, not an all-clear.
+    pub owner_drift: Option<Vec<crate::credential_preflight::owner_drift::CanonicalDrift>>,
 }
 
 // ============================================================================
@@ -2213,8 +2215,7 @@ pub fn assess_throughput(inputs: &HealthInputs) -> HealthSection {
 // ============================================================================
 //
 // `assess_operator_attention` lives in the `operator_attention` sibling
-// module and is re-exported here, mirroring `holds` (#7990) just above: this
-// file sits at its `.loom/docs/file-size-policy.md` ratchet, so new
+// module and is re-exported here, mirroring `holds` (#7990) just above: new
 // assessment logic goes in a sibling module and this file only carries the
 // dispatch line.
 
@@ -2276,8 +2277,8 @@ pub fn assess_stale_sweeps(inputs: &HealthInputs) -> HealthSection {
 // ============================================================================
 
 /// The wrong-repo-resolution escalation (Issue #8513) this section applies
-/// on top of the staleness rules below — a sibling module so this file, over
-/// `.loom/docs/file-size-policy.md`'s threshold, does not grow to hold it.
+/// on top of the staleness rules below — a sibling module so this file does
+/// not grow to hold it.
 mod auto_update_stale_repo;
 
 /// Assess the auto_update section: the autonomous self-update loop's own
@@ -2454,9 +2455,9 @@ pub use holds::{assess_pool_hold, assess_worktree_reaper};
 
 /// The conditional `observability` section (#4830/#5083/#5337): exporter
 /// anomalies only — host-identity mismatch, never-exported, failing and
-/// misconfigured. Lives in its own file (#8572) for the same file-size-ratchet
-/// reason as [`calibration_section`] and [`transcript_ingest_section`]; the
-/// move was pure, with no behavior change.
+/// misconfigured. Lives in its own file (#8572), like [`calibration_section`]
+/// and [`transcript_ingest_section`]; the move was pure, with no behavior
+/// change.
 mod observability_section;
 
 pub use observability_section::assess_observability;
@@ -2496,12 +2497,6 @@ mod tmpfs_visibility_section;
 
 pub use tmpfs_visibility_section::assess_tmpfs_visibility;
 
-/// The `ci_telemetry` section (issue #9014): whether the opted-in CI poller
-/// is polling here, or refused by the fleet-captain gate.
-mod ci_telemetry_section;
-
-pub use ci_telemetry_section::assess_ci_telemetry;
-
 /// The `fleet_identity` section (#11740): Degraded when this host's identity
 /// names no fleet-store host, so its fleet config is not being applied.
 mod fleet_identity_section;
@@ -2516,6 +2511,14 @@ mod review_role_pins_section;
 pub use review_role_pins_section::{
     assess_review_role_pins, is_review_role_pin, pinned_review_roles,
 };
+
+/// The `owner_drift` section (#14223): Degraded when a managed checkout's
+/// `origin` names an owner the forge does not answer under (a transfer the
+/// remote was never re-pointed after), so its reads are shed under a stale
+/// credential.
+mod owner_drift_section;
+
+pub use owner_drift_section::assess_owner_drift;
 
 // ============================================================================
 // Codex accounts (Issue #8407) — conditional
@@ -2545,12 +2548,16 @@ mod busy;
 /// round-trip that could not happen), and the overall verdict is `Dead` so the
 /// exit code is `2` rather than a misleading `1`.
 ///
-/// Every section is unconditional except `observability` (#4830),
-/// `codesign_identity` (#7605), `limit_calibration` (#8063/#8349), `codex`
-/// (#8407) and `tmpfs_visibility` (#8572), each of which is appended only
-/// when there is something to report — see [`assess_observability`],
-/// [`assess_codesign_identity`], [`assess_limit_calibration`],
-/// [`codex_accounts::assess`] and [`assess_tmpfs_visibility`].
+/// Every section is unconditional except seven, in two shapes.
+/// `observability` (#4830), `codesign_identity` (#7605), `tmpfs_visibility`
+/// (#8572) and `review_role_pins` (#11970) are appended only when there is
+/// something to report — see [`assess_observability`],
+/// [`assess_codesign_identity`], [`assess_tmpfs_visibility`] and
+/// [`assess_review_role_pins`]. `limit_calibration` (#8063/#8349), `codex`
+/// (#8407) and `owner_drift` (#14223) are appended whenever their collection
+/// ran or the signal applies on this host, Green when clean — see
+/// [`assess_limit_calibration`], [`codex_accounts::assess`] and
+/// [`assess_owner_drift`].
 ///
 /// # `IndeterminateBusy` (#6191, #8163)
 ///
@@ -2588,9 +2595,9 @@ pub fn assess(inputs: &HealthInputs) -> HealthReport {
     sections.extend(assess_limit_calibration(inputs));
     sections.extend(assess_transcript_ingest(inputs));
     sections.extend(assess_tmpfs_visibility(inputs));
-    sections.extend(assess_ci_telemetry(inputs));
     sections.extend(assess_fleet_identity(inputs));
     sections.extend(assess_review_role_pins(inputs));
+    sections.extend(assess_owner_drift(inputs));
     let overall = if dead {
         Verdict::Dead
     } else if sections.iter().all(|s| s.verdict.is_green()) {
@@ -2750,6 +2757,9 @@ pub fn work_finder_log_tick_age_secs(
         .lines()
         .rev()
         .filter(|line| line.contains(WORK_FINDER_LOG_MARKER))
+        // The tick watchdog's stall line carries the marker but means the loop
+        // is NOT alive; counting it would turn a wedge into LogCorroborated (#16434).
+        .filter(|line| !line.contains(crate::work_finder::STALL_LINE_MARKER))
         .find_map(parse_log_line_stamp)?;
     Some(u64::try_from((now_utc - stamp).num_seconds()).unwrap_or(0))
 }
@@ -2849,8 +2859,7 @@ pub fn format_age(secs: i64) -> String {
 #[allow(clippy::unwrap_used)]
 mod tests;
 
-// Issue #8504's UTC-`Z` regression coverage: kept out of `tests.rs` itself
-// (already over `.loom/docs/file-size-policy.md`'s threshold and frozen) by
+// Issue #8504's UTC-`Z` regression coverage: kept out of `tests.rs` itself by
 // declaring it here instead, at its existing file path under `health/tests/`.
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

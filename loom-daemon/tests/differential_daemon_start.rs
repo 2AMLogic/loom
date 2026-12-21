@@ -437,6 +437,19 @@ enum Divergence {
     /// out literally in this file rather than imported from the renderer, so a
     /// later change to the supervision block cannot ride in under this class.
     SupervisionPolicy11058,
+    /// The unit gained `OOMScoreAdjust=100` on purpose (#16271): the daemon
+    /// sits below the agent scopes (raised to 200 at spawn), so a starved
+    /// host kills an agent before the daemon that would relaunch it.
+    ///
+    /// Mechanism: a deliberate edit to the systemd supervision block, not a
+    /// porting artefact. Recognised by replaying that exact edit
+    /// ([`replay_16271`]) over the answer already carrying the #11058 edit —
+    /// the shell's document never had either — and requiring the result to
+    /// match the port, alone or composed with the other classes. The
+    /// replacement text is written out literally in this file rather than
+    /// imported from the renderer, so a later change to the supervision block
+    /// cannot ride in under this class.
+    SupervisionPolicy16271,
     /// The systemd unit stopped carrying the dispatcher's autonomy env on
     /// purpose (#11951): the host's supervisor env (a drop-in) or its config
     /// owns `LOOM_WORK_FINDER`, `LOOM_MAIN_HEALTH_GATE`, `LOOM_FORCE_SCOPE` and
@@ -530,6 +543,35 @@ fn replay_11058(doc: &str) -> String {
     }
     if once(OLD_HELP_POLICY) {
         return doc.replace(OLD_HELP_POLICY, NEW_HELP_POLICY);
+    }
+    doc.to_string()
+}
+
+/// The #11058 `[Service]` supervision lines the #16271 edit is applied over.
+const OLD_UNIT_OOM_COMMENT: &str =
+    "# stops the whole unit (the systemd default, OOMPolicy=stop, did).\n\
+     Restart=always\n";
+/// The same lines once #16271 added its comment and `OOMScoreAdjust=100`.
+const NEW_UNIT_OOM_COMMENT: &str =
+    "# stops the whole unit (the systemd default, OOMPolicy=stop, did).\n\
+     # OOMScoreAdjust=100: below the agent scopes (200), so a starved host\n\
+     # kills an agent before the daemon (#16271). The lowest a --user unit\n\
+     # can hold; a lower value is silently refused.\n\
+     Restart=always\n";
+const OLD_UNIT_OOM_POLICY: &str = "OOMPolicy=continue\nSuccessExitStatus=143 130\n";
+const NEW_UNIT_OOM_POLICY: &str =
+    "OOMPolicy=continue\nOOMScoreAdjust=100\nSuccessExitStatus=143 130\n";
+
+/// The document with exactly the #16271 edit applied (over a document that
+/// already carries the #11058 edit), or unchanged when it carries none of the
+/// replaced text. Each fragment must occur exactly once, so a mangled or
+/// duplicated block is left alone and stays unexplained.
+fn replay_16271(doc: &str) -> String {
+    let once = |pat: &str| doc.matches(pat).count() == 1;
+    if once(OLD_UNIT_OOM_COMMENT) && once(OLD_UNIT_OOM_POLICY) {
+        return doc
+            .replace(OLD_UNIT_OOM_COMMENT, NEW_UNIT_OOM_COMMENT)
+            .replace(OLD_UNIT_OOM_POLICY, NEW_UNIT_OOM_POLICY);
     }
     doc.to_string()
 }
@@ -662,6 +704,17 @@ fn classify(shell: &Answer, port: &Answer) -> Result<Vec<Divergence>, ()> {
     if replayed.stdout != shell.stdout {
         found.push(Divergence::SupervisionPolicy11058);
     }
+    // #16271 builds on the #11058 document, so it is replayed second.
+    let replayed_16271 = Answer {
+        stdout: replay_16271(&replayed.stdout),
+        ..replayed.clone()
+    };
+    let replayed = if replayed_16271.stdout != replayed.stdout {
+        found.push(Divergence::SupervisionPolicy16271);
+        replayed_16271
+    } else {
+        replayed
+    };
     if replayed.stdout != port.stdout {
         found.extend(classify_stdout(&replayed, port).ok_or(())?);
     }

@@ -135,7 +135,7 @@ retry = "backoff-safe"
 version_support = { github = "0", gitea = "1.24" }
 test_id = "forge-probe::ci-landing::ci-workflow-runs-for-sha"
 test_status = "declared"
-owner = "daemon-ci-telemetry"
+owner = "daemon-landing"
 risk = "high"
 high_risk_cases = ["queued-hidden-ci"]
 github = { commands = [
@@ -143,6 +143,7 @@ github = { commands = [
   "gh run view",
 ], routes = [
   "GET repos/{owner}/{repo}/actions/runs?head_sha={sha}",
+  "GET repos/{owner}/{repo}/actions/workflows/{id}/runs",
 ] }
 platform_support = "unknown"
 adapter_coverage = "partial"
@@ -153,16 +154,13 @@ unknowns = [
 ]
 [[operation.callers]]
 kind = "rust"
-path = "loom-daemon/src/ci_telemetry/api.rs"
-[[operation.callers]]
-kind = "rust"
-path = "loom-daemon/src/ci_telemetry/suites.rs"
-[[operation.callers]]
-kind = "rust"
 path = "loom-daemon/src/gh_state_probe.rs"
 [[operation.callers]]
 kind = "script"
 path = "scripts/ci-image-inputs.sh"
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/cli/ci_docs_only/proof.rs"
 
 [[operation]]
 id = "ci.stale-check-freshness"
@@ -189,6 +187,7 @@ high_risk_cases = ["queued-hidden-ci", "expected-head-merge"]
 github = { commands = [], routes = [
   "GET repos/{owner}/{repo}/commits/{ref}",
   "GET repos/{owner}/{repo}/commits/{sha}/check-runs",
+  "GET repos/{owner}/{repo}/branches/{branch}",
 ] }
 platform_support = "unknown"
 adapter_coverage = "partial"
@@ -200,6 +199,9 @@ notes = "#8248/#8508: the freshness guard and its re-date remedy were deleted by
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/merge_pr/stale_checks/fetch.rs"
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/merge_pr/hold_release.rs"
 
 # --- branch-update-guarded-merge ---------------------------------------------
 
@@ -281,7 +283,7 @@ summary = "Server-side update of a PR branch from its base."
 profile = "required-ci-landing"
 disposition = "optional"
 class = "write"
-inputs = ["owner", "repo", "number", "expected_head_sha"]
+inputs = ["owner", "repo", "number", "head_repo", "expected_head_sha"]
 outputs = ["message", "url"]
 required_fields = []
 actor = "daemon"
@@ -315,6 +317,11 @@ unknowns = [
 [[operation.callers]]
 kind = "script"
 path = "defaults/scripts/lib/forge-helpers.sh"
+symbol = "forge_update_branch_pinned"
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/merge_pr/strict_base.rs"
+symbol = "recover"
 
 [[operation]]
 id = "branch.delete-after-merge"
@@ -457,6 +464,7 @@ risk = "high"
 high_risk_cases = ["revoked-permissions"]
 github = { commands = [], routes = [
   "GET repos/{owner}/{repo}/rules/branches/{branch}",
+  "GET repos/{owner}/{repo}/rulesets/{id}",
   "GET repos/{owner}/{repo}/branches/{branch}/protection",
   "GET repos/{owner}/{repo}",
 ] }
@@ -477,6 +485,9 @@ path = "loom-daemon/src/branch_update.rs"
 [[operation.callers]]
 kind = "script"
 path = "defaults/scripts/land-resync-commit.sh"
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/cli/ci_docs_only/proof.rs"
 
 [[operation]]
 id = "protection.write-rulesets"

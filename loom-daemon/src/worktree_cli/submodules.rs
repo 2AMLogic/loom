@@ -313,34 +313,14 @@ fn parse_uninitialized(stdout: &[u8]) -> Vec<OsString> {
 /// retired shell captured that answer in the main workspace and then tested it
 /// from inside the worktree, where neither spelling resolves — see "defect 3"
 /// in the module docs. Anchoring it to `repo_root` here is what makes the
-/// `--reference` arm reachable at all.
+/// `--reference` arm reachable at all; [`crate::git_utils::git_common_dir`]
+/// answers it already absolute.
 ///
 /// `None` when git cannot answer; the caller then simply never passes
 /// `--reference`, which is the retired behaviour and is always safe (it costs
 /// network, not correctness).
 fn git_common_dir(repo_root: &Path) -> Option<PathBuf> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["rev-parse", "--git-common-dir"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let mut bytes = out.stdout;
-    while bytes.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
-        bytes.pop();
-    }
-    if bytes.is_empty() {
-        return None;
-    }
-    let path = PathBuf::from(OsString::from_vec(bytes));
-    Some(if path.is_absolute() {
-        path
-    } else {
-        repo_root.join(path)
-    })
+    crate::git_utils::git_common_dir(repo_root)
 }
 
 /// `"$common_dir/modules/$submodule"` — byte concatenation, NOT

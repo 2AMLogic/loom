@@ -62,11 +62,17 @@ pub enum Commands {
     RuntimeTool(crate::native_tools::ToolArgs),
     /// Serve the guarded native tool surface to an MCP client over stdio.
     NativeMcp(crate::native_tools::mcp::McpArgs),
+    /// Record or inspect non-blocking unattended harness/environment friction (#17334).
+    ReportFriction(crate::report_friction::ReportFrictionArgs),
+    /// Resolve prompt profiles or pre-expand `/loom:<role>` prompts for runtime adapters (#17339).
+    ExpandPrompt(crate::expand_prompt_cli::ExpandPromptArgs),
     /// Initialize a Loom workspace in a target repository
     Init(super::misc_cmds::InitArgs),
 
     /// Rewrite only the marker-delimited Loom-managed `.gitignore` block in a
-    /// workspace, converging it on the current `EPHEMERAL_PATTERNS` set without
+    /// workspace, converging it on the current `EPHEMERAL_PATTERNS` set (plus
+    /// the #13898 stub-conditional pnpm-artifact entries when the workspace's
+    /// root `package.json` is the `loom-workspace` stub) without
     /// running a full `init` (Issue #4280). This is the standalone entry point
     /// `defaults/scripts/resync-installed.sh` invokes so existing consumer
     /// installs pick up newly-ignored runtime paths (e.g. `.loom/sweep-checkpoint/`,
@@ -218,7 +224,7 @@ pub enum Commands {
     /// add-worker <ssh-host> --repo <repo>` takes a reachable, already-provisioned
     /// Ubuntu host to "daemon running, workspace registered, tokens ranked,
     /// dispatch verified" in one idempotent command, over ssh. Generic VM
-    /// provisioning stays in `repo:remote` — this consumes a reachable box + an
+    /// provisioning stays outside loom — this consumes a reachable box + an
     /// SSH alias, it never wrangles a cloud CLI. The bootstrap is an ordered,
     /// idempotent plan; `--dry-run` prints it without touching the host.
     Fleet {
@@ -779,6 +785,24 @@ pub enum Commands {
         json: bool,
     },
 
+    /// Sample one process's memory from `/proc` on a fixed cadence and write
+    /// the series as TSV (issue #16591): `Rss`, `Pss`, `Anonymous`, the thread
+    /// count and a breakdown of resident bytes by owner, with glibc's
+    /// non-main arenas recognised by their 64 MiB reservations. Read-only: it
+    /// never attaches, stops or signals the target, so it is safe against the
+    /// running daemon, which is the default target. Exits `4` when the process
+    /// ends or its PID is reused before the window closes.
+    AllocatorProbe(super::allocator_probe::AllocatorProbeArgs),
+
+    /// Summarise a captured `allocator-probe` TSV by the daemon's age (issue
+    /// #16591): per-bucket medians and peaks of RSS, PSS and anonymous memory
+    /// in MiB beside the paired jemalloc counters, the change between the first
+    /// and the last post-warm-up bucket's RSS median against a tolerance, and
+    /// how much of the anonymous change sits in jemalloc's resident pages. The
+    /// warm-up is the daemon's first hour. Exits `6` over the tolerance, `3`
+    /// when the window is too short, interrupted or too thin to decide.
+    AllocatorReport(super::allocator_report::AllocatorReportArgs),
+
     /// Native port of `loom-cleanup` (Issue #4272): log archival, the only
     /// cleanup.py functionality that survived the daemon-brain retirement
     /// (#3396). Purely file-based; does not require a running daemon.
@@ -832,6 +856,15 @@ pub enum Commands {
     Forge {
         #[command(subcommand)]
         action: ForgeAction,
+    },
+
+    /// Ratification-lane inspection and the operator's key request:
+    /// `ratification-lane status <PR>` names the effective ee/market key
+    /// markers for a PR's current head and flags superseded duplicates
+    /// (#14834); `request <PR>` asks the lane to run the keys there (#17493).
+    RatificationLane {
+        #[command(subcommand)]
+        action: super::ratification_lane_cmd::Action,
     },
 
     /// Shadow-mode Jev (TypeSafe) pre-score for Champion's PR auto-merge
@@ -899,8 +932,7 @@ pub enum Commands {
     /// Token-cost telemetry: `usage` (live, from the Anthropic OAuth API) and
     /// `ingest-transcripts` (#8059 — persist transcript token usage into
     /// `activity.db`). Flattened, so each stays top-level; the args and their
-    /// docs live in `super::telemetry` because this file is frozen by the
-    /// file-size ratchet.
+    /// docs live in `super::telemetry`.
     #[command(flatten)]
     Telemetry(super::telemetry::TelemetryCommand),
 
@@ -945,25 +977,30 @@ pub enum Commands {
     },
 
     /// Subcommands backing a retired shell script (epic #7810). Flattened, so
-    /// each is top-level; the args and their docs live in `super::script_ports`
-    /// because this file is frozen by the file-size ratchet.
+    /// each is top-level; the args and their docs live in `super::script_ports`.
     #[command(flatten)]
     ScriptPorts(super::script_ports::ScriptPortCommand),
     Labels(super::labels_cmd::LabelsArgs),
 
+    /// Structural lint for GitHub Actions workflow YAML (#13896): duplicate
+    /// step `id` within one job and duplicate mapping keys anywhere — the two
+    /// shapes a textual conflict-merge union produces. GitHub rejects such a
+    /// file at validation with zero jobs, so its gate vanishes while every
+    /// rollup reads green. Exit 0 clean, non-zero on any defect (fail closed).
+    /// Args live in `crate::workflow_lint`.
+    WorkflowLint(crate::workflow_lint::WorkflowLintArgs),
+
     /// Historical replay of scheduling predictions vs eventual PRs (#9785):
     /// `overlap-replay validate | outcomes | score`. Nested (not flattened)
     /// so the verb names cannot collide with existing top-level commands;
-    /// args live in `super::overlap_replay` because this file is frozen by the
-    /// ratchet.
+    /// args live in `super::overlap_replay`.
     OverlapReplay {
         #[command(subcommand)]
         action: super::overlap_replay::OverlapReplayCommand,
     },
 
     /// Lease the liveness of a `loom:building` claim (#8193). The args and
-    /// their docs live in `super::lease_ensure` because this file is frozen by
-    /// the file-size ratchet.
+    /// their docs live in `super::lease_ensure`.
     Lease {
         #[command(subcommand)]
         action: super::lease_ensure::LeaseCommand,
@@ -1041,8 +1078,7 @@ pub enum Commands {
     /// SUPERSET of that summary.
     //
     // The flag set and the `summary` sub-verb live in
-    // `super::sweep_outcomes_cli`, not here: `main.rs` is over the file-size
-    // ratchet's threshold (`scripts/check-file-size-budget.sh`), so new CLI
+    // `super::sweep_outcomes_cli`, not here: new CLI
     // surface goes in a sibling module behind a one-line dispatch arm. A
     // `#[derive(Args)]` struct parses identically to an inline variant body.
     SweepOutcomes(super::sweep_outcomes_cli::SweepOutcomesArgs),
@@ -1226,8 +1262,8 @@ pub enum FleetAction {
     /// anything is touched) and must be onboarded by hand — see the
     /// `fleet add-worker` section of the daemon reference.
     AddWorker {
-        /// SSH alias/host to reach the worker (from `repo:remote` or operator
-        /// supplied). Must be a Linux (Debian/Ubuntu) host.
+        /// SSH alias/host to reach the worker (operator supplied). Must be a
+        /// Linux (Debian/Ubuntu) host.
         #[arg(value_name = "SSH_HOST")]
         ssh_host: String,
 
@@ -1373,8 +1409,7 @@ pub enum FleetAction {
     /// fleet registry. Idempotent: a re-run against an already-bootstrapped
     /// host (at the same pins) reports every step already-satisfied.
     BootstrapSpice {
-        /// SSH alias/host to reach the runner (from `repo:remote` or
-        /// operator supplied).
+        /// SSH alias/host to reach the runner (operator supplied).
         #[arg(value_name = "SSH_HOST")]
         ssh_host: String,
 
@@ -1488,8 +1523,8 @@ pub enum FleetAction {
     /// module doc), workspace deregistration, and
     /// finally removing the worker from the fleet registry. Idempotent +
     /// resumable: an interrupted drain re-runs from its last completed phase.
-    /// Never calls a cloud CLI itself — prints the exact `repo:remote --down`
-    /// teardown command instead (epic #4340's boundary).
+    /// Never calls a cloud CLI itself — the final report names the host to
+    /// "terminate at your provider" instead (epic #4340's boundary).
     Drain {
         /// SSH alias/host to drain (must already be in the fleet registry;
         /// draining a host not in the registry is a clean no-op).
@@ -1771,6 +1806,13 @@ pub enum StashesAction {
     BuildTrees(super::stashes::BuildTreesArgs),
 }
 
+fn parse_excluded_pool_name(value: &str) -> Result<String, &'static str> {
+    if value.trim().is_empty() {
+        return Err("expected a nonblank pool name");
+    }
+    Ok(value.to_owned())
+}
+
 /// Sub-actions for `loom-daemon tokens`.
 #[derive(Subcommand)]
 pub enum TokensAction {
@@ -1824,7 +1866,8 @@ pub enum TokensAction {
         #[arg(long, value_name = "MODEL")]
         model: Option<String>,
 
-        /// Spawning role name — the second half of the prompt-cache affinity
+        /// Spawning role name. Narrows guarded Codex roles to hook-ready seats.
+        /// For Claude this is the second half of the prompt-cache affinity
         /// key (issue #8146). Read from the `LOOM_ROLE` env var (already in
         /// every spawner's environment, no shell-side passing needed) rather
         /// than requiring `--role` on the command line, so an older daemon
@@ -1842,6 +1885,16 @@ pub enum TokensAction {
         /// that just failed.
         #[arg(long, value_name = "ROLE", env = "LOOM_ROLE")]
         role: Option<String>,
+
+        /// Select exactly this Claude account for a resume or a fresh launch
+        /// whose account was already drawn during admission. When it is missing,
+        /// empty, bad-marked or ranked exhausted/blocked the command exits
+        /// non-zero (78) and selects nothing. Deliberately NOT env-backed: a
+        /// stray exported value must not re-pin `claude-wrapper.sh`'s
+        /// post-failure rotation. Claude only; ignored with `--provider codex`
+        /// (Codex pins through `LOOM_CODEX_HOME`).
+        #[arg(long, value_name = "ACCOUNT", allow_hyphen_values = true)]
+        pin_account: Option<String>,
     },
 
     /// Materialize `.loom/tokens/` from `ACCOUNT_*_N` triples, merging by email
@@ -1927,6 +1980,11 @@ pub enum TokensAction {
         #[arg(long)]
         force: bool,
 
+        /// Skip a Claude account by its exact derived pool name, without the
+        /// `.token` suffix. Repeat for more names. Existing files are preserved.
+        #[arg(long = "exclude-name", value_name = "NAME", value_parser = parse_excluded_pool_name)]
+        exclude_names: Vec<String>,
+
         /// Delete `*.token` files for accounts claude-monitor no longer
         /// reports active (pool state files are never touched).
         #[arg(long)]
@@ -1987,6 +2045,30 @@ pub enum TokensAction {
         /// never double-counted.
         #[arg(long)]
         all_pools: bool,
+    },
+
+    /// Run the captain's token-pool probe now and publish it fleet-wide
+    /// (`tokens refresh --fleet`, #13943, part 3 of #13893): one request
+    /// over the fleet-dispatch channel, the captain probes the pool
+    /// immediately instead of at the next `tokenRankingRefresh` tick, and
+    /// every worker applies the result on its next heartbeat (at most
+    /// ~25 s, `HEARTBEAT_GAP`). Exits 0 once the captain acknowledges the
+    /// probe it ran (or joined — a request arriving while a probe runs
+    /// coalesces into it). Never probes locally: no captain declared
+    /// (`fleetDispatch.enabled`/`fleetDispatch.url`) or an unreachable
+    /// captain exits non-zero with a one-line reason — a local probe stays
+    /// what it always was, `tokens check --ranking`.
+    Refresh {
+        /// Refresh the whole fleet through its captain. The only mode: the
+        /// verb exists for the fleet refresh, and a local ranking refresh
+        /// is `tokens check --ranking`.
+        #[arg(long, required = true)]
+        fleet: bool,
+
+        /// Repo root whose effective config names the captain (the host
+        /// tier's `fleetDispatch.enabled` / `fleetDispatch.url`).
+        #[arg(long, value_name = "PATH", default_value = ".")]
+        workspace: String,
     },
 
     /// Manage the `.allowlist` file constraining which accounts `select` may
@@ -2253,6 +2335,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
             std::process::exit(script_helpers::claim::run(&cwd, command.as_deref(), &args));
         }
         Commands::ScriptPorts(cmd) => cmd.run(),
+        Commands::WorkflowLint(args) => args.run(),
         Commands::OverlapReplay { action } => action.run(),
         Commands::Lease { action } => action.run(),
         Commands::Inflight { action } => action.run(),
@@ -2287,6 +2370,8 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
             verbose,
         } => handle_validate_command(&workspace, &format, strict, verbose),
         Commands::SweepOutcomes(args) => super::sweep_outcomes_cli::dispatch(args),
+        Commands::ReportFriction(args) => crate::report_friction::dispatch(args),
+        Commands::ExpandPrompt(args) => crate::expand_prompt_cli::dispatch(args),
         Commands::FleetConfig(args) => super::fleet_config::dispatch(args),
         Commands::FleetDispatch(args) => args.run().await,
         Commands::Config(args) => super::config_get::dispatch(args),
@@ -2424,6 +2509,8 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
         } => {
             super::tmpfs_scratch_gc::handle_tmpfs_scratch_gc_command(staleness_secs, dry_run, json)
         }
+        Commands::AllocatorProbe(args) => args.run(),
+        Commands::AllocatorReport(args) => args.run(),
         Commands::Cleanup { action } => handle_cleanup_command(action),
         Commands::RecoverOrphans {
             workspace,
@@ -2432,6 +2519,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
             verbose,
         } => handle_recover_orphans_command(&workspace, recover, json, verbose),
         Commands::Forge { action } => handle_forge_command(action),
+        Commands::RatificationLane { action } => super::ratification_lane_cmd::handle(action),
         Commands::Status(_) => {
             // Routed directly in `main()` (it needs the async runtime for the
             // socket round-trip), never dispatched through this sync handler.

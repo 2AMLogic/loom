@@ -66,9 +66,7 @@ impl ReleaseResolveArgs {
             build_time_repo: build_time_repo(),
             installed_bin: self.installed_bin,
             fetch_disabled: self.no_fetch
-                || std::env::var("LOOM_DAEMON_UPDATE_FETCH")
-                    .map(|v| matches!(v.trim(), "0" | "false" | "no" | "off"))
-                    .unwrap_or(false),
+                || !crate::env_flag::env_default_on("LOOM_DAEMON_UPDATE_FETCH"),
             min_version: None,
         };
 

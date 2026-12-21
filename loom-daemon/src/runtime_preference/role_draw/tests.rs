@@ -362,7 +362,7 @@ fn an_empty_attempt_one_table_falls_through_to_attempt_two() {
             {"attempt": 2, "draw": {"claude": 100}},
         ]}}}),
     )]);
-    let table = config.effective_for("judge", 1).unwrap();
+    let table = config.effective_for("judge", 1, &[]).unwrap();
     assert_eq!(table.attempt, 2);
     assert_eq!(table.active[0].0.key, "claude");
     let drawn = plan("judge", 1, &table, 1, None);
@@ -379,7 +379,7 @@ fn an_empty_attempt_one_table_falls_through_to_attempt_two() {
             {"attempt": 2, "draw": {"codex": 5, "claude": 0}},
         ]}}}),
     )]);
-    let table = config.effective_for("judge", 1).unwrap();
+    let table = config.effective_for("judge", 1, &[]).unwrap();
     assert_eq!(table.attempt, 1);
     assert!(table.active.is_empty());
 }
@@ -388,7 +388,7 @@ fn an_empty_attempt_one_table_falls_through_to_attempt_two() {
 fn overflowing_weights_saturate_and_are_not_reported_empty() {
     let config = judge_config(&json!([{"attempt": 1, "draw":
         {"claude": u64::MAX, "codex": 1}}]));
-    let table = config.effective_for("judge", 1).unwrap();
+    let table = config.effective_for("judge", 1, &[]).unwrap();
     assert_eq!(table.total(), u64::MAX);
     let drawn = plan("judge", 1, &table, 9, None);
     assert!(!drawn.record.diagnostic_suffix().contains("EMPTY"));
@@ -434,9 +434,11 @@ struct ProbeEnv(
     Vec<(&'static str, Option<String>)>,
     tempfile::TempDir,
     crate::tokens_pool::profile_root_env::ProfileRootLock,
+    crate::tokens_pool::codex_home_env::CodexHomeLock,
 );
 impl ProbeEnv {
     fn new() -> Self {
+        let codex_home_lock = crate::tokens_pool::codex_home_env::lock();
         let lock = crate::tokens_pool::profile_root_env::lock();
         let keys = [
             "LOOM_RUNTIME",
@@ -459,7 +461,7 @@ impl ProbeEnv {
         }
         let profiles = tempfile::tempdir().unwrap();
         std::env::set_var("LOOM_CODEX_PROFILE_ROOT", profiles.path());
-        Self(prior, profiles, lock)
+        Self(prior, profiles, lock, codex_home_lock)
     }
 
     fn provision_codex_seat(&self) {
@@ -564,7 +566,7 @@ impl ContainmentPreparer for FakePreparer {
 fn fake_probe<'a>(
     root: &'a Path,
     fake: &'a std::cell::RefCell<FakePreparer>,
-) -> impl FnMut(&str, &Tap, usize) -> Result<(), SkipReason> + 'a {
+) -> impl FnMut(&str, &Tap, usize) -> Result<Option<String>, SkipReason> + 'a {
     move |role: &str, tap: &Tap, tier: usize| {
         let mut fake = fake.borrow_mut();
         crate::runtime_preference::probe_candidate(
@@ -576,7 +578,12 @@ fn fake_probe<'a>(
             DispatchContext::default(),
             &mut *fake,
         )
-        .map(|_| ())
+        .map(|admitted| {
+            admitted
+                .execution
+                .as_ref()
+                .map(|execution| execution.account.clone())
+        })
     }
 }
 
@@ -691,11 +698,14 @@ fn with_containment_satisfiable_the_candidate_renders_admitted_and_no_lease_is_k
     let builder = stage_of(&doc, "builder");
     let candidate = &builder["roleDraw"][0]["candidates"][0];
     assert_eq!(candidate["admitted"], true);
+    // The row names the account the admission selected (#14578).
+    assert_eq!(candidate["account"], "seat");
     let effective = &builder["roleDraw"][0]["effective"];
     assert_eq!(effective["total"], 100);
     assert_eq!(effective["candidates"][0]["candidate"], "codex");
     assert_eq!(effective["candidates"][0]["p"], 1.0);
     assert!(text.contains("effective on this host: Σw=100 — codex 100.0%"), "{text}");
+    assert!(text.contains("admitted (on seat)"), "{text}");
     assert!(!text.contains("no runtime can serve this role here"), "{text}");
     assert_eq!(fake.contained, vec!["builder:codex".to_string()]);
     // The admitted contained selection is released too: the view never

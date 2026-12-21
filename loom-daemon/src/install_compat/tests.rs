@@ -30,6 +30,7 @@ fn meta(loom_version: Option<&str>, requires_daemon: Option<&str>) -> InstallMet
     InstallMeta {
         loom_version: loom_version.map(str::to_string),
         requires_daemon: requires_daemon.map(str::to_string),
+        ..InstallMeta::default()
     }
 }
 
@@ -127,6 +128,43 @@ fn classify_resync_owed() {
 }
 
 #[test]
+fn held_back_paths_make_an_otherwise_compatible_install_owe_a_resync() {
+    // #14434: the stamp advanced past a file the resync withheld.
+    let m = InstallMeta::parse(
+        r#"{"loom_version":"0.19.870","requires_daemon":"0.19.772","held_back":[".loom/scripts/x.sh"]}"#,
+    )
+    .unwrap();
+    assert_eq!(m.held_back, vec![".loom/scripts/x.sh".to_string()]);
+    assert_eq!(classify(&m, &daemon()), Compat::ResyncOwed);
+    // Absent or empty `held_back` leaves the classification alone.
+    let clean = InstallMeta::parse(
+        r#"{"loom_version":"0.19.870","requires_daemon":"0.19.772","held_back":[]}"#,
+    )
+    .unwrap();
+    assert_eq!(classify(&clean, &daemon()), Compat::Compatible);
+}
+
+#[test]
+fn held_back_is_absent_or_an_array_of_strings_and_outranks_nothing() {
+    // What `InstallMeta::parse` documents: absent or `[]` parses, and anything
+    // that is not an array of strings is not metadata.
+    assert_eq!(InstallMeta::parse(r#"{"held_back":[]}"#).unwrap(), InstallMeta::default());
+    assert!(InstallMeta::parse(r#"{"held_back":null}"#).is_err());
+    assert!(InstallMeta::parse(r#"{"held_back":"hooks/guard.sh"}"#).is_err());
+    assert!(InstallMeta::parse(r#"{"held_back":["hooks/guard.sh",5]}"#).is_err());
+
+    // The version floor and the newer-daemon check still win over it.
+    let held = |loom_version: &str, requires_daemon: &str| {
+        InstallMeta::parse(&format!(
+            r#"{{"loom_version":"{loom_version}","requires_daemon":"{requires_daemon}","held_back":["hooks/guard.sh"]}}"#
+        ))
+        .unwrap()
+    };
+    assert_eq!(classify(&held("0.19.400", "0.19.300"), &daemon()), Compat::InstalledTooOld);
+    assert_eq!(classify(&held("0.19.900", "0.19.890"), &daemon()), Compat::NeedsNewerDaemon);
+}
+
+#[test]
 fn classify_installed_too_old() {
     assert_eq!(
         classify(&meta(Some("0.19.400"), Some("0.19.300")), &daemon()),
@@ -216,6 +254,72 @@ fn this_binarys_claims_are_versions_and_not_from_the_future() {
     let d = DaemonCompat::this_binary(None).unwrap();
     assert!(d.supports_installed <= d.running.next_patch());
     assert!(v(REQUIRES_DAEMON) <= d.running.next_patch());
+}
+
+/// #17032: the ee request-changes handoff is a verb contract a shipped
+/// prompt reads. `champion-hold ratification` answers `doctor` and prints
+/// its key columns from 0.20.93 (#16715); an older daemon answers `stands`
+/// for a head the ee key rejected. v0.20.93 through v0.20.98 shipped that
+/// prompt with `requires_daemon` 0.20.92, so a 0.20.92 host was compatible
+/// with a 0.20.95 workspace. This payload's claim has to keep covering the
+/// handoff, so that pair is held and the host asked to roll.
+#[test]
+fn requires_daemon_covers_the_ratification_handoff() {
+    let handoff = v("0.20.93");
+    assert!(
+        v(REQUIRES_DAEMON) >= handoff,
+        "REQUIRES_DAEMON {REQUIRES_DAEMON} is below loom-daemon {handoff}, the first release \
+         whose champion-hold ratification verb answers doctor"
+    );
+    let stale = DaemonCompat {
+        running: v("0.20.92"),
+        supports_installed: v(SUPPORTS_INSTALLED),
+        floor: None,
+    };
+    // What v0.20.95 shipped: the hole the incident went through.
+    assert_eq!(classify(&meta(Some("0.20.95"), Some("0.20.92")), &stale), Compat::Compatible);
+    // The same workspace as this payload stamps it: held, and a roll demand.
+    let installed = meta(Some("0.20.95"), Some(REQUIRES_DAEMON));
+    assert_eq!(classify(&installed, &stale), Compat::NeedsNewerDaemon);
+    // A daemon at the claim carries the handoff and is dispatched.
+    let capable = DaemonCompat {
+        running: v(REQUIRES_DAEMON),
+        ..stale
+    };
+    assert_eq!(classify(&installed, &capable), Compat::Compatible);
+}
+
+#[test]
+fn strict_base_install_requires_a_newer_daemon_than_0_20_121() {
+    // main at fd239a566 already built as 0.20.121 and still held a BEHIND
+    // branch without updating it. The installed Judge and Champion rely on that update.
+    let installed = meta(Some(REQUIRES_DAEMON), Some(REQUIRES_DAEMON));
+    let old_executor = DaemonCompat {
+        running: v("0.20.121"),
+        supports_installed: v(SUPPORTS_INSTALLED),
+        floor: None,
+    };
+    assert_eq!(classify(&installed, &old_executor), Compat::NeedsNewerDaemon);
+}
+
+#[test]
+fn protected_second_review_prompts_require_a_newer_daemon_than_0_20_139() {
+    let installed = meta(Some("0.20.140"), Some(REQUIRES_DAEMON));
+    let released_daemon = DaemonCompat {
+        running: v("0.20.139"),
+        ..daemon()
+    };
+    assert_eq!(classify(&installed, &released_daemon), Compat::NeedsNewerDaemon);
+}
+
+#[test]
+fn guide_plan_comparison_requires_a_newer_daemon_than_0_20_151() {
+    let installed = meta(Some(REQUIRES_DAEMON), Some(REQUIRES_DAEMON));
+    let released_daemon = DaemonCompat {
+        running: v("0.20.151"),
+        ..daemon()
+    };
+    assert_eq!(classify(&installed, &released_daemon), Compat::NeedsNewerDaemon);
 }
 
 #[test]

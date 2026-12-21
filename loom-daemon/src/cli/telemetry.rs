@@ -10,9 +10,8 @@
 //! ingestion's derived data does not cover).
 //!
 //! They are gathered into one **flattened** enum, exactly as
-//! [`super::script_ports`] is and for the same second reason: `main.rs` is over
-//! `.loom/docs/file-size-policy.md`'s threshold and frozen, so a subcommand
-//! that costs it a variant-with-args each time cannot be added at all.
+//! [`super::script_ports`] is and for the same second reason: a subcommand
+//! that costs `main.rs` a variant-with-args each time is not worth adding.
 //! Flattening keeps every subcommand top-level on the CLI (`loom-daemon usage`,
 //! `loom-daemon ingest-transcripts` — neither gains a `telemetry` prefix) while
 //! `main.rs` holds a single variant and a single dispatch arm for the family.
@@ -25,9 +24,9 @@ use std::path::PathBuf;
 use anyhow::Result;
 
 use crate::script_helpers;
+use crate::tools_mode::Entry;
 
-#[path = "curation_complete.rs"]
-mod curation_complete;
+use super::CurationCompleteArgs;
 #[path = "record_rework.rs"]
 mod record_rework;
 #[path = "telemetry_export.rs"]
@@ -42,17 +41,24 @@ mod telemetry_join;
 mod telemetry_live;
 #[path = "telemetry_overhead.rs"]
 mod telemetry_overhead;
+#[path = "telemetry_query.rs"]
+mod telemetry_query;
 
 #[derive(clap::Subcommand)]
 pub(crate) enum TelemetryCommand {
     /// Journal one Curator completion before applying curated labels.
-    CurationComplete(curation_complete::CurationCompleteArgs),
+    CurationComplete(CurationCompleteArgs),
     /// Plan or explicitly execute two bounded Pi/OpenCode GLM smoke runs.
     TelemetryLiveCanary(telemetry_live::LiveArgs),
     /// Write deterministic synthetic telemetry and an independent-query manifest.
     TelemetryFixture(telemetry_fixture::FixtureArgs),
     /// Measure what lifecycle instrumentation costs on a representative run.
     TelemetryOverhead(telemetry_overhead::OverheadArgs),
+    /// Convert a stopped exporter's journal and loss ledger for an older daemon.
+    TelemetryQueueRollback {
+        /// Path to the offline queue JSONL file.
+        journal: PathBuf,
+    },
     /// Send a bounded JSONL fixture to an explicit OTLP Collector endpoint.
     TelemetryExport(telemetry_export::TelemetryExportArgs),
     /// Provision this host's SigNoz identity and prove a probe lands under
@@ -65,6 +71,12 @@ pub(crate) enum TelemetryCommand {
     /// merge-risk self-release confidence breakout, through the
     /// telemetry-reader. Fails closed on an unset or unreachable reader.
     TelemetryHoldTransitions(telemetry_hold_transitions::HoldTransitionsArgs),
+    /// Run one read-only SQL statement through the telemetry-reader (Issue
+    /// #16173): `--sql`/`--sql-file`, bound `--param NAME=VALUE`, and the
+    /// reader's credential from an owner-only headers file, never argv.
+    /// Prints the response body; fails closed on an unset reader or a
+    /// refused headers file.
+    TelemetryQuery(telemetry_query::QueryArgs),
     /// Report transport capabilities of this installed binary without reading configuration.
     TelemetryCapabilities {
         /// Fail when this artifact cannot export OTLP.
@@ -143,8 +155,8 @@ pub(crate) enum TelemetryCommand {
     ///
     /// The Pi sibling of `opencode-usage`/`codex-usage` (backfill, and
     /// verifying what a sweep's `tokens_by_model` carries). Read-only — the
-    /// reader opens only `.loom/logs/sweep-issue-<N>.log` / `role-<role>.log`,
-    /// never Pi's agent directory or its `auth.json`.
+    /// reader opens only `.loom/logs/sweep-issue-<N>.log` / `role-<role>.log` /
+    /// `step-<role>-<item>.log`, never Pi's agent directory or its `auth.json`.
     PiUsage(super::pi_usage_cli::PiUsageArgs),
 
     /// Roll raw Claude Code transcripts into a verified, incremental
@@ -160,9 +172,6 @@ pub(crate) enum TelemetryCommand {
     /// matching size/mtime on a later run. Opt-in and operator-driven — never
     /// started automatically.
     ArchiveTranscripts(super::transcript_archive_cli::ArchiveTranscriptsArgs),
-
-    // Issue #8824 — help text lives on `CiTelemetryArgs` itself.
-    CiTelemetry(super::ci_telemetry_cli::CiTelemetryArgs),
 }
 
 impl TelemetryCommand {
@@ -174,13 +183,19 @@ impl TelemetryCommand {
     /// it exits with the process code `check-usage.sh` branches on.
     pub(crate) async fn run(self) -> Result<()> {
         match self {
-            TelemetryCommand::CurationComplete(args) => args.run(),
+            TelemetryCommand::CurationComplete(args) => args.run_gated(Entry::Daemon),
             TelemetryCommand::TelemetryLiveCanary(args) => args.run(),
             TelemetryCommand::TelemetryFixture(args) => args.run(),
             TelemetryCommand::TelemetryOverhead(args) => args.run(),
+            TelemetryCommand::TelemetryQueueRollback { journal } => {
+                crate::observability::queue::prepare_rollback(&journal)?;
+                println!("Prepared {} for rollback", journal.display());
+                Ok(())
+            }
             TelemetryCommand::TelemetryExport(args) => args.run().await,
             TelemetryCommand::TelemetryJoin(args) => args.run().await,
             TelemetryCommand::TelemetryHoldTransitions(args) => args.run(),
+            TelemetryCommand::TelemetryQuery(args) => args.run(),
             // The OTLP exporter is compiled unconditionally (#10700), so
             // `otlp` is always `true` and `--require-otlp` always passes. The
             // flag stays so build/roll probes (`daemon-build.sh`,
@@ -199,7 +214,6 @@ impl TelemetryCommand {
             TelemetryCommand::CodexUsage(args) => args.run(),
             TelemetryCommand::PiUsage(args) => args.run(),
             TelemetryCommand::ArchiveTranscripts(args) => args.run(),
-            TelemetryCommand::CiTelemetry(args) => args.run(),
         }
     }
 }

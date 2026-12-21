@@ -126,19 +126,11 @@ pub fn read_rate_limit_breaker_config(repo_root: &Path) -> RateLimitBreakerConfi
 
 /// Env override for [`RATE_LIMIT_BREAKER_ENABLE_ENV`].
 fn env_enabled() -> Option<bool> {
-    match std::env::var(RATE_LIMIT_BREAKER_ENABLE_ENV) {
-        Ok(v) => {
-            Some(matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-        }
-        Err(_) => None,
-    }
+    crate::env_flag::env_flag(RATE_LIMIT_BREAKER_ENABLE_ENV)
 }
 
 fn env_fallback_cooldown_secs() -> Option<u64> {
-    std::env::var(RATE_LIMIT_BREAKER_FALLBACK_COOLDOWN_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&n| n > 0)
+    crate::env_flag::env_positive(RATE_LIMIT_BREAKER_FALLBACK_COOLDOWN_ENV)
 }
 
 /// Resolve the full [`RateLimitBreakerConfig`] with precedence **env > config
@@ -344,8 +336,10 @@ impl RateLimitSnapshot {
 // Shared runtime handle + process-global registration
 // ============================================================================
 
-/// Thread-safe breaker handle: gh error arms feed failures in via
-/// [`observe_failure`](Self::observe_failure); polling loops call
+/// Thread-safe breaker handle: gh error arms report failures through
+/// [`report::report_failure`] (via [`global_observe_failure`] /
+/// [`global_observe_failure_ctx`], which wrap [`Self::trip`] in the classify /
+/// storm-guard / attribution contract); polling loops call
 /// [`observe_tick`](Self::observe_tick) (lazy release) then
 /// [`is_suppressed`](Self::is_suppressed) before doing any forge work.
 #[derive(Debug)]
@@ -370,34 +364,6 @@ impl SharedRateLimitBreaker {
     #[must_use]
     pub fn config(&self) -> RateLimitBreakerConfig {
         self.config
-    }
-
-    /// Fold one observed gh failure into the breaker. Returns the `Tripped`
-    /// transition when `error_text` carries a rate-limit signature and the
-    /// breaker was Closed; `None` when the text is unrelated, the breaker is
-    /// disabled, or a cooldown is already running (re-trips while cooling are
-    /// absorbed silently — the window already covers them).
-    ///
-    /// `budget` is the caller-supplied probe result ([`forge::probe_budget`]);
-    /// passing it in keeps the network side effect outside the lock and makes
-    /// the trip path fully testable.
-    pub fn observe_failure(
-        &self,
-        error_text: &str,
-        source: &str,
-        budget: Option<BudgetSnapshot>,
-        now: DateTime<Utc>,
-    ) -> Option<Transition> {
-        if !self.config.enabled || !indicates_rate_limit(error_text) {
-            return None;
-        }
-        // Only THIS trip's reading counts (#8997): a previous trip's cached
-        // budget carries a long-past reset and must never set a new window.
-        let (ev, reading_trusted) = evidence::from_probe(error_text, budget.as_ref(), now);
-        if let Some(b) = budget.filter(|_| reading_trusted) {
-            self.lock().last_budget = Some(b);
-        }
-        self.trip(source, &ev, now)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BreakerRuntime> {
@@ -752,13 +718,6 @@ pub mod forge {
     /// `gh` must not hang that caller (#9985: it used to have no deadline).
     const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
-    /// The ambient credential's budget, from the process-wide cache
-    /// ([`probe_budget_ctx`] with the default context).
-    #[must_use]
-    pub fn probe_budget(now: DateTime<Utc>) -> Option<BudgetSnapshot> {
-        probe_budget_ctx(&FailureContext::default(), now)
-    }
-
     /// The budget of the credential `ctx` names (#8997: same working
     /// directory → per-owner `GH_CONFIG_DIR`, same `gh` program, same
     /// explicit credential dir), in order of cost:
@@ -960,80 +919,6 @@ pub mod forge {
     }
 }
 
-/// The enforced GraphQL bucket: `(remaining, reset, used)`.
-pub type GraphqlReading = (u64, DateTime<Utc>, Option<u64>);
-
-/// Parse the body of the `rateLimit` GraphQL query (pure).
-#[must_use]
-pub fn parse_graphql_rate_limit(body: &str) -> Option<GraphqlReading> {
-    let json: serde_json::Value = serde_json::from_str(body).ok()?;
-    let r = json.get("data")?.get("rateLimit")?;
-    let remaining = r.get("remaining")?.as_u64()?;
-    let reset = DateTime::parse_from_rfc3339(r.get("resetAt")?.as_str()?)
-        .ok()?
-        .with_timezone(&Utc);
-    Some((remaining, reset, r.get("used").and_then(serde_json::Value::as_u64)))
-}
-
-/// Parse `X-RateLimit-{Remaining,Reset,Used}` from a `gh api -i` response
-/// head (pure). Used when the refused query carries no `rateLimit` body.
-#[must_use]
-pub fn parse_graphql_headers(head: &str) -> Option<GraphqlReading> {
-    let (mut remaining, mut reset, mut used) = (None, None, None);
-    for line in head.lines() {
-        let Some((k, v)) = line.split_once(':') else {
-            continue;
-        };
-        let v = v.trim();
-        match k.trim().to_ascii_lowercase().as_str() {
-            "x-ratelimit-remaining" => remaining = v.parse::<u64>().ok(),
-            "x-ratelimit-reset" => reset = v.parse::<i64>().ok(),
-            "x-ratelimit-used" => used = v.parse::<u64>().ok(),
-            _ => {}
-        }
-    }
-    Some((remaining?, DateTime::from_timestamp(reset?, 0)?, used))
-}
-
-/// Interpret `gh api -i graphql` stdout (headers + blank line + body):
-/// the `rateLimit` body wins, then the headers. `_now` is reserved for
-/// future clock-relative handling.
-#[must_use]
-pub fn parse_graphql_probe(out: &str, _now: DateTime<Utc>) -> Option<GraphqlReading> {
-    let normalized = out.replace("\r\n", "\n");
-    let (head, body) = normalized
-        .split_once("\n\n")
-        .unwrap_or((normalized.as_str(), ""));
-    parse_graphql_rate_limit(body.trim()).or_else(|| parse_graphql_headers(head))
-}
-
-/// Compose a [`BudgetSnapshot`]: `core` from the `gh api rate_limit` body,
-/// `graphql` from the GraphQL endpoint ([`GraphqlReading`]); the body's own
-/// `.resources.graphql` is deliberately ignored (#10038). When the graphql
-/// reading is unknown the whole snapshot is `None` (caller uses the fallback
-/// cooldown) rather than showing a figure that may be wrong.
-#[must_use]
-pub fn parse_budget(
-    body: &str,
-    graphql: Option<GraphqlReading>,
-    now: DateTime<Utc>,
-) -> Option<BudgetSnapshot> {
-    let json: serde_json::Value = serde_json::from_str(body).ok()?;
-    let core = json.get("resources")?.get("core")?;
-    let core_remaining = core.get("remaining")?.as_u64()?;
-    let core_reset = DateTime::from_timestamp(core.get("reset")?.as_i64()?, 0)?;
-    let (graphql_remaining, graphql_reset, graphql_used) = graphql?;
-    Some(BudgetSnapshot {
-        core_remaining,
-        core_reset,
-        graphql_remaining,
-        graphql_reset,
-        core_used: core.get("used").and_then(serde_json::Value::as_u64),
-        graphql_used,
-        probed_at: now,
-    })
-}
-
 /// Compose a [`BudgetSnapshot`] from one `GET /rate_limit` body alone
 /// (#12204): `core` and `graphql` both from `.resources`, so the budget
 /// costs one free request and no GraphQL points. `None` when either bucket
@@ -1041,13 +926,22 @@ pub fn parse_budget(
 #[must_use]
 pub fn parse_rate_limit_body(body: &str, now: DateTime<Utc>) -> Option<BudgetSnapshot> {
     let json: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
-    let g = json.get("resources")?.get("graphql")?;
-    let graphql = (
-        g.get("remaining")?.as_u64()?,
-        DateTime::from_timestamp(g.get("reset")?.as_i64()?, 0)?,
-        g.get("used").and_then(serde_json::Value::as_u64),
-    );
-    parse_budget(body.trim(), Some(graphql), now)
+    let resources = json.get("resources")?;
+    let core = resources.get("core")?;
+    let core_remaining = core.get("remaining")?.as_u64()?;
+    let core_reset = DateTime::from_timestamp(core.get("reset")?.as_i64()?, 0)?;
+    let graphql = resources.get("graphql")?;
+    let graphql_remaining = graphql.get("remaining")?.as_u64()?;
+    let graphql_reset = DateTime::from_timestamp(graphql.get("reset")?.as_i64()?, 0)?;
+    Some(BudgetSnapshot {
+        core_remaining,
+        core_reset,
+        graphql_remaining,
+        graphql_reset,
+        core_used: core.get("used").and_then(serde_json::Value::as_u64),
+        graphql_used: graphql.get("used").and_then(serde_json::Value::as_u64),
+        probed_at: now,
+    })
 }
 
 #[cfg(test)]
@@ -1150,12 +1044,7 @@ mod tests {
         assert!(!breaker.is_suppressed(t(0)));
 
         let transition = breaker
-            .observe_failure(
-                "GraphQL: API rate limit already exceeded for user ID 1",
-                "work_finder",
-                Some(budget(4000, 3000, 0, 700)),
-                t(0),
-            )
+            .trip("work_finder", &evidence::ResetEvidence::Probe { reset: t(700) }, t(0))
             .unwrap();
         assert_eq!(transition.kind, TransitionKind::Tripped);
         assert_eq!(transition.until, Some(t(700)));
@@ -1175,53 +1064,52 @@ mod tests {
     fn retrips_while_cooling_are_absorbed() {
         let breaker = SharedRateLimitBreaker::new(enabled_config());
         breaker
-            .observe_failure("API rate limit exceeded", "work_finder", None, t(0))
+            .trip("work_finder", &evidence::ResetEvidence::Fallback { reason: "test" }, t(0))
             .unwrap();
         // A second failure during the window must not extend or re-log.
         assert!(breaker
-            .observe_failure("API rate limit exceeded", "claim_reconciliation", None, t(10))
+            .trip(
+                "claim_reconciliation",
+                &evidence::ResetEvidence::Fallback { reason: "test" },
+                t(10)
+            )
             .is_none());
         assert_eq!(breaker.snapshot(t(10)).trips_total, 1);
     }
 
-    #[test]
-    fn unrelated_errors_never_trip() {
-        let breaker = SharedRateLimitBreaker::new(enabled_config());
-        assert!(breaker
-            .observe_failure("gh: Not Found (HTTP 404)", "work_finder", None, t(0))
-            .is_none());
-        assert!(!breaker.is_suppressed(t(1)));
-    }
+    struct FixedProbe(Option<BudgetSnapshot>);
 
-    #[test]
-    fn disabled_breaker_never_suppresses() {
-        let breaker = SharedRateLimitBreaker::new(RateLimitBreakerConfig {
-            enabled: false,
-            fallback_cooldown_secs: 900,
-        });
-        assert!(breaker
-            .observe_failure("API rate limit exceeded", "work_finder", None, t(0))
-            .is_none());
-        assert!(!breaker.is_suppressed(t(1)));
-        assert!(breaker.observe_tick(t(1)).is_none());
+    impl report::BudgetProbe for FixedProbe {
+        fn probe(
+            &self,
+            _ctx: &report::FailureContext,
+            _now: DateTime<Utc>,
+        ) -> Option<BudgetSnapshot> {
+            self.0
+        }
     }
 
     #[test]
     fn snapshot_reflects_cooldown_and_budget() {
-        let breaker = SharedRateLimitBreaker::new(enabled_config());
+        let breaker = Arc::new(SharedRateLimitBreaker::new(enabled_config()));
         let snap = breaker.snapshot(t(0));
         assert_eq!(snap.phase, BreakerPhase::Closed);
         assert!(!snap.suppressed);
         assert_eq!(snap.trips_total, 0);
 
-        breaker
-            .observe_failure(
-                "API rate limit exceeded",
-                "epic_supervisor",
-                Some(budget(4000, 3000, 0, 700)),
-                t(0),
-            )
-            .unwrap();
+        let handle = report::BreakerHandle {
+            breaker: Arc::clone(&breaker),
+            probe: Arc::new(FixedProbe(Some(budget(4000, 3000, 0, 700)))),
+            mode: report::ProbeMode::Inline,
+        };
+        report::report_failure(
+            &handle,
+            "API rate limit exceeded",
+            "epic_supervisor",
+            report::FailureContext::default(),
+            t(0),
+        )
+        .unwrap();
         let snap = breaker.snapshot(t(1));
         assert_eq!(snap.phase, BreakerPhase::Cooldown);
         assert!(snap.suppressed);
@@ -1238,7 +1126,7 @@ mod tests {
         assert_eq!(snap.trips_total, 1);
     }
 
-    // ===== parse_budget =====
+    // ===== parse_rate_limit_body =====
 
     const CORE_BODY: &str = r#"{
         "resources": {
@@ -1247,58 +1135,28 @@ mod tests {
         }
     }"#;
 
-    const GQL_BODY: &str = r#"{"data":{"rateLimit":{"limit":5000,"used":5208,"remaining":0,"resetAt":"2026-07-29T19:20:35Z"}}}"#;
-
     #[test]
-    fn parse_graphql_rate_limit_reads_body() {
-        let (rem, reset, used) = parse_graphql_rate_limit(GQL_BODY).unwrap();
-        assert_eq!((rem, used), (0, Some(5208)));
-        assert_eq!(reset, DateTime::parse_from_rfc3339("2026-07-29T19:20:35Z").unwrap());
-    }
-
-    #[test]
-    fn parse_graphql_headers_fallback() {
-        let out = "HTTP/2.0 403 Forbidden\r\nX-Ratelimit-Remaining: 0\r\nX-Ratelimit-Reset: 1785352835\r\nX-Ratelimit-Used: 5208\r\n\r\n{\"message\":\"API rate limit already exceeded\"}";
-        let (rem, reset, used) = parse_graphql_probe(out, t(0)).unwrap();
-        assert_eq!((rem, used), (0, Some(5208)));
-        assert_eq!(reset, DateTime::from_timestamp(1_785_352_835, 0).unwrap());
-    }
-
-    #[test]
-    fn parse_graphql_probe_missing_fields_is_unknown() {
-        assert!(parse_graphql_probe("HTTP/2.0 502 Bad Gateway\n\noops", t(0)).is_none());
-        assert!(parse_graphql_rate_limit(r#"{"data":{"rateLimit":{"remaining":1}}}"#).is_none());
-        assert!(parse_graphql_rate_limit("").is_none());
-    }
-
-    #[test]
-    fn graphql_endpoint_overrides_disagreeing_rate_limit_resource() {
-        // /rate_limit says graphql used 64 (healthy); the endpoint says 0 left.
-        let out = format!("HTTP/2.0 200 OK\n\n{GQL_BODY}");
-        let gql = parse_graphql_probe(&out, t(0));
-        let b = parse_budget(CORE_BODY, gql, t(0)).unwrap();
-        assert_eq!(b.graphql_remaining, 0);
-        assert_eq!(b.graphql_used, Some(5208));
+    fn parse_rate_limit_body_reads_both_buckets() {
+        let b = parse_rate_limit_body(CORE_BODY, t(0)).unwrap();
+        assert_eq!(b.core_remaining, 4722);
         assert_eq!(b.core_used, Some(278));
-        let reset = DateTime::parse_from_rfc3339("2026-07-29T19:20:35Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        assert_eq!(b.graphql_reset, reset);
-        // Cooldown follows the GraphQL reset, not the 900s fallback.
-        let until = cooldown_until(Some(&b), t(0), 900);
-        assert_eq!(until, reset);
+        assert_eq!(b.core_reset, DateTime::from_timestamp(1_785_352_027, 0).unwrap());
+        assert_eq!(b.graphql_remaining, 4936);
+        assert_eq!(b.graphql_used, Some(64));
+        assert_eq!(b.graphql_reset, DateTime::from_timestamp(1_785_355_000, 0).unwrap());
+        assert_eq!(b.probed_at, t(0));
     }
 
     #[test]
-    fn parse_budget_unknown_graphql_yields_none() {
-        assert!(parse_budget(CORE_BODY, None, t(0)).is_none());
+    fn parse_rate_limit_body_missing_graphql_bucket_is_unknown() {
+        let core_only = r#"{"resources": {"core": {"limit": 5000, "used": 278, "remaining": 4722, "reset": 1785352027}}}"#;
+        assert!(parse_rate_limit_body(core_only, t(0)).is_none());
     }
 
     #[test]
-    fn parse_budget_rejects_malformed_bodies() {
-        let g = Some((1, t(10), None));
-        assert!(parse_budget("", g, t(0)).is_none());
-        assert!(parse_budget("not json", g, t(0)).is_none());
-        assert!(parse_budget(r#"{"resources": {}}"#, g, t(0)).is_none());
+    fn parse_rate_limit_body_rejects_malformed_bodies() {
+        assert!(parse_rate_limit_body("", t(0)).is_none());
+        assert!(parse_rate_limit_body("not json", t(0)).is_none());
+        assert!(parse_rate_limit_body(r#"{"resources": {}}"#, t(0)).is_none());
     }
 }

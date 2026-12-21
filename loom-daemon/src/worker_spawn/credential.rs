@@ -74,6 +74,9 @@ pub struct Resolved {
     pub provider: Option<String>,
     /// Account **name** — never key material. Safe to log.
     pub account: Option<String>,
+    /// The pool the account was selected from, when the pool decided: what
+    /// the egress proxy later marks, releases or publishes about (#16597).
+    site: Option<api_keys_pool::fleet::Site>,
     /// `(child variable, value)`. `OsString`, as in #8421's pass-through: a
     /// non-UTF-8 value in the launching environment must still reach the child.
     injected: Vec<(String, OsString)>,
@@ -111,8 +114,15 @@ impl Resolved {
             source: Source::Gateway,
             provider: None,
             account: None,
+            site: None,
             injected: vec![(target, value)],
         }
+    }
+
+    /// The pool this credential was selected from, when the pool decided.
+    #[must_use]
+    pub(super) fn site(&self) -> Option<&api_keys_pool::fleet::Site> {
+        self.site.as_ref()
     }
 
     /// The value resolved for one child variable.
@@ -172,6 +182,7 @@ pub fn resolve(root: &std::path::Path, selection: &Selection) -> Result<Resolved
         },
         provider: None,
         account: None,
+        site: None,
         injected,
     };
 
@@ -232,8 +243,98 @@ pub fn resolve(root: &std::path::Path, selection: &Selection) -> Result<Resolved
         source: Source::Pool,
         provider: Some(selected.provider),
         account: Some(selected.name),
+        site: Some(selected.site),
         injected,
     })
+}
+
+/// Resolve the mandatory pooled credential a tier-3 pilot runtime launches
+/// on (#14945, the Antigravity `agy` adapter). Deliberately NOT the native
+/// ladder above: the pilot's spend control is the selected account's
+/// `maxConcurrent` cap, shared with OpenCode through the same pool
+/// namespace, so there is no environment escape at all —
+///
+/// * a pool with no accounts registered refuses (78) with the
+///   `api-keys add` remediation, **even when an ambient `GEMINI_API_KEY` (or
+///   a cached CLI login, which the adapter's isolated HOME already keeps
+///   away from the child) exists**;
+/// * an unreadable, all-disabled, exhausted or at-cap pool refuses the same
+///   way — the selection ladder's own fail-closed tiers;
+/// * a healthy pool's key is the ONLY value that reaches the child, under
+///   the declaration's own variable name; the caller replaces whatever the
+///   launching environment carried.
+///
+/// The in-flight lease is registered against THIS process by
+/// [`api_keys_pool::select_api_key_for`] and dropped, not released:
+/// `worker_spawn::run` `exec`s the runner immediately after, so this PID
+/// becomes the run the lease names and the cap frees when the CLI exits —
+/// never when a short-lived helper would have.
+pub(super) fn resolve_tier3(
+    root: &std::path::Path,
+    runtime: &str,
+    declaration: &crate::runtime_launch::PooledTier3,
+    model: Option<&str>,
+) -> Result<api_keys_pool::select::SelectedApiKey, LaunchError> {
+    let provider = declaration.provider.as_str();
+    let env_var = declaration.env_var.as_str();
+    let refuse = |detail: String| {
+        LaunchError::config(format!(
+            "runtime {runtime} requires a usable account from the {provider} API-key pool \
+             (manifest credentialPool, #14945); an ambient {env_var} cannot substitute for \
+             it.\n{detail}"
+        ))
+    };
+    // A pool directory that does not exist is NOT the native ladder's "this
+    // host never opted in, harness keeps its own auth store" case: the
+    // declaration made the pool mandatory, so missing is a provisioning gap
+    // the remediation names.
+    match api_keys_pool::is_pooled(root, provider) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(refuse(format!(
+                "no {provider} API-key pool is registered on this host. Register one with \
+                 `loom-daemon api-keys add {provider} <account> --key-file <path>`."
+            )));
+        }
+        Err(error) => {
+            return Err(refuse(format!("the {provider} API-key pool could not be read: {error}")));
+        }
+    }
+    let mut selected =
+        api_keys_pool::select_api_key_for(root, provider, Some(env_var), model, None)
+            .map_err(|error| refuse(error.to_string()))?;
+    // The lease is reaped when this PID — which becomes the CLI — dies (see
+    // the module's `resolve` for the identical contract); clearing it to
+    // `None` keeps the account facts alive for the caller the way `resolve`'s
+    // `drop` keeps its `Resolved`.
+    selected.lease = None;
+    Ok(selected)
+}
+
+/// The `# LOOM_LAUNCH` JSON for a tier-3 pooled launch (#14945). It names the
+/// pool the account was selected from (`credentialPool`, #16597), exactly as
+/// the main emitter does, so a later failure of this launch is attributed to
+/// that pool and never to whichever pool holds the account name when the
+/// record is ingested. Names the account, never the key.
+pub(super) fn tier3_launch_record(
+    runtime: &str,
+    model: Option<&str>,
+    selected: &api_keys_pool::select::SelectedApiKey,
+) -> String {
+    let tap = crate::runtime_preference::Tap::runtime(runtime).to_string();
+    serde_json::json!({
+        "schema": 1,
+        "runtime": runtime,
+        "tap": tap,
+        "model": model,
+        "credentialSource": "pool",
+        "credentialProvider": selected.provider,
+        "credentialAccount": selected.name,
+        "credentialPool": selected.site.origin(),
+        "usage": "none",
+        "billing": "not-measured",
+    })
+    .to_string()
 }
 
 #[cfg(test)]
@@ -473,5 +574,38 @@ mod tests {
         let resolved = resolve(tmp.path(), &mapped(&pairs, None)).unwrap();
         assert_eq!(resolved.source, Source::None);
         assert!(child_env(&resolved).is_empty());
+    }
+
+    /// #16597: a tier-3 pooled launch record names the pool its account was
+    /// selected from, so a later failure is attributed to that pool.
+    #[test]
+    fn a_tier3_pooled_launch_record_names_its_pool() {
+        use crate::api_keys_pool::fleet::{Link, Site, ORIGIN_SHARED, ORIGIN_WORKSPACE};
+        let selected = |link: Link| api_keys_pool::select::SelectedApiKey {
+            provider: "gemini".into(),
+            name: "alpha".into(),
+            credential: api_keys_pool::registry::Credential {
+                env_name: "GEMINI_API_KEY".into(),
+                value: "secret-value".into(),
+            },
+            path: std::path::PathBuf::from("/nonexistent/alpha"),
+            site: Site {
+                workspace: std::path::PathBuf::from("/nonexistent/ws"),
+                root: std::path::PathBuf::from("/nonexistent/pool"),
+                link,
+            },
+            lease: None,
+        };
+        for (link, origin) in [
+            (Link::Shared(None), ORIGIN_SHARED),
+            (Link::Local, ORIGIN_WORKSPACE),
+        ] {
+            let text = tier3_launch_record("agy", Some("m"), &selected(link));
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["credentialPool"], origin);
+            assert_eq!(value["credentialSource"], "pool");
+            assert_eq!(value["credentialAccount"], "alpha");
+            assert!(!text.contains("secret-value"), "the key never reaches the record");
+        }
     }
 }

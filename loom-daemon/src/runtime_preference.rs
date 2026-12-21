@@ -133,6 +133,9 @@ pub enum PreferenceSource {
     FleetPreference,
     /// `runtimes.roleDraw.<role>` — the weighted per-attempt draw (#11726).
     RoleDraw,
+    /// A Builder draw pinned to Codex after two failed GLM attempts on its
+    /// issue (#16802): the walk ran over that one tap.
+    Escalation,
 }
 
 impl PreferenceSource {
@@ -142,6 +145,7 @@ impl PreferenceSource {
             Self::RolePreference => "role-preference",
             Self::FleetPreference => "preference",
             Self::RoleDraw => "role-draw",
+            Self::Escalation => "escalation",
         }
     }
 }
@@ -183,6 +187,9 @@ pub enum Decision {
         /// The weighted draw's decision record when `roleDraw` decided
         /// (#11726): the walk ran over the drawn order.
         draw: Option<Box<role_draw::RoleDrawRecord>>,
+        /// #16802: the Builder escalation that pinned this walk to one tap,
+        /// Codex, when one did.
+        escalation: Option<Box<crate::step_dispatch::glm_escalation::Escalation>>,
     },
 }
 
@@ -219,10 +226,18 @@ impl Decision {
                 resolution,
                 backstop,
                 draw,
+                escalation,
             } => {
                 let mut line = format!("{} source={}", resolution.marker_line(), source.as_str());
                 if let Some(draw) = draw {
                     line.push_str(&format!(" {}", draw.marker_fragment()));
+                }
+                // #16802: why this launch runs on one pinned tap.
+                if let Some(escalation) = escalation {
+                    line.push_str(&format!(
+                        " escalated_from={} failures={}",
+                        escalation.from, escalation.failures
+                    ));
                 }
                 // How much of the metered ceiling this launch consumed, so
                 // "the fleet is pinned at its backstop ceiling" is greppable
@@ -252,6 +267,7 @@ impl Decision {
             source,
             resolution,
             draw,
+            escalation,
             ..
         } = self
         else {
@@ -261,6 +277,7 @@ impl Decision {
         if let Some(line) = self.marker_line() {
             stamp.marker = line;
         }
+        stamp.escalation = escalation.clone();
         Some(stamp)
     }
 
@@ -454,6 +471,7 @@ pub fn resolve_for_dispatch_with(
     let context = DispatchContext {
         intent: Intent::Dispatch,
         role_tick: false,
+        ..Default::default()
     };
     let mut decision = resolve_runtime_contained(root, role, explicit, now, context, preparer)?;
     if let Some(marker) = decision.marker_line() {
@@ -623,6 +641,13 @@ pub fn check_runtimes_preference_config(config: &Value) -> Vec<String> {
         Err(message) => vec![format!("runtimes preference: {message}")],
     };
     findings.extend(ceiling::check_config(config));
+    // #14932: a `runtimes.apiKeyLimits` block that cannot be understood
+    // withholds accounts at selection time, so name it here first.
+    findings.extend(
+        crate::api_keys_pool::limits::ConfiguredLimits::check_config(config)
+            .into_iter()
+            .map(|offence| format!("runtimes api-key limits: {offence}")),
+    );
     findings
 }
 
@@ -632,7 +657,7 @@ pub fn check_runtimes_preference_config(config: &Value) -> Vec<String> {
 /// It is a struct rather than a bare argument so a later admission question
 /// can be added without re-churning every call site.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct DispatchContext {
+pub struct DispatchContext<'a> {
     /// Whether this resolution precedes a real launch (and so may take a
     /// metered slot) or is a read-only probe. Defaults to
     /// [`Intent::Probe`] — `work_finder::pool_preflight` re-resolves on every
@@ -646,11 +671,18 @@ pub struct DispatchContext {
     /// ([`launch_failure_hold`], #11453); a sweep dispatch and every
     /// `work_finder::pool_preflight` probe default to `false` and ignore it.
     pub role_tick: bool,
+    /// #16802: a Builder draw escalated to Codex. The walk then runs over
+    /// that one tap alone — no draw table, no preference list — so it never
+    /// lands on Claude; with no Codex headroom it fails closed. An operator
+    /// pin still wins, as it does over every preference.
+    pub escalation: Option<&'a crate::step_dispatch::glm_escalation::Escalation>,
+    /// Runtimes that have already approved this head, excluded from independent review.
+    pub exclude_runtimes: &'a [String],
 }
 
 /// The operator pin in force for `role`, if any — the three tiers that
 /// outrank a preference list and disable fall-through.
-fn operator_pin(canonical: &str, explicit: Option<&str>) -> Option<RuntimeSource> {
+pub(crate) fn operator_pin(canonical: &str, explicit: Option<&str>) -> Option<RuntimeSource> {
     let set = |value: Option<String>| value.is_some_and(|v| !v.trim().is_empty());
     if set(explicit.map(str::to_string)) {
         return Some(RuntimeSource::Explicit);
@@ -768,13 +800,14 @@ impl ContainmentPreparer for NoContainment {
 /// satisfy the rejection. The binding is unchanged, so an explicit operator
 /// pin stays a pin: a contained retry is always for the SAME runtime the
 /// binding chose, never a fall-through to a different one.
-fn admit_static(
+pub(crate) fn admit_static(
     root: &Path,
     role: &str,
     explicit: Option<&str>,
     model_profile: Option<&str>,
     drawn_model: Option<&str>,
     preparer: &mut dyn ContainmentPreparer,
+    exclude_runtimes: &[String],
 ) -> Result<ResolvedRuntime, RuntimeRejection> {
     // `model_profile` is a preference tap's own profile (#11400), so the
     // profile's `excludedRoles` is judged against the profile the launch will
@@ -786,7 +819,18 @@ fn admit_static(
         model_profile,
         crate::runtime_admission::AdmissionContext::Host,
     ) {
-        Err(rejection) if rejection.containment_eligible() => {
+        Ok(admitted) if exclude_runtimes.contains(&admitted.runtime) => Err(RuntimeRejection {
+            role: admitted.role,
+            runtime: admitted.runtime,
+            source: admitted.source,
+            unmet_capabilities: vec![],
+            reason: "runtime already reviewed this head".into(),
+            exhausted_summary_line: None,
+        }),
+        Err(rejection)
+            if rejection.containment_eligible()
+                && !exclude_runtimes.contains(&rejection.runtime) =>
+        {
             preparer.contain(role, explicit, drawn_model, rejection)
         }
         other => other,
@@ -840,15 +884,16 @@ fn gate_admitted_candidate(
             });
         }
     }
-    match availability::availability_in(root, tap, admitted, now, binary_env) {
-        state if state.is_spawnable() => {}
-        state => {
-            release(preparer);
-            return Err(state
-                .skip_reason()
-                .expect("a non-spawnable availability always yields a skip reason"));
-        }
-    }
+    let credential_source =
+        match availability::availability_in(root, tap, admitted, now, binary_env) {
+            state if state.is_spawnable() => state.source().clone(),
+            state => {
+                release(preparer);
+                return Err(state
+                    .skip_reason()
+                    .expect("a non-spawnable availability always yields a skip reason"));
+            }
+        };
     if context.intent == Intent::Dispatch {
         preparer
             .reserve_seat(admitted, tap.model.as_deref())
@@ -861,15 +906,60 @@ fn gate_admitted_candidate(
     // credentials first means a tap that could not have run anyway is
     // never charged a metered slot, and asking last means the slot is
     // taken only for a tap the walk is about to return.
-    let Some(bound) = ceiling_config.filter(|c| c.governs(tier)) else {
-        return Ok(None);
+    let backstop = match ceiling_config.filter(|c| c.governs(tier)) {
+        None => None,
+        Some(bound) => match ceiling::admit(bound, role, tap, context.intent) {
+            ceiling::Verdict::Admitted(slot) => slot,
+            ceiling::Verdict::Refused(reason) => {
+                release(preparer);
+                return Err(reason);
+            }
+        },
     };
-    match ceiling::admit(bound, role, tap, context.intent) {
-        ceiling::Verdict::Admitted(slot) => Ok(slot),
-        ceiling::Verdict::Refused(reason) => {
-            release(preparer);
-            Err(reason)
-        }
+    // #14983: a dispatching role tick holds the pool slot its pick was drawn
+    // against; the availability read above holds nothing, and a tick admits
+    // several runs of a role before any child has acquired. Taken after every
+    // other gate, so it is only ever held for the tap the walk returns; a
+    // refusal here drops `backstop`, which releases that slot.
+    if let Err(reason) = hold_pool_slot(root, &credential_source, context) {
+        release(preparer);
+        return Err(reason);
+    }
+    Ok(backstop)
+}
+
+/// Hold one slot of the API-key pool a spawnable tap draws from (#14983), when
+/// this is a **dispatching role tick**: the one caller whose pick is followed
+/// by exactly one launch and one acquire. A probe holds nothing. Sweep and
+/// step dispatch do not reserve either: they re-resolve per phase, so a
+/// reservation there would not pair with an acquire and would hold a slot the
+/// sweep's own phases then could not draw.
+///
+/// The hold is not carried to the launch: the launched child's acquire
+/// retires it, and one that is never acquired expires
+/// ([`crate::api_keys_pool::reservation`]).
+///
+/// # Errors
+/// [`SkipReason::Unavailable`] when other draws and live spawns hold every
+/// slot: the walk passes the tap over and continues down its row.
+fn hold_pool_slot(
+    root: &Path,
+    source: &CredentialSource,
+    context: DispatchContext,
+) -> Result<(), SkipReason> {
+    use crate::api_keys_pool::reservation::{try_reserve, Reserve};
+    let CredentialSource::ApiKeys { provider } = source else {
+        return Ok(());
+    };
+    if !(context.role_tick && context.intent == Intent::Dispatch) {
+        return Ok(());
+    }
+    match try_reserve(root, provider) {
+        Reserve::Held(_) | Reserve::Unbounded => Ok(()),
+        Reserve::AtCap { .. } => Err(SkipReason::Unavailable {
+            source: source.wire(),
+            detail: availability::reserved_detail(provider),
+        }),
     }
 }
 
@@ -913,6 +1003,7 @@ pub(crate) fn probe_candidate(
         tap.model_profile.as_deref(),
         tap.model.as_deref(),
         preparer,
+        context.exclude_runtimes,
     )
     .map_err(|rejection| SkipReason::NotAdmitted {
         unmet: rejection.unmet_capabilities.clone(),
@@ -999,15 +1090,38 @@ fn resolve_runtime_in(
         // never moves the launch to a different runtime (#8787).
         return Ok(Decision::Static {
             reason: StaticReason::OperatorPin(pin),
-            result: admit_static(root, role, explicit, None, None, preparer),
+            result: admit_static(
+                root,
+                role,
+                explicit,
+                None,
+                None,
+                preparer,
+                context.exclude_runtimes,
+            ),
         });
     }
     let config = crate::config_resolver::resolve_effective_config(root);
     // #11726: a `runtimes.roleDraw` table for this role and attempt replaces
     // the ordered list — the walk below runs over the seeded, weighted order
     // instead. With no table, `rolePreference` decides exactly as before.
-    let draw_plan = role_draw::prepare(root, canonical, now, context.role_tick);
-    let (source, taps) = if let Some(plan) = &draw_plan {
+    // #16802: an escalated Builder draw replaces both with its one pinned
+    // tap, so neither table nor list can offer it Claude.
+    let draw_plan = context
+        .escalation
+        .is_none()
+        .then(|| {
+            role_draw::prepare(root, canonical, now, context.role_tick, context.exclude_runtimes)
+        })
+        .flatten();
+    let (source, taps) = if context.escalation.is_some() {
+        (
+            PreferenceSource::Escalation,
+            vec![Tap::runtime(
+                crate::step_dispatch::glm_escalation::ESCALATION_ROUTE,
+            )],
+        )
+    } else if let Some(plan) = &draw_plan {
         (PreferenceSource::RoleDraw, plan.taps())
     } else {
         let listed = preference_for(&config, canonical).map_err(|reason| RuntimeRejection {
@@ -1021,7 +1135,15 @@ fn resolve_runtime_in(
         let Some(listed) = listed else {
             return Ok(Decision::Static {
                 reason: StaticReason::NoPreferenceConfigured,
-                result: admit_static(root, role, None, None, None, preparer),
+                result: admit_static(
+                    root,
+                    role,
+                    None,
+                    None,
+                    None,
+                    preparer,
+                    context.exclude_runtimes,
+                ),
             });
         };
         listed
@@ -1053,6 +1175,7 @@ fn resolve_runtime_in(
                 tap.model_profile.as_deref(),
                 tap.model.as_deref(),
                 *preparer.borrow_mut(),
+                context.exclude_runtimes,
             )
             .map(|mut admitted| {
                 // The walk chose among candidates; it is not the operator
@@ -1098,6 +1221,9 @@ fn resolve_runtime_in(
         resolution,
         backstop: reservation,
         draw,
+        escalation: context
+            .escalation
+            .map(|escalation| Box::new(escalation.clone())),
     })
 }
 
@@ -1109,6 +1235,9 @@ mod binary_tests;
 mod containment_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
+mod escalation_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod excluded_role_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -1116,6 +1245,9 @@ mod gateway_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod launch_failure_hold_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod pooled_tier3_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod role_draw_resolve_tests;

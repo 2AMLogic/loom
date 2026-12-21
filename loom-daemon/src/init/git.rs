@@ -6,7 +6,6 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use super::ValidationReport;
 
@@ -22,39 +21,14 @@ use super::ValidationReport;
 /// // SSH: git@github.com:owner/repo.git -> Some(("owner", "repo"))
 /// ```
 pub fn extract_repo_info(workspace_path: &Path) -> Option<(String, String)> {
-    // Get git remote URL
-    let output = Command::new("git")
-        .args(["remote", "get-url", "origin"])
-        .current_dir(workspace_path)
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
+    // Bounded read (#9715) + shared parser (#15624).
+    let remote_url = crate::forge_cmd::get_remote_url(workspace_path)?;
+    let (host, nwo) = crate::forge_cmd::parse_remote_url(&remote_url)?;
+    if host != "github.com" {
         return None;
     }
-
-    let remote_url = String::from_utf8(output.stdout).ok()?;
-    let remote_url = remote_url.trim();
-
-    // Parse HTTPS URL: https://github.com/owner/repo.git
-    if let Some(https_path) = remote_url.strip_prefix("https://github.com/") {
-        let path = https_path.strip_suffix(".git").unwrap_or(https_path);
-        let parts: Vec<&str> = path.split('/').collect();
-        if parts.len() >= 2 {
-            return Some((parts[0].to_string(), parts[1].to_string()));
-        }
-    }
-
-    // Parse SSH URL: git@github.com:owner/repo.git
-    if let Some(ssh_path) = remote_url.strip_prefix("git@github.com:") {
-        let path = ssh_path.strip_suffix(".git").unwrap_or(ssh_path);
-        let parts: Vec<&str> = path.split('/').collect();
-        if parts.len() >= 2 {
-            return Some((parts[0].to_string(), parts[1].to_string()));
-        }
-    }
-
-    None
+    let (owner, repo) = nwo.split_once('/')?;
+    Some((owner.to_string(), repo.to_string()))
 }
 
 /// Check if the workspace is the Loom source repository itself
@@ -65,7 +39,7 @@ pub fn extract_repo_info(workspace_path: &Path) -> Option<(String, String)> {
 /// # Detection Methods
 ///
 /// 1. **Marker file**: `.loom-source` file exists (most reliable)
-/// 2. **Directory structure**: Has `loom-api/`, `loom-daemon/`, and `defaults/` directories
+/// 2. **Directory structure**: Has `loom-daemon/` and `defaults/` directories
 /// 3. **Git remote**: Remote URL matches known Loom repositories
 ///
 /// # Returns
@@ -78,11 +52,10 @@ pub fn is_loom_source_repo(workspace_path: &Path) -> bool {
     }
 
     // Method 2: Check for Loom-specific directory structure
-    let has_loom_api = workspace_path.join("loom-api").is_dir();
     let has_loom_daemon = workspace_path.join("loom-daemon").is_dir();
     let has_defaults = workspace_path.join("defaults").is_dir();
 
-    if has_loom_api && has_loom_daemon && has_defaults {
+    if has_loom_daemon && has_defaults {
         // Additional check: defaults should have config.json and roles/
         let defaults_has_config = workspace_path.join("defaults").join("config.json").exists();
         let defaults_has_roles = workspace_path.join("defaults").join("roles").is_dir();
@@ -95,8 +68,7 @@ pub fn is_loom_source_repo(workspace_path: &Path) -> bool {
     // Method 3: Check git remote for known Loom repositories
     if let Some((owner, repo)) = extract_repo_info(workspace_path) {
         // Match various Loom repository locations
-        let is_loom_repo =
-            (workspace_path.join("loom-api").is_dir() || owner == "rjwalters") && repo == "loom";
+        let is_loom_repo = owner == "rjwalters" && repo == "loom";
 
         if is_loom_repo {
             return true;
@@ -782,7 +754,6 @@ mod tests {
     #[cfg(unix)]
     fn build_loom_source_repo(temp: &TempDir) -> PathBuf {
         let workspace = temp.path();
-        fs::create_dir_all(workspace.join("loom-api")).unwrap();
         fs::create_dir_all(workspace.join("loom-daemon")).unwrap();
         fs::create_dir_all(workspace.join("defaults").join("roles")).unwrap();
         fs::write(workspace.join("defaults").join("config.json"), "{}").unwrap();

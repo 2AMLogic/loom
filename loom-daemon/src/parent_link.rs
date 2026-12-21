@@ -12,8 +12,14 @@
 //! Moved out of the removed star-liveness subsystem (#11104). The post-create
 //! step no longer stars a child of a starred parent: star inheritance is gone
 //! with that subsystem.
+//!
+//! The other half reads the link back: [`split_state`] says whether a parent
+//! is a tracker whose children are all closed. The Builder's gate asks
+//! through `forge parent split-state` (#13635), and the daemon's own
+//! `loom:issue` writers ask through [`finished_split_tracker`] (#17222).
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::Result;
 
@@ -36,6 +42,38 @@ pub fn parent_marker(parent: u32) -> String {
 fn has_red_main(body: &str) -> bool {
     body.lines()
         .any(|l| l.trim_start().starts_with(RED_MAIN_MARKER))
+}
+
+/// Written alone on a line in a split parent's body by the reviser (Curator
+/// answering a Champion send-back) when the revision adds work the closed
+/// children do not cover. [`split_state`] then treats the parent as buildable
+/// rather than a finished tracker (#15242).
+pub const SPLIT_RESCOPED_MARKER: &str = "<!-- loom:split-rescoped -->";
+
+/// Does `body` carry [`SPLIT_RESCOPED_MARKER`] alone on a line, outside a
+/// fenced code block? An inline mention or a fenced example does not count.
+fn has_split_rescoped(body: &str) -> bool {
+    // `(fence char, opening length)` while inside a fenced block.
+    let mut fence: Option<(char, usize)> = None;
+    for line in body.lines() {
+        let t = line.trim();
+        let lead = t.chars().next();
+        let run = lead.map_or(0, |c| t.chars().take_while(|&x| x == c).count());
+        if matches!(lead, Some('`' | '~')) && run >= 3 {
+            let c = lead.unwrap_or('`');
+            match fence {
+                None => fence = Some((c, run)),
+                // A closing fence: same char, at least as long, nothing after.
+                Some((fc, n)) if fc == c && run >= n && t.chars().all(|x| x == c) => fence = None,
+                Some(_) => {}
+            }
+            continue;
+        }
+        if fence.is_none() && t == SPLIT_RESCOPED_MARKER {
+            return true;
+        }
+    }
+    false
 }
 
 /// `body` with the parent marker (and the parent's red-main marker, when
@@ -79,8 +117,22 @@ pub fn sub_issue_link_args(slug: &str, parent: u32, child_db_id: u64) -> Vec<Str
 /// skipped).
 #[must_use]
 pub fn fetch_parent_body(root: &Path, slug: &str, parent: u32) -> Option<String> {
+    fetch_parent_body_with_gh(&gh_program(), root, slug, parent)
+}
+
+fn fetch_parent_body_with_gh(gh: &Path, root: &Path, slug: &str, parent: u32) -> Option<String> {
+    fetch_parent_body_within(gh_call::GH_TIMEOUT, gh, root, slug, parent)
+}
+
+fn fetch_parent_body_within(
+    timeout: Duration,
+    gh: &Path,
+    root: &Path,
+    slug: &str,
+    parent: u32,
+) -> Option<String> {
     let path = format!("repos/{slug}/issues/{parent}");
-    let inv = gh_call::read("parent_link.parent_body", &gh_program(), root).args([
+    let inv = gh_call::read_within("parent_link.parent_body", gh, root, timeout).args([
         "api",
         &path,
         "--jq",
@@ -156,6 +208,18 @@ pub fn classify_children(children: &[(u32, bool)]) -> SplitState {
     }
 }
 
+/// Consult the parent body only when a rescope marker could change an all-closed verdict.
+pub(crate) fn split_state_from_children<B: AsRef<str>>(
+    children: &[(u32, bool)],
+    parent_body: impl FnOnce() -> Result<B>,
+) -> Result<SplitState> {
+    let state = classify_children(children);
+    if matches!(state, SplitState::AllClosed(_)) && has_split_rescoped(parent_body()?.as_ref()) {
+        return Ok(SplitState::NoChildren);
+    }
+    Ok(state)
+}
+
 /// Parse `"<number> <STATE>"` lines (as emitted by the `--jq` filters below).
 fn parse_child_lines(text: &str) -> Option<Vec<(u32, bool)>> {
     let mut out = Vec::new();
@@ -202,15 +266,82 @@ fn parse_marker_output(text: &str, parent: u32) -> Result<Vec<(u32, bool)>> {
 /// Enumerate `parent`'s children from the native sub-issue list and from
 /// `<!-- loom:parent #N -->` markers, and classify them.
 ///
+/// A parent whose body carries [`SPLIT_RESCOPED_MARKER`] is not a finished
+/// tracker even when every child is closed: it was revised after the split to
+/// carry work the children do not (#15242).
+///
 /// # Errors
-/// Either read failed, was malformed, or filled a whole page. An unreadable
-/// list is never evidence that the parent is split and finished.
+/// Either read failed, was malformed, or filled a whole page, or the children
+/// are all closed and the parent body could not be read. An unreadable list or
+/// body is never evidence that the parent is split and finished.
 pub fn split_state(root: &Path, slug: &str, parent: u32) -> Result<SplitState> {
-    let gh = gh_program();
+    split_state_with_gh(&gh_program(), root, slug, parent)
+}
+
+fn split_state_with_gh(gh: &Path, root: &Path, slug: &str, parent: u32) -> Result<SplitState> {
+    split_state_within(gh_call::GH_TIMEOUT, gh, root, slug, parent)
+}
+
+/// [`split_state`] for a daemon writer that would (re-)arm `loom:issue` on
+/// `parent`: the children of a **finished split tracker** — children exist
+/// and every one is closed, what `forge parent split-state` reports as
+/// `SPLIT_ALL_CLOSED`. The children carry the code, so the parent is not work
+/// and must not go back to the Builder queue (#13635); the prompt paths apply
+/// that rule through the CLI, and this is the same answer for the daemon's
+/// own label writers (#17222). A parent revised after the split
+/// ([`SPLIT_RESCOPED_MARKER`], #15242) is not finished.
+///
+/// `None` for every other parent and for one whose children or body could
+/// not be read: only a verified [`SplitState::AllClosed`] suppresses a write,
+/// and an unreadable list or body is never evidence — a failed read leaves
+/// the writer's behaviour unchanged (fail-open, like every carve-out on the
+/// release path). `timeout` bounds each of the reads; a writer bounded
+/// tighter than the facade passes its own deadline.
+///
+/// Each suppression and each fail-open logs one line naming the writer —
+/// `site`, issue and repo — so a skipped or unchecked write can be
+/// attributed after the fact.
+pub(crate) fn finished_split_tracker(
+    site: &str,
+    gh: &Path,
+    root: &Path,
+    slug: &str,
+    parent: u32,
+    timeout: Duration,
+) -> Option<Vec<u32>> {
+    match split_state_within(timeout, gh, root, slug, parent) {
+        Ok(SplitState::AllClosed(kids)) => {
+            let list: Vec<String> = kids.iter().map(|n| format!("#{n}")).collect();
+            log::info!(
+                "{site}: #{parent} in {slug} is a split tracker whose children are all closed \
+                 ({}) — the children carry the code, so it is not work (#17222)",
+                list.join(" ")
+            );
+            Some(kids)
+        }
+        Ok(_) => None,
+        Err(e) => {
+            log::warn!(
+                "{site}: the split state of #{parent} in {slug} could not be read ({e}) — \
+                 `loom:issue` unchecked (fail-open, #17222)"
+            );
+            None
+        }
+    }
+}
+
+/// [`split_state_with_gh`] with the caller's own deadline on each read.
+fn split_state_within(
+    timeout: Duration,
+    gh: &Path,
+    root: &Path,
+    slug: &str,
+    parent: u32,
+) -> Result<SplitState> {
     let mut all: Vec<(u32, bool)> = Vec::new();
 
     let path = format!("repos/{slug}/issues/{parent}/sub_issues?per_page={CHILD_PAGE}&state=all");
-    let sub = gh_call::read("parent_link.sub_issues", &gh, root).args([
+    let sub = gh_call::read_within("parent_link.sub_issues", gh, root, timeout).args([
         "api",
         &path,
         "--jq",
@@ -233,7 +364,7 @@ pub fn split_state(root: &Path, slug: &str, parent: u32) -> Result<SplitState> {
         parent_marker(parent)
     );
     let limit = MARKER_LIMIT.to_string();
-    let marker = gh_call::read("parent_link.marker_children", &gh, root).args([
+    let marker = gh_call::read_within("parent_link.marker_children", gh, root, timeout).args([
         "issue",
         "list",
         "--repo",
@@ -249,16 +380,126 @@ pub fn split_state(root: &Path, slug: &str, parent: u32) -> Result<SplitState> {
         "--jq",
         &jq,
     ]);
-    let out = gh_call::ok_stdout(marker)
-        .ok_or_else(|| anyhow::anyhow!("could not search marker children of #{parent}"))?;
-    let rows = parse_marker_output(&String::from_utf8_lossy(&out), parent)?;
+    let out = gh_call::graphql_output(marker)
+        .map_err(|_| anyhow::anyhow!("could not search marker children of #{parent}"))?;
+    let rows = match out {
+        Some(out) if out.status.success() => {
+            parse_marker_output(&String::from_utf8_lossy(&out.stdout), parent)?
+        }
+        None => rest_marker_children(timeout, gh, root, slug, parent, &query)?,
+        Some(_) => anyhow::bail!("could not search marker children of #{parent}"),
+    };
     all.extend(rows.into_iter().filter(|&(n, _)| n != parent));
-    Ok(classify_children(&all))
+    split_state_from_children(&all, || {
+        fetch_parent_body_within(timeout, gh, root, slug, parent)
+            .ok_or_else(|| anyhow::anyhow!("could not read the body of #{parent}"))
+    })
+}
+
+#[derive(serde::Deserialize)]
+struct RestMarkerPage {
+    total_count: usize,
+    incomplete_results: bool,
+    items: Vec<RestMarkerItem>,
+}
+
+#[derive(serde::Deserialize)]
+struct RestMarkerItem {
+    number: u32,
+    state: RestIssueState,
+    // A null body is normal. A missing or non-string body could hide a marker.
+    body: serde_json::Value,
+    repository_url: String,
+    #[serde(default, rename = "pull_request", deserialize_with = "field_present")]
+    has_pull_request: bool,
+}
+
+fn field_present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
+    let _: serde::de::IgnoredAny = serde::Deserialize::deserialize(value)?;
+    Ok(true)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RestIssueState {
+    Open,
+    Closed,
+}
+
+fn rest_marker_children(
+    timeout: Duration,
+    gh: &Path,
+    root: &Path,
+    slug: &str,
+    parent: u32,
+    query: &str,
+) -> Result<Vec<(u32, bool)>> {
+    let query_arg = format!("q={query} repo:{slug} is:issue");
+    let per_page = format!("per_page={CHILD_PAGE}");
+    let marker = parent_marker(parent);
+    let mut first_total = None;
+    let mut seen = std::collections::HashSet::new();
+    let mut rows = Vec::new();
+    for page in 1..=MARKER_LIMIT.div_ceil(CHILD_PAGE) {
+        let page_arg = format!("page={page}");
+        // The scoped query carries its repo in q, not in the REST path.
+        // Name the target explicitly so the normal reader routing sees it.
+        let read = gh_call::read_within("parent_link.marker_children_rest", gh, root, timeout)
+            .reader_repo(slug)
+            .args([
+                "api",
+                "search/issues",
+                "--method",
+                "GET",
+                "-f",
+                &query_arg,
+                "-F",
+                &per_page,
+                "-F",
+                &page_arg,
+            ]);
+        let reply = gh_call::ok_stdout(read)
+            .ok_or_else(|| anyhow::anyhow!("could not search REST marker children of #{parent}"))?;
+        let malformed = || anyhow::anyhow!("malformed REST marker-child list for #{parent}");
+        let response: RestMarkerPage = serde_json::from_slice(&reply).map_err(|_| malformed())?;
+        if response.incomplete_results
+            || response.total_count >= MARKER_LIMIT
+            || first_total.is_some_and(|total| total != response.total_count)
+            || response.items.len()
+                != response
+                    .total_count
+                    .saturating_sub(seen.len())
+                    .min(CHILD_PAGE)
+        {
+            anyhow::bail!("REST marker-child search of #{parent} may be truncated");
+        }
+        for item in response.items {
+            let scoped = item
+                .repository_url
+                .rsplit_once("/repos/")
+                .is_some_and(|(_, repo)| repo.eq_ignore_ascii_case(slug));
+            if item.number == 0 || !scoped || item.has_pull_request || !seen.insert(item.number) {
+                return Err(malformed());
+            }
+            if item.body.is_null() {
+                continue;
+            }
+            if item.body.as_str().ok_or_else(malformed)?.contains(&marker) {
+                rows.push((item.number, matches!(item.state, RestIssueState::Closed)));
+            }
+        }
+        if seen.len() == response.total_count {
+            return Ok(rows);
+        }
+        first_total = Some(response.total_count);
+    }
+    anyhow::bail!("REST marker-child search of #{parent} may be truncated");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn classify_no_children_is_not_a_split_parent() {
@@ -312,6 +553,266 @@ mod tests {
         assert!(parse_marker_output("7 CLOSED\n", 1).is_err());
         assert!(parse_marker_output("", 1).is_err());
         assert!(parse_marker_output("RAW x\n", 1).is_err());
+    }
+
+    #[cfg(unix)]
+    fn mocked_split(
+        native: &str,
+        graphql_diagnostic: &str,
+        pages: &[serde_json::Value],
+    ) -> Result<SplitState> {
+        mocked_split_body(native, graphql_diagnostic, pages, Some("A plain tracker body.\n"))
+    }
+
+    /// `parent_body` is what `gh api repos/o/r/issues/12 --jq ...` prints;
+    /// `None` makes that read fail.
+    #[cfg(unix)]
+    fn mocked_split_body(
+        native: &str,
+        graphql_diagnostic: &str,
+        pages: &[serde_json::Value],
+        parent_body: Option<&str>,
+    ) -> Result<SplitState> {
+        let dir = tempfile::tempdir()?;
+        let gh = split_fixture(dir.path(), native, graphql_diagnostic, pages, parent_body);
+        split_state_with_gh(&gh, dir.path(), "o/r", 12)
+    }
+
+    /// The fake `gh` answering the split-state reads of parent #12 in `dir`:
+    /// `native` its sub-issue list, the marker search falling to the REST
+    /// `pages` after `graphql_diagnostic`, and `parent_body` its body (`None`
+    /// makes that read fail).
+    #[cfg(unix)]
+    fn split_fixture(
+        dir: &Path,
+        native: &str,
+        graphql_diagnostic: &str,
+        pages: &[serde_json::Value],
+        parent_body: Option<&str>,
+    ) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let gh = dir.join("gh-marker-fixture.sh");
+        let script = r#"#!/bin/sh
+case "$1 $2" in
+  "api repos/o/r/issues/12/sub_issues?per_page=100&state=all") cat native ;;
+  "api repos/o/r/issues/12") if test -f parent_body; then cat parent_body; else exit 1; fi ;;
+  "issue list") cat diagnostic >&2; exit 1 ;;
+  "api search/issues")
+    test "$3" = "--method" && test "$4" = "GET" &&
+    test "$6" = 'q="loom:parent #12" in:body repo:o/r is:issue' &&
+    test "$8" = "per_page=100" || exit 76
+    if test -f "${10}"; then cat "${10}"; else exit 1; fi
+    ;;
+  *) exit 76 ;;
+esac"#;
+        let put = |name: &str, bytes: &[u8]| std::fs::write(dir.join(name), bytes).unwrap();
+        put("gh-marker-fixture.sh", script.as_bytes());
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        put("native", native.as_bytes());
+        put("diagnostic", graphql_diagnostic.as_bytes());
+        if let Some(body) = parent_body {
+            put("parent_body", body.as_bytes());
+        }
+        for (index, page) in pages.iter().enumerate() {
+            put(&format!("page={}", index + 1), page.to_string().as_bytes());
+        }
+        gh
+    }
+
+    #[cfg(unix)]
+    const GRAPHQL_EXHAUSTED: &str =
+        "GraphQL: API rate limit already exceeded for installation ID 1";
+
+    #[cfg(unix)]
+    fn marker_row(number: u32, state: &str, body: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "number": number, "state": state, "body": body,
+            "repository_url": "https://api.github.com/repos/o/r"
+        })
+    }
+
+    #[cfg(unix)]
+    fn marker_page(total: usize, items: Vec<serde_json::Value>) -> serde_json::Value {
+        serde_json::json!({"total_count": total, "incomplete_results": false, "items": items})
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rest_marker_search_preserves_the_exact_union_and_filters_self_links() {
+        assert_eq!(
+            mocked_split("", GRAPHQL_EXHAUSTED, &[marker_page(0, Vec::new())]).unwrap(),
+            SplitState::NoChildren,
+        );
+        let closed = marker_row(7, "closed", parent_marker(12).into());
+        let matches = marker_page(
+            4,
+            vec![
+                closed.clone(),
+                marker_row(8, "open", parent_marker(123).into()),
+                marker_row(12, "open", parent_marker(12).into()),
+                marker_row(99, "open", serde_json::Value::Null),
+            ],
+        );
+        assert_eq!(
+            mocked_split("7 CLOSED\n9 CLOSED\n", GRAPHQL_EXHAUSTED, &[matches]).unwrap(),
+            SplitState::AllClosed(vec![7, 9])
+        );
+        let open = marker_page(1, vec![marker_row(7, "open", parent_marker(12).into())]);
+        assert_eq!(
+            mocked_split("7 CLOSED\n9 CLOSED\n", GRAPHQL_EXHAUSTED, &[open]).unwrap(),
+            SplitState::OpenChildren(1)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rest_marker_search_checks_both_pages_before_classifying() {
+        let first = marker_page(
+            CHILD_PAGE + 1,
+            (1..=100)
+                .map(|n| marker_row(n, "open", serde_json::Value::Null))
+                .collect(),
+        );
+        let second = marker_page(101, vec![marker_row(101, "open", parent_marker(12).into())]);
+        assert_eq!(
+            mocked_split("", GRAPHQL_EXHAUSTED, &[first.clone(), second]).unwrap(),
+            SplitState::OpenChildren(1)
+        );
+        assert!(mocked_split("", GRAPHQL_EXHAUSTED, std::slice::from_ref(&first)).is_err());
+        let duplicate = marker_page(101, vec![marker_row(100, "open", parent_marker(12).into())]);
+        assert!(mocked_split("", GRAPHQL_EXHAUSTED, &[first, duplicate]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rest_marker_search_fails_closed_on_missing_or_truncated_evidence() {
+        let mut wrong_repo = marker_row(7, "open", parent_marker(12).into());
+        wrong_repo["repository_url"] = "https://api.github.com/repos/other/r".into();
+        let mut malformed = marker_row(7, "open", parent_marker(12).into());
+        malformed.as_object_mut().unwrap().remove("body");
+        let mut wrong_kind = marker_row(7, "open", parent_marker(12).into());
+        wrong_kind["pull_request"] = serde_json::json!({});
+        let mut malformed_kind = wrong_kind.clone();
+        malformed_kind["pull_request"] = serde_json::Value::Null;
+        for page in [
+            marker_page(MARKER_LIMIT, Vec::new()),
+            marker_page(1, Vec::new()),
+            marker_page(1, vec![wrong_repo]),
+            marker_page(1, vec![malformed]),
+            marker_page(1, vec![wrong_kind]),
+            marker_page(1, vec![malformed_kind]),
+            serde_json::json!({"total_count": 0, "incomplete_results": true, "items": []}),
+            serde_json::json!({"total_count": 0, "items": []}),
+        ] {
+            assert!(mocked_split("7 CLOSED\n", GRAPHQL_EXHAUSTED, &[page]).is_err());
+        }
+        assert!(mocked_split("7 CLOSED\n", GRAPHQL_EXHAUSTED, &[]).is_err());
+        assert!(mocked_split(
+            "",
+            "HTTP 403: Resource not accessible by integration",
+            &[marker_page(0, Vec::new())],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn split_rescoped_marker_must_be_alone_on_a_line_outside_a_fence() {
+        let m = SPLIT_RESCOPED_MARKER;
+        assert!(has_split_rescoped(m));
+        assert!(has_split_rescoped(&format!("Revised.\n\n  {m}  \r\nMore.\n")));
+        assert!(!has_split_rescoped("plain tracker"));
+        assert!(!has_split_rescoped(&format!("see {m} for the idea")));
+        assert!(!has_split_rescoped(&format!("{m} trailing")));
+        assert!(!has_split_rescoped(&format!("```\n{m}\n```\n")));
+        assert!(!has_split_rescoped(&format!("~~~md\n{m}\n~~~\n")));
+        // A longer fence is not closed by a shorter one, nor by another char.
+        assert!(!has_split_rescoped(&format!("````\n```\n{m}\n~~~\n````\n")));
+        // After the fence closes, the marker counts again.
+        assert!(has_split_rescoped(&format!("```\nx\n```\n{m}\n")));
+        // An unterminated fence swallows the rest.
+        assert!(!has_split_rescoped(&format!("```\n{m}\n")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rescoped_marker_makes_an_all_closed_parent_not_split() {
+        let pages = [marker_page(0, Vec::new())];
+        let split = |body: Option<&str>| {
+            mocked_split_body("7 CLOSED\n9 CLOSED\n", GRAPHQL_EXHAUSTED, &pages, body)
+        };
+        let marked = format!("Residue work.\n{SPLIT_RESCOPED_MARKER}\n");
+        assert_eq!(split(Some(&marked)).unwrap(), SplitState::NoChildren);
+        // Regression guard (#13635): no marker => still a finished tracker.
+        assert_eq!(split(Some("Tracker.\n")).unwrap(), SplitState::AllClosed(vec![7, 9]));
+        // Fenced or inline mentions do not count.
+        for body in [
+            format!("```\n{SPLIT_RESCOPED_MARKER}\n```\n"),
+            format!("write {SPLIT_RESCOPED_MARKER} to rescope"),
+        ] {
+            assert_eq!(split(Some(&body)).unwrap(), SplitState::AllClosed(vec![7, 9]));
+        }
+        // Fail closed: an unreadable body is never an all-clear.
+        assert!(split(None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rescoped_marker_changes_nothing_when_a_child_is_open() {
+        let none = marker_page(0, Vec::new());
+        let marked = format!("{SPLIT_RESCOPED_MARKER}\n");
+        assert_eq!(
+            mocked_split_body("7 CLOSED\n9 OPEN\n", GRAPHQL_EXHAUSTED, &[none], Some(&marked))
+                .unwrap(),
+            SplitState::OpenChildren(1)
+        );
+    }
+
+    /// #17222: the daemon writers' guard. Only a verified all-closed parent is
+    /// a finished tracker; an open child, no children and a rescoped parent
+    /// are not. A read that cannot answer is not one either: it fails open,
+    /// and says so in a line that names the writer.
+    #[cfg(unix)]
+    #[test]
+    fn finished_split_tracker_is_only_a_verified_all_closed_parent() {
+        let marked = format!("Residue work.\n{SPLIT_RESCOPED_MARKER}\n");
+        for (native, body, finished) in [
+            ("7 CLOSED\n9 CLOSED\n", Some("Tracker.\n"), true),
+            ("7 CLOSED\n9 OPEN\n", Some("Tracker.\n"), false),
+            ("7 CLOSED\n9 CLOSED\n", Some(marked.as_str()), false),
+            ("", Some("Tracker.\n"), false),
+            ("7 CLOSED\n9 CLOSED\n", None, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let pages = [marker_page(0, Vec::new())];
+            let gh = split_fixture(dir.path(), native, GRAPHQL_EXHAUSTED, &pages, body);
+            let mut kids = None;
+            let lines = crate::test_log_capture::capture_logs(|| {
+                kids = finished_split_tracker(
+                    "test: writer",
+                    &gh,
+                    dir.path(),
+                    "o/r",
+                    12,
+                    gh_call::GH_TIMEOUT,
+                );
+            });
+            assert_eq!(kids, finished.then(|| vec![7, 9]), "{native:?} {body:?}: {lines:?}");
+            if finished {
+                assert!(
+                    lines.iter().any(|(level, line)| *level == log::Level::Info
+                        && line.contains("test: writer: #12 in o/r is a split tracker")
+                        && line.contains("(#7 #9)")),
+                    "the line names the writer, the issue and the children: {lines:?}"
+                );
+            } else if body.is_none() {
+                assert!(
+                    lines.iter().any(|(level, line)| *level == log::Level::Warn
+                        && line.contains("test: writer:")
+                        && line.contains("fail-open, #17222")),
+                    "an unreadable parent fails open and says so: {lines:?}"
+                );
+            }
+        }
     }
 
     #[test]

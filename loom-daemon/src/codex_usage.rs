@@ -143,13 +143,15 @@
 //! (every decode failure is treated as "no data", never a panic and never a
 //! fabricated reading).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Datelike as _, Duration, NaiveDate, Utc};
 
+use crate::observability::ops::quota::tail::{CursorAction, FileCursor, RangeSamples};
 use crate::script_helpers::sweep_experiment::ModelUsageTotals;
 
 /// The `speed`/`service_tier` bucket every Codex row is grouped under — see
@@ -284,31 +286,36 @@ pub fn discover_rollouts(
     window: Option<(DateTime<Utc>, DateTime<Utc>)>,
 ) -> Vec<PathBuf> {
     discover_home_rollouts(home, window)
+        .0
         .into_iter()
         .map(|(_, path)| path)
         .collect()
 }
 
 /// [`discover_rollouts`], paired with the home each path was found under —
-/// the home [`read_rollout`]'s gate must check it against.
+/// the home [`read_rollout`]'s gate must check it against — and with whether
+/// any home's walk came back incomplete (#14668; see [`rollouts_under`]).
 fn discover_home_rollouts(
     home: Option<&Path>,
     window: Option<(DateTime<Utc>, DateTime<Utc>)>,
-) -> Vec<(PathBuf, PathBuf)> {
+) -> (Vec<(PathBuf, PathBuf)>, bool) {
     let mut seen = HashSet::new();
     let mut found = Vec::new();
+    let mut incomplete = false;
     for codex_home in codex_homes(home) {
-        for path in rollouts_under(&codex_home, window) {
+        let (paths, walk_incomplete) = rollouts_under(&codex_home, window);
+        incomplete |= walk_incomplete;
+        for path in paths {
             if seen.insert(path.canonicalize().unwrap_or_else(|_| path.clone())) {
                 found.push((codex_home.clone(), path));
             }
         }
     }
-    found
+    (found, incomplete)
 }
 
 /// Every rollout file that could hold a session inside `window`, under one
-/// `$CODEX_HOME`.
+/// `$CODEX_HOME`, paired with whether the walk is incomplete (#14668).
 ///
 /// Only `<sessions>/<YYYY>/<MM>/<DD>/` directories whose date falls inside the
 /// window padded by [`DATE_PAD`] are descended into; `window: None` scans the
@@ -316,11 +323,16 @@ fn discover_home_rollouts(
 /// the authorization gate, and this is the only producer of paths
 /// [`read_rollout`] is ever given.
 ///
+/// A walk is incomplete when it cannot enumerate a candidate directory or
+/// identify an eligible child. An absent `sessions/` tree contributes no
+/// rollouts. Names outside the padded window are excluded before checking
+/// their metadata or attempting to descend into them.
+///
 /// Sorted, so output is deterministic for tests and operator diffs.
 fn rollouts_under(
     codex_home: &Path,
     window: Option<(DateTime<Utc>, DateTime<Utc>)>,
-) -> Vec<PathBuf> {
+) -> (Vec<PathBuf>, bool) {
     let sessions = codex_home.join(SESSIONS_DIR);
     let allowed_dates = window.map(|(start, end)| {
         (
@@ -329,116 +341,96 @@ fn rollouts_under(
         )
     });
     let mut found = Vec::new();
-    // sessions/<YYYY>/<MM>/<DD>/rollout-*.jsonl — three fixed levels, walked
-    // explicitly rather than recursively so no sibling tree can ever be
-    // entered by a symlink or an unexpected nesting depth.
-    for year in numeric_children(&sessions) {
-        for month in numeric_children(&year.0) {
-            for day in numeric_children(&month.0) {
-                if let Some((first, last)) = allowed_dates {
-                    let Some(date) = NaiveDate::from_ymd_opt(year.1, month.1 as u32, day.1 as u32)
-                    else {
-                        continue;
-                    };
-                    if date < first || date > last {
-                        continue;
-                    }
-                }
-                let Ok(entries) = std::fs::read_dir(&day.0) else {
+    // sessions/<YYYY>/<MM>/<DD>/rollout-*.jsonl — three fixed levels.
+    let (years, mut incomplete) = numeric_children(&sessions, true, |year| {
+        allowed_dates.is_none_or(|(first, last)| (first.year()..=last.year()).contains(&year))
+    });
+    for (year_path, year) in years {
+        let (months, unreadable) = numeric_children(&year_path, false, |month| {
+            allowed_dates.is_none_or(|(first, last)| {
+                (1..=12).contains(&month)
+                    && (year != first.year() || month >= first.month() as i32)
+                    && (year != last.year() || month <= last.month() as i32)
+            })
+        });
+        incomplete |= unreadable;
+        for (month_path, month) in months {
+            let (days, unreadable) = numeric_children(&month_path, false, |day| {
+                allowed_dates.is_none_or(|(first, last)| {
+                    NaiveDate::from_ymd_opt(year, month as u32, day as u32)
+                        .is_some_and(|date| (first..=last).contains(&date))
+                })
+            });
+            incomplete |= unreadable;
+            for (day_path, _) in days {
+                let Ok(entries) = std::fs::read_dir(&day_path) else {
+                    incomplete = true;
                     continue;
                 };
-                for entry in entries.flatten() {
+                for entry in entries {
+                    let Ok(entry) = entry else {
+                        incomplete = true;
+                        continue;
+                    };
                     let path = entry.path();
-                    if path.is_file() && is_rollout_path(codex_home, &path) {
-                        found.push(path);
+                    if !is_rollout_path(codex_home, &path) {
+                        continue;
+                    }
+                    match path.metadata() {
+                        Ok(metadata) if metadata.is_file() => found.push(path),
+                        Ok(_) => {}
+                        Err(_) => incomplete = true,
                     }
                 }
             }
         }
     }
     found.sort();
-    found
+    (found, incomplete)
 }
 
-/// The numerically-named child directories of `dir`, as `(path, value)`.
-///
-/// Non-numeric names are skipped rather than descended: that is what keeps the
-/// walk to the `<YYYY>/<MM>/<DD>` shape the store documents, and it is why a
-/// stray `sessions/auth.json` could never be reached even before
-/// [`is_rollout_path`] gets a say.
-fn numeric_children(dir: &Path) -> Vec<(PathBuf, i32)> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
+/// Enumerate numerically named directories that could contain candidate
+/// rollouts. Check eligibility before metadata, so failures on irrelevant
+/// names cannot affect the result. A failed entry read has no known name
+/// to exclude and makes enumeration incomplete.
+fn numeric_children(
+    dir: &Path,
+    missing_is_empty: bool,
+    eligible: impl Fn(i32) -> bool,
+) -> (Vec<(PathBuf, i32)>, bool) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            return (Vec::new(), !missing_is_empty || error.kind() != std::io::ErrorKind::NotFound);
+        }
     };
-    let mut out: Vec<(PathBuf, i32)> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            if !path.is_dir() {
-                return None;
-            }
-            let value: i32 = path.file_name()?.to_str()?.parse().ok()?;
-            Some((path, value))
-        })
-        .collect();
+    let mut out = Vec::new();
+    let mut incomplete = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            incomplete = true;
+            continue;
+        };
+        let name = entry.file_name();
+        let Some(value) = name
+            .to_str()
+            .and_then(|name| name.parse().ok())
+            .filter(|v| eligible(*v))
+        else {
+            continue;
+        };
+        let path = entry.path();
+        match path.metadata() {
+            Ok(metadata) if metadata.is_dir() => out.push((path, value)),
+            Ok(_) => {}
+            Err(_) => incomplete = true,
+        }
+    }
     out.sort();
-    out
+    (out, incomplete)
 }
 
-/// Which sessions a caller wants attributed.
-///
-/// `directories` + the caller's window is the default key (see the module
-/// doc); `ids` narrows to an exact `session_meta.session_id` set when the
-/// caller has one, and is the strictly-more-precise attribution #8507's design
-/// note asked for.
-#[derive(Debug, Clone, Default)]
-pub struct SessionFilter {
-    /// Working directories to attribute, matched exactly against
-    /// `session_meta.cwd`. Empty ⇒ no directory constraint (only meaningful
-    /// together with [`Self::ids`], which is then the whole key).
-    pub directories: Vec<PathBuf>,
-    /// Exact `session_meta.session_id` values to attribute. Empty ⇒ no id
-    /// constraint.
-    pub ids: Vec<String>,
-}
-
-impl SessionFilter {
-    /// The directory+window key every consumer in the daemon uses today.
-    #[must_use]
-    pub fn directories(directories: &[PathBuf]) -> Self {
-        Self {
-            directories: directories.to_vec(),
-            ids: Vec::new(),
-        }
-    }
-
-    /// Whether a rollout's `cwd` / `session_id` pass this filter.
-    ///
-    /// An EMPTY filter (no directories, no ids) matches nothing: "attribute
-    /// every session on this host" is never what a caller means, and silently
-    /// treating it as such would fold an unrelated sweep's spend into a
-    /// completion.
-    #[must_use]
-    fn matches(&self, cwd: &str, session_id: Option<&str>) -> bool {
-        if self.directories.is_empty() && self.ids.is_empty() {
-            return false;
-        }
-        if !self.directories.is_empty()
-            && !self
-                .directories
-                .iter()
-                .any(|d| d.to_str().is_some_and(|d| d == cwd))
-        {
-            return false;
-        }
-        if !self.ids.is_empty()
-            && !session_id.is_some_and(|id| self.ids.iter().any(|want| want == id))
-        {
-            return false;
-        }
-        true
-    }
-}
+pub use crate::session_filter::SessionFilter;
 
 /// One attributable Codex session, already decoded and folded — the shape both
 /// [`tokens_by_model`] and [`sessions`] produce.
@@ -531,30 +523,127 @@ impl Counters {
     }
 }
 
-/// Read one rollout file's lines. **The whole file-open surface of this
-/// module** (see the module doc's "Security" section): it refuses any path
-/// [`is_rollout_path`] does not accept, so no credential-bearing sibling of
-/// the `sessions/` tree can be opened even by a caller that constructed a path
-/// by hand.
+/// A bounded read of one open rollout. The cursor describes the descriptor
+/// as it was when opened, even if a writer appended during the read.
+pub(crate) struct RolloutRead {
+    pub(crate) lines: Vec<String>,
+    pub(crate) trailing: Option<String>,
+    pub(crate) cursor: FileCursor,
+    pub(crate) prefix: RangeSamples,
+    pub(crate) was_reset: bool,
+    #[cfg(test)]
+    pub(crate) bytes_parsed: u64,
+    complete: bool,
+}
+
+/// Read one rollout file's lines starting from `offset`. **The whole file-open
+/// surface of this module** (see the module doc's "Security" section): it
+/// refuses any path [`is_rollout_path`] does not accept, so no
+/// credential-bearing sibling of the `sessions/` tree can be opened even by a
+/// caller that constructed a path by hand.
 ///
 /// `None` when the path is not an authorized rollout or cannot be opened.
 ///
-/// `max_bytes` is a ceiling on what is held in memory: at most
-/// `max_bytes + 1` bytes are read, and a file larger than `max_bytes` yields
-/// `None`, so a rollout that grew past a caller's size check between its
-/// `stat` and this read is still never loaded whole. `u64::MAX` is no ceiling
-/// (the usage path, which streams one file at a time).
-fn read_rollout(codex_home: &Path, path: &Path, max_bytes: u64) -> Option<Vec<String>> {
+/// `max_bytes` caps the size of the open file. Reading through that size
+/// leaves any concurrent append for the next pass.
+fn read_rollout(
+    codex_home: &Path,
+    path: &Path,
+    offset: u64,
+    expected_prefix: Option<RangeSamples>,
+    max_bytes: u64,
+) -> Option<RolloutRead> {
     if !is_rollout_path(codex_home, path) {
         return None;
     }
-    let mut reader = BufReader::new(File::open(path).ok()?.take(max_bytes.saturating_add(1)));
-    let lines: Vec<String> = reader.by_ref().lines().map_while(Result::ok).collect();
-    if max_bytes != u64::MAX && reader.into_inner().limit() == 0 {
-        // `max_bytes + 1` bytes were read: the file is over the ceiling.
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    read_open_rollout(file, meta, offset, expected_prefix, max_bytes)
+}
+
+fn read_open_rollout(
+    mut file: File,
+    meta: std::fs::Metadata,
+    offset: u64,
+    expected_prefix: Option<RangeSamples>,
+    max_bytes: u64,
+) -> Option<RolloutRead> {
+    if meta.len() > max_bytes {
         return None;
     }
-    Some(lines)
+    let (start_offset, mut samples) = match expected_prefix {
+        Some(samples)
+            if offset > 0 && offset <= meta.len() && samples.matches(&mut file, offset).ok()? =>
+        {
+            (offset, samples)
+        }
+        _ => {
+            file.rewind().ok()?;
+            (0, RangeSamples::default())
+        }
+    };
+    let length = meta.len() - start_offset;
+    let mut reader = BufReader::new(file.take(length));
+    let mut lines = Vec::new();
+    let mut trailing = None;
+    let mut complete = true;
+    let mut position = start_offset;
+    let mut bytes_read = 0u64;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                bytes_read += n as u64;
+                let ends_with_newline = buf.last() == Some(&b'\n');
+                let trimmed_len = if ends_with_newline {
+                    let len = buf.len() - 1;
+                    if len > 0 && buf[len - 1] == b'\r' {
+                        len - 1
+                    } else {
+                        len
+                    }
+                } else {
+                    buf.len()
+                };
+                match std::str::from_utf8(&buf[..trimmed_len]) {
+                    Ok(line) => {
+                        if ends_with_newline {
+                            position += n as u64;
+                            samples.extend(&buf);
+                            lines.push(line.to_string());
+                        } else {
+                            trailing = Some(line.to_string());
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            Err(_) => {
+                complete = false;
+                break;
+            }
+        }
+    }
+    if complete && bytes_read != length {
+        // A truncation raced the read. Retry from fresh metadata next time.
+        return None;
+    }
+    Some(RolloutRead {
+        lines,
+        trailing,
+        cursor: FileCursor::from_meta(position, &meta),
+        prefix: samples,
+        was_reset: start_offset == 0,
+        #[cfg(test)]
+        bytes_parsed: bytes_read,
+        complete,
+    })
 }
 
 /// One authorized rollout path, paired with the home whose
@@ -578,7 +667,24 @@ impl RolloutPath {
     /// `max_bytes`.
     #[must_use]
     pub fn read_capped(&self, max_bytes: u64) -> Option<Vec<String>> {
-        read_rollout(&self.home, &self.path, max_bytes)
+        read_rollout(&self.home, &self.path, 0, None, max_bytes).map(|mut read| {
+            if let Some(trailing) = read.trailing {
+                read.lines.push(trailing);
+            }
+            read.lines
+        })
+    }
+
+    /// Incrementally read bytes appended from `offset` through [`read_rollout`]'s
+    /// guard, enforcing `max_bytes` against total file size.
+    #[must_use]
+    pub(crate) fn read_capped_from(
+        &self,
+        offset: u64,
+        expected_prefix: Option<RangeSamples>,
+        max_bytes: u64,
+    ) -> Option<RolloutRead> {
+        read_rollout(&self.home, &self.path, offset, expected_prefix, max_bytes)
     }
 }
 
@@ -593,6 +699,7 @@ pub fn rollout_paths(
     window: Option<(DateTime<Utc>, DateTime<Utc>)>,
 ) -> Vec<RolloutPath> {
     discover_home_rollouts(home, window)
+        .0
         .into_iter()
         .map(|(home, path)| RolloutPath { home, path })
         .collect()
@@ -613,27 +720,51 @@ pub fn fold_rollout(
     filter: &SessionFilter,
     window: Option<(DateTime<Utc>, DateTime<Utc>)>,
 ) -> Vec<CodexSessionUsage> {
-    let mut directory: Option<String> = None;
-    let mut provider: Option<String> = None;
-    let mut session_id: Option<String> = None;
-    let mut created_at: Option<DateTime<Utc>> = None;
-    let mut model: Option<String> = None;
-    let mut previous = Counters::default();
-    let mut by_model: BTreeMap<String, Counters> = BTreeMap::new();
+    fold_rollout_selected(lines, filter, window).rows
+}
 
-    for line in lines {
+/// [`fold_rollout`]'s full outcome, keeping the evidence a by-id read needs
+/// ([`lookup_ids`], #14664/#14668). A `selected` rollout passed both the
+/// filter and window. A `discarded` nonblank JSON line could carry identity,
+/// window, or usage evidence, so a read like that cannot establish absence.
+struct FoldedRollout {
+    selected: bool,
+    discarded: bool,
+    rows: Vec<CodexSessionUsage>,
+}
+
+/// Incremental per-rollout folding state, independent of `filter` and
+/// `window`, so a rollout file's lines can be folded once and appended to on
+/// subsequent passes as new lines arrive.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RolloutFoldState {
+    pub(crate) directory: Option<String>,
+    provider: Option<String>,
+    pub(crate) session_id: Option<String>,
+    created_at: Option<DateTime<Utc>>,
+    model: Option<String>,
+    previous: Counters,
+    by_model: BTreeMap<String, Counters>,
+    discarded: bool,
+    incomplete: bool,
+}
+
+impl RolloutFoldState {
+    /// Fold one raw JSONL line into this rollout's running state.
+    pub(crate) fn fold_line(&mut self, line: &str) {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
+            self.discarded |= !line.trim().is_empty();
+            return;
         };
         let payload = value.get("payload");
         match value.get("type").and_then(serde_json::Value::as_str) {
             Some("session_meta") => {
-                let Some(payload) = payload else { continue };
-                directory = string_field(payload, "cwd");
-                provider = string_field(payload, "model_provider");
-                session_id =
+                let Some(payload) = payload else { return };
+                self.directory = string_field(payload, "cwd");
+                self.provider = string_field(payload, "model_provider");
+                self.session_id =
                     string_field(payload, "session_id").or_else(|| string_field(payload, "id"));
-                created_at = string_field(payload, "timestamp")
+                self.created_at = string_field(payload, "timestamp")
                     .or_else(|| string_field(&value, "timestamp"))
                     .and_then(|ts| parse_instant(&ts));
             }
@@ -643,13 +774,13 @@ pub fn fold_rollout(
             // guess.
             Some("turn_context") => {
                 if let Some(next) = payload.and_then(|p| string_field(p, "model")) {
-                    model = Some(next);
+                    self.model = Some(next);
                 }
             }
             Some("event_msg") => {
-                let Some(payload) = payload else { continue };
+                let Some(payload) = payload else { return };
                 if payload.get("type").and_then(serde_json::Value::as_str) != Some("token_count") {
-                    continue;
+                    return;
                 }
                 // `info: null` is Codex's own "no usage on this turn" — a
                 // reading of silence, so it advances nothing.
@@ -658,16 +789,16 @@ pub fn fold_rollout(
                     .and_then(|info| info.get("total_token_usage"))
                     .and_then(Counters::from_total_usage)
                 else {
-                    continue;
+                    return;
                 };
-                let delta = previous.delta(current);
-                previous = current;
+                let delta = self.previous.delta(current);
+                self.previous = current;
                 // Never guess a model name: usage observed before any
                 // `turn_context` named a model is unattributable and dropped.
-                let Some(model) = model.as_ref() else {
-                    continue;
+                let Some(model) = self.model.as_ref() else {
+                    return;
                 };
-                let entry = by_model.entry(model.clone()).or_default();
+                let entry = self.by_model.entry(model.clone()).or_default();
                 entry.input += delta.input;
                 entry.cached_input += delta.cached_input;
                 entry.cache_write += delta.cache_write;
@@ -677,41 +808,212 @@ pub fn fold_rollout(
         }
     }
 
-    let Some(directory) = directory else {
-        return Vec::new();
-    };
-    if !filter.matches(&directory, session_id.as_deref()) {
-        return Vec::new();
-    }
-    // `session_meta.timestamp` is present in every observed rollout; one
-    // without a decodable instant is unattributable to a window, so it is
-    // dropped rather than assumed to be inside it.
-    let Some(created_at) = created_at else {
-        return Vec::new();
-    };
-    if let Some((start, end)) = window {
-        if created_at < start || created_at > end {
-            return Vec::new();
+    /// Project this rollout's folded state against `filter` and `window`.
+    fn select(
+        &self,
+        filter: &SessionFilter,
+        window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    ) -> FoldedRollout {
+        let Some(directory) = self.directory.as_ref() else {
+            return FoldedRollout {
+                selected: false,
+                discarded: self.discarded,
+                rows: Vec::new(),
+            };
+        };
+        if !filter.matches(directory, self.session_id.as_deref()) {
+            return FoldedRollout {
+                selected: false,
+                discarded: self.discarded,
+                rows: Vec::new(),
+            };
+        }
+        // `session_meta.timestamp` is present in every observed rollout; one
+        // without a decodable instant is unattributable to a window, so it is
+        // dropped rather than assumed to be inside it.
+        let Some(created_at) = self.created_at else {
+            return FoldedRollout {
+                selected: false,
+                discarded: self.discarded,
+                rows: Vec::new(),
+            };
+        };
+        if let Some((start, end)) = window {
+            if created_at < start || created_at > end {
+                return FoldedRollout {
+                    selected: false,
+                    discarded: self.discarded,
+                    rows: Vec::new(),
+                };
+            }
+        }
+        FoldedRollout {
+            selected: true,
+            discarded: self.discarded,
+            rows: self
+                .by_model
+                .iter()
+                .map(|(model, counters)| CodexSessionUsage {
+                    model: model.clone(),
+                    provider: self.provider.clone(),
+                    directory: directory.clone(),
+                    session_id: self.session_id.clone(),
+                    created_at,
+                    // Keep Claude's DISJOINT vocabulary: Codex's `input_tokens`
+                    // includes its `cached_input_tokens`, so the cached part is moved
+                    // to `cache_read` rather than counted twice.
+                    input: counters.uncached_input(),
+                    cache_read: counters.cached_input,
+                    cache_write: counters.cache_write,
+                    output: counters.output,
+                })
+                .filter(|row| !row.is_empty())
+                .collect(),
         }
     }
-    by_model
-        .into_iter()
-        .map(|(model, counters)| CodexSessionUsage {
-            model,
-            provider: provider.clone(),
-            directory: directory.clone(),
-            session_id: session_id.clone(),
-            created_at,
-            // Keep Claude's DISJOINT vocabulary: Codex's `input_tokens`
-            // includes its `cached_input_tokens`, so the cached part is moved
-            // to `cache_read` rather than counted twice.
-            input: counters.uncached_input(),
-            cache_read: counters.cached_input,
-            cache_write: counters.cache_write,
-            output: counters.output,
-        })
-        .filter(|row| !row.is_empty())
-        .collect()
+
+    /// Per-model usage rows for the rollout's own `cwd` (used by
+    /// `activity::codex_summary` without re-folding from byte 0).
+    pub(crate) fn rows_for_own_directory(&self) -> Vec<CodexSessionUsage> {
+        let Some(cwd) = self.directory.as_deref() else {
+            return Vec::new();
+        };
+        self.select(&SessionFilter::directories(&[cwd.into()]), None)
+            .rows
+    }
+}
+
+fn fold_rollout_selected(
+    lines: &[String],
+    filter: &SessionFilter,
+    window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+) -> FoldedRollout {
+    let mut state = RolloutFoldState::default();
+    for line in lines {
+        state.fold_line(line);
+    }
+    state.select(filter, window)
+}
+
+/// Upper bound on cached rollout cursors kept in memory.
+const MAX_CACHED_ROLLOUTS: usize = 16_384;
+
+#[derive(Debug, Clone)]
+struct CachedRollout {
+    cursor: FileCursor,
+    prefix: RangeSamples,
+    state: RolloutFoldState,
+    trailing: Option<String>,
+}
+
+impl CachedRollout {
+    fn effective_state(&self) -> RolloutFoldState {
+        let mut state = self.state.clone();
+        if let Some(trailing) = self.trailing.as_deref() {
+            state.fold_line(trailing);
+        }
+        state
+    }
+}
+
+#[derive(Debug, Default)]
+struct RolloutCursorCache {
+    entries: HashMap<PathBuf, CachedRollout>,
+    #[cfg(test)]
+    opens: u64,
+    #[cfg(test)]
+    bytes_parsed: u64,
+}
+
+impl RolloutCursorCache {
+    fn evict_if_full(&mut self) {
+        if self.entries.len() <= MAX_CACHED_ROLLOUTS {
+            return;
+        }
+        let target = MAX_CACHED_ROLLOUTS / 2;
+        let mut by_age: Vec<(Option<std::time::SystemTime>, PathBuf)> = self
+            .entries
+            .iter()
+            .map(|(k, v)| (v.cursor.mtime, k.clone()))
+            .collect();
+        by_age.sort_by_key(|(mtime, _)| *mtime);
+        let drop_count = self.entries.len().saturating_sub(target);
+        for (_, key) in by_age.into_iter().take(drop_count) {
+            self.entries.remove(&key);
+        }
+    }
+}
+
+static ROLLOUT_CACHE: OnceLock<Mutex<RolloutCursorCache>> = OnceLock::new();
+
+fn rollout_cache() -> &'static Mutex<RolloutCursorCache> {
+    ROLLOUT_CACHE.get_or_init(|| Mutex::new(RolloutCursorCache::default()))
+}
+
+/// Read and incrementally fold one rollout through the process-global
+/// [`FileCursor`] cache: unchanged files are never opened. On growth the cached fold
+/// is reused only after checking samples at both ends of its consumed prefix, then only the suffix is parsed.
+fn read_cached_rollout(codex_home: &Path, path: &Path) -> Option<RolloutFoldState> {
+    read_cached_rollout_in(rollout_cache(), codex_home, path)
+}
+
+fn read_cached_rollout_in(
+    cache_mutex: &Mutex<RolloutCursorCache>,
+    codex_home: &Path,
+    path: &Path,
+) -> Option<RolloutFoldState> {
+    if !is_rollout_path(codex_home, path) {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+
+    let prior = {
+        let cache = cache_mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = cache.entries.get(&key);
+        if let Some(old) = entry {
+            if old.cursor.classify(&meta) == CursorAction::Unchanged {
+                return Some(old.effective_state());
+            }
+        }
+        entry.cloned()
+    };
+    let previous_cursor = prior.as_ref().map(|p| p.cursor);
+    let resume = prior.filter(|p| matches!(p.cursor.classify(&meta), CursorAction::Append(_)));
+    let offset = resume.as_ref().map_or(0, |p| p.cursor.offset);
+    let prefix = resume.as_ref().map(|p| p.prefix.clone());
+    let read = read_rollout(codex_home, path, offset, prefix, u64::MAX)?;
+    let mut state = resume
+        .filter(|_| !read.was_reset)
+        .map(|p| p.state)
+        .unwrap_or_default();
+    for line in &read.lines {
+        state.fold_line(line);
+    }
+    // A bad or incomplete line was left at the resume offset and just retried.
+    state.incomplete = !read.complete;
+    let entry = CachedRollout {
+        cursor: read.cursor,
+        prefix: read.prefix,
+        state,
+        trailing: read.trailing,
+    };
+    let result = entry.effective_state();
+    let mut cache = cache_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(test)]
+    {
+        cache.opens += 1;
+        cache.bytes_parsed += read.bytes_parsed;
+    }
+    if cache.entries.get(&key).map(|p| p.cursor) == previous_cursor {
+        cache.entries.insert(key, entry);
+        cache.evict_if_full();
+    }
+    Some(result)
 }
 
 /// A non-empty, trimmed string field, or `None` — the "omit rather than guess"
@@ -749,9 +1051,10 @@ pub fn sessions(
     home: Option<&Path>,
 ) -> Vec<CodexSessionUsage> {
     let mut all: Vec<CodexSessionUsage> = discover_home_rollouts(home, window)
+        .0
         .into_iter()
-        .filter_map(|(root, path)| read_rollout(&root, &path, u64::MAX))
-        .flat_map(|lines| fold_rollout(&lines, filter, window))
+        .filter_map(|(root, path)| read_cached_rollout(&root, &path))
+        .flat_map(|state| state.select(filter, window).rows)
         .collect();
     all.sort_by(|a, b| {
         a.created_at
@@ -781,6 +1084,81 @@ pub fn tokens_by_model(
     home: Option<&Path>,
 ) -> Option<Vec<ModelUsageTotals>> {
     fold_sessions(sessions(filter, window, home))
+}
+
+/// The usage rows or the reason a by-id Codex read could not produce them —
+/// the rollout-store counterpart of [`crate::opencode_usage::IdLookup`], so
+/// `usage_source::native_close_usage` can say WHY a Codex run closed without
+/// usage (#14664) instead of one undifferentiated "nothing attributable".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdLookup {
+    /// The named sessions' attributable per-model rows.
+    Found(Vec<ModelUsageTotals>),
+    /// No rollout store held a readable candidate rollout: the store side of
+    /// the read failed (absent — nothing discovered in the window's date
+    /// directories — or unreadable), so no conclusion about the ids follows.
+    NoStore,
+    /// Every candidate rollout was read and none was selected by the
+    /// id + window key.
+    NotFound,
+    /// A named rollout was selected by the whole key but recorded no tokens.
+    NoUsage,
+}
+
+/// Read the sessions named in `ids` once and preserve the evidence for a
+/// missing result (#14664), mirroring [`crate::opencode_usage::lookup_ids`].
+///
+/// The key is id + window, exactly as a step's read has been since #14540:
+/// `window` bounds the date-directory scan and each rollout's
+/// `session_meta.timestamp`. There is deliberately NO directory retry on an
+/// id miss — a directory-keyed second read could fold a sibling launch's
+/// spend into this one, the hazard #14540 already ruled out.
+///
+/// #14668: a miss is only "confirmed absence" when every candidate read was
+/// COMPLETE. A date directory the walk could not enumerate, a rollout whose
+/// byte stream stopped mid-read (#14664) and a rollout with a line dropped as
+/// unparseable JSON each leave the requested session's identity or usage
+/// unknown, so the miss routes to [`IdLookup::NoStore`] — "investigate the
+/// store" — rather than `NotFound`/`NoUsage`. Rows always win first: a valid
+/// usage result keeps its totals whatever else the store failed to yield.
+#[must_use]
+pub fn lookup_ids(
+    ids: &[String],
+    window: (DateTime<Utc>, DateTime<Utc>),
+    home: Option<&Path>,
+) -> IdLookup {
+    if ids.is_empty() {
+        return IdLookup::NotFound;
+    }
+    let filter = SessionFilter::ids(ids);
+    let mut rows: Vec<CodexSessionUsage> = Vec::new();
+    let mut selected = false;
+    let mut read_any = false;
+    let mut read_incomplete = false;
+    let (candidates, walk_incomplete) = discover_home_rollouts(home, Some(window));
+    read_incomplete |= walk_incomplete;
+    for (root, path) in candidates {
+        let Some(state) = read_cached_rollout(&root, &path).filter(|state| !state.incomplete)
+        else {
+            read_incomplete = true;
+            continue;
+        };
+        read_any = true;
+        let folded = state.select(&filter, Some(window));
+        selected |= folded.selected;
+        read_incomplete |= folded.discarded;
+        rows.extend(folded.rows);
+    }
+    if let Some(totals) = fold_sessions(rows) {
+        return IdLookup::Found(totals);
+    }
+    if read_incomplete || !read_any {
+        IdLookup::NoStore
+    } else if selected {
+        IdLookup::NoUsage
+    } else {
+        IdLookup::NotFound
+    }
 }
 
 /// Fold already-selected session rows into per-model totals.

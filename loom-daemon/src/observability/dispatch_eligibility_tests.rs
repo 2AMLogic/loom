@@ -1,12 +1,18 @@
 //! Pure builder and tracker tests for `dispatch_eligibility` (Issue #12790).
-//! `record`'s impure wrapper is exercised only for its early return (no OTLP
-//! sink is registered in this test binary), exactly like `ops::disposition`.
+//! `record`'s impure wrapper is exercised only for its early return, with the
+//! process-global ops sink pinned absent on the thread, exactly like
+//! `ops::disposition`.
 
 use chrono::{Duration, TimeZone, Utc};
 
+use std::sync::Arc;
+
 use super::*;
+use crate::observability::ops::OpsSink;
+use crate::observability::queue::DurableQueue;
 use crate::priority_pick::Level;
 use crate::telemetry::queue_repo::QueueRepoRef;
+use crate::telemetry::{SweepStartedRecord, TelemetryEnvelope};
 use crate::types::{QueueDisposition as Qd, ReadyQueueRow, RowPlan, WorkFinderTickSummary};
 
 fn at(secs: i64) -> chrono::DateTime<Utc> {
@@ -235,6 +241,178 @@ fn a_disappeared_item_is_forgotten_unless_its_repo_listing_was_not_whole() {
 }
 
 #[test]
+fn a_sample_emits_at_most_the_cap_and_the_rest_follow_later() {
+    let refresh = Duration::seconds(600);
+    let mut tracker = EligibilityTracker::default();
+    let rows: Vec<EligRow> = (1..=600)
+        .map(|n| elig_row("o/r", n, Eligibility::Eligible, "deferred_capacity"))
+        .collect();
+    let first = tracker.diff(&rows, &[], at(0), at(0), refresh);
+    let second = tracker.diff(&rows, &[], at(60), at(60), refresh);
+    let third = tracker.diff(&rows, &[], at(120), at(120), refresh);
+    assert_eq!(first.len(), MAX_EMISSIONS_PER_SAMPLE);
+    assert_eq!(second.len(), MAX_EMISSIONS_PER_SAMPLE);
+    assert_eq!(third.len(), 600 - 2 * MAX_EMISSIONS_PER_SAMPLE);
+    let issues: Vec<u32> = first
+        .iter()
+        .chain(&second)
+        .chain(&third)
+        .map(|e| {
+            assert_eq!(
+                e.transition,
+                EligibilityTransition::Changed,
+                "a left-out first sight stays one"
+            );
+            e.row.issue
+        })
+        .collect();
+    assert_eq!(issues, (1..=600).collect::<Vec<_>>(), "every row once, in row order");
+}
+
+#[test]
+fn changed_rows_go_first_and_a_left_out_refresh_stays_due() {
+    let refresh = Duration::seconds(600);
+    let cap = MAX_EMISSIONS_PER_SAMPLE;
+    let mut tracker = EligibilityTracker::default();
+    let tracked: Vec<EligRow> = (1..=cap as u32)
+        .map(|n| elig_row("o/r", n, Eligibility::Blocked, "open_pr"))
+        .collect();
+    assert_eq!(tracker.diff(&tracked, &[], at(0), at(0), refresh).len(), cap);
+    // A window later every row is due for a refresh; the last one also
+    // flipped, and a new row sits ahead of them: one row over the cap.
+    let mut rows = vec![elig_row(
+        "o/r",
+        cap as u32 + 1,
+        Eligibility::Eligible,
+        "deferred_capacity",
+    )];
+    rows.extend(tracked.iter().take(cap - 1).cloned());
+    rows.push(elig_row("o/r", cap as u32, Eligibility::Eligible, "deferred_capacity"));
+    let out = tracker.diff(&rows, &[], at(600), at(600), refresh);
+    assert_eq!(out.len(), cap);
+    assert_eq!(out[0].row.issue, cap as u32 + 1, "first sight goes first");
+    assert_eq!(out[0].transition, EligibilityTransition::Changed);
+    assert_eq!(out[1].row.issue, cap as u32, "then the flip");
+    assert_eq!(out[1].block_start, at(600));
+    assert!(
+        out[2..]
+            .iter()
+            .all(|e| e.transition == EligibilityTransition::Refresh && e.block_start == at(0)),
+        "then the refreshes in row order: {out:?}"
+    );
+    // The refresh that did not fit is emitted next sample, its anchor kept.
+    let next = tracker.diff(&rows, &[], at(660), at(660), refresh);
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].row.issue, cap as u32 - 1);
+    assert_eq!(next[0].transition, EligibilityTransition::Refresh);
+    assert_eq!(next[0].block_start, at(0));
+}
+
+#[test]
+fn a_left_out_flip_is_still_a_change_next_sample() {
+    let refresh = Duration::seconds(600);
+    let cap = MAX_EMISSIONS_PER_SAMPLE;
+    let mut tracker = EligibilityTracker::default();
+    let tracked: Vec<EligRow> = (1..=cap as u32)
+        .map(|n| elig_row("o/r", n, Eligibility::Blocked, "open_pr"))
+        .collect();
+    tracker.diff(&tracked, &[], at(0), at(0), refresh);
+    // Every tracked row flipped, behind a new row: one more change than the
+    // cap, so the last flip is left out.
+    let mut rows = vec![elig_row(
+        "o/r",
+        cap as u32 + 1,
+        Eligibility::Eligible,
+        "deferred_capacity",
+    )];
+    rows.extend(
+        (1..=cap as u32).map(|n| elig_row("o/r", n, Eligibility::Eligible, "deferred_capacity")),
+    );
+    let out = tracker.diff(&rows, &[], at(60), at(60), refresh);
+    assert_eq!(out.len(), cap);
+    assert!(out
+        .iter()
+        .all(|e| e.transition == EligibilityTransition::Changed));
+    // Emitted as the change it was, anchored to the tick that emits it.
+    let next = tracker.diff(&rows, &[], at(120), at(120), refresh);
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].row.issue, cap as u32);
+    assert_eq!(next[0].transition, EligibilityTransition::Changed);
+    assert_eq!(next[0].block_start, at(120));
+}
+
+/// #13538: one sample over 2,000 waiting rows must not fill the shared
+/// 2,000-record export queue, and must still state every row.
+#[test]
+fn a_sample_over_2000_rows_is_bounded_and_never_overflows_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = Arc::new(DurableQueue::open(dir.path().join("q.jsonl"), 2_000));
+    let sink = OpsSink::new(queue.clone(), "host-a");
+    // Other producers already hold 1,700 of the 2,000 slots.
+    for n in 0..1_700 {
+        queue.push(bulk(n));
+    }
+    let rows: Vec<EligRow> = (1..=2_000)
+        .map(|n| elig_row("o/r", n, Eligibility::Eligible, "deferred_capacity"))
+        .collect();
+    let refresh = Duration::seconds(600);
+    let mut tracker = EligibilityTracker::default();
+    emit_sample(&sink, &mut tracker, &rows, &[], at(0), at(0), refresh);
+    let mut stated = eligibilities(&queue);
+    assert_eq!(stated.len(), MAX_EMISSIONS_PER_SAMPLE, "one sample's enqueue is bounded");
+    assert_eq!(queue.len(), 1_700 + MAX_EMISSIONS_PER_SAMPLE);
+    assert_eq!(queue.dropped_total(), 0, "the overflow ledger stays at 0");
+    queue.ack(queue.len());
+
+    // The exporter drains; the left-out rows follow on later samples, none
+    // over the cap, each exactly once.
+    for sample in 1..10 {
+        let at_sample = at(60 * sample);
+        emit_sample(&sink, &mut tracker, &rows, &[], at_sample, at_sample, refresh);
+        let stated_now = eligibilities(&queue);
+        assert!(
+            stated_now.len() <= MAX_EMISSIONS_PER_SAMPLE,
+            "sample {sample}: {}",
+            stated_now.len()
+        );
+        stated.extend(stated_now);
+        queue.ack(queue.len());
+    }
+    assert_eq!(stated.len(), 2_000, "every row stated exactly once");
+    stated.sort_unstable();
+    stated.dedup();
+    assert_eq!(stated, (1..=2_000).collect::<Vec<_>>());
+    assert_eq!(queue.dropped_total(), 0);
+}
+
+fn eligibilities(queue: &DurableQueue) -> Vec<u32> {
+    queue
+        .peek_batch(usize::MAX)
+        .into_iter()
+        .filter_map(|e| match e.record {
+            TelemetryRecord::DispatchEligibility(r) => Some(r.issue),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A bulk record standing in for another producer's output.
+fn bulk(n: u32) -> TelemetryEnvelope {
+    TelemetryEnvelope::new(
+        "host-a",
+        TelemetryRecord::SweepStarted(SweepStartedRecord {
+            story_points: None,
+            repo: "rjwalters/loom".to_string(),
+            visibility: RepoVisibility::Public,
+            issue: n,
+            sweep_id: format!("sweep-issue-{n}-0"),
+            started_at: at(0),
+            facts: Default::default(),
+        }),
+    )
+}
+
+#[test]
 fn build_record_maps_every_field() {
     let emission = Emission {
         row: EligRow {
@@ -262,7 +440,9 @@ fn build_record_maps_every_field() {
 
 #[test]
 fn record_without_a_sink_is_a_noop() {
-    // No sink registered in this binary: the wrapper returns before touching
-    // the tracker or the (absent) work-finder summary.
-    record();
+    // The sink is the process-global ops sink, which any test starting an OTLP
+    // exporter registers for the rest of the binary, so pin it absent on this
+    // thread: the wrapper returns before touching the tracker or the (absent)
+    // work-finder summary, whatever the test order.
+    crate::observability::ops::capture::without_global_sink(record);
 }

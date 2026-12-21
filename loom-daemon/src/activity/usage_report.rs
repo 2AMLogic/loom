@@ -1,18 +1,18 @@
 //! Token/cost usage report (Issue #8062): the aggregation behind
 //! `loom-daemon usage-report`.
 //!
-//! Aggregates the already-ingested `resource_usage` table — populated by
-//! #8059's transcript ingestion and, historically, the managed-terminal IPC
-//! path (see [`super::transcript_ingest`] and [`super::resource_usage`]) —
-//! into a role/model/repo/day breakdown with token counters and a dollar
-//! cost.
+//! Aggregates the already-ingested `resource_usage` table — written by
+//! #8059's transcript ingestion, and before #15568 by the managed-terminal
+//! output scraper as well (see [`super::transcript_ingest`] and
+//! [`super::resource_usage`]) — into a role/model/repo/day breakdown with
+//! token counters and a dollar cost.
 //!
 //! # Why the cost column is a `SUM`, not a recompute
 //!
 //! Every `resource_usage.cost_usd` value was already priced via
-//! [`super::resource_usage::ModelPricing`] at write time — both writers
-//! (transcript ingestion's `bucket_cost` and the IPC path's
-//! `parse_resource_usage`) price through it before the row is ever inserted.
+//! [`super::resource_usage::ModelPricing`] at write time (transcript
+//! ingestion's `bucket_cost`, and the retired scraper's
+//! `parse_resource_usage` for older rows) before the row was ever inserted.
 //! This module therefore only sums a stored column rather than re-deriving a
 //! second copy of the pricing table, which is exactly what #8060's "there is
 //! exactly ONE pricing table" invariant forbids.

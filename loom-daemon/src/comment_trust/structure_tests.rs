@@ -36,6 +36,11 @@ const MARKERS: &[&str] = &[
 /// Every production file whose code names a covered marker.
 const MARKER_FILES: &[(&str, &str)] = &[
     (
+        "operator_decision/cli.rs",
+        "reads the latest loom:premise-check record via trusted_comment_bodies, filtering comments \
+         through TrustPolicy and gating the body on trusts_json (FETCH_SITES, #17347)",
+    ),
+    (
         "operator_decision/resolution.rs",
         "names the premise marker only to skip it when hashing a proposal; resolution comments \
          reach it as Candidates already judged by TrustPolicy::is_operator (#14399)",
@@ -53,6 +58,10 @@ const MARKER_FILES: &[(&str, &str)] = &[
         "writer; reader via fetch_comment_bodies",
     ),
     (
+        "claim_reconciliation/orphan_stack.rs",
+        "retire_route preserves base conflicts from GhStackForge::trusted_comments, which uses sequence::fetch_trusted_bodies_as",
+    ),
+    (
         "cli/lease_co_occupancy.rs",
         "lease + lease-yield reader in read_rows (FETCH_SITES, #9631)",
     ),
@@ -62,7 +71,7 @@ const MARKER_FILES: &[(&str, &str)] = &[
     ("dep_recheck/forge.rs", "a PR's own closing refs, not the linked-PR guard"),
     (
         "forge_check_claim.rs",
-        "lease + lease-yield reader in read_freshest_live_lease (FETCH_SITES, #9453)",
+        "lease + lease-yield reader in read_freshest_live_lease_for (FETCH_SITES, #9453)",
     ),
     ("premise_check/cli.rs", "reader in forge_inputs (FETCH_SITES)"),
     ("premise_check/record.rs", "parser over already-filtered chunks"),
@@ -75,12 +84,12 @@ const MARKER_FILES: &[(&str, &str)] = &[
     ),
     (
         "sweep_registry/guards.rs",
-        "writer; reader in read_lease_comments (FETCH_SITES)",
+        "writer; lease and yield reader in read_lease_comment_rows (FETCH_SITES)",
     ),
     (
         "sweep_registry/lease_step.rs",
         "writer (moved from guards.rs, #11898); pure second-line step parser over a body \
-         guards.rs's trusted read_lease_comments already returned",
+         guards.rs's trusted lease reader already returned",
     ),
     ("sweep_registry/fast_fail_park.rs", "writer (quarantine park comment, #11854)"),
     ("sweep_registry/quarantine.rs", "writer"),
@@ -89,6 +98,12 @@ const MARKER_FILES: &[(&str, &str)] = &[
         "#9062 timeline flag rows, trusted via policy.trusts_json in parse_label_events",
     ),
     ("worktree_ops/gh.rs", "linked-PR probe (FETCH_SITES)"),
+    (
+        "gitea_builder.rs",
+        "Gitea claim-probe lease + yield reader in lease (FETCH_SITES, #14938); authors are \
+         filtered by TrustedAuthors (allowlist or repository write access), the Gitea stand-in \
+         for author_association",
+    ),
     (
         "work_finder/landed_prefilter.rs",
         "writer + reader of loom:landed-route in read_route_marked; closes-graph counts MERGED PRs \
@@ -134,7 +149,7 @@ const FETCH_SITES: &[(&str, &str, &str)] = &[
         "fetch_comment_bodies",
         "TrustPolicy::for_root(root).trusted_bodies(",
     ),
-    ("sweep_registry/guards.rs", "read_lease_comments", "policy.trusted_ndjson("),
+    ("sweep_registry/guards.rs", "read_lease_comment_rows", "policy.trusted_ndjson("),
     (
         "sweep_registry/step_spawn/builder_rollback.rs",
         "yield_finished_builder_lease",
@@ -143,7 +158,7 @@ const FETCH_SITES: &[(&str, &str, &str)] = &[
     // #11898: a dead step's role-keyed lease holder.
     (
         "sweep_registry/step_lease_owner.rs",
-        "read_role_lease_rows",
+        "read_role_lease_rows_with_policy",
         "policy.trusted_ndjson(",
     ),
     // #9062: the PR timeline read carries base-conflict flag comments.
@@ -158,7 +173,7 @@ const FETCH_SITES: &[(&str, &str, &str)] = &[
         "policy.trusts_json(",
     ),
     ("cli/lease_co_occupancy.rs", "read_rows", "policy.trusted_ndjson("),
-    ("forge_check_claim.rs", "read_freshest_live_lease", "policy.trusted_ndjson("),
+    ("forge_check_claim.rs", "read_freshest_live_lease_for", "policy.trusted_ndjson("),
     ("sweep_registry/guards.rs", "issue_body_via_rest", "records::trusted_body("),
     (
         "sweep_registry/guards.rs",
@@ -171,18 +186,17 @@ const FETCH_SITES: &[(&str, &str, &str)] = &[
         "parse_open_linked_pr_timeline_trusted(",
     ),
     // #10514: leg 0 (the open-PR listing) first; the old union is the fallback.
-    ("worktree_ops/gh.rs", "probe_open_linked_pr", "linked_pr_listing::probe("),
+    ("worktree_ops/gh.rs", "probe_open_linked_pr", "probe_linked_pr_at("),
+    // #14799: the lease-gate reader shares the same helper, so it inherits the trust call.
+    ("worktree_ops/gh.rs", "probe_open_linked_pr_for_lease", "probe_linked_pr_at("),
+    ("worktree_ops/gh.rs", "probe_linked_pr_at", "linked_pr_listing::probe("),
     ("worktree_ops/gh.rs", "legacy_union", "parse_open_linked_pr_timeline_trusted("),
     (
         "worktree_ops/linked_pr_listing.rs",
         "probe",
-        "classify_open_linked_pr_rows(&rows, issue, owner_repo, &policy)",
+        "classify_open_linked_pr_rows(&rows, issue, owner_repo, &policy, github_urls)",
     ),
-    (
-        "worktree_ops/linked_pr_listing.rs",
-        "classify_open_linked_pr_rows",
-        "policy.known_untrusted(",
-    ),
+    ("worktree_ops/linked_pr_listing.rs", "link_facts", "policy.known_untrusted("),
     ("worktree_ops/gh.rs", "parse_open_linked_pr_trusted", "drop_untrusted_fork_prs("),
     // Posting-dedup of its own notice, not a control read.
     ("worktree_ops/gh.rs", "has_recent_orphan_comment", ""),
@@ -227,6 +241,15 @@ const FETCH_SITES: &[(&str, &str, &str)] = &[
         "TrustPolicy::for_root(&forge.root)",
     ),
     ("stale_blocked/batch.rs", "parse_closing_refs", ""),
+    // #17347: the premise check and park renewal share the filtered records.
+    ("operator_decision/cli.rs", "issue_comments", ""),
+    ("operator_decision/cli.rs", "trusted_comment_bodies", "self.trusted_comments("),
+    ("operator_decision/cli.rs", "trusted_comments", "policy.filter("),
+    // A write (posts the resolution comment), not a control read.
+    ("operator_decision/cli.rs", "post_comment", ""),
+    // #14938: Gitea claim-probe lease reader; every marker row must pass the
+    // Gitea trusted-author check before it can block a claim.
+    ("gitea_builder.rs", "lease", "trust.contains("),
 ];
 
 /// Production code of a source file: inline test modules cut off, comment

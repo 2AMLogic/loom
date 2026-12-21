@@ -223,23 +223,16 @@ mod cancel_tests {
 
     fn sweep(sweep_id: &str, issue: u32, state: SweepState) -> SweepInfo {
         SweepInfo {
-            sweep_id: sweep_id.to_string(),
-            kind: SweepKind::Issue(issue),
-            pid: 4242,
             pgid: Some(4242),
             token_name: "agent-1.token".to_string(),
             runtime: "claude".to_string(),
-            runtime_source: None,
-            log_path: std::path::PathBuf::from(".loom/logs/sweep.log"),
-            idempotency_key: None,
-            started_at: Utc::now(),
             state,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
+            ..SweepInfo::test_fixture(
+                sweep_id,
+                SweepKind::Issue(issue),
+                4242,
+                std::path::PathBuf::from(".loom/logs/sweep.log"),
+            )
         }
     }
 

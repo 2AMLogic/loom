@@ -20,6 +20,18 @@ use crate::telemetry::{
     SweepStartedRecord, TokenAccountState, TokenSnapshotRecord,
 };
 
+pub(in crate::observability::otlp) fn build_logs_request(
+    envelopes: &[TelemetryEnvelope],
+) -> Option<ExportLogsServiceRequest> {
+    build_logs_request_indexed(envelopes, &mut Vec::new())
+}
+
+pub(in crate::observability::otlp) fn build_metrics_request(
+    envelopes: &[TelemetryEnvelope],
+) -> Option<ExportMetricsServiceRequest> {
+    build_metrics_request_indexed(envelopes, &mut Vec::new())
+}
+
 fn ts() -> DateTime<Utc> {
     DateTime::parse_from_rfc3339("2026-07-30T12:00:00Z")
         .unwrap()
@@ -101,6 +113,7 @@ fn sweep_completed_envelope_with_tokens_by_model() -> TelemetryEnvelope {
                     cache_write_5m: 500,
                     cache_write_1h: 1_500,
                     output: 6_120,
+                    ..Default::default()
                 },
             ]),
         }),
@@ -172,6 +185,7 @@ fn tokens_snapshot_envelope() -> TelemetryEnvelope {
         "host-b",
         TelemetryRecord::TokensSnapshot(TokenSnapshotRecord {
             captured_at: ts(),
+            fleet_probe_age_secs: None,
             accounts: vec![
                 TokenAccountState {
                     account: "agent-1".to_string(),
@@ -901,6 +915,56 @@ fn tokens_snapshot_weekly_axis_is_a_separate_gauge_absent_when_unknown() {
     assert_eq!(points[0].value, Some(number_data_point::Value::AsDouble(0.37)));
 }
 
+#[test]
+fn tokens_snapshot_emits_rank_as_separate_gauge_not_series_label() {
+    let mut env = tokens_snapshot_envelope();
+    if let TelemetryRecord::TokensSnapshot(ref mut snapshot) = env.record {
+        snapshot.accounts[0].limit_window_reset_at = Some(ts() + chrono::Duration::hours(5));
+    }
+    let request = build_metrics_request(&[env]).unwrap();
+    let metrics = &request.resource_metrics[0].scope_metrics[0].metrics;
+
+    // Utilization, reset, and exhausted gauges must never carry mutable `rank`
+    // as a dimension attribute (each rank swap otherwise multiplies series).
+    for name in [
+        "loom.tokens.usage_fraction",
+        "loom.tokens.usage_fraction_weekly",
+        "loom.tokens.limit_window_reset_at",
+        "loom.tokens.seconds_until_reset",
+        "loom.tokens.exhausted",
+    ] {
+        let metric = metrics
+            .iter()
+            .find(|m| m.name == name)
+            .unwrap_or_else(|| panic!("{name} metric must exist"));
+        let Some(metric::Data::Gauge(gauge)) = &metric.data else {
+            panic!("expected Gauge for {name}");
+        };
+        for point in &gauge.data_points {
+            assert!(
+                !point.attributes.iter().any(|kv| kv.key == "rank"),
+                "{name} must not carry mutable rank as a label: {:?}",
+                point.attributes
+            );
+        }
+    }
+
+    // Rank is still observable as its own per-account gauge, absent when None.
+    let rank_metric = metrics
+        .iter()
+        .find(|m| m.name == "loom.tokens.rank")
+        .expect("loom.tokens.rank metric must exist");
+    let Some(metric::Data::Gauge(gauge)) = &rank_metric.data else {
+        panic!("expected Gauge for loom.tokens.rank");
+    };
+    assert_eq!(gauge.data_points.len(), 1, "only the ranked account emits a rank point");
+    assert_eq!(gauge.data_points[0].value, Some(number_data_point::Value::AsInt(0)));
+    assert!(!gauge.data_points[0]
+        .attributes
+        .iter()
+        .any(|kv| kv.key == "rank"));
+}
+
 /// Issue #11992: the reset instant reaches OTLP as two per-account gauges —
 /// the absolute Unix time and the signed countdown from `captured_at` —
 /// emitted only where the instant is known (agent-2 has none: no point, not 0).
@@ -1180,6 +1244,7 @@ fn a_steps_role_tick_outcome_carries_its_item_and_token_totals() {
         cache_write_5m: w5,
         cache_write_1h: w1,
         output: o,
+        ..Default::default()
     };
     let mut step = role_tick_outcome_envelope(crate::telemetry::RoleTickResult::Success, None);
     if let TelemetryRecord::RoleTickOutcome(r) = &mut step.record {
@@ -1282,14 +1347,18 @@ fn role_tick_outcome_maps_the_failure_class_only_when_one_was_recorded() {
 }
 
 #[test]
-fn mixed_batch_produces_both_a_logs_and_a_metrics_request() {
+fn mixed_batch_tracks_the_input_indices_in_each_request() {
     let batch = vec![
-        sweep_started_envelope(),
         host_health_envelope(),
+        sweep_started_envelope(),
         tokens_snapshot_envelope(),
     ];
-    assert!(build_logs_request(&batch).is_some());
-    assert!(build_metrics_request(&batch).is_some());
+    let mut logs = Vec::new();
+    let mut metrics = Vec::new();
+    assert!(build_logs_request_indexed(&batch, &mut logs).is_some());
+    assert!(build_metrics_request_indexed(&batch, &mut metrics).is_some());
+    assert_eq!(logs, [1]);
+    assert_eq!(metrics, [0, 2]);
 }
 
 #[test]
@@ -1366,5 +1435,43 @@ fn sweep_started_exports_story_points_numerically_when_sized() {
     assert_eq!(
         story_points(envelope("host-a", TelemetryRecord::SweepStarted(record))),
         Some(any_value::Value::IntValue(13))
+    );
+}
+
+/// #13942: the applied-snapshot-age gauge is a host-level series beside the
+/// per-account ones, emitted only when the host has a fleet sidecar.
+#[test]
+fn tokens_snapshot_fleet_probe_age_is_a_host_gauge_absent_when_unknown() {
+    let mut envelope = tokens_snapshot_envelope();
+    let TelemetryRecord::TokensSnapshot(record) = &mut envelope.record else {
+        unreachable!();
+    };
+    record.fleet_probe_age_secs = Some(311);
+    let request = build_metrics_request(&[envelope]).unwrap();
+    let metrics = &request.resource_metrics[0].scope_metrics[0].metrics;
+    let age = metrics
+        .iter()
+        .find(|m| m.name == "loom.tokens.fleet_probe_age")
+        .expect("fleet_probe_age metric must exist");
+    let points = match &age.data {
+        Some(metric::Data::Gauge(gauge)) => &gauge.data_points,
+        other => panic!("expected Gauge, got {other:?}"),
+    };
+    assert_eq!(points.len(), 1);
+    assert!(
+        points[0].attributes.is_empty(),
+        "host-level: no account attribute, so it compares across hosts"
+    );
+    assert_eq!(points[0].value, Some(number_data_point::Value::AsInt(311)));
+
+    // The default record carries no sidecar age: no series, per the
+    // absent-not-zero rule.
+    let request = build_metrics_request(&[tokens_snapshot_envelope()]).unwrap();
+    let metrics = &request.resource_metrics[0].scope_metrics[0].metrics;
+    assert!(
+        metrics
+            .iter()
+            .all(|m| m.name != "loom.tokens.fleet_probe_age"),
+        "unknown age must not fabricate a zero series"
     );
 }

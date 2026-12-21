@@ -80,8 +80,11 @@ pub(crate) enum Reclaim {
 /// neither wrote anything.
 pub(crate) fn reclaim_and_warn(gh_bin: &Path, root: &Path, issue: u32) -> Result<Reclaim> {
     // #11480: an item another hold took out of the queue loses only the stale
-    // claim; `loom:issue` is not re-added.
-    if let Some(label) = crate::release_veto::veto(gh_bin, root, issue, &[]) {
+    // claim; `loom:issue` is not re-added. The same read carries the body the
+    // reclaim hands to the tracker guard (#16162) — no extra forge call.
+    let (veto, body) = crate::release_veto::veto(gh_bin, root, issue, &[])
+        .map_or((None, None), |read| (read.veto, read.body));
+    if let Some(label) = veto {
         if label == crate::work_finder::FROZEN_LABEL {
             log::warn!(
                 "claim_reconciliation: #{issue} in {} is `loom:frozen` — not reclaiming, no \
@@ -103,7 +106,7 @@ pub(crate) fn reclaim_and_warn(gh_bin: &Path, root: &Path, issue: u32) -> Result
     {
         return Ok(Reclaim::HeldByOpenPr(pr));
     }
-    crate::claim_reconciliation::forge::reclaim(gh_bin, root, issue)?;
+    crate::claim_reconciliation::forge::reclaim(gh_bin, root, issue, body.as_deref())?;
     if let Some(pr) = open_pr_on_issue_branch(gh_bin, root, issue) {
         log::warn!("{}", open_pr_warning(issue, pr, root));
     }
@@ -191,25 +194,7 @@ mod tests {
             // #11743: frozen — no edit at all (checked below).
             (r#"["loom:building","loom:frozen"]"#, false),
         ] {
-            let dir = tempfile::tempdir().unwrap();
-            let root = dir.path().join("repo");
-            std::fs::create_dir_all(&root).unwrap();
-            let log = dir.path().join("gh.log");
-            let gh = dir.path().join("gh");
-            let script = format!(
-                "#!/bin/bash\nprintf '%s\\n' \"$*\" >> \"{}\"\ncase \"$*\" in\n\
-                 *'/issues/42 --jq'*) echo '{labels}' ;;\n\
-                 'issue view'*) echo '{{\"labels\":[{{\"name\":\"loom:issue\"}}]}}' ;;\n\
-                 esac\nexit 0\n",
-                log.display()
-            );
-            std::fs::write(&gh, script).unwrap();
-            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let ws = WritableRoot::register_with_gh(&root, &gh);
-
-            let done = reclaim_and_warn(&ws.gh, &root, 42).unwrap();
-
-            let calls = std::fs::read_to_string(&log).unwrap();
+            let (done, calls, _) = reclaim_against(labels, "");
             if labels.contains("loom:frozen") {
                 assert!(!calls.contains("issue edit"), "{labels}: {calls}");
                 // #11743: distinguishable, so the caller does not count it.
@@ -220,6 +205,64 @@ mod tests {
             assert!(calls.contains("issue edit 42 --remove-label loom:building"), "{calls}");
             assert_eq!(calls.contains("--add-label loom:issue"), restores, "{labels}: {calls}");
         }
+    }
+
+    /// #16162: reclaiming a tracker — the body's standalone marker — removes
+    /// the stale claim but does not re-add `loom:issue`, and the line names
+    /// this writer. A fenced mention is not a tracker: it gets the label.
+    #[test]
+    #[serial_test::serial]
+    fn a_tracker_is_reclaimed_without_the_queue_label() {
+        for (body, restores) in [
+            ("hub\\n<!-- loom:tracker -->\\n- [ ] #1", false),
+            ("```\\n<!-- loom:tracker -->\\n```", true),
+            ("see <!-- loom:tracker --> inline", true),
+        ] {
+            let (done, calls, lines) = reclaim_against(r#"["loom:building"]"#, body);
+            assert_eq!(done, Reclaim::Released, "{body}");
+            assert!(
+                calls.contains("issue edit 42 --remove-label loom:building"),
+                "{body}: {calls}"
+            );
+            assert_eq!(calls.contains("--add-label loom:issue"), restores, "{body}: {calls}");
+            // A claim-only edit has no second half to confirm (#6263).
+            assert_eq!(calls.contains("issue view 42 --json labels"), restores, "{body}: {calls}");
+            assert_eq!(
+                lines.iter().any(|(level, line)| *level == log::Level::Info
+                    && line.contains("claim_reconciliation: reclaim:")
+                    && line.contains("NOT re-adding `loom:issue`")
+                    && line.contains("#42")),
+                !restores,
+                "{body}: {lines:?}"
+            );
+        }
+    }
+
+    /// Run [`reclaim_and_warn`] on issue 42 against a forge whose release read
+    /// answers `labels` and `body` (both JSON-escaped): what it did, the `gh`
+    /// calls it made, and the lines it logged.
+    fn reclaim_against(labels: &str, body: &str) -> (Reclaim, String, Vec<(log::Level, String)>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let log = dir.path().join("gh.log");
+        let gh = dir.path().join("gh");
+        let script = format!(
+            "#!/bin/bash\nprintf '%s\\n' \"$*\" >> \"{}\"\ncase \"$*\" in\n\
+             *'/issues/42 --jq'*) echo '{{\"labels\":{labels},\"body\":\"{body}\"}}' ;;\n\
+             'issue view'*) echo '{{\"labels\":[{{\"name\":\"loom:issue\"}}]}}' ;;\n\
+             esac\nexit 0\n",
+            log.display()
+        );
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ws = WritableRoot::register_with_gh(&root, &gh);
+
+        let mut done = None;
+        let lines = crate::test_log_capture::capture_logs(|| {
+            done = Some(reclaim_and_warn(&ws.gh, &root, 42).unwrap());
+        });
+        (done.unwrap(), std::fs::read_to_string(&log).unwrap(), lines)
     }
 
     #[test]

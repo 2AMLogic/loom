@@ -53,9 +53,10 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+mod terminal;
 
 /// Overrides the ownership-record directory (tests, unusual `HOME`s).
 pub(crate) const STATE_DIR_ENV: &str = "LOOM_LEASE_RENEW_STATE_DIR";
@@ -110,7 +111,12 @@ pub(crate) enum RenewerAction {
         /// raw issue JSON). Empty or unparseable = unverified (exit 4).
         #[arg(long, allow_hyphen_values = true)]
         issue_state: Option<String>,
+        /// Emit a bounded context token for the attended terminal receipt.
+        #[arg(long, hide = true)]
+        report_receipt: bool,
     },
+    #[command(hide = true)]
+    TerminalReceipt(terminal::TerminalReceiptArgs),
     /// End this key's renewer now. Without `--sweep-id`, the sweep is taken
     /// from `$LOOM_TERMINAL_ID` (`daemon-<id>`), else empty; without
     /// `--host`, any host on this machine matches.
@@ -220,23 +226,10 @@ impl Store {
 
     /// An exclusive `flock` on the directory's lock file, held until dropped
     /// (or the process exits, so a crashed holder never wedges the next one).
-    fn lock(&self) -> Result<File> {
-        std::fs::create_dir_all(&self.dir)
-            .with_context(|| format!("creating {}", self.dir.display()))?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.dir.join(".lock"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd as _;
-            // SAFETY: `flock` on a descriptor this function owns.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-                return Err(std::io::Error::last_os_error()).context("flock");
-            }
-        }
-        Ok(file)
+    fn lock(&self) -> Result<crate::fs_util::FileLock> {
+        let path = self.dir.join(".lock");
+        crate::fs_util::FileLock::lock_exclusive(&path)
+            .with_context(|| format!("locking {}", path.display()))
     }
 
     /// `Ok(None)` for a missing or unparseable record.
@@ -250,10 +243,11 @@ impl Store {
 
     /// Write-then-rename, so a concurrent `check` never reads half a record.
     fn write(&self, key: &Key, rec: &OwnerRecord) -> Result<()> {
-        let path = self.path(key);
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        std::fs::write(&tmp, serde_json::to_vec(rec)?)?;
-        std::fs::rename(&tmp, &path)?;
+        crate::fs_util::write_atomic(
+            &self.path(key),
+            &serde_json::to_vec(rec)?,
+            crate::fs_util::AtomicOpts::default(),
+        )?;
         Ok(())
     }
 
@@ -323,32 +317,45 @@ pub(crate) fn parse_state(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// The per-cycle decision: `(exit code, reason to log)`.
+/// The per-cycle decision consumed by existing renewal callers.
 pub(crate) fn check(
     store: &Store,
     key: &Key,
     token: &str,
     issue_state: Option<&str>,
 ) -> (i32, Option<String>) {
+    let (code, why, _) = check_with_receipt(store, key, token, issue_state);
+    (code, why)
+}
+
+fn check_with_receipt(
+    store: &Store,
+    key: &Key,
+    token: &str,
+    issue_state: Option<&str>,
+) -> (i32, Option<String>, Option<&'static str>) {
     // An unreadable directory or a missing record is fail-open (see module docs).
+    let mut receipt_context = None;
     if let Ok(Some(rec)) = store.read(key) {
         if rec.token != token {
             let why = format!("ownership passed to renewer pid {} (#10229)", rec.pid);
-            return (EXIT_STOP, Some(why));
+            return (EXIT_STOP, Some(why), Some("superseded"));
         }
         if rec.released {
-            return (EXIT_STOP, Some("released (#10229)".into()));
+            return (EXIT_STOP, Some("released (#10229)".into()), Some("released"));
         }
+        receipt_context = Some("owned");
     }
     let Some(raw) = issue_state else {
-        return (EXIT_RENEW, None);
+        return (EXIT_RENEW, None, receipt_context);
     };
     match parse_state(raw) {
-        Some("open") => (EXIT_RENEW, None),
-        Some(_) => (EXIT_STOP, Some("issue is closed (#10229)".into())),
+        Some("open") => (EXIT_RENEW, None, receipt_context),
+        Some(_) => (EXIT_STOP, Some("issue is closed (#10229)".into()), Some("closed")),
         None => (
             EXIT_SKIP,
             Some("issue state unverified this cycle; skipping renewal (#10229)".into()),
+            receipt_context,
         ),
     }
 }
@@ -405,9 +412,11 @@ pub(crate) fn end_owners_detail(
             signal(rec.pid);
         }
         rec.released = true;
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        std::fs::write(&tmp, serde_json::to_vec(&rec)?)?;
-        std::fs::rename(&tmp, &path)?;
+        crate::fs_util::write_atomic(
+            &path,
+            &serde_json::to_vec(&rec)?,
+            crate::fs_util::AtomicOpts::default(),
+        )?;
     }
     Ok(n)
 }
@@ -579,7 +588,7 @@ pub(crate) fn repo_identity(env_repo: Option<&str>, cwd: &Path) -> String {
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         (out.status.success() && !s.is_empty()).then_some(s)
     };
-    if let Some(url) = git(&["remote", "get-url", "origin"]) {
+    if let Some(url) = crate::git_utils::origin_url(cwd) {
         let slug = crate::release_resolve::host::slug_from_remote_url(&url);
         return slug.unwrap_or(url).to_ascii_lowercase();
     }
@@ -656,12 +665,21 @@ impl RenewerAction {
                 key,
                 token,
                 issue_state,
+                report_receipt,
             } => {
-                let (code, why) = check(&store, &key_of(&key), &token, issue_state.as_deref());
+                let (code, why, receipt_context) =
+                    check_with_receipt(&store, &key_of(&key), &token, issue_state.as_deref());
+                if let (true, Some(context)) = (report_receipt, receipt_context) {
+                    println!("{context}");
+                }
                 if let Some(why) = why {
                     eprintln!("sweep-lease-renew: renewal loop for issue #{}: {why}", key.issue);
                 }
                 std::process::exit(code)
+            }
+            Self::TerminalReceipt(receipt) => {
+                receipt.record(&store, &key_of(&receipt.key), &cwd);
+                Ok(())
             }
             Self::SanitizeExec { .. } => unreachable!("handled before the store is opened"),
             Self::Stop {

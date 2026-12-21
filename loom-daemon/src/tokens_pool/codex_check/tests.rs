@@ -384,9 +384,8 @@ fn a_refusal_horizon_survives_into_the_row_and_out_of_selection() {
     );
     let log = format!("sweep_id=current\n# LOOM_ACCOUNT name=work\n{refusal}\n");
 
-    let reset_at = crate::tokens_pool::codex_reset::exhaustion_reset_horizon(
+    let reset_at = crate::tokens_pool::codex_reset::exhaustion_reset_horizon_in(
         &log,
-        "sweep_id=current",
         TerminalClassification::TokenExhausted,
     )
     .expect("the captured refusal wording names a horizon");
@@ -512,6 +511,114 @@ fn ranking_mode_writes_the_provider_namespaced_file_in_the_shared_format() {
     assert!(!text.contains("auth"));
 }
 
+#[cfg(unix)]
+#[test]
+#[serial]
+fn ranking_uses_only_account_local_rollouts_for_reports_and_holds() {
+    use std::os::unix::fs::symlink;
+
+    let options = CheckOptions {
+        write_ranking: true,
+        live: false,
+    };
+    let observed = "2026-09-21T10:00:00Z";
+    let now = at(1_789_984_860);
+    let now_epoch = u64::try_from(now.timestamp()).unwrap();
+    for directory_link in [true, false] {
+        let (workspace, profiles) = two_account_workspace();
+        let shared = profiles.path().join("shared");
+        let borrowed = write_rollout(
+            &shared,
+            "rollout-borrowed.jsonl",
+            &[rollout_line(observed, 100.0, 100.0)],
+        );
+        let alpha_sessions = profiles.path().join("alpha/sessions");
+        if directory_link {
+            symlink(shared.join("sessions"), alpha_sessions).unwrap();
+        } else {
+            fs::create_dir_all(&alpha_sessions).unwrap();
+            symlink(&borrowed, alpha_sessions.join("rollout-borrowed.jsonl")).unwrap();
+        }
+        let beta = profiles.path().join("beta");
+        let local =
+            write_rollout(&beta, "rollout-local.jsonl", &[rollout_line(observed, 3.0, 0.0)]);
+        set_mtime(&local, now_epoch - 60);
+        symlink(&borrowed, local.with_file_name("rollout-newer.jsonl")).unwrap();
+        let _profile_root =
+            crate::tokens_pool::profile_root_env::ProfileRootEnv::set(profiles.path());
+        let alpha = AccountId {
+            provider: AccountProvider::Codex,
+            name: "alpha".into(),
+        };
+
+        let (report, effects) = run_check(workspace.path(), options, now).unwrap();
+        let alpha_row = report
+            .accounts
+            .iter()
+            .find(|row| row.name == "alpha")
+            .unwrap();
+        let beta_row = report
+            .accounts
+            .iter()
+            .find(|row| row.name == "beta")
+            .unwrap();
+        let alpha_json = alpha_row.to_json_at(now);
+        assert_eq!(alpha_row.status, STATUS_UNKNOWN, "directory link: {directory_link}");
+        assert_eq!(alpha_json.get("5h_utilization"), Some(&serde_json::Value::Null));
+        assert_eq!(alpha_json.get("7d_utilization"), Some(&serde_json::Value::Null));
+        let table = format_table(&report);
+        let alpha_line = table
+            .lines()
+            .find(|line| line.starts_with("alpha"))
+            .unwrap();
+        assert_eq!(
+            alpha_line.split_whitespace().take(4).collect::<Vec<_>>(),
+            ["alpha", "-", "-", STATUS_UNKNOWN]
+        );
+        assert_eq!(beta_row.status, "available");
+        assert_eq!(beta_row.s7d_utilization, Some(0.0));
+        assert_eq!(weekly_utilization_at(&beta, now_epoch), Some(0.0));
+        assert!(effects.marked_exhausted.is_empty());
+        assert!(health::account_health(workspace.path(), &alpha)
+            .unwrap()
+            .is_none());
+        let ranking = fs::read_to_string(ranking_path(workspace.path())).unwrap();
+        assert!(ranking.lines().any(|line| line == "alpha|unknown"));
+
+        let until = now_epoch + 3_600;
+        health::record_availability_at(
+            workspace.path(),
+            &alpha,
+            AvailabilityOutcome::Exhausted {
+                until,
+                observed_at: now_epoch - 600,
+            },
+            AVAILABILITY_PROVENANCE,
+            now_epoch - 600,
+        )
+        .unwrap();
+        // Even newer borrowed headroom cannot clear alpha's recorded hold.
+        fs::write(&borrowed, rollout_line(observed, 3.0, 5.0)).unwrap();
+        let (report, effects) = run_check(workspace.path(), options, now).unwrap();
+        let alpha_row = report
+            .accounts
+            .iter()
+            .find(|row| row.name == "alpha")
+            .unwrap();
+        assert_eq!(alpha_row.status, "exhausted");
+        assert_eq!(alpha_row.s7d_utilization, None);
+        assert!(effects.cleared.is_empty());
+        let stored = health::account_health(workspace.path(), &alpha)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.cooldown_until, Some(until));
+        let ranking = fs::read_to_string(ranking_path(workspace.path())).unwrap();
+        assert!(ranking
+            .lines()
+            .any(|line| line.starts_with("alpha|exhausted|")));
+    }
+}
+
 #[test]
 #[serial]
 fn selection_lands_on_the_healthy_account_after_the_probe_marks_the_other() {
@@ -554,6 +661,50 @@ fn selection_lands_on_the_healthy_account_after_the_probe_marks_the_other() {
         .unwrap();
         assert_eq!(chosen.id.name, "alpha");
     }
+}
+
+#[test]
+#[serial]
+fn rereading_an_exhausted_rollout_preserves_its_observation_time() {
+    let (workspace, profiles) = two_account_workspace();
+    let _profile_root = crate::tokens_pool::profile_root_env::ProfileRootEnv::set(profiles.path());
+    let timestamp = "2026-09-21T10:00:00Z";
+    let observed = timestamp.parse::<DateTime<Utc>>().unwrap();
+    write_rollout(
+        &profiles.path().join("alpha"),
+        "rollout-a.jsonl",
+        &[rollout_line(timestamp, 100.0, 100.0)],
+    );
+    let options = CheckOptions {
+        write_ranking: true,
+        live: false,
+    };
+    let epoch = u64::try_from(observed.timestamp()).unwrap();
+    for elapsed in [1, 120] {
+        run_check(workspace.path(), options, observed + chrono::Duration::seconds(elapsed))
+            .unwrap();
+        let holds = health::live_codex_holds(workspace.path(), epoch + 120).unwrap();
+        assert_eq!(holds.len(), 1);
+        assert_eq!(holds[0].learned_at, Some(epoch));
+        assert_eq!(holds[0].cooldown_until, epoch + 86400);
+    }
+
+    let id = AccountId {
+        provider: AccountProvider::Codex,
+        name: "alpha".into(),
+    };
+    health::record_availability_at(
+        workspace.path(),
+        &id,
+        AvailabilityOutcome::Available {
+            observed_at: epoch + 60,
+        },
+        "quota",
+        epoch + 121,
+    )
+    .unwrap();
+    run_check(workspace.path(), options, observed + chrono::Duration::seconds(122)).unwrap();
+    assert!(health::live_codex_holds(workspace.path(), epoch + 122).is_none());
 }
 
 #[test]
@@ -624,7 +775,10 @@ fn a_newer_headroom_reading_releases_a_probe_written_hold() {
     health::record_availability_at(
         workspace.path(),
         &id,
-        AvailabilityOutcome::Exhausted { until: 5_000 },
+        AvailabilityOutcome::Exhausted {
+            until: 5_000,
+            observed_at: 1_000,
+        },
         AVAILABILITY_PROVENANCE,
         1_000,
     )
@@ -684,7 +838,10 @@ fn an_availability_reading_never_shortens_an_existing_hold_or_clears_a_reauth_on
     health::record_availability_at(
         workspace.path(),
         &id,
-        AvailabilityOutcome::Exhausted { until: 9_000 },
+        AvailabilityOutcome::Exhausted {
+            until: 9_000,
+            observed_at: 1_000,
+        },
         AVAILABILITY_PROVENANCE,
         1_000,
     )
@@ -692,7 +849,10 @@ fn an_availability_reading_never_shortens_an_existing_hold_or_clears_a_reauth_on
     health::record_availability_at(
         workspace.path(),
         &id,
-        AvailabilityOutcome::Exhausted { until: 3_000 },
+        AvailabilityOutcome::Exhausted {
+            until: 3_000,
+            observed_at: 1_100,
+        },
         AVAILABILITY_PROVENANCE,
         1_100,
     )
@@ -790,4 +950,340 @@ fn slot_by_duration_keeps_the_position_of_a_window_with_no_stated_length() {
     let (short, long) = slot_by_duration(Some(w(0.1)), Some(w(0.2)));
     assert_eq!(short.map(|w| w.used_fraction), Some(0.1));
     assert_eq!(long.map(|w| w.used_fraction), Some(0.2));
+}
+
+// ---------------------------------------------------------------------------
+// --live reset credits (#16308)
+// ---------------------------------------------------------------------------
+
+/// A live transport that answers each host-managed profile with its own
+/// app-server reply, and refuses the container seam.
+struct HostReplies(std::collections::HashMap<String, String>);
+
+impl crate::tokens_pool::codex_probe::ProbeTransport for HostReplies {
+    fn host_program(
+        &self,
+        profile: &Path,
+        _: &str,
+    ) -> Result<crate::tokens_pool::session_lifecycle::ExecOutput> {
+        let name = profile.file_name().and_then(|n| n.to_str()).unwrap();
+        Ok(crate::tokens_pool::session_lifecycle::ExecOutput {
+            success: true,
+            unavailable: false,
+            timed_out: false,
+            exit_code: Some(0),
+            output: self.0[name].clone(),
+        })
+    }
+
+    fn container_program(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<crate::tokens_pool::session_lifecycle::ExecOutput>> {
+        panic!("a host-managed profile is probed on the host")
+    }
+}
+
+/// A live reply: an authenticated account, then an id-3 reply whose `result`
+/// is `result` — the shape codex-cli 0.171.0 answers, with
+/// `rateLimitResetCredits` beside `rateLimits` (#16308).
+fn live_reply(result: &str) -> String {
+    format!(
+        "{{\"id\":2,\"result\":{{\"account\":{{\"type\":\"chatgpt\"}}}}}}\n\
+         {{\"id\":3,\"result\":{result}}}\n"
+    )
+}
+
+/// A used 5 h window resetting after the tests' `now`, as a live `result`;
+/// `reset_credits` is appended beside `rateLimits` where the CLI puts it.
+fn measured_result(reset_credits: &str) -> String {
+    format!(
+        r#"{{"rateLimits":{{"primary":{{"usedPercent":10,"windowDurationMins":300,"resetsAt":1798264504}}}}{reset_credits}}}"#
+    )
+}
+
+/// `accounts check --live --json`'s account rows, by name.
+fn live_rows(
+    workspace: &Path,
+    profiles: &Path,
+    replies: &[(&str, String)],
+) -> serde_json::Map<String, serde_json::Value> {
+    let _profile_root = crate::tokens_pool::profile_root_env::ProfileRootEnv::set(profiles);
+    let transport = HostReplies(
+        replies
+            .iter()
+            .map(|(name, reply)| ((*name).to_string(), reply.clone()))
+            .collect(),
+    );
+    let now = at(1_789_984_860);
+    let (report, _) = run_check_with(
+        workspace,
+        CheckOptions {
+            live: true,
+            ..CheckOptions::default()
+        },
+        now,
+        &transport,
+    )
+    .unwrap();
+    report.to_json_at(now)["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["name"].as_str().unwrap().to_string(), row.clone()))
+        .collect()
+}
+
+#[test]
+#[serial]
+fn a_live_check_reports_each_accounts_reset_credits_and_earliest_expiry() {
+    let (workspace, profiles) = two_account_workspace();
+    // alpha: two available credits, the later one listed first.
+    const EXPIRES: i64 = 1_798_264_504;
+    let alpha = live_reply(&measured_result(&format!(
+        r#","rateLimitResetCredits":{{"availableCount":2,"credits":[{{"id":"c-secret-1","status":"available","expiresAt":{},"title":"Full reset","description":"private text"}},{{"id":"c-secret-2","status":"available","expiresAt":{}}}]}}"#,
+        EXPIRES + 90_000,
+        EXPIRES
+    )));
+    // beta: no credit available — a measured zero, so no expiry.
+    let beta = live_reply(&measured_result(
+        r#","rateLimitResetCredits":{"availableCount":0,"credits":[]}"#,
+    ));
+    let rows = live_rows(workspace.path(), profiles.path(), &[("alpha", alpha), ("beta", beta)]);
+    assert_eq!(rows["alpha"]["status"], "available");
+    assert_eq!(rows["alpha"]["reset_credits"], serde_json::json!(2));
+    assert_eq!(rows["alpha"]["reset_credit_expires_at"], serde_json::json!(EXPIRES));
+    assert_eq!(rows["beta"]["reset_credits"], serde_json::json!(0));
+    assert!(rows["beta"].get("reset_credit_expires_at").is_none());
+    // The credits' own details never reach the output.
+    let text = serde_json::Value::Object(rows).to_string();
+    for private in ["secret", "Full reset", "private text"] {
+        assert!(!text.contains(private), "{text}");
+    }
+}
+
+#[test]
+#[serial]
+fn reset_credit_keys_are_absent_when_unknown_and_on_the_rollout_path() {
+    let (workspace, profiles) = two_account_workspace();
+    // alpha: an older CLI whose reply carries no `rateLimitResetCredits`.
+    let older_cli = live_reply(&measured_result(""));
+    // beta: signed out, so the limits read errors and nothing is known.
+    let signed_out =
+        "{\"id\":2,\"result\":{\"account\":null}}\n{\"id\":3,\"error\":{\"code\":-32600}}\n"
+            .to_string();
+    let rows =
+        live_rows(workspace.path(), profiles.path(), &[("alpha", older_cli), ("beta", signed_out)]);
+    assert_eq!(rows["alpha"]["status"], "available");
+    assert_eq!(rows["beta"]["status"], STATUS_UNKNOWN);
+    for row in rows.values() {
+        assert!(row.get("reset_credits").is_none(), "{row}");
+        assert!(row.get("reset_credit_expires_at").is_none(), "{row}");
+    }
+    // The rollout path has no credit data: the keys stay absent, not `0`.
+    write_rollout(
+        &profiles.path().join("alpha"),
+        "rollout-a.jsonl",
+        &[rollout_line("2026-09-21T10:00:00Z", 3.0, 1.0)],
+    );
+    let _profile_root = crate::tokens_pool::profile_root_env::ProfileRootEnv::set(profiles.path());
+    let now = at(1_789_984_860);
+    let (report, _) = run_check_with(
+        workspace.path(),
+        CheckOptions::default(),
+        now,
+        &HostReplies(std::collections::HashMap::new()),
+    )
+    .unwrap();
+    let json = report.to_json_at(now);
+    assert_eq!(json["accounts"][0]["name"], "alpha");
+    assert_eq!(json["accounts"][0]["status"], "available");
+    for row in json["accounts"].as_array().unwrap() {
+        assert!(row.get("reset_credits").is_none(), "{row}");
+        assert!(row.get("reset_credit_expires_at").is_none(), "{row}");
+    }
+}
+
+#[test]
+fn snapshot_cursor_reads_only_appended_bytes_skips_unchanged_and_resets_on_truncation() {
+    use std::io::Write as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = tmp.path().join("alpha");
+    let first_line = rollout_line("2026-09-21T10:00:00Z", 15.0, 4.0);
+    let path = write_rollout(&profile, "rollout-cursor.jsonl", std::slice::from_ref(&first_line));
+    let initial_len = std::fs::metadata(&path).unwrap().len();
+    let mtime = at(1_789_984_800);
+    let cache = Mutex::new(SnapshotCursorCache::default());
+
+    // 1. First read populates the cursor.
+    let s1 = snapshot_for_rollout_in(&cache, &path, mtime).unwrap();
+    assert!((s1.primary.unwrap().used_fraction - 0.15).abs() < 1e-9);
+    {
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.opens, 1);
+        assert_eq!(guard.payload_bytes, initial_len);
+    }
+
+    // 2. Unchanged file: never opened (chmod 000 + open count check).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let s_unchanged = snapshot_for_rollout_in(&cache, &path, mtime).unwrap();
+    assert_eq!(s_unchanged, s1);
+    assert_eq!(cache.lock().unwrap().opens, 1, "unchanged rollout must not be opened");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    // An appended noise line preserves the snapshot. Only its payload is parsed.
+    let noise = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\"}}\n";
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(noise.as_bytes()).unwrap();
+    }
+    let s_after_noise = snapshot_for_rollout_in(&cache, &path, mtime).unwrap();
+    assert_eq!(s_after_noise, s1);
+    {
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.opens, 2);
+        assert_eq!(guard.payload_bytes, initial_len + noise.len() as u64);
+    }
+
+    // An appended rate_limits line updates the snapshot and matches a full parse.
+    let second_line = rollout_line("2026-09-21T11:00:00Z", 62.5, 9.0);
+    let second_bytes = format!("{second_line}\n");
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(second_bytes.as_bytes()).unwrap();
+    }
+    let s_after_append = snapshot_for_rollout_in(&cache, &path, mtime).unwrap();
+    let full_text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(s_after_append, extract_usage_snapshot(&full_text, mtime).unwrap());
+    assert!((s_after_append.primary.unwrap().used_fraction - 0.625).abs() < 1e-9);
+    {
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.opens, 3);
+        assert_eq!(
+            guard.payload_bytes,
+            initial_len + noise.len() as u64 + second_bytes.len() as u64
+        );
+    }
+
+    // 4. Truncated file (size < cursor): resets and re-reads from byte 0.
+    let shorter = format!("{}\n", rollout_line("2026-09-21T12:00:00Z", 5.0, 1.0));
+    assert!((shorter.len() as u64) < std::fs::metadata(&path).unwrap().len());
+    std::fs::write(&path, &shorter).unwrap();
+    let s_after_trunc = snapshot_for_rollout_in(&cache, &path, mtime).unwrap();
+    assert_eq!(s_after_trunc, extract_usage_snapshot(&shorter, mtime).unwrap());
+    assert!((s_after_trunc.primary.unwrap().used_fraction - 0.05).abs() < 1e-9);
+    assert_eq!(cache.lock().unwrap().opens, 4);
+}
+
+#[test]
+fn longer_rewrites_replace_or_clear_the_cached_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let line = rollout_line("2026-09-21T10:00:00Z", 15.0, 4.0);
+    let path = write_rollout(tmp.path(), "rollout-rewrite.jsonl", std::slice::from_ref(&line));
+    let cache = Mutex::new(SnapshotCursorCache::default());
+    let mtime = at(1_789_984_800);
+    assert!(snapshot_for_rollout_in(&cache, &path, mtime).is_some());
+
+    // Changing 4% to 49% grows the same file by one byte.
+    let updated = rollout_line("2026-09-21T10:00:00Z", 15.0, 49.0);
+    fs::write(&path, format!("{updated}\n")).unwrap();
+    let expected = extract_usage_snapshot(&updated, mtime).unwrap();
+    assert_eq!(snapshot_for_rollout_in(&cache, &path, mtime), Some(expected));
+
+    // The next, still longer rewrite contains no reading at all.
+    let replacement = format!(r#"{{"message":"{}"}}"#, "x".repeat(updated.len()));
+    fs::write(&path, format!("{replacement}\n")).unwrap();
+    assert_eq!(snapshot_for_rollout_in(&cache, &path, mtime), None);
+    assert_eq!(snapshot_for_rollout_in(&cache, &path, mtime), None);
+    assert_eq!(cache.lock().unwrap().opens, 3);
+}
+
+#[test]
+fn rewrite_before_unchanged_padding_refreshes_weekly_selection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = tmp.path();
+    let ts = "2026-09-21T10:00:00Z";
+    let padding = format!(r#"{{"message":"{}"}}"#, "x".repeat(100));
+    let path = write_rollout(
+        profile,
+        "rollout-padded.jsonl",
+        &[rollout_line(ts, 0., 14.), padding.clone()],
+    );
+    let now = 1_789_984_800;
+    assert_eq!(weekly_utilization_at(profile, now), Some(0.14));
+    fs::write(path, format!("{}\n{padding}\n{{}}\n", rollout_line(ts, 0., 94.))).unwrap();
+    assert_eq!(weekly_utilization_at(profile, now), Some(0.94));
+}
+
+#[test]
+fn weekly_reading_expires_at_the_tail_cut_for_large_and_small_appends() {
+    use std::io::Write as _;
+    for chunks in [1, 9] {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path();
+        let ts = "2026-09-21T10:00:00Z";
+        let now = 1_789_984_800;
+        let older = write_rollout(profile, "rollout-older.jsonl", &[rollout_line(ts, 0., 36.)]);
+        set_mtime(&older, now - 60);
+        let newer = write_rollout(profile, "rollout-newer.jsonl", &[rollout_line(ts, 0., 14.)]);
+        let mut f = fs::OpenOptions::new().append(true).open(newer).unwrap();
+        assert_eq!(weekly_utilization_at(profile, now), Some(0.14));
+        let noise = "{}\n".repeat(90_000 / chunks);
+        for _ in 0..chunks {
+            f.write_all(noise.as_bytes()).unwrap();
+            let expected = if f.metadata().unwrap().len() > MAX_TAIL_BYTES {
+                0.36
+            } else {
+                0.14
+            };
+            assert_eq!(weekly_utilization_at(profile, now), Some(expected));
+        }
+    }
+}
+
+#[test]
+fn growing_rollout_refreshes_a_reading_timed_by_the_file() {
+    use std::io::Write as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let epoch = 1_789_984_800;
+    let line = rollout_line("no timestamp", 2., 14.);
+    let path = write_rollout(tmp.path(), "rollout-mtime.jsonl", &[line]);
+    set_mtime(&path, epoch);
+    let before = latest_usage_snapshot(tmp.path()).unwrap();
+    assert_eq!(before.observed_at, at(epoch as i64));
+    writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "{{}}").unwrap();
+    set_mtime(&path, epoch + 60);
+    let after = latest_usage_snapshot(tmp.path()).unwrap();
+    assert_eq!(
+        after,
+        extract_usage_snapshot(&fs::read_to_string(path).unwrap(), at(epoch as i64 + 60)).unwrap()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn append_io_includes_cursor_validation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let line = rollout_line("2026-09-21T10:00:00Z", 15., 4.);
+    let path = write_rollout(tmp.path(), "rollout-sample.jsonl", &[line]);
+    let cache = Mutex::new(SnapshotCursorCache::default());
+    crate::observability::ops::quota::tail::assert_bounded_append_io(&path, || {
+        assert!(snapshot_for_rollout_in(&cache, &path, at(1_789_984_800)).is_some());
+    });
 }

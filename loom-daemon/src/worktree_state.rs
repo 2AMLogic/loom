@@ -334,12 +334,9 @@ pub fn is_managed_worktree(path: &Path) -> bool {
 /// callers fall back to the worktree, which is still a Loom workspace.
 #[must_use]
 pub fn main_checkout_root(worktree: &Path) -> Option<PathBuf> {
-    use crate::script_helpers::run_git;
-
-    let common = run_git(worktree, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .ok_stdout_trimmed()
-        .filter(|s| !s.is_empty())?;
-    Path::new(&common).parent().map(Path::to_path_buf)
+    let common =
+        crate::git_utils::git_common_dir_bounded(worktree, crate::cmd_out::DEFAULT_TIMEOUT)?;
+    common.parent().map(Path::to_path_buf)
 }
 
 /// Measure `worktree` against `base_ref`.

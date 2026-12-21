@@ -87,6 +87,50 @@ fn a_missing_executable_is_a_spawn_error_not_a_timeout_and_not_an_exit() {
 }
 
 #[test]
+fn a_program_still_open_for_writing_is_waited_for_not_a_spawn_error() {
+    // #15013: a sibling test thread's `fork` can hand its child a copy of the
+    // write fd for microseconds, and an exec of the fixture in that window is
+    // refused with ETXTBSY. Holding the fixture open for writing stands in for
+    // that child; nothing ran while it was refused, so waiting is free.
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("busy");
+    crate::exec_test_support::write_executable(&program, "#!/bin/sh\necho ready");
+
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&program)
+        .unwrap();
+    // Clock first: it must precede the releaser's `sleep` by construction, or
+    // a late-scheduled parent could see less than 30 ms elapse (#15074).
+    let started = Instant::now();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        drop(writer);
+    });
+    crate::exec_test_support::reset_refused_execs();
+
+    let completion = run_bounded(Command::new(&program), GENEROUS)
+        .expect("the writer closes long before the deadline");
+    let waited = started.elapsed();
+    releaser.join().unwrap();
+
+    // The refusal is the witness, not the duration: a spawn landing after the
+    // writer closed is never refused, yet can still read >= 30 ms (#15668).
+    assert!(
+        crate::exec_test_support::take_refused_execs() >= 1,
+        "the spawn was never refused, so no wait was exercised"
+    );
+    assert!(
+        waited >= Duration::from_millis(30),
+        "the program ran before its writer closed: {waited:?}"
+    );
+    assert!(
+        matches!(completion, Completion::Exited(ref output) if output.stdout == b"ready\n"),
+        "the waited-for program must run exactly once: {completion:?}"
+    );
+}
+
+#[test]
 #[cfg(unix)]
 fn signal_termination_is_preserved_in_the_exit_status() {
     use std::os::unix::process::ExitStatusExt;
@@ -453,4 +497,198 @@ fn a_normal_exit_whose_pipe_outlives_the_budget_is_a_collect_error_not_empty_suc
             "{label}: the drain must stay bounded by the call budget (took {elapsed:?})"
         );
     }
+}
+
+// ---- #15581: file-backed combined-stream bounded runner -------------------
+
+#[test]
+fn run_bounded_to_file_captures_combined_stdout_and_stderr_and_unlinks_on_drop() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "echo out-line; echo err-line >&2; exit 7"]);
+
+    let out = run_bounded_to_file(cmd, GENEROUS, "loom-proc-exec-test-").expect("sh should spawn");
+    match out.completion() {
+        FileCompletion::Exited(status) => {
+            assert_eq!(status.code(), Some(7), "exact exit code must survive");
+        }
+        FileCompletion::TimedOut => panic!("fast command must not time out"),
+    }
+
+    let path = out.path().to_path_buf();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("temp file must have a UTF-8 file name");
+    assert!(
+        file_name.starts_with("loom-proc-exec-test-") && file_name.ends_with(".log"),
+        "temp file name must honor prefix and .log suffix, got {file_name}"
+    );
+    assert!(path.exists(), "temp file must exist while BoundedFileOutput is alive");
+
+    let text = std::fs::read_to_string(&path).expect("log file must be readable");
+    assert!(text.contains("out-line"), "stdout must be captured, got: {text:?}");
+    assert!(text.contains("err-line"), "stderr must be captured, got: {text:?}");
+
+    drop(out);
+    assert!(!path.exists(), "temp file must be unlinked on drop");
+}
+
+#[test]
+fn run_bounded_to_file_missing_executable_is_spawn_error() {
+    let cmd = Command::new("/nonexistent/loom/definitely-not-here");
+    match run_bounded_to_file(cmd, GENEROUS, "loom-proc-exec-spawn-err-") {
+        Err(ExecError::Spawn(e)) => {
+            assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        }
+        Err(ExecError::Collect(e)) => panic!("a missing binary never started: {e}"),
+        Ok(out) => panic!("a missing binary cannot produce a completion: {out:?}"),
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn run_bounded_to_file_timeout_terminates_descendants_and_preserves_partial_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let pidfile = dir.path().join("grandchild.pid");
+
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        &format!(
+            "echo before-hang; echo err-before-hang >&2; /bin/sleep 120 & echo $! > '{}'; exec /bin/sleep 120",
+            pidfile.display()
+        ),
+    ]);
+    let out = run_bounded_to_file(cmd, Duration::from_millis(600), "loom-proc-exec-timeout-")
+        .expect("sh should spawn");
+    assert_eq!(out.completion(), FileCompletion::TimedOut);
+
+    let text = std::fs::read_to_string(out.path()).expect("partial log file must be readable");
+    assert!(
+        text.contains("before-hang"),
+        "stdout before timeout must survive, got: {text:?}"
+    );
+    assert!(
+        text.contains("err-before-hang"),
+        "stderr before timeout must survive, got: {text:?}"
+    );
+
+    let pid: i32 = std::fs::read_to_string(&pidfile)
+        .expect("grandchild must have recorded its pid")
+        .trim()
+        .parse()
+        .expect("pid must parse");
+    assert!(pid > 0, "fixture must capture a real pid");
+
+    let mut alive = true;
+    let reap_deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < reap_deadline {
+        // SAFETY: signal 0 performs error checking only; it never delivers a signal.
+        if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+            alive = false;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if alive {
+        // Do not leak the process if the assertion is about to fail.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    }
+    assert!(
+        !alive,
+        "grandchild pid {pid} outlived the deadline — timeout killed only the immediate child"
+    );
+
+    let path = out.path().to_path_buf();
+    drop(out);
+    assert!(!path.exists(), "temp file must be unlinked on drop after timeout");
+}
+
+/// A host at its task limit refuses a new thread with `EAGAIN`. As a
+/// `thread::spawn` panic that refusal unwound the work finder's tick for good
+/// and left its child a zombie (#17310): it must fail the call instead, and
+/// reap the child first.
+#[test]
+#[cfg(unix)]
+fn a_refused_reader_thread_fails_the_call_and_reaps_the_child_instead_of_panicking() {
+    crate::exec_test_support::refuse_reader_starts([true, true]);
+    let mut observed = None;
+    let mut cmd = Command::new("/bin/sleep");
+    cmd.arg("30");
+    let result = run_bounded_observed(cmd, GENEROUS, |pid| {
+        observed = Some((pid, proc_start_time(pid)));
+    });
+    let Err(ExecError::Collect(error)) = result else {
+        panic!("a refused reader thread is a collection failure, got {result:?}");
+    };
+    assert_eq!(error.raw_os_error(), Some(libc::EAGAIN));
+    assert_reaped(observed);
+}
+
+/// The stdout reader started and only the stderr one was refused: the same
+/// failure, so the started reader is not left behind on a child nobody waits
+/// for.
+#[test]
+#[cfg(unix)]
+fn a_refused_stderr_reader_fails_the_call_the_same_way() {
+    crate::exec_test_support::refuse_reader_starts([false, true]);
+    let mut observed = None;
+    let mut cmd = Command::new("/bin/sleep");
+    cmd.arg("30");
+    let result = run_bounded_observed(cmd, GENEROUS, |pid| {
+        observed = Some((pid, proc_start_time(pid)));
+    });
+    let Err(ExecError::Collect(error)) = result else {
+        panic!("a refused reader thread is a collection failure, got {result:?}");
+    };
+    assert_eq!(error.raw_os_error(), Some(libc::EAGAIN));
+    assert_reaped(observed);
+}
+
+/// A reader that was refused must not poison the ones after it.
+#[test]
+#[cfg(unix)]
+fn a_reader_start_after_a_refusal_proceeds_normally() {
+    crate::exec_test_support::refuse_reader_starts([true]);
+    assert!(run_bounded(Command::new("/bin/true"), GENEROUS).is_err());
+    let mut cmd = Command::new("/bin/echo");
+    cmd.arg("back");
+    let Completion::Exited(output) = run_bounded(cmd, GENEROUS).expect("echo should spawn") else {
+        panic!("a fast command must not time out");
+    };
+    assert_eq!(output.stdout, b"back\n");
+}
+
+/// `/proc/<pid>/stat`'s start time (field 22): the identity of whatever runs
+/// as `pid`, so a reaped pid reused by a newer process is not mistaken for the
+/// child. `None` when nothing runs as `pid`, or off Linux.
+#[cfg(target_os = "linux")]
+fn proc_start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(')')?.1;
+    // Fields from `state` (3rd) on: the start time is the 20th of them.
+    after_comm.split_whitespace().nth(19)?.parse().ok()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn proc_start_time(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// The child observed at spawn is gone: `wait` returned, so it is not a
+/// zombie either. Off Linux only the call's return is proof.
+#[cfg(unix)]
+fn assert_reaped(observed: Option<(u32, Option<u64>)>) {
+    let (pid, started) = observed.expect("the child started before its readers were refused");
+    #[cfg(target_os = "linux")]
+    {
+        assert!(started.is_some(), "the running child's start time must be readable");
+        assert_ne!(
+            proc_start_time(pid),
+            started,
+            "pid {pid} is still the child: it was left unreaped"
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (pid, started);
 }

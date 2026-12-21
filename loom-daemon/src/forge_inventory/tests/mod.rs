@@ -847,7 +847,6 @@ fn owner_attribution_is_derived_from_the_path() {
         ("loom-daemon/src/forge_cmd.rs", "daemon-forge"),
         ("loom-daemon/src/cli/misc_cmds.rs", "daemon-cli"),
         ("loom-daemon/src/work_finder.rs", "daemon-sweep"),
-        ("loom-daemon/src/ci_telemetry/mod.rs", "daemon-ci-telemetry"),
         ("loom-daemon/src/something_else.rs", "daemon-other"),
         ("defaults/scripts/create-issue.sh", "role-scripts"),
         ("scripts/install/setup-mcp.sh", "installer"),

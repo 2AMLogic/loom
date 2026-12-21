@@ -250,6 +250,12 @@ fn claude_and_codex_never_receive_the_gateway() {
         for name in overrides {
             command.env_remove(name);
         }
+        // #15975: the fixture adapter brings its own credential, so the Claude
+        // launch is pinned rather than left to draw a real seat from the host's
+        // pool. The Codex launch keeps its full profile resolution.
+        if runtime == "claude" {
+            command.env("LOOM_SPAWN_NO_EXPORT", "1");
+        }
         let out = route(
             command
                 .env("LOOM_LLM_GATEWAY_VK", VK)

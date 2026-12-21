@@ -18,8 +18,10 @@
 //! read an issue's cited blockers in all three shapes Loom writes them —
 //! a `## Dependencies` checklist item ([`named`]), a prose `Blocked by #N` /
 //! `Depends on #N` / `Requires #N` / `**Epic** #N` reference in the body or a
-//! non-bot comment ([`extract`] + [`premise`]), and a linked closing PR
-//! ([`recheck`]) — and it resolves each one's live state. What was missing was
+//! non-bot comment ([`extract`] + [`premise`]; the `**Epic**` link is a
+//! parent, not a blocker, on a `loom:epic-phase` issue, #17442), and a linked
+//! closing PR ([`recheck`]) — and it resolves each one's live state. What was
+//! missing was
 //! only a *trigger*: `curator.md` runs that check opportunistically, when a
 //! Curator pass happens to land on a specific issue, and both of its discovery
 //! queries explicitly exclude `loom:blocked`.
@@ -61,6 +63,161 @@
 //!   superseding-block gate.
 
 use crate::dep_recheck::{extract, named, premise, recheck};
+
+/// Whether the configured Doctor step lane can receive a cleared park.
+pub(crate) fn guide_conflict_route_enabled(root: &std::path::Path) -> anyhow::Result<bool> {
+    use crate::claim_reconciliation::review_conflict::{
+        review_conflict_enabled, REVIEW_CONFLICT_ENABLED_ENV,
+    };
+    use crate::work_finder::{resolve_enabled, WORK_FINDER_ENABLE_ENV};
+
+    for key in [REVIEW_CONFLICT_ENABLED_ENV, WORK_FINDER_ENABLE_ENV] {
+        if matches!(std::env::var(key), Err(std::env::VarError::NotUnicode(_))) {
+            anyhow::bail!("could not read {key}");
+        }
+    }
+    if !review_conflict_enabled() {
+        return Ok(false);
+    }
+    let effective = crate::config_resolver::resolve_effective_config_checked(root)?;
+    Ok(guide_conflict_work_finder(&effective)?.is_some_and(|config| resolve_enabled(&config)))
+}
+
+fn guide_conflict_work_finder(
+    effective: &serde_json::Value,
+) -> anyhow::Result<Option<crate::work_finder::WorkFinderConfig>> {
+    use crate::config_resolver::get_path;
+    use crate::work_finder::WorkFinderConfig;
+
+    let get = |path| get_path(effective, path).filter(|value| !value.is_null());
+    for path in [
+        "autonomous",
+        "autonomous.roleRunner",
+        "autonomous.workFinder",
+    ] {
+        if get(path).is_some_and(|value| !value.is_object()) {
+            anyhow::bail!("{path} must be an object");
+        }
+    }
+    // Preserve the Guide's explicit Doctor allowlist opt-out. The actual
+    // Doctor work runs as a step, so the role runner's switch is insufficient.
+    if let Some(roles) = get("autonomous.roleRunner.roles") {
+        let roles = roles
+            .as_array()
+            .filter(|roles| roles.iter().all(serde_json::Value::is_string))
+            .ok_or_else(|| {
+                anyhow::anyhow!("autonomous.roleRunner.roles must be an array of names")
+            })?;
+        if !roles.iter().any(|role| role.as_str() == Some("doctor")) {
+            return Ok(None);
+        }
+    }
+    let enabled = get("autonomous.workFinder.enabled")
+        .map(|enabled| {
+            enabled
+                .as_bool()
+                .ok_or_else(|| anyhow::anyhow!("autonomous.workFinder.enabled must be a boolean"))
+        })
+        .transpose()?;
+    Ok(Some(WorkFinderConfig {
+        enabled,
+        ..WorkFinderConfig::default()
+    }))
+}
+
+/// Whether `body` carries only dated role-authored reason-only park record(s)
+/// eligible for direct Doctor conflict routing (#14810).
+///
+/// Mirrors `defaults/docs/park-record.md`'s `pr_has_reason_only_park`: every
+/// record must name no blocker, be authored by `judge`/`doctor`/`curator`/
+/// `guide`, carry an `at=` timestamp, not be `--transient`, and state a
+/// non-empty reason that is not a machine `ci-gate` park; the body must also
+/// carry no capability marker or operator decision block.
+#[must_use]
+pub(crate) fn is_reason_only_conflict_park(body: &str) -> bool {
+    let records = crate::park_record::parse(body);
+    if records.is_empty() {
+        return false;
+    }
+    let all_role_reason_only = records.iter().all(|r| {
+        r.blocker.is_none()
+            && matches!(r.by.as_deref(), Some("judge" | "doctor" | "curator" | "guide"))
+            && r.at.as_deref().is_some_and(|a| !a.trim().is_empty())
+            && r.transient.is_none()
+            && r.reason.as_deref().is_some_and(|x| {
+                !x.trim().is_empty() && !x.to_ascii_lowercase().contains("ci-gate")
+            })
+    });
+    if !all_role_reason_only {
+        return false;
+    }
+    let caps = crate::capability::extract_capability_markers(body);
+    caps.required.is_empty()
+        && caps.unknown.is_empty()
+        && !crate::operator_decision::render::has_decision_block(body)
+}
+
+#[cfg(test)]
+mod guide_conflict_policy_tests {
+    use super::{guide_conflict_work_finder, is_reason_only_conflict_park};
+    use serde_json::json;
+
+    #[test]
+    fn reason_only_conflict_park_matches_role_parks_and_refuses_holds() {
+        assert!(is_reason_only_conflict_park(
+            "<!-- loom:park Blocked by: (unstated) by=judge at=2026-10-29T22:50:42Z reason=\"Actions logs 401\" -->"
+        ));
+        assert!(is_reason_only_conflict_park(
+            "<!-- loom:park Blocked by: (unstated) by=judge at=2026-10-29T22:50:42Z reason=\"first\" -->\n\
+             <!-- loom:park Blocked by: (unstated) by=doctor at=2026-10-30T07:03:17Z reason=\"second\" -->"
+        ));
+        for refused in [
+            "",
+            "<!-- loom:park Blocked by: #520 by=doctor at=2026-10-29T22:50:42Z reason=\"named\" -->",
+            "<!-- loom:park Blocked by: (unstated) by=human at=2026-10-29T22:50:42Z reason=\"wait\" -->",
+            "<!-- loom:park Blocked by: (unstated) by=champion at=2026-10-29T22:50:42Z reason=\"merge-risk\" -->",
+            "<!-- loom:park Blocked by: (unstated) by=sweep at=2026-10-29T22:50:42Z reason=\"doctor cycle exhausted\" -->",
+            "<!-- loom:park Blocked by: (unstated) by=judge reason=\"undated\" -->",
+            "<!-- loom:park Blocked by: (unstated) by=judge at=2026-10-29T22:50:42Z reason=\"ci-gate\" -->",
+            "<!-- loom:park Blocked by: (unstated) by=judge at=2026-10-29T22:50:42Z transient=capacity:batch attempt=1 until=2026-10-30T00:00:00Z reason=\"capacity\" -->",
+            "<!-- loom:capability=host-sudo -->\n<!-- loom:park Blocked by: (unstated) by=judge at=2026-10-29T22:50:42Z reason=\"missing cap\" -->",
+            "<!-- loom:operator-decision:start -->\n<!-- loom:park Blocked by: (unstated) by=judge at=2026-10-29T22:50:42Z reason=\"decision\" -->",
+            "<!-- loom:park Blocked by: (unstated) by=judge at=2026-10-29T22:50:42Z reason=\"first\" -->\n\
+             <!-- loom:park Blocked by: (unstated) by=human at=2026-10-30T07:03:17Z reason=\"hold\" -->",
+        ] {
+            assert!(!is_reason_only_conflict_park(refused), "must refuse: {refused}");
+        }
+    }
+
+    #[test]
+    fn guide_conflict_policy_preserves_explicit_role_opt_out_and_step_switch() {
+        let enabled = |value| guide_conflict_work_finder(&value).unwrap().unwrap().enabled;
+        assert_eq!(enabled(json!({})), None);
+        assert_eq!(
+            enabled(json!({"autonomous":{"roleRunner":{"enabled":true,"roles":["doctor"]}}})),
+            None,
+        );
+        assert_eq!(enabled(json!({"autonomous":{"workFinder":{"enabled":false}}})), Some(false),);
+        assert_eq!(enabled(json!({"autonomous":{"workFinder":{"enabled":true}}})), Some(true),);
+        assert!(guide_conflict_work_finder(&json!({"autonomous":{
+            "workFinder":{"enabled":true},"roleRunner":{"roles":["guide"]}
+        }}))
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
+    fn guide_conflict_policy_refuses_unreadable_policy_fields() {
+        for config in [
+            json!({"autonomous":false}),
+            json!({"autonomous":{"roleRunner":"guide"}}),
+            json!({"autonomous":{"workFinder":{"enabled":"off"}}}),
+            json!({"autonomous":{"roleRunner":{"roles":["doctor",null]}}}),
+        ] {
+            assert!(guide_conflict_work_finder(&config).is_err());
+        }
+    }
+}
 
 pub mod batch;
 pub mod budget;
@@ -158,6 +315,10 @@ pub struct Evidence {
     /// ([`park_self_block`]). Always `None` for an issue, whose superseding-block
     /// question is answered by [`Evidence::closing`] instead.
     pub self_block: Option<String>,
+    /// Fresh PR state used by the named-park resweep.
+    pub pr_resweep_state: Option<PrResweepState>,
+    /// A standing trusted Champion hold (including ratification) on a PR.
+    pub champion_hold: Option<crate::champion_hold::HoldKind>,
     /// A body park record that names **no** blocker but states a reason
     /// (`<!-- loom:park Blocked by: (unstated) by=… reason="…" -->`, #10558).
     /// Such a hold is documented by its reason, so with no numbered reference
@@ -176,6 +337,13 @@ pub struct Evidence {
     /// when any resolved blocker's time could not be read. Meaningful only
     /// with [`Evidence::hold`], which treats `None` as "unknown ⇒ held".
     pub resolved_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrResweepState {
+    Mergeable,
+    Conflict(String),
+    Held(String),
 }
 
 /// A trusted comment that states a hold (#13889): a park record, an operator
@@ -520,6 +688,10 @@ fn hold_supersedes(e: &Evidence) -> Option<String> {
 /// A linked closing PR is deliberately not consulted — that answers "what
 /// closes *this* issue", the opposite relation from "what does this issue cite
 /// as its own blocker".
+///
+/// A `loom:epic-phase` issue's `**Epic** #N` parent link is not a citation
+/// (#17442): the labels travel on [`extract::Input`], so this stays the same
+/// extractor [`Evidence::prose`] is built from.
 #[must_use]
 pub fn cited_among(kind: Artifact, input: &extract::Input, closed: &[i64]) -> Vec<i64> {
     // A qualified park-record blocker is another repo's artifact; mask it so
@@ -527,6 +699,7 @@ pub fn cited_among(kind: Artifact, input: &extract::Input, closed: &[i64]) -> Ve
     let masked = extract::Input {
         body: crate::park_record::mask_qualified(&input.body),
         comments: input.comments.clone(),
+        labels: input.labels.clone(),
     };
     let mut refs: Vec<i64> =
         extract::extract_with(&masked, &crate::forge_identity::FleetLogins::current())

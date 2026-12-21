@@ -268,25 +268,53 @@ fn group_check_without_a_workflow_run_trigger_needs_no_gate() {
 }
 
 #[test]
-fn shipped_group_check_template_pins_permissions_and_recheck_trigger() {
-    let template =
-        include_str!("../../../defaults/optional/github-workflows/merge-group-check.yml");
-    // Uncommented lines only, so the explanatory comments cannot satisfy a pin.
-    let live: Vec<&str> = template
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.starts_with('#'))
-        .collect();
-    for needed in [
-        "statuses: write",
-        "pull-requests: read",
-        "checks: read",
-        "contents: read",
-        "workflow_run:",
-        "types: [completed]",
-        "branches: ['gh-readonly-queue/**']",
+fn shipped_group_check_workflows_hold_no_authority_to_publish() {
+    // Both shipped copies: the optional template and this repository's
+    // installed one. Uncommented lines only, so an explanatory comment cannot
+    // fail (or satisfy) a pin.
+    for (label, text) in [
+        (
+            "template",
+            include_str!("../../../defaults/optional/github-workflows/merge-group-check.yml"),
+        ),
+        ("installed", include_str!("../../../.github/workflows/merge-group-check.yml")),
     ] {
-        assert!(live.contains(&needed), "template lost `{needed}`");
+        let live: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with('#'))
+            .collect();
+        let joined = live.join("\n");
+        for forbidden in [
+            "statuses: write",
+            "forge merge-queue group-check",
+            "statuses:",
+        ] {
+            assert!(!joined.contains(forbidden), "{label} copy still carries `{forbidden}`");
+        }
+        assert!(
+            live.contains(&"permissions: {}"),
+            "{label} copy must disable every workflow permission"
+        );
+        // No `merge_group` trigger: nothing runs for a group, so no check run
+        // named like the context appears beside the real status.
+        assert!(
+            !live.iter().any(|l| l.starts_with("merge_group:")),
+            "{label} copy must not trigger on merge_group"
+        );
+        let w = wf("merge-group-check.yml", text);
+        let perms = w.permissions.as_deref().unwrap_or_default();
+        assert!(
+            !perms.contains("statuses") && !perms.contains("write"),
+            "{label} copy: workflow permissions `{perms}`"
+        );
+        assert!(
+            w.jobs
+                .iter()
+                .all(|j| j.permissions.is_none() && w.trigger("merge_group").is_none()),
+            "{label} copy: a job-level permission or merge_group trigger is back"
+        );
+        assert!(super::authorization_status::producer(std::slice::from_ref(&w)).is_none());
     }
 }
 
@@ -481,7 +509,20 @@ fn org_facts(rules: Vec<Rule>) -> RepoFacts {
         writer_statuses: None,
         status_route: None,
         status_command_error: None,
+        writer_app_id: None,
     }
+}
+
+fn facts_with_authorization(mut rules: Vec<Rule>) -> RepoFacts {
+    let mut auth = required_rule(&[]);
+    auth.parameters = Some(json!({"required_status_checks": [{
+        "context": crate::forge_merge_queue::authz::REQUIRED_CHECK_CONTEXT,
+        "integration_id": 42
+    }]}));
+    rules.push(auth);
+    let mut facts = org_facts(rules);
+    facts.writer_app_id = Some("42".into());
+    facts
 }
 
 fn mq_rule() -> Rule {
@@ -508,31 +549,41 @@ fn prereqs(facts: &RepoFacts, w: &[Workflow]) -> Vec<Prereq> {
     e.failures.iter().map(|f| f.prereq).collect()
 }
 
+#[path = "authorization_status_tests.rs"]
+mod authorization_status;
+
 #[test]
 fn eligible_when_every_prerequisite_holds() {
-    let facts = org_facts(vec![mq_rule(), required_rule(&["Gate", "Tests (1/2)"])]);
+    let facts = facts_with_authorization(vec![mq_rule(), required_rule(&["Gate", "Tests (1/2)"])]);
     let e = evaluate(&facts, &[qualified()], &[]);
     assert!(e.eligible, "{:#?}", e.failures);
-    assert_eq!(e.required_checks, vec!["Gate", "Tests (1/2)"]);
+    assert_eq!(
+        e.required_checks,
+        vec![
+            "Gate",
+            "Tests (1/2)",
+            crate::forge_merge_queue::authz::REQUIRED_CHECK_CONTEXT
+        ]
+    );
     assert!(e.merge_queue.is_some());
 }
 
 #[test]
 fn user_owned_repository_is_rejected() {
-    let mut facts = org_facts(vec![mq_rule(), required_rule(&["Gate"])]);
+    let mut facts = facts_with_authorization(vec![mq_rule(), required_rule(&["Gate"])]);
     facts.owner_type = Some("User".into());
     assert_eq!(prereqs(&facts, &[qualified()]), vec![Prereq::OwnerNotOrganization]);
 }
 
 #[test]
 fn missing_queue_rule_is_rejected() {
-    let facts = org_facts(vec![required_rule(&["Gate"])]);
+    let facts = facts_with_authorization(vec![required_rule(&["Gate"])]);
     assert_eq!(prereqs(&facts, &[qualified()]), vec![Prereq::NoMergeQueueRule]);
 }
 
 #[test]
 fn unknown_permission_and_unreadable_rules_are_rejected() {
-    let mut facts = org_facts(vec![]);
+    let mut facts = facts_with_authorization(vec![]);
     facts.can_push = None;
     facts.rules = None;
     facts.owner_type = None;
@@ -551,16 +602,16 @@ fn unknown_permission_and_unreadable_rules_are_rejected() {
 
 #[test]
 fn missing_and_skipped_required_suites_are_rejected() {
-    let facts = org_facts(vec![mq_rule(), required_rule(&["Gate", "Nope"])]);
+    let facts = facts_with_authorization(vec![mq_rule(), required_rule(&["Gate", "Nope"])]);
     assert_eq!(prereqs(&facts, &[qualified()]), vec![Prereq::MissingRequiredSuite]);
 
     let pr_only = wf("ci.yml", include_str!("fixtures/pr_only.yml"));
-    let facts = org_facts(vec![mq_rule(), required_rule(&["PR Gate"])]);
+    let facts = facts_with_authorization(vec![mq_rule(), required_rule(&["PR Gate"])]);
     let got = prereqs(&facts, std::slice::from_ref(&pr_only));
     assert!(got.contains(&Prereq::RequiredSuiteUncovered), "{got:?}");
     assert!(got.contains(&Prereq::WorkflowNotQualified), "{got:?}");
 
-    let facts = org_facts(vec![mq_rule()]);
+    let facts = facts_with_authorization(vec![mq_rule()]);
     assert_eq!(prereqs(&facts, &[qualified()]), vec![Prereq::NoRequiredChecks]);
 }
 
@@ -576,6 +627,7 @@ fn this_repository_shape_is_ineligible() {
         writer_statuses: None,
         status_route: None,
         status_command_error: None,
+        writer_app_id: None,
     };
     let got = prereqs(&facts, &[]);
     assert!(got.contains(&Prereq::OwnerNotOrganization));
@@ -635,7 +687,7 @@ fn probe_makes_only_get_reads_and_maps_facts() {
     assert_eq!(facts.branch.as_deref(), Some("main"));
     assert_eq!(facts.can_push, Some(true));
     assert_eq!(facts.rules.as_ref().unwrap().len(), 2);
-    assert!(evaluate(&facts, &[qualified()], &[]).eligible);
+    assert_eq!(prereqs(&facts, &[qualified()]), [Prereq::AuthorizationSourceUnbound]);
 }
 
 #[test]
@@ -684,7 +736,7 @@ fn probe_failures_fail_closed_with_zero_mutations() {
 fn evaluate_is_pure() {
     // `evaluate` takes no forge handle at all; this pins that it stays a pure
     // function of its inputs (same facts in, same verdict out).
-    let facts = org_facts(vec![mq_rule(), required_rule(&["Gate"])]);
+    let facts = facts_with_authorization(vec![mq_rule(), required_rule(&["Gate"])]);
     let a = serde_json::to_value(evaluate(&facts, &[qualified()], &[])).unwrap();
     let b = serde_json::to_value(evaluate(&facts, &[qualified()], &[])).unwrap();
     assert_eq!(a, b);
@@ -692,7 +744,7 @@ fn evaluate_is_pure() {
 
 #[test]
 fn writer_app_with_statuses_read_is_not_eligible() {
-    let mut facts = org_facts(vec![mq_rule(), required_rule(&["Gate"])]);
+    let mut facts = facts_with_authorization(vec![mq_rule(), required_rule(&["Gate"])]);
     facts.writer_statuses = Some("read".into());
     assert_eq!(prereqs(&facts, &[qualified()]), vec![Prereq::WriterCannotPostStatuses]);
     assert_eq!(Prereq::WriterCannotPostStatuses.as_str(), "WRITER_CANNOT_POST_STATUSES");
@@ -702,7 +754,7 @@ fn writer_app_with_statuses_read_is_not_eligible() {
 
 #[test]
 fn status_command_route_replaces_the_writer_permission_prerequisite() {
-    let mut facts = org_facts(vec![mq_rule(), required_rule(&["Gate"])]);
+    let mut facts = facts_with_authorization(vec![mq_rule(), required_rule(&["Gate"])]);
     facts.writer_statuses = Some("read".into());
     facts.status_route = Some("statusCommand".into());
     assert!(prereqs(&facts, &[qualified()]).is_empty(), "writer permission is moot");
@@ -729,12 +781,45 @@ fn installation_permissions_fixture_decides_the_statuses_level() {
     assert_eq!(installation_statuses(&json!({"message": "x"}), "42", None), None);
 }
 
+#[test]
+fn writer_app_id_follows_the_per_owner_writer_then_the_default() {
+    use super::eligibility::writer_app_id;
+    use crate::forge_identity::{from_config, Roster};
+    assert_eq!(writer_app_id(&Roster::default(), "acme"), None);
+    let key = "/tmp/none.pem";
+    let single = from_config(
+        &json!({"forge": {"githubApp": {"appId": "424242", "privateKeyPath": key}}}),
+        None,
+        &[],
+    );
+    assert_eq!(writer_app_id(&single, "acme").as_deref(), Some("424242"));
+    assert_eq!(
+        writer_app_id(&single, "ACME").as_deref(),
+        Some("424242"),
+        "owner is case-insensitive"
+    );
+    // `writers[]` entries write for the owners they list (#12446); every other
+    // owner keeps the default writer.
+    let per_owner = from_config(
+        &json!({"forge": {
+            "githubApp": {"appId": "424242", "privateKeyPath": key},
+            "identities": {"writers": [
+                {"appId": 99, "privateKeyPath": key, "owners": ["gizmo"]}
+            ]}
+        }}),
+        None,
+        &[],
+    );
+    assert_eq!(writer_app_id(&per_owner, "gizmo").as_deref(), Some("99"));
+    assert_eq!(writer_app_id(&per_owner, "acme").as_deref(), Some("424242"));
+}
+
 /// Static shape of the `changes` job's fail-open Detect Changes (#13969):
 /// two `paths-filter` attempts pinned identically, both reading the shared
 /// `PR_PATH_FILTERS`, and every path-group output falling open to `'true'`.
 /// String shapes only; the GitHub-side expression semantics are not evaluated.
 fn detect_changes_fail_open_violations(w: &Workflow) -> Vec<String> {
-    const GROUPS: [&str; 4] = ["backend", "mcp", "quickstarts", "scripts"];
+    const GROUPS: [&str; 5] = ["backend", "rust", "mcp", "quickstarts", "scripts"];
     let mut bad = Vec::new();
     let Some(job) = w.job("changes") else {
         return vec!["no `changes` job".to_string()];
@@ -788,6 +873,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       backend: ${{ steps.filter.outputs.backend || steps.filter-retry.outputs.backend || 'true' }}
+      rust: ${{ steps.filter.outputs.rust || steps.filter-retry.outputs.rust || 'true' }}
       mcp: ${{ steps.filter.outputs.mcp || steps.filter-retry.outputs.mcp || 'true' }}
       quickstarts: ${{ steps.filter.outputs.quickstarts || steps.filter-retry.outputs.quickstarts || 'true' }}
       scripts: ${{  steps.filter.outputs.scripts  ||  steps.filter-retry.outputs.scripts  ||  'true'  }}
@@ -875,4 +961,206 @@ fn detect_changes_fail_open_rejects_a_third_filter_step() {
     );
     let bad = detect_changes_fail_open_violations(&wf("ci.yml", &src));
     assert!(bad.iter().any(|b| b.contains("step ids must be")), "{bad:?}");
+}
+
+const DOCS_ONLY_REFERENCE: &str = include_str!("fixtures/docs_only_exception.yml");
+
+const DASHBOARD_JOB_IF: &str = concat!(
+    "!cancelled() && (github.event_name == 'merge_group' || ",
+    "(github.event_name != 'schedule' && needs.merge-group-verified.outputs.verified != 'true'))",
+);
+
+fn dashboard_docs_only_fixture(job_if: &str) -> String {
+    DOCS_ONLY_REFERENCE
+        .replace(
+            "  tests:\n",
+            r#"  merge-group-verified:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      verified: false
+    steps:
+      - run: echo fixture
+  tests:
+"#,
+        )
+        .replace(
+            "    needs: docs_only\n    if: ${{ !cancelled() }}",
+            &format!("    needs: [docs_only, merge-group-verified]\n    if: ${{{{ {job_if} }}}}"),
+        )
+}
+
+#[test]
+fn docs_only_exception_is_visible_without_claiming_full_suite_coverage() {
+    let w = wf("ci.yml", DOCS_ONLY_REFERENCE);
+    let r = run(&w, &["Project Tests", "CI Result"]);
+    assert!(r.qualified(), "{:#?}", r.findings);
+    let tests = r.jobs.iter().find(|job| job.id == "tests").unwrap();
+    assert_eq!(tests.docs_only_steps, ["Full suites"]);
+    assert!(!tests.covered);
+    assert!(!r.required[0].covered && r.required[0].docs_only_exception);
+    assert!(r.required[1].covered && !r.required[1].docs_only_exception);
+    for e in Event::ALL {
+        assert_eq!(state(&r, "tests", e), RunState::Runs);
+        assert_eq!(state(&r, "result", e), RunState::Runs);
+    }
+    let text = super::render_audit(&r, false);
+    assert!(text.contains("DOCS-ONLY EXCEPTION"));
+    assert!(text.contains("step `Full suites` can skip"));
+    assert!(text.contains("required contexts report"));
+    let report = serde_json::to_value(r).unwrap();
+    assert_eq!(report["required"][0]["docs_only_exception"], true);
+    assert_eq!(report["required"][0]["covered"], false);
+}
+
+#[test]
+fn dashboard_docs_only_filter_retains_conditional_required_coverage() {
+    let spaced = DASHBOARD_JOB_IF.replace("!cancelled()", "! cancelled ( )");
+    for condition in [DASHBOARD_JOB_IF, spaced.as_str()] {
+        let w = wf("ci.yml", &dashboard_docs_only_fixture(condition));
+        let report = run(&w, &["Project Tests", "CI Result"]);
+        assert_eq!(state(&report, "merge-group-verified", Event::MergeGroup), RunState::Skipped);
+        assert_eq!(state(&report, "tests", Event::MergeGroup), RunState::Runs);
+        assert!(report.qualified(), "{:#?}", report.findings);
+        assert_eq!(report.required[0].context, "Project Tests");
+        assert!(!report.required[0].covered && report.required[0].docs_only_exception);
+        assert!(report.required[1].covered && !report.required[1].docs_only_exception);
+        assert!(super::render_audit(&report, false).contains("step `Full suites` can skip"));
+
+        let json = serde_json::to_value(report).unwrap();
+        assert_eq!(json["required"][0]["context"], "Project Tests");
+        assert_eq!(json["required"][0]["docs_only_exception"], true);
+        assert_eq!(json["required"][0]["covered"], false);
+    }
+}
+
+#[test]
+fn dashboard_docs_only_filter_does_not_credit_unproven_job_conditions() {
+    // Some near matches still run on merge groups. They are outside the
+    // recognized condition because they change the push or schedule branch.
+    for condition in [
+        DASHBOARD_JOB_IF.replace("'schedule'", "'push'"),
+        DASHBOARD_JOB_IF.replace("verified !=", "verified =="),
+        DASHBOARD_JOB_IF
+            .trim_start_matches("!cancelled() && ")
+            .to_string(),
+        "!cancelled() && github.event_name != 'merge_group'".into(),
+        "!cancelled() && inputs.confirmed".into(),
+        format!("{DASHBOARD_JOB_IF} && needs.docs_only.result == 'success'"),
+        format!("{DASHBOARD_JOB_IF} && needs.docs_only.outputs.docs_only != 'true'"),
+    ] {
+        let report = run(
+            &wf("ci.yml", &dashboard_docs_only_fixture(&condition)),
+            &["Project Tests", "CI Result"],
+        );
+        assert!(
+            !report.required[0].covered && !report.required[0].docs_only_exception,
+            "{condition}"
+        );
+        assert!(!report.qualified(), "{condition}");
+    }
+}
+
+#[test]
+fn dashboard_docs_only_filter_does_not_credit_guarded_required_steps() {
+    let fixture = dashboard_docs_only_fixture(DASHBOARD_JOB_IF);
+    let checkout_gated = fixture.replace(
+        "      - uses: actions/checkout@v4\n      - name: Conflict markers",
+        "      - uses: actions/checkout@v4\n        if: ${{ needs.docs_only.result != 'success' || needs.docs_only.outputs.docs_only != 'true' }}\n      - name: Conflict markers",
+    );
+    let authorization_gated =
+        fixture.replace("run: ./scripts/test", "run: loom-daemon forge merge-queue group-check");
+    for source in [checkout_gated, authorization_gated] {
+        let report = run(&wf("ci.yml", &source), &["Project Tests", "CI Result"]);
+        assert!(codes_for(&report, Some("tests")).contains(&Code::UnprovenDocsOnlyGuard));
+        assert!(!report.required[0].docs_only_exception);
+        assert!(!report.qualified());
+    }
+}
+
+#[test]
+fn docs_only_audit_rejects_noncanonical_or_job_level_gating() {
+    let no_failure_fallback = DOCS_ONLY_REFERENCE.replace(
+        "needs.docs_only.result != 'success' || needs.docs_only.outputs.docs_only != 'true'",
+        "needs.docs_only.outputs.docs_only != 'true'",
+    );
+    let gated_job = DOCS_ONLY_REFERENCE.replace(
+        "    if: ${{ !cancelled() }}\n",
+        "    if: ${{ needs.docs_only.outputs.docs_only != 'true' }}\n",
+    );
+    let bracket_guard = DOCS_ONLY_REFERENCE
+        .replace("needs.docs_only.outputs.docs_only", "needs['docs_only'].outputs['docs_only']");
+    let no_classifier = DOCS_ONLY_REFERENCE.replace("loom-daemon ci-docs-only", "other-command");
+    let auth_gated = DOCS_ONLY_REFERENCE
+        .replace("run: ./scripts/test", "run: loom-daemon forge merge-queue group-check");
+    for modified in [
+        no_failure_fallback,
+        gated_job,
+        bracket_guard,
+        no_classifier,
+        auth_gated,
+    ] {
+        let report = run(&wf("ci.yml", &modified), &["Project Tests", "CI Result"]);
+        assert!(codes_for(&report, Some("tests")).contains(&Code::UnprovenDocsOnlyGuard));
+        assert!(!report.qualified());
+    }
+}
+
+#[test]
+fn docs_only_workflow_contract_runs_heavy_steps_and_reports_without_a_successful_proof() {
+    use super::expr::{parse_condition, Context, Truth, Value};
+    struct Decisions<'a> {
+        classifier: &'a str,
+        output: Option<&'a str>,
+        suites: &'a str,
+    }
+    impl Context for Decisions<'_> {
+        fn lookup(&self, path: &[String]) -> Value {
+            let value = match path.join(".").as_str() {
+                "needs.docs_only.result" => Some(self.classifier),
+                "needs.docs_only.outputs.docs_only" => self.output,
+                "needs.tests.result" => Some(self.suites),
+                "github.event_name" => Some("merge_group"),
+                "needs.merge-group-verified.outputs.verified" => None,
+                _ => panic!("unexpected expression path {path:?}"),
+            };
+            value.map_or(Value::Null, |value| Value::Str(value.to_string()))
+        }
+    }
+    let dashboard = dashboard_docs_only_fixture(DASHBOARD_JOB_IF);
+    for source in [DOCS_ONLY_REFERENCE, dashboard.as_str()] {
+        let w = wf("ci.yml", source);
+        assert_eq!(w.permissions.as_deref(), Some("contents: read, actions: read"));
+        let suite = w.job("tests").unwrap();
+        let aggregate = w.job("result").unwrap();
+        let heavy =
+            parse_condition(suite.steps.last().unwrap().if_cond.as_deref().unwrap()).unwrap();
+        let red = parse_condition(aggregate.steps[0].if_cond.as_deref().unwrap()).unwrap();
+        let job_if = parse_condition(suite.if_cond.as_deref().unwrap()).unwrap();
+        assert!(job_if.has_status_function());
+        assert_eq!(aggregate.if_cond.as_deref(), Some("${{ !cancelled() }}"));
+        assert_eq!(aggregate.steps[0].run.as_deref(), Some("exit 1"));
+        for step in &suite.steps[..suite.steps.len() - 1] {
+            assert!(step.if_cond.is_none(), "always-run checkout and cheap checks: {step:?}");
+        }
+        for (classifier, output, suites, runs, fails) in [
+            ("success", Some("true"), "success", false, false),
+            ("success", Some("false"), "success", true, false),
+            ("success", None, "success", true, false),
+            ("failure", None, "success", true, true),
+            ("failure", Some("true"), "success", true, true),
+            ("cancelled", None, "success", true, true),
+            ("skipped", None, "success", true, true),
+            ("success", Some("false"), "failure", true, true),
+        ] {
+            let context = Decisions {
+                classifier,
+                output,
+                suites,
+            };
+            assert_eq!(job_if.eval(&context).truth(), Truth::True);
+            assert_eq!(heavy.eval(&context).truth() == Truth::True, runs);
+            assert_eq!(red.eval(&context).truth() == Truth::True, fails);
+        }
+    }
 }

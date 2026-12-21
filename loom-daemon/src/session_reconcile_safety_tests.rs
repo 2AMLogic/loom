@@ -3,43 +3,19 @@
 //! a removal is never repeated, and a dispatch that is starting is never
 //! stopped. Each test here reproduced a way to lose a running container.
 
-use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
 
 use super::*;
+use crate::env_test_support::EnvGuard;
 use crate::tokens_pool::{session_dispatch_lock, session_drift_removal};
 use crate::workspace_registry::REGISTRY_PATH_ENV;
-
-/// Set an environment variable for the guard's scope (tests here are
-/// `#[serial]`).
-struct EnvVar {
-    key: &'static str,
-    prior: Option<OsString>,
-}
-
-impl EnvVar {
-    fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
-        let prior = std::env::var_os(key);
-        std::env::set_var(key, value);
-        Self { key, prior }
-    }
-}
-
-impl Drop for EnvVar {
-    fn drop(&mut self) {
-        match &self.prior {
-            Some(value) => std::env::set_var(self.key, value),
-            None => std::env::remove_var(self.key),
-        }
-    }
-}
 
 /// A real `docker` stand-in on `PATH` for `run_tick`: one running host-mode
 /// container for `account`, created for `ws` and mounting `mounts`. Every
 /// invocation's subcommand is appended to the returned log.
 struct FakeDocker {
     dir: tempfile::TempDir,
-    _path: EnvVar,
+    _path: EnvGuard,
 }
 
 impl FakeDocker {
@@ -72,7 +48,7 @@ impl FakeDocker {
         let path =
             format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap_or_default());
         Self {
-            _path: EnvVar::set("PATH", path),
+            _path: EnvGuard::set("PATH", path),
             dir,
         }
     }
@@ -106,8 +82,8 @@ fn tick_with_registry(registry: Option<&str>) -> (Vec<Outcome>, Vec<String>) {
         let contents = contents.replace("WS", &ws.display().to_string());
         std::fs::write(&registry_path, contents).unwrap();
     }
-    let _registry = EnvVar::set(REGISTRY_PATH_ENV, &registry_path);
-    let _locks = EnvVar::set(session_dispatch_lock::LOCK_DIR_ENV, registry_dir.path());
+    let _registry = EnvGuard::set(REGISTRY_PATH_ENV, &registry_path);
+    let _locks = EnvGuard::set(session_dispatch_lock::LOCK_DIR_ENV, registry_dir.path());
     let docker = FakeDocker::new("alice", &ws, &[ws.join("a"), ws.join("b")]);
     let mut state = ReconcileState::default();
     let outcomes = run_tick(env.workspace.path(), &mut state, 0)

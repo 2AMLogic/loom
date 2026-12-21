@@ -95,6 +95,15 @@ pub fn max_timestamp(records: &[Value], field: &str) -> Option<DateTime<Utc>> {
         .max()
 }
 
+/// The forge's creation time for a REST or GraphQL comment.
+pub(crate) fn created_at(comment: &Value) -> Option<DateTime<Utc>> {
+    ["created_at", "createdAt"]
+        .iter()
+        .find_map(|k| comment.get(*k).and_then(Value::as_str))
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc))
+}
+
 impl TrustPolicy {
     /// The trusted records of [`parse_records`] output, in order. `None` when
     /// the output does not parse (a caller treats that as "could not read",
@@ -184,7 +193,7 @@ impl TrustPolicy {
 
 /// Every trusted comment on issue/PR `number` of `repo` (`owner/name`), oldest
 /// first, from the REST listing (whose `user.login` names an App as `x[bot]`).
-/// Bounded through [`crate::script_helpers::run_gh`]. `None` on any failure.
+/// Bounded through [`crate::script_helpers::gh_read`]. `None` on any failure.
 #[must_use]
 pub fn fetch_trusted_comments(
     repo: &str,
@@ -215,9 +224,14 @@ pub fn fetch_comment_listing(
     let path = format!("repos/{repo}/issues/{number}/comments");
     fetch_comment_listing_with(
         || {
-            crate::script_helpers::run_gh(&["api", &path, "--paginate"], repo_root, use_cache)
-                .ok_output()
-                .map(|o| o.stdout.clone())
+            crate::script_helpers::gh_read(
+                "trust.comment_listing",
+                &["api", &path, "--paginate"],
+                repo_root,
+                use_cache,
+            )
+            .ok_output()
+            .map(|o| o.stdout.clone())
         },
         crate::forge_retry::thread_sleep,
     )
@@ -233,6 +247,25 @@ pub(crate) fn fetch_comment_listing_with(
     crate::forge_retry::bounded_option(&mut read, sleep)
 }
 
+pub(crate) mod pages;
+pub(crate) mod reviews;
+pub use reviews::fetch_review_listing;
+
+/// Gitea serves the issue comment thread in one response. Keep the advertised
+/// count so the listing reader can validate the full thread before trusting it.
+pub(crate) fn fetch_gitea_comment_page(root: &Path, path: &str) -> Option<pages::RecordPage<u32>> {
+    let (status, value, total) = crate::gitea_read::read_counted(root, path).ok()?;
+    let Value::Array(records) = value else {
+        return None;
+    };
+    (status == 200).then_some(pages::RecordPage {
+        records,
+        next: None,
+        total,
+        hidden: false,
+    })
+}
+
 /// The REST issue object for `number` of `repo` (a PR is an issue here), the
 /// one shape that carries the body's author (`user`, `author_association`).
 #[must_use]
@@ -243,7 +276,8 @@ pub fn fetch_issue_object(
     use_cache: bool,
 ) -> Option<Value> {
     let path = format!("repos/{repo}/issues/{number}");
-    let out = crate::script_helpers::run_gh(&["api", &path], repo_root, use_cache);
+    let out =
+        crate::script_helpers::gh_read("trust.issue_object", &["api", &path], repo_root, use_cache);
     serde_json::from_slice::<Value>(&out.ok_output()?.stdout)
         .ok()
         .filter(Value::is_object)

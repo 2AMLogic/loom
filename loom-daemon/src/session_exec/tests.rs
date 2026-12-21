@@ -1,6 +1,5 @@
 use super::*;
 use std::io::{Cursor, Read};
-use std::sync::atomic::AtomicBool;
 
 struct Split {
     bytes: Vec<u8>,
@@ -23,32 +22,50 @@ fn acknowledgement_does_not_change_worker_stderr_at_any_chunk_boundary() {
     input.extend(&marker);
     input.extend(&output[7..]);
     for chunk in 1..input.len() {
-        let clean = AtomicBool::new(false);
         let mut result = Vec::new();
-        host::forward_stderr(
+        let outcome = host::forward_stderr(
             Split {
                 bytes: input.clone(),
                 chunk,
             },
             &mut result,
             None,
-            &marker,
-            &clean,
+            "test-unique-invocation",
         )
         .unwrap();
         assert_eq!(result, output);
-        assert!(clean.load(Ordering::Acquire));
+        assert_eq!(outcome, Some(host::WorkerExit::Clean));
     }
 }
 
 #[test]
 fn another_invocation_cannot_acknowledge_cleanup() {
-    let clean = AtomicBool::new(false);
     let other = ack("sibling");
     let mut result = Vec::new();
-    host::forward_stderr(Cursor::new(&other), &mut result, None, &ack("ours"), &clean).unwrap();
+    let outcome = host::forward_stderr(Cursor::new(&other), &mut result, None, "ours").unwrap();
     assert_eq!(result, other);
-    assert!(!clean.load(Ordering::Acquire));
+    assert_eq!(outcome, None);
+}
+
+#[test]
+fn a_confirmed_prelaunch_refusal_is_the_workers_final_frame() {
+    use host::WorkerExit;
+    let refused = unlaunched_ack("dispatch");
+    for (frames, expected) in [
+        (refused.clone(), Some(WorkerExit::NeverLaunched)),
+        ([refused.as_slice(), &ack("dispatch")].concat(), Some(WorkerExit::Clean)),
+        ([refused.as_slice(), b"more stderr"].concat(), None),
+        (unlaunched_ack("other"), None),
+    ] {
+        for chunk in 1..=frames.len() {
+            let input = Split {
+                bytes: frames.clone(),
+                chunk,
+            };
+            let outcome = host::forward_stderr(input, std::io::sink(), None, "dispatch").unwrap();
+            assert_eq!(outcome, expected);
+        }
+    }
 }
 
 /// #10364: the stale-mount refusal tells the operator what is not mounted
@@ -115,8 +132,11 @@ fn preflight_reads_the_mounts_from_the_same_inspect() {
         )
     };
     let host_mode = running(r#"[{"Type":"bind","Destination":"/w/repo"}]"#, "{}");
-    assert_eq!(preflight(Some(&host_mode), "/w/repo"), Preflight::Ready);
-    assert_eq!(preflight(Some(&host_mode), "/w/repo/.loom/worktrees/issue-1"), Preflight::Ready);
+    assert!(matches!(preflight(Some(&host_mode), "/w/repo"), Preflight::Ready(_)));
+    assert!(matches!(
+        preflight(Some(&host_mode), "/w/repo/.loom/worktrees/issue-1"),
+        Preflight::Ready(_)
+    ));
     for unmounted in ["/w/repository", "/w/new", "/w"] {
         assert!(
             matches!(preflight(Some(&host_mode), unmounted), Preflight::MountStale(_)),
@@ -124,7 +144,7 @@ fn preflight_reads_the_mounts_from_the_same_inspect() {
         );
     }
     let private = running("[]", r#"{"loom.workspace-mode":"private-clone"}"#);
-    assert_eq!(preflight(Some(&private), "/workspace/repo"), Preflight::Ready);
+    assert!(matches!(preflight(Some(&private), "/workspace/repo"), Preflight::Ready(_)));
 }
 
 /// #13916: a host-resolved token rides on the `docker exec` child's
@@ -139,6 +159,7 @@ fn host_exec_sets_child_env_on_the_docker_child_never_in_argv() {
         env: vec!["GH_TOKEN".into(), "LOOM_ROLE=builder".into()],
         child_env: vec![("GH_TOKEN".into(), SECRET.into())],
         stderr_file: None,
+        codex_stdout_id: None,
         command: vec!["git".into(), "fetch".into()],
     };
     let command = host::exec_command(&args, "id-1");
@@ -159,4 +180,163 @@ fn host_exec_sets_child_env_on_the_docker_child_never_in_argv() {
         })
         .collect();
     assert_eq!(envs, vec![("GH_TOKEN".into(), Some(SECRET.into()))]);
+}
+
+/// #16155: the shared seat binding treats exactly the expected read-write
+/// state binds as seat state. Every other mount's host source reaches the
+/// kind's mount check — including a read-only bind at a state destination,
+/// which is no state mount.
+#[test]
+fn seat_binding_passes_every_non_state_mount_source_to_the_mount_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("alice/data");
+    std::fs::create_dir_all(&data).unwrap();
+    let state = serde_json::json!({
+        "Id": "abc123", "Image": format!("sha256:{}", "d".repeat(64)),
+        "Config": {"Image": "img:1", "Labels": {
+            "loom.session-runtime": "opencode", "loom.containment": "opencode-session",
+            "loom.session-posture": "container-boundary-v1"}},
+        "HostConfig": {"Privileged": false, "CapDrop": ["ALL"],
+                       "SecurityOpt": ["no-new-privileges"]},
+        "Mounts": [
+            {"Type": "bind", "Source": data.canonicalize().unwrap(), "RW": true,
+             "Destination": "/home/loom/.loom-opencode-seat/data"},
+            {"Type": "bind", "Source": "/ws/repo", "RW": true, "Destination": "/ws/repo"},
+            {"Type": "bind", "Source": "/opt/pdk", "RW": false, "Destination": "/opt/pdk"},
+            {"Type": "bind", "Source": "/srv/ro-config", "RW": false,
+             "Destination": "/home/loom/.loom-opencode-seat/config"},
+        ],
+    });
+    let mut args = HostArgs {
+        owner_pid: None,
+        container: "loom-opencode-session-alice".into(),
+        workdir: "/ws".into(),
+        env: vec![],
+        child_env: vec![],
+        stderr_file: None,
+        codex_stdout_id: None,
+        command: vec![],
+    };
+    let mut checked = Vec::new();
+    host::verify_seat(
+        &args.container,
+        &state,
+        "OpenCode",
+        "opencode",
+        "opencode-session",
+        &[("/home/loom/.loom-opencode-seat/data", &data, "data directory")],
+        |sources| {
+            checked = sources
+                .iter()
+                .map(|source| source.display().to_string())
+                .collect();
+            Ok(())
+        },
+    )
+    .unwrap()
+    .bind(&mut args);
+    assert_eq!(checked, ["/ws/repo", "/opt/pdk", "/srv/ro-config"]);
+    assert_eq!(args.container, "abc123", "the exec targets the inspected instance");
+}
+
+/// #16155: a container missing one of its state mounts is refused in the
+/// kind's own words, before any mount check runs.
+#[test]
+fn seat_binding_refuses_a_missing_state_mount_in_the_kinds_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("alice/data");
+    let config = dir.path().join("alice/config");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    let state = serde_json::json!({
+        "Id": "abc123", "Image": format!("sha256:{}", "d".repeat(64)),
+        "Config": {"Image": "img:1", "Labels": {
+            "loom.session-runtime": "opencode", "loom.containment": "opencode-session",
+            "loom.session-posture": "container-boundary-v1"}},
+        "HostConfig": {"Privileged": false, "CapDrop": ["ALL"],
+                       "SecurityOpt": ["no-new-privileges"]},
+        "Mounts": [
+            {"Type": "bind", "Source": data.canonicalize().unwrap(), "RW": true,
+             "Destination": "/home/loom/.loom-opencode-seat/data"},
+        ],
+    });
+    let error = host::verify_seat(
+        "loom-opencode-session-alice",
+        &state,
+        "OpenCode",
+        "opencode",
+        "opencode-session",
+        &[
+            ("/home/loom/.loom-opencode-seat/data", &data, "data directory"),
+            ("/home/loom/.loom-opencode-seat/config", &config, "config directory"),
+        ],
+        |_| -> anyhow::Result<()> {
+            unreachable!("a missing state mount must refuse before the mount check")
+        },
+    )
+    .err()
+    .expect("missing config mount must fail validation");
+    assert_eq!(
+        error.to_string(),
+        "OpenCode seat does not mount its registered config directory"
+    );
+}
+
+/// #17271: `forward_gateway_env` forwards `LOOM_GH_GATEWAY_DIR` by name into
+/// host-mode Codex, Claude seat and OpenCode seat containers when the host's
+/// gateway directory is actually mounted there, warns without refusing an
+/// older container that predates the mount, and never touches a private-clone
+/// container (which mounts `/run/loom/.loom/gh-config-gateway` at create time).
+#[test]
+fn forward_gateway_env_forwards_only_when_mounted_and_never_into_private_clones() {
+    use std::ffi::OsStr;
+    let host_args = || HostArgs {
+        owner_pid: None,
+        container: "loom-codex-session-agent-16".into(),
+        workdir: "/w/repo".into(),
+        env: vec![],
+        child_env: vec![],
+        stderr_file: None,
+        codex_stdout_id: None,
+        command: vec![],
+    };
+    let gw = "/d/.loom/gh-config-gateway";
+
+    // Mounted in a host-mode container: forwarded by name, no warning.
+    let mounted_state = serde_json::json!({
+        "Config": {"Labels": {"loom.session-posture": "container-boundary-v1"}},
+        "Mounts": [{"Type": "bind", "Source": gw, "Destination": gw, "RW": false}],
+    });
+    let mut args = host_args();
+    assert!(host::forward_gateway_env(&mut args, &mounted_state, Some(OsStr::new(gw))).is_none());
+    assert_eq!(args.env, vec!["LOOM_GH_GATEWAY_DIR"]);
+
+    // Already present: not duplicated.
+    assert!(host::forward_gateway_env(&mut args, &mounted_state, Some(OsStr::new(gw))).is_none());
+    assert_eq!(args.env, vec!["LOOM_GH_GATEWAY_DIR"]);
+
+    // Older live container without the mount: non-fatal warning, not forwarded.
+    let unmounted_state = serde_json::json!({
+        "Config": {"Labels": {"loom.session-posture": "container-boundary-v1"}},
+        "Mounts": [{"Type": "bind", "Source": "/d/.loom/gh-config", "Destination": "/d/.loom/gh-config", "RW": false}],
+    });
+    let mut args = host_args();
+    let warning = host::forward_gateway_env(&mut args, &unmounted_state, Some(OsStr::new(gw)))
+        .expect("expected warning for unmounted gateway");
+    assert!(warning.contains("LOOM_GH_GATEWAY_DIR"), "{warning}");
+    assert!(args.env.is_empty());
+
+    // Private-clone container: untouched (owns its own container path).
+    let private_state = serde_json::json!({
+        "Config": {"Labels": {"loom.workspace-mode": "private-clone"}},
+        "Mounts": [],
+    });
+    let mut args = host_args();
+    assert!(host::forward_gateway_env(&mut args, &private_state, Some(OsStr::new(gw))).is_none());
+    assert!(args.env.is_empty());
+
+    // Unset on host: no-op.
+    let mut args = host_args();
+    assert!(host::forward_gateway_env(&mut args, &unmounted_state, None).is_none());
+    assert!(args.env.is_empty());
 }

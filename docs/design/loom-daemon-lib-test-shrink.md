@@ -2,7 +2,7 @@
 
 This is the design doc for #12134, a follow-up to #12089. #12089 found no
 flag-level lever for the `loom-daemon` `cfg(test)` lib-test compile, which is
-the serial critical path of every `Rust Unit Tests (k/5)` leg. This doc audits
+the serial critical path of every `Rust Unit Tests (k/N)` leg. This doc audits
 where the test code lives, picks a migration path from that audit, projects the
 saving, and sets out a PR sequence. It changes documentation only.
 
@@ -247,9 +247,9 @@ extracted crates do not depend back on `loom-daemon`. Re-export from
    Test names gain a crate prefix, so compare counts, not names. The PR body
    pastes both counts.
 3. Fallback check (section 6).
-4. CI shard check: `Rust Unit Tests (k/5)` partitions by the nextest filter; a
-   new crate changes the partition, so the PR confirms all 5 legs still run
-   tests (no empty shard).
+4. CI shard check: `Rust Unit Tests (k/N)` partitions by the nextest filter; a
+   new crate changes the partition, so the PR confirms every leg of
+   `Rust Unit Tests (k/N)` still runs tests (no empty shard).
 
 Child issues are sized at one subsystem each. Total migration is a multi-PR
 project; it is not scheduled by this doc.

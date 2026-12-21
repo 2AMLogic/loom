@@ -1,5 +1,5 @@
 //! Champion's projections (#12027): its merge-gate decisions
-//! (`champion_merge_v2`), its promotion verdicts (`champion_promotion_v1`)
+//! (`champion_merge_v4`), its promotion verdicts (`champion_promotion_v1`)
 //! and its PR triage (`champion_triage_v1`, #12499), each a closed, versioned
 //! reason set. A new
 //! reason is a new version, never a silent addition.
@@ -7,12 +7,14 @@
 //! Evidence, strongest first: the write the gh front journaled (`merged`,
 //! `promoted`), then the markers Champion's comments opened with, then the
 //! daemon subcommands' own writes (`park-record`, `operator-decision`), then
-//! the step's `CHAMPION-STEP … outcome=` word.
+//! the step's `CHAMPION-STEP … outcome=` word — and, when its log has no
+//! such line, the typed outcome of the step's own released lease (#14639).
 
 use super::{projection, sanitize_detail, Event, Evidence, Projection, Projector, StoreOp};
+use crate::step_dispatch::outcome_ledger::champion_status;
 
 /// The merge gate's reason set.
-pub const MERGE_REASON_SET: &str = "champion_merge_v2";
+pub const MERGE_REASON_SET: &str = "champion_merge_v4";
 
 /// The promotion verdict's reason set.
 pub const PROMOTION_REASON_SET: &str = "champion_promotion_v1";
@@ -28,8 +30,11 @@ pub const TRIAGE_REASONS: [&str; 3] = ["review_requested", "blocked", "operator"
 ///
 /// v2 (#12715) adds the stop gates a non-merging step names with `reason=`
 /// ([`STOP_REASONS`], plus `merge_rc<N>`, see [`stop_reason`]) and
-/// `unspecified` for a stop that named none.
-pub const MERGE_REASONS: [&str; 22] = [
+/// `unspecified` for a stop that named none. v3 (#16588) adds
+/// `broker_unavailable`: the step's execution context could not resolve or
+/// probe the status broker the target requires — a session-placement miss.
+/// v4 adds `sequenced_hold` for a sequencing guard that identified its predecessor.
+pub const MERGE_REASONS: [&str; 24] = [
     "merged",
     "ci_failing",
     "conflict",
@@ -50,6 +55,8 @@ pub const MERGE_REASONS: [&str; 22] = [
     "mergeable_unknown",
     "pin_missing",
     "guard_refused",
+    "broker_unavailable",
+    "sequenced_hold",
     "unspecified",
     "skipped",
 ];
@@ -57,7 +64,7 @@ pub const MERGE_REASONS: [&str; 22] = [
 /// The `reason=` tokens a `requeued` or `skipped` step may name, besides
 /// `merge_rc<N>`: the gate it stopped at. `ci_pending` is one of them only
 /// when the step says so, never by default.
-pub const STOP_REASONS: [&str; 7] = [
+pub const STOP_REASONS: [&str; 9] = [
     "facts_unread",
     "janitor_rc3",
     "verdict_rc11",
@@ -65,6 +72,8 @@ pub const STOP_REASONS: [&str; 7] = [
     "mergeable_unknown",
     "pin_missing",
     "guard_refused",
+    "broker_unavailable",
+    "sequenced_hold",
 ];
 
 /// Every reason of [`PROMOTION_REASON_SET`].
@@ -101,9 +110,6 @@ pub const PROPOSAL_LABELS: [&str; 4] = [
     "loom:auditor",
 ];
 
-/// The step-end line Champion ends every mode with.
-const STEP_LINE: &str = "CHAMPION-STEP";
-
 pub(super) const PROJECTOR: Projector = Projector {
     step_name,
     project,
@@ -119,41 +125,12 @@ fn step_name(is_pr: bool) -> &'static str {
     }
 }
 
-/// The `outcome=` word of the last `CHAMPION-STEP` line in `text` for this
-/// mode and item, verbatim (`head-moved`, `not-eligible`, …).
 fn outcome_word(text: &str, is_pr: bool, item: u32) -> Option<String> {
-    let mode = if is_pr { "pr" } else { "issue" };
-    text.lines().rev().find_map(|line| {
-        let rest = line.trim().strip_prefix(STEP_LINE)?;
-        let field = |key: &str| {
-            rest.split_whitespace()
-                .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
-        };
-        (field("mode")? == mode && field("item")?.parse::<u32>().ok()? == item)
-            .then(|| field("outcome").map(str::to_string))
-            .flatten()
-    })
+    Some(champion_status(text, is_pr, item)?.outcome)
 }
 
-/// The `reason=` word of the last `CHAMPION-STEP` line for this mode and
-/// item, verbatim.
 fn reason_word(text: &str, is_pr: bool, item: u32) -> Option<String> {
-    step_field(text, is_pr, item, "reason")
-}
-
-/// `key=` of the last `CHAMPION-STEP` line for this mode and item.
-fn step_field(text: &str, is_pr: bool, item: u32, key: &str) -> Option<String> {
-    let mode = if is_pr { "pr" } else { "issue" };
-    text.lines().rev().find_map(|line| {
-        let rest = line.trim().strip_prefix(STEP_LINE)?;
-        let field = |key: &str| {
-            rest.split_whitespace()
-                .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
-        };
-        (field("mode")? == mode && field("item")?.parse::<u32>().ok()? == item)
-            .then(|| field(key).map(str::to_string))
-            .flatten()
-    })
+    champion_status(text, is_pr, item)?.reason
 }
 
 /// The merge-gate reason a stop names (`requeued` / `skipped`): a
@@ -271,8 +248,28 @@ fn project_merge(e: &Evidence) -> Option<Projection> {
             });
         }
     }
+    // #14639: a step a guard refused mid-flight can end with its lease
+    // released and its typed outcome recorded there, its `CHAMPION-STEP`
+    // line never written. The run's own journaled release is the fallback
+    // for exactly that gap — the step log still wins, and only the release
+    // the daemon itself made and vetted counts, never a marker read off
+    // the forge (#9548).
+    let (outcome, reason) = if e.step_path && e.outcome.is_none() {
+        e.events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                Event::Released {
+                    outcome, reason, ..
+                } => Some((Some(outcome.as_str()), reason.as_deref())),
+                _ => None,
+            })
+            .unwrap_or_default()
+    } else {
+        (e.outcome.as_deref(), e.reason.as_deref())
+    };
     let triage = TRIAGE_REASON_SET;
-    let p = match e.outcome.as_deref() {
+    let p = match outcome {
         Some("triaged") => projection("verdict", "review_requested", triage),
         Some("triage-blocked") => projection("refused", "blocked", triage),
         Some("triage-operator") => projection("refused", "operator", triage),
@@ -285,8 +282,8 @@ fn project_merge(e: &Evidence) -> Option<Projection> {
             ..projection("refused", "unknown", set)
         },
         Some("requeued" | "skipped") => Projection {
-            detail: e.reason.as_deref().map(sanitize_detail),
-            ..projection("noop", &stop_reason(e.reason.as_deref()), set)
+            detail: reason.map(sanitize_detail),
+            ..projection("noop", &stop_reason(reason), set)
         },
         Some("held") => projection("noop", "held", set),
         Some("head-moved") => Projection {
@@ -295,10 +292,25 @@ fn project_merge(e: &Evidence) -> Option<Projection> {
         },
         Some("not-eligible") => projection("refused", "not_eligible", set),
         Some("failed") => projection("failed", "failed", set),
-        _ if e.step_path => projection("failed", "unclassified", set),
+        _ if e.step_path => Projection {
+            detail: Some(unclassified_detail(outcome)),
+            ..projection("failed", "unclassified", set)
+        },
         _ => return None,
     };
     Some(p)
+}
+
+/// Why the merge gate's catch-all was reached (#17195), for the record's
+/// `detail`: the step log carries no `CHAMPION-STEP` line for the item (and
+/// no released lease names an outcome); the line carries no `outcome=`; or
+/// its word is one no row above matches, kept in token characters only.
+fn unclassified_detail(outcome: Option<&str>) -> String {
+    match outcome {
+        None => "no_step_line".to_string(),
+        Some("") => "missing_outcome".to_string(),
+        Some(word) => format!("unknown_outcome:{}", sanitize_detail(word)),
+    }
 }
 
 fn project_promotion(e: &Evidence) -> Option<Projection> {
@@ -338,7 +350,7 @@ fn project_promotion(e: &Evidence) -> Option<Projection> {
                 ("escalated", "operator_decision") => (at, "needs_operator"),
                 _ => continue,
             },
-            Event::Act { .. } => continue,
+            Event::Act { .. } | Event::Released { .. } => continue,
         };
         return Some(with_hash(Projection {
             wrote: true,

@@ -25,7 +25,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::ingest_key::{resolve_for_planned, PlannedKey};
 use super::queue::DurableQueue;
@@ -80,10 +80,11 @@ fn plan(config: &ObservabilityConfig, tag: &str) -> Vec<Planned> {
         if key.is_none() && entry.headers_file.is_none() {
             continue;
         }
-        match otlp::OtlpExporter::with_headers_file(
+        match otlp::OtlpExporter::with_max_batch_bytes(
             endpoint.clone(),
             key.clone(),
             entry.headers_file.as_deref(),
+            entry.max_batch_bytes,
         ) {
             Ok(exporter) => out.push(Planned {
                 index,
@@ -257,6 +258,7 @@ pub fn deliver(
     supersedes: impl Fn(&TelemetryRecord) -> bool,
     timeout: Duration,
 ) -> Result<Report, String> {
+    let deadline = Instant::now() + timeout;
     let Some(busy) = Busy::acquire() else {
         return Err("an earlier flush is still running".to_string());
     };
@@ -264,7 +266,7 @@ pub fn deliver(
     if planned.is_empty() {
         return Err("no OTLP exporter is configured".to_string());
     }
-    deliver_planned(config, workspace_root, tag, planned, record, only, supersedes, timeout, busy)
+    deliver_planned(config, workspace_root, tag, planned, record, only, supersedes, deadline, busy)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -276,7 +278,7 @@ fn deliver_planned(
     record: &TelemetryRecord,
     only: Option<&[usize]>,
     supersedes: impl Fn(&TelemetryRecord) -> bool,
-    timeout: Duration,
+    deadline: Instant,
     busy: Busy,
 ) -> Result<Report, String> {
     let capacity = resolve_queue_capacity(config);
@@ -284,24 +286,40 @@ fn deliver_planned(
     let mut targets = Vec::new();
     let mut unqueued = Vec::new();
     let mut last_error = String::new();
+    let mut prune_error: Option<String> = None;
     for p in planned {
-        let queue = open_queue(workspace_root, tag, p.index, capacity);
-        queue.retain(|e| !supersedes(&e.record));
-        if only.is_some_and(|only| !only.contains(&p.index)) {
-            continue;
-        }
-        match queue.push_durable(TelemetryEnvelope::new(host_id.clone(), record.clone())) {
-            Ok(()) => targets.push(p),
-            Err(e) => {
-                last_error = format!("{}: {e}", queue_path(workspace_root, tag, p.index).display());
+        let path = queue_path(workspace_root, tag, p.index);
+        let targeted = only.is_none_or(|only| only.contains(&p.index));
+        let offer = targeted.then(|| TelemetryEnvelope::new(host_id.clone(), record.clone()));
+        match DurableQueue::prune_and_offer(
+            &path,
+            capacity,
+            deadline,
+            |e| !supersedes(&e.record),
+            offer,
+        ) {
+            Ok(()) if targeted => targets.push(p),
+            Err(error) if targeted => {
+                last_error = format!("{}: {error}", path.display());
                 unqueued.push(p.index);
             }
+            Err(error) => {
+                log::warn!("{tag}: failed to prune {}: {error}", path.display());
+                prune_error = Some(format!("{}: {error}", path.display()));
+            }
+            Ok(()) => {}
         }
     }
     if targets.is_empty() && !unqueued.is_empty() {
         return Err(format!("could not queue the record durably ({last_error})"));
     }
-    let mut report = flush(config, workspace_root, tag, targets, timeout, busy);
+    // A queue we could not prune may still export a superseded record later.
+    // Surface that so the caller keeps its retry marker and the original
+    // recipient list instead of treating the call as settled.
+    if let Some(error) = prune_error {
+        return Err(format!("could not prune superseded records ({error})"));
+    }
+    let mut report = flush(config, workspace_root, tag, targets, deadline, busy);
     // A queue that would not take the record is still owed it.
     report.pending.extend(unqueued);
     Ok(report)
@@ -317,6 +335,7 @@ pub fn flush_pending(
     tag: &str,
     timeout: Duration,
 ) -> Option<Delivery> {
+    let deadline = Instant::now() + timeout;
     let planned = plan(config, tag);
     if planned.is_empty() {
         return None;
@@ -324,21 +343,27 @@ pub fn flush_pending(
     let Some(busy) = Busy::acquire() else {
         return Some(Delivery::Queued);
     };
-    Some(flush(config, workspace_root, tag, planned, timeout, busy).delivery())
+    Some(flush(config, workspace_root, tag, planned, deadline, busy).delivery())
 }
 
 /// Drain each planned exporter's queue on a private runtime and thread,
-/// waiting at most `timeout` overall; `busy` is released when the thread ends,
+/// waiting until the caller's deadline; `busy` is released when the thread ends,
 /// however late. A queue whose export fails keeps its records.
 fn flush(
     config: &ObservabilityConfig,
     workspace_root: &Path,
     tag: &str,
     planned: Vec<Planned>,
-    timeout: Duration,
+    deadline: Instant,
     busy: Busy,
 ) -> Report {
     let indices: Vec<usize> = planned.iter().map(|p| p.index).collect();
+    if indices.is_empty() || Instant::now() >= deadline {
+        return Report {
+            pending: indices,
+            ..Report::default()
+        };
+    }
     let capacity = resolve_queue_capacity(config);
     let batch = resolve_batch_size(config);
     let flush_secs = resolve_flush_interval_secs(config);
@@ -381,9 +406,8 @@ fn flush(
         report.pending = indices;
         return report;
     }
-    let deadline = std::time::Instant::now() + timeout;
     while report.drained.len() + report.pending.len() < indices.len() {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let left = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left) {
             Ok((index, true)) => report.drained.push(index),
             Ok((index, false)) => report.pending.push(index),
@@ -459,6 +483,7 @@ mod tests {
         let key = dir.join("ingest.key");
         std::fs::write(&key, "k\n").unwrap();
         let raw = |endpoint: &str| RawExporterEntry {
+            max_batch_bytes: None,
             kind: "otlp".to_string(),
             endpoint: Some(endpoint.to_string()),
             headers_file: None,
@@ -533,7 +558,7 @@ mod tests {
             record,
             only,
             same_rule(rule),
-            T,
+            Instant::now() + T,
             busy,
         )
     }
@@ -596,6 +621,76 @@ mod tests {
         assert!(!queue_path(d.path(), TAG, 0).exists(), "the queue file was not touched");
         drop(busy);
         assert!(deliver(&cfg, d.path(), TAG, &record("r", "open"), None, same_rule("r"), T).is_ok());
+    }
+
+    #[test]
+    #[serial]
+    fn prune_only_delivery_commits_the_trim_that_removed_a_superseded_alert() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut cfg = config(root, &dead_endpoint(), &dead_endpoint());
+        cfg.queue_capacity = Some(2);
+        let path = queue_path(root, TAG, 0);
+        let queue = DurableQueue::open(path.clone(), 8);
+        for rule in ["resolved-rule", "other-a", "other-b"] {
+            queue
+                .push_durable(TelemetryEnvelope::new("h", record(rule, "open")))
+                .unwrap();
+        }
+        let resolve = || {
+            deliver(
+                &cfg,
+                root,
+                TAG,
+                &record("resolved-rule", "resolved"),
+                Some(&[]),
+                same_rule("resolved-rule"),
+                T,
+            )
+        };
+        let temporary = path.with_extension(format!("jsonl.tmp-{}", std::process::id()));
+        std::fs::create_dir(&temporary).unwrap();
+        assert!(resolve().is_err(), "a failed trim must leave the watchdog's delivery retryable");
+        assert_eq!(queue.peek_batch(8).len(), 3);
+        std::fs::remove_dir(temporary).unwrap();
+        assert_eq!(resolve().unwrap().delivery(), Delivery::Exported);
+        assert_eq!(queued(root, 0), ["other-a:open", "other-b:open"]);
+        assert_eq!(DurableQueue::open(path, 8).dropped_by_reason()["capacity_shrink"], 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn deliver_returns_a_retryable_error_while_a_peer_holds_the_queue_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let path = queue_path(d.path(), TAG, 0);
+        let lock =
+            crate::fs_util::FileLock::lock_exclusive(&path.with_extension("jsonl.lock")).unwrap();
+        let cfg = config(d.path(), &live_endpoint(), &dead_endpoint());
+        let alert = record("r", "open");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let result = deliver(
+                    &cfg,
+                    d.path(),
+                    TAG,
+                    &alert,
+                    None,
+                    same_rule("r"),
+                    Duration::from_millis(60),
+                );
+                tx.send(result).unwrap();
+            });
+            let result = rx.recv_timeout(Duration::from_secs(1));
+            drop(lock);
+            result
+        });
+        let error = result.expect("delivery waited for the peer").unwrap_err();
+        assert!(error.contains("queue delivery deadline expired"), "{error}");
+        assert!(!path.exists(), "the timed-out offer never reached the journal");
+        let retry = deliver(&cfg, d.path(), TAG, &alert, None, same_rule("r"), T).unwrap();
+        assert_eq!(retry.delivery(), Delivery::Exported);
     }
 
     #[test]

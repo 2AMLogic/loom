@@ -37,14 +37,13 @@
 # class of bug that shipped a dangling link in
 # `defaults/.claude/commands/loom/builder.md`, installed 3 directories
 # deeper than the template's own location, with no CI check to catch it).
-# Two files in this set — `defaults/.loom/CLAUDE.md` and
-# `defaults/.loom/AGENTS.md` — additionally get their `.loom/`- and
-# `.github/`-prefixed link *targets* rewritten at install time by
-# `localize_dotloom_doc_links()` (`loom-daemon/src/init/templates.rs`, issue
-# #5975 / PR #6001, already merged); NEEDS_LOCALIZE below mirrors that exact
-# transform so this script validates what actually ships, not the
-# pre-rewrite template text (which is intentionally still authored
-# repo-root-relative — see that function's own doc comment).
+# `defaults/.loom/CLAUDE.md` and `defaults/.loom/AGENTS.md` are checked the
+# same way, against the `.loom/` they are installed into, with NO rewrite of
+# their link targets: since #16398 the templates are authored with targets
+# relative to `.loom/` (`docs/x.md`, `../.github/x.md`) and installed byte
+# for byte, so a repo-root-relative target in either is a bug this flags
+# (it used to be papered over by mirroring the install-time rewrite that
+# #5975 added and #16398 removed).
 #
 # What it checks:
 #   For every git-tracked *.md file outside `defaults/` (plus the two
@@ -59,6 +58,10 @@
 #   directory), that's a dangling link. Text inside fenced code blocks
 #   (``` ... ```) is skipped, since those commonly show illustrative link
 #   syntax or example paths that are not meant to resolve.
+#
+#   A target may spell a filename space as "%20" (GitHub and browsers decode
+#   it), so that one escape is decoded to a space before the on-disk
+#   comparison (#16950). No other percent-escape is decoded.
 #
 #   Path resolution normalizes "." / ".." segments algebraically rather than
 #   relying on the OS to walk a literal path — a destination-aware target
@@ -79,6 +82,15 @@
 #   they are naturally out of scope here too (their real files live under
 #   `defaults/`, covered structurally above where applicable).
 #
+# Second check (#17340): split-prompt function cross-check. A role core
+# `defaults/.claude/commands/loom/<role>.md` whose code blocks call a shell
+# function that is defined ONLY in a sibling `<role>-*.md` fails at run time
+# with `<fn>: not found` (judge.md step 4 called `spec_reconcile`, defined only
+# in judge-reference.md). A sibling-defined function the core calls is flagged
+# unless the core defines it too, or carries a `# external-fn: <fn> - <trigger>`
+# comment naming the exceptional-state trigger and the explicit load
+# instruction at the call site.
+#
 # Usage:
 #   check-dangling-links.sh [ROOT]
 #     ROOT  Repository root to scan. Defaults to `git rev-parse
@@ -90,8 +102,11 @@
 #     NOT be flagged, and a valid link) plus the destination-aware
 #     `defaults/**` mode (a link that only resolves once rebased to its
 #     installed directory, and a `defaults/.loom/CLAUDE.md`-style fixture
-#     needing the localize-rewrite transform) — and asserts the checker
-#     discriminates correctly in both modes. Does not touch the real repo tree.
+#     whose root-relative link must be flagged and whose `.loom/`-relative
+#     links must resolve) plus a `%20`-spelled filename space (not flagged
+#     when the decoded file exists, still flagged when it does not) — and
+#     asserts the checker discriminates correctly in each. Does not touch
+#     the real repo tree.
 #
 # Exit codes: 0 = clean (or self-test passed); 1 = dangling link(s) found (or
 # self-test failed) — details printed to stderr as `file:line`.
@@ -139,14 +154,8 @@ normalize_path() {
 #                 `dirname "$relfile"` — used for the `defaults/**`
 #                 destination-aware mode, where the file's installed
 #                 directory differs from its location in this source repo.
-#   localize      "1" to apply the same `](.loom/` -> `](` and
-#                 `](.github/` -> `](../.github/` link-target rewrite that
-#                 `localize_dotloom_doc_links()` (loom-daemon/src/init/templates.rs)
-#                 applies at install time, before extracting link targets —
-#                 for the two files that transform actually runs on
-#                 (`defaults/.loom/CLAUDE.md`, `defaults/.loom/AGENTS.md`).
 check_file() {
-  local root="$1" relfile="$2" dir_override="${3:-}" localize="${4:-0}"
+  local root="$1" relfile="$2" dir_override="${3:-}"
   local f="$root/$relfile"
   local dir fail=0
   if [[ -n "$dir_override" ]]; then
@@ -161,13 +170,11 @@ check_file() {
   # "lineno<TAB>target" for every "](target)" match on a line that is not
   # inside a fenced code block (``` or ~~~ toggles fence state, mirroring
   # GitHub's own fencing rule of "any line starting with the fence marker,
-  # ignoring leading whitespace"). `localize` runs the install-time link
-  # rewrite through `sed` first so line numbers still match the source file
-  # (the rewrite never changes line count, only `](...)` targets).
+  # ignoring leading whitespace").
   while IFS=$'\t' read -r lineno target; do
     [[ -z "$lineno" ]] && continue
 
-    local path_part resolved
+    local path_part decoded resolved
     case "$target" in
       http://* | https://* | mailto:* | "#"*) continue ;;
     esac
@@ -187,7 +194,13 @@ check_file() {
     # "ftp://") not covered by the case above.
     [[ "$path_part" == *"://"* ]] && continue
 
-    resolved="$(normalize_path "${dir}/${path_part}")"
+    # A Markdown destination may spell a filename space as "%20" (#16950):
+    # GitHub and browsers decode it before touching the filesystem, so the
+    # comparison uses the decoded path — the same one-escape decode #16924
+    # specified for the resync migration's link scan. Nothing else is decoded.
+    decoded="${path_part//%20/ }"
+
+    resolved="$(normalize_path "${dir}/${decoded}")"
 
     # `.claude/commands/loom/` only exists on disk as a gitignored, dogfood-
     # only symlink in this repo's own PRIMARY checkout (`scripts/install/
@@ -212,11 +225,7 @@ check_file() {
       fail=1
     fi
   done < <(
-    if [[ "$localize" == "1" ]]; then
-      sed -e 's/\](\.loom\//](/g' -e 's/\](\.github\//](..\/.github\//g' "$f"
-    else
-      cat "$f"
-    fi | awk '
+    awk '
     BEGIN { infence = 0 }
     {
       line = $0
@@ -229,7 +238,8 @@ check_file() {
         s = substr(s, RSTART + RLENGTH)
       }
     }
-  ')
+  ' "$f"
+  )
 
   return $fail
 }
@@ -362,31 +372,42 @@ EOF
   fi
 
   # --- Case 2: a `defaults/.loom/CLAUDE.md`-shaped fixture — a
-  # repo-root-relative `](.loom/docs/...)` link that is WRONG if resolved
-  # literally against the installed `.loom/` directory (localize=0), but
-  # correct once the localize-rewrite (localize=1) strips the `.loom/`
-  # prefix, mirroring `localize_dotloom_doc_links()`.
+  # repo-root-relative `](.loom/docs/...)` link is WRONG resolved against
+  # the installed `.loom/` directory, and nothing rewrites it at install time
+  # any more (#16398: the templates are authored with link targets relative
+  # to `.loom/`), so the checker must flag it rather than paper over it. The
+  # authored form, `](docs/...)`, resolves.
   mkdir -p "$tmp/installed/.loom/docs"
   echo "# Daemon reference" >"$tmp/installed/.loom/docs/daemon-reference.md"
 
   cat >"$tmp/claude-md-fixture.md" <<'EOF'
-# CLAUDE.md fixture
+# CLAUDE.md fixture, root-relative (wrong)
 
 See [daemon-reference](.loom/docs/daemon-reference.md).
 EOF
 
-  echo "check-dangling-links --self-test (installed-destination mode): asserting the .loom/CLAUDE.md-style link is dangling without the localize rewrite, but resolves with it..."
-  if check_file "$tmp/installed" "../claude-md-fixture.md" ".loom" 0 >/dev/null 2>&1; then
-    echo "SELF-TEST FAIL: expected the un-localized link to be flagged as dangling" >&2
+  echo "check-dangling-links --self-test (installed-destination mode): asserting a root-relative .loom/docs link in a .loom/CLAUDE.md-shaped file is flagged..."
+  if check_file "$tmp/installed" "../claude-md-fixture.md" ".loom" >/dev/null 2>&1; then
+    echo "SELF-TEST FAIL: expected the root-relative link to be flagged as dangling" >&2
     self_test_fail=1
   else
-    echo "  ok: un-localized link correctly flagged as dangling"
+    echo "  ok: root-relative link correctly flagged as dangling"
   fi
-  if ! check_file "$tmp/installed" "../claude-md-fixture.md" ".loom" 1 >/dev/null 2>&1; then
-    echo "SELF-TEST FAIL: expected the localize-rewritten link to resolve cleanly" >&2
+
+  cat >"$tmp/claude-md-fixture.md" <<'EOF'
+# CLAUDE.md fixture, authored for .loom/ (right)
+
+See [daemon-reference](docs/daemon-reference.md) and [config](../.github/CONFIGURATION.md).
+EOF
+  mkdir -p "$tmp/installed/.github"
+  echo "# Configuration" >"$tmp/installed/.github/CONFIGURATION.md"
+
+  echo "check-dangling-links --self-test (installed-destination mode): asserting the authored .loom/-relative links resolve cleanly..."
+  if ! check_file "$tmp/installed" "../claude-md-fixture.md" ".loom" >/dev/null 2>&1; then
+    echo "SELF-TEST FAIL: expected the .loom/-relative links to resolve cleanly" >&2
     self_test_fail=1
   else
-    echo "  ok: localize-rewritten link correctly resolves"
+    echo "  ok: .loom/-relative links correctly resolve"
   fi
 
   if [[ "$self_test_fail" -ne 0 ]]; then
@@ -399,12 +420,128 @@ EOF
   return 0
 }
 
+# --- Self-test: percent-encoded space in the link target --------------------
+# Regression-tests issue #16950: a "%20"-spelled filename space must resolve
+# when the decoded file exists, and must still be flagged when it does not.
+run_self_test_percent_encoded_space() {
+  local tmp
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' RETURN
+
+  local self_test_fail=0
+
+  mkdir -p "$tmp/.loom/roles"
+  echo "# Team" >"$tmp/.loom/roles/Team Reviewer.md"
+
+  cat >"$tmp/README.md" <<'EOF'
+# Fixture
+
+A link that spells the filename space as %20: [Reviewer](.loom/roles/Team%20Reviewer.md#team).
+EOF
+
+  echo "check-dangling-links --self-test (percent-encoded space): asserting a %20 link to an existing file is NOT flagged..."
+  local out
+  if out="$(check_file "$tmp" "README.md" 2>&1)"; then
+    echo "  ok: %20 link to an existing file correctly NOT flagged"
+  else
+    echo "SELF-TEST FAIL: a %20 link to an existing file was flagged as dangling: $out" >&2
+    self_test_fail=1
+  fi
+
+  cat >"$tmp/README.md" <<'EOF'
+# Fixture
+
+A %20 link to a file that does not exist: [Gone](.loom/roles/Missing%20Role.md).
+EOF
+
+  echo "check-dangling-links --self-test (percent-encoded space): asserting a %20 link to a missing file is still flagged..."
+  if out="$(check_file "$tmp" "README.md" 2>&1)"; then
+    echo "SELF-TEST FAIL: expected the %20 link to a missing file to be flagged as dangling" >&2
+    self_test_fail=1
+  elif [[ "$out" == *"links '.loom/roles/Missing%20Role.md'"* ]]; then
+    echo "  ok: %20 link to a missing file correctly flagged"
+  else
+    echo "SELF-TEST FAIL: unexpected report: $out" >&2
+    self_test_fail=1
+  fi
+
+  if [[ "$self_test_fail" -ne 0 ]]; then
+    echo "" >&2
+    echo "check-dangling-links --self-test (percent-encoded space): FAIL." >&2
+    return 1
+  fi
+
+  echo "check-dangling-links --self-test (percent-encoded space): OK."
+  return 0
+}
+
+# --- Split-prompt function cross-check (#17340) --------------------------------
+# check_core_function_defs ROOT: for each `<dir>/<role>.md` with siblings
+# `<dir>/<role>-*.md` under defaults/.claude/commands/loom, flag a function
+# defined (`name() {` at line start) only in a sibling yet called in the core's
+# fenced code with no core definition and no `# external-fn: <name>` marker.
+check_core_function_defs() {
+  local root="$1" dir core base sib name rc=0 defs_sib calls
+  dir="$root/defaults/.claude/commands/loom"
+  [[ -d "$dir" ]] || return 0
+  for core in "$dir"/*.md; do
+    base="${core%.md}"
+    [[ "${core##*/}" == *-*.md ]] && continue
+    for sib in "$base"-*.md; do
+      [[ -f "$sib" ]] || continue
+      defs_sib="$(grep -oE '^[a-z_][a-z0-9_]*\(\) \{$' "$sib" | sed 's/() {$//' || true)"
+      while IFS= read -r name; do
+        [[ -n "$name" ]] || continue
+        grep -qE "^${name}\(\) \{\$" "$core" && continue
+        grep -qE "^# external-fn: ${name}( |\$)" "$core" && continue
+        # a call = the name at a command position inside a fenced block
+        calls="$(awk -v n="$name" '
+          /^```/ { f = !f; next }
+          f && $0 ~ "(^|[ |;(\"$])" n "([ ;)\"]|$)" && $0 !~ /^[[:space:]]*#/ { print FNR }
+        ' "$core" | head -1)"
+        if [[ -n "$calls" ]]; then
+          echo "${core#"$root"/}:${calls}: calls \`${name}\`, defined only in ${sib#"$root"/} — define it in the core or add a \`# external-fn: ${name} - <trigger>\` load instruction" >&2
+          rc=1
+        fi
+      done <<<"$defs_sib"
+    done
+  done
+  return "$rc"
+}
+
+run_self_test_core_function_defs() {
+  local tmp rc=0 d
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' RETURN
+  # A dashed directory in the ROOT path must not make the core look like a sibling.
+  d="$tmp/dashed-root/defaults/.claude/commands/loom"
+  mkdir -p "$d"
+  printf '%s\n' '# core' '```bash' 'echo x | helper_fn' '```' >"$d/r.md"
+  printf '%s\n' '# sib' '```bash' 'helper_fn() {' '  :' '}' '```' >"$d/r-reference.md"
+  echo "check-dangling-links --self-test (function cross-check): asserting a sibling-only function called by the core is flagged..."
+  if check_core_function_defs "$tmp/dashed-root" 2>/dev/null; then
+    echo "  FAIL: sibling-only call was not flagged" >&2; rc=1
+  fi
+  printf '%s\n' '# core' '```bash' '# external-fn: helper_fn - only on trigger X; load r-reference.md first' 'echo x | helper_fn' '```' >"$d/r.md"
+  echo "check-dangling-links --self-test (function cross-check): asserting an external-fn marker is accepted..."
+  check_core_function_defs "$tmp/dashed-root" 2>/dev/null || { echo "  FAIL: marked call was flagged" >&2; rc=1; }
+  printf '%s\n' '# core' '```bash' 'helper_fn() {' '  :' '}' 'echo x | helper_fn' '```' >"$d/r.md"
+  echo "check-dangling-links --self-test (function cross-check): asserting a core-defined function is accepted..."
+  check_core_function_defs "$tmp/dashed-root" 2>/dev/null || { echo "  FAIL: core-defined call was flagged" >&2; rc=1; }
+  if [[ "$rc" -eq 0 ]]; then echo "check-dangling-links --self-test (function cross-check): OK."; else echo "check-dangling-links --self-test (function cross-check): FAIL." >&2; fi
+  return "$rc"
+}
+
 # --- Entry point -------------------------------------------------------------
 if [[ "${1:-}" == "--self-test" ]]; then
   self_test_status=0
   run_self_test || self_test_status=1
   echo ""
   run_self_test_installed_destination_mode || self_test_status=1
+  echo ""
+  run_self_test_percent_encoded_space || self_test_status=1
+  echo ""
+  run_self_test_core_function_defs || self_test_status=1
   exit "$self_test_status"
 fi
 
@@ -430,13 +567,6 @@ SKIP_PREFIXES=("defaults/")
 # "defaults/" prefix strip (no rename) — opted INTO the destination-aware
 # check below instead of being skipped. See the header comment.
 DIRECT_MAP_PREFIXES=("defaults/.loom/" "defaults/.claude/" "defaults/.github/")
-
-# The two files that get `localize_dotloom_doc_links()` applied to their
-# link targets at install time (loom-daemon/src/init/templates.rs, #5975 /
-# PR #6001) — see the header comment.
-needs_localize() {
-  [[ "$1" == "defaults/.loom/CLAUDE.md" || "$1" == "defaults/.loom/AGENTS.md" ]]
-}
 
 is_skipped() {
   local relfile="$1" prefix
@@ -467,16 +597,16 @@ while IFS= read -r -d '' relfile; do
     # Installed path = "defaults/" stripped (the mapped subtrees rename
     # nothing beyond that — see DIRECT_MAP_PREFIXES above).
     installed_relfile="${relfile#defaults/}"
-    localize_flag=0
-    needs_localize "$relfile" && localize_flag=1
     files_checked=$((files_checked + 1))
-    check_file "$ROOT" "$relfile" "$(dirname "$installed_relfile")" "$localize_flag" || overall_fail=1
+    check_file "$ROOT" "$relfile" "$(dirname "$installed_relfile")" || overall_fail=1
     continue
   fi
   is_skipped "$relfile" && continue
   files_checked=$((files_checked + 1))
   check_file "$ROOT" "$relfile" || overall_fail=1
 done < <(cd "$ROOT" && git ls-files -z -- '*.md')
+
+check_core_function_defs "$ROOT" || overall_fail=1
 
 if [[ "$overall_fail" -ne 0 ]]; then
   {

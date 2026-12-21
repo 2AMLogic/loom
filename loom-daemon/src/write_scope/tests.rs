@@ -121,6 +121,7 @@ fn run(
         &Inputs {
             target: t,
             explicit,
+            attended_explicit: false,
             origin,
             managed: &m,
         },
@@ -157,6 +158,71 @@ fn an_unmanaged_repo_is_refused_even_with_write_access() {
         matches!(&v, Verdict::Deny(w) if w.contains("not a repository this installation manages"))
     );
     assert_eq!(p.calls.get(), 0);
+}
+
+#[test]
+fn an_attended_explicit_repo_is_allowed_when_writable_even_if_unmanaged() {
+    let m = |_: &str| false;
+    let writable = FakeProbe::new(Permission::Write);
+    let v = decide(
+        &Inputs {
+            target: target("2AMLogic/sg13g2-opamp"),
+            explicit: true,
+            attended_explicit: true,
+            origin: Some("2AMLogic/2am"),
+            managed: &m,
+        },
+        &writable,
+    );
+    assert_eq!(v, Verdict::Allow("2AMLogic/sg13g2-opamp".into()));
+    assert_eq!(writable.calls.get(), 1);
+
+    // Public repo without WRITE permission still fails closed under rule 3.
+    let read_only = FakeProbe::new(Permission::Insufficient("repository role `pull`".into()));
+    let denied = decide(
+        &Inputs {
+            target: target("someone/public-repo"),
+            explicit: true,
+            attended_explicit: true,
+            origin: Some("2AMLogic/2am"),
+            managed: &m,
+        },
+        &read_only,
+    );
+    assert!(
+        matches!(denied, Verdict::Deny(ref w) if w.contains("cannot write")),
+        "{denied:?}"
+    );
+
+    // Without an explicit `--repo`, attended_explicit does NOT waive origin or managed rules.
+    let implicit = decide(
+        &Inputs {
+            target: target("2AMLogic/sg13g2-opamp"),
+            explicit: false,
+            attended_explicit: true,
+            origin: Some("2AMLogic/2am"),
+            managed: &m,
+        },
+        &writable,
+    );
+    assert!(
+        matches!(implicit, Verdict::Deny(ref w) if w.contains("not its origin")),
+        "{implicit:?}"
+    );
+    let implicit_same_origin_unmanaged = decide(
+        &Inputs {
+            target: target("2AMLogic/2am"),
+            explicit: false,
+            attended_explicit: true,
+            origin: Some("2AMLogic/2am"),
+            managed: &m,
+        },
+        &writable,
+    );
+    assert!(
+        matches!(implicit_same_origin_unmanaged, Verdict::Deny(ref w) if w.contains("not a repository this installation manages")),
+        "{implicit_same_origin_unmanaged:?}"
+    );
 }
 
 #[test]
@@ -228,6 +294,40 @@ fn a_fork_checkout_with_an_upstream_remote_is_refused() {
         why.contains("acme/widgets") && why.contains("not its origin me/widgets"),
         "{why}"
     );
+}
+
+#[test]
+fn an_unqualified_read_names_the_repository_gh_resolves_from_the_checkout() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    git(
+        dir.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/me/widgets.git",
+        ],
+    );
+    git(
+        dir.path(),
+        &[
+            "remote",
+            "add",
+            "upstream",
+            "https://github.com/acme/widgets.git",
+        ],
+    );
+    // `upstream` outranks `origin`, as it does for gh itself.
+    assert_eq!(read_target_in(dir.path(), None).as_deref(), Some("acme/widgets"));
+    // The repository gh is handed wins over every remote.
+    assert_eq!(
+        read_target_in(dir.path(), Some("github.com/other/place")).as_deref(),
+        Some("other/place")
+    );
+    // A directory that is not a checkout has no target.
+    let bare = tempfile::tempdir().unwrap();
+    assert_eq!(read_target_in(bare.path(), None), None);
 }
 
 #[test]
@@ -522,7 +622,6 @@ pub(super) fn seed_disk_for(
     write: bool,
     age: std::time::Duration,
 ) {
-    use std::io::Write as _;
     let dir = probe::cache_dir();
     assert!(crate::forge_etag_store::private_dir(&dir, true));
     let key = probe::cache_key(key_dir, scope, repo).expect("a keyed scope");
@@ -533,10 +632,15 @@ pub(super) fn seed_disk_for(
         .saturating_sub(age.as_secs());
     let body = serde_json::json!({"write": write, "detail": "seeded", "at": at}).to_string();
     let path = dir.join(format!("{key}.json"));
-    // Re-seeding replaces the entry (the file is created exclusively).
-    let _ = std::fs::remove_file(&path);
-    let mut f = crate::forge_etag_store::create_private_file(&path).unwrap();
-    f.write_all(body.as_bytes()).unwrap();
+    crate::fs_util::write_atomic(
+        &path,
+        body.as_bytes(),
+        crate::fs_util::AtomicOpts {
+            private: true,
+            sync_dir: false,
+        },
+    )
+    .unwrap();
 }
 
 #[test]
@@ -567,6 +671,214 @@ fn an_unanswerable_reprobe_keeps_a_recent_write_but_not_an_old_one() {
     std::env::remove_var("LOOM_WRITE_SCOPE_CACHE_DIR");
 }
 
+#[test]
+#[serial_test::serial(write_scope_cache)]
+fn the_attended_waiver_needs_a_live_write_not_a_cached_or_graced_one() {
+    let dir = tempfile::tempdir().unwrap();
+    std::env::remove_var("LOOM_WRITE_SCOPE_TTL_SECS");
+    std::env::set_var("LOOM_WRITE_SCOPE_CACHE_DIR", dir.path().join("g"));
+    probe::clear_memory();
+    let key_dir = Some(dir.path().join("cred-g"));
+    let hour = std::time::Duration::from_secs(3600);
+    let m = |_: &str| false;
+    let decide_with = |cached: &probe::Cached<FakeProbe>, attended: bool| {
+        decide(
+            &Inputs {
+                target: target("acme/unmanaged"),
+                explicit: true,
+                attended_explicit: attended,
+                origin: Some("2AMLogic/2am"),
+                managed: &m,
+            },
+            cached,
+        )
+    };
+    // A warm WRITE (two hours old) with a currently inconclusive probe: the
+    // normal path keeps the grace, the waiver path refuses.
+    seed_disk(key_dir.as_deref(), "acme/unmanaged", true, 2 * hour);
+    let down = probe::Cached {
+        inner: FakeProbe::new(Permission::Unknown("HTTP 502".into())),
+        key_dir: key_dir.clone(),
+    };
+    assert!(matches!(decide_with(&down, true), Verdict::Deny(_)));
+    // A fresh cached WRITE is not trusted either: the live probe answers.
+    probe::clear_memory();
+    seed_disk(key_dir.as_deref(), "acme/unmanaged", true, std::time::Duration::ZERO);
+    let revoked = probe::Cached {
+        inner: FakeProbe::new(Permission::Insufficient("repository role `pull`".into())),
+        key_dir: key_dir.clone(),
+    };
+    assert!(matches!(decide_with(&revoked, true), Verdict::Deny(_)));
+    assert_eq!(revoked.inner.calls.get(), 1, "the live probe ran");
+    // A live WRITE passes.
+    probe::clear_memory();
+    let ok = probe::Cached {
+        inner: FakeProbe::new(Permission::Write),
+        key_dir,
+    };
+    assert_eq!(decide_with(&ok, true), Verdict::Allow("acme/unmanaged".into()));
+    std::env::remove_var("LOOM_WRITE_SCOPE_CACHE_DIR");
+}
+
+/// Restores what the #17002 tests mutate — the process `TMPDIR` and this
+/// thread's pinned cache root — when dropped, on a failed assertion too: a
+/// leaked `TMPDIR` names a directory that no longer exists, and the next test
+/// in the same process could not create a temp directory of its own.
+struct TmpdirRestore(Option<std::ffi::OsString>);
+
+impl TmpdirRestore {
+    fn hold() -> Self {
+        Self(std::env::var_os("TMPDIR"))
+    }
+}
+
+impl Drop for TmpdirRestore {
+    fn drop(&mut self) {
+        probe::set_test_cache_root(None);
+        match &self.0 {
+            Some(v) => std::env::set_var("TMPDIR", v),
+            None => std::env::remove_var("TMPDIR"),
+        }
+    }
+}
+
+/// A real per-dispatch `TMPDIR`, as both spawners give a session.
+fn dispatch_tmpdir(root: &Path, name: &str) -> PathBuf {
+    let dir = root.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// #17002: a dispatched session gets a private `TMPDIR` that is reclaimed
+/// with it, so a WRITE the earlier dispatch verified was buried under that
+/// dispatch's `TMPDIR`, and the next one — whose probe cannot answer because
+/// the installation REST quota is exhausted — had nothing to stand on. The
+/// default cache directory lives at the host-wide temp root instead: under
+/// another `TMPDIR`, with a cold memory cache, the remembered WRITE still
+/// answers for the credential that verified it, and only for it.
+#[test]
+#[serial_test::serial(write_scope_cache)]
+fn a_write_remembered_under_another_tmpdir_covers_an_unanswerable_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let _restore = TmpdirRestore::hold();
+    std::env::remove_var("LOOM_WRITE_SCOPE_CACHE_DIR");
+    std::env::remove_var("LOOM_WRITE_SCOPE_TTL_SECS");
+    let host = dir.path().join("host");
+    probe::set_test_cache_root(Some(host.clone()));
+    probe::clear_memory();
+    let hour = std::time::Duration::from_secs(3600);
+    let writer = dir.path().join("cred-writer");
+
+    // The earlier dispatch, under its own `TMPDIR`: WRITE verified two hours
+    // ago — past the TTL, inside the 24 h grace.
+    std::env::set_var("TMPDIR", dispatch_tmpdir(dir.path(), "tmp-earlier-dispatch"));
+    seed_disk_for(Some(&writer), &probe::CacheScope::GitHub, "acme/outage", true, 2 * hour);
+
+    // This dispatch: another `TMPDIR`, a cold memory cache, and a probe that
+    // cannot answer (the installation listing refused for quota).
+    std::env::set_var("TMPDIR", dispatch_tmpdir(dir.path(), "tmp-this-dispatch"));
+    probe::clear_memory();
+    let cannot_answer = || {
+        FakeProbe::new(Permission::Unknown(
+            "installation snapshot unavailable and the repository role is not WRITE".into(),
+        ))
+    };
+    let down = probe::Cached {
+        inner: cannot_answer(),
+        key_dir: Some(writer.clone()),
+    };
+    assert_eq!(down.permission("acme/outage"), Permission::Write);
+    assert_eq!(
+        probe::cache_dir(),
+        host.join("loom-write-scope"),
+        "the directory does not move with a session's TMPDIR"
+    );
+    // Only the credential that verified it is covered.
+    let other = probe::Cached {
+        inner: cannot_answer(),
+        key_dir: Some(dir.path().join("cred-other")),
+    };
+    assert!(matches!(other.permission("acme/outage"), Permission::Unknown(_)));
+    // A live quota that answers "no" is never overridden by an earlier yes.
+    probe::clear_memory();
+    let revoked = probe::Cached {
+        inner: FakeProbe::new(Permission::Insufficient("repository role `pull`".into())),
+        key_dir: Some(writer),
+    };
+    assert!(matches!(revoked.permission("acme/outage"), Permission::Insufficient(_)));
+}
+
+/// #17002, through the real probe: the earlier dispatch verified WRITE from
+/// the installation listing. Two hours on, that listing is refused for quota
+/// and `repos/<nwo>` serves the all-`false` role an App token always gets,
+/// so nothing can answer. Under another `TMPDIR` the WRITE the earlier
+/// dispatch remembered still stands in.
+#[test]
+#[serial_test::serial(write_scope_cache)]
+fn an_exhausted_installation_quota_is_ridden_out_on_an_earlier_dispatches_write() {
+    use crate::forge_repo_facts::installation::tests::{page, Listing};
+    use crate::forge_repo_facts::test_support::Env;
+    use crate::rate_limit_breaker::{RateLimitBreakerConfig, SharedRateLimitBreaker};
+
+    let env = Env::new(&[]);
+    let fake = Listing::new(env.tmp.path());
+    fake.set("page1", &page(1, &[(1, "acme/outage", true)]));
+    let _restore = TmpdirRestore::hold();
+    std::env::remove_var("LOOM_WRITE_SCOPE_CACHE_DIR");
+    std::env::remove_var("LOOM_WRITE_SCOPE_TTL_SECS");
+    probe::set_test_cache_root(Some(env.tmp.path().join("host")));
+    probe::clear_memory();
+    let cfg = env.tmp.path().join("cfg-writer");
+    let cached = probe::Cached {
+        inner: probe::GhProbe::new(fake.gh.clone(), Some(cfg.clone())),
+        key_dir: Some(cfg.clone()),
+    };
+    let breaker = std::sync::Arc::new(SharedRateLimitBreaker::new(RateLimitBreakerConfig {
+        enabled: true,
+        ..RateLimitBreakerConfig::default()
+    }));
+    crate::rate_limit_breaker::with_test_global(breaker, || {
+        // The earlier dispatch, under its own `TMPDIR`: the listing names it.
+        std::env::set_var("TMPDIR", dispatch_tmpdir(env.tmp.path(), "tmp-earlier-dispatch"));
+        assert_eq!(cached.permission("acme/outage"), Permission::Write);
+        assert_eq!(fake.listing_calls(), 1, "{:?}", fake.calls());
+
+        // Two hours on: the snapshot is stale, the entry is past its TTL...
+        crate::forge_repo_facts::test_support::advance_clock(2 * 3600);
+        let key = probe::cache_key(Some(&cfg), &cached.cache_scope(), "acme/outage").unwrap();
+        let two_hours_ago = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            - 2 * 3600;
+        let aged =
+            serde_json::json!({"write": true, "detail": "", "at": two_hours_ago, "cred": ""});
+        std::fs::write(probe::cache_dir().join(format!("{key}.json")), aged.to_string()).unwrap();
+        // ...and the installation's REST quota is exhausted, while
+        // `repos/<nwo>` serves the all-`false` role an App token always gets.
+        fake.set("mode", "limited");
+        fake.set("reset", &(chrono::Utc::now().timestamp() + 1800).to_string());
+        fake.set(
+            "repo",
+            r#"{"admin":false,"maintain":false,"push":false,"triage":false,"pull":false}"#,
+        );
+
+        // This dispatch: another `TMPDIR`, a cold memory cache.
+        std::env::set_var("TMPDIR", dispatch_tmpdir(env.tmp.path(), "tmp-this-dispatch"));
+        probe::clear_memory();
+        assert_eq!(cached.permission("acme/outage"), Permission::Write);
+        assert_eq!(fake.listing_calls(), 2, "it did ask the exhausted listing: {:?}", fake.calls());
+
+        // Only the credential that verified it is covered.
+        let other_cfg = env.tmp.path().join("cfg-other");
+        let other = probe::Cached {
+            inner: probe::GhProbe::new(fake.gh.clone(), Some(other_cfg.clone())),
+            key_dir: Some(other_cfg),
+        };
+        assert!(matches!(other.permission("acme/outage"), Permission::Unknown(_)));
+    });
+}
+
 // ---- structural: every daemon write path is scoped -------------------------
 
 /// How a reviewed file's forge writes are scoped.
@@ -575,12 +887,15 @@ enum Scope {
     Gated,
     /// Reached only through the named file, which is `Gated`.
     Via(&'static str, &'static str),
+    /// Shared executor whose callers own the scope check. Each write caller is
+    /// inventoried independently because the callers' authority differs.
+    ViaCallers(&'static [&'static str]),
     /// A CLI verb whose only caller is the named shell script, which vets
     /// the repo with `loom_write_repo` and passes it as `--repo`.
     ShellVetted(&'static str),
     /// A CLI verb whose target is `git remote get-url origin` or an explicit
-    /// `--repo` from its caller, never gh's base-repo resolution; the file
-    /// named must keep resolving origin first.
+    /// `--repo` from its caller. The named CLI must delegate to the shared
+    /// resolver, which checks origin before falling back to `gh repo view`.
     OriginResolved(&'static str),
     /// An operator-run verb with an explicit, configured target, never run by
     /// an autonomous path. Not write-scoped yet; listed so the gap is visible.
@@ -596,12 +911,16 @@ enum Scope {
 /// managed-repo + WRITE check.
 #[test]
 fn daemon_write_paths_are_scoped() {
-    use Scope::{Gated, NotAWrite, OperatorOnly, OriginResolved, ShellVetted, Via};
+    use Scope::{Gated, NotAWrite, OperatorOnly, OriginResolved, ShellVetted, Via, ViaCallers};
     const PASS: &str = "claim_reconciliation/pass_loop.rs";
     const DISPATCH: &str = "sweep_registry/private_dispatch.rs";
     let reviewed: &[(&str, Scope)] = &[
         (PASS, Gated),
         ("claim_reconciliation.rs", Via(PASS, "reclaim + anchor passes")),
+        (
+            "claim_reconciliation/curating_reclaim.rs",
+            Via(PASS, "Curator claim recovery: label release and re-curation comment (#14816)"),
+        ),
         ("claim_reconciliation/verdict_invalidation.rs", Via(PASS, "verdict pass")),
         (
             "claim_reconciliation/unanchored_verdict.rs",
@@ -620,6 +939,10 @@ fn daemon_write_paths_are_scoped() {
         ),
         ("claim_reconciliation/pass_loop/building_heal.rs", Via(PASS, "heal pass")),
         (
+            "claim_reconciliation/pass_loop/merge_observation.rs",
+            Via(PASS, "merge-observation pass: issue close, label strip and audit comments (#14902)"),
+        ),
+        (
             "claim_reconciliation/ci_gate_recovery.rs",
             Via(PASS, "CI-gate recovery pass: audit comment + label swap"),
         ),
@@ -627,8 +950,17 @@ fn daemon_write_paths_are_scoped() {
             "claim_reconciliation/orphan_stack.rs",
             Via(
                 PASS,
-                "orphan-stack pass (#12760): base retarget PATCH, conflict label, flag \
-                 comment; its scratch-worktree push (orphan_stack_git.rs) rides the same gate",
+                "orphan-stack pass (#12760): conflict label add/remove; its scratch-worktree \
+                 push (orphan_stack_git.rs) rides the same gate",
+            ),
+        ),
+        (
+            "claim_reconciliation/stack_reconcile.rs",
+            Via(
+                PASS,
+                "stack passes (#12760, #14903): the base retarget PATCH and comment POST both \
+                 orphan_stack and merged_stack share; their scratch-worktree pushes \
+                 (orphan_stack_git.rs) ride the same gate",
             ),
         ),
         (
@@ -669,11 +1001,14 @@ fn daemon_write_paths_are_scoped() {
         ),
         ("role_runner/roster.rs", Gated),
         ("dep_classify/forge.rs", OriginResolved("dep_classify/cli.rs")),
-        ("cli/notify_cleared_blockers.rs", ShellVetted("merge-pr.sh")),
+        ("cli/notify_cleared_blockers.rs", Gated),
         (DISPATCH, Gated),
         ("work_finder/pool_preflight.rs", Gated),
         ("intake_reconcile.rs", Gated),
         ("epic_supervisor.rs", Gated),
+        ("step_dispatch/review_lane_park.rs", Gated),
+        // #17167: the thrash bound's Doctor-cycle-cap comment, behind gate_repo_with.
+        ("step_dispatch/review_thrash.rs", Gated),
         ("intake_reconcile/singleton.rs", Gated),
         (
             "intake_reconcile/demote.rs",
@@ -749,6 +1084,16 @@ fn daemon_write_paths_are_scoped() {
             "script_helpers/validate_phase_curator.rs",
             Via(DISPATCH, "curator recovery split out of validate_phase.rs; runs inside a dispatched sweep"),
         ),
+        (
+            "script_helpers/gh_route.rs",
+            ViaCallers(&[
+                "cli/forge_verdict_cmd.rs",
+                "cli/notify_cleared_blockers.rs",
+                "dep_classify/forge.rs",
+                "script_helpers/validate_phase.rs",
+                "script_helpers/validate_phase_curator.rs",
+            ]),
+        ),
         ("forge_rerun.rs", Gated),
         (
             "forge_create_issue.rs",
@@ -808,7 +1153,9 @@ fn daemon_write_paths_are_scoped() {
             ),
         ),
         ("cli/forge_action.rs", Gated),
+        ("cli/guide_docs_pr.rs", Gated),
         ("cli/forge_verdict_cmd.rs", ShellVetted("post-verdict.sh")),
+        ("cli/forge_verdict_cmd/held_review.rs", Gated),
         ("role_runner/launch.rs", Gated),
         // #10832: gives back the claim label a role run a roll could not
         // resume had taken; `release_claim` gates on the root itself.
@@ -819,13 +1166,28 @@ fn daemon_write_paths_are_scoped() {
         ),
         ("operator_decision/cli.rs", Gated),
         ("cli/labels_migrate.rs", Gated),
-        (
-            "cli/labels_migrate_holds.rs",
-            Via("cli/labels_migrate.rs", "labels migrate --holds, gated by its write_gate"),
-        ),
         ("cli/curation_complete.rs", Gated),
         ("cli/labels_undeclared.rs", Gated),
         ("cli/pr_lease.rs", Gated),
+        (
+            "cli/pr_lease/backstop.rs",
+            Via(
+                "cli/pr_lease.rs",
+                "per-head no-change operator hold label POST/DELETE and `backstop-clear` (#15967): \
+                 `Gh::{add_label,remove_label}` write only to `Gh::write_repo`, vetted by \
+                 `pr_lease::write_target` (`may_write_from`) at every `Gh` construction",
+            ),
+        ),
+        (
+            "cli/pr_lease/cancelled_ci.rs",
+            Via(
+                "cli/pr_lease.rs",
+                "cancelled-check rerun, PR-body park record and note POSTs (#17037): every write \
+                 builds its repo from `Gh::write_repo` (never `{owner}/{repo}` placeholders), \
+                 vetted by `pr_lease::write_target` (`may_write_from`) at every `Gh` \
+                 construction, and returns without a forge call when that vetting refused",
+            ),
+        ),
         ("cli/lease_release.rs", Gated),
         (
             "fleet/drain_reset.rs",
@@ -861,16 +1223,8 @@ fn daemon_write_paths_are_scoped() {
             NotAWrite("reads the forge and runs local git; only its test names git's `-X theirs`"),
         ),
         (
-            "gh_invocation/accounting.rs",
-            NotAWrite("classifies an invocation's argv for call accounting, runs none"),
-        ),
-        (
             "gh_invocation/affinity.rs",
             NotAWrite("derives a read's routing key from argv; only its tests name `--method`"),
-        ),
-        (
-            "gh_invocation/cwd_route.rs",
-            NotAWrite("classifies an invocation's argv to refuse mutations a reader route, runs none"),
         ),
         (
             "gh_invocation/api_kind.rs",
@@ -908,6 +1262,14 @@ fn daemon_write_paths_are_scoped() {
             NotAWrite("classifies an agent gh argv for pick.decision, runs none"),
         ),
         (
+            "forge_cmd/passthrough_output.rs",
+            NotAWrite("reads issue/PR state with gh view and records the observed changes in the local trace journal"),
+        ),
+        (
+            "telemetry/trace/journal/forge_output.rs",
+            NotAWrite("parses gh arguments and records forge outputs in the local trace journal"),
+        ),
+        (
             "cli/forge_read.rs",
             NotAWrite(
                 "the `verb()` diagnostic table names the `comment` verb as a string; \
@@ -920,6 +1282,10 @@ fn daemon_write_paths_are_scoped() {
             NotAWrite("read-only probe: its only calls are `api --method GET`"),
         ),
         ("tokens_pool/check.rs", NotAWrite("Anthropic API, not the forge")),
+        (
+            "tokens_pool/private_workspace/read_authority.rs",
+            NotAWrite("read probe: its only curl call is `-X GET`, never a forge write"),
+        ),
         (
             "remote_fleet_exec/mod.rs",
             NotAWrite("scp's `-X` option in a guard's argv vocabulary, runs none"),
@@ -989,6 +1355,7 @@ fn daemon_write_paths_are_scoped() {
     };
     let matches =
         |f: &str| writes.is_match(&std::fs::read_to_string(src.join(f)).unwrap_or_default());
+    let calls = regex::Regex::new(r"(?:^|[^.\w])gh_write\s*(?:\(|as\b)").unwrap();
     for (file, scope) in reviewed {
         match scope {
             Gated => assert!(gated(file), "{file} is listed as gated but never calls write_scope"),
@@ -1002,6 +1369,32 @@ fn daemon_write_paths_are_scoped() {
                 );
                 assert!(matches(file), "stale entry: {file} ({why}) no longer writes");
             }
+            ViaCallers(parents) => {
+                let mut actual: Vec<_> = sources
+                    .iter()
+                    .filter(|(path, text)| {
+                        path.as_str() != *file
+                            && text
+                                .lines()
+                                .any(|line| !line.contains("fn gh_write(") && calls.is_match(line))
+                    })
+                    .map(|(path, _)| path.as_str())
+                    .collect();
+                actual.sort_unstable();
+                assert_eq!(actual.as_slice(), *parents, "{file}: shared write callers changed");
+                for parent in *parents {
+                    assert!(
+                        reviewed.iter().any(|(path, scope)| {
+                            *path == *parent
+                                && matches!(
+                                    scope,
+                                    Gated | Via(..) | ShellVetted(..) | OriginResolved(..)
+                                )
+                        }),
+                        "{file}: shared write caller {parent} has no scoped entry"
+                    );
+                }
+            }
             ShellVetted(script) => {
                 let text = std::fs::read_to_string(src.join("../../defaults/scripts").join(script))
                     .unwrap_or_default();
@@ -1010,13 +1403,34 @@ fn daemon_write_paths_are_scoped() {
                     "{file} relies on {script} vetting its --repo with loom_write_repo"
                 );
             }
-            OriginResolved(resolver) => {
-                let text = std::fs::read_to_string(src.join(resolver)).unwrap_or_default();
-                let origin = text.find(r#"["remote", "get-url", "origin"]"#);
-                let gh = text.find(r#"["repo", "view""#);
+            OriginResolved(caller) => {
+                // Limit each check to the resolver itself, excluding docs, other
+                // functions and test fixtures that can mention the same commands.
+                fn resolve_repo_body(source: &str) -> &str {
+                    let (_, definition) =
+                        source.split_once("fn resolve_repo(").expect("resolve_repo");
+                    let (_, body) = definition.split_once('{').expect("start of resolve_repo");
+                    let (body, _) = body.split_once("\n}").expect("end of resolve_repo");
+                    body.trim()
+                }
+
+                assert!(matches(file), "stale entry: {file} no longer writes");
+                let cli = std::fs::read_to_string(src.join(caller)).unwrap();
+                assert_eq!(
+                    resolve_repo_body(&cli),
+                    r#"crate::script_helpers::resolve_repo(cwd, "dep.repo_view")"#,
+                    "{file} relies on {caller} delegating to the shared resolver"
+                );
+
+                let shared = std::fs::read_to_string(src.join("script_helpers/mod.rs")).unwrap();
+                let body = resolve_repo_body(&shared);
+                // The origin read is the shared cached `git remote get-url
+                // origin` (#16638); it must still come before the gh fallback.
+                let origin = body.find("git_utils::origin_url_bounded(dir");
+                let fallback = body.find(r#"["repo", "view""#);
                 assert!(
-                    matches(file) && origin.is_some() && gh.is_none_or(|g| origin < Some(g)),
-                    "{file} relies on {resolver} resolving origin before any gh repo view"
+                    matches!((origin, fallback), (Some(origin), Some(fallback)) if origin < fallback),
+                    "{file} relies on the shared resolver checking origin before gh repo view"
                 );
             }
             OperatorOnly(why) | NotAWrite(why) => {
@@ -1101,6 +1515,7 @@ fn classified(
         &Inputs {
             target: t,
             explicit,
+            attended_explicit: false,
             origin,
             managed: &m,
         },

@@ -2,7 +2,7 @@
 //!
 //! Three record kinds, one JSON line each in
 //! `.loom/logs/merge-queue-events.jsonl` (a local append-only log, the same
-//! shape of surface as `merge-admission-telemetry.sh` and the rework log):
+//! shape of surface as `guide-docs-telemetry.sh` and the rework log):
 //!
 //! - `merge_queue.enqueued` — Loom handed the PR to the queue (NOT a merge).
 //! - `merge_queue.merged` — GitHub confirmed the merge. Carries

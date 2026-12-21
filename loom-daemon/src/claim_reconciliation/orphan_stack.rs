@@ -88,11 +88,11 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use super::open_pr_listing::{self, RestPull};
+use super::open_pr_listing::RestPull;
 use super::orphan_stack_git as git;
+use super::stack_reconcile::{self, GhStackForge, StackForgeOps};
 use crate::branch_update::Strategy;
 use crate::merge_pr::stacked_children::is_stackable_parent_branch;
-use crate::rebase_guard::Verdict as GuardVerdict;
 
 /// Kill switch for this pass (`0`/`false`/`no`/`off` disables). Defaults ON.
 pub const ORPHAN_STACK_ENABLED_ENV: &str = "LOOM_ORPHAN_STACK_RECONCILE";
@@ -100,6 +100,10 @@ pub const ORPHAN_STACK_ENABLED_ENV: &str = "LOOM_ORPHAN_STACK_RECONCILE";
 /// Prefix of the marker on a flag comment. The full line is
 /// `<!-- loom:orphan-stack flagged parent=<N> head=<sha> -->`.
 pub const FLAGGED_MARKER_PREFIX: &str = "<!-- loom:orphan-stack flagged";
+
+const RETIRED_MARKER_PREFIX: &str = "<!-- loom:orphan-stack retired";
+const KEEP_CHANGES: &str = "<!-- loom:orphan-stack keep-changes -->";
+const KEEP_CONFLICT: &str = "<!-- loom:orphan-stack keep-conflict -->";
 
 /// Prefix of the marker on the comment that reports a successful retarget.
 pub const RETARGETED_MARKER_PREFIX: &str = "<!-- loom:orphan-stack retargeted";
@@ -111,7 +115,7 @@ pub const PUSHED_MARKER_PREFIX: &str = "<!-- loom:orphan-stack pushed";
 /// The pushed-but-not-retargeted marker line.
 #[must_use]
 pub fn pushed_marker(parent: u32, old_head: &str, new_head: &str) -> String {
-    format!("{PUSHED_MARKER_PREFIX} parent={parent} old={old_head} new={new_head} -->")
+    stack_reconcile::pushed_marker(PUSHED_MARKER_PREFIX, parent, old_head, new_head)
 }
 
 /// If an earlier pass already pushed this child's replay and only its retarget
@@ -123,32 +127,28 @@ pub fn pushed_marker(parent: u32, old_head: &str, new_head: &str) -> String {
 /// from the parent's head and mislabels it a rewritten parent.
 #[must_use]
 pub fn pushed_earlier(bodies: &[String], parent: u32, head: &str) -> Option<String> {
-    let suffix = format!(" new={head} -->");
-    let prefix = format!("{PUSHED_MARKER_PREFIX} parent={parent} old=");
-    bodies.iter().find_map(|b| {
-        b.lines().find_map(|l| {
-            let old = l.trim().strip_prefix(&prefix)?.strip_suffix(&suffix)?;
-            (!old.is_empty() && !old.contains(' ')).then(|| old.to_string())
-        })
-    })
+    stack_reconcile::pushed_earlier(PUSHED_MARKER_PREFIX, bodies, parent, head)
 }
 
 /// The flag label (existing; see `.github/labels.yml`).
 pub const MERGE_CONFLICT: &str = "loom:merge-conflict";
 
+/// Doctor's queue label applied beside [`MERGE_CONFLICT`] in merge mode (#17368).
+pub const CHANGES_REQUESTED: &str = "loom:changes-requested";
+
+const APPROVED: &str = "loom:pr";
+const REVIEW_REQUESTED: &str = "loom:review-requested";
+
 /// An agent is actively working the PR.
 const IN_FLIGHT_LABELS: [&str; 2] = ["loom:reviewing", "loom:treating"];
 
 /// How many stack levels above a rewritten child are replayed in one pass.
-pub const MAX_CASCADE_DEPTH: usize = 8;
+pub const MAX_CASCADE_DEPTH: usize = stack_reconcile::MAX_CASCADE_DEPTH;
 
 /// Is this pass enabled? See [`ORPHAN_STACK_ENABLED_ENV`].
 #[must_use]
 pub fn orphan_stack_enabled() -> bool {
-    match std::env::var(ORPHAN_STACK_ENABLED_ENV) {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
-        Err(_) => true,
-    }
+    crate::env_flag::env_default_on(ORPHAN_STACK_ENABLED_ENV)
 }
 
 /// The newest closed PR whose head is the child's base branch.
@@ -283,14 +283,36 @@ pub fn head_owner(pr: &RestPull, default_branch: &str, this_repo: Option<&str>) 
 /// The marker line for a flag on `head` caused by parent PR `parent`.
 #[must_use]
 pub fn flagged_marker(parent: u32, head: &str) -> String {
-    format!("{FLAGGED_MARKER_PREFIX} parent={parent} head={head} -->")
+    stack_reconcile::flagged_marker(FLAGGED_MARKER_PREFIX, parent, head)
 }
 
 /// Has this pass already flagged the child at `head` for `parent`?
 #[must_use]
 pub fn already_flagged(bodies: &[String], parent: u32, head: &str) -> bool {
-    let marker = flagged_marker(parent, head);
-    bodies.iter().any(|b| b.contains(&marker))
+    active_flag_at_head(bodies, head).is_some_and(|(flagged_parent, _)| flagged_parent == parent)
+}
+
+/// The latest flag still in force on this tree, and the trusted comment that
+/// published it. A base-only retarget retires the flag without changing HEAD.
+pub(super) fn active_flag_at_head<'a>(bodies: &'a [String], head: &str) -> Option<(u32, &'a str)> {
+    active_flag(bodies, Some(head))
+}
+
+fn active_flag<'a>(bodies: &'a [String], head: Option<&str>) -> Option<(u32, &'a str)> {
+    let ((active, parent), body) = crate::orphan_replace::newest_marker(bodies, |line| {
+        let (prefix, sha) = line.strip_suffix(" -->")?.rsplit_once(" head=")?;
+        if !crate::merge_pr::sequence::is_full_sha(sha) || head.is_some_and(|h| h != sha) {
+            return None;
+        }
+        let (kind, parent) = prefix.rsplit_once(" parent=")?;
+        let active = match kind {
+            FLAGGED_MARKER_PREFIX => true,
+            RETIRED_MARKER_PREFIX => false,
+            _ => return None,
+        };
+        Some((active, crate::orphan_replace::pr_number(parent)?))
+    })?;
+    active.then_some((parent, body))
 }
 
 /// Did this pass ever flag the child (any head)?
@@ -313,6 +335,17 @@ pub enum FlagReason {
     ParentRewritten,
     /// The replay could not run or its result was refused.
     Refused(String),
+}
+
+impl From<stack_reconcile::CascadeFlag> for FlagReason {
+    fn from(flag: stack_reconcile::CascadeFlag) -> Self {
+        match flag {
+            stack_reconcile::CascadeFlag::Conflict(paths) => Self::Conflict(paths),
+            stack_reconcile::CascadeFlag::ParentRewritten => Self::ParentRewritten,
+            stack_reconcile::CascadeFlag::NotLoomBranch => Self::NotLoomBranch,
+            stack_reconcile::CascadeFlag::Refused(why) => Self::Refused(why),
+        }
+    }
 }
 
 /// Everything a flag comment interpolates.
@@ -398,11 +431,11 @@ pub fn flag_comment_body(ctx: &FlagContext<'_>, reason: &FlagReason) -> String {
         // #10771 forbids the rewrite the fix needs; never hand out a
         // force-push recipe as routine in a merge-mode repository.
         FlagReason::MergeMode => format!(
-            "Added `{MERGE_CONFLICT}`. Doctor picks this PR up and opens a replacement PR from \
-             `{}` that carries only this PR's own commits (`{}..{}`), then links the two and \
-             closes this one. This branch is never rewritten, and the closed parent's commits \
-             never reach the default branch. The recipe is in `doctor.md`, \"Orphan-stack \
-             replacement\" (#12767).\n\n",
+            "Loom queues this PR for Doctor with `{CHANGES_REQUESTED}` and `{MERGE_CONFLICT}`. \
+             Doctor picks this PR up and opens a replacement PR from `{}` that \
+             carries only this PR's own commits (`{}..{}`), then links the two and closes this \
+             one. This branch is never rewritten, and the closed parent's commits never reach the \
+             default branch. The recipe is in `doctor.md`, \"Orphan-stack replacement\" (#12767).\n\n",
             ctx.retarget_to.unwrap_or("the default branch"),
             ctx.upstream,
             ctx.head,
@@ -441,8 +474,16 @@ pub fn flag_comment_body(ctx: &FlagContext<'_>, reason: &FlagReason) -> String {
             )
         }
     };
+    let verdict_line = if matches!(reason, FlagReason::MergeMode)
+        && crate::merge_pr::sequence::is_full_sha(ctx.head)
+    {
+        format!("{}{} verdict=changes-requested -->\n", super::VERDICT_MARKER_PREFIX, ctx.head)
+    } else {
+        String::new()
+    };
     format!(
         "{marker}\n\
+         {verdict_line}\
          ## {heading}\n\n\
          {situation}\n\n\
          {why}\n\n\
@@ -498,6 +539,11 @@ pub trait OrphanForge {
     /// This repository's `owner/name`, compared against a PR's `head.repo`.
     /// `None` = could not tell.
     fn repository(&self) -> Option<String>;
+    /// Park a replaced original while it is still open for its descendants.
+    ///
+    /// # Errors
+    /// The park record or label transition failed.
+    fn park_replaced(&self, pr: u32, replacement: u32) -> Result<(), String>;
     /// Change PR `pr`'s base to `base`.
     ///
     /// # Errors
@@ -535,16 +581,6 @@ pub struct OrphanStats {
     pub skipped: usize,
 }
 
-/// What one restack attempt produced.
-enum Restack {
-    /// Published; the new head.
-    Done(String),
-    /// Must be flagged.
-    Flag(FlagReason),
-    /// Nothing published; worth retrying on a later tick.
-    Transient(String),
-}
-
 /// One pass over `open` for the repository checked out at `repo`.
 pub fn reconcile_with(
     forge: &impl OrphanForge,
@@ -565,10 +601,14 @@ pub fn reconcile_with(
     // when a rebase-mode orphan needs its head's owner checked.
     let mut repo_identity: Option<Option<String>> = None;
 
-    for child in open
-        .iter()
-        .filter(|p| is_candidate(p, default_branch, &open_heads))
-    {
+    let merge_mode = forge.strategy() != Strategy::Rebase;
+    for child in open.iter().filter(|p| p.state == "open") {
+        let candidate = is_candidate(child, default_branch, &open_heads);
+        // A routed child can leave the discovery set with its head unchanged.
+        // Revisit conflict labels even on the default branch or a live stack.
+        if !candidate && !(merge_mode && child.has_label(MERGE_CONFLICT)) {
+            continue;
+        }
         // The pure gate first: a held or in-flight child costs no forge read.
         if let Some(skip) = gate(child) {
             log::debug!(
@@ -588,30 +628,76 @@ pub fn reconcile_with(
             );
             continue;
         }
-        let base = child.base_ref.as_deref().unwrap_or_default();
-        let parent = match forge.newest_closed_pr_for_head(base) {
-            Ok(p) => p,
-            Err(e) => {
-                log::debug!(
-                    "claim_reconciliation (orphan stack): PR #{}: parent lookup for '{base}' \
-                     failed: {e}",
-                    child.number
-                );
-                continue;
-            }
-        };
-        let ParentState::ClosedUnmerged(parent) = parent_state(&open_heads, base, parent.as_ref())
-        else {
+        let Some(base) = child.base_ref.as_deref().filter(|b| !b.is_empty()) else {
             continue;
         };
-        stats.orphans += 1;
+        let closed = if candidate {
+            match forge.newest_closed_pr_for_head(base) {
+                Ok(parent) => parent,
+                Err(error) => {
+                    log::debug!(
+                        "orphan stack: PR #{}: parent lookup for '{base}' failed: {error}",
+                        child.number
+                    );
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let parent = parent_state(&open_heads, base, closed.as_ref());
+        if matches!(parent, ParentState::ClosedUnmerged(_)) {
+            stats.orphans += 1;
+        } else if !merge_mode || !child.has_label(MERGE_CONFLICT) {
+            continue;
+        }
         let head = child.head_sha.as_deref().unwrap_or_default();
         let branch = child.head_ref.as_deref().unwrap_or_default();
         let Some(bodies) = forge.trusted_comments(child.number) else {
             stats.skipped += 1;
             continue;
         };
-        if already_flagged(&bodies, parent.number, head) {
+        if let Some(replacement) = crate::orphan_replace::replaced_by(&bodies) {
+            if merge_mode && !lease_blocks(forge, branch) {
+                if let Err(error) = forge.park_replaced(child.number, replacement) {
+                    log::warn!("orphan stack: parking replaced PR #{}: {error}", child.number);
+                }
+            }
+            continue;
+        }
+        let ParentState::ClosedUnmerged(parent) = parent else {
+            if let Some((old_parent, flag)) = active_flag_at_head(&bodies, head) {
+                if !lease_blocks(forge, branch) {
+                    if let Err(error) = retire_route(forge, child, &bodies, old_parent, flag, head)
+                    {
+                        log::warn!("orphan stack: retiring PR #{}'s route: {error}", child.number);
+                    }
+                }
+            }
+            continue;
+        };
+        if merge_mode && crate::champion_hold::doctor_cycle_capped(&bodies) {
+            continue;
+        }
+        // An unlabeled draft is not work for anyone yet: routing it would
+        // hand Doctor a PR its author has not opened for review (#17368).
+        if merge_mode
+            && child.draft
+            && ![APPROVED, REVIEW_REQUESTED, CHANGES_REQUESTED]
+                .iter()
+                .any(|l| child.has_label(l))
+        {
+            continue;
+        }
+        let needs_flag = !already_flagged(&bodies, parent.number, head)
+            || (merge_mode
+                && super::extract_latest_verdict_sha(
+                    &bodies,
+                    super::VerdictKind::ChangesRequested,
+                )
+                .as_deref()
+                    != Some(head));
+        if !needs_flag && (!merge_mode || !needs_doctor_queue_labels(child)) {
             continue;
         }
         if lease_blocks(forge, branch) {
@@ -633,21 +719,17 @@ pub fn reconcile_with(
         };
         let display_onto = format!("{}/{default_branch}", git::REMOTE);
 
-        if forge.strategy() != Strategy::Rebase {
-            flag(
-                forge,
-                &orphan_ctx(
-                    child.number,
-                    branch,
-                    head,
-                    parent.number,
-                    &display_onto,
-                    upstream_shown,
-                    default_branch,
-                ),
-                &FlagReason::MergeMode,
-                &mut stats,
+        if merge_mode {
+            let ctx = orphan_ctx(
+                child.number,
+                branch,
+                head,
+                parent.number,
+                &display_onto,
+                upstream_shown,
+                default_branch,
             );
+            flag_merge_mode(forge, child, &ctx, needs_flag, &bodies, &mut stats);
             continue;
         }
         // Only Loom's own branches in this repository are rewritten. A human
@@ -685,7 +767,6 @@ pub fn reconcile_with(
                 continue;
             }
         }
-        let this_repo = this_repo.unwrap_or_default();
         let unreadable = if crate::merge_pr::sequence::is_full_sha(&upstream) {
             match git::ensure_pr_head(repo, parent.number, &upstream) {
                 git::HeadFetch::Present => None,
@@ -750,13 +831,27 @@ pub fn reconcile_with(
 
         // A branch pushed by an earlier pass whose retarget then failed is
         // already replayed: only the retarget is retried (#12769).
-        let (old_head, attempt) = match pushed_earlier(&bodies, parent.number, head) {
-            Some(old) => (old, Restack::Done(head.to_string())),
-            None => (head.to_string(), restack(repo, child.number, branch, head, &onto, &upstream)),
+        let (old_head, outcome) = match pushed_earlier(&bodies, parent.number, head) {
+            Some(old) => (old, git::ReplayOutcome::Pushed(head.to_string())),
+            None => (
+                head.to_string(),
+                git::guarded_replay(
+                    repo,
+                    &git::ReplayRequest {
+                        pr: child.number,
+                        branch,
+                        head,
+                        onto: &onto,
+                        upstream: &upstream,
+                        scratch: &git::scratch_path(repo, child.number),
+                        pass: "orphan stack",
+                    },
+                ),
+            ),
         };
         let head = old_head.as_str();
-        match attempt {
-            Restack::Done(new_head) => {
+        match outcome {
+            git::ReplayOutcome::Pushed(new_head) => {
                 if let Err(e) = forge.retarget(child.number, default_branch) {
                     // The branch is already published. Record that, so the
                     // next tick retries the retarget alone instead of reading
@@ -809,20 +904,39 @@ pub fn reconcile_with(
                         child.number
                     );
                 }
-                cascade(
-                    forge,
-                    repo,
-                    open,
-                    &this_repo,
-                    default_branch,
+                let counts = stack_reconcile::cascade(
                     child,
                     head,
                     &new_head,
-                    1,
-                    &mut stats,
+                    &mut stack_reconcile::Cascade {
+                        repo,
+                        open,
+                        this_repo: this_repo.as_deref(),
+                        default_branch,
+                        pass: "orphan stack",
+                        issue_tag: "#12760",
+                        scratch_path: git::scratch_path,
+                        issue_lease_blocks: &|i| forge.issue_lease_fresh(i).unwrap_or(true),
+                        on_cascaded: &mut |_, _| {},
+                        on_flag: &mut |s, r| {
+                            let ctx = FlagContext {
+                                pr: s.pr,
+                                branch: s.branch,
+                                head: s.head,
+                                cause_pr: s.parent_pr,
+                                orphan: false,
+                                onto: s.new_parent_head,
+                                upstream: s.old_parent_head,
+                                retarget_to: None,
+                            };
+                            flag(forge, &ctx, &r.into(), &mut stats);
+                        },
+                    },
                 );
+                stats.cascaded += counts.cascaded;
+                stats.skipped += counts.skipped;
             }
-            Restack::Flag(reason) => flag(
+            git::ReplayOutcome::Refused(r) => flag(
                 forge,
                 &orphan_ctx(
                     child.number,
@@ -833,10 +947,10 @@ pub fn reconcile_with(
                     &upstream,
                     default_branch,
                 ),
-                &reason,
+                &FlagReason::from(stack_reconcile::CascadeFlag::from(r)),
                 &mut stats,
             ),
-            Restack::Transient(e) => {
+            git::ReplayOutcome::Transient(e) => {
                 log::info!(
                     "claim_reconciliation (orphan stack): PR #{} not restacked this tick: {e}",
                     child.number
@@ -870,199 +984,6 @@ fn orphan_ctx<'a>(
     }
 }
 
-/// Does the issue behind `branch` have a fresh (or unreadable) lease?
-fn lease_blocks(forge: &impl OrphanForge, branch: &str) -> bool {
-    let Some(issue) =
-        crate::merge_pr::reconcile::issue_from_branch(branch).and_then(|n| n.parse::<u32>().ok())
-    else {
-        return false;
-    };
-    forge.issue_lease_fresh(issue).unwrap_or(true)
-}
-
-/// Replay `upstream..head` of `branch` onto `onto`, guard it, and publish it.
-///
-/// `upstream` must be readable in `repo` (the caller fetched it). It must
-/// also be an ancestor of `head`, or the replayed range is not "this branch's
-/// own commits" — that is checked here, for the orphan and the cascade alike.
-fn restack(repo: &Path, pr: u32, branch: &str, head: &str, onto: &str, upstream: &str) -> Restack {
-    match git::ensure_pr_head(repo, pr, head) {
-        git::HeadFetch::Present => {}
-        git::HeadFetch::FetchFailed(e) => {
-            return Restack::Transient(format!("its head {head} could not be fetched: {e}"))
-        }
-        git::HeadFetch::Missing => {
-            return Restack::Transient(format!("its head {head} is not in refs/pull/{pr}/head"))
-        }
-    }
-    match git::live_tip(repo, branch) {
-        Ok(Some(live)) if live == head => {}
-        Ok(Some(live)) => {
-            return Restack::Transient(format!(
-                "the remote branch is at {live}, not the listed head {head}"
-            ))
-        }
-        Ok(None) => return Restack::Transient(format!("the remote has no branch '{branch}'")),
-        Err(e) => return Restack::Transient(e),
-    }
-    // `rebase --onto <onto> <upstream>` with a non-ancestor upstream does not
-    // fail: it replays every commit `upstream` cannot reach, which for a
-    // parent rewritten after this branch was cut includes the parent's OLD
-    // commits (reconcile_stack's `Prerequisite::ParentAncestry`). Refuse.
-    match git::is_ancestor(repo, upstream, head) {
-        Ok(true) => {}
-        Ok(false) => return Restack::Flag(FlagReason::ParentRewritten),
-        Err(e) => return Restack::Transient(e),
-    }
-    let scratch = git::scratch_path(repo, pr);
-    let new_head = match git::replay(repo, &scratch, head, onto, upstream) {
-        Ok(h) => h,
-        Err(git::ReplayError::Conflict(paths)) => {
-            return Restack::Flag(FlagReason::Conflict(paths))
-        }
-        Err(git::ReplayError::Failed(e)) => return Restack::Transient(e),
-    };
-    match crate::rebase_guard::assess(repo, onto, head, &new_head) {
-        GuardVerdict::Clean(_) => {}
-        GuardVerdict::Emptied { .. } => {
-            return Restack::Flag(FlagReason::Refused(
-                "replaying it would leave no change of its own (the rebase guard reported \
-                 EMPTIED, #9282)"
-                    .to_string(),
-            ))
-        }
-        GuardVerdict::ResolutionDiscarded { merge, .. } => {
-            return Restack::Flag(FlagReason::Refused(format!(
-                "replaying it would drop the hand resolution in merge {merge} (the rebase guard \
-                 reported RESOLUTION_DISCARDED, #9282)"
-            )))
-        }
-        GuardVerdict::Unanswered(why) => log::warn!(
-            "claim_reconciliation (orphan stack): PR #{pr}: rebase guard gave no answer ({why}); \
-             pushing unchecked, as reconcile-stack.sh does (#9282)"
-        ),
-    }
-    match git::push_leased(repo, branch, &new_head, head) {
-        Ok(()) => Restack::Done(new_head),
-        Err(e) => Restack::Transient(e),
-    }
-}
-
-/// Replay every open PR stacked on `child` from `old_head` onto `new_head`.
-/// `this_repo` is this repository's `owner/name`: only a Loom head in it is
-/// rewritten, as for the orphan itself.
-#[allow(clippy::too_many_arguments)]
-fn cascade(
-    forge: &impl OrphanForge,
-    repo: &Path,
-    open: &[RestPull],
-    this_repo: &str,
-    default_branch: &str,
-    child: &RestPull,
-    old_head: &str,
-    new_head: &str,
-    depth: usize,
-    stats: &mut OrphanStats,
-) {
-    let Some(child_branch) = child.head_ref.as_deref() else {
-        return;
-    };
-    for g in open
-        .iter()
-        .filter(|p| p.state == "open" && p.number != child.number)
-        .filter(|p| p.base_ref.as_deref() == Some(child_branch))
-    {
-        let head = g.head_sha.as_deref().unwrap_or_default();
-        let branch = g.head_ref.as_deref().unwrap_or_default();
-        let ctx = FlagContext {
-            pr: g.number,
-            branch,
-            head,
-            cause_pr: child.number,
-            orphan: false,
-            onto: new_head,
-            upstream: old_head,
-            retarget_to: None,
-        };
-        let reason = if depth > MAX_CASCADE_DEPTH {
-            Some(FlagReason::Refused(format!(
-                "the stack above #{} is deeper than {MAX_CASCADE_DEPTH} levels",
-                child.number
-            )))
-        } else {
-            match gate(g) {
-                Some(Skip::Held) => {
-                    log::warn!(
-                        "claim_reconciliation (orphan stack): PR #{} is stacked on rewritten #{} \
-                         but carries a hold label — not touched",
-                        g.number,
-                        child.number
-                    );
-                    stats.skipped += 1;
-                    continue;
-                }
-                Some(Skip::NoHead) => Some(FlagReason::Refused(
-                    "its head branch or head commit is not usable".to_string(),
-                )),
-                Some(Skip::InFlight) => Some(FlagReason::Refused(
-                    "an agent is working on it (loom:reviewing / loom:treating)".to_string(),
-                )),
-                None => match head_owner(g, default_branch, Some(this_repo)) {
-                    // A sync PR from the default branch into the rewritten
-                    // child: nothing of its own to replay.
-                    HeadOwner::DefaultBranch => {
-                        log::debug!(
-                            "claim_reconciliation (orphan stack): PR #{}'s head is \
-                             '{default_branch}' — not a stacked child, skipped",
-                            g.number
-                        );
-                        continue;
-                    }
-                    HeadOwner::Foreign | HeadOwner::Unknown => Some(FlagReason::NotLoomBranch),
-                    HeadOwner::Loom => None,
-                },
-            }
-        };
-        let reason = match reason {
-            None if lease_blocks(forge, branch) => Some(FlagReason::Refused(
-                "its issue lease is held, so a Builder may be pushing to it".to_string(),
-            )),
-            other => other,
-        };
-        if let Some(reason) = reason {
-            flag(forge, &ctx, &reason, stats);
-            continue;
-        }
-        match restack(repo, g.number, branch, head, new_head, old_head) {
-            Restack::Done(g_new) => {
-                stats.cascaded += 1;
-                log::info!(
-                    "claim_reconciliation (orphan stack): PR #{} (stacked on #{}) replayed onto \
-                     {new_head}, pushed {g_new} leased to {head} (#12760)",
-                    g.number,
-                    child.number
-                );
-                cascade(
-                    forge,
-                    repo,
-                    open,
-                    this_repo,
-                    default_branch,
-                    g,
-                    head,
-                    &g_new,
-                    depth + 1,
-                    stats,
-                );
-            }
-            Restack::Flag(reason) => flag(forge, &ctx, &reason, stats),
-            // The discovery query will never see this PR again (its base is
-            // open), so a transient failure here is flagged, not retried.
-            Restack::Transient(e) => flag(forge, &ctx, &FlagReason::Refused(e), stats),
-        }
-    }
-}
-
 /// Label first (so a failed comment is retried next tick: no marker yet),
 /// then the one marker-bearing comment.
 fn flag(
@@ -1090,6 +1011,168 @@ fn flag(
     );
 }
 
+fn lease_blocks(forge: &impl OrphanForge, branch: &str) -> bool {
+    stack_reconcile::branch_lease_blocks(branch, |issue| {
+        forge.issue_lease_fresh(issue).unwrap_or(true)
+    })
+}
+
+/// Undo only the synthetic rejection. A retarget changes the diff, so send
+/// an orphan-only rejection to Judge instead of reinstating its old approval.
+fn retire_route(
+    forge: &impl OrphanForge,
+    child: &RestPull,
+    bodies: &[String],
+    parent: u32,
+    flag: &str,
+    head: &str,
+) -> Result<(), String> {
+    let rejection = format!("{}{head} verdict=changes-requested -->", super::VERDICT_MARKER_PREFIX);
+    if !flag.lines().any(|line| line == rejection) {
+        // A rebase/cascade flag never owned a Doctor verdict.
+        return Ok(());
+    }
+
+    // Legacy flags did not record the previous labels. A separate trusted
+    // rejection on this head still belongs to Doctor, on either side of the flag.
+    let independent = bodies
+        .iter()
+        .rev()
+        .filter(|b| !b.starts_with(FLAGGED_MARKER_PREFIX))
+        .find_map(|body| {
+            [
+                super::VerdictKind::ChangesRequested,
+                super::VerdictKind::Approved,
+            ]
+            .into_iter()
+            .find(|kind| {
+                super::extract_latest_verdict_sha(std::slice::from_ref(body), *kind).as_deref()
+                    == Some(head)
+            })
+            .map(|kind| (kind, body))
+        });
+    let independent_changes =
+        matches!(independent, Some((super::VerdictKind::ChangesRequested, _)));
+    let keep_changes = independent_changes
+        || flag.lines().any(|l| l == KEEP_CHANGES)
+        || child.has_label("loom:ci-failure");
+    let keep_conflict = flag.lines().any(|l| l == KEEP_CONFLICT)
+        || independent
+            .is_some_and(|(_, body)| body.contains(super::review_conflict::BASE_CONFLICT_MARKER));
+
+    // The base can move midway through the initial label writes. Send an
+    // approval left by that partial transition back through review too.
+    let stays_rejected = keep_changes && child.has_label(CHANGES_REQUESTED);
+    if !stays_rejected
+        && !child.has_label(REVIEW_REQUESTED)
+        && (child.has_label(CHANGES_REQUESTED) || child.has_label(APPROVED))
+    {
+        forge.add_label(child.number, REVIEW_REQUESTED)?;
+    }
+    if child.has_label(CHANGES_REQUESTED) && !keep_changes {
+        forge.remove_label(child.number, CHANGES_REQUESTED)?;
+    }
+    if child.has_label(APPROVED) {
+        forge.remove_label(child.number, APPROVED)?;
+    }
+    if child.has_label(MERGE_CONFLICT) && !keep_conflict {
+        forge.remove_label(child.number, MERGE_CONFLICT)?;
+    }
+    let retired = stack_reconcile::flagged_marker(RETIRED_MARKER_PREFIX, parent, head);
+    forge.comment(child.number, &format!("{retired}\nThe current base no longer requires replacement of this PR for closed parent #{parent}."))
+}
+
+fn needs_doctor_queue_labels(pr: &RestPull) -> bool {
+    !pr.has_label(CHANGES_REQUESTED)
+        || !pr.has_label(MERGE_CONFLICT)
+        || pr.has_label(APPROVED)
+        || pr.has_label(REVIEW_REQUESTED)
+}
+
+fn route_to_doctor_labels(forge: &impl OrphanForge, child: &RestPull) -> bool {
+    for label in [MERGE_CONFLICT, CHANGES_REQUESTED] {
+        if !child.has_label(label) {
+            if let Err(e) = forge.add_label(child.number, label) {
+                log::warn!(
+                    "claim_reconciliation (orphan stack): PR #{}: adding {label} failed: {e}",
+                    child.number
+                );
+                return false;
+            }
+        }
+    }
+    for label in [APPROVED, REVIEW_REQUESTED] {
+        if child.has_label(label) {
+            if let Err(e) = forge.remove_label(child.number, label) {
+                log::warn!(
+                    "claim_reconciliation (orphan stack): PR #{}: removing {label} failed: {e}",
+                    child.number
+                );
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Publish the recovery instructions and verdict anchor before the queue
+/// labels (#17368). If a label write fails, the next pass sees the flag and
+/// retries only the missing label changes.
+fn flag_merge_mode(
+    forge: &impl OrphanForge,
+    child: &RestPull,
+    ctx: &FlagContext<'_>,
+    needs_flag: bool,
+    bodies: &[String],
+    stats: &mut OrphanStats,
+) {
+    if needs_flag {
+        let mut body = flag_comment_body(ctx, &FlagReason::MergeMode);
+        let previous = active_flag(bodies, None);
+        for (label, keep) in [
+            (CHANGES_REQUESTED, KEEP_CHANGES),
+            (MERGE_CONFLICT, KEEP_CONFLICT),
+        ] {
+            // A pre-routing flag already owned its conflict label. Carry prior
+            // ownership forward if the child moves between closed parents.
+            let inherited = previous.is_some_and(|(_, flag)| flag.lines().any(|l| l == keep));
+            let owned = previous.is_some_and(|(_, flag)| {
+                label == MERGE_CONFLICT
+                    || flag
+                        .lines()
+                        .any(|l| l.starts_with(super::VERDICT_MARKER_PREFIX))
+            });
+            if child.has_label(label) && (!owned || inherited) {
+                body.push_str(&format!("\n{keep}"));
+            }
+        }
+        if let Err(e) = forge.comment(ctx.pr, &body) {
+            log::warn!(
+                "claim_reconciliation (orphan stack): PR #{}: flag comment failed: {e}",
+                ctx.pr
+            );
+            return;
+        }
+    }
+    if !route_to_doctor_labels(forge, child) {
+        return;
+    }
+    stats.flagged += 1;
+    log::info!(
+        "claim_reconciliation (orphan stack): routed PR #{} to Doctor ({CHANGES_REQUESTED} + \
+         {MERGE_CONFLICT}) — MergeMode (#12760, #17368)",
+        ctx.pr
+    );
+}
+
+/// The telemetry names the orphan pass's shared forge calls are booked under.
+static STACK_FORGE_OPS: StackForgeOps = StackForgeOps {
+    parent_lookup: "orphan_stack.parent_lookup",
+    comments: "orphan_stack.comments",
+    retarget: "orphan_stack.retarget",
+    comment: "orphan_stack.comment",
+};
+
 /// The live forge, through the claim-reconciliation `gh` facade.
 pub struct GhOrphanForge<'a> {
     pub gh_bin: &'a Path,
@@ -1097,18 +1180,8 @@ pub struct GhOrphanForge<'a> {
 }
 
 impl GhOrphanForge<'_> {
-    fn api_write(&self, op: &'static str, args: &[&str]) -> Result<(), String> {
-        let out = super::gh_call::output(
-            super::gh_call::write(op, self.gh_bin, self.root)
-                .args(["api"])
-                .args(args),
-        )
-        .map_err(|e| e.to_string())?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(super::gh_call::stderr(&out))
-        }
+    fn shared(&self) -> GhStackForge<'_> {
+        GhStackForge::new(self.gh_bin, self.root, &STACK_FORGE_OPS)
     }
 }
 
@@ -1157,73 +1230,79 @@ pub fn parse_newest_closed(body: &[u8], branch: &str) -> Result<Option<ParentPr>
 
 impl OrphanForge for GhOrphanForge<'_> {
     fn newest_closed_pr_for_head(&self, branch: &str) -> Result<Option<ParentPr>, String> {
-        let path = format!(
-            "repos/{{owner}}/{{repo}}/pulls?head={{owner}}:{branch}&state=closed&per_page=100"
-        );
-        let out = super::gh_call::output(
-            super::gh_call::read("orphan_stack.parent_lookup", self.gh_bin, self.root)
-                .args(["api", &path]),
-        )
-        .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(super::gh_call::stderr(&out));
-        }
-        parse_newest_closed(&out.stdout, branch)
+        self.shared().newest_closed_pr_for_head(branch)
     }
 
     fn trusted_comments(&self, pr: u32) -> Option<Vec<String>> {
-        crate::merge_pr::sequence::fetch_trusted_bodies_as(
-            "orphan_stack.comments",
-            &self.gh_bin.to_string_lossy(),
-            self.root,
-            "{owner}/{repo}",
-            pr,
-        )
+        self.shared().trusted_comments(pr)
     }
 
     fn issue_lease_fresh(&self, issue: u32) -> Option<bool> {
-        use super::forge::LeaseProbe;
-        match super::forge::fetch_freshest_lease_updated_at(self.gh_bin, self.root, issue) {
-            LeaseProbe::Found(at) => Some(super::lease_is_fresh(
-                at,
-                chrono::Utc::now(),
-                super::resolve_lease_ttl_minutes(),
-            )),
-            LeaseProbe::NotFound => Some(false),
-            LeaseProbe::ReadFailed => None,
-        }
+        self.shared().issue_lease_fresh(issue)
     }
 
     fn strategy(&self) -> Strategy {
-        let nwo = std::env::var("LOOM_REPO").ok();
-        crate::branch_update::resolve(Some(self.root), nwo.as_deref(), true).strategy
+        self.shared().strategy()
     }
 
     fn repository(&self) -> Option<String> {
-        crate::worktree_ops::gh::resolve_owner_repo(self.root).map(|(o, r)| format!("{o}/{r}"))
+        self.shared().repository()
+    }
+
+    fn park_replaced(&self, pr: u32, replacement: u32) -> Result<(), String> {
+        use crate::park_record::apply::{apply, ApplyRequest};
+        let repo = self.repository().ok_or("repository unavailable")?;
+        let mut forge = crate::operator_decision::cli::GhForge::new(
+            self.root.to_path_buf(),
+            Some(repo.clone()),
+        )
+        .with_call_site("orphan_stack.park_replaced");
+        let request = ApplyRequest {
+            number: pr.into(),
+            repo: Some(repo),
+            by: Some("doctor".into()),
+            at: chrono::Utc::now().to_rfc3339(),
+            reason: Some(format!(
+                "Replaced by #{replacement}; original retained for stacked descendants"
+            )),
+            remove_labels: [
+                APPROVED,
+                REVIEW_REQUESTED,
+                CHANGES_REQUESTED,
+                MERGE_CONFLICT,
+            ]
+            .map(str::to_string)
+            .into(),
+            is_pr: true,
+            ..ApplyRequest::default()
+        };
+        let mut error = Vec::new();
+        if apply(&mut forge, &request, &mut std::io::sink(), &mut error) == 0 {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&error).into_owned())
+        }
     }
 
     fn retarget(&self, pr: u32, base: &str) -> Result<(), String> {
-        let path = format!("repos/{{owner}}/{{repo}}/pulls/{pr}");
-        let field = format!("base={base}");
-        self.api_write("orphan_stack.retarget", &["-X", "PATCH", &path, "-f", &field])
+        self.shared().retarget(pr, base)
     }
 
     fn add_label(&self, pr: u32, label: &str) -> Result<(), String> {
         let path = format!("repos/{{owner}}/{{repo}}/issues/{pr}/labels");
         let field = format!("labels[]={label}");
-        self.api_write("orphan_stack.label", &["-X", "POST", &path, "-f", &field])
+        self.shared()
+            .api_write("orphan_stack.label", &["-X", "POST", &path, "-f", &field])
     }
 
     fn remove_label(&self, pr: u32, label: &str) -> Result<(), String> {
         let path = label_delete_path(pr, label);
-        self.api_write("orphan_stack.label", &["-X", "DELETE", &path])
+        self.shared()
+            .api_write("orphan_stack.label", &["-X", "DELETE", &path])
     }
 
     fn comment(&self, pr: u32, body: &str) -> Result<(), String> {
-        let path = format!("repos/{{owner}}/{{repo}}/issues/{pr}/comments");
-        let field = format!("body={body}");
-        self.api_write("orphan_stack.comment", &["-X", "POST", &path, "-f", &field])
+        self.shared().comment(pr, body)
     }
 }
 
@@ -1237,34 +1316,12 @@ pub(super) fn reconcile(
     if !orphan_stack_enabled() {
         return OrphanStats::default();
     }
-    // One host per workspace writes (#10634's shard, as the merge-sequence
-    // pass uses): two daemons racing the same orphan would both read, and the
-    // loser's lease would fail, but both would comment.
-    if !crate::role_shard::decide(root).admits_role_tick() {
-        return OrphanStats::default();
-    }
-    let Some(default_branch) = crate::worktree_cli::default_branch::resolve(root) else {
-        log::debug!(
-            "claim_reconciliation (orphan stack): {}: default branch unknown — pass skipped",
-            root.display()
-        );
+    let Some((default_branch, open)) =
+        stack_reconcile::prepare_reconcile("orphan stack", gh_bin, root, prefetched)
+    else {
         return OrphanStats::default();
     };
-    let listed;
-    let open = match prefetched {
-        Some(rows) => rows,
-        None => match open_pr_listing::list_open_prs(gh_bin, root) {
-            Ok(rows) => {
-                listed = rows;
-                &listed[..]
-            }
-            Err(e) => {
-                log::warn!("claim_reconciliation (orphan stack): {}: {e}", root.display());
-                return OrphanStats::default();
-            }
-        },
-    };
-    let stats = reconcile_with(&GhOrphanForge { gh_bin, root }, root, &default_branch, open);
+    let stats = reconcile_with(&GhOrphanForge { gh_bin, root }, root, &default_branch, &open);
     if stats != OrphanStats::default() {
         log::info!(
             "claim_reconciliation (orphan stack): {}: {} orphan(s), {} retargeted, {} cascaded, \

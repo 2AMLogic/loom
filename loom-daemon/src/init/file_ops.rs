@@ -11,7 +11,7 @@ use std::path::Path;
 
 use super::repo_owned::{Ownership, OwnershipBoundary};
 use super::templates::{substitute_template_variables, LoomMetadata};
-use super::InitReport;
+use super::{is_linked_out, record_linked, InitReport};
 
 /// Template context for verification
 ///
@@ -59,90 +59,26 @@ pub fn copy_dir_with_report_filtered(
     report: &mut InitReport,
     skip: &dyn Fn(&str) -> bool,
 ) -> io::Result<()> {
-    fs::create_dir_all(dst)?;
-
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        let src_path = entry.path();
-        let file_name = entry.file_name();
-        let dst_path = dst.join(&file_name);
-        let rel_path = format!("{}/{}", prefix, file_name.to_string_lossy());
-
-        if file_type.is_dir() {
-            copy_dir_with_report_filtered(&src_path, &dst_path, &rel_path, report, skip)?;
-        } else {
-            if skip(&rel_path) {
-                continue;
-            }
-            let existed = dst_path.exists();
-            fs::copy(&src_path, &dst_path)?;
-            if existed {
-                report.updated.push(rel_path);
-            } else {
-                report.added.push(rel_path);
-            }
-        }
-    }
-
-    Ok(())
+    sync_dir_with_report(src, dst, prefix, report, true, false, skip)
 }
 
-/// Merge directory recursively with reporting
+/// Merge directory recursively with reporting, honoring a skip predicate.
 ///
-/// Copies files only if they don't already exist in `dst`, tracking which files were
-/// added vs preserved.
-pub fn merge_dir_with_report(
+/// Copies files only if they don't already exist in `dst`, tracking which files
+/// were added vs preserved. Consults `skip` for every file: skipped source
+/// files are NOT copied and NOT reported — neither as `added` nor as
+/// `preserved`; a copy already in the destination is left exactly as it is.
+/// See [`copy_dir_with_report_filtered`] for predicate semantics. Used by
+/// `setup_repository_scaffolding` to keep `.github/labels.yml` out of the
+/// `.github/` copy, which has a dedicated writer for it.
+pub fn merge_dir_with_report_filtered(
     src: &Path,
     dst: &Path,
     prefix: &str,
     report: &mut InitReport,
+    skip: &dyn Fn(&str) -> bool,
 ) -> io::Result<()> {
-    fs::create_dir_all(dst)?;
-
-    // Collect files in source for comparison
-    let src_files: HashSet<_> = fs::read_dir(src)?
-        .filter_map(std::result::Result::ok)
-        .map(|e| e.file_name())
-        .collect();
-
-    // Check for files in dst that aren't in src (custom files)
-    if dst.exists() {
-        for entry in fs::read_dir(dst)? {
-            let entry = entry?;
-            let file_name = entry.file_name();
-            if !src_files.contains(&file_name) {
-                let rel_path = format!("{}/{}", prefix, file_name.to_string_lossy());
-                // This is a custom file not in defaults - preserved
-                if entry.file_type()?.is_file() {
-                    report.preserved.push(rel_path);
-                }
-            }
-        }
-    }
-
-    // Process source files
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        let src_path = entry.path();
-        let file_name = entry.file_name();
-        let dst_path = dst.join(&file_name);
-        let rel_path = format!("{}/{}", prefix, file_name.to_string_lossy());
-
-        if file_type.is_dir() {
-            merge_dir_with_report(&src_path, &dst_path, &rel_path, report)?;
-        } else if dst_path.exists() {
-            // File exists - preserve it (don't overwrite)
-            report.preserved.push(rel_path);
-        } else {
-            // File doesn't exist - add it
-            fs::copy(&src_path, &dst_path)?;
-            report.added.push(rel_path);
-        }
-    }
-
-    Ok(())
+    sync_dir_with_report(src, dst, prefix, report, false, true, skip)
 }
 
 /// Clean a managed directory by removing Loom-owned files before re-copying
@@ -161,7 +97,10 @@ pub fn merge_dir_with_report(
 /// candidate is now classified by [`OwnershipBoundary`]:
 ///
 /// * shipped by the current `defaults/` tree (`src`) → removed (and re-copied
-///   immediately afterwards, so the on-disk result is unchanged),
+///   immediately afterwards, so the on-disk result is unchanged). This holds
+///   for a pinned path too: the pin cannot hold against the refresh, and a
+///   pinned copy that differed from the shipped bytes is recorded in
+///   `report.discarded_pin_edits` (issue #16917),
 /// * pinned in `.loom/resync-ignore` → preserved, recorded in
 ///   `report.preserved_repo_owned`,
 /// * listed in the previous install's `installed_files` → removed,
@@ -169,6 +108,10 @@ pub fn merge_dir_with_report(
 ///
 /// A subdirectory is removed only once it is empty, so a preserved file keeps
 /// its parent directory alive.
+///
+/// A symlinked `dst` is left alone entirely (#16390): `read_dir` on it would
+/// enumerate the linked host install, and every removal below would unlink
+/// inside it.
 pub fn clean_managed_dir(
     src: &Path,
     dst: &Path,
@@ -176,7 +119,7 @@ pub fn clean_managed_dir(
     ownership: &OwnershipBoundary,
     report: &mut InitReport,
 ) -> io::Result<()> {
-    if !dst.exists() {
+    if !dst.exists() || is_linked_out(dst) {
         return Ok(());
     }
 
@@ -196,8 +139,14 @@ pub fn clean_managed_dir(
             // exactly the behavior we want here.
             let _ = fs::remove_dir(&entry_path);
         } else {
-            match ownership.classify(&rel_path, src_path.is_file()) {
+            let shipped_now = src_path.is_file();
+            match ownership.classify(&rel_path, shipped_now) {
                 Ownership::Loom => {
+                    if shipped_now
+                        && ownership.discarded_pin_edit(&rel_path, &entry_path, &src_path)
+                    {
+                        report.discarded_pin_edits.push(rel_path.clone());
+                    }
                     fs::remove_file(&entry_path)?;
                     report.removed.push(rel_path);
                 }
@@ -210,32 +159,20 @@ pub fn clean_managed_dir(
     Ok(())
 }
 
-/// Force-merge directory recursively with reporting
-///
-/// Like `merge_dir_with_report` but OVERWRITES files from defaults while
-/// still preserving custom files (files in dst that don't exist in src).
-/// This is used for reinstallation to update Loom files while keeping
-/// project-specific customizations.
-pub fn force_merge_dir_with_report(
-    src: &Path,
-    dst: &Path,
-    prefix: &str,
-    report: &mut InitReport,
-) -> io::Result<()> {
-    force_merge_dir_with_report_filtered(src, dst, prefix, report, &|_| false)
-}
-
 /// Force-merge directory recursively with reporting, honoring a skip predicate.
 ///
-/// Identical to [`force_merge_dir_with_report`] but consults `skip` for every
-/// file. Skipped source files are NOT copied and NOT reported as added /
-/// updated; if such a file already exists in the destination it is left in
-/// place (we do not delete user-resolved local copies — the consumer install
-/// path either never created the file in the first place, or it predates the
-/// skip rule).
+/// Like [`merge_dir_with_report_filtered`] but OVERWRITES files from defaults
+/// while still preserving custom files (files in dst that don't exist in src):
+/// used for reinstallation to update Loom files while keeping project-specific
+/// customizations. Consults `skip` for every file. Skipped source files are NOT
+/// copied and NOT reported as added / updated; if such a file already exists in
+/// the destination it is left in place (we do not delete user-resolved local
+/// copies — the consumer install path either never created the file in the
+/// first place, or it predates the skip rule).
 ///
 /// See [`copy_dir_with_report_filtered`] for predicate semantics. Used by
-/// `setup_repository_scaffolding` for the `.claude/` reinstall path.
+/// `setup_repository_scaffolding` for the `.claude/` reinstall path and the
+/// `.github/` force reinstall.
 pub fn force_merge_dir_with_report_filtered(
     src: &Path,
     dst: &Path,
@@ -243,30 +180,66 @@ pub fn force_merge_dir_with_report_filtered(
     report: &mut InitReport,
     skip: &dyn Fn(&str) -> bool,
 ) -> io::Result<()> {
+    sync_dir_with_report(src, dst, prefix, report, true, true, skip)
+}
+
+/// The one recursive directory sync behind [`copy_dir_with_report_filtered`],
+/// [`merge_dir_with_report_filtered`] and [`force_merge_dir_with_report_filtered`].
+///
+/// Creates `dst`, then for each entry of `src` recurses into subdirectories
+/// and otherwise consults `skip(rel_path)`, which omits the file from both
+/// the copy and the report. A file that already exists in `dst` is
+/// overwritten and recorded in `report.updated` when `overwrite` is set, and
+/// otherwise left untouched and recorded in `report.preserved`; a file that
+/// does not exist yet is copied and recorded in `report.added`. When
+/// `preserve_custom` is set, every directory level is first scanned for
+/// files present in `dst` but not in `src`, which are recorded in
+/// `report.preserved` as custom files.
+///
+/// A symlinked `dst` — live or dangling — is never written through
+/// (#16390): `create_dir_all` and `copy` both follow directory links (or
+/// fail with `EEXIST` on a dangling one), which would install into the
+/// linked host install. The directory is recorded in `report.linked` once
+/// and the level is skipped; a linked subdirectory is caught at its own
+/// recursion level.
+fn sync_dir_with_report(
+    src: &Path,
+    dst: &Path,
+    prefix: &str,
+    report: &mut InitReport,
+    overwrite: bool,
+    preserve_custom: bool,
+    skip: &dyn Fn(&str) -> bool,
+) -> io::Result<()> {
+    if is_linked_out(dst) {
+        record_linked(report, prefix);
+        return Ok(());
+    }
     fs::create_dir_all(dst)?;
 
-    // Collect files in source for comparison
-    let src_files: HashSet<_> = fs::read_dir(src)?
-        .filter_map(std::result::Result::ok)
-        .map(|e| e.file_name())
-        .collect();
+    if preserve_custom {
+        // Collect files in source for comparison
+        let src_files: HashSet<_> = fs::read_dir(src)?
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.file_name())
+            .collect();
 
-    // Check for files in dst that aren't in src (custom files) - these are preserved
-    if dst.exists() {
-        for entry in fs::read_dir(dst)? {
-            let entry = entry?;
-            let file_name = entry.file_name();
-            if !src_files.contains(&file_name) {
-                let rel_path = format!("{}/{}", prefix, file_name.to_string_lossy());
-                // This is a custom file not in defaults - preserved
-                if entry.file_type()?.is_file() {
-                    report.preserved.push(rel_path);
+        // Check for files in dst that aren't in src (custom files)
+        if dst.exists() {
+            for entry in fs::read_dir(dst)? {
+                let entry = entry?;
+                let file_name = entry.file_name();
+                if !src_files.contains(&file_name) {
+                    let rel_path = format!("{}/{}", prefix, file_name.to_string_lossy());
+                    // This is a custom file not in defaults - preserved
+                    if entry.file_type()?.is_file() {
+                        report.preserved.push(rel_path);
+                    }
                 }
             }
         }
     }
 
-    // Process source files - overwrite existing files from defaults
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
@@ -276,18 +249,30 @@ pub fn force_merge_dir_with_report_filtered(
         let rel_path = format!("{}/{}", prefix, file_name.to_string_lossy());
 
         if file_type.is_dir() {
-            force_merge_dir_with_report_filtered(&src_path, &dst_path, &rel_path, report, skip)?;
+            sync_dir_with_report(
+                &src_path,
+                &dst_path,
+                &rel_path,
+                report,
+                overwrite,
+                preserve_custom,
+                skip,
+            )?;
         } else {
             if skip(&rel_path) {
                 continue;
             }
             let existed = dst_path.exists();
-            // Always copy from source (overwrite if exists)
-            fs::copy(&src_path, &dst_path)?;
-            if existed {
-                report.updated.push(rel_path);
+            if existed && !overwrite {
+                // File exists - preserve it (don't overwrite)
+                report.preserved.push(rel_path);
             } else {
-                report.added.push(rel_path);
+                fs::copy(&src_path, &dst_path)?;
+                if existed {
+                    report.updated.push(rel_path);
+                } else {
+                    report.added.push(rel_path);
+                }
             }
         }
     }
@@ -304,6 +289,10 @@ pub fn force_merge_dir_with_report_filtered(
 /// If `template_ctx` is provided, source files containing template variables (`{{`)
 /// are substituted before comparison so that template-expanded installed files
 /// don't produce false-positive mismatches.
+///
+/// A symlinked `dst` directory is not verified (#16390): the copy step skipped
+/// it on purpose, so its content is the linked host install's, not ours to
+/// compare — and a dangling link is not a "missing" installation.
 pub fn verify_copied_files(
     src: &Path,
     dst: &Path,
@@ -311,7 +300,7 @@ pub fn verify_copied_files(
     report: &mut InitReport,
     template_ctx: Option<&TemplateContext>,
 ) {
-    if !src.exists() || !dst.exists() {
+    if !src.exists() || !dst.exists() || is_linked_out(dst) {
         return;
     }
 
@@ -393,6 +382,14 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// Report vectors are filled in `fs::read_dir` order, which is
+    /// filesystem-dependent, so compare them as sorted path lists.
+    fn sorted(paths: &[String]) -> Vec<&str> {
+        let mut paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        paths.sort_unstable();
+        paths
+    }
+
     #[test]
     fn test_force_merge_preserves_custom_files() {
         let temp_dir = TempDir::new().unwrap();
@@ -411,7 +408,7 @@ mod tests {
 
         // Force-merge directories
         let mut report = super::super::InitReport::default();
-        force_merge_dir_with_report(&src, &dst, "roles", &mut report).unwrap();
+        force_merge_dir_with_report_filtered(&src, &dst, "roles", &mut report, &|_| false).unwrap();
 
         // Verify: builder.md was UPDATED (overwritten from defaults)
         let builder = fs::read_to_string(dst.join("builder.md")).unwrap();
@@ -430,6 +427,110 @@ mod tests {
         assert!(report.updated.contains(&"roles/builder.md".to_string()));
         assert!(report.added.contains(&"roles/judge.md".to_string()));
         assert!(report.preserved.contains(&"roles/designer.md".to_string()));
+    }
+
+    #[test]
+    fn test_merge_dir_with_report_preserves_existing_and_custom_files() {
+        // Non-overwriting merge: an install that already has the file keeps
+        // its copy, whether that file came from an older defaults tree or is
+        // entirely custom. Both are reported as preserved; only files the
+        // install lacks are copied and reported as added.
+        let temp_dir = TempDir::new().unwrap();
+        let src = temp_dir.path().join("src");
+        let dst = temp_dir.path().join("dst");
+
+        // Defaults: at each depth, one file the install already has and one
+        // it lacks.
+        fs::create_dir_all(src.join("commands").join("loom")).unwrap();
+        fs::write(src.join("builder.md"), "v2 builder").unwrap();
+        fs::write(src.join("judge.md"), "v2 judge").unwrap();
+        fs::write(src.join("commands").join("loom").join("builder.md"), "v2 loom builder").unwrap();
+        fs::write(src.join("commands").join("loom").join("release.md"), "v2 release").unwrap();
+
+        // Existing install: a locally modified default at each depth, a
+        // custom file at each depth, and a custom directory.
+        fs::create_dir_all(dst.join("commands").join("loom")).unwrap();
+        fs::create_dir_all(dst.join("custom-notes")).unwrap();
+        fs::write(dst.join("builder.md"), "local builder").unwrap();
+        fs::write(dst.join("designer.md"), "custom designer").unwrap();
+        fs::write(dst.join("commands").join("loom").join("builder.md"), "local loom builder")
+            .unwrap();
+        fs::write(dst.join("commands").join("my-custom.md"), "mine").unwrap();
+        fs::write(dst.join("custom-notes").join("keep.md"), "keep").unwrap();
+
+        let mut report = super::super::InitReport::default();
+        merge_dir_with_report_filtered(&src, &dst, "roles", &mut report, &|_| false).unwrap();
+
+        // Existing files keep their local content; new defaults files are
+        // copied.
+        assert_eq!(fs::read_to_string(dst.join("builder.md")).unwrap(), "local builder");
+        assert_eq!(fs::read_to_string(dst.join("designer.md")).unwrap(), "custom designer");
+        assert_eq!(
+            fs::read_to_string(dst.join("commands").join("loom").join("builder.md")).unwrap(),
+            "local loom builder"
+        );
+        assert_eq!(fs::read_to_string(dst.join("commands").join("my-custom.md")).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(dst.join("judge.md")).unwrap(), "v2 judge");
+        assert_eq!(
+            fs::read_to_string(dst.join("commands").join("loom").join("release.md")).unwrap(),
+            "v2 release"
+        );
+        assert_eq!(fs::read_to_string(dst.join("custom-notes").join("keep.md")).unwrap(), "keep");
+
+        // The custom-file scan and the non-overwriting walk both feed
+        // `preserved`. A destination-only directory is not descended into, so
+        // its files are left alone but not reported.
+        assert_eq!(sorted(&report.added), ["roles/commands/loom/release.md", "roles/judge.md"]);
+        assert_eq!(
+            sorted(&report.preserved),
+            [
+                "roles/builder.md",
+                "roles/commands/loom/builder.md",
+                "roles/commands/my-custom.md",
+                "roles/designer.md",
+            ]
+        );
+        assert!(report.updated.is_empty());
+    }
+
+    #[test]
+    fn test_copy_dir_with_report_records_added_then_updated() {
+        // A plain copy has no custom-file scan and always overwrites: the
+        // first pass reports every file as added, a second pass over the same
+        // tree reports the same files as updated, and destination-only files
+        // are left in place without being reported.
+        let temp_dir = TempDir::new().unwrap();
+        let src = temp_dir.path().join("src");
+        let dst = temp_dir.path().join("dst");
+
+        fs::create_dir_all(src.join("commands").join("loom")).unwrap();
+        fs::write(src.join("builder.md"), "v1 builder").unwrap();
+        fs::write(src.join("commands").join("loom").join("judge.md"), "v1 judge").unwrap();
+
+        let mut report = super::super::InitReport::default();
+        copy_dir_with_report(&src, &dst, "roles", &mut report).unwrap();
+
+        assert_eq!(fs::read_to_string(dst.join("builder.md")).unwrap(), "v1 builder");
+        assert_eq!(
+            fs::read_to_string(dst.join("commands").join("loom").join("judge.md")).unwrap(),
+            "v1 judge"
+        );
+        assert_eq!(sorted(&report.added), ["roles/builder.md", "roles/commands/loom/judge.md"]);
+        assert!(report.updated.is_empty());
+        assert!(report.preserved.is_empty());
+
+        // Second pass over the existing install, with changed defaults.
+        fs::write(src.join("builder.md"), "v2 builder").unwrap();
+        fs::write(dst.join("designer.md"), "custom designer").unwrap();
+
+        let mut report = super::super::InitReport::default();
+        copy_dir_with_report(&src, &dst, "roles", &mut report).unwrap();
+
+        assert_eq!(fs::read_to_string(dst.join("builder.md")).unwrap(), "v2 builder");
+        assert_eq!(fs::read_to_string(dst.join("designer.md")).unwrap(), "custom designer");
+        assert_eq!(sorted(&report.updated), ["roles/builder.md", "roles/commands/loom/judge.md"]);
+        assert!(report.added.is_empty());
+        assert!(report.preserved.is_empty());
     }
 
     #[test]
@@ -630,6 +731,48 @@ mod tests {
             .any(|p| p == ".claude/commands/loom/release.md"));
 
         // Custom command preserved (existing behavior).
+        assert!(report
+            .preserved
+            .contains(&".claude/commands/my-custom.md".to_string()));
+    }
+
+    #[test]
+    fn test_merge_dir_with_report_filtered_skips_matching_files() {
+        // Issue #17241: the non-overwriting merge must honor the skip
+        // predicate too. A skipped file is neither copied nor reported — in
+        // particular an existing copy is NOT frozen into `preserved` — so a
+        // dedicated writer owns the file's only report entry.
+        let temp_dir = TempDir::new().unwrap();
+        let src = temp_dir.path().join("src");
+        let dst = temp_dir.path().join("dst");
+
+        fs::create_dir_all(src.join("commands").join("loom")).unwrap();
+        fs::write(src.join("commands").join("loom").join("builder.md"), "v2").unwrap();
+        fs::write(src.join("commands").join("loom").join("release.md"), "v2-internal").unwrap();
+
+        fs::create_dir_all(dst.join("commands").join("loom")).unwrap();
+        fs::write(dst.join("commands").join("loom").join("release.md"), "local copy").unwrap();
+        fs::write(dst.join("commands").join("my-custom.md"), "mine").unwrap();
+
+        let mut report = super::super::InitReport::default();
+        merge_dir_with_report_filtered(&src, &dst, ".claude", &mut report, &|p| {
+            p == ".claude/commands/loom/release.md"
+        })
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(dst.join("commands").join("loom").join("release.md")).unwrap(),
+            "local copy"
+        );
+        for list in [&report.added, &report.updated, &report.preserved] {
+            assert!(
+                !list.iter().any(|p| p == ".claude/commands/loom/release.md"),
+                "a skipped file must not be reported: {list:?}"
+            );
+        }
+        assert!(report
+            .added
+            .contains(&".claude/commands/loom/builder.md".to_string()));
         assert!(report
             .preserved
             .contains(&".claude/commands/my-custom.md".to_string()));

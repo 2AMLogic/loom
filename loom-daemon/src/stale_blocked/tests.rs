@@ -437,6 +437,7 @@ fn input(body: &str, comments: &[(&str, &str)]) -> extract::Input {
                 ..extract::Comment::default()
             })
             .collect(),
+        ..extract::Input::default()
     }
 }
 
@@ -500,6 +501,43 @@ fn cited_among_is_empty_on_an_empty_input() {
     assert!(cited_among(Artifact::Issue, &input("", &[]), &[180]).is_empty());
 }
 
+// --- #17442: an epic-phase child's parent link is not a citation -------------
+
+/// iapyx#8's shape: a phase issue parked on #5 whose body opens with the
+/// `**Epic**` line naming its (still open) parent #7.
+const EPIC_PHASE_CHILD: &str = "**Epic**: #7 — Conformance and differential infrastructure\n\n\
+                               ## Dependencies\n\nPart of epic #7. Phase 1, no blocking \
+                               dependencies inside the epic.\n\n\
+                               <!-- loom:park Blocked by: #5 by=builder reason=\"needs #5\" -->";
+
+fn epic_phase_input(body: &str) -> extract::Input {
+    let mut i = input(body, &[]);
+    i.labels = vec![extract::EPIC_PHASE_LABEL.to_string()];
+    i
+}
+
+#[test]
+fn cited_among_ignores_an_epic_phase_child_s_parent_link() {
+    // #5 closed selects the child; #7 closing later must not select it through
+    // the `**Epic**` line, and the open parent is never in the way of #5.
+    let i = epic_phase_input(EPIC_PHASE_CHILD);
+    assert_eq!(cited_among(Artifact::Issue, &i, &[5, 7]), vec![5]);
+    assert_eq!(cited_among(Artifact::Issue, &i, &[7]), Vec::<i64>::new());
+}
+
+#[test]
+fn cited_among_keeps_an_epic_link_on_an_issue_without_the_phase_label() {
+    // Unchanged outside `loom:epic-phase` (#17442 AC 4).
+    let i = input(EPIC_PHASE_CHILD, &[]);
+    assert_eq!(cited_among(Artifact::Issue, &i, &[5, 7]), vec![5, 7]);
+}
+
+#[test]
+fn cited_among_still_sees_an_explicit_blocker_beside_the_parent_link() {
+    let i = epic_phase_input(&format!("{EPIC_PHASE_CHILD}\nBlocked by #9"));
+    assert_eq!(cited_among(Artifact::Issue, &i, &[5, 7, 9]), vec![5, 9]);
+}
+
 fn remote(repo: &str, number: i64, state: &str) -> RemoteRef {
     RemoteRef {
         repo: repo.to_string(),
@@ -539,14 +577,14 @@ fn a_closed_local_number_does_not_clear_a_cross_repo_blocker() {
     // Local #5 closed (prose), but the park names o/r#5 which is open: the park
     // text, once masked, carries no local #5 at all.
     let body = "<!-- loom:park Blocked by: o/r#5 -->";
-    let input = crate::dep_recheck::extract::Input {
+    let input = extract::Input {
         body: body.to_string(),
-        comments: Vec::new(),
+        ..extract::Input::default()
     };
     assert!(cited_among(Artifact::Issue, &input, &[5]).is_empty());
-    let local = crate::dep_recheck::extract::Input {
+    let local = extract::Input {
         body: "<!-- loom:park Blocked by: #5 -->".to_string(),
-        comments: Vec::new(),
+        ..extract::Input::default()
     };
     assert_eq!(cited_among(Artifact::Issue, &local, &[5]), vec![5]);
 }

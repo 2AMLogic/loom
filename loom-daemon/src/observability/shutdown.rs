@@ -102,26 +102,30 @@ async fn drain_until<E: Exporter>(
     deadline: Instant,
 ) -> bool {
     tokio::time::timeout_at(deadline, async {
-        loop {
+        while Instant::now() < deadline {
             match super::sender::try_flush(queue, exporter, batch_size, status).await {
                 super::sender::FlushOutcome::Empty => return exporter.flush().await.is_ok(),
                 super::sender::FlushOutcome::Sent(_) => {}
                 super::sender::FlushOutcome::Failed => return false,
             }
         }
+        false
     })
     .await
     .unwrap_or(false)
 }
 
 pub async fn flush_before_shutdown(budget: Duration) {
+    flush_until(Instant::now() + budget).await;
+}
+
+async fn flush_until(deadline: Instant) {
     let senders = {
         let mut registry = SENDERS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         std::mem::take(&mut *registry)
     };
-    let deadline = Instant::now() + budget;
     let mut replies = Vec::new();
     for sender in senders {
         let (reply, received) = oneshot::channel();
@@ -151,9 +155,25 @@ pub async fn intercept(request: &crate::types::Request) {
 /// The `daemon.exit` record (#11839) is enqueued first so the final drain
 /// carries it.
 pub async fn exit(code: i32, cause: super::daemon_exit::ExitCause) -> ! {
-    super::daemon_exit::emit(cause, code);
-    flush_before_shutdown(Duration::from_secs(2)).await;
+    emit_and_flush(Duration::from_secs(2), move || super::daemon_exit::emit(cause, code)).await;
     std::process::exit(code)
+}
+
+/// Exit-record construction and fanout do synchronous filesystem work.
+/// The production caller exits the process as soon as this shared budget ends.
+async fn emit_and_flush(budget: Duration, emit: impl FnOnce() + Send + 'static) {
+    let deadline = Instant::now() + budget;
+    let mut task = tokio::task::spawn_blocking(emit);
+    match tokio::time::timeout_at(deadline, &mut task).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => log::warn!("observability: exit record task failed: {error}"),
+        Err(_) => {
+            task.abort();
+            log::warn!("observability: shutdown deadline expired enqueuing exit record");
+            return;
+        }
+    }
+    flush_until(deadline).await;
 }
 
 #[cfg(test)]
@@ -289,6 +309,109 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), ["unknown"]);
         assert_eq!(queue.len(), 0);
         task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn expired_drain_does_not_ack_after_the_peer_releases_its_lock() {
+        use super::super::daemon_exit::{build_record, emit_to, ExitCause};
+        use super::super::exporter::{BatchOutcome, SignalCounts};
+        use crate::fs_util::FileLock;
+        struct HoldDuringAck(std::path::PathBuf, std::sync::mpsc::Sender<FileLock>);
+        impl Exporter for HoldDuringAck {
+            async fn emit_batch(
+                &self,
+                _: &[TelemetryEnvelope],
+            ) -> Result<(), super::super::exporter::ExportError> {
+                unreachable!()
+            }
+            async fn emit_batch_outcome(&self, _: &[TelemetryEnvelope]) -> BatchOutcome {
+                self.1
+                    .send(FileLock::lock_exclusive(&self.0).unwrap())
+                    .unwrap();
+                BatchOutcome {
+                    acknowledged: 1,
+                    signals: [(
+                        "log_records".into(),
+                        SignalCounts {
+                            rejected: 1,
+                            ..Default::default()
+                        },
+                    )]
+                    .into(),
+                    ..BatchOutcome::default()
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.jsonl");
+        let queue = DurableQueue::open(path.clone(), 5);
+        emit_to(&queue, "host", build_record(ExitCause::IpcShutdown, 0, vec![], None, None));
+        let (lock, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let _lock = held.recv_timeout(Duration::from_secs(2)).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(2));
+        });
+        let sink = HoldDuringAck(dir.path().join("queue.jsonl.lock"), lock);
+        let status = ExportStatus::started("host", "http://localhost", "otlp", 30);
+        let start = Instant::now();
+        assert!(!drain_until(&queue, &sink, 1, &status, start + Duration::from_millis(40)).await);
+        assert!(start.elapsed() < Duration::from_millis(500));
+        release.send(()).unwrap();
+        peer.join().unwrap();
+        assert_eq!(status.snapshot().signal_counts["log_records"].rejected, 1);
+        drop(queue);
+        let reopened = DurableQueue::open(path, 5);
+        assert_eq!(reopened.len(), 1);
+        assert_eq!(reopened.dropped_by_reason().get("receiver_rejected"), Some(&1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn shutdown_budget_includes_a_contended_journal_and_exit_offer() {
+        use super::super::daemon_exit::{build_record, emit_to, ExitCause};
+        use crate::fs_util::FileLock;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.jsonl");
+        let queue = Arc::new(DurableQueue::open(path.clone(), 5));
+        let record = || build_record(ExitCause::IpcShutdown, 0, vec![], None, None);
+        emit_to(queue.as_ref(), "host", record());
+        let lock = FileLock::lock_exclusive(&dir.path().join("queue.jsonl.lock")).unwrap();
+        let (release, released) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let _lock = lock;
+            let _ = released.recv_timeout(Duration::from_secs(2));
+        });
+        let task = spawn_sender(
+            queue.clone(),
+            Sink { stall: false },
+            5,
+            Duration::from_secs(60),
+            Arc::new(ExportStatus::started("host", "http://localhost", "otlp", 30)),
+        );
+        let budget = Duration::from_millis(20);
+        let start = Instant::now();
+        flush_before_shutdown(budget).await;
+        task.await.unwrap();
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert_eq!(queue.len(), 1);
+
+        let start = Instant::now();
+        let (finished, done) = tokio::sync::oneshot::channel();
+        emit_and_flush(budget, move || {
+            emit_to(queue.as_ref(), "host", record());
+            let _ = finished.send(());
+        })
+        .await;
+        assert!(start.elapsed() < Duration::from_millis(500));
+        release.send(()).unwrap();
+        peer.join().unwrap();
+        // The real caller exits at the deadline. In this test, join the
+        // synchronous offer before inspecting or removing its directory.
+        let _ = done.await;
+        assert!(!DurableQueue::open(path, 5).is_empty());
     }
 
     #[tokio::test]

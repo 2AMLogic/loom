@@ -14,7 +14,7 @@
 //! | `Unknown` / `Set` (a fleet host) | false | spawned | [`LoopMode::Fleet`]: floor and repo-ahead rolls only |
 //! | `Unknown` / `Set` (a fleet host) | true | spawned | [`LoopMode::Fleet`]: the same; `enabled` changes nothing |
 //! | `NoStore` | true | spawned | [`LoopMode::ChaseLatest`]: opt-in, settle-gated |
-//! | `NoStore` | false | not spawned | [`LoopMode::Off`], as before |
+//! | `NoStore` | false | only with a positive RSS threshold | [`LoopMode::RssOnly`] or [`LoopMode::Off`] |
 //!
 //! A fleet host never chases the newest release (#10885), so `enabled` has
 //! nothing left to govern there. A store that is named but unusable is a
@@ -48,6 +48,8 @@ pub enum LoopMode {
     },
     /// Not a fleet host, autoUpdate on: the opt-in, settle-gated chase.
     ChaseLatest,
+    /// Only sample RSS. Release checks remain disabled.
+    RssOnly,
     /// Not a fleet host, autoUpdate off: no loop.
     Off,
 }
@@ -66,6 +68,14 @@ impl LoopMode {
         }
     }
 
+    fn with_rss_threshold(self, threshold: Option<u64>) -> Self {
+        if self == Self::Off && threshold.is_some() {
+            Self::RssOnly
+        } else {
+            self
+        }
+    }
+
     /// Whether the loop is spawned at all.
     #[must_use]
     pub fn spawns(self) -> bool {
@@ -81,7 +91,7 @@ impl LoopMode {
                 auto_update_enabled,
             } => auto_update_enabled,
             Self::ChaseLatest => true,
-            Self::Off => false,
+            Self::RssOnly | Self::Off => false,
         }
     }
 
@@ -112,6 +122,7 @@ impl LoopMode {
                 auto_update_enabled: true,
             } => "fleet floor only (autoUpdate.enabled=true has no effect on a fleet host)",
             Self::ChaseLatest => "enabled (no fleet store: chase-latest, settle-gated)",
+            Self::RssOnly => "RSS restart check only",
             Self::Off => "off",
         }
     }
@@ -124,8 +135,7 @@ impl LoopMode {
 #[must_use]
 pub fn idle_reason(chase_enabled: bool, fleet_host: bool) -> Option<String> {
     (!chase_enabled && !fleet_host).then(|| {
-        "not a fleet host this tick, and autoUpdate.enabled=false — the loop runs only for the \
- fleet floor, so nothing is checked"
+        "not a fleet host this tick, and autoUpdate.enabled=false — release checks are disabled"
             .to_string()
     })
 }
@@ -159,7 +169,8 @@ pub fn start(
     let config = super::read_auto_update_config(workspace);
     super::removed_settings::warn_if_set(&config);
     let enabled = super::resolve_enabled(&config);
-    let mode = LoopMode::decide(&crate::fleet_sync::floor_knowledge(), enabled);
+    let mode = LoopMode::decide(&crate::fleet_sync::floor_knowledge(), enabled)
+        .with_rss_threshold(config.restart_above_rss_bytes);
     let _ = MODE.set(mode);
     // #11042: once, at spawn (this runs once per process).
     if let Some(note) = mode.ignored_opt_out_note(explicitly_disabled(&config)) {
@@ -224,6 +235,9 @@ mod tests {
         let off = LoopMode::decide(&FloorKnowledge::NoStore, false);
         assert_eq!(off, LoopMode::Off);
         assert!(!off.spawns());
+        let rss = LoopMode::decide(&FloorKnowledge::NoStore, false).with_rss_threshold(Some(1024));
+        assert_eq!(rss, LoopMode::RssOnly);
+        assert!(rss.spawns() && !rss.config_enabled());
     }
 
     #[test]

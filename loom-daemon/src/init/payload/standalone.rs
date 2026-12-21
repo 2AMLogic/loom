@@ -54,6 +54,11 @@ pub struct Changes {
     pub changed: Vec<String>,
     /// Loom-owned files the payload no longer ships.
     pub removed: Vec<String>,
+    /// `installed_files` entries dropped because their file was already gone
+    /// and the payload no longer ships them (#16309). No file is written for
+    /// them, so they are not counted in [`Self::len`], but they are a change
+    /// a dry run must name.
+    pub pruned: Vec<String>,
 }
 
 impl Changes {
@@ -63,11 +68,11 @@ impl Changes {
         self.added.len() + self.changed.len() + self.removed.len()
     }
 
-    /// No file is named. A resync can still be owed with none: an earlier
-    /// run that never reached its stamp.
+    /// No file is named and no manifest entry would be pruned. A resync can
+    /// still be owed with none: an earlier run that never reached its stamp.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.len() == 0 && self.pruned.is_empty()
     }
 }
 
@@ -156,6 +161,9 @@ impl Report {
                     let _ = writeln!(out, "  {would}{verb} {path}");
                 }
             }
+            for path in &c.pruned {
+                let _ = writeln!(out, "  {would}prune manifest entry {path}");
+            }
         }
         for skip in &self.skipped {
             let _ = writeln!(out, "  skipped {skip}");
@@ -225,10 +233,6 @@ pub fn run_with(payload: &Payload, dest: &Path, dry_run: bool) -> Result<Report>
         .iter()
         .map(|skip| match &skip.why {
             SkipReason::Unusable(why) => format!("{} ({why})", skip.path),
-            SkipReason::NoInstallDate => format!(
-                "{} (records no install date, so it is not re-rendered; reinstall to refresh it)",
-                skip.path
-            ),
             SkipReason::MalformedMarkers(why) => format!(
                 "{} (NOT refreshed: {why}; fix its BEGIN/END markers by hand and resync again)",
                 skip.path
@@ -250,6 +254,7 @@ pub fn run_with(payload: &Payload, dest: &Path, dry_run: bool) -> Result<Report>
         added: diff.added.clone(),
         changed: diff.changed.clone(),
         removed: diff.removed.clone(),
+        pruned: diff.stale.clone(),
     };
     if dry_run {
         report.verdict = Verdict::WouldChange(changes);

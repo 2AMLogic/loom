@@ -9,7 +9,7 @@
 //! it bootstraps the **sim toolchain only** — ngspice, Xyce, and the two open
 //! PDKs, pinned to explicit refs. It does **not**:
 //!
-//! - Provision a VM or contact a cloud CLI (that stays in `repo:remote`, per
+//! - Provision a VM or contact a cloud CLI (that stays outside loom, per
 //!   epic #4340's boundary — this consumes "a reachable box + an SSH alias",
 //!   exactly like [`super::add_worker`]).
 //! - Call the Tailscale API or touch forge/token credentials — a sim runner
@@ -116,8 +116,7 @@ pub const SPICE_BASE: &str = ".loom/spice";
 /// Operator inputs for a single `fleet bootstrap-spice` invocation.
 #[derive(Debug, Clone)]
 pub struct SpiceBootstrapConfig {
-    /// SSH alias/host to reach the runner (from `repo:remote` or operator
-    /// supplied).
+    /// SSH alias/host to reach the runner (operator supplied).
     pub ssh_host: String,
     /// Print the ordered plan without contacting the host.
     pub dry_run: bool,

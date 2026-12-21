@@ -21,7 +21,7 @@ pub const MIN_GH_VERSION: GhVersion = GhVersion(2, 100, 0);
 const REPUBLISH: Duration = crate::credential_preflight::GITHUB_APP_REFRESH_INTERVAL;
 
 /// The file beside the profiles naming the `gh` the daemon version-checked.
-const GH_MARKER: &str = "gh-ok";
+pub(super) const GH_MARKER: &str = "gh-ok";
 
 /// `gh --version` deadline: it never touches the network.
 const GH_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -61,35 +61,13 @@ pub trait Deps {
     fn read_key(&self, r: &KeyRef, aws: &super::AwsAccess<'_>) -> Result<String, String>;
 }
 
-struct RealDeps;
+pub(crate) struct RealDeps;
 
 impl Deps for RealDeps {
     fn gh(&self, base: &Path) -> Option<(PathBuf, GhVersion)> {
         let program = crate::gh_invocation::resolver::resolve().program;
         let path = canonical_program(&program)?;
-        // Through the facade, under the (credential-less) base directory as
-        // GH_CONFIG_DIR: a `gh` wrapper that mints a token when the caller
-        // chose none (the workers' App shim) passes straight through.
-        let out = crate::gh_invocation::GhInvocation::new(
-            crate::gh_invocation::Operation::new("gh.version"),
-            crate::gh_invocation::AccessIntent::Read,
-            crate::gh_invocation::GhTarget::None,
-            GH_VERSION_TIMEOUT,
-        )
-        .program(&program)
-        .arg("--version")
-        .gh_config_dir(Some(base))
-        .without_token_env()
-        .gateway_exempt()
-        .execute()
-        .ok()?;
-        let crate::gh_invocation::GhCompletion::Captured(crate::proc_exec::Completion::Exited(out)) =
-            out
-        else {
-            return None;
-        };
-        let v = parse_gh_version(&String::from_utf8_lossy(&out.stdout))?;
-        Some((path, v))
+        Some((path, probe_gh_version(Path::new(&program), base)?))
     }
 
     fn read_key(&self, r: &KeyRef, aws: &super::AwsAccess<'_>) -> Result<String, String> {
@@ -103,24 +81,63 @@ pub(super) fn canonical_program(program: &str) -> Option<PathBuf> {
     let found = if p.components().count() > 1 {
         Some(p.to_path_buf())
     } else {
-        std::env::split_paths(&std::env::var_os("PATH")?)
-            .map(|d| d.join(program))
-            .find(|c| crate::agent_gh::next_gh::is_executable(c))
+        crate::fs_util::find_executable_on_path(program)
     }?;
     std::fs::canonicalize(found).ok()
 }
 
-/// Whether `base`'s marker names `gh` (canonicalized). The front calls this.
+/// Probe `gh --version` directly with no forge credentials and a bounded
+/// deadline. Used by container workers (and cross-OS container mounts where
+/// the host's recorded `gh` path does not exist inside the Linux container)
+/// to prove `gh >= MIN_GH_VERSION` before routing through the gateway.
+#[must_use]
+pub(crate) fn probe_gh_version(gh: &Path, base: &Path) -> Option<GhVersion> {
+    use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
+
+    // The base itself holds no profile. Naming it also keeps the workers'
+    // App wrapper from minting a token for this local probe.
+    let out = GhInvocation::new(
+        Operation::new("gh.version"),
+        AccessIntent::Read,
+        GhTarget::None,
+        GH_VERSION_TIMEOUT,
+    )
+    .program(gh.to_str()?)
+    .arg("--version")
+    .gh_config_dir(Some(base))
+    .without_token_env()
+    .gateway_exempt()
+    .run();
+    parse_gh_version(&String::from_utf8_lossy(&out.ok_output()?.stdout))
+}
+
+/// Whether `base`'s marker names `gh` (canonicalized), or — when the host's
+/// recorded path does not exist in this filesystem (e.g. a macOS host's
+/// `/opt/homebrew/bin/gh` mounted into a Linux session container whose `gh`
+/// is `/usr/bin/gh`) — `gh` itself reports at least [`MIN_GH_VERSION`].
+/// When the recorded path *does* exist, only an exact canonical match passes,
+/// so a second, unverified `gh` on the same host is still rejected.
 #[must_use]
 pub fn gh_marker_matches(base: &Path, gh: &Path) -> bool {
     let Ok(recorded) = std::fs::read_to_string(base.join(GH_MARKER)) else {
         return false;
     };
-    std::fs::canonicalize(gh).is_ok_and(|c| c.to_string_lossy() == recorded.trim())
+    let recorded = recorded.trim();
+    if recorded.is_empty() {
+        return false;
+    }
+    let Ok(canon) = std::fs::canonicalize(gh) else {
+        return false;
+    };
+    if canon.to_string_lossy() == recorded {
+        return true;
+    }
+    !Path::new(recorded).exists()
+        && probe_gh_version(&canon, base).is_some_and(|v| v >= MIN_GH_VERSION)
 }
 
-/// Whether `path` is a real (non-symlink) directory owned by this uid that
-/// no other user can write to: what the daemon publishes (0700).
+/// Whether `path` is a real (non-symlink) directory owned by a trusted uid
+/// that no other user can write to: what the daemon publishes (0700).
 fn private_dir(path: &Path) -> bool {
     owned_and_closed(path, true)
 }
@@ -130,6 +147,14 @@ fn private_file(path: &Path) -> bool {
     owned_and_closed(path, false)
 }
 
+/// Outside a container, only the effective uid is trusted. Inside a Docker
+/// container (`/.dockerenv`), Docker Desktop on macOS presents host bind
+/// mounts as uid 0 while the worker runs as uid 1000 (`loom`), so uid 0 is
+/// accepted there alongside `euid` (still requiring `mode & 0o022 == 0`).
+pub(super) const fn uid_trusted(uid: u32, euid: u32, in_container: bool) -> bool {
+    uid == euid || (in_container && uid == 0)
+}
+
 fn owned_and_closed(path: &Path, dir: bool) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Ok(m) = std::fs::symlink_metadata(path) else {
@@ -137,7 +162,8 @@ fn owned_and_closed(path: &Path, dir: bool) -> bool {
     };
     let kind = if dir { m.is_dir() } else { m.is_file() };
     // SAFETY: geteuid only reads the caller's effective user id.
-    kind && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o022 == 0
+    let euid = unsafe { libc::geteuid() };
+    kind && uid_trusted(m.uid(), euid, Path::new("/.dockerenv").exists()) && m.mode() & 0o022 == 0
 }
 
 /// Whether a consumer other than the daemon may trust `base` (the value of
@@ -288,40 +314,21 @@ impl Refresher {
         version: GhVersion,
         deps: &dyn Deps,
     ) -> PassOutcome {
-        let mut owners = Vec::new();
-        let mut failed = Vec::new();
-        let region = super::resolve_region(cfg.region.as_deref(), &|k| {
-            std::env::var(k).ok().filter(|v| !v.is_empty())
-        });
-        let aws = super::AwsAccess {
-            region: region.as_deref(),
-            profile: &cfg.aws_profile,
-        };
-        for (owner, r) in &cfg.key_refs {
-            let dir = base.join(owner);
-            let result = deps.read_key(r, &aws).and_then(|key| {
-                publish_profile(&dir, &key, &cfg.api_host).map_err(|e| e.to_string())
+        let wrote = write_all(base, cfg, gh_path, deps);
+        for (owner, why) in &wrote.failed {
+            self.log_once(format!("{owner}: {why}"), |m| {
+                log::warn!(
+                    "forge_gateway: no gateway profile for {m}; that owner's reads keep \
+                     today's routing — 2am#4367"
+                );
             });
-            match result {
-                Ok(()) => owners.push(owner.clone()),
-                Err(why) => {
-                    let _ = std::fs::remove_dir_all(&dir);
-                    self.log_once(format!("{owner}: {why}"), |m| {
-                        log::warn!(
-                            "forge_gateway: no gateway profile for {m}; that owner's reads keep \
-                             today's routing — 2am#4367"
-                        );
-                    });
-                    failed.push(owner.clone());
-                }
-            }
         }
-        remove_strays(base, &cfg.key_refs.keys().cloned().collect());
-        let marker = write_private(&base.join(GH_MARKER), gh_path.to_string_lossy().as_bytes());
-        if marker.is_err() {
+        if !wrote.marker_ok {
             // Without the marker no agent front routes; the daemon still does.
             log::warn!("forge_gateway: could not write {GH_MARKER} in {}", base.display());
         }
+        let owners = wrote.owners;
+        let failed = wrote.failed.into_iter().map(|(owner, _)| owner).collect();
         let set: BTreeSet<String> = owners.iter().cloned().collect();
         // The version is re-probed on every due pass; what used to hide an
         // upgraded `gh` was this line logging only when the owner set moved.
@@ -357,6 +364,59 @@ impl Refresher {
     }
 }
 
+/// [`write_all`]'s result: what a pass wrote, what it could not (with a
+/// reason that never contains the key), and whether the `gh` marker could
+/// be stamped — without it no reader adopts the publication.
+#[derive(Debug, Clone, Default)]
+pub(super) struct WriteAll {
+    pub owners: Vec<String>,
+    pub failed: Vec<(String, String)>,
+    pub marker_ok: bool,
+}
+
+/// The write half of one pass, shared by the daemon's refresh loop and the
+/// session publisher ([`super::session`]): every configured owner's profile
+/// into `base`, the stray sweep, and the `gh` marker. Owns no process state
+/// (the daemon's `Active` set and its log-once bookkeeping stay with
+/// [`Refresher`]).
+pub(super) fn write_all(
+    base: &Path,
+    cfg: &GatewayConfig,
+    gh_path: &Path,
+    deps: &dyn Deps,
+) -> WriteAll {
+    let mut owners = Vec::new();
+    let mut failed = Vec::new();
+    let region = super::resolve_region(cfg.region.as_deref(), &|k| {
+        std::env::var(k).ok().filter(|v| !v.is_empty())
+    });
+    let aws = super::AwsAccess {
+        region: region.as_deref(),
+        profile: &cfg.aws_profile,
+    };
+    for (owner, r) in &cfg.key_refs {
+        let dir = base.join(owner);
+        let result = deps
+            .read_key(r, &aws)
+            .and_then(|key| publish_profile(&dir, &key, &cfg.api_host).map_err(|e| e.to_string()));
+        match result {
+            Ok(()) => owners.push(owner.clone()),
+            Err(why) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                failed.push((owner.clone(), why));
+            }
+        }
+    }
+    remove_strays(base, &cfg.key_refs.keys().cloned().collect());
+    let marker_ok =
+        write_private(&base.join(GH_MARKER), gh_path.to_string_lossy().as_bytes()).is_ok();
+    WriteAll {
+        owners,
+        failed,
+        marker_ok,
+    }
+}
+
 /// Remove every profile under `base` whose owner is not in `keep`.
 fn remove_strays(base: &Path, keep: &BTreeSet<String>) {
     let Ok(entries) = std::fs::read_dir(base) else {
@@ -377,7 +437,7 @@ pub fn teardown(base: &Path) {
     }
 }
 
-fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+pub(super) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {

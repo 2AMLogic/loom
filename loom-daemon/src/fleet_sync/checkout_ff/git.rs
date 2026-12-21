@@ -10,7 +10,7 @@
 //! `FETCH_HEAD`). Nothing here runs `reset`, `rebase`, `stash` or `clean`,
 //! makes a merge commit, or removes a lock file.
 //!
-//! Two commands use the network: [`remote_head`] and [`fetch`]. Every ref
+//! Network reads use `ls-remote` or [`fetch`]. Every ref
 //! operand that comes from the remote sits behind a standalone `--` (#9106,
 //! #9479), and the default branch's name is checked with
 //! [`crate::refname::check_refname`] before it is used at all.
@@ -20,6 +20,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use crate::cmd_out::CmdOutcome;
+use crate::fleet_sync::checkout_ff::external_change::FF_OP;
 use crate::fleet_sync::git_spawn_log::{memory_config_for, run_logged};
 
 /// Bound for `git ls-remote` of one ref: a connection and a ref advertisement.
@@ -62,11 +63,25 @@ pub(super) fn run(
     args: &[&str],
     timeout: Duration,
 ) -> Result<Output, String> {
-    run_with_index(root, config, args, timeout, None)
+    run_as("checkout_ff", root, config, args, timeout, None)
 }
 
 /// [`run`], with `GIT_INDEX_FILE` set to `index` when it is `Some`.
 fn run_with_index(
+    root: &Path,
+    config: &[&str],
+    args: &[&str],
+    timeout: Duration,
+    index: Option<&Path>,
+) -> Result<Output, String> {
+    run_as("checkout_ff", root, config, args, timeout, index)
+}
+
+/// [`run_with_index`], logging the spawn under `site` (#15301): a read-only
+/// probe that reuses this module's `git` runner must not show up in
+/// `git_spawn` as a `checkout_ff` pass.
+fn run_as(
+    site: &'static str,
     root: &Path,
     config: &[&str],
     args: &[&str],
@@ -78,7 +93,7 @@ fn run_with_index(
         cmd.env("GIT_INDEX_FILE", index);
     }
     crate::credential_preflight::apply_gh_config_for_root(&mut cmd, root);
-    let result = run_logged("checkout_ff", root, cmd, timeout);
+    let result = run_logged(site, root, cmd, timeout);
     match crate::cmd_out::outcome_of(result, timeout) {
         CmdOutcome::Ran(out) => Ok(out),
         CmdOutcome::Unavailable(why) => Err(format!("git {}: {why}", args.join(" "))),
@@ -100,8 +115,9 @@ fn command(root: &Path, config: &[&str], args: &[&str]) -> Command {
         .args(args)
         .stdin(Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0")
-        // Loom's own ref moves are not external changes (#11566).
-        .env("GIT_REFLOG_ACTION", super::external_change::tag("ff"))
+        // Loom's own ref moves are not external changes (#11566), and the tag
+        // is what the pass finds its own entry by afterwards (#15729).
+        .env("GIT_REFLOG_ACTION", super::external_change::tag(FF_OP))
         // Refusals are read from stderr below, so the wording must be git's own.
         .env("LC_ALL", "C");
     // An inherited repository override would aim every command at some other
@@ -120,9 +136,32 @@ pub(super) fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+/// A read through the fleet runner, keeping the status and raw stdout for callers
+/// that distinguish a missing remote from a failed read.
+pub(crate) fn read_output_as(
+    site: &'static str,
+    root: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Output, String> {
+    run_as(site, root, &[], args, timeout, None)
+}
+
 /// [`run`], requiring exit 0. Returns trimmed stdout.
 pub(crate) fn ok(root: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let out = run(root, &[], args, timeout)?;
+    ok_as("checkout_ff", root, args, timeout)
+}
+
+/// [`ok`], with the spawn logged under `site` rather than `checkout_ff`
+/// (#15301), so `daemon_root_freshness` and `prompt_tree` probes are
+/// attributable in `git_spawn`.
+pub(crate) fn ok_as(
+    site: &'static str,
+    root: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, String> {
+    let out = read_output_as(site, root, args, timeout)?;
     if out.status.success() {
         Ok(stdout(&out))
     } else {
@@ -144,6 +183,30 @@ pub(crate) fn default_branch(root: &Path, timeout: Duration) -> Option<String> {
     name.strip_prefix("origin/")
         .filter(|b| crate::refname::check_refname(b).is_ok())
         .map(str::to_string)
+}
+
+/// The default advertised by the current origin. After a URL repair the
+/// clone's origin/HEAD may still describe the old repository or be missing.
+pub(super) fn advertised_default_branch(root: &Path, timeout: Duration) -> Option<String> {
+    let listed = ok(
+        root,
+        &[
+            "ls-remote",
+            "--symref",
+            "--exit-code",
+            "--",
+            "origin",
+            "HEAD",
+        ],
+        timeout,
+    )
+    .ok()?;
+    let branch = listed.lines().find_map(|line| {
+        line.strip_prefix("ref: refs/heads/")?
+            .strip_suffix("\tHEAD")
+    })?;
+    // origin/HEAD itself cannot be the destination of the branch fetch.
+    (branch != "HEAD" && crate::refname::check_refname(branch).is_ok()).then(|| branch.to_owned())
 }
 
 /// The commit `refs/heads/<branch>` is at on the remote, by `git ls-remote`:

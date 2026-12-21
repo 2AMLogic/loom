@@ -204,7 +204,7 @@ case "$*" in *issues*) echo '[]';; *) cat pulls.json;; esac"#,
     let old = std::env::var_os("LOOM_GH_BIN");
     std::env::set_var("LOOM_GH_BIN", &gh);
     let probe = crate::role_runner::concurrent_dispatch::forge_queue_probe();
-    let gate = || probe(root, &["loom:review-requested"]);
+    let gate = || probe(root, "judge");
 
     // (case, gate result, guard invocations) against the expectation.
     let mut seen = Vec::new();
@@ -301,7 +301,7 @@ esac
     ] {
         marker(body);
         let served = fetch_queue(root, &gh, PrRole::Judge).map(|q| !q.is_empty());
-        let gate = probe(root, &["loom:review-requested"]);
+        let gate = probe(root, "judge");
         let work = has_judge_work(root, &gh).map_err(|e| e.to_string());
         seen.push((case, want, served.map_err(|e| e.to_string()), work, gate));
     }

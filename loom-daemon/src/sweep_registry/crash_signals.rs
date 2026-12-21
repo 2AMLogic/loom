@@ -2,6 +2,8 @@
 //! turns a dispatched sweep's log tail / exit code into a verdict.
 
 use super::*;
+use crate::observability::lifecycle::MEMORY_CEILING_CLASS;
+use crate::ram_peaks::ScopeMemory;
 
 /// Issue #3802: fallback `token_name` recorded when `spawn-claude.sh`'s
 /// account selection cannot be captured (e.g. the `LOOM_SPAWN_NO_EXPORT`
@@ -63,9 +65,39 @@ fn record_value(fields: &HashMap<&str, &str>, key: &str) -> Option<String> {
     }
 }
 
-/// Parse the adapter's terminal record from only the current dispatch region.
-/// Unknown fields, duplicate records, malformed identities, and unknown
-/// categories all fail closed: no account health is mutated.
+/// [`parse_terminal_result_in`] over everything from the **last** occurrence
+/// of `header_anchor` onward.
+///
+/// Test-only since #15491: that slice is unbounded at the end, so it also
+/// scans every later dispatch's or tick's records. Production reads a bounded
+/// region — `dispatch_terminal_result` on the sweep side,
+/// `role_runner::model_resolution::role_log_section` on the role side — and
+/// parses it with `parse_terminal_result_in`.
+#[cfg(test)]
+pub(crate) fn parse_terminal_result_after(
+    contents: &str,
+    header_anchor: &str,
+) -> Option<TerminalResult> {
+    parse_terminal_result_in(&contents[contents.rfind(header_anchor)?..])
+}
+
+/// Both sweep consumers use the same exact header and end boundary. Keep the
+/// section with the result so a reset horizon is read from the same dispatch.
+pub(crate) fn dispatch_terminal_result<'a>(
+    contents: &'a str,
+    sweep_id: &str,
+) -> Option<(TerminalResult, &'a str)> {
+    use crate::step_dispatch::outcome_ledger::{dispatch_section, DispatchSection};
+    let DispatchSection::Section(region) = dispatch_section(contents, sweep_id) else {
+        return None;
+    };
+    Some((parse_terminal_result_in(region)?, region))
+}
+
+/// Parse the adapter's terminal record from one dispatch's or tick's own
+/// region of a shared log. Unknown fields, duplicate records, malformed
+/// identities, and unknown categories all fail closed: no account health is
+/// mutated.
 ///
 /// Three versions are accepted (issues #8277, #14121):
 ///
@@ -90,11 +122,7 @@ fn record_value(fields: &HashMap<&str, &str>, key: &str) -> Option<String> {
 ///
 /// Any other arity or `v=` value fails closed like everything else this
 /// parser rejects.
-pub(crate) fn parse_terminal_result_after(
-    contents: &str,
-    header_anchor: &str,
-) -> Option<TerminalResult> {
-    let region = &contents[contents.rfind(header_anchor)?..];
+pub(crate) fn parse_terminal_result_in(region: &str) -> Option<TerminalResult> {
     let records: Vec<_> = region
         .lines()
         .filter(|line| line.starts_with(TERMINAL_RESULT_MARKER))
@@ -403,8 +431,10 @@ pub fn log_has_progress(contents: &str) -> bool {
 pub(crate) fn parse_token_name_after(contents: &str, header_anchor: &str) -> Option<String> {
     // Use the LAST header occurrence: reruns append a fresh header, and the
     // current child logs its selection after the most recent one.
-    let region_start = contents.rfind(header_anchor)?;
-    let region = &contents[region_start..];
+    parse_token_name_in(&contents[contents.rfind(header_anchor)?..])
+}
+
+pub(crate) fn parse_token_name_in(region: &str) -> Option<String> {
     let (marker_at, terminator) = if let Some(i) = region.find(ACCOUNT_LOG_MARKER) {
         (i + ACCOUNT_LOG_MARKER.len(), '\n')
     } else {
@@ -1051,6 +1081,23 @@ pub(crate) fn classify_crash(log_tail: &str, exit_code: Option<i32>) -> Option<S
     }
 }
 
+/// [`classify_crash`] for a dispatch that ran in an agent scope (#16273): a
+/// SIGKILL-shaped exit (`137`, the reaper's `128 + 9`) whose scope's memory
+/// facts say it ran into its ceiling ([`ScopeMemory::hit_ceiling`]) is
+/// `memory-ceiling`, ahead of every rung above — never `exit-137`. `memory`
+/// is the scope's facts at the end (`ram_peaks::scope_memory_at_end`);
+/// `None` for a run with no scope classifies exactly as [`classify_crash`].
+pub(crate) fn classify_crash_in_scope(
+    log_tail: &str,
+    exit_code: Option<i32>,
+    memory: Option<&ScopeMemory>,
+) -> Option<String> {
+    if exit_code == Some(137) && memory.is_some_and(ScopeMemory::hit_ceiling) {
+        return Some(MEMORY_CEILING_CLASS.to_string());
+    }
+    classify_crash(log_tail, exit_code)
+}
+
 // ============================================================================
 // Internal helpers
 // ============================================================================
@@ -1243,6 +1290,7 @@ pub(crate) fn current_process_group() -> Option<u32> {
 )]
 mod tests {
     use super::*;
+    use crate::ram_peaks::MemoryEvents;
     use crate::sweep_registry::test_support::*;
     use serial_test::serial;
     use std::os::unix::fs::PermissionsExt;
@@ -1344,6 +1392,49 @@ mod tests {
         // A clean/unknown exit with no signature carries no classification.
         assert_eq!(classify_crash("", Some(0)), None);
         assert_eq!(classify_crash("nothing notable", None), None);
+    }
+
+    /// #16273: the sweep crash classifier reads the scope's memory facts
+    /// first — a 137 behind a ceiling is `memory-ceiling`, never `exit-137` —
+    /// and a plain SIGKILL, or any other exit with a killed scope, keeps its
+    /// class.
+    #[test]
+    fn classify_crash_in_scope_names_a_kill_at_the_memory_ceiling() {
+        let killed = ScopeMemory {
+            peak_bytes: 8,
+            limit_bytes: Some(8),
+            events: MemoryEvents {
+                max: 2,
+                oom_kill: 1,
+            },
+        };
+        assert_eq!(
+            classify_crash_in_scope("some opaque build failure", Some(137), Some(&killed))
+                .as_deref(),
+            Some("memory-ceiling")
+        );
+        // Even an exhaustion-shaped tail does not outrank the kernel's kill.
+        assert_eq!(
+            classify_crash_in_scope("hit your weekly limit", Some(137), Some(&killed)).as_deref(),
+            Some("memory-ceiling")
+        );
+        let plain = ScopeMemory {
+            events: MemoryEvents::default(),
+            ..killed
+        };
+        assert_eq!(
+            classify_crash_in_scope("some opaque build failure", Some(137), Some(&plain))
+                .as_deref(),
+            Some("exit-137")
+        );
+        assert_eq!(
+            classify_crash_in_scope("some opaque build failure", Some(137), None).as_deref(),
+            Some("exit-137")
+        );
+        assert_eq!(
+            classify_crash_in_scope("some opaque build failure", Some(2), Some(&killed)).as_deref(),
+            Some("exit-2")
+        );
     }
 
     /// Issue #4389 (a recurrence of #4257): `classify_crash` gains a

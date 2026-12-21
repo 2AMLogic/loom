@@ -179,9 +179,10 @@ pub const EPHEMERAL_PATTERNS: &[&str] = &[
     // and blocks the daemon's `cleanup_stale_worktree`, i.e. the very
     // reset/recycle path the rescue exists to make safe. Deliberately NOT
     // added to `BUILD_ARTIFACT_PATTERNS` (worktree_ops/orphan_recovery.rs)
-    // instead: that list is also what `reclaim_worktree_artifacts` (#5187)
-    // deletes to reclaim disk from KEPT worktrees, which would destroy the
-    // rescued patches this mechanism exists to preserve.
+    // instead: that list is also what the worktree reaper's artifact-reclaim
+    // pass (#5187, #11071) deletes to reclaim disk from KEPT worktrees,
+    // which would destroy the rescued patches this mechanism exists to
+    // preserve.
     ".snapshots/",
     ".loom/.daemon.pid",
     ".loom/.daemon.log",
@@ -217,7 +218,6 @@ pub const EPHEMERAL_PATTERNS: &[&str] = &[
     ".loom/claims/",
     ".loom/locks/",
     ".loom/signals/",
-    // #11284: per-dispatch runtime/modelProfile tap records (daemon-written).
     ".loom/status/",
     ".loom/retry-state/",
     ".loom/exit-codes/",
@@ -313,6 +313,16 @@ pub const EPHEMERAL_PATTERNS: &[&str] = &[
     // Codex ranking file `accounts check --ranking` writes; the ranking-refresh
     // tick now rewrites it every cycle in every workspace (#14584).
     ".loom/account-ranking.codex",
+    // Codex quota-release ledger (#17110): host-wide ordering evidence that a
+    // plan-exhaustion hold was already released, written atomically by the
+    // token pool into the shared accounts root, else the home directory, else
+    // `<workspace>/.loom`. Runtime state, never something to commit. An exact
+    // path on purpose — the sibling `mkdir` lock is an empty directory `git
+    // status` never reports — and in DAEMON_RUNTIME_PATTERNS so both owned-path
+    // lists carry it: in a consumer repo whose block predates this rule the
+    // ledger was `?? <path>`, which made `check-main-clean.sh` exit 3 and its
+    // `--quarantine` stash the release evidence away.
+    ".loom/codex-quota-releases.json",
     // Uncommitted canary confirmation sentinel (#3731). Its guardrail power comes
     // from being uncommitted, so it must never be tracked.
     ".loom/CANARY",
@@ -343,6 +353,16 @@ pub const EPHEMERAL_PATTERNS: &[&str] = &[
     // silently looking like "never updated" (#5980). Removed on a completed,
     // non-partial success — machine-local runtime state, never committed.
     ".loom/.resync-in-progress",
+    // Stale role-run marker (#16140): `.loom/.<role>-<N>-started`, found as a
+    // two-day-old `.loom/.judge-43-started` that no script in this repo
+    // writes. Unignored, it was `?? .loom/.judge-43-started` on a host's
+    // primary checkout — `check-main-clean.sh` exit 3 for every role on that
+    // host, `--quarantine` eligible to stash it, and a `git add -A` able to
+    // commit it. Ignored as a class rather than one role's filename;
+    // gitignore's `*` never crosses `/`, so a nested
+    // `.loom/.dir/judge-43-started` stays visible, and the bash backstop's
+    // glob arm in `is_loom_owned` draws the same line.
+    ".loom/.*-*-started",
     // Daemon-owned GH_CONFIG_DIR for GitHub App installation-token delivery
     // (#4458) — host-local hosts.yml/config.yml holding a live short-TTL
     // installation token, rewritten atomically by the credential refresh
@@ -386,6 +406,89 @@ pub const EPHEMERAL_PATTERNS: &[&str] = &[
     // `config_resolver.rs` only reads the overlay at `<repo_root>/.loom-local/`.
     "/.loom-local/",
 ];
+
+/// The `"name"` of the root `package.json` stub the installer's scaffolding
+/// step writes into repos that lack their own (`defaults/package.json`). The
+/// same marker `resync-installed.sh`'s `resync_workspace_stub_version` keys
+/// its version-field edit on — keep the two detections identical (#13898).
+const LOOM_WORKSPACE_STUB_NAME: &str = "loom-workspace";
+
+/// pnpm artifacts of the [`LOOM_WORKSPACE_STUB_NAME`] stub (#13898) — the
+/// companion to [`EPHEMERAL_PATTERNS`] that is emitted into the managed block
+/// ONLY in a workspace whose root `package.json` IS the stub.
+///
+/// The stub declares zero dependencies and exists purely so the documented
+/// suite entry points (`pnpm test`, `pnpm check:ci`, `pnpm check:all`) resolve.
+/// The package manager still materializes its own artifacts in the repo root:
+/// an explicit `pnpm install` creates `node_modules/` AND `pnpm-lock.yaml` on
+/// every pnpm version tested, and a plain `pnpm <script>` run creates both on
+/// pnpm <= 11 (an implicit install before the run). Unignored, those two paths
+/// are exactly the untracked dirt `check-main-clean.sh` counts (and its
+/// `--quarantine` path stashes away mid-sweep), and a `git add -A` sweeps them
+/// into a commit. A stub repo has no dependencies, so its generated lockfile
+/// pins nothing — ignoring it loses no information.
+///
+/// Both entries are root-anchored (`/`): the hazard is "package manager ran in
+/// the repo root", and anchoring keeps a nested source directory of the same
+/// name visible (#13549's anchoring rationale, applied preemptively).
+///
+/// Deliberately NOT in [`EPHEMERAL_PATTERNS`] — i.e. NOT emitted for every
+/// consumer repo — for three reasons:
+///
+/// - `pnpm-lock.yaml` must never be ignored where a real Node project's
+///   lockfile lives: a consumer with its own `package.json` commits that file,
+///   and hiding it from `git add` is a silent-dependency-drift bug (#13898's
+///   key design call).
+/// - `node_modules/` in [`EPHEMERAL_PATTERNS`] would make the markerless
+///   legacy migration's `is_legacy` predicate treat a user-authored
+///   `node_modules/` line — the single most common user ignore rule — as
+///   Loom's own and absorb it into the managed block, breaking the
+///   user-content-stays-put invariant of #3592 and handing
+///   `uninstall-loom.sh`'s marker-span deletion a rule the user wrote
+///   independently (the exact "never remove ignore rules we didn't add"
+///   hazard #5242 documents for `.loom/config.json`).
+/// - [`EPHEMERAL_PATTERNS`] reaches every consumer repo's committed
+///   `.gitignore` on the next resync; confining the entries to stub repos
+///   keeps that fleet-wide churn to the repos where Loom's own stub caused
+///   the artifacts.
+///
+/// Formatting contract: one quoted pattern per line (trailing comma optional)
+/// so `resync-installed.sh`'s `_gitignore_source_stub_patterns` can parse this
+/// const from source exactly the way `_gitignore_source_ephemeral_patterns`
+/// parses [`EPHEMERAL_PATTERNS`] — the shell stale-binary check must agree
+/// with what the binary conditionally writes, or it "repairs" the entries
+/// back out of every stub repo's block (#5294/#5991/#11323 class). That
+/// parser anchors on the `pub const STUB_WORKSPACE_PATTERNS` heading, so the
+/// `pub` (like [`EPHEMERAL_PATTERNS`] and [`CREDENTIAL_PATTERNS`]) is
+/// load-bearing for it — and so is the one-pattern-per-line layout, which
+/// rustfmt would otherwise collapse onto a single line.
+#[rustfmt::skip]
+pub const STUB_WORKSPACE_PATTERNS: &[&str] = &[
+    "/node_modules/",
+    "/pnpm-lock.yaml",
+];
+
+/// Whether the managed block for `workspace_path` must carry the
+/// [`STUB_WORKSPACE_PATTERNS`] entries: its root `package.json` has `"name"`
+/// equal to [`LOOM_WORKSPACE_STUB_NAME`].
+///
+/// False for a missing file, unparseable JSON, a non-string `name`, or any
+/// other name — always the safe direction, since the one harm these entries
+/// can do is hide a real Node repo's `pnpm-lock.yaml` from `git add`
+/// (#13898).
+fn workspace_uses_package_stub(workspace_path: &Path) -> bool {
+    let Ok(contents) = fs::read_to_string(workspace_path.join("package.json")) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(&contents)
+        .ok()
+        .and_then(|v| {
+            v.get("name")
+                .and_then(|name| name.as_str())
+                .map(|name| name == LOOM_WORKSPACE_STUB_NAME)
+        })
+        .unwrap_or(false)
+}
 
 /// The credential-bearing subset of [`EPHEMERAL_PATTERNS`] (#8005) — paths that
 /// hold a live secret (OAuth token, API key, installation token, harness auth
@@ -448,9 +551,99 @@ pub fn is_credential_path(path: &str) -> bool {
         .any(|p| path.starts_with(p.strip_suffix('/').unwrap_or(p)))
 }
 
+/// The daemon-written subset of [`EPHEMERAL_PATTERNS`] (#15479): runtime paths
+/// the daemon writes into a workspace, which must ALSO be in both
+/// `LOOM_OWNED_PREFIXES` lists — the bash one in
+/// `defaults/scripts/check-main-clean.sh` and its Rust mirror in
+/// `loom-daemon/src/main_health_gate/owned_paths.rs`.
+///
+/// Those lists are the backstop that holds BEFORE a consumer repo's managed
+/// `.gitignore` block is resynced: until then a new ignore rule never reaches
+/// the repo, so the file the daemon already writes there is untracked dirt.
+/// Unlisted, that dirt makes `check-main-clean.sh` exit 3 as builder
+/// contamination — and its `--quarantine` moves the daemon's file into the
+/// stash stack — and wedges the daemon's dirty-tree gate "dirty" every tick.
+/// That was #8075 for `.loom-local/` and #15479 for
+/// `.loom/account-ranking.codex`.
+///
+/// A `.gitignore` entry alone is therefore not enough for a path the daemon
+/// writes at runtime: add it here too, and the parity test in `owned_paths.rs`
+/// fails CI until both owned lists carry it. Same shape as
+/// [`CREDENTIAL_PATTERNS`] and `credential_class_tests`.
+///
+/// Matching: an entry without a trailing `/` is an exact path. An entry with
+/// one is a directory, and both owned lists match its whole subtree under the
+/// rule they already apply to every entry — no special handling for a
+/// directory, only the trailing `/`, which also keeps a sibling that extends
+/// the name (`.loom/claims-old/`) visible as dirt.
+///
+/// #15488 audited the remaining [`EPHEMERAL_PATTERNS`] candidates for
+/// daemon-written entries. Two are included:
+///
+/// - `.loom/claims/`: `claim_issue` (`script_helpers/claim.rs`) creates
+///   `.loom/claims/issue-<N>.lock/` and writes its `claim.json`.
+/// - `.loom/metrics/`: `log_recovery_event`
+///   (`script_helpers/validate_phase.rs`) creates the directory and appends
+///   to `recovery-events.json`.
+///
+/// #17110 adds one more, the only entry that reaches a workspace through a
+/// degraded path:
+///
+/// - `.loom/codex-quota-releases.json`: the token pool's Codex release
+///   ledger, written under the shared accounts root, else the home directory,
+///   and under `<workspace>/.loom` only when neither resolves. Unlike
+///   `.loom/activity.db` below it is shielded, degraded or not: the ledger is
+///   the evidence that a plan-exhaustion hold was already released, so a
+///   `--quarantine` that moves it aside re-applies released holds with no
+///   signal. The rule is an exact path that does not depend on the writer's
+///   code.
+///
+/// The rest are deliberately excluded, since none is written by the daemon
+/// under a workspace:
+///
+/// - `.loom/activity.db`: opened in the daemon's own state directory —
+///   `~/.loom`, else the `LOOM_SOCKET_PATH` / `LOOM_ACTIVITY_DB` override
+///   (`autonomy_marker::resolve_loom_dir`,
+///   `activity::default_activity_db_path`) — not under a workspace in any
+///   working configuration. One degraded path exists: when home-directory
+///   lookup fails (a UID with no passwd entry, `HOME` and `LOOM_ACTIVITY_DB`
+///   unset), `default_activity_db_path` falls back to `.`, and the ranking
+///   refresh (`token_ranking_refresh`, cwd = repo root) then creates
+///   `<workspace>/.loom/activity.db` via `tokens check --ranking`. That file
+///   is deliberately left unprotected: it only appears when the host's
+///   home/state-dir resolution is broken, and surfacing it as dirt (and
+///   letting `--quarantine` move it aside) is the right signal to fix that
+///   misconfiguration, not state worth shielding. Protecting it would hide
+///   the fault and keep a stray database in the checkout every tick.
+/// - `.loom/signals/`: written by `defaults/scripts/signal.sh stop` when an
+///   operator requests a stop; the daemon only checks whether a signal exists
+///   (`agent_session::spawn::check_stop_signals`).
+/// - `.loom/state.json`: no writer. The terminal snapshot belonged to the
+///   desktop app removed in #3353.
+/// - `.loom/status/`: no writer since `a32259f2a` removed `status.sh` and
+///   `37dbc3eb8` the stale-blocked release status file.
+/// - `.loom/diagnostics/`: no writer since `b811fca8d` removed the shepherd
+///   diagnostic writer; only installer tests populate the directory.
+/// - `.loom/.*-*-started`: no writer in this repo either (the marker was found
+///   leftover on a host, #16140), and the class is a glob, which neither this
+///   list's exact-or-trailing-slash entries nor the owned-path tables can
+///   express; `check-main-clean.sh`'s `is_loom_owned` matches it by glob.
+pub const DAEMON_RUNTIME_PATTERNS: &[&str] = &[
+    ".loom/account-health.json",
+    ".loom/account-health.lock",
+    ".loom/account-ranking.codex",
+    ".loom/claims/",
+    ".loom/metrics/",
+    ".loom/codex-quota-releases.json",
+];
+
 /// Build the Loom-managed `.gitignore` block (marker lines + header + patterns),
 /// with no leading or trailing newline. Callers add surrounding newlines.
-fn managed_gitignore_block() -> String {
+///
+/// `stub_workspace` selects the [`STUB_WORKSPACE_PATTERNS`] companion entries
+/// (#13898) — see that constant for why they are conditional rather than
+/// members of [`EPHEMERAL_PATTERNS`].
+fn managed_gitignore_block(stub_workspace: bool) -> String {
     let mut block = String::new();
     block.push_str(GITIGNORE_BEGIN_MARKER);
     block.push('\n');
@@ -459,6 +652,15 @@ fn managed_gitignore_block() -> String {
     for pattern in EPHEMERAL_PATTERNS {
         block.push_str(pattern);
         block.push('\n');
+    }
+    // #13898: the stub-conditional pnpm artifacts, appended after the base
+    // list so the deterministic order matches what
+    // `_gitignore_source_stub_patterns` parses for the resync stale check.
+    if stub_workspace {
+        for pattern in STUB_WORKSPACE_PATTERNS {
+            block.push_str(pattern);
+            block.push('\n');
+        }
     }
     block.push_str(GITIGNORE_END_MARKER);
     block
@@ -615,9 +817,27 @@ pub fn generate_manifest(workspace_path: &Path) {
 ///
 /// Adds patterns for ephemeral Loom files that shouldn't be committed.
 /// Creates .gitignore if it doesn't exist.
+///
+/// The managed block is derived from this workspace's own state: the
+/// [`STUB_WORKSPACE_PATTERNS`] entries (#13898) are included when the root
+/// `package.json` is the `loom-workspace` stub.
 pub fn update_gitignore(workspace_path: &Path) -> Result<(), String> {
-    let gitignore_path = workspace_path.join(".gitignore");
-    let block = managed_gitignore_block();
+    update_gitignore_in(workspace_path, workspace_path)
+}
+
+/// [`update_gitignore`] with the `.gitignore` being edited and the #13898 stub
+/// detection rooted at different trees.
+///
+/// The daemon resync refreshes a STAGING copy of the workspace's `.gitignore`
+/// (`payload::materialize_with` -> `payload::surfaces::stage_extras`), and that
+/// staging tree deliberately carries no `package.json` (an install-time-only
+/// surface, `payload::surfaces::INSTALL_TIME_ONLY`), so the stub detection must
+/// consult the real workspace root — otherwise every resync would regenerate
+/// the block without the stub entries and silently strip them from stub repos
+/// (#13898).
+pub fn update_gitignore_in(target: &Path, workspace: &Path) -> Result<(), String> {
+    let gitignore_path = target.join(".gitignore");
+    let block = managed_gitignore_block(workspace_uses_package_stub(workspace));
 
     // Create a fresh .gitignore containing only the managed block.
     if !gitignore_path.exists() {
@@ -939,6 +1159,9 @@ mod tests {
         assert!(contents.contains(".loom/account-health.lock"));
         assert!(!contents.contains(".loom/accounts.json"));
 
+        // #17110: the Codex quota-release ledger, by its exact path.
+        assert!(contents.contains(".loom/codex-quota-releases.json"));
+
         // #9046: sibling copies of the token pool must be ignored too. Only the
         // exact `.loom/tokens/` was ignored, so a resync `git add` swept 21 live
         // OAuth tokens out of a `tokens.shadow-disabled-<ts>/` sibling into
@@ -1048,6 +1271,63 @@ mod tests {
         );
     }
 
+    /// #17110: the Codex quota-release ledger is ignored by ONE exact rule.
+    /// The ledger holds the evidence that a plan-exhaustion hold was already
+    /// released; unignored in a consumer repo it was untracked dirt that
+    /// `check-main-clean.sh` exit-3'd on and its `--quarantine` stashed away,
+    /// so released holds were applied again with no signal. The question is
+    /// put to real `git check-ignore -v`, as #9046's test above does: a rule
+    /// that only looks right in the emitted text is not evidence.
+    #[test]
+    fn codex_quota_release_ledger_is_ignored_by_its_exact_rule() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+
+        let git = |args: &[&str]| -> std::process::Output {
+            Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .output()
+                .expect("run git")
+        };
+
+        assert!(git(&["init", "-q"]).status.success(), "git init failed");
+        update_gitignore(root).unwrap();
+
+        let check_ignore = |path: &str| -> Option<String> {
+            let out = git(&["check-ignore", "-v", "--no-index", path]);
+            if out.status.success() {
+                Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            } else {
+                None
+            }
+        };
+
+        let ledger = ".loom/codex-quota-releases.json";
+        let matched = check_ignore(ledger)
+            .unwrap_or_else(|| panic!("{ledger} is NOT ignored by the generated .gitignore"));
+        assert!(
+            matched.ends_with(&format!("{ledger}\t{ledger}")),
+            "{ledger} should be ignored by its own exact rule, got: {matched}"
+        );
+
+        // Exact on purpose: the rule must not sweep a lookalike along. A stale
+        // sibling or a nested copy is not the daemon's ledger, and hiding it
+        // would mask a hand copy nobody can account for.
+        for path in [
+            ".loom/codex-quota-releases-old.json",
+            ".loom/nested/codex-quota-releases.json",
+        ] {
+            assert!(
+                check_ignore(path).is_none(),
+                "{path} must not be ignored by the ledger's exact rule"
+            );
+        }
+    }
+
     /// #9592: every path the daemon writes under `.loom/state/` must be ignored
     /// by the managed block, including a subsystem that does not exist yet, and
     /// the one hand-maintained file there must stay trackable. The writer paths
@@ -1078,7 +1358,6 @@ mod tests {
         };
 
         let writers = [
-            crate::ci_telemetry::state_dir(root).join("seen.jsonl"),
             crate::fleet_captain::shell_arm_registry_path(root),
             // A subsystem added after this test: must need no registration.
             root.join(".loom/state/some-future-subsystem/ledger.jsonl"),
@@ -1268,6 +1547,8 @@ mod tests {
             // #5014: per-repo token-pool health cache + its sibling mkdir lock.
             ".loom/account-health.json",
             ".loom/account-health.lock",
+            // #17110: Codex quota-release ledger — an exact path, never a glob.
+            ".loom/codex-quota-releases.json",
             ".loom/*.log",
             ".loom/*.sock",
             // #4401: tmp sidecars from interrupted atomic writes (e.g.
@@ -1276,6 +1557,10 @@ mod tests {
             // #4641/#5014: salvage/backup sidecars from torn atomic writes.
             ".loom/*.bak",
             ".loom/logs/",
+            // #16140: stale role-run marker class `.loom/.<role>-<N>-started`
+            // (a two-day-old `.loom/.judge-43-started` wedged check-main-clean
+            // on exit 3 for every role on the host). Ignored as a class.
+            ".loom/.*-*-started",
             // #7818: daemon-owned GH_CONFIG_DIR credential trees — must be
             // ignored so a resync's `git add .loom` can never sweep a live
             // GitHub App installation token into the tree.
@@ -1549,7 +1834,7 @@ mod tests {
             &gitignore,
             format!(
                 "node_modules/\n{block}\n# trailing user content\ndist/\n",
-                block = managed_gitignore_block()
+                block = managed_gitignore_block(false)
             ),
         )
         .unwrap();
@@ -1778,6 +2063,203 @@ mod tests {
         let after_two = fs::read_to_string(&gitignore).unwrap();
         assert_eq!(after_one, after_two, "orphan-END migration must converge, not grow");
         assert_eq!(after_two.matches(GITIGNORE_END_MARKER).count(), 1);
+    }
+
+    /// Shared probe helper for the #13898 tests: a git repo at `root` whose
+    /// `.gitignore` has been refreshed by [`update_gitignore`], answering
+    /// `git check-ignore` per path. Artifacts must exist on disk for a
+    /// directory-pattern probe of the bare directory name (a trailing-`/`
+    /// pattern cannot match a nonexistent path lexically), so the callers
+    /// that probe `node_modules` itself create it.
+    fn ignore_probe(root: &Path) -> impl Fn(&str) -> bool + '_ {
+        let git = move |args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .output()
+                .expect("run git")
+        };
+        move |path: &str| git(&["check-ignore", "-q", "--", path]).status.success()
+    }
+
+    /// #13898 AC: after `update_gitignore` on a repo whose root `package.json`
+    /// is the `loom-workspace` stub, `git check-ignore node_modules
+    /// pnpm-lock.yaml` matches both — answered by real git against real
+    /// artifacts on disk, the tool that decides it in production.
+    #[test]
+    fn stub_workspace_ignores_pnpm_artifacts() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .output()
+                .expect("run git")
+        };
+        assert!(git(&["init", "-q"]).status.success(), "git init failed");
+        fs::write(
+            root.join("package.json"),
+            r#"{ "name": "loom-workspace", "private": true, "scripts": { "test": "echo ok" } }"#,
+        )
+        .unwrap();
+        // What an explicit `pnpm install` (any version) or a `pnpm <script>`
+        // run on pnpm <= 11 leaves behind in the repo root.
+        fs::create_dir_all(root.join("node_modules/.pnpm")).unwrap();
+        fs::write(root.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+
+        update_gitignore(root).unwrap();
+
+        let ignored = ignore_probe(root);
+        assert!(ignored("node_modules"), "node_modules must be ignored");
+        assert!(ignored("pnpm-lock.yaml"), "pnpm-lock.yaml must be ignored");
+        // The exact AC shape: one command, both paths reported.
+        let out = git(&["check-ignore", "node_modules", "pnpm-lock.yaml"]);
+        assert!(out.status.success(), "AC: both paths must match");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 2);
+    }
+
+    /// #13898 AC: a repo with its OWN root `package.json` (name !=
+    /// `loom-workspace`) must not gain a `pnpm-lock.yaml` ignore from the
+    /// managed block — a consumer's real lockfile is never silently hidden
+    /// from `git add`.
+    #[test]
+    fn consumer_package_json_repo_keeps_pnpm_lock_visible() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .output()
+                .expect("run git")
+        };
+        assert!(git(&["init", "-q"]).status.success(), "git init failed");
+        fs::write(root.join("package.json"), r#"{ "name": "my-app", "version": "1.0.0" }"#)
+            .unwrap();
+        fs::write(root.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        fs::create_dir_all(root.join("node_modules/.pnpm")).unwrap();
+
+        update_gitignore(root).unwrap();
+
+        let ignored = ignore_probe(root);
+        assert!(
+            !ignored("pnpm-lock.yaml"),
+            "a consumer's own lockfile must stay visible to git add (#13898 AC)"
+        );
+        // The managed block must not carry the stub-only entry at all.
+        let contents = fs::read_to_string(root.join(".gitignore")).unwrap();
+        assert!(!contents.contains("pnpm-lock.yaml"));
+        // Their node_modules handling stays theirs too: the block emits no
+        // entry for it, so an unignored tree stays visible (this repo's own
+        // .gitignore may of course add one — that is not ours to manage).
+        assert!(
+            !contents.contains("node_modules"),
+            "the managed block must not manage node_modules for a real Node repo"
+        );
+    }
+
+    /// #13898 AC: a repo with no root `package.json` at all gets the base
+    /// block only — no stub-conditional entries.
+    #[test]
+    fn workspace_without_package_json_gets_no_stub_entries() {
+        let tmp = TempDir::new().unwrap();
+        update_gitignore(tmp.path()).unwrap();
+        let contents = fs::read_to_string(tmp.path().join(".gitignore")).unwrap();
+        assert!(!contents.contains("pnpm-lock.yaml"));
+        assert!(!contents.contains("node_modules"));
+    }
+
+    /// #13898: an unparseable root `package.json` is treated as the
+    /// consumer's (no stub entries) — the safe direction, since emitting them
+    /// could hide a real lockfile.
+    #[test]
+    fn unparseable_package_json_is_not_detected_as_stub() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("package.json"), "{ not json").unwrap();
+        assert!(!workspace_uses_package_stub(tmp.path()));
+        update_gitignore(tmp.path()).unwrap();
+        let contents = fs::read_to_string(tmp.path().join(".gitignore")).unwrap();
+        assert!(!contents.contains("pnpm-lock.yaml"));
+    }
+
+    /// #13898: a stub workspace that later grows a real `package.json` drops
+    /// the stub entries on the next refresh (the marked block is replaced
+    /// wholesale), so the consumer's new lockfile becomes visible again.
+    #[test]
+    fn replacing_the_stub_drops_the_stub_entries() {
+        let tmp = TempDir::new().unwrap();
+        let gitignore = tmp.path().join(".gitignore");
+        fs::write(tmp.path().join("package.json"), r#"{ "name": "loom-workspace" }"#).unwrap();
+        update_gitignore(tmp.path()).unwrap();
+        let as_stub = fs::read_to_string(&gitignore).unwrap();
+        assert_eq!(as_stub.matches("/pnpm-lock.yaml").count(), 1);
+
+        fs::write(tmp.path().join("package.json"), r#"{ "name": "real-app" }"#).unwrap();
+        update_gitignore(tmp.path()).unwrap();
+        let as_consumer = fs::read_to_string(&gitignore).unwrap();
+        assert!(!as_consumer.contains("pnpm-lock.yaml"));
+        assert!(!as_consumer.contains("node_modules"));
+        // Exactly one block throughout — the refresh did not duplicate.
+        assert_eq!(as_consumer.matches(GITIGNORE_BEGIN_MARKER).count(), 1);
+    }
+
+    /// #13898: the stub-conditioned block is idempotent — a second refresh is
+    /// a byte-identical no-op, and no entry duplicates.
+    #[test]
+    fn stub_workspace_update_is_idempotent() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("package.json"), r#"{ "name": "loom-workspace" }"#).unwrap();
+        update_gitignore(tmp.path()).unwrap();
+        update_gitignore(tmp.path()).unwrap();
+        let contents = fs::read_to_string(tmp.path().join(".gitignore")).unwrap();
+        assert_eq!(contents.matches("/pnpm-lock.yaml").count(), 1);
+        assert_eq!(contents.matches("/node_modules/").count(), 1);
+        assert_eq!(contents.matches(GITIGNORE_BEGIN_MARKER).count(), 1);
+    }
+
+    /// #13898 resync form: the daemon resync edits a STAGING copy of the
+    /// `.gitignore` while the stub detection must consult the real workspace
+    /// root — the stage carries no `package.json` (install-time-only surface).
+    /// Detecting at the stage would strip the entries from every stub repo on
+    /// every resync.
+    #[test]
+    fn staged_gitignore_detects_stub_at_workspace_root() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let stage = tmp.path().join("stage");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(workspace.join("package.json"), r#"{ "name": "loom-workspace" }"#).unwrap();
+        // A realistic staged .gitignore: user rules + an older marked block.
+        fs::write(
+            stage.join(".gitignore"),
+            format!(
+                "dist/\n{}\n{}\n.loom-in-use\n{}\n",
+                GITIGNORE_BEGIN_MARKER, GITIGNORE_BLOCK_HEADER, GITIGNORE_END_MARKER
+            ),
+        )
+        .unwrap();
+
+        update_gitignore_in(&stage, &workspace).unwrap();
+
+        let contents = fs::read_to_string(stage.join(".gitignore")).unwrap();
+        assert_eq!(contents.matches("/pnpm-lock.yaml").count(), 1);
+        assert_eq!(contents.matches("/node_modules/").count(), 1);
+        // User rule survived and still precedes the block.
+        assert!(contents.find("dist/").unwrap() < contents.find(GITIGNORE_BEGIN_MARKER).unwrap());
+        // And the workspace's own tree was not touched (no .gitignore created
+        // there by the staged refresh).
+        assert!(!workspace.join(".gitignore").exists());
     }
 
     #[test]

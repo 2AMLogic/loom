@@ -141,7 +141,6 @@ pub const WORK_FINDER_EXTRA_SKIP_LABELS_ENV: &str = "LOOM_WORK_FINDER_EXTRA_SKIP
 pub mod affected_files;
 pub mod build_backoff;
 pub mod dispatch_plan;
-pub mod dispatch_plan_merge;
 pub mod halt_cause;
 mod labels;
 pub mod landed_prefilter;
@@ -155,8 +154,11 @@ mod recheck_interval;
 pub mod startup_gate;
 pub mod step_item;
 mod tick_line;
+pub use tick_line::STALL_LINE_MARKER;
+mod supervisor;
 mod tick_report;
 mod tick_summary;
+mod tick_watchdog;
 mod tracking_parent;
 pub mod vi_cap;
 pub mod workspace_draw;
@@ -1124,33 +1126,7 @@ pub fn tick_with_lanes(
 /// concurrency budget is filled in that order, so a higher-priority tool repo
 /// is usually served first without a permanently-full tier starving the rest.
 /// The cap/budget mechanics are unchanged — this only orders the queue.
-/// Compute, per root (parallel to `roots`), whether the work-finder should hold
-/// new dispatch off that root this tick — the `halted` slice `tick_multi`
-/// consumes.
 ///
-/// A root is held when its `main` is verified-red (`is_halted`, #3930) **or**
-/// (#4084) a build-gate run against it is currently in flight and the
-/// `suppress_dispatch_during_gate` knob is on — the latter keeps a fresh sweep
-/// build from racing the gate's own build for cores. The suppression is strictly
-/// **per root**: a sibling root with no gate in flight is never held on account
-/// of another root's gate run, preserving the #3930 per-repo isolation contract.
-/// With `suppress_dispatch_during_gate = false` the in-flight term drops out
-/// entirely, so the result is byte-for-byte the pre-#4084 `is_halted`-only vector.
-#[must_use]
-pub fn dispatch_held_per_root(
-    health_states: &WorkspaceHealthStates,
-    roots: &[std::path::PathBuf],
-    suppress_dispatch_during_gate: bool,
-) -> Vec<bool> {
-    roots
-        .iter()
-        .map(|r| {
-            health_states.is_halted(r)
-                || (suppress_dispatch_during_gate && health_states.is_gate_in_flight(r))
-        })
-        .collect()
-}
-
 /// The plain multi-workspace tick: no halt causes, lanes or build back-off.
 /// See [`tick_multi_with_build_backoff`].
 pub fn tick_multi<S: WorkSource, D: WorkDispatcher>(
@@ -1598,19 +1574,13 @@ pub fn tick_multi_with_build_backoff<S: WorkSource, D: WorkDispatcher>(
 /// Env override for the tick interval — `None` when unset, zero, or
 /// unparseable (a zero-interval busy loop is never useful).
 fn env_interval_secs() -> Option<u64> {
-    std::env::var(WORK_FINDER_INTERVAL_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&s| s > 0)
+    crate::env_flag::env_positive(WORK_FINDER_INTERVAL_ENV)
 }
 
 /// Env override for the max-concurrency ceiling — `None` when unset, zero, or
 /// unparseable (a zero cap would dispatch nothing, defeating the loop).
 fn env_max_concurrent() -> Option<usize> {
-    std::env::var(WORK_FINDER_MAX_CONCURRENT_ENV)
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n > 0)
+    crate::env_flag::env_positive(WORK_FINDER_MAX_CONCURRENT_ENV)
 }
 
 /// Resolve the tick interval from [`WORK_FINDER_INTERVAL_ENV`], falling back to
@@ -1627,10 +1597,8 @@ pub fn resolve_interval() -> Duration {
 // ============================================================================
 //
 // WorkFinderConfig / read_work_finder_config / the deprecated-CPU-knob notice
-// live in their own file, `config.rs` (Issue #9034) — the same file-size-
-// ratchet reason as `configured_max` below (`work_finder.rs` is
-// frozen at its current size; see `.loom/docs/file-size-policy.md`). Pure
-// move, re-exported here so every existing `WorkFinderConfig` /
+// live in their own file, `config.rs` (Issue #9034), as `configured_max` below
+// does. Pure move, re-exported here so every existing `WorkFinderConfig` /
 // `read_work_finder_config` reference in this file and its siblings is
 // unchanged.
 pub mod config;
@@ -1646,10 +1614,9 @@ pub use config::{
 /// change).
 #[must_use]
 pub fn resolve_enabled(config: &WorkFinderConfig) -> bool {
-    if let Ok(v) = std::env::var(WORK_FINDER_ENABLE_ENV) {
-        return matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-    }
-    config.enabled.unwrap_or(false)
+    crate::env_flag::env_flag(WORK_FINDER_ENABLE_ENV)
+        .or(config.enabled)
+        .unwrap_or(false)
 }
 
 /// Resolve the tick interval with precedence **env > config > default**.
@@ -1819,17 +1786,96 @@ pub fn spawn_multi_work_finder_task(
     // blocking `run_daemon` itself, so this is what still guarantees no sweep
     // is admitted before a startup reclaim of a stale `loom:building` claim
     // has landed. Since #12222 the wait is bounded: see `startup_gate`.
-    mut startup_reconciliation_ready: tokio::sync::watch::Receiver<
+    startup_reconciliation_ready: tokio::sync::watch::Receiver<
         crate::daemon_startup_reconciliation::StartupPasses,
     >,
 ) -> tokio::task::JoinHandle<()> {
     configured_max::log_loop_start(interval, configured_max);
     // #12222: about daemon start (spawned during `run_daemon` startup).
     let spawned_at = std::time::Instant::now();
+    let host_id = crate::sweep_registry::host_identity();
+    let process_id = crate::observability::ops::busy_slots::reporting_process_id();
+    // #16434: a dedicated thread watches the tick record from outside the
+    // loop's runtime and locks, so a tick that never completes is logged.
+    let watch = tick_watchdog::spawn(&host_id, process_id);
+    let inputs = LoopInputs {
+        pool,
+        fallback_root,
+        interval,
+        configured_max,
+        health_states,
+        suppress_dispatch_during_gate,
+        event_bus,
+        drain,
+        role_in_progress,
+        startup_reconciliation_ready,
+        spawned_at,
+        host_id,
+        process_id,
+        watch: Arc::clone(&watch),
+        gate_passed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    // #17310: a loop task that panics is logged and respawned with fresh
+    // per-loop state, after a back-off, instead of silently ending dispatch.
+    tokio::spawn(supervisor::supervise(
+        supervisor::Liveness::work_finder(interval),
+        move |start| spawn_loop(inputs.clone(), start),
+        tokio::time::sleep,
+        supervisor::Backoff::default(),
+        move || watch.last_tick(),
+    ))
+}
+
+/// Everything one run of the work-finder loop starts from; cloned for every
+/// (re)spawn by [`supervisor::supervise`] (#17310).
+#[derive(Clone)]
+struct LoopInputs {
+    pool: Arc<WorkspacePool>,
+    fallback_root: PathBuf,
+    interval: Duration,
+    configured_max: ConfiguredMax,
+    health_states: Arc<WorkspaceHealthStates>,
+    suppress_dispatch_during_gate: bool,
+    event_bus: Arc<EventBus>,
+    drain: Arc<std::sync::atomic::AtomicBool>,
+    role_in_progress: crate::role_runner::InProgressGuard,
+    startup_reconciliation_ready:
+        tokio::sync::watch::Receiver<crate::daemon_startup_reconciliation::StartupPasses>,
+    spawned_at: Instant,
+    host_id: String,
+    process_id: uuid::Uuid,
+    watch: Arc<tick_watchdog::TickWatch>,
+    /// Set once a loop passed the startup gate, so a respawn never waits on
+    /// it again (#17310).
+    gate_passed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Spawn one run of the work-finder loop. A [`supervisor::Start::Respawn`]
+/// skips the startup jitter, and the startup gate once a run has passed it.
+fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::JoinHandle<()> {
+    let LoopInputs {
+        pool,
+        fallback_root,
+        interval,
+        configured_max,
+        health_states,
+        suppress_dispatch_during_gate,
+        event_bus,
+        drain,
+        role_in_progress,
+        mut startup_reconciliation_ready,
+        spawned_at,
+        host_id,
+        process_id,
+        watch,
+        gate_passed,
+    } = inputs;
     tokio::spawn(async move {
         // #12073: a per-host delay before the first gather, so a fleet that
         // restarts together does not gather all at once. First run only.
-        crate::startup_jitter::wait_first_run(&fallback_root, "work_finder").await;
+        if start == supervisor::Start::First {
+            crate::startup_jitter::wait_first_run(&fallback_root, "work_finder").await;
+        }
         // #9060: the operator ceiling is re-resolved every tick (see the
         // `configured_max` module) — no longer a frozen startup value.
         let mut configured_max_reload =
@@ -1843,14 +1889,23 @@ pub fn spawn_multi_work_finder_task(
         // up to a cap (#12222): it took 20–40+ min on a host with hundreds of
         // open-PR claims. Ticking past the cap is safe; see `startup_gate`.
         // Already-finished resolves instantly, and only the first tick waits.
-        let gate_started = std::time::Instant::now();
-        let startup_outcome = startup_gate::wait(
-            &mut startup_reconciliation_ready,
-            startup_gate::wait_cap(&fallback_root),
-        )
-        .await;
-        let mut first_tick =
-            startup_gate::FirstTick::new(spawned_at, startup_outcome, gate_started.elapsed());
+        // A respawned loop (#17310) skips the gate once a run has passed it.
+        let mut first_tick = if gate_passed.load(std::sync::atomic::Ordering::SeqCst) {
+            None
+        } else {
+            let gate_started = std::time::Instant::now();
+            let startup_outcome = startup_gate::wait(
+                &mut startup_reconciliation_ready,
+                startup_gate::wait_cap(&fallback_root),
+            )
+            .await;
+            gate_passed.store(true, std::sync::atomic::Ordering::SeqCst);
+            Some(startup_gate::FirstTick::new(
+                spawned_at,
+                startup_outcome,
+                gate_started.elapsed(),
+            ))
+        };
         let mut was_halted = false;
         let mut was_pressured = false;
         // #9410/#10624: the build back-off's per-repo (and optional host
@@ -1877,15 +1932,18 @@ pub fn spawn_multi_work_finder_task(
         let mut idle_trigger = crate::role_runner::IdleTrigger::new();
         let mut was_rate_limited = false;
         let mut step_driver = crate::step_dispatch::driver::StepDriver::default();
-        let host_id = crate::sweep_registry::host_identity();
-        let process_id = crate::observability::ops::busy_slots::reporting_process_id();
         let mut previous_published = None;
         loop {
             let wait_started = Instant::now();
             ticker.tick().await;
+            // #17310: the loop reached another tick. A loop that died or
+            // wedged stops beating, and `task_alive{task="work_finder"}`
+            // reads 0 once its window passes.
+            crate::task_liveness::beat_if_registered(crate::task_liveness::WORK_FINDER);
             let began = Instant::now();
             let (number, tick_budget) =
                 crate::step_dispatch::gather_budget::begin_tick(&fallback_root);
+            let _tick = watch.begin(number, tick_budget, tick_watchdog::PRE_SPAN_ALLOWANCE);
             let timing = tick_line::TickTiming {
                 number,
                 host_id: &host_id,
@@ -2058,18 +2116,13 @@ pub fn spawn_multi_work_finder_task(
             // guaranteed to kill every sweep dispatched into it at token
             // selection, ~30s in, after the claim label flip and the lease
             // comment have already landed on a real issue. See
-            // `pool_preflight::preflight_held_per_root` for why the two holds
+            // `pool_preflight::preflight_held_causes_per_root` for why the two holds
             // are computed together and why a pool hold outranks a #5030
             // recovery probe.
             let now_tick = chrono::Utc::now();
             let (preflight_held, preflight_causes, preflight_probe_roots) =
                 pool_preflight::preflight_held_causes_per_root(&pool, &roots, now_tick);
-            // #9017: compute the per-root CAUSE, then project the `halted`
-            // bool from it, so the slice the tick routes on and the causes
-            // its rows record are one fold and can never disagree — the same
-            // terms, same inputs, same instant as the pre-#9017 inline bool
-            // fold (a bool fold of `dispatch_held_per_root`, pre-flight and drain,
-            // which `causes_per_root` mirrors cause-for-cause).
+            // Derive dispatch holds from the same causes recorded in the tick's rows.
             let halt_causes = halt_cause::causes_per_root(
                 &health_states,
                 &roots,
@@ -2244,7 +2297,9 @@ pub fn spawn_multi_work_finder_task(
                 );
             }
             // #12222: time from daemon start to the first completed tick.
-            first_tick.completed(&event_bus);
+            if let Some(first_tick) = first_tick.as_mut() {
+                first_tick.completed(&event_bus);
+            }
         }
     })
 }
@@ -2386,8 +2441,8 @@ fn publish_capacity_advisory(event_bus: &Arc<EventBus>, advisory: &CapacityAdvis
 
 /// Concrete [`WorkSource`] / [`WorkDispatcher`] implementations that wire the
 /// finder to the live forge (`gh`) and the daemon's [`SweepRegistry`]. Lives in
-/// its own file (#8572) for the same file-size-ratchet reason as
-/// [`registry_refresh`]; the move was pure, with no behavior change.
+/// its own file (#8572), like [`registry_refresh`]; the move was pure, with no
+/// behavior change.
 pub mod forge;
 
 // Re-export the concrete adapters at the module root for ergonomic wiring.
@@ -2396,21 +2451,19 @@ pub use forge::{GhWorkSource, RegistryDispatcher};
 pub mod pool_preflight;
 
 // Purely-local registry reload + workspace provisioning for the tick loop
-// (#8121). Lives in its own file because this one is over the file-size
-// ratchet threshold (.loom/docs/file-size-policy.md) and may not grow.
+// (#8121). Lives in its own file.
 mod registry_refresh;
 
 /// The bounded, non-spammy tmpfs-fraction warning (issue #8572, split from
-/// #8512) — logs, never gates dispatch. Lives in its own file for the same
-/// file-size-ratchet reason as [`registry_refresh`].
+/// #8512) — logs, never gates dispatch. Lives in its own file.
 mod tmpfs_warning;
 
 /// Cause-attributed wording for the "dispatch halted" transition line (#9591).
-/// Its own file for the same file-size-ratchet reason as [`registry_refresh`].
+/// Lives in its own file.
 mod halt_log;
 
 /// Per-tick hot-reload of the operator ceiling `configured_max` (#9060). Its
-/// own file for the same file-size-ratchet reason as [`registry_refresh`].
+/// own file.
 pub mod configured_max;
 pub use configured_max::{ConfiguredMax, ConfiguredMaxReloader};
 
@@ -2419,9 +2472,7 @@ pub use configured_max::{ConfiguredMax, ConfiguredMaxReloader};
 mod tests;
 
 /// Work-finder coverage for the #7972 PR-less retry skip set. Its own file
-/// (with its own minimal fakes) rather than part of `tests` above, for the
-/// same file-size-ratchet reason `registry_refresh` / `tmpfs_warning` are
-/// split out — `tests.rs` is over threshold and frozen.
+/// (with its own minimal fakes) rather than part of `tests` above.
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod prless_retry_tests;

@@ -9,6 +9,7 @@ struct Fake {
     commits: String,
     fail_helpers: Vec<&'static str>,
     close_fails: bool,
+    timeline: HashMap<String, String>,
     calls: RefCell<Vec<String>>,
 }
 
@@ -39,6 +40,10 @@ impl Host for Fake {
         self.calls.borrow_mut().push(format!("close {i}"));
         !self.close_fails
     }
+    fn label_events(&self, _: &str, i: &str) -> Option<String> {
+        self.calls.borrow_mut().push(format!("timeline {i}"));
+        self.timeline.get(i).cloned()
+    }
     fn timestamp(&self) -> String {
         "T".into()
     }
@@ -58,6 +63,7 @@ fn done(o: Outcome) -> Vec<Record> {
     match o {
         Outcome::Done(r) => r,
         Outcome::Need(n) => panic!("unexpected need {n:?}"),
+        Outcome::Defer(_) => panic!("unexpected defer"),
     }
 }
 
@@ -217,6 +223,66 @@ fn branch_close_failure_is_a_warning() {
     assert_eq!(levels(&r), ["WARNING"]);
 }
 
+const MERGED_AT: &str = "2026-11-21T10:00:00Z";
+const AFTER_MERGE: &str = "2026-11-21T11:30:00Z";
+const BEFORE_MERGE: &str = "2026-11-20T08:00:00Z";
+
+/// The observation replay's input shape (#15145): `merged_at` set.
+fn observed(body: &str) -> Inputs {
+    Inputs {
+        merged_at: Some(MERGED_AT.into()),
+        ..inputs(body)
+    }
+}
+
+fn reopened_timeline(at: &str) -> String {
+    serde_json::json!([{"event": "reopened", "created_at": at}]).to_string()
+}
+
+#[test]
+fn branch_close_without_merged_at_never_reads_the_timeline() {
+    let mut f = Fake::default();
+    f.kinds.insert("42".into(), "open".into());
+    // No timeline seeded — and none consulted: the synchronous shell
+    // caller's close is exactly what it was (#15145).
+    let r = done(run(Pass::BranchClose, &inputs("x"), &facts(""), &f));
+    assert_eq!(levels(&r), ["SUCCESS"]);
+    assert!(!f.calls().iter().any(|c| c.starts_with("timeline")));
+}
+
+#[test]
+fn branch_close_with_merged_at_skips_a_reopened_issue() {
+    let mut f = Fake::default();
+    f.kinds.insert("42".into(), "open".into());
+    f.timeline
+        .insert("42".into(), reopened_timeline(AFTER_MERGE));
+    let r = done(run(Pass::BranchClose, &observed("x"), &facts(""), &f));
+    assert_eq!(levels(&r), ["INFO"]);
+    assert!(!f.calls().iter().any(|c| c.starts_with("close")));
+}
+
+#[test]
+fn branch_close_with_merged_at_closes_when_the_reopen_predates() {
+    let mut f = Fake::default();
+    f.kinds.insert("42".into(), "open".into());
+    f.timeline
+        .insert("42".into(), reopened_timeline(BEFORE_MERGE));
+    let r = done(run(Pass::BranchClose, &observed("x"), &facts(""), &f));
+    assert_eq!(levels(&r), ["SUCCESS"]);
+    assert_eq!(f.calls().iter().filter(|c| c.starts_with("close")).count(), 1);
+}
+
+#[test]
+fn branch_close_with_merged_at_defers_on_an_unreadable_timeline() {
+    let mut f = Fake::default();
+    f.kinds.insert("42".into(), "open".into());
+    match run(Pass::BranchClose, &observed("x"), &facts(""), &f) {
+        Outcome::Defer(recs) => assert_eq!(levels(&recs), ["WARNING"]),
+        other => panic!("expected a defer, got {other:?}"),
+    }
+    assert!(!f.calls().iter().any(|c| c.starts_with("close")));
+}
+
 #[test]
 fn branch_close_ignores_other_branches() {
     let f = Fake::default();
@@ -281,4 +347,194 @@ fn strip_failed_removal_warns_with_the_manual_command() {
     assert!(r[0]
         .1
         .contains("gh issue edit 1 --repo o/r --remove-label loom:building"));
+}
+
+// ---------------------------------------------------------------------------
+// SystemHost: one host, two callers (#15641)
+// ---------------------------------------------------------------------------
+
+/// A `gh` stand-in that logs its working directory and argv and answers the
+/// reads the bookkeeping makes. Issue `5` fails with an error body — the
+/// shell capture's `|| echo '{}'` case.
+fn logging_gh(dir: &std::path::Path, name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let log = dir.join(format!("{name}.log"));
+    let gh = crate::gh_invocation::test_support::stub(
+        dir,
+        name,
+        r#"printf '%s\n' "$PWD $*" >> "@LOG@"
+case "$1 $2" in
+  "api repos/o/r/issues/5") echo '{"message":"Not Found"}'; exit 1 ;;
+  "api repos/o/r/issues/6") echo '{"state":"open","pull_request":{}}' ;;
+  "api repos/o/r/pulls/9/commits") printf '%s\n' '[{"commit":{"message":"a"}}]' '[{"commit":{"message":"b"}}]' ;;
+  "api repos/o/r/issues/6/timeline?per_page=100") echo '[{"event":"labeled"}]' ;;
+esac"#
+            .replace("@LOG@", &log.display().to_string())
+            .as_str(),
+    );
+    (gh, log)
+}
+
+/// Keep the shell fixture active for the caller's whole run. The overlap
+/// test uses this same setup while a reconcile request is in flight.
+pub(in crate::merge_pr) fn with_shell_fixture<T>(
+    dir: &Path,
+    run: impl FnOnce(&SystemHost, &Path) -> T,
+) -> T {
+    let (gh, log) = logging_gh(dir, "gh-shell-verb");
+    let mut host = SystemHost::for_merge_pr(String::new());
+    host.gh_bin = gh;
+    run(&host, &log)
+}
+
+/// Everything the passes ask of the forge through the shared host.
+pub(in crate::merge_pr) fn exercise(host: &SystemHost) {
+    // A failed read is the shell capture: the error body, then `{}`.
+    assert_eq!(host.read_issue("o/r", "5"), "{\"message\":\"Not Found\"}\n{}");
+    assert_eq!(host.issue_kind("o/r", "5"), "");
+    assert_eq!(host.issue_kind("o/r", "6"), "pr");
+    assert_eq!(host.commit_messages("o/r", "9"), "a\nb");
+    assert_eq!(
+        host.label_events("o/r", "6").as_deref().map(str::trim),
+        Some(r#"[{"event":"labeled"}]"#)
+    );
+    assert!(host.close_issue("o/r", "6", "closed by the merge"));
+}
+
+fn logged(log: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// The shared host issues the same six calls from each binding's own directory.
+pub(in crate::merge_pr) fn assert_bookkeeping_calls(log: &Path, cwd: &Path) {
+    let expected = [
+        "api repos/o/r/issues/5",
+        "api repos/o/r/issues/5",
+        "api repos/o/r/issues/6",
+        "api repos/o/r/pulls/9/commits --paginate",
+        "api repos/o/r/issues/6/timeline?per_page=100 --paginate",
+        "issue close 6 --repo o/r --reason completed --comment closed by the merge",
+    ]
+    .map(|args| format!("{} {args}", cwd.display()));
+    assert_eq!(logged(log), expected);
+}
+
+/// Both bindings run the same shared code, and each books it under its own
+/// caller's operation names — the shell verb's `post_merge.*` rows and the
+/// observation pass's `merged_obs.*` rows are the attribution each always
+/// had (#15641).
+// Still in the unkeyed serial group: `for_merge_pr` resolves `LOOM_GH_BIN`
+// (production) and the test below writes it. This one no longer does.
+#[test]
+#[serial_test::serial]
+fn system_host_books_each_binding_under_its_own_operation_names() {
+    use crate::gh_invocation::test_support::{calls, rows_after};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (obs_gh, obs_log) = logging_gh(tmp.path(), "gh-observation");
+    let observation = SystemHost::for_merge_observation(&obs_gh, tmp.path());
+    let rows = rows_after(|| {
+        with_shell_fixture(tmp.path(), |host, log| {
+            exercise(host);
+            exercise(&observation);
+            assert_bookkeeping_calls(log, &std::env::current_dir().unwrap());
+        });
+    });
+    for (op, n) in [
+        ("post_merge.issue_read", 1),
+        ("post_merge.issue_kind", 2),
+        ("post_merge.commits", 1),
+        ("post_merge.timeline", 1),
+        ("post_merge.issue_close", 1),
+        ("merged_obs.issue_read", 1),
+        ("merged_obs.issue_kind", 2),
+        ("merged_obs.commits", 1),
+        ("merged_obs.timeline", 1),
+        ("merged_obs.issue_close", 1),
+    ] {
+        assert_eq!(calls(&rows, op), n, "{op}: {rows:?}");
+    }
+
+    // The same argv from both bindings, each from its own working
+    // directory: the shell verb's caller, never a workspace root.
+    assert_bookkeeping_calls(&obs_log, &tmp.path().canonicalize().unwrap());
+}
+
+/// The two bindings carry their caller's invocation context (#15641): the
+/// shell verb resolves `gh` through the facade, runs from the caller's
+/// working directory and names the repository on its reads, because that
+/// directory is not a checkout of it; the observation pass binds the
+/// daemon's `gh` and the workspace root, whose checkout routes its reads.
+#[test]
+#[serial_test::serial]
+fn the_bindings_carry_their_callers_invocation_context() {
+    use crate::gh_invocation::resolver::test_stub::GhBinGuard;
+    use std::path::{Path, PathBuf};
+
+    let gh = PathBuf::from("/stub/gh");
+    let _gh_bin = GhBinGuard::set(&gh);
+    let shell_verb = SystemHost::for_merge_pr("/x/lib/forge-helpers.sh".into());
+    assert_eq!(shell_verb.gh_bin, gh);
+    assert_eq!(shell_verb.gh_cwd, PathBuf::from("."));
+    assert_eq!(shell_verb.forge_helpers, PathBuf::from("/x/lib/forge-helpers.sh"));
+    assert_eq!(shell_verb.ops, BookkeepingOps::POST_MERGE);
+    assert!(shell_verb.reader_repo);
+    assert_eq!(shell_verb.helper_cwd, None);
+
+    let root = Path::new("/w/repo");
+    let observation = SystemHost::for_merge_observation(Path::new("gh"), root);
+    assert_eq!(observation.gh_bin, PathBuf::from("gh"));
+    assert_eq!(observation.gh_cwd, root);
+    assert_eq!(
+        observation.forge_helpers,
+        Path::new("/w/repo/.loom/scripts/lib/forge-helpers.sh")
+    );
+    assert_eq!(observation.ops, BookkeepingOps::MERGED_OBS);
+    assert!(!observation.reader_repo);
+    assert_eq!(observation.helper_cwd, Some(root.to_path_buf()));
+}
+
+/// `helper` sources the binding's `forge-helpers.sh` and exits with the
+/// function's status; only the observation pass runs it from the workspace
+/// root — the shell verb's helper inherits its caller's working directory
+/// (#15641).
+#[test]
+fn helper_runs_from_the_workspace_only_for_the_observation_binding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("helper.log");
+    let script = |lib: &str| {
+        format!(
+            "forge_fn() {{\n  printf '%s\\n' \"{lib} arg=$1 PWD=$PWD\" >> '{}'\n{}\n}}",
+            log.display(),
+            "  [ \"$1\" != fail ]"
+        )
+    };
+    let shell_lib = tmp.path().join("shell-forge-helpers.sh");
+    std::fs::write(&shell_lib, script("shell")).unwrap();
+    let obs_lib = tmp.path().join(".loom/scripts/lib/forge-helpers.sh");
+    std::fs::create_dir_all(obs_lib.parent().unwrap()).unwrap();
+    std::fs::write(&obs_lib, script("observation")).unwrap();
+
+    let shell_verb = SystemHost::for_merge_pr(shell_lib.display().to_string());
+    assert!(shell_verb.helper("forge_fn", &["a"]));
+    assert!(!shell_verb.helper("forge_fn", &["fail"]));
+    let observation = SystemHost::for_merge_observation(std::path::Path::new("gh"), tmp.path());
+    assert!(observation.helper("forge_fn", &["a"]));
+    assert!(!observation.helper("forge_fn", &["fail"]));
+
+    let cwd = std::env::current_dir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (cwd, root) = (cwd.display().to_string(), root.display().to_string());
+    assert_eq!(
+        logged(&log),
+        [
+            format!("shell arg=a PWD={cwd}"),
+            format!("shell arg=fail PWD={cwd}"),
+            format!("observation arg=a PWD={root}"),
+            format!("observation arg=fail PWD={root}"),
+        ]
+    );
 }

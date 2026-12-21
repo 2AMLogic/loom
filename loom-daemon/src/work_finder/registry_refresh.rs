@@ -16,8 +16,7 @@
 //!
 //! This module holds the extracted refresh the tick loop now calls
 //! unconditionally, **before** that breaker check. It lives in its own file
-//! rather than in `work_finder.rs` because that file is over the file-size
-//! ratchet threshold (`.loom/docs/file-size-policy.md`) and may not grow.
+//! rather than in `work_finder.rs`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -52,10 +51,7 @@ pub(super) fn refresh_local_workspace_state(
     fallback_root: &Path,
     missing_roots_warned: &mut HashSet<PathBuf>,
 ) -> (WorkspaceRegistry, Vec<PathBuf>) {
-    let registry = WorkspaceRegistry::load_default().unwrap_or_else(|e| {
-        log::warn!("work_finder: could not load workspace registry ({e}); using cwd");
-        WorkspaceRegistry::default()
-    });
+    let registry = WorkspaceRegistry::load_default_or_warn("work_finder", module_path!());
     let roots = registry.effective_roots(fallback_root);
     // Skip registered roots whose directory no longer exists on disk
     // (#4326 — e.g. a leaked/stale registry entry) so a dangling entry cannot

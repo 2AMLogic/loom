@@ -15,8 +15,9 @@
 //!    current dispatch names a model class in a limit banner. A banner that
 //!    names no model (`hit your weekly limit`) is an account-wide fault no
 //!    other rung escapes, so it is not this module's and stays as it is today.
-//! 2. **Charge nothing** ([`observe_step_end`] → the step's `provider_exhausted`
-//!    end, #13966): the death is the provider's, not the item's, so the ledger
+//! 2. **Charge nothing** ([`observe_step_end`] → the step's `Exhausted`
+//!    [`ProviderRefusal`](super::step_spawn::ended::ProviderRefusal) end,
+//!    #13966): the death is the provider's, not the item's, so the ledger
 //!    records the uncharged refusal and the next draw re-picks the item at
 //!    once. Mirrors the quarantine-tally exemption an issue sweep's insta-crash
 //!    already has (`SweepRegistry::insta_crash_is_account_exhaustion`).

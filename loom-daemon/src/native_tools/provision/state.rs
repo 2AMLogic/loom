@@ -8,6 +8,7 @@ use std::{
     process::Command,
 };
 
+#[derive(Clone)]
 pub(super) struct State {
     /// This launch's own private directory. Nothing else may read or write it.
     pub directory: PathBuf,
@@ -16,6 +17,10 @@ pub(super) struct State {
     /// (#8663, [`super::shared`]).
     pub workspace: PathBuf,
     pub auth: Option<Vec<u8>>,
+    /// This process is the in-container copy running inside an OpenCode seat
+    /// (issue #14370): the container owns the XDG homes, so `configure` leaves
+    /// them alone. Read once in [`prepare`]; `false` for a [`create`]d state.
+    pub seat: bool,
 }
 
 pub(super) fn prepare(root: &Path) -> Result<State> {
@@ -25,6 +30,7 @@ pub(super) fn prepare(root: &Path) -> Result<State> {
     let auth = std::env::var_os("LOOM_NATIVE_AUTH_FILE")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
+    let seat = seat_active_from(|key| std::env::var_os(key));
     let root = root
         .canonicalize()
         .context("cannot resolve native workspace")?;
@@ -44,12 +50,24 @@ pub(super) fn prepare(root: &Path) -> Result<State> {
                 .with_context(|| format!("unsafe native harness directory override: {key}"))?;
         }
     }
-    create(&root, base.as_deref(), dirs::home_dir().as_deref(), auth.as_deref())
+    let mut state = create(&root, base.as_deref(), dirs::home_dir().as_deref(), auth.as_deref())?;
+    state.seat = seat;
+    Ok(state)
 }
 
 fn validate_override(root: &Path, path: &Path) -> Result<()> {
     outside_repositories(root, path)?;
     outside_repositories(root, &canonical_destination(path)?)
+}
+
+/// Whether this process is the in-container copy running inside an OpenCode
+/// seat (issue #14370): the seat transport sets
+/// `tokens_pool::opencode_seat::ACTIVE_ENV` on the exec and nothing else does.
+/// Blank is unset, like every Loom toggle. Over an injected lookup so the
+/// rule is testable without the process environment.
+fn seat_active_from(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    env(crate::tokens_pool::opencode_seat::ACTIVE_ENV)
+        .is_some_and(|value| !value.to_string_lossy().trim().is_empty())
 }
 
 fn canonical_destination(path: &Path) -> Result<PathBuf> {
@@ -123,6 +141,18 @@ pub fn outside_every_repository(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What [`private_directory_with`] does with an existing directory whose
+/// mode is anything other than `0700`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnLoose {
+    /// Refuse it: per-launch native state must never have been loose.
+    Refuse,
+    /// Tighten it to `0700` once the symlink and ownership checks have
+    /// passed, for host-level roots that must survive one bad `umask`
+    /// (`sccache_server`, `hooks_home`; #15187).
+    Tighten,
+}
+
 /// Create `path` (and any missing parent) as a 0700 directory owned by the
 /// current user, then validate that it really is one.
 ///
@@ -130,11 +160,27 @@ pub fn outside_every_repository(path: &Path) -> Result<()> {
 /// per-attempt state with the same check the production launch path applies,
 /// rather than a second, weaker copy of it.
 ///
+/// Equivalent to [`private_directory_with`] with [`OnLoose::Refuse`].
+///
 /// # Errors
 ///
 /// Propagates a creation failure, or a validation failure when the path is a
 /// symlink, is not owned by the current user, or is not mode 0700.
 pub fn private_directory(path: &Path) -> Result<()> {
+    private_directory_with(path, OnLoose::Refuse)
+}
+
+/// [`private_directory`] with an explicit policy for an existing directory
+/// whose mode is looser than `0700`: [`OnLoose::Refuse`] fails, while
+/// [`OnLoose::Tighten`] chmods it to `0700` — only after the symlink and
+/// ownership checks, never before.
+///
+/// # Errors
+///
+/// Propagates a creation failure, or a validation failure when the path is a
+/// symlink or is not owned by the current user; with [`OnLoose::Refuse`],
+/// also when it is not mode 0700.
+pub fn private_directory_with(path: &Path, on_loose: OnLoose) -> Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -145,10 +191,10 @@ pub fn private_directory(path: &Path) -> Result<()> {
     builder
         .create(path)
         .context("cannot create private native state directory")?;
-    validate_private_directory(path)
+    validate_private_directory(path, on_loose)
 }
 
-fn validate_private_directory(path: &Path) -> Result<()> {
+fn validate_private_directory(path: &Path, on_loose: OnLoose) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(
         metadata.is_dir() && !metadata.file_type().is_symlink(),
@@ -162,11 +208,26 @@ fn validate_private_directory(path: &Path) -> Result<()> {
             metadata.uid() == unsafe { libc::geteuid() },
             "native state directory must belong to the current user"
         );
-        ensure!(
-            metadata.permissions().mode() & 0o777 == 0o700,
-            "native state directory must have permissions 0700"
-        );
+        if metadata.permissions().mode() & 0o777 != 0o700 {
+            match on_loose {
+                OnLoose::Refuse => {
+                    bail!("native state directory must have permissions 0700");
+                }
+                // Strictly after the symlink and ownership checks above: a
+                // symlink or another user's directory is never chmod-ed.
+                OnLoose::Tighten => {
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+                        .with_context(|| format!("cannot tighten {} to 0700", path.display()))?;
+                    // Re-validate the tightened directory with the refusing
+                    // policy, so the accepted end state is the same one
+                    // `private_directory` would accept.
+                    return validate_private_directory(path, OnLoose::Refuse);
+                }
+            }
+        }
     }
+    #[cfg(not(unix))]
+    let _ = on_loose;
     Ok(())
 }
 
@@ -177,6 +238,7 @@ fn auth_snapshot(root: &Path, path: &Path) -> Result<Vec<u8>> {
     validate_private_directory(
         path.parent()
             .context("native auth file requires a private parent directory")?,
+        OnLoose::Refuse,
     )?;
     let file = fs::File::open(path).context("cannot open external native auth file")?;
     let metadata = file.metadata()?;
@@ -252,6 +314,7 @@ pub(super) fn create(
         directory,
         workspace,
         auth,
+        seat: false,
     })
 }
 
@@ -368,6 +431,19 @@ impl State {
                 private_directory(&path)?;
                 command.env(key, path);
             }
+        } else if self.seat {
+            // #14370: inside an OpenCode seat the container itself owns
+            // `XDG_DATA_HOME` / `XDG_CONFIG_HOME` — the seat's registered
+            // directories, disjoint per seat and persistent across its steps.
+            // Relocating them per launch would put `auth.json` back into a
+            // throwaway directory and defeat the one login the seat holds.
+            // The seat transport never forwards an external snapshot; refuse
+            // one here too rather than let it be copied over the seat's login.
+            ensure!(
+                self.auth.is_none(),
+                "LOOM_NATIVE_AUTH_FILE cannot be used inside an OpenCode seat: the seat holds \
+                 its own login in its data directory"
+            );
         } else {
             // #11400: redirecting XDG_CONFIG_HOME also hides `gh`'s own
             // `hosts.yml`, so a role tick whose daemon authenticates through
@@ -398,11 +474,15 @@ impl State {
             } else {
                 self.directory.join("data/opencode/auth.json")
             };
-            let mut file = tempfile::NamedTempFile::new_in(
-                path.parent().context("auth destination has no parent")?,
+            path.parent().context("auth destination has no parent")?;
+            crate::fs_util::write_atomic(
+                &path,
+                auth,
+                crate::fs_util::AtomicOpts {
+                    private: true,
+                    sync_dir: true,
+                },
             )?;
-            std::io::Write::write_all(&mut file, auth)?;
-            file.persist(path).map_err(|error| error.error)?;
         }
         Ok(())
     }

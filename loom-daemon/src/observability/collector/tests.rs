@@ -22,6 +22,393 @@ fn disposition_poll_preserves_snapshot_cadence_and_leaves_delivery_headroom() {
     assert_eq!(300 - worst_assumed_age, 30);
 }
 
+use crate::observability::ops::{disposition, OpsSink};
+use crate::telemetry::queue_repo::QueueRepoRef;
+use crate::telemetry::trace::SpanRecord;
+use crate::types::{QueueDisposition, ReadyQueueRow, WorkFinderTickSummary};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::Notify;
+use tokio::time::{self, Instant as TokioInstant};
+
+#[derive(Default)]
+struct DispositionQueue(Mutex<Vec<(TokioInstant, SpanRecord)>>);
+
+impl QueueSink for DispositionQueue {
+    fn offer(&self, envelope: TelemetryEnvelope) {
+        if let TelemetryRecord::Span(span) = envelope.record {
+            self.0.lock().unwrap().push((TokioInstant::now(), span));
+        }
+    }
+
+    fn offer_durable(&self, envelope: TelemetryEnvelope) -> std::io::Result<()> {
+        self.offer(envelope);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SnapshotFixture {
+    summary: Mutex<WorkFinderTickSummary>,
+    disposition: Arc<DispositionQueue>,
+    started: Notify,
+    release: Notify,
+    first_scan_completion: Mutex<Option<TokioInstant>>,
+    scans: AtomicUsize,
+    completed: AtomicUsize,
+    dropped: AtomicUsize,
+}
+
+tokio::task_local! {
+    pub(super) static SNAPSHOT_FIXTURE: Arc<SnapshotFixture>;
+}
+
+const FIXTURE_ROOT: &str = "/stage-scan-14795/warm";
+
+/// #17497: the cadence the collector's seat-volume timer runs at, when
+/// nothing configures it.
+const SEAT_VOLUME_INTERVAL: Duration =
+    Duration::from_secs(crate::observability::DEFAULT_SEAT_VOLUME_SAMPLE_INTERVAL_SECS);
+
+/// Every seat-volume tick the collector under test services while scoped:
+/// the paused-clock instant it fired and the cadence its sampler was built
+/// with (#17497).
+#[derive(Default)]
+pub(super) struct SeatVolumeTicks {
+    pub(super) fired: Mutex<Vec<(TokioInstant, Duration)>>,
+    /// The ops sink the walks run against, so they are real (#17497).
+    pub(super) sink: Option<OpsSink>,
+    /// What each walk handed the sampler, observed at the sampling boundary.
+    pub(super) walks: Arc<crate::observability::ops::host::SeatVolumeWalks>,
+}
+
+impl SeatVolumeTicks {
+    /// Wait (in real time) for every walk started so far to end, so the next
+    /// paused-clock tick cannot find one still active.
+    fn settle(&self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let started = self.walks.started.lock().unwrap().len();
+            if self.walks.finished.load(Ordering::Acquire) == started {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "a walk never ended");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn walk_intervals(&self) -> Vec<Duration> {
+        self.settle();
+        self.walks.started.lock().unwrap().clone()
+    }
+}
+
+tokio::task_local! {
+    pub(super) static SEAT_VOLUME_TICKS: Arc<SeatVolumeTicks>;
+}
+
+impl SnapshotFixture {
+    fn publish(&self, source_second: i64, present: bool) {
+        let at = DateTime::from_timestamp(source_second, 0).unwrap();
+        let row = ReadyQueueRow {
+            rank: 1,
+            repo: FIXTURE_ROOT.to_string(),
+            issue: 7,
+            workspace_weight: 1,
+            urgent: false,
+            level: Default::default(),
+            main_red_fix: false,
+            created_at: None,
+            story_points: None,
+            disposition: QueueDisposition::LeaseHeld,
+            detail: None,
+            state: String::new(),
+            reason: String::new(),
+            plan: Default::default(),
+        };
+        *self.summary.lock().unwrap() = WorkFinderTickSummary {
+            at,
+            queue: present.then_some(row).into_iter().collect(),
+            ..Default::default()
+        };
+    }
+
+    pub(super) async fn record(&self, sampler: &mut disposition::Sampler) {
+        let summary = self.summary.lock().unwrap().clone();
+        let sink = OpsSink::new(self.disposition.clone(), "fixture-host");
+        disposition::record_summary(
+            sampler,
+            None,
+            &summary,
+            &sink,
+            |root| {
+                (root == FIXTURE_ROOT).then(|| QueueRepoRef {
+                    repo: "example/warm-stage-repo".to_owned(),
+                    visibility: RepoVisibility::Public,
+                })
+            },
+            disposition::DEFAULT_REFRESH_SECS,
+        )
+        .await;
+    }
+
+    pub(super) fn stage_scan(self: &Arc<Self>) -> crate::observability::stage_occupancy::Scan {
+        let fixture = self.clone();
+        let prior_scans = self.scans.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async move {
+            struct CountDrop<'a>(&'a AtomicUsize);
+            impl Drop for CountDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            let _count_drop = CountDrop(&fixture.dropped);
+            fixture.started.notify_one();
+            let deadline = *fixture.first_scan_completion.lock().unwrap();
+            if let (0, Some(deadline)) = (prior_scans, deadline) {
+                time::sleep_until(deadline).await;
+            } else {
+                fixture.release.notified().await;
+            }
+            fixture.completed.fetch_add(1, Ordering::Relaxed);
+            Vec::new()
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn held_stage_scan_preserves_fast_disposition_and_has_no_backlog() {
+    let start = TokioInstant::now();
+    let fixture = Arc::new(SnapshotFixture {
+        first_scan_completion: Mutex::new(Some(start + Duration::from_secs(900))),
+        ..Default::default()
+    });
+    let bus = Arc::new(EventBus::new());
+    let workspace_pool =
+        Arc::new(WorkspacePool::new(bus.clone(), tokio::runtime::Handle::current()));
+    let tmp = tempfile::tempdir().unwrap();
+    let source_phase = Duration::from_secs(25);
+    let delivery_allowance = Duration::from_secs(45);
+    fixture.publish(0, true);
+    let collector = tokio::spawn(SNAPSHOT_FIXTURE.scope(
+        fixture.clone(),
+        run_collector(
+            bus.subscribe(["sweep"]),
+            fixture.disposition.clone(),
+            tmp.path().to_path_buf(),
+            "fixture-host".to_owned(),
+            Cadences {
+                snapshot: crate::observability::SNAPSHOT_INTERVAL,
+                seat_volume: SEAT_VOLUME_INTERVAL,
+            },
+            Instant::now(),
+            workspace_pool,
+        ),
+    ));
+    fixture.started.notified().await;
+    let before = fixture.disposition.0.lock().unwrap().clone();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].1.attributes["loom.queue.transition"], "changed");
+
+    // The already-resolved row survives three complete source ticks while
+    // the stage producer is still held. Collector polls are 25s out of phase.
+    for second in [60, 120, 180] {
+        time::sleep_until(start + Duration::from_secs(second) - source_phase).await;
+        fixture.publish(second as i64, true);
+    }
+    time::sleep_until(start + Duration::from_secs(181)).await;
+    assert_eq!(fixture.completed.load(Ordering::Relaxed), 0);
+    let spans = fixture.disposition.0.lock().unwrap().clone();
+    assert_eq!(spans.len(), 2, "the held stage scan hid the quiet refresh");
+    let (refresh_at, refresh) = &spans[1];
+    assert_eq!(refresh.attributes["loom.queue.transition"], "refresh");
+    assert_eq!(refresh.started_at.timestamp(), 180);
+    let previous_age = refresh_at.duration_since(start) + source_phase + delivery_allowance;
+    assert!(previous_age < Duration::from_secs(300), "{previous_age:?}");
+
+    // Snapshot ticks at 300 and 600 must neither restart the held scan nor
+    // enqueue deferred work. Replaying an older source may not refresh it.
+    fixture.publish(120, true);
+    time::sleep_until(start + Duration::from_secs(601)).await;
+    assert_eq!(fixture.scans.load(Ordering::Relaxed), 1);
+    time::sleep_until(start + Duration::from_secs(899)).await;
+    assert_eq!(fixture.completed.load(Ordering::Relaxed), 0);
+    assert_eq!(fixture.scans.load(Ordering::Relaxed), 1);
+    assert_eq!(fixture.disposition.0.lock().unwrap().len(), 2);
+
+    // Both the first scan and the next snapshot tick become ready together.
+    // Reap the first scan before deciding whether to skip the new snapshot.
+    time::sleep_until(start + Duration::from_secs(901)).await;
+    assert_eq!(fixture.completed.load(Ordering::Relaxed), 1);
+    assert_eq!(fixture.scans.load(Ordering::Relaxed), 2);
+    // Dropping the collector cancels that second, still pending scan.
+
+    collector.abort();
+    assert!(collector.await.unwrap_err().is_cancelled());
+    fixture.release.notify_one();
+    time::sleep(Duration::from_secs(301)).await;
+    assert_eq!(fixture.dropped.load(Ordering::Relaxed), 2);
+    assert_eq!(fixture.completed.load(Ordering::Relaxed), 1);
+    assert_eq!(fixture.scans.load(Ordering::Relaxed), 2);
+    assert_eq!(fixture.disposition.0.lock().unwrap().len(), 2);
+}
+
+/// #17497: the collector's own timer runs the private workspace volume walk
+/// at the cadence the operator setting resolves to, hands that cadence to the
+/// sampler, and fires once rather than in a burst when ticks were missed.
+/// Paused time makes the default's quarter hours pass in milliseconds.
+#[test]
+#[serial]
+fn seat_volume_timer_runs_at_the_resolved_cadence_and_skips_missed_ticks() {
+    use crate::observability::ops::capture;
+    use crate::observability::SEAT_VOLUME_SAMPLE_INTERVAL_SECS_ENV;
+    use crate::observability::{resolve_seat_volume_sample_interval, ObservabilityConfig};
+
+    // The live collector samples the token pool, which resolves the Codex
+    // profile root: disable it for this test rather than touch a home dir.
+    let _profile_root = crate::tokens_pool::profile_root_env::ProfileRootEnv::set("");
+
+    let seconds = Duration::from_secs;
+    let configured = ObservabilityConfig {
+        seat_volume_sample_interval_secs: Some(300),
+        ..ObservabilityConfig::default()
+    };
+    for (env, config, interval) in [
+        (None, ObservabilityConfig::default(), seconds(900)),
+        (None, configured.clone(), seconds(300)),
+        (Some("600"), configured, seconds(600)),
+    ] {
+        std::env::remove_var(SEAT_VOLUME_SAMPLE_INTERVAL_SECS_ENV);
+        if let Some(env) = env {
+            std::env::set_var(SEAT_VOLUME_SAMPLE_INTERVAL_SECS_ENV, env);
+        }
+        let resolved = resolve_seat_volume_sample_interval(&config);
+        assert_eq!(resolved, interval, "the setting the collector receives");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        capture::without_global_sink(|| {
+            runtime.block_on(async {
+                let start = TokioInstant::now();
+                let ticks = Arc::new(SeatVolumeTicks {
+                    fired: Mutex::default(),
+                    sink: Some(OpsSink::new(Arc::new(DispositionQueue::default()), "fixture-host")),
+                    walks: Arc::default(),
+                });
+                let bus = Arc::new(EventBus::new());
+                let workspace_pool =
+                    Arc::new(WorkspacePool::new(bus.clone(), tokio::runtime::Handle::current()));
+                let tmp = tempfile::tempdir().unwrap();
+                // A refused session image: each walk returns before its first
+                // Docker request, yet runs through the production sampler.
+                std::fs::create_dir_all(tmp.path().join(".loom")).unwrap();
+                std::fs::write(
+                    tmp.path().join(".loom").join("config.json"),
+                    r#"{"accounts":{"session":{"image":"loom-worker-session:latest"}}}"#,
+                )
+                .unwrap();
+                let collector = tokio::spawn(SEAT_VOLUME_TICKS.scope(
+                    ticks.clone(),
+                    run_collector(
+                        bus.subscribe(["sweep"]),
+                        Arc::new(DispositionQueue::default()),
+                        tmp.path().to_path_buf(),
+                        "fixture-host".to_owned(),
+                        Cadences {
+                            snapshot: crate::observability::SNAPSHOT_INTERVAL,
+                            seat_volume: resolved,
+                        },
+                        Instant::now(),
+                        workspace_pool,
+                    ),
+                ));
+                let fired = |ticks: &Arc<SeatVolumeTicks>| {
+                    ticks
+                        .fired
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|(at, cadence)| (at.duration_since(start), *cadence))
+                        .collect::<Vec<_>>()
+                };
+                // Walks the sampler started, each with the interval it was
+                // handed: removing the dispatch, or building the sampler with
+                // any other interval, fails here.
+                let tick_count = |ticks: &Arc<SeatVolumeTicks>| ticks.walk_intervals().len();
+
+                // The first walk is due at once; each later one a cadence later.
+                for due_ticks in 1..=3_u32 {
+                    let due = interval * due_ticks;
+                    time::sleep_until(start + due - seconds(1)).await;
+                    assert_eq!(tick_count(&ticks), due_ticks as usize, "none before {due:?}");
+                    time::sleep_until(start + due + seconds(1)).await;
+                    assert_eq!(tick_count(&ticks), due_ticks as usize + 1, "one at {due:?}");
+                }
+
+                // A collector held past two ticks (here by jumping the clock)
+                // fires one walk when it resumes, not one per missed tick, and
+                // returns to the schedule rather than drifting from the resume.
+                let resumed = interval * 5 + interval / 2;
+                time::advance(resumed - interval * 3 - seconds(1)).await;
+                time::sleep_until(start + resumed + seconds(1)).await;
+                assert_eq!(
+                    fired(&ticks),
+                    [
+                        (seconds(0), interval),
+                        (interval, interval),
+                        (interval * 2, interval),
+                        (interval * 3, interval),
+                        (resumed, interval),
+                    ],
+                    "one walk after the hold, at the resumed instant"
+                );
+                assert_eq!(ticks.walk_intervals(), vec![interval; 5], "the sampler's interval");
+                time::sleep_until(start + interval * 6 - seconds(1)).await;
+                assert_eq!(tick_count(&ticks), 5, "no walk between the resume and the schedule");
+                time::sleep_until(start + interval * 6 + seconds(1)).await;
+                assert_eq!(tick_count(&ticks), 6, "the next walk is back on the schedule");
+
+                assert_eq!(ticks.walk_intervals(), vec![interval; 6], "the sampler's interval");
+                collector.abort();
+            });
+        });
+    }
+    std::env::remove_var(SEAT_VOLUME_SAMPLE_INTERVAL_SECS_ENV);
+}
+
+#[test]
+fn cancelling_an_owned_stage_read_aborts_work_still_queued() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let occupying = tokio::task::spawn_blocking(move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        started_rx.await.unwrap();
+
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_in_read = ran.clone();
+        let mut waiting = Box::pin(run_owned_blocking(move || {
+            ran_in_read.fetch_add(1, Ordering::Relaxed);
+        }));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(waiting.as_mut(), &mut cx).is_pending());
+        drop(waiting);
+
+        release_tx.send(()).unwrap();
+        occupying.await.unwrap();
+        tokio::task::spawn_blocking(|| {}).await.unwrap();
+        assert_eq!(ran.load(Ordering::Relaxed), 0);
+    });
+}
+
 fn dispatch_event(issue: u32, sweep_id: &str) -> Event {
     Event::SweepGlobalDispatch {
         story_points: None,
@@ -481,23 +868,6 @@ async fn host_health_sample_populates_worktree_root_free_and_total_together() {
     .await;
     assert_eq!(unknown.worktree_root_free_gb, None);
     assert_eq!(unknown.worktree_root_total_gb, None);
-}
-
-#[test]
-fn byte_gb_floor_matches_the_df_gb_parsers() {
-    // One `df -Pk` row, read both ways: the GB parsers and the byte probe's
-    // floor must agree, or host.health's fields would shift under #8857.
-    let df = "Filesystem 1024-blocks Used Available Capacity Mounted\n\
-              /dev/disk1 10485759 1 5767168 1% /\n";
-    let (avail_k, total_k) = (5_767_168_u64, 10_485_759_u64);
-    assert_eq!(
-        crate::disk_headroom::parse_df_available_gb(df),
-        Some(crate::disk_headroom::bytes_to_whole_gb(avail_k * 1024))
-    );
-    assert_eq!(
-        crate::disk_headroom::parse_df_total_gb(df),
-        Some(crate::disk_headroom::bytes_to_whole_gb(total_k * 1024))
-    );
 }
 
 #[tokio::test]
@@ -1008,9 +1378,12 @@ fn all_other_axes_healthy_inputs(now: DateTime<Utc>, roots: &[&str]) -> health::
         // added — `None` (not collected) is fine here since this fixture is
         // not about the `tmpfs_visibility` axis.
         tmpfs_visibility: None,
-        ci_telemetry: None,
         fleet_sync: None,
         resync_pins: Vec::new(),
+        // `HealthInputs` gained this field in #14223 after this fixture was
+        // added — `None` (not collected) is fine here since this fixture is
+        // not about the `owner_drift` axis.
+        owner_drift: None,
     }
 }
 
@@ -1217,4 +1590,34 @@ fn protection_summary_carries_none_when_the_provisioning_probe_could_not_answer(
     ));
     assert_eq!(summary.state, "unknown");
     assert_eq!(summary.watchdog_provisioned, None);
+}
+
+/// #13942: the collector samples the fleet sidecar's age next to the usage
+/// series — the per-host drift signal — and leaves it absent without one.
+#[test]
+fn token_snapshot_samples_the_fleet_sidecar_age() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = dir.path().join(".loom/tokens");
+    std::fs::create_dir_all(&pool).unwrap();
+    std::fs::write(pool.join("seed.token"), "sk-ant-oat01-fake").unwrap();
+    std::fs::write(pool.join(".ranking"), "agent-1|available|0.42\n").unwrap();
+    let probed_at = (Utc::now() - chrono::Duration::seconds(300))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    std::fs::write(
+        pool.join(".fleet_probe.json"),
+        format!(r#"{{"schema":1,"probed_at":"{probed_at}","accounts":[{{"name":"agent-1","status":"available"}}]}}"#),
+    )
+    .unwrap();
+
+    let record = sample_token_snapshot(dir.path());
+    let age = record
+        .fleet_probe_age_secs
+        .expect("a sidecar on disk yields an age");
+    // Probed 5 minutes before the sample (slack for whole-second stamps).
+    assert!((240..=700).contains(&age), "age should be ~5 minutes, got {age}s");
+
+    std::fs::remove_file(pool.join(".fleet_probe.json")).unwrap();
+    let record = sample_token_snapshot(dir.path());
+    assert_eq!(record.fleet_probe_age_secs, None, "no sidecar, no series — unknown, not zero");
 }

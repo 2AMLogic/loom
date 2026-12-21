@@ -21,32 +21,21 @@ use std::process::{Command, Stdio};
 use super::out;
 use super::supervisor::Detected;
 use super::util;
+use crate::daemon_start::envh::is_harvested_env_key;
 
-/// The key allowlist `render_launchd_plist` / `render_systemd_unit`
-/// (`loom-daemon-start.sh`) actually forward, mirrored from
-/// `lib/daemon-env-harvest.sh` so the two can never disagree about which keys
-/// are preserved.
+/// `harvest_plist_env <plist>` — the live plist's forwarded env, or `None`
+/// for the `return 2` cases.
 ///
-/// `PATH` and `HOME` are excluded because the start wrapper resolves `PATH`
+/// Both this and [`harvest_unit_env`] keep exactly the keys
+/// `render_launchd_plist` / `render_systemd_unit` (`loom-daemon-start.sh`)
+/// forward, minus `LOOM_DAEMON_SUPERVISOR`: `is_harvested_env_key`, the one
+/// allowlist `daemon start` itself filters by (#15853).
+///
+/// `PATH` and `HOME` are not on it because the start wrapper resolves `PATH`
 /// deterministically — round-tripping the plist's `PATH` here would grow the
 /// string on every roll and re-introduce the non-deterministic-render bug
 /// #4172 fixed. `LOOM_DAEMON_SUPERVISOR` is excluded because the start wrapper
 /// hardcodes it.
-fn is_forwarded_key(key: &str) -> bool {
-    if key == "LOOM_DAEMON_SUPERVISOR" {
-        return false;
-    }
-    if matches!(key, "GH_TOKEN" | "GITEA_TOKEN" | "FORGE_TOKEN") {
-        return true;
-    }
-    // jq's `^LOOM_[A-Za-z0-9_]*$` — everything after `LOOM_` is a word
-    // character (an empty run is allowed, so a bare `LOOM_` matches).
-    key.strip_prefix("LOOM_")
-        .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-}
-
-/// `harvest_plist_env <plist>` — the live plist's forwarded env, or `None`
-/// for the `return 2` cases.
 ///
 /// The `plutil` AND `jq` availability test is reproduced even though the JSON
 /// is parsed in-process here. It is observable behaviour, not an
@@ -94,7 +83,7 @@ pub fn harvest_plist_env(plist: &Path) -> Option<BTreeMap<String, String>> {
         .and_then(|v| v.as_object())
     {
         for (key, raw) in dict {
-            if !is_forwarded_key(key) {
+            if !is_harvested_env_key(key) {
                 continue;
             }
             // plist EnvironmentVariables values are strings by definition;
@@ -132,7 +121,7 @@ pub fn harvest_unit_env(unit_path: &Path) -> Option<BTreeMap<String, String>> {
         let Some((key, value)) = rest.split_once('=') else {
             continue;
         };
-        if is_forwarded_key(key) {
+        if is_harvested_env_key(key) {
             harvested.insert(key.to_string(), value.to_string());
         }
     }
@@ -315,7 +304,7 @@ mod tests {
             "GITEA_TOKEN",
             "FORGE_TOKEN",
         ] {
-            assert!(is_forwarded_key(key), "{key}");
+            assert!(is_harvested_env_key(key), "{key}");
         }
         for key in [
             "PATH",
@@ -324,7 +313,7 @@ mod tests {
             "LOOM-DASH",
             "OTHER",
         ] {
-            assert!(!is_forwarded_key(key), "{key}");
+            assert!(!is_harvested_env_key(key), "{key}");
         }
     }
 

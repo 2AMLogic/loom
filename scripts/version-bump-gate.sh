@@ -25,7 +25,7 @@
 #   "is there anything unreleased" check; it needs a --reason.
 #
 # "Unreleased" = a change since the last bump under any RELEASE_PATHS entry:
-# defaults/ (what an install copies) and the two workspace crates that compile
+# defaults/ (what an install copies) and the workspace crate that compiles
 # into the release assets, the loom-daemon-* binaries (#13452: a Rust-only
 # stretch of daemon fixes used to be unreleasable on every path, force
 # included, so a loom_min_version floor could not ship them). Cargo.toml and
@@ -122,7 +122,7 @@ eligible_ct=$((last_ct + interval))
 # a scheduled or dispatched run does not get (keep the two in step: the
 # workflow identity test pins both). diff-tree compares tree ids only, so a
 # blob:none partial clone answers it without fetching blobs.
-RELEASE_PATHS=(defaults/ loom-daemon/ loom-api/)
+RELEASE_PATHS=(defaults/ loom-daemon/)
 rc=0
 git diff-tree --quiet -r "$last_sha" "$ref" -- "${RELEASE_PATHS[@]}" || rc=$?
 case "$rc" in

@@ -8,7 +8,7 @@
 //! [`super::account_registry::account_inventory`] exactly the way
 //! `loom-daemon accounts status <name>` already does. What this module adds
 //! is the container half — start/stop/status/attach a long-lived
-//! `ghcr.io/rjwalters/loom-worker-session` container that mounts the
+//! `ghcr.io/2amlogic/loom-worker-session` container that mounts the
 //! account's `CODEX_HOME` profile directory, per the mount contract
 //! (`docker/worker/MOUNT-CONTRACT.md` §2/§3) and the image's own `CODEX_HOME`
 //! convention (`docker/session/README.md`).
@@ -57,10 +57,9 @@
 //! override this refusal passes `--force`, mirroring the daemon's existing
 //! `--force-after-timeout` escape hatch on `restart --drain`.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
@@ -72,8 +71,9 @@ use super::account_registry::{
 use super::health::{self, ProbeEffect, ProbeOutcome};
 use super::session_hold;
 use super::session_image::{self, ExtraMount, SessionImageConfig};
+use crate::proc_exec::{Completion, ExecError};
 
-// The pass-level health refresh lives in a sibling (file-size ratchet, #7711).
+// The pass-level health refresh lives in a sibling (#7711).
 #[path = "session_health.rs"]
 mod session_health;
 pub use session_health::{refresh_session_health, refresh_session_health_uncached};
@@ -83,15 +83,66 @@ pub use session_health::{refresh_session_health, refresh_session_health_uncached
 pub mod liveness;
 
 // `stop`, and the reconciler's hold-respecting start, with their race
-// handling (file-size ratchet, #7711; #10661).
+// handling (#7711; #10661).
 mod start;
 mod stop;
 pub use start::UndoLock;
 
-/// Default image this lifecycle launches session containers from
-/// (`docker/session/README.md`). Overridable per-invocation (`--image`) for
-/// tests and for an operator pinning a specific published tag.
-pub const DEFAULT_SESSION_IMAGE: &str = "ghcr.io/rjwalters/loom-worker-session:latest";
+/// The repository `.github/workflows/release.yml` publishes the session image
+/// to, at one tag per release (`docker/session/README.md` § "Versioning and
+/// publishing").
+pub const SESSION_IMAGE_REPOSITORY: &str = "ghcr.io/2amlogic/loom-worker-session";
+
+/// The same image under its pre-transfer path (#14419): a session created
+/// before the repository moved still runs it, so it follows the release too.
+pub const LEGACY_SESSION_IMAGE_REPOSITORY: &str = "ghcr.io/rjwalters/loom-worker-session";
+
+/// Default image a host-mode `accounts session start` launches session
+/// containers from (`docker/session/README.md`). Overridable per-invocation
+/// (`--image`) for tests and for an operator pinning a specific published tag.
+/// Mutable: a container keeps whichever build `:latest` named when it was
+/// created, so the reconciler moves it onto the release tag at a daemon roll
+/// (#11727). A private-clone session starts from [`release_session_image`]
+/// instead (#14112).
+pub const DEFAULT_SESSION_IMAGE: &str = "ghcr.io/2amlogic/loom-worker-session:latest";
+
+/// The release tag of the **running** daemon: its crate version, which is the
+/// tag the session image of this exact release is published under
+/// (`scripts/version.sh` keeps every version-bearing file in sync).
+pub const DAEMON_RELEASE_TAG: &str = env!("CARGO_PKG_VERSION");
+
+/// The stock session image of the release `version` names: the session image
+/// repository at that tag. What a daemon of `version` creates a container
+/// from, and what a stock seat is expected to run — never `:latest`, which
+/// moves without the daemon (#14112).
+#[must_use]
+pub fn release_session_image(version: &str) -> String {
+    format!("{SESSION_IMAGE_REPOSITORY}:{version}")
+}
+
+/// An image reference without its digest (`repo:tag` for `repo:tag@sha256:…`,
+/// which `docker inspect` records for an image pulled by tag, #13479): the
+/// reference used when comparing against an expected release tag.
+#[must_use]
+pub fn image_reference(image: &str) -> &str {
+    image.split('@').next().unwrap_or(image)
+}
+
+/// Whether `image` names the stock session image — this release's repository
+/// or the legacy one — at any tag or digest. In the absence of a recorded
+/// override these images follow the daemon's release ([`release_session_image`]).
+#[must_use]
+pub fn is_release_image(image: &str) -> bool {
+    let name = image_reference(image);
+    [SESSION_IMAGE_REPOSITORY, LEGACY_SESSION_IMAGE_REPOSITORY]
+        .iter()
+        .any(|repo| {
+            name == *repo
+                || name
+                    .strip_prefix(repo)
+                    .is_some_and(|rest| rest.starts_with(':'))
+        })
+}
 
 /// The session image's fixed `CODEX_HOME` mount point
 /// (`docker/session/README.md` § "`CODEX_HOME` mount contract").
@@ -228,45 +279,56 @@ pub fn gh_credential_owners(
     owners
 }
 
-/// The daemon-owned GitHub App token directories a host-mode session
-/// container mounts **read-only** so `gh` inside it can authenticate (issue
-/// #9979). `spawn-codex.sh` forwards the dispatch's own `GH_CONFIG_DIR` (a
-/// path, never a token) into the container; that path is
-/// `<daemon root>/.loom/gh-config` or `<daemon root>/.loom/gh-config-by-owner/<owner>`
-/// ([`crate::credential_preflight::github_app_gh_config_dir`] and
-/// `_for_owner`), and the daemon root is not always under the mounted
-/// repositories (the workers' daemon runs from `~/loom-daemon`).
+/// Extract `<root>` when `dir` has a daemon-owned `gh` directory shape:
+/// `<root>/.loom/gh-config`, `<root>/.loom/gh-config-by-owner/<owner>`, or
+/// `<root>/.loom/gh-config-gateway`.
+fn daemon_root_of_gh_dir(dir: &Path) -> Option<PathBuf> {
+    let loom_dir = match dir.file_name().and_then(|name| name.to_str()) {
+        Some("gh-config") => dir.parent(),
+        Some(name) if name == crate::forge_gateway::DIR_NAME => dir.parent(),
+        _ if dir
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "gh-config-by-owner") =>
+        {
+            dir.parent().and_then(Path::parent)
+        }
+        _ => None,
+    };
+    loom_dir
+        .filter(|loom| loom.file_name().is_some_and(|name| name == ".loom"))
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+}
+
+/// The daemon-owned GitHub App token and gateway read-profile directories a
+/// host-mode session container mounts **read-only** so `gh` and `loom-daemon
+/// forge` inside it can authenticate and route reads through `github-read`
+/// (issues #9979, #17271). `spawn-codex.sh` and `session_exec::host` forward
+/// `GH_CONFIG_DIR` and `LOOM_GH_GATEWAY_DIR` (paths, never tokens) into the
+/// container; those paths are `<daemon root>/.loom/gh-config`,
+/// `<daemon root>/.loom/gh-config-by-owner/<owner>`, or
+/// `<daemon root>/.loom/gh-config-gateway`
+/// ([`crate::credential_preflight::github_app_gh_config_dir`], `_for_owner`,
+/// and [`crate::forge_gateway::base_dir`]), and the daemon root is not always
+/// under the mounted repositories (the workers' daemon runs from
+/// `~/loom-daemon`).
 ///
-/// Only those two daemon-shaped directories are ever returned — never an
+/// Only those daemon-shaped directories are ever returned — never an
 /// arbitrary `GH_CONFIG_DIR`, which in an operator's shell may be a personal
 /// `gh` login. `owners` are candidate daemon roots; `env_gh_config` names one
 /// more root when it has the daemon's shape. A directory inside a mounted
 /// (read-write) repository is still returned: its `:ro` bind overlays the
 /// repository mount (Docker mounts the deeper destination last), so the
-/// token dir is read-only inside the container even when the daemon root is
-/// itself a registered repository (robb-studio's `~/GitHub/loom`). Directory
-/// (not file) binds, so the daemon's atomic hosts.yml refresh stays visible.
+/// token and gateway dirs are read-only inside the container even when the
+/// daemon root is itself a registered repository (robb-studio's
+/// `~/GitHub/loom`). Directory (not file) binds, so the daemon's atomic
+/// `hosts.yml` refresh stays visible.
 #[must_use]
 pub fn gh_credential_dirs(owners: &[PathBuf], env_gh_config: Option<&Path>) -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = owners.to_vec();
-    if let Some(dir) = env_gh_config {
-        let loom_dir = match dir.file_name().and_then(|name| name.to_str()) {
-            Some("gh-config") => dir.parent(),
-            _ if dir
-                .parent()
-                .and_then(Path::file_name)
-                .is_some_and(|name| name == "gh-config-by-owner") =>
-            {
-                dir.parent().and_then(Path::parent)
-            }
-            _ => None,
-        };
-        if let Some(root) = loom_dir
-            .filter(|loom| loom.file_name().is_some_and(|name| name == ".loom"))
-            .and_then(Path::parent)
-        {
-            candidates.push(root.to_path_buf());
-        }
+    if let Some(root) = env_gh_config.and_then(daemon_root_of_gh_dir) {
+        candidates.push(root);
     }
     // A real directory at a real `.loom/`, never through a symlink: an owner
     // root is usually inside a read-write session mount, so a session could
@@ -284,6 +346,7 @@ pub fn gh_credential_dirs(owners: &[PathBuf], env_gh_config: Option<&Path>) -> V
         for dir in [
             crate::credential_preflight::github_app_gh_config_dir(&root),
             root.join(".loom").join("gh-config-by-owner"),
+            crate::forge_gateway::base_dir(&root),
         ] {
             if real_dir(&dir) && !dirs.contains(&dir) {
                 dirs.push(dir);
@@ -425,6 +488,110 @@ pub fn ensure_profile_controls(profile: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Runtime-specific additions to the shared [`hardened_session_run_args`]
+/// container posture.
+pub(super) struct SessionRuntimeSpec<'a> {
+    /// Runtime-specific mount/env arguments placed immediately after the
+    /// hardened `docker run` preamble and before workspace/credential mounts.
+    pub(super) args: &'a [String],
+    /// Additional `(key, value)` container labels placed immediately after the
+    /// shared workspace and session-posture labels.
+    pub(super) labels: &'a [(&'a str, &'a str)],
+}
+
+/// The `docker run --memory` value every session container is created with
+/// (issue #16274): the worker-containment rule —
+/// [`crate::worker_spawn::containment::resolve_memory`], explicit env →
+/// config → a computed host share — read against `workspace`'s effective
+/// config, so `runtimes.containment.memory` and `LOOM_SWEEP_CONTAINER_MEMORY`
+/// size a session exactly as they size a contained sweep worker. Never
+/// `None` in practice; there is no session-specific sizing rule.
+#[must_use]
+pub(crate) fn session_memory_limit(workspace: &Path) -> Option<String> {
+    crate::worker_spawn::containment::resolve_memory(
+        &crate::config_resolver::resolve_effective_config(workspace),
+    )
+}
+
+/// Shared `docker run` argv builder enforcing the `container-boundary-v1`
+/// posture across Codex and Claude host-mode session containers.
+///
+/// `memory` is the [`session_memory_limit`] the caller resolved: emitted as
+/// `--memory` and, with the same value, `--memory-swap`, which denies the
+/// container swap so the cap is its real ceiling (#16274). `None` leaves the
+/// container unbounded and emits neither flag.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn hardened_session_run_args(
+    container: &str,
+    image: &str,
+    runtime: SessionRuntimeSpec<'_>,
+    workspace: &Path,
+    roots: &[PathBuf],
+    credentials: &[PathBuf],
+    extra_mounts: &[ExtraMount],
+    memory: Option<&str>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "run".into(),
+        "-d".into(),
+        "--name".into(),
+        container.into(),
+        "--restart".into(),
+        "unless-stopped".into(),
+        "--cap-drop".into(),
+        "ALL".into(),
+        "--security-opt".into(),
+        "no-new-privileges".into(),
+    ];
+    if let Some(memory) = memory {
+        args.extend([
+            "--memory".into(),
+            memory.into(),
+            "--memory-swap".into(),
+            memory.into(),
+        ]);
+    }
+    args.extend_from_slice(runtime.args);
+    for root in roots {
+        let root = root.display().to_string();
+        args.push("-v".into());
+        args.push(format!("{root}:{root}"));
+    }
+    for dir in credentials {
+        let dir = dir.display().to_string();
+        args.push("-v".into());
+        args.push(format!("{dir}:{dir}:ro"));
+    }
+    for mount in extra_mounts {
+        args.push("--mount".into());
+        args.push(format!(
+            "type=bind,src={},dst={},readonly",
+            mount.host.display(),
+            mount.container.display()
+        ));
+    }
+    args.extend([
+        "--label".into(),
+        format!("{WORKSPACE_LABEL}={}", workspace.display()),
+        "--label".into(),
+        format!("{SESSION_POSTURE_LABEL}={SESSION_POSTURE}"),
+    ]);
+    for (key, value) in runtime.labels {
+        args.push("--label".into());
+        args.push(format!("{key}={value}"));
+    }
+    if !extra_mounts.is_empty() {
+        args.push("--label".into());
+        args.push(format!(
+            "{EXTRA_MOUNTS_LABEL}={}",
+            session_image::extra_mounts_label_json(extra_mounts)
+        ));
+    }
+    args.push(image.into());
+    args
+}
+
 /// The full `docker run` argv for a host-mode session container (issue
 /// #9979). Pure, so the posture is unit-testable without Docker.
 ///
@@ -468,7 +635,10 @@ pub fn ensure_profile_controls(profile: &Path) -> Result<()> {
 /// readable by the model. No Docker socket, no host network or PID
 /// namespace, no added capability and no seccomp/AppArmor override is ever
 /// passed.
+///
+/// `memory` is the cap [`session_memory_limit`] resolved for the caller.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn host_session_run_args(
     container: &str,
     image: &str,
@@ -477,62 +647,33 @@ pub fn host_session_run_args(
     roots: &[PathBuf],
     credentials: &[PathBuf],
     extra_mounts: &[ExtraMount],
+    memory: Option<&str>,
 ) -> Vec<String> {
-    let mut args: Vec<String> = vec![
-        "run".into(),
-        "-d".into(),
-        "--name".into(),
-        container.into(),
-        "--restart".into(),
-        "unless-stopped".into(),
-        "--cap-drop".into(),
-        "ALL".into(),
-        "--security-opt".into(),
-        "no-new-privileges".into(),
+    let mut runtime_args = vec![
         "-v".into(),
         format!("{}:{CONTAINER_CODEX_HOME}", codex_home.display()),
     ];
     for name in PROFILE_CONTROLS {
-        args.push("--mount".into());
-        args.push(format!(
+        runtime_args.push("--mount".into());
+        runtime_args.push(format!(
             "type=bind,src={},dst={},readonly",
             codex_home.join(name).display(),
             profile_control_destination(name)
         ));
     }
-    for root in roots {
-        let root = root.display().to_string();
-        args.push("-v".into());
-        args.push(format!("{root}:{root}"));
-    }
-    for dir in credentials {
-        let dir = dir.display().to_string();
-        args.push("-v".into());
-        args.push(format!("{dir}:{dir}:ro"));
-    }
-    for mount in extra_mounts {
-        args.push("--mount".into());
-        args.push(format!(
-            "type=bind,src={},dst={},readonly",
-            mount.host.display(),
-            mount.container.display()
-        ));
-    }
-    args.extend([
-        "--label".into(),
-        format!("{WORKSPACE_LABEL}={}", workspace.display()),
-        "--label".into(),
-        format!("{SESSION_POSTURE_LABEL}={SESSION_POSTURE}"),
-    ]);
-    if !extra_mounts.is_empty() {
-        args.push("--label".into());
-        args.push(format!(
-            "{EXTRA_MOUNTS_LABEL}={}",
-            session_image::extra_mounts_label_json(extra_mounts)
-        ));
-    }
-    args.push(image.into());
-    args
+    hardened_session_run_args(
+        container,
+        image,
+        SessionRuntimeSpec {
+            args: &runtime_args,
+            labels: &[],
+        },
+        workspace,
+        roots,
+        credentials,
+        extra_mounts,
+        memory,
+    )
 }
 
 /// Grace period `stop` (and the reconciler's mount-drift recreate of an idle
@@ -603,9 +744,8 @@ pub(crate) fn mark_session_managed(profile: &Path, container_name: &str) -> Resu
             .as_secs(),
     };
     let bytes = serde_json::to_vec_pretty(&marker)?;
-    let temp = profile.join(format!(".session-managed.json.tmp-{}", std::process::id()));
-    std::fs::write(&temp, bytes).context("failed to stage session-managed marker")?;
-    std::fs::rename(&temp, &marker_path).context("failed to commit session-managed marker")?;
+    crate::fs_util::write_atomic(&marker_path, &bytes, crate::fs_util::AtomicOpts::default())
+        .context("failed to write session-managed marker")?;
     Ok(())
 }
 
@@ -709,6 +849,33 @@ pub trait ContainerRunner: session_image::BundleProbe {
         bail!("this container runner cannot create a Claude seat container")
     }
 
+    /// Create and start an OpenCode seat container (issue #14370): like
+    /// [`Self::create`], but mounting the seat's own `data` and `config`
+    /// directories at the session image's XDG paths instead of a `CODEX_HOME`
+    /// profile (see [`super::opencode_seat`]). The default refuses, so a
+    /// runner with no OpenCode-seat support fails closed rather than creating
+    /// a Codex-shaped container for an OpenCode seat.
+    fn create_opencode_seat(
+        &self,
+        _container: &str,
+        _image: &str,
+        _homes: super::opencode_seat::SeatHomes<'_>,
+        _workspace: &Path,
+        _daemon_root: &Path,
+        _extra_mounts: &[ExtraMount],
+    ) -> Result<()> {
+        bail!("this container runner cannot create an OpenCode seat container")
+    }
+
+    /// The first line `opencode --version` prints in a throwaway container
+    /// from `image` (issue #14370): what lets `accounts session start
+    /// --provider opencode` refuse an image that ships no CLI, or one outside
+    /// the guarded range, before any seat is created from it. The default
+    /// refuses, since a runner that cannot probe an image cannot vouch for it.
+    fn probe_opencode_version(&self, _image: &str) -> Result<String> {
+        bail!("this container runner cannot probe an image's OpenCode CLI")
+    }
+
     /// Make sure `image` is available locally (`docker image inspect`, then
     /// `docker pull`), so a caller can fail *before* tearing a container down
     /// rather than after (#11727: the version-skew recreate must not delete a
@@ -774,6 +941,51 @@ pub trait ContainerRunner: session_image::BundleProbe {
     fn select_window(&self, container: &str, tmux_session: &str, window: &str) -> Result<()>;
 }
 
+/// Validated host-mode workspace roots and daemon-owned `gh` credential
+/// directories prepared before launching a session container.
+pub(super) struct HostSessionMounts {
+    pub(super) roots: Vec<PathBuf>,
+    pub(super) credentials: Vec<PathBuf>,
+}
+
+/// Resolve narrowed workspace mount roots and daemon-owned `gh` credential
+/// directories, and validate `extra_mounts` against them.
+pub(super) fn resolve_host_session_mounts(
+    workspace: &Path,
+    daemon_root: &Path,
+    extra_mounts: &[ExtraMount],
+) -> Result<HostSessionMounts> {
+    // The daemon's own workspace registry is the allow-list of what the
+    // container may see (issue #9979), minus the home directory and the
+    // firewalled repositories. The session reconciler asks the same
+    // function before it tears a drifted container down (#10364).
+    let roots = super::session_mount_gate::create_roots(workspace)?;
+    // Daemon-owned App-token and gateway read-profile dirs for `gh` (see
+    // `gh_credential_dirs`): the session workspace, the accounts registry's
+    // daemon root (#10103), the daemon's own `LOOM_WORKSPACE`, and the owners
+    // of daemon-shaped `GH_CONFIG_DIR` / `LOOM_GH_GATEWAY_DIR` (#17271).
+    let loom_workspace = std::env::var_os("LOOM_WORKSPACE").map(PathBuf::from);
+    let mut owners = gh_credential_owners(workspace, daemon_root, loom_workspace.as_deref());
+    if let Some(gw_root) = std::env::var_os(crate::forge_gateway::DIR_ENV)
+        .map(PathBuf::from)
+        .or_else(|| crate::forge_gateway::active().map(|a| a.base))
+        .as_deref()
+        .and_then(daemon_root_of_gh_dir)
+    {
+        if !owners.contains(&gw_root) {
+            owners.push(gw_root);
+        }
+    }
+    let env_gh = std::env::var_os("GH_CONFIG_DIR").map(PathBuf::from);
+    let credentials = gh_credential_dirs(&owners, env_gh.as_deref());
+    // The configured extra read-only mounts are refused when a target
+    // shadows the workspace, the profile, the bundle or a credential
+    // path (issue #14019), and their host sources pass the same denials
+    // the workspace roots do.
+    super::session_mount_gate::check_extra_mounts(extra_mounts, workspace, &roots, &credentials)?;
+    Ok(HostSessionMounts { roots, credentials })
+}
+
 /// Real [`ContainerRunner`] shelling out to the `docker` CLI, exactly the way
 /// [`super::account_lifecycle::ProcessCodexRunner`] shells out to `codex`.
 pub struct ProcessContainerRunner;
@@ -781,8 +993,21 @@ pub struct ProcessContainerRunner;
 impl ProcessContainerRunner {
     /// Bounded by [`super::docker_cli::timeout_for`] (issue #10453): a hung
     /// Docker daemon fails the call instead of stalling the caller forever.
-    fn run_capture(args: &[&str]) -> Result<(bool, String, String)> {
-        super::docker_cli::run_bounded("docker", args, super::docker_cli::timeout_for(args))
+    pub(super) fn run_capture(args: &[&str]) -> Result<(bool, String, String)> {
+        super::docker_cli::run_bounded(
+            &super::docker_cli::docker_program()?,
+            args,
+            super::docker_cli::timeout_for(args),
+        )
+    }
+
+    pub(super) fn run_create(image: &str, args: &[String]) -> Result<()> {
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (success, _stdout, stderr) = Self::run_capture(&arg_refs)?;
+        if !success {
+            bail!("docker run {image} failed: {}", stderr.trim());
+        }
+        Ok(())
     }
 
     /// The baseline process set the session image's entrypoint establishes:
@@ -836,8 +1061,11 @@ impl session_image::BundleProbe for ProcessContainerRunner {
             "-c",
             script,
         ];
-        let (success, stdout, stderr) =
-            super::docker_cli::run_bounded("docker", &args, super::docker_cli::DOCKER_RUN_TIMEOUT)?;
+        let (success, stdout, stderr) = super::docker_cli::run_bounded(
+            &super::docker_cli::docker_program()?,
+            &args,
+            super::docker_cli::DOCKER_RUN_TIMEOUT,
+        )?;
         if !success {
             bail!("docker run {image} (bundle probe) failed: {}", stderr.trim());
         }
@@ -904,44 +1132,19 @@ impl ContainerRunner for ProcessContainerRunner {
         daemon_root: &Path,
         extra_mounts: &[ExtraMount],
     ) -> Result<()> {
-        // The daemon's own workspace registry is the allow-list of what the
-        // container may see (issue #9979), minus the home directory and the
-        // firewalled repositories. The session reconciler asks the same
-        // function before it tears a drifted container down (#10364).
-        let roots = super::session_mount_gate::create_roots(workspace)?;
-        // Daemon-owned App-token dirs for `gh` (see `gh_credential_dirs`):
-        // the session workspace, the accounts registry's daemon root (#10103),
-        // the daemon's own `LOOM_WORKSPACE`, and the owner of a daemon-shaped
-        // `GH_CONFIG_DIR` in this process's env.
-        let loom_workspace = std::env::var_os("LOOM_WORKSPACE").map(PathBuf::from);
-        let owners = gh_credential_owners(workspace, daemon_root, loom_workspace.as_deref());
-        let env_gh = std::env::var_os("GH_CONFIG_DIR").map(PathBuf::from);
-        let credentials = gh_credential_dirs(&owners, env_gh.as_deref());
-        // The configured extra read-only mounts are refused when a target
-        // shadows the workspace, the profile, the bundle or a credential
-        // path (issue #14019), and their host sources pass the same denials
-        // the workspace roots do.
-        super::session_mount_gate::check_extra_mounts(
-            extra_mounts,
-            workspace,
-            &roots,
-            &credentials,
-        )?;
+        let mounts = resolve_host_session_mounts(workspace, daemon_root, extra_mounts)?;
+        let memory = session_memory_limit(workspace);
         let args = host_session_run_args(
             container,
             image,
             codex_home,
             workspace,
-            &roots,
-            &credentials,
+            &mounts.roots,
+            &mounts.credentials,
             extra_mounts,
+            memory.as_deref(),
         );
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let (success, _stdout, stderr) = Self::run_capture(&arg_refs)?;
-        if !success {
-            bail!("docker run {image} failed: {}", stderr.trim());
-        }
-        Ok(())
+        Self::run_create(image, &args)
     }
 
     fn create_claude_seat(
@@ -961,6 +1164,57 @@ impl ContainerRunner for ProcessContainerRunner {
             daemon_root,
             extra_mounts,
         )
+    }
+
+    fn create_opencode_seat(
+        &self,
+        container: &str,
+        image: &str,
+        homes: super::opencode_seat::SeatHomes<'_>,
+        workspace: &Path,
+        daemon_root: &Path,
+        extra_mounts: &[ExtraMount],
+    ) -> Result<()> {
+        super::opencode_seat::docker_create_seat(
+            container,
+            image,
+            homes,
+            workspace,
+            daemon_root,
+            extra_mounts,
+        )
+    }
+
+    /// `docker run --rm --network none --entrypoint opencode <image> --version`:
+    /// the image's own CLI, on its own PATH, with no network. Unlike the
+    /// bundle probe this is not `--read-only` — the CLI extracts its embedded
+    /// native addon under `TMPDIR` on every start (#8650), so a read-only
+    /// rootfs would make a healthy CLI look broken. Nothing the extract writes
+    /// outlives the throwaway container.
+    fn probe_opencode_version(&self, image: &str) -> Result<String> {
+        let args = [
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--entrypoint",
+            "opencode",
+            image,
+            "--version",
+        ];
+        let (success, stdout, stderr) = super::docker_cli::run_bounded(
+            &super::docker_cli::docker_program()?,
+            &args,
+            super::docker_cli::DOCKER_RUN_TIMEOUT,
+        )?;
+        if !success {
+            bail!("docker run {image} (opencode --version) failed: {}", stderr.trim());
+        }
+        Ok(stdout)
     }
 
     fn ensure_image(&self, image: &str) -> Result<()> {
@@ -1015,18 +1269,21 @@ impl ContainerRunner for ProcessContainerRunner {
     }
 
     fn attach_interactive(&self, container: &str, tmux_session_name: &str) -> Result<i32> {
-        let status = Command::new("docker")
-            .args([
-                "exec",
-                "-it",
-                container,
-                "tmux",
-                "attach",
-                "-t",
-                tmux_session_name,
-            ])
-            .status()
-            .with_context(|| format!("failed to attach to session container {container}"))?;
+        let status = Command::new(
+            super::docker_cli::docker_program()
+                .with_context(|| format!("failed to attach to session container {container}"))?,
+        )
+        .args([
+            "exec",
+            "-it",
+            container,
+            "tmux",
+            "attach",
+            "-t",
+            tmux_session_name,
+        ])
+        .status()
+        .with_context(|| format!("failed to attach to session container {container}"))?;
         Ok(status.code().unwrap_or(-1))
     }
 
@@ -1036,60 +1293,24 @@ impl ContainerRunner for ProcessContainerRunner {
         argv: &[&str],
         timeout: Duration,
     ) -> Result<ExecOutput> {
-        let mut command = Command::new("docker");
-        command
-            .arg("exec")
-            .arg(container)
-            .args(argv)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(ExecOutput {
-                    success: false,
-                    unavailable: true,
-                    timed_out: false,
-                    exit_code: None,
-                    output: "docker CLI is not installed or not on PATH".into(),
-                });
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let started = Instant::now();
-        loop {
-            if let Some(status) = child.try_wait()? {
-                let mut bytes = Vec::new();
-                if let Some(stdout) = child.stdout.take() {
-                    stdout
-                        .take(MAX_PROBE_BYTES as u64)
-                        .read_to_end(&mut bytes)?;
-                }
-                if bytes.is_empty() {
-                    if let Some(stderr) = child.stderr.take() {
-                        stderr
-                            .take(MAX_PROBE_BYTES as u64)
-                            .read_to_end(&mut bytes)?;
-                    }
-                }
-                return Ok(ExecOutput {
-                    success: status.success(),
-                    unavailable: false,
-                    timed_out: false,
-                    exit_code: status.code(),
-                    output: String::from_utf8_lossy(&bytes).into_owned(),
-                });
-            }
-            if started.elapsed() >= timeout {
-                // Kills the local `docker exec` client, not necessarily the
-                // process it started inside the container — which is why this
-                // seam is only ever used for read-only, self-terminating
-                // commands. A `docker top` observer may briefly still see
-                // that process, which correctly keeps `stop` in its
-                // refuse-without-`--force` state until it exits.
-                let _ = child.kill();
-                let _ = child.wait();
+        let completion = super::docker_cli::docker_program().and_then(|program| {
+            let mut command = Command::new(program);
+            command
+                .arg("exec")
+                .arg(container)
+                .args(argv)
+                .stdin(Stdio::null());
+            crate::proc_exec::run_bounded(command, timeout)
+        });
+        let output = match completion {
+            Ok(Completion::Exited(output)) => output,
+            Ok(Completion::TimedOut { .. }) => {
+                // Kills the local `docker exec` client's whole process group,
+                // not necessarily the process it started inside the container
+                // — which is why this seam is only ever used for read-only,
+                // self-terminating commands. A `docker top` observer may
+                // briefly still see that process, which correctly keeps
+                // `stop` in its refuse-without-`--force` state until it exits.
                 return Ok(ExecOutput {
                     success: false,
                     unavailable: false,
@@ -1098,8 +1319,30 @@ impl ContainerRunner for ProcessContainerRunner {
                     output: String::new(),
                 });
             }
-            std::thread::sleep(Duration::from_millis(25));
-        }
+            Err(ExecError::Spawn(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ExecOutput {
+                    success: false,
+                    unavailable: true,
+                    timed_out: false,
+                    exit_code: None,
+                    output: format!("docker CLI could not start: {error}"),
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let text = if output.stdout.is_empty() {
+            &output.stderr
+        } else {
+            &output.stdout
+        };
+        let text = &text[..text.len().min(MAX_PROBE_BYTES)];
+        Ok(ExecOutput {
+            success: output.status.success(),
+            unavailable: false,
+            timed_out: false,
+            exit_code: output.status.code(),
+            output: String::from_utf8_lossy(text).into_owned(),
+        })
     }
 
     fn window_exists(&self, container: &str, tmux_session: &str, window: &str) -> Result<bool> {
@@ -1350,37 +1593,6 @@ impl<R: ContainerRunner> SessionLifecycle<R> {
         &self.runner
     }
 
-    /// The configured extra read-only mounts (issue #14019) — empty without
-    /// the setting.
-    pub(super) fn extra_mounts(&self) -> Vec<ExtraMount> {
-        self.session_config
-            .as_ref()
-            .map(|config| config.extra_mounts.clone())
-            .unwrap_or_default()
-    }
-
-    /// Verify the configured override image carries the sealed control
-    /// bundle this daemon enforces (issue #14019) — a no-op unless the
-    /// effective image **is** the configured one (an operator's explicit
-    /// `--image` keeps its historical behaviour), and a refusal that names
-    /// the missing or altered asset otherwise. Called before any create.
-    ///
-    /// # Errors
-    /// The configured image fails its bundle verification.
-    pub(super) fn verify_session_config_image(&self) -> Result<()> {
-        let Some(config) = &self.session_config else {
-            return Ok(());
-        };
-        let Some(configured) = config.image.as_deref() else {
-            return Ok(());
-        };
-        if configured != self.image.as_str() {
-            return Ok(());
-        }
-        session_image::verify_override_bundle(&self.image, &self.runner)
-            .context("refusing to create a session container from the configured override image")
-    }
-
     /// Image a later `create` launches from; `None` restores the default.
     pub fn set_image(&mut self, image: Option<String>) {
         self.image = image.unwrap_or_else(|| DEFAULT_SESSION_IMAGE.to_string());
@@ -1414,6 +1626,13 @@ impl<R: ContainerRunner> SessionLifecycle<R> {
     /// and held — then records the workspace/image it ended up with
     /// ([`session_hold`], issue #10453). Failing to write that record only
     /// warns: the container is up and unheld, which is what was asked for.
+    ///
+    /// A successful start also releases the seat's sandbox hold
+    /// ([`super::sandbox_seat_hold`], #14500), and only a successful one: the
+    /// hold outlives a start that fails, since a container that did not come
+    /// up changed nothing. Only this operator path releases it — the
+    /// reconciler's [`Self::start_unless_held`] brings a container back on
+    /// its own, which is no statement about the sandbox.
     pub fn start_with_workspace(
         &self,
         name: &str,
@@ -1435,6 +1654,13 @@ impl<R: ContainerRunner> SessionLifecycle<R> {
                 "session {name:?} is running, but its workspace/image could not be recorded \
                  ({e:#}); if it is recreated after a daemon restart, the reconciler will \
                  guess the workspace"
+            );
+        }
+        if let Err(e) = super::sandbox_seat_hold::clear(&self.workspace, &account.id) {
+            log::warn!(
+                "session {name:?} is running, but its sandbox seat hold could not be released \
+                 ({e:#}); the seat stays passed over until the hold ages out or a dispatch on \
+                 it runs a command"
             );
         }
         Ok(status)

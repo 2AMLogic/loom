@@ -81,7 +81,12 @@ pub fn classify_repo(snapshot: &RepoSnapshot) -> Vec<Entry> {
         &snapshot.rows,
         pulls,
         &gather::IssueFacts::default(),
-        RepoInput::default(),
+        RepoInput {
+            slug: snapshot.slug.clone(),
+            // The captain's mirror lists GitHub.com repositories.
+            github_issue_urls: true,
+            ..RepoInput::default()
+        },
         HostInput::default(),
     );
     let updated: BTreeMap<u32, &str> = snapshot
@@ -93,13 +98,21 @@ pub fn classify_repo(snapshot: &RepoSnapshot) -> Vec<Entry> {
     step_item::classify(&inputs)
         .into_iter()
         .filter_map(|item| {
-            let step = item.step()?;
-            let target = item.target()?;
+            // The mirror carries the durable park on replaced originals. For an
+            // unheld conflict it can offer Doctor provisionally: take_offered
+            // admits the offer only from the worker's trusted-thread-checked
+            // pool, including while old replacements are being backfilled.
+            let (step, target) = match item.verdict {
+                step_item::Verdict::Pass(step_item::PassReason::OrphanStackMarkersUnknown) => {
+                    (StepRole::Doctor, item.pr?)
+                }
+                _ => (item.step()?.into(), item.target()?),
+            };
             let updated_at = at(item.issue).max(at(item.pr))?.to_string();
             Some(Entry {
                 repo: snapshot.slug.to_ascii_lowercase(),
                 item: target,
-                step: step.into(),
+                step,
                 updated_at,
             })
         })
@@ -118,6 +131,7 @@ fn pull_input(slug: &str, p: &RestPull) -> step_item::PullInput {
             .as_deref()
             .is_some_and(|h| h.eq_ignore_ascii_case(slug)),
         author_untrusted: false,
+        linkage_unverified: step_item::branch_metadata_unverified(p),
         queued: false,
         draft: p.draft,
         markers: step_item::PullMarkers::default(),

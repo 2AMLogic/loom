@@ -63,6 +63,9 @@ unknowns = [
 notes = "The qualified identity (provider + origin host + login) is what distinguishes two accounts with the same slug on different forges."
 [[operation.callers]]
 kind = "rust"
+path = "loom-daemon/src/cli/ratification_lane_cmd.rs"
+[[operation.callers]]
+kind = "rust"
 path = "loom-daemon/src/forge_identity.rs"
 [[operation.callers]]
 kind = "rust"
@@ -277,9 +280,6 @@ unknowns = [
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/rate_limit_breaker.rs"
-[[operation.callers]]
-kind = "rust"
-path = "loom-daemon/src/forge_parser.rs"
 
 [[operation]]
 id = "telemetry.call-accounting"
@@ -354,41 +354,11 @@ path = "loom-daemon/src/fleet/add_worker.rs"
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/forge_wait_checks/reads.rs"
-
-[[operation]]
-id = "repo.list-for-owner"
-group = "repository-discovery-creation"
-summary = "List an org's or user's repositories for CI telemetry and fleet onboarding."
-profile = "fleet-bootstrap"
-disposition = "required"
-class = "read"
-inputs = ["owner", "owner_type"]
-outputs = ["full_name", "archived", "default_branch"]
-required_fields = ["full_name"]
-actor = "daemon"
-permissions = ["metadata:read"]
-pagination = "complete-required"
-consistency = "eventual"
-idempotency = "idempotent"
-retry = "backoff-safe"
-version_support = { github = "0", gitea = "1.24" }
-test_id = "forge-probe::fleet-delivery::repo-list-for-owner"
-test_status = "declared"
-owner = "daemon-ci-telemetry"
-risk = "normal"
-github = { commands = [], routes = [
-  "GET users/{owner}/repos",
-  "GET orgs/{owner}/repos",
-] }
-platform_support = "documented"
-adapter_coverage = "partial"
-caller_integration = "partial"
-unknowns = [
-  "an org vs user owner needs different routes on GitHub; a provider that unifies them (or does not distinguish orgs) changes the discovery call",
-]
+# #16118 moved the resync's canonical-remote lookup here from
+# defaults/scripts/resync-installed.sh, which makes no direct forge call now.
 [[operation.callers]]
-kind = "rust"
-path = "loom-daemon/src/ci_telemetry/owners.rs"
+kind = "script"
+path = "defaults/scripts/lib/source-remote.sh"
 
 [[operation]]
 id = "repo.list-for-installation"
@@ -498,6 +468,7 @@ risk = "normal"
 github = { commands = [], routes = [
   "GET repos/{owner}/{repo}/commits/{ref}",
   "GET repos/{owner}/{repo}/git/ref/{ref}",
+  "GET repos/{owner}/{repo}/git/matching-refs/{ref}",
   "GET repos/{owner}/{repo}/git/trees/{sha}",
   "GET repos/{owner}/{repo}/contents/{path}",
 ] }
@@ -513,6 +484,9 @@ path = "loom-daemon/src/fleet_store/fetch.rs"
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/fleet_store/gh.rs"
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/cli/ci_docs_only/proof.rs"
 
 [[operation]]
 id = "git.default-branch-heads"
@@ -617,7 +591,7 @@ retry = "backoff-safe"
 version_support = { github = "0", gitea = "1.24" }
 test_id = "forge-probe::fleet-delivery::ci-run-logs-and-artifacts"
 test_status = "declared"
-owner = "daemon-ci-telemetry"
+owner = "repo-tooling"
 risk = "normal"
 github = { commands = [
   "gh run view --log-failed",
@@ -629,14 +603,14 @@ github = { commands = [
 platform_support = "unknown"
 adapter_coverage = "partial"
 caller_integration = "partial"
-exclusion_reason = "Log and artifact retrieval improves CI diagnosis (ci_telemetry, Doctor's failure reading) but no lifecycle decision blocks on it: the pass/fail verdict comes from `ci.check-runs-for-sha`."
+exclusion_reason = "Log and artifact retrieval improves CI diagnosis (Doctor's failure reading) but no lifecycle decision blocks on it: the pass/fail verdict comes from `ci.check-runs-for-sha`."
 preflight = "warn-and-disable"
 unknowns = [
   "log retention and whether a failed job's log is reachable after the run expires",
 ]
 [[operation.callers]]
-kind = "rust"
-path = "loom-daemon/src/ci_telemetry/logs.rs"
+kind = "script"
+path = "scripts/version-bump-notify-failure.sh"
 
 [[operation]]
 id = "ci.rerun"
@@ -657,7 +631,7 @@ retry = "no-auto-retry"
 version_support = { github = "0", gitea = "1.24" }
 test_id = "forge-probe::fleet-delivery::ci-rerun"
 test_status = "declared"
-owner = "daemon-ci-telemetry"
+owner = "daemon-forge"
 risk = "normal"
 github = { commands = [
   "gh run rerun",
@@ -735,17 +709,6 @@ path = "loom-daemon/src/release_fetch/fetch.rs"
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/install_compat_harness.rs"
-# The optional merge-queue group-check template (#12323) downloads the
-# loom-daemon release asset (and its .sha256) before running
-# `forge merge-queue group-check`.
-[[operation.callers]]
-kind = "workflow"
-path = "defaults/optional/github-workflows/merge-group-check.yml"
-# The installed copy of that template in this repo's own workflows (#14174).
-# The gate enumerates tracked files, so the installed copy is a separate caller.
-[[operation.callers]]
-kind = "workflow"
-path = ".github/workflows/merge-group-check.yml"
 # The daemon-free tools-only installer (#12940) resolves the latest release
 # and downloads the loom-tools-<triple> asset (and its .sha256).
 [[operation.callers]]
@@ -866,4 +829,4 @@ unknowns = []
 notes = "Lists NAMES only. A secret value must never appear in evidence, a log, or an issue/PR body."
 [[operation.callers]]
 kind = "role-prompt"
-path = "defaults/.claude/commands/loom/judge.md"
+path = "defaults/.claude/commands/loom/judge-evaluation.md"

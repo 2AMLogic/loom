@@ -136,9 +136,7 @@ pub const RELAY_CLEARED_ENV: &[&str] = &[
 /// because something else was enabled.
 #[must_use]
 pub fn enabled(root: &Path) -> bool {
-    let from_env = std::env::var(ENABLED_ENV)
-        .ok()
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    let from_env = crate::env_flag::env_flag(ENABLED_ENV);
     from_env
         .or_else(|| {
             let config = crate::config_resolver::resolve_effective_config(root);
@@ -544,7 +542,7 @@ fn mint_token() -> String {
 /// Whether this launch will run inside a container, by the same two inputs
 /// `spawn-claude.sh` reads: `LOOM_SWEEP_CONTAINERIZED` (on the child's own
 /// environment first, then the daemon's) over `runtimes.containment.enabled`.
-fn containerized(command: &Command, root: &Path) -> bool {
+pub(crate) fn containerized(command: &Command, root: &Path) -> bool {
     const ENV: &str = "LOOM_SWEEP_CONTAINERIZED";
     let truthy = |value: &str| matches!(value.trim(), "1" | "true" | "yes");
     let on_command = command

@@ -29,23 +29,13 @@ fn insert_running(registry: &mut SweepRegistry, sweep_id: &str, issue: u32, pid:
     registry.entries.insert(
         sweep_id.to_string(),
         SweepInfo {
-            sweep_id: sweep_id.to_string(),
-            kind: SweepKind::Issue(issue),
-            pid,
             pgid: Some(pid),
-            token_name: "unknown".into(),
-            runtime: "unknown".into(),
-            runtime_source: None,
-            log_path: registry.compute_log_path(issue),
-            idempotency_key: None,
-            started_at: Utc::now(),
-            state: SweepState::Running,
-            latest_phase: None,
-            pr_number: None,
-            model: None,
-            effort: None,
-            depends_on: None,
-            repo: None,
+            ..SweepInfo::test_fixture(
+                sweep_id,
+                SweepKind::Issue(issue),
+                pid,
+                registry.compute_log_path(issue),
+            )
         },
     );
     registry

@@ -14,22 +14,51 @@ pub mod dispatch;
 mod docker;
 pub mod export;
 mod forge_auth;
+mod git_relay;
+#[cfg(test)]
+mod git_relay_tests;
+mod image_roll;
 mod lease;
 mod lifecycle;
+mod mirror;
+#[cfg(test)]
+mod mirror_tests;
+pub mod read_authority;
+#[cfg(test)]
+mod read_authority_tests;
 #[cfg(test)]
 mod recover_tests;
 mod repository;
+pub(crate) mod seat_reclaim;
 #[cfg(test)]
 mod tests;
 pub mod transport;
+#[cfg(test)]
+mod unbound_mirror_tests;
+mod volume_usage;
 mod worker_setup;
 
+pub(crate) use image_roll::{backup_id, RollAttempted};
 pub use lease::AccountBusy;
 pub use lifecycle::{
-    check_binding, configured, converge, rebind, recover, registered_repositories, registrations,
-    run_job, session_recover, start, status, stop, Converged,
+    check_binding, configured, converge, converge_batch, rebind, recover, registered_repositories,
+    registrations, roll, run_job, session_recover, start, status, stop, Converged,
+    ImageUnavailable, Rolled,
 };
+pub(crate) use lifecycle::{converge_batch_on_profile, ConfiguredSeatMissing, SeatRefused};
+/// The read-authority proof contract for host mirror admission (#14716):
+/// the stable grant a store pins, the verified credential a proof carries,
+/// and the separate attach/publication decisions over them.
+pub use read_authority::{
+    Admission, AdmissionRefusal, AuthorityGap, BorrowerAuthority, Publication, PublicationRefusal,
+    ReadGrant, ReadProof, Verification,
+};
+#[cfg(target_os = "linux")]
+pub(crate) use repository::verify_alternates;
 pub use repository::WorkerCommand;
+pub(crate) use volume_usage::{
+    reader_image, SeatVolumeSamples, SeatVolumeUsage, SEAT_VOLUME_PASS_BUDGET,
+};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -42,10 +71,32 @@ pub const REPO: &str = "/workspace/repo";
 /// Parent of every additional repository clone an account holds beyond the
 /// legacy primary at [`REPO`] (#10795). Lives on the account's own volume.
 pub const WORK_ROOT: &str = "/workspace/work";
+/// Root of the read-only origin object mirrors a seat container borrows
+/// published objects through (#14680): one bind per authorized repository,
+/// at `MIRRORS/<slug>/objects`, referenced by that clone's sole object
+/// alternate. Lives on the container's read-only rootfs, so a worker cannot
+/// create or alter a mount point there.
+pub const MIRRORS: &str = "/mirrors";
+/// Root of the seat volume's cache tree, `/workspace/cache`: where every
+/// long-lived cache is pinned at container create (#14929), and where a step's
+/// own scratch directory lives (#17174) so the in-volume pass can reach it.
+pub const CACHE: &str = "/workspace/cache";
+const UV_PROJECT_ENV: &str = "UV_PROJECT_ENVIRONMENT=/workspace/cache/uv-venv";
 pub const MODE: &str = "private-clone";
+const VOLUME_PREFIX: &str = "loom-codex-workspace-";
+
+fn workspace_volume_name(account: &str) -> String {
+    format!("{VOLUME_PREFIX}{account}")
+}
 pub const PROTOCOL: &str = "loom-private-workspace-v1";
 const PROFILE: &str = "/home/loom/.codex-profile";
 const GH_CONFIG: &str = "/run/loom-gh";
+/// Container destination for the host's published gateway read-profile
+/// directory (`<root>/.loom/gh-config-gateway`, #17271). Keeps the
+/// `.loom/gh-config-gateway` suffix required by
+/// [`crate::forge_gateway::publish::safe_base`] and
+/// [`crate::forge_gateway::owner_of_profile_dir`].
+const GH_GATEWAY: &str = "/run/loom/.loom/gh-config-gateway";
 // Keep preparation and supervised jobs on the same external auth context.
 const FORGE_ENV: [&str; 6] = [
     "GH_TOKEN",
@@ -76,6 +127,14 @@ pub struct Config {
     pub volume: String,
     pub profile: PathBuf,
     pub gh_config: Option<PathBuf>,
+    /// The host's published gateway read-profile directory
+    /// (`<root>/.loom/gh-config-gateway`) the container was last created with
+    /// (#17271), bound read-only at [`GH_GATEWAY`] and exported as
+    /// `LOOM_GH_GATEWAY_DIR`. Absent in state written before #17271 (and when
+    /// the gateway was off at create time), so existing live containers pass
+    /// `validate_settings` until recreated or rolled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gh_gateway: Option<PathBuf>,
     /// The configured `accounts.session.image` the container was last created
     /// from by an operator `start` (#14451). `None` for the stock image or an
     /// explicit `--image`. Recorded so an unattended [`recover`] recreates a
@@ -88,6 +147,16 @@ pub struct Config {
     /// Absent in state written before it, which reads as none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_mounts: Vec<ExtraMount>,
+    /// Repository slugs whose origin object mirror (#14680) the container was
+    /// **last created** with, each bound read-only at `MIRRORS/<slug>/objects`.
+    /// Docker binds are fixed at container creation, so this snapshot — not
+    /// the current registrations — is what `validate_settings` expects and
+    /// what preparation hands down. A repository registered after creation
+    /// keeps its fully private clone until the next recreation installs and
+    /// verifies the new bind. Empty when the container predates #14680 or
+    /// `accounts.session.objectMirrors` is off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirror_binds: Vec<String>,
 }
 
 /// One additional repository of an account (registered, not necessarily cloned).
@@ -139,6 +208,17 @@ impl Config {
             slug: Some(registered.slug.clone()),
         })
     }
+}
+
+/// The in-container objects path that is the ONLY object alternate a clone of
+/// `repository` may carry (#14680): `MIRRORS/<slug>/objects`, with the slug
+/// derived from the repository's own canonical identity. `None` for a
+/// repository [`identify`] cannot parse (a legacy or test-only local path):
+/// those clones stay fully private, and any alternate on them is refused.
+pub(super) fn mirror_alternate(repository: &str) -> Option<String> {
+    identify(repository)
+        .ok()
+        .map(|id| format!("{MIRRORS}/{}/objects", id.slug))
 }
 
 /// Canonical identity of a forge repository: the key two spellings of one
@@ -214,16 +294,45 @@ pub struct Status {
     /// The image the session container was created from, as Docker reports it
     /// (#14451); `None` while there is no container.
     pub image: Option<String>,
+    /// The image this daemon expects the seat to run (#14112): the override
+    /// recorded at its last operator `start`, else the release image for a
+    /// seat in either stock repository, else the running image. With neither a
+    /// container nor a recorded override the expected image is unknown.
+    pub expected_image: Option<String>,
     /// The read-only extra mounts the session is validated against (#14451).
     /// Also under `config.extra_mounts`; empty without the setting.
     pub extra_mounts: Vec<ExtraMount>,
     pub running: bool,
+    /// An operator hold on this seat's private profile, even if still running.
+    pub held: bool,
     pub lease: Option<lease::Job>,
     /// Secret-free containment-admission provenance for the CURRENT job
     /// (#8787), so `session status` reports what an execution-specific
     /// admission actually relied on. Absent on every ordinary session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admission: Option<serde_json::Value>,
+}
+
+impl Status {
+    /// The running and expected references to display when the seat's image differs.
+    pub(crate) fn image_difference(&self) -> Option<(&str, &str)> {
+        let running = self.image.as_deref()?;
+        let expected = self.expected_image.as_deref()?;
+        // Docker can append a digest to a requested tag. When the expected
+        // reference itself pins a digest, only an exact match satisfies it.
+        (running != expected && super::session_lifecycle::image_reference(running) != expected)
+            .then_some((running, expected))
+    }
+
+    pub(crate) fn state_label(&self) -> &'static str {
+        if self.running {
+            "running"
+        } else if self.held {
+            "stopped, held (operator stop)"
+        } else {
+            "stopped"
+        }
+    }
 }
 
 #[derive(Clone, Debug, clap::Args)]
@@ -262,6 +371,8 @@ pub enum RecoverAction {
     List,
     Publish,
     Discard,
+    #[doc(hidden)]
+    ValidateWorktrees,
 }
 
 /// One branch whose tip is not reachable from `origin`.
@@ -282,6 +393,54 @@ pub struct DetachedWork {
     pub ahead: u64,
 }
 
+/// The step-outcome reason of a preparation the seat's own dirty worktree
+/// refused (#14458). The refusal message carries it verbatim so the step's
+/// end can classify the failure by it instead of `unclassified`.
+pub const SEAT_DIRTY_REASON: &str = "seat_dirty";
+
+/// The step-outcome reason of a preparation refused because the seat's
+/// resolved temp directory is unwritable (#14929): a full 512 MB `/tmp`
+/// previously surfaced downstream as a misleading `workspace Git fetch
+/// failed` and dirty-clone refusals. The refusal message carries it verbatim
+/// so the failure names its cause.
+pub const SEAT_TEMP_UNWRITABLE_REASON: &str = "seat_temp_unwritable";
+
+/// One worktree of a clone (the main checkout included) with uncommitted or
+/// untracked files, as the recover listing reports it (#14458). Counted over
+/// the same `git status` preparation refuses on, so the two cannot disagree.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct DirtyWorktree {
+    pub path: String,
+    /// The checked-out branch; `None` on a detached HEAD.
+    pub branch: Option<String>,
+    /// Paths with tracked changes (modified, staged, merge state).
+    pub tracked: usize,
+    /// Untracked paths.
+    pub untracked: usize,
+    /// Commits at this worktree's HEAD that no ref of `origin` reaches.
+    pub unpublished: u64,
+    /// An in-volume linked worktree with no unpublished commits. Older
+    /// workers may omit this proof, so default to in-place advice.
+    #[serde(default)]
+    pub discardable: bool,
+}
+
+impl DirtyWorktree {
+    pub(crate) fn recovery_guidance(&self, account: &str) -> String {
+        recovery_guidance(account, &self.path, self.discardable)
+    }
+}
+
+fn recovery_guidance(account: &str, path: &str, discardable: bool) -> String {
+    if discardable {
+        let account = crate::shell_quote::shell_quote(account);
+        let path = crate::shell_quote::shell_quote(path);
+        format!("if the local changes can be discarded, run `loom-daemon accounts session recover {account} --discard --worktree {path}`")
+    } else {
+        "save or resolve its changes in place".into()
+    }
+}
+
 /// One clone's recover outcome, as the in-container
 /// `private-workspace recover` verb reports it (#14030).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -300,6 +459,13 @@ pub struct RecoverOutcome {
     /// Detached HEADs still holding unreferenced unpublished work
     /// (report-only: recover never touches them).
     pub detached: Vec<DetachedWork>,
+    /// Worktrees still dirty after the action, whether or not anything is
+    /// unpublished (#14458).
+    #[serde(default)]
+    pub dirty_worktrees: Vec<DirtyWorktree>,
+    /// Worktrees this call removed (`--discard --worktree`, #14458).
+    #[serde(default)]
+    pub removed_worktrees: Vec<String>,
 }
 
 /// What one `accounts session recover` call did across the account's clones.
@@ -362,12 +528,47 @@ pub struct RebindReport {
     pub after: CloneState,
 }
 
+/// A Codex account not found in the inventories used for convergence.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AccountAbsent {
+    ActingRoots,
+    SelectedRoot,
+}
+
+impl std::fmt::Display for AccountAbsent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ActingRoots => "Codex account not found in any registered root",
+            Self::SelectedRoot => "Codex account not found",
+        })
+    }
+}
+
+impl std::error::Error for AccountAbsent {}
+
+/// Current evidence about the account or configured seat a binding is waiting for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BindingReadiness {
+    Ready,
+    Missing,
+    Unverified,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CONFIG_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Account resolutions on this thread (test-only read-count assertions).
+    static ACCOUNT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn account(workspace: &Path, name: &str) -> Result<super::account_registry::AccountDescriptor> {
+    #[cfg(test)]
+    ACCOUNT_LOOKUPS.with(|n| n.set(n.get() + 1));
     use super::account_registry::{account_inventory, account_matches_reference, AccountProvider};
     account_inventory(workspace, AccountProvider::Codex)?
         .into_iter()
         .find(|a| account_matches_reference(a, name))
-        .context("Codex account not found")
+        .ok_or_else(|| AccountAbsent::SelectedRoot.into())
 }
 
 fn state_dir(profile: &Path) -> Result<PathBuf> {
@@ -385,16 +586,32 @@ fn state_dir(profile: &Path) -> Result<PathBuf> {
 }
 
 fn load(dir: &Path) -> Result<Config> {
+    #[cfg(test)]
+    CONFIG_LOADS.with(|n| n.set(n.get() + 1));
     serde_json::from_slice(&std::fs::read(dir.join("workspace.json"))?)
         .context("invalid private workspace identity; preserve state for operator recovery")
 }
 
 fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    use std::io::Write;
-    let mut file = tempfile::NamedTempFile::new_in(path.parent().context("state parent")?)?;
-    file.write_all(&serde_json::to_vec_pretty(value)?)?;
-    file.as_file().sync_all()?;
-    file.persist(path).map_err(|error| error.error)?;
+    let parent = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .context("state parent")?;
+    let meta = std::fs::metadata(parent)
+        .with_context(|| format!("private workspace state directory {}", parent.display()))?;
+    anyhow::ensure!(
+        meta.is_dir(),
+        "private workspace state parent is not a directory: {}",
+        parent.display()
+    );
+    crate::fs_util::write_atomic(
+        path,
+        &serde_json::to_vec_pretty(value)?,
+        crate::fs_util::AtomicOpts {
+            private: true,
+            sync_dir: true,
+        },
+    )?;
     Ok(())
 }
 

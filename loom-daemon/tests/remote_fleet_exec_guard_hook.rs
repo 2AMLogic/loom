@@ -9,6 +9,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use serde_json::{json, Value};
@@ -51,8 +52,31 @@ impl Fixture {
         self.root.path().join("repo")
     }
 
+    /// Leave behind what a daemon's sync pass writes: the host-level snapshot
+    /// at `<loom_dir>/fleet-sync-status.json`, naming `repo` (#17045).
+    fn snapshot(&self, repo: &str) {
+        let loom = self.root.path().join("home").join(".loom");
+        std::fs::create_dir_all(&loom).unwrap();
+        std::fs::write(
+            loom.join("fleet-sync-status.json"),
+            serde_json::json!({
+                "repo": repo, "reference": "main", "host": "h", "pass": "timer",
+                "at": "2026-10-11T00:00:00Z", "intervalSecs": 300, "autoApply": false,
+                "config": {"commit": null, "cached": false, "tiers": [], "error": null},
+                "roster": {"drift": [], "applied": 0, "unapplied": 0, "error": null, "skipped": null},
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
     /// Run the hook; returns (decision, reason, additionalContext).
     fn run(&self, command: &str, env: &[(&str, &str)]) -> (String, String, String) {
+        self.run_in(&self.repo(), command, env)
+    }
+
+    /// [`Self::run`] with the hook's incoming `cwd` set to `cwd`.
+    fn run_in(&self, cwd: &Path, command: &str, env: &[(&str, &str)]) -> (String, String, String) {
         let mut cmd = Command::new("bash");
         cmd.arg(HOOK)
             .env("LOOM_DAEMON_SELF_BIN", env!("CARGO_BIN_EXE_loom-daemon"))
@@ -62,6 +86,9 @@ impl Fixture {
             .env("LOOM_FLEET_PATH", self.root.path().join("fleet.json"))
             .env("LOOM_GUARD_TAILSCALE_STATUS_FILE", self.root.path().join("tailscale.json"))
             .env_remove("LOOM_GUARD_REMOTE_FLEET_EXEC")
+            .env_remove("LOOM_FLEET_REPO")
+            .env_remove("LOOM_FLEET_REF")
+            .env_remove("LOOM_SOCKET_PATH")
             .env_remove("LOOM_ROLE")
             .env_remove("LOOM_WORKTREE_PATH")
             .stdin(Stdio::piped())
@@ -71,8 +98,7 @@ impl Fixture {
             cmd.env(k, v);
         }
         let mut child = cmd.spawn().unwrap();
-        let input =
-            json!({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": self.repo()});
+        let input = json!({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd});
         child
             .stdin
             .take()
@@ -115,6 +141,92 @@ fn acceptance_cases_through_the_hook() {
 
     let (d, reason, _) = f.run("ssh dev-vm.example.test 'bash -s' < s.sh", &[]);
     assert_eq!(d, "allow", "{reason}");
+}
+
+/// #17045: the store the ask names is the one this host is configured to read
+/// (`fleet.repo` / `LOOM_FLEET_REPO`), with or without a daemon. A
+/// `fleet-sync-status.json` snapshot left by a sync pass never outranks it:
+/// nothing rewrites that file once the daemon stops, so after a rename or a
+/// changed `fleet.repo` it names a store this host no longer reads.
+#[test]
+fn remote_fleet_exec_ask_names_the_configured_store() {
+    let cmd = "ssh loom-worker-1 'git reset --hard'";
+    let f = Fixture::new();
+    std::fs::write(f.repo().join(".loom/config.json"), r#"{"fleet": {"repo": "Org/new-store"}}"#)
+        .unwrap();
+
+    let (_, reason, _) = f.run(cmd, &[]);
+    assert!(reason.contains("open a PR on `Org/new-store`"), "{reason}");
+
+    f.snapshot("Org/old-store");
+    let (_, reason, _) = f.run(cmd, &[]);
+    assert!(reason.contains("open a PR on `Org/new-store`"), "{reason}");
+    assert!(!reason.contains("Org/old-store"), "a stale snapshot is not the store: {reason}");
+
+    let (_, reason, _) = f.run(cmd, &[("LOOM_FLEET_REPO", "Org/env-store")]);
+    assert!(reason.contains("open a PR on `Org/env-store`"), "env beats config: {reason}");
+}
+
+/// #17045: the configured store is resolved from the enclosing workspace, so
+/// a command run from a subdirectory names the same store as one run at the
+/// root, with and without a stale snapshot.
+#[test]
+fn remote_fleet_exec_ask_resolves_the_store_from_a_subdirectory() {
+    let cmd = "ssh loom-worker-1 'git reset --hard'";
+    let f = Fixture::new();
+    std::fs::write(f.repo().join(".loom/config.json"), r#"{"fleet": {"repo": "Org/new-store"}}"#)
+        .unwrap();
+    let sub = f.repo().join("src");
+    std::fs::create_dir_all(&sub).unwrap();
+
+    let (_, reason, _) = f.run_in(&sub, cmd, &[]);
+    assert!(reason.contains("open a PR on `Org/new-store`"), "{reason}");
+
+    f.snapshot("Org/old-store");
+    let (_, reason, _) = f.run_in(&sub, cmd, &[]);
+    assert!(reason.contains("open a PR on `Org/new-store`"), "{reason}");
+    assert!(!reason.contains("Org/old-store"), "{reason}");
+}
+
+/// #17045: a rejected setting is never echoed into the prompt, and the hint
+/// names the setting that is wrong rather than `fleet.repo`.
+#[test]
+fn remote_fleet_exec_ask_does_not_echo_a_rejected_setting() {
+    let cmd = "ssh loom-worker-1 'git reset --hard'";
+    let f = Fixture::new();
+    let (d, reason, ctx) = f.run(
+        cmd,
+        &[
+            ("LOOM_FLEET_REPO", "Org/store"),
+            ("LOOM_FLEET_REF", "branch..typo"),
+        ],
+    );
+    assert_eq!(d, "ask", "{reason}");
+    for text in [&reason, &ctx] {
+        assert!(!text.contains("branch..typo"), "{text}");
+        assert!(text.contains("fleet.ref") && text.contains("LOOM_FLEET_REF"), "{text}");
+    }
+
+    let (_, reason, _) = f.run(cmd, &[("LOOM_FLEET_REPO", "https://user:secret@host/x")]);
+    assert!(!reason.contains("secret"), "{reason}");
+    assert!(reason.contains("fleet.repo"), "{reason}");
+}
+
+/// #17045: with nothing configured a snapshot is only ever *last synced
+/// from*, and with neither there is no store to name.
+#[test]
+fn remote_fleet_exec_ask_calls_a_snapshot_last_synced_from() {
+    let cmd = "ssh loom-worker-1 'git reset --hard'";
+    let f = Fixture::new();
+    f.snapshot("Org/old-store");
+    let (_, reason, _) = f.run(cmd, &[]);
+    assert!(reason.contains("last synced from `Org/old-store`"), "{reason}");
+    assert!(reason.contains("No fleet store is configured for this host"), "{reason}");
+    assert!(!reason.contains("open a PR on"), "{reason}");
+
+    let (_, reason, _) = Fixture::new().run(cmd, &[]);
+    assert!(reason.contains("No fleet store is configured for this host"), "{reason}");
+    assert!(!reason.contains("open a PR on"), "{reason}");
 }
 
 #[test]

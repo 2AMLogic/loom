@@ -75,7 +75,7 @@ pub struct ExecArgs {
     #[arg(long, value_name = "URL", default_value = "https://api.anthropic.com")]
     pub upstream: String,
     /// How the real credential is presented upstream:
-    /// `authorization-bearer` (default) or `x-api-key`.
+    /// `authorization-bearer` (default), `x-api-key` or `x-goog-api-key`.
     #[arg(long, value_name = "STYLE", default_value = "authorization-bearer", value_parser = parse_header)]
     pub header: HeaderStyle,
     /// Environment variable set, in the command's environment, to the proxy's
@@ -118,7 +118,8 @@ fn parse_header(raw: &str) -> Result<HeaderStyle, String> {
     match raw.trim() {
         "authorization-bearer" => Ok(HeaderStyle::AuthorizationBearer),
         "x-api-key" => Ok(HeaderStyle::XApiKey),
-        _ => Err("expected authorization-bearer or x-api-key".to_string()),
+        "x-goog-api-key" => Ok(HeaderStyle::XGoogApiKey),
+        _ => Err("expected authorization-bearer, x-api-key or x-goog-api-key".to_string()),
     }
 }
 
@@ -280,7 +281,11 @@ fn docker_args(
         ));
     }
     let mut out = vec![run.clone()];
-    for dir in masked_pool_dirs(workspace, env) {
+    for dir in masked_pool_dirs(workspace, |name| {
+        env.iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    }) {
         out.push("--mount".into());
         out.push(format!("type=tmpfs,destination={},tmpfs-mode=0555", dir.display()).into());
     }
@@ -308,11 +313,14 @@ fn docker_args(
 /// (`LOOM_SHARED_TOKENS_DIR`, else `$HOME/.loom/tokens`) when it lives inside
 /// the workspace. Existing directories only — masking a missing one would make
 /// docker create the mountpoint on the host through the bind mount.
-fn masked_pool_dirs(workspace: &Path, env: &[(OsString, OsString)]) -> Vec<PathBuf> {
+pub(crate) fn masked_pool_dirs(
+    workspace: &Path,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Vec<PathBuf> {
     let var = |name: &str| {
-        env.iter()
-            .find(|(k, v)| k.to_str() == Some(name) && !v.is_empty())
-            .map(|(_, v)| PathBuf::from(v))
+        env(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
     };
     let shared = var("LOOM_SHARED_TOKENS_DIR")
         .unwrap_or_else(|| var("HOME").unwrap_or_default().join(".loom/tokens"));

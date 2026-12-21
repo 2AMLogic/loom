@@ -84,6 +84,11 @@ pub(crate) struct IssueSignals {
     pub(crate) closed_at: Option<DateTime<Utc>>,
     /// The issue's current label names.
     pub(crate) labels: Vec<String>,
+    /// The issue body, which only the release read's projection carries
+    /// ([`RELEASE_SIGNALS_JQ`], Issue #16162), for the tracker guard ahead
+    /// of a `loom:issue` re-add. `None` on the outcome-journal read and on
+    /// a failed read.
+    pub(crate) body: Option<String>,
 }
 
 impl IssueSignals {
@@ -174,17 +179,30 @@ pub(crate) fn parse_issue_signals(stdout: &str) -> IssueSignals {
                 .collect()
         })
         .unwrap_or_default();
+    let body = value
+        .get("body")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
     IssueSignals {
         closed,
         closed_at,
         labels,
+        body,
     }
 }
 
 /// The issue-signals projection: state, close time and label names, nothing
-/// else. Shared with the claim-release read (#11480 follow-up).
+/// else. The claim-release read asks for [`RELEASE_SIGNALS_JQ`] instead.
 pub(crate) const ISSUE_SIGNALS_JQ: &str =
     "{state: .state, closed_at: .closed_at, labels: [(.labels // [])[] | .name]}";
+
+/// [`ISSUE_SIGNALS_JQ`] plus the body (Issue #16162): the projection of the
+/// claim-release read ([`SweepRegistry::release_issue_signals`]), whose
+/// writers ask the tracker guard before re-adding `loom:issue`. The
+/// outcome-journal read keeps the body-less projection: it consumes nothing
+/// from the body, and this way no body is read for it.
+pub(crate) const RELEASE_SIGNALS_JQ: &str =
+    "{state: .state, closed_at: .closed_at, labels: [(.labels // [])[] | .name], body: .body}";
 
 impl SweepRegistry {
     /// Best-effort issue signals for `issue` — the issue's end state
@@ -274,6 +292,17 @@ mod tests {
         assert_eq!(signals.closed, Some(true));
         assert_eq!(signals.closed_at, Some(at("2026-09-29T10:00:00Z")));
         assert_eq!(signals.labels, vec!["loom:building", "tier:2"]);
+    }
+
+    /// #16162: the body is read only when the projection carries it, so the
+    /// outcome-journal read (body-less) never has one and the release read does.
+    #[test]
+    fn the_body_is_read_only_when_the_projection_carries_it() {
+        let release =
+            parse_issue_signals(r#"{"state":"open","body":"hub\n<!-- loom:tracker -->"}"#);
+        assert_eq!(release.body.as_deref(), Some("hub\n<!-- loom:tracker -->"));
+        assert_eq!(parse_issue_signals(r#"{"state":"open"}"#).body, None);
+        assert_eq!(parse_issue_signals(r#"{"state":"open","body":null}"#).body, None);
     }
 
     #[test]

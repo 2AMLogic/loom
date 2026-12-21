@@ -129,19 +129,20 @@ pub const DEFAULT_STARTUP_GRACE_SECS: u64 = 90;
 /// above the real cost of these probes even on a loaded CI runner, yet keeps
 /// `status` responsive.
 mod launchctl;
-use launchctl::{
-    current_uid, launchctl_job_provisioned, launchctl_pid, launchctl_probe,
-    resolve_launchd_domain_detailed,
+use launchctl::{current_uid, launchctl_job_provisioned, launchctl_pid, launchctl_probe};
+// Re-exported: shared across `daemon_install_state`, `watchdog`, and
+// `restart_verify` so launchd domain resolution and `launchctl print` PID
+// probing have one implementation (#16506).
+pub(crate) use launchctl::{
+    launchctl_pid_for_service, launchd_domain, resolve_launchd_domain_detailed, DomainResolution,
 };
-// Re-exported: callers outside this module resolved it here before the split.
-pub(crate) use launchctl::launchd_domain;
 mod pgrep_filter;
 use pgrep_filter::filter_dispatcher_candidates;
 
 const PROBE_TIMEOUT_SECS: u64 = 2;
 
 /// [`PROBE_TIMEOUT_SECS`] as a [`Duration`].
-const PROBE_TIMEOUT: Duration = Duration::from_secs(PROBE_TIMEOUT_SECS);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(PROBE_TIMEOUT_SECS);
 
 /// Run a query-only probe `cmd`, abandoning (killing) it if it exceeds
 /// `timeout`, and collapse *every* failure mode to `None` (#4548).
@@ -155,16 +156,16 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(PROBE_TIMEOUT_SECS);
 /// time.
 ///
 /// `stdin` is explicitly nulled to preserve `Command::output()`'s contract:
-/// `output()` nulls stdin, while [`output_with_timeout`]'s `spawn()` would
+/// `output()` nulls stdin, while [`run_bounded`]'s `spawn()` would
 /// otherwise *inherit* the daemon's stdin. None of these probes read stdin, but
 /// inheriting it is a behavior change this wrap must not smuggle in.
 ///
-/// [`output_with_timeout`]: crate::sweep_registry::output_with_timeout
-fn probe_output(mut cmd: Command, timeout: Duration) -> Option<std::process::Output> {
+/// [`run_bounded`]: crate::proc_exec::run_bounded
+pub(crate) fn probe_output(mut cmd: Command, timeout: Duration) -> Option<std::process::Output> {
     cmd.stdin(std::process::Stdio::null());
-    crate::sweep_registry::output_with_timeout(cmd, timeout)
+    crate::proc_exec::run_bounded(cmd, timeout)
         .ok()
-        .flatten()
+        .and_then(crate::proc_exec::Completion::output)
 }
 
 // ============================================================================
