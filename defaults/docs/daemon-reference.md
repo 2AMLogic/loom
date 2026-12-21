@@ -7842,6 +7842,15 @@ the startup jitter (up to the jitter window), the configured cap, and the
 first tick's own run time. `gate_wait_secs` measures how long reconciliation
 kept the gate closed past the jitter deadline (#14560).
 
+Every completed tick also logs `work_finder: tick N complete … pre_span_ms=
+reclaim_ms= reclaim_ran= cpu_fallback_ms= span_ms= publish_ms= listed_at=`
+(#14562, #14591, #14560). `listed_at` is the clock of the `loom.queue.*` batch
+the tick exported when its listings were weighed, before its first spawn; it
+pairs that batch with this line, and `completed_at` pairs the completion batch
+and the tick span. A long `span_ms` with a `listed_at` close to
+`span_started_at` is a slow spawn phase: the count was fresh while the spawns
+ran. The second batch makes no forge call.
+
 ### Per-agent scope MemoryMax (#11094, #12246, #16271)
 
 On a systemd host each agent's `--user` scope gets a `MemoryMax`, so an

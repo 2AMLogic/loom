@@ -2014,12 +2014,12 @@ Every other name is a **`Gauge`**:
 | `loom.host.root_volume.shared_with_worktree` | `1` (boolean gauge) | `host.health` interval |
 | `loom.host.codex_workspace_volume.used_bytes` (`account` = seat name) | bytes | when that seat is measured: one seat attempted per pass, one pass every 900 s by default (`observability.seatVolumeSampleIntervalSecs`, #17497) |
 | `loom.host.codex_workspace_volume.total_used_bytes` | bytes | after a pass with fresh readings for the complete inventory: absent until the first full rotation, and whenever a seat's reading is missing or older than one rotation |
-| `loom.queue.issues` | count | every work-finder tick |
-| `loom.queue.listing_failed_repos` | count | every work-finder tick |
-| `loom.queue.listing_incomplete_repos` | count | every work-finder tick |
-| `loom.queue.seen` (#13007) | count | every work-finder tick, `0` included; equals `queue.snapshot`'s `seen` |
-| `loom.queue.already_landed` (`reason` = `forge_closed`/`forge_closed_not_planned`/`journal_landed`/`unknown`, #11858) | count | every work-finder tick, `0` included |
-| `loom.queue.host_shard` (`shard_count`, #12827) | shard index | every work-finder tick whose dispatch plan has sharding configured and this host's index known; absent otherwise (never a `0` for "unsharded") |
+| `loom.queue.issues` | count | twice per work-finder tick (#14560): once when its listings are weighed (the pool as listed, before any spawn) and once at its completion (the drawn dispositions) |
+| `loom.queue.listing_failed_repos` | count | with each `loom.queue.issues` batch |
+| `loom.queue.listing_incomplete_repos` | count | with each `loom.queue.issues` batch |
+| `loom.queue.seen` (#13007) | count | with each `loom.queue.issues` batch, `0` included; equals `queue.snapshot`'s `seen` |
+| `loom.queue.already_landed` (`reason` = `forge_closed`/`forge_closed_not_planned`/`journal_landed`/`unknown`, #11858) | count | with each `loom.queue.issues` batch, `0` included (`0` at the listed batch: the landed guard runs at spawn) |
+| `loom.queue.host_shard` (`shard_count`, #12827) | shard index | at the work-finder tick's completion, when its dispatch plan has sharding configured and this host's index known; absent otherwise (never a `0` for "unsharded") |
 | `loom.dispatch.idle_slots` | count | every work-finder tick with an occupancy reading |
 | `loom.dispatch.busy_slots` (`role`; step series also carry `pool="step"` and `loom.daemon.process_instance_id`), `loom.dispatch.role_max_concurrent`, `loom.dispatch.role_idle_slots` | count | every work-finder tick |
 | `loom.dispatch.running_oldest_age_sec` (`role`, `pool="step"`), `loom.dispatch.running_by_age` (`role`, `pool="step"`, `age`), #12873 | seconds, count | every work-finder tick (default 60 s) once a registry has published its steps; the oldest age only for a role with a live step |
@@ -2119,6 +2119,29 @@ the `forge_closed` / `journal_landed` split is measurable in SigNoz.
 dispatch plan, labelled with the configured `shard_count` (one fixed value per
 host, so one series per host); an unsharded host exports no point. Issue numbers and repos are never labels. The per-issue rows travel in
 `queue.snapshot`.
+
+Two `loom.queue.*` batches per tick (#14560). The fleet's same-process count
+gaps over the five-minute dashboard target (313–393 s on 2026-11-26) were the
+tick's spawn phase — claims, containment and launches, 127–354 s of wall time
+— with the listing whole and the count known before the first spawn. So the
+loop exports the queue gauges once when the listings are weighed (the
+**listed** batch) and again at completion (the **completion** batch), each one
+`metric.points` record with its own `captured_at`, so every point in a batch
+shares one source clock. The listed batch carries the pool as the draw sees it
+before its first spawn: every pooled row, the ones no draw has reached yet
+counted as `deferred_capacity` (state `ready`), `dispatched` `0`, a writer-
+route hold or a halted workspace already on its rows, and the listing quality
+gauges beside them. The completion batch is the record described above, with
+the drawn dispositions. A reader that wants the freshest count takes the newest
+batch; a reader that wants what the tick did with each item waits for the
+completion batch, which is also the one the tick span and the disposition rows
+pair with. The listed batch is a no-op without an OTLP exporter and makes no
+forge call. The work-finder's local `tick N complete` line names the listed
+batch's clock as `listed_at` so the two batches pair with the line
+([`daemon-reference.md`](daemon-reference.md)). The
+`Loom work finder stale` alert learns its deadline from the gaps between
+`loom.queue.issues` samples, so the listed batch halves the learned median on a
+host whose spawns are quick; its 300 s floor is what binds there.
 
 `loom.dispatch.pool_items` (#12734) is the canonical **dispatchable depth**:
 the items the work finder can draw right now, per `repo` and `step` (a

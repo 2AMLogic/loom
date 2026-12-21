@@ -111,10 +111,9 @@ fn already_landed_points(summary: &WorkFinderTickSummary) -> Vec<MetricPoint> {
         .collect()
 }
 
-/// Export one tick's queue gauges. Returns immediately when no ops sink is
-/// registered (observability off, or no OTLP exporter).
+/// Export one tick's queue gauges through the process-wide metric seam, so a
+/// test capture records them like every other ops signal. Returns immediately
+/// when no ops sink is registered (observability off, or no OTLP exporter).
 pub fn record_queue(summary: &WorkFinderTickSummary) {
-    if let Some(sink) = super::global_ops_sink() {
-        sink.emit_metrics(queue_points(summary));
-    }
+    super::emit_metrics(queue_points(summary));
 }

@@ -768,12 +768,28 @@ pub fn run_with_offers(
     spawner: &mut dyn StepSpawner,
     offers: &[Offer],
 ) -> StepTick {
-    run_with_role_holds(workspaces, limits, seed, knobs, spawner, offers, &BTreeSet::new())
+    run_with_role_holds(
+        workspaces,
+        limits,
+        seed,
+        knobs,
+        spawner,
+        offers,
+        &BTreeSet::new(),
+        &mut |_| {},
+    )
 }
 
 /// As above, also skip worker-held roles in the local draw. A fresh captain
 /// offer may still take its candidate through the ordinary gates.
-#[allow(clippy::too_many_lines)] // one loop, kept whole so the pass rules read in order.
+///
+/// `on_listed` runs once, before the first spawn, with the report as it
+/// stands once every workspace's pool is seeded and the holds known before
+/// the draw are applied (#14560): every pooled row is there, the ones no
+/// draw has reached yet with no disposition. The spawns are the tick's slow
+/// part, so the loop publishes the queue count from that snapshot instead
+/// of waiting for the draws.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)] // one loop, kept whole so the pass rules read in order.
 pub(crate) fn run_with_role_holds(
     mut workspaces: Vec<StepWorkspace>,
     limits: StepTickLimits,
@@ -782,6 +798,7 @@ pub(crate) fn run_with_role_holds(
     spawner: &mut dyn StepSpawner,
     offers: &[Offer],
     local_role_holds: &BTreeSet<&str>,
+    on_listed: &mut dyn FnMut(TickReport),
 ) -> StepTick {
     let mut pass_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut draws_taken = 0usize;
@@ -871,6 +888,8 @@ pub(crate) fn run_with_role_holds(
             }
         }
     }
+    // #14560: the count is known here; the draws below only spend time.
+    on_listed(report.clone());
     let mut draw = ItemDraw::new(
         pool,
         repos,

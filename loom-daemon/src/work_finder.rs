@@ -171,8 +171,8 @@ pub use tick_report::{error_kind::DispatchErrorKind, Admission, RepoDepth, TickR
 #[cfg(test)]
 use tick_summary::reset_last_tick_summary;
 pub use tick_summary::{
-    last_tick_summary, publish_tick, publish_tick_summary, publish_tick_summary_at,
-    publish_tick_summary_with_roots_at, tick_summary,
+    last_tick_summary, publish_listed_queue, publish_tick, publish_tick_summary,
+    publish_tick_summary_at, publish_tick_summary_with_roots_at, tick_summary,
 };
 
 // ============================================================================
@@ -2191,6 +2191,11 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
                 crate::observability::ops::dispatch::tick_context(tick_started),
             ));
             // #11909: the step tick is the only item dispatch path.
+            // #14560: the queue count is published once the listings are
+            // weighed, before the draws; the clock it was stamped with goes
+            // on the completion line so the two gauge batches pair with it.
+            let listed_at: std::sync::Mutex<Option<chrono::DateTime<chrono::Utc>>> =
+                std::sync::Mutex::new(None);
             let report = step_driver.tick(&crate::step_dispatch::driver::TickInputs {
                 pool: &pool,
                 roots: &roots,
@@ -2208,7 +2213,16 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
                     &fallback_root,
                 ),
                 discovery: crate::discovery::Chain::for_root(&fallback_root),
+                on_listed: Some(&|listed| {
+                    let at = tick_summary::publish_listed_queue(listed, max_concurrent, &roots);
+                    *listed_at
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(at);
+                }),
             });
+            let listed_at = listed_at
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             drop(tick_parent);
             drop(read_scope);
 
@@ -2221,14 +2235,15 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
             previous_published = Some(published);
             log::info!(
                 "{}",
-                timing.completion_line(
-                    tick_started,
+                timing.completion_line(&tick_line::Completion {
+                    started_at: tick_started,
                     completed_at,
                     span_started,
                     span_completed,
                     published,
                     phases,
-                )
+                    listed: listed_at,
+                })
             );
 
             if report.halted && !was_halted {

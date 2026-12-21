@@ -57,6 +57,11 @@ pub struct TickInputs<'a> {
     /// The discovery tier chain that builds the tick's snapshot (#12311,
     /// `forge.mirror.discovery`).
     pub discovery: crate::discovery::Chain,
+    /// Called once the tick's listings are weighed and before its first
+    /// spawn, with the report as the draw then sees it (#14560): the loop
+    /// publishes the queue count from it, so a long spawn phase (claims,
+    /// containment, launches) cannot age the count.
+    pub on_listed: Option<&'a (dyn Fn(TickReport) + Sync)>,
 }
 
 /// What a workspace's listing said beyond its items.
@@ -141,6 +146,28 @@ pub fn note_listing(
     if builders_held > 0 {
         report.note_error(crate::work_finder::DispatchErrorKind::ForgeListing);
     }
+}
+
+/// The pre-draw report handed to [`TickInputs::on_listed`] (#14560): `listed`
+/// as the draw sees it before its first spawn, with what the completion
+/// report learns only after the draw — the listing notes, the deadline-
+/// skipped repos (#15182) and the holds. A row no draw has reached keeps no
+/// disposition: it is the pool as listed, and the publisher reads it as
+/// ready. Pure over its inputs.
+fn listed_report(
+    mut listed: TickReport,
+    notes: &[(usize, Option<anyhow::Error>, Option<ListingState>, usize)],
+    deadline_skipped: &[usize],
+    input: &TickInputs<'_>,
+) -> TickReport {
+    for (idx, failed, listing, held) in notes {
+        note_listing(&mut listed, *idx, failed.as_ref(), *listing, *held);
+    }
+    for idx in deadline_skipped {
+        listed.note_listing(*idx, false);
+    }
+    listed.note_halts(input.halted, Some(input.halt_causes), input.roots.len());
+    listed
 }
 
 /// The `loom.step.actionable{repo}` point of a workspace: its drawable
@@ -1015,6 +1042,12 @@ impl StepDriver {
             &mut spawner,
             &offers,
             &local_role_holds,
+            &mut |listed| {
+                let Some(publish) = input.on_listed else {
+                    return;
+                };
+                publish(listed_report(listed, &notes, &deadline_skipped, input));
+            },
         );
         // An offer the tick did not claim failed a gate or found no slot:
         // give it back so its row does not sit out the captain's TTL.

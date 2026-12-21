@@ -215,6 +215,33 @@ pub fn publish_tick(
     (completed_at, completed)
 }
 
+/// Export the queue gauges of a tick whose listings are weighed but whose
+/// draws have not run (#14560), stamped with the clock it returns. The
+/// spawn phase (claims, containment, launches) ran 127–354 s on the fleet,
+/// and the count was known before it started; publishing it then keeps the
+/// count's source age off the spawn's critical path. Only the queue gauges
+/// go out ([`crate::observability::ops::queue::record_queue`]): the tick
+/// span, the summary `health` reads and the per-issue records still wait
+/// for the completion, so nothing here names a draw's outcome. A row no
+/// draw has reached is the ready pool, counted as `deferred_capacity` as
+/// [`ready_queue::finish`] counts an unresolved row. The completion
+/// publication repeats the gauges with the drawn dispositions.
+pub fn publish_listed_queue(
+    mut report: TickReport,
+    max_concurrent: usize,
+    roots: &[PathBuf],
+) -> chrono::DateTime<chrono::Utc> {
+    for row in &mut report.queue {
+        if row.disposition.is_none() {
+            row.disposition = Some(crate::types::QueueDisposition::DeferredCapacity);
+        }
+    }
+    let at = chrono::Utc::now();
+    let summary = tick_summary(&report, max_concurrent, at, roots, None);
+    crate::observability::ops::queue::record_queue(&summary);
+    at
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,5 +258,91 @@ mod tests {
         publish_rate_limit_skip(completed_at + chrono::Duration::seconds(60));
         assert_eq!(last_tick_summary().unwrap().at, completed_at);
         reset_last_tick_summary();
+    }
+
+    /// #14560: the listed batch is every disposition (zeros included, so an
+    /// empty pool still reads `0`), the rows no draw has reached counted
+    /// ready, the holds the draw already knows kept, and the listing
+    /// quality beside them on the same clock. It leaves `health`'s
+    /// completed-tick slot alone.
+    #[test]
+    #[serial(work_finder_last_tick)]
+    fn the_listed_batch_counts_the_undrawn_pool_as_ready_and_leaves_the_summary_slot() {
+        use crate::observability::ops::capture::capture;
+        use crate::telemetry::ops::MetricValue;
+        use crate::types::QueueDisposition;
+        use crate::work_finder::ready_queue::TickQueueRow;
+
+        reset_last_tick_summary();
+        let mut report = TickReport {
+            seen: 5,
+            listing_incomplete: vec![1],
+            ..TickReport::default()
+        };
+        let row = |number: u32, disposition: Option<QueueDisposition>| TickQueueRow {
+            key: crate::work_finder::PriorityCandidate {
+                number,
+                workspace_idx: 0,
+                ..Default::default()
+            },
+            disposition,
+            detail: None,
+            updated_at: None,
+            held_until: None,
+            story_points: None,
+            step: None,
+        };
+        report.queue = vec![
+            row(1, None),
+            row(2, None),
+            row(3, Some(QueueDisposition::DeferredCapacity)),
+            row(4, Some(QueueDisposition::WorkspaceHalted)),
+            row(5, Some(QueueDisposition::HostConstraint)),
+        ];
+        let (at, captured) = capture(|| publish_listed_queue(report, 3, &[PathBuf::from("/a")]));
+        assert!(last_tick_summary().is_none(), "no completed tick was published");
+
+        let issues: Vec<_> = captured
+            .metrics
+            .iter()
+            .filter(|p| p.name == crate::telemetry::ops::MetricName::QueueIssues)
+            .collect();
+        assert_eq!(issues.len(), QueueDisposition::ALL.len());
+        let count = |reason: &str| -> i64 {
+            issues
+                .iter()
+                .filter(|p| p.labels.get("reason") == Some(&reason.to_string()))
+                .map(|p| match p.value {
+                    MetricValue::Int(v) => v,
+                    MetricValue::Double(_) => panic!("a count"),
+                })
+                .sum()
+        };
+        assert_eq!(count("deferred_capacity"), 3, "two undrawn rows and the writer hold");
+        assert_eq!(count("workspace_halted"), 1);
+        assert_eq!(count("host_constraint"), 1);
+        assert_eq!(count("dispatched"), 0);
+        let named = |name: crate::telemetry::ops::MetricName| -> i64 {
+            captured
+                .metrics
+                .iter()
+                .filter(|p| p.name == name)
+                .map(|p| match p.value {
+                    MetricValue::Int(v) => v,
+                    MetricValue::Double(_) => panic!("a count"),
+                })
+                .sum()
+        };
+        assert_eq!(named(crate::telemetry::ops::MetricName::QueueListingIncompleteRepos), 1);
+        assert_eq!(named(crate::telemetry::ops::MetricName::QueueListingFailedRepos), 0);
+        assert_eq!(named(crate::telemetry::ops::MetricName::QueueSeen), 5);
+        assert!(
+            !captured
+                .metrics
+                .iter()
+                .any(|p| p.name == crate::telemetry::ops::MetricName::QueueHostShard),
+            "no plan at the listed seam, so no shard point"
+        );
+        assert!(at <= chrono::Utc::now());
     }
 }
