@@ -643,6 +643,10 @@ fn replay_bundle_requires_readable_guards_and_protects_the_capture_classifier() 
         "scripts/spawn-codex.sh",
         "scripts/lib/locate-daemon-bin.sh",
         "scripts/lib/repo-root.sh",
+        "scripts/lib/spawn-codex-headless.sh",
+        "scripts/lib/agent-scope.sh",
+        "scripts/lib/systemd-user.sh",
+        "scripts/lib/bounded-run.sh",
         "roles/builder.json",
         "roles/judge.json",
     ]) {
@@ -671,6 +675,10 @@ fn replay_bundle_requires_readable_guards_and_protects_the_capture_classifier() 
         "hooks/guard-codex-bridge.sh",
         "hooks/guard-loom-workflow.sh",
         "scripts/lib/canonical-path.sh",
+        "scripts/lib/spawn-codex-headless.sh",
+        "scripts/lib/agent-scope.sh",
+        "scripts/lib/systemd-user.sh",
+        "scripts/lib/bounded-run.sh",
     ] {
         let path = bundle.join(name);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();

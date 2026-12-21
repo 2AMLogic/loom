@@ -777,6 +777,11 @@ fn verify_guard_bundle(
                 "scripts/spawn-codex.sh",
                 "scripts/lib/locate-daemon-bin.sh",
                 "scripts/lib/repo-root.sh",
+                // Captured dispatch and the memory scope source these (#16272).
+                "scripts/lib/spawn-codex-headless.sh",
+                "scripts/lib/agent-scope.sh",
+                "scripts/lib/systemd-user.sh",
+                "scripts/lib/bounded-run.sh",
                 "roles/builder.json",
                 "roles/judge.json",
             ])

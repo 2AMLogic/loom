@@ -124,12 +124,13 @@ loom_agent_scope_inside_scope() {
         while [[ -n "$_path" ]]; do
             _unit="${_path##*/}"
             case "$_unit" in
-                loom-agent-*.scope) return 0 ;;
+                loom-agent-*.scope) LOOM_AGENT_SCOPE_PARENT_UNIT="$_unit"; return 0 ;;
                 *.scope)
                     # shellcheck source=./bounded-run.sh
                     source "$_loom_agent_scope_lib_dir/bounded-run.sh"
                     if _description="$(bounded_run 5 systemctl --user show --property=Description -- "$_unit" </dev/null 2>/dev/null)" \
                         && [[ "$_description" == 'Description=Loom agent' ]]; then
+                        LOOM_AGENT_SCOPE_PARENT_UNIT="$_unit"
                         return 0
                     fi ;;
             esac
@@ -138,6 +139,34 @@ loom_agent_scope_inside_scope() {
         done
     done 2>/dev/null < "${LOOM_AGENT_SCOPE_CGROUP_FILE:-/proc/self/cgroup}"
     return 1
+}
+
+# Apply Claude's `-p K=V` limits to the enclosing Loom scope when it has no
+# CPU quota yet. Best effort: a refusal is logged and the launch proceeds.
+loom_agent_scope_tighten_parent() {
+    local tag="$1" workspace="$2"
+    shift 2
+    local _unit="$LOOM_AGENT_SCOPE_PARENT_UNIT" _quota _props=() _a _bin _tasks
+    # shellcheck source=./bounded-run.sh
+    source "$_loom_agent_scope_lib_dir/bounded-run.sh"
+    # shellcheck source=./locate-daemon-bin.sh
+    source "$_loom_agent_scope_lib_dir/locate-daemon-bin.sh"
+    _quota="$(bounded_run 5 systemctl --user show --property=CPUQuotaPerSecUSec --value -- "$_unit" </dev/null 2>/dev/null)" || return 0
+    [[ "$_quota" == infinity || -z "$_quota" ]] || return 0
+    for _a in "$@"; do
+        [[ "$_a" == -p ]] || _props+=("$_a")
+    done
+    _bin="$(loom_daemon_self_bin_override 2>/dev/null || loom_locate_daemon_bin "$workspace" 2>/dev/null || true)"
+    if [[ -n "$_bin" ]] && _tasks="$("$_bin" tasks-scope-limit --probe 2>/dev/null)" \
+        && [[ "$_tasks" =~ ^[1-9][0-9]*$ ]]; then
+        _props+=("TasksMax=${_tasks}")
+    fi
+    ((${#_props[@]})) || return 0
+    if bounded_run 10 systemctl --user set-property --runtime -- "$_unit" "${_props[@]}" </dev/null >/dev/null 2>&1; then
+        log_info "$tag: applied ${_props[*]} to the enclosing scope $_unit; its MemoryMax is kept (issue #16272)"
+    else
+        log_warn "$tag: could not apply ${_props[*]} to the enclosing scope $_unit; this launch keeps only the parent's limits (issue #16272)"
+    fi
 }
 
 # LOOM_AGENT_SCOPE_WRAP is this library's documented side channel (see the
@@ -165,8 +194,17 @@ loom_agent_scope_wrap() {
     # Already inside a Loom agent scope (a sweep's worker launching a nested
     # worker): stay in it. A sibling scope would escape the parent's CPUQuota,
     # RuntimeMaxSec and MemoryMax, so the parent's budget must cover the child.
+    LOOM_AGENT_SCOPE_PARENT_UNIT=""
     if loom_agent_scope_inside_scope; then
         LOOM_AGENT_SCOPE_OUTCOME="nested"
+        # A parent that only supplied a memory scope (generic, Codex, native)
+        # carries none of Claude's CPU, lifetime or task limits. Apply them to
+        # that scope: the parent's MemoryMax stays, and the child's limits
+        # are enforced as well. A parent that already has a CPUQuota is a
+        # Claude scope and is left alone.
+        if [[ "$claude_limits" == 1 && -n "$LOOM_AGENT_SCOPE_PARENT_UNIT" ]]; then
+            loom_agent_scope_tighten_parent "$tag" "$workspace" "$@"
+        fi
         return 0
     fi
 

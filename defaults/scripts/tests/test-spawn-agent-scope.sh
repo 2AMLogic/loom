@@ -105,6 +105,12 @@ exec "${args[@]}"
 STUB
 cat >"$T/bin/systemctl" <<'STUB'
 #!/usr/bin/env bash
+if [[ "$1 $2 $3 $4" == "--user show --property=CPUQuotaPerSecUSec --value" ]]; then
+    echo "${STUB_PARENT_CPU_QUOTA:-infinity}"; exit 0
+fi
+if [[ "$1 $2 $3" == "--user set-property --runtime" ]]; then
+    echo "$*" >>"${SET_PROPERTY_LOG:-/dev/null}"; exit 0
+fi
 [[ $# == 5 && "$1 $2 $3 $4" == "--user show --property=Description --" ]] || exit 1
 cat "$STUB_SCOPE_CGROUP_DIR/$5.description"
 STUB
@@ -374,6 +380,32 @@ for reject_unit in 0 1; do
         && { [[ "$(uname -s)" != Linux ]] || [[ "$OUT" == *"opencode cgroup=$parent_cgroup"* ]]; }; then
         ok "nested workers share the parent's CPU, memory and deadline budget (reject_unit=$reject_unit)"
     else bad "nested workers (reject_unit=$reject_unit): rc=$rc / $real_calls / $OUT"; fi
+done
+
+# A non-Claude parent (generic/Codex/native) supplies only a memory scope.
+# A Claude child inside it must still get its CPU, deadline and task limits,
+# applied to that scope, with the parent's MemoryMax left in place.
+printf '0::/app.slice/loom-agent-1-2.scope\n' >"$T/cgroups/generic-parent.cgroup"
+for parent_quota in infinity 100%; do
+    : >"$T/set-property.log"
+    rc=0
+    ( cd "$WS" && export LOOM_SYSTEMD_FORCE=1 STUB_MEM_OUT=192 STUB_MEM_RC=0 SET_PROPERTY_LOG="$T/set-property.log" \
+        STUB_PARENT_CPU_QUOTA="$parent_quota" LOOM_AGENT_SCOPE_CGROUP_FILE="$T/cgroups/generic-parent.cgroup" \
+        LOOM_DAEMON_SELF_BIN="$LOOM_DAEMON_SELF_BIN" PATH="$T/bin:$PATH"
+      source "$SCRIPTS_DIR/lib/log-helpers.sh" 2>/dev/null || true
+      type log_info >/dev/null 2>&1 || { log_info() { :; }; log_warn() { :; }; }
+      source "$SCRIPTS_DIR/lib/agent-scope.sh"
+      loom_agent_scope_wrap spawn-claude "" "$WS" --claude-limits -p CPUQuota=100% -p RuntimeMaxSec=120
+      [[ "$LOOM_AGENT_SCOPE_OUTCOME" == nested && ${#LOOM_AGENT_SCOPE_WRAP[@]} == 0 ]] ) || rc=$?
+    if [[ "$parent_quota" == infinity ]]; then
+        if [[ "$rc" == 0 ]] && grep -q 'loom-agent-1-2.scope CPUQuota=100% RuntimeMaxSec=120' "$T/set-property.log"; then
+            ok "Claude inside a memory-only parent scope applies its CPU and deadline limits to it"
+        else bad "non-Claude parent: rc=$rc / $(cat "$T/set-property.log")"; fi
+    else
+        if [[ "$rc" == 0 && ! -s "$T/set-property.log" ]]; then
+            ok "a parent scope that already has a CPUQuota is left alone"
+        else bad "claude parent: rc=$rc / $(cat "$T/set-property.log")"; fi
+    fi
 done
 
 # A scope with an unrelated description must not be mistaken for a Loom scope.
