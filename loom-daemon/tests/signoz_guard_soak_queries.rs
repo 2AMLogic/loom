@@ -27,8 +27,8 @@
 //! - **Event order.** The bash hook records a deny before its EXIT trap runs
 //!   the shadow, so a shadow row earlier than a deny cannot answer for it, and
 //!   each shadow row answers for one deny at most.
-//! - **Planned rolls.** An `interrupted_by_roll` close is not in the failed
-//!   share's denominator.
+//! - **Step outcomes.** Planned rolls and host interruptions are excluded
+//!   from the failed share. A step that died unobserved counts as failed.
 //! - **The window edge.** A deny at `until - 1 s` whose shadow row lands
 //!   just past `until` is matched, not "no shadow row".
 //! - **Every attribute is a string.** The negative control reads `eval_us`
@@ -738,34 +738,30 @@ fn a_failed_step_is_counted_when_its_guard_spans_carry_no_repo() {
     assert_eq!(num(rm, "steps_failed"), 1.0, "{rm:?}");
 }
 
-/// A planned roll's `interrupted_by_roll` close is not a step outcome
-/// (defaults/docs/tracing.md excludes it from failure rates): it is counted
-/// as a close but kept out of the failed share's denominator, and a rule
-/// whose only closes are roll interruptions has a NULL share, never 0.
+/// Section 9's row for the rule that denied both T2 and T3 in the same week.
+fn weekly_rm_outcomes(t2_result: &str, t3_result: &str) -> Row {
+    let t2 = "'loom.sweep_id': 'step-judge-102-1', 'loom.role': 'judge', 'loom.result': 'failure'}";
+    let t3 =
+        "'loom.sweep_id': 'step-builder-103-1', 'loom.role': 'builder', 'loom.result': 'success'}";
+    assert!(FIXTURE.contains(t2) && FIXTURE.contains(t3), "T2's or T3's close changed");
+    let fixture = FIXTURE
+        .replace(t2, &t2.replace("'failure'", &format!("'{t2_result}'")))
+        .replace(t3, &t3.replace("'success'", &format!("'{t3_result}'")));
+    let rows: Vec<Row> =
+        clickhouse(&format!("{fixture}\n{};", statements(QUERIES)[9]), "JSONEachRow")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("JSONEachRow line"))
+            .collect();
+    by2(&rows, "week", "2026-12-14", "bash_rule", "rm-scope-outside-repo").clone()
+}
+
 #[test]
 #[ignore = "requires Docker: CI explicitly invokes this test with --ignored"]
 fn a_planned_roll_interruption_is_not_in_the_failed_share_denominator() {
     if !hub_image::available(CLICKHOUSE_IMAGE) {
         return;
     }
-    let t2 = "'loom.sweep_id': 'step-judge-102-1', 'loom.role': 'judge', 'loom.result': 'failure'}";
-    let t3 =
-        "'loom.sweep_id': 'step-builder-103-1', 'loom.role': 'builder', 'loom.result': 'success'}";
-    assert!(FIXTURE.contains(t2) && FIXTURE.contains(t3), "T2's or T3's close changed");
-    let rolled = |text: &str| {
-        text.replace("'failure'}", "'interrupted_by_roll'}")
-            .replace("'success'}", "'interrupted_by_roll'}")
-    };
-    let week = |fixture: &str| -> Row {
-        let rows: Vec<Row> =
-            clickhouse(&format!("{fixture}\n{};", statements(QUERIES)[9]), "JSONEachRow")
-                .lines()
-                .map(|line| serde_json::from_str(line).expect("JSONEachRow line"))
-                .collect();
-        by2(&rows, "week", "2026-12-14", "bash_rule", "rm-scope-outside-repo").clone()
-    };
-
-    let t3_rolled = week(&FIXTURE.replace(t3, &rolled(t3)));
+    let t3_rolled = weekly_rm_outcomes("failure", "interrupted_by_roll");
     assert_eq!(num(&t3_rolled, "steps_closed"), 2.0, "{t3_rolled:?}");
     assert_eq!(num(&t3_rolled, "steps_rolled"), 1.0, "{t3_rolled:?}");
     assert_eq!(num(&t3_rolled, "steps_counted"), 1.0, "{t3_rolled:?}");
@@ -776,7 +772,7 @@ fn a_planned_roll_interruption_is_not_in_the_failed_share_denominator() {
         "T2 failed and T3 was a planned roll: the share is 1 of 1, not 1 of 2: {t3_rolled:?}"
     );
 
-    let both_rolled = week(&FIXTURE.replace(t2, &rolled(t2)).replace(t3, &rolled(t3)));
+    let both_rolled = weekly_rm_outcomes("interrupted_by_roll", "interrupted_by_roll");
     assert_eq!(num(&both_rolled, "steps_closed"), 2.0, "{both_rolled:?}");
     assert_eq!(num(&both_rolled, "steps_rolled"), 2.0, "{both_rolled:?}");
     assert_eq!(num(&both_rolled, "steps_counted"), 0.0, "{both_rolled:?}");
@@ -784,6 +780,40 @@ fn a_planned_roll_interruption_is_not_in_the_failed_share_denominator() {
         is_null(&both_rolled, "failed_share"),
         "no counted step: the share is NULL, never 0: {both_rolled:?}"
     );
+}
+
+#[test]
+#[ignore = "requires Docker: CI explicitly invokes this test with --ignored"]
+fn a_host_loss_interruption_is_not_in_the_failed_share_denominator() {
+    if !hub_image::available(CLICKHOUSE_IMAGE) {
+        return;
+    }
+    let host_lost = weekly_rm_outcomes("failure", "interrupted_by_host_loss");
+    assert_eq!(num(&host_lost, "steps_counted"), 1.0, "{host_lost:?}");
+    assert_eq!(num(&host_lost, "steps_closed"), 2.0, "{host_lost:?}");
+    assert_eq!(num(&host_lost, "steps_host_lost"), 1.0, "{host_lost:?}");
+    assert_eq!(num(&host_lost, "steps_failed"), 1.0, "{host_lost:?}");
+    assert_eq!(num(&host_lost, "failed_share"), 1.0, "{host_lost:?}");
+
+    let interrupted = weekly_rm_outcomes("interrupted_by_roll", "interrupted_by_host_loss");
+    assert_eq!(num(&interrupted, "steps_closed"), 2.0, "{interrupted:?}");
+    assert_eq!(num(&interrupted, "steps_rolled"), 1.0, "{interrupted:?}");
+    assert_eq!(num(&interrupted, "steps_host_lost"), 1.0, "{interrupted:?}");
+    assert_eq!(num(&interrupted, "steps_counted"), 0.0, "{interrupted:?}");
+    assert!(is_null(&interrupted, "failed_share"), "{interrupted:?}");
+}
+
+#[test]
+#[ignore = "requires Docker: CI explicitly invokes this test with --ignored"]
+fn a_step_that_died_unobserved_counts_as_failed() {
+    if !hub_image::available(CLICKHOUSE_IMAGE) {
+        return;
+    }
+    let lost = weekly_rm_outcomes("failure", "process_lost");
+    assert_eq!(num(&lost, "steps_closed"), 2.0, "{lost:?}");
+    assert_eq!(num(&lost, "steps_counted"), 2.0, "{lost:?}");
+    assert_eq!(num(&lost, "steps_failed"), 2.0, "{lost:?}");
+    assert_eq!(num(&lost, "failed_share"), 1.0, "{lost:?}");
 }
 
 /// A measured zero is a timing; no timing at all is NULL, never 0.

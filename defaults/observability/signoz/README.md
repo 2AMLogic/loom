@@ -371,15 +371,17 @@ out the rows behind the four switch-over gates of
 review the operator's addendum asked for. It judges nothing: two of the four
 gates pass on a zero, so the file exists to make each zero legible. Section 0
 is the arrival preflight; sections 1–10 are the review, which the saved-view
-table's one row for it summarises. Bind the window once:
+table's one row for it summarises. The command below binds UTC window bounds
+by setting the ClickHouse session time zone to UTC.
 
 ```console
-docker compose --env-file /absolute/private/signoz.env -f pours/deployment/compose.yaml exec -T loom-signoz-telemetrystore-clickhouse-0-0 clickhouse-client --multiquery --param_since='2026-12-14 00:00:00' --param_until='2026-12-21 00:00:00' < guard-soak.sql
+docker compose --env-file /absolute/private/signoz.env -f pours/deployment/compose.yaml exec -T loom-signoz-telemetrystore-clickhouse-0-0 clickhouse-client --multiquery --session_timezone=UTC --param_since='2026-12-14 00:00:00' --param_until='2026-12-21 00:00:00' < guard-soak.sql
 ```
 
 (`loom-daemon telemetry-query --sql-file <path> --param since=… --param until=…`
 runs one statement through the telemetry reader, so feed it one numbered
-section at a time.)
+section at a time. ClickHouse reads those bounds in the reader's session time
+zone.)
 
 Several properties of this family make it easy to query wrongly, each returning a
 plausible number instead of an error. The file's header states them and
@@ -425,13 +427,16 @@ executing the committed SQL verbatim against the same pinned ClickHouse
   before it, and for one deny at most; an earlier call's shadow row never
   clears a later deny. Within that, the counts are the worst case for the
   gate, and a pairing the spans cannot resolve is listed as `ambiguous`.
+  A window with `catastrophic_denies = 0` did not exercise the gate.
 - **Absence is not zero.** A bash deny with no shadow row is counted apart
   from one where Rust disagreed (sections 4 and 5); a denied step whose
-  `loom.sweep` close is not in the store yet is left out of the failed-step
-  share's denominator, and so is a planned roll's `interrupted_by_roll` close
-  (`steps_rolled`), which `tracing.md` excludes from failure rates. The share
-  is over `steps_counted` and is NULL, never 0, when that is empty
-  (section 9).
+  `loom.sweep` result is missing is left out of the failed-step share.
+  Section 9 also excludes roll and host interruptions (`steps_rolled` and
+  `steps_host_lost`) from the share, as specified in
+  [the tracing contract](../../docs/tracing.md).
+  A `process_lost` close records a step that died unobserved and counts as a
+  failure. `steps_counted` is the sum of successful and failed steps. The
+  share is NULL when that count is zero.
 - **Every span attribute is a string**, `loom.guard.eval_us` included. The
   test's negative control reads it from `attributes_number` and observes 0 on
   every row, no error.

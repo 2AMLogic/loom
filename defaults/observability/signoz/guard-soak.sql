@@ -82,6 +82,8 @@
 -- Parameters (ClickHouse query parameters):
 --   since   DateTime lower bound on span start, inclusive
 --   until   DateTime upper bound on span start, exclusive
+-- ClickHouse interprets these bounds in the session time zone. The example
+-- sets UTC to match the bounds shown here and the weekly buckets in section 9.
 --
 -- Trace retention on the trial is 7 days (retention.sql); a window older
 -- than that returns only what retention has not yet deleted.
@@ -91,7 +93,7 @@
 --   docker compose --env-file /absolute/private/signoz.env \
 --     -f pours/deployment/compose.yaml exec -T \
 --     loom-signoz-telemetrystore-clickhouse-0-0 \
---     clickhouse-client --multiquery \
+--     clickhouse-client --multiquery --session_timezone=UTC \
 --       --param_since='2026-12-14 00:00:00' --param_until='2026-12-21 00:00:00' \
 --     < guard-soak.sql
 --
@@ -253,6 +255,7 @@ ORDER BY calls DESC, rust_rule, repo, role, command_sha;
 --    may not have run, or its record was lost. The two are kept apart because
 --    they have different fixes; the gate fails on either being non-zero, and
 --    section 5 lists them. The three always sum to `catastrophic_denies`.
+--    `catastrophic_denies = 0` means the window did not exercise this gate.
 --    Nothing on the spans says which of two identical calls (a retry) a
 --    shadow row belongs to, but their ORDER rules pairings out: the bash hook
 --    records its `guard.verdict` before its EXIT trap runs the shadow, so a
@@ -522,16 +525,16 @@ ORDER BY calls DESC, construct_class;
 --    denies. A step is one `loom.sweep_id`; its close is the step's
 --    `loom.sweep` span, joined on the execution (`trace_id`) and
 --    `loom.sweep_id` (not `loom.repo`, which the guard spans carry only when
---    the hook's environment names it), and it failed when `loom.result` is
---    `failure`. `steps_closed` counts every close; a planned roll's
---    `interrupted_by_roll` close (`steps_rolled`) is not an outcome of the
---    step's work and is excluded from failure rates (defaults/docs/
---    tracing.md), so the share's denominator is `steps_counted`, the closes
---    that are not roll interruptions. A step still running or not yet
---    exported has no close in the store and is left out
---    (`steps_with_deny - steps_closed`), and a share over no counted step is
---    NULL. A step denied by two rules counts under both. `sample_hashes` is
---    up to ten command hashes to inspect.
+--    the hook's environment names it). `steps_closed` counts closes with a
+--    recorded `loom.result`. As specified in defaults/docs/tracing.md,
+--    `interrupted_by_roll` (`steps_rolled`) and `interrupted_by_host_loss`
+--    (`steps_host_lost`) are excluded from the failure rate. `steps_failed`
+--    counts `failure` and `process_lost` (a step that died unobserved).
+--    `steps_counted` adds those failures to `success` closes. Steps without
+--    a recorded result (`steps_with_deny - steps_closed`) also stay out of
+--    the share, which is NULL when no step is counted. A step denied by two
+--    rules counts under both. `sample_hashes` is up to ten command hashes
+--    to inspect.
 --    There is no workaround column: the workaround signal (addendum item 2)
 --    is not recorded yet.
 WITH bash AS (
@@ -580,8 +583,9 @@ step_outcomes AS (
            count() AS steps_with_deny,
            countIf(c.result != '') AS steps_closed,
            countIf(c.result = 'interrupted_by_roll') AS steps_rolled,
-           countIf(c.result != '' AND c.result != 'interrupted_by_roll') AS steps_counted,
-           countIf(c.result = 'failure') AS steps_failed
+           countIf(c.result = 'interrupted_by_host_loss') AS steps_host_lost,
+           countIf(c.result IN ('failure', 'process_lost')) AS steps_failed,
+           countIf(c.result = 'success') + steps_failed AS steps_counted
     FROM denied_steps AS d
     LEFT JOIN step_close AS c ON d.trace_id = c.trace_id AND d.sweep_id = c.sweep_id
     GROUP BY week, rule
@@ -597,14 +601,15 @@ SELECT week,
        coalesce(o.steps_with_deny, 0) AS steps_with_deny,
        coalesce(o.steps_closed, 0) AS steps_closed,
        coalesce(o.steps_rolled, 0) AS steps_rolled,
+       coalesce(o.steps_host_lost, 0) AS steps_host_lost,
        coalesce(o.steps_counted, 0) AS steps_counted,
        coalesce(o.steps_failed, 0) AS steps_failed,
        round(coalesce(o.steps_failed, 0) / nullIf(o.steps_counted, 0), 3) AS failed_share,
        arraySort(groupUniqArray(10)(command_sha)) AS sample_hashes
 FROM bash
 LEFT JOIN step_outcomes AS o ON bash.week = o.week AND bash.rule = o.rule
-GROUP BY week, rule, o.steps_with_deny, o.steps_closed, o.steps_rolled, o.steps_counted,
-         o.steps_failed
+GROUP BY week, rule, o.steps_with_deny, o.steps_closed, o.steps_rolled, o.steps_host_lost,
+         o.steps_counted, o.steps_failed
 ORDER BY week, fires DESC, rule;
 
 -- 10. Rust rules per week (addendum item 4, the shadow side): for each rule
