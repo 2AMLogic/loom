@@ -34,12 +34,8 @@ use regex::Regex;
 /// which rows were produced under which policy.
 pub const POLICY: &str = "producer/v2";
 
-/// One redaction class: a pattern and what a match is replaced with — the
-/// marker, optionally wrapped in captured context the class keeps
-/// (`url-userinfo` replaces the password alone). The marker text is part of
-/// the contract — a consumer may key on it, and the gateway's patterns
-/// deliberately cannot match a marker (none contains `[`), so a
-/// doubly-scrubbed body is stable rather than progressively mangled.
+/// One redaction class and its replacement, which may preserve captured text.
+/// Reapplying the classes to their output must leave it unchanged.
 struct Class {
     pattern: Regex,
     marker: &'static str,
@@ -78,28 +74,17 @@ pub const SESSION_OUTPUT_SCRUB_CLASSES: &[&str] = &[
 fn classes() -> &'static [Class] {
     static CLASSES: OnceLock<Vec<Class>> = OnceLock::new();
     CLASSES.get_or_init(|| {
-        // Mirrors the `ci.job.log` class set in
-        // `defaults/observability/collector/config.yaml`, in the same order:
-        // the most specific token shapes first, so a generic
-        // `key: <value>` rule cannot swallow a shape a precise rule would have
-        // labelled better. Every replacement excludes `[` from its value class
-        // so an earlier marker is never re-redacted.
+        // Specific token shapes precede the generic credential class so the
+        // exported marker identifies the kind of secret where possible.
         let specs: &[(&str, &str)] = &[
             (r#"(?i)authorization["' ]*[:=][^\n]*"#, "[REDACTED:authorization]"),
-            // #17521: the password of `scheme://user:password@host`, on any
-            // host shape. It runs ahead of the token classes and `email` on
-            // purpose. A token in the userinfo (`https://<pat>:<pw>@…`) must
-            // be scrubbed as a password before the token class replaces it
-            // with a marker no later class may match, or the password beside
-            // that marker survives. On a dotted host, `email` would otherwise
-            // take `pw@db.example.com` for an address — the password and the
-            // host together, under the wrong label; on a single-label host it
-            // needs a dot that is not there, and the password survived
-            // verbatim. Only the password is replaced, so the scheme, user,
-            // host, port and path stay readable.
+            // Match only the authority. A v1 producer may have replaced a
+            // token within the username with a marker that contains a colon.
+            // Preserve it as part of the username. Replacing an already
+            // masked password writes the same marker on a second pass.
             (
-                r#"(?i)([a-z][a-z0-9+.-]*://[^\s/:@"'()\[\]]*:)[^\s/@"'()\[?#]+(@)"#,
-                "${1}[REDACTED:url-userinfo]${2}",
+                r#"(?i)([a-z][a-z0-9+.-]*://(?:[^\s/:@?#"<>\[\]]|\[REDACTED:[a-z0-9-]+\])*:)[^\s/@?#"<>]+@"#,
+                "${1}[REDACTED:url-userinfo]@",
             ),
             (r"(?i)bearer\s+[A-Za-z0-9._~+/-]{16,}=*", "[REDACTED:bearer-token]"),
             (r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED:github-token]"),
@@ -134,8 +119,11 @@ fn classes() -> &'static [Class] {
                 r#"(?:^|[\s"'=:;,(])(?:/harness-ops|/2am-logic)(?:/[A-Za-z0-9._*-]+)+"#,
                 "[REDACTED:ssm-path]",
             ),
+            // A URL-valued credential owns the whole URL, including IPv6
+            // brackets, embedded markers and query parameters. Respect the
+            // opening quote so an adjacent field survives the replacement.
             (
-                r#"(?i)(?:password|passwd|secret|token|api[_-]?key)["' ]*[:=]["' ]*[^\s"'&\[]{6,}"#,
+                r#"(?i)(?:password|passwd|secret|token|api[_-]?key)["' ]*[:=] *(?:'[a-z][a-z0-9+.-]*://[^\s']+|"?[a-z][a-z0-9+.-]*://[^\s"<>]+|["' ]*[^\s"'&\[]{6,})"#,
                 "[REDACTED:credential]",
             ),
             // Not in the CI set, and specific to this kind: an agent session
@@ -353,11 +341,7 @@ mod tests {
     }
 
     #[test]
-    fn a_token_in_the_userinfo_is_scrubbed_as_a_password_first() {
-        // Order is load-bearing: with `github-token` first, its marker would
-        // stand where the user was, no later class may match a marker, and the
-        // password beside it would survive. The token is assembled at run time
-        // like the AWS fixture in `collector_fanout`, so no scanner sees one.
+    fn a_token_shaped_username_and_its_password_are_both_scrubbed() {
         let token = concat!("ghp_", "abcdefghijklmnopqrstuvwxyz012345");
         assert_eq!(
             scrub(&format!("https://{token}:hunter2hunter2@github.com/o/r")),

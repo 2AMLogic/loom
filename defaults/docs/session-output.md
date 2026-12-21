@@ -57,6 +57,8 @@ relaxes any of them.
    (`[REDACTED:url-userinfo]`; the scheme, user, host, port and path stay
    readable) — a single-label host such as `localhost` gives the email class
    no dot to require, so the password used to survive verbatim.
+   If the URL itself is a credential field's value, as in
+   `password=<URL>`, the scrubber masks the whole field.
 3. **OTLP only.** The kind is declared an OTLP log (`otlp: Logs`) in the registry
    ([`telemetry/kinds.rs`](https://github.com/2AMLogic/loom/blob/main/loom-daemon/src/telemetry/kinds.rs)), so the
    native HTTPS `/ingest` backend — the managed-cloud sink, removed in #12813 —

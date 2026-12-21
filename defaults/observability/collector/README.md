@@ -530,9 +530,10 @@ compares class names, order and scope guard with
 `session_output_url_passwords_are_scrubbed_at_the_gateway` (Docker, `--ignored`)
 posts a raw body carrying a `scheme://user:password@host` URL on a single-label
 and a dotted host, with and without a port, plus the same body after the
-producer's own scrub. At both sinks the raw body must arrive with the password
-replaced by `[REDACTED:url-userinfo]` and everything else in the line intact,
-and the producer-scrubbed body byte-identical to what was sent. A stage that
+producer's own scrub. Both sinks must receive the expected body. This includes
+a v1 producer's masked username beside a password that still needs redaction,
+a URL-valued credential field that must be masked in full, and a v2 producer's
+output that must pass through byte-for-byte. A stage that
 lists a pattern which never matches fails here, not in the name comparison —
 and so does a `${N}` capture reference that is not written `$${N}`, since the
 collector expands `${…}` in every config value as an environment variable

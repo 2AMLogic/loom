@@ -264,11 +264,7 @@ fn serde_json_escape(text: &str) -> String {
         .collect()
 }
 
-/// One `(body as it reaches the gateway, body the gateway must export)` pair
-/// for the #17521 URL-password contract. The first four are the password on a
-/// single-label and a dotted host, each with and without a port; the last
-/// pair sits beside them to show the classes around `url-userinfo` still do
-/// their own job. Every value is synthetic.
+/// Synthetic (input, exported body) pairs shared by the producer and gateway.
 const SESSION_OUTPUT_URL_FIXTURE: &[(&str, &str)] = &[
     (
         "x postgres://u:pw123456@localhost:5432/db y",
@@ -290,6 +286,33 @@ const SESSION_OUTPUT_URL_FIXTURE: &[(&str, &str)] = &[
         "mail someone@example.com or read postgres://localhost:5432/db",
         "mail [REDACTED:email] or read postgres://localhost:5432/db",
     ),
+    (
+        "before password=postgres://u:pw123456@localhost/private-link after",
+        "before [REDACTED:credential] after",
+    ),
+    (
+        "before password=\"postgres://o'neil:pw123456@[::1]/private-link?a=1&b=2\" after",
+        "before [REDACTED:credential]\" after",
+    ),
+    (
+        "password='postgres://u:pw123456@localhost/private-link',mode='read'",
+        "[REDACTED:credential]',mode='read'",
+    ),
+    (
+        "postgres://o'n(e)il:p'ass(word):123@localhost/db",
+        "postgres://o'n(e)il:[REDACTED:url-userinfo]@localhost/db",
+    ),
+    // A v1 producer has already scrubbed a token in the username. The
+    // gateway must preserve that marker and redact the adjacent password.
+    (
+        "https://[REDACTED:github-token]:pw123456@localhost/private",
+        "https://[REDACTED:github-token]:[REDACTED:url-userinfo]@localhost/private",
+    ),
+    (
+        "https://example.org?filter=tag:release@local",
+        "https://example.org?filter=tag:release@local",
+    ),
+    ("https://example.org#tag:release@local", "https://example.org#tag:release@local"),
 ];
 
 /// A `session.output` OTLP logs batch with one record per `body`. The
@@ -760,23 +783,21 @@ fn gateway_scrubs_exactly_the_declared_session_output_classes() {
     );
     // A class may need more than one pattern, so consecutive repeats
     // collapse; the class ORDER is load-bearing and compared exactly.
-    let mut classes: Vec<String> = Vec::new();
+    let mut classes = Vec::new();
     for statement in &statements {
-        let start = statement
-            .find("[REDACTED:")
-            .expect("every body rewrite replaces with a [REDACTED:<class>] marker");
-        let end = statement[start..].find(']').expect("a closed marker") + start;
-        let class = statement[start + "[REDACTED:".len()..end].to_string();
-        if classes.last() != Some(&class) {
-            classes.push(class);
-        }
+        // A pattern can also mention a marker from a previous producer.
+        let (_, replacement) = statement
+            .rsplit_once(r#"", ""#)
+            .expect("replacement argument");
+        let (_, marker) = replacement
+            .split_once("[REDACTED:")
+            .expect("replacement marker");
+        let (class, _) = marker.split_once(']').expect("a closed marker");
+        classes.push(class);
     }
+    classes.dedup();
     assert_eq!(
-        classes,
-        SESSION_OUTPUT_SCRUB_CLASSES
-            .iter()
-            .map(|c| (*c).to_string())
-            .collect::<Vec<String>>(),
+        classes, SESSION_OUTPUT_SCRUB_CLASSES,
         "the collector's session.output scrub classes and SESSION_OUTPUT_SCRUB_CLASSES disagree"
     );
 
@@ -873,14 +894,10 @@ fn session_output_url_passwords_are_scrubbed_at_the_gateway() {
             "{sink}: a URL password survived the gateway: {data}"
         );
         for (index, (_, expected)) in SESSION_OUTPUT_URL_FIXTURE.iter().enumerate() {
-            assert!(
-                data.contains(&format!("raw-{index} {expected}")),
-                "{sink}: the gateway did not rewrite a raw body to {expected}: {data}"
-            );
-            assert!(
-                data.contains(&format!("producer-{index} {expected}")),
-                "{sink}: a producer-scrubbed body was not forwarded as written: {data}"
-            );
+            for source in ["raw", "producer"] {
+                let body = serde_json::to_string(&format!("{source}-{index} {expected}")).unwrap();
+                assert!(data.contains(&body), "{sink}: missing complete body {body}: {data}");
+            }
         }
     }
 }
