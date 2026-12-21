@@ -37,7 +37,9 @@ pub mod effort_source {
 /// own origin; nothing defaults to [`Self::Operator`]. An IPC request that
 /// does not say (a legacy client) records [`Self::Unknown`], counted and
 /// never guessed. A value this daemon does not know (a newer client) also
-/// reads as `unknown` rather than refusing the dispatch.
+/// reads as `unknown` rather than refusing the dispatch. So does
+/// `epic_supervisor`, a retired value (#11911): the epic supervisor no longer
+/// dispatches sweeps, and a record an older daemon wrote still parses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DispatchOrigin {
@@ -46,8 +48,6 @@ pub enum DispatchOrigin {
     Operator,
     /// The daemon's autonomous work finder picked the issue.
     WorkFinder,
-    /// The epic supervisor dispatched the next phase.
-    EpicSupervisor,
     /// A registry watchdog re-dispatched after a stall or early exit.
     Watchdog,
     /// The reaper resumed a crashed sweep from its checkpoint.
@@ -64,7 +64,6 @@ impl DispatchOrigin {
         match self {
             Self::Operator => "operator",
             Self::WorkFinder => "work_finder",
-            Self::EpicSupervisor => "epic_supervisor",
             Self::Watchdog => "watchdog",
             Self::ReaperRetry => "reaper_retry",
             Self::Unknown => "unknown",
@@ -182,7 +181,31 @@ pub struct SweepStartFacts {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::SWEEP_START_FACT_LOG_ATTRIBUTE_KEYS;
+    use super::{DispatchOrigin, SWEEP_START_FACT_LOG_ATTRIBUTE_KEYS};
+
+    /// #11911: the epic supervisor's origin is retired with its sweep
+    /// dispatch. A value an older daemon journalled, or an older client sends,
+    /// still parses, and reads as `unknown`; it is never written again.
+    #[test]
+    fn the_retired_epic_supervisor_origin_reads_as_unknown() {
+        let parsed: DispatchOrigin =
+            serde_json::from_str(r#""epic_supervisor""#).expect("a retired origin must parse");
+        assert_eq!(parsed, DispatchOrigin::Unknown);
+        assert_eq!(parsed.as_str(), "unknown");
+        for live in [
+            DispatchOrigin::Operator,
+            DispatchOrigin::WorkFinder,
+            DispatchOrigin::Watchdog,
+            DispatchOrigin::ReaperRetry,
+            DispatchOrigin::Unknown,
+        ] {
+            assert_ne!(live.as_str(), "epic_supervisor");
+            let wire = serde_json::to_string(&live).expect("serialize");
+            assert_eq!(wire, format!("\"{}\"", live.as_str()), "{live:?}");
+            let back: DispatchOrigin = serde_json::from_str(&wire).expect("round trip");
+            assert_eq!(back, live);
+        }
+    }
 
     #[test]
     fn collector_keeps_every_sweep_start_fact_attribute() {

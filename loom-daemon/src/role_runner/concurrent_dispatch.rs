@@ -104,7 +104,9 @@ pub const GUIDE_QUEUE_LABELS: &[&str] =
 /// - `hermit`: deliberately ungated — `hermit.md` and `hermit-patterns.md`
 ///   have no pre-launch forge-state queue or proposal-backlog cap; its early
 ///   exit is a post-inspection judgment on sampled code.
-/// - `curator`, `auditor`: ungated here (gated optionally by `triggers`).
+/// - `auditor`: ungated here (gated optionally by `triggers`).
+/// - `curator`: ungated, and without a trigger since #11911; it runs as a
+///   work-finder step, not on this loop.
 #[must_use]
 pub fn work_queue_labels(role: &str) -> Option<&'static [&'static str]> {
     match role {
@@ -814,7 +816,7 @@ pub struct RoleDispatcher {
     /// The Doctor-queue read and stale-verdict guard an assigned lane uses
     /// (#10632).
     lane_probe: lanes::LaneProbe,
-    /// The curator/auditor/guide event-trigger probe and ledger (#10816).
+    /// The auditor/guide event-trigger probe and ledger (#10816).
     trigger_probe: triggers::TriggerProbe,
     trigger_ledger: &'static triggers::TriggerLedger,
     in_flight: JoinSet<FinishedRun>,
@@ -1012,9 +1014,6 @@ impl RoleDispatcher {
         let start = self.rotation_start(&roots);
         let mut order: VecDeque<(usize, PathBuf)> = roots.into_iter().enumerate().collect();
         order.rotate_left(start);
-        if self.spec.name == "curator" {
-            self.order_by_untriaged(&mut order);
-        }
         // A new tick replaces whatever the previous one left undecided.
         self.resume_requested = false;
         let report = self.walk(order, in_progress);
@@ -1040,28 +1039,6 @@ impl RoleDispatcher {
                 crate::role_tick_telemetry::deferred::emit_deferred(root, role, kind);
             }
         });
-    }
-
-    /// Curator demand axis (#9000): among roots with a last-known untriaged
-    /// count, visit the largest backlog first. The observed roots are
-    /// re-sorted within the slots they already occupy, so unobserved roots keep
-    /// their round-robin position and a failing listing never starves a root.
-    /// Counts exist only when `eventTriggers` is on, so otherwise this is a
-    /// no-op.
-    fn order_by_untriaged(&self, order: &mut VecDeque<(usize, PathBuf)>) {
-        let mut slots: Vec<usize> = Vec::new();
-        let mut observed: Vec<((usize, PathBuf), usize)> = Vec::new();
-        for (slot, entry) in order.iter().enumerate() {
-            if let Some(n) = self.trigger_ledger.last_untriaged(&entry.1) {
-                slots.push(slot);
-                observed.push((entry.clone(), n));
-            }
-        }
-        // Stable: equal counts keep round-robin order.
-        observed.sort_by_key(|o| std::cmp::Reverse(o.1));
-        for (slot, (entry, _)) in slots.into_iter().zip(observed) {
-            order[slot] = entry;
-        }
     }
 
     /// Resume this tick's deferred roots after a run returned

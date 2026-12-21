@@ -322,7 +322,7 @@ Derived from the shipped default cadences, **not measured on a live fleet**:
 | architect | 3600 s | up to 24 |
 
 The cadences above are the defaults with `autonomous.roleRunner.eventTriggers.enabled` off
-and demand-weighted width at its defaults. Turning event triggers on lowers curator, auditor
+and demand-weighted width at its defaults. Turning event triggers on lowers auditor
 and guide record volume (a quiet role launches only on a new input, or at `maxQuietSecs`),
 and `demandWidth` can run several judge, doctor or champion lanes at once, which raises it.
 The figures below do not model either.

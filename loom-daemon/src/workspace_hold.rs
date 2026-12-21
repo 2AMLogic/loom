@@ -16,7 +16,7 @@
 //!
 //! | Path | Where it is refused |
 //! |---|---|
-//! | Sweeps: work finder, IPC/MCP `DispatchSweep`, epic child sweeps, watchdog re-dispatch, crash resume | [`guard`], in the registry (issue and PR-set dispatch) |
+//! | Sweeps: work finder, IPC/MCP `DispatchSweep`, watchdog re-dispatch, crash resume | [`guard`], in the registry (issue and PR-set dispatch) |
 //! | Work-finder selection, the red-main fix lane, the pre-flight recovery probe | the per-root pre-filter (`work_finder::pool_preflight`) |
 //! | Role runner, interval ticks | [`filter_held`] |
 //! | Role runner, idle-edge (`onIdle`) runs | [`refuse_role_start`] |

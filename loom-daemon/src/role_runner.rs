@@ -1395,9 +1395,6 @@ pub struct RoleRunnerConfig {
     /// fleet host where the roots disagree, the effective ceiling for a given
     /// tick is that root's own — the tighter root simply refuses sooner.
     pub max_concurrent: Option<usize>,
-    /// `autonomous.roleRunner.championMode` (#11859), retired by #11909:
-    /// parsed only to warn. Champion always runs non-item ([`champion_mode`]).
-    pub champion_mode: Option<champion_mode::ChampionMode>,
 }
 
 /// Hand-rolled duration-string parser for
@@ -1536,6 +1533,8 @@ pub fn read_role_runner_config(repo_root: &Path) -> RoleRunnerConfig {
     let (effort, role_efforts) = model_resolution::parse_effort_config(block);
     // `serviceTier` / `roleServiceTiers` (#14454) — same contract, same module.
     let (service_tier, role_service_tiers) = model_resolution::parse_service_tier_config(block);
+    // `championMode` (#11859) has no modes left (#11911): parsed only to warn.
+    champion_mode::warn_retired_champion_mode(block);
 
     RoleRunnerConfig {
         enabled: block.get("enabled").and_then(serde_json::Value::as_bool),
@@ -1573,7 +1572,6 @@ pub fn read_role_runner_config(repo_root: &Path) -> RoleRunnerConfig {
             .and_then(serde_json::Value::as_u64)
             .filter(|&n| n > 0)
             .and_then(|n| usize::try_from(n).ok()),
-        champion_mode: champion_mode::parse_champion_mode(block),
     }
 }
 
@@ -3903,7 +3901,7 @@ pub mod concurrent_dispatch;
 // `role_runner/demand.rs`.
 pub mod demand;
 
-// Event-driven curator/auditor/guide triggers (#10816) — see
+// Event-driven auditor/guide triggers (#10816) — see
 // `role_runner/triggers.rs`.
 pub mod triggers;
 

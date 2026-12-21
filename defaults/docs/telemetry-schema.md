@@ -385,10 +385,13 @@ unknown, never guessed. They come from the dispatch itself, with no forge read.
   |---|---|
   | `operator` | `loom-daemon dispatch`, the `dispatch_sweep` MCP tool, Safehouse ChatOps `dispatch` |
   | `work_finder` | the autonomous work finder |
-  | `epic_supervisor` | the epic supervisor's next-phase dispatch |
   | `watchdog` | a registry watchdog re-dispatch (startup, mid-build death, review stall) |
   | `reaper_retry` | the reaper's resume of a crashed sweep |
   | `unknown` | an IPC `DispatchSweep` request that did not name an origin (a legacy client), or named one this daemon does not know |
+
+  `epic_supervisor` was a value until #11911, when the epic supervisor
+  stopped dispatching sweeps; it is never written now, and a record that
+  carries it reads as `unknown`.
 
   Every production dispatch path names its origin; none defaults to
   `operator`. The origin on an IPC request is what the client says (telemetry,

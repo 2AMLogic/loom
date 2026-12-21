@@ -2117,26 +2117,26 @@ fn review_stall_watchdog_restarts_stalled_sweep_once_then_gives_up() {
     let _ = reg.cancel(&second_id, Duration::from_secs(2));
 }
 
-// --- review_stall_watchdog_once: open-linked-PR handoff (Issue #7649) ---
+// --- review_stall_watchdog_once: an open linked PR (#7649, retired by #11911) ---
 
-/// Core acceptance criterion: a review-stalled sweep whose issue already
-/// has a CONFIRMED open linked PR converts its recovery to
-/// `SweepKind::PrSet` instead of restarting `Issue` work — no second
-/// Builder/Curator spawn, the issue's own worktree (and any uncommitted
-/// bytes in it) is left completely untouched, and the returned/dispatched
-/// kind is `PrSet`, not `Issue`.
+/// #11911: a review-stalled sweep whose issue already has a CONFIRMED open
+/// linked PR is cancelled and nothing is dispatched in its place. The
+/// Issue-keyed recovery is refused by the open-PR guard, and the daemon no
+/// longer converts that refusal into a `/loom:sweep --prs` (`PrSet`, #7649):
+/// the PR is the work finder's to draw as a step. No sweep of any kind is
+/// running afterwards, no PR lock is taken, and the issue's own worktree (and
+/// any uncommitted bytes in it) is left completely untouched.
 #[test]
 #[serial]
-fn review_stall_watchdog_converts_open_pr_recovery_to_prset() {
+fn review_stall_watchdog_leaves_an_open_pr_to_the_step_engine() {
     let tmp = tempdir().unwrap();
     let ws = tmp.path();
     std::env::set_var("LOOM_REPO", "rjwalters/loom");
     let (mut reg, gh_log) = open_pr_review_stall_registry(ws, "9200", 0);
 
     // 1. Dispatch a sweep for issue 9100 and mark it past startup with a
-    //    worktree carrying uncommitted bytes — the recovery conversion
-    //    below must leave this file untouched (never clean/reset the
-    //    worktree, per the issue's explicit constraint).
+    //    worktree carrying uncommitted bytes — the refused recovery below
+    //    must leave this file untouched (never clean/reset the worktree).
     let out = reg
         .dispatch(&SweepKind::Issue(9100), None, None, None, None)
         .unwrap();
@@ -2153,33 +2153,56 @@ fn review_stall_watchdog_converts_open_pr_recovery_to_prset() {
     );
 
     // 3. Zero timeout forces the stall verdict. The Issue-keyed recovery
-    //    re-dispatch hits the real #4123 open-PR guard (PR #9200 is
-    //    open) and is refused — the fix converts that refusal into a
-    //    `PrSet([9200])` dispatch instead of stranding the recovery.
+    //    re-dispatch hits the real #4123 open-PR guard (PR #9200 is open)
+    //    and is refused. That is the end of it: nothing was restarted.
     let restarts = reg.review_stall_watchdog_once(Duration::ZERO);
-    assert_eq!(restarts, 1, "the conversion counts as one recovered sweep");
+    assert_eq!(restarts, 0, "a refused recovery restarts nothing");
 
-    // No Issue-kind sweep for 9100 is running — no Builder/Curator was
-    // re-spawned for it.
+    // The stalled sweep was cancelled, and no sweep of ANY kind replaced it:
+    // not an Issue re-run, and not a PR-set sweep for its PR.
     assert!(
         running_issue_sweep_id(&reg, 9100).is_none(),
         "the Issue-keyed recovery must not run — its open PR already exists"
     );
-    // A PrSet([9200]) sweep IS running — Judge/Doctor -> Merge picks up
-    // the existing PR directly.
-    let prset_id = running_prset_sweep_id(&reg, &[9200])
-        .expect("the recovery must convert to a PrSet([9200]) dispatch");
+    assert!(
+        running_prset_sweep_id(&reg, &[9200]).is_none(),
+        "the daemon must not start a PR-set sweep for the open PR (#11911)"
+    );
+    assert!(
+        reg.entries
+            .values()
+            .all(|i| !matches!(i.kind, SweepKind::PrSet(_))),
+        "no PrSet entry of any state may exist"
+    );
+    assert!(
+        reg.entries
+            .values()
+            .all(|i| !matches!(i.state, SweepState::Running)),
+        "nothing is left running: {:?}",
+        reg.entries
+            .values()
+            .map(|i| (&i.kind, &i.state))
+            .collect::<Vec<_>>()
+    );
+    assert!(reg.children.is_empty(), "no child process was spawned in its place");
+    // The PR was never claimed by this daemon: it stays free for the step
+    // that draws it.
+    assert!(
+        !reg.config.locks_dir().join("pr-9200").exists(),
+        "no PR claim lock may be taken for PR #9200"
+    );
 
     // Bounded retry bookkeeping unchanged: the single allowed attempt for
-    // issue 9100 is consumed exactly like an ordinary Issue-kind restart.
+    // issue 9100 is consumed, so a later tick cannot loop on it.
     assert!(reg.review_stall_retried.contains(&9100), "issue marked retried (bounded)");
+    assert_eq!(reg.review_stall_watchdog_once(Duration::ZERO), 0, "nothing left to act on");
 
     // The worktree — and its uncommitted bytes — must be completely
     // untouched: no clean, no reset.
     assert_eq!(
         std::fs::read_to_string(wt.join("dirty.txt")).unwrap(),
         "uncommitted Builder output\n",
-        "the PrSet conversion must never touch the issue's worktree"
+        "a refused recovery must never touch the issue's worktree"
     );
 
     // `cancel()` left the issue at loom:building (its PR is open, #11852 —
@@ -2205,8 +2228,6 @@ fn review_stall_watchdog_converts_open_pr_recovery_to_prset() {
              recovery; got: {calls:?}"
     );
 
-    // Cleanup: cancel the lingering PrSet child + release its PR lock.
-    let _ = reg.cancel(&prset_id, Duration::from_secs(2));
     std::env::remove_var("LOOM_REPO");
 }
 
@@ -2231,36 +2252,34 @@ fn review_stall_watchdog_retains_issue_recovery_when_no_linked_pr() {
     std::fs::create_dir_all(&wt).unwrap();
 
     let restarts = reg.review_stall_watchdog_once(Duration::ZERO);
-    assert_eq!(restarts, 1, "an ordinary Issue-keyed restart, unconverted");
+    assert_eq!(restarts, 1, "an ordinary Issue-keyed restart");
     let second_id = running_issue_sweep_id(&reg, 9101)
         .expect("no open PR ⇒ the Issue recovery must proceed normally");
     assert!(
         reg.entries
             .values()
             .all(|i| !matches!(i.kind, SweepKind::PrSet(_))),
-        "no PrSet conversion should ever happen when there is no open linked PR"
+        "no PrSet sweep is ever started by the watchdog"
     );
 
     let _ = reg.cancel(&second_id, Duration::from_secs(2));
     std::env::remove_var("LOOM_REPO");
 }
 
-/// A live peer sweep already owns the PR-set claim lock for the open
-/// linked PR (the "existing PR owner deduplicates" acceptance criterion):
-/// the conversion attempt must fail closed (PR lock collision), never
-/// invent a duplicate PrSet sweep, and must not panic or otherwise crash
-/// the watchdog tick — the issue is simply left recoverable for the next
-/// pass (bounded: the single retry for THIS issue is still consumed, so
-/// it does not loop).
+/// A live peer (an attended `/loom:sweep --prs`, or a step) already owns the
+/// claim lock for the open linked PR. The watchdog never touches that lock
+/// (#11911): the refused recovery restarts nothing, the peer keeps its claim,
+/// and the single retry for THIS issue is still consumed, so it does not
+/// loop.
 #[test]
 #[serial]
-fn review_stall_watchdog_prset_conversion_dedupes_against_existing_pr_owner() {
+fn review_stall_watchdog_never_touches_a_peers_pr_lock() {
     let tmp = tempdir().unwrap();
     let ws = tmp.path();
     std::env::set_var("LOOM_REPO", "rjwalters/loom");
     let (mut reg, _gh_log) = open_pr_review_stall_registry(ws, "9300", 0);
 
-    // A peer sweep already holds PR #9300's claim lock.
+    // A peer already holds PR #9300's claim lock.
     reg.acquire_pr_lock(9300, "peer-sweep-already-running")
         .unwrap();
 
@@ -2271,36 +2290,41 @@ fn review_stall_watchdog_prset_conversion_dedupes_against_existing_pr_owner() {
     let wt = ws.join(".loom").join("worktrees").join("issue-9102");
     std::fs::create_dir_all(&wt).unwrap();
 
-    // The conversion is attempted but the PR lock collision refuses it —
-    // no sweep recovered this tick, and no duplicate PrSet spawned.
     let restarts = reg.review_stall_watchdog_once(Duration::ZERO);
-    assert_eq!(restarts, 0, "a PR-lock collision must not be counted as a recovery");
+    assert_eq!(restarts, 0, "a refused recovery restarts nothing");
     assert!(
         running_issue_sweep_id(&reg, 9102).is_none(),
         "no Issue-keyed sweep should be running either — the guard still refuses it"
     );
     assert!(
         running_prset_sweep_id(&reg, &[9300]).is_none(),
-        "must not spawn a duplicate PrSet sweep for a PR another sweep already owns"
+        "must not spawn a PR-set sweep for a PR another sweep already owns"
     );
-    // Bounded: the single retry is still consumed even though the
-    // conversion attempt itself failed, so this issue never loops.
+    // Bounded: the single retry is consumed, so this issue never loops.
     assert!(reg.review_stall_retried.contains(&9102));
 
-    // Cleanup: release the peer's lock.
-    let _ = reg.release_pr_lock_owned(9300, "peer-sweep-already-running");
+    // The peer's lock is still there and still the peer's: it releases under
+    // the peer's own id (a lock some other sweep had taken over would answer
+    // `Superseded`).
+    assert!(reg.config.locks_dir().join("pr-9300").exists(), "the peer's lock survives");
+    assert!(
+        matches!(
+            reg.release_pr_lock_owned(9300, "peer-sweep-already-running"),
+            crate::sweep_registry::LockReleaseOutcome::Released
+        ),
+        "the peer still owns PR #9300's lock"
+    );
     std::env::remove_var("LOOM_REPO");
 }
 
 /// An ambiguous/failed open-PR probe (a `gh api graphql` outage) must
 /// never be misread as a confirmed open PR — `dispatch()`'s guard already
 /// fails OPEN in that case (proceeding with the ordinary Issue-keyed
-/// dispatch, unchanged pre-#7649 behavior), so the conversion path here
-/// is never even reached; a `downcast_ref` on a generic dispatch error
-/// must not accidentally match.
+/// dispatch), so the recovery restarts the sweep; a `downcast_ref` on a
+/// generic dispatch error must not accidentally match.
 #[test]
 #[serial]
-fn review_stall_watchdog_probe_failure_never_triggers_prset_conversion() {
+fn review_stall_watchdog_probe_failure_fails_open_to_the_issue_recovery() {
     let tmp = tempdir().unwrap();
     let ws = tmp.path();
     std::env::set_var("LOOM_REPO", "rjwalters/loom");
@@ -2318,12 +2342,12 @@ fn review_stall_watchdog_probe_failure_never_triggers_prset_conversion() {
     let restarts = reg.review_stall_watchdog_once(Duration::ZERO);
     assert_eq!(restarts, 1, "a probe failure fails OPEN to the ordinary Issue recovery");
     let second_id = running_issue_sweep_id(&reg, 9103)
-        .expect("an ambiguous probe must never select an invented PR or convert to PrSet");
+        .expect("an ambiguous probe must never block the ordinary Issue recovery");
     assert!(
         reg.entries
             .values()
             .all(|i| !matches!(i.kind, SweepKind::PrSet(_))),
-        "no PrSet conversion may happen on a probe failure"
+        "no PrSet sweep may be started on a probe failure"
     );
 
     let _ = reg.cancel(&second_id, Duration::from_secs(2));
@@ -2331,10 +2355,9 @@ fn review_stall_watchdog_probe_failure_never_triggers_prset_conversion() {
 }
 
 /// A sweep this daemon instance cannot actually cancel — no retained
-/// `Child` handle survives to signal — must never reach either dispatch
-/// call (the ordinary Issue path or the new PrSet-conversion path), so it
-/// cannot spuriously dispatch a replacement for a sweep that was never
-/// actually torn down.
+/// `Child` handle survives to signal — must never reach the recovery
+/// dispatch, so it cannot spuriously dispatch a replacement for a sweep that
+/// was never actually torn down.
 ///
 /// `cancel()`'s only error path (`begin_cancel`'s "unknown sweep_id") is
 /// unreachable here: the candidate snapshot and `cancel()`'s own lookup

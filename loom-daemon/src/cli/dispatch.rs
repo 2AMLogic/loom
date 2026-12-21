@@ -1,4 +1,10 @@
 //! `loom-daemon dispatch` handler (Issue #4712 — split out of `main.rs`).
+//!
+//! `DispatchSweep` is kept for attended callers only (#11911): this command
+//! and the `dispatch_sweep` MCP tool behind attended `/loom:sweep` and
+//! `/loom:loom`. No daemon loop sends it; the work finder spawns steps
+//! (#11909), so the daemon runs a `/loom:sweep` only when one of these
+//! callers asks.
 
 use anyhow::Result;
 use serde::Deserialize;

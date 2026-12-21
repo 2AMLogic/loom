@@ -386,8 +386,9 @@ impl SweepRegistry {
         // #11429: a `landed` outcome on this host's journal refuses as
         //     `already_landed`. It runs after 2.6, so an issue whose PR is
         //     still open gets `OpenPrDispatchError` first, which the
-        //     review-stall watchdog converts to a PrSet dispatch (#7649). A
-        //     crash resume of the issue's own sweep is exempt.
+        //     review-stall watchdog reads as "leave the PR to the step
+        //     engine" (#11911). A crash resume of the issue's own sweep is
+        //     exempt.
         if resume_bypass_pr.is_none() {
             // Lock-free (#9573): `journal_repo_slug` may resolve the repo over `gh`.
             let refusal = acc.unlocked(|r| r.recent_landing_refusal(issue_number, Utc::now()));
