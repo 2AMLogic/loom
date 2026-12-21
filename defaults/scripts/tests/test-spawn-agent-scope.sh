@@ -118,6 +118,11 @@ cat >"$T/bin/codex" <<'MOCK'
 #!/usr/bin/env bash
 cat >/dev/null
 echo "codex scope=${STUB_SCOPE_DESCRIPTION:-unscoped}" >>"$CODEX_SCOPE_LOG"
+echo "codex-sub $1 $2" >>"$CODEX_SCOPE_LOG"
+case "$1 $2" in
+    "login status") echo "Logged in using ChatGPT"; exit 0 ;;
+    "debug models") echo '{"models":[{"slug":"gpt-test"}]}'; exit 0 ;;
+esac
 echo "final message"
 exit "${MOCK_RC:-0}"
 MOCK
@@ -414,6 +419,17 @@ for tool in tee grep tail agent-resume codex-sandbox-noop; do
 done
 
 # The capture stage propagates the CLI status through the scope.
+# A pinned model with a cold catalog cache makes the launcher call
+# `codex login status` and `codex debug models` BEFORE the final command: all
+# three must run inside the step's scope (#16311 review).
+rm -f "$T"/fake-home/.codex/.loom-model-catalog.txt
+codex_run 0 hi LOOM_SYSTEMD_FORCE=1 STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_MODEL=gpt-test
+if grep -qx 'codex-sub login status' "$CODEX_SCOPE_LOG" && grep -qx 'codex-sub debug models' "$CODEX_SCOPE_LOG" \
+    && ! grep -qx 'codex scope=unscoped' "$CODEX_SCOPE_LOG" \
+    && [[ "$(grep -cx 'codex scope=Loom agent' "$CODEX_SCOPE_LOG")" == 3 ]]; then
+    ok "pinned model, cold cache: login-status and catalog probes run in the scope, like codex exec"
+else bad "codex probes scope: $(cat "$CODEX_SCOPE_LOG") err=$SPAWN_ERR"; fi
+
 codex_run 1 hi LOOM_SYSTEMD_FORCE=1 STUB_MEM_OUT=4096 STUB_MEM_RC=0
 if [[ "$SPAWN_RC" == "1" && "$SPAWN_OUT" == *"final message"* ]]; then ok "codex's own non-zero exit code passes through the wrap"; else bad "exit passthrough: rc=$SPAWN_RC"; fi
 

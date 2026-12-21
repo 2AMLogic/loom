@@ -1020,6 +1020,48 @@ CODEX_DROPPED_MODEL=""
 # profile is exactly the host-side CODEX_HOME access the ownership rule
 # forbids, and it would read the host's default login state, not the
 # account's. Same read-only, bounded probe account_lifecycle.rs uses.
+# Build the per-launch containment scope once (issue #16272). Called before the
+# first Codex invocation of any kind (model-selection probes included), so the
+# probes and the final command share one memory policy.
+LOOM_AGENT_SCOPE_WRAP=()
+_agent_scope_ready=false
+_codex_scope_init() {
+    [[ "$_agent_scope_ready" == "true" ]] && return 0
+    _agent_scope_ready=true
+    if [[ "$CODEX_SESSION_EXEC" != "true" ]]; then
+        _agent_scope_lib="${_SCRIPT_DIR}/lib/agent-scope.sh"
+        if [[ -f "$_agent_scope_lib" ]]; then
+            # shellcheck source=./lib/agent-scope.sh
+            source "$_agent_scope_lib"
+            loom_agent_scope_wrap "spawn-codex" codex "$WORKSPACE"
+            loom_agent_scope_report "spawn-codex"
+            # The unit name is baked into the wrap; left in the environment it
+            # would make a nested spawn reuse, and collide with, this launch's.
+            unset LOOM_AGENT_SCOPE_UNIT
+        else
+            log_warn "spawn-codex: lib/agent-scope.sh not found; running with NO scope, so codex is not memory-contained (issue #16272)"
+        fi
+    fi
+}
+# Run a short Codex probe inside a throwaway sibling of the launch scope, with
+# its output capped inside the scope so the caller's variable stays small.
+# Falls back to a plain bounded run when there is no scope.
+_codex_probe_run() {
+    local _secs="$1"; shift
+    _codex_scope_init
+    if [[ -z "${LOOM_AGENT_SCOPE_WRAP[0]:-}" ]]; then
+        bounded_run "$_secs" "$@"
+        return
+    fi
+    local _wrap=() _a
+    for _a in "${LOOM_AGENT_SCOPE_WRAP[@]}"; do
+        case "$_a" in
+            --unit=*) _wrap+=("--unit=loom-agent-probe-$$-${RANDOM}${RANDOM}.scope") ;;
+            *) _wrap+=("$_a") ;;
+        esac
+    done
+    bounded_run "$_secs" "${_wrap[@]}" "$BASH" -c '"$@" | head -c 1048576; exit "${PIPESTATUS[0]}"' _ "$@"
+}
 _codex_bin=(codex); [[ "$CODEX_SESSION_EXEC" == "true" ]] && _codex_bin=(docker exec "$CODEX_SESSION_CONTAINER" codex)
 # Read this account's model catalog (bounded, cached): sets
 # _codex_catalog_ok=true and _codex_catalog_slugs (one slug per line) on
@@ -1043,7 +1085,7 @@ _codex_read_catalog() {
     fi
     command -v jq >/dev/null 2>&1 || return 0   # no jq: unreadable, drop
     local _catalog_out="" _slugs=""
-    _catalog_out="$(bounded_run 10 "${_codex_bin[@]}" debug models </dev/null 2>/dev/null)" || return 0
+    _catalog_out="$(_codex_probe_run 10 "${_codex_bin[@]}" debug models </dev/null 2>/dev/null)" || return 0
     _slugs="$(printf '%s' "$_catalog_out" | jq -r '(.models // [])[].slug' 2>/dev/null \
         | grep -E '^[A-Za-z0-9._-]+$')" || _slugs=""
     [[ -n "$_slugs" ]] || return 0
@@ -1066,7 +1108,8 @@ if [[ -n "$EFFECTIVE_MODEL" && -z "${LOOM_CODEX_NO_EXEC:-}" \
     if [[ -f "$_auth_mode_bounded_run_lib" ]]; then
         # shellcheck source=./lib/bounded-run.sh
         source "$_auth_mode_bounded_run_lib"
-        _login_status_out="$(bounded_run 10 "${_codex_bin[@]}" login status </dev/null 2>&1)"
+        _codex_scope_init   # in this shell: the probes below run in command substitutions
+        _login_status_out="$(_codex_probe_run 10 "${_codex_bin[@]}" login status </dev/null 2>&1)"
         _login_status_rc=$?
         if [[ $_login_status_rc -eq 0 ]] \
             && printf '%s' "$_login_status_out" | grep -qi "logged in using chatgpt"; then
@@ -1440,21 +1483,7 @@ fi
 # --- Per-launch containment scope (issue #16272) ---
 # See the header's "Containment scope". Built here, after the test hook and
 # the binary check. Enter it at dispatch, once the execution mode is known.
-LOOM_AGENT_SCOPE_WRAP=()
-if [[ "$CODEX_SESSION_EXEC" != "true" ]]; then
-    _agent_scope_lib="${_SCRIPT_DIR}/lib/agent-scope.sh"
-    if [[ -f "$_agent_scope_lib" ]]; then
-        # shellcheck source=./lib/agent-scope.sh
-        source "$_agent_scope_lib"
-        loom_agent_scope_wrap "spawn-codex" codex "$WORKSPACE"
-        loom_agent_scope_report "spawn-codex"
-        # The unit name is baked into the wrap; left in the environment it
-        # would make a nested spawn reuse, and collide with, this launch's.
-        unset LOOM_AGENT_SCOPE_UNIT
-    else
-        log_warn "spawn-codex: lib/agent-scope.sh not found; running with NO scope, so codex is not memory-contained (issue #16272)"
-    fi
-fi
+_codex_scope_init
 
 # --- Dispatch ---
 # A managed launch reaches Codex only after session-exec admits the worker.

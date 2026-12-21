@@ -6,13 +6,10 @@
 //! only on a major whose guard was verified by a live canary.
 use super::{LaunchError, LaunchStage};
 use crate::proc_exec::{Completion, ExecError};
-use std::{
-    fmt,
-    path::Path,
-    process::{Command, Stdio},
-    time::Duration,
-};
+use std::{fmt, path::Path, process::Stdio, time::Duration};
 
+/// Most bytes retained per stream from the version probe.
+const PROBE_OUTPUT_CAP: usize = 64 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const SUPPORTED: &str = "supported OpenCode versions: 1.x (guarded and unguarded launches, \
      verified on 1.18.31) and 2.x (unguarded launches only, argv built for 2.0.10)";
@@ -74,7 +71,7 @@ pub(crate) fn detect(
     // Same containment as the launch: the CLI and its output buffers run in the step's scope.
     let mut probe = scope.probe_command(bin);
     probe.arg("--version").stdin(Stdio::null());
-    let probe = crate::proc_exec::run_bounded(probe, PROBE_TIMEOUT);
+    let probe = crate::proc_exec::run_bounded_capped(probe, PROBE_TIMEOUT, PROBE_OUTPUT_CAP);
     let version =
         completed_stdout(&probe).and_then(|stdout| plain_version(&stdout).map(str::to_owned));
     let major = admit(probe, guarded)?;
@@ -142,6 +139,17 @@ fn admit(probe: Result<Completion, ExecError>, guarded: bool) -> Result<Major, L
         }
         Ok(Completion::Exited(output)) => output,
     };
+    // The CLI could not be executed (scoped `env`/exec reports 126/127):
+    // keep the same codes an unscoped exec failure reports, not a config error.
+    if let Some(code @ (126 | 127)) = output.status.code() {
+        return Err(LaunchError {
+            code,
+            message: format!(
+                "cannot execute worker harness: `opencode --version` exited {code} (not executable or interpreter missing)"
+            ),
+            stage: None,
+        });
+    }
     let stdout = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {
         return Err(LaunchError::config(format!(
@@ -238,6 +246,18 @@ mod tests {
             stdout: stdout.as_bytes().to_vec(),
             stderr: Vec::new(),
         }))
+    }
+
+    #[test]
+    fn a_cli_that_could_not_execute_keeps_its_exec_status() {
+        for code in [126, 127] {
+            let err = admit(exited(code, ""), false).unwrap_err();
+            assert_eq!(err.code, code);
+            assert!(err.stage.is_none());
+        }
+        // A CLI that ran and failed is still a qualification failure.
+        let err = admit(exited(1, ""), false).unwrap_err();
+        assert_eq!(err.stage, Some(LaunchStage::CliQualification));
     }
 
     #[test]

@@ -326,6 +326,35 @@ fn succeeded_reports_false_for_a_nonzero_exit() {
     assert!(c.output().is_some(), "a completed execution still yields its Output");
 }
 
+#[test]
+fn capped_run_retains_at_most_cap_bytes_per_stream_and_still_drains() {
+    let mut cmd = Command::new("sh");
+    cmd.args([
+        "-c",
+        "head -c 300000 /dev/zero | tr '\\0' x; head -c 300000 /dev/zero | tr '\\0' y >&2; exit 3",
+    ]);
+    let Completion::Exited(output) =
+        run_bounded_capped(cmd, Duration::from_secs(30), 1024).unwrap()
+    else {
+        panic!("timed out")
+    };
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(output.stdout.len(), 1024);
+    assert_eq!(output.stderr.len(), 1024);
+}
+
+#[test]
+fn capped_run_keeps_normal_output_intact() {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "echo opencode 1.18.31"]);
+    let Completion::Exited(output) =
+        run_bounded_capped(cmd, Duration::from_secs(30), 1024).unwrap()
+    else {
+        panic!("timed out")
+    };
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "opencode 1.18.31");
+}
+
 // ---- #10661: forwarding an interactive caller's signal --------------------
 
 #[test]
