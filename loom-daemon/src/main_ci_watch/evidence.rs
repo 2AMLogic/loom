@@ -126,7 +126,9 @@ fn decide(
     let workflows = json!({"total_count":workflows.len(), "workflow_runs":workflows});
     let mut runs = json!({"total_count":scoped.len(), "check_runs":scoped});
     if superseded_runs::needs_runs(&scoped) {
-        let replaced = superseded_runs::superseded_suites(&workflows, sha).ok()?;
+        // Run ownership is read from every head row, before the publisher
+        // scope or any twin drop (#17279): a run owning a row is never jobless.
+        let replaced = superseded_runs::superseded_suites(&workflows, sha, rows).ok()?;
         superseded_runs::drop_superseded(&mut runs, &replaced);
     }
     check_runs_rollup::fail_stranded_rows(&mut runs, &workflows, sha);
