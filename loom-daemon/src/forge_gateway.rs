@@ -41,7 +41,10 @@
 //!
 //! [`refresh`] (every [`CHECK_INTERVAL`]) publishes one read profile per
 //! configured owner at `.loom/gh-config-gateway/<owner>/`, with `api_host` set, and
-//! rewrites `api_host` every time it rewrites `hosts.yml`. Then:
+//! rewrites `api_host` every time it rewrites `hosts.yml`. The configured owner
+//! set is published before resolving any keys, so a missing profile continues
+//! to carry the gateway read policy in both the daemon and its child processes.
+//! Then:
 //!
 //! - the daemon's reads ([`crate::gh_invocation::GhInvocation`] with read
 //!   intent, and the conditional reads of [`crate::forge_etag_store`]) are
@@ -124,8 +127,9 @@ pub const CONFIG_KEY: &str = "forge.gateway";
 /// spans and the `reader:<app>@<owner>` bucket label name it like a reader.
 pub const GATEWAY_APP_ID: &str = "gateway";
 
-/// Exported to agent sessions while the gateway is active: the directory
-/// holding the per-owner profiles. Absent (or removed) otherwise. Dispatched
+/// Exported to agent sessions while the gateway is configured: the directory
+/// holding the owner policy and any per-owner profiles. Absent (or removed)
+/// otherwise. Dispatched
 /// roles get it from [`crate::launch_env::apply_launch_env`] (#12207).
 pub const DIR_ENV: &str = "LOOM_GH_GATEWAY_DIR";
 
@@ -352,11 +356,14 @@ pub fn owner_of_profile_dir(dir: &Path) -> Option<String> {
 // Which profiles are live in this process
 // ---------------------------------------------------------------------------
 
-/// The published profiles, as the daemon's refresh last left them.
+/// The daemon's configured publication, including when no profile is usable.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Active {
     pub base: PathBuf,
+    /// The owners whose profiles the daemon last published successfully.
     pub owners: BTreeSet<String>,
+    /// Every configured owner, updated before profile refresh begins.
+    configured_owners: BTreeSet<String>,
 }
 
 /// `Some` once this process runs the refresh loop (the daemon): from then on
@@ -379,29 +386,7 @@ fn set_active(active: Option<Active>) {
     }
 }
 
-/// Owners configured under `forge.gateway` whose profile could not be
-/// (re)published by the last pass (a failed key lookup). A failed refresh
-/// removes the profile, which must not read as "no gateway configured": the
-/// owner's reads keep the gateway's read policy (shed, or the readers), never
-/// the writer (#17514). Cleared on explicit removal and on recovery.
-static UNAVAILABLE: OnceLock<RwLock<BTreeSet<String>>> = OnceLock::new();
-
-fn set_unavailable(owners: BTreeSet<String>) {
-    let lock = UNAVAILABLE.get_or_init(|| RwLock::new(BTreeSet::new()));
-    if let Ok(mut g) = lock.write() {
-        *g = owners;
-    }
-}
-
-/// Whether `owner` (any case) is configured but has no profile right now.
-pub(crate) fn configured_unavailable(owner: &str) -> bool {
-    UNAVAILABLE
-        .get()
-        .and_then(|l| l.read().ok())
-        .is_some_and(|g| g.contains(&owner.to_ascii_lowercase()))
-}
-
-/// What the daemon published, if anything.
+/// The daemon's configured publication, if any.
 #[must_use]
 pub fn active() -> Option<Active> {
     DAEMON.get()?.read().ok()?.clone()
@@ -537,16 +522,20 @@ fn adopted_base(dir_env: Option<OsString>, gh: &Path) -> Option<PathBuf> {
 /// never run on the writer (#12394, #17514).
 #[must_use]
 pub fn adopted() -> bool {
-    DAEMON.get().is_none() && FRONT.get().is_some_and(Option::is_some)
+    DAEMON.get().is_none()
+        && FRONT
+            .get()
+            .and_then(Option::as_ref)
+            .is_some_and(|base| base.is_dir())
 }
 
-/// After the facade withdrew the gateway for an outage in a non-daemon
+/// After a read chain withdrew the gateway for an outage in a non-daemon
 /// process (the agent front's facade reads, a CLI): record it beside the
 /// profiles, as the front's own passthrough does
 /// ([`outage::note_front_outage`]), so the next process (a timer's next
 /// `labels` run) skips the gateway for the window instead of retrying it
 /// once per owner. A no-op in the daemon and with no adopted base.
-pub(crate) fn note_outage_from_front() {
+fn note_outage_from_front() {
     if DAEMON.get().is_some() {
         return;
     }
@@ -562,7 +551,7 @@ pub(crate) fn note_outage_from_front() {
 #[must_use]
 pub fn any_live() -> bool {
     match DAEMON.get() {
-        Some(_) => active().is_some(),
+        Some(_) => active().is_some_and(|a| !a.owners.is_empty()),
         None => adopted() && front_outage_until(SystemTime::now()).is_none(),
     }
 }
@@ -573,24 +562,59 @@ pub fn profile_for(owner: &str) -> Option<PathBuf> {
     if front_outage_until(SystemTime::now()).is_some() {
         return None;
     }
-    published_profile(owner)
+    match profile_status(owner) {
+        ProfileStatus::Published(dir) => Some(dir),
+        ProfileStatus::Unconfigured | ProfileStatus::Unavailable => None,
+    }
 }
 
-/// The daemon-published profile for this owner, including during a front
-/// outage. A caller choosing a read route also needs its withdrawal deadline.
-pub(crate) fn published_profile(owner: &str) -> Option<PathBuf> {
+/// The configured gateway's availability, independent of temporary holds.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ProfileStatus {
+    Unconfigured,
+    Unavailable,
+    Published(PathBuf),
+}
+
+/// Resolve an owner's policy and profile together. The daemon installs the
+/// configured owner set before refreshing any profile; a front or CLI reads
+/// the same set from the publication. Missing profiles for those owners shed
+/// or fall back to readers. Older publications without the policy marker
+/// still route by profile presence.
+pub(crate) fn profile_status(owner: &str) -> ProfileStatus {
     let owner = owner.to_ascii_lowercase();
     if let Some(lock) = DAEMON.get() {
-        let guard = lock.read().ok()?;
-        let a = guard.as_ref()?;
-        if !a.owners.contains(&owner) {
-            return None;
+        let Ok(guard) = lock.read() else {
+            return ProfileStatus::Unavailable;
+        };
+        let Some(a) = guard.as_ref() else {
+            return ProfileStatus::Unconfigured;
+        };
+        if !a.configured_owners.contains(&owner) {
+            return ProfileStatus::Unconfigured;
         }
-        let dir = a.base.join(owner);
-        return dir.join("hosts.yml").is_file().then_some(dir);
+        let dir = a.base.join(&owner);
+        return if a.owners.contains(&owner) && dir.join("hosts.yml").is_file() {
+            ProfileStatus::Published(dir)
+        } else {
+            ProfileStatus::Unavailable
+        };
     }
-    let dir = FRONT.get()?.as_ref()?.join(owner);
-    publish::safe_profile(&dir).then_some(dir)
+    let Some(base) = FRONT.get().and_then(Option::as_ref) else {
+        return ProfileStatus::Unconfigured;
+    };
+    let configured = publish::owner_configured(base, &owner);
+    if configured == Some(false) {
+        return ProfileStatus::Unconfigured;
+    }
+    let dir = base.join(owner);
+    if publish::safe_profile(&dir) {
+        ProfileStatus::Published(dir)
+    } else if configured == Some(true) {
+        ProfileStatus::Unavailable
+    } else {
+        ProfileStatus::Unconfigured
+    }
 }
 
 fn front_outage_until(now: SystemTime) -> Option<SystemTime> {
@@ -601,7 +625,8 @@ fn front_outage_until(now: SystemTime) -> Option<SystemTime> {
 }
 
 /// The variables an agent session gets: `GH_NO_UPDATE_NOTIFIER=1` always,
-/// [`DIR_ENV`] while the gateway is active, and the reader root
+/// [`DIR_ENV`] while the gateway is configured (even with no usable profile),
+/// and the reader root
 /// ([`crate::forge_identity::FRONT_ROOT_ENV`]) the front's served reads fall
 /// back to. `None` removes a variable.
 ///
@@ -662,7 +687,7 @@ pub fn trusted_profile(dir: &Path) -> bool {
 /// answer in that window are not coming back (2AMLogic/2am#4815).
 #[must_use]
 pub fn route_read(req: &RouteRequest<'_>, now: SystemTime) -> RouteDecision {
-    let gateway_until = match gateway_decision(req, now, &published_profile) {
+    let gateway_until = match gateway_decision(req, now, &profile_status) {
         reader @ RouteDecision::Reader { .. } => return reader,
         RouteDecision::Exhausted { until, .. } => Some(until),
         RouteDecision::NoPool => None,
@@ -752,7 +777,10 @@ pub fn decide(
     now: SystemTime,
     lookup: &dyn Fn(&str) -> Option<PathBuf>,
 ) -> Option<RouteDecision> {
-    match gateway_decision(req, now, lookup) {
+    match gateway_decision(req, now, &|owner| match lookup(owner) {
+        Some(dir) => ProfileStatus::Published(dir),
+        None => ProfileStatus::Unconfigured,
+    }) {
         reader @ RouteDecision::Reader { .. } => Some(reader),
         _ => None,
     }
@@ -763,7 +791,7 @@ pub fn decide(
 pub(crate) fn gateway_decision(
     req: &RouteRequest<'_>,
     now: SystemTime,
-    lookup: &dyn Fn(&str) -> Option<PathBuf>,
+    lookup: &dyn Fn(&str) -> ProfileStatus,
 ) -> RouteDecision {
     if !crate::forge_identity::route::is_github(req.host) {
         return RouteDecision::NoPool;
@@ -772,14 +800,15 @@ pub(crate) fn gateway_decision(
     if owner.is_empty() {
         return RouteDecision::NoPool;
     }
-    let Some(dir) = lookup(&owner) else {
-        if configured_unavailable(&owner) {
+    let dir = match lookup(&owner) {
+        ProfileStatus::Published(dir) => dir,
+        ProfileStatus::Unavailable => {
             return RouteDecision::Exhausted {
                 until: now + crate::forge_read_pool::DEFAULT_WITHDRAWAL,
                 cause: ExhaustCause::Withdrawn,
             };
         }
-        return RouteDecision::NoPool;
+        ProfileStatus::Unconfigured => return RouteDecision::NoPool,
     };
     if let Some(until) = withdrawn_until(&owner, req, now) {
         return RouteDecision::Exhausted {

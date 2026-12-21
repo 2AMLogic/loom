@@ -488,9 +488,10 @@ fn a_cli_subcommand_whose_gateway_fails_sheds_instead_of_using_the_writer() {
 /// the writer.
 #[test]
 fn on_a_gateway_only_host_a_recorded_outage_sheds_reads_never_using_the_writer() {
-    let ws = Path::new("ws");
-    for reader_root in [None, Some(("LOOM_GH_READER_ROOT", ws))] {
+    for with_reader_root in [false, true] {
         let sb = Sandbox::new();
+        let ws = sb.p("ws");
+        let reader_root = with_reader_root.then_some(("LOOM_GH_READER_ROOT", ws.as_path()));
         let (base, _) = sb.publish_gateway("acme");
         std::fs::write(
             sb.p("ws/.loom/config.json"),
@@ -530,4 +531,27 @@ fn on_a_gateway_only_host_a_recorded_outage_sheds_reads_never_using_the_writer()
         ok(&sb.gh(COMMENT, &env));
         assert_eq!(sb.dirs_for("issue comment"), [sb.p("writer")], "{tag}");
     }
+}
+
+/// The owner policy survives a failed key lookup which removed the profile.
+/// Fresh front and CLI processes still shed, even when no profile can serve
+/// the configured owner. Explicit removal of the base restores direct reads.
+#[test]
+fn a_missing_configured_gateway_profile_sheds_front_and_cli_reads() {
+    let sb = Sandbox::new();
+    let (base, profile) = sb.publish_gateway("acme");
+    private_file(&base.join(".configured-owners"), "acme");
+    std::fs::remove_dir_all(profile).unwrap();
+    let env = [("LOOM_GH_GATEWAY_DIR", base.as_path())];
+
+    shed(&sb.gh(VIEW, &env));
+    shed(&sb.gh(DIFF, &env));
+    let _ = sb.cli(WAIT, &env);
+    assert!(sb.dirs_for("api --include").is_empty(), "a read was sent");
+    assert!(sb.dirs_for("pr diff").is_empty(), "a passthrough was sent");
+    assert!(sb.dirs_with("repos/acme/widget/pulls/42").is_empty(), "a CLI read was sent");
+
+    std::fs::remove_dir_all(&base).unwrap();
+    ok(&sb.gh(VIEW, &env));
+    assert_eq!(sb.dirs_for("api --include repos/acme/widget/issues/42"), [sb.p("writer")]);
 }

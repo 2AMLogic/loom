@@ -249,9 +249,10 @@ pub fn note_answered() {
     with_reruns(|r| r.store(0, std::sync::atomic::Ordering::Relaxed));
 }
 
-/// Withdraw the gateway App-wide for the default window. A test build
-/// records the call on its own thread instead of touching the process-wide
-/// table, so parallel tests never see each other's outages.
+/// Withdraw the gateway App-wide for the default window, recording a front
+/// or CLI outage beside its adopted profiles for subsequent processes too.
+/// A test build records the in-memory call on its own thread instead of
+/// touching the process-wide table, so parallel tests cannot share it.
 pub fn withdraw_for_outage(why: &str) {
     #[cfg(test)]
     {
@@ -259,6 +260,7 @@ pub fn withdraw_for_outage(why: &str) {
     }
     #[cfg(not(test))]
     withdraw_globally(why);
+    super::note_outage_from_front();
 }
 
 #[cfg(test)]
@@ -279,7 +281,7 @@ fn withdraw_globally(why: &str) {
     let window = crate::forge_read_pool::DEFAULT_WITHDRAWAL;
     crate::forge_read_pool::withdraw_until(GATEWAY_APP_ID, SystemTime::now() + window);
     log::warn!(
-        "forge_gateway: the gateway did not answer ({why}); reads use the readers and the writer \
+        "forge_gateway: the gateway did not answer ({why}); reads use the readers or shed \
          for {}s — 2am#4367",
         window.as_secs()
     );

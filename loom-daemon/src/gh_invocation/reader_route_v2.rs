@@ -262,7 +262,7 @@ impl GhInvocation {
                 // the read once more on the readers (never the writer), and
                 // take the gateway out only when it signalled the fault.
                 if fault == crate::forge_gateway::outage::Fault::Withdraw {
-                    super::withdraw_gateway_outage(self.operation.as_str());
+                    crate::forge_gateway::outage::withdraw_for_outage(self.operation.as_str());
                 }
                 if self.single_attempt {
                     return Ok(first);

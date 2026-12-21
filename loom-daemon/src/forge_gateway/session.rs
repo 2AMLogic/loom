@@ -222,16 +222,19 @@ pub fn refresh(base: &Path, host: &Value, deps: &dyn Deps) -> (PassOutcome, Vec<
         clean(base);
         return (PassOutcome::GhTooOld(seen), warnings);
     };
-    let wrote = publish::write_all(base, &cfg, &gh_path, deps);
+    if let Err(e) = publish::publish_markers(base, &cfg, &gh_path) {
+        warnings.push(format!("cannot publish gateway policy in {}: {e}", base.display()));
+        return (
+            PassOutcome::Published {
+                owners: Vec::new(),
+                failed: cfg.key_refs.keys().cloned().collect(),
+            },
+            warnings,
+        );
+    }
+    let wrote = publish::write_all(base, &cfg, deps);
     for (owner, why) in &wrote.failed {
         warnings.push(format!("{owner}: {why}"));
-    }
-    if !wrote.marker_ok {
-        warnings.push(format!(
-            "could not write the {} marker in {}",
-            publish::GH_MARKER,
-            base.display()
-        ));
     }
     (
         PassOutcome::Published {

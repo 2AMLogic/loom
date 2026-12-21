@@ -3,13 +3,12 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::{
-    base_dir, parse, set_active, set_unavailable, Active, GatewayConfig, KeyRef, CHECK_INTERVAL,
-};
+use super::{base_dir, parse, set_active, Active, GatewayConfig, KeyRef, CHECK_INTERVAL};
 
 /// The credential kind (`tk`) a gateway profile's rows carry.
 pub const CRED_KIND: &str = "gateway";
@@ -24,6 +23,11 @@ const REPUBLISH: Duration = crate::credential_preflight::GITHUB_APP_REFRESH_INTE
 
 /// The file beside the profiles naming the `gh` the daemon version-checked.
 pub(super) const GH_MARKER: &str = "gh-ok";
+
+/// The configured owner policy, atomically published before touching any
+/// profile. Contains only lowercased owner names, one per line. A leading dot
+/// keeps the filename distinct from every valid GitHub owner.
+pub(super) const CONFIGURED_OWNERS: &str = ".configured-owners";
 
 /// `gh --version` deadline: it never touches the network.
 const GH_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -191,6 +195,21 @@ pub fn safe_base(base: &Path) -> bool {
         && outage_ok
 }
 
+/// The configured owner's policy, when a publication has the policy file.
+/// Older publications have only the profile directories. An unreadable policy
+/// in an adopted base cannot establish that an owner is unconfigured.
+pub(super) fn owner_configured(base: &Path, owner: &str) -> Option<bool> {
+    let path = base.join(CONFIGURED_OWNERS);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Ok(_) if private_file(&path) => Some(
+            std::fs::read_to_string(path)
+                .map_or(true, |owners| owners.lines().any(|line| line == owner)),
+        ),
+        _ => Some(true),
+    }
+}
+
 /// Whether a consumer may trust the published profile `dir` (`<base>/<owner>`)
 /// and its `hosts.yml`: neither a symlink, both ours and closed to others.
 #[must_use]
@@ -269,10 +288,12 @@ impl Refresher {
             return PassOutcome::Off;
         };
         let fp = cfg.fingerprint();
-        let missing = self
-            .published
-            .iter()
-            .any(|o| !base.join(o).join("hosts.yml").is_file());
+        let missing = !base.join(CONFIGURED_OWNERS).is_file()
+            || !base.join(GH_MARKER).is_file()
+            || self
+                .published
+                .iter()
+                .any(|o| !base.join(o).join("hosts.yml").is_file());
         let due = self.fingerprint.as_deref() != Some(fp.as_str())
             || self.at.is_none_or(|at| now.duration_since(at) >= REPUBLISH)
             || missing;
@@ -316,22 +337,51 @@ impl Refresher {
         version: GhVersion,
         deps: &dyn Deps,
     ) -> PassOutcome {
-        let wrote = write_all(base, cfg, gh_path, deps);
+        let configured_owners: BTreeSet<String> = cfg.key_refs.keys().cloned().collect();
+        // Publish both views before the first lookup can remove a previously
+        // usable profile. Hold the daemon state lock only while stamping the
+        // markers, so a spawned session cannot observe a new active base
+        // before it has the policy and gh marker needed to adopt it.
+        let lock = super::DAEMON.get_or_init(|| RwLock::new(None));
+        let markers = lock
+            .write()
+            .map_err(|_| std::io::Error::other("gateway state lock poisoned"))
+            .and_then(|mut active| {
+                let markers = publish_markers(base, cfg, gh_path);
+                *active = Some(Active {
+                    base: base.to_path_buf(),
+                    owners: self
+                        .published
+                        .intersection(&configured_owners)
+                        .cloned()
+                        .collect(),
+                    configured_owners: configured_owners.clone(),
+                });
+                markers
+            });
+        if let Err(e) = markers {
+            // No profiles were touched. Retry the policy publication on the
+            // next pass before changing the previously published profiles.
+            self.log_once(format!("cannot publish gateway policy: {e}"), |m| {
+                log::warn!("forge_gateway: {m}");
+            });
+            self.at = None;
+            return PassOutcome::Published {
+                owners: Vec::new(),
+                failed: configured_owners.into_iter().collect(),
+            };
+        }
+        let wrote = write_all(base, cfg, deps);
         for (owner, why) in &wrote.failed {
             self.log_once(format!("{owner}: {why}"), |m| {
                 log::warn!(
-                    "forge_gateway: no gateway profile for {m}; that owner's reads keep \
-                     today's routing — 2am#4367"
+                    "forge_gateway: no gateway profile for {m}; that owner's reads use \
+                     readers or shed — 2am#4367"
                 );
             });
         }
-        if !wrote.marker_ok {
-            // Without the marker no agent front routes; the daemon still does.
-            log::warn!("forge_gateway: could not write {GH_MARKER} in {}", base.display());
-        }
         let owners = wrote.owners;
         let failed: Vec<String> = wrote.failed.into_iter().map(|(owner, _)| owner).collect();
-        set_unavailable(failed.iter().map(|o| o.to_ascii_lowercase()).collect());
         let set: BTreeSet<String> = owners.iter().cloned().collect();
         // The version is re-probed on every due pass; what used to hide an
         // upgraded `gh` was this line logging only when the owner set moved.
@@ -352,43 +402,52 @@ impl Refresher {
             );
         }
         self.published = set.clone();
-        set_active((!set.is_empty()).then(|| Active {
+        set_active(Some(Active {
             base: base.to_path_buf(),
             owners: set,
+            configured_owners,
         }));
         PassOutcome::Published { owners, failed }
     }
 
     fn off(&mut self, base: &Path) {
         set_active(None);
-        set_unavailable(BTreeSet::new());
         self.published.clear();
         self.at = None;
         teardown(base);
     }
 }
 
-/// [`write_all`]'s result: what a pass wrote, what it could not (with a
-/// reason that never contains the key), and whether the `gh` marker could
-/// be stamped — without it no reader adopts the publication.
+/// Publish the routing policy before changing any profile, even if all key
+/// lookups will fail. A new front can adopt the base throughout the refresh.
+pub(super) fn publish_markers(
+    base: &Path,
+    cfg: &GatewayConfig,
+    gh_path: &Path,
+) -> std::io::Result<()> {
+    let configured = cfg
+        .key_refs
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    write_private(&base.join(CONFIGURED_OWNERS), configured.as_bytes())?;
+    write_private(&base.join(GH_MARKER), gh_path.to_string_lossy().as_bytes())
+}
+
+/// [`write_all`]'s result: what a pass wrote and what it could not (with a
+/// reason that never contains the key).
 #[derive(Debug, Clone, Default)]
 pub(super) struct WriteAll {
     pub owners: Vec<String>,
     pub failed: Vec<(String, String)>,
-    pub marker_ok: bool,
 }
 
-/// The write half of one pass, shared by the daemon's refresh loop and the
-/// session publisher ([`super::session`]): every configured owner's profile
-/// into `base`, the stray sweep, and the `gh` marker. Owns no process state
-/// (the daemon's `Active` set and its log-once bookkeeping stay with
-/// [`Refresher`]).
-pub(super) fn write_all(
-    base: &Path,
-    cfg: &GatewayConfig,
-    gh_path: &Path,
-    deps: &dyn Deps,
-) -> WriteAll {
+/// The profile writes of one pass, shared by the daemon's refresh loop and the
+/// session publisher ([`super::session`]). Both publish the policy first.
+/// Owns no process state (the daemon's `Active` set and log-once bookkeeping
+/// stay with [`Refresher`]).
+pub(super) fn write_all(base: &Path, cfg: &GatewayConfig, deps: &dyn Deps) -> WriteAll {
     let mut owners = Vec::new();
     let mut failed = Vec::new();
     let region = super::resolve_region(cfg.region.as_deref(), &|k| {
@@ -412,13 +471,7 @@ pub(super) fn write_all(
         }
     }
     remove_strays(base, &cfg.key_refs.keys().cloned().collect());
-    let marker_ok =
-        write_private(&base.join(GH_MARKER), gh_path.to_string_lossy().as_bytes()).is_ok();
-    WriteAll {
-        owners,
-        failed,
-        marker_ok,
-    }
+    WriteAll { owners, failed }
 }
 
 /// Remove every profile under `base` whose owner is not in `keep`.

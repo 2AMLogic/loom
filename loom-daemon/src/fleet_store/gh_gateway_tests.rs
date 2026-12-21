@@ -131,7 +131,10 @@ esac
                 std::fs::create_dir_all(&d).unwrap();
                 d
             });
-            t.gateway = Box::new(move |_| dir.clone());
+            t.gateway = Box::new(move |_| match dir.clone() {
+                Some(dir) => crate::forge_gateway::ProfileStatus::Published(dir),
+                None => crate::forge_gateway::ProfileStatus::Unconfigured,
+            });
             t
         }
     }

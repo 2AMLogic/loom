@@ -9206,9 +9206,10 @@ flips spend. A read never goes to it, whatever its class or cause:
 - **Exception, no pool at all.** A host with no reader pool (no readers
   configured, another forge, a target with no repo) has no reader to be out of
   budget; its reads run on the only credential it has, pinned the same way.
-  A gateway profile for the repo's owner is a pool (#17514): with no reader
-  behind it, a gateway that is withdrawn — in an agent `gh` front or a CLI
-  process too, for the window of a recorded `outage-until` — sheds the read.
+  A gateway configured for the repo's owner is a pool (#17514): with no
+  reader behind it, a withdrawal or missing profile after a failed key refresh
+  sheds the read. The configured-owner policy is published before refreshing
+  profiles and the front's `outage-until` hold survives CLI process exits.
 - **Guard.** `tests/writer_read_guard.rs` fails the build if a retired fallback
   name reappears, a new file pins a read to the writer without being listed,
   a daemon read builder stops marking its reads `reader_only()`, a

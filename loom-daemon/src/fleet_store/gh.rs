@@ -33,11 +33,11 @@
 //!   standalone install). That is the one place this file pins the writer on
 //!   a read (`tests/writer_read_guard.rs`).
 //! - **A gateway-only host** — no reader in the roster, a gateway profile
-//!   published for the store's owner — is not such a host for a *cacheable*
+//!   configured for the store's owner — is not such a host for a *cacheable*
 //!   read (2AMLogic/loom#17514, decided 2026-12-21): the gateway is its read
 //!   route, so a `fleet.json` read the gateway cannot answer (down,
-//!   withdrawn for an outage, refusing) is **shed** and the caller keeps its
-//!   last copy, never run on the writer. That is the break-glass decision of
+//!   withdrawn for an outage, refusing, missing after key refresh) is **shed**
+//!   and the caller keeps its last copy, never run on the writer. That is the break-glass decision of
 //!   2AMLogic/2am#4581 (drop the direct fallback; "a gateway outage stops
 //!   `fleet_store` until the gateway is back") and the #12394 ruling; the
 //!   store still never *depends* on the gateway, since it serves its last
@@ -86,8 +86,8 @@ const MAX_READERS_TRIED: usize = 8;
 /// The next usable reader for the transport's repo: `(GH_CONFIG_DIR, app id)`.
 type NextReader = dyn Fn() -> Option<(PathBuf, String)>;
 
-/// The published gateway profile for an owner, including during a withdrawal.
-type GatewayLookup = dyn Fn(&str) -> Option<PathBuf>;
+/// The gateway's configured policy and published profile for an owner.
+type GatewayLookup = dyn Fn(&str) -> crate::forge_gateway::ProfileStatus;
 
 /// `(app id, owner/repo, failure, why)` → withdraw that reader.
 type WithdrawReader = dyn Fn(&str, &str, Failure, &str);
@@ -160,8 +160,8 @@ pub struct GhTransport {
     bootstrap_error: RefCell<Option<String>>,
     writer: RefCell<Option<Credential>>,
     last_used: RefCell<Option<Credential>>,
-    /// Looked up for each cacheable read so a transport follows publication
-    /// and removal of its owner's profile.
+    /// Looked up for each cacheable read so a transport follows its owner's
+    /// configured policy and profile availability through refreshes.
     gateway: Box<GatewayLookup>,
 }
 
@@ -246,7 +246,7 @@ impl GhTransport {
             withdraw,
             writer: RefCell::new(None),
             last_used: RefCell::new(None),
-            gateway: Box::new(crate::forge_gateway::published_profile),
+            gateway: Box::new(crate::forge_gateway::profile_status),
         }
     }
 
@@ -262,7 +262,7 @@ impl GhTransport {
         withdraw: Box<WithdrawReader>,
     ) -> Self {
         let mut t = Self::with_readers(workspace_root, repo, pooled, next_reader, None, withdraw);
-        t.gateway = Box::new(|_| None);
+        t.gateway = Box::new(|_| crate::forge_gateway::ProfileStatus::Unconfigured);
         t
     }
 
@@ -468,7 +468,6 @@ impl GhTransport {
                 log::info!("fleet_store: gateway read of {api_path} failed ({e}); using readers");
                 if outage::escalate(outage::Fault::Rerun) == outage::Fault::Withdraw {
                     outage::withdraw_for_outage("fleet_store");
-                    crate::forge_gateway::note_outage_from_front();
                 }
                 return None;
             }
@@ -487,7 +486,6 @@ impl GhTransport {
         if fault.reruns() {
             if fault == outage::Fault::Withdraw {
                 outage::withdraw_for_outage("fleet_store");
-                crate::forge_gateway::note_outage_from_front();
             }
         } else if let Some(mut failure) = crate::forge_identity::classify_failure(
             &stderr,
