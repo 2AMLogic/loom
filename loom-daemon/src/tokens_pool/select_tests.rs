@@ -13,9 +13,7 @@ use std::fs;
 // `SHARED_TOKENS_DIR_ENV` mutations in `paths.rs`.
 use serial_test::serial;
 
-// `pub(super)` so the sibling `select_affinity_tests` module (#8146) can
-// reuse these two fixtures instead of duplicating them.
-pub(super) fn make_pool(names: &[&str]) -> tempfile::TempDir {
+pub fn make_pool(names: &[&str]) -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join(".loom").join("tokens");
     fs::create_dir_all(&dir).unwrap();

@@ -250,7 +250,6 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.tokens.cache_write_1h",
     "loom.tokens.first_turn_cache_read",
     "loom.tokens.first_turn_cache_write",
-    "loom.tokens.cache_affinity_hit",
     "loom.usage.turn_count",
     "loom.usage.prompt_cache_ttl",
     "gen_ai.usage.input_tokens",

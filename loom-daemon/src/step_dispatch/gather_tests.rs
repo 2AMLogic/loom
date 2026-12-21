@@ -1306,6 +1306,63 @@ mod held_at_head {
         }
     }
 
+    /// #17523: Champion rechecks a waiting hold at a commit that is later
+    /// discarded, and the branch returns to the notice's head. The binding
+    /// recheck named the discarded commit, so it cannot hold the PR at the
+    /// head it never assessed: Champion is drawn to reassess it.
+    #[test]
+    fn a_binding_recheck_at_a_discarded_head_does_not_hold_the_rollback() {
+        use crate::champion_hold::MERGE_RISK_HOLD_MARKER;
+        use step_item::TrustedComments;
+        const DISCARDED: &str = "fedcba9876543210fedcba9876543210fedcba98";
+        let policy = crate::comment_trust::TrustPolicy::new(
+            crate::forge_identity::FleetLogins::of(&crate::forge_identity::Roster::default()),
+            None,
+            vec![],
+        );
+        let record = |id: u64, body: String| {
+            serde_json::json!({"id":id, "body":body, "created_at":RECORD_TIME,
+            "user":{"login":"loom-fleet-dispatch[bot]","type":"Bot"}, "author_association":"MEMBER"})
+        };
+        let draw = |state: &str, assessed: &str| {
+            let session = "step-judge-5-1";
+            let records = vec![
+                record(1, format!("<!-- loom:pr-lease-released role=judge host=h sweep={session} step=judge runtime=claude -->")),
+                record(2, format!("<!-- loom:verdict-runtime runtime=claude session={session} -->\n<!-- loom:verdict-sha sha={HEAD} verdict=approved -->")),
+                record(3, format!("{MERGE_RISK_HOLD_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->")),
+                record(4, format!("<!-- champion:protected-assessment kind=merge-risk -->\n<!-- champion:protected-merge state={state} head={assessed} -->")),
+            ];
+            let comments = TrustedComments::filtered(&policy, records);
+            let rows = [row(5, &["loom:pr", "loom:blocked"], "", true)];
+            let marker = PullMarkers::from_trusted(&comments, "example-org/tool-repo", 5);
+            let markers = HashMap::from([(5, marker.clone())]);
+            let mut items = step_item::classify(&build_inputs(
+                &rows,
+                vec![pull_from_row(&rows[0], marker)],
+                &IssueFacts::default(),
+                RepoInput::default(),
+                HostInput::default(),
+            ));
+            let heads = map(HEAD);
+            second_review_at_head(&mut items, &heads);
+            let checks =
+                hold_at_recorded_head(&mut items, &heads, &markers, None, &HashSet::new(), |_| {
+                    ReviewInputs::from_records(&[])
+                });
+            (items.remove(0), checks.held)
+        };
+        for state in ["operator", "independent"] {
+            let (item, held) = draw(state, DISCARDED);
+            assert_eq!(held, 0, "{state}");
+            assert_eq!(item.step(), Some(Step::ChampionHoldReevaluate), "{state}");
+            assert!(item.hold_observation.is_some(), "{state}: Champion reassesses the head");
+            // The same binding assessment at the live head still holds it.
+            let (item, held) = draw(state, HEAD);
+            assert_eq!(held, 1, "{state}");
+            assert_eq!(item.verdict, Verdict::Pass(PassReason::HeldAtHead), "{state}");
+        }
+    }
+
     /// #16709: the second-review Judge step stands only at the approved head.
     #[test]
     fn a_second_review_stands_only_at_the_approved_head() {

@@ -72,6 +72,18 @@ cloned project from reintroducing a host-control MCP endpoint. The audited confi
 layers follow the [Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-basic)
 and [advanced configuration](https://learn.chatgpt.com/docs/config-file/config-advanced).
 
+A daemon roll resume is the one exception. `codex exec` carries its sandbox mode
+on `-s`, but `codex exec resume` takes no `-s`, so `spawn-codex.sh` hands a
+resumed session the mode its first launch ran under — on a session seat, the
+one the posture check granted — as `-c sandbox_mode="<mode>"` (#10830). The
+argv audit admits that key only on the `codex exec resume` form and only as one
+of Codex's three modes (`read-only`, `workspace-write`, `danger-full-access`).
+The container stays the boundary and the resume never runs under a wider mode
+than the seat permits: on a hardened private-clone seat the posture check
+grants `danger-full-access`, the same mode the first turn's `-s` carried. The
+same override on a plain `codex exec`, and any other `sandbox_mode` value, is
+refused (#17516).
+
 ## Mutable-role admission (issue #8787)
 
 Admission happens **before** account selection on every path, so a launch that
