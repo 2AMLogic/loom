@@ -17,7 +17,7 @@
 # a shell launcher.
 #
 # Source this file (do not exec). It uses the caller's `log_info` /
-# `log_warn`. Defines:
+# `log_warn` (and `log_error` on the Claude nested path). Defines:
 #
 #   loom_agent_scope_wrap <tag> <cli> <workspace> [--claude-limits] [-p PROP=VALUE ...]
 #       Probes this host for a working `systemd-run --user --scope` and, when
@@ -32,11 +32,14 @@
 #       and peak history, even when the CLI starts in a subdirectory.
 #       `--claude-limits` retains Claude's OOM group and task limit (#17367).
 #       Claude passes its CPUQuota and optional RuntimeMaxSec as additional
-#       `-p PROP=VALUE` arguments.
+#       `-p PROP=VALUE` arguments. Nested, that RuntimeMaxSec becomes a
+#       timeout(1) prefix (loom_agent_scope_nested_deadline); returns 1, after
+#       a log_error, when it cannot be enforced, and the caller must refuse.
 #
 #       Sets:
 #         LOOM_AGENT_SCOPE_WRAP      the argv prefix; EMPTY when this launch
-#                                    gets no scope
+#                                    gets no scope (nested: the deadline
+#                                    prefix, or empty without a ceiling)
 #         LOOM_AGENT_SCOPE_OUTCOME   enforced | unnamed | probe-failed |
 #                                   no-systemd | nested | disabled (empty if the
 #                                   CLI cannot be executed)
@@ -141,6 +144,32 @@ loom_agent_scope_inside_scope() {
     return 1
 }
 
+# A nested launch's RuntimeMaxSec=<secs> (Claude's wall-clock ceiling). The
+# enclosing scope is already running, and systemd accepts RuntimeMaxSec only at
+# scope creation, so the deadline is GNU timeout(1) around this launch's own
+# process tree, counted from its own start: on expiry TERM to timeout's process
+# group (the CLI and every descendant that stays in that group), then KILL
+# after the grace period (systemd's default 90s stop timeout, which is what
+# the own-scope path waits). --preserve-status keeps the exit what the
+# own-scope expiry gives a shell caller (143 for TERM, a SIGKILL death for
+# KILL); --verbose logs the signal on stderr. Sets LOOM_AGENT_SCOPE_WRAP.
+# Returns 1 (fail closed, with an error) when the ceiling cannot be enforced.
+loom_agent_scope_nested_deadline() {
+    local tag="$1" _a _secs="" _timeout _grace="${LOOM_AGENT_SCOPE_DEADLINE_GRACE_SECS:-90}"
+    shift
+    for _a in "$@"; do [[ "$_a" == RuntimeMaxSec=* ]] && _secs="${_a#RuntimeMaxSec=}"; done
+    [[ -n "$_secs" ]] || return 0
+    if [[ "$_secs" =~ ^[0-9]+$ && "$_grace" =~ ^[0-9]+$ ]] && ((10#$_secs > 0 && 10#$_grace > 0)) \
+        && _timeout="$(type -P timeout)" \
+        && "$_timeout" --preserve-status --kill-after=1 --verbose -- 5 true >/dev/null 2>&1; then
+        LOOM_AGENT_SCOPE_WRAP=("$_timeout" --preserve-status "--kill-after=$((10#$_grace))" --verbose -- "$((10#$_secs))")
+        log_info "$tag: nested in $LOOM_AGENT_SCOPE_PARENT_UNIT, which cannot take RuntimeMaxSec while running; this launch's own process tree gets a $((10#$_secs))s wall-clock deadline from its start (timeout: TERM, then KILL after $((10#$_grace))s; issue #16272)"
+        return 0
+    fi
+    log_error "$tag: refusing to launch: the wall-clock ceiling RuntimeMaxSec=$_secs (grace ${_grace}s) cannot be enforced on this nested launch, because the value is invalid or no GNU timeout(1) supporting --preserve-status/--kill-after/--verbose is on PATH (issue #16272)"
+    return 1
+}
+
 # Apply Claude's `-p K=V` limits to the enclosing Loom scope when it has no
 # CPU quota yet. Best effort: a refusal is logged and the launch proceeds.
 loom_agent_scope_tighten_parent() {
@@ -151,17 +180,16 @@ loom_agent_scope_tighten_parent() {
     source "$_loom_agent_scope_lib_dir/bounded-run.sh"
     # shellcheck source=./locate-daemon-bin.sh
     source "$_loom_agent_scope_lib_dir/locate-daemon-bin.sh"
-    _quota="$(bounded_run 5 systemctl --user show --property=CPUQuotaPerSecUSec --value -- "$_unit" </dev/null 2>/dev/null)" || return 0
+    _quota="$(bounded_run 5 systemctl --user show --property=CPUQuotaPerSecUSec --value -- "$_unit" </dev/null 2>/dev/null)" \
+        || { log_warn "$tag: could not read the CPU quota of the enclosing scope $_unit; this launch's CPU and task limits are NOT applied to it (issue #16272)"; return 0; }
     [[ "$_quota" == infinity || -z "$_quota" ]] || return 0
-    local _deadline=""
     for _a in "$@"; do
         case "$_a" in
-            -p) ;;
             # systemd accepts RuntimeMaxSec only while a scope is being
-            # created; set-property on a running scope refuses it, and a
-            # refused property fails the whole call. Keep it out of the
-            # batch so CPUQuota and TasksMax still land.
-            RuntimeMaxSec=*) _deadline="$_a" ;;
+            # created and refuses the whole set-property call over it, so it
+            # stays out of this batch: loom_agent_scope_nested_deadline
+            # enforces it on this launch's own process tree instead.
+            -p|RuntimeMaxSec=*) ;;
             *) _props+=("$_a") ;;
         esac
     done
@@ -169,9 +197,6 @@ loom_agent_scope_tighten_parent() {
     if [[ -n "$_bin" ]] && _tasks="$("$_bin" tasks-scope-limit --probe 2>/dev/null)" \
         && [[ "$_tasks" =~ ^[1-9][0-9]*$ ]]; then
         _props+=("TasksMax=${_tasks}")
-    fi
-    if [[ -n "$_deadline" ]]; then
-        log_warn "$tag: $_deadline cannot be applied to the running enclosing scope $_unit (systemd accepts RuntimeMaxSec only at scope creation); this launch is NOT bounded by that wall-clock ceiling beyond the parent's own (issue #16272)"
     fi
     ((${#_props[@]})) || return 0
     if bounded_run 10 systemctl --user set-property --runtime -- "$_unit" "${_props[@]}" </dev/null >/dev/null 2>&1; then
@@ -213,8 +238,10 @@ loom_agent_scope_wrap() {
         # carries none of Claude's CPU, lifetime or task limits. Apply them to
         # that scope: the parent's MemoryMax stays, and the child's limits
         # are enforced as well. A parent that already has a CPUQuota is a
-        # Claude scope and is left alone.
+        # Claude scope and is left alone. Claude's wall-clock ceiling is
+        # enforced on its own process tree under every parent kind.
         if [[ "$claude_limits" == 1 && -n "$LOOM_AGENT_SCOPE_PARENT_UNIT" ]]; then
+            loom_agent_scope_nested_deadline "$tag" "$@" || return 1
             loom_agent_scope_tighten_parent "$tag" "$workspace" "$@"
         fi
         return 0

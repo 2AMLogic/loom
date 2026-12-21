@@ -147,7 +147,10 @@
 #   LOOM_SWEEP_WALLCLOCK_CEILING_SECS  Optional hard wall-clock ceiling on
 #                          the ENTIRE spawned session (not each leaf process)
 #                          — enforced via the systemd scope's
-#                          `RuntimeMaxSec=` when a quota wrap applies.
+#                          `RuntimeMaxSec=` when a quota wrap applies; nested
+#                          in a running Loom scope, by timeout(1) around this
+#                          launch's own process tree, and the launch is
+#                          refused (78) when that cannot be set up (#16272).
 #                          Precedence: this env var ->
 #                          `autonomous.spawnWallClockCeilingSecs` config ->
 #                          default `0` (disabled). Off by default for the
@@ -478,7 +481,9 @@ if [[ "${LOOM_SWEEP_CPU_QUOTA:-1}" != "0" ]]; then
         if [[ "$_cpu_wallclock" != "0" ]]; then
             _cpu_quota_props+=(-p "RuntimeMaxSec=${_cpu_wallclock}")
         fi
-        loom_agent_scope_wrap spawn-claude "" "$WORKSPACE" --claude-limits "${_cpu_quota_props[@]}"
+        # Non-zero only when a nested launch's wall-clock ceiling cannot be
+        # enforced (the helper logged why): refuse rather than run unbounded.
+        loom_agent_scope_wrap spawn-claude "" "$WORKSPACE" --claude-limits "${_cpu_quota_props[@]}" || exit 78 # EX_CONFIG
     fi
     _cpu_quota_msg="spawn-claude: enforcing CPUQuota=${_cpu_quota_pct}%"
     case "$LOOM_AGENT_SCOPE_OUTCOME" in
@@ -496,6 +501,8 @@ if [[ "${LOOM_SWEEP_CPU_QUOTA:-1}" != "0" ]]; then
             [[ "$_cpu_wallclock" != "0" ]] && _cpu_quota_msg+=", RuntimeMaxSec=${_cpu_wallclock}s"
             log_warn "$_cpu_quota_msg" ;;
         nested)
+            # Empty, or the timeout(1) deadline prefix when a ceiling is set.
+            CPU_QUOTA_WRAP=(${LOOM_AGENT_SCOPE_WRAP[@]+"${LOOM_AGENT_SCOPE_WRAP[@]}"})
             loom_agent_scope_report spawn-claude ;;
         probe-failed)
             log_warn "spawn-claude: systemd-run --user --scope probe failed; CPU quota is NOT kernel-enforced this spawn (LOOM_SWEEP_CPU_BUDGET_CORES=${_cpu_budget_cores} remains advisory-only, issue #5111)" ;;

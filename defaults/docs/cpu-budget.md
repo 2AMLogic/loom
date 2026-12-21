@@ -131,7 +131,22 @@ the same memory policy and unit description. Each requests a named scope in
 `loom-agents.slice`. If the manager rejects the name or slice, the launcher
 tries an unnamed scope that quiesce can find by its `Loom agent` description.
 A nested worker already inside either kind of Loom scope stays in that scope,
-sharing its parent's CPU, memory and wall-clock budget. Memory policy and
+sharing its parent's memory budget (and, under a Claude parent, its CPU quota
+and the parent scope's own deadline). A nested Claude launch inside a generic,
+Codex or native scope, which has no CPU quota, applies its `CPUQuota` and
+`TasksMax` to that running scope with `systemctl --user set-property
+--runtime`; those limits then bind the parent worker as well, as an aggregate.
+A running scope cannot take `RuntimeMaxSec`, so when
+`autonomous.spawnWallClockCeilingSecs` is set every nested Claude launch runs
+under `timeout --preserve-status --kill-after=90 --verbose -- <secs>` (GNU
+coreutils), counted from Claude's own start: on expiry TERM goes to timeout's
+process group, which is Claude and every descendant that has not moved to a
+process group or session of its own, then KILL 90s later. The parent worker and
+its other children are outside that group and are not signalled. A shell caller
+sees the own-scope expiry's status (143 after TERM, a SIGKILL death after KILL)
+and the Claude log gets timeout's `sending signal` line. If no suitable
+`timeout` is on PATH or the value is invalid, the launch is refused (exit 78)
+instead of running unbounded. With no ceiling configured nothing changes. Memory policy and
 peak history are resolved against the owning checkout of the selected project,
 including when the project path names a linked Git worktree.
 Only the Claude launcher computes the `CPUQuota` above. Stopping the scope
@@ -167,7 +182,7 @@ default that could kill a legitimate long build.
 | `LOOM_SWEEP_SHARED_CPU_BUDGET` | `autonomous.spawnSharedCpuBudget` | `1` (enabled) | `0`/`false` skips the #5979 host-wide division, so each sweep independently claims the whole `total - reserved` (pre-#5979 behavior). |
 | `LOOM_SWEEP_INFLIGHT_SWEEPS` | — | *(auto)* | Override the concurrent-sweep divisor instead of asking the local daemon for it. |
 | `LOOM_SWEEP_INFLIGHT_PROBE_TIMEOUT_SECS` | — | `60` | Hang-guard bound on the `loom-daemon status --json --section in_flight,unregistered_locked` probe (the CLI's own root-scaled budget, max 45s, is the real bound; keep this above it). On timeout the divisor falls back to `1`. |
-| `LOOM_SWEEP_WALLCLOCK_CEILING_SECS` | `autonomous.spawnWallClockCeilingSecs` | `0` (disabled) | Adds `RuntimeMaxSec=<secs>` to the systemd scope when non-zero. |
+| `LOOM_SWEEP_WALLCLOCK_CEILING_SECS` | `autonomous.spawnWallClockCeilingSecs` | `0` (disabled) | Adds `RuntimeMaxSec=<secs>` to the systemd scope when non-zero; a nested Claude launch gets a `timeout` deadline instead (above). |
 | `LOOM_SWEEP_MEMORY_MAX` | `autonomous.agentMemoryMax` | `auto` | Per-scope `MemoryMax` (#11094). `auto` (or unset) = derive from the daemon's observed per-repo peak (`~/.loom/ram-peaks.json`): `max(LOOM_SWEEP_MEMORY_MAX_MIN_MB, high-water * LOOM_SWEEP_MEMORY_MAX_PCT/100)`; **with no history for the repo, the fixed backstop** (#16271). `backstop` = always the fixed backstop: 40% of host RAM (about 24 GiB on a 61 GiB host), never read from and never lowered by an observed peak; a scope killed at it is not recorded as a peak. `off` (or `0`) disables; a positive integer is an explicit MiB limit. The config keys (#12246) are read on every spawn and include the daemon workspace's host-local tier, so the fleet can set them per host without a restart; see `daemon-reference.md` §"Per-agent scope MemoryMax". Paired with `OOMPolicy=kill` (cgroup v2 `memory.oom.group=1`, #17367; falls back to `OOMPolicy=continue` if rejected or when `MemoryMax` is disabled), an over-budget scope is terminated atomically inside its own cgroup instead of picking off leaf children indefinitely or invoking the kernel's global OOM killer. `MemoryMax` rather than `MemoryHigh`: `MemoryHigh` only throttles, so a runaway build on a no-swap host would stall rather than fail. Skipped when the limit would be >= host RAM or systemd rejects it (memory controller not delegated). Computed by `loom-daemon ram-scope-limit`; a binary without that subcommand means no limit. Every scope also gets `MemorySwapMax=0` when systemd accepts it (#16271). |
 | `LOOM_SWEEP_MEMORY_MAX_PCT` / `_MIN_MB` | `autonomous.agentMemoryMaxPct` / `autonomous.agentMemoryMaxMinMb` | `200` / `4096` | Multiple of the observed peak, and floor in MiB, for the derived limit. |
 | `LOOM_SWEEP_TASKS_MAX` | — | `4096` | Per-scope `TasksMax=` (#17367) so a runaway fork loop fails fast with `EAGAIN` instead of starving `user@1000.service`. `off`/`0`/`false`/`no` disables; a positive integer overrides. `loom-daemon tasks-scope-limit --probe` checks the pids controller independently. An older daemon without this command omits the task limit. |
