@@ -1019,6 +1019,17 @@ fn daemon_write_paths_are_scoped() {
             ),
         ),
         ("work_finder/main_red_autofile.rs", Gated),
+        // #16710: the post-merge revert watch, behind gate_repo_with in
+        // main_ci_watch::reconcile (the daemon tick and `main-ci-watch tick`).
+        ("main_ci_watch.rs", Gated),
+        (
+            "main_ci_watch/forge.rs",
+            Via(
+                "main_ci_watch.rs",
+                "revert branch push, revert PR open/label/comment/merge (#16710); \
+                 `register` only reads",
+            ),
+        ),
         // #11853: label swap + routing comment, each behind gate_repo_with.
         ("work_finder/landed_prefilter.rs", Gated),
         (

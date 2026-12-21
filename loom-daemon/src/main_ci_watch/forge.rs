@@ -360,7 +360,12 @@ impl Forge for GhForge<'_> {
             merge_exec::Inputs::new(self.nwo.clone(), pr.to_string(), head.to_string(), method);
         match merge_exec::execute(&inputs, &host).outcome {
             merge_exec::Outcome::Merged { merged_at } => MergeOutcome::Merged { merged_at },
-            merge_exec::Outcome::HeldRequiredCheck { warning } => {
+            // #17231: a strict base updated the branch instead of merging, as
+            // `merge_exec` itself groups it with a required-check hold. The
+            // revert head is pinned, so the next tick's merge sees the moved
+            // head and leaves the revert for a human (`revert_head_moved`).
+            merge_exec::Outcome::HeldRequiredCheck { warning }
+            | merge_exec::Outcome::StrictBaseUpdated { warning } => {
                 MergeOutcome::Held(String::from_utf8_lossy(&warning).trim().to_string())
             }
             merge_exec::Outcome::HeadMoved { current_sha, .. } => MergeOutcome::HeadMoved {

@@ -100,6 +100,12 @@ pub fn reconcile(gh_bin: &Path, root: &Path) {
         );
         return;
     };
+    // #9548: the pass pushes a revert branch, opens and labels its PR,
+    // comments and merges. Vet the repository it writes to here, not only in
+    // the claim-reconciliation loop, so `main-ci-watch tick` is gated too.
+    if !crate::write_scope::gate_repo_with(root, forge.nwo(), gh_bin, "main CI watch") {
+        return;
+    }
     let now = chrono::Utc::now();
     tick::run_pass(
         &mut forge,

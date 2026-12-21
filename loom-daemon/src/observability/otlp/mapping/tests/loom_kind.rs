@@ -190,6 +190,8 @@ fn samples() -> Vec<TelemetryRecord> {
             json!({"kind": "merge.authorization.evaluated", "commit": "9999999999999999999999999999999999999999",
                     "reason": "authorized", "at": AT, "loom": p}),
         ),
+        wire(json!({"kind": "main_ci_watch.event", "event": "landed", "repo": "o/r", "pr": 7,
+                    "head": "a", "landed_sha": "b", "at": AT, "loom": p})),
         wire(json!({"kind": "merge.queue.observed", "state": "observed", "complete": true,
                     "observed_at": AT, "loom": p})),
         wire(json!({"kind": "merge.queue.regime", "ambiguous": false,
