@@ -34,6 +34,7 @@
 
 pub mod calibration;
 pub mod classify;
+pub mod doctor_grant;
 pub mod ratification;
 pub mod review_thrash;
 
@@ -317,7 +318,11 @@ pub(crate) enum ProtectedHold {
     /// Evidence can arrive without a push (CI, Judge approvals, or the revert watch).
     Waiting(String),
     /// A separate release condition or an operator decision still binds.
-    Bound,
+    /// `Some(head)` is the head a trusted `champion:protected-merge` marker
+    /// bound; it binds only there, so a live head elsewhere (a rollback to
+    /// the notice's head after a recheck at a discarded commit) is a change
+    /// Champion must reassess.
+    Bound(Option<String>),
 }
 
 pub(crate) fn protected_hold<C: AsRef<str>>(trusted: &[C], kind: HoldKind) -> ProtectedHold {
@@ -329,17 +334,19 @@ pub(crate) fn protected_hold<C: AsRef<str>>(trusted: &[C], kind: HoldKind) -> Pr
             CRITICAL_FILE_HOLD_MARKER,
             "<!-- champion:protected-assessment kind=critical-file -->",
         ),
-        HoldKind::Ratification => return ProtectedHold::Bound,
+        HoldKind::Ratification => return ProtectedHold::Bound(None),
     };
     let Some(start) = trusted.iter().rposition(|c| c.as_ref().starts_with(notice)) else {
-        return ProtectedHold::Bound;
+        return ProtectedHold::Bound(None);
     };
     let recorded = crate::merge_pr::hold_state::recorded_head(trusted[start].as_ref());
     for c in trusted[start..].iter().rev() {
         let body = c.as_ref();
-        if !body.starts_with(notice) && body.lines().next() != Some(update) {
+        let is_notice = body.starts_with(notice);
+        if !is_notice && body.lines().next() != Some(update) {
             continue;
         }
+        let pinned = is_notice.then_some(recorded.as_deref()).flatten();
         for line in body.lines() {
             let Some((state, sha)) = line
                 .strip_prefix("<!-- champion:protected-merge state=")
@@ -350,15 +357,13 @@ pub(crate) fn protected_hold<C: AsRef<str>>(trusted: &[C], kind: HoldKind) -> Pr
             };
             if !(7..=40).contains(&sha.len())
                 || !sha.bytes().all(|b| b.is_ascii_hexdigit())
-                || recorded
-                    .as_ref()
-                    .is_some_and(|h| !crate::verdict_gate::same_sha(sha, h))
+                || pinned.is_some_and(|h| !crate::verdict_gate::same_sha(sha, h))
             {
                 continue;
             }
             match state {
                 "waiting" => return ProtectedHold::Waiting(sha.into()),
-                "operator" | "independent" => return ProtectedHold::Bound,
+                "operator" | "independent" => return ProtectedHold::Bound(Some(sha.into())),
                 _ => {}
             }
         }
@@ -463,6 +468,27 @@ pub fn doctor_shape<L: AsRef<str>>(labels: &[L]) -> bool {
         .iter()
         .any(|l| l.as_ref() == "loom:changes-requested")
         && only_the_blocked_park(labels)
+}
+
+/// [`doctor_shape`] for a PR an operator's cycle grant admits (#17447,
+/// [`doctor_grant`]): the `loom:operator` the Capped-PR Recovery Pass
+/// routed it with (#11905) may stand beside the blocked hold, because the
+/// grant supersedes that routing and the consumption takes the label off
+/// before Doctor's own gate reads it. Every other park still excludes the
+/// PR, and the caller decides whether the operator label is that routing
+/// ([`capped_hold_routed`]) or an independent hold.
+#[must_use]
+pub fn doctor_shape_granted<L: AsRef<str>>(labels: &[L]) -> bool {
+    labels
+        .iter()
+        .any(|l| l.as_ref() == "loom:changes-requested")
+        && crate::work_finder::is_blocked_hold(labels)
+        && !labels.iter().any(|l| {
+            let l = l.as_ref();
+            crate::work_finder::PARK_LABELS.contains(&l)
+                && !crate::work_finder::BLOCKED_HOLD_NAMES.contains(&l)
+                && !crate::work_finder::OPERATOR_HOLD_NAMES.contains(&l)
+        })
 }
 
 /// The label shape of a Champion-held PR that Doctor handed back for review
@@ -751,6 +777,54 @@ pub(crate) fn superseding_park_since(body: &str, released_at: Option<DateTime<Ut
             _ => i > *hold_pos,
         }
     })
+}
+
+/// A cycle grant can lift the sweep's own park. Independent active parks
+/// still bind, including an undated human park on a PR with no Champion record.
+pub(crate) fn grantable_park(
+    body: &str,
+    champion_hold: bool,
+    released_at: Option<DateTime<Utc>>,
+) -> bool {
+    let records = crate::park_record::parse(body);
+    let mut sweep_cap = false;
+    let last_hold = records
+        .iter()
+        .rposition(is_hold_record)
+        .filter(|_| champion_hold);
+    let hold_at = records
+        .iter()
+        .filter(|r| is_hold_record(r))
+        .filter_map(dated)
+        .max();
+    for (i, park) in records.iter().enumerate() {
+        let when = dated(park);
+        if when
+            .zip(released_at)
+            .is_some_and(|(at, released)| at < released)
+        {
+            continue;
+        }
+        if park.blocker.is_some() || park.transient.is_some() {
+            return false;
+        }
+        if champion_hold && is_hold_record(park) {
+            continue;
+        }
+        if last_hold.is_some_and(|pos| when.zip(hold_at).map_or(i < pos, |(at, hold)| at < hold)) {
+            continue;
+        }
+        if park.by.as_deref() != Some("sweep")
+            || !park
+                .reason
+                .as_deref()
+                .is_some_and(|r| DOCTOR_CAP_REASONS.contains(&r))
+        {
+            return false;
+        }
+        sweep_cap = true;
+    }
+    sweep_cap || champion_hold
 }
 
 /// Whether Judge may review a PR (#11861): [`judge_shape`] labels and a

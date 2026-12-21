@@ -7794,9 +7794,23 @@ seconds). The forge-bound startup claim-reconciliation pass makes several
 calls per `loom:building` claim, and under step dispatch every in-flight issue
 keeps `loom:building` while its PR is open, so on a busy host it ran 20–40+
 minutes and the work finder dispatched nothing for that long. The work finder
-now waits for it at most the cap below, then ticks anyway and logs
-`work_finder: startup reconciliation still running after Ns; ticking anyway`;
-the pass carries on in the background.
+stops waiting for it at the cap below and logs
+`work_finder: startup reconciliation still running after Ns; the first tick
+will not wait for it`; the pass carries on in the background.
+
+The startup gate starts alongside the per-host jitter (#14560, #12073). A
+jittered host schedules its first tick for its jitter deadline plus the
+configured reconciliation cap. That common offset preserves the fleet's
+spacing whether the forge-bound pass finishes early or reaches its cap.
+The tick still waits for the gate if uncapped local passes push its release
+past the scheduled time. A host without jitter or a respawned work finder
+keeps the one-interval minimum.
+
+With the fleet's 90 s cap and 120 s interval, the first tick is scheduled
+30 s earlier. On `loom-crew-8`, a 355 s jitter now yields a scheduled first
+tick at 445 s, down from the 475 s observed on six restarts. A cap longer
+than the interval moves the scheduled first tick later, even when the pass
+finishes early.
 
 That is safe because the pass's one startup-only decision, reclaiming a
 zero-evidence claim at once (`NoRecordAtStartup`, #6615), now applies only to
@@ -7813,7 +7827,7 @@ then left to the periodic pass's age gate rather than reclaimed at once.
 
 | Knob | Default | Meaning |
 |---|---|---|
-| `LOOM_STARTUP_RECONCILE_WAIT_SECS` (env) > `autonomous.startupReconcileWaitSecs` (any config tier) | `90` | Longest wait, in seconds, for the startup claim and quarantine passes before the first tick |
+| `LOOM_STARTUP_RECONCILE_WAIT_SECS` (env) > `autonomous.startupReconcileWaitSecs` (any config tier) | `90` | Maximum wait in seconds for the startup claim and quarantine passes once the local passes finish. Also the common offset added to each jittered host's first tick deadline (#14560) |
 
 The first completed tick logs `work_finder: first tick completed Ns after
 daemon start (startup reconciliation cap fired: …)` and publishes the
@@ -7824,8 +7838,17 @@ daemon.work_finder.first_tick`, the host in the `host.name` resource
 attribute, and the payload's scalars also as typed `loom.payload.*`
 attributes (#12230), so the duration can be filtered and aggregated per host
 without parsing `loom.payload`. On a fleet host `secs_since_start` includes
-the startup jitter (up to the jitter window), up to one work-finder interval
-and the first tick's own run time, so several minutes is normal.
+the startup jitter (up to the jitter window), the configured cap, and the
+first tick's own run time. `gate_wait_secs` measures how long reconciliation
+kept the gate closed past the jitter deadline (#14560).
+
+Every completed tick also logs `work_finder: tick N complete … pre_span_ms=
+reclaim_ms= reclaim_ran= cpu_fallback_ms= span_ms= publish_ms= listed_at=`
+(#14562, #14591, #14560). `completed_at` identifies the queue gauges and
+span for the completed tick. When a draw continues past the UTC minute in
+which its listings were weighed, an earlier queue batch can also go out.
+`listed_at` gives that batch's original observation time. `listed_at=none`
+means the tick exported only its completion batch or had no OTLP sink.
 
 ### Per-agent scope MemoryMax (#11094, #12246, #16271)
 
@@ -9191,6 +9214,12 @@ flips spend. A read never goes to it, whatever its class or cause:
 - **Exception, no pool at all.** A host with no reader pool (no readers
   configured, another forge, a target with no repo) has no reader to be out of
   budget; its reads run on the only credential it has, pinned the same way.
+  A gateway configured for the repo's owner is a pool (#17514): with no
+  reader behind it, a withdrawal, failed key lookup, or failed `gh` version
+  check sheds the read. The daemon establishes this policy before its first
+  fleet-store fetch. A verified executable is required to use a profile.
+  Fronts and CLI processes share gateway outage holds in their writable
+  cache, including workers with a read-only profile mount.
 - **Guard.** `tests/writer_read_guard.rs` fails the build if a retired fallback
   name reappears, a new file pins a read to the writer without being listed,
   a daemon read builder stops marking its reads `reader_only()`, a
@@ -9282,7 +9311,10 @@ background ratification lane's reads (#15928: `ratification.pr_list`,
 `ratification.pr_files`, `ratification.pr_comments`, `ratification.raw`,
 `ratification.pin_commit` and `ratification.repo_private`, each failing
 closed on a shed — nothing selected, settled or posted — while
-`ratification-lane status` reads the same endpoints as `Gate`), and
+`ratification-lane status` reads the same endpoints as `Gate`, and
+`ratification-lane request` (#17493) vets the target, then reads the open
+PR's head and the posting account's permission in one writer-scoped query
+before posting), and
 `clean.pr_by_number_rest` / `worktree.issue_state_rest` /
 `worktree.issue_closed_at` on a root without a repo fact; Observability —
 the events
@@ -10227,6 +10259,8 @@ re-walk `.loom/claude-config/*/tmp` every 60 seconds.
 | `LOOM_SCRATCH_RECLAIM_CLONE_REMOVE_AFTER_HOURS` | `autonomous.worktreeReaper.scratchReclaim.cloneRemoveAfterHours` | env > config > default | `720` (30 days); `0` = off |
 | `LOOM_SCRATCH_RECLAIM_MIN_INTERVAL_SECS` | `autonomous.worktreeReaper.scratchReclaim.minIntervalSecs` | env > config > default | `1800` (30 min) |
 | `LOOM_SCRATCH_RECLAIM_DRY_RUN` | `autonomous.worktreeReaper.scratchReclaim.dryRun` | env > config > default | `true` (preview for per-ticket scratch roots) |
+| `LOOM_SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS` | `autonomous.worktreeReaper.scratchReclaim.maintenanceWindowSecs` | env > config > off | `0` (off); at most the seat verb's own 600 s exec budget |
+| `LOOM_SCRATCH_RECLAIM_MAINTENANCE_MIN_INTERVAL_SECS` | `autonomous.worktreeReaper.scratchReclaim.maintenanceMinIntervalSecs` | env > config > pass cooldown | `minIntervalSecs` (`1800`, 30 min) |
 
 The two clone windows drive the private-workspace seat pass's clone eviction
 (#16005, #16145): an idle additional clone (`work/<slug>`) loses its
@@ -10953,7 +10987,7 @@ through `.loom-local/local.json`):
 |---|---|---|
 | — | `accounts.session.image` | The image a session container is created from, **digest-pinned** (`repo@sha256:<64 hex>`). A tag-only reference is refused at parse. Unset = today's behaviour byte for byte. |
 | — | `accounts.session.extraMounts` | A list of `{ "host": …, "container": … }` bind mounts, **always read-only**. An entry carrying any other key (`rw`/`mode`/…) is refused at parse. A container target must lie outside the mounted workspace (the `--mount-workspace` path, not only the registered repositories beneath it); one inside it is refused at `create`. |
-| — | `accounts.session.objectMirrors` | `true` to create new private-session containers with one read-only bind per registered repository, at `/mirrors/<slug>/objects`, from this host's origin-only object mirror (#14680); each bound clone's sole object alternate names exactly that path. Unset/`false` (the default) keeps fully private clones. A mirror that cannot be proved or fetched skips that repository, never the session — unless the host still holds a store that repository was proved for once: a seat created at that moment binds that store read-only as it stands (#17218), so a clone that already borrows keeps preparing instead of being refused. Objects are immutable and a refresh only adds, so the retained store serves every object such a clone already shed into it; newer ones come from the seat's own fetch until a refresh succeeds. Opting in is one-way per seat: a clone that already borrows keeps needing its bind, so with the flag back off the seat's next recreation carries no bind and preparation refuses fail-closed — "workspace must own a real clone and private Git objects; its object alternate is not authorized for this session (a clone that already borrows needs its mirror bind back: restore the mirror, or re-enable accounts.session.objectMirrors)". The supported remedies are (a) restore the mirror / re-enable the flag, or (b) discard that seat's clone and re-clone; there is no supported un-borrow of a live clone. |
+| — | `accounts.session.objectMirrors` | `true` to create new private-session containers with one read-only bind per registered repository, at `/mirrors/<slug>/objects`, from this host's origin-only object mirror (#14680); each bound clone's sole object alternate names exactly that path. Unset/`false` (the default) keeps fully private clones. A mirror that cannot be proved or fetched skips that repository, never the session — unless the host still holds a store that repository was proved for once: a seat created at that moment binds that store read-only as it stands (#17218), so a clone that already borrows keeps preparing instead of being refused. Objects are immutable and a refresh only adds, so the retained store serves every object such a clone already shed into it; newer ones come from the seat's own fetch until a refresh succeeds. When a seat has no bind and the clone's sole alternate names its own canonical mirror path, worker preparation can make the clone self-owned under the account lease (#17459). It stages objects advertised by origin over the verified direct or Git relay route, including pull request refs. It checks local refs, saved stashes, each worktree's HEAD and index, and Git state such as pending merge parents. Restore any offline registered worktrees and finish any rebase, bisect, or multi-step cherry-pick or revert before retrying. The proof uses origin's current branch tips in place of obsolete tracking tips. After validation, preparation stages and applies the tracking ref transaction under Git-compatible locks, installs the proven objects before updating the live refs, and removes the alternate last. A retry can discard an interrupted recovery's scratch transaction and reclaim only its own locks. Other reflog entries stay in place, and a plain `git fsck --full` can report objects reachable only through those entries. **When a required object is unavailable**, preparation refuses and keeps the clone borrowing. Restore the bind if the host mirror still holds the missing objects. When that store is unavailable, use `loom-daemon accounts session attach <account>` to inspect the affected local branches, tags, worktrees, and stashes before dropping references or replacing the clone. A wrong-repository alternate, multiple entries, or another object path still triggers the existing refusal. |
 
 **Precedence**: `accounts session start --image IMAGE` (the operator's own
 invocation) beats `accounts.session.image`, which beats the stock default.
@@ -11259,8 +11293,13 @@ is likewise WARNed once per referencing account, naming the set entry path.
   (`~/.loom/mirrors/<slug>/`) only for the repositories it just added — never a
   sweep over those registered before — and a repository a sibling seat already
   refreshed in the same pass is not fetched again. A bad binding fails alone;
-  an absent account fails every due binding and keeps its early retry. The
-  daemon log's `registered N repositories in one batch` line splits
+  an absent account fails every due binding and keeps its early retry. A
+  refusal the seat hands the whole batch — a stale lease retained because a
+  worker is still alive, a failed start — fails each missing binding the same
+  way and is WARNed **once per seat and pass** (#17464), naming the seat, the
+  affected count and the refusal; a repository-specific failure in that batch
+  keeps its own WARN, and an unchanged refusal retries silently. The daemon
+  log's `registered N repositories in one batch` line splits
   container/primary-prepare time from host-mirror time. No budget knob exists.
 - Removing a binding **deletes nothing**. While the account still has at least
   one binding, any registered repository no binding declares is WARNed once per
@@ -15202,7 +15241,8 @@ zero-syscall no-op, exactly like `autonomous.idleExit` above.
     "exporter": "otlp",
     "batchSize": 50,
     "flushIntervalSecs": 30,
-    "queueCapacity": 2000
+    "queueCapacity": 2000,
+    "seatVolumeSampleIntervalSecs": 900
   }
 }
 ```
@@ -15211,9 +15251,13 @@ Precedence is **env > config > default**, same convention as every other
 `autonomous.*`-style block: `LOOM_OBSERVABILITY_ENABLED` /
 `LOOM_OBSERVABILITY_ENDPOINT` / `LOOM_OBSERVABILITY_INGEST_KEY_FILE` /
 `LOOM_OBSERVABILITY_BATCH_SIZE` / `LOOM_OBSERVABILITY_FLUSH_INTERVAL_SECS` /
-`LOOM_OBSERVABILITY_QUEUE_CAPACITY` override the matching config key, which
+`LOOM_OBSERVABILITY_QUEUE_CAPACITY` / `LOOM_OBSERVABILITY_SEAT_VOLUME_SAMPLE_INTERVAL_SECS`
+override the matching config key, which
 overrides the built-in default (`false` / *(none)* / `$HOME/.loom/observability/ingest.key`
-/ `50` / `30` / `2000`). The **bearer key is never inline in config** —
+/ `50` / `30` / `2000` / `900`). `seatVolumeSampleIntervalSecs` is the cadence
+of the private workspace volume walk — whole seconds from 180 to 86,400,
+applied at the next daemon start ([observability.md](observability.md) §3c,
+#17497). The **bearer key is never inline in config** —
 `ingestKeyFile` (the OTLP sink's token file; the name predates the OTLP-only
 pipeline) names a path the daemon reads once at startup; the key contents
 never appear in a log line or error message (only the *path* does), and
@@ -15269,9 +15313,11 @@ wiring in `main.rs`:
 Between them sits `observability::queue::DurableQueue` — a bounded,
 disk-backed FIFO (`<workspace>/.loom/logs/observability-queue.jsonl`,
 override `LOOM_OBSERVABILITY_QUEUE_PATH`) that survives a clean daemon
-restart across host sleep/idle-shutdown (#4467/#4697): every push/ack
-atomically rewrites the file (temp-file + rename, mirroring
-`idle_exit::write_marker`). Once `queueCapacity` is reached, the **oldest
+restart across host sleep/idle-shutdown (#4467/#4697): every push appends
+one line and every ack appends one ack record (#11137, #16738), and a
+compaction once the file holds `2 x capacity` lines atomically rewrites it to
+the live queue (temp-file + rename, mirroring `idle_exit::write_marker`). Once
+`queueCapacity` is reached, the **oldest
 queued record that is not a role outcome/usage span** is dropped
 (`loom.role_attempt`, `loom.runtime.run`, `loom.runtime.usage` and
 `loom.dispatch.step` go last, and only when nothing else is queued; #13538)

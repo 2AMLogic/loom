@@ -250,7 +250,6 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.tokens.cache_write_1h",
     "loom.tokens.first_turn_cache_read",
     "loom.tokens.first_turn_cache_write",
-    "loom.tokens.cache_affinity_hit",
     "loom.usage.turn_count",
     "loom.usage.prompt_cache_ttl",
     "gen_ai.usage.input_tokens",
@@ -285,6 +284,7 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     // `loom.dispatch.admission` spans (Issue #8907).
     "loom.dispatch.admission_result",
     "loom.dispatch.reason",
+    "loom.dispatch.claude_skip_reason",
     // `loom.dispatch.step` spans (Issue #11906), beside the two above.
     "loom.step.item",
     "loom.step.role",
@@ -531,6 +531,9 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.reaper.backed_up",
     "loom.reaper.backup_refs",
     "loom.reaper.preserved.backup_failed",
+    // #17485: a pass whose inspection stopped before it evaluated every
+    // candidate says so, so an absence from every count is readable.
+    "loom.reaper.inspection_incomplete",
     // #14889: `reaper.removal` spans — one per item a seat pass removed:
     // kind, volume-relative path, the base name that keeps an over-long
     // path correlatable with the local log, and the worktree's branch/tip
@@ -547,7 +550,9 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     // session image the container runs (the in-container verb's version
     // proxy; absent when the walk never inspected the container), the bytes
     // and the scratch / worktree / tree / clone counts it freed, and the
-    // attempt's wall time in milliseconds.
+    // attempt's wall time in milliseconds. An `error` outcome carries the
+    // step that failed the seat as a fixed token (#17485), never the
+    // free-text reason.
     "loom.seat_reclaim.seat",
     "loom.seat_reclaim.host",
     "loom.seat_reclaim.outcome",
@@ -558,6 +563,8 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.seat_reclaim.trees_removed",
     "loom.seat_reclaim.clones_removed",
     "loom.seat_reclaim.duration_ms",
+    "loom.seat_reclaim.error",
+    "loom.seat_reclaim.trigger",
 ];
 
 /// Longest label value kept, in bytes.
@@ -1228,7 +1235,7 @@ impl MetricName {
     pub fn description(self) -> &'static str {
         match self {
             Self::DispatchDecisions => "Work-finder candidate outcomes per tick, by reason.",
-            Self::DispatchCandidates => "Ready candidates seen by one work-finder tick.",
+            Self::DispatchCandidates => "Ready candidates seen by the work-finder queue snapshot.",
             Self::DispatchPoolItems => "Items the work finder can draw now, by repo and step.",
             Self::DispatchExcludedItems => {
                 "Items the work finder excluded from the draw, by repo and reason."

@@ -1348,6 +1348,7 @@ impl Started {
 pub async fn start(
     workspace: &Path,
     bus: Option<std::sync::Arc<crate::event_bus::EventBus>>,
+    gateway: crate::forge_gateway::DaemonPublisher,
 ) -> Option<Started> {
     let effective = crate::config_resolver::resolve_effective_config(workspace);
     let config = match resolve_config(&effective, &|k| std::env::var(k).ok()) {
@@ -1440,7 +1441,7 @@ pub async fn start(
     );
     workspace_resync::mark_boot();
     let mut inputs = inputs;
-    let state = startup_pass(&inputs, bus.as_deref()).await;
+    let state = startup_pass(&inputs, bus.as_deref(), gateway).await;
     // #12424: snapshot the rendered tiers for the since-boot comparison.
     config_restart::record_boot(&inputs.workspace);
     inputs.host = identity::adopted().unwrap_or(inputs.host); // #11740
@@ -1465,9 +1466,16 @@ pub async fn start(
 /// timed-out fetch is not evidence of a `stopped` host, and refusing to boot on
 /// it would let one slow forge take a fleet down. The **timer** re-reads within
 /// `fleet.syncIntervalSecs` and enforces then.
-async fn startup_pass(inputs: &PassInputs, bus: Option<&crate::event_bus::EventBus>) -> StatePass {
+async fn startup_pass(
+    inputs: &PassInputs,
+    bus: Option<&crate::event_bus::EventBus>,
+    gateway: crate::forge_gateway::DaemonPublisher,
+) -> StatePass {
     let owned = inputs.clone();
     let join = tokio::task::spawn_blocking(move || {
+        // Publish from the current config before the first store GET. Version
+        // and key probes share the startup time budget with the store fetch.
+        gateway.refresh();
         let mut status = run_pass(&owned, "startup", Mode::Write, Utc::now());
         // #10869: inside the startup pass, so a daemon that just rolled
         // dispatches from the checkout its new installed files are in.

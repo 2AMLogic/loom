@@ -60,6 +60,11 @@ impl ForgeRepo {
         matches!(self.endpoint, Endpoint::GitHub(_))
     }
 
+    /// Protected reviews and Doctor grants rely on exclusive PR leases.
+    pub(super) fn supports_pr_leases(&self) -> bool {
+        matches!(self.endpoint, Endpoint::GitHub(_))
+    }
+
     #[cfg(test)]
     pub(super) fn gitea(root: &Path, slug: &str) -> Self {
         Self {
@@ -142,19 +147,8 @@ impl ForgeRepo {
         let _discovery = crate::gh_invocation::purpose::discovery();
         let path = format!("repos/{}/issues/{pr}/comments", self.slug);
         match &self.endpoint {
-            // Gitea's issue comment endpoint returns the entire thread in one response.
             Endpoint::Gitea(_) if page.is_none() => {
-                let (status, value, total) =
-                    crate::gitea_read::read_counted(&self.root, &path).ok()?;
-                let Value::Array(records) = value else {
-                    return None;
-                };
-                (status == 200).then_some(RecordPage {
-                    records,
-                    next: None,
-                    total,
-                    hidden: false,
-                })
+                crate::comment_trust::records::fetch_gitea_comment_page(&self.root, &path)
             }
             Endpoint::GitHub(_) => {
                 let page = page.copied().unwrap_or(1);
@@ -446,17 +440,8 @@ impl ThreadReader<'_> {
         read: impl FnMut(Option<&u32>) -> Option<RecordPage<u32>>,
     ) -> Result<Vec<Value>, StepInputSkip> {
         comments().read(self, row, budget, read, |walk| {
-            // The comments endpoint's own total already proved the walk
-            // whole. The issue row's count is the fallback: Gitea adds formal
-            // reviews to it, which this endpoint never returns.
-            if walk.total().is_none()
-                && row
-                    .comments
-                    .is_some_and(|count| walk.count() != count as usize)
-            {
-                return Err(StepInputSkip::CountMismatch);
-            }
-            Ok(walk.records)
+            walk.into_complete_comments(row.comments.map(|n| n as usize))
+                .ok_or(StepInputSkip::CountMismatch)
         })
     }
 }

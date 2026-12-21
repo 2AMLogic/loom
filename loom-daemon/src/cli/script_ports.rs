@@ -349,7 +349,8 @@ pub(crate) enum ScriptPortCommand {
     /// prompt's code blocks are pasted into a Bash tool call verbatim — or,
     /// on a runtime that reads them as a spec, hand-written around: `guide
     /// work-plan-receipt record|reset|read` owns the
-    /// `.loom-work-plan-receipt` file and `work-plan-splice` replaces the
+    /// `.loom-work-plan-receipt` file, `work-plan-region` reads the current
+    /// plan body for change detection, and `work-plan-splice` replaces the
     /// `guide:plan-body` marker region from stdin (Step 3, #15219 — the
     /// inline `rm`/redirect/`mktemp` shapes it used were denied by the
     /// default guard before execution, leaving the #13923 provenance gate
@@ -1042,6 +1043,13 @@ pub(crate) enum MergePrCommand {
     /// terminator, or `LOOM-NEED close-targets` (exit 3, nothing done) — see
     /// `cli::merge_pr_post_merge_bookkeeping`.
     PostMergeBookkeeping(super::merge_pr_post_merge_bookkeeping::PostMergeBookkeepingArgs),
+
+    /// The pre-merge policy guards (#8191 slice): the merge-ordering pin
+    /// (`stacked-children`), the version policy (`version-policy`) and the
+    /// workflow scope (`workflow-scope`), run in that order in one process.
+    /// Emits `LEVEL\ttext` records ending in a `LOOM-PRE-MERGE-GUARDS `
+    /// terminator, exiting 0 (every guard passed) or 1 (one refused).
+    PreMergeGuards(super::merge_pr_pre_merge_guards::PreMergeGuardsArgs),
 }
 
 impl MergePrCommand {
@@ -1089,6 +1097,7 @@ impl MergePrCommand {
             MergePrCommand::CleanupPaths(args) => args.run(),
             MergePrCommand::PostMergeCleanup(args) => args.run(),
             MergePrCommand::PostMergeBookkeeping(args) => args.run(),
+            MergePrCommand::PreMergeGuards(args) => args.run(),
         }
     }
 }

@@ -15,6 +15,7 @@ fn launch(env: &[&str]) -> super::super::HostArgs {
         env: env.iter().map(|e| (*e).to_string()).collect(),
         child_env: Vec::new(),
         stderr_file: None,
+        codex_stdout_id: None,
         command: vec!["true".into()],
     }
 }

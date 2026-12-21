@@ -342,6 +342,15 @@ impl SweepRegistryConfig {
         ))
     }
 
+    fn is_standard_spawn_worker(&self, path: &Path) -> bool {
+        [
+            ".loom/scripts/spawn-worker.sh",
+            "defaults/scripts/spawn-worker.sh",
+        ]
+        .iter()
+        .any(|adapter| path == self.workspace_root.join(adapter))
+    }
+
     /// Directory holding per-issue claim locks.
     #[must_use]
     pub fn locks_dir(&self) -> PathBuf {
@@ -383,9 +392,12 @@ impl SweepRegistryConfig {
 
     /// An old installed prompt may never pass the strict worktree argument.
     /// Refuse the Builder dispatch before its claim in such a workspace.
-    fn check_builder_worktree(
+    pub(crate) fn check_builder_worktree(
         &self,
     ) -> Result<(), crate::workspace_hold::WorkspaceHeldDispatchError> {
+        if self.skip_label_flip {
+            return Ok(());
+        }
         crate::install_compat::require_builder_worktree(
             &self.workspace_root.join(".loom/scripts/worktree.sh"),
         )
@@ -916,6 +928,7 @@ pub struct SweepRegistry {
     step_hold_auth: HashMap<SweepId, String>,
     /// Claim-time release evidence until the hold's outcome is settled.
     step_hold_observations: HashMap<SweepId, crate::step_dispatch::reeval_ladder::HoldObservation>,
+    pending_doctor_grants: HashMap<SweepId, crate::step_dispatch::doctor_grant::Reservation>,
     /// #16802: each live step's Builder escalation, keyed by sweep id, from
     /// its launch: the step's `loom.sweep` close says it was escalated. In
     /// memory only; pruned to the registry's entries on every insert.
@@ -1146,6 +1159,7 @@ impl SweepRegistry {
             step_points: HashMap::new(),
             step_hold_auth: HashMap::new(),
             step_hold_observations: HashMap::new(),
+            pending_doctor_grants: HashMap::new(),
             step_escalations: HashMap::new(),
             builder_pr_recoveries: HashMap::new(),
         };

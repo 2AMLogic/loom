@@ -342,7 +342,7 @@ fn forge_op_for(op: &str) -> Option<crate::forge_call_stats::ForgeOp> {
         | "champion_hold.labels"
         | "verdict.labels"
         | "recheck.state_bound" => inv::ISSUE_VIEW_STATE,
-        "recheck.pr_view" | "verdict.handback_read" => inv::PR_VIEW_STATE,
+        "recheck.pr_view" | "verdict.handback_read" | "verdict.label_head" => inv::PR_VIEW_STATE,
         "recheck.issue_view" | "notify.close_targets" => inv::ISSUE_CLOSED_BY_PULL_REQUESTS,
         "latency.timeline" => inv::TIMELINE_READ,
         "champion_hold.ratify_files" | "validate_phase.pr_files" => inv::PR_DIFF_AND_FILES,
@@ -360,7 +360,7 @@ fn forge_op_for(op: &str) -> Option<crate::forge_call_stats::ForgeOp> {
         | "curator.release_claim" => inv::ISSUE_EDIT_LABELS,
         "validate_phase.fail_comment" | "dep.comment" | "notify.comment" => inv::COMMENT_CREATE,
         "dep.edit_body" => inv::ISSUE_EDIT_BODY,
-        "verdict.withdraw_comment" => inv::COMMENT_EDIT_DELETE,
+        "verdict.withdraw_comment" | "verdict.confirm_approval" => inv::COMMENT_EDIT_DELETE,
         _ => return None,
     })
 }

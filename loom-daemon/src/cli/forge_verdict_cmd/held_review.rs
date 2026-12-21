@@ -25,7 +25,55 @@ impl<'a> GhHandback<'a> {
             watch_pid: None,
             failure: None,
             confirmed_head: None,
+            cycle_grant_id: None,
         }
+    }
+
+    /// Pin the result on the dispatch receipt before changing the review
+    /// labels. An interrupted handback can retry at the same verified head.
+    pub(super) fn record_cycle_handback(&self, grant: u64, head: &str) -> Result<(), String> {
+        use crate::champion_hold::doctor_grant::{handback_body, parse_consumed};
+        let records = crate::comment_trust::records::fetch_trusted_comments(
+            &self.repo,
+            &self.pr.to_string(),
+            self.root,
+            false,
+        )
+        .ok_or("could not read the cycle grant receipt")?;
+        if can_act(&records, Mode::Doctor, self.watch_pid) != Some(true) {
+            return Err("Doctor no longer owns the lease for this grant".into());
+        }
+        let (record, body) = records
+            .iter()
+            .find_map(|record| {
+                let body = record["body"].as_str()?;
+                (parse_consumed(body)?.2 == grant).then_some((record["id"].as_u64()?, body))
+            })
+            .ok_or("no receipt on this PR for the dispatched grant")?;
+        let sweep = pr_lease::resolve_sweep(None, self.watch_pid, |key| std::env::var(key).ok());
+        let dispatch = format!("<!-- loom:doctor-grant-dispatch sweep={sweep} -->");
+        if !body.lines().any(|line| line == dispatch) {
+            return Err("grant receipt belongs to a different Doctor dispatch".into());
+        }
+        let updated = handback_body(body, grant, head)
+            .ok_or("grant receipt already names a different head")?;
+        if body != updated {
+            let path = format!("repos/{}/issues/comments/{record}", self.repo);
+            if !self.held_write(
+                "verdict.stale_comment",
+                &[
+                    "api",
+                    "-X",
+                    "PATCH",
+                    &path,
+                    "-f",
+                    &format!("body={updated}"),
+                ],
+            ) {
+                return Err("could not record the Doctor handback head on the grant receipt".into());
+            }
+        }
+        Ok(())
     }
 
     fn pull_document(&self) -> Option<Value> {

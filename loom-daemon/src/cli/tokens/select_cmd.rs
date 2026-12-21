@@ -1,9 +1,8 @@
 //! `loom-daemon tokens select` — the pool's token-selection entry point.
 //!
 //! Extracted from `cli/tokens.rs`'s inline `TokensAction::Select` match arm
-//! (issue #8146) so the parent file does not grow while this handler gains the
-//! `--role` argument that feeds the prompt-cache affinity preference
-//! (`tokens_pool::affinity`). Behavior is otherwise unchanged.
+//! (issue #8146) so the parent file does not grow while this handler gains
+//! arguments. Behavior is otherwise unchanged.
 
 use anyhow::{anyhow, Result};
 
@@ -18,14 +17,9 @@ use std::path::Path;
 /// reselect, draw a seat the launch did not start on and must not be recorded.
 const FOR_LAUNCH_ENV: &str = "LOOM_TOKENS_SELECT_FOR_LAUNCH";
 
-fn record_launch_seat(workspace: &Path, account: &str, cache_affinity_hit: Option<bool>) {
+fn record_launch_seat(workspace: &Path, account: &str) {
     if std::env::var_os(FOR_LAUNCH_ENV).is_some_and(|value| !value.is_empty()) {
-        crate::observability::llm_account::record_drawn_seat_with_affinity(
-            workspace,
-            "claude",
-            account,
-            cache_affinity_hit,
-        );
+        crate::observability::llm_account::record_drawn_seat(workspace, "claude", account);
     }
 }
 
@@ -43,8 +37,8 @@ pub(crate) struct SelectArgs {
     /// or a value the classifier does not recognize, selects account-wide.
     pub model: Option<String>,
     /// The spawning role's name (`LOOM_ROLE`), when the caller knows it.
-    /// Used for Codex guard readiness and Claude prompt-cache affinity; `None` —
-    /// the default, and every pre-#8146 caller — selects exactly as before.
+    /// Used for Codex guard readiness; `None` — the default, and every
+    /// pre-#8146 caller — selects exactly as before.
     pub role: Option<String>,
     /// `--pin-account` (issue #14981): the one Claude account a session
     /// resume may run in. `None` selects as before.
@@ -84,7 +78,7 @@ pub(crate) fn handle_select(args: SelectArgs) -> Result<()> {
     eprintln!("Resolved workspace: {}", ws.display());
     if provider == crate::tokens_pool::AccountProvider::Codex {
         // #8277: the same `--model` this arm's Claude sibling already
-        // accepts (see `select_token_for_model_and_role` below) now also
+        // accepts (see `select_token_for_model`) now also
         // narrows Codex selection past a class-scoped
         // `MODEL_CREDITS_EXHAUSTED` hold (#8058 Phase 2).
         let selected = crate::runtime_preference::codex_guard::select(
@@ -134,14 +128,13 @@ pub(crate) fn handle_select(args: SelectArgs) -> Result<()> {
         &ws,
         select::LaunchSeatRequest {
             model: model.as_deref(),
-            role: role.as_deref(),
             pin_account: pin_account.as_deref(),
             auto_unpin,
         },
     );
     match selection {
         Ok(sel) => {
-            record_launch_seat(&ws, &sel.name, sel.cache_affinity_hit);
+            record_launch_seat(&ws, &sel.name);
             if export {
                 if no_key {
                     println!(

@@ -60,6 +60,13 @@
 //!   for `hold_at_recorded_head` beside `loom:auto-merge-ok`, the standing
 //!   authorization and a trusted comment after the record.
 //!
+//! - **the cycle grant** (#17447, [`super::doctor_grant`]): read with the
+//!   hold markers of every blocked PR and bound to the PR's vouched head
+//!   (a grant for another head, or an unverified listing, admits nothing).
+//!   The gather emits the grant's lifecycle spans and closes a granted
+//!   cycle that ended in a blocking review: the cap record when the thrash
+//!   bound posts none, and the operator routing the consumption took off.
+//!
 //! - **the Champion ladder's head scope** (#16798, [`ladder_due`]): no
 //!   read of its own. A PR's rung, parsed from the
 //!   body the listing carries, is compared with the head the open-PR listing
@@ -591,7 +598,10 @@ pub fn hold_ci_pending(
 /// a held PR stops spending the tick's draw slots and a pre-claim subprocess
 /// only to be refused `EXIT_BACKSTOP`. One rule, not a second: the hold is
 /// [`crate::judge_backstop::hold_from_comments`] over the PR's trusted
-/// comments. `heads` maps a PR to its head SHA and `labels` to its label
+/// comments. A protected hold's independent second review is held the same
+/// way (#17488): its passes record at the head and label digest like any
+/// Judge's, and a pre-claim refused `EXIT_BACKSTOP` spawns no session.
+/// `heads` maps a PR to its head SHA and `labels` to its label
 /// set; `known` asks the cache for a PR's trusted comments (free), `read`
 /// asks the forge and is called at most `max_reads` times. Fails open: a PR
 /// with no head or labels, past the budget, or whose comments cannot be
@@ -608,7 +618,7 @@ pub fn hold_judge_backstop<'a>(
     let mut reads = 0usize;
     let mut held = 0usize;
     for item in items {
-        if item.step() != Some(Step::Judge) || item.second_review.is_some() {
+        if item.step() != Some(Step::Judge) {
             continue;
         }
         let Some(pr) = item.target() else { continue };
@@ -980,10 +990,17 @@ fn hold_at_recorded_head<'a>(
             result.time_only.insert(pr);
             continue;
         };
-        let recorded_hold_changed = match marker.hold_head.as_deref() {
-            Some(held) => !crate::verdict_gate::same_sha(head, held),
-            None => !timed_retry,
-        };
+        // A binding assessment holds only at the head Champion assessed:
+        // after a rollback past it the notice's head is live again, unassessed.
+        let assessed_elsewhere = marker
+            .protected_bound_head
+            .as_deref()
+            .is_some_and(|assessed| !crate::verdict_gate::same_sha(head, assessed));
+        let recorded_hold_changed = assessed_elsewhere
+            || match marker.hold_head.as_deref() {
+                Some(held) => !crate::verdict_gate::same_sha(head, held),
+                None => !timed_retry,
+            };
         let explicit_release = released.contains(&pr);
         let other_release = (marker.newer_hold_input && !marker.hold_thread_stale)
             || explicit_release
@@ -1145,6 +1162,7 @@ fn pull_markers(
     full: &HashMap<u32, RestPull>,
     thrash_heads: usize,
     trust: &str,
+    policy: &crate::comment_trust::TrustPolicy,
     mut read_thread: impl FnMut(&RestIssue, &Cell<usize>) -> Option<TrustedComments>,
 ) -> (HashMap<u32, PullMarkers>, u64) {
     let mut out = HashMap::new();
@@ -1204,8 +1222,17 @@ fn pull_markers(
             }
             continue;
         };
-        let markers =
+        let mut markers =
             PullMarkers::from_trusted_bounded(&trusted, &repo.slug, row.number, thrash_heads);
+        if repo.supports_pr_leases() {
+            markers = markers.with_cycle_grant(
+                &trusted,
+                policy,
+                &format!("{}#{}", repo.slug, row.number),
+            );
+        } else {
+            markers.second_review = None;
+        }
         cache().insert(key, ThreadEntry::new(row, trust, markers.clone()));
         out.insert(row.number, markers);
     }
@@ -1490,7 +1517,7 @@ pub fn list(
         tick: gather_start,
     };
     let (markers, marker_reads) =
-        pull_markers(&repo, &rows, &full, thrash_heads, &trust, |row, budget| {
+        pull_markers(&repo, &rows, &full, thrash_heads, &trust, &policy, |row, budget| {
             let comments = threads.comments(row, budget).ok()?;
             Some(TrustedComments::filtered(&policy, comments))
         });
@@ -1498,7 +1525,10 @@ pub fn list(
         .iter()
         .filter(|r| r.is_pull_request)
         .map(|r| {
-            let m = markers.get(&r.number).cloned().unwrap_or_default();
+            let mut m = markers.get(&r.number).cloned().unwrap_or_default();
+            // #17447: a cycle grant admits a pass only at the head the
+            // listing vouches for; `heads` is empty when it cannot.
+            m.bind_cycle_grant(heads.get(&r.number).map(String::as_str));
             match full.get(&r.number) {
                 Some(p) => {
                     let mut pull = PullInput::from_rest(p, &slug, &policy, false, m);
@@ -1512,11 +1542,19 @@ pub fn list(
     let mode = resolve_merge_mode(root).map(|m| m.mode);
     let queue_mode = matches!(mode, Ok(MergeMode::Queue));
     let queue_unknown = read_queue_membership(mode, &gh_bin, &slug, &mut pulls);
+    let github_issue_urls = crate::verdict_gate::github_issue_urls(root);
     let linked_by_pr: Vec<u32> = pulls
         .iter()
         .flat_map(|p| {
-            linked_issues(p.body.as_deref(), p.head_ref.as_deref(), p.same_repo, p.author_untrusted)
-                .into_keys()
+            linked_issues(
+                &slug,
+                p.body.as_deref(),
+                p.head_ref.as_deref(),
+                p.same_repo,
+                p.author_untrusted,
+                github_issue_urls,
+            )
+            .into_keys()
         })
         .collect();
     let ready: Vec<u32> = rows
@@ -1559,7 +1597,11 @@ pub fn list(
         &rows,
         pulls,
         &facts,
-        RepoInput { main_red },
+        RepoInput {
+            slug: slug.clone(),
+            github_issue_urls,
+            main_red,
+        },
         HostInput {
             held_capabilities: held_capabilities.clone(),
             extra_skip_labels: crate::work_finder::resolve_extra_skip_labels_with_config(
@@ -1708,6 +1750,22 @@ pub fn list(
     if thrash_records > 0 {
         log::debug!(
             "work_finder: {slug}: {thrash_records} cap record(s) posted at the review thrash bound"
+        );
+    }
+    // #17447: the cycle grants the markers show — their lifecycle spans,
+    // and the close of a granted cycle that ended in a blocking review.
+    let grant_closes = super::doctor_grant::tick(
+        &slug,
+        root,
+        Path::new(&gh_bin),
+        &rows,
+        &markers,
+        &heads,
+        stale_listing,
+    );
+    if grant_closes > 0 {
+        log::debug!(
+            "work_finder: {slug}: {grant_closes} granted cycle(s) closed with a cap record"
         );
     }
     let released: HashSet<u32> = rows

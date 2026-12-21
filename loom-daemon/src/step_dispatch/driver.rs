@@ -57,6 +57,10 @@ pub struct TickInputs<'a> {
     /// The discovery tier chain that builds the tick's snapshot (#12311,
     /// `forge.mirror.discovery`).
     pub discovery: crate::discovery::Chain,
+    /// Called once the tick's listings are weighed and before its first
+    /// spawn, with the report as the draw then sees it (#14560): the loop
+    /// captures the queue count from it for publication during a slow draw.
+    pub on_listed: Option<&'a (dyn Fn(&TickReport) + Sync)>,
 }
 
 /// What a workspace's listing said beyond its items.
@@ -95,24 +99,28 @@ pub fn shape_pool(
         0
     };
     if listing.fixes_only {
-        weighing.pool.retain(|c| {
-            if c.item.lane == Lane::RedMain
-                || !matches!(c.step, Step::Builder | Step::ChampionMerge)
-            {
-                return true;
-            }
-            *weighing.excluded.entry(Exclusion::RedMainOnly).or_default() += 1;
-            weighing
-                .excluded_items
-                .push(super::item_draw::ExcludedItem {
-                    item: c.item.clone(),
-                    exclusion: Exclusion::RedMainOnly,
-                    gate_until: None,
-                });
-            false
+        weighing.exclude_where(Exclusion::RedMainOnly, |c| {
+            c.item.lane != Lane::RedMain && matches!(c.step, Step::Builder | Step::ChampionMerge)
         });
     }
     held
+}
+
+/// Probe the installed helper once for this workspace's remaining Builders.
+/// A repair takes effect at the next draw. Spawn checks again before claiming.
+pub(super) fn exclude_incompatible_builders(
+    weighing: &mut super::item_draw::Weighing,
+    registry: &Mutex<SweepRegistry>,
+) {
+    if !weighing.pool.iter().any(|c| c.step == Step::Builder) {
+        return;
+    }
+    let config = lock(registry).config().clone();
+    if let Err(err) = config.check_builder_worktree() {
+        let held =
+            weighing.exclude_where(Exclusion::InstallIncompatible, |c| c.step == Step::Builder);
+        log::warn!("work_finder: {held} Builder step(s) excluded from the draw: {err}");
+    }
 }
 
 /// Record on `report` what workspace `idx`'s listings cost this tick
@@ -878,6 +886,7 @@ impl StepDriver {
             // items leave the pool.
             let in_flight = claims.items.len();
             let held = shape_pool(&mut weighing, &claims, listing);
+            exclude_incompatible_builders(&mut weighing, registry);
             champion_gates.insert(
                 idx,
                 (
@@ -1010,6 +1019,24 @@ impl StepDriver {
             &mut spawner,
             &offers,
             &local_role_holds,
+            &mut |report| {
+                for (idx, failed, listing, held) in &notes {
+                    note_listing(report, *idx, failed.as_ref(), *listing, *held);
+                }
+                // #15182: a repo the gather deadline skipped was never listed this
+                // tick — its ready queue is unread, not empty. Recording the listing
+                // incomplete gives it the same #11139 treatment a partial listing
+                // already gets, so consumers that read a missing row as a departure
+                // (the disposition tracker, dwell, dispatch eligibility) preserve its
+                // rows instead of emitting false `left_queue` observations.
+                for idx in &deadline_skipped {
+                    report.note_listing(*idx, false);
+                }
+                report.note_halts(input.halted, Some(input.halt_causes), input.roots.len());
+                if let Some(observe) = input.on_listed {
+                    observe(report);
+                }
+            },
         );
         // An offer the tick did not claim failed a gate or found no slot:
         // give it back so its row does not sit out the captain's TTL.
@@ -1062,20 +1089,7 @@ impl StepDriver {
             budget: result.budget,
             stop: Some(result.stop.as_str()),
         });
-        for (idx, failed, listing, held) in &notes {
-            note_listing(&mut report, *idx, failed.as_ref(), *listing, *held);
-        }
-        // #15182: a repo the gather deadline skipped was never listed this
-        // tick — its ready queue is unread, not empty. Recording the listing
-        // incomplete gives it the same #11139 treatment a partial listing
-        // already gets, so consumers that read a missing row as a departure
-        // (the disposition tracker, dwell, dispatch eligibility) preserve its
-        // rows instead of emitting false `left_queue` observations.
-        for idx in &deadline_skipped {
-            report.note_listing(*idx, false);
-        }
         report.occupancy = Some(total + report.dispatched);
-        report.note_halts(input.halted, Some(input.halt_causes), input.roots.len());
         if !result.passes.is_empty() {
             log::info!(
                 "work_finder: step tick: {} draw(s), {} spawned of {} slot(s), stopped {}, \

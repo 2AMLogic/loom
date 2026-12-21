@@ -29,7 +29,7 @@ use crate::champion_hold::classify::{
 };
 use crate::champion_hold::ratification::{review_stamp, trusted_key_status, Gate, Keys};
 use crate::cmd_out::CmdOutcome;
-use crate::comment_trust::records::parse_records;
+use crate::comment_trust::{records::parse_records, TrustPolicy};
 use crate::role_runner::ratification_lane::{KeyStatus, LaneStatus};
 use anyhow::Result;
 use serde_json::Value;
@@ -48,6 +48,10 @@ pub enum ChampionHoldCommand {
     /// Exit 3 with no stdout when a read failed.
     Classify(TargetArgs),
 
+    /// Whether Champion may consider its ordinary forward-progress exception.
+    /// A human-granted cycle on the current head stays under operator control.
+    CappedRecovery(TargetArgs),
+
     /// Print the marker to post a "Merge Failed" notice under, when no trusted
     /// notice for `--head` stands yet (exit 0); exit 1 when one does, so the
     /// notice posts at most once per head (#11932); exit 3 when unreadable.
@@ -63,7 +67,7 @@ pub enum ChampionHoldCommand {
     /// Decide the ratification hold's tick for a PR (#12992): reads the head
     /// contents of every spec/decision file the PR changes and the trusted
     /// comments, and prints `LOOM-CHAMPION-RATIFICATION verdict=<clear|hold>
-    /// action=<none|hold|stands|release|keys|doctor|routed|clear> pr=<N>
+    /// action=<none|hold|stands|release|keys|doctor|capped|routed|clear> pr=<N>
     /// head=<sha> files=<a,b|-> keys=<pass|hold> ee=<v|legacy|-|unreadable>
     /// market=<…> ee_url=<url|-> market_url=<url|-> gate=<-|self-author|
     /// same-session> retry_pending=<true|false> held=<true|false> reviews=<stamp>`. A pending notice at this
@@ -125,7 +129,7 @@ fn read(op: &'static str, repo: &str, args: &[&str], root: &Path) -> CmdOutcome 
     }
 }
 
-fn trusted_comments(repo: &str, pr: u64, root: &Path) -> Option<Vec<Value>> {
+fn trusted_comments(repo: &str, pr: u64, root: &Path, policy: &TrustPolicy) -> Option<Vec<Value>> {
     let path = format!("repos/{repo}/issues/{pr}/comments");
     let listing = crate::comment_trust::records::fetch_comment_listing_with(
         || {
@@ -135,7 +139,7 @@ fn trusted_comments(repo: &str, pr: u64, root: &Path) -> Option<Vec<Value>> {
         },
         crate::forge_retry::thread_sleep,
     )?;
-    crate::comment_trust::TrustPolicy::for_root(root).trusted_listing(&listing)
+    policy.trusted_listing(&listing)
 }
 
 impl TargetArgs {
@@ -145,7 +149,7 @@ impl TargetArgs {
 
     /// The PR's trusted comment bodies, oldest first. `None` when unreadable.
     fn trusted_bodies(&self, root: &Path) -> Option<Vec<String>> {
-        let comments = trusted_comments(self.repo(), self.pr, root)?;
+        let comments = trusted_comments(self.repo(), self.pr, root, &TrustPolicy::for_root(root))?;
         Some(
             comments
                 .iter()
@@ -195,8 +199,40 @@ impl ChampionHoldCommand {
     pub fn run_with_gate(self, gate: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
         let root = super::forge_identity_cmd::workspace();
         gate(&root)?;
+        // The step engine only honors operator grants on GitHub. Preserve
+        // ordinary capped recovery on a forge without the PR lease protocol.
+        if matches!(self, Self::CappedRecovery(_)) && crate::gitea_read::on_gitea(&root) {
+            println!("eligible");
+            return Ok(());
+        }
         crate::forge_cmd::decline_gitea(Some(&root));
         match self {
+            ChampionHoldCommand::CappedRecovery(t) => {
+                use crate::champion_hold::doctor_grant;
+                let repo = t.repo();
+                let pull =
+                    TargetArgs::read_json(repo, &format!("repos/{repo}/pulls/{}", t.pr), &root)
+                        .unwrap_or_else(|| unreadable("capped-recovery", t.pr, "pull"));
+                let head = pull
+                    .pointer("/head/sha")
+                    .and_then(Value::as_str)
+                    .filter(|head| doctor_grant::full_head(head))
+                    .unwrap_or_else(|| unreadable("capped-recovery", t.pr, "head"));
+                let policy = TrustPolicy::for_root(&root);
+                let records = trusted_comments(repo, t.pr, &root, &policy)
+                    .unwrap_or_else(|| unreadable("capped-recovery", t.pr, "trusted comments"));
+                let cycle =
+                    doctor_grant::read(&records, &policy, &doctor_grant::block_id(&pull, t.pr));
+                println!(
+                    "{}",
+                    if cycle.operator_cycle_at(head) {
+                        "parked"
+                    } else {
+                        "eligible"
+                    }
+                );
+                Ok(())
+            }
             ChampionHoldCommand::Classify(t) => {
                 let labels = t
                     .labels(&root)
@@ -278,8 +314,8 @@ impl ChampionHoldCommand {
 /// The ratification verb's stdout line; exits 3 on any failed read.
 fn ratification_line(t: &TargetArgs, root: &Path) -> String {
     use crate::champion_hold::ratification::{
-        decide, episode, notice_covers_reviews, scan, unreadable_candidates, Action, ChangedFile,
-        Comment, Config, Episode, Verdict, HOLD_MARKER,
+        decide, episode, notice_covers_reviews, scan_complete, Action, ChangedFile, Comment,
+        Config, Episode, Verdict, HOLD_MARKER,
     };
     let repo = t.repo();
     let fail = |what: &str| -> ! { unreadable("ratification", t.pr, what) };
@@ -322,12 +358,16 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
     // A candidate whose head content could not be read must fail closed
     // (#13932): exit 3, the documented read-failed path, even when other
     // files already hold — never a truncated `files=` list at rc=0.
-    if !unreadable_candidates(&files, &cfg).is_empty() {
-        fail("head content");
-    }
-    let records = trusted_comments(repo, t.pr, root).unwrap_or_else(|| fail("trusted comments"));
+    let verdict = scan_complete(&files, &cfg);
+    let (name, listed) = match &verdict {
+        Verdict::Clear => ("clear", "-".to_string()),
+        Verdict::Hold(paths) => ("hold", paths.join(",")),
+        Verdict::Unreadable(_) => fail("head content"),
+    };
+    let policy = TrustPolicy::for_root(root);
+    let records =
+        trusted_comments(repo, t.pr, root, &policy).unwrap_or_else(|| fail("trusted comments"));
     let comments: Vec<Comment> = records.iter().filter_map(Comment::from_record).collect();
-    let verdict = scan(&files, &cfg);
     let action_for = |keys| decide(&verdict, &comments, &head, keys);
     let cols = key_cols(&pull, &head, t.pr, &records, |status| {
         // Check authors only if this rejection would otherwise route to Doctor.
@@ -377,19 +417,12 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
             );
         }
     }
-    let (name, hit) = match &verdict {
-        Verdict::Clear => ("clear", Vec::new()),
-        Verdict::Hold(h) => ("hold", h.clone()),
-        // Normally gated by `unreadable_candidates` above (exit 3 before
-        // `scan` runs); if that gate ever stops preceding `scan`, degrade to
-        // the same reported refusal rather than panic the merge gate.
-        Verdict::Unreadable(_) => fail("head content"),
-    };
-    let listed = if hit.is_empty() {
-        "-".to_string()
-    } else {
-        hit.join(",")
-    };
+    let action = action.after_grant(
+        &records,
+        &policy,
+        &head,
+        &crate::champion_hold::doctor_grant::block_id(&pull, t.pr),
+    );
     format!(
         "LOOM-CHAMPION-RATIFICATION verdict={name} action={} pr={} head={head} files={listed} \
          keys={} ee={} market={} ee_url={} market_url={} gate={} retry_pending={retry_pending} held={held} reviews={}",
@@ -632,7 +665,7 @@ fn calibration_report(
             .and_then(Value::as_str)
             .and_then(|s| s.parse::<chrono::DateTime<chrono::Utc>>().ok())
             .ok_or_else(|| format!("PR #{pr}: merge time unreadable"))?;
-        let trusted = trusted_comments(repo, pr, root)
+        let trusted = trusted_comments(repo, pr, root, &TrustPolicy::for_root(root))
             .ok_or_else(|| format!("PR #{pr}: comments unreadable"))?;
         let bodies: Vec<String> = trusted
             .iter()

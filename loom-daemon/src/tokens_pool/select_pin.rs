@@ -6,6 +6,9 @@
 //! answer for that launch: it never draws, it either hands out the named
 //! account or refuses.
 //!
+//! A fresh launch also pins its draw when admission checks that account's
+//! command store. Both launches must use the exact account.
+//!
 //! Fail closed: an account that is missing, empty, not a Claude account,
 //! bad-marked (for the model class, when one is given) or ranked
 //! `exhausted`/`blocked` is an error. It is never replaced by another account,
@@ -21,21 +24,10 @@ use super::{
 };
 use std::path::Path;
 
-/// `true` for a name that can only be a plain pool account name: letters,
-/// digits, `.`, `_`, `-`, not starting with `.` (so no path component, no
-/// dotfile such as `.ranking`).
-fn is_plain_account_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.starts_with('.')
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-}
-
 /// Select exactly the account `pin`, or fail.
 ///
 /// `model_class` narrows the `.bad_tokens` check the same way it does for
-/// [`super::select_token_for_class_and_role`]: an account bad-marked only for
+/// [`super::select_token_for_class`]: an account bad-marked only for
 /// another model class is still eligible.
 ///
 /// # Errors
@@ -47,11 +39,10 @@ pub fn select_pinned_token(
 ) -> Result<SelectedToken, EmptyTokenPoolError> {
     let refuse = |why: String| {
         EmptyTokenPoolError(format!(
-            "Pinned account '{pin}' cannot be used: {why}. A session resume needs this exact \
-             account; refusing to select a different one."
+            "Pinned account '{pin}' cannot be used: {why}. Refusing to select a different account."
         ))
     };
-    if !is_plain_account_name(pin) {
+    if crate::tokens_pool::account_registry::validate_name(pin).is_err() {
         return Err(refuse("it is not a valid account name".to_string()));
     }
     let tokens_dir = resolve_tokens_dir(workspace);
@@ -83,7 +74,6 @@ pub fn select_pinned_token(
         key,
         mode: "pinned",
         upstream_id: upstream_id_for(&manifest, pin),
-        cache_affinity_hit: None,
     })
 }
 

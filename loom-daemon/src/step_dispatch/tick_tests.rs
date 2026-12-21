@@ -213,6 +213,46 @@ fn run_knobs(
 }
 
 #[test]
+fn incompatible_builder_helper_leaves_the_slot_for_a_curator_until_repaired() {
+    use crate::step_dispatch::driver::exclude_incompatible_builders;
+    use crate::sweep_registry::{SweepRegistry, SweepRegistryConfig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let scripts = dir.path().join(".loom/scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    let helper = scripts.join("worktree.sh");
+    let registry = SweepRegistry::shared(SweepRegistryConfig::new(dir.path().to_path_buf()));
+    let mut rows = vec![row(1, &["loom:triage"], "", false)];
+    rows.extend((2..=65).map(|n| row(n, &["loom:issue"], "", false)));
+
+    let draw = |rows: &[RestIssue]| {
+        let mut ws = workspace(0, "acme/one", rows);
+        exclude_incompatible_builders(&mut ws.weighing, &registry);
+        let mut spawner = FakeSpawner::default();
+        let tick = run_with(vec![ws], limits(1), &mut spawner);
+        assert_eq!(tick.draws, 1);
+        assert_eq!(tick.report.dispatched, 1);
+        assert!(tick.passes.is_empty());
+        (tick.report, spawner.asked)
+    };
+
+    std::fs::write(&helper, "#!/bin/sh\nexit 0\n").unwrap();
+    let (report, asked) = draw(&rows);
+    assert_eq!(asked, [(0, 1, StepRole::Curator, 1)]);
+    assert_eq!(report.depth[0].excluded["install_incompatible"], 64);
+    assert_eq!(report.skipped_host_constraint, 64);
+    assert_eq!(report.errors, 0);
+    // A helper changed after selection has the same scheduling reason at spawn.
+    assert_eq!(disposition_of("install_incompatible"), Qd::HostConstraint);
+    assert_eq!(refusal_skip("install_incompatible"), PickSkipReason::HostConstraint);
+
+    std::fs::write(helper, crate::install_compat::STRICT_BUILDER_CAPABILITY).unwrap();
+    let (report, asked) = draw(&rows[1..]); // The Curator already ran.
+    assert_eq!(report.depth[0].pool["builder"], 64);
+    assert_eq!(asked[0].2, StepRole::Builder);
+}
+
+#[test]
 fn every_stage_gets_its_step_and_claimed_and_parked_items_are_skipped() {
     let mut spawner = FakeSpawner {
         refuse: vec![(3, "claimed")],
@@ -375,6 +415,79 @@ fn a_halted_workspace_is_never_drawn() {
         .queue
         .iter()
         .all(|r| r.disposition == Some(Qd::WorkspaceHalted)));
+}
+
+/// #14560: the pre-draw report reaches `on_listed` exactly once, before
+/// the first spawn, with every pooled row unresolved and the holds the draw
+/// knows before it (a halted workspace) already on its rows; the completion
+/// report is the one that carries the draws' answers.
+#[test]
+fn the_listed_report_precedes_the_first_spawn_with_the_pool_undrawn() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// Refuses every spawn as a lost claim, so the slot redraws and the
+    /// tick makes several attempts, each recorded after the hook's call.
+    struct Recording {
+        events: Rc<RefCell<Vec<&'static str>>>,
+    }
+    impl StepSpawner for Recording {
+        fn spawn(&mut self, _: usize, _: &StepSpawnRequest) -> SpawnResult {
+            self.events.borrow_mut().push("spawn");
+            SpawnResult::Refused("claim_lost".to_string())
+        }
+    }
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut spawner = Recording {
+        events: Rc::clone(&events),
+    };
+    let halted = workspace(1, "acme/held", &forge());
+    let halted_rows = halted.weighing.pool.len();
+    let mut halted = halted;
+    halted.halted = true;
+    let open = workspace(0, "acme/one", &forge());
+    let open_rows = open.weighing.pool.len();
+    let mut listed = None;
+    let tick = run_with_role_holds(
+        vec![open, halted],
+        limits(4),
+        &seed(),
+        &PoolKnobs::default(),
+        &mut spawner,
+        &[],
+        &BTreeSet::new(),
+        &mut |report| {
+            events.borrow_mut().push("listed");
+            assert!(listed.is_none(), "the hook runs once");
+            listed = Some(report.clone());
+        },
+    );
+    let events = events.borrow();
+    assert_eq!(events.first(), Some(&"listed"), "{events:?}");
+    assert_eq!(events.iter().filter(|e| **e == "listed").count(), 1);
+    assert!(
+        events.iter().filter(|e| **e == "spawn").count() >= 2,
+        "the draws ran after it: {events:?}"
+    );
+
+    let listed = listed.expect("the hook ran");
+    assert_eq!(listed.queue.len(), open_rows + halted_rows);
+    assert!(listed
+        .queue
+        .iter()
+        .filter(|r| r.key.workspace_idx == 0)
+        .all(|r| r.disposition.is_none()));
+    assert!(listed
+        .queue
+        .iter()
+        .filter(|r| r.key.workspace_idx == 1)
+        .all(|r| r.disposition == Some(Qd::WorkspaceHalted)));
+    assert_eq!(listed.dispatched, 0);
+    assert!(
+        tick.report.queue.iter().all(|r| r.disposition.is_some()),
+        "the completion report resolves every row"
+    );
 }
 
 #[test]
@@ -2003,7 +2116,10 @@ fn doctor_workspace(
         rows,
         pulls,
         &IssueFacts::default(),
-        RepoInput { main_red: true },
+        RepoInput {
+            main_red: true,
+            ..RepoInput::default()
+        },
         HostInput::default(),
     );
     let items = draw_inputs(step_item::classify(&inputs), rows, |_, _| None);

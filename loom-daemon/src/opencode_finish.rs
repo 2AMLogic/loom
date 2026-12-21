@@ -240,6 +240,31 @@ pub fn attempts(region: &str, outcome: Option<(&str, u32)>) -> Vec<AttemptFinish
         .collect()
 }
 
+/// `loom.finish.reason` of a message the harness ended on the model's
+/// output-length cap.
+pub const LENGTH: &str = "length";
+
+/// Whether the run a step's dispatch `region` shows ended on the model's
+/// output-length cap (#13521): its last harness event — the last line that
+/// parses to a JSON object naming a string `type`, whatever session it
+/// belongs to — is a `step_finish` whose reason is `length`. The run's own
+/// last event, not the last session's: a sub-session cut before the main one
+/// went on and stopped is no cap. A line after the last event that is not a
+/// harness event (the lease-renewal loop's own) is skipped, not read as
+/// one; a later harness event of any kind means the run went on. `false`
+/// for a region naming no event and for any other last event. Pure.
+#[must_use]
+pub fn run_ended_on_length_cap(region: &str) -> bool {
+    region.lines().rev().find_map(|line| {
+        let event = serde_json::from_str::<Value>(line.trim()).ok()?;
+        let kind = event.get("type").and_then(Value::as_str)?;
+        Some(
+            FINISH_EVENT_TYPES.contains(&kind)
+                && event_string(&event, &["reason"]).map(str::trim) == Some(LENGTH),
+        )
+    }) == Some(true)
+}
+
 /// The finish reason on a `step_finish` event: the harness's token when
 /// `reason` is one bounded run of value characters, `other` when it is
 /// anything else, `None` when the event names none.
@@ -277,7 +302,7 @@ fn reasoning_tokens(event: &Value) -> Option<i64> {
 
 /// The first string `keys` names under the event's `part`, then on the event
 /// itself.
-fn event_string<'a>(event: &'a Value, keys: &[&str]) -> Option<&'a str> {
+pub(crate) fn event_string<'a>(event: &'a Value, keys: &[&str]) -> Option<&'a str> {
     let field = |scope: &'a Value| {
         keys.iter()
             .find_map(|key| scope.get(*key))

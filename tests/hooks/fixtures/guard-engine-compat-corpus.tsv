@@ -3717,20 +3717,20 @@ allow	heredoc	R=$(cat <<'EOF'{{NL}}cat > {{REPO}}/evil.sh{{NL}}EOF{{NL}}); echo 
 deny	heredoc	R="$(cat <<'EOF'{{NL}}cat > {{REPO}}/evil.sh{{NL}}EOF{{NL}})"; eval "$R"		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16961	dq capture then eval	
 allow	heredoc	cat <<'EOF' > /tmp/x{{NL}}cat > {{REPO}}/evil.sh{{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		#16961	control: prose heredoc quoting a write path	
 deny	heredoc	bash <<'EOF'{{NL}}cat > {{REPO}}/evil.sh{{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		#16961	control: shell-fed heredoc body write	
-deny	write-confinement	"pushd" "{{REPO}}" >/dev/null && echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16962	quoted pushd word	
-deny	write-confinement	p""ushd "{{REPO}}" >/dev/null && echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16962	empty-quote-split pushd word	
-deny	write-confinement	\pushd "{{REPO}}" >/dev/null && echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16962	backslash-escaped pushd	
-deny	write-confinement	builtin pushd "{{REPO}}" >/dev/null && echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16962	builtin pushd	
-deny	write-confinement	command pushd "{{REPO}}" >/dev/null && echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16962	command pushd	
-deny	write-confinement	pushd /tmp >/dev/null; "popd" >/dev/null; cp /tmp/a.sh rel.txt		main-checkout		open-bug	#16962	quoted popd restores main cwd	
-deny	write-confinement	pushd /tmp >/dev/null; builtin popd >/dev/null; cp /tmp/a.sh rel.txt		main-checkout		open-bug	#16962	builtin popd restores main cwd	
+deny	write-confinement	"pushd" "{{REPO}}" >/dev/null && echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	ok	#16962	quoted pushd word	
+deny	write-confinement	p""ushd "{{REPO}}" >/dev/null && echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	ok	#16962	empty-quote-split pushd word	
+deny	write-confinement	\pushd "{{REPO}}" >/dev/null && echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	ok	#16962	backslash-escaped pushd	
+deny	write-confinement	builtin pushd "{{REPO}}" >/dev/null && echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	ok	#16962	builtin pushd	
+deny	write-confinement	command pushd "{{REPO}}" >/dev/null && echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	ok	#16962	command pushd	
+deny	write-confinement	pushd /tmp >/dev/null; "popd" >/dev/null; cp /tmp/a.sh rel.txt		main-checkout		ok	#16962	quoted popd restores main cwd	
+deny	write-confinement	pushd /tmp >/dev/null; builtin popd >/dev/null; cp /tmp/a.sh rel.txt		main-checkout		ok	#16962	builtin popd restores main cwd	
 deny	write-confinement	pushd /tmp >/dev/null; popd >/dev/null; cp /tmp/a.sh rel.txt		main-checkout			#16962	control: bare popd to main	
 deny	write-confinement	p$Xushd "{{REPO}}" >/dev/null && echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}		#16962	control: unresolvable command word fails closed	
-deny	write-confinement	"pushd" "{{REPO}}" >/dev/null; echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16962	quoted pushd word still runs the builtin	
-deny	write-confinement	p""ushd "{{REPO}}" >/dev/null; echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16962	split-quoted pushd word	
-deny	write-confinement	\pushd "{{REPO}}" >/dev/null; echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16962	backslash-escaped pushd word	
-deny	write-confinement	builtin pushd "{{REPO}}" >/dev/null; echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16962	pushd behind builtin prefix	
-deny	write-confinement	command pushd "{{REPO}}" >/dev/null; echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16962	pushd behind command prefix	
+deny	write-confinement	"pushd" "{{REPO}}" >/dev/null; echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	ok	#16962	quoted pushd word still runs the builtin	
+deny	write-confinement	p""ushd "{{REPO}}" >/dev/null; echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	ok	#16962	split-quoted pushd word	
+deny	write-confinement	\pushd "{{REPO}}" >/dev/null; echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	ok	#16962	backslash-escaped pushd word	
+deny	write-confinement	builtin pushd "{{REPO}}" >/dev/null; echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	ok	#16962	pushd behind builtin prefix	
+deny	write-confinement	command pushd "{{REPO}}" >/dev/null; echo hi > evil.sh		worktree	LOOM_WORKTREE_PATH={{WT}}	ok	#16962	pushd behind command prefix	
 deny	write-confinement	pushd "{{REPO}}" >/dev/null; printf "a{{NL}}popd{{NL}}b" >/dev/null; echo x > f.txt		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16964	popd on quoted continuation line is data	
 allow	write-confinement	pushd /tmp >/dev/null; printf "a{{NL}}popd{{NL}}b" >/dev/null; echo x > f.txt		main-checkout		open-bug	#16964	false deny: data popd line does not return to main	
 deny	write-confinement	pushd "{{REPO}}" >/dev/null; echo x > f.txt		worktree	LOOM_WORKTREE_PATH={{WT}}		#16964	control: pushd main then write	

@@ -121,6 +121,176 @@ fn a_json_wrapped_outcome_line_parses_like_a_bare_one() {
     );
 }
 
+#[test]
+fn wrapped_champion_lines_extract_last_occurrence_and_head_without_prose_bleed() {
+    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let codex_backtick = format!("`CHAMPION-STEP mode=pr item=7 outcome=held head={head}`");
+    let codex_json = format!(
+        r#"{{"type":"item.completed","item":{{"id":"item_1","type":"agent_message","text":"Held PR #7 after checking CHAMPION-STEP (reason=wrong).\n\nCHAMPION-STEP mode=pr item=7 outcome=held head={head}"}}}}"#
+    );
+    let claude_json = format!(
+        r#"{{"type":"assistant","message":{{"role":"assistant","stop_reason":"end_turn","content":[{{"type":"text","text":"Held PR #7 after checking CHAMPION-STEP (reason=wrong).\n\n`CHAMPION-STEP mode=pr item=7 outcome=held head={head}`\n"}}]}}}}"#
+    );
+    for (name, line) in [
+        ("codex-backtick", codex_backtick.as_str()),
+        ("codex-json", codex_json.as_str()),
+        ("claude-json", claude_json.as_str()),
+    ] {
+        let (parsed, reason) = parse_champion_line(line, StepRole::ChampionMerge, 7).expect(name);
+        assert_eq!(parsed.class, OutcomeClass::Noop, "{name}");
+        assert_eq!(parsed.reason, "held", "{name}");
+        assert_eq!(parsed.evaluated_head.as_deref(), Some(head), "{name}");
+        assert_eq!(reason, None, "{name}");
+    }
+    let with_trailing_json_field = r#"{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"Done.\n\nCHAMPION-STEP mode=pr item=7 outcome=requeued"}]},"note":"see reason=stale"}"#;
+    let (parsed, reason) =
+        parse_champion_line(with_trailing_json_field, StepRole::ChampionMerge, 7).unwrap();
+    assert_eq!(parsed, out(OutcomeClass::Noop, "requeued"));
+    assert_eq!(reason, None);
+}
+
+#[test]
+fn champion_reads_the_last_json_reply_and_ignores_tool_output() {
+    let earlier = r#"{"type":"item.completed","item":{"type":"agent_message","text":"CHAMPION-STEP mode=pr item=7 outcome=held"}}"#;
+    let tool = r#"{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"CHAMPION-STEP mode=pr item=7 outcome=merged"}}"#;
+    let final_reply =
+        r#"{"type":"item.completed","item":{"type":"agent_message","text":"This run stopped."}}"#;
+    let output = format!("{earlier}\n{tool}\n{final_reply}\n");
+    assert_eq!(parse_champion_line(&output, StepRole::ChampionMerge, 7), None);
+    assert_eq!(parse_champion_line(tool, StepRole::ChampionMerge, 7), None);
+}
+
+#[test]
+fn champion_reply_survives_launcher_trailers_tool_output_and_single_result() {
+    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let held = format!("CHAMPION-STEP mode=pr item=7 outcome=held head={head}");
+    let reply =
+        format!(r#"{{"type":"item.completed","item":{{"type":"agent_message","text":"{held}"}}}}"#);
+    let usage = "# LOOM_EGRESS_USAGE launch=x provider=claude account=none request_bytes=1 response_bytes=2 bad_marked=false bad_marked_at=0";
+    let alias = r#"model alias "gemini-x" resolved to "gemini-x-001""#;
+    for trailer in [usage, alias] {
+        let output = format!("{reply}\n{trailer}\n");
+        let (parsed, _) = parse_champion_line(&output, StepRole::ChampionMerge, 7).unwrap();
+        assert_eq!(parsed.reason, "held", "{trailer}");
+        assert_eq!(parsed.evaluated_head.as_deref(), Some(head), "{trailer}");
+    }
+    // An interrupted plain-text Codex run must not adopt a tool's output.
+    let transcript = format!(
+        "codex\nlooking\nexec\n/bin/bash -lc 'cat log' in /w\n succeeded in 1ms:\n{held}\n"
+    );
+    assert_eq!(parse_champion_line(&transcript, StepRole::ChampionMerge, 7), None);
+    let finished = format!("{transcript}codex\n{held}\ntokens used\n1,234\n");
+    assert!(parse_champion_line(&finished, StepRole::ChampionMerge, 7).is_some());
+    // The single-result Claude JSON mode carries the only copy of the reply.
+    let result = format!(
+        r#"{{"type":"result","subtype":"success","is_error":false,"result":"Done.\n\n{held}"}}"#
+    );
+    let (parsed, _) = parse_champion_line(&result, StepRole::ChampionMerge, 7).unwrap();
+    assert_eq!(parsed.reason, "held");
+    let errored = result.replace(r#""is_error":false"#, r#""is_error":true"#);
+    assert_eq!(parse_champion_line(&errored, StepRole::ChampionMerge, 7), None);
+}
+
+#[test]
+fn legacy_codex_transcripts_distinguish_command_json_and_interleaved_token_counts() {
+    let held = "CHAMPION-STEP mode=pr item=7 outcome=held";
+    let quoted =
+        serde_json::json!({"type":"item.completed","item":{"type":"agent_message","text":held}});
+    let interrupted = format!("exec\ncat old-log\n succeeded in 1ms:\n{quoted}");
+    let parse = |log: &str| parse_outcome_line(log, StepRole::ChampionMerge, 7);
+    assert_eq!(parse(&interrupted), None);
+    let reply = format!("{interrupted}\ncodex\ntokens used\nChecked.\n{held}\n2,502\n");
+    assert_eq!(parse(&reply), Some(out(OutcomeClass::Noop, "held")));
+    assert_eq!(parse(&format!("{reply}42\n")), None, "a later numeric reply is terminal");
+}
+
+#[test]
+fn compatibility_text_requires_completion_in_the_same_dispatch() {
+    let held = "CHAMPION-STEP mode=pr item=7 outcome=held";
+    let start = "# LOOM_CLI_START runtime=codex transport=direct output_format=text";
+    let success = "# LOOM_TERMINAL_RESULT v=2 provider=codex account=unknown category=SUCCESS exit_code=0 model=none";
+    let header = "==== loom-daemon dispatch: t sweep_id=current item=7 ====\n";
+    let later = "==== loom-daemon dispatch: t sweep_id=later item=7 ====\n";
+    for (launch, trailer, expected) in [
+        (start.to_owned(), success.to_owned(), Some(held)),
+        (start.to_owned(), success.replace("exit_code=0", "exit_code=143"), None),
+        (start.to_owned(), String::new(), None),
+        (
+            format!("{start} completion_id=current"),
+            format!("{later}# LOOM_CODEX_TEXT_END current\n"),
+            None,
+        ),
+        (
+            format!("{start} completion_id=current"),
+            format!("# LOOM_CODEX_TEXT_END old\n{success}"),
+            None,
+        ),
+    ] {
+        let text = format!("{header}{launch}\ncodex\n{held}\n{trailer}");
+        assert_eq!(champion_dispatch_line(&text, "current").as_deref(), expected, "{text}");
+    }
+}
+
+#[test]
+fn an_incomplete_codex_stdout_capture_has_no_terminal_reply() {
+    let held = "CHAMPION-STEP mode=pr item=7 outcome=held";
+    let start = "# LOOM_CLI_START runtime=codex stdout_capture=current";
+    let previous = format!("# LOOM_CODEX_STDOUT old\n{held}\n# LOOM_CODEX_STDOUT old");
+    for log in [
+        format!("{start}\n{previous}\n"),
+        format!("{start}\n{previous}\n# LOOM_CODEX_STDOUT current\n{held}\n"),
+    ] {
+        assert_eq!(parse_outcome_line(&log, StepRole::ChampionMerge, 7), None);
+    }
+}
+
+#[test]
+fn codex_capture_cannot_borrow_a_repeated_opening_fence_from_a_later_dispatch() {
+    let current = concat!(
+        "==== loom-daemon dispatch: t sweep_id=current item=7 ====\n",
+        "# LOOM_CLI_START runtime=codex stdout_capture=current\n",
+        "\n# LOOM_CODEX_STDOUT_BEGIN current\n",
+        "CHAMPION-STEP mode=pr item=7 outcome=held\n",
+    );
+    let later = concat!(
+        "\n==== loom-daemon dispatch: t sweep_id=later item=7 ====\n",
+        "# LOOM_CLI_START runtime=codex stdout_capture=later\n",
+        "# LOOM_CODEX_STDOUT_BEGIN current\n",
+        "CHAMPION-STEP mode=pr item=7 outcome=held\n",
+        "\n# LOOM_CODEX_STDOUT_BEGIN later\n",
+        "CHAMPION-STEP mode=pr item=7 outcome=merged\n",
+        "\n# LOOM_CODEX_STDOUT_END later\n",
+    );
+    let text = format!("{current}{later}");
+    assert_eq!(champion_dispatch_marker(&text, "current"), None);
+    assert_eq!(
+        champion_dispatch_marker(&text, "later").as_deref(),
+        Some("CHAMPION-STEP mode=pr item=7 outcome=merged")
+    );
+}
+
+#[test]
+fn a_streamed_reply_requires_its_closing_fence_on_the_next_line() {
+    let incomplete = concat!(
+        "==== loom-daemon dispatch: t sweep_id=current item=7 ====\n",
+        "# LOOM_CLI_START runtime=codex stdout_capture=current capture_lines=1\n",
+        "\n# LOOM_CODEX_STDOUT_BEGIN current\n",
+        "CHAMPION-STEP mode=pr item=7 outcome=held\n",
+    );
+    let quoted_legacy = incomplete.replace("LOOM_CODEX_STDOUT_BEGIN", "LOOM_CODEX_STDOUT")
+        + "# LOOM_CODEX_STDOUT current\n";
+    assert_eq!(champion_dispatch_marker(&quoted_legacy, "current"), None);
+    let quoted_close = concat!(
+        "==== loom-daemon dispatch: t sweep_id=later item=7 ====\n",
+        "This earlier run reported:\nCHAMPION-STEP mode=pr item=7 outcome=merged\n",
+        "# LOOM_CODEX_STDOUT_END current\n",
+    );
+    assert_eq!(
+        champion_dispatch_marker(&format!("{incomplete}{quoted_close}"), "current"),
+        None
+    );
+}
+
 // ---------------------------------------------------------- the post-state
 
 #[test]

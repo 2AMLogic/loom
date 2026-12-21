@@ -1,7 +1,10 @@
 //! Host session adapter boundary. No worker-controlled filesystem export paths.
 use super::*;
+use crate::session_exec::{run_with_admission, CodexAdmission};
 
 pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
+    // Bind the admission before a private launch wraps the Codex command.
+    let admission = CodexAdmission::new(&args.command);
     let root = std::env::var_os("LOOM_WORKSPACE")
         .map(PathBuf::from)
         .or_else(|| {
@@ -31,17 +34,17 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
             roots.push(machine);
         }
     }
-    let host = |mut args: crate::session_exec::HostArgs| {
+    let host = |mut args: crate::session_exec::HostArgs, admission| {
         if leased {
             bail!("a private account lease was inherited but this session is not a configured private clone; refusing a non-private launch");
         }
         if let Some((root, config)) = session_for_container(&roots, &args.container) {
             authorize_unleased(&mut args, &root, &config, &forge_auth::ExecAuth::resolve);
         }
-        crate::session_exec::run_host(args)
+        run_with_admission(args, admission)
     };
     let (Some(root), Some(name)) = (root, name) else {
-        return host(args);
+        return host(args, admission);
     };
     let private_profile = std::env::var_os("CODEX_HOME")
         .or_else(|| std::env::var_os("LOOM_CODEX_HOME"))
@@ -49,10 +52,10 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
     if private_profile.as_ref().is_some_and(|profile| {
         state_dir(profile).is_ok_and(|dir| !dir.join("workspace.json").exists())
     }) {
-        return host(args);
+        return host(args, admission);
     }
     if !configured(&root, &name)? {
-        return host(args);
+        return host(args, admission);
     }
     let (config, dir) = lifecycle::resolve(&root, &name)?;
     let selection = if !leased {
@@ -145,7 +148,7 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
     if let Some(selection) = &selection {
         selection.spawned();
     }
-    let result = crate::session_exec::run_host(args);
+    let result = run_with_admission(args, admission);
     finished.store(true, std::sync::atomic::Ordering::Release);
     let _ = monitor.join();
     let outcome = match &result {
@@ -698,6 +701,7 @@ mod tests {
             env: vec!["LOOM_WORKSPACE=/workspace/repo".into()],
             child_env: vec![],
             stderr_file: None,
+            codex_stdout_id: None,
             command: vec!["codex".into(), "exec".into()],
         }
     }

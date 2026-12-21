@@ -1226,7 +1226,7 @@ mod migrated_sites_tests_e;
 
 #[cfg(test)]
 #[path = "release_gateway_tests.rs"]
-mod release_gateway_tests;
+pub(crate) mod release_gateway_tests;
 
 /// The read router an execution uses (2am#4367 P4): the forge gateway first
 /// ([`crate::forge_gateway::route_read`]), or — for a

@@ -111,6 +111,9 @@ use crate::work_finder::step_item::{Lane, PassReason};
 use crate::work_finder::RepoDepth;
 use crate::work_finder::{PriorityCandidate, TickReport};
 
+/// The checkout's installed helper cannot enforce Builder worktree ownership.
+pub(crate) const REFUSAL_INSTALL_INCOMPATIBLE: &str = "install_incompatible";
+
 /// At most this many item draws fill one slot (design §4.2 step 4).
 pub const MAX_DRAWS_PER_SLOT: u32 = 8;
 /// At most this many passes in one tick (design §4.2 step 4).
@@ -517,6 +520,8 @@ pub fn disposition_of(reason: &str) -> Qd {
         // #16588: no session on this host can reach the status broker a
         // Champion merge step's target requires — this host's constraint.
         REFUSAL_BROKER_UNAVAILABLE => Qd::HostConstraint,
+        // The installed helper may have changed since the pool was shaped.
+        REFUSAL_INSTALL_INCOMPATIBLE => Qd::HostConstraint,
         // #16709: an independent second review refused because this draw
         // admitted a runtime the first approval already used
         // (`runtime_excluded`) waits for another runtime or host, like
@@ -529,7 +534,9 @@ pub fn disposition_of(reason: &str) -> Qd {
         | "model_runtime_mismatch"
         | "admission_refused" => Qd::HostConstraint,
         "roll_paused" => Qd::DeferredCapacity,
-        "workspace_commands_missing" => Qd::WorkspaceCommandsMissing,
+        "workspace_commands_missing" | crate::sweep_registry::step_spawn::UNRESOLVED => {
+            Qd::WorkspaceCommandsMissing
+        }
         crate::sweep_registry::ALREADY_LANDED_REASON => Qd::AlreadyLanded,
         PASS_MERGE => Qd::LeaseHeld,
         _ => Qd::DispatchError,
@@ -609,34 +616,18 @@ pub fn exclude_claimed(w: &mut Weighing, claims: &DrawClaims) {
 /// repo's open-PR listing failed, so a PR linked only by its branch is
 /// invisible and a Builder step could duplicate it. Pure.
 pub fn exclude_builders(w: &mut Weighing) -> usize {
-    use super::item_draw::{ExcludedItem, Exclusion};
-    let before = w.pool.len();
-    let mut taken: Vec<ExcludedItem> = Vec::new();
-    w.pool.retain(|c| {
-        if c.step != crate::work_finder::step_item::Step::Builder {
-            return true;
-        }
-        taken.push(ExcludedItem {
-            item: c.item.clone(),
-            exclusion: Exclusion::Pass(PassReason::SharedPr),
-            gate_until: None,
-        });
-        false
-    });
-    w.excluded_items.extend(taken);
-    let removed = before - w.pool.len();
-    if removed > 0 {
-        *w.excluded
-            .entry(Exclusion::Pass(PassReason::SharedPr))
-            .or_default() += removed;
-    }
-    removed
+    w.exclude_where(super::item_draw::Exclusion::Pass(PassReason::SharedPr), |c| {
+        c.step == crate::work_finder::step_item::Step::Builder
+    })
 }
 
 /// The closed-set skip reason a spawn refusal reads as on `pick.decision`.
 fn refusal_skip(reason: &str) -> PickSkipReason {
     match disposition_of(reason) {
         Qd::LeaseHeld => PickSkipReason::InFlight,
+        Qd::HostConstraint if reason == REFUSAL_INSTALL_INCOMPATIBLE => {
+            PickSkipReason::HostConstraint
+        }
         Qd::HostConstraint => PickSkipReason::Quota,
         Qd::DeferredCapacity => PickSkipReason::Cap,
         Qd::AlreadyLanded => PickSkipReason::AlreadyLanded,
@@ -656,9 +647,10 @@ fn count_exclusions(report: &mut TickReport, w: &Weighing) {
                 &mut report.skipped_in_flight
             }
             E::Pass(PassReason::SharedPr) => &mut report.skipped_pr_open,
-            E::Pass(PassReason::CapabilityMissing) | E::PoolExhausted | E::HostConstraint => {
-                &mut report.skipped_host_constraint
-            }
+            E::Pass(PassReason::CapabilityMissing)
+            | E::PoolExhausted
+            | E::InstallIncompatible
+            | E::HostConstraint => &mut report.skipped_host_constraint,
             E::BuildBackoff => &mut report.deferred_build_backoff,
             E::CoolingDown
             | E::Pass(
@@ -776,12 +768,28 @@ pub fn run_with_offers(
     spawner: &mut dyn StepSpawner,
     offers: &[Offer],
 ) -> StepTick {
-    run_with_role_holds(workspaces, limits, seed, knobs, spawner, offers, &BTreeSet::new())
+    run_with_role_holds(
+        workspaces,
+        limits,
+        seed,
+        knobs,
+        spawner,
+        offers,
+        &BTreeSet::new(),
+        &mut |_| {},
+    )
 }
 
 /// As above, also skip worker-held roles in the local draw. A fresh captain
 /// offer may still take its candidate through the ordinary gates.
-#[allow(clippy::too_many_lines)] // one loop, kept whole so the pass rules read in order.
+///
+/// `on_listed` runs once, before the first spawn, with the report as it
+/// stands once every workspace's pool is seeded and the holds known before
+/// the draw are applied (#14560): every pooled row is there, the ones no
+/// draw has reached yet with no disposition. The spawns are the tick's slow
+/// part, so the loop publishes the queue count from that snapshot instead
+/// of waiting for the draws.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)] // one loop, kept whole so the pass rules read in order.
 pub(crate) fn run_with_role_holds(
     mut workspaces: Vec<StepWorkspace>,
     limits: StepTickLimits,
@@ -790,6 +798,7 @@ pub(crate) fn run_with_role_holds(
     spawner: &mut dyn StepSpawner,
     offers: &[Offer],
     local_role_holds: &BTreeSet<&str>,
+    on_listed: &mut dyn FnMut(&mut TickReport),
 ) -> StepTick {
     let mut pass_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut draws_taken = 0usize;
@@ -879,6 +888,8 @@ pub(crate) fn run_with_role_holds(
             }
         }
     }
+    // #14560: the count is known here; the draws below only spend time.
+    on_listed(&mut report);
     let mut draw = ItemDraw::new(
         pool,
         repos,
@@ -940,6 +951,7 @@ pub(crate) fn run_with_role_holds(
                 .as_ref()
                 .map(|r| r.exclude_runtimes.clone())
                 .unwrap_or_default(),
+            cycle_grant: c.item.cycle_grant.clone(),
         };
         match spawner.spawn(idx, &request) {
             SpawnResult::Spawned => {
@@ -1118,6 +1130,7 @@ pub(crate) fn run_with_role_holds(
                             .as_ref()
                             .map(|r| r.exclude_runtimes.clone())
                             .unwrap_or_default(),
+                        cycle_grant: picked.item.cycle_grant.clone(),
                     },
                     key,
                 });

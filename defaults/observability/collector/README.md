@@ -351,7 +351,7 @@ The two differ in *where the boundary is*, and that difference is the reason
 each has its own stage. For `ci.job.log` the operator decision for #8825 makes
 this gateway the redaction boundary for build logs. For `session.output` the
 text is selected line by line inside the daemon, so the earliest point is there
-(`telemetry::kinds::session_output::redact`, policy `producer/v1`, stamped on
+(`telemetry::kinds::session_output::redact`, policy `producer/v2`, stamped on
 every record as `loom.session.output.redaction`); the gateway stage exists so
 that neither layer is ever the only one — notably for an operator exporting
 straight to their own OTLP endpoint with no Loom collector in front.
@@ -522,6 +522,22 @@ conversion) are present. A second, non-Docker test in the same file
 statically checks that no filelog receiver's `retain` list, nor
 `transform/privacy`'s allowlist, admits a key outside the reviewed set —
 that one runs under plain `cargo test -p loom-daemon`.
+
+The `session.output` stage is pinned the same two ways (#17521).
+`gateway_scrubs_exactly_the_declared_session_output_classes` (no Docker)
+compares class names, order and scope guard with
+`SESSION_OUTPUT_SCRUB_CLASSES`, and
+`session_output_url_passwords_are_scrubbed_at_the_gateway` (Docker, `--ignored`)
+posts a raw body carrying a `scheme://user:password@host` URL on a single-label
+and a dotted host, with and without a port, plus the same body after the
+producer's own scrub. Both sinks must receive the expected body. This includes
+a v1 producer's masked username beside a password that still needs redaction,
+a URL-valued credential field that must be masked in full, and a v2 producer's
+output that must pass through byte-for-byte. A stage that
+lists a pattern which never matches fails here, not in the name comparison —
+and so does a `${N}` capture reference that is not written `$${N}`, since the
+collector expands `${…}` in every config value as an environment variable
+before OTTL sees the string.
 
 Upstream contracts: [Collector fan-out architecture](https://opentelemetry.io/docs/collector/architecture/),
 [persistent queues and retries](https://github.com/open-telemetry/opentelemetry-collector/blob/v0.161.0/exporter/exporterhelper/README.md),

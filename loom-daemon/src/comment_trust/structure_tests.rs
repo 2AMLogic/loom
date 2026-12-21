@@ -172,7 +172,7 @@ const FETCH_SITES: &[(&str, &str, &str)] = &[
         "parse_label_events",
         "policy.trusts_json(",
     ),
-    ("cli/lease_co_occupancy.rs", "read_rows", "policy.trusted_ndjson("),
+    ("cli/lease_co_occupancy.rs", "read_rows", "policy.filter("),
     ("forge_check_claim.rs", "read_freshest_live_lease_for", "policy.trusted_ndjson("),
     ("sweep_registry/guards.rs", "issue_body_via_rest", "records::trusted_body("),
     (
@@ -194,13 +194,9 @@ const FETCH_SITES: &[(&str, &str, &str)] = &[
     (
         "worktree_ops/linked_pr_listing.rs",
         "probe",
-        "classify_open_linked_pr_rows(&rows, issue, owner_repo, &policy)",
+        "classify_open_linked_pr_rows(&rows, issue, owner_repo, &policy, github_urls)",
     ),
-    (
-        "worktree_ops/linked_pr_listing.rs",
-        "classify_open_linked_pr_rows",
-        "policy.known_untrusted(",
-    ),
+    ("worktree_ops/linked_pr_listing.rs", "link_facts", "policy.known_untrusted("),
     ("worktree_ops/gh.rs", "parse_open_linked_pr_trusted", "drop_untrusted_fork_prs("),
     // Posting-dedup of its own notice, not a control read.
     ("worktree_ops/gh.rs", "has_recent_orphan_comment", ""),

@@ -11,7 +11,9 @@
 
 use super::*;
 use crate::step_role::StepRole;
-use crate::sweep_registry::step_spawn::capture::{read_outcome_line, tick_outcome, StepEnd};
+use crate::sweep_registry::step_spawn::capture::{
+    length_capped_in, read_outcome_line, tick_outcome, StepEnd,
+};
 use crate::sweep_registry::step_spawn::span::sweep_close;
 use crate::telemetry::trace::TraceContext;
 use serde_json::json;
@@ -190,6 +192,9 @@ fn step_trace(dir: &Path, body: &str) -> Vec<SpanRecord> {
     let log = step_log(dir, body);
     let line = read_outcome_line(&log, SWEEP_ID, StepRole::Builder, ITEM);
     let outcome = tick_outcome(StepRole::Builder, StepEnd::Exited(Some(0)), line.as_ref());
+    // #13521: as the registry's close reads it — the run's own end, off the
+    // same section the finish spans are built from.
+    let length_capped = length_capped_in(&log, SWEEP_ID, Some("opencode"));
     let (result, mut close) = sweep_close(
         StepEnd::Exited(Some(0)),
         line.as_ref(),
@@ -200,6 +205,7 @@ fn step_trace(dir: &Path, body: &str) -> Vec<SpanRecord> {
         None,
         None,
         None,
+        length_capped,
         None,
         None,
         None,
@@ -267,18 +273,20 @@ fn wire(dir: &Path, bodies: &[&str]) -> Vec<WireSpan> {
 }
 
 // The issue's 24-hour query, on the wire: the OpenCode Builder roots that
-// closed `no-outcome-line`, joined to the finish spans beneath each, grouped
-// by the final message's finish reason and its word on the outcome line.
+// closed without a line, joined to the finish spans beneath each, grouped by
+// the root's own class and the final message's finish reason and its word on
+// the outcome line.
 //
 // ```sql
-// SELECT f.`loom.finish.reason`, f.`loom.finish.outcome_line`,
+// SELECT s.`loom.failure_class`, f.`loom.finish.reason`, f.`loom.finish.outcome_line`,
 //        f.`loom.finish.outcome_line_reject`, count()
 // FROM spans s
 // JOIN spans f ON f.parent_span_id = s.span_id AND f.name = 'loom.runtime.finish'
-// WHERE s.name = 'loom.sweep' AND s.`loom.failure_class` = 'no-outcome-line'
+// WHERE s.name = 'loom.sweep'
+//   AND s.`loom.failure_class` IN ('no-outcome-line', 'no-outcome-line-length-capped')
 //   AND s.`loom.role` = 'builder' AND s.`loom.runtime` = 'opencode'
 //   AND s.end_time_unix_nano > now() - INTERVAL 24 HOUR
-// GROUP BY 1, 2, 3
+// GROUP BY 1, 2, 3, 4
 // ```
 fn group_by_cause(dir: &Path, bodies: &[&str]) -> BTreeMap<String, usize> {
     let spans = wire(dir, bodies);
@@ -287,19 +295,26 @@ fn group_by_cause(dir: &Path, bodies: &[&str]) -> BTreeMap<String, usize> {
         .iter()
         .filter(|span| {
             span["name"] == "loom.sweep"
-                && wire_attr(span, "loom.failure_class").as_deref() == Some("no-outcome-line")
+                && matches!(
+                    wire_attr(span, "loom.failure_class").as_deref(),
+                    Some("no-outcome-line") | Some("no-outcome-line-length-capped")
+                )
                 && wire_attr(span, "loom.role").as_deref() == Some("builder")
                 && wire_attr(span, "loom.runtime").as_deref() == Some("opencode")
         })
         .collect::<Vec<_>>();
-    assert_eq!(roots.len(), bodies.len(), "every step closed no-outcome-line");
+    assert_eq!(roots.len(), bodies.len(), "every step closed without a line");
     for root in roots {
+        let root_class = wire_attr(root, "loom.failure_class").unwrap_or_default();
         for child in spans.iter().filter(|span| {
             span["parentSpanId"] == root["spanId"] && span["name"] == "loom.runtime.finish"
         }) {
-            let key = [REASON, OUTCOME_LINE, OUTCOME_LINE_REJECT]
-                .into_iter()
-                .map(|key| wire_attr(child, key).unwrap_or_default())
+            let key = std::iter::once(root_class.clone())
+                .chain(
+                    [REASON, OUTCOME_LINE, OUTCOME_LINE_REJECT]
+                        .into_iter()
+                        .map(|key| wire_attr(child, key).unwrap_or_default()),
+                )
                 .collect::<Vec<_>>()
                 .join("|");
             *groups.entry(key).or_insert(0) += 1;
@@ -309,17 +324,22 @@ fn group_by_cause(dir: &Path, bodies: &[&str]) -> BTreeMap<String, usize> {
 }
 
 /// The issue's evidence, as a trace query. Three OpenCode Builder steps
-/// closed `no-outcome-line` and the store could not tell them apart: the root
-/// close is identical and no step's line parses. From the finish spans alone
-/// they are three groups.
+/// closed without a line. #13521: the length cut now closes under its own
+/// root class, read off the step's own section at its end — a budget cut is
+/// not a session that ended its turn without the line — so it splits from
+/// the root alone. The other two still share `no-outcome-line`, and from the
+/// finish spans alone they are two groups.
 #[test]
 fn the_three_no_outcome_line_endings_split_from_the_finish_spans_alone() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
 
-    // The store as it was: two length cuts are one population.
+    // Two length cuts are one population, under their own class.
     let alike = group_by_cause(path, &[&length_cut("ses_a"), &length_cut("ses_a")]);
-    assert_eq!(alike, BTreeMap::from([("length|none|".to_string(), 2)]));
+    assert_eq!(
+        alike,
+        BTreeMap::from([("no-outcome-line-length-capped|length|none|".to_string(), 2)])
+    );
 
     let groups = group_by_cause(
         path,
@@ -332,18 +352,19 @@ fn the_three_no_outcome_line_endings_split_from_the_finish_spans_alone() {
     assert_eq!(
         groups,
         BTreeMap::from([
-            // A length cut: the ceiling ended the message before any text.
-            ("length|none|".to_string(), 1),
+            // A length cut: the ceiling ended the message before any text,
+            // and the root says so.
+            ("no-outcome-line-length-capped|length|none|".to_string(), 1),
             // Ordinary text: a `stop` final whose text carried no line.
-            ("stop|none|".to_string(), 1),
+            ("no-outcome-line|stop|none|".to_string(), 1),
             // The rejected line: the same `stop` final, told apart only by
             // what its text said — finish reason alone cannot do it.
-            ("stop|rejected|target_not_number".to_string(), 1),
+            ("no-outcome-line|stop|rejected|target_not_number".to_string(), 1),
         ])
     );
 
-    // The roots themselves stayed indistinguishable: same class, same
-    // `none` outcome, and not one attribute carrying a finish fact.
+    // Every root is still a failure with no outcome; only the length cut's
+    // class differs, and no root attribute carries a finish fact.
     for span in wire(
         path,
         &[
@@ -366,6 +387,66 @@ fn the_three_no_outcome_line_endings_split_from_the_finish_spans_alone() {
             .collect::<Vec<_>>();
         assert!(!keys.iter().any(|key| key.starts_with("loom.finish")), "{keys:?}");
     }
+}
+
+/// #13521: the cap counts on the run's own last harness event, whatever
+/// session it belongs to — not on the last session to first appear. An
+/// earlier cut the run went on past, a final that stopped, an unfinished
+/// session and a region naming no event are not a cap; a line after the
+/// last event that is not a harness event is skipped.
+#[test]
+fn only_the_runs_last_event_decides_whether_it_was_a_cap() {
+    assert!(run_ended_on_length_cap(&length_cut("ses")));
+    assert!(!run_ended_on_length_cap(&ordinary_text("ses")));
+    assert!(!run_ended_on_length_cap(&refused_line("ses")));
+    // The session began a message and never finished one.
+    assert!(!run_ended_on_length_cap(&[step_start("ses"), tool_use("ses", "x")].join("\n")));
+    assert!(!run_ended_on_length_cap(""));
+    assert!(!run_ended_on_length_cap("sweep-lease-renew: renewal loop exiting\n"));
+
+    // A sub-session was cut, then the main session — which first appeared
+    // earlier, so it is not the last attempt — went on and stopped: the run
+    // ended its turn, so this is not a cap.
+    let cut_then_stopped = [
+        step_start("ses_main"),
+        tool_use("ses_main", "x"),
+        step_finish("ses_main", "tool-calls", tokens(500)),
+        step_start("ses_sub"),
+        step_finish("ses_sub", "length", tokens(31_999)),
+        step_start("ses_main"),
+        step_finish("ses_main", "stop", tokens(2_000)),
+    ]
+    .join("\n");
+    assert!(!run_ended_on_length_cap(&cut_then_stopped));
+    // The main session cut, then a sub-session stopped: still not a cap.
+    let stopped_after_a_cut = [
+        step_start("ses_main"),
+        step_finish("ses_main", "length", tokens(31_999)),
+        step_start("ses_sub"),
+        step_finish("ses_sub", "stop", tokens(7)),
+    ]
+    .join("\n");
+    assert!(!run_ended_on_length_cap(&stopped_after_a_cut));
+    // A cut, then any later harness event: the run went on.
+    assert!(!run_ended_on_length_cap(&format!(
+        "{}\n{}",
+        length_cut("ses"),
+        tool_use("ses", "x")
+    )));
+
+    // The lease-renewal loop's own lines after the session's last event are
+    // not harness events: the cap still reads, as on every fleet case.
+    assert!(run_ended_on_length_cap(&format!(
+        "{}\nsweep-lease-renew: renewal loop exiting\n\n",
+        length_cut("ses")
+    )));
+    // The hyphenated spelling, and a reason on the event itself, read the same.
+    assert!(run_ended_on_length_cap(
+        r#"{"type":"step-finish","sessionID":"ses","part":{"type":"step-finish","reason":"length"}}"#
+    ));
+    assert!(run_ended_on_length_cap(
+        r#"{"type":"step_finish","sessionID":"ses","reason":"length"}"#
+    ));
 }
 
 /// The issue's second criterion: two attempts in one step and several

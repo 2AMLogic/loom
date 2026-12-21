@@ -234,6 +234,7 @@ fn ratification_key_span_attributes_survive_export() {
         &head.to_ascii_uppercase(),
         Key::Ee,
         "superseded",
+        None,
         Utc::now(),
     );
     let expected = [
@@ -278,6 +279,104 @@ fn ratification_key_span_attributes_survive_export() {
     }
 }
 
+/// #17499: a dispatched key's `ratification_lane.key` span carries what its
+/// rubric check found through every allowlist between the lane and the
+/// store — the record's own bound, the OTLP encoder and the gateway
+/// collector's span `keep_keys`: one class per outcome, the two blob SHAs
+/// on a `mismatch` alone, never a failed read's reason, and nothing at all
+/// for a key that was not dispatched.
+#[test]
+fn ratification_key_span_rubric_attributes_survive_export() {
+    use crate::role_runner::ratification_dispatch::RubricFound;
+    use crate::role_runner::ratification_lane::{
+        key_span, Key, KEY_OUTCOME, KEY_RUBRIC, KEY_RUBRIC_CENTRAL_BLOB, KEY_RUBRIC_TARGET_BLOB,
+    };
+    use prost::Message;
+
+    let head = "f77c3176c53b1eb2eb87e0e8fa9ff5d987bf4f13";
+    let stale = "3".repeat(40);
+    let central = "1".repeat(40);
+    let blob_keys = [KEY_RUBRIC_TARGET_BLOB, KEY_RUBRIC_CENTRAL_BLOB];
+    let gateway = include_str!("../../../../../defaults/observability/collector/config.yaml");
+    let span_allowlist = gateway
+        .split("context: span\n")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .find(|line| line.contains("keep_keys(attributes"))
+        .unwrap();
+
+    // The span for a key decided as `outcome` with `rubric` found, sent
+    // down the wire: every `expected` pair survives the record's bound, the
+    // OTLP encoder and the gateway allowlist, and no `absent` key is on
+    // any of the three.
+    let exported = |outcome: &'static str,
+                    rubric: Option<&RubricFound>,
+                    expected: &[(&str, &str)],
+                    absent: &[&str]| {
+        let record =
+            key_span("example-org/part-repo", 810, head, Key::Ee, outcome, rubric, Utc::now());
+        let request = build_traces_request(&[TelemetryEnvelope::new(
+            "host",
+            TelemetryRecord::Span(record.clone()),
+        )])
+        .unwrap();
+        let json = serde_json::to_value(
+            ExportTraceServiceRequest::decode(request.encode_to_vec().as_slice()).unwrap(),
+        )
+        .unwrap();
+        let span = &json["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+        assert_eq!(span["name"], "ratification_lane.key");
+        let attrs = span["attributes"].as_array().unwrap();
+        let bounded = record.bounded();
+        for (key, value) in expected {
+            assert_eq!(bounded.attributes[*key], *value, "bounding lost {key}");
+            assert!(
+                attrs
+                    .iter()
+                    .any(|pair| pair["key"] == *key && pair["value"]["stringValue"] == *value),
+                "OTLP lost {key}"
+            );
+            assert!(span_allowlist.contains(&format!("\"{key}\"")), "gateway drops {key}");
+        }
+        for key in absent {
+            assert!(!bounded.attributes.contains_key(*key), "the bound carries {key}");
+            assert!(!attrs.iter().any(|pair| pair["key"] == *key), "the wire carries {key}");
+        }
+    };
+
+    exported(
+        "posted",
+        Some(&RubricFound::Mismatch {
+            target_blob: stale.clone(),
+            central_blob: central.clone(),
+        }),
+        &[
+            (KEY_OUTCOME, "posted"),
+            (KEY_RUBRIC, "mismatch"),
+            (KEY_RUBRIC_TARGET_BLOB, stale.as_str()),
+            (KEY_RUBRIC_CENTRAL_BLOB, central.as_str()),
+        ],
+        &[],
+    );
+    exported("posted", Some(&RubricFound::Match), &[(KEY_RUBRIC, "match")], &blob_keys);
+    exported("posted", Some(&RubricFound::Absent), &[(KEY_RUBRIC, "absent")], &blob_keys);
+    // A failed comparison is its class alone: the reason never leaves.
+    exported(
+        "invocation_failed",
+        Some(&RubricFound::Failed("fixture shed reason".into())),
+        &[(KEY_OUTCOME, "invocation_failed"), (KEY_RUBRIC, "failed")],
+        &blob_keys,
+    );
+    // A key not dispatched carries no rubric attribute, not even a class.
+    exported(
+        "capped",
+        None,
+        &[(KEY_OUTCOME, "capped")],
+        &[KEY_RUBRIC, KEY_RUBRIC_TARGET_BLOB, KEY_RUBRIC_CENTRAL_BLOB],
+    );
+}
+
 /// #15329: each failed post the attempt bound counts is one
 /// `ratification_lane.post_failed` span, so it must reach the store under
 /// that name — the one a per-failure query filters on — with the repo, PR,
@@ -319,6 +418,155 @@ fn ratification_post_failed_span_reaches_the_wire_under_its_own_name() {
                 .any(|pair| pair["key"] == key && pair["value"]["stringValue"] == value),
             "OTLP lost {key}"
         );
+    }
+}
+
+/// #17492: the per-PR `ratification_lane.select` span is the record of
+/// which PRs a pass passed over and why, so its repo, PR, head, decision
+/// and reason must survive every allowlist between the lane and the store —
+/// the record's own bound, the OTLP encoder and the gateway collector's
+/// span `keep_keys` — while the report-only detail beside them (a file
+/// path, a read failure's text, a builder session id) never reaches the
+/// wire at all.
+#[test]
+fn ratification_select_span_attributes_survive_export_and_detail_stays_home() {
+    use crate::role_runner::ratification_lane::{
+        decision_span, Decision, Key, Outcome, Unread, KEY_DECISION, KEY_DECISION_REASON,
+    };
+    use prost::Message;
+
+    let head = "f77c3176c53b1eb2eb87e0e8fa9ff5d987bf4f13";
+    let decision = |pr: u64, outcome: Outcome, settled: bool| Decision {
+        pr,
+        head_sha: head.to_ascii_uppercase(),
+        outcome,
+        settled,
+        files: vec!["spec/decision-records/DR-0001-target-spec.md".into()],
+        why: "exit 1: HTTP 404".into(),
+    };
+    let cases = [
+        (
+            decision(
+                810,
+                Outcome::Eligible {
+                    missing: vec![Key::Ee, Key::Market],
+                    lifted: vec![],
+                },
+                false,
+            ),
+            "eligible",
+            None,
+        ),
+        (decision(811, Outcome::Clear, false), "clear", None),
+        (decision(812, Outcome::Clear, true), "clear", Some("settled")),
+        (decision(813, Outcome::Complete, true), "complete", Some("settled")),
+        (decision(814, Outcome::Complete, false), "complete", Some("marked")),
+        (
+            decision(815, Outcome::Unreadable(Unread::Content), false),
+            "unreadable",
+            Some("content"),
+        ),
+        (
+            Decision {
+                outcome: Outcome::Refused {
+                    session: "step-builder-9-1".into(),
+                },
+                ..decision(816, Outcome::Clear, false)
+            },
+            "refused",
+            Some("builder_session"),
+        ),
+        (decision(817, Outcome::Reserved, false), "reserved", None),
+        (
+            decision(
+                818,
+                Outcome::Eligible {
+                    missing: vec![Key::Ee],
+                    lifted: vec![Key::Ee],
+                },
+                false,
+            ),
+            "eligible",
+            Some("operator_request"),
+        ),
+        (
+            decision(819, Outcome::Unreadable(Unread::Requests), false),
+            "unreadable",
+            Some("request_comments"),
+        ),
+    ];
+    let records: Vec<_> = cases
+        .iter()
+        .map(|(d, _, _)| decision_span("example-org/part-repo", d, Utc::now()))
+        .collect();
+    // The daemon's own bound keeps every attribute of every case.
+    for (record, (_, token, reason)) in records.iter().zip(&cases) {
+        let bounded = record.clone().bounded();
+        assert_eq!(bounded.attributes[KEY_DECISION], *token);
+        assert_eq!(
+            bounded
+                .attributes
+                .get(KEY_DECISION_REASON)
+                .map(String::as_str),
+            *reason,
+            "{token}"
+        );
+        assert_eq!(bounded.attributes["loom.repo"], "example-org/part-repo");
+        assert_eq!(bounded.attributes["loom.head_sha"], head);
+    }
+    let request = build_traces_request(
+        &records
+            .iter()
+            .cloned()
+            .map(|record| TelemetryEnvelope::new("host", TelemetryRecord::Span(record)))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let wire = request.encode_to_vec();
+    let json =
+        serde_json::to_value(ExportTraceServiceRequest::decode(wire.as_slice()).unwrap()).unwrap();
+    let spans = json["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array()
+        .unwrap();
+    assert_eq!(spans.len(), cases.len());
+    for (pr, token, reason) in cases.iter().map(|(d, t, r)| (d.pr, *t, *r)) {
+        let pr_text = pr.to_string();
+        let span = spans
+            .iter()
+            .find(|s| {
+                s["attributes"].as_array().unwrap().iter().any(|pair| {
+                    pair["key"] == "loom.pr_number" && pair["value"]["stringValue"] == pr_text
+                })
+            })
+            .unwrap_or_else(|| panic!("no span for PR {pr}"));
+        assert_eq!(span["name"], "ratification_lane.select");
+        let attrs = span["attributes"].as_array().unwrap();
+        let get = |key: &str| {
+            attrs
+                .iter()
+                .find(|pair| pair["key"] == key)
+                .map(|pair| pair["value"]["stringValue"].as_str().unwrap().to_string())
+        };
+        assert_eq!(get("loom.repo").as_deref(), Some("example-org/part-repo"));
+        assert_eq!(get("loom.head_sha").as_deref(), Some(head));
+        assert_eq!(get(KEY_DECISION).as_deref(), Some(token));
+        assert_eq!(get(KEY_DECISION_REASON).as_deref(), reason, "{token}");
+    }
+    let gateway = include_str!("../../../../../defaults/observability/collector/config.yaml");
+    let span_allowlist = gateway
+        .split("context: span\n")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .find(|line| line.contains("keep_keys(attributes"))
+        .unwrap();
+    for key in [KEY_DECISION, KEY_DECISION_REASON] {
+        assert!(span_allowlist.contains(&format!("\"{key}\"")), "gateway drops {key}");
+    }
+    // The report-only detail beside the decision is not telemetry.
+    let wire = json.to_string();
+    for private in ["decision-records", "HTTP 404", "step-builder-9-1"] {
+        assert!(!wire.contains(private), "the wire carries {private}");
     }
 }
 
@@ -586,4 +834,85 @@ exit 78
     }
     assert!(!payload.to_string().contains("inert-fixture-key"));
     assert!(!payload.to_string().contains("provider mentions"));
+}
+
+/// The collector's span-context `keep_keys` line: the one `transform/privacy`
+/// statement that follows `context: span`.
+fn gateway_span_keep_keys() -> &'static str {
+    let gateway = include_str!("../../../../../defaults/observability/collector/config.yaml");
+    gateway
+        .split("context: span\n")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .find(|line| line.contains("keep_keys(attributes"))
+        .unwrap()
+}
+
+/// #16734: a failed Builder's close is exported with the exit code its class
+/// was derived from — an observed exit 1 reads `1` beside `exit-1` — and
+/// every span attribute is a **string**, so a backend reads
+/// `attributes_string['loom.exit_code']`. An exit whose status was not
+/// observed exports no code at all: absent is unknown, never `0`.
+#[test]
+fn an_observed_exit_1_is_exported_as_1_beside_its_class_and_an_unobserved_one_has_no_code() {
+    use crate::observability::lifecycle::{EXIT_CODE, FAILURE_CLASS};
+    use crate::sweep_registry::step_spawn::capture::StepEnd;
+    use crate::sweep_registry::step_spawn::span::step_failure;
+    use opentelemetry_proto::tonic::common::v1::any_value::Value as Any;
+    let close = |end| {
+        let mut record = span(TraceContext::root(true));
+        record.status = SpanStatus::Error;
+        record.attributes = step_failure(end, None, None, false, None).attributes();
+        record
+    };
+    let observed = close(StepEnd::Exited(Some(1)));
+    let unobserved = close(StepEnd::Exited(None));
+    assert_eq!(observed.attributes[FAILURE_CLASS], "exit-1");
+    assert_eq!(
+        observed.attributes[EXIT_CODE], "1",
+        "the code is the status the class was derived from"
+    );
+    assert!(!unobserved.attributes.contains_key(EXIT_CODE));
+
+    let request = build_traces_request(&[
+        TelemetryEnvelope::new("host", TelemetryRecord::Span(observed)),
+        TelemetryEnvelope::new("host", TelemetryRecord::Span(unobserved)),
+    ])
+    .unwrap();
+    let spans = &request.resource_spans[0].scope_spans[0].spans;
+    let exported = |i: usize, key: &str| {
+        spans[i]
+            .attributes
+            .iter()
+            .find(|kv| kv.key == key)
+            .and_then(|kv| kv.value.as_ref())
+            .and_then(|value| value.value.as_ref())
+            .cloned()
+    };
+    let string = |s: &str| Some(Any::StringValue(s.to_owned()));
+    assert_eq!(exported(0, EXIT_CODE), string("1"));
+    assert_eq!(exported(0, FAILURE_CLASS), string("exit-1"));
+    assert_eq!(exported(1, EXIT_CODE), None);
+    assert_eq!(exported(1, FAILURE_CLASS), string("exit-unobserved"));
+}
+
+/// #16734: every attribute a failure close adds survives the daemon's export
+/// allowlist and is named on the collector's span `keep_keys`, so the class,
+/// the code, the category and the artifact facts reach the backend together.
+#[test]
+fn the_gateway_keeps_every_failure_close_attribute() {
+    use crate::observability::lifecycle::{EXIT_CODE, FAILURE_CLASS};
+    use crate::telemetry::trace::journal::role_model::{EFFORT, MODEL};
+    let keep = gateway_span_keep_keys();
+    for key in crate::sweep_registry::step_spawn::failure_facts::KEYS
+        .iter()
+        .chain(crate::sweep_registry::step_spawn::failure_facts::USAGE_CLOSE_KEYS.iter())
+        .chain([FAILURE_CLASS, EXIT_CODE, MODEL, EFFORT].iter())
+    {
+        let mut record = span(TraceContext::root(true));
+        record.attributes.insert((*key).to_owned(), "1".to_owned());
+        assert_eq!(record.bounded().attributes.len(), 1, "daemon export allowlist drops {key}");
+        assert!(keep.contains(&format!("\"{key}\"")), "gateway drops {key}");
+    }
 }

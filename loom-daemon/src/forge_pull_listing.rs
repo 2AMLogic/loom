@@ -674,85 +674,88 @@ fn is_current_pull_entry(body: &str) -> bool {
 /// # Errors
 /// Malformed JSON.
 pub fn parse_rest_pulls(body: &str) -> Result<Vec<RestPull>> {
-    #[derive(serde::Deserialize)]
-    struct RawLabel {
-        name: String,
-    }
-    #[derive(serde::Deserialize)]
-    struct RawRepo {
-        #[serde(default)]
-        full_name: Option<String>,
-    }
-    #[derive(serde::Deserialize, Default)]
-    struct RawRef {
-        #[serde(default, rename = "ref")]
-        ref_name: Option<String>,
-        #[serde(default)]
-        sha: Option<String>,
-        #[serde(default)]
-        repo: Option<RawRepo>,
-    }
-    #[derive(serde::Deserialize)]
-    struct RawUser {
-        #[serde(default)]
-        login: Option<String>,
-        #[serde(default, rename = "type")]
-        kind: Option<String>,
-    }
-    #[derive(serde::Deserialize)]
-    struct RawPull {
-        number: u32,
-        #[serde(default)]
-        state: String,
-        #[serde(default)]
-        draft: Option<bool>,
-        #[serde(default)]
-        title: Option<String>,
-        #[serde(default)]
-        created_at: Option<String>,
-        #[serde(default)]
-        updated_at: Option<String>,
-        #[serde(default)]
-        user: Option<RawUser>,
-        #[serde(default)]
-        labels: Vec<RawLabel>,
-        #[serde(default)]
-        head: Option<RawRef>,
-        #[serde(default)]
-        base: Option<RawRef>,
-        #[serde(default)]
-        body: Option<String>,
-        #[serde(default)]
-        author_association: Option<String>,
-    }
-    let rows: Vec<RawPull> = serde_json::from_str(body.trim())?;
-    Ok(rows
-        .into_iter()
-        .map(|r| {
-            let head = r.head.unwrap_or_default();
-            let author_is_bot = r
-                .user
-                .as_ref()
-                .is_some_and(|u| u.kind.as_deref() == Some("Bot"));
-            RestPull {
-                number: r.number,
-                state: r.state,
-                draft: r.draft.unwrap_or(false),
-                title: r.title,
-                created_at: r.created_at,
-                updated_at: r.updated_at,
-                author: r.user.and_then(|u| u.login),
-                labels: r.labels.into_iter().map(|l| l.name).collect(),
-                head_ref: head.ref_name,
-                head_sha: head.sha,
-                base_ref: r.base.and_then(|b| b.ref_name),
-                body: r.body,
-                author_association: r.author_association,
-                author_is_bot,
-                head_repo: head.repo.and_then(|repo| repo.full_name),
-            }
+    Ok(serde_json::from_str(body.trim())?)
+}
+
+impl<'de> serde::Deserialize<'de> for RestPull {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct RawLabel {
+            name: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct RawRepo {
+            #[serde(default)]
+            full_name: Option<String>,
+        }
+        #[derive(serde::Deserialize, Default)]
+        struct RawRef {
+            #[serde(default, rename = "ref")]
+            ref_name: Option<String>,
+            #[serde(default)]
+            sha: Option<String>,
+            #[serde(default)]
+            repo: Option<RawRepo>,
+        }
+        #[derive(serde::Deserialize)]
+        struct RawUser {
+            #[serde(default)]
+            login: Option<String>,
+            #[serde(default, rename = "type")]
+            kind: Option<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct RawPull {
+            number: u32,
+            #[serde(default)]
+            state: String,
+            #[serde(default)]
+            draft: Option<bool>,
+            #[serde(default)]
+            title: Option<String>,
+            #[serde(default)]
+            created_at: Option<String>,
+            #[serde(default)]
+            updated_at: Option<String>,
+            #[serde(default)]
+            user: Option<RawUser>,
+            #[serde(default)]
+            labels: Vec<RawLabel>,
+            #[serde(default)]
+            head: Option<RawRef>,
+            #[serde(default)]
+            base: Option<RawRef>,
+            #[serde(default)]
+            body: Option<String>,
+            #[serde(default)]
+            author_association: Option<String>,
+        }
+        let r = RawPull::deserialize(deserializer)?;
+        let head = r.head.unwrap_or_default();
+        let author_is_bot = r
+            .user
+            .as_ref()
+            .is_some_and(|u| u.kind.as_deref() == Some("Bot"));
+        Ok(RestPull {
+            number: r.number,
+            state: r.state,
+            draft: r.draft.unwrap_or(false),
+            title: r.title,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+            author: r.user.and_then(|u| u.login),
+            labels: r.labels.into_iter().map(|l| l.name).collect(),
+            head_ref: head.ref_name,
+            head_sha: head.sha,
+            base_ref: r.base.and_then(|b| b.ref_name),
+            body: r.body,
+            author_association: r.author_association,
+            author_is_bot,
+            head_repo: head.repo.and_then(|repo| repo.full_name),
         })
-        .collect())
+    }
 }
 
 fn resolve(cwd: Option<&Path>, repo_override: Option<&str>) -> store::Target {

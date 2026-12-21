@@ -893,6 +893,14 @@ pub trait RoleInvocationRunner {
     fn last_output(&self) -> Option<String> {
         None
     }
+
+    /// The workspace this runner invokes in, where a session's close-of-tick
+    /// telemetry is journalled. `None` for a runner with no workspace: the
+    /// ratification lane (#15911) then has nowhere to close a session's
+    /// record. Defaulted so a test double is unaffected.
+    fn workspace_root(&self) -> Option<&Path> {
+        None
+    }
 }
 
 /// The concrete [`RoleInvocationRunner`]: shells out to
@@ -3945,11 +3953,13 @@ pub mod champion_mode;
 
 // Ratification reviewer lane selection layer (#13187); see
 // `role_runner/ratification_lane.rs`. The gate the lane's markers feed is
-// `role_runner/ratification_gate.rs` (#15870).
+// `role_runner/ratification_gate.rs` (#15870), and the operator's request to
+// run the keys at a head is `role_runner/ratification_request.rs` (#17493).
 pub mod ratification_attempts;
 pub mod ratification_dispatch;
 pub mod ratification_gate;
 pub mod ratification_lane;
+pub mod ratification_request;
 pub mod ratification_settled;
 
 #[cfg(test)]
