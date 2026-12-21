@@ -3102,7 +3102,9 @@ automatically when the commit it landed as fails a *required* check.
 - The claim-reconciliation tick steps every open watch. It ties the merge to
   the commit the PR became (`merge_commit_sha`: a squash, a merge, or a
   merge-queue group commit) only when the PR merged at exactly the registered
-  head on the default branch. The watch verifies the required publisher and
+  head on the default branch. A registration stays open while the PR is open at
+  that head, however long it waits to land; it ends when the PR moves, closes
+  or merges. The watch verifies the required publisher and
   the destination push. Actions results must belong to that push's workflow
   suite. Other Apps must supply matching push evidence in their check suite.
   A legacy commit status alone cannot establish the destination branch.
@@ -3110,12 +3112,21 @@ automatically when the commit it landed as fails a *required* check.
   `green`, or `reverting` on a completed failure. A cancelled, missing or
   still-running check is not a verdict; past a bounded window the watch ends
   `unresolved` and says why — on the PR, in the log and in telemetry.
-- A revert is the reverse of the PR's **own** diff applied on top of the
-  current default branch, so later commits — including other PRs in the same
-  merge-queue group — are preserved. It is opened as a PR on
+- A revert is the reverse of the PR's **own contribution** — the three-way
+  merge of the PR head into the destination it landed on, diffed against that
+  destination — applied on top of the current default branch. Content the
+  destination already had, later commits and other PRs in the same
+  merge-queue group are preserved; a three-way apply that Git completes
+  cleanly is committed, and only paths Git leaves in conflict are a conflict.
+  A contribution that cannot be separated from the destination is surfaced
+  (`revert_contribution_unclear`). It is opened as a PR on
   `loom/revert/pr-<N>-<sha>`. In a direct-merge repository it lands once the
   revert head's required checks are green, through the same `forge_merge_pr`
-  call `merge-pr.sh` makes, pinned to that head. In a merge-queue repository
+  call `merge-pr.sh` makes, pinned to that head. Before that call the watch
+  decides `forge grant-widening` on the revert itself (a widening is left for a
+  human, `revert_widens_grant`; unreadable evidence waits) and re-reads the PR:
+  a `loom:frozen` or `loom:operator*` label, or labels it cannot read, keep the
+  watch pending, and a changed head or destination stops it. In a merge-queue repository
   the PR is offered to review (`loom:review-requested`) instead, because the
   queue's own authorization check requires a Judge. A conflicting or refused
   revert is never forced. The completion receipt must identify the expected
@@ -3124,7 +3135,9 @@ automatically when the commit it landed as fails a *required* check.
 - `loom-daemon main-ci-watch list` prints every watch of the checkout;
   `loom-daemon main-ci-watch tick` runs one pass by hand.
   `LOOM_MAIN_CI_WATCH_SETTLE_SECS` (default `21600`) bounds how long an
-  unsettled CI or an unlanded revert is waited on.
+  unsettled CI or an unlanded revert is waited on. Past the window the watch
+  still reads the evidence first: a CI result or a revert receipt that
+  concluded while the daemon was down is acted on, and no new write is made.
 - Telemetry: one `main_ci_watch.event` record per landing, revert or
   unresolved watch. The daemon retries pending notices and telemetry after
   restart. Event replays share a stable `loom.fact_id`

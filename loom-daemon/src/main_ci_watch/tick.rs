@@ -40,9 +40,10 @@ pub const REVIEW_LABEL: &str = "loom:review-requested";
 /// The opening text of the notice marker ([`notice_marker`] renders it).
 pub const NOTICE_OPEN: &str = "<!-- loom:main-ci-watch ";
 
-/// How long a registration may wait for its merge before it is dropped: a PR
-/// that has not merged in a week is not a merge anyone is waiting on.
-const REGISTERED_WINDOW_SECS: i64 = 7 * 24 * 60 * 60;
+/// The hold labels a human uses to stop an agent from touching an item
+/// (`label-state-machine.md`, "The three holds"): the watch never merges a
+/// revert PR carrying one, nor one whose labels it could not read.
+pub const HOLD_LABELS: &[&str] = &["loom:frozen", "loom:operator"];
 
 /// Where a PR is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +66,9 @@ pub struct PullFacts {
     /// `base.ref`; empty when the document does not carry one, which no
     /// revert PR's base ever equals.
     pub base: String,
+    /// The PR's label names; `None` when the document carries no readable
+    /// label list, which no merge treats as "no holds".
+    pub labels: Option<Vec<String>>,
 }
 
 impl PullFacts {
@@ -103,7 +107,29 @@ impl PullFacts {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
+            labels: v.get("labels").and_then(Value::as_array).and_then(|rows| {
+                rows.iter()
+                    .map(|l| l.get("name").and_then(Value::as_str).map(str::to_string))
+                    .collect()
+            }),
         })
+    }
+
+    /// The hold that stops a merge of this PR, if any: a `loom:frozen` or
+    /// `loom:operator*` label, or a label list that could not be read.
+    #[must_use]
+    pub fn hold(&self) -> Option<String> {
+        let Some(labels) = &self.labels else {
+            return Some("its labels could not be read".to_string());
+        };
+        labels
+            .iter()
+            .find(|l| {
+                HOLD_LABELS
+                    .iter()
+                    .any(|h| l.as_str() == *h || l.starts_with(&format!("{h}-")))
+            })
+            .map(|l| format!("it carries `{l}`"))
     }
 }
 
@@ -162,6 +188,11 @@ pub trait Forge {
         -> Result<u64, String>;
     /// Add [`REVIEW_LABEL`] to the PR; true when it is on.
     fn request_review(&mut self, pr: u64) -> bool;
+    /// Whether merging `pr` at `head` widens a credential's, App's or token's
+    /// grant (#16712's mechanical rule, `forge grant-widening`): `Ok(reasons)`
+    /// names every widening (empty when there is none), `Err` when the
+    /// evidence could not be read.
+    fn grant_widening(&mut self, pr: u64, head: &str) -> Result<Vec<String>, String>;
     /// Merge `pr`, pinned to exactly `head`.
     fn merge_pr(&mut self, pr: u64, head: &str) -> MergeOutcome;
     /// Every comment on the PR; `None` when they could not be read.
@@ -317,19 +348,11 @@ fn tie(f: &mut dyn Forge, store: &Store, w: &mut Watch, now: DateTime<Utc>) {
                         w.pr, w.head, p.head
                     ),
                 );
-            } else if older_than(&w.registered_at, now, REGISTERED_WINDOW_SECS) {
-                conclude(
-                    store,
-                    w,
-                    now,
-                    WatchState::Abandoned,
-                    format!(
-                        "registration_expired: PR #{} has not merged within seven days of its \
-                         registration",
-                        w.pr
-                    ),
-                );
             }
+            // Open at exactly the admitted head: that head can still land
+            // (a queue entry, a delayed merge), so the registration stands
+            // however old it is. It ends only when the PR moves, closes or
+            // merges.
         }
         PullState::Closed => conclude(
             store,
@@ -414,21 +437,9 @@ fn judge(f: &mut dyn Forge, store: &Store, w: &mut Watch, now: DateTime<Utc>) {
     let Some(mut l) = w.landed.clone() else {
         return;
     };
-    if expired(&l.tied_at, now) {
-        w.landed = Some(l);
-        conclude(
-            store,
-            w,
-            now,
-            WatchState::Unresolved,
-            format!(
-                "ci_never_settled: the required CI on {} did not conclude within the watch \
-                 window; no revert was made",
-                w.landed.as_ref().map_or("-", |l| l.commit.as_str())
-            ),
-        );
-        return;
-    }
+    // The deadline is classified only after the evidence is read: a result
+    // that concluded while the daemon was down is a verdict, not a timeout.
+    let past_deadline = expired(&l.tied_at, now);
     let req = match &l.required {
         Some(r) => r.clone(),
         None => match f.required(&l.base) {
@@ -443,7 +454,9 @@ fn judge(f: &mut dyn Forge, store: &Store, w: &mut Watch, now: DateTime<Utc>) {
                 l.required_failures += 1;
                 let failures = l.required_failures;
                 w.landed = Some(l);
-                if failures >= MAX_REQUIRED_FAILURES {
+                if past_deadline {
+                    never_settled(store, w, now);
+                } else if failures >= MAX_REQUIRED_FAILURES {
                     conclude(
                         store,
                         w,
@@ -467,6 +480,9 @@ fn judge(f: &mut dyn Forge, store: &Store, w: &mut Watch, now: DateTime<Utc>) {
     }
     let Some(verdict) = f.ci(&l.commit, &req, Some(&l)) else {
         // Unreadable today: not a verdict, and the window still bounds it.
+        if past_deadline {
+            never_settled(store, w, now);
+        }
         return;
     };
     match verdict {
@@ -495,6 +511,9 @@ fn judge(f: &mut dyn Forge, store: &Store, w: &mut Watch, now: DateTime<Utc>) {
                 l.commit
             );
         }
+        CiVerdict::Unsettled(_) | CiVerdict::Unknown(_) if past_deadline => {
+            never_settled(store, w, now);
+        }
         CiVerdict::Unsettled(detail) | CiVerdict::Unknown(detail) => {
             log::debug!(
                 "main_ci_watch: PR #{} in {} still unsettled on {}: {detail}",
@@ -507,6 +526,16 @@ fn judge(f: &mut dyn Forge, store: &Store, w: &mut Watch, now: DateTime<Utc>) {
             conclude(store, w, now, WatchState::Unresolved, no_required_checks(&l))
         }
     }
+}
+
+/// The landed commit's required CI did not conclude within the window.
+fn never_settled(store: &Store, w: &mut Watch, now: DateTime<Utc>) {
+    let detail = format!(
+        "ci_never_settled: the required CI on {} did not conclude within the watch window; no \
+         revert was made",
+        w.landed.as_ref().map_or("-", |l| l.commit.as_str())
+    );
+    conclude(store, w, now, WatchState::Unresolved, detail);
 }
 
 fn no_required_checks(l: &Landed) -> String {
@@ -526,6 +555,21 @@ fn land(f: &mut dyn Forge, store: &Store, w: &mut Watch, now: DateTime<Utc>) {
         return;
     };
     if expired(&r.started_at, now) {
+        // Read any landing receipt before classifying the timeout: a revert
+        // that merged while the daemon was down has landed. No new write is
+        // made past the window, and an unreadable receipt is read again next
+        // tick rather than reported missing.
+        if let Some(pr) = r.pr {
+            let Some(p) = f.pull(pr) else {
+                return;
+            };
+            if p.state == PullState::Merged {
+                verify_revert(store, w, &mut r, pr, &p, now);
+                // Still reverting: a receipt that raced the merge (no merge
+                // commit yet) is read again.
+                return;
+            }
+        }
         w.revert = Some(r);
         conclude(
             store,
@@ -627,11 +671,15 @@ fn create(f: &mut dyn Forge, store: &Store, w: &mut Watch, now: DateTime<Utc>, r
                     return;
                 }
                 // Git's own final answers: nothing a retry would change.
-                Err(e @ (ConstructError::NothingToRevert | ConstructError::NotOnBase)) => {
-                    let token = if e == ConstructError::NothingToRevert {
-                        "nothing_to_revert"
-                    } else {
-                        "revert_not_on_branch"
+                Err(
+                    e @ (ConstructError::NothingToRevert
+                    | ConstructError::NotOnBase
+                    | ConstructError::ContributionUnclear(_)),
+                ) => {
+                    let token = match e {
+                        ConstructError::NothingToRevert => "nothing_to_revert",
+                        ConstructError::NotOnBase => "revert_not_on_branch",
+                        _ => "revert_contribution_unclear",
                     };
                     conclude(store, w, now, WatchState::Unresolved, format!("{token}: {e}"));
                     return;
@@ -807,6 +855,49 @@ fn land_pr(
             conclude(store, w, now, WatchState::Unresolved, no_required_checks(&l));
             return;
         }
+    }
+    // The revert is a change like any other: undoing a permission reduction
+    // can restore a broader grant, the one class #16708 reserves for a human.
+    match f.grant_widening(pr, &p.head) {
+        Err(why) => {
+            log::info!(
+                "main_ci_watch: holding revert PR #{pr}: whether it widens a grant could not be \
+                 established ({why}); trying again next tick"
+            );
+            return;
+        }
+        Ok(reasons) if !reasons.is_empty() => {
+            conclude(
+                store,
+                w,
+                now,
+                WatchState::Unresolved,
+                format!(
+                    "revert_widens_grant: merging revert PR #{pr} would widen a grant ({}); a \
+                     human decides, and it is left open",
+                    reasons.join("; ")
+                ),
+            );
+            return;
+        }
+        Ok(_) => {}
+    }
+    // Re-read the revert PR immediately before the merge call: the labels a
+    // human may have added while CI ran, and the destination and head every
+    // earlier read established. The merge API pins the head only, so this
+    // read is the last point the destination is checked before the write.
+    let Some(current) = f.pull(pr) else {
+        return;
+    };
+    if !verify_revert(store, w, r, pr, &current, now) {
+        return;
+    }
+    if let Some(hold) = current.hold() {
+        log::info!(
+            "main_ci_watch: not merging revert PR #{pr}: {hold}; the watch stays pending until a \
+             human releases it or the window ends"
+        );
+        return;
     }
     match f.merge_pr(pr, &p.head) {
         MergeOutcome::Merged { .. } => {

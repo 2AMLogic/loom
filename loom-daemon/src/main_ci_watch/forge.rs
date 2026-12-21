@@ -323,6 +323,19 @@ impl Forge for GhForge<'_> {
         matches!(out, Ok(o) if o.status.success())
     }
 
+    fn grant_widening(&mut self, pr: u64, head: &str) -> Result<Vec<String>, String> {
+        use crate::forge_grant_widening::{verdict_for, Verdict};
+        let pr = u32::try_from(pr).map_err(|_| format!("PR #{pr} is out of range"))?;
+        match verdict_for(self.gh_bin, &self.nwo, pr, head) {
+            Verdict::NoWidening => Ok(Vec::new()),
+            Verdict::Widening(reasons) if reasons.is_empty() => {
+                Ok(vec!["a widening with no stated reason".to_string()])
+            }
+            Verdict::Widening(reasons) => Ok(reasons),
+            Verdict::Unreadable(why) => Err(why),
+        }
+    }
+
     fn merge_pr(&mut self, pr: u64, head: &str) -> MergeOutcome {
         let method = self.merge_method();
         let host = merge_exec::SystemHost::new(

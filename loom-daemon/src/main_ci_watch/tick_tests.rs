@@ -74,6 +74,7 @@ fn facts(state: PullState, head: &str, merge_commit: &str) -> PullFacts {
         merge_commit: merge_commit.to_string(),
         merged_at: stamp_of(at(1)),
         base: "main".to_string(),
+        labels: Some(Vec::new()),
     }
 }
 
@@ -104,6 +105,12 @@ struct Fake {
     comment_ok: bool,
     ci_reads: Vec<String>,
     pulls_read: Vec<u64>,
+    /// Answers served, in order, before [`Fake::pulls`] for that PR: a PR
+    /// that changes between two reads of one tick.
+    pull_script: BTreeMap<u64, VecDeque<PullFacts>>,
+    /// The grant-widening answer for every PR (default: no widening).
+    widening: Option<Result<Vec<String>, String>>,
+    widening_reads: Vec<(u64, String)>,
 }
 
 impl Fake {
@@ -135,7 +142,15 @@ impl Forge for Fake {
 
     fn pull(&mut self, pr: u64) -> Option<PullFacts> {
         self.pulls_read.push(pr);
+        if let Some(next) = self.pull_script.get_mut(&pr).and_then(VecDeque::pop_front) {
+            return Some(next);
+        }
         self.pulls.get(&pr).cloned()
+    }
+
+    fn grant_widening(&mut self, pr: u64, head: &str) -> Result<Vec<String>, String> {
+        self.widening_reads.push((pr, head.to_string()));
+        self.widening.clone().unwrap_or(Ok(Vec::new()))
     }
 
     fn required(&mut self, _base: &str) -> Result<Vec<RequiredCheck>, String> {
@@ -400,21 +415,27 @@ fn a_pr_that_moves_on_before_merging_is_abandoned() {
 }
 
 #[test]
-fn a_registration_that_never_merges_expires() {
+fn a_queued_head_older_than_a_week_keeps_its_watch_and_is_tied_when_it_lands() {
+    // An open PR at exactly the admitted head can still land (a long queue,
+    // a delayed merge): its registration is kept, however old, so the merge
+    // it becomes is watched.
     let (_dir, store) = store();
     let mut f = Fake::new();
-    let mut w = registered(7, &sha('a'));
-    put(&store, &w);
+    put(&store, &registered(7, &sha('a')));
     f.pulls.insert(7, facts(PullState::Open, &sha('a'), ""));
-    step(&mut f, &store, &mut w, at(1));
-    assert_eq!(w.state, WatchState::Registered);
-    step(&mut f, &store, &mut w, hours_later(at(1), 8 * 24));
-    assert_eq!(w.state, WatchState::Abandoned);
-    assert!(w
-        .detail
-        .as_deref()
-        .unwrap()
-        .starts_with("registration_expired"));
+    run_pass(&mut f, &store, || false, hours_later(at(0), 8 * 24));
+    let w = store.load(7).unwrap();
+    assert_eq!(w.state, WatchState::Registered, "an open admitted head is not abandoned");
+    assert!(w.detail.is_none());
+
+    f.pulls
+        .insert(7, facts(PullState::Merged, &sha('a'), &sha('b')));
+    let reads = f.pulls_read.len();
+    run_pass(&mut f, &store, || false, hours_later(at(0), 9 * 24));
+    assert_eq!(f.pulls_read.len(), reads + 1, "the second pass reads the PR");
+    let w = store.load(7).unwrap();
+    assert_eq!(w.state, WatchState::Watching, "the late merge is tied");
+    assert_eq!(w.landed.as_ref().unwrap().commit, sha('b'));
 }
 
 #[test]
@@ -1551,4 +1572,187 @@ fn a_failed_terminal_notice_is_delivered_by_a_later_pass() {
     assert_eq!(f.comments.len(), 1);
     assert_eq!(events(&emitted, "unresolved"), 1);
     assert!(again.open().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// The direct merge of a revert: holds, grant widening and the destination
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_hold_label_on_the_revert_pr_stops_its_direct_merge() {
+    for hold in ["loom:frozen", "loom:operator", "loom:operator-decision"] {
+        let (_dir, store) = store();
+        let mut f = Fake::new();
+        let mut w = reverting(7, &sha('b'));
+        opened_by_this_watch(&mut w, 900);
+        put(&store, &w);
+        let head = revert_pr_is_ready(&mut f, 900);
+        f.pulls.get_mut(&900).unwrap().labels = Some(vec!["loom:revert".into(), hold.into()]);
+        step(&mut f, &store, &mut w, at(4));
+        assert!(f.merges.is_empty(), "{hold}: a held revert is never merged");
+        assert_eq!(w.state, WatchState::Reverting, "{hold}: the watch stays pending");
+
+        // The human lifts the hold: the next tick merges.
+        f.pulls.get_mut(&900).unwrap().labels = Some(vec!["loom:revert".into()]);
+        step(&mut f, &store, &mut w, at(4));
+        assert_eq!(f.merges, vec![(900, head)], "{hold}");
+        assert_eq!(w.state, WatchState::Reverted, "{hold}");
+    }
+}
+
+#[test]
+fn a_hold_added_while_ci_is_read_is_seen_by_the_pre_merge_read() {
+    let (_dir, store) = store();
+    let mut f = Fake::new();
+    let mut w = reverting(7, &sha('b'));
+    opened_by_this_watch(&mut w, 900);
+    put(&store, &w);
+    let head = revert_pr_is_ready(&mut f, 900);
+    // First read: no hold. The read just before the merge: frozen.
+    let mut frozen = facts(PullState::Open, &head, "");
+    frozen.labels = Some(vec!["loom:frozen".into()]);
+    f.pull_script
+        .insert(900, VecDeque::from([facts(PullState::Open, &head, ""), frozen]));
+    step(&mut f, &store, &mut w, at(4));
+    assert!(f.merges.is_empty());
+    assert_eq!(w.state, WatchState::Reverting);
+}
+
+#[test]
+fn unreadable_labels_are_never_taken_as_no_hold() {
+    let (_dir, store) = store();
+    let mut f = Fake::new();
+    let mut w = reverting(7, &sha('b'));
+    opened_by_this_watch(&mut w, 900);
+    put(&store, &w);
+    revert_pr_is_ready(&mut f, 900);
+    f.pulls.get_mut(&900).unwrap().labels = None;
+    step(&mut f, &store, &mut w, at(4));
+    assert!(f.merges.is_empty());
+    assert_eq!(w.state, WatchState::Reverting);
+
+    // The live reader: a document without a label list has no labels fact.
+    let doc = serde_json::json!({
+        "merged": false, "state": "open", "head": {"sha": sha('e')}, "base": {"ref": "main"}
+    });
+    assert_eq!(PullFacts::from_json(&doc).unwrap().labels, None);
+    let doc = serde_json::json!({
+        "merged": false, "state": "open", "head": {"sha": sha('e')}, "base": {"ref": "main"},
+        "labels": [{"name": "loom:frozen"}]
+    });
+    let p = PullFacts::from_json(&doc).unwrap();
+    assert_eq!(p.labels, Some(vec!["loom:frozen".to_string()]));
+    assert!(p.hold().unwrap().contains("loom:frozen"));
+}
+
+#[test]
+fn a_revert_that_widens_a_grant_is_left_for_a_human() {
+    let (_dir, store) = store();
+    let mut f = Fake::new();
+    let mut w = reverting(7, &sha('b'));
+    opened_by_this_watch(&mut w, 900);
+    put(&store, &w);
+    let head = revert_pr_is_ready(&mut f, 900);
+    f.widening = Some(Ok(vec!["app.yml: contents read -> write".into()]));
+    step(&mut f, &store, &mut w, at(4));
+    assert_eq!(f.widening_reads, vec![(900, head)], "the revert itself is judged, at its head");
+    assert!(f.merges.is_empty(), "a widening revert is never merged by the watch");
+    assert_eq!(w.state, WatchState::Unresolved);
+    let detail = w.detail.as_deref().unwrap();
+    assert!(detail.starts_with("revert_widens_grant"), "{detail}");
+    assert!(detail.contains("contents read -> write"));
+    assert_eq!(f.comments.len(), 1, "the human is told on the original PR");
+}
+
+#[test]
+fn unreadable_grant_evidence_keeps_the_revert_pending() {
+    let (_dir, store) = store();
+    let mut f = Fake::new();
+    let mut w = reverting(7, &sha('b'));
+    opened_by_this_watch(&mut w, 900);
+    put(&store, &w);
+    revert_pr_is_ready(&mut f, 900);
+    f.widening = Some(Err("the PR's file list may be truncated".into()));
+    step(&mut f, &store, &mut w, at(4));
+    assert!(f.merges.is_empty());
+    assert_eq!(w.state, WatchState::Reverting, "deferred, not concluded");
+    f.widening = None;
+    step(&mut f, &store, &mut w, at(4));
+    assert_eq!(w.state, WatchState::Reverted);
+}
+
+#[test]
+fn a_base_retargeted_during_the_ci_reads_is_never_merged() {
+    let (_dir, store) = store();
+    let mut f = Fake::new();
+    let mut w = reverting(7, &sha('b'));
+    opened_by_this_watch(&mut w, 900);
+    put(&store, &w);
+    let head = revert_pr_is_ready(&mut f, 900);
+    let mut moved = facts(PullState::Open, &head, "");
+    moved.base = "release".into();
+    f.pull_script
+        .insert(900, VecDeque::from([facts(PullState::Open, &head, ""), moved]));
+    step(&mut f, &store, &mut w, at(4));
+    assert!(f.merges.is_empty(), "the destination is re-read before the write");
+    assert_eq!(w.state, WatchState::Unresolved);
+    assert!(w
+        .detail
+        .as_deref()
+        .unwrap()
+        .starts_with("revert_branch_foreign"));
+}
+
+// ---------------------------------------------------------------------------
+// Deadlines are classified after the evidence is read
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_revert_that_landed_during_downtime_is_reverted_not_missing() {
+    let (_dir, store) = store();
+    let mut f = Fake::new();
+    let mut w = reverting(7, &sha('b'));
+    opened_by_this_watch(&mut w, 900);
+    w.revert.as_mut().unwrap().awaiting_receipt = true;
+    put(&store, &w);
+    f.pulls
+        .insert(900, facts(PullState::Merged, &sha('e'), &sha('d')));
+    let late = hours_later(at(3), super::super::settle_window_secs() / 3600 + 1);
+    step(&mut f, &store, &mut w, late);
+    assert_eq!(f.pulls_read, vec![900], "the receipt is read before the timeout is judged");
+    assert_eq!(w.state, WatchState::Reverted);
+    assert_eq!(w.revert.as_ref().unwrap().commit.as_deref(), Some(sha('d').as_str()));
+    assert!(f.merges.is_empty(), "no write past the window");
+
+    // An unreadable receipt past the window is read again, not reported missing.
+    let mut w = reverting(8, &sha('b'));
+    opened_by_this_watch(&mut w, 901);
+    put(&store, &w);
+    step(&mut f, &store, &mut w, late);
+    assert_eq!(w.state, WatchState::Reverting);
+    // A receipt that shows it never landed is the timeout.
+    f.pulls.insert(901, facts(PullState::Open, &sha('e'), ""));
+    step(&mut f, &store, &mut w, late);
+    assert_eq!(w.state, WatchState::Unresolved);
+    assert!(w
+        .detail
+        .as_deref()
+        .unwrap()
+        .starts_with("revert_not_landed"));
+    assert!(f.merges.is_empty());
+}
+
+#[test]
+fn a_ci_result_that_concluded_during_downtime_is_a_verdict() {
+    let late = hours_later(at(2), super::super::settle_window_secs() / 3600 + 1);
+    for (rollup, want) in [(green(), WatchState::Green), (red(), WatchState::Reverting)] {
+        let (_dir, store) = store();
+        let mut f = Fake::new();
+        let mut w = watching(7, &sha('b'));
+        put(&store, &w);
+        f.rollups.insert(sha('b'), rollup);
+        step(&mut f, &store, &mut w, late);
+        assert_eq!(f.ci_reads, vec![sha('b')], "the result is read before the deadline");
+        assert_eq!(w.state, want);
+    }
 }

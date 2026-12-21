@@ -4978,7 +4978,7 @@ exporter leaves the event pending for the daemon.
 | `pr` | number | the PR merged through the protected path (`loom.pr_number`) |
 | `head` | string | the admitted PR head the watch was registered for (`loom.main_ci_watch.head_sha`) |
 | `landed_sha` | string | the commit the PR became on the default branch: a squash, merge or merge-queue group commit (`loom.main_ci_watch.landed_sha`) |
-| `reason` | string? | `unresolved`: the reason token — `ci_never_settled`, `required_lookup_failed`, `no_required_checks`, `revert_conflict`, `revert_ci_red`, `revert_merge_refused`, `revert_not_landed`, … (`loom.main_ci_watch.reason`) |
+| `reason` | string? | `unresolved`: the reason token — `ci_never_settled`, `required_lookup_failed`, `no_required_checks`, `revert_conflict`, `revert_ci_red`, `revert_merge_refused`, `revert_not_landed`, `revert_widens_grant`, `revert_contribution_unclear`, … (`loom.main_ci_watch.reason`) |
 | `failed` | string[]? | the required contexts that concluded failing, once the verdict is red; body only |
 | `revert_pr` | number? | the revert PR, when one was opened (`loom.main_ci_watch.revert_pr`) |
 | `revert_sha` | string? | `reverted`: the commit the revert landed as (`loom.main_ci_watch.revert_sha`) |

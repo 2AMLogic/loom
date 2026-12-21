@@ -3,22 +3,26 @@
 //!
 //! # What a revert is here
 //!
-//! The reverse of **the PR's own diff**, applied on top of the current
-//! default branch — never a reset, never a `git revert -m 1` of the landed
-//! commit. Two reasons:
+//! The reverse of **the PR's own contribution to the landed tree**, applied
+//! on top of the current default branch — never a reset, never a
+//! `git revert -m 1` of the landed commit. Two reasons:
 //!
 //! - *Later unrelated commits are preserved.* The revert is a new commit on
 //!   the branch tip, so everything merged since stays exactly as it was.
 //! - *Only this PR is undone.* A landed commit is not always one PR's
 //!   change: a merge-queue group commit carries every PR in its group, and
-//!   `git revert -m 1` would take the whole group off. The PR's diff —
-//!   `git diff <fork point> <PR head>` — is this PR's change and nothing
-//!   else, whatever shape its landing took (squash, merge commit, group
-//!   commit).
+//!   `git revert -m 1` would take the whole group off.
 //!
-//! The fork point is the merge base of the PR head and the landed commit's
-//! first parent, so a PR that had merged the default branch into itself
-//! still reverts only what it added after that.
+//! The contribution is what the PR changed **on the destination as it stood
+//! when it landed**: the three-way merge of the PR head into the landed
+//! commit's first parent (merge base: the fork point of the two), diffed
+//! against that parent. Content the destination already had — a file both
+//! sides added identically — is not part of it, so the revert never deletes
+//! it; nor is anything another member of the same group brought. The fork
+//! point is the merge base of the PR head and the first parent, so a PR that
+//! had merged the default branch into itself still reverts only what it
+//! added after that. A PR whose contribution cannot be separated cleanly
+//! from the destination is [`ConstructError::ContributionUnclear`].
 //!
 //! # Fail direction
 //!
@@ -187,6 +191,10 @@ pub enum ConstructError {
     /// The landed commit is not on the default branch (it is not an ancestor
     /// of the branch tip), so the watch is not about this branch's state.
     NotOnBase,
+    /// The PR's change does not separate cleanly from the destination it
+    /// landed on: these paths differ on both sides of the fork point, so
+    /// what the PR contributed is not established.
+    ContributionUnclear(Vec<String>),
     /// A git step failed (a fetch, the scratch worktree, a missing commit
     /// identity). Worth retrying; the caller bounds the retries.
     Failed(String),
@@ -205,6 +213,15 @@ impl std::fmt::Display for ConstructError {
             }
             ConstructError::NotOnBase => {
                 write!(f, "the landed commit is not on the default branch")
+            }
+            ConstructError::ContributionUnclear(paths) => {
+                write!(
+                    f,
+                    "the PR's contribution cannot be separated from the destination it landed on \
+                     in: "
+                )?;
+                let names: Vec<String> = paths.iter().map(|p| format!("`{p}`")).collect();
+                write!(f, "{}", names.join(", "))
             }
             ConstructError::Failed(why) => write!(f, "{why}"),
         }
@@ -266,7 +283,8 @@ pub fn construct(
     }
     let parent = rev_parse(git_bin, repo, &format!("{landed}^1"))?;
     let fork = merge_base(git_bin, repo, head, &parent)?;
-    let patch = git(git_bin, repo, &["diff", "--binary", &fork, head], LOCAL_TIMEOUT);
+    let contributed = contributed_tree(git_bin, repo, &fork, &parent, head)?;
+    let patch = git(git_bin, repo, &["diff", "--binary", &parent, &contributed], LOCAL_TIMEOUT);
     let patch = match &patch {
         CmdOutcome::Ran(o) if o.status.success() => o.stdout.clone(),
         other => return Err(ConstructError::Failed(other.failure_reason("git diff"))),
@@ -291,33 +309,27 @@ pub fn construct(
 
     let wt = Scratch::create(git_bin, repo, scratch.as_ref(), &tip)?;
     let patch_path = patch_file.path().to_str().unwrap_or_default();
-    // Does the reverse apply as-is? `--check` touches nothing.
+    // Does the reverse apply as-is? `--check` touches nothing. If it does
+    // not and the PR's diff applies FORWARD on the branch, the diff is no
+    // longer there to undo — someone already took it off.
     let check =
         git(git_bin, &wt.path, &["apply", "--reverse", "--check", patch_path], LOCAL_TIMEOUT);
-    if !check.succeeded() {
-        // It does not. If the PR's diff applies FORWARD on the branch, the
-        // diff is no longer there to undo — someone already took it off.
-        if git(git_bin, &wt.path, &["apply", "--check", patch_path], LOCAL_TIMEOUT).succeeded() {
-            return Err(ConstructError::NothingToRevert);
-        }
-        // Otherwise later work touched the same lines. Settle it as a
-        // three-way merge so the conflict is named path by path; nothing is
-        // published either way.
-        let attempted = git(
-            git_bin,
-            &wt.path,
-            &["apply", "--reverse", "--index", "--3way", patch_path],
-            LOCAL_TIMEOUT,
-        );
-        return Err(reverse_failure(git_bin, &wt.path, &attempted));
+    if !check.succeeded()
+        && git(git_bin, &wt.path, &["apply", "--check", patch_path], LOCAL_TIMEOUT).succeeded()
+    {
+        return Err(ConstructError::NothingToRevert);
     }
+    // Apply it as a three-way merge. Later work near the same lines fails a
+    // plain context check but merges cleanly; that clean result is the
+    // revert. Only paths Git actually leaves in conflict are a conflict, and
+    // nothing is published then.
     let applied = git(
         git_bin,
         &wt.path,
         &["apply", "--reverse", "--index", "--3way", patch_path],
         LOCAL_TIMEOUT,
     );
-    if !applied.succeeded() {
+    if !applied.succeeded() || !unmerged(git_bin, &wt.path).is_empty() {
         return Err(reverse_failure(git_bin, &wt.path, &applied));
     }
     let committed = git(
@@ -342,6 +354,57 @@ pub fn construct(
     let head = rev_parse(git_bin, &wt.path, "HEAD")?;
     drop(wt);
     Ok(head)
+}
+
+/// The tree the PR made of the destination it landed on: the three-way merge
+/// of `head` into `parent` over `fork`, written as a tree object without
+/// touching any worktree or ref. A path changed differently on both sides
+/// is [`ConstructError::ContributionUnclear`].
+fn contributed_tree(
+    git_bin: &str,
+    repo: &Path,
+    fork: &str,
+    parent: &str,
+    head: &str,
+) -> Result<String, ConstructError> {
+    let base = format!("--merge-base={fork}");
+    let out = git(
+        git_bin,
+        repo,
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            &base,
+            parent,
+            head,
+        ],
+        LOCAL_TIMEOUT,
+    );
+    let (clean, stdout) = match &out {
+        CmdOutcome::Ran(o) if o.status.success() => (true, out.stdout_trimmed()),
+        CmdOutcome::Ran(o) if o.status.code() == Some(1) => (false, out.stdout_trimmed()),
+        _ => return Err(ConstructError::Failed(out.failure_reason("git merge-tree"))),
+    };
+    let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
+    let tree = lines.next().unwrap_or_default().to_string();
+    if !is_sha40(&tree) {
+        return Err(ConstructError::Failed(format!(
+            "git merge-tree did not name a tree (got `{tree}`)"
+        )));
+    }
+    if clean {
+        return Ok(tree);
+    }
+    let mut paths: Vec<String> = lines.map(str::to_string).collect();
+    paths.dedup();
+    if paths.is_empty() {
+        return Err(ConstructError::Failed(
+            "git merge-tree reported a conflict without naming a path".to_string(),
+        ));
+    }
+    Err(ConstructError::ContributionUnclear(paths))
 }
 
 /// Classify a failed reverse apply: the paths it conflicted on, or — when
@@ -701,6 +764,108 @@ mod tests {
         .unwrap();
         assert_eq!(f.show(&new, "a.txt"), None, "PR 1's change is undone");
         assert_eq!(f.show(&new, "c.txt").as_deref(), Some("from PR 2\n"), "PR 2's change stays");
+    }
+
+    /// Ten numbered settings, `n` of them overridden.
+    fn settings(over: &[(usize, &str)]) -> String {
+        (1..=10)
+            .map(|n| {
+                let v = over
+                    .iter()
+                    .find(|(k, _)| *k == n)
+                    .map_or_else(|| format!("{n}"), |(_, v)| (*v).to_string());
+                format!("setting{n}={v}\n")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn content_the_destination_already_had_survives_the_revert() {
+        // The feature and `main` each added the same `shared.txt`; the landing
+        // itself changed only `settings`. Undoing the landing must restore
+        // `settings` and keep `shared.txt`, which `main` had before the PR.
+        let f = Fixture::new();
+        f.later("settings", &settings(&[]));
+        run(&f.repo, &["checkout", "-q", "-B", "feature", "main"]);
+        commit_file(&f.repo, "shared.txt", "shared\n", "feature: shared");
+        let head =
+            commit_file(&f.repo, "settings", &settings(&[(5, "changed")]), "feature: settings");
+        run(&f.repo, &["push", "-q", "-f", "origin", "HEAD:refs/pull/1/head"]);
+        f.later("shared.txt", "shared\n");
+        let landed = f.land_squash("PR #1 (#1)");
+        assert_eq!(
+            run(&f.repo, &["diff", "--name-only", &format!("{landed}^1"), &landed]),
+            "settings",
+            "the fixture's landing changed only `settings`"
+        );
+
+        let new = construct(
+            "git",
+            &f.repo,
+            scratch_path(&f.repo, 1),
+            &plan("main", &landed, 1, &head, &branch_name(1, &landed)),
+            "revert it",
+        )
+        .unwrap();
+        assert_eq!(f.show(&new, "settings").as_deref(), Some(settings(&[]).as_str()));
+        assert_eq!(
+            f.show(&new, "shared.txt").as_deref(),
+            Some("shared\n"),
+            "content already on the destination is preserved"
+        );
+        assert_eq!(run(&f.repo, &["diff", "--name-only", &landed, &new]), "settings");
+    }
+
+    #[test]
+    fn a_clean_three_way_revert_is_committed_not_discarded() {
+        // The PR changed setting 5; a later commit changed setting 7, inside
+        // the patch's context, so a plain reverse apply fails its context
+        // check while the three-way apply is clean.
+        let f = Fixture::new();
+        f.later("settings", &settings(&[]));
+        run(&f.repo, &["checkout", "-q", "-B", "feature", "main"]);
+        let head = commit_file(&f.repo, "settings", &settings(&[(5, "pr")]), "pr: setting 5");
+        run(&f.repo, &["push", "-q", "-f", "origin", "HEAD:refs/pull/1/head"]);
+        let landed = f.land_squash("PR #1 (#1)");
+        f.later("settings", &settings(&[(5, "pr"), (7, "later")]));
+
+        let new = construct(
+            "git",
+            &f.repo,
+            scratch_path(&f.repo, 1),
+            &plan("main", &landed, 1, &head, &branch_name(1, &landed)),
+            "revert it",
+        )
+        .unwrap();
+        assert_eq!(
+            f.show(&new, "settings").as_deref(),
+            Some(settings(&[(7, "later")]).as_str()),
+            "setting 5 is restored and the later setting 7 is kept"
+        );
+        assert!(!scratch_path(&f.repo, 1).exists());
+    }
+
+    #[test]
+    fn a_contribution_that_cannot_be_separated_is_surfaced_not_guessed() {
+        // Both sides added `shared.txt` with different content: what the PR
+        // contributed there is not established, so nothing is built.
+        let f = Fixture::new();
+        run(&f.repo, &["checkout", "-q", "-B", "feature", "main"]);
+        let head = commit_file(&f.repo, "shared.txt", "from the PR\n", "feature: shared");
+        run(&f.repo, &["push", "-q", "-f", "origin", "HEAD:refs/pull/1/head"]);
+        let parent = f.later("shared.txt", "from main\n");
+        f.later("shared.txt", "resolved\n");
+        let landed = run(&f.repo, &["rev-parse", "HEAD"]);
+        assert_ne!(parent, landed);
+        let err = construct(
+            "git",
+            &f.repo,
+            scratch_path(&f.repo, 1),
+            &plan("main", &landed, 1, &head, &branch_name(1, &landed)),
+            "revert it",
+        )
+        .unwrap_err();
+        assert_eq!(err, ConstructError::ContributionUnclear(vec!["shared.txt".to_string()]));
     }
 
     #[test]

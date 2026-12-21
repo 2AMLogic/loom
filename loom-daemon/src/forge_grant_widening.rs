@@ -2381,6 +2381,25 @@ fn run(gh: &Path, repo: &str, args: &Args) -> Verdict {
     }
 }
 
+/// The verdict for PR `pr` of `repo` pinned to `head`, in process — the
+/// decision `forge grant-widening` prints, for a daemon caller that merges
+/// a PR it opened itself (#16710's revert).
+#[must_use]
+pub(crate) fn verdict_for(gh: &Path, repo: &str, pr: u32, head: &str) -> Verdict {
+    if !is_sha(head) {
+        return Verdict::Unreadable("--head is not a commit SHA".into());
+    }
+    run(
+        gh,
+        repo,
+        &Args {
+            pr,
+            repo: Some(repo.to_string()),
+            head: Some(head.to_string()),
+        },
+    )
+}
+
 fn one_line(s: &str) -> String {
     s.replace(char::is_control, " ")
 }
