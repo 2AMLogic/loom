@@ -508,11 +508,9 @@ pub(crate) fn step_claude_account(
     model: Option<&str>,
 ) -> Result<Option<String>, LaunchError> {
     let mut command = Command::new(&admitted.adapter);
-    command
-        .env("LOOM_ROLE", &admitted.role)
-        .env_remove(crate::roll_pause::resume::RESUME_ACCOUNT_ENV);
+    command.env_remove(crate::roll_pause::resume::RESUME_ACCOUNT_ENV);
     let args = model.map_or_else(Vec::new, |m| vec!["--model".into(), m.into()]);
-    draw_claude_seat(root, &mut command, &args, &mut std::io::sink(), true)?;
+    draw_claude_seat(root, &mut command, &args, &mut std::io::sink())?;
     let account = pinned_claude_account(&command);
     if let Some(name) = &account {
         crate::tokens_pool::account_registry::validate_name(name)
@@ -553,10 +551,10 @@ const ANTHROPIC_CREDENTIAL_ENV: [&str; 2] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUT
 /// 4. **The `ANTHROPIC_*` scrub** (#10413) lives inside the adapter's block,
 ///    which a pinned token now skips — so it is done here, loudly and by name.
 /// 5. **`--auto-unpin`**, the **`--model`** class (an explicit flag over
-///    `LOOM_MODEL`, exactly the adapter's precedence), **`--pin-account`**
-///    from `LOOM_RESUME_ACCOUNT` (fail-closed, never another account) and the
-///    **`LOOM_ROLE`** affinity key all reach the pool through
-///    `select_launch_seat`, the one implementation `tokens select` runs.
+///    `LOOM_MODEL`, exactly the adapter's precedence) and **`--pin-account`**
+///    from `LOOM_RESUME_ACCOUNT` (fail-closed, never another account) all
+///    reach the pool through `select_launch_seat`, the one implementation
+///    `tokens select` runs.
 ///
 /// A draw that cannot be honoured refuses the launch **closed**, at
 /// [`LaunchStage::Credential`], before the preflight is accepted: an empty
@@ -575,8 +573,7 @@ fn draw_claude_seat(
     command: &mut Command,
     args: &[std::ffi::OsString],
     log: &mut dyn Write,
-    probe: bool,
-) -> Result<Option<bool>, LaunchError> {
+) -> Result<(), LaunchError> {
     // Everything below is read the way the adapter reads it: off the
     // environment the child will run in, not this process's own.
     let env = |key: &str| {
@@ -599,13 +596,12 @@ fn draw_claude_seat(
         || claude_seat_pinned_by_caller(command)
         || contained
     {
-        return Ok(None);
+        return Ok(());
     }
     let ambient: Vec<&str> = ANTHROPIC_CREDENTIAL_ENV
         .into_iter()
         .filter(|key| env(key).is_some())
         .collect();
-    let role = env("LOOM_ROLE");
     let pin_account = env("LOOM_RESUME_ACCOUNT");
     for key in ANTHROPIC_CREDENTIAL_ENV {
         command.env_remove(key);
@@ -636,10 +632,8 @@ fn draw_claude_seat(
         &workspace,
         crate::tokens_pool::select::LaunchSeatRequest {
             model: model.as_deref(),
-            role: role.as_deref(),
             pin_account: pin_account.as_deref(),
             auto_unpin: true,
-            probe,
         },
     )
     .map_err(|error| refused(error.0))?;
@@ -668,7 +662,7 @@ fn draw_claude_seat(
         selected.name
     )
     .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))?;
-    Ok(selected.cache_affinity_hit)
+    Ok(())
 }
 
 /// The `--model`/`--effort` a legacy adapter launch resolves, read off the
@@ -1897,11 +1891,9 @@ fn prepare_worker<'a>(
     // preflight is accepted, and pinned on the child as its explicit
     // credential so `spawn-claude.sh` cannot draw a second one — the mirror
     // of the Codex draw above. A launch that cannot draw refuses here.
-    let claude_cache_affinity_hit = if runtime == "claude" {
-        draw_claude_seat(root, &mut command, &args.args, log.as_mut(), false)?
-    } else {
-        None
-    };
+    if runtime == "claude" {
+        draw_claude_seat(root, &mut command, &args.args, log.as_mut())?;
+    }
     // #15291/#15418: the pool seat this launch resolved for the child, as
     // `llm.account` (and, on Codex, `loom.codex.account` beside it). Each
     // runtime names the one site that actually resolved it — never a name
@@ -1929,10 +1921,6 @@ fn prepare_worker<'a>(
         &mut trace_identity,
         &runtime,
         launch_account.as_deref(),
-    );
-    crate::observability::llm_account::stamp_cache_affinity_hit(
-        &mut trace_identity,
-        claude_cache_affinity_hit,
     );
     command.env("LOOM_RUNTIME", &runtime);
     // #10607: the same sink variables every tmux session gets (W5,
@@ -2555,19 +2543,18 @@ mod launch_seat_tests {
 mod claude_draw_tests {
     use super::{child_env, draw_claude_seat, pinned_claude_account, LaunchStage};
     use crate::env_test_support::EnvGuard;
-    use crate::tokens_pool::{affinity, allowlist, bad_tokens, failure_counts};
+    use crate::tokens_pool::{allowlist, bad_tokens, failure_counts};
     use std::process::Command;
 
     /// Every variable the draw reads, cleared for each case so a fleet host's
     /// exported overrides (this suite may itself run inside an agent session)
     /// and a sibling case's setting cannot decide it.
-    const KEYS: [&str; 13] = [
+    const KEYS: [&str; 12] = [
         "LOOM_SPAWN_NO_EXPORT",
         "CLAUDE_CODE_OAUTH_TOKEN",
         "LOOM_TOKEN_NAME",
         "LOOM_ACCOUNT_UPSTREAM_ID",
         "LOOM_SHARED_TOKENS_DIR",
-        "LOOM_ROLE",
         "LOOM_RESUME_ACCOUNT",
         "LOOM_MODEL",
         "LOOM_SPAWN_CONTAINERIZED",
@@ -2608,8 +2595,8 @@ mod claude_draw_tests {
         command: &mut Command,
         args: &[std::ffi::OsString],
         log: &mut Vec<u8>,
-    ) -> Result<Option<bool>, super::LaunchError> {
-        draw_claude_seat(root, command, args, log, false)
+    ) -> Result<(), super::LaunchError> {
+        draw_claude_seat(root, command, args, log)
     }
 
     fn value(command: &Command, key: &str) -> Option<String> {
@@ -2621,7 +2608,7 @@ mod claude_draw_tests {
             .filter(|_| value(command, "CLAUDE_CODE_OAUTH_TOKEN").is_some())
     }
 
-    fn refused(result: Result<Option<bool>, super::LaunchError>) -> super::LaunchError {
+    fn refused(result: Result<(), super::LaunchError>) -> super::LaunchError {
         let error = result.expect_err("the launch must refuse");
         assert_eq!(error.code, 78, "EX_CONFIG, the code the adapter exits with");
         assert_eq!(error.stage, Some(LaunchStage::Credential));
@@ -2907,111 +2894,6 @@ mod claude_draw_tests {
         );
         assert_eq!(failure_counts::get_count(root.path(), "agent-9"), 0);
         assert_eq!(pinned(&command).as_deref(), Some("agent-2"));
-    }
-
-    /// Gate 6: `LOOM_ROLE` is the prompt-cache affinity key, so a role's
-    /// launch lands on the account that last ran it.
-    #[test]
-    #[serial_test::serial]
-    fn the_role_affinity_key_reaches_the_pool() {
-        let _env = env();
-        let root = workspace(&["agent-2", "agent-9"], "agent-9");
-        std::fs::write(
-            root.path().join(".loom").join("config.json"),
-            r#"{"tokens":{"cacheAffinity":{"enabled":true}}}"#,
-        )
-        .unwrap();
-        let pool = root.path().join(".loom").join("tokens");
-        std::fs::write(pool.join(".ranking"), "agent-2|available|0.10\nagent-9|available|0.10\n")
-            .unwrap();
-        std::fs::write(pool.join(".rotation_cursor"), "0").unwrap();
-        let at = (chrono::Utc::now() - chrono::Duration::seconds(60))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-        std::fs::write(
-            pool.join(affinity::STATE_FILE),
-            format!(
-                "{{\n  \"{}\": {{\"account\": \"agent-9\", \"at\": \"{}\"}}\n}}\n",
-                affinity::affinity_key(root.path(), "judge"),
-                at
-            ),
-        )
-        .unwrap();
-        let seat = |role: &str| {
-            std::env::set_var("LOOM_ROLE", role);
-            let mut command = Command::new("spawn-claude.sh");
-            let hit = draw(root.path(), &mut command, &args(&["hello"]), &mut Vec::new()).unwrap();
-            (pinned(&command), hit)
-        };
-        for _ in 0..3 {
-            let (acct, hit) = seat("judge");
-            assert_eq!(acct.as_deref(), Some("agent-9"), "the judge's warm account");
-            assert_eq!(hit, Some(true), "warm affinity pick reports hit");
-        }
-        // An affine pick is no rotation: the cursor is untouched, so a role
-        // with no record still gets the rotation's first account.
-        let (guide_acct, guide_hit) = seat("guide");
-        assert_eq!(guide_acct.as_deref(), Some("agent-2"));
-        assert_eq!(guide_hit, Some(false), "cold affinity pick reports miss");
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn draw_claude_seat_stamps_cache_affinity_hit_on_trace_identity() {
-        use crate::observability::llm_account::{stamp_cache_affinity_hit, CACHE_AFFINITY_HIT_KEY};
-        use crate::telemetry::trace::TraceAttributes;
-
-        let _env = env();
-
-        // 1. Affinity disabled → draw returns None → attribute absent.
-        let disabled_root = workspace(&["agent-2"], "agent-9");
-        let mut cmd = Command::new("spawn-claude.sh");
-        let disabled_hit =
-            draw(disabled_root.path(), &mut cmd, &args(&["hello"]), &mut Vec::new()).unwrap();
-        assert_eq!(disabled_hit, None);
-        let mut attrs = TraceAttributes::new();
-        stamp_cache_affinity_hit(&mut attrs, disabled_hit);
-        assert!(!attrs.contains_key(CACHE_AFFINITY_HIT_KEY));
-
-        // 2. Caller-pinned launch skips draw → None → attribute absent.
-        let mut pinned_cmd = Command::new("spawn-claude.sh");
-        pinned_cmd.env("CLAUDE_CODE_OAUTH_TOKEN", "explicit-token");
-        let pinned_hit =
-            draw(disabled_root.path(), &mut pinned_cmd, &args(&["hello"]), &mut Vec::new())
-                .unwrap();
-        assert_eq!(pinned_hit, None);
-        let mut pinned_attrs = TraceAttributes::new();
-        stamp_cache_affinity_hit(&mut pinned_attrs, pinned_hit);
-        assert!(!pinned_attrs.contains_key(CACHE_AFFINITY_HIT_KEY));
-
-        // 3. Affinity enabled: first draw is cold ("false"), second is warm ("true").
-        let root = workspace(&["agent-2", "agent-9"], "agent-9");
-        std::fs::write(
-            root.path().join(".loom").join("config.json"),
-            r#"{"tokens":{"cacheAffinity":{"enabled":true}}}"#,
-        )
-        .unwrap();
-        let pool = root.path().join(".loom").join("tokens");
-        std::fs::write(pool.join(".ranking"), "agent-2|available|0.10\nagent-9|available|0.10\n")
-            .unwrap();
-        std::fs::write(pool.join(".rotation_cursor"), "0").unwrap();
-        std::env::set_var("LOOM_ROLE", "builder");
-
-        let mut cold_cmd = Command::new("spawn-claude.sh");
-        let cold_hit =
-            draw(root.path(), &mut cold_cmd, &args(&["hello"]), &mut Vec::new()).unwrap();
-        assert_eq!(cold_hit, Some(false));
-        let mut cold_attrs = TraceAttributes::new();
-        stamp_cache_affinity_hit(&mut cold_attrs, cold_hit);
-        assert_eq!(cold_attrs.get(CACHE_AFFINITY_HIT_KEY).map(String::as_str), Some("false"));
-
-        let mut warm_cmd = Command::new("spawn-claude.sh");
-        let warm_hit =
-            draw(root.path(), &mut warm_cmd, &args(&["hello"]), &mut Vec::new()).unwrap();
-        assert_eq!(warm_hit, Some(true));
-        let mut warm_attrs = TraceAttributes::new();
-        stamp_cache_affinity_hit(&mut warm_attrs, warm_hit);
-        assert_eq!(warm_attrs.get(CACHE_AFFINITY_HIT_KEY).map(String::as_str), Some("true"));
     }
 
     /// The pool manifest's upstream identity rides along, as the adapter's
