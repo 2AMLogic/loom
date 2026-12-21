@@ -1657,6 +1657,22 @@ assert_allow "an apostrophe in a conditional comment leaves later comment bounda
   -n y ]]; then :; fi
 # Documentation for $_DPRUNE" "$WT6394_DIR"
 
+assert_allow "a whole-line comment between grouped conditional operands may document a guarded phrase" \
+    "if [[ ( -n x &&
+    # Documentation for $_DPRUNE
+    -n y ) || -z fallback ]]; then echo conditional-ran; fi" "$WT6394_DIR"
+
+assert_allow "a whole-line comment inside a command substitution nested in a parameter default may document a guarded phrase" \
+    "value=\${optional_value:-\$(
+    # Documentation for $_DPRUNE
+    printf '%s' ready
+)}
+echo \"\$value\"" "$WT6394_DIR"
+
+assert_deny_reason_matches "a live command after a nested command substitution in a parameter default still denies" \
+    "value=\${optional_value:-\$(printf ready)}; $_DPRUNE" \
+    "dangerous pattern" "$WT6394_DIR"
+
 rm -rf "$WT6394_REPO"
 
 # Test the masker's quote state directly using printable text. An escaped

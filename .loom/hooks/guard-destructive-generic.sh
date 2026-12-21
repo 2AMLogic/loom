@@ -10378,6 +10378,15 @@ mask_catastrophic_forloop_wordlist() {
 #      exactly like a plain (non-interpreter) heredoc body line does today.
 mask_catastrophic_comment_lines() {
     printf '%s' "$1" | awk '
+    # Push one open delimiter. Kinds: "d" = [[ ]] conditional, "g" = a ( )
+    # group between conditional operands, "x" = a regex group after =~,
+    # "c" = a command substitution or subshell, "o" = any other expression.
+    function push(cl, k) {
+        depth++
+        closer[depth] = cl
+        kind[depth] = k
+        rxf[depth] = 0
+    }
     BEGIN {
         SQ = sprintf("%c", 39)
         DQ = sprintf("%c", 34)
@@ -10420,8 +10429,11 @@ mask_catastrophic_comment_lines() {
                     # Require a separator before treating its following # as a comment.
                     # Between [[ operands, unquoted whitespace separates words;
                     # punctuation such as | can still be part of a regex word.
-                    if (c == "#" && ((!depth && prev ~ /[ \t\n;&|<>(]/) ||
-                        (closer[depth] == "]]" && prev ~ /[ \t\n]/))) {
+                    # A command substitution (or a subshell inside one) starts a
+                    # fresh command context even when nested in an expansion.
+                    top = depth ? kind[depth] : ""
+                    if (c == "#" && (((!depth || top == "c") && prev ~ /[ \t\n;&|<>(]/) ||
+                        ((top == "d" || top == "g") && prev ~ /[ \t\n]/))) {
                         # Skip the comment for quote tracking. Only remove it
                         # from the output when it occupies the physical line.
                         start = i
@@ -10432,21 +10444,30 @@ mask_catastrophic_comment_lines() {
                     # Track the delimiters of parameter and arithmetic expansions,
                     # subscripts and extended patterns. A normal command group
                     # still has shell word boundaries and comments of its own.
+                    # =~ makes the next group a regex; && and || end that operand.
+                    if (top == "d" || top == "g") {
+                        if (prev == "=" && c == "~") rxf[depth] = 1
+                        else if ((c == "&" || c == "|") && prev == c) rxf[depth] = 0
+                    }
                     closing = depth && (c == closer[depth] ||
                               (closer[depth] == "]]" && prev == "]" && c == "]"))
                     if (closing) {
                         depth--
                     } else if (c == "{" && (prev == "$" || closer[depth] == "}")) {
-                        closer[++depth] = "}"
+                        push("}", "o")
                     } else if (c == "(" && (depth || prev ~ /[(@*?!+]/)) {
-                        if (!depth && prev == "(") closer[++depth] = ")"
-                        closer[++depth] = ")"
+                        if (depth && (prev == "$" || top == "c")) k = "c"
+                        else if (top == "d" || top == "g") k = rxf[depth] ? "x" : "g"
+                        else if (top == "x") k = "x"
+                        else k = "o"
+                        if (!depth && prev == "(") push(")", "o")
+                        push(")", k)
                     } else if (c == "[" && i < last_bracket) {
                         if (prev == "[" && !depth) {
                             # Shell metacharacters can be regex data in a conditional.
-                            closer[++depth] = "]]"
+                            push("]]", "d")
                         } else if (depth || prev == "$" || prev ~ /[[:alnum:]_]/) {
-                            closer[++depth] = "]"
+                            push("]", "o")
                         }
                     }
 
