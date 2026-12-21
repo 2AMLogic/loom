@@ -330,6 +330,11 @@ pub struct PullMarkers {
     /// Champion must inspect a legacy hold or retry its same-head safeguards.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retry_protected: bool,
+    /// The head a binding protected assessment named
+    /// (`champion_hold::ProtectedHold::Bound`). It suppresses
+    /// Champion only while the live head is still that head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_bound_head: Option<String>,
     /// The standing ratification hold's Doctor handoff is still pending
     /// ([`crate::champion_hold::ratification_handoff_pending`]): Champion
     /// retries it, and no PR input records whether the retry can succeed.
@@ -1489,7 +1494,8 @@ impl PullMarkers {
         // A standing ratification hold takes precedence and is Bound.
         // Its review stamp wakes Champion on new key evidence, and Champion
         // applies the author/session gate before routing to Doctor.
-        let protected = standing.map_or(ProtectedHold::Bound, |kind| protected_hold(bodies, kind));
+        let protected =
+            standing.map_or(ProtectedHold::Bound(None), |kind| protected_hold(bodies, kind));
         let (hold_head, hold_auth) = champion_hold::unreleased_hold(bodies).unzip();
         let reviews = hold_head.as_deref().and_then(|head| {
             champion_hold::ratification_reviews(bodies, trusted.records(), nwo, pr, head)
@@ -1507,7 +1513,11 @@ impl PullMarkers {
         Self {
             champion_hold: standing.is_some(),
             blocked_release_at: champion_hold::blocked_release_at(trusted.records()),
-            retry_protected: protected != ProtectedHold::Bound && !doctor_cycle_capped,
+            retry_protected: !matches!(protected, ProtectedHold::Bound(_)) && !doctor_cycle_capped,
+            protected_bound_head: match &protected {
+                ProtectedHold::Bound(head) => head.clone(),
+                _ => None,
+            },
             retry_ratification: champion_hold::ratification_handoff_pending(bodies),
             doctor_cycle_capped,
             explicit_cycle_cap,

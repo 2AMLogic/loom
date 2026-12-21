@@ -318,6 +318,7 @@ fn secret_shapes_are_scrubbed_from_log_bodies_and_attribute_values() {
              "attributes": [
                 {"key": "http.request.header.authorization", "value": {"stringValue": BEARER}},
                 {"key": "password", "value": {"stringValue": PASSWORD}},
+                {"key": "passwd", "value": {"stringValue": "postgres://u:pw123456@localhost/private-link"}},
                 {"key": "command", "value": {"stringValue": format!("curl -H 'Authorization: {BEARER}' x")}},
                 {"key": "nested", "value": {"arrayValue": {"values": [
                     {"stringValue": GITHUB_TOKEN},
@@ -364,6 +365,7 @@ fn secret_shapes_are_scrubbed_from_log_bodies_and_attribute_values() {
     assert_eq!(one(&attributes, "duration_ms"), "1500");
     // A value redacted because of its key keeps its key.
     assert_eq!(one(&attributes, "password"), "[REDACTED:credential]");
+    assert_eq!(one(&attributes, "passwd"), "[REDACTED:credential]");
 }
 
 #[test]

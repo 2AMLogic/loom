@@ -1272,14 +1272,11 @@ if [[ -z "${LOOM_SPAWN_NO_EXPORT:-}" && -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]]; th
         _select_args+=(--pin-account "$LOOM_RESUME_ACCOUNT")
     fi
 
-    # Prompt-cache affinity key (issue #8146): the account that last ran this
-    # (repo, role) is the one holding a warm prompt cache for it — a 65% full
-    # prefix-hit rate on same-account ticks vs 1.4% on cross-account ones.
-    # No shell-side passing needed — `tokens select`'s `--role` arg reads
-    # `LOOM_ROLE` straight from the environment (clap `env =`), which is
-    # already present here, so an older daemon binary that predates the
-    # field simply never reads it. No role set, or affinity unconfigured,
-    # selects exactly as before.
+    # `tokens select`'s `--role` arg reads `LOOM_ROLE` straight from the
+    # environment (clap `env =`), which is already present here; it narrows
+    # guarded Codex roles to hook-ready seats and no longer influences the
+    # Claude pick. The prompt-cache account affinity it once keyed
+    # (`tokens.cacheAffinity`, issue #8146) was removed by #17518.
 
     # Capture stdout (shell-evalable export lines) and stderr (errors /
     # advisories, e.g. a firing "[auto-unpin] ..." line) separately so log
@@ -1439,8 +1436,11 @@ if [[ "$_loom_print_mode" == "true" ]]; then
     # Claude subscription seats default to 1h prompt-cache writes (2.0x input
     # price vs 1.25x for 5m). In headless Loom steps, 88-99% of cache-write
     # tokens are ephemeral intra-session tool outputs (turns 2..N, 5-30s apart)
-    # that no future session can read, while busy same-account ticks still hit
-    # within 5m under tokens.cacheAffinity. Defaulting headless `-p` launches to
+    # that no future session can read, while the static system-prompt + tools
+    # prefix stays warm through whatever launch on the same account comes
+    # within 5m (#17518: only 3% of consecutive same-role launches do, which is
+    # why the account-affinity preference meant to cover the rest was removed).
+    # Defaulting headless `-p` launches to
     # `5m` cuts every cache-write token by 37.5% while preserving any explicit
     # caller override (e.g. `CLAUDE_CODE_PROMPT_CACHE_TTL=1h`).
     : "${CLAUDE_CODE_PROMPT_CACHE_TTL:=5m}"
