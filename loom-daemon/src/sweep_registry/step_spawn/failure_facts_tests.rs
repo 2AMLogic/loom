@@ -616,18 +616,17 @@ fn usage_close_attributes_distinguishes_measured_zero_priced_unpriced_and_missin
     assert_eq!(codex["loom.tokens.total"], "600");
     assert!(!codex.contains_key("loom.tokens.cache_write"));
 
-    // Unpriced model with tokens (`glm-5.4` has Z.ai credit weights and no USD rate):
-    // `loom.pricing.source=unpriced`, no USD estimate, plan credits present.
-    let glm = usage_close_attributes(
-        Some(&[row("glm-5.4", 1000, 200)]),
+    // A model absent from the rate card still reports the tokens it consumed.
+    let unpriced = usage_close_attributes(
+        Some(&[row("an-unpriced-fixture-model", 1000, 200)]),
         None,
         Some("opencode"),
         &pricing,
     );
-    assert_eq!(glm["loom.tokens.total"], "1200");
-    assert_eq!(glm["loom.pricing.source"], UNPRICED);
-    assert!(!glm.contains_key("loom.cost.usd_estimate"));
-    assert!(glm.contains_key(PLAN_CREDITS_ESTIMATE_KEY));
+    assert_eq!(unpriced["loom.tokens.total"], "1200");
+    assert_eq!(unpriced["loom.pricing.source"], UNPRICED);
+    assert!(!unpriced.contains_key("loom.cost.usd_estimate"));
+    assert!(!unpriced.contains_key(PLAN_CREDITS_ESTIMATE_KEY));
 
     // Missing usage: no token or cost attributes, only `loom.usage.missing_reason`.
     let missing = usage_close_attributes(

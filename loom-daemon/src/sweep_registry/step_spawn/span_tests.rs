@@ -1142,6 +1142,10 @@ mod failure_facts {
              INSERT INTO session VALUES (
                'ses_haiku', '{\"id\":\"claude-haiku-4-5\",\"providerID\":\"anthropic\"}',
                1000, 100, 0, 0, 0, '/ws', 3
+             );
+             INSERT INTO session VALUES (
+               'ses_unpriced', '{\"id\":\"an-unpriced-fixture-model\",\"providerID\":\"fixture\"}',
+               80, 20, 0, 0, 0, '/ws', 4
              );",
         )
         .unwrap();
@@ -1152,9 +1156,8 @@ mod failure_facts {
         traced(dir.path());
         let pid = dead_pid();
 
-        // 1. OpenCode `glm-5.4`: unpriced in USD (`loom.pricing.source=unpriced`,
-        //    no `loom.cost.usd_estimate`), priced in Z.ai plan credits, and
-        //    `emit_step_capture` preserves the per-model `loom.runtime.usage` span.
+        // 1. OpenCode GLM-5.4 has both USD rates and plan-credit weights.
+        //    The close carries both estimates alongside the per-model usage span.
         let item_glm = ITEM + 20;
         let id_glm = insert_unconfigured_step(&mut reg, item_glm, StepRole::Builder, pid);
         reg.entries.get_mut(&id_glm).unwrap().runtime = "opencode".into();
@@ -1184,8 +1187,13 @@ mod failure_facts {
         assert_eq!(sweep_glm.attributes["loom.tokens.cache_read"], "300");
         assert_eq!(sweep_glm.attributes["loom.tokens.cache_write"], "50");
         assert_eq!(sweep_glm.attributes["loom.tokens.total"], "1550");
-        assert_eq!(sweep_glm.attributes["loom.pricing.source"], "unpriced");
-        assert!(!sweep_glm.attributes.contains_key("loom.cost.usd_estimate"));
+        assert_ne!(sweep_glm.attributes["loom.pricing.source"], "unpriced");
+        assert!(
+            sweep_glm.attributes["loom.cost.usd_estimate"]
+                .parse::<f64>()
+                .unwrap()
+                > 0.0
+        );
         assert!(sweep_glm
             .attributes
             .contains_key("loom.cost.plan_credits_estimate"));
@@ -1284,6 +1292,33 @@ mod failure_facts {
             .filter(|s| s.name == SpanName::RuntimeUsage)
             .collect();
         assert_eq!(per_model.len(), 2, "both per-model usage spans preserved");
+
+        // A model without a rate still reports its measured usage on the close.
+        let item_unpriced = ITEM + 23;
+        let id_unpriced = insert_unconfigured_step(&mut reg, item_unpriced, StepRole::Builder, pid);
+        reg.entries.get_mut(&id_unpriced).unwrap().runtime = "opencode".into();
+        std::fs::write(
+            reg.compute_step_log_path(item_unpriced, StepRole::Builder),
+            format!(
+                "==== loom-daemon dispatch: t sweep_id={id_unpriced} item={item_unpriced} step=builder ====\n\
+                 # LOOM_RUNTIME_RESOLVED runtime=opencode\n\
+                 {{\"type\":\"step_finish\",\"sessionID\":\"ses_unpriced\"}}\n"
+            ),
+        )
+        .unwrap();
+        let journal_unpriced = open_sweep_span(dir.path(), &id_unpriced, pid);
+        reg.end_step(
+            &id_unpriced,
+            item_unpriced,
+            StepRole::Builder,
+            started,
+            StepEnd::Exited(Some(1)),
+            None,
+        );
+        let unpriced = closed(&journal_unpriced);
+        assert_eq!(unpriced.attributes["loom.tokens.total"], "100");
+        assert_eq!(unpriced.attributes["loom.pricing.source"], "unpriced");
+        assert!(!unpriced.attributes.contains_key("loom.cost.usd_estimate"));
 
         // 3. Missing usage (`no_session_id`): no token or cost attributes on
         //    the close, and `loom.usage.missing_reason` names why — distinct
