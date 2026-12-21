@@ -388,6 +388,60 @@ async fn a_zai_key_backs_off_at_the_proxy_and_an_admitted_request_starts_it_over
     );
 }
 
+/// A Z.ai refusal as `bad_mark_at_proxy` hands it to the pool write: a plain
+/// rate limit with no provider deadline, seen at `at_ms`.
+fn zai_refusal(at_ms: u64) -> server::ProxyRefusal<'static> {
+    server::ProxyRefusal {
+        provider: PROVIDER,
+        account: "alpha",
+        model_class: Some(CLASS),
+        classification: crate::api_keys_pool::classify::Classification::RateLimited,
+        cooldown: 60,
+        source: crate::api_keys_pool::reset::CooldownSource::Default,
+        observed_at_ms: at_ms,
+        launch_id: "launch-test",
+    }
+}
+
+/// #16600 review, finding 2: the proxy writes a first refusal seen at T only
+/// at T+40, after every first-step hold (at most 36 s) has ended. It writes
+/// nothing — the ladder's lapsed answer is not handed to the flat 60 s.
+#[test]
+fn the_proxy_writes_no_hold_for_a_refusal_whose_ladder_hold_already_ended() {
+    const T: u64 = 1_791_500_000;
+    let dir = tempfile::tempdir().unwrap();
+    let root = crate::api_keys_pool::paths::per_repo_api_keys_dir(dir.path());
+    add(&root, PROVIDER, "alpha", ENV, "fake-key-not-a-real-credential", false).unwrap();
+    let _clock = bad_marks::test_clock::pin(T + 40);
+    let (written, resized) = server::mark_refusal(&root, &zai_refusal(T * 1000)).unwrap();
+    assert_eq!((written, resized), (None, Vec::new()));
+    assert!(bad_marks::active_mark_for_class(&root, PROVIDER, "alpha", Some(CLASS), T + 40)
+        .unwrap()
+        .is_none());
+}
+
+/// #16600 review, finding 3: two refusals the proxy's workers finish in
+/// reverse order, with the production jitter, are two steps — the later one
+/// holds the key for its second step (48–72 s), not a first (24–36 s).
+#[test]
+fn the_proxy_counts_two_refusals_finished_in_reverse_order_as_two_steps() {
+    const T: u64 = 1_791_500_000;
+    for _ in 0..20 {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::api_keys_pool::paths::per_repo_api_keys_dir(dir.path());
+        add(&root, PROVIDER, "alpha", ENV, "fake-key-not-a-real-credential", false).unwrap();
+        let _clock = bad_marks::test_clock::pin(T + 1);
+        server::mark_refusal(&root, &zai_refusal((T + 1) * 1000)).unwrap();
+        let (_, resized) = server::mark_refusal(&root, &zai_refusal(T * 1000)).unwrap();
+        assert_eq!(resized.len(), 1, "the later refusal moved up a step");
+        let until = bad_marks::active_mark_for_class(&root, PROVIDER, "alpha", Some(CLASS), T + 1)
+            .unwrap()
+            .and_then(|mark| mark.resets_at)
+            .unwrap();
+        assert!((T + 1 + 48..=T + 1 + 72).contains(&until), "held until T+{}", until - T);
+    }
+}
+
 /// A 2xx the proxy sees after its own refusal releases the mark — the harness
 /// retried and the provider took it — and the fleet's hold with it.
 #[tokio::test]

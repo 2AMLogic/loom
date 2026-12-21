@@ -1119,19 +1119,20 @@ fn zai_active(workspace: &Path, name: &str) -> Option<BadMark> {
     .unwrap()
 }
 
-/// The refusal the egress proxy saw at `at`, zero jitter: what its
-/// `bad_mark_at_proxy` writes, through the ladder's own entry point.
-fn zai_proxy_refusal(workspace: &Path, name: &str, at: u64) -> bad_marks::backoff::Refused {
+/// The refusal the egress proxy saw at the start of second `at`, zero
+/// jitter: what its `bad_mark_at_proxy` writes, through the ladder's own
+/// entry point.
+fn zai_proxy_refusal(workspace: &Path, name: &str, at: u64) -> bad_marks::backoff::Outcome {
     bad_marks::backoff::refuse_jittered(
         &pool_root(workspace),
         name,
         Some("glm-5.3-flash"),
-        at,
-        true,
+        at * 1000,
         "rate-limited (classified at the egress proxy; local Z.ai exponential backoff)",
         || 0,
     )
     .unwrap()
+    .outcome
 }
 
 /// The usage marker a proxied launch's log ends with once its proxy has
@@ -1149,7 +1150,7 @@ fn zai_usage_marker(at: u64) -> String {
 /// neither re-arms an expired hold nor replaces a live one with 60 seconds.
 #[test]
 fn a_proxied_zai_refusal_replayed_by_the_exit_pass_counts_once() {
-    use crate::api_keys_pool::bad_marks::backoff::Refused;
+    use crate::api_keys_pool::bad_marks::backoff::Outcome;
     use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
 
     let clock = bad_marks::test_clock::pin(T0);
@@ -1157,8 +1158,8 @@ fn a_proxied_zai_refusal_replayed_by_the_exit_pass_counts_once() {
     // One launch, two distinct responses: 30 seconds, then 60.
     for (at, cooldown) in [(T0, 30), (T0 + 1, 60)] {
         match zai_proxy_refusal(tmp.path(), "alpha", at) {
-            Refused::Held { cooldown: held, .. } => assert_eq!(held, cooldown),
-            Refused::Uninvolved => panic!("the proxy sees each response once"),
+            Outcome::Held { cooldown: held, .. } => assert_eq!(held, cooldown),
+            other => panic!("the proxy sees each response once: {other:?}"),
         }
     }
 
@@ -1188,8 +1189,8 @@ fn a_proxied_zai_refusal_replayed_by_the_exit_pass_counts_once() {
     // The streak survived the expiry: the next distinct refusal is the third.
     clock.set(T0 + 70);
     match zai_proxy_refusal(tmp.path(), "alpha", T0 + 70) {
-        Refused::Held { cooldown, .. } => assert_eq!(cooldown, 120),
-        Refused::Uninvolved => panic!("the ladder sizes the refusal"),
+        Outcome::Held { cooldown, .. } => assert_eq!(cooldown, 120),
+        other => panic!("the ladder sizes the refusal: {other:?}"),
     }
     assert_eq!(zai_active(tmp.path(), "alpha").map(|mark| mark.resets_at), Some(Some(T0 + 190)));
 }
@@ -1199,7 +1200,7 @@ fn a_proxied_zai_refusal_replayed_by_the_exit_pass_counts_once() {
 /// again.
 #[test]
 fn a_proxied_zai_success_before_the_exit_pass_proves_the_replay_over() {
-    use crate::api_keys_pool::bad_marks::backoff::{self, Refused};
+    use crate::api_keys_pool::bad_marks::backoff::{self, Outcome};
     use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
 
     let clock = bad_marks::test_clock::pin(T0);
@@ -1214,7 +1215,7 @@ fn a_proxied_zai_success_before_the_exit_pass_proves_the_replay_over() {
     // The harness retried and the provider took it: what `recover_at_proxy` does.
     clock.set(T0 + 5);
     let site = super::super::fleet::Site::resolve(tmp.path(), ZAI).unwrap();
-    backoff::recover(&pool_root(tmp.path()), "alpha", T0 + 5).unwrap();
+    backoff::recover(&pool_root(tmp.path()), "alpha", (T0 + 5) * 1000).unwrap();
     super::super::fleet::recovered(&site, ZAI, "alpha", Some("glm-5.3-flash"), T0 + 5).unwrap();
     assert!(zai_active(tmp.path(), "alpha").is_none());
 
@@ -1226,8 +1227,8 @@ fn a_proxied_zai_success_before_the_exit_pass_proves_the_replay_over() {
     // The next refusal starts the ladder again.
     clock.set(T0 + 10);
     match zai_proxy_refusal(tmp.path(), "alpha", T0 + 10) {
-        Refused::Held { cooldown, .. } => assert_eq!(cooldown, 30),
-        Refused::Uninvolved => panic!("the ladder sizes the refusal"),
+        Outcome::Held { cooldown, .. } => assert_eq!(cooldown, 30),
+        other => panic!("the ladder sizes the refusal: {other:?}"),
     }
 }
 
@@ -1279,4 +1280,141 @@ fn an_unreadable_zai_streak_file_falls_back_to_the_default_cooldown() {
     let mark = feedback.mark.expect("held regardless");
     assert_eq!(mark.resets_at, Some(T0 + 60));
     assert!(feedback.detail.contains("for 60s (default cooldown)"), "{}", feedback.detail);
+}
+
+/// What the proxy's flat writer records for a response that named its own
+/// deadline: `bad_mark_at_proxy`'s non-ladder path.
+fn zai_proxy_directed(workspace: &Path, name: &str, at: u64, until: u64) {
+    bad_marks::escalate_bad_until_for_class(
+        &pool_root(workspace),
+        ZAI,
+        name,
+        "rate-limited (classified at the egress proxy; provider-reported reset)",
+        until,
+        Some("glm-5.3-flash"),
+        at,
+    )
+    .unwrap();
+}
+
+/// Finding 1 of the #16600 review: one launch's first response said
+/// `retry-after: 1800`; after that hold, a plain 1302 got 30 seconds at the
+/// proxy. The exit pass replays the last response the proxy marked, by its
+/// own record — never the earlier response's directive, which the launch's
+/// text still carries, re-anchored to 1,800 seconds from the later answer.
+#[test]
+fn the_exit_pass_never_reanchors_an_earlier_responses_directive_on_the_last_refusal() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace(&["alpha"]);
+    zai_proxy_directed(tmp.path(), "alpha", T0, T0 + 1800);
+    let second = T0 + 1801;
+    clock.set(second);
+    assert!(matches!(
+        zai_proxy_refusal(tmp.path(), "alpha", second),
+        bad_marks::backoff::Outcome::Held { cooldown: 30, .. }
+    ));
+    // SYNTHETIC: the captured 1302 event with a `retry-after` response header
+    // added, then the plain event — the launch's two responses.
+    let directed =
+        CAPTURED_ZAI_RATE_LIMIT_EVENT.replace("\"date\":", "\"retry-after\":\"1800\",\"date\":");
+    let contents = zai_log(
+        "alpha",
+        &format!("{directed}\n{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{}", zai_usage_marker(second)),
+    );
+
+    clock.set(second + 5);
+    let feedback = ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1)).unwrap();
+    assert_eq!(
+        feedback.mark.and_then(|mark| mark.resets_at),
+        Some(second + 30),
+        "{}",
+        feedback.detail
+    );
+    assert_eq!(
+        zai_active(tmp.path(), "alpha").and_then(|mark| mark.resets_at),
+        Some(second + 30)
+    );
+
+    // And once that 30-second hold has lapsed, the replay restores nothing.
+    clock.set(second + 31);
+    let feedback = ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1)).unwrap();
+    assert!(feedback.mark.is_none(), "{feedback:?}");
+    assert!(feedback.detail.contains("NOT re-marked"), "{}", feedback.detail);
+    assert!(zai_active(tmp.path(), "alpha").is_none());
+}
+
+/// Finding 1 of the #16600 review, the other way round: the last response
+/// the proxy marked carried its own directive. The proxy's mark is that
+/// response's record, so the exit pass writes nothing over it.
+#[test]
+fn the_exit_pass_leaves_a_response_the_proxy_marked_with_its_own_deadline() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace(&["alpha"]);
+    zai_proxy_directed(tmp.path(), "alpha", T0, T0 + 10);
+    let directed =
+        CAPTURED_ZAI_RATE_LIMIT_EVENT.replace("\"date\":", "\"retry-after\":\"1800\",\"date\":");
+    let contents = zai_log(
+        "alpha",
+        &format!("{directed}\n{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{}", zai_usage_marker(T0)),
+    );
+    clock.set(T0 + 11);
+    let feedback = ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1)).unwrap();
+    assert!(feedback.mark.is_none(), "{feedback:?}");
+    assert!(feedback.detail.contains("NOT re-marked"), "{}", feedback.detail);
+    assert!(zai_active(tmp.path(), "alpha").is_none());
+}
+
+/// Finding 2 of the #16600 review: a 30-second first hold at T, an
+/// admission on the same model at T+40, exit replay at T+41 — the key is not
+/// held again until T+60.
+#[test]
+fn the_exit_pass_does_not_restore_a_hold_an_admission_proved_over() {
+    use crate::api_keys_pool::bad_marks::backoff;
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace(&["alpha"]);
+    zai_proxy_refusal(tmp.path(), "alpha", T0);
+    clock.set(T0 + 40);
+    backoff::recover(&pool_root(tmp.path()), "alpha", (T0 + 40) * 1000).unwrap();
+    clock.set(T0 + 41);
+    let contents =
+        zai_log("alpha", &format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{}", zai_usage_marker(T0)));
+    let feedback = ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1)).unwrap();
+    assert!(feedback.mark.is_none(), "{feedback:?}");
+    assert!(zai_active(tmp.path(), "alpha").is_none());
+}
+
+/// Finding 2 of the #16600 review: six later refusals on another model let
+/// the first refusal go from the streak before the exit replay; the replay
+/// restores nothing.
+#[test]
+fn the_exit_pass_does_not_restore_a_hold_the_streak_let_go() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace(&["alpha"]);
+    zai_proxy_refusal(tmp.path(), "alpha", T0);
+    clock.set(T0 + 31);
+    for n in 0..6 {
+        bad_marks::backoff::refuse_jittered(
+            &pool_root(tmp.path()),
+            "alpha",
+            Some("glm-5.4"),
+            (T0 + 31 + n) * 1000,
+            "rate-limited",
+            || 0,
+        )
+        .unwrap();
+    }
+    clock.set(T0 + 41);
+    let contents =
+        zai_log("alpha", &format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{}", zai_usage_marker(T0)));
+    let feedback = ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1)).unwrap();
+    assert!(feedback.mark.is_none(), "{feedback:?}");
+    assert!(zai_active(tmp.path(), "alpha").is_none());
 }

@@ -265,6 +265,22 @@ pub fn epoch_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// [`epoch_now`] in milliseconds: the instant the local Z.ai backoff
+/// (#16600) orders one key's refusals and admissions by, so two answers in
+/// the same second keep the order they were given in. A pinned test clock
+/// reads as the start of its second.
+#[must_use]
+pub fn epoch_now_millis() -> u64 {
+    #[cfg(test)]
+    if let Some(pinned) = test_clock::pinned() {
+        return pinned.saturating_mul(1000);
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
 /// A per-thread override of [`epoch_now`] for tests (#10955). Marks carry
 /// whole seconds, so a test that compares two writes is only deterministic
 /// when it decides which second each one lands in. The fleet-dispatch
@@ -642,16 +658,42 @@ fn write_mark(
 /// updates other pool state under the same lock takes this and hands the
 /// guard's exclusivity to [`write_mark_locked`].
 fn lock_registered(root: &Path, provider: &str, name: &str) -> Result<MkdirLock, String> {
-    let dir = provider_dir(root, provider);
-    let registered = list_account_files(&dir).map_err(|e| e.to_string())?;
-    if !registered
-        .iter()
-        .any(|p| p.file_stem().and_then(|s| s.to_str()) == Some(name))
-    {
+    if !is_registered(root, provider, name)? {
         return Err(format!("no such account {provider}/{name}"));
     }
     MkdirLock::acquire(&lock_path(root, provider))
         .map_err(|e| format!("cannot lock bad-marks file: {e}"))
+}
+
+/// The release of `name`'s `model_class` scope recorded after automatic
+/// evidence seen at `observed_at`, if any (#16597): that evidence has been
+/// overtaken. A releases file that cannot be read lets nothing go, like every
+/// reader of it: unknown releases never supersede evidence.
+fn superseding_release(
+    root: &Path,
+    provider: &str,
+    name: &str,
+    model_class: Option<&str>,
+    observed_at: u64,
+) -> Option<Release> {
+    read_releases(root, provider)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|release| {
+            release.name == name
+                && release.released_at > observed_at
+                && recovery_covers(release.model_class.as_deref(), model_class)
+        })
+}
+
+/// Whether `provider/name` is a registered account — [`lock_registered`]'s
+/// check, for a caller to whom an unknown account is not an error.
+fn is_registered(root: &Path, provider: &str, name: &str) -> Result<bool, String> {
+    let registered =
+        list_account_files(&provider_dir(root, provider)).map_err(|e| e.to_string())?;
+    Ok(registered
+        .iter()
+        .any(|p| p.file_stem().and_then(|s| s.to_str()) == Some(name)))
 }
 
 /// [`write_mark`] under the marks lock, already held by the caller:
@@ -686,17 +728,9 @@ fn write_mark_locked(
     let mut observed_at = match writer {
         Writer::Operator => None,
         Writer::Automatic { observed_at } => {
-            // A releases file that cannot be read lets nothing go, like every
-            // reader of it: unknown releases never supersede evidence.
-            let superseded = read_releases(root, provider)
-                .unwrap_or_default()
-                .into_iter()
-                .find(|release| {
-                    release.name == name
-                        && release.released_at > observed_at
-                        && recovery_covers(release.model_class.as_deref(), model_class.as_deref())
-                });
-            if let Some(release) = superseded {
+            if let Some(release) =
+                superseding_release(root, provider, name, model_class.as_deref(), observed_at)
+            {
                 return Ok(MarkWrite::Superseded(release));
             }
             Some(observed_at)

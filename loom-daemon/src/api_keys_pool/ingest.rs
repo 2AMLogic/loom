@@ -583,11 +583,11 @@ pub fn apply_mark_in(
     apply_mark_sized(site, record, classification, provider_text, origin, evidence_at, None)
 }
 
-/// [`apply_mark_in`], and — when the evidence is a proxied launch's own
-/// refusal, seen by its proxy at `proxy_at` — the hold is the key's local
-/// backoff's rather than the flat default (#16600). That makes this pass the
-/// ladder's second writer for one refusal: it presents the proxy's instant,
-/// so the refusal is counted once and its recorded hold is asked for again.
+/// [`apply_mark_in`], and — when the evidence is a proxied launch's Z.ai rate
+/// limit, last seen by its proxy at `proxy_at` — the hold is the one the
+/// proxy recorded for that response ([`backoff::replay`], #16600): the
+/// refusal is counted once, and a hold that lapsed, was proved over, or was
+/// let go is not brought back.
 fn apply_mark_sized(
     site: &super::fleet::Site,
     record: LaunchRecord,
@@ -607,83 +607,116 @@ fn apply_mark_sized(
     let account = record.account?;
 
     let root = &site.root;
-    let configured = super::limits::ConfiguredLimits::from_workspace(&site.workspace);
-    let window = reset::configured_window(root, &provider, &account, &configured);
-    let (cooldown, source) =
-        reset::resolve_cooldown(classification, provider_text, evidence_at, window)?;
-    // #16600: a transient refusal the provider gave no deadline for, on a key
-    // whose local backoff the proxy already sizes.
-    let ladder = proxy_at.filter(|_| backoff::applies(&provider, classification, source));
     let reason =
         |label: &str| format!("{} (classified from {origin}; {label})", classification.label());
-    // The flat hold, as it was asked for before the ladder: anchored on the
-    // evidence, and not at all once it has lapsed.
-    //
-    // #8699 AC2's double-mark guard: the egress proxy (or a concurrent
-    // launch on the same account) may already have bad-marked this
-    // `(account, class)` pair. `escalate_bad_until_for_class` skips the write
-    // only when that existing mark lasts at least as long as the one this log
-    // implies, or is an equally strong duplicate written moments earlier
-    // (#9847 — the proxy marks seconds to minutes before this pass runs), and
-    // replaces it otherwise — so a proxy's 60s `rate-limited` from a bare 429
-    // is upgraded to the 6h `exhausted` the log proves, and a weaker late
-    // signal never shortens a stronger mark. The check and the write share
-    // one lock, on the proxied and unproxied paths alike.
-    let default_hold = || {
-        let resets_at = evidence_at.saturating_add(cooldown);
-        (resets_at > bad_marks::epoch_now()).then(|| {
-            (
-                Some(bad_marks::escalate_bad_until_for_class(
-                    root,
-                    &provider,
-                    &account,
-                    &reason(source.label()),
-                    resets_at,
-                    model_class.as_deref(),
-                    evidence_at,
-                )),
-                cooldown,
-                source.label(),
-            )
-        })
-    };
-    let held = match ladder {
-        Some(_) => {
-            match backoff::refuse(
-                root,
-                &account,
-                model_class.as_deref(),
-                evidence_at,
-                false,
-                &reason(backoff::LABEL),
-            ) {
-                Ok(backoff::Refused::Held { mark, cooldown }) => {
-                    Some((mark.map(Ok), cooldown, backoff::LABEL))
-                }
-                Ok(backoff::Refused::Uninvolved) => default_hold(),
-                Err(error) => {
-                    log::warn!(
-                        "api-keys pool: {provider}/{account} ({scope}) has no usable local \
-                         backoff state ({error}); holding for the default cooldown instead"
-                    );
-                    default_hold()
-                }
-            }
-        }
-        None => default_hold(),
-    };
-    let Some((Some(marked), cooldown, source_label)) = held else {
-        return Some(unmarked(
+    let not_remarked = |why: String| {
+        Some(unmarked(
             &provider,
             &account,
-            model_class,
+            model_class.clone(),
             classification,
             format!(
-                "api-keys pool: {provider}/{account} ({scope}) {} evidence from {origin} implies \
-                 a hold that already lapsed — NOT re-marked",
+                "api-keys pool: {provider}/{account} ({scope}) {} evidence from {origin} {why} — \
+                 NOT re-marked",
                 classification.label()
             ),
-        ));
+        ))
+    };
+    // #16600: a proxied launch's Z.ai rate limit was seen, and sized, by its
+    // proxy, one response at a time. This pass knows only the last of those
+    // responses' second, and the whole launch's text — which may carry a
+    // directive from an earlier response. So the proxy's record of that
+    // response is what this pass asks for again, never a horizon resolved
+    // from the rest of the launch.
+    let mut ladder_held = None;
+    if let Some(at) = proxy_at
+        .filter(|_| provider == backoff::PROVIDER && classification == Classification::RateLimited)
+    {
+        match backoff::replay(root, &account, at, &reason(backoff::LABEL)).map(|r| r.outcome) {
+            Ok(backoff::Outcome::Held { mark, cooldown }) => ladder_held = Some((mark, cooldown)),
+            Ok(backoff::Outcome::Lapsed { cooldown }) => {
+                return not_remarked(format!(
+                    "replays a refusal the egress proxy held for {cooldown}s ({}), a hold that \
+                     already lapsed",
+                    backoff::LABEL
+                ));
+            }
+            Ok(backoff::Outcome::ProvedOver) => {
+                return not_remarked(format!(
+                    "replays a refusal seen at {at}, before the provider admitted a request on \
+                     the key (#16597)"
+                ));
+            }
+            Ok(backoff::Outcome::Evicted) => {
+                return not_remarked(
+                    "replays a refusal older than every one the key's backoff streak still \
+                     counts, which hold it at least as long"
+                        .to_string(),
+                );
+            }
+            Ok(backoff::Outcome::Uninvolved) => {
+                match backoff::marked_elsewhere(root, &account, at) {
+                    Ok(true) => {
+                        return not_remarked(format!(
+                            "replays a response the egress proxy already marked at {at} with \
+                             that response's own horizon"
+                        ));
+                    }
+                    Ok(false) => {}
+                    Err(error) => log::warn!(
+                        "api-keys pool: {provider}/{account} ({scope}) marks unreadable \
+                         ({error}); holding for the default cooldown"
+                    ),
+                }
+            }
+            Err(error) => log::warn!(
+                "api-keys pool: {provider}/{account} ({scope}) has no usable local backoff \
+                 state ({error}); holding for the default cooldown instead"
+            ),
+        }
+    }
+    let held = match ladder_held {
+        Some((mark, cooldown)) => Some((Ok(mark), cooldown, backoff::LABEL)),
+        None => {
+            let configured = super::limits::ConfiguredLimits::from_workspace(&site.workspace);
+            let window = reset::configured_window(root, &provider, &account, &configured);
+            let (cooldown, source) =
+                reset::resolve_cooldown(classification, provider_text, evidence_at, window)?;
+            // The flat hold, as it was asked for before the ladder: anchored
+            // on the evidence, and not at all once it has lapsed.
+            //
+            // #8699 AC2's double-mark guard: the egress proxy (or a
+            // concurrent launch on the same account) may already have
+            // bad-marked this `(account, class)` pair.
+            // `escalate_bad_until_for_class` skips the write only when that
+            // existing mark lasts at least as long as the one this log
+            // implies, or is an equally strong duplicate written moments
+            // earlier (#9847 — the proxy marks seconds to minutes before this
+            // pass runs), and replaces it otherwise — so a proxy's 60s
+            // `rate-limited` from a bare 429 is upgraded to the 6h
+            // `exhausted` the log proves, and a weaker late signal never
+            // shortens a stronger mark. The check and the write share one
+            // lock, on the proxied and unproxied paths alike.
+            let resets_at = evidence_at.saturating_add(cooldown);
+            (resets_at > bad_marks::epoch_now()).then(|| {
+                (
+                    bad_marks::escalate_bad_until_for_class(
+                        root,
+                        &provider,
+                        &account,
+                        &reason(source.label()),
+                        resets_at,
+                        model_class.as_deref(),
+                        evidence_at,
+                    ),
+                    cooldown,
+                    source.label(),
+                )
+            })
+        }
+    };
+    let Some((marked, cooldown, source_label)) = held else {
+        return not_remarked("implies a hold that already lapsed".to_string());
     };
     let (detail, mark) = match &marked {
         Ok(bad_marks::MarkWrite::Written(mark)) => (

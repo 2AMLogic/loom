@@ -500,16 +500,23 @@ the egress proxy, a Z.ai key's `1302`-class refusal — a rate limit with no
 provider deadline — no longer falls back to the flat 60 s. Each such refusal
 on the key advances that key's own ladder: 30, 60, 120, 240, … s nominal, ±20 %
 jitter, never more than 15 minutes, and the ladder holds after a cooldown has
-expired. A generation request the provider admits on the key starts the
-ladder again. The exit-time pass over a proxied launch's log replays the
-refusal by the proxy's instant and counts it no second time, so a replayed
-hold is never re-armed and never widened to 60 s. The streak lives in
+expired. A refusal's step is its place in time among the key's refusals,
+whatever order the proxy finishes them in: one counted late moves each later
+refusal up a step. A generation request the provider admits on the key starts
+the ladder again, even before the key has a streak, and refusals and
+admissions are ordered to the millisecond. The exit-time pass over a proxied
+launch's log counts nothing: it asks again for the hold the proxy recorded
+for the launch's last refusal — never a deadline read from another response
+in the log — and writes nothing for a refusal whose hold has lapsed, that a
+later admission proved over, or that the bounded streak has let go. The streak lives in
 `<provider>/.backoff_accounts.json`, beside the marks: a daemon from before
 the backoff ignores it and reads `.bad_accounts.json` exactly as before, and
-a streak file that cannot be read costs the ladder, never the hold — the key
-is marked for the flat 60 s instead. A provider-directed horizon
-(`retry-after`, the `1310`/`1308` resets), every other provider, and a rate
-limit that only an unproxied launch's log reports keep the 60 s default.
+a streak file that cannot be read or written costs the ladder, never the
+hold — the key is marked for the flat 60 s instead. A usable deadline the
+provider names (`retry-after`, the `1310`/`1308` resets) takes precedence over
+both the ladder and the 60 s fallback and keeps its own length. Every other
+provider, and a rate limit that only an unproxied launch's log reports, keep
+the 60 s default.
 
 *Model-class scoping.* `--model-class <model-id>` (e.g. `glm-5.3-flash`, an
 `#effort` suffix is stripped) scopes a mark to one allowance, mirroring the
