@@ -531,3 +531,343 @@ fn finish_abandoned_reports_a_root_it_left_open() {
     assert!(closed_now);
     assert!(journal.active().unwrap().is_empty());
 }
+
+/// #15911: durable "usage owed" state. Each test stops a daemon at one of the
+/// two boundaries where every span is closed and no usage record is yet
+/// written, then recovers in a fresh pass (and a second one, as a second
+/// daemon would), and checks the journal retires only once the run carries
+/// exactly one usage record of either kind.
+#[cfg(unix)]
+mod usage_owed {
+    use super::super::super::{
+        role_child_exited, role_child_spawned, role_command, role_invocation_classified,
+        usage_owed, RoleTrace,
+    };
+    use super::*;
+    use crate::observability::runtime_usage::missing::UsageMissing;
+    use crate::role_runner::RoleTickOutcome;
+    use crate::telemetry::trace::journal::recovery_stop::{self, Stop};
+    use crate::telemetry::trace::store::TraceStore;
+
+    fn traced_root() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".loom")).unwrap();
+        std::fs::write(
+            dir.path().join(".loom/config.json"),
+            r#"{"observability":{"enabled":true,"exporter":"otlp","endpoint":"http://127.0.0.1:4318"}}"#,
+        )
+        .unwrap();
+        dir
+    }
+
+    /// Launch a real child as the role runner does, and journal the
+    /// `loom.runtime.run` span its wrapper would, closed when it exits.
+    fn launch(root: &Path) {
+        let mut command = Command::new("true");
+        let execution = role_command(&mut command).unwrap();
+        let path = TraceStore::new(root).path(root, &execution);
+        let saved = TraceStore::load(&path).unwrap();
+        let journal = Journal::for_context(&path);
+        let at = Utc::now();
+        let mut scope = TraceAttributes::new();
+        scope.insert("loom.runtime".into(), "opencode".into());
+        let run = journal
+            .start(
+                saved.context.child_at(SpanName::RuntimeRun.as_str(), at),
+                Some(&saved.context),
+                SpanName::RuntimeRun,
+                at,
+                scope,
+            )
+            .unwrap();
+        let mut child = command.spawn().unwrap();
+        role_child_spawned(child.id());
+        child.wait().unwrap();
+        journal
+            .finish(&run, Utc::now(), SpanStatus::Ok, TraceAttributes::new())
+            .unwrap();
+        role_child_exited("success");
+    }
+
+    fn journal_of(root: &Path, trace: &RoleTrace) -> Journal {
+        Journal::for_context(&TraceStore::new(root).path(root, &trace.execution))
+    }
+
+    /// What a backfill pass does after recovery: drain, then try to retire.
+    fn drain_and_retire(journal: &Journal) -> bool {
+        journal.drain(|_| Ok(())).unwrap();
+        journal.retire_if_drained().unwrap()
+    }
+
+    fn usage_missing(journal: &Journal) -> Vec<SpanRecord> {
+        journal
+            .completed()
+            .unwrap()
+            .into_iter()
+            .filter(|span| span.name == SpanName::RuntimeUsageMissing)
+            .collect()
+    }
+
+    /// The owner of every unpaid debt in `journal` exits: what a daemon stop
+    /// leaves, seen from the daemon that starts next.
+    fn owners_gone(journal: &Journal) {
+        let gone = dead_pid();
+        for owed in journal.owed().unwrap() {
+            journal.set_owner(&owed.record.context, gone).unwrap();
+            journal.set_supervisor(&owed.record.context, gone).unwrap();
+        }
+    }
+
+    /// Two recoveries, through two handles on one file, as two daemons run it.
+    fn recover_twice(journal: &Journal) {
+        recover(journal, &mut Records::at(None));
+        recover(&Journal::from_path(journal.path().to_path_buf()), &mut Records::at(None));
+    }
+
+    /// A noted invocation, finished as the runner finishes one: the run and
+    /// the root closed, and the usage it is owed already in the journal.
+    fn invoked(root: &Path) -> RoleTrace {
+        usage_owed::note();
+        let (outcome, trace, _) = role_invocation_classified(root, "ratification-ee", || {
+            launch(root);
+            RoleTickOutcome::Success
+        });
+        assert!(matches!(outcome, RoleTickOutcome::Success));
+        assert!(!usage_owed::take(), "the invocation took the note");
+        trace.unwrap()
+    }
+
+    /// Boundary 1: the daemon stops after the run and the root closed
+    /// (`finish_execution`) and before `close_session`. The debt written
+    /// before the root closed keeps the journal; a live daemon's debt is left
+    /// alone; once that daemon is gone, recovery pays it with one
+    /// `run_interrupted` span on the root, and only then does it retire.
+    #[test]
+    #[serial_test::serial]
+    fn a_stop_between_finish_execution_and_close_session_still_gets_its_usage_word() {
+        let dir = traced_root();
+        let trace = invoked(dir.path());
+        let journal = journal_of(dir.path(), &trace);
+        assert!(journal.active().unwrap().is_empty(), "the run and the root are closed");
+        let owed = journal.owed().unwrap();
+        assert_eq!(owed.len(), 1, "the debt was journalled before the root closed");
+        assert_eq!(owed[0].owner_pid, std::process::id());
+        assert_eq!(owed[0].record.parent_span_id.as_ref(), Some(&trace.context.span_id));
+        let root_closed = journal
+            .completed()
+            .unwrap()
+            .iter()
+            .position(|span| span.context == trace.context);
+        assert!(root_closed.is_some(), "the root closed after the debt was owed");
+
+        assert!(!drain_and_retire(&journal), "a journal that owes usage does not retire");
+        recover_twice(&journal);
+        assert_eq!(journal.owed().unwrap().len(), 1, "a live daemon's debt is untouched");
+        assert!(usage_missing(&journal).is_empty());
+        assert!(!drain_and_retire(&journal));
+
+        owners_gone(&journal);
+        recover_twice(&journal);
+        let missing = usage_missing(&journal);
+        assert_eq!(missing.len(), 1, "one word, not one per recovery or per span: {missing:?}");
+        assert_eq!(missing[0].attributes["loom.usage.missing_reason"], "run_interrupted");
+        assert_eq!(missing[0].parent_span_id.as_ref(), Some(&trace.context.span_id));
+        assert_eq!(missing[0].context.trace_id, trace.context.trace_id);
+        assert_eq!(missing[0].attributes["loom.lane"], "ratification");
+        assert_eq!(missing[0].attributes["loom.sweep_id"], trace.execution);
+        assert!(journal.owed().unwrap().is_empty());
+        assert!(drain_and_retire(&journal), "paid, drained, retired");
+    }
+
+    /// The ordinary path: the close pass's own record pays the debt — the
+    /// same append, no separate clearing write — the journal retires, and a
+    /// later recovery adds nothing.
+    #[test]
+    #[serial_test::serial]
+    fn the_close_pass_record_pays_the_debt_by_itself() {
+        let dir = traced_root();
+        let trace = invoked(dir.path());
+        let journal = journal_of(dir.path(), &trace);
+        crate::role_tick_telemetry::usage::journal_missing(
+            dir.path(),
+            &trace,
+            "ratification-ee",
+            Utc::now(),
+            Some("opencode"),
+            UsageMissing::NoModelSession,
+        );
+        assert!(journal.owed().unwrap().is_empty(), "the close pass's span paid it");
+        owners_gone(&journal);
+        recover_twice(&journal);
+        let missing = usage_missing(&journal);
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        assert_eq!(missing[0].attributes["loom.usage.missing_reason"], "no_model_session");
+        assert!(drain_and_retire(&journal));
+    }
+
+    /// A journal holding a root and its run whose owner and supervisor are
+    /// gone: what a lost daemon leaves for recovery.
+    fn orphaned_run(dir: &Path) -> (Journal, TraceContext, TraceContext) {
+        let pid = dead_pid();
+        let opened = Utc::now() - chrono::Duration::minutes(5);
+        let journal = Journal::for_context(&dir.join("execution.json"));
+        let root = TraceContext::root(true);
+        let mut scope = TraceAttributes::new();
+        scope.insert("loom.sweep_id".into(), "role-judge-1".into());
+        journal
+            .start(root.clone(), None, SpanName::RoleAttempt, opened, scope.clone())
+            .unwrap();
+        let run = root.child_at(SpanName::RuntimeRun.as_str(), opened);
+        journal
+            .start(run.clone(), Some(&root), SpanName::RuntimeRun, opened, scope)
+            .unwrap();
+        for context in [&root, &run] {
+            journal.set_owner(context, pid).unwrap();
+            journal.set_supervisor(context, pid).unwrap();
+        }
+        (journal, root, run)
+    }
+
+    /// Boundary 2: recovery itself stops — after owing its markers and before
+    /// closing anything, or after closing the spans and before paying the
+    /// markers (where `finish_abandoned` then `journal_unread_runs` used to
+    /// leave nothing open and nothing written). Either way the journal keeps,
+    /// and the next recovery finishes with one marker on the run.
+    #[test]
+    fn a_stop_inside_recovery_leaves_the_markers_owed_not_lost() {
+        for stop in [Stop::AfterMarkersOwed, Stop::AfterSpansClosed] {
+            let work = tempfile::tempdir().unwrap();
+            let (journal, root, run) = orphaned_run(work.path());
+            recovery_stop::arm(stop);
+            recover(&journal, &mut Records::at(None));
+
+            let open = journal.active().unwrap().len();
+            assert_eq!(open, if stop == Stop::AfterMarkersOwed { 2 } else { 0 }, "{stop:?}");
+            assert_eq!(journal.owed().unwrap().len(), 1, "{stop:?}: the run's marker is owed");
+            assert!(usage_missing(&journal).is_empty(), "{stop:?}");
+            assert!(!drain_and_retire(&journal), "{stop:?}: an owing journal does not retire");
+
+            owners_gone(&journal);
+            recover_twice(&journal);
+            let missing = usage_missing(&journal);
+            assert_eq!(missing.len(), 1, "{stop:?}: {missing:?}");
+            assert_eq!(missing[0].parent_span_id.as_ref(), Some(&run.span_id), "{stop:?}");
+            assert_eq!(missing[0].attributes["loom.usage.missing_reason"], "run_interrupted");
+            assert!(journal.active().unwrap().is_empty(), "{stop:?}");
+            assert!(journal.owed().unwrap().is_empty(), "{stop:?}");
+            let closed = journal.completed().unwrap();
+            assert!(closed.iter().any(|span| span.context == root), "{stop:?}: root closed");
+            assert!(drain_and_retire(&journal), "{stop:?}");
+        }
+    }
+
+    /// The stale quarantine moves files where recovery never looks, so it
+    /// keeps a journal that still owes, however old and drained, and takes it
+    /// once the debt is paid.
+    #[test]
+    #[serial_test::serial]
+    fn the_stale_quarantine_keeps_a_journal_that_still_owes() {
+        let dir = traced_root();
+        let trace = invoked(dir.path());
+        let journal = journal_of(dir.path(), &trace);
+        journal.drain(|_| Ok(())).unwrap();
+        let age = |path: &Path| {
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        };
+        let (hour, day) =
+            (std::time::Duration::from_secs(3600), std::time::Duration::from_secs(24 * 3600));
+        age(journal.path());
+        assert!(!journal.retire_stale(hour, day).unwrap(), "an owing journal stays put");
+        owners_gone(&journal);
+        recover(&journal, &mut Records::at(None));
+        journal.drain(|_| Ok(())).unwrap();
+        age(journal.path());
+        assert!(journal.retire_stale(hour, day).unwrap(), "paid, it is quarantined as before");
+    }
+
+    /// Fleet hosts upgrade in place: a journal the previous daemon wrote has
+    /// no debt entry, owes nothing, and recovers and retires as it did.
+    #[test]
+    fn a_journal_from_before_the_debt_existed_retires_as_before() {
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("execution.jsonl");
+        let root = TraceContext::root(true);
+        let record = SpanRecord {
+            context: root,
+            parent_span_id: None,
+            name: SpanName::RoleAttempt,
+            started_at: Utc::now(),
+            ended_at: Utc::now(),
+            status: SpanStatus::Ok,
+            attributes: TraceAttributes::new(),
+            events: Vec::new(),
+            links: Vec::new(),
+        };
+        let line = serde_json::json!({"event": "Completed", "span": record});
+        std::fs::write(&path, format!("{line}\n")).unwrap();
+        let journal = Journal::from_path(path);
+        assert!(journal.owed().unwrap().is_empty());
+        recover(&journal, &mut Records::at(None));
+        assert!(usage_missing(&journal).is_empty());
+        assert!(drain_and_retire(&journal));
+    }
+
+    /// The recover-level regression the review asked for: recovery blocks
+    /// reading the pause manifest (a FIFO) between its unlocked ownership
+    /// check and the locked one; meanwhile a supervisor adopts the root. The
+    /// root stays open and no marker is owed or written for its live run.
+    /// Fails when recovery acts on its unlocked snapshot.
+    #[test]
+    fn recovery_neither_closes_nor_marks_a_root_adopted_mid_pass() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        let (work, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (journal, root, run) = orphaned_run(work.path());
+        let active = journal.active().unwrap();
+        let run_span = active.iter().find(|s| s.record.context == run).unwrap();
+        journal
+            .finish(run_span, Utc::now(), SpanStatus::Ok, TraceAttributes::new())
+            .unwrap();
+        let fifo = state.path().join(pause_manifest::MANIFEST_FILE);
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a valid NUL-terminated path for the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+
+        let recovering = {
+            let journal = journal.clone();
+            let state = state.path().to_path_buf();
+            std::thread::spawn(move || recover(&journal, &mut Records::at(Some(state))))
+        };
+        // A non-blocking open for writing succeeds once recovery has the FIFO
+        // open for reading: it is past its unlocked check, waiting on the read.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let writer = loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo)
+            {
+                Ok(writer) => break writer,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => panic!("recovery never read the manifest: {error}"),
+            }
+        };
+        journal.set_supervisor(&root, std::process::id()).unwrap();
+        drop(writer);
+        recovering.join().unwrap();
+
+        let open = journal.active().unwrap();
+        assert_eq!(open.len(), 1, "the adopted root stays open");
+        assert_eq!(open[0].record.context, root);
+        assert!(journal.owed().unwrap().is_empty(), "nothing is owed for a live run");
+        assert!(usage_missing(&journal).is_empty(), "nor written");
+    }
+}

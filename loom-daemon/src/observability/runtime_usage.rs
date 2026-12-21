@@ -436,35 +436,40 @@ pub fn journal_missing(
     spans::append_new(&journal, markers)
 }
 
-/// Say that no close pass ever read `journal`'s runs (#15911). Recovery calls
-/// it right after it closes a journal whose daemon exited first, so every
-/// `loom.runtime.run` span in it — the ones recovery just closed and any that
-/// had closed before the loss — gets one `loom.runtime.usage_missing` marker
-/// for `reason`: a child of the run itself over the run's own interval,
-/// carrying the execution's id and the run's role and runtime. A run a usage
-/// span already covers is left alone. Nothing is read here: the reader that
-/// would have measured these runs went down with its daemon, and the marker
-/// says so instead of leaving the run with no word at all.
-pub(crate) fn journal_unread_runs(
-    journal: &Journal,
-    reason: missing::UsageMissing,
-) -> anyhow::Result<Vec<SpanRecord>> {
-    let completed = journal.completed()?;
-    let runs = completed
+/// The markers saying that no close pass ever read a journal's runs (#15911).
+/// Recovery passes `closed` — every span of a journal whose daemon exited
+/// first, as it stands once recovery closes it — and journals what this
+/// returns inside the same locked pass
+/// ([`Journal::recover_abandoned`]). Every `loom.runtime.run` span — the ones
+/// recovery closes and any that had closed before the loss — gets one
+/// `loom.runtime.usage_missing` marker for `reason`: a child of the run itself
+/// over the run's own interval, carrying the execution's id and the run's
+/// role and runtime. A run something already speaks for is left alone: a
+/// usage span (as [`runs_with_usage`] counts one), or a `usage_missing` span
+/// under the run, or under its attempt when that attempt has no other run —
+/// so a session whose close pass, or whose owed debt, already named a reason
+/// gets no second one. Pure: nothing is read, since the reader that would
+/// have measured these runs went down with its daemon.
+pub(crate) fn unread_runs(closed: &[SpanRecord], reason: missing::UsageMissing) -> Vec<SpanRecord> {
+    let runs = closed
         .iter()
         .filter(|span| span.name == SpanName::RuntimeRun)
         .cloned()
         .collect::<Vec<_>>();
     if runs.is_empty() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
-    let execution = completed
+    let execution = closed
         .iter()
         .find(|span| span.parent_span_id.is_none())
         .and_then(|root| root.attributes.get("loom.sweep_id"));
-    let covered = runs_with_usage(journal, &completed, &runs)?;
-    let markers = runs
-        .iter()
+    let covered = covered_runs(
+        closed,
+        closed,
+        &runs,
+        &[SpanName::RuntimeUsage, SpanName::RuntimeUsageMissing],
+    );
+    runs.iter()
         .filter(|run| !covered.contains(run.context.span_id.as_str()))
         .map(|run| {
             let mut common = TraceAttributes::new();
@@ -485,8 +490,7 @@ pub(crate) fn journal_unread_runs(
                 &common,
             )
         })
-        .collect();
-    spans::append_new(journal, markers)
+        .collect()
 }
 
 /// Direct usage is evidence for its run. Attempt totals can cover a run
@@ -498,11 +502,20 @@ fn runs_with_usage(
 ) -> anyhow::Result<BTreeSet<String>> {
     let mut trace = completed.to_vec();
     trace.extend(journal.active()?.into_iter().map(|active| active.record));
+    Ok(covered_runs(&trace, completed, runs, &[SpanName::RuntimeUsage]))
+}
+
+/// [`runs_with_usage`] over records already in hand: the runs a completed
+/// span named in `names` speaks for — directly as the run's child, or as the
+/// child of an attempt `trace` associates with that run alone.
+fn covered_runs(
+    trace: &[SpanRecord],
+    completed: &[SpanRecord],
+    runs: &[SpanRecord],
+    names: &[SpanName],
+) -> BTreeSet<String> {
     let mut covered = BTreeSet::new();
-    for usage in completed
-        .iter()
-        .filter(|span| span.name == SpanName::RuntimeUsage)
-    {
+    for usage in completed.iter().filter(|span| names.contains(&span.name)) {
         let Some(parent) = usage.parent_span_id.as_ref() else {
             continue;
         };
@@ -512,12 +525,12 @@ fn runs_with_usage(
             .iter()
             .find(|span| span.name == SpanName::RoleAttempt && &span.context.span_id == parent)
         {
-            if let [run] = billing::runs_for_attempt(&trace, runs, attempt).as_slice() {
+            if let [run] = billing::runs_for_attempt(trace, runs, attempt).as_slice() {
                 covered.insert(run.context.span_id.as_str().to_owned());
             }
         }
     }
-    Ok(covered)
+    covered
 }
 
 /// One phase attempt's usage, exactly as `sweep.outcome`'s `phase_durations`

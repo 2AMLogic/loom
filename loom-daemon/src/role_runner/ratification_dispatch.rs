@@ -629,7 +629,12 @@ impl ReviewTarget<'_> {
                 let prompt = build_prompt(key, &text, self.pr_ref, public_only, &rubric.note());
                 let started_at = chrono::Utc::now();
                 admit()?;
+                // #15911: this lane runs the session's close pass itself, so
+                // the invocation journals the usage it is owed before its root
+                // closes, and a stop before `close_session` still gets a word.
+                crate::observability::lifecycle::usage_owed::note();
                 let outcome = runner.invoke(role_name(key), &prompt);
+                crate::observability::lifecycle::usage_owed::take();
                 // Read the evidence now: the next key reuses the same runner.
                 let raw = runner.last_output();
                 // #15911: and close the session's telemetry now, for the same reason.
@@ -1086,6 +1091,9 @@ mod tests {
         outputs: Vec<(String, String)>,
         traces: Vec<(String, RoleTrace)>,
         resolved: Option<ResolvedLaunch>,
+        /// Per invocation, whether it journalled a usage debt before its root
+        /// closed, as `role_invocation_classified` does when noted (#15911).
+        owed: Vec<bool>,
     }
 
     impl RoleInvocationRunner for Sessions {
@@ -1124,17 +1132,26 @@ mod tests {
             journal
                 .finish(&run, ended, SpanStatus::Ok, ok.clone())
                 .unwrap();
+            let trace = RoleTrace {
+                context: saved.context,
+                execution: execution.clone(),
+                started_at,
+                failure: None,
+                judge: None,
+            };
+            let owed = crate::observability::lifecycle::usage_owed::take()
+                && journal
+                    .owe_usage(crate::role_tick_telemetry::usage::missing_span(
+                        &trace,
+                        role,
+                        ended,
+                        Some("opencode"),
+                        crate::observability::runtime_usage::missing::UsageMissing::RunInterrupted,
+                    ))
+                    .unwrap();
+            self.owed.push(owed);
             journal.finish(&root, ended, SpanStatus::Ok, ok).unwrap();
-            self.traces.push((
-                role.to_owned(),
-                RoleTrace {
-                    context: saved.context,
-                    execution: execution.clone(),
-                    started_at,
-                    failure: None,
-                    judge: None,
-                },
-            ));
+            self.traces.push((role.to_owned(), trace));
             let mut resolved = ResolvedLaunch::new("zai-org/GLM-5.3", "high");
             resolved.output = LaunchOutput::read(Some(self.output(role)));
             self.resolved = Some(resolved);
@@ -1234,6 +1251,7 @@ mod tests {
             ],
             traces: Vec::new(),
             resolved: None,
+            owed: Vec::new(),
         };
         let pin = |repo: &str| Pin {
             repo: repo.to_string(),
@@ -1283,6 +1301,27 @@ mod tests {
         assert_eq!(market_missing.attributes["loom.usage.missing_reason"], "no_model_session");
         assert_eq!(market_missing.context.trace_id, market_trace.trace_id);
         assert_ne!(ee_trace.trace_id, market_trace.trace_id, "each key closes on its own trace");
+        // #15911: each session owed its usage before its root closed, and
+        // its close paid the debt with the very span asserted above — the
+        // usage span for EE, the usage_missing span for market — so neither
+        // journal is held and neither run gets a second word.
+        assert_eq!(runner.owed, [true, true], "each invocation was noted as owed");
+        for role in ["ratification-ee", "ratification-market"] {
+            let (_, trace) = runner.traces.iter().find(|(r, _)| r == role).unwrap();
+            let journal = Journal::for_context(&store.path(&root, &trace.execution));
+            assert!(journal.owed().unwrap().is_empty(), "{role}'s debt is paid");
+            let missing = journal
+                .completed()
+                .unwrap()
+                .into_iter()
+                .filter(|span| span.name == SpanName::RuntimeUsageMissing)
+                .count();
+            assert_eq!(missing, usize::from(role == "ratification-market"), "{role}");
+        }
+        assert!(
+            !crate::observability::lifecycle::usage_owed::take(),
+            "the note does not outlive the dispatch"
+        );
 
         let records = crate::sweep_outcomes::read_all_role_tick_outcomes(
             &crate::sweep_outcomes::default_role_tick_telemetry_path(&root),

@@ -1700,6 +1700,7 @@ pub fn role_invocation_classified(
 ) -> (crate::role_runner::RoleTickOutcome, Option<RoleTrace>, Option<RoleFailure>) {
     let started_at = Utc::now();
     let execution = role_execution_id(role, started_at);
+    let usage_owed = usage_owed::take();
     role_failure::clear();
     role_draw::clear();
     role_runtime::clear();
@@ -1784,6 +1785,15 @@ pub fn role_invocation_classified(
         roll.apply(&mut close);
         roll_interruption::RESULT.to_owned()
     });
+    // #15911: once the root closes, nothing in the journal is open, so a stop
+    // before the caller's close pass would leave a run that recovery never
+    // sees and that retires with no usage record of either kind. The debt is
+    // made durable first; that close pass, or recovery, pays it.
+    if usage_owed {
+        if let Some(trace) = &trace {
+            usage_owed::owe(&span, trace, role);
+        }
+    }
     finish_execution_inner(
         root,
         &execution,
@@ -1807,6 +1817,7 @@ pub mod role_runtime;
 pub mod role_session;
 pub mod role_target;
 pub mod roll_interruption;
+pub mod usage_owed;
 pub use role_failure::{
     note_role_failure, pre_launch, step, RoleFailure, EXIT_CODE, FAILURE_CLASS,
     MEMORY_CEILING_CLASS, ROLE_FAILURE_ATTRIBUTE_KEYS, ROLL_INTERRUPTED, SCOPE_LIMIT_BYTES,
