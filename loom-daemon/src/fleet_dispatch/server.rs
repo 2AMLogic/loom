@@ -849,6 +849,8 @@ impl<I: Identity> Server<I> {
             // #17575: the fleet-wide write hold gates every claim before the
             // item's own policy, since a claim begins with the lease comment.
             // The host's own re-claim of its live grant renews it and passes.
+            // It is assumed to write nothing; a host restarted mid-step would
+            // write one fresh lease comment through (one writer, TTL-bounded).
             let renews_own = t.row(&req.repo, req.item).is_some_and(|row| {
                 row.host.as_deref() == Some(host)
                     && row.state != RowState::Held

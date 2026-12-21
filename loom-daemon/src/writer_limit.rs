@@ -441,9 +441,11 @@ fn retry_after_secs(text: &str) -> Option<u64> {
     let at = lowered
         .find("retry-after")
         .or_else(|| lowered.find("retry after"))?;
-    let digits: String = lowered[at..]
+    // Past the field name, only separators may precede the number, so a
+    // later status code ("after a few minutes, HTTP 403") is not read.
+    let digits: String = lowered[at + "retry-after".len()..]
         .chars()
-        .skip_while(|c| !c.is_ascii_digit())
+        .skip_while(|c| matches!(c, ' ' | ':' | '=' | '"'))
         .take_while(char::is_ascii_digit)
         .collect();
     digits.parse::<u64>().ok().filter(|s| *s <= 86_400)
@@ -1151,6 +1153,8 @@ mod tests {
         assert_eq!(parse_content_block_handoff(&block.handoff_line()), Some(block.clone()));
         assert!(block.stderr_line().contains("retry_after=90s"));
         assert_eq!(retry_after_secs("retry after a few minutes"), None);
+        assert_eq!(retry_after_secs("retry after a few minutes, HTTP 403"), None);
+        assert_eq!(retry_after_secs("retry-after: 60"), Some(60));
         assert_eq!(retry_after_secs("retry after 90000"), None, "bounded to a day");
         assert_eq!(retry_after_secs("Retry After 30 seconds"), Some(30));
     }

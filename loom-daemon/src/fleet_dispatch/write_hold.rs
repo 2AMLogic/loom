@@ -159,13 +159,14 @@ impl WriteHold {
         blocked: bool,
         retry_after_s: Option<u64>,
     ) -> Option<Event> {
-        let was_probe = self.is_probe(assignment_id);
-        // The probe answered, or a newer report supersedes it.
-        self.probe = None;
         if blocked {
+            // A newer report supersedes any probe in flight.
+            self.probe = None;
             return Some(self.arm(now, host, retry_after_s));
         }
-        was_probe.then(|| self.clear(now, host, assignment_id, PROBE_OK))
+        // Only the probe's own answer touches the probe: another step's
+        // ordinary refusal must not let a second probe through.
+        self.released(now, host, assignment_id)
     }
 
     /// A granted step ended: its write landed. The probe's end lifts the
@@ -333,6 +334,9 @@ mod tests {
         blocked(&mut h, 0, "worker-a", "a-1", None);
         assert_eq!(h.refused(at(5), "worker-a", "a-1", false, None), None);
         h.probe_started(at(60), "worker-b", "b-1");
+        // Another step's ordinary refusal leaves the probe in flight.
+        assert_eq!(h.refused(at(65), "worker-a", "a-9", false, None), None);
+        assert!(matches!(h.gate(at(66)).0, Gate::Wait { .. }));
         assert_eq!(
             h.refused(at(70), "worker-b", "b-1", false, None)
                 .unwrap()
