@@ -12,6 +12,9 @@ use std::process::Command;
 mod exec_support;
 #[path = "support/worker_cli.rs"]
 mod worker_cli;
+#[cfg(target_os = "linux")]
+#[path = "support/worker_scope.rs"]
+mod worker_scope;
 use worker_cli::fixture;
 
 fn worker(root: &std::path::Path, runtime: &str) -> Command {
@@ -120,51 +123,6 @@ fn kimi_config_alias_profile_passes_m_and_never_touches_env_family_vars() {
     assert!(!text.contains("hello\nSTDIN"), "prompt must not reach stdin: {text}");
 }
 
-#[cfg(target_os = "linux")]
-fn scoped_worker(root: &std::path::Path) -> Command {
-    let runner = r#"#!/bin/sh
-set -eu
-unit=unnamed literal=no memory=unset description=unset
-while [ "$1" != -- ]; do
-    case "$1" in
-        --version) exit 0 ;;
-        --unit=*)
-            [ "${REJECT_UNIT:-0}" = 0 ] || exit 1
-            unit=${1#--unit=} ;;
-        MemoryMax=*)
-            [ "${REJECT_MEMORY:-0}" = 0 ] || exit 1
-            memory=${1#MemoryMax=} ;;
-        --description=*) description=${1#--description=} ;;
-        --expand-environment=no) literal=yes ;;
-    esac
-    shift
-done
-shift
-if [ "${DBUS_SESSION_BUS_ADDRESS:-}" != unix:path=/fixture/bus ]; then
-    echo 'Failed to connect to bus' >&2
-    exit 1
-fi
-if [ "$1" != true ]; then
-    printf '%s literal=%s memory=%s description=%s\n' "$unit" "$literal" "$memory" "$description" >> "$SCOPE_LOG"
-    # systemd-run reports its own exit 1 when it cannot execute the CLI.
-    target=$(command -v "$1") && [ -x "$target" ] || exit 1
-fi
-exec "$@"
-"#;
-    exec_support::write_executable(&root.join("systemd-run"), runner);
-    let mut command = worker(root, "kimi");
-    command
-        .env("PATH", format!("{}:{}", root.display(), std::env::var("PATH").unwrap()))
-        .env_remove("XDG_RUNTIME_DIR")
-        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/fixture/bus")
-        .env("LOOM_AGENT_SCOPE", "1")
-        .env("LOOM_SWEEP_MEMORY_MAX", "off")
-        .env("LOOM_NATIVE_CONTAINERIZED", "0")
-        .env_remove("LOOM_SPAWN_CONTAINERIZED")
-        .env("SCOPE_LOG", root.join("scopes"));
-    command
-}
-
 /// Exercise two real native dispatches while the parent harness is still running.
 #[cfg(target_os = "linux")]
 #[test]
@@ -180,7 +138,7 @@ fn nested_harness_gets_its_own_scope_and_literal_argv() {
         r#"FIXTURE_TOOL_CALLS=0 "$TEST_DAEMON" spawn-worker -- -p 'explain ${SCOPE_EXAMPLE}'"#,
     )
     .unwrap();
-    let out = scoped_worker(root)
+    let out = worker_scope::scoped_worker(root, worker(root, "kimi"))
         .env("LOOM_AGENT_SCOPE_UNIT", assigned)
         .env("SCOPE_EXAMPLE", "expanded")
         .env("TEST_DAEMON", env!("CARGO_BIN_EXE_loom-daemon"))
@@ -214,7 +172,7 @@ fn explicit_bus_supports_unnamed_scope_with_memory_limit_and_description() {
         let root = d.path();
         kimi_alias_profile(root);
         let prompt = "sample prompt for the harness";
-        let out = scoped_worker(root)
+        let out = worker_scope::scoped_worker(root, worker(root, "kimi"))
             .env("LOOM_SWEEP_MEMORY_MAX", "128")
             .env("REJECT_UNIT", "1")
             .env("REJECT_MEMORY", reject_memory)
@@ -237,7 +195,7 @@ fn offline_user_manager_falls_back_to_unscoped_launch() {
     let d = tempfile::tempdir().unwrap();
     let root = d.path();
     kimi_alias_profile(root);
-    let out = scoped_worker(root)
+    let out = worker_scope::scoped_worker(root, worker(root, "kimi"))
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .args(["-p", "hello"])
         .output()
@@ -268,7 +226,7 @@ fn unusable_native_cli_preserves_its_exec_status_on_a_scope_host() {
         (Path::new(name), 126),
         (missing.as_path(), 127),
     ] {
-        let out = scoped_worker(root)
+        let out = worker_scope::scoped_worker(root, worker(root, "kimi"))
             .env("LOOM_KIMI_BIN", bin)
             .args(["-p", "hello"])
             .output()

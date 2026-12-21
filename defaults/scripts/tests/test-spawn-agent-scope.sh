@@ -53,13 +53,14 @@ if [[ "${STUB_REQUIRE_BUS:-0}" == 1 && "${DBUS_SESSION_BUS_ADDRESS:-}" != unix:p
 fi
 expand=1
 description=
+unit=
 while [[ $# -gt 0 && "$1" != "--" ]]; do
     case "$1" in
         --description=*) description="${1#--description=}" ;;
         --expand-environment=no)
             [[ "${STUB_OLD_SYSTEMD:-0}" == 0 ]] || exit 1
             expand=0 ;;
-        --unit=*) [[ "${STUB_REJECT_UNIT:-0}" == 0 ]] || exit 1 ;;
+        --unit=*) unit=${1#--unit=}; [[ "${STUB_REJECT_UNIT:-0}" == 0 ]] || exit 1 ;;
         --slice=*) [[ "${STUB_REJECT_SLICE:-0}" == 0 ]] || exit 1 ;;
     esac
     shift
@@ -79,6 +80,16 @@ if [[ "${STUB_OLD_SYSTEMD:-0}" == 0 && "$expand" == 1 ]]; then
     args=("${args[@]//"$ref"/${SCOPE_EXAMPLE:-}}")
 fi
 export STUB_SCOPE_DESCRIPTION="$description"
+# Measure both streams crossing a probe's cgroup boundary.
+if [[ -n "${STUB_PROBE_IO:-}" && "$unit" == loom-agent-probe-* && "$1" != true ]]; then
+    "${args[@]}" >"$STUB_PROBE_IO.out" 2>"$STUB_PROBE_IO.err"
+    rc=$?
+    wc -c <"$STUB_PROBE_IO.out" >>"$STUB_PROBE_IO"
+    wc -c <"$STUB_PROBE_IO.err" >>"$STUB_PROBE_IO"
+    cat "$STUB_PROBE_IO.out"
+    cat "$STUB_PROBE_IO.err" >&2
+    exit "$rc"
+fi
 exec "${args[@]}"
 STUB
 # Stub daemon: answers ram-scope-limit per STUB_MEM_RC / STUB_MEM_OUT and
@@ -120,9 +131,22 @@ cat >/dev/null
 echo "codex scope=${STUB_SCOPE_DESCRIPTION:-unscoped}" >>"$CODEX_SCOPE_LOG"
 echo "codex-sub $1 $2" >>"$CODEX_SCOPE_LOG"
 case "$1 $2" in
-    "login status") echo "Logged in using ChatGPT"; exit 0 ;;
-    "debug models") echo '{"models":[{"slug":"gpt-test"}]}'; exit 0 ;;
+    "login status")
+        if [[ -n "${STUB_PROBE_IO:-}" ]]; then
+            head -c 131072 /dev/zero | tr '\000' x >&2
+            echo >&2
+        fi
+        echo "Logged in using ChatGPT" >&2
+        exit 0 ;;
+    "debug models")
+        printf '{"models":[{"description":"'
+        if [[ -n "${STUB_PROBE_IO:-}" ]]; then
+            head -c 1100000 /dev/zero | tr '\000' x
+        fi
+        echo '","slug":"gpt-test"}]}'
+        exit 0 ;;
 esac
+printf 'codex argv %s\n' "$*" >>"$CODEX_SCOPE_LOG"
 echo "final message"
 exit "${MOCK_RC:-0}"
 MOCK
@@ -423,12 +447,18 @@ done
 # `codex login status` and `codex debug models` BEFORE the final command: all
 # three must run inside the step's scope (#16311 review).
 rm -f "$T"/fake-home/.codex/.loom-model-catalog.txt
-codex_run 0 hi LOOM_SYSTEMD_FORCE=1 STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_MODEL=gpt-test
+codex_run 0 hi LOOM_SYSTEMD_FORCE=1 STUB_MEM_OUT=4096 STUB_MEM_RC=0 LOOM_MODEL=gpt-test STUB_PROBE_IO="$T/probe-bytes"
 if grep -qx 'codex-sub login status' "$CODEX_SCOPE_LOG" && grep -qx 'codex-sub debug models' "$CODEX_SCOPE_LOG" \
     && ! grep -qx 'codex scope=unscoped' "$CODEX_SCOPE_LOG" \
     && [[ "$(grep -cx 'codex scope=Loom agent' "$CODEX_SCOPE_LOG")" == 3 ]]; then
     ok "pinned model, cold cache: login-status and catalog probes run in the scope, like codex exec"
 else bad "codex probes scope: $(cat "$CODEX_SCOPE_LOG") err=$SPAWN_ERR"; fi
+if [[ "$SPAWN_RC" == 0 ]] && grep -q -- 'codex argv .* -m gpt-test ' "$CODEX_SCOPE_LOG"; then
+    ok "the pinned model after 1 MiB of valid catalog data reaches Codex"
+else bad "large-catalog model selection: $(cat "$CODEX_SCOPE_LOG")"; fi
+if awk 'NF != 1 || $1 > 64 {bad=1} END {exit (NR == 0 || bad)}' "$T/probe-bytes"; then
+    ok "login diagnostics and raw catalog bytes stay inside the probe scope"
+else bad "bytes returned from probe scope: $(cat "$T/probe-bytes")"; fi
 
 codex_run 1 hi LOOM_SYSTEMD_FORCE=1 STUB_MEM_OUT=4096 STUB_MEM_RC=0
 if [[ "$SPAWN_RC" == "1" && "$SPAWN_OUT" == *"final message"* ]]; then ok "codex's own non-zero exit code passes through the wrap"; else bad "exit passthrough: rc=$SPAWN_RC"; fi

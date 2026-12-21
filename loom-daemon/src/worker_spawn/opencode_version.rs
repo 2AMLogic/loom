@@ -6,7 +6,12 @@
 //! only on a major whose guard was verified by a live canary.
 use super::{LaunchError, LaunchStage};
 use crate::proc_exec::{Completion, ExecError};
-use std::{fmt, path::Path, process::Stdio, time::Duration};
+use std::{
+    fmt, io,
+    path::Path,
+    process::{Command, Stdio},
+    time::Duration,
+};
 
 /// Most bytes retained per stream from the version probe.
 const PROBE_OUTPUT_CAP: usize = 64 * 1024;
@@ -68,14 +73,49 @@ pub(crate) fn detect(
     guarded: bool,
     scope: &super::agent_scope::Scope,
 ) -> Result<Probed, LaunchError> {
-    // Same containment as the launch: the CLI and its output buffers run in the step's scope.
-    let mut probe = scope.probe_command(bin);
-    probe.arg("--version").stdin(Stdio::null());
-    let probe = crate::proc_exec::run_bounded_capped(probe, PROBE_TIMEOUT, PROBE_OUTPUT_CAP);
+    let probe = probe_version(bin, scope);
     let version =
         completed_stdout(&probe).and_then(|stdout| plain_version(&stdout).map(str::to_owned));
     let major = admit(probe, guarded)?;
     Ok(Probed { major, version })
+}
+
+fn probe_version(bin: &Path, scope: &super::agent_scope::Scope) -> Result<Completion, ExecError> {
+    let run = |mut cmd: Command| {
+        cmd.stdin(Stdio::null());
+        crate::proc_exec::run_bounded_capped(cmd, PROBE_TIMEOUT, PROBE_OUTPUT_CAP)
+    };
+    let Some(mut runner) = scope.probe_runner() else {
+        let mut cmd = Command::new(bin);
+        cmd.arg("--version");
+        return run(cmd);
+    };
+    runner
+        .arg(std::env::current_exe().map_err(ExecError::Spawn)?)
+        .args(["worker", "opencode-version", "--"])
+        .arg(bin);
+    let result = run(runner)?;
+    if let Completion::Exited(output) = &result {
+        // The scoped helper maps EVERY unsuccessful child exit to 1.
+        // Only an actual spawn failure can produce either reserved code.
+        match output.status.code() {
+            Some(127) => return Err(ExecError::Spawn(io::ErrorKind::NotFound.into())),
+            Some(126) => return Err(ExecError::Spawn(io::Error::other("scoped exec failed"))),
+            _ => {}
+        }
+    }
+    Ok(result)
+}
+
+/// Called inside the scope. The dispatcher bounds the entire process group
+/// and drains both inherited streams. Distinguish OS spawn errors here,
+/// while they are still observable separately from the CLI's exit status.
+pub(super) fn scoped_version_status(bin: &Path) -> i32 {
+    match Command::new(bin).arg("--version").spawn() {
+        Ok(mut child) => i32::from(!child.wait().is_ok_and(|s| s.success())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => 127,
+        Err(_) => 126,
+    }
 }
 
 /// The stdout of a probe that exited `0`, or `None` for any other outcome.
@@ -139,17 +179,6 @@ fn admit(probe: Result<Completion, ExecError>, guarded: bool) -> Result<Major, L
         }
         Ok(Completion::Exited(output)) => output,
     };
-    // The CLI could not be executed (scoped `env`/exec reports 126/127):
-    // keep the same codes an unscoped exec failure reports, not a config error.
-    if let Some(code @ (126 | 127)) = output.status.code() {
-        return Err(LaunchError {
-            code,
-            message: format!(
-                "cannot execute worker harness: `opencode --version` exited {code} (not executable or interpreter missing)"
-            ),
-            stage: None,
-        });
-    }
     let stdout = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {
         return Err(LaunchError::config(format!(
@@ -249,18 +278,6 @@ mod tests {
     }
 
     #[test]
-    fn a_cli_that_could_not_execute_keeps_its_exec_status() {
-        for code in [126, 127] {
-            let err = admit(exited(code, ""), false).unwrap_err();
-            assert_eq!(err.code, code);
-            assert!(err.stage.is_none());
-        }
-        // A CLI that ran and failed is still a qualification failure.
-        let err = admit(exited(1, ""), false).unwrap_err();
-        assert_eq!(err.stage, Some(LaunchStage::CliQualification));
-    }
-
-    #[test]
     fn parses_both_observed_and_tolerated_shapes() {
         assert_eq!(parse_major("opencode v2.0.10\n"), Some(2));
         assert_eq!(parse_major("1.18.31\n"), Some(1));
@@ -308,6 +325,8 @@ mod tests {
             exited(0, "garbage\n"),
             exited(0, ""),
             exited(1, "1.18.31\n"),
+            exited(126, ""),
+            exited(127, ""),
             Ok(Completion::TimedOut {
                 stdout: Vec::new(),
                 stderr: Vec::new(),

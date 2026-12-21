@@ -52,6 +52,11 @@ enum WorkerCommand {
     /// `spawn-claude.sh`'s contained dispatch; fails closed (exit 78).
     ProxyExec(super::egress_proxy::exec::ExecArgs),
 
+    /// Run OpenCode's version handler inside its probe scope. Only an exec
+    /// error may return 126/127 to the dispatching daemon.
+    #[command(hide = true)]
+    OpencodeVersion { bin: std::path::PathBuf },
+
     /// Emit the bind-mount arguments used by the ephemeral Claude adapter.
     #[command(hide = true)]
     ClaudeEphemeralMounts(super::claude_ephemeral::MountArgs),
@@ -294,6 +299,9 @@ pub fn cli(args: WorkerArgs) -> anyhow::Result<()> {
         WorkerCommand::ProfileCheck { name, runtime } => (name, runtime),
         WorkerCommand::Readiness(args) => return args.run(),
         WorkerCommand::ProxyExec(args) => return super::egress_proxy::exec::cli(args),
+        WorkerCommand::OpencodeVersion { bin } => {
+            std::process::exit(super::opencode_version::scoped_version_status(&bin))
+        }
         WorkerCommand::ClaudeEphemeralMounts(args) => {
             return super::claude_ephemeral::print_mount_args(args)
         }

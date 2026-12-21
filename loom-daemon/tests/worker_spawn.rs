@@ -1,10 +1,15 @@
 //! Regression tests for the native worker seam. No provider calls or shell fixtures.
 use std::process::Command;
+#[cfg(target_os = "linux")]
+mod exec_support;
 #[cfg(unix)]
 #[path = "support/replay_bundle.rs"]
 mod replay_bundle;
 #[path = "support/worker_cli.rs"]
 mod worker_cli;
+#[cfg(target_os = "linux")]
+#[path = "support/worker_scope.rs"]
+mod worker_scope;
 use worker_cli::fixture;
 #[path = "support/write_scope_root.rs"]
 mod write_scope_root;
@@ -1263,6 +1268,73 @@ fn a_rejected_preflight_writes_the_typed_marker_and_never_launches() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(127), "{stderr}");
     assert!(!stderr.contains("LOOM_LAUNCH_REJECTED"), "{stderr}");
+}
+
+/// A version handler can itself exit 126/127. Only a failed exec gets
+/// those statuses at the launcher boundary, whether the probe is scoped or plain.
+#[cfg(target_os = "linux")]
+#[test]
+fn opencode_distinguishes_exec_errors_from_version_handler_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let broken = root.join("opencode-broken");
+    exec_support::write_executable(&broken, "#!/no-such-opencode-interpreter\n");
+    let denied = root.join("opencode-denied");
+    // A directory cannot serve as the script's interpreter (EACCES).
+    exec_support::write_executable(&denied, "#!/\n");
+    for scoped in [false, true] {
+        let launch = || {
+            let mut cmd = worker(root, "opencode");
+            if scoped {
+                worker_scope::scoped_worker(root, cmd)
+            } else {
+                cmd.env("LOOM_AGENT_SCOPE", "0");
+                cmd
+            }
+        };
+        for code in ["126", "127"] {
+            let out = launch()
+                .env("FIXTURE_VERSION_EXIT", code)
+                .args(["-p", "hello"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.code(),
+                Some(78),
+                "scoped={scoped} version exit={code}: {stderr}"
+            );
+            assert!(
+                stderr.contains("# LOOM_LAUNCH_REJECTED code=78 stage=cli_qualification"),
+                "{stderr}"
+            );
+        }
+        for (bin, code) in [(&broken, 127), (&denied, 126)] {
+            let out = launch()
+                .env("LOOM_OPENCODE_BIN", bin)
+                .args(["-p", "hello"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(code), "scoped={scoped}: {stderr}");
+            assert!(!stderr.contains("LOOM_LAUNCH_REJECTED"), "{stderr}");
+        }
+        let out = launch().args(["-p", "hello"]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "scoped={scoped}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let scopes = std::fs::read_to_string(root.join("scopes")).unwrap();
+    assert_eq!(
+        scopes
+            .lines()
+            .filter(|s| s.starts_with("loom-agent-probe-"))
+            .count(),
+        5,
+        "{scopes}"
+    );
 }
 
 /// #14634: the OpenCode CLI-qualification guard (an unqualified major, or a

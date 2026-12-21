@@ -30,6 +30,8 @@ pub const MAX_AGENT_SCOPES: usize = 50;
 pub struct ProcProbe<'a> {
     /// `/proc/<pid>/comm`, trimmed; `None` once the process is gone.
     pub comm: &'a dyn Fn(u32) -> Option<String>,
+    /// Whether the process is an interpreter running a known agent entry point.
+    pub agent_entrypoint: &'a dyn Fn(u32) -> bool,
     /// Seconds since the process started; `None` when unreadable.
     pub age_sec: &'a dyn Fn(u32) -> Option<u64>,
     /// The process's working directory.
@@ -55,6 +57,24 @@ pub fn is_agent_comm(comm: &str) -> bool {
         || comm.starts_with("opencode")
         || comm.starts_with("kimi")
         || matches!(comm, "pi" | "aider" | "gemini" | "agy")
+}
+
+/// A shebang launch can have a generic comm (Node's `MainThread`). Check
+/// the interpreter and its script argument. Later arguments can contain an
+/// agent's name even when they belong to an unrelated build or tool.
+#[cfg(any(target_os = "linux", test))]
+fn is_agent_entrypoint(cmdline: &[u8]) -> bool {
+    let mut args = cmdline.split_inclusive(|b| *b == 0).filter_map(|arg| {
+        let path = arg.strip_suffix(&[0])?;
+        path.rsplit(|b| *b == b'/').next()
+    });
+    matches!(
+        args.next(),
+        Some(b"node" | b"nodejs" | b"bun" | b"python" | b"python3" | b"bash" | b"sh")
+    ) && matches!(
+        args.next(),
+        Some(b"pi" | b"kimi" | b"opencode" | b"aider" | b"gemini" | b"agy" | b"codex" | b"claude")
+    )
 }
 
 fn since(now: SystemTime, t: SystemTime) -> Option<u64> {
@@ -93,7 +113,8 @@ pub fn summarize_scope(
         .iter()
         .filter_map(|&p| (probe.comm)(p).map(|c| (p, c)))
         .collect();
-    let agent_alive = live.iter().any(|(_, c)| is_agent_comm(c));
+    let agent_alive = live.iter().any(|(_, c)| is_agent_comm(c))
+        || live.iter().any(|(pid, _)| (probe.agent_entrypoint)(*pid));
     let oldest = live
         .iter()
         .filter_map(|(p, c)| (probe.age_sec)(*p).map(|a| (*p, c.clone(), a)))
@@ -153,6 +174,16 @@ pub fn census() -> Option<(Vec<AgentScopeSummary>, u32)> {
                 .ok()
                 .map(|s| s.trim().to_string())
         };
+        let agent_entrypoint = |pid: u32| {
+            use std::io::Read;
+            let mut args = Vec::new();
+            // Only argv[0] and the script path are relevant. Ignore an
+            // incomplete argument at the limit.
+            std::fs::File::open(format!("/proc/{pid}/cmdline"))
+                .and_then(|f| f.take(8192).read_to_end(&mut args))
+                .is_ok()
+                && is_agent_entrypoint(&args)
+        };
         let age = |p: u32| proc_age_sec(p);
         let cwd = |p: u32| std::fs::read_link(format!("/proc/{p}/cwd")).ok();
         let transcript = |cwd: &Path| newest_mtime(&projects.join(encode_cwd(cwd)));
@@ -161,6 +192,7 @@ pub fn census() -> Option<(Vec<AgentScopeSummary>, u32)> {
             SystemTime::now(),
             &ProcProbe {
                 comm: &comm,
+                agent_entrypoint: &agent_entrypoint,
                 age_sec: &age,
                 cwd: &cwd,
                 transcript_mtime: &transcript,
@@ -243,6 +275,7 @@ mod tests {
         let tr = |_: &Path| Some(SystemTime::now() - Duration::from_secs(90));
         f(&ProcProbe {
             comm: &comm,
+            agent_entrypoint: &|_| false,
             age_sec: &age,
             cwd: &cwd,
             transcript_mtime: &tr,
@@ -272,6 +305,33 @@ mod tests {
         assert!(!b.agent_alive, "only a non-agent pid remains");
         assert_eq!(b.cpu_usec, None, "unreadable cpu.stat is absent, not zero");
         assert_eq!(b.oldest_age_sec, Some(20_000));
+    }
+
+    #[test]
+    fn interpreter_entrypoint_counts_only_while_the_agent_is_alive() {
+        let t = tempfile::tempdir().unwrap();
+        let scope = "loom-agent-step.scope";
+        mk_scope(t.path(), scope, "10\n20\n", None);
+        let comm = |_: u32| Some("MainThread".to_owned());
+        let entrypoint = |pid| {
+            is_agent_entrypoint(if pid == 10 {
+                b"/usr/bin/node\0/opt/agent tools/pi\0-p\0"
+            } else {
+                b"node\0/tool/build.js\0pi\0"
+            })
+        };
+        probe_with(|probe| {
+            let probe = ProcProbe {
+                comm: &comm,
+                agent_entrypoint: &entrypoint,
+                ..*probe
+            };
+            assert!(summarize_scope(t.path(), scope, SystemTime::now(), &probe).agent_alive);
+            fs::write(t.path().join(scope).join("cgroup.procs"), "20\n").unwrap();
+            assert!(!summarize_scope(t.path(), scope, SystemTime::now(), &probe).agent_alive);
+        });
+        assert!(!is_agent_entrypoint(b"node\0/opt/pi")); // truncated path
+        assert!(!is_agent_entrypoint(b"cat\0/opt/pi\0"));
     }
 
     #[test]

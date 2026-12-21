@@ -1043,63 +1043,53 @@ _codex_scope_init() {
         fi
     fi
 }
-# Run a short Codex probe inside a throwaway sibling of the launch scope, with
-# its output capped inside the scope so the caller's variable stays small.
-# Falls back to a plain bounded run when there is no scope.
-_codex_probe_run() {
-    local _secs="$1"; shift
-    _codex_scope_init
-    if [[ -z "${LOOM_AGENT_SCOPE_WRAP[0]:-}" ]]; then
-        bounded_run "$_secs" "$@"
-        return
-    fi
-    local _wrap=() _a
-    for _a in "${LOOM_AGENT_SCOPE_WRAP[@]}"; do
-        case "$_a" in
-            --unit=*) _wrap+=("--unit=loom-agent-probe-$$-${RANDOM}${RANDOM}.scope") ;;
-            *) _wrap+=("$_a") ;;
+# Run the probe AND its output consumer under the same memory and time limits.
+# The program on stdin emits only a model-selection result. A separate unit
+# avoids colliding with the launcher's final exec.
+_codex_probe() {
+    local arg wrap=()
+    for arg in ${LOOM_AGENT_SCOPE_WRAP[@]+"${LOOM_AGENT_SCOPE_WRAP[@]}"}; do
+        case "$arg" in
+            --unit=*) wrap+=("--unit=loom-agent-probe-$$-${RANDOM}${RANDOM}.scope") ;;
+            *) wrap+=("$arg") ;;
         esac
     done
-    bounded_run "$_secs" "${_wrap[@]}" "$BASH" -c '"$@" | head -c 1048576; exit "${PIPESTATUS[0]}"' _ "$@"
+    bounded_run 10 ${wrap[@]+"${wrap[@]}"} "$BASH" -o pipefail -s -- "$@" 2>/dev/null
 }
-_codex_bin=(codex); [[ "$CODEX_SESSION_EXEC" == "true" ]] && _codex_bin=(docker exec "$CODEX_SESSION_CONTAINER" codex)
-# Read this account's model catalog (bounded, cached): sets
-# _codex_catalog_ok=true and _codex_catalog_slugs (one slug per line) on
-# success; leaves _codex_catalog_ok=false on any failure (unreadable,
-# timeout, no jq, unparseable) so the caller drops the pin — exactly the
-# pre-#14121 behaviour — and never caches the failure as "empty".
+_codex_bin=(codex)
 _codex_catalog_cache="${CODEX_HOME:-$HOME/.codex}/.loom-model-catalog.txt"
-_codex_catalog_cache_ttl=3600
-_codex_read_catalog() {
-    _codex_catalog_slugs=""
-    _codex_catalog_ok=false
-    # Cache hit? First line is the epoch seconds of the read, then the slugs.
-    local _cache_ts=""
-    if [[ "$CODEX_SESSION_EXEC" != "true" ]] \
-        && _cache_ts="$(head -n 1 "$_codex_catalog_cache" 2>/dev/null)" \
-        && [[ "$_cache_ts" =~ ^[0-9]+$ ]] \
-        && (( $(date +%s) - _cache_ts < _codex_catalog_cache_ttl )); then
-        _codex_catalog_slugs="$(tail -n +2 "$_codex_catalog_cache" 2>/dev/null)" || return 0
-        [[ -n "$_codex_catalog_slugs" ]] && _codex_catalog_ok=true
-        return 0
+if [[ "$CODEX_SESSION_EXEC" == true ]]; then
+    _codex_bin=(docker exec "$CODEX_SESSION_CONTAINER" codex)
+    _codex_catalog_cache=""  # the container owns the profile
+fi
+_codex_login_plan() {
+    _codex_probe "${_codex_bin[@]}" <<'LOGIN'
+# Drain stdout AND stderr. An early grep -q could give the CLI SIGPIPE.
+"$@" login status </dev/null 2>&1 | grep -iF 'logged in using chatgpt' >/dev/null
+status=("${PIPESTATUS[@]}")
+(( status[0] == 0 )) || exit "${status[0]}"
+if (( status[1] == 0 )); then echo chatgpt; fi
+LOGIN
+}
+_codex_check_catalog() {
+    _codex_probe "$1" "$_codex_catalog_cache" "${_codex_bin[@]}" <<'CATALOG'
+exec 2>/dev/null  # only the catalog decision leaves this probe
+model=$1 cache=$2
+shift 2
+if [[ -n "$cache" ]] && read -r ts <"$cache" && [[ "$ts" =~ ^[0-9]+$ ]] && (( $(date +%s) - ts < 3600 )); then
+    slugs=$(tail -n +2 "$cache") || exit 1
+else
+    # Parse the complete JSON in the scope. Cache only a successful, nonempty
+    # result. pipefail rejects a failed CLI even if it wrote valid-looking JSON.
+    slugs=$("$@" debug models </dev/null | jq -r '(.models // [])[].slug' | grep -E '^[A-Za-z0-9._-]+$') || exit 1
+    [[ -n "$slugs" ]] || exit 1
+    if [[ -n "$cache" ]] && tmp=$(mktemp "${cache}.XXXXXX"); then
+        { date +%s && printf '%s\n' "$slugs"; } >"$tmp" && mv -f "$tmp" "$cache" || rm -f "$tmp"
     fi
-    command -v jq >/dev/null 2>&1 || return 0   # no jq: unreadable, drop
-    local _catalog_out="" _slugs=""
-    _catalog_out="$(_codex_probe_run 10 "${_codex_bin[@]}" debug models </dev/null 2>/dev/null)" || return 0
-    _slugs="$(printf '%s' "$_catalog_out" | jq -r '(.models // [])[].slug' 2>/dev/null \
-        | grep -E '^[A-Za-z0-9._-]+$')" || _slugs=""
-    [[ -n "$_slugs" ]] || return 0
-    _codex_catalog_slugs="$_slugs"
-    _codex_catalog_ok=true
-    # Populate the cache (best-effort; only a SUCCESSFUL read is cached).
-    if [[ "$CODEX_SESSION_EXEC" != "true" ]]; then
-        local _tmp=""
-        _tmp="$(mktemp "${_codex_catalog_cache}.XXXXXX" 2>/dev/null)" || return 0
-        { printf '%s\n' "$(date +%s)"; printf '%s\n' "$_slugs"; } > "$_tmp" 2>/dev/null \
-            && mv -f "$_tmp" "$_codex_catalog_cache" 2>/dev/null \
-            || { rm -f "$_tmp" 2>/dev/null || true; }
-    fi
-    return 0
+fi
+[[ -n "$slugs" ]] || exit 1
+if grep -Fx -- "$model" <<<"$slugs" >/dev/null; then echo listed; else echo unlisted; fi
+CATALOG
 }
 if [[ -n "$EFFECTIVE_MODEL" && -z "${LOOM_CODEX_NO_EXEC:-}" \
       && "${LOOM_CODEX_AUTH_MODE_CHECK:-1}" != "0" ]] \
@@ -1108,19 +1098,16 @@ if [[ -n "$EFFECTIVE_MODEL" && -z "${LOOM_CODEX_NO_EXEC:-}" \
     if [[ -f "$_auth_mode_bounded_run_lib" ]]; then
         # shellcheck source=./lib/bounded-run.sh
         source "$_auth_mode_bounded_run_lib"
-        _codex_scope_init   # in this shell: the probes below run in command substitutions
-        _login_status_out="$(_codex_probe_run 10 "${_codex_bin[@]}" login status </dev/null 2>&1)"
-        _login_status_rc=$?
-        if [[ $_login_status_rc -eq 0 ]] \
-            && printf '%s' "$_login_status_out" | grep -qi "logged in using chatgpt"; then
-            _codex_pin_base="${EFFECTIVE_MODEL%%@*}"   # `model@effort` grammar (#3702): the base is what the CLI resolves
-            _codex_read_catalog
-            if [[ "$_codex_catalog_ok" == "true" ]] \
-                && printf '%s\n' "$_codex_catalog_slugs" | grep -qxF -- "$_codex_pin_base"; then
+        _codex_scope_init
+        _login_plan="$(_codex_login_plan)"
+        if [[ "$_login_plan" == chatgpt ]]; then
+            _codex_pin_base="${EFFECTIVE_MODEL%%@*}"   # the catalog lists the base of a model@effort pin
+            _catalog_result="$(_codex_check_catalog "$_codex_pin_base")" || _catalog_result=unreadable
+            if [[ "$_catalog_result" == listed ]]; then
                 log_info "spawn-codex: ChatGPT-plan profile: pinned model '$_codex_pin_base' is listed in this account's catalog — keeping the pin (issue #14121)"
             else
                 CODEX_DROPPED_MODEL="$EFFECTIVE_MODEL"
-                if [[ "$_codex_catalog_ok" != "true" ]]; then
+                if [[ "$_catalog_result" != unlisted ]]; then
                     log_warn "spawn-codex: this Codex profile is authenticated via a ChatGPT plan, and this account's catalog could not be read — dropping the pinned model '$EFFECTIVE_MODEL' rather than risking a doomed invocation (issues #5499, #14121)."
                 else
                     log_warn "spawn-codex: this Codex profile is authenticated via a ChatGPT plan, and this account's catalog does not list '$_codex_pin_base' (issue #14121)."
@@ -1132,7 +1119,7 @@ if [[ -n "$EFFECTIVE_MODEL" && -z "${LOOM_CODEX_NO_EXEC:-}" \
         fi
     fi
 fi
-unset -f _codex_read_catalog
+unset -f _codex_probe _codex_login_plan _codex_check_catalog
 
 # --- Managed hook readiness / trust preflight (issue #4495) ---
 #
