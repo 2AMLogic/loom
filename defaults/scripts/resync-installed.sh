@@ -4124,6 +4124,13 @@ create_loom_agents_md_if_missing
 
 RESYNC_AGENTS_HOOKS_BLOB=""
 ensure_agents_hooks_json() {
+    # The release-replay proof also extracts and runs this function on its
+    # own in an isolated Git checkout. It uses the default command; the full
+    # resync passes the command for its selected consumer/staging checkout.
+    local -a git_cmd=(git -C "$WRITE_ROOT")
+    if [[ "$#" -gt 0 ]]; then
+        git_cmd=("$@")
+    fi
     local bridge="$WRITE_ROOT/.loom/hooks/guard-agy-bridge.sh"
     local src_bridge="$DEFAULTS_DIR/hooks/guard-agy-bridge.sh"
     local bridge_rel="hooks/guard-agy-bridge.sh"
@@ -4148,7 +4155,7 @@ ensure_agents_hooks_json() {
     if [[ -L "$hooks_dir" || -L "$hooks_json" ]]; then
         return 0
     fi
-    if consumer_checkout_git "$WRITE_ROOT" check-ignore -q -- ".agents/hooks.json" 2>/dev/null; then
+    if "${git_cmd[@]}" check-ignore -q -- ".agents/hooks.json" 2>/dev/null; then
         return 0
     fi
     if [[ -e "$hooks_dir" && ! -d "$hooks_dir" ]]; then
@@ -4207,7 +4214,7 @@ ensure_agents_hooks_json() {
     # The recipe stages the whole file. A dirty input may contain the repo's
     # own pending hook edits, even when the writer only changes loom-guards.
     local prior_status
-    prior_status="$(consumer_checkout_git "$WRITE_ROOT" status --porcelain=v1 --untracked-files=all -- .agents/hooks.json 2>/dev/null)" || prior_status=unknown
+    prior_status="$("${git_cmd[@]}" status --porcelain=v1 --untracked-files=all -- .agents/hooks.json 2>/dev/null)" || prior_status=unknown
 
     # A new file is published by rename. Copying into an existing co-owned
     # file preserves its permissions, including a read-only owner's choice.
@@ -4216,7 +4223,7 @@ ensure_agents_hooks_json() {
         && { [[ "$action" == update ]] || chmod 0644 "$STAGED_TMP"; } \
         && "$install_cmd" "$STAGED_TMP" "$hooks_json"; then
         if [[ -z "$prior_status" ]]; then
-            RESYNC_AGENTS_HOOKS_BLOB="$(consumer_checkout_git "$WRITE_ROOT" hash-object --no-filters -- "$hooks_json" 2>/dev/null)" || RESYNC_AGENTS_HOOKS_BLOB=""
+            RESYNC_AGENTS_HOOKS_BLOB="$("${git_cmd[@]}" hash-object --no-filters -- "$hooks_json" 2>/dev/null)" || RESYNC_AGENTS_HOOKS_BLOB=""
         fi
         note "  ${GREEN}${action}d${NC}   .agents/hooks.json ($detail)"
         N_UPDATED=$((N_UPDATED + 1))
@@ -4226,7 +4233,7 @@ ensure_agents_hooks_json() {
     fi
     cleanup_staged_tmp
 }
-ensure_agents_hooks_json
+ensure_agents_hooks_json consumer_checkout_git "$WRITE_ROOT"
 
 # ---------- clear the #5980 crash-detection marker (as soon as it is safe) ----
 #
