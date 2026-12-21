@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-21T10:20:23Z (snapshot; compare against live labels)_
+_Generated: 2026-12-21T14:51:14Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -81,7 +81,6 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#14560**: Work-finder completion gaps leave the Fleet queue stale
 - **#15911**: Telemetry: a role tick's span journal and its role_tick.outcome record fail independently (runs with no usage or outcome record; outcome records with no run span)
 - **#16600**: Increase the local Z.ai key cooldown after consecutive transient refusals
 - **#17303**: guard-destructive-generic.sh: a pushd / popd in a `case` arm is not tracked by the write-confinement cwd tracker (case a in a) pushd MAIN >/dev/null; echo x > rel.txt;; esac allows) (worktree confinement)
@@ -89,8 +88,7 @@ Issues currently being built (`loom:building`).
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work}
 - **#17469**: Vendored guard-destructive-generic.sh lacks the tmpfs-scratch-dir category the canonical guard has, so Repo Skills' deferral heal silently drops it
 - **#17470**: Champion waiver proof reports an existing upstream release tag as 'not found', parking clean rollout PRs
-- **#17514**: Gateway-first reads still fall back to host-held reader Apps every hour on the fleet (138 operations, 2AMLogic/2am#4864): settle the fallback before the reader keys are removed
-- **#17521**: Producer redaction misses URL passwords when the host has no dotted TLD
+- **#17544**: url-userinfo redaction leaks the part of a URL password after an unencoded @
 
 ## PRs Awaiting Review
 
@@ -98,8 +96,7 @@ PRs waiting on Judge (`loom:review-requested`).
 
 - **#17075**: fix(guard): judge each mv source as a write target in confinement *(held)*
 - **#17292**: fix(wait-checks): supersede a jobless failed run by any completed twin *(held)*
-- **#17525**: fix(observability): redact URL passwords in session.output on any host shape
-- **#17530**: fix(gateway): shed reads behind a withdrawn gateway on a gateway-only host
+- **#17542**: build(deps): Bump serde-saphyr from 2.2.0 to 3.0.0
 
 ## Approved (Awaiting Merge)
 
@@ -122,7 +119,7 @@ Issues carrying `loom:curated`.
 - **#11287**: Umbrella: Z.ai GLM-5.3-Flash seats landing code in the fleet via OpenCode *(curated)* *(held)*
 - **#11595**: Pause-and-roll budget path can still kill an in-flight merge-pr.sh (follow-up to #11263) *(curated)* *(held)*
 - **#11703**: Config precedence: fleet-gitops values must override repo-committed .loom/config.json (general rule + enforcement) *(curated)* *(held)*
-- **#11911**: Finish retiring daemon-spawned /loom:sweep and merge the two concurrency budgets *(curated)*
+- **#11911**: Finish retiring daemon-spawned /loom:sweep and merge the two concurrency budgets *(curated)* *(held)*
 - **#12029**: Telemetry: merge runs record PR number and observed result (merge-pr chokepoint) — Judge parts moved to #12362; held behind #12063 *(curated)* *(held)*
 - **#12063**: Umbrella: refactor merge-pr to a minimal contract (deletion-first slices; merge queue after the 2AMLogic move) *(curated)*
 - **#12094**: Retire the telemetry replay subsystem and the kinds left without a producer by #11301 *(curated)*
@@ -138,7 +135,7 @@ Issues carrying `loom:curated`.
 - **#14433**: accounts session recover --publish cannot authenticate: the seat's credential helper has no token outside a job *(curated)* *(held)*
 - **#14464**: Expose park records and operator decisions through loom-tools *(curated)* *(held)*
 - **#14534**: recover --publish: CLI discovers the daemon's workspace root without an exported variable (AC1 of #14433) *(curated)* *(held)*
-- **#14560**: Work-finder completion gaps leave the Fleet queue stale *(curated)*
+- **#14560**: Work-finder completion gaps leave the Fleet queue stale *(curated)* *(held)*
 - **#14841**: Judge steps on Claude often run about 8 minutes and end with no outcome line; the ledger then classes them from a post-state probe that fails *(curated)* *(held)*
 - **#14884**: Session-only mode: publish the gateway relay profiles so attended hosts keep Worker access *(curated)* *(held)*
 - **#15254**: Live-verify the fleet curation broker route on a real curation/notification event *(curated)* *(held)*
@@ -232,9 +229,8 @@ Issues carrying `loom:curated`.
 - **#17488**: Codex Judge takes leases on held PRs and never posts a verdict (#17413, #17463) *(curated)* *(held)*
 - **#17492**: Ratification lane dispatches no key for a head the gate reports as waiting on both keys *(curated)* *(held)*
 - **#17497**: Workspace volume sampler keeps the disk busy and makes disk_io_busy read as saturated *(curated)* *(held)*
-- **#17514**: Gateway-first reads still fall back to host-held reader Apps every hour on the fleet (138 operations, 2AMLogic/2am#4864): settle the fallback before the reader keys are removed *(curated)*
 - **#17518**: Investigate Claude prompt-cache affinity and first-turn reuse after the 5m rollout *(curated)* *(held)*
-- **#17521**: Producer redaction misses URL passwords when the host has no dotted TLD *(curated)*
+- **#17544**: url-userinfo redaction leaks the part of a URL password after an unencoded @ *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -258,11 +254,11 @@ _None._
 | Very important | 4 |
 | Important | 22 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 10 |
+| In Progress (`loom:building`) | 8 |
 | Held, no other bucket | 29 |
-| PRs awaiting review | 4 |
+| PRs awaiting review | 3 |
 | Approved PRs awaiting merge | 3 |
-| Curated | 122 |
+| Curated | 121 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->
