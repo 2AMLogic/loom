@@ -1039,7 +1039,7 @@ _codex_scope_init() {
         if [[ -f "$_agent_scope_lib" ]]; then
             # shellcheck source=./lib/agent-scope.sh
             source "$_agent_scope_lib"
-            loom_agent_scope_wrap "spawn-codex" codex "$WORKSPACE"
+            loom_agent_scope_wrap "spawn-codex" "$_codex_program" "$WORKSPACE"
             loom_agent_scope_report "spawn-codex"
             # The unit name is baked into the wrap; left in the environment it
             # would make a nested spawn reuse, and collide with, this launch's.

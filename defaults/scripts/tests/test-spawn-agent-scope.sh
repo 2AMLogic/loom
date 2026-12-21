@@ -121,6 +121,10 @@ if [[ "\$1" == ram-scope-limit ]]; then
     [[ -n "\${STUB_MEM_OUT:-}" ]] && echo "\$STUB_MEM_OUT"
     exit "\${STUB_MEM_RC:-0}"
 fi
+if [[ "\${STUB_REPLAY_SEALED:-0}" == 1 && "\$1 \$2" == "codex-hooks verify" && " \$* " == *" --allow-sealed "* ]]; then
+    echo '{"ready":true,"bypassHookTrust":true}'
+    exit 0
+fi
 if [[ "\$1" == session-exec && "\$2" == posture ]]; then
     echo "mode=container sandbox=danger-full-access gh=skip"
 fi
@@ -610,6 +614,44 @@ codex_run 23 hi LOOM_SYSTEMD_FORCE=1 LOOM_CODEX_NO_CAPTURE=1
 if [[ "$(last_call)" == *"--slice=loom-agents.slice"*"-- codex "* && "$SPAWN_OUT" == "final message" && "$SPAWN_RC" == 23 ]]; then
     ok "direct exec without capture launches scoped Codex and preserves exit 23"
 else bad "direct exec: rc=$SPAWN_RC out=$SPAWN_OUT scope=$(last_call)"; fi
+
+# Replay invokes the bundle's absolute Codex path. Use a tools-only PATH
+# with neither the host CLI nor the bundle's bin directory on it.
+REPLAY_BUNDLE="$T/replay-bundle"
+REPLAY_PATH="$T/replay-path"
+REPLAY_PROFILE="$T/replay-profile"
+mkdir -p "$REPLAY_BUNDLE/scripts" "$REPLAY_BUNDLE/bin" "$REPLAY_PATH" "$REPLAY_PROFILE"
+cp "$SCRIPTS_DIR/spawn-codex.sh" "$REPLAY_BUNDLE/scripts/"
+ln -s "$SCRIPTS_DIR/lib" "$REPLAY_BUNDLE/scripts/lib"
+cp "$T/bin/codex" "$REPLAY_BUNDLE/bin/"
+printf '%s\n' '{"token":"fake-replay-scope-test"}' >"$REPLAY_PROFILE/auth.json"
+for tool in bash basename cat date dirname env git head jq mktemp rm sed tr true uname; do
+    ln -s "$(type -P "$tool")" "$REPLAY_PATH/$tool"
+done
+for tool in grep tail tee systemd-run systemctl; do
+    ln -s "$T/bin/$tool" "$REPLAY_PATH/$tool"
+done
+for no_capture in 1 ""; do
+    reset_logs
+    rc=0
+    OUT="$(cd "$WS" && env -i HOME="$T/fake-home" PATH="$REPLAY_PATH" \
+        LOOM_2AM_REPLAY=admit-v1 LOOM_ROLE=builder LOOM_MODEL=gpt-test \
+        CODEX_HOME="$REPLAY_PROFILE" LOOM_CODEX_SESSION_EXEC=0 LOOM_CODEX_NO_CAPTURE="$no_capture" \
+        LOOM_SWEEP_NICE=0 LOOM_WORKSPACE="$WS" LOOM_AGENT_SCOPE_CGROUP_FILE=/dev/null \
+        LOOM_DAEMON_SELF_BIN="$T/bin/loom-daemon" STUB_REPLAY_SEALED=1 \
+        LOOM_SYSTEMD_FORCE=1 STUB_MEM_OUT=192 SYSTEMD_RUN_LOG="$SYSTEMD_RUN_LOG" CODEX_SCOPE_LOG="$CODEX_SCOPE_LOG" \
+        bash "$REPLAY_BUNDLE/scripts/spawn-codex.sh" -p hi 2>&1)" || rc=$?
+    FINAL="$(last_call)"
+    if [[ "$rc" == 0 && "$OUT" == *"final message"* && "$(grep -c '^codex-sub ' "$CODEX_SCOPE_LOG")" == 1 ]] \
+        && grep -q '^codex-sub exec ' "$CODEX_SCOPE_LOG"; then
+        ok "replay calls the packaged Codex exec exactly once (no_capture=$no_capture)"
+    else bad "replay exec (no_capture=$no_capture): rc=$rc $OUT / $(cat "$CODEX_SCOPE_LOG")"; fi
+    if [[ "$FINAL" == *"--slice=loom-agents.slice"* && "$FINAL" == *"-p MemoryMax=192M"* \
+        && "$FINAL" == *"$REPLAY_BUNDLE/bin/codex "* && "$OUT" == *"scope enforced via systemd"* ]] \
+        && grep -qx 'codex scope=Loom agent' "$CODEX_SCOPE_LOG"; then
+        ok "packaged-only replay inherits the memory scope (no_capture=$no_capture)"
+    else bad "replay scope (no_capture=$no_capture): $FINAL / $OUT"; fi
+done
 
 # The reply monitor writes the transcript. It and its child must both be scoped.
 for rc in 0 23; do
