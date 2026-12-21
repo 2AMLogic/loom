@@ -7842,6 +7842,14 @@ the startup jitter (up to the jitter window), the configured cap, and the
 first tick's own run time. `gate_wait_secs` measures how long reconciliation
 kept the gate closed past the jitter deadline (#14560).
 
+Every completed tick also logs `work_finder: tick N complete … pre_span_ms=
+reclaim_ms= reclaim_ran= cpu_fallback_ms= span_ms= publish_ms= listed_at=`
+(#14562, #14591, #14560). `completed_at` identifies the queue gauges and
+span for the completed tick. When a draw continues past the UTC minute in
+which its listings were weighed, an earlier queue batch can also go out.
+`listed_at` gives that batch's original observation time. `listed_at=none`
+means the tick exported only its completion batch or had no OTLP sink.
+
 ### Per-agent scope MemoryMax (#11094, #12246, #16271)
 
 On a systemd host each agent's `--user` scope gets a `MemoryMax`, so an

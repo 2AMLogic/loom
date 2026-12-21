@@ -183,7 +183,7 @@ cycle) is added only when loom-ui's error tracking shows it is needed.
 | [`sweep.started`](#sweepstarted) / [`sweep.phase`](#sweepphase) / [`sweep.completed`](#sweepcompleted) / [`sweep.identity`](#sweepidentity) | log, native + OTLP | `observability/collector.rs` (+ `collector/identity.rs`), `observability/queue.rs`, `observability/shutdown.rs`, `observability/backfill.rs`; `sweep.started` carries the dispatch facts (`model`, `effort`, `effort_source`, `model_source`, `runtime`, `attempt_index`, `trigger`, `previous_sweep_id`, #11280; `dispatch_origin`, #11444) from `sweep_registry/start_facts.rs` |
 | Phase spans (`trace.span`: `loom.phase`, `loom.role_attempt`) | span, OTLP only | `observability/lifecycle.rs` → `observability/otlp/traces.rs`; see [`tracing.md`](tracing.md#owned-lifecycle-instrumentation). A role tick's `loom.role_attempt` root also carries `loom.role_draw.pick`, `.attempt`, `.table_attempt`, `.layer` and optional `.model` when a `roleDraw` table decided the tick (`observability/lifecycle/role_draw.rs`, [role-draw.md](role-draw.md)); it also carries `loom.runtime`, `loom.engine` and, for a session-container run, `loom.session.container` and `loom.session.image_digest` (`observability/lifecycle/role_runtime.rs`, [observability.md](observability.md)). A step-dispatched attempt (`loom.timing_source=terminal_observed`) carries the step's `loom.result` and the launch's `loom.runtime` / `loom.engine` on both spans when the step's end was observed (#14407), and `exit_unobserved` with no runtime when it was not (kill, orphan recovery, host loss, roll-stopped, no observed status and no outcome line); the attempt carries `loom.model` (#16148) on either close, and both `loom.role_attempt` and its `loom.runtime.run` child carry `loom.runtime.session_id` and `loom.runtime.session_store` (#16652) when a runtime session is confirmed to have started (unset on preflight refusal; metadata only, never paths or transcript bytes) |
 | [`pick.decision`](#pickdecision) | log, OTLP only | `observability/pick_decision.rs` (from `role_tick_telemetry.rs` and `work_finder/tick_summary.rs`) |
-| `loom.queue.issues`, `loom.queue.listing_failed_repos`, `loom.queue.listing_incomplete_repos`, `loom.queue.seen` ([`metric.points`](#metricpoints)) | metric | `observability/ops/queue.rs` |
+| `loom.queue.issues`, `loom.queue.listing_failed_repos`, `loom.queue.listing_incomplete_repos`, `loom.queue.seen`, `loom.dispatch.candidates` ([`metric.points`](#metricpoints)) | metric | `observability/ops/queue.rs` |
 | `loom.queue.oldest_wait`, `loom.queue.starved[.by_reason]`, `loom.queue.dispatch_wait[.samples]` ([`metric.points`](#metricpoints)) | metric | `observability/ops/dwell.rs` |
 | [`loom.dispatch.disposition`](#loomdispatchdisposition-issue-9222-per-issue-why-is-it-waiting) rows (`loom.queue.*` attributes) and `loom.queue.disposition_rows_dropped` | span + metric, OTLP only | `observability/ops/disposition.rs` |
 | [`host.health`](#hosthealth) | gauges, native + OTLP | `observability/collector.rs` (+ `exporter.rs`, `sender.rs`) |
@@ -1999,7 +1999,8 @@ Every other name is a **`Gauge`**:
 
 | Metric | Unit | Cadence |
 |---|---|---|
-| `loom.dispatch.candidates`, `loom.dispatch.max_concurrent` | count | every work-finder tick |
+| `loom.dispatch.candidates` | count | with each queue batch (same value and timestamp as `loom.queue.seen`); Fleet reads this as its listed count |
+| `loom.dispatch.max_concurrent` | count | once per completed work-finder tick, including empty ticks |
 | `loom.dispatch.pool_items` (`repo`, `step`, #12734) | count | every step-engine tick, non-zero pairs only (absence means zero) |
 | `loom.dispatch.excluded_items` (`repo`, `reason`, #12734) | count | every step-engine tick, non-zero pairs only (absence means zero) |
 | `loom.dispatch.cap_term` (`kind` = `configured`, #11858) | count | every multi-workspace tick |
@@ -2014,12 +2015,12 @@ Every other name is a **`Gauge`**:
 | `loom.host.root_volume.shared_with_worktree` | `1` (boolean gauge) | `host.health` interval |
 | `loom.host.codex_workspace_volume.used_bytes` (`account` = seat name) | bytes | when that seat is measured: one seat attempted per pass, one pass every 900 s by default (`observability.seatVolumeSampleIntervalSecs`, #17497) |
 | `loom.host.codex_workspace_volume.total_used_bytes` | bytes | after a pass with fresh readings for the complete inventory: absent until the first full rotation, and whenever a seat's reading is missing or older than one rotation |
-| `loom.queue.issues` | count | every work-finder tick |
-| `loom.queue.listing_failed_repos` | count | every work-finder tick |
-| `loom.queue.listing_incomplete_repos` | count | every work-finder tick |
-| `loom.queue.seen` (#13007) | count | every work-finder tick, `0` included; equals `queue.snapshot`'s `seen` |
-| `loom.queue.already_landed` (`reason` = `forge_closed`/`forge_closed_not_planned`/`journal_landed`/`unknown`, #11858) | count | every work-finder tick, `0` included |
-| `loom.queue.host_shard` (`shard_count`, #12827) | shard index | every work-finder tick whose dispatch plan has sharding configured and this host's index known; absent otherwise (never a `0` for "unsharded") |
+| `loom.queue.issues` | count | on every work-finder completion, plus the pre-spawn pool during a slow draw when its listing has a separate UTC minute (#14560) |
+| `loom.queue.listing_failed_repos` | count | with each `loom.queue.issues` batch |
+| `loom.queue.listing_incomplete_repos` | count | with each `loom.queue.issues` batch |
+| `loom.queue.seen` (#13007) | count | with each `loom.queue.issues` batch, `0` included; equals `queue.snapshot`'s `seen` |
+| `loom.queue.already_landed` (`reason` = `forge_closed`/`forge_closed_not_planned`/`journal_landed`/`unknown`, #11858) | count | with each `loom.queue.issues` batch, `0` included (`0` at the listed batch: the landed guard runs at spawn) |
+| `loom.queue.host_shard` (`shard_count`, #12827) | shard index | at the work-finder tick's completion, when its dispatch plan has sharding configured and this host's index known; absent otherwise (never a `0` for "unsharded") |
 | `loom.dispatch.idle_slots` | count | every work-finder tick with an occupancy reading |
 | `loom.dispatch.busy_slots` (`role`; step series also carry `pool="step"` and `loom.daemon.process_instance_id`), `loom.dispatch.role_max_concurrent`, `loom.dispatch.role_idle_slots` | count | every work-finder tick |
 | `loom.dispatch.running_oldest_age_sec` (`role`, `pool="step"`), `loom.dispatch.running_by_age` (`role`, `pool="step"`, `age`), #12873 | seconds, count | every work-finder tick (default 60 s) once a registry has published its steps; the oldest age only for a role with a live step |
@@ -2120,6 +2121,26 @@ dispatch plan, labelled with the configured `shard_count` (one fixed value per
 host, so one series per host); an unsharded host exports no point. Issue numbers and repos are never labels. The per-issue rows travel in
 `queue.snapshot`.
 
+The work finder captures the pre-spawn queue when the listings are weighed
+(#14560). Fleet can use that count while a slow draw is still running. Its
+SigNoz gauge query groups samples in 60-second UTC buckets and can return
+either value when two inserts share a series and a bucket. The publisher
+therefore holds the listing until its source minute closes. A draw that
+finishes in that minute exports only its completion. The publisher also
+skips a listing whose minute already holds the previous completion.
+
+With an OTLP exporter, this adds at most one `metric.points` record per tick
+and makes no additional forge calls. Every point in the listed batch carries
+the original observation time, logged as `listed_at`. Rows awaiting their
+first draw count as `loom.queue.issues{state="ready",reason="undrawn"}`.
+Completion updates the drawn dispositions and clears `undrawn` to zero. The
+completion batch, tick span, disposition rows and `loom.dispatch.max_concurrent`
+share `completed_at`. Both queue batches include `loom.queue.seen` and
+`loom.dispatch.candidates` so Fleet's listed count shares the queue's source
+time. The `Loom work finder stale` alert learns the tick interval from the
+once-per-completion `loom.dispatch.max_concurrent` gauge; its samples exist
+on older daemons too.
+
 `loom.dispatch.pool_items` (#12734) is the canonical **dispatchable depth**:
 the items the work finder can draw right now, per `repo` and `step` (a
 `Step` name), read after claims and the Builder hold are applied, so a held
@@ -2131,7 +2152,7 @@ count overstates it. `loom.dispatch.excluded_items` is the complement, per
 `review_lane_parked`, `host_constraint`). Both emit non-zero pairs
 only, so an absent series means zero. `repo` is the registered workspace
 slug; `step` and `reason` are closed sets, so cardinality is bounded.
-`loom.dispatch.candidates` is unchanged and still counts both together.
+`loom.dispatch.candidates` counts both together.
 
 `loom.dispatch.cap_term` (#11858) carries the cap's terms. Since #12406 the
 only term is `kind="configured"`: the cap is `autonomous.workFinder.maxConcurrent`
