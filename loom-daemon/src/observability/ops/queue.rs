@@ -94,6 +94,10 @@ fn batch_points<'a>(
     // #11139: a partial listing is not a whole one either.
     points.push(MetricPoint::int(MetricName::QueueListingIncompleteRepos, int(incomplete)));
     points.push(MetricPoint::int(MetricName::QueueSeen, int(seen)));
+    // Fleet's host detail reads DispatchCandidates for its "issues listed"
+    // count. Publish it in the same envelope as the queue it describes,
+    // including the pre-draw snapshot.
+    points.push(MetricPoint::int(MetricName::DispatchCandidates, int(seen)));
     points.extend(already_landed_points(rows));
     points
 }

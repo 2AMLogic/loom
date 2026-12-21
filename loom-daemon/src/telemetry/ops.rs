@@ -1235,7 +1235,7 @@ impl MetricName {
     pub fn description(self) -> &'static str {
         match self {
             Self::DispatchDecisions => "Work-finder candidate outcomes per tick, by reason.",
-            Self::DispatchCandidates => "Ready candidates seen by one work-finder tick.",
+            Self::DispatchCandidates => "Ready candidates seen by the work-finder queue snapshot.",
             Self::DispatchPoolItems => "Items the work finder can draw now, by repo and step.",
             Self::DispatchExcludedItems => {
                 "Items the work finder excluded from the draw, by repo and reason."

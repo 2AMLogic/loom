@@ -375,6 +375,10 @@ mod tests {
         assert_eq!(named(crate::telemetry::ops::MetricName::QueueListingIncompleteRepos), 1);
         assert_eq!(named(crate::telemetry::ops::MetricName::QueueListingFailedRepos), 0);
         assert_eq!(named(crate::telemetry::ops::MetricName::QueueSeen), 5);
+        assert_eq!(named(crate::telemetry::ops::MetricName::DispatchCandidates), 5);
+        assert!(!points
+            .iter()
+            .any(|p| p.name == crate::telemetry::ops::MetricName::DispatchMaxConcurrent));
         assert!(
             !points
                 .iter()
