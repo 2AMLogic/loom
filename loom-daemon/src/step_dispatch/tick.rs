@@ -89,6 +89,13 @@
 //! same owner fails the same way. Every workspace of that owner leaves the
 //! draw for the rest of the tick; other owners keep drawing.
 //!
+//! A **content-creation block** (#17575, [`REFUSAL_CONTENT_BLOCKED`]: the
+//! pre-claim's lease comment was refused because GitHub blocked content
+//! creation) is the fleet's, not one owner's: the refusal told the captain,
+//! which holds every host's claim, and every workspace leaves the draw for
+//! the rest of the tick. So does the captain's own [`REFUSAL_CAPTAIN_WRITE_HELD`]
+//! while that hold stands — a cheap pass, since no forge call ran.
+//!
 //! Pure over its inputs: the listing, the classification and the weighing
 //! happen before ([`super::gather`]), and the spawn is the caller's. That
 //! is what lets one test drive a whole tick with a fake forge and a fake
@@ -205,6 +212,16 @@ pub const REFUSAL_CLAIM_UNVERIFIED: &str = "claim_unverified";
 /// and the route hold armed from the handoff keeps the owner out of the next
 /// ticks' pools until its reset.
 pub const REFUSAL_WRITER_LIMITED: &str = crate::writer_limit::OUTCOME;
+/// The spawn refusal of a lease comment GitHub refused as content creation
+/// (`sweep_registry::step_spawn`, #17575): the block is the writer
+/// identity's, not this route's, so every workspace leaves the draw for the
+/// rest of the tick, and the refusal told the captain, which holds the fleet.
+pub const REFUSAL_CONTENT_BLOCKED: &str = crate::writer_limit::CONTENT_BLOCK_OUTCOME;
+/// The fleet-dispatch server's refusal while its fleet-wide hold on
+/// content-creating writes stands (#17575): a cheap pass like
+/// [`REFUSAL_CAPTAIN_HELD`] (no forge call ran), and every later claim this
+/// tick would be refused the same way, so the draw ends.
+pub const REFUSAL_CAPTAIN_WRITE_HELD: &str = "captain_write_held";
 /// The spawn refusal of a claim a peer won first: a cheap pass (module docs,
 /// #12410).
 pub const REFUSAL_CLAIM_LOST: &str = "claim_lost";
@@ -305,6 +322,27 @@ fn close_owner(
             row.detail = Some(reason.to_string());
             resolved += 1;
         }
+    }
+    resolved
+}
+
+/// [`close_owner`] for every workspace at once: the reason is the fleet's,
+/// not one owner's (#17575: GitHub blocked content creation, or the captain
+/// holds the fleet for it), so the rest of the tick draws nothing.
+fn close_fleet(
+    workspaces: &[StepWorkspace],
+    draw: &mut ItemDraw,
+    rows: &mut [TickQueueRow],
+    reason: &str,
+) -> usize {
+    let mut resolved = 0usize;
+    for w in workspaces {
+        draw.close_repo(w.idx);
+    }
+    for row in rows.iter_mut().filter(|r| r.disposition.is_none()) {
+        row.disposition = Some(Qd::DeferredCapacity);
+        row.detail = Some(reason.to_string());
+        resolved += 1;
     }
     resolved
 }
@@ -511,6 +549,10 @@ pub fn disposition_of(reason: &str) -> Qd {
         // #13746: a writer rate limit is a waiting state, not an error — the
         // route holds until its reset, and the row names it.
         REFUSAL_WRITER_LIMITED => Qd::DeferredCapacity,
+        // #17575: GitHub blocked content creation (this host's write), or the
+        // captain holds the fleet for it — a wait for the block to lift, on
+        // every route at once.
+        REFUSAL_CAPTAIN_WRITE_HELD | REFUSAL_CONTENT_BLOCKED => Qd::DeferredCapacity,
         // #15972: CI still running at a Judge step's head is a wait too; the
         // ledger cools the pair and the row names the reason.
         REFUSAL_CI_PENDING => Qd::DeferredCapacity,
@@ -1002,6 +1044,12 @@ pub(crate) fn run_with_role_holds(
                     report.deferred_capacity +=
                         close_owner(&workspaces, &mut draw, &mut report.queue, &owner, &reason);
                 }
+                if reason == REFUSAL_CONTENT_BLOCKED || reason == REFUSAL_CAPTAIN_WRITE_HELD {
+                    // #17575: the block is the fleet's; nothing else may
+                    // ask the captain for a lease comment this tick.
+                    report.deferred_capacity +=
+                        close_fleet(&workspaces, &mut draw, &mut report.queue, &reason);
+                }
                 *pass_counts.entry(reason).or_default() += 1;
             }
         }
@@ -1231,6 +1279,7 @@ pub(crate) fn run_with_role_holds(
                             | REFUSAL_CAPTAIN_COOLDOWN
                             | REFUSAL_SKIPPED_UNCHANGED
                             | REFUSAL_CAPTAIN_NOT_ELIGIBLE
+                            | REFUSAL_CAPTAIN_WRITE_HELD
                     );
                     let ci_pending = reason == REFUSAL_CI_PENDING;
                     // An excluded-runtime refusal (#17336) has its own too.
@@ -1287,6 +1336,14 @@ pub(crate) fn run_with_role_holds(
                         };
                         report.deferred_capacity +=
                             close_owner(&workspaces, &mut draw, &mut report.queue, &owner, &reason);
+                    }
+                    if reason == REFUSAL_CONTENT_BLOCKED || reason == REFUSAL_CAPTAIN_WRITE_HELD {
+                        // #17575: GitHub blocked content creation, or the
+                        // captain holds the fleet for it: every repo leaves
+                        // the draw for the rest of the tick, and the rows
+                        // name the wait.
+                        report.deferred_capacity +=
+                            close_fleet(&workspaces, &mut draw, &mut report.queue, &reason);
                     }
                     if reason == REFUSAL_CAPTAIN_CAP {
                         // The captain holds this host at its cap: every repo
