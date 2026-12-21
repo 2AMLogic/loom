@@ -39,6 +39,29 @@ fn a_job_level_grant_widens_like_a_workflow_level_one() {
 }
 
 #[test]
+fn integers_beyond_64_bits_read_as_their_decimal_text() {
+    // One past each end of the 64-bit range, then the ends of the 128-bit one.
+    for value in [
+        "18446744073709551616",
+        "-9223372036854775809",
+        "340282366920938463463374607431768211455",
+        "-170141183460469231731687303715884105728",
+    ] {
+        assert!(matches!(parse_yaml(value), Ok(Y::Str(s)) if s == value), "{value}");
+        // As a matrix value it leaves the workflow readable and its grants as stated.
+        let job =
+            format!("jobs: {{check: {{runs-on: x, strategy: {{matrix: {{n: [{value}]}}}}}}}}\n");
+        let base = format!("permissions: {{contents: read}}\n{job}");
+        assert_eq!(widens(&base, &base), Vec::<String>::new(), "{value}");
+        assert_eq!(
+            widens(&base, &format!("permissions: {{contents: write}}\n{job}")),
+            vec!["token:contents: read -> write"],
+            "{value}"
+        );
+    }
+}
+
+#[test]
 fn dropping_explicit_permissions_for_the_default_widens() {
     let base = format!("permissions: {{contents: read}}\n{JOB}");
     assert_eq!(widens(&base, JOB), vec!["token:*: none -> write"]);

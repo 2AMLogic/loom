@@ -453,6 +453,14 @@ impl<'de> Deserialize<'de> for Y {
             fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
                 Ok(Y::Str(v.to_string()))
             }
+            // Integers outside the 64-bit range arrive through these two, and read as their
+            // decimal text like any other integer.
+            fn visit_i128<E: de::Error>(self, v: i128) -> Result<Self::Value, E> {
+                Ok(Y::Str(v.to_string()))
+            }
+            fn visit_u128<E: de::Error>(self, v: u128) -> Result<Self::Value, E> {
+                Ok(Y::Str(v.to_string()))
+            }
             fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
                 Ok(Y::Other)
             }

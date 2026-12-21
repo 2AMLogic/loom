@@ -114,6 +114,13 @@ impl<'de> Deserialize<'de> for Node {
             fn visit_u64<E: de::Error>(self, _v: u64) -> Result<Self::Value, E> {
                 Ok(Node::Other)
             }
+            // Integers outside the 64-bit range arrive through these two.
+            fn visit_i128<E: de::Error>(self, _v: i128) -> Result<Self::Value, E> {
+                Ok(Node::Other)
+            }
+            fn visit_u128<E: de::Error>(self, _v: u128) -> Result<Self::Value, E> {
+                Ok(Node::Other)
+            }
             fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
                 Ok(Node::Other)
             }
@@ -411,6 +418,28 @@ mod tests {
             "x: ${{ secrets.PAT\n",
         ] {
             assert!(matches!(contains_secret_use(text.as_bytes()), Ok(true)), "{text}");
+        }
+    }
+
+    #[test]
+    fn integers_beyond_64_bits_carry_no_secret_use() {
+        let workflow = |counter: &str, run: &str| {
+            format!(
+                "on: push\njobs:\n  check:\n    runs-on: ubuntu-latest\n    strategy:\n      \
+                 matrix:\n        counter: [{counter}]\n    steps:\n      - run: {run}\n"
+            )
+        };
+        for counter in [
+            "18446744073709551616",
+            "-9223372036854775809",
+            "340282366920938463463374607431768211455",
+            "-170141183460469231731687303715884105728",
+        ] {
+            let clear = workflow(counter, "echo ok");
+            assert!(!contains_secret_use(clear.as_bytes()).unwrap(), "{counter}");
+            // The value must not hide a real use elsewhere in the file.
+            let held = workflow(counter, "echo ${{ secrets.DEPLOY_KEY }}");
+            assert!(contains_secret_use(held.as_bytes()).unwrap(), "{counter}");
         }
     }
 
