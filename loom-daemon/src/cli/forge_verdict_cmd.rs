@@ -1473,28 +1473,10 @@ fn arm_deadline_watchdog(deadline_secs: Option<u64>) {
     });
 }
 
-/// Telemetry only (#16102, #17555): journal what a Doctor-route hand-back
-/// established, so the step's `doctor_step_v1` record names the repaired head
-/// and says whether the hand-back held. The outcome, its line and its exit
-/// code are untouched.
-///
-/// - **Held** (the outcomes of
-///   [`crate::doctor_handback::Outcome::at_pushed_head`]): one `handed_back`
-///   line with the head the logic confirmed. A same-SHA hand-back (#13936)
-///   pushed nothing and confirmed none, so its line names no head; that is
-///   what tells it apart from a step with no hand-back line at all.
-/// - **`FAILED` after the re-read confirmed the pushed head**: one
-///   `handback_failed` line with that head. The commit is on the PR whatever
-///   became of the labels. Without the line, a hand-back whose writes landed
-///   but whose verifying read still showed `loom:treating` left the record
-///   with no head: the retry the role prescribes then answers `CLAIM-LOST`
-///   before any head check (2AMLogic/2am#9241).
-/// - **Anything else** confirmed no head and journals nothing.
-///
-/// `--recover-held` is the staleness guard's call from outside any Doctor
-/// step (`verdict-staleness-guard.sh`), so it journals nothing: an `Applied`
-/// line would read as that run's own write on the PR. No forge call; a no-op
-/// outside a journaled run.
+/// Journal the outcome and any confirmed pushed head independently (#17555).
+/// A race or a failed label check can still confirm the SHA. A same-SHA
+/// hand-back (#13936) has no repaired head to name. `--recover-held` runs on
+/// behalf of the staleness guard outside the Doctor step.
 pub(crate) fn journal_handback(
     pr: u64,
     outcome: &crate::doctor_handback::Outcome,
@@ -1506,11 +1488,15 @@ pub(crate) fn journal_handback(
     if recover_held {
         return;
     }
-    if outcome.at_pushed_head() {
-        pick_journal::record_handback(pr, confirmed_head);
-    } else if let (Outcome::Failed(_), Some(head)) = (outcome, confirmed_head) {
-        pick_journal::record_handback_failed(pr, head);
-    }
+    let action = match outcome {
+        Outcome::HandedBack | Outcome::HeldReview | Outcome::AlreadyAdvanced(_) => {
+            pick_journal::HANDBACK_SUCCEEDED_ACTION
+        }
+        Outcome::Raced(_) => pick_journal::HANDBACK_RACED_ACTION,
+        Outcome::Failed(_) if confirmed_head.is_some() => pick_journal::HANDBACK_FAILED_ACTION,
+        _ => return,
+    };
+    pick_journal::record_handback(pr, action, confirmed_head);
 }
 
 /// `forge doctor-handback` (#9388). Held under the per-PR verdict lock so a
@@ -1815,10 +1801,6 @@ mod lock_tests {
     }
 }
 
-/// #16102, #17555: the Doctor route journals the head its hand-back
-/// confirmed — as a hand-back that held for the outcomes reached only past
-/// the head check, as a failed one when the verb then answered `FAILED` —
-/// and a same-SHA hand-back that held journals that it did, with no head.
 #[cfg(test)]
 mod handback_journal_tests {
     use super::*;
@@ -1837,19 +1819,25 @@ mod handback_journal_tests {
     }
 
     #[test]
-    fn the_doctor_route_journals_the_confirmed_head_for_the_four_confirmed_outcomes() {
-        for outcome in [
-            Outcome::HandedBack,
-            Outcome::HeldReview,
-            Outcome::AlreadyAdvanced(vec!["loom:review-requested".into()]),
-            Outcome::Raced(vec!["loom:pr".into()]),
+    fn a_hand_back_journals_its_outcome_and_optional_head() {
+        for (outcome, action, head) in [
+            (Outcome::HandedBack, "handback_succeeded", Some(HEAD)),
+            (Outcome::HeldReview, "handback_succeeded", Some(HEAD)),
+            (
+                Outcome::AlreadyAdvanced(vec!["loom:review-requested".into()]),
+                "handback_succeeded",
+                Some(HEAD),
+            ),
+            (Outcome::HandedBack, "handback_succeeded", None),
+            (Outcome::Raced(vec!["loom:pr".into()]), "handback_raced", Some(HEAD)),
+            (Outcome::Raced(vec!["loom:changes-requested".into()]), "handback_raced", None),
         ] {
-            let entries = journaled(|| journal_handback(7, &outcome, Some(HEAD), false));
+            let entries = journaled(|| journal_handback(7, &outcome, head, false));
             assert!(
                 matches!(
                     entries.as_slice(),
-                    [JournalEntry::Applied { number: 7, is_pr: true, action, by, head_sha: Some(sha), .. }]
-                        if action == "handed_back" && by == "doctor-handback" && sha == HEAD
+                    [JournalEntry::Applied { number: 7, is_pr: true, action: recorded, by, head_sha, .. }]
+                        if recorded == action && by == "doctor-handback" && head_sha.as_deref() == head
                 ),
                 "{outcome:?}: {entries:?}"
             );
@@ -1875,23 +1863,6 @@ mod handback_journal_tests {
         );
         let entries = journaled(|| journal_handback(7, &failed, None, false));
         assert!(entries.is_empty(), "{entries:?}");
-    }
-
-    /// #17555: a same-SHA hand-back (#13936) pushed nothing, so the logic
-    /// confirmed no head; the line says the hand-back held and names none.
-    #[test]
-    fn a_same_sha_hand_back_that_held_journals_a_line_with_no_head() {
-        for outcome in [Outcome::HandedBack, Outcome::Raced(vec!["loom:pr".into()])] {
-            let entries = journaled(|| journal_handback(7, &outcome, None, false));
-            assert!(
-                matches!(
-                    entries.as_slice(),
-                    [JournalEntry::Applied { number: 7, is_pr: true, action, by, head_sha: None, .. }]
-                        if action == "handed_back" && by == "doctor-handback"
-                ),
-                "{outcome:?}: {entries:?}"
-            );
-        }
     }
 
     #[test]

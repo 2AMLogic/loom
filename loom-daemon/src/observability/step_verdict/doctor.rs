@@ -6,17 +6,14 @@
 //! `operator-decision apply`, a `park-record apply`), then the step's
 //! `LOOM_STEP_OUTCOME role=doctor` `class=` / `reason=`. The head is the one
 //! `forge doctor-handback` confirmed the PR is at after the push (#16102),
-//! whether that hand-back then held or answered `FAILED` (#17555), else the
-//! last journaled comment marker that named one, else it is absent — never a
-//! forge read, so a later push cannot stand in for the repaired commit.
+//! even when verification failed or a rival verdict raced the hand-back.
+//! With no such confirmation, the record uses the last journaled marker's
+//! head, when available. The projection never re-reads the forge.
 //! `doctor_cycles` has no journaled signal today, so the record omits it.
 //!
-//! A `verdict` rests on a write that landed (`wrote`, the record's
-//! `applied`) only when the run journaled a hand-back that held (#17555).
-//! That is what separates the two `fixed_pushed` rows with no head: a
-//! same-SHA hand-back held and pushed nothing (`applied=true`), while a step
-//! whose journal holds no held hand-back has nothing behind its `fixed` but
-//! the session's own line (`applied=false`).
+//! A `verdict` sets `applied` when the newest recorded hand-back succeeded
+//! (#17555). An unlinked record with `applied=false` needs PR timeline
+//! evidence to establish whether a push occurred.
 //!
 //! | class     | reasons                  |
 //! |-----------|--------------------------|
@@ -25,6 +22,9 @@
 //! | `refused` | `escalated`, `gave_up`   |
 //! | `failed`  | `failed`                 |
 
+use super::super::pick_journal::{
+    HANDBACK_FAILED_ACTION, HANDBACK_RACED_ACTION, HANDBACK_SUCCEEDED_ACTION,
+};
 use super::{Event, Evidence, Projection, Projector};
 
 /// The Doctor step's reason set.
@@ -44,13 +44,8 @@ const ROLE: &str = "doctor";
 /// The `by` of the hand-back write `forge doctor-handback` journals (#16102).
 pub const HANDBACK_BY: &str = super::super::pick_journal::DOCTOR_HANDBACK_BY;
 
-/// The `action` of the hand-back write `forge doctor-handback` journals
-/// (#16102).
+/// The legacy `action` for a hand-back that confirmed a head (#16102).
 pub const HANDBACK_ACTION: &str = super::super::pick_journal::HANDED_BACK_ACTION;
-
-/// The `action` `forge doctor-handback` journals for a hand-back that
-/// confirmed the pushed head and then answered `FAILED` (#17555).
-pub const HANDBACK_FAILED_ACTION: &str = super::super::pick_journal::HANDBACK_FAILED_ACTION;
 
 pub(super) const PROJECTOR: Projector = Projector {
     step_name,
@@ -71,42 +66,39 @@ fn reason_word(text: &str, _is_pr: bool, item: u32) -> Option<String> {
     super::outcome_field(text, ROLE, item, "reason")
 }
 
-/// The head of the newest hand-back line that named one (#16102), the write
-/// that confirmed the PR is at the pushed SHA; else the newest marker's. A
-/// hand-back that confirmed the head and then answered `FAILED` names it
-/// too (#17555): the commit was pushed whether or not the labels held.
-fn head_sha(e: &Evidence) -> Option<String> {
-    let handback = e.events.iter().rev().find_map(|event| match event {
+/// The hand-back outcomes and the heads they confirmed, newest first.
+fn handbacks(e: &Evidence) -> impl Iterator<Item = (&str, Option<&str>)> {
+    e.events.iter().rev().filter_map(|event| match event {
         Event::Applied {
             by,
             action,
             head_sha,
             ..
         } if by == HANDBACK_BY
-            && (action == HANDBACK_ACTION || action == HANDBACK_FAILED_ACTION) =>
+            && matches!(
+                action.as_str(),
+                HANDBACK_ACTION
+                    | HANDBACK_SUCCEEDED_ACTION
+                    | HANDBACK_RACED_ACTION
+                    | HANDBACK_FAILED_ACTION
+            ) =>
         {
-            head_sha.clone()
+            Some((action.as_str(), head_sha.as_deref()))
         }
         _ => None,
-    });
-    handback.or_else(|| {
-        e.events.iter().rev().find_map(|event| match event {
-            Event::Marker { head_sha, .. } => head_sha.clone(),
-            _ => None,
-        })
     })
 }
 
-/// Whether the run journaled a hand-back that held (#17555): a
-/// `handed_back` line, with or without a head. A `handback_failed` line is
-/// not one.
-fn handed_back(e: &Evidence) -> bool {
-    e.events.iter().any(|event| {
-        matches!(
-            event,
-            Event::Applied { by, action, .. } if by == HANDBACK_BY && action == HANDBACK_ACTION
-        )
-    })
+/// The newest head confirmed by `doctor-handback`, or the newest marker head.
+fn head_sha(e: &Evidence) -> Option<String> {
+    handbacks(e)
+        .find_map(|(_, head)| head.map(str::to_owned))
+        .or_else(|| {
+            e.events.iter().rev().find_map(|event| match event {
+                Event::Marker { head_sha, .. } => head_sha.clone(),
+                _ => None,
+            })
+        })
 }
 
 fn project(e: &Evidence) -> Option<Projection> {
@@ -140,7 +132,7 @@ fn project(e: &Evidence) -> Option<Projection> {
     let token = e.reason.as_deref().map(|r| r.replace('-', "_"));
     let p = match e.outcome.as_deref() {
         Some("verdict") => Projection {
-            wrote: handed_back(e),
+            wrote: matches!(handbacks(e).next(), Some((HANDBACK_SUCCEEDED_ACTION, _))),
             ..super::projection("verdict", "fixed_pushed", REASON_SET)
         },
         Some("noop") => super::projection("noop", "no_change", REASON_SET),

@@ -113,8 +113,8 @@ pub enum JournalEntry {
     /// A write a daemon subcommand made with its own forge calls, which the
     /// agent `gh` front never sees (#12027): `park-record apply` (`blocked`),
     /// `operator-decision apply` (`escalated`) and `forge doctor-handback`
-    /// (`handed_back`, #16102; `handback_failed`, #17555). `by` names the
-    /// command.
+    /// (`handback_succeeded`, `handback_raced`, `handback_failed`, #17555).
+    /// `by` names the command.
     Applied {
         at: DateTime<Utc>,
         number: u32,
@@ -894,32 +894,22 @@ pub fn record_applied_at(number: u64, is_pr: bool, action: &str, by: &str, head_
 /// The `by` of the hand-back write `forge doctor-handback` journals (#16102).
 pub const DOCTOR_HANDBACK_BY: &str = "doctor-handback";
 
-/// The `action` of the hand-back write `forge doctor-handback` journals
-/// (#16102).
+/// Legacy `action` for a hand-back that confirmed a pushed head. The old
+/// writer used it for both a successful hand-back and a race (#16102).
 pub const HANDED_BACK_ACTION: &str = "handed_back";
 
+/// Outcome-specific `action` for a hand-back that succeeded (#17555).
+pub const HANDBACK_SUCCEEDED_ACTION: &str = "handback_succeeded";
+/// Outcome-specific `action` for a hand-back that yielded to a rival verdict.
+pub const HANDBACK_RACED_ACTION: &str = "handback_raced";
 /// The `action` `forge doctor-handback` journals when it confirmed the PR is
 /// at the pushed SHA and then answered `FAILED` (#17555).
 pub const HANDBACK_FAILED_ACTION: &str = "handback_failed";
 
-/// Journal a Doctor hand-back that held on PR `pr` (#16102): `head_sha` is
-/// the head `pulls/{pr}` reported once the hand-back confirmed the PR is at
-/// the pushed SHA, so the Doctor step's record names the repaired head.
-/// `None` is a same-SHA hand-back (#13936): it held and pushed nothing, and
-/// the line says so by naming no head (#17555). A no-op outside a journaled
-/// run; makes no forge call.
-pub fn record_handback(pr: u64, head_sha: Option<&str>) {
-    record_applied_at(pr, true, HANDED_BACK_ACTION, DOCTOR_HANDBACK_BY, head_sha);
-}
-
-/// Journal the head of a Doctor hand-back that did not hold on PR `pr`
-/// (#17555): the verb wrote, its re-read confirmed the PR is at the pushed
-/// SHA `head_sha`, and its verification then answered `FAILED`. The commit
-/// was pushed whatever became of the labels, and a retry that finds the
-/// claim gone confirms no head, so this line is the only place the step's
-/// record can learn it. A no-op outside a journaled run; makes no forge call.
-pub fn record_handback_failed(pr: u64, head_sha: &str) {
-    record_applied_at(pr, true, HANDBACK_FAILED_ACTION, DOCTOR_HANDBACK_BY, Some(head_sha));
+/// Record the Doctor hand-back's outcome and the pushed head it confirmed,
+/// if any. A no-op outside a journaled run; makes no forge call.
+pub(crate) fn record_handback(pr: u64, action: &str, head_sha: Option<&str>) {
+    record_applied_at(pr, true, action, DOCTOR_HANDBACK_BY, head_sha);
 }
 
 /// Journal a successful Champion merge lease release only in the journal

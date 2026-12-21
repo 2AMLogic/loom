@@ -382,11 +382,13 @@ fn incident_sequence_guard_requeues_judge_approves_then_doctor_hands_back() {
 fn a_verdict_landing_during_the_write_withdraws_the_own_add() {
     let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
     f.after_add = vec!["loom:pr"];
-    let out = run(&mut f, PUSHED);
-    assert_eq!(out, Outcome::Raced(vec!["loom:pr".into()]));
+    let (outcomes, record) = doctor_record(&mut f, 1);
+    assert_eq!(outcomes, vec![Outcome::Raced(vec!["loom:pr".into()])]);
     assert_eq!(f.sorted(), names(&["loom:pr"]));
     assert_eq!(f.writes().last().copied(), Some(format!("remove {QUEUE}").as_str()));
-    assert_eq!(out.render().1, EXIT_RACED);
+    assert_eq!(outcomes[0].render().1, EXIT_RACED);
+    assert_eq!(record.step.head_sha.as_deref(), Some(PUSHED));
+    assert!(!record.applied);
 }
 
 #[test]
@@ -939,10 +941,13 @@ fn records_a_new_same_sha_rejection_landing_mid_hand_back_races() {
     )]);
     f.comment_after_changes_removal =
         Some(rejection("2026-11-16T12:30:00Z", "2026-11-16T12:30:00Z", PUSHED));
-    let out = run(&mut f, PUSHED);
-    assert_eq!(out, Outcome::Raced(vec![CHANGES.into()]));
+    let (outcomes, record) = doctor_record(&mut f, 1);
+    assert_eq!(outcomes, vec![Outcome::Raced(vec![CHANGES.into()])]);
     assert_eq!(f.sorted(), names(&[CHANGES]), "the new rejection's label is back");
-    assert_eq!(out.render().1, EXIT_RACED);
+    assert_eq!(outcomes[0].render().1, EXIT_RACED);
+    assert_eq!(row(&record), FIXED);
+    assert_eq!(record.step.head_sha, None);
+    assert!(!record.applied);
 }
 
 /// A same-sha rejection written during the claim is never removed at all.
@@ -1090,14 +1095,13 @@ fn no_pushed_head_is_reported_when_the_head_was_not_confirmed_or_nothing_held() 
 /// being journaled as a hand-back that held (#17555: it is journaled as
 /// `handback_failed`).
 #[test]
-fn a_confirmed_head_on_a_failed_hand_back_is_not_at_the_pushed_head() {
+fn a_failed_verification_can_confirm_the_pushed_head() {
     let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
     f.after_add = vec!["loom:pr"];
     f.fail_remove = vec![CLAIM];
     let out = run(&mut f, PUSHED);
     assert!(matches!(out, Outcome::Failed(_)), "{out:?}");
     assert_eq!(f.confirmed, vec![PUSHED], "the re-read did confirm the head");
-    assert!(!out.at_pushed_head());
 }
 
 // --- the step's record (#17555): hand-back -> journal -> `doctor_step_v1` ------
@@ -1174,8 +1178,7 @@ const FIXED: [Option<&str>; 4] = [
     Some("fixed"),
 ];
 
-/// #17555, the 2AMLogic/2am#9241 row (sweep `step-doctor-9241-1796334684`,
-/// 2026-12-03 21:58Z). Every write of the first hand-back lands; its
+/// The incident in #17555. Every write of the first hand-back lands; its
 /// verifying re-read is at the pushed head and still lists the claim, so it
 /// answers `FAILED ... still carries loom:treating`. The retry the role
 /// prescribes finds the claim gone and answers `CLAIM-LOST` before any head
@@ -1290,30 +1293,6 @@ fn a_same_sha_hand_back_reports_no_pushed_head() {
     )]);
     assert_eq!(run(&mut f, PUSHED), Outcome::HandedBack);
     assert!(f.confirmed.is_empty());
-}
-
-/// The outcomes that journal a head, and the ones that never do.
-#[test]
-fn only_the_outcomes_past_the_head_check_are_at_the_pushed_head() {
-    for at in [
-        Outcome::HandedBack,
-        Outcome::HeldReview,
-        Outcome::AlreadyAdvanced(vec![QUEUE.into()]),
-        Outcome::Raced(vec!["loom:pr".into()]),
-    ] {
-        assert!(at.at_pushed_head(), "{at:?}");
-    }
-    let io = std::io::Error::other("read-only");
-    for not in [
-        Outcome::NoHeldReview,
-        Outcome::ClaimLost,
-        Outcome::HeadMoved(PUSHED.into()),
-        Outcome::Failed("x".into()),
-        lock_held_outcome(7, Some(std::time::Duration::from_secs(41)), std::time::Duration::ZERO),
-        lock_unavailable_outcome(7, std::path::Path::new("/x"), &io),
-    ] {
-        assert!(!not.at_pushed_head(), "{not:?}");
-    }
 }
 
 #[test]

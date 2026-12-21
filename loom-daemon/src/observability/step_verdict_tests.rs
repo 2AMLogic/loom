@@ -1526,7 +1526,7 @@ fn a_doctor_record_prefers_the_head_its_hand_back_confirmed() {
         let r = one_for("doctor", &source, Some(&journal(entries)));
         assert_eq!(r.step.head_sha.as_deref(), Some("abc1234"));
         assert_eq!(class_reason(&r), ("verdict", "fixed_pushed"));
-        assert!(r.applied, "#17555: the verdict rests on a hand-back that held");
+        assert!(!r.applied, "a legacy entry may describe a race");
     }
 }
 
@@ -1582,8 +1582,7 @@ fn a_journaled_hand_back_reads_as_a_moved_item_to_the_ledger() {
     assert_eq!(r.step.ledger_class.as_deref(), Some("failed"));
 }
 
-/// A hand-back line `forge doctor-handback` journaled on PR `number`:
-/// `action` is `handed_back` or `handback_failed`, with the head it named.
+/// A hand-back outcome `forge doctor-handback` journaled on PR `number`.
 fn hand_back(minute: u32, number: u32, action: &str, head: Option<&str>) -> JournalEntry {
     JournalEntry::Applied {
         at: t(minute),
@@ -1619,7 +1618,7 @@ fn a_doctor_record_names_the_head_a_failed_hand_back_confirmed() {
     let j = journal(vec![
         act(1, 77, "claimed"),
         hand_back(2, 77, "handback_failed", Some(HEAD)),
-        hand_back(3, 77, "handed_back", Some(HEAD)),
+        hand_back(3, 77, "handback_succeeded", Some(HEAD)),
     ]);
     let r = one_for("doctor", &source, Some(&j));
     assert_eq!(r.step.head_sha.as_deref(), Some(HEAD));
@@ -1630,6 +1629,18 @@ fn a_doctor_record_names_the_head_a_failed_hand_back_confirmed() {
     let r = one_for("doctor", &failed, Some(&j));
     assert_eq!(class_reason(&r), ("failed", "failed"));
     assert_eq!(r.step.head_sha.as_deref(), Some(HEAD));
+    assert!(!r.applied);
+}
+
+#[test]
+fn a_newer_race_controls_applied_without_erasing_an_earlier_confirmed_head() {
+    let source = role_step(StepRole::Doctor, 77, Some(("verdict", "fixed")));
+    let j = journal(vec![
+        hand_back(1, 77, "handback_succeeded", Some("abc1234")),
+        hand_back(2, 77, "handback_raced", None),
+    ]);
+    let r = one_for("doctor", &source, Some(&j));
+    assert_eq!(r.step.head_sha.as_deref(), Some("abc1234"));
     assert!(!r.applied);
 }
 
@@ -1645,13 +1656,19 @@ fn applied_separates_a_same_sha_hand_back_from_a_fixed_with_no_hand_back_behind_
         (vec![act(1, 77, "claimed")], false, "claim only"),
         // A same-SHA hand-back that held: nothing was pushed.
         (
-            vec![act(1, 77, "claimed"), hand_back(2, 77, "handed_back", None)],
+            vec![
+                act(1, 77, "claimed"),
+                hand_back(2, 77, "handback_succeeded", None),
+            ],
             true,
             "same-SHA hand-back",
         ),
         // Another PR's hand-back, or another command's line, is not this one's.
         (
-            vec![act(1, 77, "claimed"), hand_back(2, 78, "handed_back", None)],
+            vec![
+                act(1, 77, "claimed"),
+                hand_back(2, 78, "handback_succeeded", None),
+            ],
             false,
             "another PR",
         ),
@@ -1674,7 +1691,7 @@ fn applied_separates_a_same_sha_hand_back_from_a_fixed_with_no_hand_back_behind_
     // A held hand-back is behind a `verdict` only: a step with no outcome
     // line projects `failed`, and that verdict rests on no write.
     let no_line = role_step(StepRole::Doctor, 77, None);
-    let j = journal(vec![hand_back(2, 77, "handed_back", Some("abc1234"))]);
+    let j = journal(vec![hand_back(2, 77, "handback_succeeded", Some("abc1234"))]);
     let r = one_for("doctor", &no_line, Some(&j));
     assert_eq!(class_reason(&r), ("failed", "failed"));
     assert!(!r.applied);

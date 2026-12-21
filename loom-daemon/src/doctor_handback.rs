@@ -304,20 +304,6 @@ impl Outcome {
             Self::Failed(why) => (format!("{SENTINEL} FAILED {why}"), EXIT_FAILED),
         }
     }
-
-    /// Whether the hand-back held with the PR at the head the Doctor named
-    /// (#16102): the four outcomes reached only past that check, the ones
-    /// journaled as `handed_back`. A `Failed` that passed the re-read and
-    /// then found the write did not hold is not one: the PR is not on review
-    /// at that head by this hand-back's account. The head it confirmed on
-    /// the way is journaled all the same, as `handback_failed` (#17555).
-    #[must_use]
-    pub fn at_pushed_head(&self) -> bool {
-        matches!(
-            self,
-            Self::HandedBack | Self::HeldReview | Self::AlreadyAdvanced(_) | Self::Raced(_)
-        )
-    }
 }
 
 /// The lock-wait expiry outcome (#14165): a *named* reason — lock held, plus

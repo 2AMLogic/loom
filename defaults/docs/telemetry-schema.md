@@ -3727,24 +3727,24 @@ Each `forge doctor-handback` call journals at most one line:
 
 | The hand-back ended | Line | Head on the line |
 |---|---|---|
-| `HandedBack` or `Raced` after a push; `HeldReview`; `AlreadyAdvanced` | `action=handed_back` | the 40-char `pulls/{pr}` head, so it string-equals the next `judge_v1` row's |
-| `HandedBack` or `Raced` on a same-SHA hand-back (#13936: the verdict answered sits at the unmoved head, no commit pushed) | `action=handed_back` | none |
+| `HandedBack` after a push; `HeldReview`; `AlreadyAdvanced` | `action=handback_succeeded` | the 40-char `pulls/{pr}` head, so it string-equals the next `judge_v1` row's |
+| `HandedBack` on a same-SHA hand-back (#13936: the verdict answered sits at the unmoved head, no commit pushed) | `action=handback_succeeded` | none |
+| `RACED` | `action=handback_raced` | the confirmed 40-char head after a push, or none on a same-SHA hand-back |
 | `FAILED` after its re-read confirmed the pushed head (#17555) | `action=handback_failed` | the same 40-char head |
 | anything else: `CLAIM-LOST`, `HEAD-MOVED`, a `FAILED` before the head was confirmed, the staleness guard's `--recover-held` | none | |
 
 `head_sha` takes the head of the newest line that named one, whichever
-action. `applied` is `true` on a `verdict` row whose journal holds a
-`handed_back` line: the verb confirmed the hand-back, so the `fixed` rests on
-more than the session's own line. A `handback_failed` line names the head and
-leaves `applied` `false`.
+action. `applied` is `true` on a `verdict` row when the newest hand-back line
+is `handback_succeeded`. A `handback_raced` or `handback_failed` line can
+supply the head even when the step has no successful hand-back. The legacy
+`handed_back` action also supplies head evidence. It covered both successful
+and raced hand-backs, so it cannot set `applied`.
 
-The third row is the path 2AMLogic/2am#9241 took (sweep
-`step-doctor-9241-1796334684`, 2026-12-03 21:58Z). The hand-back's writes
-landed, its verifying re-read was at the pushed head and still listed
-`loom:treating`, and it answered `FAILED the hand-back did not hold`. The
-retry the role prescribes found the claim gone and answered `CLAIM-LOST`
-before any head check. The step ended `fixed` with a pushed commit and, before
-#17555, no line and no head.
+In the incident documented in #17555, the hand-back's writes landed, its
+verification read matched the pushed head and still listed `loom:treating`, and
+it returned `FAILED`. The retry found the claim gone and returned `CLAIM-LOST`
+before checking the head. The first call now records the confirmed head. The
+same rule covers the final verification read on a Champion-held repair.
 
 **`ledger_class=verdict` does not show that the head moved.** The record-only
 ledger view reads `verdict` on any non-marker write the run journaled on the
@@ -3756,23 +3756,21 @@ line is such a write too, with the same record-only effect a Judge's
 `verdict-labels` write has: no ledger effect is taken.
 
 **Reading a `fixed_pushed`, `verdict` / `fixed` row with no `head_sha`
-(#17555).** `applied` decides it:
+(#17555).** Use `applied` and the PR timeline.
 
 | `applied` | Reading |
 |---|---|
-| `true` | The documented exception: a same-SHA hand-back. The verb confirmed it and no commit was pushed, so there is no repaired head to name. |
-| `false` | Not an exception; check the row. This step's journal holds no confirmed hand-back and none that confirmed a pushed head, so the record cannot know one. |
+| `true` | A successful same-SHA hand-back. The verb confirmed the hand-back and had no repaired head to name. |
+| `false` | Check the PR timeline for a commit pushed by this Doctor step. A push means the head went unrecorded. If the head stayed put, there was no repaired head to name. |
 
-A `false` row is reached when the verb answered `CLAIM-LOST` (it stands down
-before the head check, on a first call or on the retry after a `FAILED` that
-came before the head was confirmed), when a same-SHA hand-back answered
-`FAILED`, or when no hand-back line reached this journal: none ran, an older
-`loom-daemon` ran it, a session container's journal was not relayed (#17083),
-or the journal was past its 1 MiB cap. To check one, read the PR's timeline:
-a commit between the step's `loom:treating` and its end is a pushed head that
-went unrecorded. Builds before #17555 write `applied=false` on every
-`fixed_pushed` row, so the split holds only from the first
-`loom.pass.version` that carries it.
+An unlinked `false` row can come from a same-SHA hand-back that raced or
+failed, a `CLAIM-LOST` or `FAILED` before head confirmation, or a hand-back
+whose journal entry was unavailable. Use the `loom:treating` claim and step
+end to bound the timeline read. An older daemon, a missing container journal
+relay (#17083), or the 1 MiB journal cap can leave the write unrecorded.
+Builds before #17555 write `applied=false` on every `fixed_pushed` row, so the
+interpretation of `true` applies from the first `loom.pass.version` that
+carries the change.
 
 **Judge step (`judge_step_v1`, `step=judge`, `artifact=pr`, #13274).**
 One record per Judge step end that wrote no verdict (a written verdict is the `judge_v1` record above). When `post-verdict.sh` refuses an approval at
