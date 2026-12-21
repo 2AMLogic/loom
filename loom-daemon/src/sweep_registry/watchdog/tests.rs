@@ -2133,6 +2133,9 @@ fn review_stall_watchdog_leaves_an_open_pr_to_the_step_engine() {
     let ws = tmp.path();
     std::env::set_var("LOOM_REPO", "rjwalters/loom");
     let (mut reg, gh_log) = open_pr_review_stall_registry(ws, "9200", 0);
+    let bus = std::sync::Arc::new(crate::event_bus::EventBus::new());
+    reg.set_event_bus(bus.clone());
+    let mut sub = bus.subscribe(["sweep.issue.9100.blocker"]);
 
     // 1. Dispatch a sweep for issue 9100 and mark it past startup with a
     //    worktree carrying uncommitted bytes — the refused recovery below
@@ -2228,12 +2231,17 @@ fn review_stall_watchdog_leaves_an_open_pr_to_the_step_engine() {
              recovery; got: {calls:?}"
     );
 
+    // A step consumer runs here, so no operator recovery is published.
+    assert!(
+        drain_blockers(&mut sub).is_empty(),
+        "with the work finder on, the step loop draws the PR: no blocker (#11911)"
+    );
     std::env::remove_var("LOOM_REPO");
 }
 
 /// #11911: with the work finder off there is no step consumer; the watchdog
-/// takes the operator-actionable branch but the bounded-retry and no-dispatch
-/// invariants are unchanged.
+/// publishes the operator recovery on the issue's blocker topic, and the
+/// bounded-retry and no-dispatch invariants are unchanged.
 #[test]
 #[serial]
 fn review_stall_watchdog_with_no_step_consumer_still_cancels_and_stays_bounded() {
@@ -2243,6 +2251,9 @@ fn review_stall_watchdog_with_no_step_consumer_still_cancels_and_stays_bounded()
     let (mut reg, gh_log) = open_pr_review_stall_registry(ws, "9200", 0);
     reg.set_step_consumer(false);
     assert!(!reg.step_consumer);
+    let bus = std::sync::Arc::new(crate::event_bus::EventBus::new());
+    reg.set_event_bus(bus.clone());
+    let mut sub = bus.subscribe(["sweep.issue.9100.blocker"]);
 
     // 1. Dispatch a sweep for issue 9100 and mark it past startup with a
     //    worktree carrying uncommitted bytes — the refused recovery below
@@ -2267,6 +2278,18 @@ fn review_stall_watchdog_with_no_step_consumer_still_cancels_and_stays_bounded()
     //    and is refused. That is the end of it: nothing was restarted.
     let restarts = reg.review_stall_watchdog_once(Duration::ZERO);
     assert_eq!(restarts, 0, "a refused recovery restarts nothing");
+
+    // No step loop will draw PR #9200, and the attended caller's
+    // `/loom:sweep` already returned: the recovery is published on the
+    // issue's blocker topic, naming the PR and the command that recovers it.
+    let blockers = drain_blockers(&mut sub);
+    assert_eq!(blockers.len(), 1, "exactly one operator recovery: {blockers:?}");
+    let (issue, reason, label_added) = &blockers[0];
+    assert_eq!(*issue, 9100);
+    assert!(reason.contains("PR #9200"), "names the open PR: {reason}");
+    assert!(reason.contains("/loom:judge 9200"), "names the recovery: {reason}");
+    assert!(reason.contains("LOOM_WORK_FINDER=1"), "names the config fix: {reason}");
+    assert!(label_added.is_empty(), "the daemon adds no label: {label_added:?}");
 
     // The stalled sweep was cancelled, and no sweep of ANY kind replaced it:
     // not an Issue re-run, and not a PR-set sweep for its PR.
@@ -2306,6 +2329,10 @@ fn review_stall_watchdog_with_no_step_consumer_still_cancels_and_stays_bounded()
     // issue 9100 is consumed, so a later tick cannot loop on it.
     assert!(reg.review_stall_retried.contains(&9100), "issue marked retried (bounded)");
     assert_eq!(reg.review_stall_watchdog_once(Duration::ZERO), 0, "nothing left to act on");
+    assert!(
+        drain_blockers(&mut sub).is_empty(),
+        "the recovery is published once, not per tick"
+    );
 
     // The worktree — and its uncommitted bytes — must be completely
     // untouched: no clean, no reset.
@@ -2887,4 +2914,22 @@ fn the_watchdog_loop_keeps_ticking_on_a_poisoned_registry() {
         .collect();
     assert_eq!(poison.len(), 1, "the poison is reported once, not once per tick: {logs:?}");
     assert_eq!(poison[0].0, log::Level::Warn, "{logs:?}");
+}
+
+/// Every `sweep.issue.*.blocker` event published so far, as
+/// `(issue, reason, label_added)`.
+fn drain_blockers(sub: &mut crate::event_bus::Subscription) -> Vec<(u32, String, String)> {
+    let mut out = Vec::new();
+    while let Ok(event) = sub.try_recv() {
+        if let Event::SweepBlocker {
+            issue,
+            reason,
+            label_added,
+            ..
+        } = event
+        {
+            out.push((issue, reason, label_added));
+        }
+    }
+    out
 }

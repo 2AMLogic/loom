@@ -68,6 +68,22 @@ fn outcomes_preserve_observed_zero_empty_history_and_missing_measurements() {
     assert!(attribute(&observed, "loom.tokens_out").is_none());
 }
 
+/// #11911: an outcome record an older daemon journalled with the retired
+/// `epic_supervisor` origin is read and exported verbatim, not as `unknown`
+/// (`telemetry-schema.md`, "Readers must tolerate it").
+#[test]
+fn a_journalled_epic_supervisor_origin_is_exported_verbatim() {
+    let mut value = serde_json::to_value(outcome_record()).unwrap();
+    value["dispatch_origin"] = serde_json::json!("epic_supervisor");
+    let line = serde_json::to_string(&value).unwrap();
+    let record: SweepOutcomeRecord = serde_json::from_str(&line).unwrap();
+    assert_eq!(record.dispatch_origin.as_deref(), Some("epic_supervisor"));
+    assert_eq!(
+        attribute(&map(TelemetryRecord::SweepOutcome(record)), "loom.dispatch_origin"),
+        Some(any_value::Value::StringValue("epic_supervisor".to_string()))
+    );
+}
+
 /// Issue #9440: the status pair that makes an absent token counter readable.
 /// Both keys are exported so a SigNoz query can `GROUP BY` either; a
 /// `measured` status carries no reason, because a measurement needs no excuse.

@@ -2049,15 +2049,21 @@ impl SweepRegistry {
                                 if !self.step_consumer {
                                     // No step loop on this host (work finder
                                     // off): nothing will draw the PR, and the
-                                    // issue keeps `loom:building`. Say so.
-                                    log::error!(
-                                        "review-stall-watchdog: issue #{issue} has open PR #{pr} \
-                                         but the work finder is disabled on this host, so no \
-                                         step will pick it up and the issue stays \
-                                         `loom:building`. Recover by running /loom:judge {pr} \
-                                         (or /loom:doctor {pr}) attended, or enable the work \
-                                         finder (LOOM_WORK_FINDER=1)."
-                                    );
+                                    // issue keeps `loom:building`. The attended
+                                    // caller's `/loom:sweep` returned at
+                                    // dispatch, so the recovery goes on the
+                                    // issue's frozen blocker topic as well as
+                                    // the log.
+                                    let reason = review_stall_no_consumer_recovery(issue, pr);
+                                    log::error!("review-stall-watchdog: {reason}");
+                                    self.emit_event(Event::SweepBlocker {
+                                        issue,
+                                        reason,
+                                        // The daemon adds no label: the issue
+                                        // keeps `loom:building` (#11852).
+                                        label_added: String::new(),
+                                        repo: None, // stamped by emit_event (#3929)
+                                    });
                                     continue;
                                 }
                                 log::warn!(
@@ -2169,6 +2175,19 @@ impl SweepRegistry {
         }
         reaped
     }
+}
+
+/// The operator recovery for a review-stalled sweep whose issue has a
+/// confirmed open PR on a host with no work-finder step loop (#11911): no
+/// step will draw the PR, so a person has to.
+fn review_stall_no_consumer_recovery(issue: u32, pr: u32) -> String {
+    format!(
+        "issue #{issue}'s stalled sweep was cancelled and its open PR #{pr} was not \
+         re-dispatched, but the work finder is disabled on this host, so no Judge, Doctor or \
+         Champion step will pick PR #{pr} up and issue #{issue} stays `loom:building`. \
+         Recover by running `/loom:judge {pr}` (or `/loom:doctor {pr}` if it has changes \
+         requested) attended, or enable the work finder (`LOOM_WORK_FINDER=1`)."
+    )
 }
 
 #[cfg(test)]

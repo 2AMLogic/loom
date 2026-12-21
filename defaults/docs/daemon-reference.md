@@ -361,7 +361,11 @@ keeps routing here when a daemon and a multi-account pool are reachable),
 `/loom:loom`'s batch dispatch and `loom-daemon dispatch`.
 The daemon's own dispatchers never send it: the work finder spawns steps
 (#11909), the epic supervisor dispatches roles only, and the review-stall
-watchdog no longer converts a refused recovery into a PR-set sweep. Once an
+watchdog no longer converts a refused recovery into a PR-set sweep: the work
+finder draws the open PR as a Judge, Doctor or Champion step. On a host with
+the work finder off there is no such step, so the watchdog instead publishes
+the recovery (run `/loom:judge <PR>` attended, or enable the work finder) on
+`sweep.issue.{N}.blocker` with an empty `label_added`, and logs it. Once an
 attended caller has started a sweep, the daemon still supervises it (startup,
 mid-build and review-stall watchdogs, the reaper's crash resume, and a resume
 across a daemon roll).

@@ -38,8 +38,11 @@ pub mod effort_source {
 /// does not say (a legacy client) records [`Self::Unknown`], counted and
 /// never guessed. A value this daemon does not know (a newer client) also
 /// reads as `unknown` rather than refusing the dispatch. So does
-/// `epic_supervisor`, a retired value (#11911): the epic supervisor no longer
-/// dispatches sweeps, and a record an older daemon wrote still parses.
+/// `epic_supervisor`, a retired value (#11911), when an IPC request names it:
+/// the epic supervisor no longer dispatches sweeps. Journalled records do not
+/// decode through this enum: [`SweepStartFacts::dispatch_origin`] and the
+/// outcome record store the wire string, so one an older daemon wrote keeps
+/// `epic_supervisor` verbatim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DispatchOrigin {
@@ -205,6 +208,19 @@ mod tests {
             let back: DispatchOrigin = serde_json::from_str(&wire).expect("round trip");
             assert_eq!(back, live);
         }
+    }
+
+    /// #11911: journalled start facts store the origin as a string, so a
+    /// record an older daemon wrote with the retired `epic_supervisor` value
+    /// reads back verbatim, not as `unknown` (see `telemetry-schema.md`).
+    #[test]
+    fn a_journalled_epic_supervisor_origin_is_kept_verbatim() {
+        let line = r#"{"model_source":"default","dispatch_origin":"epic_supervisor"}"#;
+        let facts: super::SweepStartFacts =
+            serde_json::from_str(line).expect("an older daemon's start facts must parse");
+        assert_eq!(facts.dispatch_origin.as_deref(), Some("epic_supervisor"));
+        let back = serde_json::to_value(&facts).expect("serialize");
+        assert_eq!(back["dispatch_origin"], "epic_supervisor");
     }
 
     #[test]
