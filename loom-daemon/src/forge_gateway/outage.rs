@@ -34,10 +34,11 @@
 //! host with nothing behind it. Its cost changes from a detour to the
 //! readers to a shed for the window. On this fleet the fallback was 7.6 % of
 //! the read spans over the 24 h to 2026-12-21T04:32:45Z (38,407 direct
-//! against 466,619 through the gateway; 0.6–25 % per host per hour), and the
-//! readers answered it at a 9.3 % `5xx` rate against the gateway's 0.08 %,
-//! so part of that share was failing already. What to watch once the keys
-//! are gone: `forge.read.shed` and the `o=shed` rows, per host and cause.
+//! against 466,619 through the gateway; up to 25 % of one host's reads in an
+//! hour), and the readers answered it at a 9.3 % `5xx` rate against the
+//! gateway's 0.08 %, so part of that share was failing already. What to
+//! watch once the keys are gone: `forge.read.shed` and the `o=shed` rows,
+//! per host and cause.
 
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
