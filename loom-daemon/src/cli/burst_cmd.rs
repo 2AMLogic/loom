@@ -19,6 +19,10 @@
 //!
 //! Nothing here writes to the store or to a rendered config tier.
 //!
+//! A burst the store's calendar started (#17559, [`crate::fleet_burst::scheduler`])
+//! is an interval like any other: `off` ends it and `on` extends it, and
+//! `status` names the occurrence that started it.
+//!
 //! # Exit codes
 //!
 //! | Exit | Meaning |
@@ -38,13 +42,14 @@ use clap::{Args, Subcommand};
 
 use super::fleet_captain_cmd::{EX_NOT_CAPTAIN, EX_NO_CAPTAIN, EX_USAGE};
 use crate::fleet_burst::{
-    self, Decision, End, EndCause, Interval, Ledger, Outcome, Record, Refusal, Request, Status,
+    self, defined_in, Decision, Defined, End, EndCause, Interval, Ledger, Outcome, Record, Refusal,
+    Request, Status,
 };
 use crate::fleet_captain::CaptainGate;
 use crate::fleet_store::burst::{self as definition, Definition};
 use crate::fleet_store::fetch::{self, Policy};
 use crate::fleet_store::gh::GhTransport;
-use crate::fleet_store::{self as store, compiled};
+use crate::fleet_store::{self as store};
 
 /// Refused by the burst definition or its bounds.
 pub(crate) const EX_REFUSED: i32 = 5;
@@ -113,36 +118,6 @@ fn parse_hours(text: &str) -> Result<Duration, String> {
         .ok_or_else(|| format!("`{text}` is not a number of hours above zero"))
 }
 
-/// What the store says about the burst definition.
-pub(crate) enum Defined {
-    Yes(Definition),
-    /// The store has no `burst` block (or no `fleet.json`).
-    No,
-    /// The store has one this reader cannot accept.
-    Invalid(String),
-    /// The store could not be read at all.
-    Unreadable(String),
-}
-
-impl Defined {
-    /// The definition, or the refusal and its wording when the store gives
-    /// this fleet none to use.
-    ///
-    /// # Errors
-    /// The store could not be read, so neither answer is known.
-    fn usable(self) -> Result<Result<Definition, (Refusal, String)>, String> {
-        match self {
-            Self::Yes(definition) => Ok(Ok(definition)),
-            Self::No => Ok(Err((Refusal::NoDefinition, NO_DEFINITION.to_string()))),
-            Self::Invalid(why) => Ok(Err((
-                Refusal::InvalidDefinition,
-                format!("the fleet store's burst definition is not usable: {why}."),
-            ))),
-            Self::Unreadable(why) => Err(why),
-        }
-    }
-}
-
 /// What a verb needs from the host: injected, so tests run without a forge,
 /// a home directory or the wall clock.
 pub(crate) struct Site<'a> {
@@ -186,7 +161,6 @@ impl Reply {
 
 const NO_STORE: &str =
     "no fleet store is configured (`fleet.repo`), so this fleet defines no burst.";
-const NO_DEFINITION: &str = "the fleet store defines no burst (no `burst` block in fleet.json).";
 
 /// Run `command` at `now` on the host `site` describes.
 pub(crate) fn execute(command: &BurstCommand, site: &Site<'_>, now: DateTime<Utc>) -> Reply {
@@ -461,6 +435,9 @@ fn render(status: &Status, now: DateTime<Utc>) -> String {
             out.push(format!("  until     {} ({} left)", stamp(i.until), length(i.until - now)));
             out.push(format!("  by        {} ({})", i.by, i.source));
             out.push(format!("  reason    {}", i.reason));
+            if let Some(occurrence) = &i.occurrence {
+                out.push(format!("  schedule  weekly occurrence {occurrence}"));
+            }
             for e in &i.extensions {
                 out.push(format!(
                     "  extended  {} by {} ({}), from {}: {}",
@@ -520,16 +497,24 @@ fn read_definition(workspace: &Path, location: &store::StoreLocation, offline: b
     defined_in(&loaded.snapshot)
 }
 
-/// What one store snapshot says about the burst definition.
-pub(crate) fn defined_in(snapshot: &fetch::Snapshot) -> Defined {
-    match compiled::from_snapshot(snapshot).and_then(|doc| match doc {
-        Some(doc) => definition::from_compiled(&doc),
-        None => Ok(None),
-    }) {
-        Ok(Some(definition)) => Defined::Yes(definition),
-        Ok(None) => Defined::No,
-        Err(e) => Defined::Invalid(format!("{e:#}")),
-    }
+/// This host's ledger of the fleet whose store is `location` (from
+/// `fleet.repo` / `LOOM_FLEET_REPO`): `None` when no store is configured.
+/// Shared with the captain's burst scheduler (#17559), which writes the same
+/// ledger from `fleet-dispatch serve`.
+///
+/// # Errors
+/// The ledger has no home to live in, or the store names no plain
+/// `OWNER/REPO`.
+pub(crate) fn ledger_for(location: Option<&store::StoreLocation>) -> Result<Option<Ledger>> {
+    location
+        .map(|location| {
+            let loom_dir = crate::autonomy_marker::resolve_loom_dir()
+                .ok_or_else(|| std::io::Error::other("no home directory to keep the ledger in"))?;
+            fleet_burst::ledger_dir(&loom_dir, location)
+                .map(Ledger::new)
+                .map_err(anyhow::Error::from)
+        })
+        .transpose()
 }
 
 /// The burst CLI's ops-queue tag, distinct from every other one-shot
@@ -584,17 +569,12 @@ pub(crate) fn dispatch(args: BurstArgs) -> Result<()> {
             std::process::exit(EX_USAGE);
         }
     };
-    let ledger = match location.as_ref().map(|location| {
-        let loom_dir = crate::autonomy_marker::resolve_loom_dir()
-            .ok_or_else(|| std::io::Error::other("no home directory to keep the ledger in"))?;
-        fleet_burst::ledger_dir(&loom_dir, location).map(Ledger::new)
-    }) {
-        Some(Ok(ledger)) => Some(ledger),
-        Some(Err(e)) => {
+    let ledger = match ledger_for(location.as_ref()) {
+        Ok(ledger) => ledger,
+        Err(e) => {
             eprintln!("burst: error: {e}");
             std::process::exit(EX_USAGE);
         }
-        None => None,
     };
     let defined = || match &location {
         Some(location) => read_definition(&workspace, location, args.offline),
