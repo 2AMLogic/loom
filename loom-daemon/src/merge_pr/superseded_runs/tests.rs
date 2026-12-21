@@ -369,7 +369,9 @@ fn a_newer_jobless_startup_failure_is_superseded_by_the_live_twin() {
     for live_started in ["2026-12-07T20:20:00Z", "2026-12-07T20:10:05Z"] {
         let (rows, p) = rerun_live_and_jobless_failure(live_started);
         let s = superseded_suites(&p, SHA, &rows).unwrap();
-        assert_eq!(s.get(&9), Some(&vec![2]), "{live_started}: {s:?}");
+        // Only the jobless run is superseded: a run that reported nothing
+        // replaces nothing, so the live run is no key of the map.
+        assert_eq!(s, BTreeMap::from([(9, vec![2])]), "{live_started}");
         assert!(failed_runs(&p, SHA, &rows).is_empty(), "{live_started}");
         assert_eq!(failing_after(rollup(rows), &p), "", "{live_started}");
     }
@@ -427,6 +429,67 @@ fn a_row_without_a_suite_id_disables_the_jobless_rule() {
     let s = superseded_suites(&p, SHA, &rows).unwrap();
     assert!(!s.contains_key(&9), "{s:?}");
     assert_eq!(failed_runs(&p, SHA, &rows).len(), 1);
+}
+
+#[test]
+fn two_jobless_failures_of_one_group_never_supersede_each_other() {
+    // A broken workflow file fails both one-push twins at startup: neither
+    // owns a row, so neither reported anything and neither is a replacement
+    // for the other — whichever is newer, or both in the same second. Both
+    // stay this head's verdict (the vanished-run fold reports them RED); the
+    // green row of an unrelated workflow (suite 77) vouches for neither.
+    for newer_created in ["2026-12-07T20:12:39Z", "2026-12-07T20:12:38Z"] {
+        let rows = vec![row("Other Workflow", "success", 77)];
+        let mut other = wrun(300, 8, 77, "2026-12-07T20:12:00Z", "completed", Some("success"));
+        other["pull_requests"] = json!([{"number": 10417}]);
+        let p = runs(vec![
+            other,
+            wrun(301, 7, 11, "2026-12-07T20:12:38Z", "completed", Some("startup_failure")),
+            wrun(302, 7, 12, newer_created, "completed", Some("startup_failure")),
+        ]);
+        let s = superseded_suites(&p, SHA, &rows).unwrap();
+        assert!(s.is_empty(), "{newer_created}: {s:?}");
+        let failed: Vec<u64> = failed_runs(&p, SHA, &rows)
+            .iter()
+            .map(|(s, _)| *s)
+            .collect();
+        assert_eq!(failed, vec![11, 12], "{newer_created}");
+    }
+}
+
+#[test]
+fn a_jobless_failure_beside_a_failed_twin_with_jobs_stays_red() {
+    // The twin that ran FAILED. The jobless run may give way to it, but never
+    // the other way round: the job-bearing failure stays this head's verdict,
+    // its row is kept, and the head reads RED — whichever of the two is newer.
+    for (twin_created, jobless_created) in [
+        ("2026-12-07T19:18:32Z", "2026-12-07T20:12:38Z"),
+        ("2026-12-07T20:12:38Z", "2026-12-07T19:18:32Z"),
+    ] {
+        let rows = vec![row("Lint (ruff)", "failure", 2)];
+        let p = runs(vec![
+            wrun(200, 7, 2, twin_created, "completed", Some("failure")),
+            wrun(201, 7, 9, jobless_created, "completed", Some("startup_failure")),
+        ]);
+        let s = superseded_suites(&p, SHA, &rows).unwrap();
+        assert_eq!(s, BTreeMap::from([(9, vec![2])]), "{twin_created}");
+        let failed: Vec<u64> = failed_runs(&p, SHA, &rows)
+            .iter()
+            .map(|(s, _)| *s)
+            .collect();
+        assert_eq!(failed, vec![2], "{twin_created}");
+        assert_eq!(failing_after(rollup(rows), &p), "Lint (ruff)", "{twin_created}");
+    }
+}
+
+#[test]
+fn a_jobless_failure_supersedes_no_run_it_is_newer_than() {
+    // An older twin that ran and passed is not replaced by a newer run that
+    // started no job: the jobless run is the superseded one, never the
+    // replacement (it cannot vouch for the commit).
+    let (rows, p) = rerun_live_and_jobless_failure("2026-12-07T20:20:00Z");
+    let s = superseded_suites(&p, SHA, &rows).unwrap();
+    assert!(!s.contains_key(&2), "{s:?}");
 }
 
 // ---------------------------------------------------------------------------

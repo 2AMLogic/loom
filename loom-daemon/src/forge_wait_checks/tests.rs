@@ -1558,6 +1558,31 @@ fn a_newer_jobless_startup_failure_does_not_pin_a_green_head_red() {
     }
 }
 
+/// #17279's fail direction: when EVERY run of the group died at startup (a
+/// broken workflow file fails both one-push twins the same way), neither
+/// reported anything, so neither may supersede the other. The workflow's
+/// failure stays on the head beside an unrelated green workflow: RED, never
+/// GREEN.
+#[test]
+fn two_jobless_startup_failures_of_one_group_stay_red() {
+    let f = Forge::new();
+    let mut ok = run("build", "completed", Some("success"));
+    ok["check_suite"] = json!({"id": 77});
+    f.runs(SHA, &[ok]);
+    let mut other_workflow = wrun(300, 77, "completed", Some("success"));
+    other_workflow["workflow_id"] = json!(8);
+    let mut older = wrun(301, 11, "completed", Some("startup_failure"));
+    older["created_at"] = json!("2026-12-07T20:12:38Z");
+    let mut newer = wrun(302, 12, "completed", Some("startup_failure"));
+    newer["created_at"] = json!("2026-12-07T20:12:39Z");
+    f.serve(
+        &actions_runs_url(SHA),
+        &json!({"total_count": 3, "workflow_runs": [other_workflow, older, newer]}),
+    );
+    let o = go(&f, Selector::Pr(42), &opts(0), &mut FakeClock::new());
+    assert_eq!(o.sentinel(), format!("LOOM-CHECKS-RED {SHA} Daemon Checks"));
+}
+
 /// A failed or unreadable workflow-runs read leaves the verdict as it was —
 /// and so does doubt: a row without a suite id cannot be attributed, and a
 /// truncated payload may hide the authority run that superseded a visible

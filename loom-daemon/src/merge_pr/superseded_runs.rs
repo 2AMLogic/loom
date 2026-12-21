@@ -90,12 +90,21 @@
 //! with every real check green. A run that started no job is not a verdict
 //! about the commit when a twin in its group ran to completion, exactly like
 //! a cancelled run: so a failed run that owns no check-run row on the head is
-//! superseded by any replacement run, whatever its age. The head's check-run
+//! superseded by any replacement run that owns a row, whatever its age. The
+//! head's check-run
 //! rows say who owns a row (the runs payload carries no job count); a row
 //! without a resolvable suite id could be the failed run's own, so that doubt
-//! disables this rule. The verdict is then whatever the twin reported: the
-//! rule only stops a run that reported nothing from overriding a twin that
-//! reported something.
+//! disables this rule.
+//!
+//! The replacement side is held to the same test. A failed run that owns no
+//! row is never a replacement for any run, of any age: it reported nothing,
+//! so it can vouch for nothing. And the age rule is waived only for a
+//! replacement that owns a row on the head. So two jobless failures in one
+//! group never supersede each other (each stays this commit's verdict and the
+//! fold keeps it RED), a jobless failure beside a twin that FAILED with jobs
+//! leaves that failure standing, and the verdict is whatever the job-bearing
+//! twin reported: the rule only stops a run that reported nothing from
+//! overriding a twin that reported something.
 //!
 //! # Fail direction
 //!
@@ -247,14 +256,24 @@ pub fn superseded_suites(
     }
     let owned: BTreeSet<u64> = rows.iter().filter_map(suite_of).collect();
     let jobless_doubt = rows.iter().any(|r| suite_of(r).is_none());
+    // A failed run that owns no check-run row on the head started no job.
+    // Under doubt (a row with no suite id) no run is jobless.
+    let jobless = |r: &Run| r.failed && !jobless_doubt && !owned.contains(&r.suite);
     let mut out = BTreeMap::new();
     for runs in groups.values().filter(|g| g.len() > 1) {
         for run in runs.iter().filter(|r| r.completed) {
-            let jobless = run.failed && !jobless_doubt && !owned.contains(&run.suite);
             let replacements: Vec<u64> = runs
                 .iter()
                 .filter(|r| r.completed && !r.cancelled && !r.skipped && r.suite != run.suite)
-                .filter(|r| run.cancelled || jobless || r.order > run.order)
+                // A failed run that reported nothing is never a replacement:
+                // it cannot vouch for the commit, so it supersedes no run —
+                // not even one older than itself (#17279).
+                .filter(|r| !jobless(r))
+                .filter(|r| {
+                    run.cancelled
+                        || r.order > run.order
+                        || (jobless(run) && owned.contains(&r.suite))
+                })
                 .map(|r| r.suite)
                 .collect();
             if !replacements.is_empty() {
