@@ -1873,39 +1873,29 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
     tokio::spawn(async move {
         // #12073: a per-host delay before the first gather, so a fleet that
         // restarts together does not gather all at once. First run only.
-        if start == supervisor::Start::First {
-            crate::startup_jitter::wait_first_run(&fallback_root, "work_finder").await;
+        let jitter = async {
+            if start == supervisor::Start::First {
+                crate::startup_jitter::wait_first_run(&fallback_root, "work_finder").await;
+            }
+        };
+        // Block the loop's first REAL tick body until the startup passes
+        // have finished (#6615/#7974) — but the forge-bound claim pass only
+        // up to a cap (#12222): it took 20–40+ min on a host with hundreds of
+        // open-PR claims. Ticking past the cap is safe; see `startup_gate`.
+        // Only the first tick waits; a respawned loop (#17310) skips the gate
+        // once a run has passed it. #14560: the tick interval, the jitter and
+        // the gate start together, so neither wait follows the jitter.
+        let gate = (!gate_passed.load(std::sync::atomic::Ordering::SeqCst))
+            .then(|| (&mut startup_reconciliation_ready, startup_gate::wait_cap(&fallback_root)));
+        let (mut ticker, mut first_tick) =
+            startup_gate::prologue(interval, jitter, gate, spawned_at).await;
+        if first_tick.is_some() {
+            gate_passed.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         // #9060: the operator ceiling is re-resolved every tick (see the
         // `configured_max` module) — no longer a frozen startup value.
         let mut configured_max_reload =
             ConfiguredMaxReloader::new(fallback_root.clone(), configured_max);
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // First tick fires immediately; skip it so we don't churn at boot.
-        ticker.tick().await;
-        // Block the loop's first REAL tick body until the startup passes
-        // have finished (#6615/#7974) — but the forge-bound claim pass only
-        // up to a cap (#12222): it took 20–40+ min on a host with hundreds of
-        // open-PR claims. Ticking past the cap is safe; see `startup_gate`.
-        // Already-finished resolves instantly, and only the first tick waits.
-        // A respawned loop (#17310) skips the gate once a run has passed it.
-        let mut first_tick = if gate_passed.load(std::sync::atomic::Ordering::SeqCst) {
-            None
-        } else {
-            let gate_started = std::time::Instant::now();
-            let startup_outcome = startup_gate::wait(
-                &mut startup_reconciliation_ready,
-                startup_gate::wait_cap(&fallback_root),
-            )
-            .await;
-            gate_passed.store(true, std::sync::atomic::Ordering::SeqCst);
-            Some(startup_gate::FirstTick::new(
-                spawned_at,
-                startup_outcome,
-                gate_started.elapsed(),
-            ))
-        };
         let mut was_halted = false;
         let mut was_pressured = false;
         // #9410/#10624: the build back-off's per-repo (and optional host

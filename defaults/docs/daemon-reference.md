@@ -7795,8 +7795,15 @@ calls per `loom:building` claim, and under step dispatch every in-flight issue
 keeps `loom:building` while its PR is open, so on a busy host it ran 20–40+
 minutes and the work finder dispatched nothing for that long. The work finder
 now waits for it at most the cap below, then ticks anyway and logs
-`work_finder: startup reconciliation still running after Ns; ticking anyway`;
-the pass carries on in the background.
+`work_finder: startup reconciliation still running after Ns; the first tick
+will not wait for it`; the pass carries on in the background.
+
+The wait runs inside the startup jitter (#14560), which precedes the first
+gather on a fleet host (#12073): the gate and the tick interval start when
+the jitter does, so neither adds to it. Before that the first tick began only
+after the jitter, then the cap, then the rest of an interval that had just
+started — on `loom-crew-8`, a 355 s jitter and a first tick 475 s after daemon
+start, on each of six restarts. Now it begins when the jitter ends.
 
 That is safe because the pass's one startup-only decision, reclaiming a
 zero-evidence claim at once (`NoRecordAtStartup`, #6615), now applies only to
@@ -7813,7 +7820,7 @@ then left to the periodic pass's age gate rather than reclaimed at once.
 
 | Knob | Default | Meaning |
 |---|---|---|
-| `LOOM_STARTUP_RECONCILE_WAIT_SECS` (env) > `autonomous.startupReconcileWaitSecs` (any config tier) | `90` | Longest wait, in seconds, for the startup claim and quarantine passes before the first tick |
+| `LOOM_STARTUP_RECONCILE_WAIT_SECS` (env) > `autonomous.startupReconcileWaitSecs` (any config tier) | `90` | Longest wait, in seconds, for the startup claim and quarantine passes before the first tick. Counted from where the loop's startup waits begin, so it runs inside the startup jitter (#14560) |
 
 The first completed tick logs `work_finder: first tick completed Ns after
 daemon start (startup reconciliation cap fired: …)` and publishes the
@@ -7824,8 +7831,10 @@ daemon.work_finder.first_tick`, the host in the `host.name` resource
 attribute, and the payload's scalars also as typed `loom.payload.*`
 attributes (#12230), so the duration can be filtered and aggregated per host
 without parsing `loom.payload`. On a fleet host `secs_since_start` includes
-the startup jitter (up to the jitter window), up to one work-finder interval
-and the first tick's own run time, so several minutes is normal.
+the startup jitter (up to the jitter window), or one work-finder interval when
+the jitter is shorter than that, and the first tick's own run time, so several
+minutes is normal. `gate_wait_secs` is only the part of the gate's wait that
+outlasted the jitter (#14560).
 
 ### Per-agent scope MemoryMax (#11094, #12246, #16271)
 
