@@ -626,12 +626,9 @@ fn scan(
 
 /// The candidate pool from stdin.
 ///
-/// Parsed element-by-element, skipping entries that do not shape up: the
-/// shell's per-line `jq` loop silently skipped null-numbered entries, and a
-/// pool that is not valid JSON top-to-bottom behaved as empty (jq errored per
-/// line, the loop ran zero iterations) — an answer of "no matches", not a
-/// crash.
-fn read_pool_from_stdin() -> Vec<Candidate> {
+/// Skip malformed entries as the original per-row scanner did. The open
+/// pool supplies the duplicate verdict and requires a readable JSON array.
+fn read_pool_from_stdin(pool: Pool) -> Vec<Candidate> {
     let mut buf = String::new();
     if std::io::stdin().read_to_string(&mut buf).is_err() {
         eprintln!("duplicate-scan: could not read the candidate pool from stdin");
@@ -639,7 +636,7 @@ fn read_pool_from_stdin() -> Vec<Candidate> {
     }
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut unparsed = false;
-    if !buf.trim().is_empty() {
+    if pool == Pool::OpenIssues || !buf.trim().is_empty() {
         match serde_json::from_str::<Vec<serde_json::Value>>(&buf) {
             Ok(values) => {
                 for v in values {
@@ -648,6 +645,10 @@ fn read_pool_from_stdin() -> Vec<Candidate> {
                         Err(_) => unparsed = true,
                     }
                 }
+            }
+            Err(err) if pool == Pool::OpenIssues => {
+                eprintln!("duplicate-scan: unreadable open-issues listing: {err}");
+                std::process::exit(2);
             }
             Err(_) => unparsed = true,
         }
@@ -691,7 +692,7 @@ impl DuplicateScanArgs {
     pub fn run(self) -> Result<()> {
         let candidates = match self.closed_window_days {
             Some(days) => self.closed_window_pool(days),
-            None => read_pool_from_stdin(),
+            None => read_pool_from_stdin(self.pool),
         };
 
         let (title, body) = duplicate_text(self.pool, &self.title, &self.body);

@@ -3005,9 +3005,9 @@ fn invoke_with_collision_probe<R: RoleInvocationRunner + ?Sized>(
 ) -> invocation::InvocationOutcome {
     crate::role_collision::probe_before_tick(root, role, interval);
     crate::role_collision::record_run_started(root, role, chrono::Utc::now());
-    let outcome = runner.invoke(role, prompt);
+    let invocation = invocation::InvocationOutcome::invoke(runner, role, prompt);
     crate::role_collision::record_run_finished(root, role, chrono::Utc::now());
-    invocation::InvocationOutcome::capture(outcome, runner)
+    invocation
 }
 
 /// Run one idle-triggered role tick on the blocking thread and close its

@@ -52,6 +52,9 @@ struct Fake {
     head_by_read: Vec<&'static str>,
     /// The heads [`Forge::pushed_head`] reported, in order.
     confirmed: Vec<String>,
+    /// `(read, label)`: that read (1-based) still lists `label` although its
+    /// removal has landed — the forge's read lagging its own DELETE (#17555).
+    lagging_reads: Vec<(usize, &'static str)>,
     grant_receipt: Option<Result<(), String>>,
     reads: usize,
     reads_fail_from: Option<usize>,
@@ -98,10 +101,13 @@ impl Forge for Fake {
         } else {
             self.head_by_read.remove(0).to_string()
         };
-        Some(Snapshot {
-            labels: self.labels.clone(),
-            head_sha,
-        })
+        let mut labels = self.labels.clone();
+        for (_, label) in self.lagging_reads.iter().filter(|(n, _)| *n == self.reads) {
+            if !labels.iter().any(|l| l == label) {
+                labels.push((*label).to_string());
+            }
+        }
+        Some(Snapshot { labels, head_sha })
     }
     fn record_grant_head(&mut self, head: &str) -> Result<(), String> {
         if let Some(result) = &self.grant_receipt {
@@ -376,11 +382,13 @@ fn incident_sequence_guard_requeues_judge_approves_then_doctor_hands_back() {
 fn a_verdict_landing_during_the_write_withdraws_the_own_add() {
     let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
     f.after_add = vec!["loom:pr"];
-    let out = run(&mut f, PUSHED);
-    assert_eq!(out, Outcome::Raced(vec!["loom:pr".into()]));
+    let (outcomes, record) = doctor_record(&mut f, 1);
+    assert_eq!(outcomes, vec![Outcome::Raced(vec!["loom:pr".into()])]);
     assert_eq!(f.sorted(), names(&["loom:pr"]));
     assert_eq!(f.writes().last().copied(), Some(format!("remove {QUEUE}").as_str()));
-    assert_eq!(out.render().1, EXIT_RACED);
+    assert_eq!(outcomes[0].render().1, EXIT_RACED);
+    assert_eq!(record.step.head_sha.as_deref(), Some(PUSHED));
+    assert!(!record.applied);
 }
 
 #[test]
@@ -933,10 +941,13 @@ fn records_a_new_same_sha_rejection_landing_mid_hand_back_races() {
     )]);
     f.comment_after_changes_removal =
         Some(rejection("2026-11-16T12:30:00Z", "2026-11-16T12:30:00Z", PUSHED));
-    let out = run(&mut f, PUSHED);
-    assert_eq!(out, Outcome::Raced(vec![CHANGES.into()]));
+    let (outcomes, record) = doctor_record(&mut f, 1);
+    assert_eq!(outcomes, vec![Outcome::Raced(vec![CHANGES.into()])]);
     assert_eq!(f.sorted(), names(&[CHANGES]), "the new rejection's label is back");
-    assert_eq!(out.render().1, EXIT_RACED);
+    assert_eq!(outcomes[0].render().1, EXIT_RACED);
+    assert_eq!(row(&record), FIXED);
+    assert_eq!(record.step.head_sha, None);
+    assert!(!record.applied);
 }
 
 /// A same-sha rejection written during the claim is never removed at all.
@@ -1080,17 +1091,190 @@ fn no_pushed_head_is_reported_when_the_head_was_not_confirmed_or_nothing_held() 
 }
 
 /// A head the re-read confirmed on a hand-back that then did not hold: the
-/// forge is told the head (it was), and the `Failed` outcome alone keeps it
-/// out of the journal.
+/// forge is told the head (it was), and the `Failed` outcome keeps it from
+/// being journaled as a hand-back that held (#17555: it is journaled as
+/// `handback_failed`).
 #[test]
-fn a_confirmed_head_on_a_failed_hand_back_is_not_at_the_pushed_head() {
+fn a_failed_verification_can_confirm_the_pushed_head() {
     let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
     f.after_add = vec!["loom:pr"];
     f.fail_remove = vec![CLAIM];
     let out = run(&mut f, PUSHED);
     assert!(matches!(out, Outcome::Failed(_)), "{out:?}");
     assert_eq!(f.confirmed, vec![PUSHED], "the re-read did confirm the head");
-    assert!(!out.at_pushed_head());
+}
+
+// --- the step's record (#17555): hand-back -> journal -> `doctor_step_v1` ------
+
+/// The record one Doctor step on PR 77 ends with after `calls` hand-backs on
+/// `f`, wired the way production wires them: each call is its own process,
+/// so only that call's confirmed head reaches the verb's journal write; the
+/// journal opens with the claim the agent `gh` front saw; and the session's
+/// last line is `class=verdict reason=fixed`. Returns the outcomes too.
+fn doctor_record(
+    f: &mut Fake,
+    calls: usize,
+) -> (Vec<Outcome>, crate::telemetry::kinds::pass::PassVerdictRecord) {
+    use crate::observability::pick_journal::{self, Journal, JournalEntry};
+    use crate::observability::step_verdict::{self, refusals::RefusalStore};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    pick_journal::set_test_journal(Some(path.clone()));
+    let mut outcomes = Vec::new();
+    for _ in 0..calls {
+        let seen = f.confirmed.len();
+        let out = run(f, PUSHED);
+        let confirmed = f.confirmed[seen..].last().cloned();
+        crate::cli::forge_verdict_cmd::journal_handback(77, &out, confirmed.as_deref(), false);
+        outcomes.push(out);
+    }
+    pick_journal::set_test_journal(None);
+    let mut entries = vec![JournalEntry::Act {
+        at: Utc::now(),
+        number: 77,
+        action: "claimed".to_string(),
+    }];
+    entries.extend(pick_journal::parse(&std::fs::read_to_string(&path).unwrap_or_default()));
+    let journal = Journal {
+        entries,
+        front_expected: true,
+        read: true,
+    };
+    let source = step_verdict::Source::Step(step_verdict::StepSource {
+        sweep_id: "step-doctor-77-1".to_string(),
+        step: crate::step_role::StepRole::Doctor,
+        item: 77,
+        log_text: Some(
+            "LOOM_STEP_OUTCOME role=doctor target=77 class=verdict reason=fixed\n".to_string(),
+        ),
+        hold_auth_before: None,
+    });
+    let ctx = step_verdict::Context {
+        role: "doctor",
+        repo: "acme/app",
+        host: "host-a",
+        now: Utc::now(),
+    };
+    let mut records =
+        step_verdict::records_for(&ctx, &source, Some(&journal), &mut RefusalStore::default());
+    assert_eq!(records.len(), 1, "{records:?}");
+    (outcomes, records.remove(0))
+}
+
+/// `(class, reason, ledger_class, ledger_reason)` of a record.
+fn row(r: &crate::telemetry::kinds::pass::PassVerdictRecord) -> [Option<&str>; 4] {
+    [
+        r.step.class.as_deref(),
+        r.reason.as_deref(),
+        r.step.ledger_class.as_deref(),
+        r.step.ledger_reason.as_deref(),
+    ]
+}
+
+const FIXED: [Option<&str>; 4] = [
+    Some("verdict"),
+    Some("fixed_pushed"),
+    Some("verdict"),
+    Some("fixed"),
+];
+
+/// The incident in #17555. Every write of the first hand-back lands; its
+/// verifying re-read is at the pushed head and still lists the claim, so it
+/// answers `FAILED ... still carries loom:treating`. The retry the role
+/// prescribes finds the claim gone and answers `CLAIM-LOST` before any head
+/// check. The step still ends `fixed`, and its record must name the pushed
+/// head: the first call confirmed it, and nothing after it can.
+#[test]
+fn a_hand_back_that_landed_behind_a_lagging_re_read_still_names_the_repaired_head() {
+    let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
+    f.lagging_reads = vec![(2, CLAIM)];
+    let (outcomes, record) = doctor_record(&mut f, 2);
+    assert_eq!(
+        outcomes,
+        vec![
+            Outcome::Failed(format!("the hand-back did not hold: still carries {CLAIM}")),
+            Outcome::ClaimLost,
+        ]
+    );
+    assert_eq!(outcomes[0].render().1, EXIT_FAILED, "the failure is still the answer");
+    assert_eq!(f.sorted(), names(&[QUEUE]), "every write of the first call landed");
+    assert_eq!(
+        f.writes(),
+        vec![
+            format!("add {QUEUE}"),
+            format!("remove {CHANGES}"),
+            format!("remove {CLAIM}")
+        ],
+        "the retry wrote nothing"
+    );
+    assert_eq!(f.confirmed, vec![PUSHED], "and confirmed no head of its own");
+    assert_eq!(row(&record), FIXED);
+    assert_eq!(record.step.head_sha.as_deref(), Some(PUSHED));
+    assert_eq!(PUSHED.len(), 40);
+    assert!(!record.applied, "no hand-back held by the verb's own account");
+}
+
+/// The no-push case, separately (#13936): a same-SHA hand-back that held
+/// names no head and says it held, which is what tells its record from one
+/// with no hand-back behind it. The same lag on it leaves neither: nothing
+/// was pushed, and by the verb's account nothing held.
+#[test]
+fn a_same_sha_hand_back_record_names_no_head_and_says_whether_it_held() {
+    let same_sha = || {
+        let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
+        f.rejected = Some(true);
+        f.precedes_claim = Some(true);
+        f
+    };
+    let (outcomes, record) = doctor_record(&mut same_sha(), 1);
+    assert_eq!(outcomes, vec![Outcome::HandedBack]);
+    assert_eq!(row(&record), FIXED);
+    assert_eq!(record.step.head_sha, None, "no push, no repaired head");
+    assert!(record.applied, "the hand-back held");
+
+    let mut f = same_sha();
+    f.lagging_reads = vec![(2, CLAIM)];
+    let (outcomes, record) = doctor_record(&mut f, 2);
+    assert!(matches!(outcomes[0], Outcome::Failed(_)), "{outcomes:?}");
+    assert_eq!(outcomes[1], Outcome::ClaimLost);
+    assert!(f.confirmed.is_empty());
+    assert_eq!(row(&record), FIXED);
+    assert_eq!(record.step.head_sha, None);
+    assert!(!record.applied);
+}
+
+/// The two ends of the same table: a pushed hand-back that held is linked
+/// and applied, and a step that ran no hand-back at all still reads
+/// `verdict` / `fixed` to the ledger, on its claim write alone.
+#[test]
+fn a_held_hand_back_is_applied_and_a_claim_alone_still_reads_as_a_ledger_verdict() {
+    let (outcomes, record) = doctor_record(&mut Fake::new(&[CHANGES, CLAIM], PUSHED), 1);
+    assert_eq!(outcomes, vec![Outcome::HandedBack]);
+    assert_eq!(row(&record), FIXED);
+    assert_eq!(record.step.head_sha.as_deref(), Some(PUSHED));
+    assert!(record.applied);
+
+    let (outcomes, record) = doctor_record(&mut Fake::new(&[CHANGES, CLAIM], PUSHED), 0);
+    assert!(outcomes.is_empty());
+    assert_eq!(row(&record), FIXED, "the claim is the only write on the PR");
+    assert_eq!(record.step.head_sha, None);
+    assert!(!record.applied);
+}
+
+/// The existing confirmed-head-on-failure fixture, read through to the
+/// record: a hand-back that genuinely did not hold (a verdict raced it and
+/// the claim's removal failed) still pushed its commit, so the record names
+/// the head, and nothing says the hand-back held.
+#[test]
+fn a_hand_back_that_did_not_hold_names_the_head_and_is_not_applied() {
+    let mut f = Fake::new(&[CHANGES, CLAIM], PUSHED);
+    f.after_add = vec!["loom:pr"];
+    f.fail_remove = vec![CLAIM];
+    let (outcomes, record) = doctor_record(&mut f, 1);
+    assert!(matches!(outcomes[0], Outcome::Failed(_)), "{outcomes:?}");
+    assert!(f.labels.iter().any(|l| l == CLAIM), "the claim is stuck");
+    assert_eq!(record.step.head_sha.as_deref(), Some(PUSHED));
+    assert!(!record.applied);
 }
 
 /// #13936: a same-SHA hand-back pushed nothing, so there is no repaired head
@@ -1109,30 +1293,6 @@ fn a_same_sha_hand_back_reports_no_pushed_head() {
     )]);
     assert_eq!(run(&mut f, PUSHED), Outcome::HandedBack);
     assert!(f.confirmed.is_empty());
-}
-
-/// The outcomes that journal a head, and the ones that never do.
-#[test]
-fn only_the_outcomes_past_the_head_check_are_at_the_pushed_head() {
-    for at in [
-        Outcome::HandedBack,
-        Outcome::HeldReview,
-        Outcome::AlreadyAdvanced(vec![QUEUE.into()]),
-        Outcome::Raced(vec!["loom:pr".into()]),
-    ] {
-        assert!(at.at_pushed_head(), "{at:?}");
-    }
-    let io = std::io::Error::other("read-only");
-    for not in [
-        Outcome::NoHeldReview,
-        Outcome::ClaimLost,
-        Outcome::HeadMoved(PUSHED.into()),
-        Outcome::Failed("x".into()),
-        lock_held_outcome(7, Some(std::time::Duration::from_secs(41)), std::time::Duration::ZERO),
-        lock_unavailable_outcome(7, std::path::Path::new("/x"), &io),
-    ] {
-        assert!(!not.at_pushed_head(), "{not:?}");
-    }
 }
 
 #[test]

@@ -285,7 +285,12 @@ fn journal_writes_inside_the_container_land_in_the_hosts_file() {
     pick_journal::record_review(31, HEAD);
     pick_journal::record_ci_refusal(31, "ci_red", Some(HEAD));
     pick_journal::record_verdict(31, "approved", Some(HEAD));
-    pick_journal::record_handback(7, HEAD);
+    crate::cli::forge_verdict_cmd::journal_handback(
+        7,
+        &crate::doctor_handback::Outcome::HandedBack,
+        Some(HEAD),
+        false,
+    );
     pick_journal::set_test_journal(None);
     assert!(!host.exists(), "nothing of the container's has reached the host yet");
 
@@ -330,7 +335,10 @@ fn journal_writes_inside_the_container_land_in_the_hosts_file() {
         "{entries:?}"
     );
     assert!(wrote(2, 31, "approved", pick_journal::VERDICT_LABELS_BY), "{entries:?}");
-    assert!(wrote(3, 7, "handed_back", pick_journal::DOCTOR_HANDBACK_BY), "{entries:?}");
+    assert!(
+        wrote(3, 7, "handback_succeeded", pick_journal::DOCTOR_HANDBACK_BY),
+        "{entries:?}"
+    );
     assert_eq!(entries.len(), 4);
 
     // The host's step end, on the relayed file alone.
