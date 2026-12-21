@@ -8,8 +8,8 @@
 # and until #17553 <key> was the guard's raw title + body hash. GitHub rewrites
 # a `- [ ] #N` task-list entry to `- [x] #N` when #N closes (and back when it
 # reopens), so a task-list epic's raw hash moved with every child event and
-# each move bought one more note: eight stand-down notes on
-# 2AMLogic/gf180-parasynth#282, none of them after an edit.
+# each move bought one more note: eight stand-down notes on one downstream
+# task-list epic, none of them after an edit.
 #
 # WHAT THIS SUITE DOES
 #
@@ -27,6 +27,9 @@
 #   4. AC 4 -- the rejection hash stays raw at both of its sites.
 #   5. AC 5 -- a body noted under the old raw-hash marker is not re-noted.
 #   6. AC 8 -- §0.5b and the §0.5c table say which entries the key ignores.
+#   7. A fenced example is text: editing it moves the key, a real flip does not.
+#   8. The key is derived in a shell the guard never ran in, and a key that
+#      cannot be derived ends the pass with nothing matched or posted.
 #
 # The fixed vectors in Test 4 are sha256 values, so this suite needs sha256sum
 # or shasum (the guard's own `cksum` last resort is not sha256 and would not
@@ -183,6 +186,37 @@ standdown_pass() { # <title> <body> <comments, gh issue view shape>
     fi
 }
 
+# The same pass in a FRESH shell that never ran the guard: only the guard's
+# $BODY_HASH value is carried across (as an agent running each block in its own
+# Bash call would), never its `_sha256` function. PATH is $3 when given.
+standdown_pass_fresh() { # <title> <body> <comments> [PATH]
+    local title="$1" body="$2" comments="$3" path="${4:-$PATH}" raw
+    raw="$(guard_body_hash "$title" "$body")"
+    standdown_pass_raw "$title" "$body" "$comments" "$raw" "$path"
+}
+
+# As standdown_pass_fresh, with the carried $BODY_HASH given explicitly.
+standdown_pass_raw() { # <title> <body> <comments> <BODY_HASH> [PATH]
+    local title="$1" body="$2" comments="$3" raw="$4" path="${5:-$PATH}" json
+    PASS_OUT=""; POSTED_BODY=""
+    : >"$WORK/post.log"; rm -f "$WORK/posted.txt"
+    json="$(jq -nc --arg t "$title" --arg b "$body" --argjson c "$comments" '{title:$t, body:$b, comments:$c}')"
+    ( cd "$WORK" && \
+      PATH="$path" EPIC_NUMBER=282 EPIC_JSON="$json" BODY_HASH="$raw" \
+      EPIC_CHILD_SOURCES=task-list EPIC_CHILD_STRONG_OPEN=8 EPIC_CHILD_STRONG_CLOSED=0 \
+      IS_TRACKING_UMBRELLA=yes DEFAULT_BRANCH=main \
+      LOOM_TEST_POSTED="$WORK/posted.txt" LOOM_TEST_POST_LOG="$WORK/post.log" \
+      "$BASH" -c 'source "$1"' _ "$STANDDOWN_BLOCK" \
+      >"$WORK/pass.out" 2>&1 )
+    PASS_OUT="$(cat "$WORK/pass.out" 2>/dev/null)"
+    if [[ -s "$WORK/post.log" ]]; then
+        POSTED=yes
+        POSTED_BODY="$(cat "$WORK/posted.txt" 2>/dev/null)"
+    else
+        POSTED=no
+    fi
+}
+
 # The umbrella marker on the note a FIRST pass posts for this body. A pass
 # that posts nothing yields a value unique to the body, so a broken block can
 # never read as "same marker" for two different bodies.
@@ -202,7 +236,7 @@ noted() { # <marker line>
 
 # --- fixtures --------------------------------------------------------------
 #
-# The gf180-parasynth#282 shape, shrunk: a line of prose, then task-list
+# A task-list tracking epic, shrunk: a line of prose, then task-list
 # entries in every form discovery reads (`-` and `*`, with and without
 # indentation, and no space after the box) plus a `+` bullet and a full issue
 # URL, which discovery does not read but GitHub rewrites the same way.
@@ -361,6 +395,78 @@ assert_contains "$SD_05B" 'checked state of a task-list' \
 assert_contains "$SD_05C" 'task-list child closes or reopens' \
     "the §0.5c table carries the child close/reopen row"
 assert_contains "$SD_05C" 'as unchecked' "   ...and says the key reads those boxes as unchecked"
+
+# --- Test 7: fenced examples ------------------------------------------------
+echo ""
+echo "Test 7: a fenced example is text; only real task-list boxes are ignored"
+
+# One real task-list child, then an example under a code fence. GitHub never
+# ticks a box inside a fence, so a changed fenced box is an author's edit.
+fenced_body() { # <real box> <fenced box> [fence]
+    local fence="${3:-\`\`\`}"
+    printf 'Spec.\n\n- [%s] #158\n\nExpected output:\n\n%stext\n- [%s] ship\n%s\n' \
+        "$1" "$fence" "$2" "$fence"
+}
+F_TITLE="Specification"
+M_F_BASE="$(umbrella_marker_of "$F_TITLE" "$(fenced_body ' ' ' ')"$'\n')"
+if [[ "$M_F_BASE" =~ $MARKER_RE ]]; then
+    pass "a fenced-example body posts a well-formed umbrella marker"
+else
+    fail "a fenced-example body did not post a well-formed umbrella marker (got '$M_F_BASE')"
+fi
+differs "$(umbrella_marker_of "$F_TITLE" "$(fenced_body ' ' 'x')"$'\n')" "$M_F_BASE" \
+    "editing only the fenced example (\`\`\` fence, [ ] -> [x]) yields a different marker"
+differs "$(umbrella_marker_of "$F_TITLE" "$(fenced_body ' ' 'x' '~~~')"$'\n')" \
+    "$(umbrella_marker_of "$F_TITLE" "$(fenced_body ' ' ' ' '~~~')"$'\n')" \
+    "editing only the fenced example (~~~ fence) yields a different marker"
+assert_eq "$M_F_BASE" "$(umbrella_marker_of "$F_TITLE" "$(fenced_body 'x' ' ')"$'\n')" \
+    "a real checkbox flip (#158 closes) beside the fenced example keeps the marker"
+standdown_pass "$F_TITLE" "$(fenced_body ' ' 'x')"$'\n' "$(noted "$M_F_BASE")"
+assert_eq "yes" "$POSTED" "a body noted before the fenced example changed gets one fresh note"
+# A real box AFTER the fence is still normalised (the fence closed).
+AFTER_OPEN="$(fenced_body ' ' ' ')"$'\n- [ ] #160\n'
+AFTER_TICK="$(fenced_body ' ' ' ')"$'\n- [x] #160\n'
+assert_eq "$(umbrella_marker_of "$F_TITLE" "$AFTER_OPEN")" "$(umbrella_marker_of "$F_TITLE" "$AFTER_TICK")" \
+    "a real task-list box after the closed fence is still read as unchecked"
+# A ~~~ line inside a backtick fence does not close it.
+MIXED_A=$'Spec.\n\n```text\n~~~\n- [ ] ship\n```\n'
+MIXED_B=$'Spec.\n\n```text\n~~~\n- [x] ship\n```\n'
+differs "$(umbrella_marker_of "$F_TITLE" "$MIXED_A")" "$(umbrella_marker_of "$F_TITLE" "$MIXED_B")" \
+    "a ~~~ line inside a backtick fence does not end the fence"
+
+# --- Test 8: separate shells and an underivable key ------------------------
+echo ""
+echo "Test 8: the key is derived without the guard's shell; no key, no marker"
+
+standdown_pass_fresh "$TITLE" "$BODY_OPEN" '[]'
+assert_eq "yes" "$POSTED" "a fresh shell that never ran the guard posts the first note"
+assert_eq "$M_OPEN" "$(head -n 1 <<<"$POSTED_BODY")" \
+    "...carrying the same well-formed umbrella marker as the one-shell pass"
+assert_not_contains "$PASS_OUT" "command not found" "...with no missing command on the way"
+standdown_pass_fresh "$TITLE" "$BODY_CLOSED" "$(noted "$M_OPEN")"
+assert_eq "no" "$POSTED" "a fresh shell, child closed, already noted: no note"
+assert_contains "$PASS_OUT" "standing down silently" "...as a stand-down"
+
+# A PATH with no sha256sum, shasum or cksum: only what the block and the stub
+# need besides a hasher.
+NOHASH_BIN="$FIXTURE_DIR/nohash-bin"
+mkdir -p "$NOHASH_BIN"
+for tool in jq awk bash env; do
+    ln -s "$(command -v "$tool")" "$NOHASH_BIN/$tool"
+done
+STRAY_EMPTY="$(noted '<!-- champion:epic-tracking-umbrella:body- -->')"
+standdown_pass_raw "$TITLE" "$BODY_OPEN" '[]' "$(guard_body_hash "$TITLE" "$BODY_OPEN")" "$NOHASH_BIN"
+assert_eq "no" "$POSTED" "no hash tool: no note is posted (never a 'body-' marker)"
+assert_contains "$PASS_OUT" "could not derive the tracking-umbrella key" "...and the pass says why it ended"
+standdown_pass_raw "$TITLE" "$BODY_OPEN" "$STRAY_EMPTY" "$(guard_body_hash "$TITLE" "$BODY_OPEN")" "$NOHASH_BIN"
+assert_not_contains "$PASS_OUT" "standing down silently" \
+    "no hash tool: an earlier empty-key marker is never matched"
+standdown_pass_raw "$TITLE" "$BODY_OPEN" "$STRAY_EMPTY" ""
+assert_eq "no" "$POSTED" "an empty carried \$BODY_HASH: no note is posted"
+assert_contains "$PASS_OUT" "could not derive the tracking-umbrella key" \
+    "...and the empty raw marker is never matched against the earlier empty-key note"
+standdown_pass_raw "$TITLE" "$BODY_OPEN" '[]' "not-a-hash"
+assert_eq "no" "$POSTED" "a malformed carried \$BODY_HASH: no note is posted"
 
 # ---------------------------------------------------------------------------
 echo ""

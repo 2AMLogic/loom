@@ -24,8 +24,8 @@ to `- [x] #N` in the epic body when #N closes, and back when it reopens, so the
 raw hash moves with no editor involved. For the rejection marker that is left as
 is: an epic with open task-list children stands down in Step 0.5 before the skip
 and escalate branches commit, and no instance has been observed. Step 0.5's own
-key therefore hashes the body with every task-list checkbox read as unchecked
-(`champion-epic-standdown.md` §0.5b). Do not "fix" `BODY_HASH` here to match: a
+key therefore hashes the body with every task-list checkbox outside a code
+fence read as unchecked (`champion-epic-standdown.md` §0.5b). Do not "fix" `BODY_HASH` here to match: a
 normalised rejection hash would stop matching the markers already posted on
 live rejected epics. `test-champion-epic-umbrella-hash-normalization.sh` pins
 both halves.
