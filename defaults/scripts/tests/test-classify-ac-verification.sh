@@ -881,6 +881,48 @@ PATH="$WORK_DIR/failing-tools:$PATH" run_classify "## Acceptance Criteria
 assert_eq "1" "$CAP_RC" "a failed evidence lookup exits 1 instead of reporting no marker"
 assert_eq "" "$CAP_OUT" "an evidence-processing failure produces no partial report"
 
+# -------- Test 37: verb phrases keep their inflections past the trailing boundary --------
+echo "Test 37: inflected verb phrases still hold; longer words still do not"
+# The four #17511 review rows matched at the pre-#17510 base (leading-only
+# boundary) and must keep holding; the rest cover the remaining forms of every
+# verb phrase in the vocabulary.
+while IFS='|' read -r expected_phrase criterion; do
+    run_classify "## Acceptance Criteria
+
+- [ ] $criterion"
+    assert_eq "12" "$CAP_RC" "inflected verb phrase holds: $criterion"
+    assert_eq "$expected_phrase"$'\t'"$criterion" "$CAP_OUT" "reports '$expected_phrase': $criterion"
+done <<'ROWS'
+manually confirm|Delivery is manually confirmed after merge.
+manually confirm|The operator manually confirming delivery on staging.
+manually confirm|The operator manually confirms delivery on staging.
+manually verify|The operator is manually verifying the deploy after merge.
+manually verify|The deploy is manually verified after merge.
+manually verify|The operator manually verifies the deploy after merge.
+verify manually|The deploy is verified manually after merge.
+verify manually|The operator is verifying manually after merge.
+live run|Confirmed during live running of the service.
+scheduled run|The canary is checked during scheduled running of the job.
+real run|The banner is checked during real running of the service.
+observe over|The operator is observing over a week that no drift appears.
+ROWS
+
+# The trailing boundary still rejects longer words; `running` is accepted only
+# as the whole word.
+for criterion in \
+    'The live runner image is built by CI.' \
+    'The scheduled runtime config is covered by a unit test.' \
+    'The real runners are provisioned by CI.' \
+    'The next runnable job is picked by the scheduler unit test.' \
+    'A manually confirmable flag is parsed by the CLI.' \
+    'The cron runningtotal field is covered by a unit test.'; do
+    run_classify "## Acceptance Criteria
+
+- [ ] $criterion"
+    assert_eq "0" "$CAP_RC" "a longer word is not an inflection: $criterion"
+    assert_eq "" "$CAP_OUT" "nothing is reported: $criterion"
+done
+
 # -------- Summary --------
 echo ""
 echo "Results: $TESTS_PASSED/$TESTS_RUN passed"

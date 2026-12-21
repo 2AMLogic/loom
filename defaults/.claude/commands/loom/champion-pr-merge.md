@@ -4084,8 +4084,11 @@ requires **out-of-band verification** when it contains one of these
 instruction-shaped fragments (case-insensitive, with a word boundary on **both**
 sides inside the joined criterion — `Production run:` and `(production run)`
 match but `reproduction run`, `Production runtime` and `the real runner` do
-not, #13900/#17510; an explicit plural keeps matching and reports its singular
-phrase, so `on the next real runs` reports `real run`; the script's
+not, #13900/#17510; a listed inflection keeps matching and reports the
+vocabulary phrase: a plural `s` (`on the next real runs` reports `real run`),
+`running` for the `… run` phrases (`live running`, never `live runner`), and
+the verb forms of `manually confirm`, `manually verify`, `verify manually` and
+`observe over` (`manually confirmed`, `manually verifying`); the script's
 `OUT_OF_BAND_PHRASES` array, matched in declared order so the
 reported phrase is deterministic). Everything else is CI-checkable.
 

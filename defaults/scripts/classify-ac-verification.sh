@@ -109,9 +109,11 @@ show_help() {
 # run" do NOT match 'production run' (#13900), and neither does the phrase
 # inside a longer word -- "Production runtime", "the real runner" (#17510) --
 # while "production run" at item start, "Production run:" and "(production
-# run)" still do. The one accepted extension past the phrase is an explicit
-# plural: the final word may carry a trailing `s` (`next runs`, `real pages`,
-# `on real runs`), reported under the singular phrase. `_` is a boundary
+# run)" still do. The accepted extensions past the phrase are its listed
+# inflections (_ac_phrase_inflected_re): a plural `s` for a noun phrase
+# (`next runs`, `real pages`, `on real runs`), and the verb forms of a verb
+# phrase (`manually confirmed`, `manually verifying`, `live running`), each
+# reported under the vocabulary phrase. `_` is a boundary
 # character, not an excluded one: a phrase in underscore emphasis (`_next
 # run_`) matches (#14004), and so does one after a snake_case identifier
 # (`nightly_live run` -- accepted edge, #14004). Grouped by the three failure
@@ -205,10 +207,36 @@ AC_REPORTED_WORDING_RE='("[^"]*"|`[^`]*`|the scheduled run (proposes|opens) (man
 # shellcheck disable=SC2016 # the backticks delimit Markdown code spans
 AC_AUDIT_COMMENT_RE='^(the merge path |`[a-z0-9_./-]+\.rs` exposes repeatable `--[^`]+`, prints `[^`]+` naming the flag\(s\) and overridden context\(s\), and )?posts the audit comment on real runs\.?$'
 
+# The inflections a vocabulary phrase accepts before its trailing word
+# boundary. The boundary stops a phrase matching inside a longer word, so each
+# accepted inflection is listed: a noun phrase takes its plural `s`; a verb
+# phrase takes its whole verb paradigm, because the pre-#17510 leading-only
+# match caught `manually confirmed`, `manually verifying` and `live running`,
+# and losing them would close an issue with a genuine manual step (#17511).
+#   - `... run` phrases: `runs`, `running` (`Confirmed during live running of
+#     the service`). Only the whole word `running`: `runner`, `runners` and
+#     `runtime` still fail the trailing boundary.
+#   - `manually confirm`: `confirms`, `confirmed`, `confirming`.
+#   - `manually verify` / `verify manually`: `verifies`, `verified`,
+#     `verifying`.
+#   - `observe over`: `observes`, `observing` (`observed over` is its own entry).
+# Print the regex fragment; the phrase itself has no regex metacharacters.
+_ac_phrase_inflected_re() {
+    local phrase="$1"
+    case "$phrase" in
+        *' run') printf '%s' "${phrase}(s|ning)?" ;;
+        'manually confirm') printf '%s' "${phrase}(s|ed|ing)?" ;;
+        'manually verify') printf '%s' 'manually verif(y|ies|ied|ying)' ;;
+        'verify manually') printf '%s' 'verif(y|ies|ied|ying) manually' ;;
+        'observe over') printf '%s' 'observ(e|es|ing) over' ;;
+        *) printf '%s' "${phrase}s?" ;;
+    esac
+}
+
 # Print the first matching phrase in vocabulary order. Return 0 on match,
 # 1 on no match, and 2 on a processing error.
 _ac_out_of_band_phrase_match() {
-    local item="$1" phrase lower_item norm scan
+    local item="$1" phrase phrase_re lower_item norm scan
     lower_item="$(printf '%s' "$item" | tr '[:upper:]' '[:lower:]')" || return 2
     norm="$(printf '%s' "$lower_item" | tr -d '`*_')" || return 2
     if [[ "$norm" =~ $OUT_OF_BAND_NONE_RE || "$norm" =~ $OUT_OF_BAND_NONE_BARE_RE ]]; then
@@ -219,7 +247,8 @@ _ac_out_of_band_phrase_match() {
         scan="${lower_item%real runs*}"
     fi
     for phrase in "${OUT_OF_BAND_PHRASES[@]}"; do
-        if [[ "$scan" =~ (^|[^a-z0-9])${phrase}s?([^a-z0-9]|$) ]]; then
+        phrase_re="$(_ac_phrase_inflected_re "$phrase")" || return 2
+        if [[ "$scan" =~ (^|[^a-z0-9])${phrase_re}([^a-z0-9]|$) ]]; then
             printf '%s' "$phrase" || return 2
             return 0
         fi
