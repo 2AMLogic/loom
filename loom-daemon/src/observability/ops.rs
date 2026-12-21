@@ -253,6 +253,26 @@ pub fn emit_record(record: TelemetryRecord) {
     }
 }
 
+/// Offer a persisted event to the durable queue. Keep its original timestamp
+/// so replay after a crash has the same record identity. A process without
+/// an exporter leaves ownership with the caller's outbox.
+pub(crate) fn offer_record_durable(
+    record: TelemetryRecord,
+    at: chrono::DateTime<Utc>,
+) -> std::io::Result<bool> {
+    #[cfg(test)]
+    let Some(record) = capture::record(record) else {
+        return Ok(true);
+    };
+    let Some(sink) = global_ops_sink() else {
+        return Ok(false);
+    };
+    let mut envelope = TelemetryEnvelope::new(sink.host_id.clone(), record);
+    envelope.emitted_at = at;
+    sink.queue.offer_durable(envelope)?;
+    Ok(true)
+}
+
 /// [`emit_record`] joined to the trace `context` (#11858); a test capture
 /// records the record alone.
 pub fn emit_record_in(

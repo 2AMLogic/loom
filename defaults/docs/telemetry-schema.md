@@ -4961,11 +4961,12 @@ the auto-merge record #16708 asked for — repository, PR and landed SHA — and
 the revert record linked back to it. OTLP-only; a record whose provenance
 does not validate is not exported.
 
-**At most one record per event per watch.** The producer writes a `seen/`
-marker under the workspace's `.loom/state/main-ci-watch/` with `create_new`
-before it emits, so a replayed tick or a daemon restart never exports a
-second record for the same event. **No forge call is added**: everything is
-already on the watch record.
+The watch saves the event payload and its transition in one atomic write.
+It retains the payload until an exporter queue accepts it durably. A crash
+between enqueue and acknowledgement can replay the same event. Use
+`loom.fact_id` to count each landing or revert once. Its identity includes
+the repository, PR, admitted head, landed SHA and event. A tick without an
+exporter leaves the event pending for the daemon.
 
 | Field | Type | Notes |
 |---|---|---|
@@ -5004,10 +5005,9 @@ ORDER BY timestamp
 **Zero rows on a host with no protected merges is expected**, so the kind is
 exempt from the export-silence watch (`kind_silence.rs`). **Limits.** The
 record covers only merges Champion registered before merging
-(`loom-daemon main-ci-watch register`): a protected merge that landed at
-another head than its registration is recorded once, as `unresolved` with
-reason `landed_head_mismatch`, and an ordinary merge has no record at all —
-a red `main` it explains is the main-health gate's to surface. The watch
+(`loom-daemon main-ci-watch register`). A head or destination mismatch is
+surfaced on the PR before any landing is attributed. Events require a verified
+landing. The main-health gate covers red commits outside a registered watch. The watch
 lives in one workspace's state, so a host lost before its watch concluded
 takes the unconcluded record with it.
 

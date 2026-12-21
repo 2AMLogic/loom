@@ -636,7 +636,7 @@ pub(crate) enum ScriptPortCommand {
 impl ScriptPortCommand {
     /// Never returns: every arm exits with its subcommand's own code, which
     /// the stubs' callers branch on.
-    pub(crate) fn run(self) -> Result<()> {
+    pub(crate) async fn run(self) -> Result<()> {
         match self {
             ScriptPortCommand::PrQueue(args) => args.run(),
             ScriptPortCommand::Preflight(args) => args.run(),
@@ -705,7 +705,7 @@ impl ScriptPortCommand {
             ScriptPortCommand::ParkRecord(cmd) => {
                 cmd.run(crate::operator_decision::cli::WorkflowWriter::Gh)
             }
-            ScriptPortCommand::MainCiWatch(cmd) => cmd.run(),
+            ScriptPortCommand::MainCiWatch(cmd) => cmd.run().await,
             ScriptPortCommand::ChampionHold(cmd) => cmd.run(),
             ScriptPortCommand::CheckPointsMarker(args) => args.run(),
             ScriptPortCommand::RamScopeLimit(args) => args.run(),

@@ -186,8 +186,14 @@ mod tests {
         for key in &keys {
             assert!(
                 MAIN_CI_WATCH_LOG_ATTRIBUTE_KEYS.contains(&key.as_str())
-                    || ["loom.record_id", "loom.kind", "loom.repo", "loom.pr_number"]
-                        .contains(&key.as_str()),
+                    || [
+                        "loom.record_id",
+                        "loom.fact_id",
+                        "loom.kind",
+                        "loom.repo",
+                        "loom.pr_number"
+                    ]
+                    .contains(&key.as_str()),
                 "{key} is not allowlisted"
             );
         }

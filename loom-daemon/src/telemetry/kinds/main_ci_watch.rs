@@ -12,9 +12,8 @@
 //!
 //! # Semantics
 //!
-//! One record per event, at most three per watch, each emitted exactly once
-//! across restarts (the per-workspace `seen/` marker the producer writes
-//! first):
+//! The watch persists each event with its transition and retries until a
+//! durable queue accepts it. Replays carry the same `loom.fact_id`.
 //!
 //! - `landed` — the merge was tied to the commit it became on the default
 //!   branch. Carries the repository, the PR, the admitted head and the landed

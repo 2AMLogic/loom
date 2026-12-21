@@ -761,6 +761,24 @@ async fn handle_client(
             continue;
         }
 
+        if let Request::RegisterMainCiWatch { repo, pr, head, by } = request {
+            let fallback = fallback_root.to_path_buf();
+            let response = tokio::task::spawn_blocking(move || {
+                crate::main_ci_watch::registration::register_on_daemon(
+                    &fallback, &repo, pr, &head, &by,
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|reply| reply)
+            .unwrap_or_else(|message| Response::Error { message });
+            writer
+                .write_all(serde_json::to_string(&response)?.as_bytes())
+                .await?;
+            writer.write_all(b"\n").await?;
+            continue;
+        }
+
         // DaemonStatus (Issue #3891) is handled here rather than in the
         // synchronous `handle_request` dispatcher because it reads the per-repo
         // `health_states` halt flags, which the dispatcher does not receive.
@@ -2454,6 +2472,9 @@ fn handle_request(
 
         // Structurally unreachable: `handle_client` answers it from
         // `fallback_root` before dispatching here (#14534).
+        Request::RegisterMainCiWatch { .. } => Response::Error {
+            message: "RegisterMainCiWatch requires the daemon workspace registry".into(),
+        },
         Request::GetPrimaryWorkspaceRoot => Response::Error {
             message: "GetPrimaryWorkspaceRoot is answered by handle_client".into(),
         },

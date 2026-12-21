@@ -17,7 +17,8 @@
 //! - **Registration** (`loom-daemon main-ci-watch register --pr N --head SHA`)
 //!   is the one call Champion makes before the merge. It pins
 //!   `(repository, PR, head)` under `.loom/state/main-ci-watch/pr-<N>.json`
-//!   ([`record::Store`]) and exits 0 only once that record is on disk.
+//!   ([`record::Store`]) in the daemon's reconciled checkout. The CLI requires
+//!   the daemon's acknowledgement of that exact registration.
 //! - **The tick** ([`tick::run_pass`]) rides the claim-reconciliation pass
 //!   that already visits every registered root. For each open watch it does
 //!   one step and persists the result before doing anything that could be
@@ -37,7 +38,7 @@
 //!   mode, where the queue's own authorization requires a Judge).
 //! - **Telemetry** ([`telemetry`]) records each landed protected merge with
 //!   its repository, PR and landed SHA, and each revert linked to it,
-//!   exactly once per watch across restarts.
+//!   with a durable outbox and stable identity across restarts.
 //!
 //! # Fail direction
 //!
@@ -53,8 +54,10 @@
 
 use std::path::Path;
 
+mod evidence;
 pub mod forge;
 pub mod record;
+pub(crate) mod registration;
 pub mod revert;
 pub mod telemetry;
 pub mod tick;

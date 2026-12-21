@@ -2334,7 +2334,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             std::process::exit(script_helpers::claim::run(&cwd, command.as_deref(), &args));
         }
-        Commands::ScriptPorts(cmd) => cmd.run(),
+        Commands::ScriptPorts(cmd) => cmd.run().await,
         Commands::WorkflowLint(args) => args.run(),
         Commands::OverlapReplay { action } => action.run(),
         Commands::Lease { action } => action.run(),

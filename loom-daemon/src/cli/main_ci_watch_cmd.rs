@@ -9,7 +9,7 @@
 //! ```
 //!
 //! Exit 0 means, and only means, that a watch for `<pr>` at `<head>` is on
-//! disk in this workspace and the daemon's tick will tie it to the commit it
+//! disk in the daemon's reconciled workspace. Its tick ties it to the commit it
 //! lands as. Everything else — a usage error (clap's 2), a head that is not
 //! the PR's current head, a PR that cannot be read, a workspace that is not
 //! a GitHub checkout — exits non-zero having written nothing, so the caller
@@ -24,7 +24,7 @@
 use anyhow::Result;
 
 use crate::main_ci_watch::record::{Store, Watch};
-use crate::main_ci_watch::tick::{self, Registered};
+use crate::types::{Request, Response};
 
 /// One `main-ci-watch` verb.
 #[derive(clap::Subcommand)]
@@ -60,69 +60,64 @@ pub(crate) struct RegisterArgs {
 }
 
 impl MainCiWatchCommand {
-    pub(crate) fn run(self) -> Result<()> {
+    pub(crate) async fn run(self) -> Result<()> {
         match self {
-            MainCiWatchCommand::Register(args) => args.run(),
+            MainCiWatchCommand::Register(args) => args.run().await,
             MainCiWatchCommand::List => list(),
             MainCiWatchCommand::Tick => tick_once(),
         }
     }
 }
 
-/// The workspace root a registration belongs to: the canonical main
-/// checkout, never a linked worktree, so the daemon's tick — which visits
-/// registered roots — reads what a role running in a worktree wrote.
+/// The calling checkout's identity for registration, or its store for local
+/// inspection and manual reconciliation.
 fn workspace_root() -> std::path::PathBuf {
     crate::forge_cmd::canonical_repo_root(None)
 }
 
 impl RegisterArgs {
-    /// Never returns: exits with the command's own code.
-    fn run(self) -> Result<()> {
-        let root = workspace_root();
-        let gh_bin = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
-        let Some(mut forge) = crate::main_ci_watch::forge::GhForge::resolve(&gh_bin, &root) else {
-            eprintln!(
-                "LOOM-MAIN-CI-WATCH REFUSED reason=no_github_repository root={} — the watch \
-                 needs a GitHub checkout whose repository can be named",
-                root.display()
-            );
-            std::process::exit(1);
+    async fn run(self) -> Result<()> {
+        self.run_at(&workspace_root(), &super::common::resolve_socket_path()?)
+            .await
+    }
+
+    async fn run_at(self, root: &std::path::Path, socket: &std::path::Path) -> Result<()> {
+        use super::common::{query_daemon_bounded, resolve_dispatch_ack_timeout};
+        let repo = crate::release_resolve::host::repo_slug(root)
+            .ok_or_else(|| anyhow::anyhow!("cannot identify this checkout's GitHub origin"))?;
+        anyhow::ensure!(
+            self.repo
+                .as_ref()
+                .is_none_or(|r| r.trim().eq_ignore_ascii_case(&repo)),
+            "requested repository does not match this checkout's origin {repo}"
+        );
+        crate::issue_state_read::client::check_socket_trust(socket, root)
+            .map_err(|reason| anyhow::anyhow!("main CI watch registration refused: {reason}"))?;
+        let head = self.head.trim();
+        let request = Request::RegisterMainCiWatch {
+            repo: repo.clone(),
+            pr: self.pr,
+            head: head.into(),
+            by: self.by,
         };
-        let nwo = forge.nwo().to_string();
-        if let Some(repo) = &self.repo {
-            if !repo.trim().eq_ignore_ascii_case(&nwo) {
-                eprintln!(
-                    "LOOM-MAIN-CI-WATCH REFUSED reason=other_repository --repo {repo} is not \
-                     this checkout's repository ({nwo})"
-                );
-                std::process::exit(1);
-            }
-        }
-        let store = Store::for_root(&root);
-        match tick::register(
-            &mut forge,
-            &store,
-            &nwo,
-            self.pr,
-            self.head.trim(),
-            &self.by,
-            chrono::Utc::now(),
-        ) {
-            Ok(Registered::New(w)) | Ok(Registered::Already(w)) => {
+        match query_daemon_bounded(socket, &request, resolve_dispatch_ack_timeout()).await? {
+            Response::MainCiWatchRegistered {
+                repo: confirmed,
+                pr,
+                head: pinned,
+                state,
+                root,
+            } if repo.eq_ignore_ascii_case(&confirmed) && pr == self.pr && pinned == head => {
                 println!(
-                    "LOOM-MAIN-CI-WATCH REGISTERED pr={} head={} state={} root={}",
-                    w.pr,
-                    w.head,
-                    w.state.token(),
+                    "LOOM-MAIN-CI-WATCH REGISTERED pr={pr} head={pinned} state={state} root={}",
                     root.display()
                 );
-                std::process::exit(0);
+                Ok(())
             }
-            Err(why) => {
-                eprintln!("LOOM-MAIN-CI-WATCH REFUSED reason=registration {why}");
-                std::process::exit(1);
+            Response::Error { message } => {
+                anyhow::bail!("main CI watch registration refused: {message}")
             }
+            _ => anyhow::bail!("daemon did not acknowledge this repository, PR and head"),
         }
     }
 }
@@ -159,7 +154,11 @@ pub(crate) fn render(w: &Watch) -> String {
             w.landed
                 .as_ref()
                 .and_then(|l| l.required.as_ref())
-                .map(|r| r.join(","))
+                .map(|r| r
+                    .iter()
+                    .map(|c| c.context.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","))
         ),
         dash(w.landed.as_ref().map(|l| l.failed.join(","))),
         dash(
@@ -212,7 +211,10 @@ mod tests {
             merged_at: "2026-12-04T00:00:00Z".into(),
             tied_at: "2026-12-04T00:10:00Z".into(),
             base: "main".into(),
-            required: Some(vec!["CI Result".into()]),
+            required: Some(vec![crate::forge_wait_checks::requirements::RequiredCheck {
+                context: "CI Result".into(),
+                app_id: None,
+            }]),
             required_failures: 0,
             failed: vec!["CI Result".into()],
         });
@@ -224,6 +226,88 @@ mod tests {
         assert!(line.contains("base=main required=CI Result failed=CI Result"));
         assert!(line.contains("revert_pr=- revert_head=- revert_commit=-"));
         assert!(!line.contains('\n'), "one line");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn separate_clone_and_linked_worktree_receive_a_daemon_store_receipt() {
+        use crate::test_git_helpers::run as git;
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let owner = dir.path().join("owner");
+        let gh = dir.path().join("forge");
+        let head = "a".repeat(40);
+        std::fs::write(&gh, format!(r#"#!/bin/sh
+case "$*" in
+    *"/pulls/"*) printf 'HTTP/2 200 OK\r\n\r\n'; echo '{{"merged":false,"state":"open","head":{{"sha":"{head}"}},"base":{{"ref":"main"}}}}' ;;
+    *) exit 1 ;;
+esac
+"#)).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let fixture = crate::write_scope_test_support::WritableRoot::register_with_gh(&owner, &gh);
+        git(&owner, &["commit", "--allow-empty", "-m", "fixture"]);
+        git(dir.path(), &["clone", "--local", "owner", "worker"]);
+        let worker = dir.path().join("worker");
+        git(
+            &worker,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                &format!("https://github.com/{}.git", fixture.repo),
+            ],
+        );
+        git(&owner, &["worktree", "add", "--detach", "../linked", "HEAD"]);
+        let socket = dir.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let owner_root = owner.clone();
+        let gh = fixture.gh.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut frame = String::new();
+                BufReader::new(&mut stream)
+                    .read_line(&mut frame)
+                    .await
+                    .unwrap();
+                let Request::RegisterMainCiWatch { repo, pr, head, by } =
+                    serde_json::from_str(&frame).unwrap()
+                else {
+                    panic!("wrong request")
+                };
+                let reply = crate::main_ci_watch::registration::register_for_roots(
+                    std::slice::from_ref(&owner_root),
+                    &gh,
+                    &repo,
+                    pr,
+                    &head,
+                    &by,
+                )
+                .unwrap_or_else(|message| Response::Error { message });
+                stream
+                    .write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let args = |pr| RegisterArgs {
+            pr,
+            head: head.clone(),
+            by: "champion".into(),
+            repo: None,
+        };
+        for (cwd, pr) in [(&worker, 7), (&dir.path().join("linked"), 8)] {
+            let root = crate::forge_cmd::canonical_repo_root(Some(cwd));
+            args(pr).run_at(&root, &socket).await.unwrap();
+            assert_eq!(Store::for_root(&owner).load(pr).unwrap().head, head);
+        }
+        server.await.unwrap();
+        assert!(Store::for_root(&worker).all().is_empty());
+        assert!(args(9).run_at(&worker, &socket).await.is_err());
+        assert!(Store::for_root(&owner).load(9).is_none());
     }
 
     #[test]

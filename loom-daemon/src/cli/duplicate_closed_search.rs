@@ -138,19 +138,7 @@ pub(crate) fn closed_since(now: DateTime<Utc>, days: u32) -> String {
         .to_string()
 }
 
-/// Percent-encode a query value (unreserved characters pass through).
-pub(super) fn url_encode(value: &str) -> String {
-    use std::fmt::Write;
-    let mut out = String::new();
-    for b in value.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(b));
-        } else {
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
-}
+pub(super) use crate::forge_cmd::url_encode;
 
 /// The REST path for `query`: first page only, [`PER_PAGE`] items.
 #[must_use]

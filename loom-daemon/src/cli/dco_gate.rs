@@ -4,15 +4,15 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use regex::Regex;
-use serde::{de::DeserializeOwned, Deserialize};
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::duplicate_closed_search::url_encode;
-use crate::forge_call_stats::{ops, ForgeOp};
-use crate::forge_merge_config::BranchRule;
-use crate::forge_wait_checks::reads::{GhReads, ReadError};
+use crate::forge_call_stats::ops;
+use crate::forge_wait_checks::reads::GhReads;
+use crate::forge_wait_checks::requirements::{self, get, page, unreadable, RequiredCheck};
 use crate::merge_pr::sequence::is_full_sha;
 
 #[derive(clap::Args, Debug)]
@@ -45,111 +45,6 @@ impl Args {
         println!("{verdict}");
         Ok(())
     }
-}
-
-fn unreadable(error: ReadError) -> anyhow::Error {
-    anyhow!("{}", error.reason())
-}
-
-fn get<T: DeserializeOwned>(reads: &mut GhReads, path: &str, op: ForgeOp) -> Result<T> {
-    let repo = reads.repo().context("missing repository")?;
-    let url = format!("repos/{repo}/{path}");
-    let body = reads
-        .read(&url, op)
-        .map_err(unreadable)
-        .with_context(|| format!("reading {path}"))?;
-    serde_json::from_str(&body).with_context(|| format!("invalid response for {path}"))
-}
-
-fn page<T: DeserializeOwned>(
-    reads: &mut GhReads,
-    path: &str,
-    number: usize,
-    op: ForgeOp,
-) -> Result<Vec<T>> {
-    get(reads, &format!("{path}?per_page=100&page={number}"), op)
-}
-
-#[derive(Clone, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-struct Required {
-    context: String,
-    #[serde(alias = "integration_id")]
-    app_id: Option<i64>,
-}
-
-impl Required {
-    fn matches(&self, run: &Run) -> bool {
-        self.context == run.name
-            && match self.app_id {
-                None | Some(-1) => true,
-                Some(id) => run.app.as_ref().is_some_and(|app| app.id == id),
-            }
-    }
-}
-
-#[derive(Deserialize)]
-struct Branch {
-    protected: bool,
-    protection: Option<Protection>,
-}
-
-#[derive(Deserialize)]
-struct Protection {
-    required_status_checks: ClassicChecks,
-}
-
-#[derive(Deserialize)]
-struct ClassicChecks {
-    checks: Vec<Required>,
-    contexts: Vec<String>,
-}
-
-fn candidates(reads: &mut GhReads, base: &str) -> Result<BTreeSet<Required>> {
-    let op = ops::PROTECTION_READ_EFFECTIVE_RULES;
-    let mut required = BTreeSet::new();
-    for index in 1.. {
-        let rules: Vec<BranchRule> = page(reads, &format!("rules/branches/{base}"), index, op)?;
-        let more = rules.len() == 100;
-        for rule in rules
-            .into_iter()
-            .filter(|r| r.kind == "required_status_checks")
-        {
-            let checks = rule
-                .parameters
-                .and_then(|mut params| params.get_mut("required_status_checks").map(Value::take))
-                .context("required_status_checks rule is missing its checks")?;
-            required.extend(serde_json::from_value::<Vec<Required>>(checks)?);
-        }
-        if !more {
-            break;
-        }
-    }
-    // This branch summary exposes classic checks to a read-only GitHub App.
-    let branch: Branch = get(reads, &format!("branches/{base}"), op)?;
-    if let Some(protection) = branch.protection {
-        let classic = protection.required_status_checks;
-        // Legacy contexts mirror checks[].context. Adding one again without
-        // its app ID would allow a different publisher to satisfy the check.
-        for context in classic.contexts {
-            if !classic.checks.iter().any(|check| check.context == context) {
-                required.insert(Required {
-                    context,
-                    app_id: None,
-                });
-            }
-        }
-        required.extend(classic.checks);
-    } else {
-        ensure!(
-            !branch.protected,
-            "protected branch {base} withheld its classic protection summary"
-        );
-    }
-    required.retain(|check| {
-        let name = check.context.to_ascii_lowercase();
-        name.contains("dco") || name.contains("signoff") || name.contains("sign-off")
-    });
-    Ok(required)
 }
 
 #[derive(Deserialize)]
@@ -307,7 +202,7 @@ fn failure_reason(reads: &mut GhReads, run: &Run) -> Result<Option<String>> {
 /// run at this SHA before retiring it, regardless of publisher ordering.
 fn assess(
     reads: &mut GhReads,
-    pending: &mut BTreeSet<Required>,
+    pending: &mut BTreeSet<RequiredCheck>,
     commit: &Commit,
     evidence: &mut Vec<String>,
 ) -> Result<Option<String>> {
@@ -322,7 +217,9 @@ fn assess(
         .check_runs;
     let mut passed = BTreeSet::new();
     for check in pending.iter() {
-        for run in runs.iter().filter(|run| check.matches(run)) {
+        for run in runs.iter().filter(|run| {
+            check.context == run.name && check.accepts_publisher(run.app.as_ref().map(|app| app.id))
+        }) {
             let reason = if run.app.as_ref().is_some_and(|app| app.slug == "dco") {
                 Some("DCO App".to_owned())
             } else if run.conclusion.as_deref() == Some("failure") {
@@ -352,7 +249,11 @@ fn assess(
 }
 
 fn decision(reads: &mut GhReads, base: &str, head_sha: &str) -> Result<String> {
-    let mut pending = candidates(reads, base)?;
+    let mut pending = requirements::read(reads, base)?;
+    pending.retain(|check| {
+        let name = check.context.to_ascii_lowercase();
+        name.contains("dco") || name.contains("signoff") || name.contains("sign-off")
+    });
     if pending.is_empty() {
         return Ok(format!("DCO_GATE=proceed — no required DCO candidate on {base}"));
     }

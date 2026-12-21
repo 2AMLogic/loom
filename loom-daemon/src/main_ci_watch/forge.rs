@@ -5,15 +5,8 @@
 //! write-scope vet and the permission ladder all still stand between the
 //! watch and a landing.
 //!
-//! The CI rollup is folded exactly as `forge wait-checks` folds it — the
-//! superseded-twin drop (#11097), the stranded-run settle (#14128) and the
-//! vanished-workflow fold (#13940), over the same public classifiers — so a
-//! watch never reads green where the merge path would have read red. What is
-//! deliberately different is the required set: `wait-checks` decides over
-//! every observed check when the protection read is refused for want of a
-//! permission (#11837), which is right for a wait and wrong for an automatic
-//! revert. Here a refused lookup is `Err`, and the watch concludes nothing
-//! until it succeeds (the `judge` step of `super::tick`).
+//! CI evidence is scoped to each required publisher and, for the original
+//! landing, the destination branch push (see `super::evidence`).
 
 use std::path::Path;
 
@@ -27,10 +20,10 @@ use crate::forge_call_stats::ops;
 use crate::forge_cmd::{ForgeType, FORGE_CMD_TIMEOUT};
 use crate::forge_merge_method::{resolve_merge_method, RepoMergeFlags};
 use crate::forge_merge_queue::mode::{resolve_merge_mode, MergeMode};
-use crate::forge_wait_checks::reads::{GhReads, ReadError};
-use crate::forge_wait_checks::verdict::{self, Rollup};
+use crate::forge_wait_checks::reads::GhReads;
+use crate::forge_wait_checks::requirements::{self, RequiredCheck};
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
-use crate::merge_pr::{check_runs_rollup, merge_exec, superseded_runs};
+use crate::merge_pr::merge_exec;
 
 /// The `forge_call_stats` caller the CI reads are recorded under.
 const CALLER: &str = "main_ci_watch";
@@ -43,7 +36,7 @@ pub struct GhForge<'a> {
     /// `None` until the first read needs it; `Some(None)` when no reader
     /// could be built for this root.
     reads: Option<Option<GhReads>>,
-    queue: bool,
+
     merge_method: Option<String>,
 }
 
@@ -60,15 +53,12 @@ impl<'a> GhForge<'a> {
             );
             return None;
         }
-        let nwo = crate::forge_cmd::repo_nwo_in(&gh_bin.to_string_lossy(), Some(root))
-            .filter(|n| !n.is_empty() && n.contains('/'))?;
-        let queue = resolve_merge_mode(root).is_ok_and(|m| m.mode == MergeMode::Queue);
+        let nwo = crate::release_resolve::host::repo_slug(root)?;
         Some(Self {
             gh_bin,
             root,
             nwo,
             reads: None,
-            queue,
             merge_method: None,
         })
     }
@@ -83,13 +73,13 @@ impl<'a> GhForge<'a> {
         let (gh_bin, root) = (self.gh_bin, self.root);
         self.reads
             .get_or_insert_with(|| {
-                let repo = std::env::var("LOOM_REPO").ok().filter(|s| !s.is_empty());
+                let repo = &self.nwo;
                 let store = crate::forge_etag_store::daemon_store_dir();
                 GhReads::new(
                     gh_bin.to_path_buf(),
                     Some(root.to_path_buf()),
                     store.clone().unwrap_or_default(),
-                    repo.as_deref(),
+                    Some(repo),
                 )
                 .map_err(|e| log::debug!("main_ci_watch: no CI reads for {}: {e}", root.display()))
                 .ok()
@@ -180,11 +170,13 @@ impl Forge for GhForge<'_> {
     }
 
     fn default_branch(&mut self) -> Option<String> {
-        crate::worktree_cli::default_branch::resolve(self.root)
+        self.reads()?.default_branch().ok()
     }
 
-    fn queue_mode(&self) -> bool {
-        self.queue
+    fn queue_mode(&self) -> Result<bool, String> {
+        resolve_merge_mode(self.root)
+            .map(|m| m.mode == MergeMode::Queue)
+            .map_err(|err| err.to_string())
     }
 
     fn pull(&mut self, pr: u64) -> Option<PullFacts> {
@@ -197,51 +189,23 @@ impl Forge for GhForge<'_> {
         PullFacts::from_json(&v)
     }
 
-    fn required(&mut self, base: &str) -> Result<Vec<String>, String> {
+    fn required(&mut self, base: &str) -> Result<Vec<RequiredCheck>, String> {
         let reads = self.reads().ok_or("no forge reader for this workspace")?;
-        reads.required(base).map(|(contexts, _)| contexts)
+        requirements::read(reads, &crate::forge_cmd::url_encode(base))
+            .map(|checks| checks.into_iter().collect())
+            .map_err(|e| e.to_string())
     }
 
-    fn ci(&mut self, sha: &str) -> Option<Rollup> {
+    fn ci(
+        &mut self,
+        sha: &str,
+        required: &[RequiredCheck],
+        landing: Option<&super::record::Landed>,
+    ) -> Option<super::verdict::CiVerdict> {
         if crate::rate_limit_breaker::global_skip_pass("claim_reconciliation") {
             return None;
         }
-        let reads = self.reads()?;
-        let mut runs = reads.check_runs(sha).ok()?;
-        let rows = runs.get("check_runs").and_then(Value::as_array)?.clone();
-        if superseded_runs::needs_runs(&rows) {
-            if let Ok(superseded) = reads
-                .workflow_runs(sha)
-                .map_err(|e| e.reason().to_string())
-                .and_then(|p| superseded_runs::superseded_suites(&p, sha))
-            {
-                superseded_runs::drop_superseded(&mut runs, &superseded);
-            }
-        }
-        if rows.iter().any(check_runs_rollup::is_stranded_candidate) {
-            if let Ok(payload) = reads.workflow_runs(sha) {
-                check_runs_rollup::fail_stranded_rows(&mut runs, &payload, sha);
-            }
-        }
-        let status = match reads.statuses(sha) {
-            Ok(s) => s,
-            // The legacy-status read needs a permission the fleet Apps do not
-            // hold (#10633): the rollup covers check-runs only. A required
-            // context only a legacy status reports then stays unseen, which
-            // holds the verdict — never a false green.
-            Err(ReadError::Denied {
-                denial: crate::forge_denial::Denial::Permission,
-                ..
-            }) => json!({"statuses": [], "total_count": 0}),
-            Err(_) => return None,
-        };
-        let mut rollup = verdict::fold(&runs, &status).ok()?;
-        if rollup.blocking_failing().is_empty() && rollup.blocking_pending().is_empty() {
-            if let Ok(payload) = reads.workflow_runs(sha) {
-                fold_vanished_failed_workflows(&payload, &rows, sha, &mut rollup);
-            }
-        }
-        Some(rollup)
+        super::evidence::read(self.reads()?, sha, required, landing)
     }
 
     fn remote_branch(&mut self, branch: &str) -> Result<Option<String>, String> {
@@ -313,6 +277,8 @@ impl Forge for GhForge<'_> {
             &[
                 "pr",
                 "create",
+                "--repo",
+                &self.nwo,
                 "--head",
                 branch,
                 "--base",
@@ -344,7 +310,15 @@ impl Forge for GhForge<'_> {
         let out = gh_call::output(self.gh(
             "main_ci_watch.review_label",
             AccessIntent::Write,
-            &["pr", "edit", &pr.to_string(), "--add-label", REVIEW_LABEL],
+            &[
+                "pr",
+                "edit",
+                &pr.to_string(),
+                "--repo",
+                &self.nwo,
+                "--add-label",
+                REVIEW_LABEL,
+            ],
         ));
         matches!(out, Ok(o) if o.status.success())
     }
@@ -368,18 +342,7 @@ impl Forge for GhForge<'_> {
             self.gh("main_ci_watch.pr_comments", AccessIntent::Read, &["api", &path, "--paginate"])
                 .forge_op(ops::COMMENT_LIST),
         )?;
-        let text = String::from_utf8_lossy(&raw);
-        let mut bodies = Vec::new();
-        // `--paginate` concatenates one JSON array per page.
-        for doc in serde_json::Deserializer::from_str(&text).into_iter::<Value>() {
-            let Ok(Value::Array(items)) = doc else { break };
-            for c in items {
-                if let Some(b) = c.get("body").and_then(Value::as_str) {
-                    bodies.push(b.to_string());
-                }
-            }
-        }
-        Some(bodies)
+        crate::comment_trust::TrustPolicy::for_root(self.root).trusted_bodies(&raw)
     }
 
     fn comment(&mut self, pr: u64, body: &str) -> bool {
@@ -393,6 +356,8 @@ impl Forge for GhForge<'_> {
                 "pr",
                 "comment",
                 &pr.to_string(),
+                "--repo",
+                &self.nwo,
                 "--body-file",
                 file.path().to_str().unwrap_or_default(),
             ],
@@ -425,58 +390,31 @@ fn merge_outcome(outcome: merge_exec::Outcome) -> MergeOutcome {
     }
 }
 
-/// The terminal-failed workflow runs on `sha` that own no check run (#13940):
-/// a startup failure registers zero check runs, so the rollup alone reads the
-/// failure as an absence. Mirrors `forge_wait_checks`' own fold over the
-/// public classifiers; doubt adds nothing.
-fn fold_vanished_failed_workflows(payload: &Value, rows: &[Value], sha: &str, rollup: &mut Rollup) {
-    if rows
-        .iter()
-        .any(|row| check_runs_rollup::check_suite_id(row).is_none())
-    {
-        return;
-    }
-    for (suite, run) in check_runs_rollup::failed_runs(payload, sha) {
-        if rows
-            .iter()
-            .any(|row| check_runs_rollup::check_suite_id(row) == Some(suite))
-        {
-            continue;
-        }
-        let Some(name) = run.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        let failed = verdict::Failed {
-            name: name.to_string(),
-            url: run
-                .get("html_url")
-                .and_then(Value::as_str)
-                .unwrap_or("-")
-                .to_string(),
-            run_id: run
-                .get("id")
-                .and_then(Value::as_u64)
-                .map(|i| i.to_string())
-                .unwrap_or_else(|| "-".to_string()),
-        };
-        rollup.total += 1;
-        rollup.seen.insert(failed.name.clone());
-        let at = rollup
-            .failing
-            .partition_point(|n| n.as_str() < failed.name.as_str());
-        if rollup.failing.get(at).map(String::as_str) != Some(failed.name.as_str()) {
-            rollup.failing.insert(at, failed.name.clone());
-            let at = rollup
-                .failed_detail
-                .partition_point(|f| f.name < failed.name);
-            rollup.failed_detail.insert(at, failed);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn notice_readback_uses_only_trusted_authors_and_requires_a_complete_listing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let listing = dir.path().join("comments");
+        let gh = dir.path().join("gh");
+        std::fs::write(&gh, "#!/bin/sh\ncat comments\n").unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = crate::write_scope_test_support::WritableRoot::register(dir.path());
+        let mut forge = GhForge::resolve(&gh, dir.path()).unwrap();
+        assert_eq!(forge.nwo(), root.repo);
+        let rows = json!([
+            {"user":{"login":"visitor"},"author_association":"NONE","body":"visitor notice"},
+            {"user":{"login":"maintainer"},"author_association":"MEMBER","body":"confirmed notice"}
+        ]);
+        std::fs::write(&listing, rows.to_string()).unwrap();
+        assert_eq!(forge.pr_comments(7).unwrap(), ["confirmed notice"]);
+        std::fs::write(&listing, format!("{rows} [")).unwrap();
+        assert!(forge.pr_comments(7).is_none());
+    }
 
     #[test]
     fn operation_names_are_valid() {
@@ -520,34 +458,5 @@ mod tests {
                 current: "b".repeat(40)
             }
         );
-    }
-
-    #[test]
-    fn a_vanished_failed_workflow_is_folded_in_as_its_own_name() {
-        let sha = "a".repeat(40);
-        let payload = json!({"total_count": 1, "workflow_runs": [{
-            "id": 5, "name": "CI", "head_sha": sha, "status": "completed",
-            "conclusion": "startup_failure", "check_suite_id": 77,
-            "html_url": "https://ci/5", "workflow_id": 3, "event": "push",
-            "created_at": "2026-12-04T01:00:00Z"
-        }]});
-        let rows = vec![
-            json!({"name": "lint", "check_suite": {"id": 9}, "status": "completed", "conclusion": "success"}),
-        ];
-        let mut rollup = Rollup::default();
-        fold_vanished_failed_workflows(&payload, &rows, &sha, &mut rollup);
-        assert_eq!(rollup.failing, vec!["CI".to_string()]);
-        assert_eq!(rollup.total, 1);
-
-        // A run that owns a check run was already reported by it.
-        let owned = vec![json!({"name": "CI", "check_suite": {"id": 77}})];
-        let mut rollup = Rollup::default();
-        fold_vanished_failed_workflows(&payload, &owned, &sha, &mut rollup);
-        assert!(rollup.failing.is_empty());
-
-        // A row without a suite id could belong to any run: nothing is added.
-        let doubtful = vec![json!({"name": "x"})];
-        fold_vanished_failed_workflows(&payload, &doubtful, &sha, &mut rollup);
-        assert!(rollup.failing.is_empty());
     }
 }

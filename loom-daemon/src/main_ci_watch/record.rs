@@ -7,12 +7,6 @@
 //! record says is still pending is re-derived from the forge before it is
 //! repeated (see [`super::tick`]).
 //!
-//! The `seen/` directory beside the records holds one empty marker per
-//! telemetry event already emitted ([`Store::mark`], created with
-//! `create_new`), so a record is exported exactly once per host however many
-//! times the tick replays it — the same dedupe `forge_merge_queue::events`
-//! uses for its queue events.
-
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -78,9 +72,14 @@ pub struct Landed {
     pub tied_at: String,
     /// The default branch whose required contexts decide the verdict.
     pub base: String,
-    /// The base branch's required contexts, once their lookup succeeded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub required: Option<Vec<String>>,
+    /// The base branch's required contexts and publishers. A legacy name-only
+    /// `required` field leaves this unset so the next tick refetches the bindings.
+    #[serde(
+        default,
+        rename = "required_checks",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub required: Option<Vec<crate::forge_wait_checks::requirements::RequiredCheck>>,
     /// Consecutive failed required-context lookups so far.
     #[serde(default)]
     pub required_failures: u32,
@@ -112,6 +111,9 @@ pub struct Revert {
     /// The commit the revert landed as.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    /// The merge call succeeded. Wait for a matching forge receipt before concluding.
+    #[serde(default)]
+    pub awaiting_receipt: bool,
     /// Construction, push and PR-creation attempts that failed so far.
     #[serde(default)]
     pub attempts: u32,
@@ -133,6 +135,7 @@ impl Revert {
             head: None,
             built: None,
             commit: None,
+            awaiting_receipt: false,
             attempts: 0,
             merge_refusals: 0,
             review_requested: false,
@@ -163,6 +166,9 @@ pub struct Watch {
     /// A terminal notice still to be posted on the PR ([`super::tick::notice`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify: Option<String>,
+    /// Events saved with their state transition, in delivery order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_events: Vec<crate::telemetry::kinds::main_ci_watch::MainCiWatchRecord>,
     /// RFC 3339.
     pub updated_at: String,
 }
@@ -194,6 +200,7 @@ impl Watch {
             revert: None,
             detail: None,
             notify: None,
+            pending_events: Vec::new(),
             updated_at: at.to_string(),
         })
     }
@@ -238,7 +245,7 @@ impl Store {
     pub fn open(&self) -> Vec<Watch> {
         self.all()
             .into_iter()
-            .filter(|w| !w.state.terminal())
+            .filter(|w| !w.state.terminal() || w.notify.is_some() || !w.pending_events.is_empty())
             .collect()
     }
 
@@ -279,27 +286,10 @@ impl Store {
         )
     }
 
-    /// Record that the telemetry event `key` of this store was emitted.
-    ///
-    /// `Ok(true)` the first time, `Ok(false)` when the key was already
-    /// marked — the caller emits only on `true`, so a replayed tick or a
-    /// restart never exports a second record for the same event.
-    ///
-    /// # Errors
-    ///
-    /// The marker directory or file could not be created.
-    pub fn mark(&self, key: &str) -> std::io::Result<bool> {
-        let dir = self.dir.join("seen");
-        std::fs::create_dir_all(&dir)?;
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dir.join(key))
-        {
-            Ok(_) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            Err(e) => Err(e),
-        }
+    /// Hold this PR across its read, scratch worktree, forge calls and final store.
+    /// A busy watch can safely wait for another tick.
+    pub(super) fn try_lock(&self, pr: u64) -> std::io::Result<Option<crate::fs_util::FileLock>> {
+        crate::fs_util::FileLock::try_lock_exclusive(&self.dir.join(format!("pr-{pr}.lock")))
     }
 }
 
@@ -351,15 +341,6 @@ mod tests {
         std::fs::write(store.dir.join(".tmpabc123"), "{}").unwrap();
         assert_eq!(store.load(7), None);
         assert!(store.all().is_empty(), "a staging file is not a record");
-    }
-
-    #[test]
-    fn a_marked_event_is_new_exactly_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::for_root(dir.path());
-        assert!(store.mark("landed-7").unwrap());
-        assert!(!store.mark("landed-7").unwrap());
-        assert!(store.mark("reverted-7").unwrap(), "another key is another event");
     }
 
     #[test]

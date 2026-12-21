@@ -704,6 +704,20 @@ pub(crate) fn parse_nwo_from_remote_url(url: &str) -> Option<String> {
     parse_remote_url(url).map(|(_, nwo)| nwo)
 }
 
+/// Percent-encode a query value (unreserved characters pass through).
+pub(crate) fn url_encode(value: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 /// Handle `loom-daemon forge auto-merge` (operator-only since #8410/#8427 —
 /// no Loom merge path calls it). GitHub goes native (GraphQL); Gitea declines
 /// with [`EX_FORGE_DECLINED`] — the exit code a pre-#8410 installed

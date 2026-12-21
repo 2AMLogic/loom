@@ -1,16 +1,6 @@
-//! The producer of `main_ci_watch.event` (#16710): one record when a watch
-//! ties a merge, one when its revert lands, one when it cannot conclude —
-//! each at most once per watch, whatever the tick replays.
-//!
-//! The dedupe is the record store's `seen/` marker ([`Store::mark`], created
-//! with `create_new`), written *before* the record is emitted: a second tick,
-//! a replayed step or a daemon restart finds the marker and emits nothing.
-//! That ordering is the one `forge_merge_queue::events` uses for its queue
-//! events: if the emit cannot happen (a short-lived CLI process has no ops
-//! sink) the marker still stands, and the alternative — emitting twice to
-//! avoid losing one — is the worse failure for a record that counts merges.
-//!
-//! No forge read is involved: everything is already on the watch.
+//! Telemetry outbox for protected merges. The watch stores a snapshot of each
+//! event in the same atomic write as its transition. A sinkless CLI leaves it
+//! for the daemon. Delivery is at least once, with a stable fact ID on replay.
 
 use chrono::{DateTime, Utc};
 
@@ -39,29 +29,32 @@ impl Event {
     }
 }
 
-/// Emit `event` for `w`, unless this store already emitted it.
-pub fn emit(store: &Store, w: &Watch, event: Event, now: DateTime<Utc>) {
-    let Some(landed) = w.landed.as_ref() else {
-        return;
-    };
-    let key = format!("{}-{}-{}", event.token(), w.pr, landed.commit);
-    match store.mark(&key) {
-        Ok(true) => {}
-        Ok(false) => return,
-        Err(e) => {
-            log::warn!(
-                "main_ci_watch: could not mark the `{}` event of PR #{} — not emitting it \
-                 twice ({e})",
-                event.token(),
-                w.pr
-            );
+/// Stage the event in the record the caller is about to persist.
+pub(super) fn enqueue(w: &mut Watch, event: Event, now: DateTime<Utc>) {
+    if let Some(record) = record(w, event, now) {
+        w.pending_events.push(record);
+    }
+}
+
+/// Clear an event only after the sink durably accepts it. A crash after the
+/// offer and before this save replays the original payload and timestamp.
+pub(super) fn deliver(store: &Store, w: &mut Watch) {
+    while let Some(event) = w.pending_events.first() {
+        let record = crate::telemetry::TelemetryRecord::MainCiWatch(event.clone());
+        match crate::observability::ops::offer_record_durable(record, event.at) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                log::warn!("main_ci_watch: telemetry for PR #{} will retry: {e}", w.pr);
+                return;
+            }
+        }
+        w.pending_events.remove(0);
+        if let Err(e) = store.store(w) {
+            log::warn!("main_ci_watch: could not save telemetry receipt for PR #{}: {e}", w.pr);
             return;
         }
     }
-    let Some(record) = record(w, event, now) else {
-        return;
-    };
-    crate::observability::ops::emit_record(crate::telemetry::TelemetryRecord::MainCiWatch(record));
 }
 
 /// The telemetry record for `event` on `w`, or `None` when the watch has
@@ -120,7 +113,10 @@ mod tests {
             merged_at: "2026-12-04T00:00:00Z".into(),
             tied_at: "2026-12-04T00:10:00Z".into(),
             base: "main".into(),
-            required: Some(vec!["CI Result".into()]),
+            required: Some(vec![crate::forge_wait_checks::requirements::RequiredCheck {
+                context: "CI Result".into(),
+                app_id: None,
+            }]),
             required_failures: 0,
             failed: vec!["CI Result".into()],
         });
@@ -184,35 +180,18 @@ mod tests {
     }
 
     #[test]
-    fn each_event_is_emitted_once_across_a_restart() {
+    fn a_sinkless_tick_leaves_the_event_for_a_restarted_daemon() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::for_root(dir.path());
-        let (_, emitted) = crate::observability::ops::capture::capture(|| {
-            for _ in 0..2 {
-                emit(&store, &watch(), Event::Landed, now());
-            }
-            // A restart: the same store, read afresh.
-            let store = Store::for_root(dir.path());
-            emit(&store, &watch(), Event::Landed, now());
-            emit(&store, &watch(), Event::Reverted, now());
-        });
-        let of = |event: &str| {
-            emitted
-                .records
-                .iter()
-                .filter(|r| {
-                    matches!(r, crate::telemetry::TelemetryRecord::MainCiWatch(r) if r.event == event)
-                })
-                .count()
-        };
-        assert!(of("landed") <= 1, "a replayed landing never emits twice");
-        // With a valid build provenance: exactly one landing and one revert;
-        // without one (some test builds) the kind emits nothing at all.
-        assert!(
-            matches!((of("landed"), of("reverted")), (0, 0) | (1, 1)),
-            "got ({}, {})",
-            of("landed"),
-            of("reverted")
-        );
+        let mut w = watch();
+        enqueue(&mut w, Event::Landed, now());
+        store.store(&w).unwrap();
+        crate::observability::ops::capture::without_global_sink(|| deliver(&store, &mut w));
+        let mut saved = store.load(7).unwrap();
+        let expected = saved.pending_events[0].clone();
+        let (_, emitted) =
+            crate::observability::ops::capture::capture(|| deliver(&store, &mut saved));
+        assert_eq!(emitted.records, vec![crate::telemetry::TelemetryRecord::MainCiWatch(expected)]);
+        assert!(store.load(7).unwrap().pending_events.is_empty());
     }
 }

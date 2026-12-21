@@ -24,8 +24,8 @@ use chrono::{DateTime, Utc};
 use super::record::{Landed, Revert, Store, Watch, WatchState};
 use super::revert::{self, ConstructError};
 use super::telemetry::{self, Event};
-use super::verdict::{self, CiVerdict, Required};
-use crate::forge_wait_checks::verdict::Rollup;
+use super::verdict::CiVerdict;
+use crate::forge_wait_checks::requirements::RequiredCheck;
 
 /// Consecutive failed required-context lookups before the watch gives up.
 pub const MAX_REQUIRED_FAILURES: u32 = 5;
@@ -128,14 +128,20 @@ pub trait Forge {
     /// The repository's default branch.
     fn default_branch(&mut self) -> Option<String>;
     /// Whether the repository lands merges through its merge queue.
-    fn queue_mode(&self) -> bool;
+    fn queue_mode(&self) -> Result<bool, String>;
     /// One PR's state; `None` when it could not be read.
     fn pull(&mut self, pr: u64) -> Option<PullFacts>;
     /// The base branch's required status-check contexts; `Err` when the
     /// lookup did not succeed — never "nothing required".
-    fn required(&mut self, base: &str) -> Result<Vec<String>, String>;
-    /// One commit's folded CI rollup; `None` when it could not be read.
-    fn ci(&mut self, sha: &str) -> Option<Rollup>;
+    fn required(&mut self, base: &str) -> Result<Vec<RequiredCheck>, String>;
+    /// Required results on this SHA. For a landing, require evidence of CI
+    /// triggered by the destination branch push.
+    fn ci(
+        &mut self,
+        sha: &str,
+        required: &[RequiredCheck],
+        landing: Option<&Landed>,
+    ) -> Option<CiVerdict>;
     /// The remote's live head for `branch`: `Ok(None)` when it has none.
     fn remote_branch(&mut self, branch: &str) -> Result<Option<String>, String>;
     /// Build the revert of `plan` in a scratch worktree and return its head.
@@ -171,7 +177,7 @@ pub fn run_pass(
     is_suppressed: impl Fn() -> bool,
     now: DateTime<Utc>,
 ) {
-    for mut w in store.open() {
+    for candidate in store.open() {
         if is_suppressed() {
             log::info!(
                 "main_ci_watch: pass stopping early — shared GitHub API rate limit exhausted \
@@ -179,7 +185,17 @@ pub fn run_pass(
             );
             break;
         }
-        step(f, store, &mut w, now);
+        match store.try_lock(candidate.pr) {
+            Ok(Some(_guard)) => {
+                if let Some(mut w) = store.load(candidate.pr) {
+                    if w.repo.eq_ignore_ascii_case(f.nwo()) {
+                        step(f, store, &mut w, now);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => log::warn!("main_ci_watch: could not lock PR #{}: {e}", candidate.pr),
+        }
     }
 }
 
@@ -214,6 +230,10 @@ pub fn register(
     now: DateTime<Utc>,
 ) -> Result<Registered, String> {
     let watch = Watch::registered(repo, pr, head, by, &stamp(now))?;
+    let _guard = store
+        .try_lock(pr)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("watch for PR #{pr} is busy; retry registration"))?;
     match store.load(pr) {
         Some(existing)
             if existing.state != WatchState::Abandoned
@@ -256,7 +276,7 @@ pub fn register(
 }
 
 /// One step of one watch, then whatever notice it owes the PR.
-pub fn step(f: &mut dyn Forge, store: &Store, w: &mut Watch, now: DateTime<Utc>) {
+fn step(f: &mut dyn Forge, store: &Store, w: &mut Watch, now: DateTime<Utc>) {
     match w.state {
         WatchState::Registered => tie(f, store, w, now),
         WatchState::Watching => judge(f, store, w, now),
@@ -266,7 +286,13 @@ pub fn step(f: &mut dyn Forge, store: &Store, w: &mut Watch, now: DateTime<Utc>)
         | WatchState::Unresolved
         | WatchState::Abandoned => {}
     }
-    notify(f, store, w, now);
+    if w.notify.is_some() || !w.pending_events.is_empty() {
+        // Side effects and their receipts belong to a committed transition.
+        if store.load(w.pr).as_ref() == Some(w) {
+            telemetry::deliver(store, w);
+            notify(f, store, w, now);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -338,6 +364,22 @@ fn tie(f: &mut dyn Forge, store: &Store, w: &mut Watch, now: DateTime<Utc>) {
             let Some(base) = f.default_branch() else {
                 return;
             };
+            if p.base.is_empty() {
+                return;
+            }
+            if p.base != base {
+                conclude(
+                    store,
+                    w,
+                    now,
+                    WatchState::Unresolved,
+                    format!(
+                        "landed_base_mismatch: PR #{} landed on {} instead of {base}",
+                        w.pr, p.base
+                    ),
+                );
+                return;
+            }
             w.landed = Some(Landed {
                 commit: p.merge_commit.clone(),
                 merged_at: p.merged_at,
@@ -349,6 +391,7 @@ fn tie(f: &mut dyn Forge, store: &Store, w: &mut Watch, now: DateTime<Utc>) {
             });
             w.state = WatchState::Watching;
             w.detail = None;
+            telemetry::enqueue(w, Event::Landed, now);
             save(store, w, now);
             log::info!(
                 "main_ci_watch: tied PR #{} in {} to landed commit {} (merged at {}); watching \
@@ -359,7 +402,6 @@ fn tie(f: &mut dyn Forge, store: &Store, w: &mut Watch, now: DateTime<Utc>) {
                 w.landed.as_ref().map_or("-", |l| l.merged_at.as_str()),
                 w.landed.as_ref().map_or("-", |l| l.base.as_str())
             );
-            telemetry::emit(store, w, Event::Landed, now);
         }
     }
 }
@@ -419,15 +461,15 @@ fn judge(f: &mut dyn Forge, store: &Store, w: &mut Watch, now: DateTime<Utc>) {
             }
         },
     };
-    if verdict::effective(&req).is_empty() {
+    if req.is_empty() {
         conclude(store, w, now, WatchState::Unresolved, no_required_checks(&l));
         return;
     }
-    let Some(rollup) = f.ci(&l.commit) else {
+    let Some(verdict) = f.ci(&l.commit, &req, Some(&l)) else {
         // Unreadable today: not a verdict, and the window still bounds it.
         return;
     };
-    match verdict::decide(&rollup, &Required::Known(req)) {
+    match verdict {
         CiVerdict::Green => {
             w.state = WatchState::Green;
             w.detail = None;
@@ -653,7 +695,7 @@ fn create(f: &mut dyn Forge, store: &Store, w: &mut Watch, now: DateTime<Utc>, r
             match f.open_pr(&r.branch, &l.base, &revert::pr_title(w.pr), &body) {
                 Ok(pr) => {
                     r.pr = Some(pr);
-                    if f.queue_mode() && f.request_review(pr) {
+                    if f.queue_mode() == Ok(true) && f.request_review(pr) {
                         r.review_requested = true;
                     }
                 }
@@ -696,89 +738,29 @@ fn land_pr(
     let Some(p) = f.pull(pr) else {
         return;
     };
-    if matches!(p.state, PullState::Open | PullState::Merged)
-        && w.landed.as_ref().is_some_and(|l| l.base != p.base)
-    {
-        // A PR on the revert branch into another base is not this revert:
-        // merging it (or counting its merge) would leave the branch red.
-        w.revert = Some(r.clone());
+    if p.state == PullState::Closed {
         conclude(
             store,
             w,
             now,
             WatchState::Unresolved,
-            format!(
-                "revert_branch_foreign: the PR #{pr} on the revert branch targets `{}`, not \
-                 `{}`; it is left for a human",
-                p.base,
-                w.landed.as_ref().map_or("-", |l| l.base.as_str())
-            ),
+            format!("revert_pr_closed: the revert PR #{pr} was closed without merging"),
         );
         return;
     }
-    match p.state {
-        PullState::Merged => {
-            r.commit = revert::is_sha40(&p.merge_commit).then_some(p.merge_commit);
-            w.revert = Some(r.clone());
-            reverted(store, w, now);
-            return;
-        }
-        PullState::Closed => {
-            w.revert = Some(r.clone());
-            conclude(
-                store,
-                w,
-                now,
-                WatchState::Unresolved,
-                format!(
-                    "revert_pr_closed: the revert PR #{pr} was closed without merging; {} is \
-                     still on the branch",
-                    w.landed.as_ref().map_or("-", |l| l.commit.as_str())
-                ),
-            );
-            return;
-        }
-        PullState::Open => {
-            let Some(built) = r.built.clone() else {
-                // A revert PR with no recorded build: nothing on it is a
-                // commit this watch made, so nothing on it is merged.
-                w.revert = Some(r.clone());
-                conclude(
-                    store,
-                    w,
-                    now,
-                    WatchState::Unresolved,
-                    format!(
-                        "revert_branch_foreign: the revert PR #{pr} is at {}, and this watch \
-                         recorded no head it built; it is left for a human",
-                        p.head
-                    ),
-                );
-                return;
-            };
-            if !built.eq_ignore_ascii_case(&p.head) {
-                // A later push moved the revert PR off the head this watch
-                // built: that commit is not one Loom made, and no green CI
-                // on it is Loom's to merge.
-                w.revert = Some(r.clone());
-                conclude(
-                    store,
-                    w,
-                    now,
-                    WatchState::Unresolved,
-                    format!(
-                        "revert_head_moved: the revert PR #{pr} moved from {built} to {} after \
-                         this watch built it; it is left for a human",
-                        p.head
-                    ),
-                );
-                return;
-            }
-        }
+    if !verify_revert(store, w, r, pr, &p, now) || r.awaiting_receipt {
+        return;
     }
     r.head = Some(p.head.clone());
     w.revert = Some(r.clone());
-    if f.queue_mode() {
+    let queue = match f.queue_mode() {
+        Ok(queue) => queue,
+        Err(why) => {
+            log::warn!("main_ci_watch: holding revert PR #{pr}: {why}");
+            return;
+        }
+    };
+    if queue {
         if !r.review_requested && f.request_review(pr) {
             r.review_requested = true;
             w.revert = Some(r.clone());
@@ -796,14 +778,14 @@ fn land_pr(
             Err(_) => return,
         },
     };
-    if verdict::effective(&required).is_empty() {
+    if required.is_empty() {
         conclude(store, w, now, WatchState::Unresolved, no_required_checks(&l));
         return;
     }
-    let Some(rollup) = f.ci(&p.head) else {
+    let Some(verdict) = f.ci(&p.head, &required, None) else {
         return;
     };
-    match verdict::decide(&rollup, &Required::Known(required)) {
+    match verdict {
         CiVerdict::Green => {}
         CiVerdict::Red(failed) => {
             conclude(
@@ -828,15 +810,12 @@ fn land_pr(
     }
     match f.merge_pr(pr, &p.head) {
         MergeOutcome::Merged { .. } => {
-            // The commit the revert landed as is read back once; the merge
-            // itself is already confirmed by the call.
-            r.commit = f
-                .pull(pr)
-                .filter(|p| p.state == PullState::Merged)
-                .map(|p| p.merge_commit)
-                .filter(|c| revert::is_sha40(c));
+            r.awaiting_receipt = true;
             w.revert = Some(r.clone());
-            reverted(store, w, now);
+            save(store, w, now);
+            if let Some(observed) = f.pull(pr) {
+                verify_revert(store, w, r, pr, &observed, now);
+            }
         }
         MergeOutcome::Held(why) => {
             log::info!(
@@ -888,10 +867,55 @@ fn land_pr(
 // Conclusions, persistence and notices
 // ---------------------------------------------------------------------------
 
+/// Returns true only for the open PR at the expected destination and built head.
+fn verify_revert(
+    store: &Store,
+    w: &mut Watch,
+    r: &mut Revert,
+    pr: u64,
+    p: &PullFacts,
+    now: DateTime<Utc>,
+) -> bool {
+    let Some(landed) = &w.landed else {
+        return false;
+    };
+    if p.base.is_empty() || !revert::is_sha40(&p.head) {
+        return false;
+    }
+    let mismatch = if p.base != landed.base {
+        Some(format!(
+            "revert_branch_foreign: PR #{pr} targets {} instead of {}",
+            p.base, landed.base
+        ))
+    } else {
+        match &r.built {
+            None => {
+                Some(format!("revert_branch_foreign: this watch recorded no build for PR #{pr}"))
+            }
+            Some(built) if built != &p.head => {
+                Some(format!("revert_head_moved: PR #{pr} moved from {built} to {}", p.head))
+            }
+            Some(_) => None,
+        }
+    };
+    if let Some(detail) = mismatch {
+        conclude(store, w, now, WatchState::Unresolved, detail);
+        return false;
+    }
+    if p.state == PullState::Merged && revert::is_sha40(&p.merge_commit) {
+        r.commit = Some(p.merge_commit.clone());
+        r.awaiting_receipt = false;
+        w.revert = Some(r.clone());
+        reverted(store, w, now);
+    }
+    p.state == PullState::Open
+}
+
 fn reverted(store: &Store, w: &mut Watch, now: DateTime<Utc>) {
     w.state = WatchState::Reverted;
     w.detail = None;
     w.notify = Some(notice(w));
+    telemetry::enqueue(w, Event::Reverted, now);
     save(store, w, now);
     log::warn!(
         "main_ci_watch: PR #{} in {} — the revert of {} landed as {}",
@@ -903,7 +927,6 @@ fn reverted(store: &Store, w: &mut Watch, now: DateTime<Utc>) {
             .and_then(|r| r.commit.as_deref())
             .unwrap_or("-")
     );
-    telemetry::emit(store, w, Event::Reverted, now);
 }
 
 /// End the watch in `state`, record why, and queue the PR notice an
@@ -919,8 +942,7 @@ fn conclude(store: &Store, w: &mut Watch, now: DateTime<Utc>, state: WatchState,
             w.repo,
             w.detail.as_deref().unwrap_or_default()
         );
-        save(store, w, now);
-        telemetry::emit(store, w, Event::Unresolved, now);
+        telemetry::enqueue(w, Event::Unresolved, now);
     } else {
         log::info!(
             "main_ci_watch: PR #{} in {} is {} — {}",
@@ -929,8 +951,8 @@ fn conclude(store: &Store, w: &mut Watch, now: DateTime<Utc>, state: WatchState,
             state.token(),
             w.detail.as_deref().unwrap_or_default()
         );
-        save(store, w, now);
     }
+    save(store, w, now);
 }
 
 /// A revert attempt that failed for a reason worth retrying; surfaced only
@@ -975,7 +997,11 @@ fn notify(f: &mut dyn Forge, store: &Store, w: &mut Watch, now: DateTime<Utc>) {
     let Some(bodies) = f.pr_comments(w.pr) else {
         return;
     };
-    if bodies.iter().any(|b| b.contains(&marker)) || (!body.is_empty() && f.comment(w.pr, &body)) {
+    if bodies
+        .iter()
+        .any(|b| b.lines().next() == Some(marker.as_str()))
+        || (!body.is_empty() && f.comment(w.pr, &body))
+    {
         w.notify = None;
         save(store, w, now);
     }

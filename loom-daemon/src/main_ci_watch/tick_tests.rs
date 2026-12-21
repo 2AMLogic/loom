@@ -9,6 +9,7 @@ use chrono::{DateTime, TimeZone, Utc};
 
 use super::*;
 use crate::forge_wait_checks::verdict::{Failed, Rollup};
+use crate::main_ci_watch::verdict::{self, Required};
 
 const NWO: &str = "o/r";
 const REQ: &str = "CI Result";
@@ -81,10 +82,11 @@ fn facts(state: PullState, head: &str, merge_commit: &str) -> PullFacts {
 struct Fake {
     pulls: BTreeMap<u64, PullFacts>,
     rollups: BTreeMap<String, Rollup>,
-    required: Vec<String>,
+    required: Vec<RequiredCheck>,
     /// When set, the required-context lookup fails with this text.
     required_error: Option<String>,
     queue: bool,
+    mode_error: Option<String>,
     branches: BTreeMap<String, String>,
     /// `branch ␟ marker` → the open PR on that branch carrying that marker.
     adoptable: BTreeMap<String, u64>,
@@ -92,6 +94,7 @@ struct Fake {
     construct_plans: Vec<revert::OwnedPlan>,
     merge: VecDeque<MergeOutcome>,
     open_results: VecDeque<Result<u64, String>>,
+    merge_readback: Option<Option<PullFacts>>,
     pushes: Vec<(String, String)>,
     opened: Vec<(String, String, String, String)>,
     merges: Vec<(u64, String)>,
@@ -106,7 +109,10 @@ struct Fake {
 impl Fake {
     fn new() -> Self {
         Self {
-            required: vec![REQ.to_string()],
+            required: vec![RequiredCheck {
+                context: REQ.into(),
+                app_id: None,
+            }],
             comments_readable: true,
             comment_ok: true,
             ..Self::default()
@@ -123,8 +129,8 @@ impl Forge for Fake {
         Some("main".to_string())
     }
 
-    fn queue_mode(&self) -> bool {
-        self.queue
+    fn queue_mode(&self) -> Result<bool, String> {
+        self.mode_error.clone().map_or(Ok(self.queue), Err)
     }
 
     fn pull(&mut self, pr: u64) -> Option<PullFacts> {
@@ -132,16 +138,24 @@ impl Forge for Fake {
         self.pulls.get(&pr).cloned()
     }
 
-    fn required(&mut self, _base: &str) -> Result<Vec<String>, String> {
+    fn required(&mut self, _base: &str) -> Result<Vec<RequiredCheck>, String> {
         match &self.required_error {
             Some(why) => Err(why.clone()),
             None => Ok(self.required.clone()),
         }
     }
 
-    fn ci(&mut self, sha: &str) -> Option<Rollup> {
+    fn ci(
+        &mut self,
+        sha: &str,
+        required: &[RequiredCheck],
+        _landing: Option<&Landed>,
+    ) -> Option<CiVerdict> {
         self.ci_reads.push(sha.to_string());
-        self.rollups.get(sha).cloned()
+        Some(verdict::decide(
+            self.rollups.get(sha)?,
+            &Required::Known(required.iter().map(|r| r.context.clone()).collect()),
+        ))
     }
 
     fn remote_branch(&mut self, branch: &str) -> Result<Option<String>, String> {
@@ -204,8 +218,18 @@ impl Forge for Fake {
         if matches!(outcome, MergeOutcome::Merged { .. }) {
             // The forge's own state follows a confirmed merge, as it does
             // on GitHub: a later read sees the PR merged.
-            self.pulls
-                .insert(pr, facts(PullState::Merged, head, &sha('d')));
+            match self
+                .merge_readback
+                .take()
+                .unwrap_or_else(|| Some(facts(PullState::Merged, head, &sha('d'))))
+            {
+                Some(observed) => {
+                    self.pulls.insert(pr, observed);
+                }
+                None => {
+                    self.pulls.remove(&pr);
+                }
+            }
         }
         outcome
     }
@@ -249,7 +273,10 @@ fn watching(pr: u64, landed: &str) -> Watch {
         merged_at: stamp_of(at(1)),
         tied_at: stamp_of(at(2)),
         base: "main".to_string(),
-        required: Some(vec![REQ.to_string()]),
+        required: Some(vec![RequiredCheck {
+            context: REQ.into(),
+            app_id: None,
+        }]),
         required_failures: 0,
         failed: Vec::new(),
     });
@@ -765,13 +792,15 @@ fn a_crash_after_the_merge_never_merges_twice() {
     let before = w.clone();
     put(&store, &w);
     let head = revert_pr_is_ready(&mut f, 900);
-    step(&mut f, &store, &mut w, at(4));
+    crate::observability::ops::capture::without_global_sink(|| step(&mut f, &store, &mut w, at(4)));
     assert_eq!(w.state, WatchState::Reverted);
 
     // The merge call returned, the process died before the record was saved:
     // the store still says the revert is in flight. The PR is re-read first.
     let mut replayed = before;
-    step(&mut f, &store, &mut replayed, at(4));
+    crate::observability::ops::capture::without_global_sink(|| {
+        step(&mut f, &store, &mut replayed, at(4))
+    });
     assert_eq!(replayed.state, WatchState::Reverted);
     assert_eq!(replayed.revert.as_ref().unwrap().commit.as_deref(), Some(sha('d').as_str()));
     assert_eq!(f.merges, vec![(900, head)], "one merge call, ever");
@@ -779,7 +808,15 @@ fn a_crash_after_the_merge_never_merges_twice() {
     let (_, emitted) = crate::observability::ops::capture::capture(|| {
         step(&mut f, &store, &mut replayed, at(5));
     });
-    assert_eq!(events(&emitted, "reverted"), 0, "and one telemetry record");
+    assert_eq!(
+        events(&emitted, "reverted"),
+        1,
+        "the first available sink receives the pending event"
+    );
+    let (_, again) = crate::observability::ops::capture::capture(|| {
+        run_pass(&mut f, &store, || false, at(6));
+    });
+    assert_eq!(events(&again, "reverted"), 0);
 }
 
 #[test]
@@ -1385,4 +1422,133 @@ fn the_notice_names_the_landing_and_is_idempotent_by_marker() {
     other.state = WatchState::Reverted;
     assert_ne!(notice_marker(&w), notice_marker(&other), "one marker per outcome");
     assert!(crate::merge_pr::refs::closing_refs(&n).is_empty(), "a notice closes nothing");
+}
+
+#[test]
+fn main_watch_rejects_a_release_branch_landing() {
+    let (_dir, store) = store();
+    let mut f = Fake::new();
+    let mut p = facts(PullState::Merged, &sha('a'), &sha('b'));
+    p.base = "release".into();
+    f.pulls.insert(7, p);
+    put(&store, &registered(7, &sha('a')));
+    run_pass(&mut f, &store, || false, at(2));
+    let w = store.load(7).unwrap();
+    assert_eq!(w.state, WatchState::Unresolved);
+    assert!(w.landed.is_none() && f.ci_reads.is_empty());
+    assert!(w.detail.unwrap().starts_with("landed_base_mismatch"));
+}
+
+#[test]
+fn a_direct_merge_waits_for_positive_readback_across_ticks() {
+    let (_dir, store) = store();
+    let mut f = Fake::new();
+    let mut w = reverting(7, &sha('b'));
+    opened_by_this_watch(&mut w, 900);
+    let head = revert_pr_is_ready(&mut f, 900);
+    f.merge_readback = Some(None);
+    put(&store, &w);
+    run_pass(&mut f, &store, || false, at(4));
+    assert!(store.load(7).unwrap().revert.unwrap().awaiting_receipt);
+    for (state, commit) in [(PullState::Open, ""), (PullState::Merged, "abc")] {
+        f.pulls.insert(900, facts(state, &head, commit));
+        run_pass(&mut f, &store, || false, at(4));
+        assert_eq!(store.load(7).unwrap().state, WatchState::Reverting);
+        assert!(f.comments.is_empty());
+    }
+    f.pulls
+        .insert(900, facts(PullState::Merged, &head, &sha('d')));
+    run_pass(&mut f, &store, || false, at(5));
+    assert_eq!(store.load(7).unwrap().revert.unwrap().commit, Some(sha('d')));
+    assert_eq!(f.merges.len(), 1);
+}
+
+#[test]
+fn both_merge_paths_reject_a_receipt_for_a_different_head_or_base() {
+    for direct in [true, false] {
+        for wrong_head in [true, false] {
+            let (_dir, store) = store();
+            let mut f = Fake::new();
+            let mut w = reverting(7, &sha('b'));
+            opened_by_this_watch(&mut w, 900);
+            revert_pr_is_ready(&mut f, 900);
+            let mut receipt = facts(PullState::Merged, &sha('e'), &sha('d'));
+            if wrong_head {
+                receipt.head = sha('a');
+            } else {
+                receipt.base = "release".into();
+            }
+            if direct {
+                f.merge_readback = Some(Some(receipt));
+            } else {
+                f.pulls.insert(900, receipt);
+            }
+            put(&store, &w);
+            run_pass(&mut f, &store, || false, at(4));
+            let w = store.load(7).unwrap();
+            assert_eq!(w.state, WatchState::Unresolved);
+            assert!(w.revert.unwrap().commit.is_none());
+            assert!(f
+                .comments
+                .iter()
+                .all(|(_, body)| !body.contains("Reverted automatically")));
+        }
+    }
+}
+
+#[test]
+fn invalid_merge_mode_holds_until_the_queue_can_take_the_revert() {
+    let (_dir, store) = store();
+    let mut f = Fake::new();
+    let mut w = reverting(7, &sha('b'));
+    opened_by_this_watch(&mut w, 900);
+    revert_pr_is_ready(&mut f, 900);
+    put(&store, &w);
+    f.mode_error = Some("invalid merge mode".into());
+    run_pass(&mut f, &store, || false, at(4));
+    assert!(f.merges.is_empty() && f.labels.is_empty() && f.ci_reads.is_empty());
+    f.mode_error = None;
+    f.queue = true;
+    run_pass(&mut f, &store, || false, at(5));
+    assert_eq!(f.labels, vec![900]);
+    assert!(f.merges.is_empty());
+}
+
+#[test]
+fn a_busy_watch_is_skipped_and_reloaded_after_its_owner_finishes() {
+    let (dir, store) = store();
+    let mut f = Fake::new();
+    put(&store, &reverting(7, &sha('b')));
+    let second = Store::for_root(dir.path());
+    let guard = store.try_lock(7).unwrap().unwrap();
+    run_pass(&mut f, &second, || false, at(4));
+    assert!(f.construct_plans.is_empty());
+    assert!(register(&mut f, &second, NWO, 7, &sha('a'), "champion", at(4)).is_err());
+    drop(guard);
+    run_pass(&mut f, &second, || false, at(4));
+    run_pass(&mut f, &store, || false, at(4));
+    assert_eq!(f.construct_plans.len(), 1);
+    assert_eq!(f.opened.len(), 1);
+}
+
+#[test]
+fn a_failed_terminal_notice_is_delivered_by_a_later_pass() {
+    let (dir, store) = store();
+    let mut f = Fake::new();
+    put(&store, &reverting(7, &sha('b')));
+    f.construct.push_back(Err(ConstructError::NotOnBase));
+    f.comment_ok = false;
+    crate::observability::ops::capture::without_global_sink(|| {
+        run_pass(&mut f, &store, || false, at(4))
+    });
+    let w = store.load(7).unwrap();
+    assert_eq!(w.state, WatchState::Unresolved);
+    assert!(w.notify.is_some() && !w.pending_events.is_empty());
+    let again = Store::for_root(dir.path());
+    f.comment_ok = true;
+    let (_, emitted) =
+        crate::observability::ops::capture::capture(|| run_pass(&mut f, &again, || false, at(5)));
+    assert_eq!(f.comments.len(), 1);
+    assert_eq!(events(&emitted, "unresolved"), 1);
+    assert!(again.open().is_empty());
 }

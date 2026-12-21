@@ -3094,13 +3094,19 @@ protected path (#16708) gets one more thing: a **watch** that reverts it
 automatically when the commit it landed as fails a *required* check.
 
 - `loom-daemon main-ci-watch register --pr N --head <sha>` is Champion's one
-  call before the merge. Exit 0 means a watch for `(PR, head)` is on disk in
-  the canonical checkout's `.loom/state/main-ci-watch/`; anything else keeps
-  the PR on hold. Idempotent for the same head.
+  call before the merge. The worker sends its repository, PR and head to the
+  running daemon over its owner-controlled socket. Exit 0 confirms the daemon
+  persisted the watch in the matching reconciled workspace. An unreachable
+  daemon or ambiguous workspace keeps the merge on hold. A retry for the same
+  head returns the existing registration.
 - The claim-reconciliation tick steps every open watch. It ties the merge to
   the commit the PR became (`merge_commit_sha`: a squash, a merge, or a
   merge-queue group commit) only when the PR merged at exactly the registered
-  head, then reads that commit's required contexts until they conclude:
+  head on the default branch. The watch verifies the required publisher and
+  the destination push. Actions results must belong to that push's workflow
+  suite. Other Apps must supply matching push evidence in their check suite.
+  A legacy commit status alone cannot establish the destination branch.
+  The watch follows the verified results until they conclude:
   `green`, or `reverting` on a completed failure. A cancelled, missing or
   still-running check is not a verdict; past a bounded window the watch ends
   `unresolved` and says why — on the PR, in the log and in telemetry.
@@ -3112,13 +3118,16 @@ automatically when the commit it landed as fails a *required* check.
   call `merge-pr.sh` makes, pinned to that head. In a merge-queue repository
   the PR is offered to review (`loom:review-requested`) instead, because the
   queue's own authorization check requires a Judge. A conflicting or refused
-  revert is never forced.
+  revert is never forced. The completion receipt must identify the expected
+  base, the built head and a full landed commit SHA. The watch retries an
+  incomplete receipt and surfaces a mismatched receipt as unresolved.
 - `loom-daemon main-ci-watch list` prints every watch of the checkout;
   `loom-daemon main-ci-watch tick` runs one pass by hand.
   `LOOM_MAIN_CI_WATCH_SETTLE_SECS` (default `21600`) bounds how long an
   unsettled CI or an unlanded revert is waited on.
 - Telemetry: one `main_ci_watch.event` record per landing, revert or
-  unresolved watch, emitted once per workspace across restarts
+  unresolved watch. The daemon retries pending notices and telemetry after
+  restart. Event replays share a stable `loom.fact_id`
   ([`telemetry-schema.md`](telemetry-schema.md#main_ci_watchevent--a-protected-merge-landing-its-revert-or-an-unresolved-watch)).
 
 A red `main` that no registered merge explains is still the gate's to
