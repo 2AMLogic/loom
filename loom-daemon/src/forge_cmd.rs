@@ -426,29 +426,54 @@ fn gh_passthrough(entity: &str, args: &[String]) -> Result<()> {
     // #16653: for non-interactive `issue create` / `pr create`, capture stdout
     // and replay it verbatim so we observe the created item number for the
     // attempt's `loom.output.*` telemetry. Interactive TTYs keep raw passthrough.
-    let capture_create = matches!(entity, "issue" | "pr")
-        && args.first().is_some_and(|a| a == "create")
-        && !std::io::stdout().is_terminal();
-    if capture_create {
-        let outcome = crate::gh_invocation::GhInvocation::new(
-            crate::gh_invocation::Operation::new("forge.passthrough"),
-            crate::gh_invocation::AccessIntent::Write,
-            crate::gh_invocation::GhTarget::None,
-            FORGE_CMD_TIMEOUT,
+    let noninteractive = !std::io::stdout().is_terminal();
+    let capture_create = noninteractive
+        && matches!(entity, "issue" | "pr")
+        && args.first().is_some_and(|a| a == "create");
+    let argv: Vec<String> = std::iter::once(entity.to_owned())
+        .chain(args.iter().cloned())
+        .collect();
+    let call = |intent| forge_inv("forge.passthrough", intent, "gh").args(&argv);
+    // Only captured calls can retry on a different credential before
+    // emitting output. The read router owns that retry and its accounting.
+    let capture = if noninteractive
+        && args.first().is_some_and(|a| a == "list")
+        && (crate::forge_gateway::adopted() || crate::forge_identity::front_root().is_some())
+        && crate::forge_identity::route::is_github(
+            crate::forge_etag_store::effective_host(None).as_deref(),
         )
-        .args(std::iter::once(entity).chain(args.iter().map(String::as_str)))
-        .inherit_stdin()
-        .run();
+        && crate::agent_gh::read_route::is_read(&argv)
+    {
+        crate::forge_gateway::require_cli_read_route();
+        // The facade chose the credential. Running the front here could
+        // choose again or book a second row for the same listing.
+        let gh = crate::agent_gh::next_gh::resolve().ok_or_else(|| anyhow!("gh not found"))?;
+        Some(
+            call(AccessIntent::Read)
+                .program(gh)
+                .current_dir(std::env::current_dir()?),
+        )
+    } else if capture_create {
+        Some(call(AccessIntent::Write).inherit_stdin())
+    } else {
+        None
+    };
+    if let Some(capture) = capture {
+        let outcome = capture.run();
         match outcome {
             CmdOutcome::Ran(out) => {
                 let _ = std::io::stdout().write_all(&out.stdout);
                 let _ = std::io::stdout().flush();
                 let _ = std::io::stderr().write_all(&out.stderr);
-                if out.status.success() {
+                if capture_create && out.status.success() {
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     passthrough_output::record_simple(entity, args, Some(&stdout));
                 }
                 std::process::exit(out.status.code().unwrap_or(1));
+            }
+            CmdOutcome::Unavailable(u @ crate::cmd_out::Unavailable::Shed { .. }) => {
+                eprintln!("{u}");
+                std::process::exit(75);
             }
             CmdOutcome::Unavailable(u) => return Err(anyhow!("failed to exec gh: {u}")),
         }
@@ -466,16 +491,10 @@ fn gh_passthrough(entity: &str, args: &[String]) -> Result<()> {
     // #10089: it is still a facade invocation (`.passthrough()` = inherited
     // stdio, no deadline) so the call is counted under `forge.passthrough`.
     let before = passthrough_output::before_write(entity, args);
-    let completion = crate::gh_invocation::GhInvocation::new(
-        crate::gh_invocation::Operation::new("forge.passthrough"),
-        crate::gh_invocation::AccessIntent::Write,
-        crate::gh_invocation::GhTarget::None,
-        FORGE_CMD_TIMEOUT,
-    )
-    .args(std::iter::once(entity).chain(args.iter().map(String::as_str)))
-    .passthrough()
-    .execute()
-    .map_err(|e| anyhow!("failed to exec gh: {e}"))?;
+    let completion = call(AccessIntent::Write)
+        .passthrough()
+        .execute()
+        .map_err(|e| anyhow!("failed to exec gh: {e}"))?;
     let crate::gh_invocation::GhCompletion::Passthrough(status) = completion else {
         return Err(anyhow!("failed to exec gh: unexpected captured completion"));
     };
