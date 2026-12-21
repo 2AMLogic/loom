@@ -274,6 +274,22 @@ pub(crate) fn sandbox_unavailable_in(log: &Path, sweep_id: &str) -> bool {
     })
 }
 
+/// Whether the step `sweep_id`'s own dispatch section in `log` shows its
+/// OpenCode run ended on the model's output-length cap (#13521): the run's
+/// last harness event is a `step_finish` that said `reason=length`, so the
+/// session never reached its turn's end and no `LOOM_STEP_OUTCOME` line
+/// could follow. Read by [`crate::opencode_finish::run_ended_on_length_cap`],
+/// beside the reader of the step's `loom.runtime.finish` spans, so the class
+/// and the spans are built from the same events. `false` for another
+/// runtime, an unreadable log and a log with no section of this sweep.
+pub(crate) fn length_capped_in(log: &Path, sweep_id: &str, runtime: Option<&str>) -> bool {
+    if runtime != Some("opencode") {
+        return false;
+    }
+    crate::step_dispatch::outcome_ledger::read_dispatch_region(log, sweep_id)
+        .is_some_and(|region| crate::opencode_finish::run_ended_on_length_cap(&region))
+}
+
 /// The fast-fail window: the wider of `FAST_FAIL_WINDOW_SECS` and this
 /// host's configured `insta_crash_secs` ([`crate::sweep_registry::is_fast_failure`]'s
 /// own bound).
@@ -646,6 +662,22 @@ pub(crate) fn no_outcome_line_with_pr(failure: RoleFailure) -> RoleFailure {
     use crate::observability::lifecycle::step;
     if failure.class() == step::NO_OUTCOME_LINE.class {
         step::NO_OUTCOME_LINE_PR_OPENED.failure(failure.exit_code())
+    } else {
+        failure
+    }
+}
+
+/// A `step-no-outcome-line` failure of a Builder step that opened no PR and
+/// whose run the harness ended on the model's output-length cap (#13521)
+/// becomes `step-no-outcome-line-length-capped`; any other failure is
+/// unchanged, so a PR known keeps its own class. The tick outcome stays a
+/// `Failure`: only the class splits, so the cap is countable apart from a
+/// session that ended its turn without the line.
+#[must_use]
+pub(crate) fn no_outcome_line_length_capped(failure: RoleFailure) -> RoleFailure {
+    use crate::observability::lifecycle::step;
+    if failure.class() == step::NO_OUTCOME_LINE.class {
+        step::NO_OUTCOME_LINE_LENGTH_CAPPED.failure(failure.exit_code())
     } else {
         failure
     }
@@ -1114,6 +1146,19 @@ impl SweepRegistry {
         if let Some(recovery) = recovery {
             failure = failure.map(|f| recovered_pr_failure(f, recovery));
         }
+        // #13521: no line and no PR reads how the run ended. A session the
+        // harness ended on the model's output-length cap never reached its
+        // turn's end: not a session that skipped the Completion step. A PR
+        // known, a pushed branch or a cause on record keeps its class;
+        // another runtime or an unreadable log keeps `no-outcome-line`.
+        let length_capped = role == StepRole::Builder
+            && line.is_none()
+            && pr_number.is_none()
+            && matches!(end, StepEnd::Exited(Some(0)))
+            && length_capped_in(&log_path, sweep_id, info.map(|i| i.runtime.as_str()));
+        if length_capped {
+            failure = failure.map(no_outcome_line_length_capped);
+        }
         // #16273: a death at the scope's memory ceiling is `memory-ceiling`
         // on both vocabularies — `role_tick.outcome` here and the `loom.sweep`
         // close below — ahead of the exit shape and of a provider exhaustion.
@@ -1163,6 +1208,7 @@ impl SweepRegistry {
             info.and_then(|i| i.effort.as_deref()),
             self.step_points(sweep_id),
             pr_number,
+            length_capped,
             provider_refusal,
             post,
             verdict.as_ref(),

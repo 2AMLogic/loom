@@ -250,7 +250,6 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.tokens.cache_write_1h",
     "loom.tokens.first_turn_cache_read",
     "loom.tokens.first_turn_cache_write",
-    "loom.tokens.cache_affinity_hit",
     "loom.usage.turn_count",
     "loom.usage.prompt_cache_ttl",
     "gen_ai.usage.input_tokens",
@@ -565,6 +564,7 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.seat_reclaim.clones_removed",
     "loom.seat_reclaim.duration_ms",
     "loom.seat_reclaim.error",
+    "loom.seat_reclaim.trigger",
 ];
 
 /// Longest label value kept, in bytes.
@@ -1235,7 +1235,7 @@ impl MetricName {
     pub fn description(self) -> &'static str {
         match self {
             Self::DispatchDecisions => "Work-finder candidate outcomes per tick, by reason.",
-            Self::DispatchCandidates => "Ready candidates seen by one work-finder tick.",
+            Self::DispatchCandidates => "Ready candidates seen by the work-finder queue snapshot.",
             Self::DispatchPoolItems => "Items the work finder can draw now, by repo and step.",
             Self::DispatchExcludedItems => {
                 "Items the work finder excluded from the draw, by repo and reason."

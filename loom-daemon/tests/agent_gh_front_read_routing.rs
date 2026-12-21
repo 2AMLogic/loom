@@ -140,6 +140,7 @@ impl Sandbox {
             .env("LOOM_GH_BIN", self.p("next-gh"))
             .env("STUB_LOG", self.p("calls.log"))
             .env("TMPDIR", self.p("tmp"))
+            .env("XDG_CACHE_HOME", self.p("tmp/xdg-cache"))
             .env("HOME", self.p("home"))
             .env("LOOM_LISTING_CACHE_DIR", self.p("tmp/etag-cache"))
             .env("LOOM_FORGE_TYPE", "github")
@@ -306,8 +307,7 @@ fn a_reader_fault_sheds_the_read_and_never_uses_the_writer() {
     let diff = sb.gh(DIFF, &env);
     shed(&diff);
     assert_eq!(sb.dirs_for("pr diff"), std::slice::from_ref(&reader));
-    // The gateway's outage marker is never written beside a reader.
-    assert!(!reader.parent().unwrap().join("outage-until").exists());
+    assert!(!sb.p("tmp/xdg-cache/loom-gateway-outages").exists());
 }
 
 #[test]
@@ -331,6 +331,49 @@ fn a_readers_own_refusal_sheds_the_read_and_never_uses_the_writer() {
         shed(&diff);
         assert_eq!(sb.dirs_for("pr diff"), std::slice::from_ref(&reader), "{msg}");
     }
+}
+
+#[test]
+fn a_gateway_credential_refusal_sheds_or_uses_the_next_reader() {
+    let sb = Sandbox::new();
+    let (base, gateway) = sb.publish_gateway("acme");
+    let mut env = vec![
+        ("LOOM_GH_GATEWAY_DIR", base.as_path()),
+        ("STUB_FAIL_DIR", gateway.as_path()),
+        ("STUB_FAIL_MSG", Path::new("gh: Bad credentials (HTTP 401)")),
+    ];
+    let refused = sb.gh(DIFF, &env);
+    shed(&refused);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("(loom-shed)"));
+    assert_eq!(sb.dirs_for("pr diff"), std::slice::from_ref(&gateway));
+    assert!(!sb.p("tmp/xdg-cache/loom-gateway-outages").exists());
+
+    let reader = sb.publish_reader("acme");
+    let ws = sb.p("ws");
+    env.push(("LOOM_GH_READER_ROOT", &ws));
+    let retried = sb.gh(DIFF, &env);
+    ok(&retried);
+    assert_eq!(retried.stdout, b"ok\n");
+    assert!(!String::from_utf8_lossy(&retried.stderr).contains("Bad credentials"));
+    assert_eq!(sb.dirs_for("pr diff"), [gateway.clone(), gateway, reader]);
+}
+
+#[test]
+fn a_gateway_validation_error_is_returned_to_the_caller() {
+    let sb = Sandbox::new();
+    let (base, gateway) = sb.publish_gateway("acme");
+    let message = "gh: Validation failed (HTTP 422)";
+    let answer = sb.gh(
+        DIFF,
+        &[
+            ("LOOM_GH_GATEWAY_DIR", &base),
+            ("STUB_FAIL_DIR", &gateway),
+            ("STUB_FAIL_MSG", Path::new(message)),
+        ],
+    );
+    assert_eq!(answer.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&answer.stderr).trim(), message);
+    assert_eq!(sb.dirs_for("pr diff"), [gateway]);
 }
 
 #[test]
@@ -422,6 +465,7 @@ fn a_cli_subcommand_without_either_variable_reads_on_the_writer() {
 fn a_cli_subcommand_whose_gateway_fails_sheds_instead_of_using_the_writer() {
     let sb = Sandbox::new();
     let (base, profile) = sb.publish_gateway("acme");
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o500)).unwrap();
     let _ = sb.cli(
         WAIT,
         &[
@@ -429,7 +473,100 @@ fn a_cli_subcommand_whose_gateway_fails_sheds_instead_of_using_the_writer() {
             ("STUB_FAIL_DIR", profile.as_path()),
         ],
     );
+    // A new front shares the CLI's hold even on the read-only publication.
+    let next = sb.gh(DIFF, &[("LOOM_GH_GATEWAY_DIR", base.as_path())]);
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    shed(&next);
+    assert!(sb.dirs_for("pr diff").is_empty());
     let dirs = sb.dirs_with("repos/acme/widget/pulls/42");
     assert!(!dirs.is_empty(), "the gateway was tried");
     assert!(!dirs.contains(&sb.p("writer")), "the writer was used: {dirs:?}");
+}
+
+/// #17514 (2AMLogic/2am#4815 removes the host-held reader keys): a host
+/// with a gateway and no reader App. During a recorded gateway outage no
+/// profile is live and nothing else can serve a read, so every chain sheds
+/// it — the facade's conditional read, the front's classified passthrough, a
+/// CLI subcommand's read — and none runs it on the session's credential.
+/// Both as the daemon launches a session (its reader root exported, holding
+/// no reader) and without that variable: before, the outage un-adopted the
+/// base and the host read as "no pool at all", the one case that reads on
+/// the writer.
+#[test]
+fn on_a_gateway_only_host_a_recorded_outage_sheds_reads_never_using_the_writer() {
+    for with_reader_root in [false, true] {
+        let sb = Sandbox::new();
+        let ws = sb.p("ws");
+        let reader_root = with_reader_root.then_some(("LOOM_GH_READER_ROOT", ws.as_path()));
+        let (base, _) = sb.publish_gateway("acme");
+        std::fs::write(
+            sb.p("ws/.loom/config.json"),
+            r#"{"forge": {"identities": {"readers": []}}}"#,
+        )
+        .unwrap();
+        let soon = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 300;
+        private_file(&base.join("outage-until"), &soon.to_string());
+        let env: Vec<(&str, &Path)> = [Some(("LOOM_GH_GATEWAY_DIR", base.as_path())), reader_root]
+            .into_iter()
+            .flatten()
+            .collect();
+        let tag = format!("reader root {reader_root:?}");
+
+        for host in ["github.com", "GitHub.com"] {
+            let mut env = env.clone();
+            env.push(("GH_HOST", Path::new(host)));
+            shed(&sb.gh(VIEW, &env));
+            shed(&sb.gh(DIFF, &env));
+        }
+        assert!(
+            sb.dirs_for("api --include repos/acme/widget/issues/42")
+                .is_empty(),
+            "{tag}: a conditional read was sent: {:?}",
+            sb.dirs_for("api --include")
+        );
+        assert!(sb.dirs_for("pr diff").is_empty(), "{tag}: a passthrough was sent");
+
+        // A CLI subcommand an agent session runs.
+        let _ = sb.cli(WAIT, &env);
+        let dirs = sb.dirs_with("repos/acme/widget/pulls/42");
+        assert!(!dirs.contains(&sb.p("writer")), "{tag}: the writer was used: {dirs:?}");
+
+        let mut enterprise = env.clone();
+        enterprise.push(("GH_HOST", Path::new("enterprise.example")));
+        ok(&sb.gh(VIEW, &enterprise));
+        ok(&sb.gh(DIFF, &enterprise));
+        assert_eq!(sb.dirs_for("issue view"), [sb.p("writer")], "{tag}");
+        assert_eq!(sb.dirs_for("pr diff"), [sb.p("writer")], "{tag}");
+
+        // A write is unaffected: the session's credential.
+        ok(&sb.gh(COMMENT, &env));
+        assert_eq!(sb.dirs_for("issue comment"), [sb.p("writer")], "{tag}");
+    }
+}
+
+/// The owner policy survives a failed key lookup which removed the profile.
+/// Fresh front and CLI processes still shed, even when no profile can serve
+/// the configured owner. Explicit removal of the base restores direct reads.
+#[test]
+fn a_missing_configured_gateway_profile_sheds_front_and_cli_reads() {
+    let sb = Sandbox::new();
+    let (base, profile) = sb.publish_gateway("acme");
+    private_file(&base.join(".configured-owners"), "acme");
+    std::fs::remove_dir_all(profile).unwrap();
+    let env = [("LOOM_GH_GATEWAY_DIR", base.as_path())];
+
+    shed(&sb.gh(VIEW, &env));
+    shed(&sb.gh(DIFF, &env));
+    let _ = sb.cli(WAIT, &env);
+    assert!(sb.dirs_for("api --include").is_empty(), "a read was sent");
+    assert!(sb.dirs_for("pr diff").is_empty(), "a passthrough was sent");
+    assert!(sb.dirs_with("repos/acme/widget/pulls/42").is_empty(), "a CLI read was sent");
+
+    std::fs::remove_dir_all(&base).unwrap();
+    ok(&sb.gh(VIEW, &env));
+    assert_eq!(sb.dirs_for("api --include repos/acme/widget/issues/42"), [sb.p("writer")]);
 }

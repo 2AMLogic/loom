@@ -2802,10 +2802,8 @@ exec "$1" "$2" "$3" "$4" "$0.fs$5" "$0.fs$6" "$7" "$8"
                     ws.path(),
                     LaunchSeatRequest {
                         model: None,
-                        role: Some("builder"),
                         pin_account: Some(pin),
                         auto_unpin: true,
-                        probe: false,
                     },
                 )
                 .unwrap_or_else(|error| panic!("{case}: {error}"));
@@ -4406,6 +4404,164 @@ fn a_no_line_builder_that_opened_a_pr_has_its_own_step_class() {
     assert_eq!(split.exit_code(), Some(0));
     let other = step_failure(StepRole::Builder, StepEnd::Exited(Some(3)), None, None).unwrap();
     assert_eq!(super::capture::no_outcome_line_with_pr(other).class(), "step-exit-nonzero");
+}
+
+/// #13521: the length cap renames `step-no-outcome-line` alone — a PR known,
+/// a pushed branch and any other cause on record keep their class — and it
+/// is read off the step's own dispatch section, on OpenCode only.
+#[test]
+fn a_no_line_builder_whose_run_was_length_capped_has_its_own_step_class() {
+    use crate::observability::lifecycle::step;
+    let no_line = step_failure(StepRole::Builder, StepEnd::Exited(Some(0)), None, None).unwrap();
+    let capped = super::capture::no_outcome_line_length_capped(no_line.clone());
+    assert_eq!(
+        (capped.class(), capped.exit_code()),
+        (step::NO_OUTCOME_LINE_LENGTH_CAPPED.class, Some(0))
+    );
+    assert_eq!(capped.class(), "step-no-outcome-line-length-capped");
+    let opened = super::capture::no_outcome_line_with_pr(no_line);
+    assert_eq!(
+        super::capture::no_outcome_line_length_capped(opened).class(),
+        "step-no-outcome-line-pr-opened"
+    );
+    let other = step_failure(StepRole::Builder, StepEnd::Exited(Some(3)), None, None).unwrap();
+    assert_eq!(
+        super::capture::no_outcome_line_length_capped(other).class(),
+        "step-exit-nonzero"
+    );
+
+    let dir = tempdir().unwrap();
+    let log = dir.path().join("step-builder-13521.log");
+    let header = |sweep: &str| {
+        format!("==== loom-daemon dispatch: t sweep_id={sweep} item=13521 step=builder ====\n")
+    };
+    let event = |kind: &str, reason: &str| {
+        format!(
+            r#"{{"type":"{kind}","timestamp":1797829400000,"sessionID":"ses_13521","part":{{"type":"step-finish","reason":"{reason}","tokens":{{"reasoning":31999,"output":1}}}}}}"#
+        )
+    };
+    let cut = format!(
+        "{}{}\n{}\n",
+        header("step-builder-13521-1"),
+        event("step_finish", "tool-calls"),
+        event("step_finish", "length")
+    );
+    std::fs::write(&log, &cut).unwrap();
+    assert!(super::capture::length_capped_in(&log, "step-builder-13521-1", Some("opencode")));
+    // Another runtime, an unknown runtime and another dispatch's section
+    // read no cap, even over the same events.
+    assert!(!super::capture::length_capped_in(&log, "step-builder-13521-1", Some("claude")));
+    assert!(!super::capture::length_capped_in(&log, "step-builder-13521-1", None));
+    assert!(!super::capture::length_capped_in(
+        &log,
+        "step-builder-13521-10",
+        Some("opencode")
+    ));
+    assert!(!super::capture::length_capped_in(
+        &dir.path().join("none.log"),
+        "step-builder-13521-1",
+        Some("opencode")
+    ));
+
+    // A run that went on past a cut, or stopped on its own, is no cap.
+    std::fs::write(&log, format!("{cut}{}\n", event("step_finish", "stop"))).unwrap();
+    assert!(!super::capture::length_capped_in(
+        &log,
+        "step-builder-13521-1",
+        Some("opencode")
+    ));
+    // The lease-renewal loop's own lines after the session's last event are
+    // not harness events: the cap still reads.
+    std::fs::write(&log, format!("{cut}lease renewed\n")).unwrap();
+    assert!(super::capture::length_capped_in(&log, "step-builder-13521-1", Some("opencode")));
+}
+
+/// #13521: the retained shape of a Builder step the harness cut on the
+/// model's output-length cap (sanitized; on `loom-crew-3`, 2026-12-08 to
+/// 2026-12-21, 46 of the 47 OpenCode Builder steps that exited 0 with no
+/// line ended this way, on `glm-5.4` with 31,866–32,000 reasoning tokens on
+/// the final message). Replayed through the step's own end, it closes under
+/// its own class and still records no outcome; the same events on another
+/// runtime, or a final that stopped on its own, keep `step-no-outcome-line`.
+#[test]
+#[serial]
+fn a_length_capped_builder_step_ends_under_its_own_class() {
+    const ITEM: u32 = 13_521;
+    for (runtime, final_reason, expected) in [
+        ("opencode", "length", "step-no-outcome-line-length-capped"),
+        ("opencode", "stop", "step-no-outcome-line"),
+        ("claude", "length", "step-no-outcome-line"),
+    ] {
+        let dir = tempdir().unwrap();
+        std::env::remove_var(crate::sweep_outcomes::ROLE_TICK_TELEMETRY_JOURNAL_PATH_ENV);
+        let mut reg =
+            crate::sweep_registry::test_support::fixture_registry_with_lease_gh(dir.path(), "", 0);
+        let id = format!("step-builder-{ITEM}-1");
+        let log = reg.compute_step_log_path(ITEM, StepRole::Builder);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        // The session's own stream: a tool call, then a final message the
+        // cap ended with no text part (or, in the control, a `stop`).
+        std::fs::write(
+            &log,
+            format!(
+                "==== loom-daemon dispatch: t sweep_id={id} item={ITEM} step=builder ====\n\
+                 {{\"type\":\"step_start\",\"sessionID\":\"ses_13521\"}}\n\
+                 {{\"type\":\"tool_use\",\"sessionID\":\"ses_13521\",\"part\":{{\"type\":\"tool\",\"tool\":\"loom_read\"}}}}\n\
+                 {{\"type\":\"step_finish\",\"sessionID\":\"ses_13521\",\"part\":{{\"type\":\"step-finish\",\"reason\":\"tool-calls\"}}}}\n\
+                 {{\"type\":\"step_start\",\"sessionID\":\"ses_13521\"}}\n\
+                 {{\"type\":\"reasoning\",\"sessionID\":\"ses_13521\",\"part\":{{\"type\":\"reasoning\",\"text\":\"…\"}}}}\n\
+                 {{\"type\":\"step_finish\",\"sessionID\":\"ses_13521\",\"part\":{{\"type\":\"step-finish\",\"reason\":\"{final_reason}\",\"tokens\":{{\"reasoning\":31999,\"output\":1}}}}}}\n"
+            ),
+        )
+        .unwrap();
+        reg.entries.insert(
+            id.clone(),
+            SweepInfo {
+                runtime: runtime.into(),
+                ..SweepInfo::test_fixture(
+                    id.clone(),
+                    SweepKind::Step {
+                        item: ITEM,
+                        role: StepRole::Builder,
+                    },
+                    2_147_483_640,
+                    log,
+                )
+            },
+        );
+        // A stand-in for `loom-daemon lease pr reap`, so the end's reap is a no-op.
+        let fake_daemon = dir.path().join("fake-loom-daemon.sh");
+        std::fs::write(&fake_daemon, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+        let mut perms = std::fs::metadata(&fake_daemon).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_daemon, perms).unwrap();
+        let _bin = crate::pr_lease_reap::daemon_bin_for_test(fake_daemon);
+
+        let line =
+            reg.end_step(&id, ITEM, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(0)), None);
+        assert!(line.is_none(), "{runtime}/{final_reason}: the session wrote no line");
+
+        let journal =
+            crate::sweep_outcomes::default_role_tick_telemetry_path(&reg.config.workspace_root);
+        let named = |records: &[crate::telemetry::RoleTickOutcomeRecord]| {
+            records
+                .iter()
+                .find(|r| r.sweep_id.as_deref() == Some(id.as_str()))
+                .cloned()
+        };
+        assert!(
+            crate::sweep_registry::test_support::wait_for_condition(30_000, || {
+                named(&crate::sweep_outcomes::read_all_role_tick_outcomes(&journal)).is_some()
+            }),
+            "{runtime}/{final_reason}: the step's record: {}",
+            journal.display()
+        );
+        let record = named(&crate::sweep_outcomes::read_all_role_tick_outcomes(&journal)).unwrap();
+        assert_eq!(record.result, crate::telemetry::RoleTickResult::Failure);
+        assert_eq!(record.failure_class.as_deref(), Some(expected), "{runtime}/{final_reason}");
+        assert_eq!(record.step_class.as_deref(), Some("none"));
+        let _ = super::ended::take(&reg.config.workspace_root);
+    }
 }
 
 /// #17036: a PR the daemon opened from the session's pushed branch is its

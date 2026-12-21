@@ -863,7 +863,7 @@ fn an_observed_exit_1_is_exported_as_1_beside_its_class_and_an_unobserved_one_ha
     let close = |end| {
         let mut record = span(TraceContext::root(true));
         record.status = SpanStatus::Error;
-        record.attributes = step_failure(end, None, None, None).attributes();
+        record.attributes = step_failure(end, None, None, false, None).attributes();
         record
     };
     let observed = close(StepEnd::Exited(Some(1)));

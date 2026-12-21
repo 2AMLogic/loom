@@ -137,8 +137,8 @@ fn int(value: usize) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-/// The tick's metric points: non-zero decision counters plus the candidate
-/// and cap gauges.
+/// The completed tick's metric points: non-zero decision counters and the
+/// cap gauge. The candidate gauge travels with the queue snapshot.
 #[must_use]
 pub fn tick_points(report: &TickReport, max_concurrent: usize) -> Vec<MetricPoint> {
     let mut points: Vec<MetricPoint> = decision_counts(report)
@@ -148,7 +148,6 @@ pub fn tick_points(report: &TickReport, max_concurrent: usize) -> Vec<MetricPoin
             MetricPoint::int(MetricName::DispatchDecisions, int(count)).label("reason", reason)
         })
         .collect();
-    points.push(MetricPoint::int(MetricName::DispatchCandidates, int(report.seen)));
     points.push(MetricPoint::int(MetricName::DispatchMaxConcurrent, int(max_concurrent)));
     points
 }
@@ -435,5 +434,7 @@ pub fn record_tick(
         .unwrap_or_else(std::sync::PoisonError::into_inner) =
         Some((completed_at, tick.context.clone()));
     sink.emit_span(tick);
-    sink.emit_metrics_since(tick_points(report, max_concurrent), Some(started_at));
+    // The alert uses DispatchMaxConcurrent as the once-per-tick completion
+    // signal. Its timestamp also identifies the completed queue batch.
+    sink.emit_metrics_over(tick_points(report, max_concurrent), Some(started_at), completed_at);
 }
