@@ -660,6 +660,40 @@ pub fn cli_entrypoint(args: CommentArgs) -> anyhow::Result<()> {
                 )
             })?,
     };
+    // #17593: an ordinary comment is offered to the github-write Worker
+    // first. A comment carrying a control marker, a Gitea checkout, and
+    // every install with the route off (the default) take the direct post
+    // below, unchanged.
+    if args.authorized_connection.is_none() {
+        use crate::forge_write_worker::{self as worker, Outcome};
+        let sent = append_dashboard_footer(&nwo, number, args.is_pr, &body);
+        match worker::try_comment(Path::new("."), &nwo, number, args.is_pr, &body, &sent) {
+            Outcome::Done(posted) => {
+                crate::telemetry::trace::journal::forge_output::record_ambient(
+                    &crate::telemetry::trace::journal::forge_output::ForgeOutput::Comment(number),
+                );
+                println!("{}", posted.url);
+                return Ok(());
+            }
+            Outcome::Direct(why) => {
+                if let Some(note) = why.note() {
+                    eprintln!("loom-daemon forge comment: {note}");
+                }
+            }
+            Outcome::Retryable {
+                retry_after_s,
+                detail,
+                ..
+            } => {
+                eprintln!(
+                    "loom-daemon forge comment: {}",
+                    worker::retryable_message("the comment", retry_after_s, &detail)
+                );
+                std::process::exit(worker::EX_TEMPFAIL);
+            }
+            Outcome::Failed(why) => anyhow::bail!("github-write: {why}"),
+        }
+    }
     let response = if args.authorized.is_some() {
         post_comment_authorized(
             crate::forge_cmd::gh_bin(),

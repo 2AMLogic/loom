@@ -915,6 +915,80 @@ invocations, and stop the whole loop at the first rate-limit refusal instead
 of moving on to the next repository. A partial answer with a healthy
 credential is better than a complete one that throttles the host.
 
+### Content-creating writes through the write Worker (#17593)
+
+GitHub limits how fast one identity may create content (comments, issues,
+pull requests, reviews), separately from the hourly quota. Until #17593 every
+such write from every host went direct to GitHub as the one dispatch App; on
+2026-12-21 that App made about 600 in an hour, GitHub refused more, and
+dispatch stopped for about 30 minutes (#17573). The operator ruled on
+2026-12-21 (recorded on #17593) that the writes which need no trusted author
+go through the `github-write` Worker, which writes as its own Apps and paces
+per App.
+
+**Off by default.** `forge.writeWorker.enabled: true` turns the route on
+(`LOOM_FORGE_WRITE_WORKER=1` / `0` overrides it either way for one process
+tree). With it off, nothing below runs: no key is read and no connection is
+opened. The client is the one `curation-complete` already uses
+(`fleet_curation_broker`): `GITHUB_WRITE_BROKER_URL`, and the host's
+`fleet-roles` caller key from `FLEET_ROLES_GITHUB_WRITE_KEY` or the `0600`
+file `~/.config/2am/github-write-fleet-roles.key`. With the route on and no
+usable key on a host, that host's writes stay direct and each says so on
+stderr.
+
+**Routed** (when the route is on):
+
+| Write | How it is made | Worker operation |
+|---|---|---|
+| An ordinary issue comment | `gh issue comment N --body/--body-file` through the agent `gh` front; `loom-daemon forge comment N` (`post-comment.sh`) | `comment` |
+| An ordinary PR conversation comment | `gh pr comment N …` through the front; `loom-daemon forge comment N --pr` | `comment_pr` |
+| A proposal issue | `loom-daemon forge create-issue` (`create-issue.sh`) | `create_issue` |
+
+**Direct**, on the dispatch credential and under the captain's budget
+(#17578), each with its reason:
+
+| Write | Why it stays direct |
+|---|---|
+| Any comment carrying a Loom control marker: a lease or claim record, a verdict, a park or hold record, an operator decision or resolution, any other `<!-- loom:… -->` or role-namespaced (`<!-- champion:… -->`) marker, any other HTML comment, a `decision` code fence, a bare `loom:name=value` or `champion:token` record, a control phrase or role signature (`Champion Review:`, `Changes Requested`, `Automated by … role`, a line opening with ✅ or ❌), or a dependency declaration naming an issue (`Blocked by #12`, `Depends on #3`) | Loom reads control text by author ([`comment-trust.md`](comment-trust.md)). The Worker's Apps are not trusted authors, so a marker they posted would read as prose: the lease would not hold and the verdict would not count. The test is wide on purpose and does not look at quoting; an ambiguous body stays direct |
+| Every comment the daemon composes itself (lease records, stale-verdict notices, quarantine and watchdog notes) | They are the control surface above, and are not offered to the route at all |
+| PR creation (`create-pr.sh`, `gh pr create`) | It needs `pull_requests: write` on a pushed branch, which the Worker's issue and PR-comment Apps do not hold (operator ruling) |
+| Reviews (`gh pr review`, `post-verdict.sh`) | A verdict is control text, and the Worker offers no review operation |
+| Comment edits and deletes (`--edit-last`, `--delete-last`), issue and PR body edits, labels | Not content creation, and the Worker offers no edit operation to this route |
+| `gh issue comment` shapes the front does not reproduce exactly: a body on stdin (`--body-file -`), an editor or browser, a PR named by branch, a host-qualified repository, a raw `gh api …/comments` | The front routes only what it can parse without guessing. Use `--body` or `--body-file <path>` with a number |
+| A comment or filing whose target this checkout may not write ([`comment-trust.md`](comment-trust.md) § "Loom writes only to repos it manages") | The Worker's key reaches every repository its policy admits. The route asks the same managed-repository and WRITE question a direct write is asked, before any request, so it never widens where a role can write; the direct path then answers as it does today |
+| `gh issue create` typed directly | Roles file through `create-issue.sh`; a raw create keeps `gh`'s own behaviour |
+| A filing that asks for a `loom:` label outside `forge.writeWorker.createLabels`. By default that is every filing: `create-issue.sh` adds `loom:triage` when no `loom:` label is given, and the proposal roles add their own | The Worker's `create_issue` refuses every `loom:` label but `loom:important` and `loom:very-important` for a basic caller, and its issues App is not one of Loom's trusted authors. Filings move when the Worker's policy grants the fleet's caller more and the list names it |
+| A comment or filing past the Worker's limits (body over 60,000 characters, title over 256, more than 10 labels, an empty body) | The Worker would refuse it; no request is made |
+| Anything on a Gitea checkout | The Worker is GitHub-only |
+
+**What the Worker's answer does.** The Worker, not Loom, decides what it
+carries; Loom acts on its answer:
+
+| Answer | Outcome |
+|---|---|
+| `2xx` | Written by the Worker. `gh`'s and `forge comment`'s stdout is the comment URL and `forge create-issue`'s the issue URL, as on the direct path |
+| `429` (`write_paced`, `writer_held`, `quota_exceeded`) and `503 pacing_unavailable` | The Worker is pacing, GitHub has limited the Worker's App, the caller's daily cap is spent, or the pacing store is unreachable; nothing was written. A `Retry-After` that fits in 45 seconds is waited on and the same request re-sent; otherwise the command exits `75` (`EX_TEMPFAIL`) and says when to run it again. **It never falls back to the dispatch credential**: that fallback is the burst the Worker exists to pace. `create-issue.sh` passes the `75` on as its "deferred" code |
+| A transport failure, a timeout or any other `5xx` | The write may have landed. Re-sent with the same idempotency key (waits of 2, 4 and 8 seconds, at most four requests), then exit `75`. Never direct, which could post twice |
+| A policy refusal: any other `4xx` except `401` and `409`, and `503 not_configured` | The Worker refused before writing anything: the repository is not on its allowlist (`repo_not_allowed`, `repo_not_installed`), the issue is in a private-tier repository and is not `bot-filed` (`private_repo_scope`), a label it will not set (`label_refused`), an operation the caller's profile lacks (`op_not_allowed`), the Worker's own backstop on a lease or verdict comment (`control_comment_refused`), or the number is the other kind (`pr_target_rejected`, `not_a_pull_request`). **The write is made direct, exactly as with the route off**, after one stderr line naming the refusal. It then counts against the captain's budget like any other direct write |
+| `401`, `409 idempotency_conflict` | An error (exit `1`). A rejected key is a provisioning fault to fix, not something to route around |
+
+**Idempotency.** The key is a hash of the write, never a random value, so a
+retry inside one command and a re-run of the same command after exit `75`
+send the same key and the Worker replays its first result. A comment's key
+covers the repository, number, operation and body, and the run that makes it
+(`LOOM_SWEEP_ID`), so a later run that says the same thing posts a new
+comment. An issue's key covers the repository, title, body and labels and no
+run, because a deferred filing is re-sent by a later run. The Worker keeps a
+key for 24 hours.
+
+**What a routed write looks like.** The comment or issue is authored by the
+Worker's App (`2am-bot-issues-…[bot]` or `2am-pr-write-…[bot]`), ends with
+the Worker's attribution footer, and an issue also carries `bot-filed`. Its
+author is not a trusted one, so it is prose to every Loom reader: it is not a
+trusted input to a step's fingerprint and cannot carry a marker. It does not
+appear as an `invoke github` write on the dispatch credential; the Worker's
+own telemetry (`service.name = github-write`) records it per host key.
+
 ## Filing issues under GraphQL exhaustion
 
 GitHub's GraphQL quota and REST quota are independent buckets, and `gh issue

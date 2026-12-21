@@ -74,6 +74,9 @@
 #       should defer this filing burst to its next tick and try again. This is
 #       deliberately fail-SAFE rather than fail-open: filing unserialized is
 #       what corrupted five issue bodies on 2026-08-08 (see lib/filing-lock.sh).
+#       Also returned when the github-write Worker is pacing the filing
+#       (#17593, forge.writeWorker.enabled): run the same filing again, it
+#       reuses its idempotency key. It is never re-sent direct instead.
 #
 # Graduated duplicate response (#8289, re-landed by #8360). The backstop used
 # to be a cliff: a hard exit 3 at >= 18% similarity and TOTAL SILENCE at 17%,
@@ -155,7 +158,7 @@ source "$SCRIPT_DIR/lib/filing-lock.sh"
 usage() {
   # Line range = the whole leading comment block (keep in sync when the header
   # grows; `--help` silently truncating its own docs is its own small #8289).
-  sed -n '2,145p' "${BASH_SOURCE[0]:-$0}" | sed 's/^# \{0,1\}//'
+  sed -n '2,148p' "${BASH_SOURCE[0]:-$0}" | sed 's/^# \{0,1\}//'
 }
 
 TITLE=""
@@ -496,6 +499,7 @@ if [[ "$_create_rc" -ne 0 ]] && grep -qi "unrecognized subcommand" "$_create_err
   ISSUE_URL="$(forge_gh_create_issue_rl_safe "$REPO_NWO" "$TITLE" "$BODY" "${LABELS[@]+"${LABELS[@]}"}")" || exit 1
 else
   cat "$_create_err" >&2; rm -f "$_create_err"
+  [[ "$_create_rc" -ne "$LOOM_FILING_LOCK_DEFER_RC" ]] || exit "$LOOM_FILING_LOCK_DEFER_RC"  # #17593: paced by the write Worker
   [[ "$_create_rc" -eq 0 && -n "$ISSUE_URL" ]] || exit 1
 fi
 echo "$ISSUE_URL"
