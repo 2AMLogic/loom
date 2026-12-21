@@ -2858,14 +2858,17 @@ them. A usage span whose model has published weights therefore also carries:
 Never add this to, or convert it into, `loom.cost.usd_estimate`: a credit is a
 quota unit whose dollar value depends on the plan tier. The weights are
 GLM-5.4 4.6 / 1.1 / 16, GLM-5.3 6.9 / 1.7 / 24 and GLM-5.3-Flash 2.3 / 0.56 /
-8 (input / cached input / output, read 2026-12-01; the Flash row carries its
-standard rate, not the limited-time 50% offer of 1.15 / 0.28 / 4 that runs
-2026-11-24 to 2026-12-24), exact-match like the GLM USD rows.
-**GLM-5.4 has published credit weights but no published USD list price**
-(Coding Plan only as of 2026-12-01), so its spans carry
-`loom.pricing.source=unpriced` *and* a credit estimate: count its dollars as
-unknown and its quota burn from `loom.cost.plan_credits_estimate`. A model
-without weights (every non-Z.ai model, and GLM near-misses such as
+8 (input / cached input / output, read 2026-12-01 and re-read unchanged
+2026-12-21; the Flash row carries its standard rate, not the limited-time 50%
+offer of 1.15 / 0.28 / 4), exact-match like the GLM USD rows.
+**GLM-5.4 has published credit weights and, since #16193 (vendor list price
+read 2026-12-21), a published USD list price too**, so its spans carry
+`loom.cost.usd_estimate` *and* `loom.cost.plan_credits_estimate` side by side
+— the same shape as GLM-5.3 — and no `unpriced` marker. Until then it was the
+live `loom.pricing.source=unpriced` case (#16149): a span with the marker and
+a credit estimate is a model with quota burn but unknown dollars, so count its
+dollars as unknown and its quota burn from `loom.cost.plan_credits_estimate`.
+A model without weights (every non-Z.ai model, and GLM near-misses such as
 `glm-5.4-flash`) carries neither credits attribute.
 
 `reason` is a closed enum and `provider` is a fixed literal or a pool
