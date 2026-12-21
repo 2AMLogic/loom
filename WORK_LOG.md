@@ -19,6 +19,12 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-21
 
+- **PR #17566**: feat(architect): define where an autonomous pass reads direction
+- **PR #17547**: fix(observability): redact a session.output URL password through its last unencoded @
+- **PR #17565**: fix(daemon): bound REST lease-comment reads with ?since=...&per_page=100
+- **PR #17542**: build(deps): Bump serde-saphyr from 2.2.0 to 3.0.0
+- **Issue #17550** (closed): Architect has no defined source for a repository's goals
+- **Issue #17544** (closed): url-userinfo redaction leaks the part of a URL password after an unencoded @
 - **PR #16954**: fix: ratification lane sessions and recovered runs record usage or why it is missing
 - **PR #17551**: docs: refresh the roadmap to 2026-12-21
 - **PR #16771**: feat: record failure category, model, artifacts, cost and stderr
