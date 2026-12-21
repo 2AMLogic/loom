@@ -413,7 +413,8 @@ impl GhTransport {
     /// cannot answer) [`Self::read_direct`]. On a gateway-only host there is
     /// no direct route to fall back to: the read is shed (#17514).
     fn read(&self, api_path: &str, accept: Option<&str>, etag: Option<&str>) -> Result<Reply> {
-        let request = RouteRequest::gate(&self.repo, None, Resource::Core);
+        let host = crate::forge_etag_store::effective_host(None);
+        let request = RouteRequest::gate(&self.repo, host.as_deref(), Resource::Core);
         let now = SystemTime::now();
         match crate::forge_gateway::gateway_decision(&request, now, &*self.gateway) {
             RouteDecision::NoPool => return self.read_direct(api_path, accept, etag),

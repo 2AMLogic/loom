@@ -379,6 +379,28 @@ fn set_active(active: Option<Active>) {
     }
 }
 
+/// Owners configured under `forge.gateway` whose profile could not be
+/// (re)published by the last pass (a failed key lookup). A failed refresh
+/// removes the profile, which must not read as "no gateway configured": the
+/// owner's reads keep the gateway's read policy (shed, or the readers), never
+/// the writer (#17514). Cleared on explicit removal and on recovery.
+static UNAVAILABLE: OnceLock<RwLock<BTreeSet<String>>> = OnceLock::new();
+
+fn set_unavailable(owners: BTreeSet<String>) {
+    let lock = UNAVAILABLE.get_or_init(|| RwLock::new(BTreeSet::new()));
+    if let Ok(mut g) = lock.write() {
+        *g = owners;
+    }
+}
+
+/// Whether `owner` (any case) is configured but has no profile right now.
+pub(crate) fn configured_unavailable(owner: &str) -> bool {
+    UNAVAILABLE
+        .get()
+        .and_then(|l| l.read().ok())
+        .is_some_and(|g| g.contains(&owner.to_ascii_lowercase()))
+}
+
 /// What the daemon published, if anything.
 #[must_use]
 pub fn active() -> Option<Active> {
@@ -751,6 +773,12 @@ pub(crate) fn gateway_decision(
         return RouteDecision::NoPool;
     }
     let Some(dir) = lookup(&owner) else {
+        if configured_unavailable(&owner) {
+            return RouteDecision::Exhausted {
+                until: now + crate::forge_read_pool::DEFAULT_WITHDRAWAL,
+                cause: ExhaustCause::Withdrawn,
+            };
+        }
         return RouteDecision::NoPool;
     };
     if let Some(until) = withdrawn_until(&owner, req, now) {

@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::{base_dir, parse, set_active, Active, GatewayConfig, KeyRef, CHECK_INTERVAL};
+use super::{
+    base_dir, parse, set_active, set_unavailable, Active, GatewayConfig, KeyRef, CHECK_INTERVAL,
+};
 
 /// The credential kind (`tk`) a gateway profile's rows carry.
 pub const CRED_KIND: &str = "gateway";
@@ -328,7 +330,8 @@ impl Refresher {
             log::warn!("forge_gateway: could not write {GH_MARKER} in {}", base.display());
         }
         let owners = wrote.owners;
-        let failed = wrote.failed.into_iter().map(|(owner, _)| owner).collect();
+        let failed: Vec<String> = wrote.failed.into_iter().map(|(owner, _)| owner).collect();
+        set_unavailable(failed.iter().map(|o| o.to_ascii_lowercase()).collect());
         let set: BTreeSet<String> = owners.iter().cloned().collect();
         // The version is re-probed on every due pass; what used to hide an
         // upgraded `gh` was this line logging only when the owner set moved.
@@ -358,6 +361,7 @@ impl Refresher {
 
     fn off(&mut self, base: &Path) {
         set_active(None);
+        set_unavailable(BTreeSet::new());
         self.published.clear();
         self.at = None;
         teardown(base);

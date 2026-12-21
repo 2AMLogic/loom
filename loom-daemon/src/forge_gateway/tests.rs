@@ -841,6 +841,63 @@ fn a_withdrawn_gateway_with_no_reader_pool_sheds_the_read_in_the_daemon_child() 
     teardown(&base_dir(ws));
 }
 
+#[test]
+fn a_failed_profile_refresh_keeps_the_owners_read_policy_off_the_writer() {
+    in_a_child_process(
+        "a_failed_profile_refresh_keeps_the_owners_read_policy_off_the_writer_child",
+    );
+}
+
+/// The body of
+/// [`a_failed_profile_refresh_keeps_the_owners_read_policy_off_the_writer`].
+#[test]
+#[ignore = "run in a child process by a_failed_profile_refresh_keeps_the_owners_read_policy_off_the_writer"]
+fn a_failed_profile_refresh_keeps_the_owners_read_policy_off_the_writer_child() {
+    let _serial = serial();
+    forget_inherited_credentials();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let config = cfg(&[("gwt-a", "file:/k/a")]);
+    let ok = Fake::new(Some(GhVersion(2, 102, 0))).key("/k/a", Ok(KEY));
+    let bad = Fake::new(Some(GhVersion(2, 102, 0))).key("/k/a", Err("throttled"));
+    let mut r = Refresher::default();
+    let t0 = Instant::now();
+    assert!(matches!(r.pass_with(ws, &config, t0, &ok), PassOutcome::Published { .. }));
+    let req = RouteRequest::gate("gwt-a/r", None, Resource::Core);
+    let now = SystemTime::now();
+    assert!(matches!(route_read(&req, now), RouteDecision::Reader { .. }));
+
+    // Same configuration, the next key lookup fails: the profile is gone but
+    // the owner is still configured, so no reader pool means a shed.
+    let later = t0 + Duration::from_secs(24 * 3600);
+    assert!(matches!(
+        r.pass_with(ws, &config, later, &bad),
+        PassOutcome::Published { ref failed, .. } if failed == &["gwt-a".to_string()]
+    ));
+    assert_eq!(published_profile("gwt-a"), None);
+    assert!(matches!(
+        route_read(&req, now),
+        RouteDecision::Exhausted {
+            cause: ExhaustCause::Withdrawn,
+            ..
+        }
+    ));
+
+    // Recovery: the profile is back and the owner routes again.
+    let recovered = later + Duration::from_secs(24 * 3600);
+    assert!(matches!(
+        r.pass_with(ws, &config, recovered, &ok),
+        PassOutcome::Published { .. }
+    ));
+    assert!(matches!(route_read(&req, now), RouteDecision::Reader { .. }));
+
+    // Explicit removal of the configuration is "no gateway", not a shed.
+    let none = Value::Object(serde_json::Map::new());
+    let _ = r.pass_with(ws, &none, recovered + Duration::from_secs(1), &ok);
+    assert_eq!(route_read(&req, now), RouteDecision::NoPool);
+    teardown(&base_dir(ws));
+}
+
 /// #17515: the state every fleet host is in once the host-held reader keys
 /// are removed (2AMLogic/2am#4815) — a gateway profile live for the owner and
 /// no reader pool (this process records no workspace, as the

@@ -120,9 +120,10 @@ pub(super) fn fetch(
         return on_writer();
     };
     let affinity = crate::gh_invocation::url_affinity_key(url);
+    let host = crate::forge_etag_store::effective_host(target.host.as_deref());
     let request = RouteRequest {
         owner_repo: repo,
-        host: target.host.as_deref(),
+        host: host.as_deref(),
         resource: Resource::Core,
         affinity_key: Some(&affinity),
         class: site.class,
@@ -173,7 +174,7 @@ pub(super) fn fetch(
             RouteDecision::NoPool => return on_writer(),
         };
         let bucket = crate::forge_identity::reader_bucket(&app_id, repo);
-        let first = run_fetch_with(
+        let first = match run_fetch_with(
             site,
             gh_bin,
             cwd,
@@ -184,7 +185,25 @@ pub(super) fn fetch(
             true,
             IdentityRole::Reader,
             Some(&bucket),
-        )?;
+        ) {
+            Ok(r) => r,
+            // A gateway attempt that timed out has no output to classify:
+            // it is a `Rerun` fault, counted toward withdrawal (#12074).
+            Err(e)
+                if app_id == crate::forge_gateway::GATEWAY_APP_ID
+                    && e.downcast_ref::<super::FetchTimedOut>().is_some() =>
+            {
+                if crate::forge_gateway::outage::escalate(
+                    crate::forge_gateway::outage::Fault::Rerun,
+                ) == crate::forge_gateway::outage::Fault::Withdraw
+                {
+                    crate::forge_gateway::outage::withdraw_for_outage(site.caller);
+                }
+                tried.push(app_id);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         if answered(&first) {
             if matches!(first.1.as_ref().map(|h| h.status), Some(200 | 304)) {
                 served::note_reader_served(&app_id, repo, family, SystemTime::now());
