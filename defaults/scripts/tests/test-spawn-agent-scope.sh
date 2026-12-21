@@ -109,6 +109,9 @@ if [[ "$1 $2 $3 $4" == "--user show --property=CPUQuotaPerSecUSec --value" ]]; t
     echo "${STUB_PARENT_CPU_QUOTA:-infinity}"; exit 0
 fi
 if [[ "$1 $2 $3" == "--user set-property --runtime" ]]; then
+    # Like real systemd: RuntimeMaxSec is refused on a running scope, and one
+    # refused property fails the whole call.
+    [[ "$*" == *RuntimeMaxSec=* ]] && exit 1
     echo "$*" >>"${SET_PROPERTY_LOG:-/dev/null}"; exit 0
 fi
 [[ $# == 5 && "$1 $2 $3 $4" == "--user show --property=Description --" ]] || exit 1
@@ -398,7 +401,8 @@ for parent_quota in infinity 100%; do
       loom_agent_scope_wrap spawn-claude "" "$WS" --claude-limits -p CPUQuota=100% -p RuntimeMaxSec=120
       [[ "$LOOM_AGENT_SCOPE_OUTCOME" == nested && ${#LOOM_AGENT_SCOPE_WRAP[@]} == 0 ]] ) || rc=$?
     if [[ "$parent_quota" == infinity ]]; then
-        if [[ "$rc" == 0 ]] && grep -q 'loom-agent-1-2.scope CPUQuota=100% RuntimeMaxSec=120' "$T/set-property.log"; then
+        if [[ "$rc" == 0 ]] && grep -q 'loom-agent-1-2.scope CPUQuota=100%' "$T/set-property.log" \
+            && ! grep -q RuntimeMaxSec "$T/set-property.log"; then
             ok "Claude inside a memory-only parent scope applies its CPU and deadline limits to it"
         else bad "non-Claude parent: rc=$rc / $(cat "$T/set-property.log")"; fi
     else

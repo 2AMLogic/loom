@@ -153,13 +153,25 @@ loom_agent_scope_tighten_parent() {
     source "$_loom_agent_scope_lib_dir/locate-daemon-bin.sh"
     _quota="$(bounded_run 5 systemctl --user show --property=CPUQuotaPerSecUSec --value -- "$_unit" </dev/null 2>/dev/null)" || return 0
     [[ "$_quota" == infinity || -z "$_quota" ]] || return 0
+    local _deadline=""
     for _a in "$@"; do
-        [[ "$_a" == -p ]] || _props+=("$_a")
+        case "$_a" in
+            -p) ;;
+            # systemd accepts RuntimeMaxSec only while a scope is being
+            # created; set-property on a running scope refuses it, and a
+            # refused property fails the whole call. Keep it out of the
+            # batch so CPUQuota and TasksMax still land.
+            RuntimeMaxSec=*) _deadline="$_a" ;;
+            *) _props+=("$_a") ;;
+        esac
     done
     _bin="$(loom_daemon_self_bin_override 2>/dev/null || loom_locate_daemon_bin "$workspace" 2>/dev/null || true)"
     if [[ -n "$_bin" ]] && _tasks="$("$_bin" tasks-scope-limit --probe 2>/dev/null)" \
         && [[ "$_tasks" =~ ^[1-9][0-9]*$ ]]; then
         _props+=("TasksMax=${_tasks}")
+    fi
+    if [[ -n "$_deadline" ]]; then
+        log_warn "$tag: $_deadline cannot be applied to the running enclosing scope $_unit (systemd accepts RuntimeMaxSec only at scope creation); this launch is NOT bounded by that wall-clock ceiling beyond the parent's own (issue #16272)"
     fi
     ((${#_props[@]})) || return 0
     if bounded_run 10 systemctl --user set-property --runtime -- "$_unit" "${_props[@]}" </dev/null >/dev/null 2>&1; then
