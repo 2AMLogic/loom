@@ -899,6 +899,16 @@ stopped it, and why it was hard to diagnose:
   The classifier does match secondary-limit phrasing, which is why the
   daemon's own every-workspace passes are gated on the breaker and a shell
   loop is not.
+- **A content-creation block is the fleet's, and the captain holds it
+  (#17575).** When GitHub refuses a step's lease comment with "temporarily
+  blocked from content creation", the step is refused
+  `content_creation_blocked` and the host tells the fleet-dispatch captain,
+  which refuses every host's claim `write_held` until `Retry-After` (or
+  `fleet-dispatch serve --write-hold-secs`, default 60) passes, then lets one
+  probe write through; its refusal re-arms the hold, its landing lifts it.
+  Before this every host kept claiming through the 2026-12-21 block (92
+  attempts in 30 minutes). The hold is soft state: a captain restart forgets
+  it, and the next refused lease comment reports it again.
 
 If you do have to visit several repositories from a shell, pace the
 invocations, and stop the whole loop at the first rate-limit refusal instead

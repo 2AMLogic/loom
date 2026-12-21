@@ -1446,7 +1446,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "loom-daemon"
-version = "0.20.161"
+version = "0.20.162"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1487,8 +1487,8 @@ dependencies = [
 
 [[package]]
 name = "loom-guard"
-version = "0.1.0"
-source = "git+https://github.com/2AMLogic/loom-guard?tag=v0.1.0#a35ffe2bed8dfd01b2aacfc2f2686656e59c9368"
+version = "0.1.1"
+source = "git+https://github.com/2AMLogic/loom-guard?rev=87759e285a2d50f19d685cfe696d7c40868624e7#87759e285a2d50f19d685cfe696d7c40868624e7"
 dependencies = [
  "brush-parser",
  "serde",
