@@ -34,6 +34,7 @@ fn close_of(end: StepEnd, line: Option<&StepOutcomeLine>) -> (String, TraceAttri
         None,
         None,
         None,
+        false,
         None,
         None,
         None,
@@ -58,6 +59,7 @@ fn a_sized_steps_close_carries_its_story_points() {
             None,
             points,
             None,
+            false,
             None,
             None,
             None,
@@ -115,6 +117,7 @@ fn a_close_carries_the_runtime_that_ran_the_step() {
             None,
             None,
             None,
+            false,
             None,
             None,
             None,
@@ -581,6 +584,7 @@ fn a_close_carries_the_pr_number_only_when_one_is_known() {
             None,
             None,
             pr,
+            false,
             None,
             None,
             None,
@@ -612,6 +616,7 @@ fn a_builder_with_no_line_splits_by_whether_it_opened_a_pr() {
             None,
             None,
             pr,
+            false,
             None,
             None,
             None,
@@ -623,6 +628,44 @@ fn a_builder_with_no_line_splits_by_whether_it_opened_a_pr() {
     };
     assert_eq!(class(Some(7)), "no-outcome-line-pr-opened");
     assert_eq!(class(None), "no-outcome-line");
+}
+
+/// #13521: a clean-exit Builder step with no outcome line and no PR closes
+/// as `no-outcome-line-length-capped` when the harness ended its run on the
+/// model's output-length cap, and as `no-outcome-line` otherwise. A PR known
+/// keeps its own class: delivered work is the stronger fact. No outcome
+/// stays countable either way, and the exit code still rides the close.
+#[test]
+fn a_builder_with_no_line_splits_by_a_length_capped_run() {
+    let outcome =
+        super::super::capture::tick_outcome(StepRole::Builder, StepEnd::Exited(Some(0)), None);
+    assert!(matches!(outcome, RoleTickOutcome::Failure(_)), "tick outcome is unchanged");
+    let class = |pr, capped| {
+        sweep_close(
+            StepEnd::Exited(Some(0)),
+            None,
+            &outcome,
+            StepRole::Builder,
+            Some("opencode"),
+            None,
+            None,
+            None,
+            pr,
+            capped,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .1
+    };
+    let capped = class(None, true);
+    assert_eq!(capped[lifecycle::FAILURE_CLASS], "no-outcome-line-length-capped");
+    assert_eq!(capped[lifecycle::EXIT_CODE], "0");
+    assert_eq!(capped["loom.step.outcome.class"], "none");
+    assert_eq!(class(None, false)[lifecycle::FAILURE_CLASS], "no-outcome-line");
+    assert_eq!(class(Some(7), true)[lifecycle::FAILURE_CLASS], "no-outcome-line-pr-opened");
 }
 
 /// #13966: a step whose provider feedback said its api-key seat was
@@ -645,6 +688,7 @@ fn a_provider_exhausted_step_closes_as_provider_exhausted() {
             None,
             None,
             None,
+            false,
             refused,
             None,
             None,
@@ -714,6 +758,7 @@ mod agrees {
             None,
             None,
             None,
+            false,
             refused,
             post,
             None,
@@ -834,6 +879,7 @@ mod verdict {
             None,
             None,
             None,
+            false,
             None,
             None,
             verdict,
@@ -877,6 +923,7 @@ mod verdict {
             None,
             None,
             Some(99),
+            false,
             None,
             None,
             Some(&p),
@@ -1117,8 +1164,8 @@ mod champion {
         let role = StepRole::ChampionMerge;
         let outcome = super::super::super::capture::tick_outcome(role, end, line);
         sweep_close(
-            end, line, &outcome, role, None, None, None, None, None, None, None, None, champion,
-            None,
+            end, line, &outcome, role, None, None, None, None, None, false, None, None, None,
+            champion, None,
         )
         .1
     }
@@ -1366,6 +1413,7 @@ fn an_escalated_steps_close_says_what_pinned_it() {
             None,
             None,
             None,
+            false,
             None,
             None,
             None,

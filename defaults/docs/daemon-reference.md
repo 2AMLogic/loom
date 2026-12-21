@@ -7794,9 +7794,23 @@ seconds). The forge-bound startup claim-reconciliation pass makes several
 calls per `loom:building` claim, and under step dispatch every in-flight issue
 keeps `loom:building` while its PR is open, so on a busy host it ran 20–40+
 minutes and the work finder dispatched nothing for that long. The work finder
-now waits for it at most the cap below, then ticks anyway and logs
-`work_finder: startup reconciliation still running after Ns; ticking anyway`;
-the pass carries on in the background.
+stops waiting for it at the cap below and logs
+`work_finder: startup reconciliation still running after Ns; the first tick
+will not wait for it`; the pass carries on in the background.
+
+The startup gate starts alongside the per-host jitter (#14560, #12073). A
+jittered host schedules its first tick for its jitter deadline plus the
+configured reconciliation cap. That common offset preserves the fleet's
+spacing whether the forge-bound pass finishes early or reaches its cap.
+The tick still waits for the gate if uncapped local passes push its release
+past the scheduled time. A host without jitter or a respawned work finder
+keeps the one-interval minimum.
+
+With the fleet's 90 s cap and 120 s interval, the first tick is scheduled
+30 s earlier. On `loom-crew-8`, a 355 s jitter now yields a scheduled first
+tick at 445 s, down from the 475 s observed on six restarts. A cap longer
+than the interval moves the scheduled first tick later, even when the pass
+finishes early.
 
 That is safe because the pass's one startup-only decision, reclaiming a
 zero-evidence claim at once (`NoRecordAtStartup`, #6615), now applies only to
@@ -7813,7 +7827,7 @@ then left to the periodic pass's age gate rather than reclaimed at once.
 
 | Knob | Default | Meaning |
 |---|---|---|
-| `LOOM_STARTUP_RECONCILE_WAIT_SECS` (env) > `autonomous.startupReconcileWaitSecs` (any config tier) | `90` | Longest wait, in seconds, for the startup claim and quarantine passes before the first tick |
+| `LOOM_STARTUP_RECONCILE_WAIT_SECS` (env) > `autonomous.startupReconcileWaitSecs` (any config tier) | `90` | Maximum wait in seconds for the startup claim and quarantine passes once the local passes finish. Also the common offset added to each jittered host's first tick deadline (#14560) |
 
 The first completed tick logs `work_finder: first tick completed Ns after
 daemon start (startup reconciliation cap fired: …)` and publishes the
@@ -7824,8 +7838,17 @@ daemon.work_finder.first_tick`, the host in the `host.name` resource
 attribute, and the payload's scalars also as typed `loom.payload.*`
 attributes (#12230), so the duration can be filtered and aggregated per host
 without parsing `loom.payload`. On a fleet host `secs_since_start` includes
-the startup jitter (up to the jitter window), up to one work-finder interval
-and the first tick's own run time, so several minutes is normal.
+the startup jitter (up to the jitter window), the configured cap, and the
+first tick's own run time. `gate_wait_secs` measures how long reconciliation
+kept the gate closed past the jitter deadline (#14560).
+
+Every completed tick also logs `work_finder: tick N complete … pre_span_ms=
+reclaim_ms= reclaim_ran= cpu_fallback_ms= span_ms= publish_ms= listed_at=`
+(#14562, #14591, #14560). `completed_at` identifies the queue gauges and
+span for the completed tick. When a draw continues past the UTC minute in
+which its listings were weighed, an earlier queue batch can also go out.
+`listed_at` gives that batch's original observation time. `listed_at=none`
+means the tick exported only its completion batch or had no OTLP sink.
 
 ### Per-agent scope MemoryMax (#11094, #12246, #16271)
 
@@ -9191,6 +9214,12 @@ flips spend. A read never goes to it, whatever its class or cause:
 - **Exception, no pool at all.** A host with no reader pool (no readers
   configured, another forge, a target with no repo) has no reader to be out of
   budget; its reads run on the only credential it has, pinned the same way.
+  A gateway configured for the repo's owner is a pool (#17514): with no
+  reader behind it, a withdrawal, failed key lookup, or failed `gh` version
+  check sheds the read. The daemon establishes this policy before its first
+  fleet-store fetch. A verified executable is required to use a profile.
+  Fronts and CLI processes share gateway outage holds in their writable
+  cache, including workers with a read-only profile mount.
 - **Guard.** `tests/writer_read_guard.rs` fails the build if a retired fallback
   name reappears, a new file pins a read to the writer without being listed,
   a daemon read builder stops marking its reads `reader_only()`, a
@@ -10230,6 +10259,8 @@ re-walk `.loom/claude-config/*/tmp` every 60 seconds.
 | `LOOM_SCRATCH_RECLAIM_CLONE_REMOVE_AFTER_HOURS` | `autonomous.worktreeReaper.scratchReclaim.cloneRemoveAfterHours` | env > config > default | `720` (30 days); `0` = off |
 | `LOOM_SCRATCH_RECLAIM_MIN_INTERVAL_SECS` | `autonomous.worktreeReaper.scratchReclaim.minIntervalSecs` | env > config > default | `1800` (30 min) |
 | `LOOM_SCRATCH_RECLAIM_DRY_RUN` | `autonomous.worktreeReaper.scratchReclaim.dryRun` | env > config > default | `true` (preview for per-ticket scratch roots) |
+| `LOOM_SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS` | `autonomous.worktreeReaper.scratchReclaim.maintenanceWindowSecs` | env > config > off | `0` (off); at most the seat verb's own 600 s exec budget |
+| `LOOM_SCRATCH_RECLAIM_MAINTENANCE_MIN_INTERVAL_SECS` | `autonomous.worktreeReaper.scratchReclaim.maintenanceMinIntervalSecs` | env > config > pass cooldown | `minIntervalSecs` (`1800`, 30 min) |
 
 The two clone windows drive the private-workspace seat pass's clone eviction
 (#16005, #16145): an idle additional clone (`work/<slug>`) loses its

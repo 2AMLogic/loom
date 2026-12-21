@@ -28,19 +28,26 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 /// The public test names stay as wrappers, so the default suite and focused
 /// filters still exercise each body.
 fn in_a_child_process(child: &str) {
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            &format!("forge_gateway::tests::{child}"),
-            "--ignored",
-            "--test-threads=1",
-            "--format",
-            "pretty",
-            "--color",
-            "never",
-        ])
-        .output()
-        .unwrap();
+    assert_gateway_child(child, &mut gateway_child(child));
+}
+
+fn gateway_child(child: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        &format!("forge_gateway::tests::{child}"),
+        "--ignored",
+        "--test-threads=1",
+        "--format",
+        "pretty",
+        "--color",
+        "never",
+    ]);
+    cmd
+}
+
+fn assert_gateway_child(child: &str, cmd: &mut std::process::Command) {
+    let output = cmd.output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let single_pass = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;";
@@ -337,7 +344,8 @@ fn a_pass_publishes_each_owner_and_rewrites_api_host_on_every_publish_child() {
     );
     let base = base_dir(ws);
     assert!(base.join("gwt-a/hosts.yml").is_file());
-    assert!(!base.join("gwt-b").exists(), "a failed owner keeps today's routing");
+    assert!(!base.join("gwt-b").exists(), "a failed owner has no profile");
+    assert_eq!(profile_status("gwt-b"), ProfileStatus::Unavailable);
     assert_eq!(profile_for("GWT-A"), Some(base.join("gwt-a")));
     assert_eq!(profile_for("gwt-b"), None);
     let env = agent_env();
@@ -442,8 +450,9 @@ fn an_old_gh_publishes_nothing_and_removes_what_was_there_child() {
         let out = r.pass_with(ws, &cfg(&[("gwt-old", "file:/k/a")]), Instant::now(), &fake);
         assert_eq!(out, PassOutcome::GhTooOld(gh));
         assert_eq!(*fake.reads.borrow(), 0, "no key is read for a gh that would leak it");
-        assert!(!base_dir(ws).exists());
-        assert_eq!(profile_for("gwt-old"), None);
+        assert!(!stale.exists());
+        assert!(!base_dir(ws).join(publish::GH_MARKER).exists());
+        assert_eq!(profile_status("gwt-old"), ProfileStatus::Unavailable);
     }
 }
 
@@ -548,6 +557,780 @@ fn with_the_gateway_unset_routing_is_byte_identical_to_today_child() {
     assert_eq!(agent_env()[2].0, crate::forge_identity::FRONT_ROOT_ENV);
 }
 
+/// #17514: a front or CLI started during a recorded outage adopts its base
+/// all the same, so on a host with no reader pool behind it the gateway is
+/// *withdrawn* — the read is shed — never absent, which is "no pool" and
+/// reads on the writer. In its own process: it moves the shared `FRONT`.
+#[test]
+fn a_recorded_outage_withdraws_a_configured_gateway_instead_of_removing_it() {
+    in_a_child_process(
+        "a_recorded_outage_withdraws_a_configured_gateway_instead_of_removing_it_child",
+    );
+}
+
+/// The body of
+/// [`a_recorded_outage_withdraws_a_configured_gateway_instead_of_removing_it`].
+#[test]
+#[ignore = "run in a child process by a_recorded_outage_withdraws_a_configured_gateway_instead_of_removing_it"]
+fn a_recorded_outage_withdraws_a_configured_gateway_instead_of_removing_it_child() {
+    let _serial = serial();
+    forget_inherited_credentials();
+    let tmp = tempfile::tempdir().unwrap();
+    let gh = tmp.path().join("gh");
+    std::fs::write(&gh, "").unwrap();
+    let base = published(tmp.path(), &gh);
+    std::env::set_var(DIR_ENV, &base);
+    enable_front(&gh);
+    // No workspace and no reader root: there is no reader pool at all.
+    let acme = RouteRequest::gate("acme/r", None, Resource::Core);
+    let someone = RouteRequest::gate("someone/r", None, Resource::Core);
+    let enterprise = RouteRequest::gate("acme/r", Some("enterprise.example"), Resource::Core);
+    let gateway = |d: &RouteDecision| matches!(d, RouteDecision::Reader { ref app_id, .. } if app_id == GATEWAY_APP_ID);
+    let now = SystemTime::now();
+    assert!(gateway(&route_read(&acme, now)), "{:?}", route_read(&acme, now));
+    assert_eq!(profile_for("Acme"), Some(base.join("acme")));
+    assert_eq!(profile_status("Acme"), ProfileStatus::Published(base.join("acme")));
+    assert_eq!(route_read(&someone, now), RouteDecision::NoPool);
+    assert_eq!(route_read(&enterprise, now), RouteDecision::NoPool);
+
+    outage::note_front_outage(&base);
+    let now = SystemTime::now();
+    assert!(adopted(), "the base is adopted through the outage");
+    assert!(!any_live(), "but nothing is live in it");
+    assert_eq!(profile_for("Acme"), None, "no live profile during the outage");
+    assert_eq!(profile_status("Acme"), ProfileStatus::Published(base.join("acme")));
+    assert_eq!(profile_status("Someone"), ProfileStatus::Unconfigured);
+    let RouteDecision::Exhausted { until, cause } = route_read(&acme, now) else {
+        panic!(
+            "a withdrawn gateway with no pool behind it must exhaust, got {:?}",
+            route_read(&acme, now)
+        );
+    };
+    assert_eq!(cause, ExhaustCause::Withdrawn);
+    assert!(
+        until > now && until <= now + crate::forge_read_pool::DEFAULT_WITHDRAWAL,
+        "until {until:?}"
+    );
+    // The window is the marker's own.
+    assert_eq!(outage::front_outage_until(&base, now), Some(until));
+    assert_eq!(outage::front_outage_until(&base, until), None);
+    assert_eq!(route_read(&enterprise, now), RouteDecision::NoPool);
+    // An owner with no gateway profile keeps today's answer: for it the
+    // writer is still the only credential there is.
+    assert_eq!(route_read(&someone, now), RouteDecision::NoPool);
+    // Past the window the base is live again.
+    assert!(gateway(&route_read(&acme, until)));
+}
+
+/// A fleet store can preserve the operator's mixed-case repository name.
+/// Its production transport must detect the lowercase gateway profile even
+/// when it starts during an outage. In its own process to isolate FRONT.
+#[test]
+fn a_mixed_case_fleet_store_owner_sheds_during_a_front_outage() {
+    in_a_child_process("a_mixed_case_fleet_store_owner_sheds_during_a_front_outage_child");
+}
+
+#[test]
+#[ignore = "run in a child process by a_mixed_case_fleet_store_owner_sheds_during_a_front_outage"]
+fn a_mixed_case_fleet_store_owner_sheds_during_a_front_outage_child() {
+    use crate::fleet_store::{fetch::Transport, gh::GhTransport};
+
+    let _serial = serial();
+    forget_inherited_credentials();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let gh = ws.join("gh");
+    let log = ws.join("calls.log");
+    std::fs::write(
+        &gh,
+        format!(
+            r#"#!/bin/sh
+case "$GH_CONFIG_DIR" in
+  */store-owner)
+    echo gateway >> '{0}'
+    printf 'HTTP/2.0 502 Bad Gateway\r\n\r\n'
+    exit 1;;
+esac
+echo direct >> '{0}'
+printf 'HTTP/2.0 200 OK\r\n\r\n{{}}'
+"#,
+            log.display()
+        ),
+    )
+    .unwrap();
+    set_mode(&gh, 0o755);
+    let base = published(ws, &gh);
+    std::fs::write(ws.join(".loom/config.json"), r#"{"forge":{"identities":{"readers":[]}}}"#)
+        .unwrap();
+    std::env::set_var(DIR_ENV, &base);
+    std::env::set_var("LOOM_GH_BIN", &gh);
+    enable_front(&gh);
+
+    let repo = "Store-Owner/fleet-state";
+    let path = "repos/Store-Owner/fleet-state/contents/fleet.json";
+    let transport = GhTransport::new(ws, repo);
+    let profile = base.join("store-owner");
+    publish_profile(&profile, KEY, "gw.example.com").unwrap();
+    let err = transport.get(path, None, None).unwrap_err();
+    assert!(err.to_string().contains("was shed"), "{err:#}");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "gateway\n");
+
+    outage::note_front_outage(&base);
+    let during_outage = GhTransport::new(ws, repo);
+    let err = during_outage.get(path, None, None).unwrap_err();
+    assert!(err.to_string().contains("was shed"), "{err:#}");
+    assert!(during_outage.last_credential().is_none());
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "gateway\n");
+
+    // The test-only constructor must ignore the adopted gateway altogether.
+    let isolated = GhTransport::with_test_readers(
+        ws,
+        repo,
+        false,
+        Box::new(|| None),
+        Box::new(|_, _, _, _| {}),
+    );
+    assert_eq!(isolated.get(path, None, None).unwrap().status, 200);
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "gateway\ndirect\n");
+
+    // This legacy publication lacks a policy marker. Removing its profile
+    // restores the direct route on the very same transport; new publications
+    // retain their configured owner policy until it is explicitly removed.
+    std::fs::remove_file(profile.join("hosts.yml")).unwrap();
+    assert_eq!(during_outage.get(path, None, None).unwrap().status, 200);
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "gateway\ndirect\ndirect\n");
+}
+
+#[test]
+fn a_gateway_coverage_refusal_sheds_subsequent_reads_of_only_that_repo() {
+    in_a_child_process("a_gateway_coverage_refusal_sheds_subsequent_reads_of_only_that_repo_child");
+}
+
+#[test]
+#[ignore = "runs in a child process with its own gateway and withdrawal table"]
+fn a_gateway_coverage_refusal_sheds_subsequent_reads_of_only_that_repo_child() {
+    use crate::gh_invocation::{AccessIntent, GhCompletion, GhInvocation, GhTarget, Operation};
+
+    forget_inherited_credentials();
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("calls.log");
+    let gh = tmp.path().join("gh-stub");
+    std::fs::write(
+        &gh,
+        format!(
+            r#"#!/bin/sh
+echo "${{GH_CONFIG_DIR:-direct}} $*" >> '{}'
+case "$GH_CONFIG_DIR $*" in
+  */acme*repos/acme/blocked/*)
+    echo 'gh: Resource not accessible by integration (HTTP 403)' >&2
+    exit 1;;
+esac
+echo '{{}}'
+"#,
+            log.display()
+        ),
+    )
+    .unwrap();
+    set_mode(&gh, 0o755);
+    let base = published(tmp.path(), &gh);
+    std::env::set_var(DIR_ENV, &base);
+    enable_front(&gh);
+    let read = |repo: &str| {
+        GhInvocation::new(
+            Operation::new("issue.view"),
+            AccessIntent::Read,
+            GhTarget::repo(repo).unwrap(),
+            Duration::from_secs(10),
+        )
+        .program(&gh)
+        .args(["api".into(), format!("repos/{repo}/issues/1")])
+        .execute()
+        .unwrap()
+    };
+    for _ in 0..2 {
+        let result = read("acme/blocked");
+        assert!(matches!(result, GhCompletion::Shed { .. }), "{result:?}");
+    }
+    let now = SystemTime::now();
+    let held_repo = RouteRequest::gate("acme/blocked", None, Resource::Core);
+    let until = crate::forge_identity::repo_withdrawn_until(GATEWAY_APP_ID, "acme/blocked", now)
+        .expect("the coverage refusal held this repository");
+    assert_eq!(
+        route_read(&held_repo, now),
+        RouteDecision::Exhausted {
+            until,
+            cause: ExhaustCause::Withdrawn
+        }
+    );
+    assert!(matches!(route_read(&held_repo, until), RouteDecision::Reader { .. }));
+    let result = read("acme/covered");
+    assert!(
+        matches!(result, GhCompletion::Captured(crate::proc_exec::Completion::Exited(out)) if out.status.success())
+    );
+    let profile = base.join("acme");
+    let profile = profile.display();
+    assert_eq!(std::fs::read_to_string(log).unwrap(),
+        format!("{profile} api repos/acme/blocked/issues/1\n{profile} api repos/acme/covered/issues/1\n"));
+}
+
+/// #17514, the daemon's half: `forge.gateway` set, no reader in
+/// `forge.identities`. A gateway withdrawn for an outage is an exhaustion
+/// until its window ends — never "no pool" — and the facade's read chain
+/// sheds the read without a request. In its own process: it publishes into
+/// the shared `DAEMON` singleton.
+#[test]
+fn a_withdrawn_gateway_with_no_reader_pool_sheds_the_read_in_the_daemon() {
+    in_a_child_process(
+        "a_withdrawn_gateway_with_no_reader_pool_sheds_the_read_in_the_daemon_child",
+    );
+}
+
+/// The body of
+/// [`a_withdrawn_gateway_with_no_reader_pool_sheds_the_read_in_the_daemon`].
+#[test]
+#[ignore = "run in a child process by a_withdrawn_gateway_with_no_reader_pool_sheds_the_read_in_the_daemon"]
+fn a_withdrawn_gateway_with_no_reader_pool_sheds_the_read_in_the_daemon_child() {
+    use crate::gh_invocation::{AccessIntent, GhCompletion, GhInvocation, GhTarget, Operation};
+    let _serial = serial();
+    forget_inherited_credentials();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let config = cfg(&[("gwt-a", "file:/k/a")]);
+    let fake = Fake::new(Some(GhVersion(2, 102, 0))).key("/k/a", Ok(KEY));
+    let mut r = Refresher::default();
+    assert!(matches!(
+        r.pass_with(ws, &config, Instant::now(), &fake),
+        PassOutcome::Published { .. }
+    ));
+    assert_eq!(profile_for("GWT-A"), Some(base_dir(ws).join("gwt-a")));
+    // No workspace root in this process: there is no reader pool at all.
+    let req = RouteRequest::gate("gwt-a/r", None, Resource::Core);
+    let now = SystemTime::now();
+    assert!(matches!(
+        route_read(&req, now),
+        RouteDecision::Reader { ref app_id, .. } if app_id == GATEWAY_APP_ID
+    ));
+
+    let until = now + Duration::from_secs(60);
+    crate::forge_read_pool::withdraw_until(GATEWAY_APP_ID, until);
+    assert_eq!(
+        route_read(&req, now),
+        RouteDecision::Exhausted {
+            until,
+            cause: ExhaustCause::Withdrawn
+        },
+        "a withdrawn gateway is not 'no pool'"
+    );
+    // A hand-rolled `gh` that logs its `GH_CONFIG_DIR`: nothing may reach it.
+    let log = tmp.path().join("calls.log");
+    let gh = tmp.path().join("gh-stub");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\necho \"${{GH_CONFIG_DIR:-writer}}\" >> '{}'\necho '{{}}'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    set_mode(&gh, 0o755);
+    let out = GhInvocation::new(
+        Operation::new("issue.view"),
+        AccessIntent::Read,
+        GhTarget::repo("gwt-a/r").unwrap(),
+        Duration::from_secs(10),
+    )
+    .program(&gh)
+    .args(["api".to_string(), "repos/gwt-a/r/issues/1".to_string()])
+    .execute()
+    .unwrap();
+    assert!(matches!(out, GhCompletion::Shed { .. }), "{out:?}");
+    assert!(
+        std::fs::read_to_string(&log).unwrap_or_default().is_empty(),
+        "a request was sent"
+    );
+    teardown(&base_dir(ws));
+}
+
+/// Run the actual fleet startup pass with no reader roster. Each boot gets
+/// its own daemon singletons, home, store cache and stubbed forge.
+#[test]
+fn fleet_startup_reads_follow_the_configured_gateway_policy() {
+    for (configured, key_available, expected) in [
+        (true, false, None),
+        (true, true, Some("gateway")),
+        (false, false, Some("writer")),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(ws.join(".loom")).unwrap();
+        let key = tmp.path().join("fixture-key");
+        if key_available {
+            std::fs::write(&key, KEY).unwrap();
+            set_mode(&key, 0o600);
+        }
+        let mut config = json!({"fleet": {"repo": "Gwt-A/store"}});
+        if configured {
+            config["forge"] =
+                cfg(&[("gwt-a", &format!("file:{}", key.display()))])["forge"].clone();
+        }
+        std::fs::write(ws.join(".loom/config.json"), config.to_string()).unwrap();
+        let gh = tmp.path().join("gh");
+        std::fs::write(
+            &gh,
+            r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 'gh version 2.102.0'; exit 0; fi
+case "$GH_CONFIG_DIR" in
+  */gh-config-gateway/gwt-a) echo gateway ;;
+  *) echo writer ;;
+esac >> "$HOME/calls.log"
+printf 'HTTP/2.0 200 OK\r\n\r\n{}'
+"#,
+        )
+        .unwrap();
+        set_mode(&gh, 0o755);
+        let child = "fleet_startup_reads_child";
+        let mut cmd = gateway_child(child);
+        cmd.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", tmp.path())
+            .env("LOOM_CONFIG_DEFAULTS_FILE", tmp.path().join("defaults.json"))
+            .env("LOOM_GH_BIN", gh)
+            .env("LOOM_HOST_ID", "test-host")
+            .current_dir(&ws);
+        assert_gateway_child(child, &mut cmd);
+        let calls = std::fs::read_to_string(tmp.path().join("calls.log")).unwrap_or_default();
+        if let Some(route) = expected {
+            assert!(!calls.is_empty() && calls.lines().all(|c| c == route), "{route}: {calls:?}");
+        } else {
+            assert!(calls.is_empty(), "startup used a credential: {calls:?}");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "run with an isolated home by fleet_startup_reads_follow_the_configured_gateway_policy"]
+async fn fleet_startup_reads_child() {
+    let workspace = std::env::current_dir().unwrap();
+    let publisher = DaemonPublisher::new(&workspace);
+    let started = crate::fleet_sync::start(&workspace, None, publisher)
+        .await
+        .unwrap();
+    assert_eq!(started.repo, "Gwt-A/store");
+}
+
+#[test]
+fn a_failed_profile_refresh_keeps_the_owners_read_policy_off_the_writer() {
+    in_a_child_process(
+        "a_failed_profile_refresh_keeps_the_owners_read_policy_off_the_writer_child",
+    );
+}
+
+/// The body of
+/// [`a_failed_profile_refresh_keeps_the_owners_read_policy_off_the_writer`].
+#[test]
+#[ignore = "run in a child process by a_failed_profile_refresh_keeps_the_owners_read_policy_off_the_writer"]
+fn a_failed_profile_refresh_keeps_the_owners_read_policy_off_the_writer_child() {
+    let _serial = serial();
+    forget_inherited_credentials();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let gh = ws.join("gh");
+    let log = ws.join("calls.log");
+    std::fs::write(
+        &gh,
+        format!(
+            r#"#!/bin/sh
+case "$GH_CONFIG_DIR" in
+  */gh-config-gateway/*) echo gateway >> '{0}' ;;
+  *) echo direct >> '{0}' ;;
+esac
+printf 'HTTP/2.0 200 OK\r\n\r\n[]'
+"#,
+            log.display()
+        ),
+    )
+    .unwrap();
+    set_mode(&gh, 0o755);
+    std::env::set_var("LOOM_GH_BIN", &gh);
+    std::env::set_var("LOOM_LISTING_CACHE_DIR", ws.join("cache"));
+    std::env::remove_var("GH_HOST");
+
+    // Observe the refresh at the second lookup: the first profile has
+    // already been removed when its lookup fails.
+    struct Observed<'a> {
+        fake: Fake,
+        gh: &'a Path,
+        on_second: &'a dyn Fn(),
+    }
+
+    impl Deps for Observed<'_> {
+        fn gh(&self, _: &Path) -> Option<(PathBuf, GhVersion)> {
+            Some((self.gh.to_path_buf(), MIN_GH_VERSION))
+        }
+
+        fn read_key(&self, r: &KeyRef, aws: &AwsAccess<'_>) -> Result<String, String> {
+            if r == &KeyRef::File("/k/b".into()) {
+                (self.on_second)();
+            }
+            self.fake.read_key(r, aws)
+        }
+    }
+
+    let config = cfg(&[("gwt-a", "file:/k/a"), ("gwt-b", "file:/k/b")]);
+    let ok = || Observed {
+        fake: Fake::new(Some(MIN_GH_VERSION))
+            .key("/k/a", Ok(KEY))
+            .key("/k/b", Ok(KEY)),
+        gh: &gh,
+        on_second: &|| {},
+    };
+    let inside_refresh = || {
+        assert!(!base_dir(ws).join("gwt-a/hosts.yml").exists());
+        assert_refresh_read_routes(ws, None);
+        // An independently launched process during the refresh also sheds.
+        check_refresh_child(ws, None);
+    };
+    let partial = Observed {
+        fake: Fake::new(Some(MIN_GH_VERSION))
+            .key("/k/a", Err("throttled"))
+            .key("/k/b", Ok(KEY)),
+        gh: &gh,
+        on_second: &inside_refresh,
+    };
+    let all_failed = Observed {
+        fake: Fake::new(Some(MIN_GH_VERSION))
+            .key("/k/a", Err("throttled"))
+            .key("/k/b", Err("throttled")),
+        gh: &gh,
+        on_second: &inside_refresh,
+    };
+    let mut r = Refresher::default();
+    let t0 = Instant::now();
+    let republish = Duration::from_secs(24 * 3600);
+    assert!(matches!(r.pass_with(ws, &config, t0, &ok()), PassOutcome::Published { .. }));
+    assert_refresh_read_routes(ws, Some("gateway"));
+    check_refresh_child(ws, Some("gateway"));
+
+    let later = t0 + republish;
+    assert!(matches!(
+        r.pass_with(ws, &config, later, &partial),
+        PassOutcome::Published { ref failed, .. } if failed == &["gwt-a".to_string()]
+    ));
+    assert_refresh_read_routes(ws, None);
+    check_refresh_child(ws, None);
+    assert!(profile_for("gwt-b").is_some());
+
+    // Even with zero usable profiles, a child must inherit the read policy.
+    let later = later + republish;
+    assert!(matches!(
+        r.pass_with(ws, &config, later, &all_failed),
+        PassOutcome::Published { ref owners, ref failed } if owners.is_empty() && failed.len() == 2
+    ));
+    assert_refresh_read_routes(ws, None);
+    check_refresh_child(ws, None);
+
+    // Recovery restores gateway reads; explicitly removing the configuration
+    // restores the direct route, even for a child with the former base.
+    let recovered = later + republish;
+    assert!(matches!(
+        r.pass_with(ws, &config, recovered, &ok()),
+        PassOutcome::Published { .. }
+    ));
+    assert_refresh_read_routes(ws, Some("gateway"));
+    check_refresh_child(ws, Some("gateway"));
+    // A failed version probe revokes every credential, even if the key
+    // file and executable are still there. Neither the daemon nor a newly
+    // spawned CLI may spend the writer while waiting for a successful probe.
+    let failed_probe = Fake::new(None);
+    let next = recovered + republish;
+    assert_eq!(r.pass_with(ws, &config, next, &failed_probe), PassOutcome::GhTooOld(None));
+    assert_eq!(*failed_probe.reads.borrow(), 0);
+    assert!(!base_dir(ws).join("gwt-a/hosts.yml").exists());
+    assert!(!base_dir(ws).join(publish::GH_MARKER).exists());
+    // A left-over credential file alone can never authorize an unverified gh.
+    publish_profile(&base_dir(ws).join("gwt-a"), KEY, "gw.example.com").unwrap();
+    assert_refresh_read_routes(ws, None);
+    check_refresh_child(ws, None);
+    assert!(matches!(
+        r.pass_with(ws, &config, next + republish, &ok()),
+        PassOutcome::Published { .. }
+    ));
+    assert_refresh_read_routes(ws, Some("gateway"));
+    check_refresh_child(ws, Some("gateway"));
+    let _ = r.pass_with(ws, &json!({}), next + republish, &ok());
+    assert_refresh_read_routes(ws, Some("direct"));
+    check_refresh_child(ws, Some("direct"));
+}
+
+fn check_refresh_child(ws: &Path, expected: Option<&str>) {
+    let exported = agent_env()[1].1.clone();
+    if expected == Some("direct") {
+        assert_eq!(exported, None);
+    } else {
+        assert_eq!(exported, Some(base_dir(ws).into_os_string()));
+    }
+    // An old session may still have the old base in its environment after
+    // the configuration is explicitly removed.
+    let child = "refresh_read_routes_in_fresh_cli_child";
+    let mut cmd = gateway_child(child);
+    cmd.env(DIR_ENV, exported.unwrap_or_else(|| base_dir(ws).into_os_string()))
+        .env("LOOM_GATEWAY_TEST_WS", ws)
+        .env("LOOM_GATEWAY_TEST_EXPECT", expected.unwrap_or("shed"));
+    assert_gateway_child(child, &mut cmd);
+}
+
+#[test]
+#[ignore = "run in a fresh child during a_failed_profile_refresh_keeps_the_owners_read_policy_off_the_writer"]
+fn refresh_read_routes_in_fresh_cli_child() {
+    let ws = PathBuf::from(std::env::var_os("LOOM_GATEWAY_TEST_WS").unwrap());
+    let expected = std::env::var("LOOM_GATEWAY_TEST_EXPECT").unwrap();
+    enable_cli_reads();
+    assert_refresh_read_routes(&ws, (expected != "shed").then_some(expected.as_str()));
+}
+
+fn assert_refresh_read_routes(ws: &Path, expected: Option<&str>) {
+    use crate::fleet_store::{fetch::Transport, gh::GhTransport};
+    use crate::forge_etag_store::ReadShed;
+    use crate::gh_invocation::{AccessIntent, GhCompletion, GhInvocation, GhTarget, Operation};
+
+    let gh = ws.join("gh");
+    let log = ws.join("calls.log");
+    let calls = || std::fs::read_to_string(&log).unwrap_or_default();
+    let before = calls();
+    let repo = "GWT-A/r";
+    let req = RouteRequest::gate(repo, None, Resource::Core);
+    let now = SystemTime::now();
+    let route = route_read(&req, now);
+    let other = RouteRequest::gate("unconfigured/r", None, Resource::Core);
+    assert_eq!(route_read(&other, now), RouteDecision::NoPool);
+    match expected {
+        Some("gateway") => assert!(matches!(route, RouteDecision::Reader { .. }), "{route:?}"),
+        Some("direct") => assert_eq!(route, RouteDecision::NoPool),
+        _ => assert!(matches!(route, RouteDecision::Exhausted { .. }), "{route:?}"),
+    }
+    let out = GhInvocation::new(
+        Operation::new("issue.view"),
+        AccessIntent::Read,
+        GhTarget::repo(repo).unwrap(),
+        Duration::from_secs(5),
+    )
+    .program(&gh)
+    .current_dir(ws)
+    .args(["api", "repos/GWT-A/r/issues/1"])
+    .execute()
+    .unwrap();
+    let listing = crate::forge_pull_listing::list_open_pulls_cached_within(
+        "test.gateway.refresh",
+        &gh,
+        Some(ws),
+        Some(repo),
+        1,
+        Some(Duration::from_secs(5)),
+    );
+    let store = GhTransport::new(ws, repo);
+    let reply = store.get("repos/GWT-A/r/contents/fleet.json", None, None);
+    let after = calls();
+    let new_calls: Vec<_> = after.strip_prefix(&before).unwrap().lines().collect();
+    if let Some(expected) = expected {
+        assert!(matches!(out, GhCompletion::Captured(_)), "{out:?}");
+        assert!(listing.is_ok(), "{listing:?}");
+        assert_eq!(reply.unwrap().status, 200);
+        assert_eq!(new_calls, [expected; 3]);
+    } else {
+        assert!(matches!(out, GhCompletion::Shed { .. }), "{out:?}");
+        assert!(listing.unwrap_err().downcast_ref::<ReadShed>().is_some());
+        assert!(reply.unwrap_err().to_string().contains("shed"));
+        assert!(new_calls.is_empty(), "{new_calls:?}");
+    }
+}
+
+#[test]
+fn conditional_listing_withdrawal_survives_process_exit() {
+    for fault in ["timeout", "http"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let gh = ws.join("gh");
+        let log = ws.join("calls.log");
+        let failure = if fault == "timeout" {
+            "sleep 10"
+        } else {
+            "printf 'HTTP/2.0 502 Bad Gateway\r\nx-github-proxy-version: 1\r\n\r\n'; exit 1"
+        };
+        std::fs::write(
+            &gh,
+            format!("#!/bin/sh\necho \"$GH_CONFIG_DIR\" >> '{}'\n{failure}\n", log.display()),
+        )
+        .unwrap();
+        set_mode(&gh, 0o755);
+        let base = published(ws, &gh);
+        set_mode(&base, 0o500);
+        // Both processes adopt the same publication. Use an exact child run
+        // to isolate their escalation counters and adopted base. The worker
+        // can write its cache while the credential publication is read-only.
+        let run = |count: &str| {
+            let mut cmd = gateway_child("conditional_listing_withdrawal_child");
+            cmd.env(DIR_ENV, &base)
+                .env("LOOM_GH_BIN", &gh)
+                .env("LOOM_GATEWAY_TEST_WS", ws)
+                .env("LOOM_GATEWAY_TEST_COUNT", count)
+                .env("LOOM_LISTING_CACHE_DIR", ws.join("cache"))
+                .env("XDG_CACHE_HOME", ws.join("cache"))
+                .env_remove(crate::forge_identity::FRONT_ROOT_ENV)
+                .env_remove("GH_HOST")
+                .env_remove("GH_CONFIG_DIR");
+            assert_gateway_child("conditional_listing_withdrawal_child", &mut cmd);
+        };
+        run("4");
+        let before = std::fs::read_to_string(&log).unwrap();
+        run("1");
+        set_mode(&base, 0o700);
+        assert!(!base.join(outage::FRONT_OUTAGE).exists(), "{fault}");
+        assert_eq!(before.lines().count(), 3, "{fault}: {before}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), before, "{fault}");
+    }
+}
+
+#[test]
+#[ignore = "run in two fresh children by conditional_listing_withdrawal_survives_process_exit"]
+fn conditional_listing_withdrawal_child() {
+    let ws = PathBuf::from(std::env::var_os("LOOM_GATEWAY_TEST_WS").unwrap());
+    let count: usize = std::env::var("LOOM_GATEWAY_TEST_COUNT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    enable_cli_reads();
+    for _ in 0..count {
+        let err = crate::forge_pull_listing::list_open_pulls_cached_within(
+            "test.gateway.withdrawal",
+            &ws.join("gh"),
+            Some(&ws),
+            Some("acme/r"),
+            1,
+            Some(Duration::from_millis(250)),
+        )
+        .unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::forge_etag_store::ReadShed>()
+                .is_some(),
+            "{err:#}"
+        );
+    }
+}
+
+/// #17515: the state every fleet host is in once the host-held reader keys
+/// are removed (2AMLogic/2am#4815) — a gateway profile live for the owner and
+/// no reader pool (this process records no workspace, as the
+/// `loom-daemon release resolve` CLI does not). Run through the whole of
+/// `GhInvocation::execute`, every release read runs once, on the writer: the
+/// gateway is never offered, so never asked and never withdrawn, while an
+/// ordinary read of the same owner goes to it.
+#[test]
+fn release_reads_stay_off_a_live_gateway_and_read_on_the_writer() {
+    in_a_child_process("release_reads_stay_off_a_live_gateway_and_read_on_the_writer_child");
+}
+
+/// The body of [`release_reads_stay_off_a_live_gateway_and_read_on_the_writer`],
+/// in its own process: it moves the shared `DAEMON` singleton (#14775).
+#[test]
+#[ignore = "run in a child process by release_reads_stay_off_a_live_gateway_and_read_on_the_writer"]
+fn release_reads_stay_off_a_live_gateway_and_read_on_the_writer_child() {
+    use crate::cmd_out::CmdOutcome;
+    use crate::gh_invocation::release_gateway_tests::{release_reads, REPO};
+    use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation, ParentContext};
+    use std::os::unix::fs::PermissionsExt;
+
+    let _serial = serial();
+    forget_inherited_credentials();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let mut r = Refresher::default();
+    let fake = Fake::new(Some(GhVersion(2, 102, 0))).key("/k/a", Ok(KEY));
+    let live = json!({"forge": {"gateway": {
+        "origin": "https://gw.example.com",
+        "keyRefs": {"rel-gateway": "file:/k/a"}
+    }}});
+    let out = r.pass_with(ws, &live, Instant::now(), &fake);
+    assert!(
+        matches!(&out, PassOutcome::Published { ref failed, .. } if failed.is_empty()),
+        "{out:?}"
+    );
+    let profile = profile_for("rel-gateway").expect("the owner's gateway profile is live");
+
+    let log = ws.join("calls.log");
+    let gh = ws.join("gh-stub");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\necho \"${{GH_CONFIG_DIR:-writer}}\" >> '{}'\necho '{{}}'\nexit 0\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Per call: the gateway profile's directory, or the stub's own `writer`
+    // (it ran with no `GH_CONFIG_DIR`, as the writer does here).
+    let calls = || -> Vec<String> {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| {
+                if Path::new(l) == profile {
+                    "gateway"
+                } else {
+                    l
+                }
+                .to_string()
+            })
+            .collect()
+    };
+
+    let reads = release_reads();
+    for read in &reads {
+        let out = read.invocation(&gh, ws).run();
+        assert!(
+            matches!(out, CmdOutcome::Ran(ref o) if o.status.success()),
+            "{}: {out:?}",
+            read.op
+        );
+    }
+    assert_eq!(calls(), vec!["writer"; reads.len()], "never the gateway profile");
+
+    // The gateway was live all along, and no release read withdrew it: an
+    // ordinary read of the same owner goes to it now.
+    let control = GhInvocation::new(
+        Operation::new("issue.view"),
+        AccessIntent::Read,
+        GhTarget::None,
+        Duration::from_secs(10),
+    )
+    .parent(ParentContext::Missing)
+    .program(&gh)
+    .current_dir(ws)
+    .reader_repo(REPO)
+    .args(["issue", "view", "7", "-R", REPO]);
+    let out = control.run();
+    assert!(matches!(out, CmdOutcome::Ran(ref o) if o.status.success()), "{out:?}");
+    let calls = calls();
+    assert_eq!(calls.last().map(String::as_str), Some("gateway"), "{calls:?}");
+    assert!(
+        calls[..reads.len()].iter().all(|c| c == "writer"),
+        "the release reads stayed on the writer: {calls:?}"
+    );
+}
+
+/// Remove the agent session's credential variables from THIS process, so a
+/// fixture routes as a bare process: no inherited reader root, gateway base
+/// or `GH_CONFIG_DIR`. For a child-process body only (one test per process).
+fn forget_inherited_credentials() {
+    for key in [
+        "GH_CONFIG_DIR",
+        crate::forge_identity::FRONT_ROOT_ENV,
+        DIR_ENV,
+    ] {
+        std::env::remove_var(key);
+    }
+}
+
 #[test]
 fn route_labels_split_gateway_direct_reads_and_the_rest() {
     assert_eq!(route_label(CRED_KIND, true), "gateway");
@@ -557,6 +1340,10 @@ fn route_labels_split_gateway_direct_reads_and_the_rest() {
     for r in ["gateway", "direct_read", "direct"] {
         assert!(ROUTES.contains(&r));
     }
+}
+
+fn matches_marker(base: &Path, gh: &Path) -> bool {
+    publish::gh_marker_matches(base, gh, &OnceLock::new())
 }
 
 #[test]
@@ -574,9 +1361,9 @@ fn a_front_routes_only_when_its_gh_is_the_checked_one() {
             .as_bytes(),
     )
     .unwrap();
-    assert!(publish::gh_marker_matches(tmp.path(), &gh));
-    assert!(!publish::gh_marker_matches(tmp.path(), &other));
-    assert!(!publish::gh_marker_matches(&tmp.path().join("none"), &gh));
+    assert!(matches_marker(tmp.path(), &gh));
+    assert!(!matches_marker(tmp.path(), &other));
+    assert!(!matches_marker(&tmp.path().join("none"), &gh));
 }
 
 /// #17271: when a host's `.loom/gh-config-gateway` is bind-mounted into a
@@ -612,9 +1399,9 @@ exit {status}
     let failed_gh = fake_gh("gh-failed", "2.102.0", 1);
     // Host path does not exist in this container: version probe decides.
     std::fs::write(tmp.path().join("gh-ok"), "/nonexistent-host/opt/homebrew/bin/gh").unwrap();
-    assert!(publish::gh_marker_matches(tmp.path(), &good_gh));
-    assert!(!publish::gh_marker_matches(tmp.path(), &old_gh));
-    assert!(!publish::gh_marker_matches(tmp.path(), &failed_gh));
+    assert!(matches_marker(tmp.path(), &good_gh));
+    assert!(!matches_marker(tmp.path(), &old_gh));
+    assert!(!matches_marker(tmp.path(), &failed_gh));
     // Host path DOES exist: a different binary is still refused even if >= 2.100.0.
     let existing = fake_gh("gh-recorded", "2.102.0", 0);
     std::fs::write(
@@ -625,8 +1412,8 @@ exit {status}
             .as_bytes(),
     )
     .unwrap();
-    assert!(publish::gh_marker_matches(tmp.path(), &existing));
-    assert!(!publish::gh_marker_matches(tmp.path(), &good_gh));
+    assert!(matches_marker(tmp.path(), &existing));
+    assert!(!matches_marker(tmp.path(), &good_gh));
 }
 
 #[test]
@@ -714,15 +1501,15 @@ fn a_cli_under_the_front_checks_the_gh_the_front_execs() {
     let via_front = via_front.to_str().unwrap();
 
     let next = || Some(real.clone());
-    assert_eq!(cli_base_with(env.clone(), via_front, now, &next), Some(base.clone()));
+    assert_eq!(cli_base_with(env.clone(), via_front, &next).map(|f| f.base), Some(base.clone()));
     // Without the front lookup the front itself is checked, and fails.
     assert_eq!(cli_base(env.clone(), via_front, now), None);
     // A front with no `gh` behind it: nothing will answer, nothing routes.
-    assert_eq!(cli_base_with(env.clone(), via_front, now, &|| None), None);
+    assert!(cli_base_with(env.clone(), via_front, &|| None).is_none());
     // The next `gh` is not the one the daemon checked.
     let other = tmp.path().join("gh-other");
     std::fs::write(&other, "").unwrap();
-    assert_eq!(cli_base_with(env, via_front, now, &|| Some(other.clone())), None);
+    assert!(cli_base_with(env, via_front, &|| Some(other.clone())).is_none());
 }
 
 fn set_mode(path: &std::path::Path, mode: u32) {
@@ -758,10 +1545,10 @@ fn a_front_or_cli_refuses_an_untrusted_base_or_profile() {
     let tmp = tempfile::tempdir().unwrap();
     let gh = tmp.path().join("gh");
     std::fs::write(&gh, "").unwrap();
-    let now = SystemTime::now();
     let base = published(tmp.path(), &gh);
-    let env = |b: &std::path::Path| Some(b.to_path_buf().into_os_string());
-    assert_eq!(front_base(env(&base), &gh, now), Some(base.clone()));
+    let adopt =
+        |b: &Path| adopted_base(Some(b.as_os_str().to_owned()), Some(gh.clone())).map(|f| f.base);
+    assert_eq!(adopt(&base), Some(base.clone()));
     assert!(publish::safe_profile(&base.join("acme")));
 
     // A symlink to a valid published dir.
@@ -769,7 +1556,7 @@ fn a_front_or_cli_refuses_an_untrusted_base_or_profile() {
     std::fs::create_dir_all(link_root.join(".loom")).unwrap();
     let link = link_root.join(".loom").join(DIR_NAME);
     std::os::unix::fs::symlink(&base, &link).unwrap();
-    assert_eq!(front_base(env(&link), &gh, now), None);
+    assert_eq!(adopt(&link), None);
 
     // Not named `.loom/gh-config-gateway`.
     let odd = tmp.path().join("elsewhere");
@@ -777,17 +1564,17 @@ fn a_front_or_cli_refuses_an_untrusted_base_or_profile() {
     std::fs::create_dir_all(&odd_gw).unwrap();
     set_mode(&odd_gw, 0o700);
     std::fs::copy(base.join("gh-ok"), odd_gw.join("gh-ok")).unwrap();
-    assert_eq!(front_base(env(&odd_gw), &gh, now), None);
+    assert_eq!(adopt(&odd_gw), None);
     let tmp_x = tmp.path().join("x").join(DIR_NAME);
     std::fs::create_dir_all(&tmp_x).unwrap();
     set_mode(&tmp_x, 0o700);
     std::fs::copy(base.join("gh-ok"), tmp_x.join("gh-ok")).unwrap();
-    assert_eq!(front_base(env(&tmp_x), &gh, now), None);
+    assert_eq!(adopt(&tmp_x), None);
 
     // Group- or world-writable base, profile dir or hosts.yml.
     for mode in [0o770, 0o777] {
         set_mode(&base, mode);
-        assert_eq!(front_base(env(&base), &gh, now), None, "base {mode:o}");
+        assert_eq!(adopt(&base), None, "base {mode:o}");
         set_mode(&base, 0o700);
     }
     let profile = base.join("acme");
@@ -966,7 +1753,8 @@ fn a_front_outage_marker_holds_for_its_window() {
     outage::note_front_outage(tmp.path());
     assert!(outage::front_outage_active(tmp.path(), now));
     assert!(!outage::front_outage_active(tmp.path(), now + Duration::from_secs(3600)));
-    assert_eq!(mode(&tmp.path().join("outage-until")), 0o600);
+    assert!(!outage::front_outage_active(&tmp.path().join("other-publication"), now));
+    assert_eq!(mode(&outage::front_outage_path(tmp.path())), 0o600);
 }
 
 /// The canary's refs (fleet-gitops#276) parse, and an `ssm://` read always

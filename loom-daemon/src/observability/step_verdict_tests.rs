@@ -1770,6 +1770,7 @@ fn champion_span_and_verdict_at_exit(
         None,
         None,
         None,
+        false,
         None,
         None,
         None,

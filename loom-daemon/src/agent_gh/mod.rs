@@ -377,10 +377,7 @@ fn serve(raw: &[OsString], next: &Path) -> Option<Served> {
         .map(|a| a.to_str().map(str::to_string))
         .collect::<Option<Vec<String>>>()?;
     let route = classify::classify(&args);
-    if route == Route::Passthrough
-        || crate::forge_cmd::detect_forge(None) == crate::forge_cmd::ForgeType::Gitea
-        || std::env::var("GH_HOST").is_ok_and(|h| !h.is_empty() && h != "github.com")
-    {
+    if route == Route::Passthrough || !github_read_routes() {
         return None;
     }
     let cwd = std::env::current_dir().ok();
@@ -428,11 +425,11 @@ fn serve(raw: &[OsString], next: &Path) -> Option<Served> {
 /// Run a classified read under `dir` — its owner's gateway profile
 /// (`gateway`) or a reader App's directory — with every env token removed
 /// (one would outrank the profile), and replay its output. `None` when the
-/// attempt failed with a `5xx` or a transport error: the caller then tries
-/// the next credential. When a gateway signalled the fault itself, the
-/// outage is also recorded beside the profiles so the next calls skip the
-/// gateway ([`crate::forge_gateway::outage`]); a reader's fault records
-/// nothing there, as that file belongs to the gateway base. Output is
+/// attempt encountered a transport error, a `5xx`, or a reader refusal:
+/// the caller then tries the next read credential. A gateway-signalled
+/// outage is recorded in the worker's cache so the next calls skip the
+/// gateway ([`crate::forge_gateway::outage`]). A reader's fault leaves the
+/// gateway's hold alone. Output is
 /// buffered, so the classifier never sends a streaming call (`--watch`) or a
 /// log dump (`run view --log`) here.
 fn run_on_profile(
@@ -460,33 +457,20 @@ fn run_on_profile(
     } else {
         crate::forge_gateway::outage::fault(response.as_ref(), &stdout, &stderr)
     };
-    // A reader also hands the read on when it is the reader's own refusal —
-    // not covering the repo, a refused token, a spent bucket — as the
-    // served reads' reader-then-writer chain does. The front is a new
-    // process per call, so no withdrawal remembers it: this is decided on
-    // every call.
-    // That is also why a reader's 404 is always shed here (#12511): the
-    // facade lets a 404 through as the item's own answer when the reader
-    // recently served the repo (`served::judge_coverage`), but that evidence
-    // is a process-local map and this process has just started, so it is
-    // always empty. Applying the rule would only ever say "no evidence", so a
-    // genuinely missing item (a new-branch probe) exits 75 until the call is
-    // made through the facade.
-    let refused = !gateway
-        && !out.status.success()
+    // Either profile can refuse its credential, exhaust its budget, or
+    // lack repository coverage. The front starts fresh for each call and
+    // has no prior coverage evidence to treat a 404 as an item answer.
+    let refused = !out.status.success()
         && read_route::reader_refused(
             &stderr,
             response.as_ref().map(|r| r.status),
             read_route::resource_of(raw),
         );
     if fault.reruns() || refused {
-        // Any 5xx or transport error is run again on the next credential.
-        // Only a fault the gateway itself signalled keeps the next calls off
-        // it.
+        // A credential refusal alone does not mark the gateway down for
+        // other owners.
         if gateway && fault == crate::forge_gateway::outage::Fault::Withdraw {
-            if let Some(base) = dir.parent() {
-                crate::forge_gateway::outage::note_front_outage(base);
-            }
+            crate::forge_gateway::outage::withdraw_for_outage(STATS_CALLER);
         }
         return None;
     }
@@ -543,6 +527,12 @@ fn shed_message(owner: Option<&str>, uncovered: &dyn Fn(&str) -> bool) -> String
 /// from the daemon's pool (#12245); anything else, or any doubt, keeps the
 /// session's credential. A write or unclassified call is decided from its
 /// argv alone: no forge detection, no `git` read of the remote.
+///
+/// The break-glass line is an *adopted* gateway base, not a live one
+/// ([`crate::forge_gateway::adopted`]): in the window of a recorded front
+/// outage no profile is live, but the host still has a read route, so on a
+/// gateway-only host the read is shed — never run on the session's
+/// credential, the writer (#12394, #17514).
 fn passthrough_route(raw: &[OsString], cwd: Option<&Path>) -> read_route::FrontRoute {
     let Some(args) = raw
         .iter()
@@ -558,15 +548,12 @@ fn passthrough_route(raw: &[OsString], cwd: Option<&Path>) -> read_route::FrontR
         read: true,
         ..read_route::FrontRoute::default()
     };
-    if !crate::forge_gateway::any_live() && crate::forge_identity::front_root().is_none() {
+    if !crate::forge_gateway::adopted() && crate::forge_identity::front_root().is_none() {
         // Break-glass: no gateway and no reader pool — nothing beyond the
         // classification of the argv.
         return direct_read;
     }
-    if std::io::stdout().is_terminal()
-        || std::env::var("GH_HOST").is_ok_and(|h| !h.is_empty() && h != "github.com")
-        || crate::forge_cmd::detect_forge(None) == crate::forge_cmd::ForgeType::Gitea
-    {
+    if std::io::stdout().is_terminal() || !github_read_routes() {
         // A TTY gets gh's live output, which a buffered attempt would hold
         // back; another forge has no gateway or reader pool.
         return direct_read;
@@ -580,6 +567,13 @@ fn passthrough_route(raw: &[OsString], cwd: Option<&Path>) -> read_route::FrontR
         &crate::forge_gateway::profile_for,
         &|repo| read_route::pool_reader(repo, resource),
     )
+}
+
+/// Both front paths use the same host rule as the read router.
+fn github_read_routes() -> bool {
+    let host = crate::forge_etag_store::effective_host(None);
+    crate::forge_identity::route::is_github(host.as_deref())
+        && crate::forge_cmd::detect_forge(None) != crate::forge_cmd::ForgeType::Gitea
 }
 
 /// Environment that makes `gh` print something else off a TTY: a forced

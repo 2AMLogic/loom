@@ -1866,7 +1866,7 @@ reselect_account_no_mark() {
 
 # Run Loom token selection (which skips bad-marked accounts) and export the
 # pick into CLAUDE_CODE_OAUTH_TOKEN / LOOM_TOKEN_NAME / ACTIVE_TOKEN_NAME. The
-# shared tail of all three rotation helpers (one call site, so the #8146
+# shared tail of all three rotation helpers (one call site, so the
 # `env -u LOOM_ROLE` invariant has exactly one place to hold). Returns 1 when
 # selection yields nothing.
 #
@@ -1881,15 +1881,14 @@ reselect_account_no_mark() {
 # appends the flag), and on the rare path where they disagree a mismatch costs
 # at most one extra rotation -- never a wrong mark, since marking is gated
 # separately by `retry-classify model-class`.
-# #8146: `env -u LOOM_ROLE` is load-bearing here, not hygiene. `tokens select
-# --role` reads LOOM_ROLE straight from the environment (clap `env =`), and the
-# role runner exports it into every spawn, so leaving it set would hand this
-# call the prompt-cache affinity key -- which names the very account we are
-# rotating AWAY from. reselect_account_no_mark does not bad-mark, so that
-# account is still a candidate; affinity would re-pick it every time and burn
-# the retry budget on the same limit. The two bad-marking paths already exclude
-# the failed account, but unsetting keeps the invariant true end-to-end and
-# stops a rotation re-recording the affinity key.
+# `env -u LOOM_ROLE` is hygiene, kept for the day a role-scoped selection rule
+# returns: `tokens select --role` reads LOOM_ROLE straight from the environment
+# (clap `env =`), and the role runner exports it into every spawn, so a
+# rotation -- which moves AWAY from an account -- must never be steered by the
+# role it was running. The prompt-cache account affinity that once made this
+# load-bearing (#8146: it named the very account being rotated away from, and
+# reselect_account_no_mark does not bad-mark) was removed by #17518;
+# test-token-cache-affinity.sh still guards the unset.
 _select_rotation_account() {
     local ws="$1" daemon_bin="$2" sel_output _sel_rc
     set +e

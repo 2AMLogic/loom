@@ -33,7 +33,17 @@
 //! writer is the only credential there is, so shedding would brick the host.
 //! It runs through `GhInvocation::writer_identity`, the same explicit,
 //! allow-listed marker as an asker-dependent probe, so it is not booked as a
-//! read-on-the-writer error.
+//! read-on-the-writer error. Every release read takes it once the host-held
+//! reader keys are gone (#17515): releases never use the gateway either, so
+//! the owner's writer is the route, not a fallback.
+//!
+//! A host with `forge.gateway` set and no reader in `forge.identities`
+//! is not such a host (#17514): the gateway is its reader. A read the gateway
+//! cannot serve — it was withdrawn for an outage, or its attempt was a
+//! `Fault::Rerun` and nothing stands behind it — is shed here as
+//! `Exhausted`, in the daemon and in a front or CLI process that started
+//! during a recorded outage alike ([`crate::forge_gateway::route_read`]), and
+//! never sent to the writer.
 //!
 //! A read the facade cannot route at all (no repo it can derive, a checkout
 //! whose sources disagree) skips this chain. For a reader-only read
@@ -252,7 +262,7 @@ impl GhInvocation {
                 // the read once more on the readers (never the writer), and
                 // take the gateway out only when it signalled the fault.
                 if fault == crate::forge_gateway::outage::Fault::Withdraw {
-                    super::withdraw_gateway_outage(self.operation.as_str());
+                    crate::forge_gateway::outage::withdraw_for_outage(self.operation.as_str());
                 }
                 if self.single_attempt {
                     return Ok(first);
@@ -556,6 +566,10 @@ impl ShedWhy {
 /// the router about, and the line between "no pool, the writer is the only
 /// credential" and "the readers cannot serve this, shed" for a site that
 /// picks its own credentials (#12584).
+/// The owner-independent fallback retains the live gateway check. With a
+/// derived repo the facade asks the router for that owner, including
+/// withdrawals. Classified front passthrough checks gateway adoption before
+/// resolving the read's owner.
 #[must_use]
 pub fn host_has_read_pool() -> bool {
     crate::forge_gateway::cli_read_route_required()
