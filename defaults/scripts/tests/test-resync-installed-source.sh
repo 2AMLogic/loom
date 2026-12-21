@@ -314,6 +314,15 @@ if [[ $RC10 -eq 2 ]] \
 else
     fail "(#17583) the preview misreported the skill surface (rc=$RC10); out=$OUT10"
 fi
+OUT="$(cd "$WT" && GIT_TRACE=1 bash "$SCRIPT" --output "$STAGING8" --source "$DIRTY" --dry-run 2>&1)"
+RC=$?
+if [[ $RC -eq 2 && "$OUT" == *"would create agents-skills/loom-foo/SKILL.md"* \
+    && "$OUT" == *"would create agents-skills/loom-foo/references/shipped.md"* \
+    && "$OUT" != *untracked.md* && "$OUT" != *ignored.md* && ! -e "$STAGING8" ]]; then
+    pass "(#17583) Git trace output does not change source detection or preview"
+else
+    fail "(#17583) Git tracing changed the preview (rc=$RC); out=$OUT"
+fi
 # Shell completion supplies the trailing slash. It must select the same tracked files.
 OUT11="$(cd "$WT" && bash "$SCRIPT" --output "$STAGING8" --source "$DIRTY/" 2>&1)"
 RC11=$?
@@ -440,6 +449,21 @@ else
 fi
 drop_staging "$STAGING11"
 
+# Git can resolve a checkout whose index is unreadable. Inventory must still
+# finish successfully before apply writes any installed surface.
+BAD_INDEX="$WORKDIR/loom-bad-index"
+git clone -q "$DIRTY" "$BAD_INDEX" || exit 1
+printf 'not a Git index\n' > "$BAD_INDEX/.git/index"
+OUT="$(cd "$CONS" && bash "$SCRIPT" --source "$BAD_INDEX" 2>&1)"
+RC=$?
+if [[ $RC -eq 1 && "$OUT" == *"Could not enumerate the shipped skill files"* \
+    && ! -e "$CONS/.loom/.resync-in-progress" && ! -e "$CONS/.agents/skills" \
+    && "$(cat "$CONS/.loom/hooks/guard.sh")" == OLD && ! -e "$CONS/.loom/scripts/tool.sh" ]]; then
+    pass "(#17583) an unreadable skill inventory fails before the first apply write"
+else
+    fail "(#17583) unreadable inventory caused a partial apply (rc=$RC); out=$OUT"
+fi
+
 echo ""
 echo "Test group 14: a tracked symlink never ships what it points at (#17583)"
 # A committed link to the checkout's IGNORED .env: the link path is tracked,
@@ -563,6 +587,94 @@ for state in tracked staged-deletion; do
     fi
     drop_staging "$STAGING13"
 done
+
+echo ""
+echo "Test group 18: retirement uses the tracked source even with a sparse worktree (#17583)"
+SPARSE="$WORKDIR/loom-sparse"
+git clone -q "$DIRTY" "$SPARSE" &&
+    git -C "$SPARSE" sparse-checkout set defaults/hooks defaults/scripts || exit 1
+SKILL_ROOT="$SPARSE/defaults/.agents/skills"
+mkdir -p "$SKILL_ROOT"
+WT_SPARSE="$WORKDIR/wt-sparse"
+git -C "$CONS" worktree add -q -b feature/sparse "$WT_SPARSE" "$WT_HEAD" || exit 1
+mkdir -p "$WT_SPARSE/.agents/skills/loom-foo" "$WT_SPARSE/.agents/skills/loom-retired"
+git -C "$SPARSE" show HEAD:defaults/.agents/skills/loom-foo/SKILL.md > "$WT_SPARSE/.agents/skills/loom-foo/SKILL.md"
+printf '%s\n' '<!-- loom-managed-skill -->' 'retired skill' > "$WT_SPARSE/.agents/skills/loom-retired/SKILL.md"
+cat > "$WT_SPARSE/.loom/install-metadata.json" <<'JSON'
+{
+  "loom_version": "0.0.0",
+  "loom_commit": "old",
+  "install_date": "2020-01-01",
+  "installed_files": [
+    ".agents/skills/loom-foo/SKILL.md",
+    ".agents/skills/loom-retired/SKILL.md"
+  ]
+}
+JSON
+git -C "$WT_SPARSE" add -- .agents .loom/install-metadata.json &&
+    git -C "$WT_SPARSE" commit -qm "install current and retired generated skills" || exit 1
+if [[ "$(git -C "$SPARSE" ls-files -t -- defaults/.agents/skills/loom-foo/SKILL.md)" == \
+    'S defaults/.agents/skills/loom-foo/SKILL.md' && ! -e "$SKILL_ROOT/loom-foo" ]]; then
+    pass "(#17583) fixture precondition: the current skill is tracked, but absent on disk"
+else
+    fail "(#17583) sparse fixture precondition unmet"
+fi
+
+# A marker in an untracked SKILL.md must not turn an incomplete source into a
+# valid source for retirement, even for a genuinely retired installed skill.
+STAGING14="$WORKDIR/staging14"
+for state in sparse local-marker; do
+    if [[ "$state" == local-marker ]]; then
+        mkdir -p "$SKILL_ROOT/loom-local"
+        printf '%s\n' '<!-- loom-managed-skill -->' 'local skill' > "$SKILL_ROOT/loom-local/SKILL.md"
+    fi
+    OUT="$(cd "$WT_SPARSE" && bash "$SCRIPT" --output "$STAGING14" --source "$SPARSE" 2>&1)"
+    RC=$?
+    if [[ $RC -eq 0 && "$OUT" != *"retired generated skill"* && ! -e "$STAGING14/.agents/skills/loom-local" ]] \
+        && cmp -s "$WT_SPARSE/.agents/skills/loom-foo/SKILL.md" "$STAGING14/.agents/skills/loom-foo/SKILL.md" \
+        && cmp -s "$WT_SPARSE/.agents/skills/loom-retired/SKILL.md" "$STAGING14/.agents/skills/loom-retired/SKILL.md" \
+        && [[ -z "$(git -C "$STAGING14" status --porcelain -- .agents/skills)" ]]; then
+        pass "(#17583) no skill is retired without an eligible generated source skill ($state)"
+    else
+        fail "(#17583) incomplete source authorized retirement ($state, rc=$RC); out=$OUT"
+    fi
+    drop_staging "$STAGING14"
+done
+
+# Now ship one eligible generated skill. The tracked but absent skill must
+# still survive, while an untracked old copy at the retired name does not
+# prevent genuine retirement or leave a stale manifest entry.
+git -C "$SPARSE" sparse-checkout set defaults/hooks defaults/scripts defaults/.agents/skills/loom-current || exit 1
+mkdir -p "$SKILL_ROOT/loom-current" "$SKILL_ROOT/loom-retired"
+printf '%s\n' '<!-- loom-managed-skill -->' 'current skill' > "$SKILL_ROOT/loom-current/SKILL.md"
+printf '%s\n' '<!-- loom-managed-skill -->' 'local old copy' > "$SKILL_ROOT/loom-retired/SKILL.md"
+git -C "$SPARSE" add -- defaults/.agents/skills/loom-current/SKILL.md &&
+    git -C "$SPARSE" commit -qm "ship a current generated skill" || exit 1
+OUT="$(cd "$WT_SPARSE" && bash "$SCRIPT" --output "$STAGING14" --source "$SPARSE" --dry-run 2>&1)"
+RC=$?
+if [[ $RC -eq 2 && "$OUT" == *"would remove agents-skills/loom-retired/SKILL.md"* \
+    && "$OUT" == *"would prune manifest entry .agents/skills/loom-retired/SKILL.md"* \
+    && "$OUT" != *"would remove agents-skills/loom-foo/SKILL.md"* && ! -e "$STAGING14" ]]; then
+    pass "(#17583) preview removes only the genuinely retired skill and its manifest entry"
+else
+    fail "(#17583) sparse-source retirement preview is wrong (rc=$RC); out=$OUT"
+fi
+OUT="$(cd "$WT_SPARSE" && bash "$SCRIPT" --output "$STAGING14" --source "$SPARSE" 2>&1)"
+RC=$?
+RECIPE="$(grep -E '^ *git --literal-pathspecs add -- ' <<<"$OUT" | head -1)"
+if [[ $RC -eq 0 && -n "$RECIPE" && ! -e "$STAGING14/.agents/skills/loom-retired" ]] \
+    && cmp -s "$WT_SPARSE/.agents/skills/loom-foo/SKILL.md" "$STAGING14/.agents/skills/loom-foo/SKILL.md" \
+    && cmp -s "$SKILL_ROOT/loom-current/SKILL.md" "$STAGING14/.agents/skills/loom-current/SKILL.md" \
+    && grep -qF '".agents/skills/loom-foo/SKILL.md"' "$STAGING14/.loom/install-metadata.json" \
+    && ! grep -qF '".agents/skills/loom-retired/SKILL.md"' "$STAGING14/.loom/install-metadata.json" \
+    && (cd "$STAGING14" && eval "$RECIPE") \
+    && cmp -s <(git -C "$STAGING14" diff --cached --no-renames --name-status -z -- .agents) \
+              <(printf '%s\0' A .agents/skills/loom-current/SKILL.md D .agents/skills/loom-retired/SKILL.md); then
+    pass "(#17583) apply and staging preserve the sparse skill and retire only the unshipped skill"
+else
+    fail "(#17583) sparse-source removal, manifest or recipe is wrong (rc=$RC); out=$OUT"
+fi
+drop_staging "$STAGING14"
 
 # --- summary -----------------------------------------------------------------
 echo ""

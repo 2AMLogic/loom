@@ -230,6 +230,66 @@ else
     fail "(#12507) retirement misbehaved on a dirty source; out=$OUT"
 fi
 
+# --- group 7: the direct-resync staging hint uses the same source boundary ---
+echo "Test group 7: matching a checkout-local file does not make it resync output (#17583)"
+REPO7="$(make_fixture)"
+NOTES=.agents/skills/loom-foo/references/notes.md
+printf '/defaults/%s\n' "$NOTES" >> "$REPO7/.gitignore"
+git -C "$REPO7" add -- .gitignore &&
+    git -C "$REPO7" commit -qm "ignore local notes" || exit 1
+
+# Without foreign dirt, the ordinary direct-resync landing hint still works.
+OUT="$(cd "$REPO7" && bash "$SCRIPT" 2>&1)"
+RC=$?
+if [[ $RC -eq 0 && "$OUT" == *"tree is dirty with only resync output"* \
+    && "$OUT" == *"git --literal-pathspecs add --"*".agents/skills/loom-foo/SKILL.md"* ]]; then
+    pass "(#17583) a clean source still suggests staging the backfilled generated skill"
+else
+    fail "(#17583) the clean-source staging hint is missing (rc=$RC); out=$OUT"
+fi
+
+# Simulate a checkout-local reference left under the installed skill by an
+# earlier resync. Byte equality alone is insufficient to authorize staging.
+mkdir -p "$(dirname "$REPO7/defaults/$NOTES")" "$(dirname "$REPO7/$NOTES")"
+printf 'local notes\n' > "$REPO7/defaults/$NOTES"
+cp "$REPO7/defaults/$NOTES" "$REPO7/$NOTES"
+if [[ "$(git -C "$REPO7" status --porcelain --ignored -uall -- "defaults/$NOTES" "$NOTES")" == \
+    "?? $NOTES"$'\n'"!! defaults/$NOTES" ]]; then
+    pass "(#17583) fixture precondition: the matching source is ignored and installed copy untracked"
+else
+    fail "(#17583) staging hint fixture precondition unmet"
+fi
+OUT="$(cd "$REPO7" && bash "$SCRIPT" 2>&1)"
+RC=$?
+if [[ $RC -eq 0 && "$OUT" != *"tree is dirty with only resync output"* \
+    && "$OUT" != *"git --literal-pathspecs add --"* && "$OUT" != *"land-resync-commit.sh"* ]] \
+    && cmp -s "$REPO7/defaults/$NOTES" "$REPO7/$NOTES" \
+    && [[ "$(git -C "$REPO7" status --porcelain -uall -- "$NOTES")" == "?? $NOTES" ]]; then
+    pass "(#17583) the matching local file is untouched and suppresses the direct-resync landing hint"
+else
+    fail "(#17583) a checkout-local file was treated as resync output (rc=$RC); out=$OUT"
+fi
+
+# A tracked link is also ineligible for copying. The same classifier must
+# withhold advice when the installed file equals its dereferenced contents.
+REPO8="$(make_fixture)"
+LINK=.agents/skills/loom-foo/references/link.md
+mkdir -p "$(dirname "$REPO8/defaults/$LINK")" "$(dirname "$REPO8/$LINK")"
+ln -s ../SKILL.md "$REPO8/defaults/$LINK"
+git -C "$REPO8" add -- "defaults/$LINK" &&
+    git -C "$REPO8" commit -qm "track a linked reference" || exit 1
+cp "$REPO8/defaults/$LINK" "$REPO8/$LINK"
+OUT="$(cd "$REPO8" && bash "$SCRIPT" 2>&1)"
+RC=$?
+if [[ $RC -eq 0 && "$OUT" == *"Not shipping defaults/$LINK"* \
+    && "$OUT" != *"tree is dirty with only resync output"* && "$OUT" != *"git --literal-pathspecs add --"* ]] \
+    && cmp -s "$REPO8/defaults/$LINK" "$REPO8/$LINK" \
+    && [[ "$(git -C "$REPO8" status --porcelain -uall -- "$LINK")" == "?? $LINK" ]]; then
+    pass "(#17583) a matching regular copy of a tracked source link stays outside the staging hint"
+else
+    fail "(#17583) a skipped source symlink authorized staging (rc=$RC); out=$OUT"
+fi
+
 # --- summary ------------------------------------------------------------
 echo ""
 echo "Results: $TESTS_PASSED/$TESTS_RUN passed"

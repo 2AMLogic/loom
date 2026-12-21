@@ -2423,93 +2423,63 @@ resync_tree() {
 # directory-name filter cannot draw that line: an untracked file sits inside
 # a shipped `loom-*/` just as easily.
 #
-# shipped_agent_skill_source_files <src_dir> <mode>
-#   Prints, NUL-delimited and sorted, the files under <src_dir> eligible to
-#   be copied into `.agents/skills/`:
-#     - Git-backed source: the paths Git tracks under <src_dir>. The tree
-#       copied is still the WORKING tree, not HEAD -- a tracked path missing
-#       from it (a sparse checkout, an unstaged deletion) is not shipped, as
-#       `find -L` never listed it either; the `-f` test keeps that rule.
-#       SYMLINKS ARE NEVER SHIPPED from a Git-backed source: a tracked entry
-#       that is a link, or that sits under a linked directory below
-#       SOURCE_ROOT, is skipped with a warning naming it. Following it would
-#       copy whatever the link reaches -- an ignored `.env`, a file outside
-#       the tree -- which is the leak this rule exists to close. `main` has
-#       no symlink under defaults/.agents/skills/, so nothing real is lost.
-#     - Release tree: every regular file `find -L` reaches is shipped, even
-#       when the release was unpacked inside the consumer repository.
-#   <mode> is what agent_skill_source_mode() printed (`git` or `find`).
-#   On an enumeration error it prints ONE empty record: a process substitution
-#   cannot return a status, and Git itself never emits one (the convention the
-#   staging-worktree inventory above already uses).
-shipped_agent_skill_source_files() {
-    local src_dir="$1" mode="$2" rel src_rel="${1#"$SOURCE_ROOT/"}" p linked
-    if [[ "$mode" == find ]]; then
-        find -L "$src_dir" -type f -print0 | sort -z || printf '\0'
-        return
-    fi
-    git -C "$SOURCE_ROOT" ls-files -z -- "$src_rel" 2>/dev/null | sort -z \
-        | while IFS= read -r -d '' rel; do
-            linked=""; p="$rel"
-            while [[ -z "$linked" && "$p" == "$src_rel"/* ]]; do
-                [[ -L "$SOURCE_ROOT/$p" ]] && linked="$p"
-                p="${p%/*}"
-            done
-            if [[ -n "$linked" ]]; then
-                warn "Not shipping $rel from the Loom source: $linked is a symlink, and a link's target may be untracked or outside $src_rel (#17583)."
-            elif [[ -f "$SOURCE_ROOT/$rel" ]]; then
-                printf '%s\0' "$SOURCE_ROOT/$rel"
-            fi
-        done || printf '\0'
-}
-
 # A checkout (including a linked worktree) owns its index. For a source
 # nested below a checkout, use the index only if it tracks Loom's resync
 # script there. An unpacked release in a consumer's TMPDIR has no such entry.
 agent_skill_source_mode() {
-    local src_dir="$1" d="$1" git_root="" git_msg tracked
+    local src_dir="$1" d="$SOURCE_ROOT" git_root tracked
     local anchor=defaults/scripts/resync-installed.sh
-    if git_msg="$(git -C "$SOURCE_ROOT" rev-parse --show-toplevel 2>&1)"; then
-        git_root="$git_msg"
-        d="$SOURCE_ROOT"
-        git_msg="Git found the enclosing checkout at $git_root instead."
-    fi
 
-    # An unreadable .git (or one Git walked past) is never a release tree.
-    while [[ ! "$d" -ef "$git_root" ]]; do
-        if [[ -e "$d/.git" || -L "$d/.git" ]]; then
-            err "The Loom source $SOURCE_ROOT has Git metadata ($d/.git), but git cannot read it:"
-            err "  ${git_msg%%$'\n'*}"
-            err "Refusing to ship every file on disk under $src_dir instead of what Git tracks (#17583). Fix the checkout or point --source at a healthy clone."
-            return 1
-        fi
+    # Locate the nearest metadata first. Git's stderr (including GIT_TRACE)
+    # stays on stderr; only its stdout is a path. An unreadable .git, or one
+    # Git walked past, is a broken checkout rather than a release tree.
+    while [[ ! -e "$d/.git" && ! -L "$d/.git" ]]; do
         if [[ "$d" == / ]]; then
             printf 'find'
             return 0
         fi
         d="$(dirname "$d")"
     done
+    if ! git_root="$(git -C "$SOURCE_ROOT" rev-parse --show-toplevel)" || [[ ! "$d" -ef "$git_root" ]]; then
+        err "The Loom source $SOURCE_ROOT has Git metadata ($d/.git), but Git could not resolve its checkout root."
+        err "Refusing to ship every file on disk under $src_dir instead of what Git tracks (#17583). Fix the checkout or point --source at a healthy clone."
+        return 1
+    fi
+    if [[ "$SOURCE_ROOT" -ef "$git_root" ]]; then
+        printf 'git'
+        return 0
+    fi
 
-    # Verify the index before apply. In a vendored checkout the script can
-    # also be staged for deletion: it still identifies the committed source.
+    # In a vendored checkout the script can also be staged for deletion:
+    # it still identifies the committed source.
     tracked="$(git -C "$SOURCE_ROOT" ls-files -- "$anchor")" || return 1
-    if [[ ! "$SOURCE_ROOT" -ef "$git_root" && -z "$tracked" ]]; then
+    if [[ -z "$tracked" ]]; then
         tracked="$(git -C "$SOURCE_ROOT" diff --cached --name-only -- "$anchor")" || return 1
     fi
-    if [[ "$SOURCE_ROOT" -ef "$git_root" || -n "$tracked" ]]; then
+    if [[ -n "$tracked" ]]; then
         printf 'git'
     else
         printf 'find'
     fi
 }
 
-resync_agent_skills() {
-    local src_dir="$1" dst_dir="$2" mode="$3"
-    [[ -n "$mode" && -d "$src_dir" ]] || return 0
-    # #16390: an UNCONDITIONAL surface — `.agents/skills` is force-populated —
-    # so a linked (or dangling-linked) root must stop the walk here, before the
-    # marker pre-filter reads and sync_one() writes through the link.
+# Snapshot the source once, before any installed surface changes. Both
+# inventories hold paths relative to defaults/.agents/skills/. For Git the
+# tracked set preserves skills missing from disk (e.g. sparse checkout); the
+# shipped set contains only regular working-tree files with no symlink
+# component. Only shipped files qualify for copying, retirement validation
+# and staging. Release trees retain their find -L behavior.
+AGENT_SKILL_SOURCE_MODE=""
+TRACKED_AGENT_SKILL_PATHS=()
+SHIPPED_AGENT_SKILL_PATHS=()
+
+load_agent_skill_inventory() {
+    local src_dir="$1" dst_dir="$2" mode
+    [[ -d "$src_dir" ]] || return 0
+    # #16390: a linked destination root stops both copying and retirement.
     skip_linked_dir "$dst_dir" && return 0
+    mode="$(agent_skill_source_mode "$src_dir")" || return 1
+
     # Git's index can still name files below a directory replaced by a link
     # in the working tree. Skip the whole surface, including retirement.
     local dir="$src_dir"
@@ -2520,15 +2490,70 @@ resync_agent_skills() {
         fi
         dir="${dir%/*}"
     done
+    local src_rel="${src_dir#"$SOURCE_ROOT/"}" path rel p linked
+    # An empty record signals an enumeration failure from the substitution.
+    # Finish reading the inventory before any copy or removal can use it.
+    while IFS= read -r -d '' path; do
+        [[ "$path" == "$src_rel"/* ]] || { err "Could not enumerate the shipped skill files under $src_dir."; return 1; }
+        rel="${path#"$src_rel/"}"
+        if [[ "$mode" == git ]]; then
+            TRACKED_AGENT_SKILL_PATHS+=("$rel")
+            linked=""
+            p="$path"
+            while [[ -z "$linked" && "$p" == "$src_rel"/* ]]; do
+                [[ -L "$SOURCE_ROOT/$p" ]] && linked="$p"
+                p="${p%/*}"
+            done
+            if [[ -n "$linked" ]]; then
+                warn "Not shipping $path from the Loom source: $linked is a symlink, and a link's target may be untracked or outside $src_rel (#17583)."
+                continue
+            fi
+        fi
+        [[ -f "$SOURCE_ROOT/$path" ]] && SHIPPED_AGENT_SKILL_PATHS+=("$rel")
+    done < <(
+        if [[ "$mode" == git ]]; then
+            git -C "$SOURCE_ROOT" ls-files -z -- "$src_rel/"
+        else
+            cd "$SOURCE_ROOT" && find -L "$src_rel" -type f -print0
+        fi | sort -z || printf '\0'
+    )
+    AGENT_SKILL_SOURCE_MODE="$mode"
+    if [[ "$mode" == git && -z "${SHIPPED_AGENT_SKILL_PATHS[0]+x}" ]]; then
+        warn "No eligible tracked skill file is present under $src_dir in the Loom source (#17583)."
+    fi
+    return 0
+}
+
+# Bash 3.2-compatible literal membership checks, including whitespace and
+# glob characters in paths.
+agent_skill_is_shipped() {
+    local needle="$1" path
+    for path in ${SHIPPED_AGENT_SKILL_PATHS[@]+"${SHIPPED_AGENT_SKILL_PATHS[@]}"}; do
+        [[ "$path" == "$needle" ]] && return 0
+    done
+    return 1
+}
+
+agent_skill_source_contains() {
+    local src_dir="$1" name="$2" path
+    if [[ "$AGENT_SKILL_SOURCE_MODE" == find ]]; then
+        [[ -e "$src_dir/$name" || -L "$src_dir/$name" ]]
+        return
+    fi
+    for path in ${TRACKED_AGENT_SKILL_PATHS[@]+"${TRACKED_AGENT_SKILL_PATHS[@]}"}; do
+        [[ "${path%%/*}" == "$name" ]] && return 0
+    done
+    return 1
+}
+
+resync_agent_skills() {
+    local src_dir="$1" dst_dir="$2"
+    [[ -n "$AGENT_SKILL_SOURCE_MODE" && -d "$src_dir" ]] || return 0
+    skip_linked_dir "$dst_dir" && return 0
     info "Resyncing ${dst_dir#"$WRITE_ROOT/"}/ from ${src_dir#"$REPO_ROOT/"}/ (marker-gated, #8673) ..."
-    local src rel dst first_line shipped=0
-    while IFS= read -r -d '' src; do
-        shipped=$((shipped + 1))
-        # #17583: the empty record shipped_agent_skill_source_files() emits on
-        # error. A silent empty walk would report "already in sync" -- a false
-        # current verdict rather than a loud failure (#6780).
-        [[ -n "$src" ]] || { err "Could not enumerate the shipped skill files under $src_dir."; exit 1; }
-        rel="${src#"$src_dir/"}"
+    local src rel dst first_line
+    for rel in ${SHIPPED_AGENT_SKILL_PATHS[@]+"${SHIPPED_AGENT_SKILL_PATHS[@]}"}; do
+        src="$src_dir/$rel"
         dst="$dst_dir/$rel"
         if [[ -f "$dst" && ! -L "$dst" ]]; then
             first_line=""
@@ -2540,8 +2565,7 @@ resync_agent_skills() {
             fi
         fi
         sync_one "$src" "$dst" "agents-skills/$rel"
-    done < <(shipped_agent_skill_source_files "$src_dir" "$mode")
-    [[ "$mode" == git && "$shipped" -eq 0 ]] && warn "Git tracks no file under $src_dir in the Loom source, so no skill file was shipped (an ignored or uncommitted skills tree?) (#17583)."
+    done
     retire_agent_skills "$src_dir" "$dst_dir"
 }
 
@@ -2563,8 +2587,9 @@ RETIRED_AGENT_SKILL_PATHS=()
 # Removes only a regular-file (non-symlink) SKILL.md that carries
 # $AGENT_SKILL_MARKER, in a `loom-*` dir with no source counterpart and no
 # .loom/resync-ignore pin; then `rmdir`s the dir if now empty (never rm -r).
-# Does nothing unless the source set is valid (at least one marker-carrying
-# loom-*/SKILL.md), so a missing/empty/unreadable source never wipes skills.
+# Does nothing unless the shipped set includes at least one marker-carrying
+# loom-*/SKILL.md. For Git sources only the tracked set establishes absence,
+# including when a current skill is missing from a sparse working tree.
 # Every path it removes is recorded in RETIRED_AGENT_SKILL_PATHS (#15475) so
 # the manifest prune can drop its entry in the same run.
 retire_agent_skills() {
@@ -2575,8 +2600,10 @@ retire_agent_skills() {
     # linked skill directory; this covers a linked root or ancestor.
     skip_linked_dir "$dst_dir" && return 0
 
-    local s valid=0
-    for s in "$src_dir"/loom-*/SKILL.md; do
+    local s rel valid=0
+    for rel in ${SHIPPED_AGENT_SKILL_PATHS[@]+"${SHIPPED_AGENT_SKILL_PATHS[@]}"}; do
+        [[ "$rel" == loom-*/* && "${rel#*/}" == SKILL.md ]] || continue
+        s="$src_dir/$rel"
         if [[ -f "$s" && -r "$s" ]] && grep -qF "$AGENT_SKILL_MARKER" "$s" 2>/dev/null; then
             valid=1
             break
@@ -2584,12 +2611,12 @@ retire_agent_skills() {
     done
     [[ "$valid" -eq 1 ]] || return 0
 
-    local d name dst rel
+    local d name dst
     for d in "$dst_dir"/loom-*/; do
         d="${d%/}"
         [[ -d "$d" && ! -L "$d" ]] || continue
         name="${d##*/}"
-        [[ -e "$src_dir/$name" || -L "$src_dir/$name" ]] && continue
+        agent_skill_source_contains "$src_dir" "$name" && continue
         dst="$d/SKILL.md"
         [[ -f "$dst" && ! -L "$dst" ]] || continue
         grep -qF "$AGENT_SKILL_MARKER" "$dst" 2>/dev/null || continue
@@ -2771,11 +2798,8 @@ if [[ -f "$_canonical_guard" && -r "$_canonical_guard" ]] \
     CANONICAL_GUARD_PRESENT=1
 fi
 
-# Resolve the skill source before the first installed surface is changed.
-AGENT_SKILL_SOURCE_MODE=""
-if [[ -d "$DEFAULTS_DIR/.agents/skills" ]] && ! skip_linked_dir "$WRITE_ROOT/.agents/skills"; then
-    AGENT_SKILL_SOURCE_MODE="$(agent_skill_source_mode "$DEFAULTS_DIR/.agents/skills")" || exit 1
-fi
+# Inventory the skill source before the first installed surface is changed.
+load_agent_skill_inventory "$DEFAULTS_DIR/.agents/skills" "$WRITE_ROOT/.agents/skills" || exit 1
 
 # ---------- crash-detection marker (#5980) ----------
 #
@@ -2950,7 +2974,7 @@ fi
 # above (#4688) — it is a provisioning gap for any repo installed before this
 # surface existed, not an opt-in the consumer must already have. Marker-gated
 # (see resync_agent_skills() above), never a plain resync_tree() call.
-resync_agent_skills "$DEFAULTS_DIR/.agents/skills" "$WRITE_ROOT/.agents/skills" "$AGENT_SKILL_SOURCE_MODE"
+resync_agent_skills "$DEFAULTS_DIR/.agents/skills" "$WRITE_ROOT/.agents/skills"
 
 # ---------- single-file consumer-install docs (#5264, #15718) ----------
 #
@@ -3841,9 +3865,11 @@ _manifest_prune_source_path() {
 #      for that same retirement. An apply keeps strictly to the filesystem,
 #      so a removal that failed keeps its entry; and
 #   3. its _manifest_prune_source_path() counterpart is also absent
-#      under $DEFAULTS_DIR -- i.e. genuinely retired upstream. A locally
-#      deleted file that is STILL shipped is a copy gap, not a retirement,
-#      and its entry stays so a later run can restore the file.
+#      under $DEFAULTS_DIR -- i.e. genuinely retired upstream. For generated
+#      skills the retirement pass already established absence using the
+#      source inventory. A locally deleted file that is STILL shipped is a
+#      copy gap, not a retirement, and its entry stays so a later run can
+#      restore the file.
 # the entry is dropped from the manifest and logged.
 #
 # Reconciling against the live source tree rather than
@@ -3874,7 +3900,10 @@ prune_stale_manifest_entries() {
         if [[ -e "$WRITE_ROOT/$p" || -L "$WRITE_ROOT/$p" ]]; then
             _removal_planned_this_run "$p" || continue
         fi
-        [[ -n "$src" && ! -e "$src" && ! -L "$src" ]] || continue
+        # The skill branch of _manifest_prune_source_path only succeeds for
+        # this run's retirements. The tracked inventory already proved
+        # absence there, even if the checkout retains an untracked old copy.
+        [[ "$p" == .agents/skills/* || ( -n "$src" && ! -e "$src" && ! -L "$src" ) ]] || continue
         prunable+=("$p")
     done <<<"$entries"
     [[ "${#prunable[@]}" -gt 0 ]] || return 0
@@ -5209,10 +5238,12 @@ collect_resync_dirt() {
                 ;;
             .agents/skills/*)
                 # A skill tree can hold consumer-authored or detached files.
-                # A surviving file must match shipped content; a deletion
-                # must come from this run's retirement pass.
+                # A surviving file must belong to the shipped inventory and
+                # match its contents; a deletion must come from this run's
+                # retirement pass.
                 src="$DEFAULTS_DIR/$path"
-                if { [[ -f "$src" && -f "$WRITE_ROOT/$path" && ! -L "$WRITE_ROOT/$path" ]] \
+                if { agent_skill_is_shipped "${path#.agents/skills/}" \
+                    && [[ -f "$src" && -f "$WRITE_ROOT/$path" && ! -L "$WRITE_ROOT/$path" ]] \
                     && cmp -s "$src" "$WRITE_ROOT/$path"; } \
                     || { [[ "${line:0:2}" == *D* && ! -e "$WRITE_ROOT/$path" && ! -L "$WRITE_ROOT/$path" ]] \
                     && _resync_removed_this_run "$path"; }; then
