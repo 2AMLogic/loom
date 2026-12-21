@@ -42,8 +42,9 @@
 //! | no binding | nothing — not read, not touched |
 //! | disabled, or held by an operator `stop` | nothing (a binding never lifts a hold) |
 //! | repository already registered with that base | nothing, no `docker` call |
-//! | idle, repository missing | registered by [`private_workspace::converge`] — the path `session start --private-clone` takes while idle |
+//! | idle, repository missing | registered by [`private_workspace::converge_batch`] — the path `session start --private-clone` takes while idle, one leased batch for all of the account's missing repositories |
 //! | busy | deferred to a later pass, never interrupted, no failure counted |
+//! | stale lease retained (a surviving or unverified worker), or the seat's start fails | every binding still missing fails with the seat's refusal, WARNed once per seat and pass, and retries on backoff |
 //! | unknown account, non-HTTPS URL, firewalled repository, host-mounted session, conflicting base | refused, WARNed once naming the key, retried on backoff |
 //!
 //! Removing a binding deletes nothing: an account that still has at least one
@@ -61,6 +62,7 @@ use serde_json::Value;
 use super::{backoff_secs, AccountIndex, ReconcileState};
 use crate::tokens_pool::private_workspace::{
     self, AccountAbsent, AccountBusy, BindingReadiness, ConfiguredSeatMissing, Converged,
+    SeatRefused,
 };
 use crate::tokens_pool::session_hold::OperatorHeld;
 
@@ -354,6 +356,7 @@ impl WaitReason {
 pub struct State {
     memory: HashMap<(String, String), Memory>,
     skip_logged_until: HashMap<String, u64>,
+    account_absent_warned: HashSet<String>,
     invalid_reported: HashSet<String>,
     drift_reported: HashMap<String, Vec<String>>,
 }
@@ -390,11 +393,18 @@ pub(super) fn needs_seat_observation(
 pub struct Inputs<'a> {
     /// Holds and `enabled=false` across every root.
     pub index: &'a AccountIndex,
-    /// Make one binding true: `(binding, hold probe)`. Production routes to
-    /// the root whose inventory lists the account and calls
-    /// [`private_workspace::converge`].
-    pub converge:
-        &'a dyn Fn(&Binding, &dyn Fn() -> anyhow::Result<()>) -> anyhow::Result<Converged>,
+    /// The acting workspace and profile selected for this reference, if present.
+    pub seat: &'a dyn Fn(&str) -> Option<(&'a Path, &'a Path)>,
+    /// Make every due binding of one account true: `(account, due bindings,
+    /// hold probe)`, one result per binding in order (#16550). Production
+    /// routes to the root whose inventory lists the account and calls
+    /// [`private_workspace::converge_batch`], so the account's idle seat is
+    /// leased and started once for all of them.
+    pub converge_account: &'a dyn Fn(
+        &str,
+        &[&Binding],
+        &dyn Fn() -> anyhow::Result<()>,
+    ) -> Vec<anyhow::Result<Converged>>,
     /// Observe the previously missing prerequisite in this pass.
     pub(super) ready: &'a mut dyn FnMut(&str, &WaitReason) -> BindingReadiness,
     /// `(url, key)` of every repository the account's workspace holds; `None`:
@@ -419,12 +429,19 @@ pub fn converge_pass(
     }
     let index = inputs.index;
     let mut skipped = HashMap::new();
-    for binding in &declared.bindings {
+    // One slot per binding, in declaration order. A binding that is not
+    // acted on has its outcome now; a due one is settled after its account's
+    // batch converged (`early`: it was woken out of a backoff).
+    let mut outcomes: Vec<Option<Outcome>> = Vec::new();
+    let mut due: Vec<(String, Vec<(usize, bool)>)> = Vec::new();
+    for (position, binding) in declared.bindings.iter().enumerate() {
         let account = binding.account.as_str();
-        let outcome = if index.is_disabled(account) {
-            Outcome::Skipped("account disabled")
+        let immediate = if index.is_disabled(account) {
+            st.account_absent_warned.remove(account);
+            Some(Outcome::Skipped("account disabled"))
         } else if index.is_held(account) {
-            Outcome::Skipped("held (operator stop)")
+            st.account_absent_warned.remove(account);
+            Some(Outcome::Skipped("held (operator stop)"))
         } else {
             let mem = st
                 .memory
@@ -449,17 +466,93 @@ pub fn converge_pass(
                 if mem.retry_at > skip.0 {
                     *skip = (mem.retry_at, wait);
                 }
-                Outcome::BackingOff {
+                Some(Outcome::BackingOff {
                     retry_at: mem.retry_at,
-                }
+                })
             } else {
-                attempt(binding, inputs, mem, now, in_backoff)
+                // One batch per seat: a name and its email alias resolve to the
+                // same account, so they share a lease and a primary prepare.
+                let seat = (inputs.seat)(account);
+                match due.iter_mut().find(|(name, _)| {
+                    name == account || seat.is_some() && (inputs.seat)(name) == seat
+                }) {
+                    Some((_, members)) => members.push((position, in_backoff)),
+                    None => due.push((account.to_owned(), vec![(position, in_backoff)])),
+                }
+                None
             }
         };
+        outcomes.push(immediate);
+    }
+    for (account, members) in &due {
+        let hold = || -> anyhow::Result<()> {
+            if index.is_held(account) {
+                Err(OperatorHeld.into())
+            } else {
+                Ok(())
+            }
+        };
+        let batch: Vec<&Binding> = members
+            .iter()
+            .map(|(position, _)| &declared.bindings[*position])
+            .collect();
+        let mut results = (inputs.converge_account)(account, &batch, &hold);
+        // A callback that answers fewer bindings than it was given has not
+        // converged the rest: fail closed per binding.
+        results.resize_with(batch.len(), || {
+            Err(anyhow::anyhow!("convergence returned no result for this binding"))
+        });
+        let mut absent_counts: HashMap<&str, usize> = HashMap::new();
+        // A refusal the seat hands to every pending binding (a retained stale
+        // lease, a failed start) is one fact about the seat: counted by text,
+        // and reported by the first binding of the batch that receives it.
+        let mut seat_refusals: HashMap<String, (usize, bool)> = HashMap::new();
+        for (binding, result) in batch.iter().zip(&results) {
+            if let Err(error) = result {
+                if matches!(WaitReason::from_error(error), Some(WaitReason::AccountAbsent)) {
+                    *absent_counts.entry(binding.account.as_str()).or_insert(0) += 1;
+                }
+                if let Some(refused) = error.downcast_ref::<SeatRefused>() {
+                    seat_refusals.entry(refused.0.clone()).or_default().0 += 1;
+                }
+            }
+        }
+        for (((position, early), binding), result) in members.iter().zip(&batch).zip(results) {
+            let mem = st
+                .memory
+                .entry((binding.account.clone(), binding.key.clone()))
+                .or_default();
+            let absent_count = absent_counts
+                .get(binding.account.as_str())
+                .copied()
+                .unwrap_or(0);
+            let shared = seat_refusal(&result)
+                .and_then(|refused| seat_refusals.get_mut(&refused.0))
+                .map(|(count, reported)| {
+                    let shared = Shared {
+                        count: *count,
+                        report: !*reported,
+                    };
+                    *reported = true;
+                    shared
+                });
+            outcomes[*position] = Some(settle(
+                binding,
+                result,
+                mem,
+                &mut st.account_absent_warned,
+                absent_count,
+                shared,
+                now,
+                *early,
+            ));
+        }
+    }
+    for (binding, outcome) in declared.bindings.iter().zip(outcomes) {
         pass.reports.push(Report {
             account: binding.account.clone(),
             repository: binding.repository.clone(),
-            outcome,
+            outcome: outcome.unwrap_or(Outcome::Skipped("not attempted")),
         });
     }
     st.skip_logged_until.retain(|_, until| *until > now);
@@ -476,22 +569,38 @@ pub fn converge_pass(
     pass
 }
 
-fn attempt(
+/// The seat-level refusal that failed this binding, when that is what failed it.
+fn seat_refusal(result: &anyhow::Result<Converged>) -> Option<&SeatRefused> {
+    result
+        .as_ref()
+        .err()
+        .and_then(|error| error.downcast_ref::<SeatRefused>())
+}
+
+/// A seat-level refusal this pass: how many pending bindings of the batch
+/// received it, and whether this binding is the one that reports it.
+#[derive(Debug, Clone, Copy)]
+struct Shared {
+    count: usize,
+    report: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle(
     binding: &Binding,
-    inputs: &Inputs<'_>,
+    result: anyhow::Result<Converged>,
     mem: &mut Memory,
+    account_absent_warned: &mut HashSet<String>,
+    absent_count: usize,
+    shared: Option<Shared>,
     now: u64,
     early: bool,
 ) -> Outcome {
     let account = binding.account.as_str();
-    let hold = || -> anyhow::Result<()> {
-        if inputs.index.is_held(account) {
-            Err(OperatorHeld.into())
-        } else {
-            Ok(())
-        }
-    };
-    match (inputs.converge)(binding, &hold) {
+    if absent_count == 0 {
+        account_absent_warned.remove(account);
+    }
+    match result {
         Ok(done) => {
             if mem.failures > 0 {
                 log::info!(
@@ -527,6 +636,7 @@ fn attempt(
         Err(error) => {
             let message = format!("{KEY}.{account} ({}): {error:#}", binding.repository);
             let waiting = WaitReason::from_error(&error);
+            let account_absent = matches!(waiting, Some(WaitReason::AccountAbsent));
             // The prerequisite can disappear between the observation and
             // convergence. Keep the original interval if it is still missing.
             if !early || waiting != mem.waiting {
@@ -535,13 +645,33 @@ fn attempt(
                 mem.waiting = waiting;
                 mem.positive_consumed = false;
             }
-            if mem.last_error.as_deref() == Some(message.as_str()) {
+            let retry_in = mem.retry_at.saturating_sub(now);
+            // A seat-level refusal is one fact about the seat: the first
+            // binding to receive it in a pass speaks for the batch. The rest,
+            // and every unchanged retry, stay at DEBUG.
+            let unreported = matches!(shared, Some(Shared { report: false, .. }));
+            if account_absent {
+                if account_absent_warned.insert(binding.account.clone()) {
+                    if absent_count > 1 {
+                        log::warn!(
+                            "session_reconcile: {KEY}.{account} ({absent_count} bindings, first {}): {error:#}; retrying in {retry_in}s",
+                            binding.repository
+                        );
+                    } else {
+                        log::warn!("session_reconcile: {message}; retrying in {retry_in}s");
+                    }
+                } else {
+                    log::debug!("session_reconcile: {message}");
+                }
+            } else if unreported || mem.last_error.as_deref() == Some(message.as_str()) {
                 log::debug!("session_reconcile: {message}");
-            } else {
+            } else if let Some(Shared { count, .. }) = shared.filter(|shared| shared.count > 1) {
                 log::warn!(
-                    "session_reconcile: {message}; retrying in {}s",
-                    mem.retry_at.saturating_sub(now)
+                    "session_reconcile: {KEY}.{account} ({count} bindings, first {}): {error:#}; retrying in {retry_in}s",
+                    binding.repository
                 );
+            } else {
+                log::warn!("session_reconcile: {message}; retrying in {retry_in}s");
             }
             mem.last_error = Some(message.clone());
             Outcome::Failed { error: message }

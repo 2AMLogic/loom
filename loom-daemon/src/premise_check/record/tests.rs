@@ -34,6 +34,40 @@ fn the_last_marker_wins() {
 }
 
 #[test]
+fn the_latest_marker_uses_only_its_own_companions() {
+    let root = fixture_root();
+    let chunk = format!(
+        "{}premise-evidence: retired-layout.md\npremise-searched: retired-layout.md\n\
+         premise-extends: old scope\npremise-protected: published API\n\
+         {}premise-evidence: src/watchdog.rs\npremise-extends: adds a diagnostic\n\
+         premise-protected: none\n",
+        marker("exists=yes deliberate=yes reversal=yes verdict=operator-decision"),
+        marker("exists=yes deliberate=yes reversal=no verdict=clear"),
+    );
+    let rec = parse(&chunk).unwrap();
+    assert_eq!(check_with(&rec, root.path(), ReversalPolicy::ProtectedOnly), Outcome::Proceed);
+    assert_eq!(rec.evidence, ["src/watchdog.rs"]);
+    assert!(rec.searched.is_empty());
+    assert_eq!(rec.extends.as_deref(), Some("adds a diagnostic"));
+    assert_eq!(rec.protected.as_deref(), Some("none"));
+}
+
+#[test]
+fn an_unterminated_latest_marker_shadows_an_older_record() {
+    let older = marker("exists=yes deliberate=yes reversal=yes verdict=operator-decision");
+    let opener = "<!-- loom:premise-check exists=yes deliberate=no reversal=no verdict=clear";
+    for suffix in ["", "\n<!-- unrelated comment -->"] {
+        let chunk = format!("{older}{opener}{suffix}");
+        assert_eq!(last_chunk_with_marker(&[&older, &chunk]), Some(chunk.as_str()));
+        assert!(parse(&chunk).unwrap_err().contains("missing its closing"));
+
+        let comment = format!("{opener}{suffix}");
+        assert_eq!(last_chunk_with_marker(&[&older, &comment]), Some(comment.as_str()));
+        assert!(parse(&comment).unwrap_err().contains("missing its closing"));
+    }
+}
+
+#[test]
 fn missing_keys_are_malformed() {
     for fields in [
         "deliberate=no reversal=no verdict=clear",

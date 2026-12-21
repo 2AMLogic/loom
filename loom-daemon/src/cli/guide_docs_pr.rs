@@ -26,8 +26,8 @@
 //!    worktree-relative paths it prints; any hook failure is fail-closed.
 //! 4. Nothing staged: release the lock and stop.
 //! 5. Step 3 bypass check (#16079): if `WORK_PLAN.md` is staged and its
-//!    `guide:plan-body` region changed with no `.loom-work-plan-receipt` (or
-//!    made a stamp-only edit to the region, matching #15220), fail closed
+//!    `guide:plan-body` region changed without a matching `written` receipt
+//!    or made a stamp-only edit to the region (#15220), fail closed
 //!    (discard the diff, release the lock, open no PR) naming Step 3's
 //!    `update_work_plan()`.
 //! 6. Pool pressure (#6135, #14162): at or above the threshold inside the
@@ -846,10 +846,16 @@ pub(crate) enum PlanRegion {
 
 #[must_use]
 pub(crate) fn extract_plan_region(text: &str) -> PlanRegion {
+    extract_plan_region_lines(text.lines())
+}
+
+/// Judge splits on LF only. Let the receipt producer pass those lines
+/// directly while keeping the staged-diff check's existing line handling.
+pub(super) fn extract_plan_region_lines<'a>(lines: impl Iterator<Item = &'a str>) -> PlanRegion {
     let mut start_seen = false;
     let mut end_seen = false;
-    let mut lines = Vec::new();
-    for line in text.lines() {
+    let mut region = Vec::new();
+    for line in lines {
         if line == BODY_START {
             if start_seen {
                 return PlanRegion::Malformed;
@@ -861,16 +867,16 @@ pub(crate) fn extract_plan_region(text: &str) -> PlanRegion {
             }
             end_seen = true;
         } else if start_seen && !end_seen {
-            lines.push(line.to_owned());
+            region.push(line.to_owned());
         }
     }
     if !start_seen && !end_seen {
         PlanRegion::Absent
     } else if start_seen && end_seen {
-        while lines.last().is_some_and(String::is_empty) {
-            lines.pop();
+        while region.last().is_some_and(String::is_empty) {
+            region.pop();
         }
-        PlanRegion::Present(lines)
+        PlanRegion::Present(region)
     } else {
         PlanRegion::Malformed
     }
@@ -885,8 +891,11 @@ fn is_plan_stamp_line(line: &str) -> bool {
 }
 
 /// Drop line 1 when it is the `_Generated: ...` stamp (#13909 / #15220).
+/// Shared with the `written` receipt's hash derivation
+/// ([`super::guide_work_plan::written_render_hash`], #17358), so the
+/// producer and this check strip the same line.
 #[must_use]
-fn strip_plan_stamp(region: &[String]) -> &[String] {
+pub(super) fn strip_plan_stamp(region: &[String]) -> &[String] {
     match region.first() {
         Some(first) if is_plan_stamp_line(first) => &region[1..],
         _ => region,
@@ -957,8 +966,8 @@ fn git_read_optional_blob(env: &DocsPrEnv, blob: GitBlob<'_>) -> Result<Option<S
 }
 
 /// Step 3 bypass check (#16079): refuse to open a docs PR when the staged diff
-/// changes `WORK_PLAN.md`'s `guide:plan-body` region without a Step 3 receipt
-/// file (`.loom-work-plan-receipt`), or makes a stamp-only region edit (#15220).
+/// changes `WORK_PLAN.md`'s `guide:plan-body` region without a matching
+/// `written` receipt, or makes a stamp-only region edit (#15220).
 fn verify_work_plan_region_receipt(
     env: &DocsPrEnv,
     changed: &[String],
@@ -1001,7 +1010,53 @@ fn verify_work_plan_region_receipt(
                  update_work_plan() instead of hand-editing {WORK_PLAN_PATH}."
             ),
         ),
-        PlanRegionChange::BodyChanged | PlanRegionChange::MarkersChangedOrMalformed => Ok(()),
+        PlanRegionChange::BodyChanged | PlanRegionChange::MarkersChangedOrMalformed => {
+            verify_written_receipt_hash(env, receipt, staged.as_deref())
+        }
+    }
+}
+
+/// #17358: a `written` receipt is the splice's claim about the plan it wrote.
+/// Step 5 stages the files again (clean filters, the post-stage hook), so
+/// compare the receipt with the stamp-free hash of the blob that will be
+/// published and refuse a mismatch: Judge's #15220 gate recomputes exactly
+/// that hash from the committed head region.
+fn verify_written_receipt_hash(
+    env: &DocsPrEnv,
+    receipt: Option<&WorkPlanReceipt>,
+    staged: Option<&str>,
+) -> Result<()> {
+    let Some(receipt) = receipt.filter(|r| r.outcome == super::guide_work_plan::WRITTEN) else {
+        return fail_closed(
+            env,
+            format!(
+                "refusing to open docs PR: staged {WORK_PLAN_PATH} changed the `guide:plan-body` \
+                 region without a `written` {RECEIPT_FILE}. Failing closed: discarding this tick's \
+                 staged docs diff, no docs PR. Run Step 3's update_work_plan() to regenerate the region."
+            ),
+        );
+    };
+    let actual = staged.map(super::guide_work_plan::written_render_hash);
+    let claimed = receipt.render_hash.as_deref().unwrap_or("none");
+    match actual {
+        Some(Ok(hash)) if hash == claimed => Ok(()),
+        other => {
+            let found = match other {
+                Some(Ok(hash)) => hash,
+                Some(Err(err)) => format!("underivable ({err})"),
+                None => "no staged plan".to_string(),
+            };
+            fail_closed(
+                env,
+                format!(
+                    "refusing to open docs PR: the `written` {RECEIPT_FILE} claims render-hash \
+                     {claimed} but the staged {WORK_PLAN_PATH} region hashes to {found}, so \
+                     Step 5's staging (a clean filter or the post-stage hook) changed the plan \
+                     after the splice hashed it (#17358). Failing closed: discarding this \
+                     tick's staged docs diff, no docs PR."
+                ),
+            )
+        }
     }
 }
 

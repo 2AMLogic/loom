@@ -20,7 +20,7 @@
 //! | outcome | stdout | exit |
 //! |---|---|---|
 //! | every required context green (or none required) | [`CLEAN`] | 0 |
-//! | the only red contexts were named by `--allow-red-required` | [`BYPASSED`] + names (audit comment posted) | 0 |
+//! | every non-green context was named by `--allow-red-required` (red) / `--allow-missing-required` (missing/pending) | [`BYPASSED`] + names (audit comment posted) | 0 |
 //! | a required context concluded red | the refusal naming it | 1 |
 //! | a required context is missing or pending (nothing unallowed red) | [`HOLD`] + reason | 3 |
 //! | the forge could not be read | [`UNREADABLE`] + reason | 2 |
@@ -28,9 +28,12 @@
 //! Red outranks waiting: a context that is already red can never turn green on
 //! this head, so the refusal is reported even while other contexts are still
 //! running. `--allow-red-required <ctx>` lifts the refusal for exactly the
-//! named contexts and nothing else — it never turns a missing or pending
+//! named red contexts and nothing else — it never turns a missing or pending
 //! context into a pass, and naming one context never admits a different red
-//! one.
+//! one. `--allow-missing-required <ctx>` (#17273) lifts the hold for exactly
+//! the named missing/pending contexts and nothing else — it never overrides a
+//! red context, and naming one context never admits a different missing or
+//! pending one. Both flags compose cleanly when supplied together.
 //!
 //! # Per-context state
 //!
@@ -53,7 +56,7 @@ use crate::merge_pr::stale_checks::CheckRun;
 
 /// Stdout when every required context is green.
 pub const CLEAN: &str = "LOOM-REQUIRED-CHECKS-CLEAN";
-/// Stdout prefix when red contexts were all overridden (exit 0).
+/// Stdout prefix when non-green required contexts were all overridden (exit 0).
 pub const BYPASSED: &str = "LOOM-REQUIRED-CHECKS-BYPASSED";
 /// Stdout prefix when a required context is missing or pending (exit 3).
 pub const HOLD: &str = "LOOM-REQUIRED-CHECKS-HOLD";
@@ -89,21 +92,42 @@ pub struct Status {
 /// `(context, detail)` pairs, sorted by context.
 pub type Named = Vec<(String, String)>;
 
+/// Contexts whose non-green state was overridden by operator flags, kept
+/// separate by override class so the stdout notice and audit comment name the
+/// exact flag(s) exercised (`--allow-red-required` vs
+/// `--allow-missing-required`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Bypassed {
+    /// Red required contexts overridden by `--allow-red-required`.
+    pub red: Named,
+    /// Missing or pending required contexts overridden by `--allow-missing-required`.
+    pub missing: Named,
+}
+
+impl Bypassed {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.red.is_empty() && self.missing.is_empty()
+    }
+}
+
 /// The gate's verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Clean,
-    /// Red contexts existed but every one was named by `--allow-red-required`.
-    Bypassed(Named),
+    /// Non-green contexts existed, but every red one was named by
+    /// `--allow-red-required` and every missing/pending one was named by
+    /// `--allow-missing-required`.
+    Bypassed(Bypassed),
     /// Unallowed red contexts (the refusal), plus any that were overridden.
     Refuse {
         red: Named,
-        bypassed: Named,
+        bypassed: Bypassed,
     },
-    /// Missing/pending contexts, with nothing unallowed red.
+    /// Unallowed missing/pending contexts, with nothing unallowed red.
     Hold {
         waiting: Named,
-        bypassed: Named,
+        bypassed: Bypassed,
     },
 }
 
@@ -152,24 +176,38 @@ pub fn context_state(context: &str, runs: &[CheckRun], statuses: &[Status]) -> S
         .unwrap_or(State::Missing)
 }
 
-/// Classify every required context. `allow` names the contexts whose red
-/// conclusion the operator overrides (`--allow-red-required`).
+/// Classify every required context.
+///
+/// - `allow_red` names contexts whose red conclusion the operator overrides
+///   (`--allow-red-required`). It never overrides missing or pending contexts.
+/// - `allow_missing` names contexts whose missing/pending state the operator
+///   overrides (`--allow-missing-required`, #17273). It never overrides red
+///   contexts.
 #[must_use]
 pub fn assess(
     required: &[String],
     runs: &[CheckRun],
     statuses: &[Status],
-    allow: &[String],
+    allow_red: &[String],
+    allow_missing: &[String],
 ) -> Verdict {
-    let allow: BTreeSet<&str> = allow.iter().map(String::as_str).collect();
-    let (mut red, mut bypassed, mut waiting) = (Named::new(), Named::new(), Named::new());
+    let allow_red: BTreeSet<&str> = allow_red.iter().map(String::as_str).collect();
+    let allow_missing: BTreeSet<&str> = allow_missing.iter().map(String::as_str).collect();
+    let (mut red, mut waiting) = (Named::new(), Named::new());
+    let mut bypassed = Bypassed::default();
     let required: BTreeSet<&str> = required.iter().map(String::as_str).collect();
     for ctx in required {
         match context_state(ctx, runs, statuses) {
             State::Green => {}
-            State::Red(c) if allow.contains(ctx) => bypassed.push((ctx.into(), c)),
+            State::Red(c) if allow_red.contains(ctx) => bypassed.red.push((ctx.into(), c)),
             State::Red(c) => red.push((ctx.into(), c)),
+            State::Pending(s) if allow_missing.contains(ctx) => {
+                bypassed.missing.push((ctx.into(), s))
+            }
             State::Pending(s) => waiting.push((ctx.into(), s)),
+            State::Missing if allow_missing.contains(ctx) => {
+                bypassed.missing.push((ctx.into(), "not reported".into()))
+            }
             State::Missing => waiting.push((ctx.into(), "not reported".into())),
         }
     }
@@ -210,7 +248,7 @@ Fix or re-run the check (never cancel a run), or — operator asserting responsi
 pub fn hold_reason(sha: &str, waiting: &Named) -> String {
     format!(
         "required status-check context(s) not concluded green on head {sha}: {} (#10688). \
-Unknown is not success: nothing was merged; re-attempt once they report.",
+Unknown is not success: nothing was merged; re-attempt once they report, or — operator asserting responsibility (e.g. during a CI outage) — re-run with `--allow-missing-required <context>` once per context.",
         list(waiting)
     )
 }
@@ -243,15 +281,72 @@ pub fn status_disagreements(
         .collect()
 }
 
-/// The audit comment a real merge posts for an `--allow-red-required` override.
+/// The summary printed (after [`BYPASSED`]) on exit 0 when one or more
+/// required contexts were overridden by `--allow-red-required` and/or
+/// `--allow-missing-required`.
 #[must_use]
-pub fn bypass_comment(pr: &str, sha: &str, bypassed: &Named) -> String {
-    format!(
-        "## Merge Proceeded Over Red Required Check(s)\n\n\
+pub fn bypass_summary(pr: &str, bypassed: &Bypassed) -> String {
+    match (bypassed.red.is_empty(), bypassed.missing.is_empty()) {
+        (false, true) => format!(
+            "PR #{pr}: red required context(s) {} overridden by --allow-red-required (#10688).",
+            list(&bypassed.red)
+        ),
+        (true, false) => format!(
+            "PR #{pr}: missing/pending required context(s) {} overridden by --allow-missing-required (#17273).",
+            list(&bypassed.missing)
+        ),
+        (false, false) => format!(
+            "PR #{pr}: red required context(s) {} overridden by --allow-red-required (#10688); \
+missing/pending required context(s) {} overridden by --allow-missing-required (#17273).",
+            list(&bypassed.red),
+            list(&bypassed.missing)
+        ),
+        (true, true) => format!("PR #{pr}: required context(s) overridden."),
+    }
+}
+
+/// The flag label(s) exercised by `bypassed`, for diagnostic warnings.
+#[must_use]
+pub fn bypass_flags(bypassed: &Bypassed) -> &'static str {
+    match (bypassed.red.is_empty(), bypassed.missing.is_empty()) {
+        (false, true) => "--allow-red-required",
+        (true, false) => "--allow-missing-required",
+        (false, false) => "--allow-red-required/--allow-missing-required",
+        (true, true) => "required-checks override",
+    }
+}
+
+/// The audit comment a real merge posts for `--allow-red-required` and/or
+/// `--allow-missing-required` overrides.
+#[must_use]
+pub fn bypass_comment(pr: &str, sha: &str, bypassed: &Bypassed) -> String {
+    match (bypassed.red.is_empty(), bypassed.missing.is_empty()) {
+        (false, true) => format!(
+            "## Merge Proceeded Over Red Required Check(s)\n\n\
 `merge-pr.sh` merged PR #{pr} (head `{sha}`) with `--allow-red-required`, overriding the required-context conclusion gate (#10688) for: {}.\n\n\
 The operator asserted responsibility for these contexts only; any other red required context still refuses the merge.",
-        list(bypassed)
-    )
+            list(&bypassed.red)
+        ),
+        (true, false) => format!(
+            "## Merge Proceeded Over Missing/Pending Required Check(s)\n\n\
+`merge-pr.sh` merged PR #{pr} (head `{sha}`) with `--allow-missing-required`, overriding the required-context hold gate (#17273) for: {}.\n\n\
+The operator asserted responsibility for these contexts only; any other missing/pending required context still holds and any red required context still refuses the merge.",
+            list(&bypassed.missing)
+        ),
+        (false, false) => format!(
+            "## Merge Proceeded Over Overridden Required Check(s)\n\n\
+`merge-pr.sh` merged PR #{pr} (head `{sha}`) with required-context overrides:\n\
+- `--allow-red-required` (#10688): {}\n\
+- `--allow-missing-required` (#17273): {}\n\n\
+The operator asserted responsibility for these contexts only; any other red required context still refuses and any other missing/pending required context still holds the merge.",
+            list(&bypassed.red),
+            list(&bypassed.missing)
+        ),
+        (true, true) => format!(
+            "## Merge Proceeded Over Overridden Required Check(s)\n\n\
+`merge-pr.sh` merged PR #{pr} (head `{sha}`) with required-context overrides."
+        ),
+    }
 }
 
 /// The `statuses` of a `GET commits/{sha}/status` payload. `Err` when the

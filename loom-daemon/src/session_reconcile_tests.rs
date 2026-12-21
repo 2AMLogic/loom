@@ -87,6 +87,7 @@ fn a_binding_needs_a_current_running_observation_of_the_recorded_private_seat() 
         volume: "private-volume".into(),
         profile: account.credential_reference.clone(),
         gh_config: None,
+        gh_gateway: None,
         session_image: None,
         extra_mounts: Vec::new(),
         mirror_binds: Vec::new(),

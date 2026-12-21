@@ -106,6 +106,25 @@ pub(crate) fn route(runtime: &str) -> Result<Route, LaunchError> {
     })
 }
 
+/// The seat transport drops the host trace context. Bind the host attempt
+/// before logging the seat so its session lookup can see the selected store.
+pub(crate) fn write_launch_log(
+    log: &mut impl std::io::Write,
+    name: &str,
+    attempt: Option<&crate::telemetry::trace::TraceContext>,
+) -> std::io::Result<()> {
+    if let Some(context) = attempt {
+        crate::observability::lifecycle::role_session::write_binding(log, context, None)?;
+    }
+    writeln!(
+        log,
+        "spawn-worker: opencode seat={name} (from LOOM_ACCOUNT_PROVIDER)\n\
+         # LOOM_SEAT seat={name} container={} containment={}",
+        seat::container_name(name),
+        seat::CONTAINMENT,
+    )
+}
+
 fn nonempty_env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }

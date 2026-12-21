@@ -787,6 +787,7 @@ impl Forge for GhForge<'_> {
         let opts = forge_wait_checks::Opts {
             timeout: Duration::ZERO,
             required_only: false,
+            require_configured: false,
             settle_red: false,
             base: None,
             min_interval: forge_wait_checks::DEFAULT_MIN_INTERVAL,
@@ -904,6 +905,7 @@ impl Forge for GhForge<'_> {
         let opts = forge_wait_checks::Opts {
             timeout: Duration::ZERO,
             required_only: true,
+            require_configured: false,
             settle_red: false,
             base: Some(base_ref.to_string()),
             min_interval: forge_wait_checks::DEFAULT_MIN_INTERVAL,

@@ -4,10 +4,8 @@
 //! The work finder records every agent scope's `memory.peak` into a per-repo
 //! rolling history ([`crate::ram_peaks`], `~/.loom/ram-peaks.json`). This is
 //! the containment half: a scope gets a `MemoryMax`, so an over-budget build
-//! is OOM-killed INSIDE its own cgroup — with `OOMPolicy=continue` only that
-//! command fails and the agent sees the error — instead of the kernel's
-//! global OOM killer picking a victim, or the host freezing under the
-//! pressure (#16270).
+//! is OOM-killed inside its own cgroup. With `OOMPolicy=kill` the user
+//! manager sets `memory.oom.group=1` for the whole scope (#17367).
 //!
 //! `MemoryMax`, not `MemoryHigh`: `MemoryHigh` only throttles/reclaims and
 //! never kills, so on a no-swap host a runaway build would stall instead of
@@ -70,7 +68,7 @@ use crate::ram_scope_limit::{self as policy, MaxMode, Resolved};
 
 /// No limit applies. Not an error.
 const EX_NO_LIMIT: i32 = 1;
-/// The probe scope rejected `MemoryMax`.
+/// The probe scope rejected the requested property.
 const EX_PROBE_REJECTED: i32 = 3;
 
 const MIB: u64 = 1024 * 1024;
@@ -119,10 +117,10 @@ fn observed_peak(workspace: &Path) -> Option<u64> {
     ram_peaks::high_water_bytes(store.repos.get(&key)?)
 }
 
-/// Whether systemd accepts `MemoryMax=<mb>M` on a throwaway `--user` scope.
+/// Whether systemd accepts a single property on a throwaway `--user` scope.
 /// The unit name carries `spawn-claude.sh`'s probe prefix so the daemon's
 /// scope discovery skips it.
-fn systemd_accepts(mb: u64) -> bool {
+fn systemd_accepts(property: &str) -> bool {
     let unit = format!(
         "loom-agent-probe-{}-{}.scope",
         std::process::id(),
@@ -132,7 +130,7 @@ fn systemd_accepts(mb: u64) -> bool {
     );
     Command::new("systemd-run")
         .args(["--user", "--scope", "--quiet", &format!("--unit={unit}")])
-        .args(["-p", &format!("MemoryMax={mb}M"), "--", "true"])
+        .args(["-p", property, "--", "true"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -186,11 +184,44 @@ impl RamScopeLimitArgs {
             std::process::exit(EX_NO_LIMIT);
         };
         println!("{mb}");
-        if self.probe && !systemd_accepts(mb) {
+        if self.probe && !systemd_accepts(&format!("MemoryMax={mb}M")) {
             std::process::exit(EX_PROBE_REJECTED);
         }
         Ok(())
     }
+}
+
+const DEFAULT_TASKS_MAX: u64 = 4096;
+
+fn tasks_limit(raw: &str) -> Option<u64> {
+    match raw.to_ascii_lowercase().as_str() {
+        "" => Some(DEFAULT_TASKS_MAX),
+        "off" | "0" | "false" | "no" => None,
+        // Keep the launcher's positive decimal syntax: [1-9][0-9]*.
+        value => {
+            if matches!(value.as_bytes().first(), Some(b'1'..=b'9')) {
+                if let Ok(limit) = value.parse() {
+                    return Some(limit);
+                }
+            }
+            eprintln!("tasks-scope-limit: invalid LOOM_SWEEP_TASKS_MAX, using {DEFAULT_TASKS_MAX}");
+            Some(DEFAULT_TASKS_MAX)
+        }
+    }
+}
+
+pub(crate) fn run_tasks(probe: bool) -> Result<()> {
+    let raw = std::env::var("LOOM_SWEEP_TASKS_MAX").unwrap_or_default();
+    let Some(limit) = tasks_limit(&raw) else {
+        eprintln!("tasks-scope-limit: TasksMax disabled");
+        std::process::exit(EX_NO_LIMIT);
+    };
+    if probe && !systemd_accepts(&format!("TasksMax={limit}")) {
+        eprintln!("tasks-scope-limit: systemd rejected TasksMax={limit}");
+        std::process::exit(EX_PROBE_REJECTED);
+    }
+    println!("{limit}");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -201,6 +232,18 @@ mod tests {
     /// A 61 GiB fleet host; its backstop is 24 985 MiB (40%).
     const HOST_MB: u64 = 62_464;
     const BACKSTOP_MB: u64 = 24_985;
+
+    #[test]
+    fn tasks_max_defaults_overrides_and_disables() {
+        for raw in ["", "invalid", "-1", "+1", "0001", "18446744073709551616"] {
+            assert_eq!(tasks_limit(raw), Some(4096), "{raw:?}");
+        }
+        for raw in ["off", "OfF", "0", "FALSE", "nO"] {
+            assert_eq!(tasks_limit(raw), None, "{raw:?}");
+        }
+        assert_eq!(tasks_limit("8192"), Some(8192));
+        assert_eq!(tasks_limit("1"), Some(1));
+    }
 
     fn s(max: Option<MaxMode>, pct: Option<u64>, floor: Option<u64>) -> Resolved {
         let mut r = Resolved::default();

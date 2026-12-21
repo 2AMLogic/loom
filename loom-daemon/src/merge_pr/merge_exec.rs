@@ -31,6 +31,7 @@
 //! | terminal refusal or verify failure | any prior `LEVEL\tmsg` records, then `LOOM-MERGE-EXEC FAIL\n` followed by verbatim failure bytes | `1` |
 //! | head moved (#5579/#5714) | any prior `LEVEL\tmsg` records, then `LOOM-MERGE-EXEC HEAD-MOVED\|<stale>\|<current>\n` followed by verbatim `PR #<N>: <response>` bytes | `3` |
 //! | required status check hold (#12063) | any prior `LEVEL\tmsg` records, then `LOOM-MERGE-EXEC HOLD\n` followed by verbatim hold warning | `5` |
+//! | strict-base update (#17231) | same wire shape as the hold above; the payload is the recovery warning | `5` |
 //! | helper error | prior records, then `LOOM-MERGE-EXEC HELPER-ERROR\|<code>\n` and the diagnostic | helper exit |
 //!
 //! Every pre-sentinel record is a fixed template we control (never echoing raw
@@ -38,6 +39,19 @@
 //! even when a forge error body contains the literal string
 //! `LOOM-MERGE-EXEC DONE`. The shell probes the verb before dispatch. After
 //! dispatch, an exit without a matching sentinel leaves the outcome unknown.
+//!
+//! # The strict-base arm (#17231)
+//!
+//! A required-check refusal on a head the forge reports BEHIND its base is a
+//! strict base refusing an out-of-date branch, not a pending check:
+//! [`super::response::classify_with_state`] names it
+//! [`super::response::MergeResponseKind::StrictBaseStale`] and the loop
+//! handles it in `strict_base::recover` with one
+//! pinned branch update, a bounded re-read of the head, then the `HOLD`
+//! sentinel and exit 5, so the new head's CI runs. The wording lives with the
+//! recovery. A refused update triggers a fresh head read for exit 3 (moved)
+//! or exit 1 (failure). Installed helpers without pinned-update support
+//! keep the hold and report how to enable recovery.
 //!
 //! # Pattern fidelity (`[Rr]equired status check`)
 //!
@@ -60,6 +74,9 @@ use serde_json::Value;
 
 use super::merge_route::{self, Route};
 use super::response;
+use super::strict_base;
+
+pub use super::response::is_required_status_check_response;
 
 /// Sentinel line ending a confirmed merge (`exit 0`).
 pub const SENTINEL_DONE: &str = "LOOM-MERGE-EXEC DONE";
@@ -71,13 +88,16 @@ pub const SENTINEL_FAIL: &str = "LOOM-MERGE-EXEC FAIL";
 /// `LOOM-MERGE-EXEC HEAD-MOVED|<stale_sha>|<current_sha>`.
 pub const SENTINEL_HEAD_MOVED_PREFIX: &str = "LOOM-MERGE-EXEC HEAD-MOVED|";
 
-/// Sentinel line introducing a required-status-check hold warning (`exit 5`).
+/// Sentinel line introducing a required-status-check hold warning (`exit 5`),
+/// or the strict-base update's hold warning (also `exit 5`, #17231).
 pub const SENTINEL_HOLD: &str = "LOOM-MERGE-EXEC HOLD";
 
 /// Exit code for a moved PR head (#5579).
 pub const EXIT_HEAD_MOVED: i32 = 3;
 
-/// Exit code for a required-status-check hold (#12063 slice 2).
+/// Exit code for a required-status-check hold (#12063 slice 2), and for the
+/// strict-base update that follows one on a strict base (#17231): nothing
+/// merged, re-queue for the new head's checks.
 pub const EXIT_REQUIRED_CHECK_HOLD: i32 = 5;
 
 /// Default retry budget (`MAX_MERGE_RETRIES=3`).
@@ -156,6 +176,11 @@ pub enum Outcome {
     },
     /// Exit 5: forge refused due to a required status check (#12063 slice 2).
     HeldRequiredCheck { warning: Vec<u8> },
+    /// Exit 5 (#17231): a strict base refused a BEHIND head and the forge
+    /// accepted ONE update of the branch. Nothing merged; the head has (or is
+    /// about to have) moved to the update's merge commit, so the caller
+    /// re-queues and the new head's CI runs.
+    StrictBaseUpdated { warning: Vec<u8> },
     /// The shell would have stopped on a helper error under `set -e`.
     HelperError(HelperError),
 }
@@ -183,7 +208,9 @@ impl ExecutionResult {
             Outcome::Failed { .. } => 1,
             Outcome::HelperError(ref err) => err.code,
             Outcome::HeadMoved { .. } => EXIT_HEAD_MOVED,
-            Outcome::HeldRequiredCheck { .. } => EXIT_REQUIRED_CHECK_HOLD,
+            Outcome::HeldRequiredCheck { .. } | Outcome::StrictBaseUpdated { .. } => {
+                EXIT_REQUIRED_CHECK_HOLD
+            }
         }
     }
 
@@ -222,7 +249,7 @@ impl ExecutionResult {
                 out.extend_from_slice(message);
                 out.push(b'\n');
             }
-            Outcome::HeldRequiredCheck { warning } => {
+            Outcome::HeldRequiredCheck { warning } | Outcome::StrictBaseUpdated { warning } => {
                 out.extend_from_slice(SENTINEL_HOLD.as_bytes());
                 out.push(b'\n');
                 out.extend_from_slice(warning);
@@ -239,6 +266,12 @@ impl ExecutionResult {
     }
 }
 
+/// A pinned branch update could not be performed.
+pub enum UpdateBranchError {
+    MissingPinnedHelper,
+    Failed(Vec<u8>),
+}
+
 /// External side effects performed by [`execute`].
 pub trait Host {
     /// Issue the forge merge request (`forge_merge_pr`).
@@ -253,6 +286,16 @@ pub trait Host {
     /// Fresh uncached PR read (`forge_get_pr_nocache ... 2>/dev/null || echo '{}'`).
     fn get_pr_nocache(&self, repo: &str, pr_number: &str) -> String;
 
+    /// Update the PR through its base repository. Authorize the head repository
+    /// that owns the branch and pin the write to the gated SHA.
+    fn update_branch(
+        &self,
+        repo: &str,
+        pr_number: &str,
+        head_repo: &str,
+        expected_head_sha: &str,
+    ) -> Result<(), UpdateBranchError>;
+
     /// Sleep for `secs` seconds.
     fn sleep_secs(&self, secs: u64);
 }
@@ -263,16 +306,6 @@ fn rec(level: &str, text: impl Into<String>) -> Record {
 
 fn sanitize_single_line(s: &str) -> String {
     s.chars().filter(|&c| c != '\n' && c != '\r').collect()
-}
-
-/// Matches `merge-pr.sh`'s `[[ "$MERGE_RESPONSE" =~ [Rr]equired\ status\ check ]]`.
-#[must_use]
-pub fn is_required_status_check_response(bytes: &[u8]) -> bool {
-    const TAIL: &[u8] = b"equired status check";
-    let needle_len = 1 + TAIL.len();
-    bytes
-        .windows(needle_len)
-        .any(|w| (w[0] == b'R' || w[0] == b'r') && &w[1..] == TAIL)
 }
 
 impl From<io::Error> for HelperError {
@@ -330,24 +363,28 @@ pub fn json_is_merged(raw: &str) -> Result<bool, HelperError> {
     Ok(output.strip_suffix(b"\n") == Some(b"true"))
 }
 
-// Bash substrings count bytes in C and characters in a multibyte locale.
-// A C-locale cut can split a code point, so the wire payload stays bytes.
+/// `${response:0:300}` — the forge's refusal, quoted up to 300 characters.
+///
+/// Bash substrings count bytes in C and characters in a multibyte locale.
+/// A C-locale cut can split a code point, so the wire payload stays bytes.
+pub(crate) fn response_snippet(response: &[u8]) -> Result<Vec<u8>, HelperError> {
+    if response.len() <= 300 || response.is_ascii() {
+        return Ok(response[..response.len().min(300)].to_vec());
+    }
+    run_filter(
+        Command::new("bash").args([
+            "-c",
+            r#"IFS= read -r -d '' response || :; printf '%s' "${response:0:300}""#,
+        ]),
+        response,
+    )
+}
+
 fn hold_warning(pr: &str, response: &[u8]) -> Result<Vec<u8>, HelperError> {
     let mut warning =
         format!("Merge held: PR #{pr} has a required status check the forge has not accepted: ")
             .into_bytes();
-    if response.len() <= 300 || response.is_ascii() {
-        warning.extend_from_slice(&response[..response.len().min(300)]);
-    } else {
-        let snippet = run_filter(
-            Command::new("bash").args([
-                "-c",
-                r#"IFS= read -r -d '' response || :; printf '%s' "${response:0:300}""#,
-            ]),
-            response,
-        )?;
-        warning.extend(snippet);
-    }
+    warning.extend(response_snippet(response)?);
     Ok(warning)
 }
 
@@ -375,12 +412,26 @@ pub fn json_merged_at(raw: &str) -> String {
     }
 }
 
+pub(super) fn head_moved(inputs: &Inputs, current_sha: String, diagnostic: &[u8]) -> Outcome {
+    let mut message = format!("PR #{}: ", inputs.pr_number).into_bytes();
+    message.extend_from_slice(diagnostic);
+    Outcome::HeadMoved {
+        stale_sha: inputs.precondition_sha.clone(),
+        current_sha,
+        message,
+    }
+}
+
 fn to_route_kind(kind: response::MergeResponseKind) -> merge_route::Kind {
     match kind {
         response::MergeResponseKind::MergeInProgress => merge_route::Kind::MergeInProgress,
         response::MergeResponseKind::HeadMismatch => merge_route::Kind::HeadMismatch,
         response::MergeResponseKind::BaseModified => merge_route::Kind::BaseModified,
-        response::MergeResponseKind::Other => merge_route::Kind::Other,
+        // The loop answers both of these before any route; should one ever
+        // fall through, `Other` is the terminal refusal — never a retry.
+        response::MergeResponseKind::StrictBaseStale | response::MergeResponseKind::Other => {
+            merge_route::Kind::Other
+        }
     }
 }
 
@@ -417,20 +468,20 @@ fn merge_and_verify(
             break;
         }
 
-        // Classify in-process (ordered match: MergeInProgress > HeadMismatch > BaseModified > Other).
-        let kind = response::classify(&call.response);
+        // Classify in-process (ordered match: MergeInProgress > HeadMismatch > BaseModified > Other),
+        // plus the live merge state from the read above for the one route that needs it (#17231).
+        let pr: Value = serde_json::from_str(&recheck_json).unwrap_or_default();
+        let kind =
+            response::classify_with_state(&call.response, response::MergeState::from_pr(&pr));
 
         // Head-SHA mismatch (#5579/#5714): never retry; re-read current head SHA and exit 3.
         if kind == response::MergeResponseKind::HeadMismatch {
-            let chr_json = host.get_pr_nocache(&inputs.repo, &inputs.pr_number);
-            let current_sha = json_head_sha(&chr_json);
-            let mut message = format!("PR #{}: ", inputs.pr_number).into_bytes();
-            message.extend_from_slice(&call.response);
-            return Ok(Outcome::HeadMoved {
-                stale_sha: inputs.precondition_sha.clone(),
-                current_sha,
-                message,
-            });
+            let current_sha = json_head_sha(&host.get_pr_nocache(&inputs.repo, &inputs.pr_number));
+            return Ok(head_moved(inputs, current_sha, &call.response));
+        }
+
+        if kind == response::MergeResponseKind::StrictBaseStale {
+            return Ok(strict_base::recover(inputs, host, &pr, &call.response));
         }
 
         // Required status check hold (#12063 slice 2): exit 5, re-queue later.
@@ -601,6 +652,50 @@ impl Host for SystemHost {
                 .trim_end_matches('\n')
                 .to_string(),
             _ => "{}".to_string(),
+        }
+    }
+
+    fn update_branch(
+        &self,
+        repo: &str,
+        pr_number: &str,
+        head_repo: &str,
+        expected_head_sha: &str,
+    ) -> Result<(), UpdateBranchError> {
+        // Reserve 125 for a missing function. A defined helper's failures
+        // keep their diagnostics even if the helper itself exits 125.
+        let script = r#"
+unset FORGE_TYPE
+source "$1" || exit 127
+forge_detect || exit 127
+shift
+declare -F forge_update_branch_pinned >/dev/null || exit 125
+forge_update_branch_pinned "$@" 2>&1 || exit 1
+"#;
+        match self
+            .helper_cmd(script, &[repo, pr_number, head_repo, expected_head_sha])
+            .env(crate::gh_invocation::BOOKED_ENV, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+        {
+            Ok(out) if out.status.success() => Ok(()),
+            Ok(out) if out.status.code() == Some(125) => {
+                Err(UpdateBranchError::MissingPinnedHelper)
+            }
+            Ok(out) => {
+                let mut diagnostic = out.stdout;
+                if !out.stderr.is_empty() {
+                    diagnostic.extend_from_slice(&out.stderr);
+                }
+                while diagnostic.last() == Some(&b'\n') {
+                    diagnostic.pop();
+                }
+                Err(UpdateBranchError::Failed(diagnostic))
+            }
+            Err(e) => Err(UpdateBranchError::Failed(
+                format!("failed to invoke forge_update_branch_pinned helper: {e}").into_bytes(),
+            )),
         }
     }
 

@@ -708,19 +708,22 @@ pub fn forge_queue_probe() -> QueueProbe {
 ///
 /// A Doctor-shaped row whose body declares a Doctor-cycle-cap park and no
 /// Champion hold record is an ordinary capped PR (#11905): Doctor's queue
-/// never serves it, so it must not cost a cached queue read every tick.
+/// never serves it, so it must not cost a cached queue read every tick. The
+/// same goes for a hold a newer park record supersedes (#17037).
 fn round_trip_role(
     label: &str,
     rows: &[crate::forge_listing::RestIssue],
 ) -> Option<crate::pr_planning::PrRole> {
-    use crate::champion_hold::{body_declares_doctor_cap, body_declares_hold};
+    use crate::champion_hold::{body_declares_doctor_cap, body_declares_hold, superseding_park};
     use crate::champion_hold::{doctor_shape, judge_shape};
     use crate::forge_listing::RestIssue;
     use crate::pr_planning::PrRole;
     let (role, shape): (PrRole, fn(&RestIssue) -> bool) = match label {
         "loom:changes-requested" => (PrRole::Doctor, |r| {
             let body = r.body.as_deref().unwrap_or("");
-            doctor_shape(&r.labels) && (body_declares_hold(body) || !body_declares_doctor_cap(body))
+            doctor_shape(&r.labels)
+                && (body_declares_hold(body) || !body_declares_doctor_cap(body))
+                && !superseding_park(body)
         }),
         "loom:review-requested" => (PrRole::Judge, |r| judge_shape(&r.labels)),
         _ => return None,

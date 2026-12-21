@@ -16,6 +16,7 @@ fn input(body: &str, comments: Vec<Comment>) -> Input {
     Input {
         body: body.to_string(),
         comments,
+        ..Input::default()
     }
 }
 
@@ -152,6 +153,80 @@ fn an_author_field_absent_entirely_does_not_match_the_bot() {
 fn a_body_only_document_decodes() {
     let i: Input = serde_json::from_str(r#"{"body":"Blocked by #7"}"#).unwrap();
     assert_eq!(extract(&i, DEFAULT_BOT_LOGIN), "7");
+}
+
+// ---------------------------------------------------------------------------
+// #17442: a `loom:epic-phase` child's `**Epic** #N` is its parent, not a blocker
+// ---------------------------------------------------------------------------
+
+fn epic_phase(body: &str, comments: Vec<Comment>) -> Input {
+    let mut i = input(body, comments);
+    i.labels = vec![EPIC_PHASE_LABEL.to_string()];
+    i
+}
+
+#[test]
+fn an_epic_phase_issue_s_parent_link_is_not_a_reference() {
+    // iapyx#8's shape: the body opens with the `**Epic**` line naming the
+    // parent epic, which stays open until every phase closes. Only the park
+    // record's blocker is extracted.
+    let body = "**Epic**: #7 — Conformance and differential infrastructure\n\n\
+                Part of epic #7. Phase 1, no blocking dependencies.\n\n\
+                <!-- loom:park Blocked by: #5 by=builder reason=\"needs #5\" -->";
+    assert_eq!(extract(&epic_phase(body, vec![]), DEFAULT_BOT_LOGIN), "5");
+    // The label governs the whole artifact text, comments included.
+    let i = epic_phase("Part of a phase.", vec![comment("a-human", "**Epic** #7\nBlocked by #9")]);
+    assert_eq!(extract(&i, DEFAULT_BOT_LOGIN), "9");
+}
+
+#[test]
+fn every_other_phrase_is_still_a_reference_on_an_epic_phase_issue() {
+    let mut i = epic_phase("**Epic**: #7", vec![]);
+    i.body
+        .push_str("\nBlocked by #10\nDepends on #11\nRequires #12");
+    assert_eq!(extract(&i, DEFAULT_BOT_LOGIN), "10 11 12");
+}
+
+#[test]
+fn a_number_cited_both_as_parent_and_as_blocker_is_kept() {
+    // The drop is per match, so the same `#7` still counts where a real
+    // dependency phrase introduces it.
+    let i = epic_phase("**Epic**: #7\nBlocked by #7", vec![]);
+    assert_eq!(extract(&i, DEFAULT_BOT_LOGIN), "7");
+}
+
+#[test]
+fn the_parent_link_phrase_is_spelled_exactly_as_dependency_phrases_spell_it() {
+    // `extract_with` tells a parent link apart by the text its alternation
+    // matched, so the phrase compared against must be the one matched.
+    let re = Regex::new(&format!("({DEPENDENCY_PHRASES})")).unwrap();
+    assert_eq!(
+        re.captures(PARENT_LINK_PHRASE)
+            .unwrap()
+            .get(1)
+            .unwrap()
+            .as_str(),
+        PARENT_LINK_PHRASE
+    );
+}
+
+#[test]
+fn the_parent_link_still_counts_without_the_phase_label() {
+    // Unchanged for every other issue (#17442 AC 4): the label is the signal.
+    let body = "**Epic**: #7\n<!-- loom:park Blocked by: #5 by=builder -->";
+    assert_eq!(refs(body, vec![]), "5 7");
+    let mut other = input(body, vec![]);
+    other.labels = vec!["loom:epic".to_string(), "loom:blocked".to_string()];
+    assert_eq!(extract(&other, DEFAULT_BOT_LOGIN), "5 7", "an exact label match");
+}
+
+#[test]
+fn labels_are_optional_in_the_stdin_document() {
+    let bare: Input = serde_json::from_str(r#"{"body":"**Epic** #7"}"#).unwrap();
+    assert_eq!(extract(&bare, DEFAULT_BOT_LOGIN), "7");
+    let labelled: Input =
+        serde_json::from_str(r#"{"body":"**Epic** #7","labels":["loom:epic-phase"]}"#).unwrap();
+    assert_eq!(extract(&labelled, DEFAULT_BOT_LOGIN), "");
 }
 
 // ---------------------------------------------------------------------------

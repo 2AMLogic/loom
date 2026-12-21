@@ -255,3 +255,12 @@ scripts/tests/test-merge-pr-feature-branch-close.sh
 # and #6722 fixed the underlying cross-owner dispatch bug in loom-daemon's
 # credential preflight.
 scripts/tests/test-repo-mismatch-fallback.sh
+
+# #16670 (2026-12-07) — the Terminal Probe Protocol retired: nothing sends
+# terminal probes any more, and the interactive-terminal surface it served is
+# going (#16578, #16643). The canonical command and its roles/ symlink leave
+# with the pointer sections in the role prompts; /loom:driver stays as a plain
+# shell. The generated .agents/skills/loom-probe-protocol/ mirror needs no
+# entry here: resync's retire_agent_skills (#12507) derives it from the marker.
+commands/loom/probe-protocol.md
+roles/probe-protocol.md

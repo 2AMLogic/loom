@@ -119,7 +119,15 @@ impl CheckArgs {
     /// [`Self::verdict`] with `$HOME` supplied, so a test can pin the
     /// canonical-home branch without mutating the process environment.
     fn verdict_for_home(&self, home: Option<String>) -> Option<String> {
-        let policy = self.policy.resolve()?;
+        let policy = self.policy.resolve();
+        if self.policy.roles_dir_only && !policy.as_ref().is_some_and(|p| p.allowlist.is_declared())
+        {
+            return Some(
+                "BLOCKED [role-tool-policy]: a readable declared role policy is required in the supplied roles directory."
+                    .into(),
+            );
+        }
+        let policy = policy?;
         // The Edit/Write hook canonicalizes its target (symlinks resolved), so
         // a `$HOME` that itself traverses a symlink (macOS `/var` ->
         // `/private/var`, Fedora Atomic `/home` -> `/var/home`) would never
@@ -166,6 +174,11 @@ pub(crate) struct PolicyArgs {
     #[arg(long = "roles-dir", value_name = "PATH")]
     pub roles_dir: Vec<PathBuf>,
 
+    /// Consult only the supplied roles directories, without a workspace
+    /// candidate or implicit workspace fallback. Used by sealed replay hooks.
+    #[arg(long, requires = "roles_dir", conflicts_with = "workspace")]
+    pub roles_dir_only: bool,
+
     /// Print the full resolution record as JSON instead of the bare answer.
     /// Printed on both exit codes.
     #[arg(long)]
@@ -183,11 +196,14 @@ impl PolicyArgs {
             .unwrap_or_default();
         let role = resolve_role_name(&raw)?;
 
-        let workspace = self
-            .workspace
-            .clone()
-            .or_else(|| std::env::var_os("WORKSPACE").map(PathBuf::from))
-            .or_else(|| std::env::current_dir().ok());
+        let workspace = if self.roles_dir_only {
+            None
+        } else {
+            self.workspace
+                .clone()
+                .or_else(|| std::env::var_os("WORKSPACE").map(PathBuf::from))
+                .or_else(|| std::env::current_dir().ok())
+        };
 
         let candidates =
             RoleToolPolicy::candidate_paths(&role, workspace.as_deref(), &self.roles_dir);
@@ -301,6 +317,8 @@ mod tests {
     use super::*;
     use crate::role_tool_policy::Allowlist;
 
+    mod sealed;
+
     fn args(role: &str, dir: &std::path::Path) -> PolicyArgs {
         PolicyArgs {
             role: Some(role.to_string()),
@@ -309,6 +327,7 @@ mod tests {
             // checkout the suite happens to run in.
             workspace: Some(dir.join("no-such-workspace")),
             roles_dir: vec![dir.to_path_buf()],
+            roles_dir_only: false,
             json: false,
         }
     }
@@ -432,6 +451,7 @@ mod tests {
             role: Some("judge".to_string()),
             workspace: Some(ws),
             roles_dir: vec![dir.path().to_path_buf()],
+            roles_dir_only: false,
             json: false,
         }
         .resolve()

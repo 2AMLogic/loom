@@ -463,8 +463,13 @@ fn a_codex_steps_usage_survives_journal_retirement_after_close() {
     .unwrap();
     let sweep = lifecycle::begin(&root, SWEEP_ID, SpanName::Sweep, Default::default()).unwrap();
     let (registry, _) = crate::sweep_registry::test_support::fixture_registry(&root);
-    let closed_context =
-        registry.close_step_span(SWEEP_ID, None, "success".into(), Default::default());
+    let closed_context = registry.close_step_span(
+        SWEEP_ID,
+        None,
+        "success".into(),
+        Default::default(),
+        &Default::default(),
+    );
 
     let sidecar = TraceStore::new(&root).path(&root, SWEEP_ID);
     let journal = Journal::for_context(&sidecar);

@@ -13,10 +13,22 @@ talks to the dashboard.** The per-host feed client, the early-tick consumers
 (`forgeEvents.events.*`), feed-based poll gating (`forgeEvents.pollGating`), the
 `forge.event` prompt publication and the `forge_events` status block were
 removed; every loop polls at its configured cadence. What this ADR decided for
-the Cloudflare state mirror survives as plain reads: discovery listings served
-within the watermark bound, and the `/v1/changes` pull with its cursors
-(recorded as telemetry; it wakes nothing). Invariant 3 (decision reads are never
-served from a mirror) is unchanged. The text below is the historical record.
+the Cloudflare state mirror survives in the worklist backend (#12311). A
+worker in worklist mode reads `GET /v1/mirror/worklist` once per step tick.
+Workers measure change-to-pull latency from `/v1/changes`. The fleet captain
+uses a separate pull to refresh its queue for changed repos. Decision reads
+still go to the forge (invariant 3). The text below is the historical record.
+
+**Telemetry exception recorded 2026-12-19 (#17457, operator ruling on #12304,
+`d19-w5-f5`).** The worklist backend is built and tested, but it is opt-in and
+no fleet host has run it: of every retained step-tick span from 2026-10-16 to
+2026-12-16, all 207,782 that carry `loom.discovery.backend` read `direct`.
+With no rollout window to compare, the active-repo call reduction is recorded
+as **waived, not measured** (step 3 below), and closing #17457 does not enable
+`"worklist"` on production crew hosts. In the 24 hours ending at 00:00 UTC on
+2026-12-16, 3,246,861 of the fleet's 3,558,034 discovery calls went through the
+read gateway. [Finding and queries](https://github.com/2AMLogic/loom/issues/17457#issuecomment-7765575890)
+· [ruling](https://github.com/2AMLogic/loom/issues/17457#issuecomment-7872070348).
 
 ## Context
 
@@ -341,16 +353,16 @@ them for correctness.
    **Outcome (#9508, reconciled 2026-10-16): delivered by `forge.mirror`, not
    by a designated poller.** No host polls for the others and no election,
    lease or peer transport is built (ADR-0024's publisher was never built and
-   is superseded, pending rollout). Discovery reads one worklist snapshot per
+   is superseded). A worker in worklist mode reads one snapshot per
    step tick from the operator-run state mirror instead (`defaults/docs/forge-events.md`
-   §8.1, §8.1.1). Each of the original criteria maps as follows:
+   §1, §1.1). Each of the original criteria maps as follows:
 
    | Original criterion | Status | Where |
    |---|---|---|
-   | Active repos: ~4× to ~1× calls per change window | **Needs measurement** | Mechanism: `forge-events.md` §8.1.1 (one `GET /v1/mirror/worklist` per tick, a `304` when unchanged). Evidence: `loom.discovery.forge_reads` at 0 and `loom.discovery.tier=mirror` on the tick span, with `loom.forge.calls{caller=work_finder}` falling (§8.1, §8.3), on an active repo over a window with and without `forge.mirror`. Out-of-band; needs the fleet-tier rollout. Open until a named run records it. |
-   | Poller failure falls back; no stale shared read gates a claim, label or merge | **Covered** | A failed worklist request, or a repo whose `status` is not `ok` or whose watermark cannot vouch for it, falls to the gateway tier for the affected repos only (§8.1.1): `a_failed_worklist_falls_to_the_gateway_for_every_repo_and_the_span_says_so`, `a_status_that_is_not_ok_falls_to_the_gateway_for_that_repo_alone`, `a_repo_the_mirror_cannot_vouch_for_is_not_served_but_others_are` (`loom-daemon/src/discovery/tests.rs`). A stale repo is served and counted, not refused (`a_stale_repo_is_served_with_its_watermark_recorded`), which is safe because no decision reads the snapshot: `only_the_discovery_and_wake_modules_name_the_mirror` (`loom-daemon/src/forge_mirror/tests.rs`) and `only_the_step_tick_and_its_reporting_name_the_snapshot` (`discovery/tests.rs`). |
-   | Opt-in and independently toggleable | **Covered** | `forge.mirror` unset is today's path, with no key read and no request: `break_glass_unset_is_todays_path` (`forge_mirror/tests.rs`) and `no_mirror_block_is_the_gh_only_chain` (`discovery/tests.rs`). |
-   | No new inbound reachability | **Covered** | The mirror client is outbound HTTPS only; no listener is added (§8). |
+   | Active repos: ~4× to ~1× calls per change window | **Waived, not measured** (operator ruling 2026-12-19, #12304 option (b), under #17457) | Mechanism: `forge-events.md` §1.1 (one `GET /v1/mirror/worklist` per tick, a `304` when unchanged). A mirror-tier tick with `loom.discovery.forge_reads = 0` avoided per-repo listings. The closes graph and hold-marker comments can still require forge reads. **No rollout window exists.** The worklist is opt-in: the chain is `[mirror, gateway, gh]` only when worklist mode is selected, and the default is `"direct"` (`loom-daemon/src/discovery/chain.rs`). Worklist mode can be selected by `forge.mirror.discovery = "worklist"`, or by the alias `autonomous.workFinder.discovery = "mirror"` when the primary key is unset and the mirror configuration is usable. The backend spans, not the configuration, are the evidence for what the fleet ran: no host has run it. The 2026-12-16 scan (#17457) of every retained `loom.dispatch.tick` span from 2026-10-16 00:00 to 2026-12-16 09:04 UTC found that of 209,200 spans, the 207,782 carrying `loom.discovery.backend` all read `direct`: none `mirror`, none with a worklist attribute, none at tier `mirror`. A re-check on 2026-12-19 found the same through 18:09 UTC (227,112 backend-tagged spans, the sum of the 41,950 and 185,162 tagged counts, all `direct`; the store also holds 1,418 untagged ticks). From 2026-12-09 to 2026-12-19 the mirror logged one `GET /v1/mirror/worklist`, answered `400`. **Direct-backend baseline.** In the 24 h to 2026-12-16 00:00 UTC, 8 hosts ran 5,728 ticks at a median 47.11 s (40.19 s of it the gather, 37.44 s of that forge listings). Discovery made 3,558,034 of the fleet's 4,618,901 forge calls (77.0%), 3,246,861 of them through the gateway, which returned HTTP `304` on 2,417,077 and HTTP `200` on 362,176 of its 2,779,466 issue and PR listing responses (`200` was 350,466 when first counted on 2026-12-16). These are gateway response statuses; a `304` can follow an upstream revalidation, so they do not show how many requests reached GitHub. No `loom.ratelimit.trip` span was recorded from 2026-12-09 to 2026-12-19 18:00 UTC. These describe the `direct` backend; they are not a measurement of this criterion, and no reduction is claimed. Measuring it would follow the [October ruling](https://github.com/2AMLogic/loom/issues/12304#issuecomment-6475734672) (with its [telemetry-source correction](https://github.com/2AMLogic/loom/issues/12304#issuecomment-6476262088)): two paired 24 h before/after comparisons, one for the canary host and one for the fleet, counting each host's gateway listing and mirror reads. No new rollout is required by the waiver. [Finding and queries](https://github.com/2AMLogic/loom/issues/17457#issuecomment-7765575890), [ruling](https://github.com/2AMLogic/loom/issues/17457#issuecomment-7872070348). |
+   | Poller failure falls back; no stale shared read gates a claim, label or merge | **Covered** | A failed worklist request, or a repo whose `status` is not `ok` or whose watermark cannot vouch for it, falls back to direct listings for the affected repos only (§1.1): `a_failed_worklist_falls_to_the_gateway_for_every_repo_and_the_span_says_so`, `a_status_that_is_not_ok_falls_to_the_gateway_for_that_repo_alone`, `a_repo_the_mirror_cannot_vouch_for_is_not_served_but_others_are` (`loom-daemon/src/discovery/tests.rs`). A vouched repo with status `ok` and old evidence is served and counted (`a_stale_repo_is_served_with_its_watermark_recorded`). The draw holds Builder steps from a stale listing. Live reads for claims, label transitions and merges stay on the forge: `only_the_discovery_and_wake_modules_name_the_mirror` (`loom-daemon/src/forge_mirror/tests.rs`) and `only_the_step_tick_and_its_reporting_name_the_snapshot` (`discovery/tests.rs`). |
+   | Opt-in and independently toggleable | **Covered** | Removing `forge.mirror` stops the worker's mirror reads. A configured gateway can still route listings for owners with a live gateway profile. The tick can record the `gateway` tier for a repo whose listing went directly to GitHub. The `route` label on `loom.forge.calls` shows the request path. See `break_glass_unset_is_todays_path` (`forge_mirror/tests.rs`) and `the_listing_tier_is_the_gateway_when_one_is_configured` (`discovery/tests.rs`). |
+   | No new inbound reachability | **Covered** | The mirror client is outbound HTTPS only; no listener is added (§1.1). |
 
 **Reads that gate a decision never come from a held cache.** A read that
 gates a claim, a label transition or a merge uses either a conditional

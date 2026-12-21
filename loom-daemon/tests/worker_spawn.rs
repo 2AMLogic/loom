@@ -1,5 +1,8 @@
 //! Regression tests for the native worker seam. No provider calls or shell fixtures.
 use std::process::Command;
+#[cfg(unix)]
+#[path = "support/replay_bundle.rs"]
+mod replay_bundle;
 #[path = "support/worker_cli.rs"]
 mod worker_cli;
 use worker_cli::fixture;
@@ -1469,4 +1472,57 @@ fn profile_check_reports_the_effective_model_and_its_source_tier() {
     )
     .unwrap();
     assert_eq!(source_line(d.path()), "model: glm-5.3 (source: bundled)");
+}
+
+#[test]
+#[cfg(unix)]
+fn replay_qualification_refuses_before_launch_for_either_role() {
+    use std::os::unix::fs::PermissionsExt;
+    let stage = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    // The supervisor supplies a clean environment, including PATH. Keep the
+    // suite's live-forge guard in that environment and check it stayed cold.
+    live_gh_guard::write_stub(stage.path()).unwrap();
+    let gh_calls = stage.path().join("gh-calls");
+    let cli = stage.path().join("codex");
+    std::fs::write(&cli, "#!/bin/sh\ntouch \"$HOME/cli-ran\"\n").unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths([stage.path(), "/usr/bin".as_ref(), "/bin".as_ref()]).unwrap();
+    replay_bundle::unpack(stage.path());
+    let selector = stage.path().join("scripts/spawn-worker.sh");
+    for (role, mode, extra, expected) in [
+        ("builder", "qualify-v1", None, "replay qualification:"),
+        (
+            "judge",
+            "qualify-v1",
+            Some("--dangerously-skip-permissions"),
+            "replay qualification:",
+        ),
+        ("judge", "unknown-fixture-mode", None, "unsupported replay mode"),
+        ("builder", "qualify-v1", Some("--config"), "unsupported replay worker arguments"),
+        ("builder", "admit-v1", None, "replay admission:"),
+        ("judge", "admit-v1", Some("--dangerously-skip-permissions"), "replay admission:"),
+        ("builder", "admit-v1", Some("--config"), "unsupported replay worker arguments"),
+    ] {
+        let out = Command::new(&selector)
+            .env_clear()
+            .env("PATH", &path)
+            .env(live_gh_guard::LOG_ENV, &gh_calls)
+            .env("HOME", stage.path())
+            .env("LOOM_DAEMON_SELF_BIN", env!("CARGO_BIN_EXE_loom-daemon"))
+            .env("LOOM_RUNTIME", "codex")
+            .env("LOOM_ROLE", role)
+            .env("LOOM_2AM_REPLAY", mode)
+            .args(["-p", "qualification fixture"])
+            .args(extra)
+            .current_dir(stage.path())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(78));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(!stderr.contains("unknown-fixture-mode"));
+        assert!(out.stdout.is_empty());
+        assert!(!stage.path().join("cli-ran").exists());
+        assert!(!gh_calls.exists());
+    }
 }

@@ -43,6 +43,11 @@ mod tests;
 /// The embedded registry source.
 pub const REGISTRY_JSON: &str = include_str!("../../../defaults/labels.json");
 
+/// Whether a label belongs to the Loom namespace.
+pub(crate) fn is_loom_label(label: &str) -> bool {
+    label.starts_with("loom:")
+}
+
 /// A label set derived from the embedded registry, computed on first use and
 /// shared for the life of the process. Derefs to `[&'static str]`, so
 /// `.contains()` / `.iter()` read like the `&[&str]` constants it replaces.
@@ -269,7 +274,7 @@ impl Registry {
             if !seen.insert(l.name.as_str()) {
                 bail!("duplicate label {}", l.name);
             }
-            if !(l.name.starts_with("loom:") || l.name == "external" || l.name.contains(':')) {
+            if !(is_loom_label(&l.name) || l.name == "external" || l.name.contains(':')) {
                 bail!("{}: unexpected name shape", l.name);
             }
             if l.color.len() != 6 || !l.color.chars().all(|c| c.is_ascii_hexdigit()) {

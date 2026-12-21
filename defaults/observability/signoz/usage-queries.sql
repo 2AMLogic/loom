@@ -34,8 +34,9 @@
 --      omits `loom.cost.usd_estimate` entirely for a model the rate card does
 --      not know, deliberately, rather than fabricating a Sonnet-rate fallback,
 --      and since #16149 stamps the span `loom.pricing.source = unpriced` so the
---      gap is countable (GLM-5.4 is the live case: it has Z.ai plan-credit
---      weights but no published list price). ClickHouse `sum()` skips NULLs, so
+--      gap is countable (GLM-5.4 was the live case from #16149 until
+--      #16193 put its published list price on the card; the models that
+--      still hit this are near-misses such as glm-5.4-flash). ClickHouse `sum()` skips NULLs, so
 --      a spend total silently EXCLUDES those models: every section that sums
 --      dollars also reports `unpriced_models`, and a non-zero value there makes
 --      the total a LOWER BOUND, not a spend figure. Section 4 names the models.

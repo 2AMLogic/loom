@@ -34,7 +34,7 @@ set -uo pipefail
 unset LOOM_PROJECT_ROOT
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+REPO_ROOT="$(CDPATH='' cd -- "$SCRIPT_DIR/../../.." && pwd)"
 
 SRC_LAUNCHER="$REPO_ROOT/.loom/hooks/hook-wiring.sh"
 [[ -r "$SRC_LAUNCHER" ]] || SRC_LAUNCHER="$REPO_ROOT/defaults/hooks/hook-wiring.sh"
@@ -128,7 +128,7 @@ field() { printf '%s' "$1" | cut -d'|' -f"$2"; }
 # already end in one. Every launcher below that reads a dangling link's target
 # is therefore run twice — with the host's readlink(1) and with this one.
 # shellcheck source=defaults/scripts/tests/lib/macos-readlink.sh
-source "$REPO_ROOT/defaults/scripts/tests/lib/macos-readlink.sh"
+source "$SCRIPT_DIR/../../scripts/tests/lib/macos-readlink.sh" || exit 1
 MACOS_READLINK="$TMPROOT/macos-readlink.bash"
 macos_readlink_env "$MACOS_READLINK"
 
