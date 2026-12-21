@@ -261,7 +261,7 @@ impl Forge for GhForge<'_> {
         orphan_stack_git::push_new_branch(self.root, branch, head)
     }
 
-    fn adopt(&mut self, branch: &str, marker: &str) -> Result<Option<u64>, String> {
+    fn adopt(&mut self, branch: &str, base: &str, marker: &str) -> Result<Option<u64>, String> {
         let path = format!(
             "repos/{}/pulls?state=open&head={}:{}&per_page=20",
             self.nwo,
@@ -285,6 +285,7 @@ impl Forge for GhForge<'_> {
         let mut found: Vec<u64> = rows
             .iter()
             .filter(|r| self.trusted(r))
+            .filter(|r| r.pointer("/base/ref").and_then(Value::as_str) == Some(base))
             .filter(|r| {
                 r.get("body")
                     .and_then(Value::as_str)

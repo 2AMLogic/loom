@@ -62,6 +62,9 @@ pub struct PullFacts {
     pub merge_commit: String,
     /// `merged_at`, RFC 3339.
     pub merged_at: String,
+    /// `base.ref`; empty when the document does not carry one, which no
+    /// revert PR's base ever equals.
+    pub base: String,
 }
 
 impl PullFacts {
@@ -92,6 +95,11 @@ impl PullFacts {
                 .to_ascii_lowercase(),
             merged_at: v
                 .get("merged_at")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            base: v
+                .pointer("/base/ref")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
@@ -140,9 +148,9 @@ pub trait Forge {
     /// Publish `head` as the new branch `branch`, never forced.
     fn push_branch(&mut self, branch: &str, head: &str) -> Result<(), String>;
     /// The open PR on `branch` whose body carries `marker`: `Ok(Some(pr))`
-    /// when there is one, `Ok(None)` when there is none or the PR on the
-    /// branch is someone else's.
-    fn adopt(&mut self, branch: &str, marker: &str) -> Result<Option<u64>, String>;
+    /// when there is one into `base`, `Ok(None)` when there is none or the PR
+    /// on the branch is someone else's or targets another branch.
+    fn adopt(&mut self, branch: &str, base: &str, marker: &str) -> Result<Option<u64>, String>;
     /// Open a PR from `branch` into `base`.
     fn open_pr(&mut self, branch: &str, base: &str, title: &str, body: &str)
         -> Result<u64, String>;
@@ -628,7 +636,7 @@ fn create(f: &mut dyn Forge, store: &Store, w: &mut Watch, now: DateTime<Utc>, r
     }
     // 2. The PR: adopt one carrying this revert's marker, else open it.
     let marker = revert::marker(w.pr, &l.commit, &w.head);
-    match f.adopt(&r.branch, &marker) {
+    match f.adopt(&r.branch, &l.base, &marker) {
         Err(why) => {
             attempt_failed(
                 store,
@@ -688,6 +696,26 @@ fn land_pr(
     let Some(p) = f.pull(pr) else {
         return;
     };
+    if matches!(p.state, PullState::Open | PullState::Merged)
+        && w.landed.as_ref().is_some_and(|l| l.base != p.base)
+    {
+        // A PR on the revert branch into another base is not this revert:
+        // merging it (or counting its merge) would leave the branch red.
+        w.revert = Some(r.clone());
+        conclude(
+            store,
+            w,
+            now,
+            WatchState::Unresolved,
+            format!(
+                "revert_branch_foreign: the PR #{pr} on the revert branch targets `{}`, not \
+                 `{}`; it is left for a human",
+                p.base,
+                w.landed.as_ref().map_or("-", |l| l.base.as_str())
+            ),
+        );
+        return;
+    }
     match p.state {
         PullState::Merged => {
             r.commit = revert::is_sha40(&p.merge_commit).then_some(p.merge_commit);

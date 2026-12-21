@@ -72,6 +72,7 @@ fn facts(state: PullState, head: &str, merge_commit: &str) -> PullFacts {
         head: head.to_string(),
         merge_commit: merge_commit.to_string(),
         merged_at: stamp_of(at(1)),
+        base: "main".to_string(),
     }
 }
 
@@ -162,7 +163,7 @@ impl Forge for Fake {
         Ok(())
     }
 
-    fn adopt(&mut self, branch: &str, marker: &str) -> Result<Option<u64>, String> {
+    fn adopt(&mut self, branch: &str, _base: &str, marker: &str) -> Result<Option<u64>, String> {
         Ok(self
             .adoptable
             .get(&format!("{branch}\u{1}{marker}"))
@@ -916,6 +917,27 @@ fn a_foreign_revert_branch_with_a_marker_pr_is_held_for_a_human() {
         f.pulls.insert(950, facts(PullState::Open, &sha('f'), ""));
         f.rollups.insert(sha('f'), green());
         assert_foreign_branch_is_held(&mut f, &store, &mut w);
+    }
+}
+
+#[test]
+fn a_revert_pr_into_another_base_is_never_merged_or_reported_reverted() {
+    for state in [PullState::Open, PullState::Merged] {
+        let (_dir, store) = store();
+        let mut f = Fake::new();
+        let mut w = reverting(7, &sha('b'));
+        put(&store, &w);
+        step(&mut f, &store, &mut w, at(4));
+        assert_eq!(w.revert.as_ref().unwrap().pr, Some(900));
+        let mut p = facts(state, &sha('e'), &sha('c'));
+        p.base = "release".to_string();
+        f.pulls.insert(900, p);
+        f.rollups.insert(sha('e'), green());
+        step(&mut f, &store, &mut w, at(5));
+        assert_eq!(w.state, WatchState::Unresolved);
+        let detail = w.detail.as_deref().unwrap();
+        assert!(detail.starts_with("revert_branch_foreign"), "{detail}");
+        assert!(f.merges.is_empty(), "nothing is merged into the wrong base");
     }
 }
 
