@@ -390,8 +390,10 @@ unknown, never guessed. They come from the dispatch itself, with no forge read.
   | `unknown` | an IPC `DispatchSweep` request that did not name an origin (a legacy client), or named one this daemon does not know |
 
   `epic_supervisor` was a value until #11911, when the epic supervisor
-  stopped dispatching sweeps; it is never written now, and a record that
-  carries it reads as `unknown`.
+  stopped dispatching sweeps; it is never written now. An IPC request
+  naming it decodes to `unknown`, but `sweep.started` start facts and outcome
+  records store the origin as a plain string, so a record journalled by an
+  older daemon keeps `epic_supervisor` verbatim. Readers must tolerate it.
 
   Every production dispatch path names its origin; none defaults to
   `operator`. The origin on an IPC request is what the client says (telemetry,

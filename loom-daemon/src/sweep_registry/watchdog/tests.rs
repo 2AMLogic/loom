@@ -2231,6 +2231,116 @@ fn review_stall_watchdog_leaves_an_open_pr_to_the_step_engine() {
     std::env::remove_var("LOOM_REPO");
 }
 
+/// #11911: with the work finder off there is no step consumer; the watchdog
+/// takes the operator-actionable branch but the bounded-retry and no-dispatch
+/// invariants are unchanged.
+#[test]
+#[serial]
+fn review_stall_watchdog_with_no_step_consumer_still_cancels_and_stays_bounded() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path();
+    std::env::set_var("LOOM_REPO", "rjwalters/loom");
+    let (mut reg, gh_log) = open_pr_review_stall_registry(ws, "9200", 0);
+    reg.set_step_consumer(false);
+    assert!(!reg.step_consumer);
+
+    // 1. Dispatch a sweep for issue 9100 and mark it past startup with a
+    //    worktree carrying uncommitted bytes — the refused recovery below
+    //    must leave this file untouched (never clean/reset the worktree).
+    let out = reg
+        .dispatch(&SweepKind::Issue(9100), None, None, None, None)
+        .unwrap();
+    assert!(wait_until_alive(out.pid, FIXTURE_CHILD_WAIT_MS), "fixture child should start");
+    let wt = ws.join(".loom").join("worktrees").join("issue-9100");
+    std::fs::create_dir_all(&wt).unwrap();
+    std::fs::write(wt.join("dirty.txt"), "uncommitted Builder output\n").unwrap();
+
+    // 2. Generous timeout ⇒ the freshly-written log is not idle ⇒ healthy.
+    assert_eq!(
+        reg.review_stall_watchdog_once(Duration::from_secs(3600)),
+        0,
+        "a sweep still emitting log output is not disturbed"
+    );
+
+    // 3. Zero timeout forces the stall verdict. The Issue-keyed recovery
+    //    re-dispatch hits the real #4123 open-PR guard (PR #9200 is open)
+    //    and is refused. That is the end of it: nothing was restarted.
+    let restarts = reg.review_stall_watchdog_once(Duration::ZERO);
+    assert_eq!(restarts, 0, "a refused recovery restarts nothing");
+
+    // The stalled sweep was cancelled, and no sweep of ANY kind replaced it:
+    // not an Issue re-run, and not a PR-set sweep for its PR.
+    assert!(
+        running_issue_sweep_id(&reg, 9100).is_none(),
+        "the Issue-keyed recovery must not run — its open PR already exists"
+    );
+    assert!(
+        running_prset_sweep_id(&reg, &[9200]).is_none(),
+        "the daemon must not start a PR-set sweep for the open PR (#11911)"
+    );
+    assert!(
+        reg.entries
+            .values()
+            .all(|i| !matches!(i.kind, SweepKind::PrSet(_))),
+        "no PrSet entry of any state may exist"
+    );
+    assert!(
+        reg.entries
+            .values()
+            .all(|i| !matches!(i.state, SweepState::Running)),
+        "nothing is left running: {:?}",
+        reg.entries
+            .values()
+            .map(|i| (&i.kind, &i.state))
+            .collect::<Vec<_>>()
+    );
+    assert!(reg.children.is_empty(), "no child process was spawned in its place");
+    // The PR was never claimed by this daemon: it stays free for the step
+    // that draws it.
+    assert!(
+        !reg.config.locks_dir().join("pr-9200").exists(),
+        "no PR claim lock may be taken for PR #9200"
+    );
+
+    // Bounded retry bookkeeping unchanged: the single allowed attempt for
+    // issue 9100 is consumed, so a later tick cannot loop on it.
+    assert!(reg.review_stall_retried.contains(&9100), "issue marked retried (bounded)");
+    assert_eq!(reg.review_stall_watchdog_once(Duration::ZERO), 0, "nothing left to act on");
+
+    // The worktree — and its uncommitted bytes — must be completely
+    // untouched: no clean, no reset.
+    assert_eq!(
+        std::fs::read_to_string(wt.join("dirty.txt")).unwrap(),
+        "uncommitted Builder output\n",
+        "a refused recovery must never touch the issue's worktree"
+    );
+
+    // `cancel()` left the issue at loom:building (its PR is open, #11852 —
+    // no release write), and no SECOND
+    // claim flip (loom:issue -> loom:building) happened for 9100 — the
+    // guard refused before any label mutation, so the original claim
+    // (at the initial `dispatch()` above) is the ONLY claim flip issue
+    // 9100 ever sees.
+    let calls = std::fs::read_to_string(&gh_log).unwrap_or_default();
+    assert!(
+        !calls.contains("issue edit 9100 --remove-label loom:building"),
+        "cancel() keeps the claim label while PR #9200 is open; got: {calls:?}"
+    );
+    let claim_count = calls
+        .lines()
+        .filter(|l| {
+            l.contains("issue edit 9100 --remove-label loom:issue --add-label loom:building")
+        })
+        .count();
+    assert_eq!(
+        claim_count, 1,
+        "only the ORIGINAL dispatch may claim issue 9100 — no second reclaim on the refused \
+             recovery; got: {calls:?}"
+    );
+
+    std::env::remove_var("LOOM_REPO");
+}
+
 /// No linked PR ⇒ the Issue-keyed recovery is unaffected: the open-PR
 /// guard finds nothing, so the ordinary re-dispatch proceeds exactly as
 /// before this fix — proven against the REAL guard (`skip_label_flip =

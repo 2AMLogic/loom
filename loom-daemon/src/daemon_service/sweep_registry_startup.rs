@@ -146,6 +146,9 @@ pub(super) fn configure_and_share(
     // backs off the dispatch instead of only recording it.
     let detect_collisions = sweep_registry::resolve_collision_detection(sweep_workspace);
     sweep.set_collision_detection(detect_collisions);
+    sweep.set_step_consumer(loom_daemon::work_finder::resolve_enabled(
+        &loom_daemon::work_finder_guard::read_and_check(sweep_workspace),
+    ));
     log::info!(
         "sweep_registry: cross-host collision detection {} (#4085)",
         if detect_collisions {

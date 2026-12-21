@@ -2046,6 +2046,20 @@ impl SweepRegistry {
                             // failure, …) keeps the original error log.
                             if let Some(open_pr) = e.downcast_ref::<OpenPrDispatchError>() {
                                 let pr = open_pr.pr;
+                                if !self.step_consumer {
+                                    // No step loop on this host (work finder
+                                    // off): nothing will draw the PR, and the
+                                    // issue keeps `loom:building`. Say so.
+                                    log::error!(
+                                        "review-stall-watchdog: issue #{issue} has open PR #{pr} \
+                                         but the work finder is disabled on this host, so no \
+                                         step will pick it up and the issue stays \
+                                         `loom:building`. Recover by running /loom:judge {pr} \
+                                         (or /loom:doctor {pr}) attended, or enable the work \
+                                         finder (LOOM_WORK_FINDER=1)."
+                                    );
+                                    continue;
+                                }
                                 log::warn!(
                                     "review-stall-watchdog: issue #{issue}'s recovery \
                                      re-dispatch was refused because it already has a confirmed \
