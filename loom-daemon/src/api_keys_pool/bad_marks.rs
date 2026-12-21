@@ -75,6 +75,17 @@ pub const BAD_MARKS_FILE: &str = ".bad_accounts.json";
 /// has let go (#16597), one entry per `(account, class)`.
 pub const RELEASES_FILE: &str = ".released_accounts.json";
 
+/// Per-provider file holding each Z.ai key's local backoff streak (#16600):
+/// the transient refusals counted against it and the success that last
+/// cleared them. A sibling of [`BAD_MARKS_FILE`] on purpose — a daemon that
+/// predates the backoff reads the marks array exactly as before and ignores
+/// this file (the 2026-12-07 operator ruling on #16695).
+pub const BACKOFF_FILE: &str = ".backoff_accounts.json";
+
+/// The local, per-key backoff for transient Z.ai refusals (#16600), kept in
+/// [`BACKOFF_FILE`] beside the marks.
+pub(crate) mod backoff;
+
 /// Longest accepted model class. Generous — provider model ids are long — but
 /// bounded, so a pasted error body can never become a class.
 const MAX_MODEL_CLASS_LEN: usize = 64;
@@ -585,6 +596,20 @@ fn duplicate_covers(mark: &BadMark, have: u64, want_secs: u64, now: u64) -> bool
     strength >= want_secs && have >= now.saturating_add(want_secs - want_secs / 4)
 }
 
+/// The model class a writer asked to scope a mark to: `None` for
+/// account-wide, else [`normalize_model_class`]'s, rejected rather than
+/// silently widened when it is not a usable class.
+fn normalized_class(model_class: Option<&str>) -> Result<Option<String>, String> {
+    match model_class {
+        None => Ok(None),
+        Some(raw) => normalize_model_class(raw).map(Some).ok_or_else(|| {
+            "model class must be a model id such as glm-5.3-flash (lowercase, no spaces); \
+                 omit it for an account-wide mark"
+                .to_string()
+        }),
+    }
+}
+
 fn write_mark(
     root: &Path,
     provider: &str,
@@ -602,19 +627,21 @@ fn write_mark(
                 .to_string(),
         );
     }
-    let model_class = match model_class {
-        None => None,
-        Some(raw) => Some(normalize_model_class(raw).ok_or_else(|| {
-            "model class must be a model id such as glm-5.3-flash (lowercase, no spaces); omit \
-             it for an account-wide mark"
-                .to_string()
-        })?),
-    };
+    let model_class = normalized_class(model_class)?;
     // Only a registered account can be marked. Marking a name that does not
     // exist used to `mkdir` the provider directory as a side effect, leaving a
     // phantom `0/0` provider in `health` — and a typo'd name silently marked
     // nothing the operator meant. This also guarantees the lock's parent
     // directory exists (the lock is itself a `mkdir`).
+    let _lock = lock_registered(root, provider, name)?;
+    write_mark_locked(root, provider, name, reason, horizon, model_class, writer)
+}
+
+/// Take the pool's marks lock for a write about `provider/name`, once the
+/// account is known to be registered (see [`write_mark`]). A caller that
+/// updates other pool state under the same lock takes this and hands the
+/// guard's exclusivity to [`write_mark_locked`].
+fn lock_registered(root: &Path, provider: &str, name: &str) -> Result<MkdirLock, String> {
     let dir = provider_dir(root, provider);
     let registered = list_account_files(&dir).map_err(|e| e.to_string())?;
     if !registered
@@ -623,8 +650,21 @@ fn write_mark(
     {
         return Err(format!("no such account {provider}/{name}"));
     }
-    let _lock = MkdirLock::acquire(&lock_path(root, provider))
-        .map_err(|e| format!("cannot lock bad-marks file: {e}"))?;
+    MkdirLock::acquire(&lock_path(root, provider))
+        .map_err(|e| format!("cannot lock bad-marks file: {e}"))
+}
+
+/// [`write_mark`] under the marks lock, already held by the caller:
+/// `model_class` is normalized and `provider`/`name` validated.
+fn write_mark_locked(
+    root: &Path,
+    provider: &str,
+    name: &str,
+    reason: &str,
+    horizon: Horizon,
+    model_class: Option<String>,
+    writer: Writer,
+) -> Result<MarkWrite, String> {
     let now = epoch_now();
     let wanted = match horizon {
         Horizon::Cooldown(cooldown_secs) => cooldown_secs.map(|secs| now + secs),
@@ -832,12 +872,13 @@ fn no_such_mark(provider: &str, name: &str, model_class: Option<&str>) -> String
     }
 }
 
-/// [`unmark`] for `registry::remove`: drop `name`'s marks and releases if it
-/// has any, and treat "nothing recorded" as success.
+/// [`unmark`] for `registry::remove`: drop `name`'s marks, releases and
+/// backoff streak if it has any, and treat "nothing recorded" as success.
 pub(super) fn forget(root: &Path, provider: &str, name: &str) -> Result<(), String> {
     let marks_there = marks_path(root, provider).exists();
     let releases_there = releases_path(root, provider).exists();
-    if !marks_there && !releases_there {
+    let backoff_there = backoff::path(root, provider).exists();
+    if !marks_there && !releases_there && !backoff_there {
         return Ok(());
     }
     let _lock = MkdirLock::acquire(&lock_path(root, provider))
@@ -859,6 +900,9 @@ pub(super) fn forget(root: &Path, provider: &str, name: &str) -> Result<(), Stri
         if releases.len() != before {
             write_releases(root, provider, &releases)?;
         }
+    }
+    if backoff_there {
+        backoff::forget(root, provider, name)?;
     }
     Ok(())
 }

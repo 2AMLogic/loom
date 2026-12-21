@@ -486,14 +486,30 @@ the weekly `1310` reset (`2026-11-17 01:52:07`) is 17:52:07Z the same day,
 about an hour after the 16:49:39Z refusal, and the 5-hour `1308` reset
 (`19:09:58`) is 11:09:58Z, under three minutes after the 11:07:07Z refusal;
 read as UTC, each would have held the seat eight hours past its reset. The
-`1302` rate limit names no reset and keeps the **60 s** default; **6 h**
-applies only to an exhaustion with neither a usable reset nor a configured
-window. The three Z.ai events are live captures; the other reset shapes
+`1302` rate limit names no reset and keeps the **60 s** default — except
+on the proxy's Z.ai ladder below; **6 h** applies only to an exhaustion with
+neither a usable reset nor a configured window. The three Z.ai events are live captures; the other reset shapes
 (RFC 3339 instants, epoch fields, `retry-after`) are generic HTTP
 conventions whose tests are labelled synthetic. `--plan-token-limit <tokens>`
 declares the plan's allowance per window; it is exported
 (`loom.pool.plan_token_limit`) for the dashboard's utilization figure and is
 not enforced.
+
+*Local backoff for a Z.ai key's rate limits (#16600, proxy path).* Through
+the egress proxy, a Z.ai key's `1302`-class refusal — a rate limit with no
+provider deadline — no longer falls back to the flat 60 s. Each such refusal
+on the key advances that key's own ladder: 30, 60, 120, 240, … s nominal, ±20 %
+jitter, never more than 15 minutes, and the ladder holds after a cooldown has
+expired. A generation request the provider admits on the key starts the
+ladder again. The exit-time pass over a proxied launch's log replays the
+refusal by the proxy's instant and counts it no second time, so a replayed
+hold is never re-armed and never widened to 60 s. The streak lives in
+`<provider>/.backoff_accounts.json`, beside the marks: a daemon from before
+the backoff ignores it and reads `.bad_accounts.json` exactly as before, and
+a streak file that cannot be read costs the ladder, never the hold — the key
+is marked for the flat 60 s instead. A provider-directed horizon
+(`retry-after`, the `1310`/`1308` resets), every other provider, and a rate
+limit that only an unproxied launch's log reports keep the 60 s default.
 
 *Model-class scoping.* `--model-class <model-id>` (e.g. `glm-5.3-flash`, an
 `#effort` suffix is stripped) scopes a mark to one allowance, mirroring the

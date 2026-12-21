@@ -261,7 +261,10 @@ async fn a_refusal_the_proxy_marks_is_published_and_the_next_host_skips_the_key(
     assert_eq!(observation["kind"], "rate_limited");
     assert_eq!(observation["model_class"], CLASS);
     let observed_at = observation["observed_at"].as_u64().unwrap();
-    assert_eq!(observation["resets_at"], observed_at + 60);
+    // #16600: a Z.ai key's first plain rate limit backs off 30s nominal,
+    // inside its ±20% jitter band.
+    let hold = observation["resets_at"].as_u64().unwrap() - observed_at;
+    assert!((24..=36).contains(&hold), "first refusal held for {hold}s");
     assert_eq!(
         observation.as_object().unwrap().len(),
         6,
@@ -297,6 +300,92 @@ async fn a_refusal_the_proxy_marks_is_published_and_the_next_host_skips_the_key(
     assert!(observation.get("model_class").is_none(), "{observation}");
     assert!(observation["resets_at"].as_u64().unwrap() > now());
     assert_eq!(chosen(&b, Some("glm-5.4")), "beta", "an account-wide hold covers every class");
+}
+
+/// Wait until `account`'s active hold on [`CLASS`] is `band` seconds long,
+/// and return it. The proxy writes its mark on a blocking thread after it has
+/// replied, so a hold is read by polling.
+async fn hold_within(site: &Site, account: &str, band: std::ops::RangeInclusive<u64>) -> u64 {
+    for _ in 0..500 {
+        if let Some(mark) = active(site, account, Some(CLASS)) {
+            let seconds = mark.resets_at.unwrap() - mark.observed_at.unwrap();
+            if band.contains(&seconds) {
+                return seconds;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "no hold of {band:?} seconds for {account}: {:?}",
+        active(site, account, Some(CLASS))
+    );
+}
+
+/// #16600: through the real listener, a Z.ai key's plain rate limits back off
+/// exponentially — 30s nominal for the first, 60s for the next — and a request
+/// the provider then admits starts the ladder over. Two refusals of one launch
+/// are two steps even inside one second, and each hold stays inside its jitter
+/// band. A per-repo pool, so nothing travels and only the ladder is observed.
+#[tokio::test]
+async fn a_zai_key_backs_off_at_the_proxy_and_an_admitted_request_starts_it_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = crate::api_keys_pool::paths::per_repo_api_keys_dir(dir.path());
+    add(&root, PROVIDER, "alpha", ENV, "fake-key-not-a-real-credential", false).unwrap();
+    let site = Site::resolve(dir.path(), PROVIDER).unwrap();
+    let upstream = scripted_upstream(vec![
+        (429, RATE_LIMITED),
+        (429, RATE_LIMITED),
+        (200, OK),
+        (429, RATE_LIMITED),
+    ])
+    .await;
+    let (addr, placeholder) = start_proxy(&site, &upstream, "alpha", Some(CLASS)).await;
+
+    assert!(send(addr, placeholder.as_str())
+        .await
+        .starts_with("HTTP/1.1 429"));
+    hold_within(&site, "alpha", 24..=36).await;
+
+    assert!(send(addr, placeholder.as_str())
+        .await
+        .starts_with("HTTP/1.1 429"));
+    hold_within(&site, "alpha", 48..=72).await;
+    let second = active(&site, "alpha", Some(CLASS))
+        .unwrap()
+        .observed_at
+        .unwrap();
+
+    // The harness retried and the provider took it, in a later second.
+    past(second).await;
+    assert!(send(addr, placeholder.as_str())
+        .await
+        .starts_with("HTTP/1.1 200"));
+    for _ in 0..500 {
+        if active(&site, "alpha", Some(CLASS)).is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        active(&site, "alpha", Some(CLASS)).is_none(),
+        "the admitted request released the hold"
+    );
+
+    // The next refusal is a first refusal again.
+    assert!(send(addr, placeholder.as_str())
+        .await
+        .starts_with("HTTP/1.1 429"));
+    hold_within(&site, "alpha", 24..=36).await;
+    let back = root.join(PROVIDER).join(".backoff_accounts.json");
+    assert!(back.exists(), "the streak is kept beside the marks");
+    assert!(
+        serde_json::from_str::<serde_json::Value>(
+            &std::fs::read_to_string(root.join(PROVIDER).join(".bad_accounts.json")).unwrap()
+        )
+        .unwrap()
+        .is_array(),
+        "the marks file is still the array every earlier daemon reads"
+    );
 }
 
 /// A 2xx the proxy sees after its own refusal releases the mark — the harness
@@ -512,7 +601,10 @@ async fn a_peers_first_success_releases_the_key_and_a_new_refusal_marks_it_again
     let third = reports[2]["observations"][0]["observed_at"]
         .as_u64()
         .unwrap();
-    assert_eq!(reports[2]["observations"][0]["resets_at"], third + 60);
+    // #16600: this host's ladder saw no success of its own — the recovery was
+    // the peer's — so its second refusal takes the second step, 60s nominal.
+    let hold = reports[2]["observations"][0]["resets_at"].as_u64().unwrap() - third;
+    assert!((48..=72).contains(&hold), "second refusal held for {hold}s");
     past(third).await;
     bad_marks::unmark(&a.root, PROVIDER, "alpha").unwrap();
     past(now()).await;

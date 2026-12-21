@@ -1089,3 +1089,194 @@ fn a_launch_record_names_the_pool_its_failure_is_attributed_to() {
     };
     assert!(bogus.site(ws.path()).is_err());
 }
+
+/// #16600: the one pool provider whose transient refusals back off.
+const ZAI: &str = "zai";
+
+fn zai_workspace(names: &[&str]) -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = pool_root(tmp.path());
+    for name in names {
+        registry::add(&root, ZAI, name, "ZAI_API_KEY", "fake-key", false).unwrap();
+    }
+    tmp
+}
+
+/// [`log`] for a launch on the Z.ai pool.
+fn zai_log(account: &str, harness_output: &str) -> String {
+    log("pool", Some(account), "glm-5.3-flash", harness_output)
+        .replace("\"credentialProvider\":\"loomtest\"", "\"credentialProvider\":\"zai\"")
+}
+
+fn zai_active(workspace: &Path, name: &str) -> Option<BadMark> {
+    bad_marks::active_mark_for_class(
+        &pool_root(workspace),
+        ZAI,
+        name,
+        Some("glm-5.3-flash"),
+        bad_marks::epoch_now(),
+    )
+    .unwrap()
+}
+
+/// The refusal the egress proxy saw at `at`, zero jitter: what its
+/// `bad_mark_at_proxy` writes, through the ladder's own entry point.
+fn zai_proxy_refusal(workspace: &Path, name: &str, at: u64) -> bad_marks::backoff::Refused {
+    bad_marks::backoff::refuse_jittered(
+        &pool_root(workspace),
+        name,
+        Some("glm-5.3-flash"),
+        at,
+        true,
+        "rate-limited (classified at the egress proxy; local Z.ai exponential backoff)",
+        || 0,
+    )
+    .unwrap()
+}
+
+/// The usage marker a proxied launch's log ends with once its proxy has
+/// marked a refusal seen at `at`.
+fn zai_usage_marker(at: u64) -> String {
+    format!(
+        "# LOOM_EGRESS_USAGE launch=x provider=zai-coding-plan account=alpha request_bytes=13 \
+         response_bytes=72 bad_marked=true bad_marked_at={at}"
+    )
+}
+
+/// #16600: the proxy counts a proxied launch's refusals; the exit-time pass
+/// over the same log replays the last of them by the proxy's instant. The
+/// replay advances nothing and asks for the hold already recorded, so it
+/// neither re-arms an expired hold nor replaces a live one with 60 seconds.
+#[test]
+fn a_proxied_zai_refusal_replayed_by_the_exit_pass_counts_once() {
+    use crate::api_keys_pool::bad_marks::backoff::Refused;
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace(&["alpha"]);
+    // One launch, two distinct responses: 30 seconds, then 60.
+    for (at, cooldown) in [(T0, 30), (T0 + 1, 60)] {
+        match zai_proxy_refusal(tmp.path(), "alpha", at) {
+            Refused::Held { cooldown: held, .. } => assert_eq!(held, cooldown),
+            Refused::Uninvolved => panic!("the proxy sees each response once"),
+        }
+    }
+
+    // The launch exits; its log replays the second response.
+    clock.set(T0 + 2);
+    let contents = zai_log(
+        "alpha",
+        &format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{}", zai_usage_marker(T0 + 1)),
+    );
+    let feedback = ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1)).unwrap();
+    assert_eq!(feedback.classification, Classification::RateLimited);
+    assert_eq!(
+        feedback.mark.map(|mark| mark.resets_at),
+        Some(Some(T0 + 61)),
+        "{}",
+        feedback.detail
+    );
+    assert!(feedback.detail.contains("already bad-marked"), "{}", feedback.detail);
+
+    // Once that hold has lapsed, the replay writes nothing.
+    clock.set(T0 + 62);
+    let feedback = ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1)).unwrap();
+    assert!(feedback.mark.is_none(), "{feedback:?}");
+    assert!(feedback.detail.contains("NOT re-marked"), "{}", feedback.detail);
+    assert!(zai_active(tmp.path(), "alpha").is_none());
+
+    // The streak survived the expiry: the next distinct refusal is the third.
+    clock.set(T0 + 70);
+    match zai_proxy_refusal(tmp.path(), "alpha", T0 + 70) {
+        Refused::Held { cooldown, .. } => assert_eq!(cooldown, 120),
+        Refused::Uninvolved => panic!("the ladder sizes the refusal"),
+    }
+    assert_eq!(zai_active(tmp.path(), "alpha").map(|mark| mark.resets_at), Some(Some(T0 + 190)));
+}
+
+/// #16600: a request the proxy saw admitted between its refusal and the
+/// exit-time pass proves the replayed refusal over and starts the ladder
+/// again.
+#[test]
+fn a_proxied_zai_success_before_the_exit_pass_proves_the_replay_over() {
+    use crate::api_keys_pool::bad_marks::backoff::{self, Refused};
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+
+    let clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace(&["alpha"]);
+    zai_proxy_refusal(tmp.path(), "alpha", T0);
+    zai_proxy_refusal(tmp.path(), "alpha", T0 + 1);
+    let contents = zai_log(
+        "alpha",
+        &format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{}", zai_usage_marker(T0 + 1)),
+    );
+
+    // The harness retried and the provider took it: what `recover_at_proxy` does.
+    clock.set(T0 + 5);
+    let site = super::super::fleet::Site::resolve(tmp.path(), ZAI).unwrap();
+    backoff::recover(&pool_root(tmp.path()), "alpha", T0 + 5).unwrap();
+    super::super::fleet::recovered(&site, ZAI, "alpha", Some("glm-5.3-flash"), T0 + 5).unwrap();
+    assert!(zai_active(tmp.path(), "alpha").is_none());
+
+    clock.set(T0 + 6);
+    let feedback = ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1)).unwrap();
+    assert!(feedback.mark.is_none(), "{feedback:?}");
+    assert!(feedback.detail.contains("NOT re-marked"), "{}", feedback.detail);
+
+    // The next refusal starts the ladder again.
+    clock.set(T0 + 10);
+    match zai_proxy_refusal(tmp.path(), "alpha", T0 + 10) {
+        Refused::Held { cooldown, .. } => assert_eq!(cooldown, 30),
+        Refused::Uninvolved => panic!("the ladder sizes the refusal"),
+    }
+}
+
+/// #16600: a provider-directed horizon is not the ladder's. A proxied launch
+/// whose provider said `retry-after: 1800` is held for those 1,800 seconds
+/// by the exit-time pass exactly as before, and no streak is kept for it.
+#[test]
+fn a_provider_directed_zai_horizon_keeps_its_own_length() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+
+    let _clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace(&["alpha"]);
+    // SYNTHETIC: the captured 1302 event with a `retry-after` response header added.
+    let directed =
+        CAPTURED_ZAI_RATE_LIMIT_EVENT.replace("\"date\":", "\"retry-after\":\"1800\",\"date\":");
+    let contents = zai_log("alpha", &format!("{directed}\n{}", zai_usage_marker(T0)));
+    let feedback = ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1)).unwrap();
+    assert_eq!(feedback.classification, Classification::RateLimited);
+    let mark = feedback.mark.expect("the provider's horizon is kept");
+    assert_eq!(mark.resets_at, Some(T0 + 1800));
+    assert!(mark.reason.contains("provider-reported reset"), "{}", mark.reason);
+    assert!(
+        !pool_root(tmp.path())
+            .join(ZAI)
+            .join(bad_marks::BACKOFF_FILE)
+            .exists(),
+        "no streak for a refusal the provider directed"
+    );
+}
+
+/// #16600: a streak file that cannot be read costs the ladder, never the
+/// hold — the exit-time pass falls back to the flat default cooldown.
+#[test]
+fn an_unreadable_zai_streak_file_falls_back_to_the_default_cooldown() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+
+    let _clock = bad_marks::test_clock::pin(T0);
+    let tmp = zai_workspace(&["alpha"]);
+    std::fs::write(
+        pool_root(tmp.path())
+            .join(ZAI)
+            .join(".backoff_accounts.json"),
+        "{not json",
+    )
+    .unwrap();
+    let contents =
+        zai_log("alpha", &format!("{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n{}", zai_usage_marker(T0)));
+    let feedback = ingest_launch_log(tmp.path(), &contents, ANCHOR, Some(1)).unwrap();
+    let mark = feedback.mark.expect("held regardless");
+    assert_eq!(mark.resets_at, Some(T0 + 60));
+    assert!(feedback.detail.contains("for 60s (default cooldown)"), "{}", feedback.detail);
+}
