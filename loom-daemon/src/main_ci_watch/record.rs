@@ -102,10 +102,11 @@ pub struct Revert {
     /// The revert PR's head at the last read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
-    /// The head this watch built and pushed, when it built the branch: the
-    /// only head it will ever merge. A later push to the revert branch moves
-    /// the PR off it, and the watch stops rather than merge a commit it did
-    /// not build.
+    /// The head this watch built, recorded before it is pushed: the only
+    /// head it will ever adopt or merge. A revert branch or PR at any other
+    /// head — staged before the watch got there, or pushed to afterwards —
+    /// ends the watch `Unresolved` for a human rather than merge a commit it
+    /// did not build; so does a revert PR with nothing recorded here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub built: Option<String>,
     /// The commit the revert landed as.

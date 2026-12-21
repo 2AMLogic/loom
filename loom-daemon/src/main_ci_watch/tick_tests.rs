@@ -228,6 +228,11 @@ fn store() -> (tempfile::TempDir, Store) {
     (dir, store)
 }
 
+/// [`store`], callable where a local `store` binding shadows it.
+fn fresh_store() -> (tempfile::TempDir, Store) {
+    store()
+}
+
 fn put(store: &Store, w: &Watch) {
     store.store(w).unwrap();
 }
@@ -257,6 +262,14 @@ fn reverting(pr: u64, landed: &str) -> Watch {
     w.revert = Some(Revert::new(revert::branch_name(pr, landed), stamp_of(at(3))));
     w.state = WatchState::Reverting;
     w
+}
+
+/// The revert PR `pr` was opened on the head this watch built and recorded
+/// (the constructed head, [`revert_pr_is_ready`]'s `sha('e')`).
+fn opened_by_this_watch(w: &mut Watch, pr: u64) {
+    let r = w.revert.as_mut().unwrap();
+    r.built = Some(sha('e'));
+    r.pr = Some(pr);
 }
 
 fn events(emitted: &crate::observability::ops::capture::Captured, event: &str) -> usize {
@@ -613,7 +626,7 @@ fn the_revert_waits_for_its_own_required_checks() {
     let (_dir, store) = store();
     let mut f = Fake::new();
     let mut w = reverting(7, &sha('b'));
-    w.revert.as_mut().unwrap().pr = Some(900);
+    opened_by_this_watch(&mut w, 900);
     put(&store, &w);
     f.pulls.insert(900, facts(PullState::Open, &sha('e'), ""));
     f.rollups
@@ -634,7 +647,7 @@ fn a_revert_head_that_goes_red_is_left_for_a_human() {
     let (_dir, store) = store();
     let mut f = Fake::new();
     let mut w = reverting(7, &sha('b'));
-    w.revert.as_mut().unwrap().pr = Some(900);
+    opened_by_this_watch(&mut w, 900);
     put(&store, &w);
     f.pulls.insert(900, facts(PullState::Open, &sha('e'), ""));
     f.rollups.insert(sha('e'), red());
@@ -714,8 +727,9 @@ fn a_crash_between_the_push_and_the_record_is_adopted_not_repeated() {
     let mut f = Fake::new();
     let mut w = reverting(7, &sha('b'));
     put(&store, &w);
-    // The push succeeded, the PR was opened, and then the process died
-    // before the record learned either: the open call itself reports failure.
+    // The build was recorded and pushed, the PR was opened, and then the
+    // process died before the record learned the PR: the open call itself
+    // reports failure. The branch is at the recorded build, so it is adopted.
     f.open_results.push_back(Err("process killed".to_string()));
     step(&mut f, &store, &mut w, at(4));
     assert_eq!(w.state, WatchState::Reverting);
@@ -746,7 +760,7 @@ fn a_crash_after_the_merge_never_merges_twice() {
     let (_dir, store) = store();
     let mut f = Fake::new();
     let mut w = reverting(7, &sha('b'));
-    w.revert.as_mut().unwrap().pr = Some(900);
+    opened_by_this_watch(&mut w, 900);
     let before = w.clone();
     put(&store, &w);
     let head = revert_pr_is_ready(&mut f, 900);
@@ -772,7 +786,7 @@ fn a_refused_merge_is_surfaced_after_bounded_retries() {
     let (_dir, store) = store();
     let mut f = Fake::new();
     let mut w = reverting(7, &sha('b'));
-    w.revert.as_mut().unwrap().pr = Some(900);
+    opened_by_this_watch(&mut w, 900);
     put(&store, &w);
     revert_pr_is_ready(&mut f, 900);
     for _ in 0..MAX_MERGE_REFUSALS - 1 {
@@ -817,14 +831,233 @@ fn a_push_to_the_revert_branch_is_never_merged() {
     assert!(f.ci_reads.is_empty(), "a foreign head's CI is not even read");
     assert!(f.merges.is_empty());
 
-    // An adopted branch this watch did not build itself is judged on its
-    // current head: the branch is Loom's by marker.
+    // A revert PR on a branch this watch recorded no build for is not Loom's,
+    // marker or no marker: its green head is never merged, nor its CI read.
     let mut w = reverting(8, &sha('d'));
     w.revert.as_mut().unwrap().pr = Some(901);
     put(&store, &w);
     revert_pr_is_ready(&mut f, 901);
+    let (_, emitted) = crate::observability::ops::capture::capture(|| {
+        step(&mut f, &store, &mut w, at(4));
+    });
+    assert_eq!(w.state, WatchState::Unresolved);
+    assert!(w
+        .detail
+        .as_deref()
+        .unwrap()
+        .starts_with("revert_branch_foreign"));
+    assert!(f.merges.is_empty(), "an unbuilt head is never merged");
+    assert!(f.ci_reads.is_empty(), "and its CI is not even read");
+    assert_eq!(store.load(8), Some(w.clone()), "the hold is persisted");
+    assert!(events(&emitted, "unresolved") <= 1);
+    assert!(
+        f.comments
+            .iter()
+            .any(|(pr, b)| *pr == 8 && b.contains("revert_branch_foreign")),
+        "a human is told on the merge's PR"
+    );
+}
+
+/// A foreign head staged on the predictable revert branch name before the
+/// watch got there, with or without a PR carrying the public marker.
+fn assert_foreign_branch_is_held(f: &mut Fake, store: &Store, w: &mut Watch) {
+    let (_, emitted) = crate::observability::ops::capture::capture(|| {
+        step(f, store, w, at(4));
+    });
+    assert_eq!(w.state, WatchState::Unresolved);
+    let detail = w.detail.as_deref().unwrap();
+    assert!(detail.starts_with("revert_branch_foreign"), "{detail}");
+    assert!(detail.contains(&sha('f')), "the foreign head is named: {detail}");
+    let r = w.revert.as_ref().unwrap();
+    assert_eq!(r.pr, None, "no PR is adopted");
+    assert!(f.construct_plans.is_empty(), "nothing is built over it");
+    assert!(f.pushes.is_empty(), "nothing is pushed");
+    assert!(f.opened.is_empty(), "no PR is opened on it");
+    assert!(f.labels.is_empty(), "no PR is offered to review");
+    assert!(f.merges.is_empty(), "nothing is merged");
+    assert_eq!(store.load(w.pr), Some(w.clone()), "the hold survives a restart");
+    assert!(events(&emitted, "unresolved") <= 1);
+    assert_eq!(f.comments.len(), 1, "the merge's PR is told once");
+    assert!(f.comments[0].1.contains("revert_branch_foreign"));
+
+    // A restart, or any later tick, does nothing further.
+    let mut again = store.load(w.pr).unwrap();
+    step(f, store, &mut again, at(5));
+    assert!(f.pushes.is_empty() && f.opened.is_empty() && f.merges.is_empty());
+    assert_eq!(f.comments.len(), 1);
+}
+
+#[test]
+fn a_foreign_revert_branch_with_no_pr_is_held_for_a_human() {
+    let (_dir, store) = store();
+    let mut f = Fake::new();
+    let mut w = reverting(7, &sha('b'));
+    put(&store, &w);
+    let branch = revert::branch_name(7, &sha('b'));
+    f.branches.insert(branch, sha('f'));
+    f.rollups.insert(sha('f'), green());
+    assert_foreign_branch_is_held(&mut f, &store, &mut w);
+}
+
+#[test]
+fn a_foreign_revert_branch_with_a_marker_pr_is_held_for_a_human() {
+    // The marker is public and deterministic, and a same-repository branch
+    // is "trusted" by `adopt`: neither makes the head one Loom built.
+    for queue in [false, true] {
+        let (_dir, store) = store();
+        let mut f = Fake::new();
+        f.queue = queue;
+        let mut w = reverting(7, &sha('b'));
+        put(&store, &w);
+        let branch = revert::branch_name(7, &sha('b'));
+        f.branches.insert(branch.clone(), sha('f'));
+        let marker = revert::marker(7, &sha('b'), &sha('a'));
+        f.adoptable.insert(format!("{branch}\u{1}{marker}"), 950);
+        f.pulls.insert(950, facts(PullState::Open, &sha('f'), ""));
+        f.rollups.insert(sha('f'), green());
+        assert_foreign_branch_is_held(&mut f, &store, &mut w);
+    }
+}
+
+#[test]
+fn a_revert_branch_moved_after_the_push_is_never_merged() {
+    // The watch built `e`, recorded it, and pushed it. Before the PR existed
+    // (a crash after the push, then a foreign push), the branch moved to `f`.
+    let (_dir, store) = store();
+    let mut f = Fake::new();
+    let mut w = reverting(7, &sha('b'));
+    put(&store, &w);
+    let branch = revert::branch_name(7, &sha('b'));
+    f.open_results.push_back(Err("process killed".to_string()));
     step(&mut f, &store, &mut w, at(4));
+    assert_eq!(f.pushes, vec![(branch.clone(), sha('e'))]);
+    assert_eq!(w.revert.as_ref().unwrap().built, Some(sha('e')));
+    f.branches.insert(branch.clone(), sha('f'));
+    f.rollups.insert(sha('f'), green());
+    step(&mut f, &store, &mut w, at(5));
+    assert_eq!(w.state, WatchState::Unresolved);
+    assert!(w
+        .detail
+        .as_deref()
+        .unwrap()
+        .starts_with("revert_branch_foreign"));
+    assert_eq!(f.opened.len(), 1, "the failed open is the only one");
+    assert!(f.merges.is_empty());
+
+    // The same push after the PR was opened: the PR's head is no longer the
+    // one built, and its green CI is never Loom's to merge.
+    let (_dir, store) = fresh_store();
+    let mut f = Fake::new();
+    let mut w = reverting(7, &sha('b'));
+    put(&store, &w);
+    step(&mut f, &store, &mut w, at(4));
+    assert_eq!(w.revert.as_ref().unwrap().pr, Some(900));
+    f.branches.insert(branch, sha('f'));
+    f.pulls.insert(900, facts(PullState::Open, &sha('f'), ""));
+    f.rollups.insert(sha('f'), green());
+    step(&mut f, &store, &mut w, at(5));
+    assert_eq!(w.state, WatchState::Unresolved);
+    assert!(w
+        .detail
+        .as_deref()
+        .unwrap()
+        .starts_with("revert_head_moved"));
+    assert!(f.merges.is_empty());
+    assert!(f.ci_reads.iter().all(|s| *s != sha('f')), "the moved head's CI is not read");
+}
+
+#[test]
+fn a_restart_between_the_build_and_the_push_rebuilds_and_never_adopts() {
+    // A tick built `c`, recorded it, and died before pushing: the record
+    // names a build that was never published.
+    let (_dir, store) = store();
+    let mut f = Fake::new();
+    let mut w = reverting(7, &sha('b'));
+    w.revert.as_mut().unwrap().built = Some(sha('c'));
+    put(&store, &w);
+    let branch = revert::branch_name(7, &sha('b'));
+
+    // A new process reads the record from disk. No branch: build again, and
+    // the new build replaces the recorded one before it is pushed.
+    let mut w = store.load(7).unwrap();
+    let head = revert_pr_is_ready(&mut f, 900);
+    step(&mut f, &store, &mut w, at(4));
+    assert_eq!(f.construct_plans.len(), 1, "an unpublished build is rebuilt");
+    assert_eq!(f.pushes, vec![(branch.clone(), head.clone())]);
+    assert_eq!(w.revert.as_ref().unwrap().built, Some(head.clone()));
+    let mut w = store.load(7).unwrap();
+    step(&mut f, &store, &mut w, at(5));
     assert_eq!(w.state, WatchState::Reverted);
+    assert_eq!(f.merges, vec![(900, head)], "only the head this watch built lands");
+
+    // The same restart, but someone staged the branch in the gap: the head
+    // there is not the recorded build, so it is held — not adopted.
+    let (_dir, store) = fresh_store();
+    let mut f = Fake::new();
+    let mut w = reverting(7, &sha('b'));
+    w.revert.as_mut().unwrap().built = Some(sha('c'));
+    put(&store, &w);
+    f.branches.insert(branch, sha('f'));
+    let mut w = store.load(7).unwrap();
+    assert_foreign_branch_is_held(&mut f, &store, &mut w);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_build_that_cannot_be_recorded_is_never_pushed() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, store) = store();
+    let mut f = Fake::new();
+    let mut w = reverting(7, &sha('b'));
+    put(&store, &w);
+    let records = dir.path().join(".loom/state/main-ci-watch");
+    std::fs::set_permissions(&records, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let writable = std::fs::write(records.join("probe"), b"").is_ok();
+    if !writable {
+        step(&mut f, &store, &mut w, at(4));
+    }
+    std::fs::set_permissions(&records, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if writable {
+        // Running as a user the mode bits do not bind (root): not testable here.
+        return;
+    }
+    assert_eq!(f.construct_plans.len(), 1);
+    assert!(f.pushes.is_empty(), "an unrecorded build publishes nothing");
+    assert!(f.opened.is_empty() && f.merges.is_empty());
+    assert_eq!(w.state, WatchState::Reverting, "a retry, not a conclusion");
+}
+
+#[test]
+fn a_strict_base_update_holds_and_the_moved_head_stops_the_next_tick() {
+    // #17231: the forge updated the BEHIND revert branch instead of merging
+    // it (`merge_outcome` maps that to `Held`). The tick waits, and the next
+    // tick's head-pin check finds the update commit, not the built head.
+    let (_dir, store) = store();
+    let mut f = Fake::new();
+    let mut w = reverting(7, &sha('b'));
+    opened_by_this_watch(&mut w, 900);
+    put(&store, &w);
+    let built = revert_pr_is_ready(&mut f, 900);
+    f.merge
+        .push_back(MergeOutcome::Held("strict base: branch updated".into()));
+    step(&mut f, &store, &mut w, at(4));
+    assert_eq!(w.state, WatchState::Reverting, "a strict-base update is a hold");
+    assert_eq!(w.revert.as_ref().unwrap().merge_refusals, 0, "not a refusal");
+    assert_eq!(f.merges, vec![(900, built.clone())]);
+
+    // The update moved the PR to a merge commit of `main` into the branch.
+    f.pulls.insert(900, facts(PullState::Open, &sha('9'), ""));
+    f.rollups.insert(sha('9'), green());
+    let reads = f.ci_reads.len();
+    step(&mut f, &store, &mut w, at(5));
+    assert_eq!(w.state, WatchState::Unresolved);
+    assert!(w
+        .detail
+        .as_deref()
+        .unwrap()
+        .starts_with("revert_head_moved"));
+    assert_eq!(f.ci_reads.len(), reads, "the check fires before any CI read");
+    assert_eq!(f.merges.len(), 1, "and before any further merge call");
 }
 
 #[test]
@@ -832,7 +1065,7 @@ fn a_held_merge_waits_and_a_moved_revert_head_stops() {
     let (_dir, store) = store();
     let mut f = Fake::new();
     let mut w = reverting(7, &sha('b'));
-    w.revert.as_mut().unwrap().pr = Some(900);
+    opened_by_this_watch(&mut w, 900);
     put(&store, &w);
     revert_pr_is_ready(&mut f, 900);
     f.merge

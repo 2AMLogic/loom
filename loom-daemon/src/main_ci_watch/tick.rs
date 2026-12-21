@@ -5,9 +5,10 @@
 //! decision before anything that could be repeated happens. That ordering is
 //! what makes retries and restarts safe — a step that crashed after a
 //! push, a PR creation or a merge is re-derived from the forge on the next
-//! tick (`create` asks for the branch and the PR before building either;
-//! `land_pr` reads the revert PR before merging it), and an action the
-//! record says completed is never done again.
+//! tick (`create` asks for the branch and the PR before building either, and
+//! records the head it built before pushing it, so it adopts only a branch at
+//! that head; `land_pr` reads the revert PR, and merges it only at that
+//! head), and an action the record says completed is never done again.
 //!
 //! | state | reads | next |
 //! |---|---|---|
@@ -507,8 +508,12 @@ fn create(f: &mut dyn Forge, store: &Store, w: &mut Watch, now: DateTime<Utc>, r
         head: &w.head,
         branch: &r.branch,
     };
-    // 1. The branch: adopt one an earlier attempt pushed, else build and
-    //    push it. A conflict here is final; anything else is a retry.
+    // 1. The branch: build and push it, or adopt the one an earlier attempt
+    //    of this watch pushed. The built head is recorded on disk BEFORE the
+    //    push, so a branch this watch published always matches `built`, and
+    //    any other head on that predictable name is foreign: it is left for
+    //    a human, never opened, adopted or merged. A conflict here is final;
+    //    anything else is a retry.
     match f.remote_branch(&r.branch) {
         Err(why) => {
             attempt_failed(
@@ -524,6 +529,27 @@ fn create(f: &mut dyn Forge, store: &Store, w: &mut Watch, now: DateTime<Utc>, r
             let message = revert::commit_message(&plan, &l.failed);
             match f.construct(&plan, &message) {
                 Ok(head) => {
+                    // Record first, push second. A crash after this save and
+                    // before the push leaves no branch, so the next tick
+                    // rebuilds and overwrites `built`; a crash after the push
+                    // finds the branch at `built` and adopts it. A save that
+                    // fails publishes nothing.
+                    r.built = Some(head.clone());
+                    w.revert = Some(r.clone());
+                    w.updated_at = stamp(now);
+                    if let Err(e) = store.store(w) {
+                        attempt_failed(
+                            store,
+                            w,
+                            r,
+                            now,
+                            format!(
+                                "the built revert head {head} could not be recorded before its \
+                                 push ({e}); nothing was published"
+                            ),
+                        );
+                        return;
+                    }
                     if let Err(why) = f.push_branch(&r.branch, &head) {
                         attempt_failed(
                             store,
@@ -534,7 +560,6 @@ fn create(f: &mut dyn Forge, store: &Store, w: &mut Watch, now: DateTime<Utc>, r
                         );
                         return;
                     }
-                    r.built = Some(head);
                 }
                 Err(ConstructError::Conflict(paths)) => {
                     conclude(
@@ -573,7 +598,33 @@ fn create(f: &mut dyn Forge, store: &Store, w: &mut Watch, now: DateTime<Utc>, r
                 }
             }
         }
-        Ok(Some(_)) => {}
+        Ok(Some(tip)) => {
+            if !r
+                .built
+                .as_deref()
+                .is_some_and(|built| built.eq_ignore_ascii_case(&tip))
+            {
+                // The branch name is a pure function of public facts, so
+                // anyone with push access can stage it. A head this watch did
+                // not record building is not Loom's, whatever PR or marker
+                // sits on it.
+                w.revert = Some(r.clone());
+                let built = r.built.as_deref().unwrap_or("nothing");
+                conclude(
+                    store,
+                    w,
+                    now,
+                    WatchState::Unresolved,
+                    format!(
+                        "revert_branch_foreign: the revert branch `{}` already exists at {tip}, \
+                         which this watch did not build (it recorded {built}); it was not opened, \
+                         adopted or merged and is left for a human",
+                        r.branch
+                    ),
+                );
+                return;
+            }
+        }
     }
     // 2. The PR: adopt one carrying this revert's marker, else open it.
     let marker = revert::marker(w.pr, &l.commit, &w.head);
@@ -660,15 +711,28 @@ fn land_pr(
             return;
         }
         PullState::Open => {
-            if r.built
-                .as_deref()
-                .is_some_and(|built| built != p.head.as_str())
-            {
+            let Some(built) = r.built.clone() else {
+                // A revert PR with no recorded build: nothing on it is a
+                // commit this watch made, so nothing on it is merged.
+                w.revert = Some(r.clone());
+                conclude(
+                    store,
+                    w,
+                    now,
+                    WatchState::Unresolved,
+                    format!(
+                        "revert_branch_foreign: the revert PR #{pr} is at {}, and this watch \
+                         recorded no head it built; it is left for a human",
+                        p.head
+                    ),
+                );
+                return;
+            };
+            if !built.eq_ignore_ascii_case(&p.head) {
                 // A later push moved the revert PR off the head this watch
                 // built: that commit is not one Loom made, and no green CI
                 // on it is Loom's to merge.
                 w.revert = Some(r.clone());
-                let built = r.built.clone().unwrap_or_default();
                 conclude(
                     store,
                     w,

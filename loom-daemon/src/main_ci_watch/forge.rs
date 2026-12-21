@@ -358,24 +358,7 @@ impl Forge for GhForge<'_> {
         );
         let inputs =
             merge_exec::Inputs::new(self.nwo.clone(), pr.to_string(), head.to_string(), method);
-        match merge_exec::execute(&inputs, &host).outcome {
-            merge_exec::Outcome::Merged { merged_at } => MergeOutcome::Merged { merged_at },
-            // #17231: a strict base updated the branch instead of merging, as
-            // `merge_exec` itself groups it with a required-check hold. The
-            // revert head is pinned, so the next tick's merge sees the moved
-            // head and leaves the revert for a human (`revert_head_moved`).
-            merge_exec::Outcome::HeldRequiredCheck { warning }
-            | merge_exec::Outcome::StrictBaseUpdated { warning } => {
-                MergeOutcome::Held(String::from_utf8_lossy(&warning).trim().to_string())
-            }
-            merge_exec::Outcome::HeadMoved { current_sha, .. } => MergeOutcome::HeadMoved {
-                current: current_sha,
-            },
-            merge_exec::Outcome::Failed { message }
-            | merge_exec::Outcome::HelperError(merge_exec::HelperError { message, .. }) => {
-                MergeOutcome::Failed(String::from_utf8_lossy(&message).trim().to_string())
-            }
-        }
+        merge_outcome(merge_exec::execute(&inputs, &host).outcome)
     }
 
     fn pr_comments(&mut self, pr: u64) -> Option<Vec<String>> {
@@ -414,6 +397,30 @@ impl Forge for GhForge<'_> {
             ],
         ));
         matches!(out, Ok(o) if o.status.success())
+    }
+}
+
+/// What one `merge_exec` outcome means to the watch.
+fn merge_outcome(outcome: merge_exec::Outcome) -> MergeOutcome {
+    match outcome {
+        merge_exec::Outcome::Merged { merged_at } => MergeOutcome::Merged { merged_at },
+        // #17231: a strict base updated the branch instead of merging, as
+        // `merge_exec` itself groups it with a required-check hold. The
+        // update moves the revert PR off the head this watch built, so the
+        // next tick's `land_pr` head-pin check (against `Revert::built`)
+        // concludes `revert_head_moved` before any CI read or merge call, and
+        // the revert is left for a human.
+        merge_exec::Outcome::HeldRequiredCheck { warning }
+        | merge_exec::Outcome::StrictBaseUpdated { warning } => {
+            MergeOutcome::Held(String::from_utf8_lossy(&warning).trim().to_string())
+        }
+        merge_exec::Outcome::HeadMoved { current_sha, .. } => MergeOutcome::HeadMoved {
+            current: current_sha,
+        },
+        merge_exec::Outcome::Failed { message }
+        | merge_exec::Outcome::HelperError(merge_exec::HelperError { message, .. }) => {
+            MergeOutcome::Failed(String::from_utf8_lossy(&message).trim().to_string())
+        }
     }
 }
 
@@ -483,6 +490,35 @@ mod tests {
             assert!(Operation::is_valid(op), "{op}");
         }
         assert_eq!(CALLER, "main_ci_watch");
+    }
+
+    #[test]
+    fn a_strict_base_update_is_a_hold_never_a_merge_or_a_refusal() {
+        // #17231: the forge updated the revert branch instead of merging it.
+        // Nothing landed, and it is not a refusal to count: the watch waits,
+        // and the moved head stops it on the next tick (`revert_head_moved`).
+        assert_eq!(
+            merge_outcome(merge_exec::Outcome::StrictBaseUpdated {
+                warning: b"  branch was behind main; updated it\n".to_vec(),
+            }),
+            MergeOutcome::Held("branch was behind main; updated it".to_string())
+        );
+        assert_eq!(
+            merge_outcome(merge_exec::Outcome::HeldRequiredCheck {
+                warning: b"required check pending".to_vec(),
+            }),
+            MergeOutcome::Held("required check pending".to_string())
+        );
+        assert_eq!(
+            merge_outcome(merge_exec::Outcome::HeadMoved {
+                stale_sha: "a".repeat(40),
+                current_sha: "b".repeat(40),
+                message: Vec::new(),
+            }),
+            MergeOutcome::HeadMoved {
+                current: "b".repeat(40)
+            }
+        );
     }
 
     #[test]
