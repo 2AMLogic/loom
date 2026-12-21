@@ -39,6 +39,48 @@ fn a_job_level_grant_widens_like_a_workflow_level_one() {
 }
 
 #[test]
+fn integers_beyond_64_bits_read_as_their_decimal_text() {
+    // One past each end of the 64-bit range, then the ends of the 128-bit one.
+    for value in [
+        "18446744073709551616",
+        "-9223372036854775809",
+        "340282366920938463463374607431768211455",
+        "-170141183460469231731687303715884105728",
+    ] {
+        assert!(matches!(parse_yaml(value), Ok(Y::Str(s)) if s == value), "{value}");
+        // As a matrix value it leaves the workflow readable and its grants as stated.
+        let job =
+            format!("jobs: {{check: {{runs-on: x, strategy: {{matrix: {{n: [{value}]}}}}}}}}\n");
+        let base = format!("permissions: {{contents: read}}\n{job}");
+        assert_eq!(widens(&base, &base), Vec::<String>::new(), "{value}");
+        assert_eq!(
+            widens(&base, &format!("permissions: {{contents: write}}\n{job}")),
+            vec!["token:contents: read -> write"],
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn uppercase_radix_prefixed_scalars_read_as_their_text() {
+    for value in ["0X10", "0O20", "0B10000", "-0X10"] {
+        assert!(matches!(parse_yaml(value), Ok(Y::Str(s)) if s == value), "{value}");
+    }
+    // `0X10` is a name of its own, so moving a job to it from `16` is a new environment.
+    let job =
+        |environment: &str| format!("jobs: {{a: {{runs-on: x, environment: {environment}}}}}\n");
+    assert_eq!(widens(&job("16"), &job("0X10")), vec!["new environment:0X10"]);
+    assert_eq!(widens(&job("0X10"), &job("0X10")), Vec::<String>::new());
+    // As matrix keys, two that spell one number are different names; one written twice is not.
+    let matrix = |keys: &str| {
+        format!("jobs: {{a: {{runs-on: x, strategy: {{matrix: {{sample: [{{{keys}}}]}}}}}}}}\n")
+    };
+    let distinct = matrix("0X10: hex, 0O20: octal");
+    assert_eq!(widens(&distinct, &distinct), Vec::<String>::new());
+    assert!(workflow_grants(&matrix("0X10: hex, 0X10: again")).is_err());
+}
+
+#[test]
 fn dropping_explicit_permissions_for_the_default_widens() {
     let base = format!("permissions: {{contents: read}}\n{JOB}");
     assert_eq!(widens(&base, JOB), vec!["token:*: none -> write"]);
