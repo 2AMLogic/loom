@@ -1,8 +1,9 @@
 # The captain's content-creation budget (#17578)
 
 GitHub throttles **content creation** per actor (the secondary rate limit that
-answers "You have exceeded a secondary rate limit and have been temporarily
-blocked from content creation"). Every fleet host writes as the one dispatch
+answers "You have exceeded a secondary rate·limit and have been temporarily
+blocked from content creation", the signature spelled with `·` as
+`judge.md`'s table does). Every fleet host writes as the one dispatch
 App, so the fleet's writes share one ceiling however modest each host is. On
 2026-12-21 a burst offered about 600 content-creating writes in an hour (287
 issue comments, 151 issue creations, 135 PR creations, 25 PR comments; a
@@ -54,7 +55,7 @@ level recovers past the floor.
 
 ## What asks for a permit
 
-Operator direction (2AMLogic/2am#10014, 2026-12-21): content-creating writes
+Operator direction (2am#10014, 2026-12-21): content-creating writes
 should mostly go through the write Worker (`github-write`); a write that stays
 direct is the exception. Worker routing is **not complete** — the `fleet-roles`
 profile changes are still an operator ruling — so the table below lists what is
