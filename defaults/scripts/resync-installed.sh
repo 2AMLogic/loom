@@ -690,6 +690,21 @@ if ! git rev-parse --git-dir >/dev/null 2>&1; then
     exit 1
 fi
 
+# Git's -C changes the working directory but still honors inherited Git
+# repository and index overrides. A spawned Loom agent pins GIT_DIR and
+# GIT_WORK_TREE to its own worktree. Clear Git's repository-local variables
+# in a subshell when addressing another checkout, so source reads see the
+# named checkout's own metadata and index. Keep the invoking environment
+# available to the consumer's own Git operations. Git supplies the list of
+# overrides once; it is independent of which checkout a command is reading.
+CHECKOUT_GIT_ENV_VARS="$(git rev-parse --local-env-vars)" || { err "Could not identify Git's repository-local environment variables."; exit 1; }
+checkout_git() (
+    # Git emits one environment variable name per line; split into names.
+    # shellcheck disable=SC2086
+    unset $CHECKOUT_GIT_ENV_VARS || return 1
+    git -C "$@"
+)
+
 # git-common-dir points at the MAIN checkout's .git even from a linked worktree,
 # so installed .loom/ is always resolved against the primary worktree — never a
 # transient issue worktree.
@@ -872,6 +887,17 @@ abs_path() {
 }
 
 WORKTREE_TOP="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+# Use the invoking Git context when checking that consumer checkout. Other
+# consumer worktrees, especially the independent --output staging checkout,
+# must use their own index for history, status and the staging recipe.
+consumer_checkout_git() {
+    if [[ "$1" -ef "$WORKTREE_TOP" ]]; then
+        git -C "$@"
+    else
+        checkout_git "$@"
+    fi
+}
+
 if [[ -z "$OUTPUT_DIR" && -n "$WORKTREE_TOP" && "$(abs_path "$WORKTREE_TOP")" != "$(abs_path "$REPO_ROOT")" ]]; then
     if [[ "$ALLOW_WORKTREE" -eq 1 ]]; then
         warn "Running from a linked worktree ($WORKTREE_TOP) — writes target the MAIN checkout at $REPO_ROOT (--allow-worktree)."
@@ -930,7 +956,7 @@ KEEP_STAGING_WORKTREE=0
 
 remove_staging_worktree() {
     [[ "$STAGING_WORKTREE_CREATED" -eq 1 && -n "$OUTPUT_DIR" && "$KEEP_STAGING_WORKTREE" -eq 0 ]] || return 0
-    git -C "$REPO_ROOT" worktree remove --force "$OUTPUT_DIR" >/dev/null 2>&1 \
+    checkout_git "$REPO_ROOT" worktree remove --force "$OUTPUT_DIR" >/dev/null 2>&1 \
         || rm -rf "$OUTPUT_DIR" 2>/dev/null
     STAGING_WORKTREE_CREATED=0
 }
@@ -969,7 +995,7 @@ if [[ -n "$OUTPUT_DIR" ]]; then
         STAGING_BASE_SHA="$INVOKING_HEAD_SHA"
         STAGING_BASE_DESC="HEAD of the invoking checkout ${WORKTREE_TOP:-$PWD}"
     else
-        STAGING_BASE_SHA="$(git -C "$REPO_ROOT" rev-parse --verify --quiet HEAD 2>/dev/null || true)"
+        STAGING_BASE_SHA="$(checkout_git "$REPO_ROOT" rev-parse --verify --quiet HEAD 2>/dev/null || true)"
         if [[ -z "$STAGING_BASE_SHA" ]]; then
             err "Could not resolve a commit to base the --output staging worktree on (no HEAD in ${WORKTREE_TOP:-$PWD} or $REPO_ROOT)."
             err "Pass one explicitly with --base <ref>."
@@ -987,7 +1013,9 @@ if [[ -n "$OUTPUT_DIR" ]]; then
         exit 1
     fi
     mkdir -p "$(dirname "$OUTPUT_DIR")" 2>/dev/null || true
-    if ! git -C "$REPO_ROOT" worktree add --detach -q "$OUTPUT_DIR" "$STAGING_BASE_SHA" >/dev/null 2>&1; then
+    # The new checkout needs its own index even if the invoking consumer
+    # uses GIT_INDEX_FILE. worktree add otherwise passes it to the checkout.
+    if ! checkout_git "$REPO_ROOT" worktree add --detach -q "$OUTPUT_DIR" "$STAGING_BASE_SHA" >/dev/null 2>&1; then
         err "Failed to create the staging worktree at $OUTPUT_DIR"
         err "  (git -C $REPO_ROOT worktree add --detach $OUTPUT_DIR $STAGING_BASE_SHA)"
         exit 1
@@ -1017,7 +1045,7 @@ if [[ -n "$OUTPUT_DIR" && "$DRY_RUN" -eq 0 ]]; then
         # on error because process substitution does not propagate its status.
         [[ -n "$entry" ]] || { err "Could not inventory the new staging worktree."; exit 1; }
         RESYNC_FOREIGN_INPUT_PATHS+=("${entry:3}")
-    done < <(git -C "$WRITE_ROOT" status --porcelain=v1 --no-renames -z -uall || printf '\0')
+    done < <(consumer_checkout_git "$WRITE_ROOT" status --porcelain=v1 --no-renames -z -uall || printf '\0')
 fi
 
 # ---------- resolve the defaults/ source tree ----------
@@ -1710,7 +1738,7 @@ resolve_installed_lineage_ref() {
     INSTALLED_LINEAGE_RESOLVED=1
     INSTALLED_LINEAGE_REF=""
 
-    git -C "$SOURCE_ROOT" rev-parse --git-dir >/dev/null 2>&1 || return 1
+    checkout_git "$SOURCE_ROOT" rev-parse --git-dir >/dev/null 2>&1 || return 1
 
     local commit version candidate
     commit="$(read_install_metadata_field loom_commit || true)"
@@ -1726,7 +1754,7 @@ resolve_installed_lineage_ref() {
         # restamp_metadata() writes the literal string "unknown" when it cannot
         # read the source HEAD; never treat that as a ref.
         [[ "$candidate" == "unknown" || "$candidate" == "vunknown" ]] && continue
-        if git -C "$SOURCE_ROOT" rev-parse --verify --quiet "${candidate}^{commit}" >/dev/null 2>&1; then
+        if checkout_git "$SOURCE_ROOT" rev-parse --verify --quiet "${candidate}^{commit}" >/dev/null 2>&1; then
             INSTALLED_LINEAGE_REF="$candidate"
             return 0
         fi
@@ -1773,8 +1801,8 @@ dst_matches_lineage_ref_exactly() {
     # cat-file -e first so a missing path is distinguished from empty content
     # (a failed `git show` prints nothing, which `cmp` would call equal to an
     # empty destination file).
-    git -C "$SOURCE_ROOT" cat-file -e "${INSTALLED_LINEAGE_REF}:./${rel}" 2>/dev/null || return 1
-    git -C "$SOURCE_ROOT" show "${INSTALLED_LINEAGE_REF}:./${rel}" 2>/dev/null \
+    checkout_git "$SOURCE_ROOT" cat-file -e "${INSTALLED_LINEAGE_REF}:./${rel}" 2>/dev/null || return 1
+    checkout_git "$SOURCE_ROOT" show "${INSTALLED_LINEAGE_REF}:./${rel}" 2>/dev/null \
         | cmp -s - "$dst" 2>/dev/null
 }
 
@@ -1807,9 +1835,9 @@ dst_matches_any_ancestor_of_lineage_ref() {
     # against `git show` output (canonical, unfiltered repo content). A repo
     # with a content filter on this path simply fails to match and falls
     # through to the subject heuristic, which is the conservative direction.
-    dst_blob="$(git -C "$SOURCE_ROOT" hash-object --no-filters -- "$dst" 2>/dev/null)" || return 1
+    dst_blob="$(checkout_git "$SOURCE_ROOT" hash-object --no-filters -- "$dst" 2>/dev/null)" || return 1
     [[ -n "$dst_blob" ]] || return 1
-    commits="$(git -C "$SOURCE_ROOT" rev-list "$INSTALLED_LINEAGE_REF" -- "$rel" 2>/dev/null)" || return 1
+    commits="$(checkout_git "$SOURCE_ROOT" rev-list "$INSTALLED_LINEAGE_REF" -- "$rel" 2>/dev/null)" || return 1
     [[ -n "$commits" ]] || return 1
     # `grep -c`, NOT `grep -q`: this script runs under `set -o pipefail` (line
     # 368), and `grep -q` exits the instant it matches, which SIGPIPEs the
@@ -1827,7 +1855,7 @@ dst_matches_any_ancestor_of_lineage_ref() {
         while IFS= read -r commit; do
             [[ -n "$commit" ]] && printf '%s:./%s\n' "$commit" "$rel"
         done <<< "$commits" \
-            | git -C "$SOURCE_ROOT" cat-file --batch-check='%(objectname)' 2>/dev/null \
+            | checkout_git "$SOURCE_ROOT" cat-file --batch-check='%(objectname)' 2>/dev/null \
             | grep -cxF "$dst_blob"
     )" || true
     [[ "$hits" =~ ^[0-9]+$ ]] && [[ "$hits" -gt 0 ]]
@@ -1921,7 +1949,7 @@ resolve_install_baseline_commit() {
     # reads to EOF, so no SIGPIPE under `set -o pipefail` (the trap #8676
     # documents on dst_matches_any_ancestor_of_lineage_ref()).
     INSTALL_BASELINE_COMMIT="$(
-        git -C "$WRITE_ROOT" log --diff-filter=A --format='%H' -- "$meta" 2>/dev/null | tail -1
+        consumer_checkout_git "$WRITE_ROOT" log --diff-filter=A --format='%H' -- "$meta" 2>/dev/null | tail -1
     )"
     [[ -n "$INSTALL_BASELINE_COMMIT" ]]
 }
@@ -1933,10 +1961,10 @@ resolve_install_baseline_commit() {
 dst_last_touch_is_install_baseline() {
     local dst="$1" last subject
     resolve_install_baseline_commit || return 1
-    last="$(git -C "$WRITE_ROOT" log -1 --format='%H' -- "$dst" 2>/dev/null)"
+    last="$(consumer_checkout_git "$WRITE_ROOT" log -1 --format='%H' -- "$dst" 2>/dev/null)"
     [[ -n "$last" && "$last" == "$INSTALL_BASELINE_COMMIT" ]] || return 1
 
-    subject="$(git -C "$WRITE_ROOT" log -1 --format='%s' "$INSTALL_BASELINE_COMMIT" 2>/dev/null)"
+    subject="$(consumer_checkout_git "$WRITE_ROOT" log -1 --format='%s' "$INSTALL_BASELINE_COMMIT" 2>/dev/null)"
     if [[ "$subject" =~ $ROUTINE_SUBJECT_PREFIX_RE ]] && ! [[ "$subject" =~ $RESYNC_COMMIT_SUBJECT_RE ]]; then
         return 1
     fi
@@ -1964,7 +1992,7 @@ dst_diverged_from_resync_lineage() {
     local dst="$1" src="${2:-}" subject
     dst_matches_installed_version "$src" "$dst" && return 1
     dst_last_touch_is_install_baseline "$dst" && return 1
-    subject="$(git -C "$WRITE_ROOT" log -1 --format='%s' -- "$dst" 2>/dev/null)"
+    subject="$(consumer_checkout_git "$WRITE_ROOT" log -1 --format='%s' -- "$dst" 2>/dev/null)"
     [[ -n "$subject" ]] || return 1
     [[ "$subject" =~ $RESYNC_COMMIT_SUBJECT_RE ]] && return 1
     return 0
@@ -2244,7 +2272,7 @@ sync_one() {
                 # dst_diverged_from_resync_lineage), but a future
                 # misclassification is diagnosable without re-deriving it.
                 local last_touch
-                last_touch="$(git -C "$WRITE_ROOT" log -1 --format='%h %ad %s' --date=short -- "$dst" 2>/dev/null || true)"
+                last_touch="$(consumer_checkout_git "$WRITE_ROOT" log -1 --format='%h %ad %s' --date=short -- "$dst" 2>/dev/null || true)"
                 [[ -n "$last_touch" ]] && warn "  Decided from its last-touching commit: $last_touch"
                 warn "  Review before proceeding: diff -u '$dst' '$src'"
                 warn "  Re-run with --force once you've confirmed the removal is intentional (e.g. the fix landed upstream too)."
@@ -2440,7 +2468,7 @@ agent_skill_source_mode() {
         fi
         d="$(dirname "$d")"
     done
-    if ! git_root="$(git -C "$SOURCE_ROOT" rev-parse --show-toplevel)" || [[ ! "$d" -ef "$git_root" ]]; then
+    if ! git_root="$(checkout_git "$SOURCE_ROOT" rev-parse --show-toplevel)" || [[ ! "$d" -ef "$git_root" ]]; then
         err "The Loom source $SOURCE_ROOT has Git metadata ($d/.git), but Git could not resolve its checkout root."
         err "Refusing to ship every file on disk under $src_dir instead of what Git tracks (#17583). Fix the checkout or point --source at a healthy clone."
         return 1
@@ -2452,9 +2480,9 @@ agent_skill_source_mode() {
 
     # In a vendored checkout the script can also be staged for deletion:
     # it still identifies the committed source.
-    tracked="$(git -C "$SOURCE_ROOT" ls-files -- "$anchor")" || return 1
+    tracked="$(checkout_git "$SOURCE_ROOT" ls-files -- "$anchor")" || return 1
     if [[ -z "$tracked" ]]; then
-        tracked="$(git -C "$SOURCE_ROOT" diff --cached --name-only -- "$anchor")" || return 1
+        tracked="$(checkout_git "$SOURCE_ROOT" diff --cached --name-only -- "$anchor")" || return 1
     fi
     if [[ -n "$tracked" ]]; then
         printf 'git'
@@ -2512,7 +2540,7 @@ load_agent_skill_inventory() {
         [[ -f "$SOURCE_ROOT/$path" ]] && SHIPPED_AGENT_SKILL_PATHS+=("$rel")
     done < <(
         if [[ "$mode" == git ]]; then
-            git -C "$SOURCE_ROOT" ls-files -z -- "$src_rel/"
+            checkout_git "$SOURCE_ROOT" ls-files -z -- "$src_rel/"
         else
             cd "$SOURCE_ROOT" && find -L "$src_rel" -type f -print0
         fi | sort -z || printf '\0'
@@ -2869,7 +2897,7 @@ if [[ -d "$DEFAULTS_DIR/hooks" ]] && ! skip_linked_dir "$INSTALLED_HOOKS" && [[ 
             # and seen path; output is unchanged.
             is_ignored "hooks/$name" >/dev/null || true
             if [[ -f "$INSTALLED_HOOKS/$name" ]]; then
-                if git -C "$WRITE_ROOT" ls-files --error-unmatch -- ".loom/hooks/$name" >/dev/null 2>&1; then
+                if consumer_checkout_git "$WRITE_ROOT" ls-files --error-unmatch -- ".loom/hooks/$name" >/dev/null 2>&1; then
                     # #4403: this target is git-tracked in the consuming repo, so it's
                     # repo-shared state, not this host's local install. Removing it
                     # would delete a committed file for every other contributor based
@@ -3266,11 +3294,11 @@ migration_source_complete() {
 # receive hooks (pre-receive and friends) run in.
 migration_hooks_paths() {
     local root="$1" configured gitdir commondir
-    git -C "$root" rev-parse --path-format=absolute --git-path hooks || return 1
-    configured="$(git -C "$root" config --get core.hooksPath 2>/dev/null)" || return 0
+    consumer_checkout_git "$root" rev-parse --path-format=absolute --git-path hooks || return 1
+    configured="$(consumer_checkout_git "$root" config --get core.hooksPath 2>/dev/null)" || return 0
     [[ -n "$configured" && "$configured" != /* && "$configured" != "~"* ]] || return 0
-    gitdir="$(git -C "$root" rev-parse --absolute-git-dir)" || return 1
-    commondir="$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)" || return 1
+    gitdir="$(consumer_checkout_git "$root" rev-parse --absolute-git-dir)" || return 1
+    commondir="$(consumer_checkout_git "$root" rev-parse --path-format=absolute --git-common-dir)" || return 1
     printf '%s\n' "$gitdir/$configured"
     [[ "$commondir" == "$gitdir" ]] || printf '%s\n' "$commondir/$configured"
 }
@@ -3342,7 +3370,7 @@ migration_role_links() {
     local root="$1" rel="$2" doc line match target parent resolved
     local -a docs=(':(icase)*.md' ':(icase)*.markdown')
     local link_re='(\]\(|^[[:space:]]*\[[^]]+\]:)[[:space:]]*(<[^>]+>|([^()[:space:]]|\([^()[:space:]]*\))+)'
-    git -C "$root" grep --untracked --no-color --no-column --no-heading --no-break --full-name \
+    consumer_checkout_git "$root" grep --untracked --no-color --no-column --no-heading --no-break --full-name \
         -z -InoE -e "$link_re" -- "${docs[@]}" |
         while IFS= read -r -d '' doc && IFS= read -r -d '' line && IFS= read -r match; do
             if [[ "$match" == ']('* ]]; then
@@ -3456,7 +3484,7 @@ migrate_repo_owned_to_project() {
             # inspect just this pair before moving either half. A checkout
             # hook can supply an untracked duplicate of the tracked source.
             if [[ -n "$OUTPUT_DIR" ]]; then
-                if ! pair_status="$(git --literal-pathspecs -C "$WRITE_ROOT" status --porcelain=v1 --no-renames -uall \
+                if ! pair_status="$(consumer_checkout_git "$WRITE_ROOT" --literal-pathspecs status --porcelain=v1 --no-renames -uall \
                     -- "$rel" ".loom-project/$dir/$name")"; then
                     warn "Could not check dirty migration paths for $rel; left in place."
                     continue
@@ -3469,7 +3497,7 @@ migrate_repo_owned_to_project() {
             # A tracked source needs a stageable replacement. An ignored
             # local source must never become a candidate for staging.
             tracked=0
-            if git -C "$WRITE_ROOT" --literal-pathspecs ls-files --error-unmatch -- "$rel" >/dev/null 2>&1; then
+            if consumer_checkout_git "$WRITE_ROOT" --literal-pathspecs ls-files --error-unmatch -- "$rel" >/dev/null 2>&1; then
                 tracked=1
                 ignore_path=".loom-project/$dir/$name"
                 ignore_reason="Git ignored destination $ignore_path; kept tracked source"
@@ -3484,7 +3512,7 @@ migrate_repo_owned_to_project() {
             # Check what Git and the filesystem see in each receiving checkout.
             for root in "${reference_roots[@]}"; do
                 ignore_rc=0
-                git -C "$root" check-ignore -q -- "$ignore_path" || ignore_rc=$?
+                consumer_checkout_git "$root" check-ignore -q -- "$ignore_path" || ignore_rc=$?
                 case "$ignore_rc" in
                     0) note "  skipped   $rel ($ignore_reason in $root)"; continue 2 ;;
                     1) ;;
@@ -3533,7 +3561,7 @@ migrate_repo_owned_to_project() {
                     [[ -L "$root/$link" && "$root/$link" -ef "$root/$rel" ]] || continue
                     note "  skipped   $rel (symlink $link points at it — left in place)"
                     continue 3
-                done < <(git -C "$root" ls-files -z --cached --others --exclude-standard 2>/dev/null)
+                done < <(consumer_checkout_git "$root" ls-files -z --cached --others --exclude-standard 2>/dev/null)
                 if ! links="$(migration_role_links "$root" "$rel")"; then
                     warn "Could not check Markdown links in $root; kept $rel."
                     continue 2
@@ -4120,7 +4148,7 @@ ensure_agents_hooks_json() {
     if [[ -L "$hooks_dir" || -L "$hooks_json" ]]; then
         return 0
     fi
-    if git -C "$WRITE_ROOT" check-ignore -q -- ".agents/hooks.json" 2>/dev/null; then
+    if consumer_checkout_git "$WRITE_ROOT" check-ignore -q -- ".agents/hooks.json" 2>/dev/null; then
         return 0
     fi
     if [[ -e "$hooks_dir" && ! -d "$hooks_dir" ]]; then
@@ -4179,7 +4207,7 @@ ensure_agents_hooks_json() {
     # The recipe stages the whole file. A dirty input may contain the repo's
     # own pending hook edits, even when the writer only changes loom-guards.
     local prior_status
-    prior_status="$(git -C "$WRITE_ROOT" status --porcelain=v1 --untracked-files=all -- .agents/hooks.json 2>/dev/null)" || prior_status=unknown
+    prior_status="$(consumer_checkout_git "$WRITE_ROOT" status --porcelain=v1 --untracked-files=all -- .agents/hooks.json 2>/dev/null)" || prior_status=unknown
 
     # A new file is published by rename. Copying into an existing co-owned
     # file preserves its permissions, including a read-only owner's choice.
@@ -4188,7 +4216,7 @@ ensure_agents_hooks_json() {
         && { [[ "$action" == update ]] || chmod 0644 "$STAGED_TMP"; } \
         && "$install_cmd" "$STAGED_TMP" "$hooks_json"; then
         if [[ -z "$prior_status" ]]; then
-            RESYNC_AGENTS_HOOKS_BLOB="$(git -C "$WRITE_ROOT" hash-object --no-filters -- "$hooks_json" 2>/dev/null)" || RESYNC_AGENTS_HOOKS_BLOB=""
+            RESYNC_AGENTS_HOOKS_BLOB="$(consumer_checkout_git "$WRITE_ROOT" hash-object --no-filters -- "$hooks_json" 2>/dev/null)" || RESYNC_AGENTS_HOOKS_BLOB=""
         fi
         note "  ${GREEN}${action}d${NC}   .agents/hooks.json ($detail)"
         N_UPDATED=$((N_UPDATED + 1))
@@ -4270,7 +4298,7 @@ restamp_metadata() {
     # the provenance contract (`marker.rs::prompts_field`, which reports a
     # non-40-hex value as `unknown`) already requires. Readers that want a
     # short form abbreviate at display time.
-    commit="$(git -C "$SOURCE_ROOT" rev-parse HEAD 2>/dev/null || echo "unknown")"
+    commit="$(checkout_git "$SOURCE_ROOT" rev-parse HEAD 2>/dev/null || echo "unknown")"
     [[ -n "$commit" ]] || commit="unknown"
 
     # #9613: NEVER write the literal "unknown" into this tracked file. A
@@ -4287,7 +4315,7 @@ restamp_metadata() {
         warn "Skipped the install-metadata.json re-stamp: the resolved source has no usable version/commit metadata, and writing \"unknown\" into a tracked file is worse than leaving the previous stamp (#9613)."
         warn "  source          : $SOURCE_ROOT"
         warn "  package.json    : $([[ -f "$SOURCE_ROOT/package.json" ]] && echo present || echo MISSING) (loom_version would be: $version)"
-        warn "  git metadata    : $(git -C "$SOURCE_ROOT" rev-parse --git-dir >/dev/null 2>&1 && echo present || echo MISSING) (loom_commit would be: $commit)"
+        warn "  git metadata    : $(checkout_git "$SOURCE_ROOT" rev-parse --git-dir >/dev/null 2>&1 && echo present || echo MISSING) (loom_commit would be: $commit)"
         warn "  install-metadata.json was left unchanged. Point .loom/loom-source-path at a real Loom checkout (a full clone, not a copied defaults/ tree) and re-run to refresh the stamp."
         return 0
     fi
@@ -4304,7 +4332,7 @@ restamp_metadata() {
     # rather than stamping an empty one into this tracked file.
     local keep_remote=0
     if declare -F normalize_source_remote >/dev/null 2>&1; then
-        remote="$(normalize_source_remote "$(git -C "$SOURCE_ROOT" remote get-url origin 2>/dev/null || true)")"
+        remote="$(normalize_source_remote "$(checkout_git "$SOURCE_ROOT" remote get-url origin 2>/dev/null || true)")"
     else
         # Leave the parsed JSON field untouched in both writers below; a
         # line-oriented sed cannot read a value on the line after its key.
@@ -4520,12 +4548,12 @@ ensure_install_metadata_merge_driver() {
     fi
 
     local current
-    current="$(git -C "$WRITE_ROOT" config --get merge.ours.driver 2>/dev/null || true)"
+    current="$(consumer_checkout_git "$WRITE_ROOT" config --get merge.ours.driver 2>/dev/null || true)"
     if [[ "$current" != "true" ]]; then
         if [[ "$DRY_RUN" -eq 1 ]]; then
             note "  ${BOLD}would set${NC} local git config merge.ours.driver=true"
         else
-            git -C "$WRITE_ROOT" config merge.ours.driver true 2>/dev/null || true
+            consumer_checkout_git "$WRITE_ROOT" config merge.ours.driver true 2>/dev/null || true
             changed=1
         fi
     fi
@@ -4698,7 +4726,7 @@ _gitignore_warn_if_stale() {
 
     if _gitignore_restore_managed_block "$block" "${expected[@]}"; then
         warn "  ${GREEN}restored${NC} the missing pattern(s) and dropped the extra ones directly from $post_init so the regression cannot land (#5991, #11323)."
-    elif git -C "$WRITE_ROOT" checkout -- .gitignore 2>/dev/null; then
+    elif consumer_checkout_git "$WRITE_ROOT" checkout -- .gitignore 2>/dev/null; then
         warn "  Could not rewrite the block in place — ${GREEN}reverted${NC} .gitignore to its last-committed state instead (#5991)."
     else
         warn "  ${RED}Could not restore or revert .gitignore${NC} — the regressed rewrite is still in place; fix manually before committing (#5991)."
@@ -4788,7 +4816,7 @@ refresh_gitignore_block
 audit_untracked_loom_paths() {
     [[ -d "$WRITE_ROOT/.loom" ]] || return 0
     local out
-    out="$(git -C "$WRITE_ROOT" status --porcelain -- .loom/ 2>/dev/null | sed -n 's/^?? //p')"
+    out="$(consumer_checkout_git "$WRITE_ROOT" status --porcelain -- .loom/ 2>/dev/null | sed -n 's/^?? //p')"
     [[ -z "$out" ]] && return 0
 
     # Classify every path up front -- each one lands in exactly one bucket --
@@ -5174,7 +5202,7 @@ collect_resync_dirt() {
     while IFS= read -r -d '' line; do
         [[ -n "$line" ]] || { err "Could not inventory the resync worktree."; exit 1; }
         status_records+=("$line")
-    done < <(git -C "$WRITE_ROOT" status --porcelain=v1 --no-renames -z -uall || printf '\0')
+    done < <(consumer_checkout_git "$WRITE_ROOT" status --porcelain=v1 --no-renames -z -uall || printf '\0')
     [[ "${#status_records[@]}" -gt 0 ]] || return 0
 
     # Classify checkout-hook dirt and pinned files in one pass. Bash 3.2 has
@@ -5230,7 +5258,7 @@ collect_resync_dirt() {
             .agents/hooks.json)
                 if [[ -n "$RESYNC_AGENTS_HOOKS_BLOB" && -f "$WRITE_ROOT/$path" \
                     && ! -L "$WRITE_ROOT/.agents" && ! -L "$WRITE_ROOT/$path" \
-                    && "$(git -C "$WRITE_ROOT" hash-object --no-filters -- "$path" 2>/dev/null)" == "$RESYNC_AGENTS_HOOKS_BLOB" ]]; then
+                    && "$(consumer_checkout_git "$WRITE_ROOT" hash-object --no-filters -- "$path" 2>/dev/null)" == "$RESYNC_AGENTS_HOOKS_BLOB" ]]; then
                     RESYNC_DIRT_PATHS+=("$path")
                 else
                     RESYNC_FOREIGN_DIRT=1
@@ -5369,7 +5397,7 @@ print_output_mode_next_steps() {
     # An ordinary git commit includes everything already in the index. A
     # checkout hook may have staged consumer files, even an earlier version
     # of a file resync subsequently updated. Leave the index for inspection.
-    if ! git -C "$OUTPUT_DIR" diff --cached --quiet --no-ext-diff --ignore-submodules=none HEAD --; then
+    if ! consumer_checkout_git "$OUTPUT_DIR" diff --cached --quiet --no-ext-diff --ignore-submodules=none HEAD --; then
         warn "Commit recipe withheld. Review the staging worktree's existing index and working tree:"
         printf '    git -C %q diff --cached\n    git -C %q diff\n' "$OUTPUT_DIR" "$OUTPUT_DIR"
         return 0

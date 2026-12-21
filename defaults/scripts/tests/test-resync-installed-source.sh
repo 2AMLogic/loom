@@ -676,6 +676,83 @@ else
 fi
 drop_staging "$STAGING14"
 
+echo ""
+echo "Test group 19: the source has its own Git context in a spawned agent (#17583)"
+# The daemon pins Git to the invoking consumer worktree, including when the
+# script addresses another repository with -C. An alternate index can also
+# contain entries unrelated to the source, even at the same relative path.
+CONSUMER_INDEX="$WORKDIR/consumer-index"
+cp "$(git -C "$WT" rev-parse --path-format=absolute --git-path index)" "$CONSUMER_INDEX" || exit 1
+GIT_INDEX_FILE="$CONSUMER_INDEX" git -C "$WT" update-index --add --cacheinfo \
+    "100644,$(git -C "$WT" rev-parse HEAD:feature-file.txt),defaults/.agents/skills/loom-foo/references/untracked.md" || exit 1
+CONSUMER_INDEX_TREE="$(GIT_INDEX_FILE="$CONSUMER_INDEX" git -C "$WT" write-tree)" || exit 1
+STAGING15="$WORKDIR/staging15"
+for context in launcher alternate-index; do
+    if [[ "$context" == launcher ]]; then
+        git_env=(GIT_DIR="$WT/.git" GIT_WORK_TREE="$WT")
+    else
+        git_env=(GIT_INDEX_FILE="$CONSUMER_INDEX")
+    fi
+    OUT="$(cd "$WT" && env "${git_env[@]}" bash "$SCRIPT" --output "$STAGING15" --source "$DIRTY" --dry-run 2>&1)"
+    RC=$?
+    if [[ $RC -eq 2 && "$OUT" == *"would create agents-skills/loom-foo/SKILL.md"* \
+        && "$OUT" == *"would create agents-skills/loom-foo/references/shipped.md"* \
+        && "$OUT" != *untracked.md* && "$OUT" != *ignored.md* && ! -e "$STAGING15" ]]; then
+        pass "(#17583) the foreign source preview uses its own index ($context)"
+    else
+        fail "(#17583) the consumer Git context redirected the source preview ($context, rc=$RC); out=$OUT"
+    fi
+    drop_staging "$STAGING15"
+done
+
+# The vendored source's resync script is staged for deletion in the primary
+# consumer index (group 17). The invoking worktree has a different index.
+OUT="$(cd "$WT" && GIT_DIR="$WT/.git" GIT_WORK_TREE="$WT" GIT_INDEX_FILE="$CONSUMER_INDEX" \
+    bash "$SCRIPT" --output "$STAGING15" --source "$VENDORED" --dry-run 2>&1)"
+RC=$?
+if [[ $RC -eq 2 && "$OUT" == *"would create agents-skills/loom-foo/SKILL.md"* \
+    && "$OUT" != *untracked.md* && "$OUT" != *ignored.md* && ! -e "$STAGING15" ]]; then
+    pass "(#17583) vendored-source detection uses the enclosing checkout's own index"
+else
+    fail "(#17583) the consumer Git context changed vendored-source detection (rc=$RC); out=$OUT"
+fi
+drop_staging "$STAGING15"
+
+# The ignored release directory from group 16 is also below the primary.
+# It has no tracked anchor and remains a release under the launcher pin.
+OUT="$(cd "$WT" && GIT_DIR="$WT/.git" GIT_WORK_TREE="$WT" \
+    bash "$SCRIPT" --output "$STAGING15" --source "$RELEASE/" --dry-run 2>&1)"
+RC=$?
+if [[ $RC -eq 2 && "$OUT" == *"would create agents-skills/loom-foo/SKILL.md"* \
+    && "$OUT" == *"would create agents-skills/loom-foo/references/untracked.md"* \
+    && ! -e "$STAGING15" ]]; then
+    pass "(#17583) an unpacked release still previews its files under the launcher pin"
+else
+    fail "(#17583) the consumer Git context changed release detection (rc=$RC); out=$OUT"
+fi
+drop_staging "$STAGING15"
+
+OUT="$(cd "$WT" && GIT_DIR="$WT/.git" GIT_WORK_TREE="$WT" GIT_INDEX_FILE="$CONSUMER_INDEX" \
+    bash "$SCRIPT" --output "$STAGING15" --source "$DIRTY" 2>&1)"
+RC=$?
+RECIPE="$(grep -E '^ *git --literal-pathspecs add -- ' <<<"$OUT" | head -1)"
+if [[ $RC -eq 0 && -n "$RECIPE" && "$(git -C "$STAGING15" rev-parse HEAD)" == "$WT_HEAD" ]] \
+    && cmp -s "$DIRTY/defaults/.agents/skills/loom-foo/SKILL.md" "$STAGING15/.agents/skills/loom-foo/SKILL.md" \
+    && cmp -s "$DIRTY/defaults/.agents/skills/loom-foo/references/shipped.md" "$STAGING15/.agents/skills/loom-foo/references/shipped.md" \
+    && [[ ! -e "$STAGING15/.agents/skills/loom-foo/references/untracked.md" && ! -e "$STAGING15/.agents/skills/repo" ]] \
+    && grep -qF "\"loom_commit\": \"$(git -C "$DIRTY" rev-parse HEAD)\"" "$STAGING15/.loom/install-metadata.json" \
+    && [[ "$RECIPE" != *untracked.md* && "$RECIPE" != *ignored.md* ]] \
+    && (cd "$STAGING15" && eval "$RECIPE") \
+    && cmp -s <(git -C "$STAGING15" diff --cached --name-only -z -- .agents) \
+              <(printf '%s\0' .agents/skills/loom-foo/SKILL.md .agents/skills/loom-foo/references/shipped.md) \
+    && [[ "$(GIT_INDEX_FILE="$CONSUMER_INDEX" git -C "$WT" write-tree)" == "$CONSUMER_INDEX_TREE" ]] \
+    && [[ -z "$(git -C "$WT" status --porcelain)" ]]; then
+    pass "(#17583) pinned apply stages only source-tracked skills on the invoking HEAD"
+else
+    fail "(#17583) pinned apply used the wrong source or staging index (rc=$RC); out=$OUT"
+fi
+drop_staging "$STAGING15"
+
 # --- summary -----------------------------------------------------------------
 echo ""
 echo "========================================"
