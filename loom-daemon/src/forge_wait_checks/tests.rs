@@ -1558,6 +1558,47 @@ fn a_newer_jobless_startup_failure_does_not_pin_a_green_head_red() {
     }
 }
 
+/// #17279's waiver needs a decisive verdict row: run A concluded `success`
+/// but its only row is `skipped`, `neutral` or `cancelled`, and run B is a
+/// newer jobless `startup_failure`. No run of the workflow reported a
+/// decisive result about the commit, so the head is RED (as on `main`),
+/// never GREEN — the #17354 class reached through the age waiver.
+#[test]
+fn a_jobless_failure_beside_a_twin_with_no_verdict_row_is_red() {
+    for only in ["skipped", "neutral", "cancelled"] {
+        let f = Forge::new();
+        let mut job = run("Job", "completed", Some(only));
+        job["check_suite"] = json!({"id": 2});
+        f.runs(SHA, &[job]);
+        let mut a = wrun(200, 2, "completed", Some("success"));
+        a["created_at"] = json!("2026-12-07T19:00:00Z");
+        let mut b = wrun(201, 9, "completed", Some("startup_failure"));
+        b["created_at"] = json!("2026-12-07T20:00:00Z");
+        f.serve(&actions_runs_url(SHA), &json!({"total_count": 2, "workflow_runs": [a, b]}));
+        let o = go(&f, Selector::Pr(42), &opts(0), &mut FakeClock::new());
+        assert_eq!(o.sentinel(), format!("LOOM-CHECKS-RED {SHA} Daemon Checks"), "{only}");
+    }
+}
+
+/// The same shape with the twin's only row still queued: never GREEN — the
+/// wait holds on the unsettled row (PENDING), so a zero deadline ends
+/// `TIMEOUT` on it.
+#[test]
+fn a_jobless_failure_beside_a_twin_whose_row_is_queued_is_not_green() {
+    let f = Forge::new();
+    let mut job = run("Job", "queued", None);
+    job["check_suite"] = json!({"id": 2});
+    f.runs(SHA, &[job]);
+    let mut a = wrun(200, 2, "completed", Some("success"));
+    a["created_at"] = json!("2026-12-07T19:00:00Z");
+    let mut b = wrun(201, 9, "completed", Some("startup_failure"));
+    b["created_at"] = json!("2026-12-07T20:00:00Z");
+    f.serve(&actions_runs_url(SHA), &json!({"total_count": 2, "workflow_runs": [a, b]}));
+    let o = go(&f, Selector::Pr(42), &opts(0), &mut FakeClock::new());
+    assert_ne!(o, Outcome::Green { sha: SHA.into() });
+    assert_eq!(o.sentinel(), format!("LOOM-CHECKS-TIMEOUT {SHA} Job"));
+}
+
 /// #17279's fail direction: when EVERY run of the group died at startup (a
 /// broken workflow file fails both one-push twins the same way), neither
 /// reported anything, so neither may supersede the other. The workflow's

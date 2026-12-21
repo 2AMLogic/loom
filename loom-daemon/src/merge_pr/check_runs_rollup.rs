@@ -189,7 +189,8 @@ pub fn check_suite_id(row: &Value) -> Option<u64> {
 /// superseded suites of [`super::superseded_runs::superseded_suites`] are
 /// excluded — a run a newer verdict replaced is not this commit's verdict
 /// either, nor is a failed run that started no job while a twin in its group
-/// that owns a row ran to completion (#17279). `rows`, the head's check-run
+/// that owns a decisive verdict row (#17354's verdict row — settled, neither
+/// `skipped` nor `cancelled` — and not `neutral`) ran to completion (#17279). `rows`, the head's check-run
 /// rows, tell the two apart. A later `skipped` run is no verdict and replaces
 /// nothing (#17354), nor does a failed run that started no job, so a failed
 /// run either follows stays listed.

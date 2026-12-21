@@ -483,6 +483,36 @@ fn a_jobless_failure_beside_a_failed_twin_with_jobs_stays_red() {
 }
 
 #[test]
+fn a_twin_with_no_decisive_verdict_row_vouches_for_no_jobless_failure() {
+    // The Judge's counterexample on #17292: run A concluded `success` but its
+    // only row is `skipped` (or `neutral`, `cancelled`, or still queued); run
+    // B is a newer jobless `startup_failure`. No run of the workflow reported
+    // a decisive result about the commit, so A may not waive the age rule for
+    // B: B stays this head's verdict and the fold reports it RED.
+    let only_rows = [
+        row("Job", "skipped", 2),
+        row("Job", "neutral", 2),
+        row("Job", "cancelled", 2),
+        json!({"name": "Job", "status": "queued", "conclusion": null,
+               "check_suite": {"id": 2}}),
+    ];
+    for only in only_rows {
+        let rows = vec![only.clone()];
+        let p = runs(vec![
+            wrun(200, 7, 2, "2026-12-07T19:00:00Z", "completed", Some("success")),
+            wrun(201, 7, 9, "2026-12-07T20:00:00Z", "completed", Some("startup_failure")),
+        ]);
+        let s = superseded_suites(&p, SHA, &rows).unwrap();
+        assert!(!s.contains_key(&9), "{only}: {s:?}");
+        let failed: Vec<u64> = failed_runs(&p, SHA, &rows)
+            .iter()
+            .map(|(s, _)| *s)
+            .collect();
+        assert_eq!(failed, vec![9], "{only}");
+    }
+}
+
+#[test]
 fn a_jobless_failure_supersedes_no_run_it_is_newer_than() {
     // An older twin that ran and passed is not replaced by a newer run that
     // started no job: the jobless run is the superseded one, never the

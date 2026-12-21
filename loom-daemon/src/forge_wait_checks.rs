@@ -697,8 +697,8 @@ fn drop_superseded_twins(reads: &mut GhReads, sha: &str, runs: &mut serde_json::
 /// the superseded suites of
 /// [`crate::merge_pr::superseded_runs::superseded_suites`] are excluded —
 /// a run a newer verdict replaced is not this commit's verdict either, nor
-/// is a failed run that started no job while a twin in its group ran to
-/// completion (#17279): a re-run keeps `created_at`, so age alone let a
+/// is a failed run that started no job while a twin in its group that owns a
+/// verdict row ran to completion (#17279): a re-run keeps `created_at`, so age alone let a
 /// newer zero-job `startup_failure` outrank the live run for good.
 fn vanished_failed_workflows(
     payload: &serde_json::Value,
