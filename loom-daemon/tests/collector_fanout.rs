@@ -282,6 +282,25 @@ const SESSION_OUTPUT_URL_FIXTURE: &[(&str, &str)] = &[
         "x postgres://u:pw123456@db.example.com/db y",
         "x postgres://u:[REDACTED:url-userinfo]@db.example.com/db y",
     ),
+    // #17544: the password holds a literal `@`. It is replaced in full and
+    // the host after the LAST `@` survives. Stopping at the first one left
+    // `KE` behind, or let `email` take `KE@db.example.com` for an address.
+    (
+        "x postgres://u:FA@KE@localhost:5432/db y",
+        "x postgres://u:[REDACTED:url-userinfo]@localhost:5432/db y",
+    ),
+    (
+        "x postgres://u:FA@KE@localhost/db y",
+        "x postgres://u:[REDACTED:url-userinfo]@localhost/db y",
+    ),
+    (
+        "x postgres://u:FA@KE@db.example.com:5432/db y",
+        "x postgres://u:[REDACTED:url-userinfo]@db.example.com:5432/db y",
+    ),
+    (
+        "x postgres://u:FA@KE@db.example.com/db y",
+        "x postgres://u:[REDACTED:url-userinfo]@db.example.com/db y",
+    ),
     (
         "mail someone@example.com or read postgres://localhost:5432/db",
         "mail [REDACTED:email] or read postgres://localhost:5432/db",
@@ -819,10 +838,10 @@ fn gateway_scrubs_exactly_the_declared_session_output_classes() {
     assert!(scrub < privacy, "the scrub stage must precede transform/privacy: {pipeline}");
 }
 
-/// Issue #17521, no Docker: the producer half of the URL-password contract,
-/// on the same fixture the gateway test below sends. The producer must turn
-/// each raw body into the expected one, and must leave an expected body
-/// alone — that is what a body from this producer then looks like at the
+/// Issue #17521 and #17544, no Docker: the producer half of the URL-password
+/// contract, on the same fixture the gateway test below sends. The producer
+/// must turn each raw body into the expected one, and must leave an expected
+/// body alone — that is what a body from this producer then looks like at the
 /// gateway, which re-scrubs it.
 #[test]
 fn session_output_url_passwords_are_scrubbed_by_the_producer() {
@@ -834,12 +853,13 @@ fn session_output_url_passwords_are_scrubbed_by_the_producer() {
     }
 }
 
-/// Issue #17521, the half that needs a real Collector: a **raw** synthetic
-/// `session.output` body — one no producer has scrubbed — must leave the
-/// gateway's `transform/session_output_redaction` stage with the URL password
+/// Issue #17521 and #17544, the half that needs a real Collector: a **raw**
+/// synthetic `session.output` body — one no producer has scrubbed — must leave
+/// the gateway's `transform/session_output_redaction` stage with the URL password
 /// replaced by its `[REDACTED:url-userinfo]` marker and the scheme, host,
 /// port, path and surrounding text intact, on a single-label host and on a
-/// dotted one. A body the producer already scrubbed must arrive byte-identical
+/// dotted one, with a password holding a literal `@` included. A body the
+/// producer already scrubbed must arrive byte-identical
 /// at **both** sinks: the gateway re-scrubs, it never rewrites a second time.
 ///
 /// The parity test above compares class names and order only. This is what
@@ -892,6 +912,10 @@ fn session_output_url_passwords_are_scrubbed_at_the_gateway() {
         assert!(
             !data.contains("pw123456"),
             "{sink}: a URL password survived the gateway: {data}"
+        );
+        assert!(
+            !data.contains("FA@KE"),
+            "{sink}: the part of a URL password after its `@` survived the gateway: {data}"
         );
         for (index, (_, expected)) in SESSION_OUTPUT_URL_FIXTURE.iter().enumerate() {
             for source in ["raw", "producer"] {

@@ -1,4 +1,4 @@
-//! Producer-edge redaction for `session.output` (#9764) — **redaction v2**.
+//! Producer-edge redaction for `session.output` (#9764) — **redaction v3**.
 //!
 //! # Why the producer, when `ci.job.log` redacts at the gateway
 //!
@@ -32,7 +32,7 @@ use regex::Regex;
 /// ([`SessionOutputRecord::redaction`](super::SessionOutputRecord::redaction)).
 /// Bump this whenever a class is added or changed, so a consumer can tell
 /// which rows were produced under which policy.
-pub const POLICY: &str = "producer/v2";
+pub const POLICY: &str = "producer/v3";
 
 /// One redaction class and its replacement, which may preserve captured text.
 /// Reapplying the classes to their output must leave it unchanged.
@@ -82,8 +82,14 @@ fn classes() -> &'static [Class] {
             // token within the username with a marker that contains a colon.
             // Preserve it as part of the username. Replacing an already
             // masked password writes the same marker on a second pass.
+            // The password may hold a literal `@` (#17544). Its class admits
+            // `@` and is greedy, so the match runs to the *last* `@` of the
+            // authority — where a URL parser ends the userinfo — and the host
+            // after it is left alone. Stopping at the first `@` exported `KE`
+            // of `u:FA@KE@localhost`, or let `email` take `KE@db.example.com`
+            // for an address, host included.
             (
-                r#"(?i)([a-z][a-z0-9+.-]*://(?:[^\s/:@?#"<>\[\]]|\[REDACTED:[a-z0-9-]+\])*:)[^\s/@?#"<>]+@"#,
+                r#"(?i)([a-z][a-z0-9+.-]*://(?:[^\s/:@?#"<>\[\]]|\[REDACTED:[a-z0-9-]+\])*:)[^\s/?#"<>]+@"#,
                 "${1}[REDACTED:url-userinfo]@",
             ),
             (r"(?i)bearer\s+[A-Za-z0-9._~+/-]{16,}=*", "[REDACTED:bearer-token]"),
@@ -216,8 +222,9 @@ mod tests {
     #[test]
     fn the_policy_stamp_is_pinned_as_a_literal() {
         // The stamp is what a consumer keys on, so it moves only through a
-        // deliberate edit here — `producer/v2` added `url-userinfo` (#17521).
-        assert_eq!(POLICY, "producer/v2");
+        // deliberate edit here — `producer/v2` added `url-userinfo` (#17521),
+        // `producer/v3` redacts a password through its last `@` (#17544).
+        assert_eq!(POLICY, "producer/v3");
     }
 
     #[test]
@@ -249,6 +256,7 @@ mod tests {
             ("password: hunter2hunter2", "[REDACTED:credential]"),
             ("someone@example.com", "[REDACTED:email]"),
             ("postgres://u:pw123456@localhost:5432/db", "[REDACTED:url-userinfo]"),
+            ("postgres://u:FA@KE@db.example.com:5432/db", "[REDACTED:url-userinfo]"),
         ] {
             let body = format!("I ran the command and got {secret} back");
             let scrubbed = scrub(&body);
@@ -328,6 +336,29 @@ mod tests {
         assert_eq!(
             scrub("set MONGODB_URI=mongodb+srv://app:s3cret@[::1]:27017/db?tls=true now"),
             "set MONGODB_URI=mongodb+srv://app:[REDACTED:url-userinfo]@[::1]:27017/db?tls=true now"
+        );
+    }
+
+    #[test]
+    fn a_url_password_holding_an_at_sign_is_redacted_in_full() {
+        // #17544. The first `@` of the password used to end the match, so
+        // `KE` survived on a single-label host and took the host with it
+        // under the email marker on a dotted one. The password runs to the
+        // last `@` of the authority now, and a second pass changes nothing.
+        for url in [
+            "postgres://u:FA@KE@localhost:5432/db",
+            "postgres://u:FA@KE@localhost/db",
+            "postgres://u:FA@KE@db.example.com:5432/db",
+            "postgres://u:FA@KE@db.example.com/db",
+        ] {
+            let expected = url.replace("FA@KE", "[REDACTED:url-userinfo]");
+            assert_eq!(scrub(&format!("x {url} y")), format!("x {expected} y"));
+            assert_eq!(scrub(&expected), expected);
+        }
+        // More than one `@`, and a host in IPv6 brackets after them.
+        assert_eq!(
+            scrub("postgres://u:FA@KE@PW@[::1]:5432/db"),
+            "postgres://u:[REDACTED:url-userinfo]@[::1]:5432/db"
         );
     }
 
