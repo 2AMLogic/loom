@@ -102,19 +102,22 @@ show_help() {
 #
 # Instruction-shaped fragments, matched case-insensitively against ONE
 # acceptance-criterion item (the bullet plus its wrapped continuation lines,
-# joined and whitespace-normalized) with a LEADING word boundary: start of item
-# or any non-[a-z0-9] character -- the item is already lowercased, and no
+# joined and whitespace-normalized) with a word boundary on BOTH sides: start
+# of item or any non-[a-z0-9] character before the phrase, and end of item or
+# any non-[a-z0-9] character after it -- the item is already lowercased, and no
 # phrase contains regex metacharacters. So "reproduction run" / "preproduction
-# run" do NOT match 'production run', while "production run" at item start,
-# "Production run:" and "(production run)" still do (#13900). `_` is a boundary
+# run" do NOT match 'production run' (#13900), and neither does the phrase
+# inside a longer word -- "Production runtime", "the real runner" (#17510) --
+# while "production run" at item start, "Production run:" and "(production
+# run)" still do. The one accepted extension past the phrase is an explicit
+# plural: the final word may carry a trailing `s` (`next runs`, `real pages`,
+# `on real runs`), reported under the singular phrase. `_` is a boundary
 # character, not an excluded one: a phrase in underscore emphasis (`_next
 # run_`) matches (#14004), and so does one after a snake_case identifier
-# (`nightly_live run` -- accepted edge, #14004). Deliberately NO
-# trailing boundary: a trailing boundary would stop `real pages` / `next runs`
-# matching, narrowing the vocabulary. Grouped by the three failure shapes #6883
-# names; the groups are documentation only -- matching iterates the array in
-# declared order so the reported phrase is deterministic for a criterion that
-# matches more than one.
+# (`nightly_live run` -- accepted edge, #14004). Grouped by the three failure
+# shapes #6883 names; the groups are documentation only -- matching iterates
+# the array in declared order so the reported phrase is deterministic for a
+# criterion that matches more than one.
 #
 # DELIBERATELY EXCLUDED bare words, and why: `live` ("live reload"), `real`
 # ("real-world example"), `run` ("run the test suite"), `verify` ("verify the
@@ -155,17 +158,23 @@ OUT_OF_BAND_PHRASES=(
     'manually confirm'
 )
 
-# TWO whole-item exemptions from that vocabulary, both the `out-of-band: none`
-# DECLARATION: an item that states the absence of out-of-band checks and is
+# Whole-item exemptions from that vocabulary: the `out-of-band` ABSENCE
+# DECLARATIONS. An item that states the absence of out-of-band checks is
 # classified CI-checkable. Each is applied to the item's entire text -- after
 # bullet/checkbox stripping, case-folding and removing ` * _ emphasis
 # characters -- and each is anchored and whole-item on purpose: any additional
-# text in the same item, and any other phrasing of "none", still goes through
-# the vocabulary unchanged.
+# text in the same item, and any other phrasing, still goes through the
+# vocabulary unchanged.
+#
+# The absence term (AC_ABSENCE_TERM, #17510) is `none`, `n/a` or
+# `not applicable` -- three spellings of "there is no out-of-band step", each of
+# which held a merged issue open for saying so.
 #
 # - OUT_OF_BAND_NONE_RE (#16385): the declaration with its clause,
 #   `out-of-band: none; all criteria are ci-checkable` (optional `,`/`.`/`;`
-#   after `none`, optional trailing `.`). Without it the group-4 phrase
+#   after the term, optional trailing `.`), optionally extended by the one
+#   clause that leaves it a statement of absence, `or reproducible with the
+#   command in the issue` (#17510). Without it the group-4 phrase
 #   `out-of-band` matched, and Champion held the close on a fully CI-verified
 #   issue (kicad-tools #10971).
 # - OUT_OF_BAND_NONE_BARE_RE (#16871): the declaration on its own,
@@ -174,22 +183,85 @@ OUT_OF_BAND_PHRASES=(
 #   `out-of-band`, and sixteen merged klayout-tools issues were held open and
 #   sent to `loom:operator` for a step nobody needed to perform
 #   (klayout-tools #9102).
-OUT_OF_BAND_NONE_RE='^out-of-band:[[:space:]]*none([,.;][[:space:]]*|[[:space:]]+)all[[:space:]]+criteria[[:space:]]+are[[:space:]]+ci-checkable\.?$'
-OUT_OF_BAND_NONE_BARE_RE='^out-of-band:[[:space:]]*none[,.;]?$'
+AC_ABSENCE_TERM='(none|n/a|not applicable)'
+OUT_OF_BAND_NONE_RE="^out-of-band:[[:space:]]*${AC_ABSENCE_TERM}([,.;][[:space:]]*|[[:space:]]+)all[[:space:]]+criteria[[:space:]]+are[[:space:]]+ci-checkable([[:space:]]+or[[:space:]]+reproducible[[:space:]]+with[[:space:]]+the[[:space:]]+command[[:space:]]+in[[:space:]]+the[[:space:]]+issue)?\.?$"
+OUT_OF_BAND_NONE_BARE_RE="^out-of-band:[[:space:]]*${AC_ABSENCE_TERM}[,.;]?$"
+
+# ---- contextual exemptions (extracted by tests) ----
+#
+# Two shapes in which a vocabulary phrase is a MENTION, not the means of
+# verification (#17510). Unlike the declarations these apply to the phrase
+# OCCURRENCE, not the whole item: the recognized span is blanked in a scratch
+# copy of the lowercased item and the vocabulary then runs over what remains,
+# so a second, genuine instruction elsewhere in the same item still holds.
+# Both are deliberately narrow. An occurrence a shape does not recognize is
+# left in place and holds -- the cheap error direction.
+#
+# - AC_REPORTED_WORDING_RE: the wording of a documentation or message change
+#   that an item REPORTS -- `<doc> (is|are) updated to say <wording>` -- where
+#   the wording merely mentions a run ("... are updated to say the scheduled
+#   run proposes manifest changes as a PR", klayout-tools #7882). The report
+#   verb must directly follow the change verb, and the blanked span runs to the
+#   `,` / `;` / `.` that closes the reported clause; wording past that boundary
+#   is the criterion's own.
+# - AC_BEHAVIOUR_RE: a behavioural assertion in the third person -- `<code>
+#   posts|emits|opens|... <object of at most four words> on|in|for|... <bare
+#   plural run phrase>` (real / scheduled / cron / live / production). A BARE
+#   PLURAL names a class of runs, not a specific one to observe ("... and
+#   posts the audit comment on real runs", loom #17273: "real" meant
+#   not-a-dry-run); `the next real run` keeps a determiner and holds. Only the
+#   verb's s-form qualifies -- `post the audit comment on real runs` is an
+#   instruction to a person.
+# - AC_INSTRUCTION_CUE_RE: the behavioural shape is skipped entirely when the
+#   item's prose (code spans removed) carries a verification-instruction or
+#   manual-step cue. "Confirm the tool posts the audit comment on real runs" is
+#   ambiguous, and ambiguous holds.
+AC_REPORTED_WORDING_RE='(^|[^a-z0-9])(updat|chang|reword|rewrit|edit|revis|correct|clarif)(ed|es|en|s|d) (to say|to read|saying|to state|to describe)[^,.;]*'
+AC_BEHAVIOUR_RE='(^|[^a-z0-9])((posts|emits|writes|opens|creates|adds|marks|labels|skips|drops|returns|reports|rejects|accepts|applies|updates|includes|excludes|proposes|produces|generates|sends|records|sets|clears|removes|deletes|queues|publishes|uploads|links|closes|reopens|merges|pushes|commits|attaches|logs|prints|exposes|archives|renames|rewrites|stores|strips) [a-z0-9-]+( [a-z0-9-]+){0,3} (on|in|during|for|from|with|without|across|per|via|under|upon) )(real|scheduled|cron|live|production) runs([^a-z0-9]|$)'
+AC_INSTRUCTION_CUE_RE='(^|[^a-z0-9])(confirm(s|ed|ing)?|verif(y|ies|ied|ying)|validate(s|d)?|check(s|ed|ing)?|ensure(s|d)?|observe(s|d)?|watch(es|ed)?|witness(es|ed)?|prove(s|n)?|demonstrat(e|es|ed|ing)|reproduc(e|es|ed|ing)|manual(ly)?|by hand|operator|human|after merge|post-merge|once merged|following merge|attest(s|ed)?|sign[- ]off)([^a-z0-9]|$)'
+
+# Blank the reported-wording spans in a lowercased item. sed swaps each matched
+# span for one space, so the words either side stay separated.
+_ac_blank_reported_wording() {
+    printf '%s\n' "$1" | sed -E "s@${AC_REPORTED_WORDING_RE}@ @g"
+}
+
+# Blank the bare-plural run phrase of each behavioural-assertion span in a
+# lowercased item. The replacement re-emits groups 1-2 (the boundary character
+# and `<verb> <object> <preposition> `) and group 7 (the trailing boundary) and
+# drops groups 3-6 -- the phrase itself -- so a vocabulary phrase inside the
+# object ("posts the live run summary on real runs") survives to be matched.
+_ac_blank_behavioural() {
+    printf '%s\n' "$1" | sed -E "s@${AC_BEHAVIOUR_RE}@\1\2\7@g"
+}
+
+# True when the item's prose carries an instruction cue. Code spans
+# (`...`) are dropped first: an identifier such as `merge_pr_required_checks.rs`
+# is not an instruction.
+_ac_has_instruction_cue() {
+    local prose
+    # shellcheck disable=SC2016 # the backticks are sed's pattern, not a substitution
+    prose="$(printf '%s\n' "$1" | sed -E 's@`[^`]*`@ @g')"
+    [[ "$prose" =~ $AC_INSTRUCTION_CUE_RE ]]
+}
 
 # Print the FIRST matching phrase for a criterion, or nothing. Case-insensitive;
 # iterates OUT_OF_BAND_PHRASES in declared order for determinism. A whole-item
-# `out-of-band: none` declaration (OUT_OF_BAND_NONE_RE, OUT_OF_BAND_NONE_BARE_RE)
-# matches nothing.
+# absence declaration (OUT_OF_BAND_NONE_RE, OUT_OF_BAND_NONE_BARE_RE) matches
+# nothing, and neither does a phrase occurrence a contextual exemption blanks.
 _ac_out_of_band_phrase_match() {
-    local item="$1" phrase lower_item norm
+    local item="$1" phrase lower_item norm scan
     lower_item="$(printf '%s' "$item" | tr '[:upper:]' '[:lower:]')"
     norm="$(printf '%s' "$lower_item" | tr -d '`*_')"
     if [[ "$norm" =~ $OUT_OF_BAND_NONE_RE || "$norm" =~ $OUT_OF_BAND_NONE_BARE_RE ]]; then
         return 1
     fi
+    scan="$(_ac_blank_reported_wording "$lower_item")"
+    if ! _ac_has_instruction_cue "$scan"; then
+        scan="$(_ac_blank_behavioural "$scan")"
+    fi
     for phrase in "${OUT_OF_BAND_PHRASES[@]}"; do
-        if printf '%s' "$lower_item" | grep -qE -- "(^|[^a-z0-9])${phrase}"; then
+        if printf '%s' "$scan" | grep -qE -- "(^|[^a-z0-9])${phrase}s?([^a-z0-9]|$)"; then
             printf '%s' "$phrase"
             return 0
         fi

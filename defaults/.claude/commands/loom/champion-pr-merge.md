@@ -4081,10 +4081,12 @@ items (exit `10`) and the issue is handled exactly as it was before this gate ex
 
 **2. Classifying each item — a fixed phrase vocabulary, not judgment.** An item
 requires **out-of-band verification** when it contains one of these
-instruction-shaped fragments (case-insensitive, anchored with a leading word
-boundary inside the joined criterion — `Production run:` matches but
-`reproduction run` does not, #13900; the script's `OUT_OF_BAND_PHRASES` array,
-matched in declared order so the
+instruction-shaped fragments (case-insensitive, with a word boundary on **both**
+sides inside the joined criterion — `Production run:` and `(production run)`
+match but `reproduction run`, `Production runtime` and `the real runner` do
+not, #13900/#17510; an explicit plural keeps matching and reports its singular
+phrase, so `on the next real runs` reports `real run`; the script's
+`OUT_OF_BAND_PHRASES` array, matched in declared order so the
 reported phrase is deterministic). Everything else is CI-checkable.
 
 | Failure shape | Phrases |
@@ -4103,40 +4105,79 @@ would flag essentially every issue and train its readers to ignore the gate —
 the same instruction-shaped-fragment discipline `warn-operator-gated.sh` applies
 to its own `PHRASES` (see [Operator-gate advisory scan](sweep-scheduling-signals.md#operator-gate-advisory-scan-body-phrase--title-prefix-detection-5137-extended-6391)).
 
-**One whole-item exemption: the `out-of-band: none` declaration (#16385, #16871).**
-An item whose *entire* text is the bare `out-of-band: none` or the sentence
-`out-of-band: none; all criteria are ci-checkable` **declares the absence of
-out-of-band checks and is classified CI-checkable** — it does not match the
-group-4 phrase `out-of-band`. Without the exemption Champion held the close on
-fully CI-verified issues that merely stated they needed no live check: the
-sentence form (kicad-tools #10971), and the bare form, which sent sixteen merged
-klayout-tools issues to `loom:operator`. The script applies it to the item
-after the task-list prefix is stripped, wrapped continuation lines are joined and
-whitespace-collapsed, the text is case-folded, and `` ` `` / `*` / `_` emphasis
-characters are removed; the matches themselves are the script's
-`OUT_OF_BAND_NONE_BARE_RE`, `^out-of-band:[[:space:]]*none[,.;]?$`, and
-`OUT_OF_BAND_NONE_RE`,
-`^out-of-band:[[:space:]]*none([,.;][[:space:]]*|[[:space:]]+)all[[:space:]]+criteria[[:space:]]+are[[:space:]]+ci-checkable\.?$`.
-The bare form is `out-of-band: none` with optional whitespace after the colon and
-one optional trailing `,` / `.` / `;` — `Out-of-band: none`, `Out-of-band: none.`
-and `**Out-of-band: none**` all match. The sentence form takes, after `none`, `,`
-/ `.` / `;` (optionally followed by whitespace) or plain whitespace, keeps
-`ci-checkable` hyphenated, and allows one trailing `.` —
+**Two contextual exemptions: a phrase that is only a *mention* (#17510).** The
+vocabulary names the *means* of verification, and two fixed shapes put a phrase
+somewhere else. The script blanks the recognized span in a scratch copy of the
+item and runs the vocabulary over what remains, so each exemption is scoped to
+the occurrence: a second, genuine instruction elsewhere in the same item is
+still reported.
+
+- *Reported wording* — `<doc> (is|are) updated to say <wording>`, where the
+  wording merely mentions a run: *"The workflow header comment and
+  `blocks/README.md` … are updated to say the scheduled run proposes manifest
+  changes as a PR and a human still reviews/merges."* (klayout-tools #7882).
+  The blanked wording ends at the next `,` / `;` / `.` — *"… updated to say the
+  scheduled run proposes a PR; confirm on the next scheduled run that a run
+  with drift opens exactly one PR"* still holds on `scheduled run`. The change
+  verb is required: *"Confirm the README says the scheduled run opens a PR"* is
+  an instruction and holds.
+- *Behavioural assertion* — `<code> posts|emits|opens|… <object> on <bare
+  plural run phrase>`: *"… and posts the audit comment on real runs"* (loom
+  #17273 — "real" meant not-a-dry-run). A bare plural names a class of runs, so
+  a unit test can perform one; `the next real run(s)` keeps its determiner and
+  holds, and only the third-person verb form qualifies — `Post the audit
+  comment on real runs` is an instruction to a person. The shape is skipped
+  entirely when the item's prose carries an instruction cue (`confirm`,
+  `verify`, `check`, `manually`, `after merge`, `operator`, …; code spans do
+  not count): *"Confirm the tool posts the audit comment on real runs"* is
+  ambiguous, and ambiguous holds.
+
+An occurrence neither shape recognizes holds — the cheap error direction. Do
+not extend the shapes to chase further phrasings (see item 6 below).
+
+**Whole-item exemptions: the `out-of-band` absence declarations (#16385,
+#16871, #17510).** An item whose *entire* text is an `out-of-band: <nothing>`
+declaration — the bare `out-of-band: none`, `out-of-band: n/a` or
+`out-of-band: not applicable`, or the sentence `out-of-band: none; all
+criteria are ci-checkable`, optionally extended by `or reproducible with the
+command in the issue` — **declares the absence of out-of-band checks and is
+classified CI-checkable** — it does not match the group-4 phrase `out-of-band`.
+Without the exemption Champion held the close on fully CI-verified issues that
+merely stated they needed no live check: the sentence form (kicad-tools
+#10971), the bare form, which sent sixteen merged klayout-tools issues to
+`loom:operator` (#9102), and — until #17510 — the extended sentence
+(sg13g2-serdes #411) and the `n/a` / `not applicable` spellings. The script
+applies it to the item after the task-list prefix is stripped, wrapped
+continuation lines are joined and whitespace-collapsed, the text is case-folded,
+and `` ` `` / `*` / `_` emphasis characters are removed; the matches themselves
+are the script's `OUT_OF_BAND_NONE_BARE_RE`,
+`^out-of-band:[[:space:]]*(none|n/a|not applicable)[,.;]?$`, and
+`OUT_OF_BAND_NONE_RE` (same absence term),
+`^out-of-band:[[:space:]]*<term>([,.;][[:space:]]*|[[:space:]]+)all[[:space:]]+criteria[[:space:]]+are[[:space:]]+ci-checkable([[:space:]]+or[[:space:]]+reproducible[[:space:]]+with[[:space:]]+the[[:space:]]+command[[:space:]]+in[[:space:]]+the[[:space:]]+issue)?\.?$`.
+The bare form takes optional whitespace after the colon and one optional
+trailing `,` / `.` / `;` — `Out-of-band: none`, `Out-of-band: n/a.` and
+`**Out-of-band: not applicable**` all match. The sentence form takes, after the
+term, `,` / `.` / `;` (optionally followed by whitespace) or plain whitespace,
+keeps `ci-checkable` hyphenated, allows the one optional `or reproducible with
+the command in the issue` clause and one trailing `.` —
 `Out-of-band: none; all criteria are CI-checkable.`,
 `Out-of-band: none, all criteria are CI-checkable`,
-`Out-of-band: none. All criteria are CI-checkable` and
-`**Out-of-band: none; all criteria are CI-checkable.**` all match. Both are
-anchored `^…$` and whole-item **on purpose**: any additional text in the same
-item (`Out-of-band: none; all criteria are CI-checkable, except as noted below`,
-`Out-of-band: none (all criteria are CI-checkable)`), a qualifier on the bare
-form (`Out-of-band: none yet`), a changed word (`some criteria are CI-checkable`),
-a missing separator (`noneall criteria are CI-checkable`), and any other phrasing
-of "none" — including the spaced siblings `out of band: none` and
+`Out-of-band: none. All criteria are CI-checkable`,
+`**Out-of-band: none; all criteria are CI-checkable.**` and
+`Out-of-band: none; all criteria are CI-checkable or reproducible with the
+command in the issue.` all match. Both are anchored `^…$` and whole-item **on
+purpose**: any additional text in the same item (`Out-of-band: none; all
+criteria are CI-checkable, except as noted below`, `Out-of-band: n/a to this
+item`), a qualifier on the bare form (`Out-of-band: none yet`,
+`Out-of-band: none needed`, `Out-of-band: not applicable yet`), a changed word
+(`some criteria are CI-checkable`, `… or reproducible with a command in the
+PR`), a missing separator (`noneall criteria are CI-checkable`), and any other
+phrasing of "none" — including the spaced siblings `out of band: none` and
 `out of band: none; all criteria are CI-checkable`, which the regexes do not
-match — still go through `OUT_OF_BAND_PHRASES` unchanged and hold like any other
-group-4 criterion. The declaration covers only its own item: a sibling bullet
-that does match (`- [ ] Confirm delivery on the next scheduled run.`) is still
-reported.
+match — still go through `OUT_OF_BAND_PHRASES` unchanged and hold like any
+other group-4 criterion. The declaration covers only its own item: a sibling
+bullet that does match (`- [ ] Confirm delivery on the next scheduled run.`) is
+still reported.
 
 **This phrasing is close-blocking, not advisory.** An issue author or Curator who
 writes one of those fragments into an acceptance criterion is not adding
