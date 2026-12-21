@@ -32,6 +32,28 @@
 //!   else **ambient `gh` auth** when no GitHub App is configured at all (a
 //!   standalone install). That is the one place this file pins the writer on
 //!   a read (`tests/writer_read_guard.rs`).
+//! - **A gateway-only host** — no reader in the roster, a gateway profile
+//!   published for the store's owner — is not such a host for a *cacheable*
+//!   read (2AMLogic/loom#17514, decided 2026-12-21): the gateway is its read
+//!   route, so a `fleet.json` read the gateway cannot answer (down,
+//!   withdrawn for an outage, refusing) is **shed** and the caller keeps its
+//!   last copy, never run on the writer. That is the break-glass decision of
+//!   2AMLogic/2am#4581 (drop the direct fallback; "a gateway outage stops
+//!   `fleet_store` until the gateway is back") and the #12394 ruling; the
+//!   store still never *depends* on the gateway, since it serves its last
+//!   copy, and the store-independent unset stays the host-local
+//!   `.loom-local/local.json` (`"forge": {"gateway": null}`). In the 24 h to
+//!   2026-12-21T04:57Z this fallback was 560 direct reads fleet-wide against
+//!   12,293 through the gateway.
+//! - **The fresh claim read stays on that no-pool leg** ([`GhTransport::get_fresh`]):
+//!   it never uses the gateway (2am#15098, a claim must not be answered from
+//!   a relay cache), so a gateway-only host has no reader route for it
+//!   either, and shedding it would stop the workspace resync on every fleet
+//!   host. It is the one store read that still reaches the writer there (at
+//!   most 119 charged requests per 24 h fleet-wide in the same window: the
+//!   72 failed and 47 charged direct rows, less any cacheable ones);
+//!   whether that is acceptable, or the claim should go through the relay
+//!   instead, is an operator call recorded on 2AMLogic/2am#4815.
 //! - **Writes** always run on the writer.
 //!
 //! Every call runs through [`crate::gh_invocation::GhInvocation`] (#10089),
@@ -128,6 +150,10 @@ pub struct GhTransport {
     /// The workspace has a reader pool (#12584): its reads never run on the
     /// writer.
     pooled: bool,
+    /// No reader pool, but a gateway profile is published for the store's
+    /// owner (#17514): the gateway is the read route, so a cacheable read it
+    /// cannot answer is shed, never run on the writer.
+    gateway_only: bool,
     /// The reader the next read runs on.
     reader: RefCell<Option<(PathBuf, String)>>,
     next_reader: Box<NextReader>,
@@ -212,11 +238,14 @@ impl GhTransport {
         withdraw: Box<WithdrawReader>,
     ) -> Self {
         let reader = if pooled { next_reader() } else { None };
+        let gateway_only = !pooled
+            && crate::forge_gateway::published_for(crate::credential_preflight::owner_of_nwo(repo));
         Self {
             gh_bin: std::env::var("LOOM_GH_BIN").unwrap_or_else(|_| "gh".to_string()),
             workspace_root: workspace_root.to_path_buf(),
             repo: repo.to_string(),
             pooled,
+            gateway_only,
             reader: RefCell::new(reader),
             next_reader,
             bootstrap,
@@ -380,17 +409,27 @@ impl GhTransport {
     /// it; any HTTP status is `Ok`.
     ///
     /// Never through the gateway: a claim read must not be answered from a
-    /// relay cache (2am#15098).
+    /// relay cache (2am#15098). So on a gateway-only host it keeps the
+    /// no-pool leg above (the writer): a shed here would stop the resync
+    /// claim on every fleet host (#17514, decided 2026-12-21).
     pub(crate) fn get_fresh(&self, api_path: &str) -> Result<Reply> {
         self.read_direct(api_path, None, None)
     }
 
     /// One cacheable store read (see the module docs): the github-read
     /// gateway first when one is live for the store's owner, else (or when it
-    /// cannot answer) [`Self::read_direct`].
+    /// cannot answer) [`Self::read_direct`]. On a gateway-only host there is
+    /// no direct route to fall back to: the read is shed (#17514).
     fn read(&self, api_path: &str, accept: Option<&str>, etag: Option<&str>) -> Result<Reply> {
         if let Some(reply) = self.gateway_read(api_path, accept, etag) {
             return Ok(reply);
+        }
+        if self.gateway_only {
+            anyhow::bail!(
+                "gh api {api_path} was shed: the gateway did not answer and no reader is behind \
+                 it for {} (the writer is never used for reads, #12394; 2am#4581)",
+                self.repo
+            );
         }
         self.read_direct(api_path, accept, etag)
     }

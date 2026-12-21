@@ -548,6 +548,139 @@ fn with_the_gateway_unset_routing_is_byte_identical_to_today_child() {
     assert_eq!(agent_env()[2].0, crate::forge_identity::FRONT_ROOT_ENV);
 }
 
+/// #17514: a front or CLI started during a recorded outage adopts its base
+/// all the same, so on a host with no reader pool behind it the gateway is
+/// *withdrawn* — the read is shed — never absent, which is "no pool" and
+/// reads on the writer. In its own process: it moves the shared `FRONT`.
+#[test]
+fn a_recorded_outage_withdraws_a_configured_gateway_instead_of_removing_it() {
+    in_a_child_process(
+        "a_recorded_outage_withdraws_a_configured_gateway_instead_of_removing_it_child",
+    );
+}
+
+/// The body of
+/// [`a_recorded_outage_withdraws_a_configured_gateway_instead_of_removing_it`].
+#[test]
+#[ignore = "run in a child process by a_recorded_outage_withdraws_a_configured_gateway_instead_of_removing_it"]
+fn a_recorded_outage_withdraws_a_configured_gateway_instead_of_removing_it_child() {
+    let _serial = serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let gh = tmp.path().join("gh");
+    std::fs::write(&gh, "").unwrap();
+    let base = published(tmp.path(), &gh);
+    std::env::set_var(DIR_ENV, &base);
+    enable_front(&gh);
+    // No workspace and no reader root: there is no reader pool at all.
+    let acme = RouteRequest::gate("acme/r", None, Resource::Core);
+    let someone = RouteRequest::gate("someone/r", None, Resource::Core);
+    let gateway = |d: &RouteDecision| matches!(d, RouteDecision::Reader { ref app_id, .. } if app_id == GATEWAY_APP_ID);
+    let now = SystemTime::now();
+    assert!(gateway(&route_read(&acme, now)), "{:?}", route_read(&acme, now));
+    assert_eq!(route_read(&someone, now), RouteDecision::NoPool);
+
+    outage::note_front_outage(&base);
+    let now = SystemTime::now();
+    assert!(adopted(), "the base is adopted through the outage");
+    assert!(!any_live(), "but nothing is live in it");
+    assert_eq!(profile_for("acme"), None, "no live profile during the outage");
+    let RouteDecision::Exhausted { until, cause } = route_read(&acme, now) else {
+        panic!(
+            "a withdrawn gateway with no pool behind it must exhaust, got {:?}",
+            route_read(&acme, now)
+        );
+    };
+    assert_eq!(cause, ExhaustCause::Withdrawn);
+    assert!(
+        until > now && until <= now + crate::forge_read_pool::DEFAULT_WITHDRAWAL,
+        "until {until:?}"
+    );
+    // The window is the marker's own.
+    assert_eq!(outage::front_outage_until(&base, now), Some(until));
+    assert_eq!(outage::front_outage_until(&base, until), None);
+    // An owner with no gateway profile keeps today's answer: for it the
+    // writer is still the only credential there is.
+    assert_eq!(route_read(&someone, now), RouteDecision::NoPool);
+    // Past the window the base is live again.
+    assert!(front_base_at(until).is_some());
+}
+
+/// #17514, the daemon's half: `forge.gateway` set, no reader in
+/// `forge.identities`. A gateway withdrawn for an outage is an exhaustion
+/// until its window ends — never "no pool" — and the facade's read chain
+/// sheds the read without a request. In its own process: it publishes into
+/// the shared `DAEMON` singleton.
+#[test]
+fn a_withdrawn_gateway_with_no_reader_pool_sheds_the_read_in_the_daemon() {
+    in_a_child_process(
+        "a_withdrawn_gateway_with_no_reader_pool_sheds_the_read_in_the_daemon_child",
+    );
+}
+
+/// The body of
+/// [`a_withdrawn_gateway_with_no_reader_pool_sheds_the_read_in_the_daemon`].
+#[test]
+#[ignore = "run in a child process by a_withdrawn_gateway_with_no_reader_pool_sheds_the_read_in_the_daemon"]
+fn a_withdrawn_gateway_with_no_reader_pool_sheds_the_read_in_the_daemon_child() {
+    use crate::gh_invocation::{AccessIntent, GhCompletion, GhInvocation, GhTarget, Operation};
+    let _serial = serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let config = cfg(&[("gwt-a", "file:/k/a")]);
+    let fake = Fake::new(Some(GhVersion(2, 102, 0))).key("/k/a", Ok(KEY));
+    let mut r = Refresher::default();
+    assert!(matches!(
+        r.pass_with(ws, &config, Instant::now(), &fake),
+        PassOutcome::Published { .. }
+    ));
+    // No workspace root in this process: there is no reader pool at all.
+    let req = RouteRequest::gate("gwt-a/r", None, Resource::Core);
+    let now = SystemTime::now();
+    assert!(matches!(
+        route_read(&req, now),
+        RouteDecision::Reader { ref app_id, .. } if app_id == GATEWAY_APP_ID
+    ));
+
+    let until = now + Duration::from_secs(60);
+    crate::forge_read_pool::withdraw_until(GATEWAY_APP_ID, until);
+    assert_eq!(
+        route_read(&req, now),
+        RouteDecision::Exhausted {
+            until,
+            cause: ExhaustCause::Withdrawn
+        },
+        "a withdrawn gateway is not 'no pool'"
+    );
+    // A hand-rolled `gh` that logs its `GH_CONFIG_DIR`: nothing may reach it.
+    let log = tmp.path().join("calls.log");
+    let gh = tmp.path().join("gh-stub");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\necho \"${{GH_CONFIG_DIR:-writer}}\" >> '{}'\necho '{{}}'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    set_mode(&gh, 0o755);
+    let out = GhInvocation::new(
+        Operation::new("issue.view"),
+        AccessIntent::Read,
+        GhTarget::repo("gwt-a/r").unwrap(),
+        Duration::from_secs(10),
+    )
+    .program(&gh)
+    .args(["api".to_string(), "repos/gwt-a/r/issues/1".to_string()])
+    .execute()
+    .unwrap();
+    assert!(matches!(out, GhCompletion::Shed { .. }), "{out:?}");
+    assert!(
+        std::fs::read_to_string(&log).unwrap_or_default().is_empty(),
+        "a request was sent"
+    );
+    teardown(&base_dir(ws));
+}
+
 #[test]
 fn route_labels_split_gateway_direct_reads_and_the_rest() {
     assert_eq!(route_label(CRED_KIND, true), "gateway");
@@ -714,15 +847,15 @@ fn a_cli_under_the_front_checks_the_gh_the_front_execs() {
     let via_front = via_front.to_str().unwrap();
 
     let next = || Some(real.clone());
-    assert_eq!(cli_base_with(env.clone(), via_front, now, &next), Some(base.clone()));
+    assert_eq!(cli_base_with(env.clone(), via_front, &next), Some(base.clone()));
     // Without the front lookup the front itself is checked, and fails.
     assert_eq!(cli_base(env.clone(), via_front, now), None);
     // A front with no `gh` behind it: nothing will answer, nothing routes.
-    assert_eq!(cli_base_with(env.clone(), via_front, now, &|| None), None);
+    assert_eq!(cli_base_with(env.clone(), via_front, &|| None), None);
     // The next `gh` is not the one the daemon checked.
     let other = tmp.path().join("gh-other");
     std::fs::write(&other, "").unwrap();
-    assert_eq!(cli_base_with(env, via_front, now, &|| Some(other.clone())), None);
+    assert_eq!(cli_base_with(env, via_front, &|| Some(other.clone())), None);
 }
 
 fn set_mode(path: &std::path::Path, mode: u32) {
@@ -758,10 +891,9 @@ fn a_front_or_cli_refuses_an_untrusted_base_or_profile() {
     let tmp = tempfile::tempdir().unwrap();
     let gh = tmp.path().join("gh");
     std::fs::write(&gh, "").unwrap();
-    let now = SystemTime::now();
     let base = published(tmp.path(), &gh);
     let env = |b: &std::path::Path| Some(b.to_path_buf().into_os_string());
-    assert_eq!(front_base(env(&base), &gh, now), Some(base.clone()));
+    assert_eq!(adopted_base(env(&base), &gh), Some(base.clone()));
     assert!(publish::safe_profile(&base.join("acme")));
 
     // A symlink to a valid published dir.
@@ -769,7 +901,7 @@ fn a_front_or_cli_refuses_an_untrusted_base_or_profile() {
     std::fs::create_dir_all(link_root.join(".loom")).unwrap();
     let link = link_root.join(".loom").join(DIR_NAME);
     std::os::unix::fs::symlink(&base, &link).unwrap();
-    assert_eq!(front_base(env(&link), &gh, now), None);
+    assert_eq!(adopted_base(env(&link), &gh), None);
 
     // Not named `.loom/gh-config-gateway`.
     let odd = tmp.path().join("elsewhere");
@@ -777,17 +909,17 @@ fn a_front_or_cli_refuses_an_untrusted_base_or_profile() {
     std::fs::create_dir_all(&odd_gw).unwrap();
     set_mode(&odd_gw, 0o700);
     std::fs::copy(base.join("gh-ok"), odd_gw.join("gh-ok")).unwrap();
-    assert_eq!(front_base(env(&odd_gw), &gh, now), None);
+    assert_eq!(adopted_base(env(&odd_gw), &gh), None);
     let tmp_x = tmp.path().join("x").join(DIR_NAME);
     std::fs::create_dir_all(&tmp_x).unwrap();
     set_mode(&tmp_x, 0o700);
     std::fs::copy(base.join("gh-ok"), tmp_x.join("gh-ok")).unwrap();
-    assert_eq!(front_base(env(&tmp_x), &gh, now), None);
+    assert_eq!(adopted_base(env(&tmp_x), &gh), None);
 
     // Group- or world-writable base, profile dir or hosts.yml.
     for mode in [0o770, 0o777] {
         set_mode(&base, mode);
-        assert_eq!(front_base(env(&base), &gh, now), None, "base {mode:o}");
+        assert_eq!(adopted_base(env(&base), &gh), None, "base {mode:o}");
         set_mode(&base, 0o700);
     }
     let profile = base.join("acme");

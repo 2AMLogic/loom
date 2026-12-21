@@ -10,15 +10,34 @@
 //!
 //! - **Rerun** ([`Fault::Rerun`]): any gateway attempt that times out, gets
 //!   a transport error, or fails with a `5xx` is run once more on the
-//!   readers, then the writer. A non-`api` read (`gh pr view`, …) shows only
-//!   `HTTP 5xx` on stderr, so whose `5xx` it was cannot be told. A `5xx`
-//!   GitHub relayed then costs one repeated read, and a real gateway fault
-//!   (a `500 misconfigured`, a Worker crash) is still served.
+//!   readers (never the writer, #12394). A non-`api` read (`gh pr view`, …)
+//!   shows only `HTTP 5xx` on stderr, so whose `5xx` it was cannot be told.
+//!   A `5xx` GitHub relayed then costs one repeated read, and a real gateway
+//!   fault (a `500 misconfigured`, a Worker crash) is still served.
 //! - **Withdraw** ([`Fault::Withdraw`], App-wide for
 //!   [`crate::forge_read_pool::DEFAULT_WITHDRAWAL`], and the front's
 //!   `outage-until`): only on evidence the gateway itself gives (see
 //!   [`is_outage`]). A `5xx` GitHub returns through the relay never takes
 //!   the gateway out.
+//!
+//! # With no reader behind the gateway (2AMLogic/loom#17514, decided
+//! 2026-12-21)
+//!
+//! The trigger stays as it is when the host-held reader keys go
+//! (2AMLogic/2am#4815). With no reader pool a [`Fault::Rerun`] has nothing
+//! to rerun on: the read is shed (`Unavailable`), the gateway stays in, and
+//! the next read tries it again. A shed is a deferral — "no answer", never a
+//! negative one — which every chain already handles, so a relayed `5xx` shed
+//! is safer than the same `5xx` relayed as an answer. The
+//! consecutive-rerun withdrawal ([`RERUNS_BEFORE_WITHDRAW`]) stays too: it is
+//! what keeps a hung gateway from charging every read its full timeout on a
+//! host with nothing behind it. Its cost changes from a detour to the
+//! readers to a shed for the window. On this fleet the fallback was 7.6 % of
+//! the read spans over the 24 h to 2026-12-21T04:32:45Z (38,407 direct
+//! against 466,619 through the gateway; 0.6–25 % per host per hour), and the
+//! readers answered it at a 9.3 % `5xx` rate against the gateway's 0.08 %,
+//! so part of that share was failing already. What to watch once the keys
+//! are gone: `forge.read.shed` and the `o=shed` rows, per host and cause.
 
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -273,11 +292,20 @@ pub fn note_front_outage(base: &Path) {
     let _ = super::publish::write_private(&base.join(FRONT_OUTAGE), secs.to_string().as_bytes());
 }
 
-/// Whether a front-recorded outage is still in force at `now`.
+/// When a front-recorded outage ends, if one holds at `now`: the gateway is
+/// withdrawn in that front until then, as the daemon's withdrawal table says
+/// for it (#17514).
 #[must_use]
-pub fn front_outage_active(base: &Path, now: SystemTime) -> bool {
+pub fn front_outage_until(base: &Path, now: SystemTime) -> Option<SystemTime> {
     std::fs::read_to_string(base.join(FRONT_OUTAGE))
         .ok()
         .and_then(|t| t.trim().parse::<u64>().ok())
-        .is_some_and(|until| UNIX_EPOCH + Duration::from_secs(until) > now)
+        .map(|until| UNIX_EPOCH + Duration::from_secs(until))
+        .filter(|until| *until > now)
+}
+
+/// Whether a front-recorded outage is still in force at `now`.
+#[must_use]
+pub fn front_outage_active(base: &Path, now: SystemTime) -> bool {
+    front_outage_until(base, now).is_some()
 }

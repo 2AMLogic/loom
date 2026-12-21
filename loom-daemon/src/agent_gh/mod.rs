@@ -543,6 +543,12 @@ fn shed_message(owner: Option<&str>, uncovered: &dyn Fn(&str) -> bool) -> String
 /// from the daemon's pool (#12245); anything else, or any doubt, keeps the
 /// session's credential. A write or unclassified call is decided from its
 /// argv alone: no forge detection, no `git` read of the remote.
+///
+/// The break-glass line is an *adopted* gateway base, not a live one
+/// ([`crate::forge_gateway::adopted`]): in the window of a recorded front
+/// outage no profile is live, but the host still has a read route, so on a
+/// gateway-only host the read is shed — never run on the session's
+/// credential, the writer (#12394, #17514).
 fn passthrough_route(raw: &[OsString], cwd: Option<&Path>) -> read_route::FrontRoute {
     let Some(args) = raw
         .iter()
@@ -558,7 +564,7 @@ fn passthrough_route(raw: &[OsString], cwd: Option<&Path>) -> read_route::FrontR
         read: true,
         ..read_route::FrontRoute::default()
     };
-    if !crate::forge_gateway::any_live() && crate::forge_identity::front_root().is_none() {
+    if !crate::forge_gateway::adopted() && crate::forge_identity::front_root().is_none() {
         // Break-glass: no gateway and no reader pool — nothing beyond the
         // classification of the argv.
         return direct_read;

@@ -105,13 +105,23 @@ esac
         /// A pooled transport with one reader `r1`, and the gateway profile
         /// `gateway` (a directory name) live for every owner, or none.
         fn transport(&self, repo: &str, gateway: Option<&str>) -> GhTransport {
+            self.build(repo, gateway, true)
+        }
+
+        /// #17514: a gateway-only transport — no reader in the roster — with
+        /// the gateway profile `gateway` live for every owner.
+        fn gateway_only_transport(&self, repo: &str, gateway: Option<&str>) -> GhTransport {
+            self.build(repo, gateway, false)
+        }
+
+        fn build(&self, repo: &str, gateway: Option<&str>, pooled: bool) -> GhTransport {
             let reader = self.tmp.path().join("r1");
             std::fs::create_dir_all(&reader).unwrap();
             let app = format!("app-r1-{repo}");
             let mut t = GhTransport::with_test_readers(
                 self.tmp.path(),
                 repo,
-                true,
+                pooled,
                 Box::new(move || Some((reader.clone(), app.clone()))),
                 Box::new(|_: &str, _: &str, _: Failure, _: &str| {}),
             );
@@ -122,6 +132,7 @@ esac
                 d
             });
             t.gateway = Box::new(move |_| dir.clone());
+            t.gateway_only = !pooled && gateway.is_some();
             t
         }
     }
@@ -186,5 +197,47 @@ esac
         let calls = s.calls();
         assert_eq!(calls.len(), 1, "{calls:?}");
         assert!(calls[0].starts_with("r1 "), "{calls:?}");
+    }
+
+    /// #17514: a gateway-only host — no reader in the roster, a gateway
+    /// profile for the store's owner. A cacheable read the gateway cannot
+    /// answer is shed (the caller keeps its last copy) and never runs on the
+    /// writer, which "no reader pool" alone used to choose (2am#4581).
+    #[test]
+    fn a_gateway_only_host_sheds_a_read_the_gateway_cannot_answer() {
+        for down in ["down", "blind"] {
+            let s = stub();
+            let t = s.gateway_only_transport("acme/fleet-state", Some(down));
+            let err = t.get(PATH, None, Some("\"e1\"")).unwrap_err();
+            assert!(err.to_string().contains("shed"), "{down}: {err:#}");
+            assert!(err.to_string().contains("#12394"), "{down}: {err:#}");
+            let calls = s.calls();
+            assert_eq!(calls.len(), 1, "{down}: {calls:?}");
+            assert!(calls[0].starts_with(down), "{down}: {calls:?}");
+        }
+        // The gateway answering serves it, as on any host.
+        let s = stub();
+        let t = s.gateway_only_transport("acme/fleet-state", Some("gw"));
+        assert_eq!(t.get(PATH, None, Some("\"e1\"")).unwrap().status, 304);
+        let calls = s.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].starts_with("gw "), "{calls:?}");
+    }
+
+    /// The fresh claim read never uses the gateway (2am#15098), so on a
+    /// gateway-only host it keeps the no-pool leg rather than shedding, which
+    /// would stop the resync claim on every such host (#17514, decided
+    /// 2026-12-21; the operator call is recorded on 2AMLogic/2am#4815).
+    #[test]
+    fn a_fresh_claim_read_on_a_gateway_only_host_keeps_the_no_pool_leg() {
+        const CLAIM: &str = "repos/acme/fleet-state/git/ref/loom/resync-claim";
+        let s = stub();
+        let t = s.gateway_only_transport("acme/fleet-state", Some("gw"));
+        assert_eq!(t.get_fresh(CLAIM).unwrap().status, 200);
+        let calls = s.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].ends_with(CLAIM), "{calls:?}");
+        assert!(!calls[0].starts_with("gw "), "the gateway was used: {calls:?}");
+        assert_eq!(t.last_credential().unwrap().label(), "ambient gh auth");
     }
 }

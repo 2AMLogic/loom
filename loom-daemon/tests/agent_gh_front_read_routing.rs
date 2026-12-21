@@ -433,3 +433,58 @@ fn a_cli_subcommand_whose_gateway_fails_sheds_instead_of_using_the_writer() {
     assert!(!dirs.is_empty(), "the gateway was tried");
     assert!(!dirs.contains(&sb.p("writer")), "the writer was used: {dirs:?}");
 }
+
+/// #17514 (2AMLogic/2am#4815 removes the host-held reader keys): a host
+/// with a gateway and no reader App. During a recorded gateway outage no
+/// profile is live and nothing else can serve a read, so every chain sheds
+/// it — the facade's conditional read, the front's classified passthrough, a
+/// CLI subcommand's read — and none runs it on the session's credential.
+/// Both as the daemon launches a session (its reader root exported, holding
+/// no reader) and without that variable: before, the outage un-adopted the
+/// base and the host read as "no pool at all", the one case that reads on
+/// the writer.
+#[test]
+fn on_a_gateway_only_host_a_recorded_outage_sheds_reads_never_using_the_writer() {
+    let ws = Path::new("ws");
+    for reader_root in [None, Some(("LOOM_GH_READER_ROOT", ws))] {
+        let sb = Sandbox::new();
+        let (base, _) = sb.publish_gateway("acme");
+        std::fs::write(
+            sb.p("ws/.loom/config.json"),
+            r#"{"forge": {"identities": {"readers": []}}}"#,
+        )
+        .unwrap();
+        let soon = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 300;
+        private_file(&base.join("outage-until"), &soon.to_string());
+        let env: Vec<(&str, &Path)> = [Some(("LOOM_GH_GATEWAY_DIR", base.as_path())), reader_root]
+            .into_iter()
+            .flatten()
+            .collect();
+        let tag = format!("reader root {reader_root:?}");
+
+        // The facade's conditional read (an ETag view) ...
+        shed(&sb.gh(VIEW, &env));
+        // ... and the front's classified passthrough.
+        shed(&sb.gh(DIFF, &env));
+        assert!(
+            sb.dirs_for("api --include repos/acme/widget/issues/42")
+                .is_empty(),
+            "{tag}: a conditional read was sent: {:?}",
+            sb.dirs_for("api --include")
+        );
+        assert!(sb.dirs_for("pr diff").is_empty(), "{tag}: a passthrough was sent");
+
+        // A CLI subcommand an agent session runs.
+        let _ = sb.cli(WAIT, &env);
+        let dirs = sb.dirs_with("repos/acme/widget/pulls/42");
+        assert!(!dirs.contains(&sb.p("writer")), "{tag}: the writer was used: {dirs:?}");
+
+        // A write is unaffected: the session's credential.
+        ok(&sb.gh(COMMENT, &env));
+        assert_eq!(sb.dirs_for("issue comment"), [sb.p("writer")], "{tag}");
+    }
+}

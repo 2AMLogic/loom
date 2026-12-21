@@ -35,6 +35,14 @@
 //! allow-listed marker as an asker-dependent probe, so it is not booked as a
 //! read-on-the-writer error.
 //!
+//! A host with `forge.gateway` set and no reader in `forge.identities`
+//! is not such a host (#17514): the gateway is its reader. A read the gateway
+//! cannot serve — it was withdrawn for an outage, or its attempt was a
+//! `Fault::Rerun` and nothing stands behind it — is shed here as
+//! `Exhausted`, in the daemon and in a front or CLI process that started
+//! during a recorded outage alike ([`crate::forge_gateway::route_read`]), and
+//! never sent to the writer.
+//!
 //! A read the facade cannot route at all (no repo it can derive, a checkout
 //! whose sources disagree) skips this chain. For a reader-only read
 //! ([`GhInvocation::is_reader_only`]) — since #12584 every forge read whose
