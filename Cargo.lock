@@ -1494,8 +1494,8 @@ dependencies = [
 
 [[package]]
 name = "loom-guard"
-version = "0.1.0"
-source = "git+https://github.com/2AMLogic/loom-guard?tag=v0.1.0#a35ffe2bed8dfd01b2aacfc2f2686656e59c9368"
+version = "0.1.1"
+source = "git+https://github.com/2AMLogic/loom-guard?tag=v0.1.1#3d6f78b4f2233885a7973c2977e1332bd71c6bdc"
 dependencies = [
  "brush-parser",
  "serde",
@@ -2481,7 +2481,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.2",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

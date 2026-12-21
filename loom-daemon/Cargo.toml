@@ -38,7 +38,7 @@ hex = "0.4.3"
 # commit it resolved to (v0.1.0 = a35ffe2b), so a moved tag cannot change the
 # build silently. Upgrade by PR to the next tag. The crate is pure (it
 # records nothing); `guard_shadow` records its verdict.
-loom-guard = { version = "0.1", git = "https://github.com/2AMLogic/loom-guard", tag = "v0.1.0" }
+loom-guard = { version = "0.1", git = "https://github.com/2AMLogic/loom-guard", tag = "v0.1.1" }
 toml = "1.1"
 # Minimal async HTTP client for the observability exporter (#4705): JSON-over-
 # HTTPS push only, no TLS-backend duplication with other tooling in this repo.
