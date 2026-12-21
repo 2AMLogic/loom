@@ -270,12 +270,14 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   its reflogs — and keeps the checkout (`unpublished work in worktree root
   ref <name>`, `unpublished work in worktree reflog`) when one names a
   commit that neither the checkout's own HEAD (whose PR the forge confirms
-  on its own) nor the clone's live origin reaches (`git ls-remote --refs
-  origin`, read once per checkout that still needs it; an origin that does
-  not answer keeps the checkout as `clone origin unreadable`). Reflogs of
-  `refs/remotes/` and `FETCH_HEAD` are not read: they record the remote's
-  own tips at the last fetch, which recovery replaces as `fetch --prune`
-  would, never a local draft.
+  on its own) nor the clone's recorded repository reaches. When it needs
+  live evidence, the pass verifies the URL in the owning clone and queries
+  that repository directly. An origin that does not answer keeps the
+  checkout as `clone origin unreadable`. The scanner resolves symbolic
+  root refs and reads all reflogs in the administration directory being
+  removed. `FETCH_HEAD` records the last fetch and is rewritten on fetch.
+  Preparation checks the same saved work before it reaps a checkout whose
+  PR has finished, including immediately after unbound-mirror recovery.
   This is the operator ruling of 2026-12-20 on #17513 (`protect-reflogs`):
   an amended or reset-away draft is kept while anything still names it, so
   a checkout whose reflog holds commits a squash merge left off the base
@@ -284,7 +286,8 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   neither documented ref-free Git state nor a readable ref — an unknown
   directory, a file that is no ref, a symlink, a FIFO, an oversized entry —
   keeps the checkout as `worktree metadata unreadable (<entry>: <why>)`,
-  naming at most 64 characters of the entry. The pass also preserves a
+  naming at most 64 characters of the entry. Nonempty lost-and-found or
+  submodule metadata also keeps the checkout. The pass preserves a
   checkout when its Git index marks a path
   `assume-unchanged` or `skip-worktree`, since status can omit tracked edits.
   Before removing worktrees, the pass inventories their registrations across
@@ -351,12 +354,12 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   (#17513): a draft named only by `.git/ORIG_HEAD`, a custom root ref or a
   reflog entry keeps the clone whole (`unpublished work in clone root ref
   <name>`, `unpublished work in clone reflog`), as does an entry that
-  cannot be read (`clone metadata unreadable (<entry>: <why>)`); the tree
-  eviction, which keeps `.git` and the object store, is not held back by
-  either. The unbound-mirror recovery below proves the same roots — a
-  standalone `ORIG_HEAD` and every protected reflog entry included — before
-  it detaches an alternate, and refuses while one names an object the
-  post-recovery store would not hold. A clone with a stash is
+  cannot be read (`clone metadata unreadable (<entry>: <why>)`). Nonempty
+  `.git/lost-found` and `.git/modules` also keep the clone whole because
+  they may hold saved work whose publication the pass cannot prove. Tree
+  eviction keeps `.git` and the object store. The unbound-mirror recovery
+  below proves the roots that will survive its tracking-ref transaction
+  before it detaches the alternate. A clone with a stash is
   kept whole, where the tree eviction alone would have kept the stash in
   `.git`. Removal renames the clone to `work/.removing-<slug>` first, then
   drops the record, then deletes the directory — so a failure in the last step

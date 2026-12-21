@@ -1084,6 +1084,17 @@ fn inspect_entry(
         preserve(outcome, id, "worktree-local refs present");
         return Ok(false);
     }
+    match repository::origin_matches(repo, clone.repository) {
+        Ok(true) => {}
+        Ok(false) => {
+            preserve(outcome, id, "clone origin differs from its recorded repository");
+            return Ok(false);
+        }
+        Err(_) => {
+            preserve(outcome, id, "clone origin unreadable");
+            return Ok(false);
+        }
+    }
     // Root-level refs and reflogs of the worktree's own administration
     // directory (#17513): `git worktree remove` deletes that directory, and
     // a draft named only by `ORIG_HEAD`, a `SAVED_HEAD` or a reflog entry
@@ -1096,20 +1107,24 @@ fn inspect_entry(
         }
     };
     let head = repository::head_commit(path)?;
-    let kept = match repository::unpublished_root_work(path, &admin_dir, head.as_deref())? {
-        None => None,
-        Some(repository::RootWork::Blocked(repository::AdminBlock::Operation(_))) => {
-            Some("Git operation in progress".into())
-        }
-        Some(repository::RootWork::OriginUnreadable) => Some("clone origin unreadable".into()),
-        Some(repository::RootWork::Blocked(repository::AdminBlock::Entry { name, reason })) => {
-            Some(format!("worktree metadata unreadable ({name}: {reason})"))
-        }
-        Some(repository::RootWork::Reference(name)) => {
-            Some(format!("unpublished work in worktree root ref {name}"))
-        }
-        Some(repository::RootWork::Reflog) => Some("unpublished work in worktree reflog".into()),
-    };
+    let mut origin = repository::LiveOrigin::new(repo, clone.repository, None);
+    let kept =
+        match repository::unpublished_root_work(path, &admin_dir, head.as_deref(), &mut origin)? {
+            None => None,
+            Some(repository::RootWork::Blocked(repository::AdminBlock::Operation(_))) => {
+                Some("Git operation in progress".into())
+            }
+            Some(repository::RootWork::OriginUnreadable) => Some("clone origin unreadable".into()),
+            Some(repository::RootWork::Blocked(repository::AdminBlock::Entry { name, reason })) => {
+                Some(format!("worktree metadata unreadable ({name}: {reason})"))
+            }
+            Some(repository::RootWork::Reference(name)) => {
+                Some(format!("unpublished work in worktree root ref {name}"))
+            }
+            Some(repository::RootWork::Reflog) => {
+                Some("unpublished work in worktree reflog".into())
+            }
+        };
     if let Some(reason) = kept {
         preserve(outcome, id, &reason);
         return Ok(false);
@@ -1145,17 +1160,6 @@ fn inspect_entry(
     if repository::index_hides_tracked_paths(path)? {
         preserve(outcome, id, INDEX_FLAGS_REASON);
         return Ok(false);
-    }
-    match repository::origin_matches(repo, clone.repository) {
-        Ok(true) => {}
-        Ok(false) => {
-            preserve(outcome, id, "clone origin differs from its recorded repository");
-            return Ok(false);
-        }
-        Err(_) => {
-            preserve(outcome, id, "clone origin unreadable");
-            return Ok(false);
-        }
     }
     let tip = repository::git(path, &["rev-parse", "HEAD"])?
         .trim()
@@ -1401,10 +1405,12 @@ fn unclean_reason(
     // object store (#17513), where a tree eviction keeps both: a draft a
     // reset, an amend or `update-ref` left behind would be unreadable after.
     let head = repository::head_commit(canonical)?;
+    let mut origin = repository::LiveOrigin::new(canonical, &clone.repository, None);
     let kept = match repository::unpublished_root_work(
         canonical,
         &canonical.join(".git"),
         head.as_deref(),
+        &mut origin,
     )? {
         None => None,
         Some(repository::RootWork::Blocked(repository::AdminBlock::Operation(_))) => {
@@ -3329,6 +3335,77 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_worktree_origin_override_cannot_vouch_for_a_saved_draft() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let repo = volume.repo();
+        let tip = raw_git(&repo, &["rev-parse", "HEAD"]);
+        let checkout = detached_review_checkout(&repo, "saved", &tip, 99);
+        let other = volume._temp.path().join("other.git");
+        raw_git(&repo, &["init", "--bare", other.to_str().unwrap()]);
+        raw_git(&checkout, &["commit", "--allow-empty", "-m", "draft"]);
+        let draft = raw_git(&checkout, &["rev-parse", "HEAD"]);
+        raw_git(&checkout, &["push", other.to_str().unwrap(), "HEAD:refs/heads/draft"]);
+        raw_git(&checkout, &["reset", "--hard", &tip]);
+        raw_git(&checkout, &["update-ref", "SAVED_HEAD", &draft]);
+        let admin = admin_dir(&checkout);
+        std::fs::remove_file(admin.join("ORIG_HEAD")).unwrap();
+        std::fs::remove_dir_all(admin.join("logs")).unwrap();
+
+        raw_git(&repo, &["config", "extensions.worktreeConfig", "true"]);
+        // Give the main checkout and the linked checkout separate fetch URLs.
+        raw_git(&repo, &["config", "--unset-all", "remote.origin.url"]);
+        raw_git(
+            &repo,
+            &[
+                "config",
+                "--worktree",
+                "remote.origin.url",
+                volume.remote.to_str().unwrap(),
+            ],
+        );
+        raw_git(
+            &checkout,
+            &[
+                "config",
+                "--worktree",
+                "remote.origin.url",
+                other.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(
+            raw_git(&repo, &["remote", "get-url", "origin"]),
+            volume.remote.to_str().unwrap()
+        );
+        assert!(raw_git(&checkout, &["ls-remote", "--refs", "origin"]).contains(&draft));
+        assert!(!raw_git(&repo, &["ls-remote", "--refs", "origin"]).contains(&draft));
+
+        let reclaim = || {
+            seat_reclaim(
+                &volume.root,
+                &args(0, 3600),
+                &|_, _, _, _| PrAtHead::NoPr,
+                &|_, _, _, sha| {
+                    assert_eq!(sha, tip);
+                    PrAtHead::Merged(merged_days_ago(30))
+                },
+                Utc::now(),
+            )
+            .unwrap()
+        };
+        let outcome = reclaim();
+        assert_eq!(outcome.worktrees_removed, 0, "{outcome:?}");
+        assert_eq!(outcome.preserved, ["unpublished work in worktree root ref SAVED_HEAD"]);
+        assert_eq!(raw_git(&checkout, &["rev-parse", "SAVED_HEAD"]), draft);
+
+        let refspec = format!("{draft}:refs/heads/draft");
+        raw_git(&repo, &["push", volume.remote.to_str().unwrap(), &refspec]);
+        let published = reclaim();
+        assert_eq!(published.worktrees_removed, 1, "{published:?}");
+        assert!(!checkout.exists());
+    }
+
     /// #17513: an administration-directory entry that could name work and
     /// cannot be classified or read keeps an otherwise eligible checkout
     /// with a bounded reason — an unknown directory, a file that is no ref,
@@ -4102,7 +4179,7 @@ mod tests {
         assert!(open.exists() && refused.exists() && submodule.join("module/fixture").is_file());
         assert!(!taken.exists(), "the clean merged checkout is the one that goes");
         assert_eq!(outcome.worktrees_removed, 1);
-        assert_eq!(outcome.worktrees_failed, 2);
+        assert_eq!(outcome.worktrees_failed, 1);
         assert_eq!(outcome.worktrees_scanned, 4);
         assert_eq!(outcome.bytes, held, "nothing is freed by a removal that failed");
         assert_eq!(outcome.removed.len(), 1, "{:?}", outcome.removed);
@@ -4119,22 +4196,22 @@ mod tests {
         let gate = note("repo/.loom/worktrees/issue-40");
         assert_eq!(gate.disposition, PRESERVED);
         assert_eq!(gate.reason, "PR still open");
-        for (path, cause) in [
-            ("repo/.loom/worktrees/cache\nrefused", "modified or untracked files"),
-            ("repo/.loom/worktrees/issue-43", "initialized submodule"),
-        ] {
-            let failed = note(path);
-            assert_eq!(failed.disposition, REMOVAL_FAILED);
-            assert_eq!(
-                failed.reason,
-                format!(
-                    "workspace Git worktree failed (exit status: 128, cause: {cause}); work is retained for recovery"
-                )
-            );
-        }
+        let submodule = note("repo/.loom/worktrees/issue-43");
+        assert_eq!(submodule.disposition, PRESERVED);
+        let modules_reason =
+            "worktree metadata unreadable (modules: a directory that may hold saved work)";
+        assert_eq!(submodule.reason, modules_reason);
+        let failed = note("repo/.loom/worktrees/cache\nrefused");
+        assert_eq!(failed.disposition, REMOVAL_FAILED);
+        assert_eq!(
+            failed.reason,
+            "workspace Git worktree failed (exit status: 128, cause: modified or untracked files); work is retained for recovery"
+        );
         assert_eq!(outcome.checkouts.len(), 3);
         // The reason buckets count gates' decisions only.
-        assert_eq!(outcome.preserved, ["PR still open"]);
+        assert_eq!(outcome.preserved.len(), 2);
+        assert!(outcome.preserved.contains(&gate.reason));
+        assert!(outcome.preserved.contains(&submodule.reason));
 
         // The host line names each kept checkout beside its reason — the
         // refusal with its cause — and the refusal is its own warning.
@@ -4146,20 +4223,15 @@ mod tests {
             .find(|line| line.contains("removed 1 worktree(s)"))
             .expect("the seat's summary line");
         assert!(summary.contains("repo/.loom/worktrees/issue-40: PR still open (preserved)"));
+        assert!(summary
+            .contains(&format!("repo/.loom/worktrees/issue-43: {modules_reason} (preserved)")));
         let warnings = lines_at(&logs, log::Level::Warn);
-        assert_eq!(warnings.len(), 2, "{logs:?}");
+        assert_eq!(warnings.len(), 1, "{logs:?}");
         assert!(
             warnings.iter().any(|line| {
                 line.contains("could not remove repo/.loom/worktrees/cache\\nrefused")
                     && line.contains("cause: modified or untracked files")
                     && !line.contains('\n')
-            }),
-            "{logs:?}"
-        );
-        assert!(
-            warnings.iter().any(|line| {
-                line.contains("could not remove repo/.loom/worktrees/issue-43")
-                    && line.contains("cause: initialized submodule")
             }),
             "{logs:?}"
         );
@@ -4175,8 +4247,8 @@ mod tests {
             })
             .unwrap();
         assert_eq!(reap.attributes["loom.reaper.removed"], "1");
-        assert_eq!(reap.attributes["loom.reaper.failed"], "2");
-        assert_eq!(reap.attributes["loom.reaper.preserved"], "1");
+        assert_eq!(reap.attributes["loom.reaper.failed"], "1");
+        assert_eq!(reap.attributes["loom.reaper.preserved"], "2");
     }
 
     /// #17485: a Git error that stops inspection names the checkout it
@@ -7552,6 +7624,8 @@ mod tests {
         let (control, control_rec, _) = volume.additional_clone("control-55555555");
         let base = raw_git(&control, &["rev-parse", "HEAD"]);
         std::fs::write(control.join(".git/ORIG_HEAD"), format!("{base}\n")).unwrap();
+        std::fs::create_dir(control.join(".git/lost-found")).unwrap();
+        std::fs::create_dir(control.join(".git/modules")).unwrap();
         raw_git(&control, &["fetch", "origin"]);
         evict(&control);
 
@@ -7630,6 +7704,93 @@ mod tests {
             assert!(tree.join(".git").is_dir() && tree_rec.is_file());
             assert_eq!(raw_git(&tree, &["rev-parse", "HEAD@{1}"]), tree_draft);
         }
+    }
+
+    #[test]
+    fn whole_clone_removal_preserves_lost_and_found_and_submodule_work() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let now = Utc::now();
+        let (lost, lost_record, _) = volume.additional_clone("lost");
+        let lost_draft = raw_git(
+            &lost,
+            &[
+                "commit-tree",
+                "HEAD^{tree}",
+                "-p",
+                "HEAD",
+                "-m",
+                "lost draft",
+            ],
+        );
+        raw_git(&lost, &["fsck", "--lost-found"]);
+        let saved = lost.join(".git/lost-found/commit").join(lost_draft);
+        assert!(saved.is_file());
+
+        let (parent, parent_record, _) = volume.additional_clone("parent");
+        raw_git(
+            &parent,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--",
+                volume.remote.to_str().unwrap(),
+                "nested",
+            ],
+        );
+        raw_git(&parent, &["commit", "-m", "add submodule"]);
+        raw_git(&parent, &["push", "origin", "HEAD:refs/heads/published"]);
+        raw_git(&parent, &["fetch", "origin"]);
+        let nested = parent.join("nested");
+        let draft = raw_git(
+            &nested,
+            &[
+                "commit-tree",
+                "HEAD^{tree}",
+                "-p",
+                "HEAD",
+                "-m",
+                "submodule draft",
+            ],
+        );
+        raw_git(&nested, &["update-ref", "refs/heads/draft", &draft]);
+        assert!(raw_git(&parent, &["status", "--porcelain"]).is_empty());
+
+        for (clone, record) in [(&lost, &lost_record), (&parent, &parent_record)] {
+            let entries = repository::working_tree_entries(clone).unwrap();
+            repository::evict_working_tree(clone, &entries).unwrap();
+            set_mtime(record, now - Duration::days(60));
+        }
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &|_, _, _, _| PrAtHead::NoPr, &no_pr, now)
+                .unwrap();
+
+        assert!(!outcome.clone_inspection_incomplete(), "{outcome:?}");
+        assert_eq!((outcome.clones_scanned, outcome.clones_removed), (2, 0), "{outcome:?}");
+        let reasons = outcome.clones_preserved.join("\n");
+        assert!(
+            reasons.contains("lost-found: a directory that may hold saved work"),
+            "{reasons}"
+        );
+        assert!(reasons.contains("modules: a directory that may hold saved work"), "{reasons}");
+        assert!(saved.is_file() && lost_record.is_file() && parent_record.is_file());
+        let submodule_git = parent.join(".git/modules/nested");
+        assert_eq!(
+            raw_git(
+                &parent,
+                &[
+                    "--git-dir",
+                    submodule_git.to_str().unwrap(),
+                    "--work-tree",
+                    parent.to_str().unwrap(),
+                    "rev-parse",
+                    "refs/heads/draft"
+                ]
+            ),
+            draft
+        );
     }
 
     #[test]
