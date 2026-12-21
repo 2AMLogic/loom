@@ -163,6 +163,7 @@ mod merge_pr_remove_gate;
 mod merge_pr_required_checks;
 mod merge_pr_response;
 mod merge_pr_retarget_children;
+mod merge_pr_review_signal_guards;
 mod merge_pr_sequence;
 mod merge_pr_stacked_children;
 mod merge_pr_tree_checks;

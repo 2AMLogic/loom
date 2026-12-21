@@ -478,17 +478,15 @@ guard_call_line="$(grep 'merge-pr loom-pr-guard' "$MERGE_PR_SRC")"
 assert_contains "$guard_call_line" '${flags[@]+"${flags[@]}"}' \
   "the loom-pr-guard call site expands flags with the empty-safe idiom (#9461)"
 
-# Assert the guard is invoked BEFORE the auto-merge path (line ordering): the
-# _check_loom_pr_label invocation must precede `# Handle auto-merge mode`.
-guard_line="$(grep -n '^_check_loom_pr_label$' "$MERGE_PR_SRC" | head -1 | cut -d: -f1)"
-automerge_line="$(grep -n '^# Handle auto-merge mode' "$MERGE_PR_SRC" | head -1 | cut -d: -f1)"
-if [[ -n "$guard_line" && -n "$automerge_line" && "$guard_line" -lt "$automerge_line" ]]; then
-    ordered="yes"
-else
-    ordered="no (guard=$guard_line automerge=$automerge_line)"
-fi
-assert_eq "yes" "$ordered" \
-  "guard is invoked before both merge paths (before '# Handle auto-merge mode')"
+# Assert the guard is invoked BEFORE the auto-merge path. That used to be
+# pinned by scanning THIS script's source for its call and comparing line
+# numbers against `# Handle auto-merge mode`; #8191's orchestrator slice moved
+# the invocation into `_run_review_signal_guards` (loom-daemon merge-pr
+# review-signal-guards), so the call is no longer a line of its own.
+retired "merge-pr.sh's source invokes _check_loom_pr_label on its own line, before '# Handle auto-merge mode'" \
+  "the loom:pr review-signal guard must run before the merge is attempted, or a head no Judge reviewed can be squash-merged (#7419)" \
+  "the invocation is now the first guard of the sequence in loom-daemon/src/merge_pr/review_signal_guards.rs, reached through _run_review_signal_guards; this function remains only as the fallback a daemon predating the verb takes, and the scan above cannot see the call inside that dispatch" \
+  "merge_pr::review_signal_guards::tests::a_missing_loom_pr_blocks_before_any_later_guard_or_read requires a missing loom:pr to stop the sequence before any later guard or forge read, merge_pr_review_signal_guards_differential::live_wrapper_guarded_entry_point_table drives the real wrapper under set -euo pipefail and requires that refusal to exit 1 with nothing after the dispatch and no forge write (and an approved fixture to reach the forge exactly once), and differential_corpus_matches_the_retired_shell_byte_for_byte compares every warning, refusal, forge call and exit code with the frozen shell that this assertion used to guard."
 
 # --- Summary ---
 echo ""

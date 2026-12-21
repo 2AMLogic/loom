@@ -107,7 +107,9 @@ impl VerdictContradictionArgs {
 
 /// The predecessor named by the PR's live trusted `loom:sequence` marker, or
 /// `None` on any read/parse failure (display only — never changes the hold).
-fn sequenced_after(nwo: &str, pr: &str) -> Option<u32> {
+/// Shared with the review-signal guard sequence
+/// (`super::merge_pr_review_signal_guards`), which renders the same line.
+pub(super) fn sequenced_after(nwo: &str, pr: &str) -> Option<u32> {
     use crate::merge_pr::sequence;
     let pr: u32 = pr.parse().ok()?;
     let root = std::env::current_dir().ok()?;

@@ -356,21 +356,16 @@ assert_contains "$src" "merge-pr verdict-contradiction" \
 assert_not_contains "$src" '"$1" == "--allow-verdict-contradiction"' \
   "no bypass flag exists for this guard (deliberate — see merge-pr.sh's comment above the guard)"
 
-# Assert the guard is invoked BEFORE the auto-merge path (line ordering),
-# same convention as test-merge-pr-loom-pr-label-guard.sh.
-guard_match="$(grep -n '^_check_verdict_label_contradiction$' "$MERGE_PR_SRC" || true)"
-guard_line="${guard_match%%$'\n'*}"
-guard_line="${guard_line%%:*}"
-automerge_match="$(grep -n '^# Handle auto-merge mode' "$MERGE_PR_SRC" || true)"
-automerge_line="${automerge_match%%$'\n'*}"
-automerge_line="${automerge_line%%:*}"
-if [[ -n "$guard_line" && -n "$automerge_line" && "$guard_line" -lt "$automerge_line" ]]; then
-    ordered="yes"
-else
-    ordered="no (guard=$guard_line automerge=$automerge_line)"
-fi
-assert_eq "yes" "$ordered" \
-  "guard is invoked before both merge paths (before '# Handle auto-merge mode')"
+# Assert the guard is invoked BEFORE the auto-merge path. That used to be
+# pinned by scanning THIS script's source for its call and comparing line
+# numbers against `# Handle auto-merge mode` (the convention of
+# test-merge-pr-loom-pr-label-guard.sh); #8191's orchestrator slice moved the
+# invocation into `_run_review_signal_guards` (loom-daemon merge-pr
+# review-signal-guards), so the call is no longer a line of its own.
+retired "merge-pr.sh's source invokes _check_verdict_label_contradiction on its own line, before '# Handle auto-merge mode'" \
+  "the verdict-label contradiction guard must run before the merge is attempted, or a PR a reviewer explicitly refused can merge beside its loom:pr (#8112)" \
+  "the invocation is now the last guard of the sequence in loom-daemon/src/merge_pr/review_signal_guards.rs, reached through _run_review_signal_guards; this function remains only as the fallback a daemon predating the verb takes, and the scan above cannot see the call inside that dispatch" \
+  "merge_pr::review_signal_guards::tests::without_release_hold_the_same_labels_are_a_contradiction and a_sequenced_only_contradiction_holds_with_exit_7 pin the refusal and the exit-7 hold over the label set the guards before it left, merge_pr_review_signal_guards_differential::live_wrapper_guarded_entry_point_table drives the real wrapper under set -euo pipefail and requires the contradiction to exit 1 and the sequencing hold to exit 7 with nothing after the dispatch, and differential_corpus_matches_the_retired_shell_byte_for_byte compares every warning, refusal, forge call and exit code with the frozen shell that this assertion used to guard."
 
 # --- Summary ---
 echo ""

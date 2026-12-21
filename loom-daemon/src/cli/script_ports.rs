@@ -1050,6 +1050,14 @@ pub(crate) enum MergePrCommand {
     /// Emits `LEVEL\ttext` records ending in a `LOOM-PRE-MERGE-GUARDS `
     /// terminator, exiting 0 (every guard passed) or 1 (one refused).
     PreMergeGuards(super::merge_pr_pre_merge_guards::PreMergeGuardsArgs),
+
+    /// The review-signal guards (#8191 slice): the `loom:pr` review-signal
+    /// guard with its hold-state warning and override comment, the
+    /// `--release-hold` decision and the verdict-label contradiction, run in
+    /// that order in one process. Emits records ending in a
+    /// `LOOM-REVIEW-SIGNAL-GUARDS ` terminator, exiting 0 (every guard
+    /// passed), 1 (one refused) or 7 (held by a sequencing order).
+    ReviewSignalGuards(super::merge_pr_review_signal_guards::ReviewSignalGuardsArgs),
 }
 
 impl MergePrCommand {
@@ -1098,6 +1106,7 @@ impl MergePrCommand {
             MergePrCommand::PostMergeCleanup(args) => args.run(),
             MergePrCommand::PostMergeBookkeeping(args) => args.run(),
             MergePrCommand::PreMergeGuards(args) => args.run(),
+            MergePrCommand::ReviewSignalGuards(args) => args.run(),
         }
     }
 }

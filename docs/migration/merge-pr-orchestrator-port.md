@@ -113,13 +113,16 @@ is `Part of #8191`; only the last closes it.
    loop, in-process response classification/routing, head-moved (exit 3) and
    required-status-check (exit 5) handling, and two-attempt post-merge
    verification landed as `merge-pr merge-exec`.
-4. **Pre-merge guard sequence** — **PARTLY DONE** (see "Slice 6 status"
-   below): the merge-ordering pin, version-policy and workflow-scope guards
-   landed as `merge-pr pre-merge-guards`. Still shell: the `loom:pr`
-   review-signal guard, `--release-hold` (which rewrites the label set the
-   contradiction guard reads, so the two move together), the verdict-label
-   contradiction, `merge.treeChecks`, the merge-time head pin (exit 8), the
-   required-context gate (exit 5) and the `--dry-run` exit.
+4. **Pre-merge guard sequence** — **PARTLY DONE** (see "Slice 6 status" and
+   "Slice 7 status" below): the merge-ordering pin, version-policy and
+   workflow-scope guards landed as `merge-pr pre-merge-guards`; the `loom:pr`
+   review-signal guard (with its hold-state warning and override comment),
+   the `--release-hold` decision (which rewrites the label set the
+   contradiction guard reads, so the two moved together) and the verdict-label
+   contradiction landed as `merge-pr review-signal-guards`. Still shell: the
+   deferred `--release-hold` write (`_apply_champion_hold_release`, after the
+   required-context gate), `merge.treeChecks`, the merge-time head pin
+   (exit 8), the required-context gate (exit 5) and the `--dry-run` exit.
 5. **Front end** (arg parsing, forge/`gh` resolution, PR fetch,
    `--expected-head`) and the stub, with `LOOM_SCRIPT_HELPER_MISSING_RC`.
    This slice removes the last source-text dependency and closes #8191.
@@ -364,3 +367,82 @@ stub `gh` and byte-identical repositories, and compares every `warning` and
 `error` call, every forge call, the parent pin ref and the exit code; the
 skew matrix drives the real wrapper with a missing, lacking, muted, crashed
 and truncated binary.
+
+## Slice 7 status: review-signal guards (`merge-pr review-signal-guards`)
+
+What moved: the dispatch of the three guards between the policy guards and
+`merge.treeChecks` — `_check_loom_pr_label` (the `loom:pr` decision, its
+`champion:hold-state` staleness warning and its `--allow-unapproved` audit
+comment), `_release_champion_hold` (the decision half of `--release-hold`)
+and `_check_verdict_label_contradiction` (including the exit-7 sequencing
+hold) — into `loom-daemon/src/merge_pr/review_signal_guards.rs`, calling
+`loom_pr_guard::assess`, `hold_state::assess`, `hold_release::evaluate`,
+`labels::contradiction` and the sequence-marker read in-process over a
+pluggable `Host` trait. The three read the same PR comment listing and the
+same label set; `--release-hold` strips `loom:blocked` from the set the
+contradiction guard reads, so the decision, the strip and the read moved
+together. The shell keeps the five functions, unchanged, as the fallback, and
+`_run_review_signal_guards`, the wrapper that dispatches.
+
+Design decisions a later slice should know about:
+
+- **The deferred hold-release write is handed back, not done.** The audit
+  comment and the `loom:blocked` removal still happen in
+  `_apply_champion_hold_release`, after `_check_required_checks` passes
+  (#14101). The verb emits `HOLD-RELEASE-LINES<TAB>n<TAB>operator` with the
+  body, and the wrapper sets the same three globals the shell function set.
+  That write moves with the required-context gate, in the next slice.
+- **At most one override audit comment per run, from either side.** The verb
+  prints `OVERRIDE-COMMENT` BEFORE it posts, and the wrapper sets
+  `_LOOM_PR_OVERRIDE_COMMENTED=true` on seeing it. A run that then ends
+  without a terminator falls back to the shell guards with that flag kept, so
+  `_check_loom_pr_label` does not post a second. A crash between the claim and
+  the post can lose the note, never duplicate it; that is the fail-open
+  direction this comment always had (the warning is the log record).
+- **Fallback recomputes, it does not resume.** On an unresolved run the
+  wrapper restores `PR_LABELS` to the set it read before the dispatch and
+  clears the pending release before the shell guards run again, so the strip
+  is made once, by whichever side finished. Every read is repeatable.
+- **Two new record shapes, because the shell printed to two streams.** The
+  exit-7 path printed the `LOOM-SEQUENCED-HOLD` line on stdout with a bare
+  `echo` and the refusal and the `Exiting 7` note on stderr, each one
+  `warning` call: `PLAIN<TAB>text` is the bare echo and
+  `STDERR-WARNING-LINES<TAB>n` is one `warning ... >&2`. All of the wording
+  the shell used to own (the `[dry-run]` lines, the `Exiting 7` note, the
+  stale-check override note) is emitted by the verb as records; the wrapper
+  replays and decides nothing.
+- **The trusted-comment read is the shell's argv, in-process.** The listing
+  is `gh api repos/<nwo>/issues/<pr>/comments --paginate`, as
+  `_trusted_pr_comments` fetched it, and the #9548 filter is
+  `comment_trust::TrustPolicy` — the code `forge trusted-comments` ran — so
+  the subprocess hop is gone and the differential compares the same forge
+  calls on both sides. On Gitea the host says so on stderr and answers
+  nothing, as the shell function did.
+- **`gh api user` is the family's second asker-dependent read** (after
+  `merge-pr workflow-scope`'s scope probe, #13744): it names the operator in
+  the audit comment, so it must answer for the credential that will release
+  the hold and merge. It is pinned to the writer through
+  `GhInvocation::writer_identity`, listed in `tests/writer_read_guard.rs`.
+- **No version floor.** A daemon lacking the verb is never dispatched (the
+  `merge-pr --help` probe), and the shell guards it runs instead each carry
+  their own verb and floor, so the verb refuses nothing an older host did not
+  already refuse. `test-merge-pr-daemon-version-floor.sh` classifies it
+  `open`.
+
+Suites: `test-merge-pr-loom-pr-label-guard.sh` and
+`test-merge-pr-verdict-label-guard.sh` keep driving the retained functions and
+each retires its one source-order assertion under the three-part test
+(`retired()`) with a named successor:
+`merge_pr_review_signal_guards_differential::live_wrapper_guarded_entry_point_table`
+drives the real wrapper under `set -euo pipefail` and requires each guard's
+refusal and the sequencing hold to stop the script at the dispatch with no
+forge write, and an approved fixture to reach the forge exactly once — the
+table the 2026-12-03 Hermit note asked for. `hold-state-trust`,
+`label-freshness`, `release-hold` and `required-checks` are untouched: their
+`awk`/`grep` anchors are the retained functions' own lines. The differential
+(`loom-daemon/tests/merge_pr_review_signal_guards_differential.rs`) runs the
+frozen shell and the live wrapper against the same compiled binary, stub `gh`
+and recording forge-write stub over 26 scenarios; the skew matrix drives the
+real wrapper with a missing, lacking, muted, crashed, truncated and
+unresolvable binary, a daemon that claims the override comment and then dies,
+and a terminator spelled inside an announced payload.

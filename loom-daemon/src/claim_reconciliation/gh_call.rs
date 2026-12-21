@@ -116,7 +116,8 @@ pub(crate) fn forge_op_for(op: &str) -> Option<ForgeOp> {
         | "merged_obs.comments_trusted"
         | "merged_stack.comments"
         | "review_conflict.orphan_signal"
-        | "aged_hold.trusted_bodies" => ops::COMMENT_LIST,
+        | "aged_hold.trusted_bodies"
+        | "review_signal_guards.trusted_bodies" => ops::COMMENT_LIST,
         "claim.pr_labels" | "sequence.predecessor" | "ratification.pr_head" | "aged_hold.pull" => {
             ops::PR_VIEW_STATE
         }
