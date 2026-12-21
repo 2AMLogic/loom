@@ -1054,6 +1054,13 @@ pub(crate) enum MergePrCommand {
     /// terminator, or `LOOM-NEED close-targets` (exit 3, nothing done) — see
     /// `cli::merge_pr_post_merge_bookkeeping`.
     PostMergeBookkeeping(super::merge_pr_post_merge_bookkeeping::PostMergeBookkeepingArgs),
+
+    /// The pre-merge policy guards (#8191 slice): the merge-ordering pin
+    /// (`stacked-children`), the version policy (`version-policy`) and the
+    /// workflow scope (`workflow-scope`), run in that order in one process.
+    /// Emits `LEVEL\ttext` records ending in a `LOOM-PRE-MERGE-GUARDS `
+    /// terminator, exiting 0 (every guard passed) or 1 (one refused).
+    PreMergeGuards(super::merge_pr_pre_merge_guards::PreMergeGuardsArgs),
 }
 
 impl MergePrCommand {
@@ -1101,6 +1108,7 @@ impl MergePrCommand {
             MergePrCommand::CleanupPaths(args) => args.run(),
             MergePrCommand::PostMergeCleanup(args) => args.run(),
             MergePrCommand::PostMergeBookkeeping(args) => args.run(),
+            MergePrCommand::PreMergeGuards(args) => args.run(),
         }
     }
 }

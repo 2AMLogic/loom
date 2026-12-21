@@ -156,6 +156,7 @@ mod merge_pr_partial_reset;
 mod merge_pr_post_merge_bookkeeping;
 mod merge_pr_post_merge_cleanup;
 mod merge_pr_pr_state;
+mod merge_pr_pre_merge_guards;
 mod merge_pr_reconcile;
 mod merge_pr_refs;
 mod merge_pr_release_hold;
