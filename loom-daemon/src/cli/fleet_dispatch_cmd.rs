@@ -14,6 +14,7 @@ use crate::fleet_dispatch::{
     roster::{FleetStoreRoster, RosterSource},
     server::{self, Options, Server, SystemClock},
     table::{Policy, DEFAULT_GRACE, DEFAULT_NO_PROGRESS_LADDER},
+    write_hold,
 };
 
 /// `loom-daemon fleet-dispatch` arguments.
@@ -53,6 +54,12 @@ enum FleetDispatchCommand {
             default_value = "1800,7200,21600,86400"
         )]
         no_progress_cooldown_secs: String,
+        /// The fleet-wide hold on content-creating writes, seconds (#17575):
+        /// how long every host's claim waits after a host's lease comment is
+        /// refused because GitHub blocked content creation and the refusal
+        /// named no `Retry-After`. One probe write then ends the hold.
+        #[arg(long, value_name = "SECS", default_value_t = write_hold::DEFAULT_HOLD.as_secs())]
+        write_hold_secs: u64,
         /// The tailnet daemon's LocalAPI socket.
         #[arg(long, value_name = "PATH", default_value = DEFAULT_TAILSCALE_SOCKET)]
         tailscale_socket: PathBuf,
@@ -108,6 +115,7 @@ impl FleetDispatchArgs {
                 workspace,
                 grace_secs,
                 no_progress_cooldown_secs,
+                write_hold_secs,
                 tailscale_socket,
                 no_captain_gate,
             } => {
@@ -118,6 +126,7 @@ impl FleetDispatchArgs {
                     &workspace,
                     grace_secs,
                     ladder,
+                    Duration::from_secs(write_hold_secs),
                     tailscale_socket,
                     no_captain_gate,
                 )
@@ -228,12 +237,14 @@ fn parse_ladder(spec: &str) -> Result<[Duration; 4]> {
     Ok(ladder)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     bind: &str,
     port: u16,
     workspace: &str,
     grace_secs: u64,
     no_progress: [Duration; 4],
+    write_hold: Duration,
     tailscale_socket: PathBuf,
     no_captain_gate: bool,
 ) -> Result<()> {
@@ -315,6 +326,9 @@ async fn serve(
         .with_codex_health(root.clone())
         // #16596: key-mark reports are accepted only for registered pool accounts.
         .with_api_key_pool(root.clone())
+        // #17575: the fleet-wide hold on a content-creation block lasts
+        // `--write-hold-secs` when the refusal named no `Retry-After`.
+        .with_write_hold(write_hold)
         // #13943: and a `tokens refresh --fleet` request makes the captain
         // produce that probe on demand instead of waiting for the next tick.
         .with_token_refresh(probe),
@@ -325,11 +339,12 @@ async fn serve(
         .map_err(|e| anyhow!("failed to bind {addr}:{port}: {e}"))?;
     println!(
         "loom-daemon fleet-dispatch serve: listening on http://{} (epoch {epoch}, assignment \
-         TTL {}s, grace {}s, no-progress cooldown {:?}s)",
+         TTL {}s, grace {}s, no-progress cooldown {:?}s, write hold {}s)",
         listener.local_addr()?,
         policy.assignment_ttl.as_secs(),
         policy.grace.as_secs(),
-        policy.no_progress.map(|d| d.as_secs())
+        policy.no_progress.map(|d| d.as_secs()),
+        write_hold.as_secs()
     );
     let _maintenance = server::spawn_maintenance(Arc::clone(&server), source, opts);
     let effective = crate::config_resolver::resolve_effective_config(&root);

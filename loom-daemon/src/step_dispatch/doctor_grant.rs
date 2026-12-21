@@ -944,6 +944,7 @@ impl GhClose {
 fn post_failure(e: crate::cli::pr_lease::PostFailure) -> String {
     match e {
         crate::cli::pr_lease::PostFailure::WriterLimited(limited) => format!("{limited:?}"),
+        crate::cli::pr_lease::PostFailure::ContentBlocked(block) => block.stderr_line(),
         crate::cli::pr_lease::PostFailure::Other(reason) => reason,
     }
 }
