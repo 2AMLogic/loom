@@ -28,7 +28,7 @@ mod profile_check;
 pub(crate) mod profiles;
 pub(crate) mod prompt;
 pub(crate) mod rejection;
-mod replay;
+pub(crate) mod replay;
 pub mod sccache_server;
 
 pub use profile_check::{cli as profile_cli, WorkerArgs as WorkerCommand};
@@ -896,11 +896,16 @@ pub fn run(args: WorkerArgs) -> Result<(), LaunchError> {
         telemetry::trace::{SpanName, SpanStatus},
     };
     // Inspect explicitly opted-in replay jobs before workspace config, runtime
-    // fallback, or account selection. Qualification always stops before exec.
-    if let Some(mode) = std::env::var_os("LOOM_2AM_REPLAY") {
-        return Err(replay::qualify(&mode, &args));
-    }
-    let root = workspace(args.scripts_dir.as_deref())?;
+    // fallback, or account selection. Qualification always stops before exec;
+    // `admit-v1` returns a bound ReplayProof that stays attached through exec.
+    let replay_proof = match std::env::var_os("LOOM_2AM_REPLAY") {
+        Some(mode) => Some(replay::enter(&mode, &args)?),
+        None => None,
+    };
+    let root = match &replay_proof {
+        Some(proof) => proof.workspace().to_path_buf(),
+        None => workspace(args.scripts_dir.as_deref())?,
+    };
     let role = nonempty_env("LOOM_ROLE").or_else(|| {
         Options::parse(&args.args).ok().and_then(|o| {
             o.prompt
@@ -915,14 +920,16 @@ pub fn run(args: WorkerArgs) -> Result<(), LaunchError> {
         .and_then(|a| a.child(SpanName::RuntimePreflight, Default::default()))
         .or_else(|| lifecycle::inherited(&root, SpanName::RuntimePreflight, Default::default()));
     let mut resolved_runtime = None;
-    let result = run_preflight(
+    let result = prepare_worker(
         args,
         &root,
         role.as_deref(),
         preflight.as_ref(),
         attempt.as_ref(),
         &mut resolved_runtime,
-    );
+        replay_proof.as_ref(),
+    )
+    .and_then(PreparedWorker::launch);
     if let Some(span) = preflight {
         // A rejected preflight is one of the two shapes an operator reports
         // ("the attempt failed in 300 ms with no runtime span"): record the
@@ -1111,14 +1118,70 @@ fn resolve_prompt_modifier(
         })
 }
 
-fn run_preflight(
+/// Everything that must stay live until the worker is handed off, including
+/// the private seat's lease or the replay proof that must be checked at exec.
+struct PreparedWorker<'a> {
+    command: Command,
+    log: Box<dyn Write>,
+    proxy: Option<egress_proxy::Prepared>,
+    runtime_span: Option<crate::observability::lifecycle::Span>,
+    _private_selection: Option<crate::tokens_pool::private_workspace::dispatch::Selection>,
+    replay: Option<&'a replay::ReplayProof>,
+}
+
+impl PreparedWorker<'_> {
+    /// Native container and seat transports complete their own preflight.
+    fn transport(
+        command: Command,
+        log: Box<dyn Write>,
+        proxy: Option<egress_proxy::Prepared>,
+    ) -> Self {
+        Self {
+            command,
+            log,
+            proxy,
+            runtime_span: None,
+            _private_selection: None,
+            replay: None,
+        }
+    }
+
+    fn launch(mut self) -> Result<(), LaunchError> {
+        if let Some(proof) = self.replay {
+            proof.hold(&mut self.command)?;
+        }
+        let result = if let Some(prepared) = self.proxy {
+            // The launcher serves the credential proxy for the lifetime of the child.
+            egress_proxy::run_with_proxy(prepared, self.command, &mut self.log)
+        } else {
+            exec(self.command)
+        };
+        if let Some(span) = self.runtime_span {
+            let mut attrs =
+                crate::observability::lifecycle::attributes(&[("loom.result", "spawn_failed")]);
+            attrs.insert(
+                crate::observability::lifecycle::FAILURE_CLASS.into(),
+                "launch-failed".into(),
+            );
+            attrs.insert(
+                crate::telemetry::trace::STATUS_MESSAGE.into(),
+                "runtime run ended with spawn_failed (launch-failed)".into(),
+            );
+            span.finish_attributes(crate::telemetry::trace::SpanStatus::Error, attrs);
+        }
+        result
+    }
+}
+
+fn prepare_worker<'a>(
     args: WorkerArgs,
     root: &Path,
     invocation_role: Option<&str>,
     preflight: Option<&crate::observability::lifecycle::Span>,
     attempt: Option<&crate::observability::lifecycle::Span>,
     resolved_runtime: &mut Option<LaunchRuntime>,
-) -> Result<(), LaunchError> {
+    replay_proof: Option<&'a replay::ReplayProof>,
+) -> Result<PreparedWorker<'a>, LaunchError> {
     let mut trace_identity = crate::telemetry::trace::TraceAttributes::new();
     let config = crate::config_resolver::resolve_effective_config(root);
     let resolution = resolve_launch_runtime(root, &config)
@@ -1171,7 +1234,40 @@ fn run_preflight(
     // the launch's spans name. Hoisted for the same reason: it is resolved
     // inside the arm below and would die with it.
     let mut pool_account: Option<String> = None;
-    let mut command = if let Some(harness) = Harness::parse(&runtime) {
+    let mut codex_account = None;
+    let mut command = if let Some(proof) = replay_proof {
+        // The supervisor already bound the adapter, arguments and reserved seat.
+        // Do not apply checkout prompt modifiers or draw tier-3 credentials.
+        record_resolved_runtime(log.as_mut(), &runtime, source)?;
+        let role = nonempty_env("LOOM_ROLE").ok_or_else(|| {
+            LaunchError::config("replay admission: missing LOOM_ROLE")
+                .with_stage(LaunchStage::RoleAdmission)
+        })?;
+        if !proof.satisfies(&runtime, &role) {
+            return Err(LaunchError::config("replay admission: runtime or role changed")
+                .with_stage(LaunchStage::RoleAdmission));
+        }
+        let admitted = crate::runtime_admission::resolve_and_admit_in(
+            root,
+            &role,
+            Some(&runtime),
+            crate::runtime_admission::AdmissionContext::Replay(proof),
+        )
+        .map_err(|e| LaunchError::config(e.diagnostic()).with_stage(LaunchStage::RoleAdmission))?;
+        if let Some(execution) = &admitted.execution {
+            writeln!(
+                log,
+                "{}{}",
+                crate::runtime_admission::CONTAINMENT_LOG_MARKER,
+                execution.summary()
+            )
+            .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))?;
+        }
+        codex_account = Some(proof.account().to_owned());
+        let mut command = Command::new(scripts.join("spawn-codex.sh"));
+        command.args(&args.args);
+        command
+    } else if let Some(harness) = Harness::parse(&runtime) {
         let options =
             Options::parse(&args.args).map_err(|e| e.or_stage(LaunchStage::WorkerOptions))?;
         record_resolved_runtime(
@@ -1322,7 +1418,7 @@ fn run_preflight(
             log.flush().map_err(|e| {
                 LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite)
             })?;
-            return exec(command);
+            return Ok(PreparedWorker::transport(command, log, None));
         }
 
         // Per-sweep ephemeral containment (issue #8403). Decided here, after
@@ -1392,11 +1488,11 @@ fn run_preflight(
                 writeln!(log, "{}", prepared.dispatch_marker())
                     .and_then(|()| log.flush())
                     .map_err(|e| LaunchError::config(e.to_string()))?;
-                return egress_proxy::run_with_proxy(prepared, command, &mut log);
+                return Ok(PreparedWorker::transport(command, log, Some(prepared)));
             }
             log.flush()
                 .map_err(|e| LaunchError::config(e.to_string()))?;
-            return exec(command);
+            return Ok(PreparedWorker::transport(command, log, None));
         }
         // Inside the container, the re-exec'd copy falls through to here (the
         // sentinel made `resolve` return `None`). Materialize the per-launch
@@ -1669,23 +1765,23 @@ fn run_preflight(
                 })?;
             }
         }
-        // #14167: a legacy adapter's launch facts are the `--model`/`--effort`
-        // its documented precedence resolves — exactly what the dispatch step
-        // handed this child over and what `loom.step.model_launched` records
-        // daemon-side. Only the adapters whose precedence Loom documents
-        // (claude, codex) are read; anything else an adapter script picks for
-        // itself stays off the span.
-        if matches!(runtime.as_str(), "claude" | "codex") {
-            let (model, effort) = adapter_launch_facts(runtime.as_str(), &args.args);
-            if let Some(model) = model {
-                trace_identity.insert("loom.model".into(), model);
-            }
-            if let Some(effort) = effort {
-                trace_identity.insert("loom.effort".into(), effort);
-            }
-        }
         command
     };
+    // #14167: a legacy adapter's launch facts are the `--model`/`--effort`
+    // its documented precedence resolves — exactly what the dispatch step
+    // handed this child over and what `loom.step.model_launched` records
+    // daemon-side. Only the adapters whose precedence Loom documents
+    // (claude, codex) are read; anything else an adapter script picks for
+    // itself stays off the span.
+    if matches!(runtime.as_str(), "claude" | "codex") {
+        let (model, effort) = adapter_launch_facts(runtime.as_str(), &args.args);
+        if let Some(model) = model {
+            trace_identity.insert("loom.model".into(), model);
+        }
+        if let Some(effort) = effort {
+            trace_identity.insert("loom.effort".into(), effort);
+        }
+    }
     // #9473 red line: the gateway contract never crosses into the exec'd
     // process — not `spawn-claude.sh` / `spawn-codex.sh` (subscription seats),
     // and not a native harness either, which holds a routed key only under
@@ -1694,8 +1790,8 @@ fn run_preflight(
     if runtime != "agy" {
         command.env_remove(AGY_WORKER_DAEMON_BIN_ENV);
     }
-    let mut codex_account = None;
-    let private_selection = if runtime == "codex"
+    let private_selection = if replay_proof.is_none()
+        && runtime == "codex"
         && std::env::var_os("LOOM_PRIVATE_LEASE_FD").is_none_or(|fd| fd.is_empty())
         && nonempty_env("LOOM_CODEX_NO_EXEC").is_none()
     {
@@ -1851,10 +1947,13 @@ fn run_preflight(
     // and everything else execs the next `gh` untouched. `LOOM_GH_SHIM=0`
     // opts out; see defaults/docs/gh-cached.md. The order is
     // `agent_gh::session_path`, shared with interactive sessions (#10516).
-    let current = std::env::var_os("PATH");
-    let path = crate::agent_gh::session_path(current.as_deref());
-    if let Some(path) = path {
-        command.env("PATH", path);
+    // Replay inherits the supervisor's protected PATH. The worker-owned
+    // shim directory cannot be part of that search path.
+    if replay_proof.is_none() {
+        let current = std::env::var_os("PATH");
+        if let Some(path) = crate::agent_gh::session_path(current.as_deref()) {
+            command.env("PATH", path);
+        }
     }
     // 2am#4367 P4: no gh update check, and the gateway profiles the front's
     // classified reads use — exported only while the daemon has them live.
@@ -2036,26 +2135,14 @@ fn run_preflight(
     log.flush()
         .map_err(|e| LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite))?;
     rejection::Reporter::scrub(&mut command);
-    let result = if let Some(prepared) = native_prepared {
-        // #11300 slice 3, item 5: this launcher stays alive as the harness's
-        // parent for exactly the launch's lifetime — the one native path that
-        // does not `exec` — serving the proxy and closing the placeholder the
-        // moment the child exits.
-        egress_proxy::run_with_proxy(prepared, command, &mut log)
-    } else {
-        exec(command)
-    };
-    if let Some(span) = runtime_span {
-        let mut attrs =
-            crate::observability::lifecycle::attributes(&[("loom.result", "spawn_failed")]);
-        attrs.insert(crate::observability::lifecycle::FAILURE_CLASS.into(), "launch-failed".into());
-        attrs.insert(
-            crate::telemetry::trace::STATUS_MESSAGE.into(),
-            "runtime run ended with spawn_failed (launch-failed)".into(),
-        );
-        span.finish_attributes(crate::telemetry::trace::SpanStatus::Error, attrs);
-    }
-    result
+    Ok(PreparedWorker {
+        command,
+        log,
+        proxy: native_prepared,
+        runtime_span,
+        _private_selection: private_selection,
+        replay: replay_proof,
+    })
 }
 
 #[cfg(unix)]
