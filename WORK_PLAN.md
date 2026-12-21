@@ -7,13 +7,12 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-21T14:51:14Z (snapshot; compare against live labels)_
+_Generated: 2026-12-21T21:20:27Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
 - **#17051**: fix(champion): record a reaped merge lease's own outcome; drop rm -f from the pin block *(held: champion merge-risk hold)*
-- **#17079**: fix(guard): model escaped quotes in the catastrophic comment masker *(held: champion merge-risk hold: merge order)*
 - **#17533**: feat(merge-pr): port the review-signal guards to one Rust orchestrator *(held: champion merge-risk hold)*
 
 ## Very Important
@@ -45,12 +44,15 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#16472**: Codex: an early provider reset is invisible while accounts are held, and the manual release is per workspace *(held)*
 - **#16592**: Export current daemon process RSS in bytes for each host *(held)*
 - **#16710**: Watch required main CI for protected merges and automatically revert a confirmed failure
-- **#16734**: Builder failure spans: record exit code, model, failure category, artifact state and cost
 - **#17033**: Champion merge leases on approved, clean PRs are reaped with outcome=none and never merge
 - **#17177**: Epic: rewrite the destructive-command guard in Rust with a real shell parser that fails closed (retire guard-destructive-generic.sh)
-- **#17279**: wait-checks: a newer zero-job startup_failure run pins a head RED forever (vanished-run fold vs. created_at supersession)
 - **#17441**: notify-cleared-blockers: unparking a pre-curation loom:triage issue adds loom:curated alongside loom:triage
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work}
+- **#17556**: Captain-managed burst mode: a time-boxed config overlay switched at runtime, with a real expiry *(held)*
+- **#17558**: Apply the active fleet overlay to new crew launches and expire it locally
+- **#17559**: Run recurring burst windows with manual override and an optional quota gate
+- **#17560**: Expose captain controls through MCP and report burst state at launch *(held)*
+- **#17573**: Fleet-wide budget and backoff for GitHub content creation: a write burst blocked the writer App and stopped all dispatch *(held)*
 
 ## Ready
 
@@ -65,7 +67,6 @@ _None._
 - **#8191**: Port merge-pr.sh to a daemon subcommand (1,458 lines; 48 fixes in 6 months, and the ratchet now blocks fixing it) — open PR #17533 (held)
 - **#16272**: Run OpenCode, generic and host Codex role runs in a per-step loom-agents.slice scope like Claude — open PR #16311 (held)
 - **#16710**: Watch required main CI for protected merges and automatically revert a confirmed failure — open PR #16776 (held)
-- **#16734**: Builder failure spans: record exit code, model, failure category, artifact state and cost — open PR #16771 (held)
 - **#16928**: guard-destructive-generic.sh: an escaped quote ends a quoted span early in mask_catastrophic_comment_lines(), so a '#'-led line after a continuation is masked although live (catastrophic tier) — open PR #17079 (held)
 - **#16941**: guard-destructive-generic.sh: a force op that is the first command of a substitution in assignment position, or follows a cd inside one, is never seen (X=$(git -C MAIN reset --hard HEAD) allows where the bare form asks) (force-op scope) — open PR #16977 (held)
 - **#16989**: guard-destructive-generic.sh: a pushd / popd behind a !, time or control-flow keyword prefix is not tracked by the write-confinement cwd tracker (! pushd MAIN; echo hi > f allows) (worktree confinement) — open PR #17308 (held)
@@ -75,35 +76,40 @@ _None._
 - **#17058**: guard-destructive-generic.sh: mv without -t never judges a main-checkout SOURCE, so moving a protected file out of the main checkout removes it and allows (mv MAIN/g /tmp/f allows) (worktree confinement) — open PR #17075 (held)
 - **#17064**: guard-destructive-generic.sh: a cd behind an escaped separator (\;, \&, \|) is tracked although no cd runs (worktree confinement) — open PR #17082 (held)
 - **#17157**: Resync waiver: .claude/settings.json proof cannot pass in any repo that pins a hook — open PR #17200 (held)
-- **#17279**: wait-checks: a newer zero-job startup_failure run pins a head RED forever (vanished-run fold vs. created_at supersession) — open PR #17292 (held)
 
 ## In Progress
 
 Issues currently being built (`loom:building`).
 
-- **#15911**: Telemetry: a role tick's span journal and its role_tick.outcome record fail independently (runs with no usage or outcome record; outcome records with no run span)
+- **#11911**: Finish retiring daemon-spawned /loom:sweep and merge the two concurrency budgets
 - **#16600**: Increase the local Z.ai key cooldown after consecutive transient refusals
 - **#17303**: guard-destructive-generic.sh: a pushd / popd in a `case` arm is not tracked by the write-confinement cwd tracker (case a in a) pushd MAIN >/dev/null; echo x > rel.txt;; esac allows) (worktree confinement)
 - **#17441**: notify-cleared-blockers: unparking a pre-curation loom:triage issue adds loom:curated alongside loom:triage
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work}
 - **#17469**: Vendored guard-destructive-generic.sh lacks the tmpfs-scratch-dir category the canonical guard has, so Repo Skills' deferral heal silently drops it
 - **#17470**: Champion waiver proof reports an existing upstream release tag as 'not found', parking clean rollout PRs
-- **#17544**: url-userinfo redaction leaks the part of a URL password after an unencoded @
+- **#17558**: Apply the active fleet overlay to new crew launches and expire it locally
+- **#17559**: Run recurring burst windows with manual override and an optional quota gate
+- **#17569**: Add a saved guard-soak query: the #17242 gates and the per-rule review from guard.shadow and guard.verdict spans
+- **#17574**: Classify invoke github spans as content-creating vs other writes
+- **#17578**: Captain-side content-creation budget per writer identity for remaining direct writes
+- **#17583**: resync-installed.sh --source copies ignored, untracked files under defaults/.agents/skills into the consumer
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#17075**: fix(guard): judge each mv source as a write target in confinement *(held)*
-- **#17292**: fix(wait-checks): supersede a jobless failed run by any completed twin *(held)*
-- **#17542**: build(deps): Bump serde-saphyr from 2.2.0 to 3.0.0
+- **#17567**: Finish retiring daemon-spawned /loom:sweep (#11911)
+- **#17582**: feat(observability): classify invoke github spans as content_creating, other_write or read
+- **#17588**: fix(resync): ship only Git-tracked skill files from a Git-backed source
+- **#17589**: feat(burst): run the store's burst calendar on the captain, with an optional quota gate
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
 - **#17051**: fix(champion): record a reaped merge lease's own outcome; drop rm -f from the pin block — closes #17033 *(held: champion merge-risk hold)*
-- **#17079**: fix(guard): model escaped quotes in the catastrophic comment masker — closes #16928 *(held: champion merge-risk hold: merge order)*
 - **#17533**: feat(merge-pr): port the review-signal guards to one Rust orchestrator *(held: champion merge-risk hold)*
 
 ## Proposed
@@ -114,12 +120,12 @@ Issues carrying `loom:curated`.
 - **#10332**: Epic: cut GitHub API usage ~10x — per-consumer quotas, fix chatty loops, then push-not-poll via a loom-ui read mirror (baseline 105k gh calls/day) *(curated)* *(held)*
 - **#10420**: loom-daemon on Linux: ~2.2 GB RSS baseline (Macs ~200 MB); ci_telemetry adds ~2.2 GB and its spans overflow the 2000-record export queue *(curated)* *(held)*
 - **#10698**: Fleet version floor: the daemon enforces `loom_min_version` from the fleet store, rolls itself forward, and brings each repo's installed Loom up to its own version *(curated)*
-- **#10941**: No-PR retry hold fires when the only remaining work is a live check or a cross-repo PR *(curated)* *(held)*
+- **#10941**: No-PR retry hold fires when the only remaining work is a live check or a cross-repo PR *(curated)*
 - **#11284**: Runtime readiness: per-repo, per-stage weighted model selection in fleet-gitops *(curated)* *(held)*
 - **#11287**: Umbrella: Z.ai GLM-5.3-Flash seats landing code in the fleet via OpenCode *(curated)* *(held)*
 - **#11595**: Pause-and-roll budget path can still kill an in-flight merge-pr.sh (follow-up to #11263) *(curated)* *(held)*
 - **#11703**: Config precedence: fleet-gitops values must override repo-committed .loom/config.json (general rule + enforcement) *(curated)* *(held)*
-- **#11911**: Finish retiring daemon-spawned /loom:sweep and merge the two concurrency budgets *(curated)* *(held)*
+- **#11911**: Finish retiring daemon-spawned /loom:sweep and merge the two concurrency budgets *(curated)*
 - **#12029**: Telemetry: merge runs record PR number and observed result (merge-pr chokepoint) — Judge parts moved to #12362; held behind #12063 *(curated)* *(held)*
 - **#12063**: Umbrella: refactor merge-pr to a minimal contract (deletion-first slices; merge queue after the 2AMLogic move) *(curated)*
 - **#12094**: Retire the telemetry replay subsystem and the kinds left without a producer by #11301 *(curated)*
@@ -141,7 +147,7 @@ Issues carrying `loom:curated`.
 - **#15254**: Live-verify the fleet curation broker route on a real curation/notification event *(curated)* *(held)*
 - **#15486**: Live-verify the private seat image roll on a fleet host (#14112) *(curated)* *(held)*
 - **#15893**: Live check: ratification.* per-PR reads show as charged/304/failed in telemetry-query github-spend (deferred from #15877) *(curated)* *(held)*
-- **#15911**: Telemetry: a role tick's span journal and its role_tick.outcome record fail independently (runs with no usage or outcome record; outcome records with no run span) *(curated)*
+- **#15911**: Telemetry: a role tick's span journal and its role_tick.outcome record fail independently (runs with no usage or outcome record; outcome records with no run span) *(curated)* *(held)*
 - **#16152**: agy runtime: emit usage records (model, tokens, cost, effort variant) so Antigravity runs can be compared with OpenCode *(curated)* *(held)*
 - **#16216**: Live verification: whole-clone removal in the seat pass removes one 30d-idle tree-evicted clone (#16145) *(curated)* *(held)*
 - **#16272**: Run OpenCode, generic and host Codex role runs in a per-step loom-agents.slice scope like Claude *(curated)*
@@ -155,7 +161,6 @@ Issues carrying `loom:curated`.
 - **#16710**: Watch required main CI for protected merges and automatically revert a confirmed failure *(curated)*
 - **#16718**: Guard: make session-owned scratch the default for out-of-repo build dirs (helper + role prompts) so agents can remove what they create *(curated)* *(held)*
 - **#16722**: Back off fleet PR steps when the last no-progress run saw the same inputs *(curated)* *(held)*
-- **#16734**: Builder failure spans: record exit code, model, failure category, artifact state and cost *(curated)*
 - **#16738**: observability queue: every ack rewrites the whole journal file — heavy disk churn while the queue sits at capacity *(curated)* *(held)*
 - **#16779**: Verify Linux worker RSS outside jemalloc after the glibc startup pin *(curated)* *(held)*
 - **#16825**: guard-destructive-generic.sh: an apostrophe in a live unquoted heredoc-body line hides every later write in the command (worktree confinement) *(curated)* *(held)*
@@ -216,7 +221,6 @@ Issues carrying `loom:curated`.
 - **#17170**: guard-destructive-generic.sh: the write scan reads an arithmetic shift '<< word' as a heredoc opener, so a later line equal to the operand hides the write after it (worktree confinement) *(curated)* *(held)*
 - **#17224**: session recover --publish fails 'workspace Git push failed' when run by the operator *(curated)* *(held)*
 - **#17261**: guard-destructive-generic.sh: sed in-place is recognised only as -i or a token starting with -i, so sed --in-place and sed -si on a main-checkout file allow (worktree confinement) *(curated)* *(held)*
-- **#17279**: wait-checks: a newer zero-job startup_failure run pins a head RED forever (vanished-run fold vs. created_at supersession) *(curated)*
 - **#17287**: guard-destructive-generic.sh: a cd in a `case` arm is not tracked by the write-confinement cwd tracker (case a in a) cd MAIN; echo hi > f;; esac allows) (worktree confinement) *(curated)* *(held)*
 - **#17300**: write confinement: a cp/mv inside a `case` pattern body is never judged *(curated)* *(held)*
 - **#17302**: guard-destructive-generic.sh: a cd behind eval is not tracked by the cwd trackers (eval cd && echo hi > f allows, eval cd ~ too) (worktree confinement) *(curated)* *(held)*
@@ -229,12 +233,21 @@ Issues carrying `loom:curated`.
 - **#17488**: Codex Judge takes leases on held PRs and never posts a verdict (#17413, #17463) *(curated)* *(held)*
 - **#17492**: Ratification lane dispatches no key for a head the gate reports as waiting on both keys *(curated)* *(held)*
 - **#17497**: Workspace volume sampler keeps the disk busy and makes disk_io_busy read as saturated *(curated)* *(held)*
-- **#17518**: Investigate Claude prompt-cache affinity and first-turn reuse after the 5m rollout *(curated)* *(held)*
-- **#17544**: url-userinfo redaction leaks the part of a URL password after an unencoded @ *(curated)*
+- **#17555**: Doctor step: some fixed rows move the head without recording head_sha *(curated)* *(held)*
+- **#17558**: Apply the active fleet overlay to new crew launches and expire it locally *(curated)*
+- **#17559**: Run recurring burst windows with manual override and an optional quota gate *(curated)*
+- **#17569**: Add a saved guard-soak query: the #17242 gates and the per-rule review from guard.shadow and guard.verdict spans *(curated)*
+- **#17573**: Fleet-wide budget and backoff for GitHub content creation: a write burst blocked the writer App and stopped all dispatch *(curated)* *(held)*
+- **#17574**: Classify invoke github spans as content-creating vs other writes *(curated)*
+- **#17576**: Dispatch merges/reviews/fixes during a content-creation hold (lease comment contract) *(curated)* *(held)*
+- **#17577**: Route role agents' plain-gh reads off the writer credential *(curated)* *(held)*
+- **#17578**: Captain-side content-creation budget per writer identity for remaining direct writes *(curated)*
+- **#17583**: resync-installed.sh --source copies ignored, untracked files under defaults/.agents/skills into the consumer *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-_None._
+- **#17568**: Guard shadow: record the evaluated-call population so the #17242 parse-rate and latency gates can be measured *(architect)* *(held)*
+- **#17569**: Add a saved guard-soak query: the #17242 gates and the per-rule review from guard.shadow and guard.verdict spans *(architect)*
 
 ## Epics
 
@@ -250,15 +263,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 3 |
+| Operator merge-risk holds | 2 |
 | Very important | 4 |
-| Important | 22 |
+| Important | 25 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 8 |
-| Held, no other bucket | 29 |
-| PRs awaiting review | 3 |
-| Approved PRs awaiting merge | 3 |
-| Curated | 121 |
-| Architect / Hermit proposals | 0 |
+| In Progress (`loom:building`) | 13 |
+| Held, no other bucket | 31 |
+| PRs awaiting review | 5 |
+| Approved PRs awaiting merge | 2 |
+| Curated | 127 |
+| Architect / Hermit proposals | 2 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->

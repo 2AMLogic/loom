@@ -32,7 +32,8 @@
 //! - [`floor`] — the fleet-wide minimum Loom version, `loom_min_version`
 //!   (#10711), from `fleet.json`.
 //! - [`burst`] — the fleet's burst definition (#17557), from `fleet.json`:
-//!   the overlay and the default and longest interval. The captain keeps
+//!   the overlay, the default and longest interval and, optionally, the
+//!   calendar the captain runs on its own (#17559). The captain keeps
 //!   whether one is running ([`crate::fleet_burst`]).
 //! - [`propose`] — the one *write* path: open a PR against the store instead
 //!   of hand-editing it (#9599).

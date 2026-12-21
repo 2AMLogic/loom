@@ -25,7 +25,9 @@
 //! takes a new epoch and a grace window. [`spawn_maintenance`] expires rows
 //! and flushes counters on [`Options::sweep_interval`], and reloads the
 //! roster from its [`RosterSource`] on [`Options::roster_reload`], keeping the
-//! last good roster when a reload fails.
+//! last good roster when a reload fails. A captain built with a burst
+//! scheduler ([`Server::with_burst_scheduler`], #17559) also runs the store's
+//! burst calendar on each sweep, and re-reads its definition on each reload.
 //!
 //! The fleet-wide write hold ([`super::write_hold`], #17575) is soft state
 //! too, beside the table: a `refuse` whose token is `content_creation_blocked`
@@ -48,6 +50,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
 use crate::discovery::mirror::TickWorklist;
+use crate::fleet_burst::scheduler::Scheduler;
 
 use super::filing_slot::{ExpiredFiling, FilingSlot, LockDecision, UnlockOutcome};
 use super::identity::{Identity, IdentityError};
@@ -91,6 +94,17 @@ fn wall_epoch_now() -> u64 {
         return pinned;
     }
     u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0)
+}
+
+/// Wall-clock now, the burst calendar's domain (#17559). A test pins it
+/// through the same per-thread clock as [`wall_epoch_now`].
+fn wall_now() -> DateTime<Utc> {
+    #[cfg(test)]
+    if let Some(pinned) = crate::api_keys_pool::bad_marks::test_clock::pinned() {
+        return DateTime::from_timestamp(i64::try_from(pinned).unwrap_or(i64::MAX), 0)
+            .unwrap_or_default();
+    }
+    Utc::now()
 }
 
 /// Default TCP port of `loom-daemon fleet-dispatch serve`.
@@ -207,6 +221,10 @@ pub struct Server<I: Identity> {
     /// pool (#16596). `None` on a server built without one: no account can
     /// be confirmed, so every key-mark report is refused (fail closed).
     account_registry: Option<AccountRegistry>,
+    /// The store's burst calendar, run on each sweep (#17559). `None` on a
+    /// server built without one (every non-captain host): no scheduled burst
+    /// is ever started from it.
+    burst: Option<Arc<Scheduler>>,
     /// The fleet-wide hold on content-creating writes (#17575): armed by the
     /// first host GitHub's content-creation block refuses, gating every
     /// claim until one probe write lands. Soft state like the rest.
@@ -264,7 +282,42 @@ impl<I: Identity> Server<I> {
             token_refresh_slot: tokio::sync::Mutex::new(TokenRefreshSlot::default()),
             key_marks: Mutex::new(Exchange::new()),
             account_registry: None,
+            burst: None,
             write_hold: Mutex::new(WriteHold::new(write_hold::DEFAULT_HOLD)),
+        }
+    }
+
+    /// Run the store's burst calendar from this captain (#17559): each
+    /// maintenance sweep decides the occurrences that have fallen due.
+    /// Nothing is scheduled without one.
+    #[must_use]
+    pub fn with_burst_scheduler(mut self, scheduler: Scheduler) -> Self {
+        self.burst = Some(Arc::new(scheduler));
+        self
+    }
+
+    /// Whether a burst scheduler is attached.
+    #[must_use]
+    pub fn has_burst_scheduler(&self) -> bool {
+        self.burst.is_some()
+    }
+
+    /// One sweep of the burst calendar at `now`: a passed deadline is written
+    /// down, and each due occurrence is decided once. Every record it
+    /// appends is exported as a `loom.burst` span
+    /// ([`crate::fleet_burst::telemetry::emit`]).
+    pub fn schedule_bursts_at(&self, now: DateTime<Utc>) {
+        let Some(scheduler) = &self.burst else {
+            return;
+        };
+        crate::fleet_burst::telemetry::emit(&scheduler.tick(now));
+    }
+
+    /// Re-read the burst definition from the store. Blocking: the store reads
+    /// the forge.
+    pub fn reload_burst_definition(&self) {
+        if let Some(scheduler) = &self.burst {
+            scheduler.reload();
         }
     }
 
@@ -1805,6 +1858,8 @@ pub fn spawn_maintenance<I: Identity>(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut reconciliation = tokio::task::JoinSet::new();
+        // At most one burst-definition reload in flight.
+        let mut reloads = tokio::task::JoinSet::new();
         let mut sweep = tokio::time::interval(opts.sweep_interval);
         let mut reload = tokio::time::interval(opts.roster_reload);
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1815,6 +1870,9 @@ pub fn spawn_maintenance<I: Identity>(
             tokio::select! {
                 _ = sweep.tick() => {
                     server.sweep();
+                    // The captain's burst calendar (#17559): inline with the
+                    // sweep, so two ticks never overlap on the ledger.
+                    server.schedule_bursts_at(wall_now());
                     // At most one writer, even when several roots are locked.
                     // Heartbeat replies and sweeps can proceed during a slow write.
                     if let Some(Err(error)) = reconciliation.try_join_next() {
@@ -1833,6 +1891,20 @@ pub fn spawn_maintenance<I: Identity>(
                             "fleet-dispatch: roster reload failed, keeping the last good one: {e:#}"
                         ),
                         Err(e) => log::warn!("fleet-dispatch: roster reload task failed: {e}"),
+                    }
+                    // The burst definition rides the same cadence (#17559):
+                    // a finished read is reaped first, so every reload tick
+                    // starts a fresh one, and a slow store read never stacks
+                    // behind another (at most one in flight) or blocks the
+                    // loop — that tick is skipped, not queued.
+                    while let Some(done) = reloads.try_join_next() {
+                        if let Err(e) = done {
+                            log::warn!("fleet-dispatch: burst definition reload task failed: {e}");
+                        }
+                    }
+                    if server.has_burst_scheduler() && reloads.is_empty() {
+                        let server = Arc::clone(&server);
+                        reloads.spawn_blocking(move || server.reload_burst_definition());
                     }
                 }
             }

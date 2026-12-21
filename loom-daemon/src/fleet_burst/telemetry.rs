@@ -1,9 +1,9 @@
 //! The `loom.burst` span (#17557): one per burst edge.
 //!
 //! Every record the captain appends to its burst history
-//! ([`super::Record`]: a start, an extension, a manual stop, an expiry or a
-//! refusal) is exported as one instant span, its own root, through the ops
-//! sink, built from that record alone. A request the captain gate turns away
+//! ([`super::Record`]: a start, an extension, a manual stop, an expiry, a
+//! refusal or a scheduled occurrence's skip) is exported as one instant span,
+//! its own root, through the ops sink, built from that record alone. A request the captain gate turns away
 //! (`not_captain` / `no_captain`) has no history to go to and is exported
 //! the same way from the host that refused it.
 //!
@@ -19,7 +19,7 @@ use crate::telemetry::trace::{SpanName, SpanRecord, SpanStatus, TraceAttributes,
 /// Span attribute keys the burst span carries beyond the lifecycle
 /// allowlist. Listed in [`crate::telemetry::ops::OPS_SPAN_ATTRIBUTE_KEYS`]
 /// and the gateway collector's `keep_keys`.
-pub const KEYS: [&str; 11] = [
+pub const KEYS: [&str; 13] = [
     "loom.burst.event",
     "loom.burst.interval",
     "loom.burst.by",
@@ -31,6 +31,8 @@ pub const KEYS: [&str; 11] = [
     "loom.burst.requested_s",
     "loom.burst.refusal",
     "loom.burst.recorded_at",
+    "loom.burst.occurrence",
+    "loom.burst.skip",
 ];
 
 /// The longest attribute value the export bound keeps, in bytes
@@ -91,6 +93,12 @@ pub fn span(record: &Record) -> SpanRecord {
     }
     if let Some(refusal) = record.refusal {
         a.insert("loom.burst.refusal".into(), refusal.as_str().to_string());
+    }
+    if let Some(occurrence) = &record.occurrence {
+        a.insert("loom.burst.occurrence".into(), occurrence.clone());
+    }
+    if let Some(skip) = record.skip {
+        a.insert("loom.burst.skip".into(), skip.as_str().to_string());
     }
     crate::telemetry::trace::provenance::stamp(&mut a);
     SpanRecord {
