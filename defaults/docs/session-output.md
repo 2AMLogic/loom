@@ -59,9 +59,12 @@ relaxes any of them.
    no dot to require, so the password used to survive verbatim. Since #17544
    the password runs to the **last** `@` of the authority, as a URL parser
    reads it: one holding a literal `@` (`u:FA@KE@localhost`) is replaced in
-   full and the host after it stays readable. A URL opened by `'` is read
-   up to its closing quote, so an `@` in the next quoted value is not taken
-   for the end of the userinfo.
+   full and the host after it stays readable. "Last" is bounded by the URL:
+   one opened by `'` or a backtick is read up to the next quote character,
+   and elsewhere an `@` directly after `,`, `'` or a backtick starts the
+   next value, so a neighbouring value's `@` is not taken for the end of the
+   userinfo. A password holding one of those characters is still replaced in
+   full, unless it also holds an `@` and ends in one of them.
    If the URL itself is a credential field's value, as in
    `password=<URL>`, the scrubber masks the whole field.
 3. **OTLP only.** The kind is declared an OTLP log (`otlp: Logs`) in the registry
@@ -85,6 +88,8 @@ Tests pinning each property: `the_kind_is_otlp_only_so_the_managed_https_sink_ca
 `a_url_password_is_redacted_whatever_the_host_shape`,
 `a_url_password_holding_an_at_sign_is_redacted_in_full`,
 `the_last_at_sign_is_searched_for_inside_a_quoted_url_only`,
+`an_at_sign_in_the_next_value_does_not_end_the_userinfo`,
+`a_delimiter_in_the_password_never_leaves_part_of_it_behind`,
 `the_gateway_re_scrubs_session_output_bodies_before_transform_privacy`.
 
 ## Schema

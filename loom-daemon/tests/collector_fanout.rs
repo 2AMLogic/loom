@@ -312,6 +312,36 @@ const SESSION_OUTPUT_URL_FIXTURE: &[(&str, &str)] = &[
         "['redis://u:FA@KE@localhost:6379','@nightly']",
         "['redis://u:[REDACTED:url-userinfo]@localhost:6379','@nightly']",
     ),
+    // The same bound whatever the delimiter: backtick quotes, a quoted
+    // neighbour whose `@` does not lead it, no quotes at all before `,@`,
+    // an apostrophe in the username, and a v1 token marker for a username
+    // with no opening quote.
+    (
+        "`postgres://u:FA@KE@localhost:6379`,`@nightly`",
+        "`postgres://u:[REDACTED:url-userinfo]@localhost:6379`,`@nightly`",
+    ),
+    (
+        "'redis://u:FAKE@localhost:6379','ops@nightly'",
+        "'redis://u:[REDACTED:url-userinfo]@localhost:6379','ops@nightly'",
+    ),
+    (
+        "redis://u:FAKE@localhost:6379,@nightly",
+        "redis://u:[REDACTED:url-userinfo]@localhost:6379,@nightly",
+    ),
+    (
+        "['postgres://o'u:pw123456@localhost','@tag']",
+        "['postgres://o'u:[REDACTED:url-userinfo]@localhost','@tag']",
+    ),
+    (
+        "https://[REDACTED:github-token]:pw123456@localhost','@nightly'",
+        "https://[REDACTED:github-token]:[REDACTED:url-userinfo]@localhost','@nightly'",
+    ),
+    // A password holding an `@` and then a delimiter is replaced in full:
+    // ending it at the comma would export `KE,pw123456`.
+    (
+        "x postgres://u:FA@KE,pw123456@localhost:5432/db y",
+        "x postgres://u:[REDACTED:url-userinfo]@localhost:5432/db y",
+    ),
     (
         "mail someone@example.com or read postgres://localhost:5432/db",
         "mail [REDACTED:email] or read postgres://localhost:5432/db",

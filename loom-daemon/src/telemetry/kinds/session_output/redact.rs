@@ -89,16 +89,26 @@ fn classes() -> &'static [Class] {
             // of `u:FA@KE@localhost`, or let `email` take `KE@db.example.com`
             // for an address, host included.
             // "Last" is bounded by the URL. A pathless URL has no `/` to end
-            // its authority, so in `'redis://u:pw@host:6379','@tag'` the
+            // its authority, so in `'redis://u:pw@host:6379','@tag'` a plain
             // greedy class ran through the closing quote to the tag's `@` and
-            // the tag replaced the host. The first alternative therefore reads
-            // a URL opened by `'` up to that quote only. The second is the
-            // unquoted reading, where an apostrophe is password text; it also
-            // takes a quoted URL the first found no userinfo in, so a password
-            // holding a `'` is still redacted rather than exported. Exactly one
-            // of the two prefix groups takes part in a match.
+            // the tag replaced the host. Three readings, first match wins:
+            // 1. A URL opened by `'` or a backtick is read up to the next
+            //    quote character, whatever the neighbouring value holds.
+            // 2. Otherwise the userinfo ends at the last `@` that does not
+            //    directly follow `,`, `'` or a backtick: such an `@` starts
+            //    the next value (`,@tag`), it does not end a password. An
+            //    `@` further into the neighbour (`,ops@host`) is not told
+            //    apart from password text, and is redacted as password.
+            // 3. Otherwise the last `@`, so a password that ends in one of
+            //    those characters is still redacted rather than exported.
+            // Stopping at the first of those characters instead would keep
+            // more hosts and export `ss,word` of `u:p@ss,word@host`. What
+            // reading 2 gives up is a password that holds an `@` and also
+            // ends in one of them (`u:p@ss,@host` keeps `ss,`): that text
+            // has the shape of `u:pw@host,@tag`, where the host must stay.
+            // Exactly one of the two prefix groups takes part in a match.
             (
-                r#"(?i)(?:('[a-z][a-z0-9+.-]*://(?:[^\s/:@?#"<>\[\]']|\[REDACTED:[a-z0-9-]+\])*:)[^\s/?#"<>']+|([a-z][a-z0-9+.-]*://(?:[^\s/:@?#"<>\[\]]|\[REDACTED:[a-z0-9-]+\])*:)[^\s/?#"<>]+)@"#,
+                r#"(?i)(?:(['`][a-z][a-z0-9+.-]*://(?:[^\s/:@?#"<>\[\]'`]|\[REDACTED:[a-z0-9-]+\])*:)[^\s/?#"<>'`]+|([a-z][a-z0-9+.-]*://(?:[^\s/:@?#"<>\[\]]|\[REDACTED:[a-z0-9-]+\])*:)(?:[^\s/?#"<>]*[^\s/?#"<>,'`]|[^\s/?#"<>]+))@"#,
                 "${1}${2}[REDACTED:url-userinfo]@",
             ),
             (r"(?i)bearer\s+[A-Za-z0-9._~+/-]{16,}=*", "[REDACTED:bearer-token]"),
@@ -407,6 +417,70 @@ mod tests {
         let once = scrub("'postgres://u:p'w@localhost/db'");
         assert_eq!(once, "'postgres://u:[REDACTED:url-userinfo]@localhost/db'");
         assert_eq!(scrub(&once), once);
+    }
+
+    #[test]
+    fn an_at_sign_in_the_next_value_does_not_end_the_userinfo() {
+        for (raw, expected) in [
+            // Backtick quotes, as markdown and a transcript write a URL.
+            (
+                "`postgres://u:FA@KE@localhost:6379`,`@nightly`",
+                "`postgres://u:[REDACTED:url-userinfo]@localhost:6379`,`@nightly`",
+            ),
+            // Inside quotes the neighbour's `@` need not lead it.
+            (
+                "`redis://u:FAKE@localhost:6379`,`ops@nightly`",
+                "`redis://u:[REDACTED:url-userinfo]@localhost:6379`,`ops@nightly`",
+            ),
+            (
+                "'redis://u:FA@KE@localhost:6379','ops@nightly'",
+                "'redis://u:[REDACTED:url-userinfo]@localhost:6379','ops@nightly'",
+            ),
+            // No quotes: an `@` directly after the comma starts the tag.
+            (
+                "redis://u:FAKE@localhost:6379,@nightly",
+                "redis://u:[REDACTED:url-userinfo]@localhost:6379,@nightly",
+            ),
+            // An apostrophe in the username of a quoted URL.
+            (
+                "['postgres://o'u:pw1234@localhost','@tag']",
+                "['postgres://o'u:[REDACTED:url-userinfo]@localhost','@tag']",
+            ),
+            // A v1 token marker for a username, and no opening quote.
+            (
+                "https://[REDACTED:github-token]:pw123456@localhost','@nightly'",
+                "https://[REDACTED:github-token]:[REDACTED:url-userinfo]@localhost','@nightly'",
+            ),
+            // The quote character inside the password of a quoted URL.
+            (
+                "['postgres://u:p'w@localhost','@tag']",
+                "['postgres://u:[REDACTED:url-userinfo]@localhost','@tag']",
+            ),
+        ] {
+            assert_eq!(scrub(raw), expected, "{raw}");
+            assert_eq!(scrub(expected), expected, "{expected}");
+        }
+    }
+
+    #[test]
+    fn a_delimiter_in_the_password_never_leaves_part_of_it_behind() {
+        // Ending the password at the first `,`, `'` or backtick would keep
+        // the host in more lists and export `ss,word` here. A password that
+        // only ends in one of them falls through to the last `@`.
+        for password in [
+            "p@ss,word",
+            "p@a'ss",
+            "p@a`ss",
+            "p'a@ss",
+            "p,a@s`s'x",
+            "pass,",
+            "pass'",
+            "pass`",
+        ] {
+            let raw = format!("x postgres://u:{password}@localhost:5432/db y");
+            let expected = "x postgres://u:[REDACTED:url-userinfo]@localhost:5432/db y";
+            assert_eq!(scrub(&raw), expected, "{raw}");
+        }
     }
 
     #[test]
