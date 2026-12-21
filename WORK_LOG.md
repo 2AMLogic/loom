@@ -19,6 +19,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-21
 
+- **PR #16954**: fix: ratification lane sessions and recovered runs record usage or why it is missing
+- **PR #17551**: docs: refresh the roadmap to 2026-12-21
 - **PR #16771**: feat: record failure category, model, artifacts, cost and stderr
 - **PR #17292**: fix(wait-checks): supersede a jobless failed run by any completed twin
 - **Issue #16734** (closed): Builder failure spans: record exit code, model, failure category, artifact state and cost
