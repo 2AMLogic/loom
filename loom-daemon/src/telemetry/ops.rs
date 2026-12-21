@@ -565,6 +565,7 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.seat_reclaim.clones_removed",
     "loom.seat_reclaim.duration_ms",
     "loom.seat_reclaim.error",
+    "loom.seat_reclaim.trigger",
 ];
 
 /// Longest label value kept, in bytes.
