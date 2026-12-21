@@ -19,6 +19,7 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-21
 
+- **PR #17586**: feat(fleet-dispatch): hold the fleet on a GitHub content-creation block
 - **PR #17581**: fix(forge): route role listings through the read pool
 - **PR #17585**: test(guard): feed the install-matrix probe by redirection, not pipeline
 - **PR #17580**: fix(observability): an ordinary role tick owes its usage before its root closes
@@ -27,6 +28,7 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 - **PR #17541**: build(deps): Bump loom-guard from v0.1.0 to v0.1.1
 - **PR #17563**: test: avoid SIGPIPE in uninstall output assertions
 - **PR #17561**: fix(champion): key the tracking-umbrella note on a checkbox-normalised hash
+- **Issue #17575** (closed): Fleet-wide hold on a GitHub secondary-limit content-creation refusal
 - **Issue #17579** (closed): [ci-daily] Flake Detection (shell suites, ubuntu-latest, parallelism 8)
 - **Issue #17552** (closed): Ordinary role ticks can still export a run with no usage record when the daemon stops before their close pass
 - **Issue #17557** (closed): Manage bounded burst intervals and their history on the fleet captain
