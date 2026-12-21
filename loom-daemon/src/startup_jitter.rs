@@ -23,11 +23,11 @@
 //! - `health` reads the armed delay from `status --json`
 //!   (`startup_jitter_delay_secs`) and extends its first-tick grace by it, so
 //!   a host inside its window reads as warming up, not as a dead work finder.
-//! - A loop calls [`wait_first_run`] before its first tick (arms, then
-//!   sleeps until the gate opens), or arms with [`arm`] and checks
-//!   [`is_open`] where it cannot sleep. [`is_open`] never arms: an unarmed
-//!   gate is open, so a code path reached without a daemon start (tests,
-//!   CLI) is never delayed.
+//! - The work finder schedules its first tick from the gate's deadline.
+//!   A loop can also call [`wait_first_run`] to sleep until the gate opens,
+//!   or arm with [`arm`] and check [`is_open`] where it cannot sleep.
+//!   [`is_open`] never arms, so a code path reached without a daemon start
+//!   (tests, CLI) passes through an unarmed gate.
 
 use std::path::Path;
 use std::sync::OnceLock;
@@ -196,12 +196,21 @@ pub fn armed_delay_secs() -> Option<u64> {
 /// Arm the gate, then sleep until it opens. Call once before a gathering
 /// loop's first tick.
 pub async fn wait_first_run(root: &Path, loop_name: &str) {
+    if let Some(deadline) =
+        first_run_deadline(root, loop_name).filter(|&deadline| deadline > Instant::now())
+    {
+        tokio::time::sleep_until(deadline).await;
+    }
+}
+
+/// Arm the gate and return the deadline for a nonzero startup jitter.
+pub(crate) fn first_run_deadline(root: &Path, loop_name: &str) -> Option<Instant> {
     let gate = arm(root);
     let left = gate.remaining(Instant::now());
     if !left.is_zero() {
         log::info!("{loop_name}: first run waits {}s (startup jitter)", left.as_secs());
-        gate.wait().await;
     }
+    (!gate.delay().is_zero()).then_some(gate.opens_at())
 }
 
 #[cfg(test)]

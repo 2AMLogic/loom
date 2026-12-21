@@ -414,6 +414,137 @@ fn the_repo_skills_title_shape_is_strict() {
 }
 
 #[test]
+fn repo_skills_paths_map_through_the_installers_own_lines() {
+    // Both reference directories take the tag's one source (#17467).
+    for (installed, upstream) in [
+        (".claude/skills/repo/hooks/guard-y.sh", "hooks/repo/guard-y.sh"),
+        (
+            ".claude/skills/repo/scripts/resync-installed.sh",
+            "scripts/repo/resync-installed.sh",
+        ),
+        (".claude/skills/repo/SKILL.md", "skills/repo/SKILL.md"),
+        (
+            ".claude/skills/repo/references/guard-config.md",
+            "skills/repo/references/guard-config.md",
+        ),
+        (
+            ".agents/skills/repo/references/guard-config.md",
+            "skills/repo/references/guard-config.md",
+        ),
+        (".claude/commands/repo/deps.md", "commands/repo/deps.md"),
+    ] {
+        assert_eq!(repo_skills_upstream_path(installed).as_deref(), Some(upstream), "{installed}");
+    }
+    // Generated, a legacy mirror, or a name the installer's loops never
+    // write: nothing upstream to compare against.
+    for installed in [
+        ".agents/skills/repo/SKILL.md",
+        ".agents/skills/repo/install-metadata.json",
+        ".agents/skills/repo-all/SKILL.md",
+        ".agents/skills/repo/hooks/guard-y.sh",
+        ".agents/skills/repo/references/nested/guard-config.md",
+        ".agents/skills/repo/references/.guard-config.md",
+        ".agents/skills/repo/references/guard-config.txt",
+        ".claude/settings.json",
+    ] {
+        assert_eq!(repo_skills_upstream_path(installed), None, "{installed}");
+    }
+}
+
+const GUIDE: &str = "skills/repo/references/guard-config.md";
+
+/// A Repo Skills bump adding one kept-set reference guide (`guard-config.md`)
+/// to `installed`, byte-identical to the tag.
+fn guide_pr(installed: &str) -> Fake {
+    let mut f = repo_skills();
+    f.files = Ok(vec![file(installed, "g1", "added")]);
+    f.upstream = vec![(GUIDE.to_string(), "g1".to_string())];
+    f
+}
+
+#[test]
+fn a_repo_skills_guide_is_compared_yet_keeps_the_protected_review() {
+    for installed in [
+        ".claude/skills/repo/references/guard-config.md",
+        ".agents/skills/repo/references/guard-config.md",
+    ] {
+        // Byte-identical to the tag, and held all the same: the operator
+        // ruling on #17479 keeps a new reference mapping under protected
+        // review until a merge enforces the base as well as the head.
+        assert_eq!(
+            why(&evaluate(&guide_pr(installed), 1)),
+            format!(
+                "{installed} is byte-identical to v1.2.3:{GUIDE}, but reference guides keep the \
+                 protected review until a merge operation enforces the base as well as the head"
+            ),
+            "{installed}"
+        );
+        // One byte of difference holds on the bytes, like any kept-set file.
+        let mut f = guide_pr(installed);
+        f.upstream[0].1 = "g1-different".to_string();
+        assert_eq!(
+            why(&evaluate(&f, 1)),
+            format!("{installed} differs from v1.2.3:{GUIDE}"),
+            "{installed}"
+        );
+    }
+}
+
+#[test]
+fn a_repo_skills_generated_file_holds_on_its_own_ground() {
+    let generated = "is generated at install time, not a byte copy of an upstream file";
+    // A per-command Codex entry point whose verb lands in the kept set.
+    let mut f = repo_skills();
+    f.files = Ok(vec![file(".agents/skills/repo-guard/SKILL.md", "k1", "modified")]);
+    assert_eq!(why(&evaluate(&f, 1)), format!(".agents/skills/repo-guard/SKILL.md {generated}"));
+    // The umbrella entry point and the metadata are generated too; the strict
+    // proof checks every changed file.
+    for installed in [
+        ".agents/skills/repo/SKILL.md",
+        ".agents/skills/repo/install-metadata.json",
+    ] {
+        let mut f = repo_skills();
+        f.files = Ok(vec![file(installed, "k1", "modified")]);
+        assert_eq!(why(&evaluate_strict(&f, 1)), format!("{installed} {generated}"), "{installed}");
+    }
+    // A tag-identical source blob vouches for none of them.
+    let mut f = repo_skills();
+    f.files = Ok(vec![file(".agents/skills/repo-guard/SKILL.md", "k1", "modified")]);
+    f.upstream = vec![("commands/repo/guard.md".to_string(), "k1".to_string())];
+    assert_eq!(why(&evaluate(&f, 1)), format!(".agents/skills/repo-guard/SKILL.md {generated}"));
+}
+
+#[test]
+fn a_repo_skills_path_with_no_copy_line_holds() {
+    // A legacy `.agents/` mirror of the `.claude/` tree: the installer warns
+    // about it and writes nothing there, so no copy line vouches for it.
+    let mut f = repo_skills();
+    f.files = Ok(vec![file(
+        ".agents/skills/repo/hooks/guard-y.sh",
+        "r1",
+        "modified",
+    )]);
+    assert_eq!(
+        why(&evaluate(&f, 1)),
+        ".agents/skills/repo/hooks/guard-y.sh has no upstream counterpart"
+    );
+    // A nested or non-guide name under a reference directory is not one of
+    // the installer's flat `*.md` writes either.
+    for installed in [
+        ".claude/skills/repo/references/nested/guard-config.md",
+        ".agents/skills/repo/references/.guard-config.md",
+    ] {
+        let mut f = guide_pr(installed);
+        f.upstream.clear();
+        assert_eq!(
+            why(&evaluate(&f, 1)),
+            format!("{installed} has no upstream counterpart"),
+            "{installed}"
+        );
+    }
+}
+
+#[test]
 fn a_removed_or_renamed_kept_set_file_holds() {
     let mut f = Fake::ok();
     f.files = Ok(vec![
