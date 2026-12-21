@@ -234,7 +234,8 @@ pub(crate) use deferrable::{ReadShed, TickDeadlineReached};
 pub(crate) struct ConditionalRead {
     pub(crate) caller: &'static str,
     pub(crate) op: crate::forge_call_stats::ForgeOp,
-    /// The read's deadline; `None` = [`FETCH_TIMEOUT`].
+    /// Time budget for the conditional read across all credential attempts.
+    /// `None` uses [`FETCH_TIMEOUT`].
     pub(crate) timeout: Option<std::time::Duration>,
     /// The URL names ONE item (`issues/{n}`, `pulls/{n}`): a reader `404`
     /// backed by recent coverage evidence for the same repo and endpoint
@@ -474,7 +475,12 @@ fn run_fetch_with(
         // #12074: the tick deadline passed; nothing was sent.
         Ok(GhCompletion::Shed { until, .. }) => return Err(anyhow::Error::new(ReadShed { until })),
         Ok(GhCompletion::DeadlineReached) => return Err(anyhow::Error::new(TickDeadlineReached)),
-        Ok(_) => anyhow::bail!("gh api {url} timed out after {}s", timeout.as_secs()),
+        Ok(_) => {
+            return Err(anyhow::Error::new(FetchTimedOut {
+                url: url.to_string(),
+                timeout,
+            }))
+        }
         Err(e) => return Err(e).with_context(|| format!("failed to invoke {}", gh_bin.display())),
     };
     let response = parse_http_response(&String::from_utf8_lossy(&out.stdout));
@@ -567,6 +573,30 @@ pub(crate) fn host_scope(target: &Target) -> String {
         .clone()
         .or_else(|| std::env::var("GH_HOST").ok().filter(|h| !h.is_empty()))
         .unwrap_or_else(|| "github.com".to_string())
+}
+
+/// A conditional read that ran out of time. An attempted gateway call
+/// returning this error counts toward the withdrawal threshold.
+#[derive(Debug)]
+pub(crate) struct FetchTimedOut {
+    url: String,
+    timeout: std::time::Duration,
+}
+
+impl std::fmt::Display for FetchTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "gh api {} timed out after {:?}", self.url, self.timeout)
+    }
+}
+
+impl std::error::Error for FetchTimedOut {}
+
+/// The host a read is routed for: the remote's, else `GH_HOST` (what `gh`
+/// itself will use), else `None` (github.com). Router decisions must see the
+/// same host `gh` will contact, or a GitHub.com outage sheds Enterprise reads.
+pub(crate) fn effective_host(host: Option<&str>) -> Option<String> {
+    host.map(str::to_string)
+        .or_else(|| std::env::var("GH_HOST").ok().filter(|h| !h.is_empty()))
 }
 
 /// The writer's per-owner `GH_CONFIG_DIR` for a read from `cwd` against
