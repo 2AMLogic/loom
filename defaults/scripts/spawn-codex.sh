@@ -1020,6 +1020,12 @@ CODEX_DROPPED_MODEL=""
 # profile is exactly the host-side CODEX_HOME access the ownership rule
 # forbids, and it would read the host's default login state, not the
 # account's. Same read-only, bounded probe account_lifecycle.rs uses.
+_codex_program=codex
+if [[ "${LOOM_2AM_REPLAY:-}" == "admit-v1" ]]; then
+    # The verifier checks this executable in the same protected bundle as
+    # this adapter. A host Codex on PATH must never receive the replay.
+    _codex_program="${_SCRIPT_DIR%/*}/bin/codex"
+fi
 # Build the per-launch containment scope once (issue #16272). Called before the
 # first Codex invocation of any kind (model-selection probes included), so the
 # probes and the final command share one memory policy.
@@ -1056,7 +1062,7 @@ _codex_probe() {
     done
     bounded_run 10 ${wrap[@]+"${wrap[@]}"} "$BASH" -o pipefail -s -- "$@" 2>/dev/null
 }
-_codex_bin=(codex)
+_codex_bin=("$_codex_program")
 _codex_catalog_cache="${CODEX_HOME:-$HOME/.codex}/.loom-model-catalog.txt"
 if [[ "$CODEX_SESSION_EXEC" == true ]]; then
     _codex_bin=(docker exec "$CODEX_SESSION_CONTAINER" codex)
@@ -1091,7 +1097,9 @@ fi
 if grep -Fx -- "$model" <<<"$slugs" >/dev/null; then echo listed; else echo unlisted; fi
 CATALOG
 }
-if [[ -n "$EFFECTIVE_MODEL" && -z "${LOOM_CODEX_NO_EXEC:-}" \
+# The supervisor pins replay's model. Every invocation of the replay CLI
+# must follow the mandatory hook check below, including authentication probes.
+if [[ "${LOOM_2AM_REPLAY:-}" != "admit-v1" && -n "$EFFECTIVE_MODEL" && -z "${LOOM_CODEX_NO_EXEC:-}" \
       && "${LOOM_CODEX_AUTH_MODE_CHECK:-1}" != "0" ]] \
     && command -v "${_codex_bin[0]}" >/dev/null 2>&1; then
     _auth_mode_bounded_run_lib="${_SCRIPT_DIR}/lib/bounded-run.sh"
@@ -1195,7 +1203,27 @@ _hook_status="unknown"
 _hook_reason=""
 _hook_trust_bypass="never"
 
-if [[ -n "${LOOM_PRIVATE_LEASE_FD:-}" && "$CODEX_SESSION_EXEC" == "true" ]]; then
+if [[ "${LOOM_2AM_REPLAY:-}" == "admit-v1" ]]; then
+    if [[ "$CODEX_SESSION_EXEC" == "true" || -z "${CODEX_HOME:-}" || -z "${LOOM_DAEMON_SELF_BIN:-}" ]]; then
+        log_error "Replay requires its reserved host profile and packaged verifier."
+        exit 78
+    fi
+    # Replay's seal is mandatory even when the profile has recorded trust.
+    # Use the daemon pinned by the selector rather than a checkout helper.
+    _hook_verify_out="$("$LOOM_DAEMON_SELF_BIN" codex-hooks verify \
+        --codex-home "$CODEX_HOME" --runtime-codex-home "$CODEX_HOME" \
+        --allow-sealed --cwd "$PWD" --json -- ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"} 2>/dev/null)" || {
+        _hook_reason="$(jq -r '.reason // empty' <<< "$_hook_verify_out" 2>/dev/null)" || _hook_reason=""
+        log_error "Replay hook verification failed${_hook_reason:+: $_hook_reason}."
+        exit 78
+    }
+    if ! jq -e '.ready == true and .bypassHookTrust == true' <<< "$_hook_verify_out" >/dev/null 2>&1; then
+        log_error "Replay requires a sealed managed hook verdict."
+        exit 78
+    fi
+    _hook_status="ready"; _hook_trust_bypass="sealed"
+    _hook_reason="replay boundary and protected managed hook verified"
+elif [[ -n "${LOOM_PRIVATE_LEASE_FD:-}" && "$CODEX_SESSION_EXEC" == "true" ]]; then
     # Private-clone session (issue #8787). The managed hook this launch runs
     # under is NOT the one this check would look at: it is registered in the
     # account profile for `/workspace/repo`, naming the image-owned bridge at
@@ -1241,12 +1269,14 @@ else
     # with, so name where THIS launch runs, never the derived default (#9390).
     _hook_runtime_home="/home/loom/.codex-profile"
     [[ "$CODEX_SESSION_EXEC" == "true" ]] || _hook_runtime_home="$(cd -P -- "$CODEX_HOME" 2>/dev/null && pwd -P)" || _hook_runtime_home="$CODEX_HOME"
-    # Sealed registration (#10102): asked for only once posture proved a
-    # hardened host-mode container (so verify can check the container's own
-    # copies), and only with jq to read back whether the waiver is required.
+    # The Docker seal (#10102) needs hardened host-mode posture so verify
+    # can check the container's copies, and jq to read the waiver verdict.
     _hook_seal=()
-    [[ "$CODEX_SESSION_EXEC" != "true" || "${_posture_mode:-}" != "mode=host" ]] || ! command -v jq >/dev/null 2>&1 \
-        || _hook_seal=(--allow-sealed --cwd "$PWD" --container "$CODEX_SESSION_CONTAINER" --docker "$_posture_docker" -- ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"})
+    if command -v jq >/dev/null 2>&1; then
+        if [[ "$CODEX_SESSION_EXEC" == "true" && "${_posture_mode:-}" == "mode=host" ]]; then
+            _hook_seal=(--allow-sealed --cwd "$PWD" --container "$CODEX_SESSION_CONTAINER" --docker "$_posture_docker" -- ${PASSTHROUGH_ARGS[@]+"${PASSTHROUGH_ARGS[@]}"})
+        fi
+    fi
     _hook_verify() { bash "$_hook_provisioner" verify --codex-home "$CODEX_HOME" --workspace "$WORKSPACE" --runtime-codex-home "$_hook_runtime_home" --json "$@" 2>/dev/null; }
     _hook_rc=0; _hook_verify_out="$(_hook_verify ${_hook_seal[@]+"${_hook_seal[@]}"})" || _hook_rc=$?
     # A daemon predating #10102 rejects --allow-sealed (clap exits 2): judge on recorded trust alone.
@@ -1324,7 +1354,8 @@ if [[ "$HAS_PROMPT" == true && -z "${LOOM_CODEX_NO_CAPTURE:-}" && -z "${LOOM_COD
         case "$_arg" in --json|--experimental-json) _reply_format=json ;; esac
     done
 fi
-if [[ "$HAS_PROMPT" == "true" && -f "${_SCRIPT_DIR}/lib/expand-role-prompt.sh" ]]; then
+# Replay already received the exact prompt checked by the stage.
+if [[ "$HAS_PROMPT" == "true" && "${LOOM_2AM_REPLAY:-}" != "admit-v1" && -f "${_SCRIPT_DIR}/lib/expand-role-prompt.sh" ]]; then
     # shellcheck source=lib/expand-role-prompt.sh
     source "${_SCRIPT_DIR}/lib/expand-role-prompt.sh"
     _codex_prof_role="$(loom_extract_prompt_role "$PROMPT")"
@@ -1335,7 +1366,12 @@ if [[ "$HAS_PROMPT" == "true" && -f "${_SCRIPT_DIR}/lib/expand-role-prompt.sh" ]
     fi
     unset _codex_prof_role _codex_prof_req _codex_prof_eff
 fi
-[[ "$HAS_PROMPT" != "true" ]] || CODEX_ARGS+=(${LOOM_RESUME_SESSION_ID:+"$LOOM_RESUME_SESSION_ID"} "$PROMPT")
+if [[ "$HAS_PROMPT" == "true" ]]; then
+    # The replay selector admits one literal prompt, including strings that
+    # look like CLI options. Deliver it after the verified options.
+    [[ "${LOOM_2AM_REPLAY:-}" != "admit-v1" ]] || CODEX_ARGS+=(--)
+    CODEX_ARGS+=(${LOOM_RESUME_SESSION_ID:+"$LOOM_RESUME_SESSION_ID"} "$PROMPT")
+fi
 # The resume identity is consumed (argv above); a nested spawn must not inherit it (#10830).
 unset LOOM_RESUME_SESSION_ID LOOM_RESUME_PROMPT
 
@@ -1406,7 +1442,7 @@ if [[ "$CODEX_SESSION_EXEC" == "true" ]]; then
     [[ "$_reply_format" != capture ]] || CODEX_INVOKE+=(--codex-stdout-id "$_capture_id")
     CODEX_INVOKE+=(--)
 fi
-CODEX_INVOKE+=(codex ${CODEX_ARGS[@]+"${CODEX_ARGS[@]}"})
+CODEX_INVOKE+=("$_codex_program" ${CODEX_ARGS[@]+"${CODEX_ARGS[@]}"})
 
 # Landlock write confinement (#17187, phase 2 of #17182), opt-in:
 # `runtimes.sandbox.enabled` (env `LOOM_SWEEP_SANDBOX`). Bare-metal dispatch
@@ -1462,7 +1498,11 @@ fi
 # runtime binary is the contract's "Runtime-missing" facet, which
 # spawn-claude.sh answers with 127.
 [[ "$CODEX_SESSION_EXEC" != "true" ]] || "${LOOM_DAEMON_SELF_BIN:-loom-daemon}" session-exec protocol >/dev/null 2>&1 || { _session_exec_floor="$(_codex_session_exec_floor)"; log_error "Session dispatch requires an updated loom-daemon${_session_exec_floor:+ (>= $_session_exec_floor)} with session-exec supervision; update Loom before retrying."; exit 78; }
-if [[ "$CODEX_SESSION_EXEC" != "true" ]] && ! command -v codex >/dev/null 2>&1; then
+if [[ "${LOOM_2AM_REPLAY:-}" == "admit-v1" && ! -x "$_codex_program" ]]; then
+    log_error "Replay requires its packaged Codex executable."
+    exit 78
+fi
+if [[ "$CODEX_SESSION_EXEC" != "true" ]] && ! command -v "$_codex_program" >/dev/null 2>&1; then
     log_error "'codex' command not found in PATH. Install the OpenAI Codex CLI (>= 0.146.0), e.g.: curl -fsSL https://chatgpt.com/codex/install.sh | sh"
     exit 127
 fi
