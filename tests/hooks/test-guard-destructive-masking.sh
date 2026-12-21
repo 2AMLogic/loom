@@ -1646,6 +1646,17 @@ assert_deny_reason_matches "#6394 case 5k: an escaped backslash leaves the next 
 assert_allow "#6394 case 5l: a real whole-line comment after a double-quoted span that closed despite an escaped quote allows" \
     "$(printf ': "a\\" b"\n# %s mentioned here only, single line comment' "$_DPRUNE")" "$WT6394_DIR"
 
+assert_allow "a whole-line comment after && in a conditional may document a guarded phrase" \
+    "if [[ -n x &&
+  # Documentation for $_DPRUNE
+  -n y ]]; then :; fi" "$WT6394_DIR"
+
+assert_allow "an apostrophe in a conditional comment leaves later comment boundaries intact" \
+    "if [[ -z x ||
+  # Don't skip the second operand
+  -n y ]]; then :; fi
+# Documentation for $_DPRUNE" "$WT6394_DIR"
+
 rm -rf "$WT6394_REPO"
 
 # Test the masker's quote state directly using printable text. An escaped
@@ -1722,6 +1733,10 @@ assert_catastrophic_comment_mask "#16909: a completed substitution is part of th
 conditional=$'[[ value =~ suffix|\\\n#alternative ]]'
 assert_catastrophic_comment_mask "#16909: regex alternation inside a conditional keeps the continued pattern" \
     "$conditional"$'\n# note' "$conditional"
+
+regex_group=$'[[ value =~ (one\n  #two) ]]'
+assert_catastrophic_comment_mask "a multiline regex group preserves its indented pattern text" \
+    "$regex_group"$'\n# note' "$regex_group"
 
 group=$'( printf word[[; \\\n'
 assert_catastrophic_comment_mask "#16909: ordinary command groups retain comment boundaries" \

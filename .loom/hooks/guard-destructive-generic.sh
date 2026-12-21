@@ -10418,7 +10418,10 @@ mask_catastrophic_comment_lines() {
                 if (mode == 0) {
                     # A closing parenthesis can end a substitution inside a word.
                     # Require a separator before treating its following # as a comment.
-                    if (c == "#" && !depth && prev ~ /[ \t\n;&|<>(]/) {
+                    # Between [[ operands, unquoted whitespace separates words;
+                    # punctuation such as | can still be part of a regex word.
+                    if (c == "#" && ((!depth && prev ~ /[ \t\n;&|<>(]/) ||
+                        (closer[depth] == "]]" && prev ~ /[ \t\n]/))) {
                         # Skip the comment for quote tracking. Only remove it
                         # from the output when it occupies the physical line.
                         start = i
