@@ -7,13 +7,14 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-21T08:34:29Z (snapshot; compare against live labels)_
+_Generated: 2026-12-21T10:20:23Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
 - **#17051**: fix(champion): record a reaped merge lease's own outcome; drop rm -f from the pin block *(held: champion merge-risk hold)*
 - **#17079**: fix(guard): model escaped quotes in the catastrophic comment masker *(held: champion merge-risk hold: merge order)*
+- **#17533**: feat(merge-pr): port the review-signal guards to one Rust orchestrator *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -61,7 +62,7 @@ _None._
 
 `loom:issue` issues an open linked PR already holds — native admission would refuse them (`OPEN_PR`); listed with the PR and its stage, not counted above.
 
-- **#8191**: Port merge-pr.sh to a daemon subcommand (1,458 lines; 48 fixes in 6 months, and the ratchet now blocks fixing it) — open PR #17533 (in review)
+- **#8191**: Port merge-pr.sh to a daemon subcommand (1,458 lines; 48 fixes in 6 months, and the ratchet now blocks fixing it) — open PR #17533 (held)
 - **#16272**: Run OpenCode, generic and host Codex role runs in a per-step loom-agents.slice scope like Claude — open PR #16311 (held)
 - **#16710**: Watch required main CI for protected merges and automatically revert a confirmed failure — open PR #16776 (held)
 - **#16734**: Builder failure spans: record exit code, model, failure category, artifact state and cost — open PR #16771 (held)
@@ -88,8 +89,6 @@ Issues currently being built (`loom:building`).
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work}
 - **#17469**: Vendored guard-destructive-generic.sh lacks the tmpfs-scratch-dir category the canonical guard has, so Repo Skills' deferral heal silently drops it
 - **#17470**: Champion waiver proof reports an existing upstream release tag as 'not found', parking clean rollout PRs
-- **#17486**: Choose reclaim maintenance policy for persistently busy and stopped Codex seats
-- **#17513**: Seat reclaim ignores root-level worktree refs (ORIG_HEAD, custom pseudo-refs, reflog) when deciding a worktree is safe to remove
 - **#17514**: Gateway-first reads still fall back to host-held reader Apps every hour on the fleet (138 operations, 2AMLogic/2am#4864): settle the fallback before the reader keys are removed
 - **#17521**: Producer redaction misses URL passwords when the host has no dotted TLD
 
@@ -100,8 +99,7 @@ PRs waiting on Judge (`loom:review-requested`).
 - **#17075**: fix(guard): judge each mv source as a write target in confinement *(held)*
 - **#17292**: fix(wait-checks): supersede a jobless failed run by any completed twin *(held)*
 - **#17525**: fix(observability): redact URL passwords in session.output on any host shape
-- **#17533**: feat(merge-pr): port the review-signal guards to one Rust orchestrator
-- **#17534**: feat(seat-reclaim): bounded, opt-in maintenance turn at job admission
+- **#17530**: fix(gateway): shed reads behind a withdrawn gateway on a gateway-only host
 
 ## Approved (Awaiting Merge)
 
@@ -109,6 +107,7 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 
 - **#17051**: fix(champion): record a reaped merge lease's own outcome; drop rm -f from the pin block — closes #17033 *(held: champion merge-risk hold)*
 - **#17079**: fix(guard): model escaped quotes in the catastrophic comment masker — closes #16928 *(held: champion merge-risk hold: merge order)*
+- **#17533**: feat(merge-pr): port the review-signal guards to one Rust orchestrator *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -123,7 +122,7 @@ Issues carrying `loom:curated`.
 - **#11287**: Umbrella: Z.ai GLM-5.3-Flash seats landing code in the fleet via OpenCode *(curated)* *(held)*
 - **#11595**: Pause-and-roll budget path can still kill an in-flight merge-pr.sh (follow-up to #11263) *(curated)* *(held)*
 - **#11703**: Config precedence: fleet-gitops values must override repo-committed .loom/config.json (general rule + enforcement) *(curated)* *(held)*
-- **#11911**: Finish retiring daemon-spawned /loom:sweep and merge the two concurrency budgets *(curated)* *(held)*
+- **#11911**: Finish retiring daemon-spawned /loom:sweep and merge the two concurrency budgets *(curated)*
 - **#12029**: Telemetry: merge runs record PR number and observed result (merge-pr chokepoint) — Judge parts moved to #12362; held behind #12063 *(curated)* *(held)*
 - **#12063**: Umbrella: refactor merge-pr to a minimal contract (deletion-first slices; merge queue after the 2AMLogic move) *(curated)*
 - **#12094**: Retire the telemetry replay subsystem and the kinds left without a producer by #11301 *(curated)*
@@ -230,11 +229,9 @@ Issues carrying `loom:curated`.
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work} *(curated)*
 - **#17469**: Vendored guard-destructive-generic.sh lacks the tmpfs-scratch-dir category the canonical guard has, so Repo Skills' deferral heal silently drops it *(curated)*
 - **#17470**: Champion waiver proof reports an existing upstream release tag as 'not found', parking clean rollout PRs *(curated)*
-- **#17486**: Choose reclaim maintenance policy for persistently busy and stopped Codex seats *(curated)*
 - **#17488**: Codex Judge takes leases on held PRs and never posts a verdict (#17413, #17463) *(curated)* *(held)*
 - **#17492**: Ratification lane dispatches no key for a head the gate reports as waiting on both keys *(curated)* *(held)*
 - **#17497**: Workspace volume sampler keeps the disk busy and makes disk_io_busy read as saturated *(curated)* *(held)*
-- **#17513**: Seat reclaim ignores root-level worktree refs (ORIG_HEAD, custom pseudo-refs, reflog) when deciding a worktree is safe to remove *(curated)*
 - **#17514**: Gateway-first reads still fall back to host-held reader Apps every hour on the fleet (138 operations, 2AMLogic/2am#4864): settle the fallback before the reader keys are removed *(curated)*
 - **#17518**: Investigate Claude prompt-cache affinity and first-turn reuse after the 5m rollout *(curated)* *(held)*
 - **#17521**: Producer redaction misses URL passwords when the host has no dotted TLD *(curated)*
@@ -257,15 +254,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 2 |
+| Operator merge-risk holds | 3 |
 | Very important | 4 |
 | Important | 22 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 12 |
+| In Progress (`loom:building`) | 10 |
 | Held, no other bucket | 29 |
-| PRs awaiting review | 5 |
-| Approved PRs awaiting merge | 2 |
-| Curated | 124 |
+| PRs awaiting review | 4 |
+| Approved PRs awaiting merge | 3 |
+| Curated | 122 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->
