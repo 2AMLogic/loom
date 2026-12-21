@@ -328,6 +328,7 @@ impl Selection {
             owner,
             SeatPolicy::Existing { role },
             need,
+            false,
         )
     }
 
@@ -343,6 +344,7 @@ impl Selection {
         role: &str,
         need: ForgeNeed,
         host_only: Option<&str>,
+        probe: bool,
     ) -> Result<Option<Self>> {
         let selection = Self::prepare_with(
             root,
@@ -353,6 +355,7 @@ impl Selection {
             owner,
             SeatPolicy::Idle { role, host_only },
             need,
+            probe,
         )?;
         // A launch without a selection can draw again in worker_spawn. Only
         // leave that choice open when the inventory has no private seats.
@@ -371,6 +374,11 @@ impl Selection {
     /// pins keep binding: they never walk. The winning proof is carried on
     /// the returned selection (#14626): admission consumes it through
     /// [`Selection::proof_for_admission`] instead of re-proving the seat.
+    ///
+    /// `probe` is a read-only diagnostic reserving the seat to answer a
+    /// question (`roles draw --explain`), never to begin a job: it takes no
+    /// maintenance turn and spends none of its time on the lookup (#17486).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_contained(
         root: &Path,
         model: Option<&str>,
@@ -379,6 +387,7 @@ impl Selection {
         owner: &str,
         role: &str,
         need: ForgeNeed,
+        probe: bool,
     ) -> Result<Option<Self>> {
         Self::prepare_with(
             root,
@@ -389,6 +398,7 @@ impl Selection {
             owner,
             SeatPolicy::Contained { role },
             need,
+            probe,
         )
     }
 
@@ -403,7 +413,17 @@ impl Selection {
         owner: &str,
         need: ForgeNeed,
     ) -> Result<Option<Self>> {
-        Self::prepare_with(root, "codex", None, kind, issue, owner, SeatPolicy::Named(config), need)
+        Self::prepare_with(
+            root,
+            "codex",
+            None,
+            kind,
+            issue,
+            owner,
+            SeatPolicy::Named(config),
+            need,
+            false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -416,6 +436,7 @@ impl Selection {
         owner: &str,
         policy: SeatPolicy<'_>,
         need: ForgeNeed,
+        probe: bool,
     ) -> Result<Option<Self>> {
         export::check_runtime(root, issue, runtime)?;
         if runtime == "codex" {
@@ -457,6 +478,16 @@ impl Selection {
         use crate::runtime_preference::codex_guard;
 
         let try_idle_seats = matches!(policy, SeatPolicy::Idle { .. });
+        // #17486: one bounded maintenance window for the whole admission,
+        // however many seats it tries, resolved before any lease is taken. A
+        // probe reserves a seat to answer a question, never to begin a job:
+        // it takes no turn, and spends none of its time on the lookup.
+        let maintenance = if probe {
+            super::seat_reclaim::Maintenance::OFF
+        } else {
+            super::seat_reclaim::Maintenance::resolve(root)
+        };
+        let turn_deadline = Cell::new(None);
         let prepare = |name, profile: PathBuf| -> Result<Self> {
             // Explicit pins may confirm a named launch. A conflicting pin
             // cannot substitute a different account before we take a lease.
@@ -465,8 +496,18 @@ impl Selection {
                     bail!("{WRONG_ACCOUNT}");
                 }
             }
-            let mut selection =
-                Self::prepare_profile(root, name, profile, kind, issue, owner, need, host_only)?;
+            let mut selection = Self::prepare_profile(
+                root,
+                name,
+                profile,
+                kind,
+                issue,
+                owner,
+                need,
+                host_only,
+                &maintenance,
+                &turn_deadline,
+            )?;
             match policy {
                 // A guarded read-only reservation must already prove
                 // containment for its own seat (#14481).
@@ -632,6 +673,8 @@ impl Selection {
         owner: &str,
         need: ForgeNeed,
         host_only: Option<&str>,
+        maintenance: &super::seat_reclaim::Maintenance,
+        turn_deadline: &Cell<Option<std::time::Instant>>,
     ) -> Result<Self> {
         let mut selection = Self {
             name,
@@ -682,6 +725,18 @@ impl Selection {
                 AccountBusy("private account session is busy; workspace was not claimed").into()
             );
         }
+        // One bounded maintenance turn before the job begins (#17486): the
+        // seat is leased and idle, so nothing in flight is preempted. It
+        // returns the seat's fresh idle state for the job, or refuses.
+        let state = super::seat_reclaim::admission_turn(
+            root,
+            maintenance,
+            &config,
+            &dir,
+            &state,
+            turn_deadline,
+        )?
+        .unwrap_or(state);
         let id = state["Id"].as_str().context("container ID missing")?;
         let mut job = lease::Job {
             owner: owner.into(),
@@ -1384,6 +1439,7 @@ mod tests {
                 "fixture",
                 "builder",
                 ForgeNeed::of_role("builder"),
+                false,
             )
             .err()
             .expect("containment requires a matching private clone")
@@ -1449,6 +1505,7 @@ mod tests {
                 "fixture",
                 "builder",
                 ForgeNeed::of_role("builder"),
+                false,
             )
             .err()
             .expect("containment requires a provisioned private clone")
