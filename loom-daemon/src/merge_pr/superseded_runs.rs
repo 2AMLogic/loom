@@ -19,14 +19,14 @@
 //! them would hide a real failure. Within a group of two or more runs:
 //!
 //! - a **replacement** run is one that is `completed` and concluded neither
-//!   `cancelled` nor `skipped` — neither conclusion is a verdict about the
-//!   commit;
+//!   `cancelled` nor `skipped`, excluding a failed run that owns no check-run
+//!   row when all rows can be attributed to suites;
 //! - a `completed` run X is **superseded** when some replacement run exists
 //!   that is newer (`created_at`, tie-break `id`) than X, or when X itself
 //!   concluded `cancelled` (then any replacement run counts, whatever its
-//!   age), or when X failed after starting no job (then any replacement run
-//!   that owns a verdict row on the head counts, whatever its age — see
-//!   "#17279" below);
+//!   age). A jobless failure also gives way to the group's newest replacement
+//!   when that run concluded `success` and owns a settled `success` check-run
+//!   row (see "#17279" below);
 //! - a run that is not `completed` is never superseded and never a
 //!   replacement, so a still-running twin keeps the wait pending rather than
 //!   letting an older verdict settle it.
@@ -88,30 +88,25 @@
 //! registered no job, age alone made it the group's authority for good: it
 //! was never superseded, and the vanished-run fold (#13940) kept injecting it
 //! as a failing check beside the live run's green rows — a head pinned RED
-//! with every real check green. A run that started no job is not a verdict
-//! about the commit when a twin in its group ran to completion, exactly like
-//! a cancelled run: so a failed run that owns no check-run row on the head is
-//! superseded by any replacement run that owns a **verdict row** (see
-//! "#17354" above) on the head, whatever its age. The head's check-run rows
-//! say who owns a row (the runs payload carries no job count); a row without
-//! a resolvable suite id could be the failed run's own, so that doubt
-//! disables this rule.
+//! with every real check green. The age exception for a failed run that
+//! owns no check-run row requires positive evidence that its group actually
+//! succeeded: the newest eligible replacement must have concluded
+//! `success` and own at least one settled `success` check-run row.
+//! The head's check-run rows establish ownership (the runs payload carries
+//! no job count); a row without a resolvable suite id could belong to the
+//! failed run, so that doubt disables the jobless exception.
 //!
-//! The replacement side is held to the same test. A failed run that owns no
-//! row is never a replacement for any run, of any age: it reported nothing,
-//! so it can vouch for nothing. And the age rule is waived only for a
-//! replacement that owns a verdict row on the head, and one that is not
-//! `neutral` (a non-decisive result; stricter than the #17354 definition
-//! because any doubt here must resolve to RED): a twin whose only rows are
-//! `skipped`, `cancelled`, `neutral` or not yet settled reported nothing
-//! decisive about the commit either, so beside it the jobless failure stays this commit's
-//! verdict (the fold reports it RED) instead of a head on which no run of the
-//! workflow reported anything reading GREEN. So two jobless failures in one
-//! group never supersede each other (each stays this commit's verdict and the
-//! fold keeps it RED), a jobless failure beside a twin that FAILED with jobs
-//! leaves that failure standing, and the verdict is whatever the job-bearing
-//! twin reported: the rule only stops a run that reported nothing from
-//! overriding a twin that reported something.
+//! A failed run that owns no row is excluded from the replacement candidates
+//! at every age. When all twins failed before registering a job, each
+//! remains in the vanished-run fold. A terminal run's `success` conclusion
+//! alone can come from a skipped-only workflow, and a green job row alone
+//! can belong to a failed workflow. Requiring success at both levels
+//! establishes that a job ran successfully in a successful workflow. Using
+//! the newest eligible replacement prevents an older success from
+//! authorizing the exception after a later failed run superseded it. A
+//! failed job row can be replaced by a later neutral row under the ordinary
+//! name-matching rule, so a failure row is insufficient evidence for the
+//! jobless exception.
 //!
 //! # Fail direction
 //!
@@ -186,6 +181,7 @@ struct Run {
     completed: bool,
     cancelled: bool,
     skipped: bool,
+    succeeded: bool,
     /// A completed failure verdict about the head, by
     /// [`super::check_runs_rollup::run_failed`].
     failed: bool,
@@ -223,6 +219,7 @@ fn run_of(i: usize, v: &Value) -> Result<Run, String> {
         completed: status == "completed",
         cancelled: conclusion == Some("cancelled"),
         skipped: conclusion == Some("skipped"),
+        succeeded: conclusion == Some("success"),
         failed: super::check_runs_rollup::run_failed(v),
     })
 }
@@ -233,8 +230,8 @@ fn run_of(i: usize, v: &Value) -> Result<Run, String> {
 ///
 /// `rows` are the head's check-run rows (before any twin drop): they say
 /// which run owns a row, so a failed run that owns none — it started no job
-/// — is superseded by any replacement run that owns a verdict row, whatever
-/// its age (#17279).
+/// — can give way regardless of age when the newest eligible replacement
+/// succeeded and owns a settled success row (#17279).
 ///
 /// # Errors
 ///
@@ -263,15 +260,12 @@ pub fn superseded_suites(
         groups.entry(run.key.clone()).or_default().push(run);
     }
     let owned: BTreeSet<u64> = rows.iter().filter_map(suite_of).collect();
-    // The suites that reported a VERDICT row (#17354's `is_verdict`) other
-    // than `neutral`: only such a run reported a decisive result about the
-    // commit, so only such a run may stand in for a jobless twin regardless
-    // of age. A run whose rows are all `skipped`, `cancelled`, `neutral` or
-    // still unsettled vouches for nothing. (Stricter than `is_verdict` on
-    // purpose: this waiver is merge gating, so a doubtful vouch is none.)
-    let vouched: BTreeSet<u64> = rows
+    let successful_suites: BTreeSet<u64> = rows
         .iter()
-        .filter(|r| is_verdict(r) && r.get("conclusion").and_then(Value::as_str) != Some("neutral"))
+        .filter(|r| {
+            super::check_runs_rollup::is_settled(r)
+                && r.get("conclusion").and_then(Value::as_str) == Some("success")
+        })
         .filter_map(suite_of)
         .collect();
     let jobless_doubt = rows.iter().any(|r| suite_of(r).is_none());
@@ -280,18 +274,26 @@ pub fn superseded_suites(
     let jobless = |r: &Run| r.failed && !jobless_doubt && !owned.contains(&r.suite);
     let mut out = BTreeMap::new();
     for runs in groups.values().filter(|g| g.len() > 1) {
+        // Only runs eligible for ordinary supersession can authorize the
+        // jobless age exception. The newest such run must have succeeded
+        // both at workflow level and on at least one job.
+        let candidates: Vec<&Run> = runs
+            .iter()
+            .filter(|r| r.completed && !r.cancelled && !r.skipped && !jobless(r))
+            .collect();
+        let successful_twin = candidates
+            .iter()
+            .max_by(|a, b| a.order.cmp(&b.order))
+            .filter(|r| r.succeeded && successful_suites.contains(&r.suite))
+            .map(|r| r.suite);
         for run in runs.iter().filter(|r| r.completed) {
-            let replacements: Vec<u64> = runs
+            let replacements: Vec<u64> = candidates
                 .iter()
-                .filter(|r| r.completed && !r.cancelled && !r.skipped && r.suite != run.suite)
-                // A failed run that reported nothing is never a replacement:
-                // it cannot vouch for the commit, so it supersedes no run —
-                // not even one older than itself (#17279).
-                .filter(|r| !jobless(r))
+                .filter(|r| r.suite != run.suite)
                 .filter(|r| {
                     run.cancelled
                         || r.order > run.order
-                        || (jobless(run) && vouched.contains(&r.suite))
+                        || (jobless(run) && successful_twin == Some(r.suite))
                 })
                 .map(|r| r.suite)
                 .collect();

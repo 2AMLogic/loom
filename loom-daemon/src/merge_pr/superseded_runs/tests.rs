@@ -459,12 +459,17 @@ fn two_jobless_failures_of_one_group_never_supersede_each_other() {
 
 #[test]
 fn a_jobless_failure_beside_a_failed_twin_with_jobs_stays_red() {
-    // The twin that ran FAILED. The jobless run may give way to it, but never
-    // the other way round: the job-bearing failure stays this head's verdict,
-    // its row is kept, and the head reads RED — whichever of the two is newer.
-    for (twin_created, jobless_created) in [
-        ("2026-12-07T19:18:32Z", "2026-12-07T20:12:38Z"),
-        ("2026-12-07T20:12:38Z", "2026-12-07T19:18:32Z"),
+    // The twin that ran FAILED. It can supersede an older jobless failure
+    // by age, and the jobless failure remains listed when it is newer.
+    // The twin's actual failing job is kept in both cases.
+    for (twin_created, jobless_created, expected, expected_failed) in [
+        ("2026-12-07T19:18:32Z", "2026-12-07T20:12:38Z", BTreeMap::new(), vec![2, 9]),
+        (
+            "2026-12-07T20:12:38Z",
+            "2026-12-07T19:18:32Z",
+            BTreeMap::from([(9, vec![2])]),
+            vec![2],
+        ),
     ] {
         let rows = vec![row("Lint (ruff)", "failure", 2)];
         let p = runs(vec![
@@ -472,14 +477,47 @@ fn a_jobless_failure_beside_a_failed_twin_with_jobs_stays_red() {
             wrun(201, 7, 9, jobless_created, "completed", Some("startup_failure")),
         ]);
         let s = superseded_suites(&p, SHA, &rows).unwrap();
-        assert_eq!(s, BTreeMap::from([(9, vec![2])]), "{twin_created}");
+        assert_eq!(s, expected, "{twin_created}");
         let failed: Vec<u64> = failed_runs(&p, SHA, &rows)
             .iter()
             .map(|(s, _)| *s)
             .collect();
-        assert_eq!(failed, vec![2], "{twin_created}");
+        assert_eq!(failed, expected_failed, "{twin_created}");
         assert_eq!(failing_after(rollup(rows), &p), "Lint (ruff)", "{twin_created}");
     }
+}
+
+#[test]
+fn a_jobless_failure_needs_explicit_success_at_both_levels_to_waive_age() {
+    let (_, payload) = rerun_live_and_jobless_failure("2026-12-07T20:20:00Z");
+    for conclusion in [
+        Some("failure"),
+        Some("startup_failure"),
+        Some("timed_out"),
+        Some("action_required"),
+        Some("stale"),
+        Some("neutral"),
+        Some("skipped"),
+        Some("cancelled"),
+        Some("unknown"),
+        None,
+    ] {
+        let mut p = payload.clone();
+        p["workflow_runs"][0]["conclusion"] = json!(conclusion);
+        let rows = vec![row("Job", "success", 2)];
+        let s = superseded_suites(&p, SHA, &rows).unwrap();
+        assert!(!s.contains_key(&9), "{conclusion:?}: {s:?}");
+        assert!(failed_runs(&p, SHA, &rows)
+            .iter()
+            .any(|(suite, _)| *suite == 9));
+    }
+    for conclusion in ["failure", "startup_failure", "action_required", "unknown"] {
+        let rows = vec![row("Job", conclusion, 2)];
+        let s = superseded_suites(&payload, SHA, &rows).unwrap();
+        assert!(!s.contains_key(&9), "{conclusion}: {s:?}");
+    }
+    let rows = vec![row("Job", "success", 2), row("Optional", "skipped", 2)];
+    assert_eq!(superseded_suites(&payload, SHA, &rows).unwrap(), BTreeMap::from([(9, vec![2])]));
 }
 
 #[test]

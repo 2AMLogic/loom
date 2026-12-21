@@ -187,13 +187,11 @@ pub fn check_suite_id(row: &Value) -> Option<u64> {
 /// Doubt answers empty: an unreadable or truncated payload may hide the
 /// newer authority run that superseded a visible failed one, and the
 /// superseded suites of [`super::superseded_runs::superseded_suites`] are
-/// excluded — a run a newer verdict replaced is not this commit's verdict
-/// either, nor is a failed run that started no job while a twin in its group
-/// that owns a decisive verdict row (#17354's verdict row — settled, neither
-/// `skipped` nor `cancelled` — and not `neutral`) ran to completion (#17279). `rows`, the head's check-run
-/// rows, tell the two apart. A later `skipped` run is no verdict and replaces
-/// nothing (#17354), nor does a failed run that started no job, so a failed
-/// run either follows stays listed.
+/// excluded. A failed run that started no job can also give way regardless
+/// of age when the group's newest eligible replacement concluded `success`
+/// and owns a settled `success` row (#17279). `rows`, the head's check-run
+/// rows, establish job ownership and success evidence. A later `skipped`
+/// run or jobless failed run is excluded from the replacement candidates.
 #[must_use]
 pub fn failed_runs<'a>(payload: &'a Value, sha: &str, rows: &[Value]) -> Vec<(u64, &'a Value)> {
     let Some(runs) = payload.get("workflow_runs").and_then(Value::as_array) else {

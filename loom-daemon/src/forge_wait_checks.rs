@@ -475,6 +475,8 @@ fn poll(
     // vanished fold below reads these, not the dropped doc.
     let original_rows = runs.get("check_runs").and_then(Value::as_array).cloned();
     drop_superseded_twins(reads, &sha, &mut runs);
+    // Attribute only the remaining rows: the stranded-row rewrite operates
+    // on the post-drop rollup, while the vanished fold needs original ownership.
     fail_stranded_check_runs(reads, &sha, &mut runs);
     let status = legacy_statuses(reads, &sha, st)?;
     let mut rollup = verdict::fold(&runs, &status).map_err(ReadError::Fatal)?;
@@ -696,10 +698,11 @@ fn drop_superseded_twins(reads: &mut GhReads, sha: &str, runs: &mut serde_json::
 /// hide the newer authority run that superseded a visible failed one; and
 /// the superseded suites of
 /// [`crate::merge_pr::superseded_runs::superseded_suites`] are excluded —
-/// a run a newer verdict replaced is not this commit's verdict either, nor
-/// is a failed run that started no job while a twin in its group that owns a
-/// verdict row ran to completion (#17279): a re-run keeps `created_at`, so age alone let a
-/// newer zero-job `startup_failure` outrank the live run for good.
+/// a newer verdict can replace a failed run. A failed run that started no
+/// job can also give way regardless of age when its group's newest eligible
+/// replacement concluded `success` and owns a settled `success` row (#17279).
+/// A re-run keeps `created_at`, so age alone pinned the newer zero-job
+/// `startup_failure` ahead of the successful live run for good.
 fn vanished_failed_workflows(
     payload: &serde_json::Value,
     rows: &[serde_json::Value],

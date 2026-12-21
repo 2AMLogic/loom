@@ -1580,6 +1580,74 @@ fn a_jobless_failure_beside_a_twin_with_no_verdict_row_is_red() {
     }
 }
 
+/// A newer jobless failure remains RED when its older twin failed overall,
+/// even though the visible job passed.
+#[test]
+fn a_failed_workflow_with_a_passing_job_cannot_clear_a_newer_jobless_failure() {
+    let f = Forge::new();
+    f.runs(SHA, &[job("Job", "success", 2, 200, 2000)]);
+    let mut twin = wrun(200, 2, "completed", Some("failure"));
+    twin["created_at"] = json!("2026-12-07T19:00:00Z");
+    let mut dead = wrun(201, 9, "completed", Some("startup_failure"));
+    dead["created_at"] = json!("2026-12-07T20:00:00Z");
+    serve_flows(&f, vec![twin, dead]);
+    let got = go(&f, Selector::Pr(42), &opts(0), &mut FakeClock::new());
+    assert_eq!(got.sentinel(), format!("LOOM-CHECKS-RED {SHA} Daemon Checks"));
+    assert_eq!(
+        got.detail(),
+        vec!["Daemon Checks\thttps://github.com/o/r/actions/runs/201\t201"]
+    );
+}
+
+/// A failure row can be dropped by the normal name-matching replacement
+/// rule. That row cannot then justify clearing a newer jobless failure.
+#[test]
+fn a_neutral_replacement_cannot_hide_a_jobless_failure_via_an_older_failed_job() {
+    for conclusion in ["failure", "success"] {
+        let f = Forge::new();
+        f.runs(
+            SHA,
+            &[
+                job("Job", "failure", 2, 200, 2000),
+                job("Job", "neutral", 3, 201, 2010),
+            ],
+        );
+        let mut twin = wrun(200, 2, "completed", Some(conclusion));
+        twin["created_at"] = json!("2026-12-07T19:00:00Z");
+        let mut neutral = wrun(201, 3, "completed", Some("success"));
+        neutral["created_at"] = json!("2026-12-07T19:30:00Z");
+        let mut dead = wrun(202, 9, "completed", Some("startup_failure"));
+        dead["created_at"] = json!("2026-12-07T20:00:00Z");
+        serve_flows(&f, vec![twin, neutral, dead]);
+        let got = go(&f, Selector::Pr(42), &opts(0), &mut FakeClock::new());
+        assert_eq!(got.sentinel(), format!("LOOM-CHECKS-RED {SHA} Daemon Checks"), "{conclusion}");
+    }
+}
+
+/// Only an authoritative successful twin may waive the age rule. A later
+/// failed run with green job rows supersedes the earlier successful run;
+/// the jobless failure still needs to be reported.
+#[test]
+fn a_superseded_successful_workflow_cannot_clear_a_newer_jobless_failure() {
+    let f = Forge::new();
+    f.runs(
+        SHA,
+        &[
+            job("Job", "success", 2, 200, 2000),
+            job("Job", "success", 3, 201, 2010),
+        ],
+    );
+    let mut passed = wrun(200, 2, "completed", Some("success"));
+    passed["created_at"] = json!("2026-12-07T19:00:00Z");
+    let mut failed = wrun(201, 3, "completed", Some("failure"));
+    failed["created_at"] = json!("2026-12-07T19:30:00Z");
+    let mut dead = wrun(202, 9, "completed", Some("startup_failure"));
+    dead["created_at"] = json!("2026-12-07T20:00:00Z");
+    serve_flows(&f, vec![passed, failed, dead]);
+    let got = go(&f, Selector::Pr(42), &opts(0), &mut FakeClock::new());
+    assert_eq!(got.sentinel(), format!("LOOM-CHECKS-RED {SHA} Daemon Checks"));
+}
+
 /// The same shape with the twin's only row still queued: never GREEN — the
 /// wait holds on the unsettled row (PENDING), so a zero deadline ends
 /// `TIMEOUT` on it.
