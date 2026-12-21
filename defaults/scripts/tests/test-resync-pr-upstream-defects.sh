@@ -270,9 +270,11 @@ assert_eq REPO_OWNED "$(cls_of "$(scope "$HEADROOT" "$CLEAN")" .gitignore)" "a p
 # honours, the classifier honours too (#17293). installer_honours <pin-file>
 # <rel> -- yes when is_ignored(), its IGNORE_FILE pointed at <pin-file>, holds
 # the installer back from the rel it asks with.
+PIN_LINE="$(sed -n '/^_resync_pin_line() {$/,/^}$/p' "$RESYNC")"
+assert_eq "$PIN_LINE" "$(sed -n '/^_resync_pin_line() {$/,/^}$/p' "$SHARED_MD")" "the shell proof uses the installer's pin whitespace rules"
 IS_IGNORED="$(sed -n '/^is_ignored() {$/,/^}$/p' "$RESYNC")"
 [[ -n "$IS_IGNORED" ]] || { echo "FATAL: could not read is_ignored() from $RESYNC" >&2; exit 1; }
-installer_honours() { ( eval "$IS_IGNORED"; IGNORE_FILE="$1" is_ignored "$2" ) && echo yes || echo no; }
+installer_honours() { ( eval "$PIN_LINE"$'\n'"$IS_IGNORED"; IGNORE_FILE="$1" is_ignored "$2" ) && echo yes || echo no; }
 # is_ignored() takes the entry verbatim and with one leading "./" and then one
 # leading ".loom/" stripped (#6515). The classifier compared it verbatim alone,
 # so a pin the installer honours did not hold the classifier back: for
@@ -415,16 +417,27 @@ JSON
     # The pin is read from the commits, as the installer saw it: committed at
     # HEAD, and present at a base that also carries the hook. PB_NOPIN=1 leaves
     # it out of the base, PB_NOHOOK=1 leaves the hook out, PB_UNCOMMITTED=1
-    # leaves it in the checkout only (an ignored local pin file).
+    # leaves it in the checkout only. PB_PIN_LINK sets a relative link target
+    # for the pin file. PB_BASE_HOOK carries a second hook unchanged.
     pinned_copy() {
-        local hk="$WORKDIR/hp-$1" tree blob idx="$WORKDIR/pb-index" pin_blob hook_blob
+        local hk="$WORKDIR/hp-$1" tree idx="$WORKDIR/pb-index" pin_path=.loom/resync-ignore target=""
         rm -rf "$hk"; mkdir -p "$hk"; cp -a "$2/." "$hk/"
-        printf '# local overrides\n\n%s  # maintained here\n' "$3" > "$hk/.loom/resync-ignore"
-        pin_blob="$(git -C "$hk" hash-object -w "$hk/.loom/resync-ignore")"
-        hook_blob="$(git -C "$hk" hash-object -w "$hk/.loom/hooks/guard-worktree-paths.sh")"
+        if [[ -n "${PB_PIN_LINK:-}" ]]; then
+            target=".loom/$PB_PIN_LINK"
+            mkdir -p "$hk/${target%/*}"
+            ln -s "$PB_PIN_LINK" "$hk/$pin_path"
+            if [[ ! -f "$hk/$target" ]]; then
+                printf '# local overrides\n\n%s  # maintained here\n' "$3" > "$hk/$target"
+            fi
+        else
+            printf '# local overrides\n\n%s  # maintained here\n' "$3" > "$hk/$pin_path"
+        fi
         rm -f "$idx"; GIT_INDEX_FILE="$idx" git -C "$hk" read-tree "$BASE"
-        [[ -n "${PB_NOPIN:-}" ]] || GIT_INDEX_FILE="$idx" git -C "$hk" update-index --add --cacheinfo "100644,$pin_blob,.loom/resync-ignore"
-        [[ -n "${PB_NOHOOK:-}" ]] || GIT_INDEX_FILE="$idx" git -C "$hk" update-index --add --cacheinfo "100755,$hook_blob,.loom/hooks/guard-worktree-paths.sh"
+        [[ -n "${PB_NOPIN:-}" ]] || GIT_INDEX_FILE="$idx" git -C "$hk" add -f -- "$pin_path" ${target:+"$target"}
+        [[ -n "${PB_NOHOOK:-}" ]] || GIT_INDEX_FILE="$idx" git -C "$hk" add -- .loom/hooks/guard-worktree-paths.sh
+        if [[ -n "${PB_BASE_HOOK:-}" ]]; then
+            GIT_INDEX_FILE="$idx" git -C "$hk" add -- "$PB_BASE_HOOK"
+        fi
         tree="$(GIT_INDEX_FILE="$idx" git -C "$hk" write-tree)"
         git -C "$hk" -c user.name=t -c user.email=t@t commit-tree "$tree" -p "$BASE" -m "pinned base" > "$WORKDIR/hp-$1.base"
         if [[ -z "${PB_UNCOMMITTED:-}" ]]; then
@@ -441,6 +454,30 @@ JSON
         assert_eq clean "$(last "$OUT")" "$hookpin: the diff is clean"
     done
     pinned_copy pinned "$WORKDIR/hp-edited" hooks/guard-worktree-paths.sh
+    # The proof must account for an unchanged, differing hook even when the
+    # head settings omit its entry and another differing hook has a valid pin.
+    variant incomplete 'del(.hooks.SessionStart)'
+    printf '# unpinned repo copy\n' >> "$WORKDIR/hp-incomplete/.loom/hooks/gh-front-env.sh"
+    printf '# pinned repo copy\n' >> "$WORKDIR/hp-incomplete/.loom/hooks/guard-worktree-paths.sh"
+    PB_BASE_HOOK=.loom/hooks/gh-front-env.sh pinned_copy incomplete-settings "$WORKDIR/hp-incomplete" hooks/guard-worktree-paths.sh
+    ERR="$WORKDIR/incomplete-settings.err"
+    OUT="$(swp incomplete-settings "$SETLIST" 2>"$ERR")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .claude/settings.json)" "settings that omit a present, differing unpinned hook -> OFF_SURFACE"
+    assert_contains "$(<"$ERR")" ".loom/hooks/gh-front-env.sh differs from the release" "the incomplete replay names the hook that failed provenance"
+
+    PB_PIN_LINK=../config/pins.txt pinned_copy pinned-symlink "$WORKDIR/hp-edited" hooks/guard-worktree-paths.sh
+    assert_eq yes "$(installer_honours "$WORKDIR/hp-pinned-symlink/.loom/resync-ignore" hooks/guard-worktree-paths.sh)" "the installer sees the pin in the symlink's target file"
+    assert_eq MANAGED "$(cls_of "$(swp pinned-symlink "$SETLIST")" .claude/settings.json)" "a symlink to a committed regular pin file -> MANAGED"
+    ln -sfn "$WORKDIR/hp-pinned/.loom/resync-ignore" "$WORKDIR/hp-pinned-symlink/.loom/resync-ignore"
+    git -C "$WORKDIR/hp-pinned-symlink" add .loom/resync-ignore
+    git -C "$WORKDIR/hp-pinned-symlink" -c user.name=t -c user.email=t@t commit -qm "pin link outside the tree"
+    OUT="$(swp pinned-symlink "$SETLIST")"
+    assert_eq OFF_SURFACE "$(cls_of "$OUT" .claude/settings.json)" "a pin file resolving only outside the commit cannot supply provenance"
+    assert_eq dirty "$(last "$OUT")" "a checkout-external pin link holds the scope proof"
+    PB_PIN_LINK=hooks/guard-worktree-paths.sh pinned_copy pin-shaped-link "$WORKDIR/hp-edited" ""
+    assert_eq no "$(installer_honours "$WORKDIR/hp-pin-shaped-link/.loom/resync-ignore" hooks/guard-worktree-paths.sh)" "the installer finds no pin in the linked hook script"
+    assert_eq OFF_SURFACE "$(cls_of "$(swp pin-shaped-link "$SETLIST")" .claude/settings.json)" "a symlink whose target path looks like a pin supplies no pin"
+
     # The pin admits the script and nothing else: each extra still fails.
     pinned_copy pinned-perm "$WORKDIR/hp-pinned" hooks/guard-worktree-paths.sh
     jq '.permissions.allow += ["Bash(rm:*)"]' "$HP/.claude/settings.json" > "$WORKDIR/hp-pinned-perm/.claude/settings.json"
@@ -475,8 +512,17 @@ JSON
     # Entries the installer does not honour for .loom/hooks/x.sh.
     pinned_copy pinned-double "$WORKDIR/hp-edited" .loom/.loom/hooks/guard-worktree-paths.sh
     assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-double "$SETLIST")" .claude/settings.json)" "a .loom/.loom/ doubled pin -> OFF_SURFACE (the installer misses it)"
-    pinned_copy pinned-nbsp "$WORKDIR/hp-edited" $'hooks/guard-worktree-paths.sh\xc2\xa0'
-    assert_eq OFF_SURFACE "$(cls_of "$(swp pinned-nbsp "$SETLIST")" .claude/settings.json)" "a pin followed by U+00A0 -> OFF_SURFACE (the installer misses it)"
+    unicode_locale="$(locale -a | awk 'tolower($0) ~ /utf-?8/ { print; exit }')"
+    for pin_locale in C ${unicode_locale:+"$unicode_locale"}; do
+        for space in $'\xe2\x80\x83' $'\xe3\x80\x80' $'\xc2\xa0'; do
+            expected_pin=yes; expected_class=MANAGED
+            if [[ "$space" == $'\xc2\xa0' ]]; then expected_pin=no; expected_class=OFF_SURFACE; fi
+            pinned_copy pinned-space "$WORKDIR/hp-edited" "${space}hooks/guard-worktree-paths.sh${space}"
+            space_bytes="$(LC_ALL=C printf '%q' "$space")"
+            assert_eq "$expected_pin" "$(LC_ALL="$pin_locale" installer_honours "$WORKDIR/hp-pinned-space/.loom/resync-ignore" hooks/guard-worktree-paths.sh)" "the installer reads pin whitespace $space_bytes in $pin_locale"
+            assert_eq "$expected_class" "$(cls_of "$(LC_ALL="$pin_locale" swp pinned-space "$SETLIST")" .claude/settings.json)" "the replay matches the installer for $space_bytes in $pin_locale"
+        done
+    done
 
     # Inputs it cannot read or parse.
     rm -rf "$WORKDIR/hp-bad"; cp -a "$HP" "$WORKDIR/hp-bad"

@@ -1368,6 +1368,25 @@ _pin_was_hit() {
     return 1
 }
 
+# Trim the UTF-8 space characters from the C.UTF-8 POSIX space class under
+# every locale. Keep this in sync with the shell and Rust resync waiver proofs.
+_resync_pin_line() {
+    local LC_ALL=C
+    local unicode_space=$'\xe1\x9a\x80|\xe2\x80[\x80-\x86\x88-\x8a\xa8\xa9]|\xe2\x81\x9f|\xe3\x80\x80'
+    local pin="${1%%#*}"
+    while :; do
+        pin="${pin#"${pin%%[![:space:]]*}"}"
+        [[ "${pin:0:3}" == @($unicode_space) ]] || break
+        pin="${pin:3}"
+    done
+    while :; do
+        pin="${pin%"${pin##*[![:space:]]}"}"
+        [[ "${pin: -3}" == @($unicode_space) ]] || break
+        pin="${pin:0:${#pin}-3}"
+    done
+    printf -v "$2" '%s' "$pin"
+}
+
 is_ignored() {
     # $1 = relative path like "hooks/foo.sh", "roles/bar.md", "bin/loom", etc.
     [[ -f "$IGNORE_FILE" ]] || return 1
@@ -1376,9 +1395,7 @@ is_ignored() {
     local rel="$1" installed="${2:-$1}" line normalized
     SEEN_RELS+=("$rel")
     while IFS= read -r line || [[ -n "$line" ]]; do
-        line="${line%%#*}"                       # strip trailing comment
-        line="${line#"${line%%[![:space:]]*}"}"  # ltrim
-        line="${line%"${line##*[![:space:]]}"}"   # rtrim
+        _resync_pin_line "$line" line
         [[ -z "$line" ]] && continue
         # #6515: also accept the natural repo-relative spelling. This
         # function's "$rel" arguments are already ".loom/"-relative (e.g.
@@ -1428,9 +1445,7 @@ report_dead_pins() {
     [[ -f "$IGNORE_FILE" ]] || return 0
     local line base rel closest=""
     while IFS= read -r line || [[ -n "$line" ]]; do
-        line="${line%%#*}"
-        line="${line#"${line%%[![:space:]]*}"}"
-        line="${line%"${line##*[![:space:]]}"}"
+        _resync_pin_line "$line" line
         [[ -z "$line" ]] && continue
         _pin_was_hit "$line" && continue
 

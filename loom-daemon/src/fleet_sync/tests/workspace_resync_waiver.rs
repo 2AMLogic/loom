@@ -796,8 +796,7 @@ fn settings_json_wiring_a_pinned_hook_is_eligible_only_because_of_the_pin() {
         let fx = Fx::new(Checks::Green, Ok(()));
         assert_eq!(land(&f, &fx, 1).word(), "landed-by-daemon", "{entry}");
     }
-    // The same bytes without the pin: the script is not the tag's, so it is
-    // not in the replay and the head's entry for it is a repo-owned hunk.
+    // The same bytes without the pin cannot establish hook provenance.
     holds(&pinned_hook_pr(), SETTINGS);
     // A pin on another path vouches for nothing.
     let mut f = pinned_hook_pr();
@@ -825,7 +824,7 @@ fn settings_json_wiring_a_pinned_hook_is_eligible_only_because_of_the_pin() {
     ));
     f.set_pin_file(&format!("hooks/post-worktree.sh\nhooks/{PINNED}\n"));
     holds(&f, SETTINGS);
-    // The pin file decides which scripts the replay wires: unreadable holds,
+    // The pin file supplies provenance for differing scripts: unreadable holds,
     // at the head and at the base.
     let mut f = pinned_hook_pr();
     f.fail_reads
@@ -835,6 +834,34 @@ fn settings_json_wiring_a_pinned_hook_is_eligible_only_because_of_the_pin() {
     f.fail_reads
         .push((crate::resync_pin::IGNORE_FILE.into(), HEAD.into()));
     holds(&f, ".loom/resync-ignore unreadable");
+}
+
+#[test]
+fn incomplete_settings_replay_holds_when_a_present_hook_lacks_provenance() {
+    let mut f = pinned_hook_pr();
+    pin(&mut f, &format!("hooks/{PINNED}"));
+    let unpinned = "guard-worktree-paths.sh";
+    f.blobs.push((hook(unpinned), "repo-copy".into()));
+    f.upstream
+        .push((format!("defaults/hooks/{unpinned}"), "release-copy".into()));
+    for rev in [BASE, HEAD] {
+        f.modes.push((hook(unpinned), rev.into(), "100755".into()));
+    }
+    // The second hook is unchanged in the PR and absent from its settings.
+    holds(
+        &f,
+        ".claude/settings.json: .loom/hooks/guard-worktree-paths.sh differs from v1.2.3",
+    );
+}
+
+#[test]
+fn settings_wiring_trims_the_installers_unicode_pin_whitespace() {
+    for space in ['\u{2003}', '\u{3000}'] {
+        let mut f = pinned_hook_pr();
+        pin(&mut f, &format!("{space}hooks/{PINNED}{space}"));
+        assert!(matches!(evaluate(&f, 1), Verdict::Eligible { .. }), "{space:?}");
+        assert_eq!(land(&f, &Fx::new(Checks::Green, Ok(())), 1).word(), "landed-by-daemon");
+    }
 }
 
 #[test]

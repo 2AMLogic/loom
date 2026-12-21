@@ -59,7 +59,7 @@ from the PR body's own account:
    removals as `would prune manifest entry` lines (table below).
 
 ```bash
-# _resync_list <file> -- a .loom/resync-ignore or .loom-retired.list with
+# _resync_list <file> -- a .loom-retired.list or .loom-internal.list with
 # comments, blank lines and a leading "./" removed, one entry per line. Empty
 # when the file is absent.
 _resync_list() {
@@ -67,17 +67,38 @@ _resync_list() {
   awk '{ sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); sub(/^\.\//, ""); if ($0 != "") print }' "$1"
 }
 
-# _resync_pins <file> -- _resync_list of a .loom/resync-ignore, each entry
-# followed by the spelling the installer's is_ignored() honours it under as
-# well (#6515): one leading "./" (already gone) and then one leading ".loom/"
-# off, when what remains still holds a "/". Every pin the classifier reads
-# goes through this, so a pin the installer honours holds the classifier back
-# too (#17293): asked for "agents-skills/<name>/SKILL.md" it missed
-# ".loom/agents-skills/<name>/SKILL.md" and read PAYLOAD for a removal the
-# installer refuses to make. The retired list uses its own path mapping.
+# Trim the UTF-8 space characters from the C.UTF-8 POSIX space class under
+# every locale. Keep this in sync with the shell and Rust resync waiver proofs.
+_resync_pin_line() {
+    local LC_ALL=C
+    local unicode_space=$'\xe1\x9a\x80|\xe2\x80[\x80-\x86\x88-\x8a\xa8\xa9]|\xe2\x81\x9f|\xe3\x80\x80'
+    local pin="${1%%#*}"
+    while :; do
+        pin="${pin#"${pin%%[![:space:]]*}"}"
+        [[ "${pin:0:3}" == @($unicode_space) ]] || break
+        pin="${pin:3}"
+    done
+    while :; do
+        pin="${pin%"${pin##*[![:space:]]}"}"
+        [[ "${pin: -3}" == @($unicode_space) ]] || break
+        pin="${pin:0:${#pin}-3}"
+    done
+    printf -v "$2" '%s' "$pin"
+}
+
+# Emit pins from stdin and their installer aliases (#6515, #17293).
 _resync_pins() {
-  [[ -f "$1" ]] || return 0
-  _resync_list "$1" | awk '{ print; n = $0; sub(/^\.loom\//, "", n); if (n != $0 && n ~ /\//) print n }'
+  local line normalized
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    _resync_pin_line "$line" line
+    line="${line#./}"
+    [[ -n "$line" ]] || continue
+    printf '%s\n' "$line"
+    normalized="${line#.loom/}"
+    if [[ "$normalized" != "$line" && "$normalized" == */* ]]; then
+      printf '%s\n' "$normalized"
+    fi
+  done
 }
 
 # _resync_hit <entries> <path> -- succeed when an entry names <path>. Entries
@@ -105,26 +126,28 @@ _resync_blob_mode() {
   [[ "$t" == blob ]] && printf '%s\n' "$m"
 }
 
-# _resync_exact_pin <root> <rev> <installed-path> -- succeed when the pin file
-# AT <rev> pins <installed-path> by the installer's own is_ignored() rules, not
-# the wider _resync_hit aliases: for ".loom/hooks/x.sh" (rel "hooks/x.sh"), an
-# entry equal to the rel, equal to the path after one leading "./", or equal to
-# the rel after stripping one "./" and one ".loom/". Entries are trimmed of
-# [:space:] exactly as the installer does. The file is read from the commit, so
-# an ignored checkout-local pin file proves nothing.
+# Read a regular pin file, resolving any symlink inside the commit tree.
+_resync_pin_contents() {
+  local entry oid kind
+  entry="$(printf '%s\n' "$2:.loom/resync-ignore" \
+    | git -C "$1" cat-file --batch-check='%(objectname) %(objecttype)' --follow-symlinks)" || return 1
+  read -r oid kind <<<"$entry"
+  [[ "$oid" =~ ^[0-9a-f]{40,64}$ && "$kind" == blob ]] || return 1
+  git -C "$1" cat-file blob "$oid"
+}
+
+# Match the installer's exact pin rules against <rev>'s committed pin file.
 _resync_exact_pin() {
-  local line normalized rel="${3#.loom/}"
+  local line normalized rel="${3#.loom/}" contents
+  contents="$(_resync_pin_contents "$1" "$2")" || return 1
   while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line%%#*}"
-    line="${line#"${line%%[![:space:]]*}"}"
-    line="${line%"${line##*[![:space:]]}"}"
-    [[ -z "$line" ]] && continue
+    _resync_pin_line "$line" line
     normalized="${line#./}"; normalized="${normalized#.loom/}"
     if [[ "$line" == "$rel" || "${line#./}" == "$3" \
         || ( "$normalized" != "$line" && "$normalized" == */* && "$normalized" == "$rel" ) ]]; then
       return 0
     fi
-  done < <(git -C "$1" show "$2:.loom/resync-ignore" 2>/dev/null)
+  done <<<"$contents"
   return 1
 }
 
@@ -148,29 +171,23 @@ _resync_retired_hit() {
   return 1
 }
 
-# _resync_settings_wiring <release-tree> <pr-head-checkout> <diff-base-commit> [<pins>]
+# _resync_settings_wiring <release-tree> <pr-head-checkout> <diff-base-commit>
 # -- succeed only when .claude/settings.json in the checkout is exactly what the
 # RELEASE's installer writes into the diff base's copy (#16491). The file is
 # repo-owned and is no byte-copy of any defaults/ file, so the proof replays
 # the installer: in a scratch directory, the base's settings plus the hook
 # scripts the head carries byte-identical to the release's defaults/hooks/ --
-# or pinned in the commits' .loom/resync-ignore (<pins> is no longer read: the
-# pin file comes from the base and HEAD trees, #17157) -- go through
-# the release's own ensure_project_hook_wiring, and the whole result must
-# equal the head's file as JSON (keys sorted, array order kept). The entry the
-# installer renders is a function of the hook's event and name alone, so a
-# pin, which by construction is not the release's bytes, cannot change what is
-# written for it. A script the head wires but carries in neither form, or as a
-# symlink, is not in the replay, so the comparison fails; so does any extra
-# permission, hook, command or timeout.
+# or pinned in .loom/resync-ignore at the base and HEAD (#17157) -- go through
+# ensure_project_hook_wiring. Each present hook must be proved. Its rendered
+# entry depends on its event and name. The result must equal the head's JSON
+# (keys sorted, array order kept).
 # Nothing from the checkout is executed -- its settings are only parsed -- and
 # every write lands under the scratch directory. Any read, parse or provenance
 # failure fails: the caller reads that as dirty.
 _resync_settings_wiring() {
-  local rel root base pins lib head hooks scratch name mode rev rc=1
+  local rel root base lib head hooks scratch name mode rev rc=1
   rel="$(cd "${1:-}" 2>/dev/null && pwd)" && root="$(cd "${2:-}" 2>/dev/null && pwd)" || return 1
   base="${3:-}"
-  pins="${4:-}"
   [[ "$base" =~ ^[0-9a-f]{40,64}$ ]] || return 1             # a full commit id, never an option or a ref
   lib="$rel/scripts/install/provision-hooks.sh"; head="$root/.claude/settings.json"; hooks="$root/.loom/hooks"
   [[ -f "$lib" && -f "$head" && ! -L "$head" && ! -L "$root/.claude" ]] || return 1
@@ -190,7 +207,11 @@ _resync_settings_wiring() {
     # shellcheck source=/dev/null
     source "$lib" >/dev/null 2>&1 || exit 1
     for name in "${_PHOOK_NAMES[@]}"; do
-      [[ -f "$hooks/$name" && ! -L "$hooks/$name" ]] || continue
+      [[ -f "$hooks/$name" ]] || continue
+      if [[ -L "$hooks/$name" ]]; then
+        printf '.claude/settings.json: cannot prove symlinked hook .loom/hooks/%s\n' "$name" >&2
+        exit 1
+      fi
       if ! cmp -s "$hooks/$name" "$rel/defaults/hooks/$name"; then
         # A differing script is the repo's own only if a pin the repo already
         # had (the commit's pin file at the base AND at HEAD, never the
@@ -198,9 +219,12 @@ _resync_settings_wiring() {
         # installer skips a pinned path, so a hook the PR first adds stays
         # absent from the base's replay.
         for rev in "$base" HEAD; do
-          mode="$(_resync_blob_mode "$root" "$rev" ".loom/hooks/$name")" || continue 2
-          [[ "$mode" == 100644 || "$mode" == 100755 ]] || continue 2
-          _resync_exact_pin "$root" "$rev" ".loom/hooks/$name" || continue 2
+          if ! mode="$(_resync_blob_mode "$root" "$rev" ".loom/hooks/$name")" \
+            || [[ "$mode" != 100644 && "$mode" != 100755 ]] \
+            || ! _resync_exact_pin "$root" "$rev" ".loom/hooks/$name"; then
+            printf '.claude/settings.json: .loom/hooks/%s differs from the release and lacks a proven regular hook and pin at %s\n' "$name" "$rev" >&2
+            exit 1
+          fi
         done
       fi
       cp "$hooks/$name" ".loom/hooks/$name" || exit 1
@@ -330,7 +354,7 @@ _resync_agents_hooks_wiring() {
 }
 
 # _resync_retired_skill <release-tree> <pr-head-checkout> <diff-base-commit>
-# <path> -- succeed only when <path> is a removal the RELEASE's installer makes
+# <path> <pins> -- succeed only when <path> is a removal the RELEASE's installer makes
 # itself: what its retire_agent_skills() (#12507) deletes. That set is derived
 # (installed minus shipped) and never listed in .loom-retired.list (#16670),
 # because ownership is proven by the marker in the file -- so this is the
@@ -355,7 +379,7 @@ _resync_retired_skill() {
     [[ -f "$s" && -r "$s" ]] && grep -qF -e "$marker" "$s" 2>/dev/null && { valid=1; break; }
   done
   [[ "$valid" -eq 1 ]] || return 1
-  _resync_hit "$(_resync_pins "$root/.loom/resync-ignore")" "agents-skills/$name/SKILL.md" && return 1
+  _resync_hit "$5" "agents-skills/$name/SKILL.md" && return 1
   git -C "$root" grep -qF -e "$marker" "$base" -- "$p" 2>/dev/null
 }
 
@@ -393,11 +417,11 @@ _resync_copied_payload() {
 }
 
 # _resync_payload_removal <release-tree> <head-checkout> <diff-base> <path>
-# <upstream-path> <retired-entries> -- absent upstream and proven retired.
+# <upstream-path> <retired-entries> <pins> -- absent upstream and proven retired.
 _resync_payload_removal() {
   local rel="$1" root="$2" base="$3" p="$4" up="$5" retired="$6"
   [[ -z "$up" || ! -f "$rel/$up" ]] || return 1
-  _resync_retired_hit "$retired" "$p" || _resync_retired_skill "$rel" "$root" "$base" "$p"
+  _resync_retired_hit "$retired" "$p" || _resync_retired_skill "$rel" "$root" "$base" "$p" "$7"
 }
 
 # resync_pr_title <title> -- succeed when <title> begins either resync PR
@@ -437,7 +461,12 @@ resync_pr_scope() {
   # read -a splits the tables on whitespace and never glob-expands them.
   local -a managed_a owned_a map_a
   read -r -a managed_a <<<"$managed"; read -r -a owned_a <<<"$owned"; read -r -a map_a <<<"$map"
-  pins="$(_resync_pins "$root/.loom/resync-ignore")"
+  pins=""
+  if [[ -L "$root/.loom/resync-ignore" || -L "$root/.loom" ]]; then
+    pins="$(_resync_pin_contents "$root" HEAD)" && pins="$(_resync_pins <<<"$pins")" || dirty=1
+  elif [[ -f "$root/.loom/resync-ignore" ]]; then
+    pins="$(_resync_pins <"$root/.loom/resync-ignore")" || dirty=1
+  fi
   retired="$(_resync_list "$rel/defaults/.loom-retired.list")"
   internal="$(_resync_list "$rel/defaults/.loom-internal.list")" || dirty=1
   while IFS=$'\t' read -r st p prev; do
@@ -460,14 +489,14 @@ resync_pr_scope() {
             # Only a MODIFIED settings file can be the installer's wiring of an
             # existing one; an added, removed or renamed one is not (#16491).
             [[ "$st" == modified && "$p" == .claude/settings.json ]] \
-              && _resync_settings_wiring "$rel" "$root" "$base" "$pins" && cls=MANAGED
+              && _resync_settings_wiring "$rel" "$root" "$base" && cls=MANAGED
             # An ADDED or MODIFIED .agents/hooks.json can be the installer's
             # loom-guards wiring (#17377); a removed or renamed one is not.
             [[ "$p" == .agents/hooks.json ]] \
               && _resync_agents_hooks_wiring "$rel" "$root" "$base" "$st" && cls=MANAGED
           fi ;;
         removed)
-          _resync_payload_removal "$rel" "$root" "$base" "$p" "$up" "$retired" && cls=PAYLOAD ;;
+          _resync_payload_removal "$rel" "$root" "$base" "$p" "$up" "$retired" "$pins" && cls=PAYLOAD ;;
         renamed)
           # GitHub pairs an installer add + retirement into one `renamed` row (#17374).
           if [[ -n "$prev" && "$prev" != "$p" && "$prev" != /* && "/$prev/" != */../* ]] \
@@ -475,7 +504,7 @@ resync_pr_scope() {
              && [[ -f "$root/$p" && ! -L "$root/$p" ]] \
              && cmp -s "$root/$p" "$rel/$up"; then
             up_prev="$(_resync_upstream_path "$prev" "${map_a[@]}")"
-            _resync_payload_removal "$rel" "$root" "$base" "$prev" "$up_prev" "$retired" && cls=PAYLOAD
+            _resync_payload_removal "$rel" "$root" "$base" "$prev" "$up_prev" "$retired" "$pins" && cls=PAYLOAD
           fi ;;
       esac
     fi

@@ -397,16 +397,9 @@ pub trait Source {
         let text = self
             .repo_text(crate::resync_pin::IGNORE_FILE, sha)?
             .unwrap_or_default();
-        // Trimmed as the installer's `is_ignored()` does (`[:space:]`, ASCII
-        // here), not with Unicode `trim`, so the parity of a pin holds.
         Ok(text
             .lines()
-            .map(|l| {
-                l.split('#')
-                    .next()
-                    .unwrap_or("")
-                    .trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b')
-            })
+            .map(|l| l.split('#').next().unwrap_or("").trim_matches(pin_space))
             .filter(|l| !l.is_empty())
             .map(str::to_owned)
             .collect())
@@ -443,6 +436,23 @@ pub trait Source {
     /// `100755`, `120000`, `160000`, `040000`); `None` when nothing is at
     /// that path. `Err` on any other failure.
     fn repo_mode(&self, path: &str, sha: &str) -> Result<Option<String>, String>;
+}
+
+/// The C.UTF-8 POSIX space class, matched regardless of locale by the
+/// installer's and shell proof's `_resync_pin_line` functions.
+fn pin_space(c: char) -> bool {
+    matches!(
+        c,
+        '\t'..='\r'
+            | ' '
+            | '\u{1680}'
+            | '\u{2000}'..='\u{2006}'
+            | '\u{2008}'..='\u{200a}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{205f}'
+            | '\u{3000}'
+    )
 }
 
 /// What the proof concluded.
@@ -496,7 +506,7 @@ fn pinned(entries: &[String], path: &str) -> bool {
         path.strip_prefix('.'),
     ];
     entries.iter().any(|raw| {
-        let e = raw.trim().trim_start_matches("./");
+        let e = raw.trim_start_matches("./");
         let e = e.strip_prefix(".loom/").unwrap_or(e);
         !e.is_empty()
             && forms
@@ -510,7 +520,7 @@ fn pinned(entries: &[String], path: &str) -> bool {
 /// used where a pin *admits* a differing file: unlike `pinned`, no alias
 /// widening, so `loom/hooks/x.sh` does not pin `.loom/hooks/x.sh`, and
 /// `.loom/.loom/hooks/x.sh` does not either. Entries are taken as the
-/// installer reads them (ASCII whitespace trimmed), so a trailing U+00A0 is
+/// installer reads them (see [`pin_space`]), so a trailing U+00A0 is
 /// part of the name and misses.
 fn pinned_exact(entries: &[String], path: &str) -> bool {
     let rel = path.strip_prefix(".loom/").unwrap_or(path);
@@ -696,8 +706,8 @@ fn declared_wiring(src: &dyn Source, tag: &str) -> Result<Wiring, String> {
 /// at both the base and the head, as a regular file (#17157). A pin is by
 /// construction not the tag's bytes, yet the installer renders an entry from
 /// the hook's event and name alone, so the pin cannot change what it writes.
-/// An unreadable blob or mode is `Err`; an absent one is simply not verified,
-/// as the installer never wires an absent script.
+/// An absent script is skipped. For a present script, any read failure or
+/// incomplete provenance holds the proof.
 fn verified_scripts<'w>(
     src: &dyn Source,
     head: &str,
@@ -719,26 +729,27 @@ fn verified_scripts<'w>(
         else {
             continue;
         };
-        match src.upstream_blob(Kind::Loom, &defaults_hook(name), tag) {
-            Ok(Some(up)) if !up.is_empty() && up == sha => {
-                verified.insert(name);
-            }
-            Ok(_) if pinned_exact(pins, &path) && pinned_exact(base_pins, &path) => {
-                // The installer starting from the base skips a pinned path,
-                // so a hook the pin names but the base did not carry stays
-                // absent: it must be a regular file at both commits.
-                let at = |sha: &str, which: &str| match src.repo_mode(&path, sha) {
-                    Ok(Some(mode)) => Ok(REGULAR.contains(&mode.as_str())),
-                    Ok(None) => Ok(false),
-                    Err(e) => Err(format!("{path} unreadable at {which}: {e}")),
-                };
-                if at(head, "head")? && at(base_sha, "base")? {
-                    verified.insert(name);
+        let upstream = defaults_hook(name);
+        let upstream_blob = src
+            .upstream_blob(Kind::Loom, &upstream, tag)
+            .map_err(|e| format!("{upstream} unreadable at {tag}: {e}"))?;
+        if !upstream_blob.is_some_and(|up| !up.is_empty() && up == sha) {
+            // A pin skips installation, so both commits must already have a
+            // regular hook and a pin for it.
+            for (rev, which, pins) in [(base_sha, "base", base_pins), (head, "head", pins)] {
+                let regular = pinned_exact(pins, &path)
+                    && src
+                        .repo_mode(&path, rev)
+                        .map_err(|e| format!("{path} unreadable at {which}: {e}"))?
+                        .is_some_and(|mode| REGULAR.contains(&mode.as_str()));
+                if !regular {
+                    return Err(format!(
+                        "{SETTINGS}: {path} differs from {tag} and lacks a proven regular hook and pin at {which}"
+                    ));
                 }
             }
-            Ok(_) => {}
-            Err(e) => return Err(format!("{} unreadable at {tag}: {e}", defaults_hook(name))),
         }
+        verified.insert(name);
     }
     Ok(verified)
 }
