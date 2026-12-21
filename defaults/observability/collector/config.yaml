@@ -230,9 +230,17 @@ processors:
           - 'replace_pattern(body, "(?i)authorization[\"'' ]*[:=].*", "[REDACTED:authorization]") where attributes["loom.session.output.event_id"] != nil and IsString(body)'
           # Preserve the username (including a token marker from a v1
           # producer) and replace only the password within the authority.
+          # The password may hold a literal `@` (#17544): its class admits
+          # `@` and is greedy, so the match ends at the LAST `@` of the
+          # authority and the host after it is left alone. "Last" is bounded
+          # by the URL: one opened by `'` or a backtick is read up to the next
+          # quote character; otherwise an `@` directly after `,`, `'` or a
+          # backtick starts the next value and does not end the userinfo,
+          # unless no other `@` does. Exactly one of the two prefix groups
+          # takes part in a match.
           # Double the dollar sign so Collector config expansion passes the
           # capture reference through to OTTL.
-          - 'replace_pattern(body, "(?i)([a-z][a-z0-9+.-]*://(?:[^\\s/:@?#\"<>\\[\\]]|\\[REDACTED:[a-z0-9-]+\\])*:)[^\\s/@?#\"<>]+@", "$${1}[REDACTED:url-userinfo]@") where attributes["loom.session.output.event_id"] != nil and IsString(body)'
+          - 'replace_pattern(body, "(?i)(?:([''`][a-z][a-z0-9+.-]*://(?:[^\\s/:@?#\"<>\\[\\]''`]|\\[REDACTED:[a-z0-9-]+\\])*:)[^\\s/?#\"<>''`]+|([a-z][a-z0-9+.-]*://(?:[^\\s/:@?#\"<>\\[\\]]|\\[REDACTED:[a-z0-9-]+\\])*:)(?:[^\\s/?#\"<>]*[^\\s/?#\"<>,''`]|[^\\s/?#\"<>]+))@", "$${1}$${2}[REDACTED:url-userinfo]@") where attributes["loom.session.output.event_id"] != nil and IsString(body)'
           - 'replace_pattern(body, "(?i)bearer\\s+[A-Za-z0-9._~+/-]{16,}=*", "[REDACTED:bearer-token]") where attributes["loom.session.output.event_id"] != nil and IsString(body)'
           - 'replace_pattern(body, "(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED:github-token]") where attributes["loom.session.output.event_id"] != nil and IsString(body)'
           - 'replace_pattern(body, "github_pat_[A-Za-z0-9_]{20,}", "[REDACTED:github-token]") where attributes["loom.session.output.event_id"] != nil and IsString(body)'
@@ -266,9 +274,12 @@ processors:
           - 'replace_pattern(body, "(?i)authorization[\"'' ]*[:=].*", "[REDACTED:authorization]") where attributes["loom.step.stderr.redaction"] != nil and IsString(body)'
           # Preserve the username (including a token marker from a v1
           # producer) and replace only the password within the authority.
+          # Same pattern as transform/session_output_redaction above: the
+          # password runs to the last `@` of the authority (#17544), bounded
+          # by the URL as described there.
           # Double the dollar sign so Collector config expansion passes the
           # capture reference through to OTTL.
-          - 'replace_pattern(body, "(?i)([a-z][a-z0-9+.-]*://(?:[^\\s/:@?#\"<>\\[\\]]|\\[REDACTED:[a-z0-9-]+\\])*:)[^\\s/@?#\"<>]+@", "$${1}[REDACTED:url-userinfo]@") where attributes["loom.step.stderr.redaction"] != nil and IsString(body)'
+          - 'replace_pattern(body, "(?i)(?:([''`][a-z][a-z0-9+.-]*://(?:[^\\s/:@?#\"<>\\[\\]''`]|\\[REDACTED:[a-z0-9-]+\\])*:)[^\\s/?#\"<>''`]+|([a-z][a-z0-9+.-]*://(?:[^\\s/:@?#\"<>\\[\\]]|\\[REDACTED:[a-z0-9-]+\\])*:)(?:[^\\s/?#\"<>]*[^\\s/?#\"<>,''`]|[^\\s/?#\"<>]+))@", "$${1}$${2}[REDACTED:url-userinfo]@") where attributes["loom.step.stderr.redaction"] != nil and IsString(body)'
           - 'replace_pattern(body, "(?i)bearer\\s+[A-Za-z0-9._~+/-]{16,}=*", "[REDACTED:bearer-token]") where attributes["loom.step.stderr.redaction"] != nil and IsString(body)'
           - 'replace_pattern(body, "(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED:github-token]") where attributes["loom.step.stderr.redaction"] != nil and IsString(body)'
           - 'replace_pattern(body, "github_pat_[A-Za-z0-9_]{20,}", "[REDACTED:github-token]") where attributes["loom.step.stderr.redaction"] != nil and IsString(body)'

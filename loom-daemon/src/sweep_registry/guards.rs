@@ -1488,9 +1488,13 @@ impl SweepRegistry {
         // (`resolve_lease_order_with`), never taken as an answer; a peer's
         // earlier lease the read misses is the confirmation re-reads' job, and
         // the writer would read a peer's write no fresher.
+        let query = crate::forge_check_claim::lease_comments_query_suffix(
+            Utc::now(),
+            crate::claim_reconciliation::resolve_lease_ttl_minutes(),
+        );
         let mut cmd = self.gh_inv("guard.lease_comments", AccessIntent::Read, &gh);
         cmd = cmd.arg("api")
-            .arg(format!("repos/{owner}/{repo}/issues/{issue}/comments"))
+            .arg(format!("repos/{owner}/{repo}/issues/{issue}/comments{query}"))
             .arg("--paginate")
             .arg("--jq")
             .arg(format!(

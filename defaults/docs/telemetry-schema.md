@@ -1703,7 +1703,7 @@ the daemon emits one `ERROR` log record (`loom.kind = step.stderr`,
   limit, the body reads `[oversized diagnostic line omitted]`. A cut inside
   a private-key block redacts the remainder of that block. Selected
   lines pass `session_output::redact::scrub` (`loom.step.stderr.redaction =
-  producer/v2`) before clipping to the last 2,000 bytes
+  producer/v3`) before clipping to the last 2,000 bytes
   (`loom.step.stderr.truncated_bytes` records any dropped front bytes), and
   `transform/step_stderr_redaction` re-scrubs the body at the collector
   gateway ahead of `transform/privacy`.
