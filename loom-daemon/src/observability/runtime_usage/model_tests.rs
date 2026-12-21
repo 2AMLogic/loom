@@ -112,13 +112,15 @@ fn an_unknown_model_gets_its_tokens_but_no_fabricated_cost() {
     }
 }
 
-/// #16149: the fleet's glm-5.4 rows — the 646-span "(empty)" column in the
-/// issue — carry a non-zero plan-credit estimate and name their gap on both
-/// cards, and every key they carry survives the export allowlists whole.
-/// 1,000 uncached input + 1,000 output of glm-5.4 at 4.6 / 16:
+/// #16149 gave the fleet's glm-5.4 rows — the 646-span "(empty)" column in
+/// the issue — a plan-credit estimate and the `unpriced` marker; #16193
+/// (vendor list price read 2026-12-21) filled in the dollars. So the spans
+/// now carry BOTH figures on both cards, no marker, and every key they carry
+/// survives the export allowlists whole. 1,000 uncached input + 1,000 output
+/// of glm-5.4: USD 0.0014 + 0.0044 = 0.0058 and, at 4.6 / 16,
 /// (4,600 + 16,000) / 10,000 = 2.06 credits.
 #[test]
-fn glm_5_4_usage_spans_carry_plan_credits_and_the_unpriced_marker_on_both_cards() {
+fn glm_5_4_usage_spans_carry_their_dollars_and_plan_credits_on_both_cards() {
     let shipped = PricingCard::load(&shipped_asset_path()).unwrap();
     for pricing in [Pricing::with(None), Pricing::with(Some(&shipped))] {
         let spans = spans_for(
@@ -131,6 +133,13 @@ fn glm_5_4_usage_spans_carry_plan_credits_and_the_unpriced_marker_on_both_cards(
         assert_eq!(spans.len(), 2, "one span per model spelling");
         for span in &spans {
             assert_eq!(
+                span.attributes["loom.cost.usd_estimate"], "0.005800",
+                "{:?}",
+                span.attributes["loom.model"]
+            );
+            assert_eq!(span.attributes["gen_ai.cost.usd_estimate"], "0.005800");
+            assert_eq!(span.attributes["loom.pricing.source"], pricing.source());
+            assert_eq!(
                 span.attributes["loom.cost.plan_credits_estimate"], "2.0600",
                 "{:?}",
                 span.attributes["loom.model"]
@@ -139,11 +148,33 @@ fn glm_5_4_usage_spans_carry_plan_credits_and_the_unpriced_marker_on_both_cards(
                 span.attributes["loom.pricing.plan_credits_verified_on"],
                 crate::activity::resource_usage::PLAN_CREDITS_VERIFIED_ON
             );
-            // No published list price, so no dollars — and the span says so
-            // rather than reading as a $0 model.
-            assert_eq!(span.attributes["loom.pricing.source"], "unpriced");
-            assert!(!span.attributes.contains_key("loom.cost.usd_estimate"));
             assert_eq!(span.clone().bounded(), *span, "every key survives the span allowlist");
+        }
+    }
+}
+
+/// The near-misses keep the #16149 marker: `glm-5.4-flash` is not the
+/// flagship and `openai/glm-5.4` is not a spelling the Z.ai rows list, so
+/// their tokens go out with no dollars, no credits and `unpriced` said aloud.
+#[test]
+fn glm_5_4_near_miss_usage_spans_stay_unpriced_on_both_cards() {
+    let shipped = PricingCard::load(&shipped_asset_path()).unwrap();
+    for pricing in [Pricing::with(None), Pricing::with(Some(&shipped))] {
+        for id in ["glm-5.4-flash", "openai/glm-5.4"] {
+            let spans = spans_for(&[model(id, 1000, 1000, 0, 0, 0)], &pricing);
+            assert_eq!(spans.len(), 1, "{id}");
+            let span = &spans[0];
+            assert!(span.attributes.contains_key("loom.tokens.total"), "{id}");
+            assert_eq!(span.attributes["loom.pricing.source"], "unpriced", "{id}");
+            for key in [
+                "loom.cost.usd_estimate",
+                "gen_ai.cost.usd_estimate",
+                "loom.pricing.verified_on",
+                "loom.cost.plan_credits_estimate",
+                "loom.pricing.plan_credits_verified_on",
+            ] {
+                assert!(!span.attributes.contains_key(key), "{key} on {id}: {:?}", span.attributes);
+            }
         }
     }
 }
