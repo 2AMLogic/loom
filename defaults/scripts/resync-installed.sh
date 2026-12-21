@@ -79,7 +79,10 @@
 #                                                              destination SKILL.md missing
 #                                                              the `<!-- loom-managed-skill -->`
 #                                                              marker is left alone and
-#                                                              logged, see resync_agent_skills())
+#                                                              logged, see resync_agent_skills();
+#                                                              from a Git-backed source only
+#                                                              the files Git TRACKS there are
+#                                                              walked, #17583)
 #   .claude/README.md       <- defaults/.claude/README.md      (single file, #5264)
 #   .github/CONFIGURATION.md <- defaults/.github/CONFIGURATION.md (single file, #5264)
 #   .loom/README.md         <- defaults/.loom-README.md        (single file, only when
@@ -2408,6 +2411,40 @@ resync_tree() {
 # deferring to sync_one() for everything else (the ignore-list, symlink
 # guard, staged atomic write, and #7864 local-divergence protection for files
 # that DO carry the marker and have diverged some other way).
+#
+# WHAT IS SHIPPED (#17583): for a Git-backed source checkout, exactly what
+# Git tracks under defaults/.agents/skills/ -- never "everything on disk".
+# `find -L` also walked the checkout's own files (a contributor's ignored
+# repo/references/, a generated skill not yet committed); with no destination
+# each one reached sync_one() and, its bytes equal to the source's, was
+# accepted by the staging classifier and printed in the `git add` recipe. A
+# directory-name filter cannot draw that line: an untracked file sits inside
+# a shipped `loom-*/` just as easily.
+#
+# shipped_agent_skill_source_files <src_dir>
+#   Prints, NUL-delimited and sorted, the files under <src_dir> eligible to
+#   be copied into `.agents/skills/`:
+#     - Git-backed source: the paths Git tracks under <src_dir>. The tree
+#       copied is still the WORKING tree, not HEAD -- a tracked path missing
+#       from it (a sparse checkout, an unstaged deletion) is not shipped, as
+#       `find -L` never listed it either; the `-f` test keeps that rule.
+#     - No Git metadata (a tarball release tree): no such boundary exists, so
+#       every regular file `find -L` reaches is shipped, as before.
+#   On an enumeration error it prints ONE empty record: a process substitution
+#   cannot return a status, and Git itself never emits one (the convention the
+#   staging-worktree inventory above already uses).
+shipped_agent_skill_source_files() {
+    local src_dir="$1" rel
+    if ! git -C "$SOURCE_ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+        find -L "$src_dir" -type f -print0 2>/dev/null | sort -z
+        return
+    fi
+    git -C "$SOURCE_ROOT" ls-files -z -- "${src_dir#"$SOURCE_ROOT/"}" 2>/dev/null | sort -z \
+        | while IFS= read -r -d '' rel; do
+            if [[ -f "$SOURCE_ROOT/$rel" ]]; then printf '%s\0' "$SOURCE_ROOT/$rel"; fi
+        done || printf '\0'
+}
+
 resync_agent_skills() {
     local src_dir="$1" dst_dir="$2"
     [[ -d "$src_dir" ]] || return 0
@@ -2418,6 +2455,10 @@ resync_agent_skills() {
     info "Resyncing ${dst_dir#"$WRITE_ROOT/"}/ from ${src_dir#"$REPO_ROOT/"}/ (marker-gated, #8673) ..."
     local src rel dst first_line
     while IFS= read -r -d '' src; do
+        # #17583: the empty record shipped_agent_skill_source_files() emits on
+        # error. A silent empty walk would report "already in sync" -- a false
+        # current verdict rather than a loud failure (#6780).
+        [[ -n "$src" ]] || { err "Could not enumerate the shipped skill files under $src_dir."; exit 1; }
         rel="${src#"$src_dir/"}"
         dst="$dst_dir/$rel"
         if [[ -f "$dst" && ! -L "$dst" ]]; then
@@ -2430,7 +2471,7 @@ resync_agent_skills() {
             fi
         fi
         sync_one "$src" "$dst" "agents-skills/$rel"
-    done < <(find -L "$src_dir" -type f -print0 2>/dev/null | sort -z)
+    done < <(shipped_agent_skill_source_files "$src_dir")
     retire_agent_skills "$src_dir" "$dst_dir"
 }
 

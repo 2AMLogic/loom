@@ -19,6 +19,11 @@
 #   (3) SOURCE_ROOT follows from --source, so the version re-stamp reads the
 #       given checkout, and a foreign source keeps the consumer (real-copy)
 #       path -- no symlinks.
+#   (4) #17583 -- a Git-backed --source that is dirty under
+#       defaults/.agents/skills/ ships only what Git tracks there: an ignored
+#       or untracked file belongs to that checkout and is neither previewed,
+#       copied, nor printed in the commit recipe, while a reference the
+#       consumer owns under the same tree stays byte-for-byte intact.
 #
 # Usage:
 #   ./.loom/scripts/tests/test-resync-installed-source.sh
@@ -100,6 +105,10 @@ drop_staging() {
 }
 
 meta_ver() { sed -n 's/.*"loom_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$1" 2>/dev/null | head -1; }
+
+# lists_path <recipe line> <repo-relative path>: is the path one of the
+# recipe's own arguments (not a substring of another one)?
+lists_path() { [[ " $1 " == *" $2 "* ]]; }
 
 echo ""
 echo "Test group 1: --source + --output from a linked worktree stages from the named checkout (#14677)"
@@ -261,6 +270,113 @@ if [[ $RC9 -eq 1 ]] && grep -q "Could not locate a defaults/ source tree to sync
 else
     fail "(#14677) the no-source failure changed shape (rc=$RC9); out=$OUT9"
 fi
+
+echo ""
+echo "Test group 10: a Git --source dirty under defaults/.agents/skills/ ships only what Git tracks (#17583)"
+# The 2AMLogic/2am report: the source checkout carried local files under
+# defaults/.agents/skills/ that Loom never shipped -- one IGNORED under the
+# retired repo/references/ layout, one UNTRACKED beside a tracked reference
+# inside a shipped loom-*/ (which is why a directory-name filter cannot draw
+# the line). Everything a release actually carries is committed first.
+DIRTY="$WORKDIR/loom-dirty"
+mkdir -p "$DIRTY/defaults/hooks" "$DIRTY/defaults/scripts" \
+         "$DIRTY/defaults/.agents/skills/loom-foo/references" \
+         "$DIRTY/defaults/.agents/skills/repo/references"
+printf 'NEW\n' > "$DIRTY/defaults/hooks/guard.sh"
+printf 'tool\n' > "$DIRTY/defaults/scripts/tool.sh"
+printf '{\n  "version": "9.9.9"\n}\n' > "$DIRTY/package.json"
+printf '%s\n' "---" "name: loom-foo" "---" "<!-- loom-managed-skill -->" "shipped skill" \
+    > "$DIRTY/defaults/.agents/skills/loom-foo/SKILL.md"
+printf 'shipped reference\n' > "$DIRTY/defaults/.agents/skills/loom-foo/references/shipped.md"
+printf 'defaults/.agents/skills/repo/\n' > "$DIRTY/.gitignore"
+git -C "$DIRTY" init -q -b main
+git -C "$DIRTY" add -A >/dev/null 2>&1
+git -C "$DIRTY" commit -qm "feat: ship a generated skill and a reference" >/dev/null 2>&1
+# Local to the checkout from here on: never committed, never shipped.
+printf 'ignored local reference\n' > "$DIRTY/defaults/.agents/skills/repo/references/ignored.md"
+printf 'untracked local reference\n' > "$DIRTY/defaults/.agents/skills/loom-foo/references/untracked.md"
+DIRTY_STATUS="$(git -C "$DIRTY" status --porcelain --ignored -uall -- defaults/.agents/skills)"
+if grep -q '^!! defaults/.agents/skills/repo/references/ignored.md$' <<<"$DIRTY_STATUS" \
+    && grep -q '^?? defaults/.agents/skills/loom-foo/references/untracked.md$' <<<"$DIRTY_STATUS"; then
+    pass "(#17583) fixture precondition: one reference is ignored, one untracked, in the source"
+else
+    fail "(#17583) fixture precondition unmet; status=$DIRTY_STATUS"
+fi
+STAGING8="$WORKDIR/staging8"
+OUT10="$(cd "$WT" && bash "$SCRIPT" --output "$STAGING8" --source "$DIRTY" --dry-run 2>&1)"
+RC10=$?
+if [[ $RC10 -eq 2 ]] \
+    && grep -q "would create agents-skills/loom-foo/SKILL.md" <<<"$OUT10" \
+    && grep -q "would create agents-skills/loom-foo/references/shipped.md" <<<"$OUT10" \
+    && [[ "$OUT10" != *untracked.md* && "$OUT10" != *ignored.md* ]] \
+    && [[ ! -e "$STAGING8" ]]; then
+    pass "(#17583) the preview reports the shipped skill and reference, and neither local file"
+else
+    fail "(#17583) the preview misreported the skill surface (rc=$RC10); out=$OUT10"
+fi
+OUT11="$(cd "$WT" && bash "$SCRIPT" --output "$STAGING8" --source "$DIRTY" 2>&1)"
+RC11=$?
+if [[ $RC11 -eq 0 ]] \
+    && cmp -s "$DIRTY/defaults/.agents/skills/loom-foo/SKILL.md" "$STAGING8/.agents/skills/loom-foo/SKILL.md" \
+    && cmp -s "$DIRTY/defaults/.agents/skills/loom-foo/references/shipped.md" "$STAGING8/.agents/skills/loom-foo/references/shipped.md" \
+    && [[ ! -e "$STAGING8/.agents/skills/loom-foo/references/untracked.md" ]] \
+    && [[ ! -e "$STAGING8/.agents/skills/repo" ]]; then
+    pass "(#17583) apply copies the tracked skill and reference; both local paths stay absent"
+else
+    fail "(#17583) the staged skill surface is wrong (rc=$RC11); out=$OUT11"
+fi
+# The recipe is an ALLOWLIST of this run's output (#9141). Apply it and read
+# the index back: for the skill surface, exactly the two tracked paths.
+RECIPE11="$(grep -E '^ *git --literal-pathspecs add -- ' <<<"$OUT11" | head -1)"
+if [[ -n "$RECIPE11" ]] && lists_path "$RECIPE11" .agents/skills/loom-foo/SKILL.md \
+    && lists_path "$RECIPE11" .agents/skills/loom-foo/references/shipped.md \
+    && [[ "$RECIPE11" != *untracked.md* && "$RECIPE11" != *ignored.md* ]] \
+    && [[ "$OUT11" != *"OUTSIDE the resync-managed surfaces"* ]] \
+    && (cd "$STAGING8" && eval "$RECIPE11") \
+    && cmp -s <(git -C "$STAGING8" diff --cached --name-only -z -- .agents) \
+              <(printf '%s\0' .agents/skills/loom-foo/SKILL.md .agents/skills/loom-foo/references/shipped.md); then
+    pass "(#17583) the printed git add names only the tracked skill paths for that surface"
+else
+    fail "(#17583) the commit recipe is wrong (recipe='$RECIPE11'); out=$OUT11"
+fi
+drop_staging "$STAGING8"
+
+echo ""
+echo "Test group 11: the same dirty --source leaves a consumer-owned reference intact (#17583)"
+# The consumer already owns a reference under the retired layout -- at the
+# very path the source keeps IGNORED, with different bytes, so nothing could
+# hide behind equal content.
+WT_OWNED="$WORKDIR/wt-owned"
+git -C "$CONS" worktree add -q -b feature/owned "$WT_OWNED" >/dev/null 2>&1
+mkdir -p "$WT_OWNED/.agents/skills/repo/references"
+printf 'consumer-owned reference\n' > "$WT_OWNED/.agents/skills/repo/references/ignored.md"
+git -C "$WT_OWNED" add -A >/dev/null 2>&1
+git -C "$WT_OWNED" commit -qm "feat: a repo reference of our own" >/dev/null 2>&1
+STAGING9="$WORKDIR/staging9"
+OUT12="$(cd "$WT_OWNED" && bash "$SCRIPT" --output "$STAGING9" --source "$DIRTY" 2>&1)"
+RC12=$?
+if [[ $RC12 -eq 0 ]] \
+    && cmp -s "$WT_OWNED/.agents/skills/repo/references/ignored.md" "$STAGING9/.agents/skills/repo/references/ignored.md" \
+    && cmp -s "$DIRTY/defaults/.agents/skills/loom-foo/SKILL.md" "$STAGING9/.agents/skills/loom-foo/SKILL.md" \
+    && cmp -s "$DIRTY/defaults/.agents/skills/loom-foo/references/shipped.md" "$STAGING9/.agents/skills/loom-foo/references/shipped.md" \
+    && [[ "$(git -C "$STAGING9" status --porcelain -uall -- .agents/skills/repo)" == "" ]]; then
+    pass "(#17583) the consumer's own reference is byte-for-byte intact and unreported as change"
+else
+    fail "(#17583) a consumer-owned reference was disturbed (rc=$RC12); out=$OUT12"
+fi
+if [[ ! -e "$STAGING9/.agents/skills/loom-foo/references/untracked.md" ]]; then
+    pass "(#17583) the untracked source reference stays absent here too"
+else
+    fail "(#17583) the untracked source reference was copied beside a consumer-owned tree; out=$OUT12"
+fi
+RECIPE12="$(grep -E '^ *git --literal-pathspecs add -- ' <<<"$OUT12" | head -1)"
+if [[ -n "$RECIPE12" ]] && lists_path "$RECIPE12" .agents/skills/loom-foo/SKILL.md \
+    && [[ "$RECIPE12" != *".agents/skills/repo/"* && "$RECIPE12" != *untracked.md* ]]; then
+    pass "(#17583) the commit recipe stages the shipped skill and nothing under the consumer's repo/"
+else
+    fail "(#17583) the commit recipe touched consumer-owned paths (recipe='$RECIPE12'); out=$OUT12"
+fi
+drop_staging "$STAGING9"
 
 # --- summary -----------------------------------------------------------------
 echo ""
