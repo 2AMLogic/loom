@@ -83,6 +83,14 @@ if [[ "${STUB_OLD_SYSTEMD:-0}" == 0 && "$expand" == 1 ]]; then
     args=("${args[@]//"$ref"/${SCOPE_EXAMPLE:-}}")
 fi
 export STUB_SCOPE_DESCRIPTION="$description"
+# The optional cgroup fixture follows the exec'd process into its assigned
+# unit, without changing the invoking process or its throwaway probes.
+if [[ -n "${STUB_SCOPE_CGROUP_DIR:-}" && "$1" != true ]]; then
+    actual_unit="${unit:-run-$$.scope}"
+    export LOOM_AGENT_SCOPE_CGROUP_FILE="$STUB_SCOPE_CGROUP_DIR/$actual_unit.cgroup"
+    printf '0::/app.slice/%s\n' "$actual_unit" >"$LOOM_AGENT_SCOPE_CGROUP_FILE"
+    printf 'Description=%s\n' "$description" >"$STUB_SCOPE_CGROUP_DIR/$actual_unit.description"
+fi
 # Measure both streams crossing a probe's cgroup boundary.
 if [[ -n "${STUB_PROBE_IO:-}" && "$unit" == loom-agent-probe-* && "$1" != true ]]; then
     "${args[@]}" >"$STUB_PROBE_IO.out" 2>"$STUB_PROBE_IO.err"
@@ -94,6 +102,11 @@ if [[ -n "${STUB_PROBE_IO:-}" && "$unit" == loom-agent-probe-* && "$1" != true ]
     exit "$rc"
 fi
 exec "${args[@]}"
+STUB
+cat >"$T/bin/systemctl" <<'STUB'
+#!/usr/bin/env bash
+[[ $# == 5 && "$1 $2 $3 $4" == "--user show --property=Description --" ]] || exit 1
+cat "$STUB_SCOPE_CGROUP_DIR/$5.description"
 STUB
 # Stub daemon: answers ram-scope-limit per STUB_MEM_RC / STUB_MEM_OUT and
 # records its argv; every other subcommand succeeds silently.
@@ -126,6 +139,18 @@ cat >"$T/bin/fake-cli" <<'MOCK'
 echo "fake-cli ran scope-unit=${LOOM_AGENT_SCOPE_UNIT:-unset}"
 printf 'arg=<%s>\n' "$@"
 printf 'unit description=<%s>\n' "${STUB_SCOPE_DESCRIPTION:-}"
+if [[ -n "${STUB_SCOPE_CGROUP_DIR:-}" ]]; then
+    printf 'aider cgroup=%s\n' "$(cat "$LOOM_AGENT_SCOPE_CGROUP_FILE")"
+fi
+MOCK
+cat >"$T/bin/opencode" <<'MOCK'
+#!/usr/bin/env bash
+if [[ "$1" == --version ]]; then echo 1.18.31; exit 0; fi
+cat >/dev/null
+echo "opencode ran"
+if [[ -n "${STUB_SCOPE_CGROUP_DIR:-}" ]]; then
+    printf 'opencode cgroup=%s\n' "$(cat "$LOOM_AGENT_SCOPE_CGROUP_FILE")"
+fi
 MOCK
 # Fake codex (test-spawn-codex-sandbox-noop.sh's): final message on stdout,
 # exit \$MOCK_RC.
@@ -258,29 +283,103 @@ assert_project_scope "Aider uses the explicit project's manifest and 192 MiB cei
     "$T/outside" LOOM_PROJECT_ROOT="$WS" "$SCRIPTS_DIR/spawn-aider.sh"
 assert_project_scope "spawn-worker uses the Aider manifest project's ceiling despite an inherited WORKSPACE" \
     "$WS/src" LOOM_RUNTIME=aider LOOM_WORKSPACE="$WS" WORKSPACE="$OTHER_WS" "$SCRIPTS_DIR/spawn-worker.sh"
-# A linked worktree has neither the repository's host-local policy nor its
-# peak-history key: the launcher must hand the OWNING checkout to the policy.
+# A linked worktree has the tracked policy, but only the primary
+# checkout has the host-local override and the repository's peak-history key.
 LINKED="$T/linked-wt"
-git -C "$WS" -c user.name=t -c user.email=t@t commit -q --allow-empty -m init
-git -C "$WS" worktree add -q "$LINKED" -b linked-wt
-mkdir -p "$LINKED/.loom/runtimes" "$LINKED/src"
-cp "$WS/.loom/runtimes/aider.json" "$LINKED/.loom/runtimes/aider.json"
+mkdir -p "$WS/.loom-local" "$T/daemon-ws"
+printf '%s\n' '{"runtimes":{"containment":{"enabled":false}},"autonomous":{"agentMemoryMax":768}}' >"$WS/.loom/config.json"
+printf '%s\n' '{"autonomous":{"agentMemoryMax":192}}' >"$WS/.loom-local/local.json"
+git -C "$WS" add .loom/config.json .loom/runtimes/aider.json || exit 1
+git -C "$WS" -c user.name=t -c user.email=t@t commit -q -m init || exit 1
+git -C "$WS" worktree add -q "$LINKED" -b linked-wt || exit 1
+mkdir -p "$LINKED/src"
+ln -s "$SCRIPTS_DIR" "$LINKED/.loom/scripts"
 assert_project_scope "a linked worktree launch reads the owning checkout's 192 MiB ceiling" \
     "$LINKED/src" LOOM_RUNTIME=aider "$SCRIPTS_DIR/spawn-worker.sh"
 
-# A nested worker (already inside a loom-agent scope) stays in the parent's
-# scope: no sibling scope that escapes the parent's CPU/memory/deadline budget.
-NESTED_CG="$T/nested-cgroup"
-echo "0::/loom.slice/loom-agents.slice/loom-agent-1-2.scope" >"$NESTED_CG"
-reset_logs
-OUT="$(cd "$WS/src" && env -i HOME="$T/caller-home" PATH="$T/bin:$PATH" \
-    LOOM_DAEMON_SELF_BIN="$LOOM_DAEMON_SELF_BIN" LOOM_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" \
-    SYSTEMD_RUN_LOG="$SYSTEMD_RUN_LOG" LOOM_SYSTEMD_FORCE=1 LOOM_SWEEP_NICE=0 \
-    LOOM_AGENT_SCOPE_CGROUP_FILE="$NESTED_CG" LOOM_PROJECT_ROOT="$WS" \
-    "$SCRIPTS_DIR/spawn-aider.sh" -p hi 2>&1)"
-if [[ -z "$(last_call)" && "$OUT" == *"fake-cli ran"* && "$OUT" == *"already inside a Loom agent scope"* ]]; then
-    ok "a nested launch stays in the parent's scope (no sibling systemd-run)"
-else bad "nested launch: $(last_call) / $OUT"; fi
+# Exercise the real dispatch for all three launch paths with an explicit
+# primary or worktree workspace. Under auto, only the primary repo key has
+# a recorded 128 MiB peak. OpenCode must use the limit for qualification too.
+printf '%s\n' '{"repos":{"ws":[134217728]}}' >"$T/linked-peaks.json"
+for memory_max in 192 auto; do
+    printf '{"autonomous":{"agentMemoryMax":"%s","agentMemoryMaxPct":200,"agentMemoryMaxMinMb":128}}\n' "$memory_max" >"$WS/.loom-local/local.json"
+    expected_mb=192
+    [[ "$memory_max" != auto ]] || expected_mb=256
+    for checkout in "$WS" "$LINKED"; do
+        for runtime in aider codex opencode; do
+            # Native systemd scopes are Linux-only; the shell scopes have
+            # a portable manager fixture.
+            [[ "$runtime" != opencode || "$(uname -s)" == Linux ]] || continue
+            reset_logs
+            rc=0
+            OUT="$(cd "$checkout/src" && env -i HOME="$T/caller-home" PATH="$T/bin:$PATH" \
+                LOOM_WORKSPACE="$checkout" LOOM_DAEMON_WORKSPACE="$T/daemon-ws" LOOM_RAM_PEAKS_PATH="$T/linked-peaks.json" \
+                LOOM_DAEMON_SELF_BIN="$LOOM_DAEMON_SELF_BIN" LOOM_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" \
+                LOOM_AGENT_SCOPE_CGROUP_FILE=/dev/null LOOM_SYSTEMD_FORCE=1 LOOM_SWEEP_NICE=0 \
+                LOOM_SPAWN_NO_EXPORT=1 LOOM_CODEX_NO_CAPTURE=1 LOOM_NATIVE_CONTAINERIZED=0 LOOM_SHARED_API_KEYS_DIR= \
+                SYSTEMD_RUN_LOG="$SYSTEMD_RUN_LOG" CODEX_SCOPE_LOG="$CODEX_SCOPE_LOG" \
+                LOOM_RUNTIME="$runtime" "$SCRIPTS_DIR/spawn-worker.sh" -p hi 2>&1)" || rc=$?
+            real_calls="$(grep -v -- ' -- true$' "$SYSTEMD_RUN_LOG" || true)"
+            expected_calls=1
+            case "$runtime" in
+                aider) marker='fake-cli ran' ;;
+                codex) marker='final message' ;;
+                opencode) marker='opencode ran'; expected_calls=2 ;;
+            esac
+            if [[ "$rc" == 0 && "$OUT" == *"$marker"* && "$(wc -l <<<"$real_calls" | tr -d ' ')" == "$expected_calls" ]] \
+                && ! grep -vF -- "MemoryMax=${expected_mb}M " <<<"$real_calls" >/dev/null; then
+                ok "$runtime in $(basename "$checkout") uses the owning repo's ${expected_mb} MiB ceiling (mode $memory_max)"
+            else bad "$runtime in $(basename "$checkout") mode $memory_max: rc=$rc / $real_calls / $OUT"; fi
+        done
+    done
+done
+printf '%s\n' '{"autonomous":{"agentMemoryMax":192}}' >"$WS/.loom-local/local.json"
+
+# A real Claude launcher requests a sweep-wide CPU, memory and deadline
+# budget. Its fixture CLI launches child workers through spawn-worker.
+# The manager fixture places the parent in either a named or assigned unit;
+# both children must execute in that exact cgroup, without requesting a sibling.
+mkdir -p "$T/cgroups"
+cat >"$T/bin/claude" <<'MOCK'
+#!/usr/bin/env bash
+set -e
+# The launcher probes --help before its final dispatch.
+[[ "$1" != --help && "$1" != --version ]] || exit 0
+printf 'parent cgroup=%s\n' "$(cat "$LOOM_AGENT_SCOPE_CGROUP_FILE")"
+LOOM_RUNTIME=aider "$TEST_SCRIPTS/spawn-worker.sh" -p hi
+if [[ "$(uname -s)" == Linux ]]; then
+    LOOM_RUNTIME=opencode "$TEST_SCRIPTS/spawn-worker.sh" -p hi
+fi
+MOCK
+chmod +x "$T/bin/claude"
+for reject_unit in 0 1; do
+    reset_logs
+    rc=0
+    OUT="$(cd "$WS" && env -i HOME="$T/caller-home" PATH="$T/bin:$PATH" \
+        LOOM_WORKSPACE="$WS" LOOM_DAEMON_SELF_BIN="$LOOM_DAEMON_SELF_BIN" LOOM_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" \
+        LOOM_AGENT_SCOPE_CGROUP_FILE=/dev/null STUB_SCOPE_CGROUP_DIR="$T/cgroups" STUB_REJECT_UNIT="$reject_unit" \
+        LOOM_SYSTEMD_FORCE=1 LOOM_SWEEP_NICE=0 LOOM_SWEEP_RESERVED_CORES=99999 LOOM_SWEEP_SHARED_CPU_BUDGET=0 \
+        LOOM_SWEEP_WALLCLOCK_CEILING_SECS=120 LOOM_SPAWN_NO_EXPORT=1 CLAUDE_CODE_OAUTH_TOKEN=fake-caller-token \
+        LOOM_NATIVE_CONTAINERIZED=0 LOOM_SHARED_API_KEYS_DIR= SYSTEMD_RUN_LOG="$SYSTEMD_RUN_LOG" \
+        TEST_SCRIPTS="$SCRIPTS_DIR" "$SCRIPTS_DIR/spawn-claude.sh" -p hi 2>&1)" || rc=$?
+    parent_cgroup="$(sed -n 's/^parent cgroup=//p' <<<"$OUT")"
+    real_calls="$(grep -v -- ' -- true$' "$SYSTEMD_RUN_LOG" || true)"
+    if [[ "$rc" == 0 && -n "$parent_cgroup" && "$OUT" == *"aider cgroup=$parent_cgroup"* \
+        && "$real_calls" == *"CPUQuota=100%"* && "$real_calls" == *"RuntimeMaxSec=120"* \
+        && "$real_calls" == *"MemoryMax=192M"* && "$(wc -l <<<"$real_calls" | tr -d ' ')" == 1 ]] \
+        && { [[ "$(uname -s)" != Linux ]] || [[ "$OUT" == *"opencode cgroup=$parent_cgroup"* ]]; }; then
+        ok "nested workers share the parent's CPU, memory and deadline budget (reject_unit=$reject_unit)"
+    else bad "nested workers (reject_unit=$reject_unit): rc=$rc / $real_calls / $OUT"; fi
+done
+
+# A scope with an unrelated description must not be mistaken for a Loom scope.
+printf '0::/app.slice/run-unrelated.scope\n' >"$T/cgroups/unrelated.cgroup"
+printf 'Description=Unrelated scope\n' >"$T/cgroups/run-unrelated.scope.description"
+OUT="$(generic_headless LOOM_SYSTEMD_FORCE=1 STUB_MEM_OUT=4096 STUB_MEM_RC=0 \
+    LOOM_AGENT_SCOPE_CGROUP_FILE="$T/cgroups/unrelated.cgroup" STUB_SCOPE_CGROUP_DIR="$T/cgroups")"
+if [[ "$(last_call)" == *"MemoryMax=4096M"* && "$OUT" == *"fake-cli ran"* ]]; then
+    ok "an unrelated transient scope does not suppress the worker's own scope"
+else bad "unrelated scope: $(last_call) / $OUT"; fi
 
 assert_project_scope "the Aider adapter uses the selected manifest even when LOOM_WORKSPACE points elsewhere" \
     "$WS/src" LOOM_WORKSPACE="$OTHER_WS" "$SCRIPTS_DIR/spawn-aider.sh"

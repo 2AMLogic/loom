@@ -38,7 +38,7 @@
 #         LOOM_AGENT_SCOPE_WRAP      the argv prefix; EMPTY when this launch
 #                                    gets no scope
 #         LOOM_AGENT_SCOPE_OUTCOME   enforced | unnamed | probe-failed |
-#                                   no-systemd | disabled (empty if the
+#                                   no-systemd | nested | disabled (empty if the
 #                                   CLI cannot be executed)
 #         LOOM_AGENT_SCOPE_UNIT_NAME the unit name, for `enforced` only
 #
@@ -113,15 +113,30 @@ loom_agent_scope_report() {
     esac
 }
 
-# loom_agent_scope_inside_scope — true when this process already runs in a
-# `loom-agent-*.scope` cgroup. LOOM_AGENT_SCOPE_CGROUP_FILE is a test seam.
+# Recognize an existing scope from the process's actual cgroup ancestry.
+# Named Loom scopes predate the fixed description; systemd-assigned names
+# (and custom unit names) use the same description check as quiesce.
+# LOOM_AGENT_SCOPE_CGROUP_FILE is a test seam.
 loom_agent_scope_inside_scope() {
-    local _line _path
+    local _line _path _unit _description
     while IFS= read -r _line; do
-        _path="${_line##*:}"
-        _path="${_path##*/}"
-        [[ "$_path" == loom-agent-*.scope ]] && return 0
-    done < "${LOOM_AGENT_SCOPE_CGROUP_FILE:-/proc/self/cgroup}" 2>/dev/null
+        _path="${_line#*:*:}"
+        while [[ -n "$_path" ]]; do
+            _unit="${_path##*/}"
+            case "$_unit" in
+                loom-agent-*.scope) return 0 ;;
+                *.scope)
+                    # shellcheck source=./bounded-run.sh
+                    source "$_loom_agent_scope_lib_dir/bounded-run.sh"
+                    if _description="$(bounded_run 5 systemctl --user show --property=Description -- "$_unit" </dev/null 2>/dev/null)" \
+                        && [[ "$_description" == 'Description=Loom agent' ]]; then
+                        return 0
+                    fi ;;
+            esac
+            [[ "$_path" == */* ]] || break
+            _path="${_path%/*}"
+        done
+    done 2>/dev/null < "${LOOM_AGENT_SCOPE_CGROUP_FILE:-/proc/self/cgroup}"
     return 1
 }
 

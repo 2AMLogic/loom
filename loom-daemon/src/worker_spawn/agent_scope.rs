@@ -60,11 +60,13 @@ impl Scope {
         if !resolves_executable(bin) {
             return Scope::unscoped(None);
         }
+        let containerized = nonempty_env("LOOM_SPAWN_CONTAINERIZED").is_some();
+        let disabled = nonempty_env("LOOM_AGENT_SCOPE").is_some_and(|v| v == "0");
         Scope::resolve_with(
             root,
-            nonempty_env("LOOM_SPAWN_CONTAINERIZED").is_some(),
-            nonempty_env("LOOM_AGENT_SCOPE").is_some_and(|v| v == "0"),
-            inside_agent_scope(),
+            containerized,
+            disabled,
+            !containerized && !disabled && inside_agent_scope(),
             || cfg!(target_os = "linux") && resolves_executable(Path::new("systemd-run")),
         )
     }
@@ -156,23 +158,37 @@ impl Scope {
     }
 }
 
-/// True when `cgroup` (the text of `/proc/self/cgroup`) places the process in
-/// a `loom-agent-*.scope`.
-fn cgroup_is_agent_scope(cgroup: &str) -> bool {
-    cgroup.lines().any(|l| {
-        let leaf = l
-            .rsplit(':')
-            .next()
-            .unwrap_or("")
-            .rsplit('/')
-            .next()
-            .unwrap_or("");
-        leaf.starts_with("loom-agent-") && leaf.ends_with(".scope")
-    })
+/// Check the process's actual cgroup ancestry. Named units predate the fixed
+/// description; an unnamed (or explicitly renamed) scope is identified by the
+/// same description quiesce uses. A delegated sub-cgroup still inherits the
+/// parent scope's budget.
+fn cgroup_is_agent_scope(cgroup: &str, is_loom_description: impl Fn(&str) -> bool) -> bool {
+    cgroup
+        .lines()
+        .filter_map(|line| line.splitn(3, ':').nth(2))
+        .flat_map(|path| path.rsplit('/'))
+        .filter(|unit| unit.ends_with(".scope"))
+        .any(|unit| unit.starts_with("loom-agent-") || is_loom_description(unit))
 }
 
 fn inside_agent_scope() -> bool {
-    std::fs::read_to_string("/proc/self/cgroup").is_ok_and(|c| cgroup_is_agent_scope(&c))
+    // Same test seam as the shell launcher: fixtures cannot move the test
+    // process into a real systemd cgroup.
+    let path = std::env::var_os("LOOM_AGENT_SCOPE_CGROUP_FILE")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "/proc/self/cgroup".into());
+    std::fs::read_to_string(path).is_ok_and(|cgroup| {
+        cgroup_is_agent_scope(&cgroup, |unit| {
+            crate::cmd_out::run(
+                "systemctl",
+                &["--user", "show", "--property=Description", "--", unit],
+                Path::new("."),
+                std::time::Duration::from_secs(5),
+            )
+            .ok_stdout_trimmed()
+            .is_some_and(|description| description == "Description=Loom agent")
+        })
+    })
 }
 
 /// Check the given path, or search PATH for a bare name as exec would.
@@ -497,9 +513,14 @@ mod tests {
             .expect("says so")
             .contains("already inside"));
         assert!(cgroup_is_agent_scope(
-            "0::/loom.slice/loom-agents.slice/loom-agent-12-34.scope\n"
+            "0::/loom.slice/loom-agents.slice/loom-agent-12-34.scope/subgroup\n",
+            |_| false,
         ));
-        assert!(!cgroup_is_agent_scope("0::/app.slice/loom-daemon.service\n"));
+        assert!(
+            cgroup_is_agent_scope("0::/app.slice/run-123.scope\n", |unit| unit == "run-123.scope",)
+        );
+        assert!(!cgroup_is_agent_scope("0::/app.slice/run-123.scope\n", |_| false));
+        assert!(!cgroup_is_agent_scope("0::/app.slice/loom-daemon.service\n", |_| false));
     }
 
     #[test]

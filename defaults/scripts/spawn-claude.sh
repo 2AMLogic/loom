@@ -495,6 +495,8 @@ if [[ "${LOOM_SWEEP_CPU_QUOTA:-1}" != "0" ]]; then
             _cpu_quota_msg+=" via an UNNAMED systemd --user scope — this host rejected --unit=/--slice= (issue #5111 quota preserved). loom-daemon-quiesce.sh finds this scope by its 'Loom agent' description"
             [[ "$_cpu_wallclock" != "0" ]] && _cpu_quota_msg+=", RuntimeMaxSec=${_cpu_wallclock}s"
             log_warn "$_cpu_quota_msg" ;;
+        nested)
+            loom_agent_scope_report spawn-claude ;;
         probe-failed)
             log_warn "spawn-claude: systemd-run --user --scope probe failed; CPU quota is NOT kernel-enforced this spawn (LOOM_SWEEP_CPU_BUDGET_CORES=${_cpu_budget_cores} remains advisory-only, issue #5111)" ;;
         disabled)

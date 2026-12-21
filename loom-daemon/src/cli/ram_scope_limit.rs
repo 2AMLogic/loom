@@ -75,8 +75,8 @@ const MIB: u64 = 1024 * 1024;
 
 #[derive(clap::Args)]
 pub(crate) struct RamScopeLimitArgs {
-    /// Workspace the agent runs in; its directory name is the history key
-    /// (the same key the daemon records under). Defaults to `$WORKSPACE`,
+    /// Workspace the agent runs in; linked worktrees use their owning
+    /// checkout's configuration and history key. Defaults to `$WORKSPACE`,
     /// then the current directory.
     #[arg(long, value_name = "PATH")]
     pub workspace: Option<PathBuf>,
@@ -183,6 +183,16 @@ pub(crate) struct Decision {
 /// Resolve the scope limit for `workspace`; `probe` asks whether systemd
 /// accepts it on this host (see [`Decision::probe_rejected`]).
 pub(crate) fn decide(workspace: &Path, probe: bool) -> Decision {
+    // Policy and history are repository-wide, including the gitignored host-local
+    // override in the primary checkout. Keep manifest/CLI resolution worktree
+    // local, and normalize the workspace here for every launcher.
+    let common =
+        crate::git_utils::git_common_dir_bounded(workspace, crate::cmd_out::DEFAULT_TIMEOUT);
+    let workspace = common
+        .as_deref()
+        .filter(|dir| dir.file_name().is_some_and(|name| name == ".git"))
+        .and_then(Path::parent)
+        .unwrap_or(workspace);
     let settings = policy::resolve_process(workspace);
     // Only `auto` reads history; `backstop` does not even look at it.
     let peak = matches!(settings.max.value, MaxMode::Auto)

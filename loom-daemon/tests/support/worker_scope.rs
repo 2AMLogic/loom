@@ -27,13 +27,28 @@ if [ "${DBUS_SESSION_BUS_ADDRESS:-}" != unix:path=/fixture/bus ]; then
 fi
 if [ "$1" != true ]; then
     printf '%s literal=%s memory=%s description=%s\n' "$unit" "$literal" "$memory" "$description" >> "$SCOPE_LOG"
+    # Simulate the cgroup change for this command and its descendants only.
+    # The caller (and other probes) still has its original cgroup.
+    actual_unit=$unit
+    if [ "$unit" = unnamed ]; then actual_unit="run-$$.scope"; fi
+    export LOOM_AGENT_SCOPE_CGROUP_FILE="$SCOPE_LOG.$actual_unit.cgroup"
+    printf '0::/app.slice/%s\n' "$actual_unit" > "$LOOM_AGENT_SCOPE_CGROUP_FILE"
+    printf 'Description=%s\n' "$description" > "$SCOPE_LOG.$actual_unit.description"
     # systemd-run reports its own exit 1 when it cannot execute the CLI.
     target=$(command -v "$1") && [ -x "$target" ] || exit 1
 fi
 exec "$@"
 "#;
     exec_support::write_executable(&root.join("systemd-run"), runner);
+    exec_support::write_executable(
+        &root.join("systemctl"),
+        r#"#!/bin/sh
+[ "$#" = 5 ] && [ "$1 $2 $3 $4" = "--user show --property=Description --" ] || exit 1
+cat "$SCOPE_LOG.$5.description"
+"#,
+    );
     command
+        .env("LOOM_AGENT_SCOPE_CGROUP_FILE", "/dev/null")
         .env("PATH", format!("{}:{}", root.display(), std::env::var("PATH").unwrap()))
         .env_remove("XDG_RUNTIME_DIR")
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/fixture/bus")

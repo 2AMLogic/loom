@@ -126,42 +126,43 @@ fn kimi_config_alias_profile_passes_m_and_never_touches_env_family_vars() {
 /// Exercise two real native dispatches while the parent harness is still running.
 #[cfg(target_os = "linux")]
 #[test]
-fn nested_harness_gets_its_own_scope_and_literal_argv() {
-    let d = tempfile::tempdir().unwrap();
-    let root = d.path();
-    kimi_alias_profile(root);
-    let assigned = "loom-agent-step-test.scope";
-    let prompt = "explain ${SCOPE_EXAMPLE}";
-    // The fixture runs 1.sh as a tool. Its nested harness is the leaf.
-    std::fs::write(
-        root.join("1.sh"),
-        r#"FIXTURE_TOOL_CALLS=0 "$TEST_DAEMON" spawn-worker -- -p 'explain ${SCOPE_EXAMPLE}'"#,
-    )
-    .unwrap();
-    let out = worker_scope::scoped_worker(root, worker(root, "kimi"))
-        .env("LOOM_AGENT_SCOPE_UNIT", assigned)
-        .env("SCOPE_EXAMPLE", "expanded")
-        .env("TEST_DAEMON", env!("CARGO_BIN_EXE_loom-daemon"))
-        .env("FIXTURE_TOOL_DIR", root)
-        .env("FIXTURE_TOOL_CALLS", "1")
-        .args(["-p", "parent"])
-        .output()
+fn nested_harness_stays_in_the_parent_scope_and_keeps_literal_argv() {
+    for (reject_unit, expected_unit) in [("0", "loom-agent-step-test.scope"), ("1", "unnamed")] {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        kimi_alias_profile(root);
+        let prompt = "explain ${SCOPE_EXAMPLE}";
+        // The fixture runs 1.sh as a tool. Its nested harness is the leaf.
+        std::fs::write(
+            root.join("1.sh"),
+            r#"FIXTURE_TOOL_CALLS=0 "$TEST_DAEMON" spawn-worker -- -p 'explain ${SCOPE_EXAMPLE}'"#,
+        )
         .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(
-        stdout.contains("tool_exit=0") && stdout.contains(&format!("arg={prompt:?}")),
-        "{stdout}"
-    );
-    let scopes = std::fs::read_to_string(root.join("scopes")).unwrap();
-    let units: Vec<_> = scopes.lines().collect();
-    assert_eq!(units.len(), 2, "{scopes}");
-    let properties = "literal=yes memory=unset description=Loom agent";
-    assert_eq!(units[0], format!("{assigned} {properties}"), "{scopes}");
-    let (unit, child_properties) = units[1].split_once(' ').unwrap();
-    assert!(unit.starts_with("loom-agent-") && unit.ends_with(".scope"), "{scopes}");
-    assert_eq!(child_properties, properties);
-    assert_ne!(units[0], units[1], "{scopes}");
+        let out = worker_scope::scoped_worker(root, worker(root, "kimi"))
+            .env("LOOM_AGENT_SCOPE_UNIT", "loom-agent-step-test.scope")
+            .env("LOOM_SWEEP_MEMORY_MAX", "192")
+            .env("REJECT_UNIT", reject_unit)
+            .env("SCOPE_EXAMPLE", "expanded")
+            .env("TEST_DAEMON", env!("CARGO_BIN_EXE_loom-daemon"))
+            .env("FIXTURE_TOOL_DIR", root)
+            .env("FIXTURE_TOOL_CALLS", "1")
+            .args(["-p", "parent"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            stdout.contains("tool_exit=0") && stdout.contains(&format!("arg={prompt:?}")),
+            "{stdout}"
+        );
+        let scopes = std::fs::read_to_string(root.join("scopes")).unwrap();
+        // Only the parent asks systemd to move into a scope. Both the parent
+        // and the nested harness therefore share its 192 MiB ceiling.
+        assert_eq!(
+            scopes.trim_end(),
+            format!("{expected_unit} literal=yes memory=192M description=Loom agent")
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

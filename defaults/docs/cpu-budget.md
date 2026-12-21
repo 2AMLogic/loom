@@ -130,6 +130,10 @@ process. The Claude, Codex and tier-3 launchers share the scope setup in
 the same memory policy and unit description. Each requests a named scope in
 `loom-agents.slice`. If the manager rejects the name or slice, the launcher
 tries an unnamed scope that quiesce can find by its `Loom agent` description.
+A nested worker already inside either kind of Loom scope stays in that scope,
+sharing its parent's CPU, memory and wall-clock budget. Memory policy and
+peak history are resolved against the owning checkout of the selected project,
+including when the project path names a linked Git worktree.
 Only the Claude launcher computes the `CPUQuota` above. Stopping the scope
 reaps its processes together (#5110).
 

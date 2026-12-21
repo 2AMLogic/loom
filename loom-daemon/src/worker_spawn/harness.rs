@@ -90,7 +90,8 @@ impl Harness {
             .unwrap_or_else(|| self.name().into());
         let scope = agent_scope::Scope::resolve(root, &bin);
         let mut command = scope.command(&bin);
-        // The daemon assigned this unit to this launch. A nested worker needs its own.
+        // The assigned unit belongs to this launch; descendants inherit the scope
+        // or choose a fresh name if this launch is unscoped.
         command.env_remove("LOOM_AGENT_SCOPE_UNIT");
         let cwd = std::env::current_dir().map_err(|e| LaunchError::config(e.to_string()))?;
         command.env("PWD", &cwd);
