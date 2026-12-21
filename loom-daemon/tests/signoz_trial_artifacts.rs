@@ -59,6 +59,11 @@ const QUOTA_UTILIZATION: &str =
 /// `github.ratelimit.used` / `loom.forge.calls` `MetricName`s and the
 /// `invoke github` span's attribute keys.
 const GITHUB_SHADOW: &str = include_str!("../../defaults/observability/signoz/github-shadow.sql");
+/// The guard-soak review (#17569): the #17242 switch-over gates and the
+/// per-rule review over the `guard.verdict` / `guard.shadow` spans. Governed
+/// by the emitting code (`verdict_span`, `shadow_span`, `Identity::stamp`)
+/// and the gateway's SPAN `keep_keys`.
+const GUARD_SOAK: &str = include_str!("../../defaults/observability/signoz/guard-soak.sql");
 /// The queue-starvation alert rule (#8856): a saved SigNoz alert definition,
 /// not a `.sql` file, but its embedded `query` field is real ClickHouse SQL
 /// subject to the same drift.
@@ -280,6 +285,9 @@ fn saved_queries_only_reference_forwarded_attribute_and_resource_keys() {
         ("queue-dwell.sql", QUEUE_DWELL),
         // Query 4 reads `invoke github` span attributes (#10343).
         ("github-shadow.sql", GITHUB_SHADOW),
+        // Every section reads the `guard.verdict` / `guard.shadow` spans
+        // (#17569); section 9 also reads the step's `loom.sweep` close.
+        ("guard-soak.sql", GUARD_SOAK),
     ] {
         for container in ["attributes_string", "attributes_number", "attributes_bool"] {
             for key in referenced_attribute_keys(sql, container) {
@@ -1193,6 +1201,245 @@ fn github_shadow_queries_match_the_ratelimit_and_forge_calls_vocabulary() {
     assert!(
         SIGNOZ_README.contains("github-shadow.sql"),
         "the SigNoz README no longer documents github-shadow.sql"
+    );
+}
+
+// ============================================================================
+// guard-soak.sql (#17569): the #17242 switch-over gates and the per-rule
+// review over the guard spans
+// ============================================================================
+//
+// Two of the four gates pass on a zero, so a saved query that names an
+// attribute the gateway strips, or a span the daemon never emits, does not
+// fail — it reports the soak as clean. The guard keys are therefore derived
+// by calling the two span builders (`verdict_span` for the bash guard's
+// record, `shadow_span` for the Rust guard's) with verdicts that fire every
+// optional key, and never restated here.
+
+/// The attribute keys of one `guard.verdict` span and one `guard.shadow`
+/// span, from the emitting code.
+fn guard_span_attributes() -> (BTreeSet<String>, BTreeSet<String>) {
+    use loom_daemon::guard_shadow::{shadow_span, ShadowFacts};
+    use loom_daemon::guard_verdict::{verdict_span, Identity, Verdict as BashVerdict};
+    use loom_daemon::telemetry::trace::TraceContext;
+    use loom_guard::{Decision, ParseStatus, Verdict};
+
+    let identity = Identity {
+        role: Some("builder".into()),
+        runtime: Some("claude".into()),
+        repo: Some("org/repo".into()),
+        sweep_id: Some("step-builder-1-1".into()),
+    };
+    let parent = TraceContext::derived("artifact-contract", &["guard-spans"]);
+    let at = Utc::now();
+    let verdict = verdict_span(
+        BashVerdict::Deny,
+        "catastrophic:rm -rf /",
+        b"rm -rf /",
+        &identity,
+        at,
+        Some(&parent),
+    );
+    // A log-mode rule fired, the parse is unresolved and bash denied: every
+    // optional shadow key is set.
+    let fired = Verdict {
+        decision: Decision::Allow,
+        rule: Some("rm-protected-path"),
+        would: Some(Decision::Deny),
+        parse: ParseStatus::Unresolved,
+        reason: None,
+        matches: vec![],
+        unresolved: vec!["rm-target"],
+    };
+    let shadow = shadow_span(
+        &ShadowFacts {
+            verdict: &fired,
+            command: "rm -rf /tmp/x",
+            bash: Decision::Deny,
+            bash_rule: "rm-scope-outside-repo",
+            eval_us: 42,
+        },
+        &identity,
+        at,
+        Some(&parent),
+    );
+    (
+        verdict.attributes.into_keys().collect(),
+        shadow.attributes.into_keys().collect(),
+    )
+}
+
+#[test]
+fn guard_soak_queries_read_only_what_the_guard_spans_carry_and_the_gateway_forwards() {
+    let (verdict_keys, shadow_keys) = guard_span_attributes();
+    let span_keys = &keep_keys_by_context()["span"];
+    let referenced = referenced_attribute_keys(GUARD_SOAK, "attributes_string");
+    assert!(!referenced.is_empty(), "guard-soak.sql no longer reads any span attribute");
+
+    for key in &referenced {
+        assert!(
+            span_keys.contains(key),
+            "guard-soak.sql reads span attribute '{key}', which the gateway's SPAN keep_keys \
+             allowlist strips — the query can only ever return zero rows"
+        );
+    }
+
+    // Every guard key the file reads is set by the span that owns it. The
+    // shared keys ride both spans; the shadow-only keys ride only the Rust
+    // record, which is why the per-engine sections must not swap them.
+    let guard_keys: Vec<&String> = referenced
+        .iter()
+        .filter(|key| key.starts_with("loom.guard."))
+        .collect();
+    assert!(
+        guard_keys.len() >= 11,
+        "guard-soak.sql no longer reads the guard vocabulary: {referenced:?}"
+    );
+    for key in &guard_keys {
+        assert!(
+            verdict_keys.contains(*key) || shadow_keys.contains(*key),
+            "guard-soak.sql reads '{key}', which neither guard span carries; verdict span sets \
+             {verdict_keys:?}, shadow span sets {shadow_keys:?}"
+        );
+    }
+    for key in [
+        loom_daemon::guard_verdict::ATTR_VERDICT,
+        loom_daemon::guard_verdict::ATTR_CATEGORY,
+        loom_daemon::guard_verdict::ATTR_RULE,
+        loom_daemon::guard_verdict::ATTR_COMMAND_SHA,
+    ] {
+        assert!(
+            verdict_keys.contains(key) && shadow_keys.contains(key) && referenced.contains(key),
+            "guard-soak.sql must read the shared key {key} (both spans carry it; the join and \
+             every per-engine grouping depend on it)"
+        );
+    }
+    for key in [
+        loom_daemon::guard_shadow::ATTR_WOULD,
+        loom_daemon::guard_shadow::ATTR_PARSE,
+        loom_daemon::guard_shadow::ATTR_UNRESOLVED,
+        loom_daemon::guard_shadow::ATTR_BASH_VERDICT,
+        loom_daemon::guard_shadow::ATTR_BASH_RULE,
+        loom_daemon::guard_shadow::ATTR_AGREE,
+        loom_daemon::guard_shadow::ATTR_EVAL_US,
+    ] {
+        assert!(
+            shadow_keys.contains(key) && referenced.contains(key),
+            "guard-soak.sql must read the shadow-only key {key}: the effective decision, the \
+             parse sections and the agreement drift check all depend on it"
+        );
+    }
+    // The identity keys both spans stamp, and the step close section 9 joins
+    // them to.
+    for key in [
+        "loom.role",
+        "loom.runtime",
+        "loom.repo",
+        "loom.sweep_id",
+        "loom.result",
+    ] {
+        assert!(
+            referenced.contains(key),
+            "guard-soak.sql no longer reads {key}; the by-repo/role breakdown and the \
+             failed-step share depend on it"
+        );
+    }
+}
+
+/// The file filters exactly three span names, each a `SpanName` the daemon
+/// emits. No namespace filter here, unlike [`span_name_literals`]: the two
+/// guard spans sit outside `loom.*`.
+#[test]
+fn guard_soak_queries_name_only_the_guard_spans_and_the_step_close() {
+    let single = Regex::new(r"\bname\s*=\s*'([^']+)'").unwrap();
+    let list = Regex::new(r"\bname\s+IN\s*\(([^)]*)\)").unwrap();
+    let quoted = Regex::new(r"'([^']+)'").unwrap();
+    let mut names: BTreeSet<String> = single
+        .captures_iter(GUARD_SOAK)
+        .map(|capture| capture[1].to_owned())
+        .collect();
+    for capture in list.captures_iter(GUARD_SOAK) {
+        for inner in quoted.captures_iter(capture.get(1).unwrap().as_str()) {
+            names.insert(inner[1].to_owned());
+        }
+    }
+    let expected: BTreeSet<String> = [
+        SpanName::GuardVerdict,
+        SpanName::GuardShadow,
+        SpanName::Sweep,
+    ]
+    .iter()
+    .map(|name| name.as_str().to_owned())
+    .collect();
+    assert_eq!(
+        names, expected,
+        "guard-soak.sql must filter exactly the two guard spans and the `loom.sweep` close"
+    );
+    assert!(
+        GUARD_SOAK.contains("name IN ('guard.verdict', 'guard.shadow')"),
+        "guard-soak.sql section 0 must preflight both guard spans in one pass"
+    );
+    for name in &expected {
+        assert!(
+            GUARD_SOAK.contains(&format!("name = '{name}'")),
+            "guard-soak.sql no longer filters the `{name}` span on its own"
+        );
+    }
+}
+
+/// `clickhouse-client` refuses a statement with an unbound `{param:Type}`,
+/// and a documented-but-unused `--param_` is a stale instruction.
+#[test]
+fn guard_soak_documented_invocation_binds_exactly_the_parameters_used() {
+    let used: BTreeSet<String> = Regex::new(r"\{(\w+):\w+\}")
+        .unwrap()
+        .captures_iter(GUARD_SOAK)
+        .map(|capture| capture[1].to_owned())
+        .collect();
+    let bound: BTreeSet<String> = Regex::new(r"--param_(\w+)=")
+        .unwrap()
+        .captures_iter(GUARD_SOAK)
+        .map(|capture| capture[1].to_owned())
+        .collect();
+    assert_eq!(
+        used,
+        BTreeSet::from(["since".to_owned(), "until".to_owned()]),
+        "guard-soak.sql's window is caller-chosen through exactly `since` and `until`"
+    );
+    assert_eq!(
+        used, bound,
+        "guard-soak.sql's documented clickhouse-client invocation must bind exactly the \
+         parameters its statements reference"
+    );
+}
+
+/// Sections 0–10 are the review the issue asks for, and the README carries a
+/// section for the file and a saved-view row citing it.
+#[test]
+fn every_guard_soak_section_exists_and_the_readme_cites_the_file() {
+    for section in 0..=10 {
+        assert!(
+            Regex::new(&format!(r"(?m)^-- {section}\. "))
+                .unwrap()
+                .is_match(GUARD_SOAK),
+            "guard-soak.sql is missing section {section}"
+        );
+    }
+    assert!(
+        SIGNOZ_README.contains("`guard-soak.sql`"),
+        "the SigNoz README no longer documents guard-soak.sql"
+    );
+    let citation = Regex::new(r"`guard-soak\.sql`([^)]*)\)").unwrap();
+    assert!(
+        SIGNOZ_README
+            .lines()
+            .filter(|line| line.starts_with("| "))
+            .any(|line| citation.is_match(line)),
+        "the SigNoz README's Saved views table has no row citing `guard-soak.sql`"
+    );
+    assert!(
+        GUARD_SOAK.contains("signoz_guard_soak_queries.rs"),
+        "guard-soak.sql's STATUS must name the test that executes it verbatim"
     );
 }
 
