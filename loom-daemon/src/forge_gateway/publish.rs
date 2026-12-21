@@ -149,7 +149,7 @@ fn private_dir(path: &Path) -> bool {
 }
 
 /// As [`private_dir`], for a regular file (the daemon writes 0600).
-fn private_file(path: &Path) -> bool {
+pub(super) fn private_file(path: &Path) -> bool {
     owned_and_closed(path, false)
 }
 
@@ -175,8 +175,7 @@ fn owned_and_closed(path: &Path, dir: bool) -> bool {
 /// Whether a consumer other than the daemon may trust `base` (the value of
 /// `LOOM_GH_GATEWAY_DIR`): the shape the daemon publishes ([`base_dir`]),
 /// and a base directory it alone could have written, whose `gh-ok` marker
-/// and outage file (when present) are private regular files, never symlinks:
-/// both are read by path, and a link would let another file answer for them.
+/// and legacy outage file (when present) are private regular files.
 /// The front and a CLI subcommand share this one check.
 #[must_use]
 pub fn safe_base(base: &Path) -> bool {

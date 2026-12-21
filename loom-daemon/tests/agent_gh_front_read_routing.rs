@@ -140,6 +140,7 @@ impl Sandbox {
             .env("LOOM_GH_BIN", self.p("next-gh"))
             .env("STUB_LOG", self.p("calls.log"))
             .env("TMPDIR", self.p("tmp"))
+            .env("XDG_CACHE_HOME", self.p("tmp/xdg-cache"))
             .env("HOME", self.p("home"))
             .env("LOOM_LISTING_CACHE_DIR", self.p("tmp/etag-cache"))
             .env("LOOM_FORGE_TYPE", "github")
@@ -306,8 +307,7 @@ fn a_reader_fault_sheds_the_read_and_never_uses_the_writer() {
     let diff = sb.gh(DIFF, &env);
     shed(&diff);
     assert_eq!(sb.dirs_for("pr diff"), std::slice::from_ref(&reader));
-    // The gateway's outage marker is never written beside a reader.
-    assert!(!reader.parent().unwrap().join("outage-until").exists());
+    assert!(!sb.p("tmp/xdg-cache/loom-gateway-outages").exists());
 }
 
 #[test]
@@ -346,7 +346,7 @@ fn a_gateway_credential_refusal_sheds_or_uses_the_next_reader() {
     shed(&refused);
     assert!(String::from_utf8_lossy(&refused.stderr).contains("(loom-shed)"));
     assert_eq!(sb.dirs_for("pr diff"), std::slice::from_ref(&gateway));
-    assert!(!base.join("outage-until").exists());
+    assert!(!sb.p("tmp/xdg-cache/loom-gateway-outages").exists());
 
     let reader = sb.publish_reader("acme");
     let ws = sb.p("ws");
@@ -465,6 +465,7 @@ fn a_cli_subcommand_without_either_variable_reads_on_the_writer() {
 fn a_cli_subcommand_whose_gateway_fails_sheds_instead_of_using_the_writer() {
     let sb = Sandbox::new();
     let (base, profile) = sb.publish_gateway("acme");
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o500)).unwrap();
     let _ = sb.cli(
         WAIT,
         &[
@@ -472,6 +473,11 @@ fn a_cli_subcommand_whose_gateway_fails_sheds_instead_of_using_the_writer() {
             ("STUB_FAIL_DIR", profile.as_path()),
         ],
     );
+    // A new front shares the CLI's hold even on the read-only publication.
+    let next = sb.gh(DIFF, &[("LOOM_GH_GATEWAY_DIR", base.as_path())]);
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    shed(&next);
+    assert!(sb.dirs_for("pr diff").is_empty());
     let dirs = sb.dirs_with("repos/acme/widget/pulls/42");
     assert!(!dirs.is_empty(), "the gateway was tried");
     assert!(!dirs.contains(&sb.p("writer")), "the writer was used: {dirs:?}");
@@ -510,10 +516,12 @@ fn on_a_gateway_only_host_a_recorded_outage_sheds_reads_never_using_the_writer()
             .collect();
         let tag = format!("reader root {reader_root:?}");
 
-        // The facade's conditional read (an ETag view) ...
-        shed(&sb.gh(VIEW, &env));
-        // ... and the front's classified passthrough.
-        shed(&sb.gh(DIFF, &env));
+        for host in ["github.com", "GitHub.com"] {
+            let mut env = env.clone();
+            env.push(("GH_HOST", Path::new(host)));
+            shed(&sb.gh(VIEW, &env));
+            shed(&sb.gh(DIFF, &env));
+        }
         assert!(
             sb.dirs_for("api --include repos/acme/widget/issues/42")
                 .is_empty(),
@@ -526,6 +534,13 @@ fn on_a_gateway_only_host_a_recorded_outage_sheds_reads_never_using_the_writer()
         let _ = sb.cli(WAIT, &env);
         let dirs = sb.dirs_with("repos/acme/widget/pulls/42");
         assert!(!dirs.contains(&sb.p("writer")), "{tag}: the writer was used: {dirs:?}");
+
+        let mut enterprise = env.clone();
+        enterprise.push(("GH_HOST", Path::new("enterprise.example")));
+        ok(&sb.gh(VIEW, &enterprise));
+        ok(&sb.gh(DIFF, &enterprise));
+        assert_eq!(sb.dirs_for("issue view"), [sb.p("writer")], "{tag}");
+        assert_eq!(sb.dirs_for("pr diff"), [sb.p("writer")], "{tag}");
 
         // A write is unaffected: the session's credential.
         ok(&sb.gh(COMMENT, &env));

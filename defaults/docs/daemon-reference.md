@@ -9209,7 +9209,8 @@ flips spend. A read never goes to it, whatever its class or cause:
   A gateway configured for the repo's owner is a pool (#17514): with no
   reader behind it, a withdrawal or missing profile after a failed key refresh
   sheds the read. The configured-owner policy is published before refreshing
-  profiles and the front's `outage-until` hold survives CLI process exits.
+  profiles. Fronts and CLI processes share gateway outage holds in their
+  writable cache, including workers with a read-only profile mount.
 - **Guard.** `tests/writer_read_guard.rs` fails the build if a retired fallback
   name reappears, a new file pins a read to the writer without being listed,
   a daemon read builder stops marking its reads `reader_only()`, a

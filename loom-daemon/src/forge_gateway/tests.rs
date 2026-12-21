@@ -1076,8 +1076,10 @@ fn conditional_listing_withdrawal_survives_process_exit() {
         .unwrap();
         set_mode(&gh, 0o755);
         let base = published(ws, &gh);
+        set_mode(&base, 0o500);
         // Both processes adopt the same publication. Use an exact child run
-        // to isolate their escalation counters and adopted base.
+        // to isolate their escalation counters and adopted base. The worker
+        // can write its cache while the credential publication is read-only.
         let run = |count: &str| {
             let mut cmd = gateway_child("conditional_listing_withdrawal_child");
             cmd.env(DIR_ENV, &base)
@@ -1085,6 +1087,7 @@ fn conditional_listing_withdrawal_survives_process_exit() {
                 .env("LOOM_GATEWAY_TEST_WS", ws)
                 .env("LOOM_GATEWAY_TEST_COUNT", count)
                 .env("LOOM_LISTING_CACHE_DIR", ws.join("cache"))
+                .env("XDG_CACHE_HOME", ws.join("cache"))
                 .env_remove(crate::forge_identity::FRONT_ROOT_ENV)
                 .env_remove("GH_HOST")
                 .env_remove("GH_CONFIG_DIR");
@@ -1092,9 +1095,10 @@ fn conditional_listing_withdrawal_survives_process_exit() {
         };
         run("4");
         let before = std::fs::read_to_string(&log).unwrap();
-        assert!(outage::front_outage_active(&base, SystemTime::now()), "{fault}");
-        assert_eq!(before.lines().count(), 3, "{fault}: {before}");
         run("1");
+        set_mode(&base, 0o700);
+        assert!(!base.join(outage::FRONT_OUTAGE).exists(), "{fault}");
+        assert_eq!(before.lines().count(), 3, "{fault}: {before}");
         assert_eq!(std::fs::read_to_string(&log).unwrap(), before, "{fault}");
     }
 }
@@ -1657,7 +1661,8 @@ fn a_front_outage_marker_holds_for_its_window() {
     outage::note_front_outage(tmp.path());
     assert!(outage::front_outage_active(tmp.path(), now));
     assert!(!outage::front_outage_active(tmp.path(), now + Duration::from_secs(3600)));
-    assert_eq!(mode(&tmp.path().join("outage-until")), 0o600);
+    assert!(!outage::front_outage_active(&tmp.path().join("other-publication"), now));
+    assert_eq!(mode(&outage::front_outage_path(tmp.path())), 0o600);
 }
 
 /// The canary's refs (fleet-gitops#276) parse, and an `ssm://` read always

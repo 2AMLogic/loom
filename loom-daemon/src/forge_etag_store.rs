@@ -234,7 +234,8 @@ pub(crate) use deferrable::{ReadShed, TickDeadlineReached};
 pub(crate) struct ConditionalRead {
     pub(crate) caller: &'static str,
     pub(crate) op: crate::forge_call_stats::ForgeOp,
-    /// The read's deadline; `None` = [`FETCH_TIMEOUT`].
+    /// Time budget for the conditional read across all credential attempts.
+    /// `None` uses [`FETCH_TIMEOUT`].
     pub(crate) timeout: Option<std::time::Duration>,
     /// The URL names ONE item (`issues/{n}`, `pulls/{n}`): a reader `404`
     /// backed by recent coverage evidence for the same repo and endpoint
@@ -477,7 +478,7 @@ fn run_fetch_with(
         Ok(_) => {
             return Err(anyhow::Error::new(FetchTimedOut {
                 url: url.to_string(),
-                secs: timeout.as_secs(),
+                timeout,
             }))
         }
         Err(e) => return Err(e).with_context(|| format!("failed to invoke {}", gh_bin.display())),
@@ -574,18 +575,17 @@ pub(crate) fn host_scope(target: &Target) -> String {
         .unwrap_or_else(|| "github.com".to_string())
 }
 
-/// A conditional read whose `gh` run hit its deadline. Typed so a gateway
-/// attempt's timeout reaches the rerun/withdrawal decision instead of
-/// propagating as an ordinary error.
+/// A conditional read that ran out of time. An attempted gateway call
+/// returning this error counts toward the withdrawal threshold.
 #[derive(Debug)]
 pub(crate) struct FetchTimedOut {
     url: String,
-    secs: u64,
+    timeout: std::time::Duration,
 }
 
 impl std::fmt::Display for FetchTimedOut {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "gh api {} timed out after {}s", self.url, self.secs)
+        write!(f, "gh api {} timed out after {:?}", self.url, self.timeout)
     }
 }
 

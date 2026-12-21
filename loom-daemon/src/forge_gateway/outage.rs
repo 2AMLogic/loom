@@ -16,7 +16,7 @@
 //!   fault (a `500 misconfigured`, a Worker crash) is still served.
 //! - **Withdraw** ([`Fault::Withdraw`], App-wide for
 //!   [`crate::forge_read_pool::DEFAULT_WITHDRAWAL`], and the front's
-//!   `outage-until`): only on evidence the gateway itself gives (see
+//!   persisted hold): only on evidence the gateway itself gives (see
 //!   [`is_outage`]). A `5xx` GitHub returns through the relay never takes
 //!   the gateway out.
 //!
@@ -40,7 +40,7 @@
 //! watch once the keys are gone: `forge.read.shed` and the `o=shed` rows,
 //! per host and cause.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::GATEWAY_APP_ID;
@@ -60,8 +60,7 @@ const TRANSPORT_MARKERS: &[&str] = &[
     "network is unreachable",
 ];
 
-/// The marker the agent front leaves beside the profiles: no front routes
-/// through the gateway until the epoch second it holds.
+/// The marker older fronts wrote beside the profiles.
 pub(super) const FRONT_OUTAGE: &str = "outage-until";
 
 /// The status `gh` printed as `HTTP <nnn>` on stderr, if any.
@@ -132,7 +131,7 @@ fn is_gateway_body(stdout: &str) -> bool {
 pub enum Fault {
     /// An answer: the chain's usual rules apply.
     None,
-    /// Run it once more on the readers, then the writer.
+    /// Run it once more on the readers.
     Rerun,
     /// Rerun, and withdraw the gateway: it signalled the fault itself.
     Withdraw,
@@ -250,7 +249,7 @@ pub fn note_answered() {
 }
 
 /// Withdraw the gateway App-wide for the default window, recording a front
-/// or CLI outage beside its adopted profiles for subsequent processes too.
+/// or CLI outage in writable cache state for subsequent processes too.
 /// A test build records the in-memory call on its own thread instead of
 /// touching the process-wide table, so parallel tests cannot share it.
 pub fn withdraw_for_outage(why: &str) {
@@ -287,12 +286,35 @@ fn withdraw_globally(why: &str) {
     );
 }
 
-/// The front's half: remember an outage beside the profiles so the next
-/// agent calls go direct at once instead of each paying a failed attempt.
-pub fn note_front_outage(base: &Path) {
+/// The fronts and tools in a private seat or contained worker share a
+/// writable cache. Key the hold by the adopted publication so a worker
+/// using another gateway has its own hold. The publication can be read-only.
+pub(super) fn front_outage_path(base: &Path) -> PathBuf {
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(dirs::cache_dir)
+        .unwrap_or_else(crate::forge_etag_store::host_tmp_base);
+    crate::forge_etag_store::entry_path_with_prefix(
+        &cache.join("loom-gateway-outages"),
+        "hold-",
+        &base.to_string_lossy(),
+    )
+}
+
+/// Record a hold for future front and CLI processes.
+pub(super) fn note_front_outage(base: &Path) {
+    let path = front_outage_path(base);
+    let Some(dir) = path.parent() else { return };
+    if !crate::forge_etag_store::private_dir(dir, true) {
+        log::warn!("forge_gateway: cannot use outage cache {}", dir.display());
+        return;
+    }
     let until = SystemTime::now() + crate::forge_read_pool::DEFAULT_WITHDRAWAL;
     let secs = until.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let _ = super::publish::write_private(&base.join(FRONT_OUTAGE), secs.to_string().as_bytes());
+    if let Err(e) = super::publish::write_private(&path, secs.to_string().as_bytes()) {
+        log::warn!("forge_gateway: cannot record outage in {}: {e}", dir.display());
+    }
 }
 
 /// When a front-recorded outage ends, if one holds at `now`: the gateway is
@@ -300,11 +322,24 @@ pub fn note_front_outage(base: &Path) {
 /// for it (#17514).
 #[must_use]
 pub fn front_outage_until(base: &Path, now: SystemTime) -> Option<SystemTime> {
-    std::fs::read_to_string(base.join(FRONT_OUTAGE))
+    let path = front_outage_path(base);
+    let local = path
+        .parent()
+        .filter(|dir| crate::forge_etag_store::private_dir(dir, false))
+        .and_then(|_| read_outage_until(&path));
+    local
+        .max(read_outage_until(&base.join(FRONT_OUTAGE)))
+        .filter(|until| *until > now)
+}
+
+fn read_outage_until(path: &Path) -> Option<SystemTime> {
+    if !super::publish::private_file(path) {
+        return None;
+    }
+    std::fs::read_to_string(path)
         .ok()
         .and_then(|t| t.trim().parse::<u64>().ok())
-        .map(|until| UNIX_EPOCH + Duration::from_secs(until))
-        .filter(|until| *until > now)
+        .and_then(|until| UNIX_EPOCH.checked_add(Duration::from_secs(until)))
 }
 
 /// Whether a front-recorded outage is still in force at `now`.

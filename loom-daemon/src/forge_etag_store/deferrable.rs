@@ -22,11 +22,14 @@
 //!    writer: it is the only credential there is.
 
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use anyhow::Result;
 
-use super::{reader_failure, run_fetch_with, ConditionalRead, FetchResult, Target};
+use super::{
+    reader_failure, run_fetch_with, ConditionalRead, FetchResult, FetchTimedOut, Target,
+    FETCH_TIMEOUT,
+};
 use crate::forge_bucket_book::Resource;
 use crate::forge_identity::{served, Failure, IdentityRole, RouteDecision, RouteRequest};
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation, ShedWhy};
@@ -85,9 +88,22 @@ pub(super) fn fetch(
     etag: Option<&str>,
     route: &dyn Fn(&RouteRequest<'_>) -> RouteDecision,
 ) -> Result<FetchResult> {
+    let started = Instant::now();
+    let budget = site.timeout.unwrap_or(FETCH_TIMEOUT);
+    let attempt = || -> Result<ConditionalRead> {
+        let left = budget.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Err(FetchTimedOut {
+                url: url.to_string(),
+                timeout: budget,
+            }
+            .into());
+        }
+        Ok(site.within(Some(left)))
+    };
     let on_writer = || {
         run_fetch_with(
-            site,
+            attempt()?,
             gh_bin,
             cwd,
             target,
@@ -103,7 +119,7 @@ pub(super) fn fetch(
         // #12312: the fleet `gh` tier. Its own config dir, no token variable,
         // no reader router: a host with nothing logged in there fails closed.
         return run_fetch_with(
-            site,
+            attempt()?,
             gh_bin,
             cwd,
             target,
@@ -174,8 +190,10 @@ pub(super) fn fetch(
             RouteDecision::NoPool => return on_writer(),
         };
         let bucket = crate::forge_identity::reader_bucket(&app_id, repo);
+        // Check before launching so a page with no time left cannot start
+        // another request or count an unattempted gateway call as a fault.
         let first = match run_fetch_with(
-            site,
+            attempt()?,
             gh_bin,
             cwd,
             target,
@@ -191,7 +209,7 @@ pub(super) fn fetch(
             // it is a `Rerun` fault, counted toward withdrawal (#12074).
             Err(e)
                 if app_id == crate::forge_gateway::GATEWAY_APP_ID
-                    && e.downcast_ref::<super::FetchTimedOut>().is_some() =>
+                    && e.downcast_ref::<FetchTimedOut>().is_some() =>
             {
                 if crate::forge_gateway::outage::escalate(
                     crate::forge_gateway::outage::Fault::Rerun,

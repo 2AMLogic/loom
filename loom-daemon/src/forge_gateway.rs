@@ -418,7 +418,7 @@ pub fn enable_front(next_gh: &Path) {
 /// arguments ([`enable_cli_reads`]). A recorded outage does not un-adopt the
 /// base: on a host with no reader pool it is what keeps a withdrawn gateway
 /// shedding instead of reading on the writer (#17514, [`route_read`]).
-/// A gateway outage it hits is recorded beside the profiles
+/// A gateway outage it hits is recorded in the worker's cache
 /// ([`note_outage_from_front`]).
 pub fn enable_cli() {
     if DAEMON.get().is_some() {
@@ -530,11 +530,8 @@ pub fn adopted() -> bool {
 }
 
 /// After a read chain withdrew the gateway for an outage in a non-daemon
-/// process (the agent front's facade reads, a CLI): record it beside the
-/// profiles, as the front's own passthrough does
-/// ([`outage::note_front_outage`]), so the next process (a timer's next
-/// `labels` run) skips the gateway for the window instead of retrying it
-/// once per owner. A no-op in the daemon and with no adopted base.
+/// process, record it in the worker's cache so the next process skips the
+/// gateway for the window. A no-op in the daemon and with no adopted base.
 fn note_outage_from_front() {
     if DAEMON.get().is_some() {
         return;
