@@ -69,8 +69,8 @@
 //! With `forge.gateway` unset, nothing is published, an existing
 //! `.loom/gh-config-gateway/` is removed on the next pass, agents are not told
 //! about it, and [`route_read`] is exactly [`crate::forge_identity::route_read`].
-//! Below gh 2.100.0 the same holds (logged once): `api_host` would be
-//! ignored and the gateway key sent to `api.github.com`.
+//! A failed version probe or gh below 2.100.0 disables gateway credentials.
+//! The configured owners still require a reader or shed until a probe succeeds.
 //!
 //! The fleet store ([`crate::fleet_store`]) never *depends* on the gateway
 //! (2am#15098, which replaced "never uses"): its cacheable reads (`fleet.json`
@@ -112,7 +112,7 @@ pub mod session;
 pub(crate) use publish::probe_gh_version as publish_probe_gh_version;
 pub use publish::{
     gateway_hosts_yaml, parse_gh_version, profile_api_host, publish_profile, refresh, safe_base,
-    spawn_refresh, teardown, Deps, GhVersion, PassOutcome, Refresher, GATEWAY_CONFIG_YAML,
+    teardown, DaemonPublisher, Deps, GhVersion, PassOutcome, Refresher, GATEWAY_CONFIG_YAML,
     MIN_GH_VERSION,
 };
 
@@ -366,18 +366,39 @@ pub struct Active {
     configured_owners: BTreeSet<String>,
 }
 
+impl Active {
+    fn configured(base: PathBuf, cfg: &GatewayConfig) -> Self {
+        Self {
+            base,
+            configured_owners: cfg.key_refs.keys().cloned().collect(),
+            owners: BTreeSet::new(),
+        }
+    }
+}
+
 /// `Some` once this process runs the refresh loop (the daemon): from then on
 /// only what it published routes, whatever the environment says.
 static DAEMON: OnceLock<RwLock<Option<Active>>> = OnceLock::new();
 
-/// The base directory a non-daemon process adopted from its environment
-/// ([`enable_front`], [`enable_cli`]): a [`publish::safe_base`] whose marker
-/// names the `gh` that will run ([`adopted_base`]). Held through a recorded
-/// outage too, so the router can tell a *withdrawn* gateway from none at all
-/// (#17514): with no reader pool behind it, the first sheds a read and only
-/// the second is "no pool", which reads on the writer. The daemon uses
-/// its own published set.
-static FRONT: OnceLock<Option<PathBuf>> = OnceLock::new();
+/// A front adopts the published policy independently of permission to use a
+/// credential. A missing or revoked `gh-ok` disables every profile, even for
+/// a process that adopted the base before a failed refresh.
+#[derive(Debug)]
+struct Front {
+    base: PathBuf,
+    gh: Option<PathBuf>,
+    foreign_version_ok: OnceLock<bool>,
+}
+
+impl Front {
+    fn profiles_usable(&self) -> bool {
+        self.gh
+            .as_deref()
+            .is_some_and(|gh| publish::gh_marker_matches(&self.base, gh, &self.foreign_version_ok))
+    }
+}
+
+static FRONT: OnceLock<Option<Front>> = OnceLock::new();
 
 fn set_active(active: Option<Active>) {
     let lock = DAEMON.get_or_init(|| RwLock::new(None));
@@ -393,11 +414,10 @@ pub fn active() -> Option<Active> {
 }
 
 /// The front's half: adopt [`DIR_ENV`] once per process, when it names a
-/// base whose marker names the `gh` this front execs (`next_gh`), the one
-/// the daemon version-checked. A recorded outage does not un-adopt it: the
-/// base is what tells a withdrawn gateway from none ([`route_read`]).
+/// trusted publication. Only the version-checked `next_gh` may use its profiles.
+/// The owner policy remains in effect during an outage ([`route_read`]).
 pub fn enable_front(next_gh: &Path) {
-    let _ = FRONT.set(adopted_base(std::env::var_os(DIR_ENV), next_gh));
+    let _ = FRONT.set(adopted_base(std::env::var_os(DIR_ENV), Some(next_gh.to_owned())));
 }
 
 /// A CLI subcommand's half (2AMLogic/2am#4367 P4): a `loom-daemon
@@ -406,9 +426,8 @@ pub fn enable_front(next_gh: &Path) {
 /// `check-stale-blocked`, …, #12389) is neither the daemon nor the agent
 /// front, so without this its reads never see the gateway and go to
 /// whatever `GH_CONFIG_DIR` it inherited — the writer. It
-/// honours [`DIR_ENV`] on the front's terms: only when the `gh` that will
-/// finally run is the one the daemon version-checked, from a checked base
-/// ([`publish::safe_base`]). Inside an
+/// honours the owner policy in a trusted [`DIR_ENV`] ([`publish::safe_base`]).
+/// A credential requires a version-checked executable. Inside an
 /// agent session the facade's `gh` is the front itself, which execs the
 /// next `gh` on `PATH`, so that one is checked ([`cli_base_with`]). The
 /// variable names a directory, never a key. A no-op in the daemon, whose own
@@ -483,7 +502,9 @@ pub(crate) fn cli_read_route_required() -> bool {
 /// facade will run it), outside a front outage at `now`.
 #[cfg(test)]
 fn cli_base(dir_env: Option<OsString>, program: &str, now: SystemTime) -> Option<PathBuf> {
-    cli_base_with(dir_env, program, &|| None).filter(|base| !outage::front_outage_active(base, now))
+    cli_base_with(dir_env, program, &|| None)
+        .filter(|front| front.profiles_usable() && !outage::front_outage_active(&front.base, now))
+        .map(|front| front.base)
 }
 
 /// [`adopted_base`] with the front's `next_gh` lookup injected: when `program`
@@ -494,26 +515,31 @@ fn cli_base_with(
     dir_env: Option<OsString>,
     program: &str,
     next_gh: &dyn Fn() -> Option<PathBuf>,
-) -> Option<PathBuf> {
-    let gh = publish::canonical_program(program)?;
-    let gh = if gh.file_name() == Some(std::ffi::OsStr::new("loom-daemon")) {
-        next_gh()?
-    } else {
-        gh
-    };
-    adopted_base(dir_env, &gh)
+) -> Option<Front> {
+    let gh = publish::canonical_program(program).and_then(|gh| {
+        if gh.file_name() == Some(std::ffi::OsStr::new("loom-daemon")) {
+            next_gh()
+        } else {
+            Some(gh)
+        }
+    });
+    adopted_base(dir_env, gh)
 }
 
-/// The base directory a non-daemon process adopts from [`DIR_ENV`]: its
-/// value, when set, a [`publish::safe_base`] whose marker names `gh`. A
-/// recorded outage is not checked here — the adopted base is what tells a
-/// withdrawn gateway from none (#17514).
-fn adopted_base(dir_env: Option<OsString>, gh: &Path) -> Option<PathBuf> {
-    dir_env
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .filter(|base| publish::safe_base(base))
-        .filter(|base| publish::gh_marker_matches(base, gh))
+/// A legacy publication proves its identity with the executable marker. A
+/// private owner policy also applies while that executable is unavailable.
+fn adopted_base(dir_env: Option<OsString>, gh: Option<PathBuf>) -> Option<Front> {
+    let base = PathBuf::from(dir_env?);
+    if !publish::safe_base(&base) {
+        return None;
+    }
+    let front = Front {
+        base,
+        gh,
+        foreign_version_ok: OnceLock::new(),
+    };
+    (publish::private_file(&front.base.join(publish::CONFIGURED_OWNERS)) || front.profiles_usable())
+        .then_some(front)
 }
 
 /// Whether this non-daemon process adopted a gateway base, a recorded
@@ -526,7 +552,7 @@ pub fn adopted() -> bool {
         && FRONT
             .get()
             .and_then(Option::as_ref)
-            .is_some_and(|base| base.is_dir())
+            .is_some_and(|front| front.base.is_dir())
 }
 
 /// After a read chain withdrew the gateway for an outage in a non-daemon
@@ -536,8 +562,8 @@ fn note_outage_from_front() {
     if DAEMON.get().is_some() {
         return;
     }
-    if let Some(Some(base)) = FRONT.get() {
-        outage::note_front_outage(base);
+    if let Some(Some(front)) = FRONT.get() {
+        outage::note_front_outage(&front.base);
     }
 }
 
@@ -549,7 +575,13 @@ fn note_outage_from_front() {
 pub fn any_live() -> bool {
     match DAEMON.get() {
         Some(_) => active().is_some_and(|a| !a.owners.is_empty()),
-        None => adopted() && front_outage_until(SystemTime::now()).is_none(),
+        None => {
+            FRONT
+                .get()
+                .and_then(Option::as_ref)
+                .is_some_and(Front::profiles_usable)
+                && front_outage_until(SystemTime::now()).is_none()
+        }
     }
 }
 
@@ -597,15 +629,15 @@ pub(crate) fn profile_status(owner: &str) -> ProfileStatus {
             ProfileStatus::Unavailable
         };
     }
-    let Some(base) = FRONT.get().and_then(Option::as_ref) else {
+    let Some(front) = FRONT.get().and_then(Option::as_ref) else {
         return ProfileStatus::Unconfigured;
     };
-    let configured = publish::owner_configured(base, &owner);
+    let configured = publish::owner_configured(&front.base, &owner);
     if configured == Some(false) {
         return ProfileStatus::Unconfigured;
     }
-    let dir = base.join(owner);
-    if publish::safe_profile(&dir) {
+    let dir = front.base.join(owner);
+    if front.profiles_usable() && publish::safe_profile(&dir) {
         ProfileStatus::Published(dir)
     } else if configured == Some(true) {
         ProfileStatus::Unavailable
@@ -618,7 +650,7 @@ fn front_outage_until(now: SystemTime) -> Option<SystemTime> {
     if DAEMON.get().is_some() {
         return None;
     }
-    outage::front_outage_until(FRONT.get()?.as_ref()?, now)
+    outage::front_outage_until(&FRONT.get()?.as_ref()?.base, now)
 }
 
 /// The variables an agent session gets: `GH_NO_UPDATE_NOTIFIER=1` always,

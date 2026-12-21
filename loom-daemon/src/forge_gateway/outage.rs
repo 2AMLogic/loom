@@ -29,9 +29,12 @@
 //! the next read tries it again. A shed is a deferral — "no answer", never a
 //! negative one — which every chain already handles, so a relayed `5xx` shed
 //! is safer than the same `5xx` relayed as an answer. The
-//! consecutive-rerun withdrawal ([`RERUNS_BEFORE_WITHDRAW`]) stays too: it is
-//! what keeps a hung gateway from charging every read its full timeout on a
-//! host with nothing behind it. Its cost changes from a detour to the
+//! consecutive-rerun withdrawal ([`RERUNS_BEFORE_WITHDRAW`]) counts attempts
+//! within one process. Long-lived read chains withdraw after three consecutive
+//! reruns. Separate one-shot fronts (such as `gh pr diff`) can each try a
+//! relayed 5xx. A gateway-signalled outage withdraws on the first attempt;
+//! subsequent fronts sharing the outage cache honor the recorded deadline.
+//! The cost of withdrawal changes from a detour to the
 //! readers to a shed for the window. On this fleet the fallback was 7.6 % of
 //! the read spans over the 24 h to 2026-12-21T04:32:45Z (38,407 direct
 //! against 466,619 through the gateway; up to 25 % of one host's reads in an

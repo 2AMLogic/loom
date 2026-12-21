@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -124,7 +124,14 @@ pub(crate) fn probe_gh_version(gh: &Path, base: &Path) -> Option<GhVersion> {
 /// When the recorded path *does* exist, only an exact canonical match passes,
 /// so a second, unverified `gh` on the same host is still rejected.
 #[must_use]
-pub fn gh_marker_matches(base: &Path, gh: &Path) -> bool {
+pub(super) fn gh_marker_matches(
+    base: &Path,
+    gh: &Path,
+    foreign_version_ok: &OnceLock<bool>,
+) -> bool {
+    if !private_file(&base.join(GH_MARKER)) {
+        return false;
+    }
     let Ok(recorded) = std::fs::read_to_string(base.join(GH_MARKER)) else {
         return false;
     };
@@ -139,7 +146,8 @@ pub fn gh_marker_matches(base: &Path, gh: &Path) -> bool {
         return true;
     }
     !Path::new(recorded).exists()
-        && probe_gh_version(&canon, base).is_some_and(|v| v >= MIN_GH_VERSION)
+        && *foreign_version_ok
+            .get_or_init(|| probe_gh_version(&canon, base).is_some_and(|v| v >= MIN_GH_VERSION))
 }
 
 /// Whether `path` is a real (non-symlink) directory owned by a trusted uid
@@ -174,8 +182,9 @@ fn owned_and_closed(path: &Path, dir: bool) -> bool {
 
 /// Whether a consumer other than the daemon may trust `base` (the value of
 /// `LOOM_GH_GATEWAY_DIR`): the shape the daemon publishes ([`base_dir`]),
-/// and a base directory it alone could have written, whose `gh-ok` marker
-/// and legacy outage file (when present) are private regular files.
+/// and a base directory it alone could have written. A private owner policy
+/// can stand alone while no `gh` has passed validation. A legacy publication
+/// requires its private `gh-ok` marker. Neither accepts an unsafe marker.
 /// The front and a CLI subcommand share this one check.
 #[must_use]
 pub fn safe_base(base: &Path) -> bool {
@@ -184,13 +193,20 @@ pub fn safe_base(base: &Path) -> bool {
         Err(e) => e.kind() == std::io::ErrorKind::NotFound,
         Ok(_) => private_file(&outage),
     };
+    let marker = base.join(GH_MARKER);
+    let marker_ok = match std::fs::symlink_metadata(&marker) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            private_file(&base.join(CONFIGURED_OWNERS))
+        }
+        _ => private_file(&marker),
+    };
     base.file_name().is_some_and(|n| n == super::DIR_NAME)
         && base
             .parent()
             .and_then(Path::file_name)
             .is_some_and(|n| n == ".loom")
         && private_dir(base)
-        && private_file(&base.join(GH_MARKER))
+        && marker_ok
         && outage_ok
 }
 
@@ -221,7 +237,7 @@ pub fn safe_profile(dir: &Path) -> bool {
 pub enum PassOutcome {
     /// `forge.gateway` is unset (or unusable): nothing is published.
     Off,
-    /// `gh` is missing or below [`MIN_GH_VERSION`]: nothing is published.
+    /// `gh` is missing or below [`MIN_GH_VERSION`]: no gateway credential is published.
     GhTooOld(Option<GhVersion>),
     /// Profiles (re)written for `owners`; `failed` could not be.
     Published {
@@ -301,76 +317,75 @@ impl Refresher {
         }
         self.fingerprint = Some(fp);
         self.at = Some(now);
-        if let Err(e) = ensure_private_dir(&base) {
-            self.log_once(format!("cannot create {}: {e}", base.display()), |m| {
-                log::warn!("forge_gateway: {m}; the gateway stays off — 2am#4367");
-            });
-            self.off(&base);
-            return PassOutcome::Off;
+        let mut active = Active::configured(base, &cfg);
+        active.owners = self
+            .published
+            .intersection(&active.configured_owners)
+            .cloned()
+            .collect();
+        if let Err(e) = install_owner_policy(&active, &cfg) {
+            return self.publication_failed(active, &e);
         }
-        let gh = deps.gh(&base);
+        let gh = deps.gh(&active.base);
         let seen = gh.as_ref().map(|(_, v)| *v);
         let Some((gh_path, version)) = gh.filter(|(_, v)| *v >= MIN_GH_VERSION) else {
             let shown = seen.map_or_else(|| "unknown".to_string(), |v| v.to_string());
             self.log_once(format!("gh {shown}"), |_| {
                 log::warn!(
                     "forge_gateway: forge.gateway is set but gh is {shown}, below \
-                     {MIN_GH_VERSION} (older gh ignores api_host); this host keeps today's read \
-                     routing until gh is upgraded — 2am#4367"
+                     {MIN_GH_VERSION} (older gh ignores api_host); configured owners use readers or shed \
+                     until gh passes validation — 2am#4367"
                 );
             });
-            self.off(&base);
-            // Re-checked at the next republish, not every minute.
-            self.fingerprint = Some(cfg.fingerprint());
-            self.at = Some(now);
+            self.withdraw_profiles(active);
             return PassOutcome::GhTooOld(seen);
         };
-        self.publish_all(&base, &cfg, &gh_path, version, deps)
+        if let Err(e) = publish_gh_marker(&active.base, &gh_path) {
+            return self.publication_failed(active, &e);
+        }
+        self.publish_all(active, &cfg, &gh_path, version, deps)
+    }
+
+    /// Keep the configured policy in both views when there is no credential
+    /// we can offer. Revoke the executable marker before cleaning up profiles.
+    fn withdraw_profiles(&mut self, mut active: Active) {
+        self.published.clear();
+        active.owners.clear();
+        let base = active.base.clone();
+        set_active(Some(active));
+        if private_dir(&base) {
+            if let Err(e) = revoke_gh_marker(&base) {
+                log::warn!("forge_gateway: cannot revoke the gh marker in {}: {e}", base.display());
+            }
+            remove_strays(&base, &self.published);
+        }
+    }
+
+    fn publication_failed(&mut self, active: Active, e: &std::io::Error) -> PassOutcome {
+        self.log_once(
+            format!("cannot publish gateway policy in {}: {e}", active.base.display()),
+            |m| {
+                log::warn!("forge_gateway: {m}");
+            },
+        );
+        self.at = None;
+        let failed = active.configured_owners.iter().cloned().collect();
+        self.withdraw_profiles(active);
+        PassOutcome::Published {
+            owners: Vec::new(),
+            failed,
+        }
     }
 
     fn publish_all(
         &mut self,
-        base: &Path,
+        mut active: Active,
         cfg: &GatewayConfig,
         gh_path: &Path,
         version: GhVersion,
         deps: &dyn Deps,
     ) -> PassOutcome {
-        let configured_owners: BTreeSet<String> = cfg.key_refs.keys().cloned().collect();
-        // Publish both views before the first lookup can remove a previously
-        // usable profile. Hold the daemon state lock only while stamping the
-        // markers, so a spawned session cannot observe a new active base
-        // before it has the policy and gh marker needed to adopt it.
-        let lock = super::DAEMON.get_or_init(|| RwLock::new(None));
-        let markers = lock
-            .write()
-            .map_err(|_| std::io::Error::other("gateway state lock poisoned"))
-            .and_then(|mut active| {
-                let markers = publish_markers(base, cfg, gh_path);
-                *active = Some(Active {
-                    base: base.to_path_buf(),
-                    owners: self
-                        .published
-                        .intersection(&configured_owners)
-                        .cloned()
-                        .collect(),
-                    configured_owners: configured_owners.clone(),
-                });
-                markers
-            });
-        if let Err(e) = markers {
-            // No profiles were touched. Retry the policy publication on the
-            // next pass before changing the previously published profiles.
-            self.log_once(format!("cannot publish gateway policy: {e}"), |m| {
-                log::warn!("forge_gateway: {m}");
-            });
-            self.at = None;
-            return PassOutcome::Published {
-                owners: Vec::new(),
-                failed: configured_owners.into_iter().collect(),
-            };
-        }
-        let wrote = write_all(base, cfg, deps);
+        let wrote = write_all(&active.base, cfg, deps);
         for (owner, why) in &wrote.failed {
             self.log_once(format!("{owner}: {why}"), |m| {
                 log::warn!(
@@ -401,11 +416,8 @@ impl Refresher {
             );
         }
         self.published = set.clone();
-        set_active(Some(Active {
-            base: base.to_path_buf(),
-            owners: set,
-            configured_owners,
-        }));
+        active.owners = set;
+        set_active(Some(active));
         PassOutcome::Published { owners, failed }
     }
 
@@ -417,20 +429,44 @@ impl Refresher {
     }
 }
 
+/// Install policy before a session can inherit the base. Only local marker
+/// writes hold the lock. Version probes and key lookups happen outside it.
+fn install_owner_policy(active: &Active, cfg: &GatewayConfig) -> std::io::Result<()> {
+    let mut guard = super::DAEMON
+        .get_or_init(|| RwLock::new(None))
+        .write()
+        .map_err(|_| std::io::Error::other("gateway state lock poisoned"))?;
+    *guard = Some(active.clone());
+    ensure_private_dir(&active.base)?;
+    publish_policy(&active.base, cfg)?;
+    if active.owners.is_empty() {
+        // On cold boot even a marker left by the last daemon must be
+        // revalidated before a child can use any remaining credential.
+        revoke_gh_marker(&active.base)?;
+    }
+    Ok(())
+}
+
+fn revoke_gh_marker(base: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(base.join(GH_MARKER)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 /// Publish the routing policy before changing any profile, even if all key
 /// lookups will fail. A new front can adopt the base throughout the refresh.
-pub(super) fn publish_markers(
-    base: &Path,
-    cfg: &GatewayConfig,
-    gh_path: &Path,
-) -> std::io::Result<()> {
+pub(super) fn publish_policy(base: &Path, cfg: &GatewayConfig) -> std::io::Result<()> {
     let configured = cfg
         .key_refs
         .keys()
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join("\n");
-    write_private(&base.join(CONFIGURED_OWNERS), configured.as_bytes())?;
+    write_private(&base.join(CONFIGURED_OWNERS), configured.as_bytes())
+}
+
+pub(super) fn publish_gh_marker(base: &Path, gh_path: &Path) -> std::io::Result<()> {
     write_private(&base.join(GH_MARKER), gh_path.to_string_lossy().as_bytes())
 }
 
@@ -562,21 +598,53 @@ pub fn refresh(state: &mut Refresher, ws: &Path) -> PassOutcome {
     state.pass(ws, Instant::now())
 }
 
-/// Run [`refresh`] every [`CHECK_INTERVAL`] for the daemon's workspace. From
-/// the first call on, only what this loop published routes in this process.
-pub fn spawn_refresh(workspace_root: PathBuf) {
-    set_active(None);
-    tokio::spawn(async move {
-        let mut state = Refresher::default();
-        loop {
-            let ws = workspace_root.clone();
-            state = tokio::task::spawn_blocking(move || {
-                let _ = refresh(&mut state, &ws);
-                state
-            })
-            .await
-            .unwrap_or_default();
-            tokio::time::sleep(CHECK_INTERVAL).await;
+/// One publisher for the daemon's startup store read and subsequent refreshes.
+/// A startup pass can outlive its time budget. Its publication must finish
+/// before a periodic pass updates the same credentials and markers.
+#[derive(Clone)]
+pub struct DaemonPublisher {
+    workspace: PathBuf,
+    state: Arc<Mutex<Refresher>>,
+}
+
+impl DaemonPublisher {
+    #[must_use]
+    pub fn new(workspace: &Path) -> Self {
+        let effective = crate::config_resolver::resolve_effective_config(workspace);
+        let (config, _) = parse(&effective);
+        if let Some(cfg) = config {
+            let active = Active::configured(base_dir(workspace), &cfg);
+            if let Err(e) = install_owner_policy(&active, &cfg) {
+                log::warn!(
+                    "forge_gateway: cannot publish initial policy in {}: {e}",
+                    active.base.display()
+                );
+            }
+        } else {
+            set_active(None);
         }
-    });
+        Self {
+            workspace: workspace.to_owned(),
+            state: Arc::default(),
+        }
+    }
+
+    pub(crate) fn refresh(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        refresh(&mut state, &self.workspace);
+    }
+
+    /// Re-read the just-rendered fleet configuration, then check every minute.
+    pub fn spawn_refresh(self) {
+        tokio::spawn(async move {
+            loop {
+                let publisher = self.clone();
+                let _ = tokio::task::spawn_blocking(move || publisher.refresh()).await;
+                tokio::time::sleep(CHECK_INTERVAL).await;
+            }
+        });
+    }
 }

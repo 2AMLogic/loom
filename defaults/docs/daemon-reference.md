@@ -9215,10 +9215,11 @@ flips spend. A read never goes to it, whatever its class or cause:
   configured, another forge, a target with no repo) has no reader to be out of
   budget; its reads run on the only credential it has, pinned the same way.
   A gateway configured for the repo's owner is a pool (#17514): with no
-  reader behind it, a withdrawal or missing profile after a failed key refresh
-  sheds the read. The configured-owner policy is published before refreshing
-  profiles. Fronts and CLI processes share gateway outage holds in their
-  writable cache, including workers with a read-only profile mount.
+  reader behind it, a withdrawal, failed key lookup, or failed `gh` version
+  check sheds the read. The daemon establishes this policy before its first
+  fleet-store fetch. A verified executable is required to use a profile.
+  Fronts and CLI processes share gateway outage holds in their writable
+  cache, including workers with a read-only profile mount.
 - **Guard.** `tests/writer_read_guard.rs` fails the build if a retired fallback
   name reappears, a new file pins a read to the writer without being listed,
   a daemon read builder stops marking its reads `reader_only()`, a

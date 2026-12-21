@@ -450,8 +450,9 @@ fn an_old_gh_publishes_nothing_and_removes_what_was_there_child() {
         let out = r.pass_with(ws, &cfg(&[("gwt-old", "file:/k/a")]), Instant::now(), &fake);
         assert_eq!(out, PassOutcome::GhTooOld(gh));
         assert_eq!(*fake.reads.borrow(), 0, "no key is read for a gh that would leak it");
-        assert!(!base_dir(ws).exists());
-        assert_eq!(profile_for("gwt-old"), None);
+        assert!(!stale.exists());
+        assert!(!base_dir(ws).join(publish::GH_MARKER).exists());
+        assert_eq!(profile_status("gwt-old"), ProfileStatus::Unavailable);
     }
 }
 
@@ -850,6 +851,73 @@ fn a_withdrawn_gateway_with_no_reader_pool_sheds_the_read_in_the_daemon_child() 
     teardown(&base_dir(ws));
 }
 
+/// Run the actual fleet startup pass with no reader roster. Each boot gets
+/// its own daemon singletons, home, store cache and stubbed forge.
+#[test]
+fn fleet_startup_reads_follow_the_configured_gateway_policy() {
+    for (configured, key_available, expected) in [
+        (true, false, None),
+        (true, true, Some("gateway")),
+        (false, false, Some("writer")),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(ws.join(".loom")).unwrap();
+        let key = tmp.path().join("fixture-key");
+        if key_available {
+            std::fs::write(&key, KEY).unwrap();
+            set_mode(&key, 0o600);
+        }
+        let mut config = json!({"fleet": {"repo": "Gwt-A/store"}});
+        if configured {
+            config["forge"] =
+                cfg(&[("gwt-a", &format!("file:{}", key.display()))])["forge"].clone();
+        }
+        std::fs::write(ws.join(".loom/config.json"), config.to_string()).unwrap();
+        let gh = tmp.path().join("gh");
+        std::fs::write(
+            &gh,
+            r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 'gh version 2.102.0'; exit 0; fi
+case "$GH_CONFIG_DIR" in
+  */gh-config-gateway/gwt-a) echo gateway ;;
+  *) echo writer ;;
+esac >> "$HOME/calls.log"
+printf 'HTTP/2.0 200 OK\r\n\r\n{}'
+"#,
+        )
+        .unwrap();
+        set_mode(&gh, 0o755);
+        let child = "fleet_startup_reads_child";
+        let mut cmd = gateway_child(child);
+        cmd.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", tmp.path())
+            .env("LOOM_CONFIG_DEFAULTS_FILE", tmp.path().join("defaults.json"))
+            .env("LOOM_GH_BIN", gh)
+            .env("LOOM_HOST_ID", "test-host")
+            .current_dir(&ws);
+        assert_gateway_child(child, &mut cmd);
+        let calls = std::fs::read_to_string(tmp.path().join("calls.log")).unwrap_or_default();
+        if let Some(route) = expected {
+            assert!(!calls.is_empty() && calls.lines().all(|c| c == route), "{route}: {calls:?}");
+        } else {
+            assert!(calls.is_empty(), "startup used a credential: {calls:?}");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "run with an isolated home by fleet_startup_reads_follow_the_configured_gateway_policy"]
+async fn fleet_startup_reads_child() {
+    let workspace = std::env::current_dir().unwrap();
+    let publisher = DaemonPublisher::new(&workspace);
+    let started = crate::fleet_sync::start(&workspace, None, publisher)
+        .await
+        .unwrap();
+    assert_eq!(started.repo, "Gwt-A/store");
+}
+
 #[test]
 fn a_failed_profile_refresh_keeps_the_owners_read_policy_off_the_writer() {
     in_a_child_process(
@@ -970,7 +1038,26 @@ printf 'HTTP/2.0 200 OK\r\n\r\n[]'
     ));
     assert_refresh_read_routes(ws, Some("gateway"));
     check_refresh_child(ws, Some("gateway"));
-    let _ = r.pass_with(ws, &json!({}), recovered + Duration::from_secs(1), &ok());
+    // A failed version probe revokes every credential, even if the key
+    // file and executable are still there. Neither the daemon nor a newly
+    // spawned CLI may spend the writer while waiting for a successful probe.
+    let failed_probe = Fake::new(None);
+    let next = recovered + republish;
+    assert_eq!(r.pass_with(ws, &config, next, &failed_probe), PassOutcome::GhTooOld(None));
+    assert_eq!(*failed_probe.reads.borrow(), 0);
+    assert!(!base_dir(ws).join("gwt-a/hosts.yml").exists());
+    assert!(!base_dir(ws).join(publish::GH_MARKER).exists());
+    // A left-over credential file alone can never authorize an unverified gh.
+    publish_profile(&base_dir(ws).join("gwt-a"), KEY, "gw.example.com").unwrap();
+    assert_refresh_read_routes(ws, None);
+    check_refresh_child(ws, None);
+    assert!(matches!(
+        r.pass_with(ws, &config, next + republish, &ok()),
+        PassOutcome::Published { .. }
+    ));
+    assert_refresh_read_routes(ws, Some("gateway"));
+    check_refresh_child(ws, Some("gateway"));
+    let _ = r.pass_with(ws, &json!({}), next + republish, &ok());
     assert_refresh_read_routes(ws, Some("direct"));
     check_refresh_child(ws, Some("direct"));
 }
@@ -1255,6 +1342,10 @@ fn route_labels_split_gateway_direct_reads_and_the_rest() {
     }
 }
 
+fn matches_marker(base: &Path, gh: &Path) -> bool {
+    publish::gh_marker_matches(base, gh, &OnceLock::new())
+}
+
 #[test]
 fn a_front_routes_only_when_its_gh_is_the_checked_one() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1270,9 +1361,9 @@ fn a_front_routes_only_when_its_gh_is_the_checked_one() {
             .as_bytes(),
     )
     .unwrap();
-    assert!(publish::gh_marker_matches(tmp.path(), &gh));
-    assert!(!publish::gh_marker_matches(tmp.path(), &other));
-    assert!(!publish::gh_marker_matches(&tmp.path().join("none"), &gh));
+    assert!(matches_marker(tmp.path(), &gh));
+    assert!(!matches_marker(tmp.path(), &other));
+    assert!(!matches_marker(&tmp.path().join("none"), &gh));
 }
 
 /// #17271: when a host's `.loom/gh-config-gateway` is bind-mounted into a
@@ -1308,9 +1399,9 @@ exit {status}
     let failed_gh = fake_gh("gh-failed", "2.102.0", 1);
     // Host path does not exist in this container: version probe decides.
     std::fs::write(tmp.path().join("gh-ok"), "/nonexistent-host/opt/homebrew/bin/gh").unwrap();
-    assert!(publish::gh_marker_matches(tmp.path(), &good_gh));
-    assert!(!publish::gh_marker_matches(tmp.path(), &old_gh));
-    assert!(!publish::gh_marker_matches(tmp.path(), &failed_gh));
+    assert!(matches_marker(tmp.path(), &good_gh));
+    assert!(!matches_marker(tmp.path(), &old_gh));
+    assert!(!matches_marker(tmp.path(), &failed_gh));
     // Host path DOES exist: a different binary is still refused even if >= 2.100.0.
     let existing = fake_gh("gh-recorded", "2.102.0", 0);
     std::fs::write(
@@ -1321,8 +1412,8 @@ exit {status}
             .as_bytes(),
     )
     .unwrap();
-    assert!(publish::gh_marker_matches(tmp.path(), &existing));
-    assert!(!publish::gh_marker_matches(tmp.path(), &good_gh));
+    assert!(matches_marker(tmp.path(), &existing));
+    assert!(!matches_marker(tmp.path(), &good_gh));
 }
 
 #[test]
@@ -1410,15 +1501,15 @@ fn a_cli_under_the_front_checks_the_gh_the_front_execs() {
     let via_front = via_front.to_str().unwrap();
 
     let next = || Some(real.clone());
-    assert_eq!(cli_base_with(env.clone(), via_front, &next), Some(base.clone()));
+    assert_eq!(cli_base_with(env.clone(), via_front, &next).map(|f| f.base), Some(base.clone()));
     // Without the front lookup the front itself is checked, and fails.
     assert_eq!(cli_base(env.clone(), via_front, now), None);
     // A front with no `gh` behind it: nothing will answer, nothing routes.
-    assert_eq!(cli_base_with(env.clone(), via_front, &|| None), None);
+    assert!(cli_base_with(env.clone(), via_front, &|| None).is_none());
     // The next `gh` is not the one the daemon checked.
     let other = tmp.path().join("gh-other");
     std::fs::write(&other, "").unwrap();
-    assert_eq!(cli_base_with(env, via_front, &|| Some(other.clone())), None);
+    assert!(cli_base_with(env, via_front, &|| Some(other.clone())).is_none());
 }
 
 fn set_mode(path: &std::path::Path, mode: u32) {
@@ -1455,8 +1546,9 @@ fn a_front_or_cli_refuses_an_untrusted_base_or_profile() {
     let gh = tmp.path().join("gh");
     std::fs::write(&gh, "").unwrap();
     let base = published(tmp.path(), &gh);
-    let env = |b: &std::path::Path| Some(b.to_path_buf().into_os_string());
-    assert_eq!(adopted_base(env(&base), &gh), Some(base.clone()));
+    let adopt =
+        |b: &Path| adopted_base(Some(b.as_os_str().to_owned()), Some(gh.clone())).map(|f| f.base);
+    assert_eq!(adopt(&base), Some(base.clone()));
     assert!(publish::safe_profile(&base.join("acme")));
 
     // A symlink to a valid published dir.
@@ -1464,7 +1556,7 @@ fn a_front_or_cli_refuses_an_untrusted_base_or_profile() {
     std::fs::create_dir_all(link_root.join(".loom")).unwrap();
     let link = link_root.join(".loom").join(DIR_NAME);
     std::os::unix::fs::symlink(&base, &link).unwrap();
-    assert_eq!(adopted_base(env(&link), &gh), None);
+    assert_eq!(adopt(&link), None);
 
     // Not named `.loom/gh-config-gateway`.
     let odd = tmp.path().join("elsewhere");
@@ -1472,17 +1564,17 @@ fn a_front_or_cli_refuses_an_untrusted_base_or_profile() {
     std::fs::create_dir_all(&odd_gw).unwrap();
     set_mode(&odd_gw, 0o700);
     std::fs::copy(base.join("gh-ok"), odd_gw.join("gh-ok")).unwrap();
-    assert_eq!(adopted_base(env(&odd_gw), &gh), None);
+    assert_eq!(adopt(&odd_gw), None);
     let tmp_x = tmp.path().join("x").join(DIR_NAME);
     std::fs::create_dir_all(&tmp_x).unwrap();
     set_mode(&tmp_x, 0o700);
     std::fs::copy(base.join("gh-ok"), tmp_x.join("gh-ok")).unwrap();
-    assert_eq!(adopted_base(env(&tmp_x), &gh), None);
+    assert_eq!(adopt(&tmp_x), None);
 
     // Group- or world-writable base, profile dir or hosts.yml.
     for mode in [0o770, 0o777] {
         set_mode(&base, mode);
-        assert_eq!(adopted_base(env(&base), &gh), None, "base {mode:o}");
+        assert_eq!(adopt(&base), None, "base {mode:o}");
         set_mode(&base, 0o700);
     }
     let profile = base.join("acme");

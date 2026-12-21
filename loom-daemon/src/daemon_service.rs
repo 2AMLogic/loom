@@ -408,8 +408,11 @@ pub(crate) async fn run_daemon() -> Result<()> {
     // the workspace pool, so the hold travels in `Started::hold_note` and is
     // applied there by `fleet_state::wire`. `running`, an unreadable state and
     // an unset `fleet.repo` all carry on untouched.
+    let gateway = loom_daemon::forge_gateway::DaemonPublisher::new(&sweep_workspace);
     let fleet_started =
-        loom_daemon::fleet_sync::start(&sweep_workspace, Some(event_bus.clone())).await;
+        loom_daemon::fleet_sync::start(&sweep_workspace, Some(event_bus.clone()), gateway.clone())
+            .await;
+    gateway.spawn_refresh();
 
     if let (Some(script_path), Some(owner_repo)) = (&github_app_script, &github_app_owner_repo) {
         github_app_refresh::spawn_primary_refresh(
