@@ -173,7 +173,7 @@ tag `vX` (the title and `.loom/install-metadata.json` must both name `X`;
 file, a kept-set file with no upstream counterpart, a missing tag or a failed
 read holds as before (the reason says `tag ... not found upstream` for a tag
 the release source lacks and `tag ... lookup unresolved upstream` for a lookup
-that did not complete, #17470). So does any changed file outside `.loom/`,
+that did not complete, #17470, with a sanitized failure summary). So does any changed file outside `.loom/`,
 `.claude/` and `.agents/skills/`. A merge-gate file (the daemon's `GATE` list: `champion*`,
 `judge*`, `merge-pr.sh`, `merge_pr*`, `verdict*`, comment trust, `config.json`,
 #12945) is byte-checked like any kept-set file: a byte-identical one waives

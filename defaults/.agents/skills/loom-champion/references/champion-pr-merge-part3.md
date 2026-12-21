@@ -653,4 +653,5 @@ Champion reports `tag vX.Y.Z not found upstream` when the release source returns
 list of matching refs that omits the exact tag (#17470). This includes an empty list and a list
 containing only longer tag names with the same prefix. A shed reader (`loom-shed`), a refused
 credential, a transport failure, or an incomplete or malformed listing produces
-`tag vX.Y.Z lookup unresolved upstream: ...`. Both outcomes hold the PR.
+`tag vX.Y.Z lookup unresolved upstream` with a sanitized failure summary,
+such as `HTTP 503` or `incomplete response (more pages)`. Both outcomes hold the PR.

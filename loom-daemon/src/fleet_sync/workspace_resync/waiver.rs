@@ -383,8 +383,49 @@ pub struct File {
     pub status: String,
 }
 
+/// Public summaries of incomplete forge reads. These contain only known
+/// failure categories and numeric protocol details, never diagnostics from
+/// stderr, a gateway header, a decoder's input, or the local environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadFailure {
+    Unavailable,
+    ReaderShed,
+    TimedOut,
+    IncompleteResponse,
+    MorePages,
+    GatewayRefused(u16),
+    Http(u16),
+    InvalidUtf8,
+    InvalidJson { line: usize, column: usize },
+    InvalidRef,
+    RefValidationFailed,
+}
+
+impl std::fmt::Display for ReadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable => f.write_str("forge read unavailable"),
+            Self::ReaderShed => f.write_str("reader unavailable (loom-shed)"),
+            Self::TimedOut => f.write_str("forge read timed out"),
+            Self::IncompleteResponse => f.write_str("incomplete HTTP response"),
+            Self::MorePages => f.write_str("incomplete response (more pages)"),
+            Self::GatewayRefused(status) => {
+                write!(f, "gateway refused the request (HTTP {status})")
+            }
+            Self::Http(status) => write!(f, "HTTP {status}"),
+            Self::InvalidUtf8 => f.write_str("invalid UTF-8 in HTTP response"),
+            Self::InvalidJson { line, column } => {
+                write!(f, "invalid JSON at line {line} column {column}")
+            }
+            Self::InvalidRef => f.write_str("invalid ref in matching refs listing"),
+            Self::RefValidationFailed => f.write_str("cannot validate matching ref"),
+        }
+    }
+}
+
 /// Every read the proof makes. `Err` is any failure to read: the proof treats
-/// it as `NotEligible`.
+/// it as `NotEligible`. String errors are public proof summaries too; sources
+/// must construct them from known categories and safe details.
 pub trait Source {
     /// The PR: title, head SHA, `changed_files`.
     fn pr(&self, number: u32) -> Result<Pr, String>;
@@ -396,8 +437,9 @@ pub trait Source {
     /// a confirmed absence: the upstream answered and has no ref of that
     /// exact name. `Err` is a lookup that did not complete — a shed or
     /// refused reader, a transport failure, or an incomplete or malformed
-    /// listing — and settles nothing either way (#17470).
-    fn tag_exists(&self, kind: Kind, tag: &str) -> Result<bool, String>;
+    /// listing — and settles nothing either way (#17470). Its public reason
+    /// must be constructed from a sanitized failure category.
+    fn tag_exists(&self, kind: Kind, tag: &str) -> Result<bool, ReadFailure>;
     /// Whether `tag` in `kind.upstream()` is a published, non-draft release.
     fn release_published(&self, kind: Kind, tag: &str) -> Result<bool, String>;
     /// The paths pinned in `.loom/resync-ignore` at `sha` in the PR's repo

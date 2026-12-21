@@ -19,7 +19,7 @@ struct Fake {
     heads: RefCell<Vec<String>>,
     base: String,
     meta: Result<String, String>,
-    tag: Result<bool, String>,
+    tag: Result<bool, ReadFailure>,
     files: Result<Vec<File>, String>,
     changed: usize,
     upstream: Vec<(String, String)>,
@@ -115,8 +115,8 @@ impl Source for Fake {
     fn metadata(&self, _: Kind, _: &str) -> Result<String, String> {
         self.meta.clone()
     }
-    fn tag_exists(&self, _: Kind, _: &str) -> Result<bool, String> {
-        self.tag.clone()
+    fn tag_exists(&self, _: Kind, _: &str) -> Result<bool, ReadFailure> {
+        self.tag
     }
     fn release_published(&self, _: Kind, _: &str) -> Result<bool, String> {
         self.release.clone()
@@ -278,7 +278,7 @@ fn every_unreadable_input_fails_closed() {
     f.meta = Err("HTTP 404".to_string());
     assert!(why(&evaluate(&f, 1)).starts_with("install-metadata names 'none'"));
     let mut f = Fake::ok();
-    f.tag = Err("HTTP 500".to_string());
+    f.tag = Err(ReadFailure::Http(500));
     assert_eq!(why(&evaluate(&f, 1)), "tag v1.2.3 lookup unresolved upstream: HTTP 500");
     let mut f = Fake::ok();
     f.tag = Ok(false);
@@ -296,24 +296,23 @@ fn a_confirmed_missing_tag_and_an_unresolved_tag_lookup_hold_with_distinct_reaso
     let mut f = repo_skills();
     f.tag = Ok(false);
     assert_eq!(why(&evaluate(&f, 1)), "tag v1.2.3 not found upstream");
-    for unresolved in [
-        "gh (resync_waiver.tag): deferred: reader budget low until 2026-12-17T08:00:00Z \
-         (loom-shed)",
-        "gh (resync_waiver.tag): gh: Bad credentials (HTTP 401)",
-        "gh: HTTP 502 (https://docs.github.com/rest)",
-        "the reply does not name refs/tags/v1.2.3",
+    for (failure, summary) in [
+        (ReadFailure::ReaderShed, "reader unavailable (loom-shed)"),
+        (ReadFailure::Http(401), "HTTP 401"),
+        (ReadFailure::Http(502), "HTTP 502"),
+        (ReadFailure::InvalidRef, "invalid ref in matching refs listing"),
     ] {
         let mut f = repo_skills();
-        f.tag = Err(unresolved.to_string());
+        f.tag = Err(failure);
         assert_eq!(
             why(&evaluate(&f, 1)),
-            format!("tag v1.2.3 lookup unresolved upstream: {unresolved}"),
-            "{unresolved}"
+            format!("tag v1.2.3 lookup unresolved upstream: {summary}"),
+            "{failure:?}"
         );
     }
     // Loom's own waiver keeps its own upstream, with the same two reasons.
     let mut f = Fake::ok();
-    f.tag = Err("HTTP 500".to_string());
+    f.tag = Err(ReadFailure::Http(500));
     assert_eq!(why(&evaluate(&f, 1)), "tag v1.2.3 lookup unresolved upstream: HTTP 500");
     f.tag = Ok(false);
     assert_eq!(why(&evaluate(&f, 1)), "tag v1.2.3 not found upstream");
@@ -3872,7 +3871,7 @@ if [ "$rc" = 0 ]; then cat "$r"; else cat "$r" >&2; exit "$rc"; fi"#,
             let held = eligible(&f);
             assert_eq!(
                 why(&held),
-                format!("tag {TAG} lookup unresolved upstream: gh (resync_waiver.tag): incomplete response (more pages)"),
+                format!("tag {TAG} lookup unresolved upstream: incomplete response (more pages)"),
                 "{relation}"
             );
             assert_eq!(f.release_reads(), [MATCHING_REFS]);
@@ -3920,24 +3919,32 @@ if [ "$rc" = 0 ]; then cat "$r"; else cat "$r" >&2; exit "$rc"; fi"#,
     }
 
     #[test]
-    fn an_unresolved_first_upstream_read_holds_with_the_reader_diagnostic() {
-        for (reply, diagnostic) in [
-            (Reply::Refused(Some(401), "gh: Bad credentials (HTTP 401)"), "loom-shed"),
-            (Reply::Refused(Some(404), "gh: Not Found (HTTP 404)"), "loom-shed"),
-            (Reply::Refused(Some(503), "gh: HTTP 503, request ID 40417"), "HTTP 503"),
+    fn an_unresolved_first_upstream_read_holds_with_a_sanitized_summary() {
+        for (reply, summary) in [
             (
-                Reply::Refused(None, "gh: Not Found in the local response cache for request 40417"),
-                "local response cache",
+                Reply::Refused(Some(401), "gh: Bad credentials (HTTP 401)"),
+                "reader unavailable (loom-shed)",
+            ),
+            (
+                Reply::Refused(Some(404), "gh: Not Found (HTTP 404)"),
+                "reader unavailable (loom-shed)",
+            ),
+            (
+                Reply::Refused(
+                    Some(503),
+                    "gh: HTTP 503, https://example.invalid/?access_token=fake-secret",
+                ),
+                "HTTP 503",
+            ),
+            (
+                Reply::Refused(None, "gh: cannot read /fake/home/gh/hosts.yml (GH_CONFIG_DIR)"),
+                "incomplete HTTP response",
             ),
         ] {
             let f = forge(reply, file(UPDATER_BLOB), CANONICAL_LINK);
             let held = eligible(&f);
             let reason = why(&held);
-            assert!(
-                reason.starts_with(&format!("tag {TAG} lookup unresolved upstream: ")),
-                "{reason}"
-            );
-            assert!(reason.contains(diagnostic), "{reason}");
+            assert_eq!(reason, format!("tag {TAG} lookup unresolved upstream: {summary}"));
             assert_eq!(f.release_reads(), [MATCHING_REFS]);
         }
     }
@@ -3989,7 +3996,7 @@ if [ "$rc" = 0 ]; then cat "$r"; else cat "$r" >&2; exit "$rc"; fi"#,
         let gh = f.gh();
         assert_eq!(gh.tag_exists(Kind::RepoSkills, TAG), Ok(true));
         let error = gh.tag_exists(Kind::RepoSkills, "v9.0.0").unwrap_err();
-        assert!(error.contains("HTTP 404"), "{error}");
+        assert_eq!(error, ReadFailure::Http(404));
     }
 
     #[test]
@@ -3998,7 +4005,7 @@ if [ "$rc" = 0 ]; then cat "$r"; else cat "$r" >&2; exit "$rc"; fi"#,
         let f = forge(Reply::Body(truncated), file(UPDATER_BLOB), CANONICAL_LINK);
         assert_eq!(
             why(&eligible(&f)),
-            format!("tag {TAG} lookup unresolved upstream: EOF while parsing an object at line 1 column 404")
+            format!("tag {TAG} lookup unresolved upstream: invalid JSON at line 1 column 404")
         );
     }
 
@@ -4021,7 +4028,7 @@ if [ "$rc" = 0 ]; then cat "$r"; else cat "$r" >&2; exit "$rc"; fi"#,
         assert_eq!(gh.repo_blob("blob", PR_HEAD).unwrap().as_deref(), Some(UPDATER_BLOB));
         for (path, expected) in [
             ("missing", Ok(None)),
-            ("unreadable", Err("gh: HTTP 503, request ID 40417".to_string())),
+            ("unreadable", Err("HTTP 503".to_string())),
         ] {
             assert_eq!(gh.upstream_text(Kind::RepoSkills, path, TAG), expected);
             assert_eq!(gh.repo_text(path, PR_BASE), expected);
@@ -4045,9 +4052,9 @@ if [ "$rc" = 0 ]; then cat "$r"; else cat "$r" >&2; exit "$rc"; fi"#,
         let shed = Gh::new(dir.path(), ROLLOUT)
             .tag_exists(Kind::RepoSkills, TAG)
             .expect_err("a shed read completes nothing");
-        assert!(shed.contains("loom-shed"), "{shed}");
+        assert_eq!(shed, ReadFailure::ReaderShed);
         let mut f = super::repo_skills();
-        f.tag = Err(shed.clone());
+        f.tag = Err(shed);
         assert_eq!(why(&evaluate(&f, 1)), format!("tag v1.2.3 lookup unresolved upstream: {shed}"));
     }
 }

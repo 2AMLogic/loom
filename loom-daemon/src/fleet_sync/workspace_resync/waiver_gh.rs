@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::waiver::{self, Checks, File, Kind, Landing, Pr, Source, Waived};
+use super::waiver::{self, Checks, File, Kind, Landing, Pr, ReadFailure, Source, Waived};
+use crate::cmd_out::Unavailable;
 use crate::forge_listing::parse_http_response;
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 use crate::self_spawn_log::output_tracked;
@@ -34,6 +35,21 @@ struct MatchingRef {
 
 /// One upstream tree at a tag: path -> (`mode`, blob SHA).
 type Tree = Result<HashMap<String, (String, String)>, String>;
+
+fn unavailable(error: Unavailable) -> ReadFailure {
+    match error {
+        Unavailable::Shed { .. } => ReadFailure::ReaderShed,
+        Unavailable::TimedOut { .. } => ReadFailure::TimedOut,
+        _ => ReadFailure::Unavailable,
+    }
+}
+
+fn invalid_json(error: serde_json::Error) -> ReadFailure {
+    ReadFailure::InvalidJson {
+        line: error.line(),
+        column: error.column(),
+    }
+}
 
 /// `gh` reads and writes for one repo's resync PR.
 pub struct Gh<'a> {
@@ -98,7 +114,7 @@ impl Gh<'_> {
         op: &'static str,
         intent: AccessIntent,
         args: &[&str],
-    ) -> Result<Output, String> {
+    ) -> Result<Output, Unavailable> {
         let inv = GhInvocation::new(Operation::new(op), intent, GhTarget::None, GH_TIMEOUT)
             .args(args)
             .current_dir(self.root);
@@ -107,15 +123,21 @@ impl Gh<'_> {
         } else {
             inv
         };
-        inv.run()
-            .into_result()
-            .map_err(|e| format!("gh ({op}): {e}"))
+        inv.run().into_result()
     }
 
     fn gh(&self, op: &'static str, intent: AccessIntent, args: &[&str]) -> Result<String, String> {
-        let out = self.output(op, intent, args)?;
+        let out = self.output(op, intent, args).map_err(|e| {
+            if intent == AccessIntent::Read {
+                unavailable(e).to_string()
+            } else {
+                format!("gh ({op}): {e}")
+            }
+        })?;
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else if intent == AccessIntent::Read {
+            Err(ReadFailure::Unavailable.to_string())
         } else {
             Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
         }
@@ -128,31 +150,22 @@ impl Gh<'_> {
         op: &'static str,
         path: &str,
         accept: &str,
-    ) -> Result<Option<String>, String> {
-        let out = self.output(op, AccessIntent::Read, &["api", "--include", "-H", accept, path])?;
-        let raw = std::str::from_utf8(&out.stdout)
-            .map_err(|e| format!("gh ({op}): invalid UTF-8 in HTTP response: {e}"))?;
-        let error = |fallback: &str| {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if stderr.trim().is_empty() {
-                format!("gh ({op}): {fallback}")
-            } else {
-                stderr.trim().to_owned()
-            }
-        };
+    ) -> Result<Option<String>, ReadFailure> {
+        let out = self
+            .output(op, AccessIntent::Read, &["api", "--include", "-H", accept, path])
+            .map_err(unavailable)?;
+        let raw = std::str::from_utf8(&out.stdout).map_err(|_| ReadFailure::InvalidUtf8)?;
         let response = parse_http_response(raw)
             .filter(|_| raw.contains("\r\n\r\n") || raw.contains("\n\n"))
-            .ok_or_else(|| error("incomplete HTTP response"))?;
-        if let Some(reason) = response.gateway.refusal {
-            return Err(format!("gh ({op}): gateway refused the request ({reason})"));
+            .ok_or(ReadFailure::IncompleteResponse)?;
+        if response.gateway.refusal.is_some() {
+            return Err(ReadFailure::GatewayRefused(response.status));
         }
         match (out.status.code(), response.status) {
             (Some(1), 404) => Ok(None),
-            (Some(0), 200) if response.next_page => {
-                Err(format!("gh ({op}): incomplete response (more pages)"))
-            }
+            (Some(0), 200) if response.next_page => Err(ReadFailure::MorePages),
             (Some(0), 200) => Ok(Some(response.body)),
-            _ => Err(error(&format!("HTTP {}", response.status))),
+            _ => Err(ReadFailure::Http(response.status)),
         }
     }
 
@@ -160,16 +173,16 @@ impl Gh<'_> {
         &self,
         op: &'static str,
         path: &str,
-    ) -> Result<Option<T>, String> {
+    ) -> Result<Option<T>, ReadFailure> {
         self.optional_get(op, path, "Accept: application/vnd.github+json")?
             .map(|body| serde_json::from_str(&body))
             .transpose()
-            .map_err(|e| e.to_string())
+            .map_err(invalid_json)
     }
 
     fn json(&self, op: &'static str, path: &str) -> Result<Value, String> {
         serde_json::from_str(&self.gh(op, AccessIntent::Read, &["api", path])?)
-            .map_err(|e| e.to_string())
+            .map_err(|e| invalid_json(e).to_string())
     }
 }
 
@@ -220,7 +233,7 @@ impl Source for Gh<'_> {
         let files: Vec<Value> = serde_json::Deserializer::from_str(&raw)
             .into_iter::<Value>()
             .collect::<Result<_, _>>()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| invalid_json(e).to_string())?;
         Ok(files
             .into_iter()
             .map(|f| File {
@@ -248,23 +261,23 @@ impl Source for Gh<'_> {
     /// A fresh reader can prove absence from a successful matching-refs list.
     /// An exact-ref 404 would require prior evidence that the reader can see
     /// the upstream git API. Both annotated and lightweight tags have a ref.
-    fn tag_exists(&self, kind: Kind, tag: &str) -> Result<bool, String> {
+    fn tag_exists(&self, kind: Kind, tag: &str) -> Result<bool, ReadFailure> {
         let path = format!("repos/{}/git/matching-refs/tags/{tag}", kind.upstream());
         let refs: Vec<MatchingRef> = self
             .optional_json("resync_waiver.tag", &path)?
-            .ok_or("matching refs listing returned HTTP 404")?;
+            .ok_or(ReadFailure::Http(404))?;
         let exact = format!("refs/tags/{tag}");
         let mut found = false;
         for MatchingRef { name, .. } in refs {
             if !name.starts_with(&exact) {
-                return Err(format!("invalid ref in matching refs for {exact}"));
+                return Err(ReadFailure::InvalidRef);
             }
             // Use Git's full ref syntax. The exact prefix check above
             // ensures the argument is a fully qualified refs/tags/ name.
             let checked = crate::git_utils::git_run(self.root, &["check-ref-format", &name])
-                .map_err(|e| format!("cannot validate matching ref for {exact}: {e}"))?;
+                .map_err(|_| ReadFailure::RefValidationFailed)?;
             if !checked.status.success() {
-                return Err(format!("invalid ref in matching refs for {exact}"));
+                return Err(ReadFailure::InvalidRef);
             }
             found |= name == exact;
         }
@@ -365,6 +378,7 @@ impl Source for Gh<'_> {
             &format!("repos/{}/contents/{}?ref={tag}", kind.upstream(), encode_path(path)),
             ACCEPT_RAW,
         )
+        .map_err(|e| e.to_string())
     }
 
     fn repo_text(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
@@ -378,13 +392,16 @@ impl Source for Gh<'_> {
             &format!("repos/{}/contents/{}?ref={sha}", self.nwo, encode_path(path)),
             ACCEPT_RAW,
         )
+        .map_err(|e| e.to_string())
     }
 
     fn repo_blob(&self, path: &str, sha: &str) -> Result<Option<String>, String> {
-        let v: Option<Value> = self.optional_json(
-            "resync_waiver.repo_blob",
-            &format!("repos/{}/contents/{}?ref={sha}", self.nwo, encode_path(path)),
-        )?;
+        let v: Option<Value> = self
+            .optional_json(
+                "resync_waiver.repo_blob",
+                &format!("repos/{}/contents/{}?ref={sha}", self.nwo, encode_path(path)),
+            )
+            .map_err(|e| e.to_string())?;
         Ok(v.filter(|v| v["type"].as_str() == Some("file"))
             .and_then(|v| v["sha"].as_str().map(str::to_owned)))
     }
@@ -431,7 +448,7 @@ fn tree_mode(
             return Err("empty tree path component".into());
         }
         let listing: Listing =
-            serde_json::from_value(read_tree(&tree)?).map_err(|e| e.to_string())?;
+            serde_json::from_value(read_tree(&tree)?).map_err(|e| invalid_json(e).to_string())?;
         if listing.truncated {
             return Err("incomplete git tree listing".into());
         }
@@ -576,8 +593,10 @@ pub fn waive(root: &Path, nwo: &str, number: u32) -> Waived {
 /// Champion's `resync_waiver_eval` (#13487). Exit 0 prints
 /// `RESYNC_WAIVER=ELIGIBLE`, `RESYNC_WAIVER_TAG=<tag>` and one
 /// `RESYNC_WAIVER_RECORD=<path>: <sha>` line per kept-set file; any other
-/// outcome exits 1 with `RESYNC_WAIVER=NOT_ELIGIBLE` and the reason on
-/// stderr. Callers treat any non-zero exit as `NOT ELIGIBLE`. With `strict`
+/// outcome exits 1 with `RESYNC_WAIVER=NOT_ELIGIBLE` and a public
+/// `RESYNC_WAIVER_REASON=` line. The reason is also printed on stderr for
+/// CLI users; comment writers consume only the explicit stdout field.
+/// Callers treat any non-zero exit as `NOT ELIGIBLE`. With `strict`
 /// (#13668) it runs the daemon's landing proof instead, read-only: no label,
 /// comment or merge is written. A removal the strict proof admits
 /// (#16535) is printed as `RESYNC_WAIVER_REMOVED=<path>`, never as a record
@@ -603,6 +622,7 @@ pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
                 Ok(out) if out.trim().contains('/') => out.trim().to_string(),
                 _ => {
                     println!("RESYNC_WAIVER=NOT_ELIGIBLE");
+                    println!("RESYNC_WAIVER_REASON=repo unreadable");
                     eprintln!("repo unreadable");
                     return 1;
                 }
@@ -636,6 +656,8 @@ pub fn cli(pr: u32, repo: Option<&str>, strict: bool) -> i32 {
         }
         waiver::Verdict::NotEligible(why) => {
             println!("RESYNC_WAIVER=NOT_ELIGIBLE");
+            // One line of proof evidence for the consumer hold comment.
+            println!("RESYNC_WAIVER_REASON={}", why.lines().next().unwrap_or_default());
             eprintln!("{why}");
             1
         }
