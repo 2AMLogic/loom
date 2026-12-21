@@ -44,10 +44,13 @@
 //! 30 s left on an interval that had only just started (`timer_wait_ms=29997`
 //! on `tick 1 start`). The reconciliation pass had run since daemon start, so
 //! it had already had the whole jitter; and #12073's design is that the first
-//! gather happens when the jitter ends. [`prologue`] starts the ticker, the
-//! jitter and the gate from one instant, so the first tick fires when the
-//! jitter ends and the gate holds it only past the jitter. A host without a
-//! jitter is unchanged: its first tick is still one interval after start.
+//! gather happens when the jitter ends. [`prologue`] starts the jitter and the
+//! gate from one instant, and [`first_tick_due`] places the first tick so
+//! that hosts with distinct jitters still make their first gathers at
+//! distinct instants, spaced by those jitters. That spacing is what #12073
+//! is for, including when the gate holds a jittered host past its jitter. A
+//! host without a jitter is unchanged: its first tick is still one interval
+//! after start.
 
 use std::future::Future;
 use std::path::Path;
@@ -130,41 +133,72 @@ pub async fn wait(rx: &mut watch::Receiver<StartupPasses>, cap: Duration) -> Out
     Outcome::CapExpired
 }
 
-/// The work-finder loop's startup prologue (#14560): the tick interval, the
-/// startup jitter and, until a run has passed it, the gate, all started from
-/// one instant.
+/// The work-finder loop's startup prologue (#14560): the startup jitter and,
+/// until a run has passed it, the gate, both started from one instant.
 ///
-/// Returns the ticker with its immediate first tick consumed, and the first
-/// tick's record (`None` when there was no gate to wait at). The ticker's next
-/// tick is due `interval` after this call began, so where the startup waits
-/// outlast that — a jittered fleet host — the first real tick fires as soon as
-/// they end; where they do not (no jitter: a dev host, a respawn) it fires one
-/// interval after start, as it always did.
+/// `jitter` resolves to whether this loop actually waited a startup jitter
+/// (#12073). Returns a ticker whose next tick is the first real one, due at
+/// [`first_tick_due`], and the first tick's record (`None` when there was no
+/// gate to wait at). Later ticks are one `interval` apart.
 pub async fn prologue(
     interval: Duration,
-    jitter: impl Future<Output = ()>,
+    jitter: impl Future<Output = bool>,
     gate: Option<(&mut watch::Receiver<StartupPasses>, Duration)>,
     since: Instant,
 ) -> (tokio::time::Interval, Option<FirstTick>) {
-    let mut ticker = tokio::time::interval(interval);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // The interval's first tick fires immediately; skip it so a host without a
-    // startup jitter does not tick at boot.
-    ticker.tick().await;
+    let began = tokio::time::Instant::now();
+    let cap = gate.as_ref().map_or(Duration::ZERO, |(_, cap)| *cap);
     let jitter = async {
-        jitter.await;
-        tokio::time::Instant::now()
+        let jittered = jitter.await;
+        (jittered, tokio::time::Instant::now())
     };
     let gate = async {
         let (rx, cap) = gate?;
         let outcome = wait(rx, cap).await;
         Some((outcome, tokio::time::Instant::now()))
     };
-    let (jitter_ended, gate) = tokio::join!(jitter, gate);
+    let ((jittered, jitter_ended), gate) = tokio::join!(jitter, gate);
+    let released = gate.map(|(_, released)| released);
+    let jitter = jittered.then(|| jitter_ended.saturating_duration_since(began));
+    let due = began + first_tick_due(interval, cap, jitter, released.map(|r| r - began));
+    let mut ticker = tokio::time::interval_at(due, interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let first = gate.map(|(outcome, released)| {
         FirstTick::new(since, outcome, released.saturating_duration_since(jitter_ended))
     });
     (ticker, first)
+}
+
+/// When the first real tick is due, counted from the start of the loop's
+/// startup waits (#14560). Never before the gate released (`released`).
+///
+/// - **No jitter** (`jitter` is `None`: a dev host, a respawn): one `interval`
+///   after start, as it always was.
+/// - **The gate released by the jitter's end**: at the jitter's end. Each
+///   host's first gather keeps its own #12073 offset with nothing added.
+/// - **The gate still holding when the jitter ended** and a jitter below
+///   `max(interval, cap)`: the jitter again, counted from the release. Hosts
+///   that restart together share the release instant (the cap counted from
+///   their common start), so measuring the jitter from it keeps their first
+///   gathers exactly as far apart as their jitters. Collapsing them onto the
+///   release instead is the burst #12073 exists to prevent.
+/// - **Held, with a longer jitter**: at the release. Only uncapped local
+///   passes running past that jitter can hold such a host, and how long they
+///   take differs per host.
+#[must_use]
+pub fn first_tick_due(
+    interval: Duration,
+    cap: Duration,
+    jitter: Option<Duration>,
+    released: Option<Duration>,
+) -> Duration {
+    let released = released.unwrap_or_default();
+    match jitter {
+        None => interval.max(released),
+        Some(jitter) if released <= jitter => jitter,
+        Some(jitter) if jitter < interval.max(cap) => released + jitter,
+        Some(_) => released,
+    }
 }
 
 /// Reports the first completed tick once (#12222).
@@ -425,8 +459,7 @@ mod tests {
         let (_tx, mut rx) = watch::channel(StartupPasses::LocalDone);
         let start = tokio::time::Instant::now();
         let (mut ticker, first) =
-            prologue(INTERVAL, tokio::time::sleep(JITTER), Some((&mut rx, CAP)), Instant::now())
-                .await;
+            prologue(INTERVAL, jitter(JITTER), Some((&mut rx, CAP)), Instant::now()).await;
         assert_eq!(start.elapsed(), JITTER);
         let first = first.expect("the gate ran");
         assert_eq!(first.outcome, Some(Outcome::CapExpired));
@@ -438,22 +471,24 @@ mod tests {
         assert_eq!(start.elapsed(), JITTER + INTERVAL);
     }
 
-    /// A jitter shorter than the gate's wait: the gate holds the first tick
-    /// for exactly the part of its wait past the jitter.
+    /// A jitter shorter than the gate's wait: the gate holds the prologue for
+    /// exactly the part of its wait past the jitter, and the first tick then
+    /// waits the host's jitter again from the release (#12073 spacing).
     #[tokio::test(start_paused = true)]
     async fn the_gate_holds_the_first_tick_only_past_the_jitter() {
         let (_tx, mut rx) = watch::channel(StartupPasses::LocalDone);
         let start = tokio::time::Instant::now();
-        let jitter = Duration::from_secs(60);
+        let held = Duration::from_secs(60);
         let (mut ticker, first) =
-            prologue(INTERVAL, tokio::time::sleep(jitter), Some((&mut rx, CAP)), Instant::now())
-                .await;
+            prologue(INTERVAL, jitter(held), Some((&mut rx, CAP)), Instant::now()).await;
         let first = first.expect("the gate ran");
         assert_eq!(first.outcome, Some(Outcome::CapExpired));
-        assert_eq!(first.gate_wait, CAP - jitter);
+        assert_eq!(first.gate_wait, CAP - held);
         assert_eq!(start.elapsed(), CAP);
         ticker.tick().await;
-        assert_eq!(start.elapsed(), INTERVAL);
+        assert_eq!(start.elapsed(), CAP + held);
+        ticker.tick().await;
+        assert_eq!(start.elapsed(), CAP + held + INTERVAL);
     }
 
     /// A pass that finishes inside the jitter: the gate is ready and holds
@@ -467,8 +502,7 @@ mod tests {
         });
         let start = tokio::time::Instant::now();
         let (_ticker, first) =
-            prologue(INTERVAL, tokio::time::sleep(JITTER), Some((&mut rx, CAP)), Instant::now())
-                .await;
+            prologue(INTERVAL, jitter(JITTER), Some((&mut rx, CAP)), Instant::now()).await;
         let first = first.expect("the gate ran");
         assert_eq!(first.outcome, Some(Outcome::Ready));
         assert_eq!(first.gate_wait, Duration::ZERO);
@@ -488,8 +522,7 @@ mod tests {
         });
         let start = tokio::time::Instant::now();
         let (mut ticker, first) =
-            prologue(INTERVAL, tokio::time::sleep(JITTER), Some((&mut rx, CAP)), Instant::now())
-                .await;
+            prologue(INTERVAL, jitter(JITTER), Some((&mut rx, CAP)), Instant::now()).await;
         let first = first.expect("the gate ran");
         assert_eq!(first.outcome, Some(Outcome::CapExpired));
         assert_eq!(first.gate_wait, Duration::from_secs(390) - JITTER);
@@ -510,7 +543,7 @@ mod tests {
             let (_tx, mut rx) = watch::channel(passes);
             let start = tokio::time::Instant::now();
             let (mut ticker, first) =
-                prologue(INTERVAL, std::future::ready(()), Some((&mut rx, CAP)), Instant::now())
+                prologue(INTERVAL, std::future::ready(false), Some((&mut rx, CAP)), Instant::now())
                     .await;
             let first = first.expect("the gate ran");
             assert_eq!(first.gate_wait, gate_wait, "{passes:?}");
@@ -525,10 +558,118 @@ mod tests {
     async fn a_loop_with_no_gate_to_wait_at_ticks_one_interval_after_start() {
         let start = tokio::time::Instant::now();
         let (mut ticker, first) =
-            prologue(INTERVAL, std::future::ready(()), None, Instant::now()).await;
+            prologue(INTERVAL, std::future::ready(false), None, Instant::now()).await;
         assert!(first.is_none());
         assert_eq!(start.elapsed(), Duration::ZERO);
         ticker.tick().await;
         assert_eq!(start.elapsed(), INTERVAL);
+    }
+
+    /// A startup jitter of `delay`, as `spawn_loop` builds it: true when a
+    /// non-zero jitter was waited.
+    async fn jitter(delay: Duration) -> bool {
+        tokio::time::sleep(delay).await;
+        !delay.is_zero()
+    }
+
+    /// A real fleet host's #12073 jitter: the deployed 600 s window.
+    fn host_jitter(host: &str) -> Duration {
+        crate::startup_jitter::delay_for(host, Duration::from_secs(600))
+    }
+
+    /// When the first real tick fires after the startup waits begin, for a
+    /// host with `delay` of jitter whose forge-bound pass finishes `pass`
+    /// after start (`None`: never, so the cap fires).
+    async fn first_tick_at(delay: Duration, pass: Option<Duration>) -> Duration {
+        let (tx, mut rx) = watch::channel(StartupPasses::LocalDone);
+        let sender = tokio::spawn(async move {
+            if let Some(pass) = pass {
+                tokio::time::sleep(pass).await;
+                tx.send_replace(StartupPasses::Done);
+            }
+            tx
+        });
+        let start = tokio::time::Instant::now();
+        let (mut ticker, _) =
+            prologue(INTERVAL, jitter(delay), Some((&mut rx, CAP)), Instant::now()).await;
+        ticker.tick().await;
+        let at = start.elapsed();
+        sender.abort();
+        at
+    }
+
+    /// #12073 regression: two hosts with distinct jitters below one interval
+    /// (`loom-crew-4` and `loom-crew-1`, the deployed hash) must not make
+    /// their first gathers at the same instant. They did with the ticker
+    /// started inside the jitter: both at the 120 s interval deadline.
+    #[tokio::test(start_paused = true)]
+    async fn sub_interval_jitters_keep_their_first_ticks_apart() {
+        let crew4 = host_jitter("loom-crew-4");
+        let crew1 = host_jitter("loom-crew-1");
+        assert!(crew4 < CAP && CAP < crew1 && crew1 < INTERVAL, "{crew4:?} {crew1:?}");
+        // The pass is quick: each host gathers exactly when its jitter ends.
+        let fast = Some(Duration::from_secs(5));
+        assert_eq!(first_tick_at(crew4, fast).await, crew4);
+        assert_eq!(first_tick_at(crew1, fast).await, crew1);
+        // The cap fires: crew-1's jitter outlasts it, and crew-4, still held
+        // at the cap, waits its jitter again from the release.
+        let at4 = first_tick_at(crew4, None).await;
+        let at1 = first_tick_at(crew1, None).await;
+        eprintln!("cap fired: crew-4 {crew4:?} -> {at4:?}; crew-1 {crew1:?} -> {at1:?}");
+        assert_eq!(at4, CAP + crew4);
+        assert_eq!(at1, crew1);
+        assert_ne!(at4, at1);
+    }
+
+    /// Hosts held at the same cap release stay exactly as far apart as their
+    /// jitters, instead of all meeting at the release.
+    #[tokio::test(start_paused = true)]
+    async fn hosts_held_at_the_cap_stay_spaced_by_their_jitters() {
+        let captain = host_jitter("loom-captain");
+        let crew4 = host_jitter("loom-crew-4");
+        assert!(captain < crew4 && crew4 < CAP, "{captain:?} {crew4:?}");
+        let at_captain = first_tick_at(captain, None).await;
+        let at4 = first_tick_at(crew4, None).await;
+        assert_eq!(at4 - at_captain, crew4 - captain);
+    }
+
+    /// Jitters above one interval keep firing when the jitter ends, cap or not.
+    #[tokio::test(start_paused = true)]
+    async fn above_interval_jitters_tick_when_their_jitter_ends() {
+        for host in ["loom-crew-9", "loom-crew-8"] {
+            let delay = host_jitter(host);
+            assert!(delay > INTERVAL, "{host}: {delay:?}");
+            let at = first_tick_at(delay, None).await;
+            eprintln!("cap fired: {host} {delay:?} -> {at:?}");
+            assert_eq!(at, delay, "{host}");
+            assert_eq!(first_tick_at(delay, Some(Duration::from_secs(5))).await, delay);
+        }
+    }
+
+    /// With the deployed values and quick local passes, the first tick is
+    /// never before the gate's release and never later than the sequencing
+    /// before #14560 put it (the jitter, then the gate, then an interval).
+    #[test]
+    fn the_first_tick_is_never_later_than_before() {
+        for jitter_ms in (0..600_000).step_by(250) {
+            let jitter = Duration::from_millis(jitter_ms);
+            for pass in [
+                Some(Duration::from_secs(5)),
+                Some(Duration::from_secs(80)),
+                None,
+            ] {
+                let released = pass.map_or(CAP, |p| p.min(CAP));
+                let due = first_tick_due(INTERVAL, CAP, Some(jitter), Some(released));
+                let before = jitter + INTERVAL.max(released.saturating_sub(jitter));
+                assert!(due >= released, "{jitter:?} {pass:?}: {due:?}");
+                assert!(due <= before, "{jitter:?} {pass:?}: {due:?} > {before:?}");
+            }
+        }
+        // No jitter: the one-interval floor, as before.
+        assert_eq!(first_tick_due(INTERVAL, CAP, None, Some(CAP)), INTERVAL);
+        assert_eq!(first_tick_due(INTERVAL, CAP, None, None), INTERVAL);
+        // Uncapped local passes outlasting a long jitter: at the release.
+        let released = Duration::from_secs(390);
+        assert_eq!(first_tick_due(INTERVAL, CAP, Some(JITTER), Some(released)), released);
     }
 }

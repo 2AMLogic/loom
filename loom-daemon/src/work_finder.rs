@@ -1873,18 +1873,26 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
     tokio::spawn(async move {
         // #12073: a per-host delay before the first gather, so a fleet that
         // restarts together does not gather all at once. First run only.
+        // Resolves to whether a jitter was actually waited: `prologue` spaces
+        // the first tick by it (#14560).
         let jitter = async {
-            if start == supervisor::Start::First {
-                crate::startup_jitter::wait_first_run(&fallback_root, "work_finder").await;
+            if start != supervisor::Start::First {
+                return false;
             }
+            let pending = !crate::startup_jitter::arm(&fallback_root)
+                .remaining(tokio::time::Instant::now())
+                .is_zero();
+            crate::startup_jitter::wait_first_run(&fallback_root, "work_finder").await;
+            pending
         };
         // Block the loop's first REAL tick body until the startup passes
         // have finished (#6615/#7974) — but the forge-bound claim pass only
         // up to a cap (#12222): it took 20–40+ min on a host with hundreds of
         // open-PR claims. Ticking past the cap is safe; see `startup_gate`.
         // Only the first tick waits; a respawned loop (#17310) skips the gate
-        // once a run has passed it. #14560: the tick interval, the jitter and
-        // the gate start together, so neither wait follows the jitter.
+        // once a run has passed it. #14560: the jitter and the gate start
+        // together, so the gate's wait does not follow the jitter; the first
+        // tick stays spaced by this host's jitter (`first_tick_due`).
         let gate = (!gate_passed.load(std::sync::atomic::Ordering::SeqCst))
             .then(|| (&mut startup_reconciliation_ready, startup_gate::wait_cap(&fallback_root)));
         let (mut ticker, mut first_tick) =

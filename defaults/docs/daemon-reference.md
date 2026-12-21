@@ -7799,11 +7799,32 @@ now waits for it at most the cap below, then ticks anyway and logs
 will not wait for it`; the pass carries on in the background.
 
 The wait runs inside the startup jitter (#14560), which precedes the first
-gather on a fleet host (#12073): the gate and the tick interval start when
-the jitter does, so neither adds to it. Before that the first tick began only
-after the jitter, then the cap, then the rest of an interval that had just
-started — on `loom-crew-8`, a 355 s jitter and a first tick 475 s after daemon
-start, on each of six restarts. Now it begins when the jitter ends.
+gather on a fleet host (#12073): the gate starts when the jitter does, so its
+wait does not follow the jitter. Before that the first tick began only after
+the jitter, then the cap, then the rest of an interval that had just started
+— on `loom-crew-8`, a 355 s jitter and a first tick 475 s after daemon start,
+on each of six restarts. Now a jittered host's first tick keeps that host's
+own #12073 offset, so hosts with distinct jitters still make their first
+gathers at distinct instants:
+
+- If the gate released by the time the jitter ends, the first tick fires when
+  the jitter ends.
+- If the gate is still holding when the jitter ends (the pass outlasted a
+  jitter below `max(interval, cap)`), the first tick fires the host's jitter
+  after the release. Hosts that restart together share the release instant
+  (the cap counted from their common start), so they stay exactly as far
+  apart as their jitters instead of all gathering at the release. The
+  trade-off: with the cap firing, the jitters below the cap (15% of a 600 s
+  window at the 90 s default) land in the `[cap, 2 × cap)` band, interleaved
+  with the hosts whose jitters fall there. Two hosts can coincide only if
+  their jitters differ by exactly the release time.
+- If the host is held with a longer jitter, the first tick fires at the
+  release. Only uncapped local passes that run past that jitter can hold it,
+  and their duration differs per host.
+
+With the deployed 90 s cap, 120 s interval and quick local passes, no host's
+first tick is later than the old sequencing put it. A host without a jitter (a
+dev host, a respawned loop) still ticks first one interval after start.
 
 That is safe because the pass's one startup-only decision, reclaiming a
 zero-evidence claim at once (`NoRecordAtStartup`, #6615), now applies only to
@@ -7831,10 +7852,10 @@ daemon.work_finder.first_tick`, the host in the `host.name` resource
 attribute, and the payload's scalars also as typed `loom.payload.*`
 attributes (#12230), so the duration can be filtered and aggregated per host
 without parsing `loom.payload`. On a fleet host `secs_since_start` includes
-the startup jitter (up to the jitter window), or one work-finder interval when
-the jitter is shorter than that, and the first tick's own run time, so several
-minutes is normal. `gate_wait_secs` is only the part of the gate's wait that
-outlasted the jitter (#14560).
+the startup jitter (up to the jitter window), plus the jitter again after the
+gate's release when the gate held a short-jittered host past its jitter, and
+the first tick's own run time, so several minutes is normal. `gate_wait_secs`
+is only the part of the gate's wait that outlasted the jitter (#14560).
 
 ### Per-agent scope MemoryMax (#11094, #12246, #16271)
 
