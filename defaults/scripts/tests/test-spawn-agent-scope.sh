@@ -119,6 +119,7 @@ STUB
 # Fake tier-3 CLI: proves it ran, and whether the unit name leaked to it.
 cat >"$T/bin/fake-cli" <<'MOCK'
 #!/usr/bin/env bash
+[[ -z "${LOOM_GENERIC_SCOPE_WORKSPACE+x}" ]] || { echo "scope workspace leaked to CLI"; exit 1; }
 echo "fake-cli ran scope-unit=${LOOM_AGENT_SCOPE_UNIT:-unset}"
 printf 'arg=<%s>\n' "$@"
 printf 'unit description=<%s>\n' "${STUB_SCOPE_DESCRIPTION:-}"
@@ -165,7 +166,7 @@ done
 chmod +x "$T/bin/"*
 
 SCRUB=(-u LOOM_AGENT_SCOPE -u LOOM_AGENT_SCOPE_UNIT -u LOOM_SWEEP_MEMORY_MAX -u LOOM_SYSTEMD_FORCE
-    -u LOOM_PROJECT_ROOT -u LOOM_GENERIC_SCOPE_HOME -u XDG_RUNTIME_DIR -u DBUS_SESSION_BUS_ADDRESS)
+    -u LOOM_PROJECT_ROOT -u LOOM_GENERIC_SCOPE_HOME -u LOOM_GENERIC_SCOPE_WORKSPACE -u XDG_RUNTIME_DIR -u DBUS_SESSION_BUS_ADDRESS)
 reset_logs() { : >"$SYSTEMD_RUN_LOG"; : >"$CODEX_SCOPE_LOG"; : >"$DAEMON_LOG"; }
 calls() { wc -l <"$SYSTEMD_RUN_LOG" | tr -d ' '; }
 last_call() { tail -n1 "$SYSTEMD_RUN_LOG"; }
@@ -228,21 +229,37 @@ if [[ "$(last_call)" == *"-p MemoryMax=192M "* && "$OUT" == *"fake-cli ran"* ]];
     ok "a launch from src/ without a workspace override uses the repository's 192 MiB ceiling"
 else bad "subdirectory launch: $(last_call) / $OUT"; fi
 
-# An explicit project selects both the runtime manifest and the memory policy
-# even when the caller starts outside that project's Git checkout.
+# The project supplies both the Aider manifest and its scope policy. A second
+# repository with its limit disabled makes a wrong project visible on the final exec.
+OTHER_WS="$T/other-workspace"
+git init -q "$OTHER_WS"
+mkdir -p "$OTHER_WS/.loom"
+echo '{"autonomous":{"agentMemoryMax":"off"}}' >"$OTHER_WS/.loom/config.json"
 mkdir -p "$T/outside" "$WS/.loom/runtimes" "$T/caller-home"
 cat >"$WS/.loom/runtimes/aider.json" <<'JSON'
 {"runtime":"aider","capabilities":{},"launch":{"cliBin":"fake-cli","promptFlag":"--message"}}
 JSON
-reset_logs
-if OUT="$(cd "$T/outside" && env -i HOME="$T/caller-home" PATH="$T/bin:$PATH" \
-    LOOM_PROJECT_ROOT="$WS" LOOM_DAEMON_SELF_BIN="$LOOM_DAEMON_SELF_BIN" LOOM_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" \
-    SYSTEMD_RUN_LOG="$SYSTEMD_RUN_LOG" LOOM_SYSTEMD_FORCE=1 LOOM_SWEEP_NICE=0 \
-    "$SCRIPTS_DIR/spawn-aider.sh" -p hi 2>&1)" \
-        && [[ "$(last_call)" == *"-p MemoryMax=192M "*"-- env -- fake-cli --message hi" \
-        && "$OUT" == *"fake-cli ran"* ]]; then
-    ok "Aider uses the explicit project's manifest and 192 MiB ceiling from outside Git"
-else bad "Aider explicit project: $(last_call) / $OUT"; fi
+assert_project_scope() {
+    local label="$1" cwd="$2" out
+    shift 2
+    reset_logs
+    if out="$(cd "$cwd" && env -i HOME="$T/caller-home" PATH="$T/bin:$PATH" \
+        LOOM_DAEMON_SELF_BIN="$LOOM_DAEMON_SELF_BIN" LOOM_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" \
+        SYSTEMD_RUN_LOG="$SYSTEMD_RUN_LOG" LOOM_SYSTEMD_FORCE=1 LOOM_SWEEP_NICE=0 "$@" -p hi 2>&1)" \
+            && [[ "$(last_call)" == *"-p MemoryMax=192M "*"-- env -- fake-cli --message hi" \
+            && "$out" == *"fake-cli ran"* ]]; then
+        ok "$label"
+    else bad "$label: $(last_call) / $out"; fi
+}
+assert_project_scope "Aider uses the explicit project's manifest and 192 MiB ceiling from outside Git" \
+    "$T/outside" LOOM_PROJECT_ROOT="$WS" "$SCRIPTS_DIR/spawn-aider.sh"
+assert_project_scope "spawn-worker uses the Aider manifest project's ceiling despite an inherited WORKSPACE" \
+    "$WS/src" LOOM_RUNTIME=aider LOOM_WORKSPACE="$WS" WORKSPACE="$OTHER_WS" "$SCRIPTS_DIR/spawn-worker.sh"
+assert_project_scope "the Aider adapter uses the selected manifest even when LOOM_WORKSPACE points elsewhere" \
+    "$WS/src" LOOM_WORKSPACE="$OTHER_WS" "$SCRIPTS_DIR/spawn-aider.sh"
+assert_project_scope "a direct generic launch prefers LOOM_WORKSPACE to the caller's WORKSPACE" \
+    "$OTHER_WS" LOOM_WORKSPACE="$WS" WORKSPACE="$OTHER_WS" LOOM_GENERIC_RUNTIME_NAME=aider \
+    LOOM_GENERIC_CLI_BIN=fake-cli LOOM_GENERIC_PROMPT_FLAG=--message "$SCRIPTS_DIR/spawn-generic.sh"
 
 # The real worker selects a fixture pool key. The CLI's home is isolated,
 # while the machine defaults and default peak store live in the caller's home.

@@ -294,12 +294,16 @@ LOOM_AGENT_SCOPE_WRAP=()
 # An adapter can isolate its CLI's home while the scope policy still reads
 # the caller's machine defaults and peak history.
 _scope_home="${LOOM_GENERIC_SCOPE_HOME-${HOME:-}}"
-unset LOOM_GENERIC_SCOPE_HOME
+_scope_workspace="${LOOM_GENERIC_SCOPE_WORKSPACE:-${LOOM_PROJECT_ROOT:-}}"
+unset LOOM_GENERIC_SCOPE_HOME LOOM_GENERIC_SCOPE_WORKSPACE
 if [[ -f "$_SCRIPT_DIR/lib/agent-scope.sh" ]]; then
     # shellcheck source=./lib/agent-scope.sh
     source "$_SCRIPT_DIR/lib/agent-scope.sh"
-    # Honor the same explicit project that selects the runtime manifest.
-    _scope_workspace="${LOOM_PROJECT_ROOT:-${WORKSPACE:-$(_resolve_generic_trusted_workspace)}}"
+    # Direct template callers have no manifest handoff. Prefer the Loom
+    # workspace, with WORKSPACE as a fallback for older callers.
+    if [[ -z "$_scope_workspace" ]]; then
+        _scope_workspace="$(LOOM_WORKSPACE="${LOOM_WORKSPACE:-${WORKSPACE:-}}" _resolve_generic_trusted_workspace)"
+    fi
     HOME="$_scope_home" loom_agent_scope_wrap "spawn-generic($RUNTIME_NAME)" "$CLI_BIN" "$_scope_workspace"
     loom_agent_scope_report "spawn-generic($RUNTIME_NAME)"
     # The unit name is baked into the wrap; left in the environment it would
