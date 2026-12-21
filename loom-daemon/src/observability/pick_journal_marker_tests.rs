@@ -144,7 +144,7 @@ fn a_verdict_write_journals_one_applied_entry_with_the_head() {
 /// journaled run.
 #[test]
 fn a_hand_back_journals_one_applied_entry_with_the_confirmed_head() {
-    let ((), entries) = with_journal(|| record_handback(31, "abc1234"));
+    let ((), entries) = with_journal(|| record_handback(31, Some("abc1234")));
     assert!(matches!(
         entries.as_slice(),
         [JournalEntry::Applied { number: 31, is_pr: true, action, by, head_sha: Some(sha), .. }]
@@ -158,6 +158,34 @@ fn a_hand_back_journals_one_applied_entry_with_the_confirmed_head() {
     assert_eq!(parse(&line), entries);
     set_test_journal(None);
     if std::env::var_os(PICK_JOURNAL_ENV).is_none() {
-        record_handback(31, "abc1234");
+        record_handback(31, Some("abc1234"));
     }
+}
+
+/// #17555: the two hand-back lines that are not "held at a pushed head". A
+/// same-SHA hand-back that held journals the same `handed_back` action with
+/// no head; a hand-back that confirmed the pushed head and then answered
+/// `FAILED` journals the head under its own action, never as `handed_back`.
+#[test]
+fn a_same_sha_hand_back_names_no_head_and_a_failed_one_names_its_own_action() {
+    let ((), entries) = with_journal(|| record_handback(31, None));
+    assert!(matches!(
+        entries.as_slice(),
+        [JournalEntry::Applied { number: 31, is_pr: true, action, by, head_sha: None, .. }]
+            if action == "handed_back" && by == "doctor-handback"
+    ));
+    assert!(!serde_json::to_string(&entries[0])
+        .unwrap()
+        .contains("head_sha"));
+    let ((), entries) = with_journal(|| record_handback_failed(31, "abc1234"));
+    assert!(matches!(
+        entries.as_slice(),
+        [JournalEntry::Applied { number: 31, is_pr: true, action, by, head_sha: Some(sha), .. }]
+            if action == HANDBACK_FAILED_ACTION
+                && action == "handback_failed"
+                && by == DOCTOR_HANDBACK_BY
+                && sha == "abc1234"
+    ));
+    let line = serde_json::to_string(&entries[0]).unwrap();
+    assert_eq!(parse(&line), entries);
 }

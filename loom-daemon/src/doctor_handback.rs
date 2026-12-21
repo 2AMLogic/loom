@@ -180,9 +180,11 @@ pub trait Forge {
     /// re-read after the write confirmed it, or — when nothing was written —
     /// the pre-read did. Not reported for a same-SHA hand-back (#13936): no
     /// commit was pushed, so there is no repaired head to name, nor for any
-    /// outcome that stood down. The value is the forge's spelling, never the
-    /// caller's `--expected-head-sha`, so it string-equals the `--sha` a
-    /// verdict journals.
+    /// outcome that stood down. A hand-back that then fails its verification
+    /// has still reported it: the head is a fact about the push, not about
+    /// whether the labels held (#17555). The value is the forge's spelling,
+    /// never the caller's `--expected-head-sha`, so it string-equals the
+    /// `--sha` a verdict journals.
     fn pushed_head(&mut self, _head: &str) {}
 }
 
@@ -303,11 +305,12 @@ impl Outcome {
         }
     }
 
-    /// Whether the run confirmed the PR is at the pushed head on its way
-    /// here (#16102): the four outcomes reached only past that check, so the
-    /// one case a journal entry names a head. A `Failed` that passed the
-    /// re-read and then found the write did not hold is still not one: the
-    /// PR is not on review at that head by this hand-back's account.
+    /// Whether the hand-back held with the PR at the head the Doctor named
+    /// (#16102): the four outcomes reached only past that check, the ones
+    /// journaled as `handed_back`. A `Failed` that passed the re-read and
+    /// then found the write did not hold is not one: the PR is not on review
+    /// at that head by this hand-back's account. The head it confirmed on
+    /// the way is journaled all the same, as `handback_failed` (#17555).
     #[must_use]
     pub fn at_pushed_head(&self) -> bool {
         matches!(
@@ -583,7 +586,8 @@ fn hand_back(forge: &mut impl Forge, pre: &Snapshot, expected_head: &str) -> Out
         return stand_down_head_moved(forge, &post, changes_removed, ci_failure_removed);
     }
     // The re-read confirmed the PR is at the pushed SHA (#16102); whether the
-    // write then held is the outcome's to say. A same-SHA hand-back pushed
+    // write then held is the outcome's to say, and a `Failed` below keeps
+    // this head for the step's record (#17555). A same-SHA hand-back pushed
     // nothing, so it names no repaired head.
     if !same_sha_verdict {
         forge.pushed_head(&post.head_sha);

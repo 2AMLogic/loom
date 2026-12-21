@@ -6,10 +6,17 @@
 //! `operator-decision apply`, a `park-record apply`), then the step's
 //! `LOOM_STEP_OUTCOME role=doctor` `class=` / `reason=`. The head is the one
 //! `forge doctor-handback` confirmed the PR is at after the push (#16102),
-//! else the last journaled comment marker that named one, else it is absent —
-//! never a forge read, so a later push cannot stand in for the repaired
-//! commit. `doctor_cycles` has no journaled signal today, so the record
-//! omits it.
+//! whether that hand-back then held or answered `FAILED` (#17555), else the
+//! last journaled comment marker that named one, else it is absent — never a
+//! forge read, so a later push cannot stand in for the repaired commit.
+//! `doctor_cycles` has no journaled signal today, so the record omits it.
+//!
+//! A `verdict` rests on a write that landed (`wrote`, the record's
+//! `applied`) only when the run journaled a hand-back that held (#17555).
+//! That is what separates the two `fixed_pushed` rows with no head: a
+//! same-SHA hand-back held and pushed nothing (`applied=true`), while a step
+//! whose journal holds no held hand-back has nothing behind its `fixed` but
+//! the session's own line (`applied=false`).
 //!
 //! | class     | reasons                  |
 //! |-----------|--------------------------|
@@ -41,6 +48,10 @@ pub const HANDBACK_BY: &str = super::super::pick_journal::DOCTOR_HANDBACK_BY;
 /// (#16102).
 pub const HANDBACK_ACTION: &str = super::super::pick_journal::HANDED_BACK_ACTION;
 
+/// The `action` `forge doctor-handback` journals for a hand-back that
+/// confirmed the pushed head and then answered `FAILED` (#17555).
+pub const HANDBACK_FAILED_ACTION: &str = super::super::pick_journal::HANDBACK_FAILED_ACTION;
+
 pub(super) const PROJECTOR: Projector = Projector {
     step_name,
     project,
@@ -60,8 +71,10 @@ fn reason_word(text: &str, _is_pr: bool, item: u32) -> Option<String> {
     super::outcome_field(text, ROLE, item, "reason")
 }
 
-/// The head of the newest hand-back write that named one (#16102), the write
-/// that confirmed the PR is at the pushed SHA; else the newest marker's.
+/// The head of the newest hand-back line that named one (#16102), the write
+/// that confirmed the PR is at the pushed SHA; else the newest marker's. A
+/// hand-back that confirmed the head and then answered `FAILED` names it
+/// too (#17555): the commit was pushed whether or not the labels held.
 fn head_sha(e: &Evidence) -> Option<String> {
     let handback = e.events.iter().rev().find_map(|event| match event {
         Event::Applied {
@@ -69,7 +82,11 @@ fn head_sha(e: &Evidence) -> Option<String> {
             action,
             head_sha,
             ..
-        } if by == HANDBACK_BY && action == HANDBACK_ACTION => head_sha.clone(),
+        } if by == HANDBACK_BY
+            && (action == HANDBACK_ACTION || action == HANDBACK_FAILED_ACTION) =>
+        {
+            head_sha.clone()
+        }
         _ => None,
     });
     handback.or_else(|| {
@@ -77,6 +94,18 @@ fn head_sha(e: &Evidence) -> Option<String> {
             Event::Marker { head_sha, .. } => head_sha.clone(),
             _ => None,
         })
+    })
+}
+
+/// Whether the run journaled a hand-back that held (#17555): a
+/// `handed_back` line, with or without a head. A `handback_failed` line is
+/// not one.
+fn handed_back(e: &Evidence) -> bool {
+    e.events.iter().any(|event| {
+        matches!(
+            event,
+            Event::Applied { by, action, .. } if by == HANDBACK_BY && action == HANDBACK_ACTION
+        )
     })
 }
 
@@ -110,7 +139,10 @@ fn project(e: &Evidence) -> Option<Projection> {
     }
     let token = e.reason.as_deref().map(|r| r.replace('-', "_"));
     let p = match e.outcome.as_deref() {
-        Some("verdict") => super::projection("verdict", "fixed_pushed", REASON_SET),
+        Some("verdict") => Projection {
+            wrote: handed_back(e),
+            ..super::projection("verdict", "fixed_pushed", REASON_SET)
+        },
         Some("noop") => super::projection("noop", "no_change", REASON_SET),
         Some("refused") if token.as_deref() == Some("gave_up") => {
             super::projection("refused", "gave_up", REASON_SET)

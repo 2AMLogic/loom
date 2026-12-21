@@ -285,7 +285,7 @@ fn journal_writes_inside_the_container_land_in_the_hosts_file() {
     pick_journal::record_review(31, HEAD);
     pick_journal::record_ci_refusal(31, "ci_red", Some(HEAD));
     pick_journal::record_verdict(31, "approved", Some(HEAD));
-    pick_journal::record_handback(7, HEAD);
+    pick_journal::record_handback(7, Some(HEAD));
     pick_journal::set_test_journal(None);
     assert!(!host.exists(), "nothing of the container's has reached the host yet");
 
