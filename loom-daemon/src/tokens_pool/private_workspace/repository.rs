@@ -2,6 +2,7 @@ use super::git_relay::RelayRead;
 use super::*;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::process::{Command, Stdio};
@@ -663,7 +664,8 @@ fn prepare_revision(
     }
     git_relay::git_read(&repo, &["fetch", "--prune", "origin"], relay, &args.repository)?;
     restore_evicted_tree(&repo)?;
-    reap_finished_worktrees(&root, &repo, &args.repository, has_finished_pr, reaped)?;
+    let mut origin = LiveOrigin::new(&repo, &args.repository, relay);
+    reap_finished_worktrees(&root, &mut origin, has_finished_pr, reaped)?;
     clean_worktrees(&root, &repo, &args.account)?;
     // Unpublished commits are only stranded when no branch names them:
     // preparation never moves a branch (a resumed one keeps its local tip)
@@ -1049,7 +1051,7 @@ fn recover_unbound_borrower(
              to keep borrowing. If origin no longer serves the required objects, use \
              `loom-daemon accounts session attach {account}` to inspect the local work before \
              dropping any refs or replacing the clone; list missing objects with \
-             `git fsck --connectivity-only --no-reflogs`"
+             `git fsck --connectivity-only` and inspect the named Git metadata entry"
         )
     };
     let git_dir = repo.join(".git");
@@ -1081,7 +1083,7 @@ fn recover_unbound_borrower(
         add_local_object_view(staging, &staged_objects, &live_objects)?;
         let (mut roots, changes) = recovery_refs(repo, &origin)?;
         stash_roots(repo, &mut roots)?;
-        prove_connected(root, repo, &staged_objects, &roots)?;
+        prove_connected(root, repo, &staged_objects, &roots, &changes)?;
         Ok::<_, anyhow::Error>(changes)
     })();
     let changes = match proof {
@@ -1345,23 +1347,15 @@ fn stage_tracking_refs(
     snapshot(Path::new("packed-refs"))?;
     for change in changes {
         snapshot(Path::new(&change.name))?;
-        snapshot(&Path::new("logs").join(&change.name))?;
     }
-    let reflogs = git(
-        repo,
-        &[
-            "config",
-            "--default",
-            "true",
-            "--get",
-            "core.logAllRefUpdates",
-        ],
-    )?;
+    // A changed origin tracking ref is a replacement. Do not carry its
+    // obsolete reflog into the replacement or append an entry for the old
+    // tip, which might exist only in the alternate being detached.
     let mut child = git_command(
         &refs,
         &[
             "-c",
-            &format!("core.logAllRefUpdates={}", reflogs.trim()),
+            "core.logAllRefUpdates=false",
             "update-ref",
             "--no-deref",
             "--stdin",
@@ -1470,6 +1464,569 @@ fn stash_roots(repo: &Path, roots: &mut BTreeSet<String>) -> Result<()> {
     Ok(())
 }
 
+/// Entries of a Git administration directory that name no work: the files
+/// `gitrepository-layout` documents as ref-free and Git's own directories
+/// other than operation state and the reflogs. Everything else at the root
+/// of a `GIT_DIR` is read as a root-level ref (#17513): `git update-ref`
+/// files any `SAVED_HEAD` there, and `for-each-ref` lists none of them.
+/// `FETCH_HEAD` is here with them: it records what the remote served at the
+/// last fetch and the next fetch rewrites it. Git's lock files (`*.lock`)
+/// and a split index's `sharedindex.*` are ref-free and skipped too.
+const PLAIN_ADMIN_ENTRIES: &[&str] = &[
+    "HEAD",
+    "FETCH_HEAD",
+    "commondir",
+    "gitdir",
+    "index",
+    "locked",
+    "config",
+    "config.worktree",
+    "description",
+    "packed-refs",
+    "shallow",
+    "gc.pid",
+    "gc.log",
+    "fsmonitor--daemon",
+    "fsmonitor--daemon.ipc",
+    "COMMIT_EDITMSG",
+    "MERGE_MSG",
+    "MERGE_MODE",
+    "MERGE_RR",
+    "SQUASH_MSG",
+    "TAG_EDITMSG",
+    "EDIT_DESCRIPTION",
+    "NOTES_EDITMSG",
+    "BISECT_LOG",
+    "BISECT_NAMES",
+    "BISECT_TERMS",
+    "BISECT_ANCESTORS_OK",
+    "branches",
+    "filter",
+    "hooks",
+    "info",
+    "lfs",
+    "objects",
+    "refs",
+    "rr-cache",
+    "worktrees",
+];
+
+/// Per-worktree state of an unfinished Git operation: read whole or not at
+/// all, never piecewise.
+const OPERATION_STATE: [&str; 4] = ["rebase-apply", "rebase-merge", "sequencer", "BISECT_START"];
+
+/// A root-level ref holds one object ID per line (`MERGE_HEAD` names each
+/// parent); a reflog line is ~150 bytes. An entry beyond its bound is
+/// refused, not read.
+const ROOT_REF_READ_LIMIT: u64 = 1024 * 1024;
+const REFLOG_READ_LIMIT: u64 = 16 * 1024 * 1024;
+/// How much of an entry's name a reason carries.
+const ADMIN_ENTRY_NAME_LIMIT: usize = 64;
+
+/// Why one administration directory could not be read as naming only
+/// published work, before any object was examined (#17513).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AdminBlock {
+    /// An unfinished Git operation's state, by name.
+    Operation(&'static str),
+    /// A root entry that could name work and could not be classified or
+    /// read: its bounded name and what is wrong with it.
+    Entry { name: String, reason: &'static str },
+}
+
+/// What one Git administration directory names outside `refs/` (#17513): its
+/// root-level refs — `ORIG_HEAD`, a `SAVED_HEAD` some tool made with
+/// `update-ref`, Git's own operation files — and the entries of its
+/// reflogs. `for-each-ref` lists none of these, so without this read a
+/// commit named only here is invisible to a preservation decision, and
+/// removing the directory takes the last name of a draft with it.
+#[derive(Debug, Default)]
+struct AdminRoots {
+    /// Set when the scan stopped at an entry it could not classify: nothing
+    /// was concluded about the entries after it.
+    blocked: Option<AdminBlock>,
+    /// Each root-level ref, by entry name, and the objects it names.
+    refs: BTreeMap<OsString, AdminRef>,
+    /// Every object named by a reflog that recovery has not scheduled for
+    /// replacement. Removal checks read all reflogs in the directory.
+    reflog: BTreeSet<String>,
+}
+
+#[derive(Debug, Default)]
+struct AdminRef {
+    objects: Vec<String>,
+    /// The final target of a root symref, for detecting a recovery that
+    /// would move or delete an independently saved name.
+    symbolic_target: Option<String>,
+}
+
+/// Work that one administration directory names and neither the checkout's
+/// own HEAD nor the recorded origin's live advertisement reaches (#17513).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum RootWork {
+    /// An entry that could name work could not be classified or read.
+    Blocked(AdminBlock),
+    /// The recorded origin did not answer, so publication cannot be proven.
+    OriginUnreadable,
+    /// A root-level ref, by entry name.
+    Reference(String),
+    /// A reflog entry.
+    Reflog,
+}
+
+fn is_plain_entry(name: &str) -> bool {
+    PLAIN_ADMIN_ENTRIES.contains(&name)
+        || name.starts_with("sharedindex.")
+        || name.ends_with(".lock")
+}
+
+fn bounded_entry_name(name: &OsStr) -> String {
+    let name = name.to_string_lossy();
+    match name.char_indices().nth(ADMIN_ENTRY_NAME_LIMIT) {
+        Some((cut, _)) => format!("{}…", &name[..cut]),
+        None => name.into_owned(),
+    }
+}
+
+fn is_object_id(token: &[u8]) -> bool {
+    matches!(token.len(), 40 | 64) && token.iter().all(u8::is_ascii_hexdigit)
+}
+
+fn is_null_object_id(token: &[u8]) -> bool {
+    token.iter().all(|&byte| byte == b'0')
+}
+
+/// A bounded read of one regular file, through no symlink and no FIFO.
+fn read_admin_file(path: &Path, limit: u64) -> Result<Vec<u8>, &'static str> {
+    let kind = std::fs::symlink_metadata(path)
+        .map_err(|_| "unreadable")?
+        .file_type();
+    if kind.is_symlink() {
+        return Err("a symbolic link");
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| "unreadable")?;
+    if !file.metadata().map_err(|_| "unreadable")?.is_file() {
+        return Err("not a regular file");
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "unreadable")?;
+    if bytes.len() as u64 > limit {
+        return Err("too large");
+    }
+    Ok(bytes)
+}
+
+/// The objects a root-level ref names: one object ID per line, as
+/// `ORIG_HEAD` and `MERGE_HEAD` hold them, whatever follows the ID on a
+/// line ignored. Resolve a symbolic ref through Git's ref backend, including
+/// packed refs and chains of symrefs, in the checkout that owns the name.
+fn read_root_ref(worktree: &Path, path: &Path, name: &OsStr) -> Result<AdminRef, &'static str> {
+    let bytes = read_admin_file(path, ROOT_REF_READ_LIMIT)?;
+    if let Some(target) = bytes.trim_ascii().strip_prefix(b"ref:") {
+        if !target.trim_ascii_start().starts_with(b"refs/") {
+            return Err("a symbolic ref to another root-level name");
+        }
+        let unreadable = "an unresolved symbolic ref";
+        let name = name.to_str().ok_or(unreadable)?;
+        let target = git(worktree, &["symbolic-ref", "--", name]).map_err(|_| unreadable)?;
+        let target = target.trim_end_matches('\n');
+        if !target.starts_with("refs/") {
+            return Err(unreadable);
+        }
+        let oid = git(worktree, &["rev-parse", "--verify", "--end-of-options", target])
+            .map_err(|_| unreadable)?;
+        let oid = oid.trim_end_matches('\n');
+        if !is_object_id(oid.as_bytes()) || is_null_object_id(oid.as_bytes()) {
+            return Err(unreadable);
+        }
+        return Ok(AdminRef {
+            objects: vec![oid.to_owned()],
+            symbolic_target: Some(target.to_owned()),
+        });
+    }
+    let mut reference = AdminRef::default();
+    for line in bytes.split(|&byte| byte == b'\n') {
+        let mut tokens = line
+            .split(|&byte| byte == b' ' || byte == b'\t')
+            .filter(|token| !token.is_empty());
+        let Some(first) = tokens.next() else {
+            continue;
+        };
+        if !is_object_id(first) {
+            return Err("no object name in it");
+        }
+        if !is_null_object_id(first) {
+            reference
+                .objects
+                .push(String::from_utf8_lossy(first).into_owned());
+        }
+    }
+    Ok(reference)
+}
+
+/// Every object the reflogs under `logs` name, read as bytes since a stash
+/// message may hold any byte. `relative` is the ref the log belongs to,
+/// from `logs/` down, so only logs the recovery transaction will replace
+/// can be omitted from the proof.
+fn reflog_roots(
+    logs: &Path,
+    relative: &Path,
+    replaced_logs: &BTreeSet<&Path>,
+    roots: &mut AdminRoots,
+) -> std::io::Result<()> {
+    fn blocked(roots: &mut AdminRoots, name: &OsStr, reason: &'static str) {
+        roots.blocked = Some(AdminBlock::Entry {
+            name: bounded_entry_name(name),
+            reason,
+        });
+    }
+    if !std::fs::symlink_metadata(logs)?.file_type().is_dir() {
+        blocked(roots, logs.file_name().unwrap_or_default(), "not a directory");
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(logs)? {
+        let entry = entry?;
+        let path = relative.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            reflog_roots(&entry.path(), &path, replaced_logs, roots)?;
+            if roots.blocked.is_some() {
+                return Ok(());
+            }
+            continue;
+        }
+        if replaced_logs.contains(path.as_path()) {
+            continue;
+        }
+        let bytes = match read_admin_file(&entry.path(), REFLOG_READ_LIMIT) {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                blocked(roots, &entry.file_name(), reason);
+                return Ok(());
+            }
+        };
+        for line in bytes.split(|&byte| byte == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let mut tokens = line.split(|&byte| byte == b' ');
+            match (tokens.next(), tokens.next()) {
+                (Some(old), Some(new)) if is_object_id(old) && is_object_id(new) => {
+                    for oid in [old, new] {
+                        if !is_null_object_id(oid) {
+                            roots
+                                .reflog
+                                .insert(String::from_utf8_lossy(oid).into_owned());
+                        }
+                    }
+                }
+                _ => {
+                    blocked(roots, &entry.file_name(), "no reflog entry in it");
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read one Git administration directory — a linked worktree's
+/// (`.git/worktrees/<name>`) or a clone's own `.git` — naming every object
+/// it holds outside `refs/`, or the entry that stopped the read.
+fn admin_dir_roots(
+    worktree: &Path,
+    git_dir: &Path,
+    replaced_logs: &BTreeSet<&Path>,
+) -> Result<AdminRoots> {
+    let mut roots = AdminRoots::default();
+    for entry in std::fs::read_dir(git_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if is_plain_entry(&name.to_string_lossy()) {
+            continue;
+        }
+        if let Some(state) = OPERATION_STATE.iter().find(|state| name == **state) {
+            roots.blocked = Some(AdminBlock::Operation(state));
+            return Ok(roots);
+        }
+        if entry.file_type()?.is_dir() {
+            match name.to_str() {
+                Some("logs") => {
+                    reflog_roots(&entry.path(), Path::new(""), replaced_logs, &mut roots)?
+                }
+                // Lost-and-found names dangling objects. Submodules have
+                // their own repositories and may hold unpublished work.
+                Some("lost-found" | "modules")
+                    if std::fs::read_dir(entry.path())?
+                        .next()
+                        .transpose()?
+                        .is_none() => {}
+                Some("lost-found" | "modules") => {
+                    roots.blocked = Some(AdminBlock::Entry {
+                        name: bounded_entry_name(&name),
+                        reason: "a directory that may hold saved work",
+                    })
+                }
+                _ => {
+                    roots.blocked = Some(AdminBlock::Entry {
+                        name: bounded_entry_name(&name),
+                        reason: "an unrecognized directory",
+                    })
+                }
+            }
+            if roots.blocked.is_some() {
+                return Ok(roots);
+            }
+            continue;
+        }
+        match read_root_ref(worktree, &entry.path(), &name) {
+            Ok(reference) => {
+                if !reference.objects.is_empty() {
+                    roots.refs.insert(name, reference);
+                }
+            }
+            Err(reason) => {
+                roots.blocked = Some(AdminBlock::Entry {
+                    name: bounded_entry_name(&name),
+                    reason,
+                });
+                return Ok(roots);
+            }
+        }
+    }
+    Ok(roots)
+}
+
+/// The administration directory of the linked worktree at `path` when it is
+/// this clone's own, under `repo/.git/worktrees`; `None` for anything else.
+pub(super) fn linked_admin_dir(repo: &Path, path: &Path) -> Result<Option<PathBuf>> {
+    let git_dir = git(path, &["rev-parse", "--absolute-git-dir"])?;
+    let git_dir = Path::new(git_dir.trim_end_matches('\n')).canonicalize()?;
+    Ok(
+        (git_dir.parent() == Some(repo.join(".git").join("worktrees").as_path()))
+            .then_some(git_dir),
+    )
+}
+
+/// The commit a checkout's HEAD names, or `None` for an unborn HEAD.
+pub(super) fn head_commit(path: &Path) -> Result<Option<String>> {
+    let output =
+        git_command(path, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).output()?;
+    Ok(output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .filter(|head| !head.is_empty()))
+}
+
+/// Verify every candidate before using it as a positive rev-list input.
+fn all_existing_commits(path: &Path, objects: &[String]) -> Result<bool> {
+    let mut child = git_command(path, &["cat-file", "--batch-check"])
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start workspace Git object check")?;
+    let mut input = child.stdin.take().expect("piped object check input");
+    let mut output = BufReader::new(child.stdout.take().expect("piped object check output"));
+    let result = (|| {
+        let mut line = String::new();
+        for oid in objects {
+            // Drain the reply before sending the next request so neither
+            // end can fill its pipe while waiting for the other.
+            writeln!(input, "{oid}")?;
+            line.clear();
+            output.read_line(&mut line)?;
+            let mut fields = line.split_ascii_whitespace();
+            if fields.next() != Some(oid.as_str()) {
+                bail!("workspace Git returned an invalid object listing");
+            }
+            if fields.next() != Some("commit") {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })();
+    drop(input);
+    drop(output);
+    let status = child.wait()?;
+    if !status.success() {
+        bail!("workspace Git cat-file failed ({status}); work is retained for recovery");
+    }
+    result
+}
+
+/// Whether the history of `from` contains every commit in `commits`: one
+/// walk per group, since rev-list names a commit only when `from` does not
+/// reach it, so an empty answer clears the whole group.
+fn contains_all(path: &Path, commits: &[&str], from: &[&str]) -> Result<bool> {
+    let mut args = vec![
+        "--no-replace-objects",
+        "rev-list",
+        "--max-count=1",
+        "--ignore-missing",
+    ];
+    args.extend_from_slice(commits);
+    args.push("--not");
+    args.extend_from_slice(from);
+    args.push("--");
+    let ahead = git_envs(path, &args, &[("GIT_GRAFT_FILE".into(), "/dev/null".into())], &[])?;
+    Ok(ahead.trim().is_empty())
+}
+
+/// The recorded origin's live advertisement, read once and only when some
+/// candidate is not reachable from the checkout's own HEAD.
+pub(super) struct LiveOrigin<'a> {
+    repo: &'a Path,
+    expected: &'a str,
+    relay: Option<&'a RelayRead>,
+    /// Kept, failure included, so the pass asks the origin at most once.
+    advertised: Option<anyhow::Result<Vec<String>>>,
+}
+
+impl<'a> LiveOrigin<'a> {
+    pub(super) fn new(repo: &'a Path, expected: &'a str, relay: Option<&'a RelayRead>) -> Self {
+        Self {
+            repo,
+            expected,
+            relay,
+            advertised: None,
+        }
+    }
+
+    /// Every advertised object ID, or `Err` while the origin does not answer.
+    fn advertised(&mut self) -> Result<&[String], ()> {
+        let advertised = self.advertised.get_or_insert_with(|| {
+            anyhow::ensure!(
+                origin_matches(self.repo, self.expected)?,
+                "clone origin differs from its recorded repository"
+            );
+            let listed = git_relay::git_read(
+                self.repo,
+                &["ls-remote", "--refs", "--", self.expected],
+                self.relay,
+                self.expected,
+            )?;
+            let mut advertised = Vec::new();
+            for row in listed.lines() {
+                let (oid, _) = row.split_once('\t').context("invalid origin ref listing")?;
+                anyhow::ensure!(
+                    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "invalid origin object ID"
+                );
+                advertised.push(oid.to_owned());
+            }
+            advertised.sort_unstable();
+            Ok(advertised)
+        });
+        advertised.as_deref().map_err(|_| ())
+    }
+}
+
+/// Whether the objects a checkout names outside `refs/` are all published.
+#[derive(Debug, PartialEq, Eq)]
+enum Publication {
+    Published,
+    /// An object is missing, is not a commit, or is a commit neither the
+    /// checkout's HEAD nor the origin's live advertisement contains.
+    Unpublished,
+    /// The recorded origin did not answer, so nothing can be proven.
+    OriginUnreadable,
+}
+
+/// Whether any of `objects` is work nothing published reaches (#17513):
+/// an object that is missing or not a commit, or a commit neither
+/// `anchor` — the checkout's HEAD, which the pass confirms with the forge
+/// on its own — nor the origin's live advertisement contains. Everything
+/// reachable from the anchor clears without contacting the origin.
+fn unpublished_objects(
+    path: &Path,
+    objects: &[String],
+    anchor: Option<&str>,
+    live: &mut LiveOrigin<'_>,
+) -> Result<Publication> {
+    if objects.is_empty() {
+        return Ok(Publication::Published);
+    }
+    if !all_existing_commits(path, objects)? {
+        return Ok(Publication::Unpublished);
+    }
+    let mut pending: Vec<&str> = objects.iter().map(String::as_str).collect();
+    if let Some(anchor) = anchor {
+        let mut beyond = Vec::new();
+        for chunk in pending.chunks(512) {
+            if !contains_all(path, chunk, &[anchor])? {
+                beyond.extend(chunk);
+            }
+        }
+        pending = beyond;
+    }
+    if pending.is_empty() {
+        return Ok(Publication::Published);
+    }
+    // Bound argv even for an origin advertising tens of thousands of refs.
+    // A candidate is published if any one group contains it.
+    let advertised: Vec<&str> = match live.advertised() {
+        Ok(listed) => listed.iter().map(String::as_str).collect(),
+        Err(()) => return Ok(Publication::OriginUnreadable),
+    };
+    pending.retain(|oid| advertised.binary_search(oid).is_err());
+    if pending.is_empty() {
+        return Ok(Publication::Published);
+    }
+    if advertised.len() <= 512 {
+        for chunk in pending.chunks(512) {
+            if !contains_all(path, chunk, &advertised)? {
+                return Ok(Publication::Unpublished);
+            }
+        }
+        return Ok(Publication::Published);
+    }
+    for oid in pending {
+        if !live_ref_contains(path, oid, &advertised)? {
+            return Ok(Publication::Unpublished);
+        }
+    }
+    Ok(Publication::Published)
+}
+
+/// The first work one administration directory names outside `refs/` that
+/// neither `anchor` nor the recorded origin reaches (#17513), or the entry
+/// that could not be read at all. Resolve refs in `path`, the checkout that
+/// owns `git_dir`. Read publication evidence through the owning clone.
+pub(super) fn unpublished_root_work(
+    path: &Path,
+    git_dir: &Path,
+    anchor: Option<&str>,
+    live: &mut LiveOrigin<'_>,
+) -> Result<Option<RootWork>> {
+    let roots = admin_dir_roots(path, git_dir, &BTreeSet::new())?;
+    if let Some(block) = roots.blocked {
+        return Ok(Some(RootWork::Blocked(block)));
+    }
+    for (name, reference) in roots.refs {
+        match unpublished_objects(path, &reference.objects, anchor, live)? {
+            Publication::Published => {}
+            Publication::Unpublished => {
+                return Ok(Some(RootWork::Reference(bounded_entry_name(&name))));
+            }
+            Publication::OriginUnreadable => return Ok(Some(RootWork::OriginUnreadable)),
+        }
+    }
+    let reflog: Vec<String> = roots.reflog.into_iter().collect();
+    Ok(match unpublished_objects(path, &reflog, anchor, live)? {
+        Publication::Published => None,
+        Publication::Unpublished => Some(RootWork::Reflog),
+        Publication::OriginUnreadable => Some(RootWork::OriginUnreadable),
+    })
+}
+
 /// Explicit roots keep fsck from reading obsolete tracking tips. Run from
 /// each real worktree so Git checks its HEAD and index using its own metadata.
 fn prove_connected(
@@ -1477,7 +2034,13 @@ fn prove_connected(
     repo: &Path,
     objects: &Path,
     roots: &BTreeSet<String>,
+    changes: &[TrackingChange],
 ) -> Result<()> {
+    let replaced_tracking = changes
+        .iter()
+        .map(|change| Path::new(&change.name))
+        .collect();
+    let no_replacements = BTreeSet::new();
     for entry in worktree_entries(repo)? {
         // The registered worktree can still hold local work even if its
         // checkout is offline. Keep borrowing until we can check its index
@@ -1514,7 +2077,12 @@ fn prove_connected(
             roots.extend(private_refs.lines());
         }
         roots.extend(entry.head.as_deref());
-        let operations = operation_roots(&worktree, &git_dir)?;
+        let replaced_logs = if worktree == repo {
+            &replaced_tracking
+        } else {
+            &no_replacements
+        };
+        let operations = operation_roots(&worktree, &git_dir, replaced_logs, &replaced_tracking)?;
         roots.extend(operations.iter().map(String::as_str));
         // Bound argv size for repositories with very large ref sets.
         let mut batches = roots.chunks(4096);
@@ -1546,47 +2114,45 @@ fn prove_connected(
 }
 
 /// Git's operation state is per worktree. Merge can name several parents,
-/// and an autostash or conflict-resolution tree may exist only here.
-fn operation_roots(worktree: &Path, git_dir: &Path) -> Result<Vec<String>> {
-    for state in ["rebase-apply", "rebase-merge", "sequencer", "BISECT_START"] {
-        if git_dir.join(state).try_exists()? {
-            bail!("finish the Git operation ({state}) in {} before recovering", worktree.display());
+/// and an autostash or conflict-resolution tree may exist only here. So is
+/// every root-level ref and reflog entry (#17513): `ORIG_HEAD` on its own
+/// included — it is where a reset or a rebase left a draft — since the
+/// operator's ruling protects whatever still names a commit. An entry that
+/// cannot be read refuses the proof before the alternate is detached.
+fn operation_roots(
+    worktree: &Path,
+    git_dir: &Path,
+    replaced_logs: &BTreeSet<&Path>,
+    replaced_tracking: &BTreeSet<&Path>,
+) -> Result<Vec<String>> {
+    let roots = admin_dir_roots(worktree, git_dir, replaced_logs)?;
+    match roots.blocked {
+        Some(AdminBlock::Operation(state)) => {
+            bail!("finish the Git operation ({state}) in {} before recovering", worktree.display())
         }
+        Some(AdminBlock::Entry { name, reason }) => bail!(
+            "Git metadata entry {} in {} is {reason}; move it aside before recovering",
+            name.escape_debug(),
+            worktree.display()
+        ),
+        None => {}
     }
-
-    let mut roots = Vec::new();
-    for state in [
-        "MERGE_HEAD",
-        "MERGE_AUTOSTASH",
-        "AUTO_MERGE",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "REBASE_HEAD",
-        "ORIG_HEAD",
-    ] {
-        // ORIG_HEAD alone is historical. During an operation it can also
-        // be the commit used to abort the operation.
-        if state == "ORIG_HEAD" && roots.is_empty() {
-            break;
+    let mut all: Vec<_> = roots.reflog.into_iter().collect();
+    for (name, reference) in roots.refs {
+        if reference
+            .symbolic_target
+            .as_deref()
+            .is_some_and(|target| replaced_tracking.contains(Path::new(target)))
+        {
+            bail!(
+                "Git metadata entry {} in {} points to a tracking ref recovery would replace",
+                bounded_entry_name(&name).escape_debug(),
+                worktree.display()
+            );
         }
-        match std::fs::read_to_string(git_dir.join(state)) {
-            Ok(value) => {
-                let oids = value.trim_end_matches('\n');
-                for oid in oids.split('\n') {
-                    if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit())
-                    {
-                        bail!("invalid Git operation state ({state}) in {}", worktree.display());
-                    }
-                    roots.push(oid.to_owned());
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("read Git operation state {state}"));
-            }
-        }
+        all.extend(reference.objects);
     }
-    Ok(roots)
+    Ok(all)
 }
 
 /// Copy every object the staging clone holds into the clone's object store
@@ -2028,6 +2594,8 @@ pub(super) fn index_hides_tracked_paths(path: &Path) -> Result<bool> {
 
 /// Explicit refs private to a worktree are destroyed with its Git directory.
 /// Publication of HEAD alone says nothing about the commits these refs name.
+/// The root-level refs and reflogs of that directory are read apart, in
+/// [`unpublished_root_work`]: `for-each-ref` lists none of them.
 pub(super) fn has_worktree_private_refs(path: &Path) -> Result<bool> {
     Ok(!git(
         path,
@@ -2104,21 +2672,10 @@ fn live_ref_contains(path: &Path, tip: &str, live: &[&str]) -> Result<bool> {
     if commit.trim() != tip {
         return Ok(false); // Peeling a tag would discard its annotation.
     }
-    // Bound argv even for an origin advertising tens of thousands of refs.
+    let commit = commit.trim();
     // A tip is recoverable if any one group contains its entire history.
     for group in live.chunks(512) {
-        let mut args = vec![
-            "--no-replace-objects",
-            "rev-list",
-            "--max-count=1",
-            "--ignore-missing",
-            commit.trim(),
-            "--not",
-        ];
-        args.extend_from_slice(group);
-        args.push("--");
-        let ahead = git_envs(path, &args, &[("GIT_GRAFT_FILE".into(), "/dev/null".into())], &[])?;
-        if ahead.is_empty() {
+        if contains_all(path, &[commit], group)? {
             return Ok(true);
         }
     }
@@ -2863,11 +3420,11 @@ pub(super) fn recorded_identity(record: &Path, account: &str) -> Result<Option<S
 /// alone would make its tip look merged.
 fn reap_finished_worktrees(
     root: &Path,
-    repo: &Path,
-    repository: &str,
+    origin: &mut LiveOrigin<'_>,
     has_finished_pr: &dyn Fn(&Path, &str, &str, &str) -> bool,
     reaped: &mut Vec<String>,
 ) -> Result<()> {
+    let repo = origin.repo;
     for WorktreeEntry { path, locked, .. } in worktree_entries(repo)? {
         let canonical = path.canonicalize()?;
         if locked || canonical == repo || !canonical.starts_with(root) {
@@ -2880,11 +3437,20 @@ fn reap_finished_worktrees(
             continue;
         }
         let tip = git(&path, &["rev-parse", "HEAD"])?;
-        if has_finished_pr(repo, repository, &branch, tip.trim()) {
-            let display_path = path.display().to_string();
-            git(repo, &["worktree", "remove", "--force", &display_path])?;
-            reaped.push(display_path);
+        if !has_finished_pr(repo, origin.expected, &branch, tip.trim()) {
+            continue;
         }
+        let Some(admin_dir) = linked_admin_dir(repo, &canonical)? else {
+            continue;
+        };
+        if has_worktree_private_refs(&path)?
+            || unpublished_root_work(&path, &admin_dir, Some(tip.trim()), origin)?.is_some()
+        {
+            continue;
+        }
+        let display_path = path.display().to_string();
+        git(repo, &["worktree", "remove", "--force", &display_path])?;
+        reaped.push(display_path);
     }
     Ok(())
 }
@@ -3112,5 +3678,204 @@ mod capabilities_tests {
         assert!(control.get("sealed_trust").is_none());
         // And the shape an older host's strict parser accepts stays intact.
         assert!(serde_json::from_str::<bundle::Report>(&control.to_string()).is_ok());
+    }
+}
+
+/// #17513: how one administration directory is read — what is a root-level
+/// ref, what is ref-free state, and what refuses the read.
+#[cfg(test)]
+mod admin_roots_tests {
+    use super::*;
+
+    const A: &str = "1111111111111111111111111111111111111111";
+    const B: &str = "2222222222222222222222222222222222222222";
+    const NONE: &str = "0000000000000000000000000000000000000000";
+
+    fn git_dir() -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let git_dir = temp.path().join("git");
+        std::fs::create_dir(&git_dir).unwrap();
+        (temp, git_dir)
+    }
+
+    fn write(git_dir: &Path, name: &str, body: impl AsRef<[u8]>) {
+        std::fs::write(git_dir.join(name), body).unwrap();
+    }
+
+    #[test]
+    fn root_refs_and_plain_state_are_told_apart() {
+        let (_temp, git_dir) = git_dir();
+        for (name, body) in [
+            ("HEAD", "ref: refs/heads/main\n"),
+            (
+                "FETCH_HEAD",
+                "2222222222222222222222222222222222222222\t\t\tbranch 'feat' of origin\n",
+            ),
+            ("index", ""),
+            ("packed-refs", ""),
+            ("index.lock", ""),
+            ("sharedindex.abcdef", "binary"),
+            ("COMMIT_EDITMSG", "subject\n\nbody\n"),
+            ("MERGE_MSG", "Merge branch 'x'\n"),
+            ("EMPTY_HEAD", "\n"),
+        ] {
+            write(&git_dir, name, body);
+        }
+        std::fs::create_dir_all(git_dir.join("objects/info")).unwrap();
+        std::fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        write(&git_dir, "ORIG_HEAD", format!("{A}\n"));
+        write(&git_dir, "SAVED_HEAD", A);
+        write(&git_dir, "MERGE_HEAD", format!("{A}\n{B}\n"));
+        let shared_prefix = "L".repeat(64);
+        let first = format!("{shared_prefix}_FIRST");
+        let second = format!("{shared_prefix}_SECOND");
+        write(&git_dir, &first, A);
+        write(&git_dir, &second, B);
+        write(
+            &git_dir,
+            "FETCH_HEAD",
+            format!("{NONE}\t\tbranch 'gone' of origin\n{A}\t\tbranch 'main' of origin\n"),
+        );
+
+        let roots = admin_dir_roots(&git_dir, &git_dir, &BTreeSet::new()).unwrap();
+        assert_eq!(roots.blocked, None);
+        assert_eq!(roots.reflog, BTreeSet::new());
+        let refs = &roots.refs;
+        assert_eq!(refs[OsStr::new("ORIG_HEAD")].objects, [A]);
+        assert_eq!(refs[OsStr::new("MERGE_HEAD")].objects, [A, B]);
+        assert_eq!(refs[OsStr::new("SAVED_HEAD")].objects, [A]);
+        assert_eq!(refs[OsStr::new(&first)].objects, [A]);
+        assert_eq!(refs[OsStr::new(&second)].objects, [B]);
+        assert_eq!(refs.len(), 5, "{refs:?}");
+    }
+
+    #[test]
+    fn reflogs_are_read_as_bytes_and_only_replaced_logs_can_be_skipped() {
+        let (_temp, git_dir) = git_dir();
+        let logs = git_dir.join("logs");
+        let line = |old: &str, new: &str, message: &[u8]| {
+            format!("{old} {new} Loom Test <loom@example.com> 1 +0000\t")
+                .into_bytes()
+                .into_iter()
+                .chain(message.iter().copied())
+                .chain(b"\n".iter().copied())
+                .collect::<Vec<u8>>()
+        };
+        std::fs::create_dir_all(logs.join("refs/heads")).unwrap();
+        std::fs::create_dir_all(logs.join("refs/remotes/origin")).unwrap();
+        write(&git_dir, "logs/HEAD", line(NONE, A, b"checkout: moving"));
+        // A stash message may hold any byte (#17459).
+        write(
+            &git_dir,
+            "logs/refs/stash",
+            [
+                line(A, B, b"WIP on main: a\xffb"),
+                line(B, NONE, b"drop: x"),
+            ]
+            .concat(),
+        );
+        write(&git_dir, "logs/refs/heads/main", line(NONE, A, b"clone: from origin"));
+        let tracking = "refs/remotes/origin/main";
+        let old_tip = "3333333333333333333333333333333333333333";
+        write(&git_dir, &format!("logs/{tracking}"), line(NONE, old_tip, b"fetch: head"));
+
+        let roots = admin_dir_roots(&git_dir, &git_dir, &BTreeSet::new()).unwrap();
+        assert_eq!(roots.blocked, None);
+        assert_eq!(roots.reflog, BTreeSet::from([A.to_owned(), B.to_owned(), old_tip.to_owned()]));
+
+        let replaced_logs = BTreeSet::from([Path::new(tracking)]);
+        let roots = admin_dir_roots(&git_dir, &git_dir, &replaced_logs).unwrap();
+        assert_eq!(roots.blocked, None);
+        assert_eq!(roots.reflog, BTreeSet::from([A.to_owned(), B.to_owned()]));
+        assert!(roots.refs.is_empty());
+    }
+
+    #[test]
+    fn what_cannot_be_classified_or_read_refuses_the_whole_directory() {
+        let (_temp, git_dir) = git_dir();
+        std::fs::create_dir_all(git_dir.join("logs/refs/heads")).unwrap();
+        write(
+            &git_dir,
+            "logs/refs/heads/main",
+            format!("{NONE} {A} Loom Test <l@e> 1 +0000\tclone\n"),
+        );
+        write(&git_dir, "ORIG_HEAD", format!("{A}\n"));
+        let inspect = || admin_dir_roots(&git_dir, &git_dir, &BTreeSet::new()).unwrap();
+
+        let entry = |name: &str, reason: &'static str| {
+            Some(AdminBlock::Entry {
+                name: name.to_owned(),
+                reason,
+            })
+        };
+        std::fs::create_dir(git_dir.join("mystery")).unwrap();
+        assert_eq!(inspect().blocked, entry("mystery", "an unrecognized directory"));
+        std::fs::remove_dir(git_dir.join("mystery")).unwrap();
+
+        write(&git_dir, "SAVED", "not a ref\n");
+        assert_eq!(inspect().blocked, entry("SAVED", "no object name in it"));
+        std::fs::remove_file(git_dir.join("SAVED")).unwrap();
+
+        write(&git_dir, "elsewhere", format!("{B}\n"));
+        std::os::unix::fs::symlink(git_dir.join("elsewhere"), git_dir.join("LINK_HEAD")).unwrap();
+        assert_eq!(inspect().blocked, entry("LINK_HEAD", "a symbolic link"));
+        std::fs::remove_file(git_dir.join("LINK_HEAD")).unwrap();
+        std::fs::remove_file(git_dir.join("elsewhere")).unwrap();
+
+        write(&git_dir, "BIG_HEAD", vec![b'x'; ROOT_REF_READ_LIMIT as usize + 1]);
+        assert_eq!(inspect().blocked, entry("BIG_HEAD", "too large"));
+        std::fs::remove_file(git_dir.join("BIG_HEAD")).unwrap();
+
+        write(&git_dir, "LOOP_HEAD", "ref: SAVED_HEAD\n");
+        assert_eq!(
+            inspect().blocked,
+            entry("LOOP_HEAD", "a symbolic ref to another root-level name")
+        );
+        std::fs::remove_file(git_dir.join("LOOP_HEAD")).unwrap();
+
+        let long: String = "L".repeat(200);
+        write(&git_dir, &long, "x");
+        let blocked = inspect().blocked;
+        assert!(
+            matches!(&blocked, Some(AdminBlock::Entry { name, .. }) if name.len() == ADMIN_ENTRY_NAME_LIMIT + '…'.len_utf8()),
+            "{blocked:?}"
+        );
+        std::fs::remove_file(git_dir.join(long)).unwrap();
+
+        write(
+            &git_dir,
+            "logs/refs/heads/broken",
+            format!("{NONE} not-an-object Loom Test <l@e> 1 +0000\tx\n"),
+        );
+        assert_eq!(inspect().blocked, entry("broken", "no reflog entry in it"));
+        std::fs::remove_file(git_dir.join("logs/refs/heads/broken")).unwrap();
+
+        std::fs::create_dir(git_dir.join("sequencer")).unwrap();
+        assert_eq!(inspect().blocked, Some(AdminBlock::Operation("sequencer")));
+
+        // With every stray entry gone, the directory reads clean again.
+        std::fs::remove_dir(git_dir.join("sequencer")).unwrap();
+        let roots = inspect();
+        assert_eq!(roots.blocked, None);
+        assert_eq!(roots.refs.len(), 1);
+        assert_eq!(roots.refs[OsStr::new("ORIG_HEAD")].objects, [A]);
+        assert_eq!(roots.reflog, BTreeSet::from([A.to_owned()]));
+    }
+
+    #[test]
+    fn the_object_check_drains_both_pipes_for_a_large_batch() {
+        use crate::test_git_helpers::{configure, run};
+
+        let _fork = super::super::tests::fork_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        run(repo, &["init", "-b", "main"]);
+        configure(repo);
+        run(repo, &["commit", "--allow-empty", "-m", "published"]);
+        let oid = run(repo, &["rev-parse", "HEAD"]);
+        let mut objects = vec![oid; 1024];
+        assert!(all_existing_commits(repo, &objects).unwrap());
+        objects.push(A.to_owned());
+        assert!(!all_existing_commits(repo, &objects).unwrap());
     }
 }

@@ -196,6 +196,15 @@ impl BorrowingSeat {
         layout: Layout,
         mirror_objects: Option<String>,
     ) -> Result<repository::PrepareOutcome, repository::PrepareFailure> {
+        self.prepare_as_with_lookup(layout, mirror_objects, &no_finished_pr)
+    }
+
+    fn prepare_as_with_lookup(
+        &self,
+        layout: Layout,
+        mirror_objects: Option<String>,
+        has_finished_pr: &dyn Fn(&Path, &str, &str, &str) -> bool,
+    ) -> Result<repository::PrepareOutcome, repository::PrepareFailure> {
         let relay = self.relay();
         let args = repository::PrepareArgs {
             account: self.account.clone(),
@@ -212,7 +221,7 @@ impl BorrowingSeat {
         repository::prepare_with_relay(
             &self.volume,
             &args,
-            &no_finished_pr,
+            has_finished_pr,
             self._temp.path(),
             Some(&relay),
         )
@@ -615,7 +624,7 @@ fn an_object_origin_no_longer_serves_refuses_with_the_remedy_and_keeps_the_clone
             assert!(text.contains("workspace Git fsck failed"), "{text}");
             assert!(text.contains("recreate the seat with its mirror bind"), "{text}");
             assert!(text.contains(&format!("accounts session attach {}", seat.account)), "{text}");
-            assert!(text.contains("git fsck --connectivity-only --no-reflogs"), "{text}");
+            assert!(text.contains("git fsck --connectivity-only`"), "{text}");
             assert!(!text.contains(SEAT_DIRTY_REASON), "{text}");
             assert_eq!(seat.tracking_refs(), refs, "proof refusal keeps all tracking refs");
             assert_eq!(seat.object_files(), objects, "proof refusal installs no origin packs");
@@ -700,6 +709,14 @@ fn a_force_pushed_tracking_tip_is_updated_with_the_prune_in_one_transaction() {
     seat.remove_feature_worktree(&work);
     let repo = seat.repo();
     seat.restore_test_mirror();
+    let updated_log = repo.join(".git/logs/refs/remotes/origin/feat");
+    let pruned_log = repo.join(".git/logs/refs/remotes/origin/retired");
+    std::fs::write(
+        &updated_log,
+        format!("{0} {0} Loom Test <loom@example.com> 1 +0000\tfetch\n", work.published),
+    )
+    .unwrap();
+    assert!(pruned_log.is_file());
     git(&repo, &["pack-refs", "--all"]);
     seat.write_alternate(&repo, &seat.canonical());
     let replacement = seat.advance_origin("replacement");
@@ -728,6 +745,7 @@ fn a_force_pushed_tracking_tip_is_updated_with_the_prune_in_one_transaction() {
     assert!(seat.prepare().unwrap().recovered);
     assert_eq!(git(&repo, &["rev-parse", "origin/feat"]), replacement);
     assert!(!seat.tracking_refs().contains("origin/retired"));
+    assert!(!updated_log.exists() && !pruned_log.exists());
     assert_eq!(git(&repo, &["rev-parse", "unpublished"]), work.unpublished);
     assert!(!repo.join(".git/objects/info/alternates").exists());
     git(&repo, &["fsck", "--connectivity-only", "--no-reflogs"]);
@@ -780,6 +798,229 @@ fn an_unfinished_linked_merge_keeps_its_parent_and_can_use_an_advertised_pull_re
     assert!(!repo.join(".git/objects/info/alternates").exists());
     git(&work.worktree, &["commit", "--no-edit"]);
     assert_eq!(git(&work.worktree, &["rev-parse", "HEAD^2"]), work.published);
+}
+
+/// #17513: the connectivity proof reads what detaching the alternate would
+/// orphan — a root-level ref (`ORIG_HEAD` on its own, or a custom
+/// `SAVED_HEAD`) and every reflog entry — by the operator's ruling. A commit
+/// origin no longer serves, named only there, refuses the recovery before
+/// anything is installed; once origin serves it again the recovery
+/// completes and the name still resolves. An entry that cannot be read at
+/// all refuses the same way, until it is moved aside.
+#[test]
+#[serial(private_workspace_fork)]
+fn root_refs_and_reflogs_are_proven_before_the_alternate_is_detached() {
+    use std::io::Write;
+
+    let _fork = super::tests::fork_guard();
+    for name in ["ORIG_HEAD", "SAVED_HEAD", "reflog"] {
+        let (seat, work) = BorrowingSeat::new(Layout::Primary, false);
+        seat.remove_feature_worktree(&work);
+        let repo = seat.repo();
+        seat.restore_test_mirror();
+        let dropped = work.published.clone();
+        let git_dir = repo.join(".git");
+        if name == "reflog" {
+            let head = git(&repo, &["rev-parse", "HEAD"]);
+            let mut log = std::fs::read(git_dir.join("logs/HEAD")).unwrap();
+            assert!(!log.windows(40).any(|window| window == dropped.as_bytes()));
+            writeln!(
+                log,
+                "{head} {dropped} Loom Test <loom@example.com> 1 +0000\tcommit (amend): draft"
+            )
+            .unwrap();
+            std::fs::write(git_dir.join("logs/HEAD"), log).unwrap();
+        } else {
+            std::fs::write(git_dir.join(name), format!("{dropped}\n")).unwrap();
+        }
+        seat.write_alternate(&repo, &seat.canonical());
+        // The commit origin squash-merges away exists nowhere the clone
+        // can reach: not on origin's refs, not in the (dropped) mirror.
+        seat.squash_and_delete_feature();
+        seat.drop_host_mirror();
+
+        let failure = seat
+            .prepare()
+            .expect_err("a name for what origin no longer serves must be proven");
+        let text = failure.to_string();
+        assert!(text.contains("could not prove local work connects"), "{name}: {text}");
+        assert!(repo.join(".git/objects/info/alternates").exists(), "{name}");
+
+        seat.push_origin("feat:feat");
+        assert!(seat.prepare().unwrap().recovered, "{name}");
+        assert!(!repo.join(".git/objects/info/alternates").exists(), "{name}");
+        git(&repo, &["cat-file", "-e", &dropped]);
+        git(&repo, &["fsck", "--full"]);
+        match name {
+            "reflog" => {
+                assert!(git(&repo, &["reflog", "show", "--format=%H", "HEAD"]).contains(&dropped))
+            }
+            // A preparation that moves HEAD may rewrite ORIG_HEAD itself.
+            "ORIG_HEAD" => {}
+            _ => assert_eq!(git(&repo, &["rev-parse", name]), dropped),
+        }
+    }
+
+    let (seat, work) = BorrowingSeat::new(Layout::Primary, false);
+    seat.remove_feature_worktree(&work);
+    let repo = seat.repo();
+    let mystery = repo.join(".git/mystery");
+    std::fs::create_dir(&mystery).unwrap();
+    let failure = seat
+        .prepare()
+        .expect_err("an entry that cannot be read refuses the proof");
+    let text = failure.to_string();
+    assert!(text.contains("Git metadata entry mystery in "), "{text}");
+    assert!(
+        text.contains("is an unrecognized directory; move it aside before recovering"),
+        "{text}"
+    );
+    assert!(repo.join(".git/objects/info/alternates").exists());
+    assert!(mystery.is_dir());
+    std::fs::remove_dir(&mystery).unwrap();
+    assert!(
+        seat.prepare().unwrap().recovered,
+        "with the entry moved aside the recovery runs"
+    );
+}
+
+#[test]
+#[serial(private_workspace_fork)]
+fn preparation_keeps_a_finished_worktree_with_saved_work_after_recovery() {
+    let _fork = super::tests::fork_guard();
+    let (seat, work) = BorrowingSeat::new(Layout::Primary, false);
+    let repo = seat.repo();
+    seat.restore_test_mirror();
+    let reflog_only = seat.volume.join("reflog-only");
+    let control = seat.volume.join("finished-control");
+    for (path, branch) in [
+        (&reflog_only, "reflog-only"),
+        (&control, "finished-control"),
+    ] {
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                path.to_str().unwrap(),
+                "origin/feat",
+            ],
+        );
+    }
+    let mut saved = Vec::new();
+    for path in [&work.worktree, &reflog_only] {
+        let draft = commit_file(
+            path,
+            "draft",
+            path.file_name().unwrap().to_str().unwrap(),
+            "unpublished draft",
+        );
+        git(path, &["reset", "--hard", &work.published]);
+        git(path, &["update-ref", "-d", "ORIG_HEAD"]);
+        let reference = if path == &work.worktree {
+            git(path, &["update-ref", "SAVED_HEAD", &draft]);
+            let admin = PathBuf::from(git(path, &["rev-parse", "--absolute-git-dir"]));
+            std::fs::remove_dir_all(admin.join("logs")).unwrap();
+            // A branch reflog is shared with the main clone. Remove this
+            // one so SAVED_HEAD is the only name left for this draft.
+            git(
+                path,
+                &[
+                    "reflog",
+                    "expire",
+                    "--expire=all",
+                    "refs/heads/feature/issue-7",
+                ],
+            );
+            "SAVED_HEAD"
+        } else {
+            "HEAD@{1}"
+        };
+        saved.push((path, reference, draft));
+    }
+    seat.write_alternate(&repo, &seat.canonical());
+    seat.drop_host_mirror();
+
+    let lookup = |_: &Path, _: &str, _: &str, tip: &str| tip == work.published;
+    let prepared = seat
+        .prepare_as_with_lookup(Layout::Primary, None, &lookup)
+        .unwrap();
+    assert!(prepared.recovered);
+    assert!(!repo.join(".git/objects/info/alternates").exists());
+    assert_eq!(prepared.reaped, [control.display().to_string()]);
+    assert!(!control.exists());
+    for (path, reference, draft) in saved {
+        assert_eq!(git(path, &["rev-parse", reference]), draft);
+        git(path, &["cat-file", "-e", &draft]);
+    }
+}
+
+#[test]
+#[serial(private_workspace_fork)]
+fn recovery_proves_tracking_reflogs_that_survive_its_transaction() {
+    let _fork = super::tests::fork_guard();
+    for tracking in ["refs/remotes/backup/feat", "refs/remotes/origin/main"] {
+        let (seat, work) = BorrowingSeat::new(Layout::Primary, false);
+        seat.remove_feature_worktree(&work);
+        let repo = seat.repo();
+        seat.restore_test_mirror();
+        let main = git(&repo, &["rev-parse", "origin/main"]);
+        for oid in [&work.published, &main] {
+            git(&repo, &["update-ref", "--create-reflog", tracking, oid]);
+        }
+        let old = format!("{tracking}@{{1}}");
+        assert_eq!(git(&repo, &["rev-parse", &old]), work.published);
+        seat.write_alternate(&repo, &seat.canonical());
+        seat.push_origin(":feat");
+        seat.drop_host_mirror();
+
+        let failure = seat
+            .prepare()
+            .expect_err("a surviving reflog still names the borrowed object");
+        assert!(
+            failure
+                .to_string()
+                .contains("could not prove local work connects"),
+            "{failure}"
+        );
+        assert!(repo.join(".git/objects/info/alternates").exists());
+
+        seat.push_origin("feat:feat");
+        assert!(seat.prepare().unwrap().recovered);
+        assert_eq!(git(&repo, &["rev-parse", &old]), work.published);
+        git(&repo, &["cat-file", "-e", &work.published]);
+    }
+}
+
+#[test]
+#[serial(private_workspace_fork)]
+fn recovery_keeps_an_independently_named_symref_to_a_pruned_tracking_tip() {
+    let _fork = super::tests::fork_guard();
+    let (seat, work) = BorrowingSeat::new(Layout::Primary, false);
+    let repo = seat.repo();
+    seat.restore_test_mirror();
+    git(&work.worktree, &["symbolic-ref", "SAVED_HEAD", "refs/remotes/origin/retired"]);
+    assert_eq!(git(&work.worktree, &["rev-parse", "SAVED_HEAD"]), work.published);
+    seat.write_alternate(&repo, &seat.canonical());
+
+    let failure = seat.prepare().expect_err("pruning would break SAVED_HEAD");
+    let message = failure.to_string();
+    assert!(message.contains("Git metadata entry SAVED_HEAD"), "{message}");
+    assert!(message.contains("points to a tracking ref recovery would replace"), "{message}");
+    assert!(repo.join(".git/objects/info/alternates").exists());
+    assert!(seat.tracking_refs().contains("origin/retired"));
+
+    seat.restore_test_mirror();
+    git(&work.worktree, &["update-ref", "--no-deref", "SAVED_HEAD", &work.published]);
+    git(&work.worktree, &["symbolic-ref", "STABLE_HEAD", "refs/remotes/origin/feat"]);
+    seat.write_alternate(&repo, &seat.canonical());
+    seat.drop_host_mirror();
+    assert!(seat.prepare().unwrap().recovered);
+    assert!(!seat.tracking_refs().contains("origin/retired"));
+    assert_eq!(git(&work.worktree, &["rev-parse", "SAVED_HEAD"]), work.published);
+    assert_eq!(git(&work.worktree, &["rev-parse", "STABLE_HEAD"]), work.published);
 }
 
 #[test]
