@@ -1495,7 +1495,7 @@ dependencies = [
 [[package]]
 name = "loom-guard"
 version = "0.1.1"
-source = "git+https://github.com/2AMLogic/loom-guard?tag=v0.1.1#3d6f78b4f2233885a7973c2977e1332bd71c6bdc"
+source = "git+https://github.com/2AMLogic/loom-guard?rev=e89949d4ac82c0bfaa69e00a576a2efc61596141#e89949d4ac82c0bfaa69e00a576a2efc61596141"
 dependencies = [
  "brush-parser",
  "serde",
