@@ -61,6 +61,23 @@ pub(super) async fn sample_pre_span(
     )
 }
 
+/// The instants the completion line names (#14562, #14560).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Completion {
+    /// The wall clock when the tick's span started.
+    pub(super) started_at: DateTime<Utc>,
+    /// The wall clock the completion publication stamped (#9222).
+    pub(super) completed_at: DateTime<Utc>,
+    pub(super) span_started: Instant,
+    pub(super) span_completed: Instant,
+    /// When the completion publication returned.
+    pub(super) published: Instant,
+    /// The awaited pre-span steps (#14591).
+    pub(super) phases: PreSpanPhases,
+    /// Source time of the pre-draw queue observation (#14560), when exported.
+    pub(super) listed: Option<DateTime<Utc>>,
+}
+
 impl TickTiming<'_> {
     pub(super) fn start_line(
         &self,
@@ -83,19 +100,20 @@ impl TickTiming<'_> {
         )
     }
 
-    pub(super) fn completion_line(
-        &self,
-        started_at: DateTime<Utc>,
-        completed_at: DateTime<Utc>,
-        span_started: Instant,
-        span_completed: Instant,
-        published: Instant,
-        phases: PreSpanPhases,
-    ) -> String {
+    pub(super) fn completion_line(&self, c: &Completion) -> String {
+        let Completion {
+            started_at,
+            completed_at,
+            span_started,
+            span_completed,
+            published,
+            phases,
+            listed,
+        } = *c;
         format!(
             "work_finder: tick {} complete host_id={:?} process_instance_id={} span_started_at={} \
              completed_at={} pre_span_ms={} reclaim_ms={} reclaim_ran={} cpu_fallback_ms={} \
-             span_ms={} publish_ms={}",
+             span_ms={} publish_ms={} listed_at={}",
             self.number,
             self.host_id,
             self.process_id,
@@ -107,6 +125,10 @@ impl TickTiming<'_> {
             millis(phases.cpu_fallback),
             millis(span_completed.saturating_duration_since(span_started)),
             millis(published.saturating_duration_since(span_completed)),
+            listed.map_or_else(
+                || "none".to_owned(),
+                |at| at.to_rfc3339_opts(SecondsFormat::Nanos, true)
+            ),
         )
     }
 
@@ -415,26 +437,36 @@ mod tests {
         let start_wall = DateTime::parse_from_rfc3339("2026-11-19T05:00:12.000000123Z")
             .unwrap()
             .to_utc();
-        let completion = timing.completion_line(
-            start_wall,
-            start_wall + chrono::Duration::seconds(99),
+        let instants = Completion {
+            started_at: start_wall,
+            completed_at: start_wall + chrono::Duration::seconds(99),
             span_started,
             span_completed,
             published,
-            PreSpanPhases {
+            phases: PreSpanPhases {
                 reclaim: Duration::from_secs(530),
                 reclaim_ran: true,
                 cpu_fallback: Duration::from_millis(250),
             },
-        );
+            listed: Some(start_wall + chrono::Duration::milliseconds(12_345)),
+        };
+        let completion = timing.completion_line(&instants);
         assert_eq!(
             completion,
             "work_finder: tick 42 complete host_id=\"host-fixture\" \
              process_instance_id=00000000-0000-0000-0000-000000000000 \
              span_started_at=2026-11-19T05:00:12.000000123Z \
              completed_at=2026-11-19T05:01:51.000000123Z pre_span_ms=541000 reclaim_ms=530000 \
-             reclaim_ran=true cpu_fallback_ms=250 span_ms=99000 publish_ms=7"
+             reclaim_ran=true cpu_fallback_ms=250 span_ms=99000 publish_ms=7 \
+             listed_at=2026-11-19T05:00:24.345000123Z"
         );
+        // #14560: the listed gauges pair with this line by their clock; a
+        // tick that published none says so rather than repeating another.
+        let unpublished = timing.completion_line(&Completion {
+            listed: None,
+            ..instants
+        });
+        assert!(unpublished.ends_with("publish_ms=7 listed_at=none"), "{unpublished}");
     }
 
     #[test]

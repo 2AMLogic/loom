@@ -1253,10 +1253,17 @@ them as follows:
   canonical mirror (#17459). Under the account lease, the worker stages
   objects from all refs advertised through the verified origin route. The
   worker checks local refs, every saved stash, and each worktree's HEAD, index,
-  and pending Git operation state. It keeps borrowing if a registered worktree
-  is offline or its operation cannot be verified. The proof uses current
-  origin tips in place of obsolete tracking tips. The worker stages tracking
-  ref changes under Git-compatible locks and installs the proven objects before
+  and pending Git operation state, root-level refs (a standalone `ORIG_HEAD`
+  included) and reflog entries (#17513, the `protect-reflogs` ruling). It
+  refuses on a Git metadata entry it cannot read, and keeps borrowing if a
+  registered worktree is offline or its operation cannot be verified. For
+  each origin tracking ref the recovery transaction moves or prunes, the
+  proof uses the new tip if present and the transaction discards that ref's
+  obsolete reflog. Other reflogs, including logs for unchanged origin
+  tracking refs and other remotes, must remain readable. Recovery keeps the
+  alternate if a symbolic root ref points to a tracking ref the transaction
+  would move or prune. The worker stages tracking ref changes under
+  Git-compatible locks and installs the proven objects before
   publishing the refs. It removes the alternate last. If a required object is
   unavailable, the clone keeps borrowing and preparation refuses. Restore the bind if the
   host mirror still has the missing objects, or inspect the local work before

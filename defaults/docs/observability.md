@@ -1180,7 +1180,16 @@ ride the `loom.queue.*` span attributes:
   `loom.queue.listing_failed_repos` and `loom.queue.listing_incomplete_repos`
   (#11139, a partial listing). These use the labels already on the
   allowlist, so no gateway change is needed. They never carry an issue number
-  or a repo.
+  or a repo. A slow draw can also publish the pre-spawn pool, with
+  `reason=undrawn` for rows awaiting their first draw. The publisher waits
+  for the listing's UTC minute to close. A completion in that minute takes
+  precedence, so Fleet reads a single set of dispositions for the tick in
+  its 60-second bucket. Both queue batches carry `loom.queue.seen` and
+  `loom.dispatch.candidates`, the latter being Fleet's listed count.
+  The completion line records `listed_at` when the early batch went out
+  (#14560). Update the imported stale-finder alert to the
+  [completion-only rule](https://github.com/2AMLogic/loom/blob/main/defaults/observability/signoz/alerts/work-finder-stale.json)
+  before deploying paired queue emissions.
 
 ### Which host and runtime ran a role tick? (#12342)
 
@@ -1381,14 +1390,17 @@ sender resources are merged, so a request normally carries one bound
 
 **Redaction.** Every string the sender controls passes through the same
 scrubber as live session output ([`session-output.md`](session-output.md),
-policy `producer/v1`): log bodies, attribute values at any depth, span and
-event names, status messages, metric descriptions. An attribute value is
-scrubbed together with its key, so `password = …` is caught even though the
-value alone has no shape to match — numbers included (`password = 123456789`
-becomes the marker). An attribute whose *key* is secret-shaped is dropped
-whole. A `schema_url` the scrubber would change is cleared. A `bytes` value is
-replaced by its length. This scrubs secret *shapes*; it is not a content
-filter — which is why the content gates above stay off.
+policy `producer/v3`, which since #17521 also replaces the password of a
+`scheme://user:password@host` URL, up to its last `@` since #17544): log
+bodies, attribute values at any depth, span and event names, status
+messages, metric descriptions. An
+attribute value is scrubbed together with its key, so `password = …` is
+caught even though the value alone has no shape to match — numbers included
+(`password = 123456789` becomes the marker). An attribute whose *key* is
+secret-shaped is dropped whole. A `schema_url` the scrubber would change is
+cleared. A `bytes` value is replaced by its length. This scrubs secret
+*shapes*; it is not a content filter — which is why the content gates above
+stay off.
 
 **Back-pressure.** The receiver acknowledges a request as soon as it is
 scrubbed and queued; it never waits on your endpoint. Each `otlp` sink has its
@@ -1580,6 +1592,7 @@ Guards: `kind_producer.rs` fails when a kind loses its last producer; `kind_expo
 | `alert.transition` | alerts/mod.rs, observability/standalone_ops.rs | daemon | logs |  |
 | `eta.stage_occupancy` | observability/stage_occupancy.rs | daemon | logs |  |
 | `eta.stage_entry` | observability/stage_entry_fact.rs | daemon | logs |  |
+| `step.stderr` | sweep_registry/step_spawn/failure_facts.rs | daemon | logs | Bounded (2,000 B), producer-redacted diagnostic stderr tail of a failed step, joined to its `loom.sweep` span (#16734). |
 
 
 ## 4. The backend: deploy your own Cloudflare Worker

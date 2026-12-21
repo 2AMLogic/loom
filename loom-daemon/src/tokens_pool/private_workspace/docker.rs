@@ -1343,7 +1343,7 @@ pub(super) fn seat_reclaim(
     let clone_max_age = clone_max_age_secs.to_string();
     let clone_remove_after = clone_remove_after_secs.to_string();
     let windows = [clone_max_age.as_str(), clone_remove_after.as_str()];
-    match exec_seat_reclaim(config, auth, &windows, max_age_secs, grace_secs) {
+    match exec_seat_reclaim(config, auth, &windows, max_age_secs, grace_secs, None) {
         SeatVerb::Answered(output) => seat_reclaim_report(&output),
         SeatVerb::Unavailable(error) => Err(error),
         SeatVerb::Rejected => {
@@ -1358,6 +1358,7 @@ pub(super) fn seat_reclaim(
                         &windows[..known],
                         max_age_secs,
                         grace_secs,
+                        None,
                     );
                     let outcome = match retry {
                         SeatVerb::Answered(output) => seat_reclaim_report(&output),
@@ -1385,19 +1386,69 @@ pub(super) fn seat_reclaim(
     }
 }
 
+/// Drive the verb **once**, inside the `budget` of a job admission's
+/// maintenance turn (#17486). Unlike [`seat_reclaim`] nothing here outlasts
+/// that budget: the exec is bounded by it, the verb is told the share it may
+/// keep starting removals in ([`super::seat_reclaim::BUDGET_ENV`]), and a
+/// rejected exec is not probed and retried — an image older than a flag is
+/// the periodic pass's to drive, so here it is one failed call.
+pub(super) fn seat_reclaim_within(
+    config: &Config,
+    max_age_secs: i64,
+    clone_max_age_secs: i64,
+    clone_remove_after_secs: i64,
+    grace_secs: i64,
+    auth: &forge_auth::ExecAuth,
+    budget: Duration,
+) -> Result<super::seat_reclaim::SeatReclaimOutcome> {
+    let clone_max_age = clone_max_age_secs.to_string();
+    let clone_remove_after = clone_remove_after_secs.to_string();
+    let windows = [clone_max_age.as_str(), clone_remove_after.as_str()];
+    match exec_seat_reclaim(config, auth, &windows, max_age_secs, grace_secs, Some(budget)) {
+        SeatVerb::Answered(output) => seat_reclaim_report(&output),
+        SeatVerb::Unavailable(error) => Err(error),
+        SeatVerb::Rejected => Err(anyhow::anyhow!(
+            "Docker exec failed; the session image refused `private-workspace seat-reclaim` as \
+             the host drives it (an image older than a reclaim flag); the periodic pass names \
+             the daemon it runs"
+        )),
+    }
+}
+
+/// The milliseconds the verb itself may keep working inside a `budget`
+/// (#17486): the budget less a reserve for the exec's own start and the
+/// report's way back, but never less than half of it — so a one-second
+/// window still reaches the verb. An image that predates the variable
+/// ignores it and is bounded by the exec instead.
+fn verb_budget_ms(budget: Duration) -> u128 {
+    budget
+        .saturating_sub(Duration::from_secs(2))
+        .max(budget / 2)
+        .as_millis()
+}
+
 /// Exec the verb once with `clone_windows`: the value of each of
-/// [`CLONE_FLAG_SINCE`], in that order, as many of them as given.
+/// [`CLONE_FLAG_SINCE`], in that order, as many of them as given. `budget`
+/// is [`Some`] for an admission's maintenance turn (#17486): the exec's
+/// timeout, and the share the verb is told it may work for.
 fn exec_seat_reclaim(
     config: &Config,
     auth: &forge_auth::ExecAuth,
     clone_windows: &[&str],
     max_age_secs: i64,
     grace_secs: i64,
+    budget: Option<Duration>,
 ) -> SeatVerb {
     let scope = format!("LOOM_PRIVATE_REPOSITORY={}", config.repository);
     let max_age = max_age_secs.to_string();
     let grace = grace_secs.to_string();
+    let verb_budget = budget
+        .map(verb_budget_ms)
+        .map(|ms| format!("{}={ms}", super::seat_reclaim::BUDGET_ENV));
     let mut args = vec!["exec", "--workdir", ROOT, "--env", &scope];
+    if let Some(verb_budget) = &verb_budget {
+        args.extend(["--env", verb_budget.as_str()]);
+    }
     for name in auth.names() {
         args.extend(["--env", name]);
     }
@@ -1415,7 +1466,7 @@ fn exec_seat_reclaim(
         args.extend([*flag, *value]);
     }
     args.extend(["--grace-secs", &grace]);
-    match command_status_env(&args, &auth.child_env(), EXEC_TIMEOUT) {
+    match command_status_env(&args, &auth.child_env(), budget.unwrap_or(EXEC_TIMEOUT)) {
         Ok((true, output)) => SeatVerb::Answered(output),
         Ok((false, _)) => SeatVerb::Rejected,
         Err(error) => SeatVerb::Unavailable(error.context(

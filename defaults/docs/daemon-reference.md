@@ -7842,6 +7842,14 @@ the startup jitter (up to the jitter window), the configured cap, and the
 first tick's own run time. `gate_wait_secs` measures how long reconciliation
 kept the gate closed past the jitter deadline (#14560).
 
+Every completed tick also logs `work_finder: tick N complete … pre_span_ms=
+reclaim_ms= reclaim_ran= cpu_fallback_ms= span_ms= publish_ms= listed_at=`
+(#14562, #14591, #14560). `completed_at` identifies the queue gauges and
+span for the completed tick. When a draw continues past the UTC minute in
+which its listings were weighed, an earlier queue batch can also go out.
+`listed_at` gives that batch's original observation time. `listed_at=none`
+means the tick exported only its completion batch or had no OTLP sink.
+
 ### Per-agent scope MemoryMax (#11094, #12246, #16271)
 
 On a systemd host each agent's `--user` scope gets a `MemoryMax`, so an
@@ -9206,6 +9214,12 @@ flips spend. A read never goes to it, whatever its class or cause:
 - **Exception, no pool at all.** A host with no reader pool (no readers
   configured, another forge, a target with no repo) has no reader to be out of
   budget; its reads run on the only credential it has, pinned the same way.
+  A gateway configured for the repo's owner is a pool (#17514): with no
+  reader behind it, a withdrawal, failed key lookup, or failed `gh` version
+  check sheds the read. The daemon establishes this policy before its first
+  fleet-store fetch. A verified executable is required to use a profile.
+  Fronts and CLI processes share gateway outage holds in their writable
+  cache, including workers with a read-only profile mount.
 - **Guard.** `tests/writer_read_guard.rs` fails the build if a retired fallback
   name reappears, a new file pins a read to the writer without being listed,
   a daemon read builder stops marking its reads `reader_only()`, a
@@ -10245,6 +10259,8 @@ re-walk `.loom/claude-config/*/tmp` every 60 seconds.
 | `LOOM_SCRATCH_RECLAIM_CLONE_REMOVE_AFTER_HOURS` | `autonomous.worktreeReaper.scratchReclaim.cloneRemoveAfterHours` | env > config > default | `720` (30 days); `0` = off |
 | `LOOM_SCRATCH_RECLAIM_MIN_INTERVAL_SECS` | `autonomous.worktreeReaper.scratchReclaim.minIntervalSecs` | env > config > default | `1800` (30 min) |
 | `LOOM_SCRATCH_RECLAIM_DRY_RUN` | `autonomous.worktreeReaper.scratchReclaim.dryRun` | env > config > default | `true` (preview for per-ticket scratch roots) |
+| `LOOM_SCRATCH_RECLAIM_MAINTENANCE_WINDOW_SECS` | `autonomous.worktreeReaper.scratchReclaim.maintenanceWindowSecs` | env > config > off | `0` (off); at most the seat verb's own 600 s exec budget |
+| `LOOM_SCRATCH_RECLAIM_MAINTENANCE_MIN_INTERVAL_SECS` | `autonomous.worktreeReaper.scratchReclaim.maintenanceMinIntervalSecs` | env > config > pass cooldown | `minIntervalSecs` (`1800`, 30 min) |
 
 The two clone windows drive the private-workspace seat pass's clone eviction
 (#16005, #16145): an idle additional clone (`work/<slug>`) loses its

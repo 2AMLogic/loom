@@ -1753,6 +1753,12 @@ fn prepare_worker<'a>(
                         command.env("LOOM_MODEL", model);
                     }
                 }
+                if let Some(model) = &model {
+                    trace_identity.insert("loom.model".into(), model.clone());
+                }
+                if let (_, Some(effort)) = adapter_launch_facts(&runtime, &args.args) {
+                    trace_identity.insert("loom.effort".into(), effort);
+                }
                 let launch = credential::tier3_launch_record(&runtime, model.as_deref(), &selected);
                 writeln!(log, "# LOOM_LAUNCH {launch}").map_err(|e| {
                     LaunchError::config(e.to_string()).with_stage(LaunchStage::LogWrite)

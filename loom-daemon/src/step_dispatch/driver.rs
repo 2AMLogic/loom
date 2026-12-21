@@ -57,6 +57,10 @@ pub struct TickInputs<'a> {
     /// The discovery tier chain that builds the tick's snapshot (#12311,
     /// `forge.mirror.discovery`).
     pub discovery: crate::discovery::Chain,
+    /// Called once the tick's listings are weighed and before its first
+    /// spawn, with the report as the draw then sees it (#14560): the loop
+    /// captures the queue count from it for publication during a slow draw.
+    pub on_listed: Option<&'a (dyn Fn(&TickReport) + Sync)>,
 }
 
 /// What a workspace's listing said beyond its items.
@@ -1015,6 +1019,24 @@ impl StepDriver {
             &mut spawner,
             &offers,
             &local_role_holds,
+            &mut |report| {
+                for (idx, failed, listing, held) in &notes {
+                    note_listing(report, *idx, failed.as_ref(), *listing, *held);
+                }
+                // #15182: a repo the gather deadline skipped was never listed this
+                // tick — its ready queue is unread, not empty. Recording the listing
+                // incomplete gives it the same #11139 treatment a partial listing
+                // already gets, so consumers that read a missing row as a departure
+                // (the disposition tracker, dwell, dispatch eligibility) preserve its
+                // rows instead of emitting false `left_queue` observations.
+                for idx in &deadline_skipped {
+                    report.note_listing(*idx, false);
+                }
+                report.note_halts(input.halted, Some(input.halt_causes), input.roots.len());
+                if let Some(observe) = input.on_listed {
+                    observe(report);
+                }
+            },
         );
         // An offer the tick did not claim failed a gate or found no slot:
         // give it back so its row does not sit out the captain's TTL.
@@ -1067,20 +1089,7 @@ impl StepDriver {
             budget: result.budget,
             stop: Some(result.stop.as_str()),
         });
-        for (idx, failed, listing, held) in &notes {
-            note_listing(&mut report, *idx, failed.as_ref(), *listing, *held);
-        }
-        // #15182: a repo the gather deadline skipped was never listed this
-        // tick — its ready queue is unread, not empty. Recording the listing
-        // incomplete gives it the same #11139 treatment a partial listing
-        // already gets, so consumers that read a missing row as a departure
-        // (the disposition tracker, dwell, dispatch eligibility) preserve its
-        // rows instead of emitting false `left_queue` observations.
-        for idx in &deadline_skipped {
-            report.note_listing(*idx, false);
-        }
         report.occupancy = Some(total + report.dispatched);
-        report.note_halts(input.halted, Some(input.halt_causes), input.roots.len());
         if !result.passes.is_empty() {
             log::info!(
                 "work_finder: step tick: {} draw(s), {} spawned of {} slot(s), stopped {}, \

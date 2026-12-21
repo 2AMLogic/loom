@@ -183,7 +183,7 @@ cycle) is added only when loom-ui's error tracking shows it is needed.
 | [`sweep.started`](#sweepstarted) / [`sweep.phase`](#sweepphase) / [`sweep.completed`](#sweepcompleted) / [`sweep.identity`](#sweepidentity) | log, native + OTLP | `observability/collector.rs` (+ `collector/identity.rs`), `observability/queue.rs`, `observability/shutdown.rs`, `observability/backfill.rs`; `sweep.started` carries the dispatch facts (`model`, `effort`, `effort_source`, `model_source`, `runtime`, `attempt_index`, `trigger`, `previous_sweep_id`, #11280; `dispatch_origin`, #11444) from `sweep_registry/start_facts.rs` |
 | Phase spans (`trace.span`: `loom.phase`, `loom.role_attempt`) | span, OTLP only | `observability/lifecycle.rs` → `observability/otlp/traces.rs`; see [`tracing.md`](tracing.md#owned-lifecycle-instrumentation). A role tick's `loom.role_attempt` root also carries `loom.role_draw.pick`, `.attempt`, `.table_attempt`, `.layer` and optional `.model` when a `roleDraw` table decided the tick (`observability/lifecycle/role_draw.rs`, [role-draw.md](role-draw.md)); it also carries `loom.runtime`, `loom.engine` and, for a session-container run, `loom.session.container` and `loom.session.image_digest` (`observability/lifecycle/role_runtime.rs`, [observability.md](observability.md)). A step-dispatched attempt (`loom.timing_source=terminal_observed`) carries the step's `loom.result` and the launch's `loom.runtime` / `loom.engine` on both spans when the step's end was observed (#14407), and `exit_unobserved` with no runtime when it was not (kill, orphan recovery, host loss, roll-stopped, no observed status and no outcome line); the attempt carries `loom.model` (#16148) on either close, and both `loom.role_attempt` and its `loom.runtime.run` child carry `loom.runtime.session_id` and `loom.runtime.session_store` (#16652) when a runtime session is confirmed to have started (unset on preflight refusal; metadata only, never paths or transcript bytes) |
 | [`pick.decision`](#pickdecision) | log, OTLP only | `observability/pick_decision.rs` (from `role_tick_telemetry.rs` and `work_finder/tick_summary.rs`) |
-| `loom.queue.issues`, `loom.queue.listing_failed_repos`, `loom.queue.listing_incomplete_repos`, `loom.queue.seen` ([`metric.points`](#metricpoints)) | metric | `observability/ops/queue.rs` |
+| `loom.queue.issues`, `loom.queue.listing_failed_repos`, `loom.queue.listing_incomplete_repos`, `loom.queue.seen`, `loom.dispatch.candidates` ([`metric.points`](#metricpoints)) | metric | `observability/ops/queue.rs` |
 | `loom.queue.oldest_wait`, `loom.queue.starved[.by_reason]`, `loom.queue.dispatch_wait[.samples]` ([`metric.points`](#metricpoints)) | metric | `observability/ops/dwell.rs` |
 | [`loom.dispatch.disposition`](#loomdispatchdisposition-issue-9222-per-issue-why-is-it-waiting) rows (`loom.queue.*` attributes) and `loom.queue.disposition_rows_dropped` | span + metric, OTLP only | `observability/ops/disposition.rs` |
 | [`host.health`](#hosthealth) | gauges, native + OTLP | `observability/collector.rs` (+ `exporter.rs`, `sender.rs`) |
@@ -1601,6 +1601,179 @@ GROUP BY runtime, model, role, class
 ORDER BY steps DESC
 ```
 
+#### The failed step's close: category, artifact, model, cost and `step.stderr` (#16734)
+
+A step whose close is not a success used to carry only `loom.failure_class`
+and `loom.exit_code`. Over two hours on 2026-12-03 Builder success was 46%,
+and the failed spans could not say which model ran, why the session stopped,
+whether it left work behind, or what it cost: an operator opened the host's
+step log per failure to tell a runtime failure from a session that built
+something and never reported it. A failure close (`loom.result = failure`) now
+carries the bounded attributes below beside its class, and emits a
+[`step.stderr`](#stepstderr) log record tied to the failing `loom.sweep` span
+(`trace_id` + `span_id`) when the dispatch section recorded diagnostic stderr.
+A planned roll interruption (`loom.result = interrupted_by_roll`) is not a
+failure, so it carries neither `loom.failure_class` nor
+`loom.step.failure_category` (nor `step.stderr`), while a non-success Builder
+still records its resolved model, effort, artifact facts and reported usage. A
+success carries none of these failure facts. All span keys are on the daemon
+export allowlist and the collector's span `keep_keys` (contract-tested).
+
+| span attribute | value |
+|---|---|
+| `loom.exit_code` | The status the step's process exited with — **the same observed status its class was derived from**, so `exit-1` carries `"1"` and never `"0"`. Absent when no status was observed (`exit-unobserved`), and on a timeout or a cancel: absent is unknown, never `0`. A session that reports `class=failed` and exits cleanly closes `step-outcome-failed` with `"0"`, which is a real zero. |
+| `loom.step.failure_category` | Why a failed step stopped (`loom.result = failure` only), one value from the fixed set below. Always present on a failure close; `unknown` is the explicit fallback, never an absence. The class (`loom.failure_class`) says how the end looked; the category says what caused it. |
+| `loom.step.artifact.commits_ahead` | Builder steps only. The commits on `feature/issue-N` that the default-branch tip does not have, as the step left its worktree. |
+| `loom.step.artifact.branch_pushed` | Builder steps only. `true` when the branch's tip is also its remote-tracking ref's commit. `false` only when `origin`'s fetch refspec maps the branch onto that ref (so a push from the checkout moves it) and the ref is absent or at another commit. With no such mapping — a fetch narrowed to `main`, say — the local refs say nothing about the remote and the attribute is absent. No network read is made. |
+| `loom.step.artifact.pr_open` | Builder steps only. `true` when the forge holds an **open** PR on the branch, `false` when it holds none or only a closed one. |
+| `loom.model` | The model the launch resolved, for every runtime: read off the `loom.runtime.run` spans the launcher opened under the step's own trace (#16148's rule — the runs must agree; two launches that disagree name none), falling back to the step's own `# LOOM_LAUNCH` record when no run span was written. Present for OpenCode, Claude, Codex, Pi, Kimi and pooled tier-3 (`agy`) launches alike, beside `loom.configured_model` (what dispatch requested). |
+| `loom.effort` | The reasoning effort the launch resolved, read like `loom.model`; it replaces the dispatch's configured effort on the close, because the run is the evidence of what ran. A model or effort the run spans **disagree** on is left to the dispatch's value: the step's `# LOOM_LAUNCH` record is one of the disputed launches, so it does not settle the disagreement. |
+| `loom.tokens.{input,output,cache_read,cache_write,total}` | Builder non-success closes, when usage was measured (plus `cache_write_5m`, `cache_write_1h` and `gen_ai.usage.*`; Codex omits `cache_write*` when zero, #14166). Summed across the attempt's per-model rows. Read once at the close from **this dispatch's own section** of the step log (header to the next header), so a retry in a reused per-item log never inherits an earlier attempt's runtime, session ids or counters: OpenCode and Codex by the section's session ids, Agy and Pi from the section's own stream. The same read feeds the step's per-model `loom.runtime.usage` spans; nothing is read twice. Measured zero is `"0"`; unread usage omits every counter and sets `loom.usage.missing_reason`. A Claude step's usage needs a transcript walk, which never runs under the registry lock, so its close carries no usage keys and its cost rides the `loom.runtime.usage` spans under the same root. |
+| `loom.cost.usd_estimate` / `loom.cost.plan_credits_estimate` | Builder non-success closes, from `Pricing::active()` (`gen_ai.cost.usd_estimate` and `loom.pricing.{source,verified_on,plan_credits_verified_on}` beside them). Summed over the token-bearing model rows when every one of them has a rate (`"0.000000"` for a measured-zero run); a zero-token row costs nothing and neither blocks nor adds to an estimate, for USD and plan credits alike. When any token-bearing model lacks a USD rate, `loom.cost.usd_estimate` is omitted and `loom.pricing.source = unpriced`. |
+| `loom.usage.missing_reason` | Builder non-success closes whose usage could not be read (`no_step_log`, `no_session_id`, `no_model_session`, `store_unreadable`, `session_not_found`, `no_usage_tokens`, `no_attributable_usage`). Per-model `loom.runtime.usage` / `loom.runtime.usage_missing` child spans and `role_tick.outcome` are preserved unchanged beside the close. |
+
+**Each artifact fact is absent when its read did not establish it.** A
+`0` for `commits_ahead` or a `false` flag is reported only when git or the
+forge answered: with no issue worktree, no such branch, no base, or a forge
+read that failed, the attribute is absent rather than a default. A failed
+forge read is not "no PR". Read an absent artifact attribute as *unknown*.
+
+**How to read the numeric attributes.** Every OTLP span attribute is exported
+as a `stringValue` (`observability/otlp/traces.rs`), `loom.exit_code`, counts
+and cost estimates included. Read them from `attributes_string`, or cast
+explicitly: `toInt64OrNull(attributes_string['loom.exit_code'])` gives `1` for
+an `exit-1` close and `NULL` (not `0`) for an unobserved exit. Querying
+ClickHouse's `attributes_number['loom.exit_code']` returns the `Map(String,
+Float64)` default of `0` on every row. That is a possible explanation for the
+`exit-1` spans that appeared to carry `0` (the original fleet query is not
+available to confirm it); on the span itself, the class and the code come from
+one observed status and never disagree.
+
+The fixed set of failure categories, each with the step evidence that
+produces it. The cause is read first — the operator's act, the clock, a
+kill, a limit, the provider, a refusal, then a build-gate failure — and with
+no cause named, the shape of what the session left:
+
+| `loom.step.failure_category` | Evidence, in precedence order |
+|---|---|
+| `cancelled` | An operator or the daemon cancelled the step. |
+| `timeout` | The reaper killed the step at its role timeout, or the adapter's own terminal record said `TIMEOUT`. |
+| `crash` | The step's scope killed it at its memory ceiling (#16273), or the adapter's terminal record said `FATAL` or `CWD_DELETED`. |
+| `session-limit` | Context, model or session turn limit ended the run (`model_limit_kill` #13905, or the adapter's `SESSION_LIMIT`). |
+| `provider-error` | Exit-time provider feedback said the seat was exhausted (#13966) or rate-limited (#16599), or the adapter's terminal record said `TOKEN_EXPIRED`, `TOKEN_EXHAUSTED`, `MODEL_CREDITS_EXHAUSTED`, `MODEL_REFUSAL` or `RECOVERABLE`. |
+| `sandbox-refusal` | The launcher's typed rejection was `preflight_containment` or `preflight_egress_proxy`, the runtime's sandbox refused every tool call (#14455), or the adapter's terminal record said `SANDBOX_UNAVAILABLE`, `SESSION_DOWN`, `SESSION_MOUNT_STALE` or `HOOKS_UNTRUSTED`. A `preflight_credential` rejection is a `provider-error`. |
+| `launch-error` | The launcher refused to start the run for any other typed reason: an invalid model or effort selection (`preflight_profile_selection_*`), a missing runner, a log it could not write, a role or workspace admission, or the untyped `preflight_rejected`. |
+| `test-failure` | The step's latest `build_gate.run` span closed in error (`loom-daemon preflight`), or the session reported `class=failed reason=preflight_unresolved`. |
+| `outcome-failed` | The session wrote `LOOM_STEP_OUTCOME class=failed` and no cause above was named. Its own reason token rides `loom.step.outcome.reason`. |
+| `no-artifact` | The session wrote `class=noop`: a Builder that opened no PR. |
+| `no-report` | The session wrote no outcome line at all — the missing completion report. The artifact attributes say whether it left work behind. |
+| `unknown` | A failure that fit none of the above (a verdict or refusal line beside a failed end). |
+
+#### `step.stderr`
+
+The worker's diagnostic stderr never rides a span attribute (keeping attribute
+cardinality bounded). When a step closes with `loom.result = failure` and its
+own dispatch section holds diagnostic stderr or `{"type":"error",...}` events,
+and its close returned the span's context (no record is emitted without one),
+the daemon emits one `ERROR` log record (`loom.kind = step.stderr`,
+`event_name = step.stderr`) carrying the failing `loom.sweep` span's
+`trace_id` and `span_id`:
+
+- **Selected, scrubbed, bounded (`<= 2,000` UTF-8 bytes).** The producer skips
+  Codex `user`, `codex`, `thinking` and `exec` blocks until the section's
+  last `tokens used` trailer and its count. An earlier trailer, such as one
+  printed by a command inside an `exec` block, does not end a block. A step
+  that ends inside a block can therefore omit a genuine terminal error, and
+  so can an earlier Codex session in the same section. One residual remains
+  for any line-based reader. If a session dies inside a block after a
+  command printed a trailer, that printed trailer is the last one, and the
+  diagnostic-shaped lines after it are selected. The safe result would be to
+  export nothing from the unterminated block, but a printed trailer cannot be
+  told from a real one. Outside those blocks the producer selects
+  `{"type":"error",...}` summaries and diagnostic-shaped lines, including
+  `error:`, `fatal:`, a panic, a traceback or a signal death. The step log
+  combines stdout and stderr, so an unframed assistant reply in one of
+  those shapes can also be selected. The producer keeps complete lines in
+  the last 16 KiB of raw diagnostics. If the final line alone exceeds that
+  limit, the body reads `[oversized diagnostic line omitted]`. A cut inside
+  a private-key block redacts the remainder of that block. Selected
+  lines pass `session_output::redact::scrub` (`loom.step.stderr.redaction =
+  producer/v3`) before clipping to the last 2,000 bytes
+  (`loom.step.stderr.truncated_bytes` records any dropped front bytes), and
+  `transform/step_stderr_redaction` re-scrubs the body at the collector
+  gateway ahead of `transform/privacy`.
+- **Log attributes**: `loom.sweep_id`, `loom.role`, `loom.stage`,
+  `loom.issue` / `loom.pr_number`, `loom.repo`, `loom.repo.visibility`,
+  `loom.runtime`, `loom.failure_class`, `loom.step.failure_category`,
+  `loom.step.stderr.redaction`, and optional
+  `loom.step.stderr.truncated_bytes`.
+
+**Why Builder steps failed**, by category, class and the model that ran
+(SigNoz; one day):
+
+```sql
+SELECT
+  attributes_string['loom.step.failure_category'] AS category,
+  attributes_string['loom.failure_class'] AS class,
+  if(attributes_string['loom.model'] != '',
+     attributes_string['loom.model'],
+     attributes_string['loom.configured_model']) AS model,
+  attributes_string['loom.runtime'] AS runtime,
+  count() AS steps
+FROM signoz_traces.signoz_index_v3
+WHERE name = 'loom.sweep'
+  AND attributes_string['loom.result'] = 'failure'
+  AND attributes_string['loom.role'] = 'builder'
+  AND attributes_string['loom.step.failure_category'] != ''
+  AND timestamp >= now() - INTERVAL 1 DAY
+GROUP BY category, class, model, runtime
+ORDER BY steps DESC
+```
+
+**Built but never reported, or made nothing** — the `no-report` closes by
+what they left behind:
+
+```sql
+SELECT
+  attributes_string['loom.step.artifact.commits_ahead'] AS commits_ahead,
+  attributes_string['loom.step.artifact.branch_pushed'] AS branch_pushed,
+  attributes_string['loom.step.artifact.pr_open'] AS pr_open,
+  count() AS steps
+FROM signoz_traces.signoz_index_v3
+WHERE name = 'loom.sweep'
+  AND attributes_string['loom.result'] = 'failure'
+  AND attributes_string['loom.role'] = 'builder'
+  AND attributes_string['loom.step.failure_category'] = 'no-report'
+  AND timestamp >= now() - INTERVAL 1 DAY
+GROUP BY commits_ahead, branch_pushed, pr_open
+ORDER BY steps DESC
+```
+
+**Builder success rate.** A step's own end closes its span with
+`loom.result` = `success` or `failure`, or `interrupted_by_roll` when a
+planned version roll stopped it (#11263). That last one carries
+`loom.recovered = true`, the step is resumed under the new daemon, and it is
+neither a success nor a failure. A rate whose denominator is every close
+counts each one as a failure — 23 Builder steps in six hours on 2026-12-03.
+Divide successes by successes **plus failures**:
+
+```sql
+SELECT
+  countIf(attributes_string['loom.result'] = 'success') AS successes,
+  countIf(attributes_string['loom.result'] = 'failure') AS failures,
+  successes / (successes + failures) AS success_rate
+FROM signoz_traces.signoz_index_v3
+WHERE name = 'loom.sweep'
+  AND attributes_string['loom.role'] = 'builder'
+  AND attributes_string['loom.result'] IN ('success', 'failure')
+  AND timestamp >= now() - INTERVAL 1 DAY
+```
+
+Each query filters on `name = 'loom.sweep'`: a step's Builder phase and
+role-attempt spans carry the same `loom.role` and can mirror the step's
+`loom.result` (#14407), so without the name filter a run that emits more
+child spans is counted more times.
+
 ### `session.summary`
 
 One transcript's session shape (Issue #8757, G3 of epic #8714) — emitted by the
@@ -1999,7 +2172,8 @@ Every other name is a **`Gauge`**:
 
 | Metric | Unit | Cadence |
 |---|---|---|
-| `loom.dispatch.candidates`, `loom.dispatch.max_concurrent` | count | every work-finder tick |
+| `loom.dispatch.candidates` | count | with each queue batch (same value and timestamp as `loom.queue.seen`); Fleet reads this as its listed count |
+| `loom.dispatch.max_concurrent` | count | once per completed work-finder tick, including empty ticks |
 | `loom.dispatch.pool_items` (`repo`, `step`, #12734) | count | every step-engine tick, non-zero pairs only (absence means zero) |
 | `loom.dispatch.excluded_items` (`repo`, `reason`, #12734) | count | every step-engine tick, non-zero pairs only (absence means zero) |
 | `loom.dispatch.cap_term` (`kind` = `configured`, #11858) | count | every multi-workspace tick |
@@ -2014,12 +2188,12 @@ Every other name is a **`Gauge`**:
 | `loom.host.root_volume.shared_with_worktree` | `1` (boolean gauge) | `host.health` interval |
 | `loom.host.codex_workspace_volume.used_bytes` (`account` = seat name) | bytes | when that seat is measured: one seat attempted per pass, one pass every 900 s by default (`observability.seatVolumeSampleIntervalSecs`, #17497) |
 | `loom.host.codex_workspace_volume.total_used_bytes` | bytes | after a pass with fresh readings for the complete inventory: absent until the first full rotation, and whenever a seat's reading is missing or older than one rotation |
-| `loom.queue.issues` | count | every work-finder tick |
-| `loom.queue.listing_failed_repos` | count | every work-finder tick |
-| `loom.queue.listing_incomplete_repos` | count | every work-finder tick |
-| `loom.queue.seen` (#13007) | count | every work-finder tick, `0` included; equals `queue.snapshot`'s `seen` |
-| `loom.queue.already_landed` (`reason` = `forge_closed`/`forge_closed_not_planned`/`journal_landed`/`unknown`, #11858) | count | every work-finder tick, `0` included |
-| `loom.queue.host_shard` (`shard_count`, #12827) | shard index | every work-finder tick whose dispatch plan has sharding configured and this host's index known; absent otherwise (never a `0` for "unsharded") |
+| `loom.queue.issues` | count | on every work-finder completion, plus the pre-spawn pool during a slow draw when its listing has a separate UTC minute (#14560) |
+| `loom.queue.listing_failed_repos` | count | with each `loom.queue.issues` batch |
+| `loom.queue.listing_incomplete_repos` | count | with each `loom.queue.issues` batch |
+| `loom.queue.seen` (#13007) | count | with each `loom.queue.issues` batch, `0` included; equals `queue.snapshot`'s `seen` |
+| `loom.queue.already_landed` (`reason` = `forge_closed`/`forge_closed_not_planned`/`journal_landed`/`unknown`, #11858) | count | with each `loom.queue.issues` batch, `0` included (`0` at the listed batch: the landed guard runs at spawn) |
+| `loom.queue.host_shard` (`shard_count`, #12827) | shard index | at the work-finder tick's completion, when its dispatch plan has sharding configured and this host's index known; absent otherwise (never a `0` for "unsharded") |
 | `loom.dispatch.idle_slots` | count | every work-finder tick with an occupancy reading |
 | `loom.dispatch.busy_slots` (`role`; step series also carry `pool="step"` and `loom.daemon.process_instance_id`), `loom.dispatch.role_max_concurrent`, `loom.dispatch.role_idle_slots` | count | every work-finder tick |
 | `loom.dispatch.running_oldest_age_sec` (`role`, `pool="step"`), `loom.dispatch.running_by_age` (`role`, `pool="step"`, `age`), #12873 | seconds, count | every work-finder tick (default 60 s) once a registry has published its steps; the oldest age only for a role with a live step |
@@ -2120,6 +2294,26 @@ dispatch plan, labelled with the configured `shard_count` (one fixed value per
 host, so one series per host); an unsharded host exports no point. Issue numbers and repos are never labels. The per-issue rows travel in
 `queue.snapshot`.
 
+The work finder captures the pre-spawn queue when the listings are weighed
+(#14560). Fleet can use that count while a slow draw is still running. Its
+SigNoz gauge query groups samples in 60-second UTC buckets and can return
+either value when two inserts share a series and a bucket. The publisher
+therefore holds the listing until its source minute closes. A draw that
+finishes in that minute exports only its completion. The publisher also
+skips a listing whose minute already holds the previous completion.
+
+With an OTLP exporter, this adds at most one `metric.points` record per tick
+and makes no additional forge calls. Every point in the listed batch carries
+the original observation time, logged as `listed_at`. Rows awaiting their
+first draw count as `loom.queue.issues{state="ready",reason="undrawn"}`.
+Completion updates the drawn dispositions and clears `undrawn` to zero. The
+completion batch, tick span, disposition rows and `loom.dispatch.max_concurrent`
+share `completed_at`. Both queue batches include `loom.queue.seen` and
+`loom.dispatch.candidates` so Fleet's listed count shares the queue's source
+time. The `Loom work finder stale` alert learns the tick interval from the
+once-per-completion `loom.dispatch.max_concurrent` gauge; its samples exist
+on older daemons too.
+
 `loom.dispatch.pool_items` (#12734) is the canonical **dispatchable depth**:
 the items the work finder can draw right now, per `repo` and `step` (a
 `Step` name), read after claims and the Builder hold are applied, so a held
@@ -2131,7 +2325,7 @@ count overstates it. `loom.dispatch.excluded_items` is the complement, per
 `review_lane_parked`, `host_constraint`). Both emit non-zero pairs
 only, so an absent series means zero. `repo` is the registered workspace
 slug; `step` and `reason` are closed sets, so cardinality is bounded.
-`loom.dispatch.candidates` is unchanged and still counts both together.
+`loom.dispatch.candidates` counts both together.
 
 `loom.dispatch.cap_term` (#11858) carries the cap's terms. Since #12406 the
 only term is `kind="configured"`: the cap is `autonomous.workFinder.maxConcurrent`
@@ -2624,7 +2818,7 @@ Tokens, providers and pools (Issues #8908, #8931):
 | `loom.egress.requests` / `.tokens` / `.latency` / `.ttft` | delta `Sum` | `{request}` / `{token}` / `s` / `s`; labels `provider`, `account` (the seat), `model`, `role`, `outcome` (`ok`/`error`), `reason` (classified code on an error), plus `kind` (`input`/`output`/`cache_read`/`cache_write`) on `.tokens` | egress-proxy observe mode (#11300), default off: one set per proxied provider request. Counts and classified codes only, never a body or credential |
 | `loom.egress.request` span | own root trace (derived from launch id, start, sequence) | `loom.egress.{seat,tap,profile,launch_id,status,latency_ms,ttft_ms,error_code,stream}`, `loom.runtime`, `loom.role`, `loom.issue`, `loom.pr_number`, `loom.sweep_id`, `loom.model`, `loom.tokens.*` | the per-request record behind the metrics above, carrying the ids too high-cardinality for a label |
 | `loom.runtime.usage` span | one per **model**, child of the unit it measures (see below) | `loom.usage.scope` (`execution` \| `attempt`), `loom.model`, `loom.tokens.input`, `.output`, `.cache_read`, `.cache_write` (= `.cache_write_5m` + `.cache_write_1h`), `.total`; turn-level prompt-cache diagnostics: `loom.usage.turn_count` (deduplicated assistant turns folded into the row; absent when `0`/unmeasured), `loom.tokens.first_turn_cache_read` and `loom.tokens.first_turn_cache_write` (5m + 1h) on the session's chronologically earliest observed turn for the model (absent when unmeasured), `loom.usage.prompt_cache_ttl` (`5m` \| `1h` \| `mixed` — emitted only for Claude rows whose `usage.cache_creation` TTL split was measured and non-zero; absent on Codex/OpenCode/Kimi, flat-only legacy Claude rows, or zero cache writes); aliases `gen_ai.usage.input_tokens` (**uncached input only, NOT total input** — decision #9315: kept, following Anthropic's vocabulary and so that `input + cache_read + cache_write` never double-counts; a generic OTel GenAI consumer must add `.cache_read_input_tokens` and `.cache_creation_input_tokens` to get total input, as the downstream telemetry consumer must), `.output_tokens`, `.cache_read_input_tokens`, `.cache_creation_input_tokens`; `llm.billing`, `llm.credential.kind`, `llm.provider.profile` (see [LLM billing class](#llm-billing-class-10749)); `llm.account` (the seat every run it covers agrees on, see [Pool seat](#pool-seat-15291-15418)); `loom.cost.usd_estimate` = `gen_ai.cost.usd_estimate` with `loom.pricing.verified_on` and `loom.pricing.source` (`asset` \| `compiled` \| `unpriced` — the last on a span whose tokens no USD rate row covers, #16149); `loom.cost.plan_credits_estimate` with `loom.pricing.plan_credits_verified_on` on a Z.ai Coding Plan model (its plan credits, never dollars — see [Plan credits](#plan-credits-16149)); optional `loom.runtime` (a role tick whose usage came from Claude Code transcripts reports `claude`; a sweep or step reports the runtime its usage was read from, so a Codex run with no `# LOOM_LAUNCH` record still reports `codex` — #14166), `loom.role`, `loom.attempt`, `loom.sweep_id`, `loom.issue`, `loom.pr_number` | one unit's exact token usage for one model (#8908, #9204, #9303). Absent when usage is unknown or has no model rows; a model row's measured-zero counter is `"0"`. No USD attributes for a model the rate card does not know (never a Sonnet fallback) — such a span says so with `loom.pricing.source=unpriced` (#16149), so the gap is countable from the span and not only visible as a daemon warn. Covered runtimes: Claude, Codex, OpenCode, Kimi and Pi — including step-dispatched runs for Claude, Codex, OpenCode and Kimi (the runtime marker is read from the step's own log, #14166); Pi covers sweep-dispatched runs only (its usage is the launch log's `--mode json` stream, which a step's own log does not carry, so a step-dispatched Pi run resolves its runtime but yields no usage span yet); the cache-write attributes (`loom.tokens.cache_write`, `.cache_write_5m`, `.cache_write_1h`, `gen_ai.usage.cache_creation_input_tokens`) are **absent** on a Codex span whose rollout reported no cache-write tokens (its reader cannot tell "not reported" from `0`, #14166), and a measured `"0"` for every other runtime |
-| `loom.runtime.usage_missing` span | one per unit whose usage could not be read, child of the unit (like the usage span) | `loom.usage.missing_reason` — a fixed set: `no_step_log` (the step's own log or dispatch header was unreadable, so session ids are unknown), `no_session_id` (a native-store run's own log names no session id — a step's dispatch region, or a role tick's invocation-owned output (#14664) — and the directory + window read found nothing, or — for a role tick on OpenCode, which is never read through that key (#16307) — no such read was made at all; a session may have run, and only `no_model_session` rules one out; Codex ids that WERE captured are searched by id + window and report the store/session reasons instead, #14664), `no_model_session` (no model session started (#16148): the run's own output was read, its event stream was legible, and no event named a session — the harness ran and started nothing, so there is no usage to read), `store_unreadable` (candidate usage data absent, unreadable or interrupted), `session_not_found` (all candidate stores read, none holds a session the log names), `no_usage_tokens` (the named session — or, for a Claude tick, the attributable transcript — recorded no tokens in the window), `no_attributable_usage` (usage could not be attributed to this run and the reader can say nothing more specific — a Claude tick whose scan found no attributable transcript, #15911; Codex and OpenCode by-id misses report a concrete reason above instead, #14664), `no_sweep_window` (an exact-ID lookup without a bounded usage window, or a sweep with no start instant); `loom.usage.scope`, `loom.lane` (`step` \| `ratification` \| `role_tick` \| `sweep`), `loom.runtime` (from launch metadata when the log is unavailable), `loom.role`, `loom.sweep_id` | Why a run has no `loom.runtime.usage` span (#14566): never counters, never an estimate. Emitted for each completed run whose usage was unreadable and whose trace context is known; a run with no persisted trace has nowhere to hang a span and is a daemon `warn` instead. Count the gap with `count()` of `loom.runtime.usage_missing` grouped by `loom.usage.missing_reason`. |
+| `loom.runtime.usage_missing` span | one per unit whose usage could not be read, child of the unit (like the usage span) | `loom.usage.missing_reason` — a fixed set: `no_step_log` (the step's own log or dispatch header was unreadable, so session ids are unknown), `no_session_id` (a native-store run's own log names no session id — a step's dispatch region, or a role tick's invocation-owned output (#14664) — and the directory + window read found nothing, or — for a role tick on OpenCode, which is never read through that key (#16307) — no such read was made at all; a session may have run, and only `no_model_session` rules one out; Codex ids that WERE captured are searched by id + window and report the store/session reasons instead, #14664), `no_model_session` (no model session started (#16148): the run's own output was read, its event stream was legible, and no event named a session — the harness ran and started nothing, so there is no usage to read), `store_unreadable` (candidate usage data absent, unreadable or interrupted), `session_not_found` (all candidate stores read, none holds a session the log names), `no_usage_tokens` (the named session — or, for a Claude tick, the attributable transcript — recorded no tokens in the window), `no_attributable_usage` (usage could not be attributed to this run and the reader can say nothing more specific — a Claude tick whose scan found no attributable transcript, #15911; Codex and OpenCode by-id misses report a concrete reason above instead, #14664), `no_sweep_window` (an exact-ID lookup without a bounded usage window, or a sweep with no start instant), `run_interrupted` (recovery closed the run (#15911): the daemon that owned it — a version roll, a lost daemon — exited before the run's close pass read its usage; nothing was read, and the run's own `loom.result` — `interrupted_by_roll`, `process_lost` — says how it ended); `loom.usage.scope`, `loom.lane` (`step` \| `ratification` \| `role_tick` \| `sweep`), `loom.runtime` (from launch metadata when the log is unavailable), `loom.role`, `loom.sweep_id` | Why a run has no `loom.runtime.usage` span (#14566): never counters, never an estimate. Emitted for each completed run whose usage was unreadable and whose trace context is known — by the close pass, and by recovery for each run in a journal it closes. A ratification key session journals its `run_interrupted` span as an open, daemon-owned entry before its `loom.role_attempt` root closes (#15911): its close pass’s usage or `usage_missing` span under that root pays the debt; if the daemon stops first, recovery completes the entry as written, and until one or the other the journal neither retires nor is quarantined. Readers that predate #15911 see that open entry as an ordinary open span. A run with no persisted trace has nowhere to hang a span and is a daemon `warn` instead. Count the gap with `count()` of `loom.runtime.usage_missing` grouped by `loom.usage.missing_reason`. |
 | `loom.runtime.finish` span | one per **OpenCode session** a step's own dispatch region names (an attempt, in first-appearance order), child of the step's `loom.sweep` root | `loom.attempt` (1-based within the step); `loom.finish.reason` (the harness's finish reason on the session's last `step_finish` — `stop`, `length`, `tool-calls`, … — or `other` when it is not one bounded token); `loom.finish.reasoning_tokens` (that message's reasoning-token count); `loom.finish.outcome_line` (`accepted` \| `rejected` \| `none`: a text event of the session carried the step's `LOOM_STEP_OUTCOME` line, only lines the parser refused, or none at all) with `loom.finish.outcome_line_reject` (`role` \| `target_missing` \| `target_not_number` \| `target_mismatch` \| `class`: the check the last refused line failed) on a `rejected` one; `loom.role`, `loom.sweep_id`, `loom.runtime` | how a Builder step that closed `no-outcome-line` ended (#16938) — on a length cut, on ordinary text, or on an outcome line the parser refused — read from the trace alone, per attempt (see “Splitting a `no-outcome-line` Builder step by cause” below). Written at the step's close beside the usage span, whatever the usage read found, for steps on OpenCode only; the usage span keeps its meaning (the execution's totals, reasoning folded into `output`). Its interval is the step's own window: it carries no per-attempt duration. `loom.finish.reason` is absent when the session finished no message or named none; `loom.finish.reasoning_tokens` when the final event carried no counter — a reported `0` is `"0"`. Counters and closed vocabularies only: never a message's text, never a session id |
 
 In addition to token and cost attributes, `loom.runtime.usage` carries `loom.lane` (`step` | `ratification` | `role_tick` | `sweep`) and propagates agreed trace-wide identity (`loom.repo`, `loom.pr_number`, `loom.issue`, `loom.story_points`) plus launch/attempt-scoped routing (`loom.effort`, `loom.role`, `loom.configured_model`, falling back from the launch's `loom.model` alias when all covered runs agree) so cost-per-PR and routing queries need no cross-span join. Attempt-scoped spans scope launch attributes strictly to that attempt's own runs without borrowing from sibling attempts.
@@ -2640,7 +2834,7 @@ Guard denies (Issue #11582) and generic-guard verdicts (epic #17177):
 | `guard.shadow` span | instant; one per Bash call the Rust guard (run in shadow beside the bash guard by `loom-daemon guard bash --shadow`) would act on, could not fully read, or disagrees with bash about — Rust decision not allow, or `would` set, or parse not `understood`, or Rust decision ≠ bash verdict; a child of the agent's execution span through its trace journal, so only a traced execution exports one (epic #17177) | `loom.guard.verdict` (Rust: `allow`, `ask`, `deny`), `loom.guard.rule` and `loom.guard.category` when a rule fired, `loom.guard.would` (`ask`, `deny`), `loom.guard.parse` (`understood`, `unresolved`, `failed`), `loom.guard.unresolved` (construct classes, comma-separated), `loom.guard.command_sha` (joins the bash `guard.verdict` span), `loom.guard.bash_verdict`, `loom.guard.bash_rule`, `loom.guard.agree` (`true` when bash's verdict equals the Rust decision, or its `would` when the decision is allow), `loom.guard.eval_us`, `loom.role`, `loom.runtime`, `loom.repo`, `loom.sweep_id` | how often the Rust guard would act, where it disagrees with bash, and which constructs it cannot read — the evidence for promoting a rule out of `log` mode ([`guard-hooks.md`](guard-hooks.md#rust-guard-shadow-guardshadow-guardsrustshadow-epic-17177)). Never the command, a path or a reason text |
 | `build_gate.run` span | one per host-side run of `buildGate.command`; pre-flight's is a child of the sweep's execution span, delivered through its trace journal (`LOOM_TRACE_CONTEXT_FILE`; an attended session with no `LOOM_TRACEPARENT` emits none), the main-health gate's is its own root through the ops sink | `loom.build_gate.stage` (`preflight` / `main_health`), `loom.build_gate.tier` (`fast` / `full`), `loom.build_gate.outcome` (`pass` / `pass_flaky` / `fail` / `unresolved` / `timeout` / `unevaluated`), `loom.build_gate.duration_ms`, `loom.build_gate.attempt` (1-based within the pre-flight episode; `1` for main-health) | what host-side gating costs and how often it fails, per stage and tier (#11690: CI is the test gate, pre-flight is the fast tier). Status `error` unless `pass` / `pass_flaky`. Never the command, a path or the output |
 | `reaper.pass` span | one per worktree-reaper pass over one repo and worktree class, through the ops sink: an instant span, its own root (#12461) | `loom.repo` (workspace directory name, never a path), `loom.reaper.class` (`issue` / `pr` / `seat` — the last the private-workspace seat pass, whose `loom.repo` is the seat's account name, #14678), `loom.reaper.phase` (`reap` removes worktrees; `reclaim` removes build-artifact directories from kept ones), `loom.reaper.scanned` / `removed` / `failed` / `preserved` (worktrees for `reap`; artifact directories removed and worktrees left whole for `reclaim`), `loom.reaper.bytes` (bytes freed; `reap` measures only while an ops sink is registered), `loom.reaper.preserved.<reason>` with `<reason>` one of `in_use` / `unmanaged` / `editable_install` / `issue_open` / `pr_open` / `pr_unknown` / `not_merged` / `grace` / `uncommitted` / `private_workspace` / `backup_failed` / `other` (the gate's fixed category, never its wording; absent when 0), `loom.reaper.backed_up` (open-item worktrees whose whole state was pushed to a remote backup ref before removal, #12458; always `0` for `reclaim`), `loom.reaper.backup_refs` (those refs, space-separated — `refs/loom/backup/<issue-N or pr-N>/<branch or detached>/<UTC stamp>` on `origin`, the restore handle; absent when none), `loom.reaper.inspection_incomplete` (`true` on the phase whose inspection stopped early, otherwise absent. For `reap`, a linked checkout in neither `removed`, `failed` nor `preserved` went unevaluated. For `reclaim`, the clone inspection stopped early. Both phases are marked when an older seat report cannot establish which phase stopped, and the host warning reports the unknown phase, #17485) | what the reaper scanned, removed, kept and freed per pass, where #12453 had only host logs and `du`. Status `error` when a removal failed. Carries the daemon version and full SHA like every span |
-| `loom.seat_reclaim` span | instant, its own root, through the ops sink; one per **seat** a private-workspace seat-reclaim walk reached or skipped — ran and skipped alike (Issue #17217) | `loom.seat_reclaim.seat` (the seat's account name, never a host path), `loom.seat_reclaim.host` (this host's id, the same value as the resource's `host.name`), `loom.seat_reclaim.outcome` (`reclaimed` — the in-container verb ran to a usable report, whether or not it freed anything, so "ran and found nothing" stays distinct from "never ran"; `skip(image)` — the session image predates the verb, answers in another protocol, or the exec failed; `skip(busy)` / `skip(stopped)` / `skip(not-idle)` — the pass working as designed, nothing for an operator to fix; `error` — any other failure on the way to the verb), `loom.seat_reclaim.error` (for an `error` outcome only: the step that failed the seat, one of `state-dir` / `lease` / `inspect` / `containment` / `container-identity` / `idle` — a bounded reason an alert can group by, carried in every walk because only a walk that reached no seat says anything in its status, #17485; absent for every other outcome), `loom.seat_reclaim.image` (the session image reference the container runs, `Config.Image` — the in-container verb's version proxy, since a stock release image is tagged with the `loom-daemon` version it ships; compare it with the host daemon's `loom.daemon.version` to spot a stale seat. Absent when the attempt returned before the container was inspected, a busy seat for instance), `loom.seat_reclaim.bytes` (bytes freed; `0` for a skipped seat), `loom.seat_reclaim.scratch_removed` / `.worktrees_removed` / `.trees_removed` / `.clones_removed` (step-scratch entries, linked worktrees, idle clone working trees and idle clones removed; `0` each for a skipped seat, never absent), `loom.seat_reclaim.duration_ms` (the attempt's wall time, a skip's or a run's) | is reclaim running on a host, and what does it free per seat — the store's copy of the walk's completion line, which before #17217 existed only in the host log, so days of `skip(image)` walks went unseen while seat volumes filled to `ENOSPC` (the incident behind #17217). Status `error` on every seat span of a walk that reached **no** seat and had at least one skip an operator must act on (the same predicate as the eager-reclaim alert, `SeatReclaimReport::unusable_cause`), with a fixed status message naming the counts — the shape an alert rule matches; `ok` when any seat ran or every skip was benign. Never the skip's free-text reason, a host path, or the walk's origin. Carries the daemon version and full SHA like every span |
+| `loom.seat_reclaim` span | instant, its own root, through the ops sink; one per **seat** a private-workspace seat-reclaim walk reached or skipped — ran and skipped alike (Issue #17217) — and one per maintenance turn a job admission gave its seat before beginning the job, a turn deferred by the seat's interval included (Issue #17486) | `loom.seat_reclaim.seat` (the seat's account name, never a host path), `loom.seat_reclaim.host` (this host's id, the same value as the resource's `host.name`), `loom.seat_reclaim.outcome` (`reclaimed` — the in-container verb ran to a usable report, whether or not it freed anything, so "ran and found nothing" stays distinct from "never ran"; `skip(image)` — the session image predates the verb, answers in another protocol, or the exec failed; `skip(busy)` / `skip(stopped)` / `skip(not-idle)` / `skip(recent)` — the pass working as designed, nothing for an operator to fix (`skip(recent)`: the seat took a maintenance turn within its minimum interval, #17486); `abandoned` — a job admission's maintenance turn reached the end of its window before the verb answered, or the verb stopped at the share of the window it was given and left the rest for a later pass (#17486); `error` — any other failure on the way to the verb), `loom.seat_reclaim.error` (for an `error` outcome only: the step that failed the seat, one of `state-dir` / `lease` / `inspect` / `containment` / `container-identity` / `idle` — a bounded reason an alert can group by, carried in every walk because only a walk that reached no seat says anything in its status, #17485; absent for every other outcome), `loom.seat_reclaim.image` (the session image reference the container runs, `Config.Image` — the in-container verb's version proxy, since a stock release image is tagged with the `loom-daemon` version it ships; compare it with the host daemon's `loom.daemon.version` to spot a stale seat. Absent when the attempt returned before the container was inspected, a busy seat for instance), `loom.seat_reclaim.bytes` (bytes freed; `0` for a skipped seat), `loom.seat_reclaim.scratch_removed` / `.worktrees_removed` / `.trees_removed` / `.clones_removed` (step-scratch entries, linked worktrees, idle clone working trees and idle clones removed; `0` each for a skipped seat, never absent), `loom.seat_reclaim.duration_ms` (the attempt's wall time, a skip's or a run's), `loom.seat_reclaim.trigger` (`walk` — the periodic pass's own seat span; `admission` — the maintenance turn a job admission gave its seat before beginning the job, #17486; not part of the span's derived identity) | is reclaim running on a host, and what does it free per seat — the store's copy of the walk's completion line, which before #17217 existed only in the host log, so days of `skip(image)` walks went unseen while seat volumes filled to `ENOSPC` (the incident behind #17217). Status `error` on every seat span of a walk that reached **no** seat and had at least one skip an operator must act on (the same predicate as the eager-reclaim alert, `SeatReclaimReport::unusable_cause`), with a fixed status message naming the counts — the shape an alert rule matches; `ok` when any seat ran or every skip was benign. Never the skip's free-text reason, a host path, or the walk's origin. Carries the daemon version and full SHA like every span |
 | `main_red.autofile` span | instant, its own root, through the ops sink; one per change the daemon makes to a red `main`'s auto-filed fix issue (Issue #11766) | `loom.repo`, `loom.issue`, `loom.main_red.sha` (the failing or green SHA, `unknown` when not known), `loom.main_red.action` (`created` / `reused` / `closed` / `closed_duplicate`; `reused` once per issue per daemon process), `loom.main_red.source` (`gate` / `ci`) | when a red `main` got its fix issue, and when it was closed again. Status `ok` |
 | `review_lane.park` span | instant, its own root, through the ops sink; one per change to a repo's parked review lane (Issue #15971: once K of a red repo's PRs are held for one cause, its Judge and Doctor steps leave the draw) | `loom.repo`, `loom.review_lane_park.ci` (the cause's `ci=` token: `p0:<16 hex>`, a digest of the held heads' failing checks), `loom.review_lane_park.holds` (the PRs held on it, on a `parked` action), `loom.review_lane_park.action` (`parked` / `unparked` / `filed` / `closed` / `closed_duplicate`), `loom.issue` (the repo-level item, on the item actions) | when a repo's review lane parked and unparked, and the one `loom:operator` item that names the cause. Status `ok` |
 | `review_thrash.park` span | instant, its own root, through the ops sink; one per cap record the step gather posts on a Champion-held PR at the multi-reviewer thrash bound (Issue #17167: its last `rework.reviewThrashHeads` reviewed heads each drew a blocking verdict, so Doctor is stopped on it and the PR is parked for the operator through the Doctor-cycle-cap record) | `loom.repo`, `loom.pr_number`, `loom.review_thrash.heads` (the streak's length), `loom.review_thrash.blocking` (the `(head, reviewer)` pairs of it that are blocked), and each reviewer's blocked-head count: `loom.review_thrash.judge` (the Judge or the independent second review, #16709), `loom.review_thrash.ee_key`, `loom.review_thrash.market_key`, `loom.review_thrash.unattributed` (a `changes-requested` verdict comment that names no runtime) | which PRs thrashed between reviewers and for how many heads — the loop that ran to 15 Doctor heads on one ratification PR (#17167) with no cap park. Status `ok` |

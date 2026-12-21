@@ -172,7 +172,7 @@ pub use tick_report::{error_kind::DispatchErrorKind, Admission, RepoDepth, TickR
 use tick_summary::reset_last_tick_summary;
 pub use tick_summary::{
     last_tick_summary, publish_tick, publish_tick_summary, publish_tick_summary_at,
-    publish_tick_summary_with_roots_at, tick_summary,
+    publish_tick_summary_with_roots_at, tick_summary, PendingListedQueue,
 };
 
 // ============================================================================
@@ -2191,6 +2191,9 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
                 crate::observability::ops::dispatch::tick_context(tick_started),
             ));
             // #11909: the step tick is the only item dispatch path.
+            // Capture the listing before the draws. The publisher coalesces a
+            // same-minute completion while slow draws can export both samples.
+            let pending_listing = std::sync::OnceLock::new();
             let report = step_driver.tick(&crate::step_dispatch::driver::TickInputs {
                 pool: &pool,
                 roots: &roots,
@@ -2208,7 +2211,15 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
                     &fallback_root,
                 ),
                 discovery: crate::discovery::Chain::for_root(&fallback_root),
+                on_listed: Some(&|listed| {
+                    if let Some(pending) = PendingListedQueue::start(listed, chrono::Utc::now()) {
+                        let _ = pending_listing.set(pending);
+                    }
+                }),
             });
+            let listed_at = pending_listing
+                .into_inner()
+                .and_then(PendingListedQueue::finish);
             drop(tick_parent);
             drop(read_scope);
 
@@ -2221,14 +2232,15 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
             previous_published = Some(published);
             log::info!(
                 "{}",
-                timing.completion_line(
-                    tick_started,
+                timing.completion_line(&tick_line::Completion {
+                    started_at: tick_started,
                     completed_at,
                     span_started,
                     span_completed,
                     published,
                     phases,
-                )
+                    listed: listed_at,
+                })
             );
 
             if report.halted && !was_halted {
