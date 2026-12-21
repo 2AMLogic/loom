@@ -31,6 +31,9 @@
 //! - [`state`] — this host's desired run state from `fleet.json`.
 //! - [`floor`] — the fleet-wide minimum Loom version, `loom_min_version`
 //!   (#10711), from `fleet.json`.
+//! - [`burst`] — the fleet's burst definition (#17557), from `fleet.json`:
+//!   the overlay and the default and longest interval. The captain keeps
+//!   whether one is running ([`crate::fleet_burst`]).
 //! - [`propose`] — the one *write* path: open a PR against the store instead
 //!   of hand-editing it (#9599).
 //! - [`reload`] — classify a changed config path as live-reloadable or
@@ -42,6 +45,7 @@
 //! §"Fleet store".
 
 pub mod admins;
+pub mod burst;
 pub mod compiled;
 pub mod dispatchers;
 pub mod fetch;
