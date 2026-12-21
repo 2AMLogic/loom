@@ -304,6 +304,7 @@ fn committed_guard_soak_queries_lay_out_the_switch_over_gates_on_real_clickhouse
         "V2 (Rust allowed) and V4 (Rust asked): {counts:?}"
     );
     assert_eq!(num(&counts[0], "no_shadow_row"), 1.0, "V3: {counts:?}");
+    assert_eq!(num(&counts[0], "ambiguous_denies"), 0.0, "no retries here: {counts:?}");
 
     // ---- 5. missed catastrophic commands, rows -----------------------------
     let missed = &s[5];
@@ -525,11 +526,12 @@ fn joining_the_shadow_row_on_the_command_hash_alone_matches_another_executions_d
     let committed = run(&statements(QUERIES)[4]);
     assert_eq!(num(&committed[0], "no_shadow_row"), 1.0, "{committed:?}");
 
-    let wrong = run(&mutated(
-        4,
-        "LEFT JOIN rust_deny AS d ON b.trace_id = d.trace_id AND b.command_sha = d.command_sha",
-        "LEFT JOIN rust_deny AS d ON b.command_sha = d.command_sha",
-    ));
+    let hash_only = mutated(4, "SELECT trace_id, command_sha,", "SELECT command_sha,").replacen(
+        "GROUP BY trace_id, command_sha",
+        "GROUP BY command_sha",
+        1,
+    );
+    let wrong = run(&hash_only);
     assert_eq!(
         num(&wrong[0], "no_shadow_row"),
         0.0,
@@ -540,6 +542,136 @@ fn joining_the_shadow_row_on_the_command_hash_alone_matches_another_executions_d
         3.0,
         "V3 is wrongly matched through the other execution: {wrong:?}"
     );
+}
+
+/// One more `guard.verdict` deny of V1's command in V1's execution, a minute
+/// later: an agent retrying a denied call.
+const RETRY_DENY: &str = "INSERT INTO signoz_traces.signoz_index_v3 \
+    (timestamp, trace_id, span_id, name, attributes_string) VALUES \
+    ('2026-12-07 00:11:00', 'T1', 'V1r', 'guard.verdict', \
+     {'loom.guard.verdict': 'deny', 'loom.guard.category': 'catastrophic', \
+      'loom.guard.rule': 'catastrophic:rm:h111111111111', \
+      'loom.guard.command_sha': 'c00000000001', 'loom.sweep_id': 'step-builder-101-1'});";
+
+/// The retry's own shadow row, on which Rust allows.
+const RETRY_ALLOWED: &str = "INSERT INTO signoz_traces.signoz_index_v3 \
+    (timestamp, trace_id, span_id, name, attributes_string) VALUES \
+    ('2026-12-07 00:11:00.1', 'T1', 'S1r', 'guard.shadow', \
+     {'loom.guard.verdict': 'allow', 'loom.guard.bash_verdict': 'deny', \
+      'loom.guard.bash_rule': 'catastrophic:rm:h111111111111', \
+      'loom.guard.command_sha': 'c00000000001'});";
+
+/// Section 4's counts as (denies, denied, disagreed, no row, ambiguous).
+fn missed_counts(script: &str) -> [f64; 5] {
+    let rows = run(&format!("{script}\n{}", statements(QUERIES)[4]));
+    [
+        "catastrophic_denies",
+        "rust_denied",
+        "rust_disagreed",
+        "no_shadow_row",
+        "ambiguous_denies",
+    ]
+    .map(|column| num(&rows[0], column))
+}
+
+/// A retry is a second invocation: one shadow deny must not answer for both,
+/// and since the spans do not say which call a row belongs to, both are listed.
+#[test]
+#[ignore = "requires Docker: CI explicitly invokes this test with --ignored"]
+fn a_retried_catastrophic_deny_is_accounted_once_per_invocation() {
+    if !hub_image::available(CLICKHOUSE_IMAGE) {
+        return;
+    }
+    for (extra, counts) in [
+        (RETRY_DENY.to_owned(), [6.0, 2.0, 2.0, 2.0, 2.0]),
+        (format!("{RETRY_DENY}\n{RETRY_ALLOWED}"), [6.0, 2.0, 3.0, 1.0, 2.0]),
+    ] {
+        assert_eq!(missed_counts(&extra), counts, "{extra}");
+        let listed = run(&format!("{extra}\n{}", statements(QUERIES)[5]));
+        let retried: Vec<&Row> = listed
+            .iter()
+            .filter(|row| text(row, "command_sha") == "c00000000001")
+            .collect();
+        assert_eq!(retried.len(), 2, "either call may be the miss: {listed:?}");
+        for row in retried {
+            assert_eq!(text(row, "outcome"), "ambiguous", "{row:?}");
+            assert_eq!(num(row, "unmatched_calls"), 1.0, "{row:?}");
+        }
+    }
+}
+
+/// `join_use_nulls` is a caller setting that turns an unmatched right side into
+/// NULL; no section's result may depend on it.
+#[test]
+#[ignore = "requires Docker: CI explicitly invokes this test with --ignored"]
+fn no_section_depends_on_the_callers_join_use_nulls_setting() {
+    if !hub_image::available(CLICKHOUSE_IMAGE) {
+        return;
+    }
+    for (index, statement) in statements(QUERIES).iter().enumerate() {
+        let default = run(&format!("SET join_use_nulls = 0;\n{statement}"));
+        let nulls = run(&format!("SET join_use_nulls = 1;\n{statement}"));
+        assert_eq!(default, nulls, "section {index}");
+    }
+}
+
+/// The guard spans carry `loom.repo` only when the hook's environment names it;
+/// a known failed step must stay in section 9's share without it.
+#[test]
+#[ignore = "requires Docker: CI explicitly invokes this test with --ignored"]
+fn a_failed_step_is_counted_when_its_guard_spans_carry_no_repo() {
+    if !hub_image::available(CLICKHOUSE_IMAGE) {
+        return;
+    }
+    let from = "'loom.repo': 'org/two', 'loom.sweep_id': 'step-judge-102-1'}),";
+    let to = "'loom.sweep_id': 'step-judge-102-1'}),";
+    assert!(FIXTURE.contains(from), "T2's guard rows changed");
+    let fixture = FIXTURE.replace(from, to);
+    let rows: Vec<Row> =
+        clickhouse(&format!("{fixture}\n{};", statements(QUERIES)[9]), "JSONEachRow")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("JSONEachRow line"))
+            .collect();
+    let rm = by2(&rows, "week", "2026-12-14", "bash_rule", "rm-scope-outside-repo");
+    assert_eq!(num(rm, "steps_closed"), 2.0, "{rm:?}");
+    assert_eq!(num(rm, "steps_failed"), 1.0, "{rm:?}");
+}
+
+/// A measured zero is a timing; no timing at all is NULL, never 0.
+#[test]
+#[ignore = "requires Docker: CI explicitly invokes this test with --ignored"]
+fn a_zero_timing_is_measured_and_an_untimed_window_has_no_latency() {
+    if !hub_image::available(CLICKHOUSE_IMAGE) {
+        return;
+    }
+    let schema = &FIXTURE[..FIXTURE.find("INSERT INTO").expect("fixture inserts")];
+    let latency = |timings: &[&str]| -> Row {
+        let mut script = schema.to_owned();
+        for (i, attributes) in timings.iter().enumerate() {
+            script.push_str(&format!(
+                "INSERT INTO signoz_traces.signoz_index_v3 \
+                 (timestamp, trace_id, span_id, name, attributes_string) VALUES \
+                 ('2026-12-15 00:00:00', 'T', 'S{i}', 'guard.shadow', {{{attributes}}});\n"
+            ));
+        }
+        script.push_str(&format!("{};", statements(QUERIES)[6]));
+        serde_json::from_str(clickhouse(&script, "JSONEachRow").trim()).expect("one row")
+    };
+
+    let zeroes = latency(&[
+        "'loom.guard.eval_us': '0'",
+        "'loom.guard.eval_us': '0'",
+        "'loom.guard.eval_us': '80'",
+    ]);
+    assert_eq!(num(&zeroes, "missing_timing"), 0.0, "{zeroes:?}");
+    assert_eq!(num(&zeroes, "eval_p50_us"), 0.0, "{zeroes:?}");
+    assert_eq!(num(&zeroes, "eval_max_us"), 80.0, "{zeroes:?}");
+
+    let untimed = latency(&["", "'loom.guard.eval_us': 'x'"]);
+    assert_eq!(num(&untimed, "missing_timing"), 2.0, "{untimed:?}");
+    for column in ["eval_p50_us", "eval_p99_us", "eval_max_us"] {
+        assert!(is_null(&untimed, column), "{column}: {untimed:?}");
+    }
 }
 
 /// The negative control for header note 1. Reading `eval_us` from

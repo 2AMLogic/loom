@@ -381,7 +381,7 @@ docker compose --env-file /absolute/private/signoz.env -f pours/deployment/compo
 runs one statement through the telemetry reader, so feed it one numbered
 section at a time.)
 
-Five properties of this family make it easy to query wrongly, each returning a
+Several properties of this family make it easy to query wrongly, each returning a
 plausible number instead of an error. The file's header states them and
 `loom-daemon/tests/signoz_guard_soak_queries.rs` **demonstrates** each one by
 executing the committed SQL verbatim against the same pinned ClickHouse
@@ -410,6 +410,10 @@ executing the committed SQL verbatim against the same pinned ClickHouse
   ids. "Per rule" is per engine (sections 9 and 10), and the two spans join on
   the execution **and** the command hash, `(trace_id, loom.guard.command_sha)`;
   the test shows the hash alone matching another execution's deny.
+- **A retry is a second invocation.** Sections 4 and 5 count each bash
+  catastrophic deny once against the shadow rows of its execution and command
+  hash; the spans do not say which call a row belongs to, so mixed answers are
+  listed as `ambiguous`.
 - **Absence is not zero.** A bash deny with no shadow row is counted apart
   from one where Rust disagreed (sections 4 and 5); a denied step whose
   `loom.sweep` close is not in the store yet is left out of the failed-step
