@@ -301,6 +301,17 @@ const SESSION_OUTPUT_URL_FIXTURE: &[(&str, &str)] = &[
         "x postgres://u:FA@KE@db.example.com/db y",
         "x postgres://u:[REDACTED:url-userinfo]@db.example.com/db y",
     ),
+    // A pathless URL in single quotes beside another quoted value holding
+    // an `@`. The search for the last `@` stops at the closing quote, so the
+    // host and port stay and the neighbour is not taken for the destination.
+    (
+        "['redis://u:FAKE@localhost:6379','@nightly']",
+        "['redis://u:[REDACTED:url-userinfo]@localhost:6379','@nightly']",
+    ),
+    (
+        "['redis://u:FA@KE@localhost:6379','@nightly']",
+        "['redis://u:[REDACTED:url-userinfo]@localhost:6379','@nightly']",
+    ),
     (
         "mail someone@example.com or read postgres://localhost:5432/db",
         "mail [REDACTED:email] or read postgres://localhost:5432/db",
@@ -983,6 +994,10 @@ fn session_output_url_passwords_are_scrubbed_at_the_gateway() {
         assert!(
             !data.contains("FA@KE"),
             "{sink}: the part of a URL password after its `@` survived the gateway: {data}"
+        );
+        assert!(
+            !data.contains("FAKE"),
+            "{sink}: the password of a quoted URL survived the gateway: {data}"
         );
         for (index, (_, expected)) in SESSION_OUTPUT_URL_FIXTURE.iter().enumerate() {
             for source in ["raw", "producer"] {

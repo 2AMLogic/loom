@@ -88,9 +88,18 @@ fn classes() -> &'static [Class] {
             // after it is left alone. Stopping at the first `@` exported `KE`
             // of `u:FA@KE@localhost`, or let `email` take `KE@db.example.com`
             // for an address, host included.
+            // "Last" is bounded by the URL. A pathless URL has no `/` to end
+            // its authority, so in `'redis://u:pw@host:6379','@tag'` the
+            // greedy class ran through the closing quote to the tag's `@` and
+            // the tag replaced the host. The first alternative therefore reads
+            // a URL opened by `'` up to that quote only. The second is the
+            // unquoted reading, where an apostrophe is password text; it also
+            // takes a quoted URL the first found no userinfo in, so a password
+            // holding a `'` is still redacted rather than exported. Exactly one
+            // of the two prefix groups takes part in a match.
             (
-                r#"(?i)([a-z][a-z0-9+.-]*://(?:[^\s/:@?#"<>\[\]]|\[REDACTED:[a-z0-9-]+\])*:)[^\s/?#"<>]+@"#,
-                "${1}[REDACTED:url-userinfo]@",
+                r#"(?i)(?:('[a-z][a-z0-9+.-]*://(?:[^\s/:@?#"<>\[\]']|\[REDACTED:[a-z0-9-]+\])*:)[^\s/?#"<>']+|([a-z][a-z0-9+.-]*://(?:[^\s/:@?#"<>\[\]]|\[REDACTED:[a-z0-9-]+\])*:)[^\s/?#"<>]+)@"#,
+                "${1}${2}[REDACTED:url-userinfo]@",
             ),
             (r"(?i)bearer\s+[A-Za-z0-9._~+/-]{16,}=*", "[REDACTED:bearer-token]"),
             (r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED:github-token]"),
@@ -360,6 +369,44 @@ mod tests {
             scrub("postgres://u:FA@KE@PW@[::1]:5432/db"),
             "postgres://u:[REDACTED:url-userinfo]@[::1]:5432/db"
         );
+    }
+
+    #[test]
+    fn the_last_at_sign_is_searched_for_inside_a_quoted_url_only() {
+        // A pathless URL has nothing but its closing quote to end the
+        // authority. The password must stop there: running on to the `@` of
+        // the next list element put `nightly` where the host was.
+        for password in ["FAKE", "FA@KE"] {
+            let raw = format!("['redis://u:{password}@localhost:6379','@nightly']");
+            let expected = "['redis://u:[REDACTED:url-userinfo]@localhost:6379','@nightly']";
+            assert_eq!(scrub(&raw), expected, "{raw}");
+            assert_eq!(scrub(expected), expected);
+        }
+        // A double quote already ended the password; it still does.
+        assert_eq!(
+            scrub(r#"["redis://u:FA@KE@localhost:6379","@nightly"]"#),
+            r#"["redis://u:[REDACTED:url-userinfo]@localhost:6379","@nightly"]"#
+        );
+        // The quote bounds the username too, and a token marker inside it.
+        assert_eq!(
+            scrub("'https://[REDACTED:github-token]:pw123456@localhost','@nightly'"),
+            "'https://[REDACTED:github-token]:[REDACTED:url-userinfo]@localhost','@nightly'"
+        );
+        // An apostrophe in an unquoted password is password text, with or
+        // without an `@` after it.
+        assert_eq!(
+            scrub("postgres://o'n(e)il:p'ass(word):123@localhost/db"),
+            "postgres://o'n(e)il:[REDACTED:url-userinfo]@localhost/db"
+        );
+        assert_eq!(
+            scrub("postgres://u:p'a@ss@localhost/db"),
+            "postgres://u:[REDACTED:url-userinfo]@localhost/db"
+        );
+        // Fail closed: a quoted URL whose password holds the quote character
+        // has no userinfo inside the quotes, so the unquoted reading redacts it.
+        let once = scrub("'postgres://u:p'w@localhost/db'");
+        assert_eq!(once, "'postgres://u:[REDACTED:url-userinfo]@localhost/db'");
+        assert_eq!(scrub(&once), once);
     }
 
     #[test]
