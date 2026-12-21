@@ -1874,6 +1874,24 @@ fn plan_body_region_changed_with_receipt_proceeds() {
 
 #[test]
 #[serial_test::serial]
+fn current_receipt_cannot_publish_a_changed_plan_region() {
+    let fx = Fixture::new();
+    commit_plan_in_fixture(&fx, &plan_with_region(STAMP_BASE, REGION_BASE, "Footer."));
+    let changed = plan_with_region(STAMP_HEAD, REGION_HEAD, "Footer.");
+    fx.edit("WORK_PLAN.md", &changed);
+    let hash = written_render_hash(&changed).unwrap();
+    record_receipt(&fx.wt, "current", &hash).unwrap();
+
+    let (result, _) = run(&fx.env());
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("without a `written`"), "{error}");
+    assert_eq!(fx.commit_count(), 2, "no new commit");
+    fx.assert_lock_released_once();
+    fx.assert_no_pr();
+}
+
+#[test]
+#[serial_test::serial]
 fn a_region_step_3_spliced_is_rendered_with_its_stamp_free_render_hash() {
     // #17358: Step 3's splice records the `written` receipt itself, with a
     // hash derived from the plan body it wrote. What reaches the PR body is

@@ -344,6 +344,8 @@ mod tests {
             status: status.into(),
             previous_filename: None,
             patch: patch.map(str::to_string),
+            additions: None,
+            deletions: None,
         }
     }
 

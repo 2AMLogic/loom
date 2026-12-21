@@ -226,7 +226,19 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   `autonomous.worktreeReaper.scratchReclaim.maxAgeHours`, reaps a linked
   worktree only when it is clean, fully published, unlocked, in-volume, and
   its branch has a confirmed **merged** PR at that exact tip past
-  `autonomous.worktreeReaper.gracePeriodSecs`, and evicts the checked-out
+  `autonomous.worktreeReaper.gracePeriodSecs`. A **detached** checkout is a
+  candidate only when Loom's own review helper made it: `pr-worktree.sh`
+  writes a `.loom-managed` marker naming the PR, and the pass asks the forge
+  for that PR **by number** — which still answers once the merge or a
+  deleted source branch has taken the branch away — and removes the checkout
+  only when the PR is merged in the clone's own repository at exactly the
+  checked-out SHA, past the same grace (#17485). The directory's name is
+  never read: an attached checkout is judged by its branch whatever it is
+  called, and a detached one without the marker — or with a builder's
+  issue marker — is unnamed work and stays. The marker is only the question;
+  the forge's answer decides, and publication is that answer naming this
+  commit as the PR head, since a squash merge leaves it reachable from no
+  remote-tracking ref. Eviction then removes the checked-out
   working tree of an idle additional clone (`work/<slug>`) unused for at least
   `autonomous.worktreeReaper.scratchReclaim.cloneMaxAgeHours` (default `168`,
   i.e. 7 days; env override `LOOM_SCRATCH_RECLAIM_CLONE_MAX_AGE_HOURS`, passed
@@ -235,17 +247,52 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   evicted clone whole, `.git` included (#16145, below). It never quarantines and
   never takes a backup; a worktree it cannot prove finished is preserved
   with a reason (dirty, unpublished, open PR, closed-unmerged, grace not
-  passed, state unreadable). Likewise, an additional clone's working tree is
-  evicted only when the same cleanliness/unpublished check as
-  `accounts session recover` passes — no linked worktree, no dirty files, no
-  unpublished branch, no stranded detached commit, and no stash (#16145) — and
-  its recorded `work/.identity/<slug>.json` last-preparation timestamp is at
-  least `cloneMaxAgeHours` old (clock-skewed future timestamps are never
-  evicted); otherwise the clone is preserved and the report names why (`linked
-  worktree in use`, `uncommitted changes in clone`, `unpushed commits on
-  branch …`, `unpushed commits on detached HEAD`, `stash in clone`, `clone used
-  recently, grace period not passed`). Eviction removes only the working tree,
-  records `.git/info/loom-tree-evicted`, and keeps `.git` (and any `#14680`
+  passed, state unreadable). A registered checkout inside a candidate, an
+  unfinished Git operation, or worktree-local refs keep the candidate in
+  place. The pass also preserves a checkout when its Git index marks a path
+  `assume-unchanged` or `skip-worktree`, since status can omit tracked edits.
+  Before removing worktrees, the pass inventories their registrations across
+  the seat. A missing, unreadable, or foreign-account identity for an existing
+  clone stops that inspection, including Git metadata in directories with
+  hidden or otherwise invalid clone names. A linked checkout at a top-level
+  `work/` path is recognized by its reciprocal Git registration regardless of
+  its name. Bare repositories under `work/` also contribute their checkout
+  registrations. These protect both the checkout and its containing directories.
+  The PR lookup and clone eviction require the clone's current
+  origin to match its recorded repository.
+  A detached candidate's PR marker must be a local, untracked regular file
+  with the format written by `pr-worktree.sh`.
+
+  Every linked checkout left in place is reported with its seat-relative
+  path and reason, including a separate host warning for a Git removal
+  refusal. Checkouts outside the seat are identified by clone, position in
+  Git's worktree listing, and basename. An inspection error names where
+  inspection stopped and sets `loom.reaper.inspection_incomplete` on the
+  affected `reaper.pass` span (#17485). If worktree inspection stops, the
+  clone eviction pass is skipped. An error during clone eviction names the
+  failed phase and clone and marks the reclaim span. Older seat reports used
+  the same error field for both phases. The host infers the phase from the
+  old counters or error when possible, and reports an unknown phase with
+  both spans marked incomplete when either phase could have stopped.
+  An additional clone's working tree is evicted only when the clone has no
+  dirty files, unpublished branch or stranded detached commit (the checks in
+  `accounts session recover`), no linked worktree, no stash (#16145), and no
+  worktree-local refs. For other refs such as tags, notes and custom refs,
+  the pass checks the exact ref name and object ID in one live listing of
+  the recorded origin. Both eviction paths check their idle window before
+  contacting the origin. An absent, different or unverifiable ref preserves
+  the clone. The same index flag check applies to eviction and whole-clone
+  removal. The clone must also host no surviving registered checkout,
+  including checkouts registered to other clones. Its recorded
+  `work/.identity/<slug>.json` last-preparation timestamp must be at least
+  `cloneMaxAgeHours` old (clock-skewed future timestamps are never evicted);
+  otherwise the clone is preserved and the report names why (`linked worktree
+  in use`, `uncommitted changes in clone`, `unpushed commits on branch …`,
+  `unpushed commits on detached HEAD`, `stash in clone`, `worktree-local refs
+  present`, `unpublished refs in clone`, `clone used recently, grace period not
+  passed`). Eviction removes only the working tree, records
+  `.git/info/loom-tree-evicted`, and keeps
+  `.git` (and any `#14680`
   mirror alternate) intact; each eviction is exported as a typed
   `reaper.removal` span (`kind = "tree"`, path `work/<slug>`, freed `bytes`)
   and folded into `PHASE_RECLAIM`. The next `prepare_target` on that clone
@@ -260,14 +307,15 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   passed to `private-workspace seat-reclaim` as `--clone-remove-after-secs`,
   default `2592000`) — is removed **whole**: `work/<slug>` with its `.git`,
   and its `work/.identity/<slug>.json` record with it. The same cleanliness
-  gates as the tree eviction apply first (no linked worktree, dirty files,
-  unpublished branch, stranded detached commit or stash), so only a clone
-  whose every byte is reproducible from origin goes; a clone with a stash is
+  gates as the tree eviction apply. Before deleting `.git`, the pass also
+  verifies that HEAD and every local branch and origin-tracking tip are
+  reachable from currently advertised origin refs. A stale tracking ref
+  cannot vouch for a deleted or force-pushed branch. A clone with a stash is
   kept whole, where the tree eviction alone would have kept the stash in
   `.git`. Removal renames the clone to `work/.removing-<slug>` first, then
   drops the record, then deletes the directory — so a failure in the last step
   leaves the seat re-clonable and the next pass finishes the residue (never
-  followed through a symlink). It is one `reaper.removal` span (`kind =
+  followed through a symlink or removed with a surviving checkout). It is one `reaper.removal` span (`kind =
   "clone"`, path `work/<slug>`, the whole clone's `bytes`) in
   `PHASE_RECLAIM`, and the per-seat line and walk summary count it
   (`… {} clone(s)`) with its bytes folded into the seat's total. The next
@@ -315,8 +363,12 @@ wall time. Every span of a walk that reached no seat, with at least one skip
 an operator must act on, is an **error**, so an alert rule can match a host
 whose reclaim is not running at all; before this the completion line was the
 only record, and days of `skip(image)` walks filled seat volumes to `ENOSPC`
-unseen (the incident behind #17217). The attributes and the outcome
-vocabulary are in [`telemetry-schema.md`](telemetry-schema.md).
+unseen (the incident behind #17217). An `error` seat carries the step that
+failed it as a fixed token, `loom.seat_reclaim.error` (`containment`,
+`container-identity`, `lease`, …), in every walk — a seat that failed beside
+one that ran used to be `error` with nothing else; the free-text reason,
+which names host paths, stays in the host log (#17485). The attributes and
+the outcome vocabulary are in [`telemetry-schema.md`](telemetry-schema.md).
 
 The preservation guarantee — a dirty, unpublished, open-PR or
 closed-unmerged worktree is never removed — is the **seat pass's** rule. A
