@@ -1390,14 +1390,16 @@ sender resources are merged, so a request normally carries one bound
 
 **Redaction.** Every string the sender controls passes through the same
 scrubber as live session output ([`session-output.md`](session-output.md),
-policy `producer/v1`): log bodies, attribute values at any depth, span and
-event names, status messages, metric descriptions. An attribute value is
-scrubbed together with its key, so `password = …` is caught even though the
-value alone has no shape to match — numbers included (`password = 123456789`
-becomes the marker). An attribute whose *key* is secret-shaped is dropped
-whole. A `schema_url` the scrubber would change is cleared. A `bytes` value is
-replaced by its length. This scrubs secret *shapes*; it is not a content
-filter — which is why the content gates above stay off.
+policy `producer/v2`, which since #17521 also replaces the password of a
+`scheme://user:password@host` URL): log bodies, attribute values at any
+depth, span and event names, status messages, metric descriptions. An
+attribute value is scrubbed together with its key, so `password = …` is
+caught even though the value alone has no shape to match — numbers included
+(`password = 123456789` becomes the marker). An attribute whose *key* is
+secret-shaped is dropped whole. A `schema_url` the scrubber would change is
+cleared. A `bytes` value is replaced by its length. This scrubs secret
+*shapes*; it is not a content filter — which is why the content gates above
+stay off.
 
 **Back-pressure.** The receiver acknowledges a request as soon as it is
 scrubbed and queued; it never waits on your endpoint. Each `otlp` sink has its
