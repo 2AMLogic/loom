@@ -2,9 +2,9 @@
 # test-classify-ac-verification.sh - tests for classify-ac-verification.sh,
 # Champion's out-of-band acceptance-criteria gate (#6883).
 #
-# Covers the five exit states (0 CLEAR / 10 NO-AC / 11 SATISFIED / 12 UNVERIFIED
-# / 13 STALE-MARKER), the extraction scope (AC headings only -- Test Plan and
-# Dependencies checklists are deliberately NOT swept), wrapped-bullet joining,
+# Covers all exit states (0 CLEAR / 1 ERROR / 10 NO-AC / 11 SATISFIED /
+# 12 UNVERIFIED / 13 STALE-MARKER), the extraction scope (AC headings only),
+# wrapped-bullet joining,
 # "a checked box is not evidence", the `loom:ac-verified` marker's anchoring and
 # abbreviation-tolerant SHA comparison, the #4840-style prose-quoting false-
 # positive guard, the bare-word false-positive discipline the vocabulary is
@@ -790,21 +790,96 @@ assert_eq "1" "$(printf '%s\n' "$CAP_OUT" | grep -c .)" "exactly one criterion i
 assert_contains "real run	Confirm delivery on the next real run." "$CAP_OUT" "only the real-run bullet is reported"
 assert_not_contains "audit comment" "$CAP_OUT" "the behavioural mention is not reported"
 
-# -------- Test 33: the contextual shapes blank the occurrence, not the neighbourhood --------
-echo "Test 33: the contextual shapes are occurrence-scoped and narrow"
-assert_eq "a posts the b on  c" "$(_ac_blank_behavioural "a posts the b on real runs c")" "behavioural: only the bare-plural phrase is blanked, boundaries kept"
-assert_eq "a posts the b on " "$(_ac_blank_behavioural "a posts the b on real runs")" "behavioural: a phrase at end of item is blanked"
-assert_eq "a posts the live run summary on " "$(_ac_blank_behavioural "a posts the live run summary on real runs")" "behavioural: a vocabulary phrase inside the object survives"
-assert_eq "a emits the notice on the next real run" "$(_ac_blank_behavioural "a emits the notice on the next real run")" "behavioural: a determiner keeps the phrase"
-assert_eq "a post the notice on real runs" "$(_ac_blank_behavioural "a post the notice on real runs")" "behavioural: the bare verb form is an instruction and stays"
-assert_eq "the readme is . and b" "$(_ac_blank_reported_wording "the readme is updated to say x. and b")" "reported wording: the blanked span ends at the sentence boundary"
-assert_eq "live run" "$(_ac_out_of_band_phrase_match "a posts the live run summary on real runs")" "a phrase inside the object still holds the item"
-_ac_has_instruction_cue "a \`merge_pr_required_checks.rs\` b" && CUE_RC=0 || CUE_RC=$?
-assert_eq "1" "$CUE_RC" "an instruction word inside a code span is not a cue"
-_ac_has_instruction_cue "confirm a" && CUE_RC=0 || CUE_RC=$?
-assert_eq "0" "$CUE_RC" "an imperative verification verb is a cue"
-_ac_has_instruction_cue "a test covers b and the checker c" && CUE_RC=0 || CUE_RC=$?
-assert_eq "1" "$CUE_RC" "'test' / 'checker' are not cues"
+# -------- Test 33: the audit-comment exemption is limited to the run phrase --------
+echo "Test 33: the audit-comment assertion clears while other vocabulary survives"
+run_classify "## Acceptance Criteria
+
+- [ ] The merge path posts the audit comment on real runs."
+assert_eq "0" "$CAP_RC" "the complete merge-path behavior assertion clears"
+assert_eq "" "$CAP_OUT" "the behavior assertion alone produces no report"
+
+criterion="\`merge.rs\` exposes repeatable \`--allow-missing-required\`, prints \`live run summary\` naming the flag(s) and overridden context(s), and posts the audit comment on real runs."
+run_classify "## Acceptance Criteria
+
+- [ ] $criterion"
+assert_eq "12" "$CAP_RC" "a vocabulary phrase in a different part of the assertion still holds"
+assert_eq "live run"$'\t'"$criterion" "$CAP_OUT" "the report preserves the other phrase and the full criterion"
+
+# -------- Test 34: keep verification outside the reported wording --------
+echo "Test 34: quoted wording ends at the closing quote; ambiguous unquoted text still holds"
+criterion='The README is updated to say "enabled" and the release engineer must then verify delivery on the next scheduled run.'
+run_classify "## Acceptance Criteria
+
+- [ ] $criterion"
+assert_eq "12" "$CAP_RC" "an instruction immediately after a closing quote still holds"
+assert_eq "scheduled run"$'\t'"$criterion" "$CAP_OUT" "the report preserves the full criterion and its scheduled-run match"
+
+criterion='The README is updated to say "the production run opens a PR." and someone must sign the release ticket on the next scheduled run.'
+run_classify "## Acceptance Criteria
+
+- [ ] $criterion"
+assert_eq "12" "$CAP_RC" "a separate instruction holds even when the quote also mentions a run"
+assert_eq "scheduled run"$'\t'"$criterion" "$CAP_OUT" "only the phrase outside the quote is eligible"
+
+run_classify '## Acceptance Criteria
+
+- [ ] The README is updated to say "the scheduled run opens a PR."'
+assert_eq "0" "$CAP_RC" "a run wholly within quoted README wording clears"
+assert_eq "" "$CAP_OUT" "quoted wording alone produces no report"
+
+criterion="The README is updated to say \`the production run opens a PR\` and the release engineer must verify delivery on the next scheduled run."
+run_classify "## Acceptance Criteria
+
+- [ ] $criterion"
+assert_eq "12" "$CAP_RC" "an instruction after backtick-delimited wording still holds"
+assert_eq "scheduled run"$'\t'"$criterion" "$CAP_OUT" "backticks confine the exemption to their contents"
+
+criterion='The README is updated to say the scheduled run opens a PR and the release engineer must verify delivery on the next scheduled run.'
+run_classify "## Acceptance Criteria
+
+- [ ] $criterion"
+assert_eq "12" "$CAP_RC" "unquoted wording followed by an instruction without punctuation still holds"
+assert_eq "scheduled run"$'\t'"$criterion" "$CAP_OUT" "the report includes the unquoted instruction"
+
+# -------- Test 35: human actions and dependent clauses still hold --------
+echo "Test 35: an actor collecting evidence or a waiting instruction still requires verification"
+for criterion in \
+    'A release engineer attaches a screenshot from production runs to the release ticket.' \
+    'Wait until the service posts an audit comment on production runs before closing this issue.'; do
+    run_classify "## Acceptance Criteria
+
+- [ ] $criterion"
+    assert_eq "12" "$CAP_RC" "production verification holds: $criterion"
+    assert_eq "production run"$'\t'"$criterion" "$CAP_OUT" "the report preserves the production-run match and criterion"
+done
+
+criterion='A release engineer posts the audit comment on real runs.'
+run_classify "## Acceptance Criteria
+
+- [ ] $criterion"
+assert_eq "12" "$CAP_RC" "the same audit-comment action by a person still holds"
+assert_eq "real run"$'\t'"$criterion" "$CAP_OUT" "the person collecting evidence appears in the report"
+
+# -------- Test 36: processing failure is a retryable error --------
+echo "Test 36: an unavailable text processor returns ERROR"
+mkdir "$WORK_DIR/failing-tools"
+cat >"$WORK_DIR/failing-tools/sed" <<'STUB'
+#!/usr/bin/env bash
+exit 2
+STUB
+chmod +x "$WORK_DIR/failing-tools/sed"
+PATH="$WORK_DIR/failing-tools:$PATH" run_classify "## Acceptance Criteria
+
+- [ ] Confirm delivery on the next scheduled run."
+assert_eq "1" "$CAP_RC" "a failed sed substitution exits 1 (ERROR)"
+assert_eq "" "$CAP_OUT" "a processing failure produces no criterion report"
+
+mv "$WORK_DIR/failing-tools/sed" "$WORK_DIR/failing-tools/grep"
+PATH="$WORK_DIR/failing-tools:$PATH" run_classify "## Acceptance Criteria
+
+- [ ] Confirm delivery on the next scheduled run."
+assert_eq "1" "$CAP_RC" "a failed evidence lookup exits 1 instead of reporting no marker"
+assert_eq "" "$CAP_OUT" "an evidence-processing failure produces no partial report"
 
 # -------- Summary --------
 echo ""

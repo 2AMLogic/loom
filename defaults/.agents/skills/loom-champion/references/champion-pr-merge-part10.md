@@ -164,35 +164,23 @@ would flag essentially every issue and train its readers to ignore the gate —
 the same instruction-shaped-fragment discipline `warn-operator-gated.sh` applies
 to its own `PHRASES` (see [Operator-gate advisory scan](../../loom-sweep/references/sweep-scheduling-signals.md#operator-gate-advisory-scan-body-phrase--title-prefix-detection-5137-extended-6391)).
 
-**Two contextual exemptions: a phrase that is only a *mention* (#17510).** The
-vocabulary names the *means* of verification, and two fixed shapes put a phrase
-somewhere else. The script blanks the recognized span in a scratch copy of the
-item and runs the vocabulary over what remains, so each exemption is scoped to
-the occurrence: a second, genuine instruction elsewhere in the same item is
-still reported.
+**Contextual exemptions for run mentions (#17510).** The classifier scans the
+rest of the criterion after removing the recognized wording or run phrase. A
+match elsewhere still holds and the report quotes the full criterion.
 
-- *Reported wording* — `<doc> (is|are) updated to say <wording>`, where the
-  wording merely mentions a run: *"The workflow header comment and
-  `blocks/README.md` … are updated to say the scheduled run proposes manifest
-  changes as a PR and a human still reviews/merges."* (klayout-tools #7882).
-  The blanked wording ends at the next `,` / `;` / `.` — *"… updated to say the
-  scheduled run proposes a PR; confirm on the next scheduled run that a run
-  with drift opens exactly one PR"* still holds on `scheduled run`. The change
-  verb is required: *"Confirm the README says the scheduled run opens a PR"* is
-  an instruction and holds.
-- *Behavioural assertion* — `<code> posts|emits|opens|… <object> on <bare
-  plural run phrase>`: *"… and posts the audit comment on real runs"* (loom
-  #17273 — "real" meant not-a-dry-run). A bare plural names a class of runs, so
-  a unit test can perform one; `the next real run(s)` keeps its determiner and
-  holds, and only the third-person verb form qualifies — `Post the audit
-  comment on real runs` is an instruction to a person. The shape is skipped
-  entirely when the item's prose carries an instruction cue (`confirm`,
-  `verify`, `check`, `manually`, `after merge`, `operator`, …; code spans do
-  not count): *"Confirm the tool posts the audit comment on real runs"* is
-  ambiguous, and ambiguous holds.
-
-An occurrence neither shape recognizes holds — the cheap error direction. Do
-not extend the shapes to chase further phrasings (see item 6 below).
+- *Documentation wording.* After `the README is updated to say` or the
+  equivalent documentation or workflow header comment change, a pair of
+  double quotes or backticks delimits the exempt wording. An instruction
+  following the closing delimiter is scanned even if it follows without
+  punctuation. The unquoted form is limited to a complete description of a
+  scheduled run proposing or opening a PR, including the wording about manifest
+  changes and human review from klayout-tools #7882. Additional unquoted prose
+  keeps the criterion eligible for a hold.
+- *Merge audit comment.* The complete assertion `posts the audit comment on
+  real runs` can appear on its own, describe the merge path, or follow the
+  Rust source file's flag and output clauses from #17273. Here `real runs`
+  denotes non-dry-run execution. Human evidence collection, waiting
+  instructions, and additional requirements remain eligible for a hold.
 
 **Whole-item exemptions: the `out-of-band` absence declarations (#16385,
 #16871, #17510).** An item whose *entire* text is an `out-of-band: <nothing>`
@@ -311,8 +299,8 @@ abbreviation of the merged head), and close the issue. If the criterion was neve
 actually out-of-band, reword it so it no longer reads as live/scheduled/over-time.
 
 **5. Exit `1` (ERROR) is no verdict — leave the issue as found and retry.**
-A missing classifier script, one that could not spawn, or a usage /
-precondition failure is a **host fault, not evidence about the issue**, so the
+A missing classifier script, one that could not spawn, or a usage,
+precondition, or processing failure indicates a host fault, so the
 daemon neither holds nor closes on it: the issue stays exactly as found (not
 reopened, not labeled, not closed), a WARNING naming the issue and PR is
 recorded, and the close check is left unmarked so a later tick retries it,

@@ -77,7 +77,7 @@
 #   13 STALE-MARKER  - out-of-band criteria found; the daemon HOLDS: the marker
 #                      exists but its SHA is not the PR's head. The evidence
 #                      describes a tree that is not the one being merged.
-#   1  ERROR         - usage / precondition failure: NO VERDICT (not 12, not 0).
+#   1  ERROR         - usage / precondition / processing failure: NO VERDICT.
 #                      The classifier could not run, which says nothing about the
 #                      issue: the post-merge close check leaves it as found,
 #                      records a WARNING and retries on a later pass (#17154).
@@ -187,82 +187,40 @@ AC_ABSENCE_TERM='(none|n/a|not applicable)'
 OUT_OF_BAND_NONE_RE="^out-of-band:[[:space:]]*${AC_ABSENCE_TERM}([,.;][[:space:]]*|[[:space:]]+)all[[:space:]]+criteria[[:space:]]+are[[:space:]]+ci-checkable([[:space:]]+or[[:space:]]+reproducible[[:space:]]+with[[:space:]]+the[[:space:]]+command[[:space:]]+in[[:space:]]+the[[:space:]]+issue)?\.?$"
 OUT_OF_BAND_NONE_BARE_RE="^out-of-band:[[:space:]]*${AC_ABSENCE_TERM}[,.;]?$"
 
-# ---- contextual exemptions (extracted by tests) ----
+# ---- contextual exemptions ----
 #
-# Two shapes in which a vocabulary phrase is a MENTION, not the means of
-# verification (#17510). Unlike the declarations these apply to the phrase
-# OCCURRENCE, not the whole item: the recognized span is blanked in a scratch
-# copy of the lowercased item and the vocabulary then runs over what remains,
-# so a second, genuine instruction elsewhere in the same item still holds.
-# Both are deliberately narrow. An occurrence a shape does not recognize is
-# left in place and holds -- the cheap error direction.
-#
-# - AC_REPORTED_WORDING_RE: the wording of a documentation or message change
-#   that an item REPORTS -- `<doc> (is|are) updated to say <wording>` -- where
-#   the wording merely mentions a run ("... are updated to say the scheduled
-#   run proposes manifest changes as a PR", klayout-tools #7882). The report
-#   verb must directly follow the change verb, and the blanked span runs to the
-#   `,` / `;` / `.` that closes the reported clause; wording past that boundary
-#   is the criterion's own.
-# - AC_BEHAVIOUR_RE: a behavioural assertion in the third person -- `<code>
-#   posts|emits|opens|... <object of at most four words> on|in|for|... <bare
-#   plural run phrase>` (real / scheduled / cron / live / production). A BARE
-#   PLURAL names a class of runs, not a specific one to observe ("... and
-#   posts the audit comment on real runs", loom #17273: "real" meant
-#   not-a-dry-run); `the next real run` keeps a determiner and holds. Only the
-#   verb's s-form qualifies -- `post the audit comment on real runs` is an
-#   instruction to a person.
-# - AC_INSTRUCTION_CUE_RE: the behavioural shape is skipped entirely when the
-#   item's prose (code spans removed) carries a verification-instruction or
-#   manual-step cue. "Confirm the tool posts the audit comment on real runs" is
-#   ambiguous, and ambiguous holds.
-AC_REPORTED_WORDING_RE='(^|[^a-z0-9])(updat|chang|reword|rewrit|edit|revis|correct|clarif)(ed|es|en|s|d) (to say|to read|saying|to state|to describe)[^,.;]*'
-AC_BEHAVIOUR_RE='(^|[^a-z0-9])((posts|emits|writes|opens|creates|adds|marks|labels|skips|drops|returns|reports|rejects|accepts|applies|updates|includes|excludes|proposes|produces|generates|sends|records|sets|clears|removes|deletes|queues|publishes|uploads|links|closes|reopens|merges|pushes|commits|attaches|logs|prints|exposes|archives|renames|rewrites|stores|strips) [a-z0-9-]+( [a-z0-9-]+){0,3} (on|in|during|for|from|with|without|across|per|via|under|upon) )(real|scheduled|cron|live|production) runs([^a-z0-9]|$)'
-AC_INSTRUCTION_CUE_RE='(^|[^a-z0-9])(confirm(s|ed|ing)?|verif(y|ies|ied|ying)|validate(s|d)?|check(s|ed|ing)?|ensure(s|d)?|observe(s|d)?|watch(es|ed)?|witness(es|ed)?|prove(s|n)?|demonstrat(e|es|ed|ing)|reproduc(e|es|ed|ing)|manual(ly)?|by hand|operator|human|after merge|post-merge|once merged|following merge|attest(s|ed)?|sign[- ]off)([^a-z0-9]|$)'
+# Quoted wording after a documentation change ends at its closing delimiter.
+# Without a delimiter, only the complete PR-opening description from
+# klayout-tools #7882 and its short forms exempt the wording.
+# shellcheck disable=SC2016 # the backticks delimit Markdown code spans
+AC_DOC_CHANGE_RE='^(the (readme(\.md)?|documentation|workflow header comment)( and (blocks/readme\.md|`[^`]+`))?( \([^)]*\))? (is|are) updated to say )'
+# shellcheck disable=SC2016 # the backticks delimit Markdown code spans
+AC_REPORTED_WORDING_RE='("[^"]*"|`[^`]*`|the scheduled run (proposes|opens) (manifest changes as )?(a|one|exactly one) pr( and a human still reviews/merges)?\.?$)'
 
-# Blank the reported-wording spans in a lowercased item. sed swaps each matched
-# span for one space, so the words either side stay separated.
-_ac_blank_reported_wording() {
-    printf '%s\n' "$1" | sed -E "s@${AC_REPORTED_WORDING_RE}@ @g"
-}
+# #17273 uses "real runs" to describe the merge path's non-dry-run behavior.
+# Require the complete audit-comment assertion: the standalone excerpt, the
+# merge path as subject, or the source-file assertion with its flag and output
+# clauses. An actor, a dependent clause or a trailing qualification can change
+# the meaning. Keep the prefix in the scan so other vocabulary still matches.
+# shellcheck disable=SC2016 # the backticks delimit Markdown code spans
+AC_AUDIT_COMMENT_RE='^(the merge path |`[a-z0-9_./-]+\.rs` exposes repeatable `--[^`]+`, prints `[^`]+` naming the flag\(s\) and overridden context\(s\), and )?posts the audit comment on real runs\.?$'
 
-# Blank the bare-plural run phrase of each behavioural-assertion span in a
-# lowercased item. The replacement re-emits groups 1-2 (the boundary character
-# and `<verb> <object> <preposition> `) and group 7 (the trailing boundary) and
-# drops groups 3-6 -- the phrase itself -- so a vocabulary phrase inside the
-# object ("posts the live run summary on real runs") survives to be matched.
-_ac_blank_behavioural() {
-    printf '%s\n' "$1" | sed -E "s@${AC_BEHAVIOUR_RE}@\1\2\7@g"
-}
-
-# True when the item's prose carries an instruction cue. Code spans
-# (`...`) are dropped first: an identifier such as `merge_pr_required_checks.rs`
-# is not an instruction.
-_ac_has_instruction_cue() {
-    local prose
-    # shellcheck disable=SC2016 # the backticks are sed's pattern, not a substitution
-    prose="$(printf '%s\n' "$1" | sed -E 's@`[^`]*`@ @g')"
-    [[ "$prose" =~ $AC_INSTRUCTION_CUE_RE ]]
-}
-
-# Print the FIRST matching phrase for a criterion, or nothing. Case-insensitive;
-# iterates OUT_OF_BAND_PHRASES in declared order for determinism. A whole-item
-# absence declaration (OUT_OF_BAND_NONE_RE, OUT_OF_BAND_NONE_BARE_RE) matches
-# nothing, and neither does a phrase occurrence a contextual exemption blanks.
+# Print the first matching phrase in vocabulary order. Return 0 on match,
+# 1 on no match, and 2 on a processing error.
 _ac_out_of_band_phrase_match() {
     local item="$1" phrase lower_item norm scan
-    lower_item="$(printf '%s' "$item" | tr '[:upper:]' '[:lower:]')"
-    norm="$(printf '%s' "$lower_item" | tr -d '`*_')"
+    lower_item="$(printf '%s' "$item" | tr '[:upper:]' '[:lower:]')" || return 2
+    norm="$(printf '%s' "$lower_item" | tr -d '`*_')" || return 2
     if [[ "$norm" =~ $OUT_OF_BAND_NONE_RE || "$norm" =~ $OUT_OF_BAND_NONE_BARE_RE ]]; then
         return 1
     fi
-    scan="$(_ac_blank_reported_wording "$lower_item")"
-    if ! _ac_has_instruction_cue "$scan"; then
-        scan="$(_ac_blank_behavioural "$scan")"
+    scan="$(printf '%s\n' "$lower_item" | sed -E "s@${AC_DOC_CHANGE_RE}${AC_REPORTED_WORDING_RE}@\1 @")" || return 2
+    if [[ "$lower_item" =~ $AC_AUDIT_COMMENT_RE ]]; then
+        scan="${lower_item%real runs*}"
     fi
     for phrase in "${OUT_OF_BAND_PHRASES[@]}"; do
-        if printf '%s' "$scan" | grep -qE -- "(^|[^a-z0-9])${phrase}s?([^a-z0-9]|$)"; then
-            printf '%s' "$phrase"
+        if [[ "$scan" =~ (^|[^a-z0-9])${phrase}s?([^a-z0-9]|$) ]]; then
+            printf '%s' "$phrase" || return 2
             return 0
         fi
     done
@@ -340,65 +298,60 @@ _extract_ac_items() {
 # merely quotes the syntax with a `<head>` placeholder can never be mistaken for
 # a live marker. Prints every marker SHA found, one per line.
 _extract_ac_verified_shas() {
-    printf '%s' "$1" \
-        | grep -oiE '<!--[[:space:]]*loom:ac-verified[[:space:]]+sha=[0-9a-fA-F]{7,40}[[:space:]]*-->' \
+    local markers rc
+    markers="$(grep -oiE '<!--[[:space:]]*loom:ac-verified[[:space:]]+sha=[0-9a-fA-F]{7,40}[[:space:]]*-->' <<<"$1")"
+    rc=$?
+    case "$rc" in
+        0) ;;
+        1) return 0 ;; # grep found no markers
+        *) return "$rc" ;;
+    esac
+    printf '%s\n' "$markers" \
         | sed -E 's/.*[sS][hH][aA]=([0-9a-fA-F]{7,40}).*/\1/' \
         | tr '[:upper:]' '[:lower:]'
-}
-
-# True when marker_sha and head_sha name the same commit. Abbreviation-tolerant
-# in either direction (a marker may carry a short SHA; `gh` returns the full 40),
-# matching how every other short-SHA comparison in this fleet is done.
-_ac_sha_matches() {
-    local marker_sha head_sha
-    marker_sha="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
-    head_sha="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
-    [[ -n "$marker_sha" && -n "$head_sha" ]] || return 1
-    [[ "$head_sha" == "$marker_sha"* || "$marker_sha" == "$head_sha"* ]]
 }
 
 # ---- core (extracted by tests) ----
 # Classify $BODY against $EVIDENCE/$HEAD_SHA. Prints out-of-band criteria to
 # stdout; returns the exit code documented in the header.
 _classify_ac() {
-    local items out_of_band=0 item phrase
+    local items item phrase rc report=""
 
-    items="$(_extract_ac_items "$BODY")"
+    items="$(_extract_ac_items "$BODY")" || return 1
     if [[ -z "$items" ]]; then
         return 10
     fi
 
     while IFS= read -r item; do
         [[ -n "$item" ]] || continue
-        if phrase="$(_ac_out_of_band_phrase_match "$item")"; then
-            printf '%s\t%s\n' "$phrase" "$item"
-            out_of_band=$((out_of_band + 1))
-        fi
+        phrase="$(_ac_out_of_band_phrase_match "$item")"
+        rc=$?
+        case "$rc" in
+            0) report+="$phrase"$'\t'"$item"$'\n' ;;
+            1) ;;
+            *) return 1 ;;
+        esac
     done <<<"$items"
 
-    if [[ "$out_of_band" -eq 0 ]]; then
+    if [[ -z "$report" ]]; then
         return 0
     fi
 
-    # At least one out-of-band criterion. Is there evidence it was performed?
-    local marker_shas found_marker=0 sha
-    marker_shas="$(_extract_ac_verified_shas "$EVIDENCE")"
-    if [[ -z "$marker_shas" ]]; then
-        return 12
+    local marker_shas head_sha sha verdict=12
+    marker_shas="$(_extract_ac_verified_shas "$EVIDENCE")" || return 1
+    if [[ -n "$marker_shas" ]]; then
+        verdict=13
+        head_sha="$(printf '%s' "$HEAD_SHA" | tr '[:upper:]' '[:lower:]')" || return 1
+        while IFS= read -r sha; do
+            # Accept an abbreviated SHA in either direction.
+            if [[ -n "$head_sha" && -n "$sha" && ( "$head_sha" == "$sha"* || "$sha" == "$head_sha"* ) ]]; then
+                verdict=11
+                break
+            fi
+        done <<<"$marker_shas"
     fi
-    while IFS= read -r sha; do
-        [[ -n "$sha" ]] || continue
-        found_marker=1
-        if _ac_sha_matches "$sha" "$HEAD_SHA"; then
-            return 11
-        fi
-    done <<<"$marker_shas"
-
-    # A marker exists but none of them describe the tree being merged. This is
-    # the same fail-safe shape as a stale verdict: evidence about another tree is
-    # not evidence about this one.
-    [[ "$found_marker" -eq 1 ]] && return 13
-    return 12
+    printf '%s' "$report" || return 1
+    return "$verdict"
 }
 
 # ---- arg parsing ----
@@ -431,13 +384,13 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
             err "--body-file not found: $BODY_FILE"
             exit 1
         fi
-        BODY="$(cat "$BODY_FILE")"
+        BODY="$(cat "$BODY_FILE")" || exit 1
         if [[ -n "$EVIDENCE_FILE" ]]; then
             if [[ ! -f "$EVIDENCE_FILE" ]]; then
                 err "--evidence-file not found: $EVIDENCE_FILE"
                 exit 1
             fi
-            EVIDENCE="$(cat "$EVIDENCE_FILE")"
+            EVIDENCE="$(cat "$EVIDENCE_FILE")" || exit 1
         fi
     elif [[ -n "$ISSUE" ]]; then
         REPO_ARGS=()

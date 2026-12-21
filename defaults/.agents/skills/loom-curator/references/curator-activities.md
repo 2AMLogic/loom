@@ -402,12 +402,11 @@ Two obligations follow for curation:
   `Out-of-band: none yet` or `Out-of-band: none needed`, or any extra text in
   the same bullet) still matches the vocabulary; its boundaries are in
   `champion-pr-merge.md` → "Out-of-Band Acceptance-Criteria Gate". The gate
-  also lets a criterion *mention* a run it does not ask anyone to observe —
-  "the merge path posts the audit comment on real runs", "the README is updated
-  to say the scheduled run proposes a PR" — but that is narrow shape
-  recognition, not a reading of intent: name the run when you mean a
-  verification (`on the next real run`), and use the bullets above when you
-  mean none.
+  recognizes two narrow forms of run mentions, such as `the merge path posts
+  the audit comment on real runs` and `the README is updated to say "the
+  scheduled run proposes a PR"`. Quote the wording for a documentation change.
+  For live verification, put the check in its own criterion and name the run to
+  observe, such as `on the next real run`.
 
 The full vocabulary, the marker convention, and what the gate deliberately does
 not catch are in `champion-pr-merge.md` → "Out-of-Band Acceptance-Criteria Gate".
