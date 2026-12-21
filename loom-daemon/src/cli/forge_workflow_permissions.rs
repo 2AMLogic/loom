@@ -59,6 +59,9 @@ fn contains_write_all(input: &[u8]) -> anyhow::Result<bool> {
     let options = serde_saphyr::options! {
         with_snippet: false,
         reject_unsupported_tags: true,
+        // An uppercase radix prefix (`0X10`) does not make a number: the scalar keeps its
+        // text, so keys that merely spell one number are not a repeated key.
+        lowercase_radix_prefixes_only: true,
         budget: serde_saphyr::budget! {
             max_reader_input_bytes: Some(MAX_WORKFLOW_BYTES),
             max_documents: 1,
@@ -152,6 +155,9 @@ fn contains_secret_use(input: &[u8]) -> anyhow::Result<bool> {
     let options = serde_saphyr::options! {
         with_snippet: false,
         reject_unsupported_tags: true,
+        // An uppercase radix prefix (`0X10`) does not make a number: the scalar keeps its
+        // text, so keys that merely spell one number are not a repeated key.
+        lowercase_radix_prefixes_only: true,
         budget: serde_saphyr::budget! {
             max_reader_input_bytes: Some(MAX_WORKFLOW_BYTES),
             max_documents: 1,
@@ -440,6 +446,30 @@ mod tests {
             // The value must not hide a real use elsewhere in the file.
             let held = workflow(counter, "echo ${{ secrets.DEPLOY_KEY }}");
             assert!(contains_secret_use(held.as_bytes()).unwrap(), "{counter}");
+        }
+    }
+
+    #[test]
+    fn uppercase_radix_prefixed_matrix_keys_leave_the_workflow_readable() {
+        let workflow = |keys: &str, run: &str| {
+            format!(
+                "on: push\njobs:\n  check:\n    runs-on: ubuntu-latest\n    strategy:\n      \
+                 matrix:\n        sample:\n          - {{{keys}}}\n    steps:\n      - run: {run}\n"
+            )
+        };
+        // Two keys that spell one number are different names to GitHub.
+        let keys = "0X10: hex, 0O20: octal";
+        let clear = workflow(keys, "echo ok");
+        assert!(!contains_secret_use(clear.as_bytes()).unwrap());
+        assert!(!contains_write_all(clear.as_bytes()).unwrap());
+        // The keys must not hide a real use elsewhere in the file.
+        let held = workflow(keys, "echo ${{ secrets.DEPLOY_KEY }}");
+        assert!(contains_secret_use(held.as_bytes()).unwrap());
+        // One spelling written twice is still a repeated key.
+        for keys in ["0X10: hex, 0X10: again", "0X10: hex, \"0X10\": again"] {
+            let repeated = workflow(keys, "echo ok");
+            assert!(contains_secret_use(repeated.as_bytes()).is_err(), "{keys}");
+            assert!(contains_write_all(repeated.as_bytes()).is_err(), "{keys}");
         }
     }
 

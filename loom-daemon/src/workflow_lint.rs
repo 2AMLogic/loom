@@ -208,9 +208,15 @@ fn lint_document(content: &str) -> Vec<String> {
     // duplicate `on:` is then reported as `'true'`, a quoted `"on":` (a
     // string) escapes detection against a plain `on:`, and distinct ids
     // `yes` and `y` collide.
+    //
+    // `lowercase_radix_prefixes_only` keeps a plain scalar spelled with an
+    // uppercase radix prefix (`0X10`, `0O20`, `0B1`) as its text, the way
+    // GitHub reads it. Without it each is inferred as an integer, and distinct
+    // keys or step ids that spell one number (`0X10` and `0O20`) collide.
     let options = serde_saphyr::options! {
         with_snippet: false,
         strict_booleans: true,
+        lowercase_radix_prefixes_only: true,
         duplicate_keys: serde_saphyr::DuplicateKeyPolicy::PassThrough,
     };
     let root: Node = match serde_saphyr::from_str_with_options(content, options) {
@@ -718,6 +724,51 @@ jobs:
         assert_eq!(
             lint_document(&steps("18446744073709551616", "18446744073709551616")),
             vec!["job 'build': duplicate step id '18446744073709551616'".to_string()]
+        );
+    }
+
+    // GitHub reads a mapping key or step id spelled with an uppercase radix
+    // prefix (`0X`, `0O`, `0B`) as its text, so two that spell one number are
+    // different names.
+    #[test]
+    fn uppercase_radix_prefixed_keys_are_distinct_names() {
+        for (a, b) in [
+            ("0X10", "0O20"),
+            ("0X10", "0B10000"),
+            ("0X10", "16"),
+            ("0X10", "0x10"),
+            ("-0X10", "-16"),
+        ] {
+            let doc = format!(
+                "name: Radix keys\non: push\njobs:\n  check:\n    runs-on: ubuntu-latest\n    \
+                 strategy:\n      matrix:\n        sample:\n          - {{{a}: one, {b}: two}}\n    \
+                 steps:\n      - run: echo ok\n"
+            );
+            assert_eq!(lint_document(&doc), Vec::<String>::new(), "{a} / {b}");
+        }
+    }
+
+    #[test]
+    fn repeated_uppercase_radix_prefixed_key_is_named_verbatim() {
+        for doc in [
+            "env:\n  0X10: x\n  0X10: y\n",
+            "env:\n  0X10: x\n  \"0X10\": y\n",
+        ] {
+            let defects = lint_document(doc);
+            assert_eq!(defects.len(), 1, "{defects:?}");
+            assert!(defects[0].contains("duplicate mapping key '0X10'"), "{defects:?}");
+        }
+    }
+
+    #[test]
+    fn uppercase_radix_prefixed_step_ids_compare_by_spelling() {
+        let steps = |a: &str, b: &str| {
+            format!("jobs:\n  build:\n    steps:\n      - id: {a}\n      - id: {b}\n")
+        };
+        assert_eq!(lint_document(&steps("0X10", "0O20")), Vec::<String>::new());
+        assert_eq!(
+            lint_document(&steps("0X10", "0X10")),
+            vec!["job 'build': duplicate step id '0X10'".to_string()]
         );
     }
 

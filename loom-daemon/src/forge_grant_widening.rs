@@ -515,6 +515,9 @@ fn parse_yaml(text: &str) -> Result<Y, String> {
     let options = serde_saphyr::options! {
         with_snippet: false,
         reject_unsupported_tags: true,
+        // An uppercase radix prefix (`0X10`) does not make a number: the scalar keeps its text,
+        // so a name spelled that way is not read as the integer it happens to spell.
+        lowercase_radix_prefixes_only: true,
         budget: serde_saphyr::budget! {
             max_reader_input_bytes: Some(MAX_BYTES),
             max_documents: 1,
