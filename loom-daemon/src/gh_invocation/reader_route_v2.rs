@@ -566,6 +566,10 @@ impl ShedWhy {
 /// the router about, and the line between "no pool, the writer is the only
 /// credential" and "the readers cannot serve this, shed" for a site that
 /// picks its own credentials (#12584).
+/// The owner-independent fallback retains the live gateway check. With a
+/// derived repo the facade asks the router for that owner, including
+/// withdrawals. Classified front passthrough checks gateway adoption before
+/// resolving the read's owner.
 #[must_use]
 pub fn host_has_read_pool() -> bool {
     crate::forge_gateway::cli_read_route_required()

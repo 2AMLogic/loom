@@ -546,7 +546,7 @@ pub(crate) fn note_outage_from_front() {
 /// Whether any gateway profile can route in this process. `false` while
 /// `forge.gateway` is unset, so callers skip even the local work of
 /// classifying a call; in a non-daemon process also for the window of a
-/// recorded front outage.
+/// recorded front outage (reads the outage marker on each call).
 #[must_use]
 pub fn any_live() -> bool {
     match DAEMON.get() {
@@ -572,9 +572,9 @@ pub fn profile_for(owner: &str) -> Option<PathBuf> {
     profile_under(&base, &owner)
 }
 
-/// `<base>/<owner>`, when it is a profile this process may use: the daemon
-/// routes only what it published itself, a front or CLI takes its base from
-/// its environment and checks the profile too.
+/// `<base>/<owner>` for a lowercased owner, if it is a usable profile.
+/// The daemon routes only what it published itself. A front or CLI takes its
+/// base from its environment and checks the profile too.
 fn profile_under(base: &Path, owner: &str) -> Option<PathBuf> {
     let dir = base.join(owner);
     if !dir.join("hosts.yml").is_file() {
@@ -584,7 +584,8 @@ fn profile_under(base: &Path, owner: &str) -> Option<PathBuf> {
 }
 
 /// Whether a gateway profile is published for `owner` in this process, a
-/// recorded outage aside. [`route_read`] tells a *withdrawn* gateway from no
+/// recorded outage aside. Owner matching is case-insensitive, as in
+/// [`profile_for`]. [`route_read`] tells a *withdrawn* gateway from no
 /// gateway with it (#17514): on a host with no reader pool behind it, the
 /// first sheds the read, and only the second is "no pool", which reads on
 /// the writer. The fleet store asks the same of its store's owner.
@@ -595,7 +596,7 @@ pub(crate) fn published_for(owner: &str) -> bool {
     FRONT
         .get()
         .and_then(|b| b.as_ref())
-        .is_some_and(|base| profile_under(base, owner).is_some())
+        .is_some_and(|base| profile_under(base, &owner.to_ascii_lowercase()).is_some())
 }
 
 /// The variables an agent session gets: `GH_NO_UPDATE_NOTIFIER=1` always,

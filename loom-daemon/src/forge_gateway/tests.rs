@@ -565,6 +565,7 @@ fn a_recorded_outage_withdraws_a_configured_gateway_instead_of_removing_it() {
 #[ignore = "run in a child process by a_recorded_outage_withdraws_a_configured_gateway_instead_of_removing_it"]
 fn a_recorded_outage_withdraws_a_configured_gateway_instead_of_removing_it_child() {
     let _serial = serial();
+    forget_inherited_credentials();
     let tmp = tempfile::tempdir().unwrap();
     let gh = tmp.path().join("gh");
     std::fs::write(&gh, "").unwrap();
@@ -577,13 +578,17 @@ fn a_recorded_outage_withdraws_a_configured_gateway_instead_of_removing_it_child
     let gateway = |d: &RouteDecision| matches!(d, RouteDecision::Reader { ref app_id, .. } if app_id == GATEWAY_APP_ID);
     let now = SystemTime::now();
     assert!(gateway(&route_read(&acme, now)), "{:?}", route_read(&acme, now));
+    assert_eq!(profile_for("Acme"), Some(base.join("acme")));
+    assert!(published_for("Acme"));
     assert_eq!(route_read(&someone, now), RouteDecision::NoPool);
 
     outage::note_front_outage(&base);
     let now = SystemTime::now();
     assert!(adopted(), "the base is adopted through the outage");
     assert!(!any_live(), "but nothing is live in it");
-    assert_eq!(profile_for("acme"), None, "no live profile during the outage");
+    assert_eq!(profile_for("Acme"), None, "no live profile during the outage");
+    assert!(published_for("Acme"), "the owner's profile is still published");
+    assert!(!published_for("Someone"));
     let RouteDecision::Exhausted { until, cause } = route_read(&acme, now) else {
         panic!(
             "a withdrawn gateway with no pool behind it must exhaust, got {:?}",
@@ -605,6 +610,62 @@ fn a_recorded_outage_withdraws_a_configured_gateway_instead_of_removing_it_child
     assert!(front_base_at(until).is_some());
 }
 
+/// A fleet store can preserve the operator's mixed-case repository name.
+/// Its production transport must detect the lowercase gateway profile even
+/// when it starts during an outage. In its own process to isolate FRONT.
+#[test]
+fn a_mixed_case_fleet_store_owner_sheds_during_a_front_outage() {
+    in_a_child_process("a_mixed_case_fleet_store_owner_sheds_during_a_front_outage_child");
+}
+
+#[test]
+#[ignore = "run in a child process by a_mixed_case_fleet_store_owner_sheds_during_a_front_outage"]
+fn a_mixed_case_fleet_store_owner_sheds_during_a_front_outage_child() {
+    use crate::fleet_store::{fetch::Transport, gh::GhTransport};
+
+    let _serial = serial();
+    forget_inherited_credentials();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let gh = ws.join("gh");
+    let log = ws.join("calls.log");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\necho called >> '{}'\nprintf 'HTTP/2.0 200 OK\\r\\n\\r\\n{{}}'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    set_mode(&gh, 0o755);
+    let base = published(ws, &gh);
+    std::fs::write(ws.join(".loom/config.json"), r#"{"forge":{"identities":{"readers":[]}}}"#)
+        .unwrap();
+    outage::note_front_outage(&base);
+    std::env::set_var(DIR_ENV, &base);
+    std::env::set_var("LOOM_GH_BIN", &gh);
+    enable_front(&gh);
+
+    let repo = "Acme/fleet-state";
+    let path = "repos/Acme/fleet-state/contents/fleet.json";
+    let transport = GhTransport::new(ws, repo);
+    let err = transport.get(path, None, None).unwrap_err();
+    assert!(err.to_string().contains("was shed"), "{err:#}");
+    assert!(!log.exists(), "the read reached gh during the outage");
+    assert!(transport.last_credential().is_none());
+
+    // The test-only constructor must ignore the adopted gateway altogether.
+    let isolated = GhTransport::with_test_readers(
+        ws,
+        repo,
+        false,
+        Box::new(|| None),
+        Box::new(|_, _, _, _| {}),
+    );
+    assert_eq!(isolated.get(path, None, None).unwrap().status, 200);
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "called\n");
+}
+
 /// #17514, the daemon's half: `forge.gateway` set, no reader in
 /// `forge.identities`. A gateway withdrawn for an outage is an exhaustion
 /// until its window ends — never "no pool" — and the facade's read chain
@@ -624,6 +685,7 @@ fn a_withdrawn_gateway_with_no_reader_pool_sheds_the_read_in_the_daemon() {
 fn a_withdrawn_gateway_with_no_reader_pool_sheds_the_read_in_the_daemon_child() {
     use crate::gh_invocation::{AccessIntent, GhCompletion, GhInvocation, GhTarget, Operation};
     let _serial = serial();
+    forget_inherited_credentials();
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path();
     let config = cfg(&[("gwt-a", "file:/k/a")]);
@@ -633,6 +695,7 @@ fn a_withdrawn_gateway_with_no_reader_pool_sheds_the_read_in_the_daemon_child() 
         r.pass_with(ws, &config, Instant::now(), &fake),
         PassOutcome::Published { .. }
     ));
+    assert!(published_for("GWT-A"));
     // No workspace root in this process: there is no reader pool at all.
     let req = RouteRequest::gate("gwt-a/r", None, Resource::Core);
     let now = SystemTime::now();
