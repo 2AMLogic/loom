@@ -1064,7 +1064,6 @@ is_usable_defaults_root() {
     [[ -n "$root" && ( -d "$root/defaults/hooks" || -d "$root/defaults/scripts" ) ]]
 }
 
-DEFAULTS_DIR=""
 SOURCE_ROOT=""
 resolve_defaults() {
     # #14677: an explicit --source is the FIRST rung and, when given, the ONLY
@@ -1075,20 +1074,20 @@ resolve_defaults() {
     # consumer from somewhere the caller did not point at.
     if [[ -n "$SOURCE_OVERRIDE" ]]; then
         if is_usable_defaults_root "$SOURCE_OVERRIDE"; then
-            DEFAULTS_DIR="$SOURCE_OVERRIDE/defaults"
+            SOURCE_ROOT="$SOURCE_OVERRIDE"
             return 0
         fi
         return 2
     fi
     if is_usable_defaults_root "$REPO_ROOT"; then
-        DEFAULTS_DIR="$REPO_ROOT/defaults"
+        SOURCE_ROOT="$REPO_ROOT"
         return 0
     fi
     if [[ -f "$REPO_ROOT/.loom/loom-source-path" ]]; then
         local src
         src="$(cat "$REPO_ROOT/.loom/loom-source-path" 2>/dev/null || true)"
         if is_usable_defaults_root "$src"; then
-            DEFAULTS_DIR="$src/defaults"
+            SOURCE_ROOT="$src"
             return 0
         fi
     fi
@@ -1096,7 +1095,7 @@ resolve_defaults() {
         local src
         src="$(sed -n 's/.*"loom_source" *: *"\(.*\)".*/\1/p' "$REPO_ROOT/.loom/install-metadata.json" 2>/dev/null | head -1)"
         if is_usable_defaults_root "$src"; then
-            DEFAULTS_DIR="$src/defaults"
+            SOURCE_ROOT="$src"
             return 0
         fi
     fi
@@ -1119,7 +1118,10 @@ if [[ "$_RD_RC" -ne 0 ]]; then
     err "From a linked worktree in a consumer repo, name the source explicitly instead: --source <loom-checkout> (#14677)."
     err "Fallback \`loom-daemon resync-payload\` (the daemon's embedded payload, #8961): $_rpw.$_rpfix"; exit 1
 fi
-SOURCE_ROOT="$(dirname "$DEFAULTS_DIR")"
+# Use one spelling for both roots, including when a caller supplies <dir>/.
+# Git returns paths relative to SOURCE_ROOT and the skill walk re-roots them here.
+SOURCE_ROOT="$(CDPATH='' cd -P -- "$SOURCE_ROOT" && pwd -P)" || exit 1
+DEFAULTS_DIR="$SOURCE_ROOT/defaults"
 
 # ---------- dogfood-repo detection (#8841) ----------
 #
@@ -2421,7 +2423,7 @@ resync_tree() {
 # directory-name filter cannot draw that line: an untracked file sits inside
 # a shipped `loom-*/` just as easily.
 #
-# shipped_agent_skill_source_files <src_dir>
+# shipped_agent_skill_source_files <src_dir> <mode>
 #   Prints, NUL-delimited and sorted, the files under <src_dir> eligible to
 #   be copied into `.agents/skills/`:
 #     - Git-backed source: the paths Git tracks under <src_dir>. The tree
@@ -2430,12 +2432,12 @@ resync_tree() {
 #       `find -L` never listed it either; the `-f` test keeps that rule.
 #       SYMLINKS ARE NEVER SHIPPED from a Git-backed source: a tracked entry
 #       that is a link, or that sits under a linked directory below
-#       <src_dir>, is skipped with a warning naming it. Following it would
+#       SOURCE_ROOT, is skipped with a warning naming it. Following it would
 #       copy whatever the link reaches -- an ignored `.env`, a file outside
 #       the tree -- which is the leak this rule exists to close. `main` has
 #       no symlink under defaults/.agents/skills/, so nothing real is lost.
-#     - No Git metadata (a tarball release tree): no such boundary exists, so
-#       every regular file `find -L` reaches is shipped, as before.
+#     - Release tree: every regular file `find -L` reaches is shipped, even
+#       when the release was unpacked inside the consumer repository.
 #   <mode> is what agent_skill_source_mode() printed (`git` or `find`).
 #   On an enumeration error it prints ONE empty record: a process substitution
 #   cannot return a status, and Git itself never emits one (the convention the
@@ -2443,7 +2445,7 @@ resync_tree() {
 shipped_agent_skill_source_files() {
     local src_dir="$1" mode="$2" rel src_rel="${1#"$SOURCE_ROOT/"}" p linked
     if [[ "$mode" == find ]]; then
-        find -L "$src_dir" -type f -print0 2>/dev/null | sort -z
+        find -L "$src_dir" -type f -print0 | sort -z || printf '\0'
         return
     fi
     git -C "$SOURCE_ROOT" ls-files -z -- "$src_rel" 2>/dev/null | sort -z \
@@ -2461,45 +2463,65 @@ shipped_agent_skill_source_files() {
         done || printf '\0'
 }
 
-# agent_skill_source_mode <src_dir>
-#   Prints `git` when Git answers for SOURCE_ROOT, `find` when there is no Git
-#   metadata at all: no `.git` file or directory at <src_dir> or any parent
-#   (the walk goes past SOURCE_ROOT because a source may be a subdirectory of
-#   a larger repository, and Git's own discovery looks there too). A `.git`
-#   entry Git cannot read -- a dubious-ownership refusal, a linked worktree
-#   whose gitdir is gone -- is NOT "no Git metadata": it errs and exits 1
-#   before anything under .agents/skills/ is written or retired (fail-closed,
-#   #17583); the caller turns that status into its own exit.
+# A checkout (including a linked worktree) owns its index. For a source
+# nested below a checkout, use the index only if it tracks Loom's resync
+# script there. An unpacked release in a consumer's TMPDIR has no such entry.
 agent_skill_source_mode() {
-    local src_dir="$1" d="$1" up git_msg
-    if git_msg="$(git -C "$SOURCE_ROOT" rev-parse --git-dir 2>&1)"; then
-        printf 'git'
-        return 0
+    local src_dir="$1" d="$1" git_root="" git_msg tracked
+    local anchor=defaults/scripts/resync-installed.sh
+    if git_msg="$(git -C "$SOURCE_ROOT" rev-parse --show-toplevel 2>&1)"; then
+        git_root="$git_msg"
+        d="$SOURCE_ROOT"
+        git_msg="Git found the enclosing checkout at $git_root instead."
     fi
-    while :; do
+
+    # An unreadable .git (or one Git walked past) is never a release tree.
+    while [[ ! "$d" -ef "$git_root" ]]; do
         if [[ -e "$d/.git" || -L "$d/.git" ]]; then
             err "The Loom source $SOURCE_ROOT has Git metadata ($d/.git), but git cannot read it:"
             err "  ${git_msg%%$'\n'*}"
-            err "Refusing to ship every file on disk under $src_dir instead of what Git tracks (#17583). Fix the checkout (safe.directory, a pruned or moved worktree) or point --source at a healthy clone."
-            exit 1
+            err "Refusing to ship every file on disk under $src_dir instead of what Git tracks (#17583). Fix the checkout or point --source at a healthy clone."
+            return 1
         fi
-        up="$(dirname "$d")"
-        [[ "$up" == "$d" ]] && break
-        d="$up"
+        if [[ "$d" == / ]]; then
+            printf 'find'
+            return 0
+        fi
+        d="$(dirname "$d")"
     done
-    printf 'find'
+
+    # Verify the index before apply. In a vendored checkout the script can
+    # also be staged for deletion: it still identifies the committed source.
+    tracked="$(git -C "$SOURCE_ROOT" ls-files -- "$anchor")" || return 1
+    if [[ ! "$SOURCE_ROOT" -ef "$git_root" && -z "$tracked" ]]; then
+        tracked="$(git -C "$SOURCE_ROOT" diff --cached --name-only -- "$anchor")" || return 1
+    fi
+    if [[ "$SOURCE_ROOT" -ef "$git_root" || -n "$tracked" ]]; then
+        printf 'git'
+    else
+        printf 'find'
+    fi
 }
 
 resync_agent_skills() {
-    local src_dir="$1" dst_dir="$2"
-    [[ -d "$src_dir" ]] || return 0
+    local src_dir="$1" dst_dir="$2" mode="$3"
+    [[ -n "$mode" && -d "$src_dir" ]] || return 0
     # #16390: an UNCONDITIONAL surface — `.agents/skills` is force-populated —
     # so a linked (or dangling-linked) root must stop the walk here, before the
     # marker pre-filter reads and sync_one() writes through the link.
     skip_linked_dir "$dst_dir" && return 0
+    # Git's index can still name files below a directory replaced by a link
+    # in the working tree. Skip the whole surface, including retirement.
+    local dir="$src_dir"
+    while [[ "$mode" == git && "$dir" != "$SOURCE_ROOT" ]]; do
+        if [[ -L "$dir" ]]; then
+            warn "Not shipping ${src_dir#"$SOURCE_ROOT/"} from the Loom source: ${dir#"$SOURCE_ROOT/"} is a symlink (#17583)."
+            return 0
+        fi
+        dir="${dir%/*}"
+    done
     info "Resyncing ${dst_dir#"$WRITE_ROOT/"}/ from ${src_dir#"$REPO_ROOT/"}/ (marker-gated, #8673) ..."
-    local src rel dst first_line mode shipped=0
-    mode="$(agent_skill_source_mode "$src_dir")" || exit 1
+    local src rel dst first_line shipped=0
     while IFS= read -r -d '' src; do
         shipped=$((shipped + 1))
         # #17583: the empty record shipped_agent_skill_source_files() emits on
@@ -2749,6 +2771,12 @@ if [[ -f "$_canonical_guard" && -r "$_canonical_guard" ]] \
     CANONICAL_GUARD_PRESENT=1
 fi
 
+# Resolve the skill source before the first installed surface is changed.
+AGENT_SKILL_SOURCE_MODE=""
+if [[ -d "$DEFAULTS_DIR/.agents/skills" ]] && ! skip_linked_dir "$WRITE_ROOT/.agents/skills"; then
+    AGENT_SKILL_SOURCE_MODE="$(agent_skill_source_mode "$DEFAULTS_DIR/.agents/skills")" || exit 1
+fi
+
 # ---------- crash-detection marker (#5980) ----------
 #
 # See the "CRASH-DETECTION MARKER" header comment above for the full
@@ -2922,7 +2950,7 @@ fi
 # above (#4688) — it is a provisioning gap for any repo installed before this
 # surface existed, not an opt-in the consumer must already have. Marker-gated
 # (see resync_agent_skills() above), never a plain resync_tree() call.
-resync_agent_skills "$DEFAULTS_DIR/.agents/skills" "$WRITE_ROOT/.agents/skills"
+resync_agent_skills "$DEFAULTS_DIR/.agents/skills" "$WRITE_ROOT/.agents/skills" "$AGENT_SKILL_SOURCE_MODE"
 
 # ---------- single-file consumer-install docs (#5264, #15718) ----------
 #

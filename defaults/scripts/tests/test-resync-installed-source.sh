@@ -314,7 +314,8 @@ if [[ $RC10 -eq 2 ]] \
 else
     fail "(#17583) the preview misreported the skill surface (rc=$RC10); out=$OUT10"
 fi
-OUT11="$(cd "$WT" && bash "$SCRIPT" --output "$STAGING8" --source "$DIRTY" 2>&1)"
+# Shell completion supplies the trailing slash. It must select the same tracked files.
+OUT11="$(cd "$WT" && bash "$SCRIPT" --output "$STAGING8" --source "$DIRTY/" 2>&1)"
 RC11=$?
 if [[ $RC11 -eq 0 ]] \
     && cmp -s "$DIRTY/defaults/.agents/skills/loom-foo/SKILL.md" "$STAGING8/.agents/skills/loom-foo/SKILL.md" \
@@ -403,6 +404,16 @@ else
 fi
 drop_staging "$STAGING10"
 
+# Direct apply must catch the same failure before it updates other surfaces.
+OUT="$(cd "$CONS" && bash "$SCRIPT" --source "$DANGLING" 2>&1)"
+RC=$?
+if [[ $RC -eq 1 && "$OUT" == *"has Git metadata"* && ! -e "$CONS/.loom/.resync-in-progress" ]] \
+    && [[ "$(cat "$CONS/.loom/hooks/guard.sh")" == OLD && ! -e "$CONS/.loom/scripts/tool.sh" ]]; then
+    pass "(#17583) unreadable source metadata stops apply before the first write"
+else
+    fail "(#17583) apply with unreadable source metadata left a partial install (rc=$RC); out=$OUT"
+fi
+
 echo ""
 echo "Test group 13: Git refusing the source (dubious ownership) fails closed (#17583)"
 # A shared source owned by another account: Git refuses every command there.
@@ -467,6 +478,19 @@ else
 fi
 drop_staging "$STAGING12"
 
+# The same tracked skill is present through the link, but the source walk
+# and the retirement pass must both skip a linked skills root.
+mv "$LINKED/defaults/.agents/skills" "$LINKED/defaults/.agents/actual"
+ln -s actual "$LINKED/defaults/.agents/skills"
+OUT="$(cd "$WT" && bash "$SCRIPT" --output "$STAGING12" --source "$LINKED" 2>&1)"
+RC=$?
+if [[ $RC -eq 0 && "$OUT" == *"defaults/.agents/skills is a symlink"* && ! -e "$STAGING12/.agents/skills" ]]; then
+    pass "(#17583) the walk skips a linked skills root"
+else
+    fail "(#17583) resync followed a linked skills root (rc=$RC); out=$OUT"
+fi
+drop_staging "$STAGING12"
+
 echo ""
 echo "Test group 15: a source with no Git metadata at all still ships every file (#17583)"
 # A tarball release tree: no `.git` anywhere, so there is no tracked set to
@@ -474,6 +498,7 @@ echo "Test group 15: a source with no Git metadata at all still ships every file
 TARBALL="$WORKDIR/loom-tarball"
 mkdir -p "$TARBALL"
 cp -R "$DIRTY/defaults" "$DIRTY/package.json" "$TARBALL/"
+printf '#!/usr/bin/env bash\n' > "$TARBALL/defaults/scripts/resync-installed.sh"
 STAGING13="$WORKDIR/staging13"
 OUT16="$(cd "$WT" && bash "$SCRIPT" --output "$STAGING13" --source "$TARBALL" 2>&1)"
 RC16=$?
@@ -485,7 +510,59 @@ if [[ $RC16 -eq 0 ]] \
 else
     fail "(#17583) the no-Git tarball case changed (rc=$RC16); out=$OUT16"
 fi
+
+echo ""
+echo "Test group 16: a release unpacked inside the consumer still reports skill drift (#17583)"
+# Commit the staged installation with just one skill missing. The dry-run
+# must report that file when unpacked in an untracked directory and in an
+# ignored directory with the trailing slash the fleet drift gate supplies.
+git -C "$STAGING13" add -A &&
+    git -C "$STAGING13" restore --staged -- .agents/skills/loom-foo/SKILL.md &&
+    git -C "$STAGING13" commit -qm "chore: install release with one missing skill" || exit 1
+RELEASE="$CONS/unpacked release"
+cp -R "$TARBALL" "$RELEASE"
+for location in untracked ignored partially-tracked; do
+    source_arg="$RELEASE"
+    if [[ "$location" == ignored ]]; then
+        printf '/unpacked release/\n' >> "$CONS/.git/info/exclude"
+        source_arg="$RELEASE/"
+    elif [[ "$location" == partially-tracked ]]; then
+        git -C "$RELEASE" add -f -- defaults/.agents/skills/loom-foo/references/shipped.md &&
+            git -C "$RELEASE" commit -qm "keep one unpacked reference" || exit 1
+    fi
+    OUT="$(cd "$STAGING13" && bash "$SCRIPT" --output "$WORKDIR/drift" --source "$source_arg" --dry-run 2>&1)"
+    RC=$?
+    if [[ $RC -eq 2 && "$OUT" == *"would create agents-skills/loom-foo/SKILL.md"* && ! -e "$WORKDIR/drift" ]]; then
+        pass "(#17583) the drift gate sees the missing skill in the $location release directory"
+    else
+        fail "(#17583) drift lost for the $location release directory (rc=$RC); out=$OUT"
+    fi
+done
 drop_staging "$STAGING13"
+
+echo ""
+echo "Test group 17: an enclosing repo that ships the Loom source supplies its tracked skill set"
+# A vendored checkout has no .git of its own. Its resync script belongs to
+# the enclosing repo, as do its shipped skills. Leave a local reference beside them.
+VENDORED="$CONS/vendor/loom"
+mkdir -p "$CONS/vendor"
+cp -R "$TARBALL" "$VENDORED"
+git -C "$VENDORED" add -- defaults/scripts defaults/hooks defaults/.agents/skills/loom-foo/SKILL.md
+git -C "$VENDORED" commit -qm "vendor Loom"
+for state in tracked staged-deletion; do
+    if [[ "$state" == staged-deletion ]]; then
+        git -C "$VENDORED" rm -q --cached -- defaults/scripts/resync-installed.sh || exit 1
+    fi
+    OUT="$(cd "$WT" && bash "$SCRIPT" --output "$STAGING13" --source "$VENDORED" 2>&1)"
+    RC=$?
+    if [[ $RC -eq 0 ]] && cmp -s "$VENDORED/defaults/.agents/skills/loom-foo/SKILL.md" "$STAGING13/.agents/skills/loom-foo/SKILL.md" \
+        && [[ ! -e "$STAGING13/.agents/skills/loom-foo/references" && ! -e "$STAGING13/.agents/skills/repo" ]]; then
+        pass "(#17583) the vendored source ships only its tracked skill (resync script: $state)"
+    else
+        fail "(#17583) the vendored source lost its tracked boundary (resync script: $state, rc=$RC); out=$OUT"
+    fi
+    drop_staging "$STAGING13"
+done
 
 # --- summary -----------------------------------------------------------------
 echo ""
