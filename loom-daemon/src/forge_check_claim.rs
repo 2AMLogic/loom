@@ -941,6 +941,20 @@ pub struct LeaseRow {
     pub body: String,
 }
 
+impl LeaseRow {
+    /// The row of one comment object that carries `updated_at` and `body`;
+    /// `None` when either is missing or malformed — the row [`parse_lease_rows`]
+    /// drops rather than failing the batch.
+    #[must_use]
+    pub(crate) fn from_json(v: &serde_json::Value) -> Option<Self> {
+        let updated_at = DateTime::parse_from_rfc3339(v.get("updated_at")?.as_str()?)
+            .ok()?
+            .with_timezone(&Utc);
+        let body = v.get("body")?.as_str()?.to_string();
+        Some(Self { updated_at, body })
+    }
+}
+
 /// Parse the `gh api --paginate --jq` NDJSON of leg 3's read (one
 /// `{updated_at, body}` object per line — never a `[...]` array, which
 /// `--paginate` would corrupt, #4637). Malformed lines are dropped rather
@@ -949,15 +963,17 @@ pub struct LeaseRow {
 pub fn parse_lease_rows(ndjson: &str) -> Vec<LeaseRow> {
     ndjson
         .lines()
-        .filter_map(|line| {
-            let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
-            let updated_at = DateTime::parse_from_rfc3339(v.get("updated_at")?.as_str()?)
-                .ok()?
-                .with_timezone(&Utc);
-            let body = v.get("body")?.as_str()?.to_string();
-            Some(LeaseRow { updated_at, body })
-        })
+        .filter_map(|line| LeaseRow::from_json(&serde_json::from_str(line.trim()).ok()?))
         .collect()
+}
+
+/// Whether a comment body is a lease or lease-yield record: the marker
+/// pre-filter of [`issue_lease_comments_jq`], in Rust, for a reader that pages
+/// the unfiltered listing instead of projecting it through `--jq`
+/// (`cli::lease_co_occupancy::read_rows`, #17520).
+#[must_use]
+pub(crate) fn is_lease_record(body: &str) -> bool {
+    body.starts_with(LEASE_MARKER_PREFIX) || body.starts_with(YIELD_MARKER_PREFIX)
 }
 
 /// `(host, sweep)` from a yield record's first line:
@@ -1030,7 +1046,8 @@ pub fn live_leases_by_freshness(
 
 /// The `gh api --paginate --jq` filter for an issue's lease and lease-yield
 /// comments, author attached for the trust filter: the one read leg 3 makes,
-/// shared with the Doctor's activity guard (#12105).
+/// shared with the Doctor's activity guard (#12105). A reader that walks the
+/// unfiltered pages applies [`is_lease_record`] to the same bodies instead.
 #[must_use]
 pub fn issue_lease_comments_jq() -> String {
     format!(
