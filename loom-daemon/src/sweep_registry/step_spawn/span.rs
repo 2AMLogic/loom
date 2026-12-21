@@ -424,11 +424,10 @@ impl SweepRegistry {
         self.close_step_span_with_roll(sweep_id, pid, None, result, close, evidence)
     }
 
-    /// [`Self::close_step_span`] with the roll interruption already taken
-    /// (#16734): `end_step` takes it first, because a planned roll stop
-    /// carries no failure facts, then passes it here so the close does not
-    /// look for it a second time. `None` falls back to the `pid` lookup.
-
+    /// The step close with the roll interruption already taken (#16734):
+    /// `end_step` takes it first, because a planned roll stop carries no
+    /// failure facts, then passes it here so the close does not look for it
+    /// a second time. `None` falls back to the `pid` lookup.
     pub(crate) fn close_step_span_with_roll(
         &self,
         sweep_id: &str,

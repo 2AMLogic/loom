@@ -17,7 +17,7 @@ fn evidence() -> FailureEvidence<'static> {
         memory_ceiling: false,
         model_limit_kill: false,
         provider_refusal: None,
-        launch_rejected: false,
+        launch_rejection: None,
         sandbox_unavailable: false,
         build_gate_failed: false,
         terminal: None,
@@ -62,7 +62,22 @@ fn every_category_is_reached_from_step_evidence() {
     ] {
         push(category::PROVIDER_ERROR, &move |e| e.terminal = Some(terminal));
     }
-    push(category::SANDBOX_REFUSAL, &|e| e.launch_rejected = true);
+    push(category::SANDBOX_REFUSAL, &|e| {
+        e.launch_rejection = Some("preflight_containment")
+    });
+    push(category::SANDBOX_REFUSAL, &|e| {
+        e.launch_rejection = Some("preflight_egress_proxy")
+    });
+    push(category::PROVIDER_ERROR, &|e| e.launch_rejection = Some("preflight_credential"));
+    for reason in [
+        "preflight_profile_selection_model",
+        "preflight_runner_missing",
+        "preflight_log_write",
+        "preflight_rejected",
+        "preflight_a_stage_this_build_does_not_know",
+    ] {
+        push(category::LAUNCH_ERROR, &move |e| e.launch_rejection = Some(reason));
+    }
     push(category::SANDBOX_REFUSAL, &|e| e.sandbox_unavailable = true);
     for terminal in [
         Terminal::SandboxUnavailable,
@@ -190,6 +205,9 @@ fn git_reads_an_unpushed_commit_and_a_pushed_branch() {
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
     git(&repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+    let bare = dir.path().join("origin.git");
+    git(dir.path(), &["init", "-q", "--bare", bare.to_str().unwrap()]);
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
     let base = git(&repo, &["rev-parse", "HEAD"]);
     let branch = issue_branch(7);
     git(&repo, &["checkout", "-q", "-b", &branch]);
@@ -218,6 +236,15 @@ fn git_reads_an_unpushed_commit_and_a_pushed_branch() {
     assert_eq!(no_base.commits_ahead, None, "no base, no count");
     assert_eq!(no_base.branch_pushed, Some(false));
 
+    let tip = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["push", "-q", "origin", &format!("HEAD:refs/heads/{branch}")]);
+    assert_eq!(
+        git_artifact(&repo, &branch, Some(&base)).branch_pushed,
+        Some(true),
+        "a push from the checkout moves its mapped tracking ref"
+    );
+    assert_eq!(git(&repo, &["rev-parse", &format!("refs/remotes/origin/{branch}")]), tip);
+
     assert_eq!(
         git_artifact(&repo, &issue_branch(9), Some(&base)),
         ArtifactFacts::default(),
@@ -228,6 +255,67 @@ fn git_reads_an_unpushed_commit_and_a_pushed_branch() {
         ArtifactFacts::default(),
         "no worktree"
     );
+}
+
+/// Review fixture (#16771): a fetch narrowed to `main` does not map the
+/// issue branch, so a push that reached the remote leaves no tracking ref.
+/// The local refs cannot say the branch is unpushed, so the fact is unknown.
+#[test]
+fn a_tracking_ref_the_fetch_does_not_map_says_nothing_about_the_remote() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "base"]);
+    let bare = dir.path().join("origin.git");
+    git(dir.path(), &["init", "-q", "--bare", bare.to_str().unwrap()]);
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(
+        &repo,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/main:refs/remotes/origin/main",
+        ],
+    );
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    let branch = issue_branch(7);
+    git(&repo, &["checkout", "-q", "-b", &branch]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "work"]);
+    git(&repo, &["push", "-q", "origin", &branch]);
+    assert_eq!(
+        git(&bare, &["rev-parse", &format!("refs/heads/{branch}")]),
+        git(&repo, &["rev-parse", "HEAD"]),
+        "the remote holds the local tip"
+    );
+    let facts = git_artifact(&repo, &branch, Some(&base));
+    assert_eq!(facts.commits_ahead, Some(1));
+    assert_eq!(facts.branch_pushed, None, "unknown, never a false 'unpushed'");
+
+    // No remote at all: nothing maps, nothing is established.
+    let lone = dir.path().join("lone");
+    std::fs::create_dir_all(&lone).unwrap();
+    git(&lone, &["init", "-q", "-b", "main"]);
+    git(&lone, &["commit", "-q", "--allow-empty", "-m", "base"]);
+    git(&lone, &["checkout", "-q", "-b", &branch]);
+    assert_eq!(git_artifact(&lone, &branch, None).branch_pushed, None);
+}
+
+/// The refspec match the pushed fact relies on: exact pairs, one `*` on each
+/// side, forced specs, and no match for a narrowed or negative spec.
+#[test]
+fn fetch_maps_reads_exact_and_glob_refspecs() {
+    let src = "refs/heads/feature/issue-7";
+    let dst = "refs/remotes/origin/feature/issue-7";
+    assert!(fetch_maps("+refs/heads/*:refs/remotes/origin/*", src, dst));
+    assert!(fetch_maps("refs/heads/feature/*:refs/remotes/origin/feature/*", src, dst));
+    let several = "+refs/heads/main:refs/remotes/origin/main\n\
+                   +refs/heads/feature/issue-7:refs/remotes/origin/feature/issue-7";
+    assert!(fetch_maps(several, src, dst));
+    assert!(!fetch_maps("+refs/heads/main:refs/remotes/origin/main", src, dst));
+    assert!(!fetch_maps("+refs/heads/*:refs/remotes/upstream/*", src, dst));
+    assert!(!fetch_maps("^refs/heads/feature/*", src, dst));
+    assert!(!fetch_maps("", src, dst));
 }
 
 /// The forge's "no PR" is an answer; anything else that is not a PR line is
@@ -267,33 +355,59 @@ fn the_pr_read_distinguishes_no_pr_from_no_answer() {
     .open());
 }
 
-/// The launch's model rides the close; its effort fills only a close that
-/// carries none; a launch that named neither adds nothing.
+/// The launch's model and effort ride the close — the run's effort replaces
+/// the dispatch's on it — and a launch that named neither adds nothing.
 #[test]
-fn launch_attributes_name_the_model_and_fill_only_a_missing_effort() {
+fn launch_attributes_name_the_model_and_effort_that_ran() {
     let launch = LaunchFacts {
         model: Some("glm-5.4".into()),
         effort: Some("high".into()),
+        ..LaunchFacts::default()
     };
-    assert_eq!(
-        launch_attributes(&launch, &TraceAttributes::new()),
-        TraceAttributes::from([
-            ("loom.model".to_owned(), "glm-5.4".to_owned()),
-            ("loom.effort".to_owned(), "high".to_owned()),
-        ])
-    );
-    let configured = TraceAttributes::from([("loom.effort".to_owned(), "low".to_owned())]);
-    assert_eq!(
-        launch_attributes(&launch, &configured),
-        TraceAttributes::from([("loom.model".to_owned(), "glm-5.4".to_owned())]),
-        "the close's own effort is not overridden"
-    );
-    assert!(launch_attributes(&LaunchFacts::default(), &TraceAttributes::new()).is_empty());
+    let expected = TraceAttributes::from([
+        ("loom.model".to_owned(), "glm-5.4".to_owned()),
+        ("loom.effort".to_owned(), "high".to_owned()),
+    ]);
+    assert_eq!(launch_attributes(&launch), expected);
+    let mut close = TraceAttributes::from([("loom.effort".to_owned(), "low".to_owned())]);
+    close.extend(launch_attributes(&launch));
+    assert_eq!(close["loom.effort"], "high", "the resolved effort replaces the dispatch's");
+    assert!(launch_attributes(&LaunchFacts::default()).is_empty());
     let blank = LaunchFacts {
         model: Some("  ".into()),
         effort: Some(String::new()),
+        ..LaunchFacts::default()
     };
-    assert!(launch_attributes(&blank, &TraceAttributes::new()).is_empty());
+    assert!(launch_attributes(&blank).is_empty());
+}
+
+/// The `# LOOM_LAUNCH` fallback fills a key no run span named, and never one
+/// the run spans disagreed on: the header is one of the disputed launches.
+#[test]
+fn the_launch_header_fills_an_absent_key_but_never_settles_a_dispute() {
+    let section = "# LOOM_LAUNCH {\"schema\":1,\"runtime\":\"opencode\",\"model\":\"glm-5.4\",\"effort\":\"low\"}\n";
+    let absent = resolve_launch_facts(None, Some(section)).unwrap();
+    assert_eq!(absent.model.as_deref(), Some("glm-5.4"));
+    assert_eq!(absent.effort.as_deref(), Some("low"));
+
+    let disputed = LaunchFacts {
+        model: None,
+        effort: Some("high".into()),
+        model_disputed: true,
+        effort_disputed: false,
+    };
+    let resolved = resolve_launch_facts(Some(disputed), Some(section)).unwrap();
+    assert_eq!(resolved.model, None, "the dispute is preserved, not settled by the header");
+    assert_eq!(resolved.effort.as_deref(), Some("high"), "the runs' own effort wins");
+    assert!(!launch_attributes(&resolved).contains_key("loom.model"));
+
+    let both = LaunchFacts {
+        model_disputed: true,
+        effort_disputed: true,
+        ..LaunchFacts::default()
+    };
+    assert_eq!(resolve_launch_facts(Some(both), Some(section)), None);
+    assert_eq!(resolve_launch_facts(None, None), None, "no section, no fallback");
 }
 
 fn traced(root: &Path) {
@@ -339,10 +453,10 @@ fn the_journal_hands_an_opencode_launchs_model_and_effort_to_the_close() {
         Some(LaunchFacts {
             model: Some("glm-5.4".into()),
             effort: Some("high".into()),
+            ..LaunchFacts::default()
         })
     );
-    let close =
-        launch_attributes(&journal.launch_facts().unwrap().unwrap(), &TraceAttributes::new());
+    let close = launch_attributes(&journal.launch_facts().unwrap().unwrap());
     assert_eq!(close["loom.model"], "glm-5.4");
     assert_eq!(close["loom.effort"], "high");
 }
@@ -382,14 +496,17 @@ fn runs_that_disagree_name_nothing_and_a_missing_journal_stays_missing() {
         facts(&[("glm-5.4", "high"), ("glm-5.4", "")]),
         LaunchFacts {
             model: Some("glm-5.4".into()),
-            effort: Some("high".into())
+            effort: Some("high".into()),
+            ..LaunchFacts::default()
         }
     );
     assert_eq!(
         facts(&[("glm-5.4", "high"), ("opus", "high")]),
         LaunchFacts {
             model: None,
-            effort: Some("high".into())
+            effort: Some("high".into()),
+            model_disputed: true,
+            effort_disputed: false,
         }
     );
     assert!(facts(&[("", "")]).is_empty());
@@ -444,7 +561,7 @@ fn stderr_tail_extracts_diagnostic_scrubs_secrets_bounds_bytes_and_skips_stdout_
 
     let gh_tok = concat!("ghp", "_LOOMFIXTUREAAAAAAAAAAAAAAAAAAAAAAAA");
     let ant_key = concat!("sk-ant", "-api03-LOOMFIXTUREAAAAAAAAAAAA");
-    let filler = "diag-line: transient retry before final error\n".repeat(70);
+    let filler = "error: transient retry before the final failure\n".repeat(70);
     let section = format!(
         "{preamble_only}\
          {filler}\
@@ -522,4 +639,246 @@ fn usage_close_attributes_distinguishes_measured_zero_priced_unpriced_and_missin
     assert_eq!(missing["loom.usage.missing_reason"], "store_unreadable");
     assert!(!missing.contains_key("loom.tokens.total"));
     assert!(!missing.contains_key("loom.cost.usd_estimate"));
+}
+
+/// Review fixture (#16771): stdout and stderr share the step log, so a
+/// process with an empty stderr and a plain-text final reply on stdout must
+/// yield no diagnostic. Plain text is kept only in a diagnostic's own shape.
+#[test]
+fn a_plain_text_assistant_reply_on_stdout_is_never_a_diagnostic() {
+    use crate::telemetry::kinds::step_stderr::extract_stderr_tail;
+
+    let stdout_only = "# LOOM_RUNTIME_RESOLVED runtime=codex\n\
+                       Synthetic final assistant reply\n\
+                       I updated three files and the tests pass.\n";
+    assert_eq!(extract_stderr_tail(stdout_only), None);
+
+    let with_diagnostics = format!(
+        "{stdout_only}\
+         error[E0425]: cannot find value `x` in this scope\n\
+         thread 'main' panicked at src/lib.rs:3:5\n\
+         git: fatal: unable to access remote\n\
+         Traceback (most recent call last):\n\
+         Killed\n"
+    );
+    let (tail, _) = extract_stderr_tail(&with_diagnostics).unwrap();
+    assert!(!tail.contains("Synthetic final assistant reply"), "{tail}");
+    assert!(!tail.contains("tests pass"), "{tail}");
+    for kept in [
+        "error[E0425]: cannot find value",
+        "thread 'main' panicked",
+        "git: fatal: unable to access remote",
+        "Traceback (most recent call last):",
+        "Killed",
+    ] {
+        assert!(tail.contains(kept), "{kept} missing from {tail}");
+    }
+}
+
+/// A Codex step: `codex exec` writes its banner and the `user` / `codex` /
+/// `thinking` / `exec` blocks to stderr. Their contents — the prompt, the
+/// assistant's text (even an `error:` it wrote), a command's output — are the
+/// conversation, not a diagnostic. Codex's own `ERROR` banner ends a block
+/// and is kept.
+#[test]
+fn a_codex_plain_text_transcript_yields_only_its_own_error_banner() {
+    use crate::telemetry::kinds::step_stderr::extract_stderr_tail;
+
+    let transcript = "OpenAI Codex v0.98.0 (research preview)\n\
+                      --------\n\
+                      workdir: /ws/issue-7\n\
+                      model: gpt-5-codex\n\
+                      session id: 0199a1b2-0000-7000-8000-000000000001\n\
+                      --------\n\
+                      user\n\
+                      /loom:builder 7 -- error: this is the prompt, not a failure\n\
+                      thinking\n\
+                      **Planning** the fix\n\
+                      exec\n\
+                      bash -lc 'cargo test' in /ws/issue-7\n\
+                      error: SECRET_COMMAND_OUTPUT_31\n\
+                      codex\n\
+                      error: the assistant quoting a compiler message\n\
+                      Synthetic final assistant reply\n\
+                      tokens used\n\
+                      12345\n\
+                      ERROR: stream disconnected before completion\n";
+    let (tail, truncated) = extract_stderr_tail(transcript).expect("the banner is a diagnostic");
+    assert_eq!(tail, "ERROR: stream disconnected before completion");
+    assert_eq!(truncated, 0);
+
+    let quiet = transcript.replace("ERROR: stream disconnected before completion\n", "");
+    assert_eq!(extract_stderr_tail(&quiet), None, "a clean transcript has no diagnostic");
+}
+
+/// The raw pre-scrub bound cuts on a line boundary, and a cut inside a
+/// private-key block redacts what is left of that block, so key material
+/// never reaches the record without its BEGIN marker to scrub against.
+#[test]
+fn a_private_key_cut_by_the_raw_bound_stays_redacted() {
+    use crate::telemetry::kinds::step_stderr::extract_stderr_tail;
+
+    let key_body = "MIIEowIBAAKCAQEAKEYMATERIALLOOMFIXTURE0123456789abcdefghij\\n".repeat(400);
+    let summary = format!(
+        "error: loaded -----BEGIN RSA PRIVATE KEY-----\\n{key_body}-----END RSA PRIVATE KEY-----\\nthen failed"
+    );
+    // One JSON error event whose message spans many lines once decoded.
+    let section = format!(
+        "{}\n",
+        serde_json::json!({"type": "error", "error": {"message": serde_json::from_str::<String>(&format!("\"{summary}\"")).unwrap()}})
+    );
+    let (tail, _) = extract_stderr_tail(&section).expect("the error event is a diagnostic");
+    assert!(!tail.contains("KEYMATERIALLOOMFIXTURE"), "key material leaked: {tail}");
+    assert!(tail.contains("[REDACTED:private-key]"), "{tail}");
+    assert!(tail.contains("then failed"), "text after the block survives: {tail}");
+
+    // A block with no END after the cut: everything kept is the key.
+    let open = format!(
+        "{}\n",
+        serde_json::json!({"type": "error", "error": {"message": serde_json::from_str::<String>(&format!("\"error: -----BEGIN PRIVATE KEY-----\\n{key_body}\"")).unwrap()}})
+    );
+    let (tail, _) = extract_stderr_tail(&open).unwrap();
+    assert_eq!(tail, "[REDACTED:private-key]");
+}
+
+/// Review fixture (#16771): a zero-token row with no rate does not erase the
+/// estimate a priced, token-bearing row carries — for USD and plan credits.
+#[test]
+fn a_zero_token_unpriced_model_does_not_erase_a_known_cost() {
+    use crate::observability::runtime_usage::cost::Pricing;
+    use crate::script_helpers::sweep_experiment::ModelUsageTotals;
+
+    let pricing = Pricing::with(None);
+    let row = |model: &str, input: i64| ModelUsageTotals {
+        model: model.into(),
+        input,
+        ..ModelUsageTotals::default()
+    };
+    let priced = usage_close_attributes(
+        Some(&[row("claude-opus-4-6", 1000)]),
+        None,
+        Some("claude"),
+        &pricing,
+    );
+    let usd = priced["loom.cost.usd_estimate"].clone();
+    assert_ne!(usd, "0.000000");
+    let with_zero = usage_close_attributes(
+        Some(&[
+            row("claude-opus-4-6", 1000),
+            row("an-unpriced-fixture-model", 0),
+        ]),
+        None,
+        Some("claude"),
+        &pricing,
+    );
+    assert_eq!(with_zero["loom.cost.usd_estimate"], usd, "the zero-token row costs nothing");
+    assert_ne!(with_zero["loom.pricing.source"], UNPRICED);
+
+    let glm =
+        usage_close_attributes(Some(&[row("glm-5.4", 1000)]), None, Some("opencode"), &pricing);
+    let credits = glm[PLAN_CREDITS_ESTIMATE_KEY].clone();
+    let glm_with_zero = usage_close_attributes(
+        Some(&[row("glm-5.4", 1000), row("an-uncredited-fixture-model", 0)]),
+        None,
+        Some("opencode"),
+        &pricing,
+    );
+    assert_eq!(glm_with_zero[PLAN_CREDITS_ESTIMATE_KEY], credits);
+
+    // A token-bearing unpriced row still withholds the estimate.
+    let unpriced = usage_close_attributes(
+        Some(&[
+            row("claude-opus-4-6", 1000),
+            row("an-unpriced-fixture-model", 5),
+        ]),
+        None,
+        Some("claude"),
+        &pricing,
+    );
+    assert!(!unpriced.contains_key("loom.cost.usd_estimate"));
+    assert_eq!(unpriced["loom.pricing.source"], UNPRICED);
+}
+
+/// Review fixture (#16771): two dispatches of one item share its log. The
+/// first used 100 input and 10 output tokens; the second failed before
+/// reporting usage. Its read sees only its own section, so it inherits
+/// nothing.
+#[test]
+fn a_failed_retry_never_inherits_an_earlier_attempts_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("step-builder-42.log");
+    let header = crate::sweep_registry::DISPATCH_HEADER_MARKER;
+    let dispatch = |sweep_id: &str, stream: &str| {
+        format!(
+            "{header} 2026-12-02 sweep_id={sweep_id} item=42 step=builder ====\n\
+             # LOOM_RUNTIME_RESOLVED runtime=agy\n\
+             # LOOM_LAUNCH {{\"schema\":1,\"runtime\":\"agy\",\"model\":\"gemini-4-neon\"}}\n\
+             {stream}"
+        )
+    };
+    let first = format!(
+        "{}\n{}\n",
+        serde_json::json!({"event": "init", "init": {"model": "gemini-4-neon"}}),
+        serde_json::json!({"event": "result", "result": {"status": "SUCCESS",
+            "usage": {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110}}}),
+    );
+    let text = format!(
+        "{}{}",
+        dispatch("step-builder-42-1", &first),
+        dispatch("step-builder-42-2", "fatal: crashed before any result\n")
+    );
+    std::fs::write(&log, &text).unwrap();
+    let window = (chrono::Utc::now(), chrono::Utc::now());
+    let read = |sweep_id: &str| {
+        let section = match crate::step_dispatch::outcome_ledger::dispatch_section(&text, sweep_id)
+        {
+            crate::step_dispatch::outcome_ledger::DispatchSection::Section(s) => Some(s),
+            _ => None,
+        };
+        crate::role_tick_telemetry::read_step_usage(
+            dir.path(),
+            (42, false),
+            sweep_id,
+            &log,
+            section,
+            window,
+            Some("agy"),
+        )
+        .expect("agy is a native store")
+    };
+    let earlier = read("step-builder-42-1");
+    let rows = earlier.rows.expect("the first attempt's own counters");
+    assert_eq!((rows[0].input, rows[0].output), (100, 10));
+
+    let retry = read("step-builder-42-2");
+    assert_eq!(retry.rows, None, "the retry reported nothing of its own");
+    assert_eq!(retry.missing_reason, Some(UsageMissing::NoAttributableUsage));
+    assert_eq!(retry.runtime_name.as_deref(), Some("agy"));
+
+    // No section at all is no step log, never another dispatch's lines.
+    let none = crate::role_tick_telemetry::read_step_usage(
+        dir.path(),
+        (42, false),
+        "step-builder-42-3",
+        &log,
+        None,
+        window,
+        Some("agy"),
+    )
+    .unwrap();
+    assert_eq!(none.missing_reason, Some(UsageMissing::NoStepLog));
+
+    // A Claude step's usage is the detached capture's transcript walk.
+    assert_eq!(
+        crate::role_tick_telemetry::read_step_usage(
+            dir.path(),
+            (42, false),
+            "step-builder-42-1",
+            &log,
+            None,
+            window,
+            Some("claude"),
+        ),
+        None
+    );
 }

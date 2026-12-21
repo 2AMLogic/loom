@@ -832,9 +832,9 @@ mod failure_facts {
         }
     }
 
-    /// A pushed branch reads as pushed; the configured model stays and the
-    /// launch's effort does not override the configured one; and a success
-    /// carries none of the failure facts.
+    /// A pushed branch reads as pushed; the configured model stays beside the
+    /// model that ran, and the effort the run resolved replaces the one the
+    /// dispatch configured; and a success carries none of the failure facts.
     #[test]
     fn a_pushed_branch_reads_as_pushed_and_a_success_carries_none_of_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -858,7 +858,7 @@ mod failure_facts {
         assert_eq!(sweep.attributes[ARTIFACT_BRANCH_PUSHED], "true");
         assert_eq!(sweep.attributes["loom.configured_model"], "opus");
         assert_eq!(sweep.attributes["loom.model"], "glm-5.4", "the model that ran");
-        assert_eq!(sweep.attributes["loom.effort"], "low", "the close's own effort stands");
+        assert_eq!(sweep.attributes["loom.effort"], "high", "the effort the run resolved");
         assert_eq!(base.len(), 40);
 
         // A Judge step's clean exit is a success: no category, no artifact.
@@ -983,18 +983,22 @@ mod failure_facts {
             number: 412,
             open: true,
         });
-        let attrs = reg.failure_close_attributes(
-            "step-builder-open-pr-1",
-            StepRole::Builder,
-            ITEM,
-            &dir.path().join("absent.log"),
-            (Utc::now(), Utc::now()),
-            Some("opencode"),
-            None,
-            pr_read,
-            None,
-            &TraceAttributes::new(),
-        );
+        let attrs = reg
+            .failure_close_attributes(
+                facts::FailureCloseInputs {
+                    sweep_id: "step-builder-open-pr-1",
+                    role: StepRole::Builder,
+                    item: ITEM,
+                    log_path: &dir.path().join("absent.log"),
+                    section: None,
+                    window: (Utc::now(), Utc::now()),
+                    step_runtime: Some("opencode"),
+                },
+                None,
+                pr_read,
+                None,
+            )
+            .0;
         assert_eq!(attrs[ARTIFACT_COMMITS_AHEAD], "2");
         assert_eq!(attrs[ARTIFACT_BRANCH_PUSHED], "true");
         assert_eq!(attrs[ARTIFACT_PR_OPEN], "true");
@@ -1002,31 +1006,39 @@ mod failure_facts {
         // Unavailable forge read (`pr_read = None`) omits `pr_open`, while an
         // established `PrRead::None` reports `"false"` and 0 commits ahead
         // reports `"0"`.
-        let unavailable = reg.failure_close_attributes(
-            "step-builder-unavail-1",
-            StepRole::Builder,
-            ITEM,
-            &dir.path().join("absent.log"),
-            (Utc::now(), Utc::now()),
-            Some("opencode"),
-            None,
-            None,
-            None,
-            &TraceAttributes::new(),
-        );
+        let unavailable = reg
+            .failure_close_attributes(
+                facts::FailureCloseInputs {
+                    sweep_id: "step-builder-unavail-1",
+                    role: StepRole::Builder,
+                    item: ITEM,
+                    log_path: &dir.path().join("absent.log"),
+                    section: None,
+                    window: (Utc::now(), Utc::now()),
+                    step_runtime: Some("opencode"),
+                },
+                None,
+                None,
+                None,
+            )
+            .0;
         assert!(!unavailable.contains_key(ARTIFACT_PR_OPEN));
-        let established_none = reg.failure_close_attributes(
-            "step-builder-nopr-1",
-            StepRole::Builder,
-            ITEM,
-            &dir.path().join("absent.log"),
-            (Utc::now(), Utc::now()),
-            Some("opencode"),
-            None,
-            Some(facts::PrRead::None),
-            None,
-            &TraceAttributes::new(),
-        );
+        let established_none = reg
+            .failure_close_attributes(
+                facts::FailureCloseInputs {
+                    sweep_id: "step-builder-nopr-1",
+                    role: StepRole::Builder,
+                    item: ITEM,
+                    log_path: &dir.path().join("absent.log"),
+                    section: None,
+                    window: (Utc::now(), Utc::now()),
+                    step_runtime: Some("opencode"),
+                },
+                None,
+                Some(facts::PrRead::None),
+                None,
+            )
+            .0;
         assert_eq!(established_none[ARTIFACT_PR_OPEN], "false");
     }
 
@@ -1196,6 +1208,7 @@ mod failure_facts {
             stage: "builder".into(),
             log_path: log_glm,
             runtime: Some("opencode".into()),
+            usage: None,
         });
         let usage_glm: Vec<_> = journal_glm
             .completed()
@@ -1262,6 +1275,7 @@ mod failure_facts {
             stage: "builder".into(),
             log_path: log_priced,
             runtime: Some("opencode".into()),
+            usage: None,
         });
         let per_model: Vec<_> = journal_priced
             .completed()
@@ -1304,6 +1318,45 @@ mod failure_facts {
         assert!(!sweep_missing
             .attributes
             .contains_key("loom.cost.usd_estimate"));
+
+        // 4. The capture reuses the close's read (#16771): with the store gone
+        //    and no session id in the section, only the handed-over rows can
+        //    produce this usage span.
+        let reused = crate::role_tick_telemetry::StepUsageRead {
+            runtime_name: Some("opencode".into()),
+            rows: Some(vec![crate::script_helpers::sweep_experiment::ModelUsageTotals {
+                model: "reused-fixture-model".into(),
+                input: 7,
+                output: 3,
+                ..Default::default()
+            }]),
+            missing_reason: None,
+        };
+        emit_step_capture(&StepCapture {
+            root: dir.path().to_path_buf(),
+            role: StepRole::Builder,
+            item: item_missing,
+            sweep_id: id_missing.clone(),
+            trace_context: Some(sweep_missing.context.clone()),
+            started_at: started,
+            outcome: RoleTickOutcome::Failure("exit 1".into()),
+            step_outcome: None,
+            failure: None,
+            model: String::new(),
+            effort: String::new(),
+            stage: "builder".into(),
+            log_path: log_missing,
+            runtime: Some("opencode".into()),
+            usage: Some(reused),
+        });
+        let reused_spans: Vec<_> = journal_missing
+            .completed()
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.name == SpanName::RuntimeUsage)
+            .collect();
+        assert_eq!(reused_spans.len(), 1, "{reused_spans:?}");
+        assert_eq!(reused_spans[0].attributes["loom.model"], "reused-fixture-model");
     }
 
     #[test]
@@ -1387,6 +1440,44 @@ mod failure_facts {
         }
         assert!(otlp.attributes.iter().any(|kv| kv.key == REDACTION_KEY));
         assert!(gateway.contains("transform/step_stderr_redaction, transform/privacy"));
+
+        // Review fixture (#16771): with no saved span context the record has
+        // nothing to join, so none is emitted.
+        let section = std::fs::read_to_string(&log).unwrap();
+        let (_, unjoined) = crate::observability::ops::capture::capture(|| {
+            reg.emit_step_stderr(
+                &id,
+                StepRole::Builder,
+                item,
+                None,
+                Some(&section),
+                &sweep.attributes,
+                None,
+            );
+        });
+        assert!(
+            !unjoined
+                .records
+                .iter()
+                .chain(unjoined.records_with_context.iter().map(|(r, _)| r))
+                .any(|r| matches!(r, TelemetryRecord::StepStderr(_))),
+            "no step.stderr without the failing span's context"
+        );
+        let (_, joined) = crate::observability::ops::capture::capture(|| {
+            reg.emit_step_stderr(
+                &id,
+                StepRole::Builder,
+                item,
+                None,
+                Some(&section),
+                &sweep.attributes,
+                Some(sweep.context.clone()),
+            );
+        });
+        assert!(joined
+            .records_with_context
+            .iter()
+            .any(|(r, c)| matches!(r, TelemetryRecord::StepStderr(_)) && c.is_some()));
 
         // Roll interruption: not a failure, so no failure_category and no step.stderr.
         let roll_item = ITEM + 31;

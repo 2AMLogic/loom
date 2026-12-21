@@ -517,7 +517,7 @@ pub fn emit_for_tick_correlated(
     trace: Option<crate::observability::lifecycle::RoleTrace>,
     unlaunched: Option<crate::observability::lifecycle::RoleFailure>,
 ) {
-    emit_tick(root, role, started_at, outcome, resolved, trace, unlaunched, None);
+    emit_tick(root, role, started_at, outcome, resolved, trace, unlaunched, None, None);
 }
 
 /// The step-specific inputs of [`emit_for_step`], bundled so the emit stays
@@ -558,7 +558,23 @@ pub fn emit_for_step(
     resolved: Option<ResolvedLaunch>,
     step: StepTelemetry<'_>,
 ) {
-    emit_tick(root, role, started_at, outcome, resolved, None, None, Some(step));
+    emit_for_step_with_usage(root, role, started_at, outcome, resolved, step, None);
+}
+
+/// [`emit_for_step`] with the usage the step's close already read
+/// ([`read_step_usage`], #16734): the per-model usage spans reuse it rather
+/// than read the stores a second time. `None` reads as [`emit_for_step`]
+/// does.
+pub(crate) fn emit_for_step_with_usage(
+    root: &Path,
+    role: &str,
+    started_at: DateTime<Utc>,
+    outcome: &RoleTickOutcome,
+    resolved: Option<ResolvedLaunch>,
+    step: StepTelemetry<'_>,
+    usage: Option<StepUsageRead>,
+) {
+    emit_tick(root, role, started_at, outcome, resolved, None, None, Some(step), usage);
 }
 
 /// The `loom.failure_class` of a failed tick (#12028), `None` for any other
@@ -604,6 +620,7 @@ fn emit_tick(
     trace: Option<crate::observability::lifecycle::RoleTrace>,
     unlaunched: Option<crate::observability::lifecycle::RoleFailure>,
     step: Option<StepTelemetry<'_>>,
+    usage: Option<StepUsageRead>,
 ) {
     // #12028: the one class both records of a failed tick carry.
     let failure_class = failure_class_of(
@@ -674,6 +691,7 @@ fn emit_tick(
         step_context,
         step_runtime,
         output,
+        usage,
     );
 }
 
@@ -1129,114 +1147,114 @@ fn untraced_label(tick: &RoleTickTelemetry) -> String {
 }
 
 /// What a step's local usage read found (#16734), shared by the `loom.sweep`
-/// failure close and the step capture's per-model usage accounting.
-#[derive(Debug, Clone, Default)]
+/// failure close and the step capture's per-model usage spans: the close
+/// reads it once and hands it to the detached capture, which reuses it
+/// rather than reading the stores a second time.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct StepUsageRead {
     pub(crate) runtime_name: Option<String>,
     pub(crate) rows: Option<Vec<ModelUsageTotals>>,
     pub(crate) missing_reason: Option<UsageMissing>,
 }
 
-/// Read one finished step's token usage from its local store (`log_path` +
-/// runtime store or Claude transcripts), using the exact attribution rules
-/// [`emit_for_step`] uses (#16734). When `skip_claude_without_log` is `true`,
-/// an absent `log_path` reports [`UsageMissing::NoStepLog`] without scanning
-/// process-global `CLAUDE_CONFIG_DIR` (keeping hermetic unit-test fixtures
-/// isolated).
+impl StepUsageRead {
+    fn missing(runtime_name: Option<String>, reason: UsageMissing) -> Self {
+        Self {
+            runtime_name,
+            rows: None,
+            missing_reason: Some(reason),
+        }
+    }
+
+    fn of(
+        runtime_name: Option<String>,
+        usage: Result<Vec<ModelUsageTotals>, UsageMissing>,
+    ) -> Self {
+        match usage {
+            Ok(rows) if !rows.is_empty() => Self {
+                runtime_name,
+                rows: Some(rows),
+                missing_reason: None,
+            },
+            Ok(_) => Self::missing(runtime_name, UsageMissing::NoUsageTokens),
+            Err(reason) => Self::missing(runtime_name, reason),
+        }
+    }
+
+    /// The `(scan, missing_reason)` pair the role-tick emit journals usage
+    /// spans from.
+    fn into_scan(self) -> (Option<TranscriptScan>, Option<UsageMissing>) {
+        (
+            self.rows.map(|tokens_by_model| TranscriptScan {
+                tokens_by_model,
+                actions: None,
+            }),
+            self.missing_reason,
+        )
+    }
+}
+
+/// Read one finished step's token usage (#16734) from its own dispatch
+/// `section` — the step log from this dispatch's header to the next one,
+/// `None` when the log or the header could not be read — so a per-item log
+/// reused across retries never lends one attempt's runtime, session ids or
+/// counters to another. Launch-stream runtimes (Agy, Pi) are counted off the
+/// section itself; id-keyed native stores (OpenCode, Codex) are looked up
+/// by the section's own session ids.
+///
+/// `None` for a Claude step: its usage needs a walk of the transcript store,
+/// which never runs under the registry lock (see `step_spawn::capture`), so
+/// the detached capture reads it, once, as it always has.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn read_step_usage(
     root: &Path,
-    role: &str,
     item: (u32, bool),
     sweep_id: &str,
     log_path: &Path,
+    section: Option<&str>,
     window: (DateTime<Utc>, DateTime<Utc>),
     step_runtime: Option<&str>,
-    skip_claude_without_log: bool,
-) -> StepUsageRead {
-    let step_log = std::fs::read_to_string(log_path).ok().and_then(|contents| {
-        let region =
-            crate::api_keys_pool::ingest::region_after(&contents, &format!("sweep_id={sweep_id}"))?
-                .to_string();
-        Some((contents, region))
+) -> Option<StepUsageRead> {
+    let runtime_attribution = section.and_then(|section| {
+        crate::launch_record::parse_launch_runtime_after(section, &format!("sweep_id={sweep_id}"))
     });
-    let no_step_log = step_log.is_none();
-    let runtime_attribution = step_log.as_ref().and_then(|(contents, _)| {
-        crate::launch_record::parse_launch_runtime_after(contents, &format!("sweep_id={sweep_id}"))
-    });
-    let runtime_name = match &step_log {
-        Some((_, region)) => crate::usage_source::usage_runtime_fallback(
+    let runtime_name = match section {
+        Some(section) => crate::usage_source::usage_runtime_fallback(
             runtime_attribution.as_ref().map(|r| r.runtime.as_str()),
-            region,
+            section,
         )
         .or_else(|| step_runtime.map(str::to_owned)),
         None => step_runtime.map(str::to_owned),
     };
     let source = crate::usage_source::UsageSource::for_runtime(runtime_name.as_deref());
-    let (session_ids, evidence) = match step_log.as_ref() {
-        Some((_, region)) => (
-            crate::usage_source::native_session_ids(region),
-            crate::usage_source::SessionEvidence::of(Some(region)),
-        ),
-        None => (
-            crate::usage_source::NativeSessionIds::default(),
-            crate::usage_source::SessionEvidence::Unknown,
-        ),
+    if !source.is_native_store() {
+        return None;
+    }
+    let Some(section) = section else {
+        return Some(StepUsageRead::missing(runtime_name, UsageMissing::NoStepLog));
     };
-    if source.is_native_store() {
-        if no_step_log {
-            return StepUsageRead {
-                runtime_name,
-                rows: None,
-                missing_reason: Some(UsageMissing::NoStepLog),
-            };
+    let usage = match source {
+        crate::usage_source::UsageSource::AgyLaunchStream => {
+            crate::agy_usage::results_in_stream(section)
+                .and_then(crate::agy_usage::fold_launches)
+                .ok_or(UsageMissing::NoAttributableUsage)
         }
-        return match crate::usage_source::native_close_usage(
+        crate::usage_source::UsageSource::PiLaunchStream => crate::pi_usage::fold_messages(
+            crate::pi_usage::messages_in_stream(section, Some(window)),
+        )
+        .ok_or(UsageMissing::NoAttributableUsage),
+        _ => crate::usage_source::native_close_usage(
             runtime_name.as_deref(),
             root,
             Some(item),
             log_path,
             Some(window),
-            &session_ids,
-            evidence,
-        ) {
-            Ok(rows) if !rows.is_empty() => StepUsageRead {
-                runtime_name,
-                rows: Some(rows),
-                missing_reason: None,
-            },
-            Ok(_) => StepUsageRead {
-                runtime_name,
-                rows: None,
-                missing_reason: Some(UsageMissing::NoUsageTokens),
-            },
-            Err(reason) => StepUsageRead {
-                runtime_name,
-                rows: None,
-                missing_reason: Some(reason),
-            },
-        };
-    }
-    if no_step_log && skip_claude_without_log {
-        return StepUsageRead {
-            runtime_name,
-            rows: None,
-            missing_reason: Some(UsageMissing::NoStepLog),
-        };
-    }
-    let scan = crate::transcript_tokens::claude_projects_dir().and_then(|projects_dir| {
-        let transcripts =
-            attributed_transcripts(&projects_dir, root, role, Some(item), window.0, window.1);
-        scan_transcripts(&transcripts, window.0, window.1)
-    });
-    let missing_reason = unnamed_missing(scan.as_ref(), no_step_log);
-    let rows = scan.map(|s| s.tokens_by_model).filter(|r| !r.is_empty());
-    StepUsageRead {
-        runtime_name,
-        rows,
-        missing_reason,
-    }
+            &crate::usage_source::native_session_ids(section),
+            crate::usage_source::SessionEvidence::of(Some(section)),
+        ),
+    };
+    Some(StepUsageRead::of(runtime_name, usage))
 }
 
 /// #16938: one `loom.runtime.finish` span per OpenCode session a step's own
@@ -1300,7 +1318,7 @@ fn journal_step_finish(
 /// `append_outcome_telemetry_journal`: any failure is logged and swallowed,
 /// because a telemetry write must never change whether a role keeps ticking.
 pub fn emit(tick: &RoleTickTelemetry) {
-    emit_correlated(tick, None, None, None, LaunchOutput::default());
+    emit_correlated(tick, None, None, None, LaunchOutput::default(), None);
 }
 
 fn emit_correlated(
@@ -1309,6 +1327,7 @@ fn emit_correlated(
     step_context: Option<&TraceContext>,
     step_runtime: Option<&str>,
     output: LaunchOutput,
+    usage: Option<StepUsageRead>,
 ) {
     let (repo, visibility) = resolve_repo(&tick.root);
     // #14048: a step's launch facts live in ITS OWN per-item log
@@ -1410,6 +1429,11 @@ fn emit_correlated(
     };
     let no_step_log = tick.step_log.is_some() && step_log.is_none();
     let capture_usage = || {
+        // #16734: the step's close already read this dispatch's usage; the
+        // usage spans carry that one read.
+        if let Some(read) = usage {
+            return read.into_scan();
+        }
         if source.is_native_store() {
             if no_step_log {
                 return (None, Some(UsageMissing::NoStepLog));

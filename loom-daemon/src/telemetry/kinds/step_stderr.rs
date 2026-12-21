@@ -16,17 +16,20 @@
 //!
 //! Mirrors `session.output`'s three-layer contract (#9764):
 //!
-//! 1. **The producer selects.** Only diagnostic/stderr lines and structured
-//!    `{"type":"error",...}` summaries from the step's own dispatch section
-//!    reach this record. Routine `# LOOM_*` launch headers and NDJSON session
-//!    events (`step_start`, `tool_use`, `step_finish`, `text`, `thinking`,
-//!    `tool_result`, prompts, assistant replies) are dropped before scrubbing,
-//!    including truncated NDJSON lines cut off mid-write.
+//! 1. **The producer selects.** The step log holds stdout and stderr in one
+//!    file, so selection keys on each line's event type: only structured
+//!    `{"type":"error",...}` summaries and plain lines in a diagnostic's own
+//!    shape (`error:`, `fatal:`, a panic, a traceback, a signal death) from
+//!    the step's own dispatch section reach this record. Routine `# LOOM_*`
+//!    launch headers, NDJSON session events, Codex `user` / `codex` /
+//!    `thinking` / `exec` message blocks and every other plain line — an
+//!    assistant reply among them — are dropped before scrubbing.
 //! 2. **The producer scrubs, then bounds.** Selected text passes
 //!    [`crate::telemetry::kinds::session_output::redact::scrub`] before it is
 //!    clipped to [`MAX_STDERR_TAIL_BYTES`] (`2,000` UTF-8 bytes, matching
 //!    `worker_spawn::phase_run::stderr_tail`), so clipping never cuts a secret
-//!    in half.
+//!    in half. The raw pre-scrub bound cuts on a line boundary and carries an
+//!    open private-key block across the cut.
 //! 3. **Gateway defence in depth.** [`REDACTION_KEY`] scopes
 //!    `transform/step_stderr_redaction` in `defaults/observability/collector/config.yaml`,
 //!    re-applying the same secret classes ahead of `transform/privacy`.
@@ -200,18 +203,84 @@ fn json_error_summary(map: &serde_json::Map<String, serde_json::Value>) -> Optio
     non_empty(map.get("message")).map(str::to_owned)
 }
 
-fn is_truncated_stdout_event(trimmed: &str) -> bool {
-    (trimmed.starts_with(r#"{"type":""#) && !trimmed.starts_with(r#"{"type":"error""#))
-        || trimmed.starts_with(r#"{"sessionId":""#)
-        || trimmed.starts_with(r#"{"timestamp":""#)
+/// The header lines of a `codex exec` stderr transcript (`spawn-codex.sh`,
+/// "Stream split"): each opens a message block — the user prompt, the
+/// assistant's text, its reasoning, a command and its output, the token
+/// count — that runs to the next header. Their contents are the session's
+/// conversation, not a diagnostic, wherever they land in the step log.
+const CODEX_BLOCK_HEADERS: &[&str] = &["user", "codex", "thinking", "exec", "tokens used"];
+
+/// A plain-text line that names a failure in a diagnostic's own shape: an
+/// optional `[timestamp]` and `program:` prefix, then `error:` / `fatal:` /
+/// `panic:` / `exception:` / `caused by:` (an optional `[code]` before the
+/// colon, as rustc writes `error[E0425]:`), Codex's own upper-case `ERROR`
+/// banner, a Rust panic, a Python traceback header, or a shell's report of a
+/// signal death.
+fn diagnostic_shape() -> &'static regex::Regex {
+    static SHAPE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    SHAPE.get_or_init(|| {
+        #[allow(clippy::expect_used)]
+        regex::Regex::new(
+            r"^(?:\[[^\]]{1,64}\]\s*)?(?:[A-Za-z0-9_./-]{1,64}:\s+)?(?:(?i:error|fatal|panic|exception|caused by)(?:\[[^\]]{0,32}\])?:|ERROR\b|thread '[^']*' panicked|(?i:traceback \(most recent call last\))|(?:Killed|Segmentation fault|Aborted|Terminated|Bus error)\b)",
+        )
+        .expect("the diagnostic-shape pattern compiles")
+    })
 }
 
-/// Extract, scrub and bound the diagnostic stderr tail from a step's own
-/// dispatch `section`. Returns `(scrubbed_tail, truncated_bytes)`, or `None`
-/// when the section holds no diagnostic output.
-#[must_use]
-pub fn extract_stderr_tail(section: &str) -> Option<(String, u64)> {
+/// The start and end of every `-----BEGIN … PRIVATE KEY-----` /
+/// `-----END … PRIVATE KEY-----` marker, the multiline class the producer
+/// scrubber redacts from a BEGIN to its END (or to the end of the text).
+fn private_key_markers() -> &'static regex::Regex {
+    static MARKERS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    MARKERS.get_or_init(|| {
+        #[allow(clippy::expect_used)]
+        regex::Regex::new(r"(?i)-----(BEGIN|END)[\t ]+(?:[A-Z0-9]+[\t ]+)*PRIVATE KEY-----")
+            .expect("the private-key marker pattern compiles")
+    })
+}
+
+/// Whether `prefix` ends inside a private-key block: its last marker is a
+/// BEGIN with no END after it.
+fn ends_inside_private_key(prefix: &str) -> bool {
+    private_key_markers()
+        .captures_iter(prefix)
+        .last()
+        .is_some_and(|marker| marker[1].eq_ignore_ascii_case("BEGIN"))
+}
+
+/// The marker [`crate::telemetry::kinds::session_output::redact::scrub`]
+/// leaves for a private key.
+const PRIVATE_KEY_REDACTED: &str = "[REDACTED:private-key]";
+
+/// A Codex block header, after an optional `[timestamp]` prefix older CLIs
+/// wrote before it.
+fn codex_block_header(trimmed: &str) -> bool {
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'))
+        .map_or(trimmed, |(_, rest)| rest.trim_start());
+    CODEX_BLOCK_HEADERS.contains(&bare)
+}
+
+/// Select the diagnostic lines of a step's dispatch `section`.
+///
+/// The step's log holds the worker's stdout and stderr in one file
+/// (`spawn_process` points both at it), so a line's stream is not in the
+/// log. The selection therefore keys on each line's event type instead, and
+/// keeps a line only when it is positively a diagnostic:
+///
+/// - a structured `{"type":"error",…}` event, as its name and message;
+/// - a plain-text line in a diagnostic's own shape ([`diagnostic_shape`]),
+///   outside a Codex message block.
+///
+/// Every other line is dropped: launcher preamble, NDJSON session events
+/// (and their truncated remnants), and plain text — which is what an
+/// assistant reply on stdout and a Codex `user` / `codex` / `thinking` /
+/// `exec` block on stderr both are. A Codex block runs from its header to
+/// the next header, or to Codex's own `ERROR` banner, which is kept.
+fn diagnostic_lines(section: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
+    let mut in_codex_block = false;
     for raw in section.lines() {
         let cleaned = strip_ansi_and_controls(raw);
         let trimmed = cleaned.trim();
@@ -231,23 +300,82 @@ pub fn extract_stderr_tail(section: &str) -> Option<(String, u64)> {
                 }
                 continue;
             }
-            if is_truncated_stdout_event(trimmed) {
+        }
+        if codex_block_header(trimmed) {
+            in_codex_block = true;
+            continue;
+        }
+        if !diagnostic_shape().is_match(trimmed) {
+            continue;
+        }
+        if in_codex_block {
+            // Only Codex's own banner ends a block: an `error:` the
+            // assistant wrote inside its reply is still its reply.
+            let banner = trimmed
+                .strip_prefix('[')
+                .and_then(|rest| rest.split_once(']'))
+                .map_or(trimmed, |(_, rest)| rest.trim_start());
+            if !banner.starts_with("ERROR") {
                 continue;
             }
+            in_codex_block = false;
         }
         lines.push(trimmed.to_owned());
     }
-    let joined = lines.join("\n");
+    lines
+}
+
+/// Extract, scrub and bound the diagnostic stderr tail from a step's own
+/// dispatch `section`. Returns `(scrubbed_tail, truncated_bytes)`, or `None`
+/// when the section holds no diagnostic output.
+///
+/// The raw text is cut to [`MAX_RAW_PRE_SCRUB_BYTES`] before scrubbing, on a
+/// line boundary so no single-line secret is split. A cut that lands inside
+/// a private-key block carries that state over: the kept text up to the
+/// block's END marker (or all of it, when there is none) is redacted as the
+/// scrubber would have redacted the whole block.
+#[must_use]
+pub fn extract_stderr_tail(section: &str) -> Option<(String, u64)> {
+    let joined = diagnostic_lines(section).join("\n");
     let joined = joined.trim();
     if joined.is_empty() {
         return None;
     }
     let mut pre_start = joined.len().saturating_sub(MAX_RAW_PRE_SCRUB_BYTES);
-    while !joined.is_char_boundary(pre_start) {
-        pre_start += 1;
+    if pre_start > 0 {
+        pre_start = joined[pre_start..].find('\n').map_or_else(
+            || {
+                // One line longer than the budget: keep its head.
+                joined[..pre_start].rfind('\n').map_or(0, |at| at + 1)
+            },
+            |at| pre_start + at + 1,
+        );
     }
     let pre_dropped = pre_start as u64;
-    let scrubbed = crate::telemetry::kinds::session_output::redact::scrub(&joined[pre_start..]);
+    let mut kept = joined[pre_start..].to_owned();
+    if kept.len() > MAX_RAW_PRE_SCRUB_BYTES {
+        let mut end = MAX_RAW_PRE_SCRUB_BYTES;
+        while !kept.is_char_boundary(end) {
+            end -= 1;
+        }
+        kept.truncate(end);
+    }
+    if ends_inside_private_key(&joined[..pre_start]) {
+        kept = match private_key_markers()
+            .captures_iter(&kept)
+            .find(|marker| marker[1].eq_ignore_ascii_case("END"))
+            .and_then(|marker| marker.get(0))
+        {
+            Some(end) => {
+                let line_end = kept[end.end()..]
+                    .find('\n')
+                    .map_or(kept.len(), |at| end.end() + at);
+                format!("{PRIVATE_KEY_REDACTED}{}", &kept[line_end..])
+            }
+            None => PRIVATE_KEY_REDACTED.to_owned(),
+        };
+    }
+    let scrubbed = crate::telemetry::kinds::session_output::redact::scrub(&kept);
     let scrubbed = scrubbed.trim();
     if scrubbed.is_empty() {
         return None;

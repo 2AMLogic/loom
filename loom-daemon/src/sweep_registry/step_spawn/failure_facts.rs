@@ -41,8 +41,8 @@ use crate::observability::runtime_usage::cost::{
 use crate::observability::runtime_usage::missing::UsageMissing;
 use crate::observability::runtime_usage::spans::per_model;
 use crate::observability::runtime_usage::TokenUsage;
+use crate::role_tick_telemetry::StepUsageRead;
 use crate::script_helpers::sweep_experiment::ModelUsageTotals;
-use crate::step_dispatch::outcome_ledger::{self, DispatchSection};
 use crate::step_role::StepRole;
 use crate::sweep_registry::SweepRegistry;
 use crate::telemetry::kinds::step_stderr::{self, StepStderrRecord, REDACTION_POLICY};
@@ -116,10 +116,15 @@ pub mod category {
     /// account, quota or model refusal.
     pub const PROVIDER_ERROR: &str = "provider-error";
     /// A sandbox, session container or hook check refused the run: the
-    /// launcher's typed rejection, a sandbox that refused every tool call, or
-    /// the adapter's `SANDBOX_UNAVAILABLE` / `SESSION_DOWN` /
-    /// `SESSION_MOUNT_STALE` / `HOOKS_UNTRUSTED`.
+    /// launcher's containment or egress-proxy rejection, a sandbox that
+    /// refused every tool call, or the adapter's `SANDBOX_UNAVAILABLE` /
+    /// `SESSION_DOWN` / `SESSION_MOUNT_STALE` / `HOOKS_UNTRUSTED`.
     pub const SANDBOX_REFUSAL: &str = "sandbox-refusal";
+    /// The launcher refused to start the run for any other typed reason
+    /// (`worker_spawn`'s `LaunchStage`): an invalid model or effort
+    /// selection, a missing runner, a log it could not write, a role or
+    /// workspace admission, and the untyped `preflight_rejected`.
+    pub const LAUNCH_ERROR: &str = "launch-error";
     /// The preflight build/test gate failed (`build_gate.run` closed in error
     /// or the session reported `class=failed reason=preflight_unresolved`).
     pub const TEST_FAILURE: &str = "test-failure";
@@ -143,6 +148,7 @@ pub mod category {
         SESSION_LIMIT,
         PROVIDER_ERROR,
         SANDBOX_REFUSAL,
+        LAUNCH_ERROR,
         TEST_FAILURE,
         OUTCOME_FAILED,
         NO_REPORT,
@@ -166,8 +172,9 @@ pub(crate) struct FailureEvidence<'a> {
     pub model_limit_kill: bool,
     /// Exit-time provider feedback said the seat refused the launch.
     pub provider_refusal: Option<ProviderRefusal>,
-    /// The launcher reported a typed rejection.
-    pub launch_rejected: bool,
+    /// The launcher's typed rejection reason (`preflight_<stage>` or
+    /// `preflight_rejected`, `worker_spawn::stage_reason`).
+    pub launch_rejection: Option<&'a str>,
     /// The runtime's sandbox refused every tool call.
     pub sandbox_unavailable: bool,
     /// The step's latest `build_gate.run` span closed in error.
@@ -202,7 +209,9 @@ pub(crate) fn failure_category(evidence: &FailureEvidence<'_>) -> &'static str {
     if evidence.model_limit_kill || evidence.terminal == Some(Terminal::SessionLimit) {
         return category::SESSION_LIMIT;
     }
-    if evidence.provider_refusal.is_some()
+    let launch = evidence.launch_rejection.map(launch_rejection_category);
+    if launch == Some(category::PROVIDER_ERROR)
+        || evidence.provider_refusal.is_some()
         || matches!(
             evidence.terminal,
             Some(
@@ -217,7 +226,7 @@ pub(crate) fn failure_category(evidence: &FailureEvidence<'_>) -> &'static str {
         return category::PROVIDER_ERROR;
     }
     if evidence.sandbox_unavailable
-        || evidence.launch_rejected
+        || launch == Some(category::SANDBOX_REFUSAL)
         || matches!(
             evidence.terminal,
             Some(
@@ -230,6 +239,9 @@ pub(crate) fn failure_category(evidence: &FailureEvidence<'_>) -> &'static str {
     {
         return category::SANDBOX_REFUSAL;
     }
+    if let Some(launch) = launch {
+        return launch;
+    }
     if evidence.build_gate_failed
         || (evidence.outcome_class == Some(StepOutcomeClass::Failed)
             && evidence.outcome_reason == Some("preflight_unresolved"))
@@ -241,6 +253,19 @@ pub(crate) fn failure_category(evidence: &FailureEvidence<'_>) -> &'static str {
         Some(StepOutcomeClass::Noop) => category::NO_ARTIFACT,
         None => category::NO_REPORT,
         Some(StepOutcomeClass::Verdict | StepOutcomeClass::Refused) => category::UNKNOWN,
+    }
+}
+
+/// The category of the launcher's typed rejection `reason`: a containment or
+/// egress-proxy refusal is the sandbox's, a credential refusal the
+/// provider's, and every other stage — or a reason this build does not know —
+/// the launcher's own. Pure.
+#[must_use]
+pub(crate) fn launch_rejection_category(reason: &str) -> &'static str {
+    match reason {
+        "preflight_containment" | "preflight_egress_proxy" => category::SANDBOX_REFUSAL,
+        "preflight_credential" => category::PROVIDER_ERROR,
+        _ => category::LAUNCH_ERROR,
     }
 }
 
@@ -363,10 +388,15 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 /// `commits_ahead` counts the branch's commits that `base` does not have;
 /// `branch_pushed` compares the branch's tip with its remote-tracking ref.
 /// Each is `None` when its read did not establish it: no worktree, no such
-/// branch, no base, or a git that did not answer. A remote-tracking ref that
-/// is absent once the local branch read is an established `false` — every
-/// issue worktree of a checkout shares its remote refs, so a push from any
-/// of them is visible here.
+/// branch, no base, or a git that did not answer.
+///
+/// The remote-tracking ref is evidence of the remote only when `origin`'s
+/// fetch refspec maps the branch onto it: only then does a push from this
+/// checkout move it. With such a mapping a tracking tip equal to the local
+/// tip is `true`, and an absent or different one is `false`. Without it (a
+/// fetch narrowed to `main`, say) the local refs say nothing about the
+/// remote, so the fact is unknown unless the tracking tip happens to equal
+/// the local tip, which is still a positive sighting of the push.
 #[must_use]
 pub(crate) fn git_artifact(worktree: &Path, branch: &str, base: Option<&str>) -> ArtifactFacts {
     let head = git(
@@ -394,20 +424,56 @@ pub(crate) fn git_artifact(worktree: &Path, branch: &str, base: Option<&str>) ->
             )
         })
         .and_then(|n| n.parse().ok());
+    let tracking = format!("refs/remotes/origin/{branch}");
     let remote = git(
         worktree,
         &[
             "rev-parse",
             "--verify",
             "--quiet",
-            &format!("refs/remotes/origin/{branch}^{{commit}}"),
+            &format!("{tracking}^{{commit}}"),
         ],
     );
+    let branch_pushed = if remote.as_deref() == Some(head.as_str()) {
+        Some(true)
+    } else if git(worktree, &["config", "--get-all", "remote.origin.fetch"])
+        .is_some_and(|specs| fetch_maps(&specs, &format!("refs/heads/{branch}"), &tracking))
+    {
+        Some(false)
+    } else {
+        None
+    };
     ArtifactFacts {
         commits_ahead,
-        branch_pushed: Some(remote.as_deref() == Some(head.as_str())),
+        branch_pushed,
         pr_open: None,
     }
+}
+
+/// Whether one of the fetch refspecs in `specs` (one per line, as `git config
+/// --get-all remote.<name>.fetch` prints them) maps the remote ref `src` onto
+/// the local ref `dst`: an exact pair, or one `*` pattern on each side that
+/// substitutes the same text. A negative refspec (`^…`) maps nothing. Pure.
+#[must_use]
+pub(crate) fn fetch_maps(specs: &str, src: &str, dst: &str) -> bool {
+    specs.lines().any(|spec| {
+        let spec = spec.trim();
+        let spec = spec.strip_prefix('+').unwrap_or(spec);
+        let Some((from, to)) = spec.split_once(':') else {
+            return false;
+        };
+        if from.starts_with('^') {
+            return false;
+        }
+        match (from.split_once('*'), to.split_once('*')) {
+            (None, None) => from == src && to == dst,
+            (Some((from_pre, from_post)), Some((to_pre, to_post))) => src
+                .strip_prefix(from_pre)
+                .and_then(|rest| rest.strip_suffix(from_post))
+                .is_some_and(|name| !name.is_empty() && format!("{to_pre}{name}{to_post}") == dst),
+            _ => false,
+        }
+    })
 }
 
 /// The git facts of a Builder step's issue worktree under `root`, with the
@@ -419,58 +485,48 @@ pub(crate) fn worktree_artifact(root: &Path, item: u32) -> ArtifactFacts {
 }
 
 /// The model and effort the step's launch resolved (#16734): `loom.model`
-/// when the run spans agreed on one, and `loom.effort` when they did and the
-/// close does not already carry one. A launch that named neither adds
-/// nothing, so the close never carries a guessed model. Pure.
+/// and `loom.effort` when the run spans agreed on one. The run is the
+/// evidence of what ran, so its effort replaces the effort the dispatch
+/// configured on the close; a launch that named neither adds nothing, so the
+/// close never carries a guessed model. Pure.
 #[must_use]
-pub(crate) fn launch_attributes(launch: &LaunchFacts, close: &TraceAttributes) -> TraceAttributes {
+pub(crate) fn launch_attributes(launch: &LaunchFacts) -> TraceAttributes {
     let mut attrs = TraceAttributes::new();
-    if let Some(model) = launch
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-    {
-        attrs.insert(role_model::MODEL.to_owned(), model.to_owned());
-    }
-    if let Some(effort) = launch
-        .effort
-        .as_deref()
-        .map(str::trim)
-        .filter(|e| !e.is_empty())
-    {
-        if !close.contains_key(role_model::EFFORT) {
-            attrs.insert(role_model::EFFORT.to_owned(), effort.to_owned());
+    for (key, value) in [
+        (role_model::MODEL, &launch.model),
+        (role_model::EFFORT, &launch.effort),
+    ] {
+        if let Some(value) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            attrs.insert(key.to_owned(), value.to_owned());
         }
     }
     attrs
 }
 
 /// Merge the trace journal's run-span launch facts with `# LOOM_LAUNCH` in
-/// the step's own dispatch section when a run span was not recorded.
+/// the step's own dispatch `section` for a key no run span recorded. A key
+/// the run spans disagreed on stays unnamed: the launch header is one of
+/// the disputed launches, not a tie-breaker. Pure.
 #[must_use]
 pub(crate) fn resolve_launch_facts(
     from_journal: Option<LaunchFacts>,
-    log: &Path,
-    sweep_id: &str,
+    section: Option<&str>,
 ) -> Option<LaunchFacts> {
     let mut facts = from_journal.unwrap_or_default();
-    if facts.model.is_none() || facts.effort.is_none() {
-        if let Ok(text) = std::fs::read_to_string(log) {
-            if let DispatchSection::Section(section) =
-                outcome_ledger::dispatch_section(&text, sweep_id)
-            {
-                let (m, e) = crate::launch_record::parse_launch_model_effort_in_section(section);
-                if facts.model.is_none() {
-                    facts.model = m;
-                }
-                if facts.effort.is_none() {
-                    facts.effort = e;
-                }
+    let model_open = facts.model.is_none() && !facts.model_disputed;
+    let effort_open = facts.effort.is_none() && !facts.effort_disputed;
+    if model_open || effort_open {
+        if let Some(section) = section {
+            let (m, e) = crate::launch_record::parse_launch_model_effort_in_section(section);
+            if model_open {
+                facts.model = m;
+            }
+            if effort_open {
+                facts.effort = e;
             }
         }
     }
-    (!facts.is_empty()).then_some(facts)
+    (facts.model.is_some() || facts.effort.is_some()).then_some(facts)
 }
 
 fn row_has_tokens(row: &ModelUsageTotals) -> bool {
@@ -525,24 +581,38 @@ pub(crate) fn usage_close_attributes(
             attrs.insert(key.into(), value.to_string());
         }
     }
-    let any_unpriced_with_tokens = folded
-        .iter()
-        .any(|r| row_has_tokens(r) && pricing.usd(r).is_none());
-    if any_unpriced_with_tokens {
+    // A row with no tokens costs nothing whatever its rate, so only the
+    // token-bearing rows must be priced (or credited) for an estimate, and
+    // only they are summed.
+    let token_rows: Vec<&ModelUsageTotals> = folded.iter().filter(|r| row_has_tokens(r)).collect();
+    if token_rows.iter().any(|r| pricing.usd(r).is_none()) {
         attrs.insert("loom.pricing.source".into(), UNPRICED.into());
-    } else if folded.iter().all(|r| pricing.usd(r).is_some()) {
-        let total_usd: f64 = folded.iter().filter_map(|r| pricing.usd(r)).sum();
+    } else {
+        // A fold from `+0.0`, not `sum()`: an empty `f64` sum is `-0.0`,
+        // which would print a measured-zero run as `"-0.000000"`.
+        let total_usd = token_rows
+            .iter()
+            .filter_map(|r| pricing.usd(r))
+            .fold(0.0_f64, |total, usd| total + usd);
         let usd = format!("{total_usd:.6}");
         attrs.insert("loom.cost.usd_estimate".into(), usd.clone());
         attrs.insert("gen_ai.cost.usd_estimate".into(), usd);
         attrs.insert("loom.pricing.verified_on".into(), pricing.verified_on());
         attrs.insert("loom.pricing.source".into(), pricing.source().into());
     }
-    let any_uncredited_with_tokens = folded
-        .iter()
-        .any(|r| row_has_tokens(r) && pricing.plan_credits(r).is_none());
-    if !any_uncredited_with_tokens && folded.iter().all(|r| pricing.plan_credits(r).is_some()) {
-        let total_credits: f64 = folded.iter().filter_map(|r| pricing.plan_credits(r)).sum();
+    // Plan credits follow the same rule. An all-zero run has no token-bearing
+    // row to speak for its plan, so its rows themselves must all be credited
+    // models for a measured zero in credits.
+    let credited = if token_rows.is_empty() {
+        folded.iter().all(|r| pricing.plan_credits(r).is_some())
+    } else {
+        token_rows.iter().all(|r| pricing.plan_credits(r).is_some())
+    };
+    if credited {
+        let total_credits = token_rows
+            .iter()
+            .filter_map(|r| pricing.plan_credits(r))
+            .fold(0.0_f64, |total, credits| total + credits);
         attrs.insert(PLAN_CREDITS_ESTIMATE_KEY.into(), format!("{total_credits:.4}"));
         attrs.insert(
             PLAN_CREDITS_VERIFIED_ON_KEY.into(),
@@ -566,6 +636,20 @@ pub(crate) fn terminal_category(
         .map(|(result, _)| result.category)
 }
 
+/// What [`SweepRegistry::failure_close_attributes`] reads a step from.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FailureCloseInputs<'a> {
+    pub sweep_id: &'a str,
+    pub role: StepRole,
+    pub item: u32,
+    /// The step's per-item log, for the id-keyed stores' window fallback.
+    pub log_path: &'a Path,
+    /// This dispatch's own section of that log, `None` when unreadable.
+    pub section: Option<&'a str>,
+    pub window: (DateTime<Utc>, DateTime<Utc>),
+    pub step_runtime: Option<&'a str>,
+}
+
 impl SweepRegistry {
     /// Read `(launch_facts, build_gate_failed)` from the step's trace journal
     /// when tracing is enabled.
@@ -582,51 +666,48 @@ impl SweepRegistry {
     /// the failure category (for a genuine failure, never a planned roll
     /// interruption); for a Builder, the work it left behind and its reported
     /// tokens and cost; and the model and effort its launch resolved. Local
-    /// reads only — the step's worktree, log and local usage stores — so
-    /// nothing here holds the registry lock on the network.
-    #[allow(clippy::too_many_arguments)]
+    /// reads only — the step's worktree, its own dispatch section and the
+    /// id-keyed usage stores — so nothing here holds the registry lock on the
+    /// network or on a transcript walk. Returns the usage it read, for the
+    /// detached capture's per-model spans to reuse.
     pub(crate) fn failure_close_attributes(
         &self,
-        sweep_id: &str,
-        role: StepRole,
-        item: u32,
-        log_path: &Path,
-        window: (DateTime<Utc>, DateTime<Utc>),
-        step_runtime: Option<&str>,
+        inputs: FailureCloseInputs<'_>,
         evidence: Option<&FailureEvidence<'_>>,
         pr_read: Option<PrRead>,
         journal_launch: Option<LaunchFacts>,
-        close: &TraceAttributes,
-    ) -> TraceAttributes {
+    ) -> (TraceAttributes, Option<StepUsageRead>) {
         let mut attrs = evidence.map_or_else(TraceAttributes::new, category_attributes);
         let root = &self.config.workspace_root;
         let traced = crate::observability::tracing::enabled(root);
-        if role == StepRole::Builder {
-            let mut artifact = worktree_artifact(root, item);
+        let mut usage_read = None;
+        if inputs.role == StepRole::Builder {
+            let mut artifact = worktree_artifact(root, inputs.item);
             artifact.pr_open = pr_read.map(PrRead::open);
             attrs.extend(artifact.attributes());
             if traced {
-                let usage = crate::role_tick_telemetry::read_step_usage(
+                usage_read = crate::role_tick_telemetry::read_step_usage(
                     root,
-                    role.role_name(),
-                    (item, role.acts_on_pr()),
-                    sweep_id,
-                    log_path,
-                    window,
-                    step_runtime,
-                    self.config.skip_label_flip,
+                    (inputs.item, inputs.role.acts_on_pr()),
+                    inputs.sweep_id,
+                    inputs.log_path,
+                    inputs.section,
+                    inputs.window,
+                    inputs.step_runtime,
                 );
-                attrs.extend(usage_close_attributes(
-                    usage.rows.as_deref(),
-                    usage.missing_reason,
-                    usage.runtime_name.as_deref().or(step_runtime),
-                    &Pricing::active(),
-                ));
+                if let Some(usage) = &usage_read {
+                    attrs.extend(usage_close_attributes(
+                        usage.rows.as_deref(),
+                        usage.missing_reason,
+                        usage.runtime_name.as_deref().or(inputs.step_runtime),
+                        &Pricing::active(),
+                    ));
+                }
             }
         }
         if traced {
-            if let Some(launch) = resolve_launch_facts(journal_launch, log_path, sweep_id) {
-                attrs.extend(launch_attributes(&launch, close));
+            if let Some(launch) = resolve_launch_facts(journal_launch, inputs.section) {
+                attrs.extend(launch_attributes(&launch));
             }
         }
         debug_assert!(
@@ -636,12 +717,13 @@ impl SweepRegistry {
                 || key == role_model::EFFORT),
             "a failure close attribute is missing from KEYS / USAGE_CLOSE_KEYS"
         );
-        attrs
+        (attrs, usage_read)
     }
 
     /// Emit `step.stderr` (#16734) tied to the failing `loom.sweep` span when
-    /// an OTLP sink (or test capture) is listening and the step's own dispatch
-    /// section recorded diagnostic stderr. Local reads only; no forge call.
+    /// an OTLP sink (or test capture) is listening, the close returned that
+    /// span's context, and the step's own dispatch `section` recorded
+    /// diagnostic stderr. Local reads only; no forge call.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_step_stderr(
         &self,
@@ -649,18 +731,20 @@ impl SweepRegistry {
         role: StepRole,
         item: u32,
         pr_number: Option<u32>,
-        log_path: &Path,
+        section: Option<&str>,
         close: &TraceAttributes,
         trace_context: Option<TraceContext>,
     ) {
         if !crate::observability::ops::records_exported() {
             return;
         }
-        let Ok(raw) = std::fs::read_to_string(log_path) else {
+        // The record exists to be read beside its failing span: with no span
+        // context to join it to it is a free-floating stderr log, so none is
+        // emitted.
+        let Some(trace_context) = trace_context else {
             return;
         };
-        let DispatchSection::Section(section) = outcome_ledger::dispatch_section(&raw, sweep_id)
-        else {
+        let Some(section) = section else {
             return;
         };
         let Some((text, truncated_bytes)) = step_stderr::extract_stderr_tail(section) else {
@@ -703,7 +787,7 @@ impl SweepRegistry {
         };
         crate::observability::ops::emit_record_in(
             TelemetryRecord::StepStderr(record),
-            trace_context,
+            Some(trace_context),
         );
     }
 }
