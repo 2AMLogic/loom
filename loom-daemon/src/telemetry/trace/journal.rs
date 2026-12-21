@@ -461,18 +461,23 @@ impl Journal {
     }
     /// Recovery and supervisor adoption serialize on the same journal lock.
     /// Never complete from a stale snapshot taken before an adoption or finish.
+    ///
+    /// Returns `true` when this call closed the journal's spans, `false`
+    /// when the locked re-check found one still owned (or nothing active).
+    /// A caller that writes follow-up records for the spans it closed must
+    /// depend on this result (#15911).
     pub fn finish_abandoned(
         &self,
         abandoned: impl Fn(&ActiveSpan) -> bool,
         attributes: TraceAttributes,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut file = self.lock()?;
         let entries = Self::entries(&mut file)?;
         let launched = role_model::by_parent(&entries);
         let launched_sessions = role_session::by_parent(&entries);
         let active = Self::active_entries(entries);
         if active.is_empty() || !active.iter().all(abandoned) {
-            return Ok(());
+            return Ok(false);
         }
         let now = Utc::now();
         for span in active {
@@ -486,7 +491,7 @@ impl Journal {
             }
             Self::append(&mut file, &Entry::Completed(record.bounded()))?;
         }
-        Ok(())
+        Ok(true)
     }
     /// #16148 / #16598: a closing `loom.role_attempt` carries what its own
     /// `loom.runtime.run` spans agree on — `loom.model`, and `loom.pool.key`

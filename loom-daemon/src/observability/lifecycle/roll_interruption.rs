@@ -297,7 +297,12 @@ pub(super) fn recover(journal: &Journal, records: &mut Records) {
     if let Some(roll) = matching(records.get(), &active) {
         roll.apply(&mut close);
     }
-    let _ = journal.finish_abandoned(abandoned, close);
+    // Only a call that closed the spans may mark their runs: the locked
+    // re-check keeps a root a live supervisor adopted meanwhile, and its
+    // run is not interrupted.
+    if !matches!(journal.finish_abandoned(abandoned, close), Ok(true)) {
+        return;
+    }
     // #15911: the daemon that owned these spans exited before any close pass
     // could read its runs' usage, so recovery — the only writer left — says
     // so on each run's own trace.

@@ -499,3 +499,35 @@ mod role_tick {
         assert_eq!(take_resumed_from(), None, "the note does not leak to the next tick");
     }
 }
+
+/// #15911: `finish_abandoned` re-checks ownership under the journal lock. A
+/// root a supervisor adopted between recovery's unlocked check and that
+/// locked one stays open, and the call says so, so `recover` writes no
+/// `usage_missing` marker for a run that is still live.
+#[cfg(unix)]
+#[test]
+fn finish_abandoned_reports_a_root_it_left_open() {
+    let work = tempfile::tempdir().unwrap();
+    let journal = Journal::for_context(&work.path().join("execution.json"));
+    let root = TraceContext::root(true);
+    journal
+        .start(
+            root.clone(),
+            None,
+            SpanName::RoleAttempt,
+            Utc::now() - chrono::Duration::minutes(5),
+            TraceAttributes::new(),
+        )
+        .unwrap();
+    // The locked re-check sees the adopted root as not abandoned.
+    let closed_now = journal
+        .finish_abandoned(|_| false, TraceAttributes::new())
+        .unwrap();
+    assert!(!closed_now, "an adopted root must not report as closed");
+    assert_eq!(journal.active().unwrap().len(), 1, "the root stays open");
+    let closed_now = journal
+        .finish_abandoned(|_| true, TraceAttributes::new())
+        .unwrap();
+    assert!(closed_now);
+    assert!(journal.active().unwrap().is_empty());
+}
