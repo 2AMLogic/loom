@@ -271,9 +271,12 @@ pub fn is_read(args: &[String]) -> bool {
     let Some((cmd, toks)) = parse(args) else {
         return false;
     };
-    let viewer = toks.iter().any(|t| {
-        matches!(t, Tok::Flag("--json" | "-q" | "--jq" | "-t" | "--template", Some(v))
-            if v.to_ascii_lowercase().contains(VIEWER))
+    let viewer = toks.iter().any(|t| match t {
+        Tok::Flag("--json" | "-q" | "--jq" | "-t" | "--template", Some(v)) => {
+            v.to_ascii_lowercase().contains(VIEWER)
+        }
+        Tok::Flag(_, Some(v)) if matches!(cmd, "issue" | "pr") => *v == "@me" || v.contains(":@me"),
+        _ => false,
     });
     if viewer {
         return false;

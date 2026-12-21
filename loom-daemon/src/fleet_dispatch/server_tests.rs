@@ -1285,6 +1285,155 @@ fn a_restarted_captain_grants_a_holders_refresh_again() {
     assert_eq!(filing_lock(&second, A, "a-1")["granted"], true);
 }
 
+// ---- the fleet-wide write hold (#17575) -------------------------------------
+
+/// Ask `claim` as `host`; the parsed answer.
+fn ask_claim(s: &Server<StaticIdentity>, host: &str, item: u64, step: &str) -> Value {
+    let (reply, _) =
+        s.handle(host, "/v1/claim", claim_body(host, item, step).to_string().as_bytes());
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    serde_json::from_str(&reply.body).unwrap()
+}
+
+fn granted_id(answer: &Value) -> String {
+    assert_eq!(answer["granted"], json!(true), "{answer}");
+    answer["assignment_id"].as_str().unwrap().to_string()
+}
+
+fn blocked_refusal(host: &str, id: &str, retry_after_s: Option<u64>) -> Value {
+    let mut request =
+        json!({"host_id": host, "assignment_id": id, "reason": "content_creation_blocked"});
+    if let Some(secs) = retry_after_s {
+        request["retry_after_s"] = json!(secs);
+    }
+    request
+}
+
+fn refused_write_held(s: &Server<StaticIdentity>, host: &str, item: u64, retry_after_s: u64) {
+    let (reply, call) =
+        s.handle(host, "/v1/claim", claim_body(host, item, "builder").to_string().as_bytes());
+    let refused: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(refused["granted"], json!(false), "{refused}");
+    assert_eq!(refused["reason"], json!("write_held"), "{refused}");
+    assert_eq!(refused["retry_after_s"], json!(retry_after_s), "{refused}");
+    assert_eq!(
+        (call.result, call.reason.as_deref(), call.retry_after_s),
+        ("refused", Some("write_held"), Some(retry_after_s))
+    );
+}
+
+/// The 2026-12-21 incident in miniature (#17575): two hosts were granted
+/// before the block bit; the first one's refused lease comment holds every
+/// other host's claim (and `next`) for the hold, the second's report behind
+/// it re-arms the hold from its own `Retry-After`, the refused items are no
+/// tombstones, and once the hold passes one claim goes through as the probe
+/// — every other host waiting behind it — whose release lifts the hold for
+/// everyone. The report goes over the wire with its `retry_after_s`.
+#[tokio::test]
+async fn one_hosts_content_block_holds_the_fleet_until_the_probe_lands() {
+    let clock = Arc::new(ManualClock::default());
+    let s = server(identity("node-a"), Arc::clone(&clock));
+    clock.set(100);
+    s.queue()
+        .refresh_repos([&next_snapshot("acme/w", &[7, 8, 9])]);
+    let addr = listen(Arc::clone(&s)).await;
+
+    let a = granted_id(&ask_claim(&s, A, 7, "builder"));
+    let b = granted_id(&ask_claim(&s, B, 8, "builder"));
+    // A's lease comment is refused: GitHub blocked content creation.
+    let (status, ack) = post(addr, "/v1/refuse", &blocked_refusal(A, &a, None)).await;
+    assert_eq!((status, ack["known"].clone()), (200, json!(true)), "{ack}");
+    refused_write_held(&s, A, 9, 60);
+    // B was granted before the hold; its own refusal re-arms the hold from
+    // now, for the refusal's `Retry-After`.
+    let (reply, _) =
+        s.handle(B, "/v1/refuse", blocked_refusal(B, &b, Some(120)).to_string().as_bytes());
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["known"], json!(true));
+    refused_write_held(&s, A, 9, 120);
+    // `next` offers nothing while the block stands.
+    assert!(offered(&ask_next(&s, B, 2, &["builder"])).is_empty());
+    // A blocked item did not fail: no tombstone, and the refusals are counted
+    // by name.
+    assert_eq!(s.queue().tombstones(), 0);
+    let c = s.counters.lock().unwrap().clone();
+    assert_eq!(
+        c.refusals
+            .get(&("refuse", "content_creation_blocked".to_string())),
+        Some(&2)
+    );
+    assert_eq!(c.refusals.get(&("claim", "write_held".to_string())), Some(&2));
+    // A minute short of the end, still held.
+    clock.set(219);
+    refused_write_held(&s, A, 9, 1);
+    // The hold ends: the next granted claim is the probe, and only one.
+    clock.set(220);
+    let probe = granted_id(&ask_claim(&s, A, 9, "builder"));
+    refused_write_held(&s, B, 7, write_hold::PROBE_WAIT_S);
+    assert!(offered(&ask_next(&s, B, 2, &["builder"])).is_empty());
+    // The probe's step ran, so its lease comment landed: the hold lifts.
+    let release = json!({"host_id": A, "assignment_id": probe, "outcome": "verdict"});
+    let (reply, _) = s.handle(A, "/v1/release", release.to_string().as_bytes());
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["known"], json!(true));
+    granted_id(&ask_claim(&s, B, 7, "builder"));
+    assert_eq!(offered(&ask_next(&s, B, 1, &["builder"])), [("acme/w".into(), 8)]);
+}
+
+/// A probe whose own write is refused re-arms the hold from its refusal; one
+/// that lands but loses the claim for another reason still lifts it; and one
+/// whose host never answers lapses, so a dead probe host cannot wedge the
+/// fleet. A host's re-claim of its own live grant renews it, hold or not.
+#[test]
+fn a_refused_probe_rearms_a_landed_one_clears_and_a_lost_one_lapses() {
+    let clock = Arc::new(ManualClock::default());
+    let s = server(identity("node-a"), Arc::clone(&clock));
+    clock.set(1_000);
+    let a = granted_id(&ask_claim(&s, A, 7, "builder"));
+    let b = granted_id(&ask_claim(&s, B, 8, "builder"));
+    let _ = s.handle(A, "/v1/refuse", blocked_refusal(A, &a, None).to_string().as_bytes());
+    refused_write_held(&s, B, 9, 60);
+    // B's live grant renews through the hold: no lease comment is written.
+    assert_eq!(ask_claim(&s, B, 8, "builder")["assignment_id"], json!(b));
+    refused_write_held(&s, B, 9, 60);
+    clock.set(1_060);
+    let probe = granted_id(&ask_claim(&s, B, 9, "builder"));
+    refused_write_held(&s, A, 9, write_hold::PROBE_WAIT_S);
+    // The probe's lease comment is refused too: a new, shorter hold.
+    let _ = s.handle(B, "/v1/refuse", blocked_refusal(B, &probe, Some(30)).to_string().as_bytes());
+    refused_write_held(&s, A, 9, 30);
+    // Next probe: its write landed, but a peer won the claim order.
+    clock.set(1_090);
+    let probe = granted_id(&ask_claim(&s, A, 9, "builder"));
+    let lost = json!({"host_id": A, "assignment_id": probe, "reason": "claim_lost"});
+    let _ = s.handle(A, "/v1/refuse", lost.to_string().as_bytes());
+    granted_id(&ask_claim(&s, B, 10, "builder"));
+    // A probe that never answers lapses after its deadline.
+    let c = granted_id(&ask_claim(&s, A, 7, "builder"));
+    let _ = s.handle(A, "/v1/refuse", blocked_refusal(A, &c, None).to_string().as_bytes());
+    clock.set(1_150);
+    let _probe = granted_id(&ask_claim(&s, A, 7, "builder"));
+    clock.set(1_150 + write_hold::PROBE_DEADLINE.as_secs() - 1);
+    refused_write_held(&s, B, 11, write_hold::PROBE_WAIT_S);
+    clock.set(1_150 + write_hold::PROBE_DEADLINE.as_secs());
+    granted_id(&ask_claim(&s, B, 11, "builder"));
+}
+
+/// The configured default applies when the refusal named no `Retry-After`,
+/// and a report is believed whatever became of its row (a captain that
+/// restarted mid-incident has no hold to extend, so the report arms one).
+#[test]
+fn the_hold_takes_the_configured_default_and_believes_a_report_without_a_row() {
+    let clock = Arc::new(ManualClock::default());
+    let s = Arc::new(
+        Server::new(identity("node-a"), clock.clone(), roster(), Policy::default(), "e".into())
+            .with_write_hold(Duration::from_secs(300)),
+    );
+    clock.set(100);
+    let (reply, _) =
+        s.handle(A, "/v1/refuse", blocked_refusal(A, "a-lost", None).to_string().as_bytes());
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["known"], json!(false));
+    refused_write_held(&s, B, 7, 300);
+}
+
 /// Identity is the same `whois` as for claims, and the holder id is bounded.
 #[tokio::test]
 async fn filing_calls_need_a_roster_host_and_a_bounded_holder() {

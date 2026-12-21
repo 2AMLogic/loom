@@ -275,6 +275,56 @@ fn a_vanished_step_is_released_and_a_refuse_names_its_reason() {
     assert!(state().assignments.is_empty());
 }
 
+/// #17575: a content-creation block rides `/v1/refuse` as its own token with
+/// the refusal's `Retry-After`, and the captain's `write_held` answer comes
+/// back as the closed `captain_write_held` token with the hold's seconds.
+#[test]
+#[serial]
+fn a_content_block_report_carries_its_retry_after_and_a_hold_refusal_reads_back() {
+    reset_for_test();
+    let dir = tempdir().unwrap();
+    let server = granting();
+    enable(dir.path(), &server.url(), true);
+    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, None) else {
+        panic!("granted");
+    };
+    refuse_with_retry(&grant, crate::writer_limit::CONTENT_BLOCK_OUTCOME, Some(120));
+    let refused = server.wait_for(proto::REFUSE_PATH, 1);
+    assert_eq!(refused[0]["reason"], "content_creation_blocked");
+    assert_eq!(refused[0]["retry_after_s"], 120);
+    // Any other refusal carries no retry.
+    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Judge, None) else {
+        panic!("granted");
+    };
+    refuse_with_retry(&grant, proto::REFUSE_CLAIM_LOST, None);
+    let refused = server.wait_for(proto::REFUSE_PATH, 2);
+    assert_eq!(refused[1]["reason"], "claim_lost");
+    assert!(refused[1].get("retry_after_s").is_none());
+
+    assert_eq!(refusal_token(RefusalReason::WriteHeld), "captain_write_held");
+    reset_for_test();
+    let holding = TestServer::start(|path, _| {
+        assert_eq!(path, proto::CLAIM_PATH);
+        (
+            200,
+            json!({"server_epoch": "e1", "granted": false, "reason": "write_held",
+                   "retry_after_s": 45}),
+        )
+    });
+    let dir = tempdir().unwrap();
+    enable(dir.path(), &holding.url(), true);
+    assert_eq!(
+        claim(dir.path(), 7, StepRole::Judge, None),
+        Ask::Refused(
+            RefusalReason::WriteHeld,
+            crate::fleet_dispatch::worker::Refusal {
+                held_by: None,
+                retry_after_s: Some(45),
+            }
+        )
+    );
+}
+
 /// `by` before now (machine uptime is far longer than `by`).
 fn ago(by: Duration) -> Instant {
     Instant::now()

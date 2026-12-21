@@ -5040,4 +5040,6 @@ mod run_target_dir;
 mod shard_dispatch;
 mod tick_ring;
 mod triggers;
+// #17552: shared with the interval and roll-resume callers' own cases.
+pub(super) mod usage_owed;
 mod workspace_hold;
