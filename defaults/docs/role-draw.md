@@ -61,11 +61,23 @@ The daemon reads each config tier separately: machine defaults
 `config.defaults` plus host-class and host overrides), `.loom/config.json`,
 `.loom-project/project.json`, the per-repo fleet tier
 `.loom-local/fleet-repo.json` (the fleet config's `repos[].config`, written by
-the fleet sync, #11738), then `.loom-local/local.json`. A higher tier
-replaces a role's table **per attempt**, so a host can replace `judge` attempt
-1 without restating attempt 2 or any other role. `null` at a higher tier clears
-that role (or, for `roleDraw: null`, every role). `excludeProviders` follows the
-ordinary rule: the highest tier that sets it wins.
+the fleet sync, #11738), the **burst overlay** while the captain's answers say a
+burst is running (#17558; the fleet store's `burst.overlay`, in memory — see
+[Burst](daemon-reference.md#burst--loom-daemon-burst-17557)), then
+`.loom-local/local.json`. A higher tier replaces a role's table **per attempt**,
+so a host can replace `judge` attempt 1 without restating attempt 2 or any other
+role. `null` at a higher tier clears that role (or, for `roleDraw: null`, every
+role). `excludeProviders` follows the ordinary rule: the highest tier that sets
+it wins.
+
+The burst layer follows those rules like any other. Its rows are **complete
+per attempt**: a burst that names `judge` attempt 1 replaces that table and
+leaves attempt 2 to the tiers below it, so a host-local `judge` attempt 2
+stands through a burst while attempt 1 follows it; a burst that sets every
+attempt replaces the whole role. A table the burst set reports its layer as
+`fleet-burst` (`loom.role_draw.layer`, `loom-daemon roles draw --explain`).
+A burst ends at its deadline or on `burst off`, whichever comes first, and
+every draw after that reads the tiers again.
 
 Inside the machine-defaults file the tiers have already been merged by
 the fleet state store, whose generic deep merge replaces lists. There, use the

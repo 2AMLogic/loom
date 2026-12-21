@@ -28,6 +28,11 @@
 //! fields without breaking an older peer. `step` travels as the step wire
 //! name ([`crate::step_role::StepRole::as_str`]) in a plain string so a live
 //! entry from a newer worker cannot poison a whole heartbeat.
+//!
+//! The heartbeat, the work request and the claim each also carry the
+//! captain's [`BurstState`](BurstState) (`burst`, #17558) while a burst is
+//! running, and omit it otherwise: a crew daemon's overlay follows the latest
+//! answer, so it never depends on there having been a claim for a target.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -194,6 +199,11 @@ pub struct LiveStep {
     pub started_at: Option<DateTime<Utc>>,
 }
 
+/// The captain's burst state, riding each of its answers (#17558): which
+/// interval is running, its absolute deadline and the store's overlay. See
+/// [`crate::fleet_burst::overlay`] for what a crew daemon does with it.
+pub type BurstState = crate::fleet_burst::overlay::BurstState;
+
 /// `POST /v1/heartbeat`: the host's live set, free slots and runnable roles.
 /// Sent every 30 s; the server rebuilds its table from these.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,6 +266,13 @@ pub struct HeartbeatResponse {
     /// and ignored by an old worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_releases: Option<Vec<crate::tokens_pool::health::CodexQuotaRelease>>,
+    /// The captain's burst state (#17558): the overlay a crew daemon lays over
+    /// its per-repo fleet tier while the interval runs, until `until`. `None`
+    /// with no burst running, and on a captain from before #17558; a worker
+    /// from before it ignores the field. An answer that carries `None` ends
+    /// any overlay the worker had in force.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst: Option<BurstState>,
 }
 
 /// `POST /v1/claim`: "may I claim this item I drew?"
@@ -326,7 +343,7 @@ impl RefusalReason {
 /// `{granted: false, reason, held_by?, retry_after_s}`, both with
 /// `server_epoch`. One struct with optional halves, so a reader needs no
 /// tagged-union support.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClaimResponse {
     pub server_epoch: String,
     pub granted: bool,
@@ -355,6 +372,10 @@ pub struct ClaimResponse {
     /// (#12875).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prev_end: Option<String>,
+    /// The captain's burst state (#17558), as on [`HeartbeatResponse::burst`]:
+    /// every answer says, so a worker's overlay follows the latest one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst: Option<BurstState>,
 }
 
 impl ClaimResponse {
@@ -372,7 +393,15 @@ impl ClaimResponse {
             attempt: None,
             prev_assignment_id: None,
             prev_end: None,
+            burst: None,
         }
+    }
+
+    /// This answer, carrying the captain's burst state (#17558).
+    #[must_use]
+    pub fn with_burst(mut self, burst: Option<BurstState>) -> Self {
+        self.burst = burst;
+        self
     }
 
     /// This grant, carrying the lineage of the assignment it replaces
@@ -406,6 +435,7 @@ impl ClaimResponse {
             attempt: None,
             prev_assignment_id: None,
             prev_end: None,
+            burst: None,
         }
     }
 }
@@ -725,7 +755,7 @@ pub struct Assignment {
 
 /// The answer to `next`. An empty `assignments` is an answer, not an error:
 /// nothing fits this host now, and the worker draws nothing locally.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NextResponse {
     pub server_epoch: String,
     /// Seconds since the captain's queue last read the full worklist; absent
@@ -734,6 +764,9 @@ pub struct NextResponse {
     pub queue_age_s: Option<u64>,
     #[serde(default)]
     pub assignments: Vec<Assignment>,
+    /// The captain's burst state (#17558), as on [`HeartbeatResponse::burst`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst: Option<BurstState>,
 }
 
 /// The answer to `refuse` and `release`.
@@ -829,6 +862,7 @@ mod tests {
             token_probe: None,
             codex_holds: None,
             codex_releases: None,
+            burst: None,
         })
         .unwrap();
         assert_eq!(none, json!({"server_epoch": "e1", "grace": false}));
@@ -861,6 +895,7 @@ mod tests {
             token_probe: Some(snapshot.clone()),
             codex_holds: None,
             codex_releases: None,
+            burst: None,
         })
         .unwrap();
         assert_eq!(
@@ -976,6 +1011,7 @@ mod tests {
         let resp = NextResponse {
             server_epoch: "e".into(),
             queue_age_s: Some(4),
+            burst: None,
             assignments: vec![Assignment {
                 assignment_id: "a-1".into(),
                 repo: "a/b".into(),
@@ -986,6 +1022,64 @@ mod tests {
         };
         let wire = serde_json::to_value(&resp).unwrap();
         assert_eq!(serde_json::from_value::<NextResponse>(wire).unwrap(), resp);
+    }
+
+    /// #17558: the burst state rides the heartbeat, the work request and the
+    /// claim, and is optional on each. An old captain's answer (no field)
+    /// reads as no burst; this build's writer leaves `None` off the wire.
+    #[test]
+    fn the_burst_state_rides_every_answer_and_is_optional() {
+        let state = BurstState {
+            interval: "20261221T090000Z-1".into(),
+            until: "2026-12-21T10:00:00Z".parse().unwrap(),
+            overlay: json!({"autonomous": {"modelFallback": {"enabled": true}}}),
+        };
+        let heartbeat = HeartbeatResponse {
+            server_epoch: "e1".into(),
+            grace: false,
+            token_probe: None,
+            codex_holds: None,
+            codex_releases: None,
+            burst: Some(state.clone()),
+        };
+        let wire = serde_json::to_value(&heartbeat).unwrap();
+        assert_eq!(wire["burst"]["interval"], json!("20261221T090000Z-1"));
+        assert_eq!(wire["burst"]["until"], json!("2026-12-21T10:00:00Z"));
+        assert_eq!(
+            wire["burst"]["overlay"],
+            json!({"autonomous": {"modelFallback": {"enabled": true}}})
+        );
+        assert_eq!(
+            serde_json::from_value::<HeartbeatResponse>(wire.clone())
+                .unwrap()
+                .burst,
+            Some(state.clone())
+        );
+        let next: NextResponse = serde_json::from_value(
+            json!({"server_epoch": "e1", "assignments": [], "burst": wire["burst"]}),
+        )
+        .unwrap();
+        assert_eq!(next.burst, Some(state.clone()));
+        let grant: ClaimResponse = serde_json::from_value(json!({
+            "server_epoch": "e1", "granted": true, "assignment_id": "a-1", "ttl_s": 1200,
+            "burst": wire["burst"]
+        }))
+        .unwrap();
+        assert_eq!(grant.burst, Some(state.clone()));
+
+        let old: HeartbeatResponse =
+            serde_json::from_value(json!({"server_epoch": "e1", "grace": false})).unwrap();
+        assert_eq!(old.burst, None);
+        let none =
+            serde_json::to_value(ClaimResponse::granted("e1", "a-1".into(), 1200).with_burst(None))
+                .unwrap();
+        assert!(none.get("burst").is_none());
+        assert_eq!(
+            ClaimResponse::refused("e1", RefusalReason::Held, None, 30)
+                .with_burst(Some(state.clone()))
+                .burst,
+            Some(state)
+        );
     }
 
     #[test]

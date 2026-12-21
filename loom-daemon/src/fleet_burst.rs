@@ -49,6 +49,8 @@
 //! extension record that did parse, so no damage keeps a burst running past
 //! a deadline the captain accepted.
 
+pub mod overlay;
+pub mod publish;
 pub mod telemetry;
 
 use std::io::{self, Write as _};

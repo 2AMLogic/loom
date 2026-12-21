@@ -1492,3 +1492,64 @@ fn test_launch_model_reconciles_configured_tier_with_native_profile() {
         std::env::set_var("LOOM_MODEL_PROFILE", v);
     }
 }
+
+/// #17558: the model and effort a new role launch resolves follow the burst
+/// overlay — per-repo fleet < burst < host-local — and the baseline again
+/// once it ends. A launch resolves them once, at its start, so a run that
+/// straddles a transition keeps what it resolved.
+#[test]
+#[serial(loom_config_env)]
+fn test_the_burst_overlay_decides_the_model_and_effort_of_new_work() {
+    std::env::set_var(crate::config_resolver::PRIVATE_DEFAULTS_ENV, "");
+    let root = tempfile::tempdir().unwrap();
+    let tier = |rel: &str, body: &str| {
+        let path = root.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    };
+    tier(
+        ".loom-local/fleet-repo.json",
+        r#"{"autonomous": {"roleRunner": {"model": "fleet-model", "roleModels": {"judge": "fleet-judge"},
+            "effort": "low"}}}"#,
+    );
+    let _scope = crate::fleet_burst::overlay::TestScope::new(root.path());
+    let overlay = crate::fleet_burst::overlay::BurstState {
+        interval: "20261221T090000Z-1".into(),
+        until: chrono::Utc::now() + chrono::Duration::hours(1),
+        overlay: serde_json::json!({"autonomous": {"roleRunner": {
+            "model": "burst-model", "roleModels": {"judge": "burst-judge"},
+            "effort": "high", "roleEfforts": {"judge": "burst-effort"}
+        }}}),
+    };
+    let baseline = (
+        resolve_role_runner_model(root.path(), "judge"),
+        resolve_role_runner_model(root.path(), "curator"),
+        resolve_role_runner_effort(root.path(), "judge"),
+    );
+    assert_eq!((baseline.0).0, "fleet-judge");
+    assert_eq!((baseline.1).0, "fleet-model");
+    assert_eq!((baseline.2).0, "low");
+
+    assert!(crate::fleet_burst::overlay::apply(root.path(), Some(overlay)));
+    assert_eq!(resolve_role_runner_model(root.path(), "judge").0, "burst-judge");
+    assert_eq!(resolve_role_runner_model(root.path(), "curator").0, "burst-model");
+    assert_eq!(resolve_role_runner_effort(root.path(), "judge").0, "burst-effort");
+    assert_eq!(resolve_role_runner_effort(root.path(), "curator").0, "high");
+
+    // The host's own pin of one role beats the burst; the rest is the burst's.
+    tier(
+        ".loom-local/local.json",
+        r#"{"autonomous": {"roleRunner": {"roleModels": {"judge": "local-judge"}}}}"#,
+    );
+    assert_eq!(resolve_role_runner_model(root.path(), "judge").0, "local-judge");
+    assert_eq!(resolve_role_runner_model(root.path(), "curator").0, "burst-model");
+    assert_eq!(resolve_role_runner_effort(root.path(), "judge").0, "burst-effort");
+
+    // The burst ends: the baseline, under the host's pin.
+    assert!(crate::fleet_burst::overlay::apply(root.path(), None));
+    assert_eq!(resolve_role_runner_model(root.path(), "judge").0, "local-judge");
+    assert_eq!(resolve_role_runner_model(root.path(), "curator").0, "fleet-model");
+    assert_eq!(resolve_role_runner_effort(root.path(), "judge").0, "low");
+
+    std::env::remove_var(crate::config_resolver::PRIVATE_DEFAULTS_ENV);
+}
