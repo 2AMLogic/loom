@@ -470,8 +470,10 @@ search_merged_prs() {
                 return 2
             fi
         else
-            print_warning "Failed to fetch merged PRs: $prs"
-            return 0
+            # A shed read route (exit 75, `loom-shed`) or any other failure
+            # leaves this pool unread: inconclusive, never "no duplicates".
+            print_error "Failed to fetch merged PRs; merged-PR pool not searched: $prs"
+            return 2
         fi
     fi
 
@@ -509,8 +511,8 @@ search_closed_issues() {
                 return 2
             fi
         else
-            print_warning "Failed to fetch closed issues: $issues"
-            return 0
+            print_error "Failed to fetch closed issues; closed-issue pool not searched: $issues"
+            return 2
         fi
     fi
     scan_fetched_pool "$issues" closed-issues "${scan_args[@]}"
@@ -529,7 +531,7 @@ search_closed_issues() {
 # GitHub-specific. Gracefully degrades (stderr warning, empty result, does
 # NOT fail the whole duplicate check) when `gh` is missing, the repo can't be
 # resolved (e.g. a Gitea remote `gh` doesn't recognize), or the API call
-# fails -- same pattern as search_merged_prs() above.
+# fails. Unlike the duplicate pools above, a miss here only drops context.
 #
 # Outputs a JSON array of {number, title, is_pr} for OPEN, same-repo,
 # non-self cross-references, deduped by number. Emits "[]" on any failure.

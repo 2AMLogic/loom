@@ -139,6 +139,8 @@ chmod +x "$STUB_DIR/git"
 #   gh pr list --state=merged ...                        -> cat $STUB_DIR/prs-merged.json (or [];
 #                                                           simulates a GraphQL rate-limit failure if
 #                                                           $STUB_DIR/pr-list-rate-limit exists)
+#   (either list failure exits with the code in $STUB_DIR/list-fail-exit, else 1,
+#    printing $STUB_DIR/rate-limit-message when present)
 #   gh api repos/{owner}/{repo}/issues/N/timeline --paginate -> cat $STUB_DIR/timeline-N.json (or [];
 #                                                           fails if $STUB_DIR/timeline-fail exists)
 #   gh api repos/{owner}/{repo}/issues?state=<state>&... -> REST fallback (#4526): cat
@@ -204,7 +206,7 @@ case "$1" in
       done
       if [[ -f "$STUB_DIR_FROM_ENV/issue-list-rate-limit-$state" ]]; then
         echo "$(rate_limit_message) (issue)" >&2
-        exit 1
+        exit "$(cat "$STUB_DIR_FROM_ENV/list-fail-exit" 2>/dev/null || echo 1)"
       fi
       canned="$STUB_DIR_FROM_ENV/issues-$state.json"
       if [[ -f "$canned" ]]; then cat "$canned"; else echo "[]"; fi
@@ -217,7 +219,7 @@ case "$1" in
     if [[ "$2" == "list" ]]; then
       if [[ -f "$STUB_DIR_FROM_ENV/pr-list-rate-limit" ]]; then
         echo "$(rate_limit_message) (pr)" >&2
-        exit 1
+        exit "$(cat "$STUB_DIR_FROM_ENV/list-fail-exit" 2>/dev/null || echo 1)"
       fi
       canned="$STUB_DIR_FROM_ENV/prs-merged.json"
       if [[ -f "$canned" ]]; then cat "$canned"; else echo "[]"; fi
@@ -289,6 +291,7 @@ reset_state() {
     rm -f "$STUB_DIR/timeline-fail" "$STUB_DIR/git-remote-fail" "$STUB_DIR/git-remote-url"
     rm -f "$STUB_DIR"/issue-list-rate-limit-* "$STUB_DIR/pr-list-rate-limit"
     rm -f "$STUB_DIR/rest-issues-fail" "$STUB_DIR/rest-prs-fail"
+    rm -f "$STUB_DIR/list-fail-exit"
     rm -f "$STUB_DIR/credential-calls.log" "$STUB_DIR/rate-limit-message" "$STUB_DIR/auth-fail" "$STUB_DIR/rate-limit.json"
     rm -f "$STUB_DIR/search-issues.json" "$STUB_DIR/search-fail" "$STUB_DIR/search-calls.log"
 }
@@ -1007,6 +1010,37 @@ reset_state
 run_cds --include-merged-prs --title "Alpha Bravo Charlie Delta"
 assert_eq "2" "$RC" "(u) Rate-limited GraphQL AND failed REST fallback (closed issues) -> exit 2"
 assert_contains "$ERR" "REST fallback also failed" "(u) stderr explains both GraphQL and REST failed (closed issues)"
+
+# (u2) #17581: a merged-PR or closed-issue listing the read route sheds
+# (exit 75, `loom-shed`), or one that fails for any other non-rate-limit
+# reason, leaves that pool unread. With a 100% match sitting in the unread
+# pool the verdict is inconclusive (exit 2), never "No duplicates found".
+for fail_case in shed generic; do
+    for pool in merged closed; do
+        reset_state
+        if [[ "$pool" == merged ]]; then
+            : > "$STUB_DIR/pr-list-rate-limit"
+            echo '[{"number": 901, "title": "Alpha Bravo Charlie Delta", "body": ""}]' > "$STUB_DIR/prs-merged.json"
+            pool_name="merged-PR pool"
+        else
+            : > "$STUB_DIR/issue-list-rate-limit-closed"
+            echo '[{"number": 1001, "title": "Alpha Bravo Charlie Delta", "body": ""}]' > "$STUB_DIR/issues-closed.json"
+            pool_name="closed-issue pool"
+        fi
+        if [[ "$fail_case" == shed ]]; then
+            echo "deferred: reader budget low until 2026-12-21T20:00:00Z (loom-shed)" > "$STUB_DIR/rate-limit-message"
+            echo 75 > "$STUB_DIR/list-fail-exit"
+        else
+            echo "stub gh: connection reset by peer" > "$STUB_DIR/rate-limit-message"
+        fi
+        run_cds --include-merged-prs --threshold 50 --title "Alpha Bravo Charlie Delta"
+        assert_eq "2" "$RC" "(u2) $fail_case $pool listing with a matching item -> exit 2 (inconclusive)"
+        assert_not_contains "$ERR" "No duplicates found" "(u2) $fail_case $pool listing never reports no duplicates"
+        assert_contains "$ERR" "$pool_name not searched" "(u2) $fail_case $pool listing names the unread pool"
+        run_cds --include-merged-prs --threshold 50 --title "Alpha Bravo Charlie Delta" --json
+        assert_eq "2" "$RC" "(u2) $fail_case $pool listing --json -> exit 2"
+    done
+done
 
 # (v) Regression: an ordinary successful (non-rate-limited) GraphQL call must
 # NOT trigger the REST fallback path or its labeling.
