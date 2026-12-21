@@ -1410,7 +1410,7 @@ fn journal_usage_omits_role_when_sibling_attempt_conflicts() {
 }
 
 #[test]
-fn turn_level_cache_metrics_ttl_and_affinity_hit_export_on_usage_span() {
+fn turn_level_cache_metrics_and_ttl_export_on_usage_span() {
     use crate::script_helpers::transcript_usage::UsageFold;
 
     let mut fold = UsageFold::default();
@@ -1442,7 +1442,6 @@ fn turn_level_cache_metrics_ttl_and_affinity_hit_export_on_usage_span() {
             TraceAttributes::from([
                 ("loom.runtime".into(), "claude".into()),
                 ("llm.account".into(), "acct-1".into()),
-                ("loom.tokens.cache_affinity_hit".into(), "true".into()),
             ]),
         )
         .unwrap();
@@ -1460,7 +1459,6 @@ fn turn_level_cache_metrics_ttl_and_affinity_hit_export_on_usage_span() {
     assert_eq!(usage.attributes["loom.tokens.first_turn_cache_read"], "40000");
     assert_eq!(usage.attributes["loom.tokens.first_turn_cache_write"], "5000");
     assert_eq!(usage.attributes["loom.usage.prompt_cache_ttl"], "5m");
-    assert_eq!(usage.attributes["loom.tokens.cache_affinity_hit"], "true");
     assert_eq!(usage.clone().bounded(), *usage, "cache telemetry survives bounded()");
 
     let collector = include_str!("../../../../defaults/observability/collector/config.yaml");
@@ -1469,7 +1467,6 @@ fn turn_level_cache_metrics_ttl_and_affinity_hit_export_on_usage_span() {
         "loom.tokens.first_turn_cache_read",
         "loom.tokens.first_turn_cache_write",
         "loom.usage.prompt_cache_ttl",
-        "loom.tokens.cache_affinity_hit",
     ] {
         assert!(collector.contains(&format!("\"{key}\"")), "collector missing {key}");
     }

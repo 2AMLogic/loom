@@ -318,7 +318,11 @@ pub(crate) enum ProtectedHold {
     /// Evidence can arrive without a push (CI, Judge approvals, or the revert watch).
     Waiting(String),
     /// A separate release condition or an operator decision still binds.
-    Bound,
+    /// `Some(head)` is the head a trusted `champion:protected-merge` marker
+    /// bound; it binds only there, so a live head elsewhere (a rollback to
+    /// the notice's head after a recheck at a discarded commit) is a change
+    /// Champion must reassess.
+    Bound(Option<String>),
 }
 
 pub(crate) fn protected_hold<C: AsRef<str>>(trusted: &[C], kind: HoldKind) -> ProtectedHold {
@@ -330,17 +334,19 @@ pub(crate) fn protected_hold<C: AsRef<str>>(trusted: &[C], kind: HoldKind) -> Pr
             CRITICAL_FILE_HOLD_MARKER,
             "<!-- champion:protected-assessment kind=critical-file -->",
         ),
-        HoldKind::Ratification => return ProtectedHold::Bound,
+        HoldKind::Ratification => return ProtectedHold::Bound(None),
     };
     let Some(start) = trusted.iter().rposition(|c| c.as_ref().starts_with(notice)) else {
-        return ProtectedHold::Bound;
+        return ProtectedHold::Bound(None);
     };
     let recorded = crate::merge_pr::hold_state::recorded_head(trusted[start].as_ref());
     for c in trusted[start..].iter().rev() {
         let body = c.as_ref();
-        if !body.starts_with(notice) && body.lines().next() != Some(update) {
+        let is_notice = body.starts_with(notice);
+        if !is_notice && body.lines().next() != Some(update) {
             continue;
         }
+        let pinned = is_notice.then_some(recorded.as_deref()).flatten();
         for line in body.lines() {
             let Some((state, sha)) = line
                 .strip_prefix("<!-- champion:protected-merge state=")
@@ -351,15 +357,13 @@ pub(crate) fn protected_hold<C: AsRef<str>>(trusted: &[C], kind: HoldKind) -> Pr
             };
             if !(7..=40).contains(&sha.len())
                 || !sha.bytes().all(|b| b.is_ascii_hexdigit())
-                || recorded
-                    .as_ref()
-                    .is_some_and(|h| !crate::verdict_gate::same_sha(sha, h))
+                || pinned.is_some_and(|h| !crate::verdict_gate::same_sha(sha, h))
             {
                 continue;
             }
             match state {
                 "waiting" => return ProtectedHold::Waiting(sha.into()),
-                "operator" | "independent" => return ProtectedHold::Bound,
+                "operator" | "independent" => return ProtectedHold::Bound(Some(sha.into())),
                 _ => {}
             }
         }

@@ -78,19 +78,6 @@
       "theme": "midnight"
     }
   ],
-  "tokens": {
-    "cacheAffinity": {
-      "enabled": true,
-      "roles": [
-        "judge",
-        "guide",
-        "curator",
-        "doctor",
-        "champion",
-        "hermit"
-      ]
-    }
-  },
   "runtimes": {
     "promptProfile": "auto",
     "rolePromptProfiles": {
