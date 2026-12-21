@@ -1679,18 +1679,17 @@ the daemon emits one `ERROR` log record (`loom.kind = step.stderr`,
 `event_name = step.stderr`) carrying the failing `loom.sweep` span's
 `trace_id` and `span_id`:
 
-- **Selected, scrubbed, bounded (`<= 2,000` UTF-8 bytes).** The step log
-  holds the worker's stdout and stderr in one file, so a line's stream is not
-  recorded; selection keys on each line's event type and keeps only what is
-  positively a diagnostic: `{"type":"error",...}` events, and plain lines in
-  a diagnostic's own shape (`error:` / `fatal:` / `panic:` / `exception:` /
-  `caused by:` after an optional `[timestamp]` and `program:` prefix, Codex's
-  `ERROR` banner, a Rust panic, a Python traceback header, a signal death).
-  Launch headers, NDJSON session events, Codex `user` / `codex` / `thinking`
-  / `exec` message blocks and every other plain line — an assistant reply
-  among them — are dropped (`telemetry/kinds/step_stderr.rs`). The raw text
-  is bounded on a line boundary before scrubbing, and a bound that lands
-  inside a private-key block redacts the rest of that block. Selected
+- **Selected, scrubbed, bounded (`<= 2,000` UTF-8 bytes).** The producer skips
+  Codex `user`, `codex`, `thinking` and `exec` blocks until the `tokens used`
+  trailer and its count. A step that ends inside a block can therefore omit
+  a genuine terminal error. Outside those blocks the producer selects
+  `{"type":"error",...}` summaries and diagnostic-shaped lines, including
+  `error:`, `fatal:`, a panic, a traceback or a signal death. The step log
+  combines stdout and stderr, so an unframed assistant reply in one of
+  those shapes can also be selected. The producer keeps complete lines in
+  the last 16 KiB of raw diagnostics. If the final line alone exceeds that
+  limit, the body reads `[oversized diagnostic line omitted]`. A cut inside
+  a private-key block redacts the remainder of that block. Selected
   lines pass `session_output::redact::scrub` (`loom.step.stderr.redaction =
   producer/v1`) before clipping to the last 2,000 bytes
   (`loom.step.stderr.truncated_bytes` records any dropped front bytes), and

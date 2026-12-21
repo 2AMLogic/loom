@@ -641,11 +641,9 @@ fn usage_close_attributes_distinguishes_measured_zero_priced_unpriced_and_missin
     assert!(!missing.contains_key("loom.cost.usd_estimate"));
 }
 
-/// Review fixture (#16771): stdout and stderr share the step log, so a
-/// process with an empty stderr and a plain-text final reply on stdout must
-/// yield no diagnostic. Plain text is kept only in a diagnostic's own shape.
+/// The shared log can only distinguish unframed plain text by its shape.
 #[test]
-fn a_plain_text_assistant_reply_on_stdout_is_never_a_diagnostic() {
+fn ordinary_assistant_prose_is_dropped_outside_a_codex_block() {
     use crate::telemetry::kinds::step_stderr::extract_stderr_tail;
 
     let stdout_only = "# LOOM_RUNTIME_RESOLVED runtime=codex\n\
@@ -678,8 +676,7 @@ fn a_plain_text_assistant_reply_on_stdout_is_never_a_diagnostic() {
 /// A Codex step: `codex exec` writes its banner and the `user` / `codex` /
 /// `thinking` / `exec` blocks to stderr. Their contents — the prompt, the
 /// assistant's text (even an `error:` it wrote), a command's output — are the
-/// conversation, not a diagnostic. Codex's own `ERROR` banner ends a block
-/// and is kept.
+/// conversation. A diagnostic after the token summary is kept.
 #[test]
 fn a_codex_plain_text_transcript_yields_only_its_own_error_banner() {
     use crate::telemetry::kinds::step_stderr::extract_stderr_tail;
@@ -701,7 +698,7 @@ fn a_codex_plain_text_transcript_yields_only_its_own_error_banner() {
                       error: the assistant quoting a compiler message\n\
                       Synthetic final assistant reply\n\
                       tokens used\n\
-                      12345\n\
+                      12,345\n\
                       ERROR: stream disconnected before completion\n";
     let (tail, truncated) = extract_stderr_tail(transcript).expect("the banner is a diagnostic");
     assert_eq!(tail, "ERROR: stream disconnected before completion");
@@ -709,6 +706,58 @@ fn a_codex_plain_text_transcript_yields_only_its_own_error_banner() {
 
     let quiet = transcript.replace("ERROR: stream disconnected before completion\n", "");
     assert_eq!(extract_stderr_tail(&quiet), None, "a clean transcript has no diagnostic");
+}
+
+#[test]
+fn stderr_tail_ignores_diagnostic_lookalikes_inside_codex_blocks() {
+    use crate::telemetry::kinds::step_stderr::extract_stderr_tail;
+
+    for header in ["user", "[12:00] thinking", "codex", "exec"] {
+        let section = format!(
+            "{header}\n\
+             ERROR: I could not finish the requested edit\n\
+             error: here is more of my reply\n\
+             ERROR tests/test_x.py::test_y - command output\n\
+             {{\"type\":\"error\",\"message\":\"quoted command output\"}}\n"
+        );
+        assert_eq!(extract_stderr_tail(&section), None, "header {header}");
+    }
+
+    for count in ["", "1,,", "1,23", "the answer is 42"] {
+        let incomplete = format!("codex\ntokens used\n{count}\nERROR: still in the reply");
+        assert_eq!(extract_stderr_tail(&incomplete), None);
+    }
+}
+
+#[test]
+fn stderr_tail_keeps_a_utf8_suffix_when_the_raw_cut_splits_a_character() {
+    use crate::telemetry::kinds::step_stderr::{extract_stderr_tail, MAX_STDERR_TAIL_BYTES};
+
+    let line = format!("error: xxx{}\n", "é".repeat(100));
+    let section = line.repeat(120);
+    let diagnostics = section.trim_end();
+    assert!(!diagnostics.is_char_boundary(diagnostics.len() - 16 * 1024));
+
+    let (tail, dropped) = extract_stderr_tail(&section).unwrap();
+    let start = diagnostics.ceil_char_boundary(diagnostics.len() - MAX_STDERR_TAIL_BYTES);
+    assert_eq!(tail, &diagnostics[start..]);
+    assert_eq!(dropped, start as u64);
+}
+
+#[test]
+fn stderr_tail_omits_a_final_line_that_cannot_be_scrubbed_whole() {
+    use crate::telemetry::kinds::step_stderr::{extract_stderr_tail, MAX_STDERR_TAIL_BYTES};
+
+    let full_line = format!("error: {}", "z".repeat(16 * 1024 - "error: ".len()));
+    let section = format!("fatal: first\n{full_line}");
+    let (tail, dropped) = extract_stderr_tail(&section).unwrap();
+    assert_eq!(tail, "z".repeat(MAX_STDERR_TAIL_BYTES));
+    assert_eq!(dropped as usize, section.len() - tail.len());
+
+    let oversized = format!("{section}z");
+    let (tail, dropped) = extract_stderr_tail(&oversized).unwrap();
+    assert_eq!(tail, "[oversized diagnostic line omitted]");
+    assert_eq!(dropped, oversized.len() as u64);
 }
 
 /// The raw pre-scrub bound cuts on a line boundary, and a cut inside a

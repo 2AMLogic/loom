@@ -16,20 +16,18 @@
 //!
 //! Mirrors `session.output`'s three-layer contract (#9764):
 //!
-//! 1. **The producer selects.** The step log holds stdout and stderr in one
-//!    file, so selection keys on each line's event type: only structured
-//!    `{"type":"error",...}` summaries and plain lines in a diagnostic's own
-//!    shape (`error:`, `fatal:`, a panic, a traceback, a signal death) from
-//!    the step's own dispatch section reach this record. Routine `# LOOM_*`
-//!    launch headers, NDJSON session events, Codex `user` / `codex` /
-//!    `thinking` / `exec` message blocks and every other plain line — an
-//!    assistant reply among them — are dropped before scrubbing.
+//! 1. **The producer selects.** Within this dispatch, the producer skips
+//!    Codex message blocks and selects structured `{"type":"error",...}`
+//!    summaries and diagnostic-shaped lines such as `error:` and `fatal:`.
+//!    The log combines stdout and stderr. Outside a recognized block, an
+//!    assistant reply written in the shape of a diagnostic can be selected.
 //! 2. **The producer scrubs, then bounds.** Selected text passes
 //!    [`crate::telemetry::kinds::session_output::redact::scrub`] before it is
 //!    clipped to [`MAX_STDERR_TAIL_BYTES`] (`2,000` UTF-8 bytes, matching
 //!    `worker_spawn::phase_run::stderr_tail`), so clipping never cuts a secret
 //!    in half. The raw pre-scrub bound cuts on a line boundary and carries an
-//!    open private-key block across the cut.
+//!    open private-key block across the cut. A final line that alone exceeds
+//!    the raw budget is replaced with an omission marker.
 //! 3. **Gateway defence in depth.** [`REDACTION_KEY`] scopes
 //!    `transform/step_stderr_redaction` in `defaults/observability/collector/config.yaml`,
 //!    re-applying the same secret classes ahead of `transform/privacy`.
@@ -203,13 +201,6 @@ fn json_error_summary(map: &serde_json::Map<String, serde_json::Value>) -> Optio
     non_empty(map.get("message")).map(str::to_owned)
 }
 
-/// The header lines of a `codex exec` stderr transcript (`spawn-codex.sh`,
-/// "Stream split"): each opens a message block — the user prompt, the
-/// assistant's text, its reasoning, a command and its output, the token
-/// count — that runs to the next header. Their contents are the session's
-/// conversation, not a diagnostic, wherever they land in the step log.
-const CODEX_BLOCK_HEADERS: &[&str] = &["user", "codex", "thinking", "exec", "tokens used"];
-
 /// A plain-text line that names a failure in a diagnostic's own shape: an
 /// optional `[timestamp]` and `program:` prefix, then `error:` / `fatal:` /
 /// `panic:` / `exception:` / `caused by:` (an optional `[code]` before the
@@ -252,38 +243,59 @@ fn ends_inside_private_key(prefix: &str) -> bool {
 /// leaves for a private key.
 const PRIVATE_KEY_REDACTED: &str = "[REDACTED:private-key]";
 
-/// A Codex block header, after an optional `[timestamp]` prefix older CLIs
-/// wrote before it.
-fn codex_block_header(trimmed: &str) -> bool {
-    let bare = trimmed
+/// Older Codex CLIs timestamped their transcript headers.
+fn without_timestamp(trimmed: &str) -> &str {
+    trimmed
         .strip_prefix('[')
         .and_then(|rest| rest.split_once(']'))
-        .map_or(trimmed, |(_, rest)| rest.trim_start());
-    CODEX_BLOCK_HEADERS.contains(&bare)
+        .map_or(trimmed, |(_, rest)| rest.trim_start())
+}
+
+/// The count on the second line of the Codex `tokens used` trailer.
+fn codex_token_count(raw: &str) -> bool {
+    let cleaned = strip_ansi_and_controls(raw);
+    let count = without_timestamp(cleaned.trim());
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match count.split_once(',') {
+        None => digits(count),
+        Some((first, rest)) => {
+            first.len() <= 3
+                && digits(first)
+                && rest
+                    .split(',')
+                    .all(|group| group.len() == 3 && digits(group))
+        }
+    }
 }
 
 /// Select the diagnostic lines of a step's dispatch `section`.
 ///
-/// The step's log holds the worker's stdout and stderr in one file
-/// (`spawn_process` points both at it), so a line's stream is not in the
-/// log. The selection therefore keys on each line's event type instead, and
-/// keeps a line only when it is positively a diagnostic:
+/// A Codex transcript's `user`, `codex`, `thinking` and `exec` blocks can
+/// contain arbitrary text, including JSON error events and terminal banners.
+/// Skip their contents until the `tokens used` trailer and its count.
 ///
-/// - a structured `{"type":"error",…}` event, as its name and message;
-/// - a plain-text line in a diagnostic's own shape ([`diagnostic_shape`]),
-///   outside a Codex message block.
-///
-/// Every other line is dropped: launcher preamble, NDJSON session events
-/// (and their truncated remnants), and plain text — which is what an
-/// assistant reply on stdout and a Codex `user` / `codex` / `thinking` /
-/// `exec` block on stderr both are. A Codex block runs from its header to
-/// the next header, or to Codex's own `ERROR` banner, which is kept.
+/// Outside those blocks, keep JSON error summaries and plain lines matching
+/// [`diagnostic_shape`]. Since stdout and stderr share the log, an unframed
+/// assistant reply that matches the same shape can also reach the scrubber.
 fn diagnostic_lines(section: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut in_codex_block = false;
-    for raw in section.lines() {
+    let mut source = section.lines().peekable();
+    while let Some(raw) = source.next() {
         let cleaned = strip_ansi_and_controls(raw);
         let trimmed = cleaned.trim();
+        match without_timestamp(trimmed) {
+            "user" | "codex" | "thinking" | "exec" => {
+                in_codex_block = true;
+                continue;
+            }
+            "tokens used" => {
+                in_codex_block = source.next_if(|line| codex_token_count(line)).is_none();
+                continue;
+            }
+            _ if in_codex_block => continue,
+            _ => {}
+        }
         if trimmed.is_empty()
             || LAUNCHER_PREAMBLE_PREFIXES
                 .iter()
@@ -301,26 +313,9 @@ fn diagnostic_lines(section: &str) -> Vec<String> {
                 continue;
             }
         }
-        if codex_block_header(trimmed) {
-            in_codex_block = true;
-            continue;
+        if diagnostic_shape().is_match(trimmed) {
+            lines.push(trimmed.to_owned());
         }
-        if !diagnostic_shape().is_match(trimmed) {
-            continue;
-        }
-        if in_codex_block {
-            // Only Codex's own banner ends a block: an `error:` the
-            // assistant wrote inside its reply is still its reply.
-            let banner = trimmed
-                .strip_prefix('[')
-                .and_then(|rest| rest.split_once(']'))
-                .map_or(trimmed, |(_, rest)| rest.trim_start());
-            if !banner.starts_with("ERROR") {
-                continue;
-            }
-            in_codex_block = false;
-        }
-        lines.push(trimmed.to_owned());
     }
     lines
 }
@@ -341,25 +336,22 @@ pub fn extract_stderr_tail(section: &str) -> Option<(String, u64)> {
     if joined.is_empty() {
         return None;
     }
-    let mut pre_start = joined.len().saturating_sub(MAX_RAW_PRE_SCRUB_BYTES);
-    if pre_start > 0 {
-        pre_start = joined[pre_start..].find('\n').map_or_else(
-            || {
-                // One line longer than the budget: keep its head.
-                joined[..pre_start].rfind('\n').map_or(0, |at| at + 1)
-            },
-            |at| pre_start + at + 1,
-        );
-    }
+    let min_start = joined.len().saturating_sub(MAX_RAW_PRE_SCRUB_BYTES);
+    let pre_start = if min_start == 0 {
+        0
+    } else {
+        // The budget is in bytes. Slice the string only after an ASCII newline,
+        // including one immediately before the window if a whole line just fits.
+        let Some(offset) = joined.as_bytes()[min_start - 1..]
+            .iter()
+            .position(|&b| b == b'\n')
+        else {
+            return Some(("[oversized diagnostic line omitted]".to_owned(), joined.len() as u64));
+        };
+        min_start + offset
+    };
     let pre_dropped = pre_start as u64;
     let mut kept = joined[pre_start..].to_owned();
-    if kept.len() > MAX_RAW_PRE_SCRUB_BYTES {
-        let mut end = MAX_RAW_PRE_SCRUB_BYTES;
-        while !kept.is_char_boundary(end) {
-            end -= 1;
-        }
-        kept.truncate(end);
-    }
     if ends_inside_private_key(&joined[..pre_start]) {
         kept = match private_key_markers()
             .captures_iter(&kept)
@@ -380,13 +372,7 @@ pub fn extract_stderr_tail(section: &str) -> Option<(String, u64)> {
     if scrubbed.is_empty() {
         return None;
     }
-    if scrubbed.len() <= MAX_STDERR_TAIL_BYTES {
-        return Some((scrubbed.to_owned(), pre_dropped));
-    }
-    let mut start = scrubbed.len() - MAX_STDERR_TAIL_BYTES;
-    while !scrubbed.is_char_boundary(start) {
-        start += 1;
-    }
+    let start = scrubbed.ceil_char_boundary(scrubbed.len().saturating_sub(MAX_STDERR_TAIL_BYTES));
     let post_dropped = start as u64;
     Some((scrubbed[start..].to_owned(), pre_dropped.saturating_add(post_dropped)))
 }
