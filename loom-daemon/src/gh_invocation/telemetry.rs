@@ -19,7 +19,9 @@
 //! carries what GitHub billed — HTTP status, `304`, request count, billed
 //! resource and credential identity ([`super::billing`], #10343). Since
 //! #10752 it also carries `github.repo` (the repo the ledger booked
-//! it under) and, on a write, `github.number` (the issue/PR it targets).
+//! it under) and, on a write, `github.number` (the issue/PR it targets), and
+//! since #17574 `github.write_class`: whether the call creates content
+//! ([`super::route::WriteClass`]).
 //!
 //! `github.invocation` is `<pid>.<seq>` — the process id and a process-local
 //! counter — so two invocations that start in the same clock tick under the
@@ -95,6 +97,9 @@ pub const SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "github.route",
     "github.command",
     "http.request.method",
+    // #17574: what the call does to GitHub's content (`content_creating`,
+    // `other_write`, `read`), from the same command and route.
+    "github.write_class",
     // #13170: the pushed branch head on a `pr.create` write span of the agent
     // `gh` front. Optional: omitted, never guessed, when unknown.
     "loom.head_sha",
@@ -668,12 +673,18 @@ impl InvocationSpan {
         if let Some(reason) = billing.fallback_reason {
             attributes.insert("loom.discovery.fallback_reason".into(), reason.to_string());
         }
-        for (key, value) in super::route::classify(&argv(inv)).attributes() {
+        let facts = super::route::classify(&argv(inv));
+        for (key, value) in facts.attributes() {
             attributes.insert(key.to_string(), value.to_string());
         }
-        if let Some(command) = super::route::front_command() {
-            attributes.insert("github.command".into(), command.to_string());
-        }
+        // The agent `gh` front's own command, else the argv's.
+        let command = super::route::front_command().unwrap_or(facts.command);
+        attributes.insert("github.command".into(), command.to_string());
+        // #17574: what the call does to GitHub's content.
+        attributes.insert(
+            "github.write_class".into(),
+            facts.write_class(command, inv.intent).as_str().to_string(),
+        );
         // #10752: the repo the call was booked under, and what a write touched.
         if let Some(repo) = &billing.repo {
             attributes.insert("github.repo".into(), repo.clone());

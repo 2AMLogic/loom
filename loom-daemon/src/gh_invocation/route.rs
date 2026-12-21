@@ -16,12 +16,19 @@
 //!   `gh` front it is the agent's own command ([`set_front_command`]), not the
 //!   `gh api` the front sent for it.
 //!
+//! [`RouteFacts::write_class`] (#17574) reads the same facts once more, with
+//! the command the span records and the site's declared intent, for
+//! `github.write_class`: `content_creating` (a comment, an issue, a PR or a
+//! review — what GitHub's secondary rate limit counts as content creation),
+//! `other_write` (any other write) or `read`.
+//!
 //! The vocabulary and the matching rules are gh-shim's (2AMLogic/2am
 //! `infra/ops/internal/ghquota/args.go`, runbook `github-quota.md`
 //! §"Route, resource and target"), so the two sources join on `route`. The
 //! content boundary is also gh-shim's: every span attribute is one of this
 //! file's constants. Raw endpoints and flag values stay inside the process.
 
+use super::AccessIntent;
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
@@ -69,6 +76,86 @@ impl RouteFacts {
         }
         out
     }
+
+    /// What the call does to GitHub's content (#17574), from `command` (the
+    /// one the span records: the agent's own in the `gh` front), these
+    /// endpoint facts and the site's declared `intent`. A command that
+    /// creates content is [`WriteClass::ContentCreating`] whatever was
+    /// declared — it is what GitHub sees. Everything else follows the
+    /// declaration: [`WriteClass::OtherWrite`] on a declared write,
+    /// [`WriteClass::Read`] otherwise.
+    #[must_use]
+    pub fn write_class(&self, command: &str, intent: AccessIntent) -> WriteClass {
+        if creates_content(command, self.route, self.method) {
+            return WriteClass::ContentCreating;
+        }
+        match intent {
+            AccessIntent::Write => WriteClass::OtherWrite,
+            AccessIntent::Read => WriteClass::Read,
+        }
+    }
+}
+
+/// What a call does to GitHub's content: the closed `github.write_class`
+/// vocabulary (#17574).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteClass {
+    /// Creates content GitHub's secondary rate limit counts against a
+    /// writer: a comment, an issue, a PR or a review.
+    ContentCreating,
+    /// Any other write: a label change, an edit, a close, a merge.
+    OtherWrite,
+    /// A read.
+    Read,
+}
+
+impl WriteClass {
+    /// The `github.write_class` attribute value.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ContentCreating => "content_creating",
+            Self::OtherWrite => "other_write",
+            Self::Read => "read",
+        }
+    }
+
+    /// Every value, for vocabulary tests and docs.
+    pub const ALL: [Self; 3] = [Self::ContentCreating, Self::OtherWrite, Self::Read];
+}
+
+/// The porcelain commands that create content. `issue new` is `issue
+/// create`'s alias. A verb is counted whole: `issue comment --edit-last` is
+/// a comment command.
+const CONTENT_COMMANDS: &[&str] = &[
+    "issue comment",
+    "issue create",
+    "issue new",
+    "pr comment",
+    "pr create",
+    "pr review",
+];
+
+/// The `gh api` endpoints whose `POST` creates the same content: an issue, a
+/// PR, a comment, a review, or a reply to a review comment.
+const CONTENT_ROUTES: &[&str] = &[
+    "/repos/{owner}/{repo}/issues",
+    "/repos/{owner}/{repo}/pulls",
+    "/repos/{owner}/{repo}/issues/{n}/comments",
+    "/repos/{owner}/{repo}/pulls/{n}/reviews",
+    "/repos/{owner}/{repo}/pulls/{n}/comments/{id}/replies",
+    "/repos/{owner}/{repo}/pulls/{n}/reviews/{id}/comments",
+];
+
+/// Whether the call creates content: a porcelain command that does, or — for
+/// `gh api` alone, by gh's own method rule — a `POST` to an endpoint that
+/// does. A GraphQL mutation does not qualify: `/graphql` does not say what
+/// it creates.
+fn creates_content(command: &str, route: &str, method: Option<&str>) -> bool {
+    if CONTENT_COMMANDS.contains(&command) {
+        return true;
+    }
+    command == "api" && method == Some("POST") && CONTENT_ROUTES.contains(&route)
 }
 
 pub(super) struct Flag<'a> {

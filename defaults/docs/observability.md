@@ -974,7 +974,10 @@ every span also names the endpoint: `github.route` (a template such as
 `/repos/{owner}/{repo}/pulls/{n}`, from the same finite table as gh-shim's
 `github.api.route`), `http.request.method`, and `github.command` (`pr view`
 for an agent front read), so `api.rest` and `agent_gh_front` spend can be
-ranked by route. Role steps emit a
+ranked by route. Since #17574 every span also carries `github.write_class`
+(`content_creating` for a comment, an issue, a PR or a review; `other_write`
+for any other write; `read`), so content creation can be counted on its own.
+Role steps emit a
 `pass.verdict` per artifact; Champion
 steps add `pass.verdict` rows with `mechanism=step:champion` (Judge steps and
 verdict-writing Judge ticks add `mechanism=step:judge`, #12362) and a

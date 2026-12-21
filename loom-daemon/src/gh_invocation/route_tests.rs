@@ -198,6 +198,47 @@ fn porcelain_records_its_command_and_no_method() {
     assert_eq!(classify(&argv(&["api", "repos/a/b"])).command, "api");
 }
 
+/// #17574: every name in the content-creating tables is one the classifier
+/// above can produce — a verb gh-shim names, a template `match_route` can
+/// return — so a table edit that drifts from either fails here, not in the
+/// content-creation budget's count.
+#[test]
+fn the_content_creating_tables_name_commands_and_routes_the_classifier_returns() {
+    for command in CONTENT_COMMANDS {
+        assert!(VERBS.contains(command), "{command} is not a command gh-shim names");
+        let words: Vec<String> = command.split(' ').map(str::to_string).collect();
+        let facts = classify(&words);
+        assert_eq!(facts.command, *command);
+        assert_eq!(
+            facts.write_class(facts.command, AccessIntent::Read),
+            WriteClass::ContentCreating,
+            "{command}"
+        );
+    }
+    for template in CONTENT_ROUTES {
+        let path = template
+            .replace("{owner}", "acme")
+            .replace("{repo}", "widgets")
+            .replace("{n}", "7")
+            .replace("{id}", "99");
+        let post = classify(&argv(&["api", "-X", "POST", path.as_str()]));
+        assert_eq!(post.route, *template, "{template} is not a template match_route returns");
+        assert_eq!(
+            post.write_class("api", AccessIntent::Read),
+            WriteClass::ContentCreating,
+            "{template}"
+        );
+        // The same endpoint with another method creates nothing.
+        let get = classify(&argv(&["api", path.as_str()]));
+        assert_eq!(get.route, *template);
+        assert_eq!(
+            get.write_class("api", AccessIntent::Write),
+            WriteClass::OtherWrite,
+            "{template}"
+        );
+    }
+}
+
 #[test]
 fn no_argument_value_ever_leaves_the_classifier() {
     let secret = "s3cr3t-owner";
