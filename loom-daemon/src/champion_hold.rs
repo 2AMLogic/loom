@@ -318,7 +318,11 @@ pub(crate) enum ProtectedHold {
     /// Evidence can arrive without a push (CI, Judge approvals, or the revert watch).
     Waiting(String),
     /// A separate release condition or an operator decision still binds.
-    Bound,
+    /// `Some(head)` is the head a trusted `champion:protected-merge` marker
+    /// bound; it binds only there, so a live head elsewhere (a rollback to
+    /// the notice's head after a recheck at a discarded commit) is a change
+    /// Champion must reassess.
+    Bound(Option<String>),
 }
 
 pub(crate) fn protected_hold<C: AsRef<str>>(trusted: &[C], kind: HoldKind) -> ProtectedHold {
@@ -330,10 +334,10 @@ pub(crate) fn protected_hold<C: AsRef<str>>(trusted: &[C], kind: HoldKind) -> Pr
             CRITICAL_FILE_HOLD_MARKER,
             "<!-- champion:protected-assessment kind=critical-file -->",
         ),
-        HoldKind::Ratification => return ProtectedHold::Bound,
+        HoldKind::Ratification => return ProtectedHold::Bound(None),
     };
     let Some(start) = trusted.iter().rposition(|c| c.as_ref().starts_with(notice)) else {
-        return ProtectedHold::Bound;
+        return ProtectedHold::Bound(None);
     };
     let recorded = crate::merge_pr::hold_state::recorded_head(trusted[start].as_ref());
     for c in trusted[start..].iter().rev() {
@@ -359,7 +363,7 @@ pub(crate) fn protected_hold<C: AsRef<str>>(trusted: &[C], kind: HoldKind) -> Pr
             }
             match state {
                 "waiting" => return ProtectedHold::Waiting(sha.into()),
-                "operator" | "independent" => return ProtectedHold::Bound,
+                "operator" | "independent" => return ProtectedHold::Bound(Some(sha.into())),
                 _ => {}
             }
         }

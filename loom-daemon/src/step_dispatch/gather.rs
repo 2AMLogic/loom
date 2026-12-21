@@ -990,10 +990,17 @@ fn hold_at_recorded_head<'a>(
             result.time_only.insert(pr);
             continue;
         };
-        let recorded_hold_changed = match marker.hold_head.as_deref() {
-            Some(held) => !crate::verdict_gate::same_sha(head, held),
-            None => !timed_retry,
-        };
+        // A binding assessment holds only at the head Champion assessed:
+        // after a rollback past it the notice's head is live again, unassessed.
+        let assessed_elsewhere = marker
+            .protected_bound_head
+            .as_deref()
+            .is_some_and(|assessed| !crate::verdict_gate::same_sha(head, assessed));
+        let recorded_hold_changed = assessed_elsewhere
+            || match marker.hold_head.as_deref() {
+                Some(held) => !crate::verdict_gate::same_sha(head, held),
+                None => !timed_retry,
+            };
         let explicit_release = released.contains(&pr);
         let other_release = (marker.newer_hold_input && !marker.hold_thread_stale)
             || explicit_release
