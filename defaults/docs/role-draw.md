@@ -95,6 +95,14 @@ candidate (set a candidate to `0` to switch it off on that host).
    carried on the originally configured (empty) table so the skip still has
    its record and EMPTY diagnostic.
 
+A Builder **step** whose issue has two failed attempts on the GLM route
+(OpenCode) behind it is pinned to Codex ahead of rules 2–4 (#16802): the
+walk runs over that one tap alone, so no table or list can offer it Claude.
+With no Codex headroom the step is refused `codex_unavailable` before any
+claim and is drawn again after the ledger's refusal cooldown, still pinned.
+A verdict on the issue, or a new issue body or PR head, resets the count;
+an operator pin (rule 1) still outranks the pin.
+
 An empty table is not a pilot lock. Pilots, and per-host provider
 restrictions generally, are enforced upstream of the draw:
 `autonomous.workFinder.extraSkipLabels` (#13891) keeps a host's work finder
@@ -137,7 +145,7 @@ with the role draw's attempt.
 | Launch path | Drawn model |
 |---|---|
 | Role tick (role runner) | Pinned with `--model`, below only the runner's own override. |
-| Daemon stage step (`begin_step_spawn`): Curator, Judge, Doctor, Champion, **Builder** | Pinned with `--model`: the same draw → reconcile with the admitted runtime → refuse a provable runtime conflict (`model_runtime_mismatch`) path for every role. With no drawn model the role's own resolver (Builder: experiment/default) applies unchanged. |
+| Daemon stage step (`spawn_step_unlocked`): Curator, Judge, Doctor, Champion, **Builder** | Pinned with `--model`: the same draw → reconcile with the admitted runtime → refuse a provable runtime conflict (`model_runtime_mismatch`) path for every role. With no drawn model the role's own resolver (Builder: experiment/default) applies unchanged. |
 | Private Codex containment (step and role tick) | Account selection is made for the drawn candidate's model, and the launch uses that same model. A selection held for a different model is released and re-made, never reused. |
 | Issue sweep (`/loom:sweep` dispatch) | Draws the runtime and profile only; it uses its own model resolution and does not pin `/<model>` (`loom.role_draw.model_pinned` stays `false`). |
 | `worker run --role builder\|doctor` | Takes an explicit tap (runtime + profile) and passes no `--model`; a drawn `/<model>` is not applied. Inspected for #12748 and left unchanged: no current path needs it. |

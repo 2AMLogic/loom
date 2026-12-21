@@ -12,13 +12,14 @@ use chrono::{DateTime, Utc};
 
 use super::snapshot::{RepoSnapshot, RepoStatus};
 use super::worklist::{self, Worklist};
-use crate::forge_mirror::client::{self, Conditional, Freshness, MirrorError};
+pub(super) use crate::forge_mirror::client::Freshness;
+use crate::forge_mirror::client::{self, Conditional, MirrorError};
 
 /// The worklist path.
 pub const PATH: &str = "/v1/mirror/worklist";
 
 /// The worklist request's deadline. It carries every readable repo, so it is
-/// allowed longer than the per-repo reads' [`client::REQUEST_TIMEOUT`].
+/// allowed longer than the client's own default ([`client::REQUEST_TIMEOUT`]).
 pub const REQUEST_DEADLINE: Duration = Duration::from_secs(20);
 
 /// What one worklist request answered, and how long it took.
@@ -45,6 +46,10 @@ pub struct TickWorklist {
     failure: Option<Failure>,
     pub latency_ms: u64,
     pub not_modified: bool,
+    /// `forge.mirror.maxStalenessSecs`, used to classify listing freshness.
+    /// A stale listing holds Builder dispatch for that repo.
+    /// [`Self::stale_repos`] applies it to the entire worklist, including
+    /// refused repos and those with no evidence timestamp.
     max_staleness: Duration,
 }
 
@@ -219,20 +224,32 @@ impl TickWorklist {
     /// or its watermark reads [`Freshness::Unknown`] (not known, moved or
     /// deleted, never reconciled, or naming another repo): [`Miss::Unvouched`].
     pub fn repo(&self, slug: &str, now: DateTime<Utc>) -> Result<Arc<RepoSnapshot>, Miss> {
+        self.repo_with_freshness(slug, now).map(|(repo, _)| repo)
+    }
+
+    /// Discovery can still use stale rows. The step draw also needs to know
+    /// whether this repository's watermark vouches for its current PR heads.
+    pub(super) fn repo_with_freshness(
+        &self,
+        slug: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(Arc<RepoSnapshot>, Freshness), Miss> {
         let Some(list) = &self.worklist else {
             return Err(Miss::NoWorklist(self.failure.as_ref().map_or("transport", |f| f.class)));
         };
         let slug = slug.to_ascii_lowercase();
         let repo = list.repos.get(&slug).ok_or(Miss::NotInWorklist)?;
-        let unvouched = list
+        let freshness = list
             .marks
             .get(&slug)
-            .is_none_or(|m| m.freshness(&slug, self.max_staleness, now) == Freshness::Unknown);
-        if unvouched {
-            return Err(Miss::Unvouched);
-        }
+            .map_or(Freshness::Unknown, |m| m.freshness(&slug, self.max_staleness, now));
+        let freshness = match freshness {
+            Freshness::Unknown => return Err(Miss::Unvouched),
+            Freshness::Fresh if self.stale_evidence(repo, now) => Freshness::Stale,
+            other => other,
+        };
         match repo.status {
-            RepoStatus::Ok => Ok(repo.clone()),
+            RepoStatus::Ok => Ok((repo.clone(), freshness)),
             other => Err(Miss::Status(other)),
         }
     }
@@ -274,20 +291,22 @@ impl TickWorklist {
             .max()
     }
 
-    /// Repos whose newest evidence is older than the mirror's bound.
+    /// Worklist repos with no usable event or reconcile time, or whose newest
+    /// such time is older than the bound, regardless of status or admission.
     #[must_use]
     pub fn stale_repos(&self, now: DateTime<Utc>) -> usize {
-        let bound = self.max_staleness.as_secs();
         self.worklist.as_ref().map_or(0, |w| {
             w.repos
                 .values()
-                .filter(|r| {
-                    r.watermark
-                        .as_ref()
-                        .and_then(|m| m.age_secs(now))
-                        .is_none_or(|age| age > bound)
-                })
+                .filter(|r| self.stale_evidence(r, now))
                 .count()
         })
+    }
+
+    fn stale_evidence(&self, repo: &RepoSnapshot, now: DateTime<Utc>) -> bool {
+        repo.watermark
+            .as_ref()
+            .and_then(|m| m.age_secs(now))
+            .is_none_or(|age| age > self.max_staleness.as_secs())
     }
 }

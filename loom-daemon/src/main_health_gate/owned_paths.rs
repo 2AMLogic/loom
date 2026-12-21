@@ -86,6 +86,15 @@ pub(super) const LOOM_OWNED_PREFIXES: &[&str] = &[
     // match above covers every file either writer produces.
     ".loom/claims/",
     ".loom/metrics/",
+    // Codex quota-release ledger (#17110): the token pool writes it under
+    // `<workspace>/.loom` when neither the shared accounts root nor the home
+    // directory resolves. In a repo whose managed .gitignore block predates
+    // its rule it is untracked dirt that wedges this gate "dirty" every tick
+    // — the `.loom-local/` failure mode above — and that the bash mirror's
+    // `--quarantine` stashed: the evidence that a plan-exhaustion hold was
+    // already released. An exact path, so a sibling that extends the ledger's
+    // name stays visible as dirt.
+    ".loom/codex-quota-releases.json",
 ];
 
 /// Common regenerable lockfile basenames (#3950): a package manager can
@@ -320,6 +329,35 @@ mod tests {
             ".loom/metrics-old/recovery-events.json",
         ] {
             assert!(!loom_owned(p), "{p} must not match a directory entry by its name prefix");
+        }
+    }
+
+    #[test]
+    fn the_codex_quota_release_ledger_is_loom_owned_by_its_exact_path() {
+        // #17110: the token pool writes the Codex quota-release ledger into
+        // `<workspace>/.loom` when neither the shared accounts root nor the
+        // home directory resolves. In a consumer repo whose managed .gitignore
+        // block predates its rule it is untracked dirt that wedges this gate
+        // "dirty", and that the bash mirror's `--quarantine` stashed — the
+        // evidence that a plan-exhaustion hold was already released. Pinned
+        // literally in BOTH tables, as #15479's files are above, so deleting
+        // the entry from `DAEMON_RUNTIME_PATTERNS` cannot retire the coverage.
+        let ledger = ".loom/codex-quota-releases.json";
+        assert!(loom_owned(ledger), "{ledger} must stay in LOOM_OWNED_PREFIXES (#17110)");
+        let bash = bash_owned_prefixes();
+        assert!(
+            bash.contains(ledger),
+            "{ledger} is missing from defaults/scripts/check-main-clean.sh's LOOM_OWNED_PREFIXES \
+             — the backstop exits 3 on the ledger and --quarantine stashes it (#17110); parsed \
+             {bash:?}"
+        );
+        // An exact-path entry: a sibling that merely extends the ledger's name
+        // is not Loom state and stays visible as contamination.
+        for p in [
+            ".loom/codex-quota-releases-old.json",
+            ".loom/nested/codex-quota-releases.json",
+        ] {
+            assert!(!loom_owned(p), "{p} must not match the ledger entry by its name prefix");
         }
     }
 

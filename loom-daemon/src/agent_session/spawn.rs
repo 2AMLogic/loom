@@ -183,50 +183,56 @@ impl SpawnOptions {
 // Validation helpers
 // ---------------------------------------------------------------------------
 
-/// Whether a role definition exists under `.loom/roles/` or
-/// `.claude/commands/loom/`. Symlinked role files count (Loom installs
-/// `.loom/roles` as a symlink in this repo).
+/// Whether a role definition exists: under `.loom-project/roles/` or
+/// `.loom/roles/` (consumer-owned first, issue #16396), or under
+/// `.claude/commands/loom/`. Only existing files count: a dangling symlink
+/// does not validate.
 pub fn validate_role(role: &str, repo_root: &Path) -> bool {
-    let loom_role = repo_root
-        .join(".loom")
-        .join("roles")
-        .join(format!("{role}.md"));
-    if loom_role.is_file() || loom_role.symlink_metadata().is_ok() {
+    let file = format!("{role}.md");
+    if crate::runtime_admission::role_file_candidates(repo_root, &file)
+        .into_iter()
+        .any(|p| p.is_file())
+    {
         return true;
     }
     let command_role = repo_root
         .join(".claude")
         .join("commands")
         .join("loom")
-        .join(format!("{role}.md"));
+        .join(&file);
     if command_role.is_file() {
         return true;
     }
 
     log_error(format!("Role not found: {role}"));
-    log_info(format!("Expected at: {}/.loom/roles/{role}.md", repo_root.display()));
-    log_info(format!("         or: {}/.claude/commands/loom/{role}.md", repo_root.display()));
+    log_info(format!("Expected at: {}/.loom-project/roles/{file}", repo_root.display()));
+    log_info(format!("         or: {}/.loom/roles/{file}", repo_root.display()));
+    log_info(format!("         or: {}/.claude/commands/loom/{file}", repo_root.display()));
     log_info("");
     log_info("Available roles:");
-    let roles_dir = repo_root.join(".loom").join("roles");
-    if let Ok(entries) = std::fs::read_dir(&roles_dir) {
-        let mut names: Vec<String> = entries
-            .flatten()
-            .filter_map(|e| {
-                let path = e.path();
-                if path.extension().and_then(|s| s.to_str()) != Some("md") {
-                    return None;
-                }
-                let stem = path.file_stem()?.to_string_lossy().to_string();
-                if stem == "README" {
-                    return None;
-                }
-                Some(stem)
-            })
-            .collect();
-        names.sort();
-        for name in names {
-            log_info(format!("  - {name}"));
+    for roles_dir in [
+        repo_root.join(".loom-project").join("roles"),
+        repo_root.join(".loom").join("roles"),
+    ] {
+        if let Ok(entries) = std::fs::read_dir(&roles_dir) {
+            let mut names: Vec<String> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let path = e.path();
+                    if path.extension().and_then(|s| s.to_str()) != Some("md") {
+                        return None;
+                    }
+                    let stem = path.file_stem()?.to_string_lossy().to_string();
+                    if stem == "README" {
+                        return None;
+                    }
+                    Some(stem)
+                })
+                .collect();
+            names.sort();
+            for name in names {
+                log_info(format!("  - {name}"));
+            }
         }
     }
     false
@@ -1036,6 +1042,42 @@ mod tests {
         std::fs::write(&target, "role").unwrap();
         std::os::unix::fs::symlink(&target, root.join(".loom/roles/curator.md")).unwrap();
         assert!(validate_role("curator", &root));
+    }
+
+    /// #16396: a custom role resolves from the consumer-owned
+    /// `.loom-project/roles/` while `.loom/roles` is a symlink to a read-only
+    /// directory that does not carry it — the linked-install layout of epic
+    /// #16387, in which the managed directory cannot hold the repo's file.
+    #[cfg(unix)]
+    #[test]
+    fn test_validate_role_in_project_roles_while_loom_roles_is_a_readonly_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = repo(&tmp);
+        let install = tmp.path().join("link-root/roles");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::write(install.join("builder.md"), "shipped role").unwrap();
+        let mut perms = std::fs::metadata(&install).unwrap().permissions();
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o555);
+        std::fs::set_permissions(&install, perms).unwrap();
+        std::fs::remove_dir_all(root.join(".loom/roles")).unwrap();
+        std::os::unix::fs::symlink(&install, root.join(".loom/roles")).unwrap();
+
+        // The managed directory does not carry it: the role is unknown.
+        assert!(!validate_role("my-role", &root));
+
+        let project_roles = root.join(".loom-project").join("roles");
+        std::fs::create_dir_all(&project_roles).unwrap();
+        std::fs::write(project_roles.join("my-role.md"), "custom role").unwrap();
+
+        assert!(validate_role("my-role", &root));
+        // A shipped role still resolves through the link.
+        assert!(validate_role("builder", &root));
+
+        // Restore write access so TempDir's cleanup can remove the tree.
+        let mut perms = std::fs::metadata(&install).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&install, perms).unwrap();
     }
 
     #[test]

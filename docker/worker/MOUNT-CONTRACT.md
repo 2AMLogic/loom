@@ -96,16 +96,21 @@ normal daemon dispatch and Codex capability admission follow in #8786/#8787.
   inside the container (exactly the repository's own canonical mirror path,
   never a second entry, a symlink, an indirect mirror or a writable mount),
   and a clone with no alternate — the shape every seat had before #14680 —
-  stays supported and admitted. Opting in is one-way per seat: once a
-  clone borrows, a recreation without the bind (flag
-  `accounts.session.objectMirrors` off) is refused fail-closed at
-  preparation — "workspace must own a real clone and private Git objects;
-  its object alternate is not authorized for this session (a clone that
-  already borrows needs its mirror bind back: restore the
-  mirror, or re-enable accounts.session.objectMirrors)" — and the supported
-  remedies are restoring the mirror / re-enabling the flag, or discarding
-  that seat's clone and re-cloning; no supported path un-borrows a live
-  clone.
+  stays supported and admitted. A clone that borrows its own canonical
+  mirror and is prepared without the bind (flag
+  `accounts.session.objectMirrors` off, or a seat recreated without it) is
+  made self-owned at preparation (#17459): origin's objects are restored
+  through the clone's verified route, including objects from advertised pull
+  request refs. Before removing the alternate, recovery checks local refs,
+  the stash stack, and each worktree's HEAD, index, and pending Git state.
+  The clone keeps borrowing if a registered worktree is offline, Git operation
+  state cannot be verified, or origin cannot supply a required object. Any other
+  alternate — another repository's mirror, a second
+  entry, an arbitrary path — is refused fail-closed at preparation —
+  "workspace must own a real clone and private Git objects; its object
+  alternate is not authorized for this session (a clone that already
+  borrows needs its mirror bind back: restore the mirror, or re-enable
+  accounts.session.objectMirrors)".
 - The volume MUST use Docker's ordinary `local` driver without driver options
   (a named bind-backed volume is not isolation). Actual mounts, volume ownership,
   peer attachments and containment settings are verified on every reuse/job.

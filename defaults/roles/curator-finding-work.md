@@ -1,0 +1,1 @@
+../.claude/commands/loom/curator-finding-work.md

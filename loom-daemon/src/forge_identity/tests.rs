@@ -360,7 +360,6 @@ fn only_reviewed_read_paths_request_reader_credentials() {
         // W4-B: the one routing step `read_credential` now wraps.
         "forge_identity/route.rs",
         "forge_etag_store.rs", // issue listings + cached views (GET, conditional)
-        "ci_telemetry/api.rs", // repos/<o>/<r>/actions/... GETs
         "fleet_store/gh.rs",   // fleet-config: commit/tree/blob GETs (`--method GET`)
         // #9872: the `GhInvocation` choke point. Only `AccessIntent::Read` +
         // `Captured` + an explicit repo target, never `.writer_identity()`

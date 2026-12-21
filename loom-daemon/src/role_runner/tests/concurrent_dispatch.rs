@@ -600,7 +600,7 @@ fn row(number: u32, is_pr: bool, labels: &[&str]) -> crate::forge_listing::RestI
         author: None,
         author_association: None,
         is_pull_request: is_pr,
-        comments: 0,
+        comments: Some(0),
         open_sub_issues: None,
         labels_at: None,
         draft: false,
@@ -1161,6 +1161,19 @@ fn a_capped_pr_with_no_hold_record_skips_the_doctor_queue_read() {
     // record a human edited away).
     let bare = row(2, true, &["loom:changes-requested", "loom:blocked"]);
     assert_eq!(round_trip_role(label, &[bare]), Some(crate::pr_planning::PrRole::Doctor));
+    // #17037: a park record newer than the hold supersedes it. Doctor's queue
+    // never serves the PR, so it costs no queue read either.
+    let superseded = with_body(format!(
+        "{}\n{}",
+        record(CRITICAL_FILE_HOLD_REASON),
+        crate::park_record::render_park(
+            &[],
+            Some("human"),
+            Some("2026-12-05T04:27:21Z"),
+            Some("parked until after the Run 3 GDS")
+        )
+    ));
+    assert_eq!(round_trip_role(label, std::slice::from_ref(&superseded)), None);
     assert_eq!(
         round_trip_role(label, &[capped, held]),
         Some(crate::pr_planning::PrRole::Doctor)
@@ -1323,7 +1336,7 @@ fn quiet_champion_and_guide_still_run_periodic_full_passes() {
                 // and a stale claim. Only the full pass reads their verdict and
                 // label history to distinguish them from ordinary targeted work.
                 let mut approved = row(1, false, &["loom:curated"]);
-                approved.comments = 1;
+                approved.comments = Some(1);
                 let stale = row(2, false, &["loom:evaluating"]);
                 Ok([("loom:curated", approved), ("loom:evaluating", stale)]
                     .into_iter()

@@ -37,6 +37,8 @@ use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
 
+use crate::tokens_pool::rng::Rng;
+
 /// The "important" label.
 pub const IMPORTANT_LABEL: &str = "loom:important";
 /// The "very important" label (capped: [`VERY_IMPORTANT_CAP`]).
@@ -274,25 +276,22 @@ pub struct WorkspaceDraw {
     pub picked: String,
 }
 
-/// A small seedable PRNG (`SplitMix64`): deterministic across platforms, no
+/// A small seedable PRNG: a thin wrapper over [`Rng`] (`SplitMix64`), so the
+/// step lives in one place (#16819). Deterministic across platforms, no
 /// dependency, plenty for a weighted pick.
 #[derive(Debug, Clone)]
-pub struct PickRng(u64);
+pub struct PickRng(Rng);
 
 impl PickRng {
     /// An RNG whose sequence is fixed by `seed`.
     #[must_use]
     pub const fn from_seed(seed: u64) -> Self {
-        Self(seed)
+        Self(Rng::seeded(seed))
     }
 
     /// The next 64 random bits.
     pub fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        self.0.next_u64()
     }
 
     /// A value in `0..bound` (`bound` > 0).

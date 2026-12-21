@@ -289,6 +289,14 @@ impl ParkRecordCli {
     pub fn reaches_forge(&self) -> bool {
         self.command.reaches_forge()
     }
+
+    /// Whether this invocation edits an existing issue or PR's marker record:
+    /// the one write the fleet route carries through the scoped broker
+    /// (#14464). A preview reads but never edits.
+    #[must_use]
+    pub fn edits_marker(&self) -> bool {
+        self.command.edits_marker()
+    }
 }
 
 /// Run the park-record action through the one shared handler.
@@ -297,7 +305,7 @@ impl ParkRecordCli {
 /// Whatever the handler returns; most actions exit the process themselves with
 /// their documented exit codes.
 pub fn handle_park_record_command(cli: ParkRecordCli) -> Result<()> {
-    let writer = WorkflowWriter::for_tools(cli.reaches_forge())?;
+    let writer = WorkflowWriter::for_tools(cli.reaches_forge(), cli.edits_marker())?;
     cli.command.run(writer)
 }
 
@@ -315,6 +323,19 @@ impl ParkRecordCommand {
             ParkRecordCommand::Apply(_) => true,
             // `--file` composes against a local body: the forge is never read.
             ParkRecordCommand::Retract(args) => args.file.is_none(),
+        }
+    }
+
+    /// See [`ParkRecordCli::edits_marker`].
+    pub(crate) fn edits_marker(&self) -> bool {
+        match self {
+            ParkRecordCommand::Apply(args) => !args.dry_run,
+            ParkRecordCommand::Retract(args) => args.file.is_none() && !args.dry_run,
+            ParkRecordCommand::Render(_)
+            | ParkRecordCommand::Parse(_)
+            | ParkRecordCommand::Released(_)
+            | ParkRecordCommand::Decision(_)
+            | ParkRecordCommand::GuideConflictRoute(_) => false,
         }
     }
 

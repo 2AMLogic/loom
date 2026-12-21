@@ -72,8 +72,9 @@ fn pinned(path: &str, pins: &[String]) -> bool {
     })
 }
 
-/// Every destination the embedded payload ships a file at. `None` when the
-/// payload cannot be staged: nothing is then owned beyond `installed_files`.
+/// Destinations the embedded payload ships and owns outright. A settings or
+/// labels file that Loom merges with repo content stays under repo control.
+/// `None` when the payload cannot be staged.
 fn shipped() -> Option<&'static BTreeSet<String>> {
     static SHIPPED: OnceLock<Option<BTreeSet<String>>> = OnceLock::new();
     SHIPPED
@@ -89,7 +90,14 @@ fn shipped() -> Option<&'static BTreeSet<String>> {
                 std::fs::write(file, "").ok()?;
             }
             let diff = materialize_with(&payload, dest.path()).ok()?;
-            Some(diff.added.iter().chain(&diff.changed).cloned().collect())
+            Some(
+                diff.added
+                    .iter()
+                    .chain(&diff.changed)
+                    .filter(|p| crate::init::payload::surfaces::records_ownership(p))
+                    .cloned()
+                    .collect(),
+            )
         })
         .as_ref()
 }
@@ -189,6 +197,8 @@ mod tests {
             ".agents/skills/loom-custom/SKILL.md",
             ".loom/config.json",
             ".claude/settings.json",
+            ".agents/hooks.json",
+            ".github/labels.yml",
             ".github/workflows/ci.yml",
             "CLAUDE.md",
             "src/lib.rs",

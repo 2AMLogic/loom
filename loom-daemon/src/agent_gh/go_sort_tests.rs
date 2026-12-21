@@ -23,21 +23,11 @@
 
 #![allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 
+use crate::tokens_pool::rng::Rng;
+
 use super::sort_slice;
 
 const DIGESTS: &str = include_str!("fixtures/pr_checks/go_sort_digests.txt");
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-}
 
 #[derive(Clone, Copy)]
 struct El {
@@ -48,8 +38,8 @@ struct El {
 }
 
 fn gen(c: u64) -> (u64, Vec<El>) {
-    let mut r = Rng(c);
-    let len = r.next() % 130;
+    let mut r = Rng::seeded(c);
+    let len = r.next_u64() % 130;
     let kind = c % 4;
     let mut v = Vec::new();
     for i in 0..len {
@@ -61,20 +51,20 @@ fn gen(c: u64) -> (u64, Vec<El>) {
         };
         match kind {
             0 => {
-                e.b = r.next() % 5;
-                e.n = r.next() % 8;
-                e.l = r.next() % 3;
+                e.b = r.next_u64() % 5;
+                e.n = r.next_u64() % 8;
+                e.l = r.next_u64() % 3;
             }
-            1 => e.n = r.next() % 4,
+            1 => e.n = r.next_u64() % 4,
             2 => e.n = i,
             _ => e.n = (len - i) / 2,
         }
         v.push(e);
     }
     if kind == 2 {
-        let mut s = r.next() % 6;
+        let mut s = r.next_u64() % 6;
         while s > 0 && len > 1 {
-            let (a, b) = ((r.next() % len) as usize, (r.next() % len) as usize);
+            let (a, b) = ((r.next_u64() % len) as usize, (r.next_u64() % len) as usize);
             v.swap(a, b);
             s -= 1;
         }

@@ -8,13 +8,13 @@
 # surface, never a dispatch mechanism).
 #
 # What this layer adds ON TOP OF loom-worker, and nothing else:
-#   1. OpenAI Codex CLI (npm package @openai/codex), version-verified at
-#      build time against the runtime-adapter floor — codex >= 0.146.0, see
-#      .loom/docs/runtime-adapters.md. The base image ships no Node/npm (see
-#      docker/worker/README.md "What this image deliberately does NOT
-#      include"), so Node is installed here too — a genuine transitive
-#      dependency of "add Codex CLI" (npm is Codex's only distribution
-#      channel), not toolchain scope creep.
+#   1. OpenAI Codex CLI (native standalone package via OpenAI's official
+#      release-verified `install.sh` — no Node.js / npm required),
+#      version-verified at build time against both the pinned `CODEX_VERSION`
+#      and the runtime-adapter floor — codex >= 0.146.0, see
+#      .loom/docs/runtime-adapters.md. Unpacked under `/home/loom/.codex`
+#      (outside the `/home/loom/.codex-profile` mount point) with symlinks in
+#      `/home/loom/.local/bin`.
 #   2. A long-lived tmux-server entrypoint: `tini` (a real, zombie-reaping
 #      init) is PID 1, and its one child starts a detached tmux session and
 #      then blocks forever. `docker exec <container> codex exec …` delivers
@@ -54,35 +54,12 @@ ARG DEBIAN_FRONTEND=noninteractive
 # test-image.sh, including the real-engine hook check, against the new CLI. CODEX_MIN_VERSION is the
 # runtime-adapter floor this build enforces regardless of which version is
 # pinned above it; bump both deliberately together when the floor moves.
-ARG CODEX_VERSION=0.173.0
+ARG CODEX_VERSION=0.179.0
 ARG CODEX_MIN_VERSION=0.146.0
-
-# Node.js LTS release, pinned + checksum-verified below — Codex CLI's only
-# distribution channel is npm, and npm needs a Node runtime. Deliberately NOT
-# `apt-get install nodejs npm`: Ubuntu 26.04's `npm` package pulls in its
-# entire Debian-packaged build-from-source dependency chain (eslint, webpack,
-# babel, and ~370 `node-*` library packages) to satisfy its own postinst,
-# ballooning this layer by ~750 MB for tooling this image never uses — figures
-# re-measured on 26.04 (2026-11-30); the ~150 / 600+ MB quoted before was a
-# stale 24.04-era count (24.04 shows the same ~370 today), not a 26.04
-# regression. The official upstream tarball bundles `node` + `npm` + `npx`
-# together with none of that, at a fraction of the size.
-#
-# Multi-arch (#7388): `TARGETARCH` is set automatically by `docker buildx`
-# (amd64/arm64 — Docker's own naming) and does NOT match Node's own tarball
-# naming (x64/arm64), so it is mapped below rather than interpolated
-# directly. Both checksums are the real, published `SHASUMS256.txt` entries
-# for this exact NODE_VERSION — verified against
-# https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt at pin time, not
-# fabricated.
-ARG TARGETARCH
-ARG NODE_VERSION=24.22.1
-ARG NODE_SHA256_AMD64=6c172a9ab6718f7b801fb5a7bd486af2ee5e32758086a04b84fcce2aa77095e6
-ARG NODE_SHA256_ARM64=dbabf7a1cbf947e6059ffad2c27b80041db97dea1e553b62afdee7f13fca336e
 
 USER root
 
-# --- Node.js (tarball, checksum-verified) + tini ---------------------------
+# --- tini + safe.directory ------------------------------------------------
 # tini: a minimal, well-tested init (~750 lines of C) that becomes this
 # image's PID 1 below — it forwards signals and reaps every zombie
 # reparented to it (including anything a `docker exec`'d command leaves
@@ -99,18 +76,7 @@ RUN apt-get update -qq \
     && apt-get install -y --no-install-recommends tini \
     && git config --system --add safe.directory '*' \
     && apt-get clean \
-    && rm -rf /var/lib/apt/lists/* \
-    && case "${TARGETARCH}" in \
-         amd64) NODE_ARCH=x64; NODE_SHA256="${NODE_SHA256_AMD64}" ;; \
-         arm64) NODE_ARCH=arm64; NODE_SHA256="${NODE_SHA256_ARM64}" ;; \
-         *) echo "FATAL: unsupported TARGETARCH '${TARGETARCH}' — no Node.js tarball mapping" >&2; exit 1 ;; \
-       esac \
-    && curl -fsSL --retry 5 --retry-all-errors -o /tmp/node.tar.xz \
-         "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" \
-    && echo "${NODE_SHA256}  /tmp/node.tar.xz" | sha256sum -c - \
-    && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
-    && rm -f /tmp/node.tar.xz \
-    && node --version && npm --version
+    && rm -rf /var/lib/apt/lists/*
 
 # --- uv (Python project runner) ---------------------------------------
 # python3 and git are already in loom-worker; uv is the missing piece for a
@@ -133,34 +99,73 @@ ENV UV_CACHE_DIR=/tmp/loom-uv-cache
 USER loom
 WORKDIR /home/loom
 
-# npm's default global prefix (/usr/local, owned by root above) would make a
-# `-g` install fail as a non-root user; a user-owned prefix keeps the same
-# "no root-owned runtime artifact" posture the base image's Claude Code CLI
-# install already follows.
-ENV NPM_CONFIG_PREFIX=/home/loom/.npm-global
-ENV PATH="/home/loom/.npm-global/bin:${PATH}"
+ENV PATH="/home/loom/.local/bin:${PATH}"
 
-# --- OpenAI Codex CLI -------------------------------------------------
-# Installs the pinned version, then asserts BOTH that the binary runs at all
-# and that its reported version meets the runtime-adapter floor — a pin bump
-# that accidentally regresses below the floor fails this build loudly rather
-# than shipping an image `spawn-codex.sh` would reject at dispatch time.
-# `npm cache clean` + removing ~/.npm: the CLI's own installed package
-# (native platform binary bundled as an optionalDependency) is a genuine
-# ~300MB, but npm additionally leaves a ~130MB download cache behind in
-# ~/.npm that serves no purpose in a built image — dropped in this same
-# layer so it never lands in a shipped layer at all.
-RUN npm install -g "@openai/codex@${CODEX_VERSION}" \
-    && CODEX_VERSION_OUTPUT="$(codex --version)" \
-    && echo "Installed: ${CODEX_VERSION_OUTPUT}" \
-    && CODEX_ACTUAL="$(echo "${CODEX_VERSION_OUTPUT}" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)" \
-    && LOWEST="$(printf '%s\n%s\n' "${CODEX_MIN_VERSION}" "${CODEX_ACTUAL}" | sort -V | head -1)" \
-    && npm cache clean --force \
-    && rm -rf /home/loom/.npm \
-    && if [ "${LOWEST}" != "${CODEX_MIN_VERSION}" ]; then \
-         echo "FATAL: codex ${CODEX_ACTUAL} is below the ${CODEX_MIN_VERSION} floor (.loom/docs/runtime-adapters.md)" >&2; \
-         exit 1; \
-       fi
+# --- OpenAI Codex CLI (native standalone installer, #17393) ---------------
+# Fetches the version-matched `install.sh` and its published SHA-256 digest
+# from `releases.openai.com/codex` (falling back to GitHub Releases
+# `openai/codex` `rust-v*`), verifies the installer digest, and runs it with
+# `CODEX_HOME=/home/loom/.codex` BEFORE `ENV CODEX_HOME=/home/loom/.codex-profile`
+# is set below so `packages/standalone` lives on the immutable container
+# rootfs and is never shadowed when a per-account profile volume binds over
+# `/home/loom/.codex-profile`. `install.sh` itself verifies the downloaded
+# platform archive against `codex-package_SHA256SUMS` and the release digest.
+# A checksum mismatch is fatal even when a fallback source is available.
+RUN set -euo pipefail; \
+    DOWNLOAD_DIR="$(mktemp -d)"; \
+    trap 'rm -rf -- "$DOWNLOAD_DIR"' EXIT; \
+    RELEASE_JSON="${DOWNLOAD_DIR}/release.json"; \
+    INSTALL_SCRIPT="${DOWNLOAD_DIR}/install.sh"; \
+    CURL=(curl -fsSL --retry 5 --retry-all-errors --retry-max-time 60 --connect-timeout 30 --max-time 60); \
+    fetch_codex_installer() { \
+      local asset url digest; \
+      "${CURL[@]}" --output "${RELEASE_JSON}" "$1" || return; \
+      asset="$(jq -ers 'select(length == 1) | .[0] \
+        | first(.assets[] | select(.name == "install.sh")) \
+        | select((.browser_download_url | strings | test("^https://[^[:space:][:cntrl:]]+\\z")) \
+          and (.digest | strings | test("^sha256:[0-9a-fA-F]{64}\\z"))) \
+        | [.browser_download_url, .digest] | @tsv' "${RELEASE_JSON}")" || { \
+          echo "No install.sh asset with a published SHA-256 in $1" >&2; \
+          return 1; \
+        }; \
+      IFS=$'\t' read -r url digest <<< "$asset"; \
+      "${CURL[@]}" --output "${INSTALL_SCRIPT}" "$url" || return; \
+      INSTALL_SHA256="${digest#sha256:}"; \
+    }; \
+    if ! fetch_codex_installer "https://releases.openai.com/codex/releases/${CODEX_VERSION}/release.json" \
+      && ! fetch_codex_installer "https://api.github.com/repos/openai/codex/releases/tags/rust-v${CODEX_VERSION}"; then \
+      echo "FATAL: could not download Codex ${CODEX_VERSION} install.sh from OpenAI or GitHub" >&2; \
+      exit 1; \
+    fi; \
+    printf '%s  %s\n' "${INSTALL_SHA256}" "${INSTALL_SCRIPT}" | sha256sum -c -; \
+    CODEX_NON_INTERACTIVE=1 \
+      CODEX_HOME=/home/loom/.codex \
+      CODEX_INSTALL_DIR=/home/loom/.local/bin \
+      sh "${INSTALL_SCRIPT}" --release "${CODEX_VERSION}"; \
+    if [ -x /home/loom/.codex/packages/standalone/current/bin/codex-code-mode-host ] \
+         && [ ! -e /home/loom/.local/bin/codex-code-mode-host ]; then \
+      ln -s /home/loom/.codex/packages/standalone/current/bin/codex-code-mode-host \
+        /home/loom/.local/bin/codex-code-mode-host; \
+    fi; \
+    test -x /home/loom/.local/bin/codex; \
+    test -x /home/loom/.local/bin/codex-code-mode-host; \
+    CODEX_VERSION_OUTPUT="$(codex --version)"; \
+    echo "Installed: ${CODEX_VERSION_OUTPUT}"; \
+    CODEX_VERSION_RE='^codex-cli ([0-9]+\.[0-9]+\.[0-9]+)$'; \
+    if [[ ! "${CODEX_VERSION_OUTPUT}" =~ ${CODEX_VERSION_RE} ]]; then \
+      echo "FATAL: unrecognized codex --version output: ${CODEX_VERSION_OUTPUT}" >&2; \
+      exit 1; \
+    fi; \
+    CODEX_ACTUAL="${BASH_REMATCH[1]}"; \
+    if [ "${CODEX_ACTUAL}" != "${CODEX_VERSION}" ]; then \
+      echo "FATAL: codex ${CODEX_ACTUAL} != pinned ${CODEX_VERSION}" >&2; \
+      exit 1; \
+    fi; \
+    LOWEST="$(printf '%s\n%s\n' "${CODEX_MIN_VERSION}" "${CODEX_ACTUAL}" | sort -V | head -1)"; \
+    if [ "${LOWEST}" != "${CODEX_MIN_VERSION}" ]; then \
+      echo "FATAL: codex ${CODEX_ACTUAL} is below the ${CODEX_MIN_VERSION} floor (.loom/docs/runtime-adapters.md)" >&2; \
+      exit 1; \
+    fi
 
 # --- Private-session control bundle (issue #8839) ----------------------
 # The image-owned half of the `loom-private-control-v1` boundary: every guard
@@ -215,7 +220,7 @@ COPY defaults/scripts/provision-codex-hooks.sh /opt/loom/private-control/scripts
 # records the OBSERVED version, never the build argument, so a bumped pin
 # cannot claim compatibility it did not demonstrate. Fails the build if the
 # CLI is missing, below the schema floor, or if any declared asset is absent.
-RUN PATH="/home/loom/.npm-global/bin:${PATH}" \
+RUN PATH="/home/loom/.local/bin:${PATH}" \
       loom-daemon private-workspace seal-control --root /opt/loom/private-control \
     && chown -R root:root /opt/loom/private-control \
     && chmod -R a-w /opt/loom/private-control \

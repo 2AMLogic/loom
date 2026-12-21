@@ -12,6 +12,7 @@
 
 /// SplitMix64 — a small, fast, well-distributed generator good enough for
 /// shuffles and tie-breaking. <https://prng.di.unimi.it/splitmix64.c>
+#[derive(Debug, Clone)]
 pub struct Rng {
     state: u64,
 }
@@ -19,7 +20,7 @@ pub struct Rng {
 impl Rng {
     /// Seed deterministically (for reproducible tests).
     #[must_use]
-    pub fn seeded(seed: u64) -> Self {
+    pub const fn seeded(seed: u64) -> Self {
         Self { state: seed }
     }
 

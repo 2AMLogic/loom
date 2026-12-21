@@ -56,6 +56,7 @@ impl Forge for Fixture {
             park_body: self.park.clone(),
             trusted: self.trusted.clone(),
             can_act: self.owner == (mode == Mode::Doctor),
+            thrash_heads: champion_hold::review_thrash::DEFAULT_HEADS,
         })
     }
 
@@ -137,6 +138,44 @@ fn verified_held_repairs_take_the_existing_judge_queue_with_the_hold_intact() {
     }
 }
 
+/// #17167: a held approval whose last five reviewed heads each drew a
+/// blocking verdict is not routed back to Judge — the thrash bound stops
+/// Doctor here as the cycle cap does, with no cap record on the thread. The
+/// approval and the hold stay as they are.
+#[test]
+fn a_thrashing_held_repair_is_not_routed_back_to_judge() {
+    let rejected = |at: usize, head: String| {
+        json!({"id": at, "body": format!(
+            "<!-- loom:verdict-sha sha={head} verdict=changes-requested -->"
+        )})
+    };
+    let blocked = |at: usize, head: &str| {
+        json!({"id": at, "body": format!(
+            "<!-- RATIFY-KEY: ee verdict=request-changes block=o/r#7 sha={head} reviewer=ee \
+             date=2026-12-06T00:00:00Z -->"
+        )})
+    };
+    let thread = || {
+        let mut forge = Fixture::new(HoldKind::Ratification);
+        let mut prior: Vec<Value> = (0..3).map(|n| rejected(n, format!("{n:040x}"))).collect();
+        prior.append(&mut forge.trusted);
+        forge.trusted = prior;
+        forge
+    };
+    // Three rejected heads, the approved head A and a rejected current head
+    // B: A is clear, so no streak, and the repair routes.
+    let mut forge = thread();
+    forge.trusted.push(blocked(10, B));
+    assert_eq!(route(&mut forge, Mode::Doctor, B), Outcome::Requeued);
+    // The ee key rejected A too: five reviewed heads, each blocked.
+    let mut forge = thread();
+    forge.trusted.push(blocked(10, A));
+    forge.trusted.push(blocked(11, B));
+    assert_eq!(route(&mut forge, Mode::Doctor, B), Outcome::Ineligible);
+    assert!(forge.writes.is_empty());
+    assert_eq!(forge.labels, [APPROVED, BLOCKED, CLAIM]);
+}
+
 #[test]
 fn retry_after_the_queue_add_uses_the_same_intent_and_never_acts_with_a_peer() {
     let mut forge = Fixture::new(HoldKind::CriticalFile);
@@ -153,6 +192,53 @@ fn retry_after_the_queue_add_uses_the_same_intent_and_never_acts_with_a_peer() {
     assert_eq!(route(&mut forge, Mode::Recover, B), Outcome::Ineligible);
     assert_eq!(forge.writes, ["intent", "+loom:review-requested", "-loom:pr"]);
     assert_eq!(forge.labels, [BLOCKED, QUEUE]);
+}
+
+#[test]
+fn pending_ratification_handoff_keeps_the_approved_head_for_doctor_and_recovery() {
+    for mode in [Mode::Doctor, Mode::Recover] {
+        let mut forge = Fixture::new(HoldKind::Ratification);
+        let hold = champion_hold::ratification::HOLD_MARKER;
+        forge.trusted[1]["body"] = json!(format!(
+            "{hold}\n<!-- champion:hold-state head={A} -->\n<!-- champion:ratification-doctor-pending -->"
+        ));
+        if mode == Mode::Recover {
+            // Recovery resumes the intent recorded before the live Doctor stopped.
+            forge.idle = false;
+            assert_eq!(route(&mut forge, Mode::Doctor, B), Outcome::Interrupted);
+            assert_eq!(forge.writes, ["intent"]);
+            forge.idle = true;
+            forge.owner = false;
+            forge.labels.retain(|label| label != CLAIM);
+        }
+        assert_eq!(route(&mut forge, mode, B), Outcome::Requeued, "{mode:?}");
+        assert_eq!(forge.confirmed, [B]);
+        assert_eq!(forge.labels, [BLOCKED, QUEUE]);
+    }
+}
+
+#[test]
+fn recovery_honors_the_recorded_repair_after_a_late_key_review() {
+    for kind in [
+        HoldKind::CriticalFile,
+        HoldKind::MergeRisk,
+        HoldKind::Ratification,
+    ] {
+        let mut forge = Fixture::new(kind);
+        // Interrupt just after Doctor records its verified A-to-B handback.
+        forge.idle = false;
+        assert_eq!(route(&mut forge, Mode::Doctor, B), Outcome::Interrupted);
+        assert_eq!(forge.writes, ["intent"]);
+        forge.trusted.push(json!({"id":4,"body":format!(
+            "<!-- RATIFY-KEY: market verdict=competitive block=o/r#7 sha={A} reviewer=market date=2026-12-03 -->"
+        )}));
+        forge.idle = true;
+        forge.owner = false;
+        forge.labels.retain(|label| label != CLAIM);
+        assert_eq!(route(&mut forge, Mode::Recover, B), Outcome::Requeued, "{kind:?}");
+        assert_eq!(forge.confirmed, [B]);
+        assert_eq!(forge.labels, [BLOCKED, QUEUE]);
+    }
 }
 
 #[test]

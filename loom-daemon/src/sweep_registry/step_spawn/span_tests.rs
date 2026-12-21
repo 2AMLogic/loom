@@ -38,6 +38,7 @@ fn close_of(end: StepEnd, line: Option<&StepOutcomeLine>) -> (String, TraceAttri
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -56,6 +57,7 @@ fn a_sized_steps_close_carries_its_story_points() {
             None,
             None,
             points,
+            None,
             None,
             None,
             None,
@@ -109,6 +111,7 @@ fn a_close_carries_the_runtime_that_ran_the_step() {
             &outcome,
             StepRole::Judge,
             runtime,
+            None,
             None,
             None,
             None,
@@ -221,7 +224,7 @@ fn a_steps_end_closes_its_sweep_span_with_the_real_outcome() {
     let journal = open_sweep_span(dir.path(), &id, pid);
     assert_eq!(journal.active().unwrap().len(), 1);
 
-    reg.end_step(&id, 12_253, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(0)));
+    reg.end_step(&id, 12_253, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(0)), None);
 
     assert!(journal.active().unwrap().is_empty(), "the step's end closed the span");
     let spans = drained(&journal);
@@ -250,7 +253,7 @@ fn a_sized_steps_end_closes_its_sweep_span_with_its_points() {
     reg.step_points.insert(id.clone(), 8);
     let journal = open_sweep_span(dir.path(), &id, pid);
 
-    reg.end_step(&id, 12_957, StepRole::Doctor, Utc::now(), StepEnd::Exited(Some(0)));
+    reg.end_step(&id, 12_957, StepRole::Doctor, Utc::now(), StepEnd::Exited(Some(0)), None);
 
     let spans = drained(&journal);
     assert_eq!(spans.len(), 1);
@@ -266,7 +269,7 @@ fn a_failed_step_closes_as_failure_with_its_class() {
     let id = insert_step(&mut reg, 12_254, StepRole::Builder, pid);
     let journal = open_sweep_span(dir.path(), &id, pid);
 
-    reg.end_step(&id, 12_254, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(2)));
+    reg.end_step(&id, 12_254, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(2)), None);
 
     let spans = drained(&journal);
     assert_eq!(spans.len(), 1);
@@ -286,7 +289,7 @@ fn a_step_a_roll_stopped_closes_as_interrupted_by_roll() {
     let journal = open_sweep_span(dir.path(), &id, pid);
     note_stopped(Some(pid), "item-12255", RollDisposition::Paused);
 
-    reg.end_step(&id, 12_255, StepRole::Doctor, Utc::now(), StepEnd::Cancelled);
+    reg.end_step(&id, 12_255, StepRole::Doctor, Utc::now(), StepEnd::Cancelled, None);
 
     let spans = drained(&journal);
     assert_eq!(spans.len(), 1);
@@ -316,6 +319,99 @@ fn open_step_with_attempt(root: &Path, sweep_id: &str, pid: u32, role: &str) -> 
     Journal::for_context(&TraceStore::new(root).path(root, sweep_id))
 }
 
+/// Both recovery paths must bind the persisted handle to the exact launch,
+/// even though a reconstructed registry has no in-memory session ledger.
+#[test]
+#[serial_test::serial]
+fn reconstruct_preserves_claude_session_on_step_attempt_and_run() {
+    use crate::observability::lifecycle::role_session::{SESSION_ID, SESSION_STORE, SPAN_MARKER};
+    use crate::sweep_registry::resume_handle::ResumeHandle;
+
+    const ID: &str = "823a1f28-c723-4ee6-9524-1295b54dc71d";
+    for role in [StepRole::Doctor, StepRole::Curator] {
+        for live_at_restart in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let (mut registry, _) = fixture_registry(root);
+            traced(root);
+            let _config = crate::env_test_support::EnvGuard::set("CLAUDE_CONFIG_DIR", root);
+            let projects = root.join("projects/test");
+            std::fs::create_dir_all(&projects).unwrap();
+            std::fs::write(projects.join(format!("{ID}.jsonl")), "").unwrap();
+
+            let mut child = Command::new("cat")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let item = 16652;
+            let sweep_id = format!("step-{role}-{item}-1");
+            let mut owner = LockOwner::new(item, child.id(), sweep_id.as_str());
+            owner.resume_handle = Some(ResumeHandle {
+                runtime: "claude".into(),
+                session_id: Some(ID.into()),
+                resume_count: 1,
+                ..Default::default()
+            });
+            let ns = if role.acts_on_pr() { "pr" } else { "issue" };
+            let lock = registry.config.locks_dir().join(format!("{ns}-{item}"));
+            std::fs::create_dir_all(&lock).unwrap();
+            std::fs::write(lock.join("owner.json"), serde_json::to_vec(&owner).unwrap()).unwrap();
+
+            let journal = open_step_with_attempt(root, &sweep_id, child.id(), role.role_name());
+            let attempt = journal
+                .active()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.record.name == SpanName::RoleAttempt)
+                .unwrap()
+                .record
+                .context;
+            let run = journal
+                .start(
+                    attempt.child(),
+                    Some(&attempt),
+                    SpanName::RuntimeRun,
+                    Utc::now(),
+                    lifecycle::attributes(&[("loom.runtime", "claude")]),
+                )
+                .unwrap();
+            let log = registry.compute_step_log_path(item, role);
+            std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+            let traceparent = run.record.context.traceparent();
+            let dispatch = format!(
+                "==== loom-daemon dispatch: t sweep_id={sweep_id} item={item} step={role} ====\n\
+                 {SPAN_MARKER}{traceparent}\n# LOOM_CLI_START runtime=claude\n"
+            );
+            std::fs::write(log, dispatch).unwrap();
+
+            if live_at_restart {
+                assert_eq!(registry.reconstruct().unwrap(), 1);
+            }
+            // wait() closes the child's stdin, allowing cat to exit.
+            assert!(child.wait().unwrap().success());
+            if live_at_restart {
+                assert_eq!(registry.reap_once(), 1);
+            } else {
+                assert_eq!(registry.reconstruct().unwrap(), 0);
+            }
+            assert!(!lock.exists());
+            let spans = drained(&journal);
+            for name in [SpanName::RuntimeRun, SpanName::RoleAttempt] {
+                let span = spans.iter().find(|s| s.name == name).unwrap();
+                assert_eq!(
+                    span.attributes.get(SESSION_ID).map(String::as_str),
+                    Some(ID),
+                    "{role} {name:?} live_at_restart={live_at_restart}"
+                );
+                assert_eq!(
+                    span.attributes.get(SESSION_STORE).map(String::as_str),
+                    Some("claude-projects")
+                );
+            }
+        }
+    }
+}
+
 /// #14407: a step-dispatched attempt on codex whose end was observed carries
 /// the step's result and runtime on its attempt and phase, not `exit_unobserved`.
 #[test]
@@ -329,7 +425,7 @@ fn a_steps_end_gives_its_attempt_and_phase_the_result_and_runtime() {
     let journal = open_step_with_attempt(dir.path(), &id, pid, "builder");
     assert_eq!(journal.active().unwrap().len(), 3);
 
-    reg.end_step(&id, 14_407, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(2)));
+    reg.end_step(&id, 14_407, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(2)), None);
 
     assert!(journal.active().unwrap().is_empty());
     let spans = drained(&journal);
@@ -360,7 +456,7 @@ fn an_observed_failure_class_does_not_require_a_known_runtime() {
     reg.entries.get_mut(&id).unwrap().runtime = "unknown".into();
     let journal = open_step_with_attempt(dir.path(), &id, pid, "judge");
 
-    reg.end_step(&id, 14_737, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(2)));
+    reg.end_step(&id, 14_737, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(2)), None);
 
     let spans = drained(&journal);
     let attempt = spans
@@ -389,7 +485,7 @@ fn an_unknown_runtime_is_not_stamped_and_a_roll_stopped_step_stays_unobserved() 
     let pid = dead_pid();
     let id = insert_step(&mut reg, 14_408, StepRole::Judge, pid);
     let journal = open_step_with_attempt(dir.path(), &id, pid, "judge");
-    reg.end_step(&id, 14_408, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(0)));
+    reg.end_step(&id, 14_408, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(0)), None);
     let spans = drained(&journal);
     let attempt = spans
         .iter()
@@ -404,7 +500,7 @@ fn an_unknown_runtime_is_not_stamped_and_a_roll_stopped_step_stays_unobserved() 
     reg.entries.get_mut(&id).unwrap().runtime = "codex".into();
     let journal = open_step_with_attempt(dir.path(), &id, pid, "doctor");
     note_stopped(Some(pid), "item-14409", RollDisposition::Paused);
-    reg.end_step(&id, 14_409, StepRole::Doctor, Utc::now(), StepEnd::Cancelled);
+    reg.end_step(&id, 14_409, StepRole::Doctor, Utc::now(), StepEnd::Cancelled, None);
     let spans = drained(&journal);
     for name in [SpanName::RoleAttempt, SpanName::Phase] {
         let s = spans.iter().find(|s| s.name == name).unwrap();
@@ -489,6 +585,7 @@ fn a_close_carries_the_pr_number_only_when_one_is_known() {
             None,
             None,
             None,
+            None,
         )
         .1
     };
@@ -515,6 +612,7 @@ fn a_builder_with_no_line_splits_by_whether_it_opened_a_pr() {
             None,
             None,
             pr,
+            None,
             None,
             None,
             None,
@@ -548,6 +646,7 @@ fn a_provider_exhausted_step_closes_as_provider_exhausted() {
             None,
             None,
             refused,
+            None,
             None,
             None,
             None,
@@ -709,7 +808,7 @@ mod failure_facts {
         let id = insert_unconfigured_step(&mut reg, ITEM, StepRole::Builder, pid);
         let journal = open_with_opencode_launch(dir.path(), &id, pid);
 
-        reg.end_step(&id, ITEM, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(1)));
+        reg.end_step(&id, ITEM, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(1)), None);
 
         let sweep = closed(&journal);
         assert_eq!(sweep.attributes["loom.result"], "failure");
@@ -752,7 +851,7 @@ mod failure_facts {
         reg.entries.get_mut(&id).unwrap().effort = Some("low".into());
         let journal = open_with_opencode_launch(dir.path(), &id, pid);
 
-        reg.end_step(&id, ITEM, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(1)));
+        reg.end_step(&id, ITEM, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(1)), None);
 
         let sweep = closed(&journal);
         assert_eq!(sweep.attributes[ARTIFACT_COMMITS_AHEAD], "2");
@@ -766,7 +865,14 @@ mod failure_facts {
         let judge_item = ITEM + 1;
         let judge = insert_step(&mut reg, judge_item, StepRole::Judge, pid);
         let journal = open_sweep_span(dir.path(), &judge, pid);
-        reg.end_step(&judge, judge_item, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(0)));
+        reg.end_step(
+            &judge,
+            judge_item,
+            StepRole::Judge,
+            Utc::now(),
+            StepEnd::Exited(Some(0)),
+            None,
+        );
         let sweep = closed(&journal);
         assert_eq!(sweep.attributes["loom.result"], "success");
         assert!(!sweep.attributes.contains_key(FAILURE_CATEGORY));
@@ -788,7 +894,7 @@ mod failure_facts {
         let id = insert_step(&mut reg, ITEM, StepRole::Builder, pid);
         let journal = open_sweep_span(dir.path(), &id, pid);
 
-        reg.end_step(&id, ITEM, StepRole::Builder, Utc::now(), StepEnd::Exited(None));
+        reg.end_step(&id, ITEM, StepRole::Builder, Utc::now(), StepEnd::Exited(None), None);
 
         let sweep = closed(&journal);
         assert_eq!(sweep.attributes[lifecycle::FAILURE_CLASS], "exit-unobserved");
@@ -801,7 +907,7 @@ mod failure_facts {
         let judge_item = ITEM + 2;
         let judge = insert_step(&mut reg, judge_item, StepRole::Judge, pid);
         let journal = open_sweep_span(dir.path(), &judge, pid);
-        reg.end_step(&judge, judge_item, StepRole::Judge, Utc::now(), StepEnd::TimedOut);
+        reg.end_step(&judge, judge_item, StepRole::Judge, Utc::now(), StepEnd::TimedOut, None);
         let sweep = closed(&journal);
         assert_eq!(sweep.attributes[lifecycle::FAILURE_CLASS], "timeout-ceiling");
         assert_eq!(sweep.attributes[FAILURE_CATEGORY], category::TIMEOUT);
@@ -993,7 +1099,7 @@ mod failure_facts {
                 .unwrap();
             }
             let journal = Journal::for_context(&TraceStore::new(dir.path()).path(dir.path(), &id));
-            reg.end_step(&id, item, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(1)));
+            reg.end_step(&id, item, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(1)), None);
             let closed_span = closed(&journal);
             assert_eq!(closed_span.attributes["loom.model"], want_model, "case {idx}");
             assert_eq!(closed_span.attributes["loom.effort"], want_effort, "case {idx}");
@@ -1054,7 +1160,7 @@ mod failure_facts {
         .unwrap();
         let journal_glm = open_with_opencode_launch(dir.path(), &id_glm, pid);
         let started = Utc::now() - chrono::Duration::minutes(5);
-        reg.end_step(&id_glm, item_glm, StepRole::Builder, started, StepEnd::Exited(Some(1)));
+        reg.end_step(&id_glm, item_glm, StepRole::Builder, started, StepEnd::Exited(Some(1)), None);
         let completed_glm = journal_glm.completed().unwrap();
         let sweep_glm = completed_glm
             .iter()
@@ -1119,7 +1225,14 @@ mod failure_facts {
         )
         .unwrap();
         let journal_priced = open_sweep_span(dir.path(), &id_priced, pid);
-        reg.end_step(&id_priced, item_priced, StepRole::Builder, started, StepEnd::Exited(Some(1)));
+        reg.end_step(
+            &id_priced,
+            item_priced,
+            StepRole::Builder,
+            started,
+            StepEnd::Exited(Some(1)),
+            None,
+        );
         let sweep_priced = journal_priced
             .completed()
             .unwrap()
@@ -1181,6 +1294,7 @@ mod failure_facts {
             StepRole::Builder,
             started,
             StepEnd::Exited(Some(1)),
+            None,
         );
         std::env::remove_var(crate::opencode_usage::OPENCODE_DB_ENV);
 
@@ -1226,7 +1340,7 @@ mod failure_facts {
         .unwrap();
         let journal = open_with_opencode_launch(dir.path(), &id, pid);
         let (_, captured) = crate::observability::ops::capture::capture(|| {
-            reg.end_step(&id, item, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(1)));
+            reg.end_step(&id, item, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(1)), None);
         });
         let sweep = closed(&journal);
         let (record, ctx) = captured
@@ -1280,7 +1394,14 @@ mod failure_facts {
         let roll_journal = open_with_opencode_launch(dir.path(), &roll_id, pid);
         note_stopped(Some(pid), "roll-item", RollDisposition::Paused);
         let (_, roll_captured) = crate::observability::ops::capture::capture(|| {
-            reg.end_step(&roll_id, roll_item, StepRole::Builder, Utc::now(), StepEnd::Cancelled);
+            reg.end_step(
+                &roll_id,
+                roll_item,
+                StepRole::Builder,
+                Utc::now(),
+                StepEnd::Cancelled,
+                None,
+            );
         });
         let roll_sweep = closed(&roll_journal);
         assert_eq!(roll_sweep.attributes["loom.result"], "interrupted_by_roll");
@@ -1335,6 +1456,7 @@ mod agrees {
             None,
             refused,
             post,
+            None,
             None,
             None,
         )
@@ -1456,6 +1578,7 @@ mod verdict {
             None,
             verdict,
             None,
+            None,
         )
         .1
     }
@@ -1474,6 +1597,35 @@ mod verdict {
         assert_eq!(c[VERDICT], "reviewed");
         assert_eq!(c[REASON_SET], "judge_step_v1");
         assert!(!c.contains_key(HEAD));
+    }
+
+    #[test]
+    fn effective_class_recovers_verdict_when_outcome_line_was_omitted() {
+        let p = projection("approved", "judge_v1", Some("bbb222"));
+        let outcome = crate::sweep_registry::step_spawn::capture::tick_outcome(
+            StepRole::Judge,
+            StepEnd::Exited(Some(0)),
+            None,
+        );
+        let (_, c) = sweep_close(
+            StepEnd::Exited(Some(0)),
+            None,
+            &outcome,
+            StepRole::Judge,
+            Some("claude"),
+            Some("claude-opus-5"),
+            None,
+            None,
+            Some(99),
+            None,
+            None,
+            Some(&p),
+            None,
+            None,
+        );
+        assert_eq!(c["loom.step.outcome.class"], "none", "raw line class stays none");
+        assert_eq!(c["loom.step.outcome.effective_class"], "verdict");
+        assert_eq!(c["loom.lane"], "step");
     }
 
     #[test]
@@ -1515,6 +1667,7 @@ mod verdict {
         traced(dir.path());
         let pid = dead_pid();
         let id = insert_step(&mut reg, item, StepRole::Judge, pid);
+        reg.entries.get_mut(&id).unwrap().runtime = "claude".into();
         let journal = journal_file(dir.path(), &id, entries);
         let log = reg.compute_step_log_path(item, StepRole::Judge);
         std::fs::create_dir_all(log.parent().unwrap()).unwrap();
@@ -1527,7 +1680,7 @@ mod verdict {
         .unwrap();
         let span = open_sweep_span(dir.path(), &id, pid);
 
-        reg.end_step(&id, item, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(0)));
+        reg.end_step(&id, item, StepRole::Judge, Utc::now(), StepEnd::Exited(Some(0)), None);
 
         assert!(journal.is_file(), "the close peeked the journal, it never took it");
         std::env::remove_var(pick_journal::PICK_JOURNAL_DIR_ENV);
@@ -1570,6 +1723,9 @@ mod verdict {
             assert_eq!(sweep.attributes[REASON_SET], "judge_v1", "{action}");
             assert_eq!(sweep.attributes[HEAD], sha, "{action}");
             assert_eq!(sweep.attributes["loom.step.outcome.class"], "verdict");
+            assert!(!sweep
+                .attributes
+                .contains_key("loom.step.missing_outcome.reason"));
         }
     }
 
@@ -1603,6 +1759,54 @@ mod verdict {
         assert_eq!(sweep.attributes["loom.step.outcome.class"], "none");
         for key in [VERDICT, REASON_SET, HEAD] {
             assert!(!sweep.attributes.contains_key(key), "{key} with nothing recorded");
+        }
+    }
+
+    /// #14841: a real Claude Judge step's final reply — a review summary, the
+    /// verdict posted, no outcome line (its session `echo`ed the line inside
+    /// its last Bash call, which the captured output never includes). The
+    /// close keeps the raw class `none`, the value the live window counts,
+    /// with the verdict of record and the effective class beside it.
+    #[test]
+    #[serial]
+    fn a_real_final_reply_without_the_line_closes_none_with_its_verdict_beside_it() {
+        let capture = include_str!("fixtures/claude_judge_final_message_no_line.txt");
+        // The fixture is one dispatch section: its header names another sweep,
+        // so the replay takes the section's body alone.
+        let section = capture.split_once('\n').expect("a header line").1;
+        assert!(!section.contains("==== loom-daemon dispatch:"));
+        let sweep =
+            closed_step(4242, &[verdict_write(1, 4242, "changes_requested", "abc1234")], section);
+        assert_eq!(sweep.status, SpanStatus::Ok, "it exited 0 after a full review");
+        assert_eq!(sweep.attributes["loom.step.outcome.class"], "none");
+        assert!(!sweep.attributes.contains_key("loom.step.outcome.reason"));
+        assert_eq!(sweep.attributes["loom.step.outcome.effective_class"], "verdict");
+        assert_eq!(sweep.attributes["loom.step.missing_outcome.reason"], "no_outcome_line");
+        assert_eq!(sweep.attributes[VERDICT], "changes_requested");
+        assert_eq!(sweep.attributes[REASON_SET], "judge_v1");
+        assert_eq!(sweep.attributes[HEAD], "abc1234");
+    }
+
+    #[test]
+    #[serial]
+    fn command_diagnostic_alone_explains_the_missing_judge_outcome() {
+        let section = include_str!("fixtures/claude_judge_unknown_command.txt");
+        for diagnostic in [
+            section.to_owned(),
+            section.replace("/loom:judge", "/loom:judge 4242"),
+            section.replace("Unknown command: /", "Unknown skill: "),
+        ] {
+            let sweep = closed_step(4242, &[], &diagnostic);
+            assert_eq!(sweep.attributes["loom.step.outcome.class"], "none");
+            assert_eq!(sweep.attributes["loom.step.missing_outcome.reason"], "command_unresolved");
+        }
+        for other in [
+            section.replace("/loom:judge", "/loom:builder"),
+            section.replace("/loom:judge", "/loom:judge 7"),
+            section.replace("Unknown command", "Review completed.\nUnknown command"),
+        ] {
+            let sweep = closed_step(4242, &[], &other);
+            assert_eq!(sweep.attributes["loom.step.missing_outcome.reason"], "no_outcome_line");
         }
     }
 
@@ -1654,6 +1858,7 @@ mod champion {
         let outcome = super::super::super::capture::tick_outcome(role, end, line);
         sweep_close(
             end, line, &outcome, role, None, None, None, None, None, None, None, None, champion,
+            None,
         )
         .1
     }
@@ -1710,6 +1915,7 @@ mod champion {
         traced(dir.path());
         let pid = dead_pid();
         let id = insert_step(&mut reg, item, role, pid);
+        reg.entries.get_mut(&id).unwrap().runtime = "claude".into();
         let log = reg.compute_step_log_path(item, role);
         std::fs::create_dir_all(log.parent().unwrap()).unwrap();
         std::fs::write(
@@ -1720,7 +1926,7 @@ mod champion {
         )
         .unwrap();
         let span = open_sweep_span(dir.path(), &id, pid);
-        reg.end_step(&id, item, role, Utc::now(), StepEnd::Exited(Some(0)));
+        reg.end_step(&id, item, role, Utc::now(), StepEnd::Exited(Some(0)), None);
         drop(span);
         let journal = Journal::for_context(&TraceStore::new(dir.path()).path(dir.path(), &id));
         drained(&journal)
@@ -1747,9 +1953,22 @@ mod champion {
                 "skipped",
                 Some("ci_pending"),
             ),
+            (
+                "`CHAMPION-STEP mode=pr item=7 outcome=held head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`\n",
+                "noop",
+                "held",
+                None,
+            ),
+            (
+                "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"Summary.\\n\\nCHAMPION-STEP mode=pr item=7 outcome=not-eligible\"}}\n",
+                "refused",
+                "not_eligible",
+                None,
+            ),
         ] {
             let a = closed_step(m, 7, "", body).attributes;
             assert_eq!(a[CLASS], class, "{body}");
+            assert!(!a.contains_key("loom.step.missing_outcome.reason"));
             assert_eq!(a[REASON], reason, "{body}");
             assert_eq!(a.get(GATE).map(String::as_str), gate, "{body}");
         }
@@ -1773,16 +1992,144 @@ mod champion {
         assert!(config.contains(&format!("\"{GATE}\"")));
     }
 
+    // Replay the launcher's own markers through the step close that records
+    // the diagnosis.
+    #[cfg(unix)]
+    #[test]
+    fn claude_command_errors_survive_direct_and_retry_launcher_framing() {
+        use std::{fs, path::Path, process::Command};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../defaults/scripts");
+        fs::create_dir(dir.join(".loom")).unwrap();
+        std::os::unix::fs::symlink(&scripts, dir.join(".loom/scripts")).unwrap();
+        crate::exec_test_support::write_executable(&dir.join("curl"), "#!/bin/sh\nexit 0\n");
+        crate::exec_test_support::write_executable(&dir.join("claude"), "#!/bin/sh\ncat reply\n");
+        let log = dir.join("output");
+        for role in [StepRole::Judge, StepRole::ChampionMerge] {
+            let diagnostic = format!("Unknown command: /loom:{}", role.role_name());
+            for wrapper in [false, true] {
+                for (reply, reason) in [
+                    (diagnostic.clone(), "command_unresolved"),
+                    (format!("The review mentioned this error:\n{diagnostic}"), "no_outcome_line"),
+                ] {
+                    fs::write(dir.join("reply"), format!("{reply}\n")).unwrap();
+                    let sink = fs::File::create(&log).unwrap();
+                    let mut launch = Command::new(scripts.join("spawn-claude.sh"));
+                    if wrapper {
+                        launch.arg("--use-wrapper");
+                    }
+                    let status = launch
+                        .arg("-p")
+                        .arg(role.prompt(7))
+                        .current_dir(dir)
+                        .env_clear()
+                        .env("HOME", dir)
+                        .env("TMPDIR", dir)
+                        .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+                        .env("LOOM_WORKSPACE", dir)
+                        .env("LOOM_SPAWN_NO_EXPORT", "1")
+                        .env("LOOM_SWEEP_NICE", "0")
+                        .env("LOOM_SHEPHERD_TASK_ID", "test")
+                        .stdout(sink.try_clone().unwrap())
+                        .stderr(sink)
+                        .status()
+                        .unwrap();
+                    let body = fs::read_to_string(&log).unwrap();
+                    assert!(status.success(), "{body}");
+                    let close = closed_step(role, 7, "", &body);
+                    assert_eq!(
+                        close.attributes["loom.step.missing_outcome.reason"], reason,
+                        "{body}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn claude_command_errors_accept_only_a_repeated_diagnostic_from_capture() {
+        let role = StepRole::ChampionMerge;
+        let diagnostic = "Unknown command: /loom:champion";
+        let launch = "# LOOM_CLI_START runtime=claude stdout_capture=fixture capture_lines=1";
+        let capture = format!(
+            "# LOOM_CLAUDE_STDOUT_BEGIN fixture\n{diagnostic}\n# LOOM_CLAUDE_STDOUT_END fixture"
+        );
+        for (reply, reason) in [
+            (diagnostic.to_string(), "command_unresolved"),
+            (format!("The review quoted this error:\n{diagnostic}"), "no_outcome_line"),
+        ] {
+            let body = format!("{launch}\n{reply}\n\n{capture}\n");
+            assert_eq!(
+                closed_step(role, 7, "", &body).attributes["loom.step.missing_outcome.reason"],
+                reason
+            );
+        }
+    }
+
     /// An earlier dispatch's `merged` is not this step's: its own section
     /// wrote no line, so it closes `none` with no reason and no gate.
     #[test]
     fn an_earlier_dispatchs_line_is_not_this_steps_outcome() {
         let before = "==== loom-daemon dispatch: t sweep_id=old item=7 step=champion_merge ====\n\
                       CHAMPION-STEP mode=pr item=7 outcome=merged\n";
-        let a = closed_step(StepRole::ChampionMerge, 7, before, "no line here\n").attributes;
+        let before =
+            format!("{before}# LOOM_CLI_START runtime=claude\nUnknown command: /loom:champion\n");
+        let a = closed_step(StepRole::ChampionMerge, 7, &before, "no line here\n").attributes;
+        assert_eq!(a["loom.step.missing_outcome.reason"], "no_outcome_line");
         assert_eq!(a[CLASS], "none");
         for key in [REASON, GATE] {
             assert!(!a.contains_key(key), "{key}");
         }
+    }
+}
+
+/// #16802: a Builder step that was escalated to Codex says so on its
+/// `loom.sweep` close — from which route, on how many failures — under keys
+/// the exporter keeps; an ordinary step's close carries none of them.
+#[test]
+fn an_escalated_steps_close_says_what_pinned_it() {
+    use crate::step_dispatch::glm_escalation::Escalation;
+    let escalation = Escalation {
+        from: "opencode".to_string(),
+        failures: 2,
+    };
+    let outcome = super::super::capture::tick_outcome(StepRole::Builder, StepEnd::TimedOut, None);
+    let close = |escalation| {
+        sweep_close(
+            StepEnd::TimedOut,
+            None,
+            &outcome,
+            StepRole::Builder,
+            Some("codex"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            escalation,
+        )
+        .1
+    };
+    let escalated = close(Some(&escalation));
+    assert_eq!(escalated["loom.runtime"], "codex");
+    assert_eq!(escalated["loom.role_draw.escalated"], "true");
+    assert_eq!(escalated["loom.role_draw.escalated_from"], "opencode");
+    assert_eq!(escalated["loom.role_draw.escalated_failures"], "2");
+    // The outcome rides beside it, so a reader scores escalated runs by result.
+    assert_eq!(escalated["loom.failure_class"], "timeout-ceiling");
+    for key in [
+        "loom.role_draw.escalated",
+        "loom.role_draw.escalated_from",
+        "loom.role_draw.escalated_failures",
+    ] {
+        assert!(
+            crate::observability::lifecycle::role_draw::KEYS.contains(&key),
+            "{key} is dropped at export"
+        );
+        assert!(!close(None).contains_key(key), "{key} on an ordinary close");
     }
 }

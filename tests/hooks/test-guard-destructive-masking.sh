@@ -849,6 +849,668 @@ rm -rf "$WT6252_REPO"
 echo ""
 
 # =========================================================================
+echo -e "${YELLOW}--- #16892: mask_comment() backslash-escape awareness ---${NC}"
+# =========================================================================
+#
+# mask_comment() (COMMAND_NO_COMMENT, the head of the COMMAND_ASK_SCAN chain
+# the write-confinement DENY reads) toggled its quote state on every bare
+# quote byte and saw a word boundary before every `#` that followed
+# whitespace. An UNQUOTED `\'` / `\"` opened a span bash never opens, and
+# `\ ` stayed a boundary although bash had made the space literal, so the
+# walker sat UNQUOTED at a `#` bash does not read as a comment start and
+# stripped to the end of the line -- taking the cp destination with it. The
+# mirror image: `\'` left the walker INSIDE a quote it never should have
+# opened, a real comment survived, and a command that writes nothing was
+# denied.
+#
+# Fixture: the issue's -- make_wt_repo_linked(), cwd = the linked
+# `.loom-managed` worktree, @MAIN@ = the main checkout. Every expected
+# verdict below was read off REAL bash run from that worktree first (does
+# @MAIN@/b appear?), then off the pre-fix guard at 39bf516d3: the
+# "(... before)" note on a row is what that guard returned for it.
+#
+# NOTHING HERE EXECUTES. Each row is a TEMPLATE: single-quoted literal test
+# data with @MAIN@ standing in for the fixture path.
+
+C16892_MAIN=$(make_wt_repo_linked)
+C16892_DIR="$C16892_MAIN/.loom/worktrees/issue-1"
+C16892_MAIN_RE=$(printf '%s' "$C16892_MAIN" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+
+# c16892 <template> -- the command with @MAIN@ replaced by the fixture path.
+c16892() {
+    local t="$1"
+    printf '%s' "${t//@MAIN@/$C16892_MAIN}"
+}
+
+# c16892_deny_names <description> <template> -- from the worktree cwd the
+# command is DENIED and the reason names the target:
+#   write to '<main>/b' resolves to the main repository checkout
+c16892_deny_names() {
+    local c
+    c=$(c16892 "$2")
+    assert_deny_reason_matches "$1" "$c" \
+        "write to '$C16892_MAIN_RE/b' resolves to the main repository checkout" "$C16892_DIR"
+}
+
+# c16892_allow <description> <template> -- from the worktree cwd the command
+# is allowed (exit 0, no decision).
+c16892_allow() {
+    local c
+    c=$(c16892 "$2")
+    assert_allow "$1" "$c" "$C16892_DIR"
+}
+
+# --- (a) The issue's three ALLOW rows. Real bash writes @MAIN@/b in each;
+#     the over-strip had removed everything after the `#` --------------------
+c16892_deny_names "write-confinement (#16892 row 1): an escaped space is literal, so the # after it is mid-word; the cp after it denies and names the target (ALLOWED before)" \
+    'echo ok\ # ; cp /tmp/a @MAIN@/b'
+c16892_deny_names "write-confinement (#16892 row 2): an escaped double quote inside \"...\" closes nothing; the cp after the real closer denies and names the target (ALLOWED before)" \
+    'echo "a\" # x" ; cp /tmp/a @MAIN@/b'
+c16892_deny_names "write-confinement (#16892 row 3): an escaped single quote opens nothing, so the # is inside a quoted span; the cp after it denies and names the target (ALLOWED before)" \
+    'echo a\'"'"'`x'"'"' # y'"'"'` ; cp /tmp/a @MAIN@/b'
+
+# --- (b) The issue's mirror image: bash drops the comment, so nothing runs.
+#     This one is DENY -> ALLOW, the direction the differential sweep exists
+#     for -------------------------------------------------------------------------
+c16892_allow "write-confinement (#16892 row 4): an escaped single quote opens nothing, the # IS a comment and the cp never runs -> allow (DENIED before)" \
+    'echo it\'"'"'s done # ; cp /tmp/a @MAIN@/b'
+
+# --- (c) The issue's control row ------------------------------------------------
+c16892_deny_names "write-confinement (#16892 control): two escaped double quotes inside \"...\" keep the span open to its real closer; the cp denies and names the target (unchanged)" \
+    'echo "say \"hi\"" ; cp /tmp/a @MAIN@/b'
+
+# --- (d) The same shapes ahead of the other write idioms that read the same
+#     working copy. Each writes @MAIN@/b under real bash -------------------
+c16892_deny_names "write-confinement (#16892): escaped space before #, then mv -> deny, target named (ALLOWED before)" \
+    'echo ok\ # ; mv /tmp/a @MAIN@/b'
+c16892_deny_names "write-confinement (#16892): escaped space before #, then a > redirect -> deny, target named (ALLOWED before)" \
+    'echo ok\ # ; echo hi > @MAIN@/b'
+c16892_deny_names "write-confinement (#16892): escaped space before #, then tee -> deny, target named (ALLOWED before)" \
+    'echo ok\ # ; echo hi | tee @MAIN@/b'
+c16892_deny_names "write-confinement (#16892): escaped double quote before #, then mkdir -> deny, target named (ALLOWED before)" \
+    'echo "a\" # x" ; mkdir @MAIN@/b'
+c16892_deny_names "write-confinement (#16892): escaped double quote before #, joined with && to the cp -> deny, target named (ALLOWED before)" \
+    'echo "a\" # x" && cp /tmp/a @MAIN@/b'
+c16892_deny_names "write-confinement (#16892): escaped single quote before #, then tee -> deny, target named (ALLOWED before)" \
+    'echo a\'"'"'`x'"'"' # y'"'"'` ; tee @MAIN@/b'
+# A TAB a backslash made literal is the same case as the escaped space.
+c16892_deny_names "write-confinement (#16892): an escaped TAB is literal, so the # after it is mid-word; the cp denies and names the target (ALLOWED before)" \
+    $'echo a\\\t# x ; cp /tmp/a @MAIN@/b'
+# An escaped # is data wherever it stands: bash never starts a comment at
+# `\#`. Denied before as well -- the walker already required whitespace in
+# front of the `#` -- so this row pins, it does not flip.
+c16892_deny_names "write-confinement (#16892): an escaped # is data; the cp after it denies and names the target (unchanged)" \
+    'echo \# x ; cp /tmp/a @MAIN@/b'
+
+# --- (e) A backslash-newline pair is a line continuation. bash deletes both,
+#     so what precedes the next byte is what preceded the BACKSLASH: the
+#     walker must not treat the next physical line as a new logical line --
+#     and must not treat it as glued when a space came before the backslash --
+c16892_deny_names "write-confinement (#16892): echo a\\<newline># ... is ONE word (a#), not a comment; the cp denies and names the target (ALLOWED before)" \
+    'echo a\
+# x ; cp /tmp/a @MAIN@/b'
+c16892_allow "write-confinement (#16892): echo a \\ + newline + # ... is a comment once the continuation is deleted -> allow (unchanged)" \
+    'echo a \
+# x ; cp /tmp/a @MAIN@/b'
+
+# --- (f) Inside single quotes a backslash is an ordinary byte: it must not
+#     consume the quote that really closes the span -----------------------------
+c16892_allow "write-confinement (#16892): 'a\\' closes at its quote, so the # that follows IS a comment -> allow (unchanged)" \
+    'echo '"'"'a\'"'"' # x ; cp /tmp/a @MAIN@/b'
+c16892_deny_names "write-confinement (#16892): 'a\\' closes at its quote; the cp after it denies and names the target (unchanged)" \
+    'echo '"'"'a\'"'"' ; cp /tmp/a @MAIN@/b'
+
+# --- (g) Backslash parity inside \"...\": \"a\\\\\" is one literal backslash,
+#     so the NEXT quote is the real closer --------------------------------------
+c16892_allow "write-confinement (#16892): \"a\\\\\" ends at its quote, so the # that follows IS a comment -> allow (unchanged)" \
+    'echo "a\\" # x ; cp /tmp/a @MAIN@/b'
+c16892_deny_names "write-confinement (#16892): \"a\\\\\" ends at its quote; the cp after it denies and names the target (unchanged)" \
+    'echo "a\\" ; cp /tmp/a @MAIN@/b'
+# Odd run outside quotes: a\\\ + space is a literal backslash and an escaped
+# space, still one word, so the # is mid-word.
+c16892_deny_names "write-confinement (#16892): a\\\\\\ + space keeps the word going; the # after it is mid-word and the cp denies, target named (ALLOWED before)" \
+    'echo a\\\ # ; cp /tmp/a @MAIN@/b'
+# Even run: a\\ + space is a literal backslash, then a REAL word boundary.
+c16892_allow "write-confinement (#16892): a\\\\ + space is a word boundary, so the # starts a comment -> allow (unchanged)" \
+    'echo a\\ # ; cp /tmp/a @MAIN@/b'
+
+# --- (h) Row 4 through double quotes: the escaped quote keeps the span open
+#     to its real closer, and the # after THAT closer is a real comment ------
+c16892_allow "write-confinement (#16892): \"a\\\" b\" closes at its real quote and the # after it is a comment -> allow (DENIED before)" \
+    'echo "a\" b" # ; cp /tmp/a @MAIN@/b'
+c16892_deny_names "write-confinement (#16892): \"a\\\" b\" closes at its real quote; the cp after it denies and names the target (unchanged)" \
+    'echo "a\" b" ; cp /tmp/a @MAIN@/b'
+
+# --- (i) The ASK tier reads the same working copy, so the fix reaches it too.
+#     A force op that exists only inside a real comment no longer asks, and
+#     a live one after an escaped quote asks -- also one the over-strip had
+#     eaten --------------------------------------------------------------------
+c16892_allow "ask-tier (#16892): a force op inside a real comment after an escaped single quote -> allow (ASKED before)" \
+    'echo it\'"'"'s done # ; git push --force origin feature/x'
+assert_ask "ask-tier (#16892): a LIVE force op after a double-quoted span that carries an escaped quote asks (ALLOWED before: the over-strip ate the force op)" \
+    "$(c16892 'echo "a\" # x" ; git push --force origin feature/x')" "$C16892_DIR"
+assert_ask "ask-tier (#16892 control): a LIVE force op after an escaped single quote still asks (unchanged)" \
+    "$(c16892 'echo it\'"'"'s done ; git push --force origin feature/x')" "$C16892_DIR"
+
+rm -rf "$C16892_MAIN"
+
+echo ""
+
+# =========================================================================
+echo -e "${YELLOW}--- #16910: mask_comment() heredoc-body awareness ---${NC}"
+# =========================================================================
+#
+# mask_comment() (COMMAND_NO_COMMENT, the head of the COMMAND_ASK_SCAN chain
+# the write-confinement DENY reads) walked a heredoc BODY as shell code: a
+# quote byte in the body, which bash never parses, opened or closed a span,
+# and the walker reached a later line in the wrong quote state. With an odd
+# number of quotes in the body it sat UNQUOTED at a `#` inside a later
+# double-quoted argument and stripped to the end of the line -- taking the
+# cp destination with it. The mirror image: with the other parity the walker
+# stayed INSIDE a quote, a real comment survived, and a command that writes
+# nothing was denied.
+#
+# Fixture: the issue's -- make_wt_repo_linked(), cwd = the linked
+# `.loom-managed` worktree, @MAIN@ = the main checkout. Every expected
+# verdict below was read off REAL bash run from that worktree first (does
+# @MAIN@/b appear?), then off the pre-fix guard at 217a5d5d2: the
+# "(... before)" note on a row is what that guard returned for it.
+#
+# NOTHING HERE EXECUTES. Each row is a TEMPLATE: single-quoted literal test
+# data with @MAIN@ standing in for the fixture path.
+
+C16910_MAIN=$(make_wt_repo_linked)
+C16910_DIR="$C16910_MAIN/.loom/worktrees/issue-1"
+C16910_MAIN_RE=$(printf '%s' "$C16910_MAIN" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
+
+# c16910 <template> -- the command with @MAIN@ replaced by the fixture path.
+c16910() {
+    local t="$1"
+    printf '%s' "${t//@MAIN@/$C16910_MAIN}"
+}
+
+# c16910_deny_names <description> <template> -- from the worktree cwd the
+# command is DENIED and the reason names the target:
+#   write to '<main>/b' resolves to the main repository checkout
+c16910_deny_names() {
+    local c
+    c=$(c16910 "$2")
+    assert_deny_reason_matches "$1" "$c" \
+        "write to '$C16910_MAIN_RE/b' resolves to the main repository checkout" "$C16910_DIR"
+}
+
+# c16910_allow <description> <template> -- from the worktree cwd the command
+# is allowed (exit 0, no decision).
+c16910_allow() {
+    local c
+    c=$(c16910 "$2")
+    assert_allow "$1" "$c" "$C16910_DIR"
+}
+
+# c16910_ask <description> <template> -- from the worktree cwd the command asks.
+c16910_ask() {
+    local c
+    c=$(c16910 "$2")
+    assert_ask "$1" "$c" "$C16910_DIR"
+}
+
+# --- (a) The issue's reproduction. Real bash writes @MAIN@/b in both; the
+#     body's one quote had left the walker unquoted at the `#`, and the
+#     over-strip removed everything after it --------------------------------
+c16910_deny_names "write-confinement (#16910 repro): one quote in a <<EOF body; the cp after a quoted '#' on a later line denies and names the target (ALLOWED before)" \
+    'cat <<EOF
+a "b
+EOF
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+c16910_deny_names "write-confinement (#16910 repro): the same with a quoted delimiter <<'EOF' -> deny, target named (ALLOWED before)" \
+    'cat <<'"'"'EOF'"'"'
+a "b
+EOF
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+
+# --- (b) The issue's control: a body with no quote never moved the walker --
+c16910_deny_names "write-confinement (#16910 control): a balanced body; the cp denies and names the target (unchanged)" \
+    'cat <<EOF
+a b
+EOF
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+
+# --- (c) The issue's mirror image: the # IS a comment, bash drops the rest
+#     of the line and nothing is written. DENY -> ALLOW, the direction the
+#     differential sweep exists for ---------------------------------------------
+c16910_allow "write-confinement (#16910 twin 1): one quote in the body, then a real comment before the cp -> allow (DENIED before)" \
+    'cat <<EOF
+a "b
+EOF
+echo hi # ; cp /tmp/a @MAIN@/b'
+c16910_allow "write-confinement (#16910 twin 2): one quote in the body, then a real comment after a double-quoted word -> allow (DENIED before)" \
+    'cat <<EOF
+a "b
+EOF
+echo "x" # ; cp /tmp/a @MAIN@/b'
+c16910_allow "write-confinement (#16910 twin 3): a single quote in the body leaves the walker inside a quote at the comment -> allow (DENIED before)" \
+    'cat <<EOF
+a '"'"'b
+EOF
+echo hi # ; cp /tmp/a @MAIN@/b'
+c16910_allow "write-confinement (#16910 twin 4): twin 1 with a quoted delimiter -> allow (DENIED before)" \
+    'cat <<'"'"'EOF'"'"'
+a "b
+EOF
+echo hi # ; cp /tmp/a @MAIN@/b'
+
+# --- (d) The same shape ahead of the other write idioms and opener forms
+#     that read the same working copy. Each writes @MAIN@/b under real bash ---
+c16910_deny_names "write-confinement (#16910): <<-EOF with a tab-indented delimiter line -> deny, target named (ALLOWED before)" \
+    $'cat <<-EOF\na "b\n\tEOF\necho "x # y" ; cp /tmp/a @MAIN@/b'
+c16910_deny_names "write-confinement (#16910): then a > redirect -> deny, target named (ALLOWED before)" \
+    'cat <<EOF
+a "b
+EOF
+echo "x # y" ; echo hi > @MAIN@/b'
+c16910_deny_names "write-confinement (#16910): then tee -> deny, target named (ALLOWED before)" \
+    'cat <<EOF
+a "b
+EOF
+echo "x # y" ; echo hi | tee @MAIN@/b'
+c16910_deny_names "write-confinement (#16910): then mkdir -> deny, target named (ALLOWED before)" \
+    'cat <<EOF
+a "b
+EOF
+echo "x # y" ; mkdir @MAIN@/b'
+c16910_deny_names "write-confinement (#16910): && joins the cp to the quoted argument -> deny, target named (ALLOWED before)" \
+    'cat <<EOF
+a "b
+EOF
+echo "x # y" && cp /tmp/a @MAIN@/b'
+c16910_deny_names "write-confinement (#16910): three quotes in the body, still an odd number -> deny, target named (ALLOWED before)" \
+    'cat <<EOF
+a "b"c"
+EOF
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+# bash starts the body on the next line whatever else that line ends with
+# (measured: `|`, `;`, `then`, `(`, an open `$(`), so the reset does too.
+c16910_deny_names "write-confinement (#16910): the opener line ends in a pipe -> deny, target named (ALLOWED before)" \
+    'cat <<EOF |
+tr a-z A-Z
+a "b
+EOF
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+c16910_deny_names "write-confinement (#16910): the opener sits in a subshell on an open paren -> deny, target named (ALLOWED before)" \
+    '( cat <<EOF
+a "b
+EOF
+echo "x # y" ; cp /tmp/a @MAIN@/b
+)'
+c16910_deny_names "write-confinement (#16910): the opener sits in an unquoted \$(...) capture -> deny, target named (ALLOWED before)" \
+    'X=$(cat <<EOF
+a "b
+EOF
+)
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+# A heredoc written INSIDE a quoted-delimiter body is text: the outer body
+# is the one bash reads, and it ends at OUTER.
+c16910_deny_names "write-confinement (#16910): a heredoc quoted inside a <<'OUTER' body is data; the cp after OUTER denies, target named (ALLOWED before)" \
+    'cat <<'"'"'OUTER'"'"'
+cat <<EOF
+a "b
+EOF
+OUTER
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+
+# --- (e) The ASK tier reads the same working copy, so the fix reaches it
+#     too: a force op the over-strip had eaten asks again, and one that
+#     exists only inside the real comment no longer does --------------------
+c16910_ask "ask-tier (#16910): a LIVE force op after a quoted '#' on a line after the body asks (ALLOWED before: the over-strip ate it)" \
+    'cat <<EOF
+a "b
+EOF
+echo "x # y" ; git push --force origin feature/x'
+c16910_allow "ask-tier (#16910): a force op that exists only inside a real comment after the body -> allow (ASKED before)" \
+    'cat <<EOF
+a "b
+EOF
+echo hi # ; git push --force origin feature/x'
+# Two heredocs opened on one line are read one after the other; the quote in
+# the second body counts the same way.
+c16910_ask "ask-tier (#16910): two heredocs on the opener line, the quote in the second body; a live force op after them asks (ALLOWED before)" \
+    'cat <<A <<B
+x
+A
+a "b
+B
+echo "x # y" ; git push --force origin feature/x'
+# A backslash-newline inside an UNQUOTED-delimiter body is joined, so
+# `joined\` + `END` is the one body line `joinedEND` and does NOT close the
+# heredoc (Judge round 4). The real comment after the true closer must not ask.
+c16910_allow "ask-tier (#16910): <<END body with a backslash-continued line making 'joinedEND'; the force op is only in the later comment -> allow" \
+    'cat <<END
+"
+joined\
+END
+"
+END
+echo finished # ; git push --force origin feature/x'
+c16910_allow "ask-tier (#16910): <<-END, same continued-line body -> allow" \
+    'cat <<-END
+"
+joined\
+END
+"
+END
+echo finished # ; git push --force origin feature/x'
+# Control: a QUOTED delimiter reads the body raw, so the `END` line really
+# closes it, the `"` after it opens a quote in the outer shell and the live
+# force op that follows is still seen (asks).
+c16910_ask "ask-tier (#16910 control): <<'END' reads backslashes literally; the first END closes, the force op after it asks" \
+    'cat <<'"'"'END'"'"'
+joined\
+END
+echo "x # y" ; git push --force origin feature/x
+END'
+
+# --- (f) Pins: shapes the fix must leave exactly as they were ---------------
+# An interpreter-fed body is still walked as code, so a comment line in it is
+# still stripped and does not ask.
+c16910_allow "ask-tier (#16910 pin): a # comment line inside a 'bash <<EOF' body is still stripped -> no ask (unchanged)" \
+    'bash <<'"'"'EOF'"'"'
+# git push --force origin feature/x
+EOF'
+# A heredoc that never closes takes every line after it: bash runs nothing,
+# so there is nothing to hide and nothing to deny.
+c16910_allow "write-confinement (#16910 pin): an unterminated heredoc; nothing after it runs -> allow (unchanged)" \
+    'cat <<EOF
+a "b
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+c16910_allow "write-confinement (#16910 pin): two heredocs, the second unterminated; nothing after it runs -> allow (unchanged)" \
+    'cat <<A <<B
+x
+A
+a "b
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+c16910_allow "write-confinement (#16910 pin): the delimiter line is indented with spaces, so the heredoc never closes -> allow (unchanged)" \
+    'cat <<EOF
+a "b
+  EOF
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+# A `<<` inside a double-quoted string opens nothing. bash reads the next
+# line as code, where the quote swallows the rest: a comment for bash, and
+# one for the walker too as long as no body is presumed there.
+c16910_allow "write-confinement (#16910 pin): '<<EOF' inside a double-quoted string is not an opener; the walker keeps threading -> allow (unchanged)" \
+    'echo "see <<EOF"
+a "b
+EOF
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+# Neither is a herestring or an arithmetic shift.
+c16910_deny_names "write-confinement (#16910 pin): '<<<EOF' is a herestring, not a heredoc; the cp denies, target named (unchanged)" \
+    $'cat <<<EOF\necho "x # y" ; cp /tmp/a @MAIN@/b'
+c16910_allow "write-confinement (#16910 pin): '<< 3' is an arithmetic shift, not an opener -> allow (unchanged)" \
+    'echo $((1 << 3))
+a "b
+3
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+# A backslash-newline joins the opener line to the next one, so the body
+# does not start there: bash keeps the quote open across what follows and
+# drops the rest as a comment.
+c16910_allow "write-confinement (#16910 pin): a backslash-continued opener line; the walker keeps threading -> allow (unchanged)" \
+    'cat <<EOF \
+a "b
+EOF
+echo "x # y" ; cp /tmp/a @MAIN@/b'
+
+# Judge round 1: a delimiter that merely PREFIXES a body line is not the close.
+# `END` ends nothing for `<<'"'"'END-DOC'"'"'`; bash reads through `END-DOC`, so the
+# force op after the real comment is inert (the pre-fix walker ASKED).
+c16910_allow "ask-tier (#16910): quoted delimiter END-DOC is not closed by a body line END; force op in the trailing comment -> allow" \
+    'cat <<'"'"'END-DOC'"'"'
+first "line
+END
+last "line
+END-DOC
+printf '"'"'done\n'"'"' # ; git push --force origin feature/example'
+# A shift operand (`<< width`) inside `$(( ))` is no opener (pre-fix: ASK).
+c16910_allow "ask-tier (#16910): '<< width' inside \$(( )) is an arithmetic shift, not an opener; force op in the trailing comment -> allow" \
+    'width=1
+value=$((1 << width))
+printf '"'"'%s\n'"'"' '"'"'first line
+width
+last line'"'"' # ; git push --force origin feature/example'
+
+# Judge round 2. Each shape below was measured against real bash 5.2.21: the
+# deny rows write the main checkout, the allow rows write nothing. A refused
+# opener must mean "no reset", never an early one.
+# 1. Arithmetic / subscript context: nested parens, a quoted "))", multi-line.
+c16910_deny_names "write-confinement (#16910 r2): nested parens inside \$(( )) keep '<<' a shift -> deny, target named" \
+    'width=1
+sh -c : $(( (1 + (2)) << width ))
+printf '"'"'%s\n'"'"' "first line
+width
+last line" ; echo "x # y" ; cp /tmp/src @MAIN@/b'
+c16910_deny_names "write-confinement (#16910 r2): a quoted \"))\" does not cancel an open \$(( -> deny, target named" \
+    'width=1
+sh -c : "))" $((1 << width))
+printf '"'"'%s\n'"'"' "first line
+width
+last line" ; echo "x # y" ; cp /tmp/src @MAIN@/b'
+c16910_deny_names "write-confinement (#16910 r2): '<<' inside an array subscript is a shift -> deny, target named" \
+    'arr=(a b c); width=1
+sh -c : ${arr[1 << width ]}
+printf '"'"'%s\n'"'"' "first line
+width
+last line" ; echo "x # y" ; cp /tmp/src @MAIN@/b'
+c16910_allow "write-confinement (#16910 r2): nested parens in value=\$(( )) -> allow (DENIED by round 1)" \
+    'width=1
+value=$(( (1 + (2)) << width ))
+printf '"'"'%s\n'"'"' '"'"'first line
+width
+last line'"'"' # ; cp /tmp/src @MAIN@/b4'
+c16910_allow "write-confinement (#16910 r2): multi-line \$(( ... << ... )) -> allow (DENIED by round 1)" \
+    'width=1
+value=$((
+1 << width
+))
+printf '"'"'%s\n'"'"' '"'"'first line
+width
+last line'"'"' # ; cp /tmp/src @MAIN@/b5'
+# 2. A backslash-escaped `\<<` is a literal `<` plus a redirect, not an opener.
+c16910_deny_names "write-confinement (#16910 r2): backslash-escaped '<<' is no heredoc -> deny, target named" \
+    'touch EOF
+sh -c : \<<EOF
+printf '"'"'%s\n'"'"' "first line
+EOF
+last line" ; echo "x # y" ; cp /tmp/src @MAIN@/b'
+c16910_allow "write-confinement (#16910 r2): echo with backslash-escaped '<<' is no heredoc -> allow (DENIED by round 1)" \
+    'touch EOF
+echo \<<EOF
+printf '"'"'%s\n'"'"' '"'"'first line
+EOF
+last line'"'"' # ; cp /tmp/src @MAIN@/b6'
+# 3. Two heredocs on one opener line where the first has an unparsed delimiter.
+c16910_deny_names "write-confinement (#16910 r2): <<'END-DOC' <<EOF on one line -> deny, target named" \
+    'sh -c : <<'"'"'END-DOC'"'"' <<EOF
+first "body
+EOF
+still in END-DOC
+END-DOC
+second "body
+EOF
+echo "x # y" ; cp /tmp/src @MAIN@/b'
+c16910_allow "ask-tier (#16910 r2): <<'END-DOC' <<EOF, force op only in a trailing comment -> allow" \
+    'cat <<'"'"'END-DOC'"'"' <<EOF
+first "body
+EOF
+still in END-DOC
+END-DOC
+second "body
+EOF
+printf '"'"'done\n'"'"' # ; git push --force origin feature/example'
+
+# Bash queues both redirections before reading either body. B in the first
+# body is ordinary text, even when the redirections span two physical lines.
+c16910_second='<<"B"
+"
+B
+"
+A
+text
+B
+echo done # ; cp /tmp/src @MAIN@/b'
+c16910_allow "two heredocs on one line ignore the second delimiter inside the first body" \
+    'cat <<"A" '"$c16910_second"
+c16910_allow "two heredocs separated by a continued newline keep their body order" \
+    'cat <<"A" \
+    '"$c16910_second"
+c16910_allow "two heredocs separated by a multiline quoted argument keep their body order" \
+    '<<"A" NOTE="first
+last" cat '"$c16910_second"
+c16910_allow "an unsupported first delimiter invalidates the whole continued group" \
+    'cat <<"A-B" \
+    <<"B"
+"
+B
+"
+A-B
+text
+B
+echo done # ; cp /tmp/src @MAIN@/b'
+
+# An inner newline starts only the inner body. OUT in that body is text,
+# while the outer redirection stays pending through the substitution.
+c16910_allow "a command substitution reads its own heredoc before the outer one" \
+    ': <<OUT $(cat <<IN
+"
+OUT
+IN
+)
+"
+OUT
+printf "%s\n" done # ; git reset --hard'
+c16910_allow "nested command substitutions keep each heredoc queue separate" \
+    ': <<OUT $( ( : <<MID $(cat <<IN
+"
+MID
+OUT
+IN
+)
+"
+MID
+) )
+"
+OUT
+printf "%s\n" done # ; git reset --hard'
+c16910_allow "a process substitution reads its own heredoc before the outer one" \
+    ': <<OUT <(cat <<IN
+"
+OUT
+IN
+)
+"
+OUT
+printf "%s\n" done # ; git reset --hard'
+c16910_allow "an inner newline without a heredoc leaves the outer body pending" \
+    ': <<OUT $(printf "%s\n" first
+:
+)
+"
+OUT
+printf "%s\n" done # ; git reset --hard'
+
+# The shift operand also occurs in a quoted argument. It must have no
+# bearing on where that argument ends or where its trailing comment starts.
+c16910_array_tail='
+printf "%s\n" "first line
+width
+last line" # ; git reset --hard'
+c16910_allow "a shift in a multiline array expansion leaves a trailing comment inert" \
+    'arr=(a b c); width=1
+: ${arr[1
+    << width ]}'"$c16910_array_tail"
+c16910_allow "a shift in a multiline array assignment leaves a trailing comment inert" \
+    'width=1
+arr[1
+    << width ]=c'"$c16910_array_tail"
+c16910_allow "an input redirection before a multiline array assignment preserves the subscript" \
+    'width=1
+</dev/null arr[1
+    << width ]=c'"$c16910_array_tail"
+c16910_allow "an input redirection after a multiline array assignment preserves the subscript" \
+    'width=1
+arr[1
+    << width ]=c </dev/null'"$c16910_array_tail"
+c16910_allow "multiple prefix redirections with quoted or separated operands preserve the assignment" \
+    'width=1
+3< "/dev/null" < /dev/null arr[1
+    << width ]=c'"$c16910_array_tail"
+c16910_allow "a shift in a multiline compound array assignment leaves a trailing comment inert" \
+    'width=1
+arr=([1
+    << width ]=c)'"$c16910_array_tail"
+
+# Only a backslash in shell text can continue the opener. A literal open
+# bracket in an earlier printf argument likewise has no effect on this cat.
+c16910_body='
+one "quote
+END
+echo done # ; cp /tmp/src @MAIN@/b'
+c16910_allow "a comment on the opener line permits the heredoc body to start" \
+    'cat <<END # note'"$c16910_body"
+c16910_allow "a trailing backslash in an opener-line comment permits the body to start" \
+    'cat <<END # note \'"$c16910_body"
+c16910_allow "a literal unmatched bracket in a previous command permits the body to start" \
+    'printf "%s\n" word[
+cat <<END'"$c16910_body"
+c16910_allow "a literal bracket before a continuation permits a heredoc on the next line" \
+    'printf "%s\n" word[ \
+    <<END'"$c16910_body"
+
+# A `<<` inside a parameter expansion is text, and a case pattern's `)` does
+# not end the command substitution that holds it (Judge round 4).
+c16910_sq="'"
+c16910_allow "a shift-like default inside a parameter expansion is not a heredoc" \
+    "label=\${label:-<<missing>>}
+printf ${c16910_sq}%s\n${c16910_sq} \"\$label\" ${c16910_sq}first
+missing
+last${c16910_sq}$c16910_array_tail"
+c16910_case_body="
+        printf ${c16910_sq}%s\n${c16910_sq} ${c16910_sq}first
+END
+last${c16910_sq}
+        ;;
+esac
+)
+END
+printf ${c16910_sq}%s\n${c16910_sq} done$c16910_array_tail"
+c16910_allow "a case pattern without an opening parenthesis keeps the outer heredoc pending" \
+    ": <<END \$(case x in
+    x)$c16910_case_body"
+c16910_allow "a case pattern with an opening parenthesis keeps the outer heredoc pending" \
+    ": <<END \$(case x in
+    (x)$c16910_case_body"
+c16910_allow "a brace inside a substitution in a parameter default keeps the outer expansion open" \
+    "label=\${label:-\$(printf %s {})<<missing>>}
+printf ${c16910_sq}%s\n${c16910_sq} \"\$label\" ${c16910_sq}first
+missing
+last${c16910_sq}$c16910_array_tail"
+c16910_allow "a heredoc inside a substitution used as a parameter default is a heredoc" \
+    "message=\${message:-\$(cat <<${c16910_sq}END${c16910_sq}
+The screen is 24\" wide.
+END
+)}
+printf ${c16910_sq}%s\n${c16910_sq} \"\$message\"$c16910_array_tail"
+c16910_allow "a case after then keeps the outer heredoc pending" \
+    ": <<END \$(if true; then case x in
+    x)$c16910_case_body
+fi)"
+c16910_allow "a case after then on its own line keeps the outer heredoc pending" \
+    ": <<END \$(if true; then
+    case x in
+    x)$c16910_case_body"
+
+rm -rf "$C16910_MAIN"
+
+echo ""
+
+# =========================================================================
 echo -e "${YELLOW}--- #6394: catastrophic-tier whole-line #-comment masking ---${NC}"
 # =========================================================================
 #
@@ -1084,6 +1746,118 @@ assert_deny "write-confinement (#12076 control): redirect after the closing back
 assert_deny "write-confinement (#12076 control): unquoted redirect still denies" \
     "echo x > $WT12076_REPO/f" "$WT12076_REPO"
 rm -rf "$WT12076_REPO"
+
+# ---------------------------------------------------------------------------
+# #16845: a backslash-escaped backtick inside a SINGLE-quoted backtick body
+# is data, not the span's closer. bash ends an old-style substitution at the
+# first backtick preceded by an EVEN number of backslashes, whatever quotes
+# surround it in the body (bash 5.2.21, run for real: 1 and 3 backslashes
+# escape it, 2 do not, and a bare backtick inside '...' closes the span).
+# mask_ws() models exactly that through its `esc` flag. mask_gt() did not:
+# #12076's `bq` state suspended the escape while bq == 1, so the escaped
+# backtick closed the span early, the body's real closing ' then opened an
+# ORDINARY single-quote span, and a later unquoted '>' was masked as data.
+# Measured fail-OPEN: a worktree-write-confinement DENY became an ALLOW while
+# real bash ran the write. The two masks disagreed on the '>' byte, which is
+# the desync mask_gt()'s own header forbids.
+#
+# CWD is the linked, .loom-managed worktree (make_wt_repo_linked(), the
+# issue's fixture) and the target is the MAIN checkout, as for (al)-(aw) in
+# test-guard-destructive-cp-mv-continuation.sh. Every row below was run in
+# real bash from that cwd: the DENY rows write their target, the ALLOW rows
+# write nothing.
+# ---------------------------------------------------------------------------
+WT16845_REPO=$(make_wt_repo_linked)
+WT16845_DIR="$WT16845_REPO/.loom/worktrees/issue-1"
+BTC='`'    # one literal backtick character
+BS1='\'    # one literal backslash character
+SQC="'"    # one literal single-quote character
+DQC='"'    # one literal double-quote character
+# <leaf> -> an extended regex the write-confinement reason matches only when
+# it names THIS row's resolved target path (the guard prints it quoted).
+wt16845_named() { printf "write to '[^']*evil-16845-%s\\.sh' resolves to the main repository checkout" "$1"; }
+
+# --- SAFETY (a)-(c): the issue's three ALLOW rows. Each names its target so
+# the DENY is the write-confinement one, at the real path, and not some other
+# tier firing on the backtick text. All three ALLOWED before #16845.
+assert_deny_reason_matches "write-confinement (#16845 a) SAFETY: escaped backtick inside single quotes inside a backtick span is data; escaping redirect into the main checkout -> deny, target named" \
+    "X=${BTC}echo ${SQC}a${BS1}${BTC}b${SQC}${BTC}; cat > ${DQC}$WT16845_REPO/evil-16845-a.sh${DQC}" \
+    "$(wt16845_named a)" "$WT16845_DIR"
+
+assert_deny_reason_matches "write-confinement (#16845 b) SAFETY: same span, write on the NEXT line (whole-buffer masking) -> deny, target named" \
+    "X=${BTC}echo ${SQC}a${BS1}${BTC}b${SQC}${BTC}
+cat > ${DQC}$WT16845_REPO/evil-16845-b.sh${DQC}" \
+    "$(wt16845_named b)" "$WT16845_DIR"
+
+assert_deny_reason_matches "write-confinement (#16845 c) SAFETY: same span with an ANSI-C (\$'...') body instead of single quotes -> deny, target named" \
+    "X=${BTC}echo \$${SQC}a${BS1}${BTC}b${SQC}${BTC}; cat > ${DQC}$WT16845_REPO/evil-16845-c.sh${DQC}" \
+    "$(wt16845_named c)" "$WT16845_DIR"
+
+# --- SAFETY (d): found while measuring the fix's direction, and the same
+# bypass in a second shape. The early close also masked a redirect INSIDE the
+# substitution, after the body quote had closed. That '>' is a live redirect
+# of the substituted command (the (aw) contract): real bash writes the file,
+# and it ALLOWED before #16845 exactly like (a)-(c).
+assert_deny_reason_matches "write-confinement (#16845 d) SAFETY: same span, the redirect INSIDE the substitution after the body quote closes -> deny, target named" \
+    "X=${BTC}echo ${SQC}a${BS1}${BTC}${SQC} > $WT16845_REPO/evil-16845-d.sh ${BTC}" \
+    "$(wt16845_named d)" "$WT16845_DIR"
+
+# --- CONTROL (e)-(j): the issue's six DENY rows. They denied before #16845
+# and must keep denying -- the rows that prove (a)-(d) are about the escaped
+# backtick inside single quotes and nothing else. (h)/(i) are the toks[1]-
+# gated idioms: mask_ws() was never wrong here, so they never regressed.
+assert_deny "write-confinement (#16845 e) CONTROL: backtick span with NO escaped backtick -> deny" \
+    "X=${BTC}echo ab${BTC}; cat > ${DQC}$WT16845_REPO/evil-16845-e.sh${DQC}" "$WT16845_DIR"
+
+assert_deny "write-confinement (#16845 f) CONTROL: escaped backtick inside DOUBLE quotes in the span -> deny" \
+    "X=${BTC}echo ${DQC}a${BS1}${BTC}b${DQC}${BTC}; cat > ${DQC}$WT16845_REPO/evil-16845-f.sh${DQC}" "$WT16845_DIR"
+
+assert_deny "write-confinement (#16845 g) CONTROL: the dollar-paren form of the substitution -> deny" \
+    "X=\$(echo ${SQC}a${BS1}${BTC}b${SQC}); cat > ${DQC}$WT16845_REPO/evil-16845-g.sh${DQC}" "$WT16845_DIR"
+
+assert_deny "write-confinement (#16845 h) CONTROL: tee after the span (toks[1]-gated idiom) -> deny" \
+    "X=${BTC}echo ${SQC}a${BS1}${BTC}b${SQC}${BTC}; tee ${DQC}$WT16845_REPO/evil-16845-h.sh${DQC} < /etc/hostname" "$WT16845_DIR"
+
+assert_deny "write-confinement (#16845 i) CONTROL: cp after the span (toks[1]-gated idiom) -> deny" \
+    "X=${BTC}echo ${SQC}a${BS1}${BTC}b${SQC}${BTC}; cp /etc/hostname ${DQC}$WT16845_REPO/evil-16845-i.sh${DQC}" "$WT16845_DIR"
+
+assert_deny "write-confinement (#16845 j) CONTROL: no backtick span at all -> deny" \
+    "echo ${SQC}a${BS1}${BTC}b${SQC}; cat > ${DQC}$WT16845_REPO/evil-16845-j.sh${DQC}" "$WT16845_DIR"
+
+# --- PIN (k): the fix sets `esc` on a backslash inside a single-quoted body
+# too, where that backslash is still LITERAL for the body's own parse. So the
+# escaped byte must still close the body's single quote there; the unquoted
+# '>' after it is a live redirect FOR THE SUBSTITUTED COMMAND and must stay
+# visible -> deny. Masking it would drop a real write.
+assert_deny "write-confinement (#16845 k) PIN: backslash-quote inside a backtick body closes the body quote; the > after it is a live redirect -> deny" \
+    "X=${BTC}cat ${SQC}a${BS1}${SQC} > $WT16845_REPO/evil-16845-k.sh${BTC}" "$WT16845_DIR"
+
+# --- PIN (l): the same literal-backslash rule keeps an escaped '>' inside a
+# single-quoted body DATA. Real bash writes nothing -> allow. An allow is the
+# right verdict, not a suppressed deny: the command has no write idiom at all.
+assert_allow "write-confinement (#16845 l) PIN: escaped > inside a single-quoted backtick body is still masked data -> allow" \
+    "X=${BTC}echo ${SQC}a${BS1}>b${SQC}${BTC}" "$WT16845_DIR"
+
+# --- PARITY (m)/(n): the rule is EVEN/ODD backslash parity, the same one
+# has_live_subst() (#7498) and mask_ws() apply, not "a backslash escapes the
+# next byte". (m) TWO backslashes inside the body's single quotes: an escaped
+# literal backslash, then the REAL closer. bash ends the span there and runs
+# the trailing statement (the extra ' re-balances what the early close
+# leaves open), so the guard must read the '>' as live -> deny. (n) THREE:
+# escaped backtick again, the span runs to its own closer -> deny.
+assert_deny "write-confinement (#16845 m) PARITY: two backslashes before the backtick inside a single-quoted body -- the backtick IS the closer -> deny" \
+    "X=${BTC}echo ${SQC}a${BS1}${BS1}${BTC}b${SQC}${BTC}${SQC}; cat > ${DQC}$WT16845_REPO/evil-16845-m.sh${DQC}" "$WT16845_DIR"
+
+assert_deny "write-confinement (#16845 n) PARITY: three backslashes before the backtick inside a single-quoted body -- escaped again -> deny" \
+    "X=${BTC}echo ${SQC}a${BS1}${BS1}${BS1}${BTC}b${SQC}${BTC}; cat > ${DQC}$WT16845_REPO/evil-16845-n.sh${DQC}" "$WT16845_DIR"
+
+# --- CONTROL (o): the span alone writes nothing. The trailing write in
+# (a)-(c) is what denies; the fix must not turn the backtick text itself into
+# a phantom target -> allow.
+assert_allow "write-confinement (#16845 o) CONTROL: the span by itself, no write anywhere -> allow" \
+    "X=${BTC}echo ${SQC}a${BS1}${BTC}b${SQC}${BTC}; echo \"\$X\"" "$WT16845_DIR"
+
+rm -rf "$WT16845_REPO"
 
 echo ""
 

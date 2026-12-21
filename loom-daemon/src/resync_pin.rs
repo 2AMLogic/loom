@@ -101,6 +101,13 @@ pub fn installed_path(label: &str) -> String {
         .unwrap_or_else(|| label.to_string())
 }
 
+/// Pin paths as written, with whitespace, blank lines and `#` comments removed.
+pub(crate) fn pin_entries(text: &str) -> impl Iterator<Item = &str> {
+    text.lines()
+        .map(|line| line.split('#').next().unwrap_or("").trim())
+        .filter(|line| !line.is_empty())
+}
+
 /// Canonical labels of every pin in `.loom/resync-ignore`, in file order,
 /// deduplicated. Same comment/blank-line handling as `is_ignored()`.
 pub fn read_pins(workspace: &Path) -> Vec<String> {
@@ -108,11 +115,7 @@ pub fn read_pins(workspace: &Path) -> Vec<String> {
         return Vec::new();
     };
     let mut out: Vec<String> = Vec::new();
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
+    for line in pin_entries(&text) {
         let label = canonical_label(line);
         if !out.contains(&label) {
             out.push(label);

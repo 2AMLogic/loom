@@ -121,6 +121,176 @@ fn a_json_wrapped_outcome_line_parses_like_a_bare_one() {
     );
 }
 
+#[test]
+fn wrapped_champion_lines_extract_last_occurrence_and_head_without_prose_bleed() {
+    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let codex_backtick = format!("`CHAMPION-STEP mode=pr item=7 outcome=held head={head}`");
+    let codex_json = format!(
+        r#"{{"type":"item.completed","item":{{"id":"item_1","type":"agent_message","text":"Held PR #7 after checking CHAMPION-STEP (reason=wrong).\n\nCHAMPION-STEP mode=pr item=7 outcome=held head={head}"}}}}"#
+    );
+    let claude_json = format!(
+        r#"{{"type":"assistant","message":{{"role":"assistant","stop_reason":"end_turn","content":[{{"type":"text","text":"Held PR #7 after checking CHAMPION-STEP (reason=wrong).\n\n`CHAMPION-STEP mode=pr item=7 outcome=held head={head}`\n"}}]}}}}"#
+    );
+    for (name, line) in [
+        ("codex-backtick", codex_backtick.as_str()),
+        ("codex-json", codex_json.as_str()),
+        ("claude-json", claude_json.as_str()),
+    ] {
+        let (parsed, reason) = parse_champion_line(line, StepRole::ChampionMerge, 7).expect(name);
+        assert_eq!(parsed.class, OutcomeClass::Noop, "{name}");
+        assert_eq!(parsed.reason, "held", "{name}");
+        assert_eq!(parsed.evaluated_head.as_deref(), Some(head), "{name}");
+        assert_eq!(reason, None, "{name}");
+    }
+    let with_trailing_json_field = r#"{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"Done.\n\nCHAMPION-STEP mode=pr item=7 outcome=requeued"}]},"note":"see reason=stale"}"#;
+    let (parsed, reason) =
+        parse_champion_line(with_trailing_json_field, StepRole::ChampionMerge, 7).unwrap();
+    assert_eq!(parsed, out(OutcomeClass::Noop, "requeued"));
+    assert_eq!(reason, None);
+}
+
+#[test]
+fn champion_reads_the_last_json_reply_and_ignores_tool_output() {
+    let earlier = r#"{"type":"item.completed","item":{"type":"agent_message","text":"CHAMPION-STEP mode=pr item=7 outcome=held"}}"#;
+    let tool = r#"{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"CHAMPION-STEP mode=pr item=7 outcome=merged"}}"#;
+    let final_reply =
+        r#"{"type":"item.completed","item":{"type":"agent_message","text":"This run stopped."}}"#;
+    let output = format!("{earlier}\n{tool}\n{final_reply}\n");
+    assert_eq!(parse_champion_line(&output, StepRole::ChampionMerge, 7), None);
+    assert_eq!(parse_champion_line(tool, StepRole::ChampionMerge, 7), None);
+}
+
+#[test]
+fn champion_reply_survives_launcher_trailers_tool_output_and_single_result() {
+    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let held = format!("CHAMPION-STEP mode=pr item=7 outcome=held head={head}");
+    let reply =
+        format!(r#"{{"type":"item.completed","item":{{"type":"agent_message","text":"{held}"}}}}"#);
+    let usage = "# LOOM_EGRESS_USAGE launch=x provider=claude account=none request_bytes=1 response_bytes=2 bad_marked=false bad_marked_at=0";
+    let alias = r#"model alias "gemini-x" resolved to "gemini-x-001""#;
+    for trailer in [usage, alias] {
+        let output = format!("{reply}\n{trailer}\n");
+        let (parsed, _) = parse_champion_line(&output, StepRole::ChampionMerge, 7).unwrap();
+        assert_eq!(parsed.reason, "held", "{trailer}");
+        assert_eq!(parsed.evaluated_head.as_deref(), Some(head), "{trailer}");
+    }
+    // An interrupted plain-text Codex run must not adopt a tool's output.
+    let transcript = format!(
+        "codex\nlooking\nexec\n/bin/bash -lc 'cat log' in /w\n succeeded in 1ms:\n{held}\n"
+    );
+    assert_eq!(parse_champion_line(&transcript, StepRole::ChampionMerge, 7), None);
+    let finished = format!("{transcript}codex\n{held}\ntokens used\n1,234\n");
+    assert!(parse_champion_line(&finished, StepRole::ChampionMerge, 7).is_some());
+    // The single-result Claude JSON mode carries the only copy of the reply.
+    let result = format!(
+        r#"{{"type":"result","subtype":"success","is_error":false,"result":"Done.\n\n{held}"}}"#
+    );
+    let (parsed, _) = parse_champion_line(&result, StepRole::ChampionMerge, 7).unwrap();
+    assert_eq!(parsed.reason, "held");
+    let errored = result.replace(r#""is_error":false"#, r#""is_error":true"#);
+    assert_eq!(parse_champion_line(&errored, StepRole::ChampionMerge, 7), None);
+}
+
+#[test]
+fn legacy_codex_transcripts_distinguish_command_json_and_interleaved_token_counts() {
+    let held = "CHAMPION-STEP mode=pr item=7 outcome=held";
+    let quoted =
+        serde_json::json!({"type":"item.completed","item":{"type":"agent_message","text":held}});
+    let interrupted = format!("exec\ncat old-log\n succeeded in 1ms:\n{quoted}");
+    let parse = |log: &str| parse_outcome_line(log, StepRole::ChampionMerge, 7);
+    assert_eq!(parse(&interrupted), None);
+    let reply = format!("{interrupted}\ncodex\ntokens used\nChecked.\n{held}\n2,502\n");
+    assert_eq!(parse(&reply), Some(out(OutcomeClass::Noop, "held")));
+    assert_eq!(parse(&format!("{reply}42\n")), None, "a later numeric reply is terminal");
+}
+
+#[test]
+fn compatibility_text_requires_completion_in_the_same_dispatch() {
+    let held = "CHAMPION-STEP mode=pr item=7 outcome=held";
+    let start = "# LOOM_CLI_START runtime=codex transport=direct output_format=text";
+    let success = "# LOOM_TERMINAL_RESULT v=2 provider=codex account=unknown category=SUCCESS exit_code=0 model=none";
+    let header = "==== loom-daemon dispatch: t sweep_id=current item=7 ====\n";
+    let later = "==== loom-daemon dispatch: t sweep_id=later item=7 ====\n";
+    for (launch, trailer, expected) in [
+        (start.to_owned(), success.to_owned(), Some(held)),
+        (start.to_owned(), success.replace("exit_code=0", "exit_code=143"), None),
+        (start.to_owned(), String::new(), None),
+        (
+            format!("{start} completion_id=current"),
+            format!("{later}# LOOM_CODEX_TEXT_END current\n"),
+            None,
+        ),
+        (
+            format!("{start} completion_id=current"),
+            format!("# LOOM_CODEX_TEXT_END old\n{success}"),
+            None,
+        ),
+    ] {
+        let text = format!("{header}{launch}\ncodex\n{held}\n{trailer}");
+        assert_eq!(champion_dispatch_line(&text, "current").as_deref(), expected, "{text}");
+    }
+}
+
+#[test]
+fn an_incomplete_codex_stdout_capture_has_no_terminal_reply() {
+    let held = "CHAMPION-STEP mode=pr item=7 outcome=held";
+    let start = "# LOOM_CLI_START runtime=codex stdout_capture=current";
+    let previous = format!("# LOOM_CODEX_STDOUT old\n{held}\n# LOOM_CODEX_STDOUT old");
+    for log in [
+        format!("{start}\n{previous}\n"),
+        format!("{start}\n{previous}\n# LOOM_CODEX_STDOUT current\n{held}\n"),
+    ] {
+        assert_eq!(parse_outcome_line(&log, StepRole::ChampionMerge, 7), None);
+    }
+}
+
+#[test]
+fn codex_capture_cannot_borrow_a_repeated_opening_fence_from_a_later_dispatch() {
+    let current = concat!(
+        "==== loom-daemon dispatch: t sweep_id=current item=7 ====\n",
+        "# LOOM_CLI_START runtime=codex stdout_capture=current\n",
+        "\n# LOOM_CODEX_STDOUT_BEGIN current\n",
+        "CHAMPION-STEP mode=pr item=7 outcome=held\n",
+    );
+    let later = concat!(
+        "\n==== loom-daemon dispatch: t sweep_id=later item=7 ====\n",
+        "# LOOM_CLI_START runtime=codex stdout_capture=later\n",
+        "# LOOM_CODEX_STDOUT_BEGIN current\n",
+        "CHAMPION-STEP mode=pr item=7 outcome=held\n",
+        "\n# LOOM_CODEX_STDOUT_BEGIN later\n",
+        "CHAMPION-STEP mode=pr item=7 outcome=merged\n",
+        "\n# LOOM_CODEX_STDOUT_END later\n",
+    );
+    let text = format!("{current}{later}");
+    assert_eq!(champion_dispatch_marker(&text, "current"), None);
+    assert_eq!(
+        champion_dispatch_marker(&text, "later").as_deref(),
+        Some("CHAMPION-STEP mode=pr item=7 outcome=merged")
+    );
+}
+
+#[test]
+fn a_streamed_reply_requires_its_closing_fence_on_the_next_line() {
+    let incomplete = concat!(
+        "==== loom-daemon dispatch: t sweep_id=current item=7 ====\n",
+        "# LOOM_CLI_START runtime=codex stdout_capture=current capture_lines=1\n",
+        "\n# LOOM_CODEX_STDOUT_BEGIN current\n",
+        "CHAMPION-STEP mode=pr item=7 outcome=held\n",
+    );
+    let quoted_legacy = incomplete.replace("LOOM_CODEX_STDOUT_BEGIN", "LOOM_CODEX_STDOUT")
+        + "# LOOM_CODEX_STDOUT current\n";
+    assert_eq!(champion_dispatch_marker(&quoted_legacy, "current"), None);
+    let quoted_close = concat!(
+        "==== loom-daemon dispatch: t sweep_id=later item=7 ====\n",
+        "This earlier run reported:\nCHAMPION-STEP mode=pr item=7 outcome=merged\n",
+        "# LOOM_CODEX_STDOUT_END current\n",
+    );
+    assert_eq!(
+        champion_dispatch_marker(&format!("{incomplete}{quoted_close}"), "current"),
+        None
+    );
+}
+
 // ---------------------------------------------------------- the post-state
 
 #[test]
@@ -732,6 +902,121 @@ fn a_restored_ledger_drops_the_forge_ladder_mirror() {
         after.cooling_until(4, StepRole::ChampionMerge, now + mins(1)),
         Some(now + mins(240))
     );
+}
+
+/// #16798: the mirror this host keeps of a forge rung goes with the rung. A
+/// PR whose rung was written against a head it has left is drawn, so
+/// [`OutcomeLedger::snapshot_at_heads`] drops that one window; the
+/// write-failure fallback, another PR's mirror and every other brake on the
+/// pair stay.
+#[test]
+fn a_lifted_pr_drops_its_ladder_mirror_and_nothing_else() {
+    let now = t0();
+    let mut l = OutcomeLedger::default();
+    let rung = super::super::reeval_ladder::Reeval {
+        step: StepRole::ChampionMerge,
+        rung: 4,
+        next: now + mins(240),
+        observation: None,
+        head: Some("aaaaaaa".into()),
+    };
+    l.mirror_ladder(7943, &rung, now);
+    l.mirror_ladder(7362, &rung, now);
+    l.arm(
+        9,
+        StepRole::ChampionMerge,
+        now + mins(60),
+        CooldownCause::ForgeLadderFallback,
+        now,
+    );
+    l.arm(9, StepRole::Judge, now + mins(45), CooldownCause::Noop, now);
+    let plain = l.snapshot(now);
+    assert_eq!(plain.len(), 4);
+    assert_eq!(plain.cause(7943, StepRole::ChampionMerge), Some(CooldownCause::ForgeLadder));
+    assert_eq!(
+        l.snapshot_at_heads(now, &HashMap::new()),
+        plain,
+        "nothing lifted: the plain query"
+    );
+
+    let heads = HashMap::from([
+        (7943, "bbbbbbb".into()),
+        (9, "bbbbbbb".into()),
+        (7362, "aaaaaaa".into()),
+    ]);
+    let q = l.snapshot_at_heads(now, &heads);
+    assert_eq!(q.len(), 3);
+    assert!(
+        !q.is_cooling(7943, StepRole::ChampionMerge, now),
+        "the lifted PR's mirror is gone"
+    );
+    assert!(
+        q.is_cooling(7362, StepRole::ChampionMerge, now),
+        "a PR still at its rung's head keeps its mirror"
+    );
+    assert!(
+        q.is_cooling(9, StepRole::ChampionMerge, now),
+        "a marker the forge never got stands for itself (#12516)"
+    );
+    assert!(q.is_cooling(9, StepRole::Judge, now), "another step's brake on the PR stays");
+    assert_eq!(q.cause(9, StepRole::ChampionMerge), Some(CooldownCause::ForgeLadderFallback));
+    assert_eq!(q.cause(9, StepRole::Judge), Some(CooldownCause::Noop));
+}
+
+#[test]
+fn a_shorter_captain_hold_survives_a_mirror_lift_and_restart() {
+    let now = t0();
+    let step = StepRole::ChampionMerge;
+    let rung = super::super::reeval_ladder::Reeval {
+        step,
+        rung: 4,
+        next: now + mins(240),
+        observation: None,
+        head: Some("aaaaaaa".into()),
+    };
+    let heads = HashMap::from([(7, "bbbbbbb".into())]);
+    for mirror_first in [true, false] {
+        let mut ledger = OutcomeLedger::default();
+        if mirror_first {
+            ledger.mirror_ladder(7, &rung, now);
+        }
+        ledger.arm(7, step, now + mins(10), CooldownCause::CaptainHold, now);
+        if !mirror_first {
+            ledger.mirror_ladder(7, &rung, now);
+        }
+        let at = now + chrono::Duration::seconds(1);
+        let active = ledger.snapshot_at_heads(at, &heads);
+        assert_eq!(active.cause(7, step), Some(CooldownCause::CaptainHold));
+        assert_eq!(active.until(7, step), Some(now + mins(10)));
+        let mut restarted = OutcomeLedger::default();
+        restarted.restore(ledger.persisted(at), at);
+        assert_eq!(restarted.snapshot(at), active);
+        assert!(!ledger.snapshot_at_heads(now + mins(11), &heads).is_cooling(
+            7,
+            step,
+            now + mins(11)
+        ));
+    }
+}
+
+/// The forge ladder's windows join the draw's query by [`StepCooldowns::insert`],
+/// with no cause. One that extends or equals a ledger window replaces its
+/// cause with none, so the line naming the gate reads the rung off the body
+/// instead of a stale reason (#16798); a shorter one changes nothing.
+#[test]
+fn a_window_the_forge_ladder_extends_carries_no_ledger_cause() {
+    let now = t0();
+    let mut l = OutcomeLedger::default();
+    l.arm(7943, StepRole::ChampionMerge, now + mins(60), CooldownCause::ForgeLadder, now);
+    let mut q = l.snapshot(now);
+    q.insert(7943, StepRole::ChampionMerge, now + mins(60));
+    assert_eq!(q.cause(7943, StepRole::ChampionMerge), None, "an equal window of unknown cause");
+    q.insert(7943, StepRole::ChampionMerge, now + mins(90));
+    assert_eq!(q.cause(7943, StepRole::ChampionMerge), None);
+    let mut r = l.snapshot(now);
+    r.insert(7943, StepRole::ChampionMerge, now + mins(30));
+    assert_eq!(r.cause(7943, StepRole::ChampionMerge), Some(CooldownCause::ForgeLadder));
+    assert_eq!(r.until(7943, StepRole::ChampionMerge), Some(now + mins(60)));
 }
 
 #[test]

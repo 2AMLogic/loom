@@ -312,6 +312,8 @@ async fn serve(
         // with what workers report upward, so a hold learned on any host
         // blocks the account fleet-wide within one heartbeat.
         .with_codex_health(root.clone())
+        // #16596: key-mark reports are accepted only for registered pool accounts.
+        .with_api_key_pool(root.clone())
         // #13943: and a `tokens refresh --fleet` request makes the captain
         // produce that probe on demand instead of waiting for the next tick.
         .with_token_refresh(probe),

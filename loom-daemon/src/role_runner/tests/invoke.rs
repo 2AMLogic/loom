@@ -208,6 +208,45 @@ fn test_invoke_success_on_zero_exit() {
 
 #[test]
 #[serial]
+fn invocation_telemetry_recovers_the_current_header_after_truncation_and_regrowth() {
+    for padding in [0, 2048] {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = crate::write_scope_test_support::WritableRoot::register(tmp.path());
+        let logs = tmp.path().join(".loom/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let path = role_log_path(&logs, "curator");
+        fs::write(&path, "x".repeat(1024)).unwrap();
+        let script = write_fake_script(
+            tmp.path(),
+            "rewrite.sh",
+            &format!(
+                r#"log='.loom/logs/role-curator.log'
+header=$(grep '^==== loom-daemon role_runner:' "$log" | tail -1)
+printf '%s\n' '==== loom-daemon role_runner: old role=curator ====' 'session id: deadbeef' "$header" 'session id: 12345678-abcd' '{}' > "$log"
+"#,
+                "p".repeat(padding)
+            ),
+        );
+        let mut runner = ScriptRoleInvocationRunner::new(tmp.path().to_path_buf())
+            .with_gh_bin(ws.gh.clone())
+            .with_spawn_bin(script);
+        assert_eq!(runner.invoke("curator", "/curator"), RoleTickOutcome::Success);
+        assert_eq!(fs::metadata(&path).unwrap().len() > 1024, padding > 0);
+        assert_eq!(
+            runner
+                .resolved_launch()
+                .unwrap()
+                .output
+                .codex_session_id
+                .as_deref(),
+            Some("12345678-abcd")
+        );
+        assert!(!runner.last_output().unwrap().contains("deadbeef"));
+    }
+}
+
+#[test]
+#[serial]
 fn test_invoke_failure_on_nonzero_exit_includes_output_tail() {
     let tmp = tempfile::tempdir().unwrap();
     let script = write_fake_script(tmp.path(), "fake-spawn.sh", "echo boom detail; exit 1");
@@ -374,6 +413,7 @@ fn test_invoke_exports_resolved_service_tier_and_leaves_inherited_value_when_uns
                 None,
                 None,
                 None,
+                &mut crate::role_runner::launch::TickOutput::default(),
             )
         } else {
             ScriptRoleInvocationRunner::new(root.clone())

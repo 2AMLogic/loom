@@ -43,7 +43,14 @@ impl Fixture {
 echo "$*" >> gh-calls
 case " $* " in *' --include '*) printf 'HTTP/2.0 200 OK\r\n\r\n';; esac
 case "$*" in
-  *--method\ POST*) [ ! -f write-failed ] || exit 1; cat > posted; echo '{"id":1}';;
+  *--method\ POST*)
+    [ ! -f write-failed ] || exit 1
+    cat > posted || exit 1
+    comment=$(jq -Rsc '{
+      id: 1, body: ., updated_at: (now | todateiso8601),
+      user: {login: "fixture-owner", type: "User"}, author_association: "OWNER"
+    }' posted) || exit 1
+    printf '%s\n' "$comment" | tee -a comments;;
   *comments*) [ ! -f read-failed ] || exit 1; cat comments;;
   'repo view '*) echo acme/widget;;
   *'/pulls?'*) echo '[]';;
