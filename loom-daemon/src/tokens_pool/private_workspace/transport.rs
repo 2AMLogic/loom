@@ -1,7 +1,10 @@
 //! Host session adapter boundary. No worker-controlled filesystem export paths.
 use super::*;
+use crate::session_exec::{run_with_admission, CodexAdmission};
 
 pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
+    // Bind the admission before a private launch wraps the Codex command.
+    let admission = CodexAdmission::new(&args.command);
     let root = std::env::var_os("LOOM_WORKSPACE")
         .map(PathBuf::from)
         .or_else(|| {
@@ -31,17 +34,17 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
             roots.push(machine);
         }
     }
-    let host = |mut args: crate::session_exec::HostArgs| {
+    let host = |mut args: crate::session_exec::HostArgs, admission| {
         if leased {
             bail!("a private account lease was inherited but this session is not a configured private clone; refusing a non-private launch");
         }
         if let Some((root, config)) = session_for_container(&roots, &args.container) {
             authorize_unleased(&mut args, &root, &config, &forge_auth::ExecAuth::resolve);
         }
-        crate::session_exec::run_host(args)
+        run_with_admission(args, admission)
     };
     let (Some(root), Some(name)) = (root, name) else {
-        return host(args);
+        return host(args, admission);
     };
     let private_profile = std::env::var_os("CODEX_HOME")
         .or_else(|| std::env::var_os("LOOM_CODEX_HOME"))
@@ -49,10 +52,10 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
     if private_profile.as_ref().is_some_and(|profile| {
         state_dir(profile).is_ok_and(|dir| !dir.join("workspace.json").exists())
     }) {
-        return host(args);
+        return host(args, admission);
     }
     if !configured(&root, &name)? {
-        return host(args);
+        return host(args, admission);
     }
     let (config, dir) = lifecycle::resolve(&root, &name)?;
     let selection = if !leased {
@@ -145,7 +148,7 @@ pub fn run(mut args: crate::session_exec::HostArgs) -> Result<i32> {
     if let Some(selection) = &selection {
         selection.spawned();
     }
-    let result = crate::session_exec::run_host(args);
+    let result = run_with_admission(args, admission);
     finished.store(true, std::sync::atomic::Ordering::Release);
     let _ = monitor.join();
     let outcome = match &result {
@@ -298,6 +301,9 @@ fn child_env(
         "LOOM_RUNTIME=codex".into(),
         "LOOM_PRIVATE_WORKSPACE=1".into(),
         "CARGO_INCREMENTAL=0".into(),
+        // Set on the host's Docker exec so a baked worker from before the
+        // migration also passes the cache-volume path to its child.
+        UV_PROJECT_ENV.into(),
         format!("LOOM_ACCOUNT_NAME={}", config.account),
         "LOOM_ACCOUNT_PROVIDER=codex".into(),
     ];
@@ -408,6 +414,7 @@ mod tests {
                 "LOOM_RUN_JOB_HOST=host".into(),
                 "LOOM_ROLE=guide".into(),
                 "LOOM_WORK_ORIGIN=autonomous".into(),
+                "UV_PROJECT_ENVIRONMENT=/host/venv".into(),
             ],
             &config,
             &job,
@@ -423,6 +430,16 @@ mod tests {
         // come from the host lease, never from caller-supplied environment.
         assert!(env.contains(&format!("LOOM_PRIVATE_CONTROL={}", "b".repeat(64))));
         assert!(env.contains(&"LOOM_PRIVATE_BASE_REVISION=".to_string()));
+        // The older worker inherits the Docker exec environment. The host
+        // must supply the pin even if the seat's image still defaults to /tmp.
+        let mut args = host_args(REPO);
+        args.container = job.container_id.clone();
+        args.env = env.clone();
+        let command = crate::session_exec::exec_command(&args, "id-1");
+        let argv = command.get_args().collect::<Vec<_>>();
+        assert!(argv.windows(2).any(|pair| {
+            pair[0] == "--env" && pair[1] == "UV_PROJECT_ENVIRONMENT=/workspace/cache/uv-venv"
+        }));
         assert!(!env
             .iter()
             .any(|v| v.contains("/host/") || v.starts_with("LOOM_RUN_JOB")));
@@ -684,6 +701,7 @@ mod tests {
             env: vec!["LOOM_WORKSPACE=/workspace/repo".into()],
             child_env: vec![],
             stderr_file: None,
+            codex_stdout_id: None,
             command: vec!["codex".into(), "exec".into()],
         }
     }

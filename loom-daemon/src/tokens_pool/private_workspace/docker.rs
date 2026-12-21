@@ -879,14 +879,18 @@ pub(super) fn create_replacing(config: &Config, image: &str, retained: Option<&s
         // container's `$HOME`, which is `/home/loom` here. Point the store at
         // the cache volume so Loom's own lock stays out of the work tree.
         "LOOM_LEASE_RENEW_STATE_DIR=/workspace/cache/lease-renew".into(),
-        // The seat's 512 MB `/tmp` tmpfs filled with caches that live for the
-        // container's whole multi-day life (#14929): uv's cache alone was
-        // 395 MB after two days. Pin every long-lived cache and Loom state
-        // dir to the persistent cache volume (each consumer creates its dir
-        // on demand, so a seat created before this change needs no migration).
-        // `UV_PROJECT_ENVIRONMENT` stays on /tmp deliberately: it is one
-        // per-container venv uv recreates on repo switch, not a growing cache.
+        // The seat's 512 MB `/tmp` tmpfs filled with caches and large Python
+        // environments that live across multi-day container lifetimes (#14929):
+        // uv's cache alone was 395 MB after two days, and an EDA Python repo's
+        // `UV_PROJECT_ENVIRONMENT` (`/tmp/loom-uv-venv`) reaches ~332 MiB (65%
+        // of `/tmp`, forcing cross-filesystem copies instead of hardlinks and
+        // leaving <180 MiB before PreToolUse `mktemp` fails with ENOSPC /
+        // `masker-failed`). Pin every long-lived cache, the shared per-seat uv
+        // venv (`/workspace/cache/uv-venv`, outside `/workspace/repo` and on
+        // the same volume as `/workspace/cache/uv`), and Loom state dirs to the
+        // persistent cache volume.
         "UV_CACHE_DIR=/workspace/cache/uv".into(),
+        UV_PROJECT_ENV.into(),
         "GH_CACHE_DIR=/workspace/cache/gh".into(),
         "LOOM_LISTING_CACHE_DIR=/workspace/cache/forge-listing".into(),
         "LOOM_FORGE_CALL_STATS_DIR=/workspace/cache/forge-call-stats".into(),
@@ -1148,6 +1152,45 @@ pub(super) fn prepare(
     branch: Option<&str>,
 ) -> Result<String> {
     prepare_target(config, workspace, &config.primary(), id, branch)
+}
+
+/// Free the image's legacy venv before preparation probes the seat's temp
+/// space. The caller holds the account lease, has proved this seat idle and
+/// has recorded its immutable ID. Use the image's standard tools so this can
+/// run on seats whose baked daemon predates the migration.
+pub(super) fn reclaim_legacy_uv_venv(state: &Value, id: &str) -> Result<()> {
+    if !state["Config"]["Env"].as_array().is_some_and(|env| {
+        env.iter()
+            .any(|entry| entry == "UV_PROJECT_ENVIRONMENT=/tmp/loom-uv-venv")
+    }) {
+        return Ok(());
+    }
+
+    // The legacy path is independent of TMPDIR. Select only a real directory
+    // immediately below /tmp, with no symlink traversal, and leave any
+    // same-named directory under another temp base alone.
+    command(&[
+        "exec",
+        id,
+        "/usr/bin/find",
+        "-P",
+        "/tmp",
+        "-maxdepth",
+        "1",
+        "-name",
+        "loom-uv-venv",
+        "-type",
+        "d",
+        "-exec",
+        "/usr/bin/rm",
+        "-rf",
+        "--one-file-system",
+        "--",
+        "{}",
+        "+",
+    ])
+    .context("could not reclaim the legacy private-session uv environment")?;
+    Ok(())
 }
 
 /// Prepare one repository of the account: the primary, or a lazily cloned
@@ -1597,16 +1640,25 @@ pub(super) fn prepare_with(
         args.extend(["--mirror-objects", objects]);
     }
     let output = command_env(&args, &child_env, EXEC_TIMEOUT).context("private workspace endpoint failed; use a current session image supporting private-workspace protocol")?;
-    prepare_result(&output, |path| {
+    let (revision, recovered) = prepare_result(&output, |path| {
         log::info!(
             "private session {}: reaped finished-PR worktree {path} in {}",
             config.account,
             target.repository
         );
-    })
+    })?;
+    if recovered {
+        log::info!(
+            "private session {}: clone of {} borrows its origin mirror but the seat carries no \
+             bind for it; preparation restored origin's objects and made it self-owned (#17459)",
+            config.account,
+            target.repository
+        );
+    }
+    Ok(revision)
 }
 
-fn prepare_result(output: &str, mut report_reaped: impl FnMut(&str)) -> Result<String> {
+fn prepare_result(output: &str, mut report_reaped: impl FnMut(&str)) -> Result<(String, bool)> {
     let result: Value = serde_json::from_str(output)
         .context("private workspace endpoint unavailable; update the session image before reuse")?;
     if result["protocol"] != PROTOCOL {
@@ -1625,15 +1677,29 @@ fn prepare_result(output: &str, mut report_reaped: impl FnMut(&str)) -> Result<S
     if let Some(error) = result["error"].as_str() {
         bail!("private workspace preparation refused: {error}");
     }
-    result["revision"]
+    let revision = result["revision"]
         .as_str()
         .map(str::to_owned)
-        .context("private clone did not resolve a base revision")
+        .context("private clone did not resolve a base revision")?;
+    // Optional like the reap list: an older image never reports a recovery.
+    Ok((revision, result["recovered"] == true))
 }
 
 #[cfg(test)]
 mod prepare_tests {
     use super::*;
+
+    #[test]
+    fn a_recovery_is_reported_only_when_the_worker_names_one() {
+        let plain = json!({"protocol": PROTOCOL, "revision": "a".repeat(40)}).to_string();
+        let (revision, recovered) = prepare_result(&plain, |_| {}).unwrap();
+        assert_eq!(revision, "a".repeat(40));
+        assert!(!recovered, "an older image never reports a recovery");
+        let mut reply: Value = serde_json::from_str(&plain).unwrap();
+        reply["recovered"] = json!(true);
+        let (_, recovered) = prepare_result(&reply.to_string(), |_| {}).unwrap();
+        assert!(recovered);
+    }
 
     #[test]
     fn prepare_refusal_reports_paths_before_returning_the_same_error() {

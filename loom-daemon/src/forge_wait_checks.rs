@@ -228,6 +228,7 @@ impl Clock for RealClock {
 pub struct Opts {
     pub timeout: Duration,
     pub required_only: bool,
+    pub require_configured: bool,
     /// `--settle-red` (#12011): a RED waits while anything is pending only if
     /// a failing check has no Actions run id (#15946); see [`verdict::decide_settled`].
     pub settle_red: bool,
@@ -250,6 +251,7 @@ pub struct WaitArgs {
     pub base: Option<String>,
     pub timeout: u64,
     pub required_only: bool,
+    pub require_configured: bool,
     pub settle_red: bool,
     pub min_interval: Option<u64>,
     pub max_interval: Option<u64>,
@@ -288,6 +290,7 @@ fn run_cli(args: &WaitArgs) -> (Outcome, Vec<String>) {
     let opts = Opts {
         timeout: Duration::from_secs(args.timeout),
         required_only: args.required_only,
+        require_configured: args.require_configured,
         settle_red: args.settle_red,
         base: args.base.clone(),
         min_interval,
@@ -544,6 +547,17 @@ fn poll(
             "required-lookup-failed: {}",
             st.lookup_error
         ))));
+    }
+    if opts.require_configured
+        && required
+            .as_ref()
+            .is_some_and(|names| verdict::without_authorization(names).is_empty())
+    {
+        return Ok(Poll::Done(Outcome::Error(if st.required_unreadable {
+            "required CI configuration unreadable".into()
+        } else {
+            "no required CI contexts configured".into()
+        })));
     }
     if opts.required_only && required.as_ref().is_some_and(Vec::is_empty) {
         note(

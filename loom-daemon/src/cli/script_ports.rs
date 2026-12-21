@@ -349,7 +349,8 @@ pub(crate) enum ScriptPortCommand {
     /// prompt's code blocks are pasted into a Bash tool call verbatim — or,
     /// on a runtime that reads them as a spec, hand-written around: `guide
     /// work-plan-receipt record|reset|read` owns the
-    /// `.loom-work-plan-receipt` file and `work-plan-splice` replaces the
+    /// `.loom-work-plan-receipt` file, `work-plan-region` reads the current
+    /// plan body for change detection, and `work-plan-splice` replaces the
     /// `guide:plan-body` marker region from stdin (Step 3, #15219 — the
     /// inline `rm`/redirect/`mktemp` shapes it used were denied by the
     /// default guard before execution, leaving the #13923 provenance gate
@@ -497,6 +498,13 @@ pub(crate) enum ScriptPortCommand {
     /// an error), 3 = `--probe` found systemd rejects it. New logic behind a
     /// `contract` script's name, so it lives here, not in the script.
     RamScopeLimit(super::ram_scope_limit::RamScopeLimitArgs),
+
+    /// Resolve the per-agent systemd TasksMax from LOOM_SWEEP_TASKS_MAX.
+    TasksScopeLimit {
+        /// Check that the user manager accepts TasksMax before returning it.
+        #[arg(long)]
+        probe: bool,
+    },
 
     /// Refuse content carrying a credential shape — a Claude OAuth/API key,
     /// GitHub/Tailscale/Slack token, AWS key id, private key — whatever its
@@ -690,6 +698,9 @@ impl ScriptPortCommand {
             ScriptPortCommand::ChampionHold(cmd) => cmd.run(),
             ScriptPortCommand::CheckPointsMarker(args) => args.run(),
             ScriptPortCommand::RamScopeLimit(args) => args.run(),
+            ScriptPortCommand::TasksScopeLimit { probe } => {
+                super::ram_scope_limit::run_tasks(probe)
+            }
             ScriptPortCommand::SecretScan(args) => args.run(),
             ScriptPortCommand::NotifyClearedBlockers(args) => {
                 args.run_gated(crate::tools_mode::Entry::Daemon)

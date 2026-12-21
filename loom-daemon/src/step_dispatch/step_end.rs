@@ -92,15 +92,23 @@ fn resolve_post(
     noted.flatten().or_else(read_now)
 }
 
-/// The session's outcome line in its log, read only in its own dispatch's
-/// section of the append-mode per-item log (#14874): text after the next
-/// dispatch header is a later dispatch's, not this step's. A log that never
+/// The session's outcome line in its own dispatch's log evidence (#14874).
+/// Champion uses the shared terminal-reply reader. A log that never
 /// carried a header is a launch-time refusal's whole text (the headerless
 /// fallback [`seat_dirty_line`] exists for); a log whose headers name only
 /// other dispatches supplies no evidence at all.
-fn outcome_line(step: &EndedStep) -> Option<outcome_ledger::StepOutcome> {
+pub(crate) fn outcome_line(step: &EndedStep) -> Option<outcome_ledger::StepOutcome> {
     let text = String::from_utf8_lossy(&std::fs::read(&step.log_path).ok()?).into_owned();
+    let champion = step.role.role_name() == "champion";
+    if champion {
+        let outcome = outcome_ledger::champion_dispatch_line(&text, &step.sweep_id)
+            .and_then(|line| outcome_ledger::parse_champion_reply(&line, step.role, step.item));
+        if let Some((outcome, _)) = outcome {
+            return Some(outcome);
+        }
+    }
     match outcome_ledger::dispatch_section(&text, &step.sweep_id) {
+        outcome_ledger::DispatchSection::Section(section) if champion => seat_dirty_line(section),
         outcome_ledger::DispatchSection::Section(section) => {
             outcome_ledger::parse_outcome_line(section, step.role, step.item)
                 .or_else(|| seat_dirty_line(section))
@@ -297,6 +305,12 @@ pub fn ledger_reason(spawn_reason: &str) -> Option<&'static str> {
         // one arms the refusal cooldown, doubling per further one up to
         // `MAX_SHORT_COOLDOWN`.
         "runtime_rejected" | "model_runtime_mismatch" | "admission_refused" => Some("admission"),
+        // #17336: an independent second review refused because the draw
+        // admitted a runtime the first approval already used (#16709) is a
+        // standing refusal while the other runtimes are out of quota, so it
+        // takes the same state-refusal streak. Unmapped, the ledger never saw
+        // it and the same PRs were redrawn on every tick of every host.
+        crate::step_dispatch::tick::REFUSAL_RUNTIME_EXCLUDED => Some("admission"),
         // #15972: a Judge step refused at spawn for CI still running at its
         // head is the `ci_pending` no-op's wait, spent before the session:
         // the same refusal cooldown, so the PR is asked once per cooldown.
@@ -729,6 +743,8 @@ mod tests {
         assert_eq!(ledger_reason("runtime_rejected"), Some("admission"));
         assert_eq!(ledger_reason("model_runtime_mismatch"), Some("admission"));
         assert_eq!(ledger_reason("admission_refused"), Some("admission"));
+        // #17336: an excluded-runtime refusal cools the pair like the others.
+        assert_eq!(ledger_reason("runtime_excluded"), Some("admission"));
         // #15972: a Judge step refused at spawn for running CI is the
         // `ci_pending` no-op's wait, spent before the session.
         assert_eq!(
@@ -1371,6 +1387,7 @@ mod tests {
                 memory_ceiling: None,
                 runtime: None,
                 pr_recovery: None,
+                hold_observation: None,
             },
         };
         let post = post_state(StepRole::Builder, &labels(&["loom:building"]), false);

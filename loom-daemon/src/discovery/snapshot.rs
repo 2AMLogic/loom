@@ -107,7 +107,8 @@ pub struct RepoSnapshot {
     /// The forge slug as the caller named it.
     pub slug: String,
     pub source: Source,
-    /// The tier that answered for this repo.
+    /// The discovery tier recorded for this repo. For a per-repo listing,
+    /// this comes from the chain config.
     pub tier: Tier,
     /// The worklist's `status` for the repo ([`RepoStatus::Ok`] off the
     /// worklist).
@@ -128,8 +129,9 @@ pub struct RepoSnapshot {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SnapshotStats {
     pub backend: &'static str,
-    /// The tick's tier: the most degraded tier any read repo came from
-    /// (`mirror` < `gateway` < `gh` < `none`).
+    /// The most degraded tier recorded across the tick's repos
+    /// (`mirror` < `gateway` < `gh` < `none`). The `route` label on
+    /// `loom.forge.calls` records the actual path of each listing request.
     pub tier: &'static str,
     /// Why some repo left the first tier: `transport`, `status`, `auth`,
     /// `malformed`, `not_live`, `repo_status`, `reserve`, `breaker`, ...
@@ -154,7 +156,7 @@ pub struct SnapshotStats {
     pub items: usize,
     /// Age of the stalest repo's newest evidence, Mirror only.
     pub oldest_watermark_age_secs: Option<u64>,
-    /// Repos whose watermark is older than the mirror's bound.
+    /// All worklist repos with missing or over-age watermark evidence.
     pub stale_repos: usize,
     /// Per-repo forge listing calls made for discovery: 0 while every repo
     /// is served by the mirror tier. (Per-item gate reads, such as hold
@@ -163,8 +165,8 @@ pub struct SnapshotStats {
     pub discovery_forge_reads: u64,
     /// Live per-item reads the snapshot cannot answer (#12317), by kind.
     pub live_reads: LiveReads,
-    /// Drawn Judge steps that got inputs, and why the rest did not (#16781).
-    pub judge_inputs: crate::step_dispatch::input_fingerprint::JudgeInputStats,
+    /// Drawn steps of each scoped kind that got inputs, and why the rest did not (#16781).
+    pub step_inputs: crate::step_dispatch::input_fingerprint::InputCounts,
 }
 
 /// The per-item reads of the step gather that stay live on a worklist host

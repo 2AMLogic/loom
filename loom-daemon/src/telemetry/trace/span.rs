@@ -41,8 +41,9 @@ pub enum SpanName {
     /// [`Self::CiJob`] span. Built from the JUnit XML
     /// `.config/nextest.toml`'s `ci` profile writes and `ci.yml` uploads —
     /// the only surface that carries per-test durations out of a finished
-    /// runner. Emitted for the leg's slow tail only, never one span per test;
-    /// see `ci_telemetry::nextest`.
+    /// runner. Emitted for the leg's slow tail only, never one span per test.
+    /// Retired with the CI telemetry poller (#17199): no in-repo producer
+    /// emits it; the variant stays so older journals still deserialize.
     #[serde(rename = "loom.ci.test")]
     CiTest,
     /// One work-finder tick (Issue #8860) — its own root trace per tick.
@@ -189,12 +190,43 @@ pub enum SpanName {
     /// head and key (`ee` / `market`) of the failure.
     #[serde(rename = "ratification_lane.post_failed")]
     RatificationLanePostFailed,
+    /// What one ratification-lane pass's selection decided for one open PR
+    /// (Issue #17492): an instant span, its own root, naming the repo, PR,
+    /// head, the decision (`eligible` / `clear` / `complete` / `unreadable`
+    /// / `reserved` / `refused`) and what qualifies it.
+    #[serde(rename = "ratification_lane.select")]
+    RatificationLaneSelect,
     /// One change to a repo's parked review lane (Issue #15971): an instant
     /// span, its own root, naming the repo, the cause's `ci=` token, how many
     /// PRs it holds, the action (`parked` / `unparked` / `filed` / `closed` /
     /// `closed_duplicate`) and the repo-level item.
     #[serde(rename = "review_lane.park")]
     ReviewLanePark,
+    /// One cap record the gather posted on a held PR at the multi-reviewer
+    /// thrash bound (Issue #17167): an instant span, its own root, naming the
+    /// repo and PR, the streak's length, the reviewers blocking it and each
+    /// reviewer's blocked-head count.
+    #[serde(rename = "review_thrash.park")]
+    ReviewThrashPark,
+    /// One head of a streak a `review_thrash.park` span records (Issue
+    /// #17167): an instant span, its own root, naming the repo, PR and head,
+    /// its place in the streak, the reviewers blocking it and each reviewer's
+    /// count there.
+    #[serde(rename = "review_thrash.head")]
+    ReviewThrashHead,
+    /// An operator's one-cycle Doctor grant first seen by this daemon at the
+    /// PR's head (Issue #17447): an instant span, its own root, naming the
+    /// repo, PR, the granted head, the grant comment and the cap it lifts.
+    #[serde(rename = "doctor_grant.issued")]
+    DoctorGrantIssued,
+    /// A cycle grant spent by the step spawn that dispatched its Doctor pass
+    /// (Issue #17447): an instant span, its own root, as `doctor_grant.issued`.
+    #[serde(rename = "doctor_grant.consumed")]
+    DoctorGrantConsumed,
+    /// A cycle grant first seen unconsumed at another head than the PR's
+    /// (Issue #17447): an instant span, its own root, as `doctor_grant.issued`.
+    #[serde(rename = "doctor_grant.expired")]
+    DoctorGrantExpired,
 }
 
 impl SpanName {
@@ -242,7 +274,13 @@ impl SpanName {
             Self::RatificationLaneTick => "ratification_lane.tick",
             Self::RatificationLaneKey => "ratification_lane.key",
             Self::RatificationLanePostFailed => "ratification_lane.post_failed",
+            Self::RatificationLaneSelect => "ratification_lane.select",
             Self::ReviewLanePark => "review_lane.park",
+            Self::ReviewThrashPark => "review_thrash.park",
+            Self::ReviewThrashHead => "review_thrash.head",
+            Self::DoctorGrantIssued => "doctor_grant.issued",
+            Self::DoctorGrantConsumed => "doctor_grant.consumed",
+            Self::DoctorGrantExpired => "doctor_grant.expired",
         }
     }
 }
@@ -367,6 +405,7 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                     // runtime/model/role from the `loom.sweep` close.
                     | "loom.step.outcome.class"
                     | "loom.step.outcome.effective_class"
+                    | "loom.step.missing_outcome.reason"
                     | "loom.step.outcome.reason"
                     // #14234: whether the forge post-state agreed with it.
                     | "loom.step.outcome.agrees"
@@ -393,7 +432,12 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                 // #16859: which key and outcome on a `ratification_lane.key`
                 // span; its repo, PR and head ride the generic keys above.
                 // #15329: the same keys on `ratification_lane.post_failed`.
+                // #17499: and the rubric check's class and two blob SHAs on
+                // the key span of a dispatched key.
                 || crate::role_runner::ratification_lane::KEY_SPAN_KEYS.contains(&key.as_str())
+                // #17492: which selection decision, and what qualifies it,
+                // on a `ratification_lane.select` span.
+                || crate::role_runner::ratification_lane::DECISION_SPAN_KEYS.contains(&key.as_str())
                 || super::journal::forge_output::KEYS.contains(&key.as_str())
                 || super::provenance::KEYS.contains(&key.as_str()))
                 && value.len() <= 256

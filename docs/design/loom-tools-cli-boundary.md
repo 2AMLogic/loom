@@ -1171,12 +1171,17 @@ person's own credential. In fleet mode `park-record apply`, a forge
 whole edit to the broker's scoped `POST /v1/apply_marker_edit`
 (`{repo, number, body, add_labels, remove_labels, idempotency_key}`; `body`
 is `null` when it does not change). The operation is limited to park-record
-and decision marker blocks and `loom:` labels on an existing issue or PR: the
+and decision marker blocks and `loom:` labels on an existing **issue**: the
 broker verifies the caller (`fleet-roles`), the repository, the target and
 that scope before its first mutation, writes the body before any label, and
 answers with what it read back
 (`{number, body_changed, labels_added, labels_removed, replayed}`), which the
-command reports in place of its own plan. There is no write-scope probe on
+command reports in place of its own plan. **A PR has no fleet route**: the
+ruling's grant is for existing issues, the broker refuses the number with
+`403 pr_target_rejected` before any write, and loom does not second-guess it
+(the reader's `issues/N` answers for a PR too; only the broker knows). A
+`loom:` label the repository does not carry is refused as `label_not_found`,
+never created. There is no write-scope probe on
 this route: it would consult the reader for a credential that never carries
 the write. The repository named is the invocation's `--repo`, else the one its
 unqualified read lands on (the §8.1 resolution), so the write cannot name a
@@ -1190,13 +1195,28 @@ fallback: a missing key, an unreachable broker, a refusal or an unreadable
 answer is the command's forge failure (exit 4) with the broker's reason on
 stderr, the target is left as it was, and no `gh` credential receives a write.
 
+**The broker's error shape (2am#9336).** Every non-2xx answer is
+`{error, detail, status, request_id}`: a 4xx carries its reason in `detail`,
+a 5xx keeps that for the operator's log and names it by `request_id`, and the
+client reads both, so `label_not_found`, `pr_target_rejected`,
+`repo_not_allowed`, `body_out_of_scope` and `marker_edit_conflict` reach the
+person as the broker worded them. The one failure that follows a write is a
+marker edit the broker could not finish (`502 partially_applied`,
+`applied_unverified`, or a `409` after a write): its answer carries
+`applied: {body, labels_added, labels_removed}`, the steps it confirmed, and
+the error names them and says to re-run. A re-run is safe and finishes the
+edit because every command composes from a fresh read: what landed is already
+in place, so only what is left is sent.
+
 Every other fleet write — `operator-decision resolve`'s comment and release,
 `apply --new`'s nested filing, a bare write step — is not that operation: it
 returns the forge failure (exit 4) before using a local writer. **Broker-side
-status:** the Worker did not serve `apply_marker_edit` as of `2am` main
-`525ab6c85` (2026-12-06); until it does, a fleet edit fails closed with the
-broker's refusal. The operation and the contract above are filed as
-2AMLogic/2am#9328.
+status:** the Worker serves `apply_marker_edit` since 2AMLogic/2am#9336
+(merged 2026-12-07; the operation was filed as 2AMLogic/2am#9328 with the
+contract above, and its name and fields are unchanged). Its repository list
+is `marker-edit-policy.json`, which ships empty on purpose: until a reviewed
+2am PR enrolls a repository there, a fleet edit fails closed with `403
+repo_not_allowed` and nothing written.
 
 ### 14.4 Served commands
 

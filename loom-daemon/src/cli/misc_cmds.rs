@@ -193,6 +193,7 @@ pub(crate) fn run_init(args: InitArgs) -> Result<()> {
                 || !report.removed.is_empty()
                 || !report.linked.is_empty()
                 || !report.preserved_repo_owned.is_empty()
+                || !report.discarded_pin_edits.is_empty()
                 || !report.preserved_unmanaged.is_empty()
                 || !report.migrated_repo_owned.is_empty()
                 || !report.migration_conflicts.is_empty()
@@ -224,6 +225,26 @@ pub(crate) fn run_init(args: InitArgs) -> Result<()> {
                     for file in &report.removed {
                         println!("  - {file}");
                     }
+                }
+                // Issue #16917: the file lists describe the refresh. This
+                // warning identifies the pinned edits that it discarded.
+                if !report.discarded_pin_edits.is_empty() {
+                    println!(
+                        "\nWarning: pinned but shipped: refreshed on reinstall, local edit discarded ({}):",
+                        report.discarded_pin_edits.len()
+                    );
+                    for file in &report.discarded_pin_edits {
+                        println!("  ! {file}");
+                    }
+                    println!("\n  Each path is pinned in .loom/resync-ignore, but the current");
+                    println!(
+                        "     defaults/ ships it, so the reinstall refreshed it from defaults/"
+                    );
+                    println!(
+                        "     and the pinned edit is gone. resync-installed.sh still honors the"
+                    );
+                    println!("     pin between installs. For a durable fork, use a name Loom does");
+                    println!("     not ship.");
                 }
                 // #16390: a managed directory committed as a symlink (linked
                 // install mode) is never written through — named here so the

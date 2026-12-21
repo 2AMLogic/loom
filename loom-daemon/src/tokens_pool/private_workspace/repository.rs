@@ -1,8 +1,9 @@
 use super::git_relay::RelayRead;
 use super::*;
 use serde_json::json;
-use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::process::{Command, Stdio};
 
 #[derive(clap::Subcommand)]
@@ -236,10 +237,12 @@ impl WorkerCommand {
             }
             Self::SeatReclaim(args) => {
                 let lookup = seat_reclaim::github_pr_at_head;
+                let by_number = seat_reclaim::github_pr_by_number;
                 match seat_reclaim::seat_reclaim(
                     Path::new(ROOT),
                     &args,
                     &lookup,
+                    &by_number,
                     chrono::Utc::now(),
                 ) {
                     Ok(outcome) => {
@@ -298,6 +301,21 @@ fn git_failure_cause(operation: &str, stderr: &[u8]) -> Option<&'static str> {
     Some(fallback)
 }
 
+fn worktree_removal_cause(stderr: &[u8]) -> Option<&'static str> {
+    for line in String::from_utf8_lossy(stderr).lines() {
+        if line == "fatal: working trees containing submodules cannot be moved or removed" {
+            return Some("initialized submodule");
+        }
+        if line.ends_with(" contains modified or untracked files, use --force to delete it") {
+            return Some("modified or untracked files");
+        }
+        if line.starts_with("fatal: cannot remove a locked working tree") {
+            return Some("worktree locked");
+        }
+    }
+    None
+}
+
 pub(super) fn git(root: &Path, args: &[&str]) -> Result<String> {
     git_envs(root, args, &[], &[])
 }
@@ -312,6 +330,17 @@ fn git_envs(
     add: &[(String, String)],
     strip: &[&str],
 ) -> Result<String> {
+    let mut command = git_command(root, args);
+    for (name, value) in add {
+        command.env(name, value);
+    }
+    for name in strip {
+        command.env_remove(name);
+    }
+    git_output(&mut command, args)
+}
+
+fn git_command(root: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -325,21 +354,29 @@ fn git_envs(
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
-    for (name, value) in add {
-        command.env(name, value);
-    }
-    for name in strip {
-        command.env_remove(name);
-    }
-    let operation = args.first().copied().unwrap_or("operation");
-    if operation == "push" {
+    command
+}
+
+fn git_output(command: &mut Command, args: &[&str]) -> Result<String> {
+    let subcommand = match args {
+        ["-c", _, subcommand @ ..] => subcommand,
+        _ => args,
+    };
+    let operation = subcommand.first().copied().unwrap_or("operation");
+    let removing_worktree = subcommand.starts_with(&["worktree", "remove"]);
+    if operation == "push" || removing_worktree {
         command.env("LC_ALL", "C");
     }
     let result = command.output().context("start workspace Git operation")?;
     if !result.status.success() {
         // Neither URLs nor Git's stderr are emitted: a configured helper may
         // include a secret in its own diagnostic. Preserve the clone in place.
-        let cause = git_failure_cause(operation, &result.stderr)
+        let cause = if removing_worktree {
+            worktree_removal_cause(&result.stderr)
+        } else {
+            git_failure_cause(operation, &result.stderr)
+        };
+        let cause = cause
             .map(|cause| format!(", cause: {cause}"))
             .unwrap_or_default();
         bail!(
@@ -348,6 +385,10 @@ fn git_envs(
         );
     }
     String::from_utf8(result.stdout).context("workspace Git returned invalid text")
+}
+
+pub(super) fn origin_matches(repo: &Path, expected: &str) -> Result<bool> {
+    Ok(git(repo, &["remote", "get-url", "origin"])?.trim() == expected)
 }
 
 /// The Git child shape a relay-routed preparation read uses (#14935): the
@@ -371,12 +412,15 @@ pub(super) fn git_routed(
 pub(super) struct PrepareOutcome {
     pub(super) revision: String,
     pub(super) reaped: Vec<String>,
+    /// This call made a borrowing clone self-owned because its bind was
+    /// absent (#17459).
+    pub(super) recovered: bool,
 }
 
 #[derive(Debug)]
 pub(super) struct PrepareFailure {
     error: anyhow::Error,
-    reaped: Vec<String>,
+    pub(super) reaped: Vec<String>,
 }
 
 impl std::fmt::Display for PrepareFailure {
@@ -399,6 +443,7 @@ pub(super) fn prepare_response(
             "protocol": PROTOCOL,
             "revision": outcome.revision,
             "reaped_worktrees": outcome.reaped,
+            "recovered": outcome.recovered,
         }),
         Err(failure) => json!({
             "protocol": PROTOCOL,
@@ -445,7 +490,11 @@ pub(super) fn prepare_with_relay(
 ) -> Result<PrepareOutcome, PrepareFailure> {
     let mut reaped = Vec::new();
     match prepare_revision(root, args, has_finished_pr, temp_base, &mut reaped, relay) {
-        Ok(revision) => Ok(PrepareOutcome { revision, reaped }),
+        Ok((revision, recovered)) => Ok(PrepareOutcome {
+            revision,
+            reaped,
+            recovered,
+        }),
         Err(error) => Err(PrepareFailure { error, reaped }),
     }
 }
@@ -490,7 +539,7 @@ fn prepare_revision(
     temp_base: &Path,
     reaped: &mut Vec<String>,
     relay: Option<&RelayRead>,
-) -> Result<String> {
+) -> Result<(String, bool)> {
     valid_base(&args.base)?;
     require_writable_temp(temp_base)?;
     if args.account.is_empty() || args.container_id.is_empty() {
@@ -580,20 +629,37 @@ fn prepare_revision(
     {
         bail!("workspace must own a real clone and private Git objects, without symlinks");
     }
-    verify_alternates(&repo, args.mirror_objects.as_deref())?;
     private_metadata(&repo.join(".git"))?;
+    // A clone borrowing its own canonical mirror while the host bound none
+    // (#17459) is made self-owned below instead of refused for good; every
+    // other alternate keeps its refusal.
+    let unbound = if borrow.is_none() {
+        unbound_borrower(&repo, mirror_alternate(&args.repository).as_deref())?
+    } else {
+        false
+    };
+    if !unbound {
+        verify_alternates(&repo, borrow.as_deref())?;
+    }
     if Path::new(git(&repo, &["rev-parse", "--show-toplevel"])?.trim()).canonicalize()? != repo {
         bail!("workspace clone is not its own independent Git root");
     }
-    if git(&repo, &["remote", "get-url", "origin"])?.trim() != args.repository {
+    if !origin_matches(&repo, &args.repository)? {
         bail!("private clone origin changed; preserve work and restore its verified identity");
     }
     // A fresh clone borrows from its mirror: normalize the alternate git
     // wrote (or establish it), then shed the local copies. An existing clone
     // migrates in place through the same idempotent step, keeping every ref,
     // the index, linked worktrees and unpublished commits (#14680).
+    let mut recovered = false;
     if let Some(objects) = borrow {
         borrow_published(&repo, &objects, fresh_clone)?;
+    } else if unbound {
+        let staging = root
+            .join("work")
+            .join(format!(".recovering-{}", args.slug.as_deref().unwrap_or("repo")));
+        recover_unbound_borrower(&root, &repo, &staging, &args.repository, &args.account, relay)?;
+        recovered = true;
     }
     git_relay::git_read(&repo, &["fetch", "--prune", "origin"], relay, &args.repository)?;
     restore_evicted_tree(&repo)?;
@@ -690,7 +756,7 @@ fn prepare_revision(
     identity.container_id = args.container_id.clone();
     identity.revision.clone_from(&revision);
     save(&record, &identity)?;
-    Ok(revision)
+    Ok((revision, recovered))
 }
 
 /// The `git clone` argument list, borrowing from the origin object mirror
@@ -727,20 +793,29 @@ fn clone_args<'a>(
 /// mirror — is refused, preserving the work in place. The caller decides
 /// what is authorized: preparation passes the mirror the host bound (or
 /// `None`, refusing every alternate), admission passes the repository's
-/// canonical mirror path.
-pub(super) fn verify_alternates(repo: &Path, mirror: Option<&str>) -> Result<()> {
+/// canonical mirror path. Preparation first recovers the one recoverable
+/// shape — exactly that canonical path with no bind ([`unbound_borrower`],
+/// #17459) — so the refusal here never meets it.
+pub(crate) fn verify_alternates(repo: &Path, mirror: Option<&str>) -> Result<()> {
     let file = repo.join(".git/objects/info/alternates");
-    let content = match std::fs::read_to_string(&file) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
     let Some(expected) = mirror else {
+        // Refuse any entry without opening it. An unexpected alternate can
+        // be unreadable or a special file.
+        match std::fs::symlink_metadata(&file) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
         bail!(
             "workspace must own a real clone and private Git objects; its object alternate is \
              not authorized for this session (a clone that already borrows needs its mirror \
              bind back: restore the mirror, or re-enable accounts.session.objectMirrors)"
         );
+    };
+    let content = match std::fs::read_to_string(&file) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
     };
     if content.lines().count() > 1 || content.trim() != expected {
         bail!(
@@ -755,7 +830,7 @@ pub(super) fn verify_alternates(repo: &Path, mirror: Option<&str>) -> Result<()>
 /// together with a matching alternates file, it makes re-preparation skip
 /// straight past the migration; absent (an interrupted migration), the whole
 /// idempotent step simply runs again.
-const MIRROR_MIGRATED: &str = ".git/objects/info/loom-migrated";
+pub(super) const MIRROR_MIGRATED: &str = ".git/objects/info/loom-migrated";
 
 /// Make `repo` borrow its repository's published objects from the mirror at
 /// `objects`, shedding the local copies (#14680). Every step is idempotent
@@ -816,6 +891,779 @@ pub(super) fn borrow_published(repo: &Path, objects: &str, fresh: bool) -> Resul
     // every ref of this clone must resolve through mirror + local objects.
     git(repo, &["fsck", "--full"])?;
     std::fs::write(repo.join(MIRROR_MIGRATED), format!("{objects}\n"))?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// A borrowing clone whose mirror bind is absent (#17459).
+// ---------------------------------------------------------------------------
+
+/// The refusal every unrecoverable case shares, so a step's log can name it.
+pub(super) const UNBOUND_BORROWER: &str =
+    "private clone borrows its origin mirror but this session carries no bind for it";
+
+const RECOVERY_OWNER: &str = "loom-recovery";
+const RECOVERY_ORIGIN: &str = "origin.git";
+const RECOVERY_LOCAL_OBJECTS: &str = "local-objects";
+const RECOVERY_REFS: &str = "refs.git";
+const RECOVERY_REF_LOCK: &str = "ref-lock";
+const RECOVERY_TMP_PREFIX: &str = "loom-recovering-";
+const ORIGIN_TRACKING: &str = "refs/remotes/origin/";
+const STANDARD_ORIGIN_FETCH: &str = "+refs/heads/*:refs/remotes/origin/*";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RecoveryStep {
+    Staging,
+    Staged,
+    Proven,
+    #[cfg(test)]
+    RefGitKilled,
+    Copied,
+    UpdatedRefs,
+}
+
+#[cfg(test)]
+thread_local! {
+    static RECOVERY_STOP: std::cell::Cell<Option<RecoveryStep>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Stop at a durable boundary without cleanup, as if the worker were killed.
+#[cfg(test)]
+pub(super) fn stop_recovery_after(step: Option<RecoveryStep>) {
+    RECOVERY_STOP.with(|stop| stop.set(step));
+}
+
+fn checkpoint(_step: RecoveryStep) -> Result<()> {
+    #[cfg(test)]
+    if RECOVERY_STOP.with(|stop| stop.get()) == Some(_step) {
+        RECOVERY_STOP.with(|stop| stop.set(None));
+        bail!("recovery interrupted after {_step:?}");
+    }
+    Ok(())
+}
+
+fn unbound_borrower(repo: &Path, canonical: Option<&str>) -> Result<bool> {
+    let Some(canonical) = canonical else {
+        return Ok(false);
+    };
+    let alternate = repo.join(".git/objects/info/alternates");
+    match std::fs::symlink_metadata(&alternate) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+        Ok(metadata) if !metadata.is_file() => return Ok(false),
+        Ok(_) => {}
+    }
+    let content = std::fs::read_to_string(alternate)?;
+    Ok(content.strip_suffix('\n').unwrap_or(&content) == canonical)
+}
+
+/// Validate a deterministic scratch directory, then establish ownership before
+/// the clone creates any payload. A kill after mkdir can leave an empty
+/// directory, and a kill during cleanup leaves the marker until the payload
+/// is gone. Paths used by other work stay outside this directory.
+fn open_recovery_staging(staging: &Path, git_dir: &Path) -> Result<()> {
+    let work = staging.parent().context("recovery has no work directory")?;
+    for path in [work, staging] {
+        match std::fs::create_dir(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !path.symlink_metadata()?.is_dir() {
+                    bail!("recovery path {} must be a real directory", path.display());
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    let marker = staging.join(RECOVERY_OWNER);
+    match marker.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() && metadata.len() == 0 => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::read_dir(staging)?.next().is_some() {
+                bail!(
+                    "unrecognized directory where the recovery staging clone belongs ({})",
+                    staging.display()
+                );
+            }
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(marker)?;
+        }
+        Err(error) => return Err(error.into()),
+        Ok(_) => bail!("unrecognized recovery owner marker at {}", marker.display()),
+    }
+    clear_recovery_payload(staging, git_dir)
+}
+
+fn clear_recovery_payload(staging: &Path, git_dir: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(staging)? {
+        let entry = entry?;
+        let recognized = match entry.file_name().to_str() {
+            Some(RECOVERY_OWNER | RECOVERY_REF_LOCK) => entry.file_type()?.is_file(),
+            Some(RECOVERY_ORIGIN | RECOVERY_LOCAL_OBJECTS | RECOVERY_REFS) => {
+                entry.file_type()?.is_dir()
+            }
+            _ => false,
+        };
+        if !recognized {
+            bail!("unrecognized recovery staging entry at {}", entry.path().display());
+        }
+    }
+    release_recovery_locks(staging, git_dir)?;
+    for child in [RECOVERY_ORIGIN, RECOVERY_LOCAL_OBJECTS, RECOVERY_REFS] {
+        match std::fs::remove_dir_all(staging.join(child)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn close_recovery_staging(staging: &Path, git_dir: &Path) -> Result<()> {
+    clear_recovery_payload(staging, git_dir)?;
+    std::fs::remove_file(staging.join(RECOVERY_OWNER))?;
+    std::fs::remove_dir(staging)?;
+    Ok(())
+}
+
+/// Prove connectivity against an isolated view of the clone's own objects
+/// plus the verified origin snapshot. At that point it is safe to install
+/// those objects, reconcile tracking refs, and remove the alternate, in that
+/// order. The alternate stays live until the last step, including on a retry
+/// after an interrupted clone, proof, copy, or ref transaction.
+fn recover_unbound_borrower(
+    root: &Path,
+    repo: &Path,
+    staging: &Path,
+    repository: &str,
+    account: &str,
+    relay: Option<&RelayRead>,
+) -> Result<()> {
+    let refused = |detail: String| {
+        anyhow::anyhow!(
+            "{UNBOUND_BORROWER}: {detail}; recreate the seat with its mirror bind \
+             (accounts.session.objectMirrors on and this repository's mirror present on the host) \
+             to keep borrowing. If origin no longer serves the required objects, use \
+             `loom-daemon accounts session attach {account}` to inspect the local work before \
+             dropping any refs or replacing the clone; list missing objects with \
+             `git fsck --connectivity-only --no-reflogs`"
+        )
+    };
+    let git_dir = repo.join(".git");
+    open_recovery_staging(staging, &git_dir).map_err(|error| refused(error.to_string()))?;
+    checkpoint(RecoveryStep::Staging)?;
+
+    let origin = staging.join(RECOVERY_ORIGIN);
+    let staged_objects = origin.join("objects");
+    let live_objects = git_dir.join("objects");
+    if let Err(error) = git_relay::git_read(
+        staging,
+        &[
+            "clone",
+            "--mirror",
+            "--no-local",
+            "--",
+            repository,
+            RECOVERY_ORIGIN,
+        ],
+        relay,
+        repository,
+    ) {
+        close_recovery_staging(staging, &git_dir)?;
+        return Err(refused(format!("its objects could not be staged from origin ({error})")));
+    }
+    checkpoint(RecoveryStep::Staged)?;
+
+    let proof = (|| {
+        add_local_object_view(staging, &staged_objects, &live_objects)?;
+        let (mut roots, changes) = recovery_refs(repo, &origin)?;
+        stash_roots(repo, &mut roots)?;
+        prove_connected(root, repo, &staged_objects, &roots)?;
+        Ok::<_, anyhow::Error>(changes)
+    })();
+    let changes = match proof {
+        Ok(changes) => changes,
+        Err(error) => {
+            close_recovery_staging(staging, &git_dir)?;
+            return Err(refused(format!(
+                "could not prove local work connects using origin's objects ({error})"
+            )));
+        }
+    };
+    checkpoint(RecoveryStep::Proven)?;
+
+    install_recovery(repo, &git_dir, staging, &staged_objects, &changes)
+        .map_err(|error| refused(error.to_string()))?;
+    checkpoint(RecoveryStep::UpdatedRefs)?;
+
+    close_recovery_staging(staging, &git_dir)?;
+    let info = live_objects.join("info");
+    match std::fs::remove_file(repo.join(MIRROR_MIGRATED)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    std::fs::remove_file(info.join("alternates"))?;
+    Ok(())
+}
+
+/// Expose only the real local pack and loose-object directories to the
+/// scratch Git process. In particular, the live objects/info/alternates
+/// never enters this view, even if its target is actually readable.
+fn add_local_object_view(staging: &Path, staged: &Path, live: &Path) -> Result<()> {
+    let local = staging.join(RECOVERY_LOCAL_OBJECTS);
+    std::fs::create_dir(&local)?;
+    for entry in std::fs::read_dir(live)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if (name == "pack" || loose_object_dir(&name.to_string_lossy()))
+            && entry.file_type()?.is_dir()
+        {
+            std::os::unix::fs::symlink(entry.path(), local.join(name))?;
+        }
+    }
+    let mut alternate = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(staged.join("info/alternates"))?;
+    writeln!(alternate, "../../{RECOVERY_LOCAL_OBJECTS}")?;
+    Ok(())
+}
+
+fn loose_object_dir(name: &str) -> bool {
+    name.len() == 2 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+struct TrackingChange {
+    name: String,
+    old: String,
+    new: Option<String>,
+}
+
+/// Keep local refs as proof roots, but substitute the snapshot's branch tips
+/// for origin's standard tracking refs, just as a fetch with pruning would.
+fn recovery_refs(repo: &Path, origin: &Path) -> Result<(BTreeSet<String>, Vec<TrackingChange>)> {
+    let staged = git(
+        origin,
+        &[
+            "for-each-ref",
+            "--format=%(refname:strip=2) %(objectname)",
+            "refs/heads/",
+        ],
+    )?;
+    let served: BTreeMap<_, _> = staged
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .collect();
+    let mut roots: BTreeSet<String> = served.values().map(|oid| (*oid).to_owned()).collect();
+    let mut changes = Vec::new();
+    let standard =
+        git(repo, &["config", "--get-all", "remote.origin.fetch"])?.trim() == STANDARD_ORIGIN_FETCH;
+    let refs = git(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%09%(objectname)%09%(symref)",
+        ],
+    )?;
+    for line in refs.lines() {
+        let mut fields = line.splitn(3, '\t');
+        let name = fields.next().context("missing proof ref name")?;
+        let oid = fields.next().context("missing proof ref object")?;
+        let symref = fields.next().context("missing proof symref target")?;
+        if standard && name == "refs/remotes/origin/HEAD" && symref.starts_with(ORIGIN_TRACKING) {
+            continue;
+        }
+        if let Some(branch) = name
+            .strip_prefix(ORIGIN_TRACKING)
+            .filter(|_| standard && symref.is_empty())
+        {
+            let new = served.get(branch).copied();
+            if new != Some(oid) {
+                changes.push(TrackingChange {
+                    name: name.into(),
+                    old: oid.into(),
+                    new: new.map(str::to_owned),
+                });
+            }
+        } else {
+            roots.insert(oid.into());
+        }
+    }
+    Ok((roots, changes))
+}
+
+/// Reserve the live files using Git's lock names, with hard links that let a
+/// retry identify exactly the locks owned by an interrupted recovery. Git's
+/// subprocess only writes to scratch, where its own locks can be discarded
+/// even if it is killed in the middle of preparing the transaction.
+fn reserve_recovery_refs(staging: &Path, git_dir: &Path, changes: &[TrackingChange]) -> Result<()> {
+    let anchor = staging.join(RECOVERY_REF_LOCK);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&anchor)?;
+    for relative in
+        std::iter::once("packed-refs").chain(changes.iter().map(|change| change.name.as_str()))
+    {
+        let lock = git_dir.join(format!("{relative}.lock"));
+        std::fs::create_dir_all(lock.parent().context("ref lock has no parent")?)?;
+        std::fs::hard_link(&anchor, lock)?;
+    }
+    Ok(())
+}
+
+fn release_recovery_locks(staging: &Path, git_dir: &Path) -> Result<()> {
+    fn remove_owned_lock(path: &Path, anchor: &std::fs::Metadata) -> std::io::Result<()> {
+        match path.symlink_metadata() {
+            Ok(meta)
+                if meta.is_file() && meta.dev() == anchor.dev() && meta.ino() == anchor.ino() =>
+            {
+                std::fs::remove_file(path)
+            }
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn release_tracking_locks(dir: &Path, anchor: &std::fs::Metadata) -> std::io::Result<()> {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                release_tracking_locks(&entry.path(), anchor)?;
+            } else if entry.file_name().as_encoded_bytes().ends_with(b".lock") {
+                remove_owned_lock(&entry.path(), anchor)?;
+            }
+        }
+        Ok(())
+    }
+
+    let path = staging.join(RECOVERY_REF_LOCK);
+    let anchor = match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() && meta.len() == 0 => meta,
+        Ok(_) => bail!("invalid recovery ref lock anchor"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    remove_owned_lock(&git_dir.join("packed-refs.lock"), &anchor)?;
+    release_tracking_locks(&git_dir.join(ORIGIN_TRACKING), &anchor)?;
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+fn install_recovery(
+    repo: &Path,
+    git_dir: &Path,
+    staging: &Path,
+    staged_objects: &Path,
+    changes: &[TrackingChange],
+) -> Result<()> {
+    let install_objects = || {
+        copy_origin_objects(staged_objects, &git_dir.join("objects"))
+            .context("could not install origin's proven objects")?;
+        checkpoint(RecoveryStep::Copied)
+    };
+    if changes.is_empty() {
+        return install_objects();
+    }
+
+    let result: Result<()> = (|| {
+        reserve_recovery_refs(staging, git_dir, changes)
+            .context("could not reconcile origin tracking refs")?;
+        let refs = stage_tracking_refs(repo, git_dir, staging, staged_objects, changes)?;
+        install_objects()?;
+        // All expected tips were checked under the live reservations.
+        // Publish each file by rename, keeping the reservations until the
+        // last write. On interruption the alternate is still present and
+        // the next proof computes a fresh transaction from the current refs.
+        for change in changes {
+            let log = Path::new("logs").join(&change.name);
+            publish_ref_file(&refs.join(&log), &git_dir.join(&log))?;
+        }
+        publish_ref_file(&refs.join("packed-refs"), &git_dir.join("packed-refs"))?;
+        for change in changes {
+            publish_ref_file(&refs.join(&change.name), &git_dir.join(&change.name))?;
+        }
+        Ok(())
+    })();
+    let released = release_recovery_locks(staging, git_dir);
+    result?;
+    released
+}
+
+fn stage_tracking_refs(
+    repo: &Path,
+    git_dir: &Path,
+    staging: &Path,
+    objects: &Path,
+    changes: &[TrackingChange],
+) -> Result<PathBuf> {
+    let format = git(
+        repo,
+        &[
+            "config",
+            "--default",
+            "files",
+            "--get",
+            "extensions.refStorage",
+        ],
+    )?;
+    if format.trim() != "files" {
+        bail!("recovery cannot reconcile origin tracking refs with this Git ref storage format");
+    }
+    let hash = git(repo, &["rev-parse", "--show-object-format"])?;
+    let refs = staging.join(RECOVERY_REFS);
+    git(
+        staging,
+        &[
+            "init",
+            "--bare",
+            "--template=",
+            &format!("--object-format={}", hash.trim()),
+            RECOVERY_REFS,
+        ],
+    )?;
+
+    let snapshot = |relative: &Path| -> Result<()> {
+        let from = git_dir.join(relative);
+        if from.try_exists()? {
+            let to = refs.join(relative);
+            std::fs::create_dir_all(to.parent().context("ref snapshot has no parent")?)?;
+            std::fs::copy(from, to)?;
+        }
+        Ok(())
+    };
+    snapshot(Path::new("packed-refs"))?;
+    for change in changes {
+        snapshot(Path::new(&change.name))?;
+        snapshot(&Path::new("logs").join(&change.name))?;
+    }
+    let reflogs = git(
+        repo,
+        &[
+            "config",
+            "--default",
+            "true",
+            "--get",
+            "core.logAllRefUpdates",
+        ],
+    )?;
+    let mut child = git_command(
+        &refs,
+        &[
+            "-c",
+            &format!("core.logAllRefUpdates={}", reflogs.trim()),
+            "update-ref",
+            "--no-deref",
+            "--stdin",
+        ],
+    )
+    .env("GIT_OBJECT_DIRECTORY", objects)
+    .env("GIT_NO_REPLACE_OBJECTS", "1")
+    .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .spawn()
+    .context("start origin tracking ref transaction")?;
+    let mut input = child.stdin.take().expect("piped update-ref input");
+    let mut output = BufReader::new(child.stdout.take().expect("piped update-ref output"));
+    let result = (|| {
+        writeln!(input, "start")?;
+        for change in changes {
+            if let Some(new) = &change.new {
+                writeln!(input, "update {} {new} {}", change.name, change.old)?;
+            } else {
+                writeln!(input, "delete {} {}", change.name, change.old)?;
+            }
+        }
+        writeln!(input, "prepare")?;
+        let mut response = String::new();
+        output.read_line(&mut response)?;
+        output.read_line(&mut response)?;
+        if response != "start: ok\nprepare: ok\n" {
+            bail!("could not reconcile origin tracking refs");
+        }
+        #[cfg(test)]
+        if checkpoint(RecoveryStep::RefGitKilled).is_err() {
+            child.kill()?;
+            bail!("interrupted after killing the prepared Git ref transaction");
+        }
+        writeln!(input, "commit")?;
+        response.clear();
+        output.read_line(&mut response)?;
+        if response != "commit: ok\n" {
+            bail!("could not commit origin tracking refs");
+        }
+        Ok(())
+    })();
+    drop(input);
+    let status = child
+        .wait()
+        .context("wait for origin tracking ref transaction")?;
+    result?;
+    if !status.success() {
+        bail!("origin tracking ref transaction exited with {status}");
+    }
+    Ok(refs)
+}
+
+fn publish_ref_file(staged: &Path, live: &Path) -> Result<()> {
+    if staged.try_exists()? {
+        std::fs::create_dir_all(live.parent().context("ref file has no parent")?)?;
+        std::fs::rename(staged, live)?;
+    } else {
+        match std::fs::remove_file(live) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Resolve each numbered stash directly through Git's ref backend. A reflog
+/// walk (including git stash list) silently omits entries with missing
+/// objects, precisely the case recovery needs to catch.
+fn stash_roots(repo: &Path, roots: &mut BTreeSet<String>) -> Result<()> {
+    let status = git_command(repo, &["reflog", "exists", "refs/stash"])
+        .output()?
+        .status;
+    match status.code() {
+        Some(1) => return Ok(()),
+        Some(0) => {}
+        _ => bail!("could not check the stash reflog"),
+    }
+    // The entry count comes from the reflog file itself, not from parsing a
+    // Git error message whose wording differs between Git versions.
+    let log = git(
+        repo,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "logs/refs/stash",
+        ],
+    )?;
+    let entries = std::fs::read(log.trim())
+        .context("read the stash reflog")?
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .count();
+    for index in 0..entries {
+        let selector = format!("refs/stash@{{{index}}}");
+        let output = git_command(repo, &["rev-parse", "--verify", &selector]).output()?;
+        if !output.status.success() {
+            bail!("could not read saved stash entry {index}");
+        }
+        roots.insert(String::from_utf8(output.stdout)?.trim().into());
+    }
+    Ok(())
+}
+
+/// Explicit roots keep fsck from reading obsolete tracking tips. Run from
+/// each real worktree so Git checks its HEAD and index using its own metadata.
+fn prove_connected(
+    root: &Path,
+    repo: &Path,
+    objects: &Path,
+    roots: &BTreeSet<String>,
+) -> Result<()> {
+    for entry in worktree_entries(repo)? {
+        // The registered worktree can still hold local work even if its
+        // checkout is offline. Keep borrowing until we can check its index
+        // and operation state as well as the recorded HEAD.
+        let worktree = entry.path.canonicalize().with_context(|| {
+            format!("recovery cannot inspect registered worktree {}", entry.path.display())
+        })?;
+        if !worktree.starts_with(root) {
+            bail!("recovery worktree is outside the private volume");
+        }
+        let mut roots: Vec<_> = roots.iter().map(String::as_str).collect();
+        let main_git_dir = repo.join(".git");
+        let git_dir = git(&worktree, &["rev-parse", "--absolute-git-dir"])?;
+        let git_dir = Path::new(git_dir.trim_end_matches('\n')).canonicalize()?;
+        let private_refs;
+        if worktree != repo {
+            let common =
+                git(&worktree, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+            if Path::new(common.trim_end_matches('\n')).canonicalize()? != main_git_dir
+                || git_dir.parent() != Some(main_git_dir.join("worktrees").as_path())
+            {
+                bail!("recovery worktree is outside this clone's Git metadata");
+            }
+            private_refs = git(
+                &worktree,
+                &[
+                    "for-each-ref",
+                    "--format=%(objectname)",
+                    "refs/bisect/",
+                    "refs/worktree/",
+                    "refs/rewritten/",
+                ],
+            )?;
+            roots.extend(private_refs.lines());
+        }
+        roots.extend(entry.head.as_deref());
+        let operations = operation_roots(&worktree, &git_dir)?;
+        roots.extend(operations.iter().map(String::as_str));
+        // Bound argv size for repositories with very large ref sets.
+        let mut batches = roots.chunks(4096);
+        loop {
+            let batch = batches.next().unwrap_or_default();
+            let mut args = vec![
+                "fsck",
+                "--full",
+                "--connectivity-only",
+                "--no-reflogs",
+                "--cache",
+                "--no-dangling",
+            ];
+            args.extend_from_slice(batch);
+            let mut command = git_command(&worktree, &args);
+            git_output(
+                command
+                    .env("GIT_OBJECT_DIRECTORY", objects)
+                    .env("GIT_NO_REPLACE_OBJECTS", "1")
+                    .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES"),
+                &args,
+            )?;
+            if batches.len() == 0 {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Git's operation state is per worktree. Merge can name several parents,
+/// and an autostash or conflict-resolution tree may exist only here.
+fn operation_roots(worktree: &Path, git_dir: &Path) -> Result<Vec<String>> {
+    for state in ["rebase-apply", "rebase-merge", "sequencer", "BISECT_START"] {
+        if git_dir.join(state).try_exists()? {
+            bail!("finish the Git operation ({state}) in {} before recovering", worktree.display());
+        }
+    }
+
+    let mut roots = Vec::new();
+    for state in [
+        "MERGE_HEAD",
+        "MERGE_AUTOSTASH",
+        "AUTO_MERGE",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "REBASE_HEAD",
+        "ORIG_HEAD",
+    ] {
+        // ORIG_HEAD alone is historical. During an operation it can also
+        // be the commit used to abort the operation.
+        if state == "ORIG_HEAD" && roots.is_empty() {
+            break;
+        }
+        match std::fs::read_to_string(git_dir.join(state)) {
+            Ok(value) => {
+                let oids = value.trim_end_matches('\n');
+                for oid in oids.split('\n') {
+                    if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        bail!("invalid Git operation state ({state}) in {}", worktree.display());
+                    }
+                    roots.push(oid.to_owned());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("read Git operation state {state}"));
+            }
+        }
+    }
+    Ok(roots)
+}
+
+/// Copy every object the staging clone holds into the clone's object store
+/// (#17459): its packs and — a small fetch is unpacked rather than packed —
+/// its loose objects, each linked where the volume allows and copied
+/// otherwise, each through a prefixed temporary name so an interrupted copy
+/// never leaves a partial object under its final name. A file already
+/// present is complete — object names derive from their content — so a
+/// retry skips it. A pack is written before its index: an interruption
+/// between the two leaves an index-less pack Git ignores, which the retry
+/// completes.
+fn copy_origin_objects(from: &Path, to: &Path) -> Result<()> {
+    /// A pack before the index that makes it readable, everything else last.
+    fn pack_rank(path: &Path) -> (u8, String) {
+        let name = file_name(path);
+        (
+            match name.rsplit_once('.') {
+                Some((_, "pack")) => 0,
+                Some((_, "idx")) => 1,
+                _ => 2,
+            },
+            name,
+        )
+    }
+    fn file_name(path: &Path) -> String {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+    fn plain_rank(path: &Path) -> (u8, String) {
+        (0, file_name(path))
+    }
+    /// Link or copy every regular file of `source` into `target`, in
+    /// `rank` order, under its own name.
+    fn link_files(source: &Path, target: &Path, rank: fn(&Path) -> (u8, String)) -> Result<()> {
+        std::fs::create_dir_all(target)?;
+        for entry in std::fs::read_dir(target)?.flatten() {
+            let path = entry.path();
+            if file_name(&path).starts_with(RECOVERY_TMP_PREFIX) && entry.file_type()?.is_file() {
+                std::fs::remove_file(&path)?;
+            }
+        }
+        let mut files: Vec<PathBuf> = std::fs::read_dir(source)?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()))
+            .collect();
+        files.sort_by_key(|path| rank(path));
+        for path in files {
+            let name = path
+                .file_name()
+                .context("origin object has no file name")?
+                .to_string_lossy()
+                .into_owned();
+            let final_path = target.join(&name);
+            if final_path.symlink_metadata().is_ok() {
+                continue;
+            }
+            let temp = target.join(format!("{RECOVERY_TMP_PREFIX}{name}"));
+            if std::fs::hard_link(&path, &temp).is_err() {
+                std::fs::copy(&path, &temp)?;
+            }
+            std::fs::rename(&temp, &final_path)?;
+        }
+        Ok(())
+    }
+    link_files(&from.join("pack"), &to.join("pack"), pack_rank)?;
+    let mut directories: Vec<String> = std::fs::read_dir(from)?
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| loose_object_dir(name))
+        .collect();
+    directories.sort();
+    for name in directories {
+        link_files(&from.join(&name), &to.join(&name), plain_rank)?;
+    }
     Ok(())
 }
 
@@ -1170,6 +2018,113 @@ pub(super) fn working_tree_entries(repo: &Path) -> std::io::Result<Vec<PathBuf>>
     Ok(out)
 }
 
+/// Only ordinary cached entries (`H`) let status compare every tracked file.
+/// `ls-files -v` uses lowercase tags for assume-unchanged and `S` for
+/// skip-worktree. C-quoting keeps each path on one UTF-8 line.
+pub(super) fn index_hides_tracked_paths(path: &Path) -> Result<bool> {
+    let entries = git(path, &["-c", "core.quotePath=true", "ls-files", "-v"])?;
+    Ok(entries.lines().any(|entry| !entry.starts_with("H ")))
+}
+
+/// Explicit refs private to a worktree are destroyed with its Git directory.
+/// Publication of HEAD alone says nothing about the commits these refs name.
+pub(super) fn has_worktree_private_refs(path: &Path) -> Result<bool> {
+    Ok(!git(
+        path,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/worktree",
+            "refs/bisect",
+            "refs/rewritten",
+        ],
+    )?
+    .is_empty())
+}
+
+/// Check one advertisement from the verified origin. Tags, notes and other
+/// custom refs need their exact name and object. Before discarding the object
+/// store, HEAD and all branch and origin-tracking tips also need a live ref
+/// that reaches their commit. The tracking cache itself cannot prove that.
+pub(super) fn has_unpublished_refs(path: &Path, remove_whole: bool) -> Result<bool> {
+    use std::collections::HashSet;
+
+    let refs = git(path, &["for-each-ref", "--format=%(objectname)%09%(refname)"])?;
+    let mut tips = HashSet::new();
+    let mut other_refs = Vec::new();
+    for reference in refs.lines() {
+        let (oid, name) = reference
+            .split_once('\t')
+            .context("workspace Git returned an invalid ref listing")?;
+        if name.starts_with("refs/heads/") || name.starts_with("refs/remotes/origin/") {
+            tips.insert(oid);
+        } else {
+            other_refs.push(reference);
+        }
+    }
+    if !remove_whole && other_refs.is_empty() {
+        return Ok(false);
+    }
+    let advertised = git(path, &["ls-remote", "--refs", "origin"])?;
+    let published: HashSet<_> = advertised.lines().collect();
+    if other_refs
+        .into_iter()
+        .any(|reference| !published.contains(reference))
+    {
+        return Ok(true);
+    }
+    if !remove_whole {
+        return Ok(false);
+    }
+    let head = git(path, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    tips.insert(head.trim());
+    let mut live = HashSet::new();
+    for row in published {
+        let (oid, _) = row.split_once('\t').context("invalid origin ref listing")?;
+        anyhow::ensure!(
+            matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid origin object ID"
+        );
+        live.insert(oid);
+    }
+    tips.retain(|tip| !live.contains(tip));
+    let live: Vec<_> = live.into_iter().collect();
+    for tip in tips {
+        if !live_ref_contains(path, tip, &live)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn live_ref_contains(path: &Path, tip: &str, live: &[&str]) -> Result<bool> {
+    // Resolve the positive commit strictly. --ignore-missing below only
+    // permits advertised tips the clone never fetched to supply no evidence.
+    let commit = git(path, &["rev-parse", "--verify", &format!("{tip}^{{commit}}")])?;
+    if commit.trim() != tip {
+        return Ok(false); // Peeling a tag would discard its annotation.
+    }
+    // Bound argv even for an origin advertising tens of thousands of refs.
+    // A tip is recoverable if any one group contains its entire history.
+    for group in live.chunks(512) {
+        let mut args = vec![
+            "--no-replace-objects",
+            "rev-list",
+            "--max-count=1",
+            "--ignore-missing",
+            commit.trim(),
+            "--not",
+        ];
+        args.extend_from_slice(group);
+        args.push("--");
+        let ahead = git_envs(path, &args, &[("GIT_GRAFT_FILE".into(), "/dev/null".into())], &[])?;
+        if ahead.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether `repo` holds any stash (`refs/stash` reflog non-empty). A stash
 /// lives only in `.git`, so it survives a working-tree eviction but is lost
 /// with the clone: the seat pass preserves a stashed clone (#16145).
@@ -1178,9 +2133,9 @@ pub(super) fn has_stash(repo: &Path) -> Result<bool> {
 }
 
 /// The prefix of the directory an in-progress whole-clone removal moved the
-/// clone to (#16145): `work/.removing-<slug>`. It fails `safe_segment`, so
-/// `seat_reclaim::volume_clones` never enumerates it, and `prepare` only
-/// ever looks at `.cloning-<slug>`.
+/// clone to (#16145): `work/.removing-<slug>`. It is a reserved residue path,
+/// never a ready clone name. Seat reclaim checks it for registrations before
+/// cleanup, and `prepare` only ever looks at `.cloning-<slug>`.
 pub(super) const REMOVING_PREFIX: &str = ".removing-";
 
 /// Remove an additional clone whole, `.git` included, with its identity
@@ -1220,9 +2175,13 @@ pub(super) fn remove_idle_clone(clone: &Path, record: &Path) -> std::io::Result<
 /// every `work/.removing-<slug>` directory under `work`. Such a directory is
 /// only ever written by `remove_idle_clone`, after the clone passed every
 /// idle and cleanliness gate, so its contents are garbage by construction. A
-/// symlink is never followed and never removed; a directory that still cannot
+/// symlink is never followed and never removed, and a surviving registered
+/// checkout protects its containing directory. A directory that still cannot
 /// be deleted is left for the next pass. Returns the bytes freed.
-pub(super) fn sweep_abandoned_removals(work: &Path) -> u64 {
+pub(super) fn sweep_abandoned_removals(
+    work: &Path,
+    protected_paths: &std::collections::BTreeSet<PathBuf>,
+) -> u64 {
     let mut freed = 0;
     let Ok(entries) = std::fs::read_dir(work) else {
         return 0;
@@ -1232,7 +2191,10 @@ pub(super) fn sweep_abandoned_removals(work: &Path) -> u64 {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if !name.starts_with(REMOVING_PREFIX) {
+        let Some(slug) = name.strip_prefix(REMOVING_PREFIX) else {
+            continue;
+        };
+        if !safe_segment(slug) || slug.contains("..") || protected_paths.contains(&entry.path()) {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -1334,10 +2296,25 @@ fn local_work(path: &Path) -> Result<LocalWork> {
 }
 
 fn read_identity(record: &Path, account: &str) -> Result<Option<Identity>> {
-    if !record.exists() {
-        return Ok(None);
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(record)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !file.metadata()?.is_file() {
+        bail!("private clone identity must be a regular file");
     }
-    let identity: Identity = serde_json::from_slice(&std::fs::read(record)?)?;
+    let mut bytes = Vec::new();
+    file.take(65537).read_to_end(&mut bytes)?;
+    if bytes.len() > 65536 {
+        bail!("private clone identity exceeds 64 KiB");
+    }
+    let identity: Identity = serde_json::from_slice(&bytes)
+        .context("invalid private clone identity; preserve state for operator recovery")?;
     if identity.protocol != PROTOCOL || identity.account != account {
         bail!("private clone identity mismatch; do not reset or remove unknown work");
     }
@@ -1679,18 +2656,35 @@ fn worktrees(repo: &Path) -> Result<Vec<PathBuf>> {
 pub(super) struct WorktreeEntry {
     pub(super) path: PathBuf,
     pub(super) locked: bool,
+    head: Option<String>,
 }
 
 pub(super) fn worktree_entries(repo: &Path) -> Result<Vec<WorktreeEntry>> {
-    Ok(git(repo, &["worktree", "list", "--porcelain", "-z"])?
+    Ok(parse_worktree_entries(&git(repo, &["worktree", "list", "--porcelain", "-z"])?))
+}
+
+pub(super) fn bare_worktree_entries(repo: &Path) -> Result<Vec<WorktreeEntry>> {
+    let listing = git(repo, &["--git-dir=.", "worktree", "list", "--porcelain", "-z"])?;
+    Ok(parse_worktree_entries(&listing))
+}
+
+fn parse_worktree_entries(listing: &str) -> Vec<WorktreeEntry> {
+    listing
         .split("\0\0")
         .filter_map(|record| {
             let mut fields = record.split('\0');
             let path = PathBuf::from(fields.next()?.strip_prefix("worktree ")?);
-            let locked = fields.any(|field| field == "locked" || field.starts_with("locked "));
-            Some(WorktreeEntry { path, locked })
+            let mut head = None;
+            let mut locked = false;
+            for field in fields {
+                if let Some(oid) = field.strip_prefix("HEAD ") {
+                    head = oid.bytes().any(|byte| byte != b'0').then(|| oid.to_owned());
+                }
+                locked |= field == "locked" || field.starts_with("locked ");
+            }
+            Some(WorktreeEntry { path, locked, head })
         })
-        .collect())
+        .collect()
 }
 
 /// The dirty refusal names at most this many paths, so an operator can tell
@@ -1729,7 +2723,7 @@ pub(super) fn worktree_status(path: &Path) -> Result<Vec<String>> {
 }
 
 fn clean_worktrees(root: &Path, repo: &Path, account: &str) -> Result<()> {
-    for WorktreeEntry { path, locked } in worktree_entries(repo)? {
+    for WorktreeEntry { path, locked, .. } in worktree_entries(repo)? {
         let canonical = path.canonicalize()?;
         if !canonical.starts_with(root) {
             bail!("worktree points outside the private volume; refuse reuse");
@@ -1768,7 +2762,7 @@ fn dirty_worktrees(root: &Path, repo: &Path) -> Result<Vec<DirtyWorktree>> {
     let root = root.canonicalize()?;
     let main = repo.canonicalize()?;
     let mut dirty = Vec::new();
-    for WorktreeEntry { path, locked } in worktree_entries(repo)? {
+    for WorktreeEntry { path, locked, .. } in worktree_entries(repo)? {
         let status = worktree_status(&path)?;
         if status.is_empty() {
             continue;
@@ -1854,23 +2848,12 @@ fn finished_pr(repo: &Path, repository: &str, branch: &str, tip: &str) -> bool {
     crate::worktree_ops::clean_owner::finished_pr_at_head(repo, &host, &slug, branch, tip)
 }
 
-/// `(repository, account)` recorded for one clone by its identity record
-/// (the legacy primary's at the volume root, an additional clone's under
-/// `work/.identity/`), or `None` when no record exists. A record that exists
-/// but is invalid or foreign is an error — the caller preserves the clone.
-pub(super) fn recorded_identity(record: &Path) -> Result<Option<(String, String)>> {
-    match std::fs::read(record) {
-        Ok(bytes) => {
-            let identity: Identity = serde_json::from_slice(&bytes)
-                .context("invalid private clone identity; preserve state for operator recovery")?;
-            if identity.protocol != PROTOCOL {
-                bail!("private clone identity protocol mismatch; preserve state for operator recovery");
-            }
-            Ok(Some((identity.repository, identity.account)))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+/// The repository recorded for a clone belonging to this account (the
+/// primary's record is at the volume root, an additional clone's under
+/// `work/.identity/`), or `None` when no record exists. An unreadable or
+/// foreign record is an error: the seat's inventory cannot be trusted.
+pub(super) fn recorded_identity(record: &Path, account: &str) -> Result<Option<String>> {
+    Ok(read_identity(record, account)?.map(|identity| identity.repository))
 }
 
 /// Reclaim only an in-volume linked checkout whose tip is published and
@@ -1885,7 +2868,7 @@ fn reap_finished_worktrees(
     has_finished_pr: &dyn Fn(&Path, &str, &str, &str) -> bool,
     reaped: &mut Vec<String>,
 ) -> Result<()> {
-    for WorktreeEntry { path, locked } in worktree_entries(repo)? {
+    for WorktreeEntry { path, locked, .. } in worktree_entries(repo)? {
         let canonical = path.canonicalize()?;
         if locked || canonical == repo || !canonical.starts_with(root) {
             continue;

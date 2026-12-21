@@ -24,18 +24,28 @@
 //!
 //! # The ledger's view, record-only
 //!
-//! A step record also carries the outcome ledger's own classification
-//! (`ledger_class` / `ledger_reason`): `outcome_ledger::parse_outcome_line`
-//! and `classify`, both pure, are called here and nowhere else in
-//! production. Nothing the ledger *does* is applied: no effect, no cooldown,
-//! no broadcast. The two can disagree (a red-CI rejection is `refused
-//! ci_failing` here and `failed unclassified` to the ledger, which reads an
-//! unchanged item with a verdict line as a failure), and the record shows
-//! both. The post-state comes from the run's own journaled writes (moved =
-//! any write on the item); with no readable journal, or writes the front
-//! could not see, it is `None` (`failed probe_failed`), never a default.
-//! `closed` and `claim_held` are not observable from the journal and read
-//! `false`.
+//! A step record also carries a record-only reconstruction of the outcome
+//! ledger's classification (`ledger_class` / `ledger_reason`), computed here
+//! by calling pure `outcome_ledger::parse_outcome_line` and `classify` against
+//! a post-state inferred solely from the run's pick journal. Nothing the
+//! ledger *does* is applied here: no effect, no cooldown, no forge read. The
+//! two can disagree (a red-CI rejection is `refused ci_failing` here and
+//! `failed unclassified` to the ledger, which reads an unchanged item with a
+//! verdict line as a failure), and the record shows both. The journal-derived
+//! post-state marks `moved` on any non-marker event on the item. A readable
+//! journal with `front_expected=true` can observe zero writes and supply an
+//! unchanged post-state. An absent, unreadable or unobservable journal
+//! supplies no post-state. `closed` and `claim_held` read `false` when the
+//! journal supplies a post-state.
+//!
+//! Live control paths do not consume these record-only fields:
+//! `sweep_registry::step_spawn::capture::end_step` reads the step's own
+//! dispatch section once for the captain release and `loom.sweep` close, and
+//! `step_dispatch::step_end::settle` separately settles the local outcome
+//! ledger from the dispatch-local line and the claim release's noted
+//! post-state or a fresh forge read. A `failed / probe_failed` in
+//! `pass.verdict`'s `ledger_*` therefore reports a missing or unobservable
+//! pick journal, never a settlement forge-probe failure or failure cooldown.
 //!
 //! # Volume
 //!
@@ -223,7 +233,7 @@ pub struct StepSource {
     pub sweep_id: String,
     pub step: StepRole,
     pub item: u32,
-    /// The session's own section of its log, `None` when unreadable.
+    /// The session's own log tail or its terminal Champion status marker.
     pub log_text: Option<String>,
     /// The digest the item's hold recorded when it was drawn (#13029).
     pub hold_auth_before: Option<String>,
@@ -248,14 +258,18 @@ pub struct StagedStep {
 }
 
 impl StagedStep {
-    /// Read the step's own dispatch's section of its log — from its dispatch
-    /// header to the next one or end of log (#14874) — its last
-    /// [`MAX_LOG_TAIL`] bytes. `None` when the log is unreadable or carries
-    /// no section of this sweep.
+    /// Read the step's own log evidence (#14874). Select the terminal
+    /// Champion marker before bounding the log, since later JSON metadata
+    /// can exceed [`MAX_LOG_TAIL`]. Other roles keep the bounded tail of
+    /// the dispatch section.
     #[must_use]
     pub fn read(self) -> StepSource {
         let log_text = std::fs::read(&self.log).ok().and_then(|bytes| {
             let text = String::from_utf8_lossy(&bytes).into_owned();
+            if self.step.role_name() == "champion" {
+                return outcome_ledger::champion_dispatch_marker(&text, &self.sweep_id)
+                    .map(std::borrow::Cow::into_owned);
+            }
             let section = match outcome_ledger::dispatch_section(&text, &self.sweep_id) {
                 outcome_ledger::DispatchSection::Section(section) => section,
                 _ => return None,
@@ -395,7 +409,8 @@ fn events(journal: &Journal) -> Vec<(u32, Option<bool>, Event)> {
             | JournalEntry::Hold { .. }
             // #14898: the reviewed head, read as evidence below — not a
             // write, so it is not an event and never moves the item.
-            | JournalEntry::Reviewed { .. } => None,
+            | JournalEntry::Reviewed { .. }
+            | JournalEntry::DoctorProof { .. } => None,
         })
         .collect()
 }

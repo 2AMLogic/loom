@@ -927,6 +927,7 @@ mod verdict {
         traced(dir.path());
         let pid = dead_pid();
         let id = insert_step(&mut reg, item, StepRole::Judge, pid);
+        reg.entries.get_mut(&id).unwrap().runtime = "claude".into();
         let journal = journal_file(dir.path(), &id, entries);
         let log = reg.compute_step_log_path(item, StepRole::Judge);
         std::fs::create_dir_all(log.parent().unwrap()).unwrap();
@@ -982,6 +983,9 @@ mod verdict {
             assert_eq!(sweep.attributes[REASON_SET], "judge_v1", "{action}");
             assert_eq!(sweep.attributes[HEAD], sha, "{action}");
             assert_eq!(sweep.attributes["loom.step.outcome.class"], "verdict");
+            assert!(!sweep
+                .attributes
+                .contains_key("loom.step.missing_outcome.reason"));
         }
     }
 
@@ -1015,6 +1019,54 @@ mod verdict {
         assert_eq!(sweep.attributes["loom.step.outcome.class"], "none");
         for key in [VERDICT, REASON_SET, HEAD] {
             assert!(!sweep.attributes.contains_key(key), "{key} with nothing recorded");
+        }
+    }
+
+    /// #14841: a real Claude Judge step's final reply — a review summary, the
+    /// verdict posted, no outcome line (its session `echo`ed the line inside
+    /// its last Bash call, which the captured output never includes). The
+    /// close keeps the raw class `none`, the value the live window counts,
+    /// with the verdict of record and the effective class beside it.
+    #[test]
+    #[serial]
+    fn a_real_final_reply_without_the_line_closes_none_with_its_verdict_beside_it() {
+        let capture = include_str!("fixtures/claude_judge_final_message_no_line.txt");
+        // The fixture is one dispatch section: its header names another sweep,
+        // so the replay takes the section's body alone.
+        let section = capture.split_once('\n').expect("a header line").1;
+        assert!(!section.contains("==== loom-daemon dispatch:"));
+        let sweep =
+            closed_step(4242, &[verdict_write(1, 4242, "changes_requested", "abc1234")], section);
+        assert_eq!(sweep.status, SpanStatus::Ok, "it exited 0 after a full review");
+        assert_eq!(sweep.attributes["loom.step.outcome.class"], "none");
+        assert!(!sweep.attributes.contains_key("loom.step.outcome.reason"));
+        assert_eq!(sweep.attributes["loom.step.outcome.effective_class"], "verdict");
+        assert_eq!(sweep.attributes["loom.step.missing_outcome.reason"], "no_outcome_line");
+        assert_eq!(sweep.attributes[VERDICT], "changes_requested");
+        assert_eq!(sweep.attributes[REASON_SET], "judge_v1");
+        assert_eq!(sweep.attributes[HEAD], "abc1234");
+    }
+
+    #[test]
+    #[serial]
+    fn command_diagnostic_alone_explains_the_missing_judge_outcome() {
+        let section = include_str!("fixtures/claude_judge_unknown_command.txt");
+        for diagnostic in [
+            section.to_owned(),
+            section.replace("/loom:judge", "/loom:judge 4242"),
+            section.replace("Unknown command: /", "Unknown skill: "),
+        ] {
+            let sweep = closed_step(4242, &[], &diagnostic);
+            assert_eq!(sweep.attributes["loom.step.outcome.class"], "none");
+            assert_eq!(sweep.attributes["loom.step.missing_outcome.reason"], "command_unresolved");
+        }
+        for other in [
+            section.replace("/loom:judge", "/loom:builder"),
+            section.replace("/loom:judge", "/loom:judge 7"),
+            section.replace("Unknown command", "Review completed.\nUnknown command"),
+        ] {
+            let sweep = closed_step(4242, &[], &other);
+            assert_eq!(sweep.attributes["loom.step.missing_outcome.reason"], "no_outcome_line");
         }
     }
 
@@ -1123,6 +1175,7 @@ mod champion {
         traced(dir.path());
         let pid = dead_pid();
         let id = insert_step(&mut reg, item, role, pid);
+        reg.entries.get_mut(&id).unwrap().runtime = "claude".into();
         let log = reg.compute_step_log_path(item, role);
         std::fs::create_dir_all(log.parent().unwrap()).unwrap();
         std::fs::write(
@@ -1160,9 +1213,22 @@ mod champion {
                 "skipped",
                 Some("ci_pending"),
             ),
+            (
+                "`CHAMPION-STEP mode=pr item=7 outcome=held head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`\n",
+                "noop",
+                "held",
+                None,
+            ),
+            (
+                "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"Summary.\\n\\nCHAMPION-STEP mode=pr item=7 outcome=not-eligible\"}}\n",
+                "refused",
+                "not_eligible",
+                None,
+            ),
         ] {
             let a = closed_step(m, 7, "", body).attributes;
             assert_eq!(a[CLASS], class, "{body}");
+            assert!(!a.contains_key("loom.step.missing_outcome.reason"));
             assert_eq!(a[REASON], reason, "{body}");
             assert_eq!(a.get(GATE).map(String::as_str), gate, "{body}");
         }
@@ -1186,13 +1252,91 @@ mod champion {
         assert!(config.contains(&format!("\"{GATE}\"")));
     }
 
+    // Replay the launcher's own markers through the step close that records
+    // the diagnosis.
+    #[cfg(unix)]
+    #[test]
+    fn claude_command_errors_survive_direct_and_retry_launcher_framing() {
+        use std::{fs, path::Path, process::Command};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../defaults/scripts");
+        fs::create_dir(dir.join(".loom")).unwrap();
+        std::os::unix::fs::symlink(&scripts, dir.join(".loom/scripts")).unwrap();
+        crate::exec_test_support::write_executable(&dir.join("curl"), "#!/bin/sh\nexit 0\n");
+        crate::exec_test_support::write_executable(&dir.join("claude"), "#!/bin/sh\ncat reply\n");
+        let log = dir.join("output");
+        for role in [StepRole::Judge, StepRole::ChampionMerge] {
+            let diagnostic = format!("Unknown command: /loom:{}", role.role_name());
+            for wrapper in [false, true] {
+                for (reply, reason) in [
+                    (diagnostic.clone(), "command_unresolved"),
+                    (format!("The review mentioned this error:\n{diagnostic}"), "no_outcome_line"),
+                ] {
+                    fs::write(dir.join("reply"), format!("{reply}\n")).unwrap();
+                    let sink = fs::File::create(&log).unwrap();
+                    let mut launch = Command::new(scripts.join("spawn-claude.sh"));
+                    if wrapper {
+                        launch.arg("--use-wrapper");
+                    }
+                    let status = launch
+                        .arg("-p")
+                        .arg(role.prompt(7))
+                        .current_dir(dir)
+                        .env_clear()
+                        .env("HOME", dir)
+                        .env("TMPDIR", dir)
+                        .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+                        .env("LOOM_WORKSPACE", dir)
+                        .env("LOOM_SPAWN_NO_EXPORT", "1")
+                        .env("LOOM_SWEEP_NICE", "0")
+                        .env("LOOM_SHEPHERD_TASK_ID", "test")
+                        .stdout(sink.try_clone().unwrap())
+                        .stderr(sink)
+                        .status()
+                        .unwrap();
+                    let body = fs::read_to_string(&log).unwrap();
+                    assert!(status.success(), "{body}");
+                    let close = closed_step(role, 7, "", &body);
+                    assert_eq!(
+                        close.attributes["loom.step.missing_outcome.reason"], reason,
+                        "{body}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn claude_command_errors_accept_only_a_repeated_diagnostic_from_capture() {
+        let role = StepRole::ChampionMerge;
+        let diagnostic = "Unknown command: /loom:champion";
+        let launch = "# LOOM_CLI_START runtime=claude stdout_capture=fixture capture_lines=1";
+        let capture = format!(
+            "# LOOM_CLAUDE_STDOUT_BEGIN fixture\n{diagnostic}\n# LOOM_CLAUDE_STDOUT_END fixture"
+        );
+        for (reply, reason) in [
+            (diagnostic.to_string(), "command_unresolved"),
+            (format!("The review quoted this error:\n{diagnostic}"), "no_outcome_line"),
+        ] {
+            let body = format!("{launch}\n{reply}\n\n{capture}\n");
+            assert_eq!(
+                closed_step(role, 7, "", &body).attributes["loom.step.missing_outcome.reason"],
+                reason
+            );
+        }
+    }
+
     /// An earlier dispatch's `merged` is not this step's: its own section
     /// wrote no line, so it closes `none` with no reason and no gate.
     #[test]
     fn an_earlier_dispatchs_line_is_not_this_steps_outcome() {
         let before = "==== loom-daemon dispatch: t sweep_id=old item=7 step=champion_merge ====\n\
                       CHAMPION-STEP mode=pr item=7 outcome=merged\n";
-        let a = closed_step(StepRole::ChampionMerge, 7, before, "no line here\n").attributes;
+        let before =
+            format!("{before}# LOOM_CLI_START runtime=claude\nUnknown command: /loom:champion\n");
+        let a = closed_step(StepRole::ChampionMerge, 7, &before, "no line here\n").attributes;
+        assert_eq!(a["loom.step.missing_outcome.reason"], "no_outcome_line");
         assert_eq!(a[CLASS], "none");
         for key in [REASON, GATE] {
             assert!(!a.contains_key(key), "{key}");

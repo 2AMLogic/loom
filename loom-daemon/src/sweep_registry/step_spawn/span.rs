@@ -55,6 +55,71 @@ use crate::sweep_registry::resume_handle::ResumeHandle;
 use crate::sweep_registry::{LockOwner, SweepKind, SweepRegistry};
 use crate::telemetry::trace::{TraceAttributes, TraceContext};
 
+/// Match a command diagnostic as the entire CLI reply. A review can mention
+/// the very same diagnostic and still do the work by hand.
+pub(super) fn only_command_error(section: &str, role: StepRole, item: u32) -> bool {
+    let mut lines = section.lines().map(str::trim);
+    let Some(launch) =
+        lines.find(|line| lifecycle::role_session::cli_start_runtime(line) == Some("claude"))
+    else {
+        return false;
+    };
+    let capture = launch
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("stdout_capture="));
+    let mut reply = lines.filter(|line| {
+        if line.is_empty()
+            || line.starts_with("[claude-wrapper] reaping ")
+            || (line.starts_with("Permission deny rule (--disallowed-tools): Write(")
+                && line.ends_with("(Edit rules cover all file-editing tools)."))
+        {
+            return false;
+        }
+        let info = line
+            .strip_prefix('[')
+            .and_then(|s| s.split_once("] [INFO] "));
+        !info.is_some_and(|(_, message)| {
+            matches!(
+                message,
+                "No TTY available, running claude directly (non-interactive mode)"
+                    | "Claude CLI completed successfully"
+                    | "Claude wrapper exiting with code 0"
+            )
+        })
+    });
+    let Some(diagnostic) = reply.next() else {
+        return false;
+    };
+    let Some(command) = diagnostic
+        .strip_prefix("Unknown command: ")
+        .or_else(|| diagnostic.strip_prefix("Unknown skill: "))
+    else {
+        return false;
+    };
+    // Split on the namespace separator rather than matching a label-style
+    // `loom:` prefix literal; this is a command name, not a forge label.
+    let named_role = command
+        .strip_prefix('/')
+        .unwrap_or(command)
+        .split_once(':')
+        .filter(|(namespace, _)| *namespace == "loom")
+        .map(|(_, name)| name);
+    if named_role != Some(role.role_name()) && command != role.prompt(item) {
+        return false;
+    }
+    if let Some(id) = capture {
+        // A text capture repeats the terminal line. Verify the whole copy so
+        // explanatory prose containing the diagnostic never counts as the error.
+        if reply.next() != Some(&format!("# LOOM_CLAUDE_STDOUT_BEGIN {id}"))
+            || reply.next() != Some(diagnostic)
+            || reply.next() != Some(&format!("# LOOM_CLAUDE_STDOUT_END {id}"))
+        {
+            return false;
+        }
+    }
+    reply.next().is_none()
+}
+
 /// Why a step failed, on its `loom.sweep` close. A step whose provider
 /// feedback said its api-key seat refused the launch (`provider_refusal`;
 /// #13966, #16599) carries that refusal's class instead of its exit shape —

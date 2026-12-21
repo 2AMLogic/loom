@@ -542,7 +542,7 @@ fn mint_token() -> String {
 /// Whether this launch will run inside a container, by the same two inputs
 /// `spawn-claude.sh` reads: `LOOM_SWEEP_CONTAINERIZED` (on the child's own
 /// environment first, then the daemon's) over `runtimes.containment.enabled`.
-fn containerized(command: &Command, root: &Path) -> bool {
+pub(crate) fn containerized(command: &Command, root: &Path) -> bool {
     const ENV: &str = "LOOM_SWEEP_CONTAINERIZED";
     let truthy = |value: &str| matches!(value.trim(), "1" | "true" | "yes");
     let on_command = command

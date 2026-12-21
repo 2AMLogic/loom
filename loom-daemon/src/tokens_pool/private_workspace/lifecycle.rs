@@ -301,8 +301,23 @@ pub fn converge(
         .unwrap_or_else(|| Err(anyhow!("no convergence result")))
 }
 
+/// A refusal that belongs to the seat, not to one repository: the batch hands
+/// it to every binding that still needed registering (a retained stale lease,
+/// a failed start), so the reconciler reports it once per seat, not per binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SeatRefused(pub(crate) String);
+
+impl std::fmt::Display for SeatRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SeatRefused {}
+
 /// An error a batch hands to several bindings: typed errors the reconciler
-/// matches on survive the copy, anything else keeps its full message.
+/// matches on survive the copy, anything else keeps its full message as a
+/// [`SeatRefused`].
 fn replicate(error: &anyhow::Error) -> anyhow::Error {
     if let Some(absent) = error.downcast_ref::<AccountAbsent>() {
         return (*absent).into();
@@ -316,7 +331,7 @@ fn replicate(error: &anyhow::Error) -> anyhow::Error {
     if let Some(missing) = error.downcast_ref::<ConfiguredSeatMissing>() {
         return missing.clone().into();
     }
-    anyhow!("{error:#}")
+    SeatRefused(format!("{error:#}")).into()
 }
 
 struct StartSeat<'a> {
@@ -1728,6 +1743,7 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
     // Publish before clone/fetch/branch operations; a host crash cannot turn a
     // still-running preparation exec into an apparently free account.
     lease.begin(&job)?;
+    docker::reclaim_legacy_uv_venv(&state, id)?;
     job.base_revision =
         docker::prepare_target(&config, workspace, &target, id, args.branch.as_deref())?;
     job.control = docker::control(&config, id)?;
@@ -1742,6 +1758,7 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
     env.extend(bundle::policy_env());
     env.push(format!("LOOM_PRIVATE_CONTROL={}", job.control));
     env.push(format!("LOOM_PRIVATE_REPOSITORY={}", target.repository));
+    env.push(UV_PROJECT_ENV.into());
     docker::recheck_control(&config, id, &job.control)?;
     let code = crate::session_exec::run_host(crate::session_exec::HostArgs {
         owner_pid: None,
@@ -1750,6 +1767,7 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
         env,
         child_env: auth.child_env(),
         stderr_file: None,
+        codex_stdout_id: None,
         command: args.command,
     })?;
     let after =
@@ -1829,7 +1847,8 @@ pub fn seat_reclaim(
 /// One seat's pass; every early return is a typed skip, never an error worth
 /// failing the host pass over. `Busy`, `Stopped` and `NotIdle` are the pass
 /// working as designed; every other step's failure is a seat the pass should
-/// have reached and could not, and the walk reports it at `warn` (#15968).
+/// have reached and could not, and the walk reports it at `warn` (#15968)
+/// with the failing step's token on its span (#17485).
 /// `image` receives the session image reference the container runs, set as
 /// soon as the container is inspected (#17217), so a skip before that point
 /// leaves it `None`.
@@ -1842,31 +1861,33 @@ fn seat_reclaim_one(
     grace_secs: i64,
     image: &mut Option<String>,
 ) -> Result<super::seat_reclaim::SeatReclaimOutcome, super::seat_reclaim::SeatSkip> {
-    use super::seat_reclaim::SeatSkip;
-    let dir = state_dir(&config.profile).map_err(|e| SeatSkip::Other(e.to_string()))?;
+    use super::seat_reclaim::{SeatFailure, SeatSkip};
+    let dir = state_dir(&config.profile)
+        .map_err(|e| SeatSkip::failed(SeatFailure::StateDir, e.to_string()))?;
     let lease = lease::Lease::acquire(&dir).map_err(|error| {
         if error.downcast_ref::<AccountBusy>().is_some() {
             SeatSkip::Busy
         } else {
-            SeatSkip::Other(error.to_string())
+            SeatSkip::failed(SeatFailure::Lease, error.to_string())
         }
     })?;
     let state = docker::inspect(&config.container)
-        .map_err(|e| SeatSkip::Other(e.to_string()))?
+        .map_err(|e| SeatSkip::failed(SeatFailure::Inspect, e.to_string()))?
         .ok_or(SeatSkip::Stopped)?;
     *image = state["Config"]["Image"].as_str().map(str::to_owned);
-    docker::validate(config, &state).map_err(|e| SeatSkip::Other(e.to_string()))?;
+    docker::validate(config, &state)
+        .map_err(|e| SeatSkip::failed(SeatFailure::Containment, e.to_string()))?;
     lease
         .recover(config, Some(&state))
-        .map_err(|e| SeatSkip::Other(e.to_string()))?;
+        .map_err(|e| SeatSkip::failed(SeatFailure::Lease, e.to_string()))?;
     if state["State"]["Running"] != true
         || !docker::idle(Some(&state), &config.container)
-            .map_err(|e| SeatSkip::Other(e.to_string()))?
+            .map_err(|e| SeatSkip::failed(SeatFailure::Idle, e.to_string()))?
     {
         return Err(SeatSkip::NotIdle);
     }
     if state["Id"].as_str().is_none() {
-        return Err(SeatSkip::Other("container id unavailable".into()));
+        return Err(SeatSkip::failed(SeatFailure::ContainerIdentity, "container id unavailable"));
     }
     // The credential scope of the account's primary repository, the same
     // context `recover` execs under: the verb's PR probes need a forge

@@ -12,7 +12,7 @@ fn at(s: &str) -> DateTime<Utc> {
 
 fn item(number: u32, labels: &[&str], pr: bool, labels_at: Option<(&str, &str)>) -> RestIssue {
     RestIssue {
-        comments: 0,
+        comments: Some(0),
         number,
         title: None,
         labels: labels.iter().map(|l| (*l).to_string()).collect(),

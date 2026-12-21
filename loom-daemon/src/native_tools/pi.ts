@@ -10,7 +10,7 @@ export default function (pi) {
     read: ["Read a UTF-8 file, with optional 1-based offset and line limit", { path: Type.String(), offset: Type.Optional(Type.Number()), limit: Type.Optional(Type.Number()) }],
     write: ["Write a file inside a Loom-managed worktree", { path: Type.String(), content: Type.String() }],
     edit: ["Replace exactly one oldText occurrence; read the file first", { path: Type.String(), oldText: Type.String(), newText: Type.String() }],
-    bash: ["Run a shell command through Loom policy; use cd for worktree commands", { command: Type.String(), timeout: Type.Optional(Type.Number({ minimum: 1, maximum: 600 })) }],
+    bash: ["Run a shell command through Loom policy; use cd for worktree commands", { command: Type.String(), timeout: Type.Optional(Type.Number({ minimum: 1, maximum: 3600 })) }],
   };
   for (const [name, [description, properties]] of Object.entries(specs)) {
     pi.registerTool({
@@ -19,7 +19,7 @@ export default function (pi) {
       async execute(_id, input, signal) {
         const text = await new Promise((resolve, reject) => {
           const child = execFile(binary, ["runtime-tool", "--workspace", workspace, "--cwd", cwd],
-            { timeout: 625000, maxBuffer: 1024 * 1024, signal }, (error, stdout) => {
+            { timeout: 3625000, maxBuffer: 1024 * 1024, signal }, (error, stdout) => {
               try {
                 const result = JSON.parse(stdout);
                 if (error || result.error || typeof result.text !== "string") reject(new Error(result.error || "Loom tool failed"));

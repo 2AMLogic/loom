@@ -33,6 +33,8 @@ pub(crate) mod seat_reclaim;
 #[cfg(test)]
 mod tests;
 pub mod transport;
+#[cfg(test)]
+mod unbound_mirror_tests;
 mod volume_usage;
 mod worker_setup;
 
@@ -43,7 +45,7 @@ pub use lifecycle::{
     registrations, roll, run_job, session_recover, start, status, stop, Converged,
     ImageUnavailable, Rolled,
 };
-pub(crate) use lifecycle::{converge_batch_on_profile, ConfiguredSeatMissing};
+pub(crate) use lifecycle::{converge_batch_on_profile, ConfiguredSeatMissing, SeatRefused};
 /// The read-authority proof contract for host mirror admission (#14716):
 /// the stable grant a store pins, the verified credential a proof carries,
 /// and the separate attach/publication decisions over them.
@@ -51,9 +53,11 @@ pub use read_authority::{
     Admission, AdmissionRefusal, AuthorityGap, BorrowerAuthority, Publication, PublicationRefusal,
     ReadGrant, ReadProof, Verification,
 };
+#[cfg(target_os = "linux")]
+pub(crate) use repository::verify_alternates;
 pub use repository::WorkerCommand;
 pub(crate) use volume_usage::{
-    reader_image, SeatVolumeSamples, SeatVolumeUsage, SEAT_VOLUME_SAMPLE_INTERVAL,
+    reader_image, SeatVolumeSamples, SeatVolumeUsage, SEAT_VOLUME_PASS_BUDGET,
 };
 
 use anyhow::{bail, Context, Result};
@@ -77,6 +81,7 @@ pub const MIRRORS: &str = "/mirrors";
 /// long-lived cache is pinned at container create (#14929), and where a step's
 /// own scratch directory lives (#17174) so the in-volume pass can reach it.
 pub const CACHE: &str = "/workspace/cache";
+const UV_PROJECT_ENV: &str = "UV_PROJECT_ENVIRONMENT=/workspace/cache/uv-venv";
 pub const MODE: &str = "private-clone";
 const VOLUME_PREFIX: &str = "loom-codex-workspace-";
 

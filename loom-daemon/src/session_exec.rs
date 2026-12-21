@@ -2,11 +2,14 @@
 //! No PID files or account-wide cancellation: Linux subreaping keeps even
 //! setsid/double-fork descendants owned until they have all been reaped.
 
+mod capture_reply;
 mod claude;
+pub(crate) use claude::{verified_container as verified_claude_container, EXPECTED_CONTAINER_ENV};
 mod host;
 #[cfg(test)]
 pub(crate) use host::exec_command;
 pub use host::run as run_host;
+pub(crate) use host::{run_with_admission, CodexAdmission};
 pub(crate) mod journal_relay;
 mod opencode;
 mod owner;
@@ -19,6 +22,22 @@ mod worker_env;
 
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// The host reports transport admission before delivering the worker's lease
+/// heartbeat. The worker separately reports that it spawned Codex.
+pub(crate) const CODEX_TRANSPORT_ADMITTED: &str = "# LOOM_SESSION_CODEX_TRANSPORT admitted";
+pub(crate) const CODEX_TRANSPORT_REFUSED: &str = "# LOOM_SESSION_CODEX_TRANSPORT refused";
+// The dispatcher gives only the host this attempt's nonce. The container
+// receives the protocol opt-in, never the value used to attest its answer.
+pub(crate) const WORKER_REFUSAL_NONCE: &str = "LOOM_CODEX_WORKER_REFUSAL_NONCE";
+const WORKER_STARTUP_ACK: &str = "LOOM_SESSION_WORKER_STARTUP_ACK";
+pub(crate) fn worker_refusal_report(nonce: uuid::Uuid) -> String {
+    format!("# LOOM_SESSION_CODEX_WORKER_REFUSED {nonce}")
+}
+pub(crate) const CODEX_STARTED_MARKER: &str = "# LOOM_SESSION_CODEX_STARTED";
+
+// Set by the host when the caller already joined stdout and stderr into a log.
+const COMBINED_LOG: &str = "LOOM_SESSION_COMBINED_LOG";
 
 pub const PROTOCOL: &str = "loom-session-exec-v1";
 pub const LEASE_MS: u64 = 2000;
@@ -45,6 +64,10 @@ pub enum SessionExecCommand {
     Host(HostArgs),
     /// Run the Claude adapter in the host-selected account's persistent seat.
     ClaudeSeat(claude::Args),
+    /// Stream a Claude print-mode invocation and record its last stdout line.
+    CaptureClaude(capture_reply::Args),
+    /// Stream a direct Codex invocation and record its last stdout line.
+    CaptureCodex(capture_reply::Args),
     /// Run the native dispatcher (`spawn-worker.sh`) in the named OpenCode
     /// seat's persistent container (issue #14370).
     ///
@@ -79,6 +102,9 @@ pub struct HostArgs {
     pub child_env: Vec<(String, String)>,
     #[arg(long, env = "LOOM_SESSION_STDERR_FILE")]
     pub stderr_file: Option<std::path::PathBuf>,
+    /// Stream Codex stdout and publish the terminal line under this launch ID.
+    #[arg(long)]
+    pub codex_stdout_id: Option<String>,
     #[arg(last = true, required = true)]
     pub command: Vec<String>,
 }
@@ -99,6 +125,8 @@ impl SessionExecCommand {
                 Ok(0)
             }
             Self::ClaudeSeat(args) => claude::run(args),
+            Self::CaptureClaude(args) => capture_reply::run(capture_reply::Runtime::Claude, args),
+            Self::CaptureCodex(args) => capture_reply::run(capture_reply::Runtime::Codex, args),
             Self::OpenCodeSeat(args) => opencode::run(args),
             Self::Host(args) => crate::tokens_pool::private_workspace::transport::run(args),
             Self::Posture(args) => Ok(posture::run(&args)),
@@ -143,6 +171,10 @@ fn now_ms() -> u64 {
 
 fn ack(id: &str) -> Vec<u8> {
     format!("\x1eloom-session-clean:{id}\x1f").into_bytes()
+}
+
+fn unlaunched_ack(id: &str) -> Vec<u8> {
+    format!("\x1eloom-session-unrun:{id}\x1f").into_bytes()
 }
 
 #[cfg(test)]

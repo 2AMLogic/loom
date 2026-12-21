@@ -104,6 +104,9 @@ path = "loom-daemon/src/work_finder/main_red_autofile.rs"
 [[operation.callers]]
 kind = "script"
 path = "scripts/version-bump-notify-failure.sh"
+[[operation.callers]]
+kind = "script"
+path = "defaults/scripts/hermit-backlog-candidates.sh"
 
 [[operation]]
 id = "issue.view-state"
@@ -444,6 +447,9 @@ unknowns = [
   "lease records are comments whose liveness signal is the FORGE-assigned updated_at, and whose tie-break is forge-assigned comment ORDER; both must be preserved exactly or the claim protocol loses its arbiter",
 ]
 notes = "Comments carry leases, verdicts and trusted workflow records — not just prose. Loom's Judge publishes verdicts as comments by design."
+[[operation.callers]]
+kind = "rust"
+path = "loom-daemon/src/cli/ratification_lane_cmd.rs"
 [[operation.callers]]
 kind = "rust"
 path = "loom-daemon/src/cli/guide_docs_pr.rs"

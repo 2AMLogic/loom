@@ -95,24 +95,28 @@ pub fn shape_pool(
         0
     };
     if listing.fixes_only {
-        weighing.pool.retain(|c| {
-            if c.item.lane == Lane::RedMain
-                || !matches!(c.step, Step::Builder | Step::ChampionMerge)
-            {
-                return true;
-            }
-            *weighing.excluded.entry(Exclusion::RedMainOnly).or_default() += 1;
-            weighing
-                .excluded_items
-                .push(super::item_draw::ExcludedItem {
-                    item: c.item.clone(),
-                    exclusion: Exclusion::RedMainOnly,
-                    gate_until: None,
-                });
-            false
+        weighing.exclude_where(Exclusion::RedMainOnly, |c| {
+            c.item.lane != Lane::RedMain && matches!(c.step, Step::Builder | Step::ChampionMerge)
         });
     }
     held
+}
+
+/// Probe the installed helper once for this workspace's remaining Builders.
+/// A repair takes effect at the next draw. Spawn checks again before claiming.
+pub(super) fn exclude_incompatible_builders(
+    weighing: &mut super::item_draw::Weighing,
+    registry: &Mutex<SweepRegistry>,
+) {
+    if !weighing.pool.iter().any(|c| c.step == Step::Builder) {
+        return;
+    }
+    let config = lock(registry).config().clone();
+    if let Err(err) = config.check_builder_worktree() {
+        let held =
+            weighing.exclude_where(Exclusion::InstallIncompatible, |c| c.step == Step::Builder);
+        log::warn!("work_finder: {held} Builder step(s) excluded from the draw: {err}");
+    }
 }
 
 /// Record on `report` what workspace `idx`'s listings cost this tick
@@ -323,7 +327,12 @@ impl RegistrySpawner {
                     })
                     .and_then(|r| r.hold_secs)
                 {
-                    lock(registry).arm_captain_hold(request.item, request.role, secs);
+                    lock(registry).arm_captain_hold(
+                        request.item,
+                        request.role,
+                        secs,
+                        request.inputs.as_ref(),
+                    );
                 }
                 // #13746: a confirmed writer rate limit arms its route hold,
                 // so the next tick's candidates wait before the draw until
@@ -407,7 +416,7 @@ pub(crate) fn probe_exhausted_roles(
     let probe = DispatchContext {
         intent: Intent::Probe,
         role_tick: true,
-        escalation: None,
+        ..Default::default()
     };
     // Private-account health is shared by this workspace's mutable roles.
     // Their draw tables, active attempts and operator pins are role-specific.
@@ -815,17 +824,14 @@ impl StepDriver {
             if journal_state {
                 reevals.insert(idx, gathered.reevals.clone());
             }
-            let (mut cooldowns, mut claims) = {
+            let (cooldowns, mut claims) = {
                 let reg = registry
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                (reg.step_cooldowns_at_heads(now, &gathered.heads), reg.draw_claims())
+                (reg.draw_cooldowns(now, &gathered), reg.draw_claims())
             };
             // #13026: read each tick, so a change needs no roll.
             claims.merge_concurrency = crate::config_resolver::champion_merge_concurrency(root);
-            for (item, role, until) in &gathered.ladder {
-                cooldowns.insert(*item, *role, *until);
-            }
             let ctx = WeighContext {
                 now,
                 build_backoff_engaged: input.build_backoff.get(idx).copied().unwrap_or(false),
@@ -876,6 +882,7 @@ impl StepDriver {
             // items leave the pool.
             let in_flight = claims.items.len();
             let held = shape_pool(&mut weighing, &claims, listing);
+            exclude_incompatible_builders(&mut weighing, registry);
             champion_gates.insert(
                 idx,
                 (
