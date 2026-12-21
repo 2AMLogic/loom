@@ -263,11 +263,15 @@ impl ModelPricing {
     /// these tokens would have cost at list price", not money that changed
     /// hands. The `gemini-4-carbon` row was re-verified on **2026-12-01**
     /// (#16208) at the rate its vendor page publishes as starting that date.
+    /// The `glm-5.4` row was added on **2026-12-21** (#16193), once the Z.ai
+    /// page published its Model API price: the same $/MTok as GLM-5.3 today,
+    /// but its own row, so the two can diverge when the vendor's prices do.
     /// Known upcoming change NOT yet applied: `gemini-3.6-flash` (with the
     /// 3.5 route) rises 2027-01-01 to 0.0015/0.00015/0.0075.
     ///
     /// | Row | Input | Output | Cache read | Cache write |
     /// |---|---|---|---|---|
+    /// | `glm-5.4` | 0.0014 | 0.0044 | 0.00026 | *(= input)* |
     /// | `glm-5.3` | 0.0014 | 0.0044 | 0.00026 | *(= input)* |
     /// | `glm-5.3-flash` | 0.00015 | 0.0005 | 0.00003 | *(= input)* |
     /// | `gemini-3.5-flash` / `gemini-3.6-flash` | 0.00075 | 0.00375 | 0.000075 | *(= input)* |
@@ -463,12 +467,14 @@ impl ModelPricing {
         // change; keep the two lists in step.
         //
         // `glm-5.4` (the fleet's `modelProfileOverrides` model for zai-full,
-        // #15252) is deliberately NOT here: as of 2026-12-01 the vendor
-        // publishes no per-token list price for it (Coding Plan only; the
-        // Model API is pending a security assessment), so there is no USD
-        // rate to carry and inventing one is the one thing this card must
-        // never do. Its plan-CREDIT weights are published and live in
-        // [`plan_credits`] (#16149).
+        // #15252) is its OWN row, never an alias onto GLM-5.3: the vendor page
+        // happened to publish the same $/MTok for both on 2026-12-21 (#16193),
+        // and two rows that share a number today must be free to diverge when
+        // the vendor's prices do. Its plan-CREDIT weights are a separate
+        // figure and live in [`plan_credits`] (#16149).
+        if ["glm-5.4", "zai/glm-5.4", "zai-coding-plan/glm-5.4"].contains(&m) {
+            return Some(Self::glm_gemini(0.001_4, 0.004_4, 0.000_26));
+        }
         if ["glm-5.3", "zai/glm-5.3", "zai-coding-plan/glm-5.3"].contains(&m) {
             return Some(Self::glm_gemini(0.001_4, 0.004_4, 0.000_26));
         }
@@ -658,7 +664,7 @@ impl ModelPricing {
 /// The date the compiled **plan-credit** weights were last read off the
 /// vendor page (Issue #16149). A separate date from the USD card's, because
 /// it is a separate vendor page checked on its own schedule.
-pub const PLAN_CREDITS_VERIFIED_ON: &str = "2026-12-01";
+pub const PLAN_CREDITS_VERIFIED_ON: &str = "2026-12-21";
 
 /// The divisor in the vendor's credit formula: a model's multipliers are
 /// published per token, and the credit count is their token-weighted sum
@@ -704,17 +710,16 @@ impl PlanCredits {
 
 /// Look up `model` in the compiled **plan-credit** table (Issue #16149).
 ///
-/// GLM-5.4 has no published USD list price (read 2026-12-01: the Model API
-/// is "made available upon completion of the security assessment"), so it is
-/// deliberately absent from `ModelPricing::lookup` and from
-/// `defaults/pricing.json` — a rate card never carries an invented number —
-/// while its credit weights ARE published, so they live here. The table is
-/// exact-match for the same reason the GLM USD rows are: a `glm-5.4-flash`
-/// near-miss must not inherit the flagship's weights.
+/// A separate figure from the USD card, which GLM-5.4 joined on 2026-12-21
+/// once the vendor published its Model API price (#16193; until then it was
+/// the one model with credits but no dollars, #16149): a credit is a quota
+/// unit and is never presented as a dollar. The table is exact-match for the
+/// same reason the GLM USD rows are: a `glm-5.4-flash` near-miss must not
+/// inherit the flagship's weights.
 ///
 /// Verified against <https://docs.z.ai/devpack/overview> ("Credit
-/// Calculation") on **2026-12-01**. Published multipliers (input / cached
-/// input / output):
+/// Calculation") on **2026-12-01** and re-read unchanged on **2026-12-21**.
+/// Published multipliers (input / cached input / output):
 ///
 /// | Model | Input | Cached input | Output |
 /// |---|---|---|---|
@@ -909,11 +914,15 @@ mod tests {
     /// documented `gemini-3.5-flash` -> `gemini-3.6-flash` route — plus, since
     /// #16165, the `agy` effort spellings of `gemini-4-neon` (`-low`,
     /// `-medium`, `-high`, `-xhigh`: thinking levels of that one SKU, so they
-    /// share its row and rate). These rows match EXACTLY (see the lookup
-    /// block), so every spelling has to be listed; a near-miss staying
-    /// unpriced is covered by
+    /// share its row and rate) and, since #16193, `glm-5.4` (the fleet's
+    /// `modelProfileOverrides` model for zai-full, #15252). These rows match
+    /// EXACTLY (see the lookup block), so every spelling has to be listed; a
+    /// near-miss staying unpriced is covered by
     /// `glm_and_gemini_rows_carry_their_published_rates_on_both_cards`.
     const GLM_GEMINI_MODEL_IDS: &[&str] = &[
+        "glm-5.4",
+        "zai/glm-5.4",
+        "zai-coding-plan/glm-5.4",
         "glm-5.3",
         "zai/glm-5.3",
         "zai-coding-plan/glm-5.3",
@@ -1024,9 +1033,11 @@ mod tests {
         // (id, input, output, cache_read, cache_write) USD per 1k tokens,
         // verified 2026-11-21 against docs.z.ai and aistudio.google.com
         // (gemini-4-carbon re-verified 2026-12-01, #16208, at the rate its
-        // published rise set for that date);
+        // published rise set for that date; glm-5.4 read 2026-12-21, #16193,
+        // once docs.z.ai published its Model API price);
         // cache writes are the uncached input rate (no published write price).
         let expected: &[(&str, f64, f64, f64, f64)] = &[
+            ("glm-5.4", 0.0014, 0.0044, 0.00026, 0.0014),
             ("glm-5.3", 0.0014, 0.0044, 0.00026, 0.0014),
             ("glm-5.3-flash", 0.00015, 0.0005, 0.00003, 0.00015),
             ("gemini-3.5-flash", 0.00075, 0.00375, 0.000075, 0.00075),
@@ -1101,7 +1112,8 @@ mod tests {
     const GLM_5_4_IDS: &[&str] = &["glm-5.4", "zai/glm-5.4", "zai-coding-plan/glm-5.4"];
 
     /// The published credit weights, read 2026-12-01 off
-    /// docs.z.ai/devpack/overview: (id, input, cached input, output).
+    /// docs.z.ai/devpack/overview and re-read unchanged 2026-12-21 (#16193):
+    /// (id, input, cached input, output).
     #[test]
     fn plan_credits_carry_the_published_weights_for_every_glm_model_in_use() {
         let expected: &[(&str, f64, f64, f64)] = &[
@@ -1153,23 +1165,51 @@ mod tests {
         }
     }
 
-    /// glm-5.4 has credit weights but NO published list price, so it must stay
-    /// off the USD card on both tiers rather than be priced at a neighbour's
-    /// rate — the FlashX-priced-as-Flash defect (#14842) in a new costume.
+    /// glm-5.4 was #16149's one model with credit weights but no published
+    /// list price. Since the vendor published its Model API price (read
+    /// 2026-12-21, #16193) it is priced in BOTH figures on both cards, at its
+    /// own row's published rate — never aliased onto GLM-5.3, which happens
+    /// to share the number today — while its near-misses stay unpriced in
+    /// dollars and in credits: the FlashX-priced-as-Flash defect (#14842) in
+    /// a new costume.
     #[test]
-    fn glm_5_4_is_priced_in_credits_but_never_in_dollars() {
+    fn glm_5_4_and_its_aliases_price_at_the_published_rate_while_near_misses_stay_unpriced() {
         let card = PricingCard::load(&pricing_card::shipped_asset_path()).unwrap();
         for id in GLM_5_4_IDS {
             assert!(plan_credits(id).is_some(), "{id}");
-            assert!(
-                ModelPricing::lookup(id).is_none(),
-                "{id} has no published USD rate; remove the compiled row or cite the vendor page"
-            );
-            assert!(
-                card.lookup(id).is_none(),
-                "{id} has no published USD rate; remove the defaults/pricing.json row or cite the \
-                 vendor page"
-            );
+            let tiers = [
+                (
+                    "compiled",
+                    ModelPricing::lookup(id)
+                        .unwrap_or_else(|| panic!("{id} is missing on the COMPILED card")),
+                ),
+                (
+                    "asset",
+                    card.lookup(id)
+                        .unwrap_or_else(|| panic!("{id} is missing on the shipped asset")),
+                ),
+            ];
+            for (tier, p) in tiers {
+                assert!((p.input_cost_per_1k - 0.001_4).abs() < f64::EPSILON, "{id}/{tier}");
+                assert!((p.output_cost_per_1k - 0.004_4).abs() < f64::EPSILON, "{id}/{tier}");
+                assert!((p.cache_read_cost_per_1k - 0.000_26).abs() < f64::EPSILON, "{id}/{tier}");
+                assert!(
+                    (p.cache_write_cost_per_1k - 0.001_4).abs() < f64::EPSILON
+                        && (p.cache_write_1h_cost_per_1k - 0.001_4).abs() < f64::EPSILON,
+                    "{id}/{tier}: a write must bill once at the uncached input rate"
+                );
+            }
+        }
+        // Each spelling selects its OWN row on the asset, not GLM-5.3's.
+        for id in GLM_5_4_IDS {
+            assert_eq!(card.matching_row_id(id), Some("glm-5.4"), "{id}");
+        }
+        assert_eq!(card.matching_row_id("glm-5.3"), Some("glm-5.3"));
+        // The near-misses inherit neither dollars nor credits.
+        for id in ["glm-5.4-flash", "zai/glm-5.4-flash", "openai/glm-5.4"] {
+            assert!(ModelPricing::lookup(id).is_none(), "{id} must stay unpriced (compiled)");
+            assert!(card.lookup(id).is_none(), "{id} must stay unpriced (asset)");
+            assert!(plan_credits(id).is_none(), "{id} must have no credit weights");
         }
     }
 
@@ -1659,6 +1699,8 @@ mod tests {
             // one side quietly pricing a near-miss.
             "glm-5.3-flashx",
             "zai/glm-5.3-flashx",
+            "glm-5.4-flash",
+            "openai/glm-5.4",
             "gemini-3.5-flash-lite",
             "gemini-4-neon-medium-lite",
         ]) {
