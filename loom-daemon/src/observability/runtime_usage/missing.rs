@@ -23,6 +23,11 @@
 //! Not coverable: a run with no persisted trace context has nowhere to hang a
 //! span, and a span with a fresh root would break the no-random-trace-id policy
 //! (`trace-identity.md`). That case is a `log::warn!` at the emit site.
+//!
+//! One writer is no close pass: recovery (`lifecycle::roll_interruption`)
+//! closes a journal whose daemon exited before it could (#15911), so it marks
+//! each run it leaves behind [`UsageMissing::RunInterrupted`] — no reader
+//! ran, and the span says so rather than leaving the run with no record.
 
 use chrono::{DateTime, Utc};
 
@@ -59,6 +64,11 @@ pub enum UsageMissing {
     NoAttributableUsage,
     /// No bounded usage window was available for this read.
     NoWindow,
+    /// Recovery closed the run (#15911): the daemon that owned it — a version
+    /// roll or a lost daemon — exited before the run's close pass read its
+    /// usage. Nothing was read; the run's own `loom.result`
+    /// (`interrupted_by_roll`, `process_lost`) says how it ended.
+    RunInterrupted,
 }
 
 impl UsageMissing {
@@ -74,6 +84,7 @@ impl UsageMissing {
             Self::NoUsageTokens => "no_usage_tokens",
             Self::NoAttributableUsage => "no_attributable_usage",
             Self::NoWindow => "no_sweep_window",
+            Self::RunInterrupted => "run_interrupted",
         }
     }
 
