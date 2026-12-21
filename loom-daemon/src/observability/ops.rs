@@ -241,6 +241,24 @@ pub fn emit_metrics(points: Vec<MetricPoint>) {
     }
 }
 
+/// [`emit_metrics`] with the envelope stamped at `end`, so a caller that logs
+/// the stamp reports the exported source timestamp (#14560). Returns whether
+/// the batch went out (a test capture counts); `false` when no sink is
+/// registered.
+pub fn emit_metrics_at(points: Vec<MetricPoint>, end: chrono::DateTime<Utc>) -> bool {
+    #[cfg(test)]
+    let Some(points) = capture::metrics(points) else {
+        return true;
+    };
+    match global_ops_sink() {
+        Some(sink) => {
+            sink.emit_metrics_over(points, None, end);
+            true
+        }
+        None => false,
+    }
+}
+
 /// Emit one OTLP-only log record through the global sink; a no-op when none
 /// is registered (Issue #10414).
 pub fn emit_record(record: TelemetryRecord) {

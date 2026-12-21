@@ -1182,7 +1182,7 @@ ride the `loom.queue.*` span attributes:
   allowlist, so no gateway change is needed. They never carry an issue number
   or a repo. Since #14560 the batch goes out twice per tick: once when the
   tick's listings are weighed, before its first spawn (the pool as listed,
-  the undrawn rows counted ready), and once at its completion with the drawn
+  the undrawn rows as `reason=undrawn`, labelled `phase=listed`), and once at its completion with the drawn
   dispositions, so a long spawn phase cannot age the count. The tick's local
   completion line names the first batch's clock as `listed_at`.
 

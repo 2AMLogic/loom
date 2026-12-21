@@ -2217,7 +2217,7 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
                     let at = tick_summary::publish_listed_queue(listed, max_concurrent, &roots);
                     *listed_at
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(at);
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = at;
                 }),
             });
             let listed_at = listed_at

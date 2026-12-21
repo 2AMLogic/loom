@@ -736,7 +736,7 @@ fn the_queue_count_is_published_before_the_first_spawn() {
         .iter()
         .filter(|point| point.name == MetricName::QueueIssues)
         .collect();
-    assert_eq!(issues.len(), crate::types::QueueDisposition::ALL.len());
+    assert_eq!(issues.len(), crate::types::QueueDisposition::ALL.len() + 1);
     let count = |reason: &str| -> i64 {
         issues
             .iter()
@@ -747,7 +747,8 @@ fn the_queue_count_is_published_before_the_first_spawn() {
             })
             .sum()
     };
-    assert_eq!(count("deferred_capacity"), 2, "the undrawn pool reads as ready");
+    assert_eq!(count("deferred_capacity"), 0, "a free slot is not capacity pressure");
+    assert_eq!(count("undrawn"), 2, "the undrawn pool reads as ready");
     assert_eq!(count("dispatched"), 0);
     for name in [
         MetricName::QueueListingFailedRepos,

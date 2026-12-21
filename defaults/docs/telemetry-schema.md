@@ -2129,7 +2129,7 @@ loop exports the queue gauges once when the listings are weighed (the
 `metric.points` record with its own `captured_at`, so every point in a batch
 shares one source clock. The listed batch carries the pool as the draw sees it
 before its first spawn: every pooled row, the ones no draw has reached yet
-counted as `deferred_capacity` (state `ready`), `dispatched` `0`, a writer-
+reported as `loom.queue.issues{state="ready",reason="undrawn"}` (never as `deferred_capacity`, which means the concurrency cap was full), `dispatched` `0`, a writer-
 route hold or a halted workspace already on its rows, and the listing quality
 gauges beside them. The completion batch is the record described above, with
 the drawn dispositions. A reader that wants the freshest count takes the newest
@@ -2140,8 +2140,9 @@ forge call. The work-finder's local `tick N complete` line names the listed
 batch's clock as `listed_at` so the two batches pair with the line
 ([`daemon-reference.md`](daemon-reference.md)). The
 `Loom work finder stale` alert learns its deadline from the gaps between
-`loom.queue.issues` samples, so the listed batch halves the learned median on a
-host whose spawns are quick; its 300 s floor is what binds there.
+`loom.queue.issues` samples of the completion batch only: every listed-batch
+point carries `phase="listed"` (its own series) and the alert's query excludes
+it, so the learned interval is once per tick.
 
 `loom.dispatch.pool_items` (#12734) is the canonical **dispatchable depth**:
 the items the work finder can draw right now, per `repo` and `step` (a

@@ -117,3 +117,39 @@ fn already_landed_points(summary: &WorkFinderTickSummary) -> Vec<MetricPoint> {
 pub fn record_queue(summary: &WorkFinderTickSummary) {
     super::emit_metrics(queue_points(summary));
 }
+
+/// The listed batch (#14560): the queue gauges before any draw, every point
+/// labelled `phase="listed"` so it is a different series from the completion
+/// batch (the stale-finder alert learns the tick interval from unlabelled
+/// samples only). `undrawn` rows, which no draw has reached, are not capacity
+/// pressure: they leave `deferred_capacity` and ride
+/// `loom.queue.issues{state="ready",reason="undrawn",phase="listed"}`.
+/// `summary` counts those rows as `deferred_capacity`. Stamped at `at`;
+/// returns whether the batch was exported.
+pub fn record_listed_queue(
+    summary: &WorkFinderTickSummary,
+    undrawn: usize,
+    at: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let mut points = queue_points(summary);
+    for point in &mut points {
+        if point.name == MetricName::QueueIssues
+            && point.labels.get("reason").map(String::as_str)
+                == Some(QueueDisposition::DeferredCapacity.as_str())
+        {
+            if let crate::telemetry::ops::MetricValue::Int(v) = &mut point.value {
+                *v -= int(undrawn);
+            }
+        }
+        point
+            .labels
+            .insert("phase".to_string(), "listed".to_string());
+    }
+    points.push(
+        MetricPoint::int(MetricName::QueueIssues, int(undrawn))
+            .label("state", "ready")
+            .label("reason", "undrawn")
+            .label("phase", "listed"),
+    );
+    super::emit_metrics_at(points, at)
+}

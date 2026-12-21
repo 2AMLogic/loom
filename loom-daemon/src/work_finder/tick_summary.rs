@@ -216,30 +216,31 @@ pub fn publish_tick(
 }
 
 /// Export the queue gauges of a tick whose listings are weighed but whose
-/// draws have not run (#14560), stamped with the clock it returns. The
-/// spawn phase (claims, containment, launches) ran 127–354 s on the fleet,
-/// and the count was known before it started; publishing it then keeps the
-/// count's source age off the spawn's critical path. Only the queue gauges
-/// go out ([`crate::observability::ops::queue::record_queue`]): the tick
-/// span, the summary `health` reads and the per-issue records still wait
-/// for the completion, so nothing here names a draw's outcome. A row no
-/// draw has reached is the ready pool, counted as `deferred_capacity` as
-/// [`ready_queue::finish`] counts an unresolved row. The completion
-/// publication repeats the gauges with the drawn dispositions.
+/// draws have not run (#14560). The spawn phase (claims, containment,
+/// launches) ran 127–354 s on the fleet, and the count was known before it
+/// started; publishing it then keeps the count's source age off the spawn's
+/// critical path. Only the queue gauges go out
+/// ([`crate::observability::ops::queue::record_listed_queue`]): the tick
+/// span, the summary `health` reads and the per-issue records still wait for
+/// the completion. Rows no draw has reached are exported as the distinct
+/// `undrawn` reason, never as capacity pressure, and the batch carries
+/// `phase="listed"` so it is its own series. Returns the one timestamp the
+/// envelope was stamped with, or `None` when nothing was exported.
 pub fn publish_listed_queue(
     mut report: TickReport,
     max_concurrent: usize,
     roots: &[PathBuf],
-) -> chrono::DateTime<chrono::Utc> {
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let mut undrawn = 0;
     for row in &mut report.queue {
         if row.disposition.is_none() {
             row.disposition = Some(crate::types::QueueDisposition::DeferredCapacity);
+            undrawn += 1;
         }
     }
     let at = chrono::Utc::now();
     let summary = tick_summary(&report, max_concurrent, at, roots, None);
-    crate::observability::ops::queue::record_queue(&summary);
-    at
+    crate::observability::ops::queue::record_listed_queue(&summary, undrawn, at).then_some(at)
 }
 
 #[cfg(test)]
@@ -307,7 +308,13 @@ mod tests {
             .iter()
             .filter(|p| p.name == crate::telemetry::ops::MetricName::QueueIssues)
             .collect();
-        assert_eq!(issues.len(), QueueDisposition::ALL.len());
+        assert_eq!(issues.len(), QueueDisposition::ALL.len() + 1, "plus the undrawn point");
+        assert!(
+            issues
+                .iter()
+                .all(|p| p.labels.get("phase").map(String::as_str) == Some("listed")),
+            "the listed batch is its own series"
+        );
         let count = |reason: &str| -> i64 {
             issues
                 .iter()
@@ -318,7 +325,9 @@ mod tests {
                 })
                 .sum()
         };
-        assert_eq!(count("deferred_capacity"), 3, "two undrawn rows and the writer hold");
+        assert_eq!(count("deferred_capacity"), 1, "only the writer hold; undrawn is not capacity");
+        assert_eq!(count("undrawn"), 2);
+        assert!(at.is_some(), "a captured batch is a publication");
         assert_eq!(count("workspace_halted"), 1);
         assert_eq!(count("host_constraint"), 1);
         assert_eq!(count("dispatched"), 0);
@@ -343,6 +352,6 @@ mod tests {
                 .any(|p| p.name == crate::telemetry::ops::MetricName::QueueHostShard),
             "no plan at the listed seam, so no shard point"
         );
-        assert!(at <= chrono::Utc::now());
+        assert!(at.unwrap() <= chrono::Utc::now());
     }
 }
