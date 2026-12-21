@@ -2753,25 +2753,43 @@ must be a number — so the step reads as having written none. The execution
 scoped usage span cannot tell them apart (it carries the session's totals),
 and neither can the finish reason alone: the last two both end `stop`.
 
+#13521: the length cut now has its own root class. A Builder step on OpenCode
+that exits 0 with no line and no PR, whose run's last harness event is a
+`step_finish` that said `reason=length` (whatever session it belongs to;
+lines after it that are not harness events, such as the lease-renewal
+loop's own, are skipped), closes `loom.failure_class=
+no-outcome-line-length-capped` instead of `no-outcome-line` — the harness
+ended the run on the model's output-length cap, so the session never reached
+its turn's end, which is not a session that skipped the Completion step. It
+is read off the step's own dispatch section beside the finish span's reader
+(`opencode_finish.rs`), from the same events. A PR known keeps
+`no-outcome-line-pr-opened`, a pushed branch keeps `no-pr-pushed-branch`, and
+another runtime, an unknown runtime or an unreadable log keeps
+`no-outcome-line`. The tick stays a failure and `loom.step.outcome.class`
+stays `none`; only the class splits, so the residue is countable from the
+root alone. The other two endings still share `no-outcome-line` and split
+only through the join below.
+
 One 24-hour pass over the steps of one host:
 
 ```sql
-SELECT f.`loom.finish.reason`, f.`loom.finish.outcome_line`,
+SELECT s.`loom.failure_class`, f.`loom.finish.reason`, f.`loom.finish.outcome_line`,
        f.`loom.finish.outcome_line_reject`, count()
 FROM spans s
 JOIN spans f ON f.parent_span_id = s.span_id AND f.name = 'loom.runtime.finish'
-WHERE s.name = 'loom.sweep' AND s.`loom.failure_class` = 'no-outcome-line'
+WHERE s.name = 'loom.sweep'
+  AND s.`loom.failure_class` IN ('no-outcome-line', 'no-outcome-line-length-capped')
   AND s.`loom.role` = 'builder' AND s.`loom.runtime` = 'opencode'
   AND s.end_time_unix_nano > now() - INTERVAL 24 HOUR
-GROUP BY 1, 2, 3
+GROUP BY 1, 2, 3, 4
 ```
 
-| `loom.finish.reason` | `loom.finish.outcome_line` | `loom.finish.outcome_line_reject` | The ending |
-|---|---|---|---|
-| `length` | `none` | — | a length cut: the ceiling ended the final message before any text |
-| `stop` | `none` | — | ordinary text: the final message carried no outcome line |
-| `stop` | `rejected` | `target_not_number` | the `target=none` line: written, and refused |
-| `stop` | `rejected` | `class` \| `role` \| `target_missing` \| `target_mismatch` | another refused line — the echoed prompt template, another item's line, … |
+| `loom.failure_class` | `loom.finish.reason` | `loom.finish.outcome_line` | `loom.finish.outcome_line_reject` | The ending |
+|---|---|---|---|---|
+| `no-outcome-line-length-capped` | `length` | `none` | — | a length cut: the ceiling ended the final message before any text |
+| `no-outcome-line` | `stop` | `none` | — | ordinary text: the final message carried no outcome line |
+| `no-outcome-line` | `stop` | `rejected` | `target_not_number` | the `target=none` line: written, and refused |
+| `no-outcome-line` | `stop` | `rejected` | `class` \| `role` \| `target_missing` \| `target_mismatch` | another refused line — the echoed prompt template, another item's line, … |
 
 A step whose launch named more than one session (a sub-agent's, a re-run
 inside one dispatch) contributes one `loom.runtime.finish` span per session;
