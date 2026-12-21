@@ -223,24 +223,11 @@ pub fn publish_tick(
 /// ([`crate::observability::ops::queue::record_listed_queue`]): the tick
 /// span, the summary `health` reads and the per-issue records still wait for
 /// the completion. Rows no draw has reached are exported as the distinct
-/// `undrawn` reason, never as capacity pressure, and the batch carries
-/// `phase="listed"` so it is its own series. Returns the one timestamp the
-/// envelope was stamped with, or `None` when nothing was exported.
-pub fn publish_listed_queue(
-    mut report: TickReport,
-    max_concurrent: usize,
-    roots: &[PathBuf],
-) -> Option<chrono::DateTime<chrono::Utc>> {
-    let mut undrawn = 0;
-    for row in &mut report.queue {
-        if row.disposition.is_none() {
-            row.disposition = Some(crate::types::QueueDisposition::DeferredCapacity);
-            undrawn += 1;
-        }
-    }
+/// `undrawn` reason. Returns the envelope's timestamp, or `None` when
+/// nothing was exported.
+pub fn publish_listed_queue(report: &TickReport) -> Option<chrono::DateTime<chrono::Utc>> {
     let at = chrono::Utc::now();
-    let summary = tick_summary(&report, max_concurrent, at, roots, None);
-    crate::observability::ops::queue::record_listed_queue(&summary, undrawn, at).then_some(at)
+    crate::observability::ops::queue::record_listed_queue(report, at).then_some(at)
 }
 
 #[cfg(test)]
@@ -269,7 +256,7 @@ mod tests {
     #[test]
     #[serial(work_finder_last_tick)]
     fn the_listed_batch_counts_the_undrawn_pool_as_ready_and_leaves_the_summary_slot() {
-        use crate::observability::ops::capture::capture;
+        use crate::observability::ops::capture::{capture, without_global_sink};
         use crate::telemetry::ops::MetricValue;
         use crate::types::QueueDisposition;
         use crate::work_finder::ready_queue::TickQueueRow;
@@ -300,7 +287,8 @@ mod tests {
             row(4, Some(QueueDisposition::WorkspaceHalted)),
             row(5, Some(QueueDisposition::HostConstraint)),
         ];
-        let (at, captured) = capture(|| publish_listed_queue(report, 3, &[PathBuf::from("/a")]));
+        assert_eq!(without_global_sink(|| publish_listed_queue(&report)), None);
+        let (at, captured) = capture(|| publish_listed_queue(&report));
         assert!(last_tick_summary().is_none(), "no completed tick was published");
 
         let issues: Vec<_> = captured
@@ -309,12 +297,6 @@ mod tests {
             .filter(|p| p.name == crate::telemetry::ops::MetricName::QueueIssues)
             .collect();
         assert_eq!(issues.len(), QueueDisposition::ALL.len() + 1, "plus the undrawn point");
-        assert!(
-            issues
-                .iter()
-                .all(|p| p.labels.get("phase").map(String::as_str) == Some("listed")),
-            "the listed batch is its own series"
-        );
         let count = |reason: &str| -> i64 {
             issues
                 .iter()

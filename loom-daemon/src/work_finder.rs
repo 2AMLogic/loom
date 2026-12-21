@@ -2214,7 +2214,7 @@ fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::Join
                 ),
                 discovery: crate::discovery::Chain::for_root(&fallback_root),
                 on_listed: Some(&|listed| {
-                    let at = tick_summary::publish_listed_queue(listed, max_concurrent, &roots);
+                    let at = tick_summary::publish_listed_queue(&listed);
                     *listed_at
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = at;

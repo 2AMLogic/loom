@@ -97,9 +97,6 @@ pub const OPS_METRIC_LABEL_KEYS: &[&str] = &[
     // #16377: `loom.native.opencode_bootstrap_bucket`'s upper bound in seconds
     // (`1|5|20|60|+inf`, a closed set of five).
     "le",
-    // #14560: `loom.queue.*`'s `phase="listed"` on the pre-spawn batch (one
-    // fixed value; the completion batch carries no `phase`).
-    "phase",
 ];
 
 /// Span attribute keys the ops span names (`loom.dispatch.tick`,

@@ -435,5 +435,7 @@ pub fn record_tick(
         .unwrap_or_else(std::sync::PoisonError::into_inner) =
         Some((completed_at, tick.context.clone()));
     sink.emit_span(tick);
-    sink.emit_metrics_since(tick_points(report, max_concurrent), Some(started_at));
+    // The alert uses DispatchCandidates as the once-per-tick completion
+    // signal. Its timestamp also identifies the completed queue batch.
+    sink.emit_metrics_over(tick_points(report, max_concurrent), Some(started_at), completed_at);
 }

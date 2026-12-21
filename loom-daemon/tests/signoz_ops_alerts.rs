@@ -19,10 +19,10 @@
 //! at 15:20Z (total 386 GB) and stays 0; a second host drains 20 GB/h from 99 GB, the
 //! rate the operator measured on loom-worker-1 after its 19:00Z recovery.
 //!
-//! The work-finder rule fires when a host still heartbeating has not exported a
-//! `loom.queue.issues` tick for more than 2x its own observed tick interval
-//! (floored at 300 s). Replay: loom-worker-1's finder stops at 14:04Z while
-//! `host.health` continues, as on 2026-10-08.
+//! The work-finder rule fires when a host still heartbeating has not exported
+//! `loom.dispatch.candidates` for more than 2x its own observed completion
+//! interval (floored at 300 s). Replays cover the 2026-10-08 stall and paired
+//! queue batches on healthy and stalled ten-minute finders.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[path = "common/clickhouse_local.rs"]
@@ -34,6 +34,8 @@ use std::collections::BTreeMap;
 
 use clickhouse_local::CLICKHOUSE_IMAGE;
 
+const QUEUE_ISSUES: &str = "loom.queue.issues";
+const COMPLETED_TICK: &str = "loom.dispatch.candidates";
 const DISK_LOW: &str =
     include_str!("../../defaults/observability/signoz/alerts/host-disk-low.json");
 const DISK_CRITICAL: &str =
@@ -156,7 +158,7 @@ fn every_metric_the_rules_read_is_emitted_by_the_daemon() {
         "loom.host.worktree_volume.free_bytes",
         "loom.host.worktree_volume.total_bytes",
         "loom.host.uptime_seconds",
-        "loom.queue.issues",
+        COMPLETED_TICK,
     ] {
         assert!(emitted.contains(&format!("\"{metric}\"")), "daemon no longer emits {metric}");
         let quoted = format!("'{metric}'");
@@ -174,12 +176,115 @@ fn work_finder_rule_judges_live_hosts_on_their_own_interval() {
     let rule = parse(WORK_FINDER);
     let q = query(&rule);
     assert_eq!(rule["alertType"], "METRIC_BASED_ALERT");
-    assert!(q.contains("metric = 'loom.queue.issues'"), "ticks come from the per-tick gauge");
+    assert!(q.contains(&format!("metric = '{COMPLETED_TICK}'")));
+    assert!(!q.contains(QUEUE_ISSUES), "two queue batches cannot measure the interval");
     assert!(q.contains("metric = 'loom.host.uptime_seconds'"), "liveness is host.health");
     assert!(q.contains("greatest(300, 2 * "), "2x the observed interval, floored at 300 s");
     assert!(q.contains("WHERE length(ticks) > 0"), "a disabled finder is not judged");
     assert!(q.contains("last_health_ms >= end_ms - 600000"), "a dead host is not judged");
     assert_eq!(rule["labels"]["severity"], "critical");
+}
+
+#[test]
+fn fleet_counts_read_both_queue_batches_on_the_same_series() {
+    use std::sync::Arc;
+
+    use loom_daemon::observability::{ops, queue::DurableQueue};
+    use loom_daemon::telemetry::{
+        ops::{MetricName, MetricValue},
+        TelemetryRecord,
+    };
+    use loom_daemon::types::QueueDisposition;
+    use loom_daemon::work_finder::{self, ready_queue::TickQueueRow, TickReport};
+
+    let dir = tempfile::tempdir().unwrap();
+    let queue = Arc::new(DurableQueue::open(dir.path().join("ops.jsonl"), 32));
+    ops::register_global_ops_sink(ops::OpsSink::new(queue.clone(), "fixture"));
+    let mut report = TickReport {
+        queue: (1..=2)
+            .map(|number| TickQueueRow {
+                key: work_finder::PriorityCandidate {
+                    number,
+                    ..Default::default()
+                },
+                disposition: None,
+                detail: None,
+                updated_at: None,
+                held_until: None,
+                story_points: None,
+                step: None,
+            })
+            .collect(),
+        seen: 2,
+        ..Default::default()
+    };
+    let started_at = chrono::Utc::now();
+    let listed_at = work_finder::publish_listed_queue(&report).unwrap();
+    report.dispatched = 1;
+    report.queue[0].disposition = Some(QueueDisposition::Dispatched);
+    report.queue[1].disposition = Some(QueueDisposition::DeferredCapacity);
+    let (completed_at, _) = work_finder::publish_tick(&report, 1, started_at, &[], None);
+    assert!(listed_at < completed_at);
+
+    let envelopes = queue.peek_batch(32);
+    let records: Vec<_> = envelopes
+        .iter()
+        .filter_map(|envelope| match &envelope.record {
+            TelemetryRecord::MetricPoints(record) => Some(record),
+            _ => None,
+        })
+        .collect();
+    let batches: Vec<_> = records
+        .iter()
+        .copied()
+        .filter(|record| {
+            record
+                .points
+                .iter()
+                .any(|p| p.name == MetricName::QueueIssues)
+        })
+        .collect();
+    assert_eq!(batches.len(), 2);
+    assert_eq!([batches[0].captured_at, batches[1].captured_at], [listed_at, completed_at]);
+    let cadence: Vec<_> = records
+        .iter()
+        .filter(|record| {
+            record
+                .points
+                .iter()
+                .any(|p| p.name == MetricName::DispatchCandidates)
+        })
+        .map(|record| record.captured_at)
+        .collect();
+    assert_eq!(cadence, [completed_at], "one cadence sample at completion");
+
+    // Mirror the fleet query for one host and one process: select the latest
+    // sample on each series, then sum reasons by state and use the oldest
+    // contributing source time. Identical series keys also make space max a
+    // no-op when both publications land in the same SigNoz time bucket.
+    let mut latest = BTreeMap::new();
+    for (batch, expected) in batches.iter().zip([(2, 0), (1, 1)]) {
+        for point in batch
+            .points
+            .iter()
+            .filter(|p| p.name == MetricName::QueueIssues)
+        {
+            assert_eq!(point.labels.len(), 2, "the series key is state and reason");
+            latest.insert(&point.labels, (point.value, batch.captured_at));
+        }
+        let total = |state: &str| -> i64 {
+            latest
+                .iter()
+                .filter(|(labels, _)| labels["state"] == state)
+                .map(|(_, (value, _))| match value {
+                    MetricValue::Int(count) => *count,
+                    _ => panic!("expected integer queue count"),
+                })
+                .sum()
+        };
+        assert_eq!((total("ready"), total("running")), expected);
+        assert_eq!(latest.values().map(|(_, at)| *at).min(), Some(batch.captured_at));
+    }
 }
 
 // ---------------------------------------------------------------- replay ----
@@ -412,12 +517,15 @@ fn replayed_mixed_readings_within_a_minute_do_not_page() {
     }
 }
 
-/// One work-finder tick: the `loom.queue.issues` gauges a tick exports, all
-/// stamped with the same instant (two dispositions here).
-fn tick(m: &mut Metrics, name: &str, id: &str, ts: i64) {
+fn queue_batch(m: &mut Metrics, name: &str, id: &str, ts: i64) {
     for state in ["ready", "running"] {
-        m.point_with("loom.queue.issues", name, id, state, ts, 1.0);
+        m.point_with(QUEUE_ISSUES, name, id, state, ts, 1.0);
     }
+}
+
+fn tick(m: &mut Metrics, name: &str, id: &str, ts: i64) {
+    queue_batch(m, name, id, ts);
+    m.point_with(COMPLETED_TICK, name, id, "", ts, 0.0);
 }
 
 fn heartbeat(m: &mut Metrics, name: &str, id: &str, ts: i64) {
@@ -477,6 +585,29 @@ fn replayed_work_finder_stall_on_a_live_host_pages_within_one_interval() {
         firing(WORK_FINDER, &f, at(15, 11)),
         ["host-e1d4c843", "loom-worker-1", "loom-worker-4"]
     );
+}
+
+#[test]
+#[ignore = "requires Docker: CI explicitly invokes this test with --ignored"]
+fn replayed_paired_queue_batches_keep_the_ten_minute_stall_deadline() {
+    if !hub_image::available(CLICKHOUSE_IMAGE) {
+        return;
+    }
+    let mut m = Metrics::default();
+    let end = T0 + 144 * 600;
+    for (host, completed) in [("healthy", 144), ("stalled", 142)] {
+        for i in 0..completed {
+            let start = T0 + i * 600;
+            queue_batch(&mut m, host, host, start + 60);
+            tick(&mut m, host, host, start + 65);
+        }
+        heartbeat(&mut m, host, host, end - 60);
+    }
+    let fixture = m.script();
+    // Healthy last completed 535 s ago, within the 1200 s deadline. A
+    // stale-rule regression that learns from all queue samples sees a 5 s
+    // median gap and applies the 300 s floor, paging the healthy host too.
+    assert_eq!(firing(WORK_FINDER, &fixture, end), ["stalled"]);
 }
 
 // Fail this test binary on any spawn of the real `gh` (#10225, extends #10138).

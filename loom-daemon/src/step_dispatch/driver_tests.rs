@@ -691,7 +691,7 @@ fn the_queue_count_is_published_before_the_first_spawn() {
             claim_delay,
             Some(&|pre_draw: TickReport| {
                 let at = Instant::now();
-                crate::work_finder::publish_listed_queue(pre_draw.clone(), 2, &[]);
+                crate::work_finder::publish_listed_queue(&pre_draw);
                 *listed.lock().unwrap() = Some((pre_draw, at));
             }),
         )

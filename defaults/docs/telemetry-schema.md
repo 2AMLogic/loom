@@ -2129,20 +2129,17 @@ loop exports the queue gauges once when the listings are weighed (the
 `metric.points` record with its own `captured_at`, so every point in a batch
 shares one source clock. The listed batch carries the pool as the draw sees it
 before its first spawn: every pooled row, the ones no draw has reached yet
-reported as `loom.queue.issues{state="ready",reason="undrawn"}` (never as `deferred_capacity`, which means the concurrency cap was full), `dispatched` `0`, a writer-
-route hold or a halted workspace already on its rows, and the listing quality
-gauges beside them. The completion batch is the record described above, with
-the drawn dispositions. A reader that wants the freshest count takes the newest
-batch; a reader that wants what the tick did with each item waits for the
-completion batch, which is also the one the tick span and the disposition rows
-pair with. The listed batch is a no-op without an OTLP exporter and makes no
-forge call. The work-finder's local `tick N complete` line names the listed
-batch's clock as `listed_at` so the two batches pair with the line
-([`daemon-reference.md`](daemon-reference.md)). The
-`Loom work finder stale` alert learns its deadline from the gaps between
-`loom.queue.issues` samples of the completion batch only: every listed-batch
-point carries `phase="listed"` (its own series) and the alert's query excludes
-it, so the learned interval is once per tick.
+reported as `loom.queue.issues{state="ready",reason="undrawn"}`. The
+`deferred_capacity` series counts rows already marked as capacity deferrals.
+The completion batch updates the same series with the drawn dispositions and
+reports `undrawn=0`, so the latest sample for every reason belongs to the same
+batch. The listed batch requires an OTLP exporter and makes no forge call.
+The local `tick N complete` line identifies the two batches with `listed_at`
+and `completed_at` ([`daemon-reference.md`](daemon-reference.md)). The
+completion batch shares its source timestamp with the tick span, disposition
+rows, and `loom.dispatch.candidates`. The `Loom work finder stale` alert
+measures the interval between samples of `loom.dispatch.candidates`, which
+the work finder emits once per completed tick.
 
 `loom.dispatch.pool_items` (#12734) is the canonical **dispatchable depth**:
 the items the work finder can draw right now, per `repo` and `step` (a

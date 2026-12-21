@@ -979,9 +979,9 @@ fn queue_points_emit_every_disposition_with_zeros_and_no_issue_label() {
     summary.listing_incomplete = vec!["/r3".into(), "/r4".into()];
     summary.seen = 9;
     let points = super::queue::queue_points(&summary);
-    // + listing_failed, listing_incomplete, seen (#13007) and the four
+    // + undrawn, listing_failed, listing_incomplete, seen (#13007) and the four
     // already_landed evidence points (#11858).
-    assert_eq!(points.len(), Qd::ALL.len() + 3 + 4);
+    assert_eq!(points.len(), Qd::ALL.len() + 4 + 4);
     let value = |reason: &str| {
         points
             .iter()

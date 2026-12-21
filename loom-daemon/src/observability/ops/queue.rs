@@ -29,6 +29,7 @@
 
 use crate::telemetry::ops::{MetricName, MetricPoint};
 use crate::types::{QueueDisposition, WorkFinderTickSummary};
+use crate::work_finder::TickReport;
 
 fn int(value: usize) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
@@ -43,32 +44,58 @@ pub const LANDED_EVIDENCE: [&str; 3] =
 pub const UNKNOWN_EVIDENCE: &str = "unknown";
 
 /// The tick's queue gauges: one `loom.queue.issues{state,reason}` point per
-/// entry of [`QueueDisposition::ALL`], plus `loom.queue.listing_failed_repos`,
-/// `loom.queue.listing_incomplete_repos` and one
-/// `loom.queue.already_landed{reason}` point per evidence (#11858).
+/// entry of [`QueueDisposition::ALL`], a zero for `undrawn`, and the
+/// listing, landed-evidence and shard gauges.
 #[must_use]
 pub fn queue_points(summary: &WorkFinderTickSummary) -> Vec<MetricPoint> {
+    let rows = summary
+        .queue
+        .iter()
+        .map(|row| (Some(row.disposition), row.detail.as_deref()));
+    let mut points = batch_points(
+        rows,
+        summary.seen,
+        summary.listing_failed.len(),
+        summary.listing_incomplete.len(),
+    );
+    points.extend(host_shard_point(summary));
+    points
+}
+
+fn batch_points<'a>(
+    rows: impl Iterator<Item = (Option<QueueDisposition>, Option<&'a str>)> + Clone,
+    seen: usize,
+    failed: usize,
+    incomplete: usize,
+) -> Vec<MetricPoint> {
     let mut points: Vec<MetricPoint> = QueueDisposition::ALL
         .iter()
         .map(|d| {
-            let count = summary.queue.iter().filter(|r| r.disposition == *d).count();
+            let count = rows
+                .clone()
+                .filter(|(disposition, _)| *disposition == Some(*d))
+                .count();
             MetricPoint::int(MetricName::QueueIssues, int(count))
                 .label("state", d.state())
                 .label("reason", d.as_str())
         })
         .collect();
-    points.push(MetricPoint::int(
-        MetricName::QueueListingFailedRepos,
-        int(summary.listing_failed.len()),
-    ));
+    // Both batches update the same series, so the completion zero replaces
+    // the listed count even when SigNoz puts both samples in one time bucket.
+    let undrawn = rows
+        .clone()
+        .filter(|(disposition, _)| disposition.is_none())
+        .count();
+    points.push(
+        MetricPoint::int(MetricName::QueueIssues, int(undrawn))
+            .label("state", "ready")
+            .label("reason", "undrawn"),
+    );
+    points.push(MetricPoint::int(MetricName::QueueListingFailedRepos, int(failed)));
     // #11139: a partial listing is not a whole one either.
-    points.push(MetricPoint::int(
-        MetricName::QueueListingIncompleteRepos,
-        int(summary.listing_incomplete.len()),
-    ));
-    points.push(MetricPoint::int(MetricName::QueueSeen, int(summary.seen)));
-    points.extend(already_landed_points(summary));
-    points.extend(host_shard_point(summary));
+    points.push(MetricPoint::int(MetricName::QueueListingIncompleteRepos, int(incomplete)));
+    points.push(MetricPoint::int(MetricName::QueueSeen, int(seen)));
+    points.extend(already_landed_points(rows));
     points
 }
 
@@ -89,7 +116,9 @@ fn host_shard_point(summary: &WorkFinderTickSummary) -> Option<MetricPoint> {
 
 /// One `loom.queue.already_landed{reason}` point per evidence, zeros
 /// included (#11858).
-fn already_landed_points(summary: &WorkFinderTickSummary) -> Vec<MetricPoint> {
+fn already_landed_points<'a>(
+    rows: impl Iterator<Item = (Option<QueueDisposition>, Option<&'a str>)> + Clone,
+) -> impl Iterator<Item = MetricPoint> {
     let evidence = |detail: Option<&str>| {
         detail
             .and_then(|d| LANDED_EVIDENCE.iter().find(|e| **e == d))
@@ -99,57 +128,38 @@ fn already_landed_points(summary: &WorkFinderTickSummary) -> Vec<MetricPoint> {
     LANDED_EVIDENCE
         .iter()
         .chain(std::iter::once(&UNKNOWN_EVIDENCE))
-        .map(|reason| {
-            let count = summary
-                .queue
-                .iter()
-                .filter(|r| r.disposition == QueueDisposition::AlreadyLanded)
-                .filter(|r| evidence(r.detail.as_deref()) == *reason)
+        .map(move |reason| {
+            let count = rows
+                .clone()
+                .filter(|(disposition, detail)| {
+                    *disposition == Some(QueueDisposition::AlreadyLanded)
+                        && evidence(*detail) == *reason
+                })
                 .count();
             MetricPoint::int(MetricName::QueueAlreadyLanded, int(count)).label("reason", *reason)
         })
-        .collect()
 }
 
 /// Export one tick's queue gauges through the process-wide metric seam, so a
 /// test capture records them like every other ops signal. Returns immediately
 /// when no ops sink is registered (observability off, or no OTLP exporter).
 pub fn record_queue(summary: &WorkFinderTickSummary) {
-    super::emit_metrics(queue_points(summary));
+    super::emit_metrics_at(queue_points(summary), summary.at);
 }
 
-/// The listed batch (#14560): the queue gauges before any draw, every point
-/// labelled `phase="listed"` so it is a different series from the completion
-/// batch (the stale-finder alert learns the tick interval from unlabelled
-/// samples only). `undrawn` rows, which no draw has reached, are not capacity
-/// pressure: they leave `deferred_capacity` and ride
-/// `loom.queue.issues{state="ready",reason="undrawn",phase="listed"}`.
-/// `summary` counts those rows as `deferred_capacity`. Stamped at `at`;
-/// returns whether the batch was exported.
-pub fn record_listed_queue(
-    summary: &WorkFinderTickSummary,
-    undrawn: usize,
-    at: chrono::DateTime<chrono::Utc>,
-) -> bool {
-    let mut points = queue_points(summary);
-    for point in &mut points {
-        if point.name == MetricName::QueueIssues
-            && point.labels.get("reason").map(String::as_str)
-                == Some(QueueDisposition::DeferredCapacity.as_str())
-        {
-            if let crate::telemetry::ops::MetricValue::Int(v) = &mut point.value {
-                *v -= int(undrawn);
-            }
-        }
-        point
-            .labels
-            .insert("phase".to_string(), "listed".to_string());
-    }
-    points.push(
-        MetricPoint::int(MetricName::QueueIssues, int(undrawn))
-            .label("state", "ready")
-            .label("reason", "undrawn")
-            .label("phase", "listed"),
+/// The listed batch (#14560) uses the draw's raw dispositions. Rows awaiting
+/// their first draw count as `undrawn`, and the shard gauge waits for a plan.
+/// Returns whether the batch was exported at `at`.
+pub fn record_listed_queue(report: &TickReport, at: chrono::DateTime<chrono::Utc>) -> bool {
+    let rows = report
+        .queue
+        .iter()
+        .map(|row| (row.disposition, row.detail.as_deref()));
+    let points = batch_points(
+        rows,
+        report.seen,
+        report.listing_failed.len(),
+        report.listing_incomplete.len(),
     );
     super::emit_metrics_at(points, at)
 }
