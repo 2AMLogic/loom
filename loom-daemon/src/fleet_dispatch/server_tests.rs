@@ -1285,6 +1285,155 @@ fn a_restarted_captain_grants_a_holders_refresh_again() {
     assert_eq!(filing_lock(&second, A, "a-1")["granted"], true);
 }
 
+// ---- the fleet-wide write hold (#17575) -------------------------------------
+
+/// Ask `claim` as `host`; the parsed answer.
+fn ask_claim(s: &Server<StaticIdentity>, host: &str, item: u64, step: &str) -> Value {
+    let (reply, _) =
+        s.handle(host, "/v1/claim", claim_body(host, item, step).to_string().as_bytes());
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    serde_json::from_str(&reply.body).unwrap()
+}
+
+fn granted_id(answer: &Value) -> String {
+    assert_eq!(answer["granted"], json!(true), "{answer}");
+    answer["assignment_id"].as_str().unwrap().to_string()
+}
+
+fn blocked_refusal(host: &str, id: &str, retry_after_s: Option<u64>) -> Value {
+    let mut request =
+        json!({"host_id": host, "assignment_id": id, "reason": "content_creation_blocked"});
+    if let Some(secs) = retry_after_s {
+        request["retry_after_s"] = json!(secs);
+    }
+    request
+}
+
+fn refused_write_held(s: &Server<StaticIdentity>, host: &str, item: u64, retry_after_s: u64) {
+    let (reply, call) =
+        s.handle(host, "/v1/claim", claim_body(host, item, "builder").to_string().as_bytes());
+    let refused: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(refused["granted"], json!(false), "{refused}");
+    assert_eq!(refused["reason"], json!("write_held"), "{refused}");
+    assert_eq!(refused["retry_after_s"], json!(retry_after_s), "{refused}");
+    assert_eq!(
+        (call.result, call.reason.as_deref(), call.retry_after_s),
+        ("refused", Some("write_held"), Some(retry_after_s))
+    );
+}
+
+/// The 2026-12-21 incident in miniature (#17575): two hosts were granted
+/// before the block bit; the first one's refused lease comment holds every
+/// other host's claim (and `next`) for the hold, the second's report behind
+/// it re-arms the hold from its own `Retry-After`, the refused items are no
+/// tombstones, and once the hold passes one claim goes through as the probe
+/// — every other host waiting behind it — whose release lifts the hold for
+/// everyone. The report goes over the wire with its `retry_after_s`.
+#[tokio::test]
+async fn one_hosts_content_block_holds_the_fleet_until_the_probe_lands() {
+    let clock = Arc::new(ManualClock::default());
+    let s = server(identity("node-a"), Arc::clone(&clock));
+    clock.set(100);
+    s.queue()
+        .refresh_repos([&next_snapshot("acme/w", &[7, 8, 9])]);
+    let addr = listen(Arc::clone(&s)).await;
+
+    let a = granted_id(&ask_claim(&s, A, 7, "builder"));
+    let b = granted_id(&ask_claim(&s, B, 8, "builder"));
+    // A's lease comment is refused: GitHub blocked content creation.
+    let (status, ack) = post(addr, "/v1/refuse", &blocked_refusal(A, &a, None)).await;
+    assert_eq!((status, ack["known"].clone()), (200, json!(true)), "{ack}");
+    refused_write_held(&s, A, 9, 60);
+    // B was granted before the hold; its own refusal re-arms the hold from
+    // now, for the refusal's `Retry-After`.
+    let (reply, _) =
+        s.handle(B, "/v1/refuse", blocked_refusal(B, &b, Some(120)).to_string().as_bytes());
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["known"], json!(true));
+    refused_write_held(&s, A, 9, 120);
+    // `next` offers nothing while the block stands.
+    assert!(offered(&ask_next(&s, B, 2, &["builder"])).is_empty());
+    // A blocked item did not fail: no tombstone, and the refusals are counted
+    // by name.
+    assert_eq!(s.queue().tombstones(), 0);
+    let c = s.counters.lock().unwrap().clone();
+    assert_eq!(
+        c.refusals
+            .get(&("refuse", "content_creation_blocked".to_string())),
+        Some(&2)
+    );
+    assert_eq!(c.refusals.get(&("claim", "write_held".to_string())), Some(&2));
+    // A minute short of the end, still held.
+    clock.set(219);
+    refused_write_held(&s, A, 9, 1);
+    // The hold ends: the next granted claim is the probe, and only one.
+    clock.set(220);
+    let probe = granted_id(&ask_claim(&s, A, 9, "builder"));
+    refused_write_held(&s, B, 7, write_hold::PROBE_WAIT_S);
+    assert!(offered(&ask_next(&s, B, 2, &["builder"])).is_empty());
+    // The probe's step ran, so its lease comment landed: the hold lifts.
+    let release = json!({"host_id": A, "assignment_id": probe, "outcome": "verdict"});
+    let (reply, _) = s.handle(A, "/v1/release", release.to_string().as_bytes());
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["known"], json!(true));
+    granted_id(&ask_claim(&s, B, 7, "builder"));
+    assert_eq!(offered(&ask_next(&s, B, 1, &["builder"])), [("acme/w".into(), 8)]);
+}
+
+/// A probe whose own write is refused re-arms the hold from its refusal; one
+/// that lands but loses the claim for another reason still lifts it; and one
+/// whose host never answers lapses, so a dead probe host cannot wedge the
+/// fleet. A host's re-claim of its own live grant renews it, hold or not.
+#[test]
+fn a_refused_probe_rearms_a_landed_one_clears_and_a_lost_one_lapses() {
+    let clock = Arc::new(ManualClock::default());
+    let s = server(identity("node-a"), Arc::clone(&clock));
+    clock.set(1_000);
+    let a = granted_id(&ask_claim(&s, A, 7, "builder"));
+    let b = granted_id(&ask_claim(&s, B, 8, "builder"));
+    let _ = s.handle(A, "/v1/refuse", blocked_refusal(A, &a, None).to_string().as_bytes());
+    refused_write_held(&s, B, 9, 60);
+    // B's live grant renews through the hold: no lease comment is written.
+    assert_eq!(ask_claim(&s, B, 8, "builder")["assignment_id"], json!(b));
+    refused_write_held(&s, B, 9, 60);
+    clock.set(1_060);
+    let probe = granted_id(&ask_claim(&s, B, 9, "builder"));
+    refused_write_held(&s, A, 9, write_hold::PROBE_WAIT_S);
+    // The probe's lease comment is refused too: a new, shorter hold.
+    let _ = s.handle(B, "/v1/refuse", blocked_refusal(B, &probe, Some(30)).to_string().as_bytes());
+    refused_write_held(&s, A, 9, 30);
+    // Next probe: its write landed, but a peer won the claim order.
+    clock.set(1_090);
+    let probe = granted_id(&ask_claim(&s, A, 9, "builder"));
+    let lost = json!({"host_id": A, "assignment_id": probe, "reason": "claim_lost"});
+    let _ = s.handle(A, "/v1/refuse", lost.to_string().as_bytes());
+    granted_id(&ask_claim(&s, B, 10, "builder"));
+    // A probe that never answers lapses after its deadline.
+    let c = granted_id(&ask_claim(&s, A, 7, "builder"));
+    let _ = s.handle(A, "/v1/refuse", blocked_refusal(A, &c, None).to_string().as_bytes());
+    clock.set(1_150);
+    let _probe = granted_id(&ask_claim(&s, A, 7, "builder"));
+    clock.set(1_150 + write_hold::PROBE_DEADLINE.as_secs() - 1);
+    refused_write_held(&s, B, 11, write_hold::PROBE_WAIT_S);
+    clock.set(1_150 + write_hold::PROBE_DEADLINE.as_secs());
+    granted_id(&ask_claim(&s, B, 11, "builder"));
+}
+
+/// The configured default applies when the refusal named no `Retry-After`,
+/// and a report is believed whatever became of its row (a captain that
+/// restarted mid-incident has no hold to extend, so the report arms one).
+#[test]
+fn the_hold_takes_the_configured_default_and_believes_a_report_without_a_row() {
+    let clock = Arc::new(ManualClock::default());
+    let s = Arc::new(
+        Server::new(identity("node-a"), clock.clone(), roster(), Policy::default(), "e".into())
+            .with_write_hold(Duration::from_secs(300)),
+    );
+    clock.set(100);
+    let (reply, _) =
+        s.handle(A, "/v1/refuse", blocked_refusal(A, "a-lost", None).to_string().as_bytes());
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["known"], json!(false));
+    refused_write_held(&s, B, 7, 300);
+}
+
 /// Identity is the same `whois` as for claims, and the holder id is bounded.
 #[tokio::test]
 async fn filing_calls_need_a_roster_host_and_a_bounded_holder() {
@@ -2787,4 +2936,262 @@ fn a_restarted_captain_starts_the_exchange_empty() {
     assert!(read(&second, B).is_empty());
     assert_eq!(report(&second, A, &[failure]), (1, 0));
     assert_eq!(read(&second, B).len(), 1);
+}
+
+/// The captain's maintenance sweep runs the store's burst calendar (#17559):
+/// a server built with a scheduler starts the occurrence that has fallen
+/// due, with no request served and no operator command.
+#[tokio::test]
+async fn maintenance_sweeps_the_burst_calendar() {
+    use crate::fleet_burst::scheduler::{Scheduler, StaticDefinition};
+    use crate::fleet_burst::{Defined, Event, Ledger};
+    use crate::fleet_captain::resolve_gate;
+    use crate::fleet_store::{burst, compiled};
+
+    let tmp = tempfile::tempdir().unwrap();
+    // Today's occurrence, with a 25-hour window that is open whatever the
+    // hour the test runs at.
+    let today = chrono::Utc::now().date_naive();
+    let mut doc = crate::fleet_store::test_support::sample_compiled();
+    doc["burst"] = json!({
+        "overlay": {},
+        "default_hours": 1,
+        "max_hours": 25,
+        "schedule": {"weekly": format!("{} 00:00", burst::day_name(chrono::Datelike::weekday(&today))), "hours": 25}
+    });
+    let doc = compiled::parse(&doc.to_string()).unwrap();
+    let scheduler = Scheduler::new(
+        resolve_gate(Some("node-a"), "node-a"),
+        Ledger::new(tmp.path().join("fleet-burst")),
+        Arc::new(StaticDefinition(Defined::Yes(burst::from_compiled(&doc).unwrap().unwrap()))),
+        None,
+    );
+    scheduler.reload();
+    let s = Arc::new(
+        Server::new(
+            identity("node-a"),
+            Arc::new(ManualClock::default()),
+            roster(),
+            Policy::default(),
+            "epoch-test".into(),
+        )
+        .with_burst_scheduler(scheduler),
+    );
+    assert!(s.has_burst_scheduler());
+    let maintenance = spawn_maintenance(
+        Arc::clone(&s),
+        Arc::new(super::super::roster::StaticRoster(roster())),
+        Options {
+            sweep_interval: Duration::from_millis(25),
+            ..Options::default()
+        },
+    );
+    let ledger = Ledger::new(tmp.path().join("fleet-burst"));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !ledger
+            .history()
+            .is_ok_and(|h| h.iter().any(|r| r.event == Event::Started))
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the sweep starts the due occurrence");
+    maintenance.abort();
+    let _ = maintenance.await;
+    let started = ledger.history().unwrap().remove(0);
+    assert_eq!(started.event, Event::Started);
+    assert_eq!(
+        started.occurrence.as_deref(),
+        Some(
+            today
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                .as_str()
+        )
+    );
+    assert!(chrono::Utc::now() < started.until.unwrap());
+    assert_eq!((started.by.as_str(), started.source.as_str()), ("captain", "schedule"));
+}
+
+/// A store a test changes while the captain runs, counting its reads.
+struct CountedStore {
+    defined: Mutex<crate::fleet_burst::Defined>,
+    loads: std::sync::atomic::AtomicUsize,
+}
+
+impl CountedStore {
+    fn new(defined: crate::fleet_burst::Defined) -> Arc<Self> {
+        Arc::new(Self {
+            defined: Mutex::new(defined),
+            loads: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn set(&self, defined: crate::fleet_burst::Defined) {
+        *self.defined.lock().unwrap() = defined;
+    }
+
+    fn loads(&self) -> usize {
+        self.loads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Wait until `more` reads have completed after this call, so the last
+    /// [`CountedStore::set`] has reached the scheduler.
+    async fn reloaded(&self, more: usize) {
+        let target = self.loads() + more;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.loads() < target {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the running captain must keep re-reading the burst definition");
+        // A completed `load` is stored by the same blocking task right after.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+impl crate::fleet_burst::scheduler::DefinitionSource for CountedStore {
+    fn load(&self) -> crate::fleet_burst::Defined {
+        self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.defined.lock().unwrap().clone()
+    }
+}
+
+/// The store's burst block for a `tue 02:00` calendar `schedule` (`None`: a
+/// manual-only block), through the production reader.
+fn burst_store(schedule: Option<Value>) -> crate::fleet_burst::Defined {
+    let mut doc = crate::fleet_store::test_support::sample_compiled();
+    doc["burst"] = json!({"overlay": {}, "default_hours": 1, "max_hours": 4});
+    if let Some(schedule) = schedule {
+        doc["burst"]["schedule"] = schedule;
+    }
+    let doc = crate::fleet_store::compiled::parse(&doc.to_string()).unwrap();
+    crate::fleet_burst::Defined::Yes(
+        crate::fleet_store::burst::from_compiled(&doc)
+            .unwrap()
+            .unwrap(),
+    )
+}
+
+/// A captain over a fresh ledger whose store is `store`, read once at start
+/// as `fleet-dispatch serve` does, and its maintenance loop: sweeps every
+/// 10 ms, reloads every 20 ms.
+fn burst_captain(tmp: &std::path::Path, store: &Arc<CountedStore>) -> tokio::task::JoinHandle<()> {
+    use crate::fleet_burst::{scheduler::Scheduler, Ledger};
+    let scheduler = Scheduler::new(
+        crate::fleet_captain::resolve_gate(Some("node-a"), "node-a"),
+        Ledger::new(tmp.join("fleet-burst")),
+        Arc::clone(store) as Arc<dyn crate::fleet_burst::scheduler::DefinitionSource>,
+        None,
+    );
+    scheduler.reload();
+    let s = Arc::new(
+        Server::new(
+            identity("node-a"),
+            Arc::new(ManualClock::default()),
+            roster(),
+            Policy::default(),
+            "epoch-test".into(),
+        )
+        .with_burst_scheduler(scheduler),
+    );
+    spawn_maintenance(
+        s,
+        Arc::new(super::super::roster::StaticRoster(roster())),
+        Options {
+            sweep_interval: Duration::from_millis(10),
+            roster_reload: Duration::from_millis(20),
+            ..Options::default()
+        },
+    )
+}
+
+/// Tuesday 2026-12-22 at `hh:mm` UTC, as the pinned wall clock's seconds.
+fn tuesday_at(hours: i64, minutes: i64) -> u64 {
+    u64::try_from(
+        chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 12, 22, 0, 0, 0)
+            .unwrap()
+            .timestamp()
+            + hours * 3600
+            + minutes * 60,
+    )
+    .unwrap()
+}
+
+/// The burst events the ledger under `tmp` holds.
+fn burst_events(tmp: &std::path::Path) -> Vec<crate::fleet_burst::Event> {
+    crate::fleet_burst::Ledger::new(tmp.join("fleet-burst"))
+        .history()
+        .unwrap_or_default()
+        .iter()
+        .map(|r| r.event)
+        .collect()
+}
+
+/// #17559 review: the running captain re-reads the burst definition on every
+/// reload tick, not once. A calendar added to the store after start reaches
+/// the sweep and starts its occurrence.
+#[tokio::test]
+async fn the_running_captain_rereads_the_burst_definition_on_every_reload() {
+    use crate::fleet_burst::Event;
+    let pin = crate::api_keys_pool::bad_marks::test_clock::pin(tuesday_at(1, 0));
+    let tmp = tempfile::tempdir().unwrap();
+    let store = CountedStore::new(burst_store(None));
+    let maintenance = burst_captain(tmp.path(), &store);
+    // Many reload ticks, many reads (one at start, then one per tick).
+    store.reloaded(8).await;
+    assert!(store.loads() >= 9, "{} reads", store.loads());
+    // The operator adds a calendar; the next reload carries it to the sweep.
+    store.set(burst_store(Some(json!({"weekly": "tue 02:00", "hours": 1}))));
+    store.reloaded(2).await;
+    pin.set(tuesday_at(2, 10));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !burst_events(tmp.path()).contains(&Event::Started) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the added calendar starts its occurrence");
+    maintenance.abort();
+    let _ = maintenance.await;
+}
+
+/// #17559 review: a calendar removed from the store, made malformed, or
+/// unreadable while the captain runs starts nothing from the next reload on
+/// (fail closed), though it was valid when the captain started.
+#[tokio::test]
+async fn a_calendar_removed_or_broken_mid_run_starts_nothing() {
+    use crate::fleet_burst::{Defined, Event};
+    for unusable in [
+        burst_store(None),
+        Defined::No,
+        Defined::Invalid("`burst.schedule.weekly` is missing".into()),
+        Defined::Unreadable("cannot read the fleet store: no cache".into()),
+    ] {
+        let pin = crate::api_keys_pool::bad_marks::test_clock::pin(tuesday_at(1, 0));
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            CountedStore::new(burst_store(Some(json!({"weekly": "tue 02:00", "hours": 1}))));
+        let maintenance = burst_captain(tmp.path(), &store);
+        // Running on the calendar it read at start; before the occurrence
+        // only last week's missed window is decided.
+        store.reloaded(2).await;
+        assert!(!burst_events(tmp.path()).contains(&Event::Started));
+        store.set(unusable.clone());
+        store.reloaded(2).await;
+        // The occurrence falls due; many sweeps pass.
+        pin.set(tuesday_at(2, 10));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        maintenance.abort();
+        let _ = maintenance.await;
+        assert!(
+            !burst_events(tmp.path()).contains(&Event::Started),
+            "{unusable:?} must start nothing: {:?}",
+            burst_events(tmp.path())
+        );
+    }
 }

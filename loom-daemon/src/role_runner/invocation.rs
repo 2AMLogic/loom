@@ -9,18 +9,37 @@ pub(super) struct InvocationOutcome {
     pub(super) resolved: Option<crate::role_tick_telemetry::ResolvedLaunch>,
     pub(super) trace: Option<crate::observability::lifecycle::RoleTrace>,
     pub(super) unlaunched: Option<crate::observability::lifecycle::RoleFailure>,
+    /// Private to this module, so [`Self::invoke`] is the only way to build
+    /// one (#17552).
+    _noted: (),
 }
 
 impl InvocationOutcome {
-    pub(super) fn capture<R: RoleInvocationRunner + ?Sized>(
-        outcome: RoleTickOutcome,
-        runner: &R,
+    /// Run one ordinary tick's invocation — idle, interval or roll-resume —
+    /// and capture what its close pass needs.
+    ///
+    /// #17552: each of those callers runs the close pass itself, after the
+    /// invocation has closed its root, so the invocation is noted as owed its
+    /// usage first ([`usage_owed`](crate::observability::lifecycle::usage_owed)):
+    /// a daemon that stops between the two leaves a debt recovery pays with a
+    /// `run_interrupted` marker, never a run with no usage record of either
+    /// kind. Nothing else can build an `InvocationOutcome`, so a caller
+    /// cannot hand a close pass an invocation that was not noted.
+    pub(super) fn invoke<R: RoleInvocationRunner + ?Sized>(
+        runner: &mut R,
+        role: &str,
+        prompt: &str,
     ) -> Self {
+        crate::observability::lifecycle::usage_owed::note();
+        let outcome = runner.invoke(role, prompt);
+        // A runner that never reached the traced invocation left the note.
+        crate::observability::lifecycle::usage_owed::take();
         Self {
             outcome,
             resolved: runner.resolved_launch(),
             trace: runner.trace_context(),
             unlaunched: runner.unlaunched_failure(),
+            _noted: (),
         }
     }
 }

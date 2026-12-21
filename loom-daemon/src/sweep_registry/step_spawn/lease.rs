@@ -328,8 +328,9 @@ impl SweepRegistry {
 /// run, won or refused (#12183). A confirmed writer rate limit the child
 /// handed over (`writer_limit::parse_handoff` of its stdout, the one typed
 /// channel vendor output cannot reach) is the distinct
-/// `writer_rate_limited` refusal (#13746); every other way the claim fails
-/// stays `claim_unverified`.
+/// `writer_rate_limited` refusal (#13746); a content-creation block handed
+/// over the same way is `content_creation_blocked` (#17575); every other way
+/// the claim fails stays `claim_unverified`.
 pub(super) fn run_step_claim(cmd: Option<Command>) -> std::result::Result<ClaimFacts, StepRefusal> {
     let Some(cmd) = cmd else {
         let mut refusal = StepRefusal::new("claim_unverified", "no loom-daemon binary");
@@ -352,13 +353,22 @@ pub(super) fn run_step_claim(cmd: Option<Command>) -> std::result::Result<ClaimF
     };
     // The typed handoff only ever upgrades the child's own unverified
     // exit: an EXIT_HELD (or any other) run never reads one.
-    let writer_limited = if run.code() == Some(EXIT_UNVERIFIED) {
-        stdout
-            .as_deref()
-            .and_then(crate::writer_limit::parse_handoff)
-    } else {
-        None
-    };
+    let unverified = run.code() == Some(EXIT_UNVERIFIED);
+    let writer_limited = unverified
+        .then(|| {
+            stdout
+                .as_deref()
+                .and_then(crate::writer_limit::parse_handoff)
+        })
+        .flatten();
+    // #17575: the content-creation block hands over on its own line.
+    let content_block = (unverified && writer_limited.is_none())
+        .then(|| {
+            stdout
+                .as_deref()
+                .and_then(crate::writer_limit::parse_content_block_handoff)
+        })
+        .flatten();
     match claim_verdict(&run) {
         Ok(()) => Ok(facts),
         Err(mut refusal) => {
@@ -371,6 +381,8 @@ pub(super) fn run_step_claim(cmd: Option<Command>) -> std::result::Result<ClaimF
                     format!("the writer is rate-limited ({}): {}", limited.stage.as_str(), reset),
                 );
                 refusal.writer_limit = Some(Box::new(limited));
+            } else if let Some(block) = content_block {
+                refusal = StepRefusal::content_block(block);
             } else if let Some(tail) = &facts.stderr_tail {
                 refusal.detail = format!("{} (stderr: {tail})", refusal.detail);
             }
@@ -481,5 +493,36 @@ mod facts_tests {
         let line = handoff.handoff_line();
         let e = claim(&format!("echo '{line}'; exit 4")).unwrap_err();
         assert_eq!(e.reason, "claim_lost");
+    }
+
+    /// #17575: a content-creation block handed over on stdout is its own
+    /// refusal, so the spawn tells the captain; vendor stderr saying so is
+    /// still unverified, and the primary handoff wins when both are present.
+    #[test]
+    fn a_content_block_handoff_is_its_own_refusal() {
+        let block = crate::writer_limit::ContentBlock::classify(
+            crate::writer_limit::WriterStage::LeasePost,
+            "gh: You have exceeded a secondary rate limit and have been temporarily blocked from content creation (HTTP 403)",
+        )
+        .unwrap();
+        let claim = |script: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script])
+                .stderr(Stdio::piped())
+                .stdout(Stdio::piped());
+            run_step_claim(Some(cmd))
+        };
+        let line = block.handoff_line();
+        let e = claim(&format!("echo boom >&2; echo '{line}'; exit 5")).unwrap_err();
+        assert_eq!(e.reason, crate::writer_limit::CONTENT_BLOCK_OUTCOME);
+        assert_eq!(e.content_block.as_deref(), Some(&block));
+        assert!(e.writer_limit.is_none());
+        assert_eq!(e.claim.as_ref().and_then(|c| c.stderr_tail.as_deref()), Some("boom"));
+        // Vendor stderr alone never names the block.
+        let e = claim("echo 'temporarily blocked from content creation' >&2; exit 5").unwrap_err();
+        assert_eq!(e.reason, "claim_unverified");
+        assert!(e.content_block.is_none());
+        // A handoff on a won claim is ignored.
+        assert!(claim(&format!("echo '{line}'; exit 0")).is_ok());
     }
 }

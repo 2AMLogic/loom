@@ -550,7 +550,13 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     // what and why (the requester's one-line reason, cut to the value
     // bound), the interval's start and deadline, the deadline an extension
     // replaced, the requested length in seconds, a refusal's reason token
-    // and, on an expiry, when the captain wrote it down.
+    // and, on an expiry, when the captain wrote it down. #17559: the
+    // scheduled occurrence a record decides (`started` / `refused` /
+    // `skipped` from the store's calendar: its scheduled start, RFC 3339
+    // UTC) and, on `skipped`, the rule that kept it from running
+    // (`window_missed` / `burst_active` / `cooldown` / `no_observation` /
+    // `stale_observation` / `missing_reading` / `weekly_reset` /
+    // `utilization`).
     "loom.burst.event",
     "loom.burst.interval",
     "loom.burst.by",
@@ -562,6 +568,8 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.burst.requested_s",
     "loom.burst.refusal",
     "loom.burst.recorded_at",
+    "loom.burst.occurrence",
+    "loom.burst.skip",
     // #17217: `loom.seat_reclaim` spans — one per seat a seat-reclaim walk
     // reached or skipped: the seat's account name (never a host path), the
     // host, the outcome (`reclaimed` / `skip(<class>)` / `error`), the
