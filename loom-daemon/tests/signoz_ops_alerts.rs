@@ -320,7 +320,10 @@ fn replayed_fleet_queue_uses_completion_after_fast_and_slow_draws() {
     }
     let mut sql = String::from(
         "CREATE TABLE samples (state String, reason String, ms Int64, value Int64)
-         ENGINE = MergeTree ORDER BY (state, reason, ms); SET max_threads = 4;\n",
+         ENGINE = MergeTree ORDER BY (state, reason, ms);
+         SYSTEM STOP MERGES samples;
+         SET max_threads = 4, merge_tree_min_rows_for_concurrent_read = 1,
+             merge_tree_min_bytes_for_concurrent_read = 1;\n",
     );
     let batches = fleet_queue_batches();
     let fast_completion = batches[2].captured_at;
@@ -338,6 +341,7 @@ fn replayed_fleet_queue_uses_completion_after_fast_and_slow_draws() {
             .iter()
             .filter(|p| p.name == MetricName::QueueIssues)
             .map(|p| {
+                assert_eq!(p.labels.len(), 2, "Fleet groups these series by state and reason");
                 let MetricValue::Int(v) = p.value else {
                     panic!("integer gauge")
                 };
@@ -350,25 +354,29 @@ fn replayed_fleet_queue_uses_completion_after_fast_and_slow_draws() {
             })
             .collect();
         writeln!(sql, "INSERT INTO samples VALUES {};", rows.join(",")).unwrap();
-        // Fleet asks SigNoz for latest (anyLast) per series in 60s buckets,
-        // then sums each reason's newest bucket by state. Also count the raw
-        // points in each bucket: the assertion must catch ambiguous inserts
-        // even if a particular parallel read happens to pick the newer one.
-        sql.push_str(
-            "SELECT sumIf(v, state='ready'), sumIf(v, state='running'), max(n)
-            FROM (SELECT state, reason, argMax(sample, minute) AS v, max(points) AS n
-                  FROM (SELECT state, reason, toStartOfInterval(toDateTime(intDiv(ms, 1000)), INTERVAL 60 SECOND) AS minute,
-                               anyLast(value) AS sample, count() AS points
+        // Fleet sums each reason's newest 60-second bucket and dates the
+        // total to the oldest contributor. A missing completion zero would
+        // leave that clock stale.
+        let expected_minute = at.timestamp().div_euclid(60) * 60;
+        writeln!(
+            sql,
+            "SELECT sumIf(v, state='ready'), sumIf(v, state='running'),
+                    min(toUnixTimestamp(newest)) = {expected_minute}, max(n)
+            FROM (SELECT state, reason, argMax(sample, minute) AS v,
+                         max(minute) AS newest, max(points) AS n
+                  FROM (SELECT state, reason, anyLast(value) AS sample, count() AS points,
+                               toStartOfMinute(toDateTime(intDiv(ms, 1000))) AS minute
                         FROM samples GROUP BY state, reason, minute)
-                  GROUP BY state, reason);\n",
-        );
+                  GROUP BY state, reason);"
+        )
+        .unwrap();
     }
     let out = clickhouse_local::clickhouse(&sql, "TSV");
     let lines: Vec<_> = out.lines().collect();
-    assert_eq!(&lines[..4], ["2\t0\t1", "0\t2\t1", "1\t1\t1", "2\t0\t1"]);
+    assert_eq!(lines.len(), 5);
+    assert_eq!(&lines[..4], ["2\t0\t1\t1", "0\t2\t1\t1", "1\t1\t1\t1", "2\t0\t1\t1"]);
     // Either value can win the control. Its two observations for each series
     // in the same bucket are the deterministic witness of that ambiguity.
-    assert_eq!(lines.len(), 5);
     assert_eq!(lines[4].split('\t').next_back(), Some("2"));
 }
 
