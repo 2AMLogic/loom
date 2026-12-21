@@ -118,6 +118,14 @@ if [[ -n "${LOOM_GENERIC_EFFORT_FLAG:-}" && -n "${LOOM_EFFORT:-}" ]]; then
     EXTRA_ARGV+=("$LOOM_GENERIC_EFFORT_FLAG" "${LOOM_GENERIC_EFFORT_VALUE_PREFIX:-}${LOOM_EFFORT}")
 fi
 
-# Use the manifest's project for the scope policy as well.
-LOOM_GENERIC_SCOPE_WORKSPACE="$REPO_ROOT" LOOM_GENERIC_RUNTIME_NAME="$RUNTIME_NAME" \
+# Use the manifest's project for the scope policy as well. A linked worktree
+# carries neither the repository's host-local override nor its peak-history
+# key, so hand over the owning checkout (parent of the shared .git dir).
+SCOPE_WORKSPACE="$REPO_ROOT"
+if _scope_common="$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" \
+    && [[ "$(basename "$_scope_common")" == ".git" ]] \
+    && _scope_owner="$(cd "$_scope_common/.." 2>/dev/null && pwd -P)" && [[ -n "$_scope_owner" ]]; then
+    SCOPE_WORKSPACE="$_scope_owner"
+fi
+LOOM_GENERIC_SCOPE_WORKSPACE="$SCOPE_WORKSPACE" LOOM_GENERIC_RUNTIME_NAME="$RUNTIME_NAME" \
     exec "$SCRIPT_DIR/spawn-generic.sh" ${EXTRA_ARGV[@]+"${EXTRA_ARGV[@]}"} "$@"

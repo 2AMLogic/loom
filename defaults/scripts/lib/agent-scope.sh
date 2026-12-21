@@ -106,9 +106,23 @@ loom_agent_scope_report() {
             log_warn "$tag: systemd-run --user --scope probe failed; this launch runs with NO scope, so it is not memory-contained (issue #16272)" ;;
         no-systemd)
             log_warn "$tag: systemd-run --user is unavailable on this host; this launch runs with NO scope, so it is not memory-contained (issue #16272)" ;;
+        nested)
+            log_info "$tag: already inside a Loom agent scope; staying in it so the parent's resource budget covers this launch (issue #16272)" ;;
         disabled)
             log_info "$tag: agent scope disabled (LOOM_AGENT_SCOPE=0, issue #16272)" ;;
     esac
+}
+
+# loom_agent_scope_inside_scope — true when this process already runs in a
+# `loom-agent-*.scope` cgroup. LOOM_AGENT_SCOPE_CGROUP_FILE is a test seam.
+loom_agent_scope_inside_scope() {
+    local _line _path
+    while IFS= read -r _line; do
+        _path="${_line##*:}"
+        _path="${_path##*/}"
+        [[ "$_path" == loom-agent-*.scope ]] && return 0
+    done < "${LOOM_AGENT_SCOPE_CGROUP_FILE:-/proc/self/cgroup}" 2>/dev/null
+    return 1
 }
 
 # LOOM_AGENT_SCOPE_WRAP is this library's documented side channel (see the
@@ -130,6 +144,14 @@ loom_agent_scope_wrap() {
 
     if [[ "${LOOM_AGENT_SCOPE:-1}" == "0" ]]; then
         LOOM_AGENT_SCOPE_OUTCOME="disabled"
+        return 0
+    fi
+
+    # Already inside a Loom agent scope (a sweep's worker launching a nested
+    # worker): stay in it. A sibling scope would escape the parent's CPUQuota,
+    # RuntimeMaxSec and MemoryMax, so the parent's budget must cover the child.
+    if loom_agent_scope_inside_scope; then
+        LOOM_AGENT_SCOPE_OUTCOME="nested"
         return 0
     fi
 

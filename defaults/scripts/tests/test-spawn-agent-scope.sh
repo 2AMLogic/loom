@@ -23,6 +23,9 @@ bad() { FAIL=$((FAIL + 1)); echo "  FAIL: $1"; }
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 
+# Never inherit the runner's own cgroup: a suite run from inside a loom-agent
+# scope would otherwise take the nested path everywhere.
+export LOOM_AGENT_SCOPE_CGROUP_FILE=/dev/null
 WS="$T/ws"
 git init -q "$WS"
 mkdir -p "$WS/.loom" "$WS/src" "$T/bin"
@@ -243,7 +246,7 @@ assert_project_scope() {
     local label="$1" cwd="$2" out
     shift 2
     reset_logs
-    if out="$(cd "$cwd" && env -i HOME="$T/caller-home" PATH="$T/bin:$PATH" \
+    if out="$(cd "$cwd" && env -i HOME="$T/caller-home" PATH="$T/bin:$PATH" LOOM_AGENT_SCOPE_CGROUP_FILE=/dev/null \
         LOOM_DAEMON_SELF_BIN="$LOOM_DAEMON_SELF_BIN" LOOM_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" \
         SYSTEMD_RUN_LOG="$SYSTEMD_RUN_LOG" LOOM_SYSTEMD_FORCE=1 LOOM_SWEEP_NICE=0 "$@" -p hi 2>&1)" \
             && [[ "$(last_call)" == *"-p MemoryMax=192M "*"-- env -- fake-cli --message hi" \
@@ -255,6 +258,30 @@ assert_project_scope "Aider uses the explicit project's manifest and 192 MiB cei
     "$T/outside" LOOM_PROJECT_ROOT="$WS" "$SCRIPTS_DIR/spawn-aider.sh"
 assert_project_scope "spawn-worker uses the Aider manifest project's ceiling despite an inherited WORKSPACE" \
     "$WS/src" LOOM_RUNTIME=aider LOOM_WORKSPACE="$WS" WORKSPACE="$OTHER_WS" "$SCRIPTS_DIR/spawn-worker.sh"
+# A linked worktree has neither the repository's host-local policy nor its
+# peak-history key: the launcher must hand the OWNING checkout to the policy.
+LINKED="$T/linked-wt"
+git -C "$WS" -c user.name=t -c user.email=t@t commit -q --allow-empty -m init
+git -C "$WS" worktree add -q "$LINKED" -b linked-wt
+mkdir -p "$LINKED/.loom/runtimes" "$LINKED/src"
+cp "$WS/.loom/runtimes/aider.json" "$LINKED/.loom/runtimes/aider.json"
+assert_project_scope "a linked worktree launch reads the owning checkout's 192 MiB ceiling" \
+    "$LINKED/src" LOOM_RUNTIME=aider "$SCRIPTS_DIR/spawn-worker.sh"
+
+# A nested worker (already inside a loom-agent scope) stays in the parent's
+# scope: no sibling scope that escapes the parent's CPU/memory/deadline budget.
+NESTED_CG="$T/nested-cgroup"
+echo "0::/loom.slice/loom-agents.slice/loom-agent-1-2.scope" >"$NESTED_CG"
+reset_logs
+OUT="$(cd "$WS/src" && env -i HOME="$T/caller-home" PATH="$T/bin:$PATH" \
+    LOOM_DAEMON_SELF_BIN="$LOOM_DAEMON_SELF_BIN" LOOM_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" \
+    SYSTEMD_RUN_LOG="$SYSTEMD_RUN_LOG" LOOM_SYSTEMD_FORCE=1 LOOM_SWEEP_NICE=0 \
+    LOOM_AGENT_SCOPE_CGROUP_FILE="$NESTED_CG" LOOM_PROJECT_ROOT="$WS" \
+    "$SCRIPTS_DIR/spawn-aider.sh" -p hi 2>&1)"
+if [[ -z "$(last_call)" && "$OUT" == *"fake-cli ran"* && "$OUT" == *"already inside a Loom agent scope"* ]]; then
+    ok "a nested launch stays in the parent's scope (no sibling systemd-run)"
+else bad "nested launch: $(last_call) / $OUT"; fi
+
 assert_project_scope "the Aider adapter uses the selected manifest even when LOOM_WORKSPACE points elsewhere" \
     "$WS/src" LOOM_WORKSPACE="$OTHER_WS" "$SCRIPTS_DIR/spawn-aider.sh"
 assert_project_scope "a direct generic launch prefers LOOM_WORKSPACE to the caller's WORKSPACE" \
@@ -285,7 +312,7 @@ for memory_max in 192 auto; do
     expected_mb=192
     if [[ "$memory_max" == auto ]]; then expected_mb=256; fi
     reset_logs
-    if OUT="$(cd "$AGY_WS" && env -i HOME="$CALLER_HOME" TMPDIR="$T/agy-homes" PATH="$T/bin:$PATH" \
+    if OUT="$(cd "$AGY_WS" && env -i HOME="$CALLER_HOME" LOOM_AGENT_SCOPE_CGROUP_FILE=/dev/null TMPDIR="$T/agy-homes" PATH="$T/bin:$PATH" \
         LOOM_WORKSPACE="$AGY_WS" LOOM_RUNTIME=agy LOOM_DAEMON_SELF_BIN="$LOOM_DAEMON_SELF_BIN" LOOM_DAEMON_BIN="$LOOM_DAEMON_SELF_BIN" \
         SYSTEMD_RUN_LOG="$SYSTEMD_RUN_LOG" LOOM_SYSTEMD_FORCE=1 LOOM_SWEEP_NICE=0 \
         "$LOOM_DAEMON_SELF_BIN" spawn-worker -- -p hi 2>&1)" \

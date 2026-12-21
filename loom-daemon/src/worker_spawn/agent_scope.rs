@@ -64,6 +64,7 @@ impl Scope {
             root,
             nonempty_env("LOOM_SPAWN_CONTAINERIZED").is_some(),
             nonempty_env("LOOM_AGENT_SCOPE").is_some_and(|v| v == "0"),
+            inside_agent_scope(),
             || cfg!(target_os = "linux") && resolves_executable(Path::new("systemd-run")),
         )
     }
@@ -74,6 +75,7 @@ impl Scope {
         root: &Path,
         containerized: bool,
         disabled: bool,
+        nested: bool,
         runner_available: impl FnOnce() -> bool,
     ) -> Scope {
         // The in-container copy of a contained launch: the container is the
@@ -86,6 +88,13 @@ impl Scope {
         if disabled {
             return Scope::unscoped(Some(
                 "spawn-worker: agent scope disabled (LOOM_AGENT_SCOPE=0, issue #16272)".to_string(),
+            ));
+        }
+        // Already inside a Loom agent scope: a sibling scope would escape the
+        // parent's CPUQuota/RuntimeMaxSec/MemoryMax, so stay in the parent's.
+        if nested {
+            return Scope::unscoped(Some(
+                "spawn-worker: already inside a Loom agent scope; staying in it so the parent's budget covers this launch (issue #16272)".to_string(),
             ));
         }
         if !runner_available() {
@@ -145,6 +154,25 @@ impl Scope {
             decision,
         }
     }
+}
+
+/// True when `cgroup` (the text of `/proc/self/cgroup`) places the process in
+/// a `loom-agent-*.scope`.
+fn cgroup_is_agent_scope(cgroup: &str) -> bool {
+    cgroup.lines().any(|l| {
+        let leaf = l
+            .rsplit(':')
+            .next()
+            .unwrap_or("")
+            .rsplit('/')
+            .next()
+            .unwrap_or("");
+        leaf.starts_with("loom-agent-") && leaf.ends_with(".scope")
+    })
+}
+
+fn inside_agent_scope() -> bool {
+    std::fs::read_to_string("/proc/self/cgroup").is_ok_and(|c| cgroup_is_agent_scope(&c))
 }
 
 /// Check the given path, or search PATH for a bare name as exec would.
@@ -455,14 +483,28 @@ mod tests {
 
     #[test]
     fn a_contained_launch_is_not_wrapped_and_says_nothing() {
-        let scope = Scope::resolve_with(Path::new("/ws"), true, false, || true);
+        let scope = Scope::resolve_with(Path::new("/ws"), true, false, false, || true);
         assert!(scope.prefix().is_none());
         assert_eq!(scope.decision(), None, "the dispatch markers already say it is contained");
     }
 
     #[test]
+    fn a_nested_launch_stays_in_the_parent_scope() {
+        let scope = Scope::resolve_with(Path::new("/ws"), false, false, true, || true);
+        assert!(scope.prefix().is_none(), "no sibling scope");
+        assert!(scope
+            .decision()
+            .expect("says so")
+            .contains("already inside"));
+        assert!(cgroup_is_agent_scope(
+            "0::/loom.slice/loom-agents.slice/loom-agent-12-34.scope\n"
+        ));
+        assert!(!cgroup_is_agent_scope("0::/app.slice/loom-daemon.service\n"));
+    }
+
+    #[test]
     fn the_off_switch_unscopes_with_a_line() {
-        let scope = Scope::resolve_with(Path::new("/ws"), false, true, || true);
+        let scope = Scope::resolve_with(Path::new("/ws"), false, true, false, || true);
         assert!(scope.prefix().is_none());
         let decision = scope.decision().expect("a disabled scope says so");
         assert!(decision.contains("LOOM_AGENT_SCOPE=0"), "{decision}");
@@ -557,7 +599,7 @@ mod tests {
 
     #[test]
     fn no_scope_runner_unscopes_with_a_line() {
-        let scope = Scope::resolve_with(Path::new("/ws"), false, false, || false);
+        let scope = Scope::resolve_with(Path::new("/ws"), false, false, false, || false);
         assert!(scope.prefix().is_none());
         let decision = scope
             .decision()
