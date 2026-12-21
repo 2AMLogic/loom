@@ -1626,6 +1626,18 @@ mod schedule {
         );
     }
 
+    /// A fresh observation that lists no account is no evidence: a gate that
+    /// names none has nothing to weigh, and never passes vacuously.
+    #[test]
+    fn an_observation_listing_no_account_is_skipped() {
+        let now = tue(2, 0);
+        let empty = observation(now - Duration::minutes(10), &[]);
+        assert_eq!(skip(&gate(0.6, false, 60, &[]), Some(&empty), now), Skip::NoObservation);
+        assert_eq!(skip(&gate(0.6, true, 60, &[]), Some(&empty), now), Skip::NoObservation);
+        // An account the gate names but the pool omits is still a missing reading.
+        assert_eq!(skip(&gate(0.6, false, 60, &["a"]), Some(&empty), now), Skip::MissingReading);
+    }
+
     #[test]
     fn a_seven_day_reset_is_required_only_when_the_gate_says_so() {
         let now = tue(2, 0);

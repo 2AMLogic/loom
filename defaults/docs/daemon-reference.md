@@ -8818,6 +8818,33 @@ deadline and the occurrence is skipped as `burst_active`. A valid manual
 extension of a scheduled interval keeps its new deadline beyond the
 calendar's end.
 
+**Changing or turning off the calendar.** The captain reads the burst
+definition when `fleet-dispatch serve` starts and again on every roster
+reload (every 300 s), and each read replaces the last. So a store change
+reaches a running captain within one reload interval, with no restart:
+
+- **To turn the calendar off**, remove `burst.schedule` from the store (or the
+  whole `burst` block). From the next reload no occurrence is decided, so
+  nothing new starts. A scheduled interval already running is not cut short:
+  it ends at its own deadline, or at once with `burst off`.
+- **`burst off`** ends the running interval, scheduled or manual, and that
+  occurrence is never reopened, not even after a restart. It does not read
+  the definition, so it works whatever the store says. The calendar's later
+  occurrences are still due: remove `schedule` to stop those.
+- **Stopping the captain's `fleet-dispatch serve`** also stops the calendar,
+  and dispatch with it.
+
+The reload fails closed (`.loom/docs/fail-closed.md`). A `schedule` that
+becomes **malformed** starts nothing from the next reload on, and the reason
+is logged (once per change). A store that **cannot be read** does the same:
+the reader bridges a forge outage with its cached snapshot only while the
+forge confirmed that snapshot current within the last hour; past that, or
+with no cache at all, no scheduled burst starts until a read succeeds. A
+usable read brings the calendar back, and an occurrence whose window is still
+open then starts for the rest of it. A missed window is not made up. At most
+one definition read is in flight; a slow one delays the next, never the
+sweep.
+
 **The gate (#17559)** weighs the captain's own token-pool probe, the same
 `.ranking` and weekly sidecar its heartbeat publishes:
 
@@ -8830,8 +8857,9 @@ calendar's end.
 
 The rules, in the order they are applied, each a recorded skip when it fails:
 
-1. **Missing**: there is no weekly sidecar beside `.ranking`, or it was
-   superseded by a newer `.ranking` — `no_observation`.
+1. **Missing**: there is no weekly sidecar beside `.ranking`, it was
+   superseded by a newer `.ranking`, or the observation names no account at
+   all (a gate never passes with nothing weighed) — `no_observation`.
 2. **Stale**: the sidecar's `written_at` is older than `max_age_minutes` —
    `stale_observation`.
 3. **Selection**: the named accounts, or every `.ranking` account, in name

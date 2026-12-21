@@ -21,10 +21,15 @@
 //!    by its identity in the history.
 //!
 //! The definition is read from the store through [`DefinitionSource`] at
-//! start and on each roster reload ([`Scheduler::reload`]). A store that
-//! cannot be read keeps the last good definition, as the roster does; one
-//! that defines no schedule, or a malformed one, schedules nothing (and the
-//! reason is logged, once per change).
+//! start and on every roster reload ([`Scheduler::reload`]), and each read
+//! replaces the last (fail closed, `.loom/docs/fail-closed.md`): a store that
+//! no longer defines a schedule, defines a malformed one, or cannot be read
+//! at all schedules nothing from that reload on, and the reason is logged,
+//! once per change. The store reader itself serves its cached snapshot while
+//! the forge is unreachable, but only one confirmed current within
+//! [`CACHED_DEFINITION_MAX_AGE`]; an older cache is unreadable. None of this
+//! touches an interval already running: it still ends at its own deadline,
+//! and `burst off` does not read the definition.
 //!
 //! The gate's evidence is the captain's own token pool
 //! ([`crate::tokens_pool::ranking_weekly::observe_pool`]), read only when an
@@ -34,7 +39,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 
 use super::{due, weigh, Defined, Ledger, Record};
 use crate::fleet_captain::CaptainGate;
@@ -57,6 +62,38 @@ impl DefinitionSource for StaticDefinition {
     }
 }
 
+/// How long the captain keeps scheduling from its cached store snapshot
+/// while the forge cannot confirm it: one hour since the forge last
+/// confirmed it current (twelve default reloads). Past that the definition
+/// is unreadable, and no scheduled burst starts until the forge answers.
+pub const CACHED_DEFINITION_MAX_AGE: Duration = Duration::hours(1);
+
+/// What one store read says about the burst definition at `now`: a read
+/// that failed, or a cached snapshot the forge last confirmed more than
+/// [`CACHED_DEFINITION_MAX_AGE`] ago, is [`Defined::Unreadable`].
+pub(crate) fn defined_from_read(
+    read: anyhow::Result<crate::fleet_store::fetch::Loaded>,
+    now: DateTime<Utc>,
+) -> Defined {
+    use crate::fleet_store::fetch::Freshness;
+    let loaded = match read {
+        Ok(loaded) => loaded,
+        Err(e) => return Defined::Unreadable(format!("cannot read the fleet store: {e:#}")),
+    };
+    if matches!(loaded.freshness, Freshness::Cached { .. }) {
+        let age = now - loaded.snapshot.manifest.confirmed_at;
+        if age > CACHED_DEFINITION_MAX_AGE {
+            return Defined::Unreadable(format!(
+                "the forge did not answer, and the cached fleet store snapshot was last \
+                 confirmed current {} ago (the scheduler trusts a cache for {})",
+                super::plain_length(age),
+                super::plain_length(CACHED_DEFINITION_MAX_AGE)
+            ));
+        }
+    }
+    super::defined_in(&loaded.snapshot)
+}
+
 /// The fleet store at the workspace `root` (`fleet.repo` / `LOOM_FLEET_REPO`),
 /// read through the production fetch, falling back to the last good cache.
 #[derive(Debug, Clone)]
@@ -77,11 +114,11 @@ impl FleetStoreDefinition {
 impl DefinitionSource for FleetStoreDefinition {
     fn load(&self) -> Defined {
         use crate::fleet_store::{self as store, fetch, gh::GhTransport};
+        let now = chrono::Utc::now();
         let read = || -> anyhow::Result<fetch::Loaded> {
             let location = store::require_location(&self.root)?;
             let cache = store::default_cache_dir(&location)?;
             let transport = GhTransport::new(&self.root, &location.repo);
-            let now = chrono::Utc::now();
             let loaded =
                 fetch::load(&transport, &cache, &location, fetch::Policy::AllowStale, now)?;
             if let Some(warning) = loaded.staleness_warning(now) {
@@ -89,10 +126,7 @@ impl DefinitionSource for FleetStoreDefinition {
             }
             Ok(loaded)
         };
-        match read() {
-            Ok(loaded) => super::defined_in(&loaded.snapshot),
-            Err(e) => Defined::Unreadable(format!("cannot read the fleet store: {e:#}")),
-        }
+        defined_from_read(read(), now)
     }
 }
 
@@ -132,28 +166,18 @@ impl Scheduler {
     }
 
     /// Read the definition from the store. Blocking; called at start and on
-    /// each roster reload. A store that cannot be read keeps the last good
-    /// definition.
+    /// every roster reload. The read replaces the last one whatever it says
+    /// (fail closed): a removed, malformed or unreadable definition schedules
+    /// nothing until a later reload reads a usable one. The store reader
+    /// already bridges a short forge outage with its cache
+    /// ([`CACHED_DEFINITION_MAX_AGE`]).
     pub fn reload(&self) {
         let loaded = self.source.load();
-        let mut current = self
+        self.announce(&loaded);
+        *self
             .definition
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        // The forge that cannot be reached is no reason to forget the
-        // calendar: the roster keeps its last good read the same way.
-        match &loaded {
-            Defined::Unreadable(why) if matches!(current.as_ref(), Some(Defined::Yes(_))) => {
-                log::warn!(
-                    "fleet-dispatch: the burst definition could not be re-read ({why}); keeping \
-                     the last good one"
-                );
-                return;
-            }
-            _ => {}
-        }
-        self.announce(&loaded);
-        *current = Some(loaded);
+            .unwrap_or_else(PoisonError::into_inner) = Some(loaded);
     }
 
     /// The definition as last read; `None` before the first read.

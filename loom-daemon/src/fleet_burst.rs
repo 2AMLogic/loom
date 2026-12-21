@@ -1028,6 +1028,13 @@ pub fn weigh(gate: &Gate, observation: Option<&PoolObservation>, now: DateTime<U
     } else {
         named
     };
+    // Nothing weighed is no evidence: a gate never passes vacuously.
+    if selected.is_empty() {
+        return skip(
+            Skip::NoObservation,
+            "the pool observation lists no account to weigh".to_string(),
+        );
+    }
     for name in selected {
         let account = observation.accounts.iter().find(|a| a.name == name);
         let Some(utilization) = account.and_then(|a| a.weekly_utilization) else {

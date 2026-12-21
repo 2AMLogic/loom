@@ -96,6 +96,17 @@ fn wall_epoch_now() -> u64 {
     u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0)
 }
 
+/// Wall-clock now, the burst calendar's domain (#17559). A test pins it
+/// through the same per-thread clock as [`wall_epoch_now`].
+fn wall_now() -> DateTime<Utc> {
+    #[cfg(test)]
+    if let Some(pinned) = crate::api_keys_pool::bad_marks::test_clock::pinned() {
+        return DateTime::from_timestamp(i64::try_from(pinned).unwrap_or(i64::MAX), 0)
+            .unwrap_or_default();
+    }
+    Utc::now()
+}
+
 /// Default TCP port of `loom-daemon fleet-dispatch serve`.
 pub const DEFAULT_PORT: u16 = 7433;
 /// Largest request body read.
@@ -1861,7 +1872,7 @@ pub fn spawn_maintenance<I: Identity>(
                     server.sweep();
                     // The captain's burst calendar (#17559): inline with the
                     // sweep, so two ticks never overlap on the ledger.
-                    server.schedule_bursts_at(Utc::now());
+                    server.schedule_bursts_at(wall_now());
                     // At most one writer, even when several roots are locked.
                     // Heartbeat replies and sweeps can proceed during a slow write.
                     if let Some(Err(error)) = reconciliation.try_join_next() {
@@ -1881,8 +1892,16 @@ pub fn spawn_maintenance<I: Identity>(
                         ),
                         Err(e) => log::warn!("fleet-dispatch: roster reload task failed: {e}"),
                     }
-                    // The burst definition rides the same cadence; a slow
-                    // store read never stacks behind another.
+                    // The burst definition rides the same cadence (#17559):
+                    // a finished read is reaped first, so every reload tick
+                    // starts a fresh one, and a slow store read never stacks
+                    // behind another (at most one in flight) or blocks the
+                    // loop — that tick is skipped, not queued.
+                    while let Some(done) = reloads.try_join_next() {
+                        if let Err(e) = done {
+                            log::warn!("fleet-dispatch: burst definition reload task failed: {e}");
+                        }
+                    }
                     if server.has_burst_scheduler() && reloads.is_empty() {
                         let server = Arc::clone(&server);
                         reloads.spawn_blocking(move || server.reload_burst_definition());

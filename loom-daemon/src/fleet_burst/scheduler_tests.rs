@@ -558,28 +558,76 @@ fn two_entries_fall_due_on_one_tick_and_decide_in_order() {
     );
 }
 
+/// Every reload replaces the last read (fail closed): a store that cannot be
+/// read, defines a malformed schedule, or no longer defines one at all
+/// schedules nothing from that reload on, and a usable read brings the
+/// calendar back for an occurrence whose window is still open.
 #[test]
-fn an_unreadable_store_keeps_the_last_good_definition_and_a_broken_one_schedules_nothing() {
+fn every_reload_replaces_the_definition_and_an_unusable_one_schedules_nothing() {
     let fixture = Fixture::new(scheduled(tuesday(1)));
     let scheduler = fixture.captain();
-    // The forge goes away: the calendar read before is kept.
-    fixture
-        .source
-        .set(Defined::Unreadable("network is unreachable".into()));
-    scheduler.reload();
-    assert_eq!(scheduler.definition(), Some(scheduled(tuesday(1))));
-    // The store turns up broken: nothing can start from it.
-    fixture
-        .source
-        .set(Defined::Invalid("`burst.schedule.weekly` is missing".into()));
-    scheduler.reload();
-    assert!(matches!(scheduler.definition(), Some(Defined::Invalid(_))));
-    assert!(fixture.run(at(1, 0, 0), 4).is_empty());
+    for unusable in [
+        Defined::Unreadable("network is unreachable".into()),
+        Defined::Invalid("`burst.schedule.weekly` is missing".into()),
+        Defined::No,
+        manual_only(),
+    ] {
+        fixture.source.set(unusable.clone());
+        scheduler.reload();
+        assert_eq!(scheduler.definition(), Some(unusable));
+        // Into this week's occurrence: nothing is decided from it.
+        assert!(scheduler.tick(at(1, 2, 10)).is_empty());
+    }
     assert!(!fixture.ledger().history_path().exists());
     // And back: the occurrence is decided as if nothing happened.
     fixture.source.set(scheduled(tuesday(1)));
     scheduler.reload();
     assert_eq!(scheduler.tick(at(1, 2, 30)).remove(0).event, Event::Started);
+}
+
+/// The store reader bridges a forge outage with its cache only while the
+/// forge confirmed that cache current within the bound; an older cache, or
+/// no read at all, is unreadable.
+#[test]
+fn a_cached_definition_is_trusted_only_within_its_bound() {
+    use crate::fleet_store::fetch::{Freshness, Loaded};
+    use crate::fleet_store::FLEET_JSON_PATH;
+
+    let now = at(1, 2, 0);
+    let mut doc = crate::fleet_store::test_support::sample_compiled();
+    doc["burst"] =
+        json!({"overlay": {}, "default_hours": 1, "max_hours": 4, "schedule": tuesday(1)});
+    let read = |freshness: Freshness, confirmed: DateTime<Utc>| {
+        let mut snapshot = crate::fleet_store::test_support::snapshot_of(
+            &[(FLEET_JSON_PATH.to_string(), doc.to_string())].into(),
+        );
+        snapshot.manifest.confirmed_at = confirmed;
+        Ok(Loaded {
+            snapshot,
+            freshness,
+        })
+    };
+    let cached = || Freshness::Cached {
+        why: "the forge did not answer".into(),
+    };
+    let bound = CACHED_DEFINITION_MAX_AGE;
+    // Confirmed live: its age does not matter.
+    assert_eq!(
+        defined_from_read(read(Freshness::Live { changed: false }, now - Duration::days(9)), now),
+        scheduled(tuesday(1))
+    );
+    // Cached, up to the bound: still the calendar.
+    assert_eq!(defined_from_read(read(cached(), now - bound), now), scheduled(tuesday(1)));
+    // Cached, past it: unreadable, so nothing is scheduled from it.
+    assert!(matches!(
+        defined_from_read(read(cached(), now - bound - Duration::seconds(1)), now),
+        Defined::Unreadable(why) if why.contains("last confirmed current")
+    ));
+    // No read at all.
+    assert!(matches!(
+        defined_from_read(Err(anyhow::anyhow!("no cache")), now),
+        Defined::Unreadable(why) if why.contains("no cache")
+    ));
 }
 
 #[test]
