@@ -548,6 +548,120 @@ fn with_the_gateway_unset_routing_is_byte_identical_to_today_child() {
     assert_eq!(agent_env()[2].0, crate::forge_identity::FRONT_ROOT_ENV);
 }
 
+/// #17515: the state every fleet host is in once the host-held reader keys
+/// are removed (2AMLogic/2am#4815) — a gateway profile live for the owner and
+/// no reader pool (this process records no workspace, as the
+/// `loom-daemon release resolve` CLI does not). Run through the whole of
+/// `GhInvocation::execute`, every release read runs once, on the writer: the
+/// gateway is never offered, so never asked and never withdrawn, while an
+/// ordinary read of the same owner goes to it.
+#[test]
+fn release_reads_stay_off_a_live_gateway_and_read_on_the_writer() {
+    in_a_child_process("release_reads_stay_off_a_live_gateway_and_read_on_the_writer_child");
+}
+
+/// The body of [`release_reads_stay_off_a_live_gateway_and_read_on_the_writer`],
+/// in its own process: it moves the shared `DAEMON` singleton (#14775).
+#[test]
+#[ignore = "run in a child process by release_reads_stay_off_a_live_gateway_and_read_on_the_writer"]
+fn release_reads_stay_off_a_live_gateway_and_read_on_the_writer_child() {
+    use crate::cmd_out::CmdOutcome;
+    use crate::gh_invocation::release_gateway_tests::{release_reads, REPO};
+    use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation, ParentContext};
+    use std::os::unix::fs::PermissionsExt;
+
+    let _serial = serial();
+    forget_inherited_credentials();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let mut r = Refresher::default();
+    let fake = Fake::new(Some(GhVersion(2, 102, 0))).key("/k/a", Ok(KEY));
+    let live = json!({"forge": {"gateway": {
+        "origin": "https://gw.example.com",
+        "keyRefs": {"rel-gateway": "file:/k/a"}
+    }}});
+    let out = r.pass_with(ws, &live, Instant::now(), &fake);
+    assert!(
+        matches!(&out, PassOutcome::Published { ref failed, .. } if failed.is_empty()),
+        "{out:?}"
+    );
+    let profile = profile_for("rel-gateway").expect("the owner's gateway profile is live");
+
+    let log = ws.join("calls.log");
+    let gh = ws.join("gh-stub");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\necho \"${{GH_CONFIG_DIR:-writer}}\" >> '{}'\necho '{{}}'\nexit 0\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Per call: the gateway profile's directory, or the stub's own `writer`
+    // (it ran with no `GH_CONFIG_DIR`, as the writer does here).
+    let calls = || -> Vec<String> {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| {
+                if Path::new(l) == profile {
+                    "gateway"
+                } else {
+                    l
+                }
+                .to_string()
+            })
+            .collect()
+    };
+
+    let reads = release_reads();
+    for read in &reads {
+        let out = read.invocation(&gh, ws).run();
+        assert!(
+            matches!(out, CmdOutcome::Ran(ref o) if o.status.success()),
+            "{}: {out:?}",
+            read.op
+        );
+    }
+    assert_eq!(calls(), vec!["writer"; reads.len()], "never the gateway profile");
+
+    // The gateway was live all along, and no release read withdrew it: an
+    // ordinary read of the same owner goes to it now.
+    let control = GhInvocation::new(
+        Operation::new("issue.view"),
+        AccessIntent::Read,
+        GhTarget::None,
+        Duration::from_secs(10),
+    )
+    .parent(ParentContext::Missing)
+    .program(&gh)
+    .current_dir(ws)
+    .reader_repo(REPO)
+    .args(["issue", "view", "7", "-R", REPO]);
+    let out = control.run();
+    assert!(matches!(out, CmdOutcome::Ran(ref o) if o.status.success()), "{out:?}");
+    let calls = calls();
+    assert_eq!(calls.last().map(String::as_str), Some("gateway"), "{calls:?}");
+    assert!(
+        calls[..reads.len()].iter().all(|c| c == "writer"),
+        "the release reads stayed on the writer: {calls:?}"
+    );
+}
+
+/// Remove the agent session's credential variables from THIS process, so a
+/// fixture routes as a bare process: no inherited reader root, gateway base
+/// or `GH_CONFIG_DIR`. For a child-process body only (one test per process).
+fn forget_inherited_credentials() {
+    for key in [
+        "GH_CONFIG_DIR",
+        crate::forge_identity::FRONT_ROOT_ENV,
+        DIR_ENV,
+    ] {
+        std::env::remove_var(key);
+    }
+}
+
 #[test]
 fn route_labels_split_gateway_direct_reads_and_the_rest() {
     assert_eq!(route_label(CRED_KIND, true), "gateway");
