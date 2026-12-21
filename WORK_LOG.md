@@ -19,6 +19,10 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-21
 
+- **PR #17534**: feat(seat-reclaim): bounded, opt-in maintenance turn at job admission
+- **PR #17536**: fix(seat-reclaim): read root-level refs and reflogs before removing a worktree or clone
+- **Issue #17486** (closed): Choose reclaim maintenance policy for persistently busy and stopped Codex seats
+- **Issue #17513** (closed): Seat reclaim ignores root-level worktree refs (ORIG_HEAD, custom pseudo-refs, reflog) when deciding a worktree is safe to remove
 - **PR #17532**: fix(lease): page the issue lease read by number so records past comment 100 are seen
 - **PR #17531**: fix(step): give a length-capped Builder run its own step class
 - **PR #17523**: fix(champion-hold): read a protected recheck at the head it names

@@ -1180,7 +1180,16 @@ ride the `loom.queue.*` span attributes:
   `loom.queue.listing_failed_repos` and `loom.queue.listing_incomplete_repos`
   (#11139, a partial listing). These use the labels already on the
   allowlist, so no gateway change is needed. They never carry an issue number
-  or a repo.
+  or a repo. A slow draw can also publish the pre-spawn pool, with
+  `reason=undrawn` for rows awaiting their first draw. The publisher waits
+  for the listing's UTC minute to close. A completion in that minute takes
+  precedence, so Fleet reads a single set of dispositions for the tick in
+  its 60-second bucket. Both queue batches carry `loom.queue.seen` and
+  `loom.dispatch.candidates`, the latter being Fleet's listed count.
+  The completion line records `listed_at` when the early batch went out
+  (#14560). Update the imported stale-finder alert to the
+  [completion-only rule](https://github.com/2AMLogic/loom/blob/main/defaults/observability/signoz/alerts/work-finder-stale.json)
+  before deploying paired queue emissions.
 
 ### Which host and runtime ran a role tick? (#12342)
 
