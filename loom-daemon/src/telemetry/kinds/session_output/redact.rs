@@ -1,4 +1,4 @@
-//! Producer-edge redaction for `session.output` (#9764) — **redaction v2**.
+//! Producer-edge redaction for `session.output` (#9764) — **redaction v3**.
 //!
 //! # Why the producer, when `ci.job.log` redacts at the gateway
 //!
@@ -32,7 +32,7 @@ use regex::Regex;
 /// ([`SessionOutputRecord::redaction`](super::SessionOutputRecord::redaction)).
 /// Bump this whenever a class is added or changed, so a consumer can tell
 /// which rows were produced under which policy.
-pub const POLICY: &str = "producer/v2";
+pub const POLICY: &str = "producer/v3";
 
 /// One redaction class and its replacement, which may preserve captured text.
 /// Reapplying the classes to their output must leave it unchanged.
@@ -82,9 +82,34 @@ fn classes() -> &'static [Class] {
             // token within the username with a marker that contains a colon.
             // Preserve it as part of the username. Replacing an already
             // masked password writes the same marker on a second pass.
+            // The password may hold a literal `@` (#17544). Its class admits
+            // `@` and is greedy, so the match runs to the *last* `@` of the
+            // authority — where a URL parser ends the userinfo — and the host
+            // after it is left alone. Stopping at the first `@` exported `KE`
+            // of `u:FA@KE@localhost`, or let `email` take `KE@db.example.com`
+            // for an address, host included.
+            // "Last" is bounded by the URL. A pathless URL has no `/` to end
+            // its authority, so in `'redis://u:pw@host:6379','@tag'` a plain
+            // greedy class ran through the closing quote to the tag's `@` and
+            // the tag replaced the host. Three readings, first match wins:
+            // 1. A URL opened by `'` or a backtick is read up to the next
+            //    quote character, whatever the neighbouring value holds.
+            // 2. Otherwise the userinfo ends at the last `@` that does not
+            //    directly follow `,`, `'` or a backtick: such an `@` starts
+            //    the next value (`,@tag`), it does not end a password. An
+            //    `@` further into the neighbour (`,ops@host`) is not told
+            //    apart from password text, and is redacted as password.
+            // 3. Otherwise the last `@`, so a password that ends in one of
+            //    those characters is still redacted rather than exported.
+            // Stopping at the first of those characters instead would keep
+            // more hosts and export `ss,word` of `u:p@ss,word@host`. What
+            // reading 2 gives up is a password that holds an `@` and also
+            // ends in one of them (`u:p@ss,@host` keeps `ss,`): that text
+            // has the shape of `u:pw@host,@tag`, where the host must stay.
+            // Exactly one of the two prefix groups takes part in a match.
             (
-                r#"(?i)([a-z][a-z0-9+.-]*://(?:[^\s/:@?#"<>\[\]]|\[REDACTED:[a-z0-9-]+\])*:)[^\s/@?#"<>]+@"#,
-                "${1}[REDACTED:url-userinfo]@",
+                r#"(?i)(?:(['`][a-z][a-z0-9+.-]*://(?:[^\s/:@?#"<>\[\]'`]|\[REDACTED:[a-z0-9-]+\])*:)[^\s/?#"<>'`]+|([a-z][a-z0-9+.-]*://(?:[^\s/:@?#"<>\[\]]|\[REDACTED:[a-z0-9-]+\])*:)(?:[^\s/?#"<>]*[^\s/?#"<>,'`]|[^\s/?#"<>]+))@"#,
+                "${1}${2}[REDACTED:url-userinfo]@",
             ),
             (r"(?i)bearer\s+[A-Za-z0-9._~+/-]{16,}=*", "[REDACTED:bearer-token]"),
             (r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", "[REDACTED:github-token]"),
@@ -216,8 +241,9 @@ mod tests {
     #[test]
     fn the_policy_stamp_is_pinned_as_a_literal() {
         // The stamp is what a consumer keys on, so it moves only through a
-        // deliberate edit here — `producer/v2` added `url-userinfo` (#17521).
-        assert_eq!(POLICY, "producer/v2");
+        // deliberate edit here — `producer/v2` added `url-userinfo` (#17521),
+        // `producer/v3` redacts a password through its last `@` (#17544).
+        assert_eq!(POLICY, "producer/v3");
     }
 
     #[test]
@@ -249,6 +275,7 @@ mod tests {
             ("password: hunter2hunter2", "[REDACTED:credential]"),
             ("someone@example.com", "[REDACTED:email]"),
             ("postgres://u:pw123456@localhost:5432/db", "[REDACTED:url-userinfo]"),
+            ("postgres://u:FA@KE@db.example.com:5432/db", "[REDACTED:url-userinfo]"),
         ] {
             let body = format!("I ran the command and got {secret} back");
             let scrubbed = scrub(&body);
@@ -329,6 +356,131 @@ mod tests {
             scrub("set MONGODB_URI=mongodb+srv://app:s3cret@[::1]:27017/db?tls=true now"),
             "set MONGODB_URI=mongodb+srv://app:[REDACTED:url-userinfo]@[::1]:27017/db?tls=true now"
         );
+    }
+
+    #[test]
+    fn a_url_password_holding_an_at_sign_is_redacted_in_full() {
+        // #17544. The first `@` of the password used to end the match, so
+        // `KE` survived on a single-label host and took the host with it
+        // under the email marker on a dotted one. The password runs to the
+        // last `@` of the authority now, and a second pass changes nothing.
+        for url in [
+            "postgres://u:FA@KE@localhost:5432/db",
+            "postgres://u:FA@KE@localhost/db",
+            "postgres://u:FA@KE@db.example.com:5432/db",
+            "postgres://u:FA@KE@db.example.com/db",
+        ] {
+            let expected = url.replace("FA@KE", "[REDACTED:url-userinfo]");
+            assert_eq!(scrub(&format!("x {url} y")), format!("x {expected} y"));
+            assert_eq!(scrub(&expected), expected);
+        }
+        // More than one `@`, and a host in IPv6 brackets after them.
+        assert_eq!(
+            scrub("postgres://u:FA@KE@PW@[::1]:5432/db"),
+            "postgres://u:[REDACTED:url-userinfo]@[::1]:5432/db"
+        );
+    }
+
+    #[test]
+    fn the_last_at_sign_is_searched_for_inside_a_quoted_url_only() {
+        // A pathless URL has nothing but its closing quote to end the
+        // authority. The password must stop there: running on to the `@` of
+        // the next list element put `nightly` where the host was.
+        for password in ["FAKE", "FA@KE"] {
+            let raw = format!("['redis://u:{password}@localhost:6379','@nightly']");
+            let expected = "['redis://u:[REDACTED:url-userinfo]@localhost:6379','@nightly']";
+            assert_eq!(scrub(&raw), expected, "{raw}");
+            assert_eq!(scrub(expected), expected);
+        }
+        // A double quote already ended the password; it still does.
+        assert_eq!(
+            scrub(r#"["redis://u:FA@KE@localhost:6379","@nightly"]"#),
+            r#"["redis://u:[REDACTED:url-userinfo]@localhost:6379","@nightly"]"#
+        );
+        // The quote bounds the username too, and a token marker inside it.
+        assert_eq!(
+            scrub("'https://[REDACTED:github-token]:pw123456@localhost','@nightly'"),
+            "'https://[REDACTED:github-token]:[REDACTED:url-userinfo]@localhost','@nightly'"
+        );
+        // An apostrophe in an unquoted password is password text, with or
+        // without an `@` after it.
+        assert_eq!(
+            scrub("postgres://o'n(e)il:p'ass(word):123@localhost/db"),
+            "postgres://o'n(e)il:[REDACTED:url-userinfo]@localhost/db"
+        );
+        assert_eq!(
+            scrub("postgres://u:p'a@ss@localhost/db"),
+            "postgres://u:[REDACTED:url-userinfo]@localhost/db"
+        );
+        // Fail closed: a quoted URL whose password holds the quote character
+        // has no userinfo inside the quotes, so the unquoted reading redacts it.
+        let once = scrub("'postgres://u:p'w@localhost/db'");
+        assert_eq!(once, "'postgres://u:[REDACTED:url-userinfo]@localhost/db'");
+        assert_eq!(scrub(&once), once);
+    }
+
+    #[test]
+    fn an_at_sign_in_the_next_value_does_not_end_the_userinfo() {
+        for (raw, expected) in [
+            // Backtick quotes, as markdown and a transcript write a URL.
+            (
+                "`postgres://u:FA@KE@localhost:6379`,`@nightly`",
+                "`postgres://u:[REDACTED:url-userinfo]@localhost:6379`,`@nightly`",
+            ),
+            // Inside quotes the neighbour's `@` need not lead it.
+            (
+                "`redis://u:FAKE@localhost:6379`,`ops@nightly`",
+                "`redis://u:[REDACTED:url-userinfo]@localhost:6379`,`ops@nightly`",
+            ),
+            (
+                "'redis://u:FA@KE@localhost:6379','ops@nightly'",
+                "'redis://u:[REDACTED:url-userinfo]@localhost:6379','ops@nightly'",
+            ),
+            // No quotes: an `@` directly after the comma starts the tag.
+            (
+                "redis://u:FAKE@localhost:6379,@nightly",
+                "redis://u:[REDACTED:url-userinfo]@localhost:6379,@nightly",
+            ),
+            // An apostrophe in the username of a quoted URL.
+            (
+                "['postgres://o'u:pw1234@localhost','@tag']",
+                "['postgres://o'u:[REDACTED:url-userinfo]@localhost','@tag']",
+            ),
+            // A v1 token marker for a username, and no opening quote.
+            (
+                "https://[REDACTED:github-token]:pw123456@localhost','@nightly'",
+                "https://[REDACTED:github-token]:[REDACTED:url-userinfo]@localhost','@nightly'",
+            ),
+            // The quote character inside the password of a quoted URL.
+            (
+                "['postgres://u:p'w@localhost','@tag']",
+                "['postgres://u:[REDACTED:url-userinfo]@localhost','@tag']",
+            ),
+        ] {
+            assert_eq!(scrub(raw), expected, "{raw}");
+            assert_eq!(scrub(expected), expected, "{expected}");
+        }
+    }
+
+    #[test]
+    fn a_delimiter_in_the_password_never_leaves_part_of_it_behind() {
+        // Ending the password at the first `,`, `'` or backtick would keep
+        // the host in more lists and export `ss,word` here. A password that
+        // only ends in one of them falls through to the last `@`.
+        for password in [
+            "p@ss,word",
+            "p@a'ss",
+            "p@a`ss",
+            "p'a@ss",
+            "p,a@s`s'x",
+            "pass,",
+            "pass'",
+            "pass`",
+        ] {
+            let raw = format!("x postgres://u:{password}@localhost:5432/db y");
+            let expected = "x postgres://u:[REDACTED:url-userinfo]@localhost:5432/db y";
+            assert_eq!(scrub(&raw), expected, "{raw}");
+        }
     }
 
     #[test]

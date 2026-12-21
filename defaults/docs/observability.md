@@ -1390,9 +1390,10 @@ sender resources are merged, so a request normally carries one bound
 
 **Redaction.** Every string the sender controls passes through the same
 scrubber as live session output ([`session-output.md`](session-output.md),
-policy `producer/v2`, which since #17521 also replaces the password of a
-`scheme://user:password@host` URL): log bodies, attribute values at any
-depth, span and event names, status messages, metric descriptions. An
+policy `producer/v3`, which since #17521 also replaces the password of a
+`scheme://user:password@host` URL, up to its last `@` since #17544): log
+bodies, attribute values at any depth, span and event names, status
+messages, metric descriptions. An
 attribute value is scrubbed together with its key, so `password = …` is
 caught even though the value alone has no shape to match — numbers included
 (`password = 123456789` becomes the marker). An attribute whose *key* is
@@ -1591,6 +1592,7 @@ Guards: `kind_producer.rs` fails when a kind loses its last producer; `kind_expo
 | `alert.transition` | alerts/mod.rs, observability/standalone_ops.rs | daemon | logs |  |
 | `eta.stage_occupancy` | observability/stage_occupancy.rs | daemon | logs |  |
 | `eta.stage_entry` | observability/stage_entry_fact.rs | daemon | logs |  |
+| `step.stderr` | sweep_registry/step_spawn/failure_facts.rs | daemon | logs | Bounded (2,000 B), producer-redacted diagnostic stderr tail of a failed step, joined to its `loom.sweep` span (#16734). |
 
 
 ## 4. The backend: deploy your own Cloudflare Worker

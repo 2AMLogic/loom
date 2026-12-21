@@ -121,6 +121,7 @@ pub(super) mod claude_command;
 pub(crate) use claude_command::UNRESOLVED;
 pub mod draw_claims;
 pub mod ended;
+pub(crate) mod failure_facts;
 pub mod launch_gate;
 pub(crate) mod lease;
 mod pool_state;
