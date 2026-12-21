@@ -80,8 +80,7 @@ fn batch_points<'a>(
                 .label("reason", d.as_str())
         })
         .collect();
-    // Both batches update the same series, so the completion zero replaces
-    // the listed count even when SigNoz puts both samples in one time bucket.
+    // Completion clears the undrawn series from an earlier listed snapshot.
     let undrawn = rows
         .clone()
         .filter(|(disposition, _)| disposition.is_none())
@@ -144,22 +143,15 @@ fn already_landed_points<'a>(
 /// test capture records them like every other ops signal. Returns immediately
 /// when no ops sink is registered (observability off, or no OTLP exporter).
 pub fn record_queue(summary: &WorkFinderTickSummary) {
-    super::emit_metrics_at(queue_points(summary), summary.at);
+    super::emit_metrics_at(|| queue_points(summary), summary.at);
 }
 
-/// The listed batch (#14560) uses the draw's raw dispositions. Rows awaiting
-/// their first draw count as `undrawn`, and the shard gauge waits for a plan.
-/// Returns whether the batch was exported at `at`.
-pub fn record_listed_queue(report: &TickReport, at: chrono::DateTime<chrono::Utc>) -> bool {
+/// Counts at the listing seam, including rows still waiting for their first draw.
+#[must_use]
+pub fn listed_points(report: &TickReport) -> Vec<MetricPoint> {
     let rows = report
         .queue
         .iter()
         .map(|row| (row.disposition, row.detail.as_deref()));
-    let points = batch_points(
-        rows,
-        report.seen,
-        report.listing_failed.len(),
-        report.listing_incomplete.len(),
-    );
-    super::emit_metrics_at(points, at)
+    batch_points(rows, report.seen, report.listing_failed.len(), report.listing_incomplete.len())
 }

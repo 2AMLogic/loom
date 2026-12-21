@@ -967,6 +967,13 @@ fn queue_summary(
 }
 
 #[test]
+fn disabled_queue_export_skips_point_construction() {
+    super::capture::without_global_sink(|| {
+        super::emit_metrics_at(|| panic!("constructed a sinkless batch"), chrono::Utc::now());
+    });
+}
+
+#[test]
 fn queue_points_emit_every_disposition_with_zeros_and_no_issue_label() {
     use crate::types::QueueDisposition as Qd;
     let mut summary = queue_summary(&[

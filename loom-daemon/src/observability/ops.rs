@@ -241,21 +241,16 @@ pub fn emit_metrics(points: Vec<MetricPoint>) {
     }
 }
 
-/// [`emit_metrics`] with the envelope stamped at `end`, so a caller that logs
-/// the stamp reports the exported source timestamp (#14560). Returns whether
-/// the batch went out (a test capture counts); `false` when no sink is
-/// registered.
-pub fn emit_metrics_at(points: Vec<MetricPoint>, end: chrono::DateTime<Utc>) -> bool {
+/// Build and export a gauge batch with its observation time. With telemetry
+/// disabled the caller need not allocate the points and labels.
+fn emit_metrics_at(points: impl FnOnce() -> Vec<MetricPoint>, end: chrono::DateTime<Utc>) {
     #[cfg(test)]
-    let Some(points) = capture::metrics(points) else {
-        return true;
-    };
-    match global_ops_sink() {
-        Some(sink) => {
-            sink.emit_metrics_over(points, None, end);
-            true
-        }
-        None => false,
+    if capture::active() {
+        capture::metrics(points());
+        return;
+    }
+    if let Some(sink) = global_ops_sink() {
+        sink.emit_metrics_over(points(), None, end);
     }
 }
 

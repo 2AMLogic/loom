@@ -185,106 +185,191 @@ fn work_finder_rule_judges_live_hosts_on_their_own_interval() {
     assert_eq!(rule["labels"]["severity"], "critical");
 }
 
-#[test]
-fn fleet_counts_read_both_queue_batches_on_the_same_series() {
-    use std::sync::Arc;
-
+/// Run a slow draw across a minute boundary and a fast draw within a single
+/// minute through the queue publisher. Each element is one OTLP envelope.
+fn fleet_queue_batches() -> &'static [loom_daemon::telemetry::MetricPointsRecord] {
+    use chrono::{TimeDelta, Utc};
     use loom_daemon::observability::{ops, queue::DurableQueue};
-    use loom_daemon::telemetry::{
-        ops::{MetricName, MetricValue},
-        TelemetryRecord,
-    };
+    use loom_daemon::telemetry::{ops::MetricName, MetricPointsRecord, TelemetryRecord};
     use loom_daemon::types::QueueDisposition;
-    use loom_daemon::work_finder::{self, ready_queue::TickQueueRow, TickReport};
-
-    let dir = tempfile::tempdir().unwrap();
-    let queue = Arc::new(DurableQueue::open(dir.path().join("ops.jsonl"), 32));
-    ops::register_global_ops_sink(ops::OpsSink::new(queue.clone(), "fixture"));
-    let mut report = TickReport {
-        queue: (1..=2)
-            .map(|number| TickQueueRow {
-                key: work_finder::PriorityCandidate {
-                    number,
-                    ..Default::default()
-                },
-                disposition: None,
-                detail: None,
-                updated_at: None,
-                held_until: None,
-                story_points: None,
-                step: None,
-            })
-            .collect(),
-        seen: 2,
-        ..Default::default()
+    use loom_daemon::work_finder::{
+        self, ready_queue::TickQueueRow, PendingListedQueue, TickReport,
     };
-    let started_at = chrono::Utc::now();
-    let listed_at = work_finder::publish_listed_queue(&report).unwrap();
-    report.dispatched = 1;
-    report.queue[0].disposition = Some(QueueDisposition::Dispatched);
-    report.queue[1].disposition = Some(QueueDisposition::DeferredCapacity);
-    let (completed_at, _) = work_finder::publish_tick(&report, 1, started_at, &[], None);
-    assert!(listed_at < completed_at);
+    use std::sync::{Arc, OnceLock};
+    use std::time::{Duration, Instant};
 
-    let envelopes = queue.peek_batch(32);
-    let records: Vec<_> = envelopes
+    static BATCHES: OnceLock<Vec<MetricPointsRecord>> = OnceLock::new();
+    BATCHES.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = Arc::new(DurableQueue::open(dir.path().join("ops.jsonl"), 32));
+        ops::register_global_ops_sink(ops::OpsSink::new(queue.clone(), "fixture"));
+        let report = TickReport {
+            queue: (1..=2)
+                .map(|number| TickQueueRow {
+                    key: work_finder::PriorityCandidate {
+                        number,
+                        ..Default::default()
+                    },
+                    disposition: None,
+                    detail: None,
+                    updated_at: None,
+                    held_until: None,
+                    story_points: None,
+                    step: None,
+                })
+                .collect(),
+            seen: 2,
+            ..Default::default()
+        };
+
+        // Start with a closed source minute so the timer can fire while the
+        // draw is still in flight, without sleeping for a minute in the test.
+        let slow_listed = Utc::now() - TimeDelta::seconds(65);
+        let pending = PendingListedQueue::start(&report, slow_listed).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while queue.peek_batch(1).is_empty() {
+            assert!(Instant::now() < deadline, "slow listing must arrive before completion");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(pending.finish(), Some(slow_listed));
+        let mut drawn = report.clone();
+        drawn.dispatched = 2;
+        for row in &mut drawn.queue {
+            row.disposition = Some(QueueDisposition::Dispatched);
+        }
+        let (slow_complete, _) = work_finder::publish_tick(&drawn, 2, slow_listed, &[], None);
+        assert!(
+            PendingListedQueue::start(&report, slow_complete).is_none(),
+            "the following tick must leave the preceding completion's minute alone"
+        );
+
+        // Exercise cancellation with a still-open deadline independent of
+        // how close the test runner is to a real UTC minute boundary.
+        let next_minute = slow_complete.timestamp().div_euclid(60) + 1;
+        let fast_listed = chrono::DateTime::from_timestamp(next_minute * 60 + 10, 0).unwrap();
+        let fast_complete = fast_listed + TimeDelta::seconds(5);
+        let pending = PendingListedQueue::start(&report, fast_listed).unwrap();
+        assert_eq!(pending.finish(), None, "the fast completion supersedes its listing");
+        drawn.dispatched = 1;
+        drawn.queue[1].disposition = Some(QueueDisposition::DeferredCapacity);
+        ops::queue::record_queue(&work_finder::tick_summary(&drawn, 2, fast_complete, &[], None));
+
+        let records: Vec<_> = queue
+            .peek_batch(32)
+            .into_iter()
+            .filter_map(|e| match e.record {
+                TelemetryRecord::MetricPoints(record) => Some(record),
+                _ => None,
+            })
+            .collect();
+        let cadence: Vec<_> = records
+            .iter()
+            .filter(|r| {
+                r.points
+                    .iter()
+                    .any(|p| p.name == MetricName::DispatchCandidates)
+            })
+            .map(|r| r.captured_at)
+            .collect();
+        assert_eq!(cadence, [slow_complete], "the completed tick and its cadence share a clock");
+        let batches: Vec<_> = records
+            .into_iter()
+            .filter(|r| r.points.iter().any(|p| p.name == MetricName::QueueIssues))
+            .collect();
+        assert_eq!(
+            batches.iter().map(|r| r.captured_at).collect::<Vec<_>>(),
+            [slow_listed, slow_complete, fast_complete]
+        );
+        batches
+    })
+}
+
+#[test]
+fn fleet_queue_publishes_the_listed_snapshot_only_in_its_own_minute() {
+    use loom_daemon::telemetry::ops::{MetricName, MetricValue};
+    for (batch, expected) in fleet_queue_batches()
         .iter()
-        .filter_map(|envelope| match &envelope.record {
-            TelemetryRecord::MetricPoints(record) => Some(record),
-            _ => None,
-        })
-        .collect();
-    let batches: Vec<_> = records
-        .iter()
-        .copied()
-        .filter(|record| {
-            record
+        .zip([(2, 0, 0), (0, 0, 2), (0, 1, 1)])
+    {
+        let count = |reason| {
+            batch
                 .points
                 .iter()
-                .any(|p| p.name == MetricName::QueueIssues)
-        })
-        .collect();
-    assert_eq!(batches.len(), 2);
-    assert_eq!([batches[0].captured_at, batches[1].captured_at], [listed_at, completed_at]);
-    let cadence: Vec<_> = records
-        .iter()
-        .filter(|record| {
-            record
-                .points
-                .iter()
-                .any(|p| p.name == MetricName::DispatchCandidates)
-        })
-        .map(|record| record.captured_at)
-        .collect();
-    assert_eq!(cadence, [completed_at], "one cadence sample at completion");
+                .find(|p| p.name == MetricName::QueueIssues && p.labels["reason"] == reason)
+                .unwrap()
+                .value
+        };
+        for (reason, value) in [
+            ("undrawn", expected.0),
+            ("deferred_capacity", expected.1),
+            ("dispatched", expected.2),
+        ] {
+            assert_eq!(count(reason), MetricValue::Int(value), "{reason}");
+        }
+    }
+}
 
-    // Mirror the fleet query for one host and one process: select the latest
-    // sample on each series, then sum reasons by state and use the oldest
-    // contributing source time. Identical series keys also make space max a
-    // no-op when both publications land in the same SigNoz time bucket.
-    let mut latest = BTreeMap::new();
-    for (batch, expected) in batches.iter().zip([(2, 0), (1, 1)]) {
-        for point in batch
+#[test]
+#[ignore = "requires Docker: CI explicitly invokes this test with --ignored"]
+fn replayed_fleet_queue_uses_completion_after_fast_and_slow_draws() {
+    use loom_daemon::telemetry::ops::{MetricName, MetricValue};
+    use std::fmt::Write;
+
+    if !hub_image::available(CLICKHOUSE_IMAGE) {
+        return;
+    }
+    let mut sql = String::from(
+        "CREATE TABLE samples (state String, reason String, ms Int64, value Int64)
+         ENGINE = MergeTree ORDER BY (state, reason, ms); SET max_threads = 4;\n",
+    );
+    let batches = fleet_queue_batches();
+    let fast_completion = batches[2].captured_at;
+    // Replay the reviewed behavior as a control in another minute: the same
+    // listed values arrive in their own INSERT five seconds before completion.
+    let control_completion = fast_completion + chrono::TimeDelta::minutes(1);
+    let control = [
+        (&batches[0], control_completion - chrono::TimeDelta::seconds(5)),
+        (&batches[2], control_completion),
+    ];
+    for (batch, at) in batches.iter().map(|b| (b, b.captured_at)).chain(control) {
+        // Separate INSERTs reproduce independent parts, as at the gateway.
+        let rows: Vec<_> = batch
             .points
             .iter()
             .filter(|p| p.name == MetricName::QueueIssues)
-        {
-            assert_eq!(point.labels.len(), 2, "the series key is state and reason");
-            latest.insert(&point.labels, (point.value, batch.captured_at));
-        }
-        let total = |state: &str| -> i64 {
-            latest
-                .iter()
-                .filter(|(labels, _)| labels["state"] == state)
-                .map(|(_, (value, _))| match value {
-                    MetricValue::Int(count) => *count,
-                    _ => panic!("expected integer queue count"),
-                })
-                .sum()
-        };
-        assert_eq!((total("ready"), total("running")), expected);
-        assert_eq!(latest.values().map(|(_, at)| *at).min(), Some(batch.captured_at));
+            .map(|p| {
+                let MetricValue::Int(v) = p.value else {
+                    panic!("integer gauge")
+                };
+                format!(
+                    "('{}','{}',{},{v})",
+                    p.labels["state"],
+                    p.labels["reason"],
+                    at.timestamp_millis()
+                )
+            })
+            .collect();
+        writeln!(sql, "INSERT INTO samples VALUES {};", rows.join(",")).unwrap();
+        // Fleet asks SigNoz for latest (anyLast) per series in 60s buckets,
+        // then sums each reason's newest bucket by state. Also count the raw
+        // points in each bucket: the assertion must catch ambiguous inserts
+        // even if a particular parallel read happens to pick the newer one.
+        sql.push_str(
+            "SELECT sumIf(v, state='ready'), sumIf(v, state='running'), max(n)
+            FROM (SELECT state, reason, argMax(sample, minute) AS v, max(points) AS n
+                  FROM (SELECT state, reason, toStartOfInterval(toDateTime(intDiv(ms, 1000)), INTERVAL 60 SECOND) AS minute,
+                               anyLast(value) AS sample, count() AS points
+                        FROM samples GROUP BY state, reason, minute)
+                  GROUP BY state, reason);\n",
+        );
     }
+    let out = clickhouse_local::clickhouse(&sql, "TSV");
+    let lines: Vec<_> = out.lines().collect();
+    assert_eq!(&lines[..4], ["2\t0\t1", "0\t2\t1", "1\t1\t1", "2\t0\t1"]);
+    // Either value can win the control. Its two observations for each series
+    // in the same bucket are the deterministic witness of that ambiguity.
+    assert_eq!(lines.len(), 5);
+    assert_eq!(lines[4].split('\t').next_back(), Some("2"));
 }
 
 // ---------------------------------------------------------------- replay ----

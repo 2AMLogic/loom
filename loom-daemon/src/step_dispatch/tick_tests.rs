@@ -460,7 +460,7 @@ fn the_listed_report_precedes_the_first_spawn_with_the_pool_undrawn() {
         &mut |report| {
             events.borrow_mut().push("listed");
             assert!(listed.is_none(), "the hook runs once");
-            listed = Some(report);
+            listed = Some(report.clone());
         },
     );
     let events = events.borrow();

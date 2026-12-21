@@ -74,8 +74,7 @@ pub(super) struct Completion {
     pub(super) published: Instant,
     /// The awaited pre-span steps (#14591).
     pub(super) phases: PreSpanPhases,
-    /// The clock of the `loom.queue.*` batch exported when the listings were
-    /// weighed, before the draws (#14560); `None` when the tick exported none.
+    /// Source time of the pre-draw queue observation (#14560), when exported.
     pub(super) listed: Option<DateTime<Utc>>,
 }
 

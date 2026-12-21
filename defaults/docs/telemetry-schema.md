@@ -2014,7 +2014,7 @@ Every other name is a **`Gauge`**:
 | `loom.host.root_volume.shared_with_worktree` | `1` (boolean gauge) | `host.health` interval |
 | `loom.host.codex_workspace_volume.used_bytes` (`account` = seat name) | bytes | when that seat is measured: one seat attempted per pass, one pass every 900 s by default (`observability.seatVolumeSampleIntervalSecs`, #17497) |
 | `loom.host.codex_workspace_volume.total_used_bytes` | bytes | after a pass with fresh readings for the complete inventory: absent until the first full rotation, and whenever a seat's reading is missing or older than one rotation |
-| `loom.queue.issues` | count | twice per work-finder tick (#14560): once when its listings are weighed (the pool as listed, before any spawn) and once at its completion (the drawn dispositions) |
+| `loom.queue.issues` | count | on every work-finder completion, plus the pre-spawn pool during a slow draw when its listing has a separate UTC minute (#14560) |
 | `loom.queue.listing_failed_repos` | count | with each `loom.queue.issues` batch |
 | `loom.queue.listing_incomplete_repos` | count | with each `loom.queue.issues` batch |
 | `loom.queue.seen` (#13007) | count | with each `loom.queue.issues` batch, `0` included; equals `queue.snapshot`'s `seen` |
@@ -2120,26 +2120,22 @@ dispatch plan, labelled with the configured `shard_count` (one fixed value per
 host, so one series per host); an unsharded host exports no point. Issue numbers and repos are never labels. The per-issue rows travel in
 `queue.snapshot`.
 
-Two `loom.queue.*` batches per tick (#14560). The fleet's same-process count
-gaps over the five-minute dashboard target (313–393 s on 2026-11-26) were the
-tick's spawn phase — claims, containment and launches, 127–354 s of wall time
-— with the listing whole and the count known before the first spawn. So the
-loop exports the queue gauges once when the listings are weighed (the
-**listed** batch) and again at completion (the **completion** batch), each one
-`metric.points` record with its own `captured_at`, so every point in a batch
-shares one source clock. The listed batch carries the pool as the draw sees it
-before its first spawn: every pooled row, the ones no draw has reached yet
-reported as `loom.queue.issues{state="ready",reason="undrawn"}`. The
-`deferred_capacity` series counts rows already marked as capacity deferrals.
-The completion batch updates the same series with the drawn dispositions and
-reports `undrawn=0`, so the latest sample for every reason belongs to the same
-batch. The listed batch requires an OTLP exporter and makes no forge call.
-The local `tick N complete` line identifies the two batches with `listed_at`
-and `completed_at` ([`daemon-reference.md`](daemon-reference.md)). The
-completion batch shares its source timestamp with the tick span, disposition
-rows, and `loom.dispatch.candidates`. The `Loom work finder stale` alert
-measures the interval between samples of `loom.dispatch.candidates`, which
-the work finder emits once per completed tick.
+The work finder captures the pre-spawn queue when the listings are weighed
+(#14560). Fleet can use that count while a slow draw is still running. Its
+SigNoz gauge query groups samples in 60-second UTC buckets and can return
+either value when two inserts share a series and a bucket. The publisher
+therefore holds the listing until its source minute closes. A draw that
+finishes in that minute exports only its completion. The publisher also
+skips a listing whose minute already holds the previous completion.
+
+With an OTLP exporter, this adds at most one `metric.points` record per tick
+and makes no additional forge calls. Every point in the listed batch carries
+the original observation time, logged as `listed_at`. Rows awaiting their
+first draw count as `loom.queue.issues{state="ready",reason="undrawn"}`.
+Completion updates the drawn dispositions and clears `undrawn` to zero. The
+completion batch, tick span, disposition rows and `loom.dispatch.candidates`
+share `completed_at`. The `Loom work finder stale` alert learns the tick
+interval from the once-per-completion `loom.dispatch.candidates` gauge.
 
 `loom.dispatch.pool_items` (#12734) is the canonical **dispatchable depth**:
 the items the work finder can draw right now, per `repo` and `step` (a

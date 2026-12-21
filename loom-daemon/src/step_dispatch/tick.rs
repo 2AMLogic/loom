@@ -798,7 +798,7 @@ pub(crate) fn run_with_role_holds(
     spawner: &mut dyn StepSpawner,
     offers: &[Offer],
     local_role_holds: &BTreeSet<&str>,
-    on_listed: &mut dyn FnMut(TickReport),
+    on_listed: &mut dyn FnMut(&mut TickReport),
 ) -> StepTick {
     let mut pass_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut draws_taken = 0usize;
@@ -889,7 +889,7 @@ pub(crate) fn run_with_role_holds(
         }
     }
     // #14560: the count is known here; the draws below only spend time.
-    on_listed(report.clone());
+    on_listed(&mut report);
     let mut draw = ItemDraw::new(
         pool,
         repos,

@@ -59,9 +59,8 @@ pub struct TickInputs<'a> {
     pub discovery: crate::discovery::Chain,
     /// Called once the tick's listings are weighed and before its first
     /// spawn, with the report as the draw then sees it (#14560): the loop
-    /// publishes the queue count from it, so a long spawn phase (claims,
-    /// containment, launches) cannot age the count.
-    pub on_listed: Option<&'a (dyn Fn(TickReport) + Sync)>,
+    /// captures the queue count from it for publication during a slow draw.
+    pub on_listed: Option<&'a (dyn Fn(&TickReport) + Sync)>,
 }
 
 /// What a workspace's listing said beyond its items.
@@ -146,28 +145,6 @@ pub fn note_listing(
     if builders_held > 0 {
         report.note_error(crate::work_finder::DispatchErrorKind::ForgeListing);
     }
-}
-
-/// The pre-draw report handed to [`TickInputs::on_listed`] (#14560): `listed`
-/// as the draw sees it before its first spawn, with what the completion
-/// report learns only after the draw — the listing notes, the deadline-
-/// skipped repos (#15182) and the holds. A row no draw has reached keeps no
-/// disposition: it is the pool as listed, and the publisher reads it as
-/// ready. Pure over its inputs.
-fn listed_report(
-    mut listed: TickReport,
-    notes: &[(usize, Option<anyhow::Error>, Option<ListingState>, usize)],
-    deadline_skipped: &[usize],
-    input: &TickInputs<'_>,
-) -> TickReport {
-    for (idx, failed, listing, held) in notes {
-        note_listing(&mut listed, *idx, failed.as_ref(), *listing, *held);
-    }
-    for idx in deadline_skipped {
-        listed.note_listing(*idx, false);
-    }
-    listed.note_halts(input.halted, Some(input.halt_causes), input.roots.len());
-    listed
 }
 
 /// The `loom.step.actionable{repo}` point of a workspace: its drawable
@@ -1042,11 +1019,23 @@ impl StepDriver {
             &mut spawner,
             &offers,
             &local_role_holds,
-            &mut |listed| {
-                let Some(publish) = input.on_listed else {
-                    return;
-                };
-                publish(listed_report(listed, &notes, &deadline_skipped, input));
+            &mut |report| {
+                for (idx, failed, listing, held) in &notes {
+                    note_listing(report, *idx, failed.as_ref(), *listing, *held);
+                }
+                // #15182: a repo the gather deadline skipped was never listed this
+                // tick — its ready queue is unread, not empty. Recording the listing
+                // incomplete gives it the same #11139 treatment a partial listing
+                // already gets, so consumers that read a missing row as a departure
+                // (the disposition tracker, dwell, dispatch eligibility) preserve its
+                // rows instead of emitting false `left_queue` observations.
+                for idx in &deadline_skipped {
+                    report.note_listing(*idx, false);
+                }
+                report.note_halts(input.halted, Some(input.halt_causes), input.roots.len());
+                if let Some(observe) = input.on_listed {
+                    observe(report);
+                }
             },
         );
         // An offer the tick did not claim failed a gate or found no slot:
@@ -1100,20 +1089,7 @@ impl StepDriver {
             budget: result.budget,
             stop: Some(result.stop.as_str()),
         });
-        for (idx, failed, listing, held) in &notes {
-            note_listing(&mut report, *idx, failed.as_ref(), *listing, *held);
-        }
-        // #15182: a repo the gather deadline skipped was never listed this
-        // tick — its ready queue is unread, not empty. Recording the listing
-        // incomplete gives it the same #11139 treatment a partial listing
-        // already gets, so consumers that read a missing row as a departure
-        // (the disposition tracker, dwell, dispatch eligibility) preserve its
-        // rows instead of emitting false `left_queue` observations.
-        for idx in &deadline_skipped {
-            report.note_listing(*idx, false);
-        }
         report.occupancy = Some(total + report.dispatched);
-        report.note_halts(input.halted, Some(input.halt_causes), input.roots.len());
         if !result.passes.is_empty() {
             log::info!(
                 "work_finder: step tick: {} draw(s), {} spawned of {} slot(s), stopped {}, \

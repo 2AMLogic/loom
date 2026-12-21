@@ -215,19 +215,69 @@ pub fn publish_tick(
     (completed_at, completed)
 }
 
-/// Export the queue gauges of a tick whose listings are weighed but whose
-/// draws have not run (#14560). The spawn phase (claims, containment,
-/// launches) ran 127–354 s on the fleet, and the count was known before it
-/// started; publishing it then keeps the count's source age off the spawn's
-/// critical path. Only the queue gauges go out
-/// ([`crate::observability::ops::queue::record_listed_queue`]): the tick
-/// span, the summary `health` reads and the per-issue records still wait for
-/// the completion. Rows no draw has reached are exported as the distinct
-/// `undrawn` reason. Returns the envelope's timestamp, or `None` when
-/// nothing was exported.
-pub fn publish_listed_queue(report: &TickReport) -> Option<chrono::DateTime<chrono::Utc>> {
-    let at = chrono::Utc::now();
-    crate::observability::ops::queue::record_listed_queue(report, at).then_some(at)
+/// Fleet reads raw gauges in one-minute UTC buckets. Its `anyLast` aggregate
+/// can take either of two inserts in one bucket, regardless of source time.
+/// Keep the listing until its minute closes. A quick draw cancels it, while a
+/// slow draw can export the observation before dispatch returns.
+pub struct PendingListedQueue {
+    cancel: std::sync::mpsc::Sender<()>,
+    publication: std::thread::JoinHandle<Option<chrono::DateTime<chrono::Utc>>>,
+}
+
+impl PendingListedQueue {
+    /// Capture the queue at `at`. A minute that already contains this
+    /// process's previous completion belongs to that completion as well.
+    pub fn start(report: &TickReport, at: chrono::DateTime<chrono::Utc>) -> Option<Self> {
+        use chrono::{DateTime, Utc};
+        use std::sync::mpsc;
+
+        let sink = crate::observability::ops::global_ops_sink()?;
+        let minute = at.timestamp().div_euclid(60);
+        if last_tick_slot()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|last| last.at.timestamp().div_euclid(60) >= minute)
+        {
+            return None;
+        }
+        let next_minute = DateTime::from_timestamp((minute + 1) * 60, 0)?;
+        let points = crate::observability::ops::queue::listed_points(report);
+        let (cancel, draw) = mpsc::channel();
+        // The synchronous draw can block the runtime thread on a claim.
+        // This timer can still deliver, and dropping the sender wakes it on
+        // normal completion or unwind. Failure to spawn only costs telemetry.
+        let publication = std::thread::Builder::new()
+            .name("loom-listed-queue".into())
+            .spawn(move || loop {
+                let remaining = (next_minute - Utc::now()).to_std().unwrap_or_default();
+                if draw.recv_timeout(remaining) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    return None;
+                }
+                if Utc::now() >= next_minute {
+                    sink.emit_metrics_over(points, None, at);
+                    return Some(at);
+                }
+            })
+            .inspect_err(|e| {
+                log::warn!("work_finder: could not start queue publication timer: {e}")
+            })
+            .ok()?;
+        Some(Self {
+            cancel,
+            publication,
+        })
+    }
+
+    /// Cancel an open minute, or join an export already in progress, before
+    /// taking the completion timestamp. The log gets only an exported stamp.
+    pub fn finish(self) -> Option<chrono::DateTime<chrono::Utc>> {
+        drop(self.cancel);
+        self.publication.join().unwrap_or_else(|_| {
+            log::warn!("work_finder: listed queue publisher panicked");
+            None
+        })
+    }
 }
 
 #[cfg(test)]
@@ -256,7 +306,7 @@ mod tests {
     #[test]
     #[serial(work_finder_last_tick)]
     fn the_listed_batch_counts_the_undrawn_pool_as_ready_and_leaves_the_summary_slot() {
-        use crate::observability::ops::capture::{capture, without_global_sink};
+        use crate::observability::ops::{capture::without_global_sink, queue::listed_points};
         use crate::telemetry::ops::MetricValue;
         use crate::types::QueueDisposition;
         use crate::work_finder::ready_queue::TickQueueRow;
@@ -287,12 +337,12 @@ mod tests {
             row(4, Some(QueueDisposition::WorkspaceHalted)),
             row(5, Some(QueueDisposition::HostConstraint)),
         ];
-        assert_eq!(without_global_sink(|| publish_listed_queue(&report)), None);
-        let (at, captured) = capture(|| publish_listed_queue(&report));
+        assert!(without_global_sink(|| PendingListedQueue::start(&report, chrono::Utc::now()))
+            .is_none());
+        let points = listed_points(&report);
         assert!(last_tick_summary().is_none(), "no completed tick was published");
 
-        let issues: Vec<_> = captured
-            .metrics
+        let issues: Vec<_> = points
             .iter()
             .filter(|p| p.name == crate::telemetry::ops::MetricName::QueueIssues)
             .collect();
@@ -309,13 +359,11 @@ mod tests {
         };
         assert_eq!(count("deferred_capacity"), 1, "only the writer hold; undrawn is not capacity");
         assert_eq!(count("undrawn"), 2);
-        assert!(at.is_some(), "a captured batch is a publication");
         assert_eq!(count("workspace_halted"), 1);
         assert_eq!(count("host_constraint"), 1);
         assert_eq!(count("dispatched"), 0);
         let named = |name: crate::telemetry::ops::MetricName| -> i64 {
-            captured
-                .metrics
+            points
                 .iter()
                 .filter(|p| p.name == name)
                 .map(|p| match p.value {
@@ -328,12 +376,10 @@ mod tests {
         assert_eq!(named(crate::telemetry::ops::MetricName::QueueListingFailedRepos), 0);
         assert_eq!(named(crate::telemetry::ops::MetricName::QueueSeen), 5);
         assert!(
-            !captured
-                .metrics
+            !points
                 .iter()
                 .any(|p| p.name == crate::telemetry::ops::MetricName::QueueHostShard),
             "no plan at the listed seam, so no shard point"
         );
-        assert!(at.unwrap() <= chrono::Utc::now());
     }
 }

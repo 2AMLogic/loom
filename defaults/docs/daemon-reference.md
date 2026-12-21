@@ -7844,12 +7844,11 @@ kept the gate closed past the jitter deadline (#14560).
 
 Every completed tick also logs `work_finder: tick N complete … pre_span_ms=
 reclaim_ms= reclaim_ran= cpu_fallback_ms= span_ms= publish_ms= listed_at=`
-(#14562, #14591, #14560). `listed_at` is the clock of the `loom.queue.*` batch
-the tick exported when its listings were weighed, before its first spawn; it
-pairs that batch with this line, and `completed_at` pairs the completion batch
-and the tick span. A long `span_ms` with a `listed_at` close to
-`span_started_at` is a slow spawn phase: the count was fresh while the spawns
-ran. The second batch makes no forge call.
+(#14562, #14591, #14560). `completed_at` identifies the queue gauges and
+span for the completed tick. When a draw continues past the UTC minute in
+which its listings were weighed, an earlier queue batch can also go out.
+`listed_at` gives that batch's original observation time. `listed_at=none`
+means the tick exported only its completion batch or had no OTLP sink.
 
 ### Per-agent scope MemoryMax (#11094, #12246, #16271)
 

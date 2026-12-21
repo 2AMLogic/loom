@@ -333,7 +333,7 @@ fn fleet_capacity_tick(case: FleetCapacityCase) -> (TickReport, HeartbeatRequest
 fn fleet_capacity_tick_observed(
     case: FleetCapacityCase,
     claim_delay: Duration,
-    on_listed: Option<&(dyn Fn(TickReport) + Sync)>,
+    on_listed: Option<&(dyn Fn(&TickReport) + Sync)>,
 ) -> ((TickReport, HeartbeatRequest, [String; 2]), Option<Instant>) {
     use crate::fleet_dispatch::{proto, test_server::TestServer, worker};
 
@@ -678,24 +678,18 @@ fn fleet_role_capacity_advertises_champion_for_a_healthy_workspace() {
 /// while the spawns run; the completion report still carries the draws.
 #[test]
 #[serial_test::serial]
-fn the_queue_count_is_published_before_the_first_spawn() {
-    use crate::observability::ops::capture::capture;
-    use crate::telemetry::ops::MetricValue;
-
+fn the_queue_snapshot_is_captured_before_the_first_spawn() {
     let listed = std::sync::Mutex::new(None);
     let claim_delay = Duration::from_millis(300);
     let started = Instant::now();
-    let (((report, _, _), first_claim), captured) = capture(|| {
-        fleet_capacity_tick_observed(
-            FleetCapacityCase::default(),
-            claim_delay,
-            Some(&|pre_draw: TickReport| {
-                let at = Instant::now();
-                crate::work_finder::publish_listed_queue(&pre_draw);
-                *listed.lock().unwrap() = Some((pre_draw, at));
-            }),
-        )
-    });
+    let ((report, _, _), first_claim) = fleet_capacity_tick_observed(
+        FleetCapacityCase::default(),
+        claim_delay,
+        Some(&|pre_draw: &TickReport| {
+            let at = Instant::now();
+            *listed.lock().unwrap() = Some((pre_draw.clone(), at));
+        }),
+    );
     let returned = Instant::now();
     let (pre_draw, listed_at) = listed
         .into_inner()
@@ -708,7 +702,7 @@ fn the_queue_count_is_published_before_the_first_spawn() {
         returned >= first_claim + 2 * claim_delay,
         "two serial claims of {claim_delay:?} each ran inside the tick"
     );
-    // The correction: the count left before the first of them.
+    // The captured source time precedes the first claim.
     assert!(
         listed_at < first_claim,
         "listed at +{:?}, first spawn at +{:?}",
@@ -724,42 +718,21 @@ fn the_queue_count_is_published_before_the_first_spawn() {
     assert_eq!(pre_draw.listing_incomplete, report.listing_incomplete);
     assert_eq!((pre_draw.halted, pre_draw.seen), (report.halted, report.seen));
     assert_eq!(pre_draw.queue.len(), 2, "one merge per fixture repo");
+    let listed_points = crate::observability::ops::queue::listed_points(&pre_draw);
+    for (reason, count) in [("undrawn", 2), ("deferred_capacity", 0)] {
+        assert!(
+            listed_points.iter().any(|point| {
+                point.name == MetricName::QueueIssues
+                    && point.labels["reason"] == reason
+                    && point.value == crate::telemetry::ops::MetricValue::Int(count)
+            }),
+            "free slots at listing: {reason}={count}"
+        );
+    }
     assert!(
         report.queue.iter().all(|row| row.disposition.is_some()),
         "the completion report carries the draws' answers"
     );
-
-    // The gauges the loop's hook exports from it: one full aligned batch,
-    // the pool counted ready, stamped before the captain heard a claim.
-    let issues: Vec<_> = captured
-        .metrics
-        .iter()
-        .filter(|point| point.name == MetricName::QueueIssues)
-        .collect();
-    assert_eq!(issues.len(), crate::types::QueueDisposition::ALL.len() + 1);
-    let count = |reason: &str| -> i64 {
-        issues
-            .iter()
-            .filter(|point| point.labels.get("reason") == Some(&reason.to_string()))
-            .map(|point| match point.value {
-                MetricValue::Int(v) => v,
-                MetricValue::Double(_) => panic!("a count"),
-            })
-            .sum()
-    };
-    assert_eq!(count("deferred_capacity"), 0, "a free slot is not capacity pressure");
-    assert_eq!(count("undrawn"), 2, "the undrawn pool reads as ready");
-    assert_eq!(count("dispatched"), 0);
-    for name in [
-        MetricName::QueueListingFailedRepos,
-        MetricName::QueueListingIncompleteRepos,
-        MetricName::QueueSeen,
-    ] {
-        assert!(
-            captured.metrics.iter().any(|point| point.name == name),
-            "{name:?} rides the listed batch, so the listing quality shares its clock"
-        );
-    }
 }
 
 #[test]

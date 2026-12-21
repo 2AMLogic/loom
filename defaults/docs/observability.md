@@ -1180,11 +1180,12 @@ ride the `loom.queue.*` span attributes:
   `loom.queue.listing_failed_repos` and `loom.queue.listing_incomplete_repos`
   (#11139, a partial listing). These use the labels already on the
   allowlist, so no gateway change is needed. They never carry an issue number
-  or a repo. Since #14560 the batch goes out twice per tick. The first
-  publishes the pool as listed before any spawn, with undrawn rows counted as
-  `reason=undrawn`. Completion updates the same series with the drawn
-  dispositions and resets `undrawn` to zero. The local completion line's
-  `listed_at` and `completed_at` identify the two batches.
+  or a repo. A slow draw can also publish the pre-spawn pool, with
+  `reason=undrawn` for rows awaiting their first draw. The publisher waits
+  for the listing's UTC minute to close. A completion in that minute takes
+  precedence, so Fleet reads a single set of dispositions for the tick in
+  its 60-second bucket. The completion line records `listed_at` when the
+  early batch went out (#14560).
 
 ### Which host and runtime ran a role tick? (#12342)
 
