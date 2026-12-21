@@ -102,6 +102,7 @@
 //! its role's timeout, and the reaper kills a step past it ([`timeout`]);
 //! its end emits the role tick's capture ([`capture`]).
 
+use super::lease_step::LeaseWrite;
 use super::*;
 use crate::forge_merge_queue::status_route::{self, HOST_BROKER_CONTAINMENT_NOTE};
 use crate::observability::ops::dispatch_step::{self, StepDispatch};
@@ -262,6 +263,11 @@ pub struct StepRefusal {
     /// facts the spawn records as a route hold. `None` for every other
     /// refusal.
     pub writer_limit: Option<Box<crate::writer_limit::WriterLimited>>,
+    /// GitHub's content-creation block behind a `content_creation_blocked`
+    /// refusal (#17575): the handoff the claim child emitted (or the lease
+    /// comment's own stderr, for a Builder step), so `give_back` tells the
+    /// captain, which holds the fleet. `None` for every other refusal.
+    pub content_block: Option<Box<crate::writer_limit::ContentBlock>>,
     /// The runtime reported no usable seat. The captain and the local draw
     /// both use this signal to back off after a launch refusal.
     pub(crate) seat_unavailable: bool,
@@ -281,10 +287,26 @@ impl StepRefusal {
             captain: None,
             hold_secs: None,
             writer_limit: None,
+            content_block: None,
             seat_unavailable: false,
             ci_gate: None,
             escalation: None,
         }
+    }
+
+    /// #17575: GitHub refused the lease comment as content creation
+    /// (`block`): no claim taken, and the captain is told, so every host
+    /// stands down until the block lifts.
+    pub(crate) fn content_block(block: crate::writer_limit::ContentBlock) -> Self {
+        let mut refusal = Self::new(
+            crate::writer_limit::CONTENT_BLOCK_OUTCOME,
+            format!(
+                "GitHub blocked content creation ({}) — no claim taken; the captain holds the fleet",
+                block.stage.as_str()
+            ),
+        );
+        refusal.content_block = Some(Box::new(block));
+        refusal
     }
 
     /// #16802: the refusal of a draw this escalation pinned to Codex.
@@ -340,7 +362,9 @@ pub(crate) fn captain_claim(
 }
 
 /// Give a granted claim back: tell the server why the step did not run, and
-/// name the assignment on the refusal's span (#12450).
+/// name the assignment on the refusal's span (#12450). A content-creation
+/// block (#17575) rides the same call as its own token, with the refusal's
+/// `Retry-After` when it named one: the captain holds every host's claim.
 pub(crate) fn give_back(
     grant: Option<&crate::fleet_dispatch::worker::Grant>,
     mut refusal: StepRefusal,
@@ -351,7 +375,14 @@ pub(crate) fn give_back(
         } else {
             refusal.reason
         };
-        crate::fleet_dispatch::worker::refuse(grant, reason);
+        crate::fleet_dispatch::worker::refuse_with_retry(
+            grant,
+            reason,
+            refusal
+                .content_block
+                .as_deref()
+                .and_then(|b| b.retry_after_s),
+        );
         refusal.assignment_id = Some(grant.assignment_id.as_str().into());
     }
     refusal
@@ -837,47 +868,57 @@ impl SweepRegistry {
         let episode_start = Utc::now();
         self.flip_label_to_building(item)
             .map_err(|e| StepRefusal::new("label_flip_failed", format!("{e:#}")))?;
-        let wrote = self.write_lease_comment_for(item, sweep_id, Some(StepRole::Builder));
+        let comment = self.write_lease_comment_for(item, sweep_id, Some(StepRole::Builder));
         self.note_label_flip(item);
-        let (loss, refusal) = if !wrote {
-            (
+        let wrote = comment == LeaseWrite::Written;
+        let (loss, refusal) = match comment {
+            LeaseWrite::Written => {
+                match self.resolve_lease_order_strict(item, sweep_id, episode_start) {
+                    LeaseOrderDecision::Proceed => return Ok(()),
+                    LeaseOrderDecision::Unverified => (
+                        Loss::Unverified,
+                        StepRefusal::new(
+                            "claim_unverified",
+                            "the lease order could not be read back",
+                        ),
+                    ),
+                    LeaseOrderDecision::Yield {
+                        earliest_host,
+                        earliest_sweep_id,
+                    } => {
+                        let detail = format!(
+                            "a peer's earlier lease holds it ({earliest_host} {earliest_sweep_id})"
+                        );
+                        (
+                            Loss::Peer {
+                                host: earliest_host,
+                                sweep: earliest_sweep_id,
+                            },
+                            StepRefusal::new("claim_lost", detail),
+                        )
+                    }
+                    // Not produced in the strict mode; a refusal is the safe reading.
+                    LeaseOrderDecision::YieldToLeaselessClaim { .. } => (
+                        Loss::Peer {
+                            host: "leaseless".to_string(),
+                            sweep: "leaseless".to_string(),
+                        },
+                        StepRefusal::new("claim_lost", "a leaseless claim holds it"),
+                    ),
+                }
+            }
+            // #17575: GitHub refused the write as content creation: no claim
+            // is taken, and the refusal tells the captain, which holds the fleet.
+            LeaseWrite::ContentBlocked(block) => {
+                (Loss::Unverified, StepRefusal::content_block(block))
+            }
+            LeaseWrite::Failed => (
                 Loss::Unverified,
                 StepRefusal::new(
                     "claim_unverified",
                     "the Builder lease comment could not be written",
                 ),
-            )
-        } else {
-            match self.resolve_lease_order_strict(item, sweep_id, episode_start) {
-                LeaseOrderDecision::Proceed => return Ok(()),
-                LeaseOrderDecision::Unverified => (
-                    Loss::Unverified,
-                    StepRefusal::new("claim_unverified", "the lease order could not be read back"),
-                ),
-                LeaseOrderDecision::Yield {
-                    earliest_host,
-                    earliest_sweep_id,
-                } => {
-                    let detail = format!(
-                        "a peer's earlier lease holds it ({earliest_host} {earliest_sweep_id})"
-                    );
-                    (
-                        Loss::Peer {
-                            host: earliest_host,
-                            sweep: earliest_sweep_id,
-                        },
-                        StepRefusal::new("claim_lost", detail),
-                    )
-                }
-                // Not produced in the strict mode; a refusal is the safe reading.
-                LeaseOrderDecision::YieldToLeaselessClaim { .. } => (
-                    Loss::Peer {
-                        host: "leaseless".to_string(),
-                        sweep: "leaseless".to_string(),
-                    },
-                    StepRefusal::new("claim_lost", "a leaseless claim holds it"),
-                ),
-            }
+            ),
         };
         Err(self.roll_back_builder_claim(item, sweep_id, wrote, &loss, episode_start, refusal))
     }

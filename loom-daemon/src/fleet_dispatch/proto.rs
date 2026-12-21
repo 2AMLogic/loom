@@ -24,6 +24,12 @@
 //! `403` caller not in the roster or `host_id` not the caller's, `404`/`405`
 //! wrong route, `411`/`413` body length, `503` identity backend unavailable.
 //!
+//! A `refuse` whose token is `content_creation_blocked` (#17575) also arms
+//! the captain's fleet-wide hold on content-creating writes
+//! ([`super::write_hold`]): every host's claim is then refused
+//! [`RefusalReason::WriteHeld`] until the hold ends and one probe write
+//! lands.
+//!
 //! Readers are tolerant: unknown fields are ignored, so a later phase can add
 //! fields without breaking an older peer. `step` travels as the step wire
 //! name ([`crate::step_role::StepRole::as_str`]) in a plain string so a live
@@ -104,6 +110,9 @@ pub const REFUSE_REASONS: &[&str] = &[
     crate::step_dispatch::doctor_grant::REASON_GONE,
     crate::step_dispatch::doctor_grant::REASON_ROUTING,
     "writer_rate_limited",
+    // #17575: GitHub refused the lease comment as content creation; the
+    // captain holds every host's claim on it.
+    crate::writer_limit::CONTENT_BLOCK_OUTCOME,
     "roll_paused",
     "spawn_failed",
     "label_flip_failed",
@@ -300,6 +309,13 @@ pub enum RefusalReason {
     /// it had ended. A worker that predates it reads it as [`Self::Other`]
     /// and still refuses.
     Unchanged,
+    /// The fleet-wide hold on content-creating writes stands (#17575): a
+    /// host saw GitHub's content-creation block, so every claim that would
+    /// begin with a lease comment waits, whoever asks. `retry_after_s` is the
+    /// hold's remaining time (or the short wait while the one probe write is
+    /// in flight). A worker that predates it reads it as [`Self::Other`]
+    /// and still refuses.
+    WriteHeld,
     /// A reason this build does not know (a newer server). Never sent by
     /// this server.
     #[serde(other)]
@@ -317,6 +333,7 @@ impl RefusalReason {
             Self::Cap => "cap",
             Self::Cooldown => "cooldown",
             Self::Unchanged => "unchanged",
+            Self::WriteHeld => "write_held",
             Self::Other => "other",
         }
     }
@@ -418,6 +435,12 @@ pub struct RefuseRequest {
     pub host_id: String,
     pub assignment_id: String,
     pub reason: String,
+    /// A `content_creation_blocked` refusal's `Retry-After` seconds, when
+    /// GitHub named one (#17575): the captain's hold lasts that long, else
+    /// its configured default. Absent from an older worker and on every
+    /// other reason; an older captain ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_s: Option<u64>,
 }
 
 /// `POST /v1/release`: the step ended. `outcome` is the step's outcome class
@@ -924,11 +947,51 @@ mod tests {
             RefusalReason::Cap,
             RefusalReason::Cooldown,
             RefusalReason::Unchanged,
+            RefusalReason::WriteHeld,
         ] {
             assert_eq!(serde_json::to_value(r).unwrap(), json!(r.as_str()));
         }
         let r: RefusalReason = serde_json::from_value(json!("queue_full")).unwrap();
         assert_eq!(r, RefusalReason::Other);
+    }
+
+    /// #17575: a content-creation block rides `/v1/refuse` as its own
+    /// counted token, with the refusal's `Retry-After` when it named one.
+    /// `retry_after_s` is additive both ways: an old worker's request omits
+    /// it, a new one's round-trips, and an old captain reads either.
+    #[test]
+    fn a_content_block_refusal_is_counted_and_its_retry_after_is_optional() {
+        assert!(REFUSE_REASONS.contains(&crate::writer_limit::CONTENT_BLOCK_OUTCOME));
+        let old = json!({"host_id": "h", "assignment_id": "a-1", "reason": "claim_lost"});
+        let req: RefuseRequest = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(req.retry_after_s, None);
+        assert_eq!(serde_json::to_value(&req).unwrap(), old);
+        let new = RefuseRequest {
+            host_id: "h".into(),
+            assignment_id: "a-1".into(),
+            reason: crate::writer_limit::CONTENT_BLOCK_OUTCOME.into(),
+            retry_after_s: Some(120),
+        };
+        let wire = serde_json::to_value(&new).unwrap();
+        assert_eq!(
+            wire,
+            json!({"host_id": "h", "assignment_id": "a-1",
+                   "reason": "content_creation_blocked", "retry_after_s": 120})
+        );
+        assert_eq!(serde_json::from_value::<RefuseRequest>(wire.clone()).unwrap(), new);
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct OldCaptainRefuse {
+            host_id: String,
+            assignment_id: String,
+            reason: String,
+        }
+        assert_eq!(
+            serde_json::from_value::<OldCaptainRefuse>(wire)
+                .unwrap()
+                .reason,
+            "content_creation_blocked"
+        );
     }
 
     /// #12873: `LiveStep.started_at` is additive in both directions. An old

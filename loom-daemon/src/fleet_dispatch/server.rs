@@ -26,6 +26,12 @@
 //! and flushes counters on [`Options::sweep_interval`], and reloads the
 //! roster from its [`RosterSource`] on [`Options::roster_reload`], keeping the
 //! last good roster when a reload fails.
+//!
+//! The fleet-wide write hold ([`super::write_hold`], #17575) is soft state
+//! too, beside the table: a `refuse` whose token is `content_creation_blocked`
+//! arms it, and while it stands every `claim` is refused `write_held` and
+//! `next` answers empty — until its time passes, one claim goes through as
+//! the probe, and that probe's `refuse` or `release` ends it.
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -57,8 +63,11 @@ use super::proto::{
 };
 use super::queue::{Queue, DEFAULT_REFRESH_SECS};
 use super::roster::{Roster, RosterSource};
-use super::table::{ClaimDecision, ExpiredAssignment, Inputs, Mono, Policy, RefuseOutcome, Table};
+use super::table::{
+    ClaimDecision, ExpiredAssignment, Inputs, Mono, Policy, RefuseOutcome, RowState, Table,
+};
 use super::telemetry::{self, Call, Counters, HoldFacts};
+use super::write_hold::{self, WriteHold};
 use crate::step_role::StepRole;
 use crate::telemetry::ops::MetricPoint;
 use crate::tokens_pool::health::{CodexAccountHold, CodexQuotaRelease};
@@ -198,6 +207,10 @@ pub struct Server<I: Identity> {
     /// pool (#16596). `None` on a server built without one: no account can
     /// be confirmed, so every key-mark report is refused (fail closed).
     account_registry: Option<AccountRegistry>,
+    /// The fleet-wide hold on content-creating writes (#17575): armed by the
+    /// first host GitHub's content-creation block refuses, gating every
+    /// claim until one probe write lands. Soft state like the rest.
+    write_hold: Mutex<WriteHold>,
 }
 
 /// Answers whether a pool account is registered, from names alone.
@@ -251,7 +264,18 @@ impl<I: Identity> Server<I> {
             token_refresh_slot: tokio::sync::Mutex::new(TokenRefreshSlot::default()),
             key_marks: Mutex::new(Exchange::new()),
             account_registry: None,
+            write_hold: Mutex::new(WriteHold::new(write_hold::DEFAULT_HOLD)),
         }
+    }
+
+    /// The default length of the fleet-wide write hold (#17575,
+    /// `fleet-dispatch serve --write-hold-secs`): how long every host's
+    /// claim waits after a content-creation block whose refusal named no
+    /// `Retry-After`. Clamped to [`write_hold::MAX_HOLD`].
+    #[must_use]
+    pub fn with_write_hold(mut self, default_hold: Duration) -> Self {
+        self.write_hold = Mutex::new(WriteHold::new(default_hold));
+        self
     }
 
     /// Accept key-mark reports only for accounts registered in the API-key
@@ -614,6 +638,50 @@ impl<I: Identity> Server<I> {
             ..Call::default()
         };
         telemetry::emit_call(&call, chrono::Utc::now(), self.next_seq());
+        // #17575: a probe claim whose row expired answered like a release.
+        let now = self.clock.now();
+        let event = self
+            .write_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expired(now, row);
+        if let Some(event) = event {
+            self.report_write_hold(&event);
+        }
+    }
+
+    /// The captain's span for one transition of the write hold (#17575):
+    /// endpoint `write-hold`, the reason naming the transition, the host
+    /// whose call made it, and how long the hold lasts or stood.
+    fn report_write_hold(&self, event: &write_hold::Event) {
+        if event.reason == write_hold::CAUSE {
+            log::warn!(
+                "fleet-dispatch: write hold armed by {}'s content-creation block; every claim \
+                 waits {}s",
+                event.host,
+                event.retry_after_s.unwrap_or(0)
+            );
+        } else {
+            log::info!(
+                "fleet-dispatch: write hold {} ({}, {}ms)",
+                event.reason,
+                event.host,
+                event.hold_ms
+            );
+        }
+        let call = Call {
+            host: Some(event.host.clone()),
+            endpoint: telemetry::WRITE_HOLD_ENDPOINT.to_string(),
+            status: 0,
+            result: super::client::RESULT_OK,
+            reason: Some(event.reason.to_string()),
+            server_epoch: self.epoch.clone(),
+            assignment_id: event.assignment_id.clone(),
+            hold_ms: Some(event.hold_ms),
+            retry_after_s: event.retry_after_s,
+            ..Call::default()
+        };
+        telemetry::emit_call(&call, chrono::Utc::now(), self.next_seq());
     }
 
     /// Expire due rows, then flush the counters and the table's gauges
@@ -776,7 +844,39 @@ impl<I: Identity> Server<I> {
         let req: ClaimRequest = self.parse(host, body)?;
         call.item = Some((req.repo.clone(), req.item, req.step.clone()));
         let inputs = Inputs::from_wire(req.kind.as_deref(), req.fingerprint.as_ref());
+        let mut hold_event = None;
         let decision = self.with_table(|t, now, counters| {
+            // #17575: the fleet-wide write hold gates every claim before the
+            // item's own policy, since a claim begins with the lease comment.
+            // The host's own re-claim of its live grant renews it and passes.
+            // It is assumed to write nothing; a host restarted mid-step would
+            // write one fresh lease comment through (one writer, TTL-bounded).
+            let renews_own = t.row(&req.repo, req.item).is_some_and(|row| {
+                row.host.as_deref() == Some(host)
+                    && row.state != RowState::Held
+                    && row.step == req.step
+            });
+            let mut hold = self
+                .write_hold
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (gate, lapsed) = hold.gate(now);
+            hold_event = lapsed;
+            if !renews_own {
+                if let write_hold::Gate::Held { retry_after_s }
+                | write_hold::Gate::Wait { retry_after_s } = gate
+                {
+                    counters.claim_refused(RefusalReason::WriteHeld);
+                    call.reason = Some(RefusalReason::WriteHeld.as_str().to_string());
+                    call.retry_after_s = Some(retry_after_s);
+                    return ClaimDecision::Refused {
+                        reason: RefusalReason::WriteHeld,
+                        held_by: None,
+                        holder_assignment_id: None,
+                        retry_after_s,
+                    };
+                }
+            }
             let (mut d, cooled) =
                 t.claim_with_inputs(now, host, &req.repo, req.item, &req.step, inputs.as_ref());
             if let ClaimDecision::Refused { reason, .. } = &mut d {
@@ -807,8 +907,20 @@ impl<I: Identity> Server<I> {
             if step_is_merge(&req.step) {
                 call.merge_slot_holder = Some(slot_holder(t, &req.repo));
             }
+            // The claim the gate offered as the probe, once granted: every
+            // other claim now waits for its lease comment's answer.
+            if !renews_own {
+                if let (write_hold::Gate::Probe, ClaimDecision::Granted { assignment_id, .. }) =
+                    (&gate, &d)
+                {
+                    hold_event = Some(hold.probe_started(now, host, assignment_id));
+                }
+            }
             d
         });
+        if let Some(event) = hold_event {
+            self.report_write_hold(&event);
+        }
         let response = match decision {
             ClaimDecision::Granted {
                 assignment_id,
@@ -845,7 +957,9 @@ impl<I: Identity> Server<I> {
     /// §7.4). An item that already has a row, a role outside the host's
     /// `roles_ok`, or a refused claim (hold, cooldown, merge serialisation)
     /// is skipped; the grace window answers empty. An empty list is an
-    /// answer, never an error.
+    /// answer, never an error. The fleet-wide write hold (#17575) answers
+    /// empty while it stands or a probe is in flight, and offers at most one
+    /// item as the probe once its time passed.
     fn next(&self, host: &str, body: &[u8], call: &mut Call) -> Result<Reply, Reply> {
         let req: NextRequest = self.parse(host, body)?;
         let (mut by_repo, age) = {
@@ -864,8 +978,26 @@ impl<I: Identity> Server<I> {
             (by_repo, queue.age(self.clock.now()))
         };
         let slots = usize::try_from(req.free_slots).unwrap_or(usize::MAX);
+        let mut hold_event = None;
         let assignments = self.with_table(|t, now, counters| {
             let mut out: Vec<Assignment> = Vec::new();
+            let mut hold = self
+                .write_hold
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (gate, lapsed) = hold.gate(now);
+            hold_event = lapsed;
+            let probe = match gate {
+                write_hold::Gate::Open => false,
+                write_hold::Gate::Probe => true,
+                write_hold::Gate::Held { retry_after_s }
+                | write_hold::Gate::Wait { retry_after_s } => {
+                    call.reason = Some(RefusalReason::WriteHeld.as_str().to_string());
+                    call.retry_after_s = Some(retry_after_s);
+                    return out;
+                }
+            };
+            let slots = if probe { slots.min(1) } else { slots };
             'rounds: while out.len() < slots {
                 let mut progressed = false;
                 for entries in &mut by_repo {
@@ -908,14 +1040,24 @@ impl<I: Identity> Server<I> {
                     break;
                 }
             }
+            if probe {
+                if let Some(a) = out.first() {
+                    hold_event = Some(hold.probe_started(now, host, &a.assignment_id));
+                }
+            }
             out
         });
+        if let Some(event) = hold_event {
+            self.report_write_hold(&event);
+        }
         call.result = if assignments.is_empty() {
             "ok"
         } else {
             "granted"
         };
-        call.reason = assignments.is_empty().then(|| "empty".to_string());
+        if call.reason.is_none() {
+            call.reason = assignments.is_empty().then(|| "empty".to_string());
+        }
         Ok(self.ok(&NextResponse {
             server_epoch: self.epoch.clone(),
             queue_age_s: age.map(|a| a.as_secs()),
@@ -923,10 +1065,16 @@ impl<I: Identity> Server<I> {
         }))
     }
 
+    /// `host`'s granted step refused (`reason` is its token). A
+    /// `content_creation_blocked` refusal (#17575) also arms or re-arms the
+    /// fleet-wide write hold, and is not a tombstone: the item did not fail,
+    /// GitHub refused the write.
     fn refuse(&self, host: &str, body: &[u8], call: &mut Call) -> Result<Reply, Reply> {
         let req: RefuseRequest = self.parse(host, body)?;
         call.assignment_id = Some(req.assignment_id.clone());
         call.reason = Some(req.reason.clone());
+        let blocked = req.reason == write_hold::CAUSE;
+        let mut hold_event = None;
         let outcome = self.with_table(|t, now, counters| {
             if let Some(((repo, item), row)) = t.row_by_id(&req.assignment_id) {
                 call.item = Some((repo.clone(), *item, row.step.clone()));
@@ -936,10 +1084,22 @@ impl<I: Identity> Server<I> {
             if outcome == (RefuseOutcome::Held { granted: true }) {
                 counters.claim_lost_after_grant += 1;
             }
+            // #17575: a content-creation block arms or re-arms the fleet-wide
+            // hold whatever the row says; a probe refused for any other
+            // reason still proves its write landed.
+            hold_event = self
+                .write_hold
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .refused(now, host, &req.assignment_id, blocked, req.retry_after_s);
             outcome
         });
+        if let Some(event) = hold_event {
+            self.report_write_hold(&event);
+        }
         if outcome != RefuseOutcome::Unknown
             && req.reason != crate::session_exec::refusal::SEAT_BUSY_REASON
+            && !blocked
         {
             if let Some((repo, item, _)) = &call.item {
                 // An accepted owner's definitive refusal suppresses the candidate
@@ -1098,6 +1258,7 @@ impl<I: Identity> Server<I> {
         let req: ReleaseRequest = self.parse(host, body)?;
         call.assignment_id = Some(req.assignment_id.clone());
         call.reason = Some(req.outcome.clone());
+        let mut hold_event = None;
         let released = self.with_table(|t, now, _| {
             if let Some(((repo, item), row)) = t.row_by_id(&req.assignment_id) {
                 call.item = Some((repo.clone(), *item, row.step.clone()));
@@ -1110,8 +1271,17 @@ impl<I: Identity> Server<I> {
                     call.merge_slot_holder = Some(slot_holder(t, repo));
                 }
             }
+            // #17575: the probe's step ran, so its lease comment landed.
+            hold_event = self
+                .write_hold
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .released(now, host, &req.assignment_id);
             released
         });
+        if let Some(event) = hold_event {
+            self.report_write_hold(&event);
+        }
         Ok(self.ok(&AckResponse {
             server_epoch: self.epoch.clone(),
             known: released.known,

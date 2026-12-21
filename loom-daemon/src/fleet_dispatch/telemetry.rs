@@ -9,6 +9,13 @@
 //! - The same span, with endpoint `expire`, result `expired` and reason
 //!   `lease_expired`, once per assignment row that expires (#12875): the host,
 //!   repo, item, step and assignment id the counter below does not carry.
+//! - The same span, with endpoint `write-hold`, result `ok` and reason
+//!   `content_creation_blocked` (a hold started, extended or re-armed; with
+//!   `hold_ms` its length and `retry_after_s`), `hold_ended` (its time
+//!   passed; the probe claim was admitted) or `probe_ok` / `probe_lost` (the
+//!   probe's write landed, or it never settled; `hold_ms` is then how long
+//!   the hold stood), once per transition of the fleet-wide write hold
+//!   (#17575, [`super::write_hold`]).
 //! - Counters, accumulated and flushed as delta points by the server's sweep
 //!   task: `loom.fleet_dispatch.refusals` by `reason` (claim refusals and
 //!   `refuse` tokens, `kind` = `claim` / `refuse`; `reason` is bounded to the
@@ -72,6 +79,10 @@ pub const EXPIRE_ENDPOINT: &str = "expire";
 /// `loom.fleet_dispatch.endpoint` of the span the captain emits when the
 /// filing slot's holder never unlocked and its TTL ran out (#13918).
 pub const FILING_EXPIRE_ENDPOINT: &str = "filing-expire";
+/// `loom.fleet_dispatch.endpoint` of the span the captain emits on each
+/// transition of the fleet-wide write hold (#17575): its start with its
+/// cause, its end when the probe is admitted, and the probe's outcome.
+pub const WRITE_HOLD_ENDPOINT: &str = "write-hold";
 /// `loom.fleet_dispatch.result` of that span.
 pub const RESULT_EXPIRED: &str = "expired";
 /// `loom.fleet_dispatch.reason` of that span: why the assignment ended.

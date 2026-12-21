@@ -29,14 +29,22 @@
 //!   `loom.dispatch.step` span (`loom.assignment.id`); a refusal further on
 //!   (a pre-check, a forge `claim_lost`) sends [`refuse`] with that refusal's
 //!   token, and the step's end sends [`release`] with its outcome class.
-//! - **refusal** (`held`, `not_eligible`, `cap`, `cooldown`, `unchanged`):
-//!   the step is refused with no forge call at all, a pass for the tick.
+//! - **refusal** (`held`, `not_eligible`, `cap`, `cooldown`, `unchanged`,
+//!   `write_held`): the step is refused with no forge call at all, a pass
+//!   for the tick.
 //! - **`grace`** (the server just started): this one claim takes today's
 //!   path, and it does not count toward fallback.
 //! - **no answer** (unreachable, a timeout, a non-2xx, a malformed body):
 //!   this one claim takes today's path, and the failure counts toward
 //!   fallback ([`fallback`]). A `403` (this host's tailnet node is not
 //!   mapped to its `host_id`) is such a failure, logged at ERROR.
+//!
+//! A **content-creation block** (#17575): when the forge pre-claim's lease
+//! comment is refused because GitHub blocked content creation, the step is
+//! refused `content_creation_blocked` and its [`refuse`] tells the captain,
+//! which holds every host's claim (`write_held`) until the block lifts and
+//! one probe write lands; this host leaves the draw for the rest of the tick
+//! either way.
 //!
 //! A step compared by input (#16722) sends its kind and the fingerprint its
 //! draw computed with the claim, the grant keeps them, and [`release`] sends
@@ -252,6 +260,9 @@ pub fn refusal_token(reason: RefusalReason) -> &'static str {
         // #16722: the item's inputs equal those of the last no-progress run
         // of its kind; no session launches.
         RefusalReason::Unchanged => "skipped_unchanged",
+        // #17575: the fleet-wide hold on content-creating writes stands; no
+        // forge call ran.
+        RefusalReason::WriteHeld => "captain_write_held",
         RefusalReason::Other => "captain_refused",
     }
 }
@@ -576,10 +587,19 @@ impl Epoch for HeartbeatResponse {
 /// The granted step was refused before it ran (a pre-check, or the forge
 /// claim: `reason` is that refusal's token, `claim_lost` included).
 pub fn refuse(grant: &Grant, reason: &str) {
+    refuse_with_retry(grant, reason, None);
+}
+
+/// [`refuse`], carrying `retry_after_s` beside the token: a
+/// `content_creation_blocked` refusal's `Retry-After` (#17575), which the
+/// captain's hold lasts when GitHub named one. Every other refusal sends
+/// none.
+pub fn refuse_with_retry(grant: &Grant, reason: &str, retry_after_s: Option<u64>) {
     let body = RefuseRequest {
         host_id: host_id(),
         assignment_id: grant.assignment_id.clone(),
         reason: reason.to_string(),
+        retry_after_s,
     };
     let facts = CallFacts {
         endpoint: proto::REFUSE_PATH,
