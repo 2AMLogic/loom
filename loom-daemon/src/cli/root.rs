@@ -1093,6 +1093,12 @@ pub enum Commands {
     /// Args live in `super::fleet_dispatch_cmd`.
     FleetDispatch(super::fleet_dispatch_cmd::FleetDispatchArgs),
 
+    /// Captain-managed burst (#17557): `on` starts or extends a time-boxed
+    /// fleet config overlay, `off` ends it, `status` reports it. Run on the
+    /// fleet captain; the store only defines the burst. Args live in
+    /// `super::burst_cmd`.
+    Burst(super::burst_cmd::BurstArgs),
+
     /// Read the resolved effective config (#12591): `get <key>` prints the
     /// value and the tier it came from. Args live in `super::config_get`.
     Config(super::config_get::ConfigArgs),
@@ -2365,6 +2371,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
         Commands::ExpandPrompt(args) => crate::expand_prompt_cli::dispatch(args),
         Commands::FleetConfig(args) => super::fleet_config::dispatch(args),
         Commands::FleetDispatch(args) => args.run().await,
+        Commands::Burst(args) => super::burst_cmd::dispatch(args),
         Commands::Config(args) => super::config_get::dispatch(args),
         Commands::Stats {
             command,

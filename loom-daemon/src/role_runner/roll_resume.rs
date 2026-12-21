@@ -213,18 +213,13 @@ pub(crate) fn launch(
             crate::observability::lifecycle::roll_interruption::set_resumed_from(&resumed_from);
             // The prompt is unused: a resume passes the saved session instead.
             let started_at = begin_role_tick();
-            let outcome = runner.invoke(name, "");
-            record_role_tick(name, &root, &outcome);
+            let invocation = invocation::InvocationOutcome::invoke(&mut runner, name, "");
+            record_role_tick(name, &root, &invocation.outcome);
             // #15920: close the tick's telemetry here, on the thread that ran
             // it — the handle may never be joined — so a resumed run leaves
             // the same `role_tick.outcome` record and usage span a live tick
             // does.
-            let outcome = close_role_tick(
-                &root,
-                name,
-                started_at,
-                invocation::InvocationOutcome::capture(outcome, &runner),
-            );
+            let outcome = close_role_tick(&root, name, started_at, invocation);
             let _ = tx.send(outcome);
         });
     if let Err(e) = spawned {

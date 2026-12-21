@@ -214,6 +214,7 @@ pub mod fetch_headroom;
 pub mod filing_lock;
 pub mod fleet;
 pub mod fleet_alert;
+pub mod fleet_burst;
 pub mod fleet_captain;
 pub mod fleet_curation_broker;
 pub mod fleet_dispatch;

@@ -679,3 +679,62 @@ fn a_resume_refused_before_its_thread_writes_no_outcome_record() {
     assert_eq!(refusal.reason, REASON_ROLE_DISABLED, "{refusal}");
     assert!(tick_records(&root).is_empty(), "no tick ran, so nothing is emitted");
 }
+
+// ------------------------------------------------------------------------
+// The usage a resumed tick owes (#17552)
+// ------------------------------------------------------------------------
+
+/// The roll-resume caller's case, on the fixtures the idle caller's use
+/// (`role_runner/tests/usage_owed.rs`).
+mod usage_owed {
+    use super::*;
+    use crate::role_runner::tests::usage_owed as owed;
+    use crate::telemetry::trace::SpanName;
+
+    /// A resumed tick, through the real launcher (`ScriptRoleInvocationRunner`
+    /// behind a spawn script): its invocation journals the usage it owes
+    /// before its root closes, its own close pass pays with the session's one
+    /// usage span, and the journal retires with nothing for the next daemon
+    /// to mark.
+    #[test]
+    #[serial]
+    fn a_resumed_tick_owes_its_usage_and_its_close_pass_pays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        enabled(&root, r#""judge""#);
+        let _env = owed::stage_backfill_env(tmp.path());
+        // Tracing on, pointed at an exporter nothing listens on.
+        let _enabled =
+            crate::env_test_support::EnvGuard::set(crate::observability::ENABLED_ENV, "true");
+        let _endpoint = crate::env_test_support::EnvGuard::set(
+            crate::observability::ENDPOINT_ENV,
+            "http://127.0.0.1:4318",
+        );
+        let _exporter =
+            crate::env_test_support::EnvGuard::set(crate::observability::EXPORTER_ENV, "otlp");
+        let ws = crate::write_scope_test_support::WritableRoot::register(&root);
+        let transcript = crate::transcript_tokens::claude_projects_dir()
+            .expect("CLAUDE_CONFIG_DIR names the staged projects dir")
+            .join(crate::transcript_tokens::project_slug(&root))
+            .join(format!("{SID}.jsonl"));
+        let script = transcript_spawn_script(&root, &transcript);
+        let in_progress = new_in_progress_guard();
+
+        let launched =
+            launch(&spec(&root, "judge", &script, &ws.gh), &in_progress, Duration::from_secs(60));
+
+        assert_eq!(settled(launched), RoleResumeState::Succeeded);
+        let journal = owed::only_journal(&root);
+        assert!(
+            owed::owed_before_root_closed(&journal, &owed::closed_root(&journal)),
+            "the resumed tick owed its usage before its root closed"
+        );
+        let (attempt, exported) = owed::closed_then_backfilled(&root);
+        let usage = exported.named(&attempt, SpanName::RuntimeUsage);
+        assert_eq!(usage.len(), 1, "one usage span for the one model: {usage:?}");
+        assert_eq!(usage[0].attributes["loom.tokens.input"], "900");
+        assert_eq!(usage[0].attributes["loom.tokens.output"], "120");
+        assert!(exported.missing_reasons(&attempt).is_empty());
+        assert!(wait_for_condition(20_000, || in_progress.lock().unwrap().is_empty()));
+    }
+}

@@ -8,9 +8,11 @@
 //! open: a daemon that stops there leaves a run recovery never looks at, and
 //! backfill retires the journal with no usage record of either kind.
 //!
-//! A caller that runs that close pass itself (the ratification lane's key
-//! sessions) says so with [`note`] before it invokes. The invocation then
-//! journals the debt with
+//! A caller that runs that close pass itself says so with [`note`] before it
+//! invokes: the ratification lane's key sessions, and every ordinary tick —
+//! idle, interval and roll-resume — through the one place those build their
+//! invocation (#17552, `InvocationOutcome::invoke` in `role_runner`). The
+//! invocation then journals the debt with
 //! [`Journal::owe_usage`](crate::telemetry::trace::journal::Journal::owe_usage) before its root closes: the
 //! `usage_missing` span recovery would write, reason `run_interrupted`, as an
 //! open entry this daemon owns. Its life:
@@ -27,6 +29,10 @@
 //!   and two recoveries pay it once.
 //! - **Keeps the journal.** Neither drain-time retirement nor the stale
 //!   quarantine removes a journal that still owes.
+//! - **Owed only where a close pass pays.** That pass reads usage for a
+//!   launched outcome (`RoleTickResult::spawned`) and writes one of the two
+//!   spans for each; an invocation that closes with any other outcome owes
+//!   nothing (#17552), so no live daemon holds a debt it will never pay.
 //!
 //! A journal an earlier daemon wrote holds no such entry and behaves as it
 //! did.

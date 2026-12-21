@@ -204,7 +204,8 @@ const FILING_FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Stderr logger for the one-shot subcommand (the daemon's `setup_logging`
 /// targets its own log file and never runs here). Normal grants and releases
 /// print nothing; a fail-open or a failed unlock warns. `RUST_LOG` overrides.
-fn init_stderr_logger() {
+/// Shared with `burst` (#17557), another one-shot command.
+pub(super) fn init_stderr_logger() {
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
         .try_init();
 }
