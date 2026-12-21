@@ -2,7 +2,7 @@
 //! #13186).
 //!
 //! Finds open PRs that need key reviews: exactly the PRs Champion's
-//! ratification hold would hold ([`ratification::scan`] is `Hold`; one shared
+//! ratification hold would hold ([`ratification::scan_complete`] is `Hold`; one shared
 //! predicate, #13553). Selection is
 //! [`find_candidates`]; [`run_lane`] (step 3, #13345) ties selection, the
 //! step-2 dispatch and marker posting together. The forge is injected
@@ -36,6 +36,22 @@
 //! (`ratification.pr_head`), an instruction pin's commit resolution as
 //! `git.read-objects` (`ratification.pin_commit`) and the target repo's
 //! visibility as `repo.view` (`ratification.repo_private`).
+//!
+//! The PR's record and each page of its formal review history go out as
+//! `gh api --include` (#17244): the facade reads a call's HTTP status and
+//! rate-limit headers only from the status block that flag prints, so each
+//! of those reads is booked measured — charged or failed, never
+//! `unmeasured` — and the caller gets the body alone.
+//!
+//! # What a pass decided (#17492)
+//!
+//! Every open PR a pass's selection decides is one [`Decision`]
+//! ([`find_candidates_decided`]) — the candidate no less than the PR passed
+//! over: the detector's `Clear`, both keys marked, a failed read, the
+//! independence rule. `decide_with_thread` is the one rule a tick and the read-only
+//! status report both apply, and each decision is one
+//! `ratification_lane.select` span ([`decision_span`]) when it changes and at
+//! a refresh, so a `GATE: HOLD` the lane is not working on can be explained.
 //!
 //! # Read class (#15928)
 //!
@@ -98,11 +114,31 @@
 //! Together they narrow a duplicate mint to the window between the post-time
 //! re-read and the post. They do not eliminate it, and no cross-host lock is
 //! claimed.
+//!
+//! # Operator request (#17493)
+//!
+//! A human operator can ask for the keys at a PR's head
+//! ([`super::ratification_request`]): one comment whose first line names the
+//! head, and optionally one key. A current-head request by an operator
+//! selects the PR for the named keys that are still missing there, ahead of
+//! the predicate — a PR no file of which declares ratification-by-merge is
+//! selected too — and the attempt cap does not hold those keys. It lifts
+//! nothing else: a backoff still holds its key, the session that built the
+//! PR is still refused, and the review is still this lane's own. Before the
+//! requested keys' sessions launch the lane posts the request's consumption
+//! record, so a host that reads it next dispatches nothing under the spent
+//! request; the pre-dispatch re-check reads that record with the markers.
+//!
+//! A request can land on any PR, so a PR the predicate passed over has its
+//! thread read once per change of the listing's `updated_at`
+//! ([`PrSource::thread_moved`]) and not between changes: an idle tick still
+//! costs nothing per PR.
 
 use super::ratification_attempts::{self, LaneMemory};
 use crate::champion_hold::ratification::{self, ChangedFile, Comment, Verdict};
 use crate::forge_identity::ReadClass;
 use crate::park_record::blank_block_code;
+use crate::role_runner::ratification_settled::PrAt;
 use regex::Regex;
 use serde_json::Value;
 
@@ -181,27 +217,62 @@ impl Config {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenPr {
     pub number: u64,
-    pub author: String,
+    /// May be absent for a deleted account. Selection uses session identity.
+    pub author: Option<String>,
     pub head_sha: String,
     /// The branch the PR targets (`base.ref`). `None` when the listing shows
     /// none: such a PR is still reviewed, fresh on every tick — it is only
     /// never answered from memory, since its file list is `base..head`
     /// (#15877).
     pub base_ref: Option<String>,
+    /// The listing's `updated_at`: the one signal, read with the listing
+    /// itself, that something was added to the PR's thread — an operator's
+    /// request among it (#17493). `None` when the listing showed none: the
+    /// thread is then read as if it always moved.
+    pub updated_at: Option<String>,
+}
+
+impl OpenPr {
+    pub(crate) fn at<'a>(&'a self, repo: &'a str) -> PrAt<'a> {
+        PrAt {
+            repo,
+            pr: self.number,
+            head_sha: &self.head_sha,
+            base_ref: self.base_ref.as_deref(),
+        }
+    }
 }
 
 /// The forge, injected.
 pub trait PrSource {
     fn open_prs(&self) -> Vec<OpenPr>;
+    /// Fresh head for an operator-requested dispatch. A missing PR or failed
+    /// read never authorizes a launch.
+    fn live_head(&self, pr: u64) -> Result<String, String> {
+        self.open_prs()
+            .into_iter()
+            .find(|p| p.number == pr)
+            .map(|p| p.head_sha)
+            .ok_or_else(|| format!("open PR #{pr} was not found"))
+    }
     /// The PR's change list with head content, as the hold's [`ratification::scan`]
     /// reads it. `Err` when the list itself could not be read (#15864): an
     /// unread list is not an empty one, and [`ratification::scan`] of no
-    /// files is `Clear`. A successfully read empty list is `Ok(vec![])`.
-    fn files(&self, pr: u64, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String>;
+    /// files is `Clear`. The files must match the supplied revision.
+    /// A successfully verified empty list is `Ok(vec![])`.
+    fn files(&self, at: PrAt<'_>, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String>;
     /// The PR's comments by trusted authors only. `Err` when the listing
     /// or any record is unreadable, so incomplete history cannot authorize
     /// a rerun (#14797). A successfully read empty list is `Ok(vec![])`.
     fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String>;
+    /// Whether the PR's thread can have gained an operator's request since
+    /// the source last read its comments (#17493). Asked of a PR the
+    /// predicate passed over, before that read; `false` only when the source
+    /// knows the thread did not move, so such a PR costs no read on an idle
+    /// tick. The default answers `true`: a source that cannot say reads.
+    fn thread_moved(&self, _pr: u64) -> bool {
+        true
+    }
     /// The `owner/name` this source serves, when it knows it: with a PR
     /// number it is the identity a marker's `block=` must name
     /// ([`keys_marked`]).
@@ -212,6 +283,14 @@ pub trait PrSource {
     /// exit status and bounded stderr), when the last [`PrSource::files`] call
     /// recorded one.
     fn read_failure(&self, _pr: u64, _path: &str) -> Option<String> {
+        None
+    }
+    /// What the last [`Self::files`] call for `pr` was answered from when it
+    /// did not read the forge (#15864): `None` when it was read. Selection
+    /// reads an empty list for a settled `Clear` and a settled `Complete`
+    /// alike, so only this tells them apart (#17492). Just
+    /// [`super::ratification_settled::Remembered`] answers `Some`.
+    fn settled(&self, _pr: u64) -> Option<Settled> {
         None
     }
 }
@@ -268,9 +347,147 @@ pub enum Selection {
         head_sha: String,
         /// The keys still missing a current-head marker, EE-first (#14797).
         missing: Vec<Key>,
+        /// The missing keys a standing operator request names at this head
+        /// (#17493): the attempt cap does not hold them. Always a subset of
+        /// `missing`, in the same order.
+        lifted: Vec<Key>,
+        /// The predicate passed the PR over and a request alone selected it
+        /// (#17493): a lifted key the re-check finds no longer lifted has
+        /// no claim left to run. A held PR's missing keys are candidates
+        /// with or without a request.
+        passed_over: bool,
     },
     /// Matches but must not be reviewed; the reason is recorded.
     Refused { pr: u64, reason: String },
+}
+
+/// What selection decided for one open PR (#17492), and why. The gate can
+/// hold for keys at a head the lane passes over, and neither the tick's
+/// counts nor a key span said which PR was passed over or for what reason.
+/// [`Self::token`] and [`Self::reason`] are the bounded values a span
+/// carries; `files` and `why` are for the read-only report and never leave
+/// the process as telemetry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decision {
+    pub pr: u64,
+    /// The head it was decided at.
+    pub head_sha: String,
+    pub outcome: Outcome,
+    /// Answered from what an earlier pass settled, with no forge read
+    /// (#15864); only a [`Outcome::Clear`] or an [`Outcome::Complete`] is.
+    pub settled: bool,
+    /// The files the decision names: those that declare ratification, or
+    /// those whose head content could not be read.
+    pub files: Vec<String>,
+    /// Why an unreadable change list or comment history could not be read.
+    pub why: String,
+}
+
+/// The decision itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Dispatchable keys and the subset whose operator request lifts the cap.
+    Eligible { missing: Vec<Key>, lifted: Vec<Key> },
+    /// All otherwise dispatchable keys have an outstanding reservation.
+    Reserved,
+    /// No changed candidate file declares ratification-by-merge: the hold's
+    /// detector is `Clear`, so nothing here waits on a key.
+    Clear,
+    /// Both keys are marked at this head: nothing is left to dispatch.
+    Complete,
+    /// A read failed, so nothing is selected (fail closed).
+    Unreadable(Unread),
+    /// The lane session is the session that built the PR.
+    Refused { session: String },
+}
+
+/// Which read of a PR failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unread {
+    /// The PR's change list.
+    Files,
+    /// The head content of a candidate file.
+    Content,
+    /// The trusted comment history.
+    Comments,
+    /// Only the check for a request on a detector-clear PR failed.
+    Requests,
+}
+
+impl Unread {
+    /// What the read is, for the status report.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Unread::Files => "change list",
+            Unread::Content => "head content",
+            Unread::Comments | Unread::Requests => "trusted comment history",
+        }
+    }
+}
+
+impl Decision {
+    /// What a pass does with it: the candidate to dispatch, the refusal to
+    /// count, or nothing.
+    #[must_use]
+    fn selection(&self) -> Option<Selection> {
+        match &self.outcome {
+            Outcome::Eligible { missing, lifted } => Some(Selection::Candidate {
+                pr: self.pr,
+                head_sha: self.head_sha.clone(),
+                missing: missing.clone(),
+                lifted: lifted.clone(),
+                passed_over: self.files.is_empty(),
+            }),
+            Outcome::Refused { session } => Some(Selection::Refused {
+                pr: self.pr,
+                reason: format!("lane session {session} is the session that built the PR"),
+            }),
+            Outcome::Clear | Outcome::Complete | Outcome::Reserved | Outcome::Unreadable(_) => None,
+        }
+    }
+
+    /// The decision token of a `ratification_lane.select` span.
+    #[must_use]
+    pub fn token(&self) -> &'static str {
+        match &self.outcome {
+            Outcome::Eligible { .. } => "eligible",
+            Outcome::Reserved => "reserved",
+            Outcome::Clear => "clear",
+            Outcome::Complete => "complete",
+            Outcome::Unreadable(_) => "unreadable",
+            Outcome::Refused { .. } => "refused",
+        }
+    }
+
+    /// What qualifies the token on the span: how a `complete` was reached or
+    /// which read failed. `None` when the decision needs no qualification.
+    #[must_use]
+    pub fn reason(&self) -> Option<&'static str> {
+        match (&self.outcome, self.settled) {
+            (_, true) => Some("settled"),
+            (Outcome::Complete, false) => Some("marked"),
+            (Outcome::Unreadable(Unread::Files), false) => Some("files"),
+            (Outcome::Unreadable(Unread::Content), false) => Some("content"),
+            (Outcome::Unreadable(Unread::Comments), false) => Some("comments"),
+            (Outcome::Refused { .. }, false) => Some("builder_session"),
+            (Outcome::Unreadable(Unread::Requests), false) => Some("request_comments"),
+            (Outcome::Eligible { lifted, .. }, false) if !lifted.is_empty() => {
+                Some("operator_request")
+            }
+            (Outcome::Eligible { .. } | Outcome::Clear | Outcome::Reserved, false) => None,
+        }
+    }
+}
+
+/// What a pass had settled about a PR's files and answered without a forge
+/// read (#15864).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+    /// Nothing at this head declares ratification.
+    Clear,
+    /// Something does, and both keys are marked at this head.
+    Complete,
 }
 
 /// Whether Champion's ratification hold would hold this PR. An unreadable
@@ -280,19 +497,22 @@ pub enum Selection {
 pub fn matches_pr(pr: u64, files: &[ChangedFile], hold: &ratification::Config) -> bool {
     !matches!(
         match_state(pr, "", files, hold, &|_| None),
-        MatchState::Clear | MatchState::Unreadable
+        MatchState::Clear | MatchState::Unreadable(_)
     )
 }
 
 /// Selection's view of one PR.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum MatchState {
-    Hold,
+    /// The files that declare ratification.
+    Hold(Vec<String>),
     Clear,
-    Unreadable,
+    /// The candidate files whose head content could not be read, each with
+    /// its read failure where the source recorded one.
+    Unreadable(String),
 }
 
-/// [`ratification::scan`] plus the unreadable WARN, with each path's read
+/// [`ratification::scan_complete`] plus the unreadable WARN, with each path's read
 /// failure (`detail`) in the reason and the WARN deduplicated per head.
 fn match_state(
     pr: u64,
@@ -301,8 +521,8 @@ fn match_state(
     hold: &ratification::Config,
     detail: &dyn Fn(&str) -> Option<String>,
 ) -> MatchState {
-    match ratification::scan(files, hold) {
-        Verdict::Hold(_) => MatchState::Hold,
+    match ratification::scan_complete(files, hold) {
+        Verdict::Hold(paths) => MatchState::Hold(paths),
         Verdict::Clear => MatchState::Clear,
         Verdict::Unreadable(paths) => {
             let reason = paths
@@ -316,7 +536,7 @@ fn match_state(
             if warn_once(pr, head_sha, "unreadable", &reason) {
                 log::warn!("ratification_lane: PR #{pr} not selected; unreadable: [{reason}]");
             }
-            MatchState::Unreadable
+            MatchState::Unreadable(reason)
         }
     }
 }
@@ -393,77 +613,171 @@ pub fn find_candidates_counted(
     lane_session: Option<&str>,
     src: &dyn PrSource,
 ) -> (Vec<Selection>, usize) {
+    let found = find_candidates_decided(cfg, lane_session, src);
+    (found.selections, found.unreadable)
+}
+
+/// What one run of selection found (#17492).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Found {
+    /// The candidates to dispatch and the refusals, in listing order.
+    pub selections: Vec<Selection>,
+    /// PRs not selected because their file list, a candidate file or their
+    /// comment history was unreadable.
+    pub unreadable: usize,
+    /// One [`Decision`] per open PR the listing served, in its order.
+    pub decisions: Vec<Decision>,
+}
+
+/// [`find_candidates_counted`] with a [`Decision`] for every open PR the
+/// listing served, passed over no less than selected. A disabled `cfg`
+/// finds nothing and never touches the source.
+#[must_use]
+pub fn find_candidates_decided(
+    cfg: &Config,
+    lane_session: Option<&str>,
+    src: &dyn PrSource,
+) -> Found {
+    let mut found = Found::default();
     if !cfg.enabled {
-        return (Vec::new(), 0);
+        return found;
     }
-    let mut out = Vec::new();
-    let mut unreadable = 0;
     for pr in src.open_prs() {
-        let files = match src.files(pr.number, &cfg.hold) {
-            Ok(f) => f,
-            Err(reason) => {
-                // Fail closed (#15864): an unread file list says nothing
-                // about the PR, so it is counted, never read as `Clear`.
-                unreadable += 1;
-                if warn_once(pr.number, &pr.head_sha, "files-unreadable", &reason) {
-                    log::warn!(
-                        "ratification_lane: PR #{} not selected; file list unreadable: {reason}",
-                        pr.number
-                    );
-                }
-                continue;
-            }
-        };
-        let detail = |path: &str| src.read_failure(pr.number, path);
-        match match_state(pr.number, &pr.head_sha, &files, &cfg.hold, &detail) {
-            MatchState::Hold => {}
-            MatchState::Clear => continue,
-            MatchState::Unreadable => {
-                unreadable += 1;
-                continue;
-            }
-        }
-        let comments = match src.trusted_comments(pr.number) {
-            Ok(c) => c,
-            Err(reason) => {
-                // Fail closed (#14797): an unreadable comment list cannot
-                // establish marker state or the builder-session check, so it
-                // must not authorize a rerun.
-                unreadable += 1;
-                if warn_once(pr.number, &pr.head_sha, "comments-unreadable", &reason) {
-                    log::warn!(
-                        "ratification_lane: PR #{} not selected; comment list unreadable: {reason}",
-                        pr.number
-                    );
-                }
-                continue;
-            }
-        };
-        if let Some(sid) =
-            lane_session.filter(|l| builder_sessions(&comments).iter().any(|b| b == l))
-        {
-            out.push(Selection::Refused {
-                pr: pr.number,
-                reason: format!("lane session {sid} is the session that built the PR"),
-            });
-            continue;
-        }
-        // The marker's `block=` must name exactly this PR. A source that
-        // cannot name its repository (`PrSource::nwo`) yields an identity no
-        // marker carries, so a `block=` marker never completes a key through
-        // it — the fail-closed side (the key is dispatched again).
-        let block_id = pr_block(src.nwo(), pr.number);
-        let missing = missing_keys(&comments, &pr.head_sha, &block_id);
-        if missing.is_empty() {
-            continue;
-        }
-        out.push(Selection::Candidate {
-            pr: pr.number,
-            head_sha: pr.head_sha,
-            missing,
+        let at = pr.at(src.nwo().unwrap_or_default());
+        let decision = decide_with_thread(cfg, src, at, || {
+            let comments = src.trusted_comments(pr.number)?;
+            Ok(HeadThread {
+                builder_session: lane_session
+                    .filter(|s| builder_sessions(&comments).iter().any(|b| b == s))
+                    .map(str::to_owned),
+                missing: missing_keys(&comments, &pr.head_sha, &pr_block(src.nwo(), pr.number)),
+                requests: super::ratification_request::on_thread(&comments, &pr.head_sha),
+            })
         });
+        // An unread request check on a detector-clear PR is reported, but
+        // does not count as an unreadable ratification candidate (#17493).
+        found.unreadable += usize::from(matches!(
+            decision.outcome,
+            Outcome::Unreadable(Unread::Files | Unread::Content | Unread::Comments)
+        ));
+        found.selections.extend(decision.selection());
+        found.decisions.push(decision);
     }
-    (out, unreadable)
+    found
+}
+
+/// Facts from the trusted comment history at this head. Status already
+/// has these for its gate and operator-request rows.
+pub(crate) struct HeadThread {
+    pub missing: Vec<Key>,
+    pub requests: super::ratification_request::Reading,
+    pub builder_session: Option<String>,
+}
+
+impl HeadThread {
+    fn outcome(self, detector_clear: bool) -> Outcome {
+        let Self {
+            builder_session,
+            mut missing,
+            requests,
+        } = self;
+        if let Some(session) = builder_session {
+            return Outcome::Refused { session };
+        }
+        if missing.is_empty() {
+            return Outcome::Complete;
+        }
+        let lifted: Vec<_> = requests
+            .lifted
+            .into_iter()
+            .filter(|key| missing.contains(key))
+            .collect();
+        let reserved = |key: &Key| requests.reserved.iter().any(|r| r.key == *key);
+        // A detector-clear PR needs a request even to be considered. An
+        // active reservation still qualifies it, but holds its key in flight.
+        if detector_clear {
+            missing.retain(|key| lifted.contains(key) || reserved(key));
+            if missing.is_empty() {
+                return Outcome::Clear;
+            }
+        }
+        missing.retain(|key| lifted.contains(key) || !reserved(key));
+        if missing.is_empty() {
+            Outcome::Reserved
+        } else {
+            Outcome::Eligible { missing, lifted }
+        }
+    }
+}
+
+/// Decide one open PR for an enabled lane. A tick reads the trusted thread
+/// lazily, after checking the files and settled cache. Status supplies the
+/// markers and requests it already read for its gate and request rows.
+pub(crate) fn decide_with_thread(
+    cfg: &Config,
+    src: &dyn PrSource,
+    at: PrAt<'_>,
+    read_thread: impl FnOnce() -> Result<HeadThread, String>,
+) -> Decision {
+    let (pr, head_sha) = (at.pr, at.head_sha);
+    let mut decision = Decision {
+        pr,
+        head_sha: head_sha.to_string(),
+        outcome: Outcome::Clear,
+        settled: false,
+        files: Vec::new(),
+        why: String::new(),
+    };
+    let files = match src.files(at, &cfg.hold) {
+        Ok(f) => f,
+        Err(reason) => {
+            // Fail closed (#15864): an unread file list says nothing
+            // about the PR, so it is counted, never read as `Clear`.
+            if warn_once(pr, head_sha, "files-unreadable", &reason) {
+                log::warn!(
+                    "ratification_lane: PR #{pr} not selected; file list unreadable: {reason}"
+                );
+            }
+            decision.outcome = Outcome::Unreadable(Unread::Files);
+            decision.why = reason;
+            return decision;
+        }
+    };
+    let detail = |path: &str| src.read_failure(pr, path);
+    match match_state(pr, head_sha, &files, &cfg.hold, &detail) {
+        MatchState::Hold(paths) => decision.files = paths,
+        MatchState::Clear if !src.thread_moved(pr) => {
+            let settled = src.settled(pr);
+            if settled == Some(Settled::Complete) {
+                decision.outcome = Outcome::Complete;
+            }
+            decision.settled = settled.is_some();
+            return decision;
+        }
+        MatchState::Clear => {}
+        MatchState::Unreadable(reason) => {
+            decision.outcome = Outcome::Unreadable(Unread::Content);
+            decision.why = reason;
+            return decision;
+        }
+    }
+    let passed_over = decision.files.is_empty();
+    decision.outcome = read_thread()
+        .map(|thread| thread.outcome(passed_over))
+        .unwrap_or_else(|why| {
+            if warn_once(pr, head_sha, "comments-unreadable", &why) {
+                log::warn!(
+                    "ratification_lane: PR #{pr} not selected; comment list unreadable: {why}"
+                );
+            }
+            decision.why = why;
+            Outcome::Unreadable(if passed_over {
+                Unread::Requests
+            } else {
+                Unread::Comments
+            })
+        });
+    decision
 }
 
 // ---------------------------------------------------------------------------
@@ -533,9 +847,9 @@ pub struct ParsedReview {
     /// the review text verbatim.
     pub token: String,
     /// The review text: from the key's heading (its last occurrence in the
-    /// session output) to the first launcher/wrapper line after it — the
-    /// wrapper writes its own lines after the model's final message, and
-    /// they are never posted.
+    /// session output, at the heading itself) to the first launcher/wrapper
+    /// line after it — the wrapper and the launcher write their own lines
+    /// after the model's final message, and they are never posted.
     pub text: String,
 }
 
@@ -578,7 +892,14 @@ const VERDICT_LINE: &str = "**Overall verdict:**";
 /// **last** occurrence in `output` to the first launcher/wrapper line after
 /// it ([`is_wrapper_line`]), so launcher or wrapper noise on either side of
 /// the review is never read as a verdict or posted — no auth-mode line, no
-/// wrapper tail.
+/// wrapper tail, no Codex runner trailer.
+///
+/// The review starts at the heading itself, not at the start of its line
+/// (#16949). A captured codex role log is the reviewer's stdout and the
+/// CLI's stderr written into one file, with no line break where they meet,
+/// so the heading can share its line with what the session wrote before it
+/// — a source citation, a table row, an `ERROR codex_core::…` diagnostic.
+/// None of that is the review's.
 ///
 /// A verdict line starts with the `**Overall verdict:**` label or one of its
 /// harmless variants ([`verdict_label`]); beside a bold one, an unbolded
@@ -610,8 +931,7 @@ pub fn parse_review(key: Key, output: &str) -> Result<ParsedReview, ReviewError>
     let Some(at) = output.rfind(heading) else {
         return Err(Invalid(format!("no {heading} heading in session output")));
     };
-    let start = output[..at].rfind('\n').map_or(0, |i| i + 1);
-    let lines: Vec<&str> = output[start..].lines().collect();
+    let lines: Vec<&str> = output[at..].lines().collect();
     let end = lines
         .iter()
         .position(|line| is_wrapper_line(line))
@@ -824,12 +1144,23 @@ pub fn normalize_verdict_token(raw: &str) -> String {
 
 /// A launcher or `claude-wrapper.sh` line rather than review prose: a
 /// timestamped log line (`[<ISO-8601>] [INFO|WARN|ERROR] …`) or a
-/// `[claude-wrapper]` diagnostic. The wrapper writes these *after* the
-/// model's final message, so in a captured role log they follow the review;
-/// they end the extracted review and are never posted (#13762).
-fn is_wrapper_line(line: &str) -> bool {
-    let line = line.trim_start();
-    if line.starts_with("[claude-wrapper]") {
+/// `[claude-wrapper]` diagnostic, and — the trailer `spawn-codex.sh` leaves
+/// after the model's final message (#16949) — the CLI's standalone `tokens
+/// used` line, a timestamped `spawn-codex:` diagnostic, a bash diagnostic
+/// naming the launcher script, or the adapter's `# LOOM_TERMINAL_RESULT`
+/// record. The wrapper and the launcher write these *after* the model's
+/// final message, so in a captured role log they follow the review; they
+/// end the extracted review and are never posted (#13762). Each shape is a
+/// boundary on its own, so any one of them ends the review where the others
+/// are missing; review prose that only mentions the words is none of them.
+pub(crate) fn is_wrapper_line(line: &str) -> bool {
+    let line = uncolored(line);
+    let line = line.trim();
+    if line == "tokens used"
+        || line.starts_with("[claude-wrapper]")
+        || is_terminal_record(line)
+        || is_launcher_shell_line(line)
+    {
         return true;
     }
     let Some(rest) = line.strip_prefix('[') else {
@@ -842,7 +1173,154 @@ fn is_wrapper_line(line: &str) -> bool {
     is_timestamp(stamp)
         && (after.starts_with("[INFO]")
             || after.starts_with("[WARN]")
-            || after.starts_with("[ERROR]"))
+            || after.starts_with("[ERROR]")
+            || is_launcher_diag(after))
+}
+
+/// The runtime adapter's terminal record (`# LOOM_TERMINAL_RESULT v=4
+/// provider=codex account=… category=… exit_code=…`): the marker the
+/// daemon's own terminal-result reader keys on, followed solely by
+/// `key=value` fields carrying every record version's core fields (`v`,
+/// `provider`, `account`, `category`, `exit_code`) — so a Markdown heading
+/// such as `# LOOM_TERMINAL_RESULT v=4 compatibility` is still review prose.
+fn is_terminal_record(line: &str) -> bool {
+    use crate::sweep_registry::crash_signals::TERMINAL_RESULT_MARKER;
+    let Some(rest) = line.strip_prefix(TERMINAL_RESULT_MARKER) else {
+        return false;
+    };
+    let (mut has_v, mut has_provider, mut has_account, mut has_category, mut has_exit_code) =
+        (false, false, false, false, false);
+    for token in rest.split_ascii_whitespace() {
+        let Some((key, value)) = token.split_once('=') else {
+            return false;
+        };
+        if key.is_empty()
+            || value.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return false;
+        }
+        match key {
+            "v" => {
+                if has_v || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+                has_v = true;
+            }
+            "provider" => {
+                if has_provider {
+                    return false;
+                }
+                has_provider = true;
+            }
+            "account" => {
+                if has_account {
+                    return false;
+                }
+                has_account = true;
+            }
+            "category" => {
+                if has_category
+                    || !value
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                {
+                    return false;
+                }
+                has_category = true;
+            }
+            "exit_code" => {
+                if has_exit_code || value.parse::<i32>().is_err() {
+                    return false;
+                }
+                has_exit_code = true;
+            }
+            _ => {}
+        }
+    }
+    has_v && has_provider && has_account && has_category && has_exit_code
+}
+
+/// A `spawn-*.sh` launcher's own diagnostic after a log timestamp —
+/// `spawn-codex: session=…` from its `log_info`, or the same behind the
+/// `WARN` / `ERROR` word its `log_warn` / `log_error` add.
+fn is_launcher_diag(after: &str) -> bool {
+    static DIAG: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    DIAG.get_or_init(|| Regex::new(r"^(WARN |ERROR )?spawn-[\w-]+: ").expect("static"))
+        .is_match(after)
+}
+
+/// A line the launcher's own shell wrote about the launcher: bash's
+/// diagnostic form for a script, `…/spawn-codex.sh: line 1477: warning: …`.
+/// It names the script by its path, as a dispatch always invokes it —
+/// including checkout paths that contain spaces (`customer
+/// worktree/spawn-codex.sh: line …`).
+fn is_launcher_shell_line(line: &str) -> bool {
+    static SHELL: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let Some(m) = SHELL
+        .get_or_init(|| Regex::new(r"/spawn-[\w-]+\.sh: line \d+: ").expect("static"))
+        .find(line)
+    else {
+        return false;
+    };
+    let dir = &line[..m.start()];
+    if dir.is_empty() {
+        return true;
+    }
+    // A list marker (`1. `, `2) `) opens a prose line, never a script path.
+    let digits = dir.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 && matches!(dir.as_bytes().get(digits..digits + 2), Some(b". " | b") ")) {
+        return false;
+    }
+    let first = dir.as_bytes()[0];
+    // An apostrophe is a legal path character (`Pat's workspace`), so an
+    // absolute path may hold one; a relative prefix may not, because there
+    // it is as likely the opening quote of a prose citation.
+    let quotes: &[char] = if first == b'/' {
+        &['`', '"']
+    } else {
+        &['`', '"', '\'']
+    };
+    !matches!(first, b'`' | b'"' | b'\'' | b'>' | b'#' | b'*' | b'-' | b'(' | b'[')
+        && !dir.contains(quotes)
+        && !dir.contains(": ")
+        && !dir.contains(" /")
+        && !dir.contains(" ./")
+}
+
+/// `line` without its ANSI color codes, in either form a captured log
+/// holds — the escape byte, or that byte rendered in caret notation as
+/// `^[`. The `spawn-*.sh` launchers bracket their timestamp with them.
+fn uncolored(line: &str) -> String {
+    let mut plain = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(i) = rest.find(['\x1b', '^']) {
+        plain.push_str(&rest[..i]);
+        rest = &rest[i..];
+        match color_code_len(rest) {
+            Some(len) => rest = &rest[len..],
+            None => {
+                plain.push_str(&rest[..1]);
+                rest = &rest[1..];
+            }
+        }
+    }
+    plain.push_str(rest);
+    plain
+}
+
+/// The length of the ANSI color code at the start of `s` — `ESC[0;34m`,
+/// written `^[[0;34m` in caret notation (the escape byte as `^[`, then the
+/// `[` of the code itself) — if there is one.
+fn color_code_len(s: &str) -> Option<usize> {
+    let params = s.strip_prefix("\x1b[").or_else(|| s.strip_prefix("^[["))?;
+    let end = params.find('m')?;
+    params[..end]
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b';')
+        .then(|| s.len() - params.len() + end + 1)
 }
 
 /// Plausible ISO-8601 timestamp: only digits and ISO-8601 separators, at
@@ -995,8 +1473,10 @@ pub enum KeyPost {
     /// so no session ran, or after the session, when another host's or
     /// tick's mint, or a hand-run apply, landed while it ran. The key is
     /// complete at the head, so this review would have been a second marker
-    /// beside the first. Neither posted nor withheld: no attempt is counted
-    /// and no backoff starts.
+    /// beside the first. Also the fate of a key an operator's request alone
+    /// selected when the re-check finds the request spent (#17493): another
+    /// host is running it. Neither posted nor withheld: no attempt is
+    /// counted and no backoff starts.
     Superseded(String),
     /// No marker posted. Only the fixed class goes to telemetry.
     Withheld(WithheldClass, String),
@@ -1027,7 +1507,7 @@ pub enum WithheldClass {
     VerdictPlaceholder,
     /// The forge did not accept a comment, or a re-read of the PR's comments
     /// right before the dispatch or right before posting failed or was shed
-    /// (#16859).
+    /// (#16859). One class, and one counted attempt each (#15329).
     PostFailed,
     /// The review needs more than [`MAX_VERDICT_PARTS`] parts (#16143): it
     /// is withheld whole, never posted in part.
@@ -1170,19 +1650,20 @@ fn superseded_meanwhile(comments: &[Comment], key: Key, head_sha: &str, block_id
 /// Post one key's parsed review whole (#16143): its continuations first
 /// (parts 2..n), then the marker comment with part 1 — so the gate never
 /// sees "key posted" over a partial review. A continuation the forge refuses
-/// leaves no marker (`PostFailed`) and the next pass posts the whole review
-/// again. The full review text is logged once, first, so recovering a
-/// review — posted, refused or withheld — is a re-read and never a
-/// re-review. One that needs more than [`MAX_VERDICT_PARTS`] parts is
-/// withheld whole as [`WithheldClass::VerdictTooLong`].
+/// leaves no marker (`PostFailed`); the attempt counts toward the cap
+/// (#15329) and the next pass posts the whole review again. The full review
+/// text is logged once, first, so recovering a review — posted, refused or
+/// withheld — is a re-read and never a re-review. One that needs more than
+/// [`MAX_VERDICT_PARTS`] parts is withheld whole as
+/// [`WithheldClass::VerdictTooLong`].
 ///
 /// Right before the first comment goes out, the PR's trusted comments are
 /// read again through `prs` (#16859): the last look before it is a session
 /// old, and another writer may have marked this key at this head since. A
 /// marker already there — by [`marked_in`], the rule selection reads —
 /// posts nothing ([`KeyPost::Superseded`]). A re-read that fails or is shed
-/// withholds the post as [`WithheldClass::PostFailed`] (a backoff for this
-/// PR, never a counted attempt) rather than mint on an unread history.
+/// withholds the post as [`WithheldClass::PostFailed`] (a counted attempt,
+/// #15329) rather than mint on an unread history.
 #[allow(clippy::too_many_arguments)]
 fn post_review(
     pr: u64,
@@ -1354,6 +1835,9 @@ pub struct LanePass {
     /// Open PRs with at least one forge read: a file list (and the head
     /// content it leads to) or a comment history.
     pub read: usize,
+    /// What selection decided for every open PR it looked at, in listing
+    /// order (#17492): the selected no less than the passed over.
+    pub decisions: Vec<Decision>,
 }
 
 /// The bounded lane pass (#15315): selection exactly as
@@ -1366,7 +1850,10 @@ pub struct LanePass {
 /// candidate's sessions ended: a counted attempt
 /// ([`ratification_attempts::counts_toward_cap`]) is recorded in the ledger,
 /// anything else starts its backoff
-/// ([`ratification_attempts::backoff_for`]). The ledger is saved after each
+/// ([`ratification_attempts::backoff_for`]). A counted
+/// [`WithheldClass::PostFailed`] also emits one `ratification_lane.post_failed`
+/// span ([`post_failed_span`], #15329), where the attempt is recorded — never
+/// for an entry the pass merely loaded. The ledger is saved after each
 /// candidate that recorded an attempt, and pruned and saved again at the
 /// end; a ledger that cannot be read is treated as empty and one that
 /// cannot be saved is kept in `state.memory`, so the bound fails open and
@@ -1389,7 +1876,9 @@ pub struct LanePass {
 /// Every decision the pass makes for a key of a PR is one
 /// `ratification_lane.key` span ([`key_span`], #16859): repo, PR, head, key
 /// and outcome — `posted`, `superseded`, a withheld class, or `capped` /
-/// `deferred` for a missing key that was not dispatched.
+/// `deferred` for a missing key that was not dispatched. A dispatched key's
+/// span also carries what its rubric check found (#17499,
+/// [`KEY_RUBRIC`]); a key not dispatched carries none.
 #[allow(clippy::too_many_arguments)]
 pub fn run_lane_stats_with(
     cfg: &Config,
@@ -1405,6 +1894,11 @@ pub fn run_lane_stats_with(
     let (true, Some(ee), Some(market)) = (cfg.enabled, cfg.ee.as_ref(), cfg.market.as_ref()) else {
         return LanePass::default();
     };
+    let journal = super::ratification_request::Journal {
+        repo: target_repo,
+        sink,
+        memory: state.memory,
+    };
     let (mut ledger, mut dirty) = load_ledger(state);
     let instructions = ratification_attempts::CachedInstructions::new(instructions, state.memory);
     let prs = super::ratification_settled::Remembered::new(
@@ -1414,14 +1908,17 @@ pub fn run_lane_stats_with(
         lane_session,
         state.clock,
     );
-    let (selections, unreadable) = find_candidates_counted(cfg, lane_session, &prs);
+    let found = find_candidates_decided(cfg, lane_session, &prs);
+    record_decisions(target_repo, &found.decisions, state);
+    journal.retry(&prs.listed());
     let mut pass = LanePass {
-        unreadable,
+        unreadable: found.unreadable,
         settled: prs.settled(),
         read: prs.read(),
+        decisions: found.decisions,
         ..LanePass::default()
     };
-    for sel in selections {
+    for sel in found.selections {
         match sel {
             Selection::Refused { pr, reason } => {
                 pass.refused += 1;
@@ -1431,6 +1928,8 @@ pub fn run_lane_stats_with(
                 pr,
                 head_sha,
                 missing,
+                lifted,
+                passed_over,
             } => {
                 let slot = |key: Key| KeySlot {
                     repo: target_repo,
@@ -1448,15 +1947,20 @@ pub fn run_lane_stats_with(
                 let now = (state.clock)();
                 let mut run = Vec::new();
                 for key in missing {
-                    if ledger
-                        .capped_until(target_repo, pr, &head_sha, key, now)
-                        .is_some()
+                    // A key a standing operator request names is not held by
+                    // the attempt cap (#17493): the request lifts it for one
+                    // dispatch. A backoff still holds it — a host fault is
+                    // not the PR's to override — and so does the re-check below.
+                    if !lifted.contains(&key)
+                        && ledger
+                            .capped_until(target_repo, pr, &head_sha, key, now)
+                            .is_some()
                     {
                         pass.capped += 1;
-                        record_key(target_repo, pr, &head_sha, key, OUTCOME_CAPPED);
+                        record_key(target_repo, pr, &head_sha, key, OUTCOME_CAPPED, None);
                     } else if lock(state.memory).deferred(&slot(key), now) {
                         pass.deferred += 1;
-                        record_key(target_repo, pr, &head_sha, key, OUTCOME_DEFERRED);
+                        record_key(target_repo, pr, &head_sha, key, OUTCOME_DEFERRED, None);
                     } else {
                         run.push(key);
                     }
@@ -1472,10 +1976,11 @@ pub fn run_lane_stats_with(
                 // is re-read for — a capped or deferred one runs nothing
                 // either way.
                 let mut decided = Vec::new();
+                let mut requests = super::ratification_request::Reading::default();
+                let block_id = pr_block(prs.nwo(), pr);
                 match prs.trusted_comments(pr) {
                     Ok(comments) => {
                         // Selection's own rule, on what the forge has now.
-                        let block_id = pr_block(prs.nwo(), pr);
                         let still_missing = missing_keys(&comments, &head_sha, &block_id);
                         run.retain(|key| {
                             if still_missing.contains(key) {
@@ -1487,6 +1992,49 @@ pub fn run_lane_stats_with(
                                 ));
                                 false
                             }
+                        });
+                        // The lift is read again with the markers: a request
+                        // spent since selection's read — another host's
+                        // record, or a deleted request — lifts nothing now.
+                        requests = super::ratification_request::on_thread(&comments, &head_sha);
+                        run.retain(|key| {
+                            if requests.available(*key).is_some() {
+                                return true;
+                            }
+                            if requests.reserved.iter().any(|r| r.key == *key) {
+                                decided.push((
+                                    *key,
+                                    KeyPost::Superseded(
+                                        "another dispatch reserved this key".into(),
+                                    ),
+                                ));
+                                return false;
+                            }
+                            if !lifted.contains(key) {
+                                return true;
+                            }
+                            if ledger
+                                .capped_until(target_repo, pr, &head_sha, *key, now)
+                                .is_some()
+                            {
+                                pass.capped += 1;
+                                record_key(target_repo, pr, &head_sha, *key, OUTCOME_CAPPED, None);
+                            } else if passed_over {
+                                decided.push((
+                                    *key,
+                                    KeyPost::Superseded(
+                                        "the operator request that selected this key was spent \
+                                         after selection's read, and nothing else selects this \
+                                         PR, so no session ran"
+                                            .to_string(),
+                                    ),
+                                ));
+                            } else {
+                                // A held PR's missing key is a candidate with
+                                // or without the request.
+                                return true;
+                            }
+                            false
                         });
                     }
                     Err(reason) => {
@@ -1505,32 +2053,59 @@ pub fn run_lane_stats_with(
                         }));
                     }
                 }
+                use super::ratification_dispatch::{Dispatched, KeyOutcome, ReviewTarget};
+                use super::ratification_request::{Event, Reservation};
+                let pr_ref = format!("{target_repo}#{pr}@{head_sha}");
+                let target = ReviewTarget {
+                    repo: target_repo,
+                    head: &head_sha,
+                    pr_ref: &pr_ref,
+                    src: &instructions,
+                };
+                let mut dispatched = Dispatched::default();
+                for key in run {
+                    let pin = if key == Key::Ee { ee } else { market };
+                    let claim = requests.available(key).map(|id| Reservation::new(id, key));
+                    let attempt =
+                        target.run_key(key, pin, runner, &mut dispatched, || match &claim {
+                            Some(c) => c.acquire(pr, &head_sha, &block_id, &prs, &journal),
+                            None => Ok(()),
+                        });
+                    if let Err(post) = attempt {
+                        decided.push((key, post));
+                    } else if let Some(claim) = claim {
+                        let event = match dispatched.get(key) {
+                            Some(KeyOutcome::Ran(_)) => Event::Consumed,
+                            Some(KeyOutcome::FailedClosed(_))
+                                if dispatched.failure(key)
+                                    == Some(
+                                        &super::ratification_dispatch::AttemptFailure::PreLaunch,
+                                    ) =>
+                            {
+                                Event::Released
+                            }
+                            // The instructions failed before admission. No reservation exists.
+                            _ => continue,
+                        };
+                        claim.finish(pr, &head_sha, event, &journal);
+                    }
+                }
                 for (key, post) in &decided {
                     log_key_outcome(pr, &head_sha, *key, post);
                 }
-                // Only the keys still missing a marker, and neither capped
-                // nor deferred, are dispatched and posted (#14797, #15315);
-                // any other key consumes no instruction read, visibility
-                // read, session or post. A candidate with none left is held.
-                let (dispatched, posts) = if run.is_empty() {
-                    (super::ratification_dispatch::Dispatched::default(), decided)
-                } else {
-                    let pr_ref = format!("{target_repo}#{pr}@{head_sha}");
-                    let dispatched = super::ratification_dispatch::dispatch(
-                        run.contains(&Key::Ee).then_some(ee),
-                        run.contains(&Key::Market).then_some(market),
-                        target_repo,
-                        &pr_ref,
-                        &instructions,
-                        runner,
-                    );
-                    let mut posts = decided;
-                    posts.extend(post_markers(pr, target_repo, &head_sha, &dispatched, &prs, sink));
-                    (dispatched, posts)
-                };
+                let mut posts = decided;
+                // Finish both sessions before publishing either review.
+                posts.extend(post_markers(pr, target_repo, &head_sha, &dispatched, &prs, sink));
                 let ended = (state.clock)();
                 for (key, post) in &posts {
-                    record_key(target_repo, pr, &head_sha, *key, post.wire());
+                    record_key(
+                        target_repo,
+                        pr,
+                        &head_sha,
+                        *key,
+                        post.wire(),
+                        dispatched.rubric(*key),
+                    );
                     let KeyPost::Withheld(class, _) = post else {
                         continue;
                     };
@@ -1544,6 +2119,13 @@ pub fn run_lane_stats_with(
                             at: ended,
                         });
                         dirty = true;
+                        // One event per failed post just counted (#15329).
+                        // It is emitted here, where the attempt is recorded,
+                        // so loading or merging existing ledger entries
+                        // emits none.
+                        if *class == WithheldClass::PostFailed {
+                            record_post_failed(target_repo, pr, &head_sha, *key);
+                        }
                     } else {
                         let kind = backoff_for(*class, dispatched.failure(*key));
                         lock(state.memory).back_off(kind, &slot(*key), ended);
@@ -1556,7 +2138,7 @@ pub fn run_lane_stats_with(
                     save_ledger(state, &ledger);
                     dirty = false;
                 }
-                if run.is_empty() {
+                if dispatched.ee.is_none() && dispatched.market.is_none() {
                     pass.held += 1;
                     pass.held_keys.extend(posts);
                 } else {
@@ -1817,8 +2399,16 @@ fn record_tick(root: &std::path::Path, source: &str, o: &TickOutcome) {
     }
 }
 
-/// Emit one key's outcome span (when spans are exported on this host).
-fn record_key(repo: &str, pr: u64, head_sha: &str, key: Key, outcome: &str) {
+/// Emit one key's outcome span (when spans are exported on this host), with
+/// what that key's rubric check found when a session was dispatched for it.
+fn record_key(
+    repo: &str,
+    pr: u64,
+    head_sha: &str,
+    key: Key,
+    outcome: &str,
+    rubric: Option<&super::ratification_dispatch::RubricFound>,
+) {
     if crate::observability::ops::spans_exported() {
         crate::observability::ops::emit_span(key_span(
             repo,
@@ -1826,6 +2416,21 @@ fn record_key(repo: &str, pr: u64, head_sha: &str, key: Key, outcome: &str) {
             head_sha,
             key,
             outcome,
+            rubric,
+            chrono::Utc::now(),
+        ));
+    }
+}
+
+/// Emit one `ratification_lane.post_failed` span for a failed post the pass
+/// just counted (when spans are exported on this host).
+fn record_post_failed(repo: &str, pr: u64, head_sha: &str, key: Key) {
+    if crate::observability::ops::spans_exported() {
+        crate::observability::ops::emit_span(post_failed_span(
+            repo,
+            pr,
+            head_sha,
+            key,
             chrono::Utc::now(),
         ));
     }
@@ -1945,9 +2550,37 @@ pub const KEY_REVIEW_KEY: &str = "loom.ratification.key";
 /// What the lane did for that key ([`KeyPost::wire`], or
 /// [`OUTCOME_CAPPED`] / [`OUTCOME_DEFERRED`] for a key not dispatched).
 pub const KEY_OUTCOME: &str = "loom.ratification.outcome";
-/// The per-key span's own attribute keys. They must be namespaced and
-/// registered in `bounded_attributes()`; bare keys are dropped at export.
-pub const KEY_SPAN_KEYS: [&str; 2] = [KEY_REVIEW_KEY, KEY_OUTCOME];
+/// What the key's rubric check found before its session (#17448, #17499):
+/// `mismatch` | `match` | `absent` | `failed`
+/// ([`super::ratification_dispatch::RubricFound::wire`]). On the span for a
+/// key the pass dispatched only; a `Failed` reason never reaches it.
+pub const KEY_RUBRIC: &str = "loom.ratification.rubric";
+/// The stale rubric's blob SHA in the repo under review, on a `mismatch`.
+pub const KEY_RUBRIC_TARGET_BLOB: &str = "loom.ratification.rubric.target_blob";
+/// The pinned central rubric's blob SHA it was compared with, on a `mismatch`.
+pub const KEY_RUBRIC_CENTRAL_BLOB: &str = "loom.ratification.rubric.central_blob";
+/// The per-key span's own attribute keys, registered in
+/// `bounded_attributes()`; bare keys are dropped at export. The first two
+/// are on `ratification_lane.key` and on `ratification_lane.post_failed`
+/// ([`post_failed_span`]); the three rubric keys are on `ratification_lane.key`
+/// alone, for a dispatched key.
+pub const KEY_SPAN_KEYS: [&str; 5] = [
+    KEY_REVIEW_KEY,
+    KEY_OUTCOME,
+    KEY_RUBRIC,
+    KEY_RUBRIC_TARGET_BLOB,
+    KEY_RUBRIC_CENTRAL_BLOB,
+];
+/// The selection decision on a `ratification_lane.select` span (#17492): a
+/// [`Decision::token`].
+pub const KEY_DECISION: &str = "loom.ratification.decision";
+/// What qualifies it on that span: a [`Decision::reason`], absent when
+/// nothing does.
+pub const KEY_DECISION_REASON: &str = "loom.ratification.decision_reason";
+/// The selection span's own attribute keys, on `ratification_lane.select`.
+/// They must be namespaced and registered in `bounded_attributes()`; bare
+/// keys are dropped at export.
+pub const DECISION_SPAN_KEYS: [&str; 2] = [KEY_DECISION, KEY_DECISION_REASON];
 /// The per-key outcome of a missing key the attempt cap kept from dispatch.
 pub const OUTCOME_CAPPED: &str = "capped";
 /// The per-key outcome of a missing key a backoff kept from dispatch.
@@ -1960,6 +2593,13 @@ pub const OUTCOME_DEFERRED: &str = "deferred";
 /// superseded, capped or withheld for which key. Review text and the
 /// withheld reason stay off the span; the host is the resource attributes
 /// the ops sink stamps on every envelope.
+///
+/// For a key the pass dispatched, `rubric` is what its rubric check found
+/// before the session (#17499): the class always, and on a `mismatch` the
+/// two blob SHAs. A key not dispatched, or one whose pinned instructions
+/// failed closed before the check, passes `None` and carries no rubric
+/// attribute — no class is invented for it. The rubric attributes do not
+/// enter the derived ids.
 #[must_use]
 pub fn key_span(
     repo: &str,
@@ -1967,24 +2607,110 @@ pub fn key_span(
     head_sha: &str,
     key: Key,
     outcome: &str,
+    rubric: Option<&super::ratification_dispatch::RubricFound>,
     at: chrono::DateTime<chrono::Utc>,
 ) -> crate::telemetry::trace::SpanRecord {
-    use crate::telemetry::trace::{
-        instant, SpanName, SpanRecord, SpanStatus, TraceAttributes, TraceContext,
-    };
-    let name = SpanName::RatificationLaneKey;
+    lane_span(
+        crate::telemetry::trace::SpanName::RatificationLaneKey,
+        repo,
+        pr,
+        head_sha,
+        key,
+        outcome,
+        rubric,
+        at,
+    )
+}
+
+/// The `ratification_lane.post_failed` span (#15329): one per failed post
+/// the [attempt bound](super::ratification_attempts) counts, so the
+/// operator's `count` ruling can be read against its own frequency. The tick
+/// span's `loom.ratification.<key>.post_failed` says how many posts a tick
+/// lost; this says which repo, PR, head and key each one was, under its own
+/// queryable name — one span per failure, so two keys failing in one tick
+/// are two. It is emitted only where the lane records the attempt: a
+/// posted key, any other withheld class, a capped or deferred key and a
+/// reloaded ledger entry emit none. Its payload is the identifiers and the
+/// failure class (`loom.ratification.outcome` is `post_failed`), keyed like
+/// [`key_span`] and always its own root. It carries no rubric attribute:
+/// the key span emitted beside it in the same pass carries that key's class.
+#[must_use]
+pub fn post_failed_span(
+    repo: &str,
+    pr: u64,
+    head_sha: &str,
+    key: Key,
+    at: chrono::DateTime<chrono::Utc>,
+) -> crate::telemetry::trace::SpanRecord {
+    lane_span(
+        crate::telemetry::trace::SpanName::RatificationLanePostFailed,
+        repo,
+        pr,
+        head_sha,
+        key,
+        WithheldClass::PostFailed.wire(),
+        None,
+        at,
+    )
+}
+
+/// The `ratification_lane.select` span (#17492): what one pass's selection
+/// decided for one open PR at one head — an instant, its own root, keyed by
+/// repo, PR, head, the decision, its reason and the instant
+/// (`trace-identity.md`). It is the record the tick's counts and the key
+/// spans could not give: which PR a pass looked at and why it was passed
+/// over — the detector found no ratification declaration, both keys are
+/// marked, a read failed, or the lane's own session built the PR — or why it
+/// is eligible with keys missing. Closed tokens only: never a file path, a
+/// read failure's text, a session id or a comment body. The host is the
+/// resource attributes the ops sink stamps on every envelope.
+#[must_use]
+pub fn decision_span(
+    repo: &str,
+    decision: &Decision,
+    at: chrono::DateTime<chrono::Utc>,
+) -> crate::telemetry::trace::SpanRecord {
+    let reason = decision.reason().unwrap_or("");
+    let mut span = pr_span(
+        crate::telemetry::trace::SpanName::RatificationLaneSelect,
+        repo,
+        decision.pr,
+        &decision.head_sha,
+        &[decision.token(), reason],
+        at,
+    );
+    span.attributes
+        .insert(KEY_DECISION.into(), decision.token().to_string());
+    if let Some(reason) = decision.reason() {
+        span.attributes
+            .insert(KEY_DECISION_REASON.into(), reason.to_string());
+    }
+    span
+}
+
+/// The construction behind [`lane_span`] and [`decision_span`]: an instant,
+/// its own root, named `name`, carrying the repo, PR and head and keyed by
+/// them, `key` and the instant.
+fn pr_span(
+    name: crate::telemetry::trace::SpanName,
+    repo: &str,
+    pr: u64,
+    head_sha: &str,
+    key: &[&str],
+    at: chrono::DateTime<chrono::Utc>,
+) -> crate::telemetry::trace::SpanRecord {
+    use crate::telemetry::trace::{instant, SpanRecord, SpanStatus, TraceAttributes, TraceContext};
     let pr = pr.to_string();
     let head_sha = head_sha.to_ascii_lowercase();
-    let context = TraceContext::derived(
-        name.as_str(),
-        &[repo, &pr, &head_sha, key.wire(), outcome, &instant(at)],
-    );
+    let mut parts = vec![repo, pr.as_str(), head_sha.as_str()];
+    parts.extend_from_slice(key);
+    let instant = instant(at);
+    parts.push(instant.as_str());
+    let context = TraceContext::derived(name.as_str(), &parts);
     let mut attributes = TraceAttributes::new();
     attributes.insert("loom.repo".into(), repo.to_string());
     attributes.insert("loom.pr_number".into(), pr);
     attributes.insert("loom.head_sha".into(), head_sha);
-    attributes.insert(KEY_REVIEW_KEY.into(), key.wire().to_string());
-    attributes.insert(KEY_OUTCOME.into(), outcome.to_string());
     crate::telemetry::trace::provenance::stamp(&mut attributes);
     SpanRecord {
         context,
@@ -1996,6 +2722,67 @@ pub fn key_span(
         attributes,
         events: Vec::new(),
         links: Vec::new(),
+    }
+}
+
+/// The construction behind [`key_span`] and [`post_failed_span`]: an
+/// instant, its own root, named `name` and keyed by repo, PR, head, key,
+/// outcome and the instant. A `rubric` adds its attributes, not its identity.
+#[allow(clippy::too_many_arguments)]
+fn lane_span(
+    name: crate::telemetry::trace::SpanName,
+    repo: &str,
+    pr: u64,
+    head_sha: &str,
+    key: Key,
+    outcome: &str,
+    rubric: Option<&super::ratification_dispatch::RubricFound>,
+    at: chrono::DateTime<chrono::Utc>,
+) -> crate::telemetry::trace::SpanRecord {
+    let mut span = pr_span(name, repo, pr, head_sha, &[key.wire(), outcome], at);
+    span.attributes
+        .insert(KEY_REVIEW_KEY.into(), key.wire().to_string());
+    span.attributes
+        .insert(KEY_OUTCOME.into(), outcome.to_string());
+    if let Some(found) = rubric {
+        use super::ratification_dispatch::RubricFound;
+        span.attributes
+            .insert(KEY_RUBRIC.into(), found.wire().to_string());
+        if let RubricFound::Mismatch {
+            target_blob,
+            central_blob,
+        } = found
+        {
+            span.attributes
+                .insert(KEY_RUBRIC_TARGET_BLOB.into(), target_blob.clone());
+            span.attributes
+                .insert(KEY_RUBRIC_CENTRAL_BLOB.into(), central_blob.clone());
+        }
+    }
+    span
+}
+
+/// Emit one `ratification_lane.select` span per PR selection decided, when
+/// spans are exported on this host: on a change or at a refresh
+/// ([`ratification_attempts::DECISION_REFRESH_HOURS`]), never one per PR
+/// per tick — an unchanged open PR's decision is the same on every tick it
+/// is answered from memory (#17492).
+fn record_decisions(repo: &str, decisions: &[Decision], state: &LaneState<'_>) {
+    if !crate::observability::ops::spans_exported() {
+        return;
+    }
+    let now = (state.clock)();
+    for decision in decisions {
+        let token = format!("{}:{}", decision.token(), decision.reason().unwrap_or(""));
+        if ratification_attempts::lock(state.memory).record_decision(
+            repo,
+            decision.pr,
+            &decision.head_sha,
+            &token,
+            now,
+        ) {
+            crate::observability::ops::emit_span(decision_span(repo, decision, now));
+        }
     }
 }
 
@@ -2014,8 +2801,6 @@ pub struct GhPrSource<'a> {
     /// spent. A shed read is an unread one: the pass selects nothing, settles
     /// nothing from it and tries again next tick.
     read_class: ReadClass,
-    /// `pr` -> the head the listing served it at, this pass.
-    refs: std::cell::RefCell<std::collections::HashMap<u64, String>>,
     /// `(pr, path)` -> why the head content could not be read, this pass.
     failures: std::cell::RefCell<std::collections::HashMap<(u64, String), String>>,
 }
@@ -2034,7 +2819,6 @@ impl<'a> GhPrSource<'a> {
             nwo,
             policy,
             read_class: ReadClass::Gate,
-            refs: std::cell::RefCell::default(),
             failures: std::cell::RefCell::default(),
         }
     }
@@ -2072,28 +2856,68 @@ impl<'a> GhPrSource<'a> {
         .map_err(|why| format!("comments could not be read: {why:#}"))
     }
 
-    /// A paginated REST listing as one JSON array, booked as
-    /// `ratification.pr_reviews` (`review.list-formal`): the PR's formal
-    /// review history. Any failed or unparseable read is an `Err` with the
-    /// bounded `gh` failure detail.
+    /// The PR's formal review history as one JSON array, booked as
+    /// `ratification.pr_reviews` (`review.list-formal`): `endpoint` is the
+    /// reviews listing without its query, read one page at a time, each page
+    /// its own `gh api --include` read (#17244), so the facade books it with
+    /// the HTTP status and rate-limit headers of that page's status block.
+    ///
+    /// One status block per execution, on purpose. `gh api --include
+    /// --paginate` prints every page's status block into the same stdout as
+    /// the bodies, and no boundary in that stream is independent of what the
+    /// forge returned — the reason `gh_invocation::paged` walks the pages
+    /// itself. A single-page execution opens with exactly one block, ended by
+    /// the first blank line.
+    ///
+    /// A page is followed while its `Link` header names a `rel="next"` page
+    /// or it is a full page (a proxy may drop the header); a walk that would
+    /// fill [`REVIEW_MAX_PAGES`] or outlive `gh_call::GH_TIMEOUT` — the
+    /// deadline the one `--paginate` process used to have — is an error,
+    /// never a shorter history. Any failed or unparseable page is an `Err`
+    /// with the bounded `gh` failure detail.
     fn get_detailed(&self, endpoint: &str) -> Result<Value, String> {
+        self.listing_pages(
+            endpoint,
+            std::time::Instant::now() + crate::claim_reconciliation::gh_call::GH_TIMEOUT,
+        )
+    }
+
+    /// [`Self::get_detailed`]'s walk, every page read before `deadline`.
+    fn listing_pages(&self, endpoint: &str, deadline: std::time::Instant) -> Result<Value, String> {
+        use crate::claim_reconciliation::gh_call;
         let gh = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
-        let inv =
-            crate::claim_reconciliation::gh_call::read("ratification.pr_reviews", &gh, self.root)
-                .args(["api", endpoint, "--paginate"]);
-        match inv.run() {
-            crate::cmd_out::CmdOutcome::Ran(out) if out.status.success() => {
-                crate::comment_trust::parse_listing(&out.stdout)
-                    .map(Value::Array)
-                    .ok_or_else(|| "listing did not parse".to_string())
+        let mut rows = Vec::new();
+        for page in 1..=REVIEW_MAX_PAGES {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(format!(
+                    "listing read outlived its {}s deadline",
+                    gh_call::GH_TIMEOUT.as_secs()
+                ));
             }
-            other => Err(super::ratification_dispatch::gh_failure_detail(&other)),
+            let url = format!("{endpoint}?per_page={REVIEW_PER_PAGE}&page={page}");
+            let inv = gh_call::read_within("ratification.pr_reviews", &gh, self.root, left).args([
+                "api",
+                "--include",
+                &url,
+            ]);
+            let response = included_response(inv.run())?;
+            let batch = crate::comment_trust::parse_listing(response.body.as_bytes())
+                .ok_or_else(|| "listing did not parse".to_string())?;
+            let more = response.next_page || batch.len() >= REVIEW_PER_PAGE;
+            rows.extend(batch);
+            if !more {
+                return Ok(Value::Array(rows));
+            }
         }
+        Err(format!(
+            "listing fills all {REVIEW_MAX_PAGES} pages; the history may be incomplete"
+        ))
     }
 
     fn raw(&self, path: &str, git_ref: &str) -> Result<String, String> {
         let endpoint = format!("repos/{}/contents/{path}?ref={git_ref}", self.nwo);
-        super::ratification_dispatch::read_raw(self.root, &endpoint)
+        super::ratification_dispatch::read_raw(self.root, self.read_class, &endpoint)
     }
 }
 
@@ -2101,6 +2925,39 @@ impl<'a> GhPrSource<'a> {
 /// 32-bit; a wider one is not a PR this forge can name.
 fn pr_number(pr: u64) -> Result<u32, String> {
     u32::try_from(pr).map_err(|_| format!("PR number {pr} is out of range"))
+}
+
+/// Reviews on a page of the formal review history: GitHub's REST maximum.
+const REVIEW_PER_PAGE: usize = crate::forge_pull_listing::PER_PAGE;
+
+/// The page budget of a PR's formal review history, the same 30 pages of 100
+/// the shared changed-file and comment walkers allow. A history that fills
+/// every page cannot be told from a `Link` loop, so it is an error: an
+/// incomplete history must never read as a complete one.
+const REVIEW_MAX_PAGES: usize = 30;
+
+/// Why a `gh api --include` that exited 0 is still no answer: its output did
+/// not open with a `2xx` status block, so there is no body to hand a caller.
+const NO_2XX_STATUS_BLOCK: &str = "exit 0 with no 2xx HTTP status block";
+
+/// The response of one `gh api --include` read (#17244). The facade reads a
+/// call's HTTP status and rate-limit headers only from the status block that
+/// flag prints, and `telemetry-query github-spend` books an `ok` row with no
+/// status as `unmeasured`; so the read is sent with `--include`, and the
+/// block is split off here with the shared parser — the caller gets the
+/// body alone. A run that did not exit 0 is its bounded `gh` failure detail;
+/// a zero exit with no `2xx` block to split is an error, never a body.
+fn included_response(
+    out: crate::cmd_out::CmdOutcome,
+) -> Result<crate::forge_listing::HttpResponse, String> {
+    match out {
+        crate::cmd_out::CmdOutcome::Ran(output) if output.status.success() => {
+            crate::forge_listing::parse_http_response(&String::from_utf8_lossy(&output.stdout))
+                .filter(|response| (200..=299).contains(&response.status))
+                .ok_or_else(|| NO_2XX_STATUS_BLOCK.to_string())
+        }
+        other => Err(super::ratification_dispatch::gh_failure_detail(&other)),
+    }
 }
 
 /// Page budget of the open-PR listing: 10 x 100 open PRs, the budget the
@@ -2142,8 +2999,8 @@ fn list_open(
     }
 }
 
-/// The shared listing's rows as the lane reads them. A row without an
-/// author or a head cannot be reviewed at a head and is left out. A row
+/// The shared listing's rows as the lane reads them. A row without a
+/// head cannot be reviewed at a head and is left out. A row
 /// without a base is kept, as `base_ref: None`: its head is known, so the
 /// PR still gets its review — only never from memory (#15877).
 fn open_prs_from(pulls: Vec<crate::forge_pull_listing::RestPull>) -> Vec<OpenPr> {
@@ -2152,9 +3009,10 @@ fn open_prs_from(pulls: Vec<crate::forge_pull_listing::RestPull>) -> Vec<OpenPr>
         .filter_map(|p| {
             Some(OpenPr {
                 number: u64::from(p.number),
-                author: p.author?,
+                author: p.author,
                 head_sha: p.head_sha.filter(|h| !h.is_empty())?,
                 base_ref: p.base_ref.filter(|b| !b.is_empty()),
+                updated_at: p.updated_at.filter(|u| !u.trim().is_empty()),
             })
         })
         .collect()
@@ -2177,14 +3035,14 @@ fn changed_files(records: Vec<crate::forge_pull_listing::FileRecord>) -> Vec<Cha
 }
 
 impl PrSource for GhPrSource<'_> {
+    fn live_head(&self, pr: u64) -> Result<String, String> {
+        self.open_record(pr).map(|record| record.head_sha)
+    }
+
     /// Every open PR ([`list_open`]); an unreadable list is "no candidates".
     fn open_prs(&self) -> Vec<OpenPr> {
         let gh = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
-        let prs = list_open(&gh, self.root, self.nwo, self.read_class);
-        self.refs
-            .borrow_mut()
-            .extend(prs.iter().map(|p| (p.number, p.head_sha.clone())));
-        prs
+        list_open(&gh, self.root, self.nwo, self.read_class)
     }
 
     /// Head content is read only for paths the hold would scan. The file
@@ -2194,34 +3052,45 @@ impl PrSource for GhPrSource<'_> {
     /// fails to read, does not parse or carries a record without a name or
     /// status is an `Err` (#15864), never an empty list. The read routes as
     /// the source's class: a shed is one such `Err` (#15928).
-    fn files(&self, pr: u64, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
+    fn files(&self, at: PrAt<'_>, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
         let gh = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
         let records = crate::forge_pull_listing::pull_file_records_cached_deferrable(
             "ratification.pr_files",
             &gh,
             Some(self.root),
             Some(self.nwo),
-            pr_number(pr)?,
+            pr_number(at.pr)?,
             self.read_class,
         )
         .map_err(|why| format!("file list could not be read: {why:#}"))?;
         let mut files = changed_files(records);
-        let head = self.refs.borrow().get(&pr).cloned().unwrap_or_default();
         for file in &mut files {
-            if file.status == "removed"
-                || head.is_empty()
-                || !ratification::is_candidate(file, hold)
-            {
+            if file.status == "removed" || !ratification::is_candidate(file, hold) {
                 continue;
             }
-            match self.raw(&file.filename, &head) {
+            match self.raw(&file.filename, at.head_sha) {
                 Ok(text) => file.head_content = Some(text),
                 Err(why) => {
                     self.failures
                         .borrow_mut()
-                        .insert((pr, file.filename.clone()), why);
+                        .insert((at.pr, file.filename.clone()), why);
                 }
             }
+        }
+        // GitHub serves pulls/{n}/files by PR number. Only the content was
+        // pinned to a SHA. Check the list against the original revision before
+        // either selection or the settled cache can use it.
+        let live = self
+            .open_record(at.pr)
+            .map_err(|why| format!("could not verify the file list: {why}"))?;
+        if !live.head_sha.eq_ignore_ascii_case(at.head_sha) {
+            return Err(format!("PR head moved from {} to {}", at.head_sha, live.head_sha));
+        }
+        if let Some(base) = at
+            .base_ref
+            .filter(|base| live.base_ref.as_deref() != Some(*base))
+        {
+            return Err(format!("could not confirm the listed base {base} on the PR"));
         }
         Ok(files)
     }
@@ -2247,7 +3116,17 @@ impl PrSource for GhPrSource<'_> {
                 .filter(|login| !login.trim().is_empty())
                 .ok_or(MALFORMED)?;
             if self.policy.trusts_json(row) {
-                comments.push(Comment::new(author, body));
+                let id = row.get("id").and_then(Value::as_u64).filter(|id| *id != 0);
+                let operator = self.policy.is_operator_json(row);
+                if operator && id.is_none() && super::ratification_request::parse(body).is_some() {
+                    return Err(MALFORMED.to_owned());
+                }
+                comments.push(Comment {
+                    id,
+                    author: author.to_string(),
+                    body: body.to_string(),
+                    operator,
+                });
             }
         }
         Ok(comments)
@@ -2276,7 +3155,12 @@ pub struct MarkerComment {
     pub created_at: chrono::DateTime<chrono::Utc>,
     /// `html_url`: the link the report prints.
     pub url: String,
+    /// The author's login.
+    pub author: String,
     pub body: String,
+    /// Whether the trust policy judges the author an operator (#17493): the
+    /// report reads the operator's key request off the same rule the lane does.
+    pub operator: bool,
 }
 
 impl MarkerComment {
@@ -2288,14 +3172,22 @@ impl MarkerComment {
     #[must_use]
     pub fn from_record(row: &Value) -> Option<Self> {
         Some(MarkerComment {
-            id: row.get("id").and_then(Value::as_u64)?,
+            id: row
+                .get("id")
+                .and_then(Value::as_u64)
+                .filter(|id| *id != 0)?,
             created_at: row
                 .get("created_at")
                 .and_then(Value::as_str)
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())?
                 .with_timezone(&chrono::Utc),
             url: row.get("html_url").and_then(Value::as_str)?.to_string(),
+            author: row
+                .pointer("/user/login")
+                .and_then(Value::as_str)?
+                .to_string(),
             body: row.get("body").and_then(Value::as_str)?.to_string(),
+            operator: false,
         })
     }
 }
@@ -2341,6 +3233,16 @@ pub struct MarkerFound {
     /// The `reviewer=` the marker names: the session or role run that
     /// applied the key, its provenance. `None` for a legacy marker.
     pub reviewer: Option<String>,
+}
+
+impl MarkerFound {
+    pub(crate) fn on_pr(&self, block_id: &str) -> bool {
+        // GitHub owner and repository names are case-insensitive. The PR
+        // number still has to match the marker exactly.
+        self.block
+            .as_deref()
+            .is_none_or(|block| block.eq_ignore_ascii_case(block_id))
+    }
 }
 
 /// Every standalone key marker in `body` outside indented or fenced code
@@ -2416,12 +3318,15 @@ fn wire_key(name: &str) -> Key {
 /// always carries — names exactly this PR. A marker naming another head or
 /// another PR is no marker for this PR. When one comment holds both shapes
 /// for the key, the verdict-carrying one is the marker.
-fn marker_for(body: &str, key: Key, head_sha: &str, block_id: &str) -> Option<MarkerFound> {
-    let mut found = scan_markers(body).into_iter().filter(|m| {
-        m.key == key
-            && m.sha.eq_ignore_ascii_case(head_sha)
-            && m.block.as_deref().is_none_or(|b| b == block_id)
-    });
+pub(crate) fn marker_for(
+    body: &str,
+    key: Key,
+    head_sha: &str,
+    block_id: &str,
+) -> Option<MarkerFound> {
+    let mut found = scan_markers(body)
+        .into_iter()
+        .filter(|m| m.key == key && m.sha.eq_ignore_ascii_case(head_sha) && m.on_pr(block_id));
     let first = found.next()?;
     Some(
         found
@@ -2533,8 +3438,12 @@ pub fn resolve_status(
 /// What the status report reads from the PR's own record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrRecord {
+    /// The state from the PR record, when the forge supplied one.
+    pub state: Option<String>,
     /// The current head, a full 40-hex SHA.
     pub head_sha: String,
+    /// The target branch, when the forge supplied one.
+    pub base_ref: Option<String>,
     /// The PR's author as the forge reported it: `user.login`, `user.type`
     /// and `author_association`, so [`crate::comment_trust::TrustPolicy`]
     /// can say whether it is an operator.
@@ -2542,6 +3451,15 @@ pub struct PrRecord {
 }
 
 impl GhPrSource<'_> {
+    fn open_record(&self, pr: u64) -> Result<PrRecord, String> {
+        let record = self.pr_record(pr)?;
+        match record.state.as_deref() {
+            Some("open") => Ok(record),
+            Some("closed") => Err(format!("PR #{pr} is closed")),
+            _ => Err(format!("the open state of PR #{pr} could not be confirmed")),
+        }
+    }
+
     /// The PR's current head SHA, or why it could not be read (#14834).
     pub fn pr_head(&self, pr: u64) -> Result<String, String> {
         self.pr_record(pr).map(|r| r.head_sha)
@@ -2550,30 +3468,38 @@ impl GhPrSource<'_> {
     /// The PR's head and author (#15870), or why the record could not be
     /// read. The same fail-closed contract as the head check always had: a
     /// missing or malformed head is an error, never a guess.
+    ///
+    /// Sent as `gh api --include` (#17244), so the facade books the read with
+    /// its HTTP status and rate-limit headers; the status block is split off
+    /// before the record is parsed.
     pub fn pr_record(&self, pr: u64) -> Result<PrRecord, String> {
         let endpoint = format!("repos/{}/pulls/{pr}", self.nwo);
         let gh = std::path::PathBuf::from(crate::gh_invocation::gh_bin());
         let inv =
             crate::claim_reconciliation::gh_call::read("ratification.pr_head", &gh, self.root)
-                .args(["api", &endpoint]);
-        match inv.run() {
-            crate::cmd_out::CmdOutcome::Ran(out) if out.status.success() => {
-                let record: Value = serde_json::from_slice(&out.stdout)
-                    .map_err(|_| "PR record was not valid JSON".to_string())?;
-                let sha = record
-                    .pointer("/head/sha")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "head sha missing from the PR record".to_string())?;
-                if !is_full_sha(sha) {
-                    return Err("head sha in the PR record is not a full 40-hex SHA".to_string());
-                }
-                Ok(PrRecord {
-                    head_sha: sha.to_ascii_lowercase(),
-                    author: crate::comment_trust::Author::from_json(&record),
-                })
-            }
-            other => Err(super::ratification_dispatch::gh_failure_detail(&other)),
+                .read_class(self.read_class)
+                .args(["api", "--include", &endpoint]);
+        let response = included_response(inv.run())?;
+        let record: Value = serde_json::from_str(&response.body)
+            .map_err(|_| "PR record was not valid JSON".to_string())?;
+        let sha = record
+            .pointer("/head/sha")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "head sha missing from the PR record".to_string())?;
+        if !is_full_sha(sha) {
+            return Err("head sha in the PR record is not a full 40-hex SHA".to_string());
         }
+        let head_sha = sha.to_ascii_lowercase();
+        Ok(PrRecord {
+            state: record["state"].as_str().map(str::to_owned),
+            base_ref: record
+                .pointer("/base/ref")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            head_sha,
+            author: crate::comment_trust::Author::from_json(&record),
+        })
     }
 
     /// The PR's complete review history as the REST listing reports it, in
@@ -2586,7 +3512,7 @@ impl GhPrSource<'_> {
     /// dropped: no login, no operator.
     pub fn pr_reviews(&self, pr: u64) -> Result<Vec<Value>, String> {
         let list = self
-            .get_detailed(&format!("repos/{}/pulls/{pr}/reviews?per_page=100", self.nwo))
+            .get_detailed(&format!("repos/{}/pulls/{pr}/reviews", self.nwo))
             .map_err(|why| format!("reviews could not be read: {why}"))?;
         let Value::Array(list) = list else {
             return Err("reviews could not be read: listing was not an array".to_string());
@@ -2641,7 +3567,9 @@ impl GhPrSource<'_> {
             if !self.policy.trusts_json(row) {
                 continue;
             }
-            let comment = MarkerComment::from_record(row).ok_or(MALFORMED.to_string())?;
+            let operator = self.policy.is_operator_json(row);
+            let mut comment = MarkerComment::from_record(row).ok_or(MALFORMED.to_string())?;
+            comment.operator = operator;
             out.push(comment);
         }
         Ok(out)
@@ -3044,6 +3972,100 @@ mod tests {
         );
     }
 
+    /// #17448: the rubric comparison runs through the lane's own instruction
+    /// source on the head selection captured — the central rubric at each
+    /// pin's commit, then the target tree's at the PR's head in the repo
+    /// under review — before each session, and a stale target rubric reaches
+    /// that session's prompt while a tree without one gets the normal prompt.
+    #[test]
+    fn the_rubric_is_compared_at_the_captured_head_before_each_session() {
+        use crate::role_runner::ratification_dispatch::{tree_access_guidance, InstructionSource};
+        use crate::role_runner::{RoleInvocationRunner, RoleTickOutcome};
+        use std::cell::RefCell;
+
+        #[derive(Default)]
+        struct Inputs {
+            blobs: RefCell<Vec<(String, String, String)>>,
+        }
+        impl InstructionSource for Inputs {
+            fn fetch(&self, _pin: &Pin) -> Result<String, String> {
+                Ok("See [`rubric.md`](rubric.md) for the verdict definitions.".into())
+            }
+            fn repo_is_private(&self, _repo: &str) -> Option<bool> {
+                Some(true)
+            }
+            fn blob_sha(
+                &self,
+                repo: &str,
+                commit: &str,
+                path: &str,
+            ) -> Result<Option<String>, String> {
+                self.blobs
+                    .borrow_mut()
+                    .push((repo.into(), commit.into(), path.into()));
+                // The central rubric at each pin; the target tree carries a
+                // different EE rubric and no market one.
+                Ok(match (repo, path) {
+                    ("o/ee", "rubric.md") => Some("1".repeat(40)),
+                    ("o/mk", "rubric.md") => Some("2".repeat(40)),
+                    ("fixture/example", "ratification/ee-key/rubric.md") => Some("3".repeat(40)),
+                    _ => None,
+                })
+            }
+        }
+
+        #[derive(Default)]
+        struct NoSink;
+        impl CommentSink for NoSink {
+            fn post(&self, _pr: u64, _body: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        /// Both sessions succeed; the prompts are kept.
+        #[derive(Default)]
+        struct Prompts(Vec<String>);
+        impl RoleInvocationRunner for Prompts {
+            fn invoke(&mut self, _role: &str, prompt: &str) -> RoleTickOutcome {
+                self.0.push(prompt.to_string());
+                RoleTickOutcome::Success
+            }
+        }
+
+        let mut cfg = enabled();
+        cfg.ee.as_mut().unwrap().commit = SHA.into();
+        cfg.market.as_mut().unwrap().commit = SHA.into();
+        let prs = one_pr("alice", request(), vec![]);
+        let inputs = Inputs::default();
+        let mut runner = Prompts::default();
+        let mut adapter = RunnerRef(&mut runner as &mut dyn RoleInvocationRunner);
+        let _ = run_lane_stats(&cfg, None, "fixture/example", &prs, &inputs, &NoSink, &mut adapter);
+        assert_eq!(
+            inputs.blobs.borrow().as_slice(),
+            [
+                ("o/ee".into(), SHA.into(), "rubric.md".into()),
+                ("fixture/example".into(), SHA.into(), "ratification/ee-key/rubric.md".into()),
+                ("o/mk".into(), SHA.into(), "rubric.md".into()),
+                ("fixture/example".into(), SHA.into(), "ratification/market-key/rubric.md".into()),
+            ]
+        );
+        let [ee, market] = runner.0.as_slice() else {
+            panic!("two sessions: {:?}", runner.0)
+        };
+        for prompt in [ee, market] {
+            assert_eq!(prompt.matches(tree_access_guidance().as_str()).count(), 1, "{prompt}");
+            assert!(prompt.contains("PR: fixture/example#7@") && prompt.contains(SHA), "{prompt}");
+        }
+        assert!(ee.contains("Stale rubric in the PR's tree"), "{ee}");
+        assert!(
+            ee.contains(&format!("`ratification/ee-key/rubric.md` at `{SHA}`"))
+                && ee.contains("`o/ee:rubric.md` at commit"),
+            "{ee}"
+        );
+        assert!(!market.contains("Stale rubric in the PR's tree"), "{market}");
+        assert!(!market.contains("Rubric not verified"), "{market}");
+    }
+
     fn file(name: &str, head: &str) -> ChangedFile {
         ChangedFile {
             filename: name.into(),
@@ -3054,6 +4076,15 @@ mod tests {
     }
 
     const DECLARES: &str = "This record is ratified on merge.";
+
+    #[test]
+    fn a_readable_declaration_does_not_mask_an_unreadable_candidate() {
+        let mut gone = file("spec/unavailable.md", "");
+        gone.head_content = None;
+        let files = vec![file("spec/ready.md", DECLARES), gone];
+        let got = match_state(1, "abc", &files, &ratification::Config::default(), &|_| None);
+        assert!(matches!(got, MatchState::Unreadable(r) if r.contains("spec/unavailable.md")));
+    }
 
     #[derive(Default)]
     struct Fake {
@@ -3066,8 +4097,12 @@ mod tests {
         fn open_prs(&self) -> Vec<OpenPr> {
             self.prs.clone()
         }
-        fn files(&self, pr: u64, _hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
-            Ok(self.files.get(&pr).cloned().unwrap_or_default())
+        fn files(
+            &self,
+            at: PrAt<'_>,
+            _hold: &ratification::Config,
+        ) -> Result<Vec<ChangedFile>, String> {
+            Ok(self.files.get(&at.pr).cloned().unwrap_or_default())
         }
         fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
             Ok(self.comments.get(&pr).cloned().unwrap_or_default())
@@ -3082,13 +4117,23 @@ mod tests {
         }}))
     }
 
+    fn listed_revision() -> PrAt<'static> {
+        PrAt {
+            repo: "o/r",
+            pr: 7,
+            head_sha: SHA,
+            base_ref: Some("main"),
+        }
+    }
+
     fn one_pr(author: &str, files: Vec<ChangedFile>, comments: Vec<Comment>) -> Fake {
         let mut f = Fake::default();
         f.prs.push(OpenPr {
             number: 7,
-            author: author.into(),
+            author: Some(author.into()),
             head_sha: SHA.into(),
             base_ref: Some("main".into()),
+            updated_at: None,
         });
         f.files.insert(7, files);
         f.comments.insert(7, comments);
@@ -3139,7 +4184,9 @@ mod tests {
             vec![Selection::Candidate {
                 pr: 7,
                 head_sha: SHA.into(),
-                missing: vec![Key::Ee, Key::Market]
+                lifted: vec![],
+                missing: vec![Key::Ee, Key::Market],
+                passed_over: false
             }]
         );
     }
@@ -3157,7 +4204,9 @@ mod tests {
             vec![Selection::Candidate {
                 pr: 7,
                 head_sha: SHA.into(),
-                missing: vec![Key::Ee, Key::Market]
+                lifted: vec![],
+                missing: vec![Key::Ee, Key::Market],
+                passed_over: false
             }]
         );
         for clear in [
@@ -3207,8 +4256,12 @@ mod tests {
         fn open_prs(&self) -> Vec<OpenPr> {
             self.0.open_prs()
         }
-        fn files(&self, pr: u64, hold: &ratification::Config) -> Result<Vec<ChangedFile>, String> {
-            self.0.files(pr, hold)
+        fn files(
+            &self,
+            at: PrAt<'_>,
+            hold: &ratification::Config,
+        ) -> Result<Vec<ChangedFile>, String> {
+            self.0.files(at, hold)
         }
         fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
             self.0.trusted_comments(pr)
@@ -3238,7 +4291,7 @@ mod tests {
             }
             fn files(
                 &self,
-                _pr: u64,
+                _at: PrAt<'_>,
                 _hold: &ratification::Config,
             ) -> Result<Vec<ChangedFile>, String> {
                 Err("exit 1: HTTP 502".into())
@@ -3258,7 +4311,7 @@ mod tests {
     }
 
     #[test]
-    fn open_prs_from_keeps_only_rows_with_an_author_and_a_head() {
+    fn open_prs_from_keeps_every_head_even_without_an_author_or_base() {
         use crate::forge_pull_listing::RestPull;
         let row =
             |number: u32, author: Option<&str>, head: Option<&str>, base: Option<&str>| RestPull {
@@ -3279,18 +4332,20 @@ mod tests {
             row(11, Some("carol"), Some(SHA), None),
             row(12, Some("dan"), Some(SHA), Some("")),
         ]);
-        let pr = |number: u64, author: &str, base: Option<&str>| OpenPr {
+        let pr = |number: u64, author: Option<&str>, base: Option<&str>| OpenPr {
             number,
-            author: author.into(),
+            author: author.map(str::to_owned),
             head_sha: SHA.into(),
             base_ref: base.map(str::to_string),
+            updated_at: None,
         };
         assert_eq!(
             prs,
             vec![
-                pr(7, "alice", Some("main")),
-                pr(11, "carol", None),
-                pr(12, "dan", None)
+                pr(7, Some("alice"), Some("main")),
+                pr(8, None, Some("main")),
+                pr(11, Some("carol"), None),
+                pr(12, Some("dan"), None)
             ]
         );
     }
@@ -3332,9 +4387,10 @@ esac
             first,
             vec![OpenPr {
                 number: 7,
-                author: "alice".into(),
+                author: Some("alice".into()),
                 head_sha: SHA.into(),
-                base_ref: Some("main".into())
+                base_ref: Some("main".into()),
+                updated_at: None
             }]
         );
         assert_eq!(second, first, "the 304 serves the rows the 200 did");
@@ -3353,8 +4409,8 @@ esac
     /// A `gh` stand-in for the lane's three per-PR reads (#15877): the changed
     /// files page and the comment page answer `--include` requests with a
     /// `200` and an ETag, or a `304` when that ETag is presented; the head
-    /// content answers a raw read. A `fail` file fails the two listings, a
-    /// `failraw` file the raw read.
+    /// content answers a raw read behind an `--include` status block (#15893).
+    /// A `fail` file fails the two listings, a `failraw` file the raw read.
     fn write_lane_gh(
         dir: &std::path::Path,
         files: &str,
@@ -3371,11 +4427,12 @@ printf '%s\n' "$*" >> '{log}'
 case "$*" in
   *'Accept: application/vnd.github.raw'*)
     if test -f '{failraw}'; then echo 'gh: Not Found (HTTP 404)' 1>&2; exit 1; fi
-    cat '{head}'; exit 0 ;;
+    printf 'HTTP/2.0 200 OK\r\n\r\n'; cat '{head}'; exit 0 ;;
 esac
 test "$1" = api && test "$2" = --include || exit 64
 if test -f '{fail}'; then echo 'gh: Something went wrong (HTTP 502)' 1>&2; exit 1; fi
 case "$3" in
+  *'/pulls/7') printf 'HTTP/2.0 200 OK\r\n\r\n'; echo '{{"state":"open","head":{{"sha":"{SHA}"}},"base":{{"ref":"main"}}}}'; exit 0 ;;
   *'/pulls/7/files?per_page=100&page=1') etag=f1; body=files.json ;;
   *'/issues/7/comments?per_page=100&page=1') etag=c1; body=comments.json ;;
   *) exit 64 ;;
@@ -3444,27 +4501,30 @@ cat "${{0%/*}}/$body"
         let _routing = lane_routing(dir.path(), program);
         let policy = lane_policy();
         let source = GhPrSource::new(dir.path(), "o/r", &policy);
-        // The listing named the head, as a pass does before any per-PR read.
-        source.refs.borrow_mut().insert(7, SHA.into());
         let hold = ratification::Config::default();
 
         let sink = tempfile::tempdir().unwrap();
         set_test_sink_dir(Some(sink.path().to_path_buf()));
         // Cold: every read is charged.
-        let cold = source.files(7, &hold).expect("files");
+        let cold = source.files(listed_revision(), &hold).expect("files");
         assert_eq!(cold[0].head_content.as_deref(), Some("This record is ratified on merge."));
         source.trusted_comments(7).expect("comments");
         // Warm: the conditional listings answer 304, serving what the 200 did;
         // the raw read is plain, so it is charged again.
-        assert_eq!(source.files(7, &hold).expect("files"), cold);
+        assert_eq!(source.files(listed_revision(), &hold).expect("files"), cold);
         source.trusted_comments(7).expect("comments");
         // Forced failures.
         std::fs::write(dir.path().join("fail"), "").unwrap();
-        assert!(source.files(7, &hold).unwrap_err().contains("502"));
+        assert!(source
+            .files(listed_revision(), &hold)
+            .unwrap_err()
+            .contains("502"));
         assert!(source.trusted_comments(7).unwrap_err().contains("502"));
         std::fs::remove_file(dir.path().join("fail")).unwrap();
         std::fs::write(dir.path().join("failraw"), "").unwrap();
-        let unread = source.files(7, &hold).expect("the listing itself reads");
+        let unread = source
+            .files(listed_revision(), &hold)
+            .expect("the listing itself reads");
         assert!(unread[0].head_content.is_none(), "an unread file keeps no content");
         assert_eq!(
             source
@@ -3497,7 +4557,8 @@ cat "${{0%/*}}/$body"
             rows.iter().all(|r| r.operation != UNKNOWN_OPERATION),
             "an unattributed read: {rows:?}"
         );
-        assert_eq!(rows.len(), 3, "exactly the three per-PR reads: {rows:?}");
+        assert_eq!(counts("pr.view-state"), (3, 0, 0), "each successful list has a revision check");
+        assert_eq!(rows.len(), 4, "exactly the four per-PR reads: {rows:?}");
         // The raw read is attributed by name, where the facade books it.
         assert_eq!(forge_op_for("ratification.raw"), Some(ops::GIT_READ_OBJECTS));
     }
@@ -3505,7 +4566,10 @@ cat "${{0%/*}}/$body"
     /// A `gh` stand-in for the lane's three remaining reads (#15912): the PR
     /// record (`GET pulls/{n}`), the pin's commit (`GET commits/{sha}`) and
     /// the repo's visibility (`GET repos/{o}/{r}`), plus the instruction
-    /// content a resolved pin goes on to read. A `fail` file fails them all.
+    /// content a resolved pin goes on to read. The record answers only an
+    /// `--include` request, behind its status block (#17244); the commit and
+    /// visibility reads are also behind one (#15893). A `fail` file fails
+    /// them all.
     fn write_record_gh(dir: &std::path::Path) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         std::fs::write(dir.join("instructions.md"), "Review the key.").unwrap();
@@ -3513,12 +4577,15 @@ cat "${{0%/*}}/$body"
             r#"#!/bin/sh
 if test -f '{fail}'; then echo 'gh: Something went wrong (HTTP 502)' 1>&2; exit 1; fi
 case "$*" in
-  *'Accept: application/vnd.github.raw'*) cat '{instructions}'; exit 0 ;;
+  *'Accept: application/vnd.github.raw'*) printf 'HTTP/2.0 200 OK\r\n\r\n'; cat '{instructions}'; exit 0 ;;
 esac
-case "$2" in
-  repos/o/r/pulls/7) printf '%s' '{{"head":{{"sha":"{sha}"}},"user":{{"login":"fixture-owner","type":"User"}},"author_association":"OWNER"}}' ;;
-  repos/o/instructions/commits/{sha}) printf '%s' '{sha}' ;;
-  repos/o/r) printf 'false' ;;
+case "$*" in
+  *repos/o/instructions/commits/{sha}*) printf 'HTTP/2.0 200 OK\r\n\r\n%s' '{sha}' ;;
+  *'repos/o/r --jq .private') printf 'HTTP/2.0 200 OK\r\n\r\nfalse' ;;
+  *repos/o/r/pulls/7)
+    test "$2" = --include || exit 64
+    printf 'HTTP/2.0 200 OK\r\n\r\n%s' '{{"head":{{"sha":"{sha}"}},"user":{{"login":"fixture-owner","type":"User"}},"author_association":"OWNER"}}'
+    exit 0 ;;
   *) exit 64 ;;
 esac
 "#,
@@ -3596,13 +4663,312 @@ esac
         assert_eq!(rows.len(), 3, "exactly the three reads: {rows:?}");
     }
 
+    /// The status block a core read answers with under `--include`, as
+    /// `printf` prints it: a `200` with the free rate-limit headers. A read's
+    /// arm adds its own last header, if it has one, then the blank line
+    /// before the body.
+    const INCLUDED_200: &str = r"HTTP/2.0 200 OK\r\nX-Ratelimit-Resource: core\r\nX-Ratelimit-Limit: 15000\r\nX-Ratelimit-Remaining: 4446\r\nX-Ratelimit-Used: 10554\r\nX-Ratelimit-Reset: 1899999999\r\n";
+
+    /// A `gh` stand-in for the lane's PR record and review-history reads
+    /// (#17244), answering like the real one: a status block only when
+    /// `--include` was asked for, then the body. The record is `pr.json`.
+    /// Page 1 of the review history is `reviews-1.json`, every later page
+    /// `reviews-2.json`; a page's `Link` header names the next page — page
+    /// 1's unless a `last1` file exists, a later page's while an `endless`
+    /// file exists. A `fail` file fails every read and a `fail2` file every page
+    /// past the first, with gh's `502` diagnostic; a `bare` file leaves the
+    /// status block off, and a `notfound` file answers `404` with a zero
+    /// exit. Anything else is a refusal, so a read the test did not plan is
+    /// loud. Returns the program and the log every argv was appended to.
+    fn write_measured_gh(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let log = dir.join("gh.log");
+        let script = format!(
+            r#"printf '%s\n' "$*" >> '{log}'
+if test -f '{fail}'; then echo 'gh: Something went wrong (HTTP 502)' 1>&2; exit 1; fi
+test "$1" = api && test "$2" = --include || exit 64
+if test -f '{notfound}'; then printf 'HTTP/2.0 404 Not Found\r\n\r\n{{"message":"Not Found"}}\n'; exit 0; fi
+block() {{
+  test -f '{bare}' || printf '{block}'
+  test -z "$link" || printf 'Link: <https://api.github.com/repositories/7/pulls/7/reviews?per_page=100&page=2>; rel="next"\r\n'
+  printf '\r\n'
+}}
+case "$3" in
+  repos/o/r/pulls/7) block; cat '{pr}' ;;
+  'repos/o/r/pulls/7/reviews?per_page=100&page=1') test -f '{last1}' || link=1; block; cat '{reviews1}' ;;
+  'repos/o/r/pulls/7/reviews?per_page=100&page='*)
+    test ! -f '{fail2}' || {{ echo 'gh: Something went wrong (HTTP 502)' 1>&2; exit 1; }}
+    test ! -f '{endless}' || link=1
+    block; cat '{reviews2}' ;;
+  *) echo "unexpected: $*" 1>&2; exit 64 ;;
+esac"#,
+            log = log.display(),
+            fail = dir.join("fail").display(),
+            fail2 = dir.join("fail2").display(),
+            bare = dir.join("bare").display(),
+            notfound = dir.join("notfound").display(),
+            last1 = dir.join("last1").display(),
+            endless = dir.join("endless").display(),
+            block = INCLUDED_200,
+            pr = dir.join("pr.json").display(),
+            reviews1 = dir.join("reviews-1.json").display(),
+            reviews2 = dir.join("reviews-2.json").display(),
+        );
+        (crate::gh_invocation::test_support::stub(dir, "gh-measured", &script), log)
+    }
+
+    /// The sink lines a read booked: the `calls-` files of `sink`, as JSON.
+    fn sink_lines(sink: &std::path::Path) -> Vec<serde_json::Value> {
+        let mut lines = Vec::new();
+        for entry in std::fs::read_dir(sink).unwrap().flatten() {
+            if entry.file_name().to_string_lossy().starts_with("calls-") {
+                let text = std::fs::read_to_string(entry.path()).unwrap();
+                lines.extend(text.lines().map(|l| serde_json::from_str(l).unwrap()));
+            }
+        }
+        lines
+    }
+
+    /// The row booked under `caller`.
+    fn booked<'a>(lines: &'a [serde_json::Value], caller: &str) -> &'a serde_json::Value {
+        lines
+            .iter()
+            .find(|l| l["c"] == caller)
+            .unwrap_or_else(|| panic!("no {caller} row in {lines:?}"))
+    }
+
+    /// The row is `ok` under `operation` with the response's rate-limit
+    /// headers: its status block was read, so `github-spend` books it
+    /// charged, never `unmeasured`.
+    fn assert_measured(row: &serde_json::Value, operation: &str) {
+        assert_eq!((row["o"].as_str(), row["op"].as_str()), (Some("ok"), Some(operation)), "{row}");
+        assert_eq!(
+            (row["rem"].as_u64(), row["usd"].as_u64(), row["rst"].as_i64()),
+            (Some(4446), Some(10554), Some(1_899_999_999)),
+            "no rate-limit headers on the row: {row}"
+        );
+    }
+
+    /// Run `read` over a [`write_measured_gh`] stub in `dir`, with the call
+    /// sink on this thread: every argv the stub saw, and the rows booked.
+    fn measured_reads(
+        dir: &std::path::Path,
+        read: impl FnOnce(&GhPrSource<'_>),
+    ) -> (String, Vec<serde_json::Value>) {
+        use crate::forge_call_stats::set_test_sink_dir;
+        let (program, log) = write_measured_gh(dir);
+        let _routing = lane_routing(dir, program);
+        let policy = lane_policy();
+        let source = GhPrSource::new(dir, "o/r", &policy);
+        let sink = tempfile::tempdir().unwrap();
+        set_test_sink_dir(Some(sink.path().to_path_buf()));
+        read(&source);
+        set_test_sink_dir(None);
+        (std::fs::read_to_string(&log).unwrap_or_default(), sink_lines(sink.path()))
+    }
+
+    /// A formal review record as the REST listing reports it.
+    fn review(id: u64) -> Value {
+        json!({"id": id, "state": "APPROVED", "commit_id": SHA, "user": {"login": "fixture-owner"}})
+    }
+
+    /// #17244: the PR record read goes out as `gh api --include`, so the
+    /// facade books it with its status and rate-limit headers — never the
+    /// bare `ok` that `github-spend` reports as `unmeasured` — and the caller
+    /// still gets the record: the head, and the author the trust policy reads.
+    #[cfg(unix)]
+    #[test]
+    fn the_pr_record_read_is_booked_with_its_http_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("pr.json"),
+            json!({"head": {"sha": SHA}, "user": {"login": "alice", "type": "User"},
+                   "author_association": "NONE"})
+            .to_string(),
+        )
+        .unwrap();
+        let (argv, lines) = measured_reads(dir.path(), |source| {
+            let record = source.pr_record(7).expect("record");
+            assert_eq!(record.head_sha, SHA);
+            assert_eq!(record.author.login.as_deref(), Some("alice"));
+        });
+        assert_eq!(argv, "api --include repos/o/r/pulls/7\n");
+        assert_eq!(lines.len(), 1, "one read, one row: {lines:?}");
+        assert_measured(booked(&lines, "ratification.pr_head"), "pr.view-state");
+    }
+
+    /// #17244: the review history is read one `gh api --include` page at a
+    /// time, so each page is booked with its own HTTP evidence — never the
+    /// bare `ok` that `github-spend` reports as `unmeasured` — and a history
+    /// that spans pages comes back whole, in the forge's order.
+    #[cfg(unix)]
+    #[test]
+    fn the_review_history_is_booked_page_by_page_and_read_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        // A full first page that names the next one, then a short last page.
+        let page_one: Vec<_> = (1..=100).map(review).collect();
+        std::fs::write(
+            dir.path().join("reviews-1.json"),
+            serde_json::to_string(&page_one).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("reviews-2.json"),
+            serde_json::to_string(&vec![review(101), review(102)]).unwrap(),
+        )
+        .unwrap();
+        let (argv, lines) = measured_reads(dir.path(), |source| {
+            let history = source.pr_reviews(7).expect("reviews");
+            let ids: Vec<u64> = history.iter().map(|r| r["id"].as_u64().unwrap()).collect();
+            assert_eq!(
+                ids,
+                (1..=102).collect::<Vec<_>>(),
+                "every review of both pages, in the forge's order"
+            );
+        });
+        assert_eq!(
+            argv,
+            "api --include repos/o/r/pulls/7/reviews?per_page=100&page=1\n\
+             api --include repos/o/r/pulls/7/reviews?per_page=100&page=2\n"
+        );
+        let rows: Vec<_> = lines
+            .iter()
+            .filter(|l| l["c"] == "ratification.pr_reviews")
+            .collect();
+        assert_eq!((lines.len(), rows.len()), (2, 2), "one row per page: {lines:?}");
+        for row in rows {
+            assert_measured(row, "review.list-formal");
+        }
+    }
+
+    /// #17244: the forge's `Link` header ends the walk, and a short page that
+    /// names a next page does not — nor does a full page that names none,
+    /// since a proxy may drop the header. Each case is `(rows on page 1,
+    /// whether page 1 names the next, rows on page 2, pages read, reviews)`.
+    #[cfg(unix)]
+    #[test]
+    fn the_review_walk_follows_the_link_header_and_never_stops_at_a_full_page() {
+        for (first, named, second, pages, reviews) in [
+            (3, false, 0, 1, 3),
+            (100, false, 0, 2, 100),
+            (3, true, 2, 2, 5),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let page = |n: usize| {
+                serde_json::to_string(&(1..=n as u64).map(review).collect::<Vec<_>>()).unwrap()
+            };
+            std::fs::write(dir.path().join("reviews-1.json"), page(first)).unwrap();
+            std::fs::write(dir.path().join("reviews-2.json"), page(second)).unwrap();
+            if !named {
+                std::fs::write(dir.path().join("last1"), "").unwrap();
+            }
+            let (argv, _) = measured_reads(dir.path(), |source| {
+                assert_eq!(source.pr_reviews(7).expect("reviews").len(), reviews);
+            });
+            assert_eq!(argv.lines().count(), pages, "{first}/{named}/{second}: {argv}");
+        }
+    }
+
+    /// #17244: a history whose every page names the next is a `Link` loop,
+    /// not a listing. The walk stops at the page budget and the read is an
+    /// error — never the pages it managed to read.
+    #[cfg(unix)]
+    #[test]
+    fn a_review_history_that_never_ends_is_an_error_at_the_page_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("reviews-1.json"), "[]").unwrap();
+        std::fs::write(dir.path().join("reviews-2.json"), "[]").unwrap();
+        std::fs::write(dir.path().join("endless"), "").unwrap();
+        let (argv, _) = measured_reads(dir.path(), |source| {
+            let why = source.pr_reviews(7).unwrap_err();
+            assert!(why.contains("fills all 30 pages"), "{why}");
+        });
+        assert_eq!(argv.lines().count(), 30, "{argv}");
+    }
+
+    /// #17244: the walk keeps the deadline the one `--paginate` process had.
+    /// With no time left it sends no page and is an error — never a shorter
+    /// history.
+    #[cfg(unix)]
+    #[test]
+    fn a_review_walk_out_of_time_sends_no_page_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("reviews-1.json"), "[]").unwrap();
+        let (program, log) = write_measured_gh(dir.path());
+        let _routing = lane_routing(dir.path(), program);
+        let policy = lane_policy();
+        let source = GhPrSource::new(dir.path(), "o/r", &policy);
+        let why = source
+            .listing_pages("repos/o/r/pulls/7/reviews", std::time::Instant::now())
+            .unwrap_err();
+        assert!(why.contains("outlived its"), "{why}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), "", "no page was sent");
+    }
+
+    /// #17244: both reads fail closed on an answer that is not a `2xx` status
+    /// block followed by the body the read expects — a zero exit with no
+    /// block to split, a non-`2xx` block, a malformed body, a `gh` failure —
+    /// and a review history whose later page fails or does not parse is
+    /// unread, never its first page alone.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_that_is_not_a_2xx_block_and_its_body_fails_closed() {
+        // (name, the stub file that makes it answer so, what each read says)
+        for (name, file, said) in [
+            ("bare", "bare", "no 2xx HTTP status block"),
+            ("notfound", "notfound", "no 2xx HTTP status block"),
+            ("fail", "fail", "502"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("pr.json"), "{}").unwrap();
+            std::fs::write(dir.path().join("reviews-1.json"), "[]").unwrap();
+            std::fs::write(dir.path().join(file), "").unwrap();
+            measured_reads(dir.path(), |source| {
+                let why = source.pr_record(7).unwrap_err();
+                assert!(why.contains(said), "{name}, record: {why}");
+                let why = source.pr_reviews(7).unwrap_err();
+                assert!(why.contains(said), "{name}, reviews: {why}");
+            });
+        }
+
+        // A malformed body: the record is not JSON, the listing not an array.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pr.json"), "{").unwrap();
+        std::fs::write(dir.path().join("reviews-1.json"), "[{").unwrap();
+        std::fs::write(dir.path().join("last1"), "").unwrap();
+        measured_reads(dir.path(), |source| {
+            assert!(source.pr_record(7).unwrap_err().contains("not valid JSON"));
+            assert!(source.pr_reviews(7).unwrap_err().contains("did not parse"));
+        });
+
+        // A later page that fails, or that does not parse, loses the history.
+        for (file, second, said) in [("fail2", "[]", "502"), ("", "[{", "did not parse")] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("reviews-1.json"),
+                serde_json::to_string(&vec![review(1)]).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(dir.path().join("reviews-2.json"), second).unwrap();
+            if !file.is_empty() {
+                std::fs::write(dir.path().join(file), "").unwrap();
+            }
+            let (argv, _) = measured_reads(dir.path(), |source| {
+                let why = source.pr_reviews(7).unwrap_err();
+                assert!(why.contains(said), "{file}: {why}");
+            });
+            assert_eq!(argv.lines().count(), 2, "the walk reached the second page: {argv}");
+        }
+    }
+
     /// A `gh` stand-in for every read the lane and the status report make
     /// (#15928): the open-PR listing, PR 7's changed files and its comment
     /// page (`--include`, each with its ETag), the head content of a
-    /// candidate file, the PR's record and its review history. Anything else
+    /// candidate file, the PR's record and its review history — the last two
+    /// only under `--include`, behind a status block (#17244). Anything else
     /// is a refusal, so a read the test did not plan is loud. A pass that
     /// dispatches (#16859) also reads a pin's commit and the target repo's
-    /// visibility, and its instruction pins are answered by the raw case.
+    /// visibility, and its instruction pins are answered by the raw case —
+    /// those three behind an `--include` status block (#15893).
     fn write_pass_gh(dir: &std::path::Path, comments: &str) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         std::fs::write(
@@ -3619,21 +4985,34 @@ esac
         .unwrap();
         std::fs::write(dir.join("comments.json"), comments).unwrap();
         std::fs::write(dir.join("head.txt"), "This record is ratified on merge.").unwrap();
+        std::fs::write(
+            dir.join("pr.json"),
+            json!({
+                "state": "open", "head": {"sha": SHA}, "user": {"login": "alice", "type": "User"},
+                "author_association": "NONE", "base": {"ref": "main"}
+            })
+            .to_string(),
+        )
+        .unwrap();
         let script = format!(
             r#"#!/bin/sh
 case "$*" in
-  *'Accept: application/vnd.github.raw'*) cat '{head}'; exit 0 ;;
-  *'If-None-Match'*) printf 'HTTP/2.0 304 Not Modified\r\n\r\n'; exit 1 ;;
+  *'Accept: application/vnd.github.raw'*) printf 'HTTP/2.0 200 OK\r\n\r\n'; cat '{head}'; exit 0 ;;
   *'pulls?state=open'*) etag=p1; body=listing.json ;;
-  *'/pulls/7/files?'*) etag=f1; body=files.json ;;
+  *'/pulls/7/files?'*) body=files.json; etag=$(cksum < "${{0%/*}}/$body" | cut -d' ' -f1) ;;
   *'/issues/7/comments?'*) etag=c1; body=comments.json ;;
-  *repos/o/r/pulls/7/reviews*) echo '[]'; exit 0 ;;
-  *'/commits/'*) printf '%s' '{sha}'; exit 0 ;;
-  *'repos/o/r --jq .private') printf 'false'; exit 0 ;;
+  *repos/o/r/pulls/7/reviews*) test "$2" = --include || exit 64; printf 'HTTP/2.0 200 OK\r\n\r\n[]'; exit 0 ;;
+  *'/commits/'*) printf 'HTTP/2.0 200 OK\r\n\r\n%s' '{sha}'; exit 0 ;;
+  *'repos/o/r --jq .private') printf 'HTTP/2.0 200 OK\r\n\r\nfalse'; exit 0 ;;
   *repos/o/r/pulls/7)
-    printf '%s' '{{"head":{{"sha":"{sha}"}},"user":{{"login":"alice","type":"User"}},"author_association":"NONE"}}'
+    test "$2" = --include || exit 64
+    if test -f "${{0%/*}}/pr-unavailable"; then echo 'gh: Service Unavailable (HTTP 503)' >&2; exit 1; fi
+    printf 'HTTP/2.0 200 OK\r\n\r\n'; cat "${{0%/*}}/pr.json"
     exit 0 ;;
   *) echo "unexpected: $*" 1>&2; exit 64 ;;
+esac
+case "$*" in
+  *"If-None-Match: W/\"$etag\""*) printf 'HTTP/2.0 304 Not Modified\r\n\r\n'; exit 1 ;;
 esac
 printf 'HTTP/2.0 200 OK\r\nEtag: W/"%s"\r\n\r\n' "$etag"
 cat "${{0%/*}}/$body"
@@ -3704,9 +5083,8 @@ cat "${{0%/*}}/$body"
             readers_at_reserve()
         });
         assert!(source.open_prs().is_empty(), "a shed listing is no listing");
-        assert!(source.refs.borrow().is_empty(), "and names no head");
         assert!(source
-            .files(7, &hold)
+            .files(listed_revision(), &hold)
             .unwrap_err()
             .contains("could not be read"));
         assert!(source
@@ -3740,21 +5118,24 @@ cat "${{0%/*}}/$body"
             },
             program,
         );
-        source.refs.borrow_mut().insert(7, SHA.into());
-        let files = source.files(7, &hold).unwrap();
-        assert_eq!(files.len(), 1, "the file list itself reads");
-        assert!(files[0].head_content.is_none(), "a shed head content is unread");
+        let why = source.files(listed_revision(), &hold).unwrap_err();
+        assert!(why.contains("loom-shed"), "{why}");
         let why = source
             .read_failure(7, "ratification/requests/a.md")
             .unwrap();
         assert!(why.contains("loom-shed"), "{why}");
-        assert!(!matches_pr(7, &files, &hold), "an unread candidate file is not selected");
         let shed: Vec<_> = test_routing::seen()
             .into_iter()
             .filter(|s| s.shed)
             .collect();
-        assert_eq!(shed.len(), 1, "{shed:?}");
-        assert_eq!((shed[0].op, shed[0].class), ("ratification.raw", ReadClass::Hygiene));
+        let ops: Vec<_> = shed.iter().map(|s| (s.op, s.class)).collect();
+        assert_eq!(
+            ops,
+            [
+                ("ratification.raw", ReadClass::Hygiene),
+                ("ratification.pr_head", ReadClass::Hygiene)
+            ]
+        );
     }
 
     /// #15928: `ratification-lane status` reads through `GhPrSource::new`,
@@ -3807,6 +5188,462 @@ cat "${{0%/*}}/$body"
                 "ratification.pr_reviews"
             ]
         );
+
+        let files = source
+            .files(listed_revision(), &ratification::Config::default())
+            .unwrap();
+        assert_eq!(files[0].head_content.as_deref(), Some("This record is ratified on merge."));
+        assert_eq!(*routed.borrow(), [ReadClass::Gate; 2], "status comment and file pages");
+        let raw: Vec<_> = test_routing::seen()
+            .into_iter()
+            .filter(|s| s.op == "ratification.raw")
+            .collect();
+        assert_eq!(raw.len(), 1, "{raw:?}");
+        assert_eq!(raw[0].class, ReadClass::Gate);
+        assert!(!raw[0].shed);
+    }
+
+    fn enable_status_lane(root: &std::path::Path) {
+        std::fs::create_dir(root.join(".loom")).unwrap();
+        std::fs::write(
+            root.join(".loom/config.json"),
+            json!({
+                "ratificationLane": {
+                    "enabled": true,
+                    "ee": {"repo":"o/ee","path":"i.md","commit": SHA},
+                    "market": {"repo":"o/mk","path":"i.md","commit": SHA}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn init_status_checkout(root: &std::path::Path, nwo: &str) {
+        use crate::test_git_helpers::run;
+        run(root, &["init", "-q"]);
+        run(
+            root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                &format!("https://github.com/{nwo}.git"),
+            ],
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_from_a_linked_worktree_uses_the_primary_config_and_attempts() {
+        use super::super::ratification_attempts::{self, AttemptRecord, Ledger};
+        use crate::cli::ratification_lane_cmd::status_from_cwd;
+        use crate::git_utils::git_run;
+
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("primary checkout");
+        let linked = dir.path().join("linked checkout");
+        std::fs::create_dir(&primary).unwrap();
+        let git = |args: &[&str]| {
+            let out = git_run(&primary, args).unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init"]);
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "commit",
+            "--allow-empty",
+            "--no-gpg-sign",
+            "-m",
+            "fixture",
+        ]);
+        git(&["remote", "add", "origin", "https://github.com/o/r.git"]);
+        git(&["worktree", "add", "--detach", linked.to_str().unwrap()]);
+        let subdir = linked.join("src");
+        std::fs::create_dir(&subdir).unwrap();
+
+        let program = write_pass_gh(&primary, "[]");
+        enable_status_lane(&primary);
+        std::fs::create_dir(primary.join(".loom-local")).unwrap();
+        std::fs::rename(primary.join(".loom/config.json"), primary.join(".loom-local/local.json"))
+            .unwrap();
+        let mut ledger = Ledger::default();
+        for _ in 0..ratification_attempts::MAX_COUNTED_ATTEMPTS_PER_WINDOW {
+            ledger.record(AttemptRecord {
+                repo: "o/r".into(),
+                pr: 7,
+                head_sha: SHA.into(),
+                key: "ee".into(),
+                class: "output_missing".into(),
+                at: chrono::Utc::now(),
+            });
+        }
+        ratification_attempts::save(&ratification_attempts::ledger_path(&primary), &ledger)
+            .unwrap();
+
+        let _routing = lane_routing(&primary, program);
+        let reader = fixture_reader(&primary);
+        let _store = crate::forge_etag_store::install_test_route(move |_| reader.clone());
+        let expected = status_from_cwd(&primary, None, 7).unwrap();
+        assert!(expected.contains("LANE: ELIGIBLE"), "{expected}");
+        assert!(expected.contains("ee: CAPPED") && expected.contains("3/3"), "{expected}");
+        for cwd in [&linked, &subdir] {
+            assert_eq!(status_from_cwd(cwd, None, 7).unwrap(), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn status_for_an_explicit_repo_uses_its_workspace_or_reports_unknown() {
+        use crate::cli::ratification_lane_cmd::status_from_cwd;
+        use crate::workspace_registry::REGISTRY_PATH_ENV;
+
+        let caller = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        init_status_checkout(caller.path(), "o/caller");
+        init_status_checkout(target.path(), "o/r");
+        enable_status_lane(caller.path());
+        let registry = caller.path().join("workspaces.json");
+        let _env = crate::env_test_support::EnvGuard::set(REGISTRY_PATH_ENV, &registry);
+
+        // Only the invoking checkout trusts this account. Its marker must
+        // not satisfy a key for the requested repository.
+        let config = caller.path().join(".loom/config.json");
+        let mut settings: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        settings["forge"] = json!({"trustedCommenters": ["caller-reviewer"]});
+        std::fs::write(config, settings.to_string()).unwrap();
+        let comments = json!([{
+            "id": 11, "user": {"login":"caller-reviewer", "type":"User"}, "author_association":"NONE",
+            "created_at":"2026-12-18T12:00:00Z", "html_url":"https://example.test/comment/11",
+            "body":format!("<!-- ratify:key=ee sha={SHA} -->")
+        }, {
+            "id": 12, "user": {"login":"loom-fleet-dispatch[bot]", "type":"Bot"}, "author_association":"NONE",
+            "created_at":"2026-12-18T12:01:00Z", "html_url":"https://example.test/comment/12",
+            "body":format!("<!-- RATIFY-KEY: market verdict=competitive block=o/r#7 sha={SHA} reviewer=review-session date=2026-12-18 -->")
+        }]);
+        let gh = write_pass_gh(caller.path(), &comments.to_string());
+        let _routing = lane_routing(caller.path(), gh);
+        let reader = fixture_reader(caller.path());
+        let _store = crate::forge_etag_store::install_test_route(move |_| reader.clone());
+        let report = || status_from_cwd(caller.path(), Some("o/r"), 7).unwrap();
+
+        let unknown = report();
+        assert!(unknown.contains("LANE: unknown — workspace configuration for o/r"), "{unknown}");
+        assert!(
+            unknown.contains("ee: MISSING") && unknown.contains("market: effective"),
+            "{unknown}"
+        );
+        assert!(unknown.contains("GATE: HOLD — waiting on: ee key."), "{unknown}");
+        assert!(unknown.contains("target workspace ledger unavailable"), "{unknown}");
+
+        std::fs::write(&registry, json!({"workspaces":[{"root":target.path()}]}).to_string())
+            .unwrap();
+        let from_target = status_from_cwd(target.path(), None, 7).unwrap();
+        assert!(from_target.contains("LANE: off"), "{from_target}");
+        assert!(from_target.contains("ee: MISSING"), "{from_target}");
+        assert_eq!(report(), from_target);
+        assert_eq!(status_from_cwd(caller.path(), Some("O/R"), 7).unwrap(), from_target);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_matches_completed_keys_and_attempts_across_repo_casing() {
+        use crate::cli::ratification_lane_cmd::status_from_cwd;
+        use crate::role_runner::ratification_attempts::{AttemptRecord, Ledger};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_status_checkout(root, "o/r");
+        enable_status_lane(root);
+        let comments = json!([{
+            "id": 11, "user": {"login":"ee-reviewer", "type":"User"}, "author_association":"MEMBER",
+            "created_at":"2026-12-18T12:00:00Z", "html_url":"https://example.test/comment/11",
+            "body":format!("<!-- RATIFY-KEY: ee verdict=approve block=O/r#7 sha={SHA} reviewer=ee-session date=2026-12-18 -->")
+        }, {
+            "id": 12, "user": {"login":"market-reviewer", "type":"User"}, "author_association":"MEMBER",
+            "created_at":"2026-12-18T12:01:00Z", "html_url":"https://example.test/comment/12",
+            "body":format!("<!-- RATIFY-KEY: market verdict=competitive block=o/R#7 sha={SHA} reviewer=market-session date=2026-12-18 -->")
+        }]);
+        let mut ledger = Ledger::default();
+        let now = chrono::Utc::now();
+        for (repo, seconds_ago) in ["o/R", "O/r", "O/R"].into_iter().zip(0..) {
+            ledger.record(AttemptRecord {
+                repo: repo.into(),
+                pr: 7,
+                head_sha: SHA.into(),
+                key: "ee".into(),
+                class: "output_missing".into(),
+                at: now - chrono::TimeDelta::seconds(seconds_ago),
+            });
+        }
+        ratification_attempts::save(&ratification_attempts::ledger_path(root), &ledger).unwrap();
+
+        let gh = write_pass_gh(root, &comments.to_string());
+        let _routing = lane_routing(root, gh);
+        let reader = fixture_reader(root);
+        let _store = crate::forge_etag_store::install_test_route(move |_| reader.clone());
+
+        let report = status_from_cwd(root, Some("o/r"), 7).unwrap();
+        assert!(report.contains("GATE: PASS"), "{report}");
+        assert!(report.contains("ee: CAPPED") && report.contains("3/3"), "{report}");
+        assert!(!report.contains("LANE:"), "{report}");
+        assert_eq!(status_from_cwd(root, Some("O/R"), 7).unwrap(), report);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_head_without_a_listed_author_gets_the_same_decision_as_status() {
+        use crate::cli::ratification_lane_cmd::status_from_cwd;
+
+        let declaring = "Status: Proposed.\n\nMerging the PR that carries this record ratifies it with the operator's consent.";
+        let deferred = "Status: PARTIALLY RATIFIED.\n\nRatification is a separate, operator-approved PR that flips this status line. Both independent reviews are required before that later PR merges.";
+        for (head, body, token, row) in [
+            (SHA, declaring, "eligible", "selection would dispatch: ee, market"),
+            (
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                deferred,
+                "clear",
+                "LANE: not eligible",
+            ),
+            (
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "Status: Proposed. On merge, this PR ratifies the record with the operator's sign-off.",
+                "eligible",
+                "selection would dispatch: ee, market",
+            ),
+            (
+                "cccccccccccccccccccccccccccccccccccccccc",
+                "Status: Partially Ratified. Ratification is a separate, operator-approved PR that flips this status line. The remaining rows are ratified when that later PR is merged.",
+                "clear",
+                "LANE: not eligible",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            init_status_checkout(root, "o/r");
+            enable_status_lane(root);
+            let gh = write_pass_gh(root, "[]");
+            let pr = json!({"number":7, "state":"open", "user":null, "head":{"sha":head}, "base":{"ref":"main"}});
+            std::fs::write(root.join("pr.json"), pr.to_string()).unwrap();
+            std::fs::write(root.join("listing.json"), json!([pr]).to_string()).unwrap();
+            std::fs::write(root.join("head.txt"), body).unwrap();
+            let _routing = lane_routing(root, gh);
+            let reader = fixture_reader(root);
+            let _store = crate::forge_etag_store::install_test_route(move |_| reader.clone());
+            let policy = lane_policy();
+            let source = GhPrSource::new(root, "o/r", &policy).with_read_class(ReadClass::Hygiene);
+            let found = find_candidates_decided(&enabled(), None, &source);
+            assert_eq!(found.decisions.len(), 1);
+            let decision = &found.decisions[0];
+            assert_eq!(
+                (decision.pr, decision.head_sha.as_str(), decision.token()),
+                (7, head, token)
+            );
+            assert_eq!(
+                (found.selections.len(), found.unreadable),
+                (usize::from(token == "eligible"), 0)
+            );
+            let report = status_from_cwd(root, None, 7).unwrap();
+            assert!(report.contains("PR author: unknown") && report.contains(row), "{report}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_uses_one_comment_snapshot_and_only_selects_open_prs() {
+        use crate::cli::ratification_lane_cmd::status_report;
+        use crate::forge_etag_store;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        // The gate, request row and lane row all describe the same history.
+        // Count requests even when the conditional reader answers from cache.
+        let request = json!({
+            "id": 11, "user": {"login": "alice", "type": "User"}, "author_association": "OWNER",
+            "created_at": "2026-12-18T12:00:00Z", "html_url": "https://example.test/comment/11",
+            "body": format!("<!-- loom:ratification-key-request head={SHA} key=ee -->")
+        });
+        for state in ["open", "closed"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            init_status_checkout(root, "o/r");
+            let program = write_pass_gh(root, &json!([request]).to_string());
+            enable_status_lane(root);
+            std::fs::write(
+                root.join("pr.json"),
+                json!({"state":state, "head":{"sha":SHA}}).to_string(),
+            )
+            .unwrap();
+            if state == "open" {
+                // A detector-clear PR can only dispatch the requested key.
+                std::fs::write(root.join("files.json"), "[]").unwrap();
+            }
+            let _routing = lane_routing(root, program);
+            let reader = fixture_reader(root);
+            let reads = Rc::new(RefCell::new(Vec::new()));
+            let recorded = reads.clone();
+            let _store = forge_etag_store::install_test_route(move |req| {
+                recorded
+                    .borrow_mut()
+                    .push(req.affinity_key.unwrap_or_default().to_owned());
+                reader.clone()
+            });
+            let report = status_report(root, "o/r", 7).unwrap();
+            let reads = reads.borrow();
+            assert_eq!(
+                reads
+                    .iter()
+                    .filter(|url| url.contains("/issues/7/comments"))
+                    .count(),
+                1,
+                "{reads:?}"
+            );
+            assert!(
+                report.contains("ee: MISSING") && report.contains("market: MISSING"),
+                "{report}"
+            );
+            assert!(report.contains("pending"), "{report}");
+            if state == "open" {
+                assert!(report.contains("selection would dispatch: ee."), "{report}");
+                assert!(report.contains("LANE: ELIGIBLE — an operator requested"), "{report}");
+            } else {
+                assert!(
+                    report.contains("LANE: not eligible — the lane selects only open PRs"),
+                    "{report}"
+                );
+                assert!(reads.iter().all(|url| !url.contains("/pulls/7/files")), "{reads:?}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_requires_a_verified_open_revision_after_the_file_read() {
+        use crate::cli::ratification_lane_cmd::status_report;
+
+        for (state, head, unavailable, reason) in [
+            ("open", SHA, false, "LANE: ELIGIBLE"),
+            ("closed", SHA, false, "PR #7 is closed"),
+            ("open", SHA, true, "503"),
+            ("open", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", false, "head moved"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let program = write_pass_gh(root, "[]");
+            init_status_checkout(root, "o/r");
+            enable_status_lane(root);
+            let _routing = lane_routing(root, program);
+            let reader = fixture_reader(root);
+            let path = root.to_owned();
+            let _store = crate::forge_etag_store::install_test_route(move |req| {
+                if req.affinity_key.is_some_and(|url| url.contains("/files?")) {
+                    std::fs::write(
+                        path.join("pr.json"),
+                        json!({
+                            "state":state, "head":{"sha":head}, "base":{"ref":"main"}
+                        })
+                        .to_string(),
+                    )
+                    .unwrap();
+                    if unavailable {
+                        std::fs::write(path.join("pr-unavailable"), "").unwrap();
+                    }
+                }
+                reader.clone()
+            });
+            let report = status_report(root, "o/r", 7).unwrap();
+            let row = report
+                .lines()
+                .find(|line| line.starts_with("LANE:"))
+                .unwrap();
+            assert!(row.contains(reason), "{row}");
+            if reason != "LANE: ELIGIBLE" {
+                assert!(row.starts_with("LANE: unknown"), "{row}");
+            }
+            assert!(
+                report.contains("GATE: HOLD") && report.contains("Attempts on this host"),
+                "{report}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unverified_file_list_neither_selects_nor_settles_the_listed_revision() {
+        use crate::role_runner::ratification_settled::Remembered;
+        for (head, base, unavailable) in [
+            ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "main", false),
+            (SHA, "release", false),
+            (SHA, "main", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let program = write_pass_gh(root, "[]");
+            let _routing = lane_routing(root, program);
+            let reader = fixture_reader(root);
+            let _store = crate::forge_etag_store::install_test_route(move |_| reader.clone());
+            let policy = lane_policy();
+            let source = GhPrSource::new(root, "o/r", &policy).with_read_class(ReadClass::Hygiene);
+            let memory = std::sync::Mutex::new(LaneMemory::default());
+            let tick = || {
+                let prs = Remembered::new(&source, &memory, "o/r", None, &chrono::Utc::now);
+                find_candidates_decided(&enabled(), None, &prs)
+            };
+            let declaring = std::fs::read(root.join("files.json")).unwrap();
+            let original = std::fs::read(root.join("pr.json")).unwrap();
+            std::fs::write(
+                root.join("files.json"),
+                r#"[{"filename":"src/lib.rs","status":"modified"}]"#,
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("pr.json"),
+                json!({
+                    "state":"open", "head":{"sha":head}, "base":{"ref":base}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            if unavailable {
+                std::fs::write(root.join("pr-unavailable"), "").unwrap();
+            }
+            let first = tick();
+            assert_eq!(first.decisions[0].head_sha, SHA);
+            assert_eq!(first.decisions[0].outcome, Outcome::Unreadable(Unread::Files));
+            assert!(first.selections.is_empty());
+            assert!(memory.lock().unwrap().settled.is_empty());
+
+            // The listed revision returns. The foreign code-only list must
+            // not suppress this head's declaration on the next tick.
+            std::fs::write(root.join("files.json"), declaring).unwrap();
+            std::fs::write(root.join("pr.json"), original).unwrap();
+            if unavailable {
+                std::fs::remove_file(root.join("pr-unavailable")).unwrap();
+            }
+            let next = tick();
+            assert!(
+                matches!(&next.selections[..], [Selection::Candidate { head_sha, missing, .. }]
+                if head_sha == SHA && missing == &[Key::Ee, Key::Market]),
+                "{next:?}"
+            );
+
+            // The verified Hold reuses its files. A fresh record is needed
+            // only alongside a fresh file list.
+            std::fs::write(root.join("pr-unavailable"), "").unwrap();
+            let reads = crate::gh_invocation::test_routing::seen().len();
+            assert_eq!(tick().selections, next.selections);
+            assert!(crate::gh_invocation::test_routing::seen()[reads..]
+                .iter()
+                .all(|s| !matches!(
+                    s.op,
+                    "ratification.pr_files" | "ratification.pr_head" | "ratification.raw"
+                )));
+        }
     }
 
     /// #15928: a shed read is an unread one, however far a pass gets before
@@ -3990,8 +5827,9 @@ cat "${{0%/*}}/$body"
     /// #16859: the re-read right before a marker is posted is one more
     /// Hygiene read of the comment history. When the router sheds it, the
     /// pass withholds the marker as `post_failed` — never minting on an
-    /// unread history — and that PR backs off; once it is served again the
-    /// keys post.
+    /// unread history — and each withheld key is one counted attempt
+    /// (#15329), with no backoff; once the page is served again the keys
+    /// post.
     #[cfg(unix)]
     #[test]
     fn a_shed_reread_before_the_post_withholds_the_marker() {
@@ -3999,7 +5837,7 @@ cat "${{0%/*}}/$body"
         use crate::forge_identity::{ReadClass, RouteRequest};
         use crate::gh_invocation::cwd_route::{CwdAnswer, DeriveEnv};
         use crate::gh_invocation::test_routing::{self, TestRouting};
-        use crate::role_runner::ratification_attempts::LaneMemory;
+        use crate::role_runner::ratification_attempts::{ledger_path, load, LaneMemory};
         use crate::role_runner::ratification_dispatch::GhInstructionSource;
         use std::cell::Cell;
         use std::rc::Rc;
@@ -4041,10 +5879,11 @@ cat "${{0%/*}}/$body"
         let instructions = GhInstructionSource { root: dir.path() };
         let sink = Posted::default();
         let memory = std::sync::Mutex::new(LaneMemory::default());
+        let ledger = ledger_path(dir.path());
         let now = Cell::new(chrono::Utc::now());
         let state = LaneState {
             memory: &memory,
-            ledger: None,
+            ledger: Some(&ledger),
             clock: &|| now.get(),
         };
 
@@ -4078,33 +5917,17 @@ cat "${{0%/*}}/$body"
         }
         let o = TickOutcome::from_pass(&pass);
         assert_eq!((o.posted, o.withheld, o.superseded), (0, 2, 0));
+        // The sessions were spent and nothing was posted: one counted
+        // attempt per key (#15329), and no backoff.
+        let records = load(&ledger).unwrap().attempts;
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert!(records.iter().all(|a| a.class == "post_failed"), "{records:?}");
 
-        // Pass 2: the PR is backed off, so no session runs and only
-        // selection's read is made.
+        // Pass 2: with the page served again (the conditional reader's
+        // `304`), nothing holds the keys back: both sessions run again and
+        // both keys post.
         shed.set(false);
-        let mut idle = Reviewing {
-            last: Cell::new(None),
-            calls: Vec::new(),
-            shed: None,
-        };
         let routes = comment_routes.get();
-        let pass = run_lane_stats_with(
-            &cfg,
-            None,
-            "o/r",
-            &source,
-            &instructions,
-            &sink,
-            &mut idle,
-            &state,
-        );
-        assert!(idle.calls.is_empty());
-        assert_eq!((pass.deferred, pass.held), (2, 1));
-        assert_eq!(comment_routes.get(), routes + 1);
-
-        // Pass 3: after the backoff the re-reads are served again (the
-        // conditional reader's `304`), and both keys post.
-        now.set(now.get() + chrono::TimeDelta::minutes(16));
         let mut r = Reviewing {
             last: Cell::new(None),
             calls: Vec::new(),
@@ -4115,7 +5938,7 @@ cat "${{0%/*}}/$body"
         assert_eq!(r.calls, ["ratification-ee", "ratification-market"]);
         assert_eq!(
             comment_routes.get(),
-            routes + 5,
+            routes + 4,
             "selection, the re-read before the dispatch and two before the posts"
         );
         assert!(
@@ -4124,6 +5947,7 @@ cat "${{0%/*}}/$body"
             pass.results
         );
         assert_eq!(TickOutcome::from_pass(&pass).posted, 2);
+        assert_eq!(load(&ledger).unwrap().attempts.len(), 2, "a posted key adds no record");
         let posted = sink.0.borrow();
         assert!(posted[0].starts_with("<!-- RATIFY-KEY: ee "), "{posted:?}");
         assert!(posted[1].starts_with("<!-- RATIFY-KEY: market "), "{posted:?}");
@@ -4133,8 +5957,8 @@ cat "${{0%/*}}/$body"
     /// Hygiene read. When the router sheds it, the pass dispatches nothing
     /// for that PR — no session, no instruction read — and withholds its
     /// keys as `post_failed`, never reviewing on a history it did not read;
-    /// the PR backs off, and once the page is served again both keys run
-    /// and post.
+    /// each is one counted attempt (#15329), with no backoff, and once the
+    /// page is served again both keys run and post.
     #[cfg(unix)]
     #[test]
     fn a_shed_reread_before_the_dispatch_withholds_the_sessions() {
@@ -4142,7 +5966,7 @@ cat "${{0%/*}}/$body"
         use crate::forge_identity::{ReadClass, RouteRequest};
         use crate::gh_invocation::cwd_route::{CwdAnswer, DeriveEnv};
         use crate::gh_invocation::test_routing::{self, TestRouting};
-        use crate::role_runner::ratification_attempts::LaneMemory;
+        use crate::role_runner::ratification_attempts::{ledger_path, load, LaneMemory};
         use crate::role_runner::ratification_dispatch::GhInstructionSource;
         use std::cell::Cell;
         use std::rc::Rc;
@@ -4186,10 +6010,11 @@ cat "${{0%/*}}/$body"
         let instructions = GhInstructionSource { root: dir.path() };
         let sink = Posted::default();
         let memory = std::sync::Mutex::new(LaneMemory::default());
+        let ledger = ledger_path(dir.path());
         let now = Cell::new(chrono::Utc::now());
         let state = LaneState {
             memory: &memory,
-            ledger: None,
+            ledger: Some(&ledger),
             clock: &|| now.get(),
         };
 
@@ -4222,34 +6047,17 @@ cat "${{0%/*}}/$body"
             (o.reason, o.selected, o.ran, o.posted, o.withheld, o.superseded),
             ("held", 1, 0, 0, 2, 0)
         );
+        // `post_failed` is one class with the refused post (#15329): each key
+        // is one counted attempt, and no backoff starts.
+        let records = load(&ledger).unwrap().attempts;
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert!(records.iter().all(|a| a.class == "post_failed"), "{records:?}");
 
-        // Pass 2: the PR is backed off, so no session runs and no re-read
-        // is made — only selection's read, served again.
-        served.set(comment_routes.get() + 1);
-        let mut idle = Reviewing {
-            last: Cell::new(None),
-            calls: Vec::new(),
-            shed: None,
-        };
-        let routes = comment_routes.get();
-        let pass = run_lane_stats_with(
-            &cfg,
-            None,
-            "o/r",
-            &source,
-            &instructions,
-            &sink,
-            &mut idle,
-            &state,
-        );
-        assert!(idle.calls.is_empty());
-        assert_eq!((pass.deferred, pass.held), (2, 1));
-        assert_eq!(comment_routes.get(), routes + 1);
-
-        // Pass 3: after the backoff the re-read is served again (the
-        // conditional reader's `304`), both sessions run, and both keys post.
+        // Pass 2: with the page served again (the conditional reader's
+        // `304`), nothing holds the keys back: both sessions run, and both
+        // keys post.
         served.set(u32::MAX);
-        now.set(now.get() + chrono::TimeDelta::minutes(16));
+        let routes = comment_routes.get();
         let mut r = Reviewing {
             last: Cell::new(None),
             calls: Vec::new(),
@@ -4260,7 +6068,7 @@ cat "${{0%/*}}/$body"
         assert_eq!(r.calls, ["ratification-ee", "ratification-market"]);
         assert_eq!(
             comment_routes.get(),
-            routes + 5,
+            routes + 4,
             "selection, the re-read before the dispatch and two before the posts"
         );
         assert!(
@@ -4269,6 +6077,7 @@ cat "${{0%/*}}/$body"
             pass.results
         );
         assert_eq!(TickOutcome::from_pass(&pass).posted, 2);
+        assert_eq!(load(&ledger).unwrap().attempts.len(), 2, "a posted key adds no record");
         let posted = sink.0.borrow();
         assert!(posted[0].starts_with("<!-- RATIFY-KEY: ee "), "{posted:?}");
         assert!(posted[1].starts_with("<!-- RATIFY-KEY: market "), "{posted:?}");
@@ -4359,7 +6168,11 @@ cat "${{0%/*}}/$body"
         let policy = lane_policy();
         let source = GhPrSource::new(dir.path(), "o/r", &policy);
         let fresh = source.trusted_comments(7).expect("comments");
-        assert_eq!(fresh, vec![Comment::new("fixture-owner", &marker)], "only the trusted author");
+        assert_eq!(
+            fresh,
+            vec![Comment::by_operator(1, "fixture-owner", &marker)],
+            "only the trusted author, judged an operator by the same policy (#17493)"
+        );
         assert_eq!(
             source.trusted_comments(7).expect("comments"),
             fresh,
@@ -4376,6 +6189,74 @@ cat "${{0%/*}}/$body"
         assert!(!calls[0].contains("If-None-Match"), "the first read is a 200: {calls:?}");
         assert!(calls[1].contains(r#"If-None-Match: W/"c1""#), "the rest are 304s: {calls:?}");
         assert!(calls[2].contains(r#"If-None-Match: W/"c1""#), "{calls:?}");
+    }
+
+    /// #17493: "operator" is the trust policy's judgement of the comment's
+    /// author — never the login's spelling, never trust itself. The fleet
+    /// App and the allowlist are trusted, and neither is an operator.
+    #[test]
+    fn trusted_comments_judge_the_operator_by_the_trust_policy() {
+        use crate::comment_trust::TrustPolicy;
+        use crate::fleet_store::admins::Admins;
+        let dir = tempfile::tempdir().unwrap();
+        let request = format!("<!-- loom:ratification-key-request head={SHA} -->");
+        let row = |id: u64, login: &str, kind: &str, association: &str| {
+            json!({
+                "id": id,
+                "created_at": "2026-12-18T10:00:00Z",
+                "html_url": format!("https://example/pull/7#issuecomment-{id}"),
+                "user":{"login": login, "type": kind},
+                "author_association": association,
+                "body": request
+            })
+        };
+        let comments = json!([
+            row(1, "fixture-owner", "User", "OWNER"),
+            row(2, "fleet-bot[bot]", "Bot", "NONE"),
+            row(3, "some-automation", "User", "NONE"),
+            row(4, "fixture-admin", "User", "NONE")
+        ])
+        .to_string();
+        let (program, _log) = write_lane_gh(dir.path(), "[]", &comments);
+        let _routing = lane_routing(dir.path(), program);
+        let policy = TrustPolicy::new(
+            crate::forge_identity::FleetLogins::single("fleet-bot"),
+            None,
+            vec!["some-automation".to_string()],
+        )
+        .with_admins(Admins {
+            logins: vec!["fixture-admin".to_string()],
+            ..Admins::default()
+        });
+        let source = GhPrSource::new(dir.path(), "o/r", &policy);
+
+        let trusted = source.trusted_comments(7).expect("comments");
+        let authors: Vec<&str> = trusted.iter().map(|c| c.author.as_str()).collect();
+        assert_eq!(
+            authors,
+            [
+                "fixture-owner",
+                "fleet-bot[bot]",
+                "some-automation",
+                "fixture-admin"
+            ],
+            "all four are trusted"
+        );
+        let operators: Vec<&str> = trusted
+            .iter()
+            .filter(|c| c.operator)
+            .map(|c| c.author.as_str())
+            .collect();
+        assert_eq!(operators, ["fixture-owner", "fixture-admin"]);
+
+        // The report's read carries the same judgement.
+        let linked = source.marker_comments(7).expect("comments");
+        let operators: Vec<&str> = linked
+            .iter()
+            .filter(|c| c.operator)
+            .map(|c| c.author.as_str())
+            .collect();
+        assert_eq!(operators, ["fixture-owner", "fixture-admin"]);
     }
 
     #[test]
@@ -4450,7 +6331,9 @@ cat "${{0%/*}}/$body"
             vec![Selection::Candidate {
                 pr: 7,
                 head_sha: SHA.into(),
-                missing: vec![Key::Market]
+                lifted: vec![],
+                missing: vec![Key::Market],
+                passed_over: false
             }]
         );
         let stale = "f".repeat(40);
@@ -4460,7 +6343,9 @@ cat "${{0%/*}}/$body"
             vec![Selection::Candidate {
                 pr: 7,
                 head_sha: SHA.into(),
-                missing: vec![Key::Ee, Key::Market]
+                lifted: vec![],
+                missing: vec![Key::Ee, Key::Market],
+                passed_over: false
             }]
         );
     }
@@ -4475,10 +6360,10 @@ cat "${{0%/*}}/$body"
             }
             fn files(
                 &self,
-                pr: u64,
+                at: PrAt<'_>,
                 hold: &ratification::Config,
             ) -> Result<Vec<ChangedFile>, String> {
-                self.0.files(pr, hold)
+                self.0.files(at, hold)
             }
             fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
                 Err("exit 1: HTTP 502".into())
@@ -4499,7 +6384,9 @@ cat "${{0%/*}}/$body"
             vec![Selection::Candidate {
                 pr: 7,
                 head_sha: SHA.into(),
-                missing: vec![Key::Ee, Key::Market]
+                lifted: vec![],
+                missing: vec![Key::Ee, Key::Market],
+                passed_over: false
             }]
         );
     }
@@ -4517,6 +6404,420 @@ cat "${{0%/*}}/$body"
             other => panic!("expected refusal, got {other:?}"),
         }
         // A different lane session is fine.
+        assert_eq!(find_candidates(&enabled(), Some("lane-1"), &src).len(), 1);
+    }
+
+    /// #17492: the incident's decision record, reconstructed — an operator
+    /// ruling ratifies part of the spec and leaves the rest proposed, so the
+    /// status reads `PARTIALLY RATIFIED`, and the record's own head reviews
+    /// and merge are the ratification act. The files live in a private repo
+    /// and are not copied.
+    const PARTIAL_DR: &str = "spec/decision-records/DR-0001-target-spec.md";
+    const PARTIAL_RECORD: &str = "- **Status**: PARTIALLY RATIFIED — row 1 (supply) and the global\n  conditions of the target spec are ratified; rows 2–8 stay **proposed**\n  (operator ruling on PR #7, 2026-12-16: partial ratification). The ratification act is the EE and market\n  review recorded on that head, the operator's ratification, and the merge\n  commit; this line states the status that merges with them.";
+    const ROW_STATUS: &str =
+        "Status: row 1 and the verification conditions are ratified; rows 2–8 are proposed.";
+
+    /// #17492: the detector read that head as `Clear`, so the lane keyed no
+    /// head of the PR while the gate waited on both keys. With both markers
+    /// at an older head only, the enabled lane selects it through its
+    /// ordinary candidate path and each missing key reaches dispatch.
+    #[test]
+    fn a_partially_ratified_head_is_selected_and_both_missing_keys_reach_dispatch() {
+        use crate::role_runner::ratification_dispatch::InstructionSource;
+        use crate::role_runner::{RoleInvocationRunner, RoleTickOutcome};
+        use std::cell::RefCell;
+
+        struct Inputs;
+        impl InstructionSource for Inputs {
+            fn fetch(&self, _pin: &Pin) -> Result<String, String> {
+                Ok("fixture instructions".into())
+            }
+            fn repo_is_private(&self, _repo: &str) -> Option<bool> {
+                Some(false)
+            }
+        }
+        #[derive(Default)]
+        struct Sink(RefCell<Vec<(u64, String)>>);
+        impl CommentSink for Sink {
+            fn post(&self, pr: u64, body: &str) -> Result<(), String> {
+                self.0.borrow_mut().push((pr, body.into()));
+                Ok(())
+            }
+        }
+        /// Both sessions write a valid review; the roles asked are kept.
+        #[derive(Default)]
+        struct Reviewing(Vec<String>);
+        impl RoleInvocationRunner for Reviewing {
+            fn invoke(&mut self, role: &str, _prompt: &str) -> RoleTickOutcome {
+                self.0.push(role.into());
+                RoleTickOutcome::Success
+            }
+            fn last_output(&self) -> Option<String> {
+                Some(
+                    match self.0.last().map(String::as_str) {
+                        Some("ratification-market") => {
+                            "## Market-key review: fixture\n\n**Overall verdict:** competitive\n"
+                        }
+                        _ => "## EE-key review: fixture\n\n**Overall verdict:** approve\n",
+                    }
+                    .into(),
+                )
+            }
+        }
+
+        // Both keys were keyed at an earlier head of this PR, never this one.
+        let older = format!("75d386ad{}", "0".repeat(32));
+        let src = one_pr(
+            "alice",
+            vec![
+                file("spec/README.md", ROW_STATUS),
+                file(PARTIAL_DR, PARTIAL_RECORD),
+                file("spec/target-spec.md", "**Status**: PARTIALLY RATIFIED — by DR-0001"),
+            ],
+            vec![marker("ee", &older), marker("market", &older)],
+        );
+        let mut cfg = enabled();
+        cfg.ee.as_mut().unwrap().commit = SHA.into();
+        cfg.market.as_mut().unwrap().commit = SHA.into();
+        assert_eq!(
+            find_candidates(&cfg, None, &src),
+            vec![Selection::Candidate {
+                pr: 7,
+                head_sha: SHA.into(),
+                missing: vec![Key::Ee, Key::Market],
+                lifted: vec![],
+                passed_over: false,
+            }]
+        );
+
+        let sink = Sink::default();
+        let mut runner = Reviewing::default();
+        let (results, refused, unreadable) =
+            run_lane_stats(&cfg, None, "fixture/example", &src, &Inputs, &sink, &mut runner);
+        assert_eq!((refused, unreadable), (0, 0));
+        assert_eq!(runner.0, ["ratification-ee", "ratification-market"]);
+        assert_eq!(
+            results,
+            vec![(7, vec![(Key::Ee, KeyPost::Posted), (Key::Market, KeyPost::Posted)])]
+        );
+        let posts = sink.0.borrow();
+        assert_eq!(posts.len(), 2, "one marker per dispatched key: {posts:?}");
+        for (key, verdict) in [("ee", "approve"), ("market", "competitive")] {
+            assert!(
+                posts
+                    .iter()
+                    .any(|(pr, body)| *pr == 7 && body.starts_with(&format!(
+                        "<!-- RATIFY-KEY: {key} verdict={verdict} block=fixture/example#7 sha={SHA} "
+                    ))),
+                "{key}: {posts:?}"
+            );
+        }
+    }
+
+    /// #17492: every PR a pass looks at has a decision naming why it was
+    /// selected or passed over, with the report's detail beside it, and the
+    /// tick's `unreadable` count is the same set.
+    #[test]
+    fn every_pr_selection_looked_at_has_a_decision_and_a_reason() {
+        /// A forge whose reads can fail per PR.
+        #[derive(Default)]
+        struct Failing {
+            prs: Vec<OpenPr>,
+            files: HashMap<u64, Result<Vec<ChangedFile>, String>>,
+            comments: HashMap<u64, Result<Vec<Comment>, String>>,
+        }
+        impl PrSource for Failing {
+            fn open_prs(&self) -> Vec<OpenPr> {
+                self.prs.clone()
+            }
+            fn files(
+                &self,
+                at: PrAt<'_>,
+                _hold: &ratification::Config,
+            ) -> Result<Vec<ChangedFile>, String> {
+                self.files.get(&at.pr).cloned().unwrap_or(Ok(Vec::new()))
+            }
+            fn trusted_comments(&self, pr: u64) -> Result<Vec<Comment>, String> {
+                self.comments.get(&pr).cloned().unwrap_or(Ok(Vec::new()))
+            }
+            fn read_failure(&self, _pr: u64, path: &str) -> Option<String> {
+                Some(format!("exit 1: HTTP 404 for {path}"))
+            }
+        }
+
+        let lease = Comment::new(
+            "loom-bot[bot]",
+            "<!-- loom:pr-lease-released role=builder host=h sweep=step-builder-9-1 -->",
+        );
+        let mut unreadable = file("spec/target-spec.md", "");
+        unreadable.head_content = None;
+        let forge = Failing {
+            prs: (1..=7)
+                .map(|number| OpenPr {
+                    number,
+                    author: Some("alice".into()),
+                    head_sha: SHA.into(),
+                    base_ref: Some("main".into()),
+                    updated_at: None,
+                })
+                .collect(),
+            files: HashMap::from([
+                (1, Ok(vec![file(PARTIAL_DR, PARTIAL_RECORD)])),
+                (2, Ok(vec![file("src/lib.rs", "fn main(){}")])),
+                (3, Ok(request())),
+                (4, Ok(vec![unreadable])),
+                (5, Err("exit 1: HTTP 502".into())),
+                (6, Ok(request())),
+                (7, Ok(request())),
+            ]),
+            comments: HashMap::from([
+                (3, Ok(vec![marker("ee", SHA), marker("market", SHA)])),
+                (6, Err("exit 1: HTTP 503".into())),
+                (7, Ok(vec![lease])),
+            ]),
+        };
+        let found = find_candidates_decided(&enabled(), Some("step-builder-9-1"), &forge);
+        assert_eq!(found.unreadable, 3);
+        let rows = |pass: &[Decision]| -> Vec<(u64, &'static str, Option<&'static str>, bool)> {
+            pass.iter()
+                .map(|d| (d.pr, d.token(), d.reason(), d.settled))
+                .collect()
+        };
+        assert_eq!(
+            rows(&found.decisions),
+            [
+                (1, "eligible", None, false),
+                (2, "clear", None, false),
+                (3, "complete", Some("marked"), false),
+                (4, "unreadable", Some("content"), false),
+                (5, "unreadable", Some("files"), false),
+                (6, "unreadable", Some("comments"), false),
+                (7, "refused", Some("builder_session"), false),
+            ]
+        );
+        assert_eq!(
+            found.decisions[0].outcome,
+            Outcome::Eligible {
+                missing: vec![Key::Ee, Key::Market],
+                lifted: vec![],
+            }
+        );
+        assert_eq!(
+            found.decisions[0].files,
+            [PARTIAL_DR],
+            "the report names the file that declares"
+        );
+        assert_eq!(found.decisions[1].files, Vec::<String>::new());
+        assert!(
+            found.decisions[3]
+                .why
+                .contains("spec/target-spec.md (exit 1: HTTP 404"),
+            "{}",
+            found.decisions[3].why
+        );
+        assert_eq!(found.decisions[4].why, "exit 1: HTTP 502");
+        assert_eq!(found.decisions[5].why, "exit 1: HTTP 503");
+        // The selections are what the decisions say, no more.
+        assert_eq!(found.selections.len(), 2);
+        assert!(matches!(
+            &found.selections[0],
+            Selection::Candidate { pr: 1, head_sha, missing, .. }
+                if head_sha == SHA && missing == &[Key::Ee, Key::Market]
+        ));
+        assert!(matches!(&found.selections[1], Selection::Refused { pr: 7, .. }));
+        assert_eq!(find_candidates_decided(&Config::disabled(), None, &forge), Found::default());
+    }
+
+    // ---- the operator's key request (#17493) ----
+
+    /// An operator's request at `head`, naming both keys or one.
+    fn operator_request(head: &str, key: Option<&str>) -> Comment {
+        let key = key.map(|k| format!(" key={k}")).unwrap_or_default();
+        Comment::by_operator(
+            1,
+            "alice",
+            &format!(
+                "<!-- loom:ratification-key-request head={head}{key} -->\nRun them before the \
+                 release cut."
+            ),
+        )
+    }
+
+    /// The consumption record the lane posts for `keys` at `head`.
+    fn receipt(head: &str, keys: &[Key]) -> Comment {
+        Comment::new(
+            "loom[bot]",
+            &super::super::ratification_request::consumed_body(head, keys, "alice"),
+        )
+    }
+
+    /// [`Fake`] whose one PR's thread moved only when the test says so.
+    struct Untouched(Fake);
+
+    impl PrSource for Untouched {
+        fn open_prs(&self) -> Vec<OpenPr> {
+            self.0.open_prs()
+        }
+        fn files(
+            &self,
+            at: PrAt<'_>,
+            hold: &ratification::Config,
+        ) -> Result<Vec<ChangedFile>, String> {
+            self.0.files(at, hold)
+        }
+        fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
+            panic!("a passed-over PR whose thread did not move is not read")
+        }
+        fn thread_moved(&self, _pr: u64) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_request_selects_a_pr_the_predicate_passed_over() {
+        // No file declares ratification-by-merge: not a candidate, until an
+        // operator asks for the keys at the head.
+        for (key, keys) in [
+            (None, vec![Key::Ee, Key::Market]),
+            (Some("ee"), vec![Key::Ee]),
+            (Some("market"), vec![Key::Market]),
+        ] {
+            let src = one_pr("alice", vec![], vec![operator_request(SHA, key)]);
+            assert_eq!(
+                find_candidates(&enabled(), None, &src),
+                vec![Selection::Candidate {
+                    pr: 7,
+                    head_sha: SHA.into(),
+                    missing: keys.clone(),
+                    lifted: keys,
+                    passed_over: true,
+                }],
+                "key={key:?}"
+            );
+        }
+        // Only the keys still missing: a key already marked at the head is
+        // complete, request or no request.
+        let src = one_pr("alice", vec![], vec![operator_request(SHA, None), marker("ee", SHA)]);
+        assert_eq!(
+            find_candidates(&enabled(), None, &src),
+            vec![Selection::Candidate {
+                pr: 7,
+                head_sha: SHA.into(),
+                missing: vec![Key::Market],
+                lifted: vec![Key::Market],
+                passed_over: true
+            }]
+        );
+    }
+
+    #[test]
+    fn a_stale_or_untrusted_or_consumed_request_selects_nothing() {
+        let stale = "f".repeat(40);
+        for comments in [
+            // Another head: the PR's head has moved since the request.
+            vec![operator_request(&stale, None)],
+            // Not an operator: an outsider's marker, a trusted App's and the
+            // daemon's own are prose, however trusted their markers are.
+            vec![Comment::new(
+                "stranger",
+                "<!-- loom:ratification-key-request head=0123456789abcdef0123456789abcdef01234567 -->",
+            )],
+            vec![Comment::new(
+                "loom-fleet-dispatch[bot]",
+                "<!-- loom:ratification-key-request head=0123456789abcdef0123456789abcdef01234567 -->",
+            )],
+            // A malformed marker is not a request.
+            vec![Comment::by_operator(1,
+                "alice",
+                "<!-- loom:ratification-key-request head=0123456789abcdef0123456789abcdef0123456 key=both -->",
+            )],
+            // Honoured once: the record that spent it follows it.
+            vec![operator_request(SHA, None), receipt(SHA, &[Key::Ee, Key::Market])],
+            vec![operator_request(SHA, Some("ee")), receipt(SHA, &[Key::Ee])],
+        ] {
+            let src = one_pr("alice", vec![], comments.clone());
+            assert!(
+                find_candidates(&enabled(), None, &src).is_empty(),
+                "{comments:?}"
+            );
+        }
+        // A key the record did not name still stands.
+        let src =
+            one_pr("alice", vec![], vec![operator_request(SHA, None), receipt(SHA, &[Key::Ee])]);
+        assert_eq!(
+            find_candidates(&enabled(), None, &src),
+            vec![Selection::Candidate {
+                pr: 7,
+                head_sha: SHA.into(),
+                missing: vec![Key::Market],
+                lifted: vec![Key::Market],
+                passed_over: true
+            }]
+        );
+    }
+
+    #[test]
+    fn a_passed_over_pr_is_read_for_a_request_only_once_its_thread_moved() {
+        let src = Untouched(one_pr("alice", vec![], vec![operator_request(SHA, None)]));
+        // The source vouches that nothing was added: the request cannot have
+        // landed, and the comment read is never made.
+        assert!(find_candidates(&enabled(), None, &src).is_empty());
+    }
+
+    #[test]
+    fn an_unread_thread_on_a_passed_over_pr_is_not_counted_unreadable() {
+        /// Fake whose comment read always fails.
+        struct Deaf(Fake);
+        impl PrSource for Deaf {
+            fn open_prs(&self) -> Vec<OpenPr> {
+                self.0.open_prs()
+            }
+            fn files(
+                &self,
+                at: PrAt<'_>,
+                hold: &ratification::Config,
+            ) -> Result<Vec<ChangedFile>, String> {
+                self.0.files(at, hold)
+            }
+            fn trusted_comments(&self, _pr: u64) -> Result<Vec<Comment>, String> {
+                Err("exit 1: HTTP 502".into())
+            }
+        }
+        // Not a candidate by the predicate either way: the unread thread
+        // cost the request check, which the next tick makes again, not a
+        // verdict on a PR the hold would have held.
+        let src = Deaf(one_pr("alice", vec![], vec![operator_request(SHA, None)]));
+        assert_eq!(find_candidates_counted(&enabled(), None, &src), (vec![], 0));
+    }
+
+    #[test]
+    fn a_request_on_a_held_pr_lifts_the_cap_and_nothing_else() {
+        let src = one_pr("alice", request(), vec![operator_request(SHA, Some("ee"))]);
+        assert_eq!(
+            find_candidates(&enabled(), None, &src),
+            vec![Selection::Candidate {
+                pr: 7,
+                head_sha: SHA.into(),
+                missing: vec![Key::Ee, Key::Market],
+                lifted: vec![Key::Ee],
+                passed_over: false
+            }]
+        );
+    }
+
+    #[test]
+    fn a_request_never_lifts_the_independence_rule() {
+        let lease = Comment::new(
+            "loom-bot[bot]",
+            "<!-- loom:pr-lease-released role=builder host=h sweep=step-builder-9-1 -->",
+        );
+        let src = one_pr("loom-bot[bot]", vec![], vec![lease, operator_request(SHA, None)]);
+        let got = find_candidates(&enabled(), Some("step-builder-9-1"), &src);
+        match got.as_slice() {
+            [Selection::Refused { pr: 7, reason }] => assert!(reason.contains("built the PR")),
+            other => panic!("expected refusal, got {other:?}"),
+        }
+        // Another lane session runs the requested keys.
         assert_eq!(find_candidates(&enabled(), Some("lane-1"), &src).len(), 1);
     }
 }

@@ -584,9 +584,9 @@ fn a_captain_hold_arms_the_pair_until_it_ends() {
     let dir = tempdir().unwrap();
     let (mut reg, _) = fixture_registry(dir.path());
     let now = Utc::now();
-    reg.arm_captain_hold(9, StepRole::Judge, 0);
+    reg.arm_captain_hold(9, StepRole::Judge, 0, None);
     assert!(!reg.step_cooldowns(now).is_cooling(9, StepRole::Judge, now));
-    reg.arm_captain_hold(9, StepRole::Judge, 120);
+    reg.arm_captain_hold(9, StepRole::Judge, 120, None);
     let cooling = reg.step_cooldowns(now);
     assert!(cooling.is_cooling(9, StepRole::Judge, now));
     assert!(!cooling.is_cooling(9, StepRole::Doctor, now));
@@ -784,4 +784,184 @@ fn a_refused_escalated_draw_waits_a_fixed_cooldown() {
     let counters = registry.lock().unwrap().step_ledger_counters().clone();
     assert!(*counters.by_class.get(&OutcomeClass::Refused).unwrap() >= 3);
     assert_eq!(counters.repeat_capped, 0, "a refusal is not a run");
+}
+
+#[test]
+fn champion_held_settlement_records_forge_ladder_at_evaluated_head_and_preserves_probe_failure() {
+    use crate::observability::pick_journal::Journal;
+    use crate::observability::step_verdict::{
+        self, refusals::RefusalStore, Context, Source, StagedStep,
+    };
+    use crate::step_dispatch::{outcome_ledger, step_end};
+    use crate::sweep_registry::step_spawn::ended::{AttemptEvidence, EndedStep};
+
+    const ITEM: u32 = 17;
+    const SWEEP_ID: &str = "step-champion_merge-17-1797148285";
+    const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const NEXT_HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    let formats = [
+        (
+            "codex-backtick",
+            "codex",
+            format!(
+                "codex\nPR #{ITEM} remains held for human merge.\n\n\
+                 `CHAMPION-STEP mode=pr item={ITEM} outcome=held head={HEAD}`\n\
+                 tokens used\n53,715\n"
+            ),
+        ),
+        (
+            "codex-json-tab-separated",
+            "codex",
+            format!(
+                "{{\"type\":\"item.completed\",\"item\":{{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"PR #{ITEM} remains held for human merge.\\n\\nCHAMPION-STEP\\tmode=pr\\titem={ITEM}\\toutcome=held\\thead={HEAD}\"}}}}\n"
+            ),
+        ),
+        (
+            "opencode-json",
+            "opencode",
+            serde_json::json!({
+                "type": "text", "sessionID": "ses_champion",
+                "part": {"type": "text", "text": format!("CHAMPION-STEP mode=pr item={ITEM} outcome=held head={HEAD}")}
+            }).to_string(),
+        ),
+        (
+            "antigravity-json",
+            "agy",
+            serde_json::json!({
+                "event": "result",
+                "result": {"status": "SUCCESS", "response": format!("CHAMPION-STEP mode=pr item={ITEM} outcome=held head={HEAD}")}
+            }).to_string(),
+        ),
+    ];
+
+    for (fmt_name, runtime, output) in formats {
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("step-champion_merge-17.log");
+        let log_body = format!(
+            "==== loom-daemon dispatch: 2026-12-13T07:00:00Z sweep_id={SWEEP_ID} item={ITEM} step=champion_merge ====\n\
+             # LOOM_RUNTIME_RESOLVED runtime={runtime}\n\
+             # LOOM_CLI_START runtime={runtime}\n\
+             {output}\n"
+        );
+        std::fs::write(&log_path, log_body).unwrap();
+
+        let ended = EndedStep {
+            sweep_id: SWEEP_ID.into(),
+            item: ITEM,
+            role: StepRole::ChampionMerge,
+            log_path: log_path.clone(),
+            ran_for: Duration::from_secs(30),
+            timed_out: false,
+            provider_refusal: None,
+            launch_rejection: None,
+            sandbox_unavailable: false,
+            attempt: AttemptEvidence::default(),
+        };
+
+        let parsed = step_end::outcome_line(&ended).expect(fmt_name);
+        assert_eq!(parsed.class, OutcomeClass::Noop, "{fmt_name}");
+        assert_eq!(parsed.reason, "held", "{fmt_name}");
+        assert_eq!(parsed.evaluated_head.as_deref(), Some(HEAD), "{fmt_name}");
+
+        let unchanged = step_end::post_state(
+            StepRole::ChampionMerge,
+            &["loom:pr".to_string(), "loom:blocked".to_string()],
+            false,
+        );
+        assert!(!unchanged.moved && !unchanged.closed && !unchanged.claim_held);
+
+        let settled = step_end::run_of(&ended, Some(&parsed), Some(unchanged));
+        assert_eq!(settled.outcome.class, OutcomeClass::Noop, "{fmt_name}");
+        assert_eq!(settled.outcome.reason, "held", "{fmt_name}");
+        assert_eq!(settled.outcome.evaluated_head.as_deref(), Some(HEAD), "{fmt_name}");
+
+        let mut reg = registry(dir.path());
+        let mut forge = FakeForge::default();
+        let rec = reg.record_step_outcome(&settled, &mut forge);
+        assert_eq!(rec.effect, Effect::ForgeLadder, "{fmt_name}");
+        assert_eq!(forge.writes, 1, "{fmt_name}");
+        let rungs = reeval_ladder::parse(&forge.body);
+        assert_eq!(rungs.len(), 1, "{fmt_name}");
+        assert_eq!(rungs[0].rung, 0, "{fmt_name}");
+        assert_eq!(rungs[0].step, StepRole::ChampionMerge, "{fmt_name}");
+        assert_eq!(rungs[0].head.as_deref(), Some(HEAD), "{fmt_name}");
+
+        let now = Utc::now();
+        let at_head = reg.step_cooldowns_at_heads(now, &HashMap::from([(ITEM, HEAD.to_string())]));
+        assert_eq!(at_head.cause(ITEM, StepRole::ChampionMerge), Some(CooldownCause::ForgeLadder));
+        assert!(at_head.is_cooling(ITEM, StepRole::ChampionMerge, now));
+        let at_next =
+            reg.step_cooldowns_at_heads(now, &HashMap::from([(ITEM, NEXT_HEAD.to_string())]));
+        assert!(!at_next.is_cooling(ITEM, StepRole::ChampionMerge, now));
+
+        let staged = StagedStep {
+            sweep_id: SWEEP_ID.into(),
+            step: StepRole::ChampionMerge,
+            item: ITEM,
+            log: log_path.clone(),
+            hold_auth_before: None,
+        };
+        let ctx = Context {
+            role: "champion",
+            repo: "acme/app",
+            host: "host-a",
+            now,
+        };
+        let source = Source::Step(staged.read());
+        let missing_journal =
+            step_verdict::records_for(&ctx, &source, None, &mut RefusalStore::default()).remove(0);
+        assert_eq!(missing_journal.verdict, "noop", "{fmt_name}");
+        assert_eq!(missing_journal.reason.as_deref(), Some("held"), "{fmt_name}");
+        assert_eq!(missing_journal.detail, None, "{fmt_name}");
+        assert_eq!(missing_journal.step.ledger_class.as_deref(), Some("failed"), "{fmt_name}");
+        assert_eq!(
+            missing_journal.step.ledger_reason.as_deref(),
+            Some(outcome_ledger::PROBE_FAILED),
+            "{fmt_name}"
+        );
+        let readable_unchanged = Journal {
+            entries: Vec::new(),
+            front_expected: true,
+            read: true,
+        };
+        let with_journal = step_verdict::records_for(
+            &ctx,
+            &source,
+            Some(&readable_unchanged),
+            &mut RefusalStore::default(),
+        )
+        .remove(0);
+        assert_eq!(with_journal.step.ledger_class.as_deref(), Some("noop"), "{fmt_name}");
+        assert_eq!(with_journal.step.ledger_reason.as_deref(), Some("held"), "{fmt_name}");
+
+        let probe_failed_fast = step_end::run_of(&ended, Some(&parsed), None);
+        assert_eq!(probe_failed_fast.outcome.class, OutcomeClass::Failed, "{fmt_name}");
+        assert_eq!(probe_failed_fast.outcome.reason, outcome_ledger::PROBE_FAILED, "{fmt_name}");
+        let mut fast_reg = registry(dir.path());
+        let mut fast_forge = FakeForge::default();
+        let fast_rec = fast_reg.record_step_outcome(&probe_failed_fast, &mut fast_forge);
+        assert_eq!(fast_rec.effect, Effect::FastFailWindow, "{fmt_name}");
+        assert_eq!(fast_forge.writes, 0, "{fmt_name}");
+        assert_eq!(
+            fast_reg
+                .step_cooldowns(now)
+                .cause(ITEM, StepRole::ChampionMerge),
+            Some(CooldownCause::FastFail),
+            "{fmt_name}"
+        );
+
+        let slow_ended = EndedStep {
+            ran_for: Duration::from_secs(600),
+            ..ended
+        };
+        let probe_failed_slow = step_end::run_of(&slow_ended, Some(&parsed), None);
+        assert_eq!(probe_failed_slow.outcome.class, OutcomeClass::Failed, "{fmt_name}");
+        assert_eq!(probe_failed_slow.outcome.reason, outcome_ledger::PROBE_FAILED, "{fmt_name}");
+        let mut slow_reg = registry(dir.path());
+        let mut slow_forge = FakeForge::default();
+        let slow_rec = slow_reg.record_step_outcome(&probe_failed_slow, &mut slow_forge);
+        assert_eq!(slow_rec.effect, Effect::Failed, "{fmt_name}");
+        assert_eq!(slow_forge.writes, 0, "{fmt_name}");
+    }
 }

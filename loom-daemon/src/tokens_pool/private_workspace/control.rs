@@ -3,6 +3,11 @@
 //! and https://learn.chatgpt.com/docs/config-file/config-advanced (2026-09-24).
 use super::*;
 
+/// Every sandbox mode Codex defines. `codex exec` takes the mode on `-s`;
+/// `codex exec resume` takes no `-s`, so `spawn-codex.sh` carries the
+/// session's mode on `-c sandbox_mode="<mode>"` instead (#10830).
+const SANDBOX_MODES: [&str; 3] = ["read-only", "workspace-write", "danger-full-access"];
+
 fn audit_file(path: &Path) -> Result<()> {
     if !path.exists() {
         return Ok(());
@@ -63,7 +68,31 @@ pub(super) fn audit() -> Result<()> {
     Ok(())
 }
 
+/// Whether `command` is `codex exec resume …`, the one launch form that
+/// carries its sandbox mode on `-c` rather than on `-s`.
+fn is_resume(command: &[String]) -> bool {
+    let mut args = command.iter().skip(1).map(String::as_str);
+    args.next() == Some("exec") && args.next() == Some("resume")
+}
+
+/// A `sandbox_mode` override naming exactly one Codex sandbox mode, bare or as
+/// the TOML string `spawn-codex.sh` writes. Any other value, quoting or
+/// trailing text is refused, so the resume carrier cannot widen the seat.
+fn is_sandbox_mode(config: &str) -> bool {
+    let Some((key, value)) = config.split_once('=') else {
+        return false;
+    };
+    key == "sandbox_mode"
+        && SANDBOX_MODES.contains(
+            &value
+                .strip_prefix('"')
+                .and_then(|quoted| quoted.strip_suffix('"'))
+                .unwrap_or(value),
+        )
+}
+
 pub(super) fn audit_args(command: &[String]) -> Result<()> {
+    let resume = is_resume(command);
     let mut args = command.iter().skip(1);
     while let Some(arg) = args.next() {
         if matches!(
@@ -92,7 +121,9 @@ pub(super) fn audit_args(command: &[String]) -> Result<()> {
         };
         if let Some(config) = config {
             let key = config.split('=').next().unwrap_or("");
-            if !["model", "model_reasoning_effort"].contains(&key) {
+            if !["model", "model_reasoning_effort"].contains(&key)
+                && !(resume && is_sandbox_mode(config))
+            {
                 bail!("private-clone v1 only permits model/effort CLI configuration overrides");
             }
         }
@@ -125,6 +156,98 @@ mod tests {
             vec!["codex", "exec", "-c", "mcp_servers.host.url='http://host'"],
         ] {
             assert!(audit_args(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).is_err());
+        }
+    }
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().copied().map(str::to_owned).collect()
+    }
+
+    const READ_ONLY: &str = "sandbox_mode=\"read-only\"";
+    const WIDE_OPEN: &str = "sandbox_mode=\"danger-full-access\"";
+
+    /// `codex exec resume <args…> <session> <prompt>`: the adapter's form.
+    fn resume(args: &[&str]) -> Vec<String> {
+        let mut out = argv(&["codex", "exec", "resume"]);
+        out.extend(args.iter().copied().map(str::to_owned));
+        out.extend(argv(&["<session>", "<prompt>"]));
+        out
+    }
+
+    /// #17516: the resume argv `spawn-codex.sh` assembles on a session-managed
+    /// private-clone seat, where the posture check grants `danger-full-access`
+    /// and the adapter carries it on `-c`, is admitted.
+    #[test]
+    fn admits_the_sandbox_mode_a_roll_resume_carries_on_c() {
+        let report = [
+            "codex",
+            "exec",
+            "resume",
+            "-c",
+            WIDE_OPEN,
+            "4910f978-64b9-4654-942a-dae6514e859c",
+            "Reply with the single word two",
+        ];
+        assert!(audit_args(&argv(&report)).is_ok());
+        for config in [
+            READ_ONLY,
+            "sandbox_mode=\"workspace-write\"",
+            WIDE_OPEN,
+            "sandbox_mode=workspace-write",
+        ] {
+            assert!(audit_args(&resume(&["-c", config])).is_ok(), "{config}");
+        }
+        for flag in [
+            format!("--config={READ_ONLY}"),
+            format!("-c{READ_ONLY}"),
+            format!("-c={READ_ONLY}"),
+        ] {
+            assert!(audit_args(&resume(&[&flag])).is_ok(), "{flag}");
+        }
+    }
+
+    /// #17516: the carrier admits only a mode the seat could already run
+    /// under. A value outside Codex's sandbox modes is refused, and a plain
+    /// `codex exec`, which carries its mode on `-s`, never admits the key.
+    #[test]
+    fn refuses_a_sandbox_mode_outside_the_allowed_posture() {
+        for config in [
+            "sandbox_mode=\"wide-open\"",
+            "sandbox_mode=\"\"",
+            "sandbox_mode=\"Danger-Full-Access\"",
+            "sandbox_mode=\"danger-full-access\" ",
+            "sandbox_mode=\"danger-full-access\"\nsandbox_mode=\"read-only\"",
+            "sandbox_mode=\"'danger-full-access'\"",
+            "sandbox_mode=\"danger-full-access\"#\"",
+            "sandbox_mode",
+            "sandbox_mode_x=danger-full-access",
+            "sandbox_workspace_write.network_access=true",
+        ] {
+            assert!(audit_args(&resume(&["-c", config])).is_err(), "{config}");
+        }
+        let attached = format!("--config={READ_ONLY}");
+        for args in [
+            argv(&["codex", "exec", "-c", WIDE_OPEN, "<prompt>"]),
+            argv(&["codex", "exec", &attached, "<prompt>"]),
+            argv(&["codex", "resume", "-c", READ_ONLY]),
+        ] {
+            assert!(audit_args(&args).is_err(), "{args:?}");
+        }
+    }
+
+    /// #17516: the resume form opens no other route.
+    #[test]
+    fn a_resume_still_refuses_selectors_and_every_other_configuration_override() {
+        for args in [
+            resume(&["--profile", "host"]),
+            resume(&["--cd", "/host"]),
+            resume(&["--add-dir", "/host"]),
+            resume(&["--remote", "ssh://host"]),
+            resume(&["-c", "mcp_servers.host.url='http://host'"]),
+            resume(&["-c", "profiles.other.model='fixture'"]),
+            resume(&["-c", "features.plugins=true"]),
+        ] {
+            assert!(audit_args(&args).is_err(), "{args:?}");
         }
     }
 }

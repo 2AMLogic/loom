@@ -29,7 +29,7 @@ use crate::champion_hold::classify::{
 };
 use crate::champion_hold::ratification::{review_stamp, trusted_key_status, Gate, Keys};
 use crate::cmd_out::CmdOutcome;
-use crate::comment_trust::records::parse_records;
+use crate::comment_trust::{records::parse_records, TrustPolicy};
 use crate::role_runner::ratification_lane::{KeyStatus, LaneStatus};
 use anyhow::Result;
 use serde_json::Value;
@@ -48,6 +48,10 @@ pub enum ChampionHoldCommand {
     /// Exit 3 with no stdout when a read failed.
     Classify(TargetArgs),
 
+    /// Whether Champion may consider its ordinary forward-progress exception.
+    /// A human-granted cycle on the current head stays under operator control.
+    CappedRecovery(TargetArgs),
+
     /// Print the marker to post a "Merge Failed" notice under, when no trusted
     /// notice for `--head` stands yet (exit 0); exit 1 when one does, so the
     /// notice posts at most once per head (#11932); exit 3 when unreadable.
@@ -63,7 +67,7 @@ pub enum ChampionHoldCommand {
     /// Decide the ratification hold's tick for a PR (#12992): reads the head
     /// contents of every spec/decision file the PR changes and the trusted
     /// comments, and prints `LOOM-CHAMPION-RATIFICATION verdict=<clear|hold>
-    /// action=<none|hold|stands|release|keys|doctor|routed|clear> pr=<N>
+    /// action=<none|hold|stands|release|keys|doctor|capped|routed|clear> pr=<N>
     /// head=<sha> files=<a,b|-> keys=<pass|hold> ee=<v|legacy|-|unreadable>
     /// market=<…> ee_url=<url|-> market_url=<url|-> gate=<-|self-author|
     /// same-session> retry_pending=<true|false> held=<true|false> reviews=<stamp>`. A pending notice at this
@@ -73,7 +77,15 @@ pub enum ChampionHoldCommand {
     /// (`-` not posted, `legacy` a marker without one, `unreadable` a
     /// trusted record without identity), and `gate` why an ee
     /// `request-changes` is not routed to Doctor (#16715). Exit 3 with no
-    /// stdout when a read failed.
+    /// stdout when a read failed. The line's shape is a contract the shipped
+    /// tick reads (`champion-ratification-hold.md`): a daemon older than
+    /// #16715 prints no key column and answers `stands` for a head the ee key
+    /// rejected, so the tick stops on a line without `ee=`, and
+    /// [`crate::install_compat::REQUIRES_DAEMON`] dates the verb. The other
+    /// way round, a tick older than #16715 has no branch for `doctor`: when
+    /// the workspace's installed tick does not declare
+    /// [`TICK_HANDOFF_CAPABILITY`], `doctor` is answered as that daemon
+    /// without the handoff would have (#17032).
     Ratification(TargetArgs),
 
     /// Read-only calibration of merge-risk self-releases (#12952): lists PRs
@@ -117,7 +129,7 @@ fn read(op: &'static str, repo: &str, args: &[&str], root: &Path) -> CmdOutcome 
     }
 }
 
-fn trusted_comments(repo: &str, pr: u64, root: &Path) -> Option<Vec<Value>> {
+fn trusted_comments(repo: &str, pr: u64, root: &Path, policy: &TrustPolicy) -> Option<Vec<Value>> {
     let path = format!("repos/{repo}/issues/{pr}/comments");
     let listing = crate::comment_trust::records::fetch_comment_listing_with(
         || {
@@ -127,7 +139,7 @@ fn trusted_comments(repo: &str, pr: u64, root: &Path) -> Option<Vec<Value>> {
         },
         crate::forge_retry::thread_sleep,
     )?;
-    crate::comment_trust::TrustPolicy::for_root(root).trusted_listing(&listing)
+    policy.trusted_listing(&listing)
 }
 
 impl TargetArgs {
@@ -137,7 +149,7 @@ impl TargetArgs {
 
     /// The PR's trusted comment bodies, oldest first. `None` when unreadable.
     fn trusted_bodies(&self, root: &Path) -> Option<Vec<String>> {
-        let comments = trusted_comments(self.repo(), self.pr, root)?;
+        let comments = trusted_comments(self.repo(), self.pr, root, &TrustPolicy::for_root(root))?;
         Some(
             comments
                 .iter()
@@ -187,8 +199,40 @@ impl ChampionHoldCommand {
     pub fn run_with_gate(self, gate: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
         let root = super::forge_identity_cmd::workspace();
         gate(&root)?;
+        // The step engine only honors operator grants on GitHub. Preserve
+        // ordinary capped recovery on a forge without the PR lease protocol.
+        if matches!(self, Self::CappedRecovery(_)) && crate::gitea_read::on_gitea(&root) {
+            println!("eligible");
+            return Ok(());
+        }
         crate::forge_cmd::decline_gitea(Some(&root));
         match self {
+            ChampionHoldCommand::CappedRecovery(t) => {
+                use crate::champion_hold::doctor_grant;
+                let repo = t.repo();
+                let pull =
+                    TargetArgs::read_json(repo, &format!("repos/{repo}/pulls/{}", t.pr), &root)
+                        .unwrap_or_else(|| unreadable("capped-recovery", t.pr, "pull"));
+                let head = pull
+                    .pointer("/head/sha")
+                    .and_then(Value::as_str)
+                    .filter(|head| doctor_grant::full_head(head))
+                    .unwrap_or_else(|| unreadable("capped-recovery", t.pr, "head"));
+                let policy = TrustPolicy::for_root(&root);
+                let records = trusted_comments(repo, t.pr, &root, &policy)
+                    .unwrap_or_else(|| unreadable("capped-recovery", t.pr, "trusted comments"));
+                let cycle =
+                    doctor_grant::read(&records, &policy, &doctor_grant::block_id(&pull, t.pr));
+                println!(
+                    "{}",
+                    if cycle.operator_cycle_at(head) {
+                        "parked"
+                    } else {
+                        "eligible"
+                    }
+                );
+                Ok(())
+            }
             ChampionHoldCommand::Classify(t) => {
                 let labels = t
                     .labels(&root)
@@ -270,8 +314,8 @@ impl ChampionHoldCommand {
 /// The ratification verb's stdout line; exits 3 on any failed read.
 fn ratification_line(t: &TargetArgs, root: &Path) -> String {
     use crate::champion_hold::ratification::{
-        decide, episode, notice_covers_reviews, scan, unreadable_candidates, Action, ChangedFile,
-        Comment, Config, Episode, Verdict, HOLD_MARKER,
+        decide, episode, notice_covers_reviews, scan_complete, Action, ChangedFile, Comment,
+        Config, Episode, Verdict, HOLD_MARKER,
     };
     let repo = t.repo();
     let fail = |what: &str| -> ! { unreadable("ratification", t.pr, what) };
@@ -314,12 +358,16 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
     // A candidate whose head content could not be read must fail closed
     // (#13932): exit 3, the documented read-failed path, even when other
     // files already hold — never a truncated `files=` list at rc=0.
-    if !unreadable_candidates(&files, &cfg).is_empty() {
-        fail("head content");
-    }
-    let records = trusted_comments(repo, t.pr, root).unwrap_or_else(|| fail("trusted comments"));
+    let verdict = scan_complete(&files, &cfg);
+    let (name, listed) = match &verdict {
+        Verdict::Clear => ("clear", "-".to_string()),
+        Verdict::Hold(paths) => ("hold", paths.join(",")),
+        Verdict::Unreadable(_) => fail("head content"),
+    };
+    let policy = TrustPolicy::for_root(root);
+    let records =
+        trusted_comments(repo, t.pr, root, &policy).unwrap_or_else(|| fail("trusted comments"));
     let comments: Vec<Comment> = records.iter().filter_map(Comment::from_record).collect();
-    let verdict = scan(&files, &cfg);
     let action_for = |keys| decide(&verdict, &comments, &head, keys);
     let cols = key_cols(&pull, &head, t.pr, &records, |status| {
         // Check authors only if this rejection would otherwise route to Doctor.
@@ -349,19 +397,32 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
     {
         action = Action::Hold;
     }
-    let (name, hit) = match &verdict {
-        Verdict::Clear => ("clear", Vec::new()),
-        Verdict::Hold(h) => ("hold", h.clone()),
-        // Normally gated by `unreadable_candidates` above (exit 3 before
-        // `scan` runs); if that gate ever stops preceding `scan`, degrade to
-        // the same reported refusal rather than panic the merge gate.
-        Verdict::Unreadable(_) => fail("head content"),
-    };
-    let listed = if hit.is_empty() {
-        "-".to_string()
-    } else {
-        hit.join(",")
-    };
+    // #17032: a tick older than the handoff has no branch for `doctor`. Given
+    // that line it matches nothing, leaves `SKIP_REMAINING` unset and the pass
+    // runs on toward the merge. A workspace whose installed tick does not
+    // declare the capability gets the answer such a tick can act on — what a
+    // daemon without #16715 said — until its resync lands.
+    if action == Action::Doctor {
+        let tick = installed_tick(root);
+        let without = action_for(Keys {
+            pass: cols.keys.pass,
+            request_changes: false,
+        });
+        action = for_installed_tick(tick.as_deref(), action, without);
+        if action != Action::Doctor {
+            eprintln!(
+                "champion-hold ratification: the installed \
+                 .claude/commands/loom/champion-ratification-hold.md cannot act on doctor \
+                 (it predates #16715); answering {action:?} until the workspace is resynced"
+            );
+        }
+    }
+    let action = action.after_grant(
+        &records,
+        &policy,
+        &head,
+        &crate::champion_hold::doctor_grant::block_id(&pull, t.pr),
+    );
     format!(
         "LOOM-CHAMPION-RATIFICATION verdict={name} action={} pr={} head={head} files={listed} \
          keys={} ee={} market={} ee_url={} market_url={} gate={} retry_pending={retry_pending} held={held} reviews={}",
@@ -375,6 +436,41 @@ fn ratification_line(t: &TargetArgs, root: &Path) -> String {
         cols.gate,
         cols.reviews,
     )
+}
+
+/// The line the installed `champion-ratification-hold.md` carries when its
+/// tick can act on the handoff (#17032). A tick older than #16715 has no
+/// branch for `doctor`: it matches nothing and the pass runs on toward the
+/// merge. The verb reads it, never the daemon's own version: a host with the
+/// handoff can be dispatched into a workspace installed before it.
+pub const TICK_HANDOFF_CAPABILITY: &str = "<!-- loom:capability ratification-doctor-handoff -->";
+
+/// The installed tick of the workspace at `root`, the file a Champion session
+/// there runs. `None` when it cannot be read (none is installed).
+fn installed_tick(root: &Path) -> Option<String> {
+    std::fs::read_to_string(root.join(".claude/commands/loom/champion-ratification-hold.md")).ok()
+}
+
+/// #17032: `action`, unless it is the one answer an older tick cannot act on.
+/// `doctor` to a tick that does not carry [`TICK_HANDOFF_CAPABILITY`] becomes
+/// `without_handoff`, the answer a daemon without #16715 gave. A workspace
+/// with no readable tick has nobody to misread the answer, so it stands.
+fn for_installed_tick(
+    tick: Option<&str>,
+    action: crate::champion_hold::ratification::Action,
+    without_handoff: crate::champion_hold::ratification::Action,
+) -> crate::champion_hold::ratification::Action {
+    match tick {
+        Some(tick)
+            if action == crate::champion_hold::ratification::Action::Doctor
+                && !tick
+                    .lines()
+                    .any(|line| line.trim() == TICK_HANDOFF_CAPABILITY) =>
+        {
+            without_handoff
+        }
+        _ => action,
+    }
 }
 
 /// What the verb's line says about the reviewer keys at `head` of one PR
@@ -569,7 +665,7 @@ fn calibration_report(
             .and_then(Value::as_str)
             .and_then(|s| s.parse::<chrono::DateTime<chrono::Utc>>().ok())
             .ok_or_else(|| format!("PR #{pr}: merge time unreadable"))?;
-        let trusted = trusted_comments(repo, pr, root)
+        let trusted = trusted_comments(repo, pr, root, &TrustPolicy::for_root(root))
             .ok_or_else(|| format!("PR #{pr}: comments unreadable"))?;
         let bodies: Vec<String> = trusted
             .iter()
@@ -966,5 +1062,52 @@ mod key_cols_tests {
             (c.ee.as_str(), c.market.as_str(), c.ee_url.as_str()),
             ("unreadable", "unreadable", "-")
         );
+    }
+}
+
+#[cfg(test)]
+mod installed_tick_tests {
+    use super::{for_installed_tick, TICK_HANDOFF_CAPABILITY};
+    use crate::champion_hold::ratification::Action;
+
+    /// #17032: the mirror of the stale daemon. A host with the handoff
+    /// dispatched into a workspace installed before it (#17032: v0.20.92's
+    /// tick) answered `doctor`; that tick has no such branch and
+    /// ran on toward the merge. The verb now answers only what the installed
+    /// tick can act on.
+    #[test]
+    fn a_tick_without_the_handoff_is_never_answered_doctor() {
+        let current = format!(
+            "---\ndisable-model-invocation: true\n---\n{TICK_HANDOFF_CAPABILITY}\n# Champion: Ratification Hold\n"
+        );
+        let old = "---\ndisable-model-invocation: true\n---\n# Champion: Ratification Hold\n";
+        assert_eq!(
+            for_installed_tick(Some(&current), Action::Doctor, Action::Stands),
+            Action::Doctor
+        );
+        // Held at this head: the quiet answer a daemon without the handoff gave.
+        assert_eq!(for_installed_tick(Some(old), Action::Doctor, Action::Stands), Action::Stands);
+        // Never held: its hold notice.
+        assert_eq!(for_installed_tick(Some(old), Action::Doctor, Action::Hold), Action::Hold);
+        // The marker must be the line itself, not prose that quotes it.
+        let quoted = format!("see {TICK_HANDOFF_CAPABILITY} below\n");
+        assert_eq!(
+            for_installed_tick(Some(&quoted), Action::Doctor, Action::Stands),
+            Action::Stands
+        );
+        // No readable tick: nobody to misread the answer.
+        assert_eq!(for_installed_tick(None, Action::Doctor, Action::Stands), Action::Doctor);
+        // Only the handoff's answer is at stake.
+        for action in [
+            Action::None,
+            Action::Hold,
+            Action::Stands,
+            Action::Release,
+            Action::Keys,
+            Action::Routed,
+            Action::Clear,
+        ] {
+            assert_eq!(for_installed_tick(Some(old), action, Action::Stands), action);
+        }
     }
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::merge_pr::check_runs_rollup::classify;
+use crate::merge_pr::check_runs_rollup::{classify, fail_stranded_rows, failed_runs};
 use serde_json::{json, Value};
 
 const SHA: &str = "fb3be7df2";
@@ -33,8 +33,9 @@ fn runs(list: Vec<Value>) -> Value {
 
 /// Apply the module the way both callers do, then classify.
 fn failing_after(mut doc: Value, payload: &Value) -> String {
-    if needs_runs(doc["check_runs"].as_array().unwrap()) {
-        if let Ok(s) = superseded_suites(payload, SHA) {
+    let rows = doc["check_runs"].as_array().unwrap();
+    if needs_runs(rows) {
+        if let Ok(s) = superseded_suites(payload, SHA, rows) {
             drop_superseded(&mut doc, &s);
         }
     }
@@ -102,7 +103,7 @@ fn running_newer_twin_is_never_superseded() {
         wrun(100, 7, 1, "2026-10-05T13:32:00Z", "completed", Some("failure")),
         wrun(101, 7, 2, "2026-10-05T13:33:00Z", "in_progress", None),
     ]);
-    let s = superseded_suites(&p, SHA).unwrap();
+    let s = superseded_suites(&p, SHA, &[]).unwrap();
     assert!(!s.contains_key(&2), "{s:?}");
 }
 
@@ -122,7 +123,7 @@ fn same_sha_on_two_prs_is_not_a_twin() {
     a["pull_requests"] = json!([{"number": 1}]);
     let mut b = wrun(101, 7, 2, "2026-10-05T13:33:00Z", "completed", Some("success"));
     b["pull_requests"] = json!([{"number": 2}]);
-    assert!(superseded_suites(&runs(vec![a, b]), SHA)
+    assert!(superseded_suites(&runs(vec![a, b]), SHA, &[])
         .unwrap()
         .is_empty());
 }
@@ -188,11 +189,11 @@ fn doubtful_payloads_supersede_nothing() {
         .as_object_mut()
         .unwrap()
         .remove("check_suite_id");
-    assert!(superseded_suites(&missing, SHA).is_err());
+    assert!(superseded_suites(&missing, SHA, &[]).is_err());
     let mut truncated = twin_runs("failure", "success");
     truncated["total_count"] = json!(150);
-    assert!(superseded_suites(&truncated, SHA).is_err());
-    assert!(superseded_suites(&json!({"total_count": 0}), SHA).is_err());
+    assert!(superseded_suites(&truncated, SHA, &[]).is_err());
+    assert!(superseded_suites(&json!({"total_count": 0}), SHA, &[]).is_err());
     // Doubt keeps the failure.
     assert_eq!(
         failing_after(twin_rows("failure", "success"), &missing),
@@ -204,8 +205,8 @@ fn doubtful_payloads_supersede_nothing() {
 fn runs_for_another_sha_are_ignored() {
     let mut p = twin_runs("failure", "success");
     p["workflow_runs"][1]["head_sha"] = json!("other");
-    assert!(superseded_suites(&p, SHA).unwrap().is_empty());
-    assert!(superseded_suites(&twin_runs("failure", "success"), "")
+    assert!(superseded_suites(&p, SHA, &[]).unwrap().is_empty());
+    assert!(superseded_suites(&twin_runs("failure", "success"), "", &[])
         .unwrap()
         .is_empty());
 }
@@ -229,7 +230,7 @@ fn same_name_dropped_while_unique_name_kept() {
         row("Extra Job", "failure", 1),
         row("Structural Checks", "success", 2),
     ]);
-    let s = superseded_suites(&twin_runs("failure", "success"), SHA).unwrap();
+    let s = superseded_suites(&twin_runs("failure", "success"), SHA, &[]).unwrap();
     assert_eq!(drop_superseded(&mut doc, &s), 1);
     assert_eq!(doc["total_count"], 2);
 }
@@ -335,6 +336,347 @@ fn an_outstanding_run_is_never_a_replacement() {
         wrun(100, 7, 1, "2026-11-18T12:00:00Z", "completed", Some("cancelled")),
         wrun(101, 7, 2, "2026-11-18T12:01:00Z", "in_progress", None),
     ]);
-    assert!(superseded_suites(&p, SHA).unwrap().is_empty());
+    assert!(superseded_suites(&p, SHA, &[]).unwrap().is_empty());
     assert_eq!(failing_after(doc, &p), "Daemon Checks");
+}
+
+// ---------------------------------------------------------------------------
+// #17279: a zero-job startup failure created after the live run of its group
+// ---------------------------------------------------------------------------
+
+/// One group (workflow 7, `pull_request`, PR 10417). Suite 2 is the live run:
+/// created first, green, and re-run at `live_started` — a re-run keeps
+/// `created_at` and only advances `run_started_at`. Suite 9 was created after
+/// it and died at startup before any job registered a check run, so it owns
+/// no row. Returns the head's check-run rows and its workflow-runs payload.
+fn rerun_live_and_jobless_failure(live_started: &str) -> (Vec<Value>, Value) {
+    let rows = vec![
+        row("Lint (ruff)", "success", 2),
+        row("Tests (Python 3.10)", "success", 2),
+    ];
+    let mut live = wrun(200, 7, 2, "2026-12-07T19:18:32Z", "completed", Some("success"));
+    live["run_started_at"] = json!(live_started);
+    let mut dead = wrun(201, 7, 9, "2026-12-07T20:12:38Z", "completed", Some("startup_failure"));
+    dead["run_started_at"] = json!("2026-12-07T20:12:38Z");
+    (rows, runs(vec![live, dead]))
+}
+
+#[test]
+fn a_newer_jobless_startup_failure_is_superseded_by_the_live_twin() {
+    // The live run re-run after the failed twin was created, and before it
+    // (the measured shape on klayout-tools#9368): neither can out-order the
+    // failed twin by age, and the twin that ran is the verdict either way.
+    for live_started in ["2026-12-07T20:20:00Z", "2026-12-07T20:10:05Z"] {
+        let (rows, p) = rerun_live_and_jobless_failure(live_started);
+        let s = superseded_suites(&p, SHA, &rows).unwrap();
+        // Only the jobless run is superseded: a run that reported nothing
+        // replaces nothing, so the live run is no key of the map.
+        assert_eq!(s, BTreeMap::from([(9, vec![2])]), "{live_started}");
+        assert!(failed_runs(&p, SHA, &rows).is_empty(), "{live_started}");
+        assert_eq!(failing_after(rollup(rows), &p), "", "{live_started}");
+    }
+}
+
+#[test]
+fn a_jobless_failure_still_counts_while_no_twin_has_completed() {
+    // The live twin still queued or in progress (re-run), or cancelled: no
+    // completed replacement, so the failed twin stays this head's verdict.
+    for (status, conclusion) in [
+        ("queued", None),
+        ("in_progress", None),
+        ("completed", Some("cancelled")),
+    ] {
+        let (rows, mut p) = rerun_live_and_jobless_failure("2026-12-07T20:20:00Z");
+        p["workflow_runs"][0]["status"] = json!(status);
+        p["workflow_runs"][0]["conclusion"] = json!(conclusion);
+        assert!(
+            !superseded_suites(&p, SHA, &rows).unwrap().contains_key(&9),
+            "{status}/{conclusion:?}"
+        );
+        assert_eq!(failed_runs(&p, SHA, &rows).len(), 1, "{status}/{conclusion:?}");
+    }
+}
+
+#[test]
+fn a_lone_jobless_failure_is_still_the_verdict() {
+    // No twin at all (#13896): the only run died at startup, so it is RED.
+    let (_, p) = rerun_live_and_jobless_failure("2026-12-07T20:20:00Z");
+    let p = runs(vec![p["workflow_runs"][1].clone()]);
+    assert!(superseded_suites(&p, SHA, &[]).unwrap().is_empty());
+    assert_eq!(failed_runs(&p, SHA, &[]).len(), 1);
+}
+
+#[test]
+fn a_failed_run_that_owns_a_row_keeps_the_age_rule() {
+    // The #14128 shape: the newer startup-failed run DID register a (queued)
+    // job. It started, so it is a verdict, and the older green twin — which
+    // reported no row of that name — cannot supersede it.
+    let (mut rows, p) = rerun_live_and_jobless_failure("2026-12-07T20:20:00Z");
+    rows.push(json!({"name": "Stranded Job", "status": "queued", "conclusion": null,
+                     "check_suite": {"id": 9}}));
+    assert!(!superseded_suites(&p, SHA, &rows).unwrap().contains_key(&9));
+    assert_eq!(failed_runs(&p, SHA, &rows).len(), 1);
+    let mut doc = rollup(rows);
+    assert_eq!(fail_stranded_rows(&mut doc, &p, SHA), 1);
+    assert_eq!(doc["check_runs"][2]["conclusion"], "startup_failure");
+}
+
+#[test]
+fn a_row_without_a_suite_id_disables_the_jobless_rule() {
+    // That row could be the failed run's own, so the run may have started.
+    let (mut rows, p) = rerun_live_and_jobless_failure("2026-12-07T20:20:00Z");
+    rows.push(json!({"name": "codecov", "status": "completed", "conclusion": "success"}));
+    let s = superseded_suites(&p, SHA, &rows).unwrap();
+    assert!(!s.contains_key(&9), "{s:?}");
+    assert_eq!(failed_runs(&p, SHA, &rows).len(), 1);
+}
+
+#[test]
+fn two_jobless_failures_of_one_group_never_supersede_each_other() {
+    // A broken workflow file fails both one-push twins at startup: neither
+    // owns a row, so neither reported anything and neither is a replacement
+    // for the other — whichever is newer, or both in the same second. Both
+    // stay this head's verdict (the vanished-run fold reports them RED); the
+    // green row of an unrelated workflow (suite 77) vouches for neither.
+    for newer_created in ["2026-12-07T20:12:39Z", "2026-12-07T20:12:38Z"] {
+        let rows = vec![row("Other Workflow", "success", 77)];
+        let mut other = wrun(300, 8, 77, "2026-12-07T20:12:00Z", "completed", Some("success"));
+        other["pull_requests"] = json!([{"number": 10417}]);
+        let p = runs(vec![
+            other,
+            wrun(301, 7, 11, "2026-12-07T20:12:38Z", "completed", Some("startup_failure")),
+            wrun(302, 7, 12, newer_created, "completed", Some("startup_failure")),
+        ]);
+        let s = superseded_suites(&p, SHA, &rows).unwrap();
+        assert!(s.is_empty(), "{newer_created}: {s:?}");
+        let failed: Vec<u64> = failed_runs(&p, SHA, &rows)
+            .iter()
+            .map(|(s, _)| *s)
+            .collect();
+        assert_eq!(failed, vec![11, 12], "{newer_created}");
+    }
+}
+
+#[test]
+fn a_jobless_failure_beside_a_failed_twin_with_jobs_stays_red() {
+    // The twin that ran FAILED. It can supersede an older jobless failure
+    // by age, and the jobless failure remains listed when it is newer.
+    // The twin's actual failing job is kept in both cases.
+    for (twin_created, jobless_created, expected, expected_failed) in [
+        ("2026-12-07T19:18:32Z", "2026-12-07T20:12:38Z", BTreeMap::new(), vec![2, 9]),
+        (
+            "2026-12-07T20:12:38Z",
+            "2026-12-07T19:18:32Z",
+            BTreeMap::from([(9, vec![2])]),
+            vec![2],
+        ),
+    ] {
+        let rows = vec![row("Lint (ruff)", "failure", 2)];
+        let p = runs(vec![
+            wrun(200, 7, 2, twin_created, "completed", Some("failure")),
+            wrun(201, 7, 9, jobless_created, "completed", Some("startup_failure")),
+        ]);
+        let s = superseded_suites(&p, SHA, &rows).unwrap();
+        assert_eq!(s, expected, "{twin_created}");
+        let failed: Vec<u64> = failed_runs(&p, SHA, &rows)
+            .iter()
+            .map(|(s, _)| *s)
+            .collect();
+        assert_eq!(failed, expected_failed, "{twin_created}");
+        assert_eq!(failing_after(rollup(rows), &p), "Lint (ruff)", "{twin_created}");
+    }
+}
+
+#[test]
+fn a_jobless_failure_needs_explicit_success_at_both_levels_to_waive_age() {
+    let (_, payload) = rerun_live_and_jobless_failure("2026-12-07T20:20:00Z");
+    for conclusion in [
+        Some("failure"),
+        Some("startup_failure"),
+        Some("timed_out"),
+        Some("action_required"),
+        Some("stale"),
+        Some("neutral"),
+        Some("skipped"),
+        Some("cancelled"),
+        Some("unknown"),
+        None,
+    ] {
+        let mut p = payload.clone();
+        p["workflow_runs"][0]["conclusion"] = json!(conclusion);
+        let rows = vec![row("Job", "success", 2)];
+        let s = superseded_suites(&p, SHA, &rows).unwrap();
+        assert!(!s.contains_key(&9), "{conclusion:?}: {s:?}");
+        assert!(failed_runs(&p, SHA, &rows)
+            .iter()
+            .any(|(suite, _)| *suite == 9));
+    }
+    for conclusion in ["failure", "startup_failure", "action_required", "unknown"] {
+        let rows = vec![row("Job", conclusion, 2)];
+        let s = superseded_suites(&payload, SHA, &rows).unwrap();
+        assert!(!s.contains_key(&9), "{conclusion}: {s:?}");
+    }
+    let rows = vec![row("Job", "success", 2), row("Optional", "skipped", 2)];
+    assert_eq!(superseded_suites(&payload, SHA, &rows).unwrap(), BTreeMap::from([(9, vec![2])]));
+}
+
+#[test]
+fn a_twin_with_no_decisive_verdict_row_vouches_for_no_jobless_failure() {
+    // The Judge's counterexample on #17292: run A concluded `success` but its
+    // only row is `skipped` (or `neutral`, `cancelled`, or still queued); run
+    // B is a newer jobless `startup_failure`. No run of the workflow reported
+    // a decisive result about the commit, so A may not waive the age rule for
+    // B: B stays this head's verdict and the fold reports it RED.
+    let only_rows = [
+        row("Job", "skipped", 2),
+        row("Job", "neutral", 2),
+        row("Job", "cancelled", 2),
+        json!({"name": "Job", "status": "queued", "conclusion": null,
+               "check_suite": {"id": 2}}),
+    ];
+    for only in only_rows {
+        let rows = vec![only.clone()];
+        let p = runs(vec![
+            wrun(200, 7, 2, "2026-12-07T19:00:00Z", "completed", Some("success")),
+            wrun(201, 7, 9, "2026-12-07T20:00:00Z", "completed", Some("startup_failure")),
+        ]);
+        let s = superseded_suites(&p, SHA, &rows).unwrap();
+        assert!(!s.contains_key(&9), "{only}: {s:?}");
+        let failed: Vec<u64> = failed_runs(&p, SHA, &rows)
+            .iter()
+            .map(|(s, _)| *s)
+            .collect();
+        assert_eq!(failed, vec![9], "{only}");
+    }
+}
+
+#[test]
+fn a_jobless_failure_supersedes_no_run_it_is_newer_than() {
+    // An older twin that ran and passed is not replaced by a newer run that
+    // started no job: the jobless run is the superseded one, never the
+    // replacement (it cannot vouch for the commit).
+    let (rows, p) = rerun_live_and_jobless_failure("2026-12-07T20:20:00Z");
+    let s = superseded_suites(&p, SHA, &rows).unwrap();
+    assert!(!s.contains_key(&2), "{s:?}");
+}
+
+// ---------------------------------------------------------------------------
+// #17354: a `skipped` check-run stands in for no earlier result
+// ---------------------------------------------------------------------------
+
+const SMOKE: &str = "PDK-gated harness smoke test";
+
+/// The sky130-ldo#982 shape: one label-gated job that concluded `old` on the
+/// run its label fired, then a later label write ran the workflow again and
+/// skipped the job, publishing a newer `skipped` check run under the same
+/// name.
+fn label_gate_rows(old: &str) -> Value {
+    rollup(vec![row(SMOKE, old, 1), row(SMOKE, "skipped", 2)])
+}
+
+fn label_gate_runs(old: &str) -> Value {
+    runs(vec![
+        wrun(48547433580, 7, 1, "2026-12-10T10:00:00Z", "completed", Some(old)),
+        wrun(48547476435, 7, 2, "2026-12-10T10:00:05Z", "completed", Some("skipped")),
+    ])
+}
+
+#[test]
+fn a_later_skipped_run_never_drops_an_earlier_failure() {
+    for old in ["failure", "timed_out"] {
+        let p = label_gate_runs(old);
+        let rows = label_gate_rows(old)["check_runs"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(superseded_suites(&p, SHA, &rows).unwrap().is_empty(), "{old}");
+        assert_eq!(failing_after(label_gate_rows(old), &p), SMOKE, "{old}");
+    }
+}
+
+/// The case #17354 left open, decided: a `skipped` row is no verdict, so it
+/// does not replace a `cancelled` row either. The merge_pr rollup classifies
+/// a kept cancellation as failing (the retired filter's list); `forge
+/// wait-checks` holds on it instead.
+#[test]
+fn a_later_skipped_run_does_not_replace_a_cancelled_row() {
+    let p = label_gate_runs("cancelled");
+    let rows = label_gate_rows("cancelled")["check_runs"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(superseded_suites(&p, SHA, &rows).unwrap().is_empty());
+    assert_eq!(failing_after(label_gate_rows("cancelled"), &p), SMOKE);
+}
+
+/// The rule is per ROW: a replacement run that succeeded overall but skipped
+/// this very job vouches for nothing on its name, while the job it did re-run
+/// is covered.
+#[test]
+fn a_skipped_job_in_a_successful_replacement_drops_no_failure() {
+    let doc = rollup(vec![
+        row(SMOKE, "failure", 1),
+        row("Lint", "failure", 1),
+        row(SMOKE, "skipped", 2),
+        row("Lint", "success", 2),
+    ]);
+    let p = runs(vec![
+        wrun(100, 7, 1, "2026-12-10T10:00:00Z", "completed", Some("failure")),
+        wrun(101, 7, 2, "2026-12-10T10:00:05Z", "completed", Some("success")),
+    ]);
+    let rows = doc["check_runs"].as_array().unwrap().clone();
+    assert_eq!(superseded_suites(&p, SHA, &rows).unwrap(), BTreeMap::from([(1, vec![2])]));
+    assert_eq!(failing_after(doc, &p), SMOKE);
+}
+
+/// #14571's other half still holds: a successful replacement covers a
+/// cancelled or failed twin, whether the skipped run after it reports another
+/// job or the same one.
+#[test]
+fn a_successful_replacement_still_supersedes_a_cancelled_or_failed_twin() {
+    for old in ["cancelled", "failure", "timed_out"] {
+        for later in ["Changelog Gate", SMOKE] {
+            let doc = rollup(vec![
+                row(SMOKE, old, 1),
+                row(SMOKE, "success", 2),
+                row(later, "skipped", 3),
+            ]);
+            let p = runs(vec![
+                wrun(100, 7, 1, "2026-12-10T10:00:00Z", "completed", Some(old)),
+                wrun(101, 7, 2, "2026-12-10T10:00:05Z", "completed", Some("success")),
+                wrun(102, 7, 3, "2026-12-10T10:00:09Z", "completed", Some("skipped")),
+            ]);
+            assert_eq!(failing_after(doc, &p), "", "{old}, then {later}");
+        }
+    }
+}
+
+/// Only a verdict row replaces: a replacement run's row of the same name
+/// that is itself `cancelled`, carries no conclusion, or has not settled
+/// leaves the earlier row in place.
+#[test]
+fn a_replacement_row_without_a_verdict_drops_nothing() {
+    let p = runs(vec![
+        wrun(100, 7, 1, "2026-12-10T10:00:00Z", "completed", Some("failure")),
+        wrun(101, 7, 2, "2026-12-10T10:00:05Z", "completed", Some("success")),
+    ]);
+    let rows = vec![row(SMOKE, "failure", 1), row(SMOKE, "success", 2)];
+    assert_eq!(superseded_suites(&p, SHA, &rows).unwrap(), BTreeMap::from([(1, vec![2])]));
+    for no_verdict in [
+        json!({"name": SMOKE, "status": "completed", "conclusion": "cancelled",
+               "check_suite": {"id": 2}}),
+        json!({"name": SMOKE, "status": "completed", "conclusion": null,
+               "check_suite": {"id": 2}}),
+        json!({"name": SMOKE, "status": "in_progress", "conclusion": null,
+               "check_suite": {"id": 2}}),
+    ] {
+        let doc = rollup(vec![row(SMOKE, "failure", 1), no_verdict.clone()]);
+        assert_eq!(failing_after(doc, &p), SMOKE, "{no_verdict}");
+    }
+    // #13758's settled row — a conclusion and a `completed_at` under a status
+    // GitHub left at `in_progress` — is a verdict.
+    let settled = json!({"name": SMOKE, "status": "in_progress", "conclusion": "success",
+                         "completed_at": "2026-12-10T10:00:06Z", "check_suite": {"id": 2}});
+    let doc = rollup(vec![row(SMOKE, "failure", 1), settled]);
+    assert_eq!(failing_after(doc, &p), "");
 }

@@ -19,8 +19,9 @@
 //!
 //! **Plan credits are a separate figure.** A model on the Z.ai Coding Plan
 //! burns plan credits by a per-model, per-token-class weight
-//! ([`plan_credits`]), and a GLM-5.4 launch has published credit weights but
-//! no published USD list price at all. So a span carries
+//! ([`plan_credits`]). A GLM-5.4 launch had published credit weights but no
+//! published USD list price until #16193 (read 2026-12-21); since then it
+//! carries both figures. Either way a span carries
 //! `loom.cost.plan_credits_estimate` beside — never inside — the USD figure,
 //! and a credit count is never presented as dollars.
 
@@ -254,26 +255,46 @@ mod unpriced_tests {
 
     const GLM_5_4_IDS: &[&str] = &["glm-5.4", "zai/glm-5.4", "zai-coding-plan/glm-5.4"];
 
-    /// #16149: glm-5.4 has published credit weights and no published list
-    /// price, so its span burns credits and is marked unpriced in dollars —
-    /// never the reverse, and never one figure folded into the other.
-    /// 10,000 input + 1,000 cached + 2,000 output at 4.6 / 1.1 / 16:
+    /// #16149 kept glm-5.4 dollar-unpriced until the vendor published its
+    /// list price (#16193, read 2026-12-21: $1.40 / $0.26 / $4.40 per MTok).
+    /// Since then a glm-5.4 span carries BOTH figures side by side, never one
+    /// folded into the other. 10,000 input + 1,000 cached + 2,000 output is
+    /// USD 0.014 + 0.00026 + 0.0088 = 0.02306 and, at 4.6 / 1.1 / 16,
     /// (46,000 + 1,100 + 32,000) / 10,000 = 7.91 credits.
     #[test]
-    fn a_glm_5_4_row_burns_plan_credits_and_is_marked_unpriced_in_dollars() {
+    fn a_glm_5_4_row_carries_both_its_dollars_and_its_credits() {
         let shipped = PricingCard::load(&shipped_asset_path()).unwrap();
         for pricing in [Pricing::with(None), Pricing::with(Some(&shipped))] {
             for model in GLM_5_4_IDS {
                 let attributes = pricing.attributes(&row(model, 10_000, 2_000, 1_000, 0, 0));
-                assert_eq!(attributes["loom.pricing.source"], UNPRICED, "{model}");
-                assert!(!attributes.contains_key("loom.cost.usd_estimate"), "{model}");
+                assert_eq!(attributes["loom.cost.usd_estimate"], "0.023060", "{model}");
+                assert_eq!(attributes["gen_ai.cost.usd_estimate"], "0.023060", "{model}");
+                assert_eq!(attributes["loom.pricing.source"], pricing.source(), "{model}");
+                assert_ne!(attributes["loom.pricing.source"], UNPRICED, "{model}");
                 assert_eq!(attributes[PLAN_CREDITS_ESTIMATE_KEY], "7.9100", "{model}");
                 assert_eq!(
                     attributes[PLAN_CREDITS_VERIFIED_ON_KEY],
                     resource_usage::PLAN_CREDITS_VERIFIED_ON,
                     "{model}"
                 );
-                assert_eq!(attributes.len(), 3, "{model}: {attributes:?}");
+                assert_eq!(attributes.len(), 6, "{model}: {attributes:?}");
+            }
+        }
+    }
+
+    /// The near-misses are the models that still read as unpriced in dollars:
+    /// `glm-5.4-flash` is not the flagship, and an `openai/`-qualified id is
+    /// not a spelling the Z.ai rows list.
+    #[test]
+    fn glm_5_4_near_misses_stay_unpriced_in_dollars_and_credits_on_both_cards() {
+        let shipped = PricingCard::load(&shipped_asset_path()).unwrap();
+        for pricing in [Pricing::with(None), Pricing::with(Some(&shipped))] {
+            for model in ["glm-5.4-flash", "zai/glm-5.4-flash", "openai/glm-5.4"] {
+                assert!(pricing.rates(model).is_none(), "{model} must stay unpriced");
+                let attributes = pricing.attributes(&row(model, 5, 6, 7, 8, 9));
+                assert_eq!(attributes["loom.pricing.source"], UNPRICED, "{model}");
+                assert!(!attributes.contains_key("loom.cost.usd_estimate"), "{model}");
+                assert!(!attributes.contains_key(PLAN_CREDITS_ESTIMATE_KEY), "{model}");
             }
         }
     }
@@ -308,13 +329,14 @@ mod unpriced_tests {
         }
     }
 
-    /// A measured zero is exported as zero, like the USD figure on a priced
-    /// model — never left absent, which is the unpriced signal.
+    /// A measured zero is exported as zero for BOTH figures on a priced,
+    /// weighted model — never left absent, which is the unpriced signal.
     #[test]
-    fn a_zero_token_glm_5_4_row_reports_zero_credits() {
+    fn a_zero_token_glm_5_4_row_reports_zero_dollars_and_zero_credits() {
         let attributes = Pricing::with(None).attributes(&row("glm-5.4", 0, 0, 0, 0, 0));
         assert_eq!(attributes[PLAN_CREDITS_ESTIMATE_KEY], "0.0000");
-        assert!(!attributes.contains_key("loom.pricing.source"), "{attributes:?}");
+        assert_eq!(attributes["loom.cost.usd_estimate"], "0.000000", "{attributes:?}");
+        assert_ne!(attributes["loom.pricing.source"], UNPRICED, "{attributes:?}");
     }
 
     /// The two new keys must clear the daemon-side export allowlist, or the

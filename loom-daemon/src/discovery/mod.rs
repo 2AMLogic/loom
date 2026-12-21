@@ -5,11 +5,12 @@
 //!
 //! - **Mirror** (`forge.mirror.discovery = "worklist"`): one
 //!   `GET /v1/mirror/worklist` per tick, conditional on the last ETag; a
-//!   `304` reuses the one in-memory `(etag, body)` ([`mirror`]). A repo the
-//!   worklist answers with `status: ok` costs no forge read.
-//! - **Gateway / `gh`** (the fleet's fallback tiers, and a standalone
-//!   install's only tier): the direct backend's per-repo listings
-//!   ([`direct`]), ETag-cached. On the fleet they are outage modes and
+//!   `304` reuses the one in-memory `(etag, body)` ([`mirror`]). A vouched
+//!   repo with `status: ok` needs no per-repo forge listing.
+//! - **Gateway / `gh`**: the direct backend's ETag-cached per-repo
+//!   listings ([`direct`]). Gateway configuration sets the listing tier to
+//!   `gateway`; the router chooses the request path by owner. In worklist
+//!   mode these listings are fallback reads and
 //!   **capped** ([`fallback`]): a repo the worklist cannot answer for (the
 //!   request failed, or its `status` is not `ok`) is listed at the backstop
 //!   pace, not every tick; between listings the tick draws from the last
@@ -18,9 +19,9 @@
 //! - **None**: every configured tier failed for a repo; no draw from it this
 //!   tick.
 //!
-//! There is never a writer tier. The step gather reads only the tick's
-//! snapshot ([`TickSnapshot::repo`]), which is a plain value
-//! ([`RepoSnapshot`]); the other listing readers consume it through
+//! There is never a writer tier. The step gather gets its listing from the
+//! tick's snapshot ([`TickSnapshot::repo`]) and can still make per-item
+//! reads. Other listing readers consume the snapshot through
 //! [`published`] (#12307). Claim,
 //! lease, label-transition and merge reads stay live
 //! (ADR-0021 invariant 3): this module never serves them.
@@ -34,7 +35,7 @@ pub mod recheck;
 pub mod snapshot;
 pub mod worklist;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -154,17 +155,19 @@ enum State {
 /// What the tick's span records, gathered as repos are read.
 #[derive(Default)]
 struct Notes {
-    /// Per repo read: the tier that answered.
+    /// Per repo read: the discovery tier recorded on the snapshot.
     tiers: BTreeMap<String, Tier>,
     /// Per repo read: what the worklist said (Mirror only).
     statuses: BTreeMap<String, RepoStatus>,
     /// Repos listed through a fallback tier this tick.
     listed: Vec<String>,
+    /// Repositories served from stale mirror watermarks or last-good fallbacks.
+    stale: BTreeSet<String>,
     /// Why a repo left the first tier: the first reserve or breaker refusal
     /// if any, else the first miss.
     reason: Option<&'static str>,
-    /// Drawn Judge steps that got inputs, and why the rest did not (#16781).
-    judge_inputs: crate::step_dispatch::input_fingerprint::JudgeInputStats,
+    /// Drawn steps of each scoped kind that got inputs, and why the rest did not (#16781).
+    step_inputs: crate::step_dispatch::input_fingerprint::InputCounts,
 }
 
 impl Notes {
@@ -231,9 +234,12 @@ impl TickSnapshot {
         // gathered at once (#12256).
         let read = match &self.state {
             State::Direct => self.read_direct(target, &key),
-            State::Mirror(w) => match w.repo(&target.slug, self.now) {
-                Ok(repo) => {
+            State::Mirror(w) => match w.repo_with_freshness(&target.slug, self.now) {
+                Ok((repo, freshness)) => {
                     let mut notes = self.lock(&self.notes);
+                    if freshness == mirror::Freshness::Stale {
+                        notes.stale.insert(key.clone());
+                    }
                     notes.tiers.insert(key.clone(), Tier::Mirror);
                     notes.statuses.insert(key.clone(), RepoStatus::Ok);
                     Ok(repo)
@@ -243,6 +249,14 @@ impl TickSnapshot {
         }?;
         self.lock(&self.repos).insert(key, read.clone());
         Ok(read)
+    }
+
+    /// Whether this tick served stale rows. They cannot verify a current
+    /// PR head and the draw holds Builder steps from this repo.
+    pub(crate) fn stale_listing(&self, slug: &str) -> bool {
+        self.lock(&self.notes)
+            .stale
+            .contains(&slug.to_ascii_lowercase())
     }
 
     fn read_direct(&self, target: &Target, key: &str) -> Result<Arc<RepoSnapshot>> {
@@ -285,6 +299,7 @@ impl TickSnapshot {
                 Ok(repo)
             }
             Served::Stale(repo, failure) => {
+                notes.stale.insert(key.to_string());
                 notes.tiers.insert(key.to_string(), repo.tier);
                 notes.reason(failure.reason);
                 Ok(repo)
@@ -354,13 +369,13 @@ impl TickSnapshot {
         self.live_ci.fetch_add(ci, Ordering::Relaxed);
     }
 
-    /// Record one repo's Judge input counts (#16781,
-    /// [`crate::step_dispatch::gather::fill_judge_inputs`]).
-    pub fn note_judge_inputs(
-        &self,
-        stats: &crate::step_dispatch::input_fingerprint::JudgeInputStats,
-    ) {
-        self.lock(&self.notes).judge_inputs.add(stats);
+    /// Record one repo's scoped step input counts (#16781,
+    /// `step_dispatch::gather::fill_step_inputs`).
+    pub fn note_step_inputs(&self, stats: &crate::step_dispatch::input_fingerprint::InputCounts) {
+        let mut notes = self.lock(&self.notes);
+        for (kind, counts) in stats {
+            notes.step_inputs.entry(kind).or_default().add(counts);
+        }
     }
 
     /// Every repo read so far this tick, for other readers (#12307).
@@ -392,7 +407,7 @@ impl TickSnapshot {
                 markers: self.live_markers.load(Ordering::Relaxed),
                 ci: self.live_ci.load(Ordering::Relaxed),
             },
-            judge_inputs: notes.judge_inputs,
+            step_inputs: notes.step_inputs.clone(),
             ..SnapshotStats::default()
         };
         if let State::Mirror(w) = &self.state {

@@ -10,7 +10,9 @@
 //! - `OWNER/REPO` validation and resolution ([`valid_repo`], [`resolve_repo`],
 //!   [`resolve_gh_repo`]);
 //! - the PR-head file reader ([`PrHeadReader`]) with its [`safe_path`] guard, one lazily cached
-//!   head-SHA read per PR, and [`decode_contents`].
+//!   head-SHA read per PR, and [`decode_contents`];
+//! - the pinned-commit reads a whole-PR decision falls back to: [`merge_base`], [`read_at`] and
+//!   [`gh_fetch_diff`], the complete diff between two commits for a patch the file list omits.
 //!
 //! Every forge read takes the calling verb's `op` label, so `forge_call_stats` attributes the
 //! file-list pages and head-SHA/contents reads to the verb that made them rather than to
@@ -45,6 +47,8 @@ pub(crate) struct FileEntry {
     pub(crate) previous_filename: Option<String>,
     #[serde(default)]
     pub(crate) patch: Option<String>,
+    pub(crate) additions: Option<usize>,
+    pub(crate) deletions: Option<usize>,
 }
 
 /// Why [`list_files`] could not return the whole list.
@@ -189,6 +193,51 @@ pub(crate) fn gh_fetch_page(
         .map_err(|e| format!("forge read of `{path}` failed: {e}"))
 }
 
+/// The complete unified diff of two pinned commits: the forge's
+/// `application/vnd.github.diff` read of `compare/<base>...<head>` (#17429). Unlike a file
+/// entry's `patch`, it can include large hunks omitted by the file list. Callers must
+/// verify a recovered section against the file-list totals before treating it as complete.
+///
+/// # Errors
+///
+/// A one-line reason: a ref that is not a commit SHA, or a failed forge read.
+pub(crate) fn gh_fetch_diff(
+    op: &'static str,
+    gh_bin: &Path,
+    repo: &str,
+    base: &str,
+    head: &str,
+) -> Result<Vec<u8>, String> {
+    use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
+    let sha = |s: &str| (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if !sha(base) || !sha(head) {
+        return Err("the two commits are not SHAs".into());
+    }
+    let path = format!("repos/{repo}/compare/{base}...{head}");
+    let inv = GhInvocation::new(
+        Operation::new(op),
+        AccessIntent::Read,
+        GhTarget::None,
+        crate::claim_reconciliation::gh_call::GH_TIMEOUT,
+    )
+    .program(gh_bin)
+    .arg("api");
+    let fetch = |inv: GhInvocation| {
+        crate::verdict_equivalence::run_checked(inv.args([
+            "-H",
+            "Accept: application/vnd.github.diff",
+            &path,
+        ]))
+    };
+    // stdout is captured, never displayed. Older gh versions already return the raw body
+    // and reject the newer flag before making a request.
+    match fetch(inv.clone().arg("--allow-escape-sequences")) {
+        Err(why) if why.ends_with(": unknown flag: --allow-escape-sequences") => fetch(inv),
+        result => result,
+    }
+    .map_err(|e| format!("forge read of `{path}` failed: {e}"))
+}
+
 /// Reject file names that could address a different API endpoint.
 pub(crate) fn safe_path(file: &str) -> bool {
     !file.is_empty()
@@ -217,6 +266,42 @@ pub(crate) fn decode_contents(body: &[u8]) -> Result<String, String> {
         .collect();
     let bytes = STANDARD.decode(raw).map_err(|e| e.to_string())?;
     String::from_utf8(bytes).map_err(|e| e.to_string())
+}
+
+pub(crate) fn read_at(
+    op: &'static str,
+    gh: &Path,
+    repo: &str,
+    file: &str,
+    sha: &str,
+) -> Result<String, String> {
+    if !safe_path(file) {
+        return Err("unsafe file path".into());
+    }
+    let path = format!("repos/{repo}/contents/{file}?ref={sha}");
+    decode_contents(&crate::verdict_equivalence::gh_api_checked(op, gh, None, &path)?)
+}
+
+/// The merge base of the two pinned commits in the PR.
+pub(crate) fn merge_base(
+    op: &'static str,
+    gh: &Path,
+    repo: &str,
+    base: &str,
+    head: &str,
+) -> Result<String, String> {
+    let body = crate::verdict_equivalence::gh_api_checked(
+        op,
+        gh,
+        None,
+        &format!("repos/{repo}/compare/{base}...{head}"),
+    )?;
+    let data: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    data.pointer("/merge_base_commit/sha")
+        .and_then(|s| s.as_str())
+        .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .ok_or_else(|| "missing merge base SHA".into())
 }
 
 /// The PR head SHA, read under `op`.
@@ -270,14 +355,7 @@ impl<'a> PrHeadReader<'a> {
             self.sha = Some(gh_head_sha(self.op, self.gh_bin, self.repo, self.pr)?);
         }
         let sha = self.sha.as_deref().unwrap_or_default();
-        let repo = self.repo;
-        let path = format!("repos/{repo}/contents/{file}?ref={sha}");
-        decode_contents(&crate::verdict_equivalence::gh_api_checked(
-            self.op,
-            self.gh_bin,
-            None,
-            &path,
-        )?)
+        read_at(self.op, self.gh_bin, self.repo, file, sha)
     }
 }
 
@@ -333,6 +411,64 @@ mod tests {
         assert!(err.contains("HTTP 403"), "{err}");
         assert!(err.contains("repos/acme/widgets/pulls/7/files"), "{err}");
         assert!(!err.contains("{owner}"), "{err}");
+    }
+
+    /// #17429: the complete diff is asked for by its `Accept` header, of exactly the two
+    /// pinned commits, and a ref that is not a commit SHA never reaches the forge.
+    #[cfg(unix)]
+    #[test]
+    fn gh_fetch_diff_reads_the_compare_diff_of_two_pinned_commits() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join("gh");
+        std::fs::write(&gh, "#!/bin/sh\nprintf '%s\\n' \"$*\"\n").unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let diff = gh_fetch_diff("forge.grant_widening", &gh, "acme/widgets", "a1b2c3d", "e4f5a6b")
+            .unwrap();
+        assert_eq!(
+            diff,
+            b"api --allow-escape-sequences -H Accept: application/vnd.github.diff repos/acme/widgets/compare/a1b2c3d...e4f5a6b\n"
+        );
+        assert_eq!(
+            gh_fetch_diff("forge.grant_widening", &gh, "acme/widgets", "main", "e4f5a6b")
+                .unwrap_err(),
+            "the two commits are not SHAs"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gh_fetch_diff_error_names_the_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = failing_gh(dir.path(), "gh: Resource not accessible (HTTP 502)");
+        let err = gh_fetch_diff("forge.grant_widening", &gh, "acme/widgets", "a1b2c3d", "e4f5a6b")
+            .unwrap_err();
+        assert!(err.contains("HTTP 502"), "{err}");
+        assert!(err.contains("repos/acme/widgets/compare/a1b2c3d...e4f5a6b"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn older_gh_reads_diff_bytes_without_the_escape_flag() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join("gh");
+        std::fs::write(
+            &gh,
+            r#"#!/bin/sh
+case " $* " in
+    *" --allow-escape-sequences "*) echo 'unknown flag: --allow-escape-sequences' >&2; exit 1 ;;
+esac
+printf '\033\377'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            gh_fetch_diff("forge.grant_widening", &gh, "acme/widgets", "a1b2c3d", "e4f5a6b")
+                .unwrap(),
+            b"\x1b\xff"
+        );
     }
 
     #[test]

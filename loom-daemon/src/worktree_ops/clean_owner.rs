@@ -267,11 +267,8 @@ fn finished_pr_request(
     branch: &str,
 ) -> Option<GhInvocation> {
     let target = GhTarget::repo(slug).ok()?;
-    let (owner, name) = slug.split_once('/')?;
-    let mut url = reqwest::Url::parse(&format!("https://{host}/")).ok()?;
-    url.path_segments_mut()
-        .ok()?
-        .extend(["repos", owner, name, "pulls"]);
+    let (owner, _) = slug.split_once('/')?;
+    let mut url = pulls_url(host, slug)?;
     url.query_pairs_mut()
         .append_pair("state", "all")
         .append_pair("head", &format!("{owner}:{branch}"))
@@ -292,6 +289,90 @@ fn finished_pr_request(
         .read_class(ReadClass::Hygiene)
         .strip_env("GH_REPO"),
     )
+}
+
+/// `https://{host}/repos/<owner>/<name>/pulls`: the base of the private
+/// clone's two PR reads, built from the clone's own repository URL.
+fn pulls_url(host: &str, slug: &str) -> Option<reqwest::Url> {
+    let (owner, name) = slug.split_once('/')?;
+    let mut url = reqwest::Url::parse(&format!("https://{host}/")).ok()?;
+    url.path_segments_mut()
+        .ok()?
+        .extend(["repos", owner, name, "pulls"]);
+    Some(url)
+}
+
+/// One PR read by number for the private clone's seat pass (#17485): fresh
+/// GitHub evidence that the PR a Loom-managed detached review checkout's
+/// marker names is merged in `slug` at exactly `tip`. Read by number rather
+/// than by head branch, as [`pr_at_head`] reads: a merged PR's source
+/// branch is usually deleted, which would leave a review checkout of it
+/// with no branch to be asked about. The same request shape and
+/// row-validation strictness.
+pub(crate) fn pr_by_number(
+    repo_root: &Path,
+    host: &str,
+    slug: &str,
+    pr: u64,
+    tip: &str,
+) -> PrAtHead {
+    pr_number_request(repo_root, host, slug, pr)
+        .and_then(super::gh::bounded_via)
+        .filter(|out| out.status.success())
+        .and_then(|out| serde_json::from_slice::<PrRowRest>(&out.stdout).ok())
+        .map_or(PrAtHead::Unknown, |row| pr_by_number_in_row(&row, slug, pr, tip))
+}
+
+/// `GET repos/<repo>/pulls/<n>` as one bounded read under the clone's own
+/// credential scope, with no query to encode.
+fn pr_number_request(repo_root: &Path, host: &str, slug: &str, pr: u64) -> Option<GhInvocation> {
+    let url = pulls_url(host, slug)?;
+    let endpoint = format!("{}/{pr}", url.path().trim_start_matches('/'));
+
+    Some(
+        GhInvocation::new(
+            Operation::new("clean.pr_by_number_rest"),
+            AccessIntent::Read,
+            GhTarget::repo(slug).ok()?,
+            super::gh::GH_PROBE_TIMEOUT,
+        )
+        .args(["api", "--hostname", host, &endpoint])
+        .current_dir(repo_root)
+        .read_class(ReadClass::Hygiene)
+        .strip_env("GH_REPO"),
+    )
+}
+
+/// [`pr_by_number`]'s classification, pure for tests. The PR is evidence
+/// only for the repository and the commit asked about: a row that is not
+/// the PR requested (`number`), does not target `slug` as its base, or
+/// cannot be read makes the record [`PrAtHead::Unknown`] — never a removal.
+/// A PR merged at another commit than `tip` leaves no merge **at this tip**
+/// ([`PrAtHead::NoPr`]), whatever the checkout's path or marker claims.
+pub(crate) fn pr_by_number_in_row(row: &PrRowRest, slug: &str, pr: u64, tip: &str) -> PrAtHead {
+    if row.number != Some(pr) {
+        return PrAtHead::Unknown;
+    }
+    if !row
+        .base_full_name()
+        .is_some_and(|base| base.eq_ignore_ascii_case(slug))
+    {
+        return PrAtHead::Unknown;
+    }
+    let Some(head) = row.head.as_ref() else {
+        return PrAtHead::Unknown;
+    };
+    let status =
+        clean::classify_pr_row(&row.state, row.merged_at.as_deref(), row.closed_at.as_deref());
+    match status {
+        PrStatus::Open => PrAtHead::Open,
+        PrStatus::Merged { merged_at } if head.sha.as_deref() == Some(tip) => {
+            PrAtHead::Merged(merged_at)
+        }
+        PrStatus::Merged { .. } => PrAtHead::NoPr,
+        PrStatus::ClosedNoMerge { .. } => PrAtHead::ClosedNoMerge,
+        PrStatus::NoPr | PrStatus::Unknown => PrAtHead::Unknown,
+    }
 }
 
 fn finished_pr_in_rows(rows: &[PrRowRest], slug: &str, branch: &str, tip: &str) -> bool {
@@ -507,5 +588,110 @@ printf '%s\n' '[{"state":"closed","closed_at":"2026-11-18T21:12:00Z","base":{"re
         }
         assert!(!qualifies(json!([row("closed", "Org/Repo", "topic", "abc")])));
         assert!(!qualifies(json!(vec![merged; 100])));
+    }
+
+    /// One PR as `GET repos/Org/Repo/pulls/42` answers it: merged, its head
+    /// on a fork, its source branch already deleted. `edits` are JSON
+    /// Pointer overrides applied to that answer.
+    fn by_number(edits: &[(&str, Value)]) -> PrRowRest {
+        let mut value = json!({
+            "number": 42,
+            "state": "closed",
+            "merged_at": "2026-11-18T21:12:00Z",
+            "closed_at": "2026-11-18T21:12:00Z",
+            "head": {
+                "ref": "feature/gone",
+                "sha": "abc",
+                "repo": {"full_name": "Org/Fork"}
+            },
+            "base": {"repo": {"full_name": "Org/Repo"}},
+        });
+        for (pointer, replacement) in edits {
+            *value.pointer_mut(pointer).unwrap() = replacement.clone();
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// #17485: a Loom-managed detached review checkout's PR is evidence only
+    /// for the repository and the commit asked about. Neither the branch —
+    /// gone after a merge, or deleted — nor the fork the head lives on is
+    /// consulted: the number is the PR's identity, the base is its scope,
+    /// and the head SHA is the checkout's.
+    #[test]
+    fn a_pr_read_by_number_proves_its_repository_and_its_exact_head() {
+        let merged_at = "2026-11-18T21:12:00Z".to_owned();
+        assert_eq!(
+            pr_by_number_in_row(&by_number(&[]), "org/repo", 42, "abc"),
+            PrAtHead::Merged(merged_at)
+        );
+        // A merge at another commit is no merge at this checkout's tip.
+        assert_eq!(
+            pr_by_number_in_row(&by_number(&[]), "org/repo", 42, "moved-on"),
+            PrAtHead::NoPr
+        );
+        // Still open, or closed without merging: not this pass's to remove.
+        for (edits, want) in [
+            (
+                &[
+                    ("/state", json!("open")),
+                    ("/merged_at", json!(null)),
+                    ("/closed_at", json!(null)),
+                ][..],
+                PrAtHead::Open,
+            ),
+            (&[("/merged_at", json!(null))][..], PrAtHead::ClosedNoMerge),
+        ] {
+            assert_eq!(pr_by_number_in_row(&by_number(edits), "org/repo", 42, "abc"), want);
+        }
+        // Not the PR asked for, not this repository's, or unreadable: the
+        // record is no evidence, whatever the checkout's path or marker
+        // claimed. (The merge time is cleared with the odd state, since the
+        // classifier reads a merge time as merged whatever the state says.)
+        for edits in [
+            &[("/number", json!(43))][..],
+            &[("/number", json!(null))][..],
+            &[("/base/repo/full_name", json!("Org/Other"))][..],
+            &[("/base/repo/full_name", json!(null))][..],
+            &[("/head", json!(null))][..],
+            &[("/state", json!("draft")), ("/merged_at", json!(null))][..],
+        ] {
+            let row = by_number(edits);
+            assert_eq!(
+                pr_by_number_in_row(&row, "org/repo", 42, "abc"),
+                PrAtHead::Unknown,
+                "{edits:?}"
+            );
+        }
+    }
+
+    /// #17485: the read is one `GET` of the PR's own path under the clone's
+    /// credential scope — no branch anywhere in it, `GH_REPO` stripped.
+    #[test]
+    fn a_pr_read_by_number_sends_one_encoded_get() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join("fake-gh");
+        crate::exec_test_support::write_executable(
+            &gh,
+            r#"#!/bin/sh
+set -eu
+test "$#" -eq 4
+test "$1" = api
+test "$2" = --hostname
+test "$3" = forge.example
+test "$4" = 'repos/Owner/Repo/pulls/17406'
+test -z "${GH_REPO+x}"
+printf '%s\n' '{"number":17406,"state":"closed","merged_at":"2026-12-16T10:00:00Z","closed_at":"2026-12-16T10:00:00Z","head":{"ref":"feature/gone","sha":"abc","repo":{"full_name":"Owner/Repo"}},"base":{"repo":{"full_name":"Owner/Repo"}}}'
+"#,
+        );
+        let request = pr_number_request(dir.path(), "forge.example", "Owner/Repo", 17_406)
+            .unwrap()
+            .program(&gh);
+        let output = super::super::gh::bounded_via(request).unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let row: PrRowRest = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            pr_by_number_in_row(&row, "Owner/Repo", 17_406, "abc"),
+            PrAtHead::Merged("2026-12-16T10:00:00Z".into())
+        );
     }
 }

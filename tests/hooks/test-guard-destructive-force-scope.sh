@@ -279,6 +279,25 @@ assert_ask "forceScope protected (#5372): unbalanced leading single-quote in cd 
 assert_ask "forceScope protected (#5372): cd quoted main root then reset --hard still asks (hook cwd=worktree)" \
     "cd '$FORCE_CD_REPO' && git reset --hard HEAD~1" "$FORCE_CD_WT"
 
+# #16940: bash takes `cd` options (-L, -P, -e, -@, --) before the directory
+# operand. parse_force_ops() read the word right after `cd` as the directory,
+# so `cd -P <worktree>` fabricated `<cwd>/-P`, whose HEAD resolves to nothing:
+# the own-branch reset ALLOW above turned into an ambiguous ASK, and
+# `cd -P <main root>` asked as "detached or unresolved" instead of for the
+# protected branch it really targets. The operand is now found after the
+# options; each verdict matches its option-less twin above.
+assert_allow "forceScope protected (#16940): cd -P <worktree> then reset --hard own branch allows (hook cwd=main root)" \
+    "cd -P $FORCE_CD_WT && git reset --hard origin/feature/issue-1" "$FORCE_CD_REPO"
+assert_allow "forceScope protected (#16940): cd -- <worktree> then bare force-push allows (hook cwd=main root)" \
+    "cd -- $FORCE_CD_WT && git push --force" "$FORCE_CD_REPO"
+assert_ask_reason_matches "forceScope protected (#16940): cd -P <main root> then reset --hard asks naming the protected branch (hook cwd=worktree)" \
+    "cd -P $FORCE_CD_REPO && git reset --hard HEAD~1" "targets protected branch" "$FORCE_CD_WT"
+assert_ask_reason_matches "forceScope protected (#16940): cd -L -P -- <main root> then reset --hard asks naming the protected branch (hook cwd=worktree)" \
+    "cd -L -P -- $FORCE_CD_REPO && git reset --hard HEAD~1" "targets protected branch" "$FORCE_CD_WT"
+# Fail closed: a cd whose operand the scan cannot place is an unknown cwd.
+assert_ask "forceScope protected (#16940): cd -P \$OPTS <main root> then reset --hard asks (hook cwd=worktree)" \
+    "cd -P \$OPTS $FORCE_CD_REPO && git reset --hard HEAD~1" "$FORCE_CD_WT"
+
 rm -rf "$FORCE_CD_REPO"
 
 # ---- force-op:detached (#5772): a known-safe reset RECOVERY target in a ----
@@ -1089,6 +1108,99 @@ assert_allow "declaration arguments expand before any declaration takes effect" 
 assert_ask_reason_matches "a temporary binding leaves the protected path visible to command arguments" \
     "P=\"$FORCE_SUBST_REPO\"; P=\"$FORCE_SUBST_WT\" echo \"\$($dry_push)\"" \
     "targets protected branch" "$FORCE_SUBST_WT"
+
+# A command with no command word keeps its assignments, and redirections do
+# not supply one: after `P=<worktree> >/dev/null` P is the worktree, so the
+# own-branch reset that follows allows exactly like the bare-assignment twin
+# (#16941 review, [P2]). Hook cwd is the main root throughout.
+own_reset='git -C "$P" reset --hard origin/feature/issue-1'
+assert_allow "#16941 (redir): P=<worktree>; own-branch reset allows (control)" \
+    "P=\"$FORCE_SUBST_WT\"; $own_reset" "$FORCE_SUBST_REPO"
+assert_allow "#16941 (redir): P=<worktree> >/dev/null keeps the binding -- own-branch reset allows" \
+    "P=\"$FORCE_SUBST_WT\" >/dev/null; $own_reset" "$FORCE_SUBST_REPO"
+assert_allow "#16941 (redir): P=<worktree> 2>/dev/null keeps the binding -- own-branch reset allows" \
+    "P=\"$FORCE_SUBST_WT\" 2>/dev/null; $own_reset" "$FORCE_SUBST_REPO"
+assert_allow "#16941 (redir): P=<worktree> </dev/null keeps the binding -- own-branch reset allows" \
+    "P=\"$FORCE_SUBST_WT\" </dev/null; $own_reset" "$FORCE_SUBST_REPO"
+assert_allow "#16941 (redir): P=\$(realpath <worktree>) >/dev/null keeps the binding -- own-branch reset allows" \
+    "P=\$(realpath \"$FORCE_SUBST_WT\") >/dev/null; $own_reset" "$FORCE_SUBST_REPO"
+assert_allow "#16941 (redir): P=<worktree> >/dev/null 2>/dev/null (two redirections) keeps the binding" \
+    "P=\"$FORCE_SUBST_WT\" >/dev/null 2>/dev/null; $own_reset" "$FORCE_SUBST_REPO"
+assert_allow "#16941 (redir): export P=<worktree> >/dev/null keeps the binding (declaration twin)" \
+    "export P=\"$FORCE_SUBST_WT\" >/dev/null; $own_reset" "$FORCE_SUBST_REPO"
+# Negative rows. A command word after the assignment makes it a temporary
+# binding whether the redirection comes before or after the word; the
+# earlier value (the main root) is what the reset then targets.
+assert_ask_reason_matches "#16941 (redir): P=<main>; P=<worktree> true >/dev/null is temporary -- the reset targets the protected branch" \
+    "P=\"$FORCE_SUBST_REPO\"; P=\"$FORCE_SUBST_WT\" true >/dev/null; $own_reset" \
+    "targets protected branch" "$FORCE_SUBST_REPO"
+assert_ask_reason_matches "#16941 (redir): P=<main>; P=<worktree> >/dev/null true is temporary -- the reset targets the protected branch" \
+    "P=\"$FORCE_SUBST_REPO\"; P=\"$FORCE_SUBST_WT\" >/dev/null true; $own_reset" \
+    "targets protected branch" "$FORCE_SUBST_REPO"
+assert_ask "#16941 (redir): P=<worktree> with no earlier value, then a temporary P=<worktree> true >/dev/null, still asks" \
+    "P=\"$FORCE_SUBST_WT\" true >/dev/null; $own_reset" "$FORCE_SUBST_REPO"
+# The redirected assignment REPLACES an earlier value; a stale worktree
+# binding must not survive it (two values poison the name: it asks).
+assert_ask "#16941 (redir): P=<worktree>; P=<main> >/dev/null replaces the binding -- the reset asks" \
+    "P=\"$FORCE_SUBST_WT\"; P=\"$FORCE_SUBST_REPO\" >/dev/null; $own_reset" "$FORCE_SUBST_WT"
+# A kept binding does not vouch for a later op at a different path.
+assert_ask_reason_matches "#16941 (redir): P=<worktree> >/dev/null; git -C <main> reset --hard HEAD still asks" \
+    "P=\"$FORCE_SUBST_WT\" >/dev/null; git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD" \
+    "targets protected branch" "$FORCE_SUBST_REPO"
+# Only /dev/null cannot fail. Any other target can, and a failed redirection
+# leaves the OLD value in zsh (bash keeps the new one) and stops a declaration
+# builtin from running, so the name is poisoned and an op through it asks.
+assert_allow "#16941 (redir): P=<worktree> >>/dev/null keeps the binding (append to /dev/null)" \
+    "P=\"$FORCE_SUBST_WT\" >>/dev/null; $own_reset" "$FORCE_SUBST_REPO"
+assert_ask "#16941 (redir): P=<worktree> <<file> (a target that can fail) poisons P -- the reset asks" \
+    "P=\"$FORCE_SUBST_WT\" <\"$FORCE_SUBST_WT/in.txt\"; $own_reset" "$FORCE_SUBST_REPO"
+assert_ask "#16941 (redir): P=<worktree> </dev/null 2<<file> (one target that can fail) poisons P -- the reset asks" \
+    "P=\"$FORCE_SUBST_WT\" </dev/null 2<\"$FORCE_SUBST_WT/in.txt\"; $own_reset" "$FORCE_SUBST_REPO"
+assert_ask "#16941 (redir): P=<main>; P=<worktree> <<file> poisons P (zsh keeps <main> on failure) -- the reset asks" \
+    "P=\"$FORCE_SUBST_REPO\"; P=\"$FORCE_SUBST_WT\" <\"$FORCE_SUBST_WT/in.txt\"; $own_reset" "$FORCE_SUBST_REPO"
+assert_ask "#16941 (redir): export P=<worktree> <<file> poisons P (a failed redirection stops export) -- the reset asks" \
+    "export P=\"$FORCE_SUBST_WT\" <\"$FORCE_SUBST_WT/in.txt\"; $own_reset" "$FORCE_SUBST_REPO"
+# A substitution in the redirection target runs. Bash expands it after the
+# assignment and zsh before it, so it is judged under both bindings. (An
+# input redirection: an output target this guard cannot resolve is denied
+# by the write scan first, which would hide the force-op verdict.) With the
+# old binding alone the first row would allow.
+assert_ask "#16941 (redir): P=<worktree>; P=<main> <\"\$(reset via \$P)\" asks (bash order: the new binding)" \
+    "P=\"$FORCE_SUBST_WT\"; P=\"$FORCE_SUBST_REPO\" <\"\$($own_reset)\"" "$FORCE_SUBST_WT"
+assert_ask_reason_matches "#16941 (redir): P=<main>; P=<worktree> <\"\$(reset via \$P)\" asks (zsh order: the old binding)" \
+    "P=\"$FORCE_SUBST_REPO\"; P=\"$FORCE_SUBST_WT\" <\"\$($own_reset)\"" \
+    "targets protected branch" "$FORCE_SUBST_WT"
+
+# A git behind other words in a body (#16941 review). Before #16941 the
+# assignment-word cut ended `X=$(command git ...` after one body word and the
+# rest asked as a `git` segment; scanning the body as its own command must not
+# turn that into an allow (the bare prefixed forms are #16970, deferred to the
+# Rust guard). A bare prefix word is dropped and the op judged as usual.
+assert_ask_reason_matches "#16941 (prefix): X=\$(command git -C <main> reset --hard HEAD) asks" \
+    "X=\$(command git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD)" "targets protected branch" "$FORCE_SUBST_WT"
+assert_ask_reason_matches "#16941 (prefix): X=\$(env git -C <main> push --force origin HEAD) asks" \
+    "X=\$(env git -C \"$FORCE_SUBST_REPO\" push --force origin HEAD)" "targets protected branch" "$FORCE_SUBST_WT"
+assert_ask_reason_matches "#16941 (prefix): X=\$(<backslash>command git -C <main> reset --hard HEAD) asks (escaped prefix word)" \
+    "X=\$(\\command git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD)" "targets protected branch" "$FORCE_SUBST_WT"
+assert_ask_reason_matches "#16941 (prefix): X=\$(if git -C <main> reset --hard HEAD; then :; fi) asks" \
+    "X=\$(if git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD; then :; fi)" "targets protected branch" "$FORCE_SUBST_WT"
+assert_ask_reason_matches "#16941 (prefix): X=\$({ git -C <main> reset --hard HEAD; }) asks" \
+    "X=\$({ git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD; })" "targets protected branch" "$FORCE_SUBST_WT"
+# Launcher options or operands, or a word the scan does not know: unresolved.
+assert_ask "#16941 (prefix): X=\$(timeout 5 git -C <main> reset --hard HEAD) asks" \
+    "X=\$(timeout 5 git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD)" "$FORCE_SUBST_WT"
+assert_ask "#16941 (prefix): X=\$(env A=1 git -C <main> reset --hard HEAD) asks" \
+    "X=\$(env A=1 git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD)" "$FORCE_SUBST_WT"
+assert_ask "#16941 (prefix): X=\$(eval git -C <main> reset --hard HEAD) asks" \
+    "X=\$(eval git -C \"$FORCE_SUBST_REPO\" reset --hard HEAD)" "$FORCE_SUBST_WT"
+# Controls: own branch behind a prefix still allows; quoted text and a
+# non-force git behind a prefix are not force ops.
+assert_allow "#16941 (prefix): X=\$(command git -C <worktree> reset --hard <own branch>) allows" \
+    "X=\$(command git -C \"$FORCE_SUBST_WT\" reset --hard origin/feature/issue-1)" "$FORCE_SUBST_WT"
+assert_allow "#16941 (prefix): X=\$(echo \"use git reset --hard HEAD\") allows (quoted text)" \
+    "X=\$(echo \"use git reset --hard HEAD\")" "$FORCE_SUBST_WT"
+assert_allow "#16941 (prefix): X=\$(env git -C <main> log --oneline -1) allows (not a force op)" \
+    "X=\$(env git -C \"$FORCE_SUBST_REPO\" log --oneline -1)" "$FORCE_SUBST_WT"
 
 # The first substitution is harmless data for the scan. The scanner must
 # locate the actual body after joined lines and both short and long operators.

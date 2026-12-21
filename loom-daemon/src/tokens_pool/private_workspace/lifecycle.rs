@@ -301,8 +301,23 @@ pub fn converge(
         .unwrap_or_else(|| Err(anyhow!("no convergence result")))
 }
 
+/// A refusal that belongs to the seat, not to one repository: the batch hands
+/// it to every binding that still needed registering (a retained stale lease,
+/// a failed start), so the reconciler reports it once per seat, not per binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SeatRefused(pub(crate) String);
+
+impl std::fmt::Display for SeatRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SeatRefused {}
+
 /// An error a batch hands to several bindings: typed errors the reconciler
-/// matches on survive the copy, anything else keeps its full message.
+/// matches on survive the copy, anything else keeps its full message as a
+/// [`SeatRefused`].
 fn replicate(error: &anyhow::Error) -> anyhow::Error {
     if let Some(absent) = error.downcast_ref::<AccountAbsent>() {
         return (*absent).into();
@@ -316,7 +331,7 @@ fn replicate(error: &anyhow::Error) -> anyhow::Error {
     if let Some(missing) = error.downcast_ref::<ConfiguredSeatMissing>() {
         return missing.clone().into();
     }
-    anyhow!("{error:#}")
+    SeatRefused(format!("{error:#}")).into()
 }
 
 struct StartSeat<'a> {
@@ -632,6 +647,7 @@ fn start_batch(
             volume: workspace_volume_name(&account.id.name),
             profile,
             gh_config,
+            gh_gateway: None,
             session_image: None,
             extra_mounts: Vec::new(),
             mirror_binds: Vec::new(),
@@ -697,6 +713,13 @@ fn start_batch(
         // Resume the interrupted creation with its chosen image and binds,
         // even if the daemon version or live session settings have changed.
         start_image = Some(serde_json::from_slice(&std::fs::read(&pending_path)?)?);
+        if config
+            .gh_gateway
+            .as_ref()
+            .is_some_and(|p| !crate::forge_gateway::safe_base(p))
+        {
+            config.gh_gateway = None;
+        }
         check_extra_mounts(workspace, &config)?;
         if let Some(configured) = &config.session_image {
             docker::verify_image(configured)?;
@@ -714,6 +737,7 @@ fn start_batch(
             None
         };
         config.extra_mounts = configured.extra_mounts;
+        config.gh_gateway = resolve_gh_gateway(workspace);
         check_extra_mounts(workspace, &config)?;
         if let Some(configured) = &config.session_image {
             docker::verify_image(configured)?;
@@ -722,8 +746,10 @@ fn start_batch(
         // proved, refreshed and attached here, under this account's lease, so
         // the binds are in place before Docker exposes the objects
         // directories. A repository whose mirror cannot be established keeps
-        // a fully private clone (no bind, no alternate); the session is
-        // never refused for a mirror's sake.
+        // a fully private clone (no bind, no alternate) — unless the host
+        // still holds a store that repository was proved for once, which is
+        // bound as-is so a clone that already borrows keeps preparing
+        // (#17218); the session is never refused for a mirror's sake.
         mirrors_planned = configured.object_mirrors;
         config.mirror_binds = if configured.object_mirrors {
             let plan_started = std::time::Instant::now();
@@ -935,6 +961,56 @@ fn daemon_owned_gh_config(workspace: &Path, primary_root: Option<&Path>, path: &
         })
 }
 
+/// The host's published gateway read-profile directory
+/// (`<root>/.loom/gh-config-gateway`) a newly created or rolled private
+/// session binds read-only at [`GH_GATEWAY`], or `None` when no trusted
+/// publication is present (#17271).
+fn resolve_gh_gateway(workspace: &Path) -> Option<PathBuf> {
+    resolve_gh_gateway_with(
+        workspace,
+        crate::forge_gateway::active().map(|a| a.base),
+        std::env::var_os(crate::forge_gateway::DIR_ENV),
+        crate::credential_preflight::primary_workspace_root(),
+        std::env::var_os("LOOM_WORKSPACE"),
+    )
+}
+
+pub(super) fn resolve_gh_gateway_with(
+    workspace: &Path,
+    active_base: Option<PathBuf>,
+    env_gateway: Option<std::ffi::OsString>,
+    primary_root: Option<PathBuf>,
+    loom_workspace: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(base) = active_base {
+        candidates.push(base);
+    }
+    if let Some(env) = env_gateway.filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(env));
+    }
+    for root in [
+        primary_root,
+        loom_workspace.filter(|v| !v.is_empty()).map(PathBuf::from),
+        Some(workspace.to_path_buf()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        candidates.push(crate::forge_gateway::base_dir(&root));
+    }
+    candidates.into_iter().find_map(|dir| {
+        let loom_is_real_dir = dir
+            .parent()
+            .and_then(|p| p.symlink_metadata().ok())
+            .is_some_and(|m| m.file_type().is_dir());
+        if !loom_is_real_dir || !crate::forge_gateway::safe_base(&dir) {
+            return None;
+        }
+        dir.canonicalize().ok()
+    })
+}
+
 /// Unattended recovery of an already-configured private session whose
 /// container is stopped or gone (#12772). Unlike [`start`] it never provisions:
 /// it resolves the persisted identity, resumes a stopped container or recreates
@@ -957,7 +1033,7 @@ pub fn recover(
     image: Option<&str>,
     check_hold: &dyn Fn() -> Result<()>,
 ) -> Result<Status> {
-    let (config, dir) = resolve(workspace, name)?;
+    let (mut config, dir) = resolve(workspace, name)?;
     let lease = lease::Lease::acquire(&dir)?;
     let held = || -> Result<()> {
         if session_hold::held_across(std::slice::from_ref(&config.profile)) {
@@ -1007,6 +1083,14 @@ pub fn recover(
             }
             check_extra_mounts(workspace, &config)?;
             held()?;
+            if config
+                .gh_gateway
+                .as_ref()
+                .is_some_and(|p| !crate::forge_gateway::safe_base(p))
+            {
+                config.gh_gateway = None;
+                save(&dir.join("workspace.json"), &config)?;
+            }
             // The recreation must install exactly the mirror binds the lost
             // container carried (#14680): a clone that shed published objects
             // into its mirror needs that store back, so a missing one is
@@ -1213,7 +1297,12 @@ pub fn roll(
         return Err(lease::AccountBusy(ROLL_CHANGED).into());
     }
     held()?;
-    image_roll::replace(&config, &now, image)?;
+    let mut target_config = config.clone();
+    target_config.gh_gateway = resolve_gh_gateway(workspace);
+    image_roll::replace(&config, &target_config, &now, image)?;
+    if target_config != config {
+        save(&dir.join("workspace.json"), &target_config)?;
+    }
     log::warn!(
         "private session {}: ran {}; recreated it from {} against its existing volume, clones \
                  and profile",
@@ -1237,6 +1326,7 @@ fn check_extra_mounts(workspace: &Path, config: &Config) -> Result<()> {
         PathBuf::from(ROOT),
         PathBuf::from(PROFILE),
         PathBuf::from(GH_CONFIG),
+        PathBuf::from(GH_GATEWAY),
         // The origin mirror bind namespace (#14680): an operator extra mount
         // must never squat on a mirror's `MIRRORS/<slug>/objects` path.
         PathBuf::from(MIRRORS),
@@ -1626,6 +1716,9 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
         // Before the lease and any clone: an excluded forge never reaches git.
         check_firewall(workspace, &identify(&target.repository)?)?;
     }
+    // #17486: resolved before the lease, so the job's window is never spent
+    // on a configuration lookup.
+    let maintenance = super::seat_reclaim::Maintenance::resolve(workspace);
     let lease = lease::Lease::acquire(&dir)?;
     let state = docker::inspect(&config.container)?
         .context("private session is stopped; start it first")?;
@@ -1634,6 +1727,17 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
     if state["State"]["Running"] != true || !docker::idle(Some(&state), &config.container)? {
         bail!("private session is not running and idle; refuse job admission");
     }
+    // One bounded maintenance turn before the job begins (#17486): the seat
+    // is leased and idle, so nothing in flight is preempted.
+    let state = super::seat_reclaim::admission_turn(
+        workspace,
+        &maintenance,
+        &config,
+        &dir,
+        &state,
+        &std::cell::Cell::new(None),
+    )?
+    .unwrap_or(state);
     let id = state["Id"].as_str().context("container id unavailable")?;
     let mut job = lease::Job {
         owner: args.owner,
@@ -1653,6 +1757,7 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
     // Publish before clone/fetch/branch operations; a host crash cannot turn a
     // still-running preparation exec into an apparently free account.
     lease.begin(&job)?;
+    docker::reclaim_legacy_uv_venv(&state, id)?;
     job.base_revision =
         docker::prepare_target(&config, workspace, &target, id, args.branch.as_deref())?;
     job.control = docker::control(&config, id)?;
@@ -1667,6 +1772,7 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
     env.extend(bundle::policy_env());
     env.push(format!("LOOM_PRIVATE_CONTROL={}", job.control));
     env.push(format!("LOOM_PRIVATE_REPOSITORY={}", target.repository));
+    env.push(UV_PROJECT_ENV.into());
     docker::recheck_control(&config, id, &job.control)?;
     let code = crate::session_exec::run_host(crate::session_exec::HostArgs {
         owner_pid: None,
@@ -1675,6 +1781,7 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
         env,
         child_env: auth.child_env(),
         stderr_file: None,
+        codex_stdout_id: None,
         command: args.command,
     })?;
     let after =
@@ -1702,12 +1809,35 @@ pub fn run_job(workspace: &Path, args: JobArgs) -> Result<i32> {
 /// step scratch, clean, published, merged-past-grace worktrees, the working
 /// tree of an idle additional clone and, past a second idle window (#16145),
 /// such a clone whole, its record with it.
-pub fn seat_reclaim(
+/// The walk over every seat with explicit verb windows and no maintenance
+/// record in play — the pass exactly as it ran before #17486. The
+/// configuration-resolved form the daemon drives is [`seat_reclaim_paced`].
+/// Test seam: production always resolves its windows and record.
+#[cfg(test)]
+pub(super) fn seat_reclaim_walk(
     workspace: &Path,
-    max_age_secs: i64,
-    clone_max_age_secs: i64,
-    clone_remove_after_secs: i64,
-    grace_secs: i64,
+    windows: &super::seat_reclaim::VerbWindows,
+    pacing: Option<&super::seat_reclaim::Maintenance>,
+) -> Vec<super::seat_reclaim::SeatWalkResult> {
+    seat_reclaim_seats(workspace, windows, pacing)
+}
+
+/// [`seat_reclaim`] as the production walk drives it (#17486): the verb's
+/// windows and the seat's maintenance record in play. A seat whose last turn
+/// — a job admission's or an earlier walk's — is within the minimum interval
+/// is skipped [`SeatSkip::Recent`] rather than swept a second time, and a
+/// seat the walk sweeps is recorded, so the next admission waits too.
+pub fn seat_reclaim_paced(
+    workspace: &Path,
+    maintenance: &super::seat_reclaim::Maintenance,
+) -> Vec<super::seat_reclaim::SeatWalkResult> {
+    seat_reclaim_seats(workspace, &maintenance.windows, Some(maintenance))
+}
+
+fn seat_reclaim_seats(
+    workspace: &Path,
+    windows: &super::seat_reclaim::VerbWindows,
+    pacing: Option<&super::seat_reclaim::Maintenance>,
 ) -> Vec<super::seat_reclaim::SeatWalkResult> {
     use super::super::account_registry::{account_inventory, AccountProvider};
 
@@ -1727,18 +1857,17 @@ pub fn seat_reclaim(
         // 600s-bounded exec — where the `reaper.pass` spans alone publish
         // only point-in-time results.
         let started = std::time::Instant::now();
-        let result = seat_reclaim_one(
-            workspace,
-            &config,
-            max_age_secs,
-            clone_max_age_secs,
-            clone_remove_after_secs,
-            grace_secs,
-        );
+        // The image the container runs, for the seat's `loom.seat_reclaim`
+        // span (#17217): filled once the attempt inspects the container, so
+        // it is known for a seat that ran as well as for one the verb
+        // refused, and `None` for an attempt that returned before that.
+        let mut image = None;
+        let result = seat_reclaim_one(workspace, &config, windows, pacing, &mut image);
         out.push(super::seat_reclaim::SeatWalkResult {
             account: name,
             result,
             elapsed: started.elapsed(),
+            image,
         });
     }
     out
@@ -1747,39 +1876,58 @@ pub fn seat_reclaim(
 /// One seat's pass; every early return is a typed skip, never an error worth
 /// failing the host pass over. `Busy`, `Stopped` and `NotIdle` are the pass
 /// working as designed; every other step's failure is a seat the pass should
-/// have reached and could not, and the walk reports it at `warn` (#15968).
+/// have reached and could not, and the walk reports it at `warn` (#15968)
+/// with the failing step's token on its span (#17485).
+/// `image` receives the session image reference the container runs, set as
+/// soon as the container is inspected (#17217), so a skip before that point
+/// leaves it `None`.
 fn seat_reclaim_one(
     workspace: &Path,
     config: &Config,
-    max_age_secs: i64,
-    clone_max_age_secs: i64,
-    clone_remove_after_secs: i64,
-    grace_secs: i64,
+    windows: &super::seat_reclaim::VerbWindows,
+    pacing: Option<&super::seat_reclaim::Maintenance>,
+    image: &mut Option<String>,
 ) -> Result<super::seat_reclaim::SeatReclaimOutcome, super::seat_reclaim::SeatSkip> {
-    use super::seat_reclaim::SeatSkip;
-    let dir = state_dir(&config.profile).map_err(|e| SeatSkip::Other(e.to_string()))?;
+    use super::seat_reclaim::{SeatFailure, SeatSkip};
+    let dir = state_dir(&config.profile)
+        .map_err(|e| SeatSkip::failed(SeatFailure::StateDir, e.to_string()))?;
     let lease = lease::Lease::acquire(&dir).map_err(|error| {
         if error.downcast_ref::<AccountBusy>().is_some() {
             SeatSkip::Busy
         } else {
-            SeatSkip::Other(error.to_string())
+            SeatSkip::failed(SeatFailure::Lease, error.to_string())
         }
     })?;
     let state = docker::inspect(&config.container)
-        .map_err(|e| SeatSkip::Other(e.to_string()))?
+        .map_err(|e| SeatSkip::failed(SeatFailure::Inspect, e.to_string()))?
         .ok_or(SeatSkip::Stopped)?;
-    docker::validate(config, &state).map_err(|e| SeatSkip::Other(e.to_string()))?;
+    *image = state["Config"]["Image"].as_str().map(str::to_owned);
+    docker::validate(config, &state)
+        .map_err(|e| SeatSkip::failed(SeatFailure::Containment, e.to_string()))?;
     lease
         .recover(config, Some(&state))
-        .map_err(|e| SeatSkip::Other(e.to_string()))?;
+        .map_err(|e| SeatSkip::failed(SeatFailure::Lease, e.to_string()))?;
     if state["State"]["Running"] != true
         || !docker::idle(Some(&state), &config.container)
-            .map_err(|e| SeatSkip::Other(e.to_string()))?
+            .map_err(|e| SeatSkip::failed(SeatFailure::Idle, e.to_string()))?
     {
         return Err(SeatSkip::NotIdle);
     }
     if state["Id"].as_str().is_none() {
-        return Err(SeatSkip::Other("container id unavailable".into()));
+        return Err(SeatSkip::failed(SeatFailure::ContainerIdentity, "container id unavailable"));
+    }
+    // The seat's maintenance record (#17486) is in play once a job admission
+    // has left one or this workspace turns maintenance on; with neither the
+    // walk is exactly what it was. A seat turned recently — by an admission
+    // or an earlier walk — waits for its interval instead of being swept
+    // twice in a row.
+    let recorded = dir.join(super::seat_reclaim::MAINTENANCE_RECORD).exists();
+    if let Some(maintenance) = pacing {
+        if (recorded || maintenance.window.is_some())
+            && !super::seat_reclaim::turn_due(&dir, chrono::Utc::now(), maintenance.min_interval)
+        {
+            return Err(SeatSkip::Recent);
+        }
     }
     // The credential scope of the account's primary repository, the same
     // context `recover` execs under: the verb's PR probes need a forge
@@ -1787,15 +1935,19 @@ fn seat_reclaim_one(
     let auth = forge_auth::ExecAuth::resolve(workspace, &config.repository);
     // The image the container runs rides into the skip (#15968), so the
     // warning names exactly what an operator has to update.
-    super::seat_reclaim::endpoint_skip(
+    let outcome = super::seat_reclaim::endpoint_skip(
         docker::seat_reclaim(
             config,
-            max_age_secs,
-            clone_max_age_secs,
-            clone_remove_after_secs,
-            grace_secs,
+            windows.max_age_secs,
+            windows.clone_max_age_secs,
+            windows.clone_remove_after_secs,
+            windows.grace_secs,
             &auth,
         ),
         state["Config"]["Image"].as_str(),
-    )
+    );
+    if outcome.is_ok() && pacing.is_some_and(|m| recorded || m.window.is_some()) {
+        let _ = super::seat_reclaim::record_turn(&dir, chrono::Utc::now());
+    }
+    outcome
 }

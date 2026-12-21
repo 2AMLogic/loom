@@ -34,7 +34,11 @@
 
 pub mod calibration;
 pub mod classify;
+pub mod doctor_grant;
 pub mod ratification;
+pub mod review_thrash;
+
+use chrono::{DateTime, FixedOffset, Utc};
 
 /// The merge-risk hold notice's first line.
 pub const MERGE_RISK_HOLD_MARKER: &str = "<!-- champion:merge-risk-hold -->";
@@ -197,42 +201,222 @@ pub fn unreleased_hold<C: AsRef<str>>(trusted: &[C]) -> Option<(String, Option<S
     Some((head, crate::merge_pr::hold_state::recorded_auth(body)))
 }
 
-/// Champion may skip a held head while its ratification notice still covers
-/// the effective reviews. Doctor's repair intent only needs the recorded hold.
-pub(crate) fn hold_at_reviewed_head(
+/// Champion starts a notice with a marker or ends it with its signature.
+/// The forge may append a dashboard link after that signature.
+pub(crate) fn is_champion_output(comment: &str) -> bool {
+    let mut lines = comment.lines().filter(|line| !line.trim().is_empty());
+    let first = lines.clone().next().unwrap_or_default();
+    if first
+        .strip_prefix("<!-- champion:")
+        .and_then(|s| s.strip_suffix(" -->"))
+        .is_some_and(|marker| !marker.is_empty() && !marker.contains("-->"))
+    {
+        return true;
+    }
+    const SIGNATURE: &str = "*Automated by Champion role*";
+    match lines.next_back() {
+        Some(crate::forge_comment::FOOTER_MARKER) => {
+            lines
+                .next_back()
+                .is_some_and(|link| link.starts_with("[loom dashboard](") && link.ends_with(')'))
+                && lines.next_back() == Some(SIGNATURE)
+        }
+        last => last == Some(SIGNATURE),
+    }
+}
+
+/// Whether the latest ratification notice is a hold whose Doctor handoff is
+/// still pending (`champion:ratification-doctor-pending`). Champion retries
+/// that handoff at the same head; a label write that fails again leaves the
+/// notice, the labels and every other input unchanged, so the retry is paced
+/// by time and never by an input comparison (#16722).
+pub(crate) fn ratification_handoff_pending<C: AsRef<str>>(trusted: &[C]) -> bool {
+    matches!(
+        ratification::latest_episode(trusted.iter().map(AsRef::as_ref)),
+        Some((
+            ratification::Episode::Held {
+                retry_pending: true,
+                ..
+            },
+            _
+        ))
+    )
+}
+
+/// Whether `body` opens with a ratification key marker. Those are weighed by
+/// [`ratification_reviews`], edits included.
+pub(crate) fn is_key_marker(body: &str) -> bool {
+    let first = body.lines().next().unwrap_or_default();
+    (first.starts_with("<!-- RATIFY-KEY:") || first.starts_with("<!-- ratify:key="))
+        && !crate::role_runner::ratification_lane::scan_markers(first).is_empty()
+}
+
+/// Whether a trusted input written before the hold recorded at `hold_at` was
+/// edited at or after it. The forge keeps a comment's place in creation
+/// order when it is edited, so the reverse scan in [`hold_inputs`] never
+/// reaches it; its `updated_at` does. An edit in the hold's own second is
+/// ambiguous and counts: the draw then offers the PR to the captain, which
+/// compares the comment body as well as its id and edit time.
+fn edited_since(records: &[serde_json::Value], hold_at: DateTime<Utc>) -> bool {
+    records.iter().any(|record| {
+        let Some(body) = record["body"].as_str() else {
+            return false;
+        };
+        let updated = ["updated_at", "updatedAt"]
+            .iter()
+            .find_map(|k| record.get(*k)?.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok());
+        updated.is_some_and(|at| at >= hold_at)
+            && !is_champion_output(body)
+            && !crate::step_dispatch::input_fingerprint::is_bookkeeping_comment(body)
+            && !is_key_marker(body)
+    })
+}
+
+/// The newest machine-written hold record's creation time and whether a
+/// trusted person or reviewer spoke after it, in a new comment or in an edit
+/// to an older one ([`edited_since`]). One reverse scan keeps both
+/// observations tied to the same record. Doctor's handback uses its own
+/// release rule in [`unreleased_hold`].
+pub(crate) fn hold_inputs(records: &[serde_json::Value]) -> (Option<DateTime<Utc>>, bool) {
+    let mut newer_input = false;
+    let mut newer_key = false;
+    for (index, record) in records.iter().enumerate().rev() {
+        let Some(body) = record["body"].as_str() else {
+            continue;
+        };
+        if is_champion_output(body) {
+            if crate::merge_pr::hold_state::recorded_head(body).is_some() {
+                // An existing ratification episode evaluates scoped key markers
+                // in ratification_reviews (including edits and operator releases).
+                // A key for another PR must not bypass that decision as prose.
+                let new_key_input = newer_key
+                    && ratification::latest_episode(
+                        records.iter().filter_map(|r| r["body"].as_str()),
+                    )
+                    .is_none();
+                let hold_at = crate::comment_trust::records::created_at(record);
+                let edited = hold_at.is_some_and(|at| edited_since(&records[..index], at));
+                return (hold_at, newer_input || new_key_input || edited);
+            }
+        } else if !crate::step_dispatch::input_fingerprint::is_bookkeeping_comment(body) {
+            if is_key_marker(body) {
+                newer_key = true;
+            } else {
+                newer_input = true;
+            }
+        }
+    }
+    (None, false)
+}
+
+/// Whether the dispatcher should redraw a standing hold even at its recorded head.
+#[derive(PartialEq, Eq)]
+pub(crate) enum ProtectedHold {
+    /// A legacy notice still needs Champion to classify this hold.
+    Assess,
+    /// Evidence can arrive without a push (CI, Judge approvals, or the revert watch).
+    Waiting(String),
+    /// A separate release condition or an operator decision still binds.
+    /// `Some(head)` is the head a trusted `champion:protected-merge` marker
+    /// bound; it binds only there, so a live head elsewhere (a rollback to
+    /// the notice's head after a recheck at a discarded commit) is a change
+    /// Champion must reassess.
+    Bound(Option<String>),
+}
+
+pub(crate) fn protected_hold<C: AsRef<str>>(trusted: &[C], kind: HoldKind) -> ProtectedHold {
+    let (notice, update) = match kind {
+        HoldKind::MergeRisk => {
+            (MERGE_RISK_HOLD_MARKER, "<!-- champion:protected-assessment kind=merge-risk -->")
+        }
+        HoldKind::CriticalFile => (
+            CRITICAL_FILE_HOLD_MARKER,
+            "<!-- champion:protected-assessment kind=critical-file -->",
+        ),
+        HoldKind::Ratification => return ProtectedHold::Bound(None),
+    };
+    let Some(start) = trusted.iter().rposition(|c| c.as_ref().starts_with(notice)) else {
+        return ProtectedHold::Bound(None);
+    };
+    let recorded = crate::merge_pr::hold_state::recorded_head(trusted[start].as_ref());
+    for c in trusted[start..].iter().rev() {
+        let body = c.as_ref();
+        let is_notice = body.starts_with(notice);
+        if !is_notice && body.lines().next() != Some(update) {
+            continue;
+        }
+        let pinned = is_notice.then_some(recorded.as_deref()).flatten();
+        for line in body.lines() {
+            let Some((state, sha)) = line
+                .strip_prefix("<!-- champion:protected-merge state=")
+                .and_then(|s| s.strip_suffix(" -->"))
+                .and_then(|s| s.split_once(" head="))
+            else {
+                continue;
+            };
+            if !(7..=40).contains(&sha.len())
+                || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+                || pinned.is_some_and(|h| !crate::verdict_gate::same_sha(sha, h))
+            {
+                continue;
+            }
+            match state {
+                "waiting" => return ProtectedHold::Waiting(sha.into()),
+                "operator" | "independent" => return ProtectedHold::Bound(Some(sha.into())),
+                _ => {}
+            }
+        }
+    }
+    ProtectedHold::Assess
+}
+
+/// The scoped key pair and whether the standing notice still covers it.
+pub(crate) struct RatificationReviews {
+    pub stamp: String,
+    pub changed: bool,
+}
+
+/// A pending Doctor handoff needs a timed retry, but its notice still records
+/// which keys Champion evaluated. Compare those keys on every held draw.
+pub(crate) fn ratification_reviews(
     bodies: &[String],
     records: &[serde_json::Value],
     nwo: &str,
     pr: u32,
-) -> Option<(String, Option<String>)> {
+    recorded_head: &str,
+) -> Option<RatificationReviews> {
     use ratification::Episode;
-    let record = unreleased_hold(bodies)?;
-    let Some((episode, notice)) = ratification::latest_episode(bodies.iter().map(String::as_str))
-    else {
-        return Some(record);
+    let (episode, notice) = ratification::latest_episode(bodies.iter().map(String::as_str))?;
+    let head = match &episode {
+        Episode::Held { head, .. } | Episode::KeysReleased { head } => head.as_deref(),
+        _ => return None,
     };
-    let current_keys = || ratification::trusted_key_status(nwo, u64::from(pr), &record.0, records);
-    let current = match episode {
-        Episode::Held {
-            head,
-            retry_pending,
-        } => {
-            !retry_pending
-                && head.as_ref() == Some(&record.0)
-                && ratification::notice_covers_reviews(
-                    notice,
-                    &ratification::review_stamp(current_keys().as_ref()),
-                )
-        }
-        Episode::KeysReleased { head } => {
-            head.as_ref() == Some(&record.0)
-                && current_keys().is_some_and(|keys| {
-                    crate::role_runner::ratification_gate::evaluate_gate(&keys).passes()
-                })
-        }
-        _ => true,
-    };
-    current.then_some(record)
+    let keys = ratification::trusted_key_status(nwo, u64::from(pr), recorded_head, records);
+    // A failed status read cannot lift an active handoff timer.
+    if keys.is_none()
+        && matches!(
+            episode,
+            Episode::Held {
+                retry_pending: true,
+                ..
+            }
+        )
+    {
+        return None;
+    }
+    let stamp = ratification::review_stamp(keys.as_ref());
+    let covered = head == Some(recorded_head)
+        && match episode {
+            Episode::Held { .. } => ratification::notice_covers_reviews(notice, &stamp),
+            _ => keys.is_some_and(|keys| {
+                crate::role_runner::ratification_gate::evaluate_gate(&keys).passes()
+            }),
+        };
+    Some(RatificationReviews {
+        stamp,
+        changed: !covered,
+    })
 }
 
 /// A short digest of the effective `champion.standingAuthorizations` for the
@@ -284,6 +468,27 @@ pub fn doctor_shape<L: AsRef<str>>(labels: &[L]) -> bool {
         .iter()
         .any(|l| l.as_ref() == "loom:changes-requested")
         && only_the_blocked_park(labels)
+}
+
+/// [`doctor_shape`] for a PR an operator's cycle grant admits (#17447,
+/// [`doctor_grant`]): the `loom:operator` the Capped-PR Recovery Pass
+/// routed it with (#11905) may stand beside the blocked hold, because the
+/// grant supersedes that routing and the consumption takes the label off
+/// before Doctor's own gate reads it. Every other park still excludes the
+/// PR, and the caller decides whether the operator label is that routing
+/// ([`capped_hold_routed`]) or an independent hold.
+#[must_use]
+pub fn doctor_shape_granted<L: AsRef<str>>(labels: &[L]) -> bool {
+    labels
+        .iter()
+        .any(|l| l.as_ref() == "loom:changes-requested")
+        && crate::work_finder::is_blocked_hold(labels)
+        && !labels.iter().any(|l| {
+            let l = l.as_ref();
+            crate::work_finder::PARK_LABELS.contains(&l)
+                && !crate::work_finder::BLOCKED_HOLD_NAMES.contains(&l)
+                && !crate::work_finder::OPERATOR_HOLD_NAMES.contains(&l)
+        })
 }
 
 /// The label shape of a Champion-held PR that Doctor handed back for review
@@ -388,6 +593,19 @@ pub fn doctor_cycle_capped<C: AsRef<str>>(trusted: &[C]) -> bool {
     })
 }
 
+/// Whether Doctor must stop working a PR (#11861, #17167): the Doctor-cycle
+/// cap stands after the latest hold notice ([`doctor_cycle_capped`]), or the
+/// multi-reviewer thrash bound fired on the same comments — the last
+/// `thrash_heads` reviewed heads each drew a blocking verdict
+/// ([`review_thrash::read`]; `0` leaves the bound off). The bound is read,
+/// not written: it holds Doctor from the verdict that completes the streak,
+/// before the cap record lands and whatever becomes of that write, and it
+/// outlives the fresh hold notice a new head posts.
+#[must_use]
+pub fn doctor_stopped<C: AsRef<str>>(trusted: &[C], thrash_heads: usize) -> bool {
+    doctor_cycle_capped(trusted) || review_thrash::read(trusted, thrash_heads).thrash.is_some()
+}
+
 /// The Capped-PR Recovery Pass's one recommendation on a Champion-held PR
 /// whose Doctor cycle is capped (`champion-pr-merge.md`). Posted once, with
 /// `loom:operator`, which routes the PR to the operator inbox (#11905).
@@ -443,36 +661,71 @@ pub fn held_approval_shape<L: AsRef<str>>(labels: &[L]) -> bool {
         && !crate::work_finder::is_operator_hold(labels)
 }
 
-/// Whether Doctor may work a PR (#11861): [`doctor_shape`] labels, a Champion
-/// hold standing in its **trusted** comments, the Doctor-cycle cap not hit
-/// since the hold, and no park record in the PR body superseding that hold
-/// ([`superseding_park`], #17037). `body` is the PR description; `None`
-/// reads none, so the trusted comments alone decide.
+/// Whether Doctor may work a PR (#11861) at the default streak length
+/// ([`review_thrash::DEFAULT_HEADS`]): [`doctor_may_work_bounded`].
 #[must_use]
 pub fn doctor_may_work<L: AsRef<str>, C: AsRef<str>>(
     labels: &[L],
     trusted: &[C],
     body: Option<&str>,
 ) -> bool {
+    doctor_may_work_bounded(labels, trusted, body, review_thrash::DEFAULT_HEADS)
+}
+
+/// Whether Doctor may work a PR (#11861): [`doctor_shape`] labels, a Champion
+/// hold standing in its **trusted** comments, Doctor not stopped on it
+/// ([`doctor_stopped`]: the cycle cap, or the thrash bound at `thrash_heads`,
+/// #17167), and no park record in the PR body superseding that hold
+/// ([`superseding_park`], #17037). `body` is the PR description; `None`
+/// reads none, so the trusted comments alone decide.
+#[must_use]
+pub fn doctor_may_work_bounded<L: AsRef<str>, C: AsRef<str>>(
+    labels: &[L],
+    trusted: &[C],
+    body: Option<&str>,
+    thrash_heads: usize,
+) -> bool {
+    doctor_may_work_since_release(labels, trusted, body, thrash_heads, None)
+}
+
+pub(crate) fn doctor_may_work_since_release<L: AsRef<str>, C: AsRef<str>>(
+    labels: &[L],
+    trusted: &[C],
+    body: Option<&str>,
+    thrash_heads: usize,
+    released_at: Option<DateTime<Utc>>,
+) -> bool {
     doctor_shape(labels)
         && standing_hold(trusted).is_some()
-        && !doctor_cycle_capped(trusted)
-        && !body.is_some_and(superseding_park)
+        && !doctor_stopped(trusted, thrash_heads)
+        && !body.is_some_and(|b| superseding_park_since(b, released_at))
 }
 
 /// Whether one park record is a Champion hold's own reason-only record.
 fn is_hold_record(r: &crate::park_record::ParkRecord) -> bool {
-    r.blocker.is_none()
-        && r.reason.as_deref().is_some_and(|x| {
-            x == MERGE_RISK_HOLD_REASON
-                || x == CRITICAL_FILE_HOLD_REASON
-                || x == ratification::HOLD_REASON
-        })
+    r.blocker.is_none() && r.reason.as_deref().is_some_and(is_hold_reason)
 }
 
-fn dated(r: &crate::park_record::ParkRecord) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+pub(crate) fn is_hold_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        MERGE_RISK_HOLD_REASON | CRITICAL_FILE_HOLD_REASON | ratification::HOLD_REASON
+    )
+}
+
+fn dated(r: &crate::park_record::ParkRecord) -> Option<DateTime<FixedOffset>> {
     r.at.as_deref()
-        .and_then(|a| chrono::DateTime::parse_from_rfc3339(a.trim()).ok())
+        .and_then(|a| DateTime::parse_from_rfc3339(a.trim()).ok())
+}
+
+/// Champion posts a critical-file release acknowledgement after observing the
+/// operator remove the shared blocked label. A new hold notice alone, or the
+/// end of a hold that may leave the label applied, cannot retire a human park.
+pub(crate) fn blocked_release_at(trusted: &[serde_json::Value]) -> Option<DateTime<Utc>> {
+    let release = trusted.iter().rfind(|c| {
+        c["body"].as_str().and_then(|b| b.lines().next()) == Some(CRITICAL_FILE_RELEASED_MARKER)
+    })?;
+    crate::comment_trust::records::created_at(release)
 }
 
 /// Whether `body` carries a park record that supersedes the Champion hold in
@@ -491,8 +744,14 @@ fn dated(r: &crate::park_record::ParkRecord) -> Option<chrono::DateTime<chrono::
 /// read.
 #[must_use]
 pub fn superseding_park(body: &str) -> bool {
+    superseding_park_since(body, None)
+}
+
+/// Ignore parks known to predate removal of the blocked label. Re-arming
+/// the same Champion reason can leave its original record in the PR body.
+pub(crate) fn superseding_park_since(body: &str, released_at: Option<DateTime<Utc>>) -> bool {
     let records = crate::park_record::parse(body);
-    let holds: Vec<(usize, Option<chrono::DateTime<chrono::FixedOffset>>)> = records
+    let holds: Vec<_> = records
         .iter()
         .enumerate()
         .filter(|(_, r)| is_hold_record(r))
@@ -506,11 +765,66 @@ pub fn superseding_park(body: &str) -> bool {
         if is_hold_record(r) || r.blocker.is_some() || r.transient.is_some() {
             return false;
         }
-        match (dated(r), hold_at) {
+        let park_at = dated(r);
+        if park_at
+            .zip(released_at)
+            .is_some_and(|(park, release)| park < release)
+        {
+            return false;
+        }
+        match (park_at, hold_at) {
             (Some(t), Some(h)) => t > h,
             _ => i > *hold_pos,
         }
     })
+}
+
+/// A cycle grant can lift the sweep's own park. Independent active parks
+/// still bind, including an undated human park on a PR with no Champion record.
+pub(crate) fn grantable_park(
+    body: &str,
+    champion_hold: bool,
+    released_at: Option<DateTime<Utc>>,
+) -> bool {
+    let records = crate::park_record::parse(body);
+    let mut sweep_cap = false;
+    let last_hold = records
+        .iter()
+        .rposition(is_hold_record)
+        .filter(|_| champion_hold);
+    let hold_at = records
+        .iter()
+        .filter(|r| is_hold_record(r))
+        .filter_map(dated)
+        .max();
+    for (i, park) in records.iter().enumerate() {
+        let when = dated(park);
+        if when
+            .zip(released_at)
+            .is_some_and(|(at, released)| at < released)
+        {
+            continue;
+        }
+        if park.blocker.is_some() || park.transient.is_some() {
+            return false;
+        }
+        if champion_hold && is_hold_record(park) {
+            continue;
+        }
+        if last_hold.is_some_and(|pos| when.zip(hold_at).map_or(i < pos, |(at, hold)| at < hold)) {
+            continue;
+        }
+        if park.by.as_deref() != Some("sweep")
+            || !park
+                .reason
+                .as_deref()
+                .is_some_and(|r| DOCTOR_CAP_REASONS.contains(&r))
+        {
+            return false;
+        }
+        sweep_cap = true;
+    }
+    sweep_cap || champion_hold
 }
 
 /// Whether Judge may review a PR (#11861): [`judge_shape`] labels and a
@@ -736,6 +1050,44 @@ mod tests {
         assert!(doctor_may_work(&shape, &[attention, hold.as_str()], None));
     }
 
+    /// #17167: a held PR whose last five reviewed heads each drew a blocking
+    /// verdict stops Doctor with no cap record on the thread. The default
+    /// reader and the configured one agree, `0` turns the bound off, and a
+    /// head every reviewer approves ends the streak.
+    #[test]
+    fn a_thrashing_held_pr_is_not_doctor_work() {
+        let hold = format!("{MERGE_RISK_HOLD_MARKER}\nx");
+        let shape = ["loom:changes-requested", "loom:blocked"];
+        let key = |verdict: &str, head: usize| {
+            format!(
+                "<!-- RATIFY-KEY: ee verdict={verdict} block=o/r#7 sha={head:040x} \
+                 reviewer=ratification-ee date=2026-12-06T00:00:00Z -->"
+            )
+        };
+        // A cap record from before this hold episode stops nothing.
+        let mut thread = vec![
+            format!("{DOCTOR_CYCLE_CAP_MARKER}\nparked last episode"),
+            hold,
+        ];
+        for head in 0..4 {
+            thread.push(key("request-changes", head));
+        }
+        assert!(doctor_may_work(&shape, &thread, None), "four blocked heads");
+        thread.push(key("request-changes", 4));
+        assert!(!doctor_may_work(&shape, &thread, None), "five: the bound holds Doctor");
+        assert!(doctor_may_work_bounded(&shape, &thread, None, 0), "0: off");
+        assert!(doctor_may_work_bounded(&shape, &thread, None, 6), "six: not enough heads");
+        assert!(doctor_stopped(&thread, review_thrash::DEFAULT_HEADS));
+        // The marker-based cap alone does not stop Doctor: nothing wrote a
+        // record for this streak.
+        assert!(!doctor_cycle_capped(&thread));
+        assert!(review_thrash::read(&thread, review_thrash::DEFAULT_HEADS).record_due);
+        // A head every reviewer approves ends the streak.
+        thread.push(key("approve", 5));
+        assert!(!doctor_stopped(&thread, review_thrash::DEFAULT_HEADS));
+        assert!(doctor_may_work(&shape, &thread, None));
+    }
+
     #[test]
     fn historical_terminal_reports_cap_only_the_current_hold_episode() {
         let hold = format!("{MERGE_RISK_HOLD_MARKER}\nx");
@@ -896,6 +1248,163 @@ mod tests {
             unreleased_hold_head(&[hold.as_str(), "clear the hold", fresh.as_str()]),
             Some("def5678".into())
         );
+    }
+
+    /// #16722: a trusted comment after the record that is neither the
+    /// dispatch's own bookkeeping nor Champion's own output is a new input
+    /// for the draw's re-read. `unreleased_hold_head`, the Doctor handback's
+    /// rule, is left as it was: chatter does not release a hold.
+    #[test]
+    fn a_newer_trusted_comment_is_a_new_hold_input() {
+        let newer_hold_input = |bodies: &[&str]| {
+            let records: Vec<_> = bodies
+                .iter()
+                .map(|body| serde_json::json!({"body": body}))
+                .collect();
+            hold_inputs(&records).1
+        };
+        let hold = hold_note("abc1234");
+        let empty: [&str; 0] = [];
+        assert!(!newer_hold_input(&empty));
+        assert!(
+            !newer_hold_input(&["just prose"]),
+            "no record: the head-only rule draws it anyway"
+        );
+        assert!(!newer_hold_input(&[hold.as_str()]));
+        assert!(newer_hold_input(&[hold.as_str(), "do not clear the hold yet"]));
+        assert!(newer_hold_input(&[
+            hold.as_str(),
+            "<!-- loom:verdict-sha sha=abc1234 verdict=approved -->\n**Approved**",
+        ]));
+        // The dispatch's own bookkeeping changes on every run and is no input.
+        for bookkeeping in [
+            "<!-- loom:pr-lease role=champion host=h sweep=s -->",
+            "<!-- loom:pr-lease-released role=curator host=h -->",
+            "<!-- loom:claim-activity sweep=s -->",
+            "<!-- loom:lease host=h sweep=s -->",
+        ] {
+            assert!(!newer_hold_input(&[hold.as_str(), bookkeeping]), "{bookkeeping}");
+        }
+        // Nor is Champion's own output: it must not release its own hold.
+        for own in [
+            "<!-- champion:capped-hold-recommendation -->\nHeld for 7 days",
+            "Held-PR health: nothing changed.\n\n---\n*Automated by Champion role*",
+        ] {
+            assert!(is_champion_output(own), "{own}");
+            assert!(!newer_hold_input(&[hold.as_str(), own]), "{own}");
+        }
+        for human in [
+            "Please investigate the champion:merge-risk-hold decision after my review.",
+            "I mean `<!-- champion:merge-risk-hold -->`.",
+            "The `<!-- champion:hold-state head=abc1234 -->` marker needs a second look.",
+            "> <!-- champion:merge-risk-hold -->",
+            "The text says *Automated by Champion role*.",
+        ] {
+            assert!(newer_hold_input(&[hold.as_str(), human]), "{human}");
+        }
+        assert!(is_champion_output("Still held.\n\n*Automated by Champion role*\n\n[loom dashboard](https://example.org/pr/1)\n<!-- loom:dashboard-link -->"));
+        // A re-record moves the record past what came before it.
+        assert!(!newer_hold_input(&[
+            hold.as_str(),
+            "please look",
+            hold_note("abc1234").as_str(),
+        ]));
+        // The Doctor handback's rule is unchanged.
+        assert_eq!(unreleased_hold_head(&[hold.as_str(), "please look"]), Some("abc1234".into()));
+    }
+
+    /// #16722: the draw compares trusted reviews with the newest record
+    /// comment's own `created_at`.
+    #[test]
+    fn the_record_time_comes_from_the_newest_hold_notice() {
+        let hold_recorded_at = |records: &[serde_json::Value]| hold_inputs(records).0;
+        let record =
+            |body: &str, at: &str| serde_json::json!({"id": 1, "body": body, "created_at": at});
+        let none: [serde_json::Value; 0] = [];
+        assert_eq!(hold_recorded_at(&none), None);
+        assert_eq!(hold_recorded_at(&[record("prose", "2026-12-03T09:00:00Z")]), None);
+        let hold = hold_note("abc1234");
+        let fresh = hold_note("def5678");
+        assert_eq!(
+            hold_recorded_at(&[
+                record(&hold, "2026-12-03T09:00:00Z"),
+                record("please look", "2026-12-03T09:05:00Z"),
+            ]),
+            Some("2026-12-03T09:00:00Z".parse().unwrap())
+        );
+        assert_eq!(
+            hold_recorded_at(&[
+                record(&hold, "2026-12-03T09:00:00Z"),
+                record(&fresh, "2026-12-03T10:00:00Z"),
+            ]),
+            Some("2026-12-03T10:00:00Z".parse().unwrap())
+        );
+        // A record comment that carries no timestamp names none.
+        assert_eq!(hold_recorded_at(&[serde_json::json!({"id": 1, "body": hold})]), None);
+    }
+
+    /// #16722: the forge keeps an edited comment in its place in creation
+    /// order, so an input older than the record that is edited after it is
+    /// found by its edit time, never by the reverse scan.
+    #[test]
+    fn an_edit_after_the_record_to_an_older_trusted_comment_is_a_new_hold_input() {
+        const BEFORE: &str = "2026-12-03T09:00:00Z";
+        const HOLD: &str = "2026-12-03T10:00:00Z";
+        const AFTER: &str = "2026-12-03T10:30:00Z";
+        let record = |id: u64, body: &str, created: &str, updated: &str| serde_json::json!({"id": id, "body": body, "created_at": created, "updated_at": updated});
+        let hold = hold_note("abc1234");
+        let newer = |body: &str, updated: &str| {
+            hold_inputs(&[
+                record(1, body, BEFORE, updated),
+                record(2, &hold, HOLD, HOLD),
+            ])
+            .1
+        };
+        let finding = "Finding: the retry never backs off.";
+        assert!(!newer(finding, BEFORE), "never edited");
+        assert!(!newer(finding, "2026-12-03T09:30:00Z"), "edited before the record");
+        assert!(newer(finding, AFTER), "edited after the record");
+        assert!(newer(finding, HOLD), "an edit in the record's own second is ambiguous");
+        assert!(!newer(finding, "unreadable"), "no edit time is no observation");
+        // A renewed lease and Champion's own earlier notice are no inputs.
+        assert!(!newer("<!-- loom:pr-lease role=judge host=h sweep=s -->", AFTER));
+        assert!(!newer("<!-- champion:capped-hold-recommendation -->\nHeld for 7 days", AFTER));
+        // The record itself, edited in place, does not release itself.
+        assert!(!hold_inputs(&[record(2, &hold, HOLD, AFTER)]).1);
+        // A record written after the edit covers it.
+        assert!(
+            !hold_inputs(&[
+                record(1, finding, BEFORE, AFTER),
+                record(2, &hold, HOLD, HOLD),
+                record(3, &hold, "2026-12-03T11:00:00Z", "2026-12-03T11:00:00Z"),
+            ])
+            .1
+        );
+    }
+
+    /// #16722: a ratification hold whose Doctor handoff is still pending is
+    /// told apart from one that merely stands.
+    #[test]
+    fn a_pending_ratification_handoff_is_read_from_the_latest_notice() {
+        use ratification::{HOLD_MARKER, RELEASED_MARKER};
+        let hold = format!("{HOLD_MARKER}\n<!-- champion:hold-state head=abc1234 -->");
+        let pending = format!("{hold}\n<!-- champion:ratification-doctor-pending -->");
+        let routed = format!(
+            "{RELEASED_MARKER}\n<!-- champion:hold-state head=abc1234 -->\n\
+             <!-- champion:ratification-doctor head=abc1234 -->"
+        );
+        let none: [&str; 0] = [];
+        assert!(!ratification_handoff_pending(&none));
+        assert!(!ratification_handoff_pending(&[hold.as_str()]));
+        assert!(ratification_handoff_pending(&[hold.as_str(), pending.as_str()]));
+        // A person quoting the marker in prose records nothing.
+        assert!(!ratification_handoff_pending(&[
+            hold.as_str(),
+            "Why does it say `<!-- champion:ratification-doctor-pending -->`?",
+        ]));
+        // Once the handoff lands, or a plain hold replaces the notice, it is over.
+        assert!(!ratification_handoff_pending(&[pending.as_str(), routed.as_str()]));
+        assert!(!ratification_handoff_pending(&[pending.as_str(), hold.as_str()]));
     }
 
     #[test]

@@ -38,7 +38,7 @@ fn row(number: u32, pr: bool, labels: &[(&str, Option<String>)], updated_at: &st
         author: None,
         author_association: None,
         is_pull_request: pr,
-        comments: 0,
+        comments: Some(0),
         draft: false,
         open_sub_issues: None,
         labels_at: (!at.is_empty()).then_some(at),

@@ -155,6 +155,7 @@ pub mod startup_gate;
 pub mod step_item;
 mod tick_line;
 pub use tick_line::STALL_LINE_MARKER;
+mod supervisor;
 mod tick_report;
 mod tick_summary;
 mod tick_watchdog;
@@ -171,7 +172,7 @@ pub use tick_report::{error_kind::DispatchErrorKind, Admission, RepoDepth, TickR
 use tick_summary::reset_last_tick_summary;
 pub use tick_summary::{
     last_tick_summary, publish_tick, publish_tick_summary, publish_tick_summary_at,
-    publish_tick_summary_with_roots_at, tick_summary,
+    publish_tick_summary_with_roots_at, tick_summary, PendingListedQueue,
 };
 
 // ============================================================================
@@ -1785,7 +1786,7 @@ pub fn spawn_multi_work_finder_task(
     // blocking `run_daemon` itself, so this is what still guarantees no sweep
     // is admitted before a startup reclaim of a stale `loom:building` claim
     // has landed. Since #12222 the wait is bounded: see `startup_gate`.
-    mut startup_reconciliation_ready: tokio::sync::watch::Receiver<
+    startup_reconciliation_ready: tokio::sync::watch::Receiver<
         crate::daemon_startup_reconciliation::StartupPasses,
     >,
 ) -> tokio::task::JoinHandle<()> {
@@ -1797,31 +1798,106 @@ pub fn spawn_multi_work_finder_task(
     // #16434: a dedicated thread watches the tick record from outside the
     // loop's runtime and locks, so a tick that never completes is logged.
     let watch = tick_watchdog::spawn(&host_id, process_id);
+    let inputs = LoopInputs {
+        pool,
+        fallback_root,
+        interval,
+        configured_max,
+        health_states,
+        suppress_dispatch_during_gate,
+        event_bus,
+        drain,
+        role_in_progress,
+        startup_reconciliation_ready,
+        spawned_at,
+        host_id,
+        process_id,
+        watch: Arc::clone(&watch),
+        gate_passed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    // #17310: a loop task that panics is logged and respawned with fresh
+    // per-loop state, after a back-off, instead of silently ending dispatch.
+    tokio::spawn(supervisor::supervise(
+        supervisor::Liveness::work_finder(interval),
+        move |start| spawn_loop(inputs.clone(), start),
+        tokio::time::sleep,
+        supervisor::Backoff::default(),
+        move || watch.last_tick(),
+    ))
+}
+
+/// Everything one run of the work-finder loop starts from; cloned for every
+/// (re)spawn by [`supervisor::supervise`] (#17310).
+#[derive(Clone)]
+struct LoopInputs {
+    pool: Arc<WorkspacePool>,
+    fallback_root: PathBuf,
+    interval: Duration,
+    configured_max: ConfiguredMax,
+    health_states: Arc<WorkspaceHealthStates>,
+    suppress_dispatch_during_gate: bool,
+    event_bus: Arc<EventBus>,
+    drain: Arc<std::sync::atomic::AtomicBool>,
+    role_in_progress: crate::role_runner::InProgressGuard,
+    startup_reconciliation_ready:
+        tokio::sync::watch::Receiver<crate::daemon_startup_reconciliation::StartupPasses>,
+    spawned_at: Instant,
+    host_id: String,
+    process_id: uuid::Uuid,
+    watch: Arc<tick_watchdog::TickWatch>,
+    /// Set once a loop passed the startup gate, so a respawn never waits on
+    /// it again (#17310).
+    gate_passed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Spawn one run of the work-finder loop. A [`supervisor::Start::Respawn`]
+/// skips the startup jitter, and the startup gate once a run has passed it.
+fn spawn_loop(inputs: LoopInputs, start: supervisor::Start) -> tokio::task::JoinHandle<()> {
+    let LoopInputs {
+        pool,
+        fallback_root,
+        interval,
+        configured_max,
+        health_states,
+        suppress_dispatch_during_gate,
+        event_bus,
+        drain,
+        role_in_progress,
+        mut startup_reconciliation_ready,
+        spawned_at,
+        host_id,
+        process_id,
+        watch,
+        gate_passed,
+    } = inputs;
     tokio::spawn(async move {
         // #12073: a per-host delay before the first gather, so a fleet that
         // restarts together does not gather all at once. First run only.
-        crate::startup_jitter::wait_first_run(&fallback_root, "work_finder").await;
-        // #9060: the operator ceiling is re-resolved every tick (see the
-        // `configured_max` module) — no longer a frozen startup value.
-        let mut configured_max_reload =
-            ConfiguredMaxReloader::new(fallback_root.clone(), configured_max);
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // First tick fires immediately; skip it so we don't churn at boot.
-        ticker.tick().await;
+        let jitter_deadline = match start {
+            supervisor::Start::First => {
+                crate::startup_jitter::first_run_deadline(&fallback_root, "work_finder")
+            }
+            supervisor::Start::Respawn => None,
+        };
         // Block the loop's first REAL tick body until the startup passes
         // have finished (#6615/#7974) — but the forge-bound claim pass only
         // up to a cap (#12222): it took 20–40+ min on a host with hundreds of
         // open-PR claims. Ticking past the cap is safe; see `startup_gate`.
-        // Already-finished resolves instantly, and only the first tick waits.
-        let gate_started = std::time::Instant::now();
-        let startup_outcome = startup_gate::wait(
-            &mut startup_reconciliation_ready,
-            startup_gate::wait_cap(&fallback_root),
-        )
-        .await;
-        let mut first_tick =
-            startup_gate::FirstTick::new(spawned_at, startup_outcome, gate_started.elapsed());
+        // Only the first tick waits; a respawned loop (#17310) skips the gate
+        // once a run has passed it. #14560: the jitter and the gate start
+        // together. The first tick keeps this host's jitter offset from the
+        // fleet's shared cap.
+        let gate = (!gate_passed.load(std::sync::atomic::Ordering::SeqCst))
+            .then(|| (&mut startup_reconciliation_ready, startup_gate::wait_cap(&fallback_root)));
+        let (mut ticker, mut first_tick) =
+            startup_gate::prologue(interval, jitter_deadline, gate, spawned_at).await;
+        if first_tick.is_some() {
+            gate_passed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        // #9060: the operator ceiling is re-resolved every tick (see the
+        // `configured_max` module) — no longer a frozen startup value.
+        let mut configured_max_reload =
+            ConfiguredMaxReloader::new(fallback_root.clone(), configured_max);
         let mut was_halted = false;
         let mut was_pressured = false;
         // #9410/#10624: the build back-off's per-repo (and optional host
@@ -1852,6 +1928,10 @@ pub fn spawn_multi_work_finder_task(
         loop {
             let wait_started = Instant::now();
             ticker.tick().await;
+            // #17310: the loop reached another tick. A loop that died or
+            // wedged stops beating, and `task_alive{task="work_finder"}`
+            // reads 0 once its window passes.
+            crate::task_liveness::beat_if_registered(crate::task_liveness::WORK_FINDER);
             let began = Instant::now();
             let (number, tick_budget) =
                 crate::step_dispatch::gather_budget::begin_tick(&fallback_root);
@@ -2111,6 +2191,9 @@ pub fn spawn_multi_work_finder_task(
                 crate::observability::ops::dispatch::tick_context(tick_started),
             ));
             // #11909: the step tick is the only item dispatch path.
+            // Capture the listing before the draws. The publisher coalesces a
+            // same-minute completion while slow draws can export both samples.
+            let pending_listing = std::sync::OnceLock::new();
             let report = step_driver.tick(&crate::step_dispatch::driver::TickInputs {
                 pool: &pool,
                 roots: &roots,
@@ -2128,7 +2211,15 @@ pub fn spawn_multi_work_finder_task(
                     &fallback_root,
                 ),
                 discovery: crate::discovery::Chain::for_root(&fallback_root),
+                on_listed: Some(&|listed| {
+                    if let Some(pending) = PendingListedQueue::start(listed, chrono::Utc::now()) {
+                        let _ = pending_listing.set(pending);
+                    }
+                }),
             });
+            let listed_at = pending_listing
+                .into_inner()
+                .and_then(PendingListedQueue::finish);
             drop(tick_parent);
             drop(read_scope);
 
@@ -2141,14 +2232,15 @@ pub fn spawn_multi_work_finder_task(
             previous_published = Some(published);
             log::info!(
                 "{}",
-                timing.completion_line(
-                    tick_started,
+                timing.completion_line(&tick_line::Completion {
+                    started_at: tick_started,
                     completed_at,
                     span_started,
                     span_completed,
                     published,
                     phases,
-                )
+                    listed: listed_at,
+                })
             );
 
             if report.halted && !was_halted {
@@ -2209,7 +2301,9 @@ pub fn spawn_multi_work_finder_task(
                 );
             }
             // #12222: time from daemon start to the first completed tick.
-            first_tick.completed(&event_bus);
+            if let Some(first_tick) = first_tick.as_mut() {
+                first_tick.completed(&event_bus);
+            }
         }
     })
 }

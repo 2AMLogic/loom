@@ -582,7 +582,7 @@ silently, so it would send the key to GitHub instead.
   grant), so no key file sits on the host. It is always read with an
   explicit `--region`: `region`, else `AWS_REGION`, else
   `AWS_DEFAULT_REGION`. With none of these set, `ssm://` refs are refused
-  (logged once) and that owner keeps today's routing. The read runs as the
+  (logged once) and reads for that owner require a reader or shed. The read runs as the
   host's instance role: `AWS_PROFILE`, `AWS_DEFAULT_PROFILE`, the static key
   variables, the web-identity and container-credential variables
   (`AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_CONTAINER_CREDENTIALS_*`)
@@ -627,16 +627,11 @@ never be committed. The key never appears in argv, logs or spans. From then
 on:
 
 - **Daemon reads** (facade reads and conditional ETag reads) try the
-  gateway profile before any reader App. A gateway refusal withdraws it like
-  a reader. Any gateway attempt that times out, gets a transport error, or
-  fails with a `5xx` is run once more on the readers, then the writer. That
-  includes a `5xx` GitHub relayed, which cannot always be told apart.
-  The gateway is **withdrawn** everywhere for five minutes only on its own
-  evidence: a transport error, a `5xx` it marked (`x-github-proxy-refusal`,
-  or its opaque `{error, request_id}` body), or one that never reached it
-  (no `x-github-proxy-version`, or an edge status `520`–`530`). A `gh` that
-  failed before sending is neither rerun nor an outage. Either way the
-  read continues to the readers, then the writer. A page walk under a
+  gateway profile before any reader App. When a gateway attempt times out,
+  encounters a transport error or returns a relayed `5xx`, available readers
+  can retry it. With no reader available, the read is shed. A gateway-signalled
+  outage withdraws the gateway for five minutes. Three consecutive rerun
+  failures within one process also trigger withdrawal. A page walk under a
   gateway profile follows next links only on its `api_host`.
 - **Agent `gh` calls**: the front sends a read to the gateway only when it
   can classify it *and* name its owner for certain.
@@ -655,18 +650,20 @@ on:
     `gh api -X …`, GraphQL, search, `gh release`, `gh auth git-credential`,
     `--watch`, `run view --log`, and any call on a TTY.
   - If the gateway attempt fails with a `5xx` or a transport error, the
-    front runs the same call direct and books it as direct. On the
-    gateway's own evidence (as above) it also skips the gateway for five
-    minutes.
+    front tries an available reader or sheds. Separate one-shot fronts do
+    not accumulate consecutive failures. Once a front records a gateway
+    outage, later fronts sharing its cache honor the hold.
 - **Writes, git and releases** are unchanged: the writer App, no `api_host`.
 - **`GH_NO_UPDATE_NOTIFIER=1`** is set for the daemon and every agent,
   whether or not a gateway is configured.
 
 **Break-glass.** Unset `forge.gateway`. Within a minute the profiles are
 removed, agents stop being offered them, and routing is exactly what it was
-before. The same holds below gh 2.100.0, which is logged once. The fleet
-store fetch never goes through the gateway, so the store can always be read
-to unset it.
+before. To unset the gateway independently of the fleet store, set
+`forge.gateway` to `null` in the host-local `.loom-local/local.json`.
+A failed daemon version probe or an incompatible `gh` withdraws the gateway
+credentials and keeps the owner policy. Cacheable store reads for those
+owners use an available reader or shed until the gateway recovers.
 
 **Measuring it.** `loom.forge.calls` carries `route`: `gateway`,
 `direct_read` (a read that went to GitHub directly, through a reader App or
@@ -699,9 +696,10 @@ as a classifier gap. On one gateway host on 2026-11-23, 99.98% of these two
 callers' `direct_read` rows fell inside a logged withdrawal window; outside
 one, all but one row per caller were `gateway` (#15134).
 
-Discovery listings can also skip GitHub, and the gateway, entirely: with a
-state mirror configured (`forge.mirror`), the work finder
-reads fresh listings from it and fall back to the paths above. See
+Discovery listings can also skip GitHub and the gateway entirely. With a state
+mirror configured (`forge.mirror`) and `forge.mirror.discovery = "worklist"`,
+the step tick reads one worklist from it and falls back to the paths above
+for a repo it could not answer. See
 [`forge-events.md`](forge-events.md#the-state-mirror-forgemirror-discovery-reads-and-the-change-stream).
 
 ### The cached-permission window: `403 … not accessible by integration` (#6074)

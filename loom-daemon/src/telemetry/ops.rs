@@ -156,8 +156,8 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.discovery.live_reads.landed",
     "loom.discovery.live_reads.markers",
     "loom.discovery.live_reads.ci",
-    // #16781: drawn Judge steps that carried inputs, and why the rest did
-    // not (`ops::dispatch_facts::judge_input_attributes`).
+    // #16781: drawn scoped steps that carried inputs, and why the rest did
+    // not (`ops::dispatch_facts::step_input_attributes`).
     "loom.dispatch.judge_inputs.set",
     "loom.dispatch.judge_inputs.skip.backend_direct",
     "loom.dispatch.judge_inputs.skip.no_checks",
@@ -169,6 +169,39 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.dispatch.judge_inputs.skip.untrusted_listing",
     "loom.dispatch.judge_inputs.skip.incomplete",
     "loom.dispatch.judge_inputs.skip.second_review",
+    "loom.dispatch.doctor_inputs.set",
+    "loom.dispatch.doctor_inputs.skip.backend_direct",
+    "loom.dispatch.doctor_inputs.skip.no_checks",
+    "loom.dispatch.doctor_inputs.skip.checks_undecided",
+    "loom.dispatch.doctor_inputs.skip.no_row",
+    "loom.dispatch.doctor_inputs.skip.no_head",
+    "loom.dispatch.doctor_inputs.skip.no_listing",
+    "loom.dispatch.doctor_inputs.skip.count_mismatch",
+    "loom.dispatch.doctor_inputs.skip.untrusted_listing",
+    "loom.dispatch.doctor_inputs.skip.incomplete",
+    "loom.dispatch.doctor_inputs.skip.second_review",
+    "loom.dispatch.champion_merge_inputs.set",
+    "loom.dispatch.champion_merge_inputs.skip.backend_direct",
+    "loom.dispatch.champion_merge_inputs.skip.no_checks",
+    "loom.dispatch.champion_merge_inputs.skip.checks_undecided",
+    "loom.dispatch.champion_merge_inputs.skip.no_row",
+    "loom.dispatch.champion_merge_inputs.skip.no_head",
+    "loom.dispatch.champion_merge_inputs.skip.no_listing",
+    "loom.dispatch.champion_merge_inputs.skip.count_mismatch",
+    "loom.dispatch.champion_merge_inputs.skip.untrusted_listing",
+    "loom.dispatch.champion_merge_inputs.skip.incomplete",
+    "loom.dispatch.champion_merge_inputs.skip.second_review",
+    "loom.dispatch.champion_hold_reevaluate_inputs.set",
+    "loom.dispatch.champion_hold_reevaluate_inputs.skip.backend_direct",
+    "loom.dispatch.champion_hold_reevaluate_inputs.skip.no_checks",
+    "loom.dispatch.champion_hold_reevaluate_inputs.skip.checks_undecided",
+    "loom.dispatch.champion_hold_reevaluate_inputs.skip.no_row",
+    "loom.dispatch.champion_hold_reevaluate_inputs.skip.no_head",
+    "loom.dispatch.champion_hold_reevaluate_inputs.skip.no_listing",
+    "loom.dispatch.champion_hold_reevaluate_inputs.skip.count_mismatch",
+    "loom.dispatch.champion_hold_reevaluate_inputs.skip.untrusted_listing",
+    "loom.dispatch.champion_hold_reevaluate_inputs.skip.incomplete",
+    "loom.dispatch.champion_hold_reevaluate_inputs.skip.second_review",
     "loom.discovery.stale_repos",
     "loom.discovery.oldest_watermark_age_secs",
     // #14738: one actual workspace-resync release tag lookup.
@@ -215,6 +248,10 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     // `loom.runtime.usage` span per model, scoped `execution` | `attempt`.
     "loom.tokens.cache_write_5m",
     "loom.tokens.cache_write_1h",
+    "loom.tokens.first_turn_cache_read",
+    "loom.tokens.first_turn_cache_write",
+    "loom.usage.turn_count",
+    "loom.usage.prompt_cache_ttl",
     "gen_ai.usage.input_tokens",
     "gen_ai.usage.output_tokens",
     "gen_ai.usage.cache_read_input_tokens",
@@ -232,6 +269,14 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.usage.scope",
     // `loom.runtime.usage_missing` (#14566): why a run's usage was unreadable.
     "loom.usage.missing_reason",
+    // `loom.runtime.finish` (#16938): an OpenCode session's final assistant
+    // message in a step — its finish reason and reasoning tokens, and what
+    // the session's text said about the step's outcome line. Counters and
+    // closed vocabularies only; never a message's text.
+    "loom.finish.reason",
+    "loom.finish.reasoning_tokens",
+    "loom.finish.outcome_line",
+    "loom.finish.outcome_line_reject",
     // `loom.pool.hold` (#8931): one pool dispatch hold, armed to cleared.
     "loom.pool.hold.pool",
     "loom.pool.hold.post_mortem",
@@ -239,6 +284,7 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     // `loom.dispatch.admission` spans (Issue #8907).
     "loom.dispatch.admission_result",
     "loom.dispatch.reason",
+    "loom.dispatch.claude_skip_reason",
     // `loom.dispatch.step` spans (Issue #11906), beside the two above.
     "loom.step.item",
     "loom.step.role",
@@ -373,6 +419,26 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     // value came from. Never the path or the command.
     "loom.guard.root",
     "loom.guard.source",
+    // `guard.verdict` spans (epic #17177): one ask or deny from the generic
+    // destructive-command guard — verdict, rule family, stable rule id and a
+    // 12-hex sha256 prefix of the command. Never the command or a path.
+    "loom.guard.verdict",
+    "loom.guard.category",
+    "loom.guard.rule",
+    "loom.guard.command_sha",
+    // `guard.shadow` spans (epic #17177): the Rust guard's shadow verdict
+    // beside the bash guard's (`loom.guard.verdict`/`rule`/`category`/
+    // `command_sha` above carry the Rust side): what a log-mode rule would
+    // have done, the parse status and unresolved construct classes (closed
+    // sets), the bash verdict and rule id, whether the two agree, and the
+    // evaluation time. Never the command or a path.
+    "loom.guard.would",
+    "loom.guard.parse",
+    "loom.guard.unresolved",
+    "loom.guard.bash_verdict",
+    "loom.guard.bash_rule",
+    "loom.guard.agree",
+    "loom.guard.eval_us",
     // `build_gate.run` spans (#11690): one host-side run of
     // `buildGate.command` — stage, tier, outcome, duration and attempt.
     "loom.build_gate.stage",
@@ -390,6 +456,19 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.review_lane_park.ci",
     "loom.review_lane_park.holds",
     "loom.review_lane_park.action",
+    // `review_thrash.park` / `review_thrash.head` spans (#17167): a held PR's
+    // streak at the multi-reviewer thrash bound — its length, the reviewers
+    // blocking (the streak's blocked `(head, reviewer)` pairs on a park span,
+    // the reviewers blocking one head on a head span) and each reviewer's
+    // count (blocked heads over the streak; blocking verdicts at a head).
+    // A head's SHA rides the generic `loom.head_sha`.
+    "loom.review_thrash.heads",
+    "loom.review_thrash.index",
+    "loom.review_thrash.blocking",
+    "loom.review_thrash.judge",
+    "loom.review_thrash.ee_key",
+    "loom.review_thrash.market_key",
+    "loom.review_thrash.unattributed",
     // `loom.fleet_dispatch.call` spans (#12449 captain, #12450 worker): one
     // per call on each side — the side, host, endpoint, latency, HTTP status,
     // result, reason, server epoch and assignment id
@@ -452,6 +531,9 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.reaper.backed_up",
     "loom.reaper.backup_refs",
     "loom.reaper.preserved.backup_failed",
+    // #17485: a pass whose inspection stopped before it evaluated every
+    // candidate says so, so an absence from every count is readable.
+    "loom.reaper.inspection_incomplete",
     // #14889: `reaper.removal` spans — one per item a seat pass removed:
     // kind, volume-relative path, the base name that keeps an over-long
     // path correlatable with the local log, and the worktree's branch/tip
@@ -462,6 +544,27 @@ pub const OPS_SPAN_ATTRIBUTE_KEYS: &[&str] = &[
     "loom.reaper.removal.branch",
     "loom.reaper.removal.tip",
     "loom.reaper.removal.bytes",
+    // #17217: `loom.seat_reclaim` spans — one per seat a seat-reclaim walk
+    // reached or skipped: the seat's account name (never a host path), the
+    // host, the outcome (`reclaimed` / `skip(<class>)` / `error`), the
+    // session image the container runs (the in-container verb's version
+    // proxy; absent when the walk never inspected the container), the bytes
+    // and the scratch / worktree / tree / clone counts it freed, and the
+    // attempt's wall time in milliseconds. An `error` outcome carries the
+    // step that failed the seat as a fixed token (#17485), never the
+    // free-text reason.
+    "loom.seat_reclaim.seat",
+    "loom.seat_reclaim.host",
+    "loom.seat_reclaim.outcome",
+    "loom.seat_reclaim.image",
+    "loom.seat_reclaim.bytes",
+    "loom.seat_reclaim.scratch_removed",
+    "loom.seat_reclaim.worktrees_removed",
+    "loom.seat_reclaim.trees_removed",
+    "loom.seat_reclaim.clones_removed",
+    "loom.seat_reclaim.duration_ms",
+    "loom.seat_reclaim.error",
+    "loom.seat_reclaim.trigger",
 ];
 
 /// Longest label value kept, in bytes.
@@ -558,6 +661,15 @@ macro_rules! metric_name_table {
 
             /// Capacity of the worktree-root volume.
             HostWorktreeVolumeTotalBytes = "loom.host.worktree_volume.total_bytes",
+
+            /// Space available to unprivileged processes on `/`.
+            HostRootVolumeFreeBytes = "loom.host.root_volume.free_bytes",
+
+            /// Total capacity of `/`.
+            HostRootVolumeTotalBytes = "loom.host.root_volume.total_bytes",
+
+            /// 1 when `/` and the resolved worktree probe path share a filesystem, 0 when distinct.
+            HostRootVolumeSharedWithWorktree = "loom.host.root_volume.shared_with_worktree",
 
             /// Allocated bytes on a measured Codex private workspace volume, by account.
             HostCodexWorkspaceVolumeUsedBytes = "loom.host.codex_workspace_volume.used_bytes",
@@ -870,9 +982,9 @@ macro_rules! metric_name_table {
             AgentScopeOomKills = "loom.agent_scope.oom_kills",
 
             // ---- The GitHub state mirror (2am#4367 P5) ----------------------------
-            /// Discovery listings and change-stream pulls that asked the mirror, by
-            /// `caller`, `repo` and `outcome` (`hit`, `stale`, `unknown`, `error`,
-            /// `skipped`; every non-`hit` listing fell back to the forge).
+            /// Change-stream pulls that asked the mirror, by `caller` (`wake`),
+            /// `repo` (`-`) and `outcome` (`hit`, `error`). The worklist read is
+            /// on the tick span (`loom.discovery.worklist.*`), not here.
             ForgeMirrorReads = "loom.forge.mirror.reads",
 
             /// Changes the mirror's change stream delivered, by `repo` and `kind`.
@@ -898,11 +1010,6 @@ macro_rules! metric_name_table {
             /// Merge-reconciliation passes, by `outcome` (`ran`, `deferred` while the
             /// rate-limit breaker cools, `failed` when the forge read failed), #12152.
             FeedReconcilePasses = "loom.feed.reconcile_passes",
-
-            /// Workflow runs sitting `queued` for a runner in a repo's CI poll window
-            /// at the end of a poll, by `repo` (#11993). A gauge: fleet CI contention
-            /// at that instant, the complement of the per-run `loom.ci.queued_ms`.
-            CiQueueDepth = "loom.ci.queue_depth",
 
             /// Step ticks a fleet-dispatch worker ran in fallback, by `reason` (why
             /// fallback began), #12450. Host-level: the resource names the host.
@@ -948,29 +1055,6 @@ macro_rules! metric_name_table {
             /// Seconds the oldest step in a host's last fresh heartbeat has been
             /// running, by `host`; no point when the heartbeat carried no start.
             FleetDispatchOldestLiveAgeSec = "loom.fleet_dispatch.oldest_live_age_sec",
-
-            // ---- CI telemetry poller cycles (Issue #12793) ------------------------
-            /// CI telemetry poll cycles finished since the previous point, by
-            /// `outcome` (`ok`, `busy`, `backing_off`, `rate_limited`,
-            /// `credential_rejected`, `discovery_failed`, `io_failed`, `panicked`).
-            CiTelemetryCycles = "loom.ci_telemetry.cycles",
-
-            /// What finished CI telemetry cycles did since the previous point, by
-            /// `kind` (`repos_polled`, `runs_emitted`, `jobs_emitted`,
-            /// `recovered_units`).
-            CiTelemetryCycleItems = "loom.ci_telemetry.cycle_items",
-
-            /// Wall time of the last finished CI telemetry cycle, by `outcome`.
-            CiTelemetryCycleDuration = "loom.ci_telemetry.cycle_duration",
-
-            /// Size of the CI telemetry local journal.
-            CiTelemetryJournalBytes = "loom.ci_telemetry.journal_bytes",
-
-            /// Journal byte offset of the first line the exporter has not yet offered.
-            CiTelemetryExportCursorOffset = "loom.ci_telemetry.export_cursor_offset",
-
-            /// Age of the oldest journal line not yet exported; `0` when caught up.
-            CiTelemetryExportLag = "loom.ci_telemetry.export_lag",
         }
     };
 }
@@ -1050,8 +1134,6 @@ impl MetricName {
             | Self::FleetDispatchRefusals
             | Self::FleetDispatchExpired
             | Self::FleetDispatchClaimLostAfterGrant
-            | Self::CiTelemetryCycles
-            | Self::CiTelemetryCycleItems
             | Self::CodexSessionResetCreditConsumes => MetricKind::DeltaCounter,
             _ => MetricKind::Gauge,
         }
@@ -1137,17 +1219,13 @@ impl MetricName {
             Self::StageEntryLookups => "{lookup}",
             Self::FeedCompletions => "{completion}",
             Self::FeedReconcilePasses => "{pass}",
-            Self::CiQueueDepth => "{run}",
-            Self::CiTelemetryCycles => "{cycle}",
-            Self::CiTelemetryCycleItems => "{item}",
-            Self::CiTelemetryCycleDuration | Self::CiTelemetryExportLag => "s",
-            Self::CiTelemetryJournalBytes | Self::CiTelemetryExportCursorOffset => "By",
             Self::AgentScopeOomKills => "{kill}",
             Self::FleetDispatchFallbackTicks => "{tick}",
             Self::TokensFleetProbeAccounts => "{account}",
             Self::TokensFleetProbeAge => "s",
             Self::FleetDispatchRefusals | Self::FleetDispatchClaimLostAfterGrant => "{claim}",
             Self::FleetDispatchExpired => "{assignment}",
+            Self::HostRootVolumeSharedWithWorktree => "1",
             _ => "By",
         }
     }
@@ -1157,7 +1235,7 @@ impl MetricName {
     pub fn description(self) -> &'static str {
         match self {
             Self::DispatchDecisions => "Work-finder candidate outcomes per tick, by reason.",
-            Self::DispatchCandidates => "Ready candidates seen by one work-finder tick.",
+            Self::DispatchCandidates => "Ready candidates seen by the work-finder queue snapshot.",
             Self::DispatchPoolItems => "Items the work finder can draw now, by repo and step.",
             Self::DispatchExcludedItems => {
                 "Items the work finder excluded from the draw, by repo and reason."
@@ -1178,6 +1256,13 @@ impl MetricName {
             Self::HostSwapTotalBytes => "Swap space configured.",
             Self::HostWorktreeVolumeFreeBytes => "Free space on the worktree-root volume.",
             Self::HostWorktreeVolumeTotalBytes => "Capacity of the worktree-root volume.",
+            Self::HostRootVolumeFreeBytes => {
+                "Space available to unprivileged processes on `/`."
+            }
+            Self::HostRootVolumeTotalBytes => "Total capacity of `/`.",
+            Self::HostRootVolumeSharedWithWorktree => {
+                "1 when `/` and the worktree probe path share a filesystem, 0 when distinct."
+            }
             Self::HostCodexWorkspaceVolumeUsedBytes => "Allocated bytes on a Codex workspace volume.",
             Self::HostCodexWorkspaceVolumeTotalUsedBytes => {
                 "Allocated bytes on all discovered Codex workspace volumes when fully measured."
@@ -1326,7 +1411,7 @@ impl MetricName {
                 "Processes OOM-killed inside finished agent scopes, by repo and role."
             }
             Self::ForgeMirrorReads => {
-                "Reads that asked the GitHub state mirror, by caller, repo and outcome."
+                "Change-stream pulls that asked the GitHub state mirror, by caller, repo and outcome."
             }
             Self::ForgeMirrorChanges => "Changes the state mirror's change stream delivered.",
             Self::DiscoveryRecheck => {
@@ -1343,21 +1428,6 @@ impl MetricName {
             }
             Self::FeedReconcilePasses => {
                 "Merge-reconciliation passes of the narration sink, by outcome."
-            }
-            Self::CiQueueDepth => {
-                "Workflow runs queued for a runner in the CI poll window at the end of a poll, by repo."
-            }
-            Self::CiTelemetryCycles => "CI telemetry poll cycles finished, by outcome.",
-            Self::CiTelemetryCycleItems => {
-                "Repos polled, runs and jobs emitted and units recovered by CI telemetry cycles, by kind."
-            }
-            Self::CiTelemetryCycleDuration => "Wall time of the last CI telemetry cycle, by outcome.",
-            Self::CiTelemetryJournalBytes => "Size of the CI telemetry local journal.",
-            Self::CiTelemetryExportCursorOffset => {
-                "Journal byte offset of the first CI telemetry line not yet exported."
-            }
-            Self::CiTelemetryExportLag => {
-                "Age of the oldest CI telemetry journal line not yet exported; 0 when caught up."
             }
             Self::FleetDispatchFallbackTicks => {
                 "Step ticks run in fleet-dispatch fallback, by the reason fallback began."

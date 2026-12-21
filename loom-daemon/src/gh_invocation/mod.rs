@@ -429,6 +429,7 @@ pub struct GhInvocation {
     /// other forge read is reader-only too unless the site pinned the writer
     /// (#12584, [`GhInvocation::is_reader_only`]).
     reader_only: bool,
+    single_attempt: bool,
     /// The credential a site chose itself for a reader-only read, set aside
     /// while the read is routed to a reader (#12584,
     /// [`GhInvocation::route_site_credential`]); restored only on a host
@@ -495,6 +496,7 @@ impl GhInvocation {
             inherit_stdin: false,
             writer_only: false,
             reader_only: false,
+            single_attempt: false,
             site_credential: None,
             role: None,
             identity: crate::forge_call_stats::CallIdentity::default(),
@@ -696,6 +698,13 @@ impl GhInvocation {
         self
     }
 
+    /// Limit a budgeted read to one routed execution. A caller can retry
+    /// under its own budget, with any reader withdrawal from this attempt.
+    pub(crate) fn single_attempt(mut self) -> Self {
+        self.single_attempt = true;
+        self
+    }
+
     /// Whether this invocation may never run on the writer credential on a
     /// host with a reader pool (#12394, #12584): an explicit
     /// [`GhInvocation::reader_only`] read, or **any** [`AccessIntent::Read`]
@@ -851,8 +860,8 @@ impl GhInvocation {
     }
 
     /// Record this execution under `role` (#9872) — for a caller that routes
-    /// its own reads (`forge_etag_store`, `ci_telemetry`). The choke point's
-    /// own routing sets it itself.
+    /// its own reads (`forge_etag_store`). The choke point's own routing sets
+    /// it itself.
     #[must_use]
     pub fn identity_role(mut self, role: crate::forge_identity::IdentityRole) -> Self {
         self.role = Some(role);
@@ -1015,6 +1024,10 @@ impl GhInvocation {
         let mut cmd = Command::new(program);
         cmd.args(self.spawn_args());
         cmd.env(BOOKED_ENV, "1");
+        if matches!(self.args.as_slice(), [arg] if arg == "--version") {
+            // A local version probe must not trigger a network update check.
+            cmd.env(crate::forge_gateway::NO_UPDATE_NOTIFIER_ENV, "1");
+        }
         if let Some(dir) = &self.cwd {
             cmd.current_dir(dir);
         }
@@ -1213,7 +1226,7 @@ mod migrated_sites_tests_e;
 
 #[cfg(test)]
 #[path = "release_gateway_tests.rs"]
-mod release_gateway_tests;
+pub(crate) mod release_gateway_tests;
 
 /// The read router an execution uses (2am#4367 P4): the forge gateway first
 /// ([`crate::forge_gateway::route_read`]), or — for a

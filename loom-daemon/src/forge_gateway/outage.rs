@@ -10,17 +10,40 @@
 //!
 //! - **Rerun** ([`Fault::Rerun`]): any gateway attempt that times out, gets
 //!   a transport error, or fails with a `5xx` is run once more on the
-//!   readers, then the writer. A non-`api` read (`gh pr view`, …) shows only
-//!   `HTTP 5xx` on stderr, so whose `5xx` it was cannot be told. A `5xx`
-//!   GitHub relayed then costs one repeated read, and a real gateway fault
-//!   (a `500 misconfigured`, a Worker crash) is still served.
+//!   readers (never the writer, #12394). A non-`api` read (`gh pr view`, …)
+//!   shows only `HTTP 5xx` on stderr, so whose `5xx` it was cannot be told.
+//!   A `5xx` GitHub relayed then costs one repeated read, and a real gateway
+//!   fault (a `500 misconfigured`, a Worker crash) is still served.
 //! - **Withdraw** ([`Fault::Withdraw`], App-wide for
 //!   [`crate::forge_read_pool::DEFAULT_WITHDRAWAL`], and the front's
-//!   `outage-until`): only on evidence the gateway itself gives (see
+//!   persisted hold): only on evidence the gateway itself gives (see
 //!   [`is_outage`]). A `5xx` GitHub returns through the relay never takes
 //!   the gateway out.
+//!
+//! # With no reader behind the gateway (2AMLogic/loom#17514, decided
+//! 2026-12-21)
+//!
+//! The trigger stays as it is when the host-held reader keys go
+//! (2AMLogic/2am#4815). With no reader pool a [`Fault::Rerun`] has nothing
+//! to rerun on: the read is shed (`Unavailable`), the gateway stays in, and
+//! the next read tries it again. A shed is a deferral — "no answer", never a
+//! negative one — which every chain already handles, so a relayed `5xx` shed
+//! is safer than the same `5xx` relayed as an answer. The
+//! consecutive-rerun withdrawal ([`RERUNS_BEFORE_WITHDRAW`]) counts attempts
+//! within one process. Long-lived read chains withdraw after three consecutive
+//! reruns. Separate one-shot fronts (such as `gh pr diff`) can each try a
+//! relayed 5xx. A gateway-signalled outage withdraws on the first attempt;
+//! subsequent fronts sharing the outage cache honor the recorded deadline.
+//! The cost of withdrawal changes from a detour to the
+//! readers to a shed for the window. On this fleet the fallback was 7.6 % of
+//! the read spans over the 24 h to 2026-12-21T04:32:45Z (38,407 direct
+//! against 466,619 through the gateway; up to 25 % of one host's reads in an
+//! hour), and the readers answered it at a 9.3 % `5xx` rate against the
+//! gateway's 0.08 %, so part of that share was failing already. What to
+//! watch once the keys are gone: `forge.read.shed` and the `o=shed` rows,
+//! per host and cause.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::GATEWAY_APP_ID;
@@ -40,8 +63,7 @@ const TRANSPORT_MARKERS: &[&str] = &[
     "network is unreachable",
 ];
 
-/// The marker the agent front leaves beside the profiles: no front routes
-/// through the gateway until the epoch second it holds.
+/// The marker older fronts wrote beside the profiles.
 pub(super) const FRONT_OUTAGE: &str = "outage-until";
 
 /// The status `gh` printed as `HTTP <nnn>` on stderr, if any.
@@ -112,7 +134,7 @@ fn is_gateway_body(stdout: &str) -> bool {
 pub enum Fault {
     /// An answer: the chain's usual rules apply.
     None,
-    /// Run it once more on the readers, then the writer.
+    /// Run it once more on the readers.
     Rerun,
     /// Rerun, and withdraw the gateway: it signalled the fault itself.
     Withdraw,
@@ -229,9 +251,10 @@ pub fn note_answered() {
     with_reruns(|r| r.store(0, std::sync::atomic::Ordering::Relaxed));
 }
 
-/// Withdraw the gateway App-wide for the default window. A test build
-/// records the call on its own thread instead of touching the process-wide
-/// table, so parallel tests never see each other's outages.
+/// Withdraw the gateway App-wide for the default window, recording a front
+/// or CLI outage in writable cache state for subsequent processes too.
+/// A test build records the in-memory call on its own thread instead of
+/// touching the process-wide table, so parallel tests cannot share it.
 pub fn withdraw_for_outage(why: &str) {
     #[cfg(test)]
     {
@@ -239,6 +262,7 @@ pub fn withdraw_for_outage(why: &str) {
     }
     #[cfg(not(test))]
     withdraw_globally(why);
+    super::note_outage_from_front();
 }
 
 #[cfg(test)]
@@ -259,25 +283,70 @@ fn withdraw_globally(why: &str) {
     let window = crate::forge_read_pool::DEFAULT_WITHDRAWAL;
     crate::forge_read_pool::withdraw_until(GATEWAY_APP_ID, SystemTime::now() + window);
     log::warn!(
-        "forge_gateway: the gateway did not answer ({why}); reads use the readers and the writer \
+        "forge_gateway: the gateway did not answer ({why}); reads use the readers or shed \
          for {}s — 2am#4367",
         window.as_secs()
     );
 }
 
-/// The front's half: remember an outage beside the profiles so the next
-/// agent calls go direct at once instead of each paying a failed attempt.
-pub fn note_front_outage(base: &Path) {
+/// The fronts and tools in a private seat or contained worker share a
+/// writable cache. Key the hold by the adopted publication so a worker
+/// using another gateway has its own hold. The publication can be read-only.
+pub(super) fn front_outage_path(base: &Path) -> PathBuf {
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(dirs::cache_dir)
+        .unwrap_or_else(crate::forge_etag_store::host_tmp_base);
+    crate::forge_etag_store::entry_path_with_prefix(
+        &cache.join("loom-gateway-outages"),
+        "hold-",
+        &base.to_string_lossy(),
+    )
+}
+
+/// Record a hold for future front and CLI processes.
+pub(super) fn note_front_outage(base: &Path) {
+    let path = front_outage_path(base);
+    let Some(dir) = path.parent() else { return };
+    if !crate::forge_etag_store::private_dir(dir, true) {
+        log::warn!("forge_gateway: cannot use outage cache {}", dir.display());
+        return;
+    }
     let until = SystemTime::now() + crate::forge_read_pool::DEFAULT_WITHDRAWAL;
     let secs = until.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let _ = super::publish::write_private(&base.join(FRONT_OUTAGE), secs.to_string().as_bytes());
+    if let Err(e) = super::publish::write_private(&path, secs.to_string().as_bytes()) {
+        log::warn!("forge_gateway: cannot record outage in {}: {e}", dir.display());
+    }
+}
+
+/// When a front-recorded outage ends, if one holds at `now`: the gateway is
+/// withdrawn in that front until then, as the daemon's withdrawal table says
+/// for it (#17514).
+#[must_use]
+pub fn front_outage_until(base: &Path, now: SystemTime) -> Option<SystemTime> {
+    let path = front_outage_path(base);
+    let local = path
+        .parent()
+        .filter(|dir| crate::forge_etag_store::private_dir(dir, false))
+        .and_then(|_| read_outage_until(&path));
+    local
+        .max(read_outage_until(&base.join(FRONT_OUTAGE)))
+        .filter(|until| *until > now)
+}
+
+fn read_outage_until(path: &Path) -> Option<SystemTime> {
+    if !super::publish::private_file(path) {
+        return None;
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| t.trim().parse::<u64>().ok())
+        .and_then(|until| UNIX_EPOCH.checked_add(Duration::from_secs(until)))
 }
 
 /// Whether a front-recorded outage is still in force at `now`.
 #[must_use]
 pub fn front_outage_active(base: &Path, now: SystemTime) -> bool {
-    std::fs::read_to_string(base.join(FRONT_OUTAGE))
-        .ok()
-        .and_then(|t| t.trim().parse::<u64>().ok())
-        .is_some_and(|until| UNIX_EPOCH + Duration::from_secs(until) > now)
+    front_outage_until(base, now).is_some()
 }

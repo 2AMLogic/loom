@@ -2448,6 +2448,162 @@
           }
         }
       ]
+    },
+    {
+      "name": "held PR, Doctor cycle capped, operator cycle grant at the live head: Doctor under the grant (#17447)",
+      "inputs": {
+        "issues": [],
+        "pulls": [
+          {
+            "number": 508,
+            "labels": [
+              "loom:changes-requested",
+              "loom:blocked"
+            ],
+            "same_repo": true,
+            "body": "x",
+            "markers": {
+              "champion_hold": true,
+              "doctor_cycle_capped": true,
+              "explicit_cycle_cap": true,
+              "cycle_grant": {
+                "head": "1111111111111111111111111111111111111111",
+                "scope": "the bias relay only",
+                "id": 30,
+                "by": "rjwalters",
+                "at": 3
+              }
+            }
+          }
+        ]
+      },
+      "expected": [
+        {
+          "issue": null,
+          "pr": 508,
+          "state": "held",
+          "verdict": {
+            "step": "doctor"
+          }
+        }
+      ]
+    },
+    {
+      "name": "held PR at the thrash bound, operator cycle grant at the live head: Doctor under the grant (#17447)",
+      "inputs": {
+        "issues": [],
+        "pulls": [
+          {
+            "number": 509,
+            "labels": [
+              "loom:changes-requested",
+              "loom:blocked"
+            ],
+            "same_repo": true,
+            "body": "x",
+            "markers": {
+              "champion_hold": true,
+              "doctor_cycle_capped": true,
+              "cycle_grant": {
+                "head": "2222222222222222222222222222222222222222",
+                "scope": "",
+                "id": 31,
+                "by": "rjwalters",
+                "at": 8
+              }
+            }
+          }
+        ]
+      },
+      "expected": [
+        {
+          "issue": null,
+          "pr": 509,
+          "state": "held",
+          "verdict": {
+            "step": "doctor"
+          }
+        }
+      ]
+    },
+    {
+      "name": "held capped PR the recovery pass routed, operator cycle grant: the routing is superseded (#17447)",
+      "inputs": {
+        "issues": [],
+        "pulls": [
+          {
+            "number": 510,
+            "labels": [
+              "loom:changes-requested",
+              "loom:blocked",
+              "loom:operator"
+            ],
+            "same_repo": true,
+            "body": "x",
+            "markers": {
+              "champion_hold": true,
+              "doctor_cycle_capped": true,
+              "capped_routed": true,
+              "cycle_grant": {
+                "head": "1111111111111111111111111111111111111111",
+                "scope": "x",
+                "id": 32,
+                "by": "rjwalters",
+                "at": 4
+              }
+            }
+          }
+        ]
+      },
+      "expected": [
+        {
+          "issue": null,
+          "pr": 510,
+          "state": "held",
+          "verdict": {
+            "step": "doctor"
+          }
+        }
+      ]
+    },
+    {
+      "name": "held capped PR with an operator label and no recommendation on record: an independent hold, grant or not (#17447)",
+      "inputs": {
+        "issues": [],
+        "pulls": [
+          {
+            "number": 511,
+            "labels": [
+              "loom:changes-requested",
+              "loom:blocked",
+              "loom:operator"
+            ],
+            "same_repo": true,
+            "body": "x",
+            "markers": {
+              "champion_hold": true,
+              "doctor_cycle_capped": true,
+              "cycle_grant": {
+                "head": "1111111111111111111111111111111111111111",
+                "scope": "x",
+                "id": 32,
+                "by": "rjwalters",
+                "at": 4
+              }
+            }
+          }
+        ]
+      },
+      "expected": [
+        {
+          "issue": null,
+          "pr": 511,
+          "state": "operator",
+          "verdict": {
+            "pass": "operator"
+          }
+        }
+      ]
     }
   ]
 }

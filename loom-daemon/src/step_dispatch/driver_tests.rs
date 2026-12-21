@@ -165,6 +165,7 @@ fn the_final_champion_gate_is_reported_once_per_transition() {
                 step,
                 rung: 4,
                 next: until,
+                observation: None,
                 head: Some("aaaaaaa".into()),
             },
         )]),
@@ -291,13 +292,20 @@ fn fixture_capacity_registry(root: &std::path::Path, repo: &str) -> SweepRegistr
         "head": {"ref": "fixture", "sha": "fixture-head"},
         "user": {"login": "fixture"}
     }]);
+    // An old installation can still serve Champion even with Builder work queued.
+    let issues = serde_json::json!([row[0], {
+        "number": 8,
+        "state": "open",
+        "labels": [{"name": "loom:issue"}]
+    }]);
     std::fs::write(
         &gh,
         format!(
             r#"#!/bin/sh
 case "$*" in
   'repo view'*) printf '%s\n' '{repo}' ;;
-  *'/issues?state=open'*|*'/pulls?state=open'*)
+  *'/issues?state=open'*) printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' '{issues}' ;;
+  *'/pulls?state=open'*)
     printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' '{row}' ;;
   *) exit 1 ;;
 esac
@@ -315,6 +323,18 @@ esac
 }
 
 fn fleet_capacity_tick(case: FleetCapacityCase) -> (TickReport, HeartbeatRequest, [String; 2]) {
+    fleet_capacity_tick_observed(case, Duration::ZERO, None).0
+}
+
+/// [`fleet_capacity_tick`] with the spawn phase observed (#14560): the
+/// captain delays every claim by `claim_delay` (a spawn's first slow step),
+/// `on_listed` is the tick's pre-draw publication hook, and the second
+/// return is when the captain first heard a claim.
+fn fleet_capacity_tick_observed(
+    case: FleetCapacityCase,
+    claim_delay: Duration,
+    on_listed: Option<&(dyn Fn(&TickReport) + Sync)>,
+) -> ((TickReport, HeartbeatRequest, [String; 2]), Option<Instant>) {
     use crate::fleet_dispatch::{proto, test_server::TestServer, worker};
 
     struct ResetWorker;
@@ -342,6 +362,8 @@ fn fleet_capacity_tick(case: FleetCapacityCase) -> (TickReport, HeartbeatRequest
     } else {
         Vec::new()
     };
+    let first_claim = Arc::new(Mutex::new(None));
+    let claim_heard = Arc::clone(&first_claim);
     let captain = TestServer::start(move |path, _| match path {
         proto::HEARTBEAT_PATH => {
             (200, serde_json::json!({"server_epoch": "fixture", "grace": false}))
@@ -352,10 +374,20 @@ fn fleet_capacity_tick(case: FleetCapacityCase) -> (TickReport, HeartbeatRequest
         proto::REFUSE_PATH => (200, serde_json::json!({"server_epoch": "fixture", "known": true})),
         // The worker only sends test traffic. Table decisions are checked on
         // the captured heartbeat without admitting a real step spawn.
-        _ => (
-            200,
-            serde_json::json!({"server_epoch": "fixture", "granted": false, "reason": "held"}),
-        ),
+        _ => {
+            let mut heard = claim_heard.lock().unwrap();
+            if heard.is_none() {
+                *heard = Some(Instant::now());
+            }
+            drop(heard);
+            if !claim_delay.is_zero() {
+                std::thread::sleep(claim_delay);
+            }
+            (
+                200,
+                serde_json::json!({"server_epoch": "fixture", "granted": false, "reason": "held"}),
+            )
+        }
     });
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -410,6 +442,7 @@ fn fleet_capacity_tick(case: FleetCapacityCase) -> (TickReport, HeartbeatRequest
         gather_concurrency: 1,
         spawn_concurrency: 1,
         discovery: crate::discovery::Chain::standalone(),
+        on_listed,
     });
     worker::on_reaper_tick(&roots[0], &[]);
     let heartbeats = captain.wait_for(proto::HEARTBEAT_PATH, 1);
@@ -427,7 +460,8 @@ fn fleet_capacity_tick(case: FleetCapacityCase) -> (TickReport, HeartbeatRequest
         assert_eq!(refused[0]["assignment_id"], "fixture-exhausted");
         assert_eq!(refused[0]["reason"], "not_eligible");
     }
-    (report, heartbeat, repos)
+    let first_claim = *first_claim.lock().unwrap();
+    ((report, heartbeat, repos), first_claim)
 }
 
 fn capacity_claim(
@@ -554,6 +588,7 @@ fn a_positive_captain_retry_holds_local_role_draws_across_workspaces_until_expir
             &mut spawner,
             offers,
             &roles,
+            &mut |_| {},
         );
         (result, spawner.0)
     };
@@ -625,9 +660,79 @@ fn fleet_role_capacity_advertises_champion_for_a_healthy_workspace() {
         .excluded
         .iter()
         .any(|item| item.repo == repos[0] && item.reason == "pool_exhausted"));
+    for repo in &repos {
+        assert!(draw.excluded.iter().any(|item| {
+            item.repo == *repo && item.reason == "install_incompatible" && item.count == 1
+        }));
+    }
     let decision = capacity_claim(&heartbeat, &repos[1]);
     eprintln!("mixed pools: {:?}; {drawn:?}; {decision:?}", heartbeat.roles_ok);
     assert!(matches!(decision, ClaimDecision::Granted { .. }), "{decision:?}");
+}
+
+/// #14560: the fleet's same-process count gaps (313–393 s on 2026-11-26)
+/// were the spawn phase inside the tick's span (127–271 s), with the listing
+/// whole and the count known before a single spawn. The pre-draw report
+/// reaches `on_listed` before the first spawn, carrying every pooled row
+/// unresolved and the listing notes, so the loop can publish the count
+/// while the spawns run; the completion report still carries the draws.
+#[test]
+#[serial_test::serial]
+fn the_queue_snapshot_is_captured_before_the_first_spawn() {
+    let listed = std::sync::Mutex::new(None);
+    let claim_delay = Duration::from_millis(300);
+    let started = Instant::now();
+    let ((report, _, _), first_claim) = fleet_capacity_tick_observed(
+        FleetCapacityCase::default(),
+        claim_delay,
+        Some(&|pre_draw: &TickReport| {
+            let at = Instant::now();
+            *listed.lock().unwrap() = Some((pre_draw.clone(), at));
+        }),
+    );
+    let returned = Instant::now();
+    let (pre_draw, listed_at) = listed
+        .into_inner()
+        .unwrap()
+        .expect("the tick published its listings");
+    let first_claim = first_claim.expect("the draws asked the captain");
+
+    // The measured behaviour: the spawn phase is the tick's slow part.
+    assert!(
+        returned >= first_claim + 2 * claim_delay,
+        "two serial claims of {claim_delay:?} each ran inside the tick"
+    );
+    // The captured source time precedes the first claim.
+    assert!(
+        listed_at < first_claim,
+        "listed at +{:?}, first spawn at +{:?}",
+        listed_at - started,
+        first_claim - started
+    );
+    // What the pre-draw report says: the pool as listed, nothing drawn yet,
+    // with the listing quality and the holds the completion report repeats.
+    assert_eq!(pre_draw.dispatched, 0);
+    assert_eq!(pre_draw.queue.len(), report.queue.len(), "every pooled row is there");
+    assert!(pre_draw.queue.iter().all(|row| row.disposition.is_none()));
+    assert_eq!(pre_draw.listing_failed, report.listing_failed);
+    assert_eq!(pre_draw.listing_incomplete, report.listing_incomplete);
+    assert_eq!((pre_draw.halted, pre_draw.seen), (report.halted, report.seen));
+    assert_eq!(pre_draw.queue.len(), 2, "one merge per fixture repo");
+    let listed_points = crate::observability::ops::queue::listed_points(&pre_draw);
+    for (reason, count) in [("undrawn", 2), ("deferred_capacity", 0)] {
+        assert!(
+            listed_points.iter().any(|point| {
+                point.name == MetricName::QueueIssues
+                    && point.labels["reason"] == reason
+                    && point.value == crate::telemetry::ops::MetricValue::Int(count)
+            }),
+            "free slots at listing: {reason}={count}"
+        );
+    }
+    assert!(
+        report.queue.iter().all(|row| row.disposition.is_some()),
+        "the completion report carries the draws' answers"
+    );
 }
 
 #[test]

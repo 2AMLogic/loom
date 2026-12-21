@@ -17,7 +17,6 @@ use super::lifecycle::{handoff, reconcile_pr, sweep, Ctx, HandoffFailure, Reconc
 use super::mode::{resolve_merge_mode, MergeMode};
 use super::ops::PrState;
 use super::status_command::StatusCommand;
-use crate::cmd_out::CmdOutcome;
 use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -36,11 +35,10 @@ pub const REMOVALS_QUERY: &str = "query($owner: String!, $name: String!, $number
 pub struct GhLifecycleForge {
     gh: String,
     root: PathBuf,
-    /// The trusted status-route root (#14632): the registered workspace for
-    /// the exact target when this machine has one, else `root` when it is
-    /// itself a checkout of the target, else `root`. Broker probe/post
-    /// invocations and the writer-identity read run with this root.
-    command_root: PathBuf,
+    /// Checkout verified for the exact target. Grants and verdicts require its
+    /// comment policy, even when the invocation ran in a clone of the same repo.
+    trusted_root: Option<PathBuf>,
+    pub(super) publisher_app_id: Option<u64>,
     owner: String,
     name: String,
     /// `forge.mergeQueue.statusCommand` as read at construction **from the
@@ -119,15 +117,14 @@ impl GhLifecycleForge {
         match GhTarget::repo(nwo) {
             Ok(GhTarget::Repo { owner, repo }) => {
                 let route = super::status_route::resolve_declaring(root, nwo, registered, declared);
+                let publisher_app_id = route.publisher_app_id(&owner);
                 let route_obs = super::status_route::observe(root, &route, nwo);
                 super::status_route::record(root, &route, nwo);
                 Ok(Self {
                     gh: gh.to_string(),
                     root: root.to_path_buf(),
-                    command_root: route
-                        .trusted_root
-                        .clone()
-                        .unwrap_or_else(|| root.to_path_buf()),
+                    publisher_app_id,
+                    trusted_root: route.trusted_root,
                     owner,
                     name: repo,
                     status_command: route.command,
@@ -154,7 +151,7 @@ impl GhLifecycleForge {
     /// The root broker invocations run from (#14632): the trusted root for
     /// the exact target, falling back to the invocation root.
     pub(super) fn command_root(&self) -> &Path {
-        &self.command_root
+        self.trusted_root.as_deref().unwrap_or(&self.root)
     }
 
     /// Remember the PR and head of the handoff in progress (#14636).
@@ -199,25 +196,31 @@ impl GhLifecycleForge {
         format!("{}/{}", self.owner, self.name)
     }
 
-    fn call(&self, op: &'static str, intent: AccessIntent, args: &[String]) -> CmdOutcome {
-        let target = GhTarget::Repo {
-            owner: self.owner.clone(),
-            repo: self.name.clone(),
-        };
-        GhInvocation::new(Operation::new(op), intent, target, CALL_TIMEOUT)
-            .program(&self.gh)
-            .current_dir(&self.root)
-            .args(args)
-            .run()
-    }
-
     pub(super) fn ok(
         &self,
         op: &'static str,
         intent: AccessIntent,
         args: &[String],
     ) -> Result<String, String> {
-        let out = self.call(op, intent, args);
+        self.ok_in(&self.root, op, intent, args)
+    }
+
+    pub(super) fn ok_in(
+        &self,
+        root: &Path,
+        op: &'static str,
+        intent: AccessIntent,
+        args: &[String],
+    ) -> Result<String, String> {
+        let target = GhTarget::Repo {
+            owner: self.owner.clone(),
+            repo: self.name.clone(),
+        };
+        let out = GhInvocation::new(Operation::new(op), intent, target, CALL_TIMEOUT)
+            .program(&self.gh)
+            .current_dir(root)
+            .args(args)
+            .run();
         if out.succeeded() {
             Ok(out.stdout_trimmed())
         } else {
@@ -307,7 +310,11 @@ impl LifecycleForge for GhLifecycleForge {
     }
 
     fn trusted_comments(&self, pr: u32) -> Result<Vec<String>, String> {
-        let text = self.ok(
+        let root = self.trusted_root.as_deref().ok_or_else(|| {
+            format!("no verified checkout for the comment trust policy of {}", self.nwo())
+        })?;
+        let text = self.ok_in(
+            root,
             "merge_queue.pr_comments",
             AccessIntent::Read,
             &[
@@ -316,7 +323,7 @@ impl LifecycleForge for GhLifecycleForge {
                 s("--paginate"),
             ],
         )?;
-        crate::comment_trust::TrustPolicy::for_root(&self.root)
+        crate::comment_trust::TrustPolicy::for_root(root)
             .trusted_bodies(text.as_bytes())
             .ok_or_else(|| "comment listing could not be parsed".to_string())
     }

@@ -34,7 +34,7 @@ fn row(number: u32, labels: &[&str], body: &str, pr: bool) -> RestIssue {
         author: None,
         author_association: None,
         is_pull_request: pr,
-        comments: 0,
+        comments: Some(0),
         open_sub_issues: None,
         labels_at: None,
         draft: false,
@@ -213,6 +213,46 @@ fn run_knobs(
 }
 
 #[test]
+fn incompatible_builder_helper_leaves_the_slot_for_a_curator_until_repaired() {
+    use crate::step_dispatch::driver::exclude_incompatible_builders;
+    use crate::sweep_registry::{SweepRegistry, SweepRegistryConfig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let scripts = dir.path().join(".loom/scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    let helper = scripts.join("worktree.sh");
+    let registry = SweepRegistry::shared(SweepRegistryConfig::new(dir.path().to_path_buf()));
+    let mut rows = vec![row(1, &["loom:triage"], "", false)];
+    rows.extend((2..=65).map(|n| row(n, &["loom:issue"], "", false)));
+
+    let draw = |rows: &[RestIssue]| {
+        let mut ws = workspace(0, "acme/one", rows);
+        exclude_incompatible_builders(&mut ws.weighing, &registry);
+        let mut spawner = FakeSpawner::default();
+        let tick = run_with(vec![ws], limits(1), &mut spawner);
+        assert_eq!(tick.draws, 1);
+        assert_eq!(tick.report.dispatched, 1);
+        assert!(tick.passes.is_empty());
+        (tick.report, spawner.asked)
+    };
+
+    std::fs::write(&helper, "#!/bin/sh\nexit 0\n").unwrap();
+    let (report, asked) = draw(&rows);
+    assert_eq!(asked, [(0, 1, StepRole::Curator, 1)]);
+    assert_eq!(report.depth[0].excluded["install_incompatible"], 64);
+    assert_eq!(report.skipped_host_constraint, 64);
+    assert_eq!(report.errors, 0);
+    // A helper changed after selection has the same scheduling reason at spawn.
+    assert_eq!(disposition_of("install_incompatible"), Qd::HostConstraint);
+    assert_eq!(refusal_skip("install_incompatible"), PickSkipReason::HostConstraint);
+
+    std::fs::write(helper, crate::install_compat::STRICT_BUILDER_CAPABILITY).unwrap();
+    let (report, asked) = draw(&rows[1..]); // The Curator already ran.
+    assert_eq!(report.depth[0].pool["builder"], 64);
+    assert_eq!(asked[0].2, StepRole::Builder);
+}
+
+#[test]
 fn every_stage_gets_its_step_and_claimed_and_parked_items_are_skipped() {
     let mut spawner = FakeSpawner {
         refuse: vec![(3, "claimed")],
@@ -375,6 +415,79 @@ fn a_halted_workspace_is_never_drawn() {
         .queue
         .iter()
         .all(|r| r.disposition == Some(Qd::WorkspaceHalted)));
+}
+
+/// #14560: the pre-draw report reaches `on_listed` exactly once, before
+/// the first spawn, with every pooled row unresolved and the holds the draw
+/// knows before it (a halted workspace) already on its rows; the completion
+/// report is the one that carries the draws' answers.
+#[test]
+fn the_listed_report_precedes_the_first_spawn_with_the_pool_undrawn() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// Refuses every spawn as a lost claim, so the slot redraws and the
+    /// tick makes several attempts, each recorded after the hook's call.
+    struct Recording {
+        events: Rc<RefCell<Vec<&'static str>>>,
+    }
+    impl StepSpawner for Recording {
+        fn spawn(&mut self, _: usize, _: &StepSpawnRequest) -> SpawnResult {
+            self.events.borrow_mut().push("spawn");
+            SpawnResult::Refused("claim_lost".to_string())
+        }
+    }
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut spawner = Recording {
+        events: Rc::clone(&events),
+    };
+    let halted = workspace(1, "acme/held", &forge());
+    let halted_rows = halted.weighing.pool.len();
+    let mut halted = halted;
+    halted.halted = true;
+    let open = workspace(0, "acme/one", &forge());
+    let open_rows = open.weighing.pool.len();
+    let mut listed = None;
+    let tick = run_with_role_holds(
+        vec![open, halted],
+        limits(4),
+        &seed(),
+        &PoolKnobs::default(),
+        &mut spawner,
+        &[],
+        &BTreeSet::new(),
+        &mut |report| {
+            events.borrow_mut().push("listed");
+            assert!(listed.is_none(), "the hook runs once");
+            listed = Some(report.clone());
+        },
+    );
+    let events = events.borrow();
+    assert_eq!(events.first(), Some(&"listed"), "{events:?}");
+    assert_eq!(events.iter().filter(|e| **e == "listed").count(), 1);
+    assert!(
+        events.iter().filter(|e| **e == "spawn").count() >= 2,
+        "the draws ran after it: {events:?}"
+    );
+
+    let listed = listed.expect("the hook ran");
+    assert_eq!(listed.queue.len(), open_rows + halted_rows);
+    assert!(listed
+        .queue
+        .iter()
+        .filter(|r| r.key.workspace_idx == 0)
+        .all(|r| r.disposition.is_none()));
+    assert!(listed
+        .queue
+        .iter()
+        .filter(|r| r.key.workspace_idx == 1)
+        .all(|r| r.disposition == Some(Qd::WorkspaceHalted)));
+    assert_eq!(listed.dispatched, 0);
+    assert!(
+        tick.report.queue.iter().all(|r| r.disposition.is_some()),
+        "the completion report resolves every row"
+    );
 }
 
 #[test]
@@ -1448,6 +1561,73 @@ fn a_ci_pending_refusal_is_free_and_is_a_capacity_wait() {
             && r.detail.as_deref() == Some(REFUSAL_CI_PENDING)));
 }
 
+/// #17336: an independent-review Judge step refused `runtime_excluded` (every
+/// other runtime out of quota) is a cheap pass on its own bound, so more of
+/// them than `MAX_PASSES_PER_TICK` at the top of the draw do not end the tick
+/// at `pass_limit` before the eligible item behind them. It is still counted
+/// in the tick's passes and reads as a host constraint, not a dispatch error.
+#[test]
+fn a_runtime_excluded_refusal_is_free_and_does_not_end_the_tick() {
+    assert_eq!(disposition_of(REFUSAL_RUNTIME_EXCLUDED), Qd::HostConstraint);
+    assert_eq!(refusal_skip(REFUSAL_RUNTIME_EXCLUDED), PickSkipReason::Quota);
+    let n = MAX_PASSES_PER_TICK + 8;
+    let rows: Vec<RestIssue> = (1..=n + 5)
+        .map(|n| row(n, &["loom:triage"], "", false))
+        .collect();
+    let mut spawner = FakeSpawner {
+        refuse_first: Some((n as usize, REFUSAL_RUNTIME_EXCLUDED)),
+        ..FakeSpawner::default()
+    };
+    let tick = run_with(vec![workspace(0, "acme/one", &rows)], limits(1), &mut spawner);
+    assert_eq!(tick.report.dispatched, 1, "the excluded-runtime draws cost no pass");
+    assert_ne!(tick.stop, TickStop::PassLimit);
+    assert_eq!(tick.passes.get(REFUSAL_RUNTIME_EXCLUDED), Some(&(n as usize)));
+    assert_eq!(tick.report.errors, 0, "an excluded runtime is not a dispatch error");
+    assert!(tick
+        .report
+        .queue
+        .iter()
+        .any(|r| r.disposition == Some(Qd::HostConstraint)
+            && r.detail.as_deref() == Some(REFUSAL_RUNTIME_EXCLUDED)));
+}
+
+/// #17336: the free bound is a bound. Past it a refusal is an ordinary draw
+/// again, so a tick whose every draw is excluded still ends (the slot gives up
+/// after its draws); and in fleet-dispatch fallback none is free, as for the
+/// other free passes.
+#[test]
+fn a_runtime_excluded_refusal_is_bounded_and_not_free_in_fallback() {
+    let n = MAX_FREE_RUNTIME_EXCLUDED_PER_TICK + MAX_PASSES_PER_TICK + 8;
+    let rows: Vec<RestIssue> = (1..=n + 5)
+        .map(|n| row(n, &["loom:triage"], "", false))
+        .collect();
+    let mut spawner = FakeSpawner {
+        refuse_first: Some((n as usize, REFUSAL_RUNTIME_EXCLUDED)),
+        ..FakeSpawner::default()
+    };
+    let tick = run_with(vec![workspace(0, "acme/one", &rows)], limits(1), &mut spawner);
+    assert_eq!(tick.report.dispatched, 0);
+    assert_eq!(tick.stop, TickStop::SlotDraws);
+    assert_eq!(
+        tick.passes.get(REFUSAL_RUNTIME_EXCLUDED),
+        Some(&((MAX_FREE_RUNTIME_EXCLUDED_PER_TICK + MAX_DRAWS_PER_SLOT) as usize)),
+        "the free bound, then the slot's own draws"
+    );
+
+    let mut spawner = FakeSpawner {
+        refuse_first: Some((10, REFUSAL_RUNTIME_EXCLUDED)),
+        ..FakeSpawner::default()
+    };
+    let fallback = StepTickLimits {
+        fallback: true,
+        ..limits(1)
+    };
+    let tick = run_with(vec![workspace(0, "acme/one", &rows)], fallback, &mut spawner);
+    assert_eq!(tick.report.dispatched, 0, "the slot gives up after its draws");
+    assert_eq!(tick.stop, TickStop::SlotDraws);
+    assert_eq!(spawner.asked.len(), MAX_DRAWS_PER_SLOT as usize);
+}
+
 #[test]
 fn captain_not_eligible_draws_do_not_starve_builders() {
     let n = MAX_PASSES_PER_TICK + 5;
@@ -1936,7 +2116,10 @@ fn doctor_workspace(
         rows,
         pulls,
         &IssueFacts::default(),
-        RepoInput { main_red: true },
+        RepoInput {
+            main_red: true,
+            ..RepoInput::default()
+        },
         HostInput::default(),
     );
     let items = draw_inputs(step_item::classify(&inputs), rows, |_, _| None);

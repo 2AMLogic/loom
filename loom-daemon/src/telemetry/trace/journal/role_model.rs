@@ -76,6 +76,66 @@ pub fn agreed_under<'a>(
     }
 }
 
+/// `loom.effort`: the reasoning effort the launch resolved, stamped on its
+/// `loom.runtime.run` span beside [`MODEL`] (#16734).
+pub const EFFORT: &str = "loom.effort";
+
+/// The model and effort a step's launch resolved (#16734), read off the
+/// `loom.runtime.run` spans of its own trace. The registry knows only the
+/// model its dispatch configured, so a runtime whose model profile resolves
+/// the model at launch (OpenCode) closed with neither: a failed step's span
+/// could not say which model ran. The launcher is the one that knows, for
+/// every runtime, and it already stamps both on the run span.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LaunchFacts {
+    /// `loom.model`: the one model the runs agree on.
+    pub model: Option<String>,
+    /// `loom.effort`: the one effort the runs agree on.
+    pub effort: Option<String>,
+    /// The runs named more than one model: `model` is `None` because the
+    /// evidence disagrees, not because it is absent.
+    pub model_disputed: bool,
+    /// The runs named more than one effort.
+    pub effort_disputed: bool,
+}
+
+impl LaunchFacts {
+    /// Whether the runs said nothing: no agreed value and no disagreement.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none()
+            && self.effort.is_none()
+            && !self.model_disputed
+            && !self.effort_disputed
+    }
+}
+
+/// The [`LaunchFacts`] of `runs`, each key on its own terms: a run that names
+/// no effort does not contradict the one that does, and runs that disagree on
+/// a key name none for it and record the disagreement.
+#[must_use]
+pub fn launch_facts<'a>(runs: impl IntoIterator<Item = &'a SpanRecord>) -> LaunchFacts {
+    let runs: Vec<&SpanRecord> = runs.into_iter().collect();
+    LaunchFacts {
+        model: agreed_under(runs.iter().copied(), MODEL),
+        effort: agreed_under(runs.iter().copied(), EFFORT),
+        model_disputed: disputed_under(runs.iter().copied(), MODEL),
+        effort_disputed: disputed_under(runs.iter().copied(), EFFORT),
+    }
+}
+
+/// Whether `runs` name more than one non-blank value under `key`.
+#[must_use]
+pub fn disputed_under<'a>(runs: impl IntoIterator<Item = &'a SpanRecord>, key: &str) -> bool {
+    runs.into_iter()
+        .filter_map(|run| run.attributes.get(key))
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .collect::<BTreeSet<&str>>()
+        .len()
+        > 1
+}
+
 /// What a closing `loom.role_attempt` copies off its own `loom.runtime.run`
 /// spans, each key on its own terms.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

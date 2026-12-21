@@ -192,6 +192,7 @@ fn sequenced_conflicting_follower_enters_the_doctor_draw_behind_a_held_parent() 
                 head_ref: Some("feature/issue-11".into()),
                 base_ref: Some(parent_branch.into()),
                 same_repo: true,
+                markers: PullMarkers::from_trusted(&trusted(&[]), "o/r", 21),
                 ..PullInput::default()
             },
         ],
@@ -265,6 +266,66 @@ fn sequencing_exception_preserves_follower_holds_and_requires_both_labels() {
         });
         assert_eq!(items[0].verdict, expected, "{hold} {comments:?}");
     }
+}
+
+/// #17167: a held PR whose last five reviewed heads each drew a blocking
+/// verdict is not drawn for Doctor — the thrash bound, with no cap record on
+/// the thread — and its markers carry the streak the gather's park pass
+/// records. A head every reviewer approves ends the streak.
+#[test]
+fn a_thrashing_held_pr_passes_blocked_instead_of_drawing_doctor() {
+    let shape = || labels(&[CHANGES_REQUESTED, "loom:blocked"]);
+    let item = |markers: PullMarkers| {
+        classify(&Inputs {
+            pulls: vec![PullInput {
+                number: 21,
+                labels: shape(),
+                markers,
+                ..PullInput::default()
+            }],
+            ..Inputs::default()
+        })
+        .remove(0)
+        .verdict
+    };
+    let key = |verdict: &str, head: usize| {
+        format!(
+            "<!-- RATIFY-KEY: ee verdict={verdict} block=o/r#21 sha={head:040x} \
+             reviewer=ratification-ee date=2026-12-06T00:00:00Z -->"
+        )
+    };
+    let mut comments = vec![format!("{MERGE_RISK_HOLD_MARKER}\nheld")];
+    for head in 0..4 {
+        comments.push(key("request-changes", head));
+    }
+    let markers = |comments: &[String]| {
+        let bodies: Vec<&str> = comments.iter().map(String::as_str).collect();
+        PullMarkers::from_trusted(&trusted(&bodies), "o/r", 21)
+    };
+    assert_eq!(item(markers(&comments)), Verdict::Step(Step::Doctor), "four blocked heads");
+
+    comments.push(key("request-changes", 4));
+    let read = markers(&comments);
+    assert!(read.champion_hold && read.doctor_cycle_capped);
+    assert_eq!(read.thrash_record_due.as_ref().map(|t| t.heads.len()), Some(5));
+    assert_eq!(item(read), Verdict::Pass(PassReason::Blocked), "five: Doctor is not drawn");
+
+    // The record stands: nothing more is owed, and a later approving head
+    // does not undo the cap the record is.
+    let thrash = markers(&comments).thrash_record_due.clone().unwrap();
+    comments.push(thrash.cap_comment());
+    let read = markers(&comments);
+    assert!(read.doctor_cycle_capped && read.thrash_record_due.is_none());
+    comments.push(key("approve", 5));
+    assert!(markers(&comments).doctor_cycle_capped);
+
+    // Without the record, the approving head ends the streak.
+    comments.pop();
+    comments.pop();
+    comments.push(key("approve", 5));
+    let read = markers(&comments);
+    assert!(read.champion_hold && !read.doctor_cycle_capped && read.thrash_record_due.is_none());
+    assert_eq!(item(read), Verdict::Step(Step::Doctor));
 }
 
 /// #17037: the Doctor repair of a verified Champion hold is drawn while the
@@ -378,7 +439,13 @@ fn trusted(bodies: &[&str]) -> TrustedComments {
 
 #[test]
 fn pull_markers_come_from_trusted_comments() {
-    assert_eq!(PullMarkers::from_trusted(&trusted(&[]), "o/r", 5), PullMarkers::default());
+    assert_eq!(
+        PullMarkers::from_trusted(&trusted(&[]), "o/r", 5),
+        PullMarkers {
+            orphan_stack_replaced: Some(false),
+            ..PullMarkers::default()
+        }
+    );
     let hold = format!("{CRITICAL_FILE_HOLD_MARKER}\nheld");
     let marked = PullMarkers::from_trusted(&trusted(&[&hold]), "o/r", 5);
     assert!(marked.champion_hold && !marked.doctor_cycle_capped);
@@ -570,6 +637,7 @@ fn guide_unparked_conflict_reaches_doctor_even_with_a_ci_failure_label() {
                 "loom:merge-conflict",
                 "loom:ci-failure",
             ]),
+            base_ref: Some("main".to_string()),
             ..PullInput::default()
         }],
         ..Inputs::default()
@@ -708,7 +776,7 @@ fn a_held_pr_short_one_runtime_draws_the_second_judge() {
             ),
         })
     };
-    let hold = serde_json::json!({"id": 30, "body": format!("{MERGE_RISK_HOLD_MARKER}\nheld")});
+    let hold = serde_json::json!({"id": 30, "body": format!("{MERGE_RISK_HOLD_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->")});
     let markers = |records: Vec<serde_json::Value>| {
         let bodies = records
             .iter()
@@ -756,7 +824,772 @@ fn a_held_pr_short_one_runtime_draws_the_second_judge() {
     assert_eq!(item.step(), Some(Step::ChampionHoldReevaluate));
     assert_eq!(item.second_review, None);
 
-    // An approval no daemon dispatch binds asks for nothing.
-    let item = item_for(markers(vec![approval(10, "step-judge-20-1", "claude"), hold]));
+    // Two approvals already present before the hold still redraw Champion as CI/watch change.
+    let marked = markers(vec![
+        lease(1, "step-judge-20-1", "claude"),
+        lease(2, "step-judge-20-2", "codex"),
+        approval(10, "step-judge-20-1", "claude"),
+        approval(20, "step-judge-20-2", "codex"),
+        hold.clone(),
+    ]);
+    assert!(marked.retry_protected);
+    assert_eq!(item_for(marked).step(), Some(Step::ChampionHoldReevaluate));
+    let legacy = approval(10, "step-judge-20-1", "claude");
+    let request = item_for(markers(vec![legacy.clone(), hold.clone()]));
+    assert_eq!(request.step(), Some(Step::Judge));
+    assert!(request.second_review.unwrap().exclude_runtimes.is_empty());
+    let independent = serde_json::json!({"id": 35, "body": format!(
+        "<!-- champion:protected-assessment kind=merge-risk -->\n<!-- champion:protected-merge state=independent head={HEAD} -->")});
+    let marked = markers(vec![legacy, hold, independent]);
+    assert!(!marked.retry_protected);
+    assert!(marked.second_review.is_none());
+}
+
+#[test]
+fn a_recheck_at_a_newer_head_draws_the_second_judge_there() {
+    const OLD: &str = "ed058db8c0000000000000000000000000000000";
+    const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";
+    let lease = |id: u64, s: &str, r: &str| {
+        serde_json::json!({
+            "id": id,
+            "user": {"login": "loom-fleet-dispatch[bot]", "type": "Bot"},
+            "body": format!("<!-- loom:pr-lease-released role=judge host=h sweep={s} step=judge runtime={r} -->"),
+        })
+    };
+    let approval = |id: u64, s: &str, r: &str| {
+        serde_json::json!({
+            "id": id,
+            "user": {"login": "loom-fleet-dispatch[bot]", "type": "Bot"},
+            "body": format!(
+                "ok\n<!-- loom:verdict-runtime runtime={r} session={s} -->\n<!-- loom:verdict-sha sha={HEAD} verdict=approved -->"
+            ),
+        })
+    };
+    let notice = |protected: bool| {
+        serde_json::json!({"id": 30, "body": format!(
+            "{MERGE_RISK_HOLD_MARKER}\n<!-- champion:hold-state head={OLD} -->{}",
+            if protected {
+                format!("\n<!-- champion:protected-merge state=waiting head={OLD} -->")
+            } else {
+                String::new()
+            }
+        )})
+    };
+    let recheck = serde_json::json!({"id": 40, "body": format!(
+        "<!-- champion:protected-assessment kind=merge-risk -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->")});
+    let item_for = |records: Vec<serde_json::Value>| {
+        let bodies = records
+            .iter()
+            .filter_map(|r| r["body"].as_str().map(str::to_string))
+            .collect();
+        let markers = PullMarkers::from_trusted(&TrustedComments(bodies, records), "o/r", 5);
+        let inputs = Inputs {
+            pulls: vec![PullInput {
+                number: 20,
+                labels: labels(&[APPROVED, "loom:blocked"]),
+                markers,
+                ..PullInput::default()
+            }],
+            ..Inputs::default()
+        };
+        classify(&inputs).remove(0)
+    };
+    let first = vec![
+        lease(1, "step-judge-20-1", "claude"),
+        approval(10, "step-judge-20-1", "claude"),
+    ];
+    for notice in [notice(true), notice(false)] {
+        let mut records = first.clone();
+        records.push(notice);
+        records.push(recheck.clone());
+        let item = item_for(records);
+        assert_eq!(item.step(), Some(Step::Judge));
+        let review = item
+            .second_review
+            .expect("the recheck's head rides on the item");
+        assert_eq!(
+            (review.head.as_str(), review.exclude_runtimes),
+            (HEAD, vec!["claude".to_string()])
+        );
+    }
+}
+
+#[test]
+fn stacked_orphan_flags_do_not_dispatch_doctor_without_queue_labels() {
+    let head = "d".repeat(40);
+    let flag = crate::claim_reconciliation::orphan_stack::flagged_marker(17304, &head);
+    let cap = crate::champion_hold::DOCTOR_CYCLE_CAP_MARKER.to_string();
+
+    let classify_pr = |ls: &[&str], base: &str, comments: &[&str]| {
+        classify(&Inputs {
+            pulls: vec![PullInput {
+                number: 17308,
+                labels: labels(ls),
+                base_ref: Some(base.to_string()),
+                markers: PullMarkers::from_trusted(&trusted(comments), "o/r", 17308),
+                ..PullInput::default()
+            }],
+            ..Inputs::default()
+        })
+        .remove(0)
+        .verdict
+    };
+
+    // The flag alone does not distinguish a current orphan from a child
+    // moved onto a live stack. Reconciliation owns the label transition.
+    let base = "feature/issue-17287";
+    assert_eq!(classify_pr(&[APPROVED], base, &[&flag]), Verdict::Pass(PassReason::Stacked));
+    assert_eq!(
+        classify_pr(&[APPROVED, MERGE_CONFLICT], base, &[&flag]),
+        Verdict::Pass(PassReason::Conflicting)
+    );
+
+    let routed = [CHANGES_REQUESTED, MERGE_CONFLICT];
+    assert_eq!(classify_pr(&routed, base, &[&flag]), Verdict::Step(Step::Doctor));
+    let replaced = crate::orphan_replace::replaced_marker(17500);
+    for stopped in [&replaced, &cap] {
+        assert_eq!(
+            classify_pr(&routed, base, &[&flag, stopped]),
+            Verdict::Pass(PassReason::Stacked)
+        );
+    }
+    assert_eq!(
+        classify_pr(&[CHANGES_REQUESTED, MERGE_CONFLICT, "loom:blocked"], base, &[&flag]),
+        Verdict::Pass(PassReason::Blocked)
+    );
+}
+
+#[test]
+fn a_doctor_cycle_capped_held_pr_skips_the_second_review_judge() {
+    const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";
+    let record = |id: u64, body: String| {
+        serde_json::json!({
+            "id": id,
+            "created_at": format!("2026-12-06T00:00:{id:02}Z"),
+            "html_url": format!("https://example.org/o/r/pull/20#issuecomment-{id}"),
+            "user": {"login": "loom-fleet-dispatch[bot]", "type": "Bot"},
+            "body": body,
+        })
+    };
+    let records = vec![
+        record(
+            1,
+            "<!-- loom:pr-lease-released role=judge host=h sweep=step-judge-20-1 step=judge runtime=claude -->".into(),
+        ),
+        record(
+            10,
+            format!(
+                "ok\n<!-- loom:verdict-runtime runtime=claude session=step-judge-20-1 -->\n<!-- loom:verdict-sha sha={HEAD} verdict=approved -->"
+            ),
+        ),
+        record(
+            20,
+            format!(
+                "{MERGE_RISK_HOLD_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->"
+            ),
+        ),
+        record(30, format!("{DOCTOR_CYCLE_CAP_MARKER}\ncapped")),
+    ];
+    let bodies = records
+        .iter()
+        .filter_map(|r| r["body"].as_str().map(str::to_string))
+        .collect();
+    let capped = PullMarkers::from_trusted(&TrustedComments(bodies, records), "o/r", 20);
+    assert!(capped.champion_hold && capped.doctor_cycle_capped);
+    assert!(!capped.retry_protected);
+    assert_eq!(capped.second_review, None);
+
+    let classify_pr = |markers: PullMarkers| {
+        classify(&Inputs {
+            pulls: vec![PullInput {
+                number: 20,
+                labels: labels(&[APPROVED, "loom:blocked"]),
+                markers,
+                ..PullInput::default()
+            }],
+            ..Inputs::default()
+        })
+        .remove(0)
+    };
+    let item = classify_pr(capped);
+    assert_ne!(item.step(), Some(Step::Judge));
     assert_eq!(item.step(), Some(Step::ChampionHoldReevaluate));
+    assert_eq!(item.second_review, None);
+
+    let direct = classify_pr(PullMarkers {
+        champion_hold: true,
+        doctor_cycle_capped: true,
+        second_review: Some(SecondReview {
+            head: HEAD.into(),
+            exclude_runtimes: vec!["claude".into()],
+        }),
+        ..PullMarkers::default()
+    });
+    assert_ne!(direct.step(), Some(Step::Judge));
+    assert_eq!(direct.step(), Some(Step::ChampionHoldReevaluate));
+    assert_eq!(direct.second_review, None);
+}
+
+#[test]
+fn a_human_superseded_park_on_a_held_pr_skips_the_second_review_judge() {
+    const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";
+    let rec = |by: &str, at: &str, reason: &str| {
+        crate::park_record::render_park(&[], Some(by), Some(at), Some(reason))
+    };
+    let champion = rec(
+        crate::champion_hold::HOLD_BY,
+        "2026-12-01T00:00:00Z",
+        crate::champion_hold::MERGE_RISK_HOLD_REASON,
+    );
+    let human = rec("human", "2026-12-06T00:00:00Z", "operator hold");
+    let markers = || PullMarkers {
+        champion_hold: true,
+        retry_protected: true,
+        second_review: Some(SecondReview {
+            head: HEAD.into(),
+            exclude_runtimes: vec!["claude".into()],
+        }),
+        ..PullMarkers::default()
+    };
+    let run = |body: Option<String>| {
+        classify(&Inputs {
+            pulls: vec![PullInput {
+                number: 24,
+                labels: labels(&[APPROVED, "loom:blocked"]),
+                body,
+                markers: markers(),
+                ..PullInput::default()
+            }],
+            ..Inputs::default()
+        })
+        .remove(0)
+    };
+
+    let held = run(Some(format!("PR body\n\n{champion}\n")));
+    assert_eq!(held.step(), Some(Step::Judge));
+    assert!(held.second_review.is_some());
+
+    let parked = run(Some(format!("PR body\n\n{champion}\n\n{human}\n")));
+    assert_eq!(
+        (parked.state, parked.verdict),
+        (ItemState::Blocked, Verdict::Pass(PassReason::Blocked))
+    );
+    assert_eq!(parked.second_review, None);
+}
+
+#[test]
+fn a_rearmed_critical_file_hold_leaves_the_released_human_park_on_the_old_head() {
+    use crate::champion_hold::{CRITICAL_FILE_HOLD_REASON, CRITICAL_FILE_RELEASED_MARKER};
+    use crate::park_record::apply::compose_body;
+    use serde_json::json;
+
+    let old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let at = |minute: u8| format!("2026-12-06T00:{minute:02}:00Z");
+    let notice = |sha: &str| {
+        format!(
+        "{CRITICAL_FILE_HOLD_MARKER}\n<!-- champion:hold-state head={sha} -->\n<!-- champion:protected-merge state=waiting head={sha} -->"
+    )
+    };
+    let record = |minute: u8, body: String| {
+        json!({
+            "id": minute, "created_at": at(minute), "body": body,
+            "user": {"login": "loom-fleet-dispatch[bot]", "type": "Bot"},
+        })
+    };
+    let park = |body: &str, who, minute, reason| {
+        compose_body(body, &[], Some(who), &at(minute), Some(reason))
+            .unwrap_or_else(|| body.to_string())
+    };
+    let initial = park("PR body", "champion", 1, CRITICAL_FILE_HOLD_REASON);
+    let parked = park(&initial, "human", 2, "operator hold");
+    // Re-applying the same Champion reason can leave the original body intact.
+    let rearmed = park(&parked, "champion", 6, CRITICAL_FILE_HOLD_REASON);
+    let records = vec![
+        record(1, notice(old)),
+        record(3, format!("{CRITICAL_FILE_RELEASED_MARKER}\n<!-- champion:hold-state head={old} -->")),
+        record(4, "<!-- loom:pr-lease-released role=judge host=h sweep=step-judge-24-1 step=judge runtime=claude -->".into()),
+        record(5, format!("<!-- loom:verdict-runtime runtime=claude session=step-judge-24-1 -->\n<!-- loom:verdict-sha sha={head} verdict=approved -->")),
+        record(6, notice(head)),
+    ];
+    let policy = crate::comment_trust::TrustPolicy::new(
+        crate::forge_identity::FleetLogins::of(&crate::forge_identity::Roster::default()),
+        None,
+        Vec::new(),
+    );
+    let classify_at_head = |records: Vec<serde_json::Value>, body: &str| {
+        let trusted = TrustedComments::filtered(&policy, records);
+        let markers = PullMarkers::from_trusted(&trusted, "o/r", 24);
+        classify(&Inputs {
+            pulls: vec![PullInput {
+                number: 24,
+                labels: labels(&[APPROVED, "loom:blocked"]),
+                body: Some(body.to_string()),
+                markers,
+                ..PullInput::default()
+            }],
+            ..Inputs::default()
+        })
+        .remove(0)
+    };
+
+    let released = classify_at_head(records.clone(), &rearmed);
+    assert_eq!(released.step(), Some(Step::Judge));
+    let review = released.second_review.unwrap();
+    assert_eq!(review.head, head);
+    assert_eq!(review.exclude_runtimes, ["claude"]);
+
+    let mut awaiting_champion = records.clone();
+    awaiting_champion.push(record(7, "<!-- loom:pr-lease-released role=judge host=h sweep=step-judge-24-2 step=judge runtime=codex -->".into()));
+    awaiting_champion.push(record(8, format!("<!-- loom:verdict-runtime runtime=codex session=step-judge-24-2 -->\n<!-- loom:verdict-sha sha={head} verdict=approved -->")));
+    assert_eq!(
+        classify_at_head(awaiting_champion, &rearmed).step(),
+        Some(Step::ChampionHoldReevaluate)
+    );
+
+    // A fresh notice at another head and an outsider's release cannot lift a person's park.
+    let mut unreleased = records.clone();
+    unreleased[1]["user"] = json!({"login": "outsider", "type": "User"});
+    assert_eq!(
+        classify_at_head(unreleased, &parked).verdict,
+        Verdict::Pass(PassReason::Blocked)
+    );
+
+    let current = park(&rearmed, "human", 7, "waiting on operator sign-off");
+    assert_eq!(classify_at_head(records, &current).verdict, Verdict::Pass(PassReason::Blocked));
+}
+
+#[test]
+fn ratification_keys_do_not_intercept_a_second_review_for_a_merge_risk_hold() {
+    use crate::champion_hold::ratification::{review_stamp, trusted_key_status, HOLD_MARKER};
+
+    const HEAD: &str = "846ed44c14e7dd4e87bf17efb554bca0d57c05b2";
+    let record = |id: u64, body: String| {
+        serde_json::json!({
+            "id": id,
+            "created_at": format!("2026-12-06T00:00:{id:02}Z"),
+            "html_url": format!("https://example.org/o/r/pull/20#issuecomment-{id}"),
+            "user": {"login": "loom-fleet-dispatch[bot]", "type": "Bot"},
+            "body": body,
+        })
+    };
+    let lease = record(
+        1,
+        "<!-- loom:pr-lease-released role=judge host=h sweep=step-judge-20-1 step=judge runtime=claude -->".into(),
+    );
+    let approval = record(
+        10,
+        format!(
+            "ok\n<!-- loom:verdict-runtime runtime=claude session=step-judge-20-1 -->\n<!-- loom:verdict-sha sha={HEAD} verdict=approved -->"
+        ),
+    );
+    let waiting_mr = record(
+        20,
+        format!(
+            "{MERGE_RISK_HOLD_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:protected-merge state=waiting head={HEAD} -->"
+        ),
+    );
+    let key = |id: u64, k: &str, verdict: &str, block: &str| {
+        record(
+            id,
+            format!(
+                "<!-- RATIFY-KEY: {k} verdict={verdict} block={block} sha={HEAD} reviewer=ratification-{k} date=2026-12-06T00:00:{id:02}Z -->"
+            ),
+        )
+    };
+    let markers = |records: Vec<serde_json::Value>| {
+        let bodies = records
+            .iter()
+            .filter_map(|r| r["body"].as_str().map(str::to_string))
+            .collect();
+        PullMarkers::from_trusted(&TrustedComments(bodies, records), "o/r", 20)
+    };
+    let eval = |markers: PullMarkers| {
+        classify(&Inputs {
+            pulls: vec![PullInput {
+                number: 20,
+                labels: labels(&[APPROVED, "loom:blocked"]),
+                markers,
+                ..PullInput::default()
+            }],
+            ..Inputs::default()
+        })
+        .remove(0)
+    };
+
+    let protected = vec![lease, approval, waiting_mr];
+    for (k, verdict, block) in [
+        ("ee", "request-changes", "o/r#20"),
+        ("ee", "request-changes", "o/r#99"),
+        ("market", "escalate", "o/r#20"),
+        ("market", "uncompetitive", "o/r#20"),
+    ] {
+        let mut records = protected.clone();
+        records.push(key(30, k, verdict, block));
+        let marked = markers(records);
+        assert!(marked.retry_protected);
+        let item = eval(marked);
+        assert_eq!(item.step(), Some(Step::Judge), "{k}={verdict} {block}");
+        assert!(item.second_review.is_some());
+    }
+
+    let notice = |id, records: &[serde_json::Value]| {
+        let status = trusted_key_status("o/r", 20, HEAD, records).unwrap();
+        let stamp = review_stamp(Some(&status));
+        record(
+            id,
+            format!("{HOLD_MARKER}\n<!-- champion:hold-state head={HEAD} -->\n<!-- champion:ratification-reviews {stamp} -->"),
+        )
+    };
+    let mut held = protected;
+    held.push(notice(25, &held));
+
+    let mut other_pr = held.clone();
+    other_pr.push(key(30, "ee", "request-changes", "o/r#99"));
+    assert_eq!(markers(other_pr).hold_head.as_deref(), Some(HEAD));
+
+    // The active ratification hold takes precedence and a late EE key wakes
+    // Champion, which owns the author/session checks and the Doctor handoff.
+    held.push(key(30, "ee", "request-changes", "o/r#20"));
+    let pending = markers(held.clone());
+    assert!(!pending.retry_protected);
+    assert_eq!(pending.hold_head.as_deref(), Some(HEAD));
+    assert!(pending.newer_hold_input);
+    let item = eval(pending);
+    assert_eq!(item.step(), Some(Step::ChampionHoldReevaluate));
+    assert_eq!(item.second_review, None);
+
+    // If the key is gated, Champion records the reviews in a refreshed
+    // notice. The scheduler can then leave the hold quiet at the same head.
+    held.push(notice(35, &held));
+    let refreshed = markers(held);
+    assert!(!refreshed.retry_protected);
+    assert_eq!(refreshed.hold_head.as_deref(), Some(HEAD));
+}
+
+// ---- #17447: the operator's one-cycle Doctor grant -------------------------
+
+mod cycle_grant {
+    use super::*;
+    use crate::champion_hold::doctor_grant::{Grant, CONSUMED_PREFIX};
+    use crate::champion_hold::CAPPED_HOLD_RECOMMENDATION_MARKER;
+    use crate::comment_trust::TrustPolicy;
+    use serde_json::{json, Value};
+
+    const H1: &str = "1111111111111111111111111111111111111111";
+    const H2: &str = "2222222222222222222222222222222222222222";
+    const OPERATOR: &str = "loom:operator";
+
+    fn policy() -> TrustPolicy {
+        TrustPolicy::new(
+            crate::forge_identity::FleetLogins::of(&crate::forge_identity::Roster::default()),
+            Some("loom-self[bot]".to_string()),
+            Vec::new(),
+        )
+    }
+
+    fn comment(id: u64, body: String, login: &str, kind: &str, assoc: &str) -> Value {
+        json!({"id": id, "body": body, "user": {"login": login, "type": kind},
+               "author_association": assoc})
+    }
+
+    fn operator(id: u64, body: String) -> Value {
+        comment(id, body, "rjwalters", "User", "OWNER")
+    }
+
+    fn bot(id: u64, body: String) -> Value {
+        comment(id, body, "loom-fleet-dispatch[bot]", "Bot", "NONE")
+    }
+
+    fn grant(head: &str, scope: &str) -> String {
+        format!("<!-- loom:doctor-cycle-grant head={head} -->\n{scope}")
+    }
+
+    fn key(verdict: &str, head: usize) -> String {
+        format!(
+            "<!-- RATIFY-KEY: ee verdict={verdict} block=o/r#21 sha={head:040x} \
+             reviewer=ratification-ee date=2026-12-06T00:00:00Z -->"
+        )
+    }
+
+    /// The Doctor-cycle cap: a hold notice, then the cap record.
+    fn cycle_cap_thread() -> Vec<Value> {
+        vec![
+            bot(1, format!("{MERGE_RISK_HOLD_MARKER}\nheld")),
+            bot(2, format!("{DOCTOR_CYCLE_CAP_MARKER}\nPR parked")),
+        ]
+    }
+
+    /// The thrash bound: five reviewed heads, each blocked by the ee key.
+    fn thrash_thread() -> Vec<Value> {
+        let mut thread = vec![bot(1, format!("{MERGE_RISK_HOLD_MARKER}\nheld"))];
+        for head in 0..5 {
+            thread.push(bot(2 + head as u64, key("request-changes", head)));
+        }
+        thread
+    }
+
+    fn markers(thread: &[Value]) -> PullMarkers {
+        let policy = policy();
+        let trusted = TrustedComments::filtered(&policy, thread.to_vec());
+        PullMarkers::from_trusted_bounded(&trusted, "o/r", 21, 5)
+            .with_cycle_grant(&trusted, &policy, "o/r#21")
+    }
+
+    fn item(ls: &[&str], markers: PullMarkers, body: Option<&str>) -> Item {
+        classify(&Inputs {
+            pulls: vec![PullInput {
+                number: 21,
+                labels: labels(ls),
+                body: body.map(str::to_string),
+                markers,
+                ..PullInput::default()
+            }],
+            ..Inputs::default()
+        })
+        .remove(0)
+    }
+
+    fn capped(thread: &[Value]) -> PullMarkers {
+        let m = markers(thread);
+        assert!(m.champion_hold && m.doctor_cycle_capped && m.cycle_grant.is_none());
+        m
+    }
+
+    #[test]
+    fn for_each_cap_a_current_operator_grant_admits_one_doctor_step() {
+        let shape = [CHANGES_REQUESTED, "loom:blocked"];
+        for (name, thread) in [
+            ("cycle cap", cycle_cap_thread()),
+            ("thrash", thrash_thread()),
+        ] {
+            let mut granted = thread.clone();
+            granted.push(operator(30, grant(H1, "the bias relay only")));
+            let m = markers(&granted);
+            let want = Grant {
+                head: H1.into(),
+                scope: "the bias relay only".into(),
+                id: 30,
+                by: "rjwalters".into(),
+                at: thread.len(),
+            };
+            assert_eq!(m.cycle_grant, Some(want.clone()), "{name}: the grant stands");
+            let mut bound = m.clone();
+            bound.bind_cycle_grant(Some(H1));
+            let it = item(&shape, bound, None);
+            assert_eq!(it.verdict, Verdict::Step(Step::Doctor), "{name}: Doctor under the grant");
+            assert_eq!(it.cycle_grant, Some(want), "{name}: the step carries the grant");
+            assert_eq!(it.state, ItemState::Held);
+
+            // Without the grant, and with a stale one, the cap holds.
+            assert_eq!(
+                item(&shape, capped(&thread), None).verdict,
+                Verdict::Pass(PassReason::Blocked)
+            );
+            for head in [Some(H2), None] {
+                let mut stale = m.clone();
+                stale.bind_cycle_grant(head);
+                assert!(stale.cycle_grant.is_none(), "{name}: {head:?} is not the granted head");
+                let it = item(&shape, stale, None);
+                assert_eq!(it.verdict, Verdict::Pass(PassReason::Blocked), "{name}: {head:?}");
+                assert!(it.cycle_grant.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn an_outsider_s_a_bot_s_and_a_spent_grant_admit_nothing() {
+        let shape = [CHANGES_REQUESTED, "loom:blocked"];
+        let thread = cycle_cap_thread();
+        for who in [
+            comment(30, grant(H1, "x"), "drive-by", "User", "NONE"),
+            bot(30, grant(H1, "x")),
+            comment(30, grant(H1, "x"), "loom-self", "User", "NONE"),
+        ] {
+            let mut records = thread.clone();
+            records.push(who.clone());
+            assert!(markers(&records).cycle_grant.is_none(), "{who}");
+            assert_eq!(
+                item(&shape, markers(&records), None).verdict,
+                Verdict::Pass(PassReason::Blocked)
+            );
+        }
+        // Spent: a consumption record follows the grant, whether or not the
+        // pass produced a head.
+        let mut spent = thread.clone();
+        spent.push(operator(30, grant(H1, "x")));
+        spent.push(bot(31, format!("{CONSUMED_PREFIX}head={H1} routing=kept grant=30 -->\nspent")));
+        let m = markers(&spent);
+        assert!(m.cycle_grant.is_none() && m.grant_cycle.is_some());
+        let it = item(&shape, m, None);
+        assert_eq!(it.verdict, Verdict::Pass(PassReason::Blocked));
+        assert!(it.cycle_grant.is_none());
+    }
+
+    #[test]
+    fn the_grant_supersedes_the_recovery_pass_s_routing_and_no_other_hold() {
+        let shape = [CHANGES_REQUESTED, "loom:blocked", OPERATOR];
+        let mut thread = cycle_cap_thread();
+        thread.push(bot(3, CAPPED_HOLD_RECOMMENDATION_MARKER.to_string()));
+        assert_eq!(
+            item(&shape, capped(&thread), None).verdict,
+            Verdict::Pass(PassReason::Operator)
+        );
+
+        thread.push(operator(30, grant(H1, "")));
+        let m = markers(&thread);
+        assert!(m.capped_routed && m.cycle_grant.is_some());
+        assert_eq!(
+            item(&shape, m.clone(), None).verdict,
+            Verdict::Step(Step::Doctor),
+            "the routing is the cap's own, and the grant supersedes it"
+        );
+        let decision = r#"```decision
+{"question":"Operator ruling needed","options":[{"id":"a","label":"A","why":"First."},{"id":"b","label":"B","why":"Second."}]}
+```"#;
+        let routed_for_decision = item(&shape, m.clone(), Some(decision));
+        assert_eq!(routed_for_decision.verdict, Verdict::Pass(PassReason::Operator));
+        assert!(routed_for_decision.cycle_grant.is_none());
+        // An operator label with no recommendation on record is an
+        // independent hold: the grant does not open it.
+        let mut independent = cycle_cap_thread();
+        independent.push(operator(30, grant(H1, "")));
+        assert_eq!(
+            item(&shape, markers(&independent), None).verdict,
+            Verdict::Pass(PassReason::Operator)
+        );
+        // Nor a frozen PR, nor a park record newer than the hold.
+        let rec = |by: &str, at: &str, reason: &str| {
+            crate::park_record::render_park(&[], Some(by), Some(at), Some(reason))
+        };
+        let champion = rec(
+            crate::champion_hold::HOLD_BY,
+            "2026-11-30T22:59:34Z",
+            "champion merge-risk hold",
+        );
+        let human = rec("human", "2026-12-05T04:27:21Z", "parked until after the tapeout");
+        let superseded = format!("A change.\n\n{champion}\n\n{human}\n");
+        assert_eq!(
+            item(&[CHANGES_REQUESTED, "loom:blocked", "loom:frozen"], m.clone(), None).verdict,
+            Verdict::Pass(PassReason::Frozen)
+        );
+        let it = item(&[CHANGES_REQUESTED, "loom:blocked"], m, Some(&superseded));
+        assert_eq!(it.verdict, Verdict::Pass(PassReason::Blocked));
+        assert!(it.cycle_grant.is_none());
+    }
+
+    #[test]
+    fn sweep_cap_admits_one_scoped_repair_and_review_on_its_handback_head() {
+        let sweep = r#"<!-- loom:park by=sweep at=2026-12-10T00:00:00Z reason="doctor cycle exhausted" -->"#;
+        let champion = r#"<!-- loom:park by=champion at=2026-12-09T00:00:00Z reason="champion merge-risk hold" -->"#;
+        for (hold, body) in [
+            (false, sweep.to_owned()),
+            (true, format!("{champion}\n{sweep}")),
+        ] {
+            let mut thread = cycle_cap_thread();
+            if !hold {
+                thread.remove(0);
+            }
+            thread.push(operator(30, grant(H1, "repair the relay")));
+            let mut m = markers(&thread);
+            m.bind_cycle_grant(Some(H1));
+            let draw = item(&[CHANGES_REQUESTED, "loom:blocked"], m.clone(), Some(&body));
+            assert_eq!(draw.verdict, Verdict::Step(Step::Doctor));
+            assert_eq!(draw.cycle_grant.unwrap().id, 30);
+            for independent in [
+                r#"<!-- loom:park by=human reason="doctor cycle exhausted" -->"#,
+                r#"<!-- loom:park by=sweep reason="waiting for data" -->"#,
+                r#"<!-- loom:park Blocked by: #81 by=sweep reason="doctor cycle exhausted" -->"#,
+            ] {
+                let parked = format!("{body}\n{independent}");
+                assert_eq!(
+                    item(&[CHANGES_REQUESTED, "loom:blocked"], m.clone(), Some(&parked)).verdict,
+                    Verdict::Pass(PassReason::Blocked)
+                );
+            }
+            let receipt =
+                format!("{CONSUMED_PREFIX}head={H1} routing=kept grant=30 result={H2} -->");
+            thread.push(bot(31, receipt));
+            let mut submitted = markers(&thread);
+            submitted.bind_cycle_grant(Some(H2));
+            assert_eq!(
+                item(&[REVIEW_REQUESTED, "loom:blocked"], submitted, Some(&body)).verdict,
+                Verdict::Step(Step::Judge)
+            );
+            if !hold {
+                thread.retain(|r| r["id"] != 30);
+                let mut deleted = markers(&thread);
+                assert!(deleted.cycle_grant.is_none());
+                deleted.bind_cycle_grant(Some(H2));
+                assert_eq!(
+                    item(&[REVIEW_REQUESTED, "loom:blocked"], deleted, Some(&body)).verdict,
+                    Verdict::Step(Step::Judge),
+                    "a completed handback survives deletion of the operator's grant"
+                );
+                let mut unrelated = markers(&thread);
+                unrelated.bind_cycle_grant(Some(&"3".repeat(40)));
+                assert_eq!(
+                    item(&[REVIEW_REQUESTED, "loom:blocked"], unrelated, Some(&body)).verdict,
+                    Verdict::Pass(PassReason::Blocked)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_blocking_review_caps_the_same_draw_before_any_cap_write() {
+        let mut thread = cycle_cap_thread();
+        thread.extend([
+            operator(3, grant(H1, "repair")),
+            bot(4, format!("{CONSUMED_PREFIX}head={H1} routing=kept grant=3 result={H2} -->")),
+            bot(5, MERGE_RISK_HOLD_MARKER.into()),
+            bot(6, format!("<!-- loom:verdict-sha sha={H2} verdict=changes-requested -->")),
+        ]);
+        let mut m = markers(&thread);
+        assert!(!m.explicit_cycle_cap);
+        assert!(m.grant_cycle.as_ref().unwrap().close_due(Some(H2)));
+        m.bind_cycle_grant(Some(H2));
+        let shape = [CHANGES_REQUESTED, "loom:blocked"];
+        assert_eq!(item(&shape, m, None).verdict, Verdict::Pass(PassReason::Blocked));
+        thread.push(operator(7, grant(H2, "second repair")));
+        let mut fresh = markers(&thread);
+        fresh.bind_cycle_grant(Some(H2));
+        let draw = item(&shape, fresh, None);
+        assert_eq!(draw.verdict, Verdict::Step(Step::Doctor));
+        assert_eq!(draw.cycle_grant.unwrap().id, 7);
+    }
+
+    #[test]
+    fn an_uncapped_pr_s_ordinary_doctor_step_carries_no_grant() {
+        let thread = vec![
+            bot(1, format!("{MERGE_RISK_HOLD_MARKER}\nheld")),
+            operator(2, grant(H1, "x")),
+        ];
+        let m = markers(&thread);
+        assert!(m.cycle_grant.is_some() && !m.doctor_cycle_capped);
+        let it = item(&[CHANGES_REQUESTED, "loom:blocked"], m, None);
+        assert_eq!(it.verdict, Verdict::Step(Step::Doctor));
+        assert!(it.cycle_grant.is_none(), "the cap did not refuse it; nothing is consumed");
+        // A capped PR staged for Judge is Judge's as before.
+        let it = item(&[REVIEW_REQUESTED, "loom:blocked"], markers(&cycle_cap_thread()), None);
+        assert_eq!(it.verdict, Verdict::Step(Step::Judge));
+        assert!(it.cycle_grant.is_none());
+    }
+
+    #[test]
+    fn a_grant_that_is_not_in_doctor_shape_is_ignored() {
+        let mut thread = cycle_cap_thread();
+        thread.push(operator(30, grant(H1, "x")));
+        let m = markers(&thread);
+        assert!(m.cycle_grant.is_some());
+        for shape in [
+            vec!["loom:pr", "loom:blocked"],
+            vec![CHANGES_REQUESTED, "loom:blocked", "loom:sequenced"],
+            vec![CHANGES_REQUESTED, "loom:blocked", "loom:frozen"],
+        ] {
+            let it = item(&shape, m.clone(), None);
+            assert_ne!(it.verdict, Verdict::Step(Step::Doctor), "{shape:?}");
+            assert!(it.cycle_grant.is_none(), "{shape:?}");
+        }
+    }
 }

@@ -34,11 +34,8 @@
 //!
 //! # Why shell to `df` for per-mount usage
 //!
-//! Mirrors [`crate::disk_headroom`]'s own rationale: no `statvfs`/`nix`/
-//! `sysinfo` crate dependency, `df -Pk <mount>` is the same tool already used
-//! for the disk-headroom probe, and the parsing stays a pure, fixture-testable
-//! function ([`parse_df_used_bytes`]) split from the I/O
-//! ([`mount_used_bytes`]).
+//! [`mount_used_bytes`] reads `df -Pk <mount>` and passes its output to
+//! [`parse_df_used_bytes`].
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -105,7 +102,7 @@ fn read_oom_kill_count() -> Option<u64> {
 }
 
 // ============================================================================
-// Per-mount tmpfs usage (`df -Pk`, mirrors crate::disk_headroom)
+// Per-mount tmpfs usage (`df -Pk`)
 // ============================================================================
 
 /// One RAM-backed mount's usage, once it clears [`DEFAULT_MOUNT_FLOOR_BYTES`].
@@ -117,8 +114,7 @@ pub struct TmpfsMountUsage {
 
 /// Parse the "Used" column (1024-blocks, 0-based column index 2) from `df
 /// -Pk`'s single data row, in bytes. `None` on malformed output (missing data
-/// row, non-numeric column) — mirrors
-/// [`crate::disk_headroom::parse_df_available_gb`]'s contract exactly.
+/// row, non-numeric column).
 #[must_use]
 pub fn parse_df_used_bytes(df_output: &str) -> Option<u64> {
     let data_row = df_output.lines().nth(1)?;

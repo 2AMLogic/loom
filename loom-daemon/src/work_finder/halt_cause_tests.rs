@@ -235,7 +235,7 @@ fn held_tick(
         .map(|&h| h.then_some(HaltCause::MaintainOnly))
         .collect();
     let report = tick_multi_with_build_backoff(&mut multi, &[], 10, held, Some(&causes), &[], &[]);
-    let result = crate::observability::ops::dispatch::tick_result_with(&report, false);
+    let result = crate::observability::ops::dispatch::tick_result(&report);
     (report, result)
 }
 

@@ -18,6 +18,7 @@ struct Fake {
     fail_body: bool,
     fail_label: bool,
     fail_view: bool,
+    released_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl Fake {
@@ -47,6 +48,13 @@ impl Fake {
 }
 
 impl ParkForge for Fake {
+    fn blocked_release_at(
+        &mut self,
+        _number: u64,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
+        Ok(self.released_at)
+    }
+
     fn view(&mut self, number: u64) -> Result<IssueState, String> {
         self.calls.push(format!("view {number}"));
         if self.fail_view {
@@ -237,6 +245,52 @@ fn an_explicit_reason_without_a_blocker_writes_an_unstated_record_once() {
 }
 
 #[test]
+fn rearming_a_released_hold_and_reusing_a_human_reason_each_write_once() {
+    use crate::champion_hold::{
+        superseding_park, superseding_park_since, CRITICAL_FILE_HOLD_REASON, HOLD_BY,
+    };
+
+    let park = |by: &str, reason: &str, minute: u8| ApplyRequest {
+        by: Some(by.into()),
+        at: format!("2026-12-06T00:{minute:02}:00Z"),
+        is_pr: true,
+        ..req(&[], Some(reason))
+    };
+    let mut f = Fake::new("body", &[]);
+    let champion = park(HOLD_BY, CRITICAL_FILE_HOLD_REASON, 1);
+    assert_eq!(run(&mut f, &champion).0, exit::OK);
+    assert_eq!(run(&mut f, &park("human", "operator decision", 2)).0, exit::OK);
+    let historical_body = f.state.body.clone();
+    assert!(superseding_park(&historical_body));
+
+    // An ordinary Champion tick while the human park stands is idempotent.
+    let rearm = park(HOLD_BY, CRITICAL_FILE_HOLD_REASON, 4);
+    f.calls.clear();
+    assert_eq!(run(&mut f, &rearm).0, exit::OK);
+    assert!(f.mutations().is_empty());
+
+    f.state.labels.clear();
+    assert_eq!(run(&mut f, &rearm).0, exit::OK);
+    assert!(!superseding_park(&f.state.body));
+    f.calls.clear();
+    assert_eq!(run(&mut f, &rearm).0, exit::OK);
+    assert!(f.mutations().is_empty());
+
+    // A legacy re-arm can have the original body. A human deliberately
+    // reusing the same reason must be heard in both representations.
+    f.released_at = Some("2026-12-06T00:03:00Z".parse().unwrap());
+    for body in [f.state.body.clone(), historical_body] {
+        f.state.body = body;
+        let human = park("human", "operator decision", 5);
+        assert_eq!(run(&mut f, &human).0, exit::OK);
+        assert!(superseding_park_since(&f.state.body, f.released_at));
+        f.calls.clear();
+        assert_eq!(run(&mut f, &park("human", "operator decision", 6)).0, exit::OK);
+        assert!(f.mutations().is_empty());
+    }
+}
+
+#[test]
 fn dry_run_mutates_nothing() {
     let mut f = Fake::new("b", &["loom:building"]).blocker(11, "open");
     let mut r = req(&[11], None);
@@ -257,7 +311,7 @@ fn an_applied_park_is_visible_to_check_stale_blocked() {
 
     let input = extract::Input {
         body: f.state.body.clone(),
-        comments: Vec::new(),
+        ..extract::Input::default()
     };
     assert_eq!(extract::extract(&input, "loom-bot"), "11");
 
