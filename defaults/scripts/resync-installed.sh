@@ -2428,21 +2428,66 @@ resync_tree() {
 #       copied is still the WORKING tree, not HEAD -- a tracked path missing
 #       from it (a sparse checkout, an unstaged deletion) is not shipped, as
 #       `find -L` never listed it either; the `-f` test keeps that rule.
+#       SYMLINKS ARE NEVER SHIPPED from a Git-backed source: a tracked entry
+#       that is a link, or that sits under a linked directory below
+#       <src_dir>, is skipped with a warning naming it. Following it would
+#       copy whatever the link reaches -- an ignored `.env`, a file outside
+#       the tree -- which is the leak this rule exists to close. `main` has
+#       no symlink under defaults/.agents/skills/, so nothing real is lost.
 #     - No Git metadata (a tarball release tree): no such boundary exists, so
 #       every regular file `find -L` reaches is shipped, as before.
+#   <mode> is what agent_skill_source_mode() printed (`git` or `find`).
 #   On an enumeration error it prints ONE empty record: a process substitution
 #   cannot return a status, and Git itself never emits one (the convention the
 #   staging-worktree inventory above already uses).
 shipped_agent_skill_source_files() {
-    local src_dir="$1" rel
-    if ! git -C "$SOURCE_ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+    local src_dir="$1" mode="$2" rel src_rel="${1#"$SOURCE_ROOT/"}" p linked
+    if [[ "$mode" == find ]]; then
         find -L "$src_dir" -type f -print0 2>/dev/null | sort -z
         return
     fi
-    git -C "$SOURCE_ROOT" ls-files -z -- "${src_dir#"$SOURCE_ROOT/"}" 2>/dev/null | sort -z \
+    git -C "$SOURCE_ROOT" ls-files -z -- "$src_rel" 2>/dev/null | sort -z \
         | while IFS= read -r -d '' rel; do
-            if [[ -f "$SOURCE_ROOT/$rel" ]]; then printf '%s\0' "$SOURCE_ROOT/$rel"; fi
+            linked=""; p="$rel"
+            while [[ -z "$linked" && "$p" == "$src_rel"/* ]]; do
+                [[ -L "$SOURCE_ROOT/$p" ]] && linked="$p"
+                p="${p%/*}"
+            done
+            if [[ -n "$linked" ]]; then
+                warn "Not shipping $rel from the Loom source: $linked is a symlink, and a link's target may be untracked or outside $src_rel (#17583)."
+            elif [[ -f "$SOURCE_ROOT/$rel" ]]; then
+                printf '%s\0' "$SOURCE_ROOT/$rel"
+            fi
         done || printf '\0'
+}
+
+# agent_skill_source_mode <src_dir>
+#   Prints `git` when Git answers for SOURCE_ROOT, `find` when there is no Git
+#   metadata at all: no `.git` file or directory at <src_dir> or any parent
+#   (the walk goes past SOURCE_ROOT because a source may be a subdirectory of
+#   a larger repository, and Git's own discovery looks there too). A `.git`
+#   entry Git cannot read -- a dubious-ownership refusal, a linked worktree
+#   whose gitdir is gone -- is NOT "no Git metadata": it errs and exits 1
+#   before anything under .agents/skills/ is written or retired (fail-closed,
+#   #17583); the caller turns that status into its own exit.
+agent_skill_source_mode() {
+    local src_dir="$1" d="$1" up git_msg
+    if git_msg="$(git -C "$SOURCE_ROOT" rev-parse --git-dir 2>&1)"; then
+        printf 'git'
+        return 0
+    fi
+    while :; do
+        if [[ -e "$d/.git" || -L "$d/.git" ]]; then
+            err "The Loom source $SOURCE_ROOT has Git metadata ($d/.git), but git cannot read it:"
+            err "  ${git_msg%%$'\n'*}"
+            err "Refusing to ship every file on disk under $src_dir instead of what Git tracks (#17583). Fix the checkout (safe.directory, a pruned or moved worktree) or point --source at a healthy clone."
+            exit 1
+        fi
+        up="$(dirname "$d")"
+        [[ "$up" == "$d" ]] && break
+        d="$up"
+    done
+    printf 'find'
 }
 
 resync_agent_skills() {
@@ -2453,8 +2498,10 @@ resync_agent_skills() {
     # marker pre-filter reads and sync_one() writes through the link.
     skip_linked_dir "$dst_dir" && return 0
     info "Resyncing ${dst_dir#"$WRITE_ROOT/"}/ from ${src_dir#"$REPO_ROOT/"}/ (marker-gated, #8673) ..."
-    local src rel dst first_line
+    local src rel dst first_line mode shipped=0
+    mode="$(agent_skill_source_mode "$src_dir")" || exit 1
     while IFS= read -r -d '' src; do
+        shipped=$((shipped + 1))
         # #17583: the empty record shipped_agent_skill_source_files() emits on
         # error. A silent empty walk would report "already in sync" -- a false
         # current verdict rather than a loud failure (#6780).
@@ -2471,7 +2518,8 @@ resync_agent_skills() {
             fi
         fi
         sync_one "$src" "$dst" "agents-skills/$rel"
-    done < <(shipped_agent_skill_source_files "$src_dir")
+    done < <(shipped_agent_skill_source_files "$src_dir" "$mode")
+    [[ "$mode" == git && "$shipped" -eq 0 ]] && warn "Git tracks no file under $src_dir in the Loom source, so no skill file was shipped (an ignored or uncommitted skills tree?) (#17583)."
     retire_agent_skills "$src_dir" "$dst_dir"
 }
 

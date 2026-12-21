@@ -378,6 +378,115 @@ else
 fi
 drop_staging "$STAGING9"
 
+# shipped_none <out> <staging>: a refused run printed no recipe and left no
+# staged skill file, least of all a local one from the source.
+shipped_none() {
+    [[ "$1" != *"git --literal-pathspecs add"* && "$1" != *untracked.md* && "$1" != *ignored.md* ]] \
+        && [[ ! -e "$2/.agents/skills" ]]
+}
+
+echo ""
+echo "Test group 12: a source whose .git names a gitdir that is gone fails closed (#17583)"
+# A linked-worktree source whose main clone moved or was pruned: the `.git`
+# FILE is there, Git cannot follow it. That is not a tarball tree.
+DANGLING="$WORKDIR/loom-dangling"
+mkdir -p "$DANGLING"
+cp -R "$DIRTY/defaults" "$DIRTY/package.json" "$DANGLING/"
+printf 'gitdir: %s\n' "$WORKDIR/moved-away/.git/worktrees/loom-dangling" > "$DANGLING/.git"
+STAGING10="$WORKDIR/staging10"
+OUT13="$(cd "$WT" && bash "$SCRIPT" --output "$STAGING10" --source "$DANGLING" 2>&1)"
+RC13=$?
+if [[ $RC13 -ne 0 ]] && grep -q "has Git metadata" <<<"$OUT13" && shipped_none "$OUT13" "$STAGING10"; then
+    pass "(#17583) a dangling .git file stops the run loudly and ships nothing"
+else
+    fail "(#17583) a dangling .git file fell back to shipping files on disk (rc=$RC13); out=$OUT13"
+fi
+drop_staging "$STAGING10"
+
+echo ""
+echo "Test group 13: Git refusing the source (dubious ownership) fails closed (#17583)"
+# A shared source owned by another account: Git refuses every command there.
+# A PATH shim plays that refusal for the source only; the consumer's Git is real.
+REAL_GIT="$(command -v git)"
+SHIM="$WORKDIR/shim"
+mkdir -p "$SHIM"
+cat > "$SHIM/git" <<EOF
+#!/bin/bash
+if [[ "\${1:-}" == -C && "\${2:-}" == *loom-dirty* ]]; then
+    echo "fatal: detected dubious ownership in repository at '\$2'" >&2
+    exit 128
+fi
+exec "$REAL_GIT" "\$@"
+EOF
+chmod +x "$SHIM/git"
+STAGING11="$WORKDIR/staging11"
+OUT14="$(cd "$WT" && PATH="$SHIM:$PATH" bash "$SCRIPT" --output "$STAGING11" --source "$DIRTY" 2>&1)"
+RC14=$?
+if [[ $RC14 -ne 0 ]] && grep -q "dubious ownership" <<<"$OUT14" && shipped_none "$OUT14" "$STAGING11"; then
+    pass "(#17583) a Git refusal on the source stops the run loudly and ships nothing"
+else
+    fail "(#17583) a Git refusal on the source fell back to shipping files on disk (rc=$RC14); out=$OUT14"
+fi
+drop_staging "$STAGING11"
+
+echo ""
+echo "Test group 14: a tracked symlink never ships what it points at (#17583)"
+# A committed link to the checkout's IGNORED .env: the link path is tracked,
+# the bytes behind it are not.
+LINKED="$WORKDIR/loom-linked"
+mkdir -p "$LINKED/defaults/hooks" "$LINKED/defaults/scripts" "$LINKED/defaults/.agents/skills/loom-foo/references"
+printf 'NEW\n' > "$LINKED/defaults/hooks/guard.sh"
+printf 'tool\n' > "$LINKED/defaults/scripts/tool.sh"
+printf '{\n  "version": "9.9.9"\n}\n' > "$LINKED/package.json"
+printf '%s\n' "---" "name: loom-foo" "---" "<!-- loom-managed-skill -->" "shipped skill" \
+    > "$LINKED/defaults/.agents/skills/loom-foo/SKILL.md"
+printf '.env\n' > "$LINKED/.gitignore"
+printf 'LEAKED_SECRET=1\n' > "$LINKED/.env"
+ln -s ../../../../../.env "$LINKED/defaults/.agents/skills/loom-foo/references/envlink.md"
+git -C "$LINKED" init -q -b main
+git -C "$LINKED" add -A >/dev/null 2>&1
+git -C "$LINKED" commit -qm "feat: a skill with a linked reference" >/dev/null 2>&1
+if [[ "$(git -C "$LINKED" ls-files -s -- defaults/.agents/skills/loom-foo/references/envlink.md)" == 120000* ]] \
+    && [[ -z "$(git -C "$LINKED" ls-files -- .env)" ]]; then
+    pass "(#17583) fixture precondition: the link is tracked, its .env target is not"
+else
+    fail "(#17583) fixture precondition unmet"
+fi
+STAGING12="$WORKDIR/staging12"
+OUT15="$(cd "$WT" && bash "$SCRIPT" --output "$STAGING12" --source "$LINKED" 2>&1)"
+RC15=$?
+if [[ $RC15 -eq 0 ]] \
+    && cmp -s "$LINKED/defaults/.agents/skills/loom-foo/SKILL.md" "$STAGING12/.agents/skills/loom-foo/SKILL.md" \
+    && [[ ! -e "$STAGING12/.agents/skills/loom-foo/references/envlink.md" && ! -L "$STAGING12/.agents/skills/loom-foo/references/envlink.md" ]] \
+    && ! grep -rqs LEAKED_SECRET "$STAGING12/.agents" \
+    && [[ "$OUT15" != *"LEAKED_SECRET"* ]] \
+    && grep -qF "Not shipping defaults/.agents/skills/loom-foo/references/envlink.md" <<<"$OUT15"; then
+    pass "(#17583) the linked .env is not shipped, and a warning names the skipped link"
+else
+    fail "(#17583) a tracked symlink shipped its target, or was skipped silently (rc=$RC15); out=$OUT15"
+fi
+drop_staging "$STAGING12"
+
+echo ""
+echo "Test group 15: a source with no Git metadata at all still ships every file (#17583)"
+# A tarball release tree: no `.git` anywhere, so there is no tracked set to
+# honour and every file on disk is the release.
+TARBALL="$WORKDIR/loom-tarball"
+mkdir -p "$TARBALL"
+cp -R "$DIRTY/defaults" "$DIRTY/package.json" "$TARBALL/"
+STAGING13="$WORKDIR/staging13"
+OUT16="$(cd "$WT" && bash "$SCRIPT" --output "$STAGING13" --source "$TARBALL" 2>&1)"
+RC16=$?
+if [[ $RC16 -eq 0 ]] \
+    && cmp -s "$TARBALL/defaults/.agents/skills/loom-foo/SKILL.md" "$STAGING13/.agents/skills/loom-foo/SKILL.md" \
+    && cmp -s "$TARBALL/defaults/.agents/skills/loom-foo/references/untracked.md" "$STAGING13/.agents/skills/loom-foo/references/untracked.md" \
+    && cmp -s "$TARBALL/defaults/.agents/skills/repo/references/ignored.md" "$STAGING13/.agents/skills/repo/references/ignored.md"; then
+    pass "(#17583) a tree with no Git metadata ships every file, as before"
+else
+    fail "(#17583) the no-Git tarball case changed (rc=$RC16); out=$OUT16"
+fi
+drop_staging "$STAGING13"
+
 # --- summary -----------------------------------------------------------------
 echo ""
 echo "========================================"
