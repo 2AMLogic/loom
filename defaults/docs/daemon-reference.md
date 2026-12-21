@@ -8834,12 +8834,14 @@ reaches a running captain within one reload interval, with no restart:
 - **Stopping the captain's `fleet-dispatch serve`** also stops the calendar,
   and dispatch with it.
 
-The reload fails closed (`.loom/docs/fail-closed.md`). A `schedule` that
+The reload fails closed. A `schedule` that
 becomes **malformed** starts nothing from the next reload on, and the reason
 is logged (once per change). A store that **cannot be read** does the same:
 the reader bridges a forge outage with its cached snapshot only while the
-forge confirmed that snapshot current within the last hour; past that, or
-with no cache at all, no scheduled burst starts until a read succeeds. A
+forge confirmed that snapshot current within the last hour (a confirmation
+time in the future, from a clock stepped back, is not trusted); past that,
+or with no cache at all, no scheduled burst starts until a read succeeds, and
+the reason is logged at every reload while the outage lasts. A
 usable read brings the calendar back, and an occurrence whose window is still
 open then starts for the rest of it. A missed window is not made up. At most
 one definition read is in flight; a slow one delays the next, never the

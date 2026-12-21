@@ -623,6 +623,17 @@ fn a_cached_definition_is_trusted_only_within_its_bound() {
         defined_from_read(read(cached(), now - bound - Duration::seconds(1)), now),
         Defined::Unreadable(why) if why.contains("last confirmed current")
     ));
+    // Cached, confirmed in the future (the clock stepped back): its age is
+    // unknown, so it is not trusted.
+    assert!(matches!(
+        defined_from_read(read(cached(), now + Duration::seconds(1)), now),
+        Defined::Unreadable(why) if why.contains("in the future")
+    ));
+    // Confirmed live: a future confirmation does not matter either.
+    assert_eq!(
+        defined_from_read(read(Freshness::Live { changed: false }, now + Duration::days(1)), now),
+        scheduled(tuesday(1))
+    );
     // No read at all.
     assert!(matches!(
         defined_from_read(Err(anyhow::anyhow!("no cache")), now),

@@ -22,12 +22,14 @@
 //!
 //! The definition is read from the store through [`DefinitionSource`] at
 //! start and on every roster reload ([`Scheduler::reload`]), and each read
-//! replaces the last (fail closed, `.loom/docs/fail-closed.md`): a store that
+//! replaces the last (fail closed): a store that
 //! no longer defines a schedule, defines a malformed one, or cannot be read
-//! at all schedules nothing from that reload on, and the reason is logged,
-//! once per change. The store reader itself serves its cached snapshot while
-//! the forge is unreachable, but only one confirmed current within
-//! [`CACHED_DEFINITION_MAX_AGE`]; an older cache is unreadable. None of this
+//! at all schedules nothing from that reload on, and the reason is logged
+//! when it changes (an unreadable store's reason names the cache's age, so
+//! it is logged at every reload during an outage). The store reader itself
+//! serves its cached snapshot while the forge is unreachable, but only one
+//! confirmed current within [`CACHED_DEFINITION_MAX_AGE`]; an older cache,
+//! or one confirmed in the future (the clock stepped back), is unreadable. None of this
 //! touches an interval already running: it still ends at its own deadline,
 //! and `burst off` does not read the definition.
 //!
@@ -70,7 +72,8 @@ pub const CACHED_DEFINITION_MAX_AGE: Duration = Duration::hours(1);
 
 /// What one store read says about the burst definition at `now`: a read
 /// that failed, or a cached snapshot the forge last confirmed more than
-/// [`CACHED_DEFINITION_MAX_AGE`] ago, is [`Defined::Unreadable`].
+/// [`CACHED_DEFINITION_MAX_AGE`] ago or after `now` (a clock stepped back,
+/// so its age is unknown), is [`Defined::Unreadable`].
 pub(crate) fn defined_from_read(
     read: anyhow::Result<crate::fleet_store::fetch::Loaded>,
     now: DateTime<Utc>,
@@ -82,6 +85,13 @@ pub(crate) fn defined_from_read(
     };
     if matches!(loaded.freshness, Freshness::Cached { .. }) {
         let age = now - loaded.snapshot.manifest.confirmed_at;
+        if age < Duration::zero() {
+            return Defined::Unreadable(format!(
+                "the forge did not answer, and the cached fleet store snapshot claims a \
+                 confirmation {} in the future, so its age is unknown",
+                super::plain_length(-age)
+            ));
+        }
         if age > CACHED_DEFINITION_MAX_AGE {
             return Defined::Unreadable(format!(
                 "the forge did not answer, and the cached fleet store snapshot was last \
@@ -140,8 +150,8 @@ pub struct Scheduler {
     /// The captain's own token pool, the gate's evidence. `None`: no
     /// evidence, so a gated occurrence is never started.
     tokens_dir: Option<PathBuf>,
-    /// What was last logged about the definition, so a broken store is
-    /// logged once per change and not once per reload.
+    /// What was last logged about the definition, so an unchanged state is
+    /// not logged again on every reload.
     logged: Mutex<Option<String>>,
 }
 
