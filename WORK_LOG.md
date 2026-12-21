@@ -19,6 +19,13 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-21
 
+- **PR #17543**: build(deps): Bump actions/setup-node from 7.1.0 to 7.2.0 in the github-actions group across 1 directory
+- **PR #17540**: build(deps): Bump the cargo-minor-patch group across 1 directory with 2 updates
+- **PR #17530**: fix(gateway): shed reads behind a withdrawn gateway on a gateway-only host
+- **PR #17525**: fix(observability): redact URL passwords in session.output on any host shape
+- **PR #17537**: fix(work-finder): publish the queue count before the tick's spawns
+- **Issue #17514** (closed): Gateway-first reads still fall back to host-held reader Apps every hour on the fleet (138 operations, 2AMLogic/2am#4864): settle the fallback before the reader keys are removed
+- **Issue #17521** (closed): Producer redaction misses URL passwords when the host has no dotted TLD
 - **PR #17534**: feat(seat-reclaim): bounded, opt-in maintenance turn at job admission
 - **PR #17536**: fix(seat-reclaim): read root-level refs and reflogs before removing a worktree or clone
 - **Issue #17486** (closed): Choose reclaim maintenance policy for persistently busy and stopped Codex seats
