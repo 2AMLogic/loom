@@ -4,7 +4,8 @@
 //! GitHub would return to the App installation token it mints for that
 //! request. A caller authenticates with a gateway key, one per (caller,
 //! owner), and stock `gh` (>= 2.100.0) reaches it through `api_host` in the
-//! profile's `hosts.yml`. Writes, git and releases never use it.
+//! profile's `hosts.yml`. Writes, git and releases never use it (a release
+//! read with no reader pool behind it reads on the writer, #17515).
 //!
 //! # Config
 //!

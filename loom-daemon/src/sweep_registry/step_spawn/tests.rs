@@ -2800,10 +2800,8 @@ exec "$1" "$2" "$3" "$4" "$0.fs$5" "$0.fs$6" "$7" "$8"
                     ws.path(),
                     LaunchSeatRequest {
                         model: None,
-                        role: Some("builder"),
                         pin_account: Some(pin),
                         auto_unpin: true,
-                        probe: false,
                     },
                 )
                 .unwrap_or_else(|error| panic!("{case}: {error}"));
