@@ -8750,12 +8750,103 @@ bounds and the history. Applying the overlay on crew daemons is #17558.
 | `overlay` | JSON object: the config fragment a burst lays over the per-repo fleet tier. Its contents are the fleet's own choice |
 | `default_hours` | Number above zero (fractions allowed): the length of `burst on` without `--hours` |
 | `max_hours` | Number, at least `default_hours`: the longest one interval may be, from its start to its deadline |
+| `schedule` | Optional object: the calendar the captain runs on its own (see **The schedule** below). Without it the store is **manual-only**: only `burst on` starts a burst |
 
 Lengths are read to the whole second. A store without the block defines no
 burst. A malformed block refuses every burst verb with the reason, and — like
 `dispatch.dispatchers` and `loom_min_version` — fails only its own reader: the
 roster, run state and config tiers are still read. Other keys in the block are
 ignored here.
+
+**The schedule (#17559).** With a `schedule` the captain starts and ends
+bursts from the store's calendar, so a fleet can run one or two bursts a week
+with nobody at the switch. The operator's manual controls keep precedence:
+`burst off` ends a scheduled burst and it is not reopened, `burst on` over one
+extends it, and a manual burst already running at a scheduled occurrence is
+left exactly as it is.
+
+```json
+{
+  "burst": {
+    "overlay": {"autonomous": {"modelFallback": {"enabled": true}}},
+    "default_hours": 1,
+    "max_hours": 4,
+    "schedule": {
+      "weekly": ["tue 14:00", "sat 09:30"],
+      "hours": 2,
+      "cooldown_hours": 48,
+      "gate": {"utilization_below": 0.6, "weekly_reset_required": true}
+    }
+  }
+}
+```
+
+| Key | Contract |
+|---|---|
+| `weekly` | Required. One entry, or a list of them: `<day> <HH:MM>`. The day is `mon`..`sun` (a full name such as `tuesday` reads too, in any case) and the time is 24-hour. **Times are UTC**: the store is one document read by hosts in many zones, so no other zone is read. A trailing `Z` or `UTC` is accepted for explicitness; anything else is malformed. An entry listed twice is malformed |
+| `hours` | Optional, above zero: how long each occurrence runs. `default_hours` when omitted. It may exceed `max_hours`: the reader accepts it and the captain refuses each occurrence, recording why |
+| `cooldown_hours` | Optional, zero or more, default `0` (none): an occurrence is skipped when a burst ended within this long before it |
+| `gate` | Optional: the utilisation policy an occurrence must pass (see **The gate** below) |
+
+Every key in `schedule` and `gate` must be one of these: unknown keys are
+malformed there, so a typo such as `hour` never quietly means a default. A
+`null` `schedule` or `gate` reads as absent.
+
+**Calendar and time zone.** One `weekly` entry is one recurring occurrence.
+Each occurrence's identity is the instant it was scheduled to start, UTC, for
+example `2026-12-22T14:00:00Z`. An occurrence falls due at that instant, and
+the captain — the host named `fleet.captain`, from its `fleet-dispatch serve`
+maintenance sweep, on its own clock — decides it **once**, at the first sweep
+at or after it, under the ledger lock. A repeated, a concurrent and a
+restarted evaluation of the same occurrence add nothing: the history holds at
+most one decision and at most one start for it. Two entries, and the same
+entry in two different weeks, are separate occurrences. No occurrence needs a
+store change or a crew-local timer to start. The history is the captain
+host's own, as for a manual burst: a captain moved to another host
+mid-window finds no record of the first host's decisions.
+
+**Interrupted and missed windows.** An occurrence's window is
+`[scheduled start, scheduled start + hours)`. Reached late but inside its
+window, it starts at once and still ends at the window's end. First reached
+after its window (the captain was down, or the schedule was added later): it
+is skipped as `window_missed`, never started. `burst off` ends a scheduled
+interval and the occurrence is not reopened, not even after a restart; a
+restart by itself ends nothing, since the deadline is absolute. An older
+occurrence that a later one of the same entry has superseded is never
+evaluated: no record. A manual interval active at the occurrence keeps its
+deadline and the occurrence is skipped as `burst_active`. A valid manual
+extension of a scheduled interval keeps its new deadline beyond the
+calendar's end.
+
+**The gate (#17559)** weighs the captain's own token-pool probe, the same
+`.ranking` and weekly sidecar its heartbeat publishes:
+
+| Key | Contract |
+|---|---|
+| `utilization_below` | Required, a fraction (`0.6` is 60%): every weighed account's measured 7-day utilisation must be **below** it. At exactly the threshold the occurrence is skipped |
+| `accounts` | Optional, a non-empty list of unique account names: the accounts weighed. When omitted, every account the pool's `.ranking` names is weighed |
+| `weekly_reset_required` | Optional, default `false`: each weighed account's reading must carry its 7-day reset, and that reset must still lie ahead of the occurrence. `.ranking`'s own reset column is the *binding* window (5h for an account that is not exhausted), so it is never taken as a weekly reset |
+| `max_age_minutes` | Optional, at least one second, default `60`: the probe may be at most this old at the occurrence |
+
+The rules, in the order they are applied, each a recorded skip when it fails:
+
+1. **Missing**: there is no weekly sidecar beside `.ranking`, or it was
+   superseded by a newer `.ranking` — `no_observation`.
+2. **Stale**: the sidecar's `written_at` is older than `max_age_minutes` —
+   `stale_observation`.
+3. **Selection**: the named accounts, or every `.ranking` account, in name
+   order. One with no weekly reading (its probe failed, or only its 5h usage
+   is known) fails the occurrence — `missing_reading`.
+4. **Weekly reset**, when required: a reading with no 7-day reset, or one
+   whose reset has passed, fails it — `weekly_reset`.
+5. **Utilisation**: the largest reading is not below the threshold —
+   `utilization`.
+
+There is no averaging: one hot or unknown account is enough to skip. A fleet
+that wants a burst regardless names the accounts that matter, or omits the
+gate. An eligible reading between occurrences starts nothing. The sidecar
+carries each reading's 7-day reset beside it (`resets`); one written before
+that key has none, so with `weekly_reset_required` it reads as unknown.
 
 **The verbs** — run on the captain; each takes `--workspace <PATH>` (default:
 the current repo; its config names `fleet.captain` and `fleet.repo`) and
@@ -8822,20 +8913,25 @@ the captain shares one interval). It is the only state: there is no second
 | Field | Meaning |
 |---|---|
 | `seq` | The record's place in the history, from 1 |
-| `event` | `started`, `extended`, `stopped`, `expired` or `refused` |
+| `event` | `started`, `extended`, `stopped`, `expired`, `refused` or `skipped` |
 | `at` | When it took effect, UTC. For `expired` this is the deadline |
-| `by`, `source`, `reason` | Who asked, through what (`manual`), and why. An expiry is `captain` / `deadline` / `deadline reached` |
+| `by`, `source`, `reason` | Who asked, through what, and why. `source` is `manual`, `deadline` (an expiry: `captain` / `deadline reached`) or `schedule` (the calendar's decision: `captain`, and the rule that decided it) |
 | `interval`, `started_at`, `until` | The interval concerned, its start and its deadline once the record is applied. On a refusal over a running burst, the deadline that stands |
 | `previous_until` | On `extended`: the deadline it replaced |
 | `requested_seconds` | On a start, an extension or a refused `on`: the length asked for |
 | `refusal` | On `refused`: `no_definition`, `invalid_definition`, `over_maximum`, `not_later` or `invalid_length` |
 | `recorded_at` | On `expired`: when the captain wrote it down |
+| `occurrence` | On a scheduled decision or the interval it started (#17559): the occurrence's identity, its scheduled start |
+| `skip` | On `skipped` (#17559): `window_missed`, `burst_active`, `cooldown`, `no_observation`, `stale_observation`, `missing_reading`, `weekly_reset` or `utilization` |
 
 Every `on` the captain decides is recorded, refusals included; an `off` with
-nothing running, and a `status`, record nothing. The **expiry record** is
-written once, by whichever burst command next reads the ledger at or after the
-deadline (under the ledger lock, after re-reading, so two readers cannot both
-write it). Until then the interval is already over — the record is
+nothing running, and a `status`, record nothing. The calendar records every
+occurrence it decides, a start, a skip or a refusal, with the occurrence's
+identity, time, source and reason, so a week without a burst can be read back
+to its cause. The **expiry record** is written once, by the captain's
+maintenance sweep, or whichever burst command next reads the ledger, at or
+after the deadline (under the ledger lock, after re-reading, so two readers
+cannot both write it). Until then the interval is already over — the record is
 bookkeeping, not the switch. A line cut short by a crash is skipped with a
 warning; skipping can only shorten what the history claims.
 

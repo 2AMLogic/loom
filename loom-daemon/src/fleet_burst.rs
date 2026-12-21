@@ -48,18 +48,42 @@
 //! shorten what the history claims: a deadline comes from a start or an
 //! extension record that did parse, so no damage keeps a burst running past
 //! a deadline the captain accepted.
+//!
+//! # The calendar (#17559)
+//!
+//! When the store's definition carries a `schedule`
+//! ([`Definition::schedule`]) the captain also starts bursts on its own:
+//! [`scheduler`] evaluates the calendar on each of its sweeps and calls
+//! [`Ledger::schedule`] for every occurrence that has fallen due. The
+//! occurrence's identity, the instant it was scheduled to start, is what
+//! keeps the decision singular: a record carrying it, a start, a skip or a
+//! refusal, settles that occurrence for good, in this process and after a
+//! restart, so nothing can decide it twice.
+//!
+//! A scheduled start is an interval like any other. `burst off` ends it and
+//! the occurrence stays settled; `burst on` over it extends it to the later
+//! deadline and the scheduler never brings it back to the calendar's end. A
+//! manual interval already running at the occurrence is left exactly as it
+//! is: the occurrence is skipped (`Skip::BurstActive`), never layered on top.
+//! One that is not run is recorded as a [`Event::Skipped`] or a
+//! [`Event::Refused`] with its [`Record::occurrence`], so the operator can
+//! read why a week passed without a burst.
 
+pub mod scheduler;
 pub mod telemetry;
 
+use std::collections::BTreeSet;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Duration, DurationRound as _, Utc};
+use chrono::{DateTime, Duration, DurationRound as _, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::fleet_store::burst::Definition;
+use crate::fleet_store::burst::{self as definition, Definition, Gate, Schedule, Weekly};
+use crate::fleet_store::fetch;
 use crate::fleet_store::StoreLocation;
 use crate::fs_util::FileLock;
+use crate::tokens_pool::ranking_weekly::PoolObservation;
 
 /// The history file under a ledger's directory.
 pub const HISTORY_FILE: &str = "history.jsonl";
@@ -69,8 +93,12 @@ const LOCK_FILE: &str = "history.lock";
 pub const SOURCE_MANUAL: &str = "manual";
 /// [`Record::source`] and [`Record::by`] of an expiry: nobody asked for it.
 pub const SOURCE_DEADLINE: &str = "deadline";
+/// [`Record::source`] of a scheduled occurrence's decision (#17559).
+pub const SOURCE_SCHEDULE: &str = "schedule";
 const EXPIRY_ACTOR: &str = "captain";
 const EXPIRY_REASON: &str = "deadline reached";
+/// [`Record::by`] of a scheduled occurrence's decision: the captain itself.
+const SCHEDULE_ACTOR: &str = "captain";
 
 /// Longest accepted `by`, in characters.
 pub const MAX_ACTOR_CHARS: usize = 100;
@@ -109,6 +137,9 @@ pub enum Event {
     Expired,
     /// A request was refused; nothing changed.
     Refused,
+    /// A scheduled occurrence was not run, by the calendar's own rules or
+    /// its gate; nothing changed (#17559).
+    Skipped,
     /// A kind this version does not know (written by a later one). Ignored.
     #[serde(other)]
     Unknown,
@@ -124,6 +155,52 @@ impl Event {
             Self::Stopped => "stopped",
             Self::Expired => "expired",
             Self::Refused => "refused",
+            Self::Skipped => "skipped",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Why a scheduled occurrence was not run (#17559). Each is a recorded
+/// [`Event::Skipped`]: the calendar working as the store wrote it, not a
+/// failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Skip {
+    /// The captain first reached the occurrence after its window had ended.
+    WindowMissed,
+    /// A burst was already running (manual, or another occurrence's).
+    BurstActive,
+    /// A burst ended within the schedule's cooldown before it.
+    Cooldown,
+    /// The gate found no weekly observation of the pool.
+    NoObservation,
+    /// The observation was older than the gate allows.
+    StaleObservation,
+    /// A weighed account has no weekly reading.
+    MissingReading,
+    /// A reading's 7-day reset is unknown or has passed, where one is required.
+    WeeklyReset,
+    /// A weighed account's utilisation is not below the threshold.
+    Utilization,
+    /// A reason this version does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+impl Skip {
+    /// The stable token (`window_missed`, …).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WindowMissed => "window_missed",
+            Self::BurstActive => "burst_active",
+            Self::Cooldown => "cooldown",
+            Self::NoObservation => "no_observation",
+            Self::StaleObservation => "stale_observation",
+            Self::MissingReading => "missing_reading",
+            Self::WeeklyReset => "weekly_reset",
+            Self::Utilization => "utilization",
             Self::Unknown => "unknown",
         }
     }
@@ -207,6 +284,14 @@ pub struct Record {
     /// When an expiry was written down.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_at: Option<DateTime<Utc>>,
+    /// The scheduled occurrence a record decides, started or concerned: the
+    /// instant it was scheduled to start, UTC (#17559). One record per
+    /// occurrence, whatever it came to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<String>,
+    /// On [`Event::Skipped`]: why the occurrence was not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip: Option<Skip>,
 }
 
 /// Who is asking, through what, and why.
@@ -303,6 +388,9 @@ pub struct Interval {
     pub extensions: Vec<Extension>,
     /// Its end record; `None` while it has none.
     pub ended: Option<End>,
+    /// The scheduled occurrence that started it, for one the calendar did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<String>,
 }
 
 impl Interval {
@@ -337,6 +425,8 @@ pub enum Outcome {
     NotActive,
     /// Refused; nothing changed.
     Refused(Refusal),
+    /// A scheduled occurrence was not run; nothing changed.
+    Skipped(Skip),
 }
 
 /// A decided request: what it came to, the state after it, and the records
@@ -398,6 +488,7 @@ impl State {
                     reason: record.reason.clone(),
                     extensions: Vec::new(),
                     ended: None,
+                    occurrence: record.occurrence.clone(),
                 });
             }
             (Event::Extended, Some(interval)) => {
@@ -611,6 +702,131 @@ impl Ledger {
         self.decided(Outcome::Stopped, record, records, recorded, now)
     }
 
+    /// Decide the scheduled `occurrence` at `now` (#17559), within the
+    /// store's `max_length`: start it, or record why it is not run. `observe`
+    /// weighs the pool when, and only
+    /// when, the occurrence carries a gate and every rule before the gate
+    /// passed.
+    ///
+    /// `Ok(None)` when the occurrence was already decided, by this process or
+    /// an earlier one: nothing is appended. That is what makes an occurrence
+    /// singular. The check is made under the ledger lock, after a re-read,
+    /// so repeated, concurrent and restarted evaluations add nothing.
+    ///
+    /// The rules, in order. An occurrence is refused when its length passes
+    /// the store's maximum; skipped once the captain reaches it past its
+    /// window; skipped over a running burst, whatever started it, which is
+    /// left exactly as it is; skipped inside the schedule's cooldown; then
+    /// weighed by its gate. A start ends at the window's end, whenever in
+    /// the window it began.
+    ///
+    /// # Errors
+    /// The history cannot be read or written.
+    pub fn schedule(
+        &self,
+        max_length: Duration,
+        occurrence: &Occurrence,
+        observe: &dyn Fn(&Gate) -> Verdict,
+        now: DateTime<Utc>,
+    ) -> io::Result<Option<Decision>> {
+        let _lock = self.lock()?;
+        let id = occurrence.id();
+        // Read under the lock, so the answer is final whatever another
+        // process is doing. A decided occurrence costs nothing more: not
+        // even the settling read, which the caller's own status sweep makes.
+        if self
+            .history()?
+            .iter()
+            .any(|r| r.occurrence.as_deref() == Some(id.as_str()))
+        {
+            return Ok(None);
+        }
+        let (records, recorded) = self.settled(now)?;
+        let state = State::replay(&records);
+        let at = whole_second(now);
+        let until = occurrence.until();
+        let request = Request {
+            by: SCHEDULE_ACTOR.to_string(),
+            source: SOURCE_SCHEDULE.to_string(),
+            reason: String::new(),
+        };
+        let mut record = blank(state.records, &request, at);
+        record.occurrence = Some(id);
+        record.requested_seconds = Some(occurrence.schedule.length.num_seconds());
+        let active = state.active(now);
+        let last_ended = state
+            .latest
+            .as_ref()
+            .and_then(|i| i.ended.as_ref())
+            .map(|e| e.at);
+        let cooldown = occurrence.schedule.cooldown;
+        let (step, why) = if occurrence.schedule.length > max_length {
+            (
+                Step::Refuse(Refusal::OverMaximum),
+                format!(
+                    "the scheduled length {} is longer than the store's maximum {}",
+                    plain_length(occurrence.schedule.length),
+                    plain_length(max_length)
+                ),
+            )
+        } else if now >= until {
+            (
+                Step::Skip(Skip::WindowMissed),
+                format!("its window ended at {} before the captain reached it", stamp(until)),
+            )
+        } else if let Some(running) = active {
+            (
+                Step::Skip(Skip::BurstActive),
+                format!(
+                    "a burst is active until {}, started by {}",
+                    stamp(running.until),
+                    running.by
+                ),
+            )
+        } else if let Some(ended) = last_ended.filter(|ended| *ended + cooldown > now) {
+            (
+                Step::Skip(Skip::Cooldown),
+                format!(
+                    "a burst ended {} ago, and the schedule waits {}",
+                    plain_length(now - ended),
+                    plain_length(cooldown)
+                ),
+            )
+        } else {
+            match occurrence.schedule.gate.as_ref().map(observe) {
+                Some(Verdict::Skip(skip, why)) => (Step::Skip(skip), why),
+                Some(Verdict::Run) | None => {
+                    (Step::Start, format!("scheduled: every {} UTC", occurrence.weekly.describe()))
+                }
+            }
+        };
+        record.reason = why;
+        let outcome = match step {
+            Step::Start => {
+                record.event = Event::Started;
+                record.interval =
+                    Some(format!("{}-{}", at.format("%Y%m%dT%H%M%SZ"), state.intervals + 1));
+                record.started_at = Some(at);
+                record.until = Some(until);
+                Outcome::Started
+            }
+            Step::Skip(skip) => {
+                describe(&mut record, active);
+                record.event = Event::Skipped;
+                record.skip = Some(skip);
+                Outcome::Skipped(skip)
+            }
+            Step::Refuse(refusal) => {
+                describe(&mut record, active);
+                record.event = Event::Refused;
+                record.refusal = Some(refusal);
+                Outcome::Refused(refusal)
+            }
+        };
+        self.decided(outcome, record, records, recorded, now)
+            .map(Some)
+    }
+
     /// Record a refusal decided before the ledger was asked (the store
     /// defines no burst, or a malformed one): `length` is what was asked for.
     ///
@@ -676,6 +892,8 @@ impl Ledger {
             requested_seconds: None,
             refusal: None,
             recorded_at: Some(whole_second(now)),
+            occurrence: lapsed.occurrence.clone(),
+            skip: None,
         };
         self.append(&expiry)?;
         records.push(expiry.clone());
@@ -711,6 +929,201 @@ impl Ledger {
             }
         }
         Ok(())
+    }
+}
+
+/// What the calendar came to for one occurrence.
+enum Step {
+    Start,
+    Skip(Skip),
+    Refuse(Refusal),
+}
+
+/// One occurrence of the store's calendar (#17559): a weekly entry at the
+/// instant it last fell due.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Occurrence {
+    /// The entry it is an occurrence of.
+    pub weekly: Weekly,
+    /// The instant it was scheduled to start, UTC. Also its identity in the
+    /// history ([`Self::id`]).
+    pub at: DateTime<Utc>,
+    /// The schedule the entry belongs to: its length, cooldown and gate.
+    pub schedule: Schedule,
+}
+
+impl Occurrence {
+    /// The occurrence's stable identity: its scheduled start, written as the
+    /// history writes every instant (`2026-12-22T14:00:00Z`).
+    #[must_use]
+    pub fn id(&self) -> String {
+        stamp(self.at)
+    }
+
+    /// The end of its window, and of an interval it starts.
+    #[must_use]
+    pub fn until(&self) -> DateTime<Utc> {
+        self.at + self.schedule.length
+    }
+}
+
+/// Every occurrence of `schedule` that has fallen due by `now` and was not
+/// superseded by a later one of its entry: at most one per weekly entry,
+/// earliest first. Which of them are still undecided is the ledger's to say.
+#[must_use]
+pub fn due(schedule: &Schedule, now: DateTime<Utc>) -> Vec<Occurrence> {
+    let mut due: Vec<_> = schedule
+        .weekly
+        .iter()
+        .map(|weekly| Occurrence {
+            weekly: *weekly,
+            at: weekly.latest_at_or_before(now),
+            schedule: schedule.clone(),
+        })
+        .collect();
+    due.sort_by_key(|o| o.at);
+    due
+}
+
+/// What a gate decided about one occurrence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// Every weighed account is below the threshold: run it.
+    Run,
+    /// Skip it: the rule that failed, and the sentence recorded.
+    Skip(Skip, String),
+}
+
+/// Weigh the pool `observation` against `gate` at `now` (#17559). Pure; the
+/// rules and their order are the definition's documentation
+/// ([`crate::fleet_store::burst`]). `observation` is what the captain's
+/// probe left ([`crate::tokens_pool::ranking_weekly::observe_pool`]).
+#[must_use]
+pub fn weigh(gate: &Gate, observation: Option<&PoolObservation>, now: DateTime<Utc>) -> Verdict {
+    let skip = |skip: Skip, why: String| Verdict::Skip(skip, why);
+    let Some(observation) = observation else {
+        return skip(
+            Skip::NoObservation,
+            "the captain's pool has no weekly observation".to_string(),
+        );
+    };
+    let age = now - observation.observed_at;
+    if age > gate.max_age {
+        return skip(
+            Skip::StaleObservation,
+            format!(
+                "the pool observation is {} old, and the gate allows {}",
+                plain_length(age),
+                plain_length(gate.max_age)
+            ),
+        );
+    }
+    let named: BTreeSet<&str> = gate.accounts.iter().map(String::as_str).collect();
+    let selected: BTreeSet<&str> = if named.is_empty() {
+        observation
+            .accounts
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect()
+    } else {
+        named
+    };
+    for name in selected {
+        let account = observation.accounts.iter().find(|a| a.name == name);
+        let Some(utilization) = account.and_then(|a| a.weekly_utilization) else {
+            return skip(Skip::MissingReading, format!("account {name} has no weekly reading"));
+        };
+        if gate.weekly_reset_required {
+            match account.and_then(|a| a.weekly_reset) {
+                Some(reset) if reset > now => {}
+                Some(reset) => {
+                    return skip(
+                        Skip::WeeklyReset,
+                        format!("account {name}'s seven-day reset passed at {}", stamp(reset)),
+                    )
+                }
+                None => {
+                    return skip(
+                        Skip::WeeklyReset,
+                        format!("account {name} has no seven-day reset"),
+                    )
+                }
+            }
+        }
+        if utilization >= gate.utilization_below {
+            return skip(
+                Skip::Utilization,
+                format!(
+                    "account {name}'s weekly utilisation is {utilization:.2}, and the gate runs \
+                     only below {:.2}",
+                    gate.utilization_below
+                ),
+            );
+        }
+    }
+    Verdict::Run
+}
+
+/// An instant as the history writes it: RFC 3339, UTC, seconds.
+fn stamp(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// A length as its largest whole unit: `48h`, `45m` or `30s`.
+fn plain_length(d: Duration) -> String {
+    let s = d.num_seconds().max(0);
+    [(s / 3600, "h"), (s % 3600 / 60, "m"), (s % 60, "s")]
+        .into_iter()
+        .find(|(n, _)| *n > 0)
+        .map_or_else(|| "0s".to_string(), |(n, unit)| format!("{n}{unit}"))
+}
+
+/// What the store says about the burst definition.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Defined {
+    /// The store's definition.
+    Yes(Definition),
+    /// The store has no `burst` block (or no `fleet.json`).
+    No,
+    /// The store has one this reader cannot accept.
+    Invalid(String),
+    /// The store could not be read at all.
+    Unreadable(String),
+}
+
+impl Defined {
+    /// The definition, or the refusal and its wording when the store gives
+    /// this fleet none to use.
+    ///
+    /// # Errors
+    /// The store could not be read, so neither answer is known.
+    pub fn usable(self) -> Result<Result<Definition, (Refusal, String)>, String> {
+        match self {
+            Self::Yes(definition) => Ok(Ok(definition)),
+            Self::No => Ok(Err((Refusal::NoDefinition, NO_DEFINITION.to_string()))),
+            Self::Invalid(why) => Ok(Err((
+                Refusal::InvalidDefinition,
+                format!("the fleet store's burst definition is not usable: {why}."),
+            ))),
+            Self::Unreadable(why) => Err(why),
+        }
+    }
+}
+
+/// The store defines no burst: every verb's refusal.
+pub const NO_DEFINITION: &str =
+    "the fleet store defines no burst (no `burst` block in fleet.json).";
+
+/// What one store snapshot says about the burst definition.
+#[must_use]
+pub fn defined_in(snapshot: &fetch::Snapshot) -> Defined {
+    match crate::fleet_store::compiled::from_snapshot(snapshot).and_then(|doc| match doc {
+        Some(doc) => definition::from_compiled(&doc),
+        None => Ok(None),
+    }) {
+        Ok(Some(definition)) => Defined::Yes(definition),
+        Ok(None) => Defined::No,
+        Err(e) => Defined::Invalid(format!("{e:#}")),
     }
 }
 
@@ -780,6 +1193,8 @@ fn blank(last: u64, request: &Request, at: DateTime<Utc>) -> Record {
         requested_seconds: None,
         refusal: None,
         recorded_at: None,
+        occurrence: None,
+        skip: None,
     }
 }
 

@@ -2788,3 +2788,81 @@ fn a_restarted_captain_starts_the_exchange_empty() {
     assert_eq!(report(&second, A, &[failure]), (1, 0));
     assert_eq!(read(&second, B).len(), 1);
 }
+
+/// The captain's maintenance sweep runs the store's burst calendar (#17559):
+/// a server built with a scheduler starts the occurrence that has fallen
+/// due, with no request served and no operator command.
+#[tokio::test]
+async fn maintenance_sweeps_the_burst_calendar() {
+    use crate::fleet_burst::scheduler::{Scheduler, StaticDefinition};
+    use crate::fleet_burst::{Defined, Event, Ledger};
+    use crate::fleet_captain::resolve_gate;
+    use crate::fleet_store::{burst, compiled};
+
+    let tmp = tempfile::tempdir().unwrap();
+    // Today's occurrence, with a 25-hour window that is open whatever the
+    // hour the test runs at.
+    let today = chrono::Utc::now().date_naive();
+    let mut doc = crate::fleet_store::test_support::sample_compiled();
+    doc["burst"] = json!({
+        "overlay": {},
+        "default_hours": 1,
+        "max_hours": 25,
+        "schedule": {"weekly": format!("{} 00:00", burst::day_name(chrono::Datelike::weekday(&today))), "hours": 25}
+    });
+    let doc = compiled::parse(&doc.to_string()).unwrap();
+    let scheduler = Scheduler::new(
+        resolve_gate(Some("node-a"), "node-a"),
+        Ledger::new(tmp.path().join("fleet-burst")),
+        Arc::new(StaticDefinition(Defined::Yes(burst::from_compiled(&doc).unwrap().unwrap()))),
+        None,
+    );
+    scheduler.reload();
+    let s = Arc::new(
+        Server::new(
+            identity("node-a"),
+            Arc::new(ManualClock::default()),
+            roster(),
+            Policy::default(),
+            "epoch-test".into(),
+        )
+        .with_burst_scheduler(scheduler),
+    );
+    assert!(s.has_burst_scheduler());
+    let maintenance = spawn_maintenance(
+        Arc::clone(&s),
+        Arc::new(super::super::roster::StaticRoster(roster())),
+        Options {
+            sweep_interval: Duration::from_millis(25),
+            ..Options::default()
+        },
+    );
+    let ledger = Ledger::new(tmp.path().join("fleet-burst"));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !ledger
+            .history()
+            .is_ok_and(|h| h.iter().any(|r| r.event == Event::Started))
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the sweep starts the due occurrence");
+    maintenance.abort();
+    let _ = maintenance.await;
+    let started = ledger.history().unwrap().remove(0);
+    assert_eq!(started.event, Event::Started);
+    assert_eq!(
+        started.occurrence.as_deref(),
+        Some(
+            today
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                .as_str()
+        )
+    );
+    assert!(chrono::Utc::now() < started.until.unwrap());
+    assert_eq!((started.by.as_str(), started.source.as_str()), ("captain", "schedule"));
+}

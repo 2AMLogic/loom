@@ -1,13 +1,15 @@
 //! `loom-daemon fleet-dispatch` (#12449): clap wiring only. The server is the
 //! lib crate's `fleet_dispatch` module.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Subcommand};
 
+use crate::fleet_burst::scheduler::{FleetStoreDefinition, Scheduler};
+use crate::fleet_captain::CaptainGate;
 use crate::fleet_dispatch::{
     self,
     identity::{TailscaleWhois, DEFAULT_TAILSCALE_SOCKET},
@@ -15,6 +17,7 @@ use crate::fleet_dispatch::{
     server::{self, Options, Server, SystemClock},
     table::{Policy, DEFAULT_GRACE, DEFAULT_NO_PROGRESS_LADDER},
 };
+use crate::fleet_store::{self as store};
 
 /// `loom-daemon fleet-dispatch` arguments.
 #[derive(Args)]
@@ -210,6 +213,40 @@ pub(super) fn init_stderr_logger() {
         .try_init();
 }
 
+/// The captain's burst scheduler (#17559) for the workspace at `root`:
+/// `None` unless this host is the fleet captain and configures a fleet
+/// store, which names the ledger and holds the definition. Why it is `None`
+/// is logged: a captain that silently never ran its calendar would read as a
+/// store with no schedule.
+fn burst_scheduler(gate: &CaptainGate, root: &Path) -> Option<Scheduler> {
+    if !gate.is_armed() {
+        return None;
+    }
+    let effective = crate::config_resolver::resolve_effective_config(root);
+    let ledger = store::resolve_location(&effective, &|k| std::env::var(k).ok())
+        .and_then(|location| super::burst_cmd::ledger_for(location.as_ref()));
+    let ledger = match ledger {
+        Ok(Some(ledger)) => ledger,
+        Ok(None) => {
+            log::info!("fleet-dispatch: no fleet store is configured; bursts are not scheduled");
+            return None;
+        }
+        Err(why) => {
+            log::warn!("fleet-dispatch: bursts are not scheduled: {why:#}");
+            return None;
+        }
+    };
+    // The gate's evidence: the captain's own pool, the one its heartbeat
+    // publishes.
+    let tokens_dir = crate::tokens_pool::paths::resolve_tokens_dir(root);
+    Some(Scheduler::new(
+        gate.clone(),
+        ledger,
+        Arc::new(FleetStoreDefinition::new(root)),
+        Some(tokens_dir),
+    ))
+}
+
 /// The `--no-progress-cooldown-secs` ladder: one to four whole seconds,
 /// the last repeated to fill four rungs.
 fn parse_ladder(spec: &str) -> Result<[Duration; 4]> {
@@ -298,14 +335,13 @@ async fn serve(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .refresh()
         });
-    let server = Arc::new(
-        Server::new(
-            TailscaleWhois::new(tailscale_socket),
-            Arc::new(SystemClock::start()),
-            roster,
-            policy,
-            epoch.clone(),
-        )
+    let captain = Server::new(
+        TailscaleWhois::new(tailscale_socket),
+        Arc::new(SystemClock::start()),
+        roster,
+        policy,
+        epoch.clone(),
+    )
         // #13942: every heartbeat answer publishes the captain's own pool
         // probe, so fleet workers converge on one probe result.
         .with_token_probe(crate::tokens_pool::paths::resolve_tokens_dir(&root))
@@ -317,8 +353,23 @@ async fn serve(
         .with_api_key_pool(root.clone())
         // #13943: and a `tokens refresh --fleet` request makes the captain
         // produce that probe on demand instead of waiting for the next tick.
-        .with_token_refresh(probe),
-    );
+        .with_token_refresh(probe);
+    // #17559: the captain runs the store's burst calendar. Only the captain:
+    // a host serving under `--no-captain-gate` never schedules a burst.
+    let captain = match burst_scheduler(&gate, &root) {
+        Some(scheduler) => {
+            // The first read, so the first sweep already knows the calendar.
+            let scheduler = tokio::task::spawn_blocking(move || {
+                scheduler.reload();
+                scheduler
+            })
+            .await
+            .map_err(|e| anyhow!("burst definition load task failed: {e}"))?;
+            captain.with_burst_scheduler(scheduler)
+        }
+        None => captain,
+    };
+    let server = Arc::new(captain);
     let opts = Options::default();
     let listener = tokio::net::TcpListener::bind((addr, port))
         .await
