@@ -1447,6 +1447,9 @@ and the legacy files are not consulted.
 
 Other files in the store (a README, a host inventory) are never fetched.
 
+`fleet.json` may also carry an optional top-level `burst` block, the fleet's
+burst definition (#17557): see [Burst](#burst--loom-daemon-burst-17557).
+
 **`repos.yml`** — only these keys are read; any others are ignored:
 
 ```yaml
@@ -8713,6 +8716,135 @@ label: the write is idempotent and each is preceded by a re-read.
 5. Remove `LOOM_INTAKE_RECONCILE=0` from the other hosts. They stay off because
    the key, not the environment, now stands them down. A host still on an older
    daemon must keep the variable until it is upgraded.
+
+### Burst — `loom-daemon burst` (#17557)
+
+A **burst** is a time-boxed fleet config overlay: for a few hours the fleet
+runs a stronger configuration, then returns to its normal one with nobody
+having to act. Two things that a store-side switch conflates are split:
+
+- **The fleet store defines the burst.** A `burst` block in the compiled
+  `fleet.json` says what a burst is. It changes rarely, by pull request.
+- **The captain owns the interval.** Whether a burst is running, since when,
+  until when, who asked and why is runtime state on the host named
+  `fleet.captain`. Starting or stopping one writes **no store commit** and
+  rewrites **no rendered config tier**.
+
+This section covers the captain's side: the definition, the three verbs, the
+bounds and the history. Applying the overlay on crew daemons is #17558.
+
+**The definition** (`fleet.json`, top level; optional):
+
+```json
+{
+  "burst": {
+    "overlay": {"autonomous": {"modelFallback": {"enabled": true}}},
+    "default_hours": 1,
+    "max_hours": 4
+  }
+}
+```
+
+| Key | Contract |
+|---|---|
+| `overlay` | JSON object: the config fragment a burst lays over the per-repo fleet tier. Its contents are the fleet's own choice |
+| `default_hours` | Number above zero (fractions allowed): the length of `burst on` without `--hours` |
+| `max_hours` | Number, at least `default_hours`: the longest one interval may be, from its start to its deadline |
+
+Lengths are read to the whole second. A store without the block defines no
+burst. A malformed block refuses every burst verb with the reason, and — like
+`dispatch.dispatchers` and `loom_min_version` — fails only its own reader: the
+roster, run state and config tiers are still read. Other keys in the block are
+ignored here.
+
+**The verbs** — run on the captain; each takes `--workspace <PATH>` (default:
+the current repo; its config names `fleet.captain` and `fleet.repo`) and
+`--offline` (read the definition from the cached store snapshot):
+
+```sh
+loom-daemon burst on [--hours N] --reason "…" [--by WHO]
+loom-daemon burst off --reason "…" [--by WHO]
+loom-daemon burst status [--json]
+```
+
+| Verb | Does |
+|---|---|
+| `on` | With no burst running, starts one of `--hours` (default `burst.default_hours`). Over a running burst it asks for the burst to end `--hours` **from now**: accepted only when that is later than the current deadline. The interval keeps its original start, and its whole length, start to new deadline, is held to `burst.max_hours`. A refused request leaves the deadline where it was |
+| `off` | Ends the running burst now. With none running it changes nothing and exits `0` |
+| `status` | Prints whether a burst is running, its start, its absolute deadline, who started it and why, and each extension; when none is running, the last one and how it ended. `--json` carries the same values under `active`, `interval` and `last_ended` |
+
+`--by` defaults to this host's identity. `--by` and `--reason` are one line of
+plain text (at most 100 and 500 characters).
+
+Because `on` over a running burst means "until `--hours` from now", repeating
+a request never stacks time: the same command a minute later moves the
+deadline by a minute.
+
+**A real off.** The interval carries its own absolute deadline, and the state
+at any instant is computed from the history and the clock: a burst is active
+while it has no end record and `now < until`. At exactly `until` it is over,
+whether or not any process was running then. A restarted captain reads the
+same start and deadline as before; one restarted after the deadline reads
+inactive.
+
+**Who may run it.** Every verb resolves the [captain gate](#fleet-captain-8848)
+first:
+
+| Gate | Outcome |
+|---|---|
+| This host is `fleet.captain` | The verb runs |
+| Another host is | Refused, exit `3`, naming the captain. Nothing is written on this host, so it cannot hold an interval of its own |
+| No `fleet.captain` | Refused, exit `4`: no host owns a burst, and none is started |
+
+`off` and `status` act on a running interval whatever the store says at that
+moment — ending a burst, and seeing one, never wait on the forge. With nothing
+running they need the definition, so a fleet that defines no burst gets a
+refusal from all three verbs rather than "inactive".
+
+The interval lives on the captain host. Moving `fleet.captain` to another host
+does not move a running burst with it: the new captain starts with none, and
+the old one is refused from then on.
+
+| Exit | Meaning |
+|---|---|
+| `0` | Started, extended, stopped, already not active, or the status was printed |
+| `2` | Error: an unusable flag, or the workspace, the store or the ledger could not be read or written |
+| `3` | A captain is configured and it is not this host |
+| `4` | No fleet captain is configured |
+| `5` | Refused by the definition: none in the store (or no `fleet.repo`), a malformed one, over `max_hours`, or an `on` that would not move the deadline later |
+
+**The history.** The captain keeps one append-only file,
+`<loom dir>/fleet-burst/<OWNER>/<REPO>/history.jsonl` (`<loom dir>` is
+`~/.loom`; `OWNER/REPO` is the fleet store, so every workspace of one fleet on
+the captain shares one interval). It is the only state: there is no second
+"current" file to drift from it. Each line is one JSON record:
+
+| Field | Meaning |
+|---|---|
+| `seq` | The record's place in the history, from 1 |
+| `event` | `started`, `extended`, `stopped`, `expired` or `refused` |
+| `at` | When it took effect, UTC. For `expired` this is the deadline |
+| `by`, `source`, `reason` | Who asked, through what (`manual`), and why. An expiry is `captain` / `deadline` / `deadline reached` |
+| `interval`, `started_at`, `until` | The interval concerned, its start and its deadline once the record is applied. On a refusal over a running burst, the deadline that stands |
+| `previous_until` | On `extended`: the deadline it replaced |
+| `requested_seconds` | On a start, an extension or a refused `on`: the length asked for |
+| `refusal` | On `refused`: `no_definition`, `invalid_definition`, `over_maximum`, `not_later` or `invalid_length` |
+| `recorded_at` | On `expired`: when the captain wrote it down |
+
+Every `on` the captain decides is recorded, refusals included; an `off` with
+nothing running, and a `status`, record nothing. The **expiry record** is
+written once, by whichever burst command next reads the ledger at or after the
+deadline (under the ledger lock, after re-reading, so two readers cannot both
+write it). Until then the interval is already over — the record is
+bookkeeping, not the switch. A line cut short by a crash is skipped with a
+warning; skipping can only shorten what the history claims.
+
+**Telemetry.** Each record is also exported as one `loom.burst` span
+([`telemetry-schema.md`](telemetry-schema.md)), as is an `on` or `off` the
+captain gate refused (`not_captain` / `no_captain`), which has no history to
+go to. The CLI is a one-shot process: spans are queued under the workspace's
+`.loom/logs/burst-ops-queue.*.jsonl` and flushed once, for at most ten
+seconds; what does not flush is sent by the next burst command.
 
 ### Role-runner host roster (#6704, phases A and B)
 
