@@ -179,5 +179,5 @@ done &
 
 TAIL_PID=$!
 
-# Wait for Ctrl+C
-wait $TAIL_PID || true
+# An intentional stop exits through cleanup. Return the monitor's status otherwise.
+wait "$TAIL_PID"

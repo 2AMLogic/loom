@@ -1,0 +1,68 @@
+name: macOS shell regressions
+
+# Run the changed regression suites at the PR head. They can also be run on
+# demand for a script-only change without adding a native macOS build to
+# every shell syntax check.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/macos-shell-regressions.yml'
+      - 'defaults/scripts/tests/test-check-shutdown.sh'
+      - 'defaults/scripts/tests/test-strict-mode-entry-points.sh'
+      - 'defaults/scripts/tests/test-claude-wrapper-retry.sh'
+      - 'defaults/scripts/tests/test-safe-stash-pop.sh'
+      - 'defaults/scripts/tests/test-check-defaults-version-bump.sh'
+      - 'defaults/scripts/tests/test-cleanup-branches-pr-review-branch.sh'
+      - 'defaults/scripts/tests/test-spawn-codex.sh'
+      - 'tests/install/test-main-worktree-resolution.sh'
+
+permissions:
+  contents: read
+
+jobs:
+  shell-runtime:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Prepare Homebrew Bash and suite fixtures
+        run: |
+          brew list bash >/dev/null 2>&1 || brew install bash
+          brew list coreutils >/dev/null 2>&1 || brew install coreutils
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+          if ! command -v timeout >/dev/null; then
+            mkdir -p "$RUNNER_TEMP/suite-bin"
+            ln -s "$(brew --prefix coreutils)/libexec/gnubin/timeout" "$RUNNER_TEMP/suite-bin/timeout"
+            echo "$RUNNER_TEMP/suite-bin" >> "$GITHUB_PATH"
+          fi
+          git config --global user.email "ci@loom.test"
+          git config --global user.name "Loom CI"
+      - name: Run shell-only suites
+        run: |
+          git rev-parse HEAD
+          bash --version
+          /bin/bash --version
+          bash -c '((BASH_VERSINFO[0] >= 4))'
+          rc=0
+          LOOM_PROJECT_ROOT="$GITHUB_WORKSPACE" bash defaults/scripts/tests/test-check-shutdown.sh || rc=1
+          for suite in defaults/scripts/tests/test-{strict-mode-entry-points,claude-wrapper-retry,safe-stash-pop,check-defaults-version-bump}.sh \
+                       tests/install/test-main-worktree-resolution.sh; do
+            bash "$suite" || rc=1
+          done
+          exit "$rc"
+      - name: Build the daemon for native shell suites
+        if: ${{ !cancelled() }}
+        id: daemon
+        run: cargo build --locked -p loom-daemon --bin loom-daemon
+      - name: Run branch cleanup suite
+        if: ${{ !cancelled() && steps.daemon.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-cleanup-branches-pr-review-branch.sh
+      - name: Run Codex adapter suite
+        if: ${{ !cancelled() && steps.daemon.outcome == 'success' }}
+        run: bash defaults/scripts/tests/test-spawn-codex.sh

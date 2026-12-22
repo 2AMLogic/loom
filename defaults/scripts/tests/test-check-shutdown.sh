@@ -34,6 +34,9 @@
 
 set -euo pipefail
 
+# Each invocation must discover its fixture from the working directory.
+unset LOOM_PROJECT_ROOT
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPTS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 

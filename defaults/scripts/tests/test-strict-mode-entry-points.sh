@@ -20,9 +20,9 @@
 #   2. None of them pipes a producer into an early-exiting grep
 #      (-q, -m or -L): the SC2337 shape.
 #   3. worktree.sh's optional-flag arrays keep the bash 3.2 safe expansion.
-#
-# Static by design (grep-based): the behaviour itself is covered by each
-# script's own suite. Exit code 0 = all tests pass, 1 = failures.
+#   4. worktree.sh and cleanup-branches.sh with no arguments, through their
+#      actual shebangs (check-shutdown.sh has its own no-argument suite).
+#   5. A failure while reading a log line reaches dev-daemon.sh's caller.
 #
 # Usage:
 #   ./.loom/scripts/tests/test-strict-mode-entry-points.sh
@@ -65,6 +65,34 @@ assert_no_grep "(^|[[:space:]])\"\\$\{(${OPTIONAL_FLAG_ARRAYS})\[@\]\}\"" "$SCRI
     "worktree.sh never expands an optional-flag array unguarded (bash 3.2 + nounset, #17626)"
 assert_grep "\\$\{(${OPTIONAL_FLAG_ARRAYS})\[@\]\+\"\\$\{(${OPTIONAL_FLAG_ARRAYS})\[@\]\}\"\}" "$SCRIPTS_DIR/worktree.sh" \
     "worktree.sh passes its optional flags through the bash 3.2 safe expansion"
+
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/loom-strict-mode.XXXXXX")"
+trap 'rm -rf "$scratch"' EXIT
+git init -q -b main "$scratch/repo"
+cd "$scratch/repo"
+output="$("$SCRIPTS_DIR/worktree.sh")"
+assert_contains "$output" "Loom Worktree Helper" "worktree.sh with no arguments prints help"
+output="$("$SCRIPTS_DIR/cleanup-branches.sh")"
+assert_contains "$output" "No feature branches found" "cleanup-branches.sh accepts an empty repository"
+
+# Exercise the monitor with a finite log and no running daemon. The startup
+# clock read succeeds. The next read, inside the background reader, fails.
+mkdir -p scripts bin .loom
+printf '#!/bin/sh\nexit 0\n' > scripts/clean-tmux.sh
+printf '#!/bin/sh\necho "$$" > .loom/.daemon.pid\n' > scripts/start-daemon.sh
+printf '#!/bin/sh\necho "monitor fixture"\n' > bin/tail
+cat > bin/date <<'STUB'
+#!/bin/sh
+if [ -f clock-started ]; then
+    exit 42
+fi
+touch clock-started
+echo 100
+STUB
+chmod +x scripts/*.sh bin/*
+rc=0
+TERM=xterm PATH="$PWD/bin:$PATH" "$REPO_ROOT/scripts/dev-daemon.sh" > "$scratch/monitor.log" 2>&1 || rc=$?
+assert_eq "42" "$rc" "dev-daemon.sh propagates the log reader's failure"
 
 echo
 echo "────────────────────────────────"
