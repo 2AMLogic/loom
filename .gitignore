@@ -188,7 +188,12 @@ Thumbs.db
 # Consumer repos keep `.claude/commands/loom/` TRACKED (real files, not a
 # symlink), so it must NOT be added to the daemon's `update_gitignore` list in
 # loom-daemon/src/init/post_init.rs.
-.claude/commands
+# Exception: `.claude/commands/repo` is Repo Skills' linked-mode symlink into
+# this machine's link root (`install.sh --link`), which is meant to be
+# committed. The rule ignores the directory's CONTENTS rather than the
+# directory so that one name can be re-included; `loom/` stays ignored.
+.claude/commands/*
+!.claude/commands/repo
 
 # Co-install hygiene (issue #3578, sibling of #3565):
 # Loom ships no skills of its own (`defaults/.claude/skills/` does not exist),
@@ -201,7 +206,10 @@ Thumbs.db
 # loom-daemon/src/init/post_init.rs, so consumer repos keep any skills they author TRACKED.
 # If loom ever ships its own skills, materialize/dogfood them like
 # `.claude/commands/loom/` (out of scope here).
-.claude/skills
+# Exception: `.claude/skills/repo`, the Repo Skills linked-mode symlink (see
+# `.claude/commands/repo` above). Everything else here stays ignored.
+.claude/skills/*
+!.claude/skills/repo
 
 # Co-install hygiene, sibling of `.claude/skills` above:
 # `/repo:handoff` (Repo Skills, a co-installed foreign tool) writes
