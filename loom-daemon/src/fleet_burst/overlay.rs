@@ -60,7 +60,7 @@ use tokio::sync::watch;
 use crate::config_resolver::resolve_without_burst;
 use crate::fleet_dispatch::worker::{endpoint, endpoint_in};
 use crate::fleet_store::burst::{validate_overlay, MAX_BURST_LENGTH};
-use crate::fleet_store::resolve_location;
+use crate::fleet_store::{resolve_location, StoreLocation};
 
 /// What the captain said about the burst, as it rides each of its answers
 /// (#17558): which interval, until when, and the store's `burst.overlay`.
@@ -180,15 +180,53 @@ pub fn current_for(root: &Path) -> Option<Arc<BurstState>> {
         return None;
     }
     if root != active.dispatch_root {
-        // A workspace with its own fleet store belongs to that fleet. An
-        // unbound workspace participates through the daemon's dispatch config.
-        let env = |key: &str| std::env::var(key).ok();
-        let workspace = resolve_location(&resolve_without_burst(root), &env).ok()?;
-        if workspace.is_some() && workspace != resolve_location(&host_config, &env).ok()? {
+        let host = declared_fleet(&host_config);
+        let workspace = declared_fleet(&resolve_without_burst(root));
+        if !burst_covers(&host, &workspace) {
             return None;
         }
     }
     Some(Arc::clone(&active.state))
+}
+
+/// The fleet store a workspace's own config tiers declare (`fleet.repo` /
+/// `fleet.ref`), from those tiers alone (#17558).
+///
+/// The process environment is deliberately not consulted: `LOOM_FLEET_REPO`
+/// is exported to the daemon's supervisor (and so to everything it spawns) on
+/// fleet hosts, and it would stamp one store onto every workspace on the host,
+/// erasing the very difference the burst scope is meant to see. The resolution
+/// is the baseline one ([`resolve_without_burst`]), validated against every
+/// tier file's stamp, so an edit to a tier is seen on the next read.
+fn declared_fleet(config: &Value) -> anyhow::Result<Option<StoreLocation>> {
+    resolve_location(config, &|_| None)
+}
+
+/// Whether a burst the captain confirmed for the daemon's dispatch root also
+/// covers another workspace on the same host (#17558). Pure: decided from the
+/// two declared fleet identities alone ([`declared_fleet`]), so it answers the
+/// same on CI, on a fleet worker and on a workstation.
+///
+/// - The workspace declares a store: covered only when the dispatch root
+///   declares a valid store and it is the same `OWNER/REPO` at the same ref.
+///   A second fleet on the same host keeps its baseline, and so does any
+///   workspace when the dispatch root's own identity is absent or unusable.
+/// - The workspace's declaration is unusable (not `OWNER/REPO`, a bad ref):
+///   its fleet cannot be determined, so it gets no overlay.
+/// - The workspace declares no store: covered. Its claims are asked of this
+///   host's captain ([`crate::fleet_dispatch::worker::host_endpoint`] reads
+///   the dispatch root for every workspace), so its work is the dispatching
+///   fleet's work.
+#[must_use]
+pub(crate) fn burst_covers(
+    host: &anyhow::Result<Option<StoreLocation>>,
+    workspace: &anyhow::Result<Option<StoreLocation>>,
+) -> bool {
+    match workspace {
+        Err(_) => false,
+        Ok(None) => true,
+        Ok(Some(own)) => matches!(host, Ok(Some(host)) if host == own),
+    }
 }
 
 /// Discard a burst when the configured dispatch endpoint changes, even when

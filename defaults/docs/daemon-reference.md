@@ -8788,7 +8788,13 @@ workspace's `.loom-local/local.json`. The in-memory state is visible in
 the running daemon's logs. A one-shot config query shows the file tiers.
 Managed workspaces with their own fleet store use the overlay only when their
 store and ref match the dispatching host's. Workspaces without a store inherit
-the host's burst.
+the host's burst (their claims go to the same captain). Both identities are the
+`fleet.repo` / `fleet.ref` the workspaces' **config tiers** declare; the
+`LOOM_FLEET_REPO` / `LOOM_FLEET_REF` environment is not consulted for this
+check, since a fleet host exports it to every process and it would make every
+workspace look like the host's fleet. A workspace that declares a store gets no
+overlay when that declaration is unusable (not `OWNER/REPO`, a bad ref) or the
+dispatching host declares no usable store to match it.
 
 **The schedule (#17559).** With a `schedule` the captain starts and ends
 bursts from the store's calendar, so a fleet can run one or two bursts a week

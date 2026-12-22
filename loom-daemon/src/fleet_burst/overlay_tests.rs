@@ -58,26 +58,111 @@ fn an_answer_puts_the_overlay_in_force_and_one_without_it_ends_it() {
     assert!(!apply(root, None));
 }
 
-/// The daemon's dispatch tier covers unbound workspaces and workspaces
-/// declaring the same store, while a second fleet retains its own baseline.
+/// Write `fleet` as the host-local tier of the workspace at `root`.
+fn declare_fleet(root: &Path, fleet: &serde_json::Value) {
+    let local = root.join(crate::config_resolver::LOCAL_CONFIG_REL);
+    std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+    std::fs::write(local, json!({ "fleet": fleet }).to_string()).unwrap();
+}
+
+/// A workspace under `root` whose first resolution happens after its fleet
+/// declaration (if any) is written, so each state is read from a cold cache.
+fn managed(root: &Path, name: &str, fleet: Option<serde_json::Value>) -> std::path::PathBuf {
+    let dir = root.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    if let Some(fleet) = fleet {
+        declare_fleet(&dir, &fleet);
+    }
+    dir
+}
+
+/// What the overlay changes, as the workspace's effective config shows it.
+fn burst_visible(root: &Path) -> bool {
+    let effective = crate::config_resolver::resolve_effective_config(root);
+    crate::config_resolver::get_path(&effective, "autonomous.modelFallback.enabled")
+        == Some(&json!(true))
+}
+
+/// The dispatch root's burst covers the workspaces of the dispatching fleet,
+/// and only those (#17558), through the production scope check in
+/// `current_for`: an unbound workspace (dispatched by this host's captain)
+/// and one declaring the same store at the same ref are covered; a second
+/// fleet, the same store at another ref, and an unusable declaration keep
+/// their baseline. Each state is read cold, so "same fleet" and "no store"
+/// cannot pass for each other, and the edits at the end are read warm.
+///
+/// Hermetic: the machine tier (`LOOM_CONFIG_DEFAULTS_FILE`) is emptied, and the
+/// scope check reads no environment at all, so a fleet host's exported
+/// `LOOM_FLEET_REPO` (B4) cannot decide it.
 #[test]
+#[serial_test::serial(loom_config_env)]
 fn a_burst_only_applies_to_workspaces_of_the_dispatching_fleet() {
+    let _env =
+        crate::env_test_support::EnvGuard::set(crate::config_resolver::PRIVATE_DEFAULTS_ENV, "");
     let (root, _scope, _pin) = workspace();
-    let set_fleet = |root: &Path, repo: &str| {
-        let local = root.join(crate::config_resolver::LOCAL_CONFIG_REL);
-        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
-        std::fs::write(local, json!({"fleet":{"repo":repo}}).to_string()).unwrap();
+    let root = root.path();
+    declare_fleet(root, &json!({"repo": "example/first"}));
+    let unbound = managed(root, "unbound", None);
+    let same = managed(root, "same", Some(json!({"repo": "example/first", "ref": "main"})));
+    let other = managed(root, "other", Some(json!({"repo": "example/second"})));
+    let other_ref =
+        managed(root, "other-ref", Some(json!({"repo": "example/first", "ref": "next"})));
+    let unusable = managed(root, "unusable", Some(json!({"repo": "not a store"})));
+
+    for dir in [root, &*unbound, &*same, &*other, &*other_ref, &*unusable] {
+        assert!(!burst_visible(dir), "baseline before the burst: {}", dir.display());
+    }
+    apply(root, Some(state("i-1", start() + ChronoDuration::hours(1))));
+
+    assert!(current_for(root).is_some(), "the dispatch root is the burst's own");
+    assert!(current_for(&unbound).is_some(), "an unbound workspace is dispatched here");
+    assert!(current_for(&same).is_some(), "the same store at the same ref");
+    assert_eq!(current_for(&other), None, "a second fleet keeps its baseline");
+    assert_eq!(current_for(&other_ref), None, "the same store at another ref");
+    assert_eq!(current_for(&unusable), None, "an undeterminable fleet gets none");
+    for dir in [root, &*unbound, &*same] {
+        assert!(burst_visible(dir), "in force for {}", dir.display());
+    }
+    for dir in [&*other, &*other_ref, &*unusable] {
+        assert!(!burst_visible(dir), "baseline kept for {}", dir.display());
+    }
+
+    // Warm cache: pointing a covered workspace at the other fleet is seen on
+    // the next read, and so is pointing it back.
+    declare_fleet(&same, &json!({"repo": "example/second", "ref": "main"}));
+    assert_eq!(current_for(&same), None);
+    assert!(!burst_visible(&same));
+    declare_fleet(&same, &json!({"repo": "example/first"}));
+    assert!(current_for(&same).is_some());
+    assert!(burst_visible(&same));
+    assert!(current_for(root).is_some(), "the first fleet retains the burst");
+}
+
+/// The scope rule itself, over every combination of declared identities.
+#[test]
+fn burst_scope_is_decided_by_the_two_declared_fleets_alone() {
+    let at = |repo: &str, reference: &str| {
+        anyhow::Ok(Some(crate::fleet_store::StoreLocation {
+            repo: repo.into(),
+            reference: reference.into(),
+        }))
     };
-    set_fleet(root.path(), "example/first");
-    let managed = root.path().join("managed");
-    std::fs::create_dir_all(&managed).unwrap();
-    apply(root.path(), Some(state("i-1", start() + ChronoDuration::hours(1))));
-    assert!(current_for(&managed).is_some());
-    set_fleet(&managed, "example/first");
-    assert!(current_for(&managed).is_some());
-    set_fleet(&managed, "example/second");
-    assert!(current_for(&managed).is_none());
-    assert!(current_for(root.path()).is_some(), "the first fleet retains the burst");
+    let unbound = || anyhow::Ok(None);
+    let unusable = || Err(anyhow::anyhow!("not OWNER/REPO"));
+
+    // An unbound workspace is covered whatever the dispatch root declares.
+    assert!(burst_covers(&at("a/b", "main"), &unbound()));
+    assert!(burst_covers(&unbound(), &unbound()));
+    assert!(burst_covers(&unusable(), &unbound()));
+    // A declared workspace needs the dispatch root's identical declaration.
+    assert!(burst_covers(&at("a/b", "main"), &at("a/b", "main")));
+    assert!(!burst_covers(&at("a/b", "main"), &at("a/c", "main")));
+    assert!(!burst_covers(&at("a/b", "main"), &at("a/b", "next")));
+    assert!(!burst_covers(&unbound(), &at("a/b", "main")));
+    assert!(!burst_covers(&unusable(), &at("a/b", "main")));
+    // An undeterminable workspace fleet is never covered.
+    assert!(!burst_covers(&at("a/b", "main"), &unusable()));
+    assert!(!burst_covers(&unbound(), &unusable()));
 }
 
 #[test]
