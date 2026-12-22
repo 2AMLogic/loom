@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-22T19:54:59Z (snapshot; compare against live labels)_
+_Generated: 2026-12-22T22:53:16Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -15,8 +15,6 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#17051**: fix(champion): record a reaped merge lease's own outcome; drop rm -f from the pin block *(held: champion merge-risk hold)*
 - **#17533**: feat(merge-pr): port the review-signal guards to one Rust orchestrator *(held: champion merge-risk hold)*
 - **#17567**: Finish retiring daemon-spawned /loom:sweep (#11911) *(held: champion merge-risk hold)*
-- **#17607**: feat(guard): sample completed shadow evaluations and record deadline exits *(held: champion critical-file hold)*
-- **#17648**: fix(shell): race-free early-exit greps under pipefail; strict mode in nine entry points *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -56,6 +54,8 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#17548**: One shared host budget for step dispatch and the role runner *(held)*
 - **#17556**: Captain-managed burst mode: a time-boxed config overlay switched at runtime, with a real expiry *(held)*
 - **#17573**: Fleet-wide budget and backoff for GitHub content creation: a write burst blocked the writer App and stopped all dispatch *(held)*
+- **#17651**: seat-reclaim: removing a merged worktree deletes Git repositories nested in ignored folders
+- **#17654**: worktree-reaper: by-name target/ cleanup ignores Git repositories nested inside it
 
 ## Ready
 
@@ -93,13 +93,19 @@ Issues currently being built (`loom:building`).
 - **#17568**: Guard shadow: record the evaluated-call population so the #17242 parse-rate and latency gates can be measured
 - **#17616**: Champion capped-PR pass never re-routes a held PR that is capped again after a spent Doctor grant
 - **#17626**: Fix early-exit grep pipelines under pipefail and enable strict mode where safe in nine scripts
+- **#17651**: seat-reclaim: removing a merged worktree deletes Git repositories nested in ignored folders
+- **#17653**: seat-reclaim: clone eviction does not recheck its time budget after inspecting a clone
+- **#17654**: worktree-reaper: by-name target/ cleanup ignores Git repositories nested inside it
+- **#17660**: Work finder dispatches Curator at Champion's hold digest once loom:blocked is removed (64 sweeps on #6877)
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#17075**: fix(guard): judge each mv source as a write target in confinement *(held)*
-- **#17637**: fix(champion): route a held PR again when it is capped after a spent Doctor grant *(held)*
+- **#17607**: feat(guard): sample completed shadow evaluations and record deadline exits *(held)*
+- **#17659**: worktree-reaper: keep a fixed-name build folder that holds a Git repository
+- **#17661**: fix(seat-reclaim): recheck the budget before a clone removal starts
 
 ## Approved (Awaiting Merge)
 
@@ -108,8 +114,6 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#17051**: fix(champion): record a reaped merge lease's own outcome; drop rm -f from the pin block — closes #17033 *(held: champion merge-risk hold)*
 - **#17533**: feat(merge-pr): port the review-signal guards to one Rust orchestrator *(held: champion merge-risk hold)*
 - **#17567**: Finish retiring daemon-spawned /loom:sweep (#11911) — closes #11911 *(held: champion merge-risk hold)*
-- **#17607**: feat(guard): sample completed shadow evaluations and record deadline exits — closes #17568 *(held: champion critical-file hold)*
-- **#17648**: fix(shell): race-free early-exit greps under pipefail; strict mode in nine entry points — closes #17626 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -240,6 +244,10 @@ Issues carrying `loom:curated`.
 - **#17577**: Route role agents' plain-gh reads off the writer credential *(curated)* *(held)*
 - **#17616**: Champion capped-PR pass never re-routes a held PR that is capped again after a spent Doctor grant *(curated)*
 - **#17626**: Fix early-exit grep pipelines under pipefail and enable strict mode where safe in nine scripts *(curated)*
+- **#17651**: seat-reclaim: removing a merged worktree deletes Git repositories nested in ignored folders *(curated)*
+- **#17653**: seat-reclaim: clone eviction does not recheck its time budget after inspecting a clone *(curated)*
+- **#17654**: worktree-reaper: by-name target/ cleanup ignores Git repositories nested inside it *(curated)*
+- **#17660**: Work finder dispatches Curator at Champion's hold digest once loom:blocked is removed (64 sweeps on #6877) *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -259,15 +267,15 @@ Issues carrying `loom:curated`.
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 5 |
+| Operator merge-risk holds | 3 |
 | Very important | 4 |
-| Important | 25 |
+| Important | 27 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 9 |
-| Held, no other bucket | 32 |
-| PRs awaiting review | 2 |
-| Approved PRs awaiting merge | 5 |
-| Curated | 125 |
+| In Progress (`loom:building`) | 13 |
+| Held, no other bucket | 35 |
+| PRs awaiting review | 4 |
+| Approved PRs awaiting merge | 3 |
+| Curated | 129 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->
