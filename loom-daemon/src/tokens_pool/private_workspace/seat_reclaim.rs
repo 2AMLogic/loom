@@ -407,8 +407,9 @@ pub struct SeatReclaimOutcome {
     /// The counts above are what it freed until then; whatever it had not
     /// reached is untouched and waits for the next turn or the periodic
     /// pass. So does a clone the budget ran out on while it was being
-    /// inspected (#17653): counted as scanned, neither removed nor
-    /// preserved. Never set by the periodic pass, which has no budget.
+    /// inspected or its bytes measured (#17653): counted as scanned,
+    /// neither removed nor preserved. Never set by the periodic pass, which
+    /// has no budget.
     #[serde(default)]
     pub budget_exhausted: bool,
 }
@@ -558,8 +559,8 @@ impl Budget {
     /// Whether the verb must stop starting removals: no budget was handed
     /// down, or the one that was is spent.
     fn exhausted(&self) -> bool {
-        // Test-only (#17653): a test scripts the read at which one budget
-        // turns to spent, which no sleep can place reliably between two.
+        // Test-only (#17653): a test scripts the step at which one budget
+        // turns to spent, which no sleep can place reliably.
         #[cfg(test)]
         if let Some(spent) = tests::scripted_budget_read(self) {
             return spent;
@@ -1446,19 +1447,31 @@ fn evict_idle_trees(
             }
             Ok(None) => {}
         }
+        // What the removal frees is measured here, not inside it: a
+        // recursive walk of the working tree or of the whole clone, the last
+        // read-only step and as slow as the clone is large.
+        let bytes = if remove_whole {
+            crate::fs_util::dir_size_bytes(&canonical).unwrap_or(0)
+        } else {
+            repository::working_tree_bytes(&entries)
+        };
+        #[cfg(test)]
+        tests::removal_measured(budget);
         // The budget bounds when a removal may start, and it was last read
-        // before this clone's working tree was listed and its Git state
-        // inspected, which can take longer than what was left (#17653). The
-        // clone is eligible and untouched: the next turn or the periodic
-        // pass takes it.
+        // before this clone was listed, its Git state inspected and its
+        // bytes measured, any of which can take longer than what was left
+        // (#17653). So it is read again here, with nothing between this read
+        // and the removal's first change — the eviction marker or the
+        // rename. Spent, the clone is eligible and untouched: the next turn
+        // or the periodic pass takes it.
         if budget.exhausted() {
             outcome.budget_exhausted = true;
             return;
         }
         if remove_whole {
-            remove_clone(&canonical, &clone.identity_record, &rel, outcome);
+            remove_clone(&canonical, &clone.identity_record, &rel, bytes, outcome);
         } else {
-            evict_tree(&canonical, &entries, &rel, outcome);
+            evict_tree(&canonical, &entries, &rel, bytes, outcome);
         }
     }
 }
@@ -1574,9 +1587,18 @@ fn recently_used_reason(
     None
 }
 
-fn evict_tree(canonical: &Path, entries: &[PathBuf], rel: &str, outcome: &mut SeatReclaimOutcome) {
+/// Evict an eligible clone's working tree and report it. `bytes` is what
+/// [`evict_idle_trees`] measured before it last read the budget: nothing
+/// here may read the clone before the eviction's first write (#17653).
+fn evict_tree(
+    canonical: &Path,
+    entries: &[PathBuf],
+    rel: &str,
+    bytes: u64,
+    outcome: &mut SeatReclaimOutcome,
+) {
     match repository::evict_working_tree(canonical, entries) {
-        Ok(bytes) => {
+        Ok(()) => {
             outcome.trees_removed += 1;
             outcome.tree_bytes += bytes;
             outcome.bytes += bytes;
@@ -1598,14 +1620,17 @@ fn evict_tree(canonical: &Path, entries: &[PathBuf], rel: &str, outcome: &mut Se
     }
 }
 
+/// Remove an eligible clone whole and report it. `bytes` as for
+/// [`evict_tree`]: measured by the caller, before its last budget read.
 fn remove_clone(
     canonical: &Path,
     identity_record: &Path,
     rel: &str,
+    bytes: u64,
     outcome: &mut SeatReclaimOutcome,
 ) {
     match repository::remove_idle_clone(canonical, identity_record) {
-        Ok(bytes) => {
+        Ok(()) => {
             outcome.clones_removed += 1;
             outcome.clone_bytes += bytes;
             outcome.bytes += bytes;
@@ -8863,40 +8888,46 @@ mod tests {
     }
 
     thread_local! {
-        /// The one budget whose reads this thread scripts, named by its
-        /// deadline, and how many more of them answer "not spent".
+        /// The one budget this thread scripts, named by its deadline, and
+        /// how many more removals have their bytes measured before it reads
+        /// as spent.
         static SCRIPTED_BUDGET: std::cell::Cell<Option<(Instant, usize)>> =
             const { std::cell::Cell::new(None) };
     }
 
     /// What [`Budget::exhausted`] answers for the budget
-    /// [`spent_after_reads`] made, whatever the clock says; `None` for
+    /// [`spent_while_measuring`] made, whatever the clock says; `None` for
     /// every other budget, which the clock decides.
     pub(super) fn scripted_budget_read(budget: &Budget) -> Option<bool> {
-        let (deadline, left) = SCRIPTED_BUDGET.get()?;
-        if budget.0 != Some(deadline) {
-            return None;
+        let (deadline, measurements_left) = SCRIPTED_BUDGET.get()?;
+        (budget.0 == Some(deadline)).then_some(measurements_left == 0)
+    }
+
+    /// [`evict_idle_trees`] has finished measuring one more removal under
+    /// `budget`: one measurement closer to spent, when it is the scripted
+    /// budget.
+    pub(super) fn removal_measured(budget: &Budget) {
+        if let Some((deadline, left)) = SCRIPTED_BUDGET
+            .get()
+            .filter(|(deadline, _)| budget.0 == Some(*deadline))
+        {
+            SCRIPTED_BUDGET.set(Some((deadline, left.saturating_sub(1))));
         }
-        SCRIPTED_BUDGET.set(Some((deadline, left.saturating_sub(1))));
-        Some(left == 0)
     }
 
-    /// A budget [`Budget::exhausted`] reads as available `reads` times and
-    /// as spent from then on. Its own deadline is an hour away, so only the
-    /// script ever spends it.
-    fn spent_after_reads(reads: usize) -> Budget {
+    /// A budget that runs out while the bytes of the `nth` eligible
+    /// additional clone (from 1) are measured: the last thing
+    /// [`evict_idle_trees`] does to a clone before it starts removing it,
+    /// after the listing and the Git inspection. Every read answers "not
+    /// spent" until that measurement has run and "spent" from then on,
+    /// however many reads the pass makes and wherever it makes them — so a
+    /// pass that reads the budget anywhere earlier and not again goes on to
+    /// remove the clone. Its own deadline is an hour away: only the script
+    /// ever spends it.
+    fn spent_while_measuring(nth: usize) -> Budget {
         let budget = Budget::parse(Some("3600000"));
-        SCRIPTED_BUDGET.set(Some((budget.0.unwrap(), reads)));
+        SCRIPTED_BUDGET.set(Some((budget.0.unwrap(), nth)));
         budget
-    }
-
-    /// A budget that runs out while the `nth` eligible additional clone
-    /// (from 1) is being inspected. [`evict_idle_trees`] reads it once on
-    /// entry and then, for each eligible clone, once before inspecting it
-    /// and once before removing any of it — so the `nth` inspection begins
-    /// on the last read that still answers "not spent".
-    fn spent_while_inspecting(nth: usize) -> Budget {
-        spent_after_reads(2 * nth)
     }
 
     /// One pass at the default windows whose clone eviction alone runs under
@@ -8938,10 +8969,11 @@ mod tests {
         .unwrap()
     }
 
-    /// #17653: the budget bounds when a removal may start, so a clone found
-    /// eligible only after the budget ran out during its inspection keeps
-    /// its working tree — the pass stops there and says so — and the pass
-    /// with no budget evicts the same clone as it always did.
+    /// #17653: the budget bounds when a removal may start, so a clone whose
+    /// budget ran out during its inspection — here at its very end, while
+    /// the bytes the eviction would free are measured — keeps its working
+    /// tree. The pass stops there and says so, and the pass with no budget
+    /// evicts the same clone as it always did.
     #[test]
     fn a_budget_spent_while_a_clone_is_inspected_starts_no_tree_eviction() {
         let _fork = super::super::tests::fork_guard();
@@ -8951,7 +8983,7 @@ mod tests {
         // Day 10: past the 7d tree window.
         set_mtime(&record, now - Duration::days(10));
 
-        let stopped = evict_clones_under(&volume, now, &spent_while_inspecting(1));
+        let stopped = evict_clones_under(&volume, now, &spent_while_measuring(1));
         assert!(stopped.budget_exhausted, "{stopped:?}");
         assert_eq!(stopped.trees_scanned, 1, "the inspection began inside the budget: {stopped:?}");
         assert_eq!(stopped.trees_removed, 0, "{stopped:?}");
@@ -8973,9 +9005,9 @@ mod tests {
     }
 
     /// #17653: the same for the second window — an already-evicted clone
-    /// found removable only after the budget ran out during its inspection
-    /// stays whole, `.git` and identity record included, and the pass with
-    /// no budget removes it as it always did.
+    /// whose budget ran out while the bytes its removal would free were
+    /// measured stays whole, `.git` and identity record included, and the
+    /// pass with no budget removes it as it always did.
     #[test]
     fn a_budget_spent_while_an_evicted_clone_is_inspected_starts_no_clone_removal() {
         let _fork = super::super::tests::fork_guard();
@@ -8990,7 +9022,7 @@ mod tests {
         // Day 31: past the 30d clone window.
         set_mtime(&record, now - Duration::days(31));
 
-        let stopped = evict_clones_under(&volume, now, &spent_while_inspecting(1));
+        let stopped = evict_clones_under(&volume, now, &spent_while_measuring(1));
         assert!(stopped.budget_exhausted, "{stopped:?}");
         assert_eq!(
             stopped.clones_scanned, 1,
@@ -9031,7 +9063,7 @@ mod tests {
             })
             .collect();
 
-        let stopped = evict_clones_under(&volume, now, &spent_while_inspecting(2));
+        let stopped = evict_clones_under(&volume, now, &spent_while_measuring(2));
         assert!(stopped.budget_exhausted, "{stopped:?}");
         assert_eq!(stopped.trees_scanned, 2, "both inspections began: {stopped:?}");
         assert_eq!(stopped.trees_removed, 1, "{stopped:?}");

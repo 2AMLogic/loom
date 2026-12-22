@@ -2708,9 +2708,10 @@ pub(super) const REMOVING_PREFIX: &str = ".removing-";
 ///    outside every enumeration and the next pass finishes it through
 ///    `sweep_abandoned_removals`.
 ///
-/// Returns the bytes the whole clone held, measured before the rename.
-pub(super) fn remove_idle_clone(clone: &Path, record: &Path) -> std::io::Result<u64> {
-    let bytes = crate::fs_util::dir_size_bytes(clone).unwrap_or(0);
+/// Nothing here reads the clone before the rename: the caller measures what
+/// the removal frees and reads its budget before it calls, so no walk of the
+/// clone separates that read from the first change (#17653).
+pub(super) fn remove_idle_clone(clone: &Path, record: &Path) -> std::io::Result<()> {
     let parent = clone.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "clone path has no parent directory")
     })?;
@@ -2724,8 +2725,7 @@ pub(super) fn remove_idle_clone(clone: &Path, record: &Path) -> std::io::Result<
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    std::fs::remove_dir_all(&removing)?;
-    Ok(bytes)
+    std::fs::remove_dir_all(&removing)
 }
 
 /// Finish a whole-clone removal an earlier pass left behind (#16145): delete
@@ -2776,11 +2776,11 @@ pub(super) fn sweep_abandoned_removals(
 /// (#16005). Writes [`TREE_EVICTED_MARKER`] first so an interrupted removal is
 /// recovered cleanly by the next `seat-reclaim` or `prepare` pass rather than
 /// misclassified as uncommitted deletions. Never follows symlinks.
-pub(super) fn evict_working_tree(repo: &Path, entries: &[PathBuf]) -> std::io::Result<u64> {
-    let bytes: u64 = entries
-        .iter()
-        .map(|p| crate::fs_util::tree_size_bytes(p))
-        .fold(0u64, u64::saturating_add);
+///
+/// The marker write is the first thing it does: what the eviction frees is
+/// [`working_tree_bytes`], which the caller measures before it reads its
+/// budget and calls (#17653).
+pub(super) fn evict_working_tree(repo: &Path, entries: &[PathBuf]) -> std::io::Result<()> {
     crate::fs_util::write_atomic(
         &repo.join(TREE_EVICTED_MARKER),
         b"1\n",
@@ -2798,7 +2798,17 @@ pub(super) fn evict_working_tree(repo: &Path, entries: &[PathBuf]) -> std::io::R
         };
         res?;
     }
-    Ok(bytes)
+    Ok(())
+}
+
+/// The bytes [`evict_working_tree`] frees for `entries`: a recursive walk of
+/// each, never following symlinks. Read-only, and as slow as the working
+/// tree is large.
+pub(super) fn working_tree_bytes(entries: &[PathBuf]) -> u64 {
+    entries
+        .iter()
+        .map(|p| crate::fs_util::tree_size_bytes(p))
+        .fold(0u64, u64::saturating_add)
 }
 
 fn clone_state(path: &Path) -> Result<CloneState> {
