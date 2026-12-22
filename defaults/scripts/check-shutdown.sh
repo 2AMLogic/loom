@@ -21,7 +21,7 @@
 # the global `.loom/stop-shepherds` file and the per-issue `loom:abort`
 # label -- both of which remain part of the current label/signal taxonomy.
 
-set -e
+set -euo pipefail
 
 # Usage record (#17622): this is an operator-manual tool with no in-repo
 # caller, so each run leaves one line in a host-local journal through
@@ -52,13 +52,13 @@ REPO_ROOT="$(_find_repo_root 2>/dev/null || echo "$PWD")"
 # Handle worktrees - find the main workspace
 if [ -f "$REPO_ROOT/.git" ]; then
     # We're in a worktree, find main workspace
-    MAIN_WORKSPACE="$(git -C "$REPO_ROOT" worktree list | head -1 | awk '{print $1}')"
+    MAIN_WORKSPACE="$(git -C "$REPO_ROOT" worktree list | head -1 | awk '{print $1}' || true)"
 else
     MAIN_WORKSPACE="$REPO_ROOT"
 fi
 
 LOOM_DIR="$MAIN_WORKSPACE/.loom"
-ISSUE_NUMBER="$1"
+ISSUE_NUMBER="${1:-}"
 
 # Check for global shutdown signal
 if [ -f "$LOOM_DIR/stop-shepherds" ]; then
@@ -69,7 +69,7 @@ fi
 # Check for issue-specific abort (if issue number provided)
 if [ -n "$ISSUE_NUMBER" ]; then
     LABELS=$($FORGE issue view "$ISSUE_NUMBER" --json labels --jq '.labels[].name' 2>/dev/null || echo "")
-    if echo "$LABELS" | grep -q "loom:abort"; then
+    if grep -q "loom:abort" <<< "$LABELS"; then
         echo "SHUTDOWN:abort:$ISSUE_NUMBER"
         exit 0
     fi

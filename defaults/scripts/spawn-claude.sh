@@ -1330,7 +1330,7 @@ if [[ -z "${LOOM_SPAWN_NO_EXPORT:-}" && -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]]; th
     # must intervene (e.g. `loom-daemon tokens unblock <name>`). Capability-probed
     # (issue #4228) so a daemon binary mid-roll that predates `--auto-unpin`
     # degrades to plain selection instead of a hard argument-parse failure.
-    if "$_daemon_bin" tokens select --help 2>&1 | grep -q -- '--auto-unpin'; then
+    if _select_help="$("$_daemon_bin" tokens select --help 2>&1)" && grep -q -- '--auto-unpin' <<< "$_select_help"; then
         _select_args+=(--auto-unpin)
     fi
     # Per-model-class selection (issue #8058): an account that hit its Opus
@@ -1355,7 +1355,7 @@ if [[ -z "${LOOM_SPAWN_NO_EXPORT:-}" && -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]]; th
     # capability-degraded like --auto-unpin / --model: a binary that predates
     # the flag would silently draw another account, so refuse instead.
     if [[ -n "${LOOM_RESUME_ACCOUNT:-}" ]]; then
-        if ! "$_daemon_bin" tokens select --help 2>&1 | grep -q -- '--pin-account'; then
+        if ! { _select_help="$("$_daemon_bin" tokens select --help 2>&1)" && grep -q -- '--pin-account' <<< "$_select_help"; }; then
             log_error "spawn-claude: resuming in account '$LOOM_RESUME_ACCOUNT' needs a loom-daemon whose 'tokens select' supports --pin-account (#14981); $_daemon_bin does not."
             exit 78  # EX_CONFIG
         fi
@@ -1731,7 +1731,8 @@ if [[ "$_loom_print_mode" == "true" ]]; then
             done
             if [[ "$_loom_skip_excl_dyn" == "false" ]] \
                 && command -v claude >/dev/null 2>&1 \
-                && claude --help 2>&1 | grep -q -- '--exclude-dynamic-system-prompt-sections'; then
+                && _claude_help="$(claude --help 2>&1)" \
+                && grep -q -- '--exclude-dynamic-system-prompt-sections' <<< "$_claude_help"; then
                 PASSTHROUGH_ARGS+=(--exclude-dynamic-system-prompt-sections)
             fi
             unset _loom_skip_excl_dyn

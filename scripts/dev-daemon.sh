@@ -2,7 +2,7 @@
 # Interactive daemon development mode
 # Starts daemon in background and monitors its activity
 
-set -e
+set -euo pipefail
 
 DAEMON_PID_FILE=".loom/.daemon.pid"
 DAEMON_LOG_FILE=".loom/.daemon.log"
@@ -69,7 +69,9 @@ echo ""
 # Function to get connection count
 get_connection_count() {
   # Count number of connections to the socket
-  lsof "$DAEMON_SOCKET" 2>/dev/null | grep -v COMMAND | wc -l | tr -d ' ' || echo "0"
+  local count
+  count="$(lsof "$DAEMON_SOCKET" 2>/dev/null | grep -v COMMAND | wc -l | tr -d ' ')" || count=0
+  echo "$count"
 }
 
 # Function to get terminal count from logs
@@ -80,13 +82,17 @@ get_terminal_count() {
 # Function to count recent errors
 get_recent_errors() {
   # Count ERROR lines in last 50 lines
-  tail -50 "$DAEMON_LOG_FILE" 2>/dev/null | grep -c "ERROR" || echo "0"
+  local count
+  count="$(tail -50 "$DAEMON_LOG_FILE" 2>/dev/null | grep -c "ERROR")" || count=0
+  echo "$count"
 }
 
 # Function to count recent warnings
 get_recent_warnings() {
   # Count WARN lines in last 50 lines
-  tail -50 "$DAEMON_LOG_FILE" 2>/dev/null | grep -c "WARN" || echo "0"
+  local count
+  count="$(tail -50 "$DAEMON_LOG_FILE" 2>/dev/null | grep -c "WARN")" || count=0
+  echo "$count"
 }
 
 # Show status bar
@@ -149,21 +155,21 @@ tail -f "$DAEMON_LOG_FILE" 2>/dev/null | while IFS= read -r line; do
   fi
 
   # Color code the log lines
-  if echo "$line" | grep -q "ERROR"; then
+  if grep -q "ERROR" <<< "$line"; then
     echo -e "${RED}${line}${NC}"
-  elif echo "$line" | grep -q "WARN"; then
+  elif grep -q "WARN" <<< "$line"; then
     echo -e "${YELLOW}${line}${NC}"
-  elif echo "$line" | grep -q "INFO.*Restored.*terminals"; then
+  elif grep -q "INFO.*Restored.*terminals" <<< "$line"; then
     echo -e "${GREEN}${line}${NC}"
-  elif echo "$line" | grep -q "INFO.*listening"; then
+  elif grep -q "INFO.*listening" <<< "$line"; then
     echo -e "${GREEN}${line}${NC}"
-  elif echo "$line" | grep -q "Client connected\|New client"; then
+  elif grep -q "Client connected\|New client" <<< "$line"; then
     echo -e "${CYAN}${line}${NC}"
-  elif echo "$line" | grep -q "Client disconnected"; then
+  elif grep -q "Client disconnected" <<< "$line"; then
     echo -e "${GRAY}${line}${NC}"
-  elif echo "$line" | grep -q "CreateTerminal\|DestroyTerminal"; then
+  elif grep -q "CreateTerminal\|DestroyTerminal" <<< "$line"; then
     echo -e "${BLUE}${line}${NC}"
-  elif echo "$line" | grep -q "SendInput"; then
+  elif grep -q "SendInput" <<< "$line"; then
     # Per-request traffic: show in gray
     echo -e "${GRAY}${line}${NC}"
   else
@@ -174,4 +180,4 @@ done &
 TAIL_PID=$!
 
 # Wait for Ctrl+C
-wait $TAIL_PID
+wait $TAIL_PID || true

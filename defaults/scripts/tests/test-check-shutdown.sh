@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# test-check-shutdown.sh — Tests for check-shutdown.sh (#17626)
+#
+# check-shutdown.sh is an operator-manual tool with a two-value contract:
+# exit 0 and print the signal when one is present, exit 1 and print nothing
+# when none is. It runs under `set -euo pipefail`, and its shebang is
+# `#!/bin/bash`, which selects stock bash 3.2 on macOS, so the no-argument and
+# no-signal paths are exercised through that shebang (the script is exec'd,
+# never `bash script`).
+#
+# Coverage:
+#   1. Strict mode is enabled, and no `... | grep -q` producer pipe remains
+#      (an early-exiting grep under pipefail SIGPIPEs its producer, #17626).
+#   2. No argument, no signal: exit 1, silent.
+#   3. No argument, global stop marker: "SHUTDOWN:global", exit 0.
+#   4. With an issue argument the global marker still wins.
+#   5. Issue argument, loom:abort label: "SHUTDOWN:abort:<N>", exit 0.
+#   6. Issue argument, no loom:abort label: exit 1, silent.
+#   7. The same paths with the usage-record helper (#17622) installed, so its
+#      block really runs under strict mode: one record per run, and a recorder
+#      that fails changes neither the output nor the exit code.
+#
+# Hermetic: a throwaway git repo carrying two install shapes of the script (a
+# partial one with only lib/repo-root.sh, and a full one with the usage-record
+# helper too), plus a stub `loom-daemon` whose `forge` passthrough is a stub
+# `gh` and whose `script-invocation record` is a log line. No network, no live
+# forge, and never the host's installed daemon (the stub is pinned through
+# LOOM_DAEMON_SELF_BIN, the first tier every resolver honours).
+#
+# Usage:
+#   ./.loom/scripts/tests/test-check-shutdown.sh
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPTS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+SHUTDOWN_SH="$SCRIPTS_DIR/check-shutdown.sh"
+
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
+
+[[ -r "$SHUTDOWN_SH" ]] || { echo "FATAL: $SHUTDOWN_SH not readable" >&2; exit 2; }
+
+# --- 1. Static pins -----------------------------------------------------------
+assert_grep '^set -euo pipefail$' "$SHUTDOWN_SH" \
+    "check-shutdown.sh enables errexit, nounset and pipefail"
+assert_no_grep '\|[[:space:]]*grep[[:space:]][^|]*-[a-zA-Z]*q' "$SHUTDOWN_SH" \
+    "no pipeline feeds an early-exiting grep -q (the pipefail SIGPIPE race, #17626)"
+assert_no_grep '^ISSUE_NUMBER="\$1"$' "$SHUTDOWN_SH" \
+    "the optional issue argument is read with a default, so nounset cannot abort a no-argument run"
+
+# --- Fixture -----------------------------------------------------------------
+TMP="$(mktemp -d /tmp/loom-check-shutdown.XXXXXX)"
+trap 'rm -rf "$TMP"' EXIT
+
+git init -q -b main "$TMP/proj"
+git -C "$TMP/proj" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+mkdir -p "$TMP/proj/.loom/scripts/lib" "$TMP/bin"
+
+# Install shape 1 (partial): the script and only the root resolver, as a
+# stale or stripped install has it. The usage-record helper is absent there.
+cp "$SHUTDOWN_SH" "$TMP/proj/.loom/scripts/check-shutdown.sh"
+cp "$SCRIPTS_DIR/lib/repo-root.sh" "$TMP/proj/.loom/scripts/lib/repo-root.sh"
+
+# Install shape 2 (full): the same script with the usage-record helper (#17622)
+# beside it, so its block is sourced and really runs under strict mode.
+mkdir -p "$TMP/proj/.loom-full/scripts/lib"
+for lib in repo-root.sh script-helper.sh locate-daemon-bin.sh; do
+    [[ -r "$SCRIPTS_DIR/lib/$lib" ]] || { echo "FATAL: $SCRIPTS_DIR/lib/$lib not readable" >&2; exit 2; }
+done
+cp "$SHUTDOWN_SH" "$TMP/proj/.loom-full/scripts/check-shutdown.sh"
+cp "$SCRIPTS_DIR/lib/repo-root.sh" "$SCRIPTS_DIR/lib/script-helper.sh" \
+   "$SCRIPTS_DIR/lib/locate-daemon-bin.sh" "$TMP/proj/.loom-full/scripts/lib/"
+
+# `loom-daemon forge` is a passthrough to `gh` on GitHub; the stub mirrors that.
+cat > "$TMP/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$GH_STUB_LABELS"
+STUB
+# `script-invocation record` appends to a log and answers RECORD_STUB_RC, so the
+# best-effort contract is driven with a recorder that succeeds and one that fails.
+cat > "$TMP/bin/loom-daemon" <<'STUB'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "script-invocation" && "${2:-}" == "record" ]]; then
+    [[ -n "${RECORD_LOG:-}" ]] && printf '%s\n' "$*" >> "$RECORD_LOG"
+    [[ "${RECORD_STUB_NOISE:-}" == "1" ]] && echo "journal unwritable" >&2
+    exit "${RECORD_STUB_RC:-0}"
+fi
+[[ "${1:-}" == "forge" ]] || { echo "unexpected loom-daemon invocation: $*" >&2; exit 1; }
+shift
+exec "$GH_STUB" "$@"
+STUB
+chmod +x "$TMP/bin/gh" "$TMP/bin/loom-daemon"
+
+RECORD_LOG_PATH="$TMP/records.log"
+
+# _invoke <install-dir-name> <stub-labels> [args...] -> sets RC, OUT and RECORDS
+# (the record log's contents for this run alone, or empty when none was written).
+_invoke() {
+    local install="$1" labels="$2"; shift 2
+    RC=0
+    rm -f "$RECORD_LOG_PATH"
+    OUT="$(cd "$TMP/proj" && GH_STUB="$TMP/bin/gh" GH_STUB_LABELS="$labels" \
+        RECORD_LOG="$RECORD_LOG_PATH" RECORD_STUB_RC="${RECORD_STUB_RC:-0}" \
+        RECORD_STUB_NOISE="${RECORD_STUB_NOISE:-0}" PATH="$TMP/bin:$PATH" \
+        exec env ${LOOM_PIN_DAEMON:+LOOM_DAEMON_SELF_BIN="$TMP/bin/loom-daemon"} \
+            "./$install/scripts/check-shutdown.sh" "$@" 2>&1)" || RC=$?
+    RECORDS=""
+    [[ -f "$RECORD_LOG_PATH" ]] && RECORDS="$(tr '\n' ';' < "$RECORD_LOG_PATH")"
+    return 0
+}
+
+# run_shutdown <stub-labels> [args...] -> sets RC and OUT (partial install)
+run_shutdown() {
+    LOOM_PIN_DAEMON="" _invoke .loom "$@"
+}
+
+# run_shutdown_full <stub-labels> [args...] -> sets RC, OUT and RECORDS (full
+# install). The recorder's daemon is the stub, pinned through the self-bin
+# override, so the host's installed daemon is never consulted.
+run_shutdown_full() {
+    LOOM_PIN_DAEMON=1 _invoke .loom-full "$@"
+}
+
+MARKER="$TMP/proj/.loom/stop-shepherds"
+
+# --- 2. No argument, no signal ------------------------------------------------
+run_shutdown ""
+assert_eq "1" "$RC" "no argument and no signal exits 1"
+assert_eq "" "$OUT" "no argument and no signal prints nothing"
+
+# --- 3. No argument, global marker -------------------------------------------
+touch "$MARKER"
+run_shutdown ""
+assert_eq "0" "$RC" "no argument with the global stop marker exits 0"
+assert_eq "SHUTDOWN:global" "$OUT" "no argument with the global stop marker prints SHUTDOWN:global"
+
+# --- 4. Argument, global marker ------------------------------------------------
+run_shutdown "" 4242
+assert_eq "0" "$RC" "an issue argument with the global stop marker exits 0"
+assert_eq "SHUTDOWN:global" "$OUT" "the global stop marker is reported before the per-issue label is read"
+rm -f "$MARKER"
+
+# --- 5. Argument, loom:abort label --------------------------------------------
+run_shutdown $'loom:abort\nloom:issue' 4242
+assert_eq "0" "$RC" "an issue carrying loom:abort exits 0"
+assert_eq "SHUTDOWN:abort:4242" "$OUT" "an issue carrying loom:abort prints SHUTDOWN:abort:<N>"
+
+# --- 6. Argument, no loom:abort label -----------------------------------------
+run_shutdown $'loom:issue' 4242
+assert_eq "1" "$RC" "an issue without loom:abort exits 1"
+assert_eq "" "$OUT" "an issue without loom:abort prints nothing"
+
+# --- 7. Full install: the usage-record block runs under strict mode --------------
+# Without the helper the block is skipped, as in cases 2-6: nothing is recorded.
+rm -f "$MARKER"
+run_shutdown ""
+assert_eq "" "$RECORDS" \
+    "a partial install without the usage-record helper records nothing"
+
+run_shutdown_full ""
+assert_eq "1" "$RC" "full install: no argument and no signal still exits 1"
+assert_eq "" "$OUT" "full install: no argument and no signal still prints nothing"
+assert_eq "script-invocation record --script check-shutdown.sh;" "$RECORDS" \
+    "full install: exactly one usage record names the shipped script"
+
+touch "$MARKER"
+run_shutdown_full ""
+assert_eq "0" "$RC" "full install: the global stop marker still exits 0"
+assert_eq "SHUTDOWN:global" "$OUT" "full install: the global stop marker still prints SHUTDOWN:global"
+assert_eq "script-invocation record --script check-shutdown.sh;" "$RECORDS" \
+    "full install: the signal path records the run once too"
+
+run_shutdown_full "" 4242
+assert_eq "SHUTDOWN:global" "$OUT" "full install: the global marker still wins over an issue argument"
+rm -f "$MARKER"
+
+run_shutdown_full $'loom:abort\nloom:issue' 4242
+assert_eq "0" "$RC" "full install: an issue carrying loom:abort exits 0"
+assert_eq "SHUTDOWN:abort:4242" "$OUT" "full install: an issue carrying loom:abort prints SHUTDOWN:abort:<N>"
+
+# The record is best-effort: a recorder that fails, noisily, changes nothing.
+RECORD_STUB_RC=1 RECORD_STUB_NOISE=1 run_shutdown_full ""
+assert_eq "1" "$RC" "a failing recorder leaves the no-signal exit code at 1"
+assert_eq "" "$OUT" "a failing recorder leaves the no-signal run silent"
+touch "$MARKER"
+RECORD_STUB_RC=1 RECORD_STUB_NOISE=1 run_shutdown_full ""
+assert_eq "0" "$RC" "a failing recorder leaves the signal exit code at 0"
+assert_eq "SHUTDOWN:global" "$OUT" "a failing recorder leaves the signal output intact"
+rm -f "$MARKER"
+
+echo
+echo "────────────────────────────────"
+echo "Results: $TESTS_PASSED/$TESTS_RUN passed, $TESTS_FAILED failed"
+[[ $TESTS_FAILED -eq 0 ]] || exit 1

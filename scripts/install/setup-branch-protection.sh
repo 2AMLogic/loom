@@ -96,7 +96,7 @@ detect_overlapping_rulesets() {
     includes=$(echo "$detail" | jq -r '.conditions.ref_name.include // [] | .[]' 2>/dev/null || echo "")
 
     # Match ~DEFAULT_BRANCH token, refs/heads/<branch>, or wildcard refs/heads/*
-    if echo "$includes" | grep -qE "^(~DEFAULT_BRANCH|refs/heads/${branch}|refs/heads/\*)$"; then
+    if grep -qE "^(~DEFAULT_BRANCH|refs/heads/${branch}|refs/heads/\*)$" <<< "$includes"; then
       OVERLAPPING_RULESETS+=("${rs_id}|${rs_name}|${rs_enforcement}")
     fi
   done < <(echo "$rulesets_json" | jq -r '.[] | select(.target == "branch") | "\(.id)|\(.name)|\(.enforcement)"' 2>/dev/null || true)

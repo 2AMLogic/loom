@@ -43,7 +43,7 @@ fi
 
 # Ensure the local Keychain is logged in — otherwise the comparison is
 # meaningless (env-token would be the only auth source).
-if ! claude auth status --json 2>/dev/null | grep -q '"loggedIn": *true'; then
+if ! { auth_status="$(claude auth status --json 2>/dev/null)" && grep -q '"loggedIn": *true' <<< "$auth_status"; }; then
     echo "ERROR: 'claude auth status' reports not logged in." >&2
     echo "Run 'claude auth login' first so the Keychain has a valid token," >&2
     echo "then rerun this script." >&2

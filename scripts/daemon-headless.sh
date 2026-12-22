@@ -2,7 +2,7 @@
 # Fully headless daemon mode for AI/automated testing
 # Starts daemon in background with minimal output
 
-set -e
+set -euo pipefail
 
 DAEMON_PID_FILE=".loom/.daemon.pid"
 DAEMON_LOG_FILE=".loom/.daemon.log"

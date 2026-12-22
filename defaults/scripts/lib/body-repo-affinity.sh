@@ -175,7 +175,7 @@ _bra_resolves_in_repo() {
   # 2. Basename glob match anywhere in the tree (handles a path cited with a
   #    different leading directory, and bare filenames).
   base="${token##*/}"
-  if [[ -n "$base" ]] && git -C "$repo_root" ls-files -- ":(glob)**/$base" 2>/dev/null | grep -q .; then
+  if [[ -n "$base" ]] && [[ -n "$(git -C "$repo_root" ls-files -- ":(glob)**/$base" 2>/dev/null)" ]]; then
     return 0
   fi
 

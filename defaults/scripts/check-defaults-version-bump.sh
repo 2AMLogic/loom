@@ -337,7 +337,8 @@ if [[ -n "${PR_BODY:-}" ]] && grep -qF "$MARKER" <<<"$PR_BODY"; then
   exit 0
 fi
 
-if git log --format=%B "${BASE}..${HEAD}" 2>/dev/null | grep -qF "$MARKER"; then
+COMMIT_MESSAGES="$(git log --format=%B "${BASE}..${HEAD}" 2>/dev/null || true)"
+if grep -qF "$MARKER" <<< "$COMMIT_MESSAGES"; then
   echo "check-defaults-version-bump: OK — no-surface-change marker found in a commit message."
   exit 0
 fi

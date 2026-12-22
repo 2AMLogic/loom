@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Start the daemon in the background and store PID
 
-set -e
+set -euo pipefail
 
 DAEMON_PID_FILE=".loom/.daemon.pid"
 DAEMON_LOG_FILE=".loom/.daemon.log"
@@ -41,7 +41,7 @@ sleep 2
 # never satisfy this check (#5548). The real compiled binary's comm is
 # "loom-daemon", so this narrowing does not change behavior for the real
 # target.
-DAEMON_PID=$(pgrep -P "$CARGO_PID" -f "target/debug/loom-daemon" || pgrep -x "loom-daemon" | head -1)
+DAEMON_PID=$(pgrep -P "$CARGO_PID" -f "target/debug/loom-daemon" || pgrep -x "loom-daemon" | head -1 || true)
 
 if [ -z "$DAEMON_PID" ]; then
   echo "ERROR: Daemon process not found"

@@ -404,7 +404,7 @@ fi
 STASH_STILL_PRESENT=false
 if [[ "$(git -C "$REPO" rev-parse --verify --quiet "${STASH_REF}^{commit}" 2>/dev/null)" == "$STASH_SHA" ]]; then
     STASH_STILL_PRESENT=true
-elif git -C "$REPO" stash list --format='%H' 2>/dev/null | grep -qxF "$STASH_SHA"; then
+elif grep -qxF "$STASH_SHA" <<< "$(git -C "$REPO" stash list --format='%H' 2>/dev/null || true)"; then
     STASH_STILL_PRESENT=true
 fi
 

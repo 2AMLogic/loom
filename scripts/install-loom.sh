@@ -391,7 +391,7 @@ cleanup_on_error() {
         # with orphan remote branches in #3244). Restrict to our install branch
         # prefix so unrelated branches are never touched.
         if [[ "${BRANCH_NAME}" =~ ^feature/loom-install-v ]]; then
-          if git ls-remote --heads origin "${BRANCH_NAME}" 2>/dev/null | grep -q .; then
+          if grep -q . <<< "$(git ls-remote --heads origin "${BRANCH_NAME}" 2>/dev/null || true)"; then
             info "Deleting orphan remote branch: ${BRANCH_NAME}"
             git push origin --delete "${BRANCH_NAME}" 2>/dev/null || \
               warning "Could not delete remote branch ${BRANCH_NAME} (manual cleanup may be needed)"
@@ -474,7 +474,7 @@ if [[ "$LOCAL_MODE" == "true" ]]; then
 
   # Resolve to the main worktree root so .gitignore lands at the repo root, not
   # inside a linked worktree.
-  LOCAL_MAIN_WT=$(git -C "$LOCAL_TARGET" worktree list --porcelain 2>/dev/null | head -4 | grep -m1 '^worktree ' | cut -d' ' -f2- || true)
+  LOCAL_MAIN_WT=$(grep -m1 '^worktree ' <<< "$(git -C "$LOCAL_TARGET" worktree list --porcelain 2>/dev/null)" | cut -d' ' -f2- || true)
   if [[ -n "$LOCAL_MAIN_WT" ]] && [[ "$LOCAL_TARGET" != "$LOCAL_MAIN_WT" ]]; then
     info "Target is inside a worktree; resolving to main repository root: $LOCAL_MAIN_WT"
     LOCAL_TARGET="$LOCAL_MAIN_WT"
@@ -772,9 +772,9 @@ fi
 
 # If target is inside a worktree, resolve to the main repository root
 # git worktree list --porcelain returns the main worktree first
-# Note: Use head -4 before grep to avoid SIGPIPE when repo has many worktrees
-# (grep -m1 exits early, causing SIGPIPE to git with pipefail enabled)
-MAIN_WORKTREE=$(git -C "$TARGET_PATH" worktree list --porcelain 2>/dev/null | head -4 | grep -m1 '^worktree ' | cut -d' ' -f2- || true)
+# Note: The listing is captured before grep so its early -m1 exit cannot
+# SIGPIPE git under pipefail when the repo has many worktrees (#17626)
+MAIN_WORKTREE=$(grep -m1 '^worktree ' <<< "$(git -C "$TARGET_PATH" worktree list --porcelain 2>/dev/null)" | cut -d' ' -f2- || true)
 if [[ -n "$MAIN_WORKTREE" ]] && [[ "$TARGET_PATH" != "$MAIN_WORKTREE" ]]; then
   warning "Target path is inside a worktree: $TARGET_PATH"
   info "Resolving to main repository root: $MAIN_WORKTREE"
