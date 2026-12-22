@@ -34,6 +34,13 @@
 //! - **Every attribute is a string.** The negative control reads `eval_us`
 //!   from `attributes_number` and observes the failure mode: 0 on every row,
 //!   no error.
+//! - **Three kinds of shadow row (#17568).** Unusual rows, the fixed-
+//!   probability sample's members and deadline records share one span name.
+//!   The review sections (1-5, 8, 10) must read only the unusual rows, so
+//!   their figures are what they were before the sample existed although the
+//!   fixture holds sampled clean allows and deadline records beside them;
+//!   sections 6, 7 and 11 read only the members and keep two probabilities
+//!   apart; and the population estimate is NULL, never 0, over no member.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[path = "common/clickhouse_local.rs"]
@@ -179,18 +186,18 @@ fn committed_guard_soak_queries_lay_out_the_switch_over_gates_on_real_clickhouse
     clickhouse(&format!("{FIXTURE}\n{QUERIES}"), "TSV");
 
     let s = sections();
-    assert_eq!(s.len(), 11, "guard-soak.sql is documented as sections 0 through 10");
+    assert_eq!(s.len(), 12, "guard-soak.sql is documented as sections 0 through 11");
 
     // ---- 0. preflight: both spans arrived; the replayed shadow row is one ---
     let preflight = &s[0];
     let shadow = by(preflight, "span", "guard.shadow");
     assert_eq!(
         num(shadow, "rows"),
-        20.0,
-        "S10 is delivered twice and must count once: {shadow:?}"
+        30.0,
+        "every kind of shadow row, S10 delivered twice and counted once: {shadow:?}"
     );
-    assert_eq!(num(shadow, "executions"), 7.0);
-    assert_eq!(num(shadow, "steps"), 5.0, "two unlabelled sessions carry no loom.sweep_id");
+    assert_eq!(num(shadow, "executions"), 9.0);
+    assert_eq!(num(shadow, "steps"), 7.0, "two unlabelled sessions carry no loom.sweep_id");
     assert_eq!(num(shadow, "repos"), 3.0);
     assert_eq!(num(shadow, "roles"), 2.0);
     let verdict = by(preflight, "span", "guard.verdict");
@@ -216,6 +223,8 @@ fn committed_guard_soak_queries_lay_out_the_switch_over_gates_on_real_clickhouse
     );
 
     // ---- 1. agreement on the EFFECTIVE decision ----------------------------
+    // The eight sampled clean allows and the two deadline records are not
+    // here: every figure below is what it was before the sample existed.
     let matrix = &s[1];
     assert_eq!(matrix.len(), 7, "{matrix:?}");
     let expected: [(&str, &str, &str, f64, f64, f64); 7] = [
@@ -330,30 +339,54 @@ fn committed_guard_soak_queries_lay_out_the_switch_over_gates_on_real_clickhouse
     assert_eq!(text(&missed[0], "bash_rule"), "catastrophic:rm:h222222222222");
     assert_eq!(text(&missed[0], "sweep_id"), "step-builder-101-1");
 
-    // ---- 6. latency over the recorded, timed calls -------------------------
+    // ---- 6. latency over the sample members, one row per p ------------------
     let latency = &s[6];
-    assert_eq!(latency.len(), 1, "{latency:?}");
-    assert_eq!(num(&latency[0], "calls"), 20.0);
-    assert_eq!(num(&latency[0], "missing_timing"), 1.0, "S22 carries no eval_us");
-    assert_eq!(num(&latency[0], "eval_p50_us"), 100.0, "{latency:?}");
-    assert_eq!(num(&latency[0], "eval_p99_us"), 5000.0, "{latency:?}");
+    assert_eq!(latency.len(), 2, "two probabilities were in force: {latency:?}");
+    let early = by(latency, "sample_p", "0.02");
+    assert_eq!(num(early, "members"), 4.0, "C6..C8 and S17: {early:?}");
+    assert_eq!(num(early, "missing_timing"), 0.0);
+    assert_eq!(num(early, "eval_p50_us"), 3000.0, "of 1000, 2000, 3000 and 5000: {early:?}");
+    assert_eq!(num(early, "eval_p99_us"), 5000.0, "{early:?}");
+    assert_eq!(num(early, "eval_max_us"), 5000.0, "S17 is a member too: {early:?}");
+    let late = by(latency, "sample_p", "0.1");
     assert_eq!(
-        num(&latency[0], "eval_max_us"),
-        5000.0,
-        "S19's 9000 is past `until` and Spre's 1 is before `since`: neither may leak in: {latency:?}"
+        num(late, "members"),
+        7.0,
+        "C1..C5, S10 (delivered twice, one member) and S22: {late:?}"
+    );
+    assert_eq!(num(late, "missing_timing"), 1.0, "S22 carries no eval_us: {late:?}");
+    assert_eq!(num(late, "eval_p50_us"), 80.0, "of 20, 40, 60, 80, 100 and 110: {late:?}");
+    assert_eq!(num(late, "eval_p99_us"), 110.0, "{late:?}");
+    assert_eq!(
+        num(late, "eval_max_us"),
+        110.0,
+        "the 17 unusual rows that are not members stay out, S19's 9000 and Spre's 1 with them: {late:?}"
     );
 
-    // ---- 7. parse status, counts (never a share) ---------------------------
+    // ---- 7. parse status of the sample members, as shares -------------------
     let parse = &s[7];
-    assert_eq!(num(by(parse, "parse", "understood"), "calls"), 15.0, "{parse:?}");
-    assert_eq!(num(by(parse, "parse", "unresolved"), "calls"), 3.0, "{parse:?}");
-    assert_eq!(num(by(parse, "parse", "failed"), "calls"), 2.0, "{parse:?}");
-    assert!(
-        parse[0]
-            .keys()
-            .all(|k| !k.contains("share") && !k.contains("rate")),
-        "sections 7 and 8 print no share while the evaluated-call denominator is absent: {parse:?}"
-    );
+    assert_eq!(parse.len(), 4, "{parse:?}");
+    let late_understood = by2(parse, "sample_p", "0.1", "parse", "understood");
+    assert_eq!(num(late_understood, "calls"), 6.0, "C1..C5 and S10: {late_understood:?}");
+    assert_eq!(num(late_understood, "hashes"), 6.0);
+    assert_eq!(num(late_understood, "member_share"), 0.8571, "{late_understood:?}");
+    let late_unresolved = by2(parse, "sample_p", "0.1", "parse", "unresolved");
+    assert_eq!(num(late_unresolved, "calls"), 1.0, "S22: {late_unresolved:?}");
+    assert_eq!(num(late_unresolved, "member_share"), 0.1429, "{late_unresolved:?}");
+    assert_eq!(num(by2(parse, "sample_p", "0.02", "parse", "understood"), "member_share"), 0.75);
+    assert_eq!(num(by2(parse, "sample_p", "0.02", "parse", "understood"), "calls"), 3.0);
+    let early_failed = by2(parse, "sample_p", "0.02", "parse", "failed");
+    assert_eq!(num(early_failed, "calls"), 1.0, "S17: {early_failed:?}");
+    assert_eq!(num(early_failed, "member_share"), 0.25, "{early_failed:?}");
+    // Each p's shares sum to 1: the denominator is that p's members alone.
+    for p in ["0.1", "0.02"] {
+        let share: f64 = parse
+            .iter()
+            .filter(|r| text(r, "sample_p") == p)
+            .map(|r| num(r, "member_share"))
+            .sum();
+        assert_eq!(share, 1.0, "p = {p}: {parse:?}");
+    }
 
     // ---- 8. construct classes by frequency ---------------------------------
     let classes = &s[8];
@@ -477,6 +510,30 @@ fn committed_guard_soak_queries_lay_out_the_switch_over_gates_on_real_clickhouse
             .all(|r| text(r, "rust_rule") != "catastrophic:force-push-default"),
         "S19 is past `until`, so its rule has no weekly row: {rust:?}"
     );
+
+    // ---- 11. coverage: the population estimate and the deadline records ----
+    let coverage = &s[11];
+    assert_eq!(coverage.len(), 3, "no p, 0.02 and 0.1: {coverage:?}");
+    let presample = by(coverage, "sample_p", "");
+    assert_eq!(num(presample, "sampled_completions"), 0.0, "{presample:?}");
+    assert!(
+        is_null(presample, "estimated_completions"),
+        "rows from before the sample estimate nothing, which is NULL, never 0: {presample:?}"
+    );
+    assert_eq!(num(presample, "deadline_records"), 0.0);
+    let early = by(coverage, "sample_p", "0.02");
+    assert_eq!(num(early, "sampled_completions"), 4.0, "{early:?}");
+    assert_eq!(num(early, "estimated_completions"), 200.0, "4 / 0.02: {early:?}");
+    assert_eq!(num(early, "deadline_records"), 1.0, "D2: {early:?}");
+    assert_eq!(num(early, "deadline_hashes"), 1.0);
+    assert_eq!(strings(early, "deadline_sample_hashes"), ["c00000000041"]);
+    let late = by(coverage, "sample_p", "0.1");
+    assert_eq!(num(late, "sampled_completions"), 7.0, "{late:?}");
+    assert_eq!(num(late, "estimated_completions"), 70.0, "7 / 0.1: {late:?}");
+    assert_eq!(num(late, "deadline_records"), 1.0, "D1: {late:?}");
+    assert_eq!(strings(late, "deadline_sample_hashes"), ["c00000000031"]);
+    let total: f64 = coverage.iter().map(|r| num(r, "sampled_completions")).sum();
+    assert_eq!(total, 11.0, "every member is at one p: S10's replay counts once");
 }
 
 /// Section `index` with everything from `start` up to (not including) `end`
@@ -838,19 +895,149 @@ fn a_zero_timing_is_measured_and_an_untimed_window_has_no_latency() {
     };
 
     let zeroes = latency(&[
-        "'loom.guard.eval_us': '0'",
-        "'loom.guard.eval_us': '0'",
-        "'loom.guard.eval_us': '80'",
+        "'loom.guard.eval_us': '0', 'loom.guard.sampled': 'true', 'loom.guard.sample_p': '1'",
+        "'loom.guard.eval_us': '0', 'loom.guard.sampled': 'true', 'loom.guard.sample_p': '1'",
+        "'loom.guard.eval_us': '80', 'loom.guard.sampled': 'true', 'loom.guard.sample_p': '1'",
     ]);
     assert_eq!(num(&zeroes, "missing_timing"), 0.0, "{zeroes:?}");
     assert_eq!(num(&zeroes, "eval_p50_us"), 0.0, "{zeroes:?}");
     assert_eq!(num(&zeroes, "eval_max_us"), 80.0, "{zeroes:?}");
 
-    let untimed = latency(&["", "'loom.guard.eval_us': 'x'"]);
+    let untimed = latency(&[
+        "'loom.guard.sampled': 'true', 'loom.guard.sample_p': '1'",
+        "'loom.guard.eval_us': 'x', 'loom.guard.sampled': 'true', 'loom.guard.sample_p': '1'",
+    ]);
     assert_eq!(num(&untimed, "missing_timing"), 2.0, "{untimed:?}");
     for column in ["eval_p50_us", "eval_p99_us", "eval_max_us"] {
         assert!(is_null(&untimed, column), "{column}: {untimed:?}");
     }
+}
+
+/// One committed-fragment replacement on an already-mutated statement.
+fn mutated_str(statement: &str, from: &str, to: &str) -> String {
+    assert!(statement.contains(from), "{from:?} is no longer in the mutated statement");
+    statement.replacen(from, to, 1)
+}
+
+/// Section `index` over `fixture` instead of the committed one.
+fn run_over(fixture: &str, index: usize) -> Vec<Row> {
+    clickhouse(&format!("{fixture}\n{};", statements(QUERIES)[index]), "JSONEachRow")
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("JSONEachRow line"))
+        .collect()
+}
+
+/// The counterfactual for the mixed window: section 6 without its `GROUP BY
+/// sample_p` pools the 0.02 and the 0.1 cohort, and the pooled quantiles
+/// describe neither (80 us and 3000 us at p50 in the committed section).
+#[test]
+#[ignore = "requires Docker: CI explicitly invokes this test with --ignored"]
+fn pooling_two_probabilities_in_one_latency_row_describes_neither_cohort() {
+    if !hub_image::available(CLICKHOUSE_IMAGE) {
+        return;
+    }
+    let pooled =
+        mutated(6, "SELECT sample_p,\n       count() AS members", "SELECT count() AS members");
+    let pooled = mutated_str(&pooled, "GROUP BY sample_p\nORDER BY sample_p", "");
+    let rows = run(&pooled);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(num(&rows[0], "members"), 11.0, "both cohorts: {rows:?}");
+    assert_eq!(num(&rows[0], "eval_p50_us"), 110.0, "{rows:?}");
+    assert_eq!(num(&rows[0], "eval_p99_us"), 5000.0, "{rows:?}");
+    let committed = run(&statements(QUERIES)[6]);
+    assert_eq!(
+        committed
+            .iter()
+            .map(|r| text(r, "sample_p"))
+            .collect::<Vec<_>>(),
+        ["0.02", "0.1"],
+        "the committed section keeps the cohorts apart: {committed:?}"
+    );
+}
+
+/// The counterfactual for header note 3: section 1 without its `WHERE` reads
+/// every shadow row as unusual, so the sample's clean allows swell the
+/// agreed-allow cell and the deadline records, which carry no verdict at all,
+/// land in a cell of their own that reads as agreement.
+#[test]
+#[ignore = "requires Docker: CI explicitly invokes this test with --ignored"]
+fn reading_every_shadow_row_as_unusual_counts_the_sample_and_the_deadline_records() {
+    if !hub_image::available(CLICKHOUSE_IMAGE) {
+        return;
+    }
+    let naive = replaced_between(
+        1,
+        "WHERE verdict IN ('allow', 'ask', 'deny')",
+        "GROUP BY bash_verdict, rust_effective",
+        "",
+    );
+    let rows = run(&naive);
+    assert_eq!(rows.len(), 8, "{rows:?}");
+    let agreed = by2(&rows, "bash_verdict", "allow", "rust_effective", "allow");
+    assert_eq!(
+        num(agreed, "calls"),
+        12.0,
+        "four unusual rows plus eight sampled clean allows: {agreed:?}"
+    );
+    let deadline = by2(&rows, "bash_verdict", "", "rust_effective", "");
+    assert_eq!(num(deadline, "calls"), 2.0, "D1 and D2: {deadline:?}");
+    assert_eq!(text(deadline, "agreement"), "agree", "{deadline:?}");
+    assert_eq!(num(deadline, "agree_flag_mismatches"), 2.0, "{deadline:?}");
+    let committed = run(&statements(QUERIES)[1]);
+    let total: f64 = committed.iter().map(|r| num(r, "calls")).sum();
+    assert_eq!(total, 20.0, "the committed section reads the unusual rows alone: {committed:?}");
+}
+
+/// With no sample member in the window — the probability was never
+/// configured — the population estimate is NULL, never 0, the member
+/// sections are empty, and the review sections are unaffected.
+#[test]
+#[ignore = "requires Docker: CI explicitly invokes this test with --ignored"]
+fn a_window_with_no_sample_member_estimates_nothing() {
+    if !hub_image::available(CLICKHOUSE_IMAGE) {
+        return;
+    }
+    let unsampled =
+        FIXTURE.replace("'loom.guard.sampled': 'true'", "'loom.guard.sampled': 'false'");
+    assert!(unsampled != FIXTURE, "the fixture no longer marks any member");
+    for index in [6, 7] {
+        assert!(run_over(&unsampled, index).is_empty(), "section {index} over no member");
+    }
+    let coverage = run_over(&unsampled, 11);
+    assert_eq!(coverage.len(), 3, "one row per p seen, members or not: {coverage:?}");
+    for row in &coverage {
+        assert_eq!(num(row, "sampled_completions"), 0.0, "{row:?}");
+        assert!(
+            is_null(row, "estimated_completions"),
+            "no member, no estimate: NULL, never 0: {row:?}"
+        );
+    }
+    assert_eq!(num(by(&coverage, "sample_p", "0.02"), "deadline_records"), 1.0);
+    let matrix = run_over(&unsampled, 1);
+    let total: f64 = matrix.iter().map(|r| num(r, "calls")).sum();
+    assert_eq!(total, 20.0, "{matrix:?}");
+}
+
+/// A sampled row without a probability cannot be scaled: the estimate reads
+/// NULL rather than dividing by a zero that ClickHouse would turn into
+/// `inf`.
+#[test]
+#[ignore = "requires Docker: CI explicitly invokes this test with --ignored"]
+fn a_member_without_a_probability_estimates_nothing() {
+    if !hub_image::available(CLICKHOUSE_IMAGE) {
+        return;
+    }
+    let stray = format!(
+        "{FIXTURE}\nINSERT INTO signoz_traces.signoz_index_v3 \
+         (timestamp, trace_id, span_id, name, attributes_string) VALUES \
+         ('2026-12-17 00:00:00', 'T12', 'X1', 'guard.shadow', \
+          {{'loom.guard.sampled': 'true'}});"
+    );
+    let coverage = run_over(&stray, 11);
+    let row = by(&coverage, "sample_p", "");
+    assert_eq!(num(row, "sampled_completions"), 1.0, "{row:?}");
+    assert!(is_null(row, "estimated_completions"), "{row:?}");
 }
 
 /// The negative control for header note 1. Reading `eval_us` from
@@ -873,8 +1060,9 @@ fn reading_eval_us_from_attributes_number_silently_returns_zero() {
     assert_eq!(rows.len(), 1);
     assert_eq!(
         num(&rows[0], "shadow_rows"),
-        21.0,
-        "raw rows, the replayed S10 included: no section may count them like this"
+        31.0,
+        "raw rows, the replayed S10 and the sampled and deadline rows included: no section may \
+         count them like this"
     );
     assert_eq!(
         num(&rows[0], "wrong_container"),

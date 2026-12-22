@@ -63,6 +63,17 @@ fn effective_is_the_promoted_verdict() {
 }
 
 fn span_for(v: &Verdict, command: &str, bash: Decision, bash_rule: &str) -> SpanRecord {
+    span_sampled_as(v, command, bash, bash_rule, false, 0.0)
+}
+
+fn span_sampled_as(
+    v: &Verdict,
+    command: &str,
+    bash: Decision,
+    bash_rule: &str,
+    sampled: bool,
+    sample_p: f64,
+) -> SpanRecord {
     let parent = TraceContext::root(true);
     shadow_span(
         &ShadowFacts {
@@ -71,11 +82,132 @@ fn span_for(v: &Verdict, command: &str, bash: Decision, bash_rule: &str) -> Span
             bash,
             bash_rule,
             eval_us: 42,
+            sampled,
+            sample_p,
         },
         &ident(),
         Utc::now(),
         Some(&parent),
     )
+}
+
+#[test]
+fn every_completed_evaluation_carries_its_sample_membership_and_p() {
+    // A sample member that the rule also recorded.
+    let s = span_sampled_as(
+        &verdict(Decision::Deny, None, U),
+        "rm -rf /",
+        Decision::Deny,
+        "catastrophic:rm-root",
+        true,
+        0.01,
+    );
+    let a = &s.attributes;
+    assert_eq!(a[ATTR_SAMPLED], "true");
+    assert_eq!(a[ATTR_SAMPLE_P], "0.01");
+    assert!(!a.contains_key(ATTR_DEADLINE));
+    // An unusual evaluation the draw did not select.
+    let s = span_for(&verdict(Decision::Deny, None, U), "rm -rf /", Decision::Deny, "x");
+    assert_eq!(s.attributes[ATTR_SAMPLED], "false");
+    assert_eq!(s.attributes[ATTR_SAMPLE_P], "0");
+    // Every key survives the export filter, at either end of the range.
+    for p in [0.001, 0.5, 1.0] {
+        let s =
+            span_sampled_as(&verdict(Decision::Allow, None, U), "ls", Decision::Allow, "", true, p);
+        let bounded = s.clone().bounded().attributes;
+        assert_eq!(bounded[ATTR_SAMPLED], "true");
+        assert_eq!(bounded[ATTR_SAMPLE_P], p.to_string());
+    }
+}
+
+#[test]
+fn a_deadline_record_is_marked_and_carries_no_verdict() {
+    let parent = TraceContext::root(true);
+    let evaluation = Evaluation {
+        parent: parent.clone(),
+        file: PathBuf::from("/x/trace/context.json"),
+        sha: command_sha(b"rm -rf / # s3cr3t"),
+        sample_p: 0.05,
+    };
+    let s = deadline_span(&evaluation, &ident(), Utc::now());
+    let a = &s.attributes;
+    assert_eq!(s.name, SpanName::GuardShadow);
+    assert_eq!(s.parent_span_id.as_ref(), Some(&parent.span_id));
+    assert_eq!(a[ATTR_DEADLINE], "true");
+    assert_eq!(a[ATTR_SAMPLE_P], "0.05");
+    assert_eq!(a[ATTR_COMMAND_SHA], evaluation.sha);
+    assert_eq!(a["loom.role"], "builder");
+    for absent in [
+        ATTR_VERDICT,
+        ATTR_RULE,
+        ATTR_CATEGORY,
+        ATTR_WOULD,
+        ATTR_PARSE,
+        ATTR_UNRESOLVED,
+        ATTR_BASH_VERDICT,
+        ATTR_BASH_RULE,
+        ATTR_AGREE,
+        ATTR_EVAL_US,
+        ATTR_SAMPLED,
+    ] {
+        assert!(!a.contains_key(absent), "{absent} on a deadline record: {a:?}");
+    }
+    let bounded = s.clone().bounded().attributes;
+    for key in [ATTR_DEADLINE, ATTR_SAMPLE_P, ATTR_COMMAND_SHA] {
+        assert!(bounded.contains_key(key), "{key} dropped by bounded_attributes");
+    }
+    let body = serde_json::to_string(&s).unwrap();
+    assert!(!body.contains("s3cr3t") && !body.contains("rm -rf"), "{body}");
+}
+
+#[test]
+fn the_sample_selects_a_completed_evaluation_whatever_its_outcome() {
+    let clean = verdict(Decision::Allow, None, U);
+    let unusual = verdict(Decision::Deny, None, U);
+    // An unusual call is always recorded: selected or not.
+    assert_eq!(recorded_as(&unusual, Decision::Deny, 0.1, 0.05), Some(true));
+    assert_eq!(recorded_as(&unusual, Decision::Deny, 0.1, 0.1), Some(false));
+    // A clean agreeing allow is recorded only when the draw selects it.
+    assert_eq!(recorded_as(&clean, Decision::Allow, 0.1, 0.0999), Some(true));
+    assert_eq!(recorded_as(&clean, Decision::Allow, 0.1, 0.1), None);
+    // The sample is independent of the outcome: the same draw selects both.
+    assert_eq!(recorded_as(&clean, Decision::Allow, 1.0, 0.9999), Some(true));
+    assert_eq!(recorded_as(&clean, Decision::Allow, 1.0, 0.0), Some(true));
+}
+
+#[test]
+fn no_probability_means_no_sampling_and_todays_rule() {
+    let clean = verdict(Decision::Allow, None, U);
+    for off in [0.0, -1.0, 1.5, f64::NAN] {
+        assert_eq!(recorded_as(&clean, Decision::Allow, off, 0.0), None, "p = {off}");
+    }
+    // Only the four conditions record.
+    assert_eq!(recorded_as(&clean, Decision::Allow, 0.0, 0.0), None);
+    assert_eq!(recorded_as(&clean, Decision::Deny, 0.0, 0.0), Some(false));
+    assert_eq!(
+        recorded_as(&verdict(Decision::Ask, None, U), Decision::Ask, 0.0, 0.0),
+        Some(false)
+    );
+}
+
+#[test]
+fn the_draw_is_uniform_in_the_unit_interval() {
+    for _ in 0..64 {
+        let draw = unit_draw();
+        assert!((0.0..1.0).contains(&draw), "{draw}");
+    }
+    assert_ne!(unit_draw(), unit_draw(), "two draws from one process differ");
+}
+
+#[test]
+fn a_probability_is_in_the_unit_interval_or_nothing() {
+    assert_eq!(probability("0.01"), Some(0.01));
+    assert_eq!(probability(" 1 "), Some(1.0));
+    assert_eq!(probability("0"), Some(0.0));
+    assert_eq!(probability("1e-2"), Some(0.01));
+    for junk in ["", "1%", "yes", "-0.1", "1.0001", "inf", "nan", "0,5"] {
+        assert_eq!(probability(junk), None, "{junk:?}");
+    }
 }
 
 #[test]
@@ -125,6 +257,8 @@ fn disagreement_and_unresolved_classes_are_recorded() {
         ATTR_AGREE,
         ATTR_EVAL_US,
         ATTR_COMMAND_SHA,
+        ATTR_SAMPLED,
+        ATTR_SAMPLE_P,
     ] {
         assert!(bounded.contains_key(k), "{k} dropped by bounded_attributes");
     }
@@ -227,31 +361,116 @@ fn shadow_toggle_env_then_project_then_legacy_default_on() {
     let none = |_: &str| None;
     let off = |k: &str| (k == SHADOW_ENV).then(|| "0".to_owned());
     let on = |k: &str| (k == SHADOW_ENV).then(|| "true".to_owned());
-    assert!(shadow_enabled(&none, Some("/x"), &NoRepo));
-    assert!(!shadow_enabled(&off, Some("/x"), &NoRepo));
+    assert_eq!(shadow_settings(&none, Some("/x"), &NoRepo), Some(0.0));
+    assert_eq!(shadow_settings(&off, Some("/x"), &NoRepo), None);
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_string_lossy().into_owned();
     let probe = OneRepo(root.clone());
     std::fs::create_dir_all(dir.path().join(".loom")).unwrap();
     std::fs::create_dir_all(dir.path().join(".loom-project")).unwrap();
-    assert!(shadow_enabled(&none, Some(&root), &probe), "no config: default on");
+    assert_eq!(
+        shadow_settings(&none, Some(&root), &probe),
+        Some(0.0),
+        "no config: default on, no sampling"
+    );
     std::fs::write(dir.path().join(".loom/config.json"), r#"{"guards":{"rustShadow":false}}"#)
         .unwrap();
-    assert!(!shadow_enabled(&none, Some(&root), &probe), "legacy tier off");
-    assert!(shadow_enabled(&on, Some(&root), &probe), "env wins over config");
+    assert_eq!(shadow_settings(&none, Some(&root), &probe), None, "legacy tier off");
+    assert_eq!(shadow_settings(&on, Some(&root), &probe), Some(0.0), "env wins over config");
     std::fs::write(
         dir.path().join(".loom-project/project.json"),
         r#"{"guards":{"rustShadow":true}}"#,
     )
     .unwrap();
-    assert!(shadow_enabled(&none, Some(&root), &probe), "project tier wins over legacy");
+    assert_eq!(
+        shadow_settings(&none, Some(&root), &probe),
+        Some(0.0),
+        "project tier wins over legacy"
+    );
     std::fs::write(
         dir.path().join(".loom-project/project.json"),
         r#"{"guards":{"rustShadow":"false"}}"#,
     )
     .unwrap();
-    assert!(!shadow_enabled(&none, Some(&root), &probe), "string false counts");
+    assert_eq!(shadow_settings(&none, Some(&root), &probe), None, "string false counts");
+    // Off is off, whatever the probability says.
+    std::fs::write(
+        dir.path().join(".loom-project/project.json"),
+        r#"{"guards":{"rustShadow":false,"rustShadowSample":1}}"#,
+    )
+    .unwrap();
+    assert_eq!(shadow_settings(&none, Some(&root), &probe), None);
+    assert_eq!(shadow_settings(&off, Some(&root), &probe), None);
+}
+
+#[test]
+fn sample_probability_follows_the_shadow_toggle_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_string_lossy().into_owned();
+    let probe = OneRepo(root.clone());
+    std::fs::create_dir_all(dir.path().join(".loom")).unwrap();
+    std::fs::create_dir_all(dir.path().join(".loom-project")).unwrap();
+    let env = |k: &str| (k == SAMPLE_ENV).then(|| " 0.25 ".to_owned());
+    let none = |_: &str| None;
+
+    assert_eq!(shadow_settings(&env, Some(&root), &probe), Some(0.25), "env alone");
+    assert_eq!(
+        shadow_settings(&none, Some("/x"), &NoRepo),
+        Some(0.0),
+        "no checkout and no env: no sampling"
+    );
+
+    // The project tier, then the legacy tier, each read only when the tiers
+    // before it did not decide.
+    std::fs::write(
+        dir.path().join(".loom-project/project.json"),
+        r#"{"guards":{"rustShadowSample":0.1}}"#,
+    )
+    .unwrap();
+    assert_eq!(shadow_settings(&none, Some(&root), &probe), Some(0.1), "project tier");
+    assert_eq!(shadow_settings(&env, Some(&root), &probe), Some(0.25), "env wins over project");
+    std::fs::write(
+        dir.path().join(".loom/config.json"),
+        r#"{"guards":{"rustShadowSample":"0.05"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        shadow_settings(&none, Some(&root), &probe),
+        Some(0.1),
+        "project wins over legacy"
+    );
+    std::fs::write(
+        dir.path().join(".loom-project/project.json"),
+        r#"{"guards":{"rustShadowSample":null}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        shadow_settings(&none, Some(&root), &probe),
+        Some(0.05),
+        "string in the legacy tier"
+    );
+
+    // Unset, malformed or out of range means no sampling, at whichever tier
+    // the value sits; the shadow itself stays on.
+    for junk in [
+        r#"{"guards":{"rustShadowSample":0}}"#,
+        r#"{"guards":{"rustShadowSample":"5%"}}"#,
+        r#"{"guards":{"rustShadowSample":1.5}}"#,
+        r#"{"guards":{"rustShadowSample":-0.1}}"#,
+        r#"{"guards":{"rustShadowSample":true}}"#,
+    ] {
+        std::fs::write(dir.path().join(".loom/config.json"), junk).unwrap();
+        assert_eq!(shadow_settings(&none, Some(&root), &probe), Some(0.0), "{junk}");
+    }
+    let junk_env = |k: &str| (k == SAMPLE_ENV).then(|| "high".to_owned());
+    assert_eq!(
+        shadow_settings(&junk_env, Some(&root), &probe),
+        Some(0.0),
+        "a malformed env value"
+    );
+    let one = |k: &str| (k == SAMPLE_ENV).then(|| "1".to_owned());
+    assert_eq!(shadow_settings(&one, Some(&root), &probe), Some(1.0));
 }
 
 #[test]

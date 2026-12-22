@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use loom_daemon::guard_verdict::command_sha;
 use serde_json::{json, Value};
 
 const BIN: &str = env!("CARGO_BIN_EXE_loom-daemon");
@@ -70,6 +71,7 @@ impl Fixture {
             .env_remove("LOOM_TRACEPARENT")
             .env_remove("LOOM_TRACE_CONTEXT_FILE")
             .env_remove("LOOM_GUARD_RUST_SHADOW")
+            .env_remove("LOOM_GUARD_RUST_SHADOW_SAMPLE")
             .env_remove("LOOM_FORCE_SCOPE")
             .env_remove("LOOM_WORKTREE_PATH")
             .env_remove("LOOM_WORKSPACE")
@@ -98,6 +100,16 @@ impl Fixture {
     /// `loom-daemon guard bash <args>` on `command`.
     fn guard(&self, command: &str, traced: bool, args: &[&str]) -> Output {
         let mut cmd = self.base(BIN, traced);
+        cmd.args(["guard", "bash"]).args(args);
+        Self::feed(cmd, &self.input(command))
+    }
+
+    /// [`Fixture::guard`] with more environment for the daemon.
+    fn guard_with(&self, command: &str, args: &[&str], extra: &[(&str, &str)]) -> Output {
+        let mut cmd = self.base(BIN, true);
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
         cmd.args(["guard", "bash"]).args(args);
         Self::feed(cmd, &self.input(command))
     }
@@ -138,13 +150,14 @@ fn records_in(journal: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// The span's attribute map, wherever the journal entry nests it.
+/// The span's attribute map, wherever the journal entry nests it: found by
+/// a key every completed record carries, or the deadline marker.
 fn attrs(record: &Value) -> &serde_json::Map<String, Value> {
     fn find(v: &Value) -> Option<&serde_json::Map<String, Value>> {
         match v {
             Value::Object(m) => {
                 if let Some(Value::Object(a)) = m.get("attributes") {
-                    if a.contains_key("loom.guard.parse") {
+                    if a.contains_key("loom.guard.parse") || a.contains_key("loom.guard.deadline") {
                         return Some(a);
                     }
                 }
@@ -157,10 +170,73 @@ fn attrs(record: &Value) -> &serde_json::Map<String, Value> {
     find(record).unwrap_or_else(|| panic!("no attributes in {record}"))
 }
 
+/// Every journal line, guard records or not.
+fn lines(f: &Fixture) -> Vec<Value> {
+    std::fs::read_to_string(f.journal())
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect()
+}
+
+/// `loom-daemon guard bash --shadow` on `command`, traced, with the
+/// evaluation stalled inside the crate's config read: `.loom/config.json`
+/// is a FIFO the test holds closed, and the project tier has already
+/// decided the shadow and the probability so the daemon does not open it
+/// first (`project` is that file's content). Returns the child and the
+/// FIFO's path.
+fn stalled_shadow(
+    command: &str,
+    deadline_ms: &str,
+    project: &str,
+) -> (std::process::Child, PathBuf, Fixture) {
+    let f = Fixture::new();
+    std::fs::create_dir_all(f.repo().join(".loom")).unwrap();
+    std::fs::create_dir_all(f.repo().join(".loom-project")).unwrap();
+    std::fs::write(f.repo().join(".loom-project/project.json"), project).unwrap();
+    let fifo = f.repo().join(".loom/config.json");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let mut cmd = f.base(BIN, true);
+    cmd.args(["guard", "bash", "--shadow", "--deadline-ms", deadline_ms]);
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(f.input(command).as_bytes())
+        .unwrap();
+    (child, fifo, f)
+}
+
+fn exit_within(
+    child: &mut std::process::Child,
+    bound: Duration,
+    what: &str,
+) -> (std::process::ExitStatus, Duration) {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return (status, start.elapsed());
+        }
+        if start.elapsed() > bound {
+            let _ = child.kill();
+            panic!("{what}: still running after {bound:?}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn force_push_main() -> String {
     // Assembled so this file never holds the literal phrase a guard scans for.
     format!("git push --force origin {}", "main")
 }
+
+/// The project tier for [`stalled_shadow`]: the shadow on, sampling at 0.05.
+const SHADOW_ON: &str = r#"{"guards":{"rustShadow":true,"rustShadowSample":0.05}}"#;
 
 #[test]
 fn enforcing_mode_prints_the_hook_contract_and_exits_zero() {
@@ -272,7 +348,8 @@ fn shadow_config_opt_out_is_honoured() {
 #[test]
 fn the_process_stops_itself_at_its_deadline() {
     let f = Fixture::new();
-    // stdin is never closed, so the read blocks; the deadline ends it.
+    // stdin is never closed, so the read blocks; the deadline ends it. No
+    // payload was evaluated, so it leaves no record either.
     let mut cmd = f.base(BIN, true);
     cmd.args(["guard", "bash", "--shadow", "--deadline-ms", "50"]);
     let mut child = cmd.spawn().unwrap();
@@ -287,6 +364,310 @@ fn the_process_stops_itself_at_its_deadline() {
     };
     assert_eq!(status.code(), Some(0));
     assert!(f.records().is_empty());
+}
+
+#[test]
+fn a_deadline_during_an_evaluation_leaves_one_deadline_record() {
+    // A valid payload, the shadow on, tracing on, a writable journal, and
+    // the evaluation stalled in the crate's config read: the deadline ends
+    // it and that is the one record the invocation writes.
+    let (mut child, _fifo, f) = stalled_shadow(&format!("rm -rf {}", "/"), "500", SHADOW_ON);
+    let (status, elapsed) =
+        exit_within(&mut child, Duration::from_secs(10), "no exit at the deadline");
+    assert_eq!(status.code(), Some(0));
+    assert!(
+        elapsed >= Duration::from_millis(480) && elapsed < Duration::from_secs(5),
+        "exited at {elapsed:?}, not at the 500 ms deadline"
+    );
+    let out = child.wait_with_output().unwrap();
+    assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+    let all = lines(&f);
+    assert_eq!(all.len(), 1, "one deadline record and nothing else: {all:?}");
+    let a = attrs(&all[0]);
+    assert_eq!(a["loom.guard.deadline"], "true");
+    assert_eq!(a["loom.guard.sample_p"], "0.05");
+    assert_eq!(a["loom.role"], "builder");
+    assert_eq!(a["loom.guard.command_sha"], command_sha(format!("rm -rf {}", "/").as_bytes()));
+    for absent in [
+        "loom.guard.verdict",
+        "loom.guard.rule",
+        "loom.guard.category",
+        "loom.guard.would",
+        "loom.guard.parse",
+        "loom.guard.unresolved",
+        "loom.guard.bash_verdict",
+        "loom.guard.bash_rule",
+        "loom.guard.agree",
+        "loom.guard.eval_us",
+        "loom.guard.sampled",
+    ] {
+        assert!(!a.contains_key(absent), "{absent} on a deadline record: {a:?}");
+    }
+    let body = std::fs::read_to_string(f.journal()).unwrap();
+    assert!(!body.contains("rm -rf"), "{body}");
+}
+
+#[test]
+fn a_deadline_after_the_evaluation_leaves_only_the_completed_record() {
+    // The same stall, released well before the deadline: the evaluation
+    // completes and its record stands alone, with no deadline record beside
+    // it when the deadline passes afterwards.
+    let (child, fifo, f) = stalled_shadow(&format!("rm -rf {}", "/"), "500", SHADOW_ON);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+        writer.write_all(b"{}").unwrap();
+        drop(writer);
+        tx.send(()).unwrap();
+    });
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("the evaluation never reached its config read");
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+    let all = lines(&f);
+    assert_eq!(all.len(), 1, "{all:?}");
+    let a = attrs(&all[0]);
+    assert_eq!(a["loom.guard.verdict"], "deny");
+    assert!(!a.contains_key("loom.guard.deadline"), "{a:?}");
+    assert_eq!(a["loom.guard.sampled"], "false");
+    assert_eq!(a["loom.guard.sample_p"], "0.05");
+}
+
+#[test]
+fn a_deadline_during_an_opted_out_evaluation_leaves_nothing() {
+    // The shadow off by config: the daemon returns before any evaluation
+    // is under way, so the deadline has nothing to record.
+    let (mut child, _fifo, f) = stalled_shadow(
+        &format!("rm -rf {}", "/"),
+        "500",
+        r#"{"guards":{"rustShadow":false,"rustShadowSample":1}}"#,
+    );
+    let (status, _) = exit_within(&mut child, Duration::from_secs(10), "no exit at the deadline");
+    assert_eq!(status.code(), Some(0));
+    assert!(lines(&f).is_empty());
+}
+
+#[test]
+fn a_stalled_append_keeps_its_write_grace_and_leaves_no_deadline_record() {
+    let f = Fixture::new();
+    std::fs::create_dir_all(f.context_file().parent().unwrap()).unwrap();
+    // The journal, held locked by this test: the record's append waits on
+    // it for the journal's own 1 s budget, which the deadline cuts short.
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(f.journal())
+        .unwrap();
+    held.lock().unwrap();
+    let mut cmd = f.base(BIN, true);
+    cmd.args(["guard", "bash", "--shadow", "--deadline-ms", "300"]);
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(f.input(&format!("rm -rf {}", "/")).as_bytes())
+        .unwrap();
+    let (status, elapsed) =
+        exit_within(&mut child, Duration::from_secs(5), "no exit at the deadline");
+    assert_eq!(status.code(), Some(0));
+    assert!(
+        elapsed < Duration::from_millis(950),
+        "the journal's lock budget, not the deadline and its grace, ended it: {elapsed:?}"
+    );
+    assert!(f.records().is_empty());
+}
+
+#[test]
+fn a_deadline_record_whose_append_stalls_is_bounded_by_the_write_grace() {
+    let (mut child, _fifo, f) = stalled_shadow(&format!("rm -rf {}", "/"), "300", SHADOW_ON);
+    std::fs::create_dir_all(f.context_file().parent().unwrap()).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(f.journal())
+        .unwrap();
+    held.lock().unwrap();
+    let (status, elapsed) =
+        exit_within(&mut child, Duration::from_secs(5), "no exit at the deadline");
+    assert_eq!(status.code(), Some(0));
+    assert!(
+        elapsed < Duration::from_millis(950),
+        "the deadline record's append outran its grace: {elapsed:?}"
+    );
+    assert!(lines(&f).is_empty());
+}
+
+#[test]
+fn a_deadline_record_that_cannot_be_journalled_still_exits_zero() {
+    let (child, _fifo, f) = stalled_shadow(&format!("rm -rf {}", "/"), "500", SHADOW_ON);
+    // The journal path is a directory: every append fails.
+    std::fs::create_dir_all(f.journal()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+}
+
+#[test]
+fn a_configured_probability_samples_every_completed_evaluation() {
+    let f = Fixture::new();
+    // p = 1 by env: a clean agreeing allow is recorded, as a sample member.
+    let out = f.guard_with(
+        "git status",
+        &["--shadow", "--bash-verdict", "allow"],
+        &[("LOOM_GUARD_RUST_SHADOW_SAMPLE", "1")],
+    );
+    assert!(out.status.success() && out.stdout.is_empty());
+    let recs = f.records();
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    let a = attrs(&recs[0]);
+    assert_eq!(a["loom.guard.verdict"], "allow");
+    assert_eq!(a["loom.guard.bash_verdict"], "allow");
+    assert_eq!(a["loom.guard.agree"], "true");
+    assert_eq!(a["loom.guard.parse"], "understood");
+    assert_eq!(a["loom.guard.sampled"], "true");
+    assert_eq!(a["loom.guard.sample_p"], "1");
+    assert!(a["loom.guard.eval_us"]
+        .as_str()
+        .is_some_and(|t| t.parse::<u64>().is_ok()));
+    for absent in [
+        "loom.guard.rule",
+        "loom.guard.category",
+        "loom.guard.would",
+        "loom.guard.unresolved",
+        "loom.guard.bash_rule",
+        "loom.guard.deadline",
+    ] {
+        assert!(!a.contains_key(absent), "{absent}: {a:?}");
+    }
+    // An unusual evaluation is selected by the same rule, and still
+    // carries its verdict.
+    let out = f.guard_with(
+        &format!("rm -rf {}", "/"),
+        &["--shadow", "--bash-verdict", "deny"],
+        &[("LOOM_GUARD_RUST_SHADOW_SAMPLE", "1")],
+    );
+    assert!(out.status.success() && out.stdout.is_empty());
+    let recs = f.records();
+    assert_eq!(recs.len(), 2, "{recs:?}");
+    let a = attrs(&recs[1]);
+    assert_eq!(a["loom.guard.verdict"], "deny");
+    assert_eq!(a["loom.guard.sampled"], "true");
+    assert_eq!(a["loom.guard.sample_p"], "1");
+}
+
+#[test]
+fn without_a_probability_the_recording_rule_is_what_it_was() {
+    let f = Fixture::new();
+    // Unset: a clean allow writes nothing; an unusual call is recorded as
+    // no member.
+    let out = f.guard("git status", true, &["--shadow", "--bash-verdict", "allow"]);
+    assert!(out.status.success() && out.stdout.is_empty());
+    assert!(f.records().is_empty());
+    let out = f.guard(&format!("rm -rf {}", "/"), true, &["--shadow", "--bash-verdict", "deny"]);
+    assert!(out.status.success() && out.stdout.is_empty());
+    let recs = f.records();
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    let a = attrs(&recs[0]);
+    assert_eq!(a["loom.guard.sampled"], "false");
+    assert_eq!(a["loom.guard.sample_p"], "0");
+    // Zero, malformed and out of range, by env and by config, each mean no
+    // sampling: a clean allow writes nothing under every one of them.
+    std::fs::remove_file(f.journal()).unwrap();
+    std::fs::create_dir_all(f.repo().join(".loom")).unwrap();
+    let cases: [(Option<&str>, Option<&str>); 9] = [
+        (Some("0"), None),
+        (Some("high"), None),
+        (Some("1.5"), None),
+        (Some("-0.1"), None),
+        (Some(""), None),
+        (None, Some(r#"{"guards":{"rustShadowSample":0}}"#)),
+        (None, Some(r#"{"guards":{"rustShadowSample":"5%"}}"#)),
+        (None, Some(r#"{"guards":{"rustShadowSample":2}}"#)),
+        // The env var decides first: zero beats a config probability.
+        (Some("0"), Some(r#"{"guards":{"rustShadowSample":1}}"#)),
+    ];
+    for (env, config) in cases {
+        let extra: Vec<(&str, &str)> = env
+            .map(|v| vec![("LOOM_GUARD_RUST_SHADOW_SAMPLE", v)])
+            .unwrap_or_default();
+        if let Some(json) = config {
+            std::fs::write(f.repo().join(".loom/config.json"), json).unwrap();
+        } else if f.repo().join(".loom/config.json").exists() {
+            std::fs::remove_file(f.repo().join(".loom/config.json")).unwrap();
+        }
+        let out = f.guard_with("git status", &["--shadow", "--bash-verdict", "allow"], &extra);
+        assert!(out.status.success() && out.stdout.is_empty(), "{env:?} {config:?}");
+        assert!(f.records().is_empty(), "sampled under {env:?} {config:?}");
+    }
+}
+
+#[test]
+fn the_probability_is_read_from_repo_config_and_the_project_tier_beats_the_legacy_one() {
+    let f = Fixture::new();
+    std::fs::create_dir_all(f.repo().join(".loom")).unwrap();
+    std::fs::write(f.repo().join(".loom/config.json"), r#"{"guards":{"rustShadowSample":1}}"#)
+        .unwrap();
+    let out = f.guard("git status", true, &["--shadow", "--bash-verdict", "allow"]);
+    assert!(out.status.success() && out.stdout.is_empty());
+    let recs = f.records();
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(attrs(&recs[0])["loom.guard.sample_p"], "1");
+    // The project tier decides first, a string counting like a number: were
+    // the legacy tier read instead, no record or one at 0.25 would appear.
+    std::fs::create_dir_all(f.repo().join(".loom-project")).unwrap();
+    std::fs::write(f.repo().join(".loom/config.json"), r#"{"guards":{"rustShadowSample":0.25}}"#)
+        .unwrap();
+    std::fs::write(
+        f.repo().join(".loom-project/project.json"),
+        r#"{"guards":{"rustShadowSample":"1"}}"#,
+    )
+    .unwrap();
+    let out = f.guard("git status", true, &["--shadow", "--bash-verdict", "allow"]);
+    assert!(out.status.success() && out.stdout.is_empty());
+    let recs = f.records();
+    assert_eq!(recs.len(), 2, "{recs:?}");
+    assert_eq!(attrs(&recs[1])["loom.guard.sample_p"], "1");
+    // The env var decides before both: zero beats either config probability.
+    let out = f.guard_with(
+        "git status",
+        &["--shadow", "--bash-verdict", "allow"],
+        &[("LOOM_GUARD_RUST_SHADOW_SAMPLE", "0")],
+    );
+    assert!(out.status.success() && out.stdout.is_empty());
+    assert_eq!(f.records().len(), 2, "sampled under env 0");
+}
+
+#[test]
+fn a_partial_probability_selects_the_same_command_both_ways() {
+    // p = 0.5: one clean command, evaluated 60 times. The draw is per
+    // invocation and independent of the command, so the same command is
+    // both recorded and skipped, roughly half the time each.
+    const RUNS: usize = 60;
+    let f = Fixture::new();
+    for _ in 0..RUNS {
+        let out = f.guard_with(
+            "git status",
+            &["--shadow", "--bash-verdict", "allow"],
+            &[("LOOM_GUARD_RUST_SHADOW_SAMPLE", "0.5")],
+        );
+        assert!(out.status.success() && out.stdout.is_empty());
+    }
+    let recs = f.records();
+    assert!(
+        (12..=48).contains(&recs.len()),
+        "{} of {RUNS} recorded: the draw is not a coin per invocation",
+        recs.len()
+    );
+    assert!(recs
+        .iter()
+        .all(|r| attrs(r)["loom.guard.sampled"] == "true"));
 }
 
 #[test]

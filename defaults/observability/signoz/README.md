@@ -365,14 +365,18 @@ live store (PR #10565); the one-hour 10 % reconciliation is #10343's Slice 3.
 `guard-soak.sql` (#17569, part of #17177) reads the two spans the
 destructive-command guards write — the bash guard's `guard.verdict` (one per
 ask or deny it enforced) and the Rust guard's `guard.shadow` (one per call it
-would act on, could not fully read, or disagrees with bash about) — and lays
-out the rows behind the four switch-over gates of
-[#17242](https://github.com/2AMLogic/loom/issues/17242) beside the per-rule
-review the operator's addendum asked for. It judges nothing: two of the four
-gates pass on a zero, so the file exists to make each zero legible. Section 0
-is the arrival preflight; sections 1–10 are the review, which the saved-view
-table's one row for it summarises. The command below binds UTC window bounds
-by setting the ClickHouse session time zone to UTC.
+would act on, could not fully read, or disagrees with bash about, plus — since
+#17568 — a fixed-probability sample of every other completed evaluation and a
+record per evaluation its deadline ended) — and lays out the rows behind the
+four switch-over gates of [#17242](https://github.com/2AMLogic/loom/issues/17242)
+beside the per-rule review the operator's addendum asked for and the sample's
+figures. It judges nothing: two of the four gates pass on a zero, so the file
+exists to make each zero legible. Section 0 is the arrival preflight;
+sections 1–5 and 8–10 are the review over the unusual calls, which the saved-view
+table's one row for it summarises; sections 6, 7 and 11 are the sample — the
+`eval_us` quantiles, the parse-status shares and the evaluated-call estimate —
+and the deadline records that bound its coverage. The command below binds UTC
+window bounds by setting the ClickHouse session time zone to UTC.
 
 ```console
 docker compose --env-file /absolute/private/signoz.env -f pours/deployment/compose.yaml exec -T loom-signoz-telemetrystore-clickhouse-0-0 clickhouse-client --multiquery --session_timezone=UTC --param_since='2026-12-14 00:00:00' --param_until='2026-12-21 00:00:00' < guard-soak.sql
@@ -399,12 +403,26 @@ executing the committed SQL verbatim against the same pinned ClickHouse
   `loom.guard.verdict` alone reports as missed every catastrophic deny whose
   Rust rule is still in log mode; the test runs that misreading as a
   counterfactual and watches a match turn into a miss.
-- **The shadow records unusual calls only.** There is no row for an agreed
-  clean allow, so the store has no count of evaluated calls. Sections 6–8
-  (latency, parse status, construct classes) are therefore triage lists over
-  the recorded calls, **not rates**, and print no share: the "under 1 % of
-  evaluated calls" gate and the p99 over all evaluated calls need the
-  denominator #17568 will record.
+- **A shadow row is one of three kinds.** The recording rule's four
+  conditions make a row *unusual* (Rust would act, could not fully read the
+  command, or disagrees with bash), and those were the only rows before
+  #17568: an agreed clean allow wrote nothing, so the store had no count of
+  evaluated calls. Since #17568 every completed evaluation is also *selected*
+  with probability `p` (`guards.rustShadowSample`, off by default), whatever
+  its outcome, and a selected row carries `loom.guard.sampled = true` and
+  `loom.guard.sample_p = p`; an evaluation the shadow's own deadline ended
+  leaves a third kind, a *deadline record* marked `loom.guard.deadline = true`
+  with no verdict at all. Sections 1–5, 8 and 10 read the unusual rows only,
+  so their figures are what they were before the sample; sections 6 and 7
+  read the sample members, one row per `p`, and are the fleet's `eval_us`
+  quantiles and parse-status shares for the #17242 gates; section 11 is
+  `sampled / p` — the evaluated-call estimate, NULL over no member, never 0 —
+  beside the deadline records, which are the sample's coverage limit. With no
+  `p` configured the member sections return nothing rather than passing the
+  unusual calls off as the fleet. The test adds sampled clean allows and
+  deadline records to the fixture and asserts that sections 1–5 and 8–10 do
+  not move, that two probabilities in one window stay apart, and that the
+  pooled latency of those cohorts describes neither.
 - **Rule ids are mapped and the engines do not share them.** Both spans carry
   a rule through the same mapping (a command-derived or regex suffix becomes
   its leading word plus `h` and a 12-hex sha256), but bash's
@@ -634,7 +652,7 @@ return 0 on every row instead of erroring. Policy and pipeline:
 | Host/token gauges | Metrics Explorer: the actual emitted names and units — the shared fixture emits `loom.tokens.usage_fraction` and `loom.tokens.exhausted` only, labelled by `account`. An absent series is not a measured zero: the fixture's `synthetic-unknown` account intentionally has no `usage_fraction` point while `synthetic-zero` has `0.0` (`fixture-queries.sql` 7) |
 | Subscription quota utilization | Dashboards → New dashboard `Loom quota` → Time series panel. Metric `loom.tokens.usage_fraction` (5-hour window) and a second query on `loom.tokens.usage_fraction_weekly` (rolling 7-day window, #9005), aggregation **Max**, group by `provider`, `account`; time range 7 days. Providers with no utilization source (Codex, OpenCode/Z.ai, Kimi) have no series at all — a gap, never a `0`. Last week's used fraction per provider and the idle headroom thrown away at each weekly reset need window functions, so they live in SQL only (`quota-utilization.sql` 1–3) |
 | GitHub bucket shadow spend | Dashboards → `Loom quota` → Time series panel. Metric `github.ratelimit.used`, aggregation **Max**, group by `account`, `owner`, `resource` (`owner = '-'` is an operator's ambient login; a pre-#10571 daemon's label set can carry two interleaved windows, so the panel is a browsing surface). The per-hour increments, the attributed `loom.forge.calls` and the shadow band need window functions and a join, so they live in SQL only (`github-shadow.sql` 1–5) |
-| Guard soak gates | Trace Explorer: filter span name `guard.shadow`, group by `loom.guard.bash_verdict` and `loom.guard.verdict`; then `guard.verdict` by `loom.guard.category` and `loom.guard.rule`. A browsing surface only: `loom.guard.would` (what a log-mode rule would do) is a third column, rule ids are hashed per engine, and the missed-catastrophic join needs the execution and command hash, so the four #17242 gates and the per-rule review live in SQL only (`guard-soak.sql` 0–10) |
+| Guard soak gates | Trace Explorer: filter span name `guard.shadow`, group by `loom.guard.bash_verdict` and `loom.guard.verdict`; then `guard.verdict` by `loom.guard.category` and `loom.guard.rule`. A browsing surface only: `loom.guard.would` (what a log-mode rule would do) is a third column, rule ids are hashed per engine, and the missed-catastrophic join needs the execution and command hash, so the four #17242 gates and the per-rule review live in SQL only (`guard-soak.sql` 0–11) |
 | Ready-queue dwell | Dashboards → New dashboard `Loom queue` → Time series panel. Metric `loom.queue.oldest_wait`, aggregation **Max**, group by `host.id`, `state`; time range 7 days. A second panel on `loom.queue.starved` (Max, group by `host.id`, `state`) is the alert's own signal. Disposition reasons, mean dispatch wait and one issue's admission trail need `JSONExtractString`/span reads and stay SQL-only (`queue-dwell.sql` 1–5) |
 | Queue starvation alert | Alerts → Import `alerts/queue-starvation.json`. Fires when `loom.queue.starved` for `state = 'ready'` stays above threshold for the 15-minute eval window on any one host; the alert's own query is `queue-dwell.sql` 1 narrowed to that state, minus its `HAVING starved > 0` so SigNoz can still see the series recover. The embedded query plus the committed threshold are executed against the pinned ClickHouse by `signoz_queue_starvation_alert.rs` (see "Queue dwell and starvation queries" above); no rule evaluator or notification has run ([#9006](https://github.com/2AMLogic/loom/issues/9006)) |
 | Host disk alerts | Alerts → Import `alerts/host-disk-low.json` (warning) and `alerts/host-disk-critical.json` (critical). Both read the direct OTLP gauges `loom.host.worktree_root_free_gb` and `loom.host.worktree_volume.{free,total}_bytes` (no loom-ui d1-export hop), one row per host labelled `host.name`, falling back to `host.id` for series whose `host.name` is empty, over a 60-minute window. Level arm: every free-GB reading in the last 10 minutes breaches (the window's `max` is under the threshold, so one healthy reading clears it). Warning: < 30 GB or < 10% of the volume, or a least-squares slope of free GB over the hour (at least 4 readings spanning 30 minutes, the latest within 10) projecting the volume full in < 6 h; critical: < 5 GB (so 0 included) or < 3%, or full in < 1 h. The percent arm needs the byte gauges; a host without them is judged on GB alone, and a host with no free-space gauge is unknown, never 0 GB. Executed against the pinned ClickHouse over a replay of free GB falling to 0, a 20 GB/h drain (warning only), a recovering host and a host alternating 0 GB and recovered readings within each minute (must not page), by `signoz_ops_alerts.rs`; no rule evaluator or notification has run (#10973) |

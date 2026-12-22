@@ -22,23 +22,46 @@
 //! [`DEFAULT_DEADLINE_MS`], at most [`MAX_DEADLINE_MS`]) enforced by the
 //! process itself, so the hook needs
 //! no `timeout(1)` (absent on stock macOS). Past it the process exits 0
-//! silently: allow when enforcing, no record in shadow.
+//! silently: allow when enforcing; in shadow, an evaluation under way leaves
+//! a deadline record (below) and anything else leaves none.
 //!
 //! # Recording rule (shadow)
 //!
 //! One `guard.shadow` span per evaluated Bash call, into the execution's
 //! trace journal (`LOOM_TRACE_CONTEXT_FILE`, parented on `LOOM_TRACEPARENT`),
-//! **only when** ([`should_record`]):
+//! **only when** ([`recorded_as`]):
 //!
 //! - the Rust decision is not allow, or
 //! - a log-mode rule fired (`would` is set), or
 //! - the parse status is not `understood`, or
-//! - the Rust decision differs from bash's.
+//! - the Rust decision differs from bash's ([`should_record`]: an *unusual*
+//!   call, always recorded); or
+//! - the evaluation was selected by the sample.
 //!
-//! An allow both engines agree on, read cleanly, with no rule firing, is the
-//! overwhelming majority of calls and writes nothing. Outside a traced
-//! execution the process reads nothing and writes nothing (and the hook does
-//! not spawn it).
+//! The sample is every other call: with probability `p`
+//! (`guards.rustShadowSample`, below) a completed evaluation is selected,
+//! whatever its outcome and independently of every other invocation, so the
+//! unusual calls included. `p` is `0` unless configured, and then an allow
+//! both engines agree on, read cleanly, with no rule firing — the
+//! overwhelming majority of calls — writes nothing, as before the sample
+//! existed. A recorded evaluation carries `loom.guard.sampled` (`true` for a
+//! sample member, `false` when only the four conditions recorded it) and
+//! `loom.guard.sample_p`. Outside a traced execution the process reads
+//! nothing and writes nothing (and the hook does not spawn it).
+//!
+//! # Deadline record (shadow)
+//!
+//! When the deadline ends an evaluation that is under way — a valid payload
+//! was read, the shadow is on and the evaluation has not completed — the
+//! deadline thread writes one `guard.shadow` span marked
+//! `loom.guard.deadline = true`, carrying the command hash, the `p` in force
+//! and the identity, and no verdict, rule, parse status or timing, because
+//! none was reached. It is the coverage limit on the sample: an evaluation
+//! the population estimate cannot count. One invocation writes a completed
+//! record or a deadline record, never both; an append under way keeps its
+//! write grace and never yields a deadline record; and an invocation the
+//! deadline catches before an evaluation (stdin not yet read, the shadow
+//! off) or after it leaves none.
 //!
 //! # What the span carries
 //!
@@ -50,8 +73,9 @@
 //! Shadow-only keys: `loom.guard.would`, `loom.guard.parse`,
 //! `loom.guard.unresolved` (the crate's closed construct classes),
 //! `loom.guard.bash_verdict`, `loom.guard.bash_rule`, `loom.guard.agree`,
-//! `loom.guard.eval_us`; plus `loom.role`, `loom.runtime`, `loom.repo`,
-//! `loom.sweep_id`. Never the command, a path, or a reason text.
+//! `loom.guard.eval_us`, `loom.guard.sampled`, `loom.guard.sample_p`; plus
+//! `loom.role`, `loom.runtime`, `loom.repo`, `loom.sweep_id`. Never the
+//! command, a path, or a reason text.
 //!
 //! `loom.guard.agree` compares bash's verdict with what the Rust guard would
 //! enforce if its firing rule were promoted ([`effective`]): the decision
@@ -65,12 +89,25 @@
 //! `.loom/config.json`), or `LOOM_GUARD_RUST_SHADOW=0`. The hook checks the
 //! env var before spawning; the config is read here, so the common (enabled)
 //! case costs the hook no `jq`.
+//!
+//! # Sample probability
+//!
+//! `guards.rustShadowSample` (`.loom-project/project.json`, else
+//! `.loom/config.json`; a number in `[0, 1]`, or a string that parses as
+//! one), or `LOOM_GUARD_RUST_SHADOW_SAMPLE`, resolved in the same order as
+//! `guards.rustShadow`: the env var when it holds a probability, else the
+//! project tier, else the legacy tier. Unset or `0` means `0`: no sampling,
+//! and so does a malformed or out-of-range config value at the tier it sits
+//! (a malformed env var holds no probability, so the config tiers decide).
+//! Its value is fleet sizing, not a default (#17242's rollout;
+//! `defaults/docs/guard-hooks.md`, "Rollout sizing").
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -98,6 +135,14 @@ pub const ATTR_BASH_RULE: &str = "loom.guard.bash_rule";
 pub const ATTR_AGREE: &str = "loom.guard.agree";
 /// Span attribute: microseconds spent in [`loom_guard::evaluate_with`].
 pub const ATTR_EVAL_US: &str = "loom.guard.eval_us";
+/// Span attribute: `true` when the evaluation is a member of the sample
+/// (`guards.rustShadowSample`), `false` when only the recording rule
+/// recorded it.
+pub const ATTR_SAMPLED: &str = "loom.guard.sampled";
+/// Span attribute: the inclusion probability in force, a decimal in `[0, 1]`.
+pub const ATTR_SAMPLE_P: &str = "loom.guard.sample_p";
+/// Span attribute: `true` on the record of an evaluation the deadline ended.
+pub const ATTR_DEADLINE: &str = "loom.guard.deadline";
 
 /// Default hard deadline for one `guard bash` process, from `main`.
 pub const DEFAULT_DEADLINE_MS: u64 = 50;
@@ -119,6 +164,9 @@ const MAX_UNRESOLVED: usize = 200;
 /// Env opt-out, and config key under `guards`.
 pub const SHADOW_ENV: &str = "LOOM_GUARD_RUST_SHADOW";
 const SHADOW_KEY: &str = "rustShadow";
+/// Env and config key for the sample's inclusion probability (module doc).
+pub const SAMPLE_ENV: &str = "LOOM_GUARD_RUST_SHADOW_SAMPLE";
+const SAMPLE_KEY: &str = "rustShadowSample";
 
 /// `loom-daemon guard …`. Parsed apart from the main CLI, before the runtime.
 #[derive(clap::Parser, Debug)]
@@ -240,17 +288,55 @@ fn run_cli(args: impl Iterator<Item = OsString>) {
 const EVAL_STACK_BYTES: usize = 256 << 20;
 
 /// Where a `guard bash` process is, for the deadline thread.
-const STATE_EVALUATING: u8 = 0;
-const STATE_WRITING: u8 = 1;
-static STATE: AtomicU8 = AtomicU8::new(STATE_EVALUATING);
+const STATE_READING: u8 = 0;
+const STATE_EVALUATING: u8 = 1;
+const STATE_WRITING: u8 = 2;
+const STATE_DONE: u8 = 3;
+static STATE: AtomicU8 = AtomicU8::new(STATE_READING);
 
-/// Exit 0 silently once `deadline` passes, unless a journal append is under
-/// way, which gets [`WRITE_GRACE`] more.
+/// The evaluation under way, for the deadline record. Set once, before the
+/// state leaves [`STATE_READING`].
+static EVALUATION: OnceLock<Evaluation> = OnceLock::new();
+
+/// What a shadow evaluation has when it starts: everything a record of it
+/// needs, whether the evaluation completes or the deadline ends it.
+#[derive(Clone)]
+pub struct Evaluation {
+    pub parent: TraceContext,
+    /// The execution's trace context file; the journal is its `.jsonl` sibling.
+    pub file: PathBuf,
+    /// The 12-hex command hash ([`command_sha`]), never the command.
+    pub sha: String,
+    /// The inclusion probability in force.
+    pub sample_p: f64,
+}
+
+/// Exit 0 once `deadline` passes. An evaluation still under way is this
+/// thread's to record: it takes the journal, so no completed record can
+/// follow, and appends the deadline record from a thread of its own so that
+/// append is bounded too. An append already under way keeps [`WRITE_GRACE`].
 fn arm_deadline(deadline: Duration) {
     let spawned = std::thread::Builder::new()
         .name("guard-deadline".into())
         .spawn(move || {
             std::thread::sleep(deadline);
+            if STATE
+                .compare_exchange(
+                    STATE_EVALUATING,
+                    STATE_WRITING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                let writer = std::thread::Builder::new()
+                    .name("guard-deadline-write".into())
+                    .spawn(record_deadline);
+                if let Err(e) = writer {
+                    log::debug!("guard_shadow: no deadline record thread: {e}");
+                    STATE.store(STATE_DONE, Ordering::Release);
+                }
+            }
             let grace_end = Instant::now() + WRITE_GRACE;
             while STATE.load(Ordering::Acquire) == STATE_WRITING && Instant::now() < grace_end {
                 std::thread::sleep(Duration::from_millis(2));
@@ -259,6 +345,50 @@ fn arm_deadline(deadline: Duration) {
         });
     if let Err(e) = spawned {
         log::debug!("guard_shadow: no deadline thread: {e}");
+    }
+}
+
+/// Appends the deadline record, then hands the journal back.
+fn record_deadline() {
+    if let Some(evaluation) = EVALUATION.get() {
+        let span = deadline_span(evaluation, &Identity::from_env(), Utc::now());
+        if let Err(e) = crate::telemetry::trace::journal::Journal::for_context(&evaluation.file)
+            .append_completed(span)
+        {
+            log::debug!("guard_shadow: deadline record not journalled: {e}");
+        }
+    }
+    STATE.store(STATE_DONE, Ordering::Release);
+}
+
+/// Ends the evaluation: appends `record` when there is one. The state leaves
+/// [`STATE_EVALUATING`] first, for [`STATE_WRITING`] when there is a record
+/// (so a deadline from now on waits out [`WRITE_GRACE`] rather than writing
+/// a deadline record) and for [`STATE_DONE`] when there is not. When the
+/// deadline thread has already taken the journal this never returns: it
+/// exits the process, and this thread must not reach `main`'s own exit
+/// over its record.
+fn end_evaluation(record: Option<SpanRecord>, file: &Path) {
+    let next = if record.is_some() {
+        STATE_WRITING
+    } else {
+        STATE_DONE
+    };
+    if STATE
+        .compare_exchange(STATE_EVALUATING, next, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        loop {
+            std::thread::park();
+        }
+    }
+    if let Some(span) = record {
+        if let Err(e) =
+            crate::telemetry::trace::journal::Journal::for_context(file).append_completed(span)
+        {
+            log::debug!("guard_shadow: span not journalled: {e}");
+        }
+        STATE.store(STATE_DONE, Ordering::Release);
     }
 }
 
@@ -281,14 +411,24 @@ fn run_bash(args: &BashArgs) {
             return;
         };
         let probe = FsProbe;
-        if !shadow_enabled(&env, hook.cwd.as_deref(), &probe) {
+        let Some(sample_p) = shadow_settings(&env, hook.cwd.as_deref(), &probe) else {
             return;
-        }
+        };
+        let sha = command_sha(hook.command.trim_end_matches('\n').as_bytes());
+        let evaluation = Evaluation {
+            parent,
+            file,
+            sha,
+            sample_p,
+        };
+        let _ = EVALUATION.set(evaluation.clone());
+        STATE.store(STATE_EVALUATING, Ordering::Release);
         let (verdict, eval_us) = evaluate(&hook, &env, &probe);
         let bash = Decision::from(args.bash_verdict);
-        if !should_record(&verdict, bash) {
-            return;
-        }
+        let draw = if sample_p > 0.0 { unit_draw() } else { 1.0 };
+        let Some(sampled) = recorded_as(&verdict, bash, sample_p, draw) else {
+            return end_evaluation(None, &evaluation.file);
+        };
         let span = shadow_span(
             &ShadowFacts {
                 verdict: &verdict,
@@ -296,18 +436,14 @@ fn run_bash(args: &BashArgs) {
                 bash,
                 bash_rule: &args.bash_rule,
                 eval_us,
+                sampled,
+                sample_p,
             },
             &Identity::from_env(),
             Utc::now(),
-            Some(&parent),
+            Some(&evaluation.parent),
         );
-        STATE.store(STATE_WRITING, Ordering::Release);
-        if let Err(e) =
-            crate::telemetry::trace::journal::Journal::for_context(&file).append_completed(span)
-        {
-            log::debug!("guard_shadow: span not journalled: {e}");
-        }
-        STATE.store(STATE_EVALUATING, Ordering::Release);
+        end_evaluation(Some(span), &evaluation.file);
         return;
     }
     let Some(input) = read_stdin() else {
@@ -399,42 +535,90 @@ fn evaluate(
     (verdict, eval_us)
 }
 
-/// `guards.rustShadow`: env first (`0|false|no|off` off, `1|true|yes|on` on),
-/// then `.loom-project/project.json`, else `.loom/config.json`, in the
-/// checkout `cwd` is in. Default on; only an explicit `false` turns it off.
-fn shadow_enabled(
+/// `guards.rustShadow` and `guards.rustShadowSample` (module docs), resolved
+/// together because they read the same two files: `None` when the shadow is
+/// off, else the inclusion probability in `[0, 1]` (`0`: no sampling). The
+/// shadow is env first (`0|false|no|off` off, `1|true|yes|on` on), then
+/// `.loom-project/project.json`, else `.loom/config.json`, in the checkout
+/// `cwd` is in; default on, and only an explicit `false` turns it off. The
+/// probability follows the same order, a tier deciding only when it holds
+/// a probability (the env var) or a value at all (a config file).
+fn shadow_settings(
     env: &dyn Fn(&str) -> Option<String>,
     cwd: Option<&str>,
     probe: &dyn RepoProbe,
-) -> bool {
-    match env(SHADOW_ENV).as_deref().map(str::trim) {
-        Some("0" | "false" | "no" | "off") => return false,
-        Some("1" | "true" | "yes" | "on") => return true,
-        _ => {}
+) -> Option<f64> {
+    let env_shadow = match env(SHADOW_ENV).as_deref().map(str::trim) {
+        Some("0" | "false" | "no" | "off") => return None,
+        Some("1" | "true" | "yes" | "on") => Some(true),
+        _ => None,
+    };
+    let mut sample_p = env(SAMPLE_ENV).as_deref().and_then(probability);
+    if env_shadow.is_some() && sample_p.is_some() {
+        return sample_p;
     }
     let Some(info) = repo_of(cwd, probe) else {
-        return true;
+        return Some(sample_p.unwrap_or(0.0));
     };
     let root = Path::new(&info.toplevel);
+    let mut shadow = env_shadow;
     for file in [".loom-project/project.json", ".loom/config.json"] {
-        if let Some(v) = config_flag(&root.join(file)) {
-            return v;
+        if shadow.is_some() && sample_p.is_some() {
+            break;
+        }
+        let Ok(text) = std::fs::read_to_string(root.join(file)) else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let Some(guards) = json.get("guards") else {
+            continue;
+        };
+        if shadow.is_none() {
+            shadow = guards.get(SHADOW_KEY).and_then(config_flag);
+            if shadow == Some(false) {
+                return None;
+            }
+        }
+        if sample_p.is_none() {
+            sample_p = guards.get(SAMPLE_KEY).and_then(config_probability);
         }
     }
-    true
+    shadow.unwrap_or(true).then_some(sample_p.unwrap_or(0.0))
 }
 
 /// `guards.rustShadow` in one config file: `Some(false)` for `false` or
 /// `"false"`, `Some(true)` for any other present value, `None` when absent
-/// or unreadable (so the next tier is consulted).
-fn config_flag(path: &Path) -> Option<bool> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let json: Value = serde_json::from_str(&text).ok()?;
-    let v = json.get("guards")?.get(SHADOW_KEY)?;
+/// or `null` (so the next tier is consulted).
+fn config_flag(v: &Value) -> Option<bool> {
     if v.is_null() {
         return None;
     }
     Some(!(v == &Value::Bool(false) || v.as_str() == Some("false")))
+}
+
+/// `guards.rustShadowSample` in one config file: `None` when `null` (so the
+/// next tier is consulted), else [`probability`] of the number or string,
+/// and `0` for anything else.
+fn config_probability(v: &Value) -> Option<f64> {
+    if v.is_null() {
+        return None;
+    }
+    Some(match v {
+        Value::Number(n) => n.as_f64().and_then(in_unit_interval).unwrap_or(0.0),
+        Value::String(s) => probability(s).unwrap_or(0.0),
+        _ => 0.0,
+    })
+}
+
+/// A probability in `[0, 1]`; `None` for anything else.
+fn probability(text: &str) -> Option<f64> {
+    in_unit_interval(text.trim().parse().ok()?)
+}
+
+fn in_unit_interval(p: f64) -> Option<f64> {
+    (p.is_finite() && (0.0..=1.0).contains(&p)).then_some(p)
 }
 
 /// What the Rust guard would enforce if its firing rule were promoted: the
@@ -447,13 +631,42 @@ pub fn effective(v: &Verdict) -> Decision {
     }
 }
 
-/// The recording rule (module doc).
+/// The recording rule's four conditions: an *unusual* call, always recorded.
 #[must_use]
 pub fn should_record(v: &Verdict, bash: Decision) -> bool {
     v.decision != Decision::Allow
         || v.would.is_some()
         || v.parse != ParseStatus::Understood
         || v.decision != bash
+}
+
+/// Whether a completed evaluation is recorded, and as what: `None` for an
+/// unselected clean allow, `Some(true)` for a sample member (`draw` is
+/// uniform in `[0, 1)`, against `p`) and `Some(false)` when only
+/// [`should_record`] recorded it. The draw is taken whatever the outcome,
+/// so the sample is of every completed evaluation; with `p` outside `(0, 1]`
+/// nothing is selected and only the four conditions record.
+#[must_use]
+pub fn recorded_as(v: &Verdict, bash: Decision, p: f64, draw: f64) -> Option<bool> {
+    let sampled = p > 0.0 && p <= 1.0 && draw < p;
+    (sampled || should_record(v, bash)).then_some(sampled)
+}
+
+/// A uniform draw from `[0, 1)`: the last four bytes of a v4 UUID, every
+/// bit of which is random (the version sits in its first half and the
+/// variant pair at the top of its second). The OS random source is fresh
+/// for every process, so whether a command is selected never depends on an
+/// earlier invocation of it. A failed draw reads as `1`, which selects
+/// nothing.
+fn unit_draw() -> f64 {
+    match std::panic::catch_unwind(uuid::Uuid::new_v4) {
+        Ok(id) => {
+            let mut tail = [0u8; 4];
+            tail.copy_from_slice(&id.as_bytes()[12..16]);
+            f64::from(u32::from_be_bytes(tail)) / 4_294_967_296.0
+        }
+        Err(_) => 1.0,
+    }
 }
 
 const fn parse_str(p: ParseStatus) -> &'static str {
@@ -499,6 +712,28 @@ pub struct ShadowFacts<'a> {
     /// The bash guard's rule tag (empty on allow).
     pub bash_rule: &'a str,
     pub eval_us: u64,
+    /// Whether the evaluation is a sample member ([`recorded_as`]).
+    pub sampled: bool,
+    /// The inclusion probability in force.
+    pub sample_p: f64,
+}
+
+/// The record's trace context: a child of `parent` when there is one, keyed
+/// on the span name, instant, pid and command hash, so a replayed record is
+/// the same span rather than a new one.
+fn record_context(
+    parent: Option<&TraceContext>,
+    at: DateTime<Utc>,
+    sha: &str,
+) -> (TraceContext, Option<crate::telemetry::trace::SpanId>) {
+    let name = SpanName::GuardShadow;
+    let started = crate::telemetry::trace::instant(at);
+    let pid = std::process::id().to_string();
+    let key = [name.as_str(), started.as_str(), pid.as_str(), sha];
+    match parent {
+        Some(p) => (p.derived_child(&key), Some(p.span_id.clone())),
+        None => (TraceContext::derived(name.as_str(), &key[1..]), None),
+    }
 }
 
 /// The `guard.shadow` span: a child of `parent` when there is one.
@@ -511,16 +746,10 @@ pub fn shadow_span(
 ) -> SpanRecord {
     let v = facts.verdict;
     let name = SpanName::GuardShadow;
-    let started = crate::telemetry::trace::instant(at);
-    let pid = std::process::id().to_string();
     // The bash guard hashes `$COMMAND`, a command substitution, which drops
     // trailing newlines; hash the same bytes so the two spans join.
     let sha = command_sha(facts.command.trim_end_matches('\n').as_bytes());
-    let key = [name.as_str(), started.as_str(), pid.as_str(), sha.as_str()];
-    let (context, parent_span_id) = match parent {
-        Some(p) => (p.derived_child(&key), Some(p.span_id.clone())),
-        None => (TraceContext::derived(name.as_str(), &key[1..]), None),
-    };
+    let (context, parent_span_id) = record_context(parent, at, &sha);
     let mut attributes = TraceAttributes::new();
     attributes.insert(ATTR_VERDICT.into(), v.decision.as_str().into());
     if let Some(rule) = v.rule {
@@ -541,6 +770,37 @@ pub fn shadow_span(
     }
     attributes.insert(ATTR_AGREE.into(), (effective(v) == facts.bash).to_string());
     attributes.insert(ATTR_EVAL_US.into(), facts.eval_us.to_string());
+    attributes.insert(ATTR_SAMPLED.into(), facts.sampled.to_string());
+    attributes.insert(ATTR_SAMPLE_P.into(), facts.sample_p.to_string());
+    identity.stamp(&mut attributes);
+    crate::telemetry::trace::provenance::stamp(&mut attributes);
+    SpanRecord {
+        context,
+        parent_span_id,
+        name,
+        started_at: at,
+        ended_at: at,
+        status: SpanStatus::Ok,
+        attributes,
+        events: Vec::new(),
+        links: Vec::new(),
+    }
+}
+
+/// The `guard.shadow` record of an evaluation the deadline ended (module
+/// doc): marked, and carrying only what was known before it started.
+#[must_use]
+pub fn deadline_span(
+    evaluation: &Evaluation,
+    identity: &Identity,
+    at: DateTime<Utc>,
+) -> SpanRecord {
+    let name = SpanName::GuardShadow;
+    let (context, parent_span_id) = record_context(Some(&evaluation.parent), at, &evaluation.sha);
+    let mut attributes = TraceAttributes::new();
+    attributes.insert(ATTR_DEADLINE.into(), "true".into());
+    attributes.insert(ATTR_SAMPLE_P.into(), evaluation.sample_p.to_string());
+    attributes.insert(ATTR_COMMAND_SHA.into(), evaluation.sha.clone());
     identity.stamp(&mut attributes);
     crate::telemetry::trace::provenance::stamp(&mut attributes);
     SpanRecord {

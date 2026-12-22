@@ -126,9 +126,11 @@ pub enum SpanName {
     #[serde(rename = "guard.verdict")]
     GuardVerdict,
     /// The Rust guard's verdict on one Bash call, evaluated in shadow beside
-    /// the enforcing bash guard (epic #17177): recorded only when the Rust
-    /// guard would act, could not fully read the command, or disagrees with
-    /// bash. Never the command, its paths or a reason text.
+    /// the enforcing bash guard (epic #17177): recorded when the Rust guard
+    /// would act, could not fully read the command, disagrees with bash, or
+    /// the evaluation was drawn into the fixed-probability sample (#17568);
+    /// the same span, marked, records an evaluation the deadline ended.
+    /// Never the command, its paths or a reason text.
     #[serde(rename = "guard.shadow")]
     GuardShadow,
     /// One host-side run of `buildGate.command` (Issue #11690): pre-flight's

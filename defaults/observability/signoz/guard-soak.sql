@@ -5,7 +5,7 @@
 --
 -- STATUS: vocabulary-guarded by `loom-daemon/tests/signoz_trial_artifacts.rs`
 -- (every span name and attribute below must still be emitted by the daemon
--- and forwarded by the gateway's span keep_keys), and all eleven statements
+-- and forwarded by the gateway's span keep_keys), and all twelve statements
 -- are executed verbatim against the pinned
 -- `clickhouse/clickhouse-server:25.12.5` by
 -- `loom-daemon/tests/signoz_guard_soak_queries.rs` in CI. Not yet run
@@ -18,17 +18,19 @@
 --
 --   guard.verdict  the BASH guard's record, one per ask or deny it enforced
 --                  (`loom.guard.verdict` is `ask` or `deny` here).
---   guard.shadow   the RUST guard's record, written ONLY for a call it would
---                  act on, could not fully read, or disagrees with bash
---                  about. A clean allow both engines agree on writes
---                  nothing, and every bash ask or deny has a shadow row
---                  when the shadow ran.
+--   guard.shadow   the RUST guard's record, one per completed evaluation it
+--                  would act on, could not fully read, or disagrees with
+--                  bash about, PLUS a fixed-probability sample of every
+--                  other completed evaluation (#17568), PLUS one record per
+--                  evaluation its own deadline ended. Header note 3 tells
+--                  the three apart. Every bash ask or deny has a shadow
+--                  row when the shadow ran.
 --
 -- Five things make this family easy to query WRONGLY, each returning a
 -- plausible number instead of an error:
 --
 --   1. EVERY span attribute is an OTLP string, so all of them, `eval_us`
---      included, are read from `attributes_string` and converted. A
+--      and `sample_p` included, are read from `attributes_string` and converted. A
 --      subscript into `attributes_number` returns 0 on every row.
 --
 --   2. Two different "Rust decisions" exist and the gates do not use the
@@ -44,14 +46,27 @@
 --      `loom.guard.verdict` alone reports as missed every catastrophic deny
 --      whose Rust rule is still in log mode.
 --
---   3. The shadow population is UNUSUAL calls only. The recording rule
---      above means there is no row for an agreed clean allow, so the store
---      has no count of evaluated calls: a missing shadow row is not a Rust
---      allow (the shadow may not have run at all), and the latency and
---      parse sections describe the recorded calls, not the fleet. Until
---      #17568 records a sample of all evaluated calls, sections 6, 7 and 8
---      are triage lists, not rates: none of them prints a share, because
---      the denominator does not exist yet.
+--   3. A shadow row is one of THREE kinds, and the sections read one kind
+--      each. A row is UNUSUAL when the recording rule's four conditions
+--      hold: Rust's effective decision is not `allow`, or the parse is not
+--      `understood`, or Rust's enforced decision differs from bash's
+--      verdict. Those were the only shadow rows before #17568, and
+--      sections 1-5 and 10 read exactly them. Since #17568 every completed
+--      evaluation is also SELECTED with probability `p`
+--      (`guards.rustShadowSample`, off by default) whatever its outcome: a
+--      selected row carries `loom.guard.sampled = true` and
+--      `loom.guard.sample_p = p`, the unusual ones included, and an
+--      unselected clean allow writes nothing. Sections 6 and 7 read these
+--      SAMPLE MEMBERS, the only rows that are a random sample of all
+--      evaluated calls, and section 11 counts them and the third kind. That
+--      third kind is a DEADLINE RECORD: an evaluation the shadow's own
+--      deadline ended, marked `loom.guard.deadline = true`, with no verdict,
+--      parse or timing at all, so a filter that assumes every shadow row has
+--      them misfiles it (an absent verdict is neither `allow` nor a deny).
+--      A row with no `loom.guard.sample_p` predates the sample, and is
+--      unusual. With no `p` configured there are no sample members, and
+--      sections 6, 7 and 11 say so (nothing, nothing, NULL) rather than
+--      reporting the unusual calls as if they were the fleet.
 --
 --   4. Rule ids are MAPPED, and the two engines do not share them. Both
 --      spans carry a rule through the same mapping (a command-derived or
@@ -73,6 +88,8 @@
 --      step can have no `loom.sweep` close in the store yet (still running,
 --      or exported late). Both are counted beside the figures they could
 --      have lowered, and a share over no counted step is NULL, never 0.
+--      The same holds for the sample: an estimate over no sample member is
+--      NULL, never 0 (section 11).
 --
 -- Delivery is at least once, so every statement de-duplicates on the span
 -- identity `(trace_id, span_id)` before counting (both spans derive that id
@@ -104,8 +121,9 @@
 -- 0. Preflight: did the spans arrive, and over what traffic? Run this FIRST.
 --    Two of the four gates pass on a zero, and a zero over an empty store is
 --    indistinguishable from a zero over a healthy soak. `rows` is de-duplicated
---    spans, `executions` the distinct traces, `steps` the distinct
---    `loom.sweep_id` values (an interactive session has none).
+--    spans of every kind (header note 3: unusual, sampled and deadline rows
+--    alike for `guard.shadow`), `executions` the distinct traces, `steps` the
+--    distinct `loom.sweep_id` values (an interactive session has none).
 SELECT name AS span,
        count() AS rows,
        uniqExact(trace_id) AS executions,
@@ -129,27 +147,32 @@ FROM (
 GROUP BY span
 ORDER BY span;
 
--- 1. Agreement: every shadow row by bash's verdict and Rust's EFFECTIVE
---    decision. This is what shadow mode exists to measure, and it is the
---    population every other shadow section is a slice of. `agree` is the
---    daemon's own flag for the same comparison; `agree_flag_mismatches`
---    must be 0, and a non-zero value means the daemon's definition of
---    agreement has moved and this file's `effective` is stale.
+-- 1. Agreement: every UNUSUAL shadow row (header note 3) by bash's verdict
+--    and Rust's EFFECTIVE decision. This is what shadow mode exists to
+--    measure, and it is the population every other shadow section is a
+--    slice of. `agree` is the daemon's own flag for the same comparison;
+--    `agree_flag_mismatches` must be 0, and a non-zero value means the
+--    daemon's definition of agreement has moved and this file's `effective`
+--    is stale. The `WHERE` recomputes the recording rule's conditions, so
+--    the sample's clean allows and the deadline records stay out and this
+--    matrix is what it was before the sample existed.
 SELECT bash_verdict,
        rust_effective,
        multiIf(bash_verdict = rust_effective, 'agree',
-               bash_verdict = 'allow', 'Rust would act, bash allowed',
-               rust_effective = 'allow', 'bash acted, Rust allowed',
-               'both acted, differently') AS agreement,
+                bash_verdict = 'allow', 'Rust would act, bash allowed',
+                rust_effective = 'allow', 'bash acted, Rust allowed',
+                'both acted, differently') AS agreement,
        count() AS calls,
        uniqExact(command_sha) AS hashes,
        countIf(agree != if(bash_verdict = rust_effective, 'true', 'false')) AS agree_flag_mismatches
 FROM (
     SELECT trace_id, span_id,
+           any(attributes_string['loom.guard.verdict']) AS verdict,
            any(if(attributes_string['loom.guard.verdict'] != 'allow',
-                  attributes_string['loom.guard.verdict'],
-                  if(attributes_string['loom.guard.would'] != '',
-                     attributes_string['loom.guard.would'], 'allow'))) AS rust_effective,
+                   attributes_string['loom.guard.verdict'],
+                   if(attributes_string['loom.guard.would'] != '',
+                      attributes_string['loom.guard.would'], 'allow'))) AS rust_effective,
+           any(attributes_string['loom.guard.parse']) AS parse,
            any(attributes_string['loom.guard.bash_verdict']) AS bash_verdict,
            any(attributes_string['loom.guard.agree']) AS agree,
            any(attributes_string['loom.guard.command_sha']) AS command_sha
@@ -159,6 +182,8 @@ FROM (
       AND timestamp < {until:DateTime}
     GROUP BY trace_id, span_id
 )
+WHERE verdict IN ('allow', 'ask', 'deny')
+  AND (rust_effective != 'allow' OR parse != 'understood' OR verdict != bash_verdict)
 GROUP BY bash_verdict, rust_effective
 ORDER BY bash_verdict, rust_effective;
 
@@ -440,55 +465,74 @@ ORDER BY denied_at, trace_id, command_sha;
 
 -- 6. Latency of the Rust evaluation, `loom.guard.eval_us` (the guard's own
 --    timing of `evaluate_with`, not process start, which #17242 measures on
---    a crew host outside the span): p50, p99 and max over the RECORDED calls
---    that carry a timing; `missing_timing` counts the recorded calls that do
---    not (absent or unparsable), and they stay out of the quantiles. A
---    measured 0 (under one microsecond) is a timing; with no timed call the
---    three statistics are NULL. Recorded calls are the unusual
---    ones (header note 3), so this is the tail over calls that fired a rule
---    or disagreed, not the fleet distribution: it can show a slow
---    evaluation, and cannot show the gate's p99 over all evaluated calls
---    until #17568 lands.
-SELECT count() AS calls,
+--    a crew host outside the span): p50, p99 and max over the SAMPLE MEMBERS
+--    (header note 3) that carry a timing; `missing_timing` counts the
+--    members that do not (absent or unparsable), and they stay out of the
+--    quantiles. A measured 0 (under one microsecond) is a timing; with no
+--    timed member the three statistics are NULL.
+--    One row per `loom.guard.sample_p`. A window that straddles a change of
+--    `p` holds two samples of two cohorts, and the pooled quantiles of those
+--    describe neither, so each `p` is reported on its own: a row is the
+--    fleet's p99 over the calls made while its `p` was in force, unusual
+--    calls included. With no `p` configured there are no members and this
+--    returns nothing: the unusual calls' timings are still in the store,
+--    but they are a tail over calls that fired a rule or disagreed, not a
+--    distribution, and the gate cannot be read from them.
+--    `loom.guard.sampled` is filtered on the raw row, before the
+--    de-duplicating GROUP BY.
+SELECT sample_p,
+       count() AS members,
        countIf(eval_us IS NULL) AS missing_timing,
        quantileExact(0.5)(eval_us) AS eval_p50_us,
        quantileExact(0.99)(eval_us) AS eval_p99_us,
        max(eval_us) AS eval_max_us
 FROM (
     SELECT trace_id, span_id,
+           any(attributes_string['loom.guard.sample_p']) AS sample_p,
            any(toUInt64OrNull(attributes_string['loom.guard.eval_us'])) AS eval_us
     FROM signoz_traces.signoz_index_v3
     WHERE name = 'guard.shadow'
+      AND attributes_string['loom.guard.sampled'] = 'true'
       AND timestamp >= {since:DateTime}
       AND timestamp < {until:DateTime}
     GROUP BY trace_id, span_id
-);
+)
+GROUP BY sample_p
+ORDER BY sample_p;
 
--- 7. Parse status of the RECORDED calls: `understood`, `unresolved` (a
---    construct the parser could not resolve) and `failed`. Counts, not
---    shares: the "under 1% of evaluated calls" gate needs the number of
---    evaluated calls, which the store does not have until #17568 lands, and
---    a share of recorded rows would read as a near-100% failure rate simply
---    because clean allows are not recorded. `hashes` is how many distinct
---    commands stand behind each status.
-SELECT parse,
+-- 7. Parse status of the SAMPLE MEMBERS (header note 3): `understood`,
+--    `unresolved` (a construct the parser could not resolve) and `failed`,
+--    each as `member_share` of the members at the same `p`. The "under 1 %
+--    of evaluated calls" gate is the `unresolved` and `failed` shares added,
+--    on one `p`'s rows. The share is over the sample, so it is an estimate:
+--    its precision is the realized `calls` (section 11 says how to size and
+--    read it), and a share over no member is NULL, never 0. With no `p`
+--    configured there are no members and this returns nothing; the unusual
+--    non-`understood` rows are still triaged, construct by construct, in
+--    section 8. `hashes` is how many distinct commands stand behind each
+--    status. One row per `p` and status, as in section 6.
+SELECT sample_p,
+       parse,
        count() AS calls,
        uniqExact(command_sha) AS hashes,
+       round(count() / nullIf(sum(count()) OVER (PARTITION BY sample_p), 0), 4) AS member_share,
        min(ts) AS first_seen,
        max(ts) AS last_seen
 FROM (
     SELECT trace_id, span_id,
            any(timestamp) AS ts,
+           any(attributes_string['loom.guard.sample_p']) AS sample_p,
            any(attributes_string['loom.guard.parse']) AS parse,
            any(attributes_string['loom.guard.command_sha']) AS command_sha
     FROM signoz_traces.signoz_index_v3
     WHERE name = 'guard.shadow'
+      AND attributes_string['loom.guard.sampled'] = 'true'
       AND timestamp >= {since:DateTime}
       AND timestamp < {until:DateTime}
     GROUP BY trace_id, span_id
 )
-GROUP BY parse
-ORDER BY calls DESC, parse;
+GROUP BY sample_p, parse
+ORDER BY sample_p, calls DESC, parse;
 
 -- 8. The constructs behind non-`understood` rows, by frequency: the
 --    triage list for "every failure has been triaged". `unresolved` carries
@@ -657,3 +701,51 @@ FROM (
 WHERE rust_rule != ''
 GROUP BY week, rust_rule
 ORDER BY week, selected_calls DESC, rust_rule;
+
+-- 11. Coverage: the evaluated-call population behind the sample, and the
+--     sample's limits (header note 3). `sampled_completions` is the sample
+--     members in the window, unusual calls included; `estimated_completions`
+--     is that count divided by `p`, the completed shadow evaluations the
+--     members stand for. One row per `p`: a window that straddles a change
+--     of `p` sums its rows, and never divides a mixed count by one
+--     probability. A `p` with no member estimates NULL, never 0: no sample,
+--     no estimate -- and the row with no `p` at all is the shadow traffic
+--     from before the sample existed.
+--     `deadline_records` counts the evaluations the shadow's own deadline
+--     ended: an evaluation that started and completed nothing, so it is in
+--     neither count above. It is the coverage limit on the sample. Those are
+--     the slowest evaluations by construction, and no quantile over
+--     completed evaluations (section 6) can include them, so read the count
+--     against the population: while it is far below 1 % of
+--     `deadline_records + estimated_completions`, the sample's p99 is the
+--     fleet's; at or above it, more than 1 % of evaluations ran past the
+--     deadline, the p99 of all of them is past it too, and section 6 cannot
+--     show that. `deadline_hashes` is how many distinct commands they are,
+--     and `deadline_sample_hashes` up to ten to inspect.
+--     Every count here is of shadow-enabled, traced Bash calls. An opted-out
+--     or untraced session writes nothing and is not visible as a gap.
+--     Sizing `p` for a soak, and the precision to expect from a realized
+--     `sampled_completions`, is `defaults/docs/guard-hooks.md`, "Rollout
+--     sizing".
+SELECT sample_p,
+       countIf(sampled) AS sampled_completions,
+       if(countIf(sampled) = 0,
+          NULL,
+          countIf(sampled) / nullIf(toFloat64OrNull(sample_p), 0)) AS estimated_completions,
+       countIf(deadline) AS deadline_records,
+       uniqExactIf(command_sha, deadline) AS deadline_hashes,
+       arraySort(groupUniqArrayIf(10)(command_sha, deadline)) AS deadline_sample_hashes
+FROM (
+    SELECT trace_id, span_id,
+           any(attributes_string['loom.guard.sample_p']) AS sample_p,
+           any(attributes_string['loom.guard.sampled'] = 'true') AS sampled,
+           any(attributes_string['loom.guard.deadline'] = 'true') AS deadline,
+           any(attributes_string['loom.guard.command_sha']) AS command_sha
+    FROM signoz_traces.signoz_index_v3
+    WHERE name = 'guard.shadow'
+      AND timestamp >= {since:DateTime}
+      AND timestamp < {until:DateTime}
+    GROUP BY trace_id, span_id
+)
+GROUP BY sample_p
+ORDER BY sample_p;
