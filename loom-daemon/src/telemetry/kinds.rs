@@ -230,6 +230,9 @@ pub mod kind_producer;
 /// `scope.memory` (#12241) — one agent scope's memory limit, peak and OOM kills.
 pub mod scope_memory;
 
+/// `script.invocation` (#17622) — one run of a no-caller operator script.
+pub mod script_invocation;
+
 /// `checkout.freshness` (#12509) — one managed checkout, measured against GitHub's tip.
 pub mod checkout_freshness;
 
@@ -630,6 +633,15 @@ macro_rules! telemetry_kind_table {
             /// tail (Issue #16734), joined to its failing `loom.sweep` span.
             /// OTLP-only. See [`step_stderr`].
             StepStderr = "step.stderr" => $crate::telemetry::kinds::step_stderr::StepStderrRecord,
+                gate: $crate::telemetry::NEW_KIND_SCHEMA_VERSION, otlp: Logs;
+
+            /// One run of a shipped operator script that has no in-repo caller
+            /// (Issue #17622): the script's basename from a closed set, the
+            /// start time, a per-run id and the recording build. No argument,
+            /// environment value or path. Recorded by a one-shot CLI into a
+            /// host-local journal and offered by the backfill pass. OTLP-only.
+            /// See [`script_invocation`].
+            ScriptInvocation = "script.invocation" => $crate::telemetry::kinds::script_invocation::ScriptInvocationRecord,
                 gate: $crate::telemetry::NEW_KIND_SCHEMA_VERSION, otlp: Logs;
 
             // APPEND NEW KINDS ABOVE THIS LINE (one row; `gate:` stays

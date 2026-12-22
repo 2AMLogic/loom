@@ -18,6 +18,16 @@
 # (e.g. no-colour or counter-less pass()/fail() variants, needle-before-haystack
 # argument order) must NOT source this library.
 
+# A suite run is not use (#17622). Four operator scripts leave a usage record
+# in a host-local journal each time they run (lib/script-helper.sh,
+# `loom-daemon script-invocation record`), and a daemon with export enabled
+# ships those records. Suites run the same scripts over and over, on developer
+# and fleet hosts alike, so every suite that sources this library turns the
+# record off: otherwise the suites' own runs would be counted, fleet-wide, as
+# operators using the scripts, and a suite would write under the real $HOME. A
+# suite that tests the record itself points this at its own temp directory.
+export LOOM_SCRIPT_INVOCATION_DIR=off
+
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[0;33m'

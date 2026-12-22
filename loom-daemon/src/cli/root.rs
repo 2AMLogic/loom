@@ -64,6 +64,8 @@ pub enum Commands {
     NativeMcp(crate::native_tools::mcp::McpArgs),
     /// Record or inspect non-blocking unattended harness/environment friction (#17334).
     ReportFriction(crate::report_friction::ReportFrictionArgs),
+    /// Record or list runs of the no-caller operator scripts (#17622).
+    ScriptInvocation(crate::script_invocation::ScriptInvocationArgs),
     /// Resolve prompt profiles or pre-expand `/loom:<role>` prompts for runtime adapters (#17339).
     ExpandPrompt(crate::expand_prompt_cli::ExpandPromptArgs),
     /// Initialize a Loom workspace in a target repository
@@ -2368,6 +2370,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
         } => handle_validate_command(&workspace, &format, strict, verbose),
         Commands::SweepOutcomes(args) => super::sweep_outcomes_cli::dispatch(args),
         Commands::ReportFriction(args) => crate::report_friction::dispatch(args),
+        Commands::ScriptInvocation(args) => crate::script_invocation::dispatch(args),
         Commands::ExpandPrompt(args) => crate::expand_prompt_cli::dispatch(args),
         Commands::FleetConfig(args) => super::fleet_config::dispatch(args),
         Commands::FleetDispatch(args) => args.run().await,

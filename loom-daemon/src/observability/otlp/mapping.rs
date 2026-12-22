@@ -37,6 +37,7 @@ mod role_draw;
 mod roster_change;
 mod run_state_request;
 mod scope_memory;
+mod script_invocation;
 mod session_output;
 mod stage_entry;
 mod stage_occupancy;
@@ -670,7 +671,8 @@ fn log_record_for(envelope: &TelemetryEnvelope) -> Option<LogRecord> {
         | TelemetryRecord::DispatchState(_)
         | TelemetryRecord::StageOccupancy(_)
         | TelemetryRecord::StageEntry(_)
-        | TelemetryRecord::CheckoutFreshness(_) => {
+        | TelemetryRecord::CheckoutFreshness(_)
+        | TelemetryRecord::ScriptInvocation(_) => {
             // One record, stamped at its own time; the body is the record's
             // JSON. Issue #10414: one self-update decision (the tick's start).
             // Issue #10744: one token-ranking refresh round (the round's
@@ -694,7 +696,8 @@ fn log_record_for(envelope: &TelemetryEnvelope) -> Option<LogRecord> {
                 .or_else(|| dispatch_state::log_parts(r))
                 .or_else(|| stage_occupancy::log_parts(r))
                 .or_else(|| stage_entry::log_parts(r))
-                .or_else(|| checkout_freshness::log_parts(r))?;
+                .or_else(|| checkout_freshness::log_parts(r))
+                .or_else(|| script_invocation::log_parts(r))?;
             time_unix_nano = at;
             body_override = Some(body);
             (event_name, severity, String::new(), attributes)

@@ -246,6 +246,35 @@ loom_daemon_self_bin_override() {
     printf '%s\n' "$LOOM_DAEMON_SELF_BIN"
 }
 
+# loom_locate_installed_daemon_bin -- the INSTALLED daemon only: tiers 1, 3 and
+# 4 of loom_locate_daemon_bin ($LOOM_DAEMON_BIN, PATH, the machine-level
+# install), and never a repo-local build (#17622).
+#
+# For a caller whose use of the daemon is optional and has to stay cheap: the
+# usage record in lib/script-helper.sh. The repo-local tiers can run
+# `cargo metadata` (#6208), and through a rustup proxy in a checkout that pins
+# a toolchain that can turn into a toolchain download -- a network wait and a
+# side effect, for something the caller would sooner skip. It also takes no
+# repo root, so it serves a script that is not run inside one.
+#
+# Echoes the path and returns 0; echoes nothing and returns 1 otherwise. Prints
+# no resolution trace, and is safe under `set -u` with $HOME unset.
+loom_locate_installed_daemon_bin() {
+    local candidate
+    if [[ -n "${LOOM_DAEMON_BIN:-}" && -x "${LOOM_DAEMON_BIN}" ]]; then
+        printf '%s\n' "$LOOM_DAEMON_BIN"
+        return 0
+    fi
+    candidate="$(command -v loom-daemon 2>/dev/null || true)"
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    candidate="${LOOM_DAEMON_BIN_DIR:-${HOME:-}/.local/bin}/loom-daemon"
+    [[ -x "$candidate" ]] || return 1
+    printf '%s\n' "$candidate"
+}
+
 # loom_resolve_self_daemon_bin -- the loom-daemon that IMPLEMENTS a caller's
 # ported logic, which is NOT the same binary loom_locate_daemon_bin names.
 #

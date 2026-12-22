@@ -67,6 +67,9 @@ pub const KIND_SILENCE: &[(&str, Option<i64>)] = &[
     ("daemon.run_state_request", None),
     ("scope.memory", None),
     ("step.stderr", None),
+    // Only when an operator runs one of the recorded scripts by hand
+    // (#17622): a host where nobody does legitimately emits none.
+    ("script.invocation", None),
     // Only while an alert holds (heartbeat) or on a transition.
     ("alert.transition", None),
 ];
