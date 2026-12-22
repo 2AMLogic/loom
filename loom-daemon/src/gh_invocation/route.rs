@@ -184,7 +184,7 @@ const CONTENT_FORGE_OPS: &[&str] = &["comment.create", "issue.create", "pr.creat
 /// or reopen that leaves a comment, or — for `gh api` alone, by gh's own
 /// method rule — a `POST` to an endpoint that does. A GraphQL mutation does
 /// not qualify on its argv: `/graphql` does not say what it creates.
-fn creates_content(args: &[String]) -> bool {
+pub(crate) fn creates_content(args: &[String]) -> bool {
     let (pos, flags) = split(args);
     let command = command_of(&pos);
     if CONTENT_COMMANDS.contains(&command) {

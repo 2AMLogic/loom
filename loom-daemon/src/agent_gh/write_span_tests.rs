@@ -42,6 +42,28 @@ fn writes_map_to_a_fixed_operation_vocabulary() {
         ),
         (&["pr", "edit", "7", "--title", "t"], Some("pr.edit")),
         (&["issue", "edit", "7", "--title", "t"], Some("issue.edit")),
+        // #17574: every other content creation is spanned too.
+        (&["issue", "create", "--title", "t"], Some("issue.create")),
+        (&["issue", "new"], Some("issue.create")),
+        (&["pr", "new"], Some("pr.create")),
+        (&["pr", "review", "9", "--approve"], Some("pr.review")),
+        (&["pr", "revert", "9"], Some("pr.revert")),
+        (&["issue", "close", "7", "-c", "done"], Some("issue.close")),
+        (&["issue", "reopen", "7", "--comment=x"], Some("issue.reopen")),
+        (&["pr", "close", "9", "--comment", "x"], Some("pr.close")),
+        (&["pr", "reopen", "9", "-c", "x"], Some("pr.reopen")),
+        (&["-R", "o/r", "issue", "create"], Some("issue.create")),
+        (&["api", "repos/o/r/issues/7/comments", "-f", "body=x"], Some("api.rest")),
+        (&["api", "--method=post", "repos/o/r/pulls/9/comments"], Some("api.rest")),
+        (
+            &["api", "--method", "POST", "repos/o/r/pulls", "--input", "-"],
+            Some("api.rest"),
+        ),
+        // Not spanned: writes that create nothing.
+        (&["issue", "close", "7"], None),
+        (&["pr", "close", "9"], None),
+        (&["api", "-X", "POST", "repos/o/r/issues/7/labels"], None),
+        (&["issue", "create", "--web"], None),
         // Not spanned: reads, merges (#12029), help, other commands.
         (&["pr", "view", "7"], None),
         (&["pr", "merge", "7"], None),

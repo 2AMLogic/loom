@@ -13,6 +13,10 @@
 //! and exit status reach the agent byte for byte. With no ambient context
 //! [`run`] declines and the caller execs, exactly as before. Reads, ETag-served
 //! routes and unclassified writes are never touched.
+//!
+//! Every argv that creates content is spanned (#17574), by the same rule that
+//! classifies the span ([`route::creates_content`]): a creation with no span
+//! would be missing from the content-creation count.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -20,7 +24,7 @@ use std::path::Path;
 use crate::gh_invocation::billing::{Billing, BillingClass};
 use crate::gh_invocation::telemetry::{self, InvocationSpan, Outcome};
 use crate::gh_invocation::{
-    accounting, transparent, AccessIntent, GhBinSource, GhInvocation, GhTarget, Operation,
+    accounting, route, transparent, AccessIntent, GhBinSource, GhInvocation, GhTarget, Operation,
     ParentContext,
 };
 
@@ -37,13 +41,19 @@ fn has_flag(args: &[String], flag: &str) -> bool {
 }
 
 /// The `github.operation` of a write `gh` argv the front spans, or `None`
-/// for anything else (reads, and writes this slice does not span).
+/// for anything else (reads, and writes that are not spanned).
 #[must_use]
 pub fn operation_of(args: &[String]) -> Option<&'static str> {
-    let (command, verb) = (args.first()?, args.get(1)?);
     if has_flag(args, "--help") || args.iter().any(|a| a == "-h" || a == "--web" || a == "-w") {
         return None;
     }
+    comment_or_edit_of(args).or_else(|| creation_of(args))
+}
+
+/// The pull request and comment writes spanned whether or not they create
+/// content (#13170).
+fn comment_or_edit_of(args: &[String]) -> Option<&'static str> {
+    let (command, verb) = (args.first()?, args.get(1)?);
     match (command.as_str(), verb.as_str()) {
         ("pr", "create") => Some("pr.create"),
         ("pr" | "issue", "comment") => Some(if has_flag(args, "--delete-last") {
@@ -68,6 +78,29 @@ pub fn operation_of(args: &[String]) -> Option<&'static str> {
     }
 }
 
+/// Any other content creation (#17574): an issue, a review, a closing or
+/// reopening comment, a `gh api` `POST`, under any alias or behind a leading
+/// global flag.
+fn creation_of(args: &[String]) -> Option<&'static str> {
+    if !route::creates_content(args) {
+        return None;
+    }
+    Some(match route::classify(args).command {
+        "api" => "api.rest",
+        "issue create" | "issue new" => "issue.create",
+        "issue comment" | "pr comment" => "comment.create",
+        "issue close" => "issue.close",
+        "issue reopen" => "issue.reopen",
+        "pr create" | "pr new" => "pr.create",
+        "pr close" => "pr.close",
+        "pr reopen" => "pr.reopen",
+        "pr review" => "pr.review",
+        "pr revert" => "pr.revert",
+        // A creation the classifier learns before this table is still spanned.
+        _ => "content.create",
+    })
+}
+
 /// The head a `pr create` publishes: `HEAD` of `cwd`, which is the branch
 /// `gh` itself would use. `None` — not a guess — when the call names its
 /// head (`--head`) or `HEAD` cannot be read.
@@ -89,7 +122,7 @@ fn head_sha(args: &[String], cwd: Option<&Path>) -> Option<String> {
 }
 
 /// Run `raw` as a spanned child of `next` and return its exit code, or `None`
-/// when this call is not spanned (not a classified write, or no ambient trace
+/// when this call is not spanned (not a spanned write, or no ambient trace
 /// context) and the caller must exec as before.
 ///
 /// `booked` is whether a `gh` facade invocation spawned this front (its

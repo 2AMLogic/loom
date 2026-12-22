@@ -980,7 +980,8 @@ reopening comment included; `other_write` for any other write; `read`), so
 content creation can be counted on its own. One creation is one
 `content_creating` span: when a facade invocation runs `gh` through the agent
 front, the front's nested span of that call is `other_write`, and a creation
-is never sampled out. Count those spans and nothing else, front or no front
+is never sampled out. A GraphQL mutation an agent sends itself is not counted.
+Count those spans and nothing else, front or no front
 (full rule in [`telemetry-schema.md`](telemetry-schema.md)):
 
 ```sql
