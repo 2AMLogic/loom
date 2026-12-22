@@ -695,6 +695,28 @@ fn a_stage_label_admitted_by_worker_policy_still_requires_proposal_authorship() 
     assert!(o.status.success(), "{}", err(&o));
     assert!(err(&o).contains("trusted proposal author"));
     assert_eq!(sandbox.direct_writes().len(), 1);
+    for role in ["architect", "hermit", "auditor"] {
+        let o = sandbox
+            .command(
+                Path::new(env!("CARGO_BIN_EXE_loom-daemon")),
+                &[
+                    "forge",
+                    "create-issue",
+                    "--title",
+                    "Proposal",
+                    "--body",
+                    "B",
+                    "--label",
+                    "loom:important",
+                ],
+                &worker,
+            )
+            .env("LOOM_ROLE", role)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", err(&o));
+        assert!(err(&o).contains("trusted proposal author"));
+    }
     assert!(worker.finish().is_empty());
 }
 

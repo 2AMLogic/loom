@@ -494,7 +494,7 @@ _create_args=(); _create_args+=(--title "$TITLE" --body-file -)
 for _l in "${LABELS[@]+"${LABELS[@]}"}"; do _create_args+=(--label "$_l"); done
 _create_rc=0; _create_err="$(mktemp)"
 ISSUE_URL="$(printf '%s' "$BODY" | "${LOOM_DAEMON_BIN:-loom-daemon}" forge create-issue "${_create_args[@]}" 2>"$_create_err")" || _create_rc=$?
-if [[ "$_create_rc" -eq 2 ]] && grep -Eqi "^error: unrecognized subcommand .create-issue." "$_create_err"; then
+if [[ "$_create_rc" -eq 2 ]] && grep -qi "unrecognized subcommand" "$_create_err"; then
   rm -f "$_create_err"
   ISSUE_URL="$(forge_gh_create_issue_rl_safe "$REPO_NWO" "$TITLE" "$BODY" "${LABELS[@]+"${LABELS[@]}"}")" || exit 1
 else

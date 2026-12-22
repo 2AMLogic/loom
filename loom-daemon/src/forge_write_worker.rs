@@ -226,7 +226,18 @@ fn has_control_phrase(body: &str) -> bool {
     // prefixes and the bare imperative variants in champion-pr-merge.md.
     // Routing may conservatively keep quoted or ambiguous phrases direct.
     static RELEASE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?im)(?:^|\b|please\s*,?\s*)(?:(?:clear|clearing|cleared|lift|lifting|lifted|override|overriding)(?:\s+(?:(?:this|the)\s+)?hold\b|\s*[:,.?!—-]|\s*$)|merge\s+(?:it\s+)?anyway\b|ok\s+to\s+merge\b|proceed\s+with\s+(?:the\s+)?merge\b)").expect("static release vocabulary")
+        regex::Regex::new(
+            r"(?imx)
+            (?:\b|please\s*,?\s*)
+            (?:
+                (?:clear|clearing|cleared|lift|lifting|lifted|override|overriding)
+                (?:\s+(?:(?:this|the)\s+)?hold\b|\s*[:,.?!—-]|\s*$)
+              | merge\s+(?:it\s+)?anyway\b
+              | ok\s+to\s+merge\b
+              | proceed\s+with\s+(?:the\s+)?merge\b
+            )",
+        )
+        .expect("static release vocabulary")
     });
     if RELEASE.is_match(body) {
         return true;
@@ -431,8 +442,8 @@ impl Direct {
             Self::Label(label) => {
                 format!("the Worker does not set {label} at create ({CREATE_LABELS_KEY})")
             }
-            Self::ProposalAuthor(label) => {
-                format!("a filing with {label} needs a trusted proposal author for promotion")
+            Self::ProposalAuthor(source) => {
+                format!("{source} needs a trusted proposal author for promotion")
             }
             Self::Shape(what) => format!("{what} is outside the Worker's limits"),
             Self::Scope(why) => format!("the target is outside this checkout's write scope: {why}"),
@@ -604,7 +615,7 @@ pub fn issue_eligible(
         // Only the ordinary priority labels are independent of the proposal
         // lifecycle. A broader Worker label policy cannot supply authorship.
         if !DEFAULT_CREATE_LABELS.contains(&name.as_str()) {
-            return Err(Direct::ProposalAuthor(label.clone()));
+            return Err(Direct::ProposalAuthor(format!("a filing with {label}")));
         }
     }
     if title.chars().count() > WORKER_MAX_TITLE_CHARS {
@@ -935,6 +946,15 @@ pub fn try_create_issue(
         Ok(ready) => ready,
         Err(why) => return Outcome::Direct(why),
     };
+    // The proposal-generating roles also need their authorship when a caller
+    // supplies only priority labels. Labels cannot attest who filed the issue.
+    let role = std::env::var("LOOM_ROLE").ok();
+    if let Some(role @ ("architect" | "hermit" | "auditor")) = role
+        .as_deref()
+        .and_then(crate::runtime_admission::canonical_role)
+    {
+        return Outcome::Direct(Direct::ProposalAuthor(format!("a filing by {role}")));
+    }
     if let Err(why) =
         issue_eligible(&settings, title, body, labels).and_then(|()| in_scope(cwd, nwo))
     {
