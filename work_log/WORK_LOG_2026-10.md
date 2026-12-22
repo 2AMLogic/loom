@@ -2,6 +2,34 @@
 
 Sections moved byte-for-byte from [WORK_LOG.md](../WORK_LOG.md) by `loom-daemon work-docs archive`.
 
+### 2026-10-22
+
+- **PR #13082**: test: pin stage-entry sources at tick level for mirror vs direct snapshots
+- **Issue #12312** (closed): Direct backend: standalone Loom discovery (GitHub or Gitea, `gh` only, the default), forge-neutral, one snapshot per tick, ETag cache and gatherConcurrency; CI parity tests for both forges
+- **PR #13075**: feat: keep one in-place status reaction per issue thread root in the fleet room
+- **Issue #13069** (closed): Narration: one status line per issue in the fleet room (react/edit in place, never touch the completion)
+- **PR #13072**: feat: route handoff envelopes to optional alerts room
+- **Issue #13070** (closed): Narration: optional alerts room for handoff/fleet-degraded envelopes (LOOM_SAFEHOUSE_ROOM_ALERTS)
+- **PR #13076**: fix(safehouse): stop claim ads threading, one heartbeat per host, qualify child task ids
+- **PR #13073**: chore(deps): Bump ip-address from 10.7.2 to 10.7.4 in /mcp-loom
+- **PR #13060**: feat: post a daemon-side reason comment when a Builder step ends noop or failed
+- **Issue #13054** (closed): Already-satisfied or verification-only issues loop: a no-op Builder result returns them to loom:issue and they are re-offered indefinitely
+- **PR #13066**: fix(security): refresh certificate validation and image runtimes
+- **PR #13064**: chore(harness): track latest CLIs — opencode 1.19.3→1.19.4
+- **PR #13061**: fix: clear check-claim MERGED_PR leg when issue was re-promoted after merge
+- **PR #13059**: fix: name MERGED_PR and TRIAGE as Builder refusal tokens
+- **Issue #13057** (closed): Dispatch keeps re-offering an issue whose claim guard deterministically hard-aborts
+- **Issue #13053** (closed): check-claim "work shipped" leg traps an issue the Champion re-promoted with remaining scope in a redispatch loop
+- **Issue #13024** (closed): [ci-daily] Supply Chain
+- **Issue #13006** (closed): Emit the daemon's captain status as a native OTLP carrier (is_captain) for the dashboard's SigNoz Live board
+- **PR #13010**: feat: emit loom.host.is_captain gauge over OTLP
+- **Issue #13047** (closed): Dedupe multi-line pass()/fail() helpers in 31 test suites via lib/assert.sh
+- **Issue #13045** (closed): Remove stale references to the retired shell-budget gate (#12106 leftovers)
+- **PR #13048**: refactor: source lib/assert.sh in 31 test suites with multi-line pass()/fail()
+- **PR #13046**: docs: remove stale references to the retired shell-budget gate
+- **Issue #12862** (closed): Design review: preserve worktree confinement while supporting orchestration checkpoint writes
+- **Issue #12808** (closed): The daemon stops calling the loom-ui dashboard: remove the /ingest exporter and the native-only queue.snapshot
+
 ### 2026-10-21
 
 - **PR #13039**: refactor: remove dead native_ingest column from telemetry kind registry
