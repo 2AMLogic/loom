@@ -192,7 +192,10 @@ fn proof_refuses_documentation_explicit_target_and_locked_layouts() {
         setup(&root);
         assert!(prove_build_tree(&root).is_err(), "{name}");
         assert!(has_untracked_user_work(wt), "{name}");
-        assert!(!generated_dirs(&root).is_empty(), "{name}: the seat pass still frees it");
+        assert!(
+            !generated_dirs(&root, &|| false).is_empty(),
+            "{name}: the seat pass still frees it"
+        );
     }
 }
 
@@ -283,11 +286,11 @@ fn generated_dirs_name_only_cargos_folders() {
         "debug/deps",
         "debug/incremental",
     ];
-    assert_eq!(rel(generated_dirs(&root)), own);
+    assert_eq!(rel(generated_dirs(&root, &|| false)), own);
 
     write(&root.join("x86_64-unknown-linux-gnu/CACHEDIR.TAG"), SIG.as_bytes());
     let mut with_triple = own.map(String::from).to_vec();
     with_triple.push("x86_64-unknown-linux-gnu/release/.fingerprint".into());
     with_triple.push("x86_64-unknown-linux-gnu/release/deps".into());
-    assert_eq!(rel(generated_dirs(&root)), with_triple);
+    assert_eq!(rel(generated_dirs(&root, &|| false)), with_triple);
 }

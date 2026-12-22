@@ -430,12 +430,13 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
     folders goes with it (operator, 2026-12-22): every real build has archives
     and build-script output there that cannot be told from user work.
     The marker (`CACHEDIR.TAG` or `.rustc_info.json`) must be a regular file
-    with Cargo-specific content; a cache tag needs both the shared signature
+    of at most 1 MiB with Cargo-specific content; a cache tag needs both the shared signature
     and Cargo's creator line. Git must resolve the listed checkout, its
     administration directory and its backlink to the same registration. Its
     index must be readable, and both that index and `HEAD` must show no
-    tracked paths under the directory. Discovery stops at nested Git
-    repositories, including submodules. A generated folder stays when it holds
+    tracked paths under the directory. Discovery opens nothing through a
+    symlink, stops when a maintenance turn's budget does, and stops at nested
+    Git repositories, including submodules. A generated folder stays when it holds
     Git metadata, or when any directory on the way to it does: the marked
     child, the profile directory or the root itself. The newest mtime anywhere beneath the tree must be past
     the age floor, so one recent note keeps all of it.
@@ -461,31 +462,23 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
     to a registered checkout, including locked and detached checkouts. An
     incomplete inventory, including a missing clone identity or an
     unresolved locked registration, stops cleanup and is reported as an
-    inspection error. Step scratch containing nested Git metadata is kept.
-  - **The uv cache.** With both `cache/` and `cache/uv` real directories
-    outside any checkout and `uv` on the image's `PATH`, `uv cache prune --offline --cache-dir cache/uv` runs
-    once per pass (bounded at 180s); the freed bytes are the size before
-    minus the size after. No `uv`, no cache, a failed or a hung prune is a
-    quiet no-op, never an error. The prune deletes any entry `uv` does not
-    recognise, so a cache holding anything besides `uv`'s lock, marker files
-    and versioned buckets (`wheels-v5/`), or a Git repository outside the
-    `git-v*` bucket, is left alone.
+    inspection error. Step scratch containing nested Git metadata is kept,
+    and so is all scratch below a scan root that is itself a checkout.
 
   A maintenance turn whose budget runs out starts no further removal, also
   when it runs out while a tree or a checkout is still being inspected.
 
   Each class has its own counters on the verb's outcome (`build_trees_*`,
-  `pytest_*`, `tmp_pytest_bytes`, `uv_cache_bytes`). Missing counters default
-  to zero for older session images. Build-tree, pytest, scratch, worktree
-  and uv measurements count a file's length once when the removal unlinks
+  `pytest_*`, `tmp_pytest_bytes`). Missing counters default
+  to zero for older session images. Build-tree, pytest, scratch and
+  worktree measurements count a file's length once when the removal unlinks
   its last hard link. An inode still linked outside the removal contributes
   zero bytes.
   Pytest removals on the container's separate `/tmp` tmpfs contribute only
   to `tmp_pytest_bytes` and the removal records and counts. A tmpfs-only
   cleanup counts as an empty disk pass. The walk's completion line and the
   per-seat line report removal counts (`… {} clone(s), {} build
-  tree(s), {} pytest tree(s)`, with the prune's bytes named on the per-seat
-  line), and the `reclaim` `reaper.pass` span carries their counts and bytes.
+  tree(s), {} pytest tree(s)`), and the `reclaim` `reaper.pass` span carries their counts and bytes.
 
 The walk exports the same facts to the store (#17217): one `loom.seat_reclaim`
 span per seat, ran or skipped — the seat's account name, the host, the

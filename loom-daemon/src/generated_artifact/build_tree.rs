@@ -51,6 +51,9 @@ const DISCOVERY_MAX_DEPTH: usize = 3;
 /// simply kept, the safe direction).
 const DISCOVERY_MAX_ENTRIES: usize = 50_000;
 
+/// Largest marker that is read. Cargo's own are a few KiB at most.
+const MARKER_READ_LIMIT: u64 = 1024 * 1024;
+
 /// Never descended into: git metadata and the fixed-name dependency trees.
 const DISCOVERY_SKIP: &[&str] = &[".git", "node_modules", ".venv"];
 
@@ -95,12 +98,12 @@ pub struct BuildRoot {
 }
 
 /// Whether `dir` holds a cargo marker that is a regular file (not a symlink
-/// that could point outside the worktree) with genuine cargo content.
+/// that could point outside the worktree) of a sane size with genuine cargo
+/// content.
 fn has_regular_marker(dir: &Path) -> bool {
     BUILD_TREE_MARKERS.iter().any(|name| {
-        let path = dir.join(name);
-        fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
-            && fs::read(&path).is_ok_and(|bytes| is_build_tree_marker(name, &bytes))
+        crate::fs_util::read_regular_bounded(&dir.join(name), MARKER_READ_LIMIT)
+            .is_some_and(|bytes| is_build_tree_marker(name, &bytes))
     })
 }
 
@@ -119,6 +122,25 @@ fn symlink_targets_build_tree(path: &Path) -> bool {
 /// descended into, so nested markers under it are not reported separately.
 #[must_use]
 pub fn discover_build_roots(worktree: &Path) -> Vec<BuildRoot> {
+    walk_build_roots(worktree, &|| false, &symlink_targets_build_tree)
+}
+
+/// [`discover_build_roots`] for a caller confined to `worktree`: a symlink is
+/// passed over without opening anything behind it, and the walk ends as soon
+/// as `stop` says so. Worktree-relative paths of the real roots found.
+#[must_use]
+pub fn discover_own_build_roots(worktree: &Path, stop: &dyn Fn() -> bool) -> Vec<String> {
+    walk_build_roots(worktree, stop, &|_| false)
+        .into_iter()
+        .map(|root| root.rel)
+        .collect()
+}
+
+fn walk_build_roots(
+    worktree: &Path,
+    stop: &dyn Fn() -> bool,
+    report_symlink: &dyn Fn(&Path) -> bool,
+) -> Vec<BuildRoot> {
     let mut found = Vec::new();
     let mut stack: Vec<(PathBuf, String, usize)> = vec![(worktree.to_path_buf(), String::new(), 0)];
     let mut visited = 0usize;
@@ -128,7 +150,7 @@ pub fn discover_build_roots(worktree: &Path) -> Vec<BuildRoot> {
         };
         for entry in entries.flatten() {
             visited += 1;
-            if visited > DISCOVERY_MAX_ENTRIES {
+            if visited > DISCOVERY_MAX_ENTRIES || stop() {
                 break 'walk;
             }
             // BuildRoot carries a UTF-8 path. A lossy spelling could identify
@@ -149,7 +171,7 @@ pub fn discover_build_roots(worktree: &Path) -> Vec<BuildRoot> {
             };
             let path = entry.path();
             if file_type.is_symlink() {
-                if symlink_targets_build_tree(&path) {
+                if report_symlink(&path) {
                     found.push(BuildRoot {
                         rel: child_rel,
                         symlink: true,
@@ -260,8 +282,10 @@ const GENERATED_SUBDIRS: [&str; 4] = [".fingerprint", "build", "deps", "incremen
 /// Unlike [`prove_build_tree`] this says nothing about the rest of the root:
 /// agents keep notes, logs and whole checkouts beside these folders, and a
 /// caller that removes only what is named here leaves all of that in place.
+///
+/// Names nothing once `stop` says so: a root can have any number of children.
 #[must_use]
-pub fn generated_dirs(root: &Path) -> Vec<PathBuf> {
+pub fn generated_dirs(root: &Path, stop: &dyn Fn() -> bool) -> Vec<PathBuf> {
     let own_dir = |path: &Path| {
         fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
             && crate::fs_util::git_metadata_absent(path)
@@ -274,10 +298,14 @@ pub fn generated_dirs(root: &Path) -> Vec<PathBuf> {
         let mut marked: Vec<PathBuf> = entries
             .flatten()
             .map(|entry| entry.path())
+            .take_while(|_| !stop())
             .filter(|path| own_dir(path) && has_regular_marker(path))
             .collect();
         marked.sort();
         targets.extend(marked);
+    }
+    if stop() {
+        return Vec::new();
     }
     targets
         .iter()
@@ -379,7 +407,7 @@ pub(crate) fn checkout_git_dir(worktree: &Path) -> Option<PathBuf> {
     }
     if marker.is_file() {
         // Git can store this backlink relative to the administration directory.
-        let backlink = fs::read(admin.join("gitdir")).ok()?;
+        let backlink = crate::fs_util::read_regular_bounded(&admin.join("gitdir"), 65536)?;
         let path = Path::new(OsStr::from_bytes(backlink.strip_suffix(b"\n")?));
         (admin.parent()? == common.join("worktrees")
             && admin.join(path).canonicalize().ok()? == dot_git)
