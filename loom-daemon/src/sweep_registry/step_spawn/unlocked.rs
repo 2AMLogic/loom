@@ -101,12 +101,45 @@ impl SweepRegistry {
     ///
     /// # Errors
     /// As [`Self::spawn_step_unlocked`].
-    #[allow(clippy::too_many_lines)] // the seven phases, kept in order.
     pub fn spawn_step_unlocked_timed(
         registry: &Arc<Mutex<Self>>,
         request: &StepSpawnRequest,
         timings: &mut StepSpawnTimings,
         host_gate: bool,
+    ) -> Result<DispatchOutcome> {
+        Self::spawn_step_with_refusal(registry, request, timings, host_gate, |_| {
+            locked(registry).relaunch_wait_secs(request.item, request.role)
+        })
+    }
+
+    /// Account for a refusal before giving its grant back so the reservation
+    /// can cover the cooldown the ledger actually armed.
+    pub(crate) fn spawn_step_with_refusal(
+        registry: &Arc<Mutex<Self>>,
+        request: &StepSpawnRequest,
+        timings: &mut StepSpawnTimings,
+        host_gate: bool,
+        on_refusal: impl FnOnce(Option<&StepRefusal>) -> Option<u64>,
+    ) -> Result<DispatchOutcome> {
+        let grant = std::cell::OnceCell::new();
+        let result = Self::try_spawn_step(registry, request, timings, host_gate, &grant);
+        if let Err(error) = &result {
+            let refusal = error.downcast_ref::<StepRefusal>();
+            let relaunch_in_s = on_refusal(refusal);
+            if let (Some(grant), Some(refusal)) = (grant.get(), refusal) {
+                give_back(grant, refusal, relaunch_in_s);
+            }
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_lines)] // the seven phases, kept in order.
+    fn try_spawn_step(
+        registry: &Arc<Mutex<Self>>,
+        request: &StepSpawnRequest,
+        timings: &mut StepSpawnTimings,
+        host_gate: bool,
+        grant: &std::cell::OnceCell<crate::fleet_dispatch::worker::Grant>,
     ) -> Result<DispatchOutcome> {
         let mut mark = Instant::now();
         let mut lap = |slot: &mut Duration| {
@@ -114,10 +147,6 @@ impl SweepRegistry {
             *slot += now.saturating_duration_since(mark);
             mark = now;
         };
-        // The captain's grant (#12450), set once phase 2 asks; every refusal
-        // after it gives it back.
-        let grant: std::cell::OnceCell<crate::fleet_dispatch::worker::Grant> =
-            std::cell::OnceCell::new();
         let (item, role, kind) = (request.item, request.role, request.kind());
         let (config, relaunch, roll) = {
             let reg = locked(registry);
@@ -131,8 +160,8 @@ impl SweepRegistry {
             // refuse.
             (reg.config.clone(), reg.step_relaunch(item, role), roll)
         };
-        let refuse = |refusal: StepRefusal| -> anyhow::Error {
-            let refusal = give_back(grant.get(), refusal);
+        let refuse = |mut refusal: StepRefusal| -> anyhow::Error {
+            refusal.assignment_id = grant.get().map(|g| g.assignment_id.as_str().into());
             let mut reg = locked(registry);
             // #16601: the relaunch's own refusal says no runtime that can see
             // the refused launch's worktree could take it (the walk barred

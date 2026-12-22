@@ -12259,27 +12259,24 @@ configured; when its limit resets, the next spawn returns to it:
   work; a 429 the harness retried **past** is not the run's outcome and never
   takes one. No step-down applies to it.
 
-  **The rate-limit retry (#16601).** When the exit-time feedback also marked
-  the key (`resets_at`), a `rate_limited` end leaves the `(item, step)` pair
-  a relaunch (`step_dispatch/rate_limit_retry.rs`): the ledger records it on
-  the pair and arms a `rate_limit_retry` cooldown until the refused key's own
-  deadline (10 min when the mark named none), so no draw on this host
-  relaunches the step before — on another key or runtime alike — and nothing
-  is charged for the refusal. The captain release carries `relaunch_in_s`, so
-  the row stays the host's until then: another host's claim is refused
-  `held`, and the host's own same-step claim re-grants it under the same
-  assignment; the row ends with the wait, or at once on `host_lost`. After
-  the deadline the pair's next draw on this host is the relaunch: on the
-  runtime the refused launch ran on (pinned, `source=relaunch`), in the
-  worktree it left. Containment is barred for it, so the walk never offers a
-  private-clone session (which cannot see that worktree); a refusal whose
-  line carries the relaunch's containment note abandons the retry, and the
-  refusal takes the ordinary unavailable-runtime handling with the worktree
-  left as it is. Three consecutive rate limits on one runtime give it up:
-  the relaunch is then the preference walk's next eligible runtime with the
-  given-up ones excluded, and a rate limit on that runtime starts its own
-  count. Any other outcome on the pair, a verdict on the item, or the retry's
-  24 h lifetime ends it. A 1310 (`provider_exhausted`) schedules nothing.
+  **The rate-limit retry (#16601).** When exit-time feedback marks a key,
+  the ledger records a relaunch for the same item and step. The pair waits
+  for the key's reset deadline, or ten minutes if the mark has no deadline.
+  The rate limit costs no item-failure attempt. The captain reserves the
+  assignment for the host that has the worktree. The host gets up to five
+  minutes after the cooldown to reclaim it, subject to a 24-hour reservation
+  cap. A peer that claims at the reset deadline still gets `held`.
+
+  The retry runs in the worktree on the original runtime (`source=relaunch`).
+  A refusal before spawn preserves the pin, retry count and excluded runtimes.
+  The captain receives the next local wait when the worker gives back a grant.
+  A lost forge claim follows the existing external lease hold. Three rate-limited
+  relaunches on one runtime exclude it from the next runtime selection. A new
+  runtime counts its own attempts and must also have access to the worktree.
+  The relaunch's containment rejection ends the retry and leaves the worktree
+  intact. A session that finishes with another outcome, an item verdict, or
+  the retry's 24-hour lifetime also ends it. A 1310 (`provider_exhausted`)
+  schedules nothing.
 
 `roles` restricts the dispatched subset (an explicit empty array runs none;
 unknown names are ignored with a warning). **It is an allowlist, not an

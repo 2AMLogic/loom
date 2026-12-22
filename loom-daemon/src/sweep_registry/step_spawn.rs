@@ -362,31 +362,26 @@ pub(crate) fn captain_claim(
     }
 }
 
-/// Give a granted claim back: tell the server why the step did not run, and
-/// name the assignment on the refusal's span (#12450). A content-creation
-/// block (#17575) rides the same call as its own token, with the refusal's
-/// `Retry-After` when it named one: the captain holds every host's claim.
-pub(crate) fn give_back(
-    grant: Option<&crate::fleet_dispatch::worker::Grant>,
-    mut refusal: StepRefusal,
-) -> StepRefusal {
-    if let Some(grant) = grant {
-        let reason = if refusal.seat_unavailable {
-            crate::session_exec::refusal::SEAT_BUSY_REASON
-        } else {
-            refusal.reason
-        };
-        crate::fleet_dispatch::worker::refuse_with_retry(
-            grant,
-            reason,
-            refusal
-                .content_block
-                .as_deref()
-                .and_then(|b| b.retry_after_s),
-        );
-        refusal.assignment_id = Some(grant.assignment_id.as_str().into());
-    }
-    refusal
+/// Return the captain grant after the caller has accounted for the refusal.
+fn give_back(
+    grant: &crate::fleet_dispatch::worker::Grant,
+    refusal: &StepRefusal,
+    relaunch_in_s: Option<u64>,
+) {
+    let reason = if refusal.seat_unavailable {
+        crate::session_exec::refusal::SEAT_BUSY_REASON
+    } else {
+        refusal.reason
+    };
+    crate::fleet_dispatch::worker::refuse_for_relaunch(
+        grant,
+        reason,
+        refusal
+            .content_block
+            .as_deref()
+            .and_then(|b| b.retry_after_s),
+        relaunch_in_s,
+    );
 }
 
 impl std::fmt::Display for StepRefusal {
@@ -1009,13 +1004,11 @@ impl SweepRegistry {
             if reason == "token_selection_failed" {
                 self.record_role_tick_pool_exhausted(role.role_name());
             }
-            let refusal = give_back(
-                assignment.as_ref(),
-                StepRefusal::new(
-                    reason,
-                    format!("step preflight refused the launch; see {}", log_path.display()),
-                ),
+            let mut refusal = StepRefusal::new(
+                reason,
+                format!("step preflight refused the launch; see {}", log_path.display()),
             );
+            refusal.assignment_id = assignment.as_ref().map(|g| g.assignment_id.as_str().into());
             self.record_step_dispatch(
                 &request,
                 dispatch_step::RESULT_REFUSED,

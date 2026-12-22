@@ -1706,11 +1706,8 @@ fn the_incident_12024_noop_sequence_climbs_the_ladder_and_never_orders_a_park() 
 
 // ------------------------------------------- #16601: the rate-limit relaunch hold
 
-/// #16601: a `rate_limited` release that names a relaunch keeps the row for
-/// its host until the refused key is selectable again. Another host's claim
-/// is refused `held`; the host's own same-step claim is its re-grant, under
-/// the assignment it had; the row ends with the wait, so the item is free
-/// after it whether or not the host came back.
+/// At the key deadline the owning host can reclaim the assignment even
+/// when a peer asks first. An old heartbeat cannot consume the reservation.
 #[test]
 fn a_rate_limited_release_with_a_relaunch_keeps_the_item_for_its_host() {
     let mut t = three_hosts(at(100));
@@ -1727,7 +1724,8 @@ fn a_rate_limited_release_with_a_relaunch_keeps_the_item_for_its_host() {
     assert_eq!(row.host.as_deref(), Some(A));
     assert_eq!(row.step, "builder");
     assert_eq!(row.assignment_id, id);
-    assert_eq!(row.deadline, at(750), "until the refused key is selectable again");
+    assert_eq!(row.state, RowState::Relaunch { ready_at: at(750) });
+    assert_eq!(row.deadline, at(750 + RELAUNCH_PICKUP_SECS));
     assert!(
         t.cooldown(at(150), "acme/w", 9, "builder").is_none(),
         "no fleet-wide hold: the host's own relaunch is the point"
@@ -1738,26 +1736,34 @@ fn a_rate_limited_release_with_a_relaunch_keeps_the_item_for_its_host() {
         (RefusalReason::Held, Some(A.to_string())),
         "a fleet draw on another host does not start the step without the worktree"
     );
-    // The host's own relaunch, before the wait ends: the same assignment,
-    // re-granted.
+    t.heartbeat(at(301), A, &hb(A, vec![live("acme/w", 9, "builder", Some(&id))], 1));
+    assert_eq!(refusal(&t.claim(at(749), A, "acme/w", 9, "builder")).0, RefusalReason::Held);
+    assert_eq!(refusal(&t.claim(at(750), B, "acme/w", 9, "builder")).0, RefusalReason::Held);
     let ClaimDecision::Granted {
         assignment_id,
         renewed,
         lineage,
         ..
-    } = t.claim(at(749), A, "acme/w", 9, "builder")
+    } = t.claim(at(750), A, "acme/w", 9, "builder")
     else {
         panic!("the host's own claim is re-granted");
     };
     assert_eq!(assignment_id, id);
     assert!(renewed);
+    assert_eq!(t.row("acme/w", 9).unwrap().state, RowState::Granted);
     assert!(
         lineage.is_none(),
         "the relaunch re-grants the assignment it had: no new attempt"
     );
-    // The relaunched step ended, and the row ended with it.
-    assert!(t.release_outcome(at(800), A, &id, "verdict"));
-    granted_id(&t.claim(at(801), B, "acme/w", 9, "judge"));
+    // The host claimed the relaunch but found its seat busy at spawn.
+    assert_eq!(
+        t.refuse_for_relaunch(at(751), A, &id, "seat_busy", Some(600)),
+        RefuseOutcome::Reserved
+    );
+    assert_eq!(refusal(&t.claim(at(1351), B, "acme/w", 9, "builder")).0, RefusalReason::Held);
+    assert_eq!(granted_id(&t.claim(at(1351), A, "acme/w", 9, "builder")), id);
+    assert!(t.release_outcome(at(1352), A, &id, "verdict"));
+    granted_id(&t.claim(at(1353), B, "acme/w", 9, "judge"));
 }
 
 /// The relaunch row is bounded like every row: it ends with its wait, and a
@@ -1771,13 +1777,26 @@ fn a_relaunch_row_ends_with_its_wait_and_a_lost_host_frees_it() {
             .known
     );
     assert_eq!(refusal(&t.claim(at(749), B, "acme/w", 9, "builder")).0, RefusalReason::Held);
+    let end = at(750 + RELAUNCH_PICKUP_SECS);
     assert_eq!(
-        t.expire(at(750)).assignments,
-        1,
-        "the host never came back: the row ends with the wait"
+        t.expire(end),
+        Expired {
+            assignments: 0,
+            holds: 1
+        }
     );
-    granted_id(&t.claim(at(751), B, "acme/w", 9, "builder"));
+    assert!(t.take_expired().is_empty(), "a reservation expiry emits no lost-lease event");
+    let ClaimDecision::Granted {
+        lineage: Some(prev),
+        ..
+    } = t.claim(end, B, "acme/w", 9, "builder")
+    else {
+        panic!("the item is free after the reservation expires");
+    };
+    assert_eq!(prev.prev_end, PrevEnd::Released);
+    assert_eq!(prev.prev_assignment_id, id);
 
+    let mut t = three_hosts(at(100));
     let id = granted_id(&t.claim(at(800), A, "acme/w", 10, "builder"));
     assert!(
         t.release_for_relaunch(at(850), A, &id, RATE_LIMITED_OUTCOME, None, Some(600))
@@ -1791,7 +1810,7 @@ fn a_relaunch_row_ends_with_its_wait_and_a_lost_host_frees_it() {
     granted_id(&t.claim(at(853), B, "acme/w", 10, "builder"));
 }
 
-/// Only a `rate_limited` release with a positive wait keeps a row. Any other
+/// Only a `rate_limited` release with a known wait keeps a row. Any other
 /// outcome on a release that carries the figure ends the row as before, and
 /// a figure past the ceiling is capped.
 #[test]
@@ -1825,15 +1844,23 @@ fn only_a_rate_limited_release_keeps_a_relaunch_row() {
         );
         granted_id(&t.claim(at(151), B, "acme/w", 9, "builder"));
     }
-    for wait in [None, Some(0)] {
-        let mut t = three_hosts(at(100));
-        let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "builder"));
-        assert!(
-            t.release_for_relaunch(at(150), A, &id, RATE_LIMITED_OUTCOME, None, wait)
-                .known
-        );
-        granted_id(&t.claim(at(151), B, "acme/w", 9, "builder"));
-    }
+    let mut t = three_hosts(at(100));
+    let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "builder"));
+    assert!(
+        t.release_for_relaunch(at(150), A, &id, RATE_LIMITED_OUTCOME, None, None)
+            .known
+    );
+    granted_id(&t.claim(at(151), B, "acme/w", 9, "builder"));
+
+    let mut t = three_hosts(at(100));
+    let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "builder"));
+    assert!(
+        t.release_for_relaunch(at(150), A, &id, RATE_LIMITED_OUTCOME, None, Some(0))
+            .known
+    );
+    assert_eq!(refusal(&t.claim(at(150), B, "acme/w", 9, "builder")).0, RefusalReason::Held);
+    assert_eq!(granted_id(&t.claim(at(150), A, "acme/w", 9, "builder")), id);
+
     let mut t = three_hosts(at(100));
     let id = granted_id(&t.claim(at(100), A, "acme/w", 9, "builder"));
     assert!(

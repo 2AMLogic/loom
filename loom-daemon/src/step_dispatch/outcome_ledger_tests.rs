@@ -1497,7 +1497,7 @@ fn a_rate_limited_end_arms_the_relaunch_and_waits_for_the_key() {
             runtime: "claude".into()
         }
     );
-    assert_eq!(relaunch.until(), now + mins(7));
+    assert_eq!(relaunch.until(now), now + mins(7));
     assert_eq!(relaunch.key, "zai-1");
     let durable = ledger.persisted(now);
     let [pair] = durable.as_slice() else {
@@ -1511,10 +1511,9 @@ fn a_rate_limited_end_arms_the_relaunch_and_waits_for_the_key() {
     );
 }
 
-/// Another outcome on the pair ends the retry; a verdict on the item ends it
-/// with the pair's whole history.
+/// Explicit abandonment clears the retry and a verdict clears the item's history.
 #[test]
-fn another_outcome_on_the_pair_ends_the_relaunch() {
+fn abandonment_or_a_verdict_ends_the_relaunch() {
     let now = t0();
     let deadline = u64::try_from((now + mins(7)).timestamp()).unwrap();
     let mut ledger = OutcomeLedger::default();
@@ -1524,15 +1523,6 @@ fn another_outcome_on_the_pair_ends_the_relaunch() {
     assert_eq!(ledger.relaunch(42, StepRole::Builder, now), None);
     // The window already in force stands: nothing may relaunch before the key.
     assert_eq!(ledger.cooling_until(42, StepRole::Builder, now), Some(now + mins(7)));
-
-    ledger.arm_rate_limit_retry(42, StepRole::Builder, Some("claude"), &cooldown(deadline), now);
-    let cancelled = out(OutcomeClass::Failed, "cancelled");
-    ledger.record(42, StepRole::Builder, &cancelled, Duration::ZERO, now + mins(1));
-    assert_eq!(
-        ledger.relaunch(42, StepRole::Builder, now),
-        None,
-        "a cancelled step on the pair ends it"
-    );
 
     ledger.arm_rate_limit_retry(42, StepRole::Builder, Some("claude"), &cooldown(deadline), now);
     let verdict = out(OutcomeClass::Verdict, "pr_opened");
@@ -1614,6 +1604,28 @@ fn three_relaunches_on_one_runtime_move_the_retry_to_the_fallback_walk() {
         Some(RelaunchPlan::Pinned {
             runtime: "codex".into()
         })
+    );
+}
+
+#[test]
+fn an_undated_repeat_waits_from_the_latest_rate_limit() {
+    let mut ledger = OutcomeLedger::default();
+    let cooldown = crate::sweep_registry::step_spawn::ended::RateLimitCooldown {
+        key: "seat".into(),
+        resets_at: None,
+    };
+    let now = t0();
+    ledger.arm_rate_limit_retry(42, StepRole::Builder, Some("claude"), &cooldown, now);
+    let later = now + mins(20);
+    let until =
+        ledger.arm_rate_limit_retry(42, StepRole::Builder, Some("claude"), &cooldown, later);
+    assert_eq!(until, later + mins(10));
+    assert_eq!(
+        ledger
+            .relaunch(42, StepRole::Builder, later)
+            .unwrap()
+            .armed_at,
+        now
     );
 }
 

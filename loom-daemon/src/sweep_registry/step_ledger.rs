@@ -133,32 +133,7 @@ impl SweepRegistry {
                 self.note_builder_cap(item, until, now);
             }
         }
-        // #16601: a launch the provider rate-limited leaves the pair waiting
-        // for the refused key's cooldown, to relaunch in the worktree it left.
-        if run.outcome.class == OutcomeClass::Refused && run.outcome.reason == RATE_LIMITED {
-            match run.attempt.as_ref().and_then(|a| a.rate_limit.as_ref()) {
-                Some(cooldown) => {
-                    let until = self.step_ledger.arm_rate_limit_retry(
-                        item,
-                        step,
-                        run.runtime(),
-                        cooldown,
-                        now,
-                    );
-                    log::info!(
-                        "step_ledger: #{item} {step} rate-limited on {}; its relaunch waits until \
-                         {until} for key {} (#16601)",
-                        run.runtime().unwrap_or("an unreported runtime"),
-                        cooldown.key
-                    );
-                }
-                None => {
-                    // No mark named a deadline, so no wait can be paced: the
-                    // retry ends here rather than loop on an undated relaunch.
-                    self.step_ledger.clear_relaunch(item, step);
-                }
-            }
-        }
+        self.record_relaunch_outcome(run, now);
         let champion = step.role_name() == "champion";
         if matches!(rec.effect, Effect::Advance | Effect::Landed) && champion {
             if let Err(e) = reeval_ladder::clear(forge, item, step) {
@@ -252,6 +227,7 @@ impl SweepRegistry {
     pub fn hold_landed_builder(&mut self, item: u32) {
         let now = Utc::now();
         self.arm_landed_cooldown(item, LANDED_COOLDOWN);
+        self.step_ledger.clear_relaunch(item, StepRole::Builder);
         let until = now
             + chrono::Duration::from_std(LANDED_COOLDOWN)
                 .unwrap_or_else(|_| chrono::Duration::hours(6));
@@ -443,6 +419,35 @@ impl SweepRegistry {
         self.persist_step_ledger();
     }
 
+    /// A pre-spawn refusal still takes its ordinary ledger cooldown, but no
+    /// session consumed the pending relaunch or its runtime budget.
+    fn record_relaunch_outcome(&mut self, run: &StepRun, now: DateTime<Utc>) {
+        let Some(attempt) = &run.attempt else { return };
+        let (item, step) = (run.item, run.step);
+        let rate_limited =
+            run.outcome.class == OutcomeClass::Refused && run.outcome.reason == RATE_LIMITED;
+        if let Some(cooldown) = attempt.rate_limit.as_ref().filter(|_| rate_limited) {
+            let until = self.step_ledger.arm_rate_limit_retry(
+                item,
+                step,
+                attempt.runtime.as_deref(),
+                cooldown,
+                now,
+            );
+            log::info!(
+                "step_ledger: #{item} {step} rate-limited on {}; its relaunch waits until \
+                 {until} for key {} (#16601)",
+                attempt
+                    .runtime
+                    .as_deref()
+                    .unwrap_or("an unreported runtime"),
+                cooldown.key
+            );
+        } else {
+            self.step_ledger.clear_relaunch(item, step);
+        }
+    }
+
     /// #16601: how `(item, step)`'s next launch is placed, when a
     /// rate-limited end left a relaunch the pair is still waiting for;
     /// `None` for an ordinary draw. Read by the spawn, under the lock.
@@ -451,6 +456,17 @@ impl SweepRegistry {
         self.step_ledger
             .relaunch(item, step, Utc::now())
             .map(|relaunch| relaunch.plan())
+    }
+
+    /// Seconds until the host may attempt its pending relaunch again.
+    pub(crate) fn relaunch_wait_secs(&self, item: u32, step: StepRole) -> Option<u64> {
+        let now = Utc::now();
+        self.step_ledger.relaunch(item, step, now)?;
+        let until = self
+            .step_ledger
+            .cooling_until(item, step, now)
+            .unwrap_or(now);
+        Some(u64::try_from(until.timestamp() - now.timestamp()).unwrap_or(0))
     }
 
     /// #16601: end `(item, step)`'s pending relaunch without running it —

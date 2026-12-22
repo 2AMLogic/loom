@@ -975,7 +975,7 @@ impl<I: Identity> Server<I> {
             // write one fresh lease comment through (one writer, TTL-bounded).
             let renews_own = t.row(&req.repo, req.item).is_some_and(|row| {
                 row.host.as_deref() == Some(host)
-                    && row.state != RowState::Held
+                    && matches!(row.state, RowState::Live | RowState::Granted)
                     && row.step == req.step
             });
             let mut gate = self
@@ -1236,7 +1236,13 @@ impl<I: Identity> Server<I> {
                 call.item = Some((repo.clone(), *item, row.step.clone()));
             }
             counters.refused(&req.reason);
-            let outcome = t.refuse(now, host, &req.assignment_id, &req.reason);
+            let outcome = t.refuse_for_relaunch(
+                now,
+                host,
+                &req.assignment_id,
+                &req.reason,
+                req.relaunch_in_s,
+            );
             if outcome == (RefuseOutcome::Held { granted: true }) {
                 counters.claim_lost_after_grant += 1;
             }
@@ -1253,7 +1259,7 @@ impl<I: Identity> Server<I> {
         if let Some(event) = hold_event {
             self.report_write_hold(&event);
         }
-        if outcome != RefuseOutcome::Unknown
+        if matches!(outcome, RefuseOutcome::Dropped | RefuseOutcome::Held { .. })
             && req.reason != crate::session_exec::refusal::SEAT_BUSY_REASON
             && !blocked
         {

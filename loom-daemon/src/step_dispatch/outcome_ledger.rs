@@ -1365,6 +1365,10 @@ pub struct PersistedPair {
     /// field and restores an empty pair. Absent once the streak is reset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glm_streak: Option<Streak>,
+    /// A normal spawn refusal can set the window while a retry is pending.
+    /// Older snapshots only stored a pending retry alongside its own window.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spawn_refusal_window: bool,
     /// #16601: the relaunch a rate-limited end left the pair waiting for,
     /// with the window it waits in. A daemon older than #16601 ignores the
     /// field and restores the window as a plain refusal's.
@@ -1556,12 +1560,6 @@ impl OutcomeLedger {
             }
             Effect::FastFailLadder | Effect::Failed | Effect::ForgeLadder | Effect::Uncharged => {}
         }
-        // #16601: any outcome but a rate limit's own ends the pair's pending
-        // relaunch — the relaunch ran, or something else did on the pair, and
-        // finished. A verdict above dropped the whole entry already.
-        if outcome.reason != RATE_LIMITED {
-            self.clear_relaunch(item, step);
-        }
         // An exhausted seat is not an outcome of the pair (#13966): it leaves
         // the fast-fail and refusal streaks exactly as it found them.
         if effect == Effect::Uncharged {
@@ -1741,7 +1739,7 @@ impl OutcomeLedger {
             Some(prior) if !prior.expired(now) => prior.refused_again(runtime, cooldown),
             _ => Relaunch::first(runtime, cooldown, now),
         };
-        let until = relaunch.until();
+        let until = relaunch.until(now);
         entry.relaunch = Some(relaunch);
         self.arm(item, step, until, CooldownCause::RateLimitRetry, now)
     }
@@ -1868,6 +1866,8 @@ impl OutcomeLedger {
                     fallback: live.is_some_and(|(_, c)| c == CooldownCause::ForgeLadderFallback),
                     captain: e.captain.filter(|c| c.until > now),
                     glm_streak: None,
+                    spawn_refusal_window: relaunch.is_some()
+                        && live.is_some_and(|(_, cause)| cause == CooldownCause::Refused),
                     relaunch,
                 })
             })
@@ -1887,6 +1887,7 @@ impl OutcomeLedger {
                     fallback: false,
                     captain: None,
                     glm_streak: Some(streak.clone()),
+                    spawn_refusal_window: false,
                     relaunch: None,
                 }),
             }
@@ -1939,7 +1940,9 @@ impl OutcomeLedger {
             if let Some(until) = p.until.filter(|u| *u > now) {
                 let cause = match p.cause.unwrap_or(CooldownCause::RepeatCap) {
                     CooldownCause::ForgeLadder if p.fallback => CooldownCause::ForgeLadderFallback,
-                    CooldownCause::Refused if relaunch_pending => CooldownCause::RateLimitRetry,
+                    CooldownCause::Refused if relaunch_pending && !p.spawn_refusal_window => {
+                        CooldownCause::RateLimitRetry
+                    }
                     c => c,
                 };
                 if cause == CooldownCause::ForgeLadder

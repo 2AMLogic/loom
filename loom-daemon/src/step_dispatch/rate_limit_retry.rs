@@ -15,9 +15,8 @@
 //!
 //! - until the key's deadline no draw on this host relaunches the step — not
 //!   on another key of the same runtime, not on another runtime;
-//! - the fleet-dispatch captain holds the item for this host until the same
-//!   deadline (`fleet_dispatch::table`), so no other host draws it either,
-//!   and a host that is lost frees it with its row;
+//! - the fleet-dispatch captain reserves the item for this host through the
+//!   deadline and a bounded pickup window (`fleet_dispatch::table`);
 //! - after the deadline the pair is drawn again, and its launch is the
 //!   relaunch: on this host, where the refused session's worktree is, on the
 //!   runtime it ran on ([`RelaunchPlan::Pinned`]) — never in a private clone,
@@ -178,15 +177,15 @@ impl Relaunch {
     }
 
     /// When the refused key is selectable again: its mark's deadline, or
-    /// [`UNDEADLINED_WAIT`] after the refusal that armed the retry.
+    /// [`UNDEADLINED_WAIT`] after the refusal that recorded this mark.
     #[must_use]
-    pub fn until(&self) -> DateTime<Utc> {
+    pub fn until(&self, limited_at: DateTime<Utc>) -> DateTime<Utc> {
         self.resets_at
             .and_then(|at| {
                 DateTime::<Utc>::from_timestamp(i64::try_from(at).unwrap_or(i64::MAX), 0)
             })
             .unwrap_or_else(|| {
-                self.armed_at
+                limited_at
                     + chrono::Duration::from_std(UNDEADLINED_WAIT)
                         .unwrap_or_else(|_| chrono::Duration::zero())
             })
@@ -264,7 +263,7 @@ mod tests {
                 runtime: "claude".into()
             }
         );
-        assert_eq!(first.until().timestamp(), 1_000);
+        assert_eq!(first.until(now).timestamp(), 1_000);
         let again = first.refused_again(Some("claude"), &cooldown(Some(2_000)));
         assert_eq!(again.relaunches, 1);
         assert_eq!(
@@ -273,7 +272,7 @@ mod tests {
                 runtime: "claude".into()
             }
         );
-        assert_eq!(again.until().timestamp(), 2_000, "the wait follows the latest mark");
+        assert_eq!(again.until(now).timestamp(), 2_000, "the wait follows the latest mark");
         let third = again
             .refused_again(Some("claude"), &cooldown(Some(3_000)))
             .refused_again(Some("claude"), &cooldown(Some(4_000)));
@@ -333,7 +332,7 @@ mod tests {
                 excluded: Vec::new()
             }
         );
-        assert_eq!(retry.until(), now + chrono::Duration::from_std(UNDEADLINED_WAIT).unwrap());
+        assert_eq!(retry.until(now), now + chrono::Duration::from_std(UNDEADLINED_WAIT).unwrap());
     }
 
     #[test]

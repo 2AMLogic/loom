@@ -3932,6 +3932,50 @@ mod captain {
         assert_eq!(span.attributes["loom.assignment.id"], "a-12450");
     }
 
+    #[test]
+    #[serial]
+    fn a_refused_relaunch_returns_its_local_wait_to_the_captain() {
+        use crate::step_dispatch::step_end::record_refusal;
+        crate::fleet_dispatch::worker::reset_for_test();
+        let dir = tempdir().unwrap();
+        let (mut reg, record) = fixture_registry(dir.path());
+        let request = StepSpawnRequest::new(7, StepRole::Curator);
+        reg.step_ledger.arm_rate_limit_retry(
+            request.item,
+            request.role,
+            Some("claude"),
+            &crate::sweep_registry::step_spawn::ended::RateLimitCooldown {
+                key: "seat".into(),
+                resets_at: Some(0),
+            },
+            Utc::now(),
+        );
+        crate::sweep_registry::test_support::write_lock_owner(
+            &reg,
+            request.item,
+            "sweep-issue-7-1",
+            std::process::id(),
+        );
+        let server = granted();
+        enable(dir.path(), &server.url());
+        let registry = Arc::new(Mutex::new(reg));
+        let refused = SweepRegistry::spawn_step_with_refusal(
+            &registry,
+            &request,
+            &mut StepSpawnTimings::default(),
+            false,
+            |r| record_refusal(dir.path(), &registry, &request, r, false),
+        )
+        .unwrap_err()
+        .downcast::<StepRefusal>()
+        .unwrap();
+        assert_eq!(refused.reason, "claimed");
+        assert!(!record.exists());
+        let requests = server.wait_for(REFUSE_PATH, 1);
+        assert_eq!(requests[0]["reason"], "claimed");
+        assert!((590..=600).contains(&requests[0]["relaunch_in_s"].as_u64().unwrap()));
+    }
+
     /// A granted step that spawns carries the assignment on its span and
     /// releases it at its end.
     #[test]

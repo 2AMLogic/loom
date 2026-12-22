@@ -316,6 +316,31 @@ fn a_rate_limited_release_carries_the_relaunch_and_a_lost_host_frees_it() {
     assert!(state().relaunch_holds.is_empty());
 }
 
+/// A refusal can renew a worktree reservation without spawning a step. If
+/// the owner never reclaims it, the reaper forgets it at its deadline.
+#[test]
+#[serial]
+fn an_unclaimed_relaunch_is_pruned_before_shutdown() {
+    reset_for_test();
+    let dir = tempdir().unwrap();
+    let server = granting();
+    enable(dir.path(), &server.url(), true);
+    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Builder, None) else {
+        panic!("expected a grant");
+    };
+    refuse_for_relaunch(&grant, "claimed", None, Some(600));
+    let refused = server.wait_for(proto::REFUSE_PATH, 1);
+    assert_eq!(refused[0]["relaunch_in_s"], 600);
+    let mut s = state();
+    let (until, _) = s.relaunch_holds.get_mut(&grant.assignment_id).unwrap();
+    assert!(*until > Instant::now());
+    *until = Instant::now();
+    drop(s);
+    on_reaper_tick(dir.path(), &[]);
+    assert!(state().relaunch_holds.is_empty());
+    assert_eq!(release_all(super::super::table::HOST_LOST_OUTCOME), 0);
+}
+
 /// A granted step that vanished from its registry without an end is
 /// released; a refuse names its reason.
 #[test]
