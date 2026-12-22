@@ -19,6 +19,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #17615**: docs: clarify fleet hold signals when write pacing is off
+- **Issue #17614** (closed): Clarify which fleet hold signals still appear when write pacing is off
 - **PR #17608**: fix(api-keys-pool): back off transient Z.ai refusals per key from the launch log
 - **Issue #16963** (closed): Pool marks file changes shape when backoff state exists, so an older daemon reads the whole pool as ineligible
 - **Issue #16600** (closed): Increase the local Z.ai key cooldown after consecutive transient refusals
