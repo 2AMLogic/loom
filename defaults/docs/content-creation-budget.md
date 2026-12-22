@@ -219,11 +219,13 @@ asked about. A held write the daemon facade would have sent comes back as
 - `/v1/write-permit` is a `loom.fleet_dispatch.call` span on both sides:
   `result` `granted` (with `reason` = the class) or `refused` with `reason`
   `write_held` / `write_queued` and `retry_after_s`.
-- A claim refused `write_queued` is a `/v1/claim` span with that reason, and
-  `loom.dispatch.reason` `captain_write_queued` on the worker's
-  `loom.dispatch.step` span. It closes the host's draw for the rest of the
-  tick, like `captain_write_held`: the identity is out for everyone. With
-  pacing off neither is ever emitted.
+- For a refused claim, the `/v1/claim` span records the refusal reason and
+  the worker's `loom.dispatch.step` span records the corresponding
+  `loom.dispatch.reason`. With fleet write pacing off, the budget never
+  returns `write_queued`, so the worker never reports `captain_write_queued`.
+  An active fleet hold can still return `write_held`. When the hold refuses
+  a claim, the worker reports `captain_write_held`. Either refusal stops
+  the host from drawing more work for the rest of the tick.
 - `loom.fleet_dispatch.refusals` gains `kind="permit"` beside `claim` and
   `refuse`.
 - A probe permit's events are the hold's usual `write-hold` spans, its
