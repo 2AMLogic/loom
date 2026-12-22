@@ -38,7 +38,7 @@ case "$1 $2" in
   'issue create') echo 'https://github.com/o/r/issues/77' ;;
   'api '*)
     case "$*" in
-      *--slurp*) if [ -f "$STUB_LOG.existing" ]; then cat "$STUB_LOG.existing"; else echo '[]'; fi ;;
+      *"--hostname github.com --paginate --jq "*) if [ -f "$STUB_LOG.existing" ]; then cat "$STUB_LOG.existing"; else echo '[]'; fi ;;
       *comments*) echo '{"html_url":"https://github.com/o/r/issues/12#issuecomment-direct","id":5}' ;;
       *permissions*) echo '{"admin":false,"maintain":false,"push":true,"triage":true,"pull":true}' ;;
       *) echo '{}' ;;
@@ -563,7 +563,11 @@ fn a_filing_is_recovered_only_from_the_worker_apps_matching_receipt() {
         "title":"T", "number":123, "html_url":"https://github.com/o/r/issues/123","body":body});
     let real = json!({"user":{"type":"Bot","login":"2am-bot-issues-o[bot]"},
         "title":"T", "number":45, "html_url":"https://github.com/o/r/issues/45","body":body});
-    std::fs::write(sandbox.p("calls.log.existing"), json!([forged, real]).to_string()).unwrap();
+    std::fs::write(
+        sandbox.p("calls.log.existing"),
+        format!("{}\n{}", json!([forged]), json!([real])),
+    )
+    .unwrap();
     let quiet = Worker::silent();
     let replay = sandbox.daemon(&args, &quiet);
     assert!(replay.status.success(), "{}", err(&replay));

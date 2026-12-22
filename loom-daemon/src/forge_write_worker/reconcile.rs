@@ -36,7 +36,7 @@ pub(super) fn existing(cwd: &Path, op: &str, request: &Value) -> Result<Option<V
     // Only the locally constructed hex key enters the jq program. Filter in
     // gh so unrelated bodies never enter the daemon or its logs.
     let filter = format!(
-        r#"[.[][] | select(.created_at >= "{since}") | select((.body // "") | contains("{key}"))]"#
+        r#"[.[] | select(.created_at >= "{since}") | select((.body // "") | contains("{key}"))]"#
     );
     let response = GhInvocation::new(
         Operation::new("forge.worker.reconcile"),
@@ -51,7 +51,6 @@ pub(super) fn existing(cwd: &Path, op: &str, request: &Value) -> Result<Option<V
         "--hostname",
         "github.com",
         "--paginate",
-        "--slurp",
         "--jq",
         &filter,
         &endpoint,
@@ -66,8 +65,16 @@ pub(super) fn existing(cwd: &Path, op: &str, request: &Value) -> Result<Option<V
     if !output.status.success() {
         return Err(unreadable());
     }
-    let rows: Vec<Value> = serde_json::from_slice(&output.stdout).map_err(|_| unreadable())?;
-    for row in rows {
+    // gh applies --jq to each page separately. Even an empty successful
+    // page prints []; a missing or malformed page stream cannot prove absence.
+    let pages = serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter::<Vec<Value>>()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| unreadable())?;
+    if pages.is_empty() {
+        return Err(unreadable());
+    }
+    for row in pages.into_iter().flatten() {
         if row["user"]["type"] != "Bot"
             || row["user"]["login"] != writer
             || (op == "create_issue" && !row["pull_request"].is_null())
