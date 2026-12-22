@@ -339,7 +339,14 @@ fn worker_comment(raw: &[OsString]) -> Option<i32> {
     let body = match &comment.body {
         FrontBody::Text(text) => text.clone(),
         // An unreadable file is `gh`'s error to report.
-        FrontBody::File(path) => std::fs::read_to_string(path).ok()?,
+        FrontBody::File(path) => {
+            // gh still owns this path on a direct fallback. Opening a FIFO or
+            // reading pipe-backed /dev/stdin here would consume its only copy.
+            if !std::fs::metadata(path).ok()?.is_file() {
+                return None;
+            }
+            std::fs::read_to_string(path).ok()?
+        }
     };
     match worker::try_comment(&cwd, &nwo, comment.number, comment.is_pr, &body, &body) {
         Outcome::Done(posted) => {
@@ -367,7 +374,7 @@ fn worker_comment(raw: &[OsString]) -> Option<i32> {
             );
             Some(EX_TEMPFAIL)
         }
-        Outcome::Failed(why) => {
+        Outcome::MayExist(why) | Outcome::Failed(why) => {
             eprintln!("gh (loom front): github-write: {why}");
             Some(1)
         }
@@ -682,7 +689,7 @@ const GIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
 /// `git config --get-regexp ^remote\.` in `cwd`, killed after
 /// [`GIT_BUDGET`]: a `git` that does not answer leaves the repo unknown (the
 /// call then keeps the session's credential), never the agent waiting.
-fn git_remote_config(cwd: &Path) -> Option<String> {
+pub(crate) fn git_remote_config(cwd: &Path) -> Option<String> {
     let mut cmd = std::process::Command::new("git");
     cmd.args(["config", "--get-regexp", r"^remote\."])
         .current_dir(cwd)

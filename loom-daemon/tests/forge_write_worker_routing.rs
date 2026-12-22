@@ -32,10 +32,13 @@ const KEY: &str = "stub-fleet-roles-key";
 const GH_STUB: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$STUB_LOG"
 case "$1 $2" in
-  'issue comment'|'pr comment') echo 'https://github.com/o/r/issues/12#issuecomment-direct' ;;
+  'issue comment'|'pr comment')
+    if [ "$4" = "--body-file" ]; then cat "$5" > "$STUB_LOG.body"; fi
+    echo 'https://github.com/o/r/issues/12#issuecomment-direct' ;;
   'issue create') echo 'https://github.com/o/r/issues/77' ;;
   'api '*)
     case "$*" in
+      *--slurp*) if [ -f "$STUB_LOG.existing" ]; then cat "$STUB_LOG.existing"; else echo '[]'; fi ;;
       *comments*) echo '{"html_url":"https://github.com/o/r/issues/12#issuecomment-direct","id":5}' ;;
       *permissions*) echo '{"admin":false,"maintain":false,"push":true,"triage":true,"pull":true}' ;;
       *) echo '{}' ;;
@@ -78,6 +81,9 @@ impl Worker {
                                 "",
                                 json!({"error": "unscripted"}),
                             ));
+                            if status == "drop response" {
+                                continue;
+                            }
                             let body = body.to_string();
                             let response = format!(
                                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
@@ -378,6 +384,10 @@ fn a_comment_with_a_control_marker_goes_direct_and_the_worker_never_hears_of_it(
         "<!-- loom:park owner=curator -->\nWaiting on #3.",
         "<!-- loom:operator-decision:start -->\n```decision\n{}\n```\n<!-- loom:operator-decision:end -->",
         "Champion Review: APPROVED",
+        "Clear the hold.",
+        "@reviewer Please, override: CI has passed.",
+        "proceed with merge",
+        "Merge it anyway!",
     ] {
         let sandbox = Sandbox::new();
         sandbox.enable_in_config();
@@ -433,7 +443,7 @@ fn a_short_throttle_is_waited_on_and_the_retry_carries_the_same_key() {
 }
 
 #[test]
-fn a_rerun_after_a_lost_response_sends_the_first_runs_key() {
+fn a_replacement_sweep_after_a_pre_write_throttle_keeps_the_content_key() {
     let sandbox = Sandbox::new();
     sandbox.enable_in_config();
     let args = ["issue", "comment", "12", "--body", "Looks right to me."];
@@ -445,9 +455,247 @@ fn a_rerun_after_a_lost_response_sends_the_first_runs_key() {
     assert_eq!(sandbox.gh(&args, &lost).status.code(), Some(75));
     let first = lost.finish();
     let again = Worker::start(vec![ok_comment()]);
-    assert!(sandbox.gh(&args, &again).status.success());
+    let replacement = sandbox
+        .command(&sandbox.p("bin/gh"), &args, &again)
+        .env("LOOM_SWEEP_ID", "replacement-sweep")
+        .env("FLEET_ROLES_GITHUB_WRITE_KEY", "different-fake-caller")
+        .output()
+        .unwrap();
+    assert!(replacement.status.success(), "{}", err(&replacement));
     let second = again.finish();
     assert_eq!(first[0].2["idempotency_key"], second[0].2["idempotency_key"]);
+}
+
+#[test]
+fn a_lost_response_then_a_refusal_requires_reconciliation_before_handoff() {
+    let sandbox = Sandbox::new();
+    sandbox.enable_in_config();
+    for (status, error) in [
+        ("403 Forbidden", "label_refused"),
+        ("429 Too Many Requests", "writer_held"),
+    ] {
+        let worker = Worker::start(vec![
+            ("drop response", "", Value::Null),
+            (status, "Retry-After: 900\r\n", json!({"error":error})),
+        ]);
+        let o = sandbox.daemon(
+            &[
+                "forge",
+                "create-issue",
+                "--title",
+                "T",
+                "--body",
+                "B",
+                "--label",
+                "loom:important",
+                "--json",
+            ],
+            &worker,
+        );
+        assert_eq!(o.status.code(), Some(1), "an unresolved write cannot be deferred");
+        let result: Value = serde_json::from_str(&out(&o)).unwrap();
+        assert_eq!(result["error"], "may_exist");
+        assert_eq!(result["may_exist"], true);
+        let seen = worker.finish();
+        assert_eq!(seen.len(), 2);
+        let key = seen[0].2["idempotency_key"].as_str().unwrap();
+        assert_eq!(seen[1].2["idempotency_key"], key);
+        assert!(result["message"].as_str().unwrap().contains(key));
+        assert!(sandbox.direct_writes().is_empty());
+    }
+}
+
+#[test]
+fn a_replacement_caller_recovers_the_first_callers_comment_from_github() {
+    let sandbox = Sandbox::new();
+    sandbox.enable_in_config();
+    let args = ["issue", "comment", "12", "--body", "An ordinary update."];
+    let lost = Worker::start(vec![
+        ("drop response", "", Value::Null),
+        ("403 Forbidden", "", json!({"error":"op_not_allowed"})),
+    ]);
+    let first = sandbox.gh(&args, &lost);
+    assert_eq!(first.status.code(), Some(1));
+    let seen = lost.finish();
+    let key = seen[0].2["idempotency_key"].as_str().unwrap();
+    assert!(err(&first).contains(key));
+    let receipt = json!({"user":{"type":"Bot","login":"2am-bot-issues-o[bot]"},
+        "html_url":COMMENT_URL, "body":format!("An ordinary update.\n\n<!-- 2am-bot-issues fleet-roles-host-a comment {key} -->\n— filed by fleet-roles-host-a via 2am-bot-issues")});
+    std::fs::write(sandbox.p("calls.log.existing"), json!([receipt]).to_string()).unwrap();
+    let new_host = Worker::silent();
+    let second = sandbox
+        .command(&sandbox.p("bin/gh"), &args, &new_host)
+        .env("LOOM_SWEEP_ID", "replacement")
+        .env("FLEET_ROLES_GITHUB_WRITE_KEY", "fake-other-caller")
+        .output()
+        .unwrap();
+    assert!(second.status.success(), "{}", err(&second));
+    assert_eq!(out(&second), COMMENT_URL);
+    assert!(new_host.finish().is_empty());
+    assert!(sandbox.direct_writes().is_empty());
+}
+
+#[test]
+fn a_filing_is_recovered_only_from_the_worker_apps_matching_receipt() {
+    let sandbox = Sandbox::new();
+    sandbox.enable_in_config();
+    let args = [
+        "forge",
+        "create-issue",
+        "--title",
+        "T",
+        "--body",
+        "B",
+        "--label",
+        "loom:important",
+        "--json",
+    ];
+    let worker = Worker::start(vec![(
+        "429 Too Many Requests",
+        "",
+        json!({"error":"writer_held","retry_after":900}),
+    )]);
+    assert_eq!(sandbox.daemon(&args, &worker).status.code(), Some(75));
+    let sent = worker.finish();
+    let key = sent[0].2["idempotency_key"].as_str().unwrap();
+    let body = format!("B\n\n<!-- 2am-bot-issues fleet-roles-host-a create_issue {key} -->\n— filed by fleet-roles-host-a via 2am-bot-issues");
+    let forged = json!({"user":{"type":"User","login":"2am-bot-issues-o"},
+        "title":"T", "number":123, "html_url":"https://github.com/o/r/issues/123","body":body});
+    let real = json!({"user":{"type":"Bot","login":"2am-bot-issues-o[bot]"},
+        "title":"T", "number":45, "html_url":"https://github.com/o/r/issues/45","body":body});
+    std::fs::write(sandbox.p("calls.log.existing"), json!([forged, real]).to_string()).unwrap();
+    let quiet = Worker::silent();
+    let replay = sandbox.daemon(&args, &quiet);
+    assert!(replay.status.success(), "{}", err(&replay));
+    let recovered: Value = serde_json::from_str(&out(&replay)).unwrap();
+    assert_eq!(recovered["number"], 45);
+    std::fs::write(sandbox.p("calls.log.existing"), "incomplete listing").unwrap();
+    let unknown = sandbox.daemon(&args, &quiet);
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(serde_json::from_str::<Value>(&out(&unknown)).unwrap()["may_exist"] == true);
+    assert!(quiet.finish().is_empty());
+    assert!(sandbox.direct_writes().is_empty());
+}
+
+#[test]
+fn one_shot_body_file_reaches_gh_intact() {
+    let sandbox = Sandbox::new();
+    sandbox.enable_in_config();
+    let worker = Worker::silent();
+    let mut child = sandbox
+        .command(
+            &sandbox.p("bin/gh"),
+            &["issue", "comment", "12", "--body-file", "/dev/stdin"],
+            &worker,
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let body = b"body from a pipe\n";
+    child.stdin.take().unwrap().write_all(body).unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success(), "{}", err(&result));
+    assert_eq!(std::fs::read(sandbox.p("calls.log.body")).unwrap(), body);
+    assert_eq!(sandbox.direct_writes().len(), 1);
+    assert!(worker.finish().is_empty());
+}
+
+#[test]
+fn only_a_verified_github_com_target_can_reach_the_worker() {
+    let sandbox = Sandbox::new();
+    sandbox.enable_in_config();
+    let worker = Worker::silent();
+    let front = sandbox.p("bin/gh");
+    let daemon = Path::new(env!("CARGO_BIN_EXE_loom-daemon"));
+    let front_args = ["issue", "comment", "12", "--body", "private body"];
+    let comment_args = ["forge", "comment", "12", "--body", "private body"];
+    let issue_args = [
+        "forge",
+        "create-issue",
+        "--title",
+        "T",
+        "--body",
+        "private body",
+        "--label",
+        "loom:important",
+    ];
+    let entries = [
+        (front.as_path(), front_args.as_slice()),
+        (daemon, comment_args.as_slice()),
+        (daemon, issue_args.as_slice()),
+    ];
+    for (program, args) in entries {
+        for (key, value) in [
+            ("GH_HOST", "enterprise.test"),
+            ("GH_REPO", "enterprise.test/o/r"),
+        ] {
+            let o = sandbox
+                .command(program, args, &worker)
+                .env(key, value)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{}", err(&o));
+        }
+        let mut qualified = args.to_vec();
+        qualified.extend(["--repo", "enterprise.test/o/r"]);
+        let o = sandbox
+            .command(program, &qualified, &worker)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", err(&o));
+    }
+    // Same owner/name and an explicit repository, but the checkout is Enterprise.
+    let changed = Command::new("git")
+        .current_dir(sandbox.p("work"))
+        .args([
+            "remote",
+            "set-url",
+            "origin",
+            "https://enterprise.test/o/r.git",
+        ])
+        .status()
+        .unwrap();
+    assert!(changed.success());
+    for (program, args) in entries {
+        let mut explicit = args.to_vec();
+        explicit.extend(["--repo", "o/r"]);
+        let o = sandbox
+            .command(program, &explicit, &worker)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", err(&o));
+    }
+    assert!(worker.finish().is_empty());
+}
+
+#[test]
+fn a_stage_label_admitted_by_worker_policy_still_requires_proposal_authorship() {
+    let sandbox = Sandbox::new();
+    std::fs::write(
+        sandbox.p("work/.loom/config.json"),
+        r#"{"forge":{"writeWorker":{"enabled":true,"createLabels":["loom:hermit"]}}}"#,
+    )
+    .unwrap();
+    let worker = Worker::silent();
+    let o = sandbox.daemon(
+        &[
+            "forge",
+            "create-issue",
+            "--title",
+            "Proposal",
+            "--body",
+            "B",
+            "--label",
+            "loom:hermit",
+        ],
+        &worker,
+    );
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(err(&o).contains("trusted proposal author"));
+    assert_eq!(sandbox.direct_writes().len(), 1);
+    assert!(worker.finish().is_empty());
 }
 
 #[test]

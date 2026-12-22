@@ -93,9 +93,8 @@ fn handle_create_issue(a: CreateIssueCli) -> Result<()> {
         std::process::exit(2);
     };
     // Label guard first: a refusal makes no forge call, not even a probe.
-    if let Err(e) = crate::forge_create_issue::normalize_labels(&a.labels) {
-        fail(&e, a.json);
-    }
+    let labels =
+        crate::forge_create_issue::normalize_labels(&a.labels).unwrap_or_else(|e| fail(&e, a.json));
     let body = match (&a.body, &a.body_file) {
         (Some(b), _) => {
             if let Some(msg) = lone_at_body_refusal(b) {
@@ -133,10 +132,8 @@ fn handle_create_issue(a: CreateIssueCli) -> Result<()> {
     };
     // #17593: a filing the github-write Worker's policy carries goes there
     // first. Off by default; a refusal by policy files direct, below.
-    {
+    if a.repo.as_deref().is_none_or(crate::forge_slug::valid_slug) {
         use crate::forge_write_worker::{self as worker, Outcome};
-        // Normalized above without error, so this cannot fail here.
-        let labels = crate::forge_create_issue::normalize_labels(&req.labels).unwrap_or_default();
         match worker::try_create_issue(&cwd, &req.repo, &req.title, &req.body, &labels) {
             Outcome::Done(filed) => {
                 crate::telemetry::trace::journal::forge_output::record_ambient(
@@ -166,7 +163,6 @@ fn handle_create_issue(a: CreateIssueCli) -> Result<()> {
             Outcome::Retryable {
                 retry_after_s,
                 detail,
-                may_have_landed,
             } => {
                 let message = worker::retryable_message("the issue", retry_after_s, &detail);
                 if a.json {
@@ -175,7 +171,7 @@ fn handle_create_issue(a: CreateIssueCli) -> Result<()> {
                         serde_json::json!({
                             "error": "deferred",
                             "message": message,
-                            "may_exist": may_have_landed,
+                            "may_exist": false,
                             "retry_after_s": retry_after_s,
                         })
                     );
@@ -185,6 +181,9 @@ fn handle_create_issue(a: CreateIssueCli) -> Result<()> {
                 std::process::exit(worker::EX_TEMPFAIL);
             }
             Outcome::Failed(why) => {
+                fail(&CreateError::RestFailed(format!("github-write: {why}")), a.json)
+            }
+            Outcome::MayExist(why) => {
                 fail(&CreateError::MayExist(format!("github-write: {why}")), a.json)
             }
         }

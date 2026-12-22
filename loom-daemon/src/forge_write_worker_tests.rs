@@ -12,6 +12,41 @@ use serde_json::{json, Value};
 use super::*;
 use crate::fleet_curation_broker::{Answer, Broker, Reqwest, Transport};
 
+/// The whole decision for one comment once the route is on: eligibility
+/// first, so a comment that must stay direct makes no request at all.
+fn offer_comment<T: Transport>(
+    broker: &Broker<T>,
+    sleep: &dyn Fn(Duration),
+    nwo: &str,
+    number: u64,
+    is_pr: bool,
+    caller_body: &str,
+    sent: &str,
+) -> Outcome<Commented> {
+    if let Err(why) = comment_eligible(caller_body, sent) {
+        return Outcome::Direct(why);
+    }
+    let (request, _) = comment_request(nwo, number, is_pr, sent);
+    comment_result(send(broker, sleep, comment_op(is_pr), &request))
+}
+
+/// The whole decision for one filing once the route is on.
+fn offer_issue<T: Transport>(
+    settings: &Settings,
+    broker: &Broker<T>,
+    sleep: &dyn Fn(Duration),
+    nwo: &str,
+    title: &str,
+    body: &str,
+    labels: &[String],
+) -> Outcome<Filed> {
+    if let Err(why) = issue_eligible(settings, title, body, labels) {
+        return Outcome::Direct(why);
+    }
+    let (request, _) = issue_request(nwo, title, body, labels);
+    issue_result(send(broker, sleep, "create_issue", &request))
+}
+
 /// A stub Worker: answers from a script and records every request.
 struct Stub {
     seen: Mutex<Vec<(String, String, Value)>>,
@@ -92,7 +127,7 @@ impl Waits {
 
 fn post(stub: &Stub, waits: &Waits, body: &str) -> Outcome<Commented> {
     let sleep = |d: Duration| waits.0.borrow_mut().push(d);
-    offer_comment(&broker(stub), &sleep, "o/r", 7, false, body, body, "sweep-1")
+    offer_comment(&broker(stub), &sleep, "o/r", 7, false, body, body)
 }
 
 // ---------------------------------------------------------------------------
@@ -205,6 +240,15 @@ const FAMILIES: &[(&str, &[&str])] = &[
         "phrase",
         &[
             "Champion Review: APPROVED",
+            "Clear the hold.",
+            "@champion please, lifting THIS hold.",
+            "Cleared: done",
+            "Lift.",
+            "Overriding — tests passed",
+            "Merge it anyway",
+            "OK   to merge",
+            "Proceed with the merge.",
+            "proceed with merge",
             "**champion review: needs revision** — see below",
             "Blocked by: #12",
             "Park withdrawn: the blocker closed",
@@ -248,8 +292,7 @@ fn a_comment_with_any_control_marker_never_reaches_the_worker() {
             let sent =
                 format!("{body}\n\n[loom dashboard](https://d/x)\n<!-- loom:dashboard-link -->\n");
             let sleep = |d: Duration| waits.0.borrow_mut().push(d);
-            let out =
-                offer_comment(&broker(&stub), &sleep, "o/r", 7, false, body, &sent, "sweep-1");
+            let out = offer_comment(&broker(&stub), &sleep, "o/r", 7, false, body, &sent);
             assert_eq!(out, Outcome::Direct(Direct::Control(family)), "{body:?}");
             assert!(stub.requests().is_empty(), "{body:?}");
         }
@@ -343,8 +386,7 @@ fn prose_is_not_a_control_marker() {
 fn an_ordinary_comment_goes_to_the_worker_op_for_its_kind() {
     for (is_pr, op) in [(false, "comment"), (true, "comment_pr")] {
         let stub = Stub::new(vec![commented()]);
-        let out =
-            offer_comment(&broker(&stub), &|_| {}, "2AMLogic/loom", 7, is_pr, "LGTM", "LGTM", "s");
+        let out = offer_comment(&broker(&stub), &|_| {}, "2AMLogic/loom", 7, is_pr, "LGTM", "LGTM");
         assert_eq!(
             out,
             Outcome::Done(Commented {
@@ -373,17 +415,14 @@ fn an_ordinary_comment_goes_to_the_worker_op_for_its_kind() {
 }
 
 #[test]
-fn the_comment_key_names_the_write_and_the_run() {
-    let key = |nwo: &str, n: u64, pr: bool, body: &str, scope: &str| {
-        comment_request(nwo, n, pr, body, scope).1
-    };
-    let base = key("o/r", 7, false, "hello", "sweep-1");
-    assert_eq!(base, key("o/r", 7, false, "hello", "sweep-1"), "a re-run replays");
-    assert_eq!(base, key("O/R", 7, false, "hello", "sweep-1"));
-    assert_ne!(base, key("o/r", 8, false, "hello", "sweep-1"));
-    assert_ne!(base, key("o/r", 7, true, "hello", "sweep-1"));
-    assert_ne!(base, key("o/r", 7, false, "hello!", "sweep-1"));
-    assert_ne!(base, key("o/r", 7, false, "hello", "sweep-2"), "a later run is a new comment");
+fn the_comment_key_names_the_write_independently_of_the_sweep() {
+    let key = |repo, n, pr, body| comment_request(repo, n, pr, body).1;
+    let base = key("o/r", 7, false, "hello");
+    assert_eq!(base, key("O/R", 7, false, "hello"));
+    assert_ne!(base, key("o/other", 7, false, "hello"));
+    assert_ne!(base, key("o/r", 8, false, "hello"));
+    assert_ne!(base, key("o/r", 7, true, "hello"));
+    assert_ne!(base, key("o/r", 7, false, "hello!"));
 }
 
 #[test]
@@ -441,16 +480,10 @@ fn a_throttle_longer_than_the_bound_is_reported_retryable_without_waiting() {
     let stub = Stub::new(vec![throttled(Some(MAX_WAIT.as_secs() + 1))]);
     let waits = Waits::default();
     let out = post(&stub, &waits, "hello");
-    let Outcome::Retryable {
-        retry_after_s,
-        may_have_landed,
-        ..
-    } = out
-    else {
+    let Outcome::Retryable { retry_after_s, .. } = out else {
         panic!("{out:?}")
     };
     assert_eq!(retry_after_s, Some(MAX_WAIT.as_secs() + 1));
-    assert!(!may_have_landed, "a throttle wrote nothing");
     assert!(waits.0.borrow().is_empty());
     assert_eq!(stub.requests().len(), 1);
 }
@@ -497,7 +530,6 @@ fn a_throttle_naming_no_wait_is_retryable_at_once() {
             out,
             Outcome::Retryable {
                 retry_after_s: None,
-                may_have_landed: false,
                 ..
             }
         ),
@@ -553,13 +585,12 @@ fn the_workers_pacing_codes_are_waited_on_or_retryable_and_never_direct() {
         let out = post(&stub, &waits, "hello");
         let Outcome::Retryable {
             retry_after_s,
-            may_have_landed,
             detail,
         } = out
         else {
             panic!("{code}: {out:?}")
         };
-        assert_eq!((retry_after_s, may_have_landed), (Some(900), false), "{code}");
+        assert_eq!(retry_after_s, Some(900), "{code}");
         assert!(detail.contains(code) && detail.contains("2026-12-21T23:00:00Z"), "{detail}");
         assert!(waits.0.borrow().is_empty());
     }
@@ -570,16 +601,7 @@ fn an_unavailable_pacing_store_is_retryable_wrote_nothing_and_is_never_direct() 
     let down = || answer(503, json!({"error": "pacing_unavailable", "status": 503}), None);
     let stub = Stub::new(vec![down(), down(), down(), down()]);
     let out = post(&stub, &Waits::default(), "hello");
-    assert!(
-        matches!(
-            out,
-            Outcome::Retryable {
-                may_have_landed: false,
-                ..
-            }
-        ),
-        "{out:?}"
-    );
+    assert!(matches!(out, Outcome::Retryable { .. }), "{out:?}");
     let keys = stub.keys();
     assert!(keys.len() == 4 && keys.iter().all(|k| k == &keys[0]));
     // And it recovers on the same key.
@@ -636,20 +658,15 @@ fn a_lost_response_is_resent_with_the_same_key() {
 }
 
 #[test]
-fn a_worker_5xx_is_resent_with_the_same_key_then_reported_retryable() {
+fn a_worker_5xx_is_retried_in_the_same_scope_then_requires_reconciliation() {
     let bad = || answer(502, json!({"error": "github_error", "request_id": "r1"}), None);
     let stub = Stub::new(vec![bad(), bad(), bad(), bad()]);
     let waits = Waits::default();
     let out = post(&stub, &waits, "hello");
-    let Outcome::Retryable {
-        may_have_landed,
-        detail,
-        ..
-    } = out
-    else {
+    let Outcome::MayExist(detail) = out else {
         panic!("{out:?}")
     };
-    assert!(may_have_landed, "a 5xx may follow the write");
+    assert!(detail.contains(&stub.keys()[0]), "{detail}");
     assert!(detail.contains("github_error"), "{detail}");
     assert_eq!(*waits.0.borrow(), vec![FIRST_BACKOFF, FIRST_BACKOFF * 2, FIRST_BACKOFF * 4]);
     let keys = stub.keys();
@@ -658,18 +675,37 @@ fn a_worker_5xx_is_resent_with_the_same_key_then_reported_retryable() {
 }
 
 #[test]
-fn a_rerun_of_the_same_command_sends_the_key_the_first_run_sent() {
-    let first = Stub::new(vec![Err("timeout".into()); 4]);
-    assert!(matches!(
-        post(&first, &Waits::default(), "hello"),
-        Outcome::Retryable {
-            may_have_landed: true,
-            ..
-        }
-    ));
-    let second = Stub::new(vec![commented()]);
-    assert!(matches!(post(&second, &Waits::default(), "hello"), Outcome::Done(_)));
-    assert_eq!(first.keys()[0], second.keys()[0]);
+fn uncertainty_survives_every_later_refusal_until_the_original_write_is_confirmed() {
+    for last in [
+        refused(403, "label_refused"),
+        refused(503, "not_configured"),
+        refused(401, "unauthorized"),
+        refused(409, "idempotency_conflict"),
+        throttled(Some(900)),
+        answer(503, json!({"error": "pacing_unavailable"}), Some(900)),
+    ] {
+        let stub = Stub::new(vec![Err("response lost".into()), last]);
+        let Outcome::MayExist(detail) = post(&stub, &Waits::default(), "hello") else {
+            panic!("unconfirmed write escaped reconciliation")
+        };
+        assert_eq!(stub.keys().len(), 2);
+        assert_eq!(stub.keys()[0], stub.keys()[1]);
+        assert!(detail.contains(&stub.keys()[0]) && detail.contains("Reconcile"), "{detail}");
+    }
+}
+
+#[test]
+fn unknown_responses_are_never_permission_to_post_direct() {
+    for reply in [
+        refused(403, "upstream_error"),
+        refused(302, "label_refused"),
+        refused(422, "unknown"),
+        answer(400, json!({"message":"gateway"}), None),
+    ] {
+        let stub = Stub::new(vec![reply]);
+        assert!(matches!(post(&stub, &Waits::default(), "body"), Outcome::MayExist(_)));
+        assert_eq!(stub.keys().len(), 1);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -732,13 +768,13 @@ fn a_rejected_key_or_a_conflict_fails_and_is_never_direct() {
 #[test]
 fn a_success_the_route_cannot_read_fails_rather_than_posting_again() {
     let stub = Stub::new(vec![answer(200, json!({"id": 1}), None)]);
-    assert!(matches!(post(&stub, &Waits::default(), "hello"), Outcome::Failed(_)));
+    assert!(matches!(post(&stub, &Waits::default(), "hello"), Outcome::MayExist(_)));
     let stub = Stub::new(vec![Ok(Answer {
         status: 200,
         body: "ok".into(),
         retry_after_s: None,
     })]);
-    assert!(matches!(post(&stub, &Waits::default(), "hello"), Outcome::Failed(_)));
+    assert!(matches!(post(&stub, &Waits::default(), "hello"), Outcome::MayExist(_)));
 }
 
 #[test]
@@ -808,17 +844,19 @@ fn a_filing_with_a_loom_label_the_worker_does_not_set_stays_direct_unasked() {
 }
 
 #[test]
-fn the_create_labels_setting_admits_what_the_fleets_caller_may_set() {
+fn widening_the_worker_label_list_does_not_authorize_proposal_authorship() {
     let config = json!({"forge": {"writeWorker": {
         "enabled": true,
-        "createLabels": ["loom:triage", " Loom:Epic ", "loom:important"],
+        "createLabels": ["loom:triage", " Loom:Epic ", "loom:hermit", "loom:important"],
     }}});
     let settings = Settings::from_config(&config, None);
-    let ok = answer(200, json!({"number": 1, "url": "https://github.com/o/r/issues/1"}), None);
-    let stub = Stub::new(vec![ok]);
-    let wanted = labels(&["loom:triage", "loom:epic"]);
-    let out = offer_issue(&settings, &broker(&stub), &|_| {}, "o/r", "T", "B", &wanted);
-    assert!(matches!(out, Outcome::Done(_)), "{out:?}");
+    for proposal in ["loom:triage", "LOOM:EPIC", "loom : hermit"] {
+        let stub = Stub::untouched();
+        let wanted = labels(&["loom:important", proposal]);
+        let out = offer_issue(&settings, &broker(&stub), &|_| {}, "o/r", "T", "B", &wanted);
+        assert!(matches!(out, Outcome::Direct(Direct::ProposalAuthor(_))), "{out:?}");
+        assert!(stub.requests().is_empty());
+    }
     // The list replaces the default: what it leaves out stays direct.
     assert!(matches!(
         issue_eligible(&settings, "T", "B", &labels(&["loom:very-important"])),
@@ -1037,6 +1075,36 @@ fn the_front_leaves_every_other_shape_to_gh() {
             "--body",
             "b",
         ],
+        vec![
+            "issue",
+            "comment",
+            "https://github.com/o/r/milestones/12",
+            "-b",
+            "b",
+        ],
+        vec![
+            "pr",
+            "comment",
+            "https://github.com/o/r/issues/12",
+            "-b",
+            "b",
+        ],
+        vec![
+            "issue",
+            "comment",
+            "https://github.com/o/r/pull/12",
+            "-b",
+            "b",
+        ],
+        vec![
+            "pr",
+            "comment",
+            "https://github.com/o/r/pull/12/files/4",
+            "-b",
+            "b",
+        ],
+        vec!["pr", "comment", "https://github.com/o/r/pull/+1", "-b", "b"],
+        vec!["issue", "comment", "0", "-b", "b"],
         // A short-flag cluster this does not model.
         vec!["issue", "comment", "12", "-bhello"],
         vec!["issue"],
@@ -1117,7 +1185,7 @@ fn the_real_transport_reads_retry_after_and_resends_the_same_key() {
     let broker = Broker::with_transport(base, "k-secret", Reqwest);
     let waits = Waits::default();
     let sleep = |d: Duration| waits.0.borrow_mut().push(d);
-    let out = offer_comment(&broker, &sleep, "o/r", 7, false, "hello", "hello", "sweep-1");
+    let out = offer_comment(&broker, &sleep, "o/r", 7, false, "hello", "hello");
     assert_eq!(
         out,
         Outcome::Done(Commented {
@@ -1128,7 +1196,7 @@ fn the_real_transport_reads_retry_after_and_resends_the_same_key() {
     assert_eq!(*waits.0.borrow(), vec![Duration::from_secs(7)]);
     let requests = worker.join().unwrap();
     assert_eq!(requests.len(), 2);
-    let key = comment_request("o/r", 7, false, "hello", "sweep-1").1;
+    let key = comment_request("o/r", 7, false, "hello").1;
     for request in &requests {
         assert!(request.starts_with("POST /v1/comment HTTP/1.1"), "{request}");
         assert!(request

@@ -12,7 +12,7 @@
 //! |---|---|
 //! | an ordinary issue comment | `comment` |
 //! | an ordinary PR conversation comment | `comment_pr` |
-//! | a proposal issue | `create_issue` |
+//! | an ordinary filing with only priority labels in the Loom namespace | `create_issue` |
 //!
 //! The client, its configuration, its key and its error shape are
 //! [`crate::fleet_curation_broker`]'s; this module adds only the decision of
@@ -44,28 +44,26 @@
 //!   reported retryable ([`EX_TEMPFAIL`]). It never falls back to the
 //!   dispatch credential: that fallback is the burst the Worker exists to
 //!   pace.
-//! - **A transport failure or a 5xx**: the write may have landed. Re-sent
-//!   with the same key within [`MAX_WAIT`], then reported retryable. Never
-//!   direct, which could post twice.
-//! - **A policy refusal** (any other 4xx but `401`/`409`, and `503
-//!   not_configured`): the Worker decided before writing anything that it
-//!   does not carry this write (repository not admitted, a private-tier
-//!   issue that is not `bot-filed`, a label it will not set, an operation
-//!   the caller's profile lacks, or its own backstop on a control comment,
-//!   `control_comment_refused`). The write is made direct, exactly as
-//!   before this module existed, with one stderr line naming the refusal.
-//! - **`401` / `409`**: a rejected key or an idempotency conflict is an
-//!   error, never a fallback.
+//! - **A transport failure, timeout or server error** can follow a write.
+//!   Retry on the same broker handle and key. Only a successful response
+//!   can subsequently confirm the write. An unresolved attempt requires
+//!   reconciliation, even if a later request was refused before writing.
+//! - **Recognized pre-write policy refusals** allow a direct fallback only
+//!   when every attempt is known to be unwritten. Authentication failures,
+//!   conflicts and unknown responses never trigger a direct write.
 //!
-//! # Idempotency
+//! # Idempotency and handoff
 //!
-//! The key is a hash of the write itself, never a random value, so a retry
-//! inside one call and a re-run of the same command after a lost response
-//! send the same key and the Worker replays the first result. A comment's
-//! key covers the repository, target, operation and body, and the run that
-//! makes it (`LOOM_SWEEP_ID`): a later run that says the same thing posts a
-//! new comment. An issue's key covers the repository, title, body and labels
-//! and no run, because a deferred filing is re-sent by a later run.
+//! The content key is stable across sweeps. Replay is scoped to the Worker
+//! caller and expires after 24 hours. Each new submission first checks GitHub
+//! for a matching write by the Worker App, across callers. Exit 75 defers only an unwritten
+//! request. A possible write exits 1 with reconciliation instructions, so a
+//! replacement host cannot mistake it for a deferred write.
+//!
+//! # Proposal authorship
+//!
+//! Intake and proposal filings need a trusted issue author for promotion.
+//! Enabling additional Worker labels does not confer that provenance.
 //!
 //! # Off by default
 //!
@@ -73,6 +71,8 @@
 //! route on; [`ENV_OVERRIDE`] overrides it either way for one process tree.
 //! With the route off nothing here reads a key or opens a connection. With
 //! it on and no caller key on the host, writes stay direct and say so.
+
+mod reconcile;
 
 use std::path::Path;
 use std::time::Duration;
@@ -97,7 +97,7 @@ pub const DEFAULT_CREATE_LABELS: [&str; 2] = ["loom:important", "loom:very-impor
 /// says. Anything else is ignored.
 pub const ENV_OVERRIDE: &str = "LOOM_FORGE_WRITE_WORKER";
 
-/// `EX_TEMPFAIL`: nothing certain was written and the same command may be
+/// `EX_TEMPFAIL`: every attempt was refused before writing and the command may be
 /// run again (`create-issue.sh`'s "deferred" code, the front's shed code).
 pub const EX_TEMPFAIL: i32 = 75;
 
@@ -107,6 +107,8 @@ pub const MAX_WAIT: Duration = Duration::from_secs(45);
 
 /// Requests one call sends at most.
 const MAX_ATTEMPTS: u32 = 4;
+
+const LOOM_PREFIX: &str = concat!("loom", ":");
 
 /// First wait after a transport failure or 5xx that named none; doubled each
 /// time.
@@ -220,6 +222,15 @@ const DEPENDENCY_WORDS: [&str; 3] = ["blocked by", "depends on", "requires"];
 const ROLE_NAMESPACES: [&str; 5] = ["champion:", "guide:", "curator:", "judge:", "ratify:"];
 
 fn has_control_phrase(body: &str) -> bool {
+    // Champion consumes the leading release clause, including courtesy
+    // prefixes and the bare imperative variants in champion-pr-merge.md.
+    // Routing may conservatively keep quoted or ambiguous phrases direct.
+    static RELEASE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?im)(?:^|\b|please\s*,?\s*)(?:(?:clear|clearing|cleared|lift|lifting|lifted|override|overriding)(?:\s+(?:(?:this|the)\s+)?hold\b|\s*[:,.?!—-]|\s*$)|merge\s+(?:it\s+)?anyway\b|ok\s+to\s+merge\b|proceed\s+with\s+(?:the\s+)?merge\b)").expect("static release vocabulary")
+    });
+    if RELEASE.is_match(body) {
+        return true;
+    }
     let lower = body.to_lowercase();
     if CONTROL_PHRASES.iter().any(|p| lower.contains(p)) {
         return true;
@@ -310,7 +321,7 @@ pub fn control_marker(body: &str) -> Option<&'static str> {
 fn html_comment_family(name: &str) -> &'static str {
     let lower = name.to_ascii_lowercase();
     let Some(rest) = lower
-        .strip_prefix("loom:")
+        .strip_prefix(LOOM_PREFIX)
         .or_else(|| lower.strip_prefix("loom-"))
     else {
         return if ROLE_NAMESPACES.iter().any(|r| lower.starts_with(r))
@@ -360,8 +371,8 @@ fn html_comment_family(name: &str) -> &'static str {
 /// or a role-namespaced token (`champion:capped-pr`). A label mention
 /// (`loom:issue`) has no `=`, and `Champion: please look` has a space.
 fn has_bare_record(body: &str) -> bool {
-    let loom = body.match_indices("loom:").any(|(at, _)| {
-        let rest = &body[at + 5..];
+    let loom = body.match_indices(LOOM_PREFIX).any(|(at, _)| {
+        let rest = &body[at + LOOM_PREFIX.len()..];
         let name_len = rest
             .bytes()
             .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
@@ -390,6 +401,8 @@ pub enum Direct {
     Control(&'static str),
     /// The filing asks for a `loom:` label the Worker does not set.
     Label(String),
+    /// The Worker cannot establish the proposal author expected at promotion.
+    ProposalAuthor(String),
     /// The write is outside the Worker's request limits.
     Shape(&'static str),
     /// [`crate::write_scope`] does not allow this checkout to write the
@@ -418,6 +431,9 @@ impl Direct {
             Self::Label(label) => {
                 format!("the Worker does not set {label} at create ({CREATE_LABELS_KEY})")
             }
+            Self::ProposalAuthor(label) => {
+                format!("a filing with {label} needs a trusted proposal author for promotion")
+            }
             Self::Shape(what) => format!("{what} is outside the Worker's limits"),
             Self::Scope(why) => format!("the target is outside this checkout's write scope: {why}"),
             Self::Refused {
@@ -444,6 +460,7 @@ impl Direct {
             Self::NoKey(_) => "no_key",
             Self::Control(_) => "control_marker",
             Self::Label(_) => "label",
+            Self::ProposalAuthor(_) => "proposal_author",
             Self::Shape(_) => "shape",
             Self::Scope(_) => "write_scope",
             Self::Refused { .. } => "policy_refused",
@@ -458,16 +475,14 @@ pub enum Outcome<T> {
     Done(T),
     /// Not routed: the caller makes the direct write, as before.
     Direct(Direct),
-    /// Nothing certain was written and the dispatch credential must not be
-    /// used instead. The caller exits [`EX_TEMPFAIL`]; running the same
-    /// command again sends the same idempotency key.
+    /// Each attempt was refused before writing. The caller may defer to a later tick.
     Retryable {
         retry_after_s: Option<u64>,
         detail: String,
-        /// `false` for a throttle (nothing was written); `true` when the
-        /// answer was lost, so the write may exist until a re-run replays it.
-        may_have_landed: bool,
     },
+    /// At least one attempt may have written. Require reconciliation on GitHub
+    /// before resubmission, including by a replacement sweep or caller.
+    MayExist(String),
     /// A rejected key, an idempotency conflict or an unreadable success.
     /// Never a fallback.
     Failed(String),
@@ -500,27 +515,14 @@ pub fn comment_op(is_pr: bool) -> &'static str {
     }
 }
 
-/// The comment request and its idempotency key: one key per (repository,
-/// number, operation, body, run), so a retry replays and a later run that
-/// says the same thing is a new comment.
+/// A replacement sweep sends the same content key. Worker replay records
+/// are scoped to the authenticated caller, so only in-call retries rely on them.
 #[must_use]
-pub fn comment_request(
-    nwo: &str,
-    number: u64,
-    is_pr: bool,
-    body: &str,
-    scope: &str,
-) -> (Value, String) {
+pub fn comment_request(nwo: &str, number: u64, is_pr: bool, body: &str) -> (Value, String) {
     let op = comment_op(is_pr);
     let key = hashed(
         b"loom:write-worker-comment\0",
-        &[
-            &nwo.to_ascii_lowercase(),
-            &number.to_string(),
-            op,
-            scope,
-            body,
-        ],
+        &[&nwo.to_ascii_lowercase(), &number.to_string(), op, body],
     );
     (
         serde_json::json!({
@@ -555,11 +557,6 @@ pub fn issue_request(nwo: &str, title: &str, body: &str, labels: &[String]) -> (
     )
 }
 
-/// The run a write belongs to, for its idempotency key.
-fn run_scope() -> String {
-    std::env::var("LOOM_SWEEP_ID").unwrap_or_default()
-}
-
 /// Whether a comment may be offered to the Worker at all. `caller_body` is
 /// what the caller wrote, before any footer the chokepoint adds; `sent` is
 /// what would be sent.
@@ -592,15 +589,23 @@ pub fn issue_eligible(
 ) -> Result<(), Direct> {
     // Read as the Worker reads a label: without regard to case or to the
     // spaces around the colon.
-    if let Some(refused) = labels.iter().find(|l| {
-        let name: String = l
-            .to_ascii_lowercase()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .concat();
-        name.starts_with("loom:") && !settings.create_labels.contains(&name)
-    }) {
-        return Err(Direct::Label(refused.clone()));
+    for label in labels {
+        let name: String = label
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if !name.starts_with(LOOM_PREFIX) {
+            continue;
+        }
+        if !settings.create_labels.contains(&name) {
+            return Err(Direct::Label(label.clone()));
+        }
+        // Only the ordinary priority labels are independent of the proposal
+        // lifecycle. A broader Worker label policy cannot supply authorship.
+        if !DEFAULT_CREATE_LABELS.contains(&name.as_str()) {
+            return Err(Direct::ProposalAuthor(label.clone()));
+        }
     }
     if title.chars().count() > WORKER_MAX_TITLE_CHARS {
         return Err(Direct::Shape("the title's length"));
@@ -623,104 +628,95 @@ pub fn send<T: Transport>(
     op: &str,
     request: &Value,
 ) -> Outcome<Value> {
-    // The bound covers the requests' own time too: a Worker that hangs to
-    // its timeout is not asked again.
     let started = std::time::Instant::now();
     let mut waited = Duration::ZERO;
     let mut backoff = FIRST_BACKOFF;
-    let mut attempt = 0;
-    loop {
-        attempt += 1;
-        let last = attempt >= MAX_ATTEMPTS;
-        // What to do with an attempt that did not settle: wait and go round
-        // again, or report it retryable.
-        let mut again =
-            |wait: Option<Duration>, detail: String, landed: bool| -> Option<Outcome<Value>> {
-                match wait {
-                    Some(wait) if !last && started.elapsed().max(waited) + wait <= MAX_WAIT => {
-                        sleep(wait);
-                        waited += wait;
-                        None
-                    }
-                    _ => Some(Outcome::Retryable {
-                        retry_after_s: wait.map(|w| w.as_secs()),
-                        detail,
-                        may_have_landed: landed,
-                    }),
-                }
-            };
-        let lost = |said: &dyn std::fmt::Display| {
-            format!("{said}; the write may have landed, and a re-run replays it")
-        };
-        let answer = match broker.exchange(op, request) {
-            Ok(answer) => answer,
+    let mut uncertain = false;
+    let reconcile = |detail: String| {
+        let key = request["idempotency_key"].as_str().unwrap_or_default();
+        let repo = request["repo"].as_str().unwrap_or_default();
+        Outcome::MayExist(format!(
+            "{detail}. The write may already exist. Reconcile {op} on {repo} with Worker marker key {key} before resubmitting on any host."
+        ))
+    };
+
+    for attempt in 1..=MAX_ATTEMPTS {
+        let (delay, retry_after, detail) = match broker.exchange(op, request) {
             Err(e) => {
-                let wait = backoff;
-                backoff *= 2;
-                match again(Some(wait), lost(&e), true) {
-                    Some(done) => return done,
-                    None => continue,
-                }
+                uncertain = true;
+                (Some(backoff), Some(backoff), e.to_string())
             }
-        };
-        let said = refusal(answer.status, &answer.body);
-        match answer.status {
-            200..=299 => {
-                return match serde_json::from_str::<Value>(&answer.body) {
-                    Ok(value) => Outcome::Done(value),
-                    Err(e) => Outcome::Failed(format!(
-                        "github-write answered {} with an unreadable body ({e}); the write was \
-                         made",
-                        answer.status
-                    )),
-                }
-            }
-            429 => {
-                let named = retry_after(&answer);
-                // A spent daily cap names a reset, not a wait worth holding
-                // a role for.
-                let wait = named.filter(|_| error_code(&answer) != "quota_exceeded");
-                let detail = match reset_at(&answer) {
-                    Some(reset) => format!("{said}; until {reset}"),
-                    None => said.to_string(),
-                };
-                match again(wait, detail, false) {
-                    Some(Outcome::Retryable {
-                        detail,
-                        may_have_landed,
-                        ..
-                    }) => {
-                        return Outcome::Retryable {
-                            retry_after_s: named.map(|w| w.as_secs()),
-                            detail,
-                            may_have_landed,
+            Ok(answer) => {
+                let code = error_code(&answer);
+                let detail = refusal(answer.status, &answer.body).to_string();
+                match answer.status {
+                    200..=299 => {
+                        return match serde_json::from_str(&answer.body) {
+                            Ok(value) => Outcome::Done(value),
+                            Err(e) => reconcile(format!("unreadable success response ({e})")),
                         }
                     }
-                    Some(done) => return done,
-                    None => continue,
+                    429 => {
+                        let named = retry_after(&answer);
+                        let delay = named.filter(|_| code != "quota_exceeded");
+                        let detail = reset_at(&answer)
+                            .map_or(detail.clone(), |r| format!("{detail}; until {r}"));
+                        (delay, named, detail)
+                    }
+                    _ if pre_write_refusal(answer.status, &code) => {
+                        return if uncertain {
+                            reconcile(detail)
+                        } else {
+                            policy_refusal(&answer)
+                        }
+                    }
+                    408 | 500..=599 => {
+                        uncertain |= !(answer.status == 503 && code == "pacing_unavailable");
+                        let wait = retry_after(&answer).unwrap_or(backoff);
+                        (Some(wait), Some(wait), detail)
+                    }
+                    401 | 409 if !uncertain => return Outcome::Failed(detail),
+                    // Unknown responses do not establish whether GitHub received the write.
+                    _ => return reconcile(detail),
                 }
             }
-            401 | 409 => return Outcome::Failed(said.to_string()),
-            503 if error_code(&answer) == "not_configured" => return policy_refusal(&answer),
-            408 | 500..=599 => {
-                let wait = retry_after(&answer).unwrap_or(backoff);
-                backoff *= 2;
-                // The Worker's pacing store was unreachable before any
-                // write: retryable like a throttle, and as certain.
-                let unwritten = error_code(&answer) == "pacing_unavailable";
-                let detail = if unwritten {
-                    said.to_string()
-                } else {
-                    lost(&said)
-                };
-                match again(Some(wait), detail, !unwritten) {
-                    Some(done) => return done,
-                    None => continue,
-                }
-            }
-            _ => return policy_refusal(&answer),
+        };
+        // Compare with the remaining budget so even a maximal Retry-After fits.
+        let remaining = MAX_WAIT.saturating_sub(started.elapsed().max(waited));
+        if let Some(wait) = delay.filter(|w| *w <= remaining && attempt < MAX_ATTEMPTS) {
+            sleep(wait);
+            waited += wait;
+            backoff *= 2;
+        } else if uncertain {
+            return reconcile(detail);
+        } else {
+            return Outcome::Retryable {
+                retry_after_s: retry_after.map(|w| w.as_secs()),
+                detail,
+            };
         }
     }
+    unreachable!("the last attempt always returns")
+}
+
+/// Only protocol-defined refusals before the GitHub write permit a direct fallback.
+fn pre_write_refusal(status: u16, code: &str) -> bool {
+    matches!(
+        (status, code),
+        (400, "pr_target_rejected" | "not_a_pull_request" | "bad_request")
+            | (
+                403,
+                "repo_not_allowed"
+                    | "owner_not_allowed"
+                    | "repo_not_installed"
+                    | "private_repo_scope"
+                    | "label_refused"
+                    | "op_not_allowed"
+                    | "control_comment_refused"
+            )
+            | (404, "unknown_op" | "pr_not_found")
+            | (503, "not_configured")
+    )
 }
 
 fn policy_refusal(answer: &Answer) -> Outcome<Value> {
@@ -771,52 +767,41 @@ fn reset_at(answer: &Answer) -> Option<String> {
     }
 }
 
-/// Post an eligible comment through `broker`.
-pub fn comment<T: Transport>(
-    broker: &Broker<T>,
-    sleep: &dyn Fn(Duration),
-    nwo: &str,
-    number: u64,
-    is_pr: bool,
-    sent: &str,
-    scope: &str,
-) -> Outcome<Commented> {
-    let (request, _key) = comment_request(nwo, number, is_pr, sent, scope);
-    match send(broker, sleep, comment_op(is_pr), &request) {
+/// Check for an existing GitHub write before entering this caller's Worker replay scope.
+fn submit(cwd: &Path, broker: &Broker, op: &str, request: &Value) -> Outcome<Value> {
+    match reconcile::existing(cwd, op, request) {
+        Ok(Some(found)) => Outcome::Done(found),
+        Ok(None) => send(broker, &std::thread::sleep, op, request),
+        Err(detail) => Outcome::MayExist(detail),
+    }
+}
+
+fn comment_result(result: Outcome<Value>) -> Outcome<Commented> {
+    match result {
         Outcome::Done(v) => match v.get("url").and_then(Value::as_str) {
             Some(url) if !url.is_empty() => Outcome::Done(Commented {
                 url: url.to_owned(),
                 replayed: v.get("replayed").and_then(Value::as_bool).unwrap_or(false),
             }),
-            _ => Outcome::Failed(
-                "github-write posted the comment but its answer names no url".to_owned(),
+            _ => Outcome::MayExist(
+                "github-write posted the comment but its answer names no url; reconcile the comment before resubmitting".to_owned(),
             ),
         },
         Outcome::Direct(why) => Outcome::Direct(why),
         Outcome::Retryable {
             retry_after_s,
             detail,
-            may_have_landed,
         } => Outcome::Retryable {
             retry_after_s,
             detail,
-            may_have_landed,
         },
+        Outcome::MayExist(why) => Outcome::MayExist(why),
         Outcome::Failed(why) => Outcome::Failed(why),
     }
 }
 
-/// File an eligible issue through `broker`.
-pub fn create_issue<T: Transport>(
-    broker: &Broker<T>,
-    sleep: &dyn Fn(Duration),
-    nwo: &str,
-    title: &str,
-    body: &str,
-    labels: &[String],
-) -> Outcome<Filed> {
-    let (request, _key) = issue_request(nwo, title, body, labels);
-    match send(broker, sleep, "create_issue", &request) {
+fn issue_result(result: Outcome<Value>) -> Outcome<Filed> {
+    match result {
         Outcome::Done(v) => {
             let number = v.get("number").and_then(Value::as_u64);
             let url = v
@@ -839,7 +824,7 @@ pub fn create_issue<T: Transport>(
                         })
                         .unwrap_or_default(),
                 }),
-                _ => Outcome::Failed(
+                _ => Outcome::MayExist(
                     "github-write filed the issue but its answer names no number and url; the \
                      issue exists, so look before re-filing"
                         .to_owned(),
@@ -850,24 +835,53 @@ pub fn create_issue<T: Transport>(
         Outcome::Retryable {
             retry_after_s,
             detail,
-            may_have_landed,
         } => Outcome::Retryable {
             retry_after_s,
             detail,
-            may_have_landed,
         },
+        Outcome::MayExist(why) => Outcome::MayExist(why),
         Outcome::Failed(why) => Outcome::Failed(why),
     }
 }
 
 /// The settings and broker for a write from `cwd`, or why it stays direct.
-fn gate(cwd: &Path) -> Result<(Settings, Broker), Direct> {
+fn gate(cwd: &Path, nwo: &str) -> Result<(Settings, Broker), Direct> {
     let settings = Settings::resolve(cwd);
     if !settings.enabled {
         return Err(Direct::Disabled);
     }
     if crate::forge_cmd::detect_forge(Some(cwd)) != crate::forge_cmd::ForgeType::GitHub {
         return Err(Direct::NotGithub);
+    }
+    // The permission probe and the Worker must name the same host. A forge
+    // type or an owner/repo alone cannot distinguish Enterprise from github.com.
+    let host = std::env::var_os("GH_HOST");
+    if host.is_some_and(|h| {
+        !h.is_empty()
+            && !h
+                .to_str()
+                .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+    }) || std::env::var_os("GH_REPO")
+        .is_some_and(|r| !r.is_empty() && !r.to_str().is_some_and(crate::forge_slug::valid_slug))
+    {
+        return Err(Direct::NotGithub);
+    }
+    let origin = crate::git_utils::origin_url_bounded(cwd, Duration::from_secs(5))
+        .and_then(|url| crate::forge_slug::github_slug_from_url(&url, "github.com"));
+    // Check both the effective Git URL (including insteadOf) and gh's remote
+    // selection (including set-default). Leave ambiguous checkouts to gh.
+    let target = crate::agent_gh::git_remote_config(cwd)
+        .and_then(|config| crate::agent_gh::implicit_repo(&config));
+    if !origin
+        .as_deref()
+        .is_some_and(|r| r.eq_ignore_ascii_case(nwo))
+        || !target
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case(nwo))
+    {
+        return Err(Direct::Scope(
+            "could not bind the target to the checkout's github.com repository".into(),
+        ));
     }
     let broker = Broker::resolve_from_env().map_err(Direct::NoKey)?;
     Ok((settings, broker))
@@ -883,10 +897,6 @@ fn in_scope(cwd: &Path, nwo: &str) -> Result<(), Direct> {
     }
 }
 
-fn real_sleep(wait: Duration) {
-    std::thread::sleep(wait);
-}
-
 /// Offer a comment made from `cwd` to the route. `caller_body` is what the
 /// caller wrote and is what [`control_marker`] reads; `sent` is the body to
 /// post.
@@ -899,7 +909,7 @@ pub fn try_comment(
     caller_body: &str,
     sent: &str,
 ) -> Outcome<Commented> {
-    let (_, broker) = match gate(cwd) {
+    let (_, broker) = match gate(cwd, nwo) {
         Ok(ready) => ready,
         Err(why) => return Outcome::Direct(why),
     };
@@ -907,42 +917,8 @@ pub fn try_comment(
     if let Err(why) = comment_eligible(caller_body, sent).and_then(|()| in_scope(cwd, nwo)) {
         return Outcome::Direct(why);
     }
-    offer_comment(&broker, &real_sleep, nwo, number, is_pr, caller_body, sent, &run_scope())
-}
-
-/// The whole decision for one comment once the route is on: eligibility
-/// first, so a comment that must stay direct makes no request at all.
-#[allow(clippy::too_many_arguments)]
-pub fn offer_comment<T: Transport>(
-    broker: &Broker<T>,
-    sleep: &dyn Fn(Duration),
-    nwo: &str,
-    number: u64,
-    is_pr: bool,
-    caller_body: &str,
-    sent: &str,
-    scope: &str,
-) -> Outcome<Commented> {
-    if let Err(why) = comment_eligible(caller_body, sent) {
-        return Outcome::Direct(why);
-    }
-    comment(broker, sleep, nwo, number, is_pr, sent, scope)
-}
-
-/// The whole decision for one filing once the route is on.
-pub fn offer_issue<T: Transport>(
-    settings: &Settings,
-    broker: &Broker<T>,
-    sleep: &dyn Fn(Duration),
-    nwo: &str,
-    title: &str,
-    body: &str,
-    labels: &[String],
-) -> Outcome<Filed> {
-    if let Err(why) = issue_eligible(settings, title, body, labels) {
-        return Outcome::Direct(why);
-    }
-    create_issue(broker, sleep, nwo, title, body, labels)
+    let (request, _) = comment_request(nwo, number, is_pr, sent);
+    comment_result(submit(cwd, &broker, comment_op(is_pr), &request))
 }
 
 /// Offer a filing made from `cwd` to the route. `labels` are the final
@@ -955,7 +931,7 @@ pub fn try_create_issue(
     body: &str,
     labels: &[String],
 ) -> Outcome<Filed> {
-    let (settings, broker) = match gate(cwd) {
+    let (settings, broker) = match gate(cwd, nwo) {
         Ok(ready) => ready,
         Err(why) => return Outcome::Direct(why),
     };
@@ -964,7 +940,8 @@ pub fn try_create_issue(
     {
         return Outcome::Direct(why);
     }
-    offer_issue(&settings, &broker, &real_sleep, nwo, title, body, labels)
+    let (request, _) = issue_request(nwo, title, body, labels);
+    issue_result(submit(cwd, &broker, "create_issue", &request))
 }
 
 /// The stderr line for a write that is neither made nor to be made direct.
@@ -972,9 +949,8 @@ pub fn try_create_issue(
 pub fn retryable_message(what: &str, retry_after_s: Option<u64>, detail: &str) -> String {
     let when = retry_after_s.map_or_else(String::new, |s| format!(" in about {s}s"));
     format!(
-        "github-write: {what} is not confirmed written and was not sent direct (the Worker paces \
-         these writes): {detail}. Run the same command again{when}; it sends the same \
-         idempotency key, so it cannot post twice."
+        "github-write: {what} was refused before writing and was not sent direct (the Worker paces \
+         these writes): {detail}. Run the same command again{when}; it sends the same idempotency key."
     )
 }
 
@@ -1042,18 +1018,24 @@ pub fn parse_front_comment(args: &[String]) -> Option<FrontComment> {
         }
     }
     let target = target?;
-    let number = if let Ok(n) = target.parse::<u64>() {
-        n
+    let number = if target.bytes().all(|b| b.is_ascii_digit()) {
+        target.parse::<u64>().ok()?
     } else {
         // A URL names its own repository; only github.com, and only when no
         // `--repo` could disagree with it.
         let tail = target
             .strip_prefix("https://github.com/")
             .filter(|_| repo.is_none())?;
-        let (slug, n) = crate::forge_comment::parse_issue_ref(tail)?;
-        repo = slug;
-        n
+        let (slug, resource) = tail.rsplit_once(if is_pr { "/pull/" } else { "/issues/" })?;
+        repo = Some(slug.to_string());
+        if !resource.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        resource.parse().ok()?
     };
+    if number == 0 {
+        return None;
+    }
     if let Some(r) = &repo {
         if !crate::forge_slug::valid_slug(r) {
             return None;

@@ -75,8 +75,8 @@
 #       deliberately fail-SAFE rather than fail-open: filing unserialized is
 #       what corrupted five issue bodies on 2026-08-08 (see lib/filing-lock.sh).
 #       Also returned when the github-write Worker is pacing the filing
-#       (#17593, forge.writeWorker.enabled): run the same filing again, it
-#       reuses its idempotency key. It is never re-sent direct instead.
+#       (#17593, forge.writeWorker.enabled) and every attempt was unwritten.
+#       A possibly created issue exits 1 and must be reconciled before re-filing.
 #
 # Graduated duplicate response (#8289, re-landed by #8360). The backstop used
 # to be a cliff: a hard exit 3 at >= 18% similarity and TOTAL SILENCE at 17%,
@@ -494,7 +494,7 @@ _create_args=(); _create_args+=(--title "$TITLE" --body-file -)
 for _l in "${LABELS[@]+"${LABELS[@]}"}"; do _create_args+=(--label "$_l"); done
 _create_rc=0; _create_err="$(mktemp)"
 ISSUE_URL="$(printf '%s' "$BODY" | "${LOOM_DAEMON_BIN:-loom-daemon}" forge create-issue "${_create_args[@]}" 2>"$_create_err")" || _create_rc=$?
-if [[ "$_create_rc" -ne 0 ]] && grep -qi "unrecognized subcommand" "$_create_err"; then
+if [[ "$_create_rc" -eq 2 ]] && grep -Eqi "^error: unrecognized subcommand .create-issue." "$_create_err"; then
   rm -f "$_create_err"
   ISSUE_URL="$(forge_gh_create_issue_rl_safe "$REPO_NWO" "$TITLE" "$BODY" "${LABELS[@]+"${LABELS[@]}"}")" || exit 1
 else

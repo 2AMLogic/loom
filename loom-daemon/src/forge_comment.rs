@@ -664,7 +664,12 @@ pub fn cli_entrypoint(args: CommentArgs) -> anyhow::Result<()> {
     // first. A comment carrying a control marker, a Gitea checkout, and
     // every install with the route off (the default) take the direct post
     // below, unchanged.
-    if args.authorized_connection.is_none() {
+    if args.authorized_connection.is_none()
+        && args
+            .repo
+            .as_deref()
+            .is_none_or(crate::forge_slug::valid_slug)
+    {
         use crate::forge_write_worker::{self as worker, Outcome};
         let sent = append_dashboard_footer(&nwo, number, args.is_pr, &body);
         match worker::try_comment(Path::new("."), &nwo, number, args.is_pr, &body, &sent) {
@@ -691,7 +696,7 @@ pub fn cli_entrypoint(args: CommentArgs) -> anyhow::Result<()> {
                 );
                 std::process::exit(worker::EX_TEMPFAIL);
             }
-            Outcome::Failed(why) => anyhow::bail!("github-write: {why}"),
+            Outcome::MayExist(why) | Outcome::Failed(why) => anyhow::bail!("github-write: {why}"),
         }
     }
     let response = if args.authorized.is_some() {
