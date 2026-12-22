@@ -19,6 +19,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #17591**: feat(burst): apply the captain's overlay on crew daemons and expire it locally (#17558)
+- **Issue #17558** (closed): Apply the active fleet overlay to new crew launches and expire it locally
 - **PR #17588**: fix(resync): ship only Git-tracked skill files from a Git-backed source
 - **Issue #17583** (closed): resync-installed.sh --source copies ignored, untracked files under defaults/.agents/skills into the consumer
 
