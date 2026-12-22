@@ -1762,34 +1762,27 @@ resolve_installed_lineage_ref() {
     return 1
 }
 
-# source_rel_path <src>
-#   $src's path relative to SOURCE_ROOT, with symlinks resolved, or "" (and a
-#   non-zero status) when it cannot be expressed that way. Source-side symlinks
-#   are real here: all of defaults/roles/*.md link to ../.claude/commands/loom/
-#   (#5222) and resync_tree() walks them with `find -L`, so without this a
-#   git lookup would fetch the link's TARGET PATH as its blob rather than the
-#   file's content. Resolution is one hop, not a chain — a deeper chain is left
-#   unresolved (falls back to the subject heuristic) rather than guessed at.
-#   `cd`+`pwd -P` rather than `readlink -f`, which is not portable to BSD/macOS.
-source_rel_path() {
-    local src="$1" dir base phys target root
-    dir="$(cd "$(dirname "$src")" 2>/dev/null && pwd -P)" || return 1
-    base="$(basename "$src")"
-    phys="$dir/$base"
-    if [[ -L "$phys" ]]; then
-        target="$(readlink "$phys" 2>/dev/null)" || return 1
-        [[ -n "$target" ]] || return 1
-        case "$target" in
-            /*) phys="$target" ;;
-            *)  dir="$(cd "$dir/$(dirname "$target")" 2>/dev/null && pwd -P)" || return 1
-                phys="$dir/$(basename "$target")" ;;
-        esac
-        [[ -L "$phys" ]] && return 1
-    fi
-    root="$(cd "$SOURCE_ROOT" 2>/dev/null && pwd -P)" || return 1
-    [[ "$phys" == "$root/"* ]] || return 1
-    printf '%s' "${phys#"$root/"}"
-}
+# Resolve a regular file inside the named source. Lineage checks use one hop
+# (#5222); inventory checks follow the complete link chain to validate the
+# bytes that cp would read. cd -P also resolves intermediate directories.
+source_rel_path() (
+    local CDPATH='' src="$1" links="${2:-one}" name="${1##*/}" target
+    [[ -f "$src" ]] || return 1
+    cd -P -- "${src%/*}" || return 1
+    while [[ -L "$name" ]]; do
+        # Keep trailing newlines in the link value across command substitution.
+        target="$(readlink "./$name" && printf .)" || return 1
+        target="${target%$'\n.'}"
+        if [[ "$target" == */* ]]; then
+            cd -P -- "${target%/*}/" || return 1
+        fi
+        name="${target##*/}"
+        [[ "$links" == all || ! -L "$name" ]] || return 1
+    done
+    local phys="${PWD%/}/$name"
+    [[ "$phys" == "$SOURCE_ROOT/"* ]] || return 1
+    printf '%s' "${phys#"$SOURCE_ROOT/"}"
+)
 
 # dst_matches_lineage_ref_exactly <rel> <dst>
 #   True (0) when $dst is byte-identical to <rel>'s content at exactly
@@ -2373,10 +2366,128 @@ apply_deferred_self_sync() {
     return 0
 }
 
+# A checkout (including a linked worktree) owns its index. For a source
+# nested below a checkout, use the index only if it tracks Loom's resync
+# script there. An unpacked release in a consumer's TMPDIR has no such entry.
+source_mode() {
+    local d="$SOURCE_ROOT" git_root tracked
+    local anchor=defaults/scripts/resync-installed.sh
+
+    # Locate the nearest metadata first. Git's stderr (including GIT_TRACE)
+    # stays on stderr; only its stdout is a path. An unreadable .git, or one
+    # Git walked past, is a broken checkout rather than a release tree.
+    while [[ ! -e "$d/.git" && ! -L "$d/.git" ]]; do
+        if [[ "$d" == / ]]; then
+            printf 'find'
+            return 0
+        fi
+        d="$(dirname "$d")"
+    done
+    if ! git_root="$(checkout_git "$SOURCE_ROOT" rev-parse --show-toplevel)" || [[ ! "$d" -ef "$git_root" ]]; then
+        err "The Loom source $SOURCE_ROOT has Git metadata ($d/.git), but Git could not resolve its checkout root."
+        err "Refusing to ship every file on disk under $DEFAULTS_DIR instead of what Git tracks (#17583). Fix the checkout or point --source at a healthy clone."
+        return 1
+    fi
+    if [[ "$SOURCE_ROOT" -ef "$git_root" ]]; then
+        printf 'git'
+        return 0
+    fi
+
+    # In a vendored checkout the script can also be staged for deletion:
+    # it still identifies the committed source.
+    tracked="$(checkout_git "$SOURCE_ROOT" ls-files -- "$anchor")" || return 1
+    if [[ -z "$tracked" ]]; then
+        tracked="$(checkout_git "$SOURCE_ROOT" diff --cached --name-only -- "$anchor")" || return 1
+    fi
+    if [[ -n "$tracked" ]]; then
+        printf 'git'
+    else
+        printf 'find'
+    fi
+}
+
+# Snapshot the index before syncing any surface, even if skills are absent.
+# Keep paths NUL-delimited on the pipe and literal in the array (Bash 3.2).
+TRACKED_SOURCE_PATHS=()
+load_source_index() {
+    local entry path previous=""
+    while IFS= read -r -d '' entry; do
+        case "$entry" in
+            '') err "Could not enumerate the tracked files under $SOURCE_ROOT."; return 1 ;;
+            100644\ *|100755\ *|120000\ *) path="${entry#*$'\t'}" ;;
+            *) continue ;; # e.g. a submodule, not a shipped file
+        esac
+        # ls-files emits consecutive entries for unmerged paths.
+        [[ "$path" != "$previous" ]] && TRACKED_SOURCE_PATHS+=("$path")
+        previous="$path"
+    done < <(checkout_git "$SOURCE_ROOT" ls-files --stage -z -- . || printf '\0')
+}
+
+tracked_paths_under() {
+    local prefix="$1/" path
+    for path in ${TRACKED_SOURCE_PATHS[@]+"${TRACKED_SOURCE_PATHS[@]}"}; do
+        if [[ "$path" == "$prefix"* ]]; then
+            printf '%s\0' "$path"
+        fi
+    done
+}
+
+source_dir_is_unlinked() {
+    local dir="$1"
+    while [[ "$dir" == "$SOURCE_ROOT/"* ]]; do
+        [[ ! -L "$dir" ]] || return 1
+        dir="${dir%/*}"
+    done
+}
+
+# For a tracked link, require the resolved regular file to be indexed too.
+source_link_is_shipped() {
+    local target path
+    target="$(source_rel_path "$1" all && printf .)" || return 1
+    target="${target%.}"
+    for path in ${TRACKED_SOURCE_PATHS[@]+"${TRACKED_SOURCE_PATHS[@]}"}; do
+        [[ "$target" == "$path" ]] && return 0
+    done
+    return 1
+}
+
+# Emit eligible working-tree files for one installed surface. A release tree
+# retains the installer walks. Git supplies the names in a checkout, including
+# a linked or vendored one. Top-level hooks exclude dotfiles and scripts never
+# dereference links. Generic trees include shipped file links (#5222).
+surface_files() {
+    local dir="$1" kind="$2" src path rel prefix="${1#"$SOURCE_ROOT/"}"
+    if [[ "$SOURCE_MODE" == find ]]; then
+        case "$kind" in
+            hooks)
+                for src in "$dir/"*.sh; do
+                    [[ -f "$src" ]] && printf '%s\0' "$src"
+                done ;;
+            scripts) find "$dir" -type f -print0 | sort -z ;;
+            tree) find -L "$dir" -type f -print0 | sort -z ;;
+        esac
+        return
+    fi
+    while IFS= read -r -d '' path; do
+        rel="${path#"$prefix/"}"
+        if [[ "$kind" == hooks && ( "$rel" == .* || "$rel" == */* || "$rel" != *.sh ) ]]; then
+            continue
+        fi
+        src="$SOURCE_ROOT/$path"
+        [[ -f "$src" ]] || continue
+        source_dir_is_unlinked "${src%/*}" || continue
+        if [[ -L "$src" ]]; then
+            [[ "$kind" != scripts ]] || continue
+            source_link_is_shipped "$src" || continue
+        fi
+        printf '%s\0' "$src"
+    done < <(tracked_paths_under "$prefix")
+}
+
 # ---------- generic recursive surface resync (#4239) ----------
 #
 # resync_tree <src_dir> <dst_dir> <report_prefix> <defaults_prefix>
-#   Recursively resyncs every file under src_dir into dst_dir.
+#   Recursively resyncs the shipped files under src_dir into dst_dir.
 #   - report_prefix   : prepended to the relative path for per-file reporting AND
 #                       for .loom/resync-ignore matching (e.g. "roles", "docs",
 #                       "bin", "commands/loom").
@@ -2391,21 +2502,8 @@ apply_deferred_self_sync() {
 #   A missing src_dir is a silent no-op. Existing sync_one semantics (ignore
 #   list, symlink skip, idempotent copy, --dry-run) apply per file.
 #
-#   SOURCE-SIDE symlinks (#5222): all 17 defaults/roles/*.md files are
-#   symlinks to ../.claude/commands/loom/*.md (the skillification dedup, so
-#   the two copies of each role prompt never drift). Plain `find -type f`
-#   lstats each entry and a symlink never matches `-type f`, so those 17
-#   files silently fell out of the walk entirely -- not updated, not
-#   skipped, not counted -- and a consumer repo's installed .loom/roles/*.md
-#   (real file copies there, not symlinks) went stale forever while resync
-#   reported success. `find -L` dereferences before the type test, so a
-#   symlinked source is walked as the regular file it resolves to; `cp`
-#   (sync_one) and `cmp` both already dereference by default, so the
-#   destination gets the RESOLVED CONTENT, never a copied link. This is a
-#   source-side concern only -- the destination-side symlink guard in
-#   sync_one (`[[ -L "$dst" ]]`, protecting e.g. this dogfood repo's own
-#   .loom/roles/*.md and .loom/docs/*.md, which are themselves symlinks back
-#   into defaults/) is untouched and still runs first.
+#   Shipped source links (notably roles pointing to commands, #5222) are
+#   copied as resolved working-tree content. sync_one protects linked destinations.
 resync_tree() {
     local src_dir="$1" dst_dir="$2" report_prefix="$3" defaults_prefix="$4"
     local link_in_dogfood="${5:-0}"
@@ -2423,7 +2521,7 @@ resync_tree() {
             continue
         fi
         sync_one "$src" "$dst_dir/$rel" "$report_prefix/$rel" "$link_in_dogfood"
-    done < <(find -L "$src_dir" -type f -print0 2>/dev/null | sort -z)
+    done < <(surface_files "$src_dir" tree)
 }
 
 # ---------- .agents/skills/ marker-gated resync (#8673) ----------
@@ -2451,46 +2549,6 @@ resync_tree() {
 # directory-name filter cannot draw that line: an untracked file sits inside
 # a shipped `loom-*/` just as easily.
 #
-# A checkout (including a linked worktree) owns its index. For a source
-# nested below a checkout, use the index only if it tracks Loom's resync
-# script there. An unpacked release in a consumer's TMPDIR has no such entry.
-agent_skill_source_mode() {
-    local src_dir="$1" d="$SOURCE_ROOT" git_root tracked
-    local anchor=defaults/scripts/resync-installed.sh
-
-    # Locate the nearest metadata first. Git's stderr (including GIT_TRACE)
-    # stays on stderr; only its stdout is a path. An unreadable .git, or one
-    # Git walked past, is a broken checkout rather than a release tree.
-    while [[ ! -e "$d/.git" && ! -L "$d/.git" ]]; do
-        if [[ "$d" == / ]]; then
-            printf 'find'
-            return 0
-        fi
-        d="$(dirname "$d")"
-    done
-    if ! git_root="$(checkout_git "$SOURCE_ROOT" rev-parse --show-toplevel)" || [[ ! "$d" -ef "$git_root" ]]; then
-        err "The Loom source $SOURCE_ROOT has Git metadata ($d/.git), but Git could not resolve its checkout root."
-        err "Refusing to ship every file on disk under $src_dir instead of what Git tracks (#17583). Fix the checkout or point --source at a healthy clone."
-        return 1
-    fi
-    if [[ "$SOURCE_ROOT" -ef "$git_root" ]]; then
-        printf 'git'
-        return 0
-    fi
-
-    # In a vendored checkout the script can also be staged for deletion:
-    # it still identifies the committed source.
-    tracked="$(checkout_git "$SOURCE_ROOT" ls-files -- "$anchor")" || return 1
-    if [[ -z "$tracked" ]]; then
-        tracked="$(checkout_git "$SOURCE_ROOT" diff --cached --name-only -- "$anchor")" || return 1
-    fi
-    if [[ -n "$tracked" ]]; then
-        printf 'git'
-    else
-        printf 'find'
-    fi
-}
-
 # Snapshot the source once, before any installed surface changes. Both
 # inventories hold paths relative to defaults/.agents/skills/. For Git the
 # tracked set preserves skills missing from disk (e.g. sparse checkout); the
@@ -2502,11 +2560,10 @@ TRACKED_AGENT_SKILL_PATHS=()
 SHIPPED_AGENT_SKILL_PATHS=()
 
 load_agent_skill_inventory() {
-    local src_dir="$1" dst_dir="$2" mode
+    local src_dir="$1" dst_dir="$2" mode="$SOURCE_MODE"
     [[ -d "$src_dir" ]] || return 0
     # #16390: a linked destination root stops both copying and retirement.
     skip_linked_dir "$dst_dir" && return 0
-    mode="$(agent_skill_source_mode "$src_dir")" || return 1
 
     # Git's index can still name files below a directory replaced by a link
     # in the working tree. Skip the whole surface, including retirement.
@@ -2540,7 +2597,7 @@ load_agent_skill_inventory() {
         [[ -f "$SOURCE_ROOT/$path" ]] && SHIPPED_AGENT_SKILL_PATHS+=("$rel")
     done < <(
         if [[ "$mode" == git ]]; then
-            checkout_git "$SOURCE_ROOT" ls-files -z -- "$src_rel/"
+            tracked_paths_under "$src_rel"
         else
             cd "$SOURCE_ROOT" && find -L "$src_rel" -type f -print0
         fi | sort -z || printf '\0'
@@ -2826,7 +2883,11 @@ if [[ -f "$_canonical_guard" && -r "$_canonical_guard" ]] \
     CANONICAL_GUARD_PRESENT=1
 fi
 
-# Inventory the skill source before the first installed surface is changed.
+# Finish source discovery and checked Git reads before the first surface write.
+SOURCE_MODE="$(source_mode)" || exit 1
+if [[ "$SOURCE_MODE" == git ]]; then
+    load_source_index || exit 1
+fi
 load_agent_skill_inventory "$DEFAULTS_DIR/.agents/skills" "$WRITE_ROOT/.agents/skills" || exit 1
 
 # ---------- crash-detection marker (#5980) ----------
@@ -2887,9 +2948,8 @@ clear_resync_marker() {
 # silently skipped; the same shape guards every `-d`-gated surface below.
 if [[ -d "$DEFAULTS_DIR/hooks" ]] && ! skip_linked_dir "$INSTALLED_HOOKS" && [[ -d "$INSTALLED_HOOKS" ]]; then
     info "Resyncing .loom/hooks/ from ${DEFAULTS_DIR#"$REPO_ROOT/"}/hooks/ ..."
-    shopt -s nullglob
-    for src in "$DEFAULTS_DIR/hooks/"*.sh; do
-        name="$(basename "$src")"
+    while IFS= read -r -d '' src; do
+        name="${src##*/}"
         # The vendored generic guard is conditional on the canonical guard (#4041).
         if [[ "$name" == "guard-destructive-generic.sh" && "$CANONICAL_GUARD_PRESENT" -eq 1 ]]; then
             # #13680: this branch skips sync_one (the only other is_ignored caller),
@@ -2920,8 +2980,7 @@ if [[ -d "$DEFAULTS_DIR/hooks" ]] && ! skip_linked_dir "$INSTALLED_HOOKS" && [[ 
             continue
         fi
         sync_one "$src" "$INSTALLED_HOOKS/$name" "hooks/$name"
-    done
-    shopt -u nullglob
+    done < <(surface_files "$DEFAULTS_DIR/hooks" hooks)
 fi
 
 # ---------- walk hooks/tests (#11033) ----------
@@ -2936,9 +2995,9 @@ if [[ -d "$DEFAULTS_DIR/hooks/tests" && -d "$INSTALLED_HOOKS" ]] && ! skip_linke
         resync_tree "$DEFAULTS_DIR/hooks/tests" "$INSTALLED_HOOKS/tests" "hooks/tests" "hooks/tests"
     else
         _unsynced_tests=""
-        for _t in "$DEFAULTS_DIR/hooks/tests/"*.sh; do
-            [[ -f "$_t" ]] && _unsynced_tests+="$(basename "$_t") "
-        done
+        while IFS= read -r -d '' _t; do
+            _unsynced_tests+="${_t##*/} "
+        done < <(surface_files "$DEFAULTS_DIR/hooks/tests" hooks)
         if [[ -n "$_unsynced_tests" ]]; then
             note "  ${YELLOW}un-synced drift${NC} .loom/hooks/tests/ is not installed here; upstream ships: ${_unsynced_tests% } (create the directory and resync to install them)"
         fi
@@ -2952,7 +3011,7 @@ if [[ -d "$DEFAULTS_DIR/scripts" ]] && ! skip_linked_dir "$INSTALLED_SCRIPTS" &&
     while IFS= read -r -d '' src; do
         rel="${src#"$DEFAULTS_DIR/scripts/"}"
         sync_one "$src" "$INSTALLED_SCRIPTS/$rel" "scripts/$rel"
-    done < <(find "$DEFAULTS_DIR/scripts" -type f -print0 | sort -z)
+    done < <(surface_files "$DEFAULTS_DIR/scripts" scripts)
 fi
 
 # ---------- walk the widened pure-copy surfaces (#4239) ----------

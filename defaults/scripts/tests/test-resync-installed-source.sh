@@ -454,15 +454,20 @@ drop_staging "$STAGING11"
 BAD_INDEX="$WORKDIR/loom-bad-index"
 git clone -q "$DIRTY" "$BAD_INDEX" || exit 1
 printf 'not a Git index\n' > "$BAD_INDEX/.git/index"
-OUT="$(cd "$CONS" && bash "$SCRIPT" --source "$BAD_INDEX" 2>&1)"
-RC=$?
-if [[ $RC -eq 1 && "$OUT" == *"Could not enumerate the shipped skill files"* \
-    && ! -e "$CONS/.loom/.resync-in-progress" && ! -e "$CONS/.agents/skills" \
-    && "$(cat "$CONS/.loom/hooks/guard.sh")" == OLD && ! -e "$CONS/.loom/scripts/tool.sh" ]]; then
-    pass "(#17583) an unreadable skill inventory fails before the first apply write"
-else
-    fail "(#17583) unreadable inventory caused a partial apply (rc=$RC); out=$OUT"
-fi
+for skills in present absent; do
+    if [[ "$skills" == absent ]]; then
+        mv "$BAD_INDEX/defaults/.agents" "$BAD_INDEX/unused" || exit 1
+    fi
+    OUT="$(cd "$CONS" && bash "$SCRIPT" --source "$BAD_INDEX" 2>&1)"
+    RC=$?
+    if [[ $RC -eq 1 && "$OUT" == *"Could not enumerate the tracked files"* &&
+          ! -e "$CONS/.loom/.resync-in-progress" && ! -e "$CONS/.agents/skills" &&
+          "$(cat "$CONS/.loom/hooks/guard.sh")" == OLD && ! -e "$CONS/.loom/scripts/tool.sh" ]]; then
+        pass "an unreadable source index fails before the first apply write (skills $skills)"
+    else
+        fail "unreadable inventory caused a partial apply (skills $skills, rc=$RC); out=$OUT"
+    fi
+done
 
 echo ""
 echo "Test group 14: a tracked symlink never ships what it points at (#17583)"
@@ -752,6 +757,85 @@ else
     fail "(#17583) pinned apply used the wrong source or staging index (rc=$RC); out=$OUT"
 fi
 drop_staging "$STAGING15"
+
+echo ""
+echo "Test group 20: a Git source ships indexed hook, script and role paths (#17592)"
+# Use a linked source WITHOUT skills, so these surfaces must establish their
+# own source boundary. Keep the consumer's pre-existing placeholder script.
+WALK_SOURCE="$WORKDIR/walk-source"
+git -C "$SRC" worktree add -q --detach "$WALK_SOURCE" || exit 1
+walk_defaults="$WALK_SOURCE/defaults"
+mkdir -p "$walk_defaults/roles/guides" "$walk_defaults/docs" "$walk_defaults/.claude/commands/loom"
+printf 'guide\n' > "$walk_defaults/roles/guides/example.md"
+printf 'hidden hook\n' > "$walk_defaults/hooks/.local.sh"
+ln -s tool.sh "$walk_defaults/scripts/tool-link.sh"
+printf 'command\n' > "$walk_defaults/.claude/commands/loom/shared.md"
+ln -s ../.claude/commands/loom/shared.md "$walk_defaults/roles/shipped.md"
+ln -s local.md "$walk_defaults/roles/local-link.md"
+printf '*.bak\n' > "$WALK_SOURCE/.gitignore"
+git -C "$WALK_SOURCE" add -- defaults .gitignore || exit 1
+printf 'edited working copy\n' > "$walk_defaults/.claude/commands/loom/shared.md"
+mv "$walk_defaults/roles/guides" "$WALK_SOURCE/local-guides"
+ln -s ../../local-guides "$walk_defaults/roles/guides"
+
+walk_local=(hooks/local.sh scripts/local.sh.bak roles/local.md docs/local.md.bak)
+for path in "${walk_local[@]}" scripts/placeholder.sh; do
+    printf 'checkout only\n' > "$walk_defaults/$path"
+done
+mkdir -p "$WT/.loom/roles" "$WT/.loom/docs"
+touch "$WT/.loom/roles/.keep" "$WT/.loom/docs/.keep"
+git -C "$WT" add -- .loom/roles .loom/docs &&
+    git -C "$WT" commit -qm "opt in to roles and docs" || exit 1
+
+STAGING_WALK="$WORKDIR/staging-walk"
+preview="$(cd "$WT" && bash "$SCRIPT" --source "$WALK_SOURCE/" --output "$STAGING_WALK" --dry-run 2>&1)"
+preview_rc=$?
+if [[ $preview_rc -eq 2 && ! -e "$STAGING_WALK" && "$preview" == *"would update hooks/guard.sh"* &&
+      "$preview" == *"would create scripts/tool.sh"* && "$preview" == *"would create roles/shipped.md"* ]]; then
+    pass "(#17592) preview reports the three shipped files"
+else
+    fail "(#17592) incomplete preview (rc=$preview_rc); out=$preview"
+fi
+applied="$(cd "$WT" && bash "$SCRIPT" --source "$WALK_SOURCE/" --output "$STAGING_WALK" 2>&1)"
+apply_rc=$?
+recipe="$(grep -E '^ *git --literal-pathspecs add -- ' <<<"$applied" | head -1)"
+for path in "${walk_local[@]}" roles/local-link.md roles/guides/example.md hooks/.local.sh scripts/tool-link.sh; do
+    if [[ "$preview" != *"would create $path"* && ! -e "$STAGING_WALK/.loom/$path" &&
+          ! -L "$STAGING_WALK/.loom/$path" && "$recipe" != *".loom/$path"* ]]; then
+        pass "(#17592) preview, apply and staging omit $path"
+    else
+        fail "(#17592) resync included $path"
+    fi
+done
+if [[ $apply_rc -eq 0 && ! -L "$STAGING_WALK/.loom/roles/shipped.md" ]] &&
+    cmp -s "$WT/.loom/scripts/placeholder.sh" "$STAGING_WALK/.loom/scripts/placeholder.sh" &&
+    (cd "$STAGING_WALK" && eval "$recipe") &&
+    cmp -s <(git -C "$STAGING_WALK" diff --cached --name-only -- .loom/hooks .loom/scripts .loom/roles .loom/docs) \
+          <(printf '%s\n' .loom/hooks/guard.sh .loom/roles/shipped.md .loom/scripts/tool.sh) &&
+    cmp -s "$walk_defaults/roles/shipped.md" "$STAGING_WALK/.loom/roles/shipped.md" &&
+    cmp -s "$walk_defaults/scripts/tool.sh" "$STAGING_WALK/.loom/scripts/tool.sh" &&
+    cmp -s "$walk_defaults/hooks/guard.sh" "$STAGING_WALK/.loom/hooks/guard.sh"; then
+    pass "(#17592) the recipe stages exactly the shipped controls with working-tree contents"
+else
+    fail "(#17592) wrong staged files or contents (rc=$apply_rc); out=$applied"
+fi
+drop_staging "$STAGING_WALK"
+
+# The same files in an unpacked release nested under an unrelated checkout
+# come from the filesystem. No Git entry identifies this as a vendored source.
+release_walk="$CONS/unpacked-walk"
+mkdir -p "$release_walk"
+cp -R "$walk_defaults" "$WALK_SOURCE/package.json" "$release_walk/" || exit 1
+applied="$(cd "$WT" && bash "$SCRIPT" --source "$release_walk/" --output "$STAGING_WALK" 2>&1)"
+apply_rc=$?
+for path in "${walk_local[@]}"; do
+    if [[ $apply_rc -eq 0 ]] && cmp -s "$release_walk/defaults/$path" "$STAGING_WALK/.loom/$path"; then
+        pass "(#17592) the unpacked release installs $path"
+    else
+        fail "(#17592) release file missing (rc=$apply_rc): $path"
+    fi
+done
+drop_staging "$STAGING_WALK"
 
 # --- summary -----------------------------------------------------------------
 echo ""

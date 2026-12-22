@@ -1824,7 +1824,15 @@ fi
 
 stage_dispatchers() {
     cp "$dispatcher_src" "$1/defaults/hooks/guard-destructive.sh" &&
-        cp "$dispatcher_src" "$1/.loom/hooks/guard-destructive.sh"
+        cp "$dispatcher_src" "$1/.loom/hooks/guard-destructive.sh" &&
+        git -C "$1" add -- defaults/hooks/guard-destructive.sh
+}
+
+# The release ships its fallback. The consumer's installed copy can still be
+# tracked or untracked independently.
+write_vendored_source() {
+    printf '#!/usr/bin/env bash\necho %s\n' "${2:-vendored}" > "$1/defaults/hooks/guard-destructive-generic.sh" &&
+        git -C "$1" add -- defaults/hooks/guard-destructive-generic.sh
 }
 
 # write_canonical_guard <repo> [omit-marker ...]: a canonical Repo Skills guard
@@ -1848,8 +1856,7 @@ echo "Test group 14: canonical guard present + tracked vendored guard is preserv
 REPO="$(make_fixture)"
 stage_dispatchers "$REPO" || exit 1
 write_canonical_guard "$REPO" || exit 1
-printf '#!/usr/bin/env bash\necho vendored\n' \
-    > "$REPO/defaults/hooks/guard-destructive-generic.sh"
+write_vendored_source "$REPO" || exit 1
 printf '#!/usr/bin/env bash\necho vendored\n' \
     > "$REPO/.loom/hooks/guard-destructive-generic.sh"
 git -C "$REPO" add .loom/hooks/guard-destructive-generic.sh >/dev/null 2>&1
@@ -1903,8 +1910,7 @@ echo "Test group 15: canonical guard present + UNTRACKED vendored guard is still
 REPO="$(make_fixture)"
 stage_dispatchers "$REPO" || exit 1
 write_canonical_guard "$REPO" || exit 1
-printf '#!/usr/bin/env bash\necho vendored\n' \
-    > "$REPO/defaults/hooks/guard-destructive-generic.sh"
+write_vendored_source "$REPO" || exit 1
 printf '#!/usr/bin/env bash\necho vendored\n' \
     > "$REPO/.loom/hooks/guard-destructive-generic.sh"
 # Note: intentionally NOT git-added, so this is the normal consumer-repo case
@@ -1940,7 +1946,7 @@ for FORM in "hooks/guard-destructive-generic.sh" ".loom/hooks/guard-destructive-
     REPO="$(make_fixture)"
     stage_dispatchers "$REPO" || exit 1
     write_canonical_guard "$REPO" || exit 1
-    printf '#!/usr/bin/env bash\necho vendored\n' > "$REPO/defaults/hooks/guard-destructive-generic.sh"
+    write_vendored_source "$REPO" || exit 1
     printf '#!/usr/bin/env bash\necho vendored\n' > "$REPO/.loom/hooks/guard-destructive-generic.sh"
     printf '%s  # keep\nhooks/gaurd-typo.sh  # dead\n' "$FORM" > "$REPO/.loom/resync-ignore"
     for FLAGS in "" "--dry-run"; do
@@ -1960,7 +1966,7 @@ done
 
 echo "Test group 15e: canonical guard absent + pin on generic guard is honoured, not dead (#13680)"
 REPO="$(make_fixture)"
-printf '#!/usr/bin/env bash\necho vendored-new\n' > "$REPO/defaults/hooks/guard-destructive-generic.sh"
+write_vendored_source "$REPO" vendored-new || exit 1
 printf 'LOCAL-GUARD\n' > "$REPO/.loom/hooks/guard-destructive-generic.sh"
 printf 'hooks/guard-destructive-generic.sh  # keep\nhooks/gaurd-typo.sh  # dead\n' > "$REPO/.loom/resync-ignore"
 OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
@@ -1994,8 +2000,7 @@ stage_dispatchers "$REPO" || exit 1
 mkdir -p "$REPO/.claude/skills/repo/hooks"
 printf '#!/usr/bin/env bash\n# rjwalters/repo#29 canonical guard ONLY\necho canonical\n' \
     > "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
-printf '#!/usr/bin/env bash\necho vendored\n' \
-    > "$REPO/defaults/hooks/guard-destructive-generic.sh"
+write_vendored_source "$REPO" || exit 1
 printf '#!/usr/bin/env bash\necho vendored\n' \
     > "$REPO/.loom/hooks/guard-destructive-generic.sh"
 OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
@@ -2023,8 +2028,7 @@ stage_dispatchers "$REPO" || exit 1
 mkdir -p "$REPO/.claude/skills/repo/hooks"
 printf '#!/usr/bin/env bash\n# rjwalters/repo#29 canonical guard\n# implements worktree-write-confinement\necho canonical\n' \
     > "$REPO/.claude/skills/repo/hooks/guard-destructive.sh"
-printf '#!/usr/bin/env bash\necho vendored\n' \
-    > "$REPO/defaults/hooks/guard-destructive-generic.sh"
+write_vendored_source "$REPO" || exit 1
 printf '#!/usr/bin/env bash\necho vendored\n' \
     > "$REPO/.loom/hooks/guard-destructive-generic.sh"
 OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
@@ -2057,6 +2061,7 @@ stage_quick_install() {
     stage_dispatchers "$repo" &&
         printf '#!/usr/bin/env bash\necho vendored\n' > "$repo/.loom/hooks/guard-destructive-generic.sh" &&
         cp "$generic_src" "$repo/defaults/hooks/guard-destructive-generic.sh" &&
+        git -C "$repo" add -- defaults/hooks/guard-destructive-generic.sh &&
         cp "$HELPERS_DIR/lib/repo-root.sh" "$repo/.loom/scripts/lib/"
 }
 
@@ -2148,6 +2153,7 @@ stage_upgrade() {
     stage_quick_install "$repo" &&
         cp "$incoming_dispatcher" "$repo/defaults/hooks/guard-destructive.sh" &&
         sed '/^# End of shared canonical guard probes[.]$/q' "$incoming_dispatcher" > "$repo/defaults/scripts/lib/guard-probes.sh" &&
+        git -C "$repo" add -- defaults/scripts/lib/guard-probes.sh &&
         cp "$installed_dispatcher" "$repo/.loom/hooks/guard-destructive.sh" &&
         cp "$SCRIPT" "$repo/.loom/scripts/resync-installed.sh" &&
         cp -R "$HELPERS_DIR/lib/." "$repo/.loom/scripts/lib/"
@@ -2406,6 +2412,7 @@ make_self_update_fixture() {
     mkdir -p "$repo/defaults/scripts" "$repo/.loom/scripts"
     cp "$SCRIPT" "$repo/defaults/scripts/resync-installed.sh"
     chmod +x "$repo/defaults/scripts/resync-installed.sh"
+    git -C "$repo" add -- defaults/scripts/resync-installed.sh || return 1
     {
         head -n 1 "$SCRIPT"
         awk 'BEGIN { for (i = 0; i < 6000; i++) print "# old-installed-version padding line " i }'
