@@ -423,9 +423,10 @@ mod write_permit {
         let dir = tempfile::tempdir().unwrap();
         let server = granting();
         {
-            let _off = fleet_at(dir.path(), "http://captain.invalid");
+            let off = tempfile::tempdir().unwrap();
+            let _off = fleet_at(off.path(), "http://captain.invalid");
             crate::sweep_registry::test_support::write_config(
-                dir.path(),
+                off.path(),
                 &json!({"fleetDispatch": {"enabled": false, "url": "http://captain.invalid"}})
                     .to_string(),
             );

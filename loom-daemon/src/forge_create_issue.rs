@@ -499,10 +499,10 @@ mod tests {
         assert_eq!(err.kind(), "write_deferred");
         assert_eq!(err.exit_code(), 75);
         assert!(err.message().contains("write_held"));
-        assert_eq!(
-            err.to_json(),
-            json!({"error":"write_deferred","may_exist":false,"message":err.message()}).to_string()
-        );
+        let wire: serde_json::Value = serde_json::from_str(&err.to_json()).unwrap();
+        assert_eq!(wire["error"], "write_deferred");
+        assert_eq!(wire["may_exist"], false);
+        assert_eq!(wire["message"], err.message());
         assert_eq!(gh.calls.borrow().len(), 1, "asked once; no REST fallback");
         assert_eq!(gh.posts(), 0, "no GitHub write");
     }

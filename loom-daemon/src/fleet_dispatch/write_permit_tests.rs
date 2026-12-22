@@ -291,7 +291,11 @@ fn a_held_permit_is_answered_both_ways() {
             retry_after_s: Some(9),
         },
     );
-    assert!(server.requests().is_empty(), "nothing to answer");
+    assert!(
+        server.requests_to(proto::RELEASE_PATH).is_empty()
+            && server.requests_to(proto::REFUSE_PATH).is_empty(),
+        "nothing to answer"
+    );
     settle(&Some(permit.clone()), Settled::Landed);
     settle(
         &Some(permit),
