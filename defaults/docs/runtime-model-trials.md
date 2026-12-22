@@ -546,7 +546,15 @@ stepped backwards leaves the latest admission in the future, and refusals
 until it catches up hold nothing, as with the store's releases. The fleet's
 exchange orders a key's observations by instant and never shortens one, so a
 hold this host published before a late admission arrived stays published at
-its first length until it expires there. A usable deadline the provider names
+its first length until it expires there. The host that published it is not
+held by that copy: its own selection sets aside every fleet observation the
+captain attributes to it and goes by its own, shortened marks. Every other
+host reads only the published copy, and is held for its first length — at
+most the 15-minute cap — unless a request on the key succeeds first. A
+fleet record that names no reporter is never taken for this host's own: one
+with an empty name holds as a peer's, and a captain answer whose records lack
+the field does not parse, so selection falls back to the host's own marks as
+for any malformed read. A usable deadline the provider names
 (`retry-after`, the `1310`/`1308` resets) takes precedence over both the
 ladder and the 60 s fallback and keeps its own length. Every other provider,
 and a rate limit that only an unproxied launch's log reports, keep the 60 s
