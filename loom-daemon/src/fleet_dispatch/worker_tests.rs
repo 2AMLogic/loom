@@ -251,6 +251,96 @@ fn the_heartbeat_and_the_release_reach_the_server() {
     assert_eq!(server.requests_to(proto::RELEASE_PATH).len(), 1, "released once");
 }
 
+/// #16601: a rate-limited step's release carries the relaunch wait, so the
+/// captain keeps the item for this host. The hold is no assignment: no
+/// heartbeat lists it and a stale live set never releases it as a vanished
+/// step; the relaunch's own grant ends it; and a lost host frees it with
+/// everything else, so a dead host cannot hold the item for good.
+#[test]
+#[serial]
+fn a_rate_limited_release_carries_the_relaunch_and_a_lost_host_frees_it() {
+    use crate::fleet_dispatch::table::{HOST_LOST_OUTCOME, RATE_LIMITED_OUTCOME};
+    reset_for_test();
+    let dir = tempdir().unwrap();
+    let server = granting();
+    enable(dir.path(), &server.url(), true);
+    let granted = |sweep: &str| {
+        let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Builder, None) else {
+            panic!("granted")
+        };
+        note_spawned(dir.path(), sweep, grant);
+    };
+    granted("step-builder-7-1");
+    release("step-builder-7-1", "verdict", None);
+    server.wait_for(proto::RELEASE_PATH, 1);
+    assert!(
+        server.requests_to(proto::RELEASE_PATH)[0]
+            .get("relaunch_in_s")
+            .is_none(),
+        "an ordinary release carries no relaunch wait"
+    );
+
+    granted("step-builder-7-2");
+    release_with_relaunch("step-builder-7-2", RATE_LIMITED_OUTCOME, None, None, Some(600));
+    let released = server.wait_for(proto::RELEASE_PATH, 2);
+    assert_eq!(released[1]["outcome"], RATE_LIMITED_OUTCOME);
+    assert_eq!(
+        released[1]["relaunch_in_s"], 600,
+        "the captain is told how long to keep the item"
+    );
+    assert!(state().assignments.is_empty(), "no step runs under the hold");
+    // A reaper tick whose live set no longer lists the step: an assignment
+    // would be released `failed`; the hold is not one.
+    state().last_heartbeat = None;
+    on_reaper_tick(dir.path(), &[]);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        server.requests_to(proto::RELEASE_PATH).len(),
+        2,
+        "the hold is never released as a vanished step"
+    );
+
+    // The relaunch: the captain re-grants the held row (the same assignment
+    // id), and the grant ends the hold.
+    granted("step-builder-7-3");
+    assert!(state().relaunch_holds.is_empty(), "the relaunch's own grant ends the hold");
+    assert_eq!(release_all(HOST_LOST_OUTCOME), 1, "only the running step is the host's");
+
+    // A host lost while the item waits for its relaunch frees it.
+    granted("step-builder-7-4");
+    release_with_relaunch("step-builder-7-4", RATE_LIMITED_OUTCOME, None, None, Some(600));
+    server.wait_for(proto::RELEASE_PATH, 4);
+    assert_eq!(release_all(HOST_LOST_OUTCOME), 1, "the hold goes with the lost host");
+    let released = server.wait_for(proto::RELEASE_PATH, 5);
+    assert_eq!(released[4]["outcome"], HOST_LOST_OUTCOME);
+    assert!(state().relaunch_holds.is_empty());
+}
+
+/// A refusal can renew a worktree reservation without spawning a step. If
+/// the owner never reclaims it, the reaper forgets it at its deadline.
+#[test]
+#[serial]
+fn an_unclaimed_relaunch_is_pruned_before_shutdown() {
+    reset_for_test();
+    let dir = tempdir().unwrap();
+    let server = granting();
+    enable(dir.path(), &server.url(), true);
+    let Ask::Granted(grant) = claim(dir.path(), 7, StepRole::Builder, None) else {
+        panic!("expected a grant");
+    };
+    refuse_for_relaunch(&grant, "claimed", None, Some(600));
+    let refused = server.wait_for(proto::REFUSE_PATH, 1);
+    assert_eq!(refused[0]["relaunch_in_s"], 600);
+    let mut s = state();
+    let (until, _) = s.relaunch_holds.get_mut(&grant.assignment_id).unwrap();
+    assert!(*until > Instant::now());
+    *until = Instant::now();
+    drop(s);
+    on_reaper_tick(dir.path(), &[]);
+    assert!(state().relaunch_holds.is_empty());
+    assert_eq!(release_all(super::super::table::HOST_LOST_OUTCOME), 0);
+}
+
 /// A granted step that vanished from its registry without an end is
 /// released; a refuse names its reason.
 #[test]

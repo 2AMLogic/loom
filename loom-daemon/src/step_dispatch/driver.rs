@@ -317,8 +317,16 @@ impl RegistrySpawner {
         let Some(registry) = self.registries.get(idx) else {
             return (SpawnResult::Refused("spawn_failed".to_string()), parts);
         };
-        let result = match SweepRegistry::spawn_step_unlocked_timed(
-            registry, request, &mut parts, host_gate,
+        let on_refusal = |refusal: Option<&StepRefusal>| {
+            let root = self.roots.get(idx)?;
+            let retried_pool = self
+                .retried_roles
+                .get(&idx)
+                .is_some_and(|roles| roles.contains(request.role.role_name()));
+            super::step_end::record_refusal(root, registry, request, refusal, retried_pool)
+        };
+        let result = match SweepRegistry::spawn_step_with_refusal(
+            registry, request, &mut parts, host_gate, on_refusal,
         ) {
             Ok(_) => SpawnResult::Spawned,
             Err(e) => {
@@ -377,17 +385,6 @@ impl RegistrySpawner {
                             limited.installation.as_deref().unwrap_or("-")
                         );
                     }
-                }
-                if let Some(root) = self.roots.get(idx) {
-                    super::step_end::record_refusal(
-                        root,
-                        registry,
-                        request,
-                        e.downcast_ref::<StepRefusal>(),
-                        self.retried_roles
-                            .get(&idx)
-                            .is_some_and(|roles| roles.contains(request.role.role_name())),
-                    );
                 }
                 self.report_stale_draw(idx, request.item, &e);
                 SpawnResult::Refused(reason)

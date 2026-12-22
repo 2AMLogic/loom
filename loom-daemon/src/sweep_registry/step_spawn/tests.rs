@@ -1988,11 +1988,11 @@ fn a_noted_provider_refusal_is_taken_once() {
     let id = "step-builder-13966-take-once";
     let take = super::capture::take_step_provider_refusal;
     assert_eq!(take(id), None, "nothing noted yet");
-    super::capture::note_step_provider_refusal(id, ProviderRefusal::Exhausted);
-    assert_eq!(take(id), Some(ProviderRefusal::Exhausted), "the end reads it once");
+    super::capture::note_step_provider_refusal(id, ProviderRefusal::Exhausted, None);
+    assert_eq!(take(id), Some((ProviderRefusal::Exhausted, None)), "the end reads it once");
     assert_eq!(take(id), None, "and it is gone");
-    super::capture::note_step_provider_refusal(id, ProviderRefusal::RateLimited);
-    assert_eq!(take(id), Some(ProviderRefusal::RateLimited), "the cause rides along");
+    super::capture::note_step_provider_refusal(id, ProviderRefusal::RateLimited, None);
+    assert_eq!(take(id), Some((ProviderRefusal::RateLimited, None)), "the cause rides along");
     assert_eq!(take(id), None, "taken once, whatever the cause");
 }
 /// Capture parity with role ticks (#11877): a step's end writes the same
@@ -2189,7 +2189,7 @@ fn a_pool_refusal_clears_the_previous_model_limit_step_down() {
     assert!(step_down(&root, item, "builder", "fable", "fable").is_some());
 
     let id = "step-builder-16599-model-redraw";
-    super::capture::note_step_provider_refusal(id, ProviderRefusal::RateLimited);
+    super::capture::note_step_provider_refusal(id, ProviderRefusal::RateLimited, None);
     reg.end_step(id, item, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(1)), None);
     assert!(step_down(&root, item, "builder", "fable", "fable").is_none());
     let _ = super::ended::take(&root);
@@ -3932,6 +3932,50 @@ mod captain {
         assert_eq!(span.attributes["loom.assignment.id"], "a-12450");
     }
 
+    #[test]
+    #[serial]
+    fn a_refused_relaunch_returns_its_local_wait_to_the_captain() {
+        use crate::step_dispatch::step_end::record_refusal;
+        crate::fleet_dispatch::worker::reset_for_test();
+        let dir = tempdir().unwrap();
+        let (mut reg, record) = fixture_registry(dir.path());
+        let request = StepSpawnRequest::new(7, StepRole::Curator);
+        reg.step_ledger.arm_rate_limit_retry(
+            request.item,
+            request.role,
+            Some("claude"),
+            &crate::sweep_registry::step_spawn::ended::RateLimitCooldown {
+                key: "seat".into(),
+                resets_at: Some(0),
+            },
+            Utc::now(),
+        );
+        crate::sweep_registry::test_support::write_lock_owner(
+            &reg,
+            request.item,
+            "sweep-issue-7-1",
+            std::process::id(),
+        );
+        let server = granted();
+        enable(dir.path(), &server.url());
+        let registry = Arc::new(Mutex::new(reg));
+        let refused = SweepRegistry::spawn_step_with_refusal(
+            &registry,
+            &request,
+            &mut StepSpawnTimings::default(),
+            false,
+            |r| record_refusal(dir.path(), &registry, &request, r, false),
+        )
+        .unwrap_err()
+        .downcast::<StepRefusal>()
+        .unwrap();
+        assert_eq!(refused.reason, "claimed");
+        assert!(!record.exists());
+        let requests = server.wait_for(REFUSE_PATH, 1);
+        assert_eq!(requests[0]["reason"], "claimed");
+        assert!((590..=600).contains(&requests[0]["relaunch_in_s"].as_u64().unwrap()));
+    }
+
     /// A granted step that spawns carries the assignment on its span and
     /// releases it at its end.
     #[test]
@@ -5101,4 +5145,213 @@ fn managed_codex_settles_a_doctor_grant_at_the_worker_boundary() {
         grant_preflight("# LOOM_CLI_START runtime=codex transport=direct", false, false, nonce),
         Some(Ok(()))
     );
+}
+
+/// #16601: a Builder that edited its managed worktree and then died on the
+/// captured 1302 leaves the worktree and its uncommitted sentinel exactly as
+/// they are, and the pair's ledger entry takes the relaunch: pinned to the
+/// runtime the launch ran on, after the refused key's own cooldown, charged
+/// nothing (no fast-fail ladder, no repeat-cap run). Abandoned — no runtime
+/// that can see the worktree could take it — the retry ends, the window
+/// stands, and the worktree stays.
+#[test]
+#[serial]
+fn a_rate_limited_builder_keeps_its_worktree_and_arms_its_relaunch() {
+    use crate::api_keys_pool::classify::CAPTURED_ZAI_RATE_LIMIT_EVENT;
+    use crate::api_keys_pool::{ingest::LAUNCH_RECORD_PREFIX, paths, registry as keys};
+    use crate::step_dispatch::outcome_ledger::{self, CooldownCause, Effect};
+    use crate::step_dispatch::rate_limit_retry::RelaunchPlan;
+    const ITEM: u32 = 16_601;
+    let id = "step-builder-16601-1";
+    let dir = tempdir().unwrap();
+    let mut reg =
+        crate::sweep_registry::test_support::fixture_registry_with_lease_gh(dir.path(), "", 0);
+    let pool = paths::per_repo_api_keys_dir(&reg.config.workspace_root);
+    keys::add(&pool, "loomtest", "rate-seat", "LOOM_TEST_KEY_16601", "fake-key", false).unwrap();
+    let launch = serde_json::json!({
+        "schema": 1, "runtime": "opencode", "model": "glm-5.3-flash",
+        "credentialSource": "pool", "credentialProvider": "loomtest",
+        "credentialAccount": "rate-seat",
+    });
+    let step = [
+        r#"{"type":"text","text":"Editing capture.rs"}"#,
+        r#"{"type":"tool_use","tool":"loom_edit","input":{"path":"capture.rs"}}"#,
+        r#"{"type":"tool_result","tool":"loom_edit","output":"ok"}"#,
+        r#"{"type":"step_finish","tool":"loom_edit"}"#,
+    ]
+    .join("\n");
+    let log = reg.compute_step_log_path(ITEM, StepRole::Builder);
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(
+        &log,
+        format!(
+            "==== loom-daemon dispatch: t sweep_id={id} item={ITEM} step=builder ====\n\
+             {LAUNCH_RECORD_PREFIX}{launch}\n# LOOM_CLI_START runtime=opencode\n\
+             {step}\n{CAPTURED_ZAI_RATE_LIMIT_EVENT}\n"
+        ),
+    )
+    .unwrap();
+    reg.entries.insert(
+        id.to_string(),
+        SweepInfo {
+            token_name: UNKNOWN_TOKEN_NAME.to_string(),
+            runtime: "opencode".into(),
+            ..SweepInfo::test_fixture(
+                id.to_string(),
+                SweepKind::Step {
+                    item: ITEM,
+                    role: StepRole::Builder,
+                },
+                2_147_483_640,
+                log,
+            )
+        },
+    );
+    // The managed worktree the refused session edited: an uncommitted
+    // sentinel, nothing committed, no PR.
+    let worktree = crate::worktree_root::worktree_root_readable(&reg.config.workspace_root)
+        .join(format!("issue-{ITEM}"));
+    std::fs::create_dir_all(worktree.join("src")).unwrap();
+    let sentinel = worktree.join("src").join("sentinel");
+    std::fs::write(&sentinel, "edited before the 1302").unwrap();
+    let read_sentinel = || std::fs::read_to_string(&sentinel).unwrap();
+
+    // The reaper's death pass: the exit-time provider feedback, then the end.
+    reg.apply_provider_health_feedback(&id.to_string(), Some(1));
+    let line =
+        reg.end_step(id, ITEM, StepRole::Builder, Utc::now(), StepEnd::Exited(Some(1)), None);
+    assert!(line.is_none(), "the provider ended the session before it wrote a line");
+    assert_eq!(read_sentinel(), "edited before the 1302", "the end leaves the worktree alone");
+
+    // The ledger's input: the refusal with the mark's key and deadline, on
+    // the runtime the launch ran.
+    let queued = super::ended::take(&reg.config.workspace_root);
+    let [ended] = queued
+        .try_into()
+        .expect("one ended step queued for the ledger");
+    assert_eq!(ended.provider_refusal, Some(ProviderRefusal::RateLimited));
+    let cooldown = ended
+        .attempt
+        .rate_limit
+        .clone()
+        .expect("the rate limit's mark rides to the ledger (#16601)");
+    assert!(
+        cooldown
+            .resets_at
+            .is_some_and(|at| at > u64::try_from(Utc::now().timestamp()).unwrap()),
+        "the mark named the key's deadline: {cooldown:?}"
+    );
+    assert_eq!(ended.attempt.runtime.as_deref(), Some("opencode"));
+    let run = crate::step_dispatch::step_end::run_of(&ended, None, None);
+    assert_eq!(run.outcome.reason, outcome_ledger::RATE_LIMITED);
+
+    struct NoForge;
+    impl crate::step_dispatch::reeval_ladder::BodyForge for NoForge {
+        fn body(&mut self, _: u64) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn set_body(&mut self, _: u64, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let rec = reg.record_step_outcome(&run, &mut NoForge);
+    assert_eq!(rec.effect, Effect::Uncharged, "no item-failure attempt is charged");
+    assert!(!rec.repeat_capped);
+    let now = Utc::now();
+    assert_eq!(
+        reg.step_relaunch(ITEM, StepRole::Builder),
+        Some(RelaunchPlan::Pinned {
+            runtime: "opencode".into()
+        }),
+        "the next draw of the pair on this host is the relaunch, on the runtime it ran on"
+    );
+    let cooldowns = reg.step_cooldowns(now);
+    assert!(
+        cooldowns.is_cooling(ITEM, StepRole::Builder, now),
+        "not before the key's deadline"
+    );
+    assert_eq!(cooldowns.cause(ITEM, StepRole::Builder), Some(CooldownCause::RateLimitRetry));
+    assert_eq!(
+        cooldowns.until(ITEM, StepRole::Builder),
+        chrono::DateTime::from_timestamp(i64::try_from(cooldown.resets_at.unwrap()).unwrap(), 0),
+        "the window is the refused key's own deadline"
+    );
+
+    // Abandoned: the retry ends, the window stands, and the worktree is left
+    // exactly as the refused session left it.
+    reg.abandon_rate_limit_retry(ITEM, StepRole::Builder);
+    assert_eq!(reg.step_relaunch(ITEM, StepRole::Builder), None);
+    assert!(
+        reg.step_cooldowns(now)
+            .is_cooling(ITEM, StepRole::Builder, now),
+        "no immediate retry: the window stands"
+    );
+    assert_eq!(read_sentinel(), "edited before the 1302");
+    assert!(worktree.is_dir());
+}
+
+/// #16601: a relaunch prepares no private clone — `contain` refuses with the
+/// relaunch's obligation, since a private-clone session cannot see the
+/// worktree the refused launch left its edits in — and the refusal stays the
+/// ordinary `runtime_rejected`, whose line the spawn reads the note off to
+/// abandon the retry.
+#[test]
+fn a_relaunch_refuses_containment_and_keeps_its_ordinary_refusal_token() {
+    use crate::runtime_admission::{RuntimeRejection, RuntimeSource, CONTAINMENT_SATISFIES};
+    use crate::runtime_preference::ContainmentPreparer;
+    use crate::step_dispatch::rate_limit_retry::CONTAINMENT_NOTE;
+    use crate::tokens_pool::private_workspace::{containment::Preparer, JobKind};
+
+    let rejection = RuntimeRejection {
+        role: "builder".into(),
+        runtime: "codex".into(),
+        source: RuntimeSource::Preference,
+        unmet_capabilities: vec![CONTAINMENT_SATISFIES.into()],
+        reason: "unmet capabilities: worktreeIsolation".into(),
+        exhausted_summary_line: None,
+    };
+    assert!(rejection.containment_eligible());
+    let mut preparer = Preparer::new(
+        Path::new("/ws"),
+        JobKind::Sweep,
+        Some(16_601),
+        "step-builder-x".into(),
+        Box::new(|_, _| None),
+    );
+    preparer.bar_containment(CONTAINMENT_NOTE);
+    let refused = preparer
+        .contain("builder", None, None, rejection.clone())
+        .unwrap_err();
+    assert!(refused.refusal_line().contains(CONTAINMENT_NOTE), "{refused}");
+    assert_eq!(launch_refusal(&refused, None).reason, "runtime_rejected");
+    assert!(preparer.take().is_none(), "no private clone was prepared");
+}
+
+/// #16601: a fallback relaunch's given-up runtimes join the request's own
+/// exclusions once, and a pinned relaunch or an ordinary launch adds none
+/// without copying the request's list.
+#[test]
+fn a_fallback_relaunchs_given_up_runtimes_join_the_launch_exclusions() {
+    use crate::step_dispatch::rate_limit_retry::RelaunchPlan;
+    let mut request = StepSpawnRequest::new(16_601, StepRole::Judge);
+    assert!(matches!(launch_exclusions(&request, None), std::borrow::Cow::Borrowed(_)));
+    request.exclude_runtimes = vec!["claude".into()];
+    let fallback = RelaunchPlan::Fallback {
+        excluded: vec!["claude".to_string(), "codex".to_string()],
+    };
+    assert_eq!(
+        launch_exclusions(&request, Some(&fallback))
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["claude", "codex"],
+        "each runtime once"
+    );
+    let pinned = RelaunchPlan::Pinned {
+        runtime: "codex".into(),
+    };
+    assert!(matches!(
+        launch_exclusions(&request, Some(&pinned)),
+        std::borrow::Cow::Borrowed(_)
+    ));
 }

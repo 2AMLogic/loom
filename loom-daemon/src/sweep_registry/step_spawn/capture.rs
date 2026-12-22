@@ -34,7 +34,7 @@ use crate::ram_peaks::ScopeMemory;
 use crate::role_runner::RoleTickOutcome;
 use crate::telemetry::trace::TraceContext;
 
-use super::ended::{PrRecovery, ProviderRefusal};
+use super::ended::{PrRecovery, ProviderRefusal, RateLimitCooldown};
 
 /// The four outcome classes of a targeted step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -558,34 +558,42 @@ pub(crate) fn release_class_fallback(
 /// `end_step`. An entry is taken (removed) by the step's own end; one no
 /// step consumed within an hour ages out, so a sweep that never ends
 /// cleanly cannot pin it forever.
-static STEP_PROVIDER_REFUSALS: std::sync::Mutex<
-    std::collections::BTreeMap<String, (ProviderRefusal, std::time::Instant)>,
-> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+type NotedRefusal = (ProviderRefusal, std::time::Instant, Option<RateLimitCooldown>);
+static STEP_PROVIDER_REFUSALS: std::sync::Mutex<std::collections::BTreeMap<String, NotedRefusal>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Note that `sweep_id`'s exit-time provider feedback said the api-key seat
 /// its launch ran against refused it — exhausted (#13966) or rate-limited
 /// past recovery (#16599). Called by the provider-health bridge, for step
-/// sweeps only.
-pub(crate) fn note_step_provider_refusal(sweep_id: &str, refusal: ProviderRefusal) {
+/// sweeps only. `cooldown` (#16601) is the rate limit's own mark on the key
+/// the launch ran against, which the relaunch waits for; `None` otherwise.
+pub(crate) fn note_step_provider_refusal(
+    sweep_id: &str,
+    refusal: ProviderRefusal,
+    cooldown: Option<RateLimitCooldown>,
+) {
     let mut entries = STEP_PROVIDER_REFUSALS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = std::time::Instant::now();
-    entries
-        .retain(|_, (_, noted)| now.duration_since(*noted) < std::time::Duration::from_secs(3600));
-    entries.insert(sweep_id.to_string(), (refusal, now));
+    entries.retain(|_, (_, noted, _)| {
+        now.duration_since(*noted) < std::time::Duration::from_secs(3600)
+    });
+    entries.insert(sweep_id.to_string(), (refusal, now, cooldown));
 }
 
 /// The provider refusal `sweep_id`'s feedback said its seat gave (#13966,
-/// #16599), or `None`. Removes the entry: the answer is read once, by the
-/// step's end.
+/// #16599), with the rate limit's cooldown on the key (#16601), or `None`.
+/// Removes the entry: the answer is read once, by the step's end.
 #[must_use]
-pub(crate) fn take_step_provider_refusal(sweep_id: &str) -> Option<ProviderRefusal> {
+pub(crate) fn take_step_provider_refusal(
+    sweep_id: &str,
+) -> Option<(ProviderRefusal, Option<RateLimitCooldown>)> {
     STEP_PROVIDER_REFUSALS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(sweep_id)
-        .map(|(refusal, _)| refusal)
+        .map(|(refusal, _, cooldown)| (refusal, cooldown))
 }
 
 /// How a step's process ended.
@@ -940,8 +948,12 @@ impl SweepRegistry {
         // Update the fallback memo on every end, including an ordinary seat refusal.
         let model_limit_kill =
             self.observe_model_limit_kill(sweep_id, item, role, &log_path, end, line.as_ref());
-        let provider_refusal = take_step_provider_refusal(sweep_id)
-            .or(model_limit_kill.then_some(ProviderRefusal::Exhausted));
+        let (noted, rate_limit) = take_step_provider_refusal(sweep_id)
+            .map_or((None, None), |(refusal, cooldown)| (Some(refusal), cooldown));
+        let provider_refusal = noted.or(model_limit_kill.then_some(ProviderRefusal::Exhausted));
+        // #16601: only a rate limit's own cooldown waits for a relaunch.
+        let rate_limit =
+            rate_limit.filter(|_| provider_refusal == Some(ProviderRefusal::RateLimited));
         let refused =
             provider_refusal.map_or(String::new(), |r| format!(" (provider {})", r.label()));
         log::info!(
@@ -1056,11 +1068,25 @@ impl SweepRegistry {
             release_reason = Some(reason);
         }
         let release_gate = unlined.as_ref().and_then(|o| o.gate.as_deref());
-        crate::fleet_dispatch::worker::release_with_gate(
+        // #16601: a rate-limited step's relaunch waits for the refused key's
+        // cooldown on this host, in the worktree the session left, so the
+        // captain holds the item for the host until then instead of ending
+        // the row. A 1310, a busy seat and an unknown cooldown end it as before.
+        let relaunch_in_s = (release_class == crate::fleet_dispatch::table::RATE_LIMITED_OUTCOME)
+            .then_some(rate_limit.as_ref())
+            .flatten()
+            .map(|cooldown| {
+                crate::step_dispatch::rate_limit_retry::wait_secs(
+                    cooldown.resets_at,
+                    Utc::now().timestamp(),
+                )
+            });
+        crate::fleet_dispatch::worker::release_with_relaunch(
             sweep_id,
             release_class,
             release_reason,
             release_gate,
+            relaunch_in_s,
         );
         if !self.config.skip_label_flip {
             let reason = grant_refusal
@@ -1115,6 +1141,9 @@ impl SweepRegistry {
                             .filter(|runtime| runtime != crate::sweep_registry::UNKNOWN_TOKEN_NAME),
                         pr_recovery: recovery,
                         hold_observation,
+                        // #16601: the rate limit's cooldown on the key, for
+                        // the relaunch the ledger arms.
+                        rate_limit,
                     },
                 },
             );
