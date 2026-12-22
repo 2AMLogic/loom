@@ -441,6 +441,7 @@ pub fn done(permit: &Permit, landed: bool, retry_after_s: Option<u64>) {
             outcome: "success".to_string(),
             fingerprint: None,
             kind: None,
+            relaunch_in_s: None,
         };
         client::post_blocking::<_, AckResponse>(&permit.url, proto::RELEASE_PATH, &request)
     } else {
@@ -449,6 +450,7 @@ pub fn done(permit: &Permit, landed: bool, retry_after_s: Option<u64>) {
             assignment_id: permit.id.clone(),
             reason: crate::writer_limit::CONTENT_BLOCK_OUTCOME.to_string(),
             retry_after_s,
+            relaunch_in_s: None,
         };
         client::post_blocking::<_, AckResponse>(&permit.url, proto::REFUSE_PATH, &request)
     };

@@ -199,7 +199,7 @@ EOF
 # `git worktree add` is not safe to run concurrently against the same repo —
 # parallel invocations contend on the per-worktree administrative dir
 # (`.git/worktrees/issue-N/`) and on git's repo-global locks. The observed
-# failure mode in busy shepherd sessions is multi-minute hangs (10-20 min)
+# failure mode when invocations overlap is multi-minute hangs (10-20 min)
 # while a peer process holds an `index.lock` it will never release.
 #
 # We use a POSIX-atomic `mkdir`-based lock primitive — `flock` is not

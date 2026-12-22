@@ -41,6 +41,8 @@
 //!   lifecycle spans.
 //! - [`glm_escalation`]: the per-issue count of failed GLM-route Builder
 //!   attempts that pins an issue's next Builder draw to Codex (#16802).
+//! - [`rate_limit_retry`]: the relaunch a rate-limited step waits for, in
+//!   the worktree its refused launch left (#16601).
 //! - [`driver`]: the production tick the work-finder loop calls, over the
 //!   live registries (#11909).
 //!
@@ -57,6 +59,7 @@ pub mod input_fingerprint;
 pub mod item_draw;
 pub mod listing;
 pub mod outcome_ledger;
+pub mod rate_limit_retry;
 pub mod reeval_ladder;
 pub mod review_lane_park;
 pub mod review_thrash;

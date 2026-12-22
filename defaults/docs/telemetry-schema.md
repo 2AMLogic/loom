@@ -36,6 +36,34 @@ spawns. No CLI, hook or script lets an attended or outside session emit
 telemetry about its own work. A consumer infers external operator work from an
 item that advances with no daemon span or record. See `operator-presence.md`.
 
+### Host-local operator script journal
+
+Four shipped operator scripts record invocations in a journal on the machine
+where they run (#17622). They are `check-shutdown.sh`, `validate-roles.sh`,
+`verify-token-precedence.sh` and `check-onidle-status.sh`. The journal stays
+on that host even when observability export is enabled.
+
+To list one script's runs or count all four by name, run these commands on
+the host of interest. They work without a running daemon.
+
+```bash
+loom-daemon script-invocation list --script check-shutdown.sh
+loom-daemon script-invocation list --json | jq 'group_by(.script) | map({script: .[0].script, runs: length})'
+```
+
+The CLI appends a line to `~/.loom/script-invocations/invocations-<YYYY-MM-DD>.jsonl`
+for the current UTC day. Each line contains the shipped basename, start time,
+a random invocation ID and the recording build. The CLI creates the directory
+with mode `0700` and day files with mode `0600`. Set
+`LOOM_SCRIPT_INVOCATION_DIR` to use another directory, or set it to `off` or
+`0` to disable recording.
+
+Recording happens before argument parsing, so help requests and failed runs
+count as invocations. A zero count cannot establish non-use. Recording requires
+an updated script, a resolvable daemon with the recording command, and a
+writable journal with recording enabled. A day file stops accepting records
+at 256 KiB. Starting a new day file removes files older than 400 days.
+
 ## Envelope
 
 Every record is transmitted inside a versioned envelope:

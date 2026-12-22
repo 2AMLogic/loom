@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-22T10:56:27Z (snapshot; compare against live labels)_
+_Generated: 2026-12-22T19:54:59Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -15,6 +15,8 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#17051**: fix(champion): record a reaped merge lease's own outcome; drop rm -f from the pin block *(held: champion merge-risk hold)*
 - **#17533**: feat(merge-pr): port the review-signal guards to one Rust orchestrator *(held: champion merge-risk hold)*
 - **#17567**: Finish retiring daemon-spawned /loom:sweep (#11911) *(held: champion merge-risk hold)*
+- **#17607**: feat(guard): sample completed shadow evaluations and record deadline exits *(held: champion critical-file hold)*
+- **#17648**: fix(shell): race-free early-exit greps under pipefail; strict mode in nine entry points *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -46,13 +48,14 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#16592**: Export current daemon process RSS in bytes for each host *(held)*
 - **#16708**: Champion: stop routing kept-set, ratification and critical-file merges through the operator (operator ruling 2026-12-03) *(held)*
 - **#16710**: Watch required main CI for protected merges and automatically revert a confirmed failure
+- **#16989**: guard-destructive-generic.sh: a pushd / popd behind a !, time or control-flow keyword prefix is not tracked by the write-confinement cwd tracker (! pushd MAIN; echo hi > f allows) (worktree confinement)
 - **#17033**: Champion merge leases on approved, clean PRs are reaped with outcome=none and never merge
 - **#17177**: Epic: rewrite the destructive-command guard in Rust with a real shell parser that fails closed (retire guard-destructive-generic.sh)
 - **#17441**: notify-cleared-blockers: unparking a pre-curation loom:triage issue adds loom:curated alongside loom:triage
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work}
+- **#17548**: One shared host budget for step dispatch and the role runner *(held)*
 - **#17556**: Captain-managed burst mode: a time-boxed config overlay switched at runtime, with a real expiry *(held)*
 - **#17573**: Fleet-wide budget and backoff for GitHub content creation: a write burst blocked the writer App and stopped all dispatch *(held)*
-- **#17602**: Write budget in v0.20.164 is below the fleet's normal claim rate and cannot be turned off *(held)*
 
 ## Ready
 
@@ -82,20 +85,21 @@ _None._
 Issues currently being built (`loom:building`).
 
 - **#11911**: Finish retiring daemon-spawned /loom:sweep and merge the two concurrency budgets
-- **#16600**: Increase the local Z.ai key cooldown after consecutive transient refusals
 - **#17303**: guard-destructive-generic.sh: a pushd / popd in a `case` arm is not tracked by the write-confinement cwd tracker (case a in a) pushd MAIN >/dev/null; echo x > rel.txt;; esac allows) (worktree confinement)
 - **#17441**: notify-cleared-blockers: unparking a pre-curation loom:triage issue adds loom:curated alongside loom:triage
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work}
 - **#17469**: Vendored guard-destructive-generic.sh lacks the tmpfs-scratch-dir category the canonical guard has, so Repo Skills' deferral heal silently drops it
 - **#17470**: Champion waiver proof reports an existing upstream release tag as 'not found', parking clean rollout PRs
 - **#17568**: Guard shadow: record the evaluated-call population so the #17242 parse-rate and latency gates can be measured
+- **#17616**: Champion capped-PR pass never re-routes a held PR that is capped again after a spent Doctor grant
+- **#17626**: Fix early-exit grep pipelines under pipefail and enable strict mode where safe in nine scripts
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#17075**: fix(guard): judge each mv source as a write target in confinement *(held)*
-- **#17608**: fix(api-keys-pool): back off transient Z.ai refusals per key from the launch log
+- **#17637**: fix(champion): route a held PR again when it is capped after a spent Doctor grant *(held)*
 
 ## Approved (Awaiting Merge)
 
@@ -104,6 +108,8 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#17051**: fix(champion): record a reaped merge lease's own outcome; drop rm -f from the pin block — closes #17033 *(held: champion merge-risk hold)*
 - **#17533**: feat(merge-pr): port the review-signal guards to one Rust orchestrator *(held: champion merge-risk hold)*
 - **#17567**: Finish retiring daemon-spawned /loom:sweep (#11911) — closes #11911 *(held: champion merge-risk hold)*
+- **#17607**: feat(guard): sample completed shadow evaluations and record deadline exits — closes #17568 *(held: champion critical-file hold)*
+- **#17648**: fix(shell): race-free early-exit greps under pipefail; strict mode in nine entry points — closes #17626 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -149,7 +155,6 @@ Issues carrying `loom:curated`.
 - **#16472**: Codex: an early provider reset is invisible while accounts are held, and the manual release is per workspace *(curated)* *(held)*
 - **#16591**: Attribute and fix sustained anonymous memory growth in the Linux daemon *(curated)* *(held)*
 - **#16592**: Export current daemon process RSS in bytes for each host *(curated)* *(held)*
-- **#16600**: Increase the local Z.ai key cooldown after consecutive transient refusals *(curated)*
 - **#16622**: Verify the Curator deferral hand-back (#16566) against a live daemon dispatch *(curated)* *(held)*
 - **#16710**: Watch required main CI for protected merges and automatically revert a confirmed failure *(curated)*
 - **#16718**: Guard: make session-owned scratch the default for out-of-repo build dirs (helper + role prompts) so agents can remove what they create *(curated)* *(held)*
@@ -233,7 +238,8 @@ Issues carrying `loom:curated`.
 - **#17573**: Fleet-wide budget and backoff for GitHub content creation: a write burst blocked the writer App and stopped all dispatch *(curated)* *(held)*
 - **#17576**: Dispatch merges/reviews/fixes during a content-creation hold (lease comment contract) *(curated)* *(held)*
 - **#17577**: Route role agents' plain-gh reads off the writer credential *(curated)* *(held)*
-- **#17602**: Write budget in v0.20.164 is below the fleet's normal claim rate and cannot be turned off *(curated)* *(held)*
+- **#17616**: Champion capped-PR pass never re-routes a held PR that is capped again after a spent Doctor grant *(curated)*
+- **#17626**: Fix early-exit grep pipelines under pipefail and enable strict mode where safe in nine scripts *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -253,14 +259,14 @@ Issues carrying `loom:curated`.
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 3 |
+| Operator merge-risk holds | 5 |
 | Very important | 4 |
-| Important | 24 |
+| Important | 25 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 8 |
-| Held, no other bucket | 29 |
+| In Progress (`loom:building`) | 9 |
+| Held, no other bucket | 32 |
 | PRs awaiting review | 2 |
-| Approved PRs awaiting merge | 3 |
+| Approved PRs awaiting merge | 5 |
 | Curated | 125 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 7 |
