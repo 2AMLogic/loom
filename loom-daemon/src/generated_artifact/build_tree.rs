@@ -18,11 +18,16 @@
 //!    allow-list: every top-level entry must be a cargo root file, a
 //!    cargo/tool-owned output directory, a profile directory (carries a
 //!    `.fingerprint/` and only profile-shaped entries), or a target-triple
-//!    directory with a Cargo cache tag or profile and only Cargo output.
-//!    Anything else — a `.rs` file, a `src/`, a symlink, a stray note —
-//!    fails the proof and the directory is kept as user work. The proof
-//!    stops at cargo-owned namespaces such as `deps/`, `build/`,
-//!    `.fingerprint/` and `incremental/`.
+//!    directory holding only profile directories. Anything else — a `.rs`
+//!    file, a `src/`, a symlink, a stray note — fails the proof and the
+//!    directory is kept as user work. The proof stops at cargo-owned
+//!    namespaces such as `deps/`, `build/`, `.fingerprint/` and
+//!    `incremental/`. Its callers delete the whole root, so a layout it does
+//!    not list is kept: widen it only with a check of the files it admits.
+//!
+//! [`generated_dirs`] is separate from both. It names the few folders a
+//! caller may remove while everything else in the root stays, so it accepts
+//! roots the proof refuses.
 //!
 //! Neither answer authorizes removing a worktree by itself. The `pr-<N>`
 //! classifier uses [`has_untracked_user_work`] only to stop proven build
@@ -49,14 +54,10 @@ const DISCOVERY_MAX_ENTRIES: usize = 50_000;
 /// Never descended into: git metadata and the fixed-name dependency trees.
 const DISCOVERY_SKIP: &[&str] = &[".git", "node_modules", ".venv"];
 
-const CACHE_TAG: &str = "CACHEDIR.TAG";
-const RUSTDOC_FINGERPRINT: &str = ".rustdoc_fingerprint.json";
-
 /// Regular files cargo writes at a target root.
 const ROOT_FILES: &[&str] = &[
-    CACHE_TAG,
+    "CACHEDIR.TAG",
     ".rustc_info.json",
-    RUSTDOC_FINGERPRINT,
     ".future-incompat-report.json",
     ".cargo-lock",
     ".package-cache",
@@ -75,8 +76,8 @@ const OPAQUE_ROOT_DIRS: &[&str] = &[
 /// Directories inside a profile directory (`debug/`, `release/`, `<custom>/`).
 const PROFILE_SUBDIRS: &[&str] = &[".fingerprint", "build", "deps", "examples", "incremental"];
 
-/// Cargo lock files inside a profile directory.
-const PROFILE_FILES: &[&str] = &[".cargo-lock", ".cargo-artifact-lock", ".cargo-build-lock"];
+/// Regular files inside a profile directory with no extension to judge by.
+const PROFILE_FILES: &[&str] = &[".cargo-lock", ".cargo-artifact-lock"];
 
 /// Extensions of uplifted cargo outputs in a profile directory.
 const PROFILE_FILE_EXTS: &[&str] = &[
@@ -96,15 +97,11 @@ pub struct BuildRoot {
 /// Whether `dir` holds a cargo marker that is a regular file (not a symlink
 /// that could point outside the worktree) with genuine cargo content.
 fn has_regular_marker(dir: &Path) -> bool {
-    BUILD_TREE_MARKERS
-        .iter()
-        .any(|name| is_regular_marker(dir, name))
-}
-
-fn is_regular_marker(dir: &Path, name: &str) -> bool {
-    let path = dir.join(name);
-    fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
-        && fs::read(&path).is_ok_and(|bytes| is_build_tree_marker(name, &bytes))
+    BUILD_TREE_MARKERS.iter().any(|name| {
+        let path = dir.join(name);
+        fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+            && fs::read(&path).is_ok_and(|bytes| is_build_tree_marker(name, &bytes))
+    })
 }
 
 /// Whether the symlink at `path` points at a marked directory. Used only to
@@ -221,30 +218,24 @@ fn is_profile_dir(dir: &Path) -> bool {
         .is_ok_and(|mut entries| entries.all(|e| e.is_ok_and(|e| profile_entry_ok(&e))))
 }
 
-/// A target-triple directory can include profiles, docs and Cargo metadata.
-/// Its own cache tag or a proven profile establishes that Cargo wrote there.
+/// A target-triple directory (`x86_64-unknown-linux-gnu/`): non-empty, and
+/// only profile directories or `doc/` inside it.
 fn is_triple_dir(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
-    let mut has_cargo_output = false;
+    let mut any = false;
     for entry in entries {
         let Ok(entry) = entry else {
             return false;
         };
-        let Ok(file_type) = entry.file_type() else {
+        any = true;
+        let real_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        if !real_dir || !(entry.file_name() == "doc" || is_profile_dir(&entry.path())) {
             return false;
-        };
-        has_cargo_output |= match entry.file_name().to_str() {
-            Some(CACHE_TAG) if is_regular_marker(dir, CACHE_TAG) => true,
-            Some(RUSTDOC_FINGERPRINT) if file_type.is_file() => false,
-            Some("doc") if file_type.is_dir() => false,
-            Some(CACHE_TAG | RUSTDOC_FINGERPRINT | "doc") => return false,
-            _ if file_type.is_dir() && is_profile_dir(&entry.path()) => true,
-            _ => return false,
-        };
+        }
     }
-    has_cargo_output
+    any
 }
 
 /// The profile directories whose generated folders [`generated_dirs`] names.
@@ -258,39 +249,43 @@ const GENERATED_SUBDIRS: [&str; 4] = [".fingerprint", "build", "deps", "incremen
 /// The generated folders of the cargo build root `root`: `.fingerprint`,
 /// `build`, `deps` and `incremental` under `debug` and `release`, at the root
 /// and in each child cargo marked as a target directory of its own (a
-/// target-triple directory). Every component is a real directory, never a
-/// symlink. The caller has verified the root's own marker.
+/// target-triple directory). The caller has verified the root's own marker.
+///
+/// Every component, the root and the folder itself included, is a real
+/// directory without Git metadata. A repository anywhere on that path has an
+/// index of its own, so the caller's check of the outer index says nothing
+/// about the files below it. A component that cannot be inspected counts as
+/// one that holds a repository.
 ///
 /// Unlike [`prove_build_tree`] this says nothing about the rest of the root:
 /// agents keep notes, logs and whole checkouts beside these folders, and a
 /// caller that removes only what is named here leaves all of that in place.
 #[must_use]
 pub fn generated_dirs(root: &Path) -> Vec<PathBuf> {
-    let real_dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    let own_dir = |path: &Path| {
+        fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+            && crate::fs_util::git_metadata_absent(path)
+    };
+    if !own_dir(root) {
+        return Vec::new();
+    }
     let mut targets = vec![root.to_path_buf()];
     if let Ok(entries) = fs::read_dir(root) {
         let mut marked: Vec<PathBuf> = entries
             .flatten()
             .map(|entry| entry.path())
-            .filter(|path| real_dir(path) && has_regular_marker(path))
+            .filter(|path| own_dir(path) && has_regular_marker(path))
             .collect();
         marked.sort();
         targets.extend(marked);
     }
-    let mut found = Vec::new();
-    for profile in targets
+    targets
         .iter()
         .flat_map(|target| GENERATED_PROFILES.map(|name| target.join(name)))
-        .filter(|profile| real_dir(profile))
-    {
-        found.extend(
-            GENERATED_SUBDIRS
-                .iter()
-                .map(|name| profile.join(name))
-                .filter(|dir| real_dir(dir)),
-        );
-    }
-    found
+        .filter(|profile| own_dir(profile))
+        .flat_map(|profile| GENERATED_SUBDIRS.map(|name| profile.join(name)))
+        .filter(|dir| own_dir(dir))
+        .collect()
 }
 
 /// Prove that `dir` is nothing but a cargo build tree, or say why not.

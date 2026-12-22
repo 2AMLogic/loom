@@ -157,33 +157,43 @@ fn proof_accepts_only_cargo_layout() {
     assert_eq!(prove_build_tree(&info_only), Ok(()));
 }
 
+/// Whole-root deletion rests on the proof, and it cannot tell a note from
+/// Cargo's output below `doc/` or an archive in a profile directory. The
+/// layouts that [`generated_dirs`] serves are therefore not proven here.
 #[test]
-fn proof_accepts_cargo_documentation_and_explicit_target_layouts() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    let triple = root.join("x86_64-unknown-linux-gnu");
-    let rustdoc_fingerprint = br#"{"rustc_vv":"rustc 1.99.0"}"#;
-
-    // Native `cargo doc --no-deps` puts the fingerprint at the root.
-    cargo_tree(root);
-    write(&root.join(".rustdoc_fingerprint.json"), rustdoc_fingerprint);
-    assert_eq!(prove_build_tree(root), Ok(()));
-
-    // `cargo build --target` puts a cache tag alongside the target profile.
-    fs::remove_file(root.join(".rustdoc_fingerprint.json")).unwrap();
-    write(&triple.join("CACHEDIR.TAG"), SIG.as_bytes());
-    assert_eq!(prove_build_tree(root), Ok(()));
-
-    // `cargo doc --target` marks the triple directory and writes docs there.
-    write(&triple.join(".rustdoc_fingerprint.json"), rustdoc_fingerprint);
-    write(&triple.join("doc/x/index.html"), b"<html>");
-    assert_eq!(prove_build_tree(root), Ok(()));
-
-    // A forged or malformed tag is not evidence, even beside a profile.
-    write(&triple.join("CACHEDIR.TAG"), b"not a cache tag");
-    assert!(prove_build_tree(root)
-        .unwrap_err()
-        .contains("x86_64-unknown-linux-gnu"));
+fn proof_refuses_documentation_explicit_target_and_locked_layouts() {
+    type Setup = fn(&Path);
+    let cases: [(&str, Setup); 4] = [
+        ("native doc", |root| {
+            write(&root.join(".rustdoc_fingerprint.json"), br#"{"rustc_vv":"rustc 1.99.0"}"#);
+            write(&root.join("doc/field-notes.md"), b"unpublished");
+        }),
+        ("explicit-target doc", |root| {
+            let triple = root.join("x86_64-unknown-linux-gnu");
+            write(&triple.join("CACHEDIR.TAG"), SIG.as_bytes());
+            write(&triple.join(".rustdoc_fingerprint.json"), b"{}");
+            write(&triple.join("doc/field-notes.md"), b"unpublished");
+        }),
+        ("explicit-target build", |root| {
+            write(&root.join("x86_64-unknown-linux-gnu/CACHEDIR.TAG"), SIG.as_bytes());
+        }),
+        ("archive in a current build", |root| {
+            write(&root.join("debug/.cargo-build-lock"), b"");
+            write(&root.join("debug/libcalibration_notes.a"), b"!<arch>\nmeasurements");
+        }),
+    ];
+    for (name, setup) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        seeded_repo(wt);
+        let root = wt.join(".loom-target");
+        cargo_tree(&root);
+        assert_eq!(prove_build_tree(&root), Ok(()), "{name}: before");
+        setup(&root);
+        assert!(prove_build_tree(&root).is_err(), "{name}");
+        assert!(has_untracked_user_work(wt), "{name}");
+        assert!(!generated_dirs(&root).is_empty(), "{name}: the seat pass still frees it");
+    }
 }
 
 #[test]

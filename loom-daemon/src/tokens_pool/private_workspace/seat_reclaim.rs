@@ -667,6 +667,13 @@ impl Budget {
         self.0.is_some_and(|deadline| Instant::now() >= deadline)
     }
 
+    /// [`Self::exhausted`], recorded in the report when it is.
+    fn stops(&self, outcome: &mut SeatReclaimOutcome) -> bool {
+        let exhausted = self.exhausted();
+        outcome.budget_exhausted |= exhausted;
+        exhausted
+    }
+
     /// `limit`, or what is left of the budget when that is less.
     fn cap(&self, limit: Duration) -> Duration {
         self.0
@@ -833,7 +840,7 @@ fn reclaim_scratch(
                 return;
             }
             outcome.scratch_scanned += 1;
-            reclaim_idle_entry(root, &path, ScratchKind::Step, max_age_secs, now, outcome);
+            reclaim_idle_entry(root, &path, ScratchKind::Step, max_age_secs, now, budget, outcome);
         }
     }
 }
@@ -982,10 +989,13 @@ fn reclaim_idle_entry(
     kind: ScratchKind,
     max_age_secs: i64,
     now: DateTime<Utc>,
+    budget: &Budget,
     outcome: &mut SeatReclaimOutcome,
 ) {
-    if let Some(bytes) = remove_idle(path, kind, max_age_secs, now) {
+    if let Some(bytes) = remove_idle(path, kind, max_age_secs, now, budget) {
         record_removal(root, path, kind, bytes, outcome);
+    } else {
+        budget.stops(outcome);
     }
 }
 
@@ -997,16 +1007,23 @@ fn past_age_floor(meta: &std::fs::Metadata, max_age_secs: i64, now: DateTime<Utc
 }
 
 /// Remove `path` when everything in it is idle and safe to discard, and
-/// return the bytes that freed. `None` when it stays.
+/// return the bytes that freed. `None` when it stays, as it does when the
+/// budget runs out before the removal starts.
 fn remove_idle(
     path: &Path,
     kind: ScratchKind,
     max_age_secs: i64,
     now: DateTime<Utc>,
+    budget: &Budget,
 ) -> Option<u64> {
     let bytes = removal_bytes(path, |entry, meta| {
-        past_age_floor(meta, max_age_secs, now) && (!meta.is_dir() || scratch_git_safe(entry, kind))
+        !budget.exhausted()
+            && past_age_floor(meta, max_age_secs, now)
+            && (!meta.is_dir() || scratch_git_safe(entry, kind))
     })?;
+    if budget.exhausted() {
+        return None;
+    }
     let result = if path.is_dir() {
         std::fs::remove_dir_all(path)
     } else {
@@ -1063,7 +1080,7 @@ fn record_removal(
 /// Every real `pytest-of-<user>` directory under `cache/`, `work/` and
 /// `tmp`, never below a recorded clone: a clone and its worktrees keep their
 /// own. A found root is not descended into.
-fn pytest_roots(root: &Path, tmp: &Path, protected: &[PathBuf]) -> Vec<PathBuf> {
+fn pytest_roots(root: &Path, tmp: &Path, protected: &[PathBuf], budget: &Budget) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut stack: Vec<(PathBuf, usize)> =
         [root.join("cache"), root.join("work"), tmp.to_path_buf()]
@@ -1082,7 +1099,7 @@ fn pytest_roots(root: &Path, tmp: &Path, protected: &[PathBuf]) -> Vec<PathBuf> 
         };
         for entry in entries.flatten() {
             visited += 1;
-            if visited > PYTEST_DISCOVERY_MAX_ENTRIES {
+            if visited > PYTEST_DISCOVERY_MAX_ENTRIES || budget.exhausted() {
                 break 'walk;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -1125,17 +1142,17 @@ fn reap_pytest_trees(
     budget: &Budget,
     outcome: &mut SeatReclaimOutcome,
 ) {
-    if budget.exhausted() {
-        outcome.budget_exhausted = true;
+    let roots = pytest_roots(root, tmp, protected, budget);
+    if budget.stops(outcome) {
         return;
     }
-    for path in pytest_roots(root, tmp, protected) {
+    for path in roots {
         if budget.exhausted() {
             outcome.budget_exhausted = true;
             return;
         }
         outcome.pytest_scanned += 1;
-        reclaim_idle_entry(root, &path, ScratchKind::Pytest, max_age_secs, now, outcome);
+        reclaim_idle_entry(root, &path, ScratchKind::Pytest, max_age_secs, now, budget, outcome);
     }
 }
 
@@ -1154,7 +1171,7 @@ fn reap_pytest_trees(
 /// The root must be found by content ([`discover_build_roots`]), have no
 /// files tracked in either the index or HEAD, and be idle by its newest
 /// entry anywhere, not only in the folders that go. A folder holding Git
-/// metadata stays.
+/// metadata stays, and so does one below a repository inside the root.
 fn reap_build_trees(
     root: &Path,
     worktree: &Path,
@@ -1173,20 +1190,24 @@ fn reap_build_trees(
         }
         outcome.build_trees_scanned += 1;
         let path = worktree.join(&build_root.rel);
-        let dirs = generated_dirs(&path);
-        if dirs.is_empty()
+        if generated_dirs(&path).is_empty()
             || tracks_files_under(worktree, &build_root.rel) != Some(false)
-            || removal_bytes(&path, |_, meta| past_age_floor(meta, max_age_secs, now)).is_none()
+            || removal_bytes(&path, |_, meta| {
+                !budget.exhausted() && past_age_floor(meta, max_age_secs, now)
+            })
+            .is_none()
         {
             continue;
         }
         let mut freed = None;
-        for dir in dirs {
-            if budget.exhausted() {
-                outcome.budget_exhausted = true;
+        // Listed again after the walk above, which can take a while.
+        for dir in generated_dirs(&path) {
+            if budget.stops(outcome) {
                 break;
             }
-            if let Some(bytes) = remove_idle(&dir, ScratchKind::BuildTree, max_age_secs, now) {
+            if let Some(bytes) =
+                remove_idle(&dir, ScratchKind::BuildTree, max_age_secs, now, budget)
+            {
                 freed = Some(freed.unwrap_or(0) + bytes);
             }
         }
@@ -1196,10 +1217,48 @@ fn reap_build_trees(
     }
 }
 
+/// Whether `name` is one uv gives an entry at the root of its cache: its
+/// lock and marker files, or a versioned bucket such as `wheels-v5`.
+fn is_uv_cache_entry(name: &str, is_dir: bool) -> bool {
+    if !is_dir {
+        return [".lock", ".git", ".gitignore", "CACHEDIR.TAG"].contains(&name);
+    }
+    name.rsplit_once("-v").is_some_and(|(bucket, version)| {
+        !bucket.is_empty()
+            && bucket.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+            && !version.is_empty()
+            && version.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// Whether an entry of the uv cache at `cache` is one its prune may delete.
+/// `uv cache prune` drops whatever it does not recognise, a note or a whole
+/// checkout included, so one foreign entry keeps the cache as it is. Only
+/// uv's Git bucket holds repositories.
+fn uv_entry_ok(cache: &Path, path: &Path, meta: &std::fs::Metadata) -> bool {
+    let Ok(rel) = path.strip_prefix(cache) else {
+        return false;
+    };
+    let rel = rel.to_string_lossy();
+    if !rel.is_empty() && !rel.contains('/') && !is_uv_cache_entry(&rel, meta.is_dir()) {
+        return false;
+    }
+    // uv writes an empty `.git` file, to stop a build in its cache from
+    // finding an outer repository. A real gitfile is never empty.
+    let placeholder = || {
+        path.join(".git")
+            .symlink_metadata()
+            .is_ok_and(|git| git.is_file() && git.len() == 0)
+    };
+    !meta.is_dir() || rel.starts_with("git-v") || git_metadata_absent(path) || placeholder()
+}
+
 /// Prune the seat's uv cache (#17445). Only when `cache/uv` is a real
-/// directory and the binary runs: no `uv`, no cache, a rejected or a hung
-/// prune is a quiet no-op, never an error. The freed bytes are the size
-/// before minus the size after, since `uv` reports none.
+/// directory holding nothing but uv's own entries ([`uv_entry_ok`]) and the
+/// binary runs: no `uv`, no cache, a rejected or a hung prune is a quiet
+/// no-op, never an error. The freed bytes are the size before minus the size
+/// after, since `uv` reports none; a budget that runs out during the prune
+/// leaves them uncounted.
 fn prune_uv_cache(
     root: &Path,
     uv: &Path,
@@ -1212,13 +1271,17 @@ fn prune_uv_cache(
     if !real_dir(&parent) || !real_dir(&cache) || overlaps_checkout(&cache, protected) {
         return;
     }
-    let Some(before) = removal_bytes(&cache, |_, _| true) else {
-        return;
-    };
-    if budget.exhausted() {
-        outcome.budget_exhausted = true;
+    if budget.stops(outcome) {
         return;
     }
+    let before =
+        removal_bytes(&cache, |path, meta| !budget.exhausted() && uv_entry_ok(&cache, path, meta));
+    if budget.stops(outcome) {
+        return;
+    }
+    let Some(before) = before.filter(|_| git_metadata_absent(&parent)) else {
+        return;
+    };
     let mut command = Command::new(uv);
     command
         .args(["cache", "prune", "--offline", "--cache-dir"])
@@ -1237,7 +1300,8 @@ fn prune_uv_cache(
         log::debug!("seat_reclaim: uv cache prune did not complete for {}", cache.display());
         return;
     }
-    let after = removal_bytes(&cache, |_, _| true).unwrap_or(before);
+    let after = removal_bytes(&cache, |_, _| !budget.exhausted()).unwrap_or(before);
+    budget.stops(outcome);
     outcome.uv_cache_bytes = before.saturating_sub(after);
     outcome.bytes += outcome.uv_cache_bytes;
 }
@@ -1595,6 +1659,10 @@ fn reap_merged_worktrees(
                 outcome,
             )
             .map_err(|error| stopped_at(&checkout.id, error))?;
+            if outcome.budget_exhausted {
+                // Stopped inside this checkout, or the turn is over anyway.
+                return Ok(None);
+            }
             if !removed {
                 checkout.add_ancestors(&mut surviving_paths);
                 if checkout.entry.path != recorded.path {
@@ -1752,6 +1820,11 @@ fn inspect_entry(
     // Before the merged gates, so a checkout they preserve is freed too. A
     // checkout they remove goes whole, as it did before this step existed.
     reap_build_trees(root, canonical, args.max_age_secs, now, budget, outcome);
+    if budget.stops(outcome) {
+        // Not evaluated: the caller hands back no surviving set.
+        outcome.worktrees_scanned -= 1;
+        return Ok(false);
+    }
     let branch = repository::current_branch(path)?;
     if crate::primary_checkout_reaper::in_special_git_state(path) {
         preserve(outcome, id, "Git operation in progress");
@@ -1870,7 +1943,11 @@ fn inspect_entry(
                 preserve(outcome, id, "merged PR grace period not passed");
                 return Ok(false);
             }
-            let held = removal_bytes(canonical, |_, _| true).unwrap_or(0);
+            let held = removal_bytes(canonical, |_, _| !budget.exhausted()).unwrap_or(0);
+            if budget.stops(outcome) {
+                outcome.worktrees_scanned -= 1;
+                return Ok(false);
+            }
             match repository::git(repo, &["worktree", "remove", "--", &path.to_string_lossy()]) {
                 Ok(_) => {
                     outcome.worktrees_removed += 1;
@@ -5825,6 +5902,10 @@ mod tests {
     /// does: an `.rlib` and build-script output. The target is separate from
     /// the test runner's Cargo build.
     fn cargo_fixture(checkout: &Path, verb: &str) -> PathBuf {
+        cargo_fixture_with(checkout, &[verb])
+    }
+
+    fn cargo_fixture_with(checkout: &Path, args: &[&str]) -> PathBuf {
         let target = checkout.join("target");
         build_file(
             &checkout.join("Cargo.toml"),
@@ -5844,7 +5925,7 @@ mod tests {
         build_file(&checkout.join("helper/src/lib.rs"), b"pub fn f() {}\n");
         let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
             .current_dir(checkout)
-            .arg(verb)
+            .args(args)
             .args(["--offline", "--quiet", "--target-dir"])
             .arg(&target)
             .env_remove("CARGO_BUILD_TARGET")
@@ -6256,6 +6337,117 @@ mod tests {
             pass(&volume.root, &args(24 * 3600, 3600), &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
         assert_eq!(std::fs::read(nested.join("notes.md")).unwrap(), b"unpublished");
         assert!(!target.join("debug/incremental").exists(), "{outcome:?}");
+    }
+
+    /// A repository anywhere on the path to a generated folder owns what is
+    /// in it: the outer index cannot see its tracked edits. `.git` may be a
+    /// directory or a linked checkout's file.
+    #[test]
+    fn a_repository_on_the_path_to_a_generated_folder_keeps_it() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let pr = detached_pr(&volume, "pr-13");
+        let triple = "x86_64-unknown-linux-gnu";
+        // (target, where the repository is, the committed file it holds)
+        let cases = [
+            ("target", "debug", "deps/review.md"),
+            ("target", "candidate", "release/build/review.md"),
+            ("target-folder", "debug/build", "review.md"),
+            ("target-nested", "candidate/debug", "incremental/review.md"),
+            ("target-linked", "debug", "deps/review.md"),
+        ];
+        for (target, repo, file) in cases {
+            let target = pr.join(target);
+            cargo_tree(&target);
+            for child in ["candidate", triple] {
+                build_file(&target.join(child).join("CACHEDIR.TAG"), SIG.as_bytes());
+            }
+            build_file(&target.join(triple).join("debug/deps/generated"), b"x");
+            let repo = target.join(repo);
+            if target.ends_with("target-linked") {
+                // A linked checkout of a repository outside the volume.
+                let owner = volume._temp.path().join("owner");
+                std::fs::create_dir(&owner).unwrap();
+                raw_git(&owner, &["init", "-q", "-b", "main"]);
+                configure(&owner);
+                raw_git(&owner, &["commit", "-q", "--allow-empty", "-m", "base"]);
+                std::fs::remove_dir_all(&repo).unwrap();
+                raw_git(&owner, &["worktree", "add", "--detach", repo.to_str().unwrap()]);
+                assert!(repo.join(".git").is_file());
+            } else {
+                std::fs::create_dir_all(&repo).unwrap();
+                raw_git(&repo, &["init", "-q", "-b", "main"]);
+                configure(&repo);
+            }
+            build_file(&repo.join(file), b"committed");
+            raw_git(&repo, &["add", "-f", file]);
+            raw_git(&repo, &["commit", "-q", "-m", "review"]);
+            build_file(&repo.join(file), b"unstaged edit");
+        }
+
+        let outcome = pass(
+            &volume.root,
+            &args_with_windows(86_400, 0, 0, 3600),
+            &|_, _, _, _| PrAtHead::NoPr,
+            Utc::now() + Duration::hours(48),
+        )
+        .unwrap();
+        assert!(outcome.inspection_error.is_none(), "{outcome:?}");
+        let lost: Vec<_> = cases
+            .iter()
+            .filter(|(target, repo, file)| {
+                std::fs::read(pr.join(target).join(repo).join(file)).ok()
+                    != Some(b"unstaged edit".to_vec())
+            })
+            .collect();
+        assert!(lost.is_empty(), "lost {lost:?}: {outcome:?}");
+        // Cargo's own folders beside a repository are still freed.
+        for (target, ..) in cases {
+            assert!(!pr.join(target).join(triple).join("debug/deps").exists(), "{target}");
+        }
+        assert_eq!(outcome.build_trees_removed, 4, "{outcome:?}");
+    }
+
+    /// The host reaper deletes a whole root, so its proof must refuse one
+    /// that holds unpublished files beside real Cargo output. Each of these
+    /// roots would otherwise go with the notes in it.
+    #[test]
+    fn the_host_proof_refuses_real_cargo_roots_holding_unpublished_files() {
+        use crate::generated_artifact::build_tree::{has_untracked_user_work, prove_build_tree};
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let version = Command::new("rustc").arg("-vV").output().unwrap();
+        let version = String::from_utf8(version.stdout).unwrap();
+        let host = version
+            .lines()
+            .find_map(|line| line.strip_prefix("host: "))
+            .unwrap();
+        let explicit = format!("{host}/doc/field-notes.md");
+        let mut accepted = Vec::new();
+        for (name, args, file) in [
+            ("pr-20", vec!["doc", "--no-deps"], "doc/field-notes.md"),
+            ("pr-21", vec!["doc", "--no-deps", "--target", host], explicit.as_str()),
+            ("pr-22", vec!["build"], "debug/libcalibration_notes.a"),
+        ] {
+            let checkout = detached_pr(&volume, name);
+            let target = cargo_fixture_with(&checkout, &args);
+            build_file(&target.join(file), b"measurements");
+            raw_git(
+                &checkout,
+                &[
+                    "add",
+                    "Cargo.toml",
+                    "Cargo.lock",
+                    "build.rs",
+                    "src",
+                    "helper",
+                ],
+            );
+            if prove_build_tree(&target).is_ok() || !has_untracked_user_work(&checkout) {
+                accepted.push(file.to_owned());
+            }
+        }
+        assert!(accepted.is_empty(), "{accepted:?}");
     }
 
     #[test]
@@ -6963,6 +7155,63 @@ mod tests {
                 cache.canonicalize().unwrap().display()
             )
         );
+    }
+
+    /// `uv cache prune` deletes every entry of its cache directory it does
+    /// not recognise, so a cache holding anything else is left alone.
+    #[test]
+    fn a_uv_cache_holding_foreign_files_or_repositories_is_not_pruned() {
+        let volume = Volume::new();
+        let scratch = volume._temp.path().join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let cache = volume.root.join("cache/uv");
+        // Stands in for uv: drops every entry of the cache.
+        let uv = script(&scratch, "uv", "rm -rf \"$5\"/* \"$5\"/.[a-z]*\n");
+        let run = || {
+            reclaim(
+                &volume.root,
+                &scratch.join("no-tmp"),
+                &uv,
+                &args(24 * 3600, 3600),
+                &|_, _, _, _| PrAtHead::NoPr,
+                &no_pr,
+                Utc::now(),
+                &Budget(None),
+            )
+            .unwrap()
+        };
+        let mut lost = Vec::new();
+        for (repo, file) in [
+            (None, "notes.md"),
+            (None, "review/notes.md"),
+            (None, ".review/notes.md"),
+            (Some(""), "wheels-v1/notes.md"),
+            (Some("draft-v1"), "draft-v1/notes.md"),
+            (Some("archive-v0/draft"), "archive-v0/draft/notes.md"),
+        ] {
+            build_file(&cache.join("wheels-v1/pkg.whl"), &[0; 64]);
+            build_file(&cache.join(file), b"unpublished");
+            if let Some(repo) = repo {
+                raw_git(&cache.join(repo), &["init", "-q"]);
+            }
+            let outcome = run();
+            if !cache.join(file).is_file() || outcome.uv_cache_bytes != 0 {
+                lost.push(file);
+            }
+            let _ = std::fs::remove_dir_all(&cache);
+        }
+        assert!(lost.is_empty(), "{lost:?}");
+
+        // uv's own layout, its Git bucket included, is pruned.
+        for own in [".lock", ".gitignore", "CACHEDIR.TAG", "simple-v28/index"] {
+            build_file(&cache.join(own), b"x");
+        }
+        build_file(&cache.join("sdists-v11/.git"), b"");
+        let checkout = cache.join("git-v0/checkouts/1/2");
+        std::fs::create_dir_all(&checkout).unwrap();
+        raw_git(&checkout, &["init", "-q"]);
+        assert!(run().uv_cache_bytes > 0);
+        assert!(!checkout.exists());
     }
 
     /// The new classes reach the host's spans and lines with their own
@@ -10740,6 +10989,79 @@ mod tests {
         .unwrap();
         assert!(surviving.is_none(), "an incomplete set is never handed to eviction");
         assert!(outcome.budget_exhausted);
+    }
+
+    /// A budget that runs out while a merged checkout is inspected starts no
+    /// removal of it, and a spent one opens no further cache.
+    #[test]
+    fn a_budget_spent_during_inspection_starts_no_further_removal() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let worktree = volume.worktree("issue-50", true);
+        let inventory = volume_inventory(&volume.root.canonicalize().unwrap(), "fixture").unwrap();
+        let budget = Budget::parse(Some("3000"));
+        let mut outcome = SeatReclaimOutcome::default();
+        let surviving = reap_merged_worktrees(
+            &volume.root.canonicalize().unwrap(),
+            &inventory,
+            &args(86_400, 3_600),
+            &|_, _, _, _| {
+                while !budget.exhausted() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                PrAtHead::Merged(merged_days_ago(30))
+            },
+            &no_pr,
+            Utc::now(),
+            &budget,
+            &mut outcome,
+        )
+        .unwrap();
+        assert!(worktree.is_dir(), "{outcome:?}");
+        assert!(surviving.is_none(), "the inspected set is incomplete");
+        assert!(outcome.budget_exhausted);
+        assert_eq!((outcome.worktrees_scanned, outcome.worktrees_removed), (0, 0));
+
+        // The first gate after the build scan stops too: no forge lookup.
+        let spent = Budget::parse(Some("0"));
+        let clone = inventory.clones.first().unwrap();
+        let entry = &clone.entries[1];
+        let checkout = RegisteredCheckout {
+            id: "issue-50".into(),
+            entry,
+            canonical: entry.path.canonicalize().ok(),
+        };
+        let removed = inspect_entry(
+            &CloneUnderInspection {
+                root: &volume.root.canonicalize().unwrap(),
+                path: &clone.path,
+                repository: &clone.repository,
+                checkout_ancestors: &BTreeSet::new(),
+            },
+            &checkout,
+            &args(86_400, 3_600),
+            &|_, _, _, _| panic!("a spent turn asks the forge nothing"),
+            &no_pr,
+            Utc::now(),
+            &spent,
+            &mut outcome,
+        )
+        .unwrap();
+        assert!(!removed && worktree.is_dir());
+
+        // An unreadable cache would fail its sizing walk, a readable one
+        // would be handed to the prune: a spent budget reaches neither.
+        let cache = volume.root.join("cache/uv/wheels-v1");
+        build_file(&cache.join("pkg.whl"), b"wheel");
+        let uv = script(volume._temp.path(), "uv", "rm -rf \"$5\"/*\n");
+        let mut outcome = SeatReclaimOutcome::default();
+        prune_uv_cache(&volume.root, &uv, &[], &spent, &mut outcome);
+        assert!(outcome.budget_exhausted && cache.is_dir());
+
+        // Nor does an entry whose age walk outlasts the budget go.
+        let stale = stale_scratch(&volume.root);
+        let gone = remove_idle(&stale, ScratchKind::Step, 86_400, Utc::now(), &spent);
+        assert!(gone.is_none() && stale.is_file());
     }
 
     /// #17486: the budget is milliseconds, and anything the verb cannot read

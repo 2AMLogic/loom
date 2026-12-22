@@ -435,8 +435,9 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
     administration directory and its backlink to the same registration. Its
     index must be readable, and both that index and `HEAD` must show no
     tracked paths under the directory. Discovery stops at nested Git
-    repositories, including submodules, and a generated folder holding Git
-    metadata stays. The newest mtime anywhere beneath the tree must be past
+    repositories, including submodules. A generated folder stays when it holds
+    Git metadata, or when any directory on the way to it does: the marked
+    child, the profile directory or the root itself. The newest mtime anywhere beneath the tree must be past
     the age floor, so one recent note keeps all of it.
     One `reaper.removal` span per tree,
     `kind = "build-tree"`, path `repo/.loom/worktrees/pr-<N>/target`. An
@@ -465,7 +466,13 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
     outside any checkout and `uv` on the image's `PATH`, `uv cache prune --offline --cache-dir cache/uv` runs
     once per pass (bounded at 180s); the freed bytes are the size before
     minus the size after. No `uv`, no cache, a failed or a hung prune is a
-    quiet no-op, never an error.
+    quiet no-op, never an error. The prune deletes any entry `uv` does not
+    recognise, so a cache holding anything besides `uv`'s lock, marker files
+    and versioned buckets (`wheels-v5/`), or a Git repository outside the
+    `git-v*` bucket, is left alone.
+
+  A maintenance turn whose budget runs out starts no further removal, also
+  when it runs out while a tree or a checkout is still being inspected.
 
   Each class has its own counters on the verb's outcome (`build_trees_*`,
   `pytest_*`, `tmp_pytest_bytes`, `uv_cache_bytes`). Missing counters default
