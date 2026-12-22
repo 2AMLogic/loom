@@ -127,6 +127,49 @@ _find_workspace_root_from() {
     return 1
 }
 
+# _find_linked_worktree_main [<dir>] — echo the MAIN checkout's root when <dir>
+# (default $PWD) is inside a LINKED worktree. Returns 1 with nothing on stdout
+# for a primary checkout, and when git cannot answer.
+#
+# The test is git's own: a linked worktree's git dir differs from the common
+# git dir (the rule in loom-daemon/src/worktree_cli/check.rs). A `.git` FILE is
+# not that test. A submodule and a `git init --separate-git-dir` repo carry one
+# in their PRIMARY checkout, and for both the first record of `git worktree
+# list` names the metadata directory, not a checkout (#17626).
+#
+# The main checkout is the common dir's own work tree when it records one
+# (`core.worktree`, as a submodule does), else the directory holding `.git`.
+# A common dir that is neither (bare, or a separate git dir with no recorded
+# work tree) is echoed as it is, which is what `git worktree list` reports.
+_find_linked_worktree_main() {
+    local dir="${1:-$PWD}" raw git_dir common_dir main
+    raw="$(git -C "$dir" rev-parse --git-dir 2>/dev/null)" || return 1
+    [[ -n "$raw" ]] || return 1
+    git_dir="$(CDPATH='' cd "$dir" 2>/dev/null && CDPATH='' cd "$raw" 2>/dev/null && pwd -P)" || return 1
+    raw="$(git -C "$dir" rev-parse --git-common-dir 2>/dev/null)" || return 1
+    [[ -n "$raw" ]] || return 1
+    common_dir="$(CDPATH='' cd "$dir" 2>/dev/null && CDPATH='' cd "$raw" 2>/dev/null && pwd -P)" || return 1
+    [[ -n "$git_dir" && -n "$common_dir" && "$git_dir" != "$common_dir" ]] || return 1
+    main="$(git -C "$common_dir" rev-parse --show-toplevel 2>/dev/null)" || main=""
+    [[ -n "$main" ]] || main="${common_dir%/.git}"
+    printf '%s\n' "$main"
+}
+
+# _find_main_checkout_root [<dir>] — echo the root of the MAIN checkout of the
+# repository <dir> (default $PWD) is in: the main checkout for a linked
+# worktree, and the checkout's own toplevel otherwise, wherever its metadata
+# lives. Returns 1 with nothing on stdout outside a work tree.
+_find_main_checkout_root() {
+    local dir="${1:-$PWD}" root
+    if root="$(_find_linked_worktree_main "$dir")"; then
+        printf '%s\n' "$root"
+        return 0
+    fi
+    root="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)" || return 1
+    [[ -n "$root" ]] || return 1
+    printf '%s\n' "$root"
+}
+
 # Retired dispatcher. Prints a migration message and exits 1 — it never looks
 # for, or runs, Python.
 #

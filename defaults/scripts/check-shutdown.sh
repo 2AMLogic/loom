@@ -58,16 +58,16 @@ fi
 source "$SCRIPT_DIR/lib/repo-root.sh"
 REPO_ROOT="$(_find_repo_root 2>/dev/null || echo "$PWD")"
 
-# Handle worktrees - find the main workspace
+# Handle worktrees - find the main workspace. Only a LINKED worktree has
+# another checkout to look in. A `.git` file alone does not make one: a
+# submodule and a `--separate-git-dir` repo have it in their primary checkout,
+# and the marker lives in that checkout itself.
+MAIN_WORKSPACE="$REPO_ROOT"
 if [ -f "$REPO_ROOT/.git" ]; then
-    # We're in a worktree, find main workspace. The porcelain listing names it
-    # first, as "worktree <path>", and keeps the whole path; the default
-    # listing is column-separated, so a path with a space cannot be read back.
-    WORKTREE_LISTING="$(git -C "$REPO_ROOT" worktree list --porcelain || true)"
-    IFS= read -r MAIN_WORKSPACE <<< "$WORKTREE_LISTING" || true
-    MAIN_WORKSPACE="${MAIN_WORKSPACE#worktree }"
-else
-    MAIN_WORKSPACE="$REPO_ROOT"
+    LINKED_MAIN="$(_find_linked_worktree_main "$REPO_ROOT" || true)"
+    if [ -n "$LINKED_MAIN" ]; then
+        MAIN_WORKSPACE="$LINKED_MAIN"
+    fi
 fi
 
 LOOM_DIR="$MAIN_WORKSPACE/.loom"

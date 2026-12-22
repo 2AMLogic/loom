@@ -25,6 +25,10 @@
 #      the daemon locator it sources (bash 3.2 exits on that `source` under
 #      `set -e`), and a helper that ends the shell running it, while sourced
 #      and while called. The marker is still reported and the exit codes hold.
+#  10. No argument, from a PRIMARY checkout whose .git is a file (a submodule,
+#      a --separate-git-dir repo): the marker in that checkout is found, with
+#      and without a caller-supplied root, and from a linked worktree of the
+#      submodule.
 #
 # Hermetic: a throwaway git repo carrying two install shapes of the script (a
 # partial one with only lib/repo-root.sh, and a full one with the usage-record
@@ -273,6 +277,66 @@ assert_eq "SHUTDOWN:global" "$OUT" \
 run_in "$SPACED_LINKED" 4242
 assert_eq "SHUTDOWN:global" "$OUT" \
     "linked worktree, spaced main path: the marker still wins over an issue argument"
+
+# --- 10. A primary checkout whose .git is a FILE --------------------------------
+# A submodule and a `git init --separate-git-dir` repo keep their metadata
+# elsewhere, so their PRIMARY checkout has a `.git` file, as a linked worktree
+# does. The marker lives in that checkout. The first record of `git worktree
+# list` names the metadata directory there, so reading the main workspace from
+# it looked for the marker where no checkout is.
+install_partial() {
+    mkdir -p "$1/.loom/scripts/lib"
+    cp "$SHUTDOWN_SH" "$1/.loom/scripts/check-shutdown.sh"
+    cp "$SCRIPTS_DIR/lib/repo-root.sh" "$1/.loom/scripts/lib/repo-root.sh"
+}
+SEP_CHECKOUT="$TMP/separate checkout"
+git init -q -b main --separate-git-dir "$TMP/separate meta" "$SEP_CHECKOUT"
+git -C "$SEP_CHECKOUT" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+git init -q -b main "$TMP/component src"
+git -C "$TMP/component src" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+git init -q -b main "$TMP/consumer"
+git -C "$TMP/consumer" -c protocol.file.allow=always submodule add -q "$TMP/component src" component >/dev/null 2>&1
+SUB_CHECKOUT="$TMP/consumer/component"
+SUB_LINKED="$TMP/component linked"
+git -C "$SUB_CHECKOUT" worktree add -q --detach "$SUB_LINKED"
+[[ -f "$SEP_CHECKOUT/.git" && -f "$SUB_CHECKOUT/.git" && -f "$SUB_LINKED/.git" ]] \
+    || { echo "FATAL: fixture checkouts do not carry a .git file" >&2; exit 2; }
+install_partial "$SEP_CHECKOUT"
+install_partial "$SUB_CHECKOUT"
+install_partial "$SUB_LINKED"
+
+# A caller-supplied root that is a plain directory inside a linked worktree is
+# used as it is: only a worktree ROOT is redirected to the main checkout.
+NESTED_ROOT="$SUB_LINKED/nested project"
+mkdir -p "$NESTED_ROOT/.loom"
+touch "$NESTED_ROOT/.loom/stop-shepherds"
+export LOOM_PROJECT_ROOT="$NESTED_ROOT"
+run_in "$SUB_LINKED"
+unset LOOM_PROJECT_ROOT
+assert_eq "SHUTDOWN:global" "$OUT" \
+    "caller root nested in a linked worktree: that root's own marker is reported"
+
+for spec in "separate git dir|$SEP_CHECKOUT" "submodule|$SUB_CHECKOUT"; do
+    kind="${spec%%|*}"; checkout="${spec#*|}"
+    run_in "$checkout"
+    assert_eq "1" "$RC" "$kind, primary checkout, no signal: exits 1"
+    assert_eq "" "$OUT" "$kind, primary checkout, no signal: prints nothing"
+    touch "$checkout/.loom/stop-shepherds"
+    run_in "$checkout"
+    assert_eq "0" "$RC" "$kind, primary checkout: its own stop marker exits 0"
+    assert_eq "SHUTDOWN:global" "$OUT" "$kind, primary checkout: its own stop marker prints SHUTDOWN:global"
+    export LOOM_PROJECT_ROOT="$checkout"
+    run_in "$checkout"
+    unset LOOM_PROJECT_ROOT
+    assert_eq "SHUTDOWN:global" "$OUT" "$kind, primary checkout, caller-supplied root: the marker is reported"
+done
+
+# The submodule records its work tree, so a linked worktree of it still reaches
+# the submodule checkout's marker.
+run_in "$SUB_LINKED"
+assert_eq "0" "$RC" "linked worktree of a submodule: the submodule checkout's stop marker exits 0"
+assert_eq "SHUTDOWN:global" "$OUT" \
+    "linked worktree of a submodule: the submodule checkout's stop marker prints SHUTDOWN:global"
 
 echo
 echo "────────────────────────────────"

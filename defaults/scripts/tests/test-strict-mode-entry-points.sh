@@ -23,6 +23,8 @@
 #   4. worktree.sh and cleanup-branches.sh with no arguments, through their
 #      actual shebangs (check-shutdown.sh has its own no-argument suite).
 #   5. A failure while reading a log line reaches dev-daemon.sh's caller.
+#   6. dev-daemon.sh and daemon-headless.sh start the daemon with HOME unset,
+#      and report the caller's LOOM_SOCKET_PATH when one is supplied.
 #   6. `worktree.sh --check` with HOME unset and no loom-daemon: nounset must
 #      not turn the daemon locator's home-relative lookup into exit 1, which
 #      is the verb's "primary checkout" answer.
@@ -122,6 +124,62 @@ check_without_home "$scratch/linked"
 assert_eq "2" "$rc" "worktree.sh --check, HOME unset: no implementation is exit 2, never an answer"
 assert_contains "$output" "loom-daemon not found" \
     "worktree.sh --check, HOME unset: the missing implementation is named"
+
+# Both daemon launchers only REPORT the socket path; the daemon resolves its
+# own. Building that path from an unguarded $HOME ended both launchers under
+# nounset before they started anything, with the caller's LOOM_SOCKET_PATH set
+# too. Each is run through its own shebang with a recording start helper and a
+# finite monitor log.
+launch="$scratch/launch"
+mkdir -p "$launch/scripts" "$launch/bin" "$launch/.loom"
+printf '#!/bin/sh\nexit 0\n' > "$launch/scripts/clean-tmux.sh"
+printf '#!/bin/sh\nexit 0\n' > "$launch/scripts/stop-daemon.sh"
+printf '#!/bin/sh\necho started >> start.log\necho "$$" > .loom/.daemon.pid\n' > "$launch/scripts/start-daemon.sh"
+printf '#!/bin/sh\necho "monitor fixture"\n' > "$launch/bin/tail"
+printf '#!/bin/sh\nexit 0\n' > "$launch/bin/clear"
+printf '#!/bin/sh\nexit 0\n' > "$launch/bin/sleep"
+chmod +x "$launch"/scripts/*.sh "$launch"/bin/*
+
+# launch_daemon <launcher> [VAR=value...] -> sets rc, output and starts (the
+# number of times the start helper ran).
+launch_daemon() {
+    local launcher="$1"; shift
+    rc=0
+    rm -f "$launch/start.log" "$launch/.loom/.daemon.pid"
+    output="$(cd "$launch" && env -i PATH="$launch/bin:/usr/bin:/bin" TERM=xterm "$@" \
+        "$REPO_ROOT/scripts/$launcher" 2>&1)" || rc=$?
+    starts=0
+    if [[ -f "$launch/start.log" ]]; then
+        starts="$(grep -c . "$launch/start.log")"
+    fi
+}
+
+for launcher in dev-daemon.sh daemon-headless.sh; do
+    launch_daemon "$launcher" LOOM_SOCKET_PATH="/explicit/fixture.sock"
+    assert_eq "0" "$rc" "$launcher, HOME unset, explicit socket: exits 0"
+    assert_eq "1" "$starts" "$launcher, HOME unset, explicit socket: the daemon is started once"
+    assert_contains "$output" "Socket: /explicit/fixture.sock" \
+        "$launcher, HOME unset, explicit socket: the caller's socket is the one reported"
+    assert_not_contains "$output" "unbound variable" \
+        "$launcher, HOME unset, explicit socket: no unbound-variable abort"
+
+    launch_daemon "$launcher"
+    assert_eq "0" "$rc" "$launcher, HOME and socket unset: exits 0"
+    assert_eq "1" "$starts" "$launcher, HOME and socket unset: the daemon is started once"
+    assert_contains "$output" "Socket: unknown" \
+        "$launcher, HOME and socket unset: the socket is reported as unknown"
+
+    launch_daemon "$launcher" HOME="/fixture home" LOOM_SOCKET_PATH="/explicit/fixture.sock"
+    assert_contains "$output" "Socket: /explicit/fixture.sock" \
+        "$launcher, HOME set: the caller's socket still wins"
+    assert_not_contains "$output" "/fixture home/.loom" \
+        "$launcher, HOME set, explicit socket: the home default is not reported"
+
+    launch_daemon "$launcher" HOME="/fixture home"
+    assert_eq "1" "$starts" "$launcher, HOME set, no explicit socket: the daemon is started once"
+    assert_contains "$output" "Socket: /fixture home/.loom/" \
+        "$launcher, HOME set, no explicit socket: the home default is reported"
+done
 
 # Exercise the monitor with a finite log and no running daemon. The startup
 # clock read succeeds. The next read, inside the background reader, fails.

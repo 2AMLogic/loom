@@ -6,7 +6,11 @@ set -euo pipefail
 
 DAEMON_PID_FILE=".loom/.daemon.pid"
 DAEMON_LOG_FILE=".loom/.daemon.log"
-DAEMON_SOCKET="$HOME/.loom/loom-daemon.sock"
+# The socket is only reported here; the daemon resolves its own. A caller's
+# LOOM_SOCKET_PATH wins, as it does in the daemon, and an unset HOME leaves the
+# path unknown instead of ending the launcher before it starts anything.
+DAEMON_SOCKET="${LOOM_SOCKET_PATH:-${HOME:+$HOME/.loom/loom-daemon.sock}}"
+DAEMON_SOCKET_LABEL="${DAEMON_SOCKET:-unknown (neither LOOM_SOCKET_PATH nor HOME is set)}"
 
 echo "Starting daemon in headless mode..."
 
@@ -27,7 +31,7 @@ fi
 
 DAEMON_PID=$(cat "$DAEMON_PID_FILE")
 echo "✓ Daemon started (PID: $DAEMON_PID)"
-echo "  Socket: $DAEMON_SOCKET"
+echo "  Socket: $DAEMON_SOCKET_LABEL"
 echo "  Logs: $DAEMON_LOG_FILE"
 echo ""
 echo "Use MCP tools to interact with the daemon:"

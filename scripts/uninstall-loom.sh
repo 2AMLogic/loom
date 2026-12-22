@@ -147,6 +147,11 @@ source "$LOOM_ROOT/scripts/install/provision-hooks.sh"
 # shellcheck source=scripts/install/manifest.sh
 source "$LOOM_ROOT/scripts/install/manifest.sh"
 
+# _find_main_checkout_root: the one resolver for "the main checkout of this
+# target", shared with install-loom.sh and the installed scripts.
+# shellcheck source=defaults/scripts/lib/repo-root.sh
+source "$LOOM_ROOT/defaults/scripts/lib/repo-root.sh"
+
 # ANSI color codes
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -370,7 +375,7 @@ TARGET_PATH="$(cd "$TARGET_PATH" 2>/dev/null && pwd)" || \
 # any real work, so resolving the *input* target path to the main repository
 # root here only affects repo identification, never a write target.
 if [[ "$LOCAL_MODE" != "true" ]]; then
-  MAIN_WORKTREE=$(grep -m1 '^worktree ' <<< "$(git -C "$TARGET_PATH" worktree list --porcelain 2>/dev/null)" | cut -d' ' -f2- || true)
+  MAIN_WORKTREE=$(_find_main_checkout_root "$TARGET_PATH" || true)
   if [[ -n "$MAIN_WORKTREE" ]] && [[ "$TARGET_PATH" != "$MAIN_WORKTREE" ]]; then
     warning "Target path is inside a worktree: $TARGET_PATH"
     info "Resolving to main repository root: $MAIN_WORKTREE"

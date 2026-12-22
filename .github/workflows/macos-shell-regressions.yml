@@ -10,6 +10,7 @@ on:
       - '.github/workflows/macos-shell-regressions.yml'
       - 'defaults/scripts/tests/test-check-shutdown.sh'
       - 'defaults/scripts/tests/test-strict-mode-entry-points.sh'
+      - 'defaults/scripts/tests/test-locate-daemon-bin.sh'
       - 'defaults/scripts/tests/test-claude-wrapper-retry.sh'
       - 'defaults/scripts/tests/test-safe-stash-pop.sh'
       - 'defaults/scripts/tests/test-check-defaults-version-bump.sh'
@@ -55,6 +56,9 @@ jobs:
       - name: Run strict-mode entry points
         if: ${{ !cancelled() }}
         run: bash defaults/scripts/tests/test-strict-mode-entry-points.sh
+      - name: Run daemon locator suite
+        if: ${{ !cancelled() }}
+        run: bash defaults/scripts/tests/test-locate-daemon-bin.sh
       - name: Run stash rollback suite
         if: ${{ !cancelled() }}
         run: bash defaults/scripts/tests/test-safe-stash-pop.sh

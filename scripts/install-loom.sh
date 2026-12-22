@@ -287,6 +287,11 @@ source "$LOOM_ROOT/scripts/install/stale-files.sh"
 # shellcheck source=scripts/install/gitattributes.sh
 source "$LOOM_ROOT/scripts/install/gitattributes.sh"
 
+# _find_main_checkout_root: the one resolver for "the main checkout of this
+# target", shared with the installed scripts.
+# shellcheck source=defaults/scripts/lib/repo-root.sh
+source "$LOOM_ROOT/defaults/scripts/lib/repo-root.sh"
+
 # Check the state of the Loom *source* checkout (the directory that contains
 # this script). We refuse to install from a feature branch, a stale main, or
 # an arbitrary detached HEAD unless the operator explicitly opts in. Detached
@@ -476,8 +481,10 @@ if [[ "$LOCAL_MODE" == "true" ]]; then
   fi
 
   # Resolve to the main worktree root so .gitignore lands at the repo root, not
-  # inside a linked worktree.
-  LOCAL_MAIN_WT=$(grep -m1 '^worktree ' <<< "$(git -C "$LOCAL_TARGET" worktree list --porcelain 2>/dev/null)" | cut -d' ' -f2- || true)
+  # inside a linked worktree. A primary checkout whose .git is a file (a
+  # submodule, --separate-git-dir) resolves to itself, never to its metadata
+  # directory.
+  LOCAL_MAIN_WT=$(_find_main_checkout_root "$LOCAL_TARGET" || true)
   if [[ -n "$LOCAL_MAIN_WT" ]] && [[ "$LOCAL_TARGET" != "$LOCAL_MAIN_WT" ]]; then
     info "Target is inside a worktree; resolving to main repository root: $LOCAL_MAIN_WT"
     LOCAL_TARGET="$LOCAL_MAIN_WT"
@@ -773,11 +780,11 @@ GITIGNORE
   echo ""
 fi
 
-# If target is inside a worktree, resolve to the main repository root
-# git worktree list --porcelain returns the main worktree first
-# Note: The listing is captured before grep so its early -m1 exit cannot
-# SIGPIPE git under pipefail when the repo has many worktrees (#17626)
-MAIN_WORKTREE=$(grep -m1 '^worktree ' <<< "$(git -C "$TARGET_PATH" worktree list --porcelain 2>/dev/null)" | cut -d' ' -f2- || true)
+# If target is inside a worktree, resolve to the main repository root.
+# _find_main_checkout_root asks git whether the target is a LINKED worktree;
+# the first record of `git worktree list` is not a checkout for a submodule
+# or a --separate-git-dir repo (#17626).
+MAIN_WORKTREE=$(_find_main_checkout_root "$TARGET_PATH" || true)
 if [[ -n "$MAIN_WORKTREE" ]] && [[ "$TARGET_PATH" != "$MAIN_WORKTREE" ]]; then
   warning "Target path is inside a worktree: $TARGET_PATH"
   info "Resolving to main repository root: $MAIN_WORKTREE"

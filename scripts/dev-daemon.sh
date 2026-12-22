@@ -6,7 +6,11 @@ set -euo pipefail
 
 DAEMON_PID_FILE=".loom/.daemon.pid"
 DAEMON_LOG_FILE=".loom/.daemon.log"
-DAEMON_SOCKET="$HOME/.loom/daemon.sock"
+# The socket is only reported here; the daemon resolves its own. A caller's
+# LOOM_SOCKET_PATH wins, as it does in the daemon, and an unset HOME leaves the
+# path unknown instead of ending the launcher before it starts anything.
+DAEMON_SOCKET="${LOOM_SOCKET_PATH:-${HOME:+$HOME/.loom/daemon.sock}}"
+DAEMON_SOCKET_LABEL="${DAEMON_SOCKET:-unknown (neither LOOM_SOCKET_PATH nor HOME is set)}"
 
 # Colors
 RED='\033[0;31m'
@@ -62,7 +66,7 @@ fi
 
 DAEMON_PID=$(cat "$DAEMON_PID_FILE")
 echo -e "${GREEN}✓ Daemon started (PID: $DAEMON_PID)${NC}"
-echo -e "${GRAY}  Socket: $DAEMON_SOCKET${NC}"
+echo -e "${GRAY}  Socket: $DAEMON_SOCKET_LABEL${NC}"
 echo -e "${GRAY}  Logs: $DAEMON_LOG_FILE${NC}"
 echo ""
 
@@ -70,6 +74,10 @@ echo ""
 get_connection_count() {
   # Count number of connections to the socket
   local count
+  if [ -z "$DAEMON_SOCKET" ]; then
+    echo "0"
+    return
+  fi
   count="$(lsof "$DAEMON_SOCKET" 2>/dev/null | grep -v COMMAND | wc -l | tr -d ' ')" || count=0
   echo "$count"
 }
