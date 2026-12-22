@@ -214,3 +214,32 @@ fn a_non_git_directory_reports_no_user_work() {
     assert!(!has_untracked_user_work(tmp.path()));
     assert_eq!(tracks_files_under(tmp.path(), "x"), None);
 }
+
+/// #17654: the edges of the nested-repository walk the reaper's end-to-end
+/// fixtures do not reach.
+#[test]
+fn nested_repository_goes_by_name_and_never_through_a_symlink() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = tmp.path();
+    let elsewhere = wt.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    seeded_repo(&elsewhere);
+
+    // A symlink to a repository is not walked into.
+    write(&wt.join("target/debug/x.d"), b"x");
+    symlink(&elsewhere, wt.join("target/debug/linked")).unwrap();
+    assert_eq!(nested_repository(wt, "target"), Ok(None));
+
+    // A `.git` that is itself a symlink still marks its directory: the
+    // working tree beside it is real and would go.
+    fs::create_dir_all(wt.join("target/debug/checkout")).unwrap();
+    symlink(elsewhere.join(".git"), wt.join("target/debug/checkout/.git")).unwrap();
+    assert_eq!(
+        nested_repository(wt, "target"),
+        Ok(Some("target/debug/checkout (`.git` entry)".to_string()))
+    );
+
+    // A directory that cannot be listed proves nothing.
+    let missing = nested_repository(wt, "node_modules").unwrap_err();
+    assert!(missing.starts_with("cannot list node_modules:"), "{missing}");
+}

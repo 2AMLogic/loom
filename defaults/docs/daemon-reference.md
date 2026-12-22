@@ -10027,6 +10027,19 @@ from — absent evidence is not evidence of absence, as everywhere else in the
 reaper. The gate only defers the *artifact* reclaim; whole-worktree removal is
 unaffected (it is already gated on the issue being closed).
 
+**Nested Git repositories (#17654).** A `target/`, `node_modules/`, `.venv/` or
+other fixed-name directory that holds a Git repository of its own is kept
+whole: an entry named `.git` (a checkout or a linked worktree) or a directory
+with both `HEAD` and `objects` (a bare repository), at any depth. The
+worktree's index tracks nothing under such a repository, so no other gate sees
+it, and its uncommitted edits and unpublished commits may exist nowhere else.
+The kept line names it (`holds a nested Git repository at <path>`); a walk that
+cannot finish keeps the directory too (`nested Git repository check
+incomplete`). A leftover test fixture or a tool's cache clone is not told apart
+from real work, so the directory stays on every pass, the below-floor one
+included, until the repository is deleted or the worktree itself is removed.
+Agent-chosen cargo target directories are not walked for one (#17652).
+
 #### Pressure-triggered deep clean (#5919)
 
 **The remaining leak.** The passes above reclaim *worktrees* — the whole

@@ -32,6 +32,33 @@
 //! under it ([`crate::target_orphan_reclaim::production_open_handles`],
 //! which refuses when it cannot look).
 //!
+//! # Nested Git repositories (#17654)
+//!
+//! The worktree's index says nothing about a separate repository inside a
+//! fixed-name directory: `git ls-files` is empty for a nested checkout, a
+//! linked worktree and a bare repository alike, so the tracked-files gate
+//! passes all three. After that gate [`collect`] therefore walks each
+//! fixed-name directory for Git metadata ([`build_tree::nested_repository`])
+//! and keeps the whole directory when it finds any, or when the walk cannot
+//! finish.
+//!
+//! Every such directory is kept, including one whose repository is nobody's
+//! work: a dependency's fixture, a tool's cache clone, or a test fixture left
+//! under `target/tmp/` by a killed test process (this repository's
+//! `sandbox_exec_cli` tests make one there). Nothing on disk tells those from
+//! work. That fixture is a repository with a commit, its own config and a
+//! linked worktree, which is also what a repository a person keeps only
+//! locally looks like, and neither has a remote its commits could be checked
+//! against. A wrong guess one way destroys commits and edits that exist
+//! nowhere else; the other way costs disk that can still be had back. The
+//! directory is kept on every pass, the below-floor one included, until the
+//! repository is gone or the worktree itself is removed, and each pass logs
+//! it at `info` with its bytes and the repository's path, which is how an
+//! operator finds one worth deleting by hand.
+//!
+//! Agent-chosen cargo target directories are not walked: what may sit inside
+//! one is [`build_tree::prove_build_tree`]'s question (#17652).
+//!
 //! # Logging (#11071)
 //!
 //! Every removal logs `category=worktree_target_idle` with the worktree,
@@ -268,6 +295,21 @@ fn build_root_keep_reason(worktree: &Path, root: &BuildRoot, euid: u32) -> Optio
     }
 }
 
+/// Why a fixed-name artifact directory the index tracks nothing under must
+/// stay all the same (#17654), or `None` when it may go: it holds a Git
+/// repository of its own, or the walk for one could not finish.
+fn nested_repository_keep_reason(worktree: &Path, name: &str) -> Option<String> {
+    match build_tree::nested_repository(worktree, name) {
+        Ok(None) => None,
+        Ok(Some(found)) => Some(format!(
+            "holds a nested Git repository at {found}: its work may exist nowhere else"
+        )),
+        Err(why) => Some(format!(
+            "nested Git repository check incomplete ({why}): not proven free of one"
+        )),
+    }
+}
+
 fn root_bytes(worktree: &Path, root: &BuildRoot) -> u64 {
     if root.symlink {
         return 0;
@@ -349,7 +391,10 @@ pub fn collect(
                 continue;
             }
             match build_tree::tracks_files_under(&worktree, &name) {
-                Some(false) => candidates.push(dir(&name, measured(&meta, &path))),
+                Some(false) => match nested_repository_keep_reason(&worktree, &name) {
+                    None => candidates.push(dir(&name, measured(&meta, &path))),
+                    Some(why) => report.kept.push((dir(&name, measured(&meta, &path)), why)),
+                },
                 Some(true) => report.kept.push((
                     dir(&name, measured(&meta, &path)),
                     "git tracks files under it: not build output".to_string(),

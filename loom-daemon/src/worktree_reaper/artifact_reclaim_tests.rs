@@ -5,6 +5,7 @@
 //! env var.
 
 use super::*;
+use crate::test_git_helpers::{commit_file, run as git};
 use crate::worktree_activity::ACTIVITY_WINDOW_ENV;
 use serial_test::serial;
 use std::collections::BTreeMap;
@@ -694,4 +695,231 @@ fn an_open_handle_keeps_a_python_cache() {
     );
     assert!(wt.join(".ruff_cache").is_dir());
     assert!(report.kept[0].1.contains("holds a file open"), "{}", report.kept[0].1);
+}
+
+// ---------------------------------------------------------------------------
+// #17654: a Git repository nested inside a fixed-name directory
+// ---------------------------------------------------------------------------
+
+/// The repository shapes the outer worktree's index reports nothing for.
+#[derive(Clone, Copy, Debug)]
+enum Nested {
+    /// An ordinary checkout: `.git` is a directory.
+    Checkout,
+    /// A linked worktree of a repository outside the directory: `.git` is a file.
+    LinkedWorktree,
+    /// `git init --bare`: `HEAD` and `objects/`, and no `.git` at all.
+    Bare,
+}
+
+const NESTED_FORMS: [(Nested, &str); 3] = [
+    (Nested::Checkout, "(`.git` directory)"),
+    (Nested::LinkedWorktree, "(`.git` file)"),
+    (Nested::Bare, "(bare: `HEAD` and `objects`)"),
+];
+
+/// A repository with one commit at `dir`, which is outside every worktree.
+fn outside_repo(dir: &Path) -> String {
+    fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q", "-b", "main"]);
+    commit_file(dir, "work.txt", "committed\n", "seed")
+}
+
+/// Plant a repository of `form` at `at` holding work a removal would lose
+/// (an uncommitted edit, or a bare repository's only copy of a branch), and
+/// return the commit it must still resolve afterwards. `outside` is where the
+/// forms that need a second repository put it.
+fn plant(form: Nested, at: &Path, outside: &Path) -> String {
+    let rev = match form {
+        Nested::Checkout => {
+            fs::create_dir_all(at).unwrap();
+            git(at, &["init", "-q", "-b", "main"]);
+            commit_file(at, "work.txt", "committed\n", "seed")
+        }
+        Nested::LinkedWorktree => {
+            let rev = outside_repo(outside);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            git(outside, &["worktree", "add", "-q", "-b", "side", at.to_str().unwrap()]);
+            rev
+        }
+        Nested::Bare => {
+            let rev = outside_repo(outside);
+            fs::create_dir_all(at).unwrap();
+            git(at, &["init", "-q", "--bare", "-b", "main"]);
+            git(outside, &["push", "-q", at.to_str().unwrap(), "main"]);
+            return rev;
+        }
+    };
+    fs::write(at.join("work.txt"), "uncommitted edit\n").unwrap();
+    rev
+}
+
+/// What [`plant`] put at `at` is all still there and still a repository.
+fn assert_work_survives(form: Nested, at: &Path, rev: &str, case: &str) {
+    if matches!(form, Nested::Bare) {
+        assert_eq!(git(at, &["rev-parse", "refs/heads/main"]), rev, "{case}");
+        return;
+    }
+    assert_eq!(fs::read_to_string(at.join("work.txt")).unwrap(), "uncommitted edit\n", "{case}");
+    assert_eq!(
+        git(at, &["status", "--porcelain", "--untracked-files=no"]),
+        "M work.txt",
+        "{case}"
+    );
+    assert_eq!(git(at, &["rev-parse", "HEAD"]), rev, "{case}");
+}
+
+fn kept_reason<'r>(report: &'r ReclaimReport, name: &str) -> &'r str {
+    let kept: Vec<_> = report.kept.iter().filter(|(a, _)| a.name == name).collect();
+    assert_eq!(kept.len(), 1, "{name} is kept exactly once: {report:?}");
+    &kept[0].1
+}
+
+/// The loss this guards against: the outer index tracks nothing under a
+/// nested repository, so every earlier gate passes it. Each form, at the top
+/// of `target/` and at two depths below it, in a worktree whose plain
+/// `node_modules/` the same pass does take.
+#[test]
+#[serial]
+fn a_repository_nested_in_a_target_keeps_the_whole_target() {
+    for (form, form_needle) in NESTED_FORMS {
+        for below in ["", "/repo", "/debug/build/x-1/out/repo"] {
+            for dry_run in [true, false] {
+                let tmp = tempfile::tempdir().unwrap();
+                let wt = worktree(tmp.path(), "issue-40");
+                let rel = format!("target{below}");
+                let at = wt.join(&rel);
+                let rev = plant(form, &at, &tmp.path().join("outside"));
+                fill(&wt.join("target"), 1024);
+                fill(&wt.join("node_modules"), 1024);
+
+                let report = reclaim_kept(
+                    tmp.path(),
+                    &issue_class(&open_issue),
+                    dry_run,
+                    Duration::ZERO,
+                    &free_probes(),
+                    &never_stop,
+                );
+
+                let case = format!("{form:?} at {rel}, dry_run={dry_run}: {report:?}");
+                assert_work_survives(form, &at, &rev, &case);
+                assert!(wt.join("target/debug/deps/blob").is_file(), "{case}");
+                assert_eq!(wt.join("node_modules").exists(), dry_run, "{case}");
+                assert_eq!(
+                    report.reclaimed,
+                    vec![(40, vec!["node_modules".to_string()])],
+                    "{case}"
+                );
+                assert!(report.removed.iter().all(|a| a.name != "target"), "{case}");
+                assert!(report.failed.is_empty() && report.skipped.is_empty(), "{case}");
+                let why = kept_reason(&report, "target");
+                let named = format!("nested Git repository at {rel} {form_needle}");
+                assert!(why.contains(&named), "{why:?} should contain {named:?}");
+            }
+        }
+    }
+}
+
+/// The gap was never `target/`'s alone: every fixed-name directory goes
+/// through the same loop. `.venv/src/<name>` is where `pip install -e
+/// git+<url>` clones. Run through the cross-root entry point (the below-floor
+/// pass and `loom-daemon clean`).
+#[test]
+#[serial]
+fn a_repository_nested_in_any_fixed_name_directory_keeps_that_directory() {
+    let names = [
+        "node_modules",
+        ".venv",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+        "__pycache__",
+        "coverage",
+    ];
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let wt = worktree(&root, "issue-41");
+    let mut planted = Vec::new();
+    for (i, name) in names.into_iter().enumerate() {
+        let (form, form_needle) = NESTED_FORMS[i % NESTED_FORMS.len()];
+        let at = wt.join(name).join("src/editable");
+        let rev = plant(form, &at, &root.join(format!("outside-{i}")));
+        fill(&wt.join(name), 1024);
+        planted.push((name, form, form_needle, at, rev));
+    }
+    fill(&wt.join("target"), 1024);
+
+    let report = with_activity_window("0", || {
+        reclaim_idle_targets(std::slice::from_ref(&root), false, &free_probes(), &never_stop)
+    });
+
+    assert_eq!(report.reclaimed, vec![(41, vec!["target".to_string()])], "{report:?}");
+    assert!(!wt.join("target").exists(), "the plain sibling goes");
+    for (name, form, form_needle, at, rev) in planted {
+        assert_work_survives(form, &at, &rev, name);
+        let why = kept_reason(&report, name);
+        let named = format!("nested Git repository at {name}/src/editable {form_needle}");
+        assert!(why.contains(&named), "{why:?} should contain {named:?}");
+    }
+}
+
+/// A subdirectory the walk cannot list may hold a repository, so the
+/// directory is kept and the reason says the check did not finish, rather
+/// than treating what it could not see as clean.
+#[test]
+#[serial]
+fn a_directory_the_nested_repository_walk_cannot_finish_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = worktree(tmp.path(), "issue-42");
+    fill(&wt.join("target"), 1024);
+    fill(&wt.join("node_modules"), 1024);
+    let sealed = wt.join("target/debug/sealed");
+    let rev = plant(Nested::Checkout, &sealed.join("repo"), tmp.path());
+    fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000)).unwrap();
+    let blind = fs::read_dir(&sealed).is_err(); // false when running as root
+
+    let report = run(tmp.path(), &open_issue);
+    fs::set_permissions(&sealed, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_work_survives(Nested::Checkout, &sealed.join("repo"), &rev, "sealed");
+    assert_eq!(report.reclaimed, vec![(42, vec!["node_modules".to_string()])], "{report:?}");
+    assert!(report.failed.is_empty(), "{report:?}");
+    let why = kept_reason(&report, "target");
+    if blind {
+        assert!(why.contains("check incomplete"), "{why}");
+        assert!(why.contains("cannot list target/debug/sealed:"), "{why}");
+    } else {
+        assert!(why.contains("nested Git repository at target/debug/sealed/repo"), "{why}");
+    }
+}
+
+/// Build output carries Git-flavoured names that are not a repository, and a
+/// symlink to one is neither walked into nor removed with the directory. None
+/// of them keeps an ordinary `target/`.
+#[test]
+#[serial]
+fn git_flavoured_names_that_are_not_a_repository_do_not_keep_a_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = worktree(tmp.path(), "issue-43");
+    let target = wt.join("target");
+    fill(&target, 1024);
+    fs::write(target.join(".gitignore"), "*\n").unwrap();
+    fs::write(target.join("debug/.gitattributes"), "* -diff\n").unwrap();
+    fs::create_dir_all(target.join("debug/.github/workflows")).unwrap();
+    fs::create_dir_all(target.join("debug/build/a-1/out/objects")).unwrap();
+    fs::create_dir_all(target.join("debug/build/b-1/out")).unwrap();
+    fs::write(target.join("debug/build/b-1/out/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let outside = tmp.path().join("outside");
+    let rev = outside_repo(&outside);
+    std::os::unix::fs::symlink(&outside, target.join("debug/linked-repo")).unwrap();
+
+    let report = run(tmp.path(), &open_issue);
+
+    assert!(!target.exists(), "{report:?}");
+    assert_eq!(report.reclaimed, vec![(43, vec!["target".to_string()])]);
+    assert!(report.kept.is_empty(), "{:?}", report.kept);
+    assert_eq!(git(&outside, &["rev-parse", "HEAD"]), rev, "the link target is untouched");
+    assert_eq!(git(&outside, &["status", "--porcelain"]), "");
 }

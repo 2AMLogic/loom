@@ -28,6 +28,11 @@
 //! classifier uses [`has_untracked_user_work`] only to stop proven build
 //! output from *counting as* untracked user work; every other gate (sentinel,
 //! processes, editable installs, PR state, grace, tracked changes) still runs.
+//!
+//! Beside them sit the two questions the reaper asks of any directory it is
+//! about to remove by name, cargo's or not: does the worktree's index track a
+//! file under it ([`tracks_files_under`]), and does it hold a Git repository
+//! of its own, which the index cannot see ([`nested_repository`], #17654).
 
 use std::collections::HashMap;
 use std::fs::{self, DirEntry};
@@ -285,6 +290,70 @@ pub fn tracks_files_under(worktree: &Path, rel: &str) -> Option<bool> {
         .output()
         .ok()?;
     out.status.success().then_some(!out.stdout.is_empty())
+}
+
+/// Git metadata at or below the directory `rel` of `worktree`, in the forms
+/// the worktree's own index says nothing about ([`tracks_files_under`]
+/// answers "nothing tracked" for every one of them, #17654):
+///
+/// - an entry named `.git`: a directory (an ordinary checkout), a file (a
+///   linked worktree or submodule checkout, whose uncommitted edits sit
+///   beside it), or anything else by that name;
+/// - a directory holding both `HEAD` and `objects`: a bare repository, or the
+///   Git directory of a checkout that lives somewhere else.
+///
+/// `Ok(Some(_))` names the first one met, as its worktree-relative directory
+/// and its form; `Ok(None)` means every directory was listed and none holds
+/// any. Names alone decide. Nothing is opened or validated, so a damaged
+/// repository counts, and so does one that is nobody's work (a dependency's
+/// fixture, a tool's cache clone, a leftover test fixture): nothing on disk
+/// tells those from a person's unpublished commits.
+///
+/// A symlink is never followed, since what is behind one is not removed with
+/// the directory. The walk sets no depth or entry bound of its own: the
+/// caller's size measurement already visits every entry of the same tree, and
+/// a bound would keep exactly the largest directories for good.
+///
+/// # Errors
+///
+/// The walk could not finish (a directory could not be listed, or an entry's
+/// type could not be read), so the directory is not proven free of a
+/// repository. Callers keep it.
+pub fn nested_repository(worktree: &Path, rel: &str) -> Result<Option<String>, String> {
+    let mut stack = vec![(worktree.join(rel), rel.to_string())];
+    while let Some((dir, rel)) = stack.pop() {
+        let unlisted = |e: std::io::Error| format!("cannot list {rel}: {e}");
+        let (mut head, mut objects) = (false, false);
+        let mut subdirs = Vec::new();
+        for entry in fs::read_dir(&dir).map_err(unlisted)? {
+            let entry = entry.map_err(unlisted)?;
+            let name = entry.file_name();
+            let child_rel = format!("{rel}/{}", name.to_string_lossy());
+            let file_type = entry
+                .file_type()
+                .map_err(|e| format!("cannot stat {child_rel}: {e}"))?;
+            if name == ".git" {
+                let form = if file_type.is_dir() {
+                    "directory"
+                } else if file_type.is_file() {
+                    "file"
+                } else {
+                    "entry"
+                };
+                return Ok(Some(format!("{rel} (`.git` {form})")));
+            }
+            head |= name == "HEAD";
+            objects |= name == "objects";
+            if file_type.is_dir() {
+                subdirs.push((entry.path(), child_rel));
+            }
+        }
+        if head && objects {
+            return Ok(Some(format!("{rel} (bare: `HEAD` and `objects`)")));
+        }
+        stack.extend(subdirs);
+    }
+    Ok(None)
 }
 
 /// The outermost proper ancestor directory of `path` (worktree-relative)
