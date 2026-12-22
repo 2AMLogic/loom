@@ -974,7 +974,26 @@ every span also names the endpoint: `github.route` (a template such as
 `/repos/{owner}/{repo}/pulls/{n}`, from the same finite table as gh-shim's
 `github.api.route`), `http.request.method`, and `github.command` (`pr view`
 for an agent front read), so `api.rest` and `agent_gh_front` spend can be
-ranked by route. Role steps emit a
+ranked by route. Since #17574 every span also carries `github.write_class`
+(`content_creating` for a comment, an issue, a PR or a review, a closing or
+reopening comment included; `other_write` for any other write; `read`), so
+content creation can be counted on its own. One creation is one
+`content_creating` span: when a facade invocation runs `gh` through the agent
+front, the front's nested span of that call is `other_write`, and a creation
+is never sampled out. A GraphQL mutation an agent sends itself is not counted.
+Count those spans and nothing else, front or no front
+(full rule in [`telemetry-schema.md`](telemetry-schema.md)):
+
+```sql
+SELECT toStartOfMinute(timestamp) AS minute, count() AS content_creations
+FROM signoz_traces.signoz_index_v3
+WHERE name = 'invoke github'
+  AND attributes_string['github.write_class'] = 'content_creating'
+  AND timestamp >= now() - INTERVAL 1 HOUR
+GROUP BY minute ORDER BY minute
+```
+
+Role steps emit a
 `pass.verdict` per artifact; Champion
 steps add `pass.verdict` rows with `mechanism=step:champion` (Judge steps and
 verdict-writing Judge ticks add `mechanism=step:judge`, #12362) and a

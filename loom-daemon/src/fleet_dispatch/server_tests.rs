@@ -1434,6 +1434,250 @@ fn the_hold_takes_the_configured_default_and_believes_a_report_without_a_row() {
     refused_write_held(&s, B, 7, 300);
 }
 
+// ---- the content-creation budget (#17578) -------------------------------
+
+/// A server past its grace window whose writer identity may spend 48 writes
+/// an hour, 12 at a time (a proposal leaves the lower 6).
+fn budgeted_server(node_name: &str, clock: &Arc<ManualClock>) -> Arc<Server<StaticIdentity>> {
+    let s = Arc::new(
+        Server::new(identity(node_name), clock.clone(), roster(), Policy::default(), "e".into())
+            .with_write_budget(super::super::write_budget::Rate::new(48)),
+    );
+    clock.set(100);
+    s
+}
+
+fn permit_body(host: &str, writer: &str, class: &str) -> Value {
+    json!({"host_id": host, "writer": writer, "class": class})
+}
+
+/// Ask `/v1/write-permit`; the parsed answer and the captain's span facts.
+fn ask_permit(s: &Server<StaticIdentity>, host: &str, writer: &str, class: &str) -> (Value, Call) {
+    let (reply, call) = s.handle(
+        host,
+        "/v1/write-permit",
+        permit_body(host, writer, class).to_string().as_bytes(),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(call.endpoint, "/v1/write-permit");
+    (serde_json::from_str(&reply.body).unwrap(), call)
+}
+
+/// A claim spends one of its writer identity's permits on its lease comment:
+/// the burst granted, the next claim is refused `write_queued` with the wait
+/// for a permit, and `next` stops offering the same way. The refusal is a
+/// free pass (counted, no forge call) and the refill serves the next claim.
+#[test]
+fn claims_spend_the_budget_and_queue_when_it_is_out() {
+    let clock = Arc::new(ManualClock::default());
+    let s = budgeted_server("node-a", &clock);
+    s.queue()
+        .refresh_repos([&next_snapshot("acme/w", &(1..=40).collect::<Vec<_>>())]);
+    for item in 1..=12u64 {
+        granted_id(&ask_claim(&s, if item % 2 == 0 { A } else { B }, item, "builder"));
+    }
+    let (reply, call) =
+        s.handle(A, "/v1/claim", claim_body(A, 13, "builder").to_string().as_bytes());
+    let refused: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(refused["granted"], json!(false), "{refused}");
+    assert_eq!(refused["reason"], json!("write_queued"));
+    assert_eq!(refused["retry_after_s"], json!(75), "one write's refill at 48 an hour");
+    assert_eq!(
+        (call.result, call.reason.as_deref(), call.retry_after_s),
+        ("refused", Some("write_queued"), Some(75))
+    );
+    // `next` offers nothing while the identity is out, and says why.
+    let (reply, call) =
+        s.handle(B, "/v1/next", next_body(B, 4, &["builder"]).to_string().as_bytes());
+    let next: Value = serde_json::from_str(&reply.body).unwrap();
+    assert!(offered(&next).is_empty(), "{next}");
+    assert_eq!(
+        (call.result, call.reason.as_deref(), call.retry_after_s),
+        ("ok", Some("write_queued"), Some(75))
+    );
+    let c = s.counters.lock().unwrap().clone();
+    assert_eq!(c.refusals.get(&("claim", "write_queued".to_string())), Some(&1));
+    // The hold stands open: it is the budget that refused, not GitHub.
+    assert_eq!(
+        s.write_gate
+            .lock()
+            .unwrap()
+            .level(clock.now(), "fleet-writer"),
+        0
+    );
+    // One permit refilled: granted, and `next` offers that one and stops.
+    clock.set(175);
+    granted_id(&ask_claim(&s, A, 13, "builder"));
+    clock.set(250);
+    let (reply, call) =
+        s.handle(B, "/v1/next", next_body(B, 4, &["builder"]).to_string().as_bytes());
+    let next: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(offered(&next).len(), 1, "{next}");
+    assert_eq!(call.result, "granted");
+    clock.set(250 + 150);
+    let (reply, call) =
+        s.handle(B, "/v1/next", next_body(B, 4, &["builder"]).to_string().as_bytes());
+    let next: Value = serde_json::from_str(&reply.body).unwrap();
+    // Two permits in hand: two offers, then the budget stops the round.
+    assert_eq!(offered(&next).len(), 2, "{next}");
+    assert_eq!((call.result, call.reason.as_deref()), ("granted", Some("write_queued")));
+}
+
+/// `/v1/write-permit` is one gate with the claim's lease comment: the hold
+/// comes first and answers `write_held`, then the budget answers
+/// `write_queued`, and a grant past the hold's time is the one probe,
+/// answered by `/v1/release` with its `permit_id`.
+#[tokio::test]
+async fn a_permit_passes_the_hold_then_the_budget_and_may_be_the_probe() {
+    use super::super::write_budget::DEFAULT_WRITER;
+    let clock = Arc::new(ManualClock::default());
+    let s = budgeted_server("node-a", &clock);
+    // The claims of the fleet spent the identity's burst: a direct verdict
+    // queues behind them, with the wait.
+    for item in 1..=12u64 {
+        granted_id(&ask_claim(&s, A, item, "builder"));
+    }
+    let (queued, call) = ask_permit(&s, B, DEFAULT_WRITER, "verdict");
+    assert_eq!(
+        queued,
+        json!({"server_epoch": "e", "granted": false, "reason": "write_queued",
+                              "retry_after_s": 75})
+    );
+    assert_eq!((call.result, call.retry_after_s), ("refused", Some(75)));
+    // Naming the App another way opens no fresh bucket.
+    let (queued, _) = ask_permit(&s, B, "app-2", "verdict");
+    assert_eq!(queued["reason"], json!("write_queued"), "{queued}");
+    // A claim's grant is refused: GitHub blocked its lease comment, so the
+    // hold stands, and the gate answers `write_held` before any budget.
+    let a = granted_id(&ask_claim(&s, A, 1, "builder"));
+    let _ = s.handle(A, "/v1/refuse", blocked_refusal(A, &a, Some(60)).to_string().as_bytes());
+    let (held, call) = ask_permit(&s, B, "app-2", "verdict");
+    assert_eq!(held["reason"], json!("write_held"));
+    assert_eq!(held["retry_after_s"], json!(60));
+    assert_eq!((call.result, call.reason.as_deref()), ("refused", Some("write_held")));
+    let c = s.counters.lock().unwrap().clone();
+    assert_eq!(c.refusals.get(&("permit", "write_queued".to_string())), Some(&2));
+    assert_eq!(c.refusals.get(&("permit", "write_held".to_string())), Some(&1));
+    // The hold's time passed and a permit refilled: the next write, a direct
+    // one, is the probe.
+    clock.set(175);
+    let (probe, call) = ask_permit(&s, B, "app-2", "verdict");
+    assert_eq!(probe["granted"], json!(true));
+    let permit_id = probe["permit_id"].as_str().unwrap().to_string();
+    assert!(permit_id.starts_with("write-"), "{probe}");
+    assert_eq!(call.assignment_id.as_deref(), Some(permit_id.as_str()));
+    refused_write_held(&s, A, 13, write_hold::PROBE_WAIT_S);
+    let (held, _) = ask_permit(&s, A, "app-2", "verdict");
+    assert_eq!(held["reason"], json!("write_held"));
+    // The probe's write landed: its caller says so by the permit id, and
+    // the hold lifts for everyone.
+    let release = json!({"host_id": B, "assignment_id": permit_id, "outcome": "success"});
+    let (reply, _) = s.handle(B, "/v1/release", release.to_string().as_bytes());
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["known"], json!(false));
+    // One permit refilled for the fleet's writer: the claim goes through.
+    clock.set(250);
+    granted_id(&ask_claim(&s, A, 13, "builder"));
+    clock.set(325);
+    // Identity is the roster's (loopback is node-a), and the writer is a
+    // bounded token.
+    let addr = listen(Arc::clone(&s)).await;
+    let (status, body) = post(addr, "/v1/write-permit", &permit_body(A, "app-2", "verdict")).await;
+    assert_eq!((status, &body["granted"]), (200, &json!(true)), "{body}");
+    let (status, body) = post(addr, "/v1/write-permit", &permit_body(B, "app-2", "verdict")).await;
+    assert_eq!(status, 403, "host_id is not the caller's: {body}");
+    let (status, _) = post(addr, "/v1/write-permit", &permit_body(A, "", "verdict")).await;
+    assert_eq!(status, 400);
+    let (status, _) = post(addr, "/v1/write-permit", &permit_body(A, "app 2", "verdict")).await;
+    assert_eq!(status, 400);
+    let (status, _) = post(addr, "/v1/write-permit", &permit_body(A, "app-2", "letter")).await;
+    assert_eq!(status, 400);
+}
+
+/// The last permit pays for one offer, even with more repos to offer from in
+/// the same round.
+#[test]
+fn next_offers_no_row_the_budget_did_not_pay_for() {
+    let clock = Arc::new(ManualClock::default());
+    let s = budgeted_server("node-a", &clock);
+    for _ in 0..11 {
+        ask_permit(&s, A, "app-1", "verdict");
+    }
+    let (w, x) = (next_snapshot("acme/w", &[1]), next_snapshot("acme/x", &[10]));
+    s.queue().refresh_repos([&w, &x]);
+    let (reply, call) =
+        s.handle(B, "/v1/next", next_body(B, 2, &["builder"]).to_string().as_bytes());
+    let next: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(offered(&next), [("acme/w".into(), 1)]);
+    assert_eq!(call.reason.as_deref(), Some("write_queued"));
+    // The unpaid item has no row: it is offered once a permit refills.
+    clock.set(175);
+    assert_eq!(offered(&ask_next(&s, A, 2, &["builder"])), [("acme/x".into(), 10)]);
+}
+
+/// An ordinary (non-probe) grant GitHub blocked arms the fleet-wide hold for
+/// every host.
+#[test]
+fn a_blocked_ordinary_permit_arms_the_hold() {
+    let clock = Arc::new(ManualClock::default());
+    let s = budgeted_server("node-a", &clock);
+    let (granted, _) = ask_permit(&s, A, "app-1", "verdict");
+    let id = granted["permit_id"].as_str().unwrap();
+    let _ = s.handle(A, "/v1/refuse", blocked_refusal(A, id, Some(60)).to_string().as_bytes());
+    let (held, _) = ask_permit(&s, B, "fleet-writer", "verdict");
+    assert_eq!(held["reason"], json!("write_held"), "{held}");
+}
+
+/// Under contention a proposal queues while a verdict on the same identity
+/// is granted: the proposal may spend only the upper half of the burst.
+#[test]
+fn a_proposal_permits_waits_while_a_verdict_is_granted() {
+    let clock = Arc::new(ManualClock::default());
+    let s = budgeted_server("node-a", &clock);
+    for _ in 0..6 {
+        let (granted, _) = ask_permit(&s, A, "app-1", "verdict");
+        assert_eq!(granted["granted"], json!(true));
+    }
+    let (proposal, call) = ask_permit(&s, A, "app-1", "proposal");
+    assert_eq!(proposal["reason"], json!("write_queued"), "{proposal}");
+    assert_eq!(call.retry_after_s, Some(75));
+    let (verdict, _) = ask_permit(&s, A, "app-1", "verdict");
+    assert_eq!(verdict["granted"], json!(true), "{verdict}");
+}
+
+/// A reload of the fleet store applies its rate from now: the captain's
+/// buckets refill at it, keeping what they hold.
+#[test]
+fn a_roster_reload_sets_the_budget_rate() {
+    let clock = Arc::new(ManualClock::default());
+    let s = budgeted_server("node-a", &clock);
+    let host = |node: &str, fleet_mode: bool| RosterHost {
+        tailnet_node: Some(node.to_string()),
+        fleet_mode,
+    };
+    let slower = Roster::with_write_budget(
+        BTreeMap::from([
+            (A.to_string(), host("node-a", true)),
+            (B.to_string(), host("node-b", true)),
+        ]),
+        super::super::write_budget::Rate::new(24),
+    );
+    s.set_roster(slower);
+    let mut gate = s.write_gate.lock().unwrap();
+    assert_eq!(gate.level(clock.now(), "fleet-writer"), 12, "a bucket of 12 at 24 an hour");
+    gate.set_rate(clock.now(), super::super::write_budget::Rate::new(400));
+    assert_eq!(gate.level(clock.now(), "fleet-writer"), 12);
+    drop(gate);
+    for item in 1..=12u64 {
+        granted_id(&ask_claim(&s, A, item, "builder"));
+    }
+    let (reply, _) = s.handle(A, "/v1/claim", claim_body(A, 13, "builder").to_string().as_bytes());
+    let refused: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(
+        (refused["reason"].clone(), refused["retry_after_s"].clone()),
+        (json!("write_queued"), json!(9))
+    );
+}
+
 /// Identity is the same `whois` as for claims, and the holder id is bounded.
 #[tokio::test]
 async fn filing_calls_need_a_roster_host_and_a_bounded_holder() {
@@ -2936,4 +3180,384 @@ fn a_restarted_captain_starts_the_exchange_empty() {
     assert!(read(&second, B).is_empty());
     assert_eq!(report(&second, A, &[failure]), (1, 0));
     assert_eq!(read(&second, B).len(), 1);
+}
+
+/// The captain's maintenance sweep runs the store's burst calendar (#17559):
+/// a server built with a scheduler starts the occurrence that has fallen
+/// due, with no request served and no operator command.
+#[tokio::test]
+async fn maintenance_sweeps_the_burst_calendar() {
+    use crate::fleet_burst::scheduler::{Scheduler, StaticDefinition};
+    use crate::fleet_burst::{Defined, Event, Ledger};
+    use crate::fleet_captain::resolve_gate;
+    use crate::fleet_store::{burst, compiled};
+
+    let tmp = tempfile::tempdir().unwrap();
+    // Start this hour, so the window remains open across midnight.
+    let hour = chrono::Utc::now();
+    let today = hour.date_naive();
+    let mut doc = crate::fleet_store::test_support::sample_compiled();
+    doc["burst"] = json!({
+        "overlay": {},
+        "default_hours": 1,
+        "max_hours": 2,
+        "schedule": {"weekly": format!("{} {}", burst::day_name(chrono::Datelike::weekday(&today)), hour.format("%H:00")), "hours": 2}
+    });
+    let doc = compiled::parse(&doc.to_string()).unwrap();
+    let scheduler = Scheduler::new(
+        resolve_gate(Some("node-a"), "node-a"),
+        Ledger::new(tmp.path().join("fleet-burst")),
+        Arc::new(StaticDefinition(Defined::Yes(burst::from_compiled(&doc).unwrap().unwrap()))),
+        None,
+    );
+    scheduler.reload();
+    let s = Arc::new(
+        Server::new(
+            identity("node-a"),
+            Arc::new(ManualClock::default()),
+            roster(),
+            Policy::default(),
+            "epoch-test".into(),
+        )
+        .with_burst_scheduler(scheduler),
+    );
+    assert!(s.has_burst_scheduler());
+    let maintenance = spawn_maintenance(
+        Arc::clone(&s),
+        Arc::new(super::super::roster::StaticRoster(roster())),
+        Options {
+            sweep_interval: Duration::from_millis(25),
+            ..Options::default()
+        },
+    );
+    let ledger = Ledger::new(tmp.path().join("fleet-burst"));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !ledger
+            .history()
+            .is_ok_and(|h| h.iter().any(|r| r.event == Event::Started))
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the sweep starts the due occurrence");
+    maintenance.abort();
+    let _ = maintenance.await;
+    let started = ledger.history().unwrap().remove(0);
+    assert_eq!(started.event, Event::Started);
+    assert_eq!(
+        started.occurrence.as_deref(),
+        Some(
+            today
+                .and_hms_opt(chrono::Timelike::hour(&hour), 0, 0)
+                .unwrap()
+                .and_utc()
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                .as_str()
+        )
+    );
+    assert!(chrono::Utc::now() < started.until.unwrap());
+    assert_eq!((started.by.as_str(), started.source.as_str()), ("captain", "schedule"));
+}
+
+/// A store a test changes while the captain runs, counting its reads.
+struct CountedStore {
+    defined: Mutex<crate::fleet_burst::Defined>,
+    loads: std::sync::atomic::AtomicUsize,
+}
+
+impl CountedStore {
+    fn new(defined: crate::fleet_burst::Defined) -> Arc<Self> {
+        Arc::new(Self {
+            defined: Mutex::new(defined),
+            loads: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn set(&self, defined: crate::fleet_burst::Defined) {
+        *self.defined.lock().unwrap() = defined;
+    }
+
+    fn loads(&self) -> usize {
+        self.loads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Wait until `more` reads have completed after this call, so the last
+    /// [`CountedStore::set`] has reached the scheduler.
+    async fn reloaded(&self, more: usize) {
+        let target = self.loads() + more;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.loads() < target {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the running captain must keep re-reading the burst definition");
+        // A completed `load` is stored by the same blocking task right after.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+impl crate::fleet_burst::scheduler::DefinitionSource for CountedStore {
+    fn load(&self) -> crate::fleet_burst::Defined {
+        self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.defined.lock().unwrap().clone()
+    }
+}
+
+/// The store's burst block for a `tue 02:00` calendar `schedule` (`None`: a
+/// manual-only block), through the production reader.
+fn burst_store(schedule: Option<Value>) -> crate::fleet_burst::Defined {
+    let mut doc = crate::fleet_store::test_support::sample_compiled();
+    doc["burst"] = json!({"overlay": {}, "default_hours": 1, "max_hours": 4});
+    if let Some(schedule) = schedule {
+        doc["burst"]["schedule"] = schedule;
+    }
+    let doc = crate::fleet_store::compiled::parse(&doc.to_string()).unwrap();
+    crate::fleet_burst::Defined::Yes(
+        crate::fleet_store::burst::from_compiled(&doc)
+            .unwrap()
+            .unwrap(),
+    )
+}
+
+/// A captain over a fresh ledger whose store is `store`, read once at start
+/// as `fleet-dispatch serve` does, and its maintenance loop: sweeps every
+/// 10 ms, reloads every 20 ms.
+fn burst_captain(tmp: &std::path::Path, store: &Arc<CountedStore>) -> tokio::task::JoinHandle<()> {
+    use crate::fleet_burst::{scheduler::Scheduler, Ledger};
+    let scheduler = Scheduler::new(
+        crate::fleet_captain::resolve_gate(Some("node-a"), "node-a"),
+        Ledger::new(tmp.join("fleet-burst")),
+        Arc::clone(store) as Arc<dyn crate::fleet_burst::scheduler::DefinitionSource>,
+        None,
+    );
+    scheduler.reload();
+    let s = Arc::new(
+        Server::new(
+            identity("node-a"),
+            Arc::new(ManualClock::default()),
+            roster(),
+            Policy::default(),
+            "epoch-test".into(),
+        )
+        .with_burst_scheduler(scheduler),
+    );
+    spawn_maintenance(
+        s,
+        Arc::new(super::super::roster::StaticRoster(roster())),
+        Options {
+            sweep_interval: Duration::from_millis(10),
+            roster_reload: Duration::from_millis(20),
+            ..Options::default()
+        },
+    )
+}
+
+/// Tuesday 2026-12-22 at `hh:mm` UTC, as the pinned wall clock's seconds.
+fn tuesday_at(hours: i64, minutes: i64) -> u64 {
+    u64::try_from(
+        chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 12, 22, 0, 0, 0)
+            .unwrap()
+            .timestamp()
+            + hours * 3600
+            + minutes * 60,
+    )
+    .unwrap()
+}
+
+/// The burst events the ledger under `tmp` holds.
+fn burst_events(tmp: &std::path::Path) -> Vec<crate::fleet_burst::Event> {
+    crate::fleet_burst::Ledger::new(tmp.join("fleet-burst"))
+        .history()
+        .unwrap_or_default()
+        .iter()
+        .map(|r| r.event)
+        .collect()
+}
+
+/// #17559 review: the running captain re-reads the burst definition on every
+/// reload tick, not once. A calendar added to the store after start reaches
+/// the sweep and starts its occurrence.
+#[tokio::test]
+async fn the_running_captain_rereads_the_burst_definition_on_every_reload() {
+    use crate::fleet_burst::Event;
+    let pin = crate::api_keys_pool::bad_marks::test_clock::pin(tuesday_at(1, 0));
+    let tmp = tempfile::tempdir().unwrap();
+    let store = CountedStore::new(burst_store(None));
+    let maintenance = burst_captain(tmp.path(), &store);
+    // Many reload ticks, many reads (one at start, then one per tick).
+    store.reloaded(8).await;
+    assert!(store.loads() >= 9, "{} reads", store.loads());
+    // The operator adds a calendar; the next reload carries it to the sweep.
+    store.set(burst_store(Some(json!({"weekly": "tue 02:00", "hours": 1}))));
+    store.reloaded(2).await;
+    pin.set(tuesday_at(2, 10));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !burst_events(tmp.path()).contains(&Event::Started) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the added calendar starts its occurrence");
+    maintenance.abort();
+    let _ = maintenance.await;
+}
+
+/// #17559 review: a calendar removed from the store, made malformed, or
+/// unreadable while the captain runs starts nothing from the next reload on
+/// (fail closed), though it was valid when the captain started.
+#[tokio::test]
+async fn a_calendar_removed_or_broken_mid_run_starts_nothing() {
+    use crate::fleet_burst::{Defined, Event};
+    for unusable in [
+        burst_store(None),
+        Defined::No,
+        Defined::Invalid("`burst.schedule.weekly` is missing".into()),
+        Defined::Unreadable("cannot read the fleet store: no cache".into()),
+    ] {
+        let pin = crate::api_keys_pool::bad_marks::test_clock::pin(tuesday_at(1, 0));
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            CountedStore::new(burst_store(Some(json!({"weekly": "tue 02:00", "hours": 1}))));
+        let maintenance = burst_captain(tmp.path(), &store);
+        // Running on the calendar it read at start; before the occurrence
+        // only last week's missed window is decided.
+        store.reloaded(2).await;
+        assert!(!burst_events(tmp.path()).contains(&Event::Started));
+        store.set(unusable.clone());
+        store.reloaded(2).await;
+        // The occurrence falls due; many sweeps pass.
+        pin.set(tuesday_at(2, 10));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        maintenance.abort();
+        let _ = maintenance.await;
+        assert!(
+            !burst_events(tmp.path()).contains(&Event::Started),
+            "{unusable:?} must start nothing: {:?}",
+            burst_events(tmp.path())
+        );
+    }
+}
+
+/// #17558: every answer says whether a burst is running on the captain. Two
+/// workers both hear of one by their next heartbeat — neither has a claim
+/// for any target — and both hear of its end by the next one; a claim and a
+/// work request say it too; and a captain built without a publisher, or with
+/// none running, omits the field, which is the shape an older captain gave.
+#[tokio::test]
+async fn every_answer_carries_the_captains_burst_state() {
+    use crate::fleet_burst::publish::Publisher;
+    use crate::fleet_burst::{Event, Ledger, Request};
+    use crate::fleet_store::burst::Definition;
+    use crate::fleet_store::fetch::{self as store_fetch, Policy as StorePolicy};
+    use crate::fleet_store::test_support::{location, sample_compiled, FakeForge};
+    use crate::fleet_store::FLEET_JSON_PATH;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut doc = sample_compiled();
+    doc["burst"] = json!({"overlay": {"autonomous": {"modelFallback": {"enabled": true}}},
+        "default_hours": 1, "max_hours": 4});
+    let files = std::collections::BTreeMap::from([(
+        FLEET_JSON_PATH.to_string(),
+        serde_json::to_string_pretty(&doc).unwrap(),
+    )]);
+    let forge = FakeForge::new(files);
+    let cache = tmp.path().join("cache");
+    store_fetch::load(&forge, &cache, &location(), StorePolicy::AllowStale, Utc::now()).unwrap();
+    let ledger =
+        Ledger::new(crate::fleet_burst::ledger_dir(&tmp.path().join("loom"), &location()).unwrap());
+    let publisher = Arc::new(Publisher::new(ledger.clone(), cache, location()));
+
+    let clock = Arc::new(ManualClock::default());
+    let s = Arc::new(
+        Server::new(
+            identity("node-a"),
+            clock.clone() as Arc<dyn Clock>,
+            roster(),
+            Policy::default(),
+            "epoch-test".into(),
+        )
+        .with_burst({
+            let publisher = Arc::clone(&publisher);
+            Arc::new(move || publisher.current(chrono::Utc::now()))
+        }),
+    );
+    clock.set(91);
+    let addr = listen(Arc::clone(&s)).await;
+
+    // Loopback resolves to node-a, so B's calls go through the table as it
+    // would answer B over HTTP.
+    let heartbeat = |s: &Arc<Server<StaticIdentity>>, host: &str| {
+        let (reply, _) =
+            s.handle(host, "/v1/heartbeat", hb_body(host, json!([]), 4).to_string().as_bytes());
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        serde_json::from_str::<Value>(&reply.body).unwrap()
+    };
+
+    // Nothing running: the field is absent, as an older captain's answer.
+    for host in [A, B] {
+        let hb = heartbeat(&s, host);
+        assert!(hb.get("burst").is_none(), "{hb}");
+    }
+
+    let request = Request::new("alice", "manual", "use the weekly quota").unwrap();
+    let started = Utc::now();
+    let decision = ledger
+        .on(
+            &Definition {
+                overlay: json!({}),
+                default_length: chrono::Duration::hours(1),
+                max_length: chrono::Duration::hours(4),
+                schedule: None,
+            },
+            &request,
+            None,
+            started,
+        )
+        .unwrap();
+    let interval = decision.status.interval.unwrap();
+    let expected = json!({
+        "interval": interval.id,
+        "until": interval.until,
+        "overlay": {"autonomous": {"modelFallback": {"enabled": true}}}
+    });
+
+    // Both workers learn of it by their next heartbeat, and it rides a claim
+    // and a work request too.
+    for host in [A, B] {
+        let hb = heartbeat(&s, host);
+        assert_eq!(hb["burst"], expected, "{host}");
+    }
+    let (status, grant) = post(addr, "/v1/claim", &claim_body(A, 7, "builder")).await;
+    assert_eq!(status, 200);
+    assert_eq!(grant["granted"], json!(true));
+    assert_eq!(grant["burst"], expected);
+    let (reply, _) = s.handle(B, "/v1/claim", claim_body(B, 7, "builder").to_string().as_bytes());
+    assert_eq!(reply.status, 200);
+    let refused: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(refused["granted"], json!(false));
+    assert_eq!(refused["burst"], expected, "a refusal is an answer too");
+    let next = ask_next(&s, B, 1, &["builder"]);
+    assert_eq!(next["assignments"], json!([]));
+    assert_eq!(next["burst"], expected);
+
+    // A manual stop: both are back to baseline by their next heartbeat.
+    ledger.off(&request, started).unwrap();
+    assert_eq!(ledger.history().unwrap().last().unwrap().event, Event::Stopped);
+    for host in [A, B] {
+        let hb = heartbeat(&s, host);
+        assert!(hb.get("burst").is_none(), "{host}: {hb}");
+    }
+    let (_, grant) = post(addr, "/v1/claim", &claim_body(A, 8, "builder")).await;
+    assert!(grant.get("burst").is_none(), "{grant}");
+}
+
+/// A captain built without a burst publisher never says there is one.
+#[tokio::test]
+async fn a_captain_without_a_publisher_omits_the_burst() {
+    let addr = listen(open_server("node-a")).await;
+    let (status, hb) = post(addr, "/v1/heartbeat", &hb_body(A, json!([]), 4)).await;
+    assert_eq!(status, 200);
+    assert_eq!(hb, json!({"server_epoch": "epoch-test", "grace": false}));
 }

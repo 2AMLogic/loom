@@ -277,6 +277,15 @@ impl Counters {
             .or_default() += 1;
     }
 
+    /// Count a `write-permit` call the gate refused (#17578), under its own
+    /// kind: `write_held` or `write_queued`.
+    pub fn permit_refused(&mut self, reason: RefusalReason) {
+        *self
+            .refusals
+            .entry(("permit", reason.as_str().to_string()))
+            .or_default() += 1;
+    }
+
     /// Count a `refuse` call's token: one of [`REFUSE_REASONS`], or `other`.
     /// The token is worker-supplied, so it is never a label as sent.
     pub fn refused(&mut self, reason: &str) {

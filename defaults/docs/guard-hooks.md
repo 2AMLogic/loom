@@ -3129,6 +3129,8 @@ Never the command, a path or a reason text. Outside a traced execution the hook 
 
 Turn it off with `guards.rustShadow: false` (`.loom-project/project.json`, else `.loom/config.json`; read by the binary) or `LOOM_GUARD_RUST_SHADOW=0` (`0|false|no|off`; checked by the hook, which then spawns nothing). Default **on**. Without `--shadow`, `loom-daemon guard bash` is the enforcing hook contract (nothing on allow, the decision JSON on ask/deny, exit 0); nothing wires it as a hook yet.
 
+To read the two records — the four switch-over gates of [#17242](https://github.com/2AMLogic/loom/issues/17242) and the per-rule weekly review — use the saved query `defaults/observability/signoz/guard-soak.sql` in the Loom repository, documented in [the SigNoz README](https://github.com/2AMLogic/loom/blob/main/defaults/observability/signoz/README.md). Its header states what a hand-written query gets wrong: the false-deny gate is on the decision Rust **enforces** (`loom.guard.verdict`), while agreement and the missed-catastrophic gate are on the **effective** decision (enforced, else `loom.guard.would`), and the two spans join on the execution and the command hash, never on rule.
+
 ### Autonomous Guard Defaults + Standing Per-Trigger Review Policy (#3898)
 
 A headless sweep runs under `--dangerously-skip-permissions`, where the guard `PreToolUse` hooks **fire** but an **ASK decision has no human to answer it — so it blocks**, functionally a silent deny. Every guard ASK therefore stalls autonomous work. To converge the guard toward *dangerous-only* without ever weakening a genuine safety rule, autonomous mode combines two guard defaults with a standing feedback loop.

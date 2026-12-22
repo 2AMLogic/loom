@@ -25,13 +25,21 @@
 //! takes a new epoch and a grace window. [`spawn_maintenance`] expires rows
 //! and flushes counters on [`Options::sweep_interval`], and reloads the
 //! roster from its [`RosterSource`] on [`Options::roster_reload`], keeping the
-//! last good roster when a reload fails.
+//! last good roster when a reload fails. A captain built with a burst
+//! scheduler ([`Server::with_burst_scheduler`], #17559) also runs the store's
+//! burst calendar on each sweep, and re-reads its definition on each reload.
 //!
 //! The fleet-wide write hold ([`super::write_hold`], #17575) is soft state
 //! too, beside the table: a `refuse` whose token is `content_creation_blocked`
 //! arms it, and while it stands every `claim` is refused `write_held` and
 //! `next` answers empty — until its time passes, one claim goes through as
 //! the probe, and that probe's `refuse` or `release` ends it.
+//!
+//! The content-creation budget ([`super::write_budget`], #17578) sits behind
+//! the same gate ([`super::write_gate`]): every claim spends one of its
+//! writer identity's permits on its lease comment, and is refused
+//! `write_queued` with `retry_after_s` when none is free; a direct write
+//! asks for its own on `/v1/write-permit`.
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -48,18 +56,20 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
 use crate::discovery::mirror::TickWorklist;
+use crate::fleet_burst::scheduler::Scheduler;
 
 use super::filing_slot::{ExpiredFiling, FilingSlot, LockDecision, UnlockOutcome};
 use super::identity::{Identity, IdentityError};
 use super::key_marks::Exchange;
 use super::proto::{
-    AckResponse, Assignment, ClaimRequest, ClaimResponse, ErrorResponse, FilingLockRequest,
-    FilingLockResponse, FilingUnlockRequest, HeartbeatRequest, HeartbeatResponse,
-    KeyMarksReadRequest, KeyMarksReadResponse, KeyMarksRequest, KeyMarksResponse, NextRequest,
-    NextResponse, ParkEndedRequest, RefusalReason, RefuseRequest, ReleaseRequest,
-    TokensRefreshRequest, TokensRefreshResponse, CLAIM_PATH, FILING_LOCK_PATH, FILING_UNLOCK_PATH,
-    HEARTBEAT_PATH, KEY_MARKS_PATH, KEY_MARKS_READ_PATH, MAX_HOLDER_LEN, NEXT_PATH,
-    PARK_ENDED_PATH, PATHS, REFUSE_PATH, RELEASE_PATH, TOKENS_REFRESH_PATH,
+    AckResponse, Assignment, BurstState, ClaimRequest, ClaimResponse, ErrorResponse,
+    FilingLockRequest, FilingLockResponse, FilingUnlockRequest, HeartbeatRequest,
+    HeartbeatResponse, KeyMarksReadRequest, KeyMarksReadResponse, KeyMarksRequest,
+    KeyMarksResponse, NextRequest, NextResponse, ParkEndedRequest, RefusalReason, RefuseRequest,
+    ReleaseRequest, TokensRefreshRequest, TokensRefreshResponse, WritePermitRequest,
+    WritePermitResponse, CLAIM_PATH, FILING_LOCK_PATH, FILING_UNLOCK_PATH, HEARTBEAT_PATH,
+    KEY_MARKS_PATH, KEY_MARKS_READ_PATH, MAX_HOLDER_LEN, NEXT_PATH, PARK_ENDED_PATH, PATHS,
+    REFUSE_PATH, RELEASE_PATH, TOKENS_REFRESH_PATH, WRITE_PERMIT_PATH,
 };
 use super::queue::{Queue, DEFAULT_REFRESH_SECS};
 use super::roster::{Roster, RosterSource};
@@ -67,7 +77,9 @@ use super::table::{
     ClaimDecision, ExpiredAssignment, Inputs, Mono, Policy, RefuseOutcome, RowState, Table,
 };
 use super::telemetry::{self, Call, Counters, HoldFacts};
-use super::write_hold::{self, WriteHold};
+use super::write_budget::{self, check_writer, Class, Decision, Rate};
+use super::write_gate::{Permit, WriteGate};
+use super::write_hold;
 use crate::step_role::StepRole;
 use crate::telemetry::ops::MetricPoint;
 use crate::tokens_pool::health::{CodexAccountHold, CodexQuotaRelease};
@@ -91,6 +103,17 @@ fn wall_epoch_now() -> u64 {
         return pinned;
     }
     u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0)
+}
+
+/// Wall-clock now, the burst calendar's domain (#17559). A test pins it
+/// through the same per-thread clock as [`wall_epoch_now`].
+fn wall_now() -> DateTime<Utc> {
+    #[cfg(test)]
+    if let Some(pinned) = crate::api_keys_pool::bad_marks::test_clock::pinned() {
+        return DateTime::from_timestamp(i64::try_from(pinned).unwrap_or(i64::MAX), 0)
+            .unwrap_or_default();
+    }
+    Utc::now()
 }
 
 /// Default TCP port of `loom-daemon fleet-dispatch serve`.
@@ -207,11 +230,25 @@ pub struct Server<I: Identity> {
     /// pool (#16596). `None` on a server built without one: no account can
     /// be confirmed, so every key-mark report is refused (fail closed).
     account_registry: Option<AccountRegistry>,
-    /// The fleet-wide hold on content-creating writes (#17575): armed by the
-    /// first host GitHub's content-creation block refuses, gating every
-    /// claim until one probe write lands. Soft state like the rest.
-    write_hold: Mutex<WriteHold>,
+    /// The captain's burst state for this fleet (#17558), read on each
+    /// heartbeat, work request and claim: the running interval and the
+    /// store's overlay, or `None` with none running. `None` on a server built
+    /// without one: every answer omits the field, so a crew daemon keeps its
+    /// baseline configuration.
+    burst_source: Option<BurstSource>,
+    /// The store's burst calendar, run on each sweep (#17559). `None` on a
+    /// server built without one (every non-captain host): no scheduled burst
+    /// is ever started from it.
+    burst: Option<Arc<Scheduler>>,
+    /// The one gate a content-creating permit passes (#17578): the fleet-wide
+    /// hold on a content-creation block (#17575), then the writer identity's
+    /// budget. Soft state like the rest.
+    write_gate: Mutex<WriteGate>,
 }
+
+/// Reads the captain's burst state, now: the captain's ledger and the store's
+/// cached definition behind one call.
+type BurstSource = Arc<dyn Fn() -> Option<BurstState> + Send + Sync>;
 
 /// Answers whether a pool account is registered, from names alone.
 type AccountRegistry = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
@@ -245,6 +282,7 @@ impl<I: Identity> Server<I> {
         epoch: String,
     ) -> Self {
         let table = Table::new(epoch.clone(), policy, clock.now(), roster.fleet_mode_hosts());
+        let write_budget = roster.write_budget();
         Self {
             identity,
             clock,
@@ -264,7 +302,59 @@ impl<I: Identity> Server<I> {
             token_refresh_slot: tokio::sync::Mutex::new(TokenRefreshSlot::default()),
             key_marks: Mutex::new(Exchange::new()),
             account_registry: None,
-            write_hold: Mutex::new(WriteHold::new(write_hold::DEFAULT_HOLD)),
+            burst: None,
+            burst_source: None,
+            write_gate: Mutex::new(WriteGate::new(write_hold::DEFAULT_HOLD, write_budget)),
+        }
+    }
+
+    /// Publish the captain's burst state (#17558) on the heartbeat, the work
+    /// request and the claim: `source` is asked on each, and what it returns
+    /// rides the answer as [`proto::burst`](super::proto::HeartbeatResponse::burst).
+    /// Read fresh, like [`Self::with_token_probe`]: a `burst on` or `off` on
+    /// this host reaches every worker by its next answer.
+    #[must_use]
+    pub fn with_burst(mut self, source: Arc<dyn Fn() -> Option<BurstState> + Send + Sync>) -> Self {
+        self.burst_source = Some(source);
+        self
+    }
+
+    /// The burst state this answer carries.
+    fn burst_state(&self) -> Option<BurstState> {
+        self.burst_source.as_ref().and_then(|source| source())
+    }
+
+    /// Run the store's burst calendar from this captain (#17559): each
+    /// maintenance sweep decides the occurrences that have fallen due.
+    /// Nothing is scheduled without one.
+    #[must_use]
+    pub fn with_burst_scheduler(mut self, scheduler: Scheduler) -> Self {
+        self.burst = Some(Arc::new(scheduler));
+        self
+    }
+
+    /// Whether a burst scheduler is attached.
+    #[must_use]
+    pub fn has_burst_scheduler(&self) -> bool {
+        self.burst.is_some()
+    }
+
+    /// One sweep of the burst calendar at `now`: a passed deadline is written
+    /// down, and each due occurrence is decided once. Every record it
+    /// appends is exported as a `loom.burst` span
+    /// ([`crate::fleet_burst::telemetry::emit`]).
+    pub fn schedule_bursts_at(&self, now: DateTime<Utc>) {
+        let Some(scheduler) = &self.burst else {
+            return;
+        };
+        crate::fleet_burst::telemetry::emit(&scheduler.tick(now));
+    }
+
+    /// Re-read the burst definition from the store. Blocking: the store reads
+    /// the forge.
+    pub fn reload_burst_definition(&self) {
+        if let Some(scheduler) = &self.burst {
+            scheduler.reload();
         }
     }
 
@@ -274,7 +364,23 @@ impl<I: Identity> Server<I> {
     /// `Retry-After`. Clamped to [`write_hold::MAX_HOLD`].
     #[must_use]
     pub fn with_write_hold(mut self, default_hold: Duration) -> Self {
-        self.write_hold = Mutex::new(WriteHold::new(default_hold));
+        self.write_gate
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_default_hold(default_hold);
+        self
+    }
+
+    /// The content-creation budget's rate (#17578): writes an hour the
+    /// captain grants per writer identity. Served from the roster's, which is
+    /// the fleet store's `fleetDispatch.writeBudgetPerHour`; this is for a
+    /// server built without one.
+    #[must_use]
+    pub fn with_write_budget(mut self, rate: Rate) -> Self {
+        self.write_gate
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_rate(self.clock.now(), rate);
         self
     }
 
@@ -569,9 +675,19 @@ impl<I: Identity> Server<I> {
         &self.epoch
     }
 
-    /// Replace the roster (a reload).
+    /// Replace the roster (a reload), and apply the fleet store's
+    /// content-creation budget rate from now (#17578).
     pub fn set_roster(&self, roster: Roster) {
         let expected = roster.fleet_mode_hosts();
+        let (rate, warning) =
+            (roster.write_budget(), roster.write_budget_warning().map(str::to_string));
+        self.write_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_rate(self.clock.now(), rate);
+        if let Some(warning) = warning {
+            log::warn!("fleet-dispatch: {warning}");
+        }
         if let Ok(mut r) = self.roster.write() {
             *r = Arc::new(roster);
         }
@@ -641,7 +757,7 @@ impl<I: Identity> Server<I> {
         // #17575: a probe claim whose row expired answered like a release.
         let now = self.clock.now();
         let event = self
-            .write_hold
+            .write_gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .expired(now, row);
@@ -799,6 +915,7 @@ impl<I: Identity> Server<I> {
             PARK_ENDED_PATH => self.park_ended(host, body, &mut call),
             FILING_LOCK_PATH => self.filing_lock(host, body, &mut call),
             FILING_UNLOCK_PATH => self.filing_unlock(host, body, &mut call),
+            WRITE_PERMIT_PATH => self.write_permit(host, body, &mut call),
             TOKENS_REFRESH_PATH => Err(self
                 .error(404, "the tokens-refresh route is served async (Server::tokens_refresh)")),
             KEY_MARKS_PATH => self.key_marks_report(host, body),
@@ -837,6 +954,7 @@ impl<I: Identity> Server<I> {
             token_probe: self.token_probe_snapshot(),
             codex_holds,
             codex_releases,
+            burst: self.burst_state(),
         }))
     }
 
@@ -856,21 +974,31 @@ impl<I: Identity> Server<I> {
                     && row.state != RowState::Held
                     && row.step == req.step
             });
-            let mut hold = self
-                .write_hold
+            let mut gate = self
+                .write_gate
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (gate, lapsed) = hold.gate(now);
+            // #17578: the lease comment's permit passes the one gate — the
+            // hold, then the writer identity's budget — and is spent only
+            // once the table grants the claim.
+            let (permit, lapsed) = gate.permit(now, write_budget::DEFAULT_WRITER, Class::Verdict);
             hold_event = lapsed;
             if !renews_own {
-                if let write_hold::Gate::Held { retry_after_s }
-                | write_hold::Gate::Wait { retry_after_s } = gate
-                {
-                    counters.claim_refused(RefusalReason::WriteHeld);
-                    call.reason = Some(RefusalReason::WriteHeld.as_str().to_string());
+                let refused = match permit {
+                    Permit::Held { retry_after_s } => {
+                        Some((RefusalReason::WriteHeld, retry_after_s))
+                    }
+                    Permit::Queued { retry_after_s } => {
+                        Some((RefusalReason::WriteQueued, retry_after_s))
+                    }
+                    Permit::Open | Permit::Probe => None,
+                };
+                if let Some((reason, retry_after_s)) = refused {
+                    counters.claim_refused(reason);
+                    call.reason = Some(reason.as_str().to_string());
                     call.retry_after_s = Some(retry_after_s);
                     return ClaimDecision::Refused {
-                        reason: RefusalReason::WriteHeld,
+                        reason,
                         held_by: None,
                         holder_assignment_id: None,
                         retry_after_s,
@@ -907,13 +1035,16 @@ impl<I: Identity> Server<I> {
             if step_is_merge(&req.step) {
                 call.merge_slot_holder = Some(slot_holder(t, &req.repo));
             }
-            // The claim the gate offered as the probe, once granted: every
-            // other claim now waits for its lease comment's answer.
+            // A granted claim spends its lease comment's permit. The one the
+            // gate offered as the probe, once granted: every other claim now
+            // waits for its lease comment's answer.
             if !renews_own {
-                if let (write_hold::Gate::Probe, ClaimDecision::Granted { assignment_id, .. }) =
-                    (&gate, &d)
-                {
-                    hold_event = Some(hold.probe_started(now, host, assignment_id));
+                if let ClaimDecision::Granted { assignment_id, .. } = &d {
+                    let spent = gate.take(now, write_budget::DEFAULT_WRITER, Class::Verdict);
+                    debug_assert!(matches!(spent, Decision::Granted));
+                    if permit == Permit::Probe {
+                        hold_event = Some(gate.probe_started(now, host, assignment_id));
+                    }
                 }
             }
             d
@@ -921,6 +1052,7 @@ impl<I: Identity> Server<I> {
         if let Some(event) = hold_event {
             self.report_write_hold(&event);
         }
+        let burst = self.burst_state();
         let response = match decision {
             ClaimDecision::Granted {
                 assignment_id,
@@ -932,6 +1064,7 @@ impl<I: Identity> Server<I> {
                 call.assignment_id = Some(assignment_id.clone());
                 ClaimResponse::granted(&self.epoch, assignment_id, ttl_s)
                     .with_lineage(lineage.as_ref())
+                    .with_burst(burst)
             }
             ClaimDecision::Refused {
                 reason,
@@ -947,6 +1080,7 @@ impl<I: Identity> Server<I> {
                     call.reason = Some(reason.as_str().to_string());
                 }
                 ClaimResponse::refused(&self.epoch, reason, held_by, retry_after_s)
+                    .with_burst(burst)
             }
         };
         Ok(self.ok(&response))
@@ -959,7 +1093,9 @@ impl<I: Identity> Server<I> {
     /// is skipped; the grace window answers empty. An empty list is an
     /// answer, never an error. The fleet-wide write hold (#17575) answers
     /// empty while it stands or a probe is in flight, and offers at most one
-    /// item as the probe once its time passed.
+    /// item as the probe once its time passed. The content-creation budget
+    /// (#17578) stops the offers once the writer identity has no permit
+    /// free (`write_queued`, with the wait).
     fn next(&self, host: &str, body: &[u8], call: &mut Call) -> Result<Reply, Reply> {
         let req: NextRequest = self.parse(host, body)?;
         let (mut by_repo, age) = {
@@ -981,22 +1117,21 @@ impl<I: Identity> Server<I> {
         let mut hold_event = None;
         let assignments = self.with_table(|t, now, counters| {
             let mut out: Vec<Assignment> = Vec::new();
-            let mut hold = self
-                .write_hold
+            let mut gate = self
+                .write_gate
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (gate, lapsed) = hold.gate(now);
+            // #17578: every offer begins with a lease comment, so each takes
+            // a permit through the one gate; with none free, nothing more is
+            // offered this call.
+            let (permit, lapsed) = gate.permit(now, write_budget::DEFAULT_WRITER, Class::Verdict);
             hold_event = lapsed;
-            let probe = match gate {
-                write_hold::Gate::Open => false,
-                write_hold::Gate::Probe => true,
-                write_hold::Gate::Held { retry_after_s }
-                | write_hold::Gate::Wait { retry_after_s } => {
-                    call.reason = Some(RefusalReason::WriteHeld.as_str().to_string());
-                    call.retry_after_s = Some(retry_after_s);
-                    return out;
-                }
-            };
+            let probe = permit == Permit::Probe;
+            if let Permit::Held { retry_after_s } | Permit::Queued { retry_after_s } = permit {
+                call.reason = Some(refusal_reason(permit).as_str().to_string());
+                call.retry_after_s = Some(retry_after_s);
+                return out;
+            }
             let slots = if probe { slots.min(1) } else { slots };
             'rounds: while out.len() < slots {
                 let mut progressed = false;
@@ -1012,12 +1147,28 @@ impl<I: Identity> Server<I> {
                         {
                             continue;
                         }
+                        // Before every grant, not once a round: the last
+                        // permit pays for one row only.
+                        let permit = gate
+                            .permit(now, write_budget::DEFAULT_WRITER, Class::Verdict)
+                            .0;
+                        match permit {
+                            Permit::Open | Permit::Probe => {}
+                            Permit::Held { retry_after_s } | Permit::Queued { retry_after_s } => {
+                                call.reason = Some(refusal_reason(permit).as_str().to_string());
+                                call.retry_after_s = Some(retry_after_s);
+                                break 'rounds;
+                            }
+                        }
                         match t.claim(now, host, &e.repo, item, step) {
                             ClaimDecision::Granted {
                                 assignment_id,
                                 ttl_s,
                                 ..
                             } => {
+                                let spent =
+                                    gate.take(now, write_budget::DEFAULT_WRITER, Class::Verdict);
+                                debug_assert!(matches!(spent, Decision::Granted));
                                 out.push(Assignment {
                                     assignment_id,
                                     repo: e.repo.clone(),
@@ -1042,7 +1193,7 @@ impl<I: Identity> Server<I> {
             }
             if probe {
                 if let Some(a) = out.first() {
-                    hold_event = Some(hold.probe_started(now, host, &a.assignment_id));
+                    hold_event = Some(gate.probe_started(now, host, &a.assignment_id));
                 }
             }
             out
@@ -1062,6 +1213,7 @@ impl<I: Identity> Server<I> {
             server_epoch: self.epoch.clone(),
             queue_age_s: age.map(|a| a.as_secs()),
             assignments,
+            burst: self.burst_state(),
         }))
     }
 
@@ -1088,7 +1240,7 @@ impl<I: Identity> Server<I> {
             // hold whatever the row says; a probe refused for any other
             // reason still proves its write landed.
             hold_event = self
-                .write_hold
+                .write_gate
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .refused(now, host, &req.assignment_id, blocked, req.retry_after_s);
@@ -1254,6 +1406,84 @@ impl<I: Identity> Server<I> {
         }))
     }
 
+    /// `POST /v1/write-permit` (#17578): a content-creating write that stays
+    /// direct asks for its permit, through the one gate a claim's lease
+    /// comment passes — the hold, then the writer identity's budget. A
+    /// refusal is an answer, not an error. Not gated on the start-up grace
+    /// window: the gate is soft state, like the filing slot. Every grant
+    /// carries a `permit_id` the caller answers through `/v1/refuse` when
+    /// GitHub blocked its write, or `/v1/release` when it landed.
+    fn write_permit(&self, host: &str, body: &[u8], call: &mut Call) -> Result<Reply, Reply> {
+        let req: WritePermitRequest = self.parse(host, body)?;
+        check_writer(&req.writer).map_err(|m| self.error(400, m))?;
+        let now = self.clock.now();
+        let mut counters = self
+            .counters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (response, event) = {
+            let mut gate = self
+                .write_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let writer = write_budget::canonical_writer(&req.writer);
+            let (permit, lapsed) = gate.permit(now, writer, req.class);
+            let mut probe = None;
+            let response = match permit {
+                Permit::Open | Permit::Probe => {
+                    // Every grant is named, so a block on any write can be
+                    // reported (`/v1/refuse`) and arm the hold.
+                    let permit_id = new_permit_id();
+                    let spent = gate.take(now, writer, req.class);
+                    debug_assert!(matches!(spent, Decision::Granted));
+                    call.assignment_id = Some(permit_id.clone());
+                    if permit == Permit::Probe {
+                        probe = Some(gate.probe_started(now, host, &permit_id));
+                    }
+                    log::debug!(
+                        "fleet-dispatch: write permit to {host} ({} as {}, {} left)",
+                        req.class.as_str(),
+                        req.writer,
+                        gate.level(now, writer)
+                    );
+                    call.result = "granted";
+                    call.reason = Some(req.class.as_str().to_string());
+                    WritePermitResponse {
+                        server_epoch: self.epoch.clone(),
+                        granted: true,
+                        reason: None,
+                        retry_after_s: None,
+                        permit_id: Some(permit_id),
+                    }
+                }
+                Permit::Held { retry_after_s } | Permit::Queued { retry_after_s } => {
+                    let reason = refusal_reason(permit);
+                    counters.permit_refused(reason);
+                    call.result = "refused";
+                    call.reason = Some(reason.as_str().to_string());
+                    call.retry_after_s = Some(retry_after_s);
+                    log::info!(
+                        "fleet-dispatch: write permit to {host} refused {} (retry in {retry_after_s}s)",
+                        reason.as_str()
+                    );
+                    WritePermitResponse {
+                        server_epoch: self.epoch.clone(),
+                        granted: false,
+                        reason: Some(reason),
+                        retry_after_s: Some(retry_after_s),
+                        permit_id: None,
+                    }
+                }
+            };
+            (response, probe.or(lapsed))
+        };
+        drop(counters);
+        if let Some(event) = event {
+            self.report_write_hold(&event);
+        }
+        Ok(self.ok(&response))
+    }
+
     fn release(&self, host: &str, body: &[u8], call: &mut Call) -> Result<Reply, Reply> {
         let req: ReleaseRequest = self.parse(host, body)?;
         call.assignment_id = Some(req.assignment_id.clone());
@@ -1273,7 +1503,7 @@ impl<I: Identity> Server<I> {
             }
             // #17575: the probe's step ran, so its lease comment landed.
             hold_event = self
-                .write_hold
+                .write_gate
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .released(now, host, &req.assignment_id);
@@ -1409,6 +1639,20 @@ impl<I: Identity> Server<I> {
     }
 }
 
+/// Why the gate refused a permit: the hold stands, or the budget is out.
+fn refusal_reason(permit: Permit) -> RefusalReason {
+    match permit {
+        Permit::Held { .. } => RefusalReason::WriteHeld,
+        Permit::Queued { .. } | Permit::Open | Permit::Probe => RefusalReason::WriteQueued,
+    }
+}
+
+/// A probe permit's id, which its caller answers `/v1/release` and
+/// `/v1/refuse` with in place of an assignment id.
+fn new_permit_id() -> String {
+    format!("write-{}", uuid::Uuid::new_v4().simple())
+}
+
 /// A filing `holder` id: non-empty and bounded.
 fn check_holder(holder: &str) -> Result<(), &'static str> {
     if holder.is_empty() || holder.len() > MAX_HOLDER_LEN {
@@ -1452,7 +1696,8 @@ host_body!(
     FilingUnlockRequest,
     TokensRefreshRequest,
     KeyMarksRequest,
-    KeyMarksReadRequest
+    KeyMarksReadRequest,
+    WritePermitRequest
 );
 
 /// A parsed request head.
@@ -1805,6 +2050,8 @@ pub fn spawn_maintenance<I: Identity>(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut reconciliation = tokio::task::JoinSet::new();
+        // At most one burst-definition reload in flight.
+        let mut reloads = tokio::task::JoinSet::new();
         let mut sweep = tokio::time::interval(opts.sweep_interval);
         let mut reload = tokio::time::interval(opts.roster_reload);
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1815,6 +2062,9 @@ pub fn spawn_maintenance<I: Identity>(
             tokio::select! {
                 _ = sweep.tick() => {
                     server.sweep();
+                    // The captain's burst calendar (#17559): inline with the
+                    // sweep, so two ticks never overlap on the ledger.
+                    server.schedule_bursts_at(wall_now());
                     // At most one writer, even when several roots are locked.
                     // Heartbeat replies and sweeps can proceed during a slow write.
                     if let Some(Err(error)) = reconciliation.try_join_next() {
@@ -1833,6 +2083,20 @@ pub fn spawn_maintenance<I: Identity>(
                             "fleet-dispatch: roster reload failed, keeping the last good one: {e:#}"
                         ),
                         Err(e) => log::warn!("fleet-dispatch: roster reload task failed: {e}"),
+                    }
+                    // The burst definition rides the same cadence (#17559):
+                    // a finished read is reaped first, so every reload tick
+                    // starts a fresh one, and a slow store read never stacks
+                    // behind another (at most one in flight) or blocks the
+                    // loop — that tick is skipped, not queued.
+                    while let Some(done) = reloads.try_join_next() {
+                        if let Err(e) = done {
+                            log::warn!("fleet-dispatch: burst definition reload task failed: {e}");
+                        }
+                    }
+                    if server.has_burst_scheduler() && reloads.is_empty() {
+                        let server = Arc::clone(&server);
+                        reloads.spawn_blocking(move || server.reload_burst_definition());
                     }
                 }
             }

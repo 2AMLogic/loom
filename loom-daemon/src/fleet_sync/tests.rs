@@ -540,6 +540,77 @@ fn origin_authority_expires_on_a_skipped_or_failed_roster_read() {
     assert!(failed.expected_origins.is_empty());
 }
 
+/// #17558: a live roster read hands the burst overlay its membership proof
+/// (the roster's desired set), a skipped read keeps the last one, and a failed
+/// read forgets it, so only the dispatch root keeps a burst.
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn roster_membership_reaches_the_burst_overlay_and_a_failed_read_forgets_it() {
+    use crate::fleet_burst::overlay;
+    let _env =
+        crate::env_test_support::EnvGuard::set(crate::config_resolver::PRIVATE_DEFAULTS_ENV, "");
+    let scratch = tempfile::tempdir().unwrap();
+    let workspace = scratch.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let _scope = overlay::TestScope::enabled(&workspace);
+    let _pin = overlay::pin_now(Utc::now());
+    let inputs = PassInputs {
+        workspace: workspace.clone(),
+        location: location(),
+        host: "build-1".to_owned(),
+        cache: scratch.path().join("cache"),
+        interval: Duration::from_secs(60),
+        auto_apply: AutoApply::default(),
+        clones: roster_clone::CloneConfig::default(),
+    };
+    let mut files = sample_files();
+    let mut compiled = sample_compiled();
+    compiled["root"] = json!(workspace);
+    files.insert("fleet.json".to_owned(), compiled.to_string());
+    let forge = FakeForge::new(files);
+    let app = workspace.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    let registry = scratch.path().join("registry.json");
+    let run = |cached, registry: PathBuf| {
+        let pass = roster_half(
+            &inputs,
+            &forge,
+            &ConfigPass {
+                cached,
+                ..Default::default()
+            },
+            (Mode::Check, Mode::Check, false),
+            Utc::now(),
+            || Ok(registry),
+        )
+        .0;
+        publish_membership(&inputs.workspace, &pass);
+        pass
+    };
+    let until = Utc::now() + chrono::Duration::hours(1);
+    let burst = overlay::BurstState {
+        interval: "i-1".into(),
+        until,
+        overlay: json!({"autonomous": {"roleRunner": {"maxConcurrent": 8}}}),
+    };
+    assert!(overlay::apply(&workspace, Some(burst)));
+    assert!(overlay::current_for(&app).is_none(), "no roster read yet");
+
+    let live = run(false, registry.clone());
+    assert_eq!(live.error, None, "{live:?}");
+    assert!(overlay::current_for(&app).is_some(), "the roster's `app` is covered");
+    assert!(overlay::current_for(&workspace.join("elsewhere")).is_none());
+
+    let skipped = run(true, registry);
+    assert!(skipped.skipped.is_some());
+    assert!(overlay::current_for(&app).is_some(), "a skipped read keeps the last roster");
+
+    let failed = run(false, scratch.path().to_path_buf()); // reading a directory as JSON fails
+    assert!(failed.error.is_some());
+    assert!(overlay::current_for(&app).is_none(), "a failed read forgets it");
+    assert!(overlay::current_for(&workspace).is_some(), "the dispatch root keeps its burst");
+}
+
 #[test]
 fn a_missing_clone_is_counted_unapplied_and_never_applied() {
     let forge = FakeForge::new(sample_files());

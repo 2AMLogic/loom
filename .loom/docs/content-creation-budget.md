@@ -1,0 +1,1 @@
+../../defaults/docs/content-creation-budget.md

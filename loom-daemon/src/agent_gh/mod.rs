@@ -280,6 +280,7 @@ pub fn run(raw: &[OsString]) -> i32 {
                 (SENTINEL_ENV, OsString::from((depth + 1).to_string())),
                 cwd.as_deref(),
                 booked_repo.as_deref(),
+                env_on(crate::gh_invocation::BOOKED_ENV),
             ) {
                 if code == 0 {
                     record_bypass_write_with(raw, env_on(crate::gh_invocation::BOOKED_ENV));

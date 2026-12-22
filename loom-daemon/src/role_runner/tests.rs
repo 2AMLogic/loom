@@ -562,6 +562,7 @@ fn test_config_reads_enabled_roles_and_interval() {
             enabled: Some(true),
             roles: Some(vec!["curator".to_string(), "guide".to_string()]),
             interval_secs: Some(120),
+            role_interval_secs: BTreeMap::new(),
             on_idle: None,
             model: None,
             role_models: BTreeMap::new(),
@@ -615,6 +616,7 @@ fn test_config_project_tier_only_is_honored_like_legacy() {
             enabled: Some(true),
             roles: Some(vec!["curator".to_string()]),
             interval_secs: Some(60),
+            role_interval_secs: BTreeMap::new(),
             on_idle: None,
             model: None,
             role_models: BTreeMap::new(),
@@ -1484,6 +1486,62 @@ fn test_resolve_interval_for_role_with_source_tiers() {
     assert!(source.is_uniform_override());
 }
 
+/// #17558: `roleIntervalSecs` is the per-role cadence a burst overlay names —
+/// above the uniform `intervalSecs`, below the env var, exactly as
+/// `roleModels` sits above `model`. A malformed entry is dropped alone.
+#[test]
+#[serial(loom_config_env)]
+fn test_role_interval_secs_is_per_role_above_the_uniform_interval_and_below_the_env() {
+    std::env::remove_var(ROLE_RUNNER_INTERVAL_ENV);
+    std::env::set_var(crate::config_resolver::PRIVATE_DEFAULTS_ENV, "");
+    let tmp = tempfile::tempdir().unwrap();
+    write_config(
+        tmp.path(),
+        r#"{"autonomous": {"roleRunner": {"intervalSecs": 900, "roleIntervalSecs": {
+            "architect": 60, " Hermit ": 120, "judge": 0, "doctor": "soon", "auditor": -1
+        }}}}"#,
+    );
+    let cfg = read_role_runner_config(tmp.path());
+    std::env::remove_var(crate::config_resolver::PRIVATE_DEFAULTS_ENV);
+    assert_eq!(cfg.interval_secs, Some(900));
+    assert_eq!(
+        cfg.role_interval_secs,
+        BTreeMap::from([("architect".to_string(), 60), ("hermit".to_string(), 120)])
+    );
+    let spec = |name: &str| {
+        DEFAULT_ROLES
+            .iter()
+            .find(|s| s.name == name)
+            .copied()
+            .unwrap()
+    };
+    assert_eq!(
+        resolve_interval_for_role_with_source(&spec("architect"), &cfg),
+        (Duration::from_secs(60), IntervalSource::RoleConfig)
+    );
+    assert!(!IntervalSource::RoleConfig.is_uniform_override());
+    assert_eq!(
+        resolve_interval_for_role_with_source(&spec("judge"), &cfg),
+        (Duration::from_secs(900), IntervalSource::Config),
+        "a dropped entry falls through to the uniform interval"
+    );
+    let line = resolved_interval_log_line(tmp.path(), &spec("architect"), &cfg);
+    assert!(
+        line.contains(
+            "interval=60s source=config:autonomous.roleRunner.roleIntervalSecs.architect"
+        ),
+        "{line}"
+    );
+
+    std::env::set_var(ROLE_RUNNER_INTERVAL_ENV, "30");
+    assert_eq!(
+        resolve_interval_for_role_with_source(&spec("architect"), &cfg),
+        (Duration::from_secs(30), IntervalSource::Env),
+        "the daemon's own environment still wins outright"
+    );
+    std::env::remove_var(ROLE_RUNNER_INTERVAL_ENV);
+}
+
 // ===================================================================
 // Loop wiring — a scripted fake runner drives the production
 // multi-workspace loop (#13832) through its runner seam
@@ -1844,6 +1902,136 @@ async fn test_drain_stops_role_ticks_from_starting() {
     wait_for_calls(&calls, 1, Duration::from_secs(2)).await;
 
     handle.abort();
+}
+
+/// #17558: a burst overlay that quickens Architect and Hermit moves their
+/// next ticks in the same daemon process — no restart — and its end moves
+/// their cadence back, by its deadline and by a manual stop alike. An
+/// unrelated role keeps its cadence, a drain holds new work while the burst
+/// is active, and a run that straddles a transition completes normally.
+///
+/// The paused clock makes the schedule a property of the loops: time advances
+/// straight to each timer, and the three loops' ticks land where their
+/// resolved intervals put them.
+#[tokio::test(start_paused = true)]
+#[serial]
+async fn test_a_burst_overlay_quickens_the_named_roles_and_its_end_restores_the_cadence() {
+    let _env = LoopEnv::new();
+    let ws = tempfile::tempdir().unwrap();
+    write_config(
+        ws.path(),
+        r#"{"autonomous": {"roleRunner": {"enabled": true,
+            "roles": ["architect", "hermit", "auditor"], "intervalSecs": 600}}}"#,
+    );
+    let _scope = crate::fleet_burst::overlay::TestScope::enabled(ws.path());
+    let spec = |name: &str| {
+        DEFAULT_ROLES
+            .iter()
+            .find(|s| s.name == name)
+            .copied()
+            .unwrap()
+    };
+    let counter = || std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (architect, hermit, auditor) = (counter(), counter(), counter());
+    let drain = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let in_progress = new_in_progress_guard();
+    let spawn = |role: RoleSpec, calls: std::sync::Arc<std::sync::atomic::AtomicUsize>| {
+        spawn_multi_role_task_with(
+            role,
+            ws.path().to_path_buf(),
+            Duration::from_secs(600),
+            drain.clone(),
+            in_progress.clone(),
+            None,
+            fake_runner_factory(vec![RoleTickOutcome::Success; 32], calls),
+        )
+    };
+    let mut loops = vec![
+        spawn(spec("architect"), architect.clone()),
+        spawn(spec("hermit"), hermit.clone()),
+        spawn(spec("auditor"), auditor.clone()),
+    ];
+    type Counters = (
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    );
+    fn count(c: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> usize {
+        c.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn counts(c: &Counters) -> (usize, usize, usize) {
+        (count(&c.0), count(&c.1), count(&c.2))
+    }
+    /// Advance the paused clock by `d`, let the loops take the ticks that
+    /// fell due and start their runs, then wait for those runs to finish:
+    /// each executes on a blocking thread, in real time. Waiting for the end
+    /// (not only the call) is what keeps the next tick's admission from
+    /// finding the run still in flight.
+    async fn step(
+        d: Duration,
+        expected: (usize, usize, usize),
+        c: &Counters,
+        guard: &InProgressGuard,
+    ) {
+        tokio::time::sleep(d).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while counts(c) != expected || active_run_count(guard) > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "after {d:?}: saw {:?}, expected {expected:?}, {} run(s) in flight",
+                counts(c),
+                active_run_count(guard)
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let counters = (architect.clone(), hermit.clone(), auditor.clone());
+    let burst = |seconds: i64| crate::fleet_burst::overlay::BurstState {
+        interval: "20261221T090000Z-1".into(),
+        until: chrono::Utc::now() + chrono::Duration::seconds(seconds),
+        overlay: serde_json::json!({"autonomous": {"roleRunner": {
+            "roleIntervalSecs": {"architect": 60, "hermit": 60}
+        }}}),
+    };
+    // Baseline: one tick each at 600 s.
+    step(Duration::from_secs(600), (1, 1, 1), &counters, &in_progress).await;
+
+    // A burst names Architect and Hermit alone: 200 s of it left. Their next
+    // ticks come 60 s apart from the last one; Auditor's stay 600 s apart.
+    assert!(crate::fleet_burst::overlay::apply(ws.path(), Some(burst(200))));
+    step(Duration::from_secs(60), (2, 2, 1), &counters, &in_progress).await;
+    step(Duration::from_secs(60), (3, 3, 1), &counters, &in_progress).await;
+    step(Duration::from_secs(60), (4, 4, 1), &counters, &in_progress).await;
+    step(Duration::from_secs(10), (4, 4, 1), &counters, &in_progress).await;
+
+    // The deadline passes with no reply at all: the overlay lapses on the
+    // instant and the cadence returns to baseline from the last tick (780 s
+    // + 600 s). Auditor's own 1200 s tick falls in between.
+    step(Duration::from_secs(11), (4, 4, 1), &counters, &in_progress).await;
+    assert!(crate::fleet_burst::overlay::current_for(ws.path()).is_none());
+    step(Duration::from_secs(500), (4, 4, 2), &counters, &in_progress).await;
+    step(Duration::from_secs(100), (5, 5, 2), &counters, &in_progress).await;
+
+    // A second burst is stopped by hand: the quickened cadence runs while it
+    // is in force (1380 s + 60 s), and a drain holds new work meanwhile.
+    assert!(crate::fleet_burst::overlay::apply(ws.path(), Some(burst(3600))));
+    step(Duration::from_secs(40), (6, 6, 2), &counters, &in_progress).await;
+    drain.store(true, std::sync::atomic::Ordering::SeqCst);
+    step(Duration::from_secs(60), (6, 6, 2), &counters, &in_progress).await;
+    drain.store(false, std::sync::atomic::Ordering::SeqCst);
+    step(Duration::from_secs(60), (7, 7, 2), &counters, &in_progress).await;
+
+    // The stop: baseline again from the last quickened tick (1560 s + 600 s).
+    assert!(crate::fleet_burst::overlay::apply(ws.path(), None));
+    step(Duration::from_secs(500), (7, 7, 3), &counters, &in_progress).await;
+    step(Duration::from_secs(100), (8, 8, 3), &counters, &in_progress).await;
+
+    for handle in &mut loops {
+        handle.abort();
+    }
 }
 
 /// A panicking invocation is contained (#6201's neighborhood): the panicked
