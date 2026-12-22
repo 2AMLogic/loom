@@ -39,8 +39,8 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::{
-    doctor_grant, is_doctor_cap_record, ratification, CAPPED_HOLD_RECOMMENDATION_MARKER,
-    CRITICAL_FILE_HOLD_MARKER, MERGE_RISK_HOLD_MARKER,
+    doctor_cycle_capped, doctor_grant, is_doctor_cap_record, ratification, standing_hold,
+    CAPPED_HOLD_RECOMMENDATION_MARKER, CRITICAL_FILE_HOLD_MARKER, MERGE_RISK_HOLD_MARKER,
 };
 
 /// What the Capped-PR Recovery Pass owes a held PR at the rework cap.
@@ -56,6 +56,10 @@ pub enum CappedRouting {
     /// An operator's grant answers the newest cap (it stands at the PR's
     /// head, or its receipt follows that cap): write nothing.
     Granted,
+    /// The live PR is not the pass's to route ([`in_scope`]): closed, frozen,
+    /// released, already in the operator inbox, or no longer a Champion hold
+    /// at the cap. Write nothing, whatever discovery saw earlier.
+    Ineligible,
 }
 
 impl CappedRouting {
@@ -68,6 +72,7 @@ impl CappedRouting {
             CappedRouting::Routed => "routed",
             CappedRouting::Restoring => "restoring",
             CappedRouting::Granted => "granted",
+            CappedRouting::Ineligible => "ineligible",
         }
     }
 }
@@ -89,6 +94,10 @@ fn admits_doctor(body: &str) -> bool {
 /// was posted. A restored receipt was posted before its cycle ran and edited
 /// when the close put the label back, so it stands at the last record created
 /// by the time of that edit (its own place when the edit time is unreadable).
+///
+/// A restoration answers the cycle its receipt opened and nothing later: the
+/// next grant receipt bounds it. `updated_at` moves on any edit, so without
+/// the bound a reworded old receipt would acknowledge a newer cycle's cap.
 fn routed_at(records: &[Value], at: usize) -> Option<usize> {
     let record = &records[at];
     if body(record).starts_with(CAPPED_HOLD_RECOMMENDATION_MARKER) {
@@ -105,7 +114,49 @@ fn routed_at(records: &[Value], at: usize) -> Option<usize> {
             crate::comment_trust::records::created_at(r).is_some_and(|t| t <= restored)
         })
     });
-    Some(seen.map_or(at, |seen| seen.max(at)))
+    let cycle_end = records[at + 1..]
+        .iter()
+        .position(|r| doctor_grant::parse_consumed(body(r)).is_some())
+        .map_or(records.len() - 1, |next| at + next);
+    Some(seen.map_or(at, |seen| seen.clamp(at, cycle_end)))
+}
+
+/// Whether the live PR is still the pass's to route: open, parked by both
+/// `loom:blocked` and `loom:changes-requested`, neither frozen nor already
+/// under an operator label, and a standing Champion hold with a cap record
+/// after its newest hold notice. These are the discovery query and the pass
+/// text's own conditions, read again at the write boundary, so a release, a
+/// freeze or another pass's label since discovery is honoured.
+#[must_use]
+pub fn in_scope<L: AsRef<str>>(open: bool, labels: &[L], records: &[Value]) -> bool {
+    let has = |want: &str| labels.iter().any(|l| l.as_ref() == want);
+    let parked = labels.iter().any(|l| {
+        let l = l.as_ref();
+        l == "loom:frozen" || l.starts_with(crate::work_finder::OPERATOR_HOLD_LABEL)
+    });
+    let bodies: Vec<&str> = records.iter().map(body).collect();
+    open && !parked
+        && has("loom:changes-requested")
+        && crate::work_finder::is_blocked_hold(labels)
+        && standing_hold(&bodies).is_some()
+        && doctor_cycle_capped(&bodies)
+}
+
+/// [`capped_routing`] for the live PR: [`CappedRouting::Ineligible`] unless it
+/// is [`in_scope`]. This is what `champion-hold capped-routing` prints.
+#[must_use]
+pub fn live_routing<L: AsRef<str>>(
+    open: bool,
+    labels: &[L],
+    records: &[Value],
+    grant: &doctor_grant::Reading,
+    head: &str,
+) -> CappedRouting {
+    if in_scope(open, labels, records) {
+        capped_routing(records, grant, head)
+    } else {
+        CappedRouting::Ineligible
+    }
 }
 
 /// Decide the routing from the PR's trusted comment records (oldest first),

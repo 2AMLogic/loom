@@ -57,7 +57,7 @@ if [[ -n "$BLOCK" ]]; then pass "block extracted"; else fail "block not found in
 assert_contains "$BLOCK" '<!-- champion:capped-hold-recommendation -->' "posts under the recommendation marker"
 assert_contains "$BLOCK" 'loom-daemon champion-hold capped-routing --pr "$PR_NUMBER")" = route' "writes only on an affirmative route"
 assert_contains "$BLOCK" '--add-label "loom:operator"' "adds loom:operator"
-assert_lacks "$BLOCK" '--remove-label' "never removes a label"
+assert_contains "$BLOCK" '--remove-label "loom:operator"' "takes its own label back when the comment does not land"
 
 trap 'echo "fixture setup failed at line $LINENO ($BASH_COMMAND)" >&2' ERR
 WORK=$(mktemp -d)
@@ -83,6 +83,7 @@ EOF
 write_mock "$WORK/.loom/scripts/post-comment.sh" <<'EOF'
 echo "post-comment $1 $2" >>"$CALLS"
 printf '%s\n' "$4" >"$BODY_FILE"
+exit "${COMMENT_EXIT:-0}"
 EOF
 # `unreadable` is a failed read (exit 3); `old-daemon` is a loom-daemon
 # without the verb (clap's usage error, exit 2). Neither prints an answer.
@@ -146,7 +147,7 @@ echo "Test 3: the episode is routed already -> no comment, no label (idempotent)
 # episode, whether or not a human has removed loom:operator since.
 # `restoring`: the grant close owes the label. `granted`: an operator's grant
 # answers the cap. A failed read and an older daemon answer nothing.
-for answer in routed restoring granted unreadable old-daemon ""; do
+for answer in routed restoring granted ineligible unreadable old-daemon ""; do
     run_block "$BLOCK" TEST_ROUTING="$answer"
     OUT=$(cat "$CALLS")
     if [[ -z "$OUT" ]]; then
@@ -161,6 +162,37 @@ run_block "$BLOCK" TEST_ROUTING=route GH_FAILS=true || true   # the block report
 OUT=$(cat "$CALLS")
 assert_contains "$OUT" 'gh pr edit 42 --add-label loom:operator' "the label write was attempted"
 assert_lacks "$OUT" "post-comment" "no marker without the label"
+
+echo "Test 3c: a deferred or failed comment takes the label back off (the next pass retries both)"
+# post-comment.sh exits 75 when the content budget holds the comment and
+# nothing is sent. The label alone would hide the PR from the discovery query
+# with no marker on the thread, so the episode would never be routed.
+for code in 75 1; do
+    run_block "$BLOCK" TEST_ROUTING=route COMMENT_EXIT="$code" || true
+    OUT=$(cat "$CALLS")
+    WANT='gh pr edit 42 --add-label loom:operator
+post-comment 42 --pr
+gh pr edit 42 --remove-label loom:operator'
+    if [[ "$OUT" == "$WANT" ]]; then
+        pass "comment exit $code: label added, comment tried, label removed"
+    else
+        fail "comment exit $code: expected add, comment, remove; got: $OUT"
+    fi
+    assert_lacks "$OUT" "loom:blocked" "comment exit $code: never edits loom:blocked"
+done
+if run_block "$BLOCK" TEST_ROUTING=route COMMENT_EXIT=75; then
+    fail "a deferred comment must report the failed routing"
+else
+    pass "a deferred comment reports the failed routing"
+fi
+# The retry: the label is off again, so the query selects the PR, the verb
+# still answers route, and the next pass writes both.
+run_block "$BLOCK" TEST_ROUTING=route
+if [[ "$(grep -c . "$CALLS")" -eq 2 ]] && ! grep -q -- '--remove-label' "$CALLS"; then
+    pass "the next pass routes the episode in full"
+else
+    fail "the retry must add the label and post the comment: $(cat "$CALLS")"
+fi
 
 echo "Test 4: the forward-progress exception respects the operator cycle"
 RECOVERY_BLOCK=$(awk '

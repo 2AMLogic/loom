@@ -4989,18 +4989,23 @@ it. Route it to the operator inbox once per cap episode (#11905, #17616); never 
 REC="<!-- champion:capped-hold-recommendation -->"  # a human may remove loom:operator
 # Once per cap episode, read off the trusted thread (#17616): `route` on a
 # first cap, and again when Doctor was admitted since the last routing (an
-# operator grant, a fresh hold notice) and the PR is capped again. Any other
-# answer, an unread thread or an older loom-daemon writes nothing.
+# operator grant, a fresh hold notice) and the PR is capped again. The verb
+# re-reads the live PR, so one released, frozen, closed or routed since
+# discovery answers `ineligible`. Any other answer, an unread thread or an
+# older loom-daemon writes nothing.
 if [ "$(loom-daemon champion-hold capped-routing --pr "$PR_NUMBER")" = route ]; then
-  # Label first: a failed label write leaves no marker, so the next pass retries.
+  # Label first: a failed label write leaves no marker, so the next pass
+  # retries. A comment that fails or is deferred (exit 75, nothing sent) takes
+  # this pass's label back off: the query above skips a labelled PR, so a label
+  # with no marker would never be retried.
   gh pr edit "$PR_NUMBER" --add-label "loom:operator" &&
-  ./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "$REC
+  { ./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "$REC
 **Champion: Held PR at the Doctor-cycle cap**
 
 <WHY_DOCTOR_CANNOT_FINISH_IT> A human should review it, close it, remove both \`loom:blocked\` and \`loom:operator\` to release the hold, or grant **one scoped Doctor cycle**: comment \`<!-- loom:doctor-cycle-grant head=<sha> -->\` (the PR's current head) followed by the scope, and the daemon admits exactly one Doctor pass at that head (\`label-state-machine.md\` → \"The operator's one-cycle Doctor grant\"). Removing only \`loom:operator\` clears the inbox item and releases nothing.
 
 ---
-*Automated by Champion role*"
+*Automated by Champion role*" || { gh pr edit "$PR_NUMBER" --remove-label "loom:operator"; false; }; }
 fi
 ```
 

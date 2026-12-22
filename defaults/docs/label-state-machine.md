@@ -447,7 +447,15 @@ apart), a human's removal of `loom:operator`, and a cap record an
 operator has since answered with a grant (`granted`). A routing is the
 recommendation comment or a grant receipt the close marked
 `routing=restored`, so the pass and the grant close route each episode once
-between them.
+between them. A restoration answers only the cycle its receipt opened (the
+next grant receipt bounds it), and `champion-hold classify` and
+`labels migrate --holds` read it as the routing too, so the restored label is
+never stray. The verb re-reads the live PR before it answers: one that is
+closed, frozen, released, already under an operator label, or no longer a
+Champion hold at the cap answers `ineligible`, whatever the discovery query
+saw. The pass adds the label first and takes it back off when the
+recommendation fails or is deferred, so a half-written routing is retried
+whole on the next pass.
 
 ### The out-of-band AC hold on an issue (#6883)
 

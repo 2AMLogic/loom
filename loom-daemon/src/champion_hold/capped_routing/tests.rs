@@ -98,6 +98,10 @@ impl Thread {
         self
     }
 
+    fn bodies(&self) -> Vec<&str> {
+        self.0.iter().map(|r| r["body"].as_str().unwrap()).collect()
+    }
+
     fn reading(&self) -> Reading {
         read(&self.0, &policy(), BLOCK)
     }
@@ -279,9 +283,119 @@ fn the_tokens_are_the_verbs_contract() {
         CappedRouting::Routed,
         CappedRouting::Restoring,
         CappedRouting::Granted,
+        CappedRouting::Ineligible,
     ]
     .into_iter()
     .map(CappedRouting::token)
     .collect();
-    assert_eq!(tokens, ["route", "routed", "restoring", "granted"]);
+    assert_eq!(tokens, ["route", "routed", "restoring", "granted", "ineligible"]);
+}
+
+#[test]
+fn a_later_edit_of_an_old_receipt_does_not_answer_a_newer_cap() {
+    // The first cycle's close restored the label. A second grant, consumed
+    // with the label already off, ends at the cap again.
+    let next = Thread::default()
+        .hold()
+        .cap()
+        .recommendation()
+        .cycle(H1, true, H2)
+        .blocked(H2)
+        .cap()
+        .restored()
+        .cycle(H2, false, H3)
+        .blocked(H3)
+        .cap();
+    assert_eq!(next.at(H3), CappedRouting::Route);
+
+    // Someone rewords the first receipt afterwards: `updated_at` now follows
+    // the new cap, and the restoration still answers its own cycle only.
+    let mut edited = next.clone();
+    let old = edited
+        .0
+        .iter_mut()
+        .find(|r| doctor_grant::restored_routing(r["body"].as_str().unwrap()))
+        .unwrap();
+    old["updated_at"] = "2026-12-21T00:00:00Z".into();
+    assert_eq!(edited.at(H3), CappedRouting::Route);
+
+    // The new episode's own recommendation is what settles it.
+    assert_eq!(edited.recommendation().at(H3), CappedRouting::Routed);
+}
+
+#[test]
+fn the_classifier_reads_a_restored_label_as_the_routing() {
+    use crate::champion_hold::{capped_hold_routed, classify::stray_operator_candidate};
+    let inbox = ["loom:blocked", "loom:changes-requested", "loom:operator"];
+
+    // A recommendation, a grant that took the label off, the fresh hold
+    // notice on the head the cycle produced, the cap, and the close's
+    // restoration. No recommendation follows the newest hold notice.
+    let closing = Thread::default()
+        .hold()
+        .cap()
+        .recommendation()
+        .cycle(H1, true, H2)
+        .hold()
+        .blocked(H2)
+        .cap();
+    assert!(!capped_hold_routed(&closing.bodies()), "the close has not run");
+    let closed = closing.restored();
+
+    // One fixture, both readers: the routing reader and the classifier's
+    // stray test (which the hold migration shares) agree the label is owed.
+    assert_eq!(closed.at(H2), CappedRouting::Routed);
+    assert!(capped_hold_routed(&closed.bodies()));
+    assert!(!stray_operator_candidate(&inbox, &closed.bodies()));
+
+    // The label went back before the cap record landed.
+    let early = Thread::default()
+        .hold()
+        .cap()
+        .recommendation()
+        .cycle(H1, true, H2)
+        .hold()
+        .blocked(H2)
+        .restored();
+    assert!(capped_hold_routed(&early.bodies()));
+
+    // A hold notice after the cycle's cap is a new hold episode, as it is
+    // for a recommendation; a receipt that kept the routing restored nothing.
+    assert!(!capped_hold_routed(&closed.hold().bodies()));
+    assert!(!capped_hold_routed(&pr_17475().bodies()));
+    assert!(stray_operator_candidate(&inbox, &pr_17475().bodies()));
+}
+
+#[test]
+fn a_release_or_a_freeze_since_discovery_writes_nothing() {
+    let thread = pr_17200();
+    let live = |open: bool, labels: &[&str], thread: &Thread| {
+        live_routing(open, labels, &thread.0, &thread.reading(), H2)
+    };
+    let parked = ["loom:blocked", "loom:changes-requested"];
+    assert_eq!(live(true, &parked, &thread), CappedRouting::Route);
+
+    assert_eq!(live(false, &parked, &thread), CappedRouting::Ineligible, "closed");
+    for (labels, why) in [
+        (vec!["loom:changes-requested"], "the hold was released"),
+        (vec!["loom:blocked"], "the review was answered"),
+        (vec!["loom:blocked", "loom:changes-requested", "loom:frozen"], "frozen"),
+        (vec!["loom:blocked", "loom:changes-requested", "loom:operator"], "in the inbox"),
+        (
+            vec![
+                "loom:blocked",
+                "loom:changes-requested",
+                "loom:operator-decision",
+            ],
+            "held",
+        ),
+    ] {
+        assert_eq!(live(true, &labels, &thread), CappedRouting::Ineligible, "{why}");
+    }
+
+    // Not a Champion hold (a foreign park), and a hold Doctor works again.
+    let foreign = Thread::default().cap();
+    assert_eq!(live(true, &parked, &foreign), CappedRouting::Ineligible);
+    let reheld = thread.clone().hold();
+    assert_eq!(live(true, &parked, &reheld), CappedRouting::Ineligible, "no cap since the hold");
 }

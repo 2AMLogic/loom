@@ -10,7 +10,7 @@
 //! | `classify`, a hold with `loom:operator`, events unreadable | `state=champion-hold` (no repair this pass) | 0 |
 //! | `classify`, labels or (blocked PR) comments unreadable | (nothing) | 3 |
 //! | `classify`, a clear PR's base unreadable | (nothing) | 3 |
-//! | `capped-routing --pr N` (#17616) | `route`, `routed`, `restoring` or `granted` | 0 |
+//! | `capped-routing --pr N` (#17616) | `route`, `routed`, `restoring`, `granted` or `ineligible` | 0 |
 //! | `capped-routing`, the pull or the comments unreadable | (nothing) | 3 |
 //! | `merge-failed-marker --pr N --head SHA`, notice due | the marker line | 0 |
 //! | `merge-failed-marker`, notice already posted for this head | (nothing) | 1 |
@@ -25,7 +25,7 @@
 //! pre-#11932 behaviour (`merge-pr.sh`'s label guard still refuses the merge);
 //! on a failed read it skips the PR.
 
-use crate::champion_hold::capped_routing::capped_routing;
+use crate::champion_hold::capped_routing::live_routing;
 use crate::champion_hold::classify::{
     classify_operator, fetch_operator_adder, merge_failed_notice_due, needs_comments, stacked_base,
     stray_operator_candidate, with_stacked_base, PrClass,
@@ -57,9 +57,10 @@ pub enum ChampionHoldCommand {
 
     /// Whether the Capped-PR Recovery Pass routes a held PR at the rework cap
     /// to the operator inbox now (#17616): `route` once per cap episode;
-    /// `routed`, `restoring` (the grant close owes the label) or `granted`
-    /// (an operator's grant answers the cap) when it writes nothing. Exit 3
-    /// with no stdout when a read failed.
+    /// `routed`, `restoring` (the grant close owes the label), `granted`
+    /// (an operator's grant answers the cap) or `ineligible` (the live PR is
+    /// closed, frozen, released, operator-held or not a capped Champion hold)
+    /// when it writes nothing. Exit 3 with no stdout when a read failed.
     CappedRouting(TargetArgs),
 
     /// Print the marker to post a "Merge Failed" notice under, when no trusted
@@ -199,7 +200,7 @@ impl TargetArgs {
         &self,
         verb: &str,
         root: &Path,
-    ) -> (String, Vec<Value>, crate::champion_hold::doctor_grant::Reading) {
+    ) -> (Value, String, Vec<Value>, crate::champion_hold::doctor_grant::Reading) {
         use crate::champion_hold::doctor_grant;
         let repo = self.repo();
         let pull = Self::read_json(repo, &format!("repos/{repo}/pulls/{}", self.pr), root)
@@ -214,7 +215,7 @@ impl TargetArgs {
         let records = trusted_comments(repo, self.pr, root, &policy)
             .unwrap_or_else(|| unreadable(verb, self.pr, "trusted comments"));
         let cycle = doctor_grant::read(&records, &policy, &doctor_grant::block_id(&pull, self.pr));
-        (head, records, cycle)
+        (pull, head, records, cycle)
     }
 }
 
@@ -242,7 +243,7 @@ impl ChampionHoldCommand {
         crate::forge_cmd::decline_gitea(Some(&root));
         match self {
             ChampionHoldCommand::CappedRecovery(t) => {
-                let (head, _, cycle) = t.grant_reading("capped-recovery", &root);
+                let (_, head, _, cycle) = t.grant_reading("capped-recovery", &root);
                 println!(
                     "{}",
                     if cycle.operator_cycle_at(&head) {
@@ -254,8 +255,13 @@ impl ChampionHoldCommand {
                 Ok(())
             }
             ChampionHoldCommand::CappedRouting(t) => {
-                let (head, records, cycle) = t.grant_reading("capped-routing", &root);
-                println!("{}", capped_routing(&records, &cycle, &head).token());
+                let (pull, head, records, cycle) = t.grant_reading("capped-routing", &root);
+                // The same live read that gave the head: a release, a freeze
+                // or a close since discovery answers `ineligible`.
+                let labels = crate::verdict_gate::label_names(&pull["labels"])
+                    .unwrap_or_else(|| unreadable("capped-routing", t.pr, "labels"));
+                let open = pull["state"].as_str() == Some("open");
+                println!("{}", live_routing(open, &labels, &records, &cycle, &head).token());
                 Ok(())
             }
             ChampionHoldCommand::Classify(t) => {
