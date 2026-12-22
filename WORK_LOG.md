@@ -19,6 +19,9 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #17618**: docs: fix stale README paths and index ADR-0023
+- **PR #17613**: docs(fleet-dispatch): call 1,209 the replay input and leave the App's limit unspecified
+- **Issue #17611** (closed): Write-budget docs infer an App rate limit from an upper estimate of demand
 - **PR #17615**: docs: clarify fleet hold signals when write pacing is off
 - **Issue #17614** (closed): Clarify which fleet hold signals still appear when write pacing is off
 - **PR #17608**: fix(api-keys-pool): back off transient Z.ai refusals per key from the launch log
