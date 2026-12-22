@@ -86,7 +86,11 @@ fn the_worker_env_names_the_spawners_sink_dir() {
             .env("TMPDIR", &host_tmp)
             .env_remove("LOOM_FORGE_CALL_STATS_DIR")
             .env("LOOM_GH_BOOKED", "1")
-            .env("FIXTURE_PRINT_ENV", "PATH,LOOM_FORGE_CALL_STATS_DIR,LOOM_GH_BOOKED")
+            .env("LOOM_GH_WRITE_PERMITTED", "1")
+            .env(
+                "FIXTURE_PRINT_ENV",
+                "PATH,LOOM_FORGE_CALL_STATS_DIR,LOOM_GH_BOOKED,LOOM_GH_WRITE_PERMITTED",
+            )
             .envs(extra.iter().copied())
             .output()
             .unwrap();
@@ -100,12 +104,16 @@ fn the_worker_env_names_the_spawners_sink_dir() {
                 .unwrap()
                 .to_string()
         };
-        (get("LOOM_FORGE_CALL_STATS_DIR"), get("LOOM_GH_BOOKED"))
+        (
+            get("LOOM_FORGE_CALL_STATS_DIR"),
+            (get("LOOM_GH_BOOKED"), get("LOOM_GH_WRITE_PERMITTED")),
+        )
     };
     let sink = host_tmp.join("loom-forge-call-stats");
-    let (named, booked) = env_of(&[]);
+    let (named, (booked, permitted)) = env_of(&[]);
     assert_eq!(named, sink.display().to_string());
     assert_eq!(booked, "", "a worker never inherits the facade's booked marker");
+    assert_eq!(permitted, "", "nor its permit-held marker (#17578)");
     assert!(sink.is_dir(), "created owner-only up front");
     let (named, _) = env_of(&[("LOOM_FORGE_CALL_STATS_DIR", "off")]);
     assert_eq!(named, "off", "an off host sink is exported as off, never a fallback");
