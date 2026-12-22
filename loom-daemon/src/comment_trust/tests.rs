@@ -324,6 +324,9 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         ("claim_reconciliation/orphan_stack.rs", "reads trusted comment bodies"),
         ("claim_reconciliation/orphan_stack_tests.rs", "test fixture"),
         ("step_dispatch/gather_tests.rs", "test fixture"),
+        // #17593: bodies a caller is about to post, classified so a marked
+        // one is never routed through the Worker. Reads no forge comment.
+        ("forge_write_worker_tests.rs", "test fixture"),
         ("comment_trust.rs", "module docs"),
         ("comment_trust/tests.rs", "this test"),
     ];

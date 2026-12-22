@@ -223,6 +223,12 @@ pub fn run(raw: &[OsString]) -> i32 {
         // #12207: and the daemon's reader pool, for the served reads no
         // gateway profile answers (gateway, then readers, then the writer).
         crate::forge_identity::enable_front_readers();
+        // #17593: an ordinary `gh issue comment` / `gh pr comment` is offered
+        // to the github-write Worker. Off by default; anything it does not
+        // take continues below, unchanged.
+        if let Some(code) = worker_comment(raw) {
+            return code;
+        }
         if let Some(out) = serve(raw, &next) {
             record("revalidated", raw);
             let mut stdout = std::io::stdout().lock();
@@ -328,6 +334,78 @@ pub fn run(raw: &[OsString]) -> i32 {
     );
     eprintln!("gh (loom front): failed to exec {}: {err}", next.display());
     127
+}
+
+/// Offer a plain `gh issue comment` / `gh pr comment` to the github-write
+/// Worker (#17593, [`crate::forge_write_worker`]). `Some(code)` when the
+/// Worker settled it: `0` with the comment's URL on stdout, as `gh` prints
+/// it; [`EX_TEMPFAIL`] when the Worker is pacing the write, which is never
+/// re-sent on the session's credential; `1` on a rejected key. `None` is
+/// every other case (the route is off, the argv is not a plain comment, the
+/// body carries a control marker, the Worker's policy does not carry the
+/// write) and the caller goes on to the direct path as before.
+fn worker_comment(raw: &[OsString]) -> Option<i32> {
+    use crate::forge_write_worker::{self as worker, FrontBody, Outcome};
+    let args = raw
+        .iter()
+        .map(|a| a.to_str().map(str::to_string))
+        .collect::<Option<Vec<String>>>()?;
+    let comment = worker::parse_front_comment(&args)?;
+    let cwd = std::env::current_dir().ok()?;
+    // Before the body or the remotes are read: nearly every install is off.
+    if !worker::Settings::resolve(&cwd).enabled {
+        return None;
+    }
+    let nwo = match comment.repo.clone() {
+        Some(repo) => repo,
+        None => match std::env::var("GH_REPO").ok().filter(|r| !r.is_empty()) {
+            Some(r) => crate::forge_slug::valid_slug(&r).then_some(r)?,
+            None => implicit_repo(&git_remote_config(&cwd)?)?,
+        },
+    };
+    let body = match &comment.body {
+        FrontBody::Text(text) => text.clone(),
+        // An unreadable file is `gh`'s error to report.
+        FrontBody::File(path) => {
+            // gh still owns this path on a direct fallback. Opening a FIFO or
+            // reading pipe-backed /dev/stdin here would consume its only copy.
+            if !std::fs::metadata(path).ok()?.is_file() {
+                return None;
+            }
+            std::fs::read_to_string(path).ok()?
+        }
+    };
+    match worker::try_comment(&cwd, &nwo, comment.number, comment.is_pr, &body, &body) {
+        Outcome::Done(posted) => {
+            record("worker", raw);
+            forge_output::record_ambient(&ForgeOutput::Comment(comment.number));
+            let mut stdout = std::io::stdout().lock();
+            let _ = writeln!(stdout, "{}", posted.url);
+            let _ = stdout.flush();
+            Some(0)
+        }
+        Outcome::Direct(why) => {
+            if let Some(note) = why.note() {
+                eprintln!("gh (loom front): {note}");
+            }
+            None
+        }
+        Outcome::Retryable {
+            retry_after_s,
+            detail,
+            ..
+        } => {
+            eprintln!(
+                "gh (loom front): {}",
+                worker::retryable_message("the comment", retry_after_s, &detail)
+            );
+            Some(EX_TEMPFAIL)
+        }
+        Outcome::MayExist(why) | Outcome::Failed(why) => {
+            eprintln!("gh (loom front): github-write: {why}");
+            Some(1)
+        }
+    }
 }
 
 fn run_bypass_write(next: &Path, raw: &[OsString], depth: u32) -> Option<i32> {
@@ -638,7 +716,7 @@ const GIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
 /// `git config --get-regexp ^remote\.` in `cwd`, killed after
 /// [`GIT_BUDGET`]: a `git` that does not answer leaves the repo unknown (the
 /// call then keeps the session's credential), never the agent waiting.
-fn git_remote_config(cwd: &Path) -> Option<String> {
+pub(crate) fn git_remote_config(cwd: &Path) -> Option<String> {
     let mut cmd = std::process::Command::new("git");
     cmd.args(["config", "--get-regexp", r"^remote\."])
         .current_dir(cwd)
