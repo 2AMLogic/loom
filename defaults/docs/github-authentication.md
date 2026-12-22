@@ -909,11 +909,102 @@ stopped it, and why it was hard to diagnose:
   Before this every host kept claiming through the 2026-12-21 block (92
   attempts in 30 minutes). The hold is soft state: a captain restart forgets
   it, and the next refused lease comment reports it again.
+- **The captain budgets content creation (#17578).** Behind the same gate as
+  the hold, the captain grants a permit per content-creating write, from one
+  bucket for the fleet's writer, at the fleet store's `fleetDispatch.writeBudgetPerHour`
+  (default 240, never above 400, under GitHub's 500 an hour). In fleet mode a
+  claim spends one on its lease comment and is refused `write_queued` with
+  `retry_after_s` when none is free; a direct write asks on `/v1/write-permit`
+  (`loom-daemon fleet-dispatch write-permit acquire`). Which writes ask, and
+  which still go unpaced: [content-creation-budget.md](content-creation-budget.md).
 
 If you do have to visit several repositories from a shell, pace the
 invocations, and stop the whole loop at the first rate-limit refusal instead
 of moving on to the next repository. A partial answer with a healthy
 credential is better than a complete one that throttles the host.
+
+### Content-creating writes through the write Worker (#17593)
+
+GitHub limits how fast one identity may create content (comments, issues,
+pull requests, reviews), separately from the hourly quota. Until #17593 every
+such write from every host went direct to GitHub as the one dispatch App; on
+2026-12-21 that App made about 600 in an hour, GitHub refused more, and
+dispatch stopped for about 30 minutes (#17573). The operator ruled on
+2026-12-21 (recorded on #17593) that the writes which need no trusted author
+go through the `github-write` Worker, which writes as its own Apps and paces
+per App.
+
+**Off by default.** `forge.writeWorker.enabled: true` turns the route on
+(`LOOM_FORGE_WRITE_WORKER=1` / `0` overrides it either way for one process
+tree). With it off, nothing below runs: no key is read and no connection is
+opened. The client is the one `curation-complete` already uses
+(`fleet_curation_broker`): `GITHUB_WRITE_BROKER_URL`, and the host's
+`fleet-roles` caller key from `FLEET_ROLES_GITHUB_WRITE_KEY` or the `0600`
+file `~/.config/2am/github-write-fleet-roles.key`. With the route on and no
+usable key on a host, that host's writes stay direct and each says so on
+stderr.
+
+**Routed** (when the route is on):
+
+| Write | How it is made | Worker operation |
+|---|---|---|
+| An ordinary issue comment | `gh issue comment N --body/--body-file` through the agent `gh` front; `loom-daemon forge comment N` (`post-comment.sh`) | `comment` |
+| An ordinary PR conversation comment | `gh pr comment N …` through the front; `loom-daemon forge comment N --pr` | `comment_pr` |
+| An ordinary issue filing with only priority labels in the Loom namespace | `loom-daemon forge create-issue` (`create-issue.sh`) | `create_issue` |
+
+**Direct**, on the dispatch credential and under the captain's budget
+(#17578), each with its reason:
+
+| Write | Why it stays direct |
+|---|---|
+| Any comment carrying a Loom control marker: a lease or claim record, a verdict, a park or hold record, an operator decision or resolution, any other `<!-- loom:… -->` or role-namespaced (`<!-- champion:… -->`) marker, any other HTML comment, a `decision` code fence, a bare `loom:name=value` or `champion:token` record, a hold-release instruction (including “Clear the hold” and “Proceed with the merge”), a control phrase or role signature (`Champion Review:`, `Changes Requested`, `Automated by … role`, a line opening with ✅ or ❌), or a dependency declaration naming an issue (`Blocked by #12`, `Depends on #3`) | Loom reads control text by author ([`comment-trust.md`](comment-trust.md)). The Worker's Apps are not trusted authors, so a marker they posted would read as prose: the lease would not hold and the verdict would not count. The test is wide on purpose and does not look at quoting; an ambiguous body stays direct |
+| Every comment the daemon composes itself (lease records, stale-verdict notices, quarantine and watchdog notes) | They are the control surface above, and are not offered to the route at all |
+| PR creation (`create-pr.sh`, `gh pr create`) | It needs `pull_requests: write` on a pushed branch, which the Worker's issue and PR-comment Apps do not hold (operator ruling) |
+| Reviews (`gh pr review`, `post-verdict.sh`) | A verdict is control text, and the Worker offers no review operation |
+| Comment edits and deletes (`--edit-last`, `--delete-last`), issue and PR body edits, labels | Not content creation, and the Worker offers no edit operation to this route |
+| `gh issue comment` shapes the front does not reproduce exactly: a body on stdin or a one-shot stream (`--body-file -`, a pipe-backed `/dev/stdin`, or a FIFO), an editor or browser, a PR named by branch, a host-qualified repository, a raw `gh api …/comments` | The front routes only what it can parse without guessing. Use `--body` or `--body-file <path>` with a number |
+| A comment or filing whose target this checkout may not write ([`comment-trust.md`](comment-trust.md) § "Loom writes only to repos it manages") | The Worker's key reaches every repository its policy admits. The route asks the same managed-repository and WRITE question a direct write is asked, before any request, so it never widens where a role can write; the direct path then answers as it does today |
+| `gh issue create` typed directly | Roles file through `create-issue.sh`; a raw create keeps `gh`'s own behaviour |
+| A filing from Architect, Hermit or Auditor, or any filing with a Loom stage label, including `loom:triage`, `loom:architect`, `loom:hermit` and `loom:auditor` | Promotion checks the issue author. The Worker's basic issue App cannot supply the trusted provenance that gate requires. Proposal routing needs both Worker label support and provenance accepted by the existing promotion gate. Adding a stage label to `forge.writeWorker.createLabels` alone keeps the filing direct |
+| An ordinary filing requesting a priority label outside `forge.writeWorker.createLabels` | The operator's list restricts which priority labels the Worker may set |
+| A comment or filing past the Worker's limits (body over 60,000 characters, title over 256, more than 10 labels, an empty body) | The Worker would refuse it; no request is made |
+| GitHub Enterprise, Gitea, a host-qualified repository argument, or a checkout whose effective origin and selected target cannot be verified as the same github.com repository | The Worker addresses github.com by owner and repository name. A permission grant on another host cannot authorize sending it the body |
+
+**Worker responses**
+
+| Response | Action |
+|---|---|
+| `2xx` with the expected result | Print the URL or the requested JSON. The Worker can confirm an earlier write by replaying its result. |
+| `429` or `503 pacing_unavailable` | Wait within the 45-second budget, or exit `75` when every attempt is known to have been refused before writing. A daily cap immediately defers. The filing wrapper passes this exit code to its caller. |
+| Transport failure, timeout or other `5xx` | Retry in this command with the same caller, payload and key. After at most four attempts, an unresolved write exits `1` and requires reconciliation. |
+| A recognized pre-write policy refusal, such as `403 repo_not_allowed`, `403 label_refused`, `400 not_a_pull_request` or `503 not_configured` | Use the direct path only when every attempt is known to be unwritten. |
+| Unknown response, unreadable success, or a refusal after any possibly committed attempt | Exit `1` and reconcile. A later throttle or policy refusal settles only its own attempt. Issue JSON reports `may_exist: true`. |
+| `401` or `409` | Exit `1`. Inspect the credential or key conflict. An earlier uncertain attempt still requires reconciliation. |
+
+**Retries and handoff.** The content key covers the operation, repository,
+target and payload. It survives a change of sweep. The Worker retains replay
+records for 24 hours **per authenticated caller**. Two hosts with different
+caller keys cannot replay each other's records. Before a new submission, Loom
+reads the target's GitHub comments or issues over that window. A matching
+Worker App author, fleet attribution, operation, marker key and payload recover
+the existing URL across callers. An incomplete read or an edited matching write
+stops the command for reconciliation.
+
+Only exit `75` schedules a later attempt. After an uncertain exit, stop
+automatic submission. Carry the reported operation, repository and marker key
+into the handoff. Inspect the target's comments or filed issues on GitHub for
+the Worker App's matching `<!-- 2am-bot-issues <caller> <op> <key> -->` and
+payload. Use the existing URL if present. If the original attempt is still
+outstanding or its outcome cannot be established, keep the write stopped.
+Resubmit only after confirming that it finished without creating the content.
+
+**What a routed write looks like.** The comment or issue is authored by the
+Worker's App (`2am-bot-issues-…[bot]` or `2am-pr-write-…[bot]`), ends with
+the Worker's attribution footer, and an issue also carries `bot-filed`. Its
+author is not a trusted one, so it is prose to every Loom reader: it is not a
+trusted input to a step's fingerprint and cannot carry a marker. It does not
+appear as an `invoke github` write on the dispatch credential; the Worker's
+own telemetry (`service.name = github-write`) records it per host key.
 
 ## Filing issues under GraphQL exhaustion
 

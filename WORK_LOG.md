@@ -17,8 +17,30 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-22
+
+- **PR #17600**: feat(burst): captain controls through MCP; crew burst state in status, ticks and run spans
+- **PR #17599**: fleet-dispatch: pace the remaining direct writes with the captain's budget (#17578)
+- **PR #17595**: feat(forge): route ordinary role comments and proposal issues through the github-write Worker
+- **PR #17597**: fix(resync): restrict Git source walks to tracked files
+- **PR #17594**: feat(fleet-dispatch): captain-side content-creation budget per writer identity
+- **PR #17582**: feat(observability): classify invoke github spans as content_creating, other_write or read
+- **Issue #17560** (closed): Expose captain controls through MCP and report burst state at launch
+- **Issue #17578** (closed): Captain-side content-creation budget per writer identity for remaining direct writes
+- **Issue #17593** (closed): Route fleet roles' ordinary comments and proposal issues through the github-write Worker
+- **Issue #17592** (closed): resync-installed.sh: resync_tree() still ships untracked/ignored files from a Git-backed source (hooks, scripts, docs, commands)
+- **Issue #17574** (closed): Classify invoke github spans as content-creating vs other writes
+- **PR #17591**: feat(burst): apply the captain's overlay on crew daemons and expire it locally (#17558)
+- **Issue #17558** (closed): Apply the active fleet overlay to new crew launches and expire it locally
+- **PR #17588**: fix(resync): ship only Git-tracked skill files from a Git-backed source
+- **Issue #17583** (closed): resync-installed.sh --source copies ignored, untracked files under defaults/.agents/skills into the consumer
+
 ### 2026-12-21
 
+- **PR #17589**: feat(burst): run the store's burst calendar on the captain, with an optional quota gate
+- **PR #17584**: feat(observability): add the saved guard-soak query for the #17242 gates
+- **Issue #17559** (closed): Run recurring burst windows with manual override and an optional quota gate
+- **Issue #17569** (closed): Add a saved guard-soak query: the #17242 gates and the per-rule review from guard.shadow and guard.verdict spans
 - **PR #17586**: feat(fleet-dispatch): hold the fleet on a GitHub content-creation block
 - **PR #17581**: fix(forge): route role listings through the read pool
 - **PR #17585**: test(guard): feed the install-matrix probe by redirection, not pipeline
@@ -4290,34 +4312,6 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 - **Issue #13077** (closed): Narration: dispatch_digest_<seq> task ids collide across hosts and restarts
 - **PR #13084**: refactor(daemon): remove dead classify_input and stale dead_code allows
 - **Issue #13081** (closed): Remove dead InFlightAgent::classify_input and stale allow(dead_code) in activity db
-
-### 2026-10-22
-
-- **PR #13082**: test: pin stage-entry sources at tick level for mirror vs direct snapshots
-- **Issue #12312** (closed): Direct backend: standalone Loom discovery (GitHub or Gitea, `gh` only, the default), forge-neutral, one snapshot per tick, ETag cache and gatherConcurrency; CI parity tests for both forges
-- **PR #13075**: feat: keep one in-place status reaction per issue thread root in the fleet room
-- **Issue #13069** (closed): Narration: one status line per issue in the fleet room (react/edit in place, never touch the completion)
-- **PR #13072**: feat: route handoff envelopes to optional alerts room
-- **Issue #13070** (closed): Narration: optional alerts room for handoff/fleet-degraded envelopes (LOOM_SAFEHOUSE_ROOM_ALERTS)
-- **PR #13076**: fix(safehouse): stop claim ads threading, one heartbeat per host, qualify child task ids
-- **PR #13073**: chore(deps): Bump ip-address from 10.7.2 to 10.7.4 in /mcp-loom
-- **PR #13060**: feat: post a daemon-side reason comment when a Builder step ends noop or failed
-- **Issue #13054** (closed): Already-satisfied or verification-only issues loop: a no-op Builder result returns them to loom:issue and they are re-offered indefinitely
-- **PR #13066**: fix(security): refresh certificate validation and image runtimes
-- **PR #13064**: chore(harness): track latest CLIs — opencode 1.19.3→1.19.4
-- **PR #13061**: fix: clear check-claim MERGED_PR leg when issue was re-promoted after merge
-- **PR #13059**: fix: name MERGED_PR and TRIAGE as Builder refusal tokens
-- **Issue #13057** (closed): Dispatch keeps re-offering an issue whose claim guard deterministically hard-aborts
-- **Issue #13053** (closed): check-claim "work shipped" leg traps an issue the Champion re-promoted with remaining scope in a redispatch loop
-- **Issue #13024** (closed): [ci-daily] Supply Chain
-- **Issue #13006** (closed): Emit the daemon's captain status as a native OTLP carrier (is_captain) for the dashboard's SigNoz Live board
-- **PR #13010**: feat: emit loom.host.is_captain gauge over OTLP
-- **Issue #13047** (closed): Dedupe multi-line pass()/fail() helpers in 31 test suites via lib/assert.sh
-- **Issue #13045** (closed): Remove stale references to the retired shell-budget gate (#12106 leftovers)
-- **PR #13048**: refactor: source lib/assert.sh in 31 test suites with multi-line pass()/fail()
-- **PR #13046**: docs: remove stale references to the retired shell-budget gate
-- **Issue #12862** (closed): Design review: preserve worktree confinement while supporting orchestration checkpoint writes
-- **Issue #12808** (closed): The daemon stops calling the loom-ui dashboard: remove the /ingest exporter and the native-only queue.snapshot
 
 ### 2026-08-09 — Residual gap notice (superseded by the 2026-08-13 notice above)
 

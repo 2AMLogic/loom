@@ -33,6 +33,12 @@
 //!   can call has heartbeated; a host not in fleet mode, or unresolved, never
 //!   calls, so waiting for it would only ever run the window to its time
 //!   bound.
+//! - **The content-creation budget's rate** (#17578): `fleetDispatch.
+//!   writeBudgetPerHour` from `config.defaults` alone — every host writes as
+//!   the one dispatch App, so the rate is the fleet's, not a host's, and the
+//!   host tiers do not overlay it. Clamped under GitHub's ceiling
+//!   ([`crate::fleet_dispatch::write_budget::rate_from_config`]); absent is
+//!   the default.
 //!
 //! The config tiers (`config.hosts.<name>`) are keyed by the host's name;
 //! the roster is keyed by its `host_id`, the id a caller's body carries.
@@ -47,6 +53,7 @@ use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
 
 use super::identity::TailnetNode;
+use super::write_budget::{self, Rate};
 use crate::fleet_store::compiled::Compiled;
 use crate::fleet_store::dispatchers::{self, normalise_node as normalise};
 
@@ -61,16 +68,27 @@ pub struct RosterHost {
     pub fleet_mode: bool,
 }
 
-/// The host roster.
+/// The host roster, and the fleet-wide rate of the captain's content-creation
+/// budget (#17578).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Roster {
     hosts: BTreeMap<String, RosterHost>,
+    write_budget: Rate,
+    write_budget_warning: Option<String>,
 }
 
 impl Roster {
-    /// A roster of `hosts` (tests and [`RosterSource`] implementations).
+    /// A roster of `hosts` (tests and [`RosterSource`] implementations) at
+    /// the default budget rate.
     #[must_use]
     pub fn new(hosts: BTreeMap<String, RosterHost>) -> Self {
+        Self::with_write_budget(hosts, Rate::default())
+    }
+
+    /// A roster of `hosts` whose captain grants `rate` content-creating
+    /// writes an hour per writer identity.
+    #[must_use]
+    pub fn with_write_budget(hosts: BTreeMap<String, RosterHost>, rate: Rate) -> Self {
         Self {
             hosts: hosts
                 .into_iter()
@@ -79,7 +97,22 @@ impl Roster {
                     (id, h)
                 })
                 .collect(),
+            write_budget: rate,
+            write_budget_warning: None,
         }
+    }
+
+    /// `fleetDispatch.writeBudgetPerHour`, clamped under GitHub's ceiling.
+    #[must_use]
+    pub const fn write_budget(&self) -> Rate {
+        self.write_budget
+    }
+
+    /// Why the store's `fleetDispatch.writeBudgetPerHour` was not taken as
+    /// it stood, when it was not.
+    #[must_use]
+    pub fn write_budget_warning(&self) -> Option<&str> {
+        self.write_budget_warning.as_deref()
     }
 
     /// Read the roster from a compiled `fleet.json`. Fails when
@@ -103,7 +136,16 @@ impl Roster {
                 (d.id().to_string(), host)
             })
             .collect();
-        Ok(Self { hosts })
+        let (write_budget, write_budget_warning) = write_budget::rate_from_config(
+            doc.fleet_defaults()
+                .get("fleetDispatch")
+                .and_then(|v| v.get("writeBudgetPerHour")),
+        );
+        Ok(Self {
+            hosts,
+            write_budget,
+            write_budget_warning,
+        })
     }
 
     /// The `host_id` `node` maps to, `None` when no entry names it.
@@ -303,6 +345,61 @@ mod tests {
         assert_eq!(roster.host_ids().len(), 4);
         assert_eq!(roster.callable(), 2);
         assert_eq!(roster.unresolved(), vec!["worker-c".to_string(), "worker-d".to_string()]);
+    }
+
+    /// A compiled store whose `config.defaults.fleetDispatch` is `fleet`.
+    fn compiled_with(fleet: Value) -> Compiled {
+        let doc = json!({
+            "_generated": {"schema_version": 1},
+            "root": "~/src",
+            "repos": [],
+            "state": {},
+            "dispatch": {"dispatchers": []},
+            "hosts": [],
+            "config": {"defaults": {"fleetDispatch": fleet}}
+        });
+        crate::fleet_store::compiled::parse(&doc.to_string()).unwrap()
+    }
+
+    /// #17578: the budget's rate is the fleet's, from `config.defaults`
+    /// alone — the host tiers do not overlay it — and is clamped under the
+    /// ceiling with a warning for the captain's log.
+    #[test]
+    fn the_write_budget_rate_is_fleet_wide_and_clamped() {
+        let rate = |budget: Value| {
+            Roster::from_compiled(&compiled_with(json!({
+                "enabled": false, "writeBudgetPerHour": budget
+            })))
+            .unwrap()
+        };
+        let bare = Roster::from_compiled(&compiled_with(json!({"enabled": false}))).unwrap();
+        assert_eq!(bare.write_budget(), Rate::default());
+        assert_eq!(bare.write_budget_warning(), None);
+        let r = rate(json!(300));
+        assert_eq!((r.write_budget().per_hour(), r.write_budget_warning()), (300, None));
+        let r = rate(json!(5_000));
+        assert_eq!(r.write_budget().per_hour(), write_budget::MAX_PER_HOUR);
+        assert!(r.write_budget_warning().is_some());
+        let r = rate(json!(0));
+        assert_eq!(r.write_budget(), Rate::default());
+        assert!(r.write_budget_warning().is_some());
+        // The host tiers are a host's; the rate is the fleet's.
+        let doc = json!({
+            "_generated": {"schema_version": 1},
+            "root": "~/src", "repos": [], "state": {},
+            "dispatch": {"dispatchers": ["worker-a"]},
+            "hosts": [record("worker-a", "id-a", Some("n-a"))],
+            "config": {
+                "defaults": {"fleetDispatch": {"enabled": false}},
+                "hosts": {"worker-a": {"local": {"fleetDispatch": {
+                    "enabled": true, "writeBudgetPerHour": 100
+                }}}}
+            }
+        });
+        let doc = crate::fleet_store::compiled::parse(&doc.to_string()).unwrap();
+        let r = Roster::from_compiled(&doc).unwrap();
+        assert_eq!(r.write_budget(), Rate::default(), "a host tier is not the fleet's rate");
+        assert!(r.host_for(&node("n-a")).is_some(), "the rest of the roster still reads");
     }
 
     #[test]

@@ -87,6 +87,14 @@ pub(super) fn classify(
         }),
         // #12641: the tick stopped the read; not a reader shed.
         Ok(GhCompletion::DeadlineReached) => CmdOutcome::Unavailable(Unavailable::DeadlineReached),
+        // #17578: the captain said to wait; nothing was sent.
+        Ok(GhCompletion::WriteDeferred {
+            reason,
+            retry_after_s,
+        }) => CmdOutcome::Unavailable(Unavailable::WriteDeferred {
+            reason,
+            retry_after_s,
+        }),
         Err(ExecError::Spawn(e)) => CmdOutcome::Unavailable(Unavailable::Spawn(e.to_string())),
         Err(ExecError::Collect(e)) => CmdOutcome::Unavailable(Unavailable::Collect(e.to_string())),
     }

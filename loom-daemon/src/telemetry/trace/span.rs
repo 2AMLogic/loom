@@ -364,6 +364,9 @@ pub fn bounded_attributes(attributes: &TraceAttributes) -> TraceAttributes {
                     // #16598: the API-key pool label a launch selected, on the
                     // run span and the attempt that closes above it.
                     | "loom.pool.key"
+                    // #17560: whether the fleet burst overlay was in force
+                    // for the launch, on its `loom.runtime.run` span.
+                    | "loom.burst.active"
                     | "loom.configured_model"
                     | "loom.result"
                     | "loom.failure_class"

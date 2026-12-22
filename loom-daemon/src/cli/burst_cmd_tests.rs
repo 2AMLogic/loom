@@ -44,7 +44,7 @@ impl Fleet {
         let tmp = TempDir::new().unwrap();
         let mut doc = sample_compiled();
         doc["root"] = json!(tmp.path().join("src"));
-        doc["repos"][0]["config"] = json!({"runtimes": {"defaultModel": "baseline"}});
+        doc["repos"][0]["config"] = json!({"autonomous": {"model": "baseline"}});
         if let Some(burst) = burst {
             doc["burst"] = burst;
         }
@@ -60,7 +60,7 @@ impl Fleet {
     /// A one-hour default and a two-hour maximum.
     fn defined() -> Self {
         Self::new(Some(json!({
-            "overlay": {"runtimes": {"defaultModel": "strong"}},
+            "overlay": {"autonomous": {"model": "strong"}},
             "default_hours": 1,
             "max_hours": 2
         })))
@@ -721,4 +721,316 @@ fn a_manual_interval_json_carries_no_occurrence_key() {
     assert!(!std::fs::read_to_string(fleet.ledger().history_path())
         .unwrap()
         .contains("occurrence"));
+}
+
+/// The daemon's `Request::Burst` (#17560) and the CLI over one ledger: an
+/// attended MCP session and a shell on the captain decide alike, with the
+/// same refusals, and a crew daemon cannot establish an interval of its own
+/// through either. [`served`] is what the daemon's IPC handler runs; `run`
+/// and `run_as` are the CLI.
+mod attended {
+    use super::*;
+    use crate::cli::burst_cmd::served;
+    use crate::types::{BurstReply, BurstVerb};
+
+    /// The wire's `on` for the store's default length, asked by alice.
+    fn wire_on(reason: &str) -> BurstVerb {
+        BurstVerb::On {
+            hours: None,
+            reason: reason.to_string(),
+            by: Some("alice".to_string()),
+        }
+    }
+    const STATUS: BurstVerb = BurstVerb::Status { json: false };
+    const STATUS_JSON: BurstVerb = BurstVerb::Status { json: true };
+
+    fn wire_off(by: Option<&str>, reason: &str) -> BurstVerb {
+        BurstVerb::Off {
+            reason: reason.to_string(),
+            by: by.map(str::to_string),
+        }
+    }
+
+    impl Fleet {
+        /// The daemon's answer for `verb` at `now` on `host`.
+        fn served_as(
+            &self,
+            captain: Option<&str>,
+            host: &str,
+            verb: &BurstVerb,
+            now: DateTime<Utc>,
+        ) -> BurstReply {
+            let defined = || self.definition();
+            let site = Site {
+                gate: resolve_gate(captain, host),
+                host_id: host,
+                ledger: Some(self.ledger()),
+                defined: &defined,
+            };
+            served(&site, verb, now)
+        }
+
+        fn served(&self, verb: &BurstVerb, now: DateTime<Utc>) -> BurstReply {
+            self.served_as(Some(CAPTAIN), CAPTAIN, verb, now)
+        }
+    }
+
+    /// A burst started through the daemon is the one the CLI shows, with the
+    /// same absolute deadline, and the CLI's `off` is what the daemon's
+    /// status then reports.
+    #[test]
+    fn a_start_through_the_daemon_is_the_clis_interval_and_the_clis_off_is_its_status() {
+        let fleet = Fleet::defined();
+        let started = fleet.served(&wire_on("use the weekly quota"), at(9, 0));
+        assert_eq!(started.code, 0, "{}", started.stderr);
+        assert_eq!(
+            started.stdout,
+            "burst started: active until 2026-12-21T10:00:00Z (1h), by alice: use the weekly quota"
+        );
+        let (_, json) = both_statuses(&fleet, at(9, 18));
+        assert_eq!(json["active"], true);
+        assert_eq!(json["interval"]["until"], "2026-12-21T10:00:00Z");
+        assert_eq!(json["interval"]["by"], "alice");
+
+        let stopped = fleet.run(&off(Some("bob"), "pools are busy"), at(9, 20));
+        assert_eq!(stopped.code, 0, "{}", stopped.stderr);
+        let seen = fleet.served(&STATUS, at(9, 21));
+        assert_eq!(seen.code, 0, "{}", seen.stderr);
+        assert_eq!(
+            seen.stdout,
+            "burst: inactive\n  last      2026-12-21T09:00:00Z to 2026-12-21T10:00:00Z\n  by        \
+             alice (manual)\n  reason    use the weekly quota\n  stopped   2026-12-21T09:20:00Z by \
+             bob (manual): pools are busy"
+        );
+        let history: Vec<_> = fleet
+            .ledger()
+            .history()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.event)
+            .collect();
+        assert_eq!(history, [Event::Started, Event::Stopped], "one ledger, two writers");
+    }
+
+    /// The other way round: the CLI starts, the daemon reads and ends.
+    #[test]
+    fn a_start_by_the_cli_is_read_and_ended_through_the_daemon() {
+        let fleet = Fleet::defined();
+        assert_eq!(fleet.run(&on(None, Some("alice"), "quota"), at(9, 0)).code, 0);
+
+        let seen = fleet.served(&STATUS_JSON, at(9, 5));
+        assert_eq!(seen.code, 0, "{}", seen.stderr);
+        let json: Value = serde_json::from_str(&seen.stdout).unwrap();
+        assert_eq!(json["active"], true);
+        assert_eq!(json["interval"]["until"], "2026-12-21T10:00:00Z");
+
+        let stopped = fleet.served(&wire_off(Some("bob"), "done"), at(9, 10));
+        assert_eq!(stopped.code, 0, "{}", stopped.stderr);
+        assert_eq!(
+            stopped.stdout,
+            "burst stopped: it began 2026-12-21T09:00:00Z and was due to end 2026-12-21T10:00:00Z"
+        );
+        assert_eq!(both_statuses(&fleet, at(9, 11)).1["active"], false);
+    }
+
+    /// An over-limit extension through the daemon is refused exactly as the
+    /// CLI refuses it, and the accepted deadline stands.
+    #[test]
+    fn an_over_limit_extension_is_the_clis_refusal_and_preserves_the_deadline() {
+        let fleet = Fleet::defined();
+        fleet.run(&on(None, Some("alice"), "quota"), at(9, 0));
+        fleet.run(&on(Some(1.5), Some("alice"), "to the limit"), at(9, 30));
+        let asked = BurstVerb::On {
+            hours: Some(2.0),
+            reason: "a bit more".to_string(),
+            by: Some("alice".to_string()),
+        };
+        let refused = fleet.served(&asked, at(9, 45));
+        assert_eq!(refused.code, EX_REFUSED);
+        assert!(refused.stdout.is_empty());
+        // The same instant, so the wording is comparable word for word.
+        let cli = fleet.run(&on(Some(2.0), Some("alice"), "a bit more"), at(9, 45));
+        assert_eq!((cli.code, cli.stderr.as_str()), (refused.code, refused.stderr.as_str()));
+        assert_eq!(
+            refused.stderr,
+            "burst on refused: ending 2h from now would make this burst 2h45m long, and the store \
+             allows 2h. It may run until 2026-12-21T11:00:00Z at the latest. The burst still ends at \
+             2026-12-21T11:00:00Z."
+        );
+        let (_, json) = both_statuses(&fleet, at(9, 47));
+        assert_eq!(json["interval"]["until"], "2026-12-21T11:00:00Z");
+        assert_eq!(json["interval"]["extensions"].as_array().unwrap().len(), 1);
+    }
+
+    /// With no definition and no active interval, the two interfaces give
+    /// one refusal for every verb, and only the refused start is recorded.
+    #[test]
+    fn with_no_definition_both_interfaces_agree_on_refusal() {
+        let fleet = Fleet::new(None);
+        let verbs = [
+            ("on", &wire_on("use the weekly quota"), on(None, None, "use the weekly quota")),
+            ("off", &wire_off(None, "twice"), off(None, "twice")),
+            ("status", &STATUS, super::STATUS),
+            ("status", &STATUS_JSON, super::STATUS_JSON),
+        ];
+        for (verb, wire, cli) in verbs {
+            let served = fleet.served(wire, at(9, 0));
+            let cli = fleet.run(&cli, at(9, 0));
+            assert_eq!(served.code, EX_REFUSED, "{verb}");
+            assert_eq!(cli.code, EX_REFUSED, "{verb}");
+            assert!(served.stdout.is_empty(), "{verb}");
+            assert_eq!(served.stderr, cli.stderr, "{verb}");
+            assert!(
+                served.stderr.starts_with(&format!(
+                    "burst {verb} refused: the fleet store defines no burst"
+                )),
+                "{}",
+                served.stderr
+            );
+        }
+        let history: Vec<_> = fleet
+            .ledger()
+            .history()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.event)
+            .collect();
+        // One refused start per interface, and nothing else.
+        assert_eq!(history, [Event::Refused; 2]);
+    }
+
+    /// A crew daemon cannot establish its own interval: through the daemon,
+    /// as through the CLI, every verb is the gate's refusal and nothing is
+    /// written on that host.
+    #[test]
+    fn a_crew_daemon_cannot_establish_its_own_interval() {
+        let fleet = Fleet::defined();
+        let before = fleet.files();
+        for verb in [
+            &wire_on("use the weekly quota"),
+            &wire_off(None, "stop"),
+            &STATUS,
+            &STATUS_JSON,
+        ] {
+            let reply = fleet.served_as(Some(CAPTAIN), "loom-worker-2", verb, at(9, 0));
+            assert_eq!(reply.code, EX_NOT_CAPTAIN);
+            assert!(reply.stdout.is_empty());
+            assert_eq!(
+                reply.stderr,
+                format!(
+                    "burst {} refused: this host (loom-worker-2) is not the fleet captain. The \
+                     captain, loom-worker-1, owns the burst: run this there.",
+                    verb_name(verb)
+                )
+            );
+        }
+        assert_eq!(fleet.files(), before, "no ledger on the crew host");
+        assert!(!fleet.ledger().history_path().exists());
+    }
+
+    fn verb_name(verb: &BurstVerb) -> &'static str {
+        match verb {
+            BurstVerb::On { .. } => "on",
+            BurstVerb::Off { .. } => "off",
+            BurstVerb::Status { .. } => "status",
+        }
+    }
+
+    /// `--hours` the CLI's parser rejects is refused the same way here, as
+    /// an unusable flag (exit 2), before anything is read or written.
+    #[test]
+    fn an_unusable_hours_is_the_clis_unusable_flag() {
+        let fleet = Fleet::defined();
+        for hours in [0.0, -1.0, f64::NAN, f64::INFINITY, 0.0001] {
+            let asked = BurstVerb::On {
+                hours: Some(hours),
+                reason: "quota".to_string(),
+                by: None,
+            };
+            let reply = fleet.served(&asked, at(9, 0));
+            assert_eq!(reply.code, EX_USAGE, "{hours}");
+            assert_eq!(
+                reply.stderr,
+                format!("burst on: error: `{hours}` is not a number of hours above zero")
+            );
+        }
+        assert!(!fleet.ledger().history_path().exists(), "nothing was written");
+        // A usable one is the CLI's length, to the second.
+        let asked = BurstVerb::On {
+            hours: Some(1.5),
+            reason: "quota".to_string(),
+            by: Some("alice".to_string()),
+        };
+        assert_eq!(fleet.served(&asked, at(9, 0)).code, 0);
+        assert_eq!(both_statuses(&fleet, at(9, 1)).1["interval"]["until"], "2026-12-21T10:30:00Z");
+    }
+
+    /// The frames the MCP client sends and reads (mcp-loom `tools/burst.ts`).
+    #[test]
+    fn the_wire_carries_each_verb_and_the_clis_answer() {
+        use crate::types::{Request, Response};
+        let frame = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        let cases = [
+            (
+                r#"{"type":"Burst","payload":{"verb":"on","hours":1.5,"reason":"quota","by":"alice"}}"#,
+                BurstVerb::On {
+                    hours: Some(1.5),
+                    reason: "quota".to_string(),
+                    by: Some("alice".to_string()),
+                },
+            ),
+            (
+                r#"{"type":"Burst","payload":{"verb":"on","reason":"quota"}}"#,
+                BurstVerb::On {
+                    hours: None,
+                    reason: "quota".to_string(),
+                    by: None,
+                },
+            ),
+            (
+                r#"{"type":"Burst","payload":{"verb":"off","reason":"done"}}"#,
+                BurstVerb::Off {
+                    reason: "done".to_string(),
+                    by: None,
+                },
+            ),
+            (
+                r#"{"type":"Burst","payload":{"verb":"status"}}"#,
+                BurstVerb::Status { json: false },
+            ),
+            (
+                r#"{"type":"Burst","payload":{"verb":"status","json":true}}"#,
+                BurstVerb::Status { json: true },
+            ),
+        ];
+        for (text, verb) in cases {
+            let parsed = serde_json::from_str::<Request>(text).unwrap();
+            let Request::Burst(parsed) = parsed else {
+                panic!("{text} is not a Burst request");
+            };
+            assert_eq!(
+                serde_json::to_value(Request::Burst(parsed)).unwrap(),
+                frame(text),
+                "{text}"
+            );
+            assert_eq!(serde_json::to_value(Request::Burst(verb)).unwrap(), frame(text), "{text}");
+        }
+        // A frame without its required reason is a protocol error, not an
+        // empty reason reaching the captain's history.
+        assert!(
+            serde_json::from_str::<Request>(r#"{"type":"Burst","payload":{"verb":"on"}}"#).is_err()
+        );
+        let reply = Response::Burst(BurstReply {
+            code: EX_REFUSED,
+            stdout: String::new(),
+            stderr: "burst on refused: …".to_string(),
+        });
+        let json = serde_json::to_string(&reply).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"Burst","payload":{"code":5,"stdout":"","stderr":"burst on refused: …"}}"#
+        );
+        let back: Response = serde_json::from_str(&json).unwrap();
+        assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&reply).unwrap());
+    }
 }

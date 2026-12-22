@@ -603,3 +603,40 @@ fn with_fleet_hold_is_a_no_op_without_a_note_and_yields_to_a_local_stop() {
     assert!(both.is_draining());
     assert!(!both.is_fleet_held(), "a local operator stop is the more specific intent");
 }
+
+/// #17558: a burst in force changes nothing about a pause or a drain. The
+/// store's `paused` still holds, the hold still sets the one flag the role
+/// loops and the work finder fold into their halt checks, and the overlay — a
+/// configuration for new work, not a dispatch decision — stays what it is
+/// while nothing new starts under it.
+#[test]
+fn a_burst_in_force_changes_nothing_about_a_pause_or_a_drain() {
+    use crate::fleet_burst::overlay::{apply, current_for, BurstState, TestScope};
+
+    let root = tempfile::tempdir().unwrap();
+    let _scope = TestScope::enabled(root.path());
+    assert!(apply(
+        root.path(),
+        Some(BurstState {
+            interval: "20261221T090000Z-1".into(),
+            until: Utc::now() + Duration::hours(1),
+            overlay: json!({"autonomous": {"roleRunner": {"intervalSecs": 60}}}),
+        })
+    ));
+    assert!(current_for(root.path()).is_some());
+
+    let (paused, _d) = pass_for(sample_state_files(), "build-2");
+    assert_eq!(paused.enforcement(), Enforcement::Hold);
+    assert_eq!(timer_action(paused.enforcement(), false), TimerAction::Hold);
+
+    let drain = crate::ipc::DrainState::new().with_fleet_hold(Some(hold_note(
+        &paused,
+        "build-2",
+        "acme/fleet",
+    )));
+    assert!(drain.is_draining(), "paused holds new work, burst or not");
+    assert!(drain.is_fleet_held());
+    assert!(current_for(root.path()).is_some(), "and leaves the overlay alone");
+
+    assert_eq!(timer_action(Enforcement::Proceed, true), TimerAction::Release);
+}

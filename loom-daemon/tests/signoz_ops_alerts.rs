@@ -252,7 +252,8 @@ fn fleet_queue_batches() -> &'static [loom_daemon::telemetry::MetricPointsRecord
         drawn.deferred_capacity = 1;
         drawn.queue[0].disposition = Some(QueueDisposition::Dispatched);
         drawn.queue[1].disposition = Some(QueueDisposition::DeferredCapacity);
-        let (slow_complete, _) = work_finder::publish_tick(&drawn, 2, slow_listed, &[], None);
+        let (slow_complete, _) =
+            work_finder::publish_tick(&drawn, 2, slow_listed, &[], None, Default::default());
         assert!(
             PendingListedQueue::start(&report, slow_complete).is_none(),
             "the following tick must leave the preceding completion's minute alone"
