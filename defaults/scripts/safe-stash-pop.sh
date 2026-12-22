@@ -401,10 +401,13 @@ fi
 # Rollback precondition #1: the stash entry must still exist. A conflicting pop
 # keeps it, but verify rather than assume — if it is gone for any reason, the
 # conflicted working tree is the ONLY copy of that work and must not be reset.
+# Each lookup counts only when git itself succeeded: a stack listing that
+# printed the SHA and then failed is not proof the entry survived.
 STASH_STILL_PRESENT=false
 if [[ "$(git -C "$REPO" rev-parse --verify --quiet "${STASH_REF}^{commit}" 2>/dev/null)" == "$STASH_SHA" ]]; then
     STASH_STILL_PRESENT=true
-elif grep -qxF "$STASH_SHA" <<< "$(git -C "$REPO" stash list --format='%H' 2>/dev/null || true)"; then
+elif STASH_LISTING="$(git -C "$REPO" stash list --format='%H' 2>/dev/null)" \
+        && grep -qxF "$STASH_SHA" <<< "$STASH_LISTING"; then
     STASH_STILL_PRESENT=true
 fi
 

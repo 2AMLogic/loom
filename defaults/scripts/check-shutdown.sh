@@ -51,8 +51,12 @@ REPO_ROOT="$(_find_repo_root 2>/dev/null || echo "$PWD")"
 
 # Handle worktrees - find the main workspace
 if [ -f "$REPO_ROOT/.git" ]; then
-    # We're in a worktree, find main workspace
-    MAIN_WORKSPACE="$(git -C "$REPO_ROOT" worktree list | head -1 | awk '{print $1}' || true)"
+    # We're in a worktree, find main workspace. The porcelain listing names it
+    # first, as "worktree <path>", and keeps the whole path; the default
+    # listing is column-separated, so a path with a space cannot be read back.
+    WORKTREE_LISTING="$(git -C "$REPO_ROOT" worktree list --porcelain || true)"
+    IFS= read -r MAIN_WORKSPACE <<< "$WORKTREE_LISTING" || true
+    MAIN_WORKSPACE="${MAIN_WORKSPACE#worktree }"
 else
     MAIN_WORKSPACE="$REPO_ROOT"
 fi

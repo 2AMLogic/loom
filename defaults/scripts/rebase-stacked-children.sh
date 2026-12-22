@@ -270,8 +270,8 @@ _merge_one_stacked_child() {
         parent_tip="$(git rev-parse "origin/$parent_branch" 2>/dev/null || echo unknown)"
         marker="<!-- loom:destack-conflict parent=$parent_tip -->"
         warn "Merging origin/$parent_branch into '$child_branch' conflicts — nothing pushed, handing off on PR #$child_pr"
-        comments="$(gh pr view "$child_pr" --repo "$REPO_NWO" --json comments --jq '.comments[].body' 2>/dev/null || true)"
-        if grep -qF -- "$marker" <<< "$comments"; then
+        if comments="$(gh pr view "$child_pr" --repo "$REPO_NWO" --json comments --jq '.comments[].body' 2>/dev/null)" \
+            && grep -qF -- "$marker" <<< "$comments"; then
             info "PR #$child_pr already carries the conflict comment for parent tip $parent_tip — not re-posting"
             return 0
         fi

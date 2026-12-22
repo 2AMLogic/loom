@@ -19,6 +19,8 @@
 #   7. The same paths with the usage-record helper (#17622) installed, so its
 #      block really runs under strict mode: one record per run, and a recorder
 #      that fails changes neither the output nor the exit code.
+#   8. No argument, from a linked worktree of a main checkout whose path
+#      contains spaces: the marker lives in the main checkout and is still found.
 #
 # Hermetic: a throwaway git repo carrying two install shapes of the script (a
 # partial one with only lib/repo-root.sh, and a full one with the usage-record
@@ -50,7 +52,7 @@ assert_no_grep '^ISSUE_NUMBER="\$1"$' "$SHUTDOWN_SH" \
     "the optional issue argument is read with a default, so nounset cannot abort a no-argument run"
 
 # --- Fixture -----------------------------------------------------------------
-TMP="$(mktemp -d /tmp/loom-check-shutdown.XXXXXX)"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/loom-check-shutdown.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 git init -q -b main "$TMP/proj"
@@ -188,6 +190,45 @@ RECORD_STUB_RC=1 RECORD_STUB_NOISE=1 run_shutdown_full ""
 assert_eq "0" "$RC" "a failing recorder leaves the signal exit code at 0"
 assert_eq "SHUTDOWN:global" "$OUT" "a failing recorder leaves the signal output intact"
 rm -f "$MARKER"
+
+# --- 8. Linked worktree of a main checkout whose path contains spaces ----------
+# The global marker lives in the MAIN checkout's .loom. From a linked worktree
+# the script has to resolve that checkout, and its path must survive whole:
+# the first column of the default `git worktree list` stops at the first space.
+SPACED_MAIN="$TMP/main with spaces"
+SPACED_LINKED="$TMP/linked wt"
+git init -q -b main "$SPACED_MAIN"
+git -C "$SPACED_MAIN" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+git -C "$SPACED_MAIN" worktree add -q --detach "$SPACED_LINKED"
+for root in "$SPACED_MAIN" "$SPACED_LINKED"; do
+    mkdir -p "$root/.loom/scripts/lib"
+    cp "$SHUTDOWN_SH" "$root/.loom/scripts/check-shutdown.sh"
+    cp "$SCRIPTS_DIR/lib/repo-root.sh" "$root/.loom/scripts/lib/repo-root.sh"
+done
+
+# run_in <checkout> [args...] -> sets RC and OUT (that checkout's own copy)
+run_in() {
+    local root="$1"; shift
+    RC=0
+    OUT="$(cd "$root" && GH_STUB="$TMP/bin/gh" GH_STUB_LABELS="" PATH="$TMP/bin:$PATH" \
+        exec ./.loom/scripts/check-shutdown.sh "$@" 2>&1)" || RC=$?
+    return 0
+}
+
+run_in "$SPACED_LINKED"
+assert_eq "1" "$RC" "linked worktree, spaced main path, no signal: exits 1"
+assert_eq "" "$OUT" "linked worktree, spaced main path, no signal: prints nothing"
+
+touch "$SPACED_MAIN/.loom/stop-shepherds"
+run_in "$SPACED_MAIN"
+assert_eq "SHUTDOWN:global" "$OUT" "spaced main checkout: the global stop marker is reported"
+run_in "$SPACED_LINKED"
+assert_eq "0" "$RC" "linked worktree, spaced main path: the main checkout's stop marker exits 0"
+assert_eq "SHUTDOWN:global" "$OUT" \
+    "linked worktree, spaced main path: the main checkout's stop marker prints SHUTDOWN:global"
+run_in "$SPACED_LINKED" 4242
+assert_eq "SHUTDOWN:global" "$OUT" \
+    "linked worktree, spaced main path: the marker still wins over an issue argument"
 
 echo
 echo "────────────────────────────────"
