@@ -58,10 +58,9 @@
 //! and the identity, and no verdict, rule, parse status or timing, because
 //! none was reached. It is the coverage limit on the sample: an evaluation
 //! the population estimate cannot count. One invocation writes a completed
-//! record or a deadline record, never both; an append under way keeps its
-//! write grace and never yields a deadline record; and an invocation the
-//! deadline catches before an evaluation (stdin not yet read, the shadow
-//! off) or after it leaves none.
+//! record or a deadline record. Once the worker claims completion, it has
+//! the write grace to sample, build and append the record. A deadline before
+//! evaluation starts (stdin unread or shadow off) produces no record.
 //!
 //! # What the span carries
 //!
@@ -95,10 +94,9 @@
 //! `guards.rustShadowSample` (`.loom-project/project.json`, else
 //! `.loom/config.json`; a number in `[0, 1]`, or a string that parses as
 //! one), or `LOOM_GUARD_RUST_SHADOW_SAMPLE`, resolved in the same order as
-//! `guards.rustShadow`: the env var when it holds a probability, else the
-//! project tier, else the legacy tier. Unset or `0` means `0`: no sampling,
-//! and so does a malformed or out-of-range config value at the tier it sits
-//! (a malformed env var holds no probability, so the config tiers decide).
+//! `guards.rustShadow`. A present environment override takes precedence over
+//! the project and legacy settings. A malformed or out-of-range value at the
+//! selected tier disables sampling. The default probability is zero.
 //! Its value is fleet sizing, not a default (#17242's rollout;
 //! `defaults/docs/guard-hooks.md`, "Rollout sizing").
 
@@ -156,8 +154,7 @@ pub const MAX_DEADLINE_MS: u64 = 500;
 pub fn effective_deadline(requested_ms: u64) -> Duration {
     Duration::from_millis(requested_ms.min(MAX_DEADLINE_MS))
 }
-/// Extra time the deadline grants a journal append already under way, so a
-/// record is not cut mid-line.
+/// Extra time to prepare and append the record once either thread claims it.
 const WRITE_GRACE: Duration = Duration::from_millis(100);
 /// Longest `loom.guard.unresolved` value.
 const MAX_UNRESOLVED: usize = 200;
@@ -290,7 +287,7 @@ const EVAL_STACK_BYTES: usize = 256 << 20;
 /// Where a `guard bash` process is, for the deadline thread.
 const STATE_READING: u8 = 0;
 const STATE_EVALUATING: u8 = 1;
-const STATE_WRITING: u8 = 2;
+const STATE_RECORDING: u8 = 2;
 const STATE_DONE: u8 = 3;
 static STATE: AtomicU8 = AtomicU8::new(STATE_READING);
 
@@ -314,21 +311,13 @@ pub struct Evaluation {
 /// Exit 0 once `deadline` passes. An evaluation still under way is this
 /// thread's to record: it takes the journal, so no completed record can
 /// follow, and appends the deadline record from a thread of its own so that
-/// append is bounded too. An append already under way keeps [`WRITE_GRACE`].
+/// append is bounded too. A worker that claimed completion gets [`WRITE_GRACE`].
 fn arm_deadline(deadline: Duration) {
     let spawned = std::thread::Builder::new()
         .name("guard-deadline".into())
         .spawn(move || {
             std::thread::sleep(deadline);
-            if STATE
-                .compare_exchange(
-                    STATE_EVALUATING,
-                    STATE_WRITING,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
+            if claim_record(&STATE) {
                 let writer = std::thread::Builder::new()
                     .name("guard-deadline-write".into())
                     .spawn(record_deadline);
@@ -338,7 +327,7 @@ fn arm_deadline(deadline: Duration) {
                 }
             }
             let grace_end = Instant::now() + WRITE_GRACE;
-            while STATE.load(Ordering::Acquire) == STATE_WRITING && Instant::now() < grace_end {
+            while STATE.load(Ordering::Acquire) == STATE_RECORDING && Instant::now() < grace_end {
                 std::thread::sleep(Duration::from_millis(2));
             }
             std::process::exit(0);
@@ -361,35 +350,38 @@ fn record_deadline() {
     STATE.store(STATE_DONE, Ordering::Release);
 }
 
-/// Ends the evaluation: appends `record` when there is one. The state leaves
-/// [`STATE_EVALUATING`] first, for [`STATE_WRITING`] when there is a record
-/// (so a deadline from now on waits out [`WRITE_GRACE`] rather than writing
-/// a deadline record) and for [`STATE_DONE`] when there is not. When the
-/// deadline thread has already taken the journal this never returns: it
-/// exits the process, and this thread must not reach `main`'s own exit
-/// over its record.
-fn end_evaluation(record: Option<SpanRecord>, file: &Path) {
-    let next = if record.is_some() {
-        STATE_WRITING
-    } else {
-        STATE_DONE
-    };
-    if STATE
-        .compare_exchange(STATE_EVALUATING, next, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+/// Only the first thread to leave EVALUATING may decide what to journal.
+fn claim_record(state: &AtomicU8) -> bool {
+    state
+        .compare_exchange(STATE_EVALUATING, STATE_RECORDING, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+/// Claim completion before the draw or span construction. If the deadline
+/// already won, let it finish its bounded append and exit the process.
+fn end_evaluation(
+    state: &AtomicU8,
+    evaluation: &Evaluation,
+    verdict: &Verdict,
+    bash: Decision,
+    build_span: impl FnOnce(bool) -> SpanRecord,
+) {
+    if !claim_record(state) {
         loop {
             std::thread::park();
         }
     }
-    if let Some(span) = record {
-        if let Err(e) =
-            crate::telemetry::trace::journal::Journal::for_context(file).append_completed(span)
+    let p = evaluation.sample_p;
+    let draw = if p > 0.0 { unit_draw() } else { 1.0 };
+    if let Some(sampled) = recorded_as(verdict, bash, p, draw) {
+        let span = build_span(sampled);
+        if let Err(e) = crate::telemetry::trace::journal::Journal::for_context(&evaluation.file)
+            .append_completed(span)
         {
             log::debug!("guard_shadow: span not journalled: {e}");
         }
-        STATE.store(STATE_DONE, Ordering::Release);
     }
+    state.store(STATE_DONE, Ordering::Release);
 }
 
 fn run_bash(args: &BashArgs) {
@@ -411,7 +403,9 @@ fn run_bash(args: &BashArgs) {
             return;
         };
         let probe = FsProbe;
-        let Some(sample_p) = shadow_settings(&env, hook.cwd.as_deref(), &probe) else {
+        let Some(sample_p) =
+            shadow_settings(&|key| std::env::var_os(key), hook.cwd.as_deref(), &probe)
+        else {
             return;
         };
         let sha = command_sha(hook.command.trim_end_matches('\n').as_bytes());
@@ -422,28 +416,25 @@ fn run_bash(args: &BashArgs) {
             sample_p,
         };
         let _ = EVALUATION.set(evaluation.clone());
+        let bash = Decision::from(args.bash_verdict);
         STATE.store(STATE_EVALUATING, Ordering::Release);
         let (verdict, eval_us) = evaluate(&hook, &env, &probe);
-        let bash = Decision::from(args.bash_verdict);
-        let draw = if sample_p > 0.0 { unit_draw() } else { 1.0 };
-        let Some(sampled) = recorded_as(&verdict, bash, sample_p, draw) else {
-            return end_evaluation(None, &evaluation.file);
-        };
-        let span = shadow_span(
-            &ShadowFacts {
-                verdict: &verdict,
-                command: &hook.command,
-                bash,
-                bash_rule: &args.bash_rule,
-                eval_us,
-                sampled,
-                sample_p,
-            },
-            &Identity::from_env(),
-            Utc::now(),
-            Some(&evaluation.parent),
-        );
-        end_evaluation(Some(span), &evaluation.file);
+        end_evaluation(&STATE, &evaluation, &verdict, bash, |sampled| {
+            shadow_span(
+                &ShadowFacts {
+                    verdict: &verdict,
+                    command: &hook.command,
+                    bash,
+                    bash_rule: &args.bash_rule,
+                    eval_us,
+                    sampled,
+                    sample_p,
+                },
+                &Identity::from_env(),
+                Utc::now(),
+                Some(&evaluation.parent),
+            )
+        });
         return;
     }
     let Some(input) = read_stdin() else {
@@ -541,19 +532,23 @@ fn evaluate(
 /// shadow is env first (`0|false|no|off` off, `1|true|yes|on` on), then
 /// `.loom-project/project.json`, else `.loom/config.json`, in the checkout
 /// `cwd` is in; default on, and only an explicit `false` turns it off. The
-/// probability follows the same order, a tier deciding only when it holds
-/// a probability (the env var) or a value at all (a config file).
+/// probability follows the same order. A present invalid override disables sampling.
 fn shadow_settings(
-    env: &dyn Fn(&str) -> Option<String>,
+    env: &dyn Fn(&str) -> Option<OsString>,
     cwd: Option<&str>,
     probe: &dyn RepoProbe,
 ) -> Option<f64> {
-    let env_shadow = match env(SHADOW_ENV).as_deref().map(str::trim) {
+    let env_shadow = match env(SHADOW_ENV)
+        .as_deref()
+        .and_then(std::ffi::OsStr::to_str)
+        .map(str::trim)
+    {
         Some("0" | "false" | "no" | "off") => return None,
         Some("1" | "true" | "yes" | "on") => Some(true),
         _ => None,
     };
-    let mut sample_p = env(SAMPLE_ENV).as_deref().and_then(probability);
+    let mut sample_p =
+        env(SAMPLE_ENV).map(|value| value.to_str().and_then(probability).unwrap_or(0.0));
     if env_shadow.is_some() && sample_p.is_some() {
         return sample_p;
     }

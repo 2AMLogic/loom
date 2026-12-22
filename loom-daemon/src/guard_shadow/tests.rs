@@ -121,6 +121,37 @@ fn every_completed_evaluation_carries_its_sample_membership_and_p() {
 }
 
 #[test]
+fn deadline_during_span_construction_leaves_only_the_completed_sample() {
+    use crate::telemetry::trace::journal::Journal;
+
+    let dir = tempfile::tempdir().unwrap();
+    let command = "git status";
+    let evaluation = Evaluation {
+        parent: TraceContext::root(true),
+        file: dir.path().join("context.json"),
+        sha: command_sha(command.as_bytes()),
+        sample_p: 1.0,
+    };
+    let state = AtomicU8::new(STATE_EVALUATING);
+    let clean = verdict(Decision::Allow, None, U);
+    end_evaluation(&state, &evaluation, &clean, Decision::Allow, |sampled| {
+        // Wait for the deadline thread's claim attempt before building the span.
+        std::thread::scope(|scope| {
+            let deadline_won = scope.spawn(|| claim_record(&state)).join().unwrap();
+            assert!(!deadline_won, "the evaluation already completed");
+        });
+        span_sampled_as(&clean, command, Decision::Allow, "", sampled, evaluation.sample_p)
+    });
+    assert_eq!(state.load(Ordering::Acquire), STATE_DONE);
+    let records = Journal::for_context(&evaluation.file).completed().unwrap();
+    assert_eq!(records.len(), 1);
+    let attrs = &records[0].attributes;
+    assert_eq!(attrs[ATTR_VERDICT], "allow");
+    assert_eq!(attrs[ATTR_SAMPLED], "true");
+    assert!(!attrs.contains_key(ATTR_DEADLINE));
+}
+
+#[test]
 fn a_deadline_record_is_marked_and_carries_no_verdict() {
     let parent = TraceContext::root(true);
     let evaluation = Evaluation {
@@ -359,8 +390,8 @@ impl RepoProbe for OneRepo {
 #[test]
 fn shadow_toggle_env_then_project_then_legacy_default_on() {
     let none = |_: &str| None;
-    let off = |k: &str| (k == SHADOW_ENV).then(|| "0".to_owned());
-    let on = |k: &str| (k == SHADOW_ENV).then(|| "true".to_owned());
+    let off = |k: &str| (k == SHADOW_ENV).then(|| "0".into());
+    let on = |k: &str| (k == SHADOW_ENV).then(|| "true".into());
     assert_eq!(shadow_settings(&none, Some("/x"), &NoRepo), Some(0.0));
     assert_eq!(shadow_settings(&off, Some("/x"), &NoRepo), None);
 
@@ -411,7 +442,7 @@ fn sample_probability_follows_the_shadow_toggle_order() {
     let probe = OneRepo(root.clone());
     std::fs::create_dir_all(dir.path().join(".loom")).unwrap();
     std::fs::create_dir_all(dir.path().join(".loom-project")).unwrap();
-    let env = |k: &str| (k == SAMPLE_ENV).then(|| " 0.25 ".to_owned());
+    let env = |k: &str| (k == SAMPLE_ENV).then(|| " 0.25 ".into());
     let none = |_: &str| None;
 
     assert_eq!(shadow_settings(&env, Some(&root), &probe), Some(0.25), "env alone");
@@ -430,6 +461,10 @@ fn sample_probability_follows_the_shadow_toggle_order() {
     .unwrap();
     assert_eq!(shadow_settings(&none, Some(&root), &probe), Some(0.1), "project tier");
     assert_eq!(shadow_settings(&env, Some(&root), &probe), Some(0.25), "env wins over project");
+    for invalid in ["", "bad", "1.5"] {
+        let invalid_env = |k: &str| (k == SAMPLE_ENV).then(|| invalid.into());
+        assert_eq!(shadow_settings(&invalid_env, Some(&root), &probe), Some(0.0), "{invalid:?}");
+    }
     std::fs::write(
         dir.path().join(".loom/config.json"),
         r#"{"guards":{"rustShadowSample":"0.05"}}"#,
@@ -463,13 +498,7 @@ fn sample_probability_follows_the_shadow_toggle_order() {
         std::fs::write(dir.path().join(".loom/config.json"), junk).unwrap();
         assert_eq!(shadow_settings(&none, Some(&root), &probe), Some(0.0), "{junk}");
     }
-    let junk_env = |k: &str| (k == SAMPLE_ENV).then(|| "high".to_owned());
-    assert_eq!(
-        shadow_settings(&junk_env, Some(&root), &probe),
-        Some(0.0),
-        "a malformed env value"
-    );
-    let one = |k: &str| (k == SAMPLE_ENV).then(|| "1".to_owned());
+    let one = |k: &str| (k == SAMPLE_ENV).then(|| "1".into());
     assert_eq!(shadow_settings(&one, Some(&root), &probe), Some(1.0));
 }
 

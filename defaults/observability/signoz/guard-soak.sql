@@ -58,8 +58,8 @@
 --      `loom.guard.sample_p = p`, the unusual ones included, and an
 --      unselected clean allow writes nothing. Sections 6 and 7 read these
 --      SAMPLE MEMBERS, the only rows that are a random sample of all
---      evaluated calls, and section 11 counts them and the third kind. That
---      third kind is a DEADLINE RECORD: an evaluation the shadow's own
+--      completed evaluations. Section 11 counts these members and the third
+--      kind, a DEADLINE RECORD: an evaluation the shadow's own
 --      deadline ended, marked `loom.guard.deadline = true`, with no verdict,
 --      parse or timing at all, so a filter that assumes every shadow row has
 --      them misfiles it (an absent verdict is neither `allow` nor a deny).
@@ -463,23 +463,19 @@ WHERE disagreed + missing > 0
   AND outcome != 'matched'
 ORDER BY denied_at, trace_id, command_sha;
 
--- 6. Latency of the Rust evaluation, `loom.guard.eval_us` (the guard's own
---    timing of `evaluate_with`, not process start, which #17242 measures on
---    a crew host outside the span): p50, p99 and max over the SAMPLE MEMBERS
---    (header note 3) that carry a timing; `missing_timing` counts the
---    members that do not (absent or unparsable), and they stay out of the
---    quantiles. A measured 0 (under one microsecond) is a timing; with no
---    timed member the three statistics are NULL.
---    One row per `loom.guard.sample_p`. A window that straddles a change of
---    `p` holds two samples of two cohorts, and the pooled quantiles of those
---    describe neither, so each `p` is reported on its own: a row is the
---    fleet's p99 over the calls made while its `p` was in force, unusual
---    calls included. With no `p` configured there are no members and this
---    returns nothing: the unusual calls' timings are still in the store,
---    but they are a tail over calls that fired a rule or disagreed, not a
---    distribution, and the gate cannot be read from them.
---    `loom.guard.sampled` is filtered on the raw row, before the
---    de-duplicating GROUP BY.
+-- 6. Evaluator latency conditional on completion. For each probability in
+--    force, report p50, p99 and max of `loom.guard.eval_us` for the timed
+--    sample members, including unusual calls. This field times only
+--    `evaluate_with`. The #17242 end-to-end measurement includes process
+--    start and must be taken separately on a crew host.
+--    `missing_timing` counts members with absent or unparsable timings.
+--    A measured 0 means under one microsecond. With no timed member the
+--    three statistics are NULL. Deadline exits have no evaluator timing
+--    and are counted separately in section 11.
+--    Each row describes the completions at one `loom.guard.sample_p`.
+--    Pooling members across probabilities would overweight the calls
+--    sampled at the higher rate. With sampling off there are no members.
+--    Filter membership before de-duplicating by trace and span.
 SELECT sample_p,
        count() AS members,
        countIf(eval_us IS NULL) AS missing_timing,
@@ -702,26 +698,18 @@ WHERE rust_rule != ''
 GROUP BY week, rust_rule
 ORDER BY week, selected_calls DESC, rust_rule;
 
--- 11. Coverage: the evaluated-call population behind the sample, and the
---     sample's limits (header note 3). `sampled_completions` is the sample
---     members in the window, unusual calls included; `estimated_completions`
---     is that count divided by `p`, the completed shadow evaluations the
---     members stand for. One row per `p`: a window that straddles a change
---     of `p` sums its rows, and never divides a mixed count by one
---     probability. A `p` with no member estimates NULL, never 0: no sample,
---     no estimate -- and the row with no `p` at all is the shadow traffic
---     from before the sample existed.
---     `deadline_records` counts the evaluations the shadow's own deadline
---     ended: an evaluation that started and completed nothing, so it is in
---     neither count above. It is the coverage limit on the sample. Those are
---     the slowest evaluations by construction, and no quantile over
---     completed evaluations (section 6) can include them, so read the count
---     against the population: while it is far below 1 % of
---     `deadline_records + estimated_completions`, the sample's p99 is the
---     fleet's; at or above it, more than 1 % of evaluations ran past the
---     deadline, the p99 of all of them is past it too, and section 6 cannot
---     show that. `deadline_hashes` is how many distinct commands they are,
---     and `deadline_sample_hashes` up to ten to inspect.
+-- 11. Coverage of completed shadow evaluations (header note 3).
+--     `sampled_completions` counts members, including unusual calls.
+--     `estimated_completions` divides that count by its inclusion probability.
+--     To combine cohorts, sum their estimates. With no member the estimate
+--     is NULL. Rows with no `p` predate sampling.
+--     `deadline_records` counts recorded interruptions separately. The
+--     deadline covers setup such as config loading as well as the timed
+--     evaluator, so these rows carry no measurement of evaluator latency.
+--     Even a small share of deadline exits can change the all-call p99.
+--     Read section 6 as conditional on completion at every deadline share.
+--     `deadline_hashes` counts distinct commands among those exits and
+--     `deadline_sample_hashes` lists up to ten.
 --     Every count here is of shadow-enabled, traced Bash calls. An opted-out
 --     or untraced session writes nothing and is not visible as a gap.
 --     Sizing `p` for a soak, and the precision to expect from a realized

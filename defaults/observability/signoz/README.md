@@ -374,7 +374,7 @@ figures. It judges nothing: two of the four gates pass on a zero, so the file
 exists to make each zero legible. Section 0 is the arrival preflight;
 sections 1–5 and 8–10 are the review over the unusual calls, which the saved-view
 table's one row for it summarises; sections 6, 7 and 11 are the sample — the
-`eval_us` quantiles, the parse-status shares and the evaluated-call estimate —
+`eval_us` quantiles, the parse-status shares and the completed-evaluation estimate —
 and the deadline records that bound its coverage. The command below binds UTC
 window bounds by setting the ClickHouse session time zone to UTC.
 
@@ -414,12 +414,14 @@ executing the committed SQL verbatim against the same pinned ClickHouse
   leaves a third kind, a *deadline record* marked `loom.guard.deadline = true`
   with no verdict at all. Sections 1–5, 8 and 10 read the unusual rows only,
   so their figures are what they were before the sample; sections 6 and 7
-  read the sample members, one row per `p`, and are the fleet's `eval_us`
-  quantiles and parse-status shares for the #17242 gates; section 11 is
-  `sampled / p` — the evaluated-call estimate, NULL over no member, never 0 —
-  beside the deadline records, which are the sample's coverage limit. With no
-  `p` configured the member sections return nothing rather than passing the
-  unusual calls off as the fleet. The test adds sampled clean allows and
+  read the sample members at each `p` and report evaluator latency quantiles
+  and parse-status shares conditional on completion. Section 11 reports
+  `sampled / p`, the estimated number of completed evaluations (NULL with no
+  members), beside the count of deadline exits. An exit can occur during
+  config loading and supplies no evaluator timing. Even with few exits,
+  section 6 alone cannot establish the #17242 end-to-end p99 including
+  process start. With sampling off the member sections return nothing
+  for the cohort. The test adds sampled clean allows and
   deadline records to the fixture and asserts that sections 1–5 and 8–10 do
   not move, that two probabilities in one window stay apart, and that the
   pooled latency of those cohorts describes neither.

@@ -431,7 +431,7 @@ fn a_deadline_after_the_evaluation_leaves_only_the_completed_record() {
     let a = attrs(&all[0]);
     assert_eq!(a["loom.guard.verdict"], "deny");
     assert!(!a.contains_key("loom.guard.deadline"), "{a:?}");
-    assert_eq!(a["loom.guard.sampled"], "false");
+    // An unusual verdict is recorded whichever way the sample draw went.
     assert_eq!(a["loom.guard.sample_p"], "0.05");
 }
 
@@ -634,14 +634,28 @@ fn the_probability_is_read_from_repo_config_and_the_project_tier_beats_the_legac
     let recs = f.records();
     assert_eq!(recs.len(), 2, "{recs:?}");
     assert_eq!(attrs(&recs[1])["loom.guard.sample_p"], "1");
-    // The env var decides before both: zero beats either config probability.
-    let out = f.guard_with(
-        "git status",
-        &["--shadow", "--bash-verdict", "allow"],
-        &[("LOOM_GUARD_RUST_SHADOW_SAMPLE", "0")],
-    );
-    assert!(out.status.success() && out.stdout.is_empty());
-    assert_eq!(f.records().len(), 2, "sampled under env 0");
+    // A present override wins even if it cannot be parsed. Both config tiers
+    // enable sampling here, so falling through would record another clean call.
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    for value in [
+        OsStr::new("0"),
+        OsStr::new("bad"),
+        OsStr::new("1.5"),
+        OsStr::from_bytes(b"\xff"),
+    ] {
+        let mut cmd = f.base(BIN, true);
+        cmd.env("LOOM_GUARD_RUST_SHADOW_SAMPLE", value).args([
+            "guard",
+            "bash",
+            "--shadow",
+            "--bash-verdict",
+            "allow",
+        ]);
+        let out = Fixture::feed(cmd, &f.input("git status"));
+        assert!(out.status.success() && out.stdout.is_empty());
+        assert_eq!(f.records().len(), 2, "sampled under env {value:?}");
+    }
 }
 
 #[test]
