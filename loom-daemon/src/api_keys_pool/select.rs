@@ -330,7 +330,10 @@ pub fn select_api_key_in(
 /// reason, and an account at its concurrency cap is still tier 0's to skip.
 /// A hold released on this host — by a success seen after it, or by an
 /// operator's `unblock` — does not apply; the fleet's word is no newer than
-/// the host's own.
+/// the host's own. Nor does an observation this host reported itself: its own
+/// marks are authoritative here, so a hold the backoff later shortened on
+/// this host is not lengthened again by the fleet's copy of the first one
+/// (see [`super::fleet::Snapshot::hold`] for the reporter match).
 fn hold_for_fleet(
     site: &super::fleet::Site,
     provider: &str,
@@ -354,8 +357,11 @@ fn hold_for_fleet(
         }
     };
     let now = super::bad_marks::epoch_now();
+    let this_host = site.link.captain().map(|captain| captain.host_id.as_str());
     for account in accounts.iter_mut().filter(|a| a.selectable()) {
-        let Some(hold) = snapshot.hold(provider, &account.name, model_class, now, &releases) else {
+        let Some(hold) =
+            snapshot.hold(provider, &account.name, model_class, now, &releases, this_host)
+        else {
             continue;
         };
         let Some(resets_at) = hold.resets_at else {
