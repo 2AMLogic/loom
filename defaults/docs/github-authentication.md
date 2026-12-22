@@ -914,9 +914,11 @@ stopped it, and why it was hard to diagnose:
   write, from one bucket for the fleet's writer, at the fleet store's
   `fleetDispatch.writeBudgetPerHour` (default 1800, any rate up to 10000, or
   `off` to stop pacing while the hold stands; a malformed value falls to the
-  default and never switches pacing off). The default is sized above the
-  fleet's measured ordinary demand, not under GitHub's 500 an hour, which the
-  measured hours contradict for this App. In fleet mode a claim spends one on
+  default and never switches pacing off). The default is sized above a
+  replay workload for the fleet's busiest ordinary hour (an estimate from
+  spawn counts, command counts and assumed merges), not from a known GitHub
+  limit: it is above GitHub's published 500 an hour for one actor, and the
+  App's own limit is unspecified. In fleet mode a claim spends one on
   its lease comment and is refused `write_queued` with `retry_after_s` when
   none is free; a direct write asks on `/v1/write-permit`
   (`loom-daemon fleet-dispatch write-permit acquire`). Which writes ask, and
