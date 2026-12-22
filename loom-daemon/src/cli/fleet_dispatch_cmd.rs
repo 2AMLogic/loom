@@ -121,9 +121,9 @@ enum FilingLockCommand {
 #[derive(Subcommand)]
 enum WritePermitCommand {
     /// Wait up to `--wait-secs` for a permit to make a content-creating
-    /// write. Prints the permit id on stdout when the grant is the hold's
-    /// one probe (answer it with `done`), nothing otherwise, and exits 75
-    /// when no permit came: the write must wait.
+    /// write. Prints the permit id on stdout when the captain granted it
+    /// (answer it with `done`), nothing when the captain was not asked, and
+    /// exits 75 when no permit came: the write must wait.
     Acquire {
         /// What is being written: `verdict` (a claim, a verdict, a merge:
         /// the last to wait) or `proposal` (an Architect, Hermit or Guide
@@ -137,7 +137,7 @@ enum WritePermitCommand {
         #[arg(long, default_value_t = write_permit::DEFAULT_WAIT.as_secs())]
         wait_secs: u64,
     },
-    /// Answer a probe permit: `--landed` once its write is on the forge, or
+    /// Answer a permit: `--landed` once its write is on the forge, or
     /// `--blocked` when GitHub refused it as content creation.
     Done {
         /// The permit id `acquire` printed.
@@ -280,9 +280,9 @@ async fn write_permit_cmd(cmd: WritePermitCommand) -> Result<()> {
             .map_err(|e| anyhow!("write-permit acquire task failed: {e}"))?;
             match answer {
                 Answer::Granted {
-                    probe: Some(permit),
+                    permit: Some(permit),
                 } => println!("{}", permit.id),
-                Answer::Granted { probe: None } | Answer::Off | Answer::FailOpen { .. } => {}
+                Answer::Granted { permit: None } | Answer::Off | Answer::FailOpen { .. } => {}
                 Answer::Wait {
                     reason,
                     retry_after_s,

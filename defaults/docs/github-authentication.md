@@ -910,8 +910,8 @@ stopped it, and why it was hard to diagnose:
   attempts in 30 minutes). The hold is soft state: a captain restart forgets
   it, and the next refused lease comment reports it again.
 - **The captain budgets content creation (#17578).** Behind the same gate as
-  the hold, the captain grants each writer identity a permit per
-  content-creating write at the fleet store's `fleetDispatch.writeBudgetPerHour`
+  the hold, the captain grants a permit per content-creating write, from one
+  bucket for the fleet's writer, at the fleet store's `fleetDispatch.writeBudgetPerHour`
   (default 240, never above 400, under GitHub's 500 an hour). In fleet mode a
   claim spends one on its lease comment and is refused `write_queued` with
   `retry_after_s` when none is free; a direct write asks on `/v1/write-permit`

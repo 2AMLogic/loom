@@ -66,7 +66,7 @@ fn a_grant_lets_the_write_go() {
     let server = granting();
     enable(dir.path(), &server.url(), true);
     let answer = acquire(dir.path(), "app-4486636", Class::Proposal, Duration::from_secs(1));
-    assert_eq!(answer, Answer::Granted { probe: None });
+    assert_eq!(answer, Answer::Granted { permit: None });
     assert!(answer.may_write());
     let asked = server.requests_to(proto::WRITE_PERMIT_PATH);
     assert_eq!(asked.len(), 1);
@@ -86,7 +86,7 @@ fn a_probe_permit_is_answered_both_ways() {
     let server = probing();
     enable(dir.path(), &server.url(), true);
     let Answer::Granted {
-        probe: Some(permit),
+        permit: Some(permit),
     } = acquire(dir.path(), "app-1", Class::Verdict, Duration::from_secs(1))
     else {
         panic!("a probe permit");
@@ -124,14 +124,15 @@ fn an_identity_out_past_the_wait_defers_and_never_falls_open() {
     );
     assert!(!answer.may_write());
     assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
-    assert!(server.requests_to(proto::WRITE_PERMIT_PATH).len() >= 2, "it polled");
+    // The captain said 1 s, past the 300 ms budget: no earlier re-ask.
+    assert_eq!(server.requests_to(proto::WRITE_PERMIT_PATH).len(), 1);
     assert_eq!(fallbacks(), before, "a refusal is an answer, not a fallback");
     assert_eq!(super::super::worker::mode(), Mode::Normal);
     // A zero wait still asks once.
     reset_for_test();
     let answer = acquire(dir.path(), "app-1", Class::Verdict, Duration::ZERO);
     assert!(matches!(answer, Answer::Wait { .. }));
-    assert!(server.requests_to(proto::WRITE_PERMIT_PATH).len() >= 3);
+    assert_eq!(server.requests_to(proto::WRITE_PERMIT_PATH).len(), 2);
 }
 
 #[test]
@@ -150,6 +151,38 @@ fn an_unreachable_captain_fails_open_and_is_counted() {
     );
     assert!(answer.may_write(), "the write goes unpaced");
     assert_eq!(fallbacks(), before + 1);
+}
+
+/// A refusal stands when the re-ask fails: a hold never turns into leave to
+/// write. A time past the wait budget is returned at once.
+#[test]
+#[serial]
+fn an_error_after_a_refusal_stays_a_wait() {
+    reset_for_test();
+    let dir = tempdir().unwrap();
+    let asks = std::sync::atomic::AtomicUsize::new(0);
+    let server = TestServer::start(move |_, _| {
+        if asks.fetch_add(1, Ordering::SeqCst) == 0 {
+            (
+                200,
+                json!({"server_epoch":"e1","granted":false,"reason":"write_held","retry_after_s":1}),
+            )
+        } else {
+            (503, json!({}))
+        }
+    });
+    enable(dir.path(), &server.url(), true);
+    let before = fallbacks();
+    let answer = acquire(dir.path(), "app-1", Class::Verdict, Duration::from_secs(5));
+    assert_eq!(
+        answer,
+        Answer::Wait {
+            reason: "write_held".into(),
+            retry_after_s: Some(1),
+        }
+    );
+    assert_eq!(server.requests_to(proto::WRITE_PERMIT_PATH).len(), 2);
+    assert_eq!(fallbacks(), before);
 }
 
 #[test]

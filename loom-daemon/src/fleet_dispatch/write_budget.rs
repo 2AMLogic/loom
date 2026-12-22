@@ -56,9 +56,19 @@ pub const MIN_BURST: u64 = 12;
 pub const MAX_IDENTITIES: usize = 64;
 /// Longest writer identity believed.
 pub const MAX_WRITER_LEN: usize = 64;
-/// The identity a claim is bucketed under: a claim names no writer, and
-/// every fleet host writes as the one dispatch App.
+/// The one identity the fleet's writes are bucketed under: a claim names no
+/// writer, and every fleet host writes as the one dispatch App.
 pub const DEFAULT_WRITER: &str = "fleet-writer";
+
+/// The identity `named` is charged to. The dispatch App reaches the captain
+/// under several names (`fleet-writer`, its App id, its bot login) and the
+/// captain cannot tell them from a second actor, so every name shares the
+/// fleet's bucket: a new name never opens a fresh allowance. A second writing
+/// actor gets its own bucket by being mapped here.
+#[must_use]
+pub fn canonical_writer(_named: &str) -> &'static str {
+    DEFAULT_WRITER
+}
 
 /// A permit is counted in millionths, so the refill can be continuous: a
 /// reading rounded to the nearest millionth, never drifted by truncation.
@@ -374,7 +384,10 @@ mod tests {
         for per_hour in 1..=MAX_PER_HOUR {
             let rate = Rate::new(per_hour);
             assert!(rate.burst() + rate.per_hour() < CEILING_PER_HOUR, "{per_hour}");
-            assert!(rate.burst() * 60 + rate.per_hour() <= CEILING_PER_MINUTE * 60, "{per_hour}");
+            assert!(
+                rate.burst() + rate.per_hour().div_ceil(60) <= CEILING_PER_MINUTE,
+                "{per_hour}"
+            );
         }
         assert_eq!(Rate::new(MAX_PER_HOUR).burst(), MAX_BURST);
         assert_eq!(Rate::new(1).burst(), MIN_BURST);

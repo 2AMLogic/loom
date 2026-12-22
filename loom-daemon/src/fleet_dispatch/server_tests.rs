@@ -1544,10 +1544,9 @@ async fn a_permit_passes_the_hold_then_the_budget_and_may_be_the_probe() {
                               "retry_after_s": 75})
     );
     assert_eq!((call.result, call.retry_after_s), ("refused", Some(75)));
-    // Another writer identity has its own budget.
-    let (granted, call) = ask_permit(&s, B, "app-2", "proposal");
-    assert_eq!(granted, json!({"server_epoch": "e", "granted": true}));
-    assert_eq!((call.result, call.reason.as_deref()), ("granted", Some("proposal")));
+    // Naming the App another way opens no fresh bucket.
+    let (queued, _) = ask_permit(&s, B, "app-2", "verdict");
+    assert_eq!(queued["reason"], json!("write_queued"), "{queued}");
     // A claim's grant is refused: GitHub blocked its lease comment, so the
     // hold stands, and the gate answers `write_held` before any budget.
     let a = granted_id(&ask_claim(&s, A, 1, "builder"));
@@ -1557,10 +1556,11 @@ async fn a_permit_passes_the_hold_then_the_budget_and_may_be_the_probe() {
     assert_eq!(held["retry_after_s"], json!(60));
     assert_eq!((call.result, call.reason.as_deref()), ("refused", Some("write_held")));
     let c = s.counters.lock().unwrap().clone();
-    assert_eq!(c.refusals.get(&("permit", "write_queued".to_string())), Some(&1));
+    assert_eq!(c.refusals.get(&("permit", "write_queued".to_string())), Some(&2));
     assert_eq!(c.refusals.get(&("permit", "write_held".to_string())), Some(&1));
-    // The hold's time passed: the next write, a direct one, is the probe.
-    clock.set(160);
+    // The hold's time passed and a permit refilled: the next write, a direct
+    // one, is the probe.
+    clock.set(175);
     let (probe, call) = ask_permit(&s, B, "app-2", "verdict");
     assert_eq!(probe["granted"], json!(true));
     let permit_id = probe["permit_id"].as_str().unwrap().to_string();
@@ -1575,8 +1575,9 @@ async fn a_permit_passes_the_hold_then_the_budget_and_may_be_the_probe() {
     let (reply, _) = s.handle(B, "/v1/release", release.to_string().as_bytes());
     assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["known"], json!(false));
     // One permit refilled for the fleet's writer: the claim goes through.
-    clock.set(175);
+    clock.set(250);
     granted_id(&ask_claim(&s, A, 13, "builder"));
+    clock.set(325);
     // Identity is the roster's (loopback is node-a), and the writer is a
     // bounded token.
     let addr = listen(Arc::clone(&s)).await;
@@ -1590,6 +1591,40 @@ async fn a_permit_passes_the_hold_then_the_budget_and_may_be_the_probe() {
     assert_eq!(status, 400);
     let (status, _) = post(addr, "/v1/write-permit", &permit_body(A, "app-2", "letter")).await;
     assert_eq!(status, 400);
+}
+
+/// The last permit pays for one offer, even with more repos to offer from in
+/// the same round.
+#[test]
+fn next_offers_no_row_the_budget_did_not_pay_for() {
+    let clock = Arc::new(ManualClock::default());
+    let s = budgeted_server("node-a", &clock);
+    for _ in 0..11 {
+        ask_permit(&s, A, "app-1", "verdict");
+    }
+    let (w, x) = (next_snapshot("acme/w", &[1]), next_snapshot("acme/x", &[10]));
+    s.queue().refresh_repos([&w, &x]);
+    let (reply, call) =
+        s.handle(B, "/v1/next", next_body(B, 2, &["builder"]).to_string().as_bytes());
+    let next: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(offered(&next), [("acme/w".into(), 1)]);
+    assert_eq!(call.reason.as_deref(), Some("write_queued"));
+    // The unpaid item has no row: it is offered once a permit refills.
+    clock.set(175);
+    assert_eq!(offered(&ask_next(&s, A, 2, &["builder"])), [("acme/x".into(), 10)]);
+}
+
+/// An ordinary (non-probe) grant GitHub blocked arms the fleet-wide hold for
+/// every host.
+#[test]
+fn a_blocked_ordinary_permit_arms_the_hold() {
+    let clock = Arc::new(ManualClock::default());
+    let s = budgeted_server("node-a", &clock);
+    let (granted, _) = ask_permit(&s, A, "app-1", "verdict");
+    let id = granted["permit_id"].as_str().unwrap();
+    let _ = s.handle(A, "/v1/refuse", blocked_refusal(A, id, Some(60)).to_string().as_bytes());
+    let (held, _) = ask_permit(&s, B, "fleet-writer", "verdict");
+    assert_eq!(held["reason"], json!("write_held"), "{held}");
 }
 
 /// Under contention a proposal queues while a verdict on the same identity

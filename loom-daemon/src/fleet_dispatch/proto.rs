@@ -574,10 +574,10 @@ pub struct WritePermitResponse {
     /// Seconds before asking again is worthwhile, on a refusal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_s: Option<u64>,
-    /// Set when the grant is the hold's one probe write (#17575): the
-    /// caller answers it with `/v1/release` (`outcome: success`) when its
-    /// write landed, or `/v1/refuse` (`content_creation_blocked`) when GitHub
-    /// refused it, naming this as `assignment_id`. Unanswered, it lapses in
+    /// Set on every grant: the caller answers it with `/v1/refuse`
+    /// (`content_creation_blocked`) when GitHub refused its write (which arms
+    /// the hold, #17575), or `/v1/release` (`outcome: success`) when it
+    /// landed, naming this as `assignment_id`. An unanswered probe lapses in
     /// 120 s like a probe claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permit_id: Option<String>,

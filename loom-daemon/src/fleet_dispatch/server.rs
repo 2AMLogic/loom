@@ -1096,7 +1096,6 @@ impl<I: Identity> Server<I> {
             let (permit, lapsed) = gate.permit(now, write_budget::DEFAULT_WRITER, Class::Verdict);
             hold_event = lapsed;
             let probe = permit == Permit::Probe;
-            let mut permit = permit;
             if let Permit::Held { retry_after_s } | Permit::Queued { retry_after_s } = permit {
                 call.reason = Some(refusal_reason(permit).as_str().to_string());
                 call.retry_after_s = Some(retry_after_s);
@@ -1117,6 +1116,11 @@ impl<I: Identity> Server<I> {
                         {
                             continue;
                         }
+                        // Before every grant, not once a round: the last
+                        // permit pays for one row only.
+                        let permit = gate
+                            .permit(now, write_budget::DEFAULT_WRITER, Class::Verdict)
+                            .0;
                         match permit {
                             Permit::Open | Permit::Probe => {}
                             Permit::Held { retry_after_s } | Permit::Queued { retry_after_s } => {
@@ -1155,9 +1159,6 @@ impl<I: Identity> Server<I> {
                 if !progressed {
                     break;
                 }
-                permit = gate
-                    .permit(now, write_budget::DEFAULT_WRITER, Class::Verdict)
-                    .0;
             }
             if probe {
                 if let Some(a) = out.first() {
@@ -1377,9 +1378,9 @@ impl<I: Identity> Server<I> {
     /// direct asks for its permit, through the one gate a claim's lease
     /// comment passes — the hold, then the writer identity's budget. A
     /// refusal is an answer, not an error. Not gated on the start-up grace
-    /// window: the gate is soft state, like the filing slot. A grant that is
-    /// the hold's one probe write carries a `permit_id` the caller answers
-    /// through `/v1/release` or `/v1/refuse`.
+    /// window: the gate is soft state, like the filing slot. Every grant
+    /// carries a `permit_id` the caller answers through `/v1/refuse` when
+    /// GitHub blocked its write, or `/v1/release` when it landed.
     fn write_permit(&self, host: &str, body: &[u8], call: &mut Call) -> Result<Reply, Reply> {
         let req: WritePermitRequest = self.parse(host, body)?;
         check_writer(&req.writer).map_err(|m| self.error(400, m))?;
@@ -1393,22 +1394,25 @@ impl<I: Identity> Server<I> {
                 .write_gate
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (permit, lapsed) = gate.permit(now, &req.writer, req.class);
+            let writer = write_budget::canonical_writer(&req.writer);
+            let (permit, lapsed) = gate.permit(now, writer, req.class);
             let mut probe = None;
             let response = match permit {
                 Permit::Open | Permit::Probe => {
-                    let permit_id = (permit == Permit::Probe).then(new_permit_id);
-                    let spent = gate.take(now, &req.writer, req.class);
+                    // Every grant is named, so a block on any write can be
+                    // reported (`/v1/refuse`) and arm the hold.
+                    let permit_id = new_permit_id();
+                    let spent = gate.take(now, writer, req.class);
                     debug_assert!(matches!(spent, Decision::Granted));
-                    if let Some(id) = &permit_id {
-                        call.assignment_id = Some(id.clone());
-                        probe = Some(gate.probe_started(now, host, id));
+                    call.assignment_id = Some(permit_id.clone());
+                    if permit == Permit::Probe {
+                        probe = Some(gate.probe_started(now, host, &permit_id));
                     }
                     log::debug!(
                         "fleet-dispatch: write permit to {host} ({} as {}, {} left)",
                         req.class.as_str(),
                         req.writer,
-                        gate.level(now, &req.writer)
+                        gate.level(now, writer)
                     );
                     call.result = "granted";
                     call.reason = Some(req.class.as_str().to_string());
@@ -1417,7 +1421,7 @@ impl<I: Identity> Server<I> {
                         granted: true,
                         reason: None,
                         retry_after_s: None,
-                        permit_id,
+                        permit_id: Some(permit_id),
                     }
                 }
                 Permit::Held { retry_after_s } | Permit::Queued { retry_after_s } => {

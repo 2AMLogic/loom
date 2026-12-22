@@ -9,13 +9,13 @@
 //!
 //! - **Off** (`fleetDispatch.enabled` unset): no call, no span; the write
 //!   goes as it did.
-//! - **Granted**: the write may go. A grant that is the hold's one probe
-//!   write (#17575) carries a [`Permit`] the caller hands to [`done`] when
-//!   its write landed, or was refused.
+//! - **Granted**: the write may go. A grant carries a [`Permit`] the caller
+//!   hands to [`done`]: always when GitHub blocked the write (it arms the
+//!   fleet hold), and when it landed (which ends a probe, #17575).
 //! - **Wait** ([`Answer::Wait`]): the identity has no permit free, or the
 //!   hold stands, and none came within the bounded wait. The caller must
-//!   not write yet.
-//! - **Fail open**: no answer, or this host is in fallback
+//!   not write yet. Once refused, a failed re-ask stays a wait.
+//! - **Fail open**: no answer to the first ask, or this host is in fallback
 //!   ([`super::fallback`], the hysteresis claims use): the write goes as it
 //!   did, and the fallback is counted ([`fallbacks`]) and spanned.
 //!
@@ -53,12 +53,12 @@ pub fn fallbacks() -> u64 {
     FALLBACKS.load(Ordering::Relaxed)
 }
 
-/// A grant the caller must answer with [`done`] once its write is made:
-/// the hold's one probe write (#17575).
+/// A grant the caller answers with [`done`] once its write is made or
+/// blocked (#17575).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Permit {
     url: String,
-    /// The captain's id for the probe, answered in place of an assignment
+    /// The captain's id for the grant, answered in place of an assignment
     /// id.
     pub id: String,
 }
@@ -80,9 +80,9 @@ impl Permit {
 pub enum Answer {
     /// Fleet mode is off for this host.
     Off,
-    /// The write may go; `probe` names the permit to answer, when the
-    /// write is the hold's one probe.
-    Granted { probe: Option<Permit> },
+    /// The write may go; `permit` names the grant to answer. `None` only
+    /// when the captain named none.
+    Granted { permit: Option<Permit> },
     /// No permit within the wait: the write must wait.
     Wait {
         reason: String,
@@ -138,6 +138,8 @@ pub fn acquire_at(url: &str, writer: &str, class: Class, wait: Duration) -> Answ
         class,
     };
     let deadline = started + wait;
+    // The captain's last refusal: it stands until the captain says otherwise.
+    let mut refused: Option<(String, Option<u64>)> = None;
     loop {
         match client::post_blocking::<_, WritePermitResponse>(
             url,
@@ -154,7 +156,7 @@ pub fn acquire_at(url: &str, writer: &str, class: Class, wait: Duration) -> Answ
                 facts.latency = started.elapsed();
                 client::record(&facts);
                 return Answer::Granted {
-                    probe: answer
+                    permit: answer
                         .permit_id
                         .filter(|id| !id.is_empty())
                         .map(|id| Permit::new(url, &id)),
@@ -167,14 +169,15 @@ pub fn acquire_at(url: &str, writer: &str, class: Class, wait: Duration) -> Answ
                     .unwrap_or(RefusalReason::Other)
                     .as_str()
                     .to_string();
-                let retry = Duration::from_secs(answer.retry_after_s.unwrap_or(1).clamp(1, 5));
+                let retry = Duration::from_secs(answer.retry_after_s.unwrap_or(1).max(1));
                 facts.status = Some(200);
                 facts.result = client::RESULT_REFUSED;
                 facts.reason = Some(reason.clone());
                 facts.server_epoch = Some(answer.server_epoch);
                 facts.retry_after_s = answer.retry_after_s;
-                let now = Instant::now();
-                if now >= deadline {
+                // Ask again no sooner than the captain said; a time past
+                // the wait budget is the caller's to sit out.
+                if retry > deadline.saturating_duration_since(Instant::now()) {
                     facts.latency = started.elapsed();
                     client::record(&facts);
                     log::warn!(
@@ -187,12 +190,27 @@ pub fn acquire_at(url: &str, writer: &str, class: Class, wait: Duration) -> Answ
                         retry_after_s: answer.retry_after_s,
                     };
                 }
-                std::thread::sleep(retry.min(deadline - now));
+                refused = Some((reason, answer.retry_after_s));
+                std::thread::sleep(retry);
             }
             Err(e) => {
                 worker::observe(false, Some(&e));
                 facts.status = e.status();
-                return fall_open(&mut facts, started, e.token(), Some(&e.to_string()));
+                let Some((reason, retry_after_s)) = refused else {
+                    return fall_open(&mut facts, started, e.token(), Some(&e.to_string()));
+                };
+                facts.result = client::RESULT_ERROR;
+                facts.reason = Some(e.token().to_string());
+                facts.latency = started.elapsed();
+                client::record(&facts);
+                log::warn!(
+                    "write_permit: DEFERRING a {class:?} write as {writer} — {reason}, and the \
+                     re-ask failed ({e})"
+                );
+                return Answer::Wait {
+                    reason,
+                    retry_after_s,
+                };
             }
         }
     }
@@ -215,10 +233,10 @@ fn fall_open(facts: &mut CallFacts, started: Instant, token: &str, detail: Optio
     }
 }
 
-/// Answer a probe permit (#17575): `landed` says its write landed (the hold
-/// lifts), else GitHub refused it as content creation, `retry_after_s`
-/// being the refusal's `Retry-After` (the hold re-arms). Best-effort: an
-/// unanswered probe lapses at the captain in 120 s.
+/// Answer a permit (#17575): `landed` says its write landed (which lifts the
+/// hold when it was the probe), else GitHub refused it as content creation,
+/// `retry_after_s` being the refusal's `Retry-After` (the hold arms).
+/// Best-effort: an unanswered probe lapses at the captain in 120 s.
 pub fn done(permit: &Permit, landed: bool, retry_after_s: Option<u64>) {
     if worker::mode() == Mode::Fallback {
         return;
@@ -272,7 +290,7 @@ pub fn done(permit: &Permit, landed: bool, retry_after_s: Option<u64>) {
             facts.result = client::RESULT_ERROR;
             facts.reason = Some(e.token().to_string());
             log::info!(
-                "write_permit: the probe's answer got no reply ({e}); the captain lapses it"
+                "write_permit: the permit's answer got no reply ({e}); the captain lapses it"
             );
         }
     }
