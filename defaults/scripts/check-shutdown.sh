@@ -1,5 +1,5 @@
 #!/bin/bash
-# check-shutdown.sh - Check for shepherd shutdown signals
+# check-shutdown.sh - Check for shutdown signals
 #
 # Usage:
 #   ./.loom/scripts/check-shutdown.sh           # Check global shutdown signal
