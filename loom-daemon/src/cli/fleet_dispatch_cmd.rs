@@ -16,7 +16,8 @@ use crate::fleet_dispatch::{
     roster::{FleetStoreRoster, RosterSource},
     server::{self, Options, Server, SystemClock},
     table::{Policy, DEFAULT_GRACE, DEFAULT_NO_PROGRESS_LADDER},
-    write_hold,
+    write_budget::{self, check_writer},
+    write_hold, write_permit,
 };
 use crate::fleet_store::{self as store};
 
@@ -76,10 +77,18 @@ enum FleetDispatchCommand {
     /// older captain it exits 0 and prints nothing: file under the local lock.
     #[command(subcommand)]
     FilingLock(FilingLockCommand),
+    /// Ask the captain for a content-creating write's permit (#17578), or
+    /// answer one that was the hold's probe. A writer that stays direct —
+    /// a verdict, a merge, a proposal — calls it before its write. With
+    /// fleet mode off, an unreachable captain or an older captain it exits 0
+    /// and prints nothing: write as before.
+    #[command(subcommand)]
+    WritePermit(WritePermitCommand),
 }
 
 /// Exit code of a filing acquire that gave up waiting: `EX_TEMPFAIL`, the one
-/// `create-issue.sh` already returns for a deferred burst.
+/// `create-issue.sh` already returns for a deferred burst. A write-permit
+/// acquire that got no permit in its wait exits with it too.
 const EXIT_DEFERRED: i32 = 75;
 
 #[derive(Subcommand)]
@@ -106,6 +115,43 @@ enum FilingLockCommand {
         /// The holder id `acquire` printed.
         #[arg(long)]
         holder: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum WritePermitCommand {
+    /// Wait up to `--wait-secs` for a permit to make a content-creating
+    /// write. Prints the permit id on stdout when the captain granted it
+    /// (answer it with `done`), nothing when the captain was not asked, and
+    /// exits 75 when no permit came: the write must wait.
+    Acquire {
+        /// What is being written: `verdict` (a claim, a verdict, a merge:
+        /// the last to wait) or `proposal` (an Architect, Hermit or Guide
+        /// proposal: the first to wait).
+        #[arg(long, value_name = "verdict|proposal")]
+        class: String,
+        /// The identity GitHub counts the write against.
+        #[arg(long, value_name = "ID", default_value = write_budget::DEFAULT_WRITER)]
+        writer: String,
+        /// Longest wait while the identity has no permit free.
+        #[arg(long, default_value_t = write_permit::DEFAULT_WAIT.as_secs())]
+        wait_secs: u64,
+    },
+    /// Answer a permit: `--landed` once its write is on the forge, or
+    /// `--blocked` when GitHub refused it as content creation.
+    Done {
+        /// The permit id `acquire` printed.
+        #[arg(long)]
+        permit: String,
+        /// The write landed.
+        #[arg(long)]
+        landed: bool,
+        /// GitHub refused the write; `--retry-after-secs` is its
+        /// `Retry-After`, when it named one.
+        #[arg(long)]
+        blocked: bool,
+        #[arg(long)]
+        retry_after_secs: Option<u64>,
     },
 }
 
@@ -136,6 +182,7 @@ impl FleetDispatchArgs {
                 .await
             }
             FleetDispatchCommand::FilingLock(cmd) => filing_lock(cmd).await,
+            FleetDispatchCommand::WritePermit(cmd) => write_permit_cmd(cmd).await,
         }
     }
 }
@@ -203,10 +250,96 @@ async fn filing_lock(cmd: FilingLockCommand) -> Result<()> {
     Ok(())
 }
 
+/// `fleet-dispatch write-permit …` (module docs of
+/// [`crate::fleet_dispatch::write_permit`]). The same one-shot setup as the
+/// filing lock: the standalone ops sink, drained once at exit.
+#[allow(clippy::too_many_lines)]
+async fn write_permit_cmd(cmd: WritePermitCommand) -> Result<()> {
+    use crate::fleet_dispatch::filing;
+    use crate::fleet_dispatch::write_permit::{self, Answer};
+    let root = filing::workspace_root();
+    init_stderr_logger();
+    let config = crate::observability::read_config(&root);
+    let export_in_process =
+        crate::observability::standalone_ops::register_sink(&config, &root, WRITE_PERMIT_QUEUE_TAG);
+    let mut deferred = false;
+    match cmd {
+        WritePermitCommand::Acquire {
+            class,
+            writer,
+            wait_secs,
+        } => {
+            let kind = write_permit::class_of(&class)
+                .with_context(|| format!("--class must be verdict or proposal, not {class:?}"))?;
+            check_writer(&writer).map_err(|m| anyhow!("--writer: {m}"))?;
+            let root = root.clone();
+            let answer = tokio::task::spawn_blocking(move || {
+                write_permit::acquire(&root, &writer, kind, Duration::from_secs(wait_secs))
+            })
+            .await
+            .map_err(|e| anyhow!("write-permit acquire task failed: {e}"))?;
+            match answer {
+                Answer::Granted {
+                    permit: Some(permit),
+                } => println!("{}", permit.id),
+                Answer::Granted { permit: None } | Answer::Off | Answer::FailOpen { .. } => {}
+                Answer::Wait {
+                    reason,
+                    retry_after_s,
+                } => {
+                    eprintln!(
+                        "write-permit: deferred: {reason} (retry in {:?}s)",
+                        retry_after_s.unwrap_or(1)
+                    );
+                    deferred = true;
+                }
+            }
+        }
+        WritePermitCommand::Done {
+            permit,
+            landed,
+            blocked,
+            retry_after_secs,
+        } => {
+            if landed == blocked {
+                bail!("pass exactly one of --landed or --blocked");
+            }
+            if let Some(url) = filing::endpoint(&root) {
+                tokio::task::spawn_blocking(move || {
+                    write_permit::done(
+                        &write_permit::Permit::new(&url, &permit),
+                        landed,
+                        retry_after_secs,
+                    )
+                })
+                .await
+                .map_err(|e| anyhow!("write-permit done task failed: {e}"))?;
+            }
+        }
+    }
+    if export_in_process {
+        // Best-effort: what does not drain stays queued (Queued), retried by
+        // the next write's flush.
+        let _ = crate::observability::standalone_ops::flush_pending(
+            &config,
+            &root,
+            WRITE_PERMIT_QUEUE_TAG,
+            FILING_FLUSH_TIMEOUT,
+        );
+    }
+    if deferred {
+        std::process::exit(EXIT_DEFERRED);
+    }
+    Ok(())
+}
+
 /// The filing-lock CLI's queue-file tag, distinct from the captain server's
 /// and the watchdog's, so a queue left behind by a flush that ran out of time
 /// is retried by the next filing's flush, never mixed with theirs.
 const FILING_QUEUE_TAG: &str = "filing-lock";
+
+/// The write-permit CLI's queue-file tag, for the same reason.
+const WRITE_PERMIT_QUEUE_TAG: &str = "write-permit";
 
 /// Longest the one-shot export may block the shell filer: the watchdog's
 /// bound (`watchdog::loom_ui::EXPORT_TIMEOUT`). A slower exporter keeps the
@@ -308,6 +441,11 @@ async fn serve(
         .await
         .map_err(|e| anyhow!("roster load task failed: {e}"))?
         .context("loading the dispatcher roster from the fleet store")?;
+    // #17578: the content-creation budget's rate is the fleet store's.
+    let write_budget = roster.write_budget();
+    if let Some(warning) = roster.write_budget_warning() {
+        log::warn!("fleet-dispatch: {warning}");
+    }
     let unresolved = roster.unresolved();
     if !unresolved.is_empty() {
         log::warn!(
@@ -346,6 +484,16 @@ async fn serve(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .refresh()
         });
+    let effective = crate::config_resolver::resolve_effective_config(&root);
+    // #17558: every answer says whether a burst is running on this captain,
+    // read from the fleet's ledger and the store's cached definition.
+    let burst = match burst_publisher(&gate, &effective) {
+        Ok(burst) => burst,
+        Err(e) => {
+            log::warn!("fleet-dispatch: {e:#}; answers carry no burst");
+            None
+        }
+    };
     let captain = Server::new(
         TailscaleWhois::new(tailscale_socket),
         Arc::new(SystemClock::start()),
@@ -383,26 +531,55 @@ async fn serve(
         }
         None => captain,
     };
-    let server = Arc::new(captain);
+    // #17558: every answer says whether a burst is running on this captain.
+    let server = Arc::new(match burst {
+        Some(publisher) => {
+            captain.with_burst(Arc::new(move || publisher.current(chrono::Utc::now())))
+        }
+        None => captain,
+    });
     let opts = Options::default();
     let listener = tokio::net::TcpListener::bind((addr, port))
         .await
         .map_err(|e| anyhow!("failed to bind {addr}:{port}: {e}"))?;
     println!(
         "loom-daemon fleet-dispatch serve: listening on http://{} (epoch {epoch}, assignment \
-         TTL {}s, grace {}s, no-progress cooldown {:?}s, write hold {}s)",
+         TTL {}s, grace {}s, no-progress cooldown {:?}s, write hold {}s, write budget {} \
+         content-creating writes/h per writer identity)",
         listener.local_addr()?,
         policy.assignment_ttl.as_secs(),
         policy.grace.as_secs(),
         policy.no_progress.map(|d| d.as_secs()),
-        write_hold.as_secs()
+        write_hold.as_secs(),
+        write_budget.per_hour()
     );
     let _maintenance = server::spawn_maintenance(Arc::clone(&server), source, opts);
-    let effective = crate::config_resolver::resolve_effective_config(&root);
     let _queue_feed = server::start_queue_feed(&server, &effective, &|key_ref, aws| {
         key_ref.read(aws, crate::forge_mirror::CONFIG_KEY)
     });
     server::run(listener, server, opts).await
+}
+
+/// The captain's burst publisher for the workspace whose effective config is
+/// `effective` (#17558): `fleet.repo` names the fleet, whose ledger lives
+/// under `<loom dir>/fleet-burst` and whose definition is in the snapshot
+/// cache. `Ok(None)` when no fleet store is configured.
+///
+/// # Errors
+/// The configured fleet store is not a plain `OWNER/REPO`, this host has no
+/// home directory for the ledger or the cache.
+fn burst_publisher(
+    gate: &CaptainGate,
+    effective: &serde_json::Value,
+) -> anyhow::Result<Option<crate::fleet_burst::publish::Publisher>> {
+    if !gate.is_armed() {
+        return Ok(None);
+    }
+    let loom_dir = crate::autonomy_marker::resolve_loom_dir()
+        .ok_or_else(|| anyhow!("no home directory to keep the burst history in"))?;
+    crate::fleet_burst::publish::Publisher::for_workspace(effective, &loom_dir, &|k| {
+        std::env::var(k).ok()
+    })
 }
 
 #[cfg(test)]

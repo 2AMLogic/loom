@@ -94,7 +94,9 @@
 //! creation) is the fleet's, not one owner's: the refusal told the captain,
 //! which holds every host's claim, and every workspace leaves the draw for
 //! the rest of the tick. So does the captain's own [`REFUSAL_CAPTAIN_WRITE_HELD`]
-//! while that hold stands — a cheap pass, since no forge call ran.
+//! while that hold stands, and its [`REFUSAL_CAPTAIN_WRITE_QUEUED`] while the
+//! writer identity's content-creation budget is out (#17578) — cheap passes,
+//! since no forge call ran.
 //!
 //! Pure over its inputs: the listing, the classification and the weighing
 //! happen before ([`super::gather`]), and the spawn is the caller's. That
@@ -222,6 +224,12 @@ pub const REFUSAL_CONTENT_BLOCKED: &str = crate::writer_limit::CONTENT_BLOCK_OUT
 /// [`REFUSAL_CAPTAIN_HELD`] (no forge call ran), and every later claim this
 /// tick would be refused the same way, so the draw ends.
 pub const REFUSAL_CAPTAIN_WRITE_HELD: &str = "captain_write_held";
+/// The fleet-dispatch server's refusal while the writer identity's
+/// content-creation budget has no permit for the claim's lease comment
+/// (#17578): a cheap pass like [`REFUSAL_CAPTAIN_WRITE_HELD`], and the
+/// budget is the identity's, so every later claim this tick would be
+/// refused the same way and the draw ends.
+pub const REFUSAL_CAPTAIN_WRITE_QUEUED: &str = "captain_write_queued";
 /// The spawn refusal of a claim a peer won first: a cheap pass (module docs,
 /// #12410).
 pub const REFUSAL_CLAIM_LOST: &str = "claim_lost";
@@ -551,8 +559,10 @@ pub fn disposition_of(reason: &str) -> Qd {
         REFUSAL_WRITER_LIMITED => Qd::DeferredCapacity,
         // #17575: GitHub blocked content creation (this host's write), or the
         // captain holds the fleet for it — a wait for the block to lift, on
-        // every route at once.
-        REFUSAL_CAPTAIN_WRITE_HELD | REFUSAL_CONTENT_BLOCKED => Qd::DeferredCapacity,
+        // every route at once. So is #17578's budget: a wait for a permit.
+        REFUSAL_CAPTAIN_WRITE_HELD | REFUSAL_CAPTAIN_WRITE_QUEUED | REFUSAL_CONTENT_BLOCKED => {
+            Qd::DeferredCapacity
+        }
         // #15972: CI still running at a Judge step's head is a wait too; the
         // ledger cools the pair and the row names the reason.
         REFUSAL_CI_PENDING => Qd::DeferredCapacity,
@@ -1044,7 +1054,10 @@ pub(crate) fn run_with_role_holds(
                     report.deferred_capacity +=
                         close_owner(&workspaces, &mut draw, &mut report.queue, &owner, &reason);
                 }
-                if reason == REFUSAL_CONTENT_BLOCKED || reason == REFUSAL_CAPTAIN_WRITE_HELD {
+                if reason == REFUSAL_CONTENT_BLOCKED
+                    || reason == REFUSAL_CAPTAIN_WRITE_HELD
+                    || reason == REFUSAL_CAPTAIN_WRITE_QUEUED
+                {
                     // #17575: the block is the fleet's; nothing else may
                     // ask the captain for a lease comment this tick.
                     report.deferred_capacity +=
@@ -1280,6 +1293,7 @@ pub(crate) fn run_with_role_holds(
                             | REFUSAL_SKIPPED_UNCHANGED
                             | REFUSAL_CAPTAIN_NOT_ELIGIBLE
                             | REFUSAL_CAPTAIN_WRITE_HELD
+                            | REFUSAL_CAPTAIN_WRITE_QUEUED
                     );
                     let ci_pending = reason == REFUSAL_CI_PENDING;
                     // An excluded-runtime refusal (#17336) has its own too.
@@ -1337,7 +1351,10 @@ pub(crate) fn run_with_role_holds(
                         report.deferred_capacity +=
                             close_owner(&workspaces, &mut draw, &mut report.queue, &owner, &reason);
                     }
-                    if reason == REFUSAL_CONTENT_BLOCKED || reason == REFUSAL_CAPTAIN_WRITE_HELD {
+                    if reason == REFUSAL_CONTENT_BLOCKED
+                        || reason == REFUSAL_CAPTAIN_WRITE_HELD
+                        || reason == REFUSAL_CAPTAIN_WRITE_QUEUED
+                    {
                         // #17575: GitHub blocked content creation, or the
                         // captain holds the fleet for it: every repo leaves
                         // the draw for the rest of the tick, and the rows

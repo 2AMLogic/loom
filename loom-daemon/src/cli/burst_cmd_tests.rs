@@ -44,7 +44,7 @@ impl Fleet {
         let tmp = TempDir::new().unwrap();
         let mut doc = sample_compiled();
         doc["root"] = json!(tmp.path().join("src"));
-        doc["repos"][0]["config"] = json!({"runtimes": {"defaultModel": "baseline"}});
+        doc["repos"][0]["config"] = json!({"autonomous": {"model": "baseline"}});
         if let Some(burst) = burst {
             doc["burst"] = burst;
         }
@@ -60,7 +60,7 @@ impl Fleet {
     /// A one-hour default and a two-hour maximum.
     fn defined() -> Self {
         Self::new(Some(json!({
-            "overlay": {"runtimes": {"defaultModel": "strong"}},
+            "overlay": {"autonomous": {"model": "strong"}},
             "default_hours": 1,
             "max_hours": 2
         })))

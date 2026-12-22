@@ -43,6 +43,7 @@ fn candidate(item: u64) -> Candidate {
     let resp = proto::NextResponse {
         server_epoch: "e1".into(),
         queue_age_s: None,
+        burst: None,
         assignments: vec![proto::Assignment {
             assignment_id: format!("a-{item}"),
             repo: "acme/w".into(),

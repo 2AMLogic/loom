@@ -1445,7 +1445,11 @@ fn a_writer_limited_refusal_is_a_capacity_wait() {
 /// the reason.
 #[test]
 fn a_content_block_or_a_write_hold_closes_the_fleet_for_the_tick() {
-    for reason in [REFUSAL_CONTENT_BLOCKED, REFUSAL_CAPTAIN_WRITE_HELD] {
+    for reason in [
+        REFUSAL_CONTENT_BLOCKED,
+        REFUSAL_CAPTAIN_WRITE_HELD,
+        REFUSAL_CAPTAIN_WRITE_QUEUED,
+    ] {
         let rows: Vec<RestIssue> = (1..=10)
             .map(|n| row(n, &["loom:triage"], "", false))
             .collect();
@@ -1480,10 +1484,14 @@ fn a_content_block_or_a_write_hold_closes_the_fleet_for_the_tick() {
 }
 
 /// #17575: both are a wait for the block to lift — a capacity wait, never a
-/// dispatch error.
+/// dispatch error. So is #17578's wait for a content-creation permit.
 #[test]
 fn a_content_block_and_a_write_hold_are_capacity_waits() {
-    for reason in [REFUSAL_CONTENT_BLOCKED, REFUSAL_CAPTAIN_WRITE_HELD] {
+    for reason in [
+        REFUSAL_CONTENT_BLOCKED,
+        REFUSAL_CAPTAIN_WRITE_HELD,
+        REFUSAL_CAPTAIN_WRITE_QUEUED,
+    ] {
         assert_eq!(disposition_of(reason), Qd::DeferredCapacity, "{reason}");
         assert_eq!(refusal_skip(reason), PickSkipReason::Cap, "{reason}");
     }

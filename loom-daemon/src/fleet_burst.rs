@@ -69,6 +69,8 @@
 //! [`Event::Refused`] with its [`Record::occurrence`], so the operator can
 //! read why a week passed without a burst.
 
+pub mod overlay;
+pub mod publish;
 pub mod scheduler;
 pub mod telemetry;
 

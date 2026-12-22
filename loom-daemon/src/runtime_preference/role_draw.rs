@@ -178,6 +178,10 @@ pub enum Layer {
     /// The per-repo fleet tier, `.loom-local/fleet-repo.json`, written by the
     /// fleet sync from the fleet config's `repos[].config` (#11738).
     FleetRepo,
+    /// The captain's burst overlay (#17558): the fleet store's
+    /// `burst.overlay`, in memory while the captain's answers say a burst is
+    /// running. Above the fleet tier, below the host-local one.
+    Burst,
     /// The workspace's ignored `.loom-local/local.json`.
     Local,
 }
@@ -191,6 +195,7 @@ impl Layer {
             Self::RepoConfig => "repo-config",
             Self::Project => "project",
             Self::FleetRepo => "fleet-repo",
+            Self::Burst => "fleet-burst",
             Self::Local => "local",
         }
     }
@@ -238,14 +243,23 @@ pub struct DrawConfig {
 }
 
 impl DrawConfig {
-    /// Read and merge every tier for `root`. Never fails: an unreadable tier
-    /// contributes nothing, a malformed entry is a warning.
+    /// Read and merge every tier for `root`, with the burst overlay
+    /// (#17558) between the fleet tier and the host-local one while one is in
+    /// force there. Never fails: an unreadable tier contributes nothing, a
+    /// malformed entry is a warning.
     #[must_use]
     pub fn load(root: &Path) -> Self {
-        let layers: Vec<(Layer, Value)> = tiers(root)
+        let mut layers: Vec<(Layer, Value)> = tiers(root)
             .into_iter()
             .map(|(layer, path)| (layer, soft_read_json_object(&path)))
             .collect();
+        if let Some(burst) = crate::fleet_burst::overlay::current_for(root) {
+            let local = layers
+                .iter()
+                .position(|(layer, _)| *layer == Layer::Local)
+                .unwrap_or(layers.len());
+            layers.insert(local, (Layer::Burst, burst.overlay.clone()));
+        }
         Self::from_layers(&layers)
     }
 
