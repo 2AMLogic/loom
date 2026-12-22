@@ -209,6 +209,15 @@ fn launch_log(account: &str, model: &str, output: &str) -> String {
     )
 }
 
+/// The captured 1302 event as a harness that stamps nothing writes it
+/// (SYNTHETIC: the capture without its `timestamp`). The ladder cannot tell
+/// such a refusal from a replay and leaves it the flat 60 seconds (#16600),
+/// which is the hold these tests time; the stamped event, which the ladder
+/// sizes, is `a_ladder_hold_sized_from_a_launch_log_is_published_once`'s.
+fn rate_limit_event() -> String {
+    CAPTURED_ZAI_RATE_LIMIT_EVENT.replace("\"timestamp\":1794828816841,", "")
+}
+
 /// The host's launch-log ingest reads `account`'s failed run, whose evidence
 /// was first seen at `seen` (`None`: the exit-time pass with no earlier
 /// instant).
@@ -225,7 +234,7 @@ fn ingest(
 /// Mark `account` of `host` through the log ingest, the way a failed run on
 /// it does, and return the mark.
 fn ingested(host: &Host, account: &str, seen: u64) -> BadMark {
-    ingest(host, account, CLASS, CAPTURED_ZAI_RATE_LIMIT_EVENT, Some(seen))
+    ingest(host, account, CLASS, &rate_limit_event(), Some(seen))
         .unwrap()
         .mark
         .unwrap()
@@ -316,7 +325,7 @@ fn a_class_scoped_hold_leaves_other_classes_available_until_its_reset() {
     let b = Host::fleet(&captain, B, &["alpha"]);
     let clock = pin(&captain, T0);
 
-    let feedback = ingest(&a, "alpha", CLASS, CAPTURED_ZAI_RATE_LIMIT_EVENT, Some(T0)).unwrap();
+    let feedback = ingest(&a, "alpha", CLASS, &rate_limit_event(), Some(T0)).unwrap();
     assert_eq!(feedback.classification, Classification::RateLimited);
     let mark = feedback.mark.unwrap();
     assert_eq!(mark.model_class.as_deref(), Some(CLASS));
@@ -481,7 +490,7 @@ fn an_unrelated_success_a_role_exit_or_another_account_cannot_prove_recovery() {
     unchanged();
     // A role run that merely ended — cleanly, or on something that is not a
     // quota refusal — is not a provider's answer.
-    let log = launch_log("alpha", CLASS, CAPTURED_ZAI_RATE_LIMIT_EVENT);
+    let log = launch_log("alpha", CLASS, &rate_limit_event());
     assert!(
         ingest_launch_log_in(&a.site, &log, ANCHOR, Some(0), None).is_none(),
         "an exit-0 run is no opinion at all"
@@ -569,7 +578,7 @@ fn a_recovery_another_host_reported_releases_the_originating_hosts_mark_too() {
     );
 
     // Delayed failure delivery: A's exit-time pass over the same launch log.
-    let replay = ingest(&a, "alpha", CLASS, CAPTURED_ZAI_RATE_LIMIT_EVENT, Some(T0)).unwrap();
+    let replay = ingest(&a, "alpha", CLASS, &rate_limit_event(), Some(T0)).unwrap();
     assert!(replay.mark.is_none(), "{replay:?}");
     assert!(replay.detail.contains("NOT re-marked"), "{}", replay.detail);
     assert!(a.active("alpha", Some(CLASS)).is_none());
@@ -716,6 +725,45 @@ fn when_publication_fails_the_mark_still_holds_on_its_own_host() {
 /// If the read is unavailable, malformed, times out or reaches a captain from
 /// before the exchange, the host uses its normal local selection rules: an
 /// eligible account is selected, and a local hold still withholds.
+/// #16600: a Z.ai hold the ladder sizes from an unproxied launch's log is
+/// news for the fleet exactly as a flat one — published once, when it is
+/// written — and the same log read again is news neither way.
+#[test]
+fn a_ladder_hold_sized_from_a_launch_log_is_published_once() {
+    use crate::api_keys_pool::bad_marks::backoff::test_jitter;
+
+    let captain = TestCaptain::start();
+    let a = Host::fleet(&captain, A, &["alpha"]);
+    let _jitter = test_jitter::pin(0);
+    let clock = pin(&captain, T0);
+    // SYNTHETIC: the captured 1302 event, stamped in the tests' own clock.
+    let event = CAPTURED_ZAI_RATE_LIMIT_EVENT
+        .replace("\"timestamp\":1794828816841", &format!("\"timestamp\":{}000", T0));
+    let log = launch_log("alpha", CLASS, &event);
+    let replay = || ingest_launch_log_in(&a.site, &log, ANCHOR, Some(1), None).unwrap();
+
+    let feedback = replay();
+    assert_eq!(
+        feedback.mark.and_then(|mark| mark.resets_at),
+        Some(T0 + 30),
+        "{}",
+        feedback.detail
+    );
+    captain.reported(1);
+    assert_eq!(captain.reports()[0]["observations"][0]["resets_at"], T0 + 30);
+
+    // Read again while the hold stands: covered, and not published again.
+    clock.set(T0 + 1);
+    captain.set(T0 + 1);
+    assert!(replay().mark.is_some());
+    // Read again once it has lapsed: nothing held, nothing published.
+    clock.set(T0 + 31);
+    captain.set(T0 + 31);
+    let feedback = replay();
+    assert!(feedback.mark.is_none(), "{feedback:?}");
+    assert_eq!(captain.reports().len(), 1);
+}
+
 #[test]
 fn a_host_that_cannot_read_the_captain_chooses_by_its_own_rules() {
     let unavailable = TestServer::dead_url();
@@ -869,7 +917,7 @@ fn an_unblock_on_the_host_that_marked_lets_that_host_launch_again() {
     // What the provider says after the unblock is marked again.
     clock.set(T0 + 20);
     captain.set(T0 + 20);
-    assert!(ingest(&a, "alpha", CLASS, CAPTURED_ZAI_RATE_LIMIT_EVENT, Some(T0 + 20))
+    assert!(ingest(&a, "alpha", CLASS, &rate_limit_event(), Some(T0 + 20))
         .unwrap()
         .mark
         .is_some());
