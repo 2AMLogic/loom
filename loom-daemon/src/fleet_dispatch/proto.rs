@@ -509,6 +509,13 @@ pub struct ReleaseRequest {
     /// The step kind of the run ([`ClaimRequest::kind`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// #16601: on a `rate_limited` release, how long the captain keeps the
+    /// item for this host, so the relaunch runs here, in the worktree the
+    /// refused launch left: until the refused key is selectable again.
+    /// Absent on every other release, and on a rate limit that recorded no
+    /// deadline: the row then ends as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relaunch_in_s: Option<u64>,
 }
 
 /// Why a park ended (#14047). The captain's fast-fail streak and park order

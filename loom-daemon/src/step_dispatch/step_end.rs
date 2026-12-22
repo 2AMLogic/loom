@@ -1388,6 +1388,7 @@ mod tests {
                 runtime: None,
                 pr_recovery: None,
                 hold_observation: None,
+                rate_limit: None,
             },
         };
         let post = post_state(StepRole::Builder, &labels(&["loom:building"]), false);

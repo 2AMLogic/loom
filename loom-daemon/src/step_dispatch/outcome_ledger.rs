@@ -21,7 +21,7 @@
 //! | `refused`, reason `ci_pending` (a Judge step's spawn refused for CI still running at its head, #15972) or `broker_unavailable` (a Champion merge step's spawn refused for want of a host-checkout session, #16588) | [`Effect::Cooldown`] for [`LedgerConfig::refusal_cooldown`] |
 //! | `refused`, reason `claim_lost` | [`Effect::Redraw`], counted ([`LedgerCounters::claim_lost`]); a **second** one in a row arms a cooldown (below) |
 //! | `refused`, reason `provider_exhausted` ([`PROVIDER_EXHAUSTED`], #13966) | [`Effect::Uncharged`]: nothing, however many in a row |
-//! | `refused`, reason `rate_limited` ([`RATE_LIMITED`], #16599) | [`Effect::Uncharged`]: the same, for a launch that ended on a provider rate limit |
+//! | `refused`, reason `rate_limited` ([`RATE_LIMITED`], #16599) | [`Effect::Uncharged`]: the same, for a launch that ended on a provider rate limit; the pair then cools down until the refused key is selectable again, for its relaunch ([`super::rate_limit_retry`], #16601) |
 //! | `failed`, reason `sandbox_unavailable` ([`SANDBOX_UNAVAILABLE`], #14455) | [`Effect::Uncharged`]: the seat's sandbox ran nothing, not the item's fault |
 //! | `failed`, reason `memory_ceiling` ([`MEMORY_CEILING`], #16273), Builder step | [`Effect::FastFailLadder`]: the #11854 ladder however long it ran — the same work hits the same ceiling — and the park names the ceiling and the peak |
 //! | `failed`, reason `memory_ceiling`, any other step | [`Effect::FastFailWindow`]: the ledger-local doubling window |
@@ -1231,6 +1231,11 @@ pub enum CooldownCause {
     /// A captain's `cooldown` refusal (#12704): its hold, so the next tick
     /// does not ask again before it ends.
     CaptainHold,
+    /// The wait a rate-limited step's relaunch is held for (#16601): until
+    /// the refused key's own deadline, so the pair is not relaunched on
+    /// another key or runtime, and the relaunch that follows runs in the
+    /// worktree the refused launch left.
+    RateLimitRetry,
 }
 
 impl CooldownCause {
@@ -1247,6 +1252,7 @@ impl CooldownCause {
             Self::ForgeLadder => "forge_ladder",
             Self::ForgeLadderFallback => "forge_ladder_fallback",
             Self::CaptainHold => "captain_hold",
+            Self::RateLimitRetry => "rate_limit_retry",
         }
     }
 }
@@ -1286,6 +1292,9 @@ struct Entry {
     /// doc, "Repeated state refusals"). Any other outcome on the pair resets
     /// it.
     refusals: Option<(String, u32, DateTime<Utc>)>,
+    /// #16601: the relaunch a rate-limited end left the pair waiting for
+    /// (`super::rate_limit_retry`), while one is pending.
+    relaunch: Option<super::rate_limit_retry::Relaunch>,
 }
 
 impl Entry {
@@ -1356,6 +1365,11 @@ pub struct PersistedPair {
     /// field and restores an empty pair. Absent once the streak is reset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glm_streak: Option<Streak>,
+    /// #16601: the relaunch a rate-limited end left the pair waiting for,
+    /// with the window it waits in. A daemon older than #16601 ignores the
+    /// field and restores the window as a plain refusal's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relaunch: Option<super::rate_limit_retry::Relaunch>,
 }
 
 /// What [`OutcomeLedger::record`] did.
@@ -1542,6 +1556,12 @@ impl OutcomeLedger {
             }
             Effect::FastFailLadder | Effect::Failed | Effect::ForgeLadder | Effect::Uncharged => {}
         }
+        // #16601: any outcome but a rate limit's own ends the pair's pending
+        // relaunch — the relaunch ran, or something else did on the pair, and
+        // finished. A verdict above dropped the whole entry already.
+        if outcome.reason != RATE_LIMITED {
+            self.clear_relaunch(item, step);
+        }
         // An exhausted seat is not an outcome of the pair (#13966): it leaves
         // the fast-fail and refusal streaks exactly as it found them.
         if effect == Effect::Uncharged {
@@ -1700,6 +1720,58 @@ impl OutcomeLedger {
         entry.window(None).map_or(until, |(end, _)| end)
     }
 
+    /// #16601: arm the relaunch a rate-limited end leaves on `(item, step)`.
+    /// The runtime the refused launch ran on is pinned for
+    /// [`rate_limit_retry::SAME_RUNTIME_RELAUNCHES`] relaunches, a further
+    /// rate limit on the pair moves the relaunch on (`Relaunch::refused_again`),
+    /// and the pair cools down until the refused key is selectable again
+    /// ([`CooldownCause::RateLimitRetry`]), so no draw relaunches it before.
+    /// Returns the window in force.
+    pub fn arm_rate_limit_retry(
+        &mut self,
+        item: u32,
+        step: StepRole,
+        runtime: Option<&str>,
+        cooldown: &crate::sweep_registry::step_spawn::ended::RateLimitCooldown,
+        now: DateTime<Utc>,
+    ) -> DateTime<Utc> {
+        use super::rate_limit_retry::Relaunch;
+        let entry = self.entries.entry((item, step)).or_default();
+        let relaunch = match &entry.relaunch {
+            Some(prior) if !prior.expired(now) => prior.refused_again(runtime, cooldown),
+            _ => Relaunch::first(runtime, cooldown, now),
+        };
+        let until = relaunch.until();
+        entry.relaunch = Some(relaunch);
+        self.arm(item, step, until, CooldownCause::RateLimitRetry, now)
+    }
+
+    /// #16601: the relaunch `(item, step)` waits for at `now`, when a
+    /// rate-limited end left one that is still pending.
+    #[must_use]
+    pub fn relaunch(
+        &self,
+        item: u32,
+        step: StepRole,
+        now: DateTime<Utc>,
+    ) -> Option<super::rate_limit_retry::Relaunch> {
+        self.entries
+            .get(&(item, step))?
+            .relaunch
+            .clone()
+            .filter(|relaunch| !relaunch.expired(now))
+    }
+
+    /// #16601: end `(item, step)`'s pending relaunch without running it: the
+    /// retry was abandoned, or another outcome ended the pair's wait. Whether
+    /// one was pending. The window already in force stands.
+    pub fn clear_relaunch(&mut self, item: u32, step: StepRole) -> bool {
+        self.entries
+            .get_mut(&(item, step))
+            .and_then(|e| e.relaunch.take())
+            .is_some()
+    }
+
     /// When `(item, step)`'s local cooldown ends, if it is cooling at `at`.
     #[must_use]
     pub fn cooling_until(
@@ -1743,9 +1815,12 @@ impl OutcomeLedger {
                 let after = e.window(None).map_or(*at, |(u, _)| u.max(*at));
                 add(after, window)
             });
+            // #16601: a retry outlived by its lifetime ends here.
+            e.relaunch = e.relaunch.take().filter(|r| !r.expired(now));
             !e.runs.is_empty()
                 || e.window(None).is_some_and(|(u, _)| u > now)
                 || streak_until.is_some_and(|keep| keep > now)
+                || e.relaunch.is_some()
         });
     }
 
@@ -1776,18 +1851,24 @@ impl OutcomeLedger {
                             .map(|c| (c.until, CooldownCause::CaptainHold))
                     })
                     .or_else(|| e.window(None).filter(|(u, _)| *u > now));
-                (!runs.is_empty() || live.is_some()).then(|| PersistedPair {
+                // #16601: a pending relaunch is durable with its window, and
+                // the window is written as a plain refusal's so a daemon
+                // older than #16601 keeps the pair's other entries readable.
+                let relaunch = e.relaunch.clone().filter(|r| !r.expired(now));
+                (!runs.is_empty() || live.is_some() || relaunch.is_some()).then(|| PersistedPair {
                     item,
                     step,
                     runs,
                     until: live.map(|(u, _)| u),
                     cause: live.map(|(_, c)| match c {
                         CooldownCause::ForgeLadderFallback => CooldownCause::ForgeLadder,
+                        CooldownCause::RateLimitRetry => CooldownCause::Refused,
                         c => c,
                     }),
                     fallback: live.is_some_and(|(_, c)| c == CooldownCause::ForgeLadderFallback),
                     captain: e.captain.filter(|c| c.until > now),
                     glm_streak: None,
+                    relaunch,
                 })
             })
             .collect();
@@ -1806,6 +1887,7 @@ impl OutcomeLedger {
                     fallback: false,
                     captain: None,
                     glm_streak: Some(streak.clone()),
+                    relaunch: None,
                 }),
             }
         }
@@ -1846,9 +1928,18 @@ impl OutcomeLedger {
             if let Some(c) = p.captain.filter(|c| c.until > now) {
                 self.arm_captain(p.item, p.step, c.until, c.revision, now);
             }
+            // #16601: a relaunch still pending is restored with its window,
+            // whose written cause was the plain refusal's (the note on
+            // `PersistedPair::relaunch`).
+            let relaunch = p.relaunch.filter(|r| !r.expired(now));
+            let relaunch_pending = relaunch.is_some();
+            if let Some(relaunch) = relaunch {
+                self.entries.entry((p.item, p.step)).or_default().relaunch = Some(relaunch);
+            }
             if let Some(until) = p.until.filter(|u| *u > now) {
                 let cause = match p.cause.unwrap_or(CooldownCause::RepeatCap) {
                     CooldownCause::ForgeLadder if p.fallback => CooldownCause::ForgeLadderFallback,
+                    CooldownCause::Refused if relaunch_pending => CooldownCause::RateLimitRetry,
                     c => c,
                 };
                 if cause == CooldownCause::ForgeLadder

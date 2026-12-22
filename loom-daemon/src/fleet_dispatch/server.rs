@@ -1499,8 +1499,14 @@ impl<I: Identity> Server<I> {
                 call.item = Some((repo.clone(), *item, row.step.clone()));
             }
             let inputs = Inputs::from_wire(req.kind.as_deref(), req.fingerprint.as_ref());
-            let released =
-                t.release_with_inputs(now, host, &req.assignment_id, &req.outcome, inputs);
+            let released = t.release_for_relaunch(
+                now,
+                host,
+                &req.assignment_id,
+                &req.outcome,
+                inputs,
+                req.relaunch_in_s,
+            );
             if let Some((repo, _, step)) = &call.item {
                 if step_is_merge(step) {
                     call.merge_slot_holder = Some(slot_holder(t, repo));

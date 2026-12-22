@@ -54,6 +54,13 @@
 //! posts its claim when the step has inputs: a `next` offer carries none,
 //! and only the claim lets the captain compare.
 //!
+//! A step the provider rate-limited (#16601) releases with its relaunch wait
+//! ([`release_with_relaunch`]): the captain keeps the item for this host
+//! until the refused key is selectable again, so the relaunch runs here, in
+//! the worktree the refused launch left its edits in. The grant it waits
+//! under is kept apart from the assignments (no step runs under it), and a
+//! host that is lost frees it with everything else ([`release_all`]).
+//!
 //! [`release_carries_inputs`]: crate::step_dispatch::input_fingerprint::release_carries_inputs
 //!
 //! # Burst
@@ -330,6 +337,12 @@ struct State {
     /// root of the step whose release it answered. The reaper tick drains
     /// them ([`take_park_orders`]).
     park_orders: HashMap<PathBuf, Vec<u32>>,
+    /// #16601: the grants whose `rate_limited` release asked the captain to
+    /// keep the item for this host until the refused key is selectable
+    /// again, by assignment id. No step runs under them, so they are not
+    /// assignments; a host that is lost frees them with everything else
+    /// ([`release_all`]), and the relaunch's own grant ends one.
+    relaunch_holds: HashMap<String, Grant>,
 }
 
 fn state() -> std::sync::MutexGuard<'static, State> {
@@ -655,7 +668,11 @@ pub fn refuse_with_retry(grant: &Grant, reason: &str, retry_after_s: Option<u64>
 
 /// The granted step `sweep_id` in `root` is running: list it until it ends.
 pub fn note_spawned(root: &Path, sweep_id: &str, grant: Grant) {
-    state().assignments.insert(
+    let mut s = state();
+    // #16601: the relaunch's own grant (the captain re-granted the held row)
+    // ends the hold it waited in.
+    s.relaunch_holds.remove(&grant.assignment_id);
+    s.assignments.insert(
         sweep_id.to_string(),
         Assigned {
             root: root.to_path_buf(),
@@ -679,6 +696,21 @@ pub fn release(sweep_id: &str, outcome: &str, reason: Option<&str>) {
 /// the claim's inputs, since only a wait that ends on an input the
 /// fingerprint reads does ([`release_inputs`]).
 pub fn release_with_gate(sweep_id: &str, outcome: &str, reason: Option<&str>, gate: Option<&str>) {
+    release_with_relaunch(sweep_id, outcome, reason, gate, None);
+}
+
+/// [`release_with_gate`] for a step the provider rate-limited (#16601):
+/// `relaunch_in_s` is how long the captain is to keep the item for this
+/// host — until the refused key is selectable again — so the relaunch runs
+/// here, in the worktree the refused launch left, and no other host draws
+/// the item meanwhile. `None` on every other release.
+pub fn release_with_relaunch(
+    sweep_id: &str,
+    outcome: &str,
+    reason: Option<&str>,
+    gate: Option<&str>,
+    relaunch_in_s: Option<u64>,
+) {
     let Some(assigned) = state().assignments.remove(sweep_id) else {
         return;
     };
@@ -707,7 +739,14 @@ pub fn release_with_gate(sweep_id: &str, outcome: &str, reason: Option<&str>, ga
     } else {
         outcome
     };
-    send_release(&assigned.grant, outcome, inputs, Some(assigned.root));
+    // #16601: the row the captain keeps for the relaunch is this host's, so
+    // a lost host must still be able to free it.
+    if outcome == super::table::RATE_LIMITED_OUTCOME && relaunch_in_s.is_some_and(|s| s > 0) {
+        state()
+            .relaunch_holds
+            .insert(assigned.grant.assignment_id.clone(), assigned.grant.clone());
+    }
+    send_release(&assigned.grant, outcome, inputs, Some(assigned.root), relaunch_in_s);
 }
 
 /// Add only this dispatch's successful evidence posts for this repo, PR and
@@ -839,17 +878,33 @@ pub fn park_ended(root: &Path, item: u32, cause: ParkEndCause) {
 /// `outcome`, so the captain's rows end now instead of at their TTL. Returns
 /// how many releases were sent.
 pub fn release_all(outcome: &str) -> usize {
-    let grants: Vec<Grant> = std::mem::take(&mut state().assignments)
-        .into_values()
-        .map(|a| a.grant)
-        .collect();
-    for grant in &grants {
-        send_release(grant, outcome, None, None);
+    let (grants, holds) = {
+        let mut s = state();
+        let grants: Vec<Grant> = std::mem::take(&mut s.assignments)
+            .into_values()
+            .map(|a| a.grant)
+            .collect();
+        // #16601: an item kept for a lost host's relaunch is freed with its
+        // other rows, so the worktree it waited for cannot hold it forever.
+        let holds: Vec<Grant> = std::mem::take(&mut s.relaunch_holds)
+            .into_values()
+            .collect();
+        (grants, holds)
+    };
+    let n = grants.len() + holds.len();
+    for grant in grants.iter().chain(&holds) {
+        send_release(grant, outcome, None, None, None);
     }
-    grants.len()
+    n
 }
 
-fn send_release(grant: &Grant, outcome: &str, inputs: Option<Inputs>, root: Option<PathBuf>) {
+fn send_release(
+    grant: &Grant,
+    outcome: &str,
+    inputs: Option<Inputs>,
+    root: Option<PathBuf>,
+    relaunch_in_s: Option<u64>,
+) {
     let (fingerprint, kind) = inputs.map(|i| (i.fingerprint, i.kind)).unzip();
     let body = ReleaseRequest {
         host_id: host_id(),
@@ -857,6 +912,7 @@ fn send_release(grant: &Grant, outcome: &str, inputs: Option<Inputs>, root: Opti
         outcome: outcome.to_string(),
         fingerprint,
         kind,
+        relaunch_in_s,
     };
     let facts = CallFacts {
         endpoint: proto::RELEASE_PATH,
@@ -1002,7 +1058,7 @@ pub fn on_reaper_tick(root: &Path, live: &[(String, u32, StepRole, DateTime<Utc>
         (vanished, heartbeat)
     };
     for grant in &vanished {
-        send_release(grant, "failed", None, None);
+        send_release(grant, "failed", None, None, None);
     }
     if let Some((url, mut request)) = heartbeat {
         // Read registered workspaces outside the worker state mutex.

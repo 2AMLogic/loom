@@ -24,6 +24,14 @@
 //! with its TTL, so the captain never re-assigns an item before a forge lease
 //! posted for it could have lapsed.
 //!
+//! A [`RATE_LIMITED_OUTCOME`] release that carries a `relaunch_in_s` (#16601)
+//! keeps its row as the host's own, `Granted`, until the wait it names: the
+//! step's worktree, with the refused session's uncommitted work, is on that
+//! host, so the relaunch must run there and nowhere else. Every other host's
+//! claim is refused `held`; the host's own same-step claim re-grants the row
+//! (the same assignment id, no new attempt); and the row ends with the wait
+//! whether or not the host came back, or at once on its `host_lost`.
+//!
 //! # Policy
 //!
 //! A claim is refused, in this order:
@@ -185,6 +193,11 @@ const ENDED_ID_MAX_AGE: Duration = Duration::from_secs(3600);
 /// The most expired assignments buffered for the server to report between
 /// two drains (#12875).
 const EXPIRED_BUFFER_MAX: usize = 1024;
+/// The longest a `rate_limited` release may keep an item for its host's
+/// relaunch (#16601): the step ledger's own ceiling on a window, so the
+/// worker's figure cannot hold the item for longer than the host's ledger
+/// would wait.
+pub const RELAUNCH_HOLD_MAX_SECS: u64 = 24 * 3600;
 
 /// `retry_after_s` of a `held` refusal, at most.
 const HELD_RETRY_MAX_SECS: u64 = 60;
@@ -259,6 +272,9 @@ pub const PROVIDER_EXHAUSTED_OUTCOME: &str = "provider_exhausted";
 /// [`PROVIDER_EXHAUSTED_OUTCOME`], not the item's fault — the seat is marked
 /// for the limit's short cooldown and the draw falls through — so the row
 /// ends, nothing is held, and the item's failure history is left as it was.
+/// A release that also carries `relaunch_in_s` (#16601) keeps the row for
+/// the host instead, until the refused key is selectable again, so the
+/// relaunch runs there ([`Table::release_for_relaunch`]).
 pub const RATE_LIMITED_OUTCOME: &str = "rate_limited";
 
 /// The `release` outcome of a step whose runtime sandbox refused every tool
@@ -1373,6 +1389,26 @@ impl Table {
         outcome: &str,
         inputs: Option<Inputs>,
     ) -> Released {
+        self.release_for_relaunch(now, host, assignment_id, outcome, inputs, None)
+    }
+
+    /// [`Self::release_with_inputs`] for a release that may also ask the
+    /// captain to keep the item for `host` for `relaunch_in_s` (#16601): a
+    /// [`RATE_LIMITED_OUTCOME`] release whose step the host will relaunch
+    /// in the worktree the refused launch left. The row stays the host's,
+    /// granted, until then — another host's claim is refused `held`, the
+    /// host's own same-step claim re-grants it — and ends with that deadline
+    /// like any row a host stops listing, so a lost host cannot hold the item
+    /// for good. `host_lost` and every other outcome end the row as before.
+    pub fn release_for_relaunch(
+        &mut self,
+        now: Mono,
+        host: &str,
+        assignment_id: &str,
+        outcome: &str,
+        inputs: Option<Inputs>,
+        relaunch_in_s: Option<u64>,
+    ) -> Released {
         let none = Released {
             known: false,
             park: false,
@@ -1385,7 +1421,15 @@ impl Table {
         };
         let park = self.note_fast_fail(&key, now, outcome);
         Released {
-            known: self.finish_release(now, key, row, assignment_id, outcome, inputs),
+            known: self.finish_release(
+                now,
+                key,
+                row,
+                assignment_id,
+                outcome,
+                inputs,
+                relaunch_in_s,
+            ),
             park,
         }
     }
@@ -1452,6 +1496,7 @@ impl Table {
         known
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_release(
         &mut self,
         now: Mono,
@@ -1460,10 +1505,31 @@ impl Table {
         assignment_id: &str,
         outcome: &str,
         inputs: Option<Inputs>,
+        relaunch_in_s: Option<u64>,
     ) -> bool {
         let outcome = outcome.trim();
         let host_lost = outcome == HOST_LOST_OUTCOME;
         let provider_refused = matches!(outcome, PROVIDER_EXHAUSTED_OUTCOME | RATE_LIMITED_OUTCOME);
+        // #16601: the row the host asked to keep for its relaunch. The
+        // assignment has not ended — the relaunch re-grants it — so nothing
+        // is noted as ended here; its eventual end is recorded then.
+        if !host_lost && outcome == RATE_LIMITED_OUTCOME {
+            if let Some(secs) = relaunch_in_s.filter(|secs| *secs > 0) {
+                let deadline = now.plus(Duration::from_secs(secs.min(RELAUNCH_HOLD_MAX_SECS)));
+                self.insert(
+                    key,
+                    Row {
+                        host: row.host.clone(),
+                        step: row.step,
+                        assignment_id: row.assignment_id,
+                        state: RowState::Granted,
+                        granted: row.granted,
+                        deadline,
+                    },
+                );
+                return true;
+            }
+        }
         let end = if host_lost {
             PrevEnd::HostLost
         } else {

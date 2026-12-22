@@ -111,6 +111,7 @@ use crate::runtime_preference::role_draw::RoleDrawRecord;
 use crate::step_dispatch::{
     doctor_grant::Reservation,
     glm_escalation::{self, Escalation},
+    rate_limit_retry::{self, RelaunchPlan},
 };
 use crate::step_role::StepRole;
 use crate::tokens_pool::private_workspace::{containment::Preparer, JobKind};
@@ -427,6 +428,26 @@ impl StepLaunch {
     pub(crate) fn runtime(&self) -> Option<&str> {
         self.admission.admitted.as_ref().map(|a| a.runtime.as_str())
     }
+}
+
+/// The runtimes a launch must leave out (#16709's request exclusions, and a
+/// fallback relaunch's given-up runtimes, #16601), without copying the
+/// request's list when there is nothing to add.
+fn launch_exclusions<'a>(
+    request: &'a StepSpawnRequest,
+    relaunch: Option<&RelaunchPlan>,
+) -> std::borrow::Cow<'a, [String]> {
+    let given_up = relaunch.map(RelaunchPlan::excluded).unwrap_or_default();
+    if given_up.is_empty() {
+        return std::borrow::Cow::Borrowed(&request.exclude_runtimes);
+    }
+    let mut all = request.exclude_runtimes.clone();
+    for runtime in given_up {
+        if !all.contains(runtime) {
+            all.push(runtime.clone());
+        }
+    }
+    std::borrow::Cow::Owned(all)
 }
 
 /// #16709: an independent-review Judge step (`request.exclude_runtimes`
@@ -1275,28 +1296,47 @@ impl SweepRegistry {
     /// `escalation` (#16802) pins the admission to Codex: a Builder draw on an
     /// issue whose last two GLM-route attempts failed. A launch it cannot
     /// serve is refused [`glm_escalation::WAIT_REASON`], never on Claude.
+    #[cfg(test)]
     pub(crate) fn resolve_step_launch(
         config: &SweepRegistryConfig,
         request: &StepSpawnRequest,
         escalation: Option<&Escalation>,
     ) -> std::result::Result<StepLaunch, StepRefusal> {
-        let launch = Self::admit_step_launch(config, request, escalation).map_err(|refusal| {
-            if !request.exclude_runtimes.is_empty()
-                && matches!(refusal.reason, "runtime_rejected" | "no_token_pool" | "pool_exhausted")
-            {
-                StepRefusal::new(
-                    crate::step_dispatch::tick::REFUSAL_RUNTIME_EXCLUDED,
-                    format!(
-                        "no independent runtime for #{} (excluding {}): {}",
-                        request.item,
-                        request.exclude_runtimes.join(", "),
-                        refusal.detail
-                    ),
-                )
-            } else {
-                refusal
-            }
-        })?;
+        Self::resolve_step_relaunch(config, request, escalation, None)
+    }
+
+    /// [`Self::resolve_step_launch`] for a launch that may be a rate-limited
+    /// step's relaunch (#16601): `relaunch` runs it on the runtime it ran
+    /// on, or on the walk's next eligible runtime once that one's budget is
+    /// spent, and never in a private-clone session, which cannot see the
+    /// worktree the refused launch left its edits in.
+    pub(crate) fn resolve_step_relaunch(
+        config: &SweepRegistryConfig,
+        request: &StepSpawnRequest,
+        escalation: Option<&Escalation>,
+        relaunch: Option<&RelaunchPlan>,
+    ) -> std::result::Result<StepLaunch, StepRefusal> {
+        let launch =
+            Self::admit_step_launch(config, request, escalation, relaunch).map_err(|refusal| {
+                if !request.exclude_runtimes.is_empty()
+                    && matches!(
+                        refusal.reason,
+                        "runtime_rejected" | "no_token_pool" | "pool_exhausted"
+                    )
+                {
+                    StepRefusal::new(
+                        crate::step_dispatch::tick::REFUSAL_RUNTIME_EXCLUDED,
+                        format!(
+                            "no independent runtime for #{} (excluding {}): {}",
+                            request.item,
+                            request.exclude_runtimes.join(", "),
+                            refusal.detail
+                        ),
+                    )
+                } else {
+                    refusal
+                }
+            })?;
         match excluded_runtime_refusal(request, &launch) {
             Some(refusal) => Err(refusal),
             None => Ok(launch),
@@ -1307,6 +1347,7 @@ impl SweepRegistry {
         config: &SweepRegistryConfig,
         request: &StepSpawnRequest,
         escalation: Option<&Escalation>,
+        relaunch: Option<&RelaunchPlan>,
     ) -> std::result::Result<StepLaunch, StepRefusal> {
         use crate::role_runner::model_resolution as models;
         let root = &config.workspace_root;
@@ -1389,12 +1430,22 @@ impl SweepRegistry {
         if broker_target.is_some() {
             containment.bar_containment(HOST_BROKER_CONTAINMENT_NOTE);
         }
+        // #16601: a relaunch must run where the refused session's worktree
+        // is, the host checkout. Bar containment, so the walk never offers a
+        // private-clone session, which cannot see that worktree — and whose
+        // own dirty clone refuses preparation anyway.
+        if relaunch.is_some() {
+            containment.bar_containment(rate_limit_retry::CONTAINMENT_NOTE);
+        }
         let mut preparer = claude_command::StepPreparer {
             config,
             request,
             seats: containment,
             command: Default::default(),
         };
+        // #16601: an escalation in force wins over the relaunch's placement.
+        let relaunch = relaunch.filter(|_| escalation.is_none());
+        let exclusions = launch_exclusions(request, relaunch);
         let statically = crate::runtime_preference::admit_static(
             root,
             name,
@@ -1402,7 +1453,7 @@ impl SweepRegistry {
             None,
             None,
             &mut preparer,
-            &request.exclude_runtimes,
+            &exclusions,
         );
         let logs = root.join(".loom").join("logs");
         let chosen = crate::role_runner::runtime_preflight::check(
@@ -1412,7 +1463,8 @@ impl SweepRegistry {
             Some(&statically),
             &mut preparer,
             escalation,
-            &request.exclude_runtimes,
+            relaunch,
+            &exclusions,
         )
         .map_err(|outcome| {
             if preparer.command.skipped {
