@@ -56,13 +56,13 @@ use super::filing_slot::{ExpiredFiling, FilingSlot, LockDecision, UnlockOutcome}
 use super::identity::{Identity, IdentityError};
 use super::key_marks::Exchange;
 use super::proto::{
-    AckResponse, Assignment, ClaimRequest, ClaimResponse, ErrorResponse, FilingLockRequest,
-    FilingLockResponse, FilingUnlockRequest, HeartbeatRequest, HeartbeatResponse,
-    KeyMarksReadRequest, KeyMarksReadResponse, KeyMarksRequest, KeyMarksResponse, NextRequest,
-    NextResponse, ParkEndedRequest, RefusalReason, RefuseRequest, ReleaseRequest,
-    TokensRefreshRequest, TokensRefreshResponse, CLAIM_PATH, FILING_LOCK_PATH, FILING_UNLOCK_PATH,
-    HEARTBEAT_PATH, KEY_MARKS_PATH, KEY_MARKS_READ_PATH, MAX_HOLDER_LEN, NEXT_PATH,
-    PARK_ENDED_PATH, PATHS, REFUSE_PATH, RELEASE_PATH, TOKENS_REFRESH_PATH,
+    AckResponse, Assignment, BurstState, ClaimRequest, ClaimResponse, ErrorResponse,
+    FilingLockRequest, FilingLockResponse, FilingUnlockRequest, HeartbeatRequest,
+    HeartbeatResponse, KeyMarksReadRequest, KeyMarksReadResponse, KeyMarksRequest,
+    KeyMarksResponse, NextRequest, NextResponse, ParkEndedRequest, RefusalReason, RefuseRequest,
+    ReleaseRequest, TokensRefreshRequest, TokensRefreshResponse, CLAIM_PATH, FILING_LOCK_PATH,
+    FILING_UNLOCK_PATH, HEARTBEAT_PATH, KEY_MARKS_PATH, KEY_MARKS_READ_PATH, MAX_HOLDER_LEN,
+    NEXT_PATH, PARK_ENDED_PATH, PATHS, REFUSE_PATH, RELEASE_PATH, TOKENS_REFRESH_PATH,
 };
 use super::queue::{Queue, DEFAULT_REFRESH_SECS};
 use super::roster::{Roster, RosterSource};
@@ -221,6 +221,12 @@ pub struct Server<I: Identity> {
     /// pool (#16596). `None` on a server built without one: no account can
     /// be confirmed, so every key-mark report is refused (fail closed).
     account_registry: Option<AccountRegistry>,
+    /// The captain's burst state for this fleet (#17558), read on each
+    /// heartbeat, work request and claim: the running interval and the
+    /// store's overlay, or `None` with none running. `None` on a server built
+    /// without one: every answer omits the field, so a crew daemon keeps its
+    /// baseline configuration.
+    burst_source: Option<BurstSource>,
     /// The store's burst calendar, run on each sweep (#17559). `None` on a
     /// server built without one (every non-captain host): no scheduled burst
     /// is ever started from it.
@@ -230,6 +236,10 @@ pub struct Server<I: Identity> {
     /// claim until one probe write lands. Soft state like the rest.
     write_hold: Mutex<WriteHold>,
 }
+
+/// Reads the captain's burst state, now: the captain's ledger and the store's
+/// cached definition behind one call.
+type BurstSource = Arc<dyn Fn() -> Option<BurstState> + Send + Sync>;
 
 /// Answers whether a pool account is registered, from names alone.
 type AccountRegistry = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
@@ -283,8 +293,25 @@ impl<I: Identity> Server<I> {
             key_marks: Mutex::new(Exchange::new()),
             account_registry: None,
             burst: None,
+            burst_source: None,
             write_hold: Mutex::new(WriteHold::new(write_hold::DEFAULT_HOLD)),
         }
+    }
+
+    /// Publish the captain's burst state (#17558) on the heartbeat, the work
+    /// request and the claim: `source` is asked on each, and what it returns
+    /// rides the answer as [`proto::burst`](super::proto::HeartbeatResponse::burst).
+    /// Read fresh, like [`Self::with_token_probe`]: a `burst on` or `off` on
+    /// this host reaches every worker by its next answer.
+    #[must_use]
+    pub fn with_burst(mut self, source: Arc<dyn Fn() -> Option<BurstState> + Send + Sync>) -> Self {
+        self.burst_source = Some(source);
+        self
+    }
+
+    /// The burst state this answer carries.
+    fn burst_state(&self) -> Option<BurstState> {
+        self.burst_source.as_ref().and_then(|source| source())
     }
 
     /// Run the store's burst calendar from this captain (#17559): each
@@ -890,6 +917,7 @@ impl<I: Identity> Server<I> {
             token_probe: self.token_probe_snapshot(),
             codex_holds,
             codex_releases,
+            burst: self.burst_state(),
         }))
     }
 
@@ -974,6 +1002,7 @@ impl<I: Identity> Server<I> {
         if let Some(event) = hold_event {
             self.report_write_hold(&event);
         }
+        let burst = self.burst_state();
         let response = match decision {
             ClaimDecision::Granted {
                 assignment_id,
@@ -985,6 +1014,7 @@ impl<I: Identity> Server<I> {
                 call.assignment_id = Some(assignment_id.clone());
                 ClaimResponse::granted(&self.epoch, assignment_id, ttl_s)
                     .with_lineage(lineage.as_ref())
+                    .with_burst(burst)
             }
             ClaimDecision::Refused {
                 reason,
@@ -1000,6 +1030,7 @@ impl<I: Identity> Server<I> {
                     call.reason = Some(reason.as_str().to_string());
                 }
                 ClaimResponse::refused(&self.epoch, reason, held_by, retry_after_s)
+                    .with_burst(burst)
             }
         };
         Ok(self.ok(&response))
@@ -1115,6 +1146,7 @@ impl<I: Identity> Server<I> {
             server_epoch: self.epoch.clone(),
             queue_age_s: age.map(|a| a.as_secs()),
             assignments,
+            burst: self.burst_state(),
         }))
     }
 

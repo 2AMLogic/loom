@@ -14,7 +14,7 @@
 //!
 //! - `overlay`: a config fragment (a JSON object), applied by crew daemons
 //!   above the per-repo fleet tier while a burst is active (#17558). Its
-//!   contents are the fleet's own choice and are not interpreted here.
+//!   capacity and model settings are checked before the definition can be used.
 //! - `default_hours`: how long `burst on` runs when `--hours` is omitted.
 //! - `max_hours`: the longest one interval may be, start to deadline.
 //!
@@ -115,6 +115,13 @@ use chrono::{Duration, Weekday};
 use serde_json::Value;
 
 use super::compiled::Compiled;
+
+#[path = "burst_overlay.rs"]
+mod overlay;
+pub(crate) use overlay::validate as validate_overlay;
+
+/// Maximum interval a captain may configure or a crew may accept from its own clock.
+pub(crate) const MAX_BURST_LENGTH: Duration = Duration::hours(24);
 
 /// The top-level `fleet.json` key.
 pub const KEY: &str = "burst";
@@ -228,8 +235,12 @@ pub fn from_compiled(doc: &Compiled) -> Result<Option<Definition>> {
         Some(_) => bail!("`{KEY}.overlay` must be an object"),
         None => bail!("`{KEY}.overlay` is missing"),
     };
+    validate_overlay(&overlay)?;
     let default_length = length(block.get("default_hours"), "default_hours")?;
     let max_length = length(block.get("max_hours"), "max_hours")?;
+    if max_length > MAX_BURST_LENGTH {
+        bail!("`{KEY}.max_hours` exceeds the 24-hour burst limit");
+    }
     if default_length > max_length {
         bail!("`{KEY}.default_hours` is longer than `{KEY}.max_hours`");
     }

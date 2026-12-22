@@ -6580,7 +6580,8 @@ knobs not yet audited here.
 | *(env only — n/a)* | `LOOM_FORGE_CREDENTIAL_STALE_GRACE_SECS` | `1800` | How long after the **first** failure of a consecutive credential-refresh-failure streak the main-health gate treats its forge answers as untrustworthy and holds each repo's previous verdict (#5630). Env-only: the credentials are daemon-global, so a per-repo config key would be ambiguous. Zero/invalid → default. See [Stale-credential gate hold](#stale-credential-gate-hold-5630) below |
 | `autonomous.roleRunner.enabled` | `LOOM_ROLE_RUNNER` | `false` | Periodic standalone support-role runner on/off (#4015). **Resolved per registered root** (#4377) — see the callout below the table. **Live** — every `roleRunner.*` key (`enabled`, `roles`, `onIdle`, `model`, …) is re-read from that root's config on every role-runner tick, not cached at daemon startup; no restart needed for a config-only change (#5963) |
 | `autonomous.roleRunner.roles` | *(config only)* | the 7 **interval-default** roles (`architect` excluded, #5656) | Subset of `champion`/`curator`/`judge`/`doctor`/`auditor`/`guide`/`hermit`/`architect` to dispatch on the interval cadence; explicit empty array runs none. **The absent-key default is the interval-default subset, not the whole table**: `architect` is idle-addressable-only (see `onIdle` below) and is never swept in by the "unset ⇒ all defaults" fallback — naming it here explicitly is the deliberate opt-in to a timer-driven architect (1h cadence). **Allowlist, not an addition** — must be updated by hand when a new interval-default role ships, or it silently never dispatches (#5339); a non-empty pinned list missing an interval-default entry warns, once per resolved-config change, in one workspace-named aggregated line (#6163) (omitting `architect` never warns — that is correct, not stale; neither does omitting a role named in `onIdle`, which dispatches on the idle edge instead). Also resolved from each root's own config |
-| `autonomous.roleRunner.intervalSecs` | `LOOM_ROLE_RUNNER_INTERVAL_SECS` | per-role built-in — curator/judge/doctor 300s, champion/auditor/hermit 600s, guide 900s (5–15 min); `architect` 3600s, idle-addressable-only | Uniform override applied to every enabled role's cadence — **when either tier is set, every role logs the same interval and the per-role built-ins are entirely inert.** The boot log names which tier won: `role_runner: <role> interval=<n>s source=built-in|config:…|env:…` (#6204). Zero/invalid env → next tier |
+| `autonomous.roleRunner.intervalSecs` | `LOOM_ROLE_RUNNER_INTERVAL_SECS` | per-role built-in — curator/judge/doctor 300s, champion/auditor/hermit 600s, guide 900s (5–15 min); `architect` 3600s, idle-addressable-only | Uniform override applied to every enabled role's cadence — **when either tier is set, every role logs the same interval and the per-role built-ins are entirely inert.** The boot log names which tier won: `role_runner: <role> interval=<n>s source=built-in|config:…|env:…` (#6204). Zero/invalid env → next tier. Below `roleIntervalSecs` for a role it names (#17558) |
+| `autonomous.roleRunner.roleIntervalSecs` | *(config only)* | *(unset)* | **Per-role cadence**, `{"<role>": N}` (#17558), between the env var and the uniform `intervalSecs`: **env > `roleIntervalSecs.<role>` > `intervalSecs` > the role's built-in**. Keys are trimmed and lower-cased; a zero, negative or non-integer value is dropped per entry; an absent or non-object map changes nothing. This is the key a [burst](#burst--loom-daemon-burst-17557) overlay names to quicken some roles and leave the rest alone — a burst's rows sit above the fleet tier and below `.loom-local/local.json`, so a host that wants a role to keep its own cadence through a burst sets that role here (or `roleIntervalSecs: null` to opt the whole map out). **Live**: the role loops re-resolve their interval whenever the burst overlay changes, so a quickened role's next tick moves up at once and returns to baseline at the burst's end, with no restart; a run already in flight is untouched |
 | `autonomous.roleRunner.maxConcurrent` | `LOOM_ROLE_RUNNER_MAX_CONCURRENT` | the 7 interval-default roles | **The ceiling on concurrently-running role agents (#6102)** — the role-runner counterpart of `workFinder.maxConcurrent`, which bounds sweep dispatch **only**. Counted **process-wide across every managed workspace and every role** (the host is shared; a per-root ceiling would bound nothing on a 25-workspace box) but resolved from each root's own config, like `architectMaxProposals`. Since #9391 role loops dispatch repositories **concurrently** (one instance per `(repository, role)`), bounded by this ceiling plus the per-role `roleMaxConcurrent` budgets. A tick that reaches it stops admitting and logs one `WARN` summary line per role; the deferred roots retry next tick — distinct from the `debug!`-level per-`(root, role)` overlap skip (#4364). Zero/non-integer at either tier drops to the next (a `0` ceiling is `enabled: false` spelled confusingly). **Live** — re-read every tick. See [The other half of the agent budget](#the-other-half-of-the-agent-budget-role-runner-agents-6102) |
 | `autonomous.roleRunner.roleMaxConcurrent` | *(config only)* | `max(1, maxConcurrent / 2)` per role — **3** at the default ceiling | **Per-role budget under the host ceiling (#9391).** A `{"<role>": N}` object (e.g. `{"judge": 3, "champion": 3, "curator": 2}`) bounding how many runs of one role may be in flight across every workspace, so one role cannot take every slot. Keys are trimmed and lower-cased; a zero, negative or non-integer value is dropped per entry to the default; a value above the ceiling is clamped to it. Idle-edge runs count against it. Resolved from each root's own config and **live** (re-read every tick). See [Concurrent across repositories](#concurrent-across-repositories-one-instance-per-repository-role-9391) |
 | `autonomous.roleRunner.eventTriggers.enabled` | `LOOM_ROLE_EVENT_TRIGGERS` | `false` | **Event-driven curator/auditor/guide launches (#10816).** `true`: the interval fires as before but auditor launches only on a new `origin/main`, curator only with open `loom:triage` issues, guide only on a changed ready/backlog set; unobserved inputs fail open. A non-bool value drops to the default. Resolved per root, **live**. See [Event-driven curator, auditor and guide triggers](#event-driven-curator-auditor-and-guide-triggers-10816) |
@@ -8731,7 +8732,7 @@ having to act. Two things that a store-side switch conflates are split:
   rewrites **no rendered config tier**.
 
 This section covers the captain's side: the definition, the three verbs, the
-bounds and the history. Applying the overlay on crew daemons is #17558.
+bounds and the history, then how crew daemons apply the overlay (#17558).
 
 **The definition** (`fleet.json`, top level; optional):
 
@@ -8747,9 +8748,9 @@ bounds and the history. Applying the overlay on crew daemons is #17558.
 
 | Key | Contract |
 |---|---|
-| `overlay` | JSON object: the config fragment a burst lays over the per-repo fleet tier. Its contents are the fleet's own choice |
+| `overlay` | Config fragment containing only the capacity and model settings listed below |
 | `default_hours` | Number above zero (fractions allowed): the length of `burst on` without `--hours` |
-| `max_hours` | Number, at least `default_hours`: the longest one interval may be, from its start to its deadline |
+| `max_hours` | Maximum interval from start to deadline, between `default_hours` and 24 hours inclusive |
 | `schedule` | Optional object: the calendar the captain runs on its own (see **The schedule** below). Without it the store is **manual-only**: only `burst on` starts a burst |
 
 Lengths are read to the whole second. A store without the block defines no
@@ -8757,6 +8758,58 @@ burst. A malformed block refuses every burst verb with the reason, and — like
 `dispatch.dispatchers` and `loom_min_version` — fails only its own reader: the
 roster, run state and config tiers are still read. Other keys in the block are
 ignored here.
+
+**Allowed overlay settings.** The store reader and each crew daemon validate
+the whole fragment. A disallowed key, type or value rejects the entire burst
+and the crew logs the reason and returns to baseline.
+
+| Under | Accepted settings and bounds |
+|---|---|
+| `autonomous` | `model` |
+| `autonomous.roleRunner` | `model`, `roleModels`, `effort`, `roleEfforts`, `intervalSecs` and per-role `roleIntervalSecs` (60–86,400 seconds), `maxConcurrent` and per-role `roleMaxConcurrent` (1–16) |
+| `autonomous.workFinder` | `maxConcurrent` (1–16) |
+| `autonomous.modelFallback` | Boolean `enabled` and a `chain` of up to 16 model names |
+| `runtimes.roleDraw` | Complete rows for attempts 1–32 in object or list form. Each row may name up to 32 candidates with integer weights 0–1,000 |
+
+Per-role settings use canonical Loom role names. A role effort may also use
+`role@runtime`. Accepted effort levels are `off`, `none`, `minimal`, `low`,
+`medium`, `high`, `xhigh` and `max`. Runtime and profile identifiers start with
+a letter or digit and accept letters, digits, dots, underscores and hyphens.
+Model names also accept slash-separated identifiers, up to 128 bytes in all.
+Provider exclusions and role enablement stay under file-tier control.
+
+The worker checks each absolute deadline against its own clock. It accepts an
+answer only while the deadline is in the future and at most 24 hours away.
+The dispatch URL and enable flag come exclusively from file tiers. Turning
+dispatch off or changing the URL drops the burst. Re-enabling dispatch
+requires a fresh answer from the configured captain. To opt a host out of
+fleet dispatch, set `fleetDispatch.enabled` to `false` in the daemon
+workspace's `.loom-local/local.json`. The in-memory state is visible in
+the running daemon's logs. A one-shot config query shows the file tiers.
+**Which workspaces a burst covers.** The daemon's own workspace (the one
+whose `fleetDispatch` tier the captain answered) and its issue worktrees are
+always covered. Any other workspace, with its issue worktrees, is covered
+only when the fleet store's roster manages it, as this daemon's last roster
+pass read it: the workspace is in the roster's desired set (`fleet: true` or
+`maintain`, not `firewall`) at `root/dir`. This is the same computation
+`fleet-config roster` uses to call a registered workspace *unmanaged*. Sending
+every workspace's claims to the same captain does not by itself make a
+workspace part of the fleet that defined the burst. A roster member that
+declares its own `fleet.repo` / `fleet.ref` in its config tiers is further
+covered only when they match the daemon workspace's declaration; an unusable
+declaration (not `OWNER/REPO`, a bad ref) is not covered. The
+`LOOM_FLEET_REPO` / `LOOM_FLEET_REF` environment is not consulted for any of
+this.
+
+It fails closed. A crew with no fleet store, or one whose roster has not been
+read since the daemon started, applies the burst to its own workspace only. A
+roster pass that fails (an invalid `fleet.json`, an unreadable registry)
+forgets the membership, so only the daemon's own workspace keeps the burst
+until a pass reads the roster again. A pass skipped because the forge was
+unreachable keeps the last membership it read. A workspace outside the
+roster, including one whose `local.json` is malformed, keeps its baseline.
+The membership is in memory only and is read on every config resolution
+without any git or network call.
 
 **The schedule (#17559).** With a `schedule` the captain starts and ends
 bursts from the store's calendar, so a fleet can run one or two bursts a week
@@ -8971,6 +9024,42 @@ captain gate refused (`not_captain` / `no_captain`), which has no history to
 go to. The CLI is a one-shot process: spans are queued under the workspace's
 `.loom/logs/burst-ops-queue.*.jsonl` and flushed once, for at most ten
 seconds; what does not flush is sent by the next burst command.
+
+**On the crew** (#17558). The captain's `fleet-dispatch serve` reads the
+ledger and the store's cached definition on each heartbeat, work request
+(`/v1/next`) and claim, and every answer carries the result as an optional
+`burst` field — the interval's id, its absolute `until`, and the store's
+overlay — or omits it with none running. A crew daemon never reads a ledger:
+it applies what the latest answer said, as one config tier **above the
+per-repo fleet tier and below the host-local tier** (per-repo fleet < burst <
+host-local), for new work only. A launch that already resolved its model,
+effort or draw keeps them.
+
+- **Reaching every worker.** The heartbeat (every reaper tick, at most one
+  per 25 s) is how a burst reaches an idle host: it needs no claim for any
+  target, and a manual stop reaches the same hosts the same way, by the next
+  answer.
+- **Fresh confirmation, always.** The overlay lives in memory only, so a
+  restarted daemon begins with none. An answer carrying no burst (none
+  running, or a captain from before #17558) ends it; a call that got no
+  answer sets it aside at once, so a missed response never keeps the stronger
+  model mix active; and the worker's own clock ends it — at `now >= until`
+  the next launch uses the baseline, with a warm config cache and no further
+  reply. The dispatch fallback is unchanged by any of this.
+- **Mixed versions.** A worker with `fleetDispatch.enabled` off never hears
+  from the captain and never applies a burst. A new worker against an older
+  captain reads every answer as "no burst"; an older worker ignores the field.
+- **Nothing else moves.** Flipping the state is no store commit: the store
+  revision and the rendered per-repo config do not change, and the key's
+  *source* still names a file tier (`config get`, `source_of`). A pause or a
+  drain still holds new work with a burst active.
+- **Cadence.** A burst quickens roles through
+  `autonomous.roleRunner.roleIntervalSecs` (below): the role loops re-resolve
+  their interval when the overlay changes, so the named roles' next ticks
+  move up and return to baseline at the burst's end, in the same daemon
+  process. An unrelated role keeps its cadence. A notification that fails
+  (`release`, `refuse`, the filing lock) says nothing about the burst and
+  leaves the overlay alone.
 
 ### Role-runner host roster (#6704, phases A and B)
 
@@ -12395,8 +12484,8 @@ The steps below are what turns a registered root into a *self-feeding* one.
 
 **1. Choose a config surface.** `autonomous.roleRunner.enabled` is read from the
 root's own **effective** config, which `config_resolver::resolve_effective_config`
-(`loom-daemon/src/config_resolver.rs`) deep-merges from five tiers,
-lowest → highest priority:
+(`loom-daemon/src/config_resolver.rs`) deep-merges from five file tiers plus
+one in-memory overlay, lowest → highest priority:
 
 | # | Tier | Path | Tracked? |
 |---|------|------|----------|
@@ -12404,7 +12493,8 @@ lowest → highest priority:
 | 2 | legacy per-repo | `<root>/.loom/config.json` | yes |
 | 3 | project | `<root>/.loom-project/project.json` | yes (Epic #3835 Phase 6) |
 | 4 | per-repo fleet tier (#11738) | `<root>/.loom-local/fleet-repo.json`, written by the fleet sync from the fleet config's `repos[].config` | no (git-ignored) |
-| 5 | host-local | `<root>/.loom-local/local.json` | no (git-ignored) |
+| 5 | burst overlay (#17558) | none: the fleet store's `burst.overlay`, in memory while the captain's answers say a burst is running — see [Burst](#burst--loom-daemon-burst-17557) | no — never a file |
+| 6 | host-local | `<root>/.loom-local/local.json` | no (git-ignored) |
 
 Two valid ways to flip a root on, with very different blast radii:
 
