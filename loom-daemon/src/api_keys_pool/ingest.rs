@@ -64,7 +64,9 @@
 //!    refuses a terminal record that names an account the tick did not use.
 //! 3. **Exit-0 runs are never marked.** A run the harness completed is not
 //!    evidence its allowance is gone, however many retry banners its log
-//!    quotes.
+//!    quotes. It is evidence the key works: the requests its log shows the
+//!    provider admitted restart a Z.ai key's local backoff (#16600), and
+//!    nothing else is written for it.
 //! 4. **Auth failures are not exhaustion.** A `provider.auth`/401
 //!    ([`Classification::CredentialFailure`]) is surfaced and **not** marked —
 //!    see [`super::classify`], and #8438 for the launch-configuration bug that
@@ -92,9 +94,16 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::bad_marks::{self, backoff, BadMark};
-use super::classify::{mark_scope_class, provider_lines, rate_limit_is_terminal, Classification};
+use super::bad_marks::{self, backoff, backoff::Logged, BadMark};
+use super::classify::{
+    classify, json_event_kind, mark_scope_class, provider_lines, rate_limit_is_terminal,
+    Classification, EventKind,
+};
 use super::reset;
+
+/// The line the egress proxy writes into a launch's log when the launch
+/// ends: its presence is how the exit pass knows the proxy saw the launch.
+const USAGE_MARKER_PREFIX: &str = crate::worker_spawn::egress_proxy::registry::USAGE_MARKER_PREFIX;
 
 /// Prefix of the line `worker_spawn::run` writes before handing off to a
 /// native harness. Everything after it is one JSON object.
@@ -284,6 +293,20 @@ fn classify_launch_with_evidence<'a>(
     if exit_code == Some(0) {
         return None;
     }
+    let (record, output) = selected_launch(contents, anchor)?;
+    // Guard 5: classification, reset and scope all use this launch's provider lines.
+    let provider_text = provider_lines(output);
+    let classification =
+        super::classify::classify_provider_lines(&provider_text, exit_code.unwrap_or(1))?;
+    Some((record, classification, provider_text, output))
+}
+
+/// The launch `anchor` selects, under guards 1, 2 and 5's anchoring only:
+/// Loom's own last `# LOOM_LAUNCH` record in the region, when it names a
+/// pool-selected credential, and the output that follows it. Guard 3 is the
+/// caller's: a completed run is never marked, but its output is still read
+/// ([`logged_events`]).
+fn selected_launch<'a>(contents: &'a str, anchor: &str) -> Option<(LaunchRecord, &'a str)> {
     let region = region_after(contents, anchor)?;
     // Guard 2 + 1: Loom's own record, and only a pool-selected credential.
     let (body, output) = last_launch_record_and_output(region)?;
@@ -291,11 +314,141 @@ fn classify_launch_with_evidence<'a>(
     if !record.is_pool_selected() || record.provider.is_none() || record.account.is_none() {
         return None;
     }
-    // Guard 5: classification, reset and scope all use this launch's provider lines.
-    let provider_text = provider_lines(output);
-    let classification =
-        super::classify::classify_provider_lines(&provider_text, exit_code.unwrap_or(1))?;
-    Some((record, classification, provider_text, output))
+    Some((record, output))
+}
+
+/// What one launch's log says the provider did with the requests it made on
+/// the launch's pool key, for the key's local backoff (#16600): the log is
+/// the only observer of a launch the egress proxy did not cover.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct LoggedEvents {
+    /// In the log's order, which is the order they happened in.
+    events: Vec<Logged>,
+    /// Rate-limit evidence that names no instant: an error event with no
+    /// `timestamp`, a raw error body, a retry banner in prose.
+    unstamped: usize,
+}
+
+impl LoggedEvents {
+    /// The log's last refusal, when every rate-limit signal in the log is a
+    /// refusal the harness stamped: the ladder counts what it can tell apart.
+    pub(crate) fn identifiable(&self) -> Option<u64> {
+        if self.unstamped > 0 {
+            return None;
+        }
+        self.events.iter().rev().find_map(|event| match *event {
+            Logged::Refused { at_ms } => Some(at_ms),
+            Logged::Admitted { .. } => None,
+        })
+    }
+
+    pub(crate) fn events(&self) -> &[Logged] {
+        &self.events
+    }
+
+    /// The requests the provider admitted, in the log's order.
+    pub(crate) fn admissions(&self) -> Vec<Logged> {
+        self.events
+            .iter()
+            .copied()
+            .filter(|event| matches!(event, Logged::Admitted { .. }))
+            .collect()
+    }
+}
+
+/// [`LoggedEvents`] for a launch the egress proxy did not cover. A launch it
+/// did cover reports nothing: the proxy saw each response once and records
+/// the launch itself, so the log's copy of its events would count twice.
+pub(crate) fn launch_events(output: &str) -> LoggedEvents {
+    let proxied = output
+        .lines()
+        .any(|line| line.trim_start().starts_with(USAGE_MARKER_PREFIX));
+    if proxied {
+        LoggedEvents::default()
+    } else {
+        logged_events(output)
+    }
+}
+
+/// Read a launch's output for the events its harness stamped, in order.
+/// Only what the provider or the harness wrote is read, never the agent's:
+/// an admission is an event that is itself the model's output — OpenCode's
+/// text, reasoning, tool and completed-step events, the ones that show the
+/// model resumed (#16599) — or Pi's completed assistant message; its payload
+/// is not read. A refusal is a rate-limit error event, which classifies
+/// [`Classification::RateLimited`] on its own. Each is placed by the
+/// harness's own `timestamp`, Unix milliseconds; one without it cannot be
+/// told from a replay and leaves the ladder alone.
+fn logged_events(output: &str) -> LoggedEvents {
+    let mut logged = LoggedEvents::default();
+    for line in output.lines() {
+        let line = line.trim();
+        if line.starts_with(USAGE_MARKER_PREFIX) {
+            continue;
+        }
+        let event = line
+            .starts_with('{')
+            .then_some(line)
+            .and_then(|line| serde_json::from_str::<Value>(line).ok());
+        let stamp = || event.as_ref().and_then(|event| stamped(event, "timestamp"));
+        match event.as_ref().and_then(json_event_kind) {
+            Some(EventKind::ModelOutput) => {
+                if let Some(at_ms) = stamp() {
+                    logged.events.push(Logged::Admitted { at_ms });
+                }
+            }
+            Some(EventKind::Metadata) => {
+                if let Some(at_ms) = event.as_ref().and_then(pi_admission) {
+                    logged.events.push(Logged::Admitted { at_ms });
+                }
+            }
+            _ if classify(line, 1) == Some(Classification::RateLimited) => {
+                // Guard 5: only an event, never prose or a raw body, is the
+                // harness's record of one response.
+                match (event.as_ref(), stamp()) {
+                    (Some(event), Some(at_ms))
+                        if event.get("type").and_then(Value::as_str) == Some("error") =>
+                    {
+                        logged.events.push(Logged::Refused { at_ms });
+                    }
+                    _ => logged.unstamped += 1,
+                }
+            }
+            _ => {}
+        }
+    }
+    logged
+}
+
+/// A top-level field of `event` read as the harness's clock: a whole number
+/// of Unix milliseconds.
+fn stamped(event: &Value, field: &str) -> Option<u64> {
+    event.get(field).and_then(Value::as_u64)
+}
+
+/// Pi's `--mode json` stream: a completed assistant message is a
+/// `message_end` event whose `message` carries the role, the usage and its
+/// own `timestamp` (Unix milliseconds) — the shape `pi_usage` reads. An
+/// aborted or errored request can end the same way having used nothing, so
+/// only a message that reports usage is an admission.
+fn pi_admission(event: &Value) -> Option<u64> {
+    if !matches!(event.get("type").and_then(Value::as_str), Some("message_end" | "message-end")) {
+        return None;
+    }
+    let message = event.get("message")?;
+    if message.get("role").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    let used = ["input", "output", "cacheRead", "cacheWrite"]
+        .iter()
+        .any(|counter| {
+            message
+                .get("usage")
+                .and_then(|usage| usage.get(counter))
+                .and_then(Value::as_f64)
+                .is_some_and(|tokens| tokens > 0.0)
+        });
+    used.then(|| stamped(message, "timestamp")).flatten()
 }
 
 /// The hook: classify `contents` and, when it names a pool account that ran
@@ -340,6 +493,16 @@ pub fn ingest_launch_log_since(
     exit_code: Option<i32>,
     evidence_at: Option<u64>,
 ) -> Option<LaunchFeedback> {
+    // Guard 3: a completed run is never marked — and is evidence the key
+    // works (#16600).
+    if exit_code == Some(0) {
+        if let Some((record, admissions)) = completed_admissions(contents, anchor) {
+            if let Ok(site) = record.site(workspace) {
+                note_admissions(&site, &record, &admissions);
+            }
+        }
+        return None;
+    }
     let (record, classification, provider_text, output) =
         classify_launch_with_evidence(contents, anchor, exit_code)?;
     // `classify_launch_with_evidence` returned a pool-selected record, which
@@ -377,6 +540,13 @@ pub fn ingest_launch_log_in(
     exit_code: Option<i32>,
     evidence_at: Option<u64>,
 ) -> Option<LaunchFeedback> {
+    // Guard 3, as [`ingest_launch_log_since`] keeps it.
+    if exit_code == Some(0) {
+        if let Some((record, admissions)) = completed_admissions(contents, anchor) {
+            note_admissions(site, &record, &admissions);
+        }
+        return None;
+    }
     let (record, classification, provider_text, output) =
         classify_launch_with_evidence(contents, anchor, exit_code)?;
     ingest_classified(site, record, classification, &provider_text, output, evidence_at)
@@ -397,6 +567,9 @@ fn ingest_classified(
         && record.runtime.as_deref() == Some("opencode")
         && rate_limit_is_terminal(output);
     let proxy_at = proxy_observed_at(output);
+    // #16600: a launch the proxy did not cover reports its own refusals and
+    // admissions, which the ladder then sizes in event time.
+    let logged = launch_events(output);
     let mut feedback = apply_mark_sized(
         site,
         record,
@@ -407,9 +580,43 @@ fn ingest_classified(
             .or(evidence_at)
             .unwrap_or_else(bad_marks::epoch_now),
         proxy_at,
+        &logged,
     )?;
     feedback.terminal_rate_limit = terminal_rate_limit;
     Some(feedback)
+}
+
+/// The launch a completed run leaves, when its log reports requests the
+/// provider admitted on a Z.ai pool key: the record, and the admissions.
+fn completed_admissions(contents: &str, anchor: &str) -> Option<(LaunchRecord, Vec<Logged>)> {
+    let (record, output) = selected_launch(contents, anchor)?;
+    if record.provider.as_deref() != Some(backoff::PROVIDER) {
+        return None;
+    }
+    let admissions = launch_events(output).admissions();
+    (!admissions.is_empty()).then_some((record, admissions))
+}
+
+/// #16600, the log-side half of "a successful provider request on the key
+/// resets its streak": the admissions a completed run's log reports restart
+/// the key's ladder ([`backoff::logged`]), as the proxy's 2xx does. Only the
+/// streak: no mark is written or released, and the fleet hears nothing.
+fn note_admissions(site: &super::fleet::Site, record: &LaunchRecord, admissions: &[Logged]) {
+    let Some(account) = record.account.as_deref() else {
+        return;
+    };
+    let reason = format!(
+        "{} (classified from the launch log; {})",
+        Classification::RateLimited.label(),
+        backoff::LABEL
+    );
+    if let Err(error) = backoff::logged(&site.root, account, None, admissions, &reason) {
+        log::warn!(
+            "api-keys pool: {}/{account} has no usable local backoff state ({error}); the \
+             admissions of a completed run are not recorded",
+            backoff::PROVIDER
+        );
+    }
 }
 
 /// When this launch's own egress proxy saw the provider refuse a request
@@ -580,7 +787,16 @@ pub fn apply_mark_in(
     origin: &str,
     evidence_at: u64,
 ) -> Option<LaunchFeedback> {
-    apply_mark_sized(site, record, classification, provider_text, origin, evidence_at, None)
+    apply_mark_sized(
+        site,
+        record,
+        classification,
+        provider_text,
+        origin,
+        evidence_at,
+        None,
+        &LoggedEvents::default(),
+    )
 }
 
 /// [`apply_mark_in`], and — when the evidence is a proxied launch's Z.ai rate
@@ -588,6 +804,11 @@ pub fn apply_mark_in(
 /// proxy recorded for that response ([`backoff::replay`], #16600): the
 /// refusal is counted once, and a hold that lapsed, was proved over, or was
 /// let go is not brought back.
+///
+/// For a launch no proxy covered, `logged` is what its log says the provider
+/// did ([`launch_events`]): an unproxied Z.ai rate limit is sized by the
+/// ladder from those events ([`log_ladder`], #16600).
+#[allow(clippy::too_many_arguments)]
 fn apply_mark_sized(
     site: &super::fleet::Site,
     record: LaunchRecord,
@@ -596,6 +817,7 @@ fn apply_mark_sized(
     origin: &str,
     evidence_at: u64,
     proxy_at: Option<u64>,
+    logged: &LoggedEvents,
 ) -> Option<LaunchFeedback> {
     // Guard 4: a credential/config failure gets no exhaustion horizon.
     if let Some(feedback) = credential_fault(&record, classification, provider_text) {
@@ -682,37 +904,73 @@ fn apply_mark_sized(
             let window = reset::configured_window(root, &provider, &account, &configured);
             let (cooldown, source) =
                 reset::resolve_cooldown(classification, provider_text, evidence_at, window)?;
-            // The flat hold, as it was asked for before the ladder: anchored
-            // on the evidence, and not at all once it has lapsed.
-            //
-            // #8699 AC2's double-mark guard: the egress proxy (or a
-            // concurrent launch on the same account) may already have
-            // bad-marked this `(account, class)` pair.
-            // `escalate_bad_until_for_class` skips the write only when that
-            // existing mark lasts at least as long as the one this log
-            // implies, or is an equally strong duplicate written moments
-            // earlier (#9847 — the proxy marks seconds to minutes before this
-            // pass runs), and replaces it otherwise — so a proxy's 60s
-            // `rate-limited` from a bare 429 is upgraded to the 6h
-            // `exhausted` the log proves, and a weaker late signal never
-            // shortens a stronger mark. The check and the write share one
-            // lock, on the proxied and unproxied paths alike.
-            let resets_at = evidence_at.saturating_add(cooldown);
-            (resets_at > bad_marks::epoch_now()).then(|| {
-                (
-                    bad_marks::escalate_bad_until_for_class(
-                        root,
-                        &provider,
-                        &account,
-                        &reason(source.label()),
-                        resets_at,
-                        model_class.as_deref(),
-                        evidence_at,
-                    ),
+            // #16600: what the launch's own log told the ladder, for a launch
+            // no proxy covered.
+            match log_ladder(
+                site,
+                &provider,
+                &account,
+                model_class.as_deref(),
+                classification,
+                source,
+                logged,
+                &reason(backoff::LABEL),
+            ) {
+                LogLadder::Held {
+                    mark,
                     cooldown,
-                    source.label(),
-                )
-            })
+                    resized,
+                } => {
+                    // Other classes' refusals a late one moved up a step hold
+                    // longer now, as at the proxy.
+                    for write in &resized {
+                        if let bad_marks::MarkWrite::Written(moved) = write {
+                            super::fleet::publish_mark(
+                                site,
+                                &provider,
+                                moved,
+                                classification,
+                                super::fleet::Delivery::Detached,
+                            );
+                        }
+                    }
+                    Some((mark, cooldown, backoff::LABEL))
+                }
+                LogLadder::NotHeld(why) => return not_remarked(why),
+                LogLadder::Flat => {
+                    // The flat hold, as it was asked for before the ladder: anchored
+                    // on the evidence, and not at all once it has lapsed.
+                    //
+                    // #8699 AC2's double-mark guard: the egress proxy (or a
+                    // concurrent launch on the same account) may already have
+                    // bad-marked this `(account, class)` pair.
+                    // `escalate_bad_until_for_class` skips the write only when that
+                    // existing mark lasts at least as long as the one this log
+                    // implies, or is an equally strong duplicate written moments
+                    // earlier (#9847 — the proxy marks seconds to minutes before this
+                    // pass runs), and replaces it otherwise — so a proxy's 60s
+                    // `rate-limited` from a bare 429 is upgraded to the 6h
+                    // `exhausted` the log proves, and a weaker late signal never
+                    // shortens a stronger mark. The check and the write share one
+                    // lock, on the proxied and unproxied paths alike.
+                    let resets_at = evidence_at.saturating_add(cooldown);
+                    (resets_at > bad_marks::epoch_now()).then(|| {
+                        (
+                            bad_marks::escalate_bad_until_for_class(
+                                root,
+                                &provider,
+                                &account,
+                                &reason(source.label()),
+                                resets_at,
+                                model_class.as_deref(),
+                                evidence_at,
+                            ),
+                            cooldown,
+                            source.label(),
+                        )
+                    })
+                }
+            }
         }
     };
     let Some((marked, cooldown, source_label)) = held else {
@@ -775,6 +1033,103 @@ fn apply_mark_sized(
         terminal_rate_limit: false,
         mark,
     })
+}
+
+/// What the local backoff says about a launch log the egress proxy did not
+/// cover (#16600).
+enum LogLadder {
+    /// The hold for the log's last refusal: the store's answer for its
+    /// class, the refusal's own hold, and other classes' holds a late
+    /// refusal moved up a step.
+    Held {
+        mark: Result<bad_marks::MarkWrite, String>,
+        cooldown: u64,
+        resized: Vec<bad_marks::MarkWrite>,
+    },
+    /// Nothing is held for that refusal; why, for the operator's line.
+    NotHeld(String),
+    /// The ladder did not size it: the flat hold is asked for as before.
+    Flat,
+}
+
+/// #16600, the launch-log ingest path: an unproxied launch's plain Z.ai rate
+/// limit is sized by the key's ladder from what its log reports, in one pool
+/// update ([`backoff::logged`]).
+///
+/// The ladder sizes the refusal when [`backoff::applies`] says so and every
+/// rate-limit signal in the log is a refusal the harness stamped
+/// ([`LoggedEvents::identifiable`]); what is reported is then the log's last
+/// refusal's hold. Otherwise the refusals are not the ladder's — a provider
+/// deadline keeps its own length, and evidence that names no instant cannot
+/// be told from a replay — but the admissions are still news for the streak
+/// whatever the log classifies as: a request the provider admitted starts
+/// the ladder again. A backoff state that cannot be read or written costs
+/// the ladder, never the hold: the flat default stands in.
+#[allow(clippy::too_many_arguments)]
+fn log_ladder(
+    site: &super::fleet::Site,
+    provider: &str,
+    account: &str,
+    model_class: Option<&str>,
+    classification: Classification,
+    source: reset::CooldownSource,
+    logged: &LoggedEvents,
+    reason: &str,
+) -> LogLadder {
+    if provider != backoff::PROVIDER {
+        return LogLadder::Flat;
+    }
+    let Some(last) = logged
+        .identifiable()
+        .filter(|_| backoff::applies(provider, classification, source))
+    else {
+        let admissions = logged.admissions();
+        if !admissions.is_empty() {
+            if let Err(error) = backoff::logged(&site.root, account, None, &admissions, reason) {
+                log::warn!(
+                    "api-keys pool: {provider}/{account} has no usable local backoff state \
+                     ({error}); the admissions its launch log reports are not recorded"
+                );
+            }
+        }
+        return LogLadder::Flat;
+    };
+    let unusable = |what: &str| {
+        log::warn!(
+            "api-keys pool: {provider}/{account} {what}; holding for the default cooldown instead"
+        );
+        LogLadder::Flat
+    };
+    match backoff::logged(&site.root, account, model_class, logged.events(), reason) {
+        Ok(Some(refused)) => match refused.outcome {
+            backoff::Outcome::Held { mark, cooldown } => LogLadder::Held {
+                mark: Ok(mark),
+                cooldown,
+                resized: refused.resized,
+            },
+            backoff::Outcome::Lapsed { cooldown } => LogLadder::NotHeld(format!(
+                "quotes a refusal seen at {}, held for {cooldown}s ({}) — a hold that already \
+                 lapsed",
+                last / 1000,
+                backoff::LABEL
+            )),
+            backoff::Outcome::ProvedOver => LogLadder::NotHeld(format!(
+                "quotes a refusal seen at {}, before the provider admitted a request on the key",
+                last / 1000
+            )),
+            backoff::Outcome::Evicted => LogLadder::NotHeld(
+                "quotes a refusal older than every one the key's backoff streak still counts, \
+                 which hold it at least as long"
+                    .to_string(),
+            ),
+            backoff::Outcome::Uninvolved => {
+                unusable("has no local backoff record of the refusal its launch log quotes")
+            }
+        },
+        // An account no longer registered: the flat write reports that.
+        Ok(None) => LogLadder::Flat,
+        Err(error) => unusable(&format!("has no usable local backoff state ({error})")),
+    }
 }
 
 /// Filesystem wrapper over [`ingest_launch_log`] for a caller that holds a log
