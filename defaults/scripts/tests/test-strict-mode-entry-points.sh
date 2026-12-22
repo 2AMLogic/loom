@@ -23,6 +23,9 @@
 #   4. worktree.sh and cleanup-branches.sh with no arguments, through their
 #      actual shebangs (check-shutdown.sh has its own no-argument suite).
 #   5. A failure while reading a log line reaches dev-daemon.sh's caller.
+#   6. `worktree.sh --check` with HOME unset and no loom-daemon: nounset must
+#      not turn the daemon locator's home-relative lookup into exit 1, which
+#      is the verb's "primary checkout" answer.
 #
 # Usage:
 #   ./.loom/scripts/tests/test-strict-mode-entry-points.sh
@@ -74,6 +77,51 @@ output="$("$SCRIPTS_DIR/worktree.sh")"
 assert_contains "$output" "Loom Worktree Helper" "worktree.sh with no arguments prints help"
 output="$("$SCRIPTS_DIR/cleanup-branches.sh")"
 assert_contains "$output" "No feature branches found" "cleanup-branches.sh accepts an empty repository"
+
+# `worktree.sh --check` answers 0 (linked worktree) / 1 (primary checkout) /
+# 2 (no implementation), and a caller branches on it. With no loom-daemon it
+# runs on loom-tools; on the way there the locator looks under
+# ${LOOM_DAEMON_BIN_DIR:-$HOME/.local/bin}. With HOME unset that lookup is
+# skipped: under nounset it used to end the script with exit 1 before the
+# tools binary was ever asked, from a linked worktree too.
+git -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+git worktree add -q --detach "$scratch/linked"
+mkdir -p "$scratch/tools"
+cat > "$scratch/tools/loom-tools" <<'STUB'
+#!/bin/sh
+echo "$*" >> "$TOOLS_LOG"
+[ "$1" = "worktree-check" ] || exit 64
+[ "${2:-}" = "--help" ] && exit 0
+# The native check's answer: a linked worktree's .git is a file.
+[ -f "$PWD/.git" ] && exit 0
+exit 1
+STUB
+chmod +x "$scratch/tools/loom-tools"
+
+# check_without_home <checkout> [VAR=value...] -> sets rc, output and tools_calls.
+check_without_home() {
+    local checkout="$1"; shift
+    rc=0
+    : > "$scratch/tools.log"
+    output="$(cd "$checkout" && env -i PATH="/usr/bin:/bin" TOOLS_LOG="$scratch/tools.log" "$@" \
+        "$SCRIPTS_DIR/worktree.sh" --check 2>&1)" || rc=$?
+    tools_calls="$(tr '\n' ';' < "$scratch/tools.log")"
+}
+
+check_without_home "$scratch/linked" LOOM_TOOLS_BIN="$scratch/tools/loom-tools"
+assert_eq "0" "$rc" "worktree.sh --check, HOME unset: a linked worktree is still reported as one (exit 0)"
+assert_eq "worktree-check --help;worktree-check;" "$tools_calls" \
+    "worktree.sh --check, HOME unset: the loom-tools fallback is still asked"
+assert_not_contains "$output" "unbound variable" \
+    "worktree.sh --check, HOME unset: no unbound-variable abort"
+check_without_home "$scratch/repo" LOOM_TOOLS_BIN="$scratch/tools/loom-tools"
+assert_eq "1" "$rc" "worktree.sh --check, HOME unset: the primary checkout still answers 1"
+assert_eq "worktree-check --help;worktree-check;" "$tools_calls" \
+    "worktree.sh --check, HOME unset: that 1 is the implementation's answer, not an abort"
+check_without_home "$scratch/linked"
+assert_eq "2" "$rc" "worktree.sh --check, HOME unset: no implementation is exit 2, never an answer"
+assert_contains "$output" "loom-daemon not found" \
+    "worktree.sh --check, HOME unset: the missing implementation is named"
 
 # Exercise the monitor with a finite log and no running daemon. The startup
 # clock read succeeds. The next read, inside the background reader, fails.

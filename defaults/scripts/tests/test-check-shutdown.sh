@@ -21,6 +21,10 @@
 #      that fails changes neither the output nor the exit code.
 #   8. No argument, from a linked worktree of a main checkout whose path
 #      contains spaces: the marker lives in the main checkout and is still found.
+#   9. Installs whose usage-record helper cannot finish: the helper without
+#      the daemon locator it sources (bash 3.2 exits on that `source` under
+#      `set -e`), and a helper that ends the shell running it, while sourced
+#      and while called. The marker is still reported and the exit codes hold.
 #
 # Hermetic: a throwaway git repo carrying two install shapes of the script (a
 # partial one with only lib/repo-root.sh, and a full one with the usage-record
@@ -193,6 +197,43 @@ RECORD_STUB_RC=1 RECORD_STUB_NOISE=1 run_shutdown_full ""
 assert_eq "0" "$RC" "a failing recorder leaves the signal exit code at 0"
 assert_eq "SHUTDOWN:global" "$OUT" "a failing recorder leaves the signal output intact"
 rm -f "$MARKER"
+
+# --- 9. A usage-record helper that cannot finish never hides a signal ----------
+# The record is optional, so whatever happens inside the helper, the signals
+# are still read. Three install shapes beside the absent-helper one (cases 2-6)
+# and the complete one (case 7):
+#   .loom-no-locator  the real helper without lib/locate-daemon-bin.sh, which
+#                     it sources. Under `set -e`, bash 3.2 exits on a `source`
+#                     of a missing file even inside `||`, so there the helper
+#                     ended the script before the marker check.
+#   .loom-exit-source / .loom-exit-call
+#                     a helper that ends the shell running it, at source time
+#                     and inside the call: the same failure on any bash.
+install_shape() { # <dir-name>
+    mkdir -p "$TMP/proj/$1/scripts/lib"
+    cp "$SHUTDOWN_SH" "$TMP/proj/$1/scripts/check-shutdown.sh"
+    cp "$SCRIPTS_DIR/lib/repo-root.sh" "$TMP/proj/$1/scripts/lib/repo-root.sh"
+}
+install_shape .loom-no-locator
+cp "$SCRIPTS_DIR/lib/script-helper.sh" "$TMP/proj/.loom-no-locator/scripts/lib/"
+install_shape .loom-exit-source
+printf '%s\n' 'echo "helper noise"; exit 7' > "$TMP/proj/.loom-exit-source/scripts/lib/script-helper.sh"
+install_shape .loom-exit-call
+printf '%s\n' 'loom_record_script_invocation() { echo "helper noise"; exit 7; }' \
+    > "$TMP/proj/.loom-exit-call/scripts/lib/script-helper.sh"
+
+for shape in .loom-no-locator .loom-exit-source .loom-exit-call; do
+    rm -f "$MARKER"
+    LOOM_PIN_DAEMON="" _invoke "$shape" ""
+    assert_eq "1|" "$RC|$OUT" "$shape: no argument and no signal still exits 1, silent"
+    assert_eq "" "$RECORDS" "$shape: nothing is recorded"
+    touch "$MARKER"
+    LOOM_PIN_DAEMON="" _invoke "$shape" ""
+    assert_eq "0|SHUTDOWN:global" "$RC|$OUT" "$shape: the global stop marker is still reported"
+    rm -f "$MARKER"
+    LOOM_PIN_DAEMON="" _invoke "$shape" $'loom:abort\nloom:issue' 4242
+    assert_eq "0|SHUTDOWN:abort:4242" "$RC|$OUT" "$shape: an issue carrying loom:abort is still reported"
+done
 
 # --- 8. Linked worktree of a main checkout whose path contains spaces ----------
 # The global marker lives in the MAIN checkout's .loom. From a linked worktree
