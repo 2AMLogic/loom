@@ -468,6 +468,159 @@ fn a_front_read_carries_the_agents_command_and_its_own_route() {
     assert_eq!(attr(&spans[0], "github.command"), Some("pr view"));
     assert_eq!(attr(&spans[0], "github.route"), Some("/repos/{owner}/{repo}/pulls/{n}"));
     assert_eq!(attr(&spans[0], "http.request.method"), Some("GET"));
+    assert_eq!(attr(&spans[0], "github.write_class"), Some("read"));
+}
+
+/// #17574: `github.write_class` says what a call does to GitHub's content.
+/// One representative per class, through the facade: a comment, an issue, a
+/// PR or a review creates content; every other write is `other_write`; a
+/// read is `read`.
+#[test]
+fn write_class_separates_content_creating_writes_other_writes_and_reads() {
+    let inv = |intent: AccessIntent, args: &[&str]| {
+        GhInvocation::new(
+            Operation::new("api.rest"),
+            intent,
+            GhTarget::repo("acme/widgets").unwrap(),
+            Duration::from_secs(10),
+        )
+        .parent(ParentContext::Missing)
+        .args(args)
+    };
+    for (intent, args, want) in [
+        (
+            AccessIntent::Write,
+            &["issue", "comment", "7", "--body", "x"][..],
+            "content_creating",
+        ),
+        (
+            AccessIntent::Write,
+            &["issue", "create", "--title", "t"][..],
+            "content_creating",
+        ),
+        (AccessIntent::Write, &["pr", "create", "--title", "t"][..], "content_creating"),
+        (
+            AccessIntent::Write,
+            &["pr", "comment", "7", "--body", "x"][..],
+            "content_creating",
+        ),
+        (
+            AccessIntent::Write,
+            &["pr", "review", "7", "--approve", "lgtm"][..],
+            "content_creating",
+        ),
+        (
+            AccessIntent::Write,
+            &["issue", "edit", "7", "--add-label", "loom:blocked"][..],
+            "other_write",
+        ),
+        (AccessIntent::Write, &["pr", "merge", "7"][..], "other_write"),
+        (AccessIntent::Read, &["issue", "list"][..], "read"),
+    ] {
+        let (_, spans, _) = run(inv(intent, args), "echo ok");
+        assert_eq!(attr(&spans[0], "github.access_intent"), Some(intent.as_str()));
+        assert_eq!(attr(&spans[0], "github.write_class"), Some(want), "{args:?}");
+    }
+    // The class is a closed token: the comment body reaches no attribute.
+    let (_, spans, _) = run(
+        inv(AccessIntent::Write, &["pr", "comment", "7", "--body", "s3cret-pr-body"]),
+        "echo ok",
+    );
+    assert_eq!(attr(&spans[0], "github.write_class"), Some("content_creating"));
+    for (key, value) in &spans[0].attributes {
+        assert!(!value.contains("s3cret-pr-body"), "{key} carries the comment body");
+    }
+}
+
+/// #17574: a `gh api` write is read by its route template and gh's own
+/// method rule, so the sites that post through `gh api` count with the
+/// porcelain commands. A `POST` elsewhere, any other method, and a GraphQL
+/// mutation (whose route does not say what it creates) are `other_write`.
+#[test]
+fn an_api_post_to_a_content_endpoint_is_content_creating() {
+    let api = |args: &[&str]| {
+        GhInvocation::new(
+            Operation::new("api.rest"),
+            AccessIntent::Write,
+            GhTarget::repo("acme/widgets").unwrap(),
+            Duration::from_secs(10),
+        )
+        .parent(ParentContext::Missing)
+        .args(args)
+    };
+    for (args, want) in [
+        (
+            &["api", "-X", "POST", "repos/acme/widgets/issues/7/comments"][..],
+            "content_creating",
+        ),
+        // Fields make it a `POST` by gh's own rule, with no `-X`.
+        (&["api", "repos/acme/widgets/issues", "-f", "title=t"][..], "content_creating"),
+        (&["api", "-X", "POST", "repos/acme/widgets/pulls"][..], "content_creating"),
+        (
+            &["api", "-X", "POST", "repos/acme/widgets/pulls/7/reviews"][..],
+            "content_creating",
+        ),
+        (
+            &[
+                "api",
+                "-X",
+                "POST",
+                "repos/acme/widgets/pulls/7/comments/99/replies",
+            ][..],
+            "content_creating",
+        ),
+        (&["api", "-X", "POST", "repos/acme/widgets/issues/7/labels"][..], "other_write"),
+        (&["api", "-X", "PUT", "repos/acme/widgets/issues/7/lock"][..], "other_write"),
+        (
+            &[
+                "api",
+                "graphql",
+                "-f",
+                "query=mutation{createComment(..){}}",
+            ][..],
+            "other_write",
+        ),
+    ] {
+        let (_, spans, _) = run(api(args), "echo ok");
+        assert_eq!(attr(&spans[0], "github.write_class"), Some(want), "{args:?}");
+    }
+    // The same endpoint, read: a `GET` is a read whatever the route says.
+    let (_, spans, _) =
+        run(read_op().args(["api", "repos/acme/widgets/issues/7/comments"]), "echo ok");
+    assert_eq!(
+        attr(&spans[0], "github.route"),
+        Some("/repos/{owner}/{repo}/issues/{n}/comments")
+    );
+    assert_eq!(attr(&spans[0], "github.write_class"), Some("read"));
+}
+
+/// #17574: a content-creating command is `content_creating` whatever its
+/// site declared — the count is what GitHub saw. Every other call follows
+/// the declaration (`github.access_intent`).
+#[test]
+fn a_content_creating_command_counts_whatever_the_site_declared() {
+    let misdeclared = GhInvocation::new(
+        Operation::new("api.rest"),
+        AccessIntent::Read,
+        GhTarget::None,
+        Duration::from_secs(10),
+    )
+    .parent(ParentContext::Missing)
+    .args(["issue", "comment", "7", "--body", "x"]);
+    let (_, spans, _) = run(misdeclared, "echo ok");
+    assert_eq!(attr(&spans[0], "github.access_intent"), Some("read"));
+    assert_eq!(attr(&spans[0], "github.write_class"), Some("content_creating"));
+}
+
+#[test]
+fn write_class_vocabulary_is_closed() {
+    use super::super::route::WriteClass;
+    let names: BTreeSet<_> = WriteClass::ALL.iter().map(|c| c.as_str()).collect();
+    assert_eq!(names.len(), WriteClass::ALL.len(), "duplicate write class name");
+    for class in WriteClass::ALL {
+        assert_eq!(class.as_str(), class.as_str().to_ascii_lowercase());
+        assert!(!class.as_str().contains('/'), "a class is a token, never a path");
+    }
 }
 
 // #12256: the tick's forge calls parent to its span.
@@ -859,4 +1012,68 @@ fn read_sample_period_is_pinned_and_test_threads_default_to_every_read() {
     assert_eq!(READ_SAMPLE_EVERY, 10, "see the constant's doc for the measurement behind it");
     set_test_read_sample_every(None);
     assert_eq!(read_sample_every(), 1);
+}
+
+/// #17574: a recognized content creation is never left out by read sampling,
+/// whatever its site declared — the budget counts these spans. Production
+/// period, an ID outside the sample: the creation is still exported through
+/// the ops sink, while a plain read at the same key is not.
+#[test]
+fn a_content_creation_declared_a_read_is_never_sampled_out() {
+    set_test_read_sample_every(Some(READ_SAMPLE_EVERY));
+    let at = Utc::now();
+    let clean = billed(super::super::billing::BillingClass::Ok);
+    let comment = read_op().args(["issue", "comment", "7", "--body", "x"]);
+    let out_of_sample = span_in_sample(&comment, false, at);
+    assert!(!read_sampled(&out_of_sample.context.span_id));
+    assert!(exported(&comment, Outcome::Ok, &clean, &out_of_sample.context.span_id));
+    let key = out_of_sample.invocation.clone();
+    let (_, captured) = capture(|| {
+        InvocationSpan::open_at(&comment, at, key).finish(
+            &comment,
+            GhBinSource::EnvOverride,
+            Outcome::Ok,
+            Some(0),
+            &clean,
+        )
+    });
+    assert_eq!(captured.spans.len(), 1, "a creation is exported out of sample");
+    assert_eq!(attr(&captured.spans[0], "github.write_class"), Some("content_creating"));
+    // The same declared read that creates nothing stays sampled.
+    let list = read_op().args(["issue", "list"]);
+    let id = span_in_sample(&list, false, at).context.span_id;
+    assert!(!exported(&list, Outcome::Ok, &clean, &id));
+    set_test_read_sample_every(None);
+}
+
+/// #17574: the #10025 GraphQL `addComment` fallback posts a comment through
+/// `/graphql`, booked under the inventoried `comment.create`: its span is
+/// `content_creating`. The node-id lookup before it is a read.
+#[test]
+fn the_graphql_comment_fallback_is_content_creating() {
+    let graphql = |op: &'static str, intent, forge_op| {
+        GhInvocation::new(Operation::new(op), intent, GhTarget::None, Duration::from_secs(10))
+            .parent(ParentContext::Missing)
+            .forge_op(forge_op)
+            .args(["api", "graphql", "--input", "/dev/null"])
+    };
+    let (_, spans, _) = run(
+        graphql(
+            "comment.graphql_add",
+            AccessIntent::Write,
+            crate::forge_call_stats::ops::COMMENT_CREATE,
+        ),
+        "echo ok",
+    );
+    assert_eq!(attr(&spans[0], "github.route"), Some("/graphql"));
+    assert_eq!(attr(&spans[0], "github.write_class"), Some("content_creating"));
+    let (_, spans, _) = run(
+        graphql(
+            "comment.graphql_subject_id",
+            AccessIntent::Read,
+            crate::forge_call_stats::ForgeOp::uninventoried("test"),
+        ),
+        "echo ok",
+    );
+    assert_eq!(attr(&spans[0], "github.write_class"), Some("read"));
 }

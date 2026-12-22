@@ -42,6 +42,28 @@ fn writes_map_to_a_fixed_operation_vocabulary() {
         ),
         (&["pr", "edit", "7", "--title", "t"], Some("pr.edit")),
         (&["issue", "edit", "7", "--title", "t"], Some("issue.edit")),
+        // #17574: every other content creation is spanned too.
+        (&["issue", "create", "--title", "t"], Some("issue.create")),
+        (&["issue", "new"], Some("issue.create")),
+        (&["pr", "new"], Some("pr.create")),
+        (&["pr", "review", "9", "--approve"], Some("pr.review")),
+        (&["pr", "revert", "9"], Some("pr.revert")),
+        (&["issue", "close", "7", "-c", "done"], Some("issue.close")),
+        (&["issue", "reopen", "7", "--comment=x"], Some("issue.reopen")),
+        (&["pr", "close", "9", "--comment", "x"], Some("pr.close")),
+        (&["pr", "reopen", "9", "-c", "x"], Some("pr.reopen")),
+        (&["-R", "o/r", "issue", "create"], Some("issue.create")),
+        (&["api", "repos/o/r/issues/7/comments", "-f", "body=x"], Some("api.rest")),
+        (&["api", "--method=post", "repos/o/r/pulls/9/comments"], Some("api.rest")),
+        (
+            &["api", "--method", "POST", "repos/o/r/pulls", "--input", "-"],
+            Some("api.rest"),
+        ),
+        // Not spanned: writes that create nothing.
+        (&["issue", "close", "7"], None),
+        (&["pr", "close", "9"], None),
+        (&["api", "-X", "POST", "repos/o/r/issues/7/labels"], None),
+        (&["issue", "create", "--web"], None),
         // Not spanned: reads, merges (#12029), help, other commands.
         (&["pr", "view", "7"], None),
         (&["pr", "merge", "7"], None),
@@ -76,6 +98,7 @@ fn no_ambient_context_declines_so_the_caller_execs() {
             ("S", "1".into()),
             None,
             None,
+            false,
         )
     });
     assert_eq!(got, None);
@@ -88,7 +111,7 @@ fn an_unclassified_call_declines_even_with_a_context() {
     let dir = tempfile::tempdir().unwrap();
     let gh = stub(dir.path(), "exit 0");
     let (got, captured) =
-        capture(|| run(&gh, &os(&["pr", "merge", "7"]), ("S", "1".into()), None, None));
+        capture(|| run(&gh, &os(&["pr", "merge", "7"]), ("S", "1".into()), None, None, false));
     set_test_ambient(None, None);
     assert_eq!(got, None);
     assert!(captured.spans.is_empty());
@@ -114,6 +137,7 @@ fn a_traced_write_emits_one_span_and_returns_the_childs_exit_code() {
             ("S", "1".into()),
             None,
             Some("acme/widgets"),
+            false,
         )
     });
     set_test_ambient(None, None);
@@ -137,7 +161,14 @@ fn a_successful_write_is_an_ok_span_with_exit_zero() {
     let dir = tempfile::tempdir().unwrap();
     let gh = stub(dir.path(), "exit 0");
     let (got, captured) = capture(|| {
-        run(&gh, &os(&["pr", "comment", "9", "--body", "x"]), ("S", "1".into()), None, None)
+        run(
+            &gh,
+            &os(&["pr", "comment", "9", "--body", "x"]),
+            ("S", "1".into()),
+            None,
+            None,
+            false,
+        )
     });
     set_test_ambient(None, None);
     assert_eq!(got, Some(0));
@@ -161,7 +192,7 @@ fn the_child_gets_the_argv_and_sentinel_unchanged_and_streams_pass_through() {
         ),
     );
     let argv = ["pr", "comment", "9", "--body", "two words"];
-    let (got, _) = capture(|| run(&gh, &os(&argv), ("S", "1".into()), None, None));
+    let (got, _) = capture(|| run(&gh, &os(&argv), ("S", "1".into()), None, None, false));
     set_test_ambient(None, None);
     assert_eq!(got, Some(0));
     assert_eq!(std::fs::read_to_string(out).unwrap(), "pr|comment|9|--body|two words|1");
@@ -178,6 +209,7 @@ fn a_spawn_failure_is_a_span_and_exit_127() {
             ("S", "1".into()),
             None,
             None,
+            false,
         )
     });
     set_test_ambient(None, None);
@@ -208,6 +240,7 @@ fn a_pr_create_span_carries_the_checkouts_head_and_drops_a_non_sha() {
             ("S", "1".into()),
             Some(repo.path()),
             None,
+            false,
         )
     });
     set_test_ambient(None, None);
@@ -238,4 +271,102 @@ fn a_pr_create_span_carries_the_checkouts_head_and_drops_a_non_sha() {
         );
         assert!(!rec.attributes.contains_key("loom.head_sha"), "{bad:?}");
     }
+}
+
+/// #17574: one comment is one `content_creating` span, whether or not the
+/// agent `gh` front sits between a facade invocation and `gh`. The facade's
+/// own child environment (its traceparent and `LOOM_GH_BOOKED`) is handed to
+/// the front exactly as a real nested run would: the front's span is then a
+/// child of the facade's and leaves the creation to it. An agent's own `gh`
+/// call (no facade caller) is still counted by the front.
+#[test]
+fn one_comment_is_one_content_creating_span_with_or_without_the_front() {
+    use crate::gh_invocation::{AccessIntent, GhInvocation, GhTarget, Operation, ParentContext};
+    let argv = ["issue", "comment", "7", "--body", "example"];
+    let creations = |spans: &[crate::telemetry::trace::SpanRecord]| {
+        spans
+            .iter()
+            .filter(|s| {
+                s.attributes.get("github.write_class").map(String::as_str)
+                    == Some("content_creating")
+            })
+            .count()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let calls = dir.path().join("calls");
+    let real_calls = dir.path().join("real-calls");
+    let env_seen = dir.path().join("env");
+    // The facade's `gh`: a stub that records the environment its child
+    // inherits and counts its runs — GitHub's call with the front absent, the
+    // front's run with it present.
+    let facade_gh = stub(
+        dir.path(),
+        &format!(
+            "printf '%s %s\\n' \"$LOOM_GH_BOOKED\" \"$LOOM_TRACEPARENT\" > '{}'\necho call >> '{}'",
+            env_seen.display(),
+            calls.display()
+        ),
+    );
+    let outer = || {
+        GhInvocation::new(
+            Operation::new("forge.passthrough"),
+            AccessIntent::Write,
+            GhTarget::None,
+            std::time::Duration::from_secs(10),
+        )
+        .parent(ParentContext::Missing)
+        .program(&facade_gh)
+        .args(argv)
+    };
+
+    // Front absent: the facade's span is the only one, and it counts.
+    let (_, captured) = capture(|| outer().run());
+    assert_eq!(captured.spans.len(), 1);
+    assert_eq!(creations(&captured.spans), 1, "front absent");
+    assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
+
+    // Front present: the facade spawns the front, which spans the same call.
+    let (_, outer_spans) = capture(|| outer().run());
+    let seen = std::fs::read_to_string(&env_seen).unwrap();
+    let (booked, traceparent) = seen.trim().split_once(' ').unwrap();
+    assert_eq!(booked, "1", "the facade marks its child as booked");
+    set_test_ambient(Some(traceparent), None);
+    let real_gh_dir = tempfile::tempdir().unwrap();
+    let real_gh = stub(real_gh_dir.path(), &format!("echo call >> '{}'", real_calls.display()));
+    let (code, inner_spans) =
+        capture(|| run(&real_gh, &os(&argv), ("S", "1".into()), None, None, booked == "1"));
+    set_test_ambient(None, None);
+    assert_eq!(code, Some(0));
+    assert_eq!(inner_spans.spans.len(), 1);
+    let inner = &inner_spans.spans[0];
+    assert_eq!(
+        inner.parent_span_id.as_ref(),
+        Some(&outer_spans.spans[0].context.span_id),
+        "the front's span nests under the facade's"
+    );
+    assert_eq!(inner.attributes["github.operation"], "comment.create");
+    assert_eq!(inner.attributes["github.write_class"], "other_write");
+    let all: Vec<_> = outer_spans
+        .spans
+        .iter()
+        .chain(&inner_spans.spans)
+        .cloned()
+        .collect();
+    assert_eq!(creations(&all), 1, "front present");
+    assert_eq!(
+        std::fs::read_to_string(&real_calls)
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        "one GitHub call"
+    );
+
+    // An agent's own `gh issue comment` reaches the front with no facade
+    // caller: the front's span is the only one, and it counts.
+    set_test_ambient(Some(TRACEPARENT), None);
+    let (_, direct) = capture(|| run(&real_gh, &os(&argv), ("S", "1".into()), None, None, false));
+    set_test_ambient(None, None);
+    assert_eq!(direct.spans.len(), 1);
+    assert_eq!(creations(&direct.spans), 1, "agent's own call");
 }
