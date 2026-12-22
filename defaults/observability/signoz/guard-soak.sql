@@ -720,7 +720,9 @@ ORDER BY week, selected_calls DESC, rust_rule;
 --     sizing".
 SELECT sample_p,
        countIf(sampled) AS sampled_completions,
-       ifNotFinite(nullIf(countIf(sampled), 0) / nullIf(toFloat64OrNull(sample_p), 0),
+       -- The daemon emits a JSON number. The JSON parser preserves subnormals
+       -- under the read-only profile and returns zero for a missing rate.
+       ifNotFinite(nullIf(countIf(sampled), 0) / nullIf(JSONExtractFloat(sample_p), 0),
                    NULL) AS estimated_completions,
        countIf(deadline) AS deadline_records,
        uniqExactIf(command_sha, deadline) AS deadline_hashes,
@@ -738,6 +740,4 @@ FROM (
     GROUP BY trace_id, span_id
 )
 GROUP BY sample_p
-ORDER BY sample_p
--- Read the round-trip decimal emitted by the daemon, including subnormals.
-SETTINGS precise_float_parsing = 1;
+ORDER BY sample_p;

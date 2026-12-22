@@ -565,7 +565,7 @@ fn shadow_settings(
         let Ok(text) = std::fs::read_to_string(root.join(file)) else {
             continue;
         };
-        let Ok(json) = serde_json::from_str::<ShadowConfig>(&text) else {
+        let Some(json) = ShadowConfig::parse(&text) else {
             continue;
         };
         if shadow.is_none() {
@@ -585,13 +585,19 @@ fn shadow_settings(
 
 /// Decode settings independently. A JSON number such as `1e400` is valid
 /// syntax even when it cannot be represented by an f64.
-#[derive(serde::Deserialize)]
 struct ShadowConfig<'a> {
-    #[serde(borrow)]
     guards: BTreeMap<String, &'a RawValue>,
 }
 
-impl ShadowConfig<'_> {
+impl<'a> ShadowConfig<'a> {
+    fn parse(text: &'a str) -> Option<Self> {
+        // Like serde_json::Value, maps keep the last member for duplicate keys.
+        // Read only the final guards object, leaving its values unconverted.
+        let root: BTreeMap<String, &RawValue> = serde_json::from_str(text).ok()?;
+        let guards = serde_json::from_str(root.get("guards")?.get()).ok()?;
+        Some(Self { guards })
+    }
+
     /// A missing or null key falls through to the next configuration tier.
     /// Decode quoted settings so JSON escapes have their usual meaning.
     fn setting(&self, key: &str) -> Option<Cow<'_, str>> {

@@ -183,7 +183,7 @@ fn committed_guard_soak_queries_lay_out_the_switch_over_gates_on_real_clickhouse
         return;
     }
     // The file runs verbatim, comments included, as the README says.
-    clickhouse(&format!("{FIXTURE}\n{QUERIES}"), "TSV");
+    clickhouse(&format!("{FIXTURE}\nSET readonly = 1;\n{QUERIES}"), "TSV");
 
     let s = sections();
     assert_eq!(s.len(), 12, "guard-soak.sql is documented as sections 0 through 11");
@@ -1055,6 +1055,7 @@ fn tiny_inclusion_probabilities_round_trip_before_weighting() {
          SELECT toDateTime('2026-12-17 00:00:00'), 'tiny', p, 'guard.shadow',
                 map('loom.guard.sampled', 'true', 'loom.guard.sample_p', p)
          FROM (SELECT arrayJoin(['1e-12', '1e-260', '7e-309', '5e-324']) AS p);
+         SET readonly = 1;
          SELECT sample_p, toString(estimated_completions) AS estimate FROM ({coverage})"
     ));
     for p in ["1e-12", "1e-260", "7e-309"] {

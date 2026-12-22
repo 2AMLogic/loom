@@ -346,6 +346,34 @@ fn shadow_config_opt_out_is_honoured() {
 }
 
 #[test]
+fn repeated_guards_objects_use_the_last_object() {
+    let f = Fixture::new();
+    let dir = f.repo().join(".loom-project");
+    std::fs::create_dir_all(&dir).unwrap();
+    let project = dir.join("project.json");
+    for first in ["true", "false"] {
+        std::fs::write(
+            &project,
+            format!(r#"{{"guards":{{"rustShadow":{first}}},"guards":{{"rustShadow":false}}}}"#),
+        )
+        .unwrap();
+        // A disagreement would be recorded if the project opt-out were lost.
+        let out = f.guard("git status", true, &["--shadow", "--bash-verdict", "ask"]);
+        assert!(out.status.success() && out.stdout.is_empty());
+        assert!(f.records().is_empty(), "first rustShadow = {first}");
+    }
+
+    // The last object replaces the whole earlier object, including its opt-out.
+    std::fs::write(&project, r#"{"guards":{"rustShadow":false},"guards":{"rustShadowSample":1}}"#)
+        .unwrap();
+    let out = f.guard("git status", true, &["--shadow", "--bash-verdict", "allow"]);
+    assert!(out.status.success() && out.stdout.is_empty());
+    let records = f.records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(attrs(&records[0])["loom.guard.sampled"], "true");
+}
+
+#[test]
 fn an_invalid_project_probability_preserves_the_opt_out_and_masks_the_legacy_rate() {
     let f = Fixture::new();
     std::fs::create_dir_all(f.repo().join(".loom")).unwrap();
