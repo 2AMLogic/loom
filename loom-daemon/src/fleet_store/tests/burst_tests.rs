@@ -381,3 +381,55 @@ fn hours_are_read_to_the_whole_second_within_bounds() {
         assert_eq!(hours(bad), None, "{bad}");
     }
 }
+
+#[test]
+fn burst_overlay_admits_only_bounded_capacity_and_model_settings() {
+    let allowed = json!({
+        "autonomous": {
+            "model": "fable",
+            "roleRunner": {
+                "maxConcurrent": 16, "intervalSecs": 86400, "roleIntervalSecs": {"architect": 60},
+                "roleMaxConcurrent": {"judge": 1}, "roleModels": {"guide": "sonnet"},
+                "roleEfforts": {"judge@codex": "xhigh"}, "effort": "medium"
+            },
+            "workFinder": {"maxConcurrent": 1},
+            "modelFallback": {"enabled": true, "chain": ["fable", "opus"]}
+        },
+        "runtimes": {"roleDraw": {
+            "doctor": [{"attempt": 32, "draw": {"opencode:zai-flash": 1000}}],
+            "judge": {"1": {"codex": 0, "claude/opus": 100}}
+        }}
+    });
+    let read = |overlay| {
+        from_compiled(&with_burst(json!({
+            "overlay": overlay, "default_hours": 1, "max_hours": 24
+        })))
+    };
+    assert_eq!(read(allowed.clone()).unwrap().unwrap().overlay, allowed);
+
+    for denied in [
+        json!({"fleet": {"captain": "other"}}),
+        json!({"fleetDispatch": {"enabled": false}}),
+        json!({"runtimes": {"excludeProviders": []}}),
+        json!({"autonomous": null}),
+        json!({"autonomous": {"roleRunner": {"enabled": true}}}),
+        json!({"autonomous": {"roleRunner": {"intervalSecs": 59}}}),
+        json!({"autonomous": {"roleRunner": {"roleIntervalSecs": {"hermit": 86401}}}}),
+        json!({"autonomous": {"roleRunner": {"roleIntervalSecs": {"typo": 60}}}}),
+        json!({"autonomous": {"roleRunner": {"roleMaxConcurrent": {"judge": 0}}}}),
+        json!({"autonomous": {"workFinder": {"maxConcurrent": 17}}}),
+        json!({"autonomous": {"modelFallback": {"chain": [42]}}}),
+        json!({"autonomous": {"roleRunner": {"roleEfforts": {"judge": "unlimited"}}}}),
+        json!({"runtimes": {"roleDraw": {"judge": {"33": {"codex": 1}}}}}),
+        json!({"runtimes": {"roleDraw": {"judge": [{"attempt": 1, "draw": {}, "extra": true}]}}}),
+        json!({"runtimes": {"roleDraw": {"judge": {"1": {"codex": 1001}}}}}),
+    ] {
+        assert!(read(denied.clone()).is_err(), "store accepted {denied}");
+    }
+
+    let too_long = with_burst(json!({"overlay": {}, "default_hours": 1, "max_hours": 24.1}));
+    assert!(from_compiled(&too_long)
+        .unwrap_err()
+        .to_string()
+        .contains("24-hour"));
+}

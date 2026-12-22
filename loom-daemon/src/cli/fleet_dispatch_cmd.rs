@@ -484,6 +484,16 @@ async fn serve(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .refresh()
         });
+    let effective = crate::config_resolver::resolve_effective_config(&root);
+    // #17558: every answer says whether a burst is running on this captain,
+    // read from the fleet's ledger and the store's cached definition.
+    let burst = match burst_publisher(&gate, &effective) {
+        Ok(burst) => burst,
+        Err(e) => {
+            log::warn!("fleet-dispatch: {e:#}; answers carry no burst");
+            None
+        }
+    };
     let captain = Server::new(
         TailscaleWhois::new(tailscale_socket),
         Arc::new(SystemClock::start()),
@@ -521,7 +531,13 @@ async fn serve(
         }
         None => captain,
     };
-    let server = Arc::new(captain);
+    // #17558: every answer says whether a burst is running on this captain.
+    let server = Arc::new(match burst {
+        Some(publisher) => {
+            captain.with_burst(Arc::new(move || publisher.current(chrono::Utc::now())))
+        }
+        None => captain,
+    });
     let opts = Options::default();
     let listener = tokio::net::TcpListener::bind((addr, port))
         .await
@@ -538,11 +554,32 @@ async fn serve(
         write_budget.per_hour()
     );
     let _maintenance = server::spawn_maintenance(Arc::clone(&server), source, opts);
-    let effective = crate::config_resolver::resolve_effective_config(&root);
     let _queue_feed = server::start_queue_feed(&server, &effective, &|key_ref, aws| {
         key_ref.read(aws, crate::forge_mirror::CONFIG_KEY)
     });
     server::run(listener, server, opts).await
+}
+
+/// The captain's burst publisher for the workspace whose effective config is
+/// `effective` (#17558): `fleet.repo` names the fleet, whose ledger lives
+/// under `<loom dir>/fleet-burst` and whose definition is in the snapshot
+/// cache. `Ok(None)` when no fleet store is configured.
+///
+/// # Errors
+/// The configured fleet store is not a plain `OWNER/REPO`, this host has no
+/// home directory for the ledger or the cache.
+fn burst_publisher(
+    gate: &CaptainGate,
+    effective: &serde_json::Value,
+) -> anyhow::Result<Option<crate::fleet_burst::publish::Publisher>> {
+    if !gate.is_armed() {
+        return Ok(None);
+    }
+    let loom_dir = crate::autonomy_marker::resolve_loom_dir()
+        .ok_or_else(|| anyhow!("no home directory to keep the burst history in"))?;
+    crate::fleet_burst::publish::Publisher::for_workspace(effective, &loom_dir, &|k| {
+        std::env::var(k).ok()
+    })
 }
 
 #[cfg(test)]

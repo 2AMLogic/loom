@@ -3193,15 +3193,15 @@ async fn maintenance_sweeps_the_burst_calendar() {
     use crate::fleet_store::{burst, compiled};
 
     let tmp = tempfile::tempdir().unwrap();
-    // Today's occurrence, with a 25-hour window that is open whatever the
-    // hour the test runs at.
-    let today = chrono::Utc::now().date_naive();
+    // Start this hour, so the window remains open across midnight.
+    let hour = chrono::Utc::now();
+    let today = hour.date_naive();
     let mut doc = crate::fleet_store::test_support::sample_compiled();
     doc["burst"] = json!({
         "overlay": {},
         "default_hours": 1,
-        "max_hours": 25,
-        "schedule": {"weekly": format!("{} 00:00", burst::day_name(chrono::Datelike::weekday(&today))), "hours": 25}
+        "max_hours": 2,
+        "schedule": {"weekly": format!("{} {}", burst::day_name(chrono::Datelike::weekday(&today)), hour.format("%H:00")), "hours": 2}
     });
     let doc = compiled::parse(&doc.to_string()).unwrap();
     let scheduler = Scheduler::new(
@@ -3249,7 +3249,7 @@ async fn maintenance_sweeps_the_burst_calendar() {
         started.occurrence.as_deref(),
         Some(
             today
-                .and_hms_opt(0, 0, 0)
+                .and_hms_opt(chrono::Timelike::hour(&hour), 0, 0)
                 .unwrap()
                 .and_utc()
                 .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
@@ -3438,4 +3438,126 @@ async fn a_calendar_removed_or_broken_mid_run_starts_nothing() {
             burst_events(tmp.path())
         );
     }
+}
+
+/// #17558: every answer says whether a burst is running on the captain. Two
+/// workers both hear of one by their next heartbeat — neither has a claim
+/// for any target — and both hear of its end by the next one; a claim and a
+/// work request say it too; and a captain built without a publisher, or with
+/// none running, omits the field, which is the shape an older captain gave.
+#[tokio::test]
+async fn every_answer_carries_the_captains_burst_state() {
+    use crate::fleet_burst::publish::Publisher;
+    use crate::fleet_burst::{Event, Ledger, Request};
+    use crate::fleet_store::burst::Definition;
+    use crate::fleet_store::fetch::{self as store_fetch, Policy as StorePolicy};
+    use crate::fleet_store::test_support::{location, sample_compiled, FakeForge};
+    use crate::fleet_store::FLEET_JSON_PATH;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut doc = sample_compiled();
+    doc["burst"] = json!({"overlay": {"autonomous": {"modelFallback": {"enabled": true}}},
+        "default_hours": 1, "max_hours": 4});
+    let files = std::collections::BTreeMap::from([(
+        FLEET_JSON_PATH.to_string(),
+        serde_json::to_string_pretty(&doc).unwrap(),
+    )]);
+    let forge = FakeForge::new(files);
+    let cache = tmp.path().join("cache");
+    store_fetch::load(&forge, &cache, &location(), StorePolicy::AllowStale, Utc::now()).unwrap();
+    let ledger =
+        Ledger::new(crate::fleet_burst::ledger_dir(&tmp.path().join("loom"), &location()).unwrap());
+    let publisher = Arc::new(Publisher::new(ledger.clone(), cache, location()));
+
+    let clock = Arc::new(ManualClock::default());
+    let s = Arc::new(
+        Server::new(
+            identity("node-a"),
+            clock.clone() as Arc<dyn Clock>,
+            roster(),
+            Policy::default(),
+            "epoch-test".into(),
+        )
+        .with_burst({
+            let publisher = Arc::clone(&publisher);
+            Arc::new(move || publisher.current(chrono::Utc::now()))
+        }),
+    );
+    clock.set(91);
+    let addr = listen(Arc::clone(&s)).await;
+
+    // Loopback resolves to node-a, so B's calls go through the table as it
+    // would answer B over HTTP.
+    let heartbeat = |s: &Arc<Server<StaticIdentity>>, host: &str| {
+        let (reply, _) =
+            s.handle(host, "/v1/heartbeat", hb_body(host, json!([]), 4).to_string().as_bytes());
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        serde_json::from_str::<Value>(&reply.body).unwrap()
+    };
+
+    // Nothing running: the field is absent, as an older captain's answer.
+    for host in [A, B] {
+        let hb = heartbeat(&s, host);
+        assert!(hb.get("burst").is_none(), "{hb}");
+    }
+
+    let request = Request::new("alice", "manual", "use the weekly quota").unwrap();
+    let started = Utc::now();
+    let decision = ledger
+        .on(
+            &Definition {
+                overlay: json!({}),
+                default_length: chrono::Duration::hours(1),
+                max_length: chrono::Duration::hours(4),
+                schedule: None,
+            },
+            &request,
+            None,
+            started,
+        )
+        .unwrap();
+    let interval = decision.status.interval.unwrap();
+    let expected = json!({
+        "interval": interval.id,
+        "until": interval.until,
+        "overlay": {"autonomous": {"modelFallback": {"enabled": true}}}
+    });
+
+    // Both workers learn of it by their next heartbeat, and it rides a claim
+    // and a work request too.
+    for host in [A, B] {
+        let hb = heartbeat(&s, host);
+        assert_eq!(hb["burst"], expected, "{host}");
+    }
+    let (status, grant) = post(addr, "/v1/claim", &claim_body(A, 7, "builder")).await;
+    assert_eq!(status, 200);
+    assert_eq!(grant["granted"], json!(true));
+    assert_eq!(grant["burst"], expected);
+    let (reply, _) = s.handle(B, "/v1/claim", claim_body(B, 7, "builder").to_string().as_bytes());
+    assert_eq!(reply.status, 200);
+    let refused: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(refused["granted"], json!(false));
+    assert_eq!(refused["burst"], expected, "a refusal is an answer too");
+    let next = ask_next(&s, B, 1, &["builder"]);
+    assert_eq!(next["assignments"], json!([]));
+    assert_eq!(next["burst"], expected);
+
+    // A manual stop: both are back to baseline by their next heartbeat.
+    ledger.off(&request, started).unwrap();
+    assert_eq!(ledger.history().unwrap().last().unwrap().event, Event::Stopped);
+    for host in [A, B] {
+        let hb = heartbeat(&s, host);
+        assert!(hb.get("burst").is_none(), "{host}: {hb}");
+    }
+    let (_, grant) = post(addr, "/v1/claim", &claim_body(A, 8, "builder")).await;
+    assert!(grant.get("burst").is_none(), "{grant}");
+}
+
+/// A captain built without a burst publisher never says there is one.
+#[tokio::test]
+async fn a_captain_without_a_publisher_omits_the_burst() {
+    let addr = listen(open_server("node-a")).await;
+    let (status, hb) = post(addr, "/v1/heartbeat", &hb_body(A, json!([]), 4)).await;
+    assert_eq!(status, 200);
+    assert_eq!(hb, json!({"server_epoch": "epoch-test", "grace": false}));
 }
