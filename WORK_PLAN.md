@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-22T15:53:03Z (snapshot; compare against live labels)_
+_Generated: 2026-12-22T17:38:12Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -47,10 +47,12 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#16592**: Export current daemon process RSS in bytes for each host *(held)*
 - **#16708**: Champion: stop routing kept-set, ratification and critical-file merges through the operator (operator ruling 2026-12-03) *(held)*
 - **#16710**: Watch required main CI for protected merges and automatically revert a confirmed failure
+- **#16989**: guard-destructive-generic.sh: a pushd / popd behind a !, time or control-flow keyword prefix is not tracked by the write-confinement cwd tracker (! pushd MAIN; echo hi > f allows) (worktree confinement)
 - **#17033**: Champion merge leases on approved, clean PRs are reaped with outcome=none and never merge
 - **#17177**: Epic: rewrite the destructive-command guard in Rust with a real shell parser that fails closed (retire guard-destructive-generic.sh)
 - **#17441**: notify-cleared-blockers: unparking a pre-curation loom:triage issue adds loom:curated alongside loom:triage
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work}
+- **#17548**: One shared host budget for step dispatch and the role runner *(held)*
 - **#17556**: Captain-managed burst mode: a time-boxed config overlay switched at runtime, with a real expiry *(held)*
 - **#17573**: Fleet-wide budget and backoff for GitHub content creation: a write burst blocked the writer App and stopped all dispatch *(held)*
 
@@ -58,7 +60,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-_None._
+- **#17640**: [ci-daily] Full Suite (clean, unpartitioned)
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -89,19 +91,15 @@ Issues currently being built (`loom:building`).
 - **#17470**: Champion waiver proof reports an existing upstream release tag as 'not found', parking clean rollout PRs
 - **#17568**: Guard shadow: record the evaluated-call population so the #17242 parse-rate and latency gates can be measured
 - **#17616**: Champion capped-PR pass never re-routes a held PR that is capped again after a spent Doctor grant
-- **#17622**: Record invocations of no-caller operator scripts from the daemon so retirement is decided on usage
-- **#17624**: Convert hand-rolled exec stubs to the shared helper and drop stale bash-4 and shepherd comments
-- **#17625**: Replace six private find_repo_root copies with lib/repo-root.sh
 - **#17626**: Fix early-exit grep pipelines under pipefail and enable strict mode where safe in nine scripts
+- **#17641**: [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1)
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#17075**: fix(guard): judge each mv source as a write target in confinement *(held)*
-- **#17631**: docs(scripts): record why four exec stubs stay hand-rolled; drop stale shepherd comments
-- **#17633**: chore: switch Repo Skills to linked mode (committed symlinks)
-- **#17634**: fix(scripts): resolve six entry points' root through lib/repo-root.sh
+- **#17643**: test(resync): compare stamp and user-scope suites against the physical source path
 
 ## Approved (Awaiting Merge)
 
@@ -240,10 +238,10 @@ Issues carrying `loom:curated`.
 - **#17576**: Dispatch merges/reviews/fixes during a content-creation hold (lease comment contract) *(curated)* *(held)*
 - **#17577**: Route role agents' plain-gh reads off the writer credential *(curated)* *(held)*
 - **#17616**: Champion capped-PR pass never re-routes a held PR that is capped again after a spent Doctor grant *(curated)*
-- **#17622**: Record invocations of no-caller operator scripts from the daemon so retirement is decided on usage *(curated)*
-- **#17624**: Convert hand-rolled exec stubs to the shared helper and drop stale bash-4 and shepherd comments *(curated)*
-- **#17625**: Replace six private find_repo_root copies with lib/repo-root.sh *(curated)*
 - **#17626**: Fix early-exit grep pipelines under pipefail and enable strict mode where safe in nine scripts *(curated)*
+- **#17640**: [ci-daily] Full Suite (clean, unpartitioned) *(curated)*
+- **#17641**: [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1) *(curated)*
+- **#17642**: Intermittent test-check-main-freshness.sh failures in the hermetic shell shard *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -265,11 +263,11 @@ Issues carrying `loom:curated`.
 |------|-------|
 | Operator merge-risk holds | 4 |
 | Very important | 4 |
-| Important | 23 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 12 |
-| Held, no other bucket | 31 |
-| PRs awaiting review | 4 |
+| Important | 25 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
+| In Progress (`loom:building`) | 10 |
+| Held, no other bucket | 32 |
+| PRs awaiting review | 2 |
 | Approved PRs awaiting merge | 4 |
 | Curated | 128 |
 | Architect / Hermit proposals | 1 |
