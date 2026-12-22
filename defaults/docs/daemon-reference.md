@@ -12259,6 +12259,25 @@ configured; when its limit resets, the next spawn returns to it:
   work; a 429 the harness retried **past** is not the run's outcome and never
   takes one. No step-down applies to it.
 
+  **The rate-limit retry (#16601).** When exit-time feedback marks a key,
+  the ledger records a relaunch for the same item and step. The pair waits
+  for the key's reset deadline, or ten minutes if the mark has no deadline.
+  The rate limit costs no item-failure attempt. The captain reserves the
+  assignment for the host that has the worktree. The host gets up to five
+  minutes after the cooldown to reclaim it, subject to a 24-hour reservation
+  cap. A peer that claims at the reset deadline still gets `held`.
+
+  The retry runs in the worktree on the original runtime (`source=relaunch`).
+  A refusal before spawn preserves the pin, retry count and excluded runtimes.
+  The captain receives the next local wait when the worker gives back a grant.
+  A lost forge claim follows the existing external lease hold. Three rate-limited
+  relaunches on one runtime exclude it from the next runtime selection. A new
+  runtime counts its own attempts and must also have access to the worktree.
+  The relaunch's containment rejection ends the retry and leaves the worktree
+  intact. A session that finishes with another outcome, an item verdict, or
+  the retry's 24-hour lifetime also ends it. A 1310 (`provider_exhausted`)
+  schedules nothing.
+
 `roles` restricts the dispatched subset (an explicit empty array runs none;
 unknown names are ignored with a warning). **It is an allowlist, not an
 addition** — a repo that pins it must add every newly-shipped default role by

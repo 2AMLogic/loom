@@ -124,6 +124,7 @@ impl RoleInvocationRunner for ScriptRoleInvocationRunner {
                     &mut containment,
                     // A role tick has no per-step runtime constraints.
                     None,
+                    None,
                     &[],
                 ) {
                     // #8554: a configured `runtimes.preference` /
