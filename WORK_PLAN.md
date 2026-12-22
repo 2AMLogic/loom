@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-22T06:06:33Z (snapshot; compare against live labels)_
+_Generated: 2026-12-22T07:26:21Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -52,6 +52,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work}
 - **#17556**: Captain-managed burst mode: a time-boxed config overlay switched at runtime, with a real expiry *(held)*
 - **#17573**: Fleet-wide budget and backoff for GitHub content creation: a write burst blocked the writer App and stopped all dispatch *(held)*
+- **#17602**: Write budget in v0.20.164 is below the fleet's normal claim rate and cannot be turned off
 
 ## Ready
 
@@ -87,6 +88,7 @@ Issues currently being built (`loom:building`).
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work}
 - **#17469**: Vendored guard-destructive-generic.sh lacks the tmpfs-scratch-dir category the canonical guard has, so Repo Skills' deferral heal silently drops it
 - **#17470**: Champion waiver proof reports an existing upstream release tag as 'not found', parking clean rollout PRs
+- **#17602**: Write budget in v0.20.164 is below the fleet's normal claim rate and cannot be turned off
 
 ## PRs Awaiting Review
 
@@ -228,6 +230,7 @@ Issues carrying `loom:curated`.
 - **#17573**: Fleet-wide budget and backoff for GitHub content creation: a write burst blocked the writer App and stopped all dispatch *(curated)* *(held)*
 - **#17576**: Dispatch merges/reviews/fixes during a content-creation hold (lease comment contract) *(curated)* *(held)*
 - **#17577**: Route role agents' plain-gh reads off the writer credential *(curated)* *(held)*
+- **#17602**: Write budget in v0.20.164 is below the fleet's normal claim rate and cannot be turned off *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -249,13 +252,13 @@ Issues carrying `loom:curated`.
 |------|-------|
 | Operator merge-risk holds | 3 |
 | Very important | 4 |
-| Important | 23 |
+| Important | 24 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 7 |
+| In Progress (`loom:building`) | 8 |
 | Held, no other bucket | 30 |
 | PRs awaiting review | 1 |
 | Approved PRs awaiting merge | 3 |
-| Curated | 122 |
+| Curated | 123 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->
