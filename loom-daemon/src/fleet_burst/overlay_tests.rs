@@ -83,22 +83,47 @@ fn burst_visible(root: &Path) -> bool {
         == Some(&json!(true))
 }
 
+/// Every scope test reads workspace config: empty the machine tier
+/// (`LOOM_CONFIG_DEFAULTS_FILE`) so a fleet host's own cannot decide it. The
+/// scope check itself reads no environment, so an exported `LOOM_FLEET_REPO`
+/// (B4) cannot either.
+fn hermetic() -> crate::env_test_support::EnvGuard {
+    crate::env_test_support::EnvGuard::set(crate::config_resolver::PRIVATE_DEFAULTS_ENV, "")
+}
+
+/// A burst that raises the role runner's concurrency, as the Judge's probe did.
+fn concurrency_burst() -> BurstState {
+    BurstState {
+        interval: "i-1".into(),
+        until: start() + ChronoDuration::hours(1),
+        overlay: json!({"autonomous": {"roleRunner": {"maxConcurrent": 8}}}),
+    }
+}
+
+fn max_concurrent(root: &Path) -> Option<serde_json::Value> {
+    let effective = crate::config_resolver::resolve_effective_config(root);
+    crate::config_resolver::get_path(&effective, "autonomous.roleRunner.maxConcurrent").cloned()
+}
+
+/// An issue worktree of the workspace at `root`.
+fn worktree(root: &Path) -> std::path::PathBuf {
+    let dir = root.join(".loom").join("worktrees").join("issue-1");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 /// The dispatch root's burst covers the workspaces of the dispatching fleet,
 /// and only those (#17558), through the production scope check in
-/// `current_for`: an unbound workspace (dispatched by this host's captain)
-/// and one declaring the same store at the same ref are covered; a second
-/// fleet, the same store at another ref, and an unusable declaration keep
-/// their baseline. Each state is read cold, so "same fleet" and "no store"
-/// cannot pass for each other, and the edits at the end are read warm.
-///
-/// Hermetic: the machine tier (`LOOM_CONFIG_DEFAULTS_FILE`) is emptied, and the
-/// scope check reads no environment at all, so a fleet host's exported
-/// `LOOM_FLEET_REPO` (B4) cannot decide it.
+/// `current_for`. Every candidate except `unmanaged` is in the cached roster;
+/// of those, one declaring no store and one declaring the same store at the
+/// same ref are covered, while a second fleet, the same store at another ref,
+/// and an unusable declaration keep their baseline. Each state is read cold,
+/// so "same fleet" and "no store" cannot pass for each other, and the edits at
+/// the end are read warm.
 #[test]
 #[serial_test::serial(loom_config_env)]
 fn a_burst_only_applies_to_workspaces_of_the_dispatching_fleet() {
-    let _env =
-        crate::env_test_support::EnvGuard::set(crate::config_resolver::PRIVATE_DEFAULTS_ENV, "");
+    let _env = hermetic();
     let (root, _scope, _pin) = workspace();
     let root = root.path();
     declare_fleet(root, &json!({"repo": "example/first"}));
@@ -108,22 +133,40 @@ fn a_burst_only_applies_to_workspaces_of_the_dispatching_fleet() {
     let other_ref =
         managed(root, "other-ref", Some(json!({"repo": "example/first", "ref": "next"})));
     let unusable = managed(root, "unusable", Some(json!({"repo": "not a store"})));
+    let unmanaged = managed(root, "unmanaged", None);
+    let roster = vec![
+        unbound.clone(),
+        same.clone(),
+        other.clone(),
+        other_ref.clone(),
+        unusable.clone(),
+    ];
+    record_roster(root, Some(roster));
 
-    for dir in [root, &*unbound, &*same, &*other, &*other_ref, &*unusable] {
+    for dir in [
+        root,
+        &*unbound,
+        &*same,
+        &*other,
+        &*other_ref,
+        &*unusable,
+        &*unmanaged,
+    ] {
         assert!(!burst_visible(dir), "baseline before the burst: {}", dir.display());
     }
     apply(root, Some(state("i-1", start() + ChronoDuration::hours(1))));
 
     assert!(current_for(root).is_some(), "the dispatch root is the burst's own");
-    assert!(current_for(&unbound).is_some(), "an unbound workspace is dispatched here");
+    assert!(current_for(&unbound).is_some(), "a roster member declaring no store");
     assert!(current_for(&same).is_some(), "the same store at the same ref");
     assert_eq!(current_for(&other), None, "a second fleet keeps its baseline");
     assert_eq!(current_for(&other_ref), None, "the same store at another ref");
     assert_eq!(current_for(&unusable), None, "an undeterminable fleet gets none");
+    assert_eq!(current_for(&unmanaged), None, "not in the roster: not the fleet's");
     for dir in [root, &*unbound, &*same] {
         assert!(burst_visible(dir), "in force for {}", dir.display());
     }
-    for dir in [&*other, &*other_ref, &*unusable] {
+    for dir in [&*other, &*other_ref, &*unusable, &*unmanaged] {
         assert!(!burst_visible(dir), "baseline kept for {}", dir.display());
     }
 
@@ -138,9 +181,90 @@ fn a_burst_only_applies_to_workspaces_of_the_dispatching_fleet() {
     assert!(current_for(root).is_some(), "the first fleet retains the burst");
 }
 
-/// The scope rule itself, over every combination of declared identities.
+/// B5, the Judge's probe: the dispatch root declares `example/first`, and a
+/// sibling workspace the roster does not manage declares nothing. Only the
+/// roster's workspaces (and their issue worktrees) see the overlay's
+/// `maxConcurrent: 8`; the unmanaged sibling and its worktree keep baseline.
 #[test]
-fn burst_scope_is_decided_by_the_two_declared_fleets_alone() {
+#[serial_test::serial(loom_config_env)]
+fn an_unmanaged_workspace_declaring_nothing_keeps_its_baseline() {
+    let _env = hermetic();
+    let (root, _scope, _pin) = workspace();
+    let root = root.path();
+    declare_fleet(root, &json!({"repo": "example/first"}));
+    let member = managed(root, "member", None);
+    let unmanaged = managed(root, "unmanaged", None);
+    record_roster(root, Some(vec![member.clone()]));
+    assert!(apply(root, Some(concurrency_burst())));
+
+    assert_eq!(max_concurrent(root), Some(json!(8)));
+    assert_eq!(max_concurrent(&member), Some(json!(8)));
+    assert_eq!(max_concurrent(&worktree(&member)), Some(json!(8)));
+    assert_eq!(max_concurrent(&worktree(root)), Some(json!(8)));
+    assert_eq!(current_for(&unmanaged), None);
+    assert_eq!(max_concurrent(&unmanaged), None, "the probe saw 8 here");
+    assert_eq!(max_concurrent(&worktree(&unmanaged)), None);
+}
+
+/// With no roster recorded (a crew without a fleet store, or before its first
+/// roster pass), only the dispatch root is covered. A roster recorded for
+/// another workspace proves nothing for this one, and a failed pass that
+/// forgets the roster returns every other workspace to baseline.
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn with_no_roster_only_the_dispatch_root_is_covered() {
+    let _env = hermetic();
+    let (root, _scope, _pin) = workspace();
+    let root = root.path();
+    let sibling = managed(root, "sibling", None);
+    assert!(apply(root, Some(concurrency_burst())));
+
+    assert_eq!(max_concurrent(root), Some(json!(8)));
+    assert_eq!(max_concurrent(&worktree(root)), Some(json!(8)));
+    assert_eq!(current_for(&sibling), None, "no roster: no membership proof");
+    assert_eq!(max_concurrent(&sibling), None);
+
+    record_roster(&sibling, Some(vec![sibling.clone()]));
+    assert_eq!(current_for(&sibling), None, "a roster synced for another workspace");
+
+    let before = generation();
+    record_roster(root, Some(vec![sibling.clone()]));
+    assert!(generation() > before, "cadence subscribers follow a membership change");
+    assert_eq!(max_concurrent(&sibling), Some(json!(8)));
+
+    record_roster(root, None);
+    assert_eq!(current_for(&sibling), None, "a failed roster pass forgets it");
+    assert_eq!(max_concurrent(&sibling), None);
+    assert_eq!(max_concurrent(root), Some(json!(8)), "the dispatch root keeps its burst");
+}
+
+/// A malformed `local.json` reads as declaring nothing, so it must not be
+/// what admits a workspace: an unmanaged one with a corrupt host-local tier
+/// stays at baseline (the Judge's non-blocking note 1).
+#[test]
+#[serial_test::serial(loom_config_env)]
+fn a_corrupt_local_config_on_an_unmanaged_workspace_is_not_covered() {
+    let _env = hermetic();
+    let (root, _scope, _pin) = workspace();
+    let root = root.path();
+    declare_fleet(root, &json!({"repo": "example/first"}));
+    let member = managed(root, "member", None);
+    let corrupt = managed(root, "corrupt", None);
+    let local = corrupt.join(crate::config_resolver::LOCAL_CONFIG_REL);
+    std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+    std::fs::write(&local, r#"{"fleet": {"repo": "example/second"}"#).unwrap();
+    record_roster(root, Some(vec![member.clone()]));
+    assert!(apply(root, Some(concurrency_burst())));
+
+    assert_eq!(max_concurrent(&member), Some(json!(8)));
+    assert_eq!(current_for(&corrupt), None);
+    assert_eq!(max_concurrent(&corrupt), None);
+}
+
+/// The scope rule itself, over roster membership and every combination of
+/// declared identities.
+#[test]
+fn burst_scope_is_decided_by_membership_and_the_two_declared_fleets() {
     let at = |repo: &str, reference: &str| {
         anyhow::Ok(Some(crate::fleet_store::StoreLocation {
             repo: repo.into(),
@@ -150,19 +274,23 @@ fn burst_scope_is_decided_by_the_two_declared_fleets_alone() {
     let unbound = || anyhow::Ok(None);
     let unusable = || Err(anyhow::anyhow!("not OWNER/REPO"));
 
-    // An unbound workspace is covered whatever the dispatch root declares.
-    assert!(burst_covers(&at("a/b", "main"), &unbound()));
-    assert!(burst_covers(&unbound(), &unbound()));
-    assert!(burst_covers(&unusable(), &unbound()));
-    // A declared workspace needs the dispatch root's identical declaration.
-    assert!(burst_covers(&at("a/b", "main"), &at("a/b", "main")));
-    assert!(!burst_covers(&at("a/b", "main"), &at("a/c", "main")));
-    assert!(!burst_covers(&at("a/b", "main"), &at("a/b", "next")));
-    assert!(!burst_covers(&unbound(), &at("a/b", "main")));
-    assert!(!burst_covers(&unusable(), &at("a/b", "main")));
+    // Not a roster member: never covered, whatever either side declares.
+    assert!(!burst_covers(false, &at("a/b", "main"), &unbound()));
+    assert!(!burst_covers(false, &unbound(), &unbound()));
+    assert!(!burst_covers(false, &at("a/b", "main"), &at("a/b", "main")));
+    // A member declaring no store is covered whatever the dispatch root declares.
+    assert!(burst_covers(true, &at("a/b", "main"), &unbound()));
+    assert!(burst_covers(true, &unbound(), &unbound()));
+    assert!(burst_covers(true, &unusable(), &unbound()));
+    // A member declaring a store needs the dispatch root's identical one.
+    assert!(burst_covers(true, &at("a/b", "main"), &at("a/b", "main")));
+    assert!(!burst_covers(true, &at("a/b", "main"), &at("a/c", "main")));
+    assert!(!burst_covers(true, &at("a/b", "main"), &at("a/b", "next")));
+    assert!(!burst_covers(true, &unbound(), &at("a/b", "main")));
+    assert!(!burst_covers(true, &unusable(), &at("a/b", "main")));
     // An undeterminable workspace fleet is never covered.
-    assert!(!burst_covers(&at("a/b", "main"), &unusable()));
-    assert!(!burst_covers(&unbound(), &unusable()));
+    assert!(!burst_covers(true, &at("a/b", "main"), &unusable()));
+    assert!(!burst_covers(true, &unbound(), &unusable()));
 }
 
 #[test]

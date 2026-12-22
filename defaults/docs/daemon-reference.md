@@ -8786,15 +8786,30 @@ requires a fresh answer from the configured captain. To opt a host out of
 fleet dispatch, set `fleetDispatch.enabled` to `false` in the daemon
 workspace's `.loom-local/local.json`. The in-memory state is visible in
 the running daemon's logs. A one-shot config query shows the file tiers.
-Managed workspaces with their own fleet store use the overlay only when their
-store and ref match the dispatching host's. Workspaces without a store inherit
-the host's burst (their claims go to the same captain). Both identities are the
-`fleet.repo` / `fleet.ref` the workspaces' **config tiers** declare; the
-`LOOM_FLEET_REPO` / `LOOM_FLEET_REF` environment is not consulted for this
-check, since a fleet host exports it to every process and it would make every
-workspace look like the host's fleet. A workspace that declares a store gets no
-overlay when that declaration is unusable (not `OWNER/REPO`, a bad ref) or the
-dispatching host declares no usable store to match it.
+**Which workspaces a burst covers.** The daemon's own workspace (the one
+whose `fleetDispatch` tier the captain answered) and its issue worktrees are
+always covered. Any other workspace, with its issue worktrees, is covered
+only when the fleet store's roster manages it, as this daemon's last roster
+pass read it: the workspace is in the roster's desired set (`fleet: true` or
+`maintain`, not `firewall`) at `root/dir`. This is the same computation
+`fleet-config roster` uses to call a registered workspace *unmanaged*. Sending
+every workspace's claims to the same captain does not by itself make a
+workspace part of the fleet that defined the burst. A roster member that
+declares its own `fleet.repo` / `fleet.ref` in its config tiers is further
+covered only when they match the daemon workspace's declaration; an unusable
+declaration (not `OWNER/REPO`, a bad ref) is not covered. The
+`LOOM_FLEET_REPO` / `LOOM_FLEET_REF` environment is not consulted for any of
+this.
+
+It fails closed. A crew with no fleet store, or one whose roster has not been
+read since the daemon started, applies the burst to its own workspace only. A
+roster pass that fails (an invalid `fleet.json`, an unreadable registry)
+forgets the membership, so only the daemon's own workspace keeps the burst
+until a pass reads the roster again. A pass skipped because the forge was
+unreachable keeps the last membership it read. A workspace outside the
+roster, including one whose `local.json` is malformed, keeps its baseline.
+The membership is in memory only and is read on every config resolution
+without any git or network call.
 
 **The schedule (#17559).** With a `schedule` the captain starts and ends
 bursts from the store's calendar, so a fleet can run one or two bursts a week

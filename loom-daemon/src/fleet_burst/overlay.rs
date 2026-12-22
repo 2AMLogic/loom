@@ -179,10 +179,17 @@ pub fn current_for(root: &Path) -> Option<Arc<BurstState>> {
         end_if_current(&active, "lost its configured dispatch endpoint");
         return None;
     }
-    if root != active.dispatch_root {
-        let host = declared_fleet(&host_config);
-        let workspace = declared_fleet(&resolve_without_burst(root));
-        if !burst_covers(&host, &workspace) {
+    if !within(root, &active.dispatch_root) {
+        let member = roster_member(&active.dispatch_root, root);
+        // Only a roster member's own declaration is read: an unmanaged
+        // workspace is refused before its config is touched.
+        if !member
+            || !burst_covers(
+                member,
+                &declared_fleet(&host_config),
+                &declared_fleet(&resolve_without_burst(root)),
+            )
+        {
             return None;
         }
     }
@@ -194,39 +201,107 @@ pub fn current_for(root: &Path) -> Option<Arc<BurstState>> {
 ///
 /// The process environment is deliberately not consulted: `LOOM_FLEET_REPO`
 /// is exported to the daemon's supervisor (and so to everything it spawns) on
-/// fleet hosts, and it would stamp one store onto every workspace on the host,
-/// erasing the very difference the burst scope is meant to see. The resolution
-/// is the baseline one ([`resolve_without_burst`]), validated against every
-/// tier file's stamp, so an edit to a tier is seen on the next read.
+/// fleet hosts, and it would stamp one store onto every workspace on the host.
+/// The resolution is the baseline one ([`resolve_without_burst`]), validated
+/// against every tier file's stamp, so an edit to a tier is seen on the next
+/// read.
 fn declared_fleet(config: &Value) -> anyhow::Result<Option<StoreLocation>> {
     resolve_location(config, &|_| None)
 }
 
 /// Whether a burst the captain confirmed for the daemon's dispatch root also
-/// covers another workspace on the same host (#17558). Pure: decided from the
-/// two declared fleet identities alone ([`declared_fleet`]), so it answers the
-/// same on CI, on a fleet worker and on a workstation.
+/// covers another workspace on the same host (#17558). Pure: decided from
+/// roster membership ([`roster_member`]) and the two declared fleet
+/// identities ([`declared_fleet`]), so it answers the same on CI, on a fleet
+/// worker and on a workstation.
 ///
-/// - The workspace declares a store: covered only when the dispatch root
-///   declares a valid store and it is the same `OWNER/REPO` at the same ref.
-///   A second fleet on the same host keeps its baseline, and so does any
-///   workspace when the dispatch root's own identity is absent or unusable.
-/// - The workspace's declaration is unusable (not `OWNER/REPO`, a bad ref):
-///   its fleet cannot be determined, so it gets no overlay.
-/// - The workspace declares no store: covered. Its claims are asked of this
-///   host's captain ([`crate::fleet_dispatch::worker::host_endpoint`] reads
-///   the dispatch root for every workspace), so its work is the dispatching
-///   fleet's work.
+/// - Not a member of the dispatch root's cached fleet roster: not covered,
+///   whatever it declares. Routing its claims to this host's captain is
+///   coordination, not membership of the fleet that defined the burst.
+/// - A member that declares no store: covered (the roster is the proof).
+/// - A member that declares a store: covered only when the dispatch root
+///   declares the same valid `OWNER/REPO` at the same ref. Its own config
+///   saying it reads another store, or an unusable declaration, keeps it at
+///   baseline.
 #[must_use]
 pub(crate) fn burst_covers(
+    member: bool,
     host: &anyhow::Result<Option<StoreLocation>>,
     workspace: &anyhow::Result<Option<StoreLocation>>,
 ) -> bool {
-    match workspace {
-        Err(_) => false,
-        Ok(None) => true,
-        Ok(Some(own)) => matches!(host, Ok(Some(host)) if host == own),
+    member
+        && match workspace {
+            Err(_) => false,
+            Ok(None) => true,
+            Ok(Some(own)) => matches!(host, Ok(Some(host)) if host == own),
+        }
+}
+
+/// The workspaces the dispatch root's fleet store roster manages on this host,
+/// as the last roster pass that read it computed them
+/// ([`crate::fleet_store::roster::Roster::desired`], normalized the way roster
+/// sync compares registered workspaces), recorded by
+/// [`crate::fleet_sync`] for the workspace it syncs.
+#[derive(PartialEq)]
+struct Membership {
+    workspace: PathBuf,
+    roots: Vec<PathBuf>,
+}
+
+static MEMBERSHIP: RwLock<Option<Arc<Membership>>> = RwLock::new(None);
+
+/// Record (`Some`) or forget (`None`) the managed workspace set that a fleet
+/// sync roster pass of `workspace` computed (#17558). In memory only: a
+/// restarted daemon covers only its dispatch root until its first roster pass.
+pub(crate) fn record_roster(workspace: &Path, managed: Option<Vec<PathBuf>>) {
+    if !in_test_scope(workspace) {
+        return;
     }
+    let next = managed.map(|roots| {
+        Arc::new(Membership {
+            workspace: workspace.to_path_buf(),
+            roots,
+        })
+    });
+    {
+        let mut slot = MEMBERSHIP
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *slot == next {
+            return;
+        }
+        *slot = next;
+    }
+    // Coverage moved for some workspaces: role loops re-read their cadence.
+    changed();
+}
+
+/// Whether `root` is the workspace at `workspace` or one of its issue
+/// worktrees (`<workspace>/.loom/worktrees/...`). Anchored on the known
+/// workspace, never derived from `root` alone, so a workspace that itself
+/// sits under some other checkout's worktree directory is not taken for that
+/// checkout.
+fn within(root: &Path, workspace: &Path) -> bool {
+    root == workspace || root.starts_with(workspace.join(".loom").join("worktrees"))
+}
+
+/// Whether `root` belongs to a workspace the cached roster of
+/// `dispatch_root`'s fleet store manages ([`within`]). No roster recorded, or
+/// one recorded for another workspace: `false`. Compared as given first, then
+/// canonicalized as the roster's paths were, so a hit costs no system call.
+fn roster_member(dispatch_root: &Path, root: &Path) -> bool {
+    let Some(membership) = MEMBERSHIP
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+    else {
+        return false;
+    };
+    if membership.workspace != dispatch_root {
+        return false;
+    }
+    let listed = |path: &Path| membership.roots.iter().any(|managed| within(path, managed));
+    listed(root) || std::fs::canonicalize(root).is_ok_and(|path| listed(&path))
 }
 
 /// Discard a burst when the configured dispatch endpoint changes, even when
@@ -359,6 +434,9 @@ fn contact_failed(root: &Path) -> bool {
 #[cfg(test)]
 pub(crate) fn reset() {
     *write() = None;
+    *MEMBERSHIP
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 /// Pin this process's burst clock to `now` until the returned guard is
