@@ -699,7 +699,7 @@ pub fn cli_entrypoint(args: CommentArgs) -> anyhow::Result<()> {
             Outcome::MayExist(why) | Outcome::Failed(why) => anyhow::bail!("github-write: {why}"),
         }
     }
-    let response = if args.authorized.is_some() {
+    let posted = if args.authorized.is_some() {
         post_comment_authorized(
             crate::forge_cmd::gh_bin(),
             Some(Path::new(".")),
@@ -718,8 +718,17 @@ pub fn cli_entrypoint(args: CommentArgs) -> anyhow::Result<()> {
             args.is_pr,
             &body,
         )
+    };
+    // #17578: the captain's budget said to wait — nothing was posted. Exit
+    // 75 (`EX_TEMPFAIL`), the callers' "retry later" (post-verdict.sh
+    // re-queues the verdict on it), never a failure.
+    if let Err(e) = &posted {
+        if crate::fleet_dispatch::write_permit::Settled::is_deferral(e) {
+            eprintln!("loom-daemon forge comment: {e}");
+            std::process::exit(crate::fleet_dispatch::write_permit::EXIT_DEFERRED);
+        }
     }
-    .map_err(anyhow::Error::msg)?;
+    let response = posted.map_err(anyhow::Error::msg)?;
     // #12027: journal the markers the comment opens with (a no-op outside a
     // journaled role run; best-effort, never the exit code or output).
     crate::observability::pick_journal::record_marker(number, args.is_pr, &body);

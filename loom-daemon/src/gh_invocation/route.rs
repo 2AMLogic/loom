@@ -199,6 +199,64 @@ pub(crate) fn creates_content(args: &[String]) -> bool {
     facts.command == "api" && facts.method == Some("POST") && CONTENT_ROUTES.contains(&facts.route)
 }
 
+/// The content a write's permit is asked for (#17578), as the budget's wire
+/// token (`write_budget::Class::as_str`): the class of a content-creating
+/// argv ([`write_class`]) — `proposal` for an issue creation, `verdict` for
+/// everything else — and of a PR merge, which GitHub does not count as
+/// content creation but which Loom paces with its verdicts (the sanctioned
+/// merge path spends the writer's allowance like one). `None` for a read, a
+/// label or body edit, a close, and a GraphQL mutation no inventoried
+/// creation names.
+#[must_use]
+pub fn permit_class(
+    args: &[String],
+    intent: AccessIntent,
+    forge_op: Option<&str>,
+) -> Option<&'static str> {
+    match write_class(args, intent, forge_op) {
+        WriteClass::ContentCreating
+            if writes_an_issue(args) || forge_op == Some("issue.create") =>
+        {
+            Some("proposal")
+        }
+        WriteClass::ContentCreating => Some("verdict"),
+        WriteClass::OtherWrite if merges_a_pr(args) => Some("verdict"),
+        WriteClass::OtherWrite | WriteClass::Read => None,
+    }
+}
+
+/// The porcelain commands that create an issue.
+const ISSUE_COMMANDS: &[&str] = &["issue create", "issue new"];
+
+/// The one `gh api` route whose `POST` creates an issue.
+const ISSUE_ROUTE: &str = "/repos/{owner}/{repo}/issues";
+
+/// The `gh api` route that merges a PR (`PUT`).
+const MERGE_ROUTE: &str = "/repos/{owner}/{repo}/pulls/{n}/merge";
+
+/// Whether `args` creates an issue: the Architect, Hermit and Guide
+/// proposals, filed as issues (the budget's `proposal` class).
+#[must_use]
+pub fn writes_an_issue(args: &[String]) -> bool {
+    let (pos, _) = split(args);
+    if ISSUE_COMMANDS.contains(&command_of(&pos)) {
+        return true;
+    }
+    let facts = classify(args);
+    facts.command == "api" && facts.method == Some("POST") && facts.route == ISSUE_ROUTE
+}
+
+/// Whether `args` merges a pull request: `gh pr merge`, or its `PUT`.
+#[must_use]
+pub fn merges_a_pr(args: &[String]) -> bool {
+    let (pos, _) = split(args);
+    if command_of(&pos) == "pr merge" {
+        return true;
+    }
+    let facts = classify(args);
+    facts.command == "api" && facts.method == Some("PUT") && facts.route == MERGE_ROUTE
+}
+
 pub(super) struct Flag<'a> {
     pub(super) name: Cow<'a, str>,
     pub(super) value: Option<&'a str>,

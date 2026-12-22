@@ -62,6 +62,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
+use crate::fleet_dispatch::write_permit;
 use crate::telemetry::trace::journal::forge_output::{self, ForgeOutput, GhWrite};
 use classify::Route;
 
@@ -271,9 +272,33 @@ pub fn run(raw: &[OsString]) -> i32 {
             return EX_TEMPFAIL;
         }
         let booked_repo = ledger::book(raw, cwd.as_deref(), None, route.read);
-        // #13170: a classified write inside a traced execution runs as a
-        // spanned child instead of the exec below, which has no "after".
         if !route.read {
+            // #17578: a write that did not come from the daemon facade asks
+            // the captain for its content-creation permit before it is sent.
+            // Held, it is not sent: EX_TEMPFAIL, the caller's "retry later"
+            // (the code `create-issue.sh` returns for a deferred burst).
+            let words: Vec<String> = raw
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let gate = write_span::gate(
+                &words,
+                env_on(crate::gh_invocation::BOOKED_ENV)
+                    || env_on(crate::fleet_dispatch::write_permit::PERMITTED_ENV),
+            );
+            if let Some((reason, retry_after_s)) =
+                gate.as_ref().and_then(write_permit::Answer::wait)
+            {
+                eprintln!(
+                    "gh (loom front): {} not sent — the captain said to wait ({reason}{}) \
+                     (#17578); retry later",
+                    words.join(" "),
+                    retry_after_s.map_or_else(String::new, |s| format!("; retry after {s}s"))
+                );
+                return EX_TEMPFAIL;
+            }
+            // #13170: a classified write inside a traced execution runs as a
+            // spanned child instead of the exec below, which has no "after".
             if let Some(code) = write_span::run(
                 &next,
                 raw,
@@ -281,6 +306,7 @@ pub fn run(raw: &[OsString]) -> i32 {
                 cwd.as_deref(),
                 booked_repo.as_deref(),
                 env_on(crate::gh_invocation::BOOKED_ENV),
+                gate.as_ref(),
             ) {
                 if code == 0 {
                     record_bypass_write_with(raw, env_on(crate::gh_invocation::BOOKED_ENV));
