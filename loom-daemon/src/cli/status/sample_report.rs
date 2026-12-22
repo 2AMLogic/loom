@@ -105,5 +105,11 @@ pub(crate) fn sample_report() -> DaemonStatusReport {
         idle_exit: None,
         stuck_worktree_reclaims: Vec::new(),
         pool_exhaustion_holds: Vec::new(),
+        // #17560: a crew daemon with the captain's burst in force.
+        burst: Some(crate::types::BurstView {
+            active: true,
+            interval: Some("20261221T090000Z-1".to_string()),
+            until: Some(Utc::now() + chrono::Duration::hours(1)),
+        }),
     }
 }

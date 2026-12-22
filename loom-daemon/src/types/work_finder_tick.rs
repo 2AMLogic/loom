@@ -4,7 +4,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::{DispatchPlanContext, ReadyQueueRow};
+use super::{BurstView, DispatchPlanContext, ReadyQueueRow};
 
 /// One work-finder tick's dispatch/skip tally, stamped with the wall-clock
 /// time it completed and the dynamic cap it ran under (Issue #4761).
@@ -145,6 +145,13 @@ pub struct WorkFinderTickSummary {
     /// pre-#10214 payload and before the first tick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap: Option<CapView>,
+    /// The fleet burst as this daemon applied it when the tick completed
+    /// (#17560): the captain's overlay and the deadline this host keeps, or
+    /// the baseline. A snapshot of that tick, never re-read: a burst that
+    /// ends afterwards leaves the previous tick as it was, and the next
+    /// completed tick reports the baseline. `None` for a pre-#17560 payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst: Option<BurstView>,
 }
 
 /// One tick's concurrency cap (Issue #10214): the configured

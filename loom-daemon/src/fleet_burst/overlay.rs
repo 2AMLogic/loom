@@ -46,6 +46,16 @@
 //! and is published on [`subscribe`]: the role loops re-resolve their interval
 //! when it changes, so a burst's cadence begins and ends with the burst in the
 //! same daemon process.
+//!
+//! # Reported, not only applied (#17560)
+//!
+//! What the crew applies is also what an operator comparing runs needs:
+//! [`view_for`] is the overlay in force for a workspace as a
+//! [`BurstView`], for the daemon's status and each dispatch tick, and
+//! [`ACTIVE_ATTRIBUTE`] on a launch's `loom.runtime.run` span says whether
+//! the overlay was in that launch's configuration
+//! ([`crate::config_resolver::resolve_launch_config`]) — a run held open
+//! across an edge keeps the value its own launch resolved.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -61,6 +71,14 @@ use crate::config_resolver::resolve_without_burst;
 use crate::fleet_dispatch::worker::{endpoint, endpoint_in};
 use crate::fleet_store::burst::{validate_overlay, MAX_BURST_LENGTH};
 use crate::fleet_store::{resolve_location, StoreLocation};
+use crate::types::BurstView;
+
+/// Span attribute saying whether the burst overlay was in force for a launch
+/// (#17560): `"true"` or `"false"` on that launch's `loom.runtime.run` span,
+/// stamped from the configuration the launch resolved. Admitted by the span
+/// sanitizer (`telemetry::trace::span::bounded_attributes`) and the gateway
+/// collector's span `keep_keys`.
+pub const ACTIVE_ATTRIBUTE: &str = "loom.burst.active";
 
 /// What the captain said about the burst, as it rides each of its answers
 /// (#17558): which interval, until when, and the store's `burst.overlay`.
@@ -194,6 +212,19 @@ pub fn current_for(root: &Path) -> Option<Arc<BurstState>> {
         }
     }
     Some(Arc::clone(&active.state))
+}
+
+/// The burst in force for the workspace at `root`, as the daemon reports it
+/// (#17560): the interval's id and the absolute deadline this host applies,
+/// through the production scope and deadline check of [`current_for`], or
+/// the baseline. An uncovered workspace reads as baseline on an active host.
+#[must_use]
+pub fn view_for(root: &Path) -> BurstView {
+    current_for(root).map_or_else(BurstView::default, |state| BurstView {
+        active: true,
+        interval: Some(state.interval.clone()),
+        until: Some(state.until),
+    })
 }
 
 /// The fleet store a workspace's own config tiers declare (`fleet.repo` /

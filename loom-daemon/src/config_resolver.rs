@@ -381,8 +381,21 @@ pub fn deep_merge(base: &Value, overlay: &Value) -> Value {
 /// retries the input instead of serving the fallback for up to the TTL.
 #[must_use]
 pub fn resolve_effective_config(repo_root: &Path) -> Value {
+    resolve_launch_config(repo_root).0
+}
+
+/// [`resolve_effective_config`] with whether the burst overlay (#17558) was
+/// in force for that resolution: the answer, from the configuration a launch
+/// itself resolved, to "did this launch run under the burst?" (#17560,
+/// `loom.burst.active`). Read here, once, because the overlay lives in
+/// memory and may change between a launch and the span that reports it; a
+/// separate [`crate::fleet_burst::overlay::current_for`] afterwards would
+/// describe a later state.
+#[must_use]
+pub fn resolve_launch_config(repo_root: &Path) -> (Value, bool) {
     let overlay = crate::fleet_burst::overlay::current_for(repo_root);
-    Value::clone(&resolve_cached(repo_root, overlay))
+    let burst = overlay.is_some();
+    (Value::clone(&resolve_cached(repo_root, overlay)), burst)
 }
 
 /// File tiers alone determine whether the crew participates in fleet dispatch.

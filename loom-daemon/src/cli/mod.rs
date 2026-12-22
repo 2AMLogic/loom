@@ -29,7 +29,7 @@ pub(crate) mod allocator_probe;
 pub(crate) mod allocator_report;
 pub(crate) mod api_keys;
 mod branch_update;
-mod burst_cmd;
+pub(crate) mod burst_cmd;
 pub mod cancel;
 pub(crate) mod cargo_target_dir;
 mod champion_hold_cmd;
