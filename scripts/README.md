@@ -5,7 +5,7 @@ structural guards (`check-*.sh`), installer/uninstaller and their tests,
 release/version helpers, and daemon dev-mode helpers. Scripts shipped *to
 consumer installs* live under `defaults/scripts/` (installed as `.loom/scripts/`),
 not here. Per the shell language policy
-(`defaults/docs/shell-language-policy.md`), new executable logic belongs in a
+(`.loom/docs/shell-language-policy.md`), new executable logic belongs in a
 `loom-daemon` subcommand.
 
 ## Index
