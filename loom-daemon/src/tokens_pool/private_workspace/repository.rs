@@ -3279,6 +3279,101 @@ pub(super) fn worktree_status(path: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+/// A Git repository inside a checkout that the checkout's own status never
+/// reports (#17651), or where the search for one stopped.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum NestedRepository {
+    /// A repository, by its bounded path relative to the checkout.
+    Found(String),
+    /// A directory that could not be listed, so nothing is known about what
+    /// it holds: its bounded relative path and the error.
+    Unreadable { path: String, error: String },
+}
+
+/// Search `checkout` for a Git repository that removing the checkout would
+/// delete (#17651). [`worktree_status`] cannot see one: status lists nothing
+/// under an ignored directory and never a `.git` entry, so a repository
+/// initialized under an ignored `target/` — or inside a tracked directory —
+/// leaves the checkout clean while its commits and edits exist nowhere else.
+///
+/// Two shapes count, anywhere below the checkout's own `.git`:
+///
+/// - an entry named `.git`, whatever its type: a repository's directory, the
+///   gitfile of a checkout whose Git directory is elsewhere, or a link to
+///   one. Git tracks no path of that name, so nothing vouches for it;
+/// - a directory laid out as a bare repository (`objects` beside `HEAD` or
+///   `refs`), unless the checkout tracks everything in it — a committed
+///   fixture, which the checkout's own history restores.
+///
+/// A symlink is never followed: removal deletes the link, not its target.
+/// `Err` is a failed Git query.
+pub(super) fn nested_repository(checkout: &Path) -> Result<Option<NestedRepository>> {
+    let mut pending = vec![checkout.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let nested = dir != checkout;
+        let relative = if nested {
+            dir.strip_prefix(checkout).unwrap_or(&dir)
+        } else {
+            Path::new(".")
+        };
+        let shown = || bounded_entry_name(relative.as_os_str());
+        let (mut git_entry, mut head, mut objects, mut refs) = (false, false, false, false);
+        let mut children = Vec::new();
+        let listed = std::fs::read_dir(&dir).and_then(|entries| {
+            for entry in entries {
+                let entry = entry?;
+                match entry.file_name().to_str() {
+                    Some(".git") => {
+                        git_entry = true;
+                        continue;
+                    }
+                    Some("HEAD") => head = true,
+                    Some("objects") => objects = true,
+                    Some("refs") => refs = true,
+                    _ => {}
+                }
+                if entry.file_type()?.is_dir() {
+                    children.push(entry.path());
+                }
+            }
+            Ok(())
+        });
+        if let Err(error) = listed {
+            return Ok(Some(NestedRepository::Unreadable {
+                path: shown(),
+                error: error.to_string(),
+            }));
+        }
+        let bare = objects && (head || refs);
+        if nested && (git_entry || bare && holds_untracked(checkout, relative)?) {
+            return Ok(Some(NestedRepository::Found(shown())));
+        }
+        pending.append(&mut children);
+    }
+    Ok(None)
+}
+
+/// Whether `relative` under `checkout` holds anything the checkout does not
+/// track, ignored files included. A path that cannot be named to Git counts
+/// as holding something.
+fn holds_untracked(checkout: &Path, relative: &Path) -> Result<bool> {
+    let Some(relative) = relative.to_str() else {
+        return Ok(true);
+    };
+    let untracked = git(
+        checkout,
+        &[
+            "ls-files",
+            "--others",
+            "--directory",
+            "--no-empty-directory",
+            "--",
+            &format!(":(literal){relative}"),
+        ],
+    )?;
+    Ok(!untracked.is_empty())
+}
+
 fn clean_worktrees(root: &Path, repo: &Path, account: &str) -> Result<()> {
     for WorktreeEntry { path, locked, .. } in worktree_entries(repo)? {
         let canonical = path.canonicalize()?;

@@ -300,6 +300,19 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   submodule metadata also keeps the checkout. The pass preserves a
   checkout when its Git index marks a path
   `assume-unchanged` or `skip-worktree`, since status can omit tracked edits.
+  Status also lists nothing under an ignored directory, and never a `.git`
+  entry, so a repository initialized under an ignored `target/` leaves its
+  parent clean while `git worktree remove` deletes it with its commits and
+  edits (#17651). Once the merge and grace checks have passed, the pass
+  therefore searches the checkout itself. An entry named `.git` anywhere
+  below the checkout's own — a repository's directory, the gitfile of a
+  checkout whose Git directory is elsewhere, or a link — keeps the checkout
+  as `contains a nested Git repository (<path>)`. So does a directory laid
+  out as a bare repository, unless the checkout tracks everything in it. A
+  directory the search cannot list keeps the checkout as `nested Git
+  repository check incomplete (<path>: <error>)`. The path is relative to
+  the checkout, at most 64 characters of it. Ordinary ignored build output
+  keeps nothing.
   Before removing worktrees, the pass inventories their registrations across
   the seat. A missing, unreadable, or foreign-account identity for an existing
   clone stops that inspection, including Git metadata in directories with
