@@ -32,50 +32,54 @@ enforcement at session launch.
 ## Migrating a checkout that had a copy install
 
 Before the linked install was committed, some checkouts carried a copy of Repo
-Skills in `.claude/skills/repo/` (ignored by git). That directory could hold
-per-checkout state: `config.json` and `logs/`.
+Skills in `.claude/commands/repo/` and `.claude/skills/repo/` (both ignored by
+git). Those directories can hold things that exist nowhere else: the guard's
+`config.json`, hook `logs/`, a `resync-ignore` pin list, and any command or
+skill file edited in place.
 
-Pulling the commit that adds the links **replaces that directory with the
-symlink and deletes its contents** — git treats ignored files as expendable and
-keeps no copy. To keep the state, move it out *before* pulling. Start from a
-checkout with no uncommitted changes to tracked files (commit them, or put them
-on a branch, first): the steps below assume `git status` shows nothing modified.
-
-**By hand** — stops instead of overwriting anything already in `.repo/`:
-
-```bash
-git diff --quiet && git diff --cached --quiet || { echo "commit or branch your changes first"; exit 1; }
-mkdir -p .repo
-if [ -f .claude/skills/repo/config.json ]; then
-  [ -e .repo/config.json ] && { echo ".repo/config.json exists: merge the two by hand"; exit 1; }
-  mv .claude/skills/repo/config.json .repo/config.json
-fi
-if [ -d .claude/skills/repo/logs ]; then
-  [ -e .repo/logs ] && { echo ".repo/logs exists: merge the two by hand"; exit 1; }
-  mv .claude/skills/repo/logs .repo/logs
-fi
-```
-
-**With the installer** — it moves `config.json` and `logs/` to `.repo/` and
-refuses on a conflicting config or differing log entries, but it also edits
-`CLAUDE.md` and `.claude/settings.json` and writes `.repo/install-metadata.json`,
-all of which the pull brings in tracked form:
+Pulling the commit that adds the links **replaces both directories with
+symlinks and deletes their contents** — git treats ignored files as expendable
+and keeps no copy. So before pulling, copy both directories somewhere outside
+the checkout. This keeps everything, whatever it is, and changes nothing in the
+checkout:
 
 ```bash
-git diff --quiet && git diff --cached --quiet || { echo "commit or branch your changes first"; exit 1; }
-/path/to/2AMLogic/repo/install.sh --link --no-codex -y .
-git diff -- CLAUDE.md .claude/settings.json   # only the installer's edits, since the tree was clean
-git checkout -- CLAUDE.md .claude/settings.json
-rm -f .repo/install-metadata.json
+set -eu
+backup="${XDG_STATE_HOME:-$HOME/.local/state}/repo-skills-copy-backup/$(basename "$PWD")-$(date +%Y%m%d%H%M%S)"
+mkdir -p "$backup"
+for d in .claude/commands/repo .claude/skills/repo; do
+  if [ -d "$d" ] && [ ! -L "$d" ]; then
+    mkdir -p "$backup/$(dirname "$d")"
+    cp -Rp "$d" "$backup/$d"
+    diff -r "$d" "$backup/$d" >/dev/null
+  fi
+done
+echo "copy install saved to $backup"
 ```
 
-Then pull. The `git checkout --` is safe only because the first line proved
-those files had no edits of yours; never run it without that check, since it
-discards every unstaged change in both files.
+`set -e` stops the block at the first failure, including a failed copy or a
+copy that does not compare equal, so do not pull unless it printed the last
+line. A directory that is already a symlink is skipped: that checkout is
+already linked.
 
-A checkout with neither `config.json` nor `logs/` loses nothing. Linked worktrees created by Loom
-never had a copy install (the directory is ignored, so it is absent from a new
-worktree) and need no step.
+Then pull, and bring back what you still want from the backup:
+
+- `config.json` -> `.repo/config.json` and `logs/` -> `.repo/logs/`. If either
+  already exists in `.repo/`, merge by hand; do not overwrite.
+- Edited commands or skills, and the pins that protected them, have no place in
+  a linked install: the links point at a shared, read-only payload. Keep the
+  backup and carry the change upstream to 2AMLogic/repo, or keep your version
+  under a different command name.
+
+Delete the backup when nothing in it is still needed.
+
+Do not use Repo Skills' `install.sh --link` as the migration step here. It
+migrates `config.json` and `logs/` and refuses on pins or conflicts, but it also
+rewrites `CLAUDE.md` and `.claude/settings.json`, which the pull brings in
+tracked form.
+
+Linked worktrees created by Loom never had a copy install (the directories are
+ignored, so they are absent from a new worktree) and need no step.
 
 `--no-codex` is deliberate here: `.agents/skills` is a tracked symlink into
 `defaults/`, the template Loom ships, so the Codex link must not be created.
