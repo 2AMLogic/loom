@@ -268,12 +268,19 @@ impl ChampionHoldCommand {
                 let labels = t
                     .labels(&root)
                     .unwrap_or_else(|| unreadable("classify", t.pr, "labels"));
-                let trusted = if needs_comments(&labels) {
-                    t.trusted_bodies(&root)
+                // The records, not their bodies: the stray test places the
+                // grant close's restoration by its edit time (#17616).
+                let records = if needs_comments(&labels) {
+                    trusted_comments(t.repo(), t.pr, &root, &TrustPolicy::for_root(&root))
                         .unwrap_or_else(|| unreadable("classify", t.pr, "trusted comments"))
                 } else {
                     Vec::new()
                 };
+                let trusted: Vec<crate::champion_hold::Record> = records
+                    .iter()
+                    .filter(|c| c["body"].is_string())
+                    .map(crate::champion_hold::Record)
+                    .collect();
                 let adder = stray_operator_candidate(&labels, &trusted)
                     .then(|| fetch_operator_adder(t.repo(), t.pr, &root))
                     .flatten();

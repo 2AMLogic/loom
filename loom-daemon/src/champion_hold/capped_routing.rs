@@ -35,12 +35,11 @@
 //! [`CappedRouting::Restoring`], and afterwards the `routing=restored` receipt
 //! is that episode's routing.
 
-use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::{
-    doctor_cycle_capped, doctor_grant, is_doctor_cap_record, ratification, standing_hold,
-    CAPPED_HOLD_RECOMMENDATION_MARKER, CRITICAL_FILE_HOLD_MARKER, MERGE_RISK_HOLD_MARKER,
+    doctor_cycle_capped, doctor_grant, is_doctor_cap_record, ratification, standing_hold, Comment,
+    Record, CAPPED_HOLD_RECOMMENDATION_MARKER, CRITICAL_FILE_HOLD_MARKER, MERGE_RISK_HOLD_MARKER,
 };
 
 /// What the Capped-PR Recovery Pass owes a held PR at the rework cap.
@@ -90,35 +89,58 @@ fn admits_doctor(body: &str) -> bool {
         || doctor_grant::parse_consumed(body).is_some()
 }
 
-/// Where a routing stands among `records`. A recommendation stands where it
-/// was posted. A restored receipt was posted before its cycle ran and edited
-/// when the close put the label back, so it stands at the last record created
-/// by the time of that edit (its own place when the edit time is unreadable).
+/// Whether Doctor was admitted again anywhere in `thread`: the episode
+/// boundary. A routing before it answers an earlier episode.
+fn admitted<C: Comment>(thread: &[C]) -> bool {
+    thread.iter().any(|c| admits_doctor(c.as_ref()))
+}
+
+/// Where a routing stands in `thread`. A recommendation stands where it was
+/// posted. A restored receipt was posted before its cycle ran and edited when
+/// the close put the label back, so it stands at the last comment created by
+/// the time of that edit (its own place when the edit time is unreadable, or
+/// the caller holds bodies only).
 ///
 /// A restoration answers the cycle its receipt opened and nothing later: the
 /// next grant receipt bounds it. `updated_at` moves on any edit, so without
 /// the bound a reworded old receipt would acknowledge a newer cycle's cap.
-fn routed_at(records: &[Value], at: usize) -> Option<usize> {
-    let record = &records[at];
-    if body(record).starts_with(CAPPED_HOLD_RECOMMENDATION_MARKER) {
+fn routed_at<C: Comment>(thread: &[C], at: usize) -> Option<usize> {
+    let body = thread[at].as_ref();
+    if body.starts_with(CAPPED_HOLD_RECOMMENDATION_MARKER) {
         return Some(at);
     }
-    if !doctor_grant::restored_routing(body(record)) {
+    if !doctor_grant::restored_routing(body) {
         return None;
     }
-    let restored = record["updated_at"]
-        .as_str()
-        .and_then(|s| s.parse::<DateTime<Utc>>().ok());
-    let seen = restored.and_then(|restored| {
-        records.iter().rposition(|r| {
-            crate::comment_trust::records::created_at(r).is_some_and(|t| t <= restored)
-        })
+    let seen = thread[at].edited().and_then(|restored| {
+        thread
+            .iter()
+            .rposition(|c| c.created().is_some_and(|t| t <= restored))
     });
-    let cycle_end = records[at + 1..]
+    let cycle_end = thread[at + 1..]
         .iter()
-        .position(|r| doctor_grant::parse_consumed(body(r)).is_some())
-        .map_or(records.len() - 1, |next| at + next);
+        .position(|c| doctor_grant::parse_consumed(c.as_ref()).is_some())
+        .map_or(thread.len() - 1, |next| at + next);
     Some(seen.map_or(at, |seen| seen.clamp(at, cycle_end)))
+}
+
+/// The newest routing in `thread`, wherever it stands ([`routed_at`]).
+fn newest_routing<C: Comment>(thread: &[C]) -> Option<usize> {
+    (0..thread.len())
+        .filter_map(|at| routed_at(thread, at))
+        .max()
+}
+
+/// Whether a routing answers the thread as it stands: the newest routing,
+/// with Doctor not admitted again since. This is the one episode boundary
+/// (#17616): [`capped_routing`] routes by it, and the classifier and the hold
+/// migration read a `loom:operator` on a held PR as the inbox routing by it.
+/// So a routing from an earlier episode settles nothing later: not a new cap
+/// record, and not a label applied since with no record of its own (a routing
+/// that stopped between its label and its comment).
+#[must_use]
+pub fn routing_stands<C: Comment>(thread: &[C]) -> bool {
+    newest_routing(thread).is_some_and(|routed| !admitted(&thread[routed + 1..]))
 }
 
 /// Whether the live PR is still the pass's to route: open, parked by both
@@ -178,9 +200,8 @@ pub fn capped_routing(
     {
         return CappedRouting::Restoring;
     }
-    let routed = (0..records.len())
-        .filter_map(|at| routed_at(records, at))
-        .max();
+    let thread: Vec<Record> = records.iter().map(Record).collect();
+    let routed = newest_routing(&thread);
     let spent = records
         .iter()
         .rposition(|r| doctor_grant::parse_consumed(body(r)).is_some());
@@ -199,11 +220,7 @@ pub fn capped_routing(
         };
     };
     // One park's second cap record: Doctor was not admitted since the routing.
-    let same_episode = routed.is_some_and(|routed| {
-        !records[routed + 1..cap]
-            .iter()
-            .any(|r| admits_doctor(body(r)))
-    });
+    let same_episode = routed.is_some_and(|routed| !admitted(&thread[routed + 1..cap]));
     if same_episode {
         CappedRouting::Routed
     } else {

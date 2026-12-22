@@ -59,7 +59,7 @@
 
 use serde_json::Value;
 
-use super::{capped_hold_routed, standing_hold, HoldKind};
+use super::{capped_routing::routing_stands, standing_hold, Comment, HoldKind};
 use crate::work_finder::OPERATOR_HOLD_LABEL;
 
 /// The first token of every `champion-hold classify` stdout line.
@@ -171,12 +171,14 @@ pub const CAPPED_CLOSE_RECOMMENDED_MARKER: &str = "<!-- champion:capped-pr-close
 
 /// Whether a stray `loom:operator` is possible here, so the label events are
 /// worth reading: `loom:operator` beside a standing trusted Champion hold
-/// (`loom:blocked` + marker) with no capped-hold recommendation after the
-/// marker. That recommendation's `loom:operator` is the operator-inbox route
-/// (#11905), never stray; a close recommendation after the hold is treated the
-/// same way.
+/// (`loom:blocked` + marker) that no capped-hold routing answers
+/// ([`routing_stands`]: a recommendation or the grant close's restoration,
+/// with Doctor not admitted again since, #17616). That routing's
+/// `loom:operator` is the operator-inbox route (#11905), never stray; a close
+/// recommendation after the hold is treated the same way. Pass the forge
+/// records ([`super::Record`]) so a restoration is placed by its edit time.
 #[must_use]
-pub fn stray_operator_candidate<L: AsRef<str>, C: AsRef<str>>(labels: &[L], trusted: &[C]) -> bool {
+pub fn stray_operator_candidate<L: AsRef<str>, C: Comment>(labels: &[L], trusted: &[C]) -> bool {
     let hold = trusted.iter().rposition(|c| {
         let c = c.as_ref();
         c.starts_with(super::MERGE_RISK_HOLD_MARKER)
@@ -188,7 +190,7 @@ pub fn stray_operator_candidate<L: AsRef<str>, C: AsRef<str>>(labels: &[L], trus
     labels.iter().any(|l| l.as_ref() == OPERATOR_HOLD_LABEL)
         && crate::work_finder::is_blocked_hold(labels)
         && standing_hold(trusted).is_some()
-        && !capped_hold_routed(trusted)
+        && !routing_stands(trusted)
         && !closing
 }
 
@@ -242,7 +244,7 @@ pub fn fetch_operator_adder(repo: &str, pr: u64, root: &std::path::Path) -> Opti
 /// [`PrClass::StrayOperator`]. `adder` is `None` when the events were not read
 /// or named no actor: the hold is left as it is.
 #[must_use]
-pub fn classify_operator<L: AsRef<str>, C: AsRef<str>>(
+pub fn classify_operator<L: AsRef<str>, C: Comment>(
     labels: &[L],
     trusted: &[C],
     adder: Option<OperatorAdder>,

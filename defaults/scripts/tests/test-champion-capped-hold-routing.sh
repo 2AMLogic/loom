@@ -57,7 +57,8 @@ if [[ -n "$BLOCK" ]]; then pass "block extracted"; else fail "block not found in
 assert_contains "$BLOCK" '<!-- champion:capped-hold-recommendation -->' "posts under the recommendation marker"
 assert_contains "$BLOCK" 'loom-daemon champion-hold capped-routing --pr "$PR_NUMBER")" = route' "writes only on an affirmative route"
 assert_contains "$BLOCK" '--add-label "loom:operator"' "adds loom:operator"
-assert_contains "$BLOCK" '--remove-label "loom:operator"' "takes its own label back when the comment does not land"
+assert_contains "$BLOCK" '--remove-label "loom:operator"' "can take its own label back when the comment does not land"
+assert_contains "$BLOCK" 'loom-daemon champion-hold classify --pr "$PR_NUMBER"' "asks the daemon before it takes a label back"
 
 trap 'echo "fixture setup failed at line $LINENO ($BASH_COMMAND)" >&2' ERR
 WORK=$(mktemp -d)
@@ -76,21 +77,46 @@ write_mock() {
     chmod +x "$path"
     "$path" --probe
 }
+# A stateful forge: `$STATE/label` (on/off) is loom:operator on the PR and
+# `$STATE/rec` (posted) the recommendation on its thread. Builtins only: the
+# mocks run with no PATH beyond themselves. `COMMENT_LANDS=true` saves
+# the comment whatever post-comment.sh then exits with (a lost response).
 write_mock "$WORK/bin/gh" <<'EOF'
 echo "gh $*" >>"$CALLS"
-[ "$GH_FAILS" != true ]
+[ "$GH_FAILS" != true ] || exit 1
+case "$*" in
+    *"--add-label loom:operator") echo on >"$STATE/label" ;;
+    *"--remove-label loom:operator") echo off >"$STATE/label" ;;
+esac
 EOF
 write_mock "$WORK/.loom/scripts/post-comment.sh" <<'EOF'
 echo "post-comment $1 $2" >>"$CALLS"
 printf '%s\n' "$4" >"$BODY_FILE"
+[ "${COMMENT_EXIT:-0}" -ne 0 ] && [ "${COMMENT_LANDS:-false}" != true ] || echo posted >"$STATE/rec"
 exit "${COMMENT_EXIT:-0}"
 EOF
 # `unreadable` is a failed read (exit 3); `old-daemon` is a loom-daemon
 # without the verb (clap's usage error, exit 2). Neither prints an answer.
+# `classify` answers as the daemon does for a held PR whose loom:operator the
+# fleet App applied (`TEST_ADDER=human`: someone else did): `stray-operator`
+# only while no recommendation answers the episode. `TEST_CLASSIFY` forces a
+# failed read.
 write_mock "$WORK/bin/loom-daemon" <<'EOF'
 case "$*" in
     "champion-hold capped-recovery --pr 42") answer=$TEST_RECOVERY ;;
     "champion-hold capped-routing --pr 42") answer=$TEST_ROUTING ;;
+    "champion-hold classify --pr 42")
+        echo "loom-daemon $*" >>"$CALLS"
+        [ "${TEST_CLASSIFY:-}" != unreadable ] || exit 3
+        label=off; rec=absent
+        [ ! -e "$STATE/label" ] || read -r label <"$STATE/label"
+        [ ! -e "$STATE/rec" ] || read -r rec <"$STATE/rec"
+        if [ "$label" = on ] && [ "$rec" = absent ] && [ "${TEST_ADDER:-fleet}" = fleet ]; then
+            echo "LOOM-CHAMPION-HOLD state=stray-operator pr=42 detail=merge-risk"
+        else
+            echo "LOOM-CHAMPION-HOLD state=champion-hold pr=42 detail=merge-risk"
+        fi
+        exit 0 ;;
     *) exit 3 ;;
 esac
 [ "$answer" != unreadable ] || exit 3
@@ -102,12 +128,21 @@ trap - ERR
 # The shipped blocks use only shell builtins and these three mocks. Give them
 # a fresh shell with no host credentials, exported functions, or fallback PATH.
 CALLS="$WORK/calls.log"
+STATE="$WORK/state"
+mkdir -p "$STATE"
+reset_forge() { rm -f "$STATE/label" "$STATE/rec"; }
+forge_state() {
+    local label=off rec=absent
+    [[ ! -e "$STATE/label" ]] || read -r label <"$STATE/label"
+    [[ ! -e "$STATE/rec" ]] || read -r rec <"$STATE/rec"
+    echo "label=$label rec=$rec"
+}
 run_block() (
     cd "$WORK"
     : >"$CALLS"
     : >"$WORK/body.txt"
     env -i HOME="$WORK/home" GH_CONFIG_DIR="$WORK/gh-config" PATH="$WORK/bin" \
-        CALLS="$CALLS" BODY_FILE="$WORK/body.txt" \
+        CALLS="$CALLS" BODY_FILE="$WORK/body.txt" STATE="$STATE" \
         PR_NUMBER=42 PRIOR_GRANTS=0 "${@:2}" "$BASH" -uo pipefail -c "$1"
 )
 
@@ -163,23 +198,32 @@ OUT=$(cat "$CALLS")
 assert_contains "$OUT" 'gh pr edit 42 --add-label loom:operator' "the label write was attempted"
 assert_lacks "$OUT" "post-comment" "no marker without the label"
 
-echo "Test 3c: a deferred or failed comment takes the label back off (the next pass retries both)"
+echo "Test 3c: a comment that did not land takes the label back off (the next pass retries both)"
 # post-comment.sh exits 75 when the content budget holds the comment and
 # nothing is sent. The label alone would hide the PR from the discovery query
-# with no marker on the thread, so the episode would never be routed.
+# with no marker on the thread, so the episode would never be routed. The
+# daemon reads it as stray (the fleet's label, no routing), and it comes off.
 for code in 75 1; do
+    reset_forge
     run_block "$BLOCK" TEST_ROUTING=route COMMENT_EXIT="$code" || true
     OUT=$(cat "$CALLS")
     WANT='gh pr edit 42 --add-label loom:operator
 post-comment 42 --pr
+loom-daemon champion-hold classify --pr 42
 gh pr edit 42 --remove-label loom:operator'
     if [[ "$OUT" == "$WANT" ]]; then
-        pass "comment exit $code: label added, comment tried, label removed"
+        pass "comment exit $code: label added, comment tried, daemon asked, label removed"
     else
-        fail "comment exit $code: expected add, comment, remove; got: $OUT"
+        fail "comment exit $code: expected add, comment, classify, remove; got: $OUT"
     fi
     assert_lacks "$OUT" "loom:blocked" "comment exit $code: never edits loom:blocked"
+    if [[ "$(forge_state)" == "label=off rec=absent" ]]; then
+        pass "comment exit $code: the PR is back in the discovery query"
+    else
+        fail "comment exit $code: the label must be off again ($(forge_state))"
+    fi
 done
+reset_forge
 if run_block "$BLOCK" TEST_ROUTING=route COMMENT_EXIT=75; then
     fail "a deferred comment must report the failed routing"
 else
@@ -188,10 +232,68 @@ fi
 # The retry: the label is off again, so the query selects the PR, the verb
 # still answers route, and the next pass writes both.
 run_block "$BLOCK" TEST_ROUTING=route
-if [[ "$(grep -c . "$CALLS")" -eq 2 ]] && ! grep -q -- '--remove-label' "$CALLS"; then
+if [[ "$(grep -c . "$CALLS")" -eq 2 ]] && ! grep -q -- '--remove-label' "$CALLS" &&
+    [[ "$(forge_state)" == "label=on rec=posted" ]]; then
     pass "the next pass routes the episode in full"
 else
-    fail "the retry must add the label and post the comment: $(cat "$CALLS")"
+    fail "the retry must add the label and post the comment: $(cat "$CALLS") ($(forge_state))"
+fi
+
+echo "Test 3d: a comment that landed behind a lost response keeps its label"
+# The review of be86a5cec: the POST saved the recommendation and the response
+# was lost. The episode is routed, so removing the label would leave it
+# outside the inbox for good (the verb answers `routed` from then on).
+for code in 1 75; do
+    reset_forge
+    run_block "$BLOCK" TEST_ROUTING=route COMMENT_EXIT="$code" COMMENT_LANDS=true || true
+    if [[ "$(forge_state)" == "label=on rec=posted" ]] && ! grep -q -- '--remove-label' "$CALLS"; then
+        pass "comment exit $code with the comment saved: the routing stands"
+    else
+        fail "comment exit $code with the comment saved must keep the label: $(cat "$CALLS") ($(forge_state))"
+    fi
+done
+
+echo "Test 3e: two passes on one route answer share one label"
+# Both read `route`. One posts; the other's comment is deferred. Whichever
+# order they finish in after that post, the label and the recommendation stay.
+reset_forge
+run_block "$BLOCK" TEST_ROUTING=route
+run_block "$BLOCK" TEST_ROUTING=route COMMENT_EXIT=75 || true
+if [[ "$(forge_state)" == "label=on rec=posted" ]] && ! grep -q -- '--remove-label' "$CALLS"; then
+    pass "the deferred pass leaves the other pass's routing in place"
+else
+    fail "a deferred pass must not undo a routing that landed: $(cat "$CALLS") ($(forge_state))"
+fi
+
+echo "Test 3f: a label this pass cannot call its own is never removed"
+# Someone else applied loom:operator (the daemon reads the label's events), or
+# the daemon could not read the PR: the label stays, and the pass still fails.
+reset_forge
+run_block "$BLOCK" TEST_ROUTING=route COMMENT_EXIT=75 TEST_ADDER=human || true
+if [[ "$(forge_state)" == "label=on rec=absent" ]]; then
+    pass "a human's label is left alone"
+else
+    fail "a label the fleet did not apply must stay: $(cat "$CALLS") ($(forge_state))"
+fi
+reset_forge
+run_block "$BLOCK" TEST_ROUTING=route COMMENT_EXIT=75 TEST_CLASSIFY=unreadable || true
+if [[ "$(forge_state)" == "label=on rec=absent" ]]; then
+    pass "a failed read removes nothing"
+else
+    fail "an unread PR must keep its label: $(cat "$CALLS") ($(forge_state))"
+fi
+
+echo "Test 3g: a human's dismissal after a routing is never undone"
+# A person cleared loom:operator after the recommendation. The verb answers
+# `routed` for that episode, so the pass writes nothing.
+reset_forge
+run_block "$BLOCK" TEST_ROUTING=route
+rm -f "$STATE/label"
+run_block "$BLOCK" TEST_ROUTING=routed
+if [[ ! -s "$CALLS" && "$(forge_state)" == "label=off rec=posted" ]]; then
+    pass "the dismissed episode is left dismissed"
+else
+    fail "a dismissed episode must get no write: $(cat "$CALLS") ($(forge_state))"
 fi
 
 echo "Test 4: the forward-progress exception respects the operator cycle"

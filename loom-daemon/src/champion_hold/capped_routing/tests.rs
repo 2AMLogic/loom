@@ -102,6 +102,10 @@ impl Thread {
         self.0.iter().map(|r| r["body"].as_str().unwrap()).collect()
     }
 
+    fn records(&self) -> Vec<crate::champion_hold::Record<'_>> {
+        self.0.iter().map(crate::champion_hold::Record).collect()
+    }
+
     fn reading(&self) -> Reading {
         read(&self.0, &policy(), BLOCK)
     }
@@ -323,11 +327,22 @@ fn a_later_edit_of_an_old_receipt_does_not_answer_a_newer_cap() {
     assert_eq!(edited.recommendation().at(H3), CappedRouting::Routed);
 }
 
+/// The classifier's two questions on a thread whose `loom:operator` the fleet
+/// App applied: is the label stray, and what `champion-hold classify` prints.
+fn classified(thread: &Thread) -> (bool, &'static str) {
+    use crate::champion_hold::classify::{
+        classify_operator, stray_operator_candidate, OperatorAdder,
+    };
+    let inbox = ["loom:blocked", "loom:changes-requested", "loom:operator"];
+    let records = thread.records();
+    (
+        stray_operator_candidate(&inbox, &records),
+        classify_operator(&inbox, &records, Some(OperatorAdder::Fleet)).state(),
+    )
+}
+
 #[test]
 fn the_classifier_reads_a_restored_label_as_the_routing() {
-    use crate::champion_hold::{capped_hold_routed, classify::stray_operator_candidate};
-    let inbox = ["loom:blocked", "loom:changes-requested", "loom:operator"];
-
     // A recommendation, a grant that took the label off, the fresh hold
     // notice on the head the cycle produced, the cap, and the close's
     // restoration. No recommendation follows the newest hold notice.
@@ -339,14 +354,14 @@ fn the_classifier_reads_a_restored_label_as_the_routing() {
         .hold()
         .blocked(H2)
         .cap();
-    assert!(!capped_hold_routed(&closing.bodies()), "the close has not run");
+    assert!(!routing_stands(&closing.records()), "the close has not run");
     let closed = closing.restored();
 
-    // One fixture, both readers: the routing reader and the classifier's
-    // stray test (which the hold migration shares) agree the label is owed.
+    // One fixture, every reader: the routing reader, the classifier's stray
+    // test and the rule the hold migration calls agree the label is owed.
     assert_eq!(closed.at(H2), CappedRouting::Routed);
-    assert!(capped_hold_routed(&closed.bodies()));
-    assert!(!stray_operator_candidate(&inbox, &closed.bodies()));
+    assert!(routing_stands(&closed.records()));
+    assert_eq!(classified(&closed), (false, "champion-hold"));
 
     // The label went back before the cap record landed.
     let early = Thread::default()
@@ -357,13 +372,62 @@ fn the_classifier_reads_a_restored_label_as_the_routing() {
         .hold()
         .blocked(H2)
         .restored();
-    assert!(capped_hold_routed(&early.bodies()));
+    assert!(routing_stands(&early.records()));
 
-    // A hold notice after the cycle's cap is a new hold episode, as it is
-    // for a recommendation; a receipt that kept the routing restored nothing.
-    assert!(!capped_hold_routed(&closed.hold().bodies()));
-    assert!(!capped_hold_routed(&pr_17475().bodies()));
-    assert!(stray_operator_candidate(&inbox, &pr_17475().bodies()));
+    // A receipt that kept the routing restored nothing.
+    assert!(!routing_stands(&pr_17475().records()));
+    assert_eq!(classified(&pr_17475()), (true, "stray-operator"));
+}
+
+#[test]
+fn only_a_current_routing_settles_a_label_after_a_fresh_hold() {
+    // A completed, restored cycle, then a fresh hold notice: a new episode.
+    // A fleet-applied `loom:operator` on it answers to no routing.
+    let closed = Thread::default()
+        .hold()
+        .cap()
+        .recommendation()
+        .cycle(H1, true, H2)
+        .hold()
+        .blocked(H2)
+        .cap()
+        .restored();
+    let reheld = closed.hold();
+    assert_eq!(classified(&reheld), (true, "stray-operator"));
+
+    // The next blocking review and its cap record are no routing either: the
+    // old restored receipt does not count again (the review of `be86a5cec`),
+    // and neither does a label applied after that cap with no record of its
+    // own, which is what a routing that stopped before its comment leaves.
+    let capped = reheld.blocked(H3).cap();
+    assert_eq!(classified(&capped), (true, "stray-operator"));
+    assert_eq!(capped.at(H3), CappedRouting::Route, "the pass still owes this episode");
+    assert_eq!(classified(&capped.clone().cap()), (true, "stray-operator"), "a doubled cap");
+
+    // Only this episode's own routing settles it, for every reader at once.
+    let routed = capped.recommendation();
+    assert_eq!(classified(&routed), (false, "champion-hold"));
+    assert_eq!(routed.at(H3), CappedRouting::Routed);
+
+    // The same boundary after a grant the operator gave with the label off
+    // (#17200): the first recommendation answers nothing after the receipt.
+    assert_eq!(classified(&pr_17200()), (true, "stray-operator"));
+    assert_eq!(classified(&pr_17200().recommendation()), (false, "champion-hold"));
+
+    // Bodies alone carry no edit time, so a restoration is placed where its
+    // receipt was posted: the cycle's own hold notice then reads as later.
+    // The CLI and the live migration pass records for that reason.
+    let closed = Thread::default()
+        .hold()
+        .cap()
+        .recommendation()
+        .cycle(H1, true, H2)
+        .hold()
+        .blocked(H2)
+        .cap()
+        .restored();
+    assert!(routing_stands(&closed.records()));
+    assert!(!routing_stands(&closed.bodies()));
 }
 
 #[test]

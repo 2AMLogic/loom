@@ -4995,9 +4995,12 @@ REC="<!-- champion:capped-hold-recommendation -->"  # a human may remove loom:op
 # older loom-daemon writes nothing.
 if [ "$(loom-daemon champion-hold capped-routing --pr "$PR_NUMBER")" = route ]; then
   # Label first: a failed label write leaves no marker, so the next pass
-  # retries. A comment that fails or is deferred (exit 75, nothing sent) takes
-  # this pass's label back off: the query above skips a labelled PR, so a label
-  # with no marker would never be retried.
+  # retries. A comment that fails or is deferred (exit 75) may still have
+  # landed (a lost response), and another pass may have routed the episode, so
+  # the label is never taken back blind. The daemon re-reads the thread and the
+  # label's events: only `stray-operator` (the fleet applied it and no routing
+  # answers this episode) takes it off, so the query above selects the PR
+  # again. Any other answer, a failed read included, leaves the label alone.
   gh pr edit "$PR_NUMBER" --add-label "loom:operator" &&
   { ./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "$REC
 **Champion: Held PR at the Doctor-cycle cap**
@@ -5005,7 +5008,11 @@ if [ "$(loom-daemon champion-hold capped-routing --pr "$PR_NUMBER")" = route ]; 
 <WHY_DOCTOR_CANNOT_FINISH_IT> A human should review it, close it, remove both \`loom:blocked\` and \`loom:operator\` to release the hold, or grant **one scoped Doctor cycle**: comment \`<!-- loom:doctor-cycle-grant head=<sha> -->\` (the PR's current head) followed by the scope, and the daemon admits exactly one Doctor pass at that head (\`label-state-machine.md\` → \"The operator's one-cycle Doctor grant\"). Removing only \`loom:operator\` clears the inbox item and releases nothing.
 
 ---
-*Automated by Champion role*" || { gh pr edit "$PR_NUMBER" --remove-label "loom:operator"; false; }; }
+*Automated by Champion role*" || {
+    case "$(loom-daemon champion-hold classify --pr "$PR_NUMBER" 2>/dev/null)" in
+      *" state=stray-operator "*) gh pr edit "$PR_NUMBER" --remove-label "loom:operator" ;;
+    esac
+    false; }; }
 fi
 ```
 
