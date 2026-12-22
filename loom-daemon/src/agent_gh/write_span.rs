@@ -146,12 +146,18 @@ pub fn gate(args: &[String], booked: bool) -> Option<write_permit::Answer> {
         return None;
     }
     let class = write_permit::class_for_argv(args, AccessIntent::Write, None)?;
-    Some(write_permit::acquire(
+    // `Off` (no captain configured for this host) asked nothing: report it
+    // as `None` like every other "nothing to ask", so `Some(_)` always means
+    // the captain was asked and answered.
+    match write_permit::acquire(
         &write_permit::ambient_root(),
         crate::fleet_dispatch::write_budget::DEFAULT_WRITER,
         class,
         write_permit::wait_from_env(),
-    ))
+    ) {
+        write_permit::Answer::Off => None,
+        answer => Some(answer),
+    }
 }
 
 fn env_on(key: &str) -> bool {

@@ -130,7 +130,7 @@ fn a_granted_comment_goes_once_and_is_released() {
     let asked = server.requests_to(proto::WRITE_PERMIT_PATH);
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0]["class"], "verdict");
-    assert_eq!(asked[0]["host_id"].as_str().is_some_and(|h| !h.is_empty()), true);
+    assert!(asked[0]["host_id"].as_str().is_some_and(|h| !h.is_empty()));
     let released = server.requests_to(proto::RELEASE_PATH);
     assert_eq!(released.len(), 1, "the grant is answered");
     assert_eq!(released[0]["assignment_id"], "w-7");
@@ -147,9 +147,11 @@ fn a_content_block_on_a_granted_write_is_reported_with_its_retry_after() {
     let dir = tempfile::tempdir().unwrap();
     let server = captain(granted);
     enable(dir.path(), &server.url(), true);
-    let block = "gh: You have exceeded a secondary rate limit and have been temporarily blocked \\
-                 from content creation. Please wait a few minutes before you try again. (HTTP 403; \\
-                 retry-after: 120)";
+    let block = concat!(
+        "gh: You have exceeded a secondary rate limit and have been temporarily blocked ",
+        "from content creation. Please wait a few minutes before you try again. (HTTP 403; ",
+        "retry-after: 120)"
+    );
     let program = gh(
         dir.path(),
         "gh",

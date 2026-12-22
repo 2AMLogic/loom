@@ -507,7 +507,7 @@ mod write_permit {
             captured
                 .spans
                 .iter()
-                .any(|s| format!("{:?}", s.name).contains("invoke github")),
+                .any(|s| s.name.as_str().contains("invoke github")),
             "one span, as for a traced write: {:?}",
             captured
                 .spans
