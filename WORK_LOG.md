@@ -19,6 +19,10 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #17634**: fix(scripts): resolve six entry points' root through lib/repo-root.sh
+- **PR #17631**: docs(scripts): record why four exec stubs stay hand-rolled; drop stale shepherd comments
+- **Issue #17625** (closed): Replace six private find_repo_root copies with lib/repo-root.sh
+- **Issue #17624** (closed): Convert hand-rolled exec stubs to the shared helper and drop stale bash-4 and shepherd comments
 - **PR #17619**: step dispatch: retry a rate-limited step in its worktree (#16601)
 - **PR #17621**: chore: remove unreferenced logo.svg and restart-daemon.sh
 - **Issue #16562** (closed): Z.ai 1302 rate limit mid-run ends as exit-1: classify as rate-limited, back off exponentially, retry the step
