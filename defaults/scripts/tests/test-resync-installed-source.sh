@@ -469,6 +469,46 @@ for skills in present absent; do
     fi
 done
 
+# (#17592) With its index file gone Git lists nothing, successfully. A
+# populated checkout must not then read as shipping nothing: the stale hook
+# would be reported in sync and left in place. Both preview and apply stop.
+NO_INDEX="$WORKDIR/loom-no-index"
+git clone -q "$DIRTY" "$NO_INDEX" || exit 1
+mv "$NO_INDEX/.git/index" "$WORKDIR/no-index.aside" || exit 1
+for no_index_args in "--dry-run" "--quiet"; do
+    OUT="$(cd "$CONS" && bash "$SCRIPT" --source "$NO_INDEX" "$no_index_args" 2>&1)"
+    RC=$?
+    if [[ $RC -eq 1 && "$OUT" == *"has commits but no index"* && "$OUT" != *"already in sync"* &&
+          ! -e "$CONS/.loom/.resync-in-progress" && "$(cat "$CONS/.loom/hooks/guard.sh")" == OLD &&
+          ! -e "$CONS/.loom/scripts/tool.sh" ]]; then
+        pass "(#17592) a populated source with no index stops before syncing ($no_index_args)"
+    else
+        fail "(#17592) a missing source index was read as an empty listing ($no_index_args, rc=$RC); out=$OUT"
+    fi
+done
+# A valid empty index and a newly initialized repository are real empty
+# listings: neither is diagnosed as a missing index.
+git -C "$NO_INDEX" read-tree --empty || exit 1
+OUT="$(cd "$CONS" && bash "$SCRIPT" --source "$NO_INDEX" --dry-run 2>&1)"
+RC=$?
+if [[ $RC -ne 1 && "$OUT" != *"no index"* && "$(cat "$CONS/.loom/hooks/guard.sh")" == OLD ]]; then
+    pass "(#17592) an existing empty index is an empty listing, not a missing index"
+else
+    fail "(#17592) an empty index was refused (rc=$RC); out=$OUT"
+fi
+NEW_REPO="$WORKDIR/loom-new-repo"
+mkdir -p "$NEW_REPO/defaults/hooks"
+git -C "$NEW_REPO" init -q -b main
+printf 'NEW\n' > "$NEW_REPO/defaults/hooks/guard.sh"
+printf '{\n  "version": "9.9.9"\n}\n' > "$NEW_REPO/package.json"
+OUT="$(cd "$CONS" && bash "$SCRIPT" --source "$NEW_REPO" --dry-run 2>&1)"
+RC=$?
+if [[ $RC -ne 1 && "$OUT" != *"no index"* && "$(cat "$CONS/.loom/hooks/guard.sh")" == OLD ]]; then
+    pass "(#17592) a newly initialized source (no commit, no index) is not diagnosed as a missing index"
+else
+    fail "(#17592) a newly initialized source was refused (rc=$RC); out=$OUT"
+fi
+
 echo ""
 echo "Test group 14: a tracked symlink never ships what it points at (#17583)"
 # A committed link to the checkout's IGNORED .env: the link path is tracked,
