@@ -14,16 +14,6 @@ daemon span or record. The in-session lease *comments*
 (`sweep-lease-publish.sh`, `sweep-lease-renew.sh`) are forge-side claim
 coordination, not telemetry, and are kept.
 
-One record kind sits outside that rule and is named here so it is not
-mistaken for a way around it: `script.invocation` (#17622). Four
-operator-manual scripts leave a line in a host-local journal when they run, and
-a daemon with export enabled sends those lines on. A line carries the script's
-basename, a time, a random id and the recording build. It says nothing about
-what the session that ran the script was working on, and it is not a presence
-beat: there is no line unless one of those four scripts is run. Set
-`LOOM_SCRIPT_INVOCATION_DIR=off` to record nothing. See
-[telemetry-schema](telemetry-schema.md#scriptinvocation--one-run-of-a-no-caller-operator-script).
-
 ## What the daemon records
 
 The daemon reports telemetry for its own work, when it is running. It does not

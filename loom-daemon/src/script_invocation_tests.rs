@@ -1,67 +1,13 @@
-//! Tests for the script-invocation journal and its export pass (#17622).
+//! Tests for the host-local script invocation journal (#17622).
 
 #![allow(clippy::unwrap_used)]
 
-use std::sync::Mutex;
+use std::sync::Arc;
 
-use chrono::{DateTime, Duration, TimeZone, Utc};
+use chrono::{Duration, TimeZone};
 use tempfile::tempdir;
 
 use super::*;
-use crate::telemetry::kinds::script_invocation::RECORDED_SCRIPTS;
-
-/// A queue that admits at most `limit` backfill offers, then defers.
-struct Sink {
-    limit: usize,
-    taken: Mutex<Vec<TelemetryEnvelope>>,
-}
-
-impl Sink {
-    fn admitting(limit: usize) -> Self {
-        Self {
-            limit,
-            taken: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn unbounded() -> Self {
-        Self::admitting(usize::MAX)
-    }
-
-    fn taken(&self) -> Vec<TelemetryEnvelope> {
-        self.taken.lock().unwrap().clone()
-    }
-
-    fn scripts(&self) -> Vec<String> {
-        self.taken()
-            .into_iter()
-            .map(|envelope| match envelope.record {
-                TelemetryRecord::ScriptInvocation(r) => r.script,
-                other => panic!("unexpected kind {}", other.kind()),
-            })
-            .collect()
-    }
-}
-
-impl QueueSink for Sink {
-    fn offer(&self, envelope: TelemetryEnvelope) {
-        self.taken.lock().unwrap().push(envelope);
-    }
-
-    fn offer_durable(&self, envelope: TelemetryEnvelope) -> std::io::Result<()> {
-        self.offer(envelope);
-        Ok(())
-    }
-
-    fn offer_backfill(&self, envelope: TelemetryEnvelope) -> std::io::Result<Admission> {
-        let mut taken = self.taken.lock().unwrap();
-        if taken.len() >= self.limit {
-            return Ok(Admission::Deferred);
-        }
-        taken.push(envelope);
-        Ok(Admission::Admitted)
-    }
-}
 
 fn at(day: u32, hour: u32) -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, day, hour, 0, 0).unwrap()
@@ -71,6 +17,33 @@ fn run(dir: &Path, script: &str, when: DateTime<Utc>) -> ScriptInvocationRecord 
     let record = ScriptInvocationRecord::new(script, when).unwrap();
     assert!(matches!(append(dir, &record).unwrap(), Appended::Written(_)));
     record
+}
+
+#[test]
+fn recording_accepts_only_shipped_basenames() {
+    let when = at(22, 9);
+    for name in RECORDED_SCRIPTS {
+        assert_eq!(ScriptInvocationRecord::new(name, when).unwrap().script, *name);
+    }
+    for name in [
+        "",
+        "worktree.sh",
+        "./check-shutdown.sh",
+        "/tmp/check-shutdown.sh",
+        "check-shutdown.sh --secret",
+        "CHECK-SHUTDOWN.SH",
+    ] {
+        assert!(ScriptInvocationRecord::new(name, when).is_none(), "{name:?}");
+    }
+}
+
+#[test]
+fn simultaneous_runs_have_distinct_ids() {
+    let dir = tempdir().unwrap();
+    let first = run(dir.path(), "check-shutdown.sh", at(22, 9));
+    let second = run(dir.path(), "check-shutdown.sh", at(22, 9));
+    assert_ne!(first.invocation_id, second.invocation_id);
+    assert_eq!(read_records(dir.path(), None), vec![first, second]);
 }
 
 #[test]
@@ -133,7 +106,7 @@ fn starting_a_new_day_removes_files_past_retention() {
     let kept = today - Duration::days(RETAIN_DAYS);
     run(dir.path(), "check-shutdown.sh", expired);
     run(dir.path(), "check-shutdown.sh", kept);
-    std::fs::write(dir.path().join(CURSOR_FILE), "{}").unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "{}").unwrap();
 
     run(dir.path(), "check-shutdown.sh", today);
 
@@ -142,239 +115,40 @@ fn starting_a_new_day_removes_files_past_retention() {
         .map(|(day, _)| day)
         .collect();
     assert_eq!(days, vec![kept.date_naive(), today.date_naive()]);
-    assert!(dir.path().join(CURSOR_FILE).exists(), "only day files are pruned");
+    assert!(dir.path().join("notes.txt").exists(), "only day files are pruned");
 }
 
 #[test]
-fn each_line_is_exported_once_as_this_hosts_envelope() {
-    let dir = tempdir().unwrap();
-    let first = run(dir.path(), "check-shutdown.sh", at(21, 9));
-    let second = run(dir.path(), "validate-roles.sh", at(22, 9));
-    let sink = Sink::unbounded();
-
-    assert_eq!(export_pending(dir.path(), "host-a", &sink), 2);
-    assert_eq!(export_pending(dir.path(), "host-a", &sink), 0, "nothing is offered twice");
-
-    let taken = sink.taken();
-    assert_eq!(taken.len(), 2);
-    for (envelope, record) in taken.iter().zip([&first, &second]) {
-        assert_eq!(envelope.host_id, "host-a");
-        assert_eq!(envelope.record.kind(), "script.invocation");
-        assert_eq!(envelope.emitted_at, record.at, "stamped at the run, not the read");
-        assert_eq!(envelope.record, TelemetryRecord::ScriptInvocation(record.clone()));
-    }
-
-    // A later run, on a day already read, is the only thing the next pass offers.
-    let third = run(dir.path(), "check-shutdown.sh", at(21, 10));
-    assert_eq!(export_pending(dir.path(), "host-a", &sink), 1);
-    assert_eq!(sink.taken()[2].record, TelemetryRecord::ScriptInvocation(third));
-    // The journal itself is untouched by export.
-    assert_eq!(read_records(dir.path(), None).len(), 3);
-}
-
-#[test]
-fn a_reoffered_line_is_the_same_envelope() {
-    let dir = tempdir().unwrap();
-    run(dir.path(), "check-shutdown.sh", at(22, 9));
-    let sink = Sink::unbounded();
-    assert_eq!(export_pending(dir.path(), "host-a", &sink), 1);
-    // The daemon stopped before the cursor was saved.
-    std::fs::remove_file(dir.path().join(CURSOR_FILE)).unwrap();
-    assert_eq!(export_pending(dir.path(), "host-a", &sink), 1);
-    let taken = sink.taken();
-    assert_eq!(taken[0], taken[1], "a replay reader can drop the duplicate");
-}
-
-#[test]
-fn a_full_queue_defers_and_the_next_pass_resumes_there() {
-    let dir = tempdir().unwrap();
-    run(dir.path(), "check-shutdown.sh", at(21, 9));
-    run(dir.path(), "validate-roles.sh", at(21, 10));
-    run(dir.path(), "check-onidle-status.sh", at(22, 9));
-
-    let tight = Sink::admitting(1);
-    assert_eq!(export_pending(dir.path(), "host-a", &tight), 1);
-    assert_eq!(tight.scripts(), ["check-shutdown.sh"]);
-
-    let roomy = Sink::unbounded();
-    assert_eq!(export_pending(dir.path(), "host-a", &roomy), 2);
-    assert_eq!(roomy.scripts(), ["validate-roles.sh", "check-onidle-status.sh"]);
-}
-
-#[test]
-fn lines_that_are_not_exportable_records_never_leave_the_host() {
-    let dir = tempdir().unwrap();
-    let good = run(dir.path(), "check-shutdown.sh", at(22, 9));
-    let mut foreign = good.clone();
-    foreign.script = "/home/someone/private.sh".into();
-    let mut free_text = good.clone();
-    free_text.invocation_id = "SENTINEL free text".into();
-    let path = dir.path().join("invocations-2026-12-22.jsonl");
-    let mut text = std::fs::read_to_string(&path).unwrap();
-    for line in [
-        serde_json::to_string(&foreign).unwrap(),
-        serde_json::to_string(&free_text).unwrap(),
-        "not json at all".to_string(),
-        String::new(),
-    ] {
-        text.push_str(&line);
-        text.push('\n');
-    }
-    std::fs::write(&path, text).unwrap();
-    let after = run(dir.path(), "validate-roles.sh", at(22, 10));
-
-    let sink = Sink::unbounded();
-    assert_eq!(export_pending(dir.path(), "host-a", &sink), 2);
-    let records: Vec<_> = sink.taken().into_iter().map(|e| e.record).collect();
-    assert_eq!(
-        records,
-        [
-            TelemetryRecord::ScriptInvocation(good),
-            TelemetryRecord::ScriptInvocation(after)
-        ]
-    );
-    assert_eq!(export_pending(dir.path(), "host-a", &sink), 0, "the bad lines are passed over");
-}
-
-#[test]
-fn a_line_still_being_written_waits_for_its_newline() {
-    let dir = tempdir().unwrap();
-    let record = ScriptInvocationRecord::new("check-shutdown.sh", at(22, 9)).unwrap();
-    let path = dir.path().join("invocations-2026-12-22.jsonl");
-    let line = serde_json::to_string(&record).unwrap();
-    let (head, tail) = line.split_at(line.len() / 2);
-    std::fs::write(&path, head).unwrap();
-
-    let sink = Sink::unbounded();
-    assert_eq!(export_pending(dir.path(), "host-a", &sink), 0);
-    std::fs::write(&path, format!("{head}{tail}\n")).unwrap();
-    assert_eq!(export_pending(dir.path(), "host-a", &sink), 1);
-    assert_eq!(sink.taken()[0].record, TelemetryRecord::ScriptInvocation(record));
-}
-
-#[test]
-fn a_replaced_day_file_is_read_from_its_start() {
-    let dir = tempdir().unwrap();
-    run(dir.path(), "check-shutdown.sh", at(22, 9));
-    run(dir.path(), "check-shutdown.sh", at(22, 10));
-    let sink = Sink::unbounded();
-    assert_eq!(export_pending(dir.path(), "host-a", &sink), 2);
-
-    let path = dir.path().join("invocations-2026-12-22.jsonl");
-    std::fs::remove_file(&path).unwrap();
-    let fresh = run(dir.path(), "validate-roles.sh", at(22, 11));
-    assert_eq!(export_pending(dir.path(), "host-a", &sink), 1);
-    assert_eq!(sink.taken()[2].record, TelemetryRecord::ScriptInvocation(fresh));
-}
-
-/// A journal the daemon cannot keep a cursor for would be re-offered whole on
-/// every pass. The cursor file is made a directory so the save fails for any
-/// user, root included.
-#[test]
-fn nothing_is_offered_when_the_cursor_cannot_be_saved() {
-    let dir = tempdir().unwrap();
-    run(dir.path(), "check-shutdown.sh", at(22, 9));
-    std::fs::create_dir(dir.path().join(CURSOR_FILE)).unwrap();
-    std::fs::write(dir.path().join(CURSOR_FILE).join("keep"), "").unwrap();
-
-    let sink = Sink::unbounded();
-    assert_eq!(export_pending(dir.path(), "host-a", &sink), 0);
-    assert_eq!(export_pending(dir.path(), "host-a", &sink), 0);
-    assert!(sink.taken().is_empty());
-}
-
-#[test]
-fn a_missing_or_empty_journal_exports_nothing_and_creates_nothing() {
-    let home = tempdir().unwrap();
-    let dir = home.path().join("script-invocations");
-    let sink = Sink::unbounded();
-    assert_eq!(export_pending(&dir, "host-a", &sink), 0);
-    assert!(!dir.exists(), "the export pass never creates the journal");
-
-    std::fs::create_dir(&dir).unwrap();
-    assert_eq!(export_pending(&dir, "host-a", &sink), 0);
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "and writes no cursor for nothing");
-}
-
-/// The unit-test build has no home fallback, so no test here (or in the
-/// backfill pass's own tests) can reach a developer's real journal.
-#[test]
-#[serial_test::serial]
-fn the_journal_directory_comes_from_the_environment_only_under_test() {
-    let saved = std::env::var_os(JOURNAL_DIR_ENV);
-    std::env::remove_var(JOURNAL_DIR_ENV);
-    assert_eq!(journal_dir(), None);
-    std::env::set_var(JOURNAL_DIR_ENV, "  ");
-    assert_eq!(journal_dir(), None, "blank counts as unset");
-    assert!(!recording_disabled());
-    std::env::set_var(JOURNAL_DIR_ENV, "/somewhere/else");
-    assert_eq!(journal_dir(), Some(PathBuf::from("/somewhere/else")));
-    assert!(!recording_disabled());
-    // `off` and `0` turn recording off: no directory, so no record, no list
-    // and no export.
+fn directory_override_and_recording_switch() {
     for off in ["off", "OFF", " off ", "0"] {
-        std::env::set_var(JOURNAL_DIR_ENV, off);
-        assert!(recording_disabled(), "{off:?} turns recording off");
-        assert_eq!(journal_dir(), None);
-        let sink = Sink::unbounded();
-        assert_eq!(export_host_journal(&sink), 0);
+        assert_eq!(journal_dir(Some(off)).unwrap(), None);
     }
-    // A directory that merely starts like the switch is a directory.
-    std::env::set_var(JOURNAL_DIR_ENV, "offsite");
-    assert_eq!(journal_dir(), Some(PathBuf::from("offsite")));
-    match saved {
-        Some(value) => std::env::set_var(JOURNAL_DIR_ENV, value),
-        None => std::env::remove_var(JOURNAL_DIR_ENV),
+    for path in ["/somewhere/else", "offsite"] {
+        assert_eq!(journal_dir(Some(path)).unwrap(), Some(PathBuf::from(path)));
     }
 }
 
-/// The daemon side, end to end: the collector's backfill pass (which runs only
-/// while export is enabled) offers this host's journal to a real export queue,
-/// once per pass however many workspace roots the daemon manages.
 #[tokio::test]
 #[serial_test::serial]
-async fn the_daemons_backfill_pass_exports_the_host_journal_once() {
-    use crate::observability::backfill::run_backfill_pass_all;
-    use crate::observability::queue::DurableQueue;
-    use std::sync::Arc;
+async fn backfill_leaves_operator_script_invocations_on_the_host() {
+    use crate::env_test_support::EnvGuard;
+    use crate::observability::{backfill::run_backfill_pass_all, queue::DurableQueue};
 
     let dir = tempdir().unwrap();
     let journal = dir.path().join("journal");
+    let _env = EnvGuard::set(JOURNAL_DIR_ENV, &journal);
     let record = run(&journal, "check-shutdown.sh", at(22, 9));
-    let primary = dir.path().join("primary");
-    let sibling = dir.path().join("sibling");
-    std::fs::create_dir_all(&primary).unwrap();
-    std::fs::create_dir_all(&sibling).unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
     let pool = crate::workspace_pool::WorkspacePool::new(
         Arc::new(crate::event_bus::EventBus::new()),
         tokio::runtime::Handle::current(),
     );
-    let registry = crate::sweep_registry::SweepRegistry::new(
-        crate::sweep_registry::SweepRegistryConfig::new(sibling.clone()),
-    );
-    pool.seed(sibling, Arc::new(Mutex::new(registry)));
     let queue = DurableQueue::open(dir.path().join("queue.jsonl"), 10);
 
-    let saved = std::env::var_os(JOURNAL_DIR_ENV);
-    std::env::set_var(JOURNAL_DIR_ENV, &journal);
-    let first = run_backfill_pass_all(&primary, &pool, &queue);
-    let second = run_backfill_pass_all(&primary, &pool, &queue);
-    // Recording switched off stops the export too.
-    run(&journal, "validate-roles.sh", at(22, 10));
-    std::env::set_var(JOURNAL_DIR_ENV, "off");
-    let while_off = run_backfill_pass_all(&primary, &pool, &queue);
-    match saved {
-        Some(value) => std::env::set_var(JOURNAL_DIR_ENV, value),
-        None => std::env::remove_var(JOURNAL_DIR_ENV),
-    }
-
-    assert_eq!(first, 1, "two roots, one host journal, one record");
-    assert_eq!(second, 0);
-    assert_eq!(while_off, 0);
-    let queued = queue.peek_batch(10);
-    assert_eq!(queued.len(), 1);
-    assert_eq!(queued[0].record, TelemetryRecord::ScriptInvocation(record));
-    assert_eq!(queued[0].host_id, crate::host_identity::host_identity());
+    assert_eq!(run_backfill_pass_all(&workspace, &pool, &queue), 0);
+    assert!(queue.peek_batch(10).is_empty());
+    assert_eq!(read_records(&journal, None), vec![record]);
 }
 
 /// The closed set and the shipped scripts name each other: every recorded

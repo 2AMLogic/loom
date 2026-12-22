@@ -36,14 +36,33 @@ spawns. No CLI, hook or script lets an attended or outside session emit
 telemetry about its own work. A consumer infers external operator work from an
 item that advances with no daemon span or record. See `operator-presence.md`.
 
-**One kind does not come from daemon work: `script.invocation` (#17622).** It
-is written when a person or a custom script runs one of four operator scripts
-by hand, through `loom-daemon script-invocation record`. It says that the
-script ran on a host at a time and nothing about the session that ran it: no
-item, repository, role, argument or output. The CLI writes a host-local file;
-only a daemon with export enabled sends it on. It is listed here so that the
-rule above is read with it in view, not as a general opening for CLI emitters.
-See [`script.invocation`](#scriptinvocation--one-run-of-a-no-caller-operator-script).
+### Host-local operator script journal
+
+Four shipped operator scripts record invocations in a journal on the machine
+where they run (#17622). They are `check-shutdown.sh`, `validate-roles.sh`,
+`verify-token-precedence.sh` and `check-onidle-status.sh`. The journal stays
+on that host even when observability export is enabled.
+
+To list one script's runs or count all four by name, run these commands on
+the host of interest. They work without a running daemon.
+
+```bash
+loom-daemon script-invocation list --script check-shutdown.sh
+loom-daemon script-invocation list --json | jq 'group_by(.script) | map({script: .[0].script, runs: length})'
+```
+
+The CLI appends a line to `~/.loom/script-invocations/invocations-<YYYY-MM-DD>.jsonl`
+for the current UTC day. Each line contains the shipped basename, start time,
+a random invocation ID and the recording build. The CLI creates the directory
+with mode `0700` and day files with mode `0600`. Set
+`LOOM_SCRIPT_INVOCATION_DIR` to use another directory, or set it to `off` or
+`0` to disable recording.
+
+Recording happens before argument parsing, so help requests and failed runs
+count as invocations. A zero count cannot establish non-use. Recording requires
+an updated script, a resolvable daemon with the recording command, and a
+writable journal with recording enabled. A day file stops accepting records
+at 256 KiB. Starting a new day file removes files older than 400 days.
 
 ## Envelope
 
@@ -5367,120 +5386,6 @@ Query (refusals by repo and host, and since when): in SigNoz Logs, filter
 attribute `loom.kind = write_scope.refused`,
 group by `loom.repo` and `host.id` (add `loom.write_scope.reason` to split by
 cause), and take `min(timestamp)` per group for "since when".
-
-
-### `script.invocation` — one run of a no-caller operator script
-
-One run of a shipped operator script that nothing in this repository calls
-(Issue #17622). Four scripts under `defaults/scripts/` are kept as
-operator-manual surfaces: `check-shutdown.sh`, `validate-roles.sh`,
-`verify-token-precedence.sh` and `check-onidle-status.sh`. Their names ship
-into consumer repos, so "no in-repo reference" cannot justify removing one,
-and earlier keep/remove decisions (#4826, #5277, #6651) had no usage data.
-This record is that data. It decides nothing by itself.
-
-Envelopes carry `schema_version: 12`. **OTLP-only**, severity `INFO`. The log
-record's time and the envelope's `emitted_at` are both the run's own start
-(`at`), not when the daemon read the journal, so a line offered twice is the
-same envelope with the same `loom.record_id`. The body is the record's JSON;
-the scalars ride as `loom.script.*` attributes
-(`SCRIPT_INVOCATION_LOG_ATTRIBUTE_KEYS`, kept by the collector's
-`transform/privacy` `keep_keys`, contract-tested). The host is `host.name` on
-the Resource.
-
-| Field | Type | Notes |
-|---|---|---|
-| `invocation_id` | string (UUID) | random, one per run (`loom.script.invocation_id`); two runs in the same instant stay two records, and the same journal line offered twice is one invocation |
-| `script` | string | the script's shipped basename, from the closed set above (`loom.script.name`). Each script passes its own name as a literal, so a renamed copy or a symlink still records under the shipped name |
-| `at` | RFC3339 | when the script started; the record time |
-| `loom` | object | the build of the `loom-daemon` that recorded the run (required) |
-
-**What the record leaves out.** No argument, environment value, working
-directory, repository, user, exit code or output. A name outside the closed
-set (`RECORDED_SCRIPTS` in
-`loom-daemon/src/telemetry/kinds/script_invocation.rs`) is refused when
-recording and dropped when exporting, so nothing else can be written into
-`script`. The scripts that run on every sweep are deliberately not in the set:
-their volume is orders of magnitude higher, and whether they can retire is
-`loom-tools` Phase 4's question (#12708).
-
-**How a run becomes a record.** Each of the four scripts calls
-`loom_record_script_invocation` (`defaults/scripts/lib/script-helper.sh`)
-before it can exit. The helper resolves an installed `loom-daemon`
-(`$LOOM_DAEMON_SELF_BIN`, `$LOOM_DAEMON_BIN`, `PATH`, then
-`${LOOM_DAEMON_BIN_DIR:-~/.local/bin}`; never a repo-local build) and runs
-`loom-daemon script-invocation record --script <basename>` in the foreground,
-discarding its output and exit code. That process appends one line to a
-host-local journal and makes no network call. The script's own stdout, stderr
-and exit code are the same whether the record was written, no daemon
-resolved, the daemon predates the subcommand, or the journal could not be
-written (`defaults/scripts/tests/test-script-invocation-record.sh`).
-
-**The journal.** `~/.loom/script-invocations/invocations-<YYYY-MM-DD>.jsonl`:
-one file per UTC day, one record per line, directory `0700`, files `0600`.
-`LOOM_SCRIPT_INVOCATION_DIR` moves it (the daemon must see the same value to
-export it), and `LOOM_SCRIPT_INVOCATION_DIR=off` (or `0`) turns recording off.
-The shell suites set `off` (`defaults/scripts/tests/lib/assert.sh`), so a test
-run is never counted as use. A day file stops taking lines at 256 KiB (about
-1,000 runs), so a script polled in a loop cannot fill the disk; the runs past
-that are not recorded. Day files older than 400 days are removed when a new
-day's file starts.
-
-**Export.** A running daemon with observability export enabled offers each
-journal line it has not offered before on its backfill pass (at start, then
-every five minutes), and keeps a byte offset per day file in
-`export-cursor.json` beside the journal. With export disabled (the default)
-that pass does not exist and nothing leaves the host: the journal is the only
-copy. Enabling export later sends the retained history, each run at its own
-time. Delivery is at-least-once, so count `invocation_id`, not rows.
-
-**List the runs of one script on one host.** Either form reads the journal;
-neither needs a running daemon.
-
-```bash
-loom-daemon script-invocation list --script check-shutdown.sh
-loom-daemon script-invocation list --json | jq 'group_by(.script) | map({script: .[0].script, runs: length})'
-cat ~/.loom/script-invocations/invocations-*.jsonl | jq -c 'select(.script == "check-shutdown.sh")'
-```
-
-**Count runs and distinct hosts across the fleet.** Against the telemetry
-reader (`loom-daemon telemetry-query`, see [observability](observability.md)):
-
-```bash
-loom-daemon telemetry-query --param days=90 --sql "
-SELECT attributes_string['loom.script.name'] AS script,
-       uniqExact(attributes_string['loom.script.invocation_id']) AS runs,
-       uniqExact(resources_string['host.name']) AS hosts,
-       fromUnixTimestamp64Nano(min(timestamp)) AS first_run,
-       fromUnixTimestamp64Nano(max(timestamp)) AS last_run
-FROM signoz_logs.distributed_logs_v2
-WHERE attributes_string['loom.kind'] = 'script.invocation'
-  AND timestamp >= toUnixTimestamp64Nano(now64() - toIntervalDay({days:UInt32}))
-GROUP BY script
-ORDER BY script"
-```
-
-Add `AND attributes_string['loom.script.name'] = 'check-shutdown.sh'` for one
-script, or group by `resources_string['host.name']` to see which hosts.
-
-**Coverage limit: a count of zero is not evidence that a script is unused.**
-A run is recorded only when all of these hold, and the query above sees it
-only when the last one does too:
-
-- the copy that ran is an installed copy new enough to carry the call (a
-  consumer repo that has not resynced since #17622 records nothing);
-- an installed `loom-daemon` new enough to have `script-invocation` resolves
-  on that host. `check-shutdown.sh` and `validate-roles.sh` are kept working
-  on hosts with no daemon at all, and those are exactly the runs this cannot
-  see;
-- recording is not turned off, the journal directory is writable, and the day
-  file is under its size limit;
-- for the fleet query: a daemon on that host runs with export enabled and
-  shares the journal directory, and the run is inside the sink's retention.
-
-So a non-zero count shows use. A zero shows only that no instrumented,
-exporting host ran the script in the window. Exempt from the export-silence
-watch (`kind_silence.rs`): a host where nobody runs these scripts emits none.
 
 
 ## Persistence & read surface (`sweep.outcome`, Issue #4704)

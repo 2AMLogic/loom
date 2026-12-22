@@ -285,17 +285,14 @@ pub fn run_backfill_pass_all(
             roots.push(root);
         }
     }
-    let per_root: usize = roots
+    roots
         .iter()
         .map(|root| {
             run_backfill_pass(root, queue)
                 + super::lifecycle::backfill(root, queue)
                 + crate::telemetry::kinds::issue_estimate::completion::backfill(root, queue)
         })
-        .sum();
-    // Host-level, so once per pass and not per root (#17622): the usage
-    // journal the recorded operator scripts append to.
-    per_root + crate::script_invocation::export_host_journal(queue)
+        .sum()
 }
 
 #[cfg(test)]

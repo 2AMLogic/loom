@@ -1612,7 +1612,6 @@ Guards: `kind_producer.rs` fails when a kind loses its last producer; `kind_expo
 | `eta.stage_occupancy` | observability/stage_occupancy.rs | daemon | logs |  |
 | `eta.stage_entry` | observability/stage_entry_fact.rs | daemon | logs |  |
 | `step.stderr` | sweep_registry/step_spawn/failure_facts.rs | daemon | logs | Bounded (2,000 B), producer-redacted diagnostic stderr tail of a failed step, joined to its `loom.sweep` span (#16734). |
-| `script.invocation` | script_invocation.rs | CLI | logs | One run of one of four no-caller operator scripts (#17622): basename, start time, per-run id. Recorded by `loom-daemon script-invocation record` into a host-local journal; the daemon's backfill pass exports it. The one kind that is not daemon work: see [telemetry-schema](telemetry-schema.md#scope-daemon-work-only-12536). |
 
 
 ## 4. The backend: deploy your own Cloudflare Worker

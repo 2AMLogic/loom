@@ -270,7 +270,8 @@ loom_locate_installed_daemon_bin() {
         printf '%s\n' "$candidate"
         return 0
     fi
-    candidate="${LOOM_DAEMON_BIN_DIR:-${HOME:-}/.local/bin}/loom-daemon"
+    [[ -n "${LOOM_DAEMON_BIN_DIR:-}" || -n "${HOME:-}" ]] || return 1
+    candidate="${LOOM_DAEMON_BIN_DIR:-$HOME/.local/bin}/loom-daemon"
     [[ -x "$candidate" ]] || return 1
     printf '%s\n' "$candidate"
 }

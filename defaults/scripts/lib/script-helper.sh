@@ -185,7 +185,7 @@ loom_exec_script_helper() {
 # them calls this once, before it can exit, and `loom-daemon script-invocation
 # record` appends one line to a host-local journal (the Rust side,
 # loom-daemon/src/script_invocation.rs, owns the record: its fields, its
-# closed set of script names, where it is stored and how it is exported).
+# closed set of script names and where it is stored).
 #
 # This function only reaches the daemon, and it is built so the calling script
 # cannot tell whether it did:
