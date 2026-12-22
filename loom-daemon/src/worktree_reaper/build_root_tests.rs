@@ -153,7 +153,7 @@ fn unsafe_roots_are_kept_with_an_explicit_reason() {
     let why = reasons(&report);
     assert!(why[".loom-target"].contains("symlinked"), "{why:?}");
     assert!(why["vendored-target"].contains("git tracks"), "{why:?}");
-    assert!(outside.join("debug/deps/libx-1.rmeta").exists(), "symlink target untouched");
+    assert!(outside.join("debug/deps/libx-1.rlib").exists(), "symlink target untouched");
 
     // A root owned by another uid is kept (simulated via the euid probe).
     let mut report = ReclaimReport::default();

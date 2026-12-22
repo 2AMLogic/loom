@@ -421,27 +421,27 @@ Two paths reclaim inside a seat volume, with different rules (#14483 vs
   no shape above matched. The same pass now takes them, each past the same
   `maxAgeHours` floor and under the same idle-seat precondition:
   - **Cargo build trees inside worktrees.** In every in-volume, unlocked
-    worktree it enumerates — kept or about to be reaped — a directory
-    cargo marked is removed while the worktree, its checkout and every
-    tracked or untracked user file stay. The proof is the one the
-    `pr-<N>` reaper uses (#11193): the marker (`CACHEDIR.TAG` or
-    `.rustc_info.json`) must be a regular file with Cargo-specific content.
-    A cache tag needs both the shared signature and Cargo's creator line.
-    A populated `doc/`, a compiler-format archive, a populated build-script
-    `out/`, or a nonempty tool directory such as `package/` keeps the tree
-    and its enclosing checkout, even when Git ignores it. A rustdoc page
-    can contain unpublished edits, and an archive can hold arbitrary files.
-    A target-triple directory requires its own verified Cargo cache tag or a
-    Cargo profile. Git must resolve the listed checkout, its administration
-    directory and its backlink to the same registration. Its index must be
-    readable, and both that index and `HEAD` must show no tracked paths
-    under the directory. Discovery stops at nested Git repositories,
-    including submodules. The newest mtime beneath the tree must be past
-    the age floor.
-    One `reaper.removal` span,
+    worktree it enumerates — kept or about to be reaped — a directory cargo
+    marked loses the folders cargo generates: `.fingerprint`, `build`, `deps`
+    and `incremental` under `debug` and `release`, at its root and in a
+    target-triple directory carrying its own Cargo cache tag. Everything else
+    in the tree stays, along with the worktree: agents keep handbacks, reviews
+    and probes in `target/`. A file someone put **inside** one of those four
+    folders goes with it (operator, 2026-12-22): every real build has archives
+    and build-script output there that cannot be told from user work.
+    The marker (`CACHEDIR.TAG` or `.rustc_info.json`) must be a regular file
+    with Cargo-specific content; a cache tag needs both the shared signature
+    and Cargo's creator line. Git must resolve the listed checkout, its
+    administration directory and its backlink to the same registration. Its
+    index must be readable, and both that index and `HEAD` must show no
+    tracked paths under the directory. Discovery stops at nested Git
+    repositories, including submodules, and a generated folder holding Git
+    metadata stays. The newest mtime anywhere beneath the tree must be past
+    the age floor, so one recent note keeps all of it.
+    One `reaper.removal` span per tree,
     `kind = "build-tree"`, path `repo/.loom/worktrees/pr-<N>/target`. An
-    untracked `target/` that was the only thing keeping an otherwise clean,
-    merged checkout pinned no longer does once it is idle.
+    untracked `target/` still pins an otherwise clean, merged checkout; an
+    ignored one goes with it, as before.
   - **`pytest-of-<user>` trees** under `cache/`, `work/` and the container's
     `/tmp` (up to three levels down, so a step's `mktemp` scratch is
     covered); `kind = "pytest"`. The root needs numbered `pytest-<n>` runs

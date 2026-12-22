@@ -21,8 +21,8 @@
 //!    directory with a Cargo cache tag or profile and only Cargo output.
 //!    Anything else — a `.rs` file, a `src/`, a symlink, a stray note —
 //!    fails the proof and the directory is kept as user work. The proof
-//!    checks files inside profiles and preserves populated rustdoc output,
-//!    which can include edited or copied pages.
+//!    stops at cargo-owned namespaces such as `deps/`, `build/`,
+//!    `.fingerprint/` and `incremental/`.
 //!
 //! Neither answer authorizes removing a worktree by itself. The `pr-<N>`
 //! classifier uses [`has_untracked_user_work`] only to stop proven build
@@ -31,15 +31,13 @@
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, DirEntry};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::{is_build_tree_marker, BUILD_TREE_MARKERS};
-
-#[path = "build_tree_contents.rs"]
-mod contents;
 
 /// Deepest build root discovery reports: `.loom/target-doctor-1` is depth 2.
 const DISCOVERY_MAX_DEPTH: usize = 3;
@@ -54,9 +52,18 @@ const DISCOVERY_SKIP: &[&str] = &[".git", "node_modules", ".venv"];
 const CACHE_TAG: &str = "CACHEDIR.TAG";
 const RUSTDOC_FINGERPRINT: &str = ".rustdoc_fingerprint.json";
 
-/// Output namespaces Cargo or a subcommand can populate at a target root.
-/// A populated namespace can hold user files (including edited rustdoc pages).
-const TOOL_DIRS: &[&str] = &[
+/// Regular files cargo writes at a target root.
+const ROOT_FILES: &[&str] = &[
+    CACHE_TAG,
+    ".rustc_info.json",
+    RUSTDOC_FINGERPRINT,
+    ".future-incompat-report.json",
+    ".cargo-lock",
+    ".package-cache",
+];
+
+/// Output directories cargo (or a cargo subcommand) owns at a target root.
+const OPAQUE_ROOT_DIRS: &[&str] = &[
     "doc",
     "package",
     "tmp",
@@ -172,55 +179,46 @@ pub fn discover_build_roots(worktree: &Path) -> Vec<BuildRoot> {
     found
 }
 
-/// A profile needs Cargo's fingerprint directory. Every file below it must
-/// also be recognizable compiler output or Cargo metadata.
-fn is_profile_dir(dir: &Path) -> bool {
-    if !fs::symlink_metadata(dir.join(".fingerprint")).is_ok_and(|meta| meta.is_dir()) {
-        return false;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
+fn is_executable_file(entry: &DirEntry) -> bool {
+    entry
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// One entry of a profile directory: cargo's own subdirectories, its lock
+/// files, uplifted artifacts by extension, an executable binary, or a
+/// `.dSYM` bundle (a symlink into `deps/` on macOS).
+fn profile_entry_ok(entry: &DirEntry) -> bool {
+    let name = entry.file_name().to_string_lossy().into_owned();
+    let Ok(file_type) = entry.file_type() else {
         return false;
     };
-    for entry in entries {
-        let Ok(entry) = entry else { return false };
-        let Ok(ty) = entry.file_type() else {
-            return false;
-        };
-        if ty.is_dir()
-            && !entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| PROFILE_SUBDIRS.contains(&name))
-        {
-            return false;
-        }
+    if file_type.is_symlink() {
+        return name.ends_with(".dSYM");
     }
-    contents::files_match(dir, contents::profile_file)
-}
-
-fn metadata_field(dir: &Path, name: &str, field: &str) -> bool {
-    let path = dir.join(name);
-    fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
-        && fs::read(path).is_ok_and(|bytes| {
-            serde_json::from_slice::<serde_json::Value>(&bytes)
-                .is_ok_and(|object| object.get(field).is_some())
-        })
-}
-
-fn root_file(dir: &Path, name: &str) -> bool {
-    match name {
-        CACHE_TAG | ".rustc_info.json" => is_regular_marker(dir, name),
-        RUSTDOC_FINGERPRINT => metadata_field(dir, name, "rustc_vv"),
-        ".future-incompat-report.json" => metadata_field(dir, name, "reports"),
-        ".cargo-lock" | ".package-cache" => {
-            fs::metadata(dir.join(name)).is_ok_and(|m| m.len() == 0)
-        }
-        _ => false,
+    if file_type.is_dir() {
+        return PROFILE_SUBDIRS.contains(&name.as_str()) || name.ends_with(".dSYM");
+    }
+    if !file_type.is_file() {
+        return false;
+    }
+    if PROFILE_FILES.contains(&name.as_str()) {
+        return true;
+    }
+    match Path::new(&name).extension().and_then(|e| e.to_str()) {
+        Some(ext) => PROFILE_FILE_EXTS.contains(&ext),
+        None => is_executable_file(entry),
     }
 }
 
-fn empty_dir(path: &Path) -> bool {
-    fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
+/// A cargo profile directory: a real `.fingerprint/` and nothing but
+/// profile-shaped entries.
+fn is_profile_dir(dir: &Path) -> bool {
+    if !fs::symlink_metadata(dir.join(".fingerprint")).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    fs::read_dir(dir)
+        .is_ok_and(|mut entries| entries.all(|e| e.is_ok_and(|e| profile_entry_ok(&e))))
 }
 
 /// A target-triple directory can include profiles, docs and Cargo metadata.
@@ -239,14 +237,60 @@ fn is_triple_dir(dir: &Path) -> bool {
         };
         has_cargo_output |= match entry.file_name().to_str() {
             Some(CACHE_TAG) if is_regular_marker(dir, CACHE_TAG) => true,
-            Some(RUSTDOC_FINGERPRINT) if root_file(dir, RUSTDOC_FINGERPRINT) => false,
-            Some("doc") if file_type.is_dir() && empty_dir(&entry.path()) => false,
+            Some(RUSTDOC_FINGERPRINT) if file_type.is_file() => false,
+            Some("doc") if file_type.is_dir() => false,
             Some(CACHE_TAG | RUSTDOC_FINGERPRINT | "doc") => return false,
             _ if file_type.is_dir() && is_profile_dir(&entry.path()) => true,
             _ => return false,
         };
     }
     has_cargo_output
+}
+
+/// The profile directories whose generated folders [`generated_dirs`] names.
+const GENERATED_PROFILES: [&str; 2] = ["debug", "release"];
+
+/// The folders of a profile directory that hold only what cargo and its
+/// build scripts generate. `.fingerprint` comes first: without it cargo
+/// rebuilds, whatever else an interrupted removal left behind.
+const GENERATED_SUBDIRS: [&str; 4] = [".fingerprint", "build", "deps", "incremental"];
+
+/// The generated folders of the cargo build root `root`: `.fingerprint`,
+/// `build`, `deps` and `incremental` under `debug` and `release`, at the root
+/// and in each child cargo marked as a target directory of its own (a
+/// target-triple directory). Every component is a real directory, never a
+/// symlink. The caller has verified the root's own marker.
+///
+/// Unlike [`prove_build_tree`] this says nothing about the rest of the root:
+/// agents keep notes, logs and whole checkouts beside these folders, and a
+/// caller that removes only what is named here leaves all of that in place.
+#[must_use]
+pub fn generated_dirs(root: &Path) -> Vec<PathBuf> {
+    let real_dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    let mut targets = vec![root.to_path_buf()];
+    if let Ok(entries) = fs::read_dir(root) {
+        let mut marked: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| real_dir(path) && has_regular_marker(path))
+            .collect();
+        marked.sort();
+        targets.extend(marked);
+    }
+    let mut found = Vec::new();
+    for profile in targets
+        .iter()
+        .flat_map(|target| GENERATED_PROFILES.map(|name| target.join(name)))
+        .filter(|profile| real_dir(profile))
+    {
+        found.extend(
+            GENERATED_SUBDIRS
+                .iter()
+                .map(|name| profile.join(name))
+                .filter(|dir| real_dir(dir)),
+        );
+    }
+    found
 }
 
 /// Prove that `dir` is nothing but a cargo build tree, or say why not.
@@ -279,13 +323,12 @@ pub fn prove_build_tree(dir: &Path) -> Result<(), String> {
         let ok = if file_type.is_symlink() {
             false
         } else if file_type.is_file() {
-            root_file(dir, &name)
+            ROOT_FILES.contains(&name.as_str())
         } else if file_type.is_dir() {
             let path = entry.path();
-            match name.as_str() {
-                tool if TOOL_DIRS.contains(&tool) => empty_dir(&path),
-                _ => is_profile_dir(&path) || is_triple_dir(&path),
-            }
+            OPAQUE_ROOT_DIRS.contains(&name.as_str())
+                || is_profile_dir(&path)
+                || is_triple_dir(&path)
         } else {
             false
         };

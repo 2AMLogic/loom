@@ -25,8 +25,10 @@
 //! - **Reproducible build and test caches** (#17445): in every in-volume,
 //!   unlocked worktree the pass enumerates, a content-verified cargo build
 //!   tree ([`crate::generated_artifact::build_tree`]) whose newest
-//!   file is past the scratch floor is removed while the worktree, its
-//!   checkout and every user file stay; `pytest-of-<user>/` trees under
+//!   file is past the scratch floor loses the folders cargo generates
+//!   (`.fingerprint`, `build`, `deps` and `incremental` under `debug` and
+//!   `release`), while the worktree, its checkout and everything else in the
+//!   tree stay; `pytest-of-<user>/` trees under
 //!   `cache/`, `work/` and the container's `/tmp` go the same way, nested
 //!   fixture `.git` directories included; and with `uv` and `cache/uv`
 //!   present, `uv cache prune` runs once per pass. Each is its own removal
@@ -191,7 +193,7 @@ use super::super::docker_cli;
 use super::{bail, docker, forge_auth, repository, AccountBusy, Config, Context, Result};
 use crate::fs_util::git_metadata_absent;
 use crate::generated_artifact::build_tree::{
-    discover_build_roots, prove_build_tree, tracks_files_under,
+    discover_build_roots, generated_dirs, tracks_files_under,
 };
 use crate::proc_exec::run_bounded;
 use crate::step_role::StepRole;
@@ -409,8 +411,8 @@ pub struct SeatReclaimOutcome {
     /// pass enumerated (#17445).
     #[serde(default)]
     pub build_trees_scanned: usize,
-    /// Idle cargo build trees removed from those worktrees, which stay
-    /// (#17445).
+    /// Idle cargo build trees whose generated folders were removed; the
+    /// worktree and the rest of the tree stay (#17445).
     #[serde(default)]
     pub build_trees_removed: usize,
     /// Bytes freed by build-tree removals alone (#17445).
@@ -982,16 +984,29 @@ fn reclaim_idle_entry(
     now: DateTime<Utc>,
     outcome: &mut SeatReclaimOutcome,
 ) {
-    let Some(bytes) = removal_bytes(path, |entry, meta| {
-        let Ok(modified) = meta.modified() else {
-            return false;
-        };
+    if let Some(bytes) = remove_idle(path, kind, max_age_secs, now) {
+        record_removal(root, path, kind, bytes, outcome);
+    }
+}
+
+fn past_age_floor(meta: &std::fs::Metadata, max_age_secs: i64, now: DateTime<Utc>) -> bool {
+    meta.modified().is_ok_and(|modified| {
         let age = (now - DateTime::<Utc>::from(modified)).num_seconds();
         crate::scratch_reclaim::is_reclaimable_age(age, max_age_secs)
-            && (!meta.is_dir() || scratch_git_safe(entry, kind))
-    }) else {
-        return;
-    };
+    })
+}
+
+/// Remove `path` when everything in it is idle and safe to discard, and
+/// return the bytes that freed. `None` when it stays.
+fn remove_idle(
+    path: &Path,
+    kind: ScratchKind,
+    max_age_secs: i64,
+    now: DateTime<Utc>,
+) -> Option<u64> {
+    let bytes = removal_bytes(path, |entry, meta| {
+        past_age_floor(meta, max_age_secs, now) && (!meta.is_dir() || scratch_git_safe(entry, kind))
+    })?;
     let result = if path.is_dir() {
         std::fs::remove_dir_all(path)
     } else {
@@ -999,8 +1014,18 @@ fn reclaim_idle_entry(
     };
     if let Err(error) = result {
         log::debug!("seat_reclaim: could not remove {}: {error}", path.display());
-        return;
+        return None;
     }
+    Some(bytes)
+}
+
+fn record_removal(
+    root: &Path,
+    path: &Path,
+    kind: ScratchKind,
+    bytes: u64,
+    outcome: &mut SeatReclaimOutcome,
+) {
     let on_volume = path.starts_with(root);
     if on_volume {
         outcome.bytes += bytes;
@@ -1114,17 +1139,22 @@ fn reap_pytest_trees(
     }
 }
 
-/// Reap the idle cargo build trees inside one in-volume, unlocked worktree
+/// Free the idle cargo build trees inside one in-volume, unlocked worktree
 /// (#17445). A worktree the pass preserves — detached, unmerged, open PR,
 /// dirty — keeps its `target/` forever otherwise, and a multi-GiB one is
-/// most of what filled a seat. A tree goes only when it is found by
-/// content ([`discover_build_roots`]), proven to hold nothing but cargo's
-/// layout ([`prove_build_tree`]: mixed content is user work), has no files
-/// tracked in either the index or HEAD, and is idle by its newest file. A
-/// worktree about to be removed whole is swept first too, so its record
-/// never counts the same bytes. Returns why the enclosing worktree must be
-/// kept: a tree is ambiguous, or the budget ran out before every tree was
-/// checked, so one of the rest may be.
+/// most of what filled a seat.
+///
+/// Only the folders cargo generates go ([`generated_dirs`]). Agents keep
+/// handbacks, reviews and probes elsewhere in `target/`, and those stay with
+/// the uplifted binaries. What a person puts inside a generated folder is
+/// not looked for: every real build has archives and build-script output
+/// there that no check can tell from user work, so a proof over the contents
+/// kept nearly every tree on a fleet host (operator, 2026-12-22).
+///
+/// The root must be found by content ([`discover_build_roots`]), have no
+/// files tracked in either the index or HEAD, and be idle by its newest
+/// entry anywhere, not only in the folders that go. A folder holding Git
+/// metadata stays.
 fn reap_build_trees(
     root: &Path,
     worktree: &Path,
@@ -1132,27 +1162,38 @@ fn reap_build_trees(
     now: DateTime<Utc>,
     budget: &Budget,
     outcome: &mut SeatReclaimOutcome,
-) -> Option<&'static str> {
-    let mut mixed_or_unverified = false;
+) {
     for build_root in discover_build_roots(worktree) {
         if build_root.symlink {
             continue;
         }
         if budget.exhausted() {
             outcome.budget_exhausted = true;
-            return Some("maintenance budget spent before its build trees were checked");
+            return;
         }
         outcome.build_trees_scanned += 1;
         let path = worktree.join(&build_root.rel);
-        if prove_build_tree(&path).is_err()
+        let dirs = generated_dirs(&path);
+        if dirs.is_empty()
             || tracks_files_under(worktree, &build_root.rel) != Some(false)
+            || removal_bytes(&path, |_, meta| past_age_floor(meta, max_age_secs, now)).is_none()
         {
-            mixed_or_unverified = true;
             continue;
         }
-        reclaim_idle_entry(root, &path, ScratchKind::BuildTree, max_age_secs, now, outcome);
+        let mut freed = None;
+        for dir in dirs {
+            if budget.exhausted() {
+                outcome.budget_exhausted = true;
+                break;
+            }
+            if let Some(bytes) = remove_idle(&dir, ScratchKind::BuildTree, max_age_secs, now) {
+                freed = Some(freed.unwrap_or(0) + bytes);
+            }
+        }
+        if let Some(bytes) = freed {
+            record_removal(root, &path, ScratchKind::BuildTree, bytes, outcome);
+        }
     }
-    mixed_or_unverified.then_some("mixed or unverified Cargo build tree")
 }
 
 /// Prune the seat's uv cache (#17445). Only when `cache/uv` is a real
@@ -1708,13 +1749,9 @@ fn inspect_entry(
         preserve(outcome, id, "contains a registered worktree");
         return Ok(false);
     }
-    // An ambiguous build tree also keeps its enclosing checkout. Git's
-    // normal status check omits ignored files.
-    if let Some(reason) = reap_build_trees(root, canonical, args.max_age_secs, now, budget, outcome)
-    {
-        preserve(outcome, id, reason);
-        return Ok(false);
-    }
+    // Before the merged gates, so a checkout they preserve is freed too. A
+    // checkout they remove goes whole, as it did before this step existed.
+    reap_build_trees(root, canonical, args.max_age_secs, now, budget, outcome);
     let branch = repository::current_branch(path)?;
     if crate::primary_checkout_reaper::in_special_git_state(path) {
         preserve(outcome, id, "Git operation in progress");
@@ -5783,15 +5820,28 @@ mod tests {
         path
     }
 
-    /// Run a dependency-free Cargo command in a disposable checkout. The
-    /// target is separate from the test runner's Cargo build.
+    /// Run a Cargo command in a disposable checkout, on a crate with a
+    /// dependency and a build script, so the target holds what every real one
+    /// does: an `.rlib` and build-script output. The target is separate from
+    /// the test runner's Cargo build.
     fn cargo_fixture(checkout: &Path, verb: &str) -> PathBuf {
         let target = checkout.join("target");
         build_file(
             &checkout.join("Cargo.toml"),
-            b"[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            b"[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+              [dependencies]\nhelper = { path = \"helper\" }\n[workspace]\n",
         );
-        build_file(&checkout.join("src/main.rs"), b"fn main() {}\n");
+        build_file(&checkout.join("src/main.rs"), b"fn main() { helper::f() }\n");
+        build_file(
+            &checkout.join("build.rs"),
+            b"fn main() { let out = std::env::var(\"OUT_DIR\").unwrap();\n\
+              std::fs::write(out + \"/generated.rs\", \"// generated\").unwrap(); }\n",
+        );
+        build_file(
+            &checkout.join("helper/Cargo.toml"),
+            b"[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        build_file(&checkout.join("helper/src/lib.rs"), b"pub fn f() {}\n");
         let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
             .current_dir(checkout)
             .arg(verb)
@@ -5825,7 +5875,7 @@ mod tests {
         .unwrap();
         assert!(outcome.inspection_error.is_none(), "{outcome:?}");
         assert_eq!(outcome.build_trees_scanned, 1);
-        assert!(outcome.removed.is_empty(), "{outcome:?}");
+        assert!(docs.join("index.html").is_file(), "{outcome:?}");
         assert_eq!(std::fs::read(review).unwrap(), contents);
     }
 
@@ -5850,6 +5900,19 @@ mod tests {
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         std::fs::remove_file(data).unwrap();
         let contents = std::fs::read(&archive).unwrap();
+        let handback = target.join("doctor-handback.md");
+        std::fs::write(&handback, b"unpublished").unwrap();
+        for built in [&target, &control_target] {
+            let deps: Vec<_> = std::fs::read_dir(built.join("debug/deps"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            assert!(
+                deps.iter()
+                    .any(|path| path.extension().is_some_and(|ext| ext == "rlib")),
+                "a real build has an .rlib: {deps:?}"
+            );
+        }
 
         let outcome = pass(
             &volume.root,
@@ -5860,15 +5923,20 @@ mod tests {
         .unwrap();
         assert!(outcome.inspection_error.is_none(), "{outcome:?}");
         assert_eq!(outcome.build_trees_scanned, 2);
-        assert_eq!(outcome.build_trees_removed, 1, "{outcome:?}");
-        assert!(!control_target.exists());
+        assert_eq!(outcome.build_trees_removed, 2, "{outcome:?}");
+        for built in [&target, &control_target] {
+            for name in [".fingerprint", "build", "deps", "incremental"] {
+                assert!(!built.join("debug").join(name).exists(), "{name}: {outcome:?}");
+            }
+        }
         assert!(control.join("fixture").is_file());
         assert_eq!(std::fs::read(archive).unwrap(), contents);
+        assert_eq!(std::fs::read(handback).unwrap(), b"unpublished");
     }
 
     /// #17445: a worktree the pass preserves — here a detached `pr-<N>`
-    /// checkout — keeps its checkout and every user file while its idle,
-    /// content-verified `target/` goes, recorded under its own kind.
+    /// checkout — keeps its checkout and every user file while the generated
+    /// folders of its idle, content-verified `target/` go, recorded once.
     #[test]
     fn a_preserved_worktree_keeps_its_checkout_and_loses_its_idle_build_tree() {
         let _fork = super::super::tests::fork_guard();
@@ -5888,7 +5956,13 @@ mod tests {
         let outcome =
             pass(&volume.root, &args(24 * 3600, 3600), &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
 
-        assert!(!pr.join("target").exists(), "the idle target is reaped");
+        for gone in ["debug", "x86_64-unknown-linux-gnu/release"] {
+            for name in [".fingerprint", "build", "deps", "incremental"] {
+                assert!(!pr.join("target").join(gone).join(name).exists(), "{gone}/{name}");
+            }
+        }
+        assert!(pr.join("target/debug/x").is_file(), "the built binary stays");
+        assert!(pr.join("target/doc/x/index.html").is_file(), "docs stay");
         assert!(pr.join("fixture").is_file(), "the checkout stays");
         assert!(pr.join("notes.md").is_file(), "a user's untracked file stays");
         assert_eq!(outcome.build_trees_scanned, 1);
@@ -5910,12 +5984,11 @@ mod tests {
         assert!(reasons.contains("detached HEAD (unnamed work)"), "{reasons}");
     }
 
-    /// A build tree goes only on proof: a bare or fake `CACHEDIR.TAG` is
-    /// not a build tree, one holding a hand-written file is mixed content,
-    /// one git tracks is not ours to delete, a fresh one is in use, and a
-    /// symlink to one is never followed.
+    /// A build tree is touched only when cargo marked it, git tracks none of
+    /// it and all of it is idle; a symlink to one is never followed. Files
+    /// beside the generated folders stay, a nested repository included.
     #[test]
-    fn build_trees_are_reaped_only_when_proven_untracked_and_idle() {
+    fn build_trees_are_reaped_only_when_marked_untracked_and_idle() {
         let _fork = super::super::tests::fork_guard();
         let volume = Volume::new();
         let pr = detached_pr(&volume, "pr-10");
@@ -5942,6 +6015,11 @@ mod tests {
         raw_git(&docs, &["add", "index.html"]);
         let fresh = pr.join("target-fresh");
         cargo_tree(&fresh);
+        // One recent note anywhere in the tree means someone is using it.
+        let noted = pr.join("target-noted");
+        cargo_tree(&noted);
+        age_tree(&noted, now - Duration::hours(48));
+        build_file(&noted.join("review-31.md"), b"in progress");
         let elsewhere = volume._temp.path().join("elsewhere-target");
         cargo_tree(&elsewhere);
         std::os::unix::fs::symlink(&elsewhere, pr.join("target-link")).unwrap();
@@ -5968,11 +6046,19 @@ mod tests {
             .file_type()
             .is_symlink());
         assert!(docs.join("index.html").is_file());
+        assert!(docs.join(".git").is_dir());
         assert_eq!(std::fs::read(field_notes).unwrap(), b"unpublished notes");
-        assert_eq!(outcome.build_trees_scanned, 5, "the fake target has no valid marker");
-        assert_eq!(outcome.build_trees_removed, 0);
-        assert!(outcome.removed.is_empty(), "{:?}", outcome.removed);
-        assert_eq!(outcome.bytes, 0);
+        assert!(mixed.join("notes.rs").is_file());
+        for dir in [&tracked, &fresh, &noted, &elsewhere] {
+            assert!(dir.join("debug/deps").is_dir(), "{} must be whole", dir.display());
+        }
+        for dir in [&mixed, &mixed_docs, &embedded] {
+            assert!(!dir.join("debug/deps").exists(), "{} must be freed", dir.display());
+        }
+        assert_eq!(outcome.build_trees_scanned, 6, "the fake target has no valid marker");
+        assert_eq!(outcome.build_trees_removed, 3);
+        assert_eq!(outcome.removed.len(), 3, "{:?}", outcome.removed);
+        assert_eq!(outcome.bytes, outcome.build_tree_bytes);
     }
 
     #[test]
@@ -6089,7 +6175,7 @@ mod tests {
         let outcome =
             pass(&volume.root, &args(24 * 3600, 3600), &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
         assert_eq!(outcome.build_trees_scanned, 1, "only the Cargo-marked root qualifies");
-        assert_eq!(outcome.build_trees_removed, 0);
+        assert_eq!(outcome.build_trees_removed, 1);
         for path in [&reference, &foreign_triple] {
             assert_eq!(
                 std::fs::read(path.join("doc/field-notes.md")).unwrap(),
@@ -6098,8 +6184,10 @@ mod tests {
         }
     }
 
+    /// Everything in `target/` outside the generated folders stays. Inside
+    /// them nothing is looked for, which the operator accepted (2026-12-22).
     #[test]
-    fn mixed_cargo_output_preserves_unpublished_files_in_each_namespace() {
+    fn unpublished_files_outside_the_generated_folders_are_preserved() {
         let _fork = super::super::tests::fork_guard();
         let volume = Volume::new();
         let pr = detached_pr(&volume, "pr-11");
@@ -6114,10 +6202,11 @@ mod tests {
             "nextest/report.md",
             "criterion/notes.txt",
             "llvm-cov-target/src/lib.rs",
-            "debug/build/x-1/out/handwritten.rs",
-            "debug/deps/field-notes.md",
-            "debug/incremental/field-notes.md",
-            "debug/.fingerprint/x-1/field-notes.md",
+            "doctor-handback.md",
+            "review-base/debug/deps/notes.md",
+            "debug/field-notes.md",
+            "debug/examples/field-notes.md",
+            "debug/libbench_2026.a",
         ];
         for (i, file) in files.iter().enumerate() {
             let target = pr.join(format!("target-{i}"));
@@ -6147,6 +6236,26 @@ mod tests {
                 "{file}: {outcome:?}"
             );
         }
+        assert_eq!(outcome.build_trees_removed, files.len(), "{outcome:?}");
+    }
+
+    /// A folder holding a repository or a linked checkout is not generated.
+    #[test]
+    fn a_generated_folder_with_git_metadata_stays() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let pr = detached_pr(&volume, "pr-12");
+        let target = pr.join("target");
+        cargo_tree(&target);
+        let nested = target.join("debug/deps/draft");
+        build_file(&nested.join("notes.md"), b"unpublished");
+        raw_git(&nested, &["init", "-q", "-b", "main"]);
+        let now = Utc::now();
+        age_tree(&target, now - Duration::hours(48));
+        let outcome =
+            pass(&volume.root, &args(24 * 3600, 3600), &|_, _, _, _| PrAtHead::NoPr, now).unwrap();
+        assert_eq!(std::fs::read(nested.join("notes.md")).unwrap(), b"unpublished");
+        assert!(!target.join("debug/incremental").exists(), "{outcome:?}");
     }
 
     #[test]
@@ -6186,32 +6295,6 @@ mod tests {
                 "{name}: {outcome:?}"
             );
         }
-    }
-
-    #[test]
-    fn ignored_mixed_output_also_protects_a_merged_checkout() {
-        let _fork = super::super::tests::fork_guard();
-        let volume = Volume::new();
-        let pr = volume.worktree("issue-44", false);
-        build_file(&pr.join(".gitignore"), b"/target/\n");
-        raw_git(&pr, &["add", ".gitignore"]);
-        raw_git(&pr, &["commit", "-m", "ignore build output"]);
-        raw_git(&pr, &["push", volume.remote.to_str().unwrap(), "HEAD"]);
-        raw_git(&pr, &["fetch", "origin"]);
-        let target = pr.join("target");
-        cargo_tree(&target);
-        let notes = target.join("doc/notes.md");
-        build_file(&notes, b"unpublished");
-        assert!(raw_git(&pr, &["status", "--porcelain"]).is_empty());
-        let outcome = pass(
-            &volume.root,
-            &args(86_400, 3600),
-            &|_, _, _, _| PrAtHead::Merged(merged_days_ago(30)),
-            Utc::now() + Duration::days(2),
-        )
-        .unwrap();
-        assert!(outcome.removed.is_empty(), "{outcome:?}");
-        assert_eq!(std::fs::read(notes).unwrap(), b"unpublished");
     }
 
     #[test]
@@ -6260,10 +6343,9 @@ mod tests {
 
     /// A worktree the pass removes whole does not count its build tree
     /// twice: a fresh one goes with the checkout and only the checkout is
-    /// recorded; an idle one is reaped and recorded first, and the
-    /// checkout's own record then measures what is left. An untracked
-    /// `target/` is no longer what keeps a merged, otherwise clean
-    /// checkout pinned once it is idle.
+    /// recorded; an idle one is freed and recorded first, and the checkout's
+    /// own record then measures what is left. An untracked `target/` still
+    /// pins its checkout: what is left of it may be user work.
     #[test]
     fn a_worktree_removed_whole_never_counts_its_build_tree_twice() {
         let _fork = super::super::tests::fork_guard();
@@ -6307,11 +6389,27 @@ mod tests {
         assert_eq!(outcome.bytes, outcome.removed[0].bytes.unwrap());
         assert_eq!(outcome.build_tree_bytes, 0);
 
-        // Idle, and untracked: reaped first, which leaves the checkout
-        // clean, so the merged reap takes it in the same pass.
+        // Idle, ignored and merged: freed first, then the checkout goes.
+        let idle = volume.worktree("issue-42", false);
+        std::fs::write(idle.join(".gitignore"), "/target\n").unwrap();
+        raw_git(&idle, &["add", ".gitignore"]);
+        raw_git(&idle, &["commit", "-m", "ignore target"]);
+        raw_git(
+            &idle,
+            &[
+                "push",
+                volume.remote.to_string_lossy().as_ref(),
+                "feature/issue-42",
+            ],
+        );
+        raw_git(&idle, &["fetch", "origin"]);
+        cargo_tree(&idle.join("target"));
+        // Idle and untracked: freed, and what is left keeps the checkout.
         let untracked = volume.worktree("issue-41", true);
         cargo_tree(&untracked.join("target"));
-        age_tree(&untracked.join("target"), now - Duration::hours(48));
+        for checkout in [&idle, &untracked] {
+            age_tree(&checkout.join("target"), now - Duration::hours(48));
+        }
         let outcome = pass(
             &volume.root,
             &args(24 * 3600, 3600),
@@ -6319,17 +6417,20 @@ mod tests {
             now,
         )
         .unwrap();
-        assert!(!untracked.exists());
-        let kinds: Vec<&str> = outcome
+        assert!(!idle.exists());
+        assert!(untracked.join("target/debug/x").is_file());
+        assert!(!untracked.join("target/debug/deps").exists());
+        let mut kinds: Vec<&str> = outcome
             .removed
             .iter()
             .map(|item| item.kind.as_str())
             .collect();
-        assert_eq!(kinds, ["build-tree", "worktree"], "{:?}", outcome.removed);
-        assert_eq!(outcome.build_trees_removed, 1);
+        kinds.sort_unstable();
+        assert_eq!(kinds, ["build-tree", "build-tree", "worktree"], "{:?}", outcome.removed);
+        assert_eq!(outcome.build_trees_removed, 2);
         assert_eq!(outcome.worktrees_removed, 1);
-        assert_eq!(outcome.removed[0].bytes, Some(outcome.build_tree_bytes));
-        assert_eq!(outcome.bytes, outcome.build_tree_bytes + outcome.removed[1].bytes.unwrap());
+        let recorded: u64 = outcome.removed.iter().filter_map(|item| item.bytes).sum();
+        assert_eq!(outcome.bytes, recorded, "nothing is counted twice");
     }
 
     /// #17445: step scratch under `work/` is reclaimed like `cache/`
@@ -10595,7 +10696,7 @@ mod tests {
     }
 
     /// #17445 under #17486: a budget that runs out before a worktree's build
-    /// trees are checked removes none of them, keeps the worktree, and hands
+    /// trees are reached removes none of them, and the worktree reap hands
     /// back no surviving-path set, so no clone is evicted on a partial one.
     #[test]
     fn a_spent_budget_keeps_build_trees_and_yields_no_eviction_set() {
@@ -10607,11 +10708,10 @@ mod tests {
         age_tree(&worktree, now - chrono::Duration::hours(48));
 
         let mut outcome = SeatReclaimOutcome::default();
-        let kept = reap_build_trees(&volume.root, &worktree, 86_400, now, &spent, &mut outcome);
-        assert!(kept.is_some_and(|reason| reason.contains("budget spent")), "{kept:?}");
+        reap_build_trees(&volume.root, &worktree, 86_400, now, &spent, &mut outcome);
         assert!(outcome.budget_exhausted);
         assert_eq!(outcome.build_trees_scanned, 0);
-        assert!(worktree.join("target").is_dir());
+        assert!(worktree.join("target/debug/deps").is_dir());
 
         let other = Path::new("/elsewhere");
         let clone = VolumeClone {
