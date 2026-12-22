@@ -432,8 +432,14 @@ fn the_proxy_counts_two_refusals_finished_in_reverse_order_as_two_steps() {
         add(&root, PROVIDER, "alpha", ENV, "fake-key-not-a-real-credential", false).unwrap();
         let _clock = bad_marks::test_clock::pin(T + 1);
         server::mark_refusal(&root, &zai_refusal((T + 1) * 1000)).unwrap();
-        let (_, resized) = server::mark_refusal(&root, &zai_refusal(T * 1000)).unwrap();
-        assert_eq!(resized.len(), 1, "the later refusal moved up a step");
+        let (written, resized) = server::mark_refusal(&root, &zai_refusal(T * 1000)).unwrap();
+        // The later refusal moved up a step: their class's hold is written
+        // again, longer, and handed back for the fleet.
+        assert!(
+            matches!(written, Some(crate::api_keys_pool::MarkWrite::Written(_))),
+            "{written:?}"
+        );
+        assert!(resized.is_empty(), "one class: {resized:?}");
         let until = bad_marks::active_mark_for_class(&root, PROVIDER, "alpha", Some(CLASS), T + 1)
             .unwrap()
             .and_then(|mark| mark.resets_at)

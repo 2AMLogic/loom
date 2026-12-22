@@ -761,7 +761,8 @@ async fn bad_mark_at_proxy(
                 launch_id: &record.launch_id,
             },
         )?;
-        // #16600: later refusals a late one moved up a step hold longer now.
+        // #16600: other classes' refusals a late one moved up a step hold
+        // longer now.
         for mark in &resized {
             if let MarkWrite::Written(mark) = mark {
                 fleet::publish_mark(
@@ -835,9 +836,9 @@ pub(super) struct ProxyRefusal<'a> {
 /// [`backoff::refuse`]'s ladder for a Z.ai key's plain rate limit (#16600),
 /// else the flat [`escalate_bad_until_for_class`] it always was.
 ///
-/// Returns this refusal's store answer — `None` when the ladder says there is
-/// nothing to hold (lapsed, proved over, let go) — and the holds of later
-/// refusals the ladder moved up a step. The flat default stands in for the
+/// Returns the store's answer for this refusal's class — `None` when the
+/// ladder says there is nothing to hold (lapsed, proved over, let go) — and
+/// the holds of other classes it moved up a step. The flat default stands in for the
 /// ladder only when its state cannot be read or written.
 ///
 /// [`escalate_bad_until_for_class`]: crate::api_keys_pool::bad_marks::escalate_bad_until_for_class
@@ -927,8 +928,10 @@ pub(super) fn mark_refusal(
 /// it releases is [`crate::api_keys_pool::fleet::recovered`]'s: the automatic
 /// marks of this account, on this class or account-wide, that were seen
 /// strictly before it. An operator's hold and any newer refusal still stand.
-/// For a Z.ai key the same admission clears its local backoff streak
-/// (#16600, [`backoff::recover`]), so the next refusal starts the ladder again.
+/// For a Z.ai key the same admission is an event of its local backoff
+/// (#16600, [`backoff::recover`]): the refusals before it stop counting, the
+/// ones after it take their steps from the first again, and their holds are
+/// rewritten to match — however late the admission is recorded.
 async fn recover_at_proxy(record: Record, model: String, observed_at_ms: u64) {
     let observed_at = observed_at_ms / 1000;
     let (Some(site), Some(account)) =
@@ -940,17 +943,17 @@ async fn recover_at_proxy(record: Record, model: String, observed_at_ms: u64) {
     let launch_id = record.launch_id.clone();
     let (marked, key) = (provider.clone(), account.clone());
     let outcome = tokio::task::spawn_blocking(move || {
-        // #16600: the admission also starts the key's local backoff over —
-        // locally first, ahead of the release's round trip to the captain.
+        // The release first, so it records the scope it let go (#16597)
+        // before the backoff rewrites the holds the admission shortens.
+        let released = fleet::recovered(&site, &marked, &key, Some(&model), observed_at);
+        // #16600: the backoff runs whatever the release did, and a damaged
+        // streak file must not keep the release from running.
         let recovered = if marked == backoff::PROVIDER {
             backoff::recover(&site.root, &key, observed_at_ms)
         } else {
             Ok(())
         };
-        // The release runs whatever the streak bookkeeping did: a damaged
-        // streak file must not keep a recovered key held.
-        let released = fleet::recovered(&site, &marked, &key, Some(&model), observed_at);
-        released.and(recovered)
+        released.map(drop).and(recovered)
     })
     .await;
     match outcome {

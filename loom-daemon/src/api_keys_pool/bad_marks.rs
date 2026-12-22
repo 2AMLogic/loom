@@ -752,11 +752,39 @@ fn write_mark_locked(
                 }
             };
             if covers_deadline {
+                // #16600: a Z.ai hold the local backoff owns keeps the
+                // deadline it covered here as a floor it never shortens
+                // below. Recorded after the marks, best effort: a backoff
+                // file that cannot be read cannot shorten anything either.
+                let covered = (existing.resets_at.zip(existing.observed_at), wanted);
                 if existing.observed_at.is_some_and(|previous| previous < seen) {
                     existing.observed_at = Some(seen);
                     let refreshed = existing.clone();
                     write_marks(root, provider, &marks)?;
+                    if let ((Some(had), Some(want)), true) =
+                        (covered, provider == backoff::PROVIDER)
+                    {
+                        backoff::absorbed(
+                            root,
+                            name,
+                            model_class.as_deref(),
+                            had,
+                            (want, seen),
+                            seen,
+                        );
+                    }
                     return Ok(MarkWrite::Written(refreshed));
+                }
+                if let ((Some(had), Some(want)), true) = (covered, provider == backoff::PROVIDER) {
+                    let observed = had.1;
+                    backoff::absorbed(
+                        root,
+                        name,
+                        model_class.as_deref(),
+                        had,
+                        (want, seen),
+                        observed,
+                    );
                 }
                 return Ok(MarkWrite::AlreadyCovered(existing.clone()));
             }

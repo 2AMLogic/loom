@@ -500,23 +500,57 @@ the egress proxy, a Z.ai key's `1302`-class refusal — a rate limit with no
 provider deadline — no longer falls back to the flat 60 s. Each such refusal
 on the key advances that key's own ladder: 30, 60, 120, 240, … s nominal, ±20 %
 jitter, never more than 15 minutes, and the ladder holds after a cooldown has
-expired. A refusal's step is its place in time among the key's refusals,
-whatever order the proxy finishes them in: one counted late moves each later
-refusal up a step. A generation request the provider admits on the key starts
-the ladder again, even before the key has a streak, and refusals and
-admissions are ordered to the millisecond. The exit-time pass over a proxied
-launch's log counts nothing: it asks again for the hold the proxy recorded
-for the launch's last refusal — never a deadline read from another response
-in the log — and writes nothing for a refusal whose hold has lapsed, that a
-later admission proved over, or that the bounded streak has let go. The streak lives in
+expired. A generation request the provider admits on the key starts the
+ladder again, even before the key has a streak.
+
+The key's streak and holds are a function of the *set* of refusals and
+admissions the proxy has seen, each stamped to the millisecond with when the
+provider answered — never of the order they reach the pool in. An admission
+is recorded only once its response has streamed, so it routinely arrives
+after refusals that came later; it still drops the refusals before it, and
+the refusals after it take their steps from the first again. A refusal's
+step is its place among the refusals since the latest admission, ordered by
+instant, then model class, then its jitter draw; its hold is its second plus
+that step, with the jitter drawn once when it was counted; and a model class
+is held until the latest of its refusals' holds. A refusal in the **same
+millisecond** as an admission counts as after it — it is kept and holds —
+at every comparison: the conservative tie, the one the marks store and the
+fleet's exchange also make. On every refusal or admission the holds are
+recomputed and the backoff's own marks rewritten — shorter as well as longer
+— so a late admission brings a published hold back down to the later
+refusals' own steps. A hold another writer set is never shortened: a
+provider's deadline longer than the ladder's stands as written, and one the
+ladder's longer hold covered is that hold's floor until it lapses or an
+admission after it proves it over. A recorded release (an operator's
+`unblock`) decides what is held, not the streak.
+
+The exit-time pass over a proxied launch's log counts nothing: it adds no
+event, asks again for the hold the events give the launch's last refusal —
+never a deadline read from another response in the log — and writes nothing
+for a refusal whose hold has lapsed, that an admission proved over, or that
+the bounded streak has let go; replaying a refusal any number of times
+neither counts it twice nor shortens anything. The streak keeps at most 64
+refusals since the latest admission; past that it lets go the oldest one
+after the first six steps, which is at the 15-minute cap whatever comes
+later, so with refusals alone the result is unchanged. Only an admission
+that falls among refusals already let go — more than 64 refusals since the
+last admission, and that admission arriving after them — cannot rank them
+again; it keeps them and holds every refusal after them at the cap, never
+shorter than the exact answer. The streak lives in
 `<provider>/.backoff_accounts.json`, beside the marks: a daemon from before
-the backoff ignores it and reads `.bad_accounts.json` exactly as before, and
-a streak file that cannot be read or written costs the ladder, never the
-hold — the key is marked for the flat 60 s instead. A usable deadline the
-provider names (`retry-after`, the `1310`/`1308` resets) takes precedence over
-both the ladder and the 60 s fallback and keeps its own length. Every other
-provider, and a rate limit that only an unproxied launch's log reports, keep
-the 60 s default.
+the backoff ignores it and reads `.bad_accounts.json` exactly as before; a
+file in the earlier shape of this PR is read and migrated, its holds left to
+expire as written; and a streak file that cannot be read or written costs the
+ladder, never the hold — the key is marked for the flat 60 s instead. A clock
+stepped backwards leaves the latest admission in the future, and refusals
+until it catches up hold nothing, as with the store's releases. The fleet's
+exchange orders a key's observations by instant and never shortens one, so a
+hold this host published before a late admission arrived stays published at
+its first length until it expires there. A usable deadline the provider names
+(`retry-after`, the `1310`/`1308` resets) takes precedence over both the
+ladder and the 60 s fallback and keeps its own length. Every other provider,
+and a rate limit that only an unproxied launch's log reports, keep the 60 s
+default.
 
 *Model-class scoping.* `--model-class <model-id>` (e.g. `glm-5.3-flash`, an
 `#effort` suffix is stripped) scopes a mark to one allowance, mirroring the
