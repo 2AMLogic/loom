@@ -19,6 +19,17 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #17600**: feat(burst): captain controls through MCP; crew burst state in status, ticks and run spans
+- **PR #17599**: fleet-dispatch: pace the remaining direct writes with the captain's budget (#17578)
+- **PR #17595**: feat(forge): route ordinary role comments and proposal issues through the github-write Worker
+- **PR #17597**: fix(resync): restrict Git source walks to tracked files
+- **PR #17594**: feat(fleet-dispatch): captain-side content-creation budget per writer identity
+- **PR #17582**: feat(observability): classify invoke github spans as content_creating, other_write or read
+- **Issue #17560** (closed): Expose captain controls through MCP and report burst state at launch
+- **Issue #17578** (closed): Captain-side content-creation budget per writer identity for remaining direct writes
+- **Issue #17593** (closed): Route fleet roles' ordinary comments and proposal issues through the github-write Worker
+- **Issue #17592** (closed): resync-installed.sh: resync_tree() still ships untracked/ignored files from a Git-backed source (hooks, scripts, docs, commands)
+- **Issue #17574** (closed): Classify invoke github spans as content-creating vs other writes
 - **PR #17591**: feat(burst): apply the captain's overlay on crew daemons and expire it locally (#17558)
 - **Issue #17558** (closed): Apply the active fleet overlay to new crew launches and expire it locally
 - **PR #17588**: fix(resync): ship only Git-tracked skill files from a Git-backed source

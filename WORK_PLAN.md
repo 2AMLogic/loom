@@ -7,13 +7,14 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-21T21:20:27Z (snapshot; compare against live labels)_
+_Generated: 2026-12-22T06:06:33Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
 - **#17051**: fix(champion): record a reaped merge lease's own outcome; drop rm -f from the pin block *(held: champion merge-risk hold)*
 - **#17533**: feat(merge-pr): port the review-signal guards to one Rust orchestrator *(held: champion merge-risk hold)*
+- **#17567**: Finish retiring daemon-spawned /loom:sweep (#11911) *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -43,15 +44,13 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#16276**: OpenCode Builder processes grew to 17 and 26 GiB within minutes on loom-crew-1 (2026-12-01): find the cause; shared opencode.db is 10 to 21 GB *(held)*
 - **#16472**: Codex: an early provider reset is invisible while accounts are held, and the manual release is per workspace *(held)*
 - **#16592**: Export current daemon process RSS in bytes for each host *(held)*
+- **#16708**: Champion: stop routing kept-set, ratification and critical-file merges through the operator (operator ruling 2026-12-03) *(held)*
 - **#16710**: Watch required main CI for protected merges and automatically revert a confirmed failure
 - **#17033**: Champion merge leases on approved, clean PRs are reaped with outcome=none and never merge
 - **#17177**: Epic: rewrite the destructive-command guard in Rust with a real shell parser that fails closed (retire guard-destructive-generic.sh)
 - **#17441**: notify-cleared-blockers: unparking a pre-curation loom:triage issue adds loom:curated alongside loom:triage
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work}
 - **#17556**: Captain-managed burst mode: a time-boxed config overlay switched at runtime, with a real expiry *(held)*
-- **#17558**: Apply the active fleet overlay to new crew launches and expire it locally
-- **#17559**: Run recurring burst windows with manual override and an optional quota gate
-- **#17560**: Expose captain controls through MCP and report burst state at launch *(held)*
 - **#17573**: Fleet-wide budget and backoff for GitHub content creation: a write burst blocked the writer App and stopped all dispatch *(held)*
 
 ## Ready
@@ -88,22 +87,12 @@ Issues currently being built (`loom:building`).
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work}
 - **#17469**: Vendored guard-destructive-generic.sh lacks the tmpfs-scratch-dir category the canonical guard has, so Repo Skills' deferral heal silently drops it
 - **#17470**: Champion waiver proof reports an existing upstream release tag as 'not found', parking clean rollout PRs
-- **#17558**: Apply the active fleet overlay to new crew launches and expire it locally
-- **#17559**: Run recurring burst windows with manual override and an optional quota gate
-- **#17569**: Add a saved guard-soak query: the #17242 gates and the per-rule review from guard.shadow and guard.verdict spans
-- **#17574**: Classify invoke github spans as content-creating vs other writes
-- **#17578**: Captain-side content-creation budget per writer identity for remaining direct writes
-- **#17583**: resync-installed.sh --source copies ignored, untracked files under defaults/.agents/skills into the consumer
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#17075**: fix(guard): judge each mv source as a write target in confinement *(held)*
-- **#17567**: Finish retiring daemon-spawned /loom:sweep (#11911)
-- **#17582**: feat(observability): classify invoke github spans as content_creating, other_write or read
-- **#17588**: fix(resync): ship only Git-tracked skill files from a Git-backed source
-- **#17589**: feat(burst): run the store's burst calendar on the captain, with an optional quota gate
 
 ## Approved (Awaiting Merge)
 
@@ -111,6 +100,7 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 
 - **#17051**: fix(champion): record a reaped merge lease's own outcome; drop rm -f from the pin block — closes #17033 *(held: champion merge-risk hold)*
 - **#17533**: feat(merge-pr): port the review-signal guards to one Rust orchestrator *(held: champion merge-risk hold)*
+- **#17567**: Finish retiring daemon-spawned /loom:sweep (#11911) — closes #11911 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -234,20 +224,14 @@ Issues carrying `loom:curated`.
 - **#17492**: Ratification lane dispatches no key for a head the gate reports as waiting on both keys *(curated)* *(held)*
 - **#17497**: Workspace volume sampler keeps the disk busy and makes disk_io_busy read as saturated *(curated)* *(held)*
 - **#17555**: Doctor step: some fixed rows move the head without recording head_sha *(curated)* *(held)*
-- **#17558**: Apply the active fleet overlay to new crew launches and expire it locally *(curated)*
-- **#17559**: Run recurring burst windows with manual override and an optional quota gate *(curated)*
-- **#17569**: Add a saved guard-soak query: the #17242 gates and the per-rule review from guard.shadow and guard.verdict spans *(curated)*
+- **#17556**: Captain-managed burst mode: a time-boxed config overlay switched at runtime, with a real expiry *(curated)* *(held)*
 - **#17573**: Fleet-wide budget and backoff for GitHub content creation: a write burst blocked the writer App and stopped all dispatch *(curated)* *(held)*
-- **#17574**: Classify invoke github spans as content-creating vs other writes *(curated)*
 - **#17576**: Dispatch merges/reviews/fixes during a content-creation hold (lease comment contract) *(curated)* *(held)*
 - **#17577**: Route role agents' plain-gh reads off the writer credential *(curated)* *(held)*
-- **#17578**: Captain-side content-creation budget per writer identity for remaining direct writes *(curated)*
-- **#17583**: resync-installed.sh --source copies ignored, untracked files under defaults/.agents/skills into the consumer *(curated)*
 
 ## Proposed (Architect / Hermit)
 
 - **#17568**: Guard shadow: record the evaluated-call population so the #17242 parse-rate and latency gates can be measured *(architect)* *(held)*
-- **#17569**: Add a saved guard-soak query: the #17242 gates and the per-rule review from guard.shadow and guard.verdict spans *(architect)*
 
 ## Epics
 
@@ -263,15 +247,15 @@ Issues carrying `loom:curated`.
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 2 |
+| Operator merge-risk holds | 3 |
 | Very important | 4 |
-| Important | 25 |
+| Important | 23 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 13 |
-| Held, no other bucket | 31 |
-| PRs awaiting review | 5 |
-| Approved PRs awaiting merge | 2 |
-| Curated | 127 |
-| Architect / Hermit proposals | 2 |
+| In Progress (`loom:building`) | 7 |
+| Held, no other bucket | 30 |
+| PRs awaiting review | 1 |
+| Approved PRs awaiting merge | 3 |
+| Curated | 122 |
+| Architect / Hermit proposals | 1 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->
