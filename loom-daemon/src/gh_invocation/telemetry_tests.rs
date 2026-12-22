@@ -1013,3 +1013,67 @@ fn read_sample_period_is_pinned_and_test_threads_default_to_every_read() {
     set_test_read_sample_every(None);
     assert_eq!(read_sample_every(), 1);
 }
+
+/// #17574: a recognized content creation is never left out by read sampling,
+/// whatever its site declared — the budget counts these spans. Production
+/// period, an ID outside the sample: the creation is still exported through
+/// the ops sink, while a plain read at the same key is not.
+#[test]
+fn a_content_creation_declared_a_read_is_never_sampled_out() {
+    set_test_read_sample_every(Some(READ_SAMPLE_EVERY));
+    let at = Utc::now();
+    let clean = billed(super::super::billing::BillingClass::Ok);
+    let comment = read_op().args(["issue", "comment", "7", "--body", "x"]);
+    let out_of_sample = span_in_sample(&comment, false, at);
+    assert!(!read_sampled(&out_of_sample.context.span_id));
+    assert!(exported(&comment, Outcome::Ok, &clean, &out_of_sample.context.span_id));
+    let key = out_of_sample.invocation.clone();
+    let (_, captured) = capture(|| {
+        InvocationSpan::open_at(&comment, at, key).finish(
+            &comment,
+            GhBinSource::EnvOverride,
+            Outcome::Ok,
+            Some(0),
+            &clean,
+        )
+    });
+    assert_eq!(captured.spans.len(), 1, "a creation is exported out of sample");
+    assert_eq!(attr(&captured.spans[0], "github.write_class"), Some("content_creating"));
+    // The same declared read that creates nothing stays sampled.
+    let list = read_op().args(["issue", "list"]);
+    let id = span_in_sample(&list, false, at).context.span_id;
+    assert!(!exported(&list, Outcome::Ok, &clean, &id));
+    set_test_read_sample_every(None);
+}
+
+/// #17574: the #10025 GraphQL `addComment` fallback posts a comment through
+/// `/graphql`, booked under the inventoried `comment.create`: its span is
+/// `content_creating`. The node-id lookup before it is a read.
+#[test]
+fn the_graphql_comment_fallback_is_content_creating() {
+    let graphql = |op: &'static str, intent, forge_op| {
+        GhInvocation::new(Operation::new(op), intent, GhTarget::None, Duration::from_secs(10))
+            .parent(ParentContext::Missing)
+            .forge_op(forge_op)
+            .args(["api", "graphql", "--input", "/dev/null"])
+    };
+    let (_, spans, _) = run(
+        graphql(
+            "comment.graphql_add",
+            AccessIntent::Write,
+            crate::forge_call_stats::ops::COMMENT_CREATE,
+        ),
+        "echo ok",
+    );
+    assert_eq!(attr(&spans[0], "github.route"), Some("/graphql"));
+    assert_eq!(attr(&spans[0], "github.write_class"), Some("content_creating"));
+    let (_, spans, _) = run(
+        graphql(
+            "comment.graphql_subject_id",
+            AccessIntent::Read,
+            crate::forge_call_stats::ForgeOp::uninventoried("test"),
+        ),
+        "echo ok",
+    );
+    assert_eq!(attr(&spans[0], "github.write_class"), Some("read"));
+}

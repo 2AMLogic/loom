@@ -91,6 +91,12 @@ fn head_sha(args: &[String], cwd: Option<&Path>) -> Option<String> {
 /// Run `raw` as a spanned child of `next` and return its exit code, or `None`
 /// when this call is not spanned (not a classified write, or no ambient trace
 /// context) and the caller must exec as before.
+///
+/// `booked` is whether a `gh` facade invocation spawned this front (its
+/// child carries [`crate::gh_invocation::BOOKED_ENV`]): that caller's span is
+/// the same GitHub call, so this span leaves the content creation to it
+/// (`github.write_class` `other_write`, #17574) and the fleet's count of
+/// `content_creating` spans sees one per creation.
 #[must_use]
 pub fn run(
     next: &Path,
@@ -98,6 +104,7 @@ pub fn run(
     sentinel: (&str, OsString),
     cwd: Option<&Path>,
     repo: Option<&str>,
+    booked: bool,
 ) -> Option<i32> {
     let args = raw
         .iter()
@@ -115,7 +122,7 @@ pub fn run(
     let inv = GhInvocation::new(Operation::new(op), AccessIntent::Write, target, NO_DEADLINE)
         .args(raw)
         .parent(parent);
-    let mut span = InvocationSpan::open(&inv);
+    let mut span = InvocationSpan::open(&inv).with_creation_counted_by_caller(booked);
     if op == "pr.create" {
         span = span.with_head_sha(head_sha(&args, cwd).as_deref());
     }

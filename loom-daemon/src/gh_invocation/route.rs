@@ -16,11 +16,10 @@
 //!   `gh` front it is the agent's own command ([`set_front_command`]), not the
 //!   `gh api` the front sent for it.
 //!
-//! [`RouteFacts::write_class`] (#17574) reads the same facts once more, with
-//! the command the span records and the site's declared intent, for
-//! `github.write_class`: `content_creating` (a comment, an issue, a PR or a
-//! review — what GitHub's secondary rate limit counts as content creation),
-//! `other_write` (any other write) or `read`.
+//! [`write_class`] (#17574) reads the same argv once more, with the site's
+//! declared intent, for `github.write_class`: `content_creating` (a comment,
+//! an issue, a PR or a review — what GitHub's secondary rate limit counts as
+//! content creation), `other_write` (any other write) or `read`.
 //!
 //! The vocabulary and the matching rules are gh-shim's (2AMLogic/2am
 //! `infra/ops/internal/ghquota/args.go`, runbook `github-quota.md`
@@ -76,23 +75,39 @@ impl RouteFacts {
         }
         out
     }
+}
 
-    /// What the call does to GitHub's content (#17574), from `command` (the
-    /// one the span records: the agent's own in the `gh` front), these
-    /// endpoint facts and the site's declared `intent`. A command that
-    /// creates content is [`WriteClass::ContentCreating`] whatever was
-    /// declared — it is what GitHub sees. Everything else follows the
-    /// declaration: [`WriteClass::OtherWrite`] on a declared write,
-    /// [`WriteClass::Read`] otherwise.
-    #[must_use]
-    pub fn write_class(&self, command: &str, intent: AccessIntent) -> WriteClass {
-        if creates_content(command, self.route, self.method) {
-            return WriteClass::ContentCreating;
+/// What the call `args` (a `gh` argv without the program) does to GitHub's
+/// content (#17574), read from what is actually sent — never from the agent
+/// `gh` front's command, which a front's own `gh api` read only serves.
+///
+/// - [`WriteClass::ContentCreating`] when the argv creates content
+///   ([`creates_content`]), whatever was declared — it is what GitHub sees;
+///   or when a declared write to `/graphql` is booked under an inventoried
+///   creation (`forge_op`, [`CONTENT_FORGE_OPS`]): a mutation's route does
+///   not say what it creates, its site's inventory row does.
+/// - [`WriteClass::Read`] when the argv is a read shape the front already
+///   recognizes ([`crate::agent_gh::read_route::is_read`]), even under a
+///   blanket declared write (`loom-daemon forge pr view`).
+/// - Otherwise the declaration: [`WriteClass::OtherWrite`] on a write,
+///   [`WriteClass::Read`] on a read.
+///
+/// Telemetry only: nothing routes on this.
+#[must_use]
+pub fn write_class(args: &[String], intent: AccessIntent, forge_op: Option<&str>) -> WriteClass {
+    if creates_content(args) {
+        return WriteClass::ContentCreating;
+    }
+    match intent {
+        AccessIntent::Write
+            if forge_op.is_some_and(|op| CONTENT_FORGE_OPS.contains(&op))
+                && classify(args).route == ROUTE_GRAPHQL =>
+        {
+            WriteClass::ContentCreating
         }
-        match intent {
-            AccessIntent::Write => WriteClass::OtherWrite,
-            AccessIntent::Read => WriteClass::Read,
-        }
+        AccessIntent::Write if crate::agent_gh::read_route::is_read(args) => WriteClass::Read,
+        AccessIntent::Write => WriteClass::OtherWrite,
+        AccessIntent::Read => WriteClass::Read,
     }
 }
 
@@ -124,38 +139,64 @@ impl WriteClass {
     pub const ALL: [Self; 3] = [Self::ContentCreating, Self::OtherWrite, Self::Read];
 }
 
-/// The porcelain commands that create content. `issue new` is `issue
-/// create`'s alias. A verb is counted whole: `issue comment --edit-last` is
-/// a comment command.
+/// The porcelain commands that create content, under every name gh accepts
+/// (gh 2.108's only aliases here are `issue new` and `pr new`). `pr revert`
+/// opens a revert PR. A verb is counted whole: `issue comment --edit-last`
+/// is a comment command.
 const CONTENT_COMMANDS: &[&str] = &[
     "issue comment",
     "issue create",
     "issue new",
     "pr comment",
     "pr create",
+    "pr new",
+    "pr revert",
     "pr review",
 ];
 
+/// The commands that create content only when they leave a comment: gh's
+/// closing and reopening comment (`-c` / `--comment`). Without one they are
+/// a state change.
+const COMMENT_OPTION_COMMANDS: &[&str] = &["issue close", "issue reopen", "pr close", "pr reopen"];
+
+/// The comment option of [`COMMENT_OPTION_COMMANDS`]. Its presence is read,
+/// never its value.
+const COMMENT_OPTION_FLAGS: &[&str] = &["-c", "--comment"];
+
 /// The `gh api` endpoints whose `POST` creates the same content: an issue, a
-/// PR, a comment, a review, or a reply to a review comment.
+/// PR, an issue or PR comment, a review, an inline review comment, or a reply
+/// to one. (`/pulls/{n}/reviews/{id}/comments` only lists a review's
+/// comments: GitHub has no `POST` there.)
 const CONTENT_ROUTES: &[&str] = &[
     "/repos/{owner}/{repo}/issues",
     "/repos/{owner}/{repo}/pulls",
     "/repos/{owner}/{repo}/issues/{n}/comments",
     "/repos/{owner}/{repo}/pulls/{n}/reviews",
+    "/repos/{owner}/{repo}/pulls/{n}/comments",
     "/repos/{owner}/{repo}/pulls/{n}/comments/{id}/replies",
-    "/repos/{owner}/{repo}/pulls/{n}/reviews/{id}/comments",
 ];
 
-/// Whether the call creates content: a porcelain command that does, or — for
-/// `gh api` alone, by gh's own method rule — a `POST` to an endpoint that
-/// does. A GraphQL mutation does not qualify: `/graphql` does not say what
-/// it creates.
-fn creates_content(command: &str, route: &str, method: Option<&str>) -> bool {
+/// The inventoried forge operations (`defaults/forge/operations/*.toml`) that
+/// create content: a `/graphql` write booked under one is counted as one.
+const CONTENT_FORGE_OPS: &[&str] = &["comment.create", "issue.create", "pr.create"];
+
+/// Whether the argv creates content: a porcelain command that does, a close
+/// or reopen that leaves a comment, or — for `gh api` alone, by gh's own
+/// method rule — a `POST` to an endpoint that does. A GraphQL mutation does
+/// not qualify on its argv: `/graphql` does not say what it creates.
+fn creates_content(args: &[String]) -> bool {
+    let (pos, flags) = split(args);
+    let command = command_of(&pos);
     if CONTENT_COMMANDS.contains(&command) {
         return true;
     }
-    command == "api" && method == Some("POST") && CONTENT_ROUTES.contains(&route)
+    if COMMENT_OPTION_COMMANDS.contains(&command) {
+        return flags
+            .iter()
+            .any(|f| COMMENT_OPTION_FLAGS.contains(&f.name.as_ref()));
+    }
+    let facts = classify(args);
+    facts.command == "api" && facts.method == Some("POST") && CONTENT_ROUTES.contains(&facts.route)
 }
 
 pub(super) struct Flag<'a> {

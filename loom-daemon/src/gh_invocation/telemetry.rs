@@ -50,6 +50,7 @@
 //! (`LOOM_GH_INVOCATION_RECORD_DIR` overrides; `off`/`0` disables). Recording
 //! never fails, blocks on, or retries the invocation itself.
 
+use super::route::WriteClass;
 use super::{GhInvocation, ParentContext};
 use crate::forge_call_stats::sink::append_hourly;
 use crate::proc_exec::{Completion, ExecError};
@@ -543,8 +544,11 @@ fn exported(
     billing: &super::billing::Billing,
     span_id: &SpanId,
 ) -> bool {
+    // #17574: a content creation is counted from these spans, so one is
+    // never sampled, whatever its site declared.
     let clean_read = !outcome.is_failure()
         && inv.intent == super::AccessIntent::Read
+        && write_class_of(inv) != WriteClass::ContentCreating
         && matches!(
             billing.class,
             super::billing::BillingClass::Ok | super::billing::BillingClass::NotModified
@@ -552,9 +556,15 @@ fn exported(
     !clean_read || read_sampled(span_id)
 }
 
+/// `github.write_class` of `inv` (#17574), from its argv, declared intent and
+/// inventoried forge operation ([`super::route::write_class`]).
+fn write_class_of(inv: &GhInvocation) -> WriteClass {
+    super::route::write_class(&argv(inv), inv.intent, inv.identity.operation.as_deref())
+}
+
 #[cfg(test)]
 thread_local! {
-    static TEST_READ_SAMPLE_EVERY: std::cell::RefCell<Option<u64>> =
+    static TEST_READ_SAMPLE_EVERY:std::cell::RefCell<Option<u64>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -574,6 +584,9 @@ pub struct InvocationSpan {
     delivery: Delivery,
     /// `loom.head_sha` (#13170); set only by [`Self::with_head_sha`].
     head_sha: Option<String>,
+    /// #17574: a facade caller's own span already counts this call's content
+    /// creation; set only by [`Self::with_creation_counted_by_caller`].
+    creation_counted_by_caller: bool,
 }
 
 impl InvocationSpan {
@@ -607,7 +620,19 @@ impl InvocationSpan {
             invocation,
             delivery: delivery(&inv.parent),
             head_sha: None,
+            creation_counted_by_caller: false,
         }
+    }
+
+    /// Mark the agent `gh` front's span of a call a facade invocation spawned
+    /// (its child carries [`super::BOOKED_ENV`]) (#17574): that caller's span
+    /// is the same GitHub call and already carries `content_creating`, so
+    /// this one records `other_write` and the creation is counted once —
+    /// the same rule by which the front skips its ledger row for such a call.
+    #[must_use]
+    pub fn with_creation_counted_by_caller(mut self, counted: bool) -> Self {
+        self.creation_counted_by_caller = counted;
+        self
     }
 
     /// Record the commit a `pr.create` call published as `loom.head_sha`
@@ -673,18 +698,22 @@ impl InvocationSpan {
         if let Some(reason) = billing.fallback_reason {
             attributes.insert("loom.discovery.fallback_reason".into(), reason.to_string());
         }
-        let facts = super::route::classify(&argv(inv));
-        for (key, value) in facts.attributes() {
+        for (key, value) in super::route::classify(&argv(inv)).attributes() {
             attributes.insert(key.to_string(), value.to_string());
         }
-        // The agent `gh` front's own command, else the argv's.
-        let command = super::route::front_command().unwrap_or(facts.command);
-        attributes.insert("github.command".into(), command.to_string());
-        // #17574: what the call does to GitHub's content.
-        attributes.insert(
-            "github.write_class".into(),
-            facts.write_class(command, inv.intent).as_str().to_string(),
-        );
+        if let Some(command) = super::route::front_command() {
+            attributes.insert("github.command".into(), command.to_string());
+        }
+        // #17574: what the call does to GitHub's content, counted once per
+        // creation: the front's span of a call its facade caller spawned
+        // defers the creation to the caller's span.
+        let class = match write_class_of(inv) {
+            WriteClass::ContentCreating if self.creation_counted_by_caller => {
+                WriteClass::OtherWrite
+            }
+            class => class,
+        };
+        attributes.insert("github.write_class".into(), class.as_str().to_string());
         // #10752: the repo the call was booked under, and what a write touched.
         if let Some(repo) = &billing.repo {
             attributes.insert("github.repo".into(), repo.clone());

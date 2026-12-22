@@ -204,13 +204,15 @@ fn porcelain_records_its_command_and_no_method() {
 /// content-creation budget's count.
 #[test]
 fn the_content_creating_tables_name_commands_and_routes_the_classifier_returns() {
-    for command in CONTENT_COMMANDS {
+    for command in CONTENT_COMMANDS.iter().chain(COMMENT_OPTION_COMMANDS) {
         assert!(VERBS.contains(command), "{command} is not a command gh-shim names");
         let words: Vec<String> = command.split(' ').map(str::to_string).collect();
-        let facts = classify(&words);
-        assert_eq!(facts.command, *command);
+        assert_eq!(classify(&words).command, *command);
+    }
+    for command in CONTENT_COMMANDS {
+        let words: Vec<String> = command.split(' ').map(str::to_string).collect();
         assert_eq!(
-            facts.write_class(facts.command, AccessIntent::Read),
+            write_class(&words, AccessIntent::Read, None),
             WriteClass::ContentCreating,
             "{command}"
         );
@@ -221,22 +223,172 @@ fn the_content_creating_tables_name_commands_and_routes_the_classifier_returns()
             .replace("{repo}", "widgets")
             .replace("{n}", "7")
             .replace("{id}", "99");
-        let post = classify(&argv(&["api", "-X", "POST", path.as_str()]));
-        assert_eq!(post.route, *template, "{template} is not a template match_route returns");
+        let post = argv(&["api", "-X", "POST", path.as_str()]);
         assert_eq!(
-            post.write_class("api", AccessIntent::Read),
+            classify(&post).route,
+            *template,
+            "{template} is not a template match_route returns"
+        );
+        assert_eq!(
+            write_class(&post, AccessIntent::Read, None),
             WriteClass::ContentCreating,
             "{template}"
         );
         // The same endpoint with another method creates nothing.
-        let get = classify(&argv(&["api", path.as_str()]));
-        assert_eq!(get.route, *template);
+        let get = argv(&["api", path.as_str()]);
+        assert_eq!(classify(&get).route, *template);
         assert_eq!(
-            get.write_class("api", AccessIntent::Write),
+            write_class(&argv(&["api", "-X", "PATCH", path.as_str()]), AccessIntent::Write, None),
             WriteClass::OtherWrite,
             "{template}"
         );
     }
+}
+
+/// #17574: every command shape that creates content on GitHub, under each
+/// name gh accepts, is `content_creating`; the same commands without their
+/// content — a close or reopen with no comment — and the other writes stay
+/// `other_write`. A comment option is read by presence: its value never
+/// matters and never leaves the classifier.
+#[test]
+fn every_content_creating_command_shape_and_alias_is_recognized() {
+    use WriteClass::{ContentCreating, OtherWrite};
+    for (args, want) in [
+        (&["issue", "comment", "7", "--body", "x"][..], ContentCreating),
+        (&["issue", "create", "--title", "t", "--body", "b"], ContentCreating),
+        (&["issue", "new", "--title", "t"], ContentCreating),
+        (&["pr", "comment", "7", "-b", "x"], ContentCreating),
+        (&["pr", "create", "--title", "t"], ContentCreating),
+        (&["pr", "new", "--title", "t"], ContentCreating),
+        (&["pr", "revert", "7"], ContentCreating),
+        (&["pr", "review", "7", "--approve"], ContentCreating),
+        (&["pr", "review", "7", "--comment", "-b", "x"], ContentCreating),
+        // A closing or reopening comment, every spelling of the option.
+        (&["issue", "close", "7", "--comment", "done"], ContentCreating),
+        (&["issue", "close", "7", "--comment=done"], ContentCreating),
+        (&["issue", "close", "7", "-c", "done"], ContentCreating),
+        (&["issue", "close", "7", "-cdone"], ContentCreating),
+        (&["issue", "close", "7", "--reason", "completed", "-c", "x"], ContentCreating),
+        (&["pr", "close", "7", "--comment", "superseded"], ContentCreating),
+        (&["pr", "close", "7", "-c", "x", "--delete-branch"], ContentCreating),
+        (&["issue", "reopen", "7", "-c", "x"], ContentCreating),
+        (&["pr", "reopen", "7", "--comment", "x"], ContentCreating),
+        (&["-R", "acme/widgets", "issue", "close", "7", "-c", "x"], ContentCreating),
+        // The same commands with no comment: a state change.
+        (&["issue", "close", "7"], OtherWrite),
+        (&["issue", "close", "7", "--reason", "not planned"], OtherWrite),
+        (&["pr", "close", "7", "--delete-branch"], OtherWrite),
+        (&["issue", "reopen", "7"], OtherWrite),
+        (&["pr", "reopen", "7"], OtherWrite),
+        // Other writes: an edit, a label, a merge (its `--body` is the merge
+        // commit's, not GitHub content).
+        (&["issue", "edit", "7", "--add-label", "a"], OtherWrite),
+        (&["pr", "edit", "7", "--body", "b"], OtherWrite),
+        (&["pr", "merge", "7", "--squash", "--body", "b"], OtherWrite),
+        (&["pr", "ready", "7"], OtherWrite),
+        (&["issue", "lock", "7"], OtherWrite),
+    ] {
+        assert_eq!(write_class(&argv(args), AccessIntent::Write, None), want, "{args:?}");
+    }
+    // `-c` belongs to these commands only: elsewhere it is no comment.
+    assert_eq!(
+        write_class(&argv(&["issue", "edit", "7", "-c", "x"]), AccessIntent::Write, None),
+        OtherWrite
+    );
+}
+
+/// #17574: GitHub's inline review-comment create is `POST
+/// /pulls/{n}/comments`; `/pulls/{n}/reviews/{id}/comments` only lists a
+/// review's comments.
+#[test]
+fn the_review_comment_create_and_list_routes_are_classified_apart() {
+    let create = argv(&["api", "-X", "POST", "repos/acme/widgets/pulls/7/comments"]);
+    assert_eq!(classify(&create).route, "/repos/{owner}/{repo}/pulls/{n}/comments");
+    assert_eq!(write_class(&create, AccessIntent::Write, None), WriteClass::ContentCreating);
+    // Fields alone make it a `POST`, by gh's own rule.
+    let fields = argv(&["api", "repos/acme/widgets/pulls/7/comments", "-f", "body=x"]);
+    assert_eq!(write_class(&fields, AccessIntent::Write, None), WriteClass::ContentCreating);
+    let list = argv(&["api", "repos/acme/widgets/pulls/7/reviews/99/comments"]);
+    assert_eq!(classify(&list).route, "/repos/{owner}/{repo}/pulls/{n}/reviews/{id}/comments");
+    assert_eq!(write_class(&list, AccessIntent::Read, None), WriteClass::Read);
+    assert_eq!(
+        write_class(
+            &argv(&[
+                "api",
+                "-X",
+                "POST",
+                "repos/acme/widgets/pulls/7/reviews/99/comments"
+            ]),
+            AccessIntent::Write,
+            None
+        ),
+        WriteClass::OtherWrite
+    );
+}
+
+/// #17574: a read shape the front already recognizes is `read` whatever its
+/// site declared — `loom-daemon forge` passes every porcelain command
+/// through under one blanket declared write. Anything else follows the
+/// declaration.
+#[test]
+fn a_read_shape_under_a_blanket_declared_write_is_a_read() {
+    for args in [
+        &["pr", "view", "7", "--json", "headRefOid"][..],
+        &["issue", "list"],
+        &["issue", "view", "7"],
+        &["pr", "list", "--state", "open"],
+        &["api", "repos/acme/widgets/issues/7/comments"],
+    ] {
+        assert_eq!(
+            write_class(&argv(args), AccessIntent::Write, None),
+            WriteClass::Read,
+            "{args:?}"
+        );
+    }
+    // Not a recognized read shape: the declaration stands.
+    for args in [
+        &["issue", "status"][..],
+        &["api", "-X", "GET", "repos/acme/widgets"],
+    ] {
+        assert_eq!(
+            write_class(&argv(args), AccessIntent::Write, None),
+            WriteClass::OtherWrite,
+            "{args:?}"
+        );
+    }
+}
+
+/// #17574: a `/graphql` write is counted by the inventoried operation its
+/// site books it under (the #10025 `addComment` fallback books
+/// `comment.create`); any other GraphQL write is `other_write`, and the
+/// operation never makes a REST write or a read into a creation.
+#[test]
+fn a_graphql_write_booked_as_a_creation_is_content_creating() {
+    let mutation = argv(&["api", "graphql", "--input", "/tmp/body.json"]);
+    for op in CONTENT_FORGE_OPS {
+        assert_eq!(
+            write_class(&mutation, AccessIntent::Write, Some(op)),
+            WriteClass::ContentCreating,
+            "{op}"
+        );
+    }
+    assert_eq!(
+        write_class(&mutation, AccessIntent::Write, Some("issue.edit-labels")),
+        WriteClass::OtherWrite
+    );
+    assert_eq!(write_class(&mutation, AccessIntent::Write, None), WriteClass::OtherWrite);
+    assert_eq!(
+        write_class(&mutation, AccessIntent::Read, Some("comment.create")),
+        WriteClass::Read
+    );
+    assert_eq!(
+        write_class(
+            &argv(&["api", "-X", "PATCH", "repos/acme/widgets/issues/comments/9"]),
+            AccessIntent::Write,
+            Some("comment.create")
+        ),
+        WriteClass::OtherWrite
+    );
 }
 
 #[test]
