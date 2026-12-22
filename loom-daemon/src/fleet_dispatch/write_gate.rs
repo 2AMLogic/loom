@@ -11,14 +11,17 @@
 //! The hold comes first, since it is GitHub's own answer: while it stands
 //! nothing is granted, whatever the budget holds; once its time passed, the
 //! next write is the one probe ([`Permit::Probe`]), budget permitting. The
-//! budget comes second, and only an open hold reaches it.
+//! budget comes second, and only an open hold reaches it. With pacing off
+//! ([`Pacing::Off`], #17602) the budget never refuses — the hold alone gates,
+//! a probe needs no permit, and nothing is ever [`Permit::Queued`] — and a
+//! reload of the pacing, off or finite, leaves the hold as it stands.
 //!
 //! Pure like its two halves: the captain keeps one behind one mutex.
 
 use std::time::Duration;
 
 use super::table::Mono;
-use super::write_budget::{Class, Decision, Rate, WriteBudget};
+use super::write_budget::{Class, Decision, Pacing, WriteBudget};
 use super::write_hold::{self, WriteHold};
 
 /// What a content-creating write faces.
@@ -46,18 +49,26 @@ pub struct WriteGate {
 
 impl WriteGate {
     /// A gate with no hold standing, arming `default_hold` when a report
-    /// names no `Retry-After`, granting `rate` writes an hour per identity.
+    /// names no `Retry-After`, under `pacing` (a rate, or
+    /// [`Pacing::Off`]).
     #[must_use]
-    pub fn new(default_hold: Duration, rate: Rate) -> Self {
+    pub fn new(default_hold: Duration, pacing: impl Into<Pacing>) -> Self {
         Self {
             hold: WriteHold::new(default_hold),
-            budget: WriteBudget::new(rate),
+            budget: WriteBudget::new(pacing),
         }
     }
 
-    /// The fleet store's rate, from now ([`WriteBudget::set_rate`]).
-    pub fn set_rate(&mut self, now: Mono, rate: Rate) {
-        self.budget.set_rate(now, rate);
+    /// The configured pacing (#17602).
+    #[must_use]
+    pub const fn pacing(&self) -> Pacing {
+        self.budget.pacing()
+    }
+
+    /// The fleet store's pacing, from now ([`WriteBudget::set_pacing`]). The
+    /// hold is not the pacing's and does not move.
+    pub fn set_pacing(&mut self, now: Mono, pacing: impl Into<Pacing>) {
+        self.budget.set_pacing(now, pacing);
     }
 
     /// A hold with no hold standing, arming `default_hold` when a report
@@ -93,14 +104,16 @@ impl WriteGate {
 
     /// Spend the permit [`Self::permit`] found for `writer`'s `class` write
     /// at `now`. `Granted` whenever it is called on the reading `permit` was
-    /// asked on; a call on a later reading may find the identity out.
+    /// asked on, and always when pacing is off; a call on a later reading may
+    /// find the identity out.
     pub fn take(&mut self, now: Mono, writer: &str, class: Class) -> Decision {
         self.budget.take(now, writer, class)
     }
 
-    /// The permits `writer` has in hand at `now` ([`WriteBudget::level`]).
+    /// The permits `writer` has in hand at `now` ([`WriteBudget::level`]);
+    /// `None` when pacing is off.
     #[must_use]
-    pub fn level(&mut self, now: Mono, writer: &str) -> u64 {
+    pub fn level(&mut self, now: Mono, writer: &str) -> Option<u64> {
         self.budget.level(now, writer)
     }
 
@@ -153,6 +166,7 @@ impl WriteGate {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::fleet_dispatch::write_budget::Rate;
     use crate::fleet_dispatch::write_hold::DEFAULT_HOLD;
 
     fn at(secs: u64) -> Mono {
@@ -177,7 +191,7 @@ mod tests {
             (Permit::Held { retry_after_s: 119 }, None),
             "the budget is never reached"
         );
-        assert_eq!(g.level(at(2), "app-1"), 60, "and nothing was spent");
+        assert_eq!(g.level(at(2), "app-1"), Some(60), "and nothing was spent");
         // The time passed: the next write is the probe.
         assert_eq!(g.permit(at(121), "app-1", Class::Verdict), (Permit::Probe, None));
         let e = g.probe_started(at(121), "worker-b", "w-1");
@@ -212,7 +226,7 @@ mod tests {
         );
         assert_eq!(g.permit(at(0), "app-1", Class::Verdict), (Permit::Open, None));
         assert_eq!(g.take(at(0), "app-1", Class::Verdict), Decision::Granted);
-        assert_eq!(g.level(at(0), "app-1"), 5, "only the take spent a permit");
+        assert_eq!(g.level(at(0), "app-1"), Some(5), "only the take spent a permit");
         // Another identity is not out.
         assert_eq!(g.permit(at(0), "app-2", Class::Proposal).0, Permit::Open);
     }
@@ -238,5 +252,49 @@ mod tests {
             "one permit refilled"
         );
         assert_eq!(g.take(at(76), "app-1", Class::Verdict), Decision::Granted);
+    }
+
+    /// With pacing off (#17602) the hold is the only gate: every write the
+    /// hold admits is granted and spends nothing, nothing is ever queued, a
+    /// probe needs no permit, and a reload to a finite rate or back to off
+    /// leaves the hold as it stands.
+    #[test]
+    fn with_pacing_off_the_hold_alone_gates_and_survives_a_reload() {
+        let mut g = WriteGate::new(DEFAULT_HOLD, Pacing::Off);
+        for _ in 0..1_000 {
+            assert_eq!(g.take(at(0), "app-1", Class::Proposal), Decision::Granted);
+        }
+        assert_eq!(g.level(at(0), "app-1"), None, "nothing is counted");
+        assert_eq!(g.permit(at(0), "app-1", Class::Proposal), (Permit::Open, None));
+        let _ = g
+            .refused(at(1), "worker-a", "a-1", true, Some(120))
+            .unwrap();
+        // Finite or off, a reload is the budget's: the hold stands.
+        g.set_pacing(at(2), Rate::new(48));
+        assert_eq!(
+            g.permit(at(2), "app-1", Class::Verdict),
+            (Permit::Held { retry_after_s: 119 }, None)
+        );
+        g.set_pacing(at(3), Pacing::Off);
+        assert_eq!(
+            g.permit(at(3), "app-1", Class::Proposal),
+            (Permit::Held { retry_after_s: 118 }, None)
+        );
+        // The time passed: the next write is the probe, with no permit needed.
+        assert_eq!(g.permit(at(121), "app-1", Class::Proposal), (Permit::Probe, None));
+        let e = g.probe_started(at(121), "worker-b", "w-1");
+        assert_eq!((e.reason, e.assignment_id.as_deref()), (write_hold::HOLD_ENDED, Some("w-1")));
+        assert_eq!(
+            g.permit(at(122), "app-1", Class::Verdict),
+            (
+                Permit::Held {
+                    retry_after_s: write_hold::PROBE_WAIT_S
+                },
+                None
+            )
+        );
+        let e = g.released(at(130), "worker-b", "w-1").unwrap();
+        assert_eq!(e.reason, write_hold::PROBE_OK);
+        assert_eq!(g.permit(at(131), "app-1", Class::Verdict), (Permit::Open, None));
     }
 }

@@ -39,7 +39,9 @@
 //! the same gate ([`super::write_gate`]): every claim spends one of its
 //! writer identity's permits on its lease comment, and is refused
 //! `write_queued` with `retry_after_s` when none is free; a direct write
-//! asks for its own on `/v1/write-permit`.
+//! asks for its own on `/v1/write-permit`. With the store's pacing off
+//! (#17602) no permit is ever refused for want of a budget, and the hold
+//! alone gates, grants still named.
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -77,7 +79,7 @@ use super::table::{
     ClaimDecision, ExpiredAssignment, Inputs, Mono, Policy, RefuseOutcome, RowState, Table,
 };
 use super::telemetry::{self, Call, Counters, HoldFacts};
-use super::write_budget::{self, check_writer, Class, Decision, Rate};
+use super::write_budget::{self, check_writer, Class, Decision, Pacing};
 use super::write_gate::{Permit, WriteGate};
 use super::write_hold;
 use crate::step_role::StepRole;
@@ -371,16 +373,17 @@ impl<I: Identity> Server<I> {
         self
     }
 
-    /// The content-creation budget's rate (#17578): writes an hour the
-    /// captain grants per writer identity. Served from the roster's, which is
-    /// the fleet store's `fleetDispatch.writeBudgetPerHour`; this is for a
-    /// server built without one.
+    /// The content-creation budget's pacing (#17578, #17602): a rate of
+    /// writes an hour the captain grants per writer identity, or off. Served
+    /// from the roster's, which is the fleet store's
+    /// `fleetDispatch.writeBudgetPerHour`; this is for a server built
+    /// without one.
     #[must_use]
-    pub fn with_write_budget(mut self, rate: Rate) -> Self {
+    pub fn with_write_budget(mut self, pacing: impl Into<Pacing>) -> Self {
         self.write_gate
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .set_rate(self.clock.now(), rate);
+            .set_pacing(self.clock.now(), pacing);
         self
     }
 
@@ -676,15 +679,16 @@ impl<I: Identity> Server<I> {
     }
 
     /// Replace the roster (a reload), and apply the fleet store's
-    /// content-creation budget rate from now (#17578).
+    /// content-creation budget pacing from now (#17578, #17602). The hold is
+    /// not the pacing's and stands as it was.
     pub fn set_roster(&self, roster: Roster) {
         let expected = roster.fleet_mode_hosts();
-        let (rate, warning) =
+        let (pacing, warning) =
             (roster.write_budget(), roster.write_budget_warning().map(str::to_string));
         self.write_gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .set_rate(self.clock.now(), rate);
+            .set_pacing(self.clock.now(), pacing);
         if let Some(warning) = warning {
             log::warn!("fleet-dispatch: {warning}");
         }
@@ -1441,10 +1445,11 @@ impl<I: Identity> Server<I> {
                         probe = Some(gate.probe_started(now, host, &permit_id));
                     }
                     log::debug!(
-                        "fleet-dispatch: write permit to {host} ({} as {}, {} left)",
+                        "fleet-dispatch: write permit to {host} ({} as {}, {})",
                         req.class.as_str(),
                         req.writer,
                         gate.level(now, writer)
+                            .map_or_else(|| "unpaced".to_string(), |left| format!("{left} left"))
                     );
                     call.result = "granted";
                     call.reason = Some(req.class.as_str().to_string());
