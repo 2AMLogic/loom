@@ -320,7 +320,12 @@ pub fn tracks_files_under(worktree: &Path, rel: &str) -> Option<bool> {
 /// type could not be read), so the directory is not proven free of a
 /// repository. Callers keep it.
 pub fn nested_repository(worktree: &Path, rel: &str) -> Result<Option<String>, String> {
-    let mut stack = vec![(worktree.join(rel), rel.to_string())];
+    let root = worktree.join(rel);
+    let meta = fs::symlink_metadata(&root).map_err(|e| format!("cannot list {rel}: {e}"))?;
+    if meta.is_symlink() {
+        return Err(format!("cannot list {rel}: symlink"));
+    }
+    let mut stack = vec![(root, rel.to_string())];
     while let Some((dir, rel)) = stack.pop() {
         let unlisted = |e: std::io::Error| format!("cannot list {rel}: {e}");
         let (mut head, mut objects) = (false, false);

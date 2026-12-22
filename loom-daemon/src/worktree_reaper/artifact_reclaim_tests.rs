@@ -775,6 +775,75 @@ fn kept_reason<'r>(report: &'r ReclaimReport, name: &str) -> &'r str {
     &kept[0].1
 }
 
+#[test]
+#[serial]
+fn a_cargo_root_inside_a_kept_directory_shares_its_keep_decision() {
+    use crate::generated_artifact::build_tree::tests::cargo_tree;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = worktree(tmp.path(), "issue-44");
+    cargo_tree(&wt.join("target/cargo"));
+    let checkout = wt.join("target/cargo/tmp/source");
+    let rev = plant(Nested::Checkout, &checkout, tmp.path());
+    cargo_tree(&wt.join("target-other"));
+
+    for dry_run in [true, false] {
+        let report = reclaim_kept(
+            tmp.path(),
+            &issue_class(&open_issue),
+            dry_run,
+            Duration::ZERO,
+            &free_probes(),
+            &never_stop,
+        );
+        assert_eq!(report.reclaimed, vec![(44, vec!["target-other".into()])], "{report:?}");
+        assert!(kept_reason(&report, "target").contains("target/cargo/tmp/source"));
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_work_survives(Nested::Checkout, &checkout, &rev, "target/cargo/tmp/source");
+        assert_eq!(wt.join("target-other").exists(), dry_run);
+    }
+}
+
+#[test]
+#[serial]
+fn removal_rechecks_fixed_directories_for_repositories_after_collection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = worktree(tmp.path(), "issue-45");
+    fill(&wt.join("coverage"), 1024);
+    fill(&wt.join(".venv"), 1024);
+    fill(&wt.join("node_modules"), 1024);
+    let probes = free_probes();
+    let mut report = ReclaimReport::default();
+    let candidates = collect(
+        tmp.path(),
+        &issue_class(&open_issue),
+        SystemTime::now(),
+        Duration::ZERO,
+        probes.euid,
+        &mut report,
+    );
+    assert_eq!(candidates.len(), 3, "{report:?}");
+
+    let checkout = wt.join("coverage/source");
+    let rev = plant(Nested::Checkout, &checkout, tmp.path());
+    // The scan of this candidate can no longer finish without following a link.
+    let moved = tmp.path().join("moved-venv");
+    fs::rename(wt.join(".venv"), &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, wt.join(".venv")).unwrap();
+    for dry_run in [true, false] {
+        let mut report = report.clone();
+        remove(candidates.clone(), dry_run, &probes, &never_stop, &mut report);
+        assert_eq!(report.reclaimed, vec![(45, vec!["node_modules".into()])], "{report:?}");
+        assert!(kept_reason(&report, "coverage").contains("coverage/source"));
+        let why = kept_reason(&report, ".venv");
+        assert!(why.contains("check incomplete") && why.contains("symlink"), "{why}");
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_work_survives(Nested::Checkout, &checkout, &rev, "late checkout");
+        assert!(wt.join(".venv").is_symlink());
+        assert_eq!(wt.join("node_modules").exists(), dry_run);
+    }
+}
+
 /// The loss this guards against: the outer index tracks nothing under a
 /// nested repository, so every earlier gate passes it. Each form, at the top
 /// of `target/` and at two depths below it, in a worktree whose plain
@@ -870,12 +939,14 @@ fn a_repository_nested_in_any_fixed_name_directory_keeps_that_directory() {
 #[test]
 #[serial]
 fn a_directory_the_nested_repository_walk_cannot_finish_is_kept() {
+    use crate::generated_artifact::build_tree::tests::cargo_tree;
     use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let wt = worktree(tmp.path(), "issue-42");
     fill(&wt.join("target"), 1024);
     fill(&wt.join("node_modules"), 1024);
-    let sealed = wt.join("target/debug/sealed");
+    cargo_tree(&wt.join("target/cargo"));
+    let sealed = wt.join("target/cargo/tmp/sealed");
     let rev = plant(Nested::Checkout, &sealed.join("repo"), tmp.path());
     fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000)).unwrap();
     let blind = fs::read_dir(&sealed).is_err(); // false when running as root
@@ -889,9 +960,9 @@ fn a_directory_the_nested_repository_walk_cannot_finish_is_kept() {
     let why = kept_reason(&report, "target");
     if blind {
         assert!(why.contains("check incomplete"), "{why}");
-        assert!(why.contains("cannot list target/debug/sealed:"), "{why}");
+        assert!(why.contains("cannot list target/cargo/tmp/sealed:"), "{why}");
     } else {
-        assert!(why.contains("nested Git repository at target/debug/sealed/repo"), "{why}");
+        assert!(why.contains("nested Git repository at target/cargo/tmp/sealed/repo"), "{why}");
     }
 }
 

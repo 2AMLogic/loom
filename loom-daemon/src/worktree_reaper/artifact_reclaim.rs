@@ -40,7 +40,9 @@
 //! passes all three. After that gate [`collect`] therefore walks each
 //! fixed-name directory for Git metadata ([`build_tree::nested_repository`])
 //! and keeps the whole directory when it finds any, or when the walk cannot
-//! finish.
+//! finish. A discovered Cargo root inside that directory shares the parent's
+//! decision. [`remove`] repeats the scan for each fixed-name candidate before
+//! its final process and open-handle probes, including on dry runs.
 //!
 //! Every such directory is kept, including one whose repository is nobody's
 //! work: a dependency's fixture, a tool's cache clone, or a test fixture left
@@ -56,8 +58,8 @@
 //! it at `info` with its bytes and the repository's path, which is how an
 //! operator finds one worth deleting by hand.
 //!
-//! Agent-chosen cargo target directories are not walked: what may sit inside
-//! one is [`build_tree::prove_build_tree`]'s question (#17652).
+//! Cargo targets outside fixed-name directories use [`build_tree::prove_build_tree`]
+//! to decide what may sit inside them (#17652).
 //!
 //! # Logging (#11071)
 //!
@@ -239,13 +241,17 @@ pub struct WorktreeClass<'a> {
     pub classify: &'a dyn Fn(&Path, u32) -> WorktreeDecision,
 }
 
+fn fixed_artifact_names() -> impl Iterator<Item = &'static str> {
+    crate::worktree_ops::orphan_recovery::BUILD_ARTIFACT_PATTERNS
+        .iter()
+        .map(|p| p.trim_end_matches('/'))
+}
+
 /// The artifact directories present at the top of `worktree`: a directory,
 /// or a symlink (reported so it can be kept with a reason). A regular file
 /// that shares a pattern name (`Cargo.lock`) is never one.
 fn artifact_dirs(worktree: &Path) -> Vec<(String, PathBuf, std::fs::Metadata)> {
-    crate::worktree_ops::orphan_recovery::BUILD_ARTIFACT_PATTERNS
-        .iter()
-        .map(|p| p.trim_end_matches('/'))
+    fixed_artifact_names()
         .filter_map(|name| {
             let path = worktree.join(name);
             let meta = std::fs::symlink_metadata(&path).ok()?;
@@ -255,15 +261,12 @@ fn artifact_dirs(worktree: &Path) -> Vec<(String, PathBuf, std::fs::Metadata)> {
 }
 
 /// Content-discovered cargo build roots below `worktree` (#11193), minus
-/// those the fixed-name list already covers.
+/// the fixed-name directories and their descendants. Only the parent is
+/// evaluated, measured and reported, whether it is kept or reclaimed.
 fn discovered_roots(worktree: &Path) -> Vec<BuildRoot> {
     build_tree::discover_build_roots(worktree)
         .into_iter()
-        .filter(|root| {
-            !crate::worktree_ops::orphan_recovery::BUILD_ARTIFACT_PATTERNS
-                .iter()
-                .any(|p| p.trim_end_matches('/') == root.rel)
-        })
+        .filter(|root| !fixed_artifact_names().any(|name| Path::new(&root.rel).starts_with(name)))
         .collect()
 }
 
@@ -390,19 +393,17 @@ pub fn collect(
                 ));
                 continue;
             }
-            match build_tree::tracks_files_under(&worktree, &name) {
-                Some(false) => match nested_repository_keep_reason(&worktree, &name) {
-                    None => candidates.push(dir(&name, measured(&meta, &path))),
-                    Some(why) => report.kept.push((dir(&name, measured(&meta, &path)), why)),
-                },
-                Some(true) => report.kept.push((
-                    dir(&name, measured(&meta, &path)),
-                    "git tracks files under it: not build output".to_string(),
-                )),
-                None => report.kept.push((
-                    dir(&name, measured(&meta, &path)),
+            let keep_reason = match build_tree::tracks_files_under(&worktree, &name) {
+                Some(false) => nested_repository_keep_reason(&worktree, &name),
+                Some(true) => Some("git tracks files under it: not build output".to_string()),
+                None => Some(
                     "git cannot list tracked files under it: not proven build output".to_string(),
-                )),
+                ),
+            };
+            let artifact = dir(&name, measured(&meta, &path));
+            match keep_reason {
+                Some(why) => report.kept.push((artifact, why)),
+                None => candidates.push(artifact),
             }
         }
         for root in discovered_roots(&worktree) {
@@ -455,6 +456,12 @@ pub fn remove(
             continue;
         }
         let path = artifact.path();
+        if fixed_artifact_names().any(|name| name == artifact.name) {
+            if let Some(why) = nested_repository_keep_reason(&artifact.worktree, &artifact.name) {
+                report.kept.push((artifact, why));
+                continue;
+            }
+        }
         let holders = (probes.executing_within)(&path);
         if !holders.is_empty() {
             let reason = ProtectedArtifact {

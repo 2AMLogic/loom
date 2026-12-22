@@ -10038,7 +10038,10 @@ cannot finish keeps the directory too (`nested Git repository check
 incomplete`). A leftover test fixture or a tool's cache clone is not told apart
 from real work, so the directory stays on every pass, the below-floor one
 included, until the repository is deleted or the worktree itself is removed.
-Agent-chosen cargo target directories are not walked for one (#17652).
+A Cargo target inside a fixed-name directory shares its parent's decision.
+The reaper repeats the repository scan just before removing a fixed-name
+directory or reporting its removal in a dry run. Independently discovered
+Cargo targets outside those directories use the build-tree proof (#17652).
 
 #### Pressure-triggered deep clean (#5919)
 
