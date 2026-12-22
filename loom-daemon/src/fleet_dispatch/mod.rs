@@ -21,8 +21,8 @@
 //! - [`write_budget`]: the captain's content-creation budget per writer
 //!   identity, pure on an injected monotonic clock (#17578): the token
 //!   bucket that bounds the fleet's content writes at the store's rate —
-//!   sized above the measured ordinary demand, or off (#17602) — proposals
-//!   waiting before verdicts.
+//!   sized above a replay workload for an ordinary hour, or off (#17602) —
+//!   proposals waiting before verdicts.
 //! - [`write_gate`]: the one gate a content-creating permit passes: the
 //!   hold, then the budget (#17578).
 //! - [`write_permit`]: the worker's side of it: a direct content-creating
