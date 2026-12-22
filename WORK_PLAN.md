@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-22T07:26:21Z (snapshot; compare against live labels)_
+_Generated: 2026-12-22T09:40:03Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -52,7 +52,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work}
 - **#17556**: Captain-managed burst mode: a time-boxed config overlay switched at runtime, with a real expiry *(held)*
 - **#17573**: Fleet-wide budget and backoff for GitHub content creation: a write burst blocked the writer App and stopped all dispatch *(held)*
-- **#17602**: Write budget in v0.20.164 is below the fleet's normal claim rate and cannot be turned off
+- **#17602**: Write budget in v0.20.164 is below the fleet's normal claim rate and cannot be turned off *(held)*
 
 ## Ready
 
@@ -88,7 +88,7 @@ Issues currently being built (`loom:building`).
 - **#17445**: seat-reclaim: reclaim idle Cargo target/ caches in preserved worktrees and step/pytest scratch under /workspace/{cache,work}
 - **#17469**: Vendored guard-destructive-generic.sh lacks the tmpfs-scratch-dir category the canonical guard has, so Repo Skills' deferral heal silently drops it
 - **#17470**: Champion waiver proof reports an existing upstream release tag as 'not found', parking clean rollout PRs
-- **#17602**: Write budget in v0.20.164 is below the fleet's normal claim rate and cannot be turned off
+- **#17568**: Guard shadow: record the evaluated-call population so the #17242 parse-rate and latency gates can be measured
 
 ## PRs Awaiting Review
 
@@ -225,16 +225,18 @@ Issues carrying `loom:curated`.
 - **#17488**: Codex Judge takes leases on held PRs and never posts a verdict (#17413, #17463) *(curated)* *(held)*
 - **#17492**: Ratification lane dispatches no key for a head the gate reports as waiting on both keys *(curated)* *(held)*
 - **#17497**: Workspace volume sampler keeps the disk busy and makes disk_io_busy read as saturated *(curated)* *(held)*
+- **#17548**: One shared host budget for step dispatch and the role runner *(curated)* *(held)*
 - **#17555**: Doctor step: some fixed rows move the head without recording head_sha *(curated)* *(held)*
 - **#17556**: Captain-managed burst mode: a time-boxed config overlay switched at runtime, with a real expiry *(curated)* *(held)*
+- **#17568**: Guard shadow: record the evaluated-call population so the #17242 parse-rate and latency gates can be measured *(curated)*
 - **#17573**: Fleet-wide budget and backoff for GitHub content creation: a write burst blocked the writer App and stopped all dispatch *(curated)* *(held)*
 - **#17576**: Dispatch merges/reviews/fixes during a content-creation hold (lease comment contract) *(curated)* *(held)*
 - **#17577**: Route role agents' plain-gh reads off the writer credential *(curated)* *(held)*
-- **#17602**: Write budget in v0.20.164 is below the fleet's normal claim rate and cannot be turned off *(curated)*
+- **#17602**: Write budget in v0.20.164 is below the fleet's normal claim rate and cannot be turned off *(curated)* *(held)*
 
 ## Proposed (Architect / Hermit)
 
-- **#17568**: Guard shadow: record the evaluated-call population so the #17242 parse-rate and latency gates can be measured *(architect)* *(held)*
+- **#17568**: Guard shadow: record the evaluated-call population so the #17242 parse-rate and latency gates can be measured *(architect)*
 
 ## Epics
 
@@ -255,10 +257,10 @@ Issues carrying `loom:curated`.
 | Important | 24 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 8 |
-| Held, no other bucket | 30 |
+| Held, no other bucket | 29 |
 | PRs awaiting review | 1 |
 | Approved PRs awaiting merge | 3 |
-| Curated | 123 |
+| Curated | 125 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 7 |
 <!-- guide:plan-body:end -->
