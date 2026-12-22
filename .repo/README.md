@@ -22,9 +22,12 @@ A `stable` channel at or above `min_version` in `install-metadata.json`:
 ./install.sh --host --root /opt/2amlogic --channel stable
 ```
 
-The `SessionStart` hooks in `.claude/settings.json` run the channel's dispatcher
-and **fail closed**: with no channel, or one older than `min_version`, a session
-in this repository does not start and the message names the command above.
+The `SessionStart` hooks in `.claude/settings.json` run the channel's dispatcher.
+With no channel, or one older than `min_version`, the hook exits 2 and prints
+the version error with the command above, and the Repo Skills handoff is
+skipped. **The session itself still starts**: Claude Code records the failed
+hook and carries on. Nothing here refuses a whole session; that would need
+enforcement at session launch.
 
 ## Migrating a checkout that had a copy install
 
@@ -34,21 +37,43 @@ per-checkout state: `config.json` and `logs/`.
 
 Pulling the commit that adds the links **replaces that directory with the
 symlink and deletes its contents** — git treats ignored files as expendable and
-keeps no copy. To keep the state, do one of these *before* pulling:
+keeps no copy. To keep the state, move it out *before* pulling. Start from a
+checkout with no uncommitted changes to tracked files (commit them, or put them
+on a branch, first): the steps below assume `git status` shows nothing modified.
+
+**By hand** — stops instead of overwriting anything already in `.repo/`:
 
 ```bash
-# Preferred: let the installer migrate (moves config.json and logs/ to .repo/)
-/path/to/2AMLogic/repo/install.sh --link --no-codex -y .
-git checkout -- CLAUDE.md .claude/settings.json   # the pull brings the tracked versions
-rm -f .repo/install-metadata.json                 # likewise
-
-# Or by hand
+git diff --quiet && git diff --cached --quiet || { echo "commit or branch your changes first"; exit 1; }
 mkdir -p .repo
-[ -f .claude/skills/repo/config.json ] && mv .claude/skills/repo/config.json .repo/config.json
-[ -d .claude/skills/repo/logs ] && mv .claude/skills/repo/logs .repo/logs
+if [ -f .claude/skills/repo/config.json ]; then
+  [ -e .repo/config.json ] && { echo ".repo/config.json exists: merge the two by hand"; exit 1; }
+  mv .claude/skills/repo/config.json .repo/config.json
+fi
+if [ -d .claude/skills/repo/logs ]; then
+  [ -e .repo/logs ] && { echo ".repo/logs exists: merge the two by hand"; exit 1; }
+  mv .claude/skills/repo/logs .repo/logs
+fi
 ```
 
-A checkout with neither file loses nothing. Linked worktrees created by Loom
+**With the installer** — it moves `config.json` and `logs/` to `.repo/` and
+refuses on a conflicting config or differing log entries, but it also edits
+`CLAUDE.md` and `.claude/settings.json` and writes `.repo/install-metadata.json`,
+all of which the pull brings in tracked form:
+
+```bash
+git diff --quiet && git diff --cached --quiet || { echo "commit or branch your changes first"; exit 1; }
+/path/to/2AMLogic/repo/install.sh --link --no-codex -y .
+git diff -- CLAUDE.md .claude/settings.json   # only the installer's edits, since the tree was clean
+git checkout -- CLAUDE.md .claude/settings.json
+rm -f .repo/install-metadata.json
+```
+
+Then pull. The `git checkout --` is safe only because the first line proved
+those files had no edits of yours; never run it without that check, since it
+discards every unstaged change in both files.
+
+A checkout with neither `config.json` nor `logs/` loses nothing. Linked worktrees created by Loom
 never had a copy install (the directory is ignored, so it is absent from a new
 worktree) and need no step.
 
