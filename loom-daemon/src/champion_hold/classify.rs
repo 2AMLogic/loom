@@ -376,6 +376,33 @@ mod tests {
     }
 
     #[test]
+    fn a_held_pr_routed_again_after_a_new_cap_is_not_stray() {
+        // #17475 (#17616): a fresh hold notice follows the first
+        // recommendation, so that one answers for no label now. The
+        // recommendation the pass posts for the new cap episode does.
+        let rec = format!("{CAPPED_HOLD_RECOMMENDATION_MARKER}\nreview, close or release");
+        let cap = format!("{}\nParked", crate::champion_hold::DOCTOR_CYCLE_CAP_MARKER);
+        let receipt = "<!-- loom:doctor-cycle-grant consumed head=abc1234 routing=kept grant=5 -->";
+        let capped_again = vec![
+            hold(),
+            cap.clone(),
+            rec.clone(),
+            receipt.to_string(),
+            hold(),
+            cap.clone(),
+            cap,
+        ];
+        let doctor = ["loom:changes-requested", "loom:blocked", "loom:operator"];
+        assert!(stray_operator_candidate(&doctor, &capped_again), "no routing in this episode");
+        let routed = [capped_again, vec![rec]].concat();
+        assert!(!stray_operator_candidate(&doctor, &routed));
+        assert_eq!(
+            classify_operator(&doctor, &routed, Some(OperatorAdder::Fleet)).line(17475),
+            "LOOM-CHAMPION-HOLD state=champion-hold pr=17475 detail=merge-risk"
+        );
+    }
+
+    #[test]
     fn no_hold_or_no_operator_is_never_stray() {
         let f = Some(OperatorAdder::Fleet);
         // No standing marker: another actor's park, whoever added the label.

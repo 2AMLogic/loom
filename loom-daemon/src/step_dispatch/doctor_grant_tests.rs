@@ -306,6 +306,69 @@ fn a_current_grant_is_consumed_once_under_the_lease_with_the_routing_off() {
     assert!(plain.writes[2].contains("routing=kept grant=3"), "{:?}", plain.writes);
 }
 
+/// #17475 after the Capped-PR Recovery Pass routed its second cap episode
+/// (#17616): the first grant kept the routing, a fresh hold notice and two
+/// cap records followed, and the pass added `loom:operator` and posted a
+/// second recommendation. `rerouted: false` leaves that recommendation out.
+fn capped_again(rerouted: bool) -> FakeForge {
+    let stamped = |mut record: Value, at: &str| {
+        record["created_at"] = at.into();
+        record
+    };
+    let rec = crate::champion_hold::CAPPED_HOLD_RECOMMENDATION_MARKER;
+    let first = doctor_grant::handback_body(&consumed_body(&grant(21, H1), false), 21, H2).unwrap();
+    let mut thread = vec![
+        bot(1, "<!-- champion:merge-risk-hold -->\nheld"),
+        bot(2, "<!-- loom:doctor-cycle-cap -->\nparked"),
+        stamped(bot(20, rec), "2026-12-20T20:29:10Z"),
+        grant_record(21, H1),
+        bot(22, &first),
+        bot(23, "<!-- champion:merge-risk-hold -->\nheld at the new head"),
+        bot(24, &format!("<!-- loom:verdict-sha sha={H2} verdict=changes-requested -->")),
+        bot(25, "<!-- loom:doctor-cycle-cap -->\nparked"),
+        bot(26, "<!-- loom:doctor-cycle-cap -->\nparked"),
+    ];
+    if rerouted {
+        thread.push(stamped(bot(27, rec), "2026-12-22T16:00:01Z"));
+    }
+    thread.push(grant_record(28, H2));
+    FakeForge {
+        thread,
+        head: Some(H2.into()),
+        // The pass labels first, then posts the recommendation.
+        operator_event: Some(("loom-self[bot]".into(), "2026-12-22T16:00:00Z".parse().unwrap())),
+        labels: vec![
+            "loom:changes-requested".into(),
+            "loom:blocked".into(),
+            OPERATOR.into(),
+        ],
+        ..FakeForge::default()
+    }
+}
+
+#[test]
+fn a_grant_after_the_second_routing_is_consumed_with_the_routing_off() {
+    let p = policy();
+    let g = grant(28, H2);
+    let mut forge = capped_again(true);
+    let applied = forge.operator_event.clone().unwrap();
+    assert!(owns_routing(&forge.thread, &applied), "the new recommendation owns the label");
+    let receipt = consume_with(&mut forge, 21, &g, &p, "step-doctor-21-2").unwrap();
+    assert!(receipt.restore_routing, "the close restores what this consumption takes off");
+    assert!(receipt.body.contains("routing=removed grant=28"), "{}", receipt.body);
+    assert_eq!(forge.labels, vec!["loom:changes-requested", "loom:blocked"]);
+
+    // Without it nothing vouches for the label: the first recommendation
+    // predates both the fresh hold notice and this application.
+    let mut unrouted = capped_again(false);
+    assert!(!owns_routing(&unrouted.thread, &applied));
+    refusal(
+        REASON_ROUTING,
+        consume_with(&mut unrouted, 21, &g, &p, "step-doctor-21-2").unwrap_err(),
+    );
+    assert!(unrouted.labels.contains(&OPERATOR.to_string()));
+}
+
 #[test]
 fn every_refusal_leaves_the_grant_unspent() {
     let p = policy();

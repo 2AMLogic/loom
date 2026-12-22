@@ -382,6 +382,15 @@ the operator inbox with `loom:operator`.
   restores the inbox once. Another pass needs a fresh grant. Champion checks
   this cycle before applying its forward-progress exception, including on a
   sweep-capped PR that never carried a Champion hold or an inbox label.
+- **Capped again with the routing kept.** A consumption that found
+  `loom:operator` already off (`routing=kept`: the person cleared the inbox
+  item, then granted) took nothing off, so the close restores nothing. The
+  cap record that ends such a cycle opens a new cap episode, and the
+  Capped-PR Recovery Pass routes it: `loom:operator` and a new
+  recommendation, once per cap episode (#17616, below). While the close
+  still owes a label it took off, the pass waits for it
+  (`champion-hold capped-routing` answers `restoring`), so an episode never
+  gets both.
 
 Each lifecycle transition is one span (`telemetry-schema.md`:
 `doctor_grant.issued`, `doctor_grant.consumed`, `doctor_grant.expired`).
@@ -427,6 +436,18 @@ close it or remove the hold, and adds `loom:operator` (the inbox, #11905). Only
 a human removes that label (`labels migrate --holds` leaves it); removing it
 releases nothing. Find such PRs with
 `gh pr list --label loom:blocked --label loom:changes-requested`.
+
+The routing is once per cap episode (#17616), not once per PR.
+`loom-daemon champion-hold capped-routing --pr <N>` reads the trusted thread
+and answers `route` for a first cap, and again when a cap record follows the
+newest routing **and** Doctor was admitted in between: by an operator's
+cycle grant (its receipt) or by a fresh hold notice. Three things are never a
+new episode: a second cap record for the same park (they can land seconds
+apart), a human's removal of `loom:operator`, and a cap record an
+operator has since answered with a grant (`granted`). A routing is the
+recommendation comment or a grant receipt the close marked
+`routing=restored`, so the pass and the grant close route each episode once
+between them.
 
 ### The out-of-band AC hold on an issue (#6883)
 

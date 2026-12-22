@@ -4,10 +4,16 @@
 #
 # Extract-and-execute (#7979): the SHIPPED bash block that follows "Route it
 # to the operator inbox once" in champion-pr-merge.md is run with `gh`,
-# `$GH_READ` and `post-comment.sh` stubbed. It must post the
-# marker-guarded recommendation and add `loom:operator` once, never touch
-# `loom:blocked`, and do nothing when the marker already stands (a human may
-# have removed `loom:operator` since; only a human removes it).
+# `loom-daemon` and `post-comment.sh` stubbed. It must post the
+# marker-opened recommendation and add `loom:operator` when
+# `champion-hold capped-routing` answers `route`, never touch `loom:blocked`,
+# and write nothing on any other answer (the episode is routed already, and a
+# human may have removed `loom:operator` since; only a human removes it).
+#
+# #17616: the answer is once per cap episode, not once per PR. The daemon
+# decides it from the trusted thread (`champion_hold::capped_routing`, whose
+# unit tests carry the #17200 and #17475 threads); this test holds the block
+# to that answer.
 #
 # Hermetic: no network, no forge, no tokens.
 #
@@ -46,9 +52,10 @@ BLOCK=$(awk '
     inside { print }
 ' "$CHAMPION_MD")
 
-echo "Test 1: the shipped block exists and is marker-guarded"
+echo "Test 1: the shipped block exists and is guarded by the daemon's answer"
 if [[ -n "$BLOCK" ]]; then pass "block extracted"; else fail "block not found in $CHAMPION_MD"; fi
-assert_contains "$BLOCK" '<!-- champion:capped-hold-recommendation -->' "guarded by the recommendation marker"
+assert_contains "$BLOCK" '<!-- champion:capped-hold-recommendation -->' "posts under the recommendation marker"
+assert_contains "$BLOCK" 'loom-daemon champion-hold capped-routing --pr "$PR_NUMBER")" = route' "writes only on an affirmative route"
 assert_contains "$BLOCK" '--add-label "loom:operator"' "adds loom:operator"
 assert_lacks "$BLOCK" '--remove-label' "never removes a label"
 
@@ -71,21 +78,27 @@ write_mock() {
 }
 write_mock "$WORK/bin/gh" <<'EOF'
 echo "gh $*" >>"$CALLS"
+[ "$GH_FAILS" != true ]
 EOF
 write_mock "$WORK/.loom/scripts/post-comment.sh" <<'EOF'
 echo "post-comment $1 $2" >>"$CALLS"
 printf '%s\n' "$4" >"$BODY_FILE"
 EOF
-write_mock "$WORK/bin/gh-read" <<'EOF'
-echo "$MARKER_STANDS"
-EOF
+# `unreadable` is a failed read (exit 3); `old-daemon` is a loom-daemon
+# without the verb (clap's usage error, exit 2). Neither prints an answer.
 write_mock "$WORK/bin/loom-daemon" <<'EOF'
-[ "$*" = "champion-hold capped-recovery --pr 42" ] && [ "$TEST_RECOVERY" != unreadable ] || exit 3
-echo "$TEST_RECOVERY"
+case "$*" in
+    "champion-hold capped-recovery --pr 42") answer=$TEST_RECOVERY ;;
+    "champion-hold capped-routing --pr 42") answer=$TEST_ROUTING ;;
+    *) exit 3 ;;
+esac
+[ "$answer" != unreadable ] || exit 3
+[ "$answer" != old-daemon ] || exit 2
+echo "$answer"
 EOF
 trap - ERR
 
-# The shipped blocks use only shell builtins and these four mocks. Give them
+# The shipped blocks use only shell builtins and these three mocks. Give them
 # a fresh shell with no host credentials, exported functions, or fallback PATH.
 CALLS="$WORK/calls.log"
 run_block() (
@@ -93,12 +106,12 @@ run_block() (
     : >"$CALLS"
     : >"$WORK/body.txt"
     env -i HOME="$WORK/home" GH_CONFIG_DIR="$WORK/gh-config" PATH="$WORK/bin" \
-        CALLS="$CALLS" BODY_FILE="$WORK/body.txt" GH_READ="$WORK/bin/gh-read" \
+        CALLS="$CALLS" BODY_FILE="$WORK/body.txt" \
         PR_NUMBER=42 PRIOR_GRANTS=0 "${@:2}" "$BASH" -uo pipefail -c "$1"
 )
 
-echo "Test 2: first pass posts the recommendation, then routes to the inbox"
-run_block "$BLOCK" MARKER_STANDS=false
+echo "Test 2: a cap episode with no routing -> the label, then the recommendation"
+run_block "$BLOCK" TEST_ROUTING=route
 OUT=$(cat "$CALLS")
 assert_contains "$OUT" "post-comment 42 --pr" "posts one comment"
 assert_contains "$OUT" 'gh pr edit 42 --add-label loom:operator' "adds loom:operator"
@@ -117,11 +130,37 @@ else
     fail "loom:operator must be added first, got: $FIRST"
 fi
 assert_lacks "$OUT" "loom:blocked" "never edits loom:blocked"
+if [[ "$(grep -c . "$CALLS")" -eq 2 ]]; then
+    pass "one label write and one comment, nothing else"
+else
+    fail "expected exactly two forge writes, got: $OUT"
+fi
+if grep -q '^<!-- loom:doctor-cycle-grant' <<<"$BODY"; then
+    fail "the recommendation must not carry a grant marker on a line of its own: $BODY"
+else
+    pass "names the grant marker in prose only (a grant is a human's own comment)"
+fi
 
-echo "Test 3: the marker stands -> no comment, no label (idempotent)"
-run_block "$BLOCK" MARKER_STANDS=true
+echo "Test 3: the episode is routed already -> no comment, no label (idempotent)"
+# `routed`: the recommendation stands and no later cap record opened a new
+# episode, whether or not a human has removed loom:operator since.
+# `restoring`: the grant close owes the label. `granted`: an operator's grant
+# answers the cap. A failed read and an older daemon answer nothing.
+for answer in routed restoring granted unreadable old-daemon ""; do
+    run_block "$BLOCK" TEST_ROUTING="$answer"
+    OUT=$(cat "$CALLS")
+    if [[ -z "$OUT" ]]; then
+        pass "no forge writes on '${answer:-<empty>}'"
+    else
+        fail "expected no writes on '${answer:-<empty>}', got: $OUT"
+    fi
+done
+
+echo "Test 3b: a failed label write posts no recommendation (the next pass retries)"
+run_block "$BLOCK" TEST_ROUTING=route GH_FAILS=true || true   # the block reports the failed write
 OUT=$(cat "$CALLS")
-if [[ -z "$OUT" ]]; then pass "no forge writes"; else fail "expected no writes, got: $OUT"; fi
+assert_contains "$OUT" 'gh pr edit 42 --add-label loom:operator' "the label write was attempted"
+assert_lacks "$OUT" "post-comment" "no marker without the label"
 
 echo "Test 4: the forward-progress exception respects the operator cycle"
 RECOVERY_BLOCK=$(awk '
@@ -148,6 +187,16 @@ if grep -qF '(the inbox, #11905)' "$LSM" 2>/dev/null; then
     pass "label-state-machine.md names the inbox routing"
 else
     fail "label-state-machine.md must name the inbox routing ($LSM)"
+fi
+if grep -qF 'once per cap episode (#17616)' "$LSM" 2>/dev/null; then
+    pass "label-state-machine.md says when a re-capped held PR is routed again"
+else
+    fail "label-state-machine.md must say when a re-capped held PR is routed again ($LSM)"
+fi
+if grep -qF 'once per cap episode (#11905, #17616)' "$CHAMPION_MD"; then
+    pass "the pass text says the same"
+else
+    fail "champion-pr-merge.md must say the routing is once per cap episode"
 fi
 
 echo

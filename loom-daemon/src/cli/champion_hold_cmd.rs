@@ -10,6 +10,8 @@
 //! | `classify`, a hold with `loom:operator`, events unreadable | `state=champion-hold` (no repair this pass) | 0 |
 //! | `classify`, labels or (blocked PR) comments unreadable | (nothing) | 3 |
 //! | `classify`, a clear PR's base unreadable | (nothing) | 3 |
+//! | `capped-routing --pr N` (#17616) | `route`, `routed`, `restoring` or `granted` | 0 |
+//! | `capped-routing`, the pull or the comments unreadable | (nothing) | 3 |
 //! | `merge-failed-marker --pr N --head SHA`, notice due | the marker line | 0 |
 //! | `merge-failed-marker`, notice already posted for this head | (nothing) | 1 |
 //! | `merge-failed-marker`, comments unreadable or no head | (nothing) | 3 |
@@ -23,6 +25,7 @@
 //! pre-#11932 behaviour (`merge-pr.sh`'s label guard still refuses the merge);
 //! on a failed read it skips the PR.
 
+use crate::champion_hold::capped_routing::capped_routing;
 use crate::champion_hold::classify::{
     classify_operator, fetch_operator_adder, merge_failed_notice_due, needs_comments, stacked_base,
     stray_operator_candidate, with_stacked_base, PrClass,
@@ -51,6 +54,13 @@ pub enum ChampionHoldCommand {
     /// Whether Champion may consider its ordinary forward-progress exception.
     /// A human-granted cycle on the current head stays under operator control.
     CappedRecovery(TargetArgs),
+
+    /// Whether the Capped-PR Recovery Pass routes a held PR at the rework cap
+    /// to the operator inbox now (#17616): `route` once per cap episode;
+    /// `routed`, `restoring` (the grant close owes the label) or `granted`
+    /// (an operator's grant answers the cap) when it writes nothing. Exit 3
+    /// with no stdout when a read failed.
+    CappedRouting(TargetArgs),
 
     /// Print the marker to post a "Merge Failed" notice under, when no trusted
     /// notice for `--head` stands yet (exit 0); exit 1 when one does, so the
@@ -182,6 +192,30 @@ impl TargetArgs {
                 .ok_or("base")?;
         stacked_base(&pull).ok_or("base")
     }
+
+    /// The PR's live head, its trusted comment records (oldest first) and
+    /// the operator grant read off them. Exits 3 when any read failed.
+    fn grant_reading(
+        &self,
+        verb: &str,
+        root: &Path,
+    ) -> (String, Vec<Value>, crate::champion_hold::doctor_grant::Reading) {
+        use crate::champion_hold::doctor_grant;
+        let repo = self.repo();
+        let pull = Self::read_json(repo, &format!("repos/{repo}/pulls/{}", self.pr), root)
+            .unwrap_or_else(|| unreadable(verb, self.pr, "pull"));
+        let head = pull
+            .pointer("/head/sha")
+            .and_then(Value::as_str)
+            .filter(|head| doctor_grant::full_head(head))
+            .unwrap_or_else(|| unreadable(verb, self.pr, "head"))
+            .to_owned();
+        let policy = TrustPolicy::for_root(root);
+        let records = trusted_comments(repo, self.pr, root, &policy)
+            .unwrap_or_else(|| unreadable(verb, self.pr, "trusted comments"));
+        let cycle = doctor_grant::read(&records, &policy, &doctor_grant::block_id(&pull, self.pr));
+        (head, records, cycle)
+    }
 }
 
 fn unreadable(verb: &str, pr: u64, what: &str) -> ! {
@@ -208,29 +242,20 @@ impl ChampionHoldCommand {
         crate::forge_cmd::decline_gitea(Some(&root));
         match self {
             ChampionHoldCommand::CappedRecovery(t) => {
-                use crate::champion_hold::doctor_grant;
-                let repo = t.repo();
-                let pull =
-                    TargetArgs::read_json(repo, &format!("repos/{repo}/pulls/{}", t.pr), &root)
-                        .unwrap_or_else(|| unreadable("capped-recovery", t.pr, "pull"));
-                let head = pull
-                    .pointer("/head/sha")
-                    .and_then(Value::as_str)
-                    .filter(|head| doctor_grant::full_head(head))
-                    .unwrap_or_else(|| unreadable("capped-recovery", t.pr, "head"));
-                let policy = TrustPolicy::for_root(&root);
-                let records = trusted_comments(repo, t.pr, &root, &policy)
-                    .unwrap_or_else(|| unreadable("capped-recovery", t.pr, "trusted comments"));
-                let cycle =
-                    doctor_grant::read(&records, &policy, &doctor_grant::block_id(&pull, t.pr));
+                let (head, _, cycle) = t.grant_reading("capped-recovery", &root);
                 println!(
                     "{}",
-                    if cycle.operator_cycle_at(head) {
+                    if cycle.operator_cycle_at(&head) {
                         "parked"
                     } else {
                         "eligible"
                     }
                 );
+                Ok(())
+            }
+            ChampionHoldCommand::CappedRouting(t) => {
+                let (head, records, cycle) = t.grant_reading("capped-routing", &root);
+                println!("{}", capped_routing(&records, &cycle, &head).token());
                 Ok(())
             }
             ChampionHoldCommand::Classify(t) => {

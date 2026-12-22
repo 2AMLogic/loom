@@ -2005,8 +2005,9 @@ else
   #     when (a)-(d) fired.
   HOLD_LABEL_NOW=$(jq -r '[.labels[].name] | any(. == "loom:blocked")' <<<"$PR_JSON")
   # A `loom:operator` removal after the capped-hold recommendation (#11905) clears
-  # the inbox item, never the hold: only earlier removals can be a release.
-  REC_AT=$(jq -r '[.comments[] | select(.body | startswith("<!-- champion:capped-hold-recommendation -->"))] | last | .createdAt // ""' <<<"$PR_JSON")
+  # the inbox item, never the hold: only earlier removals can be a release. The
+  # FIRST recommendation bounds them: a re-capped PR carries several (#17616).
+  REC_AT=$(jq -r '[.comments[] | select(.body | startswith("<!-- champion:capped-hold-recommendation -->"))] | first | .createdAt // ""' <<<"$PR_JSON")
   MANUAL_RELEASE_SINCE_HOLD=false; LABEL_REPAIR=false
   if [ "$HOLD_LABEL_NOW" = false ]; then
     if REMOVED_BY=$(gh api "repos/{owner}/{repo}/issues/$PR_NUMBER/events" --paginate --jq \
@@ -4981,12 +4982,16 @@ OP_HOLDS=$(loom-daemon labels list --property operator_gate --with-retired 2>/de
 human's**: only a human releases its `loom:blocked`. If it also hit the
 Doctor-cycle cap (a trusted `<!-- loom:doctor-cycle-cap -->` comment, or a
 legacy `doctor cycle exhausted` line, after the hold), Doctor no longer works
-it. Route it to the operator inbox once (#11905); never remove
+it. Route it to the operator inbox once per cap episode (#11905, #17616); never remove
 `loom:blocked`, never grant a cycle, skip the steps below:
 
 ```bash
-REC="<!-- champion:capped-hold-recommendation -->"  # once: a human may remove loom:operator
-if [ "$("$GH_READ" pr view "$PR_NUMBER" --json comments --jq "[.comments[].body] | any(startswith(\"$REC\"))")" != true ]; then
+REC="<!-- champion:capped-hold-recommendation -->"  # a human may remove loom:operator
+# Once per cap episode, read off the trusted thread (#17616): `route` on a
+# first cap, and again when Doctor was admitted since the last routing (an
+# operator grant, a fresh hold notice) and the PR is capped again. Any other
+# answer, an unread thread or an older loom-daemon writes nothing.
+if [ "$(loom-daemon champion-hold capped-routing --pr "$PR_NUMBER")" = route ]; then
   # Label first: a failed label write leaves no marker, so the next pass retries.
   gh pr edit "$PR_NUMBER" --add-label "loom:operator" &&
   ./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "$REC
@@ -5000,6 +5005,17 @@ fi
 ```
 
 **The query skips any PR with an operator hold**: it is already routed to a human. Process the rest oldest first.
+
+**Why a held PR is routed again.** An operator's grant or a fresh hold notice
+admits Doctor once more, and a blocking review then parks the PR under a new
+cap record. That is a new episode and gets one routing: the grant close puts
+`loom:operator` back when the consumption took it off (the receipt reads
+`routing=removed`, then `routing=restored`), and this pass routes it when the
+label was already off (`routing=kept`). On a re-route,
+`<WHY_DOCTOR_CANNOT_FINISH_IT>` names what capped the PR this time (the
+blocking review that ended the granted cycle, or the cap under the new hold).
+A second cap record for the same park, and a human's removal of
+`loom:operator`, never cause another routing.
 
 **The one-cycle grant is a human's to give** (#17447). On a held capped PR the
 recommendation above names it beside release and closure: an operator comments

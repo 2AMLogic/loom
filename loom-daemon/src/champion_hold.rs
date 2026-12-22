@@ -33,6 +33,7 @@
 //! The marker strings are a wire format: they live in comments on open PRs.
 
 pub mod calibration;
+pub mod capped_routing;
 pub mod classify;
 pub mod doctor_grant;
 pub mod ratification;
@@ -586,11 +587,17 @@ pub fn doctor_cycle_capped<C: AsRef<str>>(trusted: &[C]) -> bool {
             || c.starts_with(CRITICAL_FILE_HOLD_MARKER)
             || c.starts_with(ratification::HOLD_MARKER)
     });
-    trusted.iter().enumerate().any(|(i, c)| {
-        let c = c.as_ref();
-        hold.is_none_or(|h| i > h)
-            && (c.starts_with(DOCTOR_CYCLE_CAP_MARKER) || c.lines().any(legacy_doctor_cap_line))
-    })
+    trusted
+        .iter()
+        .enumerate()
+        .any(|(i, c)| hold.is_none_or(|h| i > h) && is_doctor_cap_record(c.as_ref()))
+}
+
+/// Whether one trusted comment is a cap record: it opens with
+/// [`DOCTOR_CYCLE_CAP_MARKER`], or carries a legacy terminal cap line
+/// ([`legacy_doctor_cap_line`]).
+pub(crate) fn is_doctor_cap_record(body: &str) -> bool {
+    body.starts_with(DOCTOR_CYCLE_CAP_MARKER) || body.lines().any(legacy_doctor_cap_line)
 }
 
 /// Whether Doctor must stop working a PR (#11861, #17167): the Doctor-cycle
