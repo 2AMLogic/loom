@@ -96,7 +96,9 @@
 //! one), or `LOOM_GUARD_RUST_SHADOW_SAMPLE`, resolved in the same order as
 //! `guards.rustShadow`. A present environment override takes precedence over
 //! the project and legacy settings. A malformed or out-of-range value at the
-//! selected tier disables sampling. The default probability is zero.
+//! selected tier disables sampling and nothing else: the evaluation still
+//! reads the guard settings beside it ([`evaluator_config`]), so the rules
+//! recorded are those of a valid `0`. The default probability is zero.
 //! Its value is fleet sizing, not a default (#17242's rollout;
 //! `defaults/docs/guard-hooks.md`, "Rollout sizing").
 
@@ -110,7 +112,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use loom_guard::config::{load_config_json, Config};
+use loom_guard::config::Config;
 use loom_guard::{Decision, FsProbe, ParseStatus, RepoProbe, Request, Verdict, REQUEST_ENV};
 use serde_json::value::RawValue;
 use serde_json::Value;
@@ -498,7 +500,8 @@ fn repo_of(cwd: Option<&str>, probe: &dyn RepoProbe) -> Option<loom_guard::RepoI
 }
 
 /// Evaluate as the standalone `loom-guard` binary does: the request env, `~`,
-/// and `.loom/config.json` from the checkout (else its primary checkout).
+/// and `.loom/config.json` from the checkout (else its primary checkout),
+/// read by [`evaluator_config`].
 fn evaluate(
     hook: &HookCall,
     env: &dyn Fn(&str) -> Option<String>,
@@ -517,14 +520,48 @@ fn evaluate(
         env: req_env,
     };
     let json = repo_of(hook.cwd.as_deref(), probe).and_then(|info| {
-        load_config_json(Path::new(&info.toplevel))
-            .or_else(|| load_config_json(Path::new(&info.primary)))
+        evaluator_config(Path::new(&info.toplevel))
+            .or_else(|| evaluator_config(Path::new(&info.primary)))
     });
     let cfg = Config::resolve(env, json.as_ref());
     let start = Instant::now();
     let verdict = loom_guard::evaluate_with(&req, &cfg, probe);
     let eval_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
     (verdict, eval_us)
+}
+
+/// How deep [`lenient_value`] rebuilds the evaluator's config: the file, its
+/// `guards`, and `guards.modes` — every object [`Config::resolve`] reads.
+const CONFIG_OBJECT_DEPTH: u8 = 3;
+
+/// `<dir>/.loom/config.json` for [`Config::resolve`], if it exists and is
+/// JSON. The crate's `load_config_json` decodes the file as one [`Value`],
+/// which refuses a number no `f64` holds: `"rustShadowSample": 1e400` would
+/// cost the evaluation every setting beside it (`guards.forceScope`, the
+/// family toggles, `guards.modes`) and move its verdict to the defaults, where
+/// the bash guard's `jq` reads still see them. A setting that does not decode
+/// is absent here; the rest of the file stands.
+fn evaluator_config(dir: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(dir.join(".loom/config.json")).ok()?;
+    lenient_value(&text, CONFIG_OBJECT_DEPTH)
+}
+
+/// `text` as a [`Value`]. An object that does not decode whole is rebuilt
+/// from the members that do (the last of a repeated key, as [`Value`] keeps),
+/// through `depth` levels of objects; anything else that does not decode is
+/// `None`, as is text that is not JSON.
+fn lenient_value(text: &str, depth: u8) -> Option<Value> {
+    if let Ok(value) = serde_json::from_str(text) {
+        return Some(value);
+    }
+    let depth = depth.checked_sub(1)?;
+    let members: BTreeMap<String, &RawValue> = serde_json::from_str(text).ok()?;
+    Some(Value::Object(
+        members
+            .into_iter()
+            .filter_map(|(key, member)| Some((key, lenient_value(member.get(), depth)?)))
+            .collect(),
+    ))
 }
 
 /// `guards.rustShadow` and `guards.rustShadowSample` (module docs), resolved
