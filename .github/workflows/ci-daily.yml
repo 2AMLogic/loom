@@ -154,6 +154,14 @@ jobs:
         # #10343: github-shadow.sql must charge each quota window once; stale host
         # readings, interleaved buckets and reset jitter must not re-charge it.
         run: cargo test --package loom-daemon --features otlp --test signoz_github_shadow_queries -- --ignored --nocapture
+      - name: "Ignored: SigNoz guard-soak queries against a real pinned ClickHouse"
+        if: ${{ !cancelled() }}
+        # #17569: guard-soak.sql, the #17242 switch-over gates over the guard
+        # spans. Only this run shows a log-mode `would` deny is not reported
+        # as a missed catastrophic command, that the shadow join needs the
+        # execution as well as the command hash, and that a failed-step share
+        # over no closed step reads NULL rather than 0.
+        run: cargo test --package loom-daemon --features otlp --test signoz_guard_soak_queries -- --ignored --nocapture
       - name: "Ignored: SigNoz queue-starvation alert rule against a real pinned ClickHouse"
         if: ${{ !cancelled() }}
         # #8528 / #8856: alerts/queue-starvation.json. An alert that returns no rows
