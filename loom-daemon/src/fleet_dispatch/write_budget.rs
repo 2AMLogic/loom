@@ -1,26 +1,18 @@
 //! The captain's content-creation budget per writer identity (#17578, slice 3
 //! of #17573; sized and made configurable by #17602).
 //!
-//! GitHub throttles content creation per actor, and every fleet host writes as
-//! the one dispatch App. So eight hosts each writing at an ordinary pace
-//! together exceeded the writer's ceiling on 2026-12-21 (about 600
-//! content-creating writes in an hour), GitHub blocked the identity, and with
-//! it all dispatch (#17575). The budget bounds the fleet's content-creating
-//! writes: one asks the captain for a permit, and the captain grants at the
-//! rate the fleet store sets ([`Pacing`]).
+//! Direct writes from fleet hosts share one dispatch App. In the 2026-12-21
+//! incident, telemetry counted 598 comment and creation command invocations in
+//! one hour. The number of successful creations is unknown. Shortly after that
+//! hour, GitHub began refusing comments and dispatch stalled (#17573).
 //!
-//! **The rate is the store's, not GitHub's.** Where GitHub's limit sits for
-//! this App is unknown, and nothing here measures it: the writes GitHub
-//! accepted for the App have not been counted. The sizing rests instead on a
-//! replay workload for the busiest ordinary hour of 2026-12-21 (761 spawned
-//! steps taken as claims, 313 comment and creation commands, 135 assumed
-//! merges), which is an estimate built from proxies and not measured demand.
-//! So the budget no longer claims to keep the fleet under a known ceiling:
-//! the default is sized above that replay workload ([`DEFAULT_PER_HOUR`]),
-//! the store may set any rate up to a sanity bound ([`MAX_PER_HOUR`]) or
-//! switch pacing **off** ([`Pacing::Off`]), and the fleet-wide hold
-//! ([`super::write_hold`]), which stands whatever the pacing, is what reacts
-//! to a real block.
+//! The captain paces permits at the rate set in the fleet store ([`Pacing`]).
+//! The 21:00Z replay models 761 spawned steps as claims, 313 command
+//! invocations as direct writes and 135 assumed merges. [`DEFAULT_PER_HOUR`]
+//! gives that workload headroom. GitHub's actual limit for the App is unknown.
+//! The store may set a rate up to [`MAX_PER_HOUR`] or switch pacing off
+//! ([`Pacing::Off`]). In either case a reported content-creation refusal
+//! triggers the [fleet-wide hold](super::write_hold).
 //!
 //! A **token bucket per writer identity**, on the injected monotonic clock
 //! ([`Mono`]). The bucket holds a burst ([`Rate::burst`]) and refills at the
@@ -56,12 +48,10 @@ pub const CEILING_PER_MINUTE: u64 = 80;
 /// The most the fleet store may set: a sanity bound that catches a typo, not
 /// a ceiling derived from GitHub's (unknown for this App).
 pub const MAX_PER_HOUR: u64 = 10_000;
-/// The rate when the fleet store sets none: thirty a minute, half again the
-/// 1,209 writes of the replay workload for the busiest ordinary hour of
-/// 2026-12-21 (21:00Z), an estimate from spawn counts, command counts and
-/// assumed merges. Sized so the replayed hour's claims, direct writes and
-/// merges all grant without a budget queue (see the `busy_hour` replay), not
-/// from a known GitHub limit.
+/// The default rate of thirty permits a minute allows about 50% headroom
+/// over the 1,209 writes in the 2026-12-21 21:00Z replay. The estimate uses
+/// spawn counts, command invocations and assumed merges. The `busy_hour`
+/// replay grants every permit at this rate.
 pub const DEFAULT_PER_HOUR: u64 = 1_800;
 /// The most a bucket holds at once: every roster host can claim several
 /// items after a captain roll, and a post-roll spike stays bounded.
@@ -253,7 +243,25 @@ pub fn pacing_from_config(raw: Option<&serde_json::Value>) -> (Pacing, Option<St
 /// What the budget said about one write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
-    /// The identity has a permit.
+    /// The writer can send the request. If GitHub refuses it for content
+    /// creation, reporting the refusal holds the next request across the fleet.
+    ///
+    /// ```
+    /// use loom_daemon::fleet_dispatch::{
+    ///     table::Mono,
+    ///     write_budget::{Class, Decision, Rate, DEFAULT_WRITER},
+    ///     write_gate::{Permit, WriteGate},
+    ///     write_hold::DEFAULT_HOLD,
+    /// };
+    ///
+    /// let now = Mono::default();
+    /// let mut gate = WriteGate::new(DEFAULT_HOLD, Rate::default());
+    /// assert_eq!(gate.permit(now, DEFAULT_WRITER, Class::Verdict).0, Permit::Open);
+    /// assert_eq!(gate.take(now, DEFAULT_WRITER, Class::Verdict), Decision::Granted);
+    /// let _ = gate.refused(now, "host-a", "permit-1", true, Some(30));
+    /// let (next, _) = gate.permit(now, DEFAULT_WRITER, Class::Verdict);
+    /// assert_eq!(next, Permit::Held { retry_after_s: 30 });
+    /// ```
     Granted,
     /// None free: ask again in `retry_after_s`.
     Queued { retry_after_s: u64 },
@@ -498,7 +506,7 @@ mod tests {
         }
         queued(&mut b, 0, DEFAULT_WRITER, Class::Verdict, 1);
         // A full bucket plus an hour's refill at the old cap was 460; the
-        // default alone is past the busiest ordinary hour's replay workload.
+        // default alone exceeds the 21:00Z replay workload.
         assert!(DEFAULT_PER_HOUR + Rate::default().burst() > 1_209);
     }
 
@@ -743,9 +751,8 @@ mod tests {
         }
     }
 
-    /// The 2026-12-21 burst hour (2AMLogic/loom#17573): 287 issue comments,
-    /// 151 issue creations, 135 PR creations and 25 PR comments, 598 writes.
-    /// Issue creations are proposals; the rest are verdicts.
+    /// The burst replay offers one write for each of the 598 command invocations
+    /// in the incident report (#17573). Issue creations are proposals.
     fn burst_hour() -> Vec<(u64, Class)> {
         let mut offered = Vec::new();
         for (n, class) in [
@@ -771,11 +778,8 @@ mod tests {
         offered
     }
 
-    /// The replay workload for the 2026-12-21 21:00Z hour (#17602), the
-    /// busiest ordinary hour in the telemetry's hourly counts. It is an
-    /// estimate built from proxies: not a count of the writes GitHub
-    /// accepted for the App, and not a bound on them. Each kind is spread
-    /// evenly:
+    /// The 2026-12-21 21:00Z hour had the most spawned steps in the table
+    /// (#17602). The replay spreads these estimated permit requests evenly:
     ///
     /// - 761 steps spawned, each taken as a fresh claim whose lease comment
     ///   is one `verdict` write (a spawn that renewed a live lease took no
@@ -891,10 +895,8 @@ mod tests {
         assert!(github.blocked, "the replay can see a block");
     }
 
-    /// Criterion 2 of #17602: the busiest ordinary hour's replay workload,
-    /// claims and merges included, at the default. No hold stands, and the
-    /// budget grants every write: no `write_queued`, no deferral, by either
-    /// class.
+    /// At the default rate, the budget grants every request in the 21:00Z
+    /// replay, including claims and merges (criterion 2 of #17602).
     #[test]
     fn replaying_the_busy_hour_at_the_default_grants_every_write() {
         let offered = busy_hour();
@@ -933,11 +935,9 @@ mod tests {
         }
     }
 
-    /// Sized under a known ceiling, the budget still paces: the burst hour
-    /// with its claims, offered at the old cap against the published-guidance
-    /// model, lands or waits and draws no refusal. The model is a model —
-    /// the same hour at the default, which is above it, is not paced, and
-    /// the hold is what answers a real block.
+    /// At the old cap the budget queues the burst and the simulated server
+    /// accepts every granted write. At the default the budget queues none
+    /// and the server enforces the hourly limit in the model.
     #[test]
     fn a_budget_under_the_model_paces_the_burst_hour_with_its_claims() {
         let offered = burst_hour_with_claims();
@@ -948,10 +948,6 @@ mod tests {
         assert_eq!(out.refused, 0, "GitHub refused nothing");
         assert!(out.granted() <= 460, "a full bucket plus an hour's refill: {}", out.granted());
         assert!(out.deferred >= 1_494 - 460);
-        // At the default the same hour is not paced, and the model refuses:
-        // the default is sized from the replay workload, not under the
-        // published figure, and whether that figure holds for this App is
-        // unspecified.
         let mut budget = WriteBudget::default();
         let out = replay(&offered, &mut budget, &mut GitHub::guidance());
         assert_eq!((out.queued, out.deferred), (0, 0));

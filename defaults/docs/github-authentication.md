@@ -914,11 +914,10 @@ stopped it, and why it was hard to diagnose:
   write, from one bucket for the fleet's writer, at the fleet store's
   `fleetDispatch.writeBudgetPerHour` (default 1800, any rate up to 10000, or
   `off` to stop pacing while the hold stands; a malformed value falls to the
-  default and never switches pacing off). The default is sized above a
-  replay workload for the fleet's busiest ordinary hour (an estimate from
-  spawn counts, command counts and assumed merges), not from a known GitHub
-  limit: it is above GitHub's published 500 an hour for one actor, and the
-  App's own limit is unspecified. In fleet mode a claim spends one on
+  default and never switches pacing off). The default allows headroom over
+  the 21:00Z replay workload, an estimate from spawn counts, command counts
+  and assumed merges. It exceeds GitHub's published 500 an hour for one
+  actor. The App's own limit is unknown. In fleet mode a claim spends one on
   its lease comment and is refused `write_queued` with `retry_after_s` when
   none is free; a direct write asks on `/v1/write-permit`
   (`loom-daemon fleet-dispatch write-permit acquire`). Which writes ask, and
@@ -933,12 +932,15 @@ credential is better than a complete one that throttles the host.
 
 GitHub limits how fast one identity may create content (comments, issues,
 pull requests, reviews), separately from the hourly quota. Until #17593 every
-such write from every host went direct to GitHub as the one dispatch App; on
-2026-12-21 that App made about 600 in an hour, GitHub refused more, and
-dispatch stopped for about 30 minutes (#17573). The operator ruled on
-2026-12-21 (recorded on #17593) that the writes which need no trusted author
-go through the `github-write` Worker, which writes as its own Apps and paces
-per App.
+such write from every host went direct to GitHub as the one dispatch App.
+On 2026-12-21 from 16:20 to 17:20 UTC, telemetry counted 598 invocations of
+four commands (`issue comment`, `issue create`, `pr create` and `pr comment`).
+How many succeeded is unknown. The first reported content-creation refusals
+came around 17:22 UTC, and dispatch stopped for about 30 minutes (#17573).
+
+The operator ruled on 2026-12-21 (recorded on #17593) that the writes which
+need no trusted author go through the `github-write` Worker, which writes
+as its own Apps and paces per App.
 
 **Off by default.** `forge.writeWorker.enabled: true` turns the route on
 (`LOOM_FORGE_WRITE_WORKER=1` / `0` overrides it either way for one process

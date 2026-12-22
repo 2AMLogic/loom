@@ -4,21 +4,22 @@ GitHub throttles **content creation** per actor (the secondary rate limit that
 answers "You have exceeded a secondary rate·limit and have been temporarily
 blocked from content creation", the signature spelled with `·` as
 `judge.md`'s table does). Every fleet host writes as the one dispatch
-App, so the fleet's writes share one ceiling however modest each host is. On
-2026-12-21 a burst offered about 600 content-creating writes in an hour (287
-issue comments, 151 issue creations, 135 PR creations, 25 PR comments; a
-pre-burst hour had about 30), GitHub blocked the writer identity, and no host
-dispatched for about 30 minutes ([#17573](https://github.com/2AMLogic/loom/issues/17573)).
+App for direct writes, so those writes share one limit. From 16:20 to
+17:20 UTC on 2026-12-21, telemetry counted 598 command invocations (287
+`issue comment`, 151 `issue create`, 135 `pr create` and 25 `pr comment`).
+A pre-burst hour had about 30 such invocations. The query did not count
+successful creations. The first reported refusals came around 17:22 UTC on
+comment commands. Dispatch stopped for about 30 minutes. [Incident report](https://github.com/2AMLogic/loom/issues/17573)
 
-Two captain-side mechanisms keep the identity under that ceiling:
+The captain controls permits for direct writes in two ways.
 
-- **The fleet-wide hold** ([#17575](https://github.com/2AMLogic/loom/issues/17575),
-  `fleet_dispatch/write_hold.rs`): the first host GitHub refuses reports it, every
-  host's claim waits until `Retry-After` passes, and one probe write ends the
-  hold.
-- **The budget** (this document, `fleet_dispatch/write_budget.rs`): the captain
-  grants a permit per writer identity at a rate the fleet store sets, so a
-  burst above that rate waits at the captain instead of at GitHub.
+- **The fleet-wide hold** (`fleet_dispatch/write_hold.rs`) starts when a host
+  reports a content-creation refusal. After the hold expires, the captain
+  allows one probe. A successful probe lifts the hold and another refusal
+  renews it. [Hold design](https://github.com/2AMLogic/loom/issues/17575)
+- **The budget** (`fleet_dispatch/write_budget.rs`) paces permits at the
+  rate configured in the fleet store. GitHub can still refuse a write for
+  which the captain granted a permit.
 
 Both sit behind **one gate** (`fleet_dispatch/write_gate.rs`): the hold comes
 first, since it is GitHub's own answer, and only an open hold reaches the budget.
@@ -33,7 +34,7 @@ write finds a full bucket).
 | | |
 |---|---|
 | Pacing | `fleetDispatch.writeBudgetPerHour` in the fleet store's `config.defaults` (fleet-wide: every host writes as the one App, so the host tiers do not overlay it). A positive whole number of writes an hour, `1..=10000`; `false` or `"off"` switches pacing off. Absent is the default, `1800`. Applied on every roster reload. |
-| Default | `1800` an hour (thirty a minute): half again the 1,209 writes of the replay workload for the busiest ordinary hour of 2026-12-21, so the replayed hour's claims, direct writes and merges all grant without a budget queue. The 1,209 is an estimate from spawn counts, command counts and assumed merges, and the default is not derived from a known GitHub limit. [Sizing](#sizing-17602) below. |
+| Default | `1800` an hour (thirty a minute): about 50% headroom over the 1,209 writes in the 21:00Z replay. That estimate uses spawned steps, command invocations and assumed merges. At the default the replay queues no permits. GitHub's limit for the App is unknown. [Sizing](#sizing-17602) below. |
 | Bound | `10000` is a sanity bound that catches a typo, not a ceiling derived from GitHub: where GitHub's limit sits for this App is unknown, and nothing measured here says whether the published figure for one actor (500 an hour) holds for it. A larger value is clamped to it, with a warning in the captain's log. |
 | Malformed | A zero, a negative, a fraction, another string, `true` or a list is never taken as it stands and **cannot switch pacing off**: the default applies, with a warning in the captain's log that names the key, the value, and the two valid forms. An explicit `off` is logged there too, so the one setting that drops the pacing is never quiet. |
 | Burst | A quarter of an hour's allowance, between 12 and 60: every roster host can claim at once after a captain roll, and a post-roll spike stays bounded. |
@@ -80,8 +81,8 @@ admits is granted, and nothing is ever refused `write_queued`. What does
 A finite rate again resumes with every bucket full at that rate, since
 nothing was counted while off. Off is the right setting only while the
 fleet's writes are known to be under GitHub's limit for this App, or while
-that limit is being measured; the hold alone then stands between a burst and
-a block.
+that limit is being measured. With pacing off, the captain starts holding
+permits when a host reports a content-creation refusal.
 
 ## What asks for a permit
 
@@ -267,15 +268,14 @@ renewed a live lease and a command that was Worker-routed took no permit, and
 the merges were not counted at all. No hour drew a block. The block of
 17:24–17:55Z fell in the burst, which was switched off at 18:06Z.
 
-**The default, `1800`.** The replay workload for the busiest ordinary hour is
-1,209 budgeted writes (21:00Z: 761 spawned steps taken as claims, 313 command
-invocations taken as direct writes, and 135 merges assumed from the burst
-hour's PR creations). The default is half again that, so the replayed hour
-grants without a budget queue and short spikes fall on the burst. That
-workload is its whole basis: the default is **not** derived from a known
-GitHub limit. It is above GitHub's published figure for one actor (500
-content writes an hour, 80 a minute), and where this App's real limit sits is
-**unknown**.
+**The default, `1800`.** The 21:00Z hour had the most spawned steps in the
+table. The replay takes its 761 steps as fresh claims and its 313 command
+invocations as direct writes, then adds 135 assumed merges based on the burst
+hour's `pr create` invocations. That gives 1,209 permit requests. The default
+allows about 50% headroom over this workload and grants every replayed
+request without queuing. GitHub's published guidance is 500 content writes
+an hour and 80 a minute for one actor. The App's limit is **unknown** and
+did not determine the default.
 
 **What the evidence does not show.**
 
@@ -283,13 +283,10 @@ content writes an hour, 80 a minute), and where this App's real limit sits is
   accepted for this App were not counted in any of these hours, so a
   block-free hour sets no lower figure for the limit and does not test the
   published figure either way. Nothing shows what a per-minute spike costs.
-  At the default the budget does **not** pace a burst the size of
-  2026-12-21's (1,494 budgeted writes an hour in its replay workload): the
-  replayed ordinary peak and the burst are too close for an hourly rate to
-  tell apart. If the published figure does hold for this App, the default
-  does not keep the fleet under it. The budget's job at this sizing is to
-  bound runaway growth and to keep verdicts ahead of proposals under it; the
-  **hold** is what answers a real block.
+  At the default, both the 21:00Z workload and the 1,494-write burst replay
+  fit within the budget. The burst replay still draws refusals from a server
+  that enforces the published figure. In the fleet, a reported refusal
+  triggers the **hold**.
 - *Fresh claims versus spawned steps.* Spawn counts are a proxy for grants.
   Captain `/v1/claim` and `/v1/next` spans (`result = granted`) are the real
   count and were not read.
@@ -375,27 +372,25 @@ passes a per-minute and a per-hour count. Writes land or wait and ask again at
 `retry_after_s`; every write is granted within the hour or counted deferred.
 Only hourly counts survive, so each kind is spread evenly over the hour.
 
-- **The busiest ordinary hour (21:00Z)** as the replay workload (`busy_hour`),
-  an estimate and not a count of accepted writes: 761 spawned steps taken as
-  claims, the 313 comment and creation commands split in the burst hour's
+- **The 21:00Z replay** (`busy_hour`) takes 761 spawned steps as fresh
+  claims. It splits the 313 comment and creation commands in the burst hour's
   proportions (150 issue comments, 71 PR creations and 13 PR comments as
-  verdicts; 79 issue creations as proposals) and 135 assumed merges — 1,209
-  writes, 1,130 verdicts and 79 proposals. With no hold standing, **at the
-  default every write is granted: no `write_queued`, no deferral, by either
-  class**
+  verdicts and 79 issue creations as proposals). Adding 135 assumed merges
+  brings the replay to 1,209 writes (1,130 verdicts and 79 proposals). With
+  the simulated server accepting every write, the default budget grants all
+  permits without queuing or deferring either class
   (`replaying_the_busy_hour_at_the_default_grants_every_write`). At the old
   default and the old cap the same hour cannot be served: a full bucket plus
   an hour's refill is 300 permits at 240 and 460 at 400, and the other 909
   and 749 writes wait past the hour's end
   (`the_old_default_and_cap_cannot_serve_the_busy_hour`).
 - **The burst hour with its claims** (`burst_hour_with_claims`: 598 commands,
-  761 claims, 135 merges — 1,494 writes) at the old cap, against the
-  published-guidance model, lands or waits and draws no refusal
-  (`a_budget_under_the_model_paces_the_burst_hour_with_its_claims`): sized
-  under a known ceiling, the budget paces. At the default the same hour is not
-  paced and the model refuses it — which is the point: **the model is a
-  model**. It is the published figure for one actor, not a limit observed for
-  this App, and it does not establish the real App threshold.
+  761 steps treated as fresh claims and 135 assumed merges) offers 1,494
+  writes. At the old cap of 400 an hour, the budget queues writes and the
+  simulated server refuses none. At the default of 1800, the budget queues
+  zero writes and the simulated server refuses 994 of the 1,494
+  (`a_budget_under_the_model_paces_the_burst_hour_with_its_claims`).
+  The server in this test uses GitHub's published guidance for one actor.
 - **The burst hour alone** trips the model
   (`the_burst_hour_alone_trips_the_simulated_ceiling`).
 
