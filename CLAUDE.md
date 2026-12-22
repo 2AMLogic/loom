@@ -47,3 +47,5 @@ into the `stable` channel of this machine's link root, so the version in force i
 whatever that channel points at and nothing here changes per release. Run `/repo:help` for
 the command list. Managed by `install.sh --link` — edit outside the markers only.
 <!-- END REPO-SKILLS -->
+
+Note: the `.agents/skills/repo` link named above is deliberately **not** installed here (`--no-codex`): `.agents/skills` is a tracked symlink into `defaults/`, the template Loom ships. The generated text is tracked upstream as 2AMLogic/repo#1521.

@@ -194,6 +194,10 @@ Thumbs.db
 # directory so that one name can be re-included; `loom/` stays ignored.
 .claude/commands/*
 !.claude/commands/repo
+# ...but only the link itself: if `repo` is ever a real directory again (a
+# copy-mode install), its contents stay ignored so `git add -A` cannot stage a
+# foreign tool's files.
+.claude/commands/repo/**
 
 # Co-install hygiene (issue #3578, sibling of #3565):
 # Loom ships no skills of its own (`defaults/.claude/skills/` does not exist),
@@ -210,6 +214,7 @@ Thumbs.db
 # `.claude/commands/repo` above). Everything else here stays ignored.
 .claude/skills/*
 !.claude/skills/repo
+.claude/skills/repo/**
 
 # Co-install hygiene, sibling of `.claude/skills` above:
 # `/repo:handoff` (Repo Skills, a co-installed foreign tool) writes
