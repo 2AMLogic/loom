@@ -312,7 +312,9 @@ fn run_rust(sc: &Scenario) -> (i32, Vec<u8>, Vec<u8>) {
             host.push_out_bytes(b"\n");
         }
         Outcome::HelperError(err) => host.push_out_bytes(&err.message),
-        Outcome::HeldRequiredCheck { warning } | Outcome::StrictBaseUpdated { warning } => {
+        Outcome::HeldRequiredCheck { warning }
+        | Outcome::StrictBaseUpdated { warning }
+        | Outcome::WriteDeferred { warning } => {
             host.push_out_bytes(b"warning\t");
             host.push_out_bytes(&warning);
             host.push_out_bytes(b"\n");

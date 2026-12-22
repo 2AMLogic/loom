@@ -191,3 +191,159 @@ fn the_class_reads_from_its_wire_token() {
     assert_eq!(class_of("proposal"), Some(Class::Proposal));
     assert_eq!(class_of("letter"), None);
 }
+
+fn words(argv: &[&str]) -> Vec<String> {
+    argv.iter().map(|s| s.to_string()).collect()
+}
+
+fn class_of_argv(argv: &[&str], intent: AccessIntent, forge_op: Option<&str>) -> Option<Class> {
+    class_for_argv(&words(argv), intent, forge_op)
+}
+
+use crate::gh_invocation::AccessIntent;
+
+/// The one rule the facade and the `gh` front share: every content-creating
+/// argv asks, an issue creation as a `proposal`, the rest — a comment, a
+/// review, a review comment, a PR creation, a close that leaves a comment,
+/// a merge — as a `verdict`; a read, a label edit and a body edit ask nothing,
+/// whatever a site declared.
+#[test]
+fn the_class_reads_from_what_the_argv_sends() {
+    let w = AccessIntent::Write;
+    let r = AccessIntent::Read;
+    assert_eq!(
+        class_of_argv(&["issue", "create", "--title", "t"], w, None),
+        Some(Class::Proposal)
+    );
+    assert_eq!(
+        class_of_argv(&["api", "--method", "POST", "repos/o/r/issues"], w, None),
+        Some(Class::Proposal)
+    );
+    assert_eq!(
+        class_of_argv(&["api", "graphql"], w, Some("issue.create")),
+        Some(Class::Proposal),
+        "an inventoried issue creation over GraphQL"
+    );
+    for argv in [
+        &["pr", "comment", "7", "--body", "x"][..],
+        &["issue", "comment", "7", "--body", "x"][..],
+        &["pr", "create", "--title", "t"][..],
+        &["pr", "review", "7", "--approve"][..],
+        &["api", "-X", "POST", "repos/o/r/pulls/7/comments"][..],
+        &["api", "-X", "POST", "repos/o/r/pulls/7/comments/3/replies"][..],
+        &["api", "repos/o/r/issues/7/comments", "--input", "f.json"][..],
+        &["api", "graphql"][..],
+    ] {
+        let forge_op = (argv.len() == 2).then_some("comment.create");
+        assert_eq!(class_of_argv(argv, w, forge_op), Some(Class::Verdict), "{argv:?}");
+    }
+    // The sanctioned merge path: its PUT, and the porcelain.
+    for argv in [
+        &[
+            "api",
+            "repos/o/r/pulls/7/merge",
+            "-X",
+            "PUT",
+            "-f",
+            "merge_method=squash",
+        ][..],
+        &["pr", "merge", "7", "--squash"][..],
+    ] {
+        assert_eq!(class_of_argv(argv, w, None), Some(Class::Verdict), "{argv:?}");
+    }
+    // Not content creation: a read, a label or body edit, a close, a
+    // release, a delete — and a declared write whose argv only reads.
+    for argv in [
+        &["pr", "view", "7", "--json", "state"][..],
+        &["api", "repos/o/r/pulls/7"][..],
+        &["issue", "edit", "7", "--add-label", "x"][..],
+        &["pr", "edit", "7", "--add-label", "x", "--remove-label", "y"][..],
+        &["api", "-X", "PATCH", "repos/o/r/issues/7"][..],
+        &["issue", "close", "7"][..],
+        &["api", "-X", "DELETE", "repos/o/r/issues/comments/1"][..],
+        &["api", "-X", "PUT", "repos/o/r/pulls/7/labels"][..],
+        &["api", "-X", "PUT", "repos/o/r/pulls/7/update-branch"][..],
+    ] {
+        assert_eq!(class_of_argv(argv, w, None), None, "{argv:?}");
+        assert_eq!(class_of_argv(argv, r, None), None, "{argv:?}");
+    }
+}
+
+/// A granted write is answered: landed, a release; refused as content
+/// creation, the refusal with its `Retry-After`. Nothing is answered when
+/// there is no permit to answer.
+#[test]
+#[serial]
+fn a_held_permit_is_answered_both_ways() {
+    reset_for_test();
+    let dir = tempdir().unwrap();
+    let server = probing();
+    enable(dir.path(), &server.url(), true);
+    let Answer::Granted {
+        permit: Some(permit),
+    } = acquire(dir.path(), "app-1", Class::Verdict, Duration::from_secs(1))
+    else {
+        panic!("a probe permit")
+    };
+    settle(
+        &None,
+        Settled::Blocked {
+            retry_after_s: Some(9),
+        },
+    );
+    assert!(server.requests().is_empty(), "nothing to answer");
+    settle(&Some(permit.clone()), Settled::Landed);
+    settle(
+        &Some(permit),
+        Settled::Blocked {
+            retry_after_s: Some(90),
+        },
+    );
+    let released = server.requests_to(proto::RELEASE_PATH);
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0]["assignment_id"], "write-1");
+    assert_eq!(released[0]["outcome"], "success");
+    let refused = server.requests_to(proto::REFUSE_PATH);
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0]["assignment_id"], "write-1");
+    assert_eq!(refused[0]["reason"], crate::writer_limit::CONTENT_BLOCK_OUTCOME);
+    assert_eq!(refused[0]["retry_after_s"], 90);
+}
+
+/// What a `gh` call's exit and stderr say: only the content-creation block
+/// is a block; an unrelated failure reached GitHub, so the permit is
+/// released and the failure keeps its ordinary error path.
+#[test]
+fn only_the_content_block_settles_blocked() {
+    let block = "gh: You have exceeded a secondary rate limit and have been temporarily blocked \
+                 from content creation. Please wait a few minutes before you try again. (HTTP 403; \
+                 retry-after: 60)";
+    assert_eq!(
+        Settled::of(false, block),
+        Settled::Blocked {
+            retry_after_s: Some(60)
+        }
+    );
+    assert_eq!(
+        Settled::of(false, "HTTP 403: Resource not accessible by integration"),
+        Settled::Landed
+    );
+    assert_eq!(Settled::of(false, "gh: Not Found (HTTP 404)"), Settled::Landed);
+    assert_eq!(Settled::of(true, block), Settled::Landed);
+    assert_eq!(Settled::of(true, ""), Settled::Landed);
+}
+
+/// The deferral is recognizable in the text a `String`-typed caller gets.
+#[test]
+fn the_deferral_is_recognizable_in_text() {
+    let u = crate::cmd_out::Unavailable::WriteDeferred {
+        reason: "write_queued".into(),
+        retry_after_s: Some(30),
+    };
+    let text = format!("gh api (comment on o/r#3) failed: {u}");
+    assert!(Settled::is_deferral(&text), "{text}");
+    assert!(text.contains("retry after 30s"));
+    assert!(text.contains(DEFERRED_TOKEN));
+    assert!(!Settled::is_deferral("gh api failed: HTTP 404"));
+    assert_eq!(EXIT_DEFERRED, 75);
+}

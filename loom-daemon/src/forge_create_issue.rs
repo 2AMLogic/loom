@@ -96,6 +96,13 @@ impl Gh for RealGh {
                 stdout: String::new(),
                 stderr: format!("cannot run gh: {e}"),
             },
+            // #17578: the captain said to wait. Its Display, which begins
+            // with the `write_deferred:` token `create` reads back.
+            CmdOutcome::Unavailable(other @ Unavailable::WriteDeferred { .. }) => GhOut {
+                code: None,
+                stdout: String::new(),
+                stderr: other.to_string(),
+            },
             CmdOutcome::Unavailable(other) => GhOut {
                 code: None,
                 stdout: String::new(),
@@ -141,6 +148,9 @@ pub enum CreateError {
     RestFailed(String),
     /// Outcome unknown: the issue MAY exist; look before retrying.
     MayExist(String),
+    /// #17578: the captain's content-creation budget said to wait. No forge
+    /// call was made; the filing is retryable once `retry_after_s` passed.
+    WriteDeferred(String),
 }
 
 impl CreateError {
@@ -152,6 +162,7 @@ impl CreateError {
             Self::Auth(_) => "auth",
             Self::RestFailed(_) => "rest_failed",
             Self::MayExist(_) => "may_exist",
+            Self::WriteDeferred(_) => "write_deferred",
         }
     }
 
@@ -162,17 +173,19 @@ impl CreateError {
             | Self::RateLimited(m)
             | Self::Auth(m)
             | Self::RestFailed(m)
-            | Self::MayExist(m) => m,
+            | Self::MayExist(m)
+            | Self::WriteDeferred(m) => m,
         }
     }
 
-    /// Process exit code: 2 = invalid args / refused label, 1 = creation failed.
+    /// Process exit code: 2 = invalid args / refused label, 1 = creation
+    /// failed, 75 = deferred (nothing was filed; retry later).
     #[must_use]
     pub fn exit_code(&self) -> i32 {
-        if matches!(self, Self::RefusedLabel(_)) {
-            2
-        } else {
-            1
+        match self {
+            Self::RefusedLabel(_) => 2,
+            Self::WriteDeferred(_) => crate::fleet_dispatch::write_permit::EXIT_DEFERRED,
+            _ => 1,
         }
     }
 
@@ -267,6 +280,12 @@ fn s(v: &str) -> String {
     v.to_string()
 }
 
+/// #17578: whether a `gh` call was not sent because the captain said to wait
+/// (the facade's `Unavailable::WriteDeferred`, in `RealGh`'s stderr).
+fn deferred(out: &GhOut) -> bool {
+    crate::fleet_dispatch::write_permit::Settled::is_deferral(&out.stderr)
+}
+
 fn confirmed_creation(url: &str) -> Result<Created, CreateError> {
     use crate::telemetry::trace::journal::forge_output::{record_ambient, ForgeOutput};
     let issue = created(url)?;
@@ -296,6 +315,10 @@ pub fn create(gh: &dyn Gh, req: &Request, since: &str) -> Result<Created, Create
         args.push(l.clone());
     }
     let first = gh.run(&args, None);
+    // #17578: the captain said to wait for the permit; nothing was sent.
+    if deferred(&first) {
+        return Err(CreateError::WriteDeferred(first.stderr.trim().to_string()));
+    }
     // Exit 0 with empty stdout is NOT a success (#8289).
     if first.ok() && !first.stdout.trim().is_empty() {
         return confirmed_creation(&first.stdout);
@@ -363,6 +386,9 @@ pub fn create(gh: &dyn Gh, req: &Request, since: &str) -> Result<Created, Create
     );
     if post.ok() {
         return confirmed_creation(&post.stdout);
+    }
+    if deferred(&post) {
+        return Err(CreateError::WriteDeferred(post.stderr.trim().to_string()));
     }
     let detail = format!(
         "gh issue create failed ({}), and the REST fallback also failed ({}).",
@@ -446,6 +472,39 @@ mod tests {
             stdout: stdout.into(),
             stderr: stderr.into(),
         }
+    }
+
+    fn request() -> Request {
+        Request {
+            repo: "o/r".into(),
+            title: "A proposal".into(),
+            body: "b".into(),
+            labels: vec![],
+        }
+    }
+
+    /// #17578: the captain said to wait — nothing reached GitHub, not the
+    /// GraphQL create nor its REST fallback, and the outcome is the
+    /// retryable `write_deferred` (exit 75), never `may_exist`.
+    #[test]
+    fn a_deferred_filing_sends_nothing_and_is_retryable() {
+        let gh = Stub::new(vec![GhOut {
+            code: None,
+            stdout: String::new(),
+            stderr: "write_deferred: the captain said to wait (write_held; retry after 60s) — \
+                     nothing was sent; retry once it passed"
+                .into(),
+        }]);
+        let err = create(&gh, &request(), "2026-12-22T00:00:00Z").expect_err("deferred");
+        assert_eq!(err.kind(), "write_deferred");
+        assert_eq!(err.exit_code(), 75);
+        assert!(err.message().contains("write_held"));
+        assert_eq!(
+            err.to_json(),
+            json!({"error":"write_deferred","may_exist":false,"message":err.message()}).to_string()
+        );
+        assert_eq!(gh.calls.borrow().len(), 1, "asked once; no REST fallback");
+        assert_eq!(gh.posts(), 0, "no GitHub write");
     }
 
     fn req(labels: &[&str]) -> Request {

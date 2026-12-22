@@ -33,6 +33,7 @@ use super::fallback::Mode;
 use super::proto::{self, AckResponse, RefusalReason, WritePermitRequest, WritePermitResponse};
 use super::worker;
 use super::write_budget::Class;
+use crate::gh_invocation::route;
 
 /// The `reason` of an acquire that skipped the captain because this host
 /// is in fallback.
@@ -98,6 +99,28 @@ impl Answer {
     pub fn may_write(&self) -> bool {
         !matches!(self, Self::Wait { .. })
     }
+
+    /// The grant to answer with [`settle`] once the write is done, when the
+    /// captain granted one and named it.
+    #[must_use]
+    pub fn permit(&self) -> Option<&Permit> {
+        match self {
+            Self::Granted { permit } => permit.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The deferral, when the captain said to wait.
+    #[must_use]
+    pub fn wait(&self) -> Option<(&str, Option<u64>)> {
+        match self {
+            Self::Wait {
+                reason,
+                retry_after_s,
+            } => Some((reason.as_str(), *retry_after_s)),
+            _ => None,
+        }
+    }
 }
 
 /// `class` from its wire token.
@@ -107,6 +130,132 @@ pub fn class_of(token: &str) -> Option<Class> {
         "verdict" => Some(Class::Verdict),
         "proposal" => Some(Class::Proposal),
         _ => None,
+    }
+}
+
+/// What an error text begins with when a write was not sent because the
+/// captain said to wait (#17578): the one a `String`-typed caller (the
+/// `forge comment` and `forge create-issue` verbs) recognizes to exit
+/// [`EXIT_DEFERRED`].
+pub const DEFERRED_TOKEN: &str = crate::cmd_out::WRITE_DEFERRED_PREFIX;
+
+/// `EX_TEMPFAIL`, the exit code of a write that must wait (the code
+/// `create-issue.sh` and the `write-permit` verb already use).
+pub const EXIT_DEFERRED: i32 = 75;
+
+/// Set to `1` on a `gh` child whose content-creating write its parent
+/// already asked the captain about — the daemon facade, which asked for its
+/// own permit, or the claim, whose lease comment spent one on `/v1/claim`.
+/// The agent `gh` front (`agent_gh`), when that child is itself `gh`, reads
+/// it and does not ask again: one write, one permit.
+pub const PERMITTED_ENV: &str = "LOOM_GH_WRITE_PERMITTED";
+
+/// How long a write the daemon facade or the `gh` front gates waits for a
+/// permit, from `LOOM_WRITE_PERMIT_WAIT_SECS` (a positive whole number of
+/// seconds), else [`DEFAULT_WAIT`].
+#[must_use]
+pub fn wait_from_env() -> Duration {
+    std::env::var("LOOM_WRITE_PERMIT_WAIT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .map_or(DEFAULT_WAIT, Duration::from_secs)
+}
+
+/// The class a `gh` argv's write asks a permit for, `None` when it creates
+/// no content (`route::permit_class`): the one rule the daemon facade and
+/// the `gh` front share, so a write cannot be paced on one path and free on
+/// the other.
+#[must_use]
+pub fn class_for_argv(
+    args: &[String],
+    intent: crate::gh_invocation::AccessIntent,
+    forge_op: Option<&str>,
+) -> Option<Class> {
+    class_of(route::permit_class(args, intent, forge_op)?)
+}
+
+/// The workspace whose config says whether this host is in fleet mode: the
+/// one the filing lock uses (`LOOM_WORKSPACE_ROOT`, else the cwd).
+#[must_use]
+pub fn ambient_root() -> std::path::PathBuf {
+    super::filing::workspace_root()
+}
+
+/// How a granted write ended, for [`settle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+    /// The write reached GitHub: it landed, or GitHub refused it for a
+    /// reason that is not the content-creation block (an ordinary error the
+    /// caller reports through its own path). A probe's end lifts the hold.
+    Landed,
+    /// GitHub refused it as content creation: the hold arms, for
+    /// `retry_after_s` when the refusal named it.
+    Blocked { retry_after_s: Option<u64> },
+}
+
+impl Settled {
+    /// What a `gh` call's exit and stderr say: the content-creation block
+    /// (`writer_limit::ContentBlock`) when its text carries one, else
+    /// [`Settled::Landed`] — GitHub answered the request, whatever else it
+    /// said, so content creation is not blocked.
+    #[must_use]
+    pub fn of(success: bool, stderr: &str) -> Self {
+        if !success {
+            if let Some(block) = crate::writer_limit::ContentBlock::classify(
+                crate::writer_limit::WriterStage::LeasePost,
+                stderr,
+            ) {
+                return Self::Blocked {
+                    retry_after_s: block.retry_after_s,
+                };
+            }
+        }
+        Self::Landed
+    }
+
+    /// Whether `text` (an error a caller received) says a write was not sent
+    /// because the captain said to wait.
+    #[must_use]
+    pub fn is_deferral(text: &str) -> bool {
+        text.contains(DEFERRED_TOKEN)
+    }
+
+    /// What a facade run ([`crate::gh_invocation::GhInvocation::execute`])
+    /// says: a captured run's exit and stderr ([`Self::of`]); anything else
+    /// reached GitHub or may have ([`Self::Landed`]). `None` when `gh` could
+    /// not be started: nothing was sent, so the permit is left to lapse at
+    /// the captain rather than answered as landed.
+    #[must_use]
+    pub fn of_run(
+        result: &Result<crate::gh_invocation::GhCompletion, crate::proc_exec::ExecError>,
+    ) -> Option<Self> {
+        use crate::gh_invocation::GhCompletion;
+        use crate::proc_exec::{Completion, ExecError};
+        match result {
+            Ok(GhCompletion::Captured(Completion::Exited(out))) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                Some(Self::of(out.status.success(), &stderr))
+            }
+            Ok(GhCompletion::Captured(Completion::TimedOut { stderr, .. })) => {
+                let text = String::from_utf8_lossy(stderr);
+                Some(Self::of(false, &text))
+            }
+            Ok(_) => Some(Self::Landed),
+            Err(ExecError::Spawn(_)) => None,
+            Err(ExecError::Collect(_)) => Some(Self::Landed),
+        }
+    }
+}
+
+/// Answer a granted permit once its write is done (#17575): [`done`] with
+/// `landed`, or with the block and its `Retry-After`. `None` (fleet mode
+/// off, a fail-open, a grant that named no permit) answers nothing.
+pub fn settle(permit: &Option<Permit>, settled: Settled) {
+    let Some(permit) = permit else { return };
+    match settled {
+        Settled::Landed => done(permit, true, None),
+        Settled::Blocked { retry_after_s } => done(permit, false, retry_after_s),
     }
 }
 

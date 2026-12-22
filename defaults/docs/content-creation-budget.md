@@ -58,37 +58,65 @@ level recovers past the floor.
 Operator direction (the operator's infra tracker, 2026-12-21): content-creating writes
 should mostly go through the write Worker (`github-write`); a write that stays
 direct is the exception. Worker routing is **not complete** — the `fleet-roles`
-profile changes are still an operator ruling — so the table below lists what is
-direct today, whether it now asks the captain for a permit, and whether it is
-expected to move.
+profile changes are still an operator ruling (#17593 owns the Loom-side
+routing) — so the table below lists what is direct today, whether it asks the
+captain for a permit, and whether it is expected to move.
+
+Every direct write that reaches GitHub as the dispatch App now asks, at the
+last point before it is sent:
+
+- **A write the daemon spawns** asks in the `gh` facade
+  (`GhInvocation::execute`, the one `gh` spawn choke point, #9985): the
+  argv says what it creates (`gh_invocation/route.rs`, `permit_class`), so
+  every site is covered — `forge comment`'s POST and its GraphQL
+  `addComment` fallback, `forge create-issue` and its REST fallback, the
+  reconciliation comments, a review — without each remembering to.
+- **A write a script or a role agent sends itself** — `create-pr.sh`'s
+  `gh pr create`, an agent's `gh issue comment`, `gh pr review` — asks in
+  the agent `gh` front (`agent_gh/write_span.rs`), which every dispatched
+  session has first on `PATH` as `gh`. A child the facade spawned is
+  booked (`LOOM_GH_BOOKED`) and never asks twice: one write, one permit.
+- **The sanctioned merge** (`merge-pr.sh` → `loom-daemon merge-pr
+  merge-exec`) asks in the orchestrator before its first forge write. A
+  merge is not content creation in GitHub's eyes, but it spends the
+  writer's allowance like one, so it is paced with the verdicts.
 
 | Write | Where | Class | Asks now? | Expected to move |
 |---|---|---|---|---|
-| A step's **lease comment** (every claim begins with one) | `sweep_registry/step_spawn/lease.rs`, `cli/pr_lease.rs` | `verdict` | **Yes**, through `/v1/claim` itself: the gate takes a permit before the table grants and spends it on the grant. A claim with no permit is refused `write_queued` with `retry_after_s`, a free pass (no forge call). `next` offers stop the same way. | No — it is the forge's ownership record (#17576 may change when it is written) |
-| A **verdict** comment | `scripts/post-verdict.sh` (`gh pr comment`) | `verdict` | No caller yet: `loom-daemon fleet-dispatch write-permit acquire --class verdict` is ready for it | Possibly, with #17576 |
-| A **merge** | `scripts/merge-pr.sh` (`gh pr merge`) | `verdict` | No caller yet | No (needs `pull_requests: write`) |
-| A **PR creation** | `scripts/create-pr.sh` (`gh pr create`) | `verdict` | No caller yet | No (the known hard case) |
-| An **issue creation**: Architect / Hermit / Guide proposals, Curator filings, Builder issues, watchdog escalations, epics | `scripts/create-issue.sh` (`gh issue create`, behind the fleet filing slot #13918), `forge_create_issue.rs`, `watchdog/escalate.rs`, `epic_state.rs` | `proposal` | No caller yet: the filing slot is mutual exclusion, not a rate; `acquire --class proposal` fits beside it | **Yes**: proposals are the Worker's `create_issue` under the bounded-broker option |
-| A **role's comment** on an issue or PR (Curator, Champion, a Doctor's note) | `scripts/post-comment.sh`; role agents' `gh issue comment` / `gh pr comment` through the `agent_gh` front (`agent_gh/write_span.rs`) | `verdict` | No caller yet: the `agent_gh` front classifies these writes already (#13170) and is the natural chokepoint | **Yes**: ordinary issue and PR comments are the Worker's under the bounded-broker option |
-| **Reconciliation comments**: a re-anchored or unanchored verdict, a CI-gate recovery note, a dependency classification note, a claims-room drain | `claim_reconciliation/{verdict_invalidation,unanchored_verdict,ci_gate_recovery}.rs`, `dep_classify/apply.rs`, `fleet/drain_reset.rs`, `worktree_ops/gh.rs` | `verdict` | No caller yet | Possibly, with #17576 |
+| A step's **lease comment** (every claim begins with one) | `sweep_registry/step_spawn/lease.rs`, `cli/pr_lease.rs` | `verdict` | **Yes**, through `/v1/claim` itself: the gate takes a permit before the table grants and spends it on the grant. The claim's own POST is marked already-permitted (`write_already_permitted`), so it spends **one permit in total**; a yield, a hold or a Doctor-grant comment the live lease posts later asks for its own. A claim with no permit is refused `write_queued` with `retry_after_s`, a free pass (no forge call). `next` offers stop the same way. | No — it is the forge's ownership record (#17576 may change when it is written) |
+| A **verdict comment** | `scripts/post-verdict.sh` → `forge_gh_comment_rl_safe` → `loom-daemon forge comment` | `verdict` | **Yes**, in the facade. Held: `forge comment` exits 75 and `post-verdict.sh` exits 75 — nothing posted, no labels applied, retry on a later pass | Possibly, with #17576 |
+| A **merge** | `scripts/merge-pr.sh` → `merge-pr merge-exec` → `forge_merge_pr` (`gh api …/merge -X PUT`) | `verdict` | **Yes**, before the first forge write. Held: the `HOLD` sentinel, exit 5 — nothing written, re-queue on a later pass, like a required-check hold. A granted merge GitHub blocks as content creation is reported with its `Retry-After` | No (needs `pull_requests: write`) |
+| A **PR creation** | `scripts/create-pr.sh` (`gh pr create`, REST fallback `POST …/pulls`) | `verdict` | **Yes**, in the `gh` front (every dispatched session's `gh`). Held: exit 75, nothing sent | No (the known hard case) |
+| An **issue creation**: Architect / Hermit / Guide proposals, Curator filings, Builder issues, watchdog escalations, epics | `scripts/create-issue.sh` (behind the fleet filing slot #13918) → `loom-daemon forge create-issue` (`forge_create_issue.rs`); in-daemon creators reach the facade the same way | `proposal` | **Yes**, in the facade, inside the filing lock. Held: `forge create-issue` exits `75` (`write_deferred`), the code `create-issue.sh` already returns for a deferred burst — nothing filed, the duplicate checks unchanged | **Yes**: proposals are the Worker's `create_issue` under the bounded-broker option |
+| A **role's comment** on an issue or PR (Curator, Champion, a Doctor's note) | `scripts/post-comment.sh` and `forge_gh_comment_rl_safe` (`forge comment`, gated in the facade); a role agent's own `gh issue comment` / `gh pr comment` through the `gh` front | `verdict` | **Yes**, both paths | **Yes**: ordinary issue and PR comments are the Worker's under the bounded-broker option |
+| **PR reviews and review comments** | a role agent's `gh pr review`, `gh api POST …/reviews`, `…/comments`, `…/replies` through the `gh` front; a daemon site through the facade | `verdict` | **Yes**: the content routes are the same rule (`CONTENT_ROUTES`) on both paths | Possibly, with #17576 |
+| **Reconciliation comments**: a re-anchored or unanchored verdict, a CI-gate recovery note, a dependency classification note, a claims-room drain | `claim_reconciliation/{verdict_invalidation,unanchored_verdict,ci_gate_recovery}.rs`, `dep_classify/apply.rs`, `fleet/drain_reset.rs`, `worktree_ops/gh.rs` | `verdict` | **Yes**, in the facade. Held: the call is `Unavailable::WriteDeferred`, nothing is sent, and the site's next pass posts it | Possibly, with #17576 |
 
-Everything else that writes is either **Worker-routed** — `complete_curation`,
-`notify_cleared_blocker` and `apply_marker_edit` go through the `github-write`
-broker (`fleet_curation_broker.rs`) under their own Apps — or **not
-content-creating**: label edits (`gh issue edit --add-label`, `label_flip`),
-issue and PR body edits, and every read. #17574 fixes the span-level
-classification; until it lands, "content-creating" means what the 2026-12-21
-telemetry counted: issue comments, issue creations, PR creations, PR comments
-and reviews.
+### What stays direct, and why
 
-This is the captain's side of #17578, a first increment: the writers marked
-"No caller yet" do not pass the gate, and #17578 stays open until they do.
+- **Worker-routed writes** — `complete_curation`, `notify_cleared_blocker`
+  and `apply_marker_edit` go through the `github-write` broker
+  (`fleet_curation_broker.rs`) under their own Apps — are unchanged: no
+  permit is asked, and the broker's own refusal (a throttle included) fails
+  closed exactly as before, never falling back to a direct write. Off fleet
+  mode the same verbs write directly and, fleet mode being off, ask nothing.
+- **Not content-creating**: label edits (`gh issue edit --add-label`,
+  `label_flip`), issue and PR body edits (`--patch-created`), a close, a
+  reopen, a delete, and every read. `permit_class` returns nothing for
+  them, whatever a site declared.
+- **Depends on configuration**: a `gh` that is not the front (a host without
+  the shim on `PATH`, an operator's shell that bypasses it) sends a script's
+  write unpaced; the daemon's own writes still ask, in the facade. A Gitea
+  workspace (`forge_comment.rs`'s curl transport, `gitea_api`) has no
+  GitHub content ceiling and asks nothing. `LOOM_WRITE_PERMIT_WAIT_SECS`
+  bounds the wait (default 30 s); a `retry_after_s` past it returns the
+  deferral at once.
 
-So today the budget paces **claims**: every lease comment in fleet mode spends a
-permit, and the fleet cannot claim faster than the rate. The other direct
-writers above are not paced until they call `write-permit`; each is one line
-before the write. Until then the budget's headroom (100 of the 500) and the
-hold (#17575) stand between them and a block.
+So the budget now paces **every direct content write**: a claim's lease
+comment through `/v1/claim`, and everything else through `/v1/write-permit`
+at the boundary that sends it. A transport fallback (`gh issue create` →
+REST, REST → GraphQL `addComment`) asks once per attempt that reaches
+GitHub, so a write that falls back spends two permits — the safe direction.
 
 ## The wire
 
@@ -122,8 +150,14 @@ came: **the write must wait**. `write-permit done --permit ID --landed` (or
 the captain said; a time past `--wait-secs` exits 75 at once, and so does a
 failed re-ask after a refusal.
 
-`fleet_dispatch/write_permit.rs` is the library form (`acquire`, `done`) for a
-caller in the daemon.
+`fleet_dispatch/write_permit.rs` is the library form for a caller in the
+daemon: `acquire` asks, `settle` answers a grant (`Settled::Landed`, or
+`Settled::Blocked` with the `Retry-After`), `class_for_argv` is the one rule
+that says what a `gh` argv asks for, and `PERMITTED_ENV`
+(`LOOM_GH_WRITE_PERMITTED=1`) marks a child whose write its parent already
+asked about. A held write the daemon facade would have sent comes back as
+`Unavailable::WriteDeferred`, whose text begins `write_deferred:` — the
+`forge comment` and `forge create-issue` verbs exit 75 on it.
 
 ## Telemetry
 

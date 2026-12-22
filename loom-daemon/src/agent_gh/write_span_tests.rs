@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use super::{head_sha, operation_of, run};
+use super::{gate, head_sha, operation_of, run};
 use crate::gh_invocation::telemetry::set_test_ambient;
 use crate::observability::ops::capture::capture;
 
@@ -99,6 +99,7 @@ fn no_ambient_context_declines_so_the_caller_execs() {
             None,
             None,
             false,
+            None,
         )
     });
     assert_eq!(got, None);
@@ -110,8 +111,9 @@ fn an_unclassified_call_declines_even_with_a_context() {
     set_test_ambient(Some(TRACEPARENT), None);
     let dir = tempfile::tempdir().unwrap();
     let gh = stub(dir.path(), "exit 0");
-    let (got, captured) =
-        capture(|| run(&gh, &os(&["pr", "merge", "7"]), ("S", "1".into()), None, None, false));
+    let (got, captured) = capture(|| {
+        run(&gh, &os(&["pr", "merge", "7"]), ("S", "1".into()), None, None, false, None)
+    });
     set_test_ambient(None, None);
     assert_eq!(got, None);
     assert!(captured.spans.is_empty());
@@ -138,6 +140,7 @@ fn a_traced_write_emits_one_span_and_returns_the_childs_exit_code() {
             None,
             Some("acme/widgets"),
             false,
+            None,
         )
     });
     set_test_ambient(None, None);
@@ -168,6 +171,7 @@ fn a_successful_write_is_an_ok_span_with_exit_zero() {
             None,
             None,
             false,
+            None,
         )
     });
     set_test_ambient(None, None);
@@ -192,7 +196,7 @@ fn the_child_gets_the_argv_and_sentinel_unchanged_and_streams_pass_through() {
         ),
     );
     let argv = ["pr", "comment", "9", "--body", "two words"];
-    let (got, _) = capture(|| run(&gh, &os(&argv), ("S", "1".into()), None, None, false));
+    let (got, _) = capture(|| run(&gh, &os(&argv), ("S", "1".into()), None, None, false, None));
     set_test_ambient(None, None);
     assert_eq!(got, Some(0));
     assert_eq!(std::fs::read_to_string(out).unwrap(), "pr|comment|9|--body|two words|1");
@@ -210,6 +214,7 @@ fn a_spawn_failure_is_a_span_and_exit_127() {
             None,
             None,
             false,
+            None,
         )
     });
     set_test_ambient(None, None);
@@ -241,6 +246,7 @@ fn a_pr_create_span_carries_the_checkouts_head_and_drops_a_non_sha() {
             Some(repo.path()),
             None,
             false,
+            None,
         )
     });
     set_test_ambient(None, None);
@@ -334,7 +340,7 @@ fn one_comment_is_one_content_creating_span_with_or_without_the_front() {
     let real_gh_dir = tempfile::tempdir().unwrap();
     let real_gh = stub(real_gh_dir.path(), &format!("echo call >> '{}'", real_calls.display()));
     let (code, inner_spans) =
-        capture(|| run(&real_gh, &os(&argv), ("S", "1".into()), None, None, booked == "1"));
+        capture(|| run(&real_gh, &os(&argv), ("S", "1".into()), None, None, booked == "1", None));
     set_test_ambient(None, None);
     assert_eq!(code, Some(0));
     assert_eq!(inner_spans.spans.len(), 1);
@@ -365,8 +371,190 @@ fn one_comment_is_one_content_creating_span_with_or_without_the_front() {
     // An agent's own `gh issue comment` reaches the front with no facade
     // caller: the front's span is the only one, and it counts.
     set_test_ambient(Some(TRACEPARENT), None);
-    let (_, direct) = capture(|| run(&real_gh, &os(&argv), ("S", "1".into()), None, None, false));
+    let (_, direct) =
+        capture(|| run(&real_gh, &os(&argv), ("S", "1".into()), None, None, false, None));
     set_test_ambient(None, None);
     assert_eq!(direct.spans.len(), 1);
     assert_eq!(creations(&direct.spans), 1, "agent's own call");
+}
+
+/// #17578: the front asks the captain for a write it sends itself.
+mod write_permit {
+    use super::*;
+    use crate::env_test_support::EnvGuard;
+    use crate::fleet_dispatch::proto;
+    use crate::fleet_dispatch::test_server::TestServer;
+    use crate::fleet_dispatch::worker::reset_for_test;
+    use crate::fleet_dispatch::write_permit::{self, Answer};
+    use serde_json::json;
+    use serial_test::serial;
+
+    fn fleet_at(dir: &Path, url: &str) -> EnvGuard {
+        crate::sweep_registry::test_support::write_config(
+            dir,
+            &json!({"fleetDispatch": {"enabled": true, "url": url}}).to_string(),
+        );
+        EnvGuard::set("LOOM_WORKSPACE_ROOT", dir)
+    }
+
+    fn fleet(dir: &Path, server: &TestServer) -> EnvGuard {
+        fleet_at(dir, &server.url())
+    }
+
+    fn granting() -> TestServer {
+        TestServer::start(move |path, _| match path {
+            proto::WRITE_PERMIT_PATH => {
+                (200, json!({"server_epoch":"e1","granted":true,"permit_id":"w-1"}))
+            }
+            _ => (200, json!({"server_epoch":"e1","known":false})),
+        })
+    }
+
+    const BLOCK: &str = "gh: You have exceeded a secondary rate limit and have been temporarily blocked from content creation. Please wait a few minutes before you try again. (HTTP 403; retry-after: 45)";
+
+    /// Nothing is asked for a read or a label edit, for a child the daemon
+    /// facade booked (it asked), for a child whose parent holds the permit,
+    /// or with fleet mode off.
+    #[test]
+    #[serial]
+    fn nothing_is_asked_unless_the_front_sends_content_it_owns() {
+        reset_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let server = granting();
+        {
+            let _off = EnvGuard::set("LOOM_WORKSPACE_ROOT", dir.path());
+            assert!(gate(&words(&["pr", "create"]), false).is_none(), "fleet mode off");
+        }
+        let _fleet = fleet(dir.path(), &server);
+        assert!(gate(&words(&["pr", "view", "7"]), false).is_none());
+        assert!(gate(&words(&["issue", "edit", "7", "--add-label", "x"]), false).is_none());
+        assert!(gate(&words(&["pr", "merge", "7"]), true).is_none(), "booked: the facade asked");
+        assert!(server.requests().is_empty());
+        let _permitted = EnvGuard::set(write_permit::PERMITTED_ENV, "1");
+        assert!(gate(&words(&["pr", "create"]), false).is_none(), "the parent asked");
+        assert!(server.requests().is_empty());
+    }
+
+    /// The supported direct paths and their classes: PR creation, a
+    /// verdict or role comment, a review and a review comment are verdicts;
+    /// an Architect, Hermit or Guide proposal is a proposal.
+    #[test]
+    #[serial]
+    fn every_direct_content_write_asks_in_its_class() {
+        reset_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let server = granting();
+        let _fleet = fleet(dir.path(), &server);
+        for (argv, class) in [
+            (&["pr", "create", "--title", "t"][..], "verdict"),
+            (&["pr", "comment", "7", "--body", "x"], "verdict"),
+            (&["issue", "comment", "7", "--body", "x"], "verdict"),
+            (&["pr", "review", "7", "--approve"], "verdict"),
+            (&["api", "-X", "POST", "repos/o/r/pulls/7/comments"], "verdict"),
+            (&["api", "--method", "POST", "repos/o/r/pulls", "--input", "-"], "verdict"),
+            (&["issue", "create", "--title", "t"], "proposal"),
+            (
+                &[
+                    "api",
+                    "--method",
+                    "POST",
+                    "repos/o/r/issues",
+                    "--input",
+                    "-",
+                ],
+                "proposal",
+            ),
+        ] {
+            assert!(matches!(gate(&words(argv), false), Some(Answer::Granted { .. })), "{argv:?}");
+            let asked = server.requests_to(proto::WRITE_PERMIT_PATH);
+            assert_eq!(asked.last().unwrap()["class"], class, "{argv:?}");
+        }
+    }
+
+    /// A granted write the front sends itself runs as a child — with no
+    /// ambient trace context, which otherwise leaves it to the exec — and
+    /// its permit is released when it lands.
+    #[test]
+    #[serial]
+    fn a_granted_write_runs_as_a_child_and_is_released() {
+        reset_for_test();
+        set_test_ambient(None, None);
+        let dir = tempfile::tempdir().unwrap();
+        let server = granting();
+        let _fleet = fleet(dir.path(), &server);
+        let answer = gate(&words(&["pr", "create", "--title", "t"]), false).unwrap();
+        let gh = stub(dir.path(), "printf created");
+        let (code, captured) = capture(|| {
+            run(
+                &gh,
+                &os(&["pr", "create", "--title", "t"]),
+                ("S", "1".into()),
+                None,
+                None,
+                false,
+                Some(&answer),
+            )
+        });
+        assert_eq!(code, Some(0));
+        assert_eq!(captured.spans.len(), 1, "one span, as for a traced write");
+        let released = server.requests_to(proto::RELEASE_PATH);
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0]["assignment_id"], "w-1");
+        assert!(server.requests_to(proto::REFUSE_PATH).is_empty());
+    }
+
+    /// GitHub's content-creation block on a granted write is reported with
+    /// its `Retry-After`, so the fleet hold arms; gh's own words still reach
+    /// the agent's stderr.
+    #[test]
+    #[serial]
+    fn a_content_block_on_the_fronts_write_is_reported_with_its_retry_after() {
+        reset_for_test();
+        set_test_ambient(None, None);
+        let dir = tempfile::tempdir().unwrap();
+        let server = granting();
+        let _fleet = fleet(dir.path(), &server);
+        let answer = gate(&words(&["pr", "comment", "7", "--body", "x"]), false).unwrap();
+        let gh = stub(dir.path(), &format!("printf '%s\\n' '{BLOCK}' >&2\nexit 1"));
+        let (code, _) = capture(|| {
+            run(
+                &gh,
+                &os(&["pr", "comment", "7", "--body", "x"]),
+                ("S", "1".into()),
+                None,
+                None,
+                false,
+                Some(&answer),
+            )
+        });
+        assert_eq!(code, Some(1), "gh's exit status is the agent's");
+        let refused = server.requests_to(proto::REFUSE_PATH);
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0]["assignment_id"], "w-1");
+        assert_eq!(refused[0]["reason"], crate::writer_limit::CONTENT_BLOCK_OUTCOME);
+        assert_eq!(refused[0]["retry_after_s"], 45);
+        assert!(server.requests_to(proto::RELEASE_PATH).is_empty());
+    }
+
+    /// An unreachable captain fails open: the front asks nothing more and
+    /// the write goes unpaced.
+    #[test]
+    #[serial]
+    fn an_unreachable_captain_lets_the_front_write_unpaced() {
+        reset_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let _fleet = fleet_at(dir.path(), &TestServer::dead_url());
+        let before = write_permit::fallbacks();
+        let answer = gate(&words(&["pr", "create"]), false).unwrap();
+        assert!(matches!(answer, Answer::FailOpen { .. }));
+        assert!(answer.may_write());
+        assert_eq!(write_permit::fallbacks(), before + 1);
+        set_test_ambient(None, None);
+        let gh = stub(dir.path(), "printf created");
+        let (code, captured) = capture(|| {
+            run(&gh, &os(&["pr", "create"]), ("S", "1".into()), None, None, false, Some(&answer))
+        });
+        assert_eq!(code, None, "no permit to answer: the caller execs, as before");
+        assert!(captured.spans.is_empty());
+    }
 }
