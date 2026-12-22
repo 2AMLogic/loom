@@ -57,14 +57,22 @@
 //!
 //! # Who counts
 //!
-//! * Only the proxy counts: it sees each response once, so every [`refuse`]
+//! * The proxy sees: it observes each response once, so every [`refuse`]
 //!   is a distinct refusal, two in one millisecond included.
-//! * **The exit-time log pass only replays** ([`replay`]). It knows the
-//!   proxy's last refusal of a launch by its second, adds nothing to the set,
-//!   and asks for the hold the set gives that refusal's class — so a
-//!   duplicate is never counted twice, and a replay can neither shorten nor
-//!   erase a hold. It writes nothing for a refusal whose hold has lapsed,
-//!   that an admission or a release proved over, or that the bound let go.
+//! * The exit-time log pass over a launch the proxy covered **only replays**
+//!   ([`replay`]). It knows the proxy's last refusal of a launch by its
+//!   second, adds nothing to the set, and asks for the hold the set gives
+//!   that refusal's class — so a duplicate is never counted twice, and a
+//!   replay can neither shorten nor erase a hold. It writes nothing for a
+//!   refusal whose hold has lapsed, that an admission or a release proved
+//!   over, or that the bound let go.
+//! * A launch the proxy did not cover is **read** ([`logged`]): its log
+//!   reports the refusals and the admissions the harness stamped, in one
+//!   locked update. A log is read again by every pass that ingests it, so a
+//!   refusal is known by the harness's stamp — one already counted at that
+//!   millisecond is the same response read again — and the admissions are
+//!   recorded as the proxy records them, so the events order themselves in
+//!   time whatever order a pass reads them in.
 //! * A recorded release of a scope ([`superseding_release`]: an operator's
 //!   `unblock`, a success another path saw) decides whether a hold is
 //!   written, never the streak: a refusal it proves over is still counted.
@@ -179,6 +187,16 @@ impl From<Outcome> for Refused {
             resized: Vec::new(),
         }
     }
+}
+
+/// One thing a launch's log says the provider did with a request on a Z.ai
+/// key, stamped by the harness to the millisecond ([`logged`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Logged {
+    /// A transient refusal: a rate-limit error event.
+    Refused { at_ms: u64 },
+    /// A request the provider admitted.
+    Admitted { at_ms: u64 },
 }
 
 /// Where one refusal sits in the streak's total order: instant, then model
@@ -315,6 +333,29 @@ impl Streak {
     fn proves_over(&self, at_ms: u64) -> bool {
         self.last_success_ms
             .is_some_and(|admitted| at_ms < admitted)
+    }
+
+    /// Whether a refusal stamped at `at_ms` is already counted. The proxy
+    /// sees each response once; a log is read again and again, and the
+    /// harness's stamp is what tells the same response read twice from a
+    /// second one.
+    fn keeps(&self, at_ms: u64) -> bool {
+        self.refusals.iter().any(|counted| counted.at_ms == at_ms)
+    }
+
+    /// Whether the bound has let go of a refusal seen in the second of
+    /// `at_ms`: it is at the cap, and its class's hold already counts it.
+    fn let_go(&self, at_ms: u64) -> bool {
+        let seen = at_ms / 1000;
+        self.evicted > 0
+            && self
+                .evicted_from
+                .as_ref()
+                .is_some_and(|from| from.at_ms / 1000 <= seen)
+            && self
+                .evicted_through
+                .as_ref()
+                .is_some_and(|through| seen <= through.at_ms / 1000)
     }
 
     /// Count `counted`, which the latest admission does not prove over.
@@ -598,7 +639,6 @@ pub(crate) fn replay(
     let Some(streak) = streaks.get_mut(name) else {
         return Ok(Outcome::Uninvolved.into());
     };
-    let second_ms = observed_at.saturating_mul(1000);
     let recorded = streak
         .refusals
         .iter()
@@ -622,29 +662,158 @@ pub(crate) fn replay(
             }
             held(written.remove(&counted.class).flatten(), counted.until - observed_at)
         }
-        // Nothing of that second is kept, and an admission in or after it
-        // has dropped it.
-        None if streak
-            .last_success_ms
-            .is_some_and(|admitted| admitted >= second_ms) =>
+        // Nothing of that second is kept: an admission or the bound says why.
+        None => unanswered(streak, observed_at),
+    };
+    Ok(outcome.into())
+}
+
+/// The outcome for a refusal seen in second `observed_at` of which the
+/// streak keeps no refusal: the latest admission is in or after its second,
+/// so the provider has admitted the key over it; the bound let it go, and
+/// the class's hold already counts it; or — a [`replay`] only — the ladder
+/// never counted it.
+fn unanswered(streak: &Streak, observed_at: u64) -> Outcome {
+    let at_ms = observed_at.saturating_mul(1000);
+    if streak
+        .last_success_ms
+        .is_some_and(|admitted| admitted >= at_ms)
+    {
+        Outcome::ProvedOver
+    } else if streak.let_go(at_ms) {
+        Outcome::Evicted
+    } else {
+        Outcome::Uninvolved
+    }
+}
+
+/// A launch log's report of one launch on the Z.ai key `name`: the refusals
+/// and admissions the harness stamped ([`Logged`]), in the log's order, as
+/// one locked update of the streak and the marks — the launch-log ingest
+/// path (#16600), for a launch the egress proxy did not cover. What became
+/// of the log's latest refusal; `None` when it quotes none, or for an
+/// account no longer registered.
+///
+/// A log is read, not seen: every pass that ingests it reads the same lines
+/// again. So a refusal is known by the harness's stamp, never by its text —
+/// two `1302` bodies are byte-identical — and one already counted at that
+/// millisecond is the same response read again: it is asked for its hold
+/// and counts nothing more; its jitter was drawn when it was first counted.
+/// One the bound has let go stays let go. An admission is [`recover`]'s
+/// event, so the refusals before it are dropped whichever order a pass
+/// reads them in.
+///
+/// # Errors
+/// As [`refuse`]: the caller then marks as it would without a ladder.
+pub(crate) fn logged(
+    root: &Path,
+    name: &str,
+    model_class: Option<&str>,
+    events: &[Logged],
+    reason: &str,
+) -> Result<Option<Refused>, String> {
+    logged_jittered(root, name, model_class, events, reason, random_jitter)
+}
+
+/// [`logged`] with the caller's jitter draw, for each refusal it counts.
+pub(crate) fn logged_jittered(
+    root: &Path,
+    name: &str,
+    model_class: Option<&str>,
+    events: &[Logged],
+    reason: &str,
+    jitter: impl Fn() -> i32,
+) -> Result<Option<Refused>, String> {
+    validate_account(name)?;
+    if events.is_empty() {
+        return Ok(None);
+    }
+    let class = normalized_class(model_class)?;
+    if !provider_dir(root, PROVIDER).exists() {
+        return Ok(None);
+    }
+    // As [`recover`] takes it: a completed run of an account removed while
+    // it was live has no streak to keep and is not an error.
+    let _lock = super::MkdirLock::acquire(&super::lock_path(root, PROVIDER))
+        .map_err(|e| format!("cannot lock bad-marks file: {e}"))?;
+    if !is_registered(root, PROVIDER, name)? {
+        return Ok(None);
+    }
+    let mut streaks = read_streaks(root, PROVIDER)?;
+    let read = streaks.clone();
+    let streak = streaks.entry(name.to_owned()).or_default();
+    for event in events {
+        match *event {
+            Logged::Admitted { at_ms } => {
+                streak.recover(at_ms);
+            }
+            Logged::Refused { at_ms } => {
+                // Nothing new: counted already, let go already, or proved
+                // over by an admission already recorded. Nothing is added,
+                // and no hold is drawn anew.
+                if streak.proves_over(at_ms) || streak.keeps(at_ms) || streak.let_go(at_ms) {
+                    continue;
+                }
+                streak.insert(Counted {
+                    at_ms,
+                    until: 0,
+                    jitter: jitter(),
+                    class: class.clone(),
+                });
+            }
+        }
+    }
+    // The latest refusal in time, whichever order the log listed them in.
+    let Some(last) = events
+        .iter()
+        .filter_map(|event| match *event {
+            Logged::Refused { at_ms } => Some(at_ms),
+            Logged::Admitted { .. } => None,
+        })
+        .max()
+    else {
+        if read.get(name) == Some(&*streak) {
+            return Ok(None);
+        }
+        streak.size();
+        reconcile(root, name, streak, reason)?;
+        write_streaks(root, PROVIDER, &streaks)?;
+        return Ok(None);
+    };
+    streak.size();
+    let seen = last / 1000;
+    // The last refusal's own hold; of identical refusals, the later step's.
+    let recorded = streak
+        .refusals
+        .iter()
+        .filter(|counted| counted.at_ms == last)
+        .max_by_key(|counted| counted.until)
+        .cloned();
+    let mut written = reconcile(root, name, streak, reason)?;
+    let own = recorded
+        .as_ref()
+        .and_then(|counted| written.remove(&counted.class))
+        .flatten();
+    let resized = written
+        .into_values()
+        .flatten()
+        .filter(|write| matches!(write, MarkWrite::Written(_)))
+        .collect();
+    let outcome = match recorded {
+        Some(counted)
+            if superseding_release(root, PROVIDER, name, counted.class.as_deref(), seen)
+                .is_some() =>
         {
             Outcome::ProvedOver
         }
-        None if streak.evicted > 0
-            && streak
-                .evicted_from
-                .as_ref()
-                .is_some_and(|from| from.at_ms / 1000 <= observed_at)
-            && streak
-                .evicted_through
-                .as_ref()
-                .is_some_and(|through| observed_at <= through.at_ms / 1000) =>
-        {
-            Outcome::Evicted
-        }
-        None => Outcome::Uninvolved,
+        Some(counted) if counted.until <= epoch_now() => Outcome::Lapsed {
+            cooldown: counted.until.saturating_sub(seen),
+        },
+        Some(counted) => held(own, counted.until - seen),
+        None => unanswered(streak, seen),
     };
-    Ok(outcome.into())
+    write_streaks(root, PROVIDER, &streaks)?;
+    Ok(Some(Refused { outcome, resized }))
 }
 
 /// Whether an automatic mark on the Z.ai account `name` was seen at
@@ -986,7 +1155,43 @@ fn write_streaks(
 /// `reset::LOCAL_BACKOFF_JITTER_PERCENT` either side of nominal, drawn once
 /// per counted refusal.
 fn random_jitter() -> i32 {
+    #[cfg(test)]
+    if let Some(pinned) = test_jitter::pinned() {
+        return pinned;
+    }
     (uuid::Uuid::new_v4().as_u128() % 41) as i32 - reset::LOCAL_BACKOFF_JITTER_PERCENT
+}
+
+/// A per-thread override of [`random_jitter`] for tests: the entry points
+/// that draw a refusal's jitter themselves ([`refuse`], [`logged`]) then
+/// hold exactly what the test names.
+#[cfg(test)]
+pub(crate) mod test_jitter {
+    use std::cell::Cell;
+
+    thread_local! {
+        static PINNED: Cell<Option<i32>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn pinned() -> Option<i32> {
+        PINNED.with(Cell::get)
+    }
+
+    /// Pins this thread's jitter draws to `percent` until the returned
+    /// guard is dropped.
+    #[must_use]
+    pub(crate) fn pin(percent: i32) -> Pin {
+        PINNED.with(|c| c.set(Some(percent)));
+        Pin
+    }
+
+    pub(crate) struct Pin;
+
+    impl Drop for Pin {
+        fn drop(&mut self) {
+            PINNED.with(|c| c.set(None));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1423,5 +1628,255 @@ mod tests {
         };
         assert_eq!(cooldown, 36);
         assert!(matches!(mark, MarkWrite::AlreadyCovered(_)), "{mark:?}");
+    }
+
+    fn refused_at(at: u64) -> Logged {
+        Logged::Refused { at_ms: ms(at) }
+    }
+
+    fn admitted_at(at: u64) -> Logged {
+        Logged::Admitted { at_ms: ms(at) }
+    }
+
+    /// One launch log's events that quote a refusal, as the ingest reads
+    /// them out: what became of the last one.
+    fn read_log(root: &Path, account: &str, events: &[Logged], jitter: i32) -> Refused {
+        logged_jittered(root, account, CLASS, events, "rate-limited", || jitter)
+            .unwrap()
+            .expect("the log quotes a refusal")
+    }
+
+    /// A log of admissions only, as the ingest reads it.
+    fn read_admissions(root: &Path, account: &str, events: &[Logged]) -> Option<Refused> {
+        logged_jittered(root, account, None, events, "rate-limited", || 0).unwrap()
+    }
+
+    fn logged_count(root: &Path, account: &str) -> usize {
+        streaks(root)[account]["refusals"].as_array().unwrap().len()
+    }
+
+    /// #16600, the launch-log ingest path: a log is read again by every pass
+    /// that ingests it, so a refusal is known by the harness's stamp, never
+    /// by its text. Each stamped response counts once, and its hold is
+    /// asked for again, not drawn again.
+    #[test]
+    fn a_log_counts_each_stamped_refusal_once_and_never_twice() {
+        let (_tmp, root) = pool(&["alpha"]);
+        let clock = test_clock::pin(T0);
+        // One launch, two byte-identical 1302 responses a second apart.
+        let log = [refused_at(T0), refused_at(T0 + 1)];
+        let Outcome::Held { mark, cooldown } = read_log(&root, "alpha", &log, 0).outcome else {
+            panic!("the ladder sizes the log's last refusal");
+        };
+        assert_eq!(cooldown, 60);
+        assert!(matches!(mark, MarkWrite::Written(_)), "{mark:?}");
+        assert_eq!(held(&root, "alpha", T0 + 2), Some(T0 + 61));
+
+        // The same log read again: nothing counts twice, and a fresh jitter
+        // draw would have changed nothing.
+        clock.set(T0 + 3);
+        let Outcome::Held { mark, cooldown } = read_log(&root, "alpha", &log, 20).outcome else {
+            panic!("a refusal the ladder recorded is its to ask for again");
+        };
+        assert_eq!(cooldown, 60);
+        assert!(matches!(mark, MarkWrite::AlreadyCovered(_)), "{mark:?}");
+        assert_eq!(logged_count(&root, "alpha"), 2);
+
+        // Once that hold has lapsed, the log read once more writes nothing.
+        clock.set(T0 + 62);
+        assert_eq!(read_log(&root, "alpha", &log, 0).outcome, Outcome::Lapsed { cooldown: 60 });
+        assert!(held(&root, "alpha", T0 + 62).is_none());
+        assert_eq!(logged_count(&root, "alpha"), 2);
+
+        // The next log's distinct refusal is the third.
+        clock.set(T0 + 70);
+        let Outcome::Held { cooldown, .. } =
+            read_log(&root, "alpha", &[refused_at(T0 + 70)], 0).outcome
+        else {
+            panic!("the ladder sizes the refusal");
+        };
+        assert_eq!(cooldown, 120);
+    }
+
+    /// Two events with one stamp are one response the harness wrote twice.
+    #[test]
+    fn an_identical_stamp_is_one_response() {
+        let (_tmp, root) = pool(&["alpha"]);
+        let _clock = test_clock::pin(T0);
+        let log = [refused_at(T0 + 1), refused_at(T0 + 1), refused_at(T0 + 1)];
+        assert!(matches!(
+            read_log(&root, "alpha", &log, 0).outcome,
+            Outcome::Held { cooldown: 30, .. }
+        ));
+        assert_eq!(logged_count(&root, "alpha"), 1);
+    }
+
+    /// The same response seen by the proxy and quoted by a log counts once.
+    #[test]
+    fn a_response_the_proxy_counted_is_not_counted_again_by_a_log() {
+        let (_tmp, root) = pool(&["alpha"]);
+        let _clock = test_clock::pin(T0);
+        assert_eq!(step(&root, "alpha", T0), 30);
+        assert!(matches!(
+            read_log(&root, "alpha", &[refused_at(T0), refused_at(T0 + 1)], 0).outcome,
+            Outcome::Held { cooldown: 60, .. }
+        ));
+        assert_eq!(logged_count(&root, "alpha"), 2);
+    }
+
+    /// The events order themselves in time whatever order a pass reads them
+    /// in: a refusal before an admission counts for nothing, one after it is
+    /// the first again.
+    #[test]
+    fn a_logs_events_order_themselves_in_time_however_they_are_read() {
+        for log in [
+            [refused_at(T0), admitted_at(T0 + 5), refused_at(T0 + 6)],
+            [admitted_at(T0 + 5), refused_at(T0 + 6), refused_at(T0)],
+            [refused_at(T0 + 6), refused_at(T0), admitted_at(T0 + 5)],
+        ] {
+            let (_tmp, root) = pool(&["alpha"]);
+            let _clock = test_clock::pin(T0 + 7);
+            assert!(
+                matches!(
+                    read_log(&root, "alpha", &log, 0).outcome,
+                    Outcome::Held { cooldown: 30, .. }
+                ),
+                "{log:?}"
+            );
+            assert_eq!(held(&root, "alpha", T0 + 7), Some(T0 + 36), "{log:?}");
+            assert_eq!(logged_count(&root, "alpha"), 1, "{log:?}");
+        }
+    }
+
+    /// A log of admissions only — a run the harness completed — is
+    /// [`recover`]: the refusals before it stop counting and the holds the
+    /// ladder wrote for them are let go.
+    #[test]
+    fn a_log_of_admissions_restarts_the_ladder_and_lets_its_holds_go() {
+        let (_tmp, root) = pool(&["alpha", "beta"]);
+        let clock = test_clock::pin(T0);
+        assert_eq!(step(&root, "alpha", T0), 30);
+        assert_eq!(step(&root, "alpha", T0 + 1), 60);
+        assert_eq!(step(&root, "beta", T0 + 1), 30);
+        clock.set(T0 + 5);
+        assert!(read_admissions(&root, "alpha", &[admitted_at(T0 + 5)]).is_none());
+        assert!(held(&root, "alpha", T0 + 5).is_none());
+        assert_eq!(streaks(&root)["alpha"]["last_success_ms"], ms(T0 + 5));
+        assert_eq!(logged_count(&root, "alpha"), 0);
+        assert_eq!(held(&root, "beta", T0 + 5), Some(T0 + 31), "beta's streak is its own");
+        // An older admission read later moves nothing.
+        clock.set(T0 + 6);
+        assert!(read_admissions(&root, "alpha", &[admitted_at(T0 + 2)]).is_none());
+        assert_eq!(streaks(&root)["alpha"]["last_success_ms"], ms(T0 + 5));
+        assert_eq!(step(&root, "alpha", T0 + 6), 30);
+        assert_eq!(step(&root, "beta", T0 + 6), 60);
+    }
+
+    /// A refusal a log quotes only once its own hold has ended is counted,
+    /// and holds nothing: it is not handed back to the flat default.
+    #[test]
+    fn a_refusal_quoted_after_its_hold_ended_is_counted_and_holds_nothing() {
+        let (_tmp, root) = pool(&["alpha"]);
+        let clock = test_clock::pin(T0 + 40);
+        assert_eq!(
+            read_log(&root, "alpha", &[refused_at(T0)], 0).outcome,
+            Outcome::Lapsed { cooldown: 30 }
+        );
+        assert!(held(&root, "alpha", T0 + 40).is_none());
+        assert_eq!(logged_count(&root, "alpha"), 1);
+        clock.set(T0 + 41);
+        assert_eq!(step(&root, "alpha", T0 + 41), 60);
+    }
+
+    /// A recorded release decides what is held, never the streak.
+    #[test]
+    fn a_release_after_the_refusal_lets_the_log_bring_nothing_back() {
+        let (_tmp, root) = pool(&["alpha"]);
+        let clock = test_clock::pin(T0);
+        let log = [refused_at(T0)];
+        assert!(matches!(read_log(&root, "alpha", &log, 0).outcome, Outcome::Held { .. }));
+        clock.set(T0 + 2);
+        release_for_class(&root, PROVIDER, "alpha", CLASS, T0 + 2).unwrap();
+        clock.set(T0 + 3);
+        assert_eq!(read_log(&root, "alpha", &log, 0).outcome, Outcome::ProvedOver);
+        assert!(held(&root, "alpha", T0 + 3).is_none());
+        assert_eq!(logged_count(&root, "alpha"), 1, "counted all the same");
+    }
+
+    /// Both jitter endpoints, drawn once per counted refusal, and the cap
+    /// on every stored delay however long the streak.
+    #[test]
+    fn a_logs_jitter_is_drawn_once_and_no_stored_delay_passes_the_cap() {
+        let (_tmp, root) = pool(&["low", "high"]);
+        let _clock = test_clock::pin(T0);
+        for (account, percent, first) in [("low", -20, 24), ("high", 20, 36)] {
+            let mut at = T0;
+            for expected in [first, first * 2] {
+                let Outcome::Held { cooldown, .. } =
+                    read_log(&root, account, &[refused_at(at)], percent).outcome
+                else {
+                    panic!("the ladder sizes the refusal");
+                };
+                assert_eq!(cooldown, expected, "{account}");
+                at += 1000;
+            }
+            for _ in 0..10 {
+                read_log(&root, account, &[refused_at(at)], percent);
+                at += 1000;
+            }
+            for counted in streaks(&root)[account]["refusals"].as_array().unwrap() {
+                let delay =
+                    counted["until"].as_u64().unwrap() - counted["at_ms"].as_u64().unwrap() / 1000;
+                assert!(delay <= reset::LOCAL_BACKOFF_CAP_SECS, "{account}: {counted}");
+            }
+            let last = streaks(&root)[account]["refusals"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["until"]
+                .as_u64()
+                .unwrap();
+            assert_eq!(last, at - 1000 + reset::LOCAL_BACKOFF_CAP_SECS, "{account}");
+        }
+    }
+
+    /// Nothing quoted, or an account no longer registered: no opinion, and
+    /// no file written for it.
+    #[test]
+    fn a_log_that_quotes_nothing_or_a_removed_account_writes_nothing() {
+        let (_tmp, root) = pool(&["alpha"]);
+        let _clock = test_clock::pin(T0);
+        assert!(read_admissions(&root, "alpha", &[]).is_none());
+        assert!(logged_jittered(&root, "ghost", CLASS, &[refused_at(T0)], "rate-limited", || 0)
+            .unwrap()
+            .is_none());
+        assert!(!path(&root, PROVIDER).exists());
+        registry::remove(&root, PROVIDER, "alpha").unwrap();
+        assert!(read_admissions(&root, "alpha", &[admitted_at(T0)]).is_none());
+        assert!(!path(&root, PROVIDER).exists());
+    }
+
+    /// The entry points the callers use draw each refusal's jitter
+    /// themselves; a pinned draw is the hold.
+    #[test]
+    fn the_entry_points_draw_their_own_jitter() {
+        let (_tmp, root) = pool(&["alpha", "beta"]);
+        let _clock = test_clock::pin(T0);
+        let _pin = test_jitter::pin(-20);
+        let Outcome::Held { cooldown, .. } = refuse(&root, "alpha", CLASS, ms(T0), "rate-limited")
+            .unwrap()
+            .outcome
+        else {
+            panic!("the ladder sizes the refusal");
+        };
+        assert_eq!(cooldown, 24);
+        let Some(Refused {
+            outcome: Outcome::Held { cooldown, .. },
+            ..
+        }) = logged(&root, "beta", CLASS, &[refused_at(T0)], "rate-limited").unwrap()
+        else {
+            panic!("the ladder sizes the refusal");
+        };
+        assert_eq!(cooldown, 24);
     }
 }
