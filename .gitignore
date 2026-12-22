@@ -215,6 +215,10 @@ Thumbs.db
 .claude/skills/*
 !.claude/skills/repo
 .claude/skills/repo/**
+# Per-checkout Repo Skills state, moved out of `.claude/skills/repo/` by the
+# linked install (see `.repo/README.md`). Never tracked.
+/.repo/config.json
+/.repo/logs/
 
 # Co-install hygiene, sibling of `.claude/skills` above:
 # `/repo:handoff` (Repo Skills, a co-installed foreign tool) writes
