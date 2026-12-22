@@ -19,6 +19,12 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #17645**: fix(tests): match freshness-suite captures on a here-string, not a pipe
+- **PR #17643**: test(resync): compare stamp and user-scope suites against the physical source path
+- **PR #17636**: Record runs of the four no-caller operator scripts (#17622)
+- **Issue #17642** (closed): Intermittent test-check-main-freshness.sh failures in the hermetic shell shard
+- **Issue #17641** (closed): [ci-daily] Flake Detection (shell suites, macos-latest, parallelism 1)
+- **Issue #17622** (closed): Record invocations of no-caller operator scripts from the daemon so retirement is decided on usage
 - **PR #17634**: fix(scripts): resolve six entry points' root through lib/repo-root.sh
 - **PR #17631**: docs(scripts): record why four exec stubs stay hand-rolled; drop stale shepherd comments
 - **Issue #17625** (closed): Replace six private find_repo_root copies with lib/repo-root.sh
