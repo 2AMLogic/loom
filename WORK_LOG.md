@@ -19,6 +19,9 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #17608**: fix(api-keys-pool): back off transient Z.ai refusals per key from the launch log
+- **Issue #16963** (closed): Pool marks file changes shape when backoff state exists, so an older daemon reads the whole pool as ineligible
+- **Issue #16600** (closed): Increase the local Z.ai key cooldown after consecutive transient refusals
 - **PR #17604**: fleet-dispatch: size the write budget above measured demand and let the store turn it off (#17602)
 - **PR #17535**: fix(api-keys-pool): back off transient Z.ai refusals per key at the egress proxy
 - **Issue #17602** (closed): Write budget in v0.20.164 is below the fleet's normal claim rate and cannot be turned off
