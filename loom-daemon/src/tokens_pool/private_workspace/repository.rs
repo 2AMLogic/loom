@@ -3308,8 +3308,16 @@ pub(super) enum NestedRepository {
 /// A symlink is never followed: removal deletes the link, not its target.
 /// `Err` is a failed Git query.
 pub(super) fn nested_repository(checkout: &Path) -> Result<Option<NestedRepository>> {
-    let mut pending = vec![checkout.to_path_buf()];
-    while let Some(dir) = pending.pop() {
+    use std::rc::Rc;
+
+    // Descendants of a possible committed fixture share its list of blobs.
+    struct BareFixture {
+        path: String,
+        blobs: BTreeSet<PathBuf>,
+    }
+
+    let mut pending = vec![(checkout.to_path_buf(), None::<Rc<BareFixture>>)];
+    while let Some((dir, fixture)) = pending.pop() {
         let nested = dir != checkout;
         let relative = if nested {
             dir.strip_prefix(checkout).unwrap_or(&dir)
@@ -3319,6 +3327,7 @@ pub(super) fn nested_repository(checkout: &Path) -> Result<Option<NestedReposito
         let shown = || bounded_entry_name(relative.as_os_str());
         let (mut git_entry, mut head, mut objects, mut refs) = (false, false, false, false);
         let mut children = Vec::new();
+        let mut untracked_file = false;
         let listed = std::fs::read_dir(&dir).and_then(|entries| {
             for entry in entries {
                 let entry = entry?;
@@ -3334,6 +3343,8 @@ pub(super) fn nested_repository(checkout: &Path) -> Result<Option<NestedReposito
                 }
                 if entry.file_type()?.is_dir() {
                     children.push(entry.path());
+                } else if let Some(fixture) = &fixture {
+                    untracked_file |= !fixture.blobs.contains(&entry.path());
                 }
             }
             Ok(())
@@ -3344,34 +3355,57 @@ pub(super) fn nested_repository(checkout: &Path) -> Result<Option<NestedReposito
                 error: error.to_string(),
             }));
         }
-        let bare = objects && (head || refs);
-        if nested && (git_entry || bare && holds_untracked(checkout, relative)?) {
+        if nested && git_entry {
             return Ok(Some(NestedRepository::Found(shown())));
         }
-        pending.append(&mut children);
+        if let Some(fixture) = &fixture {
+            if untracked_file {
+                return Ok(Some(NestedRepository::Found(fixture.path.clone())));
+            }
+        } else if nested && objects && (head || refs) {
+            let blobs = committed_blob_paths(checkout, relative)?;
+            if blobs.is_empty() {
+                return Ok(Some(NestedRepository::Found(shown())));
+            }
+            // Revisit this directory with its committed paths so the same
+            // check covers its immediate files and all deeper descendants.
+            let fixture = BareFixture {
+                path: shown(),
+                blobs,
+            };
+            pending.push((dir, Some(Rc::new(fixture))));
+            continue;
+        }
+        pending.extend(children.into_iter().map(|child| (child, fixture.clone())));
     }
     Ok(None)
 }
 
-/// Whether `relative` under `checkout` holds anything the checkout does not
-/// track, ignored files included. A path that cannot be named to Git counts
-/// as holding something.
-fn holds_untracked(checkout: &Path, relative: &Path) -> Result<bool> {
-    let Some(relative) = relative.to_str() else {
-        return Ok(true);
-    };
-    let untracked = git(
-        checkout,
-        &[
-            "ls-files",
-            "--others",
-            "--directory",
-            "--no-empty-directory",
-            "--",
-            &format!(":(literal){relative}"),
-        ],
-    )?;
-    Ok(!untracked.is_empty())
+/// Only blobs in the parent's commit can restore individual files. A gitlink
+/// names another commit and supplies no evidence about files on disk below it.
+fn committed_blob_paths(checkout: &Path, relative: &Path) -> Result<BTreeSet<PathBuf>> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let output = git_command(checkout, &["--literal-pathspecs", "ls-tree", "-rz", "HEAD", "--"])
+        .arg(relative)
+        .env_remove("GIT_GLOB_PATHSPECS")
+        .env_remove("GIT_ICASE_PATHSPECS")
+        .output()
+        .context("list committed files in possible bare fixture")?;
+    if !output.status.success() {
+        bail!("could not list committed files in possible bare fixture");
+    }
+    Ok(output
+        .stdout
+        .split(|&b| b == 0)
+        .filter_map(|entry| {
+            // The default -z record is "mode type oid<TAB>raw path<NUL>".
+            let mut fields = entry.splitn(2, |&b| b == b'\t');
+            let kind = fields.next()?.split(|&b| b == b' ').nth(1)?;
+            let path = fields.next()?;
+            (kind == b"blob").then(|| checkout.join(OsStr::from_bytes(path)))
+        })
+        .collect())
 }
 
 fn clean_worktrees(root: &Path, repo: &Path, account: &str) -> Result<()> {

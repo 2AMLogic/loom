@@ -3675,6 +3675,74 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_bare_repository_at_a_gitlink_keeps_its_unpublished_ref() {
+        let _fork = super::super::tests::fork_guard();
+        let volume = Volume::new();
+        let parent = volume.worktree("gitlink", false);
+        let target = "target/probe";
+        let tip = raw_git(&volume.remote, &["rev-parse", "main"]);
+        raw_git(
+            &parent,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000",
+                &tip,
+                target,
+            ],
+        );
+        raw_git(&parent, &["commit", "-m", "Record the submodule commit"]);
+        raw_git(&parent, &["push", "origin", "HEAD"]);
+
+        let probe = parent.join(target);
+        raw_git(&parent, &["clone", "--bare", volume.remote.to_str().unwrap(), target]);
+        let draft = raw_git(&probe, &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "draft"]);
+        raw_git(&probe, &["update-ref", "refs/heads/private", &draft]);
+        assert!(clean_to_git(&parent));
+
+        let outcome =
+            seat_reclaim(&volume.root, &args(0, 3600), &merged_long_ago, &no_pr, Utc::now())
+                .unwrap();
+        assert_eq!((outcome.worktrees_removed, outcome.worktrees_failed), (0, 0), "{outcome:?}");
+        assert_eq!(
+            kept_reason(&outcome, "repo/.loom/worktrees/gitlink"),
+            "contains a nested Git repository (target/probe)"
+        );
+        assert!(repository::worktree_entries(&volume.repo())
+            .unwrap()
+            .iter()
+            .any(|entry| entry.path == parent));
+        assert_eq!(
+            raw_git(&probe, &["log", "-1", "--format=%H %s", "private"]),
+            format!("{draft} draft")
+        );
+    }
+
+    #[test]
+    fn reclaim_with_literal_pathspecs_preserves_nested_repositories() {
+        // Keep this Git setting out of concurrent tests. Exercise both the
+        // removal decision and its fully and partially tracked fixture controls.
+        let _fork = super::super::tests::fork_guard();
+        let module = module_path!().split_once("::").unwrap().1;
+        let reclaim = format!("{module}::a_repository_nested_in_an_ignored_directory_keeps_an_otherwise_eligible_checkout");
+        let fixture = format!(
+            "{module}::the_nested_repository_search_counts_only_what_removal_would_destroy"
+        );
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &reclaim, &fixture, "--nocapture"])
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("2 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     /// #17651: an ignored directory the search cannot list may hold a
     /// repository, so its otherwise eligible parent stays whole and the
     /// report names the incomplete check. A superuser lists any directory,
@@ -3726,6 +3794,7 @@ mod tests {
     #[test]
     fn the_nested_repository_search_counts_only_what_removal_would_destroy() {
         use repository::{nested_repository, NestedRepository};
+        use std::os::unix::ffi::OsStrExt;
 
         let _fork = super::super::tests::fork_guard();
         let temp = tempfile::tempdir().unwrap();
@@ -3735,10 +3804,12 @@ mod tests {
             raw_git(repo, &["init", "-b", "main"]);
             configure(repo);
         }
-        let fixture = checkout.join("tests/fixture.git");
+        let fixture_path = "tests/[fixture].git";
+        let fixture = checkout.join(fixture_path);
         std::fs::create_dir_all(fixture.join("objects")).unwrap();
         std::fs::write(fixture.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-        std::fs::write(fixture.join("objects/fixture.pack"), "committed").unwrap();
+        let pack = std::ffi::OsStr::from_bytes(b"fixture-\xff\n.pack");
+        std::fs::write(fixture.join("objects").join(pack), "committed").unwrap();
         std::fs::write(checkout.join(".gitignore"), "target/\n*.local\n").unwrap();
         raw_git(&checkout, &["add", "."]);
         raw_git(&checkout, &["commit", "-m", "fixture"]);
@@ -3751,7 +3822,7 @@ mod tests {
         let local = fixture.join("objects/draft.local");
         std::fs::write(&local, "ignored, and in no commit").unwrap();
         assert!(clean_to_git(&checkout));
-        assert_eq!(nested_repository(&checkout).unwrap(), found("tests/fixture.git"));
+        assert_eq!(nested_repository(&checkout).unwrap(), found(fixture_path));
         std::fs::remove_file(&local).unwrap();
 
         raw_git(&checkout, &["init", "-b", "main", "tests"]);
