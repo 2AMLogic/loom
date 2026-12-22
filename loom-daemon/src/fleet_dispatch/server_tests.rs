@@ -1503,7 +1503,7 @@ fn claims_spend_the_budget_and_queue_when_it_is_out() {
             .lock()
             .unwrap()
             .level(clock.now(), "fleet-writer"),
-        0
+        Some(0)
     );
     // One permit refilled: granted, and `next` offers that one and stops.
     clock.set(175);
@@ -1644,7 +1644,7 @@ fn a_proposal_permits_waits_while_a_verdict_is_granted() {
     assert_eq!(verdict["granted"], json!(true), "{verdict}");
 }
 
-/// A reload of the fleet store applies its rate from now: the captain's
+/// A reload of the fleet store applies its pacing from now: the captain's
 /// buckets refill at it, keeping what they hold.
 #[test]
 fn a_roster_reload_sets_the_budget_rate() {
@@ -1663,9 +1663,13 @@ fn a_roster_reload_sets_the_budget_rate() {
     );
     s.set_roster(slower);
     let mut gate = s.write_gate.lock().unwrap();
-    assert_eq!(gate.level(clock.now(), "fleet-writer"), 12, "a bucket of 12 at 24 an hour");
-    gate.set_rate(clock.now(), super::super::write_budget::Rate::new(400));
-    assert_eq!(gate.level(clock.now(), "fleet-writer"), 12);
+    assert_eq!(
+        gate.level(clock.now(), "fleet-writer"),
+        Some(12),
+        "a bucket of 12 at 24 an hour"
+    );
+    gate.set_pacing(clock.now(), super::super::write_budget::Rate::new(400));
+    assert_eq!(gate.level(clock.now(), "fleet-writer"), Some(12));
     drop(gate);
     for item in 1..=12u64 {
         granted_id(&ask_claim(&s, A, item, "builder"));
@@ -1676,6 +1680,231 @@ fn a_roster_reload_sets_the_budget_rate() {
         (refused["reason"].clone(), refused["retry_after_s"].clone()),
         (json!("write_queued"), json!(9))
     );
+}
+
+/// A two-host roster at `budget`, for a reload.
+fn reloaded(budget: impl Into<super::super::write_budget::Pacing>) -> Roster {
+    let host = |node: &str| RosterHost {
+        tailnet_node: Some(node.to_string()),
+        fleet_mode: true,
+    };
+    Roster::with_write_budget(
+        BTreeMap::from([
+            (A.to_string(), host("node-a")),
+            (B.to_string(), host("node-b")),
+        ]),
+        budget,
+    )
+}
+
+/// Ask `claim` as `host`; `(granted, reason, retry_after_s)`.
+fn claim_answer(s: &Server<StaticIdentity>, host: &str, item: u64) -> (bool, Value, Value) {
+    let (reply, _) =
+        s.handle(host, "/v1/claim", claim_body(host, item, "builder").to_string().as_bytes());
+    let answer: Value = serde_json::from_str(&reply.body).unwrap();
+    (
+        answer["granted"] == json!(true),
+        answer["reason"].clone(),
+        answer["retry_after_s"].clone(),
+    )
+}
+
+/// #17602, criterion 3: a roster reload carries the store's pacing to every
+/// host. A rate past the old 400 cap is honoured; the bucket stays the one
+/// fleet bucket, so one host's spending is the other's; `off` grants without
+/// a budget; a finite rate again resumes full, and keeps verdict priority.
+#[test]
+fn a_reload_applies_a_higher_rate_then_off_then_a_finite_rate_across_hosts() {
+    use super::super::write_budget::{Pacing, Rate};
+    let clock = Arc::new(ManualClock::default());
+    let s = budgeted_server("node-a", &clock);
+    // 1,200 an hour: past the old cap. The burst is 60, one bucket for both
+    // hosts, and the 61st claim from either is queued for the 3 s a permit
+    // takes at that rate.
+    s.set_roster(reloaded(Rate::new(1_200)));
+    assert_eq!(s.write_gate.lock().unwrap().pacing(), Rate::new(1_200).into());
+    for item in 1..=60u64 {
+        assert!(claim_answer(&s, if item % 2 == 0 { A } else { B }, item).0, "{item}");
+    }
+    assert_eq!(
+        claim_answer(&s, A, 61),
+        (false, json!("write_queued"), json!(3)),
+        "one bucket: B's thirty claims were A's too"
+    );
+    assert_eq!(claim_answer(&s, B, 62), (false, json!("write_queued"), json!(3)));
+    // Off: nothing is budget-queued, from either host, and the captain still
+    // names every grant.
+    s.set_roster(reloaded(Pacing::Off));
+    assert_eq!(
+        s.write_gate
+            .lock()
+            .unwrap()
+            .level(clock.now(), "fleet-writer"),
+        None
+    );
+    for item in 61..=200u64 {
+        let (granted, reason, _) = claim_answer(&s, if item % 2 == 0 { A } else { B }, item);
+        assert_eq!((granted, reason), (true, Value::Null), "{item}");
+    }
+    let (permit, _) = ask_permit(&s, A, "app-1", "proposal");
+    assert_eq!(permit["granted"], json!(true), "{permit}");
+    assert!(permit["permit_id"].as_str().unwrap().starts_with("write-"), "{permit}");
+    // Finite again: the bucket resumes full at the new rate, one bucket for
+    // both hosts, and a proposal waits at the floor while a verdict is
+    // granted.
+    s.set_roster(reloaded(Rate::new(48)));
+    assert_eq!(
+        s.write_gate
+            .lock()
+            .unwrap()
+            .level(clock.now(), "fleet-writer"),
+        Some(12)
+    );
+    for item in 201..=206u64 {
+        assert!(claim_answer(&s, if item % 2 == 0 { A } else { B }, item).0, "{item}");
+    }
+    let (proposal, call) = ask_permit(&s, A, "app-1", "proposal");
+    assert_eq!(proposal["reason"], json!("write_queued"), "{proposal}");
+    assert_eq!(call.retry_after_s, Some(75));
+    let (verdict, _) = ask_permit(&s, B, "app-1", "verdict");
+    assert_eq!(verdict["granted"], json!(true), "{verdict}");
+    for _ in 0..5 {
+        let (verdict, _) = ask_permit(&s, A, "app-1", "verdict");
+        assert_eq!(verdict["granted"], json!(true), "{verdict}");
+    }
+    assert_eq!(claim_answer(&s, B, 207), (false, json!("write_queued"), json!(75)));
+    let c = s.counters.lock().unwrap().clone();
+    assert_eq!(c.refusals.get(&("claim", "write_queued".to_string())), Some(&3));
+    assert_eq!(c.refusals.get(&("permit", "write_queued".to_string())), Some(&1));
+}
+
+/// #17602, criterion 4: with pacing off, claims, offers and direct permits
+/// are never budget-queued, and the captain still names every grant so a
+/// refusal can be reported. One host's content-creation block holds the
+/// other's claims, offers and direct writes, through a pacing reload, until
+/// the hold's time passes and one write goes as the probe; the probe's
+/// landing lifts the hold, and a blocked probe re-arms it.
+#[test]
+fn with_pacing_off_the_hold_still_holds_claims_offers_and_permits() {
+    use super::super::write_budget::{Pacing, Rate, DEFAULT_WRITER};
+    let clock = Arc::new(ManualClock::default());
+    let s = Arc::new(
+        Server::new(identity("node-a"), clock.clone(), roster(), Policy::default(), "e".into())
+            .with_write_budget(Pacing::Off),
+    );
+    clock.set(100);
+    let numbers: Vec<u32> = (1..=400).collect();
+    s.queue()
+        .refresh_repos([&next_snapshot("acme/w", &numbers)]);
+    // Far past any burst: every claim granted, from both hosts, each with
+    // its assignment id.
+    for item in 1..=200u64 {
+        let id = granted_id(&ask_claim(&s, if item % 2 == 0 { A } else { B }, item, "builder"));
+        assert!(!id.is_empty(), "{item}");
+    }
+    assert_eq!(offered(&ask_next(&s, A, 4, &["builder"])).len(), 4);
+    assert_eq!(offered(&ask_next(&s, B, 4, &["builder"])).len(), 4);
+    for _ in 0..50 {
+        for host in [A, B] {
+            for class in ["verdict", "proposal"] {
+                let (permit, _) = ask_permit(&s, host, DEFAULT_WRITER, class);
+                assert_eq!(permit["granted"], json!(true), "{permit}");
+                assert!(permit["permit_id"].as_str().unwrap().starts_with("write-"), "{permit}");
+            }
+        }
+    }
+    assert_eq!(
+        s.write_gate
+            .lock()
+            .unwrap()
+            .level(clock.now(), DEFAULT_WRITER),
+        None,
+        "nothing was counted"
+    );
+    assert!(
+        s.counters
+            .lock()
+            .unwrap()
+            .refusals
+            .keys()
+            .all(|(_, reason)| reason != "write_queued"),
+        "nothing was budget-queued"
+    );
+    // One host's granted claim is blocked: the other host's claim, offers
+    // and direct writes all wait for the hold.
+    let blocked = granted_id(&ask_claim(&s, A, 201, "builder"));
+    let (reply, _) = s.handle(
+        A,
+        "/v1/refuse",
+        blocked_refusal(A, &blocked, Some(60))
+            .to_string()
+            .as_bytes(),
+    );
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["known"], json!(true));
+    refused_write_held(&s, B, 250, 60);
+    let (reply, call) =
+        s.handle(B, "/v1/next", next_body(B, 4, &["builder"]).to_string().as_bytes());
+    assert!(offered(&serde_json::from_str(&reply.body).unwrap()).is_empty());
+    assert_eq!(
+        (call.result, call.reason.as_deref(), call.retry_after_s),
+        ("ok", Some("write_held"), Some(60))
+    );
+    let (held, call) = ask_permit(&s, B, DEFAULT_WRITER, "verdict");
+    assert_eq!(
+        (held["granted"].clone(), held["reason"].clone(), held["permit_id"].clone()),
+        (json!(false), json!("write_held"), Value::Null),
+        "{held}"
+    );
+    assert_eq!((call.result, call.retry_after_s), ("refused", Some(60)));
+    // The hold survives a pacing reload, to finite and back to off.
+    clock.set(101);
+    s.set_roster(reloaded(Rate::new(1_200)));
+    refused_write_held(&s, B, 250, 59);
+    s.set_roster(reloaded(Pacing::Off));
+    refused_write_held(&s, B, 250, 59);
+    // Its time passed: one claim is the probe, and the rest wait for it.
+    clock.set(160);
+    let probe = granted_id(&ask_claim(&s, A, 260, "builder"));
+    refused_write_held(&s, B, 261, write_hold::PROBE_WAIT_S);
+    let (held, _) = ask_permit(&s, B, DEFAULT_WRITER, "verdict");
+    assert_eq!(held["reason"], json!("write_held"), "{held}");
+    // The probe's lease comment landed: the hold lifts for everyone, and
+    // with pacing off nothing queues behind the 200 claims already live.
+    let release = json!({"host_id": A, "assignment_id": probe, "outcome": "verdict"});
+    let (reply, _) = s.handle(A, "/v1/release", release.to_string().as_bytes());
+    assert_eq!(serde_json::from_str::<Value>(&reply.body).unwrap()["known"], json!(true));
+    granted_id(&ask_claim(&s, B, 261, "builder"));
+    let (permit, _) = ask_permit(&s, B, DEFAULT_WRITER, "verdict");
+    assert_eq!(permit["granted"], json!(true), "{permit}");
+    // Blocked again, and this time a direct write is the probe: its refusal
+    // re-arms the hold from its own `Retry-After`.
+    let again = granted_id(&ask_claim(&s, A, 262, "builder"));
+    let _ = s.handle(A, "/v1/refuse", blocked_refusal(A, &again, Some(60)).to_string().as_bytes());
+    refused_write_held(&s, B, 263, 60);
+    clock.set(220);
+    let (probe, _) = ask_permit(&s, B, DEFAULT_WRITER, "verdict");
+    assert_eq!(probe["granted"], json!(true), "{probe}");
+    let probe_id = probe["permit_id"].as_str().unwrap().to_string();
+    refused_write_held(&s, A, 263, write_hold::PROBE_WAIT_S);
+    let (reply, _) = s.handle(
+        B,
+        "/v1/refuse",
+        blocked_refusal(B, &probe_id, Some(30))
+            .to_string()
+            .as_bytes(),
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply.body).unwrap()["known"],
+        json!(false),
+        "a permit is no table row"
+    );
+    refused_write_held(&s, A, 263, 30);
+    // The re-armed hold's time passed: the next claim is the new probe.
+    clock.set(250);
+    granted_id(&ask_claim(&s, A, 263, "builder"));
+    let c = s.counters.lock().unwrap().clone();
+    assert_eq!(c.refusals.get(&("claim", "write_held".to_string())), Some(&7));
+    assert_eq!(c.refusals.get(&("permit", "write_held".to_string())), Some(&2));
 }
 
 /// Identity is the same `whois` as for claims, and the holder id is bounded.

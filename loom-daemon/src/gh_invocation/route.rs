@@ -203,10 +203,14 @@ pub(crate) fn creates_content(args: &[String]) -> bool {
 /// token (`write_budget::Class::as_str`): the class of a content-creating
 /// argv ([`write_class`]) — `proposal` for an issue creation, `verdict` for
 /// everything else — and of a PR merge, which GitHub does not count as
-/// content creation but which Loom paces with its verdicts (the sanctioned
-/// merge path spends the writer's allowance like one). `None` for a read, a
-/// label or body edit, a close, and a GraphQL mutation no inventoried
-/// creation names.
+/// content creation but which Loom charges like one (#17602 keeps it so):
+/// the merge is a write by the same blocked identity, so it must pass the
+/// hold and answer its grant, and charging it the verdict's permit keeps one
+/// bucket and one ask on every path (the sanctioned orchestrator asks the
+/// same class before its first forge write, `merge_pr/merge_exec.rs`). A
+/// comment the merge flow leaves asks for its own permit, like any other.
+/// `None` for a read, a label or body edit, a close, and a GraphQL mutation
+/// no inventoried creation names.
 #[must_use]
 pub fn permit_class(
     args: &[String],

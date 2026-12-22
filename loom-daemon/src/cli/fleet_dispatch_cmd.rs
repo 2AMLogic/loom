@@ -544,14 +544,13 @@ async fn serve(
         .map_err(|e| anyhow!("failed to bind {addr}:{port}: {e}"))?;
     println!(
         "loom-daemon fleet-dispatch serve: listening on http://{} (epoch {epoch}, assignment \
-         TTL {}s, grace {}s, no-progress cooldown {:?}s, write hold {}s, write budget {} \
-         content-creating writes/h per writer identity)",
+         TTL {}s, grace {}s, no-progress cooldown {:?}s, write hold {}s, write budget {})",
         listener.local_addr()?,
         policy.assignment_ttl.as_secs(),
         policy.grace.as_secs(),
         policy.no_progress.map(|d| d.as_secs()),
         write_hold.as_secs(),
-        write_budget.per_hour()
+        write_budget.describe()
     );
     let _maintenance = server::spawn_maintenance(Arc::clone(&server), source, opts);
     let _queue_feed = server::start_queue_feed(&server, &effective, &|key_ref, aws| {
