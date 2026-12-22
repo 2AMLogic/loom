@@ -45,22 +45,32 @@ checkout:
 
 ```bash
 set -eu
-backup="${XDG_STATE_HOME:-$HOME/.local/state}/repo-skills-copy-backup/$(basename "$PWD")-$(date +%Y%m%d%H%M%S)"
+root="$(git rev-parse --show-toplevel)"     # works from any subdirectory; stops here outside a checkout
+backup="${XDG_STATE_HOME:-$HOME/.local/state}/repo-skills-copy-backup/$(basename "$root")-$(date +%Y%m%d%H%M%S)"
 mkdir -p "$backup"
+saved=0
 for d in .claude/commands/repo .claude/skills/repo; do
-  if [ -d "$d" ] && [ ! -L "$d" ]; then
+  if [ -d "$root/$d" ] && [ ! -L "$root/$d" ]; then
     mkdir -p "$backup/$(dirname "$d")"
-    cp -Rp "$d" "$backup/$d"
-    diff -r "$d" "$backup/$d" >/dev/null
+    cp -Rp "$root/$d" "$backup/$d"
+    diff -r "$root/$d" "$backup/$d" >/dev/null
+    saved=$((saved + 1))
   fi
 done
-echo "copy install saved to $backup"
+if [ "$saved" -eq 0 ]; then
+  rmdir "$backup"
+  echo "no copy install in $root: nothing to save"
+else
+  echo "saved $saved copy-install director$([ "$saved" -eq 1 ] && echo y || echo ies) from $root to $backup"
+fi
 ```
 
-`set -e` stops the block at the first failure, including a failed copy or a
-copy that does not compare equal, so do not pull unless it printed the last
-line. A directory that is already a symlink is skipped: that checkout is
-already linked.
+The block finds the checkout root itself, so it can be run from any directory
+inside the checkout. `set -e` stops it at the first failure, including a failed
+copy or a copy that does not compare equal, so do not pull unless it printed
+one of the two final lines. Read that line: it says how many directories were
+saved, or that there was no copy install to save. A directory that is already a
+symlink is skipped, because that checkout is already linked.
 
 Then pull, and bring back what you still want from the backup:
 
