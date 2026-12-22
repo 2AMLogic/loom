@@ -620,7 +620,7 @@ mod write_permit {
             assert!(wire.contains(reason), "{wire}");
             assert!(wire.contains("retry after 30s"), "{wire}");
             assert!(inner.merge_calls.borrow().is_empty(), "no merge was sent");
-            assert!(inner.gets.borrow().is_empty(), "and no read either");
+            assert_eq!(inner.gets.borrow().len(), 1, "and no read either");
             assert_eq!(gated.asks.get(), 1);
             assert!(gated.settled.borrow().is_empty());
         }

@@ -772,6 +772,7 @@ fn a_held_comment_is_not_sent_and_says_so() {
     use crate::fleet_dispatch::write_permit::Settled;
     let _env = DefaultDashboardEnv::hold();
     crate::fleet_dispatch::worker::reset_for_test();
+    crate::fleet_dispatch::write_permit::enable_for_test();
     let stub = temp_stub_gh();
     let dir = tempfile::tempdir().unwrap();
     let server = TestServer::start(move |path, _| match path {

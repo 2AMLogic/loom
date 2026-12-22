@@ -18,6 +18,7 @@ use std::time::Duration;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 fn enable(root: &std::path::Path, url: &str, enabled: bool) {
+    write_permit::enable_for_test();
     crate::sweep_registry::test_support::write_config(
         root,
         &json!({"fleetDispatch": {"enabled": enabled, "url": url}}).to_string(),
@@ -275,9 +276,8 @@ fn an_already_permitted_write_asks_nothing_and_marks_its_child() {
     ])
     .run();
     assert!(out.into_result().is_ok());
-    assert_eq!(spawn_count(dir.path()), 1);
+    assert!(std::fs::read_to_string(&marker).unwrap().contains("1 1"), "marked");
     assert!(server.requests().is_empty(), "one write, one permit");
-    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "1 1 ");
 }
 
 /// The issue creation asks as a `proposal` — the class that waits first

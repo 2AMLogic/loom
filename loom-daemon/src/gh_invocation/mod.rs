@@ -1141,7 +1141,7 @@ impl GhInvocation {
     /// fleet mode. `Err` is the captain's refusal: the write must wait.
     fn ask_write_permit(&mut self) -> Result<(), (String, Option<u64>)> {
         use crate::fleet_dispatch::write_permit;
-        if self.permit.is_some() {
+        if self.permit.is_some() || !write_permit::asking_enabled() {
             return Ok(());
         }
         let words: Vec<String> = self

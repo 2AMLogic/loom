@@ -175,6 +175,40 @@ pub fn class_for_argv(
     class_of(route::permit_class(args, intent, forge_op)?)
 }
 
+/// Whether a daemon facade spawn or a `gh` front write may ask the captain
+/// at all. `LOOM_WRITE_PERMIT=off` turns the asking off for a process (an
+/// operator's escape hatch: the writes go unpaced, as before #17578). In
+/// the unit-test binary it is also off unless the test opted in
+/// ([`enable_for_test`]): a fleet host's own host-tier config says fleet
+/// mode is on, so a test that spawns a content-creating `gh` through the
+/// facade would otherwise ask the real captain and spend the fleet's
+/// permits.
+#[must_use]
+pub fn asking_enabled() -> bool {
+    if std::env::var("LOOM_WRITE_PERMIT").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off")) {
+        return false;
+    }
+    #[cfg(test)]
+    {
+        TEST_ASKING.with(|c| c.get())
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+/// Opt this thread into the asking ([`asking_enabled`]) for one test.
+#[cfg(test)]
+pub(crate) fn enable_for_test() {
+    TEST_ASKING.with(|c| c.set(true));
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ASKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The workspace whose config says whether this host is in fleet mode: the
 /// one the filing lock uses (`LOOM_WORKSPACE_ROOT`, else the cwd).
 #[must_use]

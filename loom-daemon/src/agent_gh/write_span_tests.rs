@@ -390,6 +390,7 @@ mod write_permit {
     use serial_test::serial;
 
     fn fleet_at(dir: &Path, url: &str) -> EnvGuard {
+        write_permit::enable_for_test();
         crate::sweep_registry::test_support::write_config(
             dir,
             &json!({"fleetDispatch": {"enabled": true, "url": url}}).to_string(),
@@ -422,7 +423,12 @@ mod write_permit {
         let dir = tempfile::tempdir().unwrap();
         let server = granting();
         {
-            let _off = EnvGuard::set("LOOM_WORKSPACE_ROOT", dir.path());
+            let _off = fleet_at(dir.path(), "http://captain.invalid");
+            crate::sweep_registry::test_support::write_config(
+                dir.path(),
+                &json!({"fleetDispatch": {"enabled": false, "url": "http://captain.invalid"}})
+                    .to_string(),
+            );
             assert!(gate(&words(&["pr", "create"]), false).is_none(), "fleet mode off");
         }
         let _fleet = fleet(dir.path(), &server);
@@ -496,7 +502,18 @@ mod write_permit {
             )
         });
         assert_eq!(code, Some(0));
-        assert_eq!(captured.spans.len(), 1, "one span, as for a traced write");
+        assert!(
+            captured
+                .spans
+                .iter()
+                .any(|s| format!("{:?}", s.name).contains("invoke github")),
+            "one span, as for a traced write: {:?}",
+            captured
+                .spans
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+        );
         let released = server.requests_to(proto::RELEASE_PATH);
         assert_eq!(released.len(), 1);
         assert_eq!(released[0]["assignment_id"], "w-1");

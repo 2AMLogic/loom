@@ -142,7 +142,7 @@ fn head_sha(args: &[String], cwd: Option<&Path>) -> Option<String> {
 /// Blocking: it waits for a permit up to `LOOM_WRITE_PERMIT_WAIT_SECS`.
 pub fn gate(args: &[String], booked: bool) -> Option<write_permit::Answer> {
     use crate::gh_invocation::AccessIntent;
-    if booked || env_on(write_permit::PERMITTED_ENV) {
+    if booked || env_on(write_permit::PERMITTED_ENV) || !write_permit::asking_enabled() {
         return None;
     }
     let class = write_permit::class_for_argv(args, AccessIntent::Write, None)?;

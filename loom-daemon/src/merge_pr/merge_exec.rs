@@ -770,6 +770,9 @@ forge_update_branch_pinned "$@" 2>&1 || exit 1
 
     fn write_permit(&self) -> Option<Answer> {
         use crate::fleet_dispatch::write_budget::DEFAULT_WRITER;
+        if !write_permit::asking_enabled() {
+            return None;
+        }
         Some(write_permit::acquire(
             &write_permit::ambient_root(),
             DEFAULT_WRITER,
