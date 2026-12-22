@@ -288,6 +288,10 @@ fn verdict_sha_readers_go_through_the_trust_filter() {
         ("champion_hold/review_thrash/tests.rs", "test fixture"),
         ("step_dispatch/review_thrash_tests.rs", "test fixture"),
         ("champion_hold/doctor_grant/tests.rs", "test fixture"),
+        // #17616: in-memory records for the pure routing rule; no forge read.
+        // The production reader (`cli/champion_hold_cmd.rs` `grant_reading`)
+        // filters through `TrustPolicy::for_root` before the rule sees a record.
+        ("champion_hold/capped_routing/tests.rs", "test fixture"),
         ("step_dispatch/doctor_grant_tests.rs", "test fixture"),
         // #13517: `--release-hold` eligibility. `evaluate` takes comment bodies on
         // stdin from `merge-pr.sh`'s `_trusted_pr_comments` (trust-filtered; Gitea

@@ -142,6 +142,7 @@ pub fn capped_routing(
         return match (routed, spent) {
             // Never routed and never granted: the pass routes, as before.
             (None, None) => CappedRouting::Route,
+            // `None < Some(_)`: a receipt with no routing at all is `Granted`.
             _ if spent > routed => CappedRouting::Granted,
             _ => CappedRouting::Routed,
         };
