@@ -327,6 +327,53 @@ fn a_later_edit_of_an_old_receipt_does_not_answer_a_newer_cap() {
     assert_eq!(edited.recommendation().at(H3), CappedRouting::Routed);
 }
 
+#[test]
+fn a_later_edit_of_a_restored_receipt_does_not_answer_a_fresh_holds_cap() {
+    // The review of `6237c390f`: the cycle's close restored the label, and no
+    // second grant follows. A fresh hold notice admits Doctor, a blocking
+    // review at a new head caps the PR again: a new episode, owed a routing.
+    let ended_at_the_cap = Thread::default()
+        .hold()
+        .cap()
+        .recommendation()
+        .cycle(H1, true, H2)
+        .blocked(H2)
+        .cap()
+        .restored();
+    // The same close after Doctor's no-fix completion: no cap record at all.
+    let ended_without_a_fix = Thread::default()
+        .hold()
+        .cap()
+        .recommendation()
+        .cycle(H1, true, H1)
+        .bot(&format!("<!-- loom:doctor-no-fix head={H1} -->\nnothing to fix"))
+        .restored();
+    for closed in [ended_at_the_cap, ended_without_a_fix] {
+        assert!(routing_stands(&closed.records()), "the restoration answers its own episode");
+        let next = closed.hold().blocked(H3).cap();
+        assert_eq!(next.at(H3), CappedRouting::Route);
+        assert!(!routing_stands(&next.records()));
+
+        // Someone rewords the old receipt's prose afterwards: `updated_at`
+        // now follows the new cap, and the body still reads `routing=restored`.
+        let mut edited = next.clone();
+        let old = edited
+            .0
+            .iter_mut()
+            .find(|r| doctor_grant::restored_routing(r["body"].as_str().unwrap()))
+            .unwrap();
+        old["body"] = format!("{}\nreworded", old["body"].as_str().unwrap()).into();
+        old["updated_at"] = "2026-12-21T00:00:00Z".into();
+        assert!(doctor_grant::restored_routing(old["body"].as_str().unwrap()));
+        assert_eq!(edited.at(H3), CappedRouting::Route, "the edit answers nothing new");
+        assert!(!routing_stands(&edited.records()));
+        assert_eq!(classified(&edited), (true, "stray-operator"));
+
+        // The new episode's own recommendation is what settles it.
+        assert_eq!(edited.recommendation().at(H3), CappedRouting::Routed);
+    }
+}
+
 /// The classifier's two questions on a thread whose `loom:operator` the fleet
 /// App applied: is the label stray, and what `champion-hold classify` prints.
 fn classified(thread: &Thread) -> (bool, &'static str) {

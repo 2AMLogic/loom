@@ -447,12 +447,16 @@ apart), a human's removal of `loom:operator`, and a cap record an
 operator has since answered with a grant (`granted`). A routing is the
 recommendation comment or a grant receipt the close marked
 `routing=restored`, so the pass and the grant close route each episode once
-between them. A restoration answers only the cycle its receipt opened (the
-next grant receipt bounds it). `champion-hold classify` and
+between them. A restoration answers only the episode its cycle closed: the
+next admission after the cycle's end (a grant receipt or a fresh hold notice)
+bounds it, so a later edit of the old receipt answers no newer cap.
+`champion-hold classify` and
 `labels migrate --holds` read `loom:operator` by the same boundary: it is the
 inbox routing while Doctor has not been admitted again since the newest
 routing, and stray once it has. So the restored label is never stray, and an
 earlier episode's routing never covers a later cap or a label applied since.
+The migration takes such a label off only when the fleet App applied it: a
+person's `loom:operator`, or one whose events name no actor, stays on.
 A routing whose comment fails or is deferred asks `classify` before it takes
 its label back, and only `stray-operator` removes it: a recommendation saved
 behind a lost response, another pass's routing and a person's own label all
@@ -461,7 +465,10 @@ closed, frozen, released, already under an operator label, or no longer a
 Champion hold at the cap answers `ineligible`, whatever the discovery query
 saw. The pass adds the label first and takes it back off when the
 recommendation fails or is deferred, so a half-written routing is retried
-whole on the next pass.
+whole on the next pass. Overlapping passes are serialized by the PR's Champion
+lease (`lease pr claim --role champion`): the pass claims it after a `route`
+answer, reads the answer again under it, and releases it after its last write,
+so a second pass finds the episode routed and writes nothing.
 
 ### The out-of-band AC hold on an issue (#6883)
 

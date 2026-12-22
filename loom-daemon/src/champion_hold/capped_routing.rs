@@ -89,6 +89,18 @@ fn admits_doctor(body: &str) -> bool {
         || doctor_grant::parse_consumed(body).is_some()
 }
 
+/// What ends a granted cycle, the first of them after its receipt: the
+/// blocking review of what the pass produced (the close can put the label
+/// back before the cap record lands, or when writing it fails), the cap
+/// record, or Doctor's no-fix completion.
+fn ends_cycle(body: &str) -> bool {
+    let blocking_review = body.lines().any(|line| {
+        line.starts_with("<!-- loom:verdict-sha sha=")
+            && line.contains(" verdict=changes-requested")
+    });
+    blocking_review || is_doctor_cap_record(body) || doctor_grant::no_fix_head(body).is_some()
+}
+
 /// Whether Doctor was admitted again anywhere in `thread`: the episode
 /// boundary. A routing before it answers an earlier episode.
 fn admitted<C: Comment>(thread: &[C]) -> bool {
@@ -101,9 +113,12 @@ fn admitted<C: Comment>(thread: &[C]) -> bool {
 /// the time of that edit (its own place when the edit time is unreadable, or
 /// the caller holds bodies only).
 ///
-/// A restoration answers the cycle its receipt opened and nothing later: the
-/// next grant receipt bounds it. `updated_at` moves on any edit, so without
-/// the bound a reworded old receipt would acknowledge a newer cycle's cap.
+/// A restoration answers the episode its cycle closed and nothing later. The
+/// close restores the label when the cycle ends ([`ends_cycle`]), so the
+/// restoration is bounded by the next admission after that end: a grant
+/// receipt **or a fresh hold notice**, which opens an episode with no grant at
+/// all. `updated_at` moves on any edit, so without the bound a reworded old
+/// receipt would acknowledge a newer episode's cap.
 fn routed_at<C: Comment>(thread: &[C], at: usize) -> Option<usize> {
     let body = thread[at].as_ref();
     if body.starts_with(CAPPED_HOLD_RECOMMENDATION_MARKER) {
@@ -117,11 +132,18 @@ fn routed_at<C: Comment>(thread: &[C], at: usize) -> Option<usize> {
             .iter()
             .rposition(|c| c.created().is_some_and(|t| t <= restored))
     });
-    let cycle_end = thread[at + 1..]
+    // Where the cycle ended. A hold notice inside the cycle (an approval
+    // Champion held again before the blocking review) precedes it, and is
+    // part of the episode the restoration answers.
+    let closed = thread[at + 1..]
         .iter()
-        .position(|c| doctor_grant::parse_consumed(c.as_ref()).is_some())
-        .map_or(thread.len() - 1, |next| at + next);
-    Some(seen.map_or(at, |seen| seen.clamp(at, cycle_end)))
+        .position(|c| ends_cycle(c.as_ref()))
+        .map_or(at, |end| at + 1 + end);
+    let episode_end = thread[closed + 1..]
+        .iter()
+        .position(|c| admits_doctor(c.as_ref()))
+        .map_or(thread.len() - 1, |next| closed + next);
+    Some(seen.map_or(at, |seen| seen.clamp(at, episode_end)))
 }
 
 /// The newest routing in `thread`, wherever it stands ([`routed_at`]).

@@ -59,6 +59,8 @@ assert_contains "$BLOCK" 'loom-daemon champion-hold capped-routing --pr "$PR_NUM
 assert_contains "$BLOCK" '--add-label "loom:operator"' "adds loom:operator"
 assert_contains "$BLOCK" '--remove-label "loom:operator"' "can take its own label back when the comment does not land"
 assert_contains "$BLOCK" 'loom-daemon champion-hold classify --pr "$PR_NUMBER"' "asks the daemon before it takes a label back"
+assert_contains "$BLOCK" 'loom-daemon lease pr claim "$PR_NUMBER" --role champion --watch-pid' "claims the PR's Champion lease before it writes"
+assert_contains "$BLOCK" 'loom-daemon lease pr release "$PR_NUMBER" --role champion --watch-pid' "releases the lease"
 
 trap 'echo "fixture setup failed at line $LINENO ($BASH_COMMAND)" >&2' ERR
 WORK=$(mktemp -d)
@@ -84,13 +86,22 @@ write_mock() {
 write_mock "$WORK/bin/gh" <<'EOF'
 echo "gh $*" >>"$CALLS"
 [ "$GH_FAILS" != true ] || exit 1
+lease=free
+[ ! -e "$STATE/lease" ] || read -r lease <"$STATE/lease"
 case "$*" in
-    *"--add-label loom:operator") echo on >"$STATE/label" ;;
-    *"--remove-label loom:operator") echo off >"$STATE/label" ;;
+    *"--add-label loom:operator")
+        [ "$lease" = held ] || echo "unleased: gh $*" >>"$LEASES"
+        echo on >"$STATE/label" ;;
+    *"--remove-label loom:operator")
+        [ "$lease" = held ] || echo "unleased: gh $*" >>"$LEASES"
+        echo off >"$STATE/label" ;;
 esac
 EOF
 write_mock "$WORK/.loom/scripts/post-comment.sh" <<'EOF'
 echo "post-comment $1 $2" >>"$CALLS"
+lease=free
+[ ! -e "$STATE/lease" ] || read -r lease <"$STATE/lease"
+[ "$lease" = held ] || echo "unleased: post-comment" >>"$LEASES"
 printf '%s\n' "$4" >"$BODY_FILE"
 [ "${COMMENT_EXIT:-0}" -ne 0 ] && [ "${COMMENT_LANDS:-false}" != true ] || echo posted >"$STATE/rec"
 exit "${COMMENT_EXIT:-0}"
@@ -101,10 +112,40 @@ EOF
 # fleet App applied (`TEST_ADDER=human`: someone else did): `stray-operator`
 # only while no recommendation answers the episode. `TEST_CLASSIFY` forces a
 # failed read.
+#
+# `TEST_ROUTING=live` answers from the forge state as the verb does: `route`
+# until the PR carries loom:operator (`ineligible`) or the recommendation
+# (`routed`). The PR lease is `$STATE/lease`, and every claim and release is
+# logged to `$LEASES`. `TEST_PEER` is another pass that read `route` at the
+# same moment as this one, as seen from this pass's claim: `holds` (it has the
+# lease now, exit 4), `routed` (it routed the episode and released first),
+# `rolled-back` (its comment did not land, it took its label back and
+# released). `TEST_LEASE=unreadable` is a lease list that cannot be read.
 write_mock "$WORK/bin/loom-daemon" <<'EOF'
 case "$*" in
     "champion-hold capped-recovery --pr 42") answer=$TEST_RECOVERY ;;
-    "champion-hold capped-routing --pr 42") answer=$TEST_ROUTING ;;
+    "champion-hold capped-routing --pr 42")
+        answer=$TEST_ROUTING
+        if [ "$answer" = live ]; then
+            answer=route
+            [ ! -e "$STATE/rec" ] || answer=routed
+            label=off
+            [ ! -e "$STATE/label" ] || read -r label <"$STATE/label"
+            [ "$label" != on ] || answer=ineligible
+        fi ;;
+    "lease pr claim 42 --role champion --watch-pid "[0-9]*)
+        echo claim >>"$LEASES"
+        [ "${TEST_LEASE:-}" != unreadable ] || exit 5
+        case "${TEST_PEER:-}" in
+            holds) exit 4 ;;
+            routed) echo on >"$STATE/label"; echo posted >"$STATE/rec" ;;
+        esac
+        echo held >"$STATE/lease"
+        exit 0 ;;
+    "lease pr release 42 --role champion --watch-pid "[0-9]*)
+        echo release >>"$LEASES"
+        echo free >"$STATE/lease"
+        exit 0 ;;
     "champion-hold classify --pr 42")
         echo "loom-daemon $*" >>"$CALLS"
         [ "${TEST_CLASSIFY:-}" != unreadable ] || exit 3
@@ -130,7 +171,8 @@ trap - ERR
 CALLS="$WORK/calls.log"
 STATE="$WORK/state"
 mkdir -p "$STATE"
-reset_forge() { rm -f "$STATE/label" "$STATE/rec"; }
+LEASES="$WORK/leases.log"
+reset_forge() { rm -f "$STATE/label" "$STATE/rec" "$STATE/lease"; }
 forge_state() {
     local label=off rec=absent
     [[ ! -e "$STATE/label" ]] || read -r label <"$STATE/label"
@@ -141,8 +183,9 @@ run_block() (
     cd "$WORK"
     : >"$CALLS"
     : >"$WORK/body.txt"
+    : >"$LEASES"
     env -i HOME="$WORK/home" GH_CONFIG_DIR="$WORK/gh-config" PATH="$WORK/bin" \
-        CALLS="$CALLS" BODY_FILE="$WORK/body.txt" STATE="$STATE" \
+        CALLS="$CALLS" BODY_FILE="$WORK/body.txt" STATE="$STATE" LEASES="$LEASES" \
         PR_NUMBER=42 PRIOR_GRANTS=0 "${@:2}" "$BASH" -uo pipefail -c "$1"
 )
 
@@ -294,6 +337,74 @@ if [[ ! -s "$CALLS" && "$(forge_state)" == "label=off rec=posted" ]]; then
     pass "the dismissed episode is left dismissed"
 else
     fail "a dismissed episode must get no write: $(cat "$CALLS") ($(forge_state))"
+fi
+
+echo "Test 3h: overlapping passes are serialized by the PR's Champion lease"
+# The review of 6237c390f: two passes read `route` before either wrote. Unleased,
+# both labelled, one comment was deferred, that pass took the label back, and
+# the other's recommendation then landed on a PR outside the inbox; or both
+# posted. Under the lease the second pass decides again after the first is
+# done. Each case below is this pass's view of one ordering.
+# Builtins only: the setup test runs this file on a PATH without coreutils.
+leases() {
+    local line out=""
+    while read -r line; do out+="$line "; done <"$LEASES"
+    echo "$out"
+}
+reset_forge
+run_block "$BLOCK" TEST_ROUTING=live
+if [[ "$(leases)" == "claim release " && "$(forge_state)" == "label=on rec=posted" ]]; then
+    pass "alone: one claim, both writes under the lease, one release"
+else
+    fail "a lone pass must route under one lease: $(leases)($(forge_state))"
+fi
+# Ordering 1: the peer holds the lease when this pass claims.
+reset_forge
+run_block "$BLOCK" TEST_ROUTING=live TEST_PEER=holds
+if [[ ! -s "$CALLS" && "$(leases)" == "claim " && "$(forge_state)" == "label=off rec=absent" ]]; then
+    pass "a refused claim writes nothing and releases nothing"
+else
+    fail "a pass without the lease must not write: $(cat "$CALLS") $(leases)($(forge_state))"
+fi
+# Ordering 2: the peer routed and released between this pass's read and its
+# claim. This pass's own comment would be deferred: it must not get that far.
+for code in 0 75 1; do
+    reset_forge
+    RC=0
+    run_block "$BLOCK" TEST_ROUTING=live TEST_PEER=routed COMMENT_EXIT="$code" || RC=$?
+    if [[ "$RC" -eq 0 && ! -s "$CALLS" && "$(leases)" == "claim release " &&
+        "$(forge_state)" == "label=on rec=posted" ]]; then
+        pass "comment exit $code: the second pass finds the episode routed (one label, one recommendation)"
+    else
+        fail "comment exit $code: the second pass must write nothing: rc=$RC $(cat "$CALLS") $(leases)($(forge_state))"
+    fi
+done
+# Ordering 3: the peer's comment did not land and it took its label back
+# before it released. The episode is still owed: this pass routes it whole.
+reset_forge
+run_block "$BLOCK" TEST_ROUTING=live TEST_PEER=rolled-back
+if [[ "$(grep -c . "$CALLS")" -eq 2 && "$(leases)" == "claim release " &&
+    "$(forge_state)" == "label=on rec=posted" ]]; then
+    pass "after a peer's rollback the episode is routed once, in full"
+else
+    fail "a rolled-back episode must be routed by the next pass: $(cat "$CALLS") $(leases)($(forge_state))"
+fi
+# The recovery runs under the lease too, and every path releases it.
+for failure in COMMENT_EXIT=75 COMMENT_EXIT=1 GH_FAILS=true; do
+    reset_forge
+    run_block "$BLOCK" TEST_ROUTING=live "$failure" && fail "$failure must report the failed routing"
+    if [[ "$(leases)" == "claim release " && "$(forge_state)" != *"label=on"* ]]; then
+        pass "$failure: recovered and released under the same lease"
+    else
+        fail "$failure: expected one claim, one release and no label: $(leases)($(forge_state))"
+    fi
+done
+reset_forge
+run_block "$BLOCK" TEST_ROUTING=live TEST_LEASE=unreadable
+if [[ ! -s "$CALLS" && "$(leases)" == "claim " ]]; then
+    pass "unreadable leases write nothing"
+else
+    fail "a pass that cannot read the leases must not write: $(cat "$CALLS") $(leases)"
 fi
 
 echo "Test 4: the forward-progress exception respects the operator cycle"

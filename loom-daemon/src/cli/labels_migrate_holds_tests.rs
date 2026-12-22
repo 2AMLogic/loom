@@ -18,6 +18,11 @@ struct Fake {
     calls: RefCell<Vec<String>>,
     /// Calls (by index) answered with a rate limit.
     rate_limit_at: Option<usize>,
+    /// Who applied an item's `loom:operator`, where it was not the fleet App
+    /// (`None`: no event names an actor).
+    adders: BTreeMap<u64, Option<OperatorAdder>>,
+    /// The label events cannot be read.
+    events_unreadable: bool,
 }
 
 impl Fake {
@@ -30,6 +35,11 @@ impl Fake {
                 comments.iter().map(|s| s.to_string()).collect(),
             ),
         );
+        self
+    }
+
+    fn adder(mut self, n: u64, who: Option<OperatorAdder>) -> Self {
+        self.adders.insert(n, who);
         self
     }
 
@@ -83,6 +93,17 @@ impl HoldsForge for Fake {
     fn trusted_comments(&self, number: u64) -> Result<Vec<String>, ForgeError> {
         self.log(format!("comments #{number}"))?;
         Ok(self.items.borrow()[&number].2.clone())
+    }
+
+    fn operator_adder(&self, number: u64) -> Result<Option<OperatorAdder>, ForgeError> {
+        if self.events_unreadable {
+            return Err(ForgeError::Other("events unreadable".into()));
+        }
+        Ok(self
+            .adders
+            .get(&number)
+            .copied()
+            .unwrap_or(Some(OperatorAdder::Fleet)))
     }
 
     fn park_hold(&self, number: u64, kind: HoldKind) -> Result<(), ForgeError> {
@@ -290,6 +311,10 @@ impl HoldsForge for Endless {
         unreachable!("a truncated listing is never acted on")
     }
 
+    fn operator_adder(&self, _: u64) -> Result<Option<OperatorAdder>, ForgeError> {
+        unreachable!("a truncated listing is never acted on")
+    }
+
     fn park_hold(&self, _: u64, _: HoldKind) -> Result<(), ForgeError> {
         unreachable!("a truncated listing is never acted on")
     }
@@ -460,6 +485,50 @@ fn a_capped_hold_routed_to_a_human_keeps_its_operator_label() {
     assert_eq!(r.summary.untouched, 1);
     assert!(fake.writes().is_empty(), "{:?}", fake.writes());
     assert!(fake.labels(9).contains("loom:operator"));
+}
+
+#[test]
+fn a_persons_operator_label_on_a_recapped_hold_is_never_removed() {
+    // #17616, the review of `6237c390f`: the #17200 thread. The spent grant
+    // expires the first recommendation, so no routing stands at the second
+    // cap. A `loom:operator` a person applied since is still theirs, and so
+    // is one whose events name no actor.
+    let rec = format!(
+        "{}\nreview, close or release",
+        crate::champion_hold::CAPPED_HOLD_RECOMMENDATION_MARKER
+    );
+    let cap = format!("{}\nParked", crate::champion_hold::DOCTOR_CYCLE_CAP_MARKER);
+    let receipt = "<!-- loom:doctor-cycle-grant consumed head=abc1234 routing=kept grant=5 -->";
+    let hold = mr_hold();
+    let thread = [hold.as_str(), &cap, &rec, receipt, &cap];
+    let labels = ["loom:changes-requested", "loom:blocked", "loom:operator"];
+    for who in [Some(OperatorAdder::Other), None] {
+        for apply in [false, true] {
+            let fake = Fake::default()
+                .item(9, &labels, true, &thread)
+                .adder(9, who);
+            let r = run(&fake, "o/r", apply);
+            assert!(r.events.is_empty(), "{who:?} apply={apply}: {:?}", r.events);
+            assert_eq!(r.summary.untouched, 1, "{who:?} apply={apply}");
+            assert!(fake.writes().is_empty(), "{:?}", fake.writes());
+            assert!(fake.labels(9).contains("loom:operator"));
+        }
+    }
+
+    // An unread history removes nothing, and says so.
+    let mut fake = Fake::default().item(9, &labels, true, &thread);
+    fake.events_unreadable = true;
+    let r = run(&fake, "o/r", true);
+    assert!(matches!(r.events.as_slice(), [Event::Failed { item: 9, .. }]), "{:?}", r.events);
+    assert_eq!(r.summary.remaining, 1);
+    assert!(fake.writes().is_empty(), "{:?}", fake.writes());
+    assert!(fake.labels(9).contains("loom:operator"));
+
+    // The fleet's own label there answers to no routing: it still comes off.
+    let fake = Fake::default().item(9, &labels, true, &thread);
+    run(&fake, "o/r", true);
+    assert!(!fake.labels(9).contains("loom:operator"));
+    assert!(fake.labels(9).contains("loom:blocked"));
 }
 
 fn noop_notice(released: bool) -> Vec<String> {

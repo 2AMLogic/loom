@@ -4993,26 +4993,40 @@ REC="<!-- champion:capped-hold-recommendation -->"  # a human may remove loom:op
 # re-reads the live PR, so one released, frozen, closed or routed since
 # discovery answers `ineligible`. Any other answer, an unread thread or an
 # older loom-daemon writes nothing.
-if [ "$(loom-daemon champion-hold capped-routing --pr "$PR_NUMBER")" = route ]; then
-  # Label first: a failed label write leaves no marker, so the next pass
-  # retries. A comment that fails or is deferred (exit 75) may still have
-  # landed (a lost response), and another pass may have routed the episode, so
-  # the label is never taken back blind. The daemon re-reads the thread and the
-  # label's events: only `stray-operator` (the fleet applied it and no routing
-  # answers this episode) takes it off, so the query above selects the PR
-  # again. Any other answer, a failed read included, leaves the label alone.
-  gh pr edit "$PR_NUMBER" --add-label "loom:operator" &&
-  { ./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "$REC
+#
+# One pass at a time (#17616): interval passes overlap, and two can read
+# `route` before either writes. The PR's Champion lease covers the decision,
+# both writes and the recovery: the answer is read again under it, a refused
+# claim (a peer holds it, or the leases were unreadable) writes nothing, and
+# the lease is released on every path.
+WATCH="${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"
+if [ "$(loom-daemon champion-hold capped-routing --pr "$PR_NUMBER")" = route ] &&
+  loom-daemon lease pr claim "$PR_NUMBER" --role champion --watch-pid "$WATCH" >/dev/null; then
+  ROUTING_RC=0
+  if [ "$(loom-daemon champion-hold capped-routing --pr "$PR_NUMBER")" = route ]; then
+    # Label first: a failed label write leaves no marker, so the next pass
+    # retries. A comment that fails or is deferred (exit 75) may still have
+    # landed (a lost response), so the label is never taken back blind. The
+    # daemon re-reads the thread and the label's events: only `stray-operator`
+    # (the fleet applied it and no routing answers this episode) takes it off,
+    # so the query above selects the PR again. Any other answer, a failed read
+    # included, leaves the label alone.
+    gh pr edit "$PR_NUMBER" --add-label "loom:operator" &&
+    { ./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "$REC
 **Champion: Held PR at the Doctor-cycle cap**
 
 <WHY_DOCTOR_CANNOT_FINISH_IT> A human should review it, close it, remove both \`loom:blocked\` and \`loom:operator\` to release the hold, or grant **one scoped Doctor cycle**: comment \`<!-- loom:doctor-cycle-grant head=<sha> -->\` (the PR's current head) followed by the scope, and the daemon admits exactly one Doctor pass at that head (\`label-state-machine.md\` → \"The operator's one-cycle Doctor grant\"). Removing only \`loom:operator\` clears the inbox item and releases nothing.
 
 ---
 *Automated by Champion role*" || {
-    case "$(loom-daemon champion-hold classify --pr "$PR_NUMBER" 2>/dev/null)" in
-      *" state=stray-operator "*) gh pr edit "$PR_NUMBER" --remove-label "loom:operator" ;;
-    esac
-    false; }; }
+      case "$(loom-daemon champion-hold classify --pr "$PR_NUMBER" 2>/dev/null)" in
+        *" state=stray-operator "*) gh pr edit "$PR_NUMBER" --remove-label "loom:operator" ;;
+      esac
+      false; }; }
+    ROUTING_RC=$?
+  fi
+  loom-daemon lease pr release "$PR_NUMBER" --role champion --watch-pid "$WATCH" >/dev/null
+  [ "$ROUTING_RC" -eq 0 ]
 fi
 ```
 
@@ -5027,7 +5041,9 @@ label was already off (`routing=kept`). On a re-route,
 `<WHY_DOCTOR_CANNOT_FINISH_IT>` names what capped the PR this time (the
 blocking review that ended the granted cycle, or the cap under the new hold).
 A second cap record for the same park, and a human's removal of
-`loom:operator`, never cause another routing.
+`loom:operator`, never cause another routing. Neither does a second pass that
+read `route` at the same moment: the block holds the PR's Champion lease from
+its second read to its last write, so the later pass finds the episode routed.
 
 **The one-cycle grant is a human's to give** (#17447). On a held capped PR the
 recommendation above names it beside release and closure: an operator comments
