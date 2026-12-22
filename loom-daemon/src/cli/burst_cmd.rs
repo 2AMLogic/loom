@@ -23,6 +23,11 @@
 //! is an interval like any other: `off` ends it and `on` extends it, and
 //! `status` names the occurrence that started it.
 //!
+//! An attended MCP session runs the same verbs through the daemon
+//! ([`serve`], #17560): one [`Host`] resolution and one [`execute`], over the
+//! captain's own ledger, with [`BurstReply::code`] the exit code below and the
+//! CLI's wording.
+//!
 //! # Exit codes
 //!
 //! | Exit | Meaning |
@@ -50,6 +55,7 @@ use crate::fleet_store::burst::{self as definition, Definition};
 use crate::fleet_store::fetch::{self, Policy};
 use crate::fleet_store::gh::GhTransport;
 use crate::fleet_store::{self as store};
+use crate::types::{BurstReply, BurstVerb};
 
 /// Refused by the burst definition or its bounds.
 pub(crate) const EX_REFUSED: i32 = 5;
@@ -547,6 +553,136 @@ fn export(workspace: &Path, recorded: &[Record]) {
     );
 }
 
+/// What `burst` needs from the host it runs on, resolved for one workspace:
+/// the captain gate, this host's identity, and the fleet's store and ledger.
+/// One resolution for the CLI ([`dispatch`]) and for the daemon's
+/// `Request::Burst` ([`serve`]), so a shell and an attended session on the
+/// same host decide alike over one ledger.
+struct Host {
+    gate: CaptainGate,
+    host_id: String,
+    /// `None` when no fleet store is configured.
+    ledger: Option<Ledger>,
+    /// Reads the store's definition: from the cached snapshot alone when
+    /// `offline`, otherwise asking the store when the cache is stale, as the
+    /// CLI's default does.
+    defined: Box<dyn Fn() -> Defined>,
+}
+
+impl Host {
+    /// Resolve the host for `workspace`.
+    ///
+    /// # Errors
+    /// `fleet.repo` names no plain `OWNER/REPO`, or the ledger has no home.
+    fn resolve(workspace: &Path, offline: bool) -> Result<Self> {
+        let host_id = crate::sweep_registry::host_identity();
+        let gate = crate::fleet_captain::resolve_gate_for_root(workspace, &host_id);
+        let effective = crate::config_resolver::resolve_effective_config(workspace);
+        let location = store::resolve_location(&effective, &|k| std::env::var(k).ok())?;
+        let ledger = ledger_for(location.as_ref())?;
+        let defined: Box<dyn Fn() -> Defined> = match location {
+            Some(location) => {
+                let workspace = workspace.to_path_buf();
+                Box::new(move || read_definition(&workspace, &location, offline))
+            }
+            None => Box::new(|| Defined::No),
+        };
+        Ok(Self {
+            gate,
+            host_id,
+            ledger,
+            defined,
+        })
+    }
+
+    /// The site a verb runs on.
+    fn site(&self) -> Site<'_> {
+        Site {
+            gate: self.gate.clone(),
+            host_id: &self.host_id,
+            ledger: self.ledger.clone(),
+            defined: self.defined.as_ref(),
+        }
+    }
+}
+
+/// `loom-daemon burst` for the daemon (#17560): one verb on the host the
+/// daemon serves, run through the same [`execute`] the CLI runs, with the
+/// same gate, bounds, ledger and wording. Answered over IPC to an attended
+/// MCP session: [`BurstReply::code`] is the code the CLI would exit with, and
+/// the refusal an over-limit request or a store with no definition gets is
+/// the CLI's, byte for byte; a host that cannot be read is the CLI's exit
+/// `2`. The records it appends are exported from the daemon's own ops sink,
+/// as the captain's scheduler exports its own. Never fails.
+pub(crate) fn serve(workspace: &Path, verb: BurstVerb, now: DateTime<Utc>) -> BurstReply {
+    match command(&verb) {
+        Ok(_) => match Host::resolve(workspace, false) {
+            Ok(host) => served(&host.site(), &verb, now),
+            Err(e) => answered(Reply::failed(verb.as_str(), format!("{e:#}"))),
+        },
+        // An unusable `hours` is the CLI's unusable `--hours`: refused before
+        // the host is read, let alone the ledger written.
+        Err(why) => answered(Reply::failed(verb.as_str(), why)),
+    }
+}
+
+/// One verb on a site already resolved: the reply as the wire carries it,
+/// its records exported through the daemon's ops sink.
+pub(crate) fn served(site: &Site<'_>, verb: &BurstVerb, now: DateTime<Utc>) -> BurstReply {
+    let reply = match command(verb) {
+        Ok(command) => execute(&command, site, now),
+        Err(why) => Reply::failed(verb.as_str(), why),
+    };
+    answered(reply)
+}
+
+fn answered(reply: Reply) -> BurstReply {
+    fleet_burst::telemetry::emit(&reply.recorded);
+    BurstReply {
+        code: reply.code,
+        stdout: reply.stdout,
+        stderr: reply.stderr,
+    }
+}
+
+impl BurstVerb {
+    /// The verb's name as the CLI's messages prefix it.
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::On { .. } => "on",
+            Self::Off { .. } => "off",
+            Self::Status { .. } => "status",
+        }
+    }
+}
+
+/// The CLI command a wire verb stands for.
+///
+/// # Errors
+/// `hours` is not a number of hours above zero ([`parse_hours`]'s bound).
+fn command(verb: &BurstVerb) -> Result<BurstCommand, String> {
+    match verb {
+        BurstVerb::On { hours, reason, by } => {
+            let hours = hours
+                .map(|h| {
+                    definition::hours(h)
+                        .ok_or_else(|| format!("`{h}` is not a number of hours above zero"))
+                })
+                .transpose()?;
+            Ok(BurstCommand::On {
+                hours,
+                reason: reason.clone(),
+                by: by.clone(),
+            })
+        }
+        BurstVerb::Off { reason, by } => Ok(BurstCommand::Off {
+            reason: reason.clone(),
+            by: by.clone(),
+        }),
+        BurstVerb::Status { json } => Ok(BurstCommand::Status { json: *json }),
+    }
+}
+
 /// Run `burst`, exiting with the documented code.
 pub(crate) fn dispatch(args: BurstArgs) -> Result<()> {
     super::fleet_dispatch_cmd::init_stderr_logger();
@@ -559,34 +695,14 @@ pub(crate) fn dispatch(args: BurstArgs) -> Result<()> {
             std::process::exit(EX_USAGE);
         }
     };
-    let host_id = crate::sweep_registry::host_identity();
-    let gate = crate::fleet_captain::resolve_gate_for_root(&workspace, &host_id);
-    let effective = crate::config_resolver::resolve_effective_config(&workspace);
-    let location = match store::resolve_location(&effective, &|k| std::env::var(k).ok()) {
-        Ok(location) => location,
+    let host = match Host::resolve(&workspace, args.offline) {
+        Ok(host) => host,
         Err(e) => {
             eprintln!("burst: error: {e:#}");
             std::process::exit(EX_USAGE);
         }
     };
-    let ledger = match ledger_for(location.as_ref()) {
-        Ok(ledger) => ledger,
-        Err(e) => {
-            eprintln!("burst: error: {e}");
-            std::process::exit(EX_USAGE);
-        }
-    };
-    let defined = || match &location {
-        Some(location) => read_definition(&workspace, location, args.offline),
-        None => Defined::No,
-    };
-    let site = Site {
-        gate,
-        host_id: &host_id,
-        ledger,
-        defined: &defined,
-    };
-    let reply = execute(&args.command, &site, Utc::now());
+    let reply = execute(&args.command, &host.site(), Utc::now());
     if !reply.stdout.is_empty() {
         println!("{}", reply.stdout);
     }

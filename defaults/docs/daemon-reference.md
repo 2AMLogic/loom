@@ -9028,6 +9028,18 @@ go to. The CLI is a one-shot process: spans are queued under the workspace's
 `.loom/logs/burst-ops-queue.*.jsonl` and flushed once, for at most ten
 seconds; what does not flush is sent by the next burst command.
 
+**Through the daemon (MCP, #17560).** An attended MCP session has the same
+switch: `mcp-loom` advertises `burst_on`, `burst_off` and `burst_status`, each
+one `Request::Burst` round trip over the daemon's socket
+(`{"type":"Burst","payload":{"verb":"on",…}}`). The daemon runs the verb on
+**its own workspace** through the code the CLI runs, so the captain gate, the
+store's bounds, the ledger and the wording are the CLI's: a burst started from
+a session is the one `loom-daemon burst status` shows from a shell, with the
+same absolute deadline, and an over-limit extension gets the CLI's refusal,
+byte for byte, with the deadline preserved. The reply's payload is
+`{code, stdout, stderr}` — `code` is the exit code below. The records a verb
+appends are exported from the daemon's own ops sink.
+
 **On the crew** (#17558). The captain's `fleet-dispatch serve` reads the
 ledger and the store's cached definition on each heartbeat, work request
 (`/v1/next`) and claim, and every answer carries the result as an optional
@@ -9063,6 +9075,23 @@ effort or draw keeps them.
   process. An unrelated role keeps its cadence. A notification that fails
   (`release`, `refuse`, the filing lock) says nothing about the burst and
   leaves the overlay alone.
+- **Reported (#17560).** What the crew applies is what an operator comparing
+  runs can read. `loom-daemon status` prints `Burst: active until <until>`
+  (the instant exactly as `burst status` writes it) or `Burst: baseline`,
+  and `--json` carries the same as `burst` (`--section burst` selects it
+  alone) — read **live** from the overlay on every status build, against the
+  daemon's own workspace, so a deadline this host's clock has passed reads as
+  baseline whether or not the captain says so; an uncovered workspace reads as
+  baseline on an active host. The MCP `daemon_status` tool carries the line
+  too. Each completed work-finder tick stamps the same view into its saved
+  summary (`last_work_finder_tick.burst`, what `loom-daemon health` reads) and
+  its `work_finder: tick — …` line (`burst active until <until>` / `burst
+  baseline`): a snapshot of that tick, so the previous tick stays as it was
+  until the next completes. Each `loom.runtime.run` span carries
+  `loom.burst.active` — `true` / `false`, whether the overlay was in force for
+  **that launch's** configuration, read with it in the daemon that prepared the
+  launch, so a run held open across an edge keeps its own value; the attribute
+  survives the span sanitizer and the Collector's privacy filter.
 
 ### Role-runner host roster (#6704, phases A and B)
 

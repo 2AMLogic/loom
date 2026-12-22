@@ -102,6 +102,7 @@ pub fn tick_summary(
         build_backoff_held: report.build_backoff_held,
         collisions: report.collisions,
         cap: None,
+        burst: None,
     }
 }
 
@@ -166,7 +167,9 @@ pub(super) fn reset_last_tick_summary() {
 /// `started_at` is when the tick's candidate evaluation began; `roots` names
 /// each ready-queue row's repo (#8852 — empty for the single-workspace loop);
 /// `plan` is the multi-workspace loop's dispatch-plan context (#9288 — `None`
-/// for the single-workspace loop, which records no rows).
+/// for the single-workspace loop, which records no rows); `burst` is the
+/// fleet burst the daemon applied as the tick completed (#17560), stamped
+/// into the summary as this tick's own snapshot.
 /// Returns the completion stamp and its monotonic counterpart for the local log.
 pub fn publish_tick(
     report: &TickReport,
@@ -174,6 +177,7 @@ pub fn publish_tick(
     started_at: chrono::DateTime<chrono::Utc>,
     roots: &[PathBuf],
     plan: Option<&dispatch_plan::PlanInputs>,
+    burst: crate::types::BurstView,
 ) -> (chrono::DateTime<chrono::Utc>, std::time::Instant) {
     // Captured once and threaded through both the summary and the tick span
     // (Issue #9222): `ops::disposition` matches a later sample's
@@ -185,6 +189,7 @@ pub fn publish_tick(
     let completed = std::time::Instant::now();
     let mut summary = tick_summary(report, max_concurrent, completed_at, roots, plan);
     summary.cap = last_cap().filter(|c| c.configured == max_concurrent);
+    summary.burst = Some(burst);
     crate::observability::ops::queue::record_queue(&summary);
     // #11840: the tick's canonical `loom.dispatch.result`, classified once
     // here from the report itself (not re-derived from the reduced summary).
@@ -290,11 +295,65 @@ mod tests {
     fn publication_returns_its_completion_and_a_skip_preserves_it() {
         reset_last_tick_summary();
         let started_at = chrono::Utc::now() - chrono::Duration::seconds(1);
-        let (completed_at, _) = publish_tick(&TickReport::default(), 1, started_at, &[], None);
+        let (completed_at, _) = publish_tick(
+            &TickReport::default(),
+            1,
+            started_at,
+            &[],
+            None,
+            crate::types::BurstView::default(),
+        );
         assert_eq!(last_tick_summary().unwrap().at, completed_at);
 
         publish_rate_limit_skip(completed_at + chrono::Duration::seconds(60));
         assert_eq!(last_tick_summary().unwrap().at, completed_at);
+        reset_last_tick_summary();
+    }
+
+    /// #17560: the published summary carries the burst this tick ran under
+    /// as its own snapshot, on the wire, and never re-reads it: the next
+    /// tick's summary reports the next state, and a pre-#17560 payload (no
+    /// `burst` key) still parses.
+    #[test]
+    #[serial(work_finder_last_tick)]
+    fn the_published_tick_carries_its_own_burst_snapshot() {
+        use crate::types::BurstView;
+        use chrono::TimeZone as _;
+
+        reset_last_tick_summary();
+        let started_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+        let until = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 21, 10, 0, 0)
+            .unwrap();
+        let active = BurstView {
+            active: true,
+            interval: Some("20261221T090000Z-1".to_string()),
+            until: Some(until),
+        };
+        publish_tick(&TickReport::default(), 1, started_at, &[], None, active.clone());
+        let summary = last_tick_summary().unwrap();
+        assert_eq!(summary.burst, Some(active.clone()));
+        let wire = serde_json::to_value(&summary).unwrap();
+        assert_eq!(
+            wire["burst"],
+            serde_json::json!({"active": true, "interval": "20261221T090000Z-1", "until": "2026-12-21T10:00:00Z"})
+        );
+        // A snapshot: reading it back after the burst ended changes nothing.
+        assert_eq!(last_tick_summary().unwrap().burst, Some(active));
+
+        publish_tick(&TickReport::default(), 1, started_at, &[], None, BurstView::default());
+        let summary = last_tick_summary().unwrap();
+        assert_eq!(summary.burst, Some(BurstView::default()), "the next tick reports baseline");
+        assert_eq!(
+            serde_json::to_value(&summary).unwrap()["burst"],
+            serde_json::json!({"active": false}),
+            "no deadline at baseline"
+        );
+
+        let mut older = serde_json::to_value(&summary).unwrap();
+        older.as_object_mut().unwrap().remove("burst");
+        let parsed: WorkFinderTickSummary = serde_json::from_value(older).unwrap();
+        assert_eq!(parsed.burst, None, "a pre-#17560 payload reads as unknown, not baseline");
         reset_last_tick_summary();
     }
 

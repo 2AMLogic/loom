@@ -428,3 +428,189 @@ fn crew_refuses_the_whole_answer_and_keeps_its_own_deadline_limit() {
             .is_none());
     }
 }
+
+/// #17560: what the crew reports is what it applies — to the daemon's
+/// status, to each dispatch tick, and on each launch's span.
+mod reported {
+    use super::*;
+    use crate::config_resolver::resolve_launch_config;
+    use crate::telemetry::trace::{
+        SpanName, SpanRecord, SpanStatus, TraceAttributes, TraceContext,
+    };
+
+    fn view(id: &str, until: DateTime<Utc>) -> BurstView {
+        BurstView {
+            active: true,
+            interval: Some(id.to_string()),
+            until: Some(until),
+        }
+    }
+
+    /// A `loom.runtime.run` span as `prepare_worker` builds one: its
+    /// `loom.burst.active` is the fact of the launch's own configuration.
+    fn run_span(launched: DateTime<Utc>, burst: bool) -> SpanRecord {
+        let mut attributes = TraceAttributes::new();
+        attributes.insert(ACTIVE_ATTRIBUTE.into(), if burst { "true" } else { "false" }.into());
+        SpanRecord {
+            context: TraceContext::derived("runtime.run", &[&launched.to_rfc3339()]),
+            parent_span_id: None,
+            name: SpanName::RuntimeRun,
+            started_at: launched,
+            ended_at: launched,
+            status: SpanStatus::Ok,
+            attributes,
+            events: Vec::new(),
+            links: Vec::new(),
+        }
+    }
+
+    /// The status view: active with the deadline the crew applies once the
+    /// captain's answer arrives; baseline after an off update, and at the
+    /// crew's own `now == until` with no further reply from the captain.
+    #[test]
+    #[serial_test::serial(loom_config_env)]
+    fn the_view_is_the_overlay_in_force_then_baseline_by_off_or_by_the_clock() {
+        let _env = hermetic();
+        let (root, _scope, _pin) = workspace();
+        let root = root.path();
+        assert_eq!(view_for(root), BurstView::default(), "a restarted daemon begins at baseline");
+
+        let until = start() + ChronoDuration::hours(1);
+        apply(root, Some(state("20261221T090000Z-1", until)));
+        assert_eq!(
+            view_for(root),
+            view("20261221T090000Z-1", until),
+            "active, with the absolute deadline the crew applies"
+        );
+
+        // The captain's off update.
+        apply(root, None);
+        assert_eq!(view_for(root), BurstView::default(), "no active deadline after off");
+
+        // Natural expiry: the clock reaches `until` and no reply follows.
+        apply(root, Some(state("20261221T090000Z-2", until)));
+        set_now(until - ChronoDuration::seconds(1));
+        assert_eq!(view_for(root), view("20261221T090000Z-2", until), "the last second");
+        set_now(until);
+        assert_eq!(view_for(root), BurstView::default(), "at exactly `until` it is over");
+        assert_eq!(view_for(root), BurstView::default(), "and it stays over");
+    }
+
+    /// An uncovered workspace reads as baseline on an active crew host, by
+    /// the production scope rule.
+    #[test]
+    #[serial_test::serial(loom_config_env)]
+    fn an_uncovered_workspace_reads_baseline_on_an_active_host() {
+        let _env = hermetic();
+        let (root, _scope, _pin) = workspace();
+        let root = root.path();
+        declare_fleet(root, &json!({"repo": "example/first"}));
+        let member = managed(root, "member", None);
+        let other = managed(root, "other", Some(json!({"repo": "example/second"})));
+        let unmanaged = managed(root, "unmanaged", None);
+        record_roster(root, Some(vec![member.clone(), other.clone()]));
+        apply(root, Some(state("i-1", start() + ChronoDuration::hours(1))));
+
+        assert!(view_for(root).active, "the dispatch root");
+        assert!(view_for(&member).active, "a roster member declaring no store");
+        assert_eq!(view_for(&other), BurstView::default(), "a second fleet's workspace");
+        assert_eq!(view_for(&unmanaged), BurstView::default(), "not the fleet's");
+    }
+
+    /// A launch's span fact comes from the configuration that launch
+    /// resolved, and survives the edges: a run held open across activation
+    /// or deactivation keeps its own value through completion and the
+    /// sanitizer, while the next launch reports the new state.
+    #[test]
+    #[serial_test::serial(loom_config_env)]
+    fn a_launch_keeps_the_burst_fact_of_its_own_configuration_across_the_edges() {
+        let _env = hermetic();
+        let (root, _scope, _pin) = workspace();
+        let root = root.path();
+        let until = start() + ChronoDuration::hours(1);
+        let overlay_on = |config: &serde_json::Value| {
+            crate::config_resolver::get_path(config, "autonomous.modelFallback.enabled")
+                == Some(&json!(true))
+        };
+
+        // Before activation: baseline, and the flag says so with the config.
+        let (config, before) = resolve_launch_config(root);
+        assert!(!before && !overlay_on(&config));
+        let early = run_span(start(), before);
+
+        // Activation: a launch under the overlay resolves it and reports it.
+        apply(root, Some(state("i-1", until)));
+        let (config, under) = resolve_launch_config(root);
+        assert!(under && overlay_on(&config), "the flag is the configuration's");
+        let held = run_span(start() + ChronoDuration::minutes(1), under);
+
+        // The captain turns it off while that run is still open.
+        apply(root, None);
+        let (config, after) = resolve_launch_config(root);
+        assert!(!after && !overlay_on(&config));
+        let next = run_span(start() + ChronoDuration::minutes(2), after);
+
+        // The same again by the clock: a run launched under the overlay and
+        // completed after its deadline still reports the overlay.
+        apply(root, Some(state("i-2", until)));
+        let (config, late) = resolve_launch_config(root);
+        assert!(late && overlay_on(&config));
+        let spanning = run_span(start() + ChronoDuration::minutes(3), late);
+        set_now(until);
+        let (config, expired) = resolve_launch_config(root);
+        assert!(!expired && !overlay_on(&config));
+        let after_expiry = run_span(until, expired);
+
+        let completed_at = until + ChronoDuration::hours(1);
+        for (span, value) in [
+            (&early, "false"),
+            (&held, "true"),
+            (&next, "false"),
+            (&spanning, "true"),
+            (&after_expiry, "false"),
+        ] {
+            let open = SpanRecord {
+                ended_at: completed_at,
+                ..span.clone()
+            };
+            open.validate().expect("a well-formed span");
+            let completed = open.bounded();
+            assert_eq!(completed.name, SpanName::RuntimeRun);
+            assert_eq!(
+                completed
+                    .attributes
+                    .get(ACTIVE_ATTRIBUTE)
+                    .map(String::as_str),
+                Some(value),
+                "a run launched at {} reports {value}",
+                span.started_at
+            );
+        }
+    }
+
+    /// The attribute survives the span sanitizer and the Collector's privacy
+    /// filter, and carries nothing but the boolean.
+    #[test]
+    fn the_active_attribute_survives_the_sanitizer_and_the_collector() {
+        let kept = run_span(start(), true).bounded().attributes;
+        assert_eq!(kept.get(ACTIVE_ATTRIBUTE).map(String::as_str), Some("true"));
+        assert_eq!(kept.len(), 1, "nothing else rides the key: {kept:?}");
+
+        // A burst key the sanitizer was never given is dropped: only the
+        // boolean rides a launch.
+        let mut extra = run_span(start(), true);
+        extra
+            .attributes
+            .insert("loom.burst.overlay".into(), "{\"autonomous\":{}}".into());
+        let kept = extra.bounded().attributes;
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept.get(ACTIVE_ATTRIBUTE).map(String::as_str), Some("true"));
+
+        const CONFIG: &str = include_str!("../../../defaults/observability/collector/config.yaml");
+        let span_keep = CONFIG
+            .lines()
+            .find(|l| l.contains("keep_keys(attributes, [") && l.contains("\"loom.burst.skip\""))
+            .expect("the collector's span keep_keys line");
+        assert!(span_keep.contains("\"loom.burst.active\""), "the collector drops it");
+    }
+}

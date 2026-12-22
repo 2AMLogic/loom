@@ -303,3 +303,71 @@ fn a_root_with_a_held_registry_lock_is_reported_busy_without_stalling_the_walk()
         assert_eq!(row.lock_busy, row.root == busy_root, "{}", row.root.display());
     }
 }
+
+/// **#17560.** The report carries the burst this daemon applies, read live
+/// against the daemon's own workspace on every build: the captain's overlay
+/// and its deadline while in force; the baseline after an off update; and the
+/// baseline once this host's clock reaches `until`, with no further reply
+/// from the captain. The `burst` section alone builds it without walking a
+/// registered root.
+#[test]
+#[serial_test::serial]
+fn the_report_carries_the_live_burst_view_of_the_daemon_workspace() {
+    use crate::fleet_burst::overlay::{apply, pin_now, set_now, BurstState, TestScope};
+    use crate::types::BurstView;
+    use chrono::TimeZone as _;
+
+    let fixture = ManyRoots::new(ROOTS);
+    let pool = ManyRoots::pool();
+    let scope = TestScope::enabled(&fixture.fallback);
+    let start = Utc.with_ymd_and_hms(2026, 12, 21, 9, 0, 0).unwrap();
+    let _pin = pin_now(start);
+    let until = start + chrono::Duration::hours(1);
+    let sections = SectionSet::only([StatusSection::Burst]);
+    let build = || fixture.build(&pool, &sections);
+
+    assert_eq!(
+        build().burst,
+        Some(BurstView::default()),
+        "a restarted daemon begins at baseline"
+    );
+
+    let active = BurstView {
+        active: true,
+        interval: Some("20261221T090000Z-1".to_string()),
+        until: Some(until),
+    };
+    assert!(apply(
+        &fixture.fallback,
+        Some(BurstState {
+            interval: "20261221T090000Z-1".to_string(),
+            until,
+            overlay: serde_json::json!({"autonomous": {"modelFallback": {"enabled": true}}}),
+        })
+    ));
+    let report = build();
+    assert_eq!(report.burst, Some(active.clone()), "active, with the deadline the crew applies");
+    assert_eq!(fixture.walked(&pool), 0, "the burst section walks no registered root");
+    assert!(report.per_repo.is_empty() && report.token_pool_dir.is_none());
+
+    // The captain's off update is the next build's baseline.
+    apply(&fixture.fallback, None);
+    assert_eq!(build().burst, Some(BurstView::default()));
+
+    // Natural expiry: the crew's own clock, with no reply from the captain.
+    assert!(apply(
+        &fixture.fallback,
+        Some(BurstState {
+            interval: "20261221T090000Z-2".to_string(),
+            until,
+            overlay: serde_json::json!({"autonomous": {"modelFallback": {"enabled": true}}}),
+        })
+    ));
+    let mut last_second = active;
+    last_second.interval = Some("20261221T090000Z-2".to_string());
+    set_now(until - chrono::Duration::seconds(1));
+    assert_eq!(build().burst, Some(last_second));
+    set_now(until);
+    assert_eq!(build().burst, Some(BurstView::default()), "live: baseline at `now == until`");
+    drop(scope);
+}

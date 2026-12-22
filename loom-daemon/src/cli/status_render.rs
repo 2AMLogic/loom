@@ -8,6 +8,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use std::path::Path;
 
+mod burst_line;
 mod capacity_line;
 mod drain_render;
 mod fleet_store_line;
@@ -598,6 +599,11 @@ pub(crate) fn build_status_json_value_for(
         // one of "not_configured" / "unreachable" / "connected" /
         // "send_rejected" (#4464, carries `reason`).
         "safehouse": report.safehouse,
+        // The fleet burst as this daemon applies it (#17560): `active`, and
+        // while active the interval's id and the absolute deadline this host
+        // keeps — the instant exactly as `burst status` writes it. `null`
+        // only from a pre-#17560 daemon binary.
+        "burst": report.burst,
         // Watchdog protection state (#4354) — client-side, host-local, read-only.
         // `state` is one of "protected" / "no-marker" /
         // "watchdog-not-provisioned" / "unknown". `marker_present` and
@@ -1916,6 +1922,12 @@ pub(crate) fn print_status_human(
             println!("Safehouse:     unknown (older daemon binary — restart to pick up #4345)")
         }
     }
+
+    // The fleet burst as this daemon applies it (#17560): live, from the
+    // overlay in force, so a deadline this host's clock has passed reads as
+    // baseline with no captain reply. The captain's own view of the interval
+    // (who, why, since when) is `loom-daemon burst status`, on the captain.
+    println!("{}", burst_line::render(report.burst.as_ref()));
 
     // Running-vs-disk build staleness (#5341): the answering daemon PROCESS's
     // own build, sourced over IPC, compared against THIS CLI invocation's own
